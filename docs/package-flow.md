@@ -10,9 +10,10 @@ cargo vesc inspect "$archive"
 cargo vesc size -p float-out-boy
 ```
 
-The checkout shortcut `cargo vesc` forwards these package operations to
-[`cargo vescpkg`](cargo-vescpkg-command.md). In a standalone project with
-the package CLI installed, use `cargo vescpkg` instead.
+The `cargo vesc` command runs the standalone [`cargo-vesc`](../crates/cargo-vescpkg/src/bin/cargo-vesc.rs)
+binary shipped alongside [`cargo vescpkg`](cargo-vescpkg-command.md), so it
+works both inside this checkout and in standalone consumer projects without
+`xtask`.
 
 Use `-p keel` to switch products. For a smaller example,
 try `-p vesc-example-control-loop-smoke`, `-p vesc-example-alloc-smoke` or
@@ -20,11 +21,22 @@ try `-p vesc-example-control-loop-smoke`, `-p vesc-example-alloc-smoke` or
 
 ## How selection works
 
+`cargo vesc test` passes every argument to `cargo test` in the current
+directory. At a virtual workspace root, Cargo chooses the default members.
+Try `cargo vesc test -p keel-core -p vesc-protocol --lib` to run library
+tests without building a firmware package.
+
 An explicit `-p` wins. For `build`, `check`, `audit` and `size`, you can omit
 it inside a package that declares `[package.metadata.vescpkg]`, or point
 `--manifest-path` at that package. From a virtual workspace root the CLI
 uses the sole declared VESC package or lists the candidates. Commands that
 can install a build (`deploy`, `control-loop-deploy` and `watch`) require `-p`.
+
+Each archive contains one binary or static library. If the package has
+several of these targets, choose a binary with `--bin NAME` or the static
+library with `--lib`. If the package has one binary and a `cdylib`, the
+builder selects the binary automatically. To see the library's metadata,
+run `cargo vesc resolve --lib`. Packaging a `cdylib` is unsupported.
 
 ## What to run after an edit
 
@@ -42,38 +54,51 @@ can install a build (`deploy`, `control-loop-deploy` and `watch`) require `-p`.
 
 ## Where the files go
 
-The CLI stages assets and writes the archive under
-`<target-dir>/vescpkg/<slug>-<version>/`. The development environment can set
-`CARGO_TARGET_DIR`, so use the printed path in scripts. A build stamp records
-the package, target, profile, features and ELF digest. A matching stamp lets
-`size` and `audit` find the ELF even when a nested build produced it.
+For a single payload the CLI writes
+`<target-dir>/vescpkg/<slug>-<version>/<slug>-<version>.vescpkg`.
+For multiple payloads, the directory and archive names include the selected
+target's kind and name.
+Use the printed path in scripts so a custom `CARGO_TARGET_DIR` works too.
 
-[Keel's build script](../crates/keel/build.rs) also supports
-`cargo build --release -p keel`. It runs the package builder with a separate
-nested Cargo target directory and stages the result under the outer target
-directory. The standard `cargo vesc build` path works across all packages.
+`size` and `audit` look up the last packaged ELF using the path Cargo
+reported. The stamp records the selected target, profile, features and
+digests of the ELF, flat payload and archive. Source and QML edits take
+effect on the next build. Use `size --build` for a fresh measurement.
+
+Run `cargo vesc build -p keel` for the Keel archive. Ordinary
+`cargo build --release -p keel` builds the Rust targets. Older scripts
+can opt into [Keel's nested release build](../crates/keel/README.md)
+with `--features legacy-release-build`.
 
 ## Package inputs
 
-Each package owns:
+A package contains the following files and settings.
 
-- exactly one Rust binary or static-library target;
-- `[package.metadata.vescpkg]` metadata;
+- one or more Rust binaries, a static library, or both
+- `[package.metadata.vescpkg]` metadata
 - a small `build.rs` calling `vescpkg_build_support::build_current_package()`
-  or `vescpkg_build_support::build_package(...)`; and
+  or `vescpkg_build_support::build_package(...)`
 - an optional recursive `package/` asset tree.
 
-`src/package_lib.bin` is reserved for the compiled native payload; both
+`src/package_lib.bin` is reserved for the compiled native payload. Both
 `vescpkg-build-support` and `cargo-vescpkg` reject a conflicting asset at that
 path.
 
 Supported `[package.metadata.vescpkg]` keys are `name`, `version`,
 `audit-builtins` (default `true`), `deny-panic` (default `false`),
-`qml-fullscreen` (default `false`), `qml`, `readme`, and `description`. Unknown
-keys and wrong types are rejected; `qml`, `readme`, and `description` are
-currently parsed and ignored during archive assembly. When `package/pkgdesc.qml`
+`qml-fullscreen` (default `false`), `capabilities`, `qml`, `readme` and
+`description`. The last three are accepted for compatibility. Assets come
+from the package directory.
+
+`cargo vesc resolve --json` reports the selected source path and implemented
+operations in `capabilities`. Optional manifest hints appear separately in
+`declared_capabilities`. The accepted names are `build`, `test`, `audit`,
+`size`, `inspect`, `sim`, `emulate` and `debug`. Declaring a name does
+not create a handler. Unknown names and device writes are rejected.
+
+When `package/pkgdesc.qml`
 is present, its `pkgDescriptionMd` (`README.md`), `pkgLisp` (`code.lisp`),
-`pkgQml` (`ui.qml` or `""`), and `pkgOutput` (`<slug>-<version>.vescpkg`) values
+`pkgQml` (`ui.qml` or `""`), and `pkgOutput` (the selected archive name) values
 are validated against the staged files, and `pkgQmlIsFullscreen` must match
 `qml-fullscreen`.
 

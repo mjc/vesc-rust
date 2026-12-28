@@ -65,7 +65,7 @@
 //! both can contain [`Current`].
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unused_extern_crates)]
 #![deny(unsafe_code)]
 // Embedded package code has no unwinder or operator console. Reject explicit

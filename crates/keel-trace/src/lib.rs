@@ -1,6 +1,6 @@
 //! Shared Keel trace recording model, wire decoding, and CSV compatibility.
 
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unsafe_code)]
 #![forbid(unused_extern_crates)]
 #![cfg_attr(

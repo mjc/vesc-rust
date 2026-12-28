@@ -8,32 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cargo_metadata::{MetadataCommand, PackageId};
+
 mod vesc;
 
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
-const CLIPPY_PEDANTIC_FLAGS: &[&str] = &["-D", "warnings", "-W", "clippy::pedantic"];
-const PEDANTIC_PACKAGES: &[&str] = &[
-    "refloat-protocol",
-    "vesc-protocol",
-    "vescpkg-derive",
-    "keel-protocol",
-    "keel-core",
-    "keel-sim",
-    "vescpkg-build-support",
-    "vescpkg-rs-sys",
-    "vescpkg-rs-units",
-    "vescpkg-rs",
-    "vescpkg-client",
-    "vescpkg-fob",
-    "vesc-ui-schema",
-    "qml-components",
-    "vesc-ui-macros",
-    "vesc-example-alloc-smoke",
-    "vesc-example-control-loop-smoke",
-    "float-out-boy",
-];
-const NO_DEPS_PEDANTIC_PACKAGES: &[&str] = &["keel", "vescpkg-keel", "vesc-ui-codegen"];
+// Keep in sync with crates that intentionally opt out of `[workspace.lints]`
+// until their `clippy::pedantic` warnings are cleared.
+const NON_PEDANTIC_PACKAGES: &[&str] = &["cargo-vescpkg", "xtask"];
 const ARM_CLIPPY_PACKAGES: &[&str] = &[
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
@@ -82,8 +65,8 @@ Tasks:
   check-full                   check, arm-gates, safe-example-check, release/feature tests, doc-all
   pre-commit                   fast staged-diff gate (fmt, targeted clippy/tests, relevant safety audits)
   fmt                          cargo fmt --all --check
-  clippy                       pedantic, target, ARM, and workspace clippy checks
-  clippy-pedantic              clippy::pedantic across core crates and examples
+  clippy                       workspace, target, and ARM clippy checks
+  clippy-pedantic              clippy::pedantic across workspace crates (excluding cargo-vescpkg, xtask)
   vescpkg-rs-sys-target-check  verify zero normal deps and thumbv7em check
   thumb-dispatch-smoke         lower thumbv7em bitcode and verify VescIf dispatch offsets
   arm-gates                    all ARM target checks, thumb smoke, and representative package builds
@@ -549,7 +532,7 @@ fn run_check_full(root: &Path) -> Result<(), String> {
 struct WorkspaceMember {
     dir: String,
     name: String,
-    has_test_support: bool,
+    features: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -560,79 +543,41 @@ struct PreCommitPlan {
     touched_root_workspace: bool,
 }
 
-fn parse_workspace_member_dirs(cargo_toml: &str) -> Vec<String> {
-    let mut dirs = Vec::new();
-    let mut in_members = false;
-    for raw_line in cargo_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if !in_members {
-            if line.starts_with("members") && line.contains('[') {
-                in_members = true;
-            }
-            continue;
-        }
-        if line.starts_with(']') {
-            break;
-        }
-        if let Some(start) = line.find('"')
-            && let Some(end) = line[start + 1..].find('"')
-        {
-            let dir = &line[start + 1..start + 1 + end];
-            if !dir.is_empty() {
-                dirs.push(dir.to_owned());
-            }
-        }
-    }
-    dirs
-}
-
-fn parse_member_manifest(dir: String, cargo_toml: &str) -> Option<WorkspaceMember> {
-    let mut section = "";
-    let mut name = None;
-    let mut has_test_support = false;
-    for raw_line in cargo_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line;
-            continue;
-        }
-        if section == "[package]"
-            && name.is_none()
-            && let Some(rest) = line.strip_prefix("name")
-            && let Some((_, val)) = rest.split_once('=')
-        {
-            let trimmed = val.trim();
-            if let Some(stripped) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                name = Some(stripped.to_owned());
-            }
-        } else if section == "[features]"
-            && let Some((key, _)) = line.split_once('=')
-            && key.trim() == "test-support"
-        {
-            has_test_support = true;
-        }
-    }
-    Some(WorkspaceMember {
-        dir,
-        name: name?,
-        has_test_support,
-    })
-}
-
 fn load_workspace_members(root: &Path) -> Result<Vec<WorkspaceMember>, String> {
-    let root_toml = fs::read_to_string(root.join("Cargo.toml"))
-        .map_err(|e| format!("read root Cargo.toml: {e}"))?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("resolve workspace root {}: {error}", root.display()))?;
+    let metadata = MetadataCommand::new()
+        .manifest_path(root.join("Cargo.toml"))
+        .no_deps()
+        .exec()
+        .map_err(|error| format!("read Cargo workspace metadata: {error}"))?;
+    let workspace_ids: BTreeSet<PackageId> = metadata.workspace_members.into_iter().collect();
     let mut members = Vec::new();
-    for dir in parse_workspace_member_dirs(&root_toml) {
-        let manifest_path = root.join(&dir).join("Cargo.toml");
-        let manifest = fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
-        if let Some(member) = parse_member_manifest(dir, &manifest) {
-            members.push(member);
+    for package in metadata.packages {
+        if !workspace_ids.contains(&package.id) {
+            continue;
         }
+        let manifest_path = PathBuf::from(package.manifest_path.as_str());
+        let package_dir = manifest_path
+            .parent()
+            .ok_or_else(|| format!("manifest has no parent: {}", manifest_path.display()))?;
+        let relative_dir = package_dir.strip_prefix(&root).map_err(|_| {
+            format!(
+                "workspace member {} is outside workspace root {}",
+                manifest_path.display(),
+                root.display()
+            )
+        })?;
+        let dir = relative_dir
+            .to_str()
+            .ok_or_else(|| format!("workspace path is not UTF-8: {}", relative_dir.display()))?
+            .replace('\\', "/");
+        members.push(WorkspaceMember {
+            dir,
+            name: package.name.to_string(),
+            features: package.features,
+        });
     }
     Ok(members)
 }
@@ -663,7 +608,11 @@ fn plan_pre_commit(staged_paths: &[String], members: &[WorkspaceMember]) -> PreC
         }
         let matched = members
             .iter()
-            .filter(|m| normalized == m.dir || normalized.starts_with(&format!("{}/", m.dir)))
+            .filter(|m| {
+                m.dir.is_empty()
+                    || normalized == m.dir
+                    || normalized.starts_with(&format!("{}/", m.dir))
+            })
             .max_by_key(|m| m.dir.len());
         if let Some(member) = matched {
             plan.touched_packages.insert(member.name.clone());
@@ -728,52 +677,14 @@ fn run_pre_commit(root: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut pedantic = Vec::new();
-    let mut no_deps_pedantic = Vec::new();
-    let mut standard = Vec::new();
-
+    let mut args = vec!["clippy"];
     for pkg in &plan.touched_packages {
-        if PEDANTIC_PACKAGES.contains(&pkg.as_str()) {
-            pedantic.push(pkg.as_str());
-        } else if NO_DEPS_PEDANTIC_PACKAGES.contains(&pkg.as_str()) {
-            no_deps_pedantic.push(pkg.as_str());
-        } else {
-            standard.push(pkg.as_str());
-        }
+        args.push("-p");
+        args.push(pkg.as_str());
     }
-
-    if !pedantic.is_empty() {
-        let mut args = vec!["clippy"];
-        for pkg in &pedantic {
-            args.push("-p");
-            args.push(pkg);
-        }
-        args.extend_from_slice(&["--all-targets", "--all-features", "--"]);
-        args.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
-        cargo_status(root, &args)?;
-    }
-
-    if !no_deps_pedantic.is_empty() {
-        let mut args = vec!["clippy"];
-        for pkg in &no_deps_pedantic {
-            args.push("-p");
-            args.push(pkg);
-        }
-        args.extend_from_slice(&["--all-targets", "--all-features", "--no-deps", "--"]);
-        args.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
-        cargo_status(root, &args)?;
-    }
-
-    if !standard.is_empty() {
-        let mut args = vec!["clippy"];
-        for pkg in &standard {
-            args.push("-p");
-            args.push(pkg);
-        }
-        args.extend_from_slice(&["--all-targets", "--all-features", "--"]);
-        args.extend_from_slice(CLIPPY_FLAGS);
-        cargo_status(root, &args)?;
-    }
+    args.extend_from_slice(&["--all-targets", "--all-features", "--"]);
+    args.extend_from_slice(CLIPPY_FLAGS);
+    cargo_status(root, &args)?;
 
     if plan.touched_vescpkg_rs_sys {
         run_vescpkg_rs_sys_target_check(root)?;
@@ -788,7 +699,7 @@ fn run_pre_commit(root: &Path) -> Result<(), String> {
         let has_ts = members
             .iter()
             .find(|m| m.name == *pkg)
-            .is_some_and(|m| m.has_test_support);
+            .is_some_and(|m| m.features.contains_key("test-support"));
         if has_ts {
             with_test_support.push(pkg.as_str());
         } else {
@@ -831,46 +742,36 @@ fn run_pre_commit(root: &Path) -> Result<(), String> {
 }
 
 fn run_clippy(root: &Path) -> Result<(), String> {
-    run_clippy_pedantic(root)?;
+    // Every workspace member except `NON_PEDANTIC_PACKAGES` inherits
+    // `clippy::pedantic` from `[workspace.lints.clippy]`, so one workspace
+    // pass enforces both pedantic and standard lints without busting the cache.
+    let mut args = vec![
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "--",
+    ];
+    args.extend_from_slice(CLIPPY_FLAGS);
+    cargo_status(root, &args)?;
+    run_vescpkg_rs_host_noalloc_clippy(root)?;
     run_vescpkg_rs_sys_target_check(root)?;
-    run_arm_clippy(root)?;
-    // Skip crates already checked above under `-W clippy::pedantic` so we don't
-    // re-lint them with different flags and bust Cargo's clippy cache.
+    run_arm_clippy(root)
+}
+
+fn run_clippy_pedantic(root: &Path) -> Result<(), String> {
     let mut args = vec!["clippy", "--workspace"];
-    for package in PEDANTIC_PACKAGES
-        .iter()
-        .chain(NO_DEPS_PEDANTIC_PACKAGES.iter())
-    {
+    for package in NON_PEDANTIC_PACKAGES {
         args.push("--exclude");
         args.push(package);
     }
     args.extend_from_slice(&["--all-targets", "--all-features", "--"]);
     args.extend_from_slice(CLIPPY_FLAGS);
-    cargo_status(root, &args)
+    cargo_status(root, &args)?;
+    run_vescpkg_rs_host_noalloc_clippy(root)
 }
 
-fn run_clippy_pedantic(root: &Path) -> Result<(), String> {
-    let mut args = vec!["clippy"];
-    for package in PEDANTIC_PACKAGES {
-        args.push("-p");
-        args.push(package);
-    }
-    args.extend_from_slice(&["--all-targets", "--all-features", "--"]);
-    args.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
-    cargo_status(root, &args)?;
-
-    // Keel's build script and vescpkg-keel's release integration tests depend
-    // on cargo-vescpkg. Check those crates with `--no-deps` so the host CLI's
-    // legacy audit modules keep their existing workspace lint policy.
-    let mut no_deps = vec!["clippy"];
-    for package in NO_DEPS_PEDANTIC_PACKAGES {
-        no_deps.push("-p");
-        no_deps.push(package);
-    }
-    no_deps.extend_from_slice(&["--all-targets", "--all-features", "--no-deps", "--"]);
-    no_deps.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
-    cargo_status(root, &no_deps)?;
-
+fn run_vescpkg_rs_host_noalloc_clippy(root: &Path) -> Result<(), String> {
     // `--all-features` enables `alloc`, so also check the supported host test
     // helpers without it; conditional imports can otherwise escape this gate.
     let mut host_args = vec![
@@ -883,7 +784,7 @@ fn run_clippy_pedantic(root: &Path) -> Result<(), String> {
         "test-support",
         "--",
     ];
-    host_args.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
+    host_args.extend_from_slice(CLIPPY_FLAGS);
     cargo_status(root, &host_args)
 }
 
@@ -931,7 +832,7 @@ fn run_arm_clippy(root: &Path) -> Result<(), String> {
         "--no-default-features",
         "--",
     ];
-    sys_args.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
+    sys_args.extend_from_slice(CLIPPY_FLAGS);
     cargo_status(root, &sys_args)?;
 
     for package in ARM_CLIPPY_PACKAGES {
@@ -944,13 +845,9 @@ fn run_arm_clippy(root: &Path) -> Result<(), String> {
             "--release",
             "--target",
             ARM_TARGET,
+            "--",
         ];
-        if matches!(*package, "keel") {
-            // Keep host packaging and non-pedantic protocol deps out of the ARM lint group.
-            args.push("--no-deps");
-        }
-        args.push("--");
-        args.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
+        args.extend_from_slice(CLIPPY_FLAGS);
         cargo_status(root, &args)?;
     }
     Ok(())
@@ -1862,6 +1759,67 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
             BTreeSet::from(["vescpkg-fob".to_owned(), "vescpkg-keel".to_owned()])
         );
         assert!(cli_plan.touched_safe_example);
+    }
+
+    #[test]
+    fn workspace_discovery_uses_cargo_metadata_members_and_features() {
+        use super::{TempDir, load_workspace_members};
+        use std::collections::BTreeSet;
+        use std::fs;
+
+        let temp = TempDir::new("xtask-workspace-metadata").expect("temp workspace");
+        let root = temp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"root-package\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\nmembers = [\"packages/*\", \"apps/inline\", \"nested/child\"]\nexclude = [\"packages/ignored\"]\nresolver = \"2\"\n",
+        )
+        .expect("root manifest");
+        fs::create_dir_all(root.join("src")).expect("root package source directory");
+        fs::write(root.join("src/lib.rs"), "").expect("root package source");
+
+        for (dir, name, features) in [
+            (
+                "packages/globbed",
+                "globbed",
+                "[features]\ntest-support = []\n",
+            ),
+            ("packages/ignored", "ignored", ""),
+            ("apps/inline", "inline", ""),
+            ("nested", "nested-parent", ""),
+            ("nested/child", "nested-child", "[features]\nextra = []\n"),
+        ] {
+            let package_dir = root.join(dir);
+            fs::create_dir_all(package_dir.join("src")).expect("package directory");
+            fs::write(
+                package_dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{features}"
+                ),
+            )
+            .expect("package manifest");
+            fs::write(package_dir.join("src/lib.rs"), "").expect("package source");
+        }
+
+        let members = load_workspace_members(root).expect("cargo metadata workspace members");
+        let names = members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            names,
+            BTreeSet::from(["globbed", "inline", "nested-child", "root-package"])
+        );
+        let globbed = members
+            .iter()
+            .find(|member| member.name == "globbed")
+            .expect("glob member");
+        assert!(globbed.features.contains_key("test-support"));
+        assert_eq!(globbed.dir, "packages/globbed");
+        let root_plan = super::plan_pre_commit(&["src/lib.rs".to_owned()], &members);
+        assert_eq!(
+            root_plan.touched_packages,
+            BTreeSet::from(["root-package".to_owned()])
+        );
     }
 
     #[test]

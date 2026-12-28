@@ -56,8 +56,24 @@ The Floatwheel LCM firmware, simulator, flasher and VESC bridge live in
 
 ## Write your own package
 
-Run `cargo vescpkg new my-monitor --template monitor` to create a standalone
-package. The other templates are `minimal` and `worker`. See the
+To use both commands outside this checkout, install them once from its root.
+
+```sh
+cargo install --locked --path crates/cargo-vescpkg
+```
+
+From your projects directory, create a standalone package with the SDK
+revision you want to use.
+
+```sh
+cargo vescpkg new my-monitor --template monitor \\
+  --sdk-git https://github.com/mjc/vesc-rust --sdk-rev 12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db
+cd my-monitor
+cargo test
+cargo vesc build
+```
+
+The other templates are `minimal` and `worker`. See the
 [package build guide](docs/package-flow.md), [UI and assets](docs/package-ui.md)
 and [SDK compatibility](docs/sdk-compatibility.md).
 
@@ -67,7 +83,8 @@ over USB or BLE.
 
 ## Find a command
 
-- `cargo vesc --help` lists the checkout shortcuts for package builds and tests.
+- `cargo vesc --help` lists the offline package commands. `cargo vesc test`
+  forwards its arguments to `cargo test`, including repeated `-p` options.
 - `cargo vescpkg --help` covers package creation, deployment and device access.
   For [package companions](docs/package-commands.md), try
   `cargo vesc --local fob --help`.

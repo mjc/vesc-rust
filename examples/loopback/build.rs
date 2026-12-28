@@ -1,6 +1,6 @@
 //! Builds the loopback VESC package metadata.
 
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 
 fn main() {
     vescpkg_build_support::build_current_package();

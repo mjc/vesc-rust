@@ -17,7 +17,17 @@ The build prints the archive path, so `$archive` works with a custom
 [`cargo vescpkg --local keel`](../../docs/package-commands.md). It runs
 the workspace's `vescpkg-keel` binary even if another version is on `PATH`.
 
-For quick firmware packaging without compiling `vescpkg-keel` or `vescpkg-client`, `cargo build --release -p keel` calls `cargo_vescpkg::build_script::build_release_package()` from `build.rs` and writes the same `.vescpkg` archive.
+Use `cargo vesc build -p keel` to build and validate the firmware archive. A
+plain `cargo build --release -p keel` builds Keel's Rust targets and generated
+settings assets without launching another Cargo build.
+
+For scripts that still need archive creation from a release build, enable the legacy helper explicitly:
+
+```sh
+cargo build --release -p keel --features legacy-release-build
+```
+
+The helper stages the archive under the target directory. Nested package builds set `VESCPKG_IN_BUILD_SCRIPT`, so they do not start another release build even when the outer Cargo command enables `--all-features`.
 
 ## Offline checks
 

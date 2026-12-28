@@ -1,6 +1,6 @@
 //! Keel's direct-drive wheel and deck measurements, independent of firmware I/O.
 #![no_std]
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unsafe_code)]
 #![forbid(unused_extern_crates)]
 #![cfg_attr(

@@ -1,6 +1,4 @@
 //! Derive macros for VESC UI protocol schemas.
-#![deny(clippy::pedantic)]
-#![warn(missing_docs)]
 #![cfg_attr(
     not(test),
     deny(

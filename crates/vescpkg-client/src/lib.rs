@@ -1,6 +1,5 @@
 //! Reusable host VESC client, device discovery, target selection, and UART framing primitives.
 
-#![deny(clippy::pedantic)]
 #![cfg_attr(
     not(test),
     deny(

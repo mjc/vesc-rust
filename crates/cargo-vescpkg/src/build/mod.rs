@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
+use cargo_metadata::{CrateType, Message, Metadata, MetadataCommand};
 use serde_json::Value;
 
 use crate::elf_audit::inspect_elf_stack_audit;
@@ -13,6 +15,8 @@ use crate::package_format::{
     descriptor_bool_property, descriptor_string_property,
 };
 
+#[cfg(test)]
+mod artifact_identity_tests;
 mod stack_audit;
 #[cfg(test)]
 mod stack_audit_tests;
@@ -27,6 +31,61 @@ const DEFAULT_LOADER: &str = concat!(
 pub(crate) const VESC_TARGET: &str = "thumbv7em-none-eabihf";
 pub(crate) const VESCPKG_IN_BUILD_SCRIPT_ENV: &str = "VESCPKG_IN_BUILD_SCRIPT";
 
+/// Explicit Cargo artifact target selection within a resolved package.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum TargetSelection {
+    #[default]
+    Auto,
+    #[cfg(any(feature = "cli", test))]
+    Bin(String),
+    #[cfg(any(feature = "cli", test))]
+    Lib,
+}
+
+// Declarations are hints from manifests, never permission to run a command.
+const KNOWN_CAPABILITIES: &[&str] = &[
+    "build", "test", "audit", "size", "inspect", "sim", "emulate", "debug",
+];
+
+/// Shared project resolution input used by CLI commands, editor tasks, and CI.
+#[cfg(feature = "cli")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolveOptions {
+    pub(crate) package: Option<String>,
+    pub(crate) manifest_path: Option<PathBuf>,
+    pub(crate) target_selection: TargetSelection,
+    pub(crate) features: Option<String>,
+}
+
+#[cfg(feature = "cli")]
+impl PackageMetadata {
+    pub(crate) fn to_json(&self) -> Value {
+        serde_json::json!({
+            "package": self.name, "package_id": self.id,
+            "version": self.version, "display_name": self.display_name,
+            "manifest_path": self.manifest_path,
+            "target": {
+                "name": self.target_name, "kind": self.payload_kind.as_str(),
+                "src_path": self.target_src_path,
+            },
+            "capabilities": self.capabilities,
+            "declared_capabilities": self.declared_capabilities,
+        })
+    }
+
+    pub(crate) fn format_text(&self) -> String {
+        format!(
+            "package: {}\ntarget: {} ({})\nsrc_path: {}\nmanifest_path: {}\ncapabilities: {}\n",
+            self.name,
+            self.target_name,
+            self.payload_kind.as_str(),
+            self.target_src_path.display(),
+            self.manifest_path.display(),
+            self.capabilities.join(", ")
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuildOptions {
     pub(crate) package: Option<String>,
@@ -35,6 +94,7 @@ pub(crate) struct BuildOptions {
     pub(crate) profile: String,
     pub(crate) features: Option<String>,
     pub(crate) compression: PackageCompression,
+    pub(crate) target_selection: TargetSelection,
 }
 
 #[derive(Debug)]
@@ -55,16 +115,25 @@ impl From<std::io::Error> for BuildError {
 }
 
 #[derive(Debug)]
-struct PackageMetadata {
+pub(crate) struct PackageMetadata {
     id: String,
     name: String,
+    #[cfg(any(feature = "cli", test))]
+    manifest_path: PathBuf,
+    multiple_payloads: bool,
     target_name: String,
+    #[cfg(any(feature = "cli", test))]
+    target_src_path: PathBuf,
     version: String,
     display_name: String,
     payload_kind: PayloadKind,
     qml_fullscreen: bool,
     audit_builtins: bool,
     deny_panic: bool,
+    #[cfg(any(feature = "cli", test))]
+    capabilities: Vec<&'static str>,
+    #[cfg(any(feature = "cli", test))]
+    declared_capabilities: BTreeSet<String>,
 }
 
 impl PackageMetadata {
@@ -87,10 +156,9 @@ struct VescPackageMetadata {
     version: Option<String>,
     audit_builtins: bool,
     deny_panic: bool,
-    qml: Option<String>,
     qml_fullscreen: bool,
-    readme: Option<String>,
-    description: Option<String>,
+    #[cfg(any(feature = "cli", test))]
+    capabilities: BTreeSet<String>,
 }
 
 impl Default for VescPackageMetadata {
@@ -100,18 +168,51 @@ impl Default for VescPackageMetadata {
             version: None,
             audit_builtins: true,
             deny_panic: false,
-            qml: None,
             qml_fullscreen: false,
-            readme: None,
-            description: None,
+            #[cfg(any(feature = "cli", test))]
+            capabilities: BTreeSet::new(),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PayloadKind {
+pub(crate) enum PayloadKind {
     Binary,
     Staticlib,
+    Cdylib,
+}
+
+impl PayloadKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Binary => "bin",
+            Self::Staticlib => "staticlib",
+            Self::Cdylib => "cdylib",
+        }
+    }
+
+    const fn supports_package_build(self) -> bool {
+        match self {
+            Self::Binary | Self::Staticlib => true,
+            Self::Cdylib => false,
+        }
+    }
+}
+
+fn require_buildable_payload(package: &PackageMetadata) -> Result<(), BuildError> {
+    if package.payload_kind.supports_package_build() {
+        return Ok(());
+    }
+    Err(unsupported_cdylib_error(package))
+}
+
+fn unsupported_cdylib_error(package: &PackageMetadata) -> BuildError {
+    BuildError(format!(
+        "target `{}` in package `{}` is a `{}`, which is not supported for `.vescpkg` packaging (expected a `bin` or `staticlib` target)",
+        package.target_name,
+        package.name,
+        package.payload_kind.as_str()
+    ))
 }
 
 #[derive(Debug)]
@@ -153,11 +254,12 @@ fn build_package_artifacts(
 pub(crate) fn build_package_artifacts_with_metadata_and_dirs(
     root: &Path,
     options: &BuildOptions,
-    metadata: &Value,
+    metadata: &Metadata,
     dirs: &BuildTargetDirs,
 ) -> Result<PackageArtifactPaths, BuildError> {
     validate_target(&options.target)?;
     let package = resolve_selection(root, metadata, options)?;
+    require_buildable_payload(&package)?;
     let artifacts = cargo_build(
         root,
         options,
@@ -165,11 +267,10 @@ pub(crate) fn build_package_artifacts_with_metadata_and_dirs(
         dirs.nested_cargo_target_dir.as_deref(),
     )?;
     crate::elf_audit::audit_elf_path(&artifacts.elf, package.audit_options(None, false))?;
-    let package_slug = package_slug(&package.display_name);
-    let artifact_name = format!("{package_slug}-{}", package.version);
+    let artifact_name = package_artifact_name(&package);
     let target_root = match &dirs.artifact_target_dir {
         Some(path) => path.clone(),
-        None => metadata_target_dir(metadata)?,
+        None => metadata.target_directory.clone().into_std_path_buf(),
     };
     let artifact_root = target_root.join("vescpkg");
     let output_dir = artifact_root.join(&artifact_name);
@@ -199,13 +300,20 @@ pub(crate) fn build_package_artifacts_with_metadata_and_dirs(
     Package::from_bytes(&bytes)
         .map_err(|error| BuildError(format!("generated package failed validation: {error}")))?;
     let archive_name = format!("{artifact_name}.vescpkg");
-    fs::write(staging.path().join(&archive_name), bytes)?;
-    write_build_stamp(staging.path(), &package.name, options, &artifacts.elf)?;
-
-    sync_staged_directory(staging, &output_dir, &artifact_root)?;
-
+    let staged_archive = staging.path().join(&archive_name);
+    fs::write(&staged_archive, bytes)?;
     let flat_bin_path = output_dir.join("src/package_lib.bin");
     let output = output_dir.join(archive_name);
+    write_build_stamp(
+        staging.path(),
+        &artifact_name,
+        &package.name,
+        &package.target_name,
+        options,
+        &artifacts.elf,
+    )?;
+
+    sync_staged_directory(staging, &output_dir, &artifact_root)?;
 
     Ok(PackageArtifactPaths {
         package_name: package.name,
@@ -503,12 +611,12 @@ fn cargo_rendered_diagnostics(stdout: &[u8]) -> String {
         .collect()
 }
 
-fn cargo_program() -> OsString {
+pub(crate) fn cargo_program() -> OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
 
 #[cfg(feature = "cli")]
-fn cargo_metadata(root: &Path, options: &BuildOptions) -> Result<Value, BuildError> {
+fn cargo_metadata(root: &Path, options: &BuildOptions) -> Result<Metadata, BuildError> {
     run_cargo_metadata(
         root,
         options.manifest_path.as_deref(),
@@ -517,8 +625,29 @@ fn cargo_metadata(root: &Path, options: &BuildOptions) -> Result<Value, BuildErr
     )
 }
 
-/// Finds local Cargo package roots that can affect one selected package build.
+/// Resolves package, target entry point, and capabilities from Cargo metadata.
 #[cfg(feature = "cli")]
+pub(crate) fn resolve_project(
+    root: &Path,
+    options: &ResolveOptions,
+) -> Result<PackageMetadata, BuildError> {
+    let metadata = run_cargo_metadata(
+        root,
+        options.manifest_path.as_deref(),
+        true,
+        options.features.as_deref(),
+    )?;
+    select_payload(
+        root,
+        &metadata,
+        options.package.as_deref(),
+        options.manifest_path.as_deref(),
+        &options.target_selection,
+    )
+}
+
+/// Finds local Cargo package roots that can affect one selected package build.
+#[cfg(any(feature = "cli", test))]
 pub(crate) fn package_watch_roots(
     root: &Path,
     options: &BuildOptions,
@@ -530,62 +659,15 @@ pub(crate) fn package_watch_roots(
         options.features.as_deref(),
     )?;
     let package = resolve_selection(root, &metadata, options)?;
-    let mut package_ids = std::collections::BTreeSet::from([package.id]);
-    let mut pending = package_ids.iter().cloned().collect::<Vec<_>>();
-    while let Some(id) = pending.pop() {
-        if let Some(dependencies) = metadata["resolve"]["nodes"]
-            .as_array()
-            .and_then(|nodes| nodes.iter().find(|node| node["id"].as_str() == Some(&id)))
-            .and_then(|node| node["deps"].as_array())
-        {
-            for dependency in dependencies {
-                let Some(dependency_id) = dependency["pkg"].as_str() else {
-                    continue;
-                };
-                let dependency_id = dependency_id.to_owned();
-                if package_ids.insert(dependency_id.clone()) {
-                    pending.push(dependency_id);
-                }
-            }
-        }
-    }
-
-    let mut roots = metadata["packages"]
-        .as_array()
+    Ok(crate::build_script::package_inputs(&metadata, &package.id)
         .into_iter()
-        .flatten()
-        .filter(|package| {
-            package["source"].is_null()
-                && package["id"]
-                    .as_str()
-                    .is_some_and(|id| package_ids.contains(id))
-        })
-        .filter_map(|package| package["manifest_path"].as_str())
-        .filter_map(|manifest| Path::new(manifest).parent().map(Path::to_path_buf))
-        .collect::<Vec<_>>();
-    if let Some(workspace_root) = metadata["workspace_root"].as_str() {
-        let workspace_root = PathBuf::from(workspace_root);
-        roots.push(workspace_root.join("Cargo.toml"));
-        for input in ["Cargo.lock", ".cargo"] {
-            let path = workspace_root.join(input);
-            if path.exists() {
-                roots.push(path);
-            }
-        }
-    } else {
-        return Err(BuildError(
-            "Cargo metadata has no workspace root".to_owned(),
-        ));
-    }
-    roots.sort();
-    roots.dedup();
-    Ok(roots)
+        .collect())
 }
 
 pub(crate) fn cargo_metadata_with_deps(
     root: &Path,
     manifest_path: Option<&Path>,
-) -> Result<Value, BuildError> {
+) -> Result<Metadata, BuildError> {
     run_cargo_metadata(root, manifest_path, false, None)
 }
 
@@ -594,53 +676,76 @@ fn run_cargo_metadata(
     manifest_path: Option<&Path>,
     no_deps: bool,
     features: Option<&str>,
-) -> Result<Value, BuildError> {
-    let mut command = Command::new(cargo_program());
-    command.current_dir(root).arg("metadata");
+) -> Result<Metadata, BuildError> {
+    let mut command = MetadataCommand::new();
+    command.current_dir(root).cargo_path(cargo_program());
     if no_deps {
-        command.arg("--no-deps");
+        command.no_deps();
     }
-    command.args(["--format-version", "1"]);
     if let Some(path) = manifest_path {
-        command.args([
-            "--manifest-path",
-            path.to_str()
-                .ok_or_else(|| BuildError("manifest path is not valid UTF-8".to_owned()))?,
-        ]);
+        command.manifest_path(path);
     }
     if let Some(features) = features {
-        command.args(["--features", features]);
+        command.other_options(vec!["--features".into(), features.into()]);
     }
-    let output = command_output(&mut command)?;
-    serde_json::from_slice(&output.stdout)
-        .map_err(|error| BuildError(format!("invalid Cargo metadata JSON: {error}")))
-}
-
-#[must_use]
-fn is_binary_target(target: &Value) -> bool {
-    target["kind"]
-        .as_array()
-        .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
-}
-
-#[must_use]
-fn is_staticlib_target(target: &Value) -> bool {
-    target["crate_types"]
-        .as_array()
-        .is_some_and(|types| types.iter().any(|kind| kind == "staticlib"))
+    command
+        .exec()
+        .map_err(|error| BuildError(error.to_string()))
 }
 
 fn resolve_selection(
     root: &Path,
-    metadata: &Value,
+    metadata: &Metadata,
     options: &BuildOptions,
 ) -> Result<PackageMetadata, BuildError> {
-    if let Some(name) = &options.package {
-        return select_package(metadata, name);
-    }
+    select_payload(
+        root,
+        metadata,
+        options.package.as_deref(),
+        options.manifest_path.as_deref(),
+        &options.target_selection,
+    )
+}
 
-    // Cargo metadata lists the whole workspace even when invoked from a member.
-    let manifest = match &options.manifest_path {
+fn select_payload(
+    root: &Path,
+    metadata: &Metadata,
+    requested: Option<&str>,
+    manifest: Option<&Path>,
+    selection: &TargetSelection,
+) -> Result<PackageMetadata, BuildError> {
+    // Cargo includes every workspace member even from a member directory.
+    let members = metadata.workspace_packages();
+    if let Some(name) = requested {
+        let matches: Vec<_> = members
+            .into_iter()
+            .filter(|p| p.name.as_str() == name)
+            .collect();
+        return match matches.as_slice() {
+            [only] => package_payload(only, selection),
+            [] => Err(BuildError(format!("Cargo package `{name}` was not found"))),
+            many => {
+                if let Some(path) = manifest {
+                    let path = root.join(path).canonicalize()?;
+                    if let Some(package) = many
+                        .iter()
+                        .find(|p| p.manifest_path.canonicalize().ok().as_ref() == Some(&path))
+                    {
+                        return package_payload(package, selection);
+                    }
+                }
+                let paths = many
+                    .iter()
+                    .map(|p| p.manifest_path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(BuildError(format!(
+                    "multiple Cargo packages named `{name}`: {paths}. Pass --manifest-path <PATH> to disambiguate."
+                )))
+            }
+        };
+    }
+    let current = match manifest {
         Some(path) => root.join(path),
         None => root
             .ancestors()
@@ -650,104 +755,172 @@ fn resolve_selection(
     }
     .canonicalize()?;
     let mut candidates = Vec::new();
-    for package in metadata["packages"].as_array().into_iter().flatten() {
-        let Some(name) = package["name"].as_str() else {
-            continue;
-        };
-        // Cargo can retain the symlink spelling of a workspace member.
-        let path = package["manifest_path"].as_str().ok_or_else(|| {
-            BuildError(format!("missing manifest path for Cargo package `{name}`"))
-        })?;
-        let current = fs::canonicalize(path)? == manifest;
-        if package["metadata"]["vescpkg"].is_null() {
-            if current {
-                return Err(BuildError(format!(
-                    "Cargo package `{name}` has no [package.metadata.vescpkg]. Select a package with -p <NAME>."
-                )));
+    for package in members {
+        let is_vesc = !package.metadata["vescpkg"].is_null();
+        if package.manifest_path.canonicalize()? == current {
+            if is_vesc {
+                return package_payload(package, selection);
             }
-            continue;
+            return Err(BuildError(format!(
+                "Cargo package `{}` has no [package.metadata.vescpkg]. Select a package with -p <NAME>.",
+                package.name
+            )));
         }
-        if current {
-            return select_package(metadata, name);
+        if is_vesc {
+            candidates.push(package);
         }
-        candidates.push(name);
     }
-    candidates.sort_unstable();
+    candidates.sort_unstable_by_key(|p| &p.name);
     match candidates.as_slice() {
         [] => Err(BuildError(
             "no packages declare [package.metadata.vescpkg]. Select a package with -p <NAME>."
-                .to_owned(),
+                .into(),
         )),
-        [only] => select_package(metadata, only),
+        [only] => package_payload(only, selection),
         [first, ..] => Err(BuildError(format!(
-            "multiple VESC packages: {}. Select one with -p <NAME>, for example -p {first}.",
-            candidates.join(", ")
+            "multiple VESC packages: {}. Select one with -p <NAME>, for example -p {}.",
+            candidates
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            first.name
         ))),
     }
 }
 
-fn select_package(metadata: &Value, requested: &str) -> Result<PackageMetadata, BuildError> {
-    let package = metadata["packages"]
-        .as_array()
-        .and_then(|packages| {
-            packages
-                .iter()
-                .find(|package| package["name"].as_str() == Some(requested))
-        })
-        .ok_or_else(|| BuildError(format!("Cargo package `{requested}` was not found")))?;
-    let name = package["name"]
-        .as_str()
-        .ok_or_else(|| BuildError("package has no name".to_owned()))?;
-    let id = package["id"]
-        .as_str()
-        .ok_or_else(|| BuildError(format!("package `{name}` has no package ID")))?;
-    let cargo_version = package["version"]
-        .as_str()
-        .ok_or_else(|| BuildError(format!("package `{name}` has no version")))?;
-    let vescpkg = parse_vescpkg_metadata(package)?;
-    let payload_targets = package["targets"]
-        .as_array()
-        .into_iter()
-        .flatten()
+fn package_payload(
+    package: &cargo_metadata::Package,
+    selection: &TargetSelection,
+) -> Result<PackageMetadata, BuildError> {
+    let name = package.name.as_str();
+    let vescpkg = parse_vescpkg_metadata(&package.metadata)?;
+    let mut targets = package
+        .targets
+        .iter()
         .filter_map(|target| {
-            let kind = if is_binary_target(target) {
+            let kind = if target.is_bin() {
                 PayloadKind::Binary
-            } else if is_staticlib_target(target) {
+            } else if target.is_example() || target.is_test() || target.is_bench() {
+                return None;
+            } else if target.crate_types.contains(&CrateType::StaticLib) {
                 PayloadKind::Staticlib
+            } else if target.crate_types.contains(&CrateType::CDyLib) {
+                PayloadKind::Cdylib
             } else {
                 return None;
             };
-            Some((target["name"].as_str()?, kind))
+            Some((target, kind))
         })
         .collect::<Vec<_>>();
-    let [(target_name, payload_kind)] = payload_targets.as_slice() else {
-        return Err(BuildError(format!(
-            "package `{name}` must have exactly one binary or staticlib target (found {})",
-            payload_targets.len()
-        )));
+    let buildable_count = targets
+        .iter()
+        .filter(|(_, kind)| kind.supports_package_build())
+        .count();
+    // Keep cdylibs discoverable on their own and via --lib, but never let
+    // them compete with a payload the release build script can package.
+    if *selection == TargetSelection::Auto && buildable_count > 0 {
+        targets.retain(|(_, kind)| kind.supports_package_build());
+    }
+    targets.sort_unstable_by_key(|(target, kind)| (&target.name, kind.as_str()));
+    let candidates = || {
+        targets
+            .iter()
+            .map(|(t, k)| format!("{} ({}, {})", t.name, k.as_str(), t.src_path))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
-    let _ = (&vescpkg.qml, &vescpkg.readme, &vescpkg.description);
+    #[cfg(any(feature = "cli", test))]
+    let missing = |description: &str| {
+        BuildError(format!(
+            "{description} was not found in package `{name}` (available targets: {})",
+            candidates()
+        ))
+    };
+    let (target, payload_kind) = match selection {
+        TargetSelection::Auto => match targets.as_slice() {
+            [only] => *only,
+            [] => {
+                return Err(BuildError(format!(
+                    "package `{name}` has no binary, staticlib, or cdylib target"
+                )));
+            }
+            [(first, _), ..] => {
+                let hint = if targets.iter().all(|(_, kind)| *kind == PayloadKind::Binary) {
+                    format!(
+                        "Select one with --bin <NAME>, for example --bin {}.",
+                        first.name
+                    )
+                } else {
+                    "Select one with --bin <NAME> or --lib.".into()
+                };
+                return Err(BuildError(format!(
+                    "package `{name}` has multiple targets: {}. {hint}",
+                    candidates()
+                )));
+            }
+        },
+        #[cfg(any(feature = "cli", test))]
+        TargetSelection::Bin(bin) => targets
+            .iter()
+            .copied()
+            .find(|(target, kind)| *kind == PayloadKind::Binary && &target.name == bin)
+            .ok_or_else(|| missing(&format!("binary target `{bin}`")))?,
+        #[cfg(any(feature = "cli", test))]
+        TargetSelection::Lib => targets
+            .iter()
+            .copied()
+            .find(|(_, kind)| *kind != PayloadKind::Binary)
+            .ok_or_else(|| missing("library target (staticlib or cdylib)"))?,
+    };
     let display_name = vescpkg.name.unwrap_or_else(|| name.to_owned());
-    let version = vescpkg.version.unwrap_or_else(|| cargo_version.to_owned());
+    let version = vescpkg
+        .version
+        .unwrap_or_else(|| package.version.to_string());
     validate_path_component("package version", &version)?;
-
+    #[cfg(any(feature = "cli", test))]
+    let capabilities = {
+        let mut available = Vec::new();
+        let buildable =
+            !package.metadata["vescpkg"].is_null() && payload_kind.supports_package_build();
+        if buildable {
+            available.push("build");
+        }
+        if package
+            .targets
+            .iter()
+            .any(|t| t.test && !t.is_custom_build())
+        {
+            available.push("test");
+        }
+        if buildable {
+            available.extend(["audit", "size", "inspect"]);
+        }
+        available
+    };
     Ok(PackageMetadata {
-        id: id.to_owned(),
+        id: package.id.to_string(),
         name: name.to_owned(),
-        target_name: (*target_name).to_owned(),
+        #[cfg(any(feature = "cli", test))]
+        manifest_path: package.manifest_path.clone().into_std_path_buf(),
+        target_name: target.name.clone(),
+        multiple_payloads: buildable_count > 1,
+        #[cfg(any(feature = "cli", test))]
+        target_src_path: target.src_path.clone().into_std_path_buf(),
         version,
         display_name,
-        payload_kind: *payload_kind,
+        payload_kind,
         qml_fullscreen: vescpkg.qml_fullscreen,
         audit_builtins: vescpkg.audit_builtins,
         deny_panic: vescpkg.deny_panic,
+        #[cfg(any(feature = "cli", test))]
+        capabilities,
+        #[cfg(any(feature = "cli", test))]
+        declared_capabilities: vescpkg.capabilities,
     })
 }
 
-fn parse_vescpkg_metadata(package: &Value) -> Result<VescPackageMetadata, BuildError> {
-    let Some(metadata) = package.get("metadata") else {
-        return Ok(VescPackageMetadata::default());
-    };
+fn parse_vescpkg_metadata(metadata: &Value) -> Result<VescPackageMetadata, BuildError> {
     if metadata.is_null() {
         return Ok(VescPackageMetadata::default());
     }
@@ -774,12 +947,41 @@ fn parse_vescpkg_metadata(package: &Value) -> Result<VescPackageMetadata, BuildE
             && key != "qml-fullscreen"
             && key != "readme"
             && key != "description"
+            && key != "capabilities"
         {
             return Err(BuildError(format!(
                 "unknown package.metadata.vescpkg key `{key}`"
             )));
         }
     }
+
+    let _capabilities = match vescpkg.get("capabilities") {
+        None => BTreeSet::new(),
+        Some(value) => {
+            let Some(items) = value.as_array() else {
+                return Err(BuildError(
+                    "package.metadata.vescpkg.capabilities must be an array of strings".to_owned(),
+                ));
+            };
+            let mut parsed = BTreeSet::new();
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(BuildError(
+                        "package.metadata.vescpkg.capabilities must be an array of strings"
+                            .to_owned(),
+                    ));
+                };
+                if !KNOWN_CAPABILITIES.contains(&raw) {
+                    return Err(BuildError(format!(
+                        "unknown package.metadata.vescpkg.capabilities entry `{raw}` (expected one of: {}). Use explicit device commands for device writes.",
+                        KNOWN_CAPABILITIES.join(", ")
+                    )));
+                }
+                parsed.insert(raw.to_owned());
+            }
+            parsed
+        }
+    };
 
     let optional_string = |key: &str| -> Result<Option<String>, BuildError> {
         vescpkg
@@ -803,15 +1005,17 @@ fn parse_vescpkg_metadata(package: &Value) -> Result<VescPackageMetadata, BuildE
             .map(|value| value.unwrap_or(default))
     };
 
+    for asset in ["qml", "description", "readme"] {
+        optional_string(asset)?;
+    }
     Ok(VescPackageMetadata {
         name: optional_string("name")?,
         version: optional_string("version")?,
         audit_builtins: optional_bool("audit-builtins", true)?,
         deny_panic: optional_bool("deny-panic", false)?,
-        qml: optional_string("qml")?,
         qml_fullscreen: optional_bool("qml-fullscreen", false)?,
-        readme: optional_string("readme")?,
-        description: optional_string("description")?,
+        #[cfg(any(feature = "cli", test))]
+        capabilities: _capabilities,
     })
 }
 
@@ -825,27 +1029,8 @@ pub(crate) fn audit_built_package_elf(
     validate_target(&options.target)?;
     let metadata = cargo_metadata(root, options)?;
     let package = resolve_selection(root, &metadata, options)?;
-    let target_dir = metadata_target_dir(&metadata)?;
-    let profile_dir = match options.profile.as_str() {
-        "dev" | "test" => "debug",
-        "bench" => "release",
-        other => other,
-    };
-    let elf_name = match package.payload_kind {
-        PayloadKind::Binary => package.target_name.clone(),
-        PayloadKind::Staticlib => format!("lib{}.elf", package.target_name.replace('-', "_")),
-    };
-    let relative_elf = Path::new(&options.target).join(profile_dir).join(elf_name);
-    let package_slug = package_slug(&package.display_name);
-    let artifact_name = format!("{package_slug}-{}", package.version);
-    let output_dir = target_dir.join("vescpkg").join(&artifact_name);
-    let elf_path = package_elf_path(
-        &target_dir,
-        &relative_elf,
-        &output_dir,
-        &package.name,
-        options,
-    );
+    let elf_path =
+        existing_artifacts(metadata.target_directory.as_std_path(), &package, options)?.elf_path;
     crate::elf_audit::audit_elf_path(&elf_path, package.audit_options(audit_builtins, deny_panic))?;
     Ok(elf_path)
 }
@@ -874,80 +1059,88 @@ fn normalized_features(features: Option<&str>) -> Vec<String> {
     normalized
 }
 
+// Cargo chooses the ELF path. The two files assembled here are always relative
+// to the package directory. This records a previous build, not source freshness.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BuildStamp {
+    package_name: String,
+    target_name: String,
+    target: String,
+    profile: String,
+    features: Vec<String>,
+    elf_path: PathBuf,
+    elf_sha256: String,
+    flat_bin_sha256: String,
+    vescpkg_sha256: String,
+}
+
+fn file_digest(path: &Path) -> std::io::Result<String> {
+    fs::read(path).map(|bytes| crate::digest::sha256_hex(&bytes))
+}
+
 fn write_build_stamp(
-    output_dir: &Path,
-    package_name: &str,
+    staging: &Path,
+    artifact_name: &str,
+    package: &str,
+    target_name: &str,
     options: &BuildOptions,
-    elf_path: &Path,
+    elf: &Path,
 ) -> Result<(), BuildError> {
-    let elf_bytes = fs::read(elf_path)?;
-    let stamp = serde_json::json!({
-        "package_name": package_name,
-        "target": options.target,
-        "profile": options.profile,
-        "features": normalized_features(options.features.as_deref()),
-        "elf_sha256": crate::digest::sha256_hex(&elf_bytes),
-    });
-    let encoded = serde_json::to_vec_pretty(&stamp)
-        .map_err(|error| BuildError(format!("failed to serialize build stamp: {error}")))?;
-    fs::write(output_dir.join(BUILD_STAMP_FILENAME), encoded)?;
+    let stamp = BuildStamp {
+        package_name: package.to_owned(),
+        target_name: target_name.to_owned(),
+        target: options.target.clone(),
+        profile: options.profile.clone(),
+        features: normalized_features(options.features.as_deref()),
+        elf_path: elf.to_owned(),
+        elf_sha256: file_digest(elf)?,
+        flat_bin_sha256: file_digest(&staging.join("src/package_lib.bin"))?,
+        vescpkg_sha256: file_digest(&staging.join(format!("{artifact_name}.vescpkg")))?,
+    };
+    let bytes = serde_json::to_vec_pretty(&stamp).map_err(|error| BuildError(error.to_string()))?;
+    fs::write(staging.join(BUILD_STAMP_FILENAME), bytes)?;
     Ok(())
 }
 
 #[cfg(any(feature = "cli", test))]
-fn stamp_matches_options(stamp: &Value, package_name: &str, options: &BuildOptions) -> bool {
-    let expected_features = normalized_features(options.features.as_deref());
-    let stamp_features = stamp["features"].as_array().and_then(|items| {
-        items
-            .iter()
-            .map(|item| item.as_str().map(ToOwned::to_owned))
-            .collect::<Option<Vec<String>>>()
-    });
-    stamp["package_name"].as_str() == Some(package_name)
-        && stamp["target"].as_str() == Some(options.target.as_str())
-        && stamp["profile"].as_str() == Some(options.profile.as_str())
-        && stamp_features.as_deref() == Some(expected_features.as_slice())
+fn stamped_artifact_paths(
+    output_dir: &Path,
+    package: &str,
+    target_name: &str,
+    options: &BuildOptions,
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let bytes = fs::read(output_dir.join(BUILD_STAMP_FILENAME)).ok()?;
+    let stamp: BuildStamp = serde_json::from_slice(&bytes).ok()?;
+    if stamp.package_name != package
+        || stamp.target_name != target_name
+        || stamp.target != options.target
+        || stamp.profile != options.profile
+        || stamp.features != normalized_features(options.features.as_deref())
+    {
+        return None;
+    }
+    let flat = output_dir.join("src/package_lib.bin");
+    let archive = output_dir.join(format!("{}.vescpkg", output_dir.file_name()?.to_str()?));
+    (file_digest(&stamp.elf_path).ok()? == stamp.elf_sha256
+        && file_digest(&flat).ok()? == stamp.flat_bin_sha256
+        && file_digest(&archive).ok()? == stamp.vescpkg_sha256)
+        .then_some((stamp.elf_path, flat, archive))
 }
 
-#[cfg(any(feature = "cli", test))]
-fn staged_artifacts_match_stamp(
-    output_dir: &Path,
-    package_name: &str,
-    options: &BuildOptions,
-    elf_path: &Path,
-) -> bool {
-    let Ok(stamp_bytes) = fs::read(output_dir.join(BUILD_STAMP_FILENAME)) else {
-        return false;
-    };
-    let Ok(stamp) = serde_json::from_slice::<Value>(&stamp_bytes) else {
-        return false;
-    };
-    let Ok(elf_bytes) = fs::read(elf_path) else {
-        return false;
-    };
-    let elf_sha256 = crate::digest::sha256_hex(&elf_bytes);
-    stamp_matches_options(&stamp, package_name, options)
-        && stamp["elf_sha256"].as_str() == Some(elf_sha256.as_str())
-}
-
-#[cfg(any(feature = "cli", test))]
-fn package_elf_path(
-    target_dir: &Path,
-    relative_elf: &Path,
-    output_dir: &Path,
-    package_name: &str,
-    options: &BuildOptions,
-) -> PathBuf {
-    // A direct build can leave an unrelated ELF in Cargo's ordinary target
-    // directory. Prefer the nested build only when its digest and options
-    // match the archive. Never read a file path supplied by the stamp.
-    let nested = target_dir
-        .join(crate::build_script::NESTED_TARGET_DIR_NAME)
-        .join(relative_elf);
-    if staged_artifacts_match_stamp(output_dir, package_name, options, &nested) {
-        nested
+fn package_artifact_name(package: &PackageMetadata) -> String {
+    let base = format!(
+        "{}-{}",
+        package_slug(&package.display_name),
+        package.version
+    );
+    if package.multiple_payloads {
+        format!(
+            "{base}-{}-{}",
+            package.payload_kind.as_str(),
+            package.target_name
+        )
     } else {
-        target_dir.join(relative_elf)
+        base
     }
 }
 
@@ -963,51 +1156,56 @@ pub(crate) fn resolve_package_artifacts(
     validate_target(&options.target)?;
     let metadata = cargo_metadata(root, options)?;
     let package = resolve_selection(root, &metadata, options)?;
-    let target_dir = metadata_target_dir(&metadata)?;
-    let profile_dir = match options.profile.as_str() {
-        "dev" | "test" => "debug",
-        "bench" => "release",
-        other => other,
-    };
-    let elf_name = match package.payload_kind {
-        PayloadKind::Binary => package.target_name.clone(),
-        PayloadKind::Staticlib => format!("lib{}.elf", package.target_name.replace('-', "_")),
-    };
-    let relative_elf = Path::new(&options.target).join(profile_dir).join(elf_name);
-    let package_slug = package_slug(&package.display_name);
-    let artifact_name = format!("{package_slug}-{}", package.version);
-    let artifact_root = target_dir.join("vescpkg");
-    let output_dir = artifact_root.join(&artifact_name);
-    if output_dir.parent() != Some(artifact_root.as_path()) {
-        return Err(BuildError(
-            "package artifact escaped its output root".to_owned(),
-        ));
-    }
-    let elf_path = package_elf_path(
-        &target_dir,
-        &relative_elf,
-        &output_dir,
-        &package.name,
-        options,
-    );
-    let staged_matches =
-        staged_artifacts_match_stamp(&output_dir, &package.name, options, &elf_path);
-    let flat_bin_path = staged_matches.then(|| output_dir.join("src/package_lib.bin"));
-    let vescpkg_path = staged_matches.then(|| output_dir.join(format!("{artifact_name}.vescpkg")));
+    require_buildable_payload(&package)?;
+    existing_artifacts(metadata.target_directory.as_std_path(), &package, options)
+}
+
+#[cfg(feature = "cli")]
+fn existing_artifacts(
+    target_dir: &Path,
+    package: &PackageMetadata,
+    options: &BuildOptions,
+) -> Result<PackageArtifactPaths, BuildError> {
+    let output_dir = target_dir
+        .join("vescpkg")
+        .join(package_artifact_name(package));
+    let (elf_path, flat_bin_path, vescpkg_path) =
+        match stamped_artifact_paths(&output_dir, &package.name, &package.target_name, options) {
+            Some((elf, flat, archive)) => (elf, Some(flat), Some(archive)),
+            None if package.multiple_payloads => {
+                return Err(BuildError(format!(
+                    "no matching build for target `{}`. Build the selected target first.",
+                    package.target_name
+                )));
+            }
+            // A plain Cargo build can produce an ELF with no VESC archive.
+            None => {
+                let profile = match options.profile.as_str() {
+                    "dev" | "test" => "debug",
+                    "bench" => "release",
+                    other => other,
+                };
+                let name = match package.payload_kind {
+                    PayloadKind::Binary => package.target_name.clone(),
+                    PayloadKind::Staticlib => {
+                        format!("lib{}.elf", package.target_name.replace('-', "_"))
+                    }
+                    PayloadKind::Cdylib => return Err(unsupported_cdylib_error(package)),
+                };
+                (
+                    target_dir.join(&options.target).join(profile).join(name),
+                    None,
+                    None,
+                )
+            }
+        };
     Ok(PackageArtifactPaths {
-        package_name: package.name,
-        display_name: package.display_name,
+        package_name: package.name.clone(),
+        display_name: package.display_name.clone(),
         elf_path,
         flat_bin_path,
         vescpkg_path,
     })
-}
-
-fn metadata_target_dir(metadata: &Value) -> Result<PathBuf, BuildError> {
-    metadata["target_directory"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| BuildError("Cargo metadata has no target directory".to_owned()))
 }
 
 fn cargo_build(
@@ -1019,14 +1217,13 @@ fn cargo_build(
     let mut command =
         cargo_build_command_with_target_dir(root, options, package, nested_cargo_target_dir)?;
     let output = command_output(&mut command)?;
-    let (payload, out_dir) = output
-        .stdout
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .fold((None, None), |(elf, out_dir), message| {
-            let (message_elf, message_out_dir) = cargo_message_artifacts(&message, package);
-            (message_elf.or(elf), message_out_dir.or(out_dir))
-        });
+    let mut payload = None;
+    let mut out_dir = None;
+    for message in Message::parse_stream(output.stdout.as_slice()) {
+        let (artifact, generated) = cargo_message_artifacts(&message?, package);
+        payload = artifact.or(payload);
+        out_dir = generated.or(out_dir);
+    }
 
     let payload = payload.ok_or_else(|| {
         BuildError(format!(
@@ -1037,6 +1234,7 @@ fn cargo_build(
     let elf = match package.payload_kind {
         PayloadKind::Binary => payload,
         PayloadKind::Staticlib => link_staticlib(&payload, !package.audit_builtins)?,
+        PayloadKind::Cdylib => return Err(unsupported_cdylib_error(package)),
     };
     Ok(CargoArtifacts { elf, out_dir })
 }
@@ -1070,6 +1268,7 @@ fn cargo_build_command_with_target_dir(
     match package.payload_kind {
         PayloadKind::Binary => command.args(["--bin", &package.target_name]),
         PayloadKind::Staticlib => command.arg("--lib"),
+        PayloadKind::Cdylib => return Err(unsupported_cdylib_error(package)),
     };
     if let Some(path) = &options.manifest_path {
         command.args([
@@ -1095,29 +1294,29 @@ fn cargo_build_command_with_target_dir(
 
 #[must_use]
 fn cargo_message_artifacts(
-    message: &Value,
+    message: &Message,
     package: &PackageMetadata,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    let out_dir = (message["reason"] == "build-script-executed"
-        && message["package_id"].as_str() == Some(package.id.as_str()))
-    .then(|| message["out_dir"].as_str())
-    .flatten()
-    .map(PathBuf::from);
-    let payload = (message["reason"] == "compiler-artifact"
-        && message["package_id"].as_str() == Some(package.id.as_str())
-        && message["target"]["name"].as_str() == Some(package.target_name.as_str()))
-    .then(|| match package.payload_kind {
-        PayloadKind::Binary => message["executable"].as_str().map(PathBuf::from),
-        PayloadKind::Staticlib => message["filenames"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .find(|path| Path::new(path).extension().is_some_and(|ext| ext == "a"))
-            .map(PathBuf::from),
-    })
-    .flatten();
-    (payload, out_dir)
+    match message {
+        Message::BuildScriptExecuted(script) if script.package_id.repr == package.id => {
+            (None, Some(script.out_dir.clone().into_std_path_buf()))
+        }
+        Message::CompilerArtifact(artifact)
+            if artifact.package_id.repr == package.id
+                && artifact.target.name == package.target_name =>
+        {
+            let payload = match package.payload_kind {
+                PayloadKind::Binary if artifact.target.is_bin() => artifact.executable.as_ref(),
+                PayloadKind::Staticlib => artifact
+                    .filenames
+                    .iter()
+                    .find(|path| path.extension() == Some("a")),
+                _ => None,
+            };
+            (payload.map(|p| p.as_std_path().to_owned()), None)
+        }
+        _ => (None, None),
+    }
 }
 
 fn link_staticlib(archive: &Path, allow_marked_got: bool) -> Result<PathBuf, BuildError> {
@@ -1175,6 +1374,65 @@ fn package_slug(name: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_metadata(mut raw: Value) -> Metadata {
+    use serde_json::json;
+    let object = raw.as_object_mut().unwrap();
+    object.entry("workspace_root").or_insert(json!("/tmp"));
+    object
+        .entry("target_directory")
+        .or_insert(json!("/tmp/target"));
+    object.entry("version").or_insert(json!(1));
+    let mut members = Vec::new();
+    for pkg in object
+        .entry("packages")
+        .or_insert(json!([]))
+        .as_array_mut()
+        .unwrap()
+    {
+        members.push(pkg["id"].clone());
+        let fields = pkg.as_object_mut().unwrap();
+        fields.entry("version").or_insert(json!("0.1.0"));
+        fields
+            .entry("manifest_path")
+            .or_insert(json!("/tmp/Cargo.toml"));
+        fields.insert("dependencies".into(), json!([]));
+        fields.insert("features".into(), json!({}));
+        for target in pkg["targets"].as_array_mut().unwrap() {
+            target
+                .as_object_mut()
+                .unwrap()
+                .entry("src_path")
+                .or_insert(json!("/tmp/main.rs"));
+        }
+    }
+    raw["workspace_members"] = json!(members);
+    if let Some(nodes) = raw
+        .get_mut("resolve")
+        .and_then(|r| r["nodes"].as_array_mut())
+    {
+        for node in nodes {
+            node["dependencies"] = json!([]);
+            node["features"] = json!([]);
+            for dep in node["deps"].as_array_mut().unwrap() {
+                dep["name"] = dep["pkg"].clone();
+            }
+        }
+    }
+    serde_json::from_value(raw).expect("Cargo metadata fixture")
+}
+
+#[cfg(test)]
+fn select_package(metadata: &Value, name: &str) -> Result<PackageMetadata, BuildError> {
+    select_payload(
+        Path::new("/tmp"),
+        &fixture_metadata(metadata.clone()),
+        Some(name),
+        None,
+        &TargetSelection::Auto,
+    )
 }
 
 #[cfg(test)]

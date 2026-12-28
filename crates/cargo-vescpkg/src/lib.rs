@@ -23,6 +23,9 @@ pub mod package_install;
 /// Package install transport implementations and BLE command helpers.
 #[cfg(feature = "cli")]
 pub mod package_transport;
+/// Standalone `cargo vesc` command dispatcher.
+#[cfg(feature = "cli")]
+pub mod vesc;
 /// VESC UART packet encoding, decoding, and checksum helpers.
 #[cfg(feature = "cli")]
 pub mod vesc_uart;

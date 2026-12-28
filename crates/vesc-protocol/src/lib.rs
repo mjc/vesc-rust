@@ -9,7 +9,7 @@
 //! example smoke-test protocols are gated behind opt-in Cargo features.
 
 #![no_std]
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unused_extern_crates)]
 // Embedded package code has no unwinder or operator console. Reject explicit
 // crash paths in production while still allowing ordinary assertions in tests.

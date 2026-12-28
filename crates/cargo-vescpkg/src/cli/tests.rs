@@ -991,6 +991,8 @@ fn parse_args_maps_commands_and_shared_device_flags() {
             build: BuildArgs {
                 package: Some("vesc-example-control-loop-smoke".to_owned()),
                 manifest_path: None,
+                bin: None,
+                lib: false,
                 target: "thumbv7em-none-eabihf".to_owned(),
                 profile: "release".to_owned(),
                 features: None,
@@ -1021,6 +1023,8 @@ fn parse_args_maps_commands_and_shared_device_flags() {
             build: BuildArgs {
                 package: Some("vesc-example-control-loop-smoke".to_owned()),
                 manifest_path: None,
+                bin: None,
+                lib: false,
                 target: "thumbv7em-none-eabihf".to_owned(),
                 profile: "release".to_owned(),
                 features: None,
@@ -1213,6 +1217,8 @@ fn parse_args_maps_deploy_package_and_device_flags() {
             build: BuildArgs {
                 package: Some("vesc-example-loopback".to_owned()),
                 manifest_path: None,
+                bin: None,
+                lib: false,
                 target: "thumbv7em-none-eabihf".to_owned(),
                 profile: "release".to_owned(),
                 features: None,
@@ -1246,6 +1252,8 @@ fn parse_args_maps_deploy_package_and_device_flags() {
             build: BuildArgs {
                 package: Some("vesc-example-loopback".to_owned()),
                 manifest_path: None,
+                bin: None,
+                lib: false,
                 target: "thumbv7em-none-eabihf".to_owned(),
                 profile: "release".to_owned(),
                 features: None,

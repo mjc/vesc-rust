@@ -1,6 +1,6 @@
 //! Integration tests proving standalone package-companion independence.
 
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env::consts::EXE_SUFFIX;

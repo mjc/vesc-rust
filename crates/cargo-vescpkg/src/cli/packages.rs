@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use super::{
     BuildArgs, DeployArgs, ElfAuditArgs, InspectArgs, LispRunAction, PackageEraseArgs,
-    PackageInstallArgs, PackagePackArgs, PackageRunArgs, SizeReportArgs, SizeReportInput,
-    WatchArgs,
+    PackageInstallArgs, PackagePackArgs, PackageRunArgs, ResolveArgs, SizeReportArgs,
+    SizeReportInput, WatchArgs,
 };
 use crate::{build, deploy, elf_audit, package_format, package_install, size_report};
 
@@ -80,6 +80,52 @@ pub(super) fn run_deploy(command: DeployArgs) -> ExitCode {
             eprintln!("deploy failed: {error}");
             ExitCode::from(1)
         }
+    }
+}
+
+pub(super) fn run_resolve(args: ResolveArgs) -> ExitCode {
+    let root = match std::env::current_dir() {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("cargo vescpkg resolve failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let options = build::ResolveOptions {
+        package: args.package,
+        manifest_path: args.manifest_path,
+        target_selection: target_selection(args.bin.as_deref(), args.lib),
+        features: args.features,
+    };
+    match build::resolve_project(&root, &options) {
+        Ok(resolved) => {
+            if args.json {
+                match serde_json::to_string_pretty(&resolved.to_json()) {
+                    Ok(json) => println!("{json}"),
+                    Err(error) => {
+                        eprintln!("cargo vescpkg resolve failed to render JSON: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", resolved.format_text());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("cargo vescpkg resolve failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn target_selection(bin: Option<&str>, lib: bool) -> build::TargetSelection {
+    if let Some(name) = bin {
+        build::TargetSelection::Bin(name.to_owned())
+    } else if lib {
+        build::TargetSelection::Lib
+    } else {
+        build::TargetSelection::Auto
     }
 }
 
@@ -293,6 +339,7 @@ impl PackageBuildPlan {
         Self::from_selection(
             args.package,
             args.manifest_path,
+            target_selection(args.bin.as_deref(), args.lib),
             args.target,
             args.profile,
             args.features,
@@ -304,6 +351,7 @@ impl PackageBuildPlan {
         Self::from_selection(
             args.package.clone(),
             args.manifest_path.clone(),
+            target_selection(args.bin.as_deref(), args.lib),
             args.target.clone(),
             args.profile.clone(),
             args.features.clone(),
@@ -322,6 +370,8 @@ impl PackageBuildPlan {
             SizeReportInput::PackageBuild {
                 package,
                 manifest_path,
+                bin,
+                lib,
                 target,
                 profile,
                 features,
@@ -330,6 +380,7 @@ impl PackageBuildPlan {
                 Self::from_selection(
                     package,
                     manifest_path,
+                    target_selection(bin.as_deref(), lib),
                     target,
                     profile,
                     features,
@@ -343,6 +394,7 @@ impl PackageBuildPlan {
     fn from_selection(
         package: Option<String>,
         manifest_path: Option<PathBuf>,
+        target_selection: build::TargetSelection,
         target: String,
         profile: String,
         features: Option<String>,
@@ -355,6 +407,7 @@ impl PackageBuildPlan {
             profile,
             features,
             compression,
+            target_selection,
         })
     }
 
@@ -620,6 +673,7 @@ pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
         profile: build.profile,
         features: build.features,
         compression,
+        target_selection: target_selection(build.bin.as_deref(), build.lib),
     };
     let root = match std::env::current_dir() {
         Ok(root) => root,
@@ -628,7 +682,7 @@ pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let roots = match build::package_watch_roots(&root, &options) {
+    let mut roots = match build::package_watch_roots(&root, &options) {
         Ok(roots) => roots,
         Err(error) => {
             eprintln!("watch failed to resolve package inputs: {error}");
@@ -684,9 +738,19 @@ pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
         let mut stable = observed;
         loop {
             thread::sleep(poll_interval);
-            match InputSnapshot::capture(&roots) {
-                Ok(next) if next == stable => break,
-                Ok(next) => stable = next,
+            match build::package_watch_roots(&root, &options).and_then(|next_roots| {
+                InputSnapshot::capture(&next_roots)
+                    .map(|snapshot| (next_roots, snapshot))
+                    .map_err(build::BuildError::from)
+            }) {
+                Ok((next_roots, next)) if next == stable => {
+                    roots = next_roots;
+                    break;
+                }
+                Ok((next_roots, next)) => {
+                    roots = next_roots;
+                    stable = next;
+                }
                 Err(error) => {
                     eprintln!("watch failed to inspect package inputs: {error}");
                     stable = snapshot.clone();

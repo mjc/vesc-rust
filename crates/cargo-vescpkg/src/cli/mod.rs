@@ -53,6 +53,9 @@ enum Command {
     /// Check host Rust, ARM toolchain, and companion readiness (offline).
     #[command(display_order = 12)]
     Doctor(doctor::DoctorArgs),
+    /// Resolve package, target entry point, and capabilities from Cargo metadata (offline).
+    #[command(display_order = 14)]
+    Resolve(ResolveArgs),
     /// Discover nearby VESC BLE and USB serial devices (read-only).
     #[command(display_order = 40)]
     Scan(discovery::ScanArgs),
@@ -313,6 +316,28 @@ struct ExtensionsArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
+struct ResolveArgs {
+    /// Cargo package name. Defaults to the current or sole VESC package.
+    #[arg(short = 'p', long)]
+    package: Option<String>,
+    /// Path to `Cargo.toml`.
+    #[arg(long)]
+    manifest_path: Option<PathBuf>,
+    /// Select a specific binary target when a package defines multiple targets.
+    #[arg(long, conflicts_with = "lib")]
+    bin: Option<String>,
+    /// Select the package's library target when a package defines multiple targets.
+    #[arg(long, conflicts_with = "bin")]
+    lib: bool,
+    /// Cargo features to pass to `cargo metadata`.
+    #[arg(long)]
+    features: Option<String>,
+    /// Emit machine-readable JSON instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
 #[group(skip)]
 struct BuildArgs<const EXPLICIT: bool = true> {
     /// Cargo package name. Required for deploy and watch.
@@ -320,6 +345,12 @@ struct BuildArgs<const EXPLICIT: bool = true> {
     package: Option<String>,
     #[arg(long)]
     manifest_path: Option<PathBuf>,
+    /// Select a specific binary target when a package defines multiple targets.
+    #[arg(long, conflicts_with = "lib")]
+    bin: Option<String>,
+    /// Select the package's library target when a package defines multiple targets.
+    #[arg(long, conflicts_with = "bin")]
+    lib: bool,
     #[arg(long, default_value = "thumbv7em-none-eabihf")]
     target: String,
     #[arg(long, default_value = "release")]
@@ -369,6 +400,12 @@ struct ElfAuditArgs {
     package: Option<String>,
     #[arg(long)]
     manifest_path: Option<PathBuf>,
+    /// Select a specific binary target when a package defines multiple targets.
+    #[arg(long, conflicts_with_all = ["lib", "elf"])]
+    bin: Option<String>,
+    /// Select the package's library target when a package defines multiple targets.
+    #[arg(long, conflicts_with_all = ["bin", "elf"])]
+    lib: bool,
     #[arg(long, conflicts_with_all = ["manifest_path", "features", "target", "profile"])]
     elf: Option<PathBuf>,
     #[arg(long, default_value = "thumbv7em-none-eabihf")]
@@ -390,6 +427,12 @@ struct SizeReportArgs {
     package: Option<String>,
     #[arg(long, conflicts_with_all = ["elf", "vescpkg"])]
     manifest_path: Option<PathBuf>,
+    /// Select a specific binary target when a package defines multiple targets.
+    #[arg(long, conflicts_with_all = ["lib", "elf", "vescpkg"])]
+    bin: Option<String>,
+    /// Select the package's library target when a package defines multiple targets.
+    #[arg(long, conflicts_with_all = ["bin", "elf", "vescpkg"])]
+    lib: bool,
     #[arg(long, default_value = "thumbv7em-none-eabihf")]
     target: String,
     #[arg(long, default_value = "release")]
@@ -440,6 +483,8 @@ pub(super) enum SizeReportInput {
     PackageBuild {
         package: Option<String>,
         manifest_path: Option<PathBuf>,
+        bin: Option<String>,
+        lib: bool,
         target: String,
         profile: String,
         features: Option<String>,
@@ -456,6 +501,8 @@ impl SizeReportArgs {
         let Self {
             package,
             manifest_path,
+            bin,
+            lib,
             target,
             profile,
             features,
@@ -464,11 +511,14 @@ impl SizeReportArgs {
             vescpkg,
             ..
         } = self;
-        let has_build_options = build || manifest_path.is_some() || features.is_some();
+        let has_build_options =
+            build || manifest_path.is_some() || features.is_some() || bin.is_some() || lib;
         match (elf, vescpkg) {
             (None, None) => Ok(SizeReportInput::PackageBuild {
                 package,
                 manifest_path,
+                bin,
+                lib,
                 target,
                 profile,
                 features,
@@ -599,6 +649,7 @@ fn run_command(command: Command) -> ExitCode {
     match command {
         Command::Extensions(args) => extensions::run_discovery(args.json),
         Command::Doctor(args) => doctor::run_doctor(args),
+        Command::Resolve(args) => packages::run_resolve(args),
         Command::Scan(args) => discovery::run_scan(args),
         Command::Check(args) => packages::run_check(args),
         Command::Build(args) => packages::run_build(args),

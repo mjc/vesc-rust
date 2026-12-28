@@ -5,7 +5,7 @@
 //! expose a bounded status response suitable for a host probe.
 
 #![no_std]
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unsafe_code)]
 #![forbid(unused_extern_crates)]
 // An embedded package cannot unwind or print a useful panic report. Keep

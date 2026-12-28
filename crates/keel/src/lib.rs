@@ -1,6 +1,6 @@
 //! Keel Ride boots armed with output inactive until the rider mounts.
 #![no_std]
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unsafe_code)]
 #![forbid(unused_extern_crates)]
 #![cfg_attr(

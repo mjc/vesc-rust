@@ -1,6 +1,4 @@
 //! Generate VESC package assets from a validated layout built with [`vesc_ui!`].
-#![deny(clippy::pedantic)]
-#![warn(missing_docs)]
 #![cfg_attr(
     not(test),
     deny(

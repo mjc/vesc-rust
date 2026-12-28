@@ -17,6 +17,7 @@ workspace = true
 
 [features]
 test-support = ["vescpkg-rs/test-support"]
+legacy-release-build = ["dep:cargo-vescpkg"]
 
 [dependencies]
 keel-core = { path = "../keel-core" }
@@ -25,7 +26,7 @@ vesc-protocol = { path = "../vesc-protocol" }
 vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "in-place-init", "macros", "math", "panic-never"] }
 
 [build-dependencies]
-cargo-vescpkg = { path = "../cargo-vescpkg", default-features = false }
+cargo-vescpkg = { path = "../cargo-vescpkg", default-features = false, optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 vescpkg-build-support = { path = "../vescpkg-build-support" }
 

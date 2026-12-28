@@ -1,7 +1,5 @@
 //! Declarative package screens and their VESC wire bindings.
 //! Validate a [`UiPackage`] before passing it to a generator.
-#![deny(clippy::pedantic)]
-#![warn(missing_docs)]
 #![cfg_attr(
     not(test),
     deny(
