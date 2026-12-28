@@ -1,14 +1,17 @@
 //! Bare-metal PintV / ADV2 LCM board support on top of [`hk32f030m`].
 //!
-//! Contains zero `unsafe`: all MMIO and Cortex-M0 operations go through
-//! compile-time SWD-checked [`hk32f030m::hal`] drivers.
+//! Raw MMIO and Cortex-M0 operations stay encapsulated inside [`hk32f030m`];
+//! this module uses compile-time SWD-checked [`hk32f030m::hal`] drivers and
+//! [`PortConfig`] masks, limiting `#[allow(unsafe_code)]` strictly to claiming
+//! bootloader-inherited ZST peripheral handles (`InheritedPeripherals::from_bootloader`,
+//! `Pwm100Hz::inherited`, and `Uart1Ready::inherited`).
 //!
 //! Pinout from `surfdado/floatwheel 5e64fdc21 LCM/Code/Drive` on the
 //! HK32F030MF4P6 TSSOP-20:
 //! - `PA1`: status LED (active-low)
 //! - `PA2`: power latch (active-high)
 //! - `PA3`: buzzer (active-high)
-//! - `PB4`: headlight/taillight PWM (`TIM1_CH2` `AF3`)
+//! - `PB4`: headlight/taillight PWM (`TIM1_CH2N` `AF3`)
 //! - `PB5`: `SWCLK` (strictly preserved)
 //! - `PC3`: power button (active-low, internal pull-up)
 //! - `PC4`: `ADC1` input (`AF7` analog)
@@ -35,10 +38,8 @@ use hk32f030m::hal::{
     usart::{RxPoll, Uart1Ready},
     ws2812,
 };
-use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE};
-use hk32f030m::{
-    AhbClocks, AlternateFunction, Apb2Clocks, GpioPin, OutputSpeed, OutputType, PinMode, Pull,
-};
+use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, Pin, PortConfig};
+use hk32f030m::{AhbClocks, AlternateFunction, Apb2Clocks, OutputSpeed, OutputType, PinMode, Pull};
 use lcm_core::MAX_FRAME;
 use vesc_protocol::push_short_frame_byte;
 
@@ -118,24 +119,55 @@ pub type HeadlightRev = ActiveHigh<BoardOutput<GPIOC_BASE, 6>>;
 /// Forward headlight/taillight direction output on `PC7`.
 pub type HeadlightFwd = ActiveHigh<BoardOutput<GPIOC_BASE, 7>>;
 
-const PA1: GpioPin = GpioPin::new(1); // status LED (active-low)
-const PA2: GpioPin = GpioPin::new(2); // power latch (active-high)
-const PA3: GpioPin = GpioPin::new(3); // buzzer (active-high)
-const PB4: GpioPin = GpioPin::new(4); // headlight/taillight PWM (TIM1_CH2 AF3)
-const PC3: GpioPin = GpioPin::new(3); // power button (active-low, pull-up)
-const PC4: GpioPin = GpioPin::new(4); // ADC1 input (AF7 analog)
-const PC5: GpioPin = GpioPin::new(5); // charge MOSFET (strictly LOW)
-const PC6: GpioPin = GpioPin::new(6); // reverse headlight direction
-const PC7: GpioPin = GpioPin::new(7); // forward headlight direction
-const PD1: GpioPin = GpioPin::new(1); // USART1 TX (AF1)
-const PD2: GpioPin = GpioPin::new(2); // ADC1 input (AF7 analog)
-const PD3: GpioPin = GpioPin::new(3); // ADC1 input (AF7 analog)
-const PD4: GpioPin = GpioPin::new(4); // WS2812 status bar
-const PD6: GpioPin = GpioPin::new(6); // USART1 RX (AF1)
+const PA1: Pin<GPIOA_BASE, 1> = Pin::new(); // status LED (active-low)
+const PA2: Pin<GPIOA_BASE, 2> = Pin::new(); // power latch (active-high)
+const PC5: Pin<GPIOC_BASE, 5> = Pin::new(); // charge MOSFET (strictly LOW)
+const PC6: Pin<GPIOC_BASE, 6> = Pin::new(); // reverse headlight direction
+const PC7: Pin<GPIOC_BASE, 7> = Pin::new(); // forward headlight direction
+const PD4: Pin<GPIOD_BASE, 4> = Pin::new(); // WS2812 status bar
 
 const AF_USART1: AlternateFunction = AlternateFunction::Af1;
 const AF_TIM1: AlternateFunction = AlternateFunction::Af3;
 const AF_ADC1: AlternateFunction = AlternateFunction::Af7;
+
+/// `GPIOA`: `PA1` status LED, `PA2` power latch, `PA3` buzzer (all outputs).
+const PORT_A: PortConfig<GPIOA_BASE> = PortConfig::empty()
+    .mode::<1>(PinMode::Output)
+    .mode::<2>(PinMode::Output)
+    .mode::<3>(PinMode::Output);
+
+/// `GPIOB`: `PB4` `TIM1_CH2N` (`AF3`); `PB5` (`SWCLK`) preserved at compile time.
+const PORT_B: PortConfig<GPIOB_BASE> = PortConfig::empty()
+    .alternate::<4>(AF_TIM1)
+    .mode::<4>(PinMode::AlternateFunction);
+
+/// `GPIOC`: `PC3` power button (pull-up input), `PC4` `ADC1` (`AF7` analog),
+/// `PC5` charge MOSFET (output, kept LOW), `PC6`/`PC7` headlight directions (outputs).
+const PORT_C: PortConfig<GPIOC_BASE> = PortConfig::empty()
+    .pull::<3>(Pull::Up)
+    .mode::<3>(PinMode::Input)
+    .alternate::<4>(AF_ADC1)
+    .mode::<4>(PinMode::Analog)
+    .mode::<5>(PinMode::Output)
+    .mode::<6>(PinMode::Output)
+    .mode::<7>(PinMode::Output);
+
+/// `GPIOD`: `PD1`/`PD6` `USART1` (`AF1`, TX push-pull / RX open-drain),
+/// `PD2`/`PD3` `ADC1` (`AF7` analog), `PD4` WS2812 (medium-speed output);
+/// `PD5` (`SWDIO`) preserved at compile time.
+const PORT_D: PortConfig<GPIOD_BASE> = PortConfig::empty()
+    .alternate::<1>(AF_USART1)
+    .otype::<1>(OutputType::PushPull)
+    .mode::<1>(PinMode::AlternateFunction)
+    .alternate::<2>(AF_ADC1)
+    .mode::<2>(PinMode::Analog)
+    .alternate::<3>(AF_ADC1)
+    .mode::<3>(PinMode::Analog)
+    .speed::<4>(OutputSpeed::Medium)
+    .mode::<4>(PinMode::Output)
+    .alternate::<6>(AF_USART1)
+    .otype::<6>(OutputType::OpenDrain)
+    .mode::<6>(PinMode::AlternateFunction);
 
 /// Compile-time board profile ZST for the linked app slot.
 #[cfg(feature = "adv2")]
@@ -248,20 +280,10 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
 
     // PC3: power button (pull-up input); PC4: ADC1 (AF7 analog);
     // PC5: charge MOSFET (LOW); PC6/PC7: front/rear lights (LOW).
-    gpio.configure_pupdr::<GPIOC_BASE, { PC3.mode_mask() }, { PC3.pull(Pull::Up) }>();
+    gpio.configure_pupdr::<GPIOC_BASE, { PORT_C.pupdr().clear() }, { PORT_C.pupdr().set() }>();
     gpio::reset_pins::<GPIOC_BASE, { PC5.bit() | PC6.bit() | PC7.bit() }>();
-    gpio.configure_afrl::<GPIOC_BASE, { PC4.afr_mask() }, { PC4.afr(AF_ADC1) }>();
-    gpio.configure_moder::<
-        GPIOC_BASE,
-        { PC3.mode_mask() | PC4.mode_mask() | PC5.mode_mask() | PC6.mode_mask() | PC7.mode_mask() },
-        {
-            PC3.mode(PinMode::Input)
-                | PC4.mode(PinMode::Analog)
-                | PC5.mode(PinMode::Output)
-                | PC6.mode(PinMode::Output)
-                | PC7.mode(PinMode::Output)
-        },
-    >();
+    gpio.configure_afrl::<GPIOC_BASE, { PORT_C.afrl().clear() }, { PORT_C.afrl().set() }>();
+    gpio.configure_moder::<GPIOC_BASE, { PORT_C.moder().clear() }, { PORT_C.moder().set() }>();
 
     // Wait for physical power button on cold start unless built for bench-ota.
     #[cfg(not(feature = "bench-ota"))]
@@ -276,48 +298,23 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
     // Atomically set PA1 (status LED off) and PA2 (power latch on),
     // then configure PA1..PA3 as push-pull outputs.
     gpio::set_pins::<GPIOA_BASE, { PA1.bit() | PA2.bit() }>();
-    gpio.configure_moder::<
-        GPIOA_BASE,
-        { PA1.mode_mask() | PA2.mode_mask() | PA3.mode_mask() },
-        { PA1.mode(PinMode::Output) | PA2.mode(PinMode::Output) | PA3.mode(PinMode::Output) },
-    >();
+    gpio.configure_moder::<GPIOA_BASE, { PORT_A.moder().clear() }, { PORT_A.moder().set() }>();
 
     let clocks = clock::init_hsi32();
 
     // PB4: TIM1_CH2N (AF3); PB5 (SWCLK) preserved and enforced at compile time.
-    gpio.configure_afrl::<GPIOB_BASE, { PB4.afr_mask() }, { PB4.afr(AF_TIM1) }>();
-    gpio.configure_moder::<
-        GPIOB_BASE,
-        { PB4.mode_mask() },
-        { PB4.mode(PinMode::AlternateFunction) },
-    >();
+    gpio.configure_afrl::<GPIOB_BASE, { PORT_B.afrl().clear() }, { PORT_B.afrl().set() }>();
+    gpio.configure_moder::<GPIOB_BASE, { PORT_B.moder().clear() }, { PORT_B.moder().set() }>();
     let _pwm = clocks.start_pwm100hz();
 
     // PD1/PD6: USART1 (AF1); PD2/PD3: ADC1 (AF7 analog); PD4: WS2812 LOW.
     // PD5 (SWDIO) preserved and enforced at compile time.
     gpio::reset_pins::<GPIOD_BASE, { PD4.bit() }>();
-    gpio.configure_afrl::<
-        GPIOD_BASE,
-        { PD1.afr_mask() | PD2.afr_mask() | PD3.afr_mask() | PD6.afr_mask() },
-        { PD1.afr(AF_USART1) | PD2.afr(AF_ADC1) | PD3.afr(AF_ADC1) | PD6.afr(AF_USART1) },
-    >();
-    gpio.configure_otyper::<
-        GPIOD_BASE,
-        { PD1.bit() | PD6.bit() },
-        { PD1.otype(OutputType::PushPull) | PD6.otype(OutputType::OpenDrain) },
-    >();
-    gpio.configure_ospeedr::<GPIOD_BASE, { PD4.mode_mask() }, { PD4.speed(OutputSpeed::Medium) }>();
-    gpio.configure_moder::<
-        GPIOD_BASE,
-        { PD1.mode_mask() | PD2.mode_mask() | PD3.mode_mask() | PD4.mode_mask() | PD6.mode_mask() },
-        {
-            PD1.mode(PinMode::AlternateFunction)
-                | PD2.mode(PinMode::Analog)
-                | PD3.mode(PinMode::Analog)
-                | PD4.mode(PinMode::Output)
-                | PD6.mode(PinMode::AlternateFunction)
-        },
-    >();
+    gpio.configure_afrl::<GPIOD_BASE, { PORT_D.afrl().clear() }, { PORT_D.afrl().set() }>();
+    gpio.configure_otyper::<GPIOD_BASE, { PORT_D.otyper().clear() }, { PORT_D.otyper().set() }>();
+    gpio.configure_ospeedr::<GPIOD_BASE, { PORT_D.ospeedr().clear() }, { PORT_D.ospeedr().set() }>(
+    );
+    gpio.configure_moder::<GPIOD_BASE, { PORT_D.moder().clear() }, { PORT_D.moder().set() }>();
 
     let _uart = clocks.start_uart1::<USART1_BAUD>();
     let _tick = clocks.start_millisecond_tick();
@@ -387,3 +384,59 @@ pub fn run_app() -> ! {
         }
     }
 }
+
+const fn assert_port_swd_safe<const PORT: u32>(cfg: PortConfig<PORT>) {
+    use hk32f030m::regs::{is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrh, is_swd_safe_afrl};
+    assert!(is_swd_safe_2bit(
+        PORT,
+        cfg.moder().clear(),
+        cfg.moder().set()
+    ));
+    assert!(is_swd_safe_1bit(
+        PORT,
+        cfg.otyper().clear(),
+        cfg.otyper().set()
+    ));
+    assert!(is_swd_safe_2bit(
+        PORT,
+        cfg.ospeedr().clear(),
+        cfg.ospeedr().set()
+    ));
+    assert!(is_swd_safe_2bit(
+        PORT,
+        cfg.pupdr().clear(),
+        cfg.pupdr().set()
+    ));
+    assert!(is_swd_safe_afrl(PORT, cfg.afrl().clear(), cfg.afrl().set()));
+    assert!(is_swd_safe_afrh(PORT, cfg.afrh().clear(), cfg.afrh().set()));
+}
+
+const _: () = {
+    assert!(PORT_A.moder().clear() == 0x00fc && PORT_A.moder().set() == 0x0054);
+    assert!(PORT_A.otyper().is_empty() && PORT_A.ospeedr().is_empty());
+    assert!(PORT_A.pupdr().is_empty() && PORT_A.afrl().is_empty() && PORT_A.afrh().is_empty());
+    assert_port_swd_safe(PORT_A);
+
+    assert!(PORT_B.afrl().clear() == 0x000f_0000 && PORT_B.afrl().set() == 0x0003_0000);
+    assert!(PORT_B.moder().clear() == 0x0300 && PORT_B.moder().set() == 0x0200);
+    assert!(PORT_B.otyper().is_empty() && PORT_B.ospeedr().is_empty());
+    assert!(PORT_B.pupdr().is_empty() && PORT_B.afrh().is_empty());
+    assert_port_swd_safe(PORT_B);
+
+    assert!(PORT_C.pupdr().clear() == 0x00c0 && PORT_C.pupdr().set() == 0x0040);
+    assert!(PORT_C.afrl().clear() == 0x000f_0000 && PORT_C.afrl().set() == 0x0007_0000);
+    assert!(PORT_C.moder().clear() == 0xffc0 && PORT_C.moder().set() == 0x5700);
+    assert!(PORT_C.otyper().is_empty() && PORT_C.ospeedr().is_empty() && PORT_C.afrh().is_empty());
+    assert!(PORT_C.moder().clear() & PC5.mode_mask() == PC5.mode_mask());
+    assert!(PORT_C.moder().set() & PC5.mode_mask() == PC5.mode(PinMode::Output));
+    assert!(PORT_C.pupdr().clear() & PC5.mode_mask() == 0);
+    assert!(PORT_C.afrl().clear() & PC5.afr_mask() == 0);
+    assert_port_swd_safe(PORT_C);
+
+    assert!(PORT_D.afrl().clear() == 0x0f00_fff0 && PORT_D.afrl().set() == 0x0100_7710);
+    assert!(PORT_D.otyper().clear() == 0x0042 && PORT_D.otyper().set() == 0x0040);
+    assert!(PORT_D.ospeedr().clear() == 0x0300 && PORT_D.ospeedr().set() == 0x0100);
+    assert!(PORT_D.moder().clear() == 0x33fc && PORT_D.moder().set() == 0x21f8);
+    assert!(PORT_D.pupdr().is_empty() && PORT_D.afrh().is_empty());
+    assert_port_swd_safe(PORT_D);
+};
