@@ -302,12 +302,12 @@ pub(crate) fn verify_components(
     let _ = key;
     let (fields, _) = manifest.split_first_chunk::<MANIFEST_FIELDS_LEN>()?;
     let (version, size) = parse_manifest_header(slot, fields)?;
-    let start = slot.base();
     let msp = read_u32_le_from_array::<APP_BODY_SIZE, 0>(body);
     let reset = read_u32_le_from_array::<APP_BODY_SIZE, RESET_VECTOR_OFFSET>(body);
+    let reset_offset = (reset & !1).wrapping_sub(slot.base());
     if msp != INITIAL_MSP
         || reset & 1 == 0
-        || !(start + VECTORS_LEN_U32..=start + size - 2).contains(&(reset & !1))
+        || !(VECTORS_LEN_U32..=size - 2).contains(&reset_offset)
         || image_crc(fields, body) != commit_crc
     {
         return None;

@@ -273,12 +273,7 @@ mod target {
         };
 
         // Always re-read flash after maintenance rather than reusing a pre-maintenance scan.
-        let target = match inspect_slots(key, flash_slots()) {
-            BootCandidates::Two { fallback, .. } if prefer_fallback => Some((fallback.id(), false)),
-            BootCandidates::Two { primary, .. } => Some((primary.id(), true)),
-            BootCandidates::One(primary) => Some((primary.id(), false)),
-            BootCandidates::Empty => None,
-        };
+        let target = select_boot_target(key, prefer_fallback);
         // Freeze GPIOA/GPIOB pin modes (and attempt C/D where supported) until reset.
         // Fail closed to `power_off()` if `GPIOA`/`GPIOB` fail `LCKK` verification.
         if let Some((slot, arm_watchdog, locked)) = target.and_then(|(slot, arm_watchdog)| {
@@ -289,5 +284,15 @@ mod target {
             boot_slot(locked, slot, arm_watchdog);
         }
         power_off(&periph.pwm)
+    }
+
+    #[inline(never)]
+    fn select_boot_target(key: &[u8; 32], prefer_fallback: bool) -> Option<(SlotId, bool)> {
+        match inspect_slots(key, flash_slots()) {
+            BootCandidates::Two { fallback, .. } if prefer_fallback => Some((fallback.id(), false)),
+            BootCandidates::Two { primary, .. } => Some((primary.id(), true)),
+            BootCandidates::One(primary) => Some((primary.id(), false)),
+            BootCandidates::Empty => None,
+        }
     }
 }
