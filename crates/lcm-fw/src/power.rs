@@ -64,17 +64,15 @@ impl Shutdown {
             self.hold = ShutdownHold::Disarmed;
             return false;
         }
-        match self.hold {
-            ShutdownHold::Disarmed => false,
-            ShutdownHold::Armed { held_samples } => {
-                let next = held_samples + 1;
-                if next >= SHUTDOWN_HOLD_SAMPLES {
-                    return true;
-                }
-                self.hold = ShutdownHold::Armed { held_samples: next };
-                false
-            }
+        let ShutdownHold::Armed { held_samples } = self.hold else {
+            return false;
+        };
+        let next = held_samples + 1;
+        if next >= SHUTDOWN_HOLD_SAMPLES {
+            return true;
         }
+        self.hold = ShutdownHold::Armed { held_samples: next };
+        false
     }
 
     /// Require a released button followed by 31 fresh parked samples.

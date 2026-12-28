@@ -153,12 +153,11 @@ impl GaugeThresholds {
     #[inline]
     #[must_use]
     pub fn classify(&self, decivolts: u16) -> BatteryGauge {
-        let mut tier = 0u8;
-        for &min_dv in &self.minimum_dv {
-            if decivolts >= min_dv {
-                tier += 1;
-            }
-        }
+        let tier = self
+            .minimum_dv
+            .iter()
+            .take_while(|&&min_dv| decivolts >= min_dv)
+            .count();
         match tier {
             0 => BatteryGauge {
                 zone: BatteryZone::Critical,
@@ -174,7 +173,7 @@ impl GaugeThresholds {
             },
             _ => BatteryGauge {
                 zone: BatteryZone::Normal,
-                pixels: tier - 1,
+                pixels: u8::try_from(tier - 1).unwrap_or(10),
             },
         }
     }

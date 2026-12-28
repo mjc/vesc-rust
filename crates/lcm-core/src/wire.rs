@@ -120,14 +120,12 @@ impl Telemetry {
     #[inline(always)]
     #[must_use]
     pub const fn is_safe_parked_for_shutdown(&self) -> bool {
-        match (self.source, self.state) {
-            (Source::Refloat, Some(state)) => {
-                is_safe_parked_flags(state, self.motion, self.pads == 0, self.handtest)
-                    && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
-                    && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
-            }
-            (Source::Vesc, _) | (Source::Refloat, None) => false,
-        }
+        let (Source::Refloat, Some(state)) = (self.source, self.state) else {
+            return false;
+        };
+        is_safe_parked_flags(state, self.motion, self.pads == 0, self.handtest)
+            && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
+            && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
     }
 }
 
