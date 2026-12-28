@@ -11,12 +11,13 @@ use crate::regs::{BaudDivider, FLASH_CTRL_BASE, RCC_BASE, SysTickReload, flash, 
 /// Zero-sized proof that the HK32F030M system clock (`HCLK = PCLK`) is running
 /// on 32 MHz HSI (`RCC_CFGR.SWS` verified) with 2 conservative flash wait states.
 ///
-/// Factory HSI trim (`0x1FFF_F820`) is applied when its low halfword is
-/// non-zero and its two halfwords have no overlapping set bits
-/// (`(trim & 0xffff) != 0 && (trim & (trim >> 16)) == 0`); otherwise the reset
-/// default `HSITRIM` value is retained. This rejects blank `0x0000_0000` words
-/// while preserving current verified hardware behavior until vendor silicon
-/// encoding is confirmed (an exact complement check would be
+/// Factory HSI trim (`0x1FFF_F820`) is applied when
+/// [`rcc::has_non_overlapping_hsi_trim`] holds (non-zero 11-bit `HSITRIM`
+/// value `(trim & CR_HSITRIM_VALUE_MASK) != 0` and no overlapping bits across
+/// low/high halfwords); otherwise the reset default `HSITRIM` value is
+/// retained. This rejects blank `0x0000_0000` and upper-bit-only words while
+/// preserving verified hardware behavior until vendor silicon encoding is
+/// confirmed (an exact complement check would be
 /// `(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
 ///
 /// Required by [`Self::start_millisecond_tick`], [`Self::start_uart1`], and
