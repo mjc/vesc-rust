@@ -1,5 +1,5 @@
 //! Pure display targets. Hardware PWM, LED timing and beeper cadence are separate.
-use crate::{Board, Motion, Telemetry};
+use crate::{BatteryZone, Board, Motion, Telemetry};
 
 /// Number of pixels on the LCM status bar.
 const BAR_PIXELS: usize = 10;
@@ -17,10 +17,6 @@ const DUTY_BAR_MIN: u8 = 70;
 const DUTY_ALARM_SET: u8 = 90;
 /// Duty percentage below which the latched alarm clears (hysteresis).
 const DUTY_ALARM_CLEAR: u8 = 85;
-/// Battery percentage threshold for the critical red bar.
-const BATTERY_CRITICAL_MAX: u8 = 5;
-/// Battery percentage threshold for the low amber bar.
-const BATTERY_LOW_MAX: u8 = 15;
 
 // Exact fixed-point multiply-shift helpers keep 32-bit software division
 // (`u32_div_rem`) out of Cortex-M0 images.
@@ -39,12 +35,6 @@ const fn scale_percent_to_u8(percent: u8) -> u8 {
 #[inline(always)]
 const fn div_by_10(value: u8) -> usize {
     ((value as u32 * 205) >> 11) as usize
-}
-
-/// Exact `value.div_ceil(10)` for `value in 0..=100`.
-#[inline(always)]
-const fn div_ceil_10(value: u8) -> usize {
-    (((value as u32 + 9) * 205) >> 11) as usize
 }
 
 /// Exact `value / 3` for `value in 0..=255`.
@@ -141,19 +131,19 @@ const fn signed_headlight(magnitude: u8, reverse: bool) -> i8 {
     if reverse { -level } else { level }
 }
 
-/// Select the status-bar pattern for battery percentage when no higher-priority
-/// fault, duty gauge, or parked footpad indicator is active.
+/// Select the status-bar pattern from compile-time pack voltage thresholds when
+/// no higher-priority fault, duty gauge, or parked footpad indicator is active.
 #[inline(always)]
-fn classify_battery_bar(percent: u8, parked: bool) -> BarPattern {
-    let color = match percent {
-        0..=BATTERY_CRITICAL_MAX => BarColor::Red,
-        6..=BATTERY_LOW_MAX => BarColor::Amber,
-        _ if parked => BarColor::White,
-        _ => return BarPattern::Off,
+fn classify_battery_bar(board: Board, decivolts: u16, parked: bool) -> BarPattern {
+    let gauge = board.gauge_thresholds().classify(decivolts);
+    let color = match gauge.zone {
+        BatteryZone::Critical => BarColor::Red,
+        BatteryZone::Low => BarColor::Amber,
+        BatteryZone::Normal if parked => BarColor::White,
+        BatteryZone::Normal => return BarPattern::Off,
     };
-    let count = div_ceil_10(percent);
     BarPattern::Gauge {
-        count: if count == 0 { 1 } else { count },
+        count: usize::from(gauge.pixels),
         color,
     }
 }
@@ -194,7 +184,7 @@ fn classify_bar(board: Board, t: &Telemetry) -> BarPattern {
         }
         Motion::Riding { .. } | Motion::Parked { .. } => {}
     }
-    classify_battery_bar(board.battery(t.decivolts), is_parked(t.motion))
+    classify_battery_bar(board, t.decivolts, is_parked(t.motion))
 }
 
 /// Logical ten-pixel status bar. Each pixel is RGB, prior to GRB serialization.
@@ -290,7 +280,6 @@ mod tests {
     fn fixed_point_helpers_match_exact_integer_division() {
         for p in 0..=100u8 {
             assert_eq!(scale_percent_to_u8(p), (u16::from(p) * 255 / 100) as u8);
-            assert_eq!(div_ceil_10(p), usize::from(p.div_ceil(10)));
         }
         assert_eq!(scale_percent_to_u8(200), 255);
         for v in 0..=255u8 {

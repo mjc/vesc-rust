@@ -37,13 +37,18 @@ fn stock_poll_is_big_endian_and_preserves_handtest() {
 
 #[test]
 fn full_relay_capacity_has_no_command_side_effects() {
-    let mut payload = RUN[2..17].to_vec();
-    payload.extend([0xff; 64]);
-    let full = frame(&payload);
-    assert_eq!(full.len(), MAX_FRAME);
-    assert_eq!(decode(&full), decode(&RUN));
-    payload.push(0);
-    assert!(decode(&frame(&payload)).is_err());
+    for relay_len in [0usize, 1, 64] {
+        let mut payload = RUN[2..17].to_vec();
+        payload.extend(std::iter::repeat_n(0xff, relay_len));
+        let full = frame(&payload);
+        if relay_len == 64 {
+            assert_eq!(full.len(), MAX_FRAME);
+        }
+        assert_eq!(decode(&full), decode(&RUN));
+    }
+    let mut over = RUN[2..17].to_vec();
+    over.extend([0xff; 65]);
+    assert!(decode(&frame(&over)).is_err());
     assert!(decode(&frame(&[36, 101, 26, 1, 2, 3])).is_err());
 }
 
