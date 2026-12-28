@@ -86,8 +86,7 @@ Call `session.disconnect()` explicitly when finished so transport teardown error
 
 ## Isolation from firmware release builds
 
-Companions remain decoupled from both firmware builds and `cargo-vescpkg`:
-
-- Firmware crates (such as [`crates/keel`](../crates/keel)) depend only on target-side crates (`vescpkg-rs`, `vesc-protocol`, domain/protocol `no_std` crates) and build-script packaging (`vescpkg-build-support`, plus `cargo-vescpkg` with `default-features = false`). They never depend on `vescpkg-<namespace>` or `vescpkg-client`.
-- `cargo build --release -p keel` builds `Keel-0.1.0.vescpkg` without compiling `vescpkg-keel` or `vescpkg-client`.
+- `cargo build --release -p keel` builds Keel without the companion or package builder.
+- `cargo vesc build -p keel` creates and audits the installable archive.
+- Scripts that rely on automatic packaging can run `cargo build --release -p keel --features legacy-release-build`. This enables the optional build dependency on `cargo-vescpkg` with CLI features disabled.
 - `vescpkg-client` does not depend on `cargo-vescpkg` or any package-specific crate, and `cargo-vescpkg` does not depend on `keel-protocol` or `refloat-protocol`.

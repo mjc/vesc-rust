@@ -1,4 +1,4 @@
-//! Builds Keel package assets, ARM linker config, and release `.vescpkg` archive.
+//! Builds Keel package assets and ARM linker config.
 
 #![deny(warnings)]
 
@@ -8,6 +8,7 @@ mod build_support;
 fn main() {
     generate_settings_assets();
     vescpkg_build_support::build_current_package();
+    #[cfg(feature = "legacy-release-build")]
     cargo_vescpkg::build_script::build_release_package();
 }
 
