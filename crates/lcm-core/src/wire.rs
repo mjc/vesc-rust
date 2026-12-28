@@ -212,7 +212,7 @@ pub enum Reply {
 /// Validated 54-byte prefix of a VESC `GET_VALUES` response.
 struct ValuesPrefix<'a> {
     bytes: &'a [u8; 54],
-    duty_permille: u16,
+    duty: u8,
     voltage: Decivolts,
 }
 
@@ -233,11 +233,13 @@ fn validate_values(body: &[u8]) -> Result<ValuesPrefix<'_>, Error> {
     if permille > 1000 {
         return Err(Error::Payload);
     }
+    // Exact for permille in 0..=1000 without linking 32-bit division.
+    let duty = u8::try_from((u32::from(permille) * 205) >> 11).unwrap_or(u8::MAX);
     let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([bytes[27], bytes[28]]))
         .ok_or(Error::Payload)?;
     Ok(ValuesPrefix {
         bytes,
-        duty_permille: permille,
+        duty,
         voltage,
     })
 }
@@ -249,8 +251,7 @@ fn decode_values_from_prefix(prefix: ValuesPrefix<'_>) -> VescTelemetry {
     let erpm = i32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
     let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
         Motion::Riding {
-            // Exact for permille in 0..=1000 without linking 32-bit division.
-            duty: u8::try_from((u32::from(prefix.duty_permille) * 205) >> 11).unwrap_or(u8::MAX),
+            duty: prefix.duty,
             inverted: false,
         }
     } else {

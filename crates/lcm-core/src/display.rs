@@ -30,15 +30,19 @@ const FOOTPAD_FADE_END_ERPM: u32 = 475;
 /// Reciprocals `round(255 / fade)` for `fade = 1 + (|erpm| - 250) / 25` over `1..=9`.
 const FOOTPAD_FADE_RECIP: [u8; 9] = [255, 128, 85, 64, 51, 43, 36, 32, 28];
 
-/// Compute proportional brightness for a fractional leading LED (`rem` in `1..=9`),
-/// using multiply-shift (`intensity * rem * 6_554 >> 16`) to avoid linking
+/// Fixed-point Q0.16 representation of `1/10` (`round(65536 / 10)`).
+const TENTH_Q16: u16 = 6_554;
+
+/// Scale one color channel by a Q0.16 factor (`0..=65535`) without linking
 /// `__aeabi_uidiv` on Cortex-M0 and clamping nonzero channels to at least `1`.
 #[inline(always)]
-fn fractional_tenth(intensity: u8, rem: u8) -> u8 {
-    if intensity == 0 || rem == 0 {
+fn scale_q16_nonzero(intensity: u8, scale_q16: u16) -> u8 {
+    if intensity == 0 || scale_q16 == 0 {
         return 0;
     }
-    u8::try_from((u32::from(intensity) * u32::from(rem) * 6_554) >> 16)
+    // `(u8 * u16) >> 16 <= (255 * 65_535) >> 16 == 254`, so `try_from` is
+    // infallible by bit width and LLVM elides the fallback branch.
+    u8::try_from((u32::from(intensity) * u32::from(scale_q16)) >> 16)
         .unwrap_or(u8::MAX)
         .max(1)
 }
@@ -113,10 +117,11 @@ impl BarColor {
 enum BarPattern {
     /// Leave all pixels dark (normal riding with healthy battery and duty < 70%).
     Off,
-    /// Fill `0..count` at full intensity and optionally dim pixel `count` to `rem / 10`.
+    /// Fill `0..count` at full intensity and optionally dim pixel `count` by
+    /// `lead_q16 / 65536` (`0` disables the fractional leading pixel).
     Gauge {
         count: usize,
-        rem: u8,
+        lead_q16: u16,
         color: BarColor,
     },
     /// Light the left (`0..5`) and/or right (`5..10`) footpad zones with ERPM fade scale.
@@ -134,16 +139,16 @@ enum BarPattern {
 fn paint_gauge(
     pixels: &mut [[u8; 3]; BAR_PIXELS],
     count: usize,
-    rem: u8,
+    lead_q16: u16,
     color: BarColor,
     intensity: u8,
 ) {
     let rgb = color.to_rgb(intensity);
     pixels.iter_mut().take(count).for_each(|p| *p = rgb);
-    if rem > 0
+    if lead_q16 != 0
         && let Some(lead) = pixels.get_mut(count)
     {
-        *lead = rgb.map(|c| fractional_tenth(c, rem));
+        *lead = rgb.map(|c| scale_q16_nonzero(c, lead_q16));
     }
 }
 
@@ -152,7 +157,11 @@ impl BarPattern {
     fn paint(self, pixels: &mut [[u8; 3]; BAR_PIXELS], intensity: u8) {
         match self {
             Self::Off => {}
-            Self::Gauge { count, rem, color } => paint_gauge(pixels, count, rem, color, intensity),
+            Self::Gauge {
+                count,
+                lead_q16,
+                color,
+            } => paint_gauge(pixels, count, lead_q16, color, intensity),
             Self::Footpads {
                 left,
                 right,
@@ -214,7 +223,7 @@ fn classify_battery_bar(board: Board, decivolts: u16, parked: bool) -> BarPatter
         0 => {
             return BarPattern::Gauge {
                 count: 1,
-                rem: 0,
+                lead_q16: 0,
                 color: BarColor::Red,
             };
         }
@@ -225,7 +234,7 @@ fn classify_battery_bar(board: Board, decivolts: u16, parked: bool) -> BarPatter
     let full = div_by_10(percent);
     BarPattern::Gauge {
         count: usize::from(full),
-        rem: percent - full * 10,
+        lead_q16: u16::from(percent - full * 10) * TENTH_Q16,
         color,
     }
 }
@@ -244,7 +253,7 @@ fn classify_bar(board: Board, t: &Telemetry, bar_intensity: u8) -> BarPattern {
     if t.fault != 0 {
         return BarPattern::Gauge {
             count: BAR_PIXELS,
-            rem: 0,
+            lead_q16: 0,
             color: BarColor::Red,
         };
     }
@@ -253,7 +262,7 @@ fn classify_bar(board: Board, t: &Telemetry, bar_intensity: u8) -> BarPattern {
     {
         return BarPattern::Gauge {
             count: usize::from(div_by_10(duty.min(100))),
-            rem: 0,
+            lead_q16: 0,
             color: if duty >= DUTY_ALARM_SET {
                 BarColor::Red
             } else {
@@ -378,17 +387,17 @@ mod tests {
     #[test]
     fn fractional_tenth_matches_division_and_keeps_1pct_visible() {
         for intensity in 1..=u8::MAX {
-            assert_eq!(fractional_tenth(intensity, 0), 0);
+            assert_eq!(scale_q16_nonzero(intensity, 0), 0);
             for rem in 1..=9u8 {
                 let expected = (u32::from(intensity) * u32::from(rem) / 10) as u8;
                 assert_eq!(
-                    fractional_tenth(intensity, rem),
+                    scale_q16_nonzero(intensity, u16::from(rem) * TENTH_Q16),
                     expected.max(1),
                     "intensity={intensity}, rem={rem}"
                 );
             }
         }
-        assert_eq!(fractional_tenth(0, 5), 0);
+        assert_eq!(scale_q16_nonzero(0, 5 * TENTH_Q16), 0);
     }
 
     #[test]
@@ -418,7 +427,7 @@ mod tests {
             classify_bar(Board::PintV, &t, bar_intensity),
             BarPattern::Gauge {
                 count: 10,
-                rem: 0,
+                lead_q16: 0,
                 color: BarColor::Red
             }
         );
@@ -428,7 +437,7 @@ mod tests {
             classify_bar(Board::PintV, &t, bar_intensity),
             BarPattern::Gauge {
                 count: 9,
-                rem: 0,
+                lead_q16: 0,
                 color: BarColor::Red
             }
         );
@@ -441,7 +450,7 @@ mod tests {
             classify_bar(Board::PintV, &t, bar_intensity),
             BarPattern::Gauge {
                 count: 7,
-                rem: 0,
+                lead_q16: 0,
                 color: BarColor::Green
             }
         );
@@ -491,7 +500,8 @@ mod tests {
                     *slot = expected_color.to_rgb(intensity);
                 }
                 if rem > 0 {
-                    expected[full] = expected_color.to_rgb(fractional_tenth(intensity, rem));
+                    expected[full] = expected_color
+                        .to_rgb(scale_q16_nonzero(intensity, u16::from(rem) * TENTH_Q16));
                 }
             }
             assert_eq!(
@@ -593,7 +603,7 @@ mod tests {
                     );
                 }
                 None => {
-                    let expected_lead = fractional_tenth(intensity, 5);
+                    let expected_lead = scale_q16_nonzero(intensity, 5 * TENTH_Q16);
                     assert_eq!(lights.pixels[0], [intensity, 0, 0], "erpm={erpm}");
                     assert_eq!(lights.pixels[1], [expected_lead, 0, 0], "erpm={erpm}");
                     assert_eq!(lights.pixels[2..], [[0; 3]; 8], "erpm={erpm}");
