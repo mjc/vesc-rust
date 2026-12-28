@@ -1,7 +1,8 @@
-//! Direct bench UART and Unix-socket updater for the LCM recovery loader.
-use anyhow::{Context, bail, ensure};
+//! Direct 115200-baud UART and `unix:` socket updater for the LCM recovery loader.
+
+use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    CONFIRM, FRAME_START, Key, REQUEST, SendStep, Sender, Slots, provisioned,
+    CONFIRM_LEN, FRAME_START, Key, REQUEST_LEN, SendStep, Sender, Slots, provisioned,
 };
 use std::{
     io::{ErrorKind, Read, Write},
@@ -12,14 +13,14 @@ const BAUD: u32 = 115_200;
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 
-fn transfer(
+pub(super) fn transfer(
     mut port: impl Read + Write,
     key: &Key,
     images: &Slots,
     timeout: Duration,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let deadline = Instant::now() + timeout;
-    let mut window = [0u8; CONFIRM];
+    let mut window = [0u8; CONFIRM_LEN];
     let mut sender = Sender::default();
 
     while Instant::now() < deadline {
@@ -27,7 +28,7 @@ fn transfer(
         // start delimiter. Keep overlapping candidates until a complete 48-byte
         // CONFIRM or trailing 16-byte poll passes validation.
         window.rotate_left(1);
-        match port.read_exact(&mut window[CONFIRM - 1..]) {
+        match port.read_exact(&mut window[CONFIRM_LEN - 1..]) {
             Ok(()) => {}
             Err(err)
                 if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
@@ -40,7 +41,7 @@ fn transfer(
         if window[0] == FRAME_START && sender.confirm(key, images, &window) {
             return Ok(());
         }
-        let poll: &[u8; REQUEST] = window[CONFIRM - REQUEST..].try_into().unwrap();
+        let poll: &[u8; REQUEST_LEN] = window[CONFIRM_LEN - REQUEST_LEN..].try_into().unwrap();
         if poll[0] != FRAME_START {
             continue;
         }
@@ -59,7 +60,12 @@ fn transfer(
 }
 
 /// Serve authenticated recovery pages over a serial port or `unix:` emulator socket.
-pub fn update(port: &str, key: &Key, images: &Slots) -> anyhow::Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if the key is unprovisioned, the port or socket cannot be
+/// opened, the loader rejects the update, or confirmation times out.
+pub fn update(port: &str, key: &Key, images: &Slots) -> Result<()> {
     ensure!(provisioned(key), "device key is unprovisioned");
 
     #[cfg(unix)]
@@ -87,6 +93,3 @@ pub fn update(port: &str, key: &Key, images: &Slots) -> anyhow::Result<()> {
         .with_context(|| format!("failed to open serial port {port}"))?;
     transfer(serial, key, images, SESSION_TIMEOUT)
 }
-
-#[cfg(test)]
-mod tests;

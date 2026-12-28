@@ -10,11 +10,17 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+bitflags = { version = "2.13.2", default-features = false }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
+hex = "0.4"
+ihex = "3"
 lcm-protocol = { path = "../lcm-protocol" }
 probe-rs = { version = "=0.32.0", default-features = false, features = ["builtin-targets"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 serialport = { version = "4.8", default-features = false }
 sha2 = "0.10.9"
 tempfile = "3"
-vescpkg-client = { path = "../vescpkg-client" }
+thiserror = "2.0.21"
+vescpkg-client = { path = "../vescpkg-client", features = ["cli"] }

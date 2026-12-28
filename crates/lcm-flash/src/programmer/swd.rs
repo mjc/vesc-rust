@@ -1,13 +1,10 @@
-//! ST-Link SWD transport for the HK32F030MF4P6 target.
+//! ST-Link SWD transport for the HK32F030MF4P6 target via `probe-rs`.
 
-use crate::bench::OptionBytes;
-use crate::hk32::{
+use crate::chip::{
     FLASH_BASE as HK32_FLASH_BASE, FLASH_OBR_ADDR, FLASH_SIZE as FLASH_LEN,
-    FLASH_WRPR_ADDR as HK32_FLASH_WRPR_ADDR, MemoryArea, OPT_BYTES_BASE,
-    SRAM_BASE as HK32_SRAM_BASE, SRAM_END as HK32_SRAM_END, classify_range,
+    FLASH_WRPR_ADDR as HK32_FLASH_WRPR_ADDR, MemoryArea, OptionBytes, SRAM_BASE as HK32_SRAM_BASE,
+    SRAM_END as HK32_SRAM_END, classify_range,
 };
-use std::time::Duration;
-
 use anyhow::{Context, Result, bail, ensure};
 use probe_rs::config::{
     CoreType, MemoryRange, MemoryRegion, NvmRegion, RamRegion, RawFlashAlgorithm, Registry,
@@ -17,6 +14,7 @@ use probe_rs::probe::list::{Accessibility, Lister, ProbeListItem};
 use probe_rs::probe::stlink::StLinkFactory;
 use probe_rs::probe::{DebugProbeInfo, DebugProbeSelector, WireProtocol};
 use probe_rs::{MemoryInterface, Permissions, Session, Target};
+use std::time::Duration;
 
 const TARGET_NAME: &str = "HK32F030MF4P6";
 const CORE_NAME: &str = "main";
@@ -31,7 +29,7 @@ const SRAM_NAME: &str = "SRAM";
 const SRAM_BASE: u64 = HK32_SRAM_BASE as u64;
 const SRAM_END: u64 = HK32_SRAM_END as u64;
 const FLASH_WRPR_ADDR: u64 = HK32_FLASH_WRPR_ADDR as u64;
-const OPT_BYTES_START: u64 = OPT_BYTES_BASE as u64;
+const OPT_BYTES_START: u64 = crate::chip::OPT_BYTES_BASE as u64;
 
 fn overlaps_forbidden_nvm(start: u64, end: u64) -> Option<&'static str> {
     match classify_range(start, end) {
@@ -45,7 +43,7 @@ fn overlaps_forbidden_nvm(start: u64, end: u64) -> Option<&'static str> {
 const SWD_SPEED_KHZ: u32 = 400;
 const HALT_TIMEOUT: Duration = Duration::from_millis(500);
 
-const STLINK_USB_VID: u16 = 0x0483;
+pub(super) const STLINK_USB_VID: u16 = 0x0483;
 const STLINK_USB_PIDS: &[u16] = &[
     0x3742, // V2-1 (no MSD)
     0x3748, // V2
@@ -60,6 +58,7 @@ const STLINK_USB_PIDS: &[u16] = &[
 ];
 
 /// Lists selector strings for currently attached ST-Link probes only.
+#[must_use]
 pub fn list() -> Vec<String> {
     let probes = Lister::new().list_all();
     stlink_selectors(&probes)
@@ -67,6 +66,11 @@ pub fn list() -> Vec<String> {
 
 /// Validates HK32F030MF4P6 geometry, assembles `hk32f030mxx_16`, and stages an
 /// exact 16,384-byte ordinary flash image at `0x08000000` without hardware access.
+///
+/// # Errors
+///
+/// Returns an error if `image` is not 16 KiB, target geometry fails checks, or
+/// staged writes escape main flash.
 pub fn plan(image: &[u8]) -> Result<()> {
     prepare_plan(image).map(|_| ())
 }
@@ -83,6 +87,11 @@ impl StLink {
     /// `selector` must be `VID:PID:SERIAL` for a known ST-Link VID/PID with an
     /// explicit, nonempty serial number unique among attached ST-Link probes and
     /// no USB interface suffix. No unlock or erase-all permission is granted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `selector` is invalid, no unique accessible probe
+    /// matches, SWD configuration fails, or the target fails core/ID checks.
     pub fn connect(selector: &str) -> Result<Self> {
         let parsed = parse_and_validate_selector(selector)?;
         eprintln!(
@@ -162,7 +171,7 @@ impl StLink {
 // The ST-Link serial identifies the probe, not the board. CPUID excludes
 // other cores. The HK32F030M DFP 1.0.17 SVD gives DEV_ID 3 (shared by
 // multiple parts). Never change target clock gates just to read that ID.
-fn check_identity(cpuid: u32, id: Option<u32>) -> Result<()> {
+pub(super) fn check_identity(cpuid: u32, id: Option<u32>) -> Result<()> {
     ensure!(
         cpuid & 0xff00_fff0 == 0x4100_c200,
         "expected ARM Cortex-M0, got CPUID {cpuid:#010x}"
@@ -173,7 +182,7 @@ fn check_identity(cpuid: u32, id: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-impl crate::Device for StLink {
+impl super::FlashDevice for StLink {
     fn halt(&mut self) -> Result<()> {
         self.session.core(self.core_index)?.halt(HALT_TIMEOUT)?;
         Ok(())
@@ -265,7 +274,7 @@ fn ensure_halted(session: &mut Session, core_index: usize) {
     }
 }
 
-fn stlink_selectors(probes: &[DebugProbeInfo]) -> Vec<String> {
+pub(super) fn stlink_selectors(probes: &[DebugProbeInfo]) -> Vec<String> {
     probes
         .iter()
         .filter(|info| info.is_probe_type::<StLinkFactory>())
@@ -273,7 +282,7 @@ fn stlink_selectors(probes: &[DebugProbeInfo]) -> Vec<String> {
         .collect()
 }
 
-fn parse_and_validate_selector(selector: &str) -> Result<DebugProbeSelector> {
+pub(super) fn parse_and_validate_selector(selector: &str) -> Result<DebugProbeSelector> {
     if selector.is_empty() || selector != selector.trim() {
         bail!("invalid ST-Link selector {selector:?}: must be nonempty with no outer whitespace");
     }
@@ -301,7 +310,10 @@ fn parse_and_validate_selector(selector: &str) -> Result<DebugProbeSelector> {
     }
 }
 
-fn select_unique_stlink(selector: &DebugProbeSelector, probes: &[ProbeListItem]) -> Result<usize> {
+pub(super) fn select_unique_stlink(
+    selector: &DebugProbeSelector,
+    probes: &[ProbeListItem],
+) -> Result<usize> {
     let expected_serial = selector
         .serial_number
         .as_deref()
@@ -336,7 +348,7 @@ fn select_unique_stlink(selector: &DebugProbeSelector, probes: &[ProbeListItem])
     Ok(index)
 }
 
-fn prepare_plan(image: &[u8]) -> Result<(Target, usize, FlashLoader)> {
+pub(super) fn prepare_plan(image: &[u8]) -> Result<(Target, usize, FlashLoader)> {
     if image.len() != FLASH_LEN {
         bail!(
             "firmware image must be exactly {FLASH_LEN} bytes for {TARGET_NAME}, got {} bytes",
@@ -358,7 +370,7 @@ fn prepare_plan(image: &[u8]) -> Result<(Target, usize, FlashLoader)> {
     Ok((target, core_index, loader))
 }
 
-fn load_and_validate_target() -> Result<Target> {
+pub(super) fn load_and_validate_target() -> Result<Target> {
     let registry = Registry::from_builtin_families();
     let mut target = registry
         .get_target_by_name(TARGET_NAME)
@@ -379,7 +391,7 @@ fn load_and_validate_target() -> Result<Target> {
     Ok(target)
 }
 
-fn validate_target(target: &Target) -> Result<()> {
+pub(super) fn validate_target(target: &Target) -> Result<()> {
     if target.name != TARGET_NAME {
         bail!("expected target {TARGET_NAME}, got {}", target.name);
     }
@@ -489,7 +501,7 @@ fn validate_ram_region(target: &Target) -> Result<&RamRegion> {
     Ok(ram)
 }
 
-fn validate_flash_algorithm(target: &Target) -> Result<&RawFlashAlgorithm> {
+pub(super) fn validate_flash_algorithm(target: &Target) -> Result<&RawFlashAlgorithm> {
     let flash_range = FLASH_BASE..FLASH_END;
     let overlapping: Vec<&RawFlashAlgorithm> = target
         .flash_algorithms
@@ -559,12 +571,12 @@ fn validate_assembled_algorithm(assembled: &FlashAlgorithm) -> Result<()> {
     Ok(())
 }
 
-fn validate_staged_loader(loader: &FlashLoader, image: &[u8]) -> Result<()> {
+pub(super) fn validate_staged_loader(loader: &FlashLoader, image: &[u8]) -> Result<()> {
     let chunks: Vec<(u64, &[u8])> = loader.data().collect();
     validate_staged_chunks(&chunks, image)
 }
 
-fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> Result<()> {
+pub(super) fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> Result<()> {
     for &(addr, data) in chunks {
         let end = addr
             .checked_add(data.len() as u64)
@@ -588,4 +600,14 @@ fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod test_consts {
+    pub(crate) const TARGET_NAME: &str = super::TARGET_NAME;
+    pub(crate) const CORE_NAME: &str = super::CORE_NAME;
+    pub(crate) const FLASH_NAME: &str = super::FLASH_NAME;
+    pub(crate) const FLASH_ALGO_NAME: &str = super::FLASH_ALGO_NAME;
+    pub(crate) const FLASH_BASE: u64 = super::FLASH_BASE;
+    pub(crate) const FLASH_END: u64 = super::FLASH_END;
+    pub(crate) const FLASH_LEN: usize = super::FLASH_LEN;
+    pub(crate) const SRAM_BASE: u64 = super::SRAM_BASE;
+    pub(crate) const OPT_BYTES_START: u64 = super::OPT_BYTES_START;
+}

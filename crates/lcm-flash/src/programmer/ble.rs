@@ -1,11 +1,12 @@
 //! BLE OTA updater via the `lcm-bridge` VESC package running on the ESC.
+
 use anyhow::{Context, Result, bail, ensure};
-use lcm_protocol::recovery::{PAGE, SLOT, Slots};
+use lcm_protocol::recovery::{PAGE_SIZE, SLOT_SIZE, Slots};
 use std::{
     thread,
     time::{Duration, Instant},
 };
-use vescpkg_client::{BleSelector, DeviceTarget, VescSession, open_vesc_session};
+use vescpkg_client::{DeviceTarget, VescSession, open_vesc_session};
 
 const CMD_SEND_RAW: u8 = 0x02;
 const CMD_OTA_BEGIN: u8 = 0x10;
@@ -26,10 +27,21 @@ fn exchange(session: &mut VescSession, payload: &[u8]) -> Result<Vec<u8>> {
         .map_err(|err| anyhow::anyhow!("BLE app-data exchange failed: {err}"))
 }
 
-/// Upload one 4 KiB packaged slot to `lcm-bridge` over BLE, arm local UART OTA,
-/// optionally trigger a bench reboot, and wait for the loader's `CONFIRM` frame.
+/// Upload one 4 KiB packaged slot to `lcm-bridge` via `target`, arm local UART
+/// OTA, optionally trigger a bench reboot, and wait for the loader's `CONFIRM`
+/// frame.
+///
+/// # Errors
+///
+/// Returns an error if `slot` or `version` is invalid, connecting fails, the
+/// bridge rejects a command or reports an error, or confirmation times out.
+///
+/// # Panics
+///
+/// Does not panic on well-formed bridge replies; status slice lengths are
+/// checked before conversion.
 pub fn update(
-    device_name: &str,
+    target: &DeviceTarget,
     slot: u8,
     version: u32,
     images: &Slots,
@@ -38,10 +50,9 @@ pub fn update(
     ensure!(slot <= 1, "slot must be 0 or 1");
     ensure!(version != 0, "version must be non-zero");
     let slot_bytes = &images[usize::from(slot)];
-    let target = DeviceTarget::Ble(BleSelector::Name(device_name.to_owned()));
-    eprintln!("Connecting to VESC BLE device {device_name:?}...");
-    let mut session = open_vesc_session(&target)
-        .map_err(|err| anyhow::anyhow!("connect VESC BLE {device_name:?}: {err}"))?;
+    eprintln!("Connecting to VESC device {target:?}...");
+    let mut session = open_vesc_session(target)
+        .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
 
     // 1. Begin OTA session on VESC bridge
     let mut begin = [0u8; 6];
@@ -55,12 +66,12 @@ pub fn update(
     );
 
     // 2. Upload all 32 × 128-byte pages into VESC RAM over BLE
-    let total_pages = SLOT / PAGE;
+    let total_pages = SLOT_SIZE / PAGE_SIZE;
     for page in 0..total_pages {
-        let mut pkt = [0u8; 2 + PAGE];
+        let mut pkt = [0u8; 2 + PAGE_SIZE];
         pkt[0] = CMD_OTA_PAGE;
         pkt[1] = u8::try_from(page)?;
-        pkt[2..].copy_from_slice(&slot_bytes[page * PAGE..(page + 1) * PAGE]);
+        pkt[2..].copy_from_slice(&slot_bytes[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
         let ack = exchange(&mut session, &pkt).with_context(|| format!("CMD_OTA_PAGE {page}"))?;
         ensure!(
             ack == [CMD_OTA_PAGE, pkt[1]],
@@ -78,7 +89,10 @@ pub fn update(
         ack == [CMD_OTA_ARM, 0],
         "bridge rejected CMD_OTA_ARM: {ack:02x?}"
     );
-    eprintln!("Armed VESC bridge for slot {slot} version {version} (CRC-16 {crc:02x?}).");
+    eprintln!(
+        "Armed VESC bridge for slot {slot} version {version} (CRC-16 {}).",
+        hex::encode(crc)
+    );
 
     // 4. Trigger bench-ota app reboot into loader (only until loader starts polling!)
     if trigger_reboot {
@@ -91,12 +105,28 @@ pub fn update(
     }
 
     // 5. Poll OTA status until CONFIRM arrives
+    wait_for_confirm(&mut session, slot, version, trigger_reboot)
+}
+
+fn send_reboot_trigger(session: &mut VescSession) {
+    let mut raw = [0u8; 1 + BENCH_REBOOT_FRAME.len()];
+    raw[0] = CMD_SEND_RAW;
+    raw[1..].copy_from_slice(&BENCH_REBOOT_FRAME);
+    let _ = exchange(session, &raw);
+}
+
+fn wait_for_confirm(
+    session: &mut VescSession,
+    slot: u8,
+    version: u32,
+    trigger_reboot: bool,
+) -> Result<()> {
     let start = Instant::now();
     let deadline = Duration::from_secs(20);
     let mut last_printed = (0xffu8, 0xffu8, 0xffu8);
     let mut reboot_attempts = 1u8;
     while start.elapsed() < deadline {
-        let status = exchange(&mut session, &[CMD_OTA_STATUS]).context("CMD_OTA_STATUS")?;
+        let status = exchange(session, &[CMD_OTA_STATUS]).context("CMD_OTA_STATUS")?;
         ensure!(
             status.len() == 14 && status[0] == CMD_OTA_STATUS,
             "unexpected CMD_OTA_STATUS reply: {status:02x?}"
@@ -115,10 +145,7 @@ pub fn update(
         }
         // If still armed with 0 pages sent, retry the reboot frame (in case the first missed the 25 ms RX window).
         if trigger_reboot && state == OTA_STATE_ARMED && pages_sent == 0 && reboot_attempts < 6 {
-            let mut raw = [0u8; 1 + BENCH_REBOOT_FRAME.len()];
-            raw[0] = CMD_SEND_RAW;
-            raw[1..].copy_from_slice(&BENCH_REBOOT_FRAME);
-            let _ = exchange(&mut session, &raw);
+            send_reboot_trigger(session);
             reboot_attempts += 1;
             eprintln!("Retried bench-ota reboot trigger ({reboot_attempts}/6)...");
         }

@@ -1,44 +1,122 @@
 //! Minimal ARMv6-M (Thumb-1 and 32-bit `BL`) decoder for [`crate::audit`].
 //!
-//! Only the instruction forms relevant to constant propagation, literal-pool
-//! discovery, basic-block boundaries, and MMIO store checks are decoded into
-//! typed variants; everything else maps to [`Insn::Other`] with its exact byte
-//! length (`2` or `4`). Every match arm cites the ARMv6-M Architecture
-//! Reference Manual encoding pattern so raw bitmasks stay confined to this
-//! module.
+//! Cortex-M0 CPUs run 16-bit Thumb-1 instructions (plus a handful of 32-bit
+//! instructions such as `BL`, function call). This decoder only lifts the
+//! instruction forms relevant to:
+//!
+//! - finding PC-relative **literal pools** (constant tables embedded inside
+//!   the instruction stream),
+//! - finding **basic-block** boundaries (branch targets and call sites),
+//! - propagating known register constants and read-modify-write bitmasks, and
+//! - checking memory stores (`STR`/`STRH`/`STRB`/`STMIA`) and helper calls.
+//!
+//! Everything else maps to [`Insn::Other`] with its exact byte length (`2` or
+//! `4`). Every match arm cites the ARMv6-M Architecture Reference Manual
+//! encoding pattern so raw bit-extraction stays confined to this module.
+
+/// One of the 16 ARM Cortex-M0 CPU registers (`r0..=r15`).
+///
+/// Thumb-1 instructions mostly encode the "low" registers `r0..=r7` (3 bits);
+/// special instructions also reach the "high" registers `r8..=r15` (4 bits),
+/// including `SP` (`r13`), `LR` (`r14`, return address), and `PC` (`r15`,
+/// program counter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reg(u8);
+
+impl Reg {
+    /// First argument / scratch register (`r0`).
+    pub(crate) const R0: Self = Self(0);
+    /// Second argument / scratch register (`r1`).
+    pub(crate) const R1: Self = Self(1);
+    /// Third argument / scratch register (`r2`).
+    pub(crate) const R2: Self = Self(2);
+    /// Intra-procedure-call scratch register (`r12`).
+    pub(crate) const R12: Self = Self(12);
+
+    /// Decode a 3-bit low register field (`r0..=r7`).
+    #[inline]
+    pub(crate) const fn low(bits: u16) -> Self {
+        #[allow(clippy::cast_possible_truncation)]
+        Self((bits & 7) as u8)
+    }
+
+    /// Decode a 4-bit full register field (`r0..=r15`).
+    #[inline]
+    pub(crate) const fn any(bits: u16) -> Self {
+        #[allow(clippy::cast_possible_truncation)]
+        Self((bits & 0x0f) as u8)
+    }
+
+    /// Zero-based register index suitable for indexing a 16-element array.
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Bitmask of low registers (`r0..=r7`) used by `POP`, `LDMIA`, and `STMIA`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LowRegList(u8);
+
+impl LowRegList {
+    /// Construct a register list from an 8-bit encoding mask (`bit i == r_i`).
+    #[inline]
+    pub(crate) const fn from_mask(mask: u8) -> Self {
+        Self(mask)
+    }
+
+    /// Return whether `reg` is present in this register list.
+    #[inline]
+    pub(crate) const fn contains(self, reg: Reg) -> bool {
+        reg.0 < 8 && (self.0 & (1 << reg.0)) != 0
+    }
+
+    /// Number of registers selected in this list.
+    #[inline]
+    pub(crate) const fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    /// Iterate over included registers in ascending order (`r0..=r7`).
+    pub(crate) fn iter(self) -> impl Iterator<Item = Reg> {
+        (0u8..8)
+            .filter(move |&idx| (self.0 & (1 << idx)) != 0)
+            .map(Reg)
+    }
+}
 
 /// Shift operation used by immediate shifts (`LSLS`/`LSRS`/`ASRS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShiftOp {
-    /// Logical shift left (`00000`).
+    /// Logical shift left (`00000`): shifts in zeros on the right.
     Lsl,
-    /// Logical shift right (`00001`).
+    /// Logical shift right (`00001`): shifts in zeros on the left.
     Lsr,
-    /// Arithmetic shift right (`00010`).
+    /// Arithmetic shift right (`00010`): preserves the sign bit on the left.
     Asr,
 }
 
 /// Sign- or zero-extension operation (`SXTH`/`SXTB`/`UXTH`/`UXTB`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExtendOp {
-    /// Sign-extend halfword (`SXTH`).
+    /// Sign-extend 16-bit halfword (`SXTH`).
     Sxth,
-    /// Sign-extend byte (`SXTB`).
+    /// Sign-extend 8-bit byte (`SXTB`).
     Sxtb,
-    /// Zero-extend halfword (`UXTH`).
+    /// Zero-extend 16-bit halfword (`UXTH`).
     Uxth,
-    /// Zero-extend byte (`UXTB`).
+    /// Zero-extend 8-bit byte (`UXTB`).
     Uxtb,
 }
 
 /// Memory access width in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
-    /// 8-bit byte access.
+    /// 8-bit byte access (`STRB`/`LDRB`/`LDRSB`).
     Byte,
-    /// 16-bit halfword access.
+    /// 16-bit halfword access (`STRH`/`LDRH`/`LDRSH`).
     Half,
-    /// 32-bit word access.
+    /// 32-bit word access (`STR`/`LDR`).
     Word,
 }
 
@@ -57,37 +135,37 @@ impl Width {
 /// ARMv6-M data-processing (register) ALU operation (`010000_xxxx`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AluOp {
-    /// `ANDS` (`0000`).
+    /// `ANDS` (`0000`): bitwise AND.
     And,
-    /// `EORS` (`0001`).
+    /// `EORS` (`0001`): bitwise XOR.
     Eor,
-    /// `LSLS` (`0010`).
+    /// `LSLS` (`0010`): logical shift left by register.
     Lsl,
-    /// `LSRS` (`0011`).
+    /// `LSRS` (`0011`): logical shift right by register.
     Lsr,
-    /// `ASRS` (`0100`).
+    /// `ASRS` (`0100`): arithmetic shift right by register.
     Asr,
-    /// `ADCS` (`0101`).
+    /// `ADCS` (`0101`): add with carry flag.
     Adc,
-    /// `SBCS` (`0110`).
+    /// `SBCS` (`0110`): subtract with carry flag.
     Sbc,
-    /// `RORS` (`0111`).
+    /// `RORS` (`0111`): rotate right by register.
     Ror,
-    /// `TST` (`1000`, flags only).
+    /// `TST` (`1000`): bitwise AND, updates flags only.
     Tst,
-    /// `RSBS` (`1001`, negate `Rm`).
+    /// `RSBS` (`1001`): negate (`0 - Rm`).
     Rsb,
-    /// `CMP` (`1010`, flags only).
+    /// `CMP` (`1010`): compare, updates flags only.
     Cmp,
-    /// `CMN` (`1011`, flags only).
+    /// `CMN` (`1011`): compare negative, updates flags only.
     Cmn,
-    /// `ORRS` (`1100`).
+    /// `ORRS` (`1100`): bitwise OR.
     Orr,
-    /// `MULS` (`1101`).
+    /// `MULS` (`1101`): 32-bit wrapping multiply.
     Mul,
-    /// `BICS` (`1110`, bit clear `Rdn & !Rm`).
+    /// `BICS` (`1110`): bit clear (`Rdn & !Rm`), common in MMIO register edits.
     Bic,
-    /// `MVNS` (`1111`, bitwise NOT `Rm`).
+    /// `MVNS` (`1111`): bitwise NOT (`!Rm`).
     Mvn,
 }
 
@@ -117,98 +195,106 @@ impl AluOp {
 /// Typed ARMv6-M (Thumb-1 and 32-bit `BL`) instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Insn {
-    /// `MOVS Rd, #imm8` (T1).
-    MovImm { rd: usize, imm: u32 },
+    /// `MOVS Rd, #imm8` (T1): load an 8-bit constant into `rd`.
+    MovImm { rd: Reg, imm: u32 },
     /// `ADDS`/`SUBS Rd, Rn, #imm3` (T1) or `ADDS`/`SUBS Rd, #imm8` (T2).
     AddSubImm {
-        rd: usize,
-        rn: usize,
+        rd: Reg,
+        rn: Reg,
         imm: u32,
         sub: bool,
     },
     /// `ADDS`/`SUBS Rd, Rn, Rm` (T1).
     AddSubReg {
-        rd: usize,
-        rn: usize,
-        rm: usize,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
         sub: bool,
     },
     /// `LSLS`/`LSRS`/`ASRS Rd, Rm, #imm5` (T1).
     ShiftImm {
         op: ShiftOp,
-        rd: usize,
-        rm: usize,
+        rd: Reg,
+        rm: Reg,
         imm: u32,
     },
     /// Register data-processing instruction (A6.2.2).
-    AluReg { op: AluOp, rd: usize, rm: usize },
+    AluReg { op: AluOp, rd: Reg, rm: Reg },
     /// `ADD Rdn, Rm` supporting high registers `r8..=r15` (T2).
-    AddHigh { rd: usize, rm: usize },
+    AddHigh { rd: Reg, rm: Reg },
     /// `MOV Rd, Rm` supporting high registers `r8..=r15` (T1).
-    MovHigh { rd: usize, rm: usize },
-    /// `LDR Rt, [PC, #imm8*4]` (T1); `pool_addr` is `Align(PC+4, 4) + imm`.
-    LdrLiteral { rt: usize, pool_addr: u32 },
-    /// `LDR`/`LDRH`/`LDRB`/`LDRSH`/`LDRSB Rt, [Rn, Rm]` (T1).
+    MovHigh { rd: Reg, rm: Reg },
+    /// `LDR Rt, [PC, #imm8*4]` (T1): load a 32-bit constant from a literal pool.
+    LdrLiteral { rt: Reg, pool_addr: u32 },
+    /// `LDR`/`LDRH`/`LDRB`/`LDRSH`/`LDRSB Rt, [Rn, Rm]` (T1): load from `Rn + Rm`.
     LdrReg {
-        rt: usize,
-        rn: usize,
-        rm: usize,
+        rt: Reg,
+        rn: Reg,
+        rm: Reg,
         width: Width,
     },
-    /// `STR`/`STRH`/`STRB Rt, [Rn, Rm]` (T1).
+    /// `STR`/`STRH`/`STRB Rt, [Rn, Rm]` (T1): store to `Rn + Rm`.
     StrReg {
-        rt: usize,
-        rn: usize,
-        rm: usize,
+        rt: Reg,
+        rn: Reg,
+        rm: Reg,
         width: Width,
     },
-    /// `LDR`/`LDRH`/`LDRB Rt, [Rn, #offset]` (T1); `offset` is scaled by `width`.
+    /// `LDR`/`LDRH`/`LDRB Rt, [Rn, #offset]` (T1): load from `Rn + offset`.
     LdrImm {
-        rt: usize,
-        rn: usize,
+        rt: Reg,
+        rn: Reg,
         offset: u32,
         width: Width,
     },
-    /// `STR`/`STRH`/`STRB Rt, [Rn, #offset]` (T1); `offset` is scaled by `width`.
+    /// `STR`/`STRH`/`STRB Rt, [Rn, #offset]` (T1): store to `Rn + offset`.
     StrImm {
-        rt: usize,
-        rn: usize,
+        rt: Reg,
+        rn: Reg,
         offset: u32,
         width: Width,
     },
-    /// `LDR Rt, [SP, #imm8*4]` (T2).
-    LdrSp { rt: usize },
-    /// `STR Rt, [SP, #imm8*4]` (T2).
-    StrSp { rt: usize },
-    /// `ADR Rd, label` (T1); `addr` is `Align(PC+4, 4) + imm8*4`.
-    Adr { rd: usize, addr: u32 },
-    /// `ADD Rd, SP, #imm8*4` (T1); produces an unknown stack address.
-    AddSpImm { rd: usize },
+    /// `LDR Rt, [SP, #imm8*4]` (T2): load from stack slot (unknown value).
+    LdrSp { rt: Reg },
+    /// `STR Rt, [SP, #imm8*4]` (T2): store to stack slot.
+    StrSp { rt: Reg },
+    /// `ADR Rd, label` (T1): compute a PC-relative address.
+    Adr { rd: Reg, addr: u32 },
+    /// `ADD Rd, SP, #imm8*4` (T1): produces an unknown stack address.
+    AddSpImm { rd: Reg },
     /// `SXTH`/`SXTB`/`UXTH`/`UXTB Rd, Rm` (T1).
-    Extend { op: ExtendOp, rd: usize, rm: usize },
-    /// `POP {reg_mask [, PC]}` (T1).
-    Pop { reg_mask: u8, pop_pc: bool },
-    /// `LDMIA Rn!, {reg_mask}` (T1).
-    Ldmia { rn: usize, reg_mask: u8 },
-    /// `STMIA Rn!, {reg_mask}` (T1).
-    Stmia { rn: usize, reg_mask: u8 },
+    Extend { op: ExtendOp, rd: Reg, rm: Reg },
+    /// `POP {regs [, PC]}` (T1): restore registers from stack (and optionally return).
+    Pop { regs: LowRegList, pop_pc: bool },
+    /// `LDMIA Rn!, {regs}` (T1): load multiple consecutive 32-bit words.
+    Ldmia { rn: Reg, regs: LowRegList },
+    /// `STMIA Rn!, {regs}` (T1): store multiple consecutive 32-bit words.
+    Stmia { rn: Reg, regs: LowRegList },
     /// Conditional branch `B<cond> label` (T1, `cond < 0xE`).
     BranchCond { target: Option<u32> },
     /// Unconditional branch `B label` (T2).
     Branch { target: Option<u32> },
-    /// 32-bit `BL label` (T1).
+    /// 32-bit `BL label` (T1): direct function call.
     BranchLink { target: Option<u32> },
-    /// `BX Rm` or `BLX Rm` (T1).
+    /// `BX Rm` (return / tail jump) or `BLX Rm` (indirect function call).
     BranchExchange { link: bool },
     /// Instruction ignored by dataflow/store tracking (`NOP`, `CMP`, `PUSH`, etc.).
     Other,
+}
+
+/// On Cortex-M0, PC-relative instructions (`LDR literal`, `ADR`) read `PC` as
+/// `(current_instruction_addr + 4)` rounded down to a 4-byte boundary.
+#[inline]
+const fn pc_relative_addr(pc: u32, hw: u16) -> u32 {
+    let imm = (hw & 0xff) as u32 * 4;
+    (pc.wrapping_add(4) & !3).wrapping_add(imm)
 }
 
 /// Return `true` if `hw` is the first halfword of a 32-bit Thumb-2 instruction
 /// (A6.1: `hw[15:11]` in `0b11101..=0b11111`).
 #[inline]
 pub(crate) fn is_thumb32_prefix(hw: u16) -> bool {
-    matches!(hw >> 11, 0b11101..=0b11111)
+    (0b11101..=0b11111).contains(&(hw >> 11))
 }
 
 /// Decode the target address of a 32-bit Thumb `BL` instruction (A6.7.13).
@@ -269,7 +355,7 @@ pub(crate) fn decode(pc: u32, hw1: u16, hw2: Option<u16>) -> (Insn, usize) {
         0x8 => decode_load_store_imm_half(hw1),
         // SP-relative LDR / STR (A6.2.4: 1001_L_ttt_iiiiiiii)
         0x9 => {
-            let rt = usize::from((hw1 >> 8) & 7);
+            let rt = Reg::low(hw1 >> 8);
             if hw1 & 0x0800 != 0 {
                 Insn::LdrSp { rt }
             } else {
@@ -278,14 +364,13 @@ pub(crate) fn decode(pc: u32, hw1: u16, hw2: Option<u16>) -> (Insn, usize) {
         }
         // ADR (1010_0_ddd_iiiiiiii) / ADD Rd, SP, #imm8*4 (1010_1_ddd_iiiiiiii)
         0xa => {
-            let rd = usize::from((hw1 >> 8) & 7);
+            let rd = Reg::low(hw1 >> 8);
             if hw1 & 0x0800 != 0 {
                 Insn::AddSpImm { rd }
             } else {
-                let imm = u32::from(hw1 & 0xff) * 4;
                 Insn::Adr {
                     rd,
-                    addr: (pc.wrapping_add(4) & !3).wrapping_add(imm),
+                    addr: pc_relative_addr(pc, hw1),
                 }
             }
         }
@@ -293,12 +378,12 @@ pub(crate) fn decode(pc: u32, hw1: u16, hw2: Option<u16>) -> (Insn, usize) {
         0xb => decode_misc(hw1),
         // LDMIA / STMIA (A6.7.22 / A6.7.57: 1100_L_nnn_rrrrrrrr)
         0xc => {
-            let rn = usize::from((hw1 >> 8) & 7);
-            let reg_mask = hw1.to_le_bytes()[0];
+            let rn = Reg::low(hw1 >> 8);
+            let regs = LowRegList::from_mask(hw1.to_le_bytes()[0]);
             if hw1 & 0x0800 != 0 {
-                Insn::Ldmia { rn, reg_mask }
+                Insn::Ldmia { rn, regs }
             } else {
-                Insn::Stmia { rn, reg_mask }
+                Insn::Stmia { rn, regs }
             }
         }
         // Conditional branch (A6.7.12: 1101_cccc_iiiiiiii, cond < 0xE); 0xE/0xF = UDF/SVC
@@ -327,8 +412,8 @@ pub(crate) fn decode(pc: u32, hw1: u16, hw2: Option<u16>) -> (Insn, usize) {
 
 fn decode_shift_add_sub(hw: u16) -> Insn {
     let op = (hw >> 11) & 3;
-    let rd = usize::from(hw & 7);
-    let rm = usize::from((hw >> 3) & 7);
+    let rd = Reg::low(hw);
+    let rm = Reg::low(hw >> 3);
     if op == 3 {
         // ADD/SUB register or 3-bit immediate (A6.7.3 / A6.7.65: 00011_I_S_xxx_nnn_ddd)
         let sub = (hw >> 9) & 1 != 0;
@@ -345,7 +430,7 @@ fn decode_shift_add_sub(hw: u16) -> Insn {
             Insn::AddSubReg {
                 rd,
                 rn: rm,
-                rm: usize::from(arg),
+                rm: Reg::low(arg),
                 sub,
             }
         }
@@ -366,7 +451,7 @@ fn decode_shift_add_sub(hw: u16) -> Insn {
 }
 
 fn decode_imm8(hw: u16) -> Insn {
-    let rd = usize::from((hw >> 8) & 7);
+    let rd = Reg::low(hw >> 8);
     let imm = u32::from(hw & 0xff);
     match (hw >> 11) & 3 {
         // MOVS Rd, #imm8 (A6.7.35 T1: 00100_ddd_iiiiiiii)
@@ -393,11 +478,9 @@ fn decode_imm8(hw: u16) -> Insn {
 fn decode_0100(pc: u32, hw: u16) -> Insn {
     // LDR Rt, [PC, #imm8*4] (A6.7.24 T1: 01001_ttt_iiiiiiii)
     if hw & 0xf800 == 0x4800 {
-        let rt = usize::from((hw >> 8) & 7);
-        let imm = u32::from(hw & 0xff) * 4;
         return Insn::LdrLiteral {
-            rt,
-            pool_addr: (pc.wrapping_add(4) & !3).wrapping_add(imm),
+            rt: Reg::low(hw >> 8),
+            pool_addr: pc_relative_addr(pc, hw),
         };
     }
 
@@ -405,14 +488,14 @@ fn decode_0100(pc: u32, hw: u16) -> Insn {
     if hw & 0xfc00 == 0x4000 {
         return Insn::AluReg {
             op: AluOp::from_opcode((hw >> 6) & 0xf),
-            rd: usize::from(hw & 7),
-            rm: usize::from((hw >> 3) & 7),
+            rd: Reg::low(hw),
+            rm: Reg::low(hw >> 3),
         };
     }
 
     // Special data instructions / BX / BLX (A6.2.3: 010001_oo_x_mmmm_xxx)
-    let rm = usize::from((hw >> 3) & 0xf);
-    let rd = usize::from(((hw & 0x80) >> 4) | (hw & 7));
+    let rm = Reg::any(hw >> 3);
+    let rd = Reg::any(((hw & 0x80) >> 4) | (hw & 7));
     match (hw >> 8) & 3 {
         // ADD Rdn, Rm (A6.7.4 T2: 01000100_d_mmmm_ddd)
         0 => Insn::AddHigh { rd, rm },
@@ -428,9 +511,9 @@ fn decode_0100(pc: u32, hw: u16) -> Insn {
 }
 
 fn decode_load_store_reg(hw: u16) -> Insn {
-    let rm = usize::from((hw >> 6) & 7);
-    let rn = usize::from((hw >> 3) & 7);
-    let rt = usize::from(hw & 7);
+    let rm = Reg::low(hw >> 6);
+    let rn = Reg::low(hw >> 3);
+    let rt = Reg::low(hw);
     match (hw >> 9) & 7 {
         // STR Rt, [Rn, Rm] (A6.7.60 T1: 0101000)
         0 => Insn::StrReg {
@@ -485,8 +568,8 @@ fn decode_load_store_imm_word_byte(hw: u16) -> Insn {
         Width::Word
     };
     let offset = u32::from((hw >> 6) & 0x1f) * width.bytes();
-    let rn = usize::from((hw >> 3) & 7);
-    let rt = usize::from(hw & 7);
+    let rn = Reg::low(hw >> 3);
+    let rt = Reg::low(hw);
     if hw & 0x0800 != 0 {
         Insn::LdrImm {
             rt,
@@ -507,8 +590,8 @@ fn decode_load_store_imm_word_byte(hw: u16) -> Insn {
 fn decode_load_store_imm_half(hw: u16) -> Insn {
     // 1000_L_iiiii_nnn_ttt (A6.7.27 / A6.7.62)
     let offset = u32::from((hw >> 6) & 0x1f) * 2;
-    let rn = usize::from((hw >> 3) & 7);
-    let rt = usize::from(hw & 7);
+    let rn = Reg::low(hw >> 3);
+    let rt = Reg::low(hw);
     if hw & 0x0800 != 0 {
         Insn::LdrImm {
             rt,
@@ -537,14 +620,14 @@ fn decode_misc(hw: u16) -> Insn {
         };
         return Insn::Extend {
             op,
-            rd: usize::from(hw & 7),
-            rm: usize::from((hw >> 3) & 7),
+            rd: Reg::low(hw),
+            rm: Reg::low(hw >> 3),
         };
     }
     // POP {registers} (A6.7.48 T1: 1011110_P_rrrrrrrr)
     if hw & 0xfe00 == 0xbc00 {
         return Insn::Pop {
-            reg_mask: hw.to_le_bytes()[0],
+            regs: LowRegList::from_mask(hw.to_le_bytes()[0]),
             pop_pc: hw & 0x0100 != 0,
         };
     }
@@ -575,15 +658,21 @@ mod tests {
     fn decodes_core_alu_and_immediate_forms() {
         assert_eq!(
             decode(0x0800_0010, 0x2048, None),
-            (Insn::MovImm { rd: 0, imm: 0x48 }, 2)
+            (
+                Insn::MovImm {
+                    rd: Reg::R0,
+                    imm: 0x48,
+                },
+                2
+            )
         );
         assert_eq!(
             decode(0x0800_0010, 0x0600, None),
             (
                 Insn::ShiftImm {
                     op: ShiftOp::Lsl,
-                    rd: 0,
-                    rm: 0,
+                    rd: Reg::R0,
+                    rm: Reg::R0,
                     imm: 24,
                 },
                 2
@@ -593,8 +682,8 @@ mod tests {
             decode(0x0800_0010, 0x3010, None),
             (
                 Insn::AddSubImm {
-                    rd: 0,
-                    rn: 0,
+                    rd: Reg::R0,
+                    rn: Reg::R0,
                     imm: 0x10,
                     sub: false,
                 },
@@ -605,8 +694,8 @@ mod tests {
             decode(0x0800_0010, 0x1e41, None),
             (
                 Insn::AddSubImm {
-                    rd: 1,
-                    rn: 0,
+                    rd: Reg::R1,
+                    rn: Reg::R0,
                     imm: 1,
                     sub: true,
                 },
@@ -617,9 +706,9 @@ mod tests {
             decode(0x0800_0010, 0x1881, None),
             (
                 Insn::AddSubReg {
-                    rd: 1,
-                    rn: 0,
-                    rm: 2,
+                    rd: Reg::R1,
+                    rn: Reg::R0,
+                    rm: Reg::R2,
                     sub: false,
                 },
                 2
@@ -630,8 +719,8 @@ mod tests {
             (
                 Insn::AluReg {
                     op: AluOp::Bic,
-                    rd: 1,
-                    rm: 2,
+                    rd: Reg::R1,
+                    rm: Reg::R2,
                 },
                 2
             )
@@ -646,11 +735,23 @@ mod tests {
     fn decodes_high_regs_and_branches() {
         assert_eq!(
             decode(0x0800_0010, 0x4462, None), // ADD r2, r12
-            (Insn::AddHigh { rd: 2, rm: 12 }, 2)
+            (
+                Insn::AddHigh {
+                    rd: Reg::R2,
+                    rm: Reg::R12,
+                },
+                2
+            )
         );
         assert_eq!(
             decode(0x0800_0010, 0x4668, None), // MOV r0, sp
-            (Insn::MovHigh { rd: 0, rm: 13 }, 2)
+            (
+                Insn::MovHigh {
+                    rd: Reg::R0,
+                    rm: Reg(13),
+                },
+                2
+            )
         );
         assert_eq!(
             decode(0x0800_0010, 0x4770, None), // BX lr
@@ -687,7 +788,7 @@ mod tests {
             decode(0x0800_0012, 0x4801, None), // Align(0x0800_0016, 4) + 4 = 0x0800_0018
             (
                 Insn::LdrLiteral {
-                    rt: 0,
+                    rt: Reg::R0,
                     pool_addr: 0x0800_0018,
                 },
                 2
@@ -697,7 +798,7 @@ mod tests {
             decode(0x0800_0012, 0xa202, None), // ADR r2, [pc, #8]
             (
                 Insn::Adr {
-                    rd: 2,
+                    rd: Reg::R2,
                     addr: 0x0800_001c,
                 },
                 2
@@ -705,14 +806,14 @@ mod tests {
         );
         assert_eq!(
             decode(0x0800_0010, 0xaa02, None), // ADD r2, sp, #8
-            (Insn::AddSpImm { rd: 2 }, 2)
+            (Insn::AddSpImm { rd: Reg::R2 }, 2)
         );
         assert_eq!(
             decode(0x0800_0010, 0x6181, None), // STR r1, [r0, #0x18]
             (
                 Insn::StrImm {
-                    rt: 1,
-                    rn: 0,
+                    rt: Reg::R1,
+                    rn: Reg::R0,
                     offset: 0x18,
                     width: Width::Word,
                 },
@@ -723,8 +824,8 @@ mod tests {
             decode(0x0800_0010, 0x7081, None), // STRB r1, [r0, #2]
             (
                 Insn::StrImm {
-                    rt: 1,
-                    rn: 0,
+                    rt: Reg::R1,
+                    rn: Reg::R0,
                     offset: 2,
                     width: Width::Byte,
                 },
@@ -735,8 +836,8 @@ mod tests {
             decode(0x0800_0010, 0x8041, None), // STRH r1, [r0, #2]
             (
                 Insn::StrImm {
-                    rt: 1,
-                    rn: 0,
+                    rt: Reg::R1,
+                    rn: Reg::R0,
                     offset: 2,
                     width: Width::Half,
                 },
@@ -747,9 +848,9 @@ mod tests {
             decode(0x0800_0010, 0x5081, None), // STR r1, [r0, r2]
             (
                 Insn::StrReg {
-                    rt: 1,
-                    rn: 0,
-                    rm: 2,
+                    rt: Reg::R1,
+                    rn: Reg::R0,
+                    rm: Reg::R2,
                     width: Width::Word,
                 },
                 2
@@ -759,9 +860,9 @@ mod tests {
             decode(0x0800_0010, 0x5881, None), // LDR r1, [r0, r2]
             (
                 Insn::LdrReg {
-                    rt: 1,
-                    rn: 0,
-                    rm: 2,
+                    rt: Reg::R1,
+                    rn: Reg::R0,
+                    rm: Reg::R2,
                     width: Width::Word,
                 },
                 2
@@ -776,8 +877,8 @@ mod tests {
             (
                 Insn::Extend {
                     op: ExtendOp::Sxth,
-                    rd: 1,
-                    rm: 1,
+                    rd: Reg::R1,
+                    rm: Reg::R1,
                 },
                 2
             )
@@ -786,7 +887,7 @@ mod tests {
             decode(0x0800_0010, 0xbd10, None), // POP {r4, pc}
             (
                 Insn::Pop {
-                    reg_mask: 0x10,
+                    regs: LowRegList::from_mask(0x10),
                     pop_pc: true,
                 },
                 2
@@ -796,8 +897,8 @@ mod tests {
             decode(0x0800_0010, 0xc006, None), // STMIA r0!, {r1, r2}
             (
                 Insn::Stmia {
-                    rn: 0,
-                    reg_mask: 0x06,
+                    rn: Reg::R0,
+                    regs: LowRegList::from_mask(0x06),
                 },
                 2
             )
@@ -806,8 +907,8 @@ mod tests {
             decode(0x0800_0010, 0xc806, None), // LDMIA r0!, {r1, r2}
             (
                 Insn::Ldmia {
-                    rn: 0,
-                    reg_mask: 0x06,
+                    rn: Reg::R0,
+                    regs: LowRegList::from_mask(0x06),
                 },
                 2
             )

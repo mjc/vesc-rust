@@ -4,23 +4,23 @@ use sha2::Sha256;
 
 const KEY: [u8; 32] = [7; 32];
 
-fn fixture(slot: u8, version: u32) -> [u8; SLOT] {
-    let mut image = [0xff; SLOT];
+fn fixture(slot: u8, version: u32) -> [u8; SLOT_SIZE] {
+    let mut image = [0xff; SLOT_SIZE];
     let base = slot_base(slot);
     image[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     image[4..8].copy_from_slice(&(base + u32::try_from(VECTORS_LEN).unwrap() + 1).to_le_bytes());
     image[VECTORS_LEN..MIN_APP_LEN].copy_from_slice(&[0xfe, 0xe7]);
-    let (app, meta) = image.split_at_mut(BODY);
-    meta[..8].copy_from_slice(MAGIC);
+    let (app, meta) = image.split_at_mut(APP_BODY_SIZE);
+    meta[..8].copy_from_slice(MANIFEST_MAGIC);
     meta[8..12].copy_from_slice(&base.to_le_bytes());
     meta[12..16].copy_from_slice(&version.to_le_bytes());
     meta[16..20].copy_from_slice(&u32::try_from(MIN_APP_LEN).unwrap().to_le_bytes());
     let mut mac = SimpleHmac::<Sha256>::new_from_slice(&KEY).unwrap();
-    mac.update(&meta[..META_PREFIX_LEN]);
+    mac.update(&meta[..MANIFEST_FIELDS_LEN]);
     mac.update(app);
-    meta[META_PREFIX_LEN..MANIFEST_HEADER_LEN].copy_from_slice(&mac.finalize().into_bytes());
+    meta[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN].copy_from_slice(&mac.finalize().into_bytes());
     let crc = image_crc(meta, app);
-    meta[COMMIT_CRC_OFFSET..PAGE].copy_from_slice(&crc.to_be_bytes());
+    meta[COMMIT_CRC_OFFSET..PAGE_SIZE].copy_from_slice(&crc.to_be_bytes());
     image
 }
 
@@ -35,22 +35,22 @@ fn highest_verified_slot_wins() {
 }
 
 #[test]
-fn newer_wraps_with_strictly_antisymmetric_half_space() {
-    assert!(newer(0, 1));
-    assert!(newer(0, u32::MAX));
-    assert!(newer(u32::MAX, 1));
-    assert!(!newer(1, u32::MAX));
-    assert!(!newer(1, 1));
-    assert!(!newer(u32::MAX, u32::MAX));
-    assert!(newer(u32::MAX, 0x7fff_fffe));
-    assert!(!newer(u32::MAX, 0x7fff_ffff));
-    assert!(!newer(0x7fff_ffff, u32::MAX));
-    assert!(newer(1, 0x8000_0000));
-    assert!(!newer(1, 0x8000_0001));
-    assert!(!newer(0x8000_0001, 1));
-    assert!(newer(0x8000_0001, u32::MAX));
-    assert!(!newer(0x8000_0001, 1));
-    assert!(newer(0x8000_0002, 1));
+fn is_newer_wraps_with_strictly_antisymmetric_half_space() {
+    assert!(is_newer_version(0, 1));
+    assert!(is_newer_version(0, u32::MAX));
+    assert!(is_newer_version(u32::MAX, 1));
+    assert!(!is_newer_version(1, u32::MAX));
+    assert!(!is_newer_version(1, 1));
+    assert!(!is_newer_version(u32::MAX, u32::MAX));
+    assert!(is_newer_version(u32::MAX, 0x7fff_fffe));
+    assert!(!is_newer_version(u32::MAX, 0x7fff_ffff));
+    assert!(!is_newer_version(0x7fff_ffff, u32::MAX));
+    assert!(is_newer_version(1, 0x8000_0000));
+    assert!(!is_newer_version(1, 0x8000_0001));
+    assert!(!is_newer_version(0x8000_0001, 1));
+    assert!(is_newer_version(0x8000_0001, u32::MAX));
+    assert!(!is_newer_version(0x8000_0001, 1));
+    assert!(is_newer_version(0x8000_0002, 1));
 
     let forward = [fixture(0, u32::MAX), fixture(1, 1)];
     let reversed = [fixture(0, 1), fixture(1, u32::MAX)];
@@ -119,14 +119,18 @@ fn sender_requires_authenticated_confirm_after_all_pages() {
         }
         assert_eq!(step, Step::Next);
         if premature_confirm.is_none() {
-            let mut fake = [0u8; CONFIRM];
-            fake[2..7].copy_from_slice(&PREFIX);
+            let mut fake = [0u8; CONFIRM_LEN];
+            fake[2..7].copy_from_slice(&FRAME_PREFIX);
             fake[7] = 0;
-            fake[8] = DONE;
+            fake[8] = DONE_PAGE_INDEX;
             fake[9..13].copy_from_slice(&10u32.to_le_bytes());
-            let tag = sign(&KEY, &fake[2..13], &images[0][BODY + 20..BODY + 52]);
+            let tag = sign(
+                &KEY,
+                &fake[2..13],
+                &images[0][APP_BODY_SIZE + 20..APP_BODY_SIZE + 52],
+            );
             fake[13..45].copy_from_slice(&tag);
-            seal(&mut fake);
+            seal_frame(&mut fake);
             premature_confirm = Some(fake);
         }
     };
@@ -138,11 +142,11 @@ fn sender_requires_authenticated_confirm_after_all_pages() {
     // Valid 48-byte CRC-framed CONFIRM passes.
     assert!(sender.confirm(&KEY, &images, &confirm));
     // Flipping framing, header, or CRC bytes fails (tag bytes are ignored).
-    for i in (0..13).chain(45..CONFIRM) {
+    for i in (0..13).chain(45..CONFIRM_LEN) {
         let mut bad = confirm;
         bad[i] ^= 1;
-        if (2..CONFIRM - 3).contains(&i) {
-            seal(&mut bad);
+        if (2..CONFIRM_LEN - 3).contains(&i) {
+            seal_frame(&mut bad);
         }
         assert!(!sender.confirm(&KEY, &images, &bad), "byte {i}");
     }
@@ -171,9 +175,9 @@ impl Storage for Flash {
     fn slots(&self) -> &Slots {
         &self.slots
     }
-    fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE]) -> bool {
-        let start = usize::from(page) * PAGE;
-        let dest = &mut self.slots[usize::from(slot)][start..start + PAGE];
+    fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool {
+        let start = usize::from(page) * PAGE_SIZE;
+        let dest = &mut self.slots[usize::from(slot)][start..start + PAGE_SIZE];
         self.writes += 1;
         dest.fill(0xff);
         if self.writes == self.cut {
@@ -195,7 +199,7 @@ fn torn_page_including_commit_never_loses_active_image() {
             cut,
         };
         // Force actual changes, even on the last application page.
-        flash.slots[0][BODY - 1] = 0;
+        flash.slots[0][APP_BODY_SIZE - 1] = 0;
         for trial in 0..2 {
             let mut session = Transfer::start(&KEY, &flash.slots).unwrap();
             let result = loop {
@@ -235,11 +239,11 @@ fn bad_key_replay_corruption_or_old_version_cannot_start_writes() {
     let r = t.request();
     assert!(reply(&KEY, &flash.slots, &r).is_err());
     let good = reply(&KEY, &images, &r).unwrap().unwrap();
-    for i in 0..RESPONSE {
+    for i in 0..RESPONSE_LEN {
         let mut bad = good;
         bad[i] ^= 1;
-        if (2..RESPONSE - 3).contains(&i) {
-            seal(&mut bad);
+        if (2..RESPONSE_LEN - 3).contains(&i) {
+            seal_frame(&mut bad);
         }
         assert_eq!(t.accept(&KEY, &mut flash, &bad), Step::Retry);
     }
@@ -254,25 +258,25 @@ fn bad_key_replay_corruption_or_old_version_cannot_start_writes() {
 #[test]
 fn package_requires_correct_vectors_and_bounded_body() {
     let sample = fixture(0, 3);
-    assert_eq!(image(&KEY, 0, 3, &sample[..194]), Some(sample));
-    assert!(image(&KEY, 1, 3, &sample[..194]).is_none());
-    assert!(image(&KEY, 0, 3, &sample).is_none());
-    assert!(image(&KEY, 0, 0, &sample[..194]).is_none());
+    assert_eq!(package_slot(&KEY, 0, 3, &sample[..194]), Some(sample));
+    assert!(package_slot(&KEY, 1, 3, &sample[..194]).is_none());
+    assert!(package_slot(&KEY, 0, 3, &sample).is_none());
+    assert!(package_slot(&KEY, 0, 0, &sample[..194]).is_none());
     for (offset, value) in [
         (0, INITIAL_MSP + 4),
-        (4, BASE),
-        (4, BASE + 195),
-        (4, BASE + u32::try_from(VECTORS_LEN).unwrap()),
+        (4, SLOTS_BASE),
+        (4, SLOTS_BASE + 195),
+        (4, SLOTS_BASE + u32::try_from(VECTORS_LEN).unwrap()),
     ] {
         let mut bad = sample;
         bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        assert!(image(&KEY, 0, 3, &bad[..194]).is_none());
+        assert!(package_slot(&KEY, 0, 3, &bad[..194]).is_none());
     }
 }
 
 #[test]
 fn fallback_returns_older_valid_slot_only_when_both_are_valid() {
-    let erased = [0xff; SLOT];
+    let erased = [0xff; SLOT_SIZE];
     assert_eq!(fallback(&KEY, &[fixture(0, 4), erased]), None);
     assert_eq!(fallback(&KEY, &[erased, fixture(1, 4)]), None);
     assert_eq!(

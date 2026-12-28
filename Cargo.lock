@@ -930,6 +930,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ihex"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "365a784774bb381e8c19edb91190a90d7f2625e057b55de2bc0f6b57bc779ff2"
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1187,13 +1193,19 @@ name = "lcm-flash"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitflags 2.13.2",
  "clap",
  "getrandom",
+ "hex",
+ "ihex",
  "lcm-protocol",
  "probe-rs",
+ "serde",
+ "serde_json",
  "serialport",
  "sha2",
  "tempfile",
+ "thiserror",
  "vescpkg-client",
 ]
 
@@ -1382,7 +1394,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

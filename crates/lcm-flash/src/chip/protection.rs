@@ -1,11 +1,10 @@
-//! SWD workflow independent of the connected probe.
-use crate::hk32::{
-    FLASH_SIZE as SIZE, LOADER_PROTECTED, OBR_OPTERR, OBR_RDPRT1, OBR_RDPRT2, OPT_BYTES_BASE,
-    RDP_UNLOCKED_HALFWORD,
+//! HK32F030MF4P6 flash write-protection and Option Byte decoders and safety checks.
+
+use crate::chip::{
+    LOADER_PROTECTED, OBR_OPTERR, OBR_RDPRT1, OBR_RDPRT2, OPT_BYTES_BASE, RDP_UNLOCKED_HALFWORD,
 };
-use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
-use std::{fmt, fs, io::Write, path::Path};
+use anyhow::{Result, ensure};
+use std::fmt;
 
 /// Decoded snapshot of the `FLASH_WRPR` write-protection register.
 ///
@@ -32,6 +31,18 @@ impl WriteProtection {
     pub const fn is_loader_only(self) -> bool {
         self.0 == LOADER_PROTECTED
     }
+
+    /// Plain-English classification for display and JSON output.
+    #[must_use]
+    pub const fn status_text(self) -> &'static str {
+        if self.is_unprotected() {
+            "main flash unprotected (UART updates remain disabled)"
+        } else if self.is_loader_only() {
+            "8 KiB loader protected (matches UART update requirement)"
+        } else {
+            "unexpected protection layout (SWD writes and UART updates blocked)"
+        }
+    }
 }
 
 impl From<u32> for WriteProtection {
@@ -42,14 +53,7 @@ impl From<u32> for WriteProtection {
 
 impl fmt::Display for WriteProtection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let status = if self.is_unprotected() {
-            "main flash unprotected (UART updates remain disabled)"
-        } else if self.is_loader_only() {
-            "8 KiB loader protected (matches UART update requirement)"
-        } else {
-            "unexpected protection layout (SWD writes and UART updates blocked)"
-        };
-        write!(f, "FLASH_WRPR = {:#010x} ({status})", self.0)
+        write!(f, "FLASH_WRPR = {:#010x} ({})", self.0, self.status_text())
     }
 }
 
@@ -59,9 +63,11 @@ const fn option_byte(word: u32, shift: u32) -> u8 {
     ((word >> shift) & 0xff) as u8
 }
 
+/// Extract a complemented option byte (`[15:8]` = bitwise NOT of `[7:0]`).
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-const fn split_complement_byte(word: u32, shift: u32) -> (u8, bool) {
+#[must_use]
+pub const fn split_complement_byte(word: u32, shift: u32) -> (u8, bool) {
     let half = ((word >> shift) & 0xffff) as u16;
     let val = (half & 0xff) as u8;
     let inv = (half >> 8) as u8;
@@ -83,7 +89,9 @@ const fn wrp_byte_status(byte: u8) -> &'static str {
 /// Snapshot of `FLASH_OBR` and the 6 HK32F030M Option Byte words at `0x1FFF_F800..0x1FFF_F818`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OptionBytes {
+    /// Raw `FLASH_OBR` register value (`0x4002_201C`).
     pub obr: u32,
+    /// Raw Option Byte words `OB0..OB5` (`0x1FFF_F800..0x1FFF_F818`).
     pub words: [u32; 6],
 }
 
@@ -187,6 +195,18 @@ impl OptionBytes {
         ]
     }
 
+    /// Plain-English RDP level decoded from `FLASH_OBR`.
+    #[must_use]
+    pub const fn rdp_level_text(self) -> &'static str {
+        if self.rdprt2() {
+            "RDP2 (PERMANENTLY LOCKED)"
+        } else if self.rdprt1() {
+            "RDP1 (read-protected)"
+        } else {
+            "RDP0 (unlocked)"
+        }
+    }
+
     fn format_ob0_and_ob1(self, out: &mut String) {
         use fmt::Write as _;
 
@@ -239,13 +259,7 @@ impl OptionBytes {
     pub fn format_summary(&self) -> String {
         use fmt::Write as _;
 
-        let rdp_level = if self.rdprt2() {
-            "RDP2 (PERMANENTLY LOCKED)"
-        } else if self.rdprt1() {
-            "RDP1 (read-protected)"
-        } else {
-            "RDP0 (unlocked)"
-        };
+        let rdp_level = self.rdp_level_text();
         let opterr_note = if self.opterr() {
             " [OPTERR: option-byte load error]"
         } else {
@@ -335,6 +349,11 @@ impl OptionBytes {
     }
 
     /// Verify the chip is at unlocked RDP0 with no option-byte load errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if RDP1/RDP2 protection is active, `OPTERR` is set, or
+    /// the `OB0` RDP halfword is not [`RDP_UNLOCKED_HALFWORD`].
     pub fn verify_unlocked(self) -> Result<()> {
         ensure!(
             !self.rdprt2(),
@@ -359,114 +378,3 @@ impl OptionBytes {
         Ok(())
     }
 }
-
-pub trait Device {
-    fn read_flash(&mut self) -> Result<Vec<u8>>;
-    fn protection(&mut self) -> Result<u32>;
-    fn option_bytes(&mut self) -> Result<OptionBytes>;
-    fn halt(&mut self) -> Result<()>;
-    fn program(&mut self, image: &[u8]) -> Result<()>;
-    fn reset_after_verify(&mut self) -> Result<()>;
-}
-
-pub fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
-    ensure!(bytes.len() == SIZE, "expected a full 16 KiB image");
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    ensure!(fs::read(file.path())? == bytes, "file readback differs");
-    file.persist_noclobber(path)
-        .map_err(|e| e.error)
-        .with_context(|| format!("cannot create new private file {}", path.display()))?;
-    Ok(())
-}
-
-pub fn backup(device: &mut impl Device, path: &Path) -> Result<()> {
-    device.halt().context("cannot halt target before backup")?;
-    let bytes = device.read_flash()?;
-    ensure!(
-        device.read_flash()? == bytes,
-        "unstable flash reads, backup cancelled"
-    );
-    save(path, &bytes)?;
-    println!("Saved 16 KiB of main flash. SHA-256 {}", digest(&bytes));
-    Ok(())
-}
-
-pub fn verify(device: &mut impl Device, expected: &[u8]) -> Result<()> {
-    ensure!(expected.len() == SIZE, "expected a 16 KiB image");
-    ensure!(
-        device.read_flash()? == expected,
-        "main flash differs from the supplied image"
-    );
-    Ok(())
-}
-
-pub fn replace(device: &mut impl Device, expected: &[u8], new: &[u8]) -> Result<()> {
-    replace_checked(device, Some(expected), new)
-}
-
-/// Replace main flash without requiring a pre-erase image match (for recovering
-/// a chip whose previous flash write was interrupted mid-erase). All Option
-/// Byte, write-protection, and post-write 16 KiB readback checks still apply.
-pub fn replace_recover(device: &mut impl Device, new: &[u8]) -> Result<()> {
-    replace_checked(device, None, new)
-}
-
-fn replace_checked(device: &mut impl Device, expected: Option<&[u8]>, new: &[u8]) -> Result<()> {
-    ensure!(new.len() == SIZE, "expected a full 16 KiB replacement");
-    if let Some(expected) = expected {
-        ensure!(expected.len() == SIZE, "expected a 16 KiB backup");
-    }
-    // Freeze firmware before the last comparison. No application code may
-    // run between checking the saved bytes and starting the erase.
-    device
-        .halt()
-        .context("cannot halt target before erase checks")?;
-    let before_ob = device
-        .option_bytes()
-        .context("cannot read Option Bytes before erase")?;
-    before_ob
-        .verify_unlocked()
-        .context("refusing to flash with unsafe Option Bytes")?;
-    ensure!(
-        WriteProtection::from(device.protection()?).is_unprotected(),
-        "main flash is write protected. No option bytes will be changed"
-    );
-    if let Some(expected) = expected {
-        verify(device, expected).context("current backup must match before erase")?;
-        if expected == new {
-            println!("Already verified. No writes needed.");
-            return Ok(());
-        }
-    }
-    device
-        .program(new)
-        .context("programming failed. Keep the spare isolated and retain the backup")?;
-    verify(device, new).context("post-write readback failed")?;
-    let after_ob = device
-        .option_bytes()
-        .context("cannot re-read Option Bytes after flashing")?;
-    after_ob
-        .verify_unlocked()
-        .context("Option Bytes invalid after flashing; refusing to release reset")?;
-    ensure!(
-        after_ob == before_ob,
-        "Option Bytes or FLASH_OBR changed during flashing; refusing to release reset"
-    );
-    device
-        .reset_after_verify()
-        .context("flash verified, target reset failed")?;
-    println!("Verified all 16 KiB. SHA-256 {}", digest(new));
-    Ok(())
-}
-#[cfg(test)]
-mod tests;

@@ -1,18 +1,25 @@
 use super::*;
-use crate::hk32::{FLASH_BASE, GPIO_BRR, INITIAL_MSP, SLOT_A_BASE, SLOT_B_BASE};
-use crate::image::{APP_MARKER, CODE_OFFSET, LOADER_MARKER};
+use crate::chip::{
+    CHARGER_ENABLE_PIN, FLASH_BASE, GPIO_AFRL, GPIO_BRR, GPIO_MODER, GPIOA_BASE, GPIOB_BASE,
+    GPIOC_BASE, GPIOD_BASE, INITIAL_MSP, SLOT_A_BASE, SLOT_B_BASE,
+};
+use crate::firmware::dual_slot::{APP_MARKER, CODE_OFFSET, LOADER_MARKER};
 
 fn build_thumb_image(base: u32, marker: Option<&[u8; 8]>, insns: &[u16], pool: &[u32]) -> Vec<u8> {
     let code_off = if marker.is_some() { CODE_OFFSET } else { 16 };
     let mut out = vec![0u8; code_off];
     out[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     let entry = base + u32::try_from(code_off).unwrap() + 1;
-    let vec_count = if marker.is_some() { 48 } else { 4 };
+    let vec_count = if marker.is_some() {
+        MAX_VECTOR_SLOTS
+    } else {
+        4
+    };
     for i in 1..vec_count {
         out[i * 4..i * 4 + 4].copy_from_slice(&entry.to_le_bytes());
     }
     if let Some(m) = marker {
-        out[192..200].copy_from_slice(m);
+        out[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(m);
     }
     for &hw in insns {
         out.extend_from_slice(&hw.to_le_bytes());
@@ -93,7 +100,7 @@ fn build_gcc_startup_fixture(extra_insns: &[u16], extra_pool: &[u32]) -> Vec<u8>
         movs_imm(1, 0x04),
         0x0209, // lsls r1, r1, #8 (0x0400 -> PC5 output)
         str_imm(1, 0, GPIO_MODER),
-        movs_imm(1, 0x20),
+        movs_imm(1, u16::try_from(CHARGER_ENABLE_PIN.bit()).unwrap()),
         str_imm(1, 0, GPIO_BRR),
         // GPIOD: safe RMW on MODER for PD1/PD6 (preserves PD5 SWDIO)
         0, // ldr r0, =GPIOD_BASE
@@ -185,7 +192,13 @@ fn app_rejects_gpioa_moder_via_literal_and_shift() {
         &[0x2048, 0x0600, 0x2114, 0x6001, 0xe7fe],
         &[],
     );
-    assert!(verify_binary(Policy::App, SLOT_A_BASE, &shift).is_err());
+    assert!(matches!(
+        verify_binary(Policy::App, SLOT_A_BASE, &shift),
+        Err(AuditError::ForbiddenAppGpioConfigWrite {
+            addr: GPIOA_BASE,
+            ..
+        })
+    ));
 
     // Literal pool: ldr r0, [pc, #4]; movs r1, #0x14; str r1, [r0, #0]; b .
     let lit = build_thumb_image(
@@ -194,7 +207,13 @@ fn app_rejects_gpioa_moder_via_literal_and_shift() {
         &[0x4801, 0x2114, 0x6001, 0xe7fe],
         &[GPIOA_BASE],
     );
-    assert!(verify_binary(Policy::App, SLOT_A_BASE, &lit).is_err());
+    assert!(matches!(
+        verify_binary(Policy::App, SLOT_A_BASE, &lit),
+        Err(AuditError::ForbiddenAppGpioConfigWrite {
+            addr: GPIOA_BASE,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -207,7 +226,10 @@ fn app_rejects_gpioc_bsrr_gpiod_afrl_and_flash_ctrl() {
         &[0x4801, 0x2120, 0x6181, 0xe7fe],
         &[GPIOC_BASE],
     );
-    assert!(verify_binary(Policy::App, SLOT_A_BASE, &pc5).is_err());
+    assert!(matches!(
+        verify_binary(Policy::App, SLOT_A_BASE, &pc5),
+        Err(AuditError::ForbiddenAppGpiocBsrrWrite { .. })
+    ));
 
     // GPIOC_BSRR setting PC6/PC7 (0xc0, front/rear lights) is allowed:
     let lights = build_thumb_image(
@@ -225,7 +247,10 @@ fn app_rejects_gpioc_bsrr_gpiod_afrl_and_flash_ctrl() {
         &[0x4801, 0x2101, 0x6201, 0xe7fe],
         &[GPIOD_BASE],
     );
-    assert!(verify_binary(Policy::App, SLOT_A_BASE, &afrl).is_err());
+    assert!(matches!(
+        verify_binary(Policy::App, SLOT_A_BASE, &afrl),
+        Err(AuditError::ForbiddenAppGpioConfigWrite { .. })
+    ));
 
     // FLASH_CTRL constant in app
     let flash = build_thumb_image(
@@ -234,22 +259,47 @@ fn app_rejects_gpioc_bsrr_gpiod_afrl_and_flash_ctrl() {
         &[0x4801, 0x2101, 0x6001, 0xe7fe],
         &[FLASH_CTRL_BASE],
     );
-    assert!(verify_binary(Policy::App, SLOT_A_BASE, &flash).is_err());
+    assert!(matches!(
+        verify_binary(Policy::App, SLOT_A_BASE, &flash),
+        Err(AuditError::ForbiddenAppPeripheralConstant {
+            peripheral: AppPeripheral::FlashCtrl,
+            value: FLASH_CTRL_BASE,
+            ..
+        })
+    ));
 }
 
 #[test]
 fn standalone_rejects_option_bytes_keys_optkeyr_and_flash_cr_option_bits() {
     // Raw C-style binary (no PVLDR001 marker!) referencing Option Byte unlock key via literal pool.
     let key_img = build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[OPT_KEY1]);
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &key_img).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &key_img),
+        Err(AuditError::ForbiddenOptUnlockKeyConstant {
+            value: OPT_KEY1,
+            ..
+        })
+    ));
 
     // FLASH_OPTKEYR literal
     let optkeyr = build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[FLASH_OPTKEYR]);
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &optkeyr).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &optkeyr),
+        Err(AuditError::ForbiddenOptKeyRegConstant {
+            value: FLASH_OPTKEYR,
+            ..
+        })
+    ));
 
     // Option Bytes address literal
     let optaddr = build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[OPT_BYTES_BASE]);
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &optaddr).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &optaddr),
+        Err(AuditError::ForbiddenOptionBytesConstant {
+            value: OPT_BYTES_BASE,
+            ..
+        })
+    ));
 
     // Computed Option Bytes write without literal:
     // ldr r0, [pc, #8] (0x1fff_f7f0); adds r0, #0x10; movs r1, #0xcc; strh r1, [r0, #0]; b .
@@ -259,7 +309,13 @@ fn standalone_rejects_option_bytes_keys_optkeyr_and_flash_cr_option_bits() {
         &[0x4802, 0x3010, 0x21cc, 0x8001, 0xe7fe, 0x46c0],
         &[OPT_BYTES_BASE - 0x10],
     );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &computed).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &computed),
+        Err(AuditError::ForbiddenOptionBytesWrite {
+            addr: OPT_BYTES_BASE,
+            ..
+        })
+    ));
 
     // FLASH_CR write with OPTPG (0x10):
     // ldr r0, [pc, #4]; movs r1, #0x10; str r1, [r0, #0x10]; b .
@@ -269,7 +325,13 @@ fn standalone_rejects_option_bytes_keys_optkeyr_and_flash_cr_option_bits() {
         &[0x4801, 0x2110, 0x6101, 0xe7fe],
         &[FLASH_CTRL_BASE],
     );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &flash_cr).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &flash_cr),
+        Err(AuditError::ForbiddenFlashCrOptionBits {
+            bits: FlashCrOptionBits::OPTPG,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -291,7 +353,14 @@ fn standalone_allows_normal_gpio_and_rejects_swd_pin_reconfiguration() {
         &[0x4802, 0x6801, 0x4a02, 0x4391, 0x6001, 0xe7fe],
         &[GPIOD_BASE, 0x0000_0c00],
     );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &bad_pd5).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &bad_pd5),
+        Err(AuditError::ForbiddenSwdReadModifyWrite {
+            pin_name: "PD5 (SWDIO)",
+            register: GpioRegister::Moder,
+            ..
+        })
+    ));
 
     // Unsafe GPIOB direct MODER overwrite clearing PB5 (SWCLK):
     let bad_swclk = build_thumb_image(
@@ -300,7 +369,15 @@ fn standalone_allows_normal_gpio_and_rejects_swd_pin_reconfiguration() {
         &[0x4801, 0x2100, 0x6001, 0xe7fe],
         &[GPIOB_BASE],
     );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &bad_swclk).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &bad_swclk),
+        Err(AuditError::ForbiddenSwdWrite {
+            pin_name: "PB5 (SWCLK)",
+            register: GpioRegister::Moder,
+            value: 0,
+            ..
+        })
+    ));
 
     // Safe HSI trim read constant 0x1FFF_F820 is allowed in standalone
     let hsi_trim = build_thumb_image(
@@ -329,7 +406,14 @@ fn standalone_gcc_startup_fixture_passes_and_rejects_swd_or_option_bytes() {
         ],
         &[GPIOB_BASE, HK32_SWD_MOD_MASK],
     );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &swclk_violation).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &swclk_violation),
+        Err(AuditError::ForbiddenSwdReadModifyWrite {
+            pin_name: "PB5 (SWCLK)",
+            register: GpioRegister::Moder,
+            ..
+        })
+    ));
 
     // Touching PD5 (SWDIO) via GPIOD_AFRL remap must fail.
     let swdio_violation = build_gcc_startup_fixture(
@@ -340,7 +424,14 @@ fn standalone_gcc_startup_fixture_passes_and_rejects_swd_or_option_bytes() {
         ],
         &[GPIOD_BASE, HK32_SWD_AFRL_MASK],
     );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &swdio_violation).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &swdio_violation),
+        Err(AuditError::ForbiddenSwdWrite {
+            pin_name: "PD5 (SWDIO)",
+            register: GpioRegister::AfrL,
+            ..
+        })
+    ));
 
     // Setting FLASH_CR.OPTWRE (bit 9) must fail.
     let bad_optwre = build_gcc_startup_fixture(
@@ -351,15 +442,19 @@ fn standalone_gcc_startup_fixture_passes_and_rejects_swd_or_option_bytes() {
             orrs(1, 2),
             str_imm(1, 0, 0x10),
         ],
-        &[FLASH_CTRL_BASE, 1 << 9],
+        &[FLASH_CTRL_BASE, FlashCrOptionBits::OPTWRE.bits()],
     );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &bad_optwre).is_err());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &bad_optwre),
+        Err(AuditError::ForbiddenFlashCrOptionBits {
+            bits: FlashCrOptionBits::OPTWRE,
+            ..
+        })
+    ));
 }
 
 #[test]
 fn app_allows_iwdg_reload_only() {
-    use crate::hk32::{IWDG_KEY_RELOAD, IWDG_KR};
-
     // Allowed: ldr r0, =IWDG_KR; ldr r1, =0xAAAA; str r1, [r0, #0]; b .
     let ok = build_thumb_image(
         SLOT_A_BASE,
@@ -376,7 +471,10 @@ fn app_allows_iwdg_reload_only() {
         &[0x4801, 0x4902, 0x6001, 0xe7fe],
         &[IWDG_KR, 0x5555],
     );
-    assert!(verify_binary(Policy::App, SLOT_A_BASE, &unlock).is_err());
+    assert!(matches!(
+        verify_binary(Policy::App, SLOT_A_BASE, &unlock),
+        Err(AuditError::ForbiddenAppIwdgWrite { addr: IWDG_KR, .. })
+    ));
 
     // Rejected: writing IWDG_PR (+0x04) from an app.
     let pr = build_thumb_image(
@@ -385,7 +483,10 @@ fn app_allows_iwdg_reload_only() {
         &[0x4801, 0x2106, 0x6041, 0xe7fe],
         &[IWDG_KR],
     );
-    assert!(verify_binary(Policy::App, SLOT_A_BASE, &pr).is_err());
+    assert!(matches!(
+        verify_binary(Policy::App, SLOT_A_BASE, &pr),
+        Err(AuditError::ForbiddenAppIwdgWrite { .. })
+    ));
 }
 
 #[test]

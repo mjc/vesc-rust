@@ -1,26 +1,31 @@
-//! Offline LCM factory image creation, validation, and slot packaging.
-use crate::audit::{self, Policy};
-use crate::hk32::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, LOADER_SIZE};
-use anyhow::{Context, bail, ensure};
+//! Offline 16 KiB dual-slot A/B bundle creation, validation, and slot packaging.
+
+use crate::chip::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, LOADER_SIZE};
+use crate::firmware::audit::{self, Policy};
+use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    BASE, BODY, KEY_OFFSET, Key, MANIFEST_HEADER_LEN, PAGE, SLOT, Slots, VECTORS_LEN, image,
-    provisioned, selected, slot_base,
+    APP_BODY_SIZE, KEY_OFFSET, Key, MANIFEST_HEADER_LEN, PAGE_SIZE, SLOT_SIZE, SLOTS_BASE, Slots,
+    VECTORS_LEN, package_slot, provisioned, selected, slot_base,
 };
 
-const SLOT_B_OFFSET: usize = LOADER_SIZE + SLOT;
+const SLOT_B_OFFSET: usize = LOADER_SIZE + SLOT_SIZE;
+/// Byte length of the loader/app identity marker immediately following the vector table.
 pub const MARKER_LEN: usize = 8;
+/// Byte offset where executable Thumb code begins after the vectors and marker.
 pub const CODE_OFFSET: usize = VECTORS_LEN + MARKER_LEN;
 const MIN_IMAGE_LEN: usize = CODE_OFFSET + 2;
+/// Identity marker embedded in dual-slot loader binaries (retained for compatibility).
 pub const LOADER_MARKER: &[u8; MARKER_LEN] = b"PVLDR001";
+/// Identity marker embedded in dual-slot application binaries (retained for compatibility).
 pub const APP_MARKER: &[u8; MARKER_LEN] = b"PVAPP001";
 
 const _: () = assert!(KEY_OFFSET == LOADER_SIZE - 32);
 #[allow(clippy::cast_possible_truncation)]
-const _: () = assert!(BASE == FLASH_BASE + LOADER_SIZE as u32);
+const _: () = assert!(SLOTS_BASE == FLASH_BASE + LOADER_SIZE as u32);
 const _: () = assert!(FLASH_SIZE == 16_384);
-const _: () = assert!(BODY == SLOT - PAGE);
+const _: () = assert!(APP_BODY_SIZE == SLOT_SIZE - PAGE_SIZE);
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> anyhow::Result<u32> {
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32> {
     let slice = bytes
         .get(offset..offset + 4)
         .context("unexpected end of image")?;
@@ -34,7 +39,7 @@ fn validate_vectors_and_marker(
     code_limit: usize,
     marker: [u8; MARKER_LEN],
     label: &str,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     ensure!(
         code_limit >= MIN_IMAGE_LEN && code_limit <= bytes.len(),
         "{label} size is out of bounds"
@@ -66,48 +71,66 @@ fn validate_vectors_and_marker(
     Ok(())
 }
 
-pub fn validate_loader(loader: &[u8]) -> anyhow::Result<()> {
+/// Validate a dual-slot loader binary against vector bounds, marker, and safety policy.
+///
+/// # Errors
+///
+/// Returns an error if the loader size, marker, vector table, or Thumb-1 audit fails.
+pub fn validate_loader(loader: &[u8]) -> Result<()> {
     ensure!(
         (MIN_IMAGE_LEN..=KEY_OFFSET).contains(&loader.len()),
         "loader size {} is out of bounds",
         loader.len()
     );
     validate_vectors_and_marker(loader, FLASH_BASE, loader.len(), *LOADER_MARKER, "loader")?;
-    audit::verify_binary(Policy::Standalone, FLASH_BASE, loader)
+    audit::verify_binary(Policy::Standalone, FLASH_BASE, loader)?;
+    Ok(())
 }
 
-fn validate_app(slot: u8, app: &[u8]) -> anyhow::Result<()> {
+fn validate_app(slot: u8, app: &[u8]) -> Result<()> {
     ensure!(slot <= 1, "invalid app slot {slot}");
     let label = match slot {
         0 => "slot 0 app",
         _ => "slot 1 app",
     };
     ensure!(
-        (MIN_IMAGE_LEN..=BODY).contains(&app.len()),
+        (MIN_IMAGE_LEN..=APP_BODY_SIZE).contains(&app.len()),
         "{label} size {} is out of bounds",
         app.len()
     );
     validate_vectors_and_marker(app, slot_base(slot), app.len(), *APP_MARKER, label)?;
-    audit::verify_binary(Policy::App, slot_base(slot), app)
+    audit::verify_binary(Policy::App, slot_base(slot), app)?;
+    Ok(())
 }
 
-fn package_slot(key: &Key, slot: u8, version: u32, app: &[u8]) -> anyhow::Result<[u8; SLOT]> {
+fn build_slot(key: &Key, slot: u8, version: u32, app: &[u8]) -> Result<[u8; SLOT_SIZE]> {
     validate_app(slot, app)?;
-    image(key, slot, version, app).ok_or_else(|| anyhow::anyhow!("invalid slot {slot} image"))
+    package_slot(key, slot, version, app)
+        .ok_or_else(|| anyhow::anyhow!("invalid slot {slot} image"))
 }
 
 /// Package slot-specific LCM applications signed with the device key.
-pub fn package(key: &Key, version: u32, a: &[u8], b: &[u8]) -> anyhow::Result<Slots> {
+///
+/// # Errors
+///
+/// Returns an error if the key is unprovisioned, `version` is zero, or either
+/// application image fails validation or static audit.
+pub fn package(key: &Key, version: u32, a: &[u8], b: &[u8]) -> Result<Slots> {
     ensure!(provisioned(key), "device key is unprovisioned");
     ensure!(version != 0, "image version must be non-zero");
     Ok([
-        package_slot(key, 0, version, a)?,
-        package_slot(key, 1, version, b)?,
+        build_slot(key, 0, version, a)?,
+        build_slot(key, 1, version, b)?,
     ])
 }
 
-/// Build a 16 KiB factory flash image with a fresh device key, slot A, and erased slot B.
-pub fn factory(loader: &[u8], version: u32, a: &[u8], b: &[u8]) -> anyhow::Result<Vec<u8>> {
+/// Build a 16 KiB dual-slot bundle with a fresh device key, slot A, and erased slot B.
+///
+/// # Errors
+///
+/// Returns an error if the loader or apps fail validation, `version` is zero,
+/// or random key generation fails.
+pub fn create_bundle(loader: &[u8], version: u32, a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     validate_loader(loader)?;
 
     let mut key = [0u8; 32];
@@ -121,56 +144,67 @@ pub fn factory(loader: &[u8], version: u32, a: &[u8], b: &[u8]) -> anyhow::Resul
     Ok(out)
 }
 
-/// Validate a 16 KiB factory image and return its embedded device key.
-pub fn validate(factory: &[u8]) -> anyhow::Result<&Key> {
-    ensure!(factory.len() == FLASH_SIZE, "invalid factory image size");
+/// Validate a 16 KiB dual-slot bundle and return its embedded device key.
+///
+/// # Errors
+///
+/// Returns an error if the bundle size, loader, key, slot B erasure, slot A
+/// verification, padding, or manifest tail checks fail.
+pub fn validate_bundle(bundle: &[u8]) -> Result<&Key> {
+    ensure!(bundle.len() == FLASH_SIZE, "invalid bundle image size");
     validate_vectors_and_marker(
-        &factory[..KEY_OFFSET],
+        &bundle[..KEY_OFFSET],
         FLASH_BASE,
         KEY_OFFSET,
         *LOADER_MARKER,
-        "factory loader",
+        "bundle loader",
     )?;
-    audit::verify_binary(Policy::Standalone, FLASH_BASE, &factory[..KEY_OFFSET])?;
-    let key: &Key = factory[KEY_OFFSET..LOADER_SIZE]
+    audit::verify_binary(Policy::Standalone, FLASH_BASE, &bundle[..KEY_OFFSET])?;
+    let key: &Key = bundle[KEY_OFFSET..LOADER_SIZE]
         .try_into()
-        .context("invalid factory key length")?;
-    ensure!(provisioned(key), "factory device key is unprovisioned");
+        .context("invalid bundle key length")?;
+    ensure!(provisioned(key), "bundle device key is unprovisioned");
 
-    let slot_a: &[u8; SLOT] = factory[LOADER_SIZE..SLOT_B_OFFSET]
+    let slot_a: &[u8; SLOT_SIZE] = bundle[LOADER_SIZE..SLOT_B_OFFSET]
         .try_into()
-        .context("invalid factory slot A length")?;
-    let slot_b: &[u8; SLOT] = factory[SLOT_B_OFFSET..FLASH_SIZE]
+        .context("invalid bundle slot A length")?;
+    let slot_b: &[u8; SLOT_SIZE] = bundle[SLOT_B_OFFSET..FLASH_SIZE]
         .try_into()
-        .context("invalid factory slot B length")?;
+        .context("invalid bundle slot B length")?;
     ensure!(
         slot_b.iter().all(|&byte| byte == 0xff),
-        "factory slot B is not erased"
+        "bundle slot B is not erased"
     );
 
     let slots: Slots = [*slot_a, *slot_b];
     match selected(key, &slots) {
         Some((0, _)) => {}
-        _ => bail!("factory slot A verification failed"),
+        _ => bail!("bundle slot A verification failed"),
     }
 
-    let size =
-        usize::try_from(read_u32_le(slot_a, BODY + 16)?).context("invalid factory slot A size")?;
+    let size = usize::try_from(read_u32_le(slot_a, APP_BODY_SIZE + 16)?)
+        .context("invalid bundle slot A size")?;
     ensure!(
-        (MIN_IMAGE_LEN..=BODY).contains(&size),
-        "factory slot A size is out of bounds"
+        (MIN_IMAGE_LEN..=APP_BODY_SIZE).contains(&size),
+        "bundle slot A size is out of bounds"
     );
-    validate_vectors_and_marker(&slot_a[..size], BASE, size, *APP_MARKER, "factory slot A")?;
-    audit::verify_binary(Policy::App, BASE, &slot_a[..size])?;
+    validate_vectors_and_marker(
+        &slot_a[..size],
+        SLOTS_BASE,
+        size,
+        *APP_MARKER,
+        "bundle slot A",
+    )?;
+    audit::verify_binary(Policy::App, SLOTS_BASE, &slot_a[..size])?;
     ensure!(
-        slot_a[size..BODY].iter().all(|&byte| byte == 0xff),
-        "factory slot A padding is not erased"
+        slot_a[size..APP_BODY_SIZE].iter().all(|&byte| byte == 0xff),
+        "bundle slot A padding is not erased"
     );
     ensure!(
-        slot_a[BODY + MANIFEST_HEADER_LEN..SLOT - 2]
+        slot_a[APP_BODY_SIZE + MANIFEST_HEADER_LEN..SLOT_SIZE - 2]
             .iter()
             .all(|&byte| byte == 0xff),
-        "factory slot A manifest tail is not erased"
+        "bundle slot A manifest tail is not erased"
     );
     Ok(key)
 }
@@ -187,6 +221,3 @@ pub(crate) fn test_image(base: u32, marker: [u8; MARKER_LEN], len: usize) -> Vec
     out[CODE_OFFSET..CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
     out
 }
-
-#[cfg(test)]
-mod tests;

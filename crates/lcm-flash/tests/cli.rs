@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use lcm_flash::{
-    bench, hk32,
-    image::{APP_MARKER, CODE_OFFSET, LOADER_MARKER, MARKER_LEN},
+    chip,
+    firmware::dual_slot::{APP_MARKER, CODE_OFFSET, LOADER_MARKER, MARKER_LEN},
+    programmer,
 };
 use lcm_protocol::recovery::{VECTORS_LEN, slot_base};
 use std::{
@@ -29,7 +30,7 @@ fn build_thumb_image(
 ) -> Vec<u8> {
     let code_off = if marker.is_some() { CODE_OFFSET } else { 16 };
     let mut out = vec![0u8; code_off];
-    out[..4].copy_from_slice(&hk32::INITIAL_MSP.to_le_bytes());
+    out[..4].copy_from_slice(&chip::INITIAL_MSP.to_le_bytes());
     let entry = base + u32::try_from(code_off).unwrap() + 1;
     let vec_count = if marker.is_some() { VECTORS_LEN / 4 } else { 4 };
     for i in 1..vec_count {
@@ -85,14 +86,14 @@ fn flash_dry_run_accepts_valid_bin_and_intel_hex_offline() {
     let dir = tempfile::tempdir().unwrap();
     // Safe GPIOD RMW touching PD1/PD6 while preserving PD5 (SWDIO).
     let payload = build_thumb_image(
-        hk32::FLASH_BASE,
+        chip::FLASH_BASE,
         None,
         &[0x4802, 0x6801, 0x4a02, 0x4391, 0x6001, 0xe7fe],
-        &[hk32::GPIOD_BASE, 0x0000_300c],
+        &[chip::GPIOD_BASE, 0x0000_300c],
     );
-    let mut full = [0xffu8; hk32::FLASH_SIZE];
+    let mut full = [0xffu8; chip::FLASH_SIZE];
     full[..payload.len()].copy_from_slice(&payload);
-    let expected_sha = bench::digest(&full);
+    let expected_sha = programmer::digest(&full);
 
     let bin = write_file(dir.path(), "safe.bin", &payload);
     let out = run(&["flash", "--dry-run", &bin]);
@@ -129,10 +130,10 @@ fn flash_dry_run_rejects_option_bytes_hex_swd_pin_reconfig_and_option_byte_write
 
     // Clears PB5 (SWCLK) via direct GPIOB_MODER overwrite.
     let bad_swclk = build_thumb_image(
-        hk32::FLASH_BASE,
+        chip::FLASH_BASE,
         None,
         &[0x4801, 0x2100, 0x6001, 0xe7fe],
-        &[hk32::GPIOB_BASE],
+        &[chip::GPIOB_BASE],
     );
     let swclk_path = write_file(dir.path(), "bad_pb5.bin", &bad_swclk);
     let out = run(&["flash", "--dry-run", &swclk_path]);
@@ -140,10 +141,10 @@ fn flash_dry_run_rejects_option_bytes_hex_swd_pin_reconfig_and_option_byte_write
 
     // Clears PD5 (SWDIO, bits 11:10 = 0x0c00) via GPIOD_MODER RMW.
     let bad_swdio = build_thumb_image(
-        hk32::FLASH_BASE,
+        chip::FLASH_BASE,
         None,
         &[0x4802, 0x6801, 0x4a02, 0x4391, 0x6001, 0xe7fe],
-        &[hk32::GPIOD_BASE, 0x0000_0c00],
+        &[chip::GPIOD_BASE, 0x0000_0c00],
     );
     let swdio_path = write_file(dir.path(), "bad_pd5.bin", &bad_swdio);
     let out = run(&["flash", "--dry-run", &swdio_path]);
@@ -151,10 +152,10 @@ fn flash_dry_run_rejects_option_bytes_hex_swd_pin_reconfig_and_option_byte_write
 
     // Computed Option Bytes write without literal address.
     let bad_ob = build_thumb_image(
-        hk32::FLASH_BASE,
+        chip::FLASH_BASE,
         None,
         &[0x4802, 0x3010, 0x21cc, 0x8001, 0xe7fe, 0x46c0],
-        &[hk32::OPT_BYTES_BASE - 0x10],
+        &[chip::OPT_BYTES_BASE - 0x10],
     );
     let ob_bin_path = write_file(dir.path(), "bad_ob.bin", &bad_ob);
     let out = run(&["flash", "--dry-run", &ob_bin_path]);
@@ -165,7 +166,7 @@ fn flash_dry_run_rejects_option_bytes_hex_swd_pin_reconfig_and_option_byte_write
 fn audit_supports_standalone_bin_hex_and_slot_0_app_policy() {
     let dir = tempfile::tempdir().unwrap();
 
-    let standalone = build_thumb_image(hk32::FLASH_BASE, None, &[0xe7fe], &[]);
+    let standalone = build_thumb_image(chip::FLASH_BASE, None, &[0xe7fe], &[]);
     let standalone_bin = write_file(dir.path(), "standalone.bin", &standalone);
     let out = run(&["audit", &standalone_bin]);
     assert!(
@@ -206,7 +207,7 @@ fn audit_supports_standalone_bin_hex_and_slot_0_app_policy() {
         slot_base(0),
         Some(APP_MARKER),
         &[0x4801, 0x2114, 0x6001, 0xe7fe],
-        &[hk32::GPIOA_BASE],
+        &[chip::GPIOA_BASE],
     );
     let bad_app_path = write_file(dir.path(), "bad_app.bin", &bad_app);
     let out = run(&["audit", "--slot", "0", &bad_app_path]);
@@ -214,26 +215,34 @@ fn audit_supports_standalone_bin_hex_and_slot_0_app_policy() {
 }
 
 #[test]
-fn factory_and_plan_round_trip() {
+fn bundle_create_and_plan_round_trip() {
     let dir = tempfile::tempdir().unwrap();
-    let loader = build_thumb_image(hk32::FLASH_BASE, Some(LOADER_MARKER), &[0xe7fe], &[]);
+    let loader = build_thumb_image(chip::FLASH_BASE, Some(LOADER_MARKER), &[0xe7fe], &[]);
     let app_a = build_thumb_image(slot_base(0), Some(APP_MARKER), &[0xe7fe], &[]);
     let app_b = build_thumb_image(slot_base(1), Some(APP_MARKER), &[0xe7fe], &[]);
 
     let loader_path = write_file(dir.path(), "loader.bin", &loader);
     let a_path = write_file(dir.path(), "app_a.bin", &app_a);
     let b_path = write_file(dir.path(), "app_b.bin", &app_b);
-    let factory_path = dir.path().join("factory.bin");
-    let factory_str = factory_path.to_str().unwrap();
+    let bundle_path = dir.path().join("bundle.bin");
+    let bundle_str = bundle_path.to_str().unwrap();
 
-    let out = run(&["factory", &loader_path, "1", &a_path, &b_path, factory_str]);
+    let out = run(&[
+        "bundle",
+        "create",
+        &loader_path,
+        "1",
+        &a_path,
+        &b_path,
+        bundle_str,
+    ]);
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let out = run(&["plan", factory_str, &loader_path]);
+    let out = run(&["bundle", "plan", bundle_str, &loader_path]);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -247,23 +256,27 @@ fn factory_and_plan_round_trip() {
 #[test]
 fn write_commands_still_require_probe_current_and_write() {
     for (command, extras) in [
-        ("flash", &[][..]),
-        ("install", &["loader.bin"][..]),
-        ("restore", &["--sha256", "deadbeef"][..]),
+        (&["flash"][..], &[][..]),
+        (&["bundle", "install"][..], &["loader.bin"][..]),
+        (&["probe", "restore"][..], &["--sha256", "deadbeef"][..]),
     ] {
-        let mut args = vec![command, "image.bin"];
+        let mut args = command.to_vec();
+        args.push("image.bin");
         args.extend_from_slice(extras);
 
-        assert!(!run(&args).status.success(), "{command} missing all flags");
+        assert!(
+            !run(&args).status.success(),
+            "{command:?} missing all flags"
+        );
 
         args.extend(["--probe", "0483:3748:123"]);
         assert!(
             !run(&args).status.success(),
-            "{command} missing --current and --write"
+            "{command:?} missing --current and --write"
         );
 
         args.extend(["--current", "before.bin"]);
-        assert!(!run(&args).status.success(), "{command} missing --write");
+        assert!(!run(&args).status.success(), "{command:?} missing --write");
     }
 
     // --dry-run must conflict with write authorization flags.
@@ -283,4 +296,25 @@ fn write_commands_still_require_probe_current_and_write() {
             .status
             .success()
     );
+}
+
+#[test]
+fn probe_list_and_inspect_json_flags_are_recognized() {
+    let out = run(&["probe", "--help"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for sub in ["list", "inspect", "backup", "verify", "restore"] {
+        assert!(stdout.contains(sub), "missing {sub} in:\n{stdout}");
+    }
+
+    let out = run(&["probe", "inspect", "--help"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--json"));
+
+    let out = run(&["ota", "ble", "--help"]);
+    assert!(out.status.success());
+    let ble_help = String::from_utf8_lossy(&out.stdout);
+    for flag in ["--device", "--device-profile", "--usb", "--port", "--slot"] {
+        assert!(ble_help.contains(flag), "missing {flag} in:\n{ble_help}");
+    }
 }
