@@ -80,15 +80,6 @@ mod target {
         Maintenance,
     }
 
-    /// Verified boot destination chosen after optional maintenance checks.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BootPlan {
-        /// Jump to `slot`, optionally arming software `IWDG` when a fallback exists.
-        Boot { slot: SlotId, arm_watchdog: bool },
-        /// No valid application slot exists; release power latch and halt.
-        PowerOff,
-    }
-
     hk32f030m::boot_image!(marker = LOADER_MARKER, entry = loader_main);
     hk32f030m::flash_ramcode!();
 
@@ -134,10 +125,23 @@ mod target {
         }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn wait(ms: u32) {
         // SAFETY: `init_loader_hardware` configures 1 ms `SysTick` before `wait` is called.
         unsafe { MillisecondTick::inherited() }.wait_ms_at_least(ms);
+    }
+
+    fn boot_slot(gpio: UnlockedGpio, slot: SlotId, arm_watchdog: bool) {
+        // Freeze GPIOA/GPIOB pin modes (and attempt C/D where supported) until reset.
+        // Fail closed if `GPIOA`/`GPIOB` fail `LCKK` verification.
+        let Ok(locked) = gpio.lock_all_ports() else {
+            return;
+        };
+        if arm_watchdog {
+            Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
+        }
+        // SAFETY: `inspect_slots` verified the slot's MSP and Thumb reset vector.
+        unsafe { system::bootload(locked, slot.base()) }
     }
 
     #[inline(always)]
@@ -245,7 +249,7 @@ mod target {
         // Watchdog-fallback protection is keyed off the immediate `IWDG` reset
         // cause (avoiding persistent flash/Option Byte markers before explicit
         // maintenance and keeping `lcm-loader` inside its 8 KiB flash budget).
-        let (installed, protected_slot) = match selection {
+        let prefer_fallback = match selection {
             BootSelection::Maintenance => {
                 let protected_slot = cause
                     .is_watchdog()
@@ -261,57 +265,29 @@ mod target {
                 }
                 let installed =
                     wrpr_ok && maintenance(&mut flash, MAINTENANCE_MAX_POLLS, protected_slot);
-                (installed, protected_slot)
+                !installed && protected_slot.is_some()
             }
-            BootSelection::Fallback => {
-                let fallback_slot = inspect_slots(key, flash.slots())
-                    .fallback()
-                    .map(|slot| slot.id());
-                (false, fallback_slot)
-            }
+            BootSelection::Fallback => true,
             BootSelection::Primary => {
                 if cfg!(feature = "bench-ota") {
                     // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
                     // can deliver an update immediately after reset without holding PC3.
                     let _ = maintenance(&mut flash, BENCH_BOOT_POLLS, None);
                 }
-                (false, None)
+                false
             }
         };
 
         // Always re-read flash after maintenance rather than reusing a pre-maintenance scan.
-        let candidates = inspect_slots(key, flash.slots());
-        let plan = match (installed, protected_slot, candidates) {
-            // `BootCandidates::Two` covers both physical slots, so `working` is valid here.
-            (false, Some(working), BootCandidates::Two { .. }) => BootPlan::Boot {
-                slot: working,
-                arm_watchdog: false,
-            },
-            (_, _, BootCandidates::Two { primary, .. }) => BootPlan::Boot {
-                slot: primary.id(),
-                arm_watchdog: true,
-            },
-            (_, _, BootCandidates::One(primary)) => BootPlan::Boot {
-                slot: primary.id(),
-                arm_watchdog: false,
-            },
-            (_, _, BootCandidates::Empty) => BootPlan::PowerOff,
+        let target = match inspect_slots(key, flash.slots()) {
+            BootCandidates::Two { fallback, .. } if prefer_fallback => Some((fallback.id(), false)),
+            BootCandidates::Two { primary, .. } => Some((primary.id(), true)),
+            BootCandidates::One(primary) => Some((primary.id(), false)),
+            BootCandidates::Empty => None,
         };
-
-        match plan {
-            BootPlan::Boot { slot, arm_watchdog } => {
-                // Freeze GPIOA/GPIOB pin modes (and attempt C/D where supported) until reset.
-                // Fail closed if `GPIOA`/`GPIOB` fail `LCKK` verification.
-                let Ok(locked) = gpio.lock_all_ports() else {
-                    power_off();
-                };
-                if arm_watchdog {
-                    Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
-                }
-                // SAFETY: `inspect_slots` verified the slot's MSP and Thumb reset vector.
-                unsafe { system::bootload(locked, slot.base()) }
-            }
-            BootPlan::PowerOff => power_off(),
+        if let Some((slot, arm_watchdog)) = target {
+            boot_slot(gpio, slot, arm_watchdog);
         }
+        power_off()
     }
 }

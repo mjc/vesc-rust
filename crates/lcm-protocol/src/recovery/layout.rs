@@ -92,10 +92,7 @@ impl SlotId {
     /// Return the flash base address for this slot.
     #[must_use]
     pub const fn base(self) -> u32 {
-        match self {
-            Self::A => SLOTS_BASE,
-            Self::B => SLOTS_BASE + SLOT_SIZE_U32,
-        }
+        SLOTS_BASE + widen_u8_to_u32(self.as_u8()) * SLOT_SIZE_U32
     }
 }
 
