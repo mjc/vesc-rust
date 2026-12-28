@@ -1,11 +1,17 @@
 //! Refloat public bitmask realtime telemetry codecs (`COMMAND_REALTIME_DATA = 33`,
 //! `lukash/refloat` `src/main.c`).
+//!
+//! Scalar field offsets beyond `EXTRA_FLAGS` and `STATE_FLAGS` remain opaque
+//! until verified against an authoritative Refloat revision or hardware capture.
 
 use bitflags::bitflags;
-use vesc_protocol::BeReader;
+use vesc_protocol::{BeReader, BeWriter, SHORT_FRAME_OVERHEAD};
 
 use crate::state::StateFlags;
-use crate::{Command, DecodeError, PACKAGE_ID};
+use crate::{
+    COMM_CUSTOM_APP_DATA, Command, DecodeError, EncodeError, PACKAGE_ID, check_capacity,
+    decode_app_data_header, decode_vesc_payload_header, seal_frame_with_app_data,
+};
 
 /// Exact byte length of a `COMMAND_REALTIME_DATA` app-data request (`[101, 33, ctrl, mask1(4), mask2(4)]`).
 pub const REALTIME_REQUEST_LEN: usize = 11;
@@ -158,12 +164,86 @@ impl RealtimeRequest {
             b3,
         ]
     }
+
+    /// Encode as a `COMM_CUSTOM_APP_DATA` payload into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 11` without modifying `out`.
+    pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        check_capacity(REALTIME_REQUEST_LEN, out.len())?;
+        let mut w = BeWriter::new(out);
+        let _ = w.write_bytes(&self.encode_app_data());
+        Ok(w.written())
+    }
+
+    /// Encode as a sealed short VESC frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 17` without modifying `out`.
+    pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let app_data_len = 1 + REALTIME_REQUEST_LEN;
+        let required = app_data_len + SHORT_FRAME_OVERHEAD;
+        check_capacity(required, out.len())?;
+        let Some(payload) = out.get_mut(2..2 + app_data_len) else {
+            return Err(EncodeError::BufferTooSmall {
+                required,
+                available: out.len(),
+            });
+        };
+        let mut w = BeWriter::new(payload);
+        let _ = w.write_u8(COMM_CUSTOM_APP_DATA);
+        let _ = w.write_bytes(&self.encode_app_data());
+        seal_frame_with_app_data(out, app_data_len)
+    }
+
+    /// Decode a 9-byte request body following `[101, 33]`, retaining unknown bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Length`] when the body is not exactly 9 bytes.
+    pub fn decode_body(after_cmd: &[u8]) -> Result<Self, DecodeError> {
+        if after_cmd.len() != 9 {
+            return Err(DecodeError::Length);
+        }
+        let mut r = BeReader::new(after_cmd);
+        let control_flags =
+            RtControlFlags::from_bits_retain(r.read_u8().map_err(|_| DecodeError::Length)?);
+        let mask1 = RtMask1::from_bits_retain(r.read_u32().map_err(|_| DecodeError::Length)?);
+        let mask2 = RtMask2::from_bits_retain(r.read_u32().map_err(|_| DecodeError::Length)?);
+        Ok(Self {
+            control_flags,
+            mask1,
+            mask2,
+        })
+    }
+
+    /// Decode from a `COMM_CUSTOM_APP_DATA` payload (`[101, 33, ctrl, mask1(4), mask2(4)]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Header`] or [`DecodeError::Length`].
+    #[inline]
+    pub fn decode_app_data(payload: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode_body(decode_app_data_header(payload, Command::RealtimeData)?)
+    }
+
+    /// Decode from a full VESC payload (`[36, 101, 33, ctrl, mask1(4), mask2(4)]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Header`] or [`DecodeError::Length`].
+    #[inline]
+    pub fn decode_vesc_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode_body(decode_vesc_payload_header(payload, Command::RealtimeData)?)
+    }
 }
 
-/// Decoded `COMMAND_REALTIME_DATA` (`33`) header plus remaining scalar payload slice.
+/// Decoded `COMMAND_REALTIME_DATA` (`33`) header plus opaque remaining scalar payload slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RealtimeHeader<'a> {
-    /// Echoed control flags.
+    /// Echoed control flags (unknown bits retained).
     pub control_flags: RtControlFlags,
     /// Echoed primary field mask, retaining unknown bits.
     pub mask1: RtMask1,
@@ -171,7 +251,7 @@ pub struct RealtimeHeader<'a> {
     pub mask2: RtMask2,
     /// Monotonic Refloat timestamp (`d->time.now`).
     pub timestamp: u32,
-    /// Optional extra flags byte when `RtMask1::EXTRA_FLAGS` is set.
+    /// Optional extra flags byte when `RtMask1::EXTRA_FLAGS` is set (unknown bits retained).
     pub extra_flags: Option<RtExtraFlags>,
     /// Optional decoded 32-bit state flags when `RtMask1::STATE_FLAGS` is set.
     pub state_flags: Option<StateFlags>,
@@ -179,7 +259,29 @@ pub struct RealtimeHeader<'a> {
     pub fields: &'a [u8],
 }
 
+impl RealtimeHeader<'_> {
+    /// Return `true` if `control_flags`, `mask1`, `mask2`, or `extra_flags` contain
+    /// any bit not defined by this crate.
+    ///
+    /// Callers must refuse to interpret scalar field offsets when this returns `true`.
+    #[inline]
+    #[must_use]
+    pub const fn has_unknown_bits(&self) -> bool {
+        let extra_unknown = match self.extra_flags {
+            Some(flags) => flags.bits() & !RtExtraFlags::all().bits() != 0,
+            None => false,
+        };
+        (self.control_flags.bits() & !RtControlFlags::all().bits() != 0)
+            || (self.mask1.bits() & !RtMask1::all().bits() != 0)
+            || (self.mask2.bits() & !RtMask2::all().bits() != 0)
+            || extra_unknown
+    }
+}
+
 /// Decode the header of a `COMMAND_REALTIME_DATA` (`33`) reply following `[101, 33]`.
+///
+/// Unknown bits in `control_flags`, `mask1`, `mask2`, and `extra_flags` are preserved
+/// so callers can detect unsupported layouts via [`RealtimeHeader::has_unknown_bits`].
 ///
 /// # Errors
 ///
@@ -213,6 +315,26 @@ pub fn decode_realtime_header(after_cmd: &[u8]) -> Result<RealtimeHeader<'_>, De
     })
 }
 
+/// Decode a `COMMAND_REALTIME_DATA` header from a `COMM_CUSTOM_APP_DATA` payload (`[101, 33, ...]`).
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Header`], [`DecodeError::Length`], or [`DecodeError::InvalidFlags`].
+#[inline]
+pub fn decode_realtime_app_data(payload: &[u8]) -> Result<RealtimeHeader<'_>, DecodeError> {
+    decode_realtime_header(decode_app_data_header(payload, Command::RealtimeData)?)
+}
+
+/// Decode a `COMMAND_REALTIME_DATA` header from a full VESC payload (`[36, 101, 33, ...]`).
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Header`], [`DecodeError::Length`], or [`DecodeError::InvalidFlags`].
+#[inline]
+pub fn decode_realtime_vesc_payload(payload: &[u8]) -> Result<RealtimeHeader<'_>, DecodeError> {
+    decode_realtime_header(decode_vesc_payload_header(payload, Command::RealtimeData)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +345,7 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn encodes_request_and_decodes_header() {
+    fn encodes_request_and_decodes_header_retaining_unknown_bits() {
         let req = RealtimeRequest {
             control_flags: RtControlFlags::USE_FLOAT32,
             mask1: RtMask1::EXTRA_FLAGS | RtMask1::STATE_FLAGS | RtMask1::SPEED,
@@ -231,6 +353,7 @@ mod tests {
         };
         let encoded = req.encode_app_data();
         assert_eq!(encoded, [101, 33, 1, 0, 0, 0, 0x43, 0, 0, 0, 1]);
+        assert_eq!(RealtimeRequest::decode_app_data(&encoded), Ok(req));
 
         let flags = StateFlags {
             mode: Mode::Normal,
@@ -242,17 +365,24 @@ mod tests {
             beep_reason: BeepReason::None,
         };
         let mut reply = [0u8; 20];
-        reply[0] = req.control_flags.bits();
-        reply[1..5].copy_from_slice(&req.mask1.bits().to_be_bytes());
-        reply[5..9].copy_from_slice(&req.mask2.bits().to_be_bytes());
+        reply[0] = req.control_flags.bits() | 0x80;
+        reply[1..5].copy_from_slice(&(req.mask1.bits() | (1 << 31)).to_be_bytes());
+        reply[5..9].copy_from_slice(&(req.mask2.bits() | (1 << 30)).to_be_bytes());
         reply[9..13].copy_from_slice(&123_456u32.to_be_bytes());
-        reply[13] = RtExtraFlags::RECORDING.bits();
+        reply[13] = RtExtraFlags::RECORDING.bits() | 0x40;
         reply[14..18].copy_from_slice(&flags.encode().to_be_bytes());
         reply[18..20].copy_from_slice(&[0xde, 0xad]);
 
         let parsed = decode_realtime_header(&reply).expect("valid realtime header");
+        assert!(parsed.has_unknown_bits());
+        assert_eq!(parsed.control_flags.bits(), 0x81);
+        assert_eq!(parsed.mask1.bits() & (1 << 31), 1 << 31);
+        assert_eq!(parsed.mask2.bits() & (1 << 30), 1 << 30);
+        assert_eq!(
+            parsed.extra_flags.map(|f| f.bits()),
+            Some(RtExtraFlags::RECORDING.bits() | 0x40)
+        );
         assert_eq!(parsed.timestamp, 123_456);
-        assert_eq!(parsed.extra_flags, Some(RtExtraFlags::RECORDING));
         assert_eq!(parsed.state_flags, Some(flags));
         assert_eq!(parsed.fields, &[0xde, 0xad]);
     }

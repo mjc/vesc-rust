@@ -588,5 +588,27 @@ mod tests {
             StateFlags::decode(encoded | (1 << 19)),
             Err(DecodeError::InvalidFlags)
         );
+
+        // Unknown bits retained in StateStatusBits must not clobber other fields on encode.
+        let polluted = StateFlags {
+            status: StateStatusBits::from_bits_retain(u32::MAX),
+            ..base
+        };
+        let polluted_word = polluted.encode();
+        assert_eq!(
+            polluted_word,
+            StateFlags {
+                status: StateStatusBits::all(),
+                ..base
+            }
+            .encode()
+        );
+        assert_eq!(
+            StateFlags::decode(polluted_word),
+            Ok(StateFlags {
+                status: StateStatusBits::all(),
+                ..base
+            })
+        );
     }
 }

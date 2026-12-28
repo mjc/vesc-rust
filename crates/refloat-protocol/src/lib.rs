@@ -3,11 +3,11 @@
 //! Covers Refloat's canonical command IDs, state enums, packed 32-bit state
 //! flags, package info (`COMMAND_INFO = 0`), lights/alerts control
 //! (`COMMAND_LIGHTS_CONTROL = 20`, `COMMAND_ALERTS_CONTROL = 36`), external
-//! Light Control Module (`COMMAND_LCM_* = 24..=29`), charging notification
-//! (`COMMAND_CHARGING_STATE = 28`), and bitmask realtime telemetry
-//! (`COMMAND_REALTIME_DATA = 33`), matching `lukash/refloat` (`src/state.{h,c}`,
-//! `src/lcm.{h,c}`, `src/charging.{h,c}`, `src/footpad_sensor.h`, `src/bms.h`,
-//! `src/alert_tracker.h`, and `src/main.c`).
+//! Light Control Module (`COMMAND_LCM_* = 24..=28`; `COMMAND_LCM_GET_BATTERY = 29`
+//! has an ID only until its wire layout is verified), charging notification
+//! (`COMMAND_CHARGING_STATE = 28`), and bitmask realtime telemetry headers
+//! (`COMMAND_REALTIME_DATA = 33`, keeping scalar field payloads opaque until
+//! verified), matching `lukash/refloat`.
 //!
 //! All modules are `#![no_std]`, `#![forbid(unsafe_code)]`, and zero-allocation,
 //! so the same crate runs identically on 16 KiB Cortex-M0 LCM firmware,
@@ -33,8 +33,8 @@
 //! let LcmPollReply::Active(sample) = decode_lcm_poll_body(&raw).unwrap() else {
 //!     panic!("expected active poll reply");
 //! };
-//! assert_eq!(sample.motion, LcmMotion::Riding { duty: 72, inverted: true });
-//! assert_eq!(sample.decivolts, 800);
+//! assert_eq!(sample.motion(), LcmMotion::Riding { duty: 72, inverted: true });
+//! assert_eq!(sample.decivolts(), 800);
 //! ```
 
 #![no_std]
@@ -85,14 +85,17 @@ pub use info::{
 };
 pub use lcm::{
     CHARGING_STATE_FRAME_LEN, CHARGING_STATE_HEADER, CHARGING_STATE_MAGIC, ChargingState,
-    LCM_POLL_HEADER, LcmBrightness, LcmDeviceInfo, LcmFlags, LcmLightCtrl, LcmLightInfo, LcmMotion,
-    LcmPollReply, LcmSample, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, MAX_LCM_POLL_FRAME,
-    decode_charging_state_body, decode_lcm_poll_body, encode_charging_state_frame,
-    encode_lcm_poll_frame, encode_lcm_poll_reply, write_lcm_poll_frame,
+    Decivolts, LCM_POLL_HEADER, LcmBrightness, LcmDeviceInfo, LcmExtension, LcmFlags, LcmLightCtrl,
+    LcmLightInfo, LcmMotion, LcmPollReply, LcmSample, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH,
+    MAX_LCM_POLL_FRAME, POLL_FRAME_OVERHEAD, Percent, PitchDegrees, Relay,
+    decode_charging_state_body, decode_lcm_poll_app_data, decode_lcm_poll_body,
+    decode_lcm_poll_payload, encode_charging_state_frame, encode_lcm_poll_frame,
+    encode_lcm_poll_reply, encode_lcm_poll_reply_frame_into, encode_lcm_poll_request_frame_into,
+    write_lcm_poll_frame,
 };
 pub use realtime::{
     REALTIME_REQUEST_LEN, RealtimeHeader, RealtimeRequest, RtControlFlags, RtExtraFlags, RtMask1,
-    RtMask2, decode_realtime_header,
+    RtMask2, decode_realtime_app_data, decode_realtime_header, decode_realtime_vesc_payload,
 };
 pub use state::{
     AlertId, AlertType, BeepReason, BmsFaultCode, FootpadState, HapticFeedbackType, Mode,
@@ -110,13 +113,13 @@ pub const PACKAGE_ID: u8 = 101;
 pub enum DecodeError {
     /// Packet body is truncated or has an invalid length.
     Length,
-    /// Packet does not begin with Refloat's `[PACKAGE_ID, command]` prefix.
+    /// Packet does not begin with Refloat's expected VESC / `[PACKAGE_ID, command]` prefix.
     Header,
     /// Reserved flag bit is set or a wire enum nibble/byte is unknown.
     InvalidFlags,
     /// Duty, pitch or inversion is inconsistent with the reported state.
     InvalidMotionLevel,
-    /// Pack voltage is zero or negative (`<= 0` decivolts).
+    /// Pack voltage is outside `1..=i16::MAX` decivolts.
     InvalidVoltage,
     /// One of the brightness percentages exceeds `100%`.
     InvalidBrightness,
@@ -132,8 +135,8 @@ impl core::fmt::Display for DecodeError {
             Self::Length => "truncated or malformed Refloat payload length",
             Self::Header => "invalid Refloat package/command header",
             Self::InvalidFlags => "invalid or reserved Refloat flags",
-            Self::InvalidMotionLevel => "invalid Refloat duty, pitch or inversion",
-            Self::InvalidVoltage => "non-positive pack voltage",
+            Self::InvalidMotionLevel => "Refloat duty or pitch value out of range",
+            Self::InvalidVoltage => "Refloat pack voltage outside 1..=32767 decivolts",
             Self::InvalidBrightness => "Refloat brightness percentage exceeds 100%",
             Self::InvalidChargingHeader => "invalid Refloat charging state magic or active flag",
             Self::UnsupportedVersion => "unsupported Refloat command version or opcode",
@@ -159,6 +162,36 @@ fn trim_nul(bytes: &[u8]) -> &[u8] {
     bytes.split(|&byte| byte == 0).next().unwrap_or_default()
 }
 
+/// Why encoding a Refloat wire message failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// Destination slice is smaller than the encoded wire representation.
+    BufferTooSmall {
+        /// Exact byte length required.
+        required: usize,
+        /// Byte length supplied by the caller.
+        available: usize,
+    },
+    /// Firmware/device name exceeded the protocol or short-frame length limit.
+    InvalidName,
+}
+
+impl core::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BufferTooSmall {
+                required,
+                available,
+            } => write!(
+                f,
+                "Refloat encode buffer too small: need {required} bytes, got {available}"
+            ),
+            Self::InvalidName => f.write_str("Refloat device name exceeds maximum length"),
+        }
+    }
+}
+
+impl core::error::Error for EncodeError {}
 vesc_protocol::wire_enum! {
     /// Refloat custom app-data command IDs (`lukash/refloat` `src/main.c`, `src/lcm.h`, `src/charging.h`).
     pub enum Command {
@@ -206,13 +239,13 @@ vesc_protocol::wire_enum! {
         LcmDeviceInfo = 27,
         /// External LCM charger status notification (`COMMAND_CHARGING_STATE = 28`).
         ChargingState = 28,
-        /// External LCM battery query (`COMMAND_LCM_GET_BATTERY = 29`).
+        /// External LCM battery query (`COMMAND_LCM_GET_BATTERY = 29`; codec incomplete until payload layout is verified).
         LcmGetBattery = 29,
         /// Internal dynamic realtime telemetry (`COMMAND_REALTIME_DATA_INTERNAL = 31`).
         RealtimeDataInternal = 31,
         /// Internal dynamic realtime field ID discovery (`COMMAND_REALTIME_DATA_INTERNAL_IDS = 32`).
         RealtimeDataInternalIds = 32,
-        /// Public bitmask realtime telemetry (`COMMAND_REALTIME_DATA = 33`).
+        /// Public bitmask realtime telemetry (`COMMAND_REALTIME_DATA = 33`; header codec only until scalar layouts are verified).
         RealtimeData = 33,
         /// Active alert list (`COMMAND_ALERTS_LIST = 35`).
         AlertsList = 35,
@@ -231,7 +264,93 @@ vesc_protocol::wire_enum! {
 ///
 /// Returns [`DecodeError::Header`] if `payload` does not start with `[101, cmd.id()]`.
 #[inline]
+pub fn decode_app_data_header(payload: &[u8], cmd: Command) -> Result<&[u8], DecodeError> {
+    vesc_protocol::app_data::parse_app_data_header(payload, PACKAGE_ID, cmd.id())
+        .map_err(|_| DecodeError::Header)
+}
+
+/// Strip `[COMM_CUSTOM_APP_DATA, PACKAGE_ID, cmd]` from a full VESC payload.
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Header`] if `payload` does not start with `[36, 101, cmd.id()]`.
+#[inline]
+pub fn decode_vesc_payload_header(payload: &[u8], cmd: Command) -> Result<&[u8], DecodeError> {
+    let [COMM_CUSTOM_APP_DATA, app_data @ ..] = payload else {
+        return Err(DecodeError::Header);
+    };
+    decode_app_data_header(app_data, cmd)
+}
+
+/// Alias for [`decode_app_data_header`].
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Header`] if `payload` does not start with `[101, cmd.id()]`.
+#[inline]
 pub fn strip_app_data_header(payload: &[u8], cmd: Command) -> Result<&[u8], DecodeError> {
-    let prefix = [PACKAGE_ID, cmd.id()];
-    payload.strip_prefix(&prefix).ok_or(DecodeError::Header)
+    decode_app_data_header(payload, cmd)
+}
+
+/// Check that `out` can hold `required` bytes before writing anything.
+#[inline]
+pub(crate) const fn check_capacity(required: usize, out_len: usize) -> Result<(), EncodeError> {
+    if out_len < required {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available: out_len,
+        });
+    }
+    Ok(())
+}
+
+/// Seal `app_data_len` bytes starting at `out[2..2 + app_data_len]` into a short VESC frame.
+#[inline]
+pub(crate) fn seal_frame_with_app_data(
+    out: &mut [u8],
+    app_data_len: usize,
+) -> Result<usize, EncodeError> {
+    let required = app_data_len.saturating_add(vesc_protocol::SHORT_FRAME_OVERHEAD);
+    let Some(frame) = out.get_mut(..required) else {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available: out.len(),
+        });
+    };
+    if !vesc_protocol::seal_short_frame(frame) {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available: out.len(),
+        });
+    }
+    Ok(required)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_helpers_validate_both_layers() {
+        assert_eq!(
+            decode_app_data_header(&[101, 24, 9, 8], Command::LcmPoll),
+            Ok(&[9, 8][..])
+        );
+        assert_eq!(
+            decode_app_data_header(&[100, 24, 9], Command::LcmPoll),
+            Err(DecodeError::Header)
+        );
+        assert_eq!(
+            decode_vesc_payload_header(&[36, 101, 24, 7], Command::LcmPoll),
+            Ok(&[7][..])
+        );
+        assert_eq!(
+            decode_vesc_payload_header(&[4, 101, 24, 7], Command::LcmPoll),
+            Err(DecodeError::Header)
+        );
+        assert_eq!(
+            strip_app_data_header(&[101, 28], Command::ChargingState),
+            Ok(&[][..])
+        );
+    }
 }
