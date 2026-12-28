@@ -99,12 +99,9 @@ macro_rules! flash_ramcode {
 
                 #[inline(always)]
                 unsafe fn wait_idle() {
-                    // SAFETY: polling `FLASH_SR.BSY` during flash erase/program.
-                    unsafe {
-                        while read(SR) & flash::SR_BSY != 0 {
-                            $crate::cortex_m::asm::nop();
-                        }
-                    }
+                    // SAFETY: polling `FLASH_SR.BSY` during flash erase/program;
+                    // volatile MMIO reads cannot be elided, so no `nop` is needed.
+                    unsafe { while read(SR) & flash::SR_BSY != 0 {} }
                 }
 
                 let dest = page.address();
@@ -118,27 +115,36 @@ macro_rules! flash_ramcode {
                     write(FLASH_CTRL_BASE + flash::KEYR, flash::KEY2);
                     // Every post-unlock path flows through the single constant
                     // `CR_LOCK` write below (never read-modify-write forbidden bits).
-                    let mut ok = (read(CR) & flash::CR_UNSAFE_AFTER_UNLOCK) == 0;
-                    if ok {
+                    let ok = 'flash: {
+                        if (read(CR) & flash::CR_UNSAFE_AFTER_UNLOCK) != 0 {
+                            break 'flash false;
+                        }
                         write(SR, flash::SR_CLEAR_ALL);
                         write(CR, flash::CR_PER);
                         write(FLASH_CTRL_BASE + flash::AR, dest);
                         write(CR, flash::CR_PER | flash::CR_STRT);
                         wait_idle();
-                        ok = (read(SR) & flash::SR_ERR_MASK) == 0;
+                        let sr = read(SR);
                         write(CR, 0);
+                        if (sr & flash::SR_ERR_MASK) != 0 {
+                            break 'flash false;
+                        }
                         let mut offset = 0usize;
-                        while ok && offset < $crate::PAGE_SIZE {
+                        while offset < $crate::PAGE_SIZE {
                             write(CR, flash::CR_PG);
                             let word = u16::from_le_bytes([data[offset], data[offset + 1]]);
                             core::ptr::without_provenance_mut::<u16>(dest as usize + offset)
                                 .write_volatile(word);
                             wait_idle();
-                            ok = (read(SR) & flash::SR_ERR_MASK) == 0;
+                            let sr = read(SR);
                             write(CR, 0);
+                            if (sr & flash::SR_ERR_MASK) != 0 {
+                                break 'flash false;
+                            }
                             offset += 2;
                         }
-                    }
+                        true
+                    };
                     write(CR, flash::CR_LOCK);
                     ok
                 }
