@@ -1,0 +1,16 @@
+[package]
+name = "lcm-core"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lcm-protocol = { path = "../lcm-protocol" }
+
+[target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
+proptest.workspace = true
+vescpkg-client = { path = "../vescpkg-client" }

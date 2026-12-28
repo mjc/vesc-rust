@@ -24,7 +24,7 @@
       devShells = forSystems (pkgs:
         let
           rustToolchain = pkgs.rust-bin.stable."1.101.0".default.override {
-            targets = [ "thumbv7em-none-eabihf" ];
+            targets = [ "thumbv6m-none-eabi" "thumbv7em-none-eabihf" ];
             extensions = [ "llvm-tools-preview" "rust-src" ];
           };
 
@@ -93,7 +93,7 @@
       checks = forSystems (pkgs:
         let
           rustToolchain = pkgs.rust-bin.stable."1.101.0".default.override {
-            targets = [ "thumbv7em-none-eabihf" ];
+            targets = [ "thumbv6m-none-eabi" "thumbv7em-none-eabihf" ];
             extensions = [ "llvm-tools-preview" "rust-src" ];
           };
 

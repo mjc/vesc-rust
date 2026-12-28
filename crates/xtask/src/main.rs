@@ -82,6 +82,8 @@ Tasks:
   clippy-pedantic              clippy::pedantic across core crates and examples
   vescpkg-rs-sys-target-check  verify zero normal deps and thumbv7em check
   thumb-dispatch-smoke         lower thumbv7em bitcode and verify VescIf dispatch offsets
+  lcm                          build the LCM bench loader, both app slots and Rust flasher
+  lcm-size                     link all six Cortex-M0 LCM profiles against budget.ld
   arm-gates                    all ARM target checks, thumb smoke, and representative package builds
   arm-noalloc-check            check vescpkg-rs without default features on thumbv7em
   arm-clippy                   pedantic clippy for vescpkg-rs-sys and release ARM examples
@@ -283,6 +285,8 @@ enum Task {
     VescpkgRsSysTargetCheck,
     ThumbDispatchSmoke,
     ArmGates,
+    LcmSize,
+    Lcm,
     ArmClippy,
     SafeExampleCheck,
     FobElfAudit(Option<PathBuf>),
@@ -324,6 +328,8 @@ fn parse_args(args: &[String]) -> Result<Task, String> {
         "clippy-pedantic" => no_args(name, rest, Task::ClippyPedantic),
         "vescpkg-rs-sys-target-check" => no_args(name, rest, Task::VescpkgRsSysTargetCheck),
         "thumb-dispatch-smoke" => no_args(name, rest, Task::ThumbDispatchSmoke),
+        "lcm" => no_args(name, rest, Task::Lcm),
+        "lcm-size" => no_args(name, rest, Task::LcmSize),
         "arm-gates" => no_args(name, rest, Task::ArmGates),
         "arm-clippy" => no_args(name, rest, Task::ArmClippy),
         "safe-example-check" => no_args(name, rest, Task::SafeExampleCheck),
@@ -493,6 +499,8 @@ fn execute_task(task: Task) -> Result<(), String> {
         Task::ClippyPedantic => run_clippy_pedantic(&repo_root()?),
         Task::VescpkgRsSysTargetCheck => run_vescpkg_rs_sys_target_check(&repo_root()?),
         Task::ThumbDispatchSmoke => run_thumb_dispatch_smoke(&repo_root()?),
+        Task::Lcm => run_lcm(&repo_root()?),
+        Task::LcmSize => run_lcm_size(&repo_root()?),
         Task::ArmGates => run_arm_gates(&repo_root()?),
         Task::ArmClippy => run_arm_clippy(&repo_root()?),
         Task::SafeExampleCheck => run_safe_example_check(&repo_root()?),
@@ -666,7 +674,206 @@ fn run_arm_clippy(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn lcm_target_dir(root: &Path, target_dir: Option<&OsStr>) -> PathBuf {
+    target_dir.map_or_else(|| root.join("target"), |dir| root.join(dir))
+}
+
+fn run_lcm_size(root: &Path) -> Result<(), String> {
+    const TARGET: &str = "thumbv6m-none-eabi";
+    let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
+    let elf = target_dir.join(TARGET).join("release/lcm-size");
+    for board in ["pintv", "xrv", "gtv", "adv-p42a", "adv-dg40", "adv2"] {
+        eprintln!("Checking LCM budget for {board}");
+        command_status(
+            Command::new(cargo_program())
+                .current_dir(root)
+                .args([
+                    "build",
+                    "--locked",
+                    "--release",
+                    "-p",
+                    "lcm-fw",
+                    "--bin",
+                    "lcm-size",
+                    "--target",
+                    TARGET,
+                    "--no-default-features",
+                    "--features",
+                    board,
+                    "--target-dir",
+                ])
+                .arg(&target_dir),
+        )?;
+        command_status(
+            Command::new("arm-none-eabi-size")
+                .current_dir(root)
+                .arg(&elf),
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_elf_pt_load_bounds(
+    elf_bytes: &[u8],
+    name: &str,
+    flash_start: u32,
+    flash_end: u32,
+    allow_sram_vma: bool,
+) -> Result<(), String> {
+    const PT_LOAD: u32 = 1;
+    const SRAM_START: u32 = 0x2000_0000;
+    const SRAM_END: u32 = 0x2000_0800;
+
+    if elf_bytes.len() < 52 || &elf_bytes[0..4] != b"\x7fELF" {
+        return Err(format!("{name}: invalid ELF header"));
+    }
+    if elf_bytes[4] != 1 || elf_bytes[5] != 1 {
+        return Err(format!("{name}: expected 32-bit little-endian ELF"));
+    }
+    let read_u16 = |off: usize| -> Result<u16, String> {
+        let bytes: [u8; 2] = elf_bytes
+            .get(off..off + 2)
+            .ok_or_else(|| format!("{name}: truncated ELF at offset {off}"))?
+            .try_into()
+            .map_err(|_| format!("{name}: invalid u16 slice"))?;
+        Ok(u16::from_le_bytes(bytes))
+    };
+    let read_u32 = |off: usize| -> Result<u32, String> {
+        let bytes: [u8; 4] = elf_bytes
+            .get(off..off + 4)
+            .ok_or_else(|| format!("{name}: truncated ELF at offset {off}"))?
+            .try_into()
+            .map_err(|_| format!("{name}: invalid u32 slice"))?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+
+    let phoff = read_u32(28)? as usize;
+    let phentsize = usize::from(read_u16(42)?);
+    let phnum = usize::from(read_u16(44)?);
+    if phentsize < 32 || phnum == 0 {
+        return Err(format!(
+            "{name}: unexpected program header table (phentsize={phentsize}, phnum={phnum})"
+        ));
+    }
+
+    let mut load_count = 0usize;
+    for idx in 0..phnum {
+        let base = phoff
+            .checked_add(idx * phentsize)
+            .ok_or_else(|| format!("{name}: program header offset overflow"))?;
+        let p_type = read_u32(base)?;
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_vaddr = read_u32(base + 8)?;
+        let p_paddr = read_u32(base + 12)?;
+        let p_filesz = read_u32(base + 16)?;
+        let p_memsz = read_u32(base + 20)?;
+        if p_filesz == 0 && p_memsz == 0 {
+            continue;
+        }
+        load_count += 1;
+        if p_filesz > 0 {
+            let p_end = p_paddr
+                .checked_add(p_filesz)
+                .ok_or_else(|| format!("{name}: PT_LOAD[{idx}] LMA overflow"))?;
+            if p_paddr < flash_start || p_end > flash_end {
+                return Err(format!(
+                    "{name}: PT_LOAD[{idx}] LMA {p_paddr:#010x}..{p_end:#010x} escapes allowed main flash {flash_start:#010x}..{flash_end:#010x}"
+                ));
+            }
+        }
+        if p_memsz > 0 {
+            let v_end = p_vaddr
+                .checked_add(p_memsz)
+                .ok_or_else(|| format!("{name}: PT_LOAD[{idx}] VMA overflow"))?;
+            let in_flash = p_vaddr >= flash_start && v_end <= flash_end;
+            let in_sram = allow_sram_vma && p_vaddr >= SRAM_START && v_end <= SRAM_END;
+            if !in_flash && !in_sram {
+                return Err(format!(
+                    "{name}: PT_LOAD[{idx}] VMA {p_vaddr:#010x}..{v_end:#010x} escapes allowed region"
+                ));
+            }
+        }
+    }
+    if load_count == 0 {
+        return Err(format!("{name}: no non-empty PT_LOAD segments found"));
+    }
+    Ok(())
+}
+
+fn run_lcm(root: &Path) -> Result<(), String> {
+    const TARGET: &str = "thumbv6m-none-eabi";
+    let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
+    let dir = target_dir.join(TARGET).join("release");
+    for (name, flash_start, flash_end, allow_sram_vma) in [
+        ("lcm-loader", 0x0800_0000u32, 0x0800_1fe0u32, true),
+        ("lcm-a", 0x0800_2000u32, 0x0800_2f80u32, false),
+        ("lcm-b", 0x0800_3000u32, 0x0800_3f80u32, false),
+    ] {
+        // Tune inlining only for these final Cortex-M0 binaries. With the pinned
+        // toolchain this reduces both flash use and the loader's peak stack.
+        command_status(
+            Command::new(cargo_program())
+                .current_dir(root)
+                .args([
+                    "rustc",
+                    "--locked",
+                    "--release",
+                    "-p",
+                    "lcm-fw",
+                    "--target",
+                    TARGET,
+                    "--features",
+                    "pintv",
+                    "--bin",
+                    name,
+                    "--target-dir",
+                ])
+                .arg(&target_dir)
+                .args(["--", "-Cllvm-args=-inline-threshold=40"]),
+        )?;
+        let elf = dir.join(name);
+        let elf_bytes = fs::read(&elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
+        verify_elf_pt_load_bounds(&elf_bytes, name, flash_start, flash_end, allow_sram_vma)?;
+        let bin = elf.with_extension("bin");
+        command_status(
+            Command::new("arm-none-eabi-objcopy")
+                .current_dir(root)
+                .args(["-O", "binary"])
+                .arg(&elf)
+                .arg(&bin),
+        )?;
+        let bytes = fs::metadata(&bin).map_err(|e| e.to_string())?.len();
+        eprintln!("{} ({bytes} bytes)", bin.display());
+    }
+    command_status(
+        Command::new(cargo_program())
+            .current_dir(root)
+            .args(["build", "--locked", "-p", "lcm-flash", "--target-dir"])
+            .arg(&target_dir),
+    )?;
+    let tool = target_dir.join("debug").join("lcm-flash");
+    command_status(
+        Command::new(&tool)
+            .current_dir(root)
+            .arg("audit")
+            .arg(dir.join("lcm-loader.bin")),
+    )?;
+    for (name, slot) in [("lcm-a.bin", "0"), ("lcm-b.bin", "1")] {
+        command_status(
+            Command::new(&tool)
+                .current_dir(root)
+                .args(["audit", "--slot", slot])
+                .arg(dir.join(name)),
+        )?;
+    }
+    Ok(())
+}
+
 fn run_arm_gates(root: &Path) -> Result<(), String> {
+    run_lcm(root)?;
+    run_lcm_size(root)?;
     run_vescpkg_rs_sys_target_check(root)?;
     run_thumb_dispatch_smoke(root)?;
     cargo_status(root, SimpleTask::ArmNoallocCheck.cargo_args())?;
@@ -1564,6 +1771,8 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         for help in ["-h", "--help", "help"] {
             assert_eq!(parse_args(&[help.to_owned()]), Ok(Task::Help));
         }
+        assert_eq!(parse_args(&["lcm".to_owned()]), Ok(Task::Lcm));
+        assert_eq!(parse_args(&["lcm-size".to_owned()]), Ok(Task::LcmSize));
         assert_eq!(parse_args(&["pre-commit".to_owned()]), Ok(Task::CheckFull));
         assert_eq!(
             parse_args(&["fmt".to_owned()]),
@@ -1891,5 +2100,70 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         )
         .expect_err("non-zero exit status should propagate");
         assert!(err.contains("failed with"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn lcm_target_dir_resolves_unset_relative_and_absolute_paths() {
+        let root = std::path::Path::new("/workspace/repo");
+        let abs = std::path::PathBuf::from("/custom/target");
+        assert_eq!(super::lcm_target_dir(root, None), root.join("target"));
+        assert_eq!(
+            super::lcm_target_dir(root, Some(std::ffi::OsStr::new("target/devenv"))),
+            root.join("target/devenv")
+        );
+        assert_eq!(super::lcm_target_dir(root, Some(abs.as_os_str())), abs);
+    }
+
+    #[test]
+    fn verify_elf_pt_load_bounds_accepts_flash_and_ramcode_and_rejects_option_bytes() {
+        fn make_elf(segments: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+            let mut elf = vec![0u8; 52 + segments.len() * 32];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 1; // ELFCLASS32
+            elf[5] = 1; // ELFDATA2LSB
+            elf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+            elf[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+            elf[44..46].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // e_phnum
+            for (i, &(vaddr, paddr, filesz, memsz)) in segments.iter().enumerate() {
+                let off = 52 + i * 32;
+                elf[off..off + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+                elf[off + 8..off + 12].copy_from_slice(&vaddr.to_le_bytes());
+                elf[off + 12..off + 16].copy_from_slice(&paddr.to_le_bytes());
+                elf[off + 16..off + 20].copy_from_slice(&filesz.to_le_bytes());
+                elf[off + 20..off + 24].copy_from_slice(&memsz.to_le_bytes());
+            }
+            elf
+        }
+
+        // Valid loader: text in flash + .ramcode VMA in SRAM with LMA in flash
+        let loader = make_elf(&[
+            (0x0800_0000, 0x0800_0000, 2000, 2000),
+            (0x2000_0000, 0x0800_0800, 164, 164),
+        ]);
+        super::verify_elf_pt_load_bounds(&loader, "lcm-loader", 0x0800_0000, 0x0800_1fe0, true)
+            .expect("valid loader ELF");
+
+        // Reject Option Bytes segment
+        let opt_bytes = make_elf(&[
+            (0x0800_0000, 0x0800_0000, 256, 256),
+            (0x1fff_f800, 0x1fff_f800, 16, 16),
+        ]);
+        assert!(
+            super::verify_elf_pt_load_bounds(
+                &opt_bytes,
+                "lcm-loader",
+                0x0800_0000,
+                0x0800_1fe0,
+                true
+            )
+            .is_err()
+        );
+
+        // Reject app segment overlapping manifest page or SRAM VMA
+        let bad_app = make_elf(&[(0x0800_2000, 0x0800_2000, 4000, 4000)]);
+        assert!(
+            super::verify_elf_pt_load_bounds(&bad_app, "lcm-a", 0x0800_2000, 0x0800_2f80, false)
+                .is_err()
+        );
     }
 }

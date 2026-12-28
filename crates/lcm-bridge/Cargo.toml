@@ -1,0 +1,34 @@
+[package]
+name = "lcm-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "BLE-to-UART bridge VESC package for talking to an HK32 LCM."
+
+publish = false
+
+[package.metadata.vescpkg]
+name = "LCM BLE-UART Bridge"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "lcm-bridge"
+path = "src/main.rs"
+
+[dependencies]
+lcm-protocol = { path = "../lcm-protocol" }
+vescpkg-rs = { path = "../vescpkg-rs", features = ["macros", "in-place-init", "global-allocator"] }
+
+[dev-dependencies]
+vescpkg-rs = { path = "../vescpkg-rs", features = ["macros", "in-place-init", "global-allocator", "test-support"] }
+
+[build-dependencies]
+vescpkg-build-support = { path = "../vescpkg-build-support" }
+
+[features]
+test-support = ["vescpkg-rs/test-support"]

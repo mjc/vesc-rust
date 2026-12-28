@@ -84,6 +84,7 @@ pub(crate) fn alloc_and_register_host_runtime_header<T: 'static>(
     let slot_addr = core::ptr::from_ref(info).addr();
     let boxed = crate::rust_alloc::boxed::Box::new(FirmwareRuntimeHeader {
         magic: RUNTIME_MAGIC,
+        uart_owned: AtomicBool::new(false),
         state_type: TypeId::of::<T>(),
         lifecycle: RuntimeLifecycle::new_installing(),
         payload: AtomicPtr::new(state.as_ptr().cast()),

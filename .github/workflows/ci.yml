@@ -24,11 +24,11 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y gcc-arm-none-eabi libnewlib-arm-none-eabi libclang-dev libdbus-1-dev pkg-config
+          sudo apt-get install --no-install-recommends -y gcc-arm-none-eabi libnewlib-arm-none-eabi libclang-dev libdbus-1-dev ninja-build pkg-config
       - name: Install Rust 1.101.0
         uses: dtolnay/rust-toolchain@1.101.0
         with:
-          targets: thumbv7em-none-eabihf
+          targets: thumbv6m-none-eabi,thumbv7em-none-eabihf
           components: rustfmt, clippy, llvm-tools-preview, rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Install Cargo tools
@@ -47,11 +47,11 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y gcc-arm-none-eabi libnewlib-arm-none-eabi libclang-dev libdbus-1-dev pkg-config
+          sudo apt-get install --no-install-recommends -y gcc-arm-none-eabi libnewlib-arm-none-eabi libclang-dev libdbus-1-dev ninja-build pkg-config
       - name: Install Rust 1.101.0
         uses: dtolnay/rust-toolchain@1.101.0
         with:
-          targets: thumbv7em-none-eabihf
+          targets: thumbv6m-none-eabi,thumbv7em-none-eabihf
           components: rustfmt, clippy, llvm-tools-preview, rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Install Cargo tools

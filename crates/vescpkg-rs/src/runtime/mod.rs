@@ -122,7 +122,8 @@ pub(crate) use firmware::{
 };
 #[cfg(all(not(test), target_arch = "arm"))]
 pub(crate) use firmware::{
-    current_callback_flags, current_gpio_leases, current_native_image, enter_runtime_probe,
+    current_callback_flags, current_gpio_leases, current_native_image, current_uart_owned,
+    enter_runtime_probe,
 };
 #[cfg(target_arch = "arm")]
 use mutex::HeaderEntryStateLockGuard;

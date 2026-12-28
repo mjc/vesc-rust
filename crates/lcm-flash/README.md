@@ -11,7 +11,7 @@ TOOL="${CARGO_TARGET_DIR:-target}/debug/lcm-flash"
 ```
 
 **Bench only.** This build supports only the PintV board profile. Confirm the
-LCM wiring independently of the MCU marking. The firmware disables charging and
+LCM wiring independently of the MCU marking. The [firmware](../lcm-fw/README.md) disables charging and
 requires parked Refloat replies for button shutdown. Physical programming and
 power behavior still need testing. Use an isolated spare, motor and charger
 disconnected, stable power through reset and an independent cutoff. Confirm

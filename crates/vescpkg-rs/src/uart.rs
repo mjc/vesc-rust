@@ -10,7 +10,26 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::BaudRate;
 
+#[cfg(not(target_arch = "arm"))]
 static UART_OWNED: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(
+    not(target_arch = "arm"),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "ARM builds return None when no runtime callback flags header is active"
+    )
+)]
+fn uart_owned_flag() -> Option<&'static AtomicBool> {
+    #[cfg(not(target_arch = "arm"))]
+    {
+        Some(&UART_OWNED)
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        crate::runtime::current_uart_owned()
+    }
+}
 
 /// Failure returned by a UART operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +105,10 @@ impl Uart {
         baud: BaudRate,
         mode: UartDuplexMode,
     ) -> Result<UartSession, UartError> {
-        if UART_OWNED
+        let Some(owned) = uart_owned_flag() else {
+            return Err(UartError::Unavailable);
+        };
+        if owned
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
@@ -99,11 +121,11 @@ impl Uart {
                 _not_sync: PhantomData,
             }),
             Some(false) => {
-                UART_OWNED.store(false, Ordering::Release);
+                owned.store(false, Ordering::Release);
                 Err(UartError::Rejected)
             }
             None => {
-                UART_OWNED.store(false, Ordering::Release);
+                owned.store(false, Ordering::Release);
                 Err(UartError::Unavailable)
             }
         }
@@ -215,7 +237,9 @@ impl embedded_io::Write for UartSession {
 
 impl Drop for UartSession {
     fn drop(&mut self) {
-        UART_OWNED.store(false, Ordering::Release);
+        if let Some(owned) = uart_owned_flag() {
+            owned.store(false, Ordering::Release);
+        }
     }
 }
 

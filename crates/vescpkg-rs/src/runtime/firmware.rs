@@ -121,6 +121,7 @@ impl CallbackFlags {
 #[repr(C)]
 pub(crate) struct FirmwareRuntimeHeader {
     pub(super) magic: u32,
+    pub(super) uart_owned: AtomicBool,
     pub(super) state_type: TypeId,
     pub(super) lifecycle: RuntimeLifecycle,
     pub(super) payload: AtomicPtr<core::ffi::c_void>,
@@ -291,6 +292,7 @@ pub(crate) unsafe fn allocate_and_install_firmware_runtime_with<T: 'static>(
     unsafe {
         header_ptr.as_ptr().write(FirmwareRuntimeHeader {
             magic: RUNTIME_MAGIC,
+            uart_owned: AtomicBool::new(false),
             state_type: TypeId::of::<T>(),
             lifecycle: RuntimeLifecycle::new_installing(),
             payload: AtomicPtr::new(payload.cast()),
@@ -603,6 +605,15 @@ pub(crate) fn current_callback_flags() -> Option<&'static CallbackFlags> {
         .lifecycle
         .is_admitting()
         .then_some(&header.callback_flags)
+}
+
+#[cfg(all(not(test), target_arch = "arm"))]
+pub(crate) fn current_uart_owned() -> Option<&'static AtomicBool> {
+    let header = current_firmware_header()?;
+    header
+        .lifecycle
+        .is_admitting()
+        .then_some(&header.uart_owned)
 }
 
 #[cfg(all(not(test), target_arch = "arm"))]

@@ -268,6 +268,23 @@ pub(crate) mod ffi {
 
 #[cfg(feature = "in-place-init")]
 pub use pin_init;
+
+/// Initialize a fixed-size byte array to all zeroes directly in place without
+/// staging `[u8; N]` on the stack.
+#[cfg(feature = "in-place-init")]
+#[must_use]
+pub fn init_zeroed_bytes<const N: usize>() -> impl pin_init::Init<[u8; N], core::convert::Infallible>
+{
+    pin_init::init_from_closure(|mut slot: pin_init::PinUninit<'_, [u8; N]>| {
+        let ptr = slot.get_mut().as_mut_ptr();
+        // SAFETY: `ptr` points to uninitialized, exclusively owned `[u8; N]`
+        // storage and every all-zero byte pattern is a valid `[u8; N]`.
+        unsafe {
+            ptr.write_bytes(0, 1);
+            Ok(slot.init_ok())
+        }
+    })
+}
 #[cfg(feature = "macros")]
 pub use vescpkg_derive::{VescConfig, VescMessage};
 
