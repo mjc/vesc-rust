@@ -269,14 +269,11 @@ mod target {
         // Always re-read flash after maintenance rather than reusing a pre-maintenance scan.
         let candidates = inspect_slots(key, flash.slots());
         let plan = match (installed, protected_slot, candidates) {
-            (false, Some(working), BootCandidates::Two { primary, fallback })
-                if primary.id() == working || fallback.id() == working =>
-            {
-                BootPlan::Boot {
-                    slot: working,
-                    arm_watchdog: false,
-                }
-            }
+            // `BootCandidates::Two` covers both physical slots, so `working` is valid here.
+            (false, Some(working), BootCandidates::Two { .. }) => BootPlan::Boot {
+                slot: working,
+                arm_watchdog: false,
+            },
             (_, _, BootCandidates::Two { primary, .. }) => BootPlan::Boot {
                 slot: primary.id(),
                 arm_watchdog: true,

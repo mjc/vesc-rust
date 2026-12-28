@@ -8,7 +8,9 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
@@ -62,6 +64,20 @@ fn vesc_packet(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+fn resolve_cargo_target_dir(workspace_root: &Path, cargo_target_dir: Option<&OsStr>) -> PathBuf {
+    match cargo_target_dir {
+        Some(dir) if !dir.is_empty() => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        }
+        _ => workspace_root.join("target"),
+    }
+}
+
 /// Build `lcm-loader`, `lcm-a`, and `lcm-b` with `xtask lcm`'s exact compiler
 /// flags so emulator runs never silently validate stale or differently-inlined
 /// binaries. Set `LCM_EMU_BIN_DIR` to test a specific prebuilt directory.
@@ -85,9 +101,14 @@ fn load_or_build_binaries() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
                 .and_then(Path::parent)
                 .expect("workspace root");
 
-            // Build into an isolated cache directory so parallel `cargo test` runs never
-            // contend on the main Cargo target directory lock.
-            let cache_target = workspace_root.join("target/lcm-emu-cache");
+            // Build inside a dedicated subdirectory of the active Cargo target
+            // directory (honoring `CARGO_TARGET_DIR` for read-only Nix sandboxes)
+            // so parallel `cargo test` runs never contend on the outer Cargo lock.
+            let cache_target = resolve_cargo_target_dir(
+                workspace_root,
+                env::var_os("CARGO_TARGET_DIR").as_deref(),
+            )
+            .join("lcm-emu-cache");
             for name in ["lcm-loader", "lcm-a", "lcm-b"] {
                 let status = Command::new("cargo")
                     .current_dir(workspace_root)
@@ -348,6 +369,16 @@ fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
         let _ = uc.emu_stop();
     }
     true
+}
+
+fn assert_watchdog_contract(st: &EmuState, expect_iwdg: bool) {
+    assert_eq!(st.iwdg_enabled, expect_iwdg, "unexpected IWDG arming state");
+    if expect_iwdg {
+        assert_eq!(st.iwdg_prescaler, Some(6));
+        assert_eq!(st.iwdg_reload, Some(1335));
+        assert!(st.iwdg_sr_cleared_seen);
+        assert!(st.iwdg_initial_reload_seen);
+    }
 }
 
 fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_SIZE] {
@@ -1150,6 +1181,7 @@ fn run_emulation_inner(
         assert_eq!(st.writes, cut);
     } else if faults.txe_stall_immediate || faults.txe_stall_at_poll.is_some() {
         assert!(st.uart_txe_stalled);
+        assert_watchdog_contract(st, cfg.expect_iwdg);
         assert!(st.iwdg_pets > 0, "app must keep petting IWDG on TXE stall");
     } else if faults.expect_lock_abort {
         assert!(st.on && st.off, "failed GPIO lock must power off safely");
@@ -1167,16 +1199,7 @@ fn run_emulation_inner(
             "expected full latch-on and guarded power-off"
         );
         assert!(st.csr_cleared, "loader must clear RCC_CSR reset flags");
-        assert_eq!(
-            st.iwdg_enabled, cfg.expect_iwdg,
-            "unexpected IWDG arming state"
-        );
-        if cfg.expect_iwdg {
-            assert_eq!(st.iwdg_prescaler, Some(6));
-            assert_eq!(st.iwdg_reload, Some(1335));
-            assert!(st.iwdg_sr_cleared_seen);
-            assert!(st.iwdg_initial_reload_seen);
-        }
+        assert_watchdog_contract(st, cfg.expect_iwdg);
         assert!(st.iwdg_pets >= st.polls, "app must pet IWDG every loop");
         for (reg, seq) in &st.lckr {
             assert_eq!(
@@ -1748,6 +1771,10 @@ fn power_off_pets_iwdg_past_3s_without_resetting() {
             ..FaultInjection::default()
         },
     );
+    assert!(
+        neg_st.power_off_tick.is_some(),
+        "expected PA2 power_off edge before IWDG expiry"
+    );
     assert_eq!(
         neg_st.violation.as_deref(),
         Some("IWDG counter expired (warm reset triggered)")
@@ -1879,5 +1906,27 @@ fn iwdg_fallback_maintenance_timeout_and_success_outcomes() {
     assert_eq!(
         &updated[LOADER_SIZE..LOADER_SIZE + SLOT_SIZE],
         slot_a_v1.as_slice()
+    );
+}
+
+#[test]
+fn resolve_cargo_target_dir_handles_unset_relative_and_absolute() {
+    let root = Path::new("/readonly/src");
+    assert_eq!(
+        resolve_cargo_target_dir(root, None).join("lcm-emu-cache"),
+        root.join("target/lcm-emu-cache")
+    );
+    assert_eq!(
+        resolve_cargo_target_dir(root, Some(OsStr::new(""))).join("lcm-emu-cache"),
+        root.join("target/lcm-emu-cache")
+    );
+    assert_eq!(
+        resolve_cargo_target_dir(root, Some(OsStr::new("target/custom"))).join("lcm-emu-cache"),
+        root.join("target/custom/lcm-emu-cache")
+    );
+    let nix_tmp = OsStr::new("/tmp/nix-build/cargo-target");
+    assert_eq!(
+        resolve_cargo_target_dir(root, Some(nix_tmp)).join("lcm-emu-cache"),
+        PathBuf::from("/tmp/nix-build/cargo-target/lcm-emu-cache")
     );
 }

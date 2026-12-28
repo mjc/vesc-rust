@@ -166,9 +166,13 @@ On a provisioned spare, use the original bundle file, a newer version, both
 new app binaries and an exclusive serial port. Versions are `1..=u32::MAX` and
 wrap modulo `2^32` using a forward window of `1..=2^31-1`, so `1` follows
 `u32::MAX` while an exact half-space jump (`2^31`) is rejected. Hold the button
-for four seconds at startup and release to enter maintenance. The loader
-requests the inactive slot over 115200 8N1. Stock Refloat provides telemetry
-only.
+for four seconds at startup and release to enter maintenance. Normally the
+loader requests the older inactive slot over 115200 8N1; immediately following
+an `IWDG` fallback reset (`IWDGRSTF` set), recovery protects the working
+fallback slot for that single boot only and requests the newer failed slot
+(and any subsequent power cycle or `bench-ota` soft reboot reverts to
+targeting the older slot; `--slot` on `ota ble` must match). Stock Refloat
+provides telemetry only.
 
 ```sh
 "$TOOL" ota uart "$PRIVATE/bundle.bin" 2 "$B/lcm-a.bin" "$B/lcm-b.bin" "$PORT"

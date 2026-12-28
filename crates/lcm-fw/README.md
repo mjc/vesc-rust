@@ -120,7 +120,11 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
    status LED every 64 ms and boots the older slot for that boot only.
 4. **Maintenance mode (>= 4.0 s)**: holding `PC3` for 4.0 s turns the LED solid
    until release, then enters inactive-slot UART recovery (requiring
-   `FLASH_WRPR == 0xFFFF_0000` on production builds).
+   `FLASH_WRPR == 0xFFFF_0000` on production builds). Immediately following an
+   `IWDG` fallback reset (`IWDGRSTF` set), recovery protects the working
+   fallback slot for that single boot only and requests the newer failed slot;
+   after a subsequent power cycle or `bench-ota` soft reboot, `IWDGRSTF` is
+   cleared and maintenance again targets the older inactive slot.
 5. **BLE / UART OTA flow**: `lcm-bridge` buffers a slot image over BLE
    (verifying full-slot CRC-16 before arming), then serves 128-byte pages as
    the loader requests them. The loader programs and reads back each page,
@@ -145,8 +149,10 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
   duty bar, fault red bar, and alarm buzzer cadence.
 - Shutdown requires releasing `PC3` and then holding it through 31 consecutive
   parked Refloat replies (`state` in `6..=13 | 15`, excluding `14`, pads
-  clear, no handtest, `|erpm| <= 10`, `|current| <= 1 A`). Missing replies,
-  motion, or fallback telemetry cancel the hold.
+  clear, no handtest, `|erpm| <= 10`, `|current| <= 1 A`). On production builds,
+  missing replies, motion, or fallback telemetry cancel the hold; `bench-ota`
+  builds permit shutdown after 31 held samples with missing or disabled
+  telemetry while fresh unsafe telemetry still cancels the hold.
 
 ## Useful verification commands
 
