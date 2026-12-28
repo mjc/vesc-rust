@@ -570,12 +570,6 @@ fn verifies_real_built_firmware_binaries_if_present() {
     let candidates = [
         root.join("target/devenv-rust-1.101.0/thumbv6m-none-eabi/release"),
         root.join("target/devenv-rust-1.100.1/thumbv6m-none-eabi/release"),
-        std::path::PathBuf::from(
-            "/Users/mjc/.t3/worktrees/vesc-rust-poc/t3-95a23e88-0b4d3ef7590c4fc5/target/devenv-rust-1.101.0/thumbv6m-none-eabi/release",
-        ),
-        std::path::PathBuf::from(
-            "/Users/mjc/.t3/worktrees/vesc-rust-poc/t3-95a23e88-0b4d3ef7590c4fc5/target/devenv-rust-1.100.1/thumbv6m-none-eabi/release",
-        ),
     ];
     for dir in candidates {
         let loader_p = dir.join("lcm-loader.bin");

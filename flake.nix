@@ -1,5 +1,5 @@
 {
-  description = "vesc-rust-poc";
+  description = "vesc-rust";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.rust-overlay.url = "github:oxalica/rust-overlay";
@@ -132,7 +132,7 @@
         '';
         in
         {
-          check = pkgs.runCommand "vesc-rust-poc-check" {
+          check = pkgs.runCommand "vesc-rust-check" {
             src = ./.;
             nativeBuildInputs = with pkgs; [
               dbus.dev
@@ -161,7 +161,7 @@
             touch $out
           '';
 
-          check-full = pkgs.runCommand "vesc-rust-poc-check-full" {
+          check-full = pkgs.runCommand "vesc-rust-check-full" {
             src = ./.;
             nativeBuildInputs = with pkgs; [
               dbus.dev

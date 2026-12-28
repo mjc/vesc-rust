@@ -7,7 +7,7 @@ use crate::cli::{BuildArgs, Command, ElfAuditArgs, SizeReportInput};
 
 fn selected_args() -> BuildArgs {
     BuildArgs {
-        package: Some("vesc-rust-poc".to_owned()),
+        package: Some("vesc-rust".to_owned()),
         manifest_path: Some(PathBuf::from("Cargo.toml")),
         target: "thumbv7em-none-eabihf".to_owned(),
         profile: "release".to_owned(),
@@ -25,7 +25,7 @@ fn build_deploy_control_loop_deploy_and_size_report_share_the_build_selection() 
         "cargo-vescpkg",
         "size-report",
         "-p",
-        "vesc-rust-poc",
+        "vesc-rust",
         "--manifest-path",
         "Cargo.toml",
         "--target",
@@ -75,7 +75,7 @@ fn build_deploy_control_loop_deploy_and_size_report_share_the_build_selection() 
 #[test]
 fn elf_audit_uses_the_shared_package_selection_plan() {
     let audit = ElfAuditArgs {
-        package: Some("vesc-rust-poc".to_owned()),
+        package: Some("vesc-rust".to_owned()),
         manifest_path: Some(PathBuf::from("tools/Cargo.toml")),
         elf: None,
         target: "thumbv7em-none-eabihf".to_owned(),
