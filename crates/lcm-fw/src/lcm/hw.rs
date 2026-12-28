@@ -1,6 +1,10 @@
 //! HK32F030M register layout from HKMicroChip DFP 1.0.17, board pins from
 //! surfdado/floatwheel 5e64fdc21 LCM/Code/Drive. Single owner, no interrupts.
 
+use core::convert::Infallible;
+use embedded_hal::delay::DelayNs;
+use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
+
 // ARM EABI memory helpers for this single-core Thumb target. Volatile byte
 // accesses prevent LLVM from lowering these loops back into recursive
 // __aeabi_memcpy / __aeabi_memset calls while keeping the helpers compact.
@@ -141,15 +145,136 @@ pub fn write(addr: usize, value: u32) {
     unsafe { core::ptr::write_volatile(addr as *mut u32, value) }
 }
 
+/// Active-low power button input on `PC3` (internal pull-up: low when pressed).
+#[allow(dead_code)]
+pub struct PowerButton;
+
+impl ErrorType for PowerButton {
+    type Error = Infallible;
+}
+
+impl InputPin for PowerButton {
+    #[inline(always)]
+    fn is_high(&mut self) -> Result<bool, Self::Error> {
+        Ok(read(C + 0x10) & 8 != 0)
+    }
+
+    #[inline(always)]
+    fn is_low(&mut self) -> Result<bool, Self::Error> {
+        Ok(read(C + 0x10) & 8 == 0)
+    }
+}
+
+/// Active-low status LED output on `PA1` (low turns the LED on).
+#[allow(dead_code)]
+pub struct StatusLed;
+
+impl ErrorType for StatusLed {
+    type Error = Infallible;
+}
+
+impl OutputPin for StatusLed {
+    #[inline(always)]
+    fn set_low(&mut self) -> Result<(), Self::Error> {
+        write(A + 0x28, 2);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn set_high(&mut self) -> Result<(), Self::Error> {
+        write(A + 0x18, 2);
+        Ok(())
+    }
+}
+
+/// Active-high buzzer output on `PA3`.
+#[allow(dead_code)]
+pub struct Buzzer;
+
+impl ErrorType for Buzzer {
+    type Error = Infallible;
+}
+
+impl OutputPin for Buzzer {
+    #[inline(always)]
+    fn set_low(&mut self) -> Result<(), Self::Error> {
+        write(A + 0x28, 1 << 3);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn set_high(&mut self) -> Result<(), Self::Error> {
+        write(A + 0x18, 1 << 3);
+        Ok(())
+    }
+}
+
+/// Active-high power-latch output on `PA2`.
+#[allow(dead_code)]
+pub struct PowerLatch;
+
+impl ErrorType for PowerLatch {
+    type Error = Infallible;
+}
+
+impl OutputPin for PowerLatch {
+    #[inline(always)]
+    fn set_low(&mut self) -> Result<(), Self::Error> {
+        write(A + 0x28, 1 << 2);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn set_high(&mut self) -> Result<(), Self::Error> {
+        write(A + 0x18, 1 << 2);
+        Ok(())
+    }
+}
+
+/// Blocking millisecond delay backed by the 1 ms Cortex-M0 SysTick counter.
+#[allow(dead_code)]
+pub struct SysTickDelay;
+
+impl DelayNs for SysTickDelay {
+    #[inline(always)]
+    fn delay_ns(&mut self, ns: u32) {
+        delay(ns.div_ceil(1_000_000));
+    }
+
+    #[inline(always)]
+    fn delay_us(&mut self, us: u32) {
+        delay(us.div_ceil(1_000));
+    }
+
+    #[inline(always)]
+    fn delay_ms(&mut self, ms: u32) {
+        delay(ms);
+    }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
 pub fn pressed() -> bool {
-    read(C + 0x10) & 8 == 0
+    let Ok(low) = PowerButton.is_low();
+    low
 }
+#[inline(always)]
+#[allow(dead_code)]
 pub fn led(on: bool) {
-    write(if on { A + 0x28 } else { A + 0x18 }, 2)
+    let Ok(()) = if on {
+        StatusLed.set_low()
+    } else {
+        StatusLed.set_high()
+    };
 }
+#[inline(always)]
 #[allow(dead_code)]
 pub fn buzzer(on: bool) {
-    write(if on { A + 0x18 } else { A + 0x28 }, 1 << 3)
+    let Ok(()) = if on {
+        Buzzer.set_high()
+    } else {
+        Buzzer.set_low()
+    };
 }
 /// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2` brightness (`PB4`).
 /// Matches Floatwheel `Set_Headlights_Brightness` polarity: `CCR2 = 9999` is off, `0` is max.
@@ -219,10 +344,10 @@ pub fn ws2812_show(pixels: &[[u8; 3]; 10]) {
 }
 #[inline(always)]
 pub fn off() -> ! {
-    led(false);
-    buzzer(false);
+    let Ok(()) = StatusLed.set_high();
+    let Ok(()) = Buzzer.set_low();
     set_headlights(0);
-    write(A + 0x28, 4);
+    let Ok(()) = PowerLatch.set_low();
     Halt()
 }
 

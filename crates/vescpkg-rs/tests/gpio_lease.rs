@@ -161,3 +161,45 @@ fn every_pinned_digital_pin_has_an_exclusive_safe_lease() {
         assert!(!lease.read());
     }
 }
+
+#[cfg(feature = "embedded-hal")]
+#[test]
+fn digital_gpio_leases_implement_embedded_hal_input_and_output_pins() {
+    use embedded_hal::digital::{Error as _, ErrorKind, InputPin, OutputPin, PinState};
+
+    fn drive_output<P: OutputPin>(pin: &mut P) -> Result<(), P::Error> {
+        pin.set_high()?;
+        pin.set_low()?;
+        pin.set_state(PinState::High)?;
+        pin.set_state(PinState::Low)
+    }
+
+    fn sample_input<P: InputPin>(pin: &mut P) -> Result<(bool, bool), P::Error> {
+        Ok((pin.is_high()?, pin.is_low()?))
+    }
+
+    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+    let gpio = firmware.gpio();
+
+    assert_eq!(GpioError::Busy.kind(), ErrorKind::Other);
+    assert_eq!(GpioError::WrongMode.kind(), ErrorKind::Other);
+    assert_eq!(GpioError::FirmwareRejected.kind(), ErrorKind::Other);
+    assert_eq!(GpioError::Unavailable.kind(), ErrorKind::Other);
+
+    let mut out = gpio
+        .acquire_digital(DigitalPin::PPM)
+        .expect("output lease")
+        .into_digital_output(vescpkg_rs::DigitalOutputMode::Output)
+        .expect("output mode");
+    drive_output(&mut out).expect("generic embedded-hal OutputPin drive");
+    drop(out);
+
+    let mut input = gpio
+        .acquire_digital(DigitalPin::PPM)
+        .expect("input lease")
+        .into_digital_input(vescpkg_rs::DigitalInputMode::InputPullUp)
+        .expect("input mode");
+    let _: Result<bool, core::convert::Infallible> = input.is_high();
+    let levels = sample_input(&mut input).expect("generic embedded-hal InputPin sample");
+    assert_eq!(levels, (false, true));
+}

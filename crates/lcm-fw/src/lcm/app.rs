@@ -2,6 +2,8 @@
 //! configured (USART1, TIM1 PWM on PB4, WS2812 on PD4, lights PC6/PC7,
 //! buzzer PA3), GPIO locked, and interrupts masked.
 use super::hw::*;
+use embedded_hal::delay::DelayNs;
+use embedded_hal::digital::{InputPin, OutputPin, PinState};
 use lcm_core::{Board, Display, Lights, Link, MAX_FRAME};
 use lcm_fw::power::Shutdown;
 
@@ -23,22 +25,27 @@ pub extern "C" fn Reset() -> ! {
     let mut display = Display::default();
     let mut frame = [0; MAX_FRAME];
     let mut shutdown = Shutdown::default();
+    let mut button = PowerButton;
+    let mut status_led = StatusLed;
+    let mut buzz = Buzzer;
+    let mut timer = SysTickDelay;
     let mut count = 0u8;
     let mut lights_on = true;
-    let mut was_pressed = pressed();
+    let Ok(mut was_pressed) = button.is_low();
     let mut hold_ticks = 0u8;
     let mut stale = 20u8;
     let mut last_lights = Lights::default();
 
     // Brief startup chirp so boot is audible on hardware.
     pet_watchdog();
-    buzzer(true);
-    delay(40);
-    buzzer(false);
+    let Ok(()) = buzz.set_high();
+    timer.delay_ms(40);
+    let Ok(()) = buzz.set_low();
 
     loop {
         pet_watchdog();
-        led(count < 10);
+        // PA1 status LED is active-low: low turns it on.
+        let Ok(()) = status_led.set_state(PinState::from(count >= 10));
         // The M0 has no divider. Wrap explicitly to keep the blink period cheap.
         count = if count == 19 { 0 } else { count + 1 };
 
@@ -58,7 +65,7 @@ pub extern "C" fn Reset() -> ! {
                 link.receive(bytes).ok()
             });
 
-        let btn = pressed();
+        let Ok(btn) = button.is_low();
         if btn {
             hold_ticks = hold_ticks.saturating_add(1);
         } else {
@@ -94,9 +101,9 @@ pub extern "C" fn Reset() -> ! {
             shutdown.sample_parked(btn, cfg!(feature = "bench-ota"))
         };
         if should_off {
-            buzzer(true);
-            delay(50);
-            buzzer(false);
+            let Ok(()) = buzz.set_high();
+            timer.delay_ms(50);
+            let Ok(()) = buzz.set_low();
             ws2812_show(&[[0; 3]; 10]);
             off()
         }
@@ -105,16 +112,16 @@ pub extern "C" fn Reset() -> ! {
             let hl = if lights_on { last_lights.headlight } else { 0 };
             set_headlights(hl);
             ws2812_show(&last_lights.pixels);
-            buzzer(last_lights.alarm && (count & 2 == 0));
+            let Ok(()) = buzz.set_state(PinState::from(last_lights.alarm && (count & 2 == 0)));
         } else {
             // No Refloat telemetry yet (idle / bench): soft standby bar + click-toggleable headlights.
             set_headlights(if lights_on { 25 } else { 0 });
             let mut bar = [[0u8; 3]; 10];
             bar[usize::from(count >> 1)] = [0, 32, 24];
             ws2812_show(&bar);
-            buzzer(false);
+            let Ok(()) = buzz.set_low();
         }
 
-        delay(51);
+        timer.delay_ms(51);
     }
 }

@@ -1288,6 +1288,7 @@ dependencies = [
 name = "lcm-fw"
 version = "0.1.0"
 dependencies = [
+ "embedded-hal",
  "lcm-core",
  "lcm-protocol",
  "unicorn-engine",

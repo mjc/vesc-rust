@@ -8,6 +8,8 @@ mod hw;
 mod target {
     use super::hw::*;
     use core::arch::asm;
+    use embedded_hal::delay::DelayNs;
+    use embedded_hal::digital::{InputPin, OutputPin, PinState};
     use lcm_fw::recovery::{
         CONFIRM_LEN, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, SLOTS_BASE, Slots, Step,
         Storage, Transfer, fallback, selected,
@@ -35,7 +37,16 @@ mod target {
     }
     #[inline(never)]
     fn wait(ms: u32) {
-        delay(ms)
+        SysTickDelay.delay_ms(ms)
+    }
+    #[inline(always)]
+    fn button_pressed() -> bool {
+        let Ok(low) = PowerButton.is_low();
+        low
+    }
+    #[inline(always)]
+    fn set_led(on: bool) {
+        let Ok(()) = StatusLed.set_state(PinState::from(!on));
     }
     #[inline(never)]
     fn lock_gpio(port: usize) {
@@ -76,13 +87,14 @@ mod target {
         // PA1: status LED off; PA3: buzzer silent. Never enable charging (PC5).
         #[cfg(not(feature = "bench-ota"))]
         if !warm_reset {
-            while !pressed() {
+            while !button_pressed() {
                 core::hint::spin_loop()
             }
         }
         #[cfg(feature = "bench-ota")]
         let _ = warm_reset;
-        write(A + 0x28, 1 << 3);
+        let Ok(()) = Buzzer.set_low();
+        // Atomically set PA1 (status LED off) and PA2 (power latch on) in one BSRR write.
         write(A + 0x18, 6);
         field(A, 0xfc, 0x54);
 
@@ -232,7 +244,7 @@ mod target {
         let mut limit = initial_polls;
         let mut count = 0u16;
         while count < limit {
-            led(count & 1 == 0);
+            set_led(count & 1 == 0);
             let req: &mut [u8; REQUEST_LEN] = (&mut rx[..REQUEST_LEN]).try_into().unwrap();
             session.request_into(req);
             tx(req);
@@ -267,10 +279,10 @@ mod target {
         let mut flash = Flash;
         let key = &[0u8; 32];
         let mut held = 0u16;
-        while pressed() && held < 4000 {
+        while button_pressed() && held < 4000 {
             if held >= 1500 {
                 // Fast green blink signals release here to boot the older slot.
-                led(held & 64 == 0);
+                set_led(held & 64 == 0);
             }
             wait(1);
             held += 1;
@@ -278,8 +290,8 @@ mod target {
         let wrpr_ok = cfg!(feature = "bench-ota") || read(FLASH + 32) == LOADER_ONLY;
         let mut use_fallback = iwdg_reset || (1500..4000).contains(&held);
         if held == 4000 {
-            led(true);
-            while pressed() {
+            set_led(true);
+            while button_pressed() {
                 core::hint::spin_loop()
             }
             if wrpr_ok {
