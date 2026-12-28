@@ -1,5 +1,5 @@
 //! Wire fixtures use the stock Refloat poll layout and independent CRC-16/XMODEM values.
-use lcm_core::{Board, Link, MAX_FRAME, Motion, Reply, Source, decode, encode_charge};
+use lcm_core::{Board, Error, Link, MAX_FRAME, Motion, Reply, Source, decode, encode_charge};
 
 const RUN: [u8; 20] = [
     2, 15, 36, 101, 24, 177, 0, 91, 251, 46, 255, 249, 2, 88, 90, 15, 50, 100, 15, 3,
@@ -369,4 +369,73 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
             }
         }
     }
+}
+
+#[test]
+fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
+    let mut link = Link::default();
+    let identity = link.request(Board::PintV);
+    assert_ne!(identity, &VALUES);
+    assert_ne!(identity, &DISABLED);
+    for _ in 0..2 {
+        assert_eq!(link.request(Board::PintV), identity);
+    }
+
+    let mut values_payload = [0; 54];
+    values_payload[0] = 4;
+    values_payload[27..29].copy_from_slice(&600_i16.to_be_bytes());
+    let values_reply = frame(&values_payload);
+    for slot in 0..49 {
+        assert_eq!(link.request(Board::PintV), VALUES, "fallback slot {slot}");
+        // A late disabled reply must not consume the VESC request or restart fallback.
+        assert_eq!(link.receive(&DISABLED), Err(Error::Unexpected));
+        let sample = link.receive(&values_reply).unwrap().unwrap();
+        assert_eq!(sample.source, Source::Vesc);
+    }
+
+    assert_eq!(link.request(Board::PintV), identity);
+    let mut corrupt = RUN;
+    corrupt[18] ^= 1;
+    assert_eq!(link.receive(&corrupt), Err(Error::Frame));
+    assert!(link.receive(&RUN).unwrap().is_some());
+    assert_eq!(link.receive(&RUN), Err(Error::Unexpected));
+
+    for _ in 0..3 {
+        assert_eq!(link.request(Board::PintV), DISABLED);
+    }
+    assert_eq!(link.request(Board::PintV), VALUES);
+}
+
+#[test]
+fn render_into_erases_old_pixels_and_clears_alarm_and_direction_on_park() {
+    let Ok(Reply::Sample(mut sample)) = decode(&RUN) else {
+        panic!("expected fixture telemetry");
+    };
+    let mut display = lcm_core::Display::default();
+    let mut lights = lcm_core::Lights::default();
+
+    sample.fault = 1;
+    display.render_into(Board::PintV, &sample, &mut lights);
+    assert_eq!(lights.headlight, -90);
+    assert!(lights.alarm);
+    assert_eq!(lights.pixels, [[127, 0, 0]; 10]);
+
+    sample.fault = 0;
+    sample.motion = Motion::Parked { pitch: 0 };
+    sample.pads = 2;
+    display.render_into(Board::PintV, &sample, &mut lights);
+    assert_eq!(lights.headlight, 15);
+    assert!(!lights.alarm);
+    assert_eq!(lights.pixels[..5], [[0; 3]; 5]);
+    assert_eq!(lights.pixels[5..], [[0, 0, 127]; 5]);
+
+    sample.motion = Motion::Riding {
+        duty: 69,
+        inverted: false,
+    };
+    sample.erpm = -100; // At the deadband edge, preserve the direction set while parked.
+    display.render_into(Board::PintV, &sample, &mut lights);
+    assert_eq!(lights.headlight, 90);
+    assert!(!lights.alarm);
+    assert_eq!(lights.pixels, [[0; 3]; 10]);
 }

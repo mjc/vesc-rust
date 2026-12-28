@@ -549,12 +549,12 @@ fn transfer_wraps_from_u32_max_to_one() {
     let mut session = Transfer::start(&KEY, &flash.slots).unwrap();
     assert!(session.confirm(&KEY).is_none());
     assert!(session.installed().is_none());
-    let result = loop {
+    let (result, final_frame) = loop {
         let poll = session.request();
         let frame = reply(&KEY, &images, &poll).unwrap().unwrap();
         let step = session.accept(&KEY, &mut flash, &frame);
         if step != Step::Next {
-            break step;
+            break (step, frame);
         }
     };
     assert_eq!(result, Step::Installed);
@@ -565,6 +565,13 @@ fn transfer_wraps_from_u32_max_to_one() {
     let mut confirm_buf = [0u8; CONFIRM_LEN];
     installed.confirm_into(&mut confirm_buf);
     assert_eq!(Some(confirm_buf), session.confirm(&KEY));
+
+    // A delayed duplicate of the last page cannot write again or change the completion.
+    let writes = flash.writes;
+    assert_eq!(session.accept(&KEY, &mut flash, &final_frame), Step::Retry);
+    assert_eq!(flash.writes, writes);
+    assert_eq!(session.request(), raw_sealed_request(0, DONE_PAGE_INDEX, 1));
+    assert_eq!(session.confirm(&KEY), Some(confirm_buf));
 
     // Half-space jump (u32::MAX -> 0x7fff_ffff) is rejected.
     let half_space = [fixture(0, 0x7fff_ffff), fixture(1, 0x7fff_ffff)];

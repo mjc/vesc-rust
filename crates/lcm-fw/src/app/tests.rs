@@ -404,3 +404,51 @@ fn bench_missing_telemetry_shutdown_is_isolated_from_production() {
         );
     }
 }
+
+#[test]
+fn production_shutdown_hold_requires_release_after_bad_parked_sample() {
+    let parked = parked_reply();
+    let mut bad_crc = parked;
+    bad_crc[18] ^= 1;
+    let mut pad_engaged = parked;
+    pad_engaged[5] |= 0x10;
+    assert!(seal_short_frame(&mut pad_engaged));
+
+    for (reason, interruption) in [("bad CRC", bad_crc), ("engaged pad", pad_engaged)] {
+        let mut app = App::<PintV, false>::new();
+        let mut plat = FakePlatform::default();
+        let mut frame = [0; MAX_FRAME];
+        let mut io = test_io();
+
+        plat.set_reply(&parked);
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        io.button.inner_mut().high = false;
+        for _ in 0..30 {
+            assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        }
+
+        // A single invalid sample at the shutdown boundary cancels the hold.
+        plat.set_reply(&interruption);
+        assert_eq!(
+            app.step(&mut plat, &mut io, &mut frame),
+            AppStep::Continue,
+            "{reason}"
+        );
+        plat.set_reply(&parked);
+        for _ in 0..31 {
+            assert_eq!(
+                app.step(&mut plat, &mut io, &mut frame),
+                AppStep::Continue,
+                "hold resumed without release after {reason}"
+            );
+        }
+
+        io.button.inner_mut().high = true;
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        io.button.inner_mut().high = false;
+        for _ in 0..30 {
+            assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        }
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Shutdown);
+    }
+}
