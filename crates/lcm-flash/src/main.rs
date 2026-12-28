@@ -1,18 +1,9 @@
-//! Offline packager, ST-Link programmer and UART updater for the bench LCM.
+//! Command-line interface for the `lcm-flash` library.
 #![forbid(unsafe_code)]
 
-mod audit;
-mod bench;
-mod hex;
-mod hk32;
-mod image;
-mod swd;
-mod thumb;
-mod uart;
-
-use anyhow::{Context, Result, ensure};
-use bench::Device;
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
+use lcm_flash::{Device, audit, bench, hex, hk32, image, swd, uart};
 use lcm_protocol::recovery::KEY_OFFSET;
 use std::{
     fs,
@@ -27,6 +18,13 @@ use std::{
 struct Cli {
     #[command(subcommand)]
     action: Action,
+}
+
+#[derive(Args)]
+struct ReadProbe {
+    /// Exact ST-Link VID:PID:SERIAL from list (auto-selected when exactly one is attached)
+    #[arg(long)]
+    probe: Option<String>,
 }
 
 #[derive(Args)]
@@ -45,6 +43,22 @@ struct Write {
     current: PathBuf,
     /// Confirm an isolated LCM spare with `PintV` wiring and allow replacement of main flash
     #[arg(long = "write", required = true)]
+    confirmed: bool,
+}
+
+#[derive(Args)]
+struct FlashArgs {
+    /// Parse, validate vectors, run the Thumb-1 safety audit, and stage all 128 pages offline without hardware
+    #[arg(long, conflicts_with_all = ["probe", "current", "confirmed"])]
+    dry_run: bool,
+    /// Exact ST-Link VID:PID:SERIAL from list (required unless --dry-run)
+    #[arg(long, required_unless_present = "dry_run")]
+    probe: Option<String>,
+    /// Existing 16 KiB backup that must match this board before erase (required unless --dry-run)
+    #[arg(long, required_unless_present = "dry_run")]
+    current: Option<PathBuf>,
+    /// Confirm an isolated LCM spare with `PintV` wiring and allow replacement of main flash
+    #[arg(long = "write", required_unless_present = "dry_run")]
     confirmed: bool,
 }
 
@@ -70,18 +84,18 @@ enum Action {
     Plan(FactoryInput),
     /// List connected ST-Link probes without attaching
     List,
-    /// Read the write protection register over SWD
-    Inspect(Probe),
+    /// Read write-protection and option-byte status over SWD
+    Inspect(ReadProbe),
     /// Save two matching reads of main flash to a new private file
     Backup {
         #[command(flatten)]
-        connection: Probe,
+        connection: ReadProbe,
         output: PathBuf,
     },
     /// Compare the complete main flash to a file over SWD
     Verify {
         #[command(flatten)]
-        connection: Probe,
+        connection: ReadProbe,
         file: PathBuf,
     },
     /// Install a verified dual-slot factory image over SWD. Leaves option bytes unchanged
@@ -94,7 +108,7 @@ enum Action {
     /// Flash any standalone HK32F030M firmware (.bin or Intel .hex) over SWD with Option-Byte and SWD-pin guards
     Flash {
         #[command(flatten)]
-        write: Write,
+        write: FlashArgs,
         /// Standalone firmware image (.bin or Intel .hex, strictly inside `0x0800_0000..0x0800_4000`)
         image: PathBuf,
     },
@@ -138,6 +152,30 @@ fn full(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn select_single_probe(probes: &[String]) -> Result<String> {
+    match probes {
+        [only] => {
+            println!("Auto-selected ST-Link {only}");
+            Ok(only.clone())
+        }
+        [] => bail!(
+            "no ST-Link probes found; connect a single ST-Link or pass --probe VID:PID:SERIAL"
+        ),
+        many => bail!(
+            "found {} ST-Link probes ({}); pass --probe VID:PID:SERIAL to choose one",
+            many.len(),
+            many.join(", ")
+        ),
+    }
+}
+
+fn resolve_read_probe(probe: Option<String>) -> Result<String> {
+    if let Some(selector) = probe {
+        return Ok(selector);
+    }
+    select_single_probe(&swd::list())
+}
+
 fn prepare(input: &FactoryInput) -> Result<Vec<u8>> {
     let bytes = full(&input.factory)?;
     image::validate(&bytes)?;
@@ -152,42 +190,23 @@ fn prepare(input: &FactoryInput) -> Result<Vec<u8>> {
 }
 
 fn report(protection: u32) {
-    println!("FLASH_WRPR = {protection:#010x}");
-    match protection {
-        hk32::LOADER_PROTECTED => {
-            println!("Matches the loader's UART write-protection requirement.");
-        }
-        u32::MAX => println!("Main flash unprotected. UART updates remain disabled."),
-        _ => println!("Unexpected protection layout. SWD writes and UART updates are blocked."),
-    }
+    println!("{}", bench::WriteProtection::from(protection));
 }
 
 fn report_option_bytes(ob: bench::OptionBytes) {
-    println!(
-        "FLASH_OBR = {:#010x} (OPTERR={}, RDPRT1={}, RDPRT2={})",
-        ob.obr,
-        ob.opterr(),
-        ob.rdprt1(),
-        ob.rdprt2()
-    );
-    println!(
-        "OB0 ({:#010x}) = {:#010x} (RDP halfword = {:#06x})",
-        hk32::OPT_BYTES_BASE,
-        ob.words[0],
-        ob.rdp_halfword()
-    );
+    println!("{}", ob.format_summary());
     if let Err(err) = ob.verify_unlocked() {
         eprintln!("WARNING: {err}");
     }
 }
 
-fn write_main(write: &Write, bytes: &[u8]) -> Result<()> {
+fn write_main(probe: &str, current_path: &Path, confirmed: bool, bytes: &[u8]) -> Result<()> {
     ensure!(
-        write.confirmed,
+        confirmed,
         "pass --write to authorize main flash replacement"
     );
-    let current = full(&write.current)?;
-    let mut device = swd::StLink::connect(&write.connection.probe)?;
+    let current = full(current_path)?;
+    let mut device = swd::StLink::connect(probe)?;
     bench::replace(&mut device, &current, bytes)?;
     report(device.protection()?);
     Ok(())
@@ -224,6 +243,35 @@ fn run_audit(image: &Path, slot: Option<u8>) -> Result<()> {
     Ok(())
 }
 
+fn run_flash(write: &FlashArgs, image: &Path) -> Result<()> {
+    let loaded = hex::load_main_flash(image)?;
+    hex::validate_standalone_vectors(&loaded.bytes)?;
+    audit::verify_binary(
+        audit::Policy::Standalone,
+        hk32::FLASH_BASE,
+        &loaded.bytes[..loaded.used_len],
+    )?;
+    swd::plan(&loaded.bytes)?;
+    if write.dry_run {
+        println!(
+            "HK32F030MF4P6 dry run passed: 128 pages at {:#010x} ({} bytes populated). SHA-256 {}\nOffline plan only. No device accessed.",
+            hk32::FLASH_BASE,
+            loaded.used_len,
+            bench::digest(&loaded.bytes)
+        );
+        return Ok(());
+    }
+    let probe = write
+        .probe
+        .as_deref()
+        .context("pass --probe VID:PID:SERIAL to select an ST-Link")?;
+    let current = write
+        .current
+        .as_deref()
+        .context("pass --current <backup.bin> before erasing")?;
+    write_main(probe, current, write.confirmed, &loaded.bytes)
+}
+
 fn main() -> Result<()> {
     match Cli::parse().action {
         Action::Factory {
@@ -255,32 +303,30 @@ fn main() -> Result<()> {
             }
         }
         Action::Inspect(connection) => {
-            let mut device = swd::StLink::connect(&connection.probe)?;
+            let selector = resolve_read_probe(connection.probe)?;
+            let mut device = swd::StLink::connect(&selector)?;
             report(device.protection()?);
             report_option_bytes(device.option_bytes()?);
         }
         Action::Backup { connection, output } => {
-            let mut device = swd::StLink::connect(&connection.probe)?;
+            let selector = resolve_read_probe(connection.probe)?;
+            let mut device = swd::StLink::connect(&selector)?;
             report(device.protection()?);
             bench::backup(&mut device, &output)?;
         }
         Action::Verify { connection, file } => {
+            let selector = resolve_read_probe(connection.probe)?;
             let bytes = full(&file)?;
-            bench::verify(&mut swd::StLink::connect(&connection.probe)?, &bytes)?;
+            bench::verify(&mut swd::StLink::connect(&selector)?, &bytes)?;
             println!("Verified all 16 KiB. SHA-256 {}", bench::digest(&bytes));
         }
-        Action::Install { write, input } => write_main(&write, &prepare(&input)?)?,
-        Action::Flash { write, image } => {
-            let loaded = hex::load_main_flash(&image)?;
-            hex::validate_standalone_vectors(&loaded.bytes)?;
-            audit::verify_binary(
-                audit::Policy::Standalone,
-                hk32::FLASH_BASE,
-                &loaded.bytes[..loaded.used_len],
-            )?;
-            swd::plan(&loaded.bytes)?;
-            write_main(&write, &loaded.bytes)?;
-        }
+        Action::Install { write, input } => write_main(
+            &write.connection.probe,
+            &write.current,
+            write.confirmed,
+            &prepare(&input)?,
+        )?,
+        Action::Flash { write, image } => run_flash(&write, &image)?,
         Action::Audit { image, slot } => run_audit(&image, slot)?,
         Action::Restore {
             write,
@@ -293,7 +339,12 @@ fn main() -> Result<()> {
                 "backup SHA-256 mismatch"
             );
             swd::plan(&bytes)?;
-            write_main(&write, &bytes)?;
+            write_main(
+                &write.connection.probe,
+                &write.current,
+                write.confirmed,
+                &bytes,
+            )?;
         }
         Action::Uart {
             factory,
@@ -316,6 +367,21 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn test_image(base: u32, marker: [u8; image::MARKER_LEN], len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        out[..4].copy_from_slice(&hk32::INITIAL_MSP.to_le_bytes());
+        let entry = base + u32::try_from(image::CODE_OFFSET).unwrap() + 1;
+        for vector in out[4..lcm_protocol::recovery::VECTORS_LEN]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            vector.copy_from_slice(&entry.to_le_bytes());
+        }
+        out[lcm_protocol::recovery::VECTORS_LEN..image::CODE_OFFSET].copy_from_slice(&marker);
+        out[image::CODE_OFFSET..image::CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
+        out
+    }
+
     #[test]
     fn writes_require_explicit_consent_probe_and_backup() {
         for command in ["install", "flash", "restore"] {
@@ -336,18 +402,58 @@ mod tests {
     }
 
     #[test]
+    fn read_commands_allow_optional_probe_and_flash_supports_dry_run() {
+        Cli::try_parse_from(["lcm-flash", "inspect"]).unwrap();
+        Cli::try_parse_from(["lcm-flash", "backup", "out.bin"]).unwrap();
+        Cli::try_parse_from(["lcm-flash", "verify", "in.bin"]).unwrap();
+        Cli::try_parse_from(["lcm-flash", "flash", "--dry-run", "fw.bin"]).unwrap();
+        assert!(
+            Cli::try_parse_from([
+                "lcm-flash",
+                "flash",
+                "--dry-run",
+                "--probe",
+                "0483:3748:123",
+                "fw.bin",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["lcm-flash", "flash", "--dry-run", "--write", "fw.bin"]).is_err()
+        );
+    }
+
+    #[test]
+    fn single_probe_selection_handles_zero_one_and_many() {
+        assert!(select_single_probe(&[]).is_err());
+        let one = ["0483:3748:ABC".to_owned()];
+        assert_eq!(select_single_probe(&one).unwrap(), "0483:3748:ABC");
+        let two = ["0483:3748:ABC".to_owned(), "0483:374b:DEF".to_owned()];
+        let err = select_single_probe(&two).unwrap_err().to_string();
+        assert!(err.contains("0483:3748:ABC") && err.contains("0483:374b:DEF"));
+    }
+
+    #[test]
     fn plan_checks_loader_code_and_padding_outside_the_app_tag() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let input = FactoryInput {
             factory: directory.path().join("private"),
             loader: directory.path().join("loader"),
         };
-        let loader = image::test_image(hk32::FLASH_BASE, *image::LOADER_MARKER, 256);
+        let loader = test_image(hk32::FLASH_BASE, *image::LOADER_MARKER, 256);
         let bytes = image::factory(
             &loader,
             1,
-            &image::test_image(hk32::SLOT_A_BASE, *image::APP_MARKER, 256),
-            &image::test_image(hk32::SLOT_B_BASE, *image::APP_MARKER, 256),
+            &test_image(
+                lcm_protocol::recovery::slot_base(0),
+                *image::APP_MARKER,
+                256,
+            ),
+            &test_image(
+                lcm_protocol::recovery::slot_base(1),
+                *image::APP_MARKER,
+                256,
+            ),
         )?;
         fs::write(&input.loader, &loader)?;
         bench::save(&input.factory, &bytes)?;

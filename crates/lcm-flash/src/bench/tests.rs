@@ -224,21 +224,23 @@ fn option_bytes_decodes_fields_and_formats_summary() {
     let summary = ob.format_summary();
     for needle in [
         "FLASH_OBR = 0x00000000",
-        "OK",
+        "RDP0 (unlocked)",
         "OB0 (0x1ffff800) = 0x00ff55aa",
-        "unlocked RDP0",
-        "USER=0xff",
-        "IWDG_SW=software",
+        "unlocked (RDP0)",
+        "USER = 0xff [ok]",
+        "IWDG_SW (software)",
         "OB1 (0x1ffff804) = 0xed12cb34",
-        "DATA0=0x34, DATA1=0x12",
+        "DATA0 = 0x34 [ok], DATA1 = 0x12 [ok]",
         "OB2 (0x1ffff808) = 0xaa55ff00",
-        "WRP0=0x00 protected",
-        "WRP1=0x55 partial",
+        "WRP0 = 0x00 protected [ok]",
+        "WRP1 = 0x55 partial [ok]",
         "OB3 (0x1ffff80c) = 0x00ff00ff",
-        "WRP2=0xff unprotected",
-        "WRP3=0xff unprotected",
+        "WRP2 = 0xff unprotected [ok]",
+        "WRP3 = 0xff unprotected [ok]",
         "OB4 (0x1ffff810) = 0xdeadbeef",
+        "disabled (default IWDG reload)",
         "OB5 (0x1ffff814) = 0xcafebabe",
+        "CPU debug clock enabled",
     ] {
         assert!(
             summary.contains(needle),
@@ -247,12 +249,32 @@ fn option_bytes_decodes_fields_and_formats_summary() {
     }
 
     let hw_wdg = OptionBytes {
-        obr: OBR_RDPRT1,
-        words: [0x01fe_33cc, 0, 0, 0, 0, 0], // USER=0xfe (IWDG_SW=0)
+        obr: OBR_RDPRT1 | OBR_OPTERR,
+        words: [
+            0x01fe_33cc, // USER=0xfe (IWDG_SW=0)
+            0xaa55_55aa,
+            0xff00_ff00,
+            0x00ff_00ff,
+            0x5b1e_0abc,
+            0x12de_369c,
+        ],
     };
     assert_eq!(hw_wdg.user_byte(), 0xfe);
     assert!(!hw_wdg.iwdg_sw());
     let hw_summary = hw_wdg.format_summary();
-    assert!(hw_summary.contains("RDP1 read-protected"));
-    assert!(hw_summary.contains("IWDG_SW=hardware"));
+    for needle in [
+        "RDP1 (read-protected)",
+        "OPTERR",
+        "IWDG_HW (hardware always-on)",
+        "first 8 KiB protected",
+        "enabled (custom hardware IWDG reload)",
+        "IWDG_RL_IV = 0xabc",
+        "LSI follows LSION in Stop/Standby",
+        "CPU debug clock disabled",
+    ] {
+        assert!(
+            hw_summary.contains(needle),
+            "missing {needle:?} in:\n{hw_summary}"
+        );
+    }
 }

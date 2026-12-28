@@ -19,12 +19,12 @@
 //!
 //! ## Passes
 //!
-//! 1. [`collect_pools_and_blocks`] decodes instructions via [`crate::thumb`] to
+//! 1. `collect_pools_and_blocks` decodes instructions via `thumb` to
 //!    find PC-relative literal-pool words and basic-block entry points.
-//! 2. [`scan_forbidden_constants`] checks 4-byte-aligned literal-pool and
+//! 2. `scan_forbidden_constants` checks 4-byte-aligned literal-pool and
 //!    non-code data words for forbidden addresses and unlock keys (skipping
 //!    non-pool instruction pairs to avoid false positives).
-//! 3. [`scan_thumb_blocks`] walks each basic block tracking constant values and
+//! 3. `scan_thumb_blocks` walks each basic block tracking constant values and
 //!    read-modify-write bit masks, rejecting forbidden MMIO stores.
 
 use crate::hk32::{

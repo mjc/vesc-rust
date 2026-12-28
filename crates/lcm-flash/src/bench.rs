@@ -16,7 +16,6 @@ pub struct WriteProtection(pub u32);
 
 impl WriteProtection {
     /// Returns the raw `FLASH_WRPR` register value.
-    #[allow(dead_code)]
     #[must_use]
     pub const fn raw(self) -> u32 {
         self.0
@@ -55,12 +54,24 @@ impl fmt::Display for WriteProtection {
 }
 
 #[inline]
-#[allow(clippy::cast_possible_truncation, dead_code)]
+#[allow(clippy::cast_possible_truncation)]
 const fn option_byte(word: u32, shift: u32) -> u8 {
     ((word >> shift) & 0xff) as u8
 }
 
-#[allow(dead_code)]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn split_complement_byte(word: u32, shift: u32) -> (u8, bool) {
+    let half = ((word >> shift) & 0xffff) as u16;
+    let val = (half & 0xff) as u8;
+    let inv = (half >> 8) as u8;
+    (val, val == !inv)
+}
+
+const fn complement_note(valid: bool) -> &'static str {
+    if valid { "ok" } else { "COMPLEMENT MISMATCH" }
+}
+
 const fn wrp_byte_status(byte: u8) -> &'static str {
     match byte {
         0xff => "unprotected",
@@ -76,7 +87,6 @@ pub struct OptionBytes {
     pub words: [u32; 6],
 }
 
-#[allow(dead_code)] // Re-exported/called once lib.rs and main.rs consume the decoded Option Bytes API.
 impl OptionBytes {
     /// Raw `OB0` word (`0x1FFF_F800`: `RDP` / `nRDP` / `USER` / `nUSER`).
     #[must_use]
@@ -177,88 +187,149 @@ impl OptionBytes {
         ]
     }
 
+    fn format_ob0_and_ob1(self, out: &mut String) {
+        use fmt::Write as _;
+
+        // OB0: [15:0] nRDP:RDP, [31:16] nUSER:USER
+        let ob0 = self.ob0();
+        let rdp_hw = self.rdp_halfword();
+        let rdp_status = match rdp_hw {
+            RDP_UNLOCKED_HALFWORD => "unlocked (RDP0)",
+            0x33cc => "permanently locked (RDP2)",
+            0xffff => "erased/invalid (triggers RDP1)",
+            _ => "read-protected or non-default",
+        };
+        let (user, user_ok) = split_complement_byte(ob0, 16);
+        let iwdg_mode = if self.iwdg_sw() {
+            "IWDG_SW (software)"
+        } else {
+            "IWDG_HW (hardware always-on)"
+        };
+        let stop_mode = if (user & 0x02) != 0 {
+            "no reset on Stop"
+        } else {
+            "reset on Stop"
+        };
+        let stdby_mode = if (user & 0x04) != 0 {
+            "no reset on Standby"
+        } else {
+            "reset on Standby"
+        };
+        let _ = writeln!(
+            out,
+            "OB0 ({OPT_BYTES_BASE:#010x}) = {ob0:#010x} (RDP = {rdp_hw:#06x}: {rdp_status}; USER = {user:#04x} [{}]: {iwdg_mode}, {stop_mode}, {stdby_mode})",
+            complement_note(user_ok)
+        );
+
+        // OB1: [15:0] nDATA0:DATA0, [31:16] nDATA1:DATA1
+        let ob1 = self.ob1();
+        let (data0, data0_ok) = split_complement_byte(ob1, 0);
+        let (data1, data1_ok) = split_complement_byte(ob1, 16);
+        let _ = writeln!(
+            out,
+            "OB1 ({:#010x}) = {ob1:#010x} (DATA0 = {data0:#04x} [{}], DATA1 = {data1:#04x} [{}])",
+            OPT_BYTES_BASE + 0x04,
+            complement_note(data0_ok),
+            complement_note(data1_ok)
+        );
+    }
+
     /// Format raw register hex and plain-English status for `FLASH_OBR` and `OB0..OB5`.
     #[must_use]
     pub fn format_summary(&self) -> String {
         use fmt::Write as _;
 
-        let obr_status = if self.opterr() {
-            "OPTERR load error"
-        } else if self.rdprt2() {
-            "permanent RDP2"
+        let rdp_level = if self.rdprt2() {
+            "RDP2 (PERMANENTLY LOCKED)"
         } else if self.rdprt1() {
-            "RDP1 read-protected"
+            "RDP1 (read-protected)"
         } else {
-            "OK"
+            "RDP0 (unlocked)"
         };
-        let rdp_status = if self.rdprt2() {
-            "permanent RDP2"
-        } else if self.rdprt1() {
-            "RDP1 read-protected"
-        } else if self.rdp_halfword() == RDP_UNLOCKED_HALFWORD {
-            "unlocked RDP0"
+        let opterr_note = if self.opterr() {
+            " [OPTERR: option-byte load error]"
         } else {
-            "non-canonical/locked RDP"
+            ""
         };
-        let iwdg_mode = if self.iwdg_sw() {
-            "software"
-        } else {
-            "hardware"
-        };
-        let [data0, data1] = self.data_bytes();
-        let [wrp0, wrp1, wrp2, wrp3] = self.wrp_bytes();
-
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "FLASH_OBR = {:#010x} (OPTERR={}, RDPRT1={}, RDPRT2={}; {obr_status})",
+            "FLASH_OBR = {:#010x} (OPTERR={}, RDPRT1={}, RDPRT2={}) — {rdp_level}{opterr_note}",
             self.obr,
             self.opterr(),
             self.rdprt1(),
             self.rdprt2(),
         );
+
+        self.format_ob0_and_ob1(&mut out);
+
+        // OB2: [15:0] nWRP0:WRP0, [31:16] nWRP1:WRP1
+        let ob2 = self.ob2();
+        let (wrp0, wrp0_ok) = split_complement_byte(ob2, 0);
+        let (wrp1, wrp1_ok) = split_complement_byte(ob2, 16);
         let _ = writeln!(
             out,
-            "OB0 ({:#010x}) = {:#010x} (RDP={:#04x}, halfword={:#06x} {rdp_status}, USER={:#04x}, IWDG_SW={iwdg_mode})",
-            OPT_BYTES_BASE,
-            self.ob0(),
-            self.rdp_byte(),
-            self.rdp_halfword(),
-            self.user_byte(),
-        );
-        let _ = writeln!(
-            out,
-            "OB1 ({:#010x}) = {:#010x} (DATA0={data0:#04x}, DATA1={data1:#04x})",
-            OPT_BYTES_BASE + 0x04,
-            self.ob1(),
-        );
-        let _ = writeln!(
-            out,
-            "OB2 ({:#010x}) = {:#010x} (WRP0={wrp0:#04x} {}, WRP1={wrp1:#04x} {})",
+            "OB2 ({:#010x}) = {ob2:#010x} (WRP0 = {wrp0:#04x} {} [{}], WRP1 = {wrp1:#04x} {} [{}])",
             OPT_BYTES_BASE + 0x08,
-            self.ob2(),
             wrp_byte_status(wrp0),
+            complement_note(wrp0_ok),
             wrp_byte_status(wrp1),
+            complement_note(wrp1_ok),
         );
+
+        // OB3: [15:0] nWRP2:WRP2, [31:16] nWRP3:WRP3
+        let ob3 = self.ob3();
+        let (wrp2, wrp2_ok) = split_complement_byte(ob3, 0);
+        let (wrp3, wrp3_ok) = split_complement_byte(ob3, 16);
+        let wrp_bits = u32::from_le_bytes(self.wrp_bytes());
+        let wrp_summary = match wrp_bits {
+            u32::MAX => "all sectors unprotected",
+            LOADER_PROTECTED => "first 8 KiB protected (matches loader UART requirement)",
+            _ => "custom write protection active (0 = protected)",
+        };
         let _ = writeln!(
             out,
-            "OB3 ({:#010x}) = {:#010x} (WRP2={wrp2:#04x} {}, WRP3={wrp3:#04x} {})",
+            "OB3 ({:#010x}) = {ob3:#010x} (WRP2 = {wrp2:#04x} {} [{}], WRP3 = {wrp3:#04x} {} [{}]; {wrp_summary})",
             OPT_BYTES_BASE + 0x0c,
-            self.ob3(),
             wrp_byte_status(wrp2),
+            complement_note(wrp2_ok),
             wrp_byte_status(wrp3),
+            complement_note(wrp3_ok),
         );
+
+        // OB4: HK32-specific IWDG initial reload value & key
+        let ob4 = self.ob4();
+        let iwdg_rl_iv = ob4 & 0x0fff;
+        let iwdg_ini_key = (ob4 >> 16) & 0xffff;
+        let iwdg_key_status = if iwdg_ini_key == 0x5b1e {
+            "enabled (custom hardware IWDG reload)"
+        } else {
+            "disabled (default IWDG reload)"
+        };
         let _ = writeln!(
             out,
-            "OB4 ({:#010x}) = {:#010x} (reserved/vendor word)",
+            "OB4 ({:#010x}) = {ob4:#010x} (HK32 IWDG_INI_KEY = {iwdg_ini_key:#06x}: {iwdg_key_status}; IWDG_RL_IV = {iwdg_rl_iv:#05x})",
             OPT_BYTES_BASE + 0x10,
-            self.ob4(),
         );
+
+        // OB5: HK32-specific LSI low-power & DBG clock control
+        let ob5 = self.ob5();
+        let lsi_lp_ctl = ob5 & 0xffff;
+        let dbg_clk_ctl = (ob5 >> 16) & 0xffff;
+        let lsi_status = if lsi_lp_ctl == 0x369c {
+            "LSI follows LSION in Stop/Standby"
+        } else {
+            "LSI stays active in Stop/Standby"
+        };
+        let dbg_status = if dbg_clk_ctl == 0x12de {
+            "CPU debug clock disabled"
+        } else {
+            "CPU debug clock enabled"
+        };
         let _ = write!(
             out,
-            "OB5 ({:#010x}) = {:#010x} (reserved/vendor word)",
+            "OB5 ({:#010x}) = {ob5:#010x} (HK32 LSI_LP_CTL = {lsi_lp_ctl:#06x}: {lsi_status}; DBG_CLK_CTL = {dbg_clk_ctl:#06x}: {dbg_status})",
             OPT_BYTES_BASE + 0x14,
-            self.ob5(),
         );
         out
     }

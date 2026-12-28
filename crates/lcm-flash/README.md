@@ -87,17 +87,22 @@ reading first. The voltage message is advisory.
 probe-rs 0.32.0 requires ST-Link V2 J26 or newer, or V3 J3 or newer.
 An older V2 that works with pyOCD may fail to open here.
 
-`list` enumerates probes without attaching. Set `PROBE` to the exact
-`VID:PID:SERIAL` it prints. A missing or duplicate serial blocks attachment.
-SWD access can interrupt a running controller. The tool checks for a Cortex-M0
-and checks the family ID when its debug clock is enabled. Neither identifies
-the exact board revision.
+`list` enumerates probes without attaching. Read-only commands (`inspect`,
+`backup`, `verify`) accept an optional `--probe VID:PID:SERIAL`; when omitted,
+`lcm-flash` auto-selects the ST-Link if exactly one is attached and otherwise
+fails listing the discovered probes. Write commands (`flash`, `install`,
+`restore`) always require an explicit `--probe`. A missing or duplicate serial
+blocks attachment. SWD access can interrupt a running controller. The tool
+checks for a Cortex-M0 and checks the family ID when its debug clock is
+enabled. Neither identifies the exact board revision.
 
 ```sh
 "$TOOL" list
+"$TOOL" inspect
+"$TOOL" backup "$PRIVATE/original.bin"
+"$TOOL" verify "$PRIVATE/original.bin"
+# Or explicitly select one when multiple ST-Links are connected:
 "$TOOL" inspect --probe "$PROBE"
-"$TOOL" backup --probe "$PROBE" "$PRIVATE/original.bin"
-"$TOOL" verify --probe "$PROBE" "$PRIVATE/original.bin"
 ```
 
 Keep the printed backup SHA-256 separately. A backup contains two matching
@@ -105,19 +110,24 @@ reads of the 16 KiB main flash. It excludes EEPROM and option bytes. `lcm-flash`
 keeps SHA-256 verification on the host for backups, `plan`, and `restore`. Stop
 if the original firmware cannot be read or the restore path is unproven.
 
-`inspect`, `flash`, `install`, and `restore` read `FLASH_OBR` (`OPTERR`,
-`RDPRT1`, `RDPRT2`) and the six Option Byte words at
-`0x1FFF_F800..0x1FFF_F818` (requiring unlocked RDP0 halfword `0x55AA`).
-`lcm-flash` strips `probe-rs`'s built-in Option Byte and EEPROM NVM regions and
-flash algorithms before creating a session or loader, and refuses to stage
-writes outside main flash (`0x0800_0000..0x0800_4000`).
+`inspect` prints `FLASH_WRPR`, `FLASH_OBR` (`OPTERR`, `RDPRT1`, `RDPRT2`), and
+decodes all six Option Byte words at `0x1FFF_F800..0x1FFF_F818` (`OB0` RDP +
+USER including `IWDG_SW`, `OB1` `DATA0`/`DATA1`, `OB2` `WRP0`/`WRP1`, `OB3`
+`WRP2`/`WRP3`, `OB4` HK32 `IWDG_INI_KEY`/`IWDG_RL_IV`, and `OB5` HK32
+`LSI_LP_CTL`/`DBG_CLK_CTL`) with both raw hex and plain-English status.
+`flash`, `install`, and `restore` also verify unlocked RDP0 (`0x55AA`) and
+unchanged Option Bytes. `lcm-flash` strips `probe-rs`'s built-in Option Byte
+and EEPROM NVM regions and flash algorithms before creating a session or loader,
+and refuses to stage writes outside main flash (`0x0800_0000..0x0800_4000`).
 
 `flash` writes any regular standalone HK32F030M firmware (`.bin` or Intel
 `.hex`, such as ALCM or stock firmware) strictly inside main flash, rejecting
 any Intel HEX record targeting Option Bytes, System Memory, EEPROM, or
-peripherals:
+peripherals. Pass `--dry-run` to parse, check vectors, run the Thumb-1 audit,
+and stage all 128 pages offline with no probe, backup, or `--write`:
 
 ```sh
+"$TOOL" flash --dry-run firmware.hex
 "$TOOL" flash --probe "$PROBE" --current "$PRIVATE/original.bin" --write firmware.hex
 ```
 
