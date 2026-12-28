@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -18,6 +26,12 @@ fn build_script_rebuilds_vescpkg_when_assets_sources_or_local_deps_change() {
     let root = workspace_root();
     let temp = tempfile::tempdir().expect("standalone test workspace");
     let ws = temp.path();
+    // Cargo and Nextest may run this test in separate processes against the
+    // same target directory. Keep their package artifact paths distinct while
+    // sharing Cargo's target cache (including the nested dependency cache).
+    let run_id = std::process::id();
+    let cargo_package_name = format!("incr-app-{run_id}");
+    let artifact_name = format!("Incr-App-{run_id}");
 
     fs::create_dir_all(ws.join(".cargo")).expect("create .cargo");
     fs::write(
@@ -49,7 +63,9 @@ fn build_script_rebuilds_vescpkg_when_assets_sources_or_local_deps_change() {
     fs::write(
         ws.join("app/Cargo.toml"),
         format!(
-            "[package]\nname = \"incr-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[package.metadata.vescpkg]\nname = \"Incr App\"\nversion = \"0.1.0\"\n\n[dependencies]\nincr-dep = {{ path = \"../dep\" }}\n\n[build-dependencies]\ncargo-vescpkg = {{ path = {:?}, default-features = false }}\nvescpkg-build-support = {{ path = {:?} }}\n",
+            "[package]\nname = {:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[package.metadata.vescpkg]\nname = {:?}\nversion = \"0.1.0\"\n\n[dependencies]\nincr-dep = {{ path = \"../dep\" }}\n\n[build-dependencies]\ncargo-vescpkg = {{ path = {:?}, default-features = false }}\nvescpkg-build-support = {{ path = {:?} }}\n",
+            cargo_package_name,
+            artifact_name,
             root.join("crates/cargo-vescpkg").display(),
             root.join("crates/vescpkg-build-support").display(),
         ),
@@ -112,10 +128,11 @@ fn build_script_rebuilds_vescpkg_when_assets_sources_or_local_deps_change() {
         .unwrap_or_else(|| root.join("target"));
     let cli_target_dir = workspace_target.join("test-cache/package-release-build");
     fs::create_dir_all(&cli_target_dir).expect("create package release build target cache");
-    let pkg_dir = cli_target_dir.join("vescpkg/Incr-App-0.1.0");
+    let pkg_dir = cli_target_dir.join(format!("vescpkg/{artifact_name}-0.1.0"));
     if pkg_dir.exists() {
         fs::remove_dir_all(&pkg_dir).expect("clear stale Incr-App archive");
     }
+    let _pkg_dir_cleanup = RemoveOnDrop(pkg_dir.clone());
     let run_cli_build = |cwd: &Path| {
         Command::new(env!("CARGO"))
             .current_dir(cwd)
@@ -127,7 +144,7 @@ fn build_script_rebuilds_vescpkg_when_assets_sources_or_local_deps_change() {
             .expect("run incremental cargo build")
     };
 
-    let pkg_path = pkg_dir.join("Incr-App-0.1.0.vescpkg");
+    let pkg_path = pkg_dir.join(format!("{artifact_name}-0.1.0.vescpkg"));
 
     // 1. Clean build from crate dir with explicit `--target-dir`.
     let out1 = run_cli_build(&ws.join("app"));
