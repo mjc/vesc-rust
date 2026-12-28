@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/hk32f030m",
     "crates/lcm-bridge",
     "crates/lcm-core",
     "crates/lcm-fw",
@@ -33,6 +34,7 @@ members = [
     "crates/vesc-ui-codegen",
 ]
 default-members = [
+    "crates/hk32f030m",
     "crates/lcm-bridge",
     "crates/lcm-core",
     "crates/lcm-fw",
