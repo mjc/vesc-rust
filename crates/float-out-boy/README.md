@@ -6,12 +6,13 @@ The port has a different name on purpose. It follows Refloat's behavior and pack
 
 ## Daily development
 
-Run these commands from the workspace root:
+Run these commands from the workspace root in the
+[vesc-rust development shell](../../README.md#start-without-hardware).
 
 ```console
-$ archive=$(cargo vescpkg build -p float-out-boy)
-$ cargo vescpkg inspect "$archive"
-$ cargo vescpkg size -p float-out-boy
+$ archive=$(cargo vesc build -p float-out-boy)
+$ cargo vesc inspect "$archive"
+$ cargo vesc size -p float-out-boy
 ```
 
 `build` prints the archive path. `inspect` validates that archive and summarizes
@@ -22,8 +23,8 @@ For focused host checks, run the deterministic normal-balance trace and the
 runtime-thread stack-budget test:
 
 ```console
-$ cargo test -p float-out-boy app_data_normal_algorithm_trace_matches_float_out_boy_loop_order
-$ cargo test -p float-out-boy float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas
+$ cargo vesc test -p float-out-boy app_data_normal_algorithm_trace_matches_float_out_boy_loop_order
+$ cargo vesc test -p float-out-boy float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas
 ```
 
 Run the full host-side package test suite with `cargo test -p float-out-boy`.

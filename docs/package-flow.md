@@ -1,14 +1,18 @@
 # Build and inspect a Rust VESC package
 
-From the workspace root, choose a package by Cargo name. These commands run
-the CLI from the checkout and leave the controller untouched.
+In the [vesc-rust development shell](../README.md#start-without-hardware),
+run these commands from the workspace root. They leave the controller untouched.
 
 ```sh
-cargo vescpkg doctor
-archive=$(cargo vescpkg build -p float-out-boy)
-cargo vescpkg inspect "$archive"
-cargo vescpkg size -p float-out-boy
+cargo vesc doctor
+archive=$(cargo vesc build -p float-out-boy)
+cargo vesc inspect "$archive"
+cargo vesc size -p float-out-boy
 ```
+
+The checkout shortcut `cargo vesc` forwards these package operations to
+[`cargo vescpkg`](cargo-vescpkg-command.md). In a standalone project with
+the package CLI installed, use `cargo vescpkg` instead.
 
 Use `-p keel` or `-p lcm-bridge` to switch products. For a smaller example,
 try `-p vesc-example-control-loop-smoke`, `-p vesc-example-alloc-smoke` or
@@ -25,16 +29,16 @@ can install a build (`deploy`, `control-loop-deploy` and `watch`) require `-p`.
 
 ## What to run after an edit
 
-- `cargo vescpkg build -p keel` prints only the archive path to stdout.
+- `cargo vesc build -p keel` prints only the archive path to stdout.
   Use `--compression fast` for a quicker edit cycle. `check` runs the same
   build and validation and prints a confirmation.
-- `cargo vescpkg audit -p keel` checks an existing ARM ELF. Set
+- `cargo vesc audit -p keel` checks an existing ARM ELF. Set
   `VESCPKG_REPORT_STACK=1` for the static stack estimates.
-- `cargo vescpkg size -p keel` reports ELF sections and symbols. It includes
+- `cargo vesc size -p keel` reports ELF sections and symbols. It includes
   the native payload and archive when the staged build matches the ELF.
   Use `--build` to rebuild first or `--compare old.vescpkg` to compare archives.
-- `cargo vescpkg inspect "$archive" --json` decodes a specific file.
-  `cargo vescpkg size --vescpkg "$archive"` measures it independently of Cargo
+- `cargo vesc inspect "$archive" --json` decodes a specific file.
+  `cargo vesc size --vescpkg "$archive"` measures it independently of Cargo
   package selection.
 
 ## Where the files go
@@ -48,7 +52,7 @@ the package, target, profile, features and ELF digest. A matching stamp lets
 [Keel's build script](../crates/keel/build.rs) also supports
 `cargo build --release -p keel`. It runs the package builder with a separate
 nested Cargo target directory and stages the result under the outer target
-directory. The standard `cargo vescpkg build` path works across all packages.
+directory. The standard `cargo vesc build` path works across all packages.
 
 ## Package inputs
 

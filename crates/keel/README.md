@@ -1,18 +1,23 @@
 # Keel
 
-Keel is a VESC direct-drive balance package (`Keel-0.1.0.vescpkg`). Run these commands from the workspace root to build, size, inspect, and test on the host without connecting to a board:
+Keel is a VESC direct-drive balance package (`Keel-0.1.0.vescpkg`). Run these commands from the workspace root in the
+[vesc-rust development shell](../../README.md#start-without-hardware).
+You can build and test Keel without a board.
 
 ```sh
-archive=$(cargo vescpkg build -p keel)
-cargo vescpkg size -p keel
-cargo vescpkg inspect "$archive"
-cargo test -p keel --lib tests::braking
-cargo vescpkg --local keel --help
+archive=$(cargo vesc build -p keel)
+cargo vesc size -p keel
+cargo vesc inspect "$archive"
+cargo vesc test -p keel --lib tests::braking
+cargo vesc --local keel --help
 ```
 
-The workspace alias in [`.cargo/config.toml`](../../.cargo/config.toml) runs this checkout's `cargo-vescpkg` ahead of anything on `PATH`. `--local keel` builds and runs the workspace's `vescpkg-keel` companion directly without falling back to `PATH`.
+The build prints the archive path, so `$archive` works with a custom
+`CARGO_TARGET_DIR`. For companion commands beyond help, use
+[`cargo vescpkg --local keel`](../../docs/package-commands.md). It runs
+the workspace's `vescpkg-keel` binary even if another version is on `PATH`.
 
-`cargo vescpkg build -p keel` prints the built archive path under Cargo's target directory (`vescpkg/Keel-0.1.0/Keel-0.1.0.vescpkg`), so `$archive` works regardless of `CARGO_TARGET_DIR`. For quick firmware packaging without compiling `vescpkg-keel` or `vescpkg-client`, `cargo build --release -p keel` calls `cargo_vescpkg::build_script::build_release_package()` from `build.rs` and writes the same `.vescpkg` archive.
+For quick firmware packaging without compiling `vescpkg-keel` or `vescpkg-client`, `cargo build --release -p keel` calls `cargo_vescpkg::build_script::build_release_package()` from `build.rs` and writes the same `.vescpkg` archive.
 
 ## Offline checks
 

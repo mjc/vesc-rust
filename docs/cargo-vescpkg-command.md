@@ -1,14 +1,16 @@
 # `cargo vescpkg` command reference
 
 `cargo vescpkg` builds, installs, and probes Rust VESC packages. Run it from the
-repository root in the development environment described by the root README:
+repository root in the [vesc-rust development shell](../README.md#start-without-hardware).
 
 ```console
 cargo vescpkg --help
 ```
 
 The [checkout alias](../.cargo/config.toml) runs the workspace CLI without
-a global install. See [building and inspecting a package](package-flow.md)
+a global install. For everyday builds, tests and LCM simulation, start with
+`cargo vesc --help`. Use `cargo vescpkg` for package creation and device
+operations. See [building and inspecting a package](package-flow.md)
 and [local companion commands](package-commands.md) for offline workflows.
 
 The command does not require or invoke VESC Tool. Device operations use the

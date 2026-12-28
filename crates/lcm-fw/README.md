@@ -2,7 +2,8 @@
 
 Dual-slot bootloader and foreground Light Control Module (LCM) firmware for
 the PintV / ADV2 HK32F030MF4P6 (16 KiB flash, 2 KiB SRAM). Run builds and tests
-inside the project devenv. Test new images on an isolated spare with the motor
+in the [vesc-rust development shell](../../README.md#start-without-hardware).
+Test new images on an isolated spare with the motor
 and charger disconnected, an independent power cutoff, and a working SWD
 restore path. Charging stays disabled (`PC5` strictly LOW).
 

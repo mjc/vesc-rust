@@ -1,9 +1,18 @@
-# Workspace source map
+# vesc-rust workspace map
 
-This is an unofficial Rust workspace for VESC package experiments. Package
-code lives under `crates/`; `vescpkg-rs-*` names identify package-side code,
-while `vesc-*` names identify host or protocol surfaces. Start at the entry
-files below and follow their module declarations to the behavior you need.
+The [quick start](../README.md#start-without-hardware) walks through a
+VESC package build and the light bar simulator. Packages use the
+`vescpkg-rs` SDK. The HK32 firmware uses its own runtime.
+
+## Where commands go
+
+- [`cargo vesc`](../crates/xtask/src/vesc.rs) routes checkout commands to
+  the package CLI, Cargo's host tests or the LCM build and simulation tasks.
+- [`cargo vescpkg`](../crates/cargo-vescpkg/src/main.rs) creates, builds,
+  inspects and installs packages. Its [command reference](cargo-vescpkg-command.md)
+  covers USB, BLE and [package companions](package-commands.md).
+- [`cargo xtask`](../crates/xtask/src/main.rs) runs workspace checks,
+  firmware builds and size audits.
 
 ## SDK and shared packages
 
@@ -11,10 +20,7 @@ files below and follow their module declarations to the behavior you need.
   firmware calls, callbacks, threads, settings, I/O, and package lifecycle.
 - [`crates/vescpkg-rs-sys/src/lib.rs`](../crates/vescpkg-rs-sys/src/lib.rs) owns the raw firmware ABI; `vescpkg-rs`
   provides the safe package-facing wrapper.
-- [`crates/vescpkg-build-support/src/lib.rs`](../crates/vescpkg-build-support/src/lib.rs) and
-  [`crates/cargo-vescpkg/src/main.rs`](../crates/cargo-vescpkg/src/main.rs) own package build support and the
-  `cargo vescpkg` command. [`crates/xtask/src/main.rs`](../crates/xtask/src/main.rs) dispatches workspace
-  checks, audits, and packaging tasks.
+- [`vescpkg-build-support`](../crates/vescpkg-build-support/src/lib.rs) prepares package builds from `build.rs`.
 - [`crates/vesc-protocol/src/lib.rs`](../crates/vesc-protocol/src/lib.rs) contains shared VESC framing and wire
   codecs. [`crates/refloat-protocol/src/lib.rs`](../crates/refloat-protocol/src/lib.rs) contains Refloat and LCM wire
   types shared by packages and host tools.

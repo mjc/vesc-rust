@@ -1,79 +1,94 @@
-# vescpkg-rs
+# vesc-rust
 
-Build native [VESC](https://vesc-project.com/) packages in Rust, run their
-logic on your laptop, or build the HK32 light controller firmware. This
-experimental SDK is unofficial and its APIs can change.
+Full-Featured Toolkit for doing VESC development with Rust.
 
-## Start in this checkout
+Build native [VESC](https://vesc-project.com/) packages, test your Rust code
+on a laptop, or run the Light Control Module (LCM) firmware in a simulator.
+The [`vescpkg-rs` SDK](crates/vescpkg-rs/src/lib.rs) gives packages access to
+VESC firmware calls, callbacks, threads and settings. This project is
+unofficial and the APIs can change.
 
-From the repository root, run `devenv shell` unless the environment is already
-active. For a one-time check, run `devenv shell -- cargo vesc doctor`.
-The [Cargo aliases](.cargo/config.toml) run the tools from this checkout.
-No separate CLI installation is needed.
+## Start without hardware
 
-`cargo vesc` is the checkout-only alias for packages and the LCM firmware.
-`cargo vescpkg` stays the package tool, and `cargo xtask` runs repo gates.
+With [devenv](https://devenv.sh/) installed, clone the repository and enter
+the development shell. If your editor or terminal already activates devenv,
+skip `devenv shell`.
 
 ```sh
+git clone --recurse-submodules https://github.com/mjc/vesc-rust.git
+cd vesc-rust
+devenv shell
 cargo vesc doctor
-cargo vesc --help
 ```
 
-Pick a row. These commands work without a connected device.
+For a one-time toolchain check from the checkout, run
+`devenv shell -- cargo vesc doctor`. The [Cargo aliases](.cargo/config.toml)
+run the tools from this checkout without a separate CLI install.
 
-| Project | Test on the host | Build and audit |
-| --- | --- | --- |
-| [Keel](crates/keel/README.md) | `cargo vesc test -p keel tests::braking` | `cargo vesc build -p keel` |
-| [Float Out Boy](crates/float-out-boy/README.md) | `cargo vesc test -p float-out-boy` | `cargo vesc build -p float-out-boy` |
-| [LCM bridge on the ESC](crates/lcm-bridge/src/lib.rs) | `cargo vesc test -p lcm-bridge` | `cargo vesc build -p lcm-bridge` |
-| [LCM firmware on the HK32](crates/lcm-fw/README.md) | `cargo vesc test -p lcm-fw` | `cargo vesc build -p lcm-fw --board adv2` |
+### Build your first package
 
-`cargo vesc test -p NAME [filter]` runs host tests for one crate. For
-`lcm-fw` only (there is no emulation for other projects):
+Run Keel's braking tests on the host, then build and inspect the ARM package.
 
 ```sh
-cargo vesc sim -p lcm-fw           # interactive; add --demo for a scripted tour
-cargo vesc emulate -p lcm-fw       # Unicorn firmware tests
-cargo vesc size -p lcm-fw          # six linked firmware size budgets
-```
-
-For PintV firmware builds, pass `--board pintv`. In the simulator, type
-`ride`, `standby` or `help`.
-
-## Inspect a package
-
-`build` prints the path to the audited archive. Capture it to inspect the
-exact file, even with a custom `CARGO_TARGET_DIR`.
-
-```sh
+cargo vesc test -p keel tests::braking
 archive=$(cargo vesc build -p keel)
 cargo vesc inspect "$archive"
 cargo vesc size -p keel
 ```
 
-Inside a package directory, `cargo vesc build` and `size` (as well as
-`cargo vescpkg` `build`, `check`, `audit` and `size`) infer the package from
-Cargo metadata. At the workspace root, use `-p` to choose one. For local
-companion help, run `cargo vesc --local keel --help`; see the
-[package companions](docs/package-commands.md) for full `cargo vescpkg`
-commands.
+The build audits the package and prints the path to its `.vescpkg` file.
+Capturing that path works even with a custom `CARGO_TARGET_DIR`. Inside a
+package directory, `build`, `check`, `audit` and `size` infer the package
+from Cargo metadata. At the workspace root, choose one with `-p`.
 
-**Deploy replaces the installed package.** Read the
+### Try the light bar
+
+```sh
+cargo vesc sim -p lcm-fw --board adv2 --demo
+cargo vesc sim -p lcm-fw --board adv2
+```
+
+The demo runs the light controller's Rust logic with simulated inputs.
+In the interactive session, type `ride`, `standby`, `help` or `quit`.
+To run the compiled HK32 firmware under Unicorn, use
+`cargo vesc emulate -p lcm-fw`. Simulation and emulation currently support
+only the LCM.
+
+## Choose a project
+
+All of these commands run without a connected device.
+
+| Project | Test on the host | Build and audit |
+| --- | --- | --- |
+| [Keel](crates/keel/README.md) | `cargo vesc test -p keel` | `cargo vesc build -p keel` |
+| [Float Out Boy](crates/float-out-boy/README.md) | `cargo vesc test -p float-out-boy` | `cargo vesc build -p float-out-boy` |
+| [LCM bridge on the ESC](crates/lcm-bridge/src/lib.rs) | `cargo vesc test -p lcm-bridge` | `cargo vesc build -p lcm-bridge` |
+| [LCM firmware on the HK32](crates/lcm-fw/README.md) | `cargo vesc test -p lcm-fw` | `cargo vesc build -p lcm-fw --board adv2` |
+
+For PintV firmware, use `--board pintv`. Run `cargo vesc size -p lcm-fw` to
+check the flash budgets for all six board profiles.
+
+## Write your own package
+
+Run `cargo vescpkg new my-monitor --template monitor` to create a standalone
+package. The other templates are `minimal` and `worker`. See the
+[package build guide](docs/package-flow.md), [UI and assets](docs/package-ui.md)
+and [SDK compatibility](docs/sdk-compatibility.md).
+
+**Deploying replaces the installed package.** Read the
 [device command reference](docs/cargo-vescpkg-command.md) before installing
 over USB or BLE. Updating the HK32 is a separate operation covered by the
 [LCM flash guide](crates/lcm-flash/README.md).
 
-## Write a package
+## Find a command
 
-`cargo vescpkg new my-monitor --template monitor` creates a standalone
-package. The other templates are `minimal` and `worker`. Start with the
-[package build guide](docs/package-flow.md), [UI and assets](docs/package-ui.md)
-and [SDK compatibility](docs/sdk-compatibility.md). The
-[workspace map](docs/workspace-layout.md) points to the source for each
-product, the SDK and the host tools.
+- `cargo vesc --help` lists the checkout shortcuts for packages and LCM firmware.
+- `cargo vescpkg --help` covers package creation, deployment and device access.
+  For [package companions](docs/package-commands.md), try
+  `cargo vesc --local keel --help` or `cargo vesc --local fob --help`.
+- `cargo xtask check` runs the standard contributor checks. Use
+  `cargo xtask check-full` for the extended suite or `cargo xtask --help`
+  to list individual tasks.
 
-## Check the workspace
-
-Use `cargo xtask check` for the standard contributor checks and
-`cargo xtask check-full` for the extended suite. `cargo xtask --help`
-lists the individual tasks.
+The [workspace map](docs/workspace-layout.md) points to the code behind
+each command, package and firmware image.
