@@ -28,9 +28,9 @@ pub fn halt() -> ! {
 /// Consumes [`LockedGpio`] to prove `GPIOA` and `GPIOB` have been frozen and
 /// confirmed via two `GPIOx_LCKR` reads before handing control to an
 /// application slot. Because the HK32F030M vendor driver restricts
-/// `GPIO_PinLockConfig` to ports A and B, callers must still inspect
-/// [`LockedGpio::gpioc_locked`] / [`LockedGpio::gpiod_locked`] and enforce
-/// static audit rules for `GPIOC` and `GPIOD` (including `PD5` SWDIO).
+/// `GPIO_PinLockConfig` to ports A and B, callers must either inspect
+/// [`LockedGpio::gpioc_locked`] / [`LockedGpio::gpiod_locked`] or enforce
+/// unconditional static audit rules for `GPIOC` and `GPIOD` (including `PD5` SWDIO).
 ///
 /// # Safety
 ///

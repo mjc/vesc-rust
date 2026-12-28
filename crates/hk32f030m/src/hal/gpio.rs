@@ -335,7 +335,11 @@ impl UnlockedGpio {
 }
 
 /// Execute the vendor 3-write + 2-read `GPIOx_LCKR` lock sequence for all 16
-/// pins on `port` and verify `LCKK | GPIO_LCKR_ALL_PINS` on both confirmation reads.
+/// pins on `port` and confirm `LCKK | GPIO_LCKR_ALL_PINS` on the second read.
+///
+/// The first read after the 3-write key sequence may return `LCKK == 0` on
+/// STM32F0/HK32 silicon while latching the lock, so only the second read is
+/// checked for confirmation.
 ///
 /// Note: HK32F030MF4P6 only pins out a subset of each 16-bit port; verify on
 /// physical silicon whether unimplemented pin bits read back set in `LCKR`.
@@ -344,11 +348,12 @@ fn try_lock_port(port: GpioPort) -> bool {
     let lckr = port.base() + GPIO_LCKR;
     let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
     // SAFETY: HK32F030M vendor `GPIO_PinLockConfig` sequence (LCKK=1, LCKK=0, LCKK=1, 2 reads).
-    let (r1, r2) = unsafe {
+    let r2 = unsafe {
         write(lckr, locked_val);
         write(lckr, GPIO_LCKR_ALL_PINS);
         write(lckr, locked_val);
-        (read(lckr), read(lckr))
+        let _ = read(lckr);
+        read(lckr)
     };
-    (r1 & locked_val) == locked_val && (r2 & locked_val) == locked_val
+    (r2 & locked_val) == locked_val
 }

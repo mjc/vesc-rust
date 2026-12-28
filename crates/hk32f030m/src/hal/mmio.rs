@@ -13,7 +13,8 @@
 /// `addr` must be a valid, word-aligned readable MMIO register or factory
 /// calibration address on HK32F030M.
 #[doc(hidden)]
-#[inline]
+#[inline(always)]
+#[allow(clippy::inline_always)] // must stay inlined inside `.ramcode` even in unoptimized builds
 #[must_use]
 pub unsafe fn read(addr: u32) -> u32 {
     // SAFETY: caller guarantees `addr` is a valid word-aligned readable register.
@@ -30,7 +31,8 @@ pub unsafe fn read(addr: u32) -> u32 {
 /// caller, and `value` must preserve chip safety invariants (never Option Bytes
 /// or SWD pin disablement).
 #[doc(hidden)]
-#[inline]
+#[inline(always)]
+#[allow(clippy::inline_always)] // must stay inlined inside `.ramcode` even in unoptimized builds
 pub unsafe fn write(addr: u32, value: u32) {
     // SAFETY: caller guarantees `addr` is a valid word-aligned writable register.
     unsafe { core::ptr::write_volatile(addr as *mut u32, value) }

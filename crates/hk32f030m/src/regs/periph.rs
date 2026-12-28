@@ -280,11 +280,12 @@ impl SysTickReload {
     ///
     /// # Panics
     ///
-    /// Panics if `tick_hz == 0`, `sysclk_hz < 2 * tick_hz`, or the reload exceeds 24 bits.
+    /// Panics if `tick_hz == 0`, `sysclk_hz` is not evenly divisible by
+    /// `tick_hz`, `sysclk_hz < 2 * tick_hz`, or the reload exceeds 24 bits.
     #[must_use]
     pub const fn from_hz(sysclk_hz: u32, tick_hz: u32) -> Self {
         let Some(reload) = Self::try_from_hz(sysclk_hz, tick_hz) else {
-            panic!("SysTick reload out of 24-bit range");
+            panic!("SysTick reload invalid (check non-zero exact divisor and 24-bit range)");
         };
         reload
     }

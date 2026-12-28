@@ -37,10 +37,13 @@ pub mod flash {
 
     /// `FLASH_SR.BSY`: operation in progress.
     pub const SR_BSY: u32 = 1 << 0;
-    /// `FLASH_SR` programming and write-protection error flags (`PGERR | WRPRTERR`).
-    pub const SR_ERR_MASK: u32 = (1 << 2) | (1 << 4);
-    /// `FLASH_SR` clearable status flags (`PGERR | WRPRTERR | EOP`).
-    pub const SR_CLEAR_ALL: u32 = (1 << 2) | (1 << 4) | (1 << 5);
+    /// `FLASH_SR` write-protection error flag (`WRPRTERR`, bit 4).
+    ///
+    /// Matches HK32F030M CMSIS header and the pinned 780-byte vendor flash
+    /// algorithm (no `PGERR` bit 2 is defined on HK32F030M).
+    pub const SR_ERR_MASK: u32 = 1 << 4;
+    /// `FLASH_SR` clearable status flags (`WRPRTERR | EOP`, bits 4 and 5).
+    pub const SR_CLEAR_ALL: u32 = (1 << 4) | (1 << 5);
 
     /// `FLASH_ACR` latency field mask (`bits 2:0`).
     pub const FLASH_ACR_LATENCY_MASK: u32 = 0b111;
