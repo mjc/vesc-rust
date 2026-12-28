@@ -4,7 +4,7 @@ use super::*;
 use crate::chip::FLASH_BASE;
 use crate::firmware::dual_slot;
 use crate::programmer;
-use lcm_protocol::recovery::{KEY_OFFSET, slot_base};
+use lcm_protocol::recovery::{ImageVersion, KEY_OFFSET, slot_base};
 
 #[test]
 fn writes_require_explicit_consent_probe_and_backup() {
@@ -131,7 +131,7 @@ fn plan_checks_loader_code_and_padding_outside_the_app_tag() -> Result<()> {
     let loader = dual_slot::test_image(FLASH_BASE, *dual_slot::LOADER_MARKER, 256);
     let bytes = dual_slot::create_bundle(
         &loader,
-        1,
+        ImageVersion::try_new(1).unwrap(),
         &dual_slot::test_image(slot_base(0), *dual_slot::APP_MARKER, 256),
         &dual_slot::test_image(slot_base(1), *dual_slot::APP_MARKER, 256),
     )?;

@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, Key, REQUEST_LEN, SendStep, Sender, Slots, VerifiedImages,
-    provisioned,
+    CONFIRM_LEN, FRAME_START, Key, ProvisionedKey, REQUEST_LEN, SendStep, Sender, Slots,
+    VerifiedImages,
 };
 use std::{
     io::{ErrorKind, Read, Write},
@@ -66,9 +66,7 @@ pub(super) fn transfer(
 ///
 /// Returns an error if the key is unprovisioned, the port or socket cannot be
 /// opened, the loader rejects the update, or confirmation times out.
-pub fn update(port: &str, key: &Key, images: &Slots) -> Result<()> {
-    ensure!(provisioned(key), "device key is unprovisioned");
-
+pub fn update(port: &str, key: &ProvisionedKey, images: &Slots) -> Result<()> {
     #[cfg(unix)]
     if let Some(path) = port.strip_prefix("unix:") {
         ensure!(!path.is_empty(), "unix socket path must not be empty");
@@ -80,7 +78,7 @@ pub fn update(port: &str, key: &Key, images: &Slots) -> Result<()> {
         socket
             .set_write_timeout(Some(IO_TIMEOUT))
             .context("failed to set unix socket write timeout")?;
-        return transfer(socket, key, images, SESSION_TIMEOUT);
+        return transfer(socket, key.as_bytes(), images, SESSION_TIMEOUT);
     }
 
     #[cfg(not(unix))]
@@ -92,5 +90,5 @@ pub fn update(port: &str, key: &Key, images: &Slots) -> Result<()> {
         .timeout(IO_TIMEOUT)
         .open()
         .with_context(|| format!("failed to open serial port {port}"))?;
-    transfer(serial, key, images, SESSION_TIMEOUT)
+    transfer(serial, key.as_bytes(), images, SESSION_TIMEOUT)
 }

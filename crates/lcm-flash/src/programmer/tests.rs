@@ -11,8 +11,8 @@ use crate::chip::{
 };
 use crate::firmware::dual_slot::{APP_MARKER, test_image};
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, Key, PAGE_SIZE, PageIndex, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE,
-    SlotId, Slots, Step, Storage, Transfer, package_slot, reply, selected, slot_base,
+    CONFIRM_LEN, FRAME_START, Key, PAGE_SIZE, PageIndex, ProvisionedKey, REQUEST_LEN, RESPONSE_LEN,
+    SLOT_SIZE, SlotId, Slots, Step, Storage, Transfer, package_slot, reply, selected, slot_base,
 };
 use probe_rs::config::{MemoryRegion, NvmRegion, Registry};
 use probe_rs::probe::list::{Accessibility, ProbeListItem};
@@ -692,9 +692,9 @@ impl Write for ScriptedPort {
 
 #[test]
 fn update_rejects_unprovisioned_key() {
-    let images = make_images(2);
-    assert!(uart_update("unix:/nonexistent", &[0; 32], &images).is_err());
-    assert!(uart_update("unix:/nonexistent", &[0xff; 32], &images).is_err());
+    assert!(ProvisionedKey::try_new([0; 32]).is_none());
+    assert!(ProvisionedKey::try_new([0xaa; 32]).is_none());
+    assert!(ProvisionedKey::try_new([0xff; 32]).is_none());
 }
 
 #[test]
@@ -918,6 +918,7 @@ fn update_completes_over_unix_socket() {
     });
 
     let endpoint = format!("unix:{}", path.display());
-    uart_update(&endpoint, &TEST_KEY, &target).unwrap();
+    let key = ProvisionedKey::try_new(TEST_KEY).unwrap();
+    uart_update(&endpoint, &key, &target).unwrap();
     assert_eq!(loader_thread.join().unwrap(), Some((1, 2)));
 }

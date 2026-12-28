@@ -30,6 +30,7 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
+    use hk32f030m::PAGE_SIZE;
     use hk32f030m::hal::{
         flash::{self, RamcodeReady},
         gpio::{LockedGpio, UnlockedGpio},
@@ -39,7 +40,6 @@ mod target {
         usart::Uart1Ready,
     };
     use hk32f030m::regs::LOADER_PROTECTED;
-    use hk32f030m::{MainFlashPage, PAGE_SIZE};
     use lcm_fw::board::{
         PowerButton, StatusLed, TX_TIMEOUT_MS, drain_rx, init_loader_hardware, power_off,
         receive_short_frame, write_bytes_timeout,
@@ -117,13 +117,10 @@ mod target {
         }
 
         fn replace(&mut self, slot: SlotId, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
-            let Some(page) = MainFlashPage::try_new(slot.base() + page.offset_u32()) else {
-                return false;
-            };
-            // SAFETY: `page` is validated 128-byte aligned inside main flash,
-            // `data` is in SRAM, `self.ramcode` proves `.ramcode` was copied at boot,
-            // `OtaFlash::try_new` verified `FLASH_WRPR`, and interrupts are masked.
-            unsafe { program_and_verify_main_page(&self.ramcode, page, data) }
+            // SAFETY: `slot.flash_page(page)` is statically validated 128-byte-aligned inside
+            // inactive app flash, `data` is in SRAM, `self.ramcode` proves `.ramcode` was
+            // copied at boot, `OtaFlash::try_new` verified `FLASH_WRPR`, and interrupts are masked.
+            unsafe { program_and_verify_main_page(&self.ramcode, slot.flash_page(page), data) }
         }
     }
 
@@ -134,7 +131,7 @@ mod target {
         }
         // SAFETY: `inspect_slots` verified the slot's MSP and Thumb reset vector,
         // and `locked` proves `GPIOA`/`GPIOB` passed `LCKK` verification.
-        unsafe { system::bootload(locked, slot.base()) }
+        unsafe { system::bootload(locked, slot.base_page()) }
     }
 
     #[inline(always)]

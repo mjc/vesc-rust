@@ -3,9 +3,9 @@
 use super::{WriteArgs, probe, read_file, read_full_flash};
 use crate::firmware::dual_slot;
 use crate::programmer::{self, swd};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use lcm_protocol::recovery::KEY_OFFSET;
+use lcm_protocol::recovery::{ImageVersion, KEY_OFFSET};
 use std::path::PathBuf;
 
 /// Arguments for `lcm-flash bundle`.
@@ -63,6 +63,8 @@ pub(crate) fn run(args: BundleArgs) -> Result<()> {
             app_b,
             output,
         } => {
+            let version =
+                ImageVersion::try_new(version).context("image version must be non-zero")?;
             let bytes = dual_slot::create_bundle(
                 &read_file(&loader)?,
                 version,
