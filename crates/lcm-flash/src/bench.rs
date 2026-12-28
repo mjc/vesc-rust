@@ -1,10 +1,73 @@
 //! SWD workflow independent of the connected probe.
 use crate::hk32::{
-    FLASH_SIZE as SIZE, OBR_OPTERR, OBR_RDPRT1, OBR_RDPRT2, OPT_BYTES_BASE, RDP_UNLOCKED_HALFWORD,
+    FLASH_SIZE as SIZE, LOADER_PROTECTED, OBR_OPTERR, OBR_RDPRT1, OBR_RDPRT2, OPT_BYTES_BASE,
+    RDP_UNLOCKED_HALFWORD,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write, path::Path};
+use std::{fmt, fs, io::Write, path::Path};
+
+/// Decoded snapshot of the `FLASH_WRPR` write-protection register.
+///
+/// Each bit covers a flash write-protection group where `1` means writable and
+/// `0` means write-protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteProtection(pub u32);
+
+impl WriteProtection {
+    /// Returns the raw `FLASH_WRPR` register value.
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Whether all main flash is writable (`FLASH_WRPR == 0xffff_ffff`).
+    #[must_use]
+    pub const fn is_unprotected(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    /// Whether only the 8 KiB loader region is write-protected (`0xffff_0000`).
+    #[must_use]
+    pub const fn is_loader_only(self) -> bool {
+        self.0 == LOADER_PROTECTED
+    }
+}
+
+impl From<u32> for WriteProtection {
+    fn from(value: u32) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for WriteProtection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let status = if self.is_unprotected() {
+            "main flash unprotected (UART updates remain disabled)"
+        } else if self.is_loader_only() {
+            "8 KiB loader protected (matches UART update requirement)"
+        } else {
+            "unexpected protection layout (SWD writes and UART updates blocked)"
+        };
+        write!(f, "FLASH_WRPR = {:#010x} ({status})", self.0)
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation, dead_code)]
+const fn option_byte(word: u32, shift: u32) -> u8 {
+    ((word >> shift) & 0xff) as u8
+}
+
+#[allow(dead_code)]
+const fn wrp_byte_status(byte: u8) -> &'static str {
+    match byte {
+        0xff => "unprotected",
+        0x00 => "protected",
+        _ => "partial",
+    }
+}
 
 /// Snapshot of `FLASH_OBR` and the 6 HK32F030M Option Byte words at `0x1FFF_F800..0x1FFF_F818`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,25 +76,191 @@ pub struct OptionBytes {
     pub words: [u32; 6],
 }
 
+#[allow(dead_code)] // Re-exported/called once lib.rs and main.rs consume the decoded Option Bytes API.
 impl OptionBytes {
+    /// Raw `OB0` word (`0x1FFF_F800`: `RDP` / `nRDP` / `USER` / `nUSER`).
+    #[must_use]
+    pub const fn ob0(self) -> u32 {
+        self.words[0]
+    }
+
+    /// Raw `OB1` word (`0x1FFF_F804`: `DATA0` / `nDATA0` / `DATA1` / `nDATA1`).
+    #[must_use]
+    pub const fn ob1(self) -> u32 {
+        self.words[1]
+    }
+
+    /// Raw `OB2` word (`0x1FFF_F808`: `WRP0` / `nWRP0` / `WRP1` / `nWRP1`).
+    #[must_use]
+    pub const fn ob2(self) -> u32 {
+        self.words[2]
+    }
+
+    /// Raw `OB3` word (`0x1FFF_F80C`: `WRP2` / `nWRP2` / `WRP3` / `nWRP3`).
+    #[must_use]
+    pub const fn ob3(self) -> u32 {
+        self.words[3]
+    }
+
+    /// Raw `OB4` word (`0x1FFF_F810`).
+    #[must_use]
+    pub const fn ob4(self) -> u32 {
+        self.words[4]
+    }
+
+    /// Raw `OB5` word (`0x1FFF_F814`).
+    #[must_use]
+    pub const fn ob5(self) -> u32 {
+        self.words[5]
+    }
+
     /// Whether `FLASH_OBR.OPTERR` is set.
+    #[must_use]
     pub const fn opterr(self) -> bool {
         (self.obr & OBR_OPTERR) != 0
     }
 
     /// Whether `FLASH_OBR.RDPRT1` is set.
+    #[must_use]
     pub const fn rdprt1(self) -> bool {
         (self.obr & OBR_RDPRT1) != 0
     }
 
     /// Whether `FLASH_OBR.RDPRT2` is set.
+    #[must_use]
     pub const fn rdprt2(self) -> bool {
         (self.obr & OBR_RDPRT2) != 0
     }
 
     /// Raw RDP halfword from `OB0` (`0x1FFF_F800`).
+    #[must_use]
     pub const fn rdp_halfword(self) -> u32 {
         self.words[0] & 0xffff
+    }
+
+    /// Decoded `RDP` byte from `OB0` bits `7:0`.
+    #[must_use]
+    pub const fn rdp_byte(self) -> u8 {
+        option_byte(self.words[0], 0)
+    }
+
+    /// Decoded `USER` option byte from `OB0` bits `23:16`.
+    #[must_use]
+    pub const fn user_byte(self) -> u8 {
+        option_byte(self.words[0], 16)
+    }
+
+    /// Whether `USER.IWDG_SW` (bit `1 << 0`) selects software watchdog mode (`true`)
+    /// rather than hardware watchdog mode (`false`).
+    #[must_use]
+    pub const fn iwdg_sw(self) -> bool {
+        (self.user_byte() & (1 << 0)) != 0
+    }
+
+    /// Decoded `[DATA0, DATA1]` bytes from `OB1` (`0x1FFF_F804`).
+    #[must_use]
+    pub const fn data_bytes(self) -> [u8; 2] {
+        [
+            option_byte(self.words[1], 0),
+            option_byte(self.words[1], 16),
+        ]
+    }
+
+    /// Decoded `[WRP0, WRP1, WRP2, WRP3]` bytes from `OB2` and `OB3`.
+    #[must_use]
+    pub const fn wrp_bytes(self) -> [u8; 4] {
+        [
+            option_byte(self.words[2], 0),
+            option_byte(self.words[2], 16),
+            option_byte(self.words[3], 0),
+            option_byte(self.words[3], 16),
+        ]
+    }
+
+    /// Format raw register hex and plain-English status for `FLASH_OBR` and `OB0..OB5`.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        use fmt::Write as _;
+
+        let obr_status = if self.opterr() {
+            "OPTERR load error"
+        } else if self.rdprt2() {
+            "permanent RDP2"
+        } else if self.rdprt1() {
+            "RDP1 read-protected"
+        } else {
+            "OK"
+        };
+        let rdp_status = if self.rdprt2() {
+            "permanent RDP2"
+        } else if self.rdprt1() {
+            "RDP1 read-protected"
+        } else if self.rdp_halfword() == RDP_UNLOCKED_HALFWORD {
+            "unlocked RDP0"
+        } else {
+            "non-canonical/locked RDP"
+        };
+        let iwdg_mode = if self.iwdg_sw() {
+            "software"
+        } else {
+            "hardware"
+        };
+        let [data0, data1] = self.data_bytes();
+        let [wrp0, wrp1, wrp2, wrp3] = self.wrp_bytes();
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "FLASH_OBR = {:#010x} (OPTERR={}, RDPRT1={}, RDPRT2={}; {obr_status})",
+            self.obr,
+            self.opterr(),
+            self.rdprt1(),
+            self.rdprt2(),
+        );
+        let _ = writeln!(
+            out,
+            "OB0 ({:#010x}) = {:#010x} (RDP={:#04x}, halfword={:#06x} {rdp_status}, USER={:#04x}, IWDG_SW={iwdg_mode})",
+            OPT_BYTES_BASE,
+            self.ob0(),
+            self.rdp_byte(),
+            self.rdp_halfword(),
+            self.user_byte(),
+        );
+        let _ = writeln!(
+            out,
+            "OB1 ({:#010x}) = {:#010x} (DATA0={data0:#04x}, DATA1={data1:#04x})",
+            OPT_BYTES_BASE + 0x04,
+            self.ob1(),
+        );
+        let _ = writeln!(
+            out,
+            "OB2 ({:#010x}) = {:#010x} (WRP0={wrp0:#04x} {}, WRP1={wrp1:#04x} {})",
+            OPT_BYTES_BASE + 0x08,
+            self.ob2(),
+            wrp_byte_status(wrp0),
+            wrp_byte_status(wrp1),
+        );
+        let _ = writeln!(
+            out,
+            "OB3 ({:#010x}) = {:#010x} (WRP2={wrp2:#04x} {}, WRP3={wrp3:#04x} {})",
+            OPT_BYTES_BASE + 0x0c,
+            self.ob3(),
+            wrp_byte_status(wrp2),
+            wrp_byte_status(wrp3),
+        );
+        let _ = writeln!(
+            out,
+            "OB4 ({:#010x}) = {:#010x} (reserved/vendor word)",
+            OPT_BYTES_BASE + 0x10,
+            self.ob4(),
+        );
+        let _ = write!(
+            out,
+            "OB5 ({:#010x}) = {:#010x} (reserved/vendor word)",
+            OPT_BYTES_BASE + 0x14,
+            self.ob5(),
+        );
+        out
     }
 
     /// Verify the chip is at unlocked RDP0 with no option-byte load errors.
@@ -124,7 +353,7 @@ pub fn replace(device: &mut impl Device, expected: &[u8], new: &[u8]) -> Result<
         .verify_unlocked()
         .context("refusing to flash with unsafe Option Bytes")?;
     ensure!(
-        device.protection()? == u32::MAX,
+        WriteProtection::from(device.protection()?).is_unprotected(),
         "main flash is write protected. No option bytes will be changed"
     );
     verify(device, expected).context("current backup must match before erase")?;
@@ -153,180 +382,4 @@ pub fn replace(device: &mut impl Device, expected: &[u8], new: &[u8]) -> Result<
     Ok(())
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Fake {
-        bytes: Vec<u8>,
-        protection: u32,
-        option_bytes: OptionBytes,
-        mutate_ob_on_program: Option<OptionBytes>,
-        halted: bool,
-        writes: usize,
-        resets: usize,
-        reads: usize,
-        corrupt_at: Option<usize>,
-    }
-    impl Default for Fake {
-        fn default() -> Self {
-            Self {
-                bytes: vec![0x45; SIZE],
-                protection: u32::MAX,
-                option_bytes: OptionBytes {
-                    obr: 0,
-                    words: [0x00ff_55aa, 0, 0, 0, 0, 0],
-                },
-                mutate_ob_on_program: None,
-                halted: false,
-                writes: 0,
-                resets: 0,
-                reads: 0,
-                corrupt_at: None,
-            }
-        }
-    }
-    impl Device for Fake {
-        fn read_flash(&mut self) -> Result<Vec<u8>> {
-            self.reads += 1;
-            if self.corrupt_at == Some(self.reads) {
-                self.bytes[SIZE - 1] ^= 1;
-            }
-            Ok(self.bytes.clone())
-        }
-        fn halt(&mut self) -> Result<()> {
-            self.halted = true;
-            Ok(())
-        }
-        fn protection(&mut self) -> Result<u32> {
-            assert!(self.halted, "halt before protection and backup checks");
-            Ok(self.protection)
-        }
-        fn option_bytes(&mut self) -> Result<OptionBytes> {
-            assert!(self.halted, "halt before Option Byte checks");
-            Ok(self.option_bytes)
-        }
-        fn reset_after_verify(&mut self) -> Result<()> {
-            self.resets += 1;
-            Ok(())
-        }
-        fn program(&mut self, image: &[u8]) -> Result<()> {
-            self.writes += 1;
-            self.bytes.copy_from_slice(image);
-            if let Some(next_ob) = self.mutate_ob_on_program {
-                self.option_bytes = next_ob;
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn backup_is_stable_private_and_never_clobbered() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("board.bin");
-        let mut device = Fake {
-            corrupt_at: Some(2),
-            ..Fake::default()
-        };
-        assert!(backup(&mut device, &path).is_err());
-        assert!(!path.exists());
-        backup(&mut device, &path)?;
-        assert_eq!(std::fs::read(&path)?, device.bytes);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
-        }
-        let old = device.bytes.clone();
-        device.bytes[10] ^= 1;
-        assert!(backup(&mut device, &path).is_err());
-        assert_eq!(std::fs::read(&path)?, old);
-        assert_eq!(device.writes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn refuses_changed_source_protection_and_short_inputs() {
-        let mut device = Fake::default();
-        let before = device.bytes.clone();
-        let after = vec![2; SIZE];
-        for wrp in [0, crate::hk32::LOADER_PROTECTED, 0xffff_fffe] {
-            device.protection = wrp;
-            assert!(replace(&mut device, &before, &after).is_err());
-        }
-        device.protection = u32::MAX;
-        assert!(replace(&mut device, &before, &after[..SIZE - 1]).is_err());
-        assert!(replace(&mut device, &before[..SIZE - 1], &after).is_err());
-        device.bytes[SIZE - 1] ^= 1;
-        assert!(replace(&mut device, &before, &after).is_err());
-        assert_eq!(device.writes, 0);
-    }
-
-    #[test]
-    fn reads_the_whole_chip_back_and_rejects_a_mismatch() -> Result<()> {
-        let mut device = Fake::default();
-        let before = device.bytes.clone();
-        let after = vec![2; SIZE];
-        replace(&mut device, &before, &after)?;
-        assert_eq!(device.writes, 1);
-        assert_eq!(device.resets, 1);
-        assert_eq!(device.bytes, after);
-        assert!(device.reads >= 2);
-        device.corrupt_at = Some(device.reads + 2);
-        assert!(replace(&mut device, &after, &before).is_err());
-        assert_eq!(device.writes, 2);
-        assert_eq!(device.resets, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn refuses_locked_or_corrupt_option_bytes_and_blocks_reset_on_mutation() {
-        let before = vec![0x45; SIZE];
-        let after = vec![2; SIZE];
-        let bad_cases = [
-            OptionBytes {
-                obr: OBR_RDPRT1,
-                words: [0x00ff_55aa, 0, 0, 0, 0, 0],
-            },
-            OptionBytes {
-                obr: OBR_RDPRT2,
-                words: [0x00ff_55aa, 0, 0, 0, 0, 0],
-            },
-            OptionBytes {
-                obr: OBR_OPTERR,
-                words: [0x00ff_55aa, 0, 0, 0, 0, 0],
-            },
-            OptionBytes {
-                obr: 0,
-                words: [0x0033_33cc, 0, 0, 0, 0, 0],
-            },
-            OptionBytes {
-                obr: 0,
-                words: [0xffff_ffff, 0, 0, 0, 0, 0],
-            },
-        ];
-        for bad in bad_cases {
-            let mut device = Fake {
-                option_bytes: bad,
-                ..Fake::default()
-            };
-            assert!(
-                replace(&mut device, &before, &after).is_err(),
-                "expected {bad:?} to be rejected before flashing"
-            );
-            assert_eq!(device.writes, 0);
-            assert_eq!(device.resets, 0);
-        }
-
-        // Post-flash Option Byte mutation must abort before reset_after_verify().
-        let mut device = Fake {
-            mutate_ob_on_program: Some(OptionBytes {
-                obr: 0,
-                words: [0x00ff_55aa, 0, 0, 0, 0, 1],
-            }),
-            ..Fake::default()
-        };
-        assert!(replace(&mut device, &before, &after).is_err());
-        assert_eq!(device.writes, 1);
-        assert_eq!(device.resets, 0);
-    }
-}
+mod tests;

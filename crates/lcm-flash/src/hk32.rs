@@ -1,7 +1,27 @@
 //! HK32F030MF4P6 memory map, option-byte, and peripheral register constants.
+//!
+//! ```text
+//! HK32F030MF4P6 (ARM Cortex-M0, TSSOP-20: PD5 = SWDIO, PB5 = SWCLK)
+//! +------------------------+---------------------------+--------------------+
+//! | 0x0800_0000..0x0800_2000 | Main Flash: Loader (8 KiB) | Key at +0x1FE0  |
+//! | 0x0800_2000..0x0800_3000 | Main Flash: Slot A (4 KiB) | App 0 + manifest|
+//! | 0x0800_3000..0x0800_4000 | Main Flash: Slot B (4 KiB) | App 1 + manifest|
+//! +------------------------+---------------------------+--------------------+
+//! | 0x0C00_0000..0x0C00_01C0 | EEPROM (448 B)             | Forbidden       |
+//! | 0x1FFF_E000..0x2000_0000 | System Memory (8 KiB)      | Bootloader ROM  |
+//! | 0x1FFF_F800..0x1FFF_F818 | Option Bytes (OB0..OB5)    | Forbidden write |
+//! +------------------------+---------------------------+--------------------+
+//! | 0x2000_0000..0x2000_0800 | SRAM (2 KiB)               | MSP = 0x20000800|
+//! +------------------------+---------------------------+--------------------+
+//! | 0x4002_2000..0x4002_2400 | Flash Ctrl (OPTKEYR/CR/OBR/WRPR)             |
+//! | 0x4800_0000..0x4800_0400 | GPIOA   | 0x4800_0400..0x4800_0800 | GPIOB   |
+//! | 0x4800_0800..0x4800_0C00 | GPIOC   | 0x4800_0C00..0x4800_1000 | GPIOD   |
+//! +------------------------+---------------------------+--------------------+
+//! ```
 
 #[cfg(test)]
 use lcm_protocol::recovery::{BASE as APP_FLASH_BASE, slot_base};
+use std::fmt;
 
 pub use lcm_protocol::recovery::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, LOADER_SIZE};
 
@@ -93,4 +113,63 @@ pub const fn overlaps_u32(a_start: u32, a_end: u32, b_start: u32, b_end: u32) ->
 #[inline]
 pub const fn overlaps_u64(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && a_end > b_start
+}
+
+/// Coarse region classification for `HK32F030MF4P6` address ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryArea {
+    /// Ordinary 16 KiB main flash (`0x0800_0000..0x0800_4000`).
+    MainFlash,
+    /// Option Bytes (`0x1FFF_F800..0x1FFF_F818`). Checked before `SystemMemory`.
+    OptionBytes,
+    /// Factory bootloader ROM (`0x1FFF_E000..0x2000_0000`, excluding Option Bytes).
+    SystemMemory,
+    /// On-chip EEPROM (`0x0C00_0000..0x0C00_01C0`).
+    Eeprom,
+    /// Memory-mapped peripheral register space (`>= 0x4000_0000`).
+    Peripherals,
+    /// Any other address range outside ordinary main flash (including SRAM).
+    OutsideFlash,
+}
+
+impl MemoryArea {
+    /// Plain-English description with address bounds for diagnostics.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::MainFlash => "HK32 main flash (0x08000000..0x08004000)",
+            Self::OptionBytes => "HK32 Option Bytes (0x1ffff800..0x1ffff818)",
+            Self::SystemMemory => "System Memory (0x1fffe000..0x20000000)",
+            Self::Eeprom => "EEPROM (0x0c000000..0x0c0001c0)",
+            Self::Peripherals => "peripheral space (>= 0x40000000)",
+            Self::OutsideFlash => "outside HK32 main flash (0x08000000..0x08004000)",
+        }
+    }
+}
+
+impl fmt::Display for MemoryArea {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.description())
+    }
+}
+
+/// Classify a half-open `start..end` address range against the `HK32F030MF4P6` memory map.
+#[must_use]
+pub const fn classify_range(start: u64, end: u64) -> MemoryArea {
+    if overlaps_u64(start, end, OPT_BYTES_BASE as u64, OPT_BYTES_WORD_END as u64) {
+        return MemoryArea::OptionBytes;
+    }
+    if overlaps_u64(start, end, SYSTEM_MEM_START as u64, SYSTEM_MEM_END as u64) {
+        return MemoryArea::SystemMemory;
+    }
+    if overlaps_u64(start, end, EEPROM_START as u64, EEPROM_END as u64) {
+        return MemoryArea::Eeprom;
+    }
+    if end > PERIPH_START as u64 {
+        return MemoryArea::Peripherals;
+    }
+    if start >= FLASH_BASE as u64 && end <= FLASH_END as u64 {
+        return MemoryArea::MainFlash;
+    }
+    MemoryArea::OutsideFlash
 }

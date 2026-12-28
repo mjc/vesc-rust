@@ -5,9 +5,7 @@
 //! EEPROM, and peripheral register space explicitly.
 
 use crate::hk32::{
-    EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_END, FLASH_SIZE, OPT_BYTES_BASE,
-    OPT_BYTES_WORD_END, PERIPH_START, SRAM_BASE, SRAM_END, SYSTEM_MEM_END, SYSTEM_MEM_START,
-    overlaps_u64,
+    FLASH_BASE, FLASH_END, FLASH_SIZE, MemoryArea, SRAM_BASE, SRAM_END, classify_range,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::Path};
@@ -173,41 +171,16 @@ pub fn parse_intel_hex(text: &str) -> Result<LoadedImage> {
 }
 
 fn check_flash_range(line_no: usize, start: u64, end: u64) -> Result<()> {
-    if overlaps_u64(
-        start,
-        end,
-        u64::from(OPT_BYTES_BASE),
-        u64::from(OPT_BYTES_WORD_END),
-    ) {
-        bail!(
-            "Intel HEX line {line_no}: address {start:#010x}..{end:#010x} targets HK32 Option Bytes ({OPT_BYTES_BASE:#010x}..{OPT_BYTES_WORD_END:#010x})"
-        );
+    match classify_range(start, end) {
+        MemoryArea::MainFlash => Ok(()),
+        MemoryArea::OutsideFlash => bail!(
+            "Intel HEX line {line_no}: address {start:#010x}..{end:#010x} is {}",
+            MemoryArea::OutsideFlash
+        ),
+        area => {
+            bail!("Intel HEX line {line_no}: address {start:#010x}..{end:#010x} targets {area}")
+        }
     }
-    if overlaps_u64(
-        start,
-        end,
-        u64::from(SYSTEM_MEM_START),
-        u64::from(SYSTEM_MEM_END),
-    ) {
-        bail!(
-            "Intel HEX line {line_no}: address {start:#010x}..{end:#010x} targets System Memory ({SYSTEM_MEM_START:#010x}..{SYSTEM_MEM_END:#010x})"
-        );
-    }
-    if overlaps_u64(start, end, u64::from(EEPROM_START), u64::from(EEPROM_END)) {
-        bail!(
-            "Intel HEX line {line_no}: address {start:#010x}..{end:#010x} targets EEPROM ({EEPROM_START:#010x}..{EEPROM_END:#010x})"
-        );
-    }
-    if end > u64::from(PERIPH_START) {
-        bail!(
-            "Intel HEX line {line_no}: address {start:#010x}..{end:#010x} targets peripheral register space (>= {PERIPH_START:#010x})"
-        );
-    }
-    ensure!(
-        start >= u64::from(FLASH_BASE) && end <= u64::from(FLASH_END),
-        "Intel HEX line {line_no}: address {start:#010x}..{end:#010x} is outside HK32 main flash ({FLASH_BASE:#010x}..{FLASH_END:#010x})"
-    );
-    Ok(())
 }
 
 /// Basic Cortex-M0 vector table check for any standalone HK32F030M firmware
@@ -232,64 +205,4 @@ pub fn validate_standalone_vectors(image: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn hex_record(addr: u16, rec_type: u8, data: &[u8]) -> String {
-        let mut bytes = vec![u8::try_from(data.len()).unwrap()];
-        bytes.extend_from_slice(&addr.to_be_bytes());
-        bytes.push(rec_type);
-        bytes.extend_from_slice(data);
-        let sum = bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-        bytes.push(sum.wrapping_neg());
-        let mut out = String::from(":");
-        for b in bytes {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02X}");
-        }
-        out
-    }
-
-    #[test]
-    fn parses_main_flash_intel_hex_and_pads_rest_with_ff() -> Result<()> {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&SRAM_END.to_le_bytes());
-        payload.extend_from_slice(&(FLASH_BASE + 9).to_le_bytes());
-        payload.extend_from_slice(&[0xfe, 0xe7]);
-        let doc = [
-            hex_record(0, 0x04, &0x0800u16.to_be_bytes()),
-            hex_record(0, 0x00, &payload),
-            hex_record(0, 0x01, &[]),
-        ]
-        .join("\n");
-        let loaded = parse_intel_hex(&doc)?;
-        assert_eq!(loaded.used_len, payload.len());
-        assert_eq!(&loaded.bytes[..payload.len()], payload.as_slice());
-        assert!(loaded.bytes[payload.len()..].iter().all(|&b| b == 0xff));
-        validate_standalone_vectors(&loaded.bytes)?;
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_option_bytes_system_memory_eeprom_and_peripherals_in_hex() {
-        for (upper, addr, expected) in [
-            (0x1fffu16, 0xf800u16, "Option Bytes"),
-            (0x1fffu16, 0xe000u16, "System Memory"),
-            (0x0c00u16, 0x0000u16, "EEPROM"),
-            (0x4002u16, 0x2008u16, "peripheral"),
-            (0x0800u16, 0x4000u16, "outside HK32 main flash"),
-        ] {
-            let doc = [
-                hex_record(0, 0x04, &upper.to_be_bytes()),
-                hex_record(addr, 0x00, &[0xaa, 0x55]),
-                hex_record(0, 0x01, &[]),
-            ]
-            .join("\n");
-            let err = parse_intel_hex(&doc).err().expect("must reject");
-            assert!(
-                err.to_string().contains(expected),
-                "expected {expected:?} in {err:#}"
-            );
-        }
-    }
-}
+mod tests;
