@@ -2,6 +2,7 @@
 //! `COMMAND_ALERTS_CONTROL = 36` in `lukash/refloat` `src/main.c`).
 
 use bitflags::bitflags;
+use vesc_protocol::buffer::flag_if;
 
 use crate::{Command, DecodeError, PACKAGE_ID};
 
@@ -33,14 +34,7 @@ impl LightsStatus {
     #[inline]
     #[must_use]
     pub const fn encode(self) -> u8 {
-        let mut raw = 0u8;
-        if self.enabled {
-            raw |= 1 << 0;
-        }
-        if self.headlights_enabled {
-            raw |= 1 << 1;
-        }
-        raw
+        flag_if(self.enabled, 1) | flag_if(self.headlights_enabled, 2)
     }
 
     /// Decode the 1-byte body following `[101, 20]` (`lights_control_response`).

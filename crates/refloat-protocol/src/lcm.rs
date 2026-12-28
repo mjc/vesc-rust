@@ -64,20 +64,13 @@ impl LcmFlags {
     ///
     /// Returns [`DecodeError::InvalidFlags`] if the reserved bit is set.
     #[inline]
-    pub const fn parse(raw: u8) -> Result<Self, DecodeError> {
+    pub fn parse(raw: u8) -> Result<Self, DecodeError> {
         if raw & Self::FLAG_RESERVED != 0 {
             return Err(DecodeError::InvalidFlags);
         }
-        let Some(state) = RefloatState::from_nibble(raw & Self::STATE_MASK) else {
-            return Err(DecodeError::InvalidFlags);
-        };
-        let Some(footpad) = FootpadState::from_wire_id((raw >> Self::PADS_SHIFT) & Self::PADS_MASK)
-        else {
-            return Err(DecodeError::InvalidFlags);
-        };
         Ok(Self {
-            state,
-            footpad,
+            state: RefloatState::try_from(raw & Self::STATE_MASK)?,
+            footpad: FootpadState::try_from((raw >> Self::PADS_SHIFT) & Self::PADS_MASK)?,
             handtest: raw & Self::FLAG_HANDTEST != 0,
         })
     }
@@ -86,11 +79,9 @@ impl LcmFlags {
     #[inline]
     #[must_use]
     pub const fn encode(self) -> u8 {
-        let mut raw = self.state.as_u8() | (self.footpad.id() << Self::PADS_SHIFT);
-        if self.handtest {
-            raw |= Self::FLAG_HANDTEST;
-        }
-        raw
+        self.state.id()
+            | (self.footpad.id() << Self::PADS_SHIFT)
+            | vesc_protocol::buffer::flag_if(self.handtest, Self::FLAG_HANDTEST)
     }
 
     /// Two-bit footpad contact mask (`0..=3`).

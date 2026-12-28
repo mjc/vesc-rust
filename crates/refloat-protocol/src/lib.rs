@@ -149,6 +149,12 @@ impl From<vesc_protocol::CursorError> for DecodeError {
     }
 }
 
+impl From<vesc_protocol::UnknownWireId> for DecodeError {
+    fn from(_: vesc_protocol::UnknownWireId) -> Self {
+        Self::InvalidFlags
+    }
+}
+
 fn trim_nul(bytes: &[u8]) -> &[u8] {
     bytes.split(|&byte| byte == 0).next().unwrap_or_default()
 }

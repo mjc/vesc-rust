@@ -90,24 +90,7 @@ impl RefloatState {
     #[inline]
     #[must_use]
     pub const fn is_darkride(self) -> bool {
-        match self {
-            Self::RunningUpsideDown => true,
-            Self::Startup
-            | Self::Running
-            | Self::RunningTiltback
-            | Self::RunningWheelslip
-            | Self::RunningFlywheel
-            | Self::FaultAnglePitch
-            | Self::FaultAngleRoll
-            | Self::FaultSwitchHalf
-            | Self::FaultSwitchFull
-            | Self::FaultDuty
-            | Self::FaultStartup
-            | Self::FaultReverse
-            | Self::FaultQuickstop
-            | Self::Charging
-            | Self::Disabled => false,
-        }
+        self.id() == Self::RunningUpsideDown.id()
     }
 
     /// Return `true` when this state is a safe parked/stopped state eligible
@@ -418,24 +401,18 @@ pub struct StateFlags {
     pub beep_reason: BeepReason,
 }
 
-const fn u8_to_u32(v: u8) -> u32 {
-    u32::from_le_bytes([v, 0, 0, 0])
-}
-
 impl StateFlags {
-    const RESERVED_BITS: u32 = (1 << 19) | (1 << 18);
-
     /// Encode into the big-endian 32-bit wire word produced by `encode_state_flags`.
     #[inline]
     #[must_use]
     pub const fn encode(self) -> u32 {
-        (u8_to_u32(self.mode.id()) << 28)
-            | (u8_to_u32(self.run_state.id()) << 24)
-            | (u8_to_u32(self.footpad.id()) << 22)
-            | self.status.bits()
-            | (u8_to_u32(self.sat.id()) << 12)
-            | (u8_to_u32(self.stop_condition.id()) << 8)
-            | u8_to_u32(self.beep_reason.id())
+        let fields = u32::from_be_bytes([
+            self.mode.id() << 4 | self.run_state.id(),
+            self.footpad.id() << 6,
+            self.sat.id() << 4 | self.stop_condition.id(),
+            self.beep_reason.id(),
+        ]);
+        fields | self.status.intersection(StateStatusBits::all()).bits()
     }
 
     /// Decode a packed 32-bit `encode_state_flags` word.
@@ -445,40 +422,19 @@ impl StateFlags {
     /// Returns [`DecodeError::InvalidFlags`] if any reserved bit is set or any
     /// enum subfield carries an unknown wire ID.
     #[inline]
-    pub const fn decode(raw: u32) -> Result<Self, DecodeError> {
-        if raw & Self::RESERVED_BITS != 0 {
-            return Err(DecodeError::InvalidFlags);
-        }
-        let Some(mode) = Mode::from_wire_id(((raw >> 28) & 0x0f).to_le_bytes()[0]) else {
-            return Err(DecodeError::InvalidFlags);
-        };
-        let Some(run_state) = RunState::from_wire_id(((raw >> 24) & 0x0f).to_le_bytes()[0]) else {
-            return Err(DecodeError::InvalidFlags);
-        };
-        let Some(footpad) = FootpadState::from_wire_id(((raw >> 22) & 0x03).to_le_bytes()[0])
-        else {
-            return Err(DecodeError::InvalidFlags);
-        };
-        let Some(sat) = SetpointAdjustmentType::from_wire_id(((raw >> 12) & 0x0f).to_le_bytes()[0])
-        else {
-            return Err(DecodeError::InvalidFlags);
-        };
-        let Some(stop_condition) =
-            StopCondition::from_wire_id(((raw >> 8) & 0x0f).to_le_bytes()[0])
-        else {
-            return Err(DecodeError::InvalidFlags);
-        };
-        let Some(beep_reason) = BeepReason::from_wire_id((raw & 0xff).to_le_bytes()[0]) else {
-            return Err(DecodeError::InvalidFlags);
-        };
+    pub fn decode(raw: u32) -> Result<Self, DecodeError> {
+        let [run, pads, adjustment, beep] = raw.to_be_bytes();
+        // Include both reserved bits so from_bits rejects them.
+        let status =
+            StateStatusBits::from_bits(raw & (0x3f << 16)).ok_or(DecodeError::InvalidFlags)?;
         Ok(Self {
-            mode,
-            run_state,
-            footpad,
-            status: StateStatusBits::from_bits_truncate(raw),
-            sat,
-            stop_condition,
-            beep_reason,
+            mode: Mode::try_from(run >> 4)?,
+            run_state: RunState::try_from(run & 0x0f)?,
+            footpad: FootpadState::try_from(pads >> 6)?,
+            status,
+            sat: SetpointAdjustmentType::try_from(adjustment >> 4)?,
+            stop_condition: StopCondition::try_from(adjustment & 0x0f)?,
+            beep_reason: BeepReason::try_from(beep)?,
         })
     }
 
@@ -592,6 +548,19 @@ mod tests {
             beep_reason: BeepReason::Duty,
         };
         let encoded = base.encode();
+        assert_eq!(encoded, 0x03c2_6006);
+        let untrusted = StateFlags {
+            status: StateStatusBits::from_bits_retain(0xffce_ffff),
+            ..base
+        };
+        assert_eq!(
+            untrusted.encode(),
+            encoded,
+            "status cannot overwrite adjacent fields"
+        );
+        for invalid in [0x3000_0000, 0x0400_0000, 0x3000, 0x0800, 20] {
+            assert_eq!(StateFlags::decode(invalid), Err(DecodeError::InvalidFlags));
+        }
         assert_eq!(StateFlags::decode(encoded), Ok(base));
         assert_eq!(base.to_compat_state(), RefloatState::RunningUpsideDown);
 

@@ -2,14 +2,16 @@
 
 use bitflags::bitflags;
 
-use crate::DecodeError;
+use vesc_protocol::BeReader;
+
+use crate::{DecodeError, trim_nul};
 
 /// Fixed string buffer length used in `COMMAND_INFO` v2 (`package_name` and `version_suffix`).
 pub const INFO_STRING_LEN: usize = 20;
 /// Exact byte length of a `COMMAND_INFO` v1 body after `[101, 0]`.
 pub const INFO_V1_BODY_LEN: usize = 3;
 /// Exact byte length of a `COMMAND_INFO` v2 body after `[101, 0]` (`2 + 20 + 3 + 20 + 4 + 4 + 4 + 1`).
-pub const INFO_V2_BODY_LEN: usize = 58;
+pub const INFO_V2_BODY_LEN: usize = 2 + INFO_STRING_LEN + 3 + INFO_STRING_LEN + 3 * 4 + 1;
 
 bitflags! {
     /// Refloat package capability bitmap carried in `COMMAND_INFO` v2.
@@ -58,10 +60,8 @@ pub struct InfoV2<'a> {
     pub git_hash: u32,
     /// Control loop / system tick rate in Hz.
     pub system_tick_rate_hz: u32,
-    /// Advertised package capabilities (unknown bits truncated via [`Capabilities::from_bits_truncate`]).
+    /// Advertised capabilities, including unknown bits accessible via `bits()`.
     pub capabilities: Capabilities,
-    /// Raw capability word preserving any future capability bits.
-    pub raw_capabilities: u32,
     /// Trailing extra flags byte.
     pub extra_flags: u8,
 }
@@ -89,11 +89,6 @@ pub enum InfoReply<'a> {
     V2(InfoV2<'a>),
 }
 
-fn trim_nul(bytes: &[u8]) -> &[u8] {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    bytes.get(..end).unwrap_or(&[])
-}
-
 /// Decode a `COMMAND_INFO` response body immediately following `[101, 0]`.
 ///
 /// # Errors
@@ -101,40 +96,32 @@ fn trim_nul(bytes: &[u8]) -> &[u8] {
 /// Returns [`DecodeError::Length`] if truncated or [`DecodeError::UnsupportedVersion`]
 /// if a multi-byte response does not match v1 (`3 B`) or v2 (`version == 2`, `>= 58 B`).
 pub fn decode_info_body(after_cmd: &[u8]) -> Result<InfoReply<'_>, DecodeError> {
-    if after_cmd.len() == INFO_V1_BODY_LEN {
-        let Some([ver, build, led_type]) = after_cmd.first_chunk::<3>() else {
-            return Err(DecodeError::Length);
-        };
+    if let [version, build, led_type] = *after_cmd {
         return Ok(InfoReply::V1(InfoV1 {
-            major: ver / 10,
-            minor: ver % 10,
-            build: *build,
-            led_type: *led_type,
+            major: version / 10,
+            minor: version % 10,
+            build,
+            led_type,
         }));
     }
-    let Some((raw, _)) = after_cmd.split_first_chunk::<INFO_V2_BODY_LEN>() else {
-        return Err(DecodeError::Length);
-    };
-    if raw[0] != 2 {
+    let body = after_cmd
+        .first_chunk::<INFO_V2_BODY_LEN>()
+        .ok_or(DecodeError::Length)?;
+    let mut input = BeReader::new(body);
+    if input.read_u8()? != 2 {
         return Err(DecodeError::UnsupportedVersion);
     }
-    let package_name = trim_nul(raw.get(2..22).ok_or(DecodeError::Length)?);
-    let version_suffix = trim_nul(raw.get(25..45).ok_or(DecodeError::Length)?);
-    let git_hash = u32::from_be_bytes([raw[45], raw[46], raw[47], raw[48]]);
-    let system_tick_rate_hz = u32::from_be_bytes([raw[49], raw[50], raw[51], raw[52]]);
-    let raw_capabilities = u32::from_be_bytes([raw[53], raw[54], raw[55], raw[56]]);
     Ok(InfoReply::V2(InfoV2 {
-        flags: raw[1],
-        package_name,
-        major: raw[22],
-        minor: raw[23],
-        patch: raw[24],
-        version_suffix,
-        git_hash,
-        system_tick_rate_hz,
-        capabilities: Capabilities::from_bits_truncate(raw_capabilities),
-        raw_capabilities,
-        extra_flags: raw[57],
+        flags: input.read_u8()?,
+        package_name: trim_nul(input.read_slice(INFO_STRING_LEN)?),
+        major: input.read_u8()?,
+        minor: input.read_u8()?,
+        patch: input.read_u8()?,
+        version_suffix: trim_nul(input.read_slice(INFO_STRING_LEN)?),
+        git_hash: input.read_u32()?,
+        system_tick_rate_hz: input.read_u32()?,
+        capabilities: Capabilities::from_bits_retain(input.read_u32()?),
+        extra_flags: input.read_u8()?,
     }))
 }
 
@@ -165,8 +152,9 @@ mod tests {
         v2[25..29].copy_from_slice(b"beta");
         v2[45..49].copy_from_slice(&0x4d80_0386u32.to_be_bytes());
         v2[49..53].copy_from_slice(&10_000u32.to_be_bytes());
-        let caps =
-            (Capabilities::LEDS | Capabilities::EXTERNAL_LEDS | Capabilities::DATA_RECORDER).bits();
+        let caps = (Capabilities::LEDS | Capabilities::EXTERNAL_LEDS | Capabilities::DATA_RECORDER)
+            .bits()
+            | 0x100;
         v2[53..57].copy_from_slice(&caps.to_be_bytes());
         v2[57] = 0;
 
@@ -176,6 +164,7 @@ mod tests {
         assert_eq!(info.package_name_str(), Some("Refloat"));
         assert_eq!((info.major, info.minor, info.patch), (1, 3, 2));
         assert_eq!(info.version_suffix_str(), Some("beta"));
+        assert_eq!(info.capabilities.bits(), 0x8000_0103);
         assert_eq!(info.git_hash, 0x4d80_0386);
         assert_eq!(info.system_tick_rate_hz, 10_000);
         assert!(info.capabilities.contains(Capabilities::EXTERNAL_LEDS));

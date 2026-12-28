@@ -2,6 +2,7 @@
 //! `lukash/refloat` `src/main.c`).
 
 use bitflags::bitflags;
+use vesc_protocol::BeReader;
 
 use crate::state::StateFlags;
 use crate::{Command, DecodeError, PACKAGE_ID};
@@ -164,9 +165,9 @@ impl RealtimeRequest {
 pub struct RealtimeHeader<'a> {
     /// Echoed control flags.
     pub control_flags: RtControlFlags,
-    /// Echoed primary field mask (known bits).
+    /// Echoed primary field mask, retaining unknown bits.
     pub mask1: RtMask1,
-    /// Echoed secondary field mask (known bits).
+    /// Echoed secondary field mask, retaining unknown bits.
     pub mask2: RtMask2,
     /// Monotonic Refloat timestamp (`d->time.now`).
     pub timestamp: u32,
@@ -174,7 +175,7 @@ pub struct RealtimeHeader<'a> {
     pub extra_flags: Option<RtExtraFlags>,
     /// Optional decoded 32-bit state flags when `RtMask1::STATE_FLAGS` is set.
     pub state_flags: Option<StateFlags>,
-    /// Remaining encoded telemetry fields starting at `RtMask1::SPEED`.
+    /// Remaining encoded fields. Check for unknown mask bits before interpreting them.
     pub fields: &'a [u8],
 }
 
@@ -185,32 +186,18 @@ pub struct RealtimeHeader<'a> {
 /// Returns [`DecodeError::Length`] when truncated or [`DecodeError::InvalidFlags`]
 /// if `STATE_FLAGS` contains invalid/reserved bits.
 pub fn decode_realtime_header(after_cmd: &[u8]) -> Result<RealtimeHeader<'_>, DecodeError> {
-    let Some((head, mut rest)) = after_cmd.split_first_chunk::<13>() else {
-        return Err(DecodeError::Length);
-    };
-    let control_flags = RtControlFlags::from_bits_truncate(head[0]);
-    let raw_mask1 = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
-    let raw_mask2 = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
-    let timestamp = u32::from_be_bytes([head[9], head[10], head[11], head[12]]);
-    let mask1 = RtMask1::from_bits_truncate(raw_mask1);
-    let mask2 = RtMask2::from_bits_truncate(raw_mask2);
-
+    let mut input = BeReader::new(after_cmd);
+    let control_flags = RtControlFlags::from_bits_retain(input.read_u8()?);
+    let mask1 = RtMask1::from_bits_retain(input.read_u32()?);
+    let mask2 = RtMask2::from_bits_retain(input.read_u32()?);
+    let timestamp = input.read_u32()?;
     let extra_flags = if mask1.contains(RtMask1::EXTRA_FLAGS) {
-        let Some((&byte, tail)) = rest.split_first() else {
-            return Err(DecodeError::Length);
-        };
-        rest = tail;
-        Some(RtExtraFlags::from_bits_truncate(byte))
+        Some(RtExtraFlags::from_bits_retain(input.read_u8()?))
     } else {
         None
     };
-
     let state_flags = if mask1.contains(RtMask1::STATE_FLAGS) {
-        let Some((word, tail)) = rest.split_first_chunk::<4>() else {
-            return Err(DecodeError::Length);
-        };
-        rest = tail;
-        Some(StateFlags::decode(u32::from_be_bytes(*word))?)
+        Some(StateFlags::decode(input.read_u32()?)?)
     } else {
         None
     };
@@ -222,7 +209,7 @@ pub fn decode_realtime_header(after_cmd: &[u8]) -> Result<RealtimeHeader<'_>, De
         timestamp,
         extra_flags,
         state_flags,
-        fields: rest,
+        fields: input.rest(),
     })
 }
 
@@ -243,9 +230,7 @@ mod tests {
             mask2: RtMask2::ODOMETER,
         };
         let encoded = req.encode_app_data();
-        assert_eq!(encoded[0], 101);
-        assert_eq!(encoded[1], 33);
-        assert_eq!(encoded[2], 1);
+        assert_eq!(encoded, [101, 33, 1, 0, 0, 0, 0x43, 0, 0, 0, 1]);
 
         let flags = StateFlags {
             mode: Mode::Normal,
@@ -270,6 +255,33 @@ mod tests {
         assert_eq!(parsed.extra_flags, Some(RtExtraFlags::RECORDING));
         assert_eq!(parsed.state_flags, Some(flags));
         assert_eq!(parsed.fields, &[0xde, 0xad]);
+    }
+
+    #[test]
+    fn preserves_unknown_selections_and_borrows_the_remaining_fields() {
+        let body = [0x81, 0x80, 0, 0, 1, 0x80, 0, 0, 0, 0, 0, 0, 7, 0x81, 42];
+        let header = decode_realtime_header(&body).unwrap();
+        assert_eq!(header.control_flags.bits(), 0x81);
+        assert_eq!(header.mask1.bits(), 0x8000_0001);
+        assert_eq!(header.mask2.bits(), 0x8000_0000);
+        assert_eq!(header.extra_flags.unwrap().bits(), 0x81);
+        assert_eq!(header.fields, &[42]);
+    }
+
+    #[test]
+    fn optional_fields_must_be_complete_in_wire_order() {
+        for (mask, required) in [(0, 13), (1, 14), (2, 17), (3, 18)] {
+            let mut body = [0; 18];
+            body[4] = mask;
+            for len in 0..required {
+                assert_eq!(
+                    decode_realtime_header(&body[..len]),
+                    Err(DecodeError::Length)
+                );
+            }
+            let header = decode_realtime_header(&body).unwrap();
+            assert_eq!(header.fields.len(), 18 - required);
+        }
     }
 
     proptest! {
