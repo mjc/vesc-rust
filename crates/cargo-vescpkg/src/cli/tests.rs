@@ -173,7 +173,7 @@ fn parse_args_supports_new_and_init_package_commands() {
         "--template",
         "worker",
         "--sdk-path",
-        "../vesc-rust-poc",
+        "../vesc-rust",
     ])
     .expect("parse new command") else {
         panic!("expected new command");
@@ -184,7 +184,7 @@ fn parse_args_supports_new_and_init_package_commands() {
         sdk,
         SdkSourceArgs {
             template: PackageTemplate::Worker,
-            sdk_path: Some(PathBuf::from("../vesc-rust-poc")),
+            sdk_path: Some(PathBuf::from("../vesc-rust")),
             sdk_git: None,
             sdk_rev: None,
             sdk_branch: None,
@@ -201,7 +201,7 @@ fn parse_args_supports_new_and_init_package_commands() {
         "--template",
         "monitor",
         "--sdk-git",
-        "https://example.invalid/vesc-rust-poc.git",
+        "https://example.invalid/vesc-rust.git",
         "--sdk-rev",
         "abc1234",
     ])
@@ -215,7 +215,7 @@ fn parse_args_supports_new_and_init_package_commands() {
         SdkSourceArgs {
             template: PackageTemplate::Monitor,
             sdk_path: None,
-            sdk_git: Some("https://example.invalid/vesc-rust-poc.git".to_owned()),
+            sdk_git: Some("https://example.invalid/vesc-rust.git".to_owned()),
             sdk_rev: Some("abc1234".to_owned()),
             sdk_branch: None,
             sdk_tag: None,

@@ -755,7 +755,7 @@ mod tests {
             &SdkSourceArgs {
                 template: PackageTemplate::Monitor,
                 sdk_path: None,
-                sdk_git: Some("https://example.invalid/vesc-rust-poc.git".to_owned()),
+                sdk_git: Some("https://example.invalid/vesc-rust.git".to_owned()),
                 sdk_rev: Some("0123456789abcdef".to_owned()),
                 sdk_branch: None,
                 sdk_tag: None,
@@ -765,7 +765,7 @@ mod tests {
         .expect("initialize git monitor");
         let manifest = std::fs::read_to_string(monitor_dir.join("Cargo.toml")).expect("manifest");
         assert!(manifest.contains(
-            "git = \"https://example.invalid/vesc-rust-poc.git\", rev = \"0123456789abcdef\""
+            "git = \"https://example.invalid/vesc-rust.git\", rev = \"0123456789abcdef\""
         ));
         let monitor_main =
             std::fs::read_to_string(monitor_dir.join("src/main.rs")).expect("monitor main");
