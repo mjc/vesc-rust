@@ -3,7 +3,7 @@ use lcm_core::{Motion, RefloatState, Source};
 const IDLE: Telemetry = Telemetry {
     source: Source::Refloat,
     motion: Motion::Parked { pitch: 0 },
-    state: Some(RefloatState::Parked11),
+    state: Some(RefloatState::FaultStartup),
     pads: 0,
     handtest: false,
     fault: 0,
@@ -35,7 +35,7 @@ fn unsafe_or_missing_sample_cancels_until_released() {
             ..IDLE
         }),
         Some(Telemetry {
-            state: Some(RefloatState::ShutdownExcluded),
+            state: Some(RefloatState::Charging),
             ..IDLE
         }),
         Some(Telemetry {

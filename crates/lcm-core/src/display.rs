@@ -275,7 +275,7 @@ mod tests {
         Telemetry {
             source: Source::Refloat,
             motion,
-            state: Some(RefloatState::Parked11),
+            state: Some(RefloatState::FaultStartup),
             pads: 0,
             handtest: false,
             fault: 0,

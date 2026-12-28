@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 /// Maximum Refloat poll response with all 64 optional bytes.
-pub const MAX_FRAME: usize = 84;
+pub const MAX_FRAME: usize = refloat_protocol::MAX_LCM_POLL_FRAME;
 
 /// A board and battery combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

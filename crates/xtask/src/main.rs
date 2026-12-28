@@ -34,7 +34,13 @@ const PEDANTIC_PACKAGES: &[&str] = &[
     "vesc-example-float-out-boy",
 ];
 const NO_DEPS_PEDANTIC_PACKAGES: &[&str] = &["keel", "vescpkg-keel", "vesc-ui-codegen"];
-const LCM_FW_STACK_PACKAGES: &[&str] = &["hk32f030m", "lcm-protocol", "lcm-core", "lcm-fw"];
+const LCM_FW_STACK_PACKAGES: &[&str] = &[
+    "hk32f030m",
+    "refloat-protocol",
+    "lcm-protocol",
+    "lcm-core",
+    "lcm-fw",
+];
 const ARM_CLIPPY_PACKAGES: &[&str] = &[
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
