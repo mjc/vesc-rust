@@ -49,6 +49,7 @@ fn parse_pkg_args(args: &[String]) -> Result<(Vec<String>, Vec<String>, bool), S
         match s {
             "-p" | "--package" => pkgs.push(next_deploy_value(&mut it, s)?),
             _ if s.starts_with("--package=") => pkgs.push(value_after_equals(s, "--package")?),
+            _ if s.starts_with("-p=") => pkgs.push(value_after_equals(s, "-p")?),
             _ if s.starts_with("-p") && s.len() > 2 => pkgs.push(s[2..].to_owned()),
             "--manifest-path" | "--elf" | "--vescpkg" => {
                 path_override = true;
@@ -241,6 +242,22 @@ mod tests {
         ] {
             assert!(r(&bad, None).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn short_package_flag_accepts_cargo_spellings() {
+        for args in [
+            &["test", "-p", "lcm-core"][..],
+            &["test", "-plcm-core"],
+            &["test", "-p=lcm-core"],
+        ] {
+            assert_eq!(r(args, None), Ok(Action::Test("lcm-core".into(), vec![])));
+        }
+        assert_eq!(
+            r(&["build", "-p=lcm-fw"], None),
+            r(&["build", "-p", "lcm-fw"], None)
+        );
+        assert!(r(&["test", "-p="], None).is_err());
     }
 
     #[test]

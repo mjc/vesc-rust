@@ -123,3 +123,23 @@ fn virtual_root_infers_sole_vescpkg_package_and_ignores_unrelated_package() {
 
     assert_missing_elf(&output_at(&["elf-audit"], dir.path()), "vesc_app");
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_manifest_selects_the_named_member_without_falling_back() {
+    let workspace = workspace();
+    let root = workspace.path();
+    fs::rename(root.join("alpha"), root.join("real-alpha")).unwrap();
+    std::os::unix::fs::symlink("real-alpha", root.join("alpha")).unwrap();
+    let args = ["elf-audit", "--manifest-path", "alpha/Cargo.toml"];
+    assert_missing_elf(&output_at(&args, root), "alpha");
+
+    write_package(root, "alpha", false);
+    let output = output_at(&args, root);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("package `alpha` has no [package.metadata.vescpkg]"),
+        "{stderr}"
+    );
+}

@@ -641,19 +641,24 @@ fn resolve_selection(
 
     // Cargo metadata lists the whole workspace even when invoked from a member.
     let manifest = match &options.manifest_path {
-        Some(path) => root.join(path).canonicalize()?,
+        Some(path) => root.join(path),
         None => root
             .ancestors()
             .map(|dir| dir.join("Cargo.toml"))
             .find(|path| path.is_file())
             .ok_or_else(|| BuildError("no Cargo.toml found".to_owned()))?,
-    };
+    }
+    .canonicalize()?;
     let mut candidates = Vec::new();
     for package in metadata["packages"].as_array().into_iter().flatten() {
         let Some(name) = package["name"].as_str() else {
             continue;
         };
-        let current = package["manifest_path"].as_str().map(Path::new) == Some(&manifest);
+        // Cargo can retain the symlink spelling of a workspace member.
+        let path = package["manifest_path"].as_str().ok_or_else(|| {
+            BuildError(format!("missing manifest path for Cargo package `{name}`"))
+        })?;
+        let current = fs::canonicalize(path)? == manifest;
         if package["metadata"]["vescpkg"].is_null() {
             if current {
                 return Err(BuildError(format!(
