@@ -38,26 +38,28 @@ fn fractional_tenth(intensity: u8, rem: u8) -> u8 {
     if intensity == 0 || rem == 0 {
         return 0;
     }
-    (((intensity as u32 * rem as u32 * 6_554) >> 16) as u8).max(1)
+    u8::try_from((u32::from(intensity) * u32::from(rem) * 6_554) >> 16)
+        .unwrap_or(u8::MAX)
+        .max(1)
 }
 
 /// Scale an 8-bit color channel by `scale` with exact endpoints (`scale_channel(x, 255) == x`).
 #[inline(always)]
-const fn scale_channel(value: u8, scale: u8) -> u8 {
-    let factor = scale as u16 + (scale >> 7) as u16;
-    ((value as u16 * factor) >> 8) as u8
+fn scale_channel(value: u8, scale: u8) -> u8 {
+    let factor = u16::from(scale) + u16::from(scale >> 7);
+    u8::try_from((u16::from(value) * factor) >> 8).unwrap_or(u8::MAX)
 }
 
 /// Exact `value / 10` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
 #[inline(always)]
-const fn div_by_10(value: u8) -> u8 {
-    ((value as u32 * 205) >> 11) as u8
+fn div_by_10(value: u8) -> u8 {
+    u8::try_from((u32::from(value) * 205) >> 11).unwrap_or(u8::MAX)
 }
 
 /// Exact `value / 3` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
 #[inline(always)]
-const fn div_by_3(value: u8) -> u8 {
-    ((value as u32 * 171) >> 9) as u8
+fn div_by_3(value: u8) -> u8 {
+    u8::try_from((u32::from(value) * 171) >> 9).unwrap_or(u8::MAX)
 }
 
 /// Validated brightness levels derived from one telemetry frame.
@@ -76,7 +78,7 @@ impl Brightness {
             ride: ride.min(100),
             idle: idle.min(100),
             // Exact `bar.min(100) * 255 / 100` without `__aeabi_uidiv` on Cortex-M0.
-            bar_intensity: ((u32::from(bar.min(100)) * 5_223) >> 11) as u8,
+            bar_intensity: u8::try_from((u32::from(bar.min(100)) * 5_223) >> 11).unwrap_or(u8::MAX),
         }
     }
 }
@@ -94,7 +96,7 @@ enum BarColor {
 
 impl BarColor {
     #[inline(always)]
-    const fn to_rgb(self, intensity: u8) -> [u8; 3] {
+    fn to_rgb(self, intensity: u8) -> [u8; 3] {
         match self {
             Self::Red => [intensity, 0, 0],
             Self::Green => [0, intensity, 0],
@@ -172,7 +174,7 @@ impl BarPattern {
 
 #[inline(always)]
 const fn signed_headlight(magnitude: u8, reverse: bool) -> i8 {
-    let level = magnitude as i8;
+    let level = magnitude.cast_signed();
     if reverse { -level } else { level }
 }
 
@@ -191,7 +193,8 @@ fn footpad_fade_scale(motion: Motion, erpm: i32) -> Option<u8> {
     }
     // Exact `(abs_erpm - 250) / 25` without `__aeabi_uidiv` on Cortex-M0.
     (abs_erpm < FOOTPAD_FADE_END_ERPM)
-        .then(|| (((abs_erpm - FOOTPAD_FADE_START_ERPM) * 5_243) >> 17) as usize)
+        .then(|| usize::try_from(((abs_erpm - FOOTPAD_FADE_START_ERPM) * 5_243) >> 17).ok())
+        .flatten()
         .and_then(|step| FOOTPAD_FADE_RECIP.get(step).copied())
 }
 

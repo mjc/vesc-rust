@@ -1,6 +1,16 @@
 //! Allocation-free community light module protocol and display policy.
 #![no_std]
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss
+    )
+)]
 
 /// Maximum Refloat poll response with all 64 optional bytes.
 pub const MAX_FRAME: usize = refloat_protocol::MAX_LCM_POLL_FRAME;
@@ -16,8 +26,14 @@ const DG40_CURVE: [u16; 10] = [3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4
 const S50S_CURVE: [u16; 10] = [3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200];
 
 #[inline(always)]
+const fn widen_u16(value: u16) -> u32 {
+    let [lo, hi] = value.to_le_bytes();
+    u32::from_le_bytes([lo, hi, 0, 0])
+}
+
+#[inline(always)]
 const fn cell_mv_for_series(series: u8, decivolts: u16) -> u32 {
-    let dv = decivolts as u32;
+    let dv = widen_u16(decivolts);
     match series {
         15 => (dv * 6_827) >> 10,
         18 => (dv * 5_689) >> 10,
@@ -34,7 +50,7 @@ const fn percent_from_curve(series: u8, upper_mv: &[u16; 10], decivolts: u16) ->
     let mut pct = 0u8;
     let mut i = 0usize;
     while i < upper_mv.len() {
-        let high = upper_mv[i] as u32;
+        let high = widen_u16(upper_mv[i]);
         if mv < high {
             // Quotient is strictly in 0..=9; repeated subtraction avoids
             // linking 32-bit division while staying bit-exact.
@@ -70,12 +86,7 @@ impl BatteryCurve {
     #[inline]
     #[must_use]
     pub const fn cell_mv(self, decivolts: u16) -> u32 {
-        let dv = decivolts as u32;
-        match self.series {
-            15 => (dv * 6_827) >> 10,
-            18 => (dv * 5_689) >> 10,
-            _ => dv * 5,
-        }
+        cell_mv_for_series(self.series, decivolts)
     }
 
     /// Estimate exact display-only battery percentage (`0..=100`).
