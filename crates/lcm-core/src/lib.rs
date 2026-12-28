@@ -15,6 +15,44 @@ const P42A_CURVE: [u16; 10] = [3342, 3460, 3543, 3618, 3695, 3776, 3854, 3938, 4
 const DG40_CURVE: [u16; 10] = [3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4047, 4200];
 const S50S_CURVE: [u16; 10] = [3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200];
 
+#[inline(always)]
+const fn cell_mv_for_series(series: u8, decivolts: u16) -> u32 {
+    let dv = decivolts as u32;
+    match series {
+        15 => (dv * 6_827) >> 10,
+        18 => (dv * 5_689) >> 10,
+        _ => dv * 5,
+    }
+}
+
+/// Compute exact display-only battery percentage directly from a static curve
+/// reference so Cortex-M0 firmware never copies the 20-byte table to the stack.
+#[inline(always)]
+const fn percent_from_curve(series: u8, upper_mv: &[u16; 10], decivolts: u16) -> u8 {
+    let mv = cell_mv_for_series(series, decivolts);
+    let mut low = 3000u32;
+    let mut pct = 0u8;
+    let mut i = 0usize;
+    while i < upper_mv.len() {
+        let high = upper_mv[i] as u32;
+        if mv < high {
+            // Quotient is strictly in 0..=9; repeated subtraction avoids
+            // linking 32-bit division while staying bit-exact.
+            let mut num = mv.saturating_sub(low) * 10;
+            let span = high - low;
+            while num >= span {
+                num -= span;
+                pct += 1;
+            }
+            return pct;
+        }
+        low = high;
+        pct += 10;
+        i += 1;
+    }
+    100
+}
+
 /// Pack chemistry curve shared by exact percentage estimation and compile-time
 /// display gauge thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,28 +81,7 @@ impl BatteryCurve {
     /// Estimate exact display-only battery percentage (`0..=100`).
     #[must_use]
     pub const fn percent(self, decivolts: u16) -> u8 {
-        let mv = self.cell_mv(decivolts);
-        let mut low = 3000u32;
-        let mut pct = 0u8;
-        let mut i = 0usize;
-        while i < self.upper_mv.len() {
-            let high = self.upper_mv[i] as u32;
-            if mv < high {
-                // Quotient is strictly in 0..=9; repeated subtraction avoids
-                // linking 32-bit division while staying bit-exact.
-                let mut num = mv.saturating_sub(low) * 10;
-                let span = high - low;
-                while num >= span {
-                    num -= span;
-                    pct += 1;
-                }
-                return pct;
-            }
-            low = high;
-            pct += 10;
-            i += 1;
-        }
-        100
+        percent_from_curve(self.series, &self.upper_mv, decivolts)
     }
 
     /// Derive compile-time minimum pack voltages (dV) for each status-bar
@@ -281,7 +298,14 @@ impl Board {
     /// Display-only pack estimate from tenths of a volt. Never a charge cutoff.
     #[must_use]
     pub fn battery(self, decivolts: u16) -> u8 {
-        self.battery_curve().percent(decivolts)
+        let (series, curve) = match self {
+            Self::PintV | Self::Xrv => (15, &VTC6_CURVE),
+            Self::Gtv => (18, &P42A_CURVE),
+            Self::AdvP42a => (20, &P42A_CURVE),
+            Self::AdvDg40 => (20, &DG40_CURVE),
+            Self::Adv2 => (20, &S50S_CURVE),
+        };
+        percent_from_curve(series, curve, decivolts)
     }
 }
 

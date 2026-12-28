@@ -250,7 +250,7 @@ fn idle_lift_and_contacts_and_fault() {
         };
         let lights = display.render(Board::PintV, &t);
         assert_eq!(lights.headlight, headlight);
-        assert_eq!(lights.pixels[..5], [[0, 0, 127]; 5]);
+        assert_eq!(lights.pixels[..5], [[0, 127, 127]; 5]);
         assert_eq!(lights.pixels[5..], [[0; 3]; 5]);
     }
     body[4] = 1;
@@ -427,7 +427,7 @@ fn render_into_erases_old_pixels_and_clears_alarm_and_direction_on_park() {
     assert_eq!(lights.headlight, 15);
     assert!(!lights.alarm);
     assert_eq!(lights.pixels[..5], [[0; 3]; 5]);
-    assert_eq!(lights.pixels[5..], [[0, 0, 127]; 5]);
+    assert_eq!(lights.pixels[5..], [[0, 127, 127]; 5]);
 
     sample.motion = Motion::Riding {
         duty: 69,
@@ -437,5 +437,7 @@ fn render_into_erases_old_pixels_and_clears_alarm_and_direction_on_park() {
     display.render_into(Board::PintV, &sample, &mut lights);
     assert_eq!(lights.headlight, 90);
     assert!(!lights.alarm);
-    assert_eq!(lights.pixels, [[0; 3]; 10]);
+    // At |erpm| = 100 (inside the 250 ERPM footpad hold), right pad stays teal while direction holds.
+    assert_eq!(lights.pixels[..5], [[0; 3]; 5]);
+    assert_eq!(lights.pixels[5..], [[0, 127, 127]; 5]);
 }
