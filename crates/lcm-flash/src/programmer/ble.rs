@@ -1,7 +1,7 @@
 //! BLE OTA updater via the `lcm-bridge` VESC package running on the ESC.
 
 use anyhow::{Context, Result, bail, ensure};
-use lcm_protocol::recovery::{BENCH_REBOOT_FRAME, PAGE_SIZE, Slots};
+use lcm_protocol::recovery::{BENCH_REBOOT_FRAME, ImageVersion, PAGE_SIZE, SlotId, Slots};
 use std::{
     thread,
     time::{Duration, Instant},
@@ -32,8 +32,8 @@ fn exchange(session: &mut VescSession, payload: &[u8]) -> Result<Vec<u8>> {
 ///
 /// # Errors
 ///
-/// Returns an error if `slot` or `version` is invalid, connecting fails, the
-/// bridge rejects a command or reports an error, or confirmation times out.
+/// Returns an error if connecting fails, the bridge rejects a command or
+/// reports an error, or confirmation times out.
 ///
 /// # Panics
 ///
@@ -41,14 +41,12 @@ fn exchange(session: &mut VescSession, payload: &[u8]) -> Result<Vec<u8>> {
 /// checked before conversion.
 pub fn update(
     target: &DeviceTarget,
-    slot: u8,
-    version: u32,
+    slot: SlotId,
+    version: ImageVersion,
     images: &Slots,
     trigger_reboot: bool,
 ) -> Result<()> {
-    ensure!(slot <= 1, "slot must be 0 or 1");
-    ensure!(version != 0, "version must be non-zero");
-    let slot_bytes = &images[usize::from(slot)];
+    let slot_bytes = &images[slot.index()];
     eprintln!("Connecting to VESC device {target:?}...");
     let mut session = open_vesc_session(target)
         .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
@@ -56,7 +54,7 @@ pub fn update(
     // 1. Begin OTA session on VESC bridge
     let mut begin = [0u8; 6];
     begin[0] = CMD_OTA_BEGIN;
-    begin[1] = slot;
+    begin[1] = slot.as_u8();
     begin[2..6].copy_from_slice(&version.to_le_bytes());
     let ack = exchange(&mut session, &begin).context("CMD_OTA_BEGIN")?;
     ensure!(
@@ -94,7 +92,9 @@ pub fn update(
         "bridge rejected CMD_OTA_ARM: {ack:02x?}"
     );
     eprintln!(
-        "Armed VESC bridge for slot {slot} version {version} (CRC-16 {}).",
+        "Armed VESC bridge for slot {} version {} (CRC-16 {}).",
+        slot.as_u8(),
+        version.get(),
         hex::encode(crc)
     );
 
@@ -118,8 +118,8 @@ fn send_reboot_trigger(session: &mut VescSession) {
 
 fn wait_for_confirm(
     session: &mut VescSession,
-    slot: u8,
-    version: u32,
+    slot: SlotId,
+    version: ImageVersion,
     trigger_reboot: bool,
 ) -> Result<()> {
     let start = Instant::now();
@@ -161,17 +161,23 @@ fn wait_for_confirm(
         match state {
             OTA_STATE_DONE => {
                 ensure!(
-                    confirm_slot == slot && confirm_ver == version,
-                    "loader confirmed slot {confirm_slot} version {confirm_ver}, expected slot {slot} version {version}"
+                    confirm_slot == slot.as_u8() && confirm_ver == version.get(),
+                    "loader confirmed slot {confirm_slot} version {confirm_ver}, expected slot {} version {}",
+                    slot.as_u8(),
+                    version.get()
                 );
                 println!(
-                    "BLE OTA complete! Loader committed slot {slot} version {version} ({pages_sent} pages sent) and sent verified CONFIRM."
+                    "BLE OTA complete! Loader committed slot {} version {} ({pages_sent} pages sent) and sent verified CONFIRM.",
+                    slot.as_u8(),
+                    version.get()
                 );
                 return Ok(());
             }
             OTA_STATE_ERROR => {
                 bail!(
-                    "bridge reported OTA error (expected slot {slot} v{version}; loader requested slot {req_slot} page {req_page} current_ver={req_ver})"
+                    "bridge reported OTA error (expected slot {} v{}; loader requested slot {req_slot} page {req_page} current_ver={req_ver})",
+                    slot.as_u8(),
+                    version.get()
                 );
             }
             OTA_STATE_ARMED | OTA_STATE_SENDING => {

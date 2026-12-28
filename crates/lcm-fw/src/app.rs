@@ -9,8 +9,11 @@
 use crate::power::{Shutdown, ShutdownEvidence};
 use crate::signal::{ActiveInput, ActiveOutput};
 use core::marker::PhantomData;
+use core::num::NonZeroU8;
 use embedded_hal::delay::DelayNs;
-use lcm_core::{Board, BoardProfile, Display, Lights, Link, MAX_FRAME, Telemetry};
+use lcm_core::{
+    Board, BoardProfile, Display, Headlight, Lights, Link, MAX_FRAME, Percent, Telemetry,
+};
 use lcm_protocol::recovery::BENCH_REBOOT_FRAME;
 
 /// Frame receive timeout per Refloat poll (`ms`).
@@ -25,8 +28,9 @@ pub const STATUS_BLINK_ON_TICKS: u8 = 10;
 pub const STALE_TIMEOUT_TICKS: u8 = 20;
 /// Maximum press duration (exclusive, in ticks; ~50..900 ms) treated as a headlight toggle click.
 pub const SHORT_CLICK_MAX_TICKS: u8 = 12;
-/// Standby headlight brightness percentage while waiting for Refloat telemetry.
-pub const STANDBY_HEADLIGHT_PCT: i8 = 25;
+/// Standby headlight target while waiting for Refloat telemetry (`25%` forward).
+pub const STANDBY_HEADLIGHT: Headlight =
+    Headlight::forward(const { Percent::try_new(25).unwrap() });
 /// Soft teal RGB color for the moving standby pixel while waiting for Refloat telemetry.
 pub const STANDBY_PIXEL_RGB: [u8; 3] = [0, 32, 24];
 /// Right-shift mapping the 20-tick status counter (`0..20`) onto the 10-pixel WS2812 bar.
@@ -49,86 +53,110 @@ impl BuzzerPattern {
     pub(crate) const FAULT: Self = Self(0xAAAF);
 }
 
-/// Compact MSB-first 16-bit bitmask buzzer sequencer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct BuzzerSequencer {
+const MELODY_BITS: NonZeroU8 = NonZeroU8::new(16).unwrap();
+
+/// Active MSB-first melody and the nonzero number of bits left to play.
+///
+/// `Option<ActiveMelody>` uses the `NonZeroU8` niche for `Idle` (4 bytes total).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveMelody {
     mask: u16,
-    remaining: u8,
+    remaining: NonZeroU8,
 }
 
-impl BuzzerSequencer {
-    /// Create an idle (silent) sequencer.
+impl ActiveMelody {
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(pattern: BuzzerPattern) -> Self {
         Self {
-            mask: 0,
-            remaining: 0,
+            mask: pattern.0,
+            remaining: MELODY_BITS,
         }
     }
 
-    /// Load a 16-bit melody, replacing any pattern currently in progress.
-    #[inline(always)]
-    pub(crate) fn trigger(&mut self, pattern: BuzzerPattern) {
-        self.mask = pattern.0;
-        self.remaining = 16;
-    }
-
-    /// Silence the sequencer immediately.
-    #[inline(always)]
-    pub(crate) fn clear(&mut self) {
-        self.mask = 0;
-        self.remaining = 0;
-    }
-
-    /// Return `true` when no pattern bits remain.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn is_idle(&self) -> bool {
-        self.remaining == 0
-    }
-
-    /// Step one MSB-first bit and return whether the buzzer should be active.
-    #[inline(always)]
-    pub(crate) fn next_bit(&mut self) -> bool {
-        if self.remaining == 0 {
-            return false;
-        }
-        let on = (self.mask & 0x8000) != 0;
-        self.mask <<= 1;
-        self.remaining = self.remaining.saturating_sub(1);
-        on
+    pub(crate) fn step(self) -> (bool, Option<Self>) {
+        let on = self.mask & 0x8000 != 0;
+        let next = NonZeroU8::new(self.remaining.get().wrapping_sub(1)).map(|remaining| Self {
+            mask: self.mask << 1,
+            remaining,
+        });
+        (on, next)
     }
 }
 
-/// Active looping warning tone ordered by precedence (`Fault` > `Danger` > `None`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+const _: () = assert!(core::mem::size_of::<ActiveMelody>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<ActiveMelody>>() == 4);
+
+/// Active looping warning tone ordered by precedence (`Fault` > `Danger`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AlarmTone {
-    #[default]
-    None,
     Danger,
     Fault,
 }
 
 impl AlarmTone {
     #[inline(always)]
-    const fn classify(fault_active: bool, alarm_active: bool) -> Self {
+    const fn classify(fault_active: bool, alarm_active: bool) -> Option<Self> {
         if fault_active {
-            Self::Fault
+            Some(Self::Fault)
         } else if alarm_active {
-            Self::Danger
+            Some(Self::Danger)
         } else {
-            Self::None
+            None
         }
     }
 
     #[inline(always)]
-    const fn pattern(self) -> Option<BuzzerPattern> {
+    const fn pattern(self) -> BuzzerPattern {
         match self {
-            Self::None => None,
-            Self::Danger => Some(BuzzerPattern::DANGER),
-            Self::Fault => Some(BuzzerPattern::FAULT),
+            Self::Danger => BuzzerPattern::DANGER,
+            Self::Fault => BuzzerPattern::FAULT,
         }
+    }
+}
+
+/// Encapsulates active melody playback and looping warning precedence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BuzzerController {
+    melody: Option<ActiveMelody>,
+    alarm: Option<AlarmTone>,
+}
+
+impl BuzzerController {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            melody: None,
+            alarm: None,
+        }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, target: Option<AlarmTone>, trigger_ack: bool) -> bool {
+        match target {
+            Some(tone) => {
+                if self.alarm != Some(tone) || self.melody.is_none() {
+                    self.alarm = Some(tone);
+                    self.melody = Some(ActiveMelody::new(tone.pattern()));
+                }
+            }
+            None => {
+                if self.alarm.take().is_some() {
+                    self.melody = None;
+                }
+                if trigger_ack {
+                    self.melody = Some(ActiveMelody::new(BuzzerPattern::ACK));
+                }
+            }
+        }
+        let Some(melody) = self.melody else {
+            return false;
+        };
+        let (on, next) = melody.step();
+        self.melody = next;
+        on
     }
 }
 
@@ -144,7 +172,7 @@ pub trait AppPlatform {
         timeout_ms: u32,
     ) -> Option<usize>;
     /// Set headlight/taillight direction (`PC6`/`PC7`) and PWM brightness (`-100..=100`).
-    fn set_headlights(&mut self, level: i8);
+    fn set_headlights(&mut self, level: Headlight);
     /// Push 10 RGB pixels to the WS2812 status bar.
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
 }
@@ -179,9 +207,20 @@ struct ButtonSample {
     short_click: bool,
 }
 
+/// Press-duration state distinguishing short clicks from shutdown holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ButtonState {
+    /// Held across boot or past `SHORT_CLICK_MAX_TICKS`; wait for a release.
+    WaitRelease,
+    /// Released and ready to observe a fresh press.
+    Idle,
+    /// Actively pressed for `1..SHORT_CLICK_MAX_TICKS` consecutive ticks.
+    Pressed(NonZeroU8),
+}
+
 /// Debounces press duration to distinguish short clicks from shutdown holds.
 struct ButtonTracker {
-    hold_ticks: u8,
+    state: ButtonState,
 }
 
 impl Default for ButtonTracker {
@@ -194,23 +233,30 @@ impl Default for ButtonTracker {
 impl ButtonTracker {
     #[inline(always)]
     const fn new() -> Self {
-        // Start saturated so a button already held across boot cannot emit a
-        // short click when released on ticks 1..SHORT_CLICK_MAX_TICKS.
+        // Start in `WaitRelease` so a button already held across boot cannot
+        // emit a short click when released on ticks 1..SHORT_CLICK_MAX_TICKS.
         Self {
-            hold_ticks: SHORT_CLICK_MAX_TICKS,
+            state: ButtonState::WaitRelease,
         }
     }
 
     #[inline(always)]
     fn sample(&mut self, pressed: bool) -> ButtonSample {
-        // A click requires observing a release (resetting `hold_ticks` to 0)
-        // followed by `1..SHORT_CLICK_MAX_TICKS` pressed ticks and release.
         let short_click = if pressed {
-            self.hold_ticks = self.hold_ticks.saturating_add(1);
+            self.state = match self.state {
+                ButtonState::Idle => ButtonState::Pressed(NonZeroU8::MIN),
+                ButtonState::Pressed(ticks) if ticks.get() < SHORT_CLICK_MAX_TICKS - 1 => {
+                    ButtonState::Pressed(ticks.saturating_add(1))
+                }
+                ButtonState::WaitRelease | ButtonState::Pressed(_) => ButtonState::WaitRelease,
+            };
             false
         } else {
-            let clicked = self.hold_ticks > 0 && self.hold_ticks < SHORT_CLICK_MAX_TICKS;
-            self.hold_ticks = 0;
+            let clicked = match self.state {
+                ButtonState::Pressed(_) => true,
+                ButtonState::WaitRelease | ButtonState::Idle => false,
+            };
+            self.state = ButtonState::Idle;
             clicked
         };
         ButtonSample {
@@ -220,62 +266,72 @@ impl ButtonTracker {
     }
 }
 
-/// Retains the most recently rendered [`Lights`] in place until telemetry goes stale.
-struct TelemetryCache {
-    stale: u8,
-    fault_active: bool,
-    last_lights: Lights,
+/// Freshness state of [`TelemetryCache`], tying `fault_active` strictly to fresh samples.
+#[derive(Clone, Copy, Default)]
+enum CacheFreshness {
+    #[default]
+    Standby,
+    Fresh {
+        misses: u8,
+        fault_active: bool,
+    },
 }
 
-impl Default for TelemetryCache {
-    fn default() -> Self {
-        Self {
-            stale: STALE_TIMEOUT_TICKS,
-            fault_active: false,
-            last_lights: Lights::default(),
-        }
-    }
+/// Retains the most recently rendered [`Lights`] in place until telemetry goes stale.
+#[derive(Default)]
+struct TelemetryCache {
+    freshness: CacheFreshness,
+    last_lights: Lights,
 }
 
 impl TelemetryCache {
     #[inline(always)]
     fn record_sample(&mut self, display: &mut Display, board: Board, sample: &Telemetry) {
-        self.stale = 0;
-        self.fault_active = sample.fault != 0;
+        self.freshness = CacheFreshness::Fresh {
+            misses: 0,
+            fault_active: sample.fault.is_some(),
+        };
         display.render_into(board, sample, &mut self.last_lights);
     }
 
     #[inline(always)]
     fn record_disabled(&mut self) {
-        // `stale == STALE_TIMEOUT_TICKS` makes `output()` overwrite `last_lights` with standby lighting.
-        self.stale = STALE_TIMEOUT_TICKS;
-        self.fault_active = false;
+        self.freshness = CacheFreshness::Standby;
     }
 
     #[inline(always)]
     fn record_miss(&mut self) {
-        self.stale = self.stale.saturating_add(1).min(STALE_TIMEOUT_TICKS);
+        if let CacheFreshness::Fresh { misses, .. } = &mut self.freshness {
+            let next = *misses + 1;
+            if next >= STALE_TIMEOUT_TICKS {
+                self.freshness = CacheFreshness::Standby;
+            } else {
+                *misses = next;
+            }
+        }
     }
 
     #[inline(always)]
     fn output(&mut self, clock: &StatusClock) -> (&Lights, bool) {
-        if self.stale >= STALE_TIMEOUT_TICKS {
-            // No fresh telemetry (initial, disabled, or 20 consecutive misses):
-            // write soft standby bar and headlight level in place.
-            self.fault_active = false;
-            self.last_lights.headlight = STANDBY_HEADLIGHT_PCT;
-            self.last_lights.alarm = false;
-            self.last_lights.pixels = [[0u8; 3]; 10];
-            if let Some(pixel) = self.last_lights.pixels.get_mut(clock.standby_pixel_index()) {
-                *pixel = STANDBY_PIXEL_RGB;
+        match self.freshness {
+            CacheFreshness::Fresh { fault_active, .. } => (&self.last_lights, fault_active),
+            CacheFreshness::Standby => {
+                // No fresh telemetry (initial, disabled, or 20 consecutive misses):
+                // write soft standby bar and headlight level in place.
+                self.last_lights.headlight = STANDBY_HEADLIGHT;
+                self.last_lights.alarm = false;
+                self.last_lights.pixels.as_flattened_mut().fill(0);
+                if let Some(pixel) = self.last_lights.pixels.get_mut(clock.standby_pixel_index()) {
+                    *pixel = STANDBY_PIXEL_RGB;
+                }
+                (&self.last_lights, false)
             }
         }
-        (&self.last_lights, self.fault_active)
     }
 
     #[inline(always)]
     fn clear_pixels(&mut self) -> &[[u8; 3]; 10] {
-        self.last_lights.pixels = [[0; 3]; 10];
+        self.last_lights.pixels.as_flattened_mut().fill(0);
         &self.last_lights.pixels
     }
 }
@@ -295,10 +351,11 @@ impl StatusClock {
     #[inline(always)]
     fn advance(&mut self) {
         // Explicit wrap avoids `__aeabi_uidivmod` in `-Os` Cortex-M0 builds.
-        self.tick = if self.tick + 1 >= STATUS_BLINK_PERIOD_TICKS {
+        let next = self.tick + 1;
+        self.tick = if next >= STATUS_BLINK_PERIOD_TICKS {
             0
         } else {
-            self.tick + 1
+            next
         };
     }
 
@@ -323,8 +380,7 @@ pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
     lights_on: bool,
     button: ButtonTracker,
     cache: TelemetryCache,
-    buzzer: BuzzerSequencer,
-    alarm_tone: AlarmTone,
+    buzzer: BuzzerController,
 }
 
 impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
@@ -341,27 +397,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             lights_on: true,
             button: ButtonTracker::new(),
             cache: TelemetryCache::default(),
-            buzzer: BuzzerSequencer::new(),
-            alarm_tone: AlarmTone::None,
+            buzzer: BuzzerController::new(),
         }
-    }
-
-    /// Advance the buzzer sequencer, giving looping warnings precedence over one-shots.
-    #[inline(always)]
-    fn drive_buzzer(&mut self, fault_active: bool, alarm_active: bool) -> bool {
-        let target = AlarmTone::classify(fault_active, alarm_active);
-        let Some(pattern) = target.pattern() else {
-            if self.alarm_tone != AlarmTone::None {
-                self.alarm_tone = AlarmTone::None;
-                self.buzzer.clear();
-            }
-            return self.buzzer.next_bit();
-        };
-        if target != self.alarm_tone || self.buzzer.is_idle() {
-            self.alarm_tone = target;
-            self.buzzer.trigger(pattern);
-        }
-        self.buzzer.next_bit()
     }
 
     /// Poll one link frame and update cached telemetry, returning shutdown evidence
@@ -373,38 +410,35 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         frame: &mut [u8; MAX_FRAME],
     ) -> Result<ShutdownEvidence, AppStep> {
         let req = self.link.request(B::BOARD);
-        let Some(bytes) = platform
+        if let Some(bytes) = platform
             .exchange_frame(req, frame, POLL_TIMEOUT_MS)
             .and_then(|n| frame.get(..n))
-        else {
-            self.cache.record_miss();
-            return Ok(ShutdownEvidence::Missing);
-        };
-        if BENCH_OTA
-            && bytes.len() == BENCH_REBOOT_FRAME.len()
-            && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
         {
-            return Err(AppStep::SoftReset);
+            if BENCH_OTA
+                && bytes.len() == BENCH_REBOOT_FRAME.len()
+                && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
+            {
+                return Err(AppStep::SoftReset);
+            }
+            match self.link.receive(bytes) {
+                Ok(Some(ref sample)) => {
+                    self.cache
+                        .record_sample(&mut self.display, B::BOARD, sample);
+                    return Ok(if sample.is_safe_parked_for_shutdown() {
+                        ShutdownEvidence::Parked
+                    } else {
+                        ShutdownEvidence::Unsafe
+                    });
+                }
+                Ok(None) => {
+                    self.cache.record_disabled();
+                    return Ok(ShutdownEvidence::Missing);
+                }
+                Err(_) => {}
+            }
         }
-        match self.link.receive(bytes) {
-            Ok(Some(ref sample)) => {
-                self.cache
-                    .record_sample(&mut self.display, B::BOARD, sample);
-                Ok(if sample.is_safe_parked_for_shutdown() {
-                    ShutdownEvidence::Parked
-                } else {
-                    ShutdownEvidence::Unsafe
-                })
-            }
-            Ok(None) => {
-                self.cache.record_disabled();
-                Ok(ShutdownEvidence::Missing)
-            }
-            Err(_) => {
-                self.cache.record_miss();
-                Ok(ShutdownEvidence::Missing)
-            }
-        }
+        self.cache.record_miss();
+        Ok(ShutdownEvidence::Missing)
     }
 
     /// Play the brief startup chirp so boot is audible on hardware.
@@ -446,9 +480,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         };
 
         let btn = self.button.sample(io.button.is_active());
-        if btn.short_click {
-            self.lights_on = !self.lights_on;
-        }
 
         if self.shutdown.update::<BENCH_OTA>(btn.pressed, evidence) {
             io.buzzer.activate();
@@ -460,13 +491,19 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
         let (lights, fault_active) = self.cache.output(&self.clock);
         let alarm_active = lights.alarm;
-        if btn.short_click && !alarm_active && !fault_active {
-            self.buzzer.trigger(BuzzerPattern::ACK);
+        if btn.short_click {
+            self.lights_on = !self.lights_on;
         }
-        platform.set_headlights(if self.lights_on { lights.headlight } else { 0 });
+        platform.set_headlights(if self.lights_on {
+            lights.headlight
+        } else {
+            Headlight::OFF
+        });
         platform.show_pixels(&lights.pixels);
-        io.buzzer
-            .set_active(self.drive_buzzer(fault_active, alarm_active));
+        io.buzzer.set_active(self.buzzer.step(
+            AlarmTone::classify(fault_active, alarm_active),
+            btn.short_click,
+        ));
 
         io.delay.delay_ms(LOOP_DELAY_MS);
         AppStep::Continue

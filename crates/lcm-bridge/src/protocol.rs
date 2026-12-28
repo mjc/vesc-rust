@@ -2,7 +2,7 @@
 
 use lcm_protocol::recovery::{
     CONFIRM_PAYLOAD_LEN, Confirmation, ImageVersion, PageIndex, REQUEST_PAYLOAD_LEN, RawHeader,
-    RequestHeader, decode_confirmation_from_validated_payload,
+    RequestHeader, SlotId, decode_confirmation_from_validated_payload,
     decode_request_from_validated_payload,
 };
 use vesc_protocol::{LeReader, LeWriter, SHORT_FRAME_OVERHEAD, wire_enum};
@@ -176,9 +176,14 @@ pub(crate) enum Command<'a> {
     SendRaw(&'a [u8]),
     DrainRx,
     Reset,
-    OtaBegin { slot: u8, version: u32 },
-    OtaPage { page: u8, data: &'a [u8] },
-    OtaArm { expected_crc: u16 },
+    OtaBegin(Result<(SlotId, ImageVersion), OtaBeginError>),
+    OtaPage {
+        page: Option<PageIndex>,
+        data: &'a [u8],
+    },
+    OtaArm {
+        expected_crc: u16,
+    },
     OtaStatus,
 }
 
@@ -193,12 +198,16 @@ impl<'a> Command<'a> {
             CMD_OTA_BEGIN => {
                 let slot = reader.read_u8().ok()?;
                 let version = reader.read_u32().ok()?;
-                reader
-                    .is_empty()
-                    .then_some(Self::OtaBegin { slot, version })
+                if !reader.is_empty() {
+                    return None;
+                }
+                let args = SlotId::try_from_u8(slot)
+                    .zip(ImageVersion::try_new(version))
+                    .ok_or(OtaBeginError::InvalidArgs);
+                Some(Self::OtaBegin(args))
             }
             CMD_OTA_PAGE => {
-                let page = reader.read_u8().ok()?;
+                let page = PageIndex::try_new(reader.read_u8().ok()?);
                 Some(Self::OtaPage {
                     page,
                     data: reader.rest(),
@@ -259,7 +268,7 @@ pub(crate) const fn observed_from_request(header: RequestHeader) -> (u8, u8, u32
 #[cfg(test)]
 pub(crate) use lcm_protocol::recovery::{
     CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN,
-    RequestedPage, SlotId, encode_loader_response_into,
+    RequestedPage, encode_loader_response_into,
 };
 
 fn encode_ack(dst: &mut [u8; ACK_LEN], cmd: u8, status: u8) -> usize {
@@ -323,17 +332,24 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
             state.reset_stats();
             Some(encode_ack(ack, CMD_RESET, 0))
         }
-        Command::OtaBegin { slot, version } => {
+        Command::OtaBegin(args) => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let status_byte = match state.ota_mut().begin(slot, version) {
-                Ok(()) => 0,
+            let status_byte = match args {
+                Ok((slot, version)) => {
+                    state.ota_mut().begin(slot, version);
+                    0
+                }
                 Err(err) => err.as_u8(),
             };
             Some(encode_ack(ack, CMD_OTA_BEGIN, status_byte))
         }
         Command::OtaPage { page, data } => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let status_byte = state.ota_mut().write_page(page, data).as_u8();
+            let status_byte = match page {
+                Some(page_index) => state.ota_mut().write_page(page_index, data),
+                None => OtaPageStatus::Rejected,
+            }
+            .as_u8();
             Some(encode_ack(ack, CMD_OTA_PAGE, status_byte))
         }
         Command::OtaArm { expected_crc } => {
@@ -380,10 +396,18 @@ mod tests {
 
         assert_eq!(
             Command::parse(&[CMD_OTA_BEGIN, 1, 0x78, 0x56, 0x34, 0x12]),
-            Some(Command::OtaBegin {
-                slot: 1,
-                version: 0x1234_5678,
-            })
+            Some(Command::OtaBegin(Ok((
+                SlotId::B,
+                ImageVersion::try_new(0x1234_5678).unwrap(),
+            ))))
+        );
+        assert_eq!(
+            Command::parse(&[CMD_OTA_BEGIN, 2, 1, 0, 0, 0]),
+            Some(Command::OtaBegin(Err(OtaBeginError::InvalidArgs)))
+        );
+        assert_eq!(
+            Command::parse(&[CMD_OTA_BEGIN, 0, 0, 0, 0, 0]),
+            Some(Command::OtaBegin(Err(OtaBeginError::InvalidArgs)))
         );
         assert_eq!(Command::parse(&[CMD_OTA_BEGIN, 1, 0, 0, 0]), None);
         assert_eq!(Command::parse(&[CMD_OTA_BEGIN, 1, 0, 0, 0, 0, 0]), None);
@@ -391,8 +415,15 @@ mod tests {
         assert_eq!(
             Command::parse(&[CMD_OTA_PAGE, 7, 0xaa, 0xbb]),
             Some(Command::OtaPage {
-                page: 7,
+                page: PageIndex::try_new(7),
                 data: &[0xaa, 0xbb][..],
+            })
+        );
+        assert_eq!(
+            Command::parse(&[CMD_OTA_PAGE, 32, 0xaa]),
+            Some(Command::OtaPage {
+                page: None,
+                data: &[0xaa][..],
             })
         );
         assert_eq!(Command::parse(&[CMD_OTA_PAGE]), None);

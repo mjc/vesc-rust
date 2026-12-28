@@ -2,8 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, Key, REQUEST_LEN, SendStep, Sender, Slots, VerifiedImages,
-    provisioned,
+    CONFIRM_LEN, FRAME_START, ProvisionedKey, REQUEST_LEN, SendStep, Sender, Slots, VerifiedImages,
 };
 use std::{
     io::{ErrorKind, Read, Write},
@@ -16,7 +15,7 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(super) fn transfer(
     mut port: impl Read + Write,
-    key: &Key,
+    key: &ProvisionedKey,
     images: &Slots,
     timeout: Duration,
 ) -> Result<()> {
@@ -66,9 +65,7 @@ pub(super) fn transfer(
 ///
 /// Returns an error if the key is unprovisioned, the port or socket cannot be
 /// opened, the loader rejects the update, or confirmation times out.
-pub fn update(port: &str, key: &Key, images: &Slots) -> Result<()> {
-    ensure!(provisioned(key), "device key is unprovisioned");
-
+pub fn update(port: &str, key: &ProvisionedKey, images: &Slots) -> Result<()> {
     #[cfg(unix)]
     if let Some(path) = port.strip_prefix("unix:") {
         ensure!(!path.is_empty(), "unix socket path must not be empty");

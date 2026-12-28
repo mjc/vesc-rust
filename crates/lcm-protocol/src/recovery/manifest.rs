@@ -9,7 +9,7 @@ use super::{
 };
 
 #[cfg(not(target_os = "none"))]
-use super::{MANIFEST_HEADER_LEN, authenticated, provisioned};
+use super::{MANIFEST_HEADER_LEN, ProvisionedKey, authenticated, provisioned};
 
 /// Borrowed view of a 4 KiB slot split into its body and manifest page without copying.
 #[derive(Clone, Copy)]
@@ -29,6 +29,12 @@ impl<'a> SlotView<'a> {
             .split_first_chunk::<PAGE_SIZE>()
             .expect("SLOT_SIZE - APP_BODY_SIZE >= PAGE_SIZE");
         Self { body, manifest }
+    }
+
+    /// Borrow one slot from a dual-slot pair without repeating `match slot`.
+    #[must_use]
+    pub const fn from_slots(slots: &'a Slots, slot: SlotId) -> Self {
+        Self::from_slot(&slots[slot.index()])
     }
 
     /// Borrow a slice as a [`SlotView`] if its length equals [`SLOT_SIZE`].
@@ -296,12 +302,12 @@ pub(crate) fn verify_components(
     let _ = key;
     let (fields, _) = manifest.split_first_chunk::<MANIFEST_FIELDS_LEN>()?;
     let (version, size) = parse_manifest_header(slot, fields)?;
-    let start = slot.base();
     let msp = read_u32_le_from_array::<APP_BODY_SIZE, 0>(body);
     let reset = read_u32_le_from_array::<APP_BODY_SIZE, RESET_VECTOR_OFFSET>(body);
+    let reset_offset = (reset & !1).wrapping_sub(slot.base());
     if msp != INITIAL_MSP
         || reset & 1 == 0
-        || !(start + VECTORS_LEN_U32..=start + size - 2).contains(&(reset & !1))
+        || !(VECTORS_LEN_U32..=size - 2).contains(&reset_offset)
         || image_crc(fields, body) != commit_crc
     {
         return None;
@@ -345,7 +351,7 @@ pub(crate) fn verify_slot_view(
 
 #[cfg(not(target_os = "none"))]
 pub(crate) fn verify_manifest_and_body(
-    key: &Key,
+    key: &ProvisionedKey,
     slot: SlotId,
     body: &[u8],
     manifest: &[u8],
@@ -354,7 +360,13 @@ pub(crate) fn verify_manifest_and_body(
     let page: &[u8; PAGE_SIZE] = manifest.try_into().ok()?;
     let (hdr, _) = page.split_first_chunk::<MANIFEST_LEN>()?;
     let (_, crc_bytes) = page.split_last_chunk::<2>()?;
-    verify_components(key, slot, body, hdr, u16::from_be_bytes(*crc_bytes))
+    verify_components(
+        key.as_bytes(),
+        slot,
+        body,
+        hdr,
+        u16::from_be_bytes(*crc_bytes),
+    )
 }
 
 /// Verify both application slots in a single pass and classify the boot candidates.

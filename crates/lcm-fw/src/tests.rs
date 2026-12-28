@@ -51,7 +51,14 @@ fn timeout_discards_partial_packet() {
     for &byte in &RUN[..19] {
         assert_eq!(m.push(BOARD, byte), Ok(None));
     }
-    assert_eq!(m.push(BOARD, 3).unwrap().unwrap().headlight, -90);
+    assert_eq!(
+        m.push(BOARD, 3)
+            .unwrap()
+            .unwrap()
+            .headlight
+            .signed_percent(),
+        -90
+    );
 }
 
 #[test]

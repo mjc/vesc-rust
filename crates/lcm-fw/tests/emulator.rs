@@ -26,8 +26,8 @@ use hk32f030m::regs::{
     swd_2bit_mask, swd_afrh_mask, swd_afrl_mask, tim1, usart1,
 };
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, KEY_OFFSET, Key, LOADER_SIZE, REQUEST_LEN,
-    SLOT_SIZE, SendStep, Sender, Slots, package_slot,
+    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, KEY_OFFSET, Key, LOADER_SIZE,
+    ProvisionedKey, REQUEST_LEN, SLOT_SIZE, SendStep, Sender, SlotId, Slots, package_slot,
 };
 use unicorn_engine::{
     RegisterARM, Unicorn,
@@ -159,8 +159,22 @@ fn try_read_bins(dir: &Path) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     Some((loader, a, b))
 }
 
+fn test_key() -> ProvisionedKey {
+    ProvisionedKey::try_new(TEST_KEY).expect("TEST_KEY is provisioned")
+}
+
+fn pkg(slot: SlotId, version: u32, app: &[u8]) -> [u8; SLOT_SIZE] {
+    package_slot(
+        &test_key(),
+        slot,
+        ImageVersion::try_new(version).expect("non-zero version"),
+        app,
+    )
+    .expect("package slot")
+}
+
 fn build_factory_image(loader: &[u8], version: u32, app_a: &[u8]) -> [u8; FLASH_SIZE] {
-    let slot_a = package_slot(&TEST_KEY, 0, version, app_a).expect("package slot 0");
+    let slot_a = pkg(SlotId::A, version, app_a);
     let mut flash = [0xffu8; FLASH_SIZE];
     flash[..loader.len()].copy_from_slice(loader);
     flash[KEY_OFFSET..LOADER_SIZE].copy_from_slice(&TEST_KEY);
@@ -1107,7 +1121,7 @@ fn run_emulation_inner(
                         assert_eq!(frame.len(), CONFIRM_LEN);
                         let confirm: [u8; CONFIRM_LEN] = frame.try_into().unwrap();
                         if !st.sender_confirmed {
-                            assert!(st.sender.confirm(&TEST_KEY, slots, &confirm));
+                            assert!(st.sender.confirm(&test_key(), slots, &confirm));
                             st.sender_confirmed = true;
                         }
                         st.confirms += 1;
@@ -1120,7 +1134,7 @@ fn run_emulation_inner(
                         }
                         match st
                             .sender
-                            .respond(&TEST_KEY, slots, &req)
+                            .respond(&test_key(), slots, &req)
                             .expect("sender response")
                         {
                             SendStep::Write(resp) => st.queue_rx_bytes(&resp),
@@ -1301,10 +1315,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
     assert_eq!(initial, original);
 
     // 2. Unprotected WRPR refuses maintenance writes and boots slot 0 cleanly.
-    let v2_slots: Slots = [
-        package_slot(&TEST_KEY, 0, 2, &app_a).unwrap(),
-        package_slot(&TEST_KEY, 1, 2, &app_b).unwrap(),
-    ];
+    let v2_slots: Slots = [pkg(SlotId::A, 2, &app_a), pkg(SlotId::B, 2, &app_b)];
     let unprotected = run_emulation(
         &original,
         RunConfig {
@@ -1383,10 +1394,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
     );
 
     // 5. Update slot 0 to v3; reboot selects slot 0 with IWDG armed.
-    let v3_slots: Slots = [
-        package_slot(&TEST_KEY, 0, 3, &app_a).unwrap(),
-        package_slot(&TEST_KEY, 1, 3, &app_b).unwrap(),
-    ];
+    let v3_slots: Slots = [pkg(SlotId::A, 3, &app_a), pkg(SlotId::B, 3, &app_b)];
     let after_v3 = run_emulation(
         &after_v2,
         RunConfig {
@@ -1455,10 +1463,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
 
     // 8. RFC 1982 version wraparound: u32::MAX -> 1 updates slot 1 and selects it on reboot.
     let max_flash = build_factory_image(&loader, u32::MAX, &app_a);
-    let wrap_slots: Slots = [
-        package_slot(&TEST_KEY, 0, 1, &app_a).unwrap(),
-        package_slot(&TEST_KEY, 1, 1, &app_b).unwrap(),
-    ];
+    let wrap_slots: Slots = [pkg(SlotId::A, 1, &app_a), pkg(SlotId::B, 1, &app_b)];
     let wrapped = run_emulation(
         &max_flash,
         RunConfig {
@@ -1517,7 +1522,7 @@ fn loader_fails_closed_on_gpioa_gpiob_lock_failure_and_allows_cd_unlocked() {
     // Seed TWO valid slots so `!st.iwdg_enabled` actually proves a failed lock
     // aborts before arming the watchdog (a single-slot image never arms IWDG).
     let mut dual = build_factory_image(&loader, 2, &app_a);
-    let slot_b = package_slot(&TEST_KEY, 1, 1, &app_b).expect("package slot 1");
+    let slot_b = pkg(SlotId::B, 1, &app_b);
     dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b);
 
     // GPIOA and GPIOB must lock cleanly; readback failure powers off without booting app or arming IWDG.
@@ -1575,10 +1580,7 @@ fn loader_fails_closed_on_gpioa_gpiob_lock_failure_and_allows_cd_unlocked() {
 fn loader_relocks_flash_on_forbidden_cr_bits_and_clears_sticky_sr() {
     let (loader, app_a, app_b) = load_or_build_binaries();
     let original = build_factory_image(&loader, 1, &app_a);
-    let v2_slots: Slots = [
-        package_slot(&TEST_KEY, 0, 2, &app_a).unwrap(),
-        package_slot(&TEST_KEY, 1, 2, &app_b).unwrap(),
-    ];
+    let v2_slots: Slots = [pkg(SlotId::A, 2, &app_a), pkg(SlotId::B, 2, &app_b)];
 
     // Each forbidden CR bit observed after unlock must abort with zero writes and relock flash.
     for bit in [
@@ -1645,12 +1647,9 @@ fn txe_stall_times_out_cleanly_in_app_and_maintenance() {
     let (loader, app_a, app_b) = load_or_build_binaries();
     let original = build_factory_image(&loader, 1, &app_a);
     let mut dual = build_factory_image(&loader, 2, &app_a);
-    let slot_b_v1 = package_slot(&TEST_KEY, 1, 1, &app_b).expect("package slot 1");
+    let slot_b_v1 = pkg(SlotId::B, 1, &app_b);
     dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v1);
-    let v2_slots: Slots = [
-        package_slot(&TEST_KEY, 0, 2, &app_a).unwrap(),
-        package_slot(&TEST_KEY, 1, 2, &app_b).unwrap(),
-    ];
+    let v2_slots: Slots = [pkg(SlotId::A, 2, &app_a), pkg(SlotId::B, 2, &app_b)];
 
     // 1. TXE stalls mid-run in the app with dual slots + armed IWDG: must time out
     // cleanly, make repeated foreground-loop progress, and hit the simulated deadline.
@@ -1717,7 +1716,7 @@ fn txe_stall_times_out_cleanly_in_app_and_maintenance() {
 fn power_off_pets_iwdg_past_3s_without_resetting() {
     let (loader, app_a, app_b) = load_or_build_binaries();
     let mut dual = build_factory_image(&loader, 2, &app_a);
-    let slot_b = package_slot(&TEST_KEY, 1, 1, &app_b).expect("package slot 1");
+    let slot_b = pkg(SlotId::B, 1, &app_b);
     dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b);
 
     let (st, after) = run_emulation_inner(
@@ -1787,13 +1786,10 @@ fn iwdg_fallback_maintenance_protects_working_slot_across_power_drop() {
     // Slot A holds working v1, Slot B holds hanging v2.
     let mut dual = build_factory_image(&loader, 1, &app_a);
     let slot_a_v1 = dual[LOADER_SIZE..LOADER_SIZE + SLOT_SIZE].to_vec();
-    let slot_b_v2 = package_slot(&TEST_KEY, 1, 2, &app_b).expect("package slot 1 v2");
+    let slot_b_v2 = pkg(SlotId::B, 2, &app_b);
     dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v2);
 
-    let v3_slots: Slots = [
-        package_slot(&TEST_KEY, 0, 3, &app_a).unwrap(),
-        package_slot(&TEST_KEY, 1, 3, &app_b).unwrap(),
-    ];
+    let v3_slots: Slots = [pkg(SlotId::A, 3, &app_a), pkg(SlotId::B, 3, &app_b)];
 
     // After IWDG reset, entering maintenance must target Slot B (1) with previous=2
     // so working Slot A (0) is preserved across a mid-body power drop.
@@ -1858,7 +1854,7 @@ fn iwdg_fallback_maintenance_timeout_and_success_outcomes() {
     // Slot A holds working v1, Slot B holds hanging v2.
     let mut dual = build_factory_image(&loader, 1, &app_a);
     let slot_a_v1 = dual[LOADER_SIZE..LOADER_SIZE + SLOT_SIZE].to_vec();
-    let slot_b_v2 = package_slot(&TEST_KEY, 1, 2, &app_b).expect("package slot 1 v2");
+    let slot_b_v2 = pkg(SlotId::B, 2, &app_b);
     dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v2);
 
     // 1. Timeout after IWDG reset with both slots valid: must boot working fallback
@@ -1884,10 +1880,7 @@ fn iwdg_fallback_maintenance_timeout_and_success_outcomes() {
 
     // 2. Successful install after IWDG reset: installs v3 into Slot B, preserves
     // working Slot A v1 as fallback, and boots Slot B with IWDG armed.
-    let v3_slots: Slots = [
-        package_slot(&TEST_KEY, 0, 3, &app_a).unwrap(),
-        package_slot(&TEST_KEY, 1, 3, &app_b).unwrap(),
-    ];
+    let v3_slots: Slots = [pkg(SlotId::A, 3, &app_a), pkg(SlotId::B, 3, &app_b)];
     let (ok_st, updated) = run_emulation_inner(
         &dual,
         RunConfig {

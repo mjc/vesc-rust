@@ -1,6 +1,7 @@
 //! Cortex-M0 core control helpers built on `cortex-m`.
 
 use super::gpio::LockedGpio;
+use crate::MainFlashPage;
 use cortex_m::peripheral::SCB;
 
 /// Mask all configurable interrupts (`cpsid i`).
@@ -23,7 +24,7 @@ pub fn halt() -> ! {
     }
 }
 
-/// Reset MSP from `vector_table_addr[0]` and branch to `vector_table_addr[1]`.
+/// Reset MSP from `vector_table[0]` and branch to `vector_table[1]`.
 ///
 /// Consumes [`LockedGpio`] to prove `GPIOA` and `GPIOB` have been frozen and
 /// confirmed on the second `GPIOx_LCKR` confirmation read before handing
@@ -32,14 +33,18 @@ pub fn halt() -> ! {
 /// [`LockedGpio::gpioc_locked`] / [`LockedGpio::gpiod_locked`] or enforce
 /// unconditional static audit rules for `GPIOC` and `GPIOD` (including `PD5` SWDIO).
 ///
+/// [`MainFlashPage`] statically guarantees that the vector table address is
+/// 128-byte-aligned and inside main flash, never in Option Bytes, peripherals,
+/// or at a misaligned address.
+///
 /// # Safety
 ///
-/// - `vector_table_addr` must point to a validated, 4-byte-aligned Cortex-M0
-///   vector table with a valid initial stack pointer and Thumb reset vector.
+/// - The vector table must contain a valid initial stack pointer and Thumb
+///   reset vector.
 /// - Interrupts must be masked (e.g. via [`disable_interrupts`]) before
 ///   switching `MSP` and jumping to the target image.
 #[inline]
-pub unsafe fn bootload(_locked: LockedGpio, vector_table_addr: u32) -> ! {
+pub unsafe fn bootload(_locked: LockedGpio, vector_table: MainFlashPage) -> ! {
     // SAFETY: caller verified the target slot's MSP and Thumb reset vector,
     // masked interrupts, and proved via `LockedGpio` that `GPIOA` and `GPIOB`
     // are locked until reset. Reading `base` and `base + 4` with independent
@@ -47,7 +52,7 @@ pub unsafe fn bootload(_locked: LockedGpio, vector_table_addr: u32) -> ! {
     // `pointer::offset(1)` provenance requirement before `bootstrap` sets MSP
     // and branches to the reset handler.
     unsafe {
-        let base = super::mmio::addr_to_usize(vector_table_addr);
+        let base = super::mmio::addr_to_usize(vector_table.address());
         let msp = core::ptr::without_provenance::<u32>(base).read_volatile();
         let reset = core::ptr::without_provenance::<u32>(base.wrapping_add(4)).read_volatile();
         cortex_m::asm::bootstrap(

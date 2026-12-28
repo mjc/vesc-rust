@@ -68,10 +68,12 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
 ## `unsafe` boundary
 
 - `crates/lcm-fw/src/lib.rs` sets `#![deny(unsafe_code)]`, with
-  `#![forbid(unsafe_code)]` on `app`, `power`, `signal`, and `module`, and three
-  scoped `#[expect(unsafe_code, ...)]` bootloader-inherited handle claims in
-  `board.rs` (`Pwm100Hz::inherited`, `Uart1Ready::inherited`, and
-  `InheritedPeripherals::from_bootloader`).
+  `#![forbid(unsafe_code)]` on `app`, `power`, `signal`, and `module`, and a
+  single scoped `#[expect(unsafe_code, ...)]` bootloader-inherited handle claim
+  in `board.rs` (`InheritedPeripherals::from_bootloader` in `run_app`);
+  `init_loader_hardware` returns `LoaderPeripherals` and threads the zero-sized
+  `MillisecondTick`, `Uart1Ready`, and `Pwm100Hz` capabilities directly through
+  `board.rs` and `lcm-loader`.
 - `crates/hk32f030m/src/memory.rs`, `crates/hk32f030m/src/regs/`, and
   `crates/lcm-core` are `#![forbid(unsafe_code)]`.
 - Bare-metal MMIO, `GPIOx_LCKR`, `.ramcode` flash programming, and Cortex-M0

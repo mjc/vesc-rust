@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use core::fmt;
+use core::{fmt, num::NonZeroU32};
 
 /// Start address of HK32F030MF4P6 main flash (`0x0800_0000`).
 pub const FLASH_BASE: u32 = 0x0800_0000;
@@ -16,9 +16,12 @@ pub const FLASH_END: u32 = FLASH_BASE + FLASH_SIZE_U32;
 pub const PAGE_SIZE_U32: u32 = 128;
 /// Size of one HK32F030M flash erase/program page (128 bytes).
 pub const PAGE_SIZE: usize = 128;
+/// Number of 128-byte pages in HK32F030MF4P6 main flash.
+pub const MAIN_FLASH_PAGES_U8: u8 = 128;
 
 const _: () = assert!(FLASH_SIZE == 16_384 && FLASH_SIZE_U32 == 16_384);
 const _: () = assert!(PAGE_SIZE == 128 && PAGE_SIZE_U32 == 128);
+const _: () = assert!(FLASH_SIZE / PAGE_SIZE == 128 && MAIN_FLASH_PAGES_U8 == 128);
 
 /// Start of on-chip 2 KiB SRAM (`0x2000_0000`).
 pub const SRAM_BASE: u32 = 0x2000_0000;
@@ -70,7 +73,12 @@ pub const PERIPH_START: u32 = 0x4000_0000;
 /// responsible for proving the page belongs to the inactive application slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct MainFlashPage(u32);
+pub struct MainFlashPage(NonZeroU32);
+
+const _: () = {
+    assert!(core::mem::size_of::<MainFlashPage>() == 4);
+    assert!(core::mem::size_of::<Option<MainFlashPage>>() == 4);
+};
 
 impl MainFlashPage {
     /// Validate that `address` is 128-byte aligned and `address..address + 128`
@@ -87,13 +95,29 @@ impl MainFlashPage {
         {
             return None;
         }
-        Some(Self(address))
+        match NonZeroU32::new(address) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// Construct the 128-byte-aligned page at 0-based page index `0..128` inside main flash.
+    #[must_use]
+    pub const fn from_index(index: u8) -> Option<Self> {
+        if index >= MAIN_FLASH_PAGES_U8 {
+            return None;
+        }
+        let address = FLASH_BASE + u32::from_le_bytes([index, 0, 0, 0]) * PAGE_SIZE_U32;
+        match NonZeroU32::new(address) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
     }
 
     /// Return the validated 128-byte-aligned page start address.
     #[must_use]
     pub const fn address(self) -> u32 {
-        self.0
+        self.0.get()
     }
 }
 
@@ -266,6 +290,7 @@ mod tests {
 
     #[test]
     fn main_flash_page_checks_alignment_bounds_and_overflow() {
+        assert_eq!(core::mem::size_of::<Option<MainFlashPage>>(), 4);
         let page_size = u32::try_from(PAGE_SIZE).unwrap();
         let page_count = u32::try_from(FLASH_SIZE / PAGE_SIZE).unwrap();
         for idx in 0..page_count {
@@ -274,6 +299,16 @@ mod tests {
                 MainFlashPage::try_new(addr).map(MainFlashPage::address),
                 Some(addr)
             );
+        }
+        for idx in 0..MAIN_FLASH_PAGES_U8 {
+            let expected = FLASH_BASE + u32::from(idx) * PAGE_SIZE_U32;
+            assert_eq!(
+                MainFlashPage::from_index(idx).map(MainFlashPage::address),
+                Some(expected)
+            );
+        }
+        for idx in MAIN_FLASH_PAGES_U8..=u8::MAX {
+            assert_eq!(MainFlashPage::from_index(idx), None);
         }
 
         // Just before and after main flash.

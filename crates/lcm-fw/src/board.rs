@@ -2,9 +2,8 @@
 //!
 //! Raw MMIO and Cortex-M0 operations stay encapsulated inside [`hk32f030m`];
 //! this module uses compile-time SWD-checked [`hk32f030m::hal`] drivers and
-//! [`PortConfig`] masks, limiting `#[expect(unsafe_code, ...)]` strictly to claiming
-//! bootloader-inherited ZST peripheral handles (`InheritedPeripherals::from_bootloader`,
-//! `Pwm100Hz::inherited`, and `Uart1Ready::inherited`).
+//! [`PortConfig`] masks, with [`InheritedPeripherals::from_bootloader`] in
+//! [`run_app`] as the single `unsafe` peripheral-claim boundary in this module.
 //!
 //! Pinout from `surfdado/floatwheel 5e64fdc21 LCM/Code/Drive` on the
 //! HK32F030MF4P6 TSSOP-20:
@@ -34,13 +33,13 @@ use hk32f030m::hal::{
     iwdg::Watchdog,
     system,
     tim1::Pwm100Hz,
-    time::{self, MillisecondTick},
+    time::MillisecondTick,
     usart::{RxPoll, Uart1Ready},
     ws2812,
 };
 use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, Pin, PortConfig};
 use hk32f030m::{AhbClocks, AlternateFunction, Apb2Clocks, OutputSpeed, OutputType, PinMode, Pull};
-use lcm_core::MAX_FRAME;
+use lcm_core::{Headlight, HeadlightDrive, MAX_FRAME};
 use vesc_protocol::push_short_frame_byte;
 
 #[cfg(any(
@@ -119,6 +118,17 @@ pub type HeadlightRev = ActiveHigh<BoardOutput<GPIOC_BASE, 6>>;
 /// Forward headlight/taillight direction output on `PC7`.
 pub type HeadlightFwd = ActiveHigh<BoardOutput<GPIOC_BASE, 7>>;
 
+/// Zero-sized peripheral capabilities initialized once by [`init_loader_hardware`].
+#[derive(Debug)]
+pub struct LoaderPeripherals {
+    /// Free-running 1 ms `SysTick` timer.
+    pub tick: MillisecondTick,
+    /// Polled `USART1` (`115200` 8N1).
+    pub uart1: Uart1Ready,
+    /// `TIM1_CH2N` 100 Hz inverted headlight PWM (`PB4 AF3`).
+    pub pwm: Pwm100Hz,
+}
+
 const PA1: Pin<GPIOA_BASE, 1> = Pin::new(); // status LED (active-low)
 const PA2: Pin<GPIOA_BASE, 2> = Pin::new(); // power latch (active-high)
 const PC5: Pin<GPIOC_BASE, 5> = Pin::new(); // charge MOSFET (strictly LOW)
@@ -185,15 +195,14 @@ const _: () = {
     assert!(size_of::<HeadlightRev>() == 0);
     assert!(size_of::<HeadlightFwd>() == 0);
     assert!(size_of::<SelectedBoard>() == 0);
-    assert!(size_of::<LcmBoard>() == 0);
-    assert!(size_of::<AppPeripherals<PowerButton, StatusLed, Buzzer, MillisecondTick>>() == 0);
+    assert!(size_of::<LoaderPeripherals>() == 0);
 };
 
 /// `USART1` baud rate (`115200` 8N1).
 const USART1_BAUD: u32 = 115_200;
 
 /// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2N` brightness (`PB4`).
-pub fn set_headlights(level: i8) {
+pub fn set_headlights(pwm: &Pwm100Hz, level: Headlight) {
     // Keep each `GPIOC_BSRR` write in a separate non-inlined function so the
     // static Thumb-1 auditor always sees constant masks without bit 5 (`PC5`).
     #[inline(never)]
@@ -206,22 +215,18 @@ pub fn set_headlights(level: i8) {
     }
 
     gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
-    #[expect(
-        unsafe_code,
-        reason = "claim bootloader-initialized TIM1_CH2N PWM100Hz handle"
-    )]
-    // SAFETY: loader initializes `TIM1_CH2N` 100 Hz PWM before calling `set_headlights` or jumping to the app.
-    let pwm = unsafe { Pwm100Hz::inherited() };
-    if level == 0 {
-        pwm.set_legacy_floatwheel_percent(0);
-        return;
-    }
-    if level > 0 {
-        enable_forward();
-    } else {
-        enable_reverse();
-    }
-    pwm.set_legacy_floatwheel_percent(u16::from(level.unsigned_abs().min(100)));
+    let duty = match level.drive() {
+        HeadlightDrive::Off => 0,
+        HeadlightDrive::Forward(pct) => {
+            enable_forward();
+            u16::from(pct.get())
+        }
+        HeadlightDrive::Reverse(pct) => {
+            enable_reverse();
+            u16::from(pct.get())
+        }
+    };
+    pwm.set_legacy_floatwheel_percent(duty);
 }
 
 /// Bitbang 10 RGB pixels onto the `PD4` WS2812 status bar.
@@ -251,13 +256,18 @@ pub fn drain_rx(uart: &Uart1Ready) {
 ///
 /// Returns `false` if `TXE` stalls past `timeout_ms` ticks.
 #[inline(never)]
-pub fn write_bytes_timeout(uart: &Uart1Ready, bytes: &[u8], mut timeout_ms: u32) -> bool {
+pub fn write_bytes_timeout(
+    uart: &Uart1Ready,
+    tick: &MillisecondTick,
+    bytes: &[u8],
+    mut timeout_ms: u32,
+) -> bool {
     for &b in bytes {
         while !uart.try_write_byte(b) {
             if timeout_ms == 0 {
                 return false;
             }
-            if time::tick() {
+            if tick.tick() {
                 timeout_ms -= 1;
             }
         }
@@ -269,10 +279,10 @@ pub fn write_bytes_timeout(uart: &Uart1Ready, bytes: &[u8], mut timeout_ms: u32)
 /// petting `IWDG` so holding the button or an external rail past 3 s after
 /// shutdown cannot trigger a watchdog warm reboot.
 #[inline(always)]
-pub fn power_off() -> ! {
+pub fn power_off(pwm: &Pwm100Hz) -> ! {
     StatusLed::default().deactivate();
     Buzzer::default().deactivate();
-    set_headlights(0);
+    set_headlights(pwm, Headlight::OFF);
     PowerLatch::default().deactivate();
     loop {
         Watchdog::pet();
@@ -283,16 +293,18 @@ pub fn power_off() -> ! {
 /// Receive one short VESC frame (`0x02 <len> <payload> <crc16_be> 0x03`) from
 /// `USART1` within `timeout_ms` 1 ms SysTick ticks.
 #[inline(never)]
-pub fn receive_short_frame(buf: &mut [u8], mut timeout_ms: u32) -> Option<usize> {
+pub fn receive_short_frame(
+    uart: &Uart1Ready,
+    tick: &MillisecondTick,
+    buf: &mut [u8],
+    mut timeout_ms: u32,
+) -> Option<usize> {
     if buf.len() < vesc_protocol::SHORT_FRAME_OVERHEAD {
         return None;
     }
-    #[expect(unsafe_code, reason = "claim bootloader-initialized USART1 handle")]
-    // SAFETY: loader enables `USART1EN` and configures 8N1 TX+RX before calling `receive_short_frame` or jumping to the app.
-    let uart = unsafe { Uart1Ready::inherited() };
     let mut used = 0;
     while timeout_ms != 0 {
-        if time::tick() {
+        if tick.tick() {
             timeout_ms -= 1;
         }
         let byte = match uart.poll_rx() {
@@ -314,7 +326,7 @@ pub fn receive_short_frame(buf: &mut [u8], mut timeout_ms: u32) -> Option<usize>
 
 /// Cold-boot hardware initialization performed once by `lcm-loader` before
 /// consuming `gpio` via `lock_all_ports()` and jumping to an app slot.
-pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
+pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> (ResetCause, LoaderPeripherals) {
     system::disable_interrupts();
     let cause = clock::read_and_clear_reset_cause();
 
@@ -352,7 +364,7 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
     // PB4: TIM1_CH2N (AF3); PB5 (SWCLK) preserved and enforced at compile time.
     gpio.configure_afrl::<GPIOB_BASE, { PORT_B.afrl().clear() }, { PORT_B.afrl().set() }>();
     gpio.configure_moder::<GPIOB_BASE, { PORT_B.moder().clear() }, { PORT_B.moder().set() }>();
-    let _pwm = clocks.start_pwm100hz();
+    let pwm = clocks.start_pwm100hz();
 
     // PD1/PD6: USART1 (AF1); PD2/PD3: ADC1 (AF7 analog); PD4: WS2812 LOW.
     // PD5 (SWDIO) preserved and enforced at compile time.
@@ -363,17 +375,19 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
     );
     gpio.configure_moder::<GPIOD_BASE, { PORT_D.moder().clear() }, { PORT_D.moder().set() }>();
 
-    let _uart = clocks.start_uart1::<USART1_BAUD>();
-    let _tick = clocks.start_millisecond_tick();
-    cause
+    let uart1 = clocks.start_uart1::<USART1_BAUD>();
+    let tick = clocks.start_millisecond_tick();
+    (cause, LoaderPeripherals { tick, uart1, pwm })
 }
 
 /// Physical HK32F030M LCM platform adapter for [`App`].
-struct LcmBoard {
+struct LcmBoard<'a> {
     uart: Uart1Ready,
+    tick: &'a MillisecondTick,
+    pwm: Pwm100Hz,
 }
 
-impl AppPlatform for LcmBoard {
+impl AppPlatform for LcmBoard<'_> {
     #[inline(always)]
     fn pet_watchdog(&mut self) {
         Watchdog::pet();
@@ -387,15 +401,15 @@ impl AppPlatform for LcmBoard {
         timeout_ms: u32,
     ) -> Option<usize> {
         drain_rx(&self.uart);
-        if !write_bytes_timeout(&self.uart, request, TX_TIMEOUT_MS) {
+        if !write_bytes_timeout(&self.uart, self.tick, request, TX_TIMEOUT_MS) {
             return None;
         }
-        receive_short_frame(rx, timeout_ms)
+        receive_short_frame(&self.uart, self.tick, rx, timeout_ms)
     }
 
     #[inline(always)]
-    fn set_headlights(&mut self, level: i8) {
-        set_headlights(level);
+    fn set_headlights(&mut self, level: Headlight) {
+        set_headlights(&self.pwm, level);
     }
 
     #[inline(always)]
@@ -416,13 +430,15 @@ pub fn run_app() -> ! {
     let inherited = unsafe { InheritedPeripherals::from_bootloader() };
     let mut board = LcmBoard {
         uart: inherited.uart1,
+        tick: &inherited.tick,
+        pwm: inherited.pwm,
     };
     let mut frame = [0u8; MAX_FRAME];
     let mut io = AppPeripherals {
         button: PowerButton::default(),
         status_led: StatusLed::default(),
         buzzer: Buzzer::default(),
-        delay: inherited.tick,
+        delay: &inherited.tick,
     };
 
     let mut app = App::<SelectedBoard, BENCH_OTA>::new();
@@ -432,7 +448,7 @@ pub fn run_app() -> ! {
     loop {
         match app.step(&mut board, &mut io, &mut frame) {
             AppStep::Continue => {}
-            AppStep::Shutdown => power_off(),
+            AppStep::Shutdown => power_off(&board.pwm),
             AppStep::SoftReset => system::sys_reset(),
         }
     }

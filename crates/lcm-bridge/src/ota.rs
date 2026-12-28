@@ -1,15 +1,29 @@
 //! Buffered local UART OTA transfer state machine and 4 KiB slot buffer.
 
+use core::num::NonZeroU8;
+
 use lcm_protocol::recovery::{
     ImageVersion, PAGE_SIZE, PageIndex, RESPONSE_LEN, SLOT_SIZE, SlotId,
     encode_loader_response_into,
 };
 
-use crate::protocol::{
-    OtaArmError, OtaBeginError, OtaPageStatus, OtaState, RecoveryEvent, observed_from_request,
-};
+use crate::protocol::{OtaArmError, OtaPageStatus, OtaState, RecoveryEvent, observed_from_request};
 
 const UNSET_REQUEST_FIELD: u8 = 0xff;
+
+/// Monotonic OTA session generation counter preventing stale UART completions
+/// from mutating a newer transfer session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct SessionGen(u32);
+
+impl SessionGen {
+    const ZERO: Self = Self(0);
+
+    const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
 
 /// Most recent `lcm-loader` `REQUEST` header observed on the LCM UART (wire format).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,35 +66,32 @@ impl PageMask {
     }
 }
 
-/// Observed `lcm-loader` request diagnostic metadata before wire sentinel encoding.
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-struct ObservedRequest {
-    slot: u8,
-    page: u8,
-    version: u32,
-}
-
-impl ObservedRequest {
-    const fn to_wire(self) -> LastRequest {
-        LastRequest {
-            slot: self.slot,
-            page: self.page,
-            version: self.version,
-        }
-    }
-}
-
 /// Compact mutable OTA phase kept strictly separate from the 4 KiB `slot_buf`.
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum OtaPhase {
-    Idle { last_slot: SlotId },
-    Loading { image: ImageId, received: PageMask },
-    Armed { image: ImageId },
-    Sending { image: ImageId, pages_sent: u8 },
-    Done { image: ImageId, pages_sent: u8 },
-    Error { image: ImageId, pages_sent: u8 },
+    Idle {
+        last_slot: SlotId,
+    },
+    Loading {
+        image: ImageId,
+        received: PageMask,
+    },
+    Armed {
+        image: ImageId,
+    },
+    Sending {
+        image: ImageId,
+        pages_sent: NonZeroU8,
+    },
+    Done {
+        image: ImageId,
+        pages_sent: u8,
+    },
+    Error {
+        image: ImageId,
+        pages_sent: u8,
+    },
 }
 
 impl OtaPhase {
@@ -108,9 +119,8 @@ impl OtaPhase {
 
     const fn pages_sent(self) -> u8 {
         match self {
-            Self::Sending { pages_sent, .. }
-            | Self::Done { pages_sent, .. }
-            | Self::Error { pages_sent, .. } => pages_sent,
+            Self::Sending { pages_sent, .. } => pages_sent.get(),
+            Self::Done { pages_sent, .. } | Self::Error { pages_sent, .. } => pages_sent,
             Self::Idle { .. } | Self::Loading { .. } | Self::Armed { .. } => 0,
         }
     }
@@ -145,8 +155,8 @@ pub(crate) struct OtaSnapshot {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct OtaTransfer {
     phase: OtaPhase,
-    last_request: Option<ObservedRequest>,
-    generation: u32,
+    last_request: Option<LastRequest>,
+    generation: SessionGen,
     slot_buf: [u8; SLOT_SIZE],
 }
 
@@ -160,7 +170,7 @@ impl OtaTransfer {
                 last_slot: SlotId::A,
             },
             last_request: None,
-            generation: 0,
+            generation: SessionGen::ZERO,
             slot_buf: [0; SLOT_SIZE],
         }
     }
@@ -174,7 +184,7 @@ impl OtaTransfer {
                 last_slot: SlotId::A,
             },
             last_request: None,
-            generation: 0,
+            generation: SessionGen::ZERO,
             slot_buf: vescpkg_rs::init_zeroed_bytes(),
         })
     }
@@ -187,7 +197,7 @@ impl OtaTransfer {
 
     /// Return the current session generation counter.
     #[must_use]
-    pub(crate) const fn generation(&self) -> u32 {
+    pub(crate) const fn generation(&self) -> SessionGen {
         self.generation
     }
 
@@ -195,7 +205,7 @@ impl OtaTransfer {
     #[must_use]
     pub(crate) const fn snapshot(&self) -> OtaSnapshot {
         let last_request = match self.last_request {
-            Some(req) => req.to_wire(),
+            Some(req) => req,
             None => LastRequest::NONE,
         };
         OtaSnapshot {
@@ -212,38 +222,25 @@ impl OtaTransfer {
         self.phase = OtaPhase::Idle {
             last_slot: self.phase.slot(),
         };
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = self.generation.next();
     }
 
-    /// Begin receiving a 4 KiB slot image for `slot` (`0` or `1`) and non-zero `version`.
-    pub(crate) fn begin(&mut self, slot: u8, version: u32) -> Result<(), OtaBeginError> {
-        let Some(slot_id) = SlotId::try_from_u8(slot) else {
-            return Err(OtaBeginError::InvalidArgs);
-        };
-        let Some(nonzero_version) = ImageVersion::try_new(version) else {
-            return Err(OtaBeginError::InvalidArgs);
-        };
+    /// Begin receiving a 4 KiB slot image for a validated `slot` and non-zero `version`.
+    pub(crate) fn begin(&mut self, slot: SlotId, version: ImageVersion) {
         self.phase = OtaPhase::Loading {
-            image: ImageId {
-                slot: slot_id,
-                version: nonzero_version,
-            },
+            image: ImageId { slot, version },
             received: PageMask::EMPTY,
         };
-        self.generation = self.generation.wrapping_add(1);
-        Ok(())
+        self.generation = self.generation.next();
     }
 
     /// Store one 128-byte page into the buffered slot image while loading.
-    pub(crate) fn write_page(&mut self, page: u8, data: &[u8]) -> OtaPageStatus {
+    pub(crate) fn write_page(&mut self, page_index: PageIndex, data: &[u8]) -> OtaPageStatus {
         let OtaPhase::Loading {
             image,
             mut received,
         } = self.phase
         else {
-            return OtaPageStatus::Rejected;
-        };
-        let Some(page_index) = PageIndex::try_new(page) else {
             return OtaPageStatus::Rejected;
         };
         let Ok(page_bytes): Result<&[u8; PAGE_SIZE], _> = data.try_into() else {
@@ -303,7 +300,7 @@ impl OtaTransfer {
                 false
             }
             RecoveryEvent::InvalidRequest(raw) => {
-                self.last_request = Some(ObservedRequest {
+                self.last_request = Some(LastRequest {
                     slot: raw.slot,
                     page: raw.page,
                     version: raw.version,
@@ -316,7 +313,10 @@ impl OtaTransfer {
                         };
                     }
                     OtaPhase::Sending { image, pages_sent } => {
-                        self.phase = OtaPhase::Error { image, pages_sent };
+                        self.phase = OtaPhase::Error {
+                            image,
+                            pages_sent: pages_sent.get(),
+                        };
                     }
                     OtaPhase::Idle { .. }
                     | OtaPhase::Loading { .. }
@@ -327,14 +327,14 @@ impl OtaTransfer {
             }
             RecoveryEvent::Request(header) => {
                 let (slot, page, version) = observed_from_request(header);
-                self.last_request = Some(ObservedRequest {
+                self.last_request = Some(LastRequest {
                     slot,
                     page,
                     version,
                 });
                 let (image, pages_sent) = match self.phase {
                     OtaPhase::Armed { image } => (image, 0),
-                    OtaPhase::Sending { image, pages_sent } => (image, pages_sent),
+                    OtaPhase::Sending { image, pages_sent } => (image, pages_sent.get()),
                     OtaPhase::Idle { .. }
                     | OtaPhase::Loading { .. }
                     | OtaPhase::Done { .. }
@@ -355,7 +355,7 @@ impl OtaTransfer {
 
     /// Record a completed UART transmission of a recovery response for `generation`.
     /// Stale completions from an earlier session are ignored.
-    pub(crate) fn record_response_sent(&mut self, generation: u32) {
+    pub(crate) fn record_response_sent(&mut self, generation: SessionGen) {
         if self.generation != generation {
             return;
         }
@@ -363,7 +363,7 @@ impl OtaTransfer {
             OtaPhase::Armed { image } => {
                 self.phase = OtaPhase::Sending {
                     image,
-                    pages_sent: 1,
+                    pages_sent: NonZeroU8::MIN,
                 };
             }
             OtaPhase::Sending { image, pages_sent } => {
@@ -396,14 +396,22 @@ mod tests {
     };
     use vescpkg_rs::pin_init::PtrPinWith;
 
-    fn load_and_arm(ota: &mut OtaTransfer, slot: u8, version: u32, image: &[u8; SLOT_SIZE]) {
-        assert_eq!(ota.begin(slot, version), Ok(()));
+    fn page_idx(raw: u8) -> PageIndex {
+        PageIndex::try_new(raw).unwrap()
+    }
+
+    fn ver(raw: u32) -> ImageVersion {
+        ImageVersion::try_new(raw).unwrap()
+    }
+
+    fn load_and_arm(ota: &mut OtaTransfer, slot: SlotId, version: u32, image: &[u8; SLOT_SIZE]) {
+        ota.begin(slot, ver(version));
         for page in 0..PAGES_PER_SLOT {
-            let page_u8 = u8::try_from(page).unwrap();
+            let page_index = page_idx(u8::try_from(page).unwrap());
             let slice = &image[page * PAGE_SIZE..(page + 1) * PAGE_SIZE];
             assert_eq!(
-                ota.write_page(page_u8, slice),
-                OtaPageStatus::Accepted(PageIndex::try_new(page_u8).unwrap())
+                ota.write_page(page_index, slice),
+                OtaPageStatus::Accepted(page_index)
             );
         }
         assert_eq!(ota.arm(lcm_protocol::crc(image)), Ok(()));
@@ -411,25 +419,49 @@ mod tests {
 
     #[test]
     fn rejects_invalid_begin_arguments_without_changing_state() {
-        let mut ota = OtaTransfer::new();
-        assert_eq!(ota.begin(2, 1), Err(OtaBeginError::InvalidArgs));
-        assert_eq!(ota.begin(0, 0), Err(OtaBeginError::InvalidArgs));
-        assert_eq!(ota.snapshot().state, OtaState::Idle);
+        let mut state = crate::BridgeState::new();
+        let mut reply = [0_u8; 2];
+        assert_eq!(
+            crate::handle_command(&mut state, &[0x10, 2, 1, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(reply, [0x10, 1]);
+        assert_eq!(
+            crate::handle_command(&mut state, &[0x10, 0, 0, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(reply, [0x10, 1]);
+        assert_eq!(state.ota().snapshot().state, OtaState::Idle);
     }
 
     #[test]
     fn rejects_pages_when_idle_out_of_range_or_wrong_length() {
         let mut ota = OtaTransfer::new();
         let page = [0x11_u8; PAGE_SIZE];
-        assert_eq!(ota.write_page(0, &page), OtaPageStatus::Rejected);
+        assert_eq!(ota.write_page(page_idx(0), &page), OtaPageStatus::Rejected);
 
-        assert_eq!(ota.begin(0, 7), Ok(()));
-        assert_eq!(ota.write_page(32, &page), OtaPageStatus::Rejected);
+        ota.begin(SlotId::A, ver(7));
         assert_eq!(
-            ota.write_page(0, &page[..PAGE_SIZE - 1]),
+            ota.write_page(page_idx(0), &page[..PAGE_SIZE - 1]),
             OtaPageStatus::InvalidLength
         );
-        assert_eq!(ota.write_page(0, &[0_u8; 0]), OtaPageStatus::InvalidLength);
+        assert_eq!(
+            ota.write_page(page_idx(0), &[0_u8; 0]),
+            OtaPageStatus::InvalidLength
+        );
+
+        let mut state = crate::BridgeState::new();
+        let mut reply = [0_u8; 2];
+        assert_eq!(
+            crate::handle_command(&mut state, &[0x10, 0, 7, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(reply, [0x10, 0]);
+        assert_eq!(
+            crate::handle_command(&mut state, &[0x11, 32, 0xaa], &mut reply),
+            Some(2)
+        );
+        assert_eq!(reply, [0x11, 0xff]);
     }
 
     #[test]
@@ -437,15 +469,15 @@ mod tests {
         let mut ota = OtaTransfer::new();
         assert_eq!(ota.arm(0), Err(OtaArmError::NotLoading));
 
-        assert_eq!(ota.begin(1, 3), Ok(()));
+        ota.begin(SlotId::B, ver(3));
         assert_eq!(ota.arm(0), Err(OtaArmError::IncompletePages));
 
         let image = [0x42_u8; SLOT_SIZE];
         for page in 0..(PAGES_PER_SLOT - 1) {
-            let page_u8 = u8::try_from(page).unwrap();
+            let page_index = page_idx(u8::try_from(page).unwrap());
             assert_eq!(
-                ota.write_page(page_u8, &image[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]),
-                OtaPageStatus::Accepted(PageIndex::try_new(page_u8).unwrap())
+                ota.write_page(page_index, &image[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]),
+                OtaPageStatus::Accepted(page_index)
             );
         }
         assert_eq!(
@@ -454,8 +486,8 @@ mod tests {
         );
 
         assert_eq!(
-            ota.write_page(31, &image[31 * PAGE_SIZE..]),
-            OtaPageStatus::Accepted(PageIndex::try_new(31).unwrap())
+            ota.write_page(page_idx(31), &image[31 * PAGE_SIZE..]),
+            OtaPageStatus::Accepted(page_idx(31))
         );
         let bad_crc = lcm_protocol::crc(&image) ^ 0x0001;
         assert_eq!(ota.arm(bad_crc), Err(OtaArmError::CrcMismatch));
@@ -469,7 +501,7 @@ mod tests {
     fn transitions_to_error_on_wrong_slot_or_invalid_page_request() {
         let image = [0xab_u8; SLOT_SIZE];
         let mut ota = OtaTransfer::new();
-        load_and_arm(&mut ota, 1, 5, &image);
+        load_and_arm(&mut ota, SlotId::B, 5, &image);
 
         let mut reply = [0_u8; RESPONSE_LEN];
         assert!(!ota.handle_recovery_event(
@@ -492,7 +524,7 @@ mod tests {
         );
 
         // Invalid page index (>= 32) also transitions to Error.
-        load_and_arm(&mut ota, 0, 6, &image);
+        load_and_arm(&mut ota, SlotId::A, 6, &image);
         assert!(!ota.handle_recovery_event(
             RecoveryEvent::InvalidRequest(RawHeader {
                 slot: 0,
@@ -517,7 +549,7 @@ mod tests {
             (u32::MAX, Some(1)),
             (0x8000_0001, Some(1)),
         ] {
-            load_and_arm(&mut ota, 1, candidate, &image);
+            load_and_arm(&mut ota, SlotId::B, candidate, &image);
             assert!(
                 !ota.handle_recovery_event(
                     RecoveryEvent::Request(RequestHeader {
@@ -533,7 +565,7 @@ mod tests {
         }
 
         // Valid RFC 1982 wraparound (u32::MAX -> 1) is accepted.
-        load_and_arm(&mut ota, 1, 1, &image);
+        load_and_arm(&mut ota, SlotId::B, 1, &image);
         assert!(ota.handle_recovery_event(
             RecoveryEvent::Request(RequestHeader {
                 slot: SlotId::B,
@@ -549,7 +581,7 @@ mod tests {
     fn ignores_confirm_with_mismatched_version_or_slot() {
         let image = [0xcd_u8; SLOT_SIZE];
         let mut ota = OtaTransfer::new();
-        load_and_arm(&mut ota, 1, 9, &image);
+        load_and_arm(&mut ota, SlotId::B, 9, &image);
 
         let mut reply = [0_u8; RESPONSE_LEN];
         assert!(!ota.handle_recovery_event(
@@ -615,10 +647,10 @@ mod tests {
     fn previous_complete_upload_and_matching_crc_cannot_arm_new_session() {
         let mut ota = OtaTransfer::new();
         let prev_image = [0x3c_u8; SLOT_SIZE];
-        load_and_arm(&mut ota, 0, 1, &prev_image);
+        load_and_arm(&mut ota, SlotId::A, 1, &prev_image);
 
         // Starting a new session clears the page mask even though slot_buf still holds prev_image.
-        assert_eq!(ota.begin(1, 2), Ok(()));
+        ota.begin(SlotId::B, ver(2));
         assert_eq!(ota.snapshot().state, OtaState::Loading);
         assert_eq!(
             ota.arm(lcm_protocol::crc(&prev_image)),
@@ -643,11 +675,11 @@ mod tests {
     fn repeating_one_page_cannot_complete_mask() {
         let mut ota = OtaTransfer::new();
         let page0 = [0x77_u8; PAGE_SIZE];
-        assert_eq!(ota.begin(0, 4), Ok(()));
+        ota.begin(SlotId::A, ver(4));
         for _ in 0..PAGES_PER_SLOT {
             assert_eq!(
-                ota.write_page(0, &page0),
-                OtaPageStatus::Accepted(PageIndex::try_new(0).unwrap())
+                ota.write_page(page_idx(0), &page0),
+                OtaPageStatus::Accepted(page_idx(0))
             );
         }
         assert_eq!(
@@ -662,15 +694,15 @@ mod tests {
         let crc = lcm_protocol::crc(&image);
         for missing in 0..PAGES_PER_SLOT {
             let mut ota = OtaTransfer::new();
-            assert_eq!(ota.begin(0, 10), Ok(()));
+            ota.begin(SlotId::A, ver(10));
             for page in 0..PAGES_PER_SLOT {
                 if page == missing {
                     continue;
                 }
-                let page_u8 = u8::try_from(page).unwrap();
+                let page_index = page_idx(u8::try_from(page).unwrap());
                 assert_eq!(
-                    ota.write_page(page_u8, &image[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]),
-                    OtaPageStatus::Accepted(PageIndex::try_new(page_u8).unwrap())
+                    ota.write_page(page_index, &image[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]),
+                    OtaPageStatus::Accepted(page_index)
                 );
             }
             assert_eq!(
@@ -685,7 +717,7 @@ mod tests {
     fn stale_generation_completion_does_not_advance_new_session() {
         let image = [0x21_u8; SLOT_SIZE];
         let mut ota = OtaTransfer::new();
-        load_and_arm(&mut ota, 1, 5, &image);
+        load_and_arm(&mut ota, SlotId::B, 5, &image);
         let gen1 = ota.generation();
 
         let mut reply = [0_u8; RESPONSE_LEN];
@@ -702,7 +734,7 @@ mod tests {
         assert_eq!(ota.snapshot().pages_sent, 0);
 
         // Concurrent begin() advances generation and starts a new session.
-        load_and_arm(&mut ota, 0, 6, &image);
+        load_and_arm(&mut ota, SlotId::A, 6, &image);
         assert_ne!(ota.generation(), gen1);
         ota.record_response_sent(gen1);
         assert_eq!(ota.snapshot().state, OtaState::Armed);

@@ -4,12 +4,20 @@ use crate::firmware::dual_slot::{
     APP_MARKER, CODE_OFFSET, LOADER_MARKER, create_bundle, package, test_image, validate_bundle,
 };
 use lcm_protocol::recovery::{
-    APP_BODY_SIZE, KEY_OFFSET, Key, MANIFEST_HEADER_LEN, SLOT_SIZE, SLOTS_BASE, VECTORS_LEN,
-    provisioned, slot_base,
+    APP_BODY_SIZE, ImageVersion, KEY_OFFSET, MANIFEST_HEADER_LEN, ProvisionedKey, SLOT_SIZE,
+    SLOTS_BASE, VECTORS_LEN, provisioned, slot_base,
 };
 
-const TEST_KEY: Key = [0x42; 32];
+const TEST_KEY: [u8; 32] = [0x42; 32];
 const SLOT_B_OFFSET: usize = LOADER_SIZE + SLOT_SIZE;
+
+fn ver(n: u32) -> ImageVersion {
+    ImageVersion::try_new(n).unwrap()
+}
+
+fn test_key() -> ProvisionedKey {
+    ProvisionedKey::try_new(TEST_KEY).unwrap()
+}
 
 fn hex_record(addr: u16, rec_type: u8, data: &[u8]) -> String {
     let mut bytes = vec![u8::try_from(data.len()).unwrap()];
@@ -115,15 +123,15 @@ fn bundle_round_trips_and_validates_layout() {
     let a = test_image(SLOTS_BASE, *APP_MARKER, 256);
     let b = test_image(slot_base(1), *APP_MARKER, 288);
 
-    let image = create_bundle(&loader, 7, &a, &b).unwrap();
+    let image = create_bundle(&loader, ver(7), &a, &b).unwrap();
     assert_eq!(image.len(), FLASH_SIZE);
     assert_eq!(&image[..loader.len()], loader.as_slice());
     assert!(image[loader.len()..KEY_OFFSET].iter().all(|&x| x == 0xff));
     assert!(image[SLOT_B_OFFSET..FLASH_SIZE].iter().all(|&x| x == 0xff));
 
     let key = validate_bundle(&image).unwrap();
-    assert!(provisioned(key));
-    let expected = package(key, 7, &a, &b).unwrap();
+    assert!(provisioned(key.as_bytes()));
+    let expected = package(&key, ver(7), &a, &b).unwrap();
     assert_eq!(&image[LOADER_SIZE..SLOT_B_OFFSET], &expected[0]);
     assert!(
         image[LOADER_SIZE + a.len()..LOADER_SIZE + APP_BODY_SIZE]
@@ -144,39 +152,39 @@ fn bundle_rejects_bad_loader_and_version() {
     let b = test_image(slot_base(1), *APP_MARKER, 256);
     let code_off = u32::try_from(CODE_OFFSET).unwrap();
 
-    assert!(create_bundle(&loader, 0, &a, &b).is_err());
-    assert!(create_bundle(&loader[..CODE_OFFSET], 1, &a, &b).is_err());
+    assert!(ImageVersion::try_new(0).is_none());
+    assert!(create_bundle(&loader[..CODE_OFFSET], ver(1), &a, &b).is_err());
     assert!(
         create_bundle(
             &test_image(FLASH_BASE, *LOADER_MARKER, KEY_OFFSET + 1),
-            1,
+            ver(1),
             &a,
             &b
         )
         .is_err()
     );
-    assert!(create_bundle(&test_image(FLASH_BASE, *APP_MARKER, 256), 1, &a, &b).is_err());
+    assert!(create_bundle(&test_image(FLASH_BASE, *APP_MARKER, 256), ver(1), &a, &b).is_err());
 
     let mut bad_msp = loader.clone();
     bad_msp[..4].copy_from_slice(&(INITIAL_MSP + 4).to_le_bytes());
-    assert!(create_bundle(&bad_msp, 1, &a, &b).is_err());
+    assert!(create_bundle(&bad_msp, ver(1), &a, &b).is_err());
 
     let mut non_thumb = loader.clone();
     non_thumb[4..8].copy_from_slice(&(FLASH_BASE + code_off).to_le_bytes());
-    assert!(create_bundle(&non_thumb, 1, &a, &b).is_err());
+    assert!(create_bundle(&non_thumb, ver(1), &a, &b).is_err());
 
     let mut in_marker = loader.clone();
     in_marker[4..8].copy_from_slice(&(FLASH_BASE + code_off - 1).to_le_bytes());
-    assert!(create_bundle(&in_marker, 1, &a, &b).is_err());
+    assert!(create_bundle(&in_marker, ver(1), &a, &b).is_err());
 
     let mut past_end = loader.clone();
     past_end[4..8]
         .copy_from_slice(&(FLASH_BASE + u32::try_from(loader.len()).unwrap() + 1).to_le_bytes());
-    assert!(create_bundle(&past_end, 1, &a, &b).is_err());
+    assert!(create_bundle(&past_end, ver(1), &a, &b).is_err());
 
     let mut bad_fault = loader;
     bad_fault[8..12].copy_from_slice(&0u32.to_le_bytes());
-    assert!(create_bundle(&bad_fault, 1, &a, &b).is_err());
+    assert!(create_bundle(&bad_fault, ver(1), &a, &b).is_err());
 }
 
 #[test]
@@ -186,25 +194,26 @@ fn package_rejects_swapped_slots_bad_marker_and_key() {
     let b = test_image(slot_base(1), *APP_MARKER, 256);
     let code_off = u32::try_from(CODE_OFFSET).unwrap();
 
-    assert!(package(&[0; 32], 1, &a, &b).is_err());
-    assert!(package(&[0xff; 32], 1, &a, &b).is_err());
-    assert!(package(&TEST_KEY, 0, &a, &b).is_err());
-    assert!(package(&TEST_KEY, 1, &b, &a).is_err());
-    assert!(package(&TEST_KEY, 1, &loader, &b).is_err());
+    assert!(ProvisionedKey::try_new([0; 32]).is_none());
+    assert!(ProvisionedKey::try_new([0xff; 32]).is_none());
+    assert!(ImageVersion::try_new(0).is_none());
+    let key = test_key();
+    assert!(package(&key, ver(1), &b, &a).is_err());
+    assert!(package(&key, ver(1), &loader, &b).is_err());
     assert!(
         package(
-            &TEST_KEY,
-            1,
+            &key,
+            ver(1),
             &a,
             &test_image(slot_base(1), *APP_MARKER, APP_BODY_SIZE + 1)
         )
         .is_err()
     );
-    assert!(package(&TEST_KEY, 1, &a[..CODE_OFFSET], &b).is_err());
+    assert!(package(&key, ver(1), &a[..CODE_OFFSET], &b).is_err());
 
     let mut bad_fault = b.clone();
     bad_fault[8..12].copy_from_slice(&(SLOTS_BASE + code_off + 1).to_le_bytes());
-    assert!(package(&TEST_KEY, 1, &a, &bad_fault).is_err());
+    assert!(package(&key, ver(1), &a, &bad_fault).is_err());
 }
 
 #[test]
@@ -212,8 +221,8 @@ fn validate_rejects_noncanonical_slot_a_or_dirty_slot_b() {
     let loader = test_image(FLASH_BASE, *LOADER_MARKER, 256);
     let a = test_image(SLOTS_BASE, *APP_MARKER, 256);
     let b = test_image(slot_base(1), *APP_MARKER, 256);
-    let good = create_bundle(&loader, 1, &a, &b).unwrap();
-    let key = *validate_bundle(&good).unwrap();
+    let good = create_bundle(&loader, ver(1), &a, &b).unwrap();
+    let key = validate_bundle(&good).unwrap();
 
     assert!(validate_bundle(&good[..FLASH_SIZE - 1]).is_err());
     assert!(validate_bundle(&[good.as_slice(), &[0xff]].concat()).is_err());
@@ -235,7 +244,7 @@ fn validate_rejects_noncanonical_slot_a_or_dirty_slot_b() {
     assert!(validate_bundle(&dirty_b).is_err());
 
     let mut populated_b = good.clone();
-    let slot_b = package(&key, 2, &a, &b).unwrap()[1];
+    let slot_b = package(&key, ver(2), &a, &b).unwrap()[1];
     populated_b[SLOT_B_OFFSET..FLASH_SIZE].copy_from_slice(&slot_b);
     assert!(validate_bundle(&populated_b).is_err());
 

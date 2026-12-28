@@ -2,8 +2,9 @@
 
 use super::package_slots;
 use crate::programmer::{ble, uart};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand};
+use lcm_protocol::recovery::{ImageVersion, SlotId};
 use std::path::PathBuf;
 use vescpkg_client::DeviceArgs;
 
@@ -60,23 +61,16 @@ pub struct BleOtaArgs {
 pub(crate) fn run(args: OtaArgs) -> Result<()> {
     match args.command {
         OtaCommand::Ble(ble_args) => {
+            let slot = SlotId::try_from_u8(ble_args.slot).context("slot must be 0 or 1")?;
+            let version = ImageVersion::try_new(ble_args.version)
+                .context("image version must be non-zero")?;
             let target = ble_args
                 .device
                 .try_into_target()
                 .map_err(|err| anyhow!("invalid VESC device target: {err}"))?;
-            let (_, images) = package_slots(
-                &ble_args.bundle,
-                ble_args.version,
-                &ble_args.app_a,
-                &ble_args.app_b,
-            )?;
-            ble::update(
-                &target,
-                ble_args.slot,
-                ble_args.version,
-                &images,
-                !ble_args.no_reboot,
-            )?;
+            let (_, images) =
+                package_slots(&ble_args.bundle, version, &ble_args.app_a, &ble_args.app_b)?;
+            ble::update(&target, slot, version, &images, !ble_args.no_reboot)?;
         }
         OtaCommand::Uart {
             bundle,
@@ -85,6 +79,8 @@ pub(crate) fn run(args: OtaArgs) -> Result<()> {
             app_b,
             port,
         } => {
+            let version =
+                ImageVersion::try_new(version).context("image version must be non-zero")?;
             let (key, images) = package_slots(&bundle, version, &app_a, &app_b)?;
             uart::update(&port, &key, &images)?;
             println!("Loader reported installation. Verify the running board separately.");

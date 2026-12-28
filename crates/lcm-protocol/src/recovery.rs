@@ -127,6 +127,33 @@ const _: () = assert!(FLASH_SIZE == LOADER_SIZE + 2 * SLOT_SIZE);
 type Auth = Hmac<Sha256>;
 /// Device-specific 32-byte HMAC key provisioned into the loader. Never send over UART.
 pub type Key = [u8; 32];
+
+/// Validated 32-byte device HMAC key proven to be neither blank (`0x00`) nor
+/// erased (`0xaa` / `0xff`).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProvisionedKey(Key);
+
+impl ProvisionedKey {
+    /// Construct a validated key if `key` passes [`provisioned`].
+    #[must_use]
+    pub fn try_new(key: Key) -> Option<Self> {
+        provisioned(&key).then_some(Self(key))
+    }
+
+    /// Borrow the underlying 32-byte key material.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &Key {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for ProvisionedKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ProvisionedKey([REDACTED])")
+    }
+}
+
 /// Full contents of both 4 KiB application slots (slot 0 = A, slot 1 = B).
 pub type Slots = [[u8; SLOT_SIZE]; 2];
 
@@ -149,7 +176,7 @@ pub use layout::{
 pub use manifest::{
     BootCandidates, ManifestView, PendingManifest, SlotView, VerifiedSlot, inspect_slots,
 };
-pub use transfer::{Installed, Step, Transfer};
+pub use transfer::{Step, Transfer};
 
 #[inline(always)]
 fn read_u32_le_from_array<const N: usize, const OFFSET: usize>(bytes: &[u8; N]) -> u32 {
@@ -235,7 +262,7 @@ pub trait Storage {
     fn slots(&self) -> &Slots;
     /// Erase, program, and read back one [`PAGE_SIZE`]-byte page.
     /// Returns `false` on any write or readback error.
-    fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool;
+    fn replace(&mut self, slot: SlotId, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool;
 }
 
 #[cfg(not(target_os = "none"))]

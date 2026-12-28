@@ -2,7 +2,7 @@ use super::*;
 use crate::signal::{ActiveHigh, ActiveLow};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
-use lcm_core::{Adv2, PintV};
+use lcm_core::{Adv2, Headlight, PintV};
 use vesc_protocol::seal_short_frame;
 
 struct FakePin {
@@ -65,7 +65,7 @@ struct FakePlatform {
     next_reply: Option<[u8; MAX_FRAME]>,
     next_reply_len: usize,
     pets: usize,
-    headlight: i8,
+    headlight: Headlight,
     pixels: [[u8; 3]; 10],
 }
 
@@ -94,7 +94,7 @@ impl AppPlatform for FakePlatform {
         Some(self.next_reply_len)
     }
 
-    fn set_headlights(&mut self, level: i8) {
+    fn set_headlights(&mut self, level: Headlight) {
         self.headlight = level;
     }
 
@@ -134,7 +134,7 @@ fn short_click_toggles_headlights_and_standby_bar_moves() {
 
     // Idle standby: headlights at 25%, first pixel lit, status LED on (active-low).
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-    assert_eq!(plat.headlight, 25);
+    assert_eq!(plat.headlight.signed_percent(), 25);
     assert_eq!(plat.pixels[0], [0, 32, 24]);
     assert!(!io.status_led.inner().high);
 
@@ -144,7 +144,7 @@ fn short_click_toggles_headlights_and_standby_bar_moves() {
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
     io.button.inner_mut().high = true;
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-    assert_eq!(plat.headlight, 0);
+    assert_eq!(plat.headlight.signed_percent(), 0);
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
     let mut buzzer_states = [false; 20];
     for slot in &mut buzzer_states {
         assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-        assert_eq!(plat.headlight, -80);
+        assert_eq!(plat.headlight.signed_percent(), -80);
         assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
         assert_eq!(plat.pixels[9], [0, 0, 0]);
         *slot = io.buzzer.inner().high;
@@ -223,20 +223,27 @@ fn buzzer_sequencer_plays_all_melody_bitmasks_msb_first() {
         BuzzerPattern::DANGER,
         BuzzerPattern::FAULT,
     ] {
-        let mut seq = BuzzerSequencer::new();
-        assert!(seq.is_idle());
-        assert!(!seq.next_bit());
-
-        seq.trigger(pattern);
-        assert!(!seq.is_idle());
+        let mut melody = Some(ActiveMelody::new(pattern));
         let mut actual = 0u16;
         for _ in 0..16 {
-            actual = (actual << 1) | u16::from(seq.next_bit());
+            let active = melody.take().expect("melody should still be active");
+            let (on, next) = active.step();
+            actual = (actual << 1) | u16::from(on);
+            melody = next;
         }
         assert_eq!(actual, pattern.0, "melody mismatch for {pattern:?}");
-        assert!(seq.is_idle());
-        assert!(!seq.next_bit());
+        assert!(melody.is_none());
     }
+
+    let mut controller = BuzzerController::new();
+    assert!(!controller.step(None, false));
+
+    let mut danger = 0u16;
+    for _ in 0..16 {
+        danger = (danger << 1) | u16::from(controller.step(Some(AlarmTone::Danger), true));
+    }
+    assert_eq!(danger, BuzzerPattern::DANGER.0);
+    assert!(!controller.step(None, false));
 }
 
 #[test]
@@ -258,7 +265,7 @@ fn short_click_plays_ack_melody_then_returns_silent() {
         assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
         *slot = io.buzzer.inner().high;
     }
-    assert_eq!(plat.headlight, 0);
+    assert_eq!(plat.headlight.signed_percent(), 0);
     assert!(bits[0]);
     assert!(bits[1]);
     assert_eq!(bits[2..], [false; 16]);
@@ -284,7 +291,7 @@ fn motor_fault_loops_fault_pattern_and_preempts_duty_danger() {
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
     io.button.inner_mut().high = true;
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-    assert_eq!(plat.headlight, 0);
+    assert_eq!(plat.headlight.signed_percent(), 0);
     assert!(!io.buzzer.inner().high); // bit 4 of 0xF0F0
 
     // Motor fault preempts DANGER and loops FAULT (0xAAAF).
@@ -321,20 +328,20 @@ fn stale_telemetry_falls_back_to_standby_bar_after_timeout() {
     // Seed live riding telemetry first.
     plat.set_reply(&riding_reply(95, 1500, 0, [75, 15, 100]));
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-    assert_eq!(plat.headlight, 75);
+    assert_eq!(plat.headlight.signed_percent(), 75);
     assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
 
     // Drop replies: 19 missed polls retain the last rendered telemetry.
     plat.next_reply = None;
     for _ in 0..(STALE_TIMEOUT_TICKS - 1) {
         assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-        assert_eq!(plat.headlight, 75);
+        assert_eq!(plat.headlight.signed_percent(), 75);
         assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
     }
 
     // The 20th missed poll switches back to the soft standby bar and headlight level.
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-    assert_eq!(plat.headlight, STANDBY_HEADLIGHT_PCT);
+    assert_eq!(plat.headlight, STANDBY_HEADLIGHT);
     assert!(!io.buzzer.inner().high);
     assert_eq!(
         plat.pixels
@@ -403,12 +410,12 @@ fn explicit_disabled_reply_switches_to_standby_immediately() {
 
     plat.set_reply(&riding_reply(95, 1500, 0, [75, 15, 100]));
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-    assert_eq!(plat.headlight, 75);
+    assert_eq!(plat.headlight.signed_percent(), 75);
     assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
 
     plat.set_reply(&disabled_reply());
     assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
-    assert_eq!(plat.headlight, STANDBY_HEADLIGHT_PCT);
+    assert_eq!(plat.headlight, STANDBY_HEADLIGHT);
     assert!(!io.buzzer.inner().high);
     assert_eq!(
         plat.pixels

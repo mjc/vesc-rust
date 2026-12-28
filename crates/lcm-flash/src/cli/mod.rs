@@ -9,7 +9,7 @@ use crate::firmware::{self, audit};
 use crate::programmer::{self, swd};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use lcm_protocol::recovery::{Key, Slots, slot_base};
+use lcm_protocol::recovery::{ImageVersion, ProvisionedKey, SlotId, Slots};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -141,9 +141,9 @@ fn dispatch(command: Command) -> Result<()> {
 
 fn run_audit(args: &AuditArgs) -> Result<()> {
     if let Some(slot_idx) = args.slot {
-        ensure!(slot_idx <= 1, "slot must be 0 or 1");
+        let slot = SlotId::try_from_u8(slot_idx).context("slot must be 0 or 1")?;
         let raw = read_file(&args.image)?;
-        audit::verify_binary(audit::Policy::App, slot_base(slot_idx), &raw)?;
+        audit::verify_binary(audit::Policy::App, slot.base(), &raw)?;
         println!(
             "App audit passed for slot {slot_idx} ({} bytes). SHA-256 {}",
             raw.len(),
@@ -212,15 +212,15 @@ pub(crate) fn read_full_flash(path: &Path) -> Result<Vec<u8>> {
 
 pub(crate) fn package_slots(
     bundle_path: &Path,
-    version: u32,
+    version: ImageVersion,
     app_a: &Path,
     app_b: &Path,
-) -> Result<(Key, Slots)> {
+) -> Result<(ProvisionedKey, Slots)> {
     let bytes = read_full_flash(bundle_path)?;
     let key = firmware::dual_slot::validate_bundle(&bytes)?;
     let images =
-        firmware::dual_slot::package(key, version, &read_file(app_a)?, &read_file(app_b)?)?;
-    Ok((*key, images))
+        firmware::dual_slot::package(&key, version, &read_file(app_a)?, &read_file(app_b)?)?;
+    Ok((key, images))
 }
 
 #[cfg(test)]

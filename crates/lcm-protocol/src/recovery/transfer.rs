@@ -3,7 +3,7 @@
 use super::{
     CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_DATA_OFFSET, Key, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN,
     Storage,
-    frame::{Confirmation, encode_confirmation_into, encode_raw_header_into, match_response_page},
+    frame::{Confirmation, encode_raw_header_into, match_response_page},
     layout::{BodyPage, ImageVersion, PageIndex, RequestedPage, SlotId},
     manifest::{
         BootCandidates, PendingManifest, SlotView, inspect_slots, parse_manifest_header,
@@ -16,14 +16,14 @@ use super::{
 use super::{FRAME_PREFIX_OFFSET, FRAME_TAG_OFFSET, authenticated, provisioned};
 
 /// Outcome of feeding one host response frame into [`Transfer::accept`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// Damaged or unexpected frame; repeat the current request.
     Retry,
     /// Accepted; request the next page.
     Next,
     /// All pages written, read back, and manifest committed.
-    Installed,
+    Installed(Confirmation),
     /// Flash write or post-write verification failed.
     Failed,
 }
@@ -49,48 +49,6 @@ pub struct Transfer {
     phase: Phase,
 }
 
-/// Proof handle returned by [`Transfer::installed`] after commit and readback succeed.
-pub struct Installed<'a> {
-    destination: SlotId,
-    version: ImageVersion,
-    _session: &'a Transfer,
-}
-
-impl Installed<'_> {
-    /// Return the destination slot that was committed and verified.
-    #[must_use]
-    pub const fn slot(&self) -> SlotId {
-        self.destination
-    }
-
-    /// Return the newly committed non-zero image version.
-    #[must_use]
-    pub const fn version(&self) -> ImageVersion {
-        self.version
-    }
-
-    /// Write a CRC-framed 48-byte completion frame into `out`.
-    ///
-    /// Tag bytes are zeroed because the bootloader omits HMAC.
-    pub fn confirm_into(&self, out: &mut [u8; CONFIRM_LEN]) {
-        encode_confirmation_into(
-            Confirmation {
-                slot: self.destination,
-                version: self.version,
-            },
-            out,
-        );
-    }
-
-    /// Build a CRC-framed 48-byte completion frame.
-    #[must_use]
-    pub fn confirm(&self) -> [u8; CONFIRM_LEN] {
-        let mut out = [0u8; CONFIRM_LEN];
-        self.confirm_into(&mut out);
-        out
-    }
-}
-
 enum AcceptOutcome {
     Done(Step),
     Commit(ImageVersion),
@@ -104,7 +62,7 @@ fn commit_manifest(
     scratch: &mut [u8; PAGE_SIZE],
 ) -> bool {
     manifest.write_commit_page(scratch);
-    flash.replace(slot.as_u8(), PageIndex::MANIFEST.as_u8(), scratch)
+    flash.replace(slot, PageIndex::MANIFEST, scratch)
 }
 
 impl Transfer {
@@ -134,11 +92,16 @@ impl Transfer {
         if !provisioned(key) {
             return None;
         }
-        let (destination, previous, protected_version) = match inspect_slots(key, slots) {
-            BootCandidates::Empty => (SlotId::A, None, None),
-            BootCandidates::One(active) => (active.id().other(), Some(active.version()), None),
-            BootCandidates::Two { primary, fallback } => match protected_slot {
-                Some(protected) => {
+        let (destination, previous, protected_version) =
+            match (inspect_slots(key, slots), protected_slot) {
+                (BootCandidates::Empty, _) => (SlotId::A, None, None),
+                (BootCandidates::One(active), _) => {
+                    (active.id().other(), Some(active.version()), None)
+                }
+                (BootCandidates::Two { primary, fallback }, None) => {
+                    (fallback.id(), Some(primary.version()), None)
+                }
+                (BootCandidates::Two { primary, fallback }, Some(protected)) => {
                     let protected_version = if protected == primary.id() {
                         primary.version()
                     } else {
@@ -150,9 +113,7 @@ impl Transfer {
                         Some(protected_version),
                     )
                 }
-                None => (fallback.id(), Some(primary.version()), None),
-            },
-        };
+            };
         Some(Self {
             destination,
             previous,
@@ -173,14 +134,13 @@ impl Transfer {
         self.previous
     }
 
-    /// Return a confirmation handle only after manifest commit and readback succeed.
+    /// Return the committed slot and version only after manifest commit and readback succeed.
     #[must_use]
-    pub const fn installed(&self) -> Option<Installed<'_>> {
+    pub const fn installed(&self) -> Option<Confirmation> {
         match self.phase {
-            Phase::Installed(version) => Some(Installed {
-                destination: self.destination,
+            Phase::Installed(version) => Some(Confirmation {
+                slot: self.destination,
                 version,
-                _session: self,
             }),
             Phase::AwaitManifest | Phase::Receiving { .. } | Phase::Failed => None,
         }
@@ -196,7 +156,7 @@ impl Transfer {
             Phase::Receiving { page, .. } => {
                 (page.as_u8(), ImageVersion::option_to_raw(self.previous))
             }
-            Phase::Installed(installed_version) => (DONE_PAGE_INDEX, installed_version.get()),
+            Phase::Installed(version) => (DONE_PAGE_INDEX, version.get()),
             Phase::Failed => (DONE_PAGE_INDEX, ImageVersion::option_to_raw(self.previous)),
         };
         let Some((hdr, _)) = out.split_first_chunk_mut::<FRAME_DATA_OFFSET>() else {
@@ -219,8 +179,8 @@ impl Transfer {
     pub fn confirm_into(&self, key: &Key, out: &mut [u8; CONFIRM_LEN]) -> bool {
         let _ = key;
         match self.installed() {
-            Some(installed) => {
-                installed.confirm_into(out);
+            Some(confirm) => {
+                confirm.encode_into(out);
                 true
             }
             None => false,
@@ -330,7 +290,7 @@ impl Transfer {
                 AcceptOutcome::Done(Step::Next)
             }
             Phase::Receiving { page, manifest } => {
-                if !flash.replace(self.destination.as_u8(), page.as_u8(), page_bytes) {
+                if !flash.replace(self.destination, page.as_page_index(), page_bytes) {
                     self.phase = Phase::Failed;
                     return AcceptOutcome::Done(Step::Failed);
                 }
@@ -338,12 +298,7 @@ impl Transfer {
                     *page = next_page;
                     return AcceptOutcome::Done(Step::Next);
                 }
-                let [slot_a, slot_b] = flash.slots();
-                let slot_bytes = match self.destination {
-                    SlotId::A => slot_a,
-                    SlotId::B => slot_b,
-                };
-                let body = SlotView::from_slot(slot_bytes).body();
+                let body = SlotView::from_slots(flash.slots(), self.destination).body();
                 let Some(version) = verify_pending(key, self.destination, body, manifest) else {
                     self.phase = Phase::Failed;
                     return AcceptOutcome::Done(Step::Failed);
@@ -378,7 +333,10 @@ impl Transfer {
             return Step::Failed;
         }
         self.phase = Phase::Installed(version);
-        Step::Installed
+        Step::Installed(Confirmation {
+            slot: self.destination,
+            version,
+        })
     }
 }
 

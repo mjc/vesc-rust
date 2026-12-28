@@ -1,10 +1,11 @@
 //! Canonical dual-slot geometry, page indices, and RFC 1982 image version types.
 
 use core::ops::Range;
+use hk32f030m::MainFlashPage;
 
 use super::{
-    APP_BODY_SIZE, DONE_PAGE_INDEX, PAGE_SIZE, PAGE_SIZE_U32, SLOT_SIZE, SLOT_SIZE_U32, SLOTS_BASE,
-    VERSION_HALF_SPACE,
+    APP_BODY_SIZE, DONE_PAGE_INDEX, LOADER_SIZE, PAGE_SIZE, PAGE_SIZE_U32, SLOT_SIZE,
+    SLOT_SIZE_U32, SLOTS_BASE, VERSION_HALF_SPACE,
 };
 
 /// Number of 128-byte pages in each 4 KiB application slot (`32`).
@@ -13,7 +14,9 @@ pub const PAGES_PER_SLOT: usize = SLOT_SIZE / PAGE_SIZE;
 pub const BODY_PAGES_PER_SLOT: usize = APP_BODY_SIZE / PAGE_SIZE;
 pub(crate) const MANIFEST_PAGE_INDEX: u8 = 31;
 const PAGES_PER_SLOT_U8: u8 = 32;
+const LOADER_PAGES_U8: u8 = 64;
 
+const _: () = assert!(LOADER_SIZE / PAGE_SIZE == 64 && LOADER_PAGES_U8 == 64);
 const _: () = assert!(PAGES_PER_SLOT == 32 && PAGES_PER_SLOT_U8 == 32);
 const _: () = assert!(BODY_PAGES_PER_SLOT == 31 && MANIFEST_PAGE_INDEX == 31);
 const _: () = assert!(APP_BODY_SIZE.is_multiple_of(PAGE_SIZE));
@@ -52,6 +55,24 @@ pub enum SlotId {
 }
 
 impl SlotId {
+    /// Return the statically validated 128-byte-aligned [`MainFlashPage`] for `page` in this slot.
+    #[must_use]
+    pub const fn flash_page(self, page: PageIndex) -> MainFlashPage {
+        // Masking with 31 (`0..32`, a no-op for every valid `PageIndex`) lets LLVM
+        // prove `index < 128` statically and elide the `None` branch on Cortex-M0.
+        let index = LOADER_PAGES_U8 + self.as_u8() * PAGES_PER_SLOT_U8 + (page.as_u8() & 31);
+        match MainFlashPage::from_index(index) {
+            Some(flash_page) => flash_page,
+            None => unreachable!(),
+        }
+    }
+
+    /// Return the base [`MainFlashPage`] of this slot's vector table (`page 0`).
+    #[must_use]
+    pub const fn base_page(self) -> MainFlashPage {
+        self.flash_page(PageIndex::FIRST)
+    }
+
     /// Decode a raw wire slot byte (`0` or `1`).
     #[must_use]
     pub const fn try_from_u8(raw: u8) -> Option<Self> {
@@ -92,10 +113,7 @@ impl SlotId {
     /// Return the flash base address for this slot.
     #[must_use]
     pub const fn base(self) -> u32 {
-        match self {
-            Self::A => SLOTS_BASE,
-            Self::B => SLOTS_BASE + SLOT_SIZE_U32,
-        }
+        SLOTS_BASE + widen_u8_to_u32(self.as_u8()) * SLOT_SIZE_U32
     }
 }
 
@@ -107,6 +125,9 @@ impl SlotId {
 pub struct PageIndex(u8);
 
 impl PageIndex {
+    /// First page in a slot (`0`).
+    pub const FIRST: Self = Self(0);
+
     /// Index of the manifest commit page (`31`).
     pub const MANIFEST: Self = Self(MANIFEST_PAGE_INDEX);
 
@@ -181,6 +202,9 @@ pub struct BodyPage(u8);
 impl BodyPage {
     /// First writable body page (`0`).
     pub const FIRST: Self = Self(0);
+
+    /// Last writable body page (`30`).
+    pub const LAST: Self = Self(MANIFEST_PAGE_INDEX - 1);
 
     /// Construct a writable body page index (`0..31`).
     #[must_use]

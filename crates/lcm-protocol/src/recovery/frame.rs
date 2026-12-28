@@ -58,6 +58,32 @@ pub struct Confirmation {
     pub version: ImageVersion,
 }
 
+impl Confirmation {
+    /// Write a CRC-framed 48-byte completion frame into `out`.
+    ///
+    /// Tag bytes are zeroed because the bootloader omits HMAC.
+    pub fn encode_into(self, out: &mut [u8; CONFIRM_LEN]) {
+        encode_confirmation_into(self, out);
+    }
+
+    /// Build a CRC-framed 48-byte completion frame.
+    #[must_use]
+    pub fn encode(self) -> [u8; CONFIRM_LEN] {
+        let mut out = [0u8; CONFIRM_LEN];
+        self.encode_into(&mut out);
+        out
+    }
+}
+
+/// Request header with validated slot and raw page byte (which may be `DONE_PAGE_INDEX`).
+#[cfg(not(target_os = "none"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ValidatedSlotHeader {
+    pub(crate) slot: SlotId,
+    pub(crate) page: u8,
+    pub(crate) previous: Option<ImageVersion>,
+}
+
 /// Parsed recovery frame emitted by `lcm-loader` over UART.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecoveryMessage {
@@ -313,17 +339,23 @@ pub fn decode_response(bytes: &[u8; RESPONSE_LEN]) -> Result<ResponseView<'_>, F
 }
 
 /// Validate framing, CRC-16, prefix, and slot on a 16-byte frame, returning the
-/// raw header without rejecting [`DONE_PAGE_INDEX`] or out-of-range page bytes.
+/// validated slot alongside the raw page byte (`0..=31` or [`DONE_PAGE_INDEX`]).
 #[cfg(not(target_os = "none"))]
-pub(crate) fn decode_raw_request(bytes: &[u8; REQUEST_LEN]) -> Result<RawHeader, FrameError> {
+pub(crate) fn decode_raw_request(
+    bytes: &[u8; REQUEST_LEN],
+) -> Result<ValidatedSlotHeader, FrameError> {
     let Some(payload) = verify_fixed_frame::<REQUEST_LEN, REQUEST_PAYLOAD_LEN>(bytes) else {
         return Err(FrameError::InvalidFraming);
     };
     let raw = parse_raw_header(payload)?;
-    if SlotId::try_from_u8(raw.slot).is_none() {
+    let Some(slot) = SlotId::try_from_u8(raw.slot) else {
         return Err(FrameError::InvalidSlot(raw));
-    }
-    Ok(raw)
+    };
+    Ok(ValidatedSlotHeader {
+        slot,
+        page: raw.page,
+        previous: ImageVersion::try_new(raw.version),
+    })
 }
 
 /// Validate framing, CRC-16, prefix, slot, page, and previous version on a
