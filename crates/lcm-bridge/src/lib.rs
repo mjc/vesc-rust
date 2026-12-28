@@ -135,12 +135,15 @@ impl Worker for LcmBridgeWorker {
             let action = ctx.with_state_mut(|state| {
                 state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
             })?;
-            if let TxAction::Recovery { generation } = action
-                && let Ok(written) = uart.write(&tx_buf)
-            {
-                let _ = ctx.with_state_mut(|state| {
-                    state.record_recovery_sent(generation, written);
-                });
+            match action {
+                TxAction::Recovery { generation } => {
+                    if let Ok(written) = uart.write(&tx_buf) {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_recovery_sent(generation, written);
+                        });
+                    }
+                }
+                TxAction::None | TxAction::Raw { .. } => {}
             }
         }
 
@@ -150,10 +153,13 @@ impl Worker for LcmBridgeWorker {
                 state.is_ota_active(),
             )
         })?;
-        if let TxAction::Raw { len } = raw_action
-            && let Some(bytes) = tx_buf.get(..usize::from(len))
-        {
-            Self::write_uart_and_count(uart, ctx, bytes);
+        match raw_action {
+            TxAction::Raw { len } => {
+                if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
+                    Self::write_uart_and_count(uart, ctx, bytes);
+                }
+            }
+            TxAction::None | TxAction::Recovery { .. } => {}
         }
 
         Some(if ota_active {

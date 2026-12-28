@@ -223,20 +223,27 @@ fn buzzer_sequencer_plays_all_melody_bitmasks_msb_first() {
         BuzzerPattern::DANGER,
         BuzzerPattern::FAULT,
     ] {
-        let mut seq = BuzzerSequencer::new();
-        assert!(seq.is_idle());
-        assert!(!seq.next_bit());
-
-        seq.trigger(pattern);
-        assert!(!seq.is_idle());
+        let mut melody = Some(ActiveMelody::new(pattern));
         let mut actual = 0u16;
         for _ in 0..16 {
-            actual = (actual << 1) | u16::from(seq.next_bit());
+            let active = melody.take().expect("melody should still be active");
+            let (on, next) = active.step();
+            actual = (actual << 1) | u16::from(on);
+            melody = next;
         }
         assert_eq!(actual, pattern.0, "melody mismatch for {pattern:?}");
-        assert!(seq.is_idle());
-        assert!(!seq.next_bit());
+        assert!(melody.is_none());
     }
+
+    let mut controller = BuzzerController::new();
+    assert!(!controller.step(None, false));
+
+    let mut danger = 0u16;
+    for _ in 0..16 {
+        danger = (danger << 1) | u16::from(controller.step(Some(AlarmTone::Danger), true));
+    }
+    assert_eq!(danger, BuzzerPattern::DANGER.0);
+    assert!(!controller.step(None, false));
 }
 
 #[test]

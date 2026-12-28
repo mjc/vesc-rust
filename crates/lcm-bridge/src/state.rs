@@ -1,9 +1,11 @@
 //! Shared bridge state between the UART polling worker and BLE app-data handler.
 
+use core::num::NonZeroU8;
+
 use lcm_protocol::recovery::RESPONSE_LEN;
 use vesc_protocol::ShortFrameDecoder;
 
-use crate::ota::OtaTransfer;
+use crate::ota::{OtaTransfer, SessionGen};
 use crate::protocol::{MAX_CAPTURED_FRAME, MAX_TX_CHUNK, RX_RING_CAP, RecoveryEvent, UartStatus};
 use crate::ring::RingBuffer;
 
@@ -54,7 +56,7 @@ impl CapturedFrame {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct PendingTx {
     buf: [u8; MAX_TX_CHUNK],
-    len: usize,
+    len: Option<NonZeroU8>,
 }
 
 impl PendingTx {
@@ -62,59 +64,51 @@ impl PendingTx {
     const fn new() -> Self {
         Self {
             buf: [0; MAX_TX_CHUNK],
-            len: 0,
+            len: None,
         }
     }
 
     fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(Self {
             buf: vescpkg_rs::init_zeroed_bytes(),
-            len: 0,
+            len: None,
         })
     }
 
-    fn queue(&mut self, bytes: &[u8]) -> Option<u8> {
-        if self.len != 0 || bytes.is_empty() || bytes.len() > MAX_TX_CHUNK {
+    fn queue(&mut self, bytes: &[u8]) -> Option<NonZeroU8> {
+        if self.len.is_some() {
             return None;
         }
-        let len_u8 = u8::try_from(bytes.len()).ok()?;
+        let len = u8::try_from(bytes.len()).ok().and_then(NonZeroU8::new)?;
         let dst = self.buf.get_mut(..bytes.len())?;
         dst.copy_from_slice(bytes);
-        self.len = bytes.len();
-        Some(len_u8)
+        self.len = Some(len);
+        Some(len)
     }
 
-    fn take_into(&mut self, out: &mut [u8; RESPONSE_LEN]) -> u8 {
-        let len = self.len;
-        if len == 0 {
-            return 0;
-        }
-        let Ok(len_u8) = u8::try_from(len) else {
-            self.len = 0;
-            return 0;
-        };
-        if let (Some(src), Some(dst)) = (self.buf.get(..len), out.get_mut(..len)) {
+    fn take_into(&mut self, out: &mut [u8; RESPONSE_LEN]) -> Option<NonZeroU8> {
+        let len = self.len.take()?;
+        let count = usize::from(len.get());
+        if let (Some(src), Some(dst)) = (self.buf.get(..count), out.get_mut(..count)) {
             dst.copy_from_slice(src);
         }
-        self.len = 0;
-        len_u8
+        Some(len)
     }
 
     #[cfg(test)]
     fn take(&mut self, out: &mut [u8; MAX_TX_CHUNK]) -> usize {
-        let len = self.len;
-        if len == 0 {
+        let Some(len) = self.len.take() else {
             return 0;
-        }
+        };
+        let len = usize::from(len.get());
         if let (Some(src), Some(dst)) = (self.buf.get(..len), out.get_mut(..len)) {
             dst.copy_from_slice(src);
         }
-        self.len = 0;
         len
     }
 
     fn clear(&mut self) {
-        self.len = 0;
+        self.len = None;
     }
 }
 
@@ -123,8 +117,8 @@ impl PendingTx {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum TxAction {
     None,
-    Recovery { generation: u32 },
-    Raw { len: u8 },
+    Recovery { generation: SessionGen },
+    Raw { len: NonZeroU8 },
 }
 
 /// Read-only snapshot of bridge status counters and latest captured frame for `CMD_STATUS`.
@@ -208,16 +202,18 @@ impl BridgeState {
     fn push_rx_byte_deferred(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> bool {
         self.rx_bytes = self.rx_bytes.wrapping_add(1);
         self.rx_ring.push(byte);
-        if let Ok(Some(frame)) = self.parser.push(byte) {
-            self.rx_frames = self.rx_frames.wrapping_add(1);
-            if self.last_frame.record(frame)
-                && let Some(event) =
-                    RecoveryEvent::parse_verified_short_frame(self.last_frame.as_slice())
-            {
-                return self.ota.handle_recovery_event(event, ota_reply);
-            }
-        }
-        false
+        let Ok(Some(frame)) = self.parser.push(byte) else {
+            return false;
+        };
+        self.rx_frames = self.rx_frames.wrapping_add(1);
+        let recorded = self.last_frame.record(frame);
+        let Some(event) = recorded
+            .then(|| RecoveryEvent::parse_verified_short_frame(self.last_frame.as_slice()))
+            .flatten()
+        else {
+            return false;
+        };
+        self.ota.handle_recovery_event(event, ota_reply)
     }
 
     /// Advance through `chunk[*offset..]` until a recovery response is prepared
@@ -245,7 +241,7 @@ impl BridgeState {
 
     /// Queue raw bytes to be sent to the LCM UART on the next worker tick.
     pub fn queue_tx(&mut self, bytes: &[u8]) -> Option<u8> {
-        self.pending_tx.queue(bytes)
+        self.pending_tx.queue(bytes).map(NonZeroU8::get)
     }
 
     pub(crate) fn set_uart_status(&mut self, status: UartStatus) {
@@ -258,17 +254,15 @@ impl BridgeState {
         }
     }
 
-    pub(crate) fn record_recovery_sent(&mut self, generation: u32, written: usize) {
+    pub(crate) fn record_recovery_sent(&mut self, generation: SessionGen, written: usize) {
         self.record_tx_bytes(written);
         self.ota.record_response_sent(generation);
     }
 
     pub(crate) fn take_pending_tx_action(&mut self, out: &mut [u8; RESPONSE_LEN]) -> TxAction {
-        let len = self.pending_tx.take_into(out);
-        if len > 0 {
-            TxAction::Raw { len }
-        } else {
-            TxAction::None
+        match self.pending_tx.take_into(out) {
+            Some(len) => TxAction::Raw { len },
+            None => TxAction::None,
         }
     }
 

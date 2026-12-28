@@ -9,6 +9,7 @@
 use crate::power::{Shutdown, ShutdownEvidence};
 use crate::signal::{ActiveInput, ActiveOutput};
 use core::marker::PhantomData;
+use core::num::NonZeroU8;
 use embedded_hal::delay::DelayNs;
 use lcm_core::{
     Board, BoardProfile, Display, Headlight, Lights, Link, MAX_FRAME, Percent, Telemetry,
@@ -52,86 +53,110 @@ impl BuzzerPattern {
     pub(crate) const FAULT: Self = Self(0xAAAF);
 }
 
-/// Compact MSB-first 16-bit bitmask buzzer sequencer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct BuzzerSequencer {
+const MELODY_BITS: NonZeroU8 = NonZeroU8::new(16).unwrap();
+
+/// Active MSB-first melody and the nonzero number of bits left to play.
+///
+/// `Option<ActiveMelody>` uses the `NonZeroU8` niche for `Idle` (4 bytes total).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveMelody {
     mask: u16,
-    remaining: u8,
+    remaining: NonZeroU8,
 }
 
-impl BuzzerSequencer {
-    /// Create an idle (silent) sequencer.
+impl ActiveMelody {
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(pattern: BuzzerPattern) -> Self {
         Self {
-            mask: 0,
-            remaining: 0,
+            mask: pattern.0,
+            remaining: MELODY_BITS,
         }
     }
 
-    /// Load a 16-bit melody, replacing any pattern currently in progress.
-    #[inline(always)]
-    pub(crate) fn trigger(&mut self, pattern: BuzzerPattern) {
-        self.mask = pattern.0;
-        self.remaining = 16;
-    }
-
-    /// Silence the sequencer immediately.
-    #[inline(always)]
-    pub(crate) fn clear(&mut self) {
-        self.mask = 0;
-        self.remaining = 0;
-    }
-
-    /// Return `true` when no pattern bits remain.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn is_idle(&self) -> bool {
-        self.remaining == 0
-    }
-
-    /// Step one MSB-first bit and return whether the buzzer should be active.
-    #[inline(always)]
-    pub(crate) fn next_bit(&mut self) -> bool {
-        if self.remaining == 0 {
-            return false;
-        }
-        let on = (self.mask & 0x8000) != 0;
-        self.mask <<= 1;
-        self.remaining = self.remaining.saturating_sub(1);
-        on
+    pub(crate) fn step(self) -> (bool, Option<Self>) {
+        let on = self.mask & 0x8000 != 0;
+        let next = NonZeroU8::new(self.remaining.get().wrapping_sub(1)).map(|remaining| Self {
+            mask: self.mask << 1,
+            remaining,
+        });
+        (on, next)
     }
 }
 
-/// Active looping warning tone ordered by precedence (`Fault` > `Danger` > `None`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+const _: () = assert!(core::mem::size_of::<ActiveMelody>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<ActiveMelody>>() == 4);
+
+/// Active looping warning tone ordered by precedence (`Fault` > `Danger`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AlarmTone {
-    #[default]
-    None,
     Danger,
     Fault,
 }
 
 impl AlarmTone {
     #[inline(always)]
-    const fn classify(fault_active: bool, alarm_active: bool) -> Self {
+    const fn classify(fault_active: bool, alarm_active: bool) -> Option<Self> {
         if fault_active {
-            Self::Fault
+            Some(Self::Fault)
         } else if alarm_active {
-            Self::Danger
+            Some(Self::Danger)
         } else {
-            Self::None
+            None
         }
     }
 
     #[inline(always)]
-    const fn pattern(self) -> Option<BuzzerPattern> {
+    const fn pattern(self) -> BuzzerPattern {
         match self {
-            Self::None => None,
-            Self::Danger => Some(BuzzerPattern::DANGER),
-            Self::Fault => Some(BuzzerPattern::FAULT),
+            Self::Danger => BuzzerPattern::DANGER,
+            Self::Fault => BuzzerPattern::FAULT,
         }
+    }
+}
+
+/// Encapsulates active melody playback and looping warning precedence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BuzzerController {
+    melody: Option<ActiveMelody>,
+    alarm: Option<AlarmTone>,
+}
+
+impl BuzzerController {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            melody: None,
+            alarm: None,
+        }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, target: Option<AlarmTone>, trigger_ack: bool) -> bool {
+        match target {
+            Some(tone) => {
+                if self.alarm != Some(tone) || self.melody.is_none() {
+                    self.alarm = Some(tone);
+                    self.melody = Some(ActiveMelody::new(tone.pattern()));
+                }
+            }
+            None => {
+                if self.alarm.take().is_some() {
+                    self.melody = None;
+                }
+                if trigger_ack {
+                    self.melody = Some(ActiveMelody::new(BuzzerPattern::ACK));
+                }
+            }
+        }
+        let Some(melody) = self.melody else {
+            return false;
+        };
+        let (on, next) = melody.step();
+        self.melody = next;
+        on
     }
 }
 
@@ -190,7 +215,7 @@ enum ButtonState {
     /// Released and ready to observe a fresh press.
     Idle,
     /// Actively pressed for `1..SHORT_CLICK_MAX_TICKS` consecutive ticks.
-    Pressed(u8),
+    Pressed(NonZeroU8),
 }
 
 /// Debounces press duration to distinguish short clicks from shutdown holds.
@@ -219,9 +244,9 @@ impl ButtonTracker {
     fn sample(&mut self, pressed: bool) -> ButtonSample {
         let short_click = if pressed {
             self.state = match self.state {
-                ButtonState::Idle => ButtonState::Pressed(1),
-                ButtonState::Pressed(ticks) if ticks + 1 < SHORT_CLICK_MAX_TICKS => {
-                    ButtonState::Pressed(ticks + 1)
+                ButtonState::Idle => ButtonState::Pressed(NonZeroU8::MIN),
+                ButtonState::Pressed(ticks) if ticks.get() < SHORT_CLICK_MAX_TICKS - 1 => {
+                    ButtonState::Pressed(ticks.saturating_add(1))
                 }
                 ButtonState::WaitRelease | ButtonState::Pressed(_) => ButtonState::WaitRelease,
             };
@@ -355,8 +380,7 @@ pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
     lights_on: bool,
     button: ButtonTracker,
     cache: TelemetryCache,
-    buzzer: BuzzerSequencer,
-    alarm_tone: AlarmTone,
+    buzzer: BuzzerController,
 }
 
 impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
@@ -373,27 +397,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             lights_on: true,
             button: ButtonTracker::new(),
             cache: TelemetryCache::default(),
-            buzzer: BuzzerSequencer::new(),
-            alarm_tone: AlarmTone::None,
+            buzzer: BuzzerController::new(),
         }
-    }
-
-    /// Advance the buzzer sequencer, giving looping warnings precedence over one-shots.
-    #[inline(always)]
-    fn drive_buzzer(&mut self, fault_active: bool, alarm_active: bool) -> bool {
-        let target = AlarmTone::classify(fault_active, alarm_active);
-        let Some(pattern) = target.pattern() else {
-            if self.alarm_tone != AlarmTone::None {
-                self.alarm_tone = AlarmTone::None;
-                self.buzzer.clear();
-            }
-            return self.buzzer.next_bit();
-        };
-        if target != self.alarm_tone || self.buzzer.is_idle() {
-            self.alarm_tone = target;
-            self.buzzer.trigger(pattern);
-        }
-        self.buzzer.next_bit()
     }
 
     /// Poll one link frame and update cached telemetry, returning shutdown evidence
@@ -488,9 +493,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         let alarm_active = lights.alarm;
         if btn.short_click {
             self.lights_on = !self.lights_on;
-            if !alarm_active && !fault_active {
-                self.buzzer.trigger(BuzzerPattern::ACK);
-            }
         }
         platform.set_headlights(if self.lights_on {
             lights.headlight
@@ -498,8 +500,10 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             Headlight::OFF
         });
         platform.show_pixels(&lights.pixels);
-        io.buzzer
-            .set_active(self.drive_buzzer(fault_active, alarm_active));
+        io.buzzer.set_active(self.buzzer.step(
+            AlarmTone::classify(fault_active, alarm_active),
+            btn.short_click,
+        ));
 
         io.delay.delay_ms(LOOP_DELAY_MS);
         AppStep::Continue

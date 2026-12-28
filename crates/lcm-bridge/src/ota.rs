@@ -1,5 +1,7 @@
 //! Buffered local UART OTA transfer state machine and 4 KiB slot buffer.
 
+use core::num::NonZeroU8;
+
 use lcm_protocol::recovery::{
     ImageVersion, PAGE_SIZE, PageIndex, RESPONSE_LEN, SLOT_SIZE, SlotId,
     encode_loader_response_into,
@@ -10,6 +12,20 @@ use crate::protocol::{
 };
 
 const UNSET_REQUEST_FIELD: u8 = 0xff;
+
+/// Monotonic OTA session generation counter preventing stale UART completions
+/// from mutating a newer transfer session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct SessionGen(u32);
+
+impl SessionGen {
+    const ZERO: Self = Self(0);
+
+    const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
 
 /// Most recent `lcm-loader` `REQUEST` header observed on the LCM UART (wire format).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,12 +91,28 @@ impl ObservedRequest {
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum OtaPhase {
-    Idle { last_slot: SlotId },
-    Loading { image: ImageId, received: PageMask },
-    Armed { image: ImageId },
-    Sending { image: ImageId, pages_sent: u8 },
-    Done { image: ImageId, pages_sent: u8 },
-    Error { image: ImageId, pages_sent: u8 },
+    Idle {
+        last_slot: SlotId,
+    },
+    Loading {
+        image: ImageId,
+        received: PageMask,
+    },
+    Armed {
+        image: ImageId,
+    },
+    Sending {
+        image: ImageId,
+        pages_sent: NonZeroU8,
+    },
+    Done {
+        image: ImageId,
+        pages_sent: u8,
+    },
+    Error {
+        image: ImageId,
+        pages_sent: u8,
+    },
 }
 
 impl OtaPhase {
@@ -108,9 +140,8 @@ impl OtaPhase {
 
     const fn pages_sent(self) -> u8 {
         match self {
-            Self::Sending { pages_sent, .. }
-            | Self::Done { pages_sent, .. }
-            | Self::Error { pages_sent, .. } => pages_sent,
+            Self::Sending { pages_sent, .. } => pages_sent.get(),
+            Self::Done { pages_sent, .. } | Self::Error { pages_sent, .. } => pages_sent,
             Self::Idle { .. } | Self::Loading { .. } | Self::Armed { .. } => 0,
         }
     }
@@ -146,7 +177,7 @@ pub(crate) struct OtaSnapshot {
 pub(crate) struct OtaTransfer {
     phase: OtaPhase,
     last_request: Option<ObservedRequest>,
-    generation: u32,
+    generation: SessionGen,
     slot_buf: [u8; SLOT_SIZE],
 }
 
@@ -160,7 +191,7 @@ impl OtaTransfer {
                 last_slot: SlotId::A,
             },
             last_request: None,
-            generation: 0,
+            generation: SessionGen::ZERO,
             slot_buf: [0; SLOT_SIZE],
         }
     }
@@ -174,7 +205,7 @@ impl OtaTransfer {
                 last_slot: SlotId::A,
             },
             last_request: None,
-            generation: 0,
+            generation: SessionGen::ZERO,
             slot_buf: vescpkg_rs::init_zeroed_bytes(),
         })
     }
@@ -187,7 +218,7 @@ impl OtaTransfer {
 
     /// Return the current session generation counter.
     #[must_use]
-    pub(crate) const fn generation(&self) -> u32 {
+    pub(crate) const fn generation(&self) -> SessionGen {
         self.generation
     }
 
@@ -212,7 +243,7 @@ impl OtaTransfer {
         self.phase = OtaPhase::Idle {
             last_slot: self.phase.slot(),
         };
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = self.generation.next();
     }
 
     /// Begin receiving a 4 KiB slot image for `slot` (`0` or `1`) and non-zero `version`.
@@ -230,7 +261,7 @@ impl OtaTransfer {
             },
             received: PageMask::EMPTY,
         };
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = self.generation.next();
         Ok(())
     }
 
@@ -316,7 +347,10 @@ impl OtaTransfer {
                         };
                     }
                     OtaPhase::Sending { image, pages_sent } => {
-                        self.phase = OtaPhase::Error { image, pages_sent };
+                        self.phase = OtaPhase::Error {
+                            image,
+                            pages_sent: pages_sent.get(),
+                        };
                     }
                     OtaPhase::Idle { .. }
                     | OtaPhase::Loading { .. }
@@ -334,7 +368,7 @@ impl OtaTransfer {
                 });
                 let (image, pages_sent) = match self.phase {
                     OtaPhase::Armed { image } => (image, 0),
-                    OtaPhase::Sending { image, pages_sent } => (image, pages_sent),
+                    OtaPhase::Sending { image, pages_sent } => (image, pages_sent.get()),
                     OtaPhase::Idle { .. }
                     | OtaPhase::Loading { .. }
                     | OtaPhase::Done { .. }
@@ -355,7 +389,7 @@ impl OtaTransfer {
 
     /// Record a completed UART transmission of a recovery response for `generation`.
     /// Stale completions from an earlier session are ignored.
-    pub(crate) fn record_response_sent(&mut self, generation: u32) {
+    pub(crate) fn record_response_sent(&mut self, generation: SessionGen) {
         if self.generation != generation {
             return;
         }
@@ -363,7 +397,7 @@ impl OtaTransfer {
             OtaPhase::Armed { image } => {
                 self.phase = OtaPhase::Sending {
                     image,
-                    pages_sent: 1,
+                    pages_sent: NonZeroU8::MIN,
                 };
             }
             OtaPhase::Sending { image, pages_sent } => {
