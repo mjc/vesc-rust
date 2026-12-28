@@ -2234,30 +2234,21 @@ fn run_lcm(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn lcm_sim_args(forwarded: &[String]) -> Vec<String> {
-    let mut args = vec![
-        "run".to_owned(),
-        "-p".to_owned(),
-        "lcm-fw".to_owned(),
-        "--example".to_owned(),
-        "lcm-sim".to_owned(),
-        "--".to_owned(),
-    ];
+fn lcm_sim_args(forwarded: &[String]) -> Vec<&str> {
+    let mut args = vec!["run", "-p", "lcm-fw", "--example", "lcm-sim", "--"];
     if !forwarded
         .iter()
         .any(|arg| matches!(arg.as_str(), "--demo" | "--interactive"))
     {
-        args.push("--interactive".to_owned());
+        args.push("--interactive");
     }
-    args.extend_from_slice(forwarded);
+    args.extend(forwarded.iter().map(String::as_str));
     args
 }
 
 fn run_lcm_sim(root: &Path, forwarded: &[String]) -> Result<(), String> {
     let args = lcm_sim_args(forwarded);
-    let mut command = Command::new(cargo_program());
-    command.current_dir(root).args(&args);
-    command_status(&mut command)
+    cargo_status(root, &args)
 }
 
 fn run_lcm_build(root: &Path, invocation: &LcmBuildInvocation) -> Result<(), String> {
@@ -3296,7 +3287,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         );
         assert_eq!(
             super::lcm_sim_args(&[]),
-            vec![
+            [
                 "run",
                 "-p",
                 "lcm-fw",
@@ -3306,9 +3297,10 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--interactive"
             ]
         );
+        let demo_args = ["--demo", "--delay-ms", "0"].map(str::to_owned);
         assert_eq!(
-            super::lcm_sim_args(&["--demo".to_owned(), "--delay-ms".to_owned(), "0".to_owned()]),
-            vec![
+            super::lcm_sim_args(&demo_args),
+            [
                 "run",
                 "-p",
                 "lcm-fw",
@@ -3319,6 +3311,10 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--delay-ms",
                 "0"
             ]
+        );
+        assert_eq!(
+            super::lcm_sim_args(&["--help".to_owned()]).last(),
+            Some(&"--help")
         );
         assert_eq!(parse_args(&["pre-commit".to_owned()]), Ok(Task::PreCommit));
         assert_eq!(parse_args(&["check-full".to_owned()]), Ok(Task::CheckFull));
