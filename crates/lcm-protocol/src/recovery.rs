@@ -1,0 +1,281 @@
+//! LCM bench loader. All images have fixed-size padded bodies and a final
+//! manifest page. Only the inactive slot may change during a transfer.
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+/// The first 8 KiB hold the loader and its provisioned key.
+pub const BASE: u32 = 0x0800_2000;
+/// Size of each of the two independently linked slots.
+pub const SLOT: usize = 4096;
+/// One HK32F030M erase page.
+pub const PAGE: usize = 128;
+/// Maximum application bytes including vectors.
+pub const BODY: usize = SLOT - PAGE;
+/// Last 32 bytes of the loader, provisioned by the owner at initial install.
+pub const KEY_OFFSET: usize = 8192 - 32;
+/// Short VESC packet with a dedicated maintenance payload.
+pub const REQUEST: usize = 16;
+/// Reply echoes the request payload and adds a page and authentication tag.
+pub const RESPONSE: usize = REQUEST + PAGE + 32;
+const MANIFEST: u8 = (BODY / PAGE) as u8;
+// Keep only the authenticated fields in RAM between polls. Rebuild the
+// canonical erased padding only when committing the last page.
+const HEADER: usize = 52;
+const DONE: u8 = 0xff;
+const PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
+const MAGIC: &[u8; 8] = b"PINTV001";
+
+type Auth = Hmac<Sha256>;
+/// Device-specific HMAC key. Never transmit it on UART.
+pub type Key = [u8; 32];
+/// Page-aligned contents of both application slots.
+pub type Slots = [[u8; SLOT]; 2];
+
+#[inline(always)]
+fn le32(bytes: &[u8], offset: usize) -> u32 {
+    // Keep bounds checks at the fixed-offset call sites and share the M0's
+    // four byte loads and shifts for unaligned words.
+    #[inline(never)]
+    fn read(word: &[u8; 4]) -> u32 {
+        u32::from_le_bytes(*word)
+    }
+    read(bytes[offset..offset + 4].try_into().unwrap())
+}
+fn base(slot: u8) -> u32 {
+    BASE + u32::from(slot) * SLOT as u32
+}
+
+#[inline(always)]
+fn mac(key: &Key, first: &[u8], second: &[u8]) -> Auth {
+    let mut h = Auth::new_from_slice(key).unwrap();
+    h.update(first);
+    h.update(second);
+    h
+}
+
+#[inline(never)]
+fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8]) -> bool {
+    mac(key, first, second).verify_slice(tag).is_ok()
+}
+
+/// Reject unprovisioned loaders.
+pub fn provisioned(key: &Key) -> bool {
+    // Also reject the erased-byte pattern declared in HKMicroChip DFP 1.0.17.
+    let first = key[0];
+    !matches!(first, 0x00 | 0xaa | 0xff) || key.iter().any(|&b| b != first)
+}
+
+fn header(slot: u8, meta: &[u8; HEADER]) -> Option<(u32, u32)> {
+    let size = le32(meta, 16);
+    let version = le32(meta, 12);
+    (meta.iter().zip(MAGIC).all(|(a, b)| a == b)
+        && le32(meta, 8) == base(slot)
+        && (194..=BODY as u32).contains(&size)
+        && version != 0)
+        .then_some((version, size))
+}
+
+#[inline(never)]
+fn verify_slot(key: &Key, slot: u8, body: &[u8; BODY], meta: &[u8; HEADER]) -> Option<u32> {
+    let (version, size) = header(slot, meta)?;
+    let start = base(slot);
+    let reset = le32(body, 4);
+    if le32(body, 0) != 0x2000_0800
+        || reset & 1 == 0
+        || !(start + 192..start + size).contains(&(reset & !1))
+    {
+        return None;
+    }
+    let tag: &[u8; 32] = meta[20..52].try_into().unwrap();
+    authenticated(key, &meta[..20], body, tag).then_some(version)
+}
+
+#[cfg(not(target_os = "none"))]
+fn verify(key: &Key, slot: u8, body: &[u8], meta: &[u8]) -> Option<u32> {
+    let body: &[u8; BODY] = body.try_into().ok()?;
+    let meta: &[u8; HEADER] = meta.get(..HEADER)?.try_into().ok()?;
+    verify_slot(key, slot, body, meta)
+}
+
+/// Choose the newest complete authenticated image. Always recheck at reset.
+pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
+    if !provisioned(key) {
+        return None;
+    }
+    let mut best = None;
+    for i in 0u8..2 {
+        let slot = &slots[usize::from(i)];
+        let body: &[u8; BODY] = slot[..BODY].try_into().unwrap();
+        let meta: &[u8; HEADER] = slot[BODY..BODY + HEADER].try_into().unwrap();
+        if let Some(version) = verify_slot(key, i, body, meta)
+            && best.is_none_or(|(_, v)| version > v)
+        {
+            best = Some((i, version))
+        }
+    }
+    best
+}
+
+#[cfg(not(target_os = "none"))]
+fn seal(frame: &mut [u8]) {
+    let end = frame.len() - 3;
+    frame[0] = 2;
+    frame[1] = (end - 2) as u8;
+    let crc = crate::crc(&frame[2..end]);
+    frame[end] = (crc >> 8) as u8;
+    frame[end + 1] = crc as u8;
+    frame[end + 2] = 3;
+}
+
+#[cfg(not(target_os = "none"))]
+fn valid(frame: &[u8]) -> bool {
+    let end = frame.len() - 3;
+    frame[0] == 2
+        && usize::from(frame[1]) == end - 2
+        && frame[end + 2] == 3
+        && crate::crc(&frame[2..end]) == u16::from_be_bytes([frame[end], frame[end + 1]])
+}
+
+/// Physical storage with no operation for erasing a whole chip.
+pub trait Storage {
+    /// Borrow the two application slots only while the flash is idle.
+    fn slots(&self) -> &Slots;
+    /// Replace one page, failing on write or readback errors.
+    fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE]) -> bool;
+}
+
+/// One maintenance session. The loader requests the manifest before any writes.
+pub struct Transfer {
+    slot: u8,
+    version: u32,
+    page: u8,
+    meta: [u8; HEADER],
+}
+
+/// A damaged frame is retryable. Storage failures require re-selection at reset.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Ignore the bad response and repeat the current request.
+    Retry,
+    /// Ask for the next page.
+    Next,
+    /// Verified the new image in flash.
+    Installed,
+    /// Flash or image verification failed.
+    Failed,
+}
+
+#[inline(never)]
+fn commit(flash: &mut impl Storage, slot: u8, meta: &[u8; HEADER]) -> bool {
+    let mut page = [0xff; PAGE];
+    page[..HEADER].copy_from_slice(meta);
+    flash.replace(slot, MANIFEST, &page)
+}
+
+impl Transfer {
+    /// Call once after physical maintenance authorization.
+    pub fn start(key: &Key, slots: &Slots) -> Option<Self> {
+        if !provisioned(key) {
+            return None;
+        }
+        let (active, version) = selected(key, slots).unwrap_or((1, 0));
+        Some(Self {
+            slot: active ^ 1,
+            version,
+            page: MANIFEST,
+            meta: [0; HEADER],
+        })
+    }
+
+    /// Ask for the next page or announce the installed version.
+    pub fn request(&self) -> [u8; REQUEST] {
+        let [v0, v1, v2, v3] = self.version.to_le_bytes();
+        let mut out = [
+            2,
+            (REQUEST - 5) as u8,
+            PREFIX[0],
+            PREFIX[1],
+            PREFIX[2],
+            PREFIX[3],
+            PREFIX[4],
+            self.slot,
+            self.page,
+            v0,
+            v1,
+            v2,
+            v3,
+            0,
+            0,
+            3,
+        ];
+        let [hi, lo] = crate::crc(&out[2..13]).to_be_bytes();
+        out[13] = hi;
+        out[14] = lo;
+        out
+    }
+
+    /// Check the current slot, version, page and HMAC before touching flash.
+    pub fn accept(&mut self, key: &Key, flash: &mut impl Storage, frame: &[u8; RESPONSE]) -> Step {
+        let end = RESPONSE - 3;
+        if self.page == DONE
+            || frame[0] != 2
+            || frame[1] != (end - 2) as u8
+            || frame[end + 2] != 3
+            || frame[2..7] != PREFIX
+            || frame[7] != self.slot
+            || frame[8] != self.page
+            || le32(frame, 9) != self.version
+            || crate::crc(&frame[2..end]) != u16::from_be_bytes([frame[end], frame[end + 1]])
+        {
+            return Step::Retry;
+        }
+        let context = if self.page == MANIFEST {
+            &[][..]
+        } else {
+            &self.meta[20..52]
+        };
+        let tag: &[u8; 32] = frame[141..173].try_into().unwrap();
+        if !authenticated(key, &frame[2..141], context, tag) {
+            return Step::Retry;
+        }
+        let data: &[u8; PAGE] = frame[13..141].try_into().unwrap();
+        if self.page == MANIFEST {
+            let hdr: &[u8; HEADER] = data[..HEADER].try_into().unwrap();
+            if header(self.slot, hdr).is_none_or(|(v, _)| v <= self.version) {
+                return Step::Retry;
+            }
+            self.meta = *hdr;
+            self.page = 0;
+            return Step::Next;
+        }
+        if !flash.replace(self.slot, self.page, data) {
+            return Step::Failed;
+        }
+        self.page += 1;
+        if self.page < MANIFEST {
+            return Step::Next;
+        }
+        let Some(slot_bytes) = flash.slots().get(usize::from(self.slot)) else {
+            return Step::Failed;
+        };
+        let body: &[u8; BODY] = slot_bytes[..BODY].try_into().unwrap();
+        let Some(version) = verify_slot(key, self.slot, body, &self.meta) else {
+            return Step::Failed;
+        };
+        if !commit(flash, self.slot, &self.meta)
+            || selected(key, flash.slots()) != Some((self.slot, version))
+        {
+            return Step::Failed;
+        }
+        self.version = version;
+        self.page = DONE;
+        Step::Installed
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+mod host;
+#[cfg(not(target_os = "none"))]
+pub use host::{SendStep, Sender, image, reply};
+#[cfg(test)]
+mod tests;

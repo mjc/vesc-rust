@@ -1,0 +1,19 @@
+[package]
+name = "lcm-flash"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+lcm-protocol = { path = "../lcm-protocol" }
+probe-rs = { version = "=0.32.0", default-features = false, features = ["builtin-targets"] }
+serialport = { version = "4.8", default-features = false }
+sha2 = "0.10.9"
+tempfile = "3"
