@@ -2,7 +2,7 @@
 //!
 //! Raw MMIO and Cortex-M0 operations stay encapsulated inside [`hk32f030m`];
 //! this module uses compile-time SWD-checked [`hk32f030m::hal`] drivers and
-//! [`PortConfig`] masks, limiting `#[allow(unsafe_code)]` strictly to claiming
+//! [`PortConfig`] masks, limiting `#[expect(unsafe_code, ...)]` strictly to claiming
 //! bootloader-inherited ZST peripheral handles (`InheritedPeripherals::from_bootloader`,
 //! `Pwm100Hz::inherited`, and `Uart1Ready::inherited`).
 //!
@@ -206,7 +206,10 @@ pub fn set_headlights(level: i8) {
     }
 
     gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "claim bootloader-initialized TIM1_CH2N PWM100Hz handle"
+    )]
     // SAFETY: loader initializes `TIM1_CH2N` 100 Hz PWM before calling `set_headlights` or jumping to the app.
     let pwm = unsafe { Pwm100Hz::inherited() };
     if level == 0 {
@@ -243,7 +246,7 @@ pub fn receive_short_frame(buf: &mut [u8], mut timeout_ms: u32) -> Option<usize>
     if buf.len() < vesc_protocol::SHORT_FRAME_OVERHEAD {
         return None;
     }
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "claim bootloader-initialized USART1 handle")]
     // SAFETY: loader enables `USART1EN` and configures 8N1 TX+RX before calling `receive_short_frame` or jumping to the app.
     let uart = unsafe { Uart1Ready::inherited() };
     let mut used = 0;
@@ -357,7 +360,10 @@ impl AppPlatform for LcmBoard {
 /// Run the LCM foreground application on the physical HK32F030M board.
 pub fn run_app() -> ! {
     const BENCH_OTA: bool = cfg!(feature = "bench-ota");
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "claim bootloader-initialized ZST peripheral handles"
+    )]
     // SAFETY: `lcm-loader` cold-initializes 32 MHz HSI, 1 ms SysTick, USART1, and TIM1_CH2N
     // and locks `GPIOA`/`GPIOB` before jumping to an application slot.
     let inherited = unsafe { InheritedPeripherals::from_bootloader() };

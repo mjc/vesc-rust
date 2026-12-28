@@ -110,14 +110,13 @@ pub fn package_slot(key: &Key, slot: u8, version: u32, app: &[u8]) -> Option<[u8
     }
     let app_len = u32::try_from(app.len()).ok()?;
     let mut out = [0xff; SLOT_SIZE];
-    let (body_slice, manifest) = out.split_at_mut(APP_BODY_SIZE);
-    body_slice[..app.len()].copy_from_slice(app);
+    let (body, manifest) = out.split_first_chunk_mut::<APP_BODY_SIZE>()?;
+    body[..app.len()].copy_from_slice(app);
     manifest[..MANIFEST_SLOT_BASE_OFFSET].copy_from_slice(MANIFEST_MAGIC);
     manifest[MANIFEST_SLOT_BASE_OFFSET..MANIFEST_VERSION_OFFSET]
         .copy_from_slice(&slot_base(slot).to_le_bytes());
     manifest[MANIFEST_VERSION_OFFSET..MANIFEST_SIZE_OFFSET].copy_from_slice(&version.to_le_bytes());
     manifest[MANIFEST_SIZE_OFFSET..MANIFEST_FIELDS_LEN].copy_from_slice(&app_len.to_le_bytes());
-    let body: &[u8; APP_BODY_SIZE] = (&*body_slice).try_into().ok()?;
     let fields: &[u8; MANIFEST_FIELDS_LEN] = (&manifest[..MANIFEST_FIELDS_LEN]).try_into().ok()?;
     let tag = sign(key, fields, body);
     let crc = image_crc(fields, body);

@@ -22,12 +22,12 @@ impl<'a> SlotView<'a> {
     /// Borrow a raw [`SLOT_SIZE`]-byte slot array as body and manifest views.
     #[must_use]
     pub const fn from_slot(slot: &'a [u8; SLOT_SIZE]) -> Self {
-        let Some((body, rest)) = slot.split_first_chunk::<APP_BODY_SIZE>() else {
-            unreachable!()
-        };
-        let Some((manifest, _)) = rest.split_first_chunk::<PAGE_SIZE>() else {
-            unreachable!()
-        };
+        let (body, rest) = slot
+            .split_first_chunk::<APP_BODY_SIZE>()
+            .expect("SLOT_SIZE >= APP_BODY_SIZE");
+        let (manifest, _) = rest
+            .split_first_chunk::<PAGE_SIZE>()
+            .expect("SLOT_SIZE - APP_BODY_SIZE >= PAGE_SIZE");
         Self { body, manifest }
     }
 
@@ -303,7 +303,7 @@ pub(crate) fn verify_components(
     let reset = read_u32_le_from_array::<APP_BODY_SIZE, RESET_VECTOR_OFFSET>(body);
     if msp != INITIAL_MSP
         || reset & 1 == 0
-        || !(start + VECTORS_LEN as u32..start + size).contains(&(reset & !1))
+        || !(start + VECTORS_LEN as u32..=start + size - 2).contains(&(reset & !1))
         || image_crc(fields, body) != commit_crc
     {
         return None;

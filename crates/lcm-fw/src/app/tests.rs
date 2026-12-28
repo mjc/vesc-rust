@@ -288,6 +288,18 @@ fn button_tracker_short_click_boundaries_and_startup_release() {
 }
 
 #[test]
+fn button_tracker_ignores_button_held_across_startup() {
+    for mut tracker in [ButtonTracker::new(), ButtonTracker::default()] {
+        assert!(!tracker.sample(true).short_click);
+        assert!(!tracker.sample(false).short_click);
+
+        // Subsequent press and release after observing release emits a short click.
+        assert!(!tracker.sample(true).short_click);
+        assert!(tracker.sample(false).short_click);
+    }
+}
+
+#[test]
 fn explicit_disabled_reply_switches_to_standby_immediately() {
     let mut app = App::<PintV, false>::new();
     let mut plat = FakePlatform::default();

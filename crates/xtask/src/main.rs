@@ -1175,11 +1175,18 @@ const FORBIDDEN_LCM_SYMBOLS: &[&str] = &[
 fn find_forbidden_lcm_symbols(nm_output: &str) -> Vec<String> {
     let mut found = Vec::new();
     for line in nm_output.lines() {
-        let mut fields = line.split_whitespace();
-        let (_addr, Some(_kind), Some(symbol)) = (fields.next(), fields.next(), fields.next())
-        else {
+        let trimmed = line.trim_start();
+        let Some((_addr, rest)) = trimmed.split_once(char::is_whitespace) else {
             continue;
         };
+        let rest = rest.trim_start();
+        let Some((_kind, rest)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let symbol = rest.trim();
+        if symbol.is_empty() {
+            continue;
+        }
         let tail = symbol.rsplit("::").next().unwrap_or(symbol);
         if FORBIDDEN_LCM_SYMBOLS.contains(&tail) || FORBIDDEN_LCM_SYMBOLS.contains(&symbol) {
             found.push(symbol.to_owned());
@@ -2653,6 +2660,23 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         );
         assert!(
             super::find_forbidden_lcm_symbols("08002200 t lcm_fw::board::run_app\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn find_forbidden_lcm_symbols_preserves_spaced_demangled_names() {
+        let nm = "\
+08002c00 t <lcm_fw::Foo as core::cmp::PartialEq>::eq
+08002c10 t <lcm_fw::Foo as core::fmt::Debug>::panic_fmt
+08002c20 t <core::ops::Range<usize> as core::slice::index::SliceIndex<[u8]>>::slice_index_fail
+08002c30 t <alloc::vec::Vec<u8> as core::ops::Index<usize>>::index
+";
+        assert_eq!(
+            super::find_forbidden_lcm_symbols(nm),
+            vec![
+                "<lcm_fw::Foo as core::fmt::Debug>::panic_fmt",
+                "<core::ops::Range<usize> as core::slice::index::SliceIndex<[u8]>>::slice_index_fail",
+            ]
         );
     }
 }

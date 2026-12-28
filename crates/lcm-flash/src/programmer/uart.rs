@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, Key, REQUEST_LEN, SendStep, Sender, Slots, provisioned,
+    CONFIRM_LEN, FRAME_START, Key, REQUEST_LEN, SendStep, Sender, Slots, VerifiedImages,
+    provisioned,
 };
 use std::{
     io::{ErrorKind, Read, Write},
@@ -19,6 +20,7 @@ pub(super) fn transfer(
     images: &Slots,
     timeout: Duration,
 ) -> Result<()> {
+    let verified = VerifiedImages::verify(key, images)?;
     let deadline = Instant::now() + timeout;
     let mut window = [0u8; CONFIRM_LEN];
     let mut sender = Sender::default();
@@ -38,17 +40,16 @@ pub(super) fn transfer(
             }
             Err(err) => return Err(err).context("failed reading loader request"),
         }
-        if window[0] == FRAME_START && sender.confirm(key, images, &window) {
+        if window[0] == FRAME_START && sender.confirm_verified(&verified, &window) {
             return Ok(());
         }
         let poll: &[u8; REQUEST_LEN] = window[CONFIRM_LEN - REQUEST_LEN..].try_into().unwrap();
         if poll[0] != FRAME_START {
             continue;
         }
-        match sender.respond(key, images, poll) {
-            Err(reason) => bail!("{reason}"),
-            Ok(SendStep::Ignore) => {}
-            Ok(SendStep::Write(frame)) => {
+        match sender.respond_verified(key, &verified, poll)? {
+            SendStep::Ignore => {}
+            SendStep::Write(frame) => {
                 window.fill(0);
                 port.write_all(&frame)
                     .context("failed writing loader response")?;

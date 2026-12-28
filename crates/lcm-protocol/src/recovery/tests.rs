@@ -303,6 +303,44 @@ fn is_newer_wraps_with_strictly_antisymmetric_half_space() {
 }
 
 #[test]
+fn odd_length_app_rejects_reset_vector_at_final_byte() {
+    let make_odd_slot = |reset_offset: u32| {
+        let size = MIN_APP_LEN + 1;
+        let base = slot_base(0);
+        let mut image = [0xff; SLOT_SIZE];
+        image[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
+        image[4..8].copy_from_slice(&((base + reset_offset) | 1).to_le_bytes());
+        image[VECTORS_LEN..size].copy_from_slice(&[0xfe, 0xe7, 0x00]);
+        let (app_slice, meta) = image.split_at_mut(APP_BODY_SIZE);
+        meta[..8].copy_from_slice(MANIFEST_MAGIC);
+        meta[8..12].copy_from_slice(&base.to_le_bytes());
+        meta[12..16].copy_from_slice(&1u32.to_le_bytes());
+        meta[16..20].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+        let mut mac = SimpleHmac::<Sha256>::new_from_slice(&KEY).unwrap();
+        mac.update(&meta[..MANIFEST_FIELDS_LEN]);
+        mac.update(app_slice);
+        meta[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN]
+            .copy_from_slice(&mac.finalize().into_bytes());
+        let app: &[u8; APP_BODY_SIZE] = (&*app_slice).try_into().unwrap();
+        let fields: &[u8; MANIFEST_FIELDS_LEN] = meta[..MANIFEST_FIELDS_LEN].try_into().unwrap();
+        let crc = manifest::image_crc(fields, app);
+        meta[COMMIT_CRC_OFFSET..PAGE_SIZE].copy_from_slice(&crc.to_be_bytes());
+        image
+    };
+    let erased = [0xffu8; SLOT_SIZE];
+    // Last byte offset (MIN_APP_LEN) cannot hold a 2-byte Thumb instruction.
+    let at_final_byte = make_odd_slot(u32::try_from(MIN_APP_LEN).unwrap());
+    assert_eq!(
+        inspect_slots(&KEY, &[at_final_byte, erased]),
+        BootCandidates::Empty
+    );
+
+    // Two bytes before the end (VECTORS_LEN) fits a 2-byte Thumb instruction.
+    let fits = make_odd_slot(u32::try_from(VECTORS_LEN).unwrap());
+    assert_eq!(selected(&KEY, &[fits, erased]), Some((0, 1)));
+}
+
+#[test]
 fn frame_codec_exact_wire_vectors_and_all_raw_slot_page_bytes() {
     // 16-byte REQUEST exact wire vector.
     let mut req = [0u8; REQUEST_LEN];

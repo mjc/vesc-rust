@@ -47,7 +47,7 @@ impl Module {
         let Some(sample) = self.link.receive(frame)? else {
             return Ok(None);
         };
-        self.lights = self.display.render(board, &sample);
+        self.display.render_into(board, &sample, &mut self.lights);
         Ok(Some(&self.lights))
     }
 }

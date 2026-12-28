@@ -1,4 +1,7 @@
 //! Only a new, deliberate hold while continuously parked can drop PA2.
+
+#![forbid(unsafe_code)]
+
 use lcm_core::Telemetry;
 
 /// Number of consecutive fresh parked samples required after button release.

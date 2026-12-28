@@ -1,8 +1,8 @@
 //! Shared fixed-size recovery frame codec (`REQUEST`, `RESPONSE`, and `CONFIRM`).
 
 use super::{
-    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_DATA_OFFSET, FRAME_END, FRAME_PREFIX, FRAME_PREFIX_OFFSET,
-    FRAME_START, FRAME_TAG_OFFSET, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN,
+    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_DATA_OFFSET, FRAME_PREFIX, FRAME_PREFIX_OFFSET,
+    FRAME_TAG_OFFSET, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN,
     layout::{ImageVersion, RequestedPage, SlotId},
     read_u32_le_from_array, seal_frame,
 };
@@ -184,27 +184,15 @@ fn validate_confirmation_header(raw: RawHeader) -> Result<Confirmation, FrameErr
     Ok(Confirmation { slot, version })
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn verify_fixed_frame<const FRAME_LEN: usize, const PAYLOAD_LEN: usize>(
     frame: &[u8; FRAME_LEN],
 ) -> Option<&[u8; PAYLOAD_LEN]> {
-    let Some((&[start, len], rest)) = frame.split_first_chunk::<2>() else {
-        unreachable!()
-    };
-    let Some((payload, trailer)) = rest.split_first_chunk::<PAYLOAD_LEN>() else {
-        unreachable!()
-    };
-    let Some((&[crc_hi, crc_lo, end], _)) = trailer.split_first_chunk::<3>() else {
-        unreachable!()
-    };
-    if start != FRAME_START
-        || len != PAYLOAD_LEN as u8
-        || end != FRAME_END
-        || crate::crc(payload) != u16::from_be_bytes([crc_hi, crc_lo])
-    {
-        return None;
+    const {
+        assert!(PAYLOAD_LEN > 0);
+        assert!(PAYLOAD_LEN <= u8::MAX as usize);
+        assert!(FRAME_LEN == PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD);
     }
-    Some(payload)
+    vesc_protocol::parse_short_frame(frame)?.try_into().ok()
 }
 
 /// Decode a `REQUEST` from an already CRC-validated 11-byte VESC short-frame payload.
@@ -338,7 +326,6 @@ pub(crate) fn decode_raw_request(bytes: &[u8; REQUEST_LEN]) -> Result<RawHeader,
 
 /// Validate framing, CRC-16, prefix, slot, page, and previous version on a
 /// 176-byte `RESPONSE` without constructing diagnostic [`FrameError`] values.
-#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn match_response_page(
     frame: &[u8; RESPONSE_LEN],
     expected_slot: SlotId,

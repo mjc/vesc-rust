@@ -26,7 +26,9 @@ fn out_of_order_upload_can_repair_a_crc_mismatch_without_restarting() {
     let mut image = [0; SLOT_SIZE];
     let mut packet = [0; 2 + PAGE_SIZE];
     packet[0] = CMD_OTA_PAGE;
-    for (page, bytes) in image.chunks_exact_mut(PAGE_SIZE).enumerate().rev() {
+    let (pages, remainder) = image.as_chunks_mut::<PAGE_SIZE>();
+    assert!(remainder.is_empty());
+    for (page, bytes) in pages.iter_mut().enumerate().rev() {
         let index = u8::try_from(page).unwrap();
         bytes.fill(index);
         packet[1] = index;

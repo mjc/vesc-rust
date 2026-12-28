@@ -166,7 +166,7 @@ mod target {
             if receive_short_frame(&mut rx, POLL_TIMEOUT_MS) != Some(RESPONSE_LEN) {
                 continue;
             }
-            match session.accept(key, flash, &rx) {
+            match session.accept_in_place(key, flash, &mut rx) {
                 Step::Next => limit = MAINTENANCE_MAX_POLLS,
                 Step::Retry => (),
                 Step::Failed => return,

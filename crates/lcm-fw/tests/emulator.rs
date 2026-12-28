@@ -535,6 +535,14 @@ fn run_emulation_inner(
                                         ),
                                     );
                                 }
+                                if pc5_mode != 0b01 {
+                                    return fail_hook(
+                                        uc,
+                                        format!(
+                                            "PC5 configured to unexpected mode ({pc5_mode:#04b}); expected output (0b01)"
+                                        ),
+                                    );
+                                }
                                 uc.get_data_mut().pc5_output_verified = true;
                             }
                         }

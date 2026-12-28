@@ -86,21 +86,31 @@ struct ButtonSample {
 }
 
 /// Debounces press duration to distinguish short clicks from shutdown holds.
-#[derive(Default)]
 struct ButtonTracker {
     hold_ticks: u8,
+}
+
+impl Default for ButtonTracker {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ButtonTracker {
     #[inline(always)]
     const fn new() -> Self {
-        Self { hold_ticks: 0 }
+        // Start saturated so a button already held across boot cannot emit a
+        // short click when released on ticks 1..SHORT_CLICK_MAX_TICKS.
+        Self {
+            hold_ticks: SHORT_CLICK_MAX_TICKS,
+        }
     }
 
     #[inline(always)]
     fn sample(&mut self, pressed: bool) -> ButtonSample {
-        // `hold_ticks > 0` holds iff the preceding tick observed `pressed == true`,
-        // so a button held across boot (`hold_ticks == 0`) can never emit a click on release.
+        // A click requires observing a release (resetting `hold_ticks` to 0)
+        // followed by `1..SHORT_CLICK_MAX_TICKS` pressed ticks and release.
         let short_click = if pressed {
             self.hold_ticks = self.hold_ticks.saturating_add(1);
             false

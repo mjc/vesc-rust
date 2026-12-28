@@ -49,6 +49,20 @@ pub enum Error {
     Unexpected,
 }
 
+#[cfg(not(target_os = "none"))]
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Frame => f.write_str("invalid short frame"),
+            Self::Payload => f.write_str("invalid telemetry payload"),
+            Self::Unexpected => f.write_str("unexpected telemetry reply"),
+        }
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+impl core::error::Error for Error {}
+
 /// Source of a telemetry sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -144,23 +158,6 @@ impl VescTelemetry {
     }
 }
 
-/// Validated internal reply representation preventing impossible source/state pairs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodedReply {
-    Disabled,
-    Sample(Telemetry),
-}
-
-impl DecodedReply {
-    #[inline(always)]
-    const fn source(self) -> Source {
-        match self {
-            Self::Disabled => Source::Refloat,
-            Self::Sample(t) => t.source,
-        }
-    }
-}
-
 /// One complete sample. No pointers into the receive buffer survive decoding.
 ///
 /// Compatibility fields remain public in this branch so `crates/lcm-fw/src/power/tests.rs`
@@ -235,7 +232,7 @@ fn validate_values(body: &[u8]) -> Result<ValuesPrefix<'_>, Error> {
     // Through the fault byte of the full GET_VALUES response. Later firmware
     // appends PID, controller ID, temperatures, d/q voltages and status.
     let bytes: &[u8; 54] = body.first_chunk().ok_or(Error::Payload)?;
-    let permille = i32::from(i16::from_be_bytes([bytes[21], bytes[22]])).unsigned_abs();
+    let permille = i16::from_be_bytes([bytes[21], bytes[22]]).unsigned_abs();
     if permille > 1000 {
         return Err(Error::Payload);
     }
@@ -243,7 +240,7 @@ fn validate_values(body: &[u8]) -> Result<ValuesPrefix<'_>, Error> {
         .ok_or(Error::Payload)?;
     Ok(ValuesPrefix {
         bytes,
-        duty_permille: permille as u16,
+        duty_permille: permille,
         voltage,
     })
 }
@@ -276,26 +273,18 @@ fn decode_values(body: &[u8]) -> Result<VescTelemetry, Error> {
     validate_values(body).map(decode_values_from_prefix)
 }
 
-#[inline(always)]
-fn decode_reply_frame(frame: &[u8]) -> Result<DecodedReply, Error> {
-    let body = frame_body(frame)?;
-    if body.first() == Some(&VALUES) {
-        return decode_values(body).map(|v| DecodedReply::Sample(v.into_telemetry()));
-    }
-    match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
-        LcmPollReply::Disabled => Ok(DecodedReply::Disabled),
-        LcmPollReply::Active(sample) => Ok(DecodedReply::Sample(
-            RefloatTelemetry::from_sample(&sample).into_telemetry(),
-        )),
-    }
-}
-
 /// Decode exactly one UART frame. The receive driver must discard partial
 /// frames on timeout or overrun. Optional relay bytes never dispatch commands.
 pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
-    match decode_reply_frame(frame)? {
-        DecodedReply::Disabled => Ok(Reply::Disabled),
-        DecodedReply::Sample(t) => Ok(Reply::Sample(t)),
+    let body = frame_body(frame)?;
+    if body.first() == Some(&VALUES) {
+        return decode_values(body).map(|v| Reply::Sample(v.into_telemetry()));
+    }
+    match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
+        LcmPollReply::Disabled => Ok(Reply::Disabled),
+        LcmPollReply::Active(sample) => Ok(Reply::Sample(
+            RefloatTelemetry::from_sample(&sample).into_telemetry(),
+        )),
     }
 }
 
@@ -397,21 +386,6 @@ impl Link {
         Ok(())
     }
 
-    #[inline(always)]
-    fn accept(&mut self, reply: DecodedReply) -> Result<Option<Telemetry>, Error> {
-        let source = reply.source();
-        match reply {
-            DecodedReply::Disabled => {
-                self.accept_source(source, true)?;
-                Ok(None)
-            }
-            DecodedReply::Sample(t) => {
-                self.accept_source(source, false)?;
-                Ok(Some(t))
-            }
-        }
-    }
-
     /// Accept one matching reply. A corrupt packet leaves the slot pending.
     #[inline(never)]
     pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
@@ -438,10 +412,10 @@ impl Link {
     /// Accept one matching reply and report whether it is a parked Refloat
     /// sample that qualifies for guarded shutdown.
     pub fn receive_parked(&mut self, frame: &[u8]) -> Result<bool, Error> {
-        let reply = decode_reply_frame(frame)?;
         Ok(self
-            .accept(reply)?
-            .is_some_and(|t| t.is_safe_parked_for_shutdown()))
+            .receive(frame)?
+            .as_ref()
+            .is_some_and(Telemetry::is_safe_parked_for_shutdown))
     }
 }
 

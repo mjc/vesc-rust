@@ -86,11 +86,20 @@ impl Installed<'_> {
     }
 }
 
+enum AcceptOutcome {
+    Done(Step),
+    Commit(ImageVersion),
+}
+
 #[inline(never)]
-fn commit_manifest(flash: &mut impl Storage, slot: SlotId, manifest: &PendingManifest) -> bool {
-    let mut page = [0xff; PAGE_SIZE];
-    manifest.write_commit_page(&mut page);
-    flash.replace(slot.as_u8(), PageIndex::MANIFEST.as_u8(), &page)
+fn commit_manifest(
+    flash: &mut impl Storage,
+    slot: SlotId,
+    manifest: &PendingManifest,
+    scratch: &mut [u8; PAGE_SIZE],
+) -> bool {
+    manifest.write_commit_page(scratch);
+    flash.replace(slot.as_u8(), PageIndex::MANIFEST.as_u8(), scratch)
 }
 
 impl Transfer {
@@ -195,23 +204,58 @@ impl Transfer {
         flash: &mut impl Storage,
         frame: &[u8; RESPONSE_LEN],
     ) -> Step {
+        match self.accept_body(key, flash, frame) {
+            AcceptOutcome::Done(step) => step,
+            AcceptOutcome::Commit(version) => {
+                let mut scratch = [0xff; PAGE_SIZE];
+                self.finish_commit(key, flash, version, &mut scratch)
+            }
+        }
+    }
+
+    /// Like [`Self::accept`], but reuses the front [`PAGE_SIZE`] bytes of `frame`
+    /// as scratch storage when committing the manifest page to flash.
+    pub fn accept_in_place(
+        &mut self,
+        key: &Key,
+        flash: &mut impl Storage,
+        frame: &mut [u8; RESPONSE_LEN],
+    ) -> Step {
+        match self.accept_body(key, flash, frame) {
+            AcceptOutcome::Done(step) => step,
+            AcceptOutcome::Commit(version) => {
+                let Some(scratch) = frame.first_chunk_mut::<PAGE_SIZE>() else {
+                    self.phase = Phase::Failed;
+                    return Step::Failed;
+                };
+                self.finish_commit(key, flash, version, scratch)
+            }
+        }
+    }
+
+    fn accept_body(
+        &mut self,
+        key: &Key,
+        flash: &mut impl Storage,
+        frame: &[u8; RESPONSE_LEN],
+    ) -> AcceptOutcome {
         let expected_page = match self.phase {
             Phase::AwaitManifest => RequestedPage::Manifest,
             Phase::Receiving { page, .. } => RequestedPage::Body(page),
-            Phase::Installed(_) => return Step::Retry,
-            Phase::Failed => return Step::Failed,
+            Phase::Installed(_) => return AcceptOutcome::Done(Step::Retry),
+            Phase::Failed => return AcceptOutcome::Done(Step::Failed),
         };
         let Some(page_bytes) =
             match_response_page(frame, self.destination, expected_page, self.previous)
         else {
-            return Step::Retry;
+            return AcceptOutcome::Done(Step::Retry);
         };
         #[cfg(not(target_os = "none"))]
         {
             let context = match &self.phase {
                 Phase::AwaitManifest => &[][..],
                 Phase::Receiving { manifest, .. } => manifest.tag().as_slice(),
-                Phase::Installed(_) | Phase::Failed => return Step::Retry,
+                Phase::Installed(_) | Phase::Failed => return AcceptOutcome::Done(Step::Retry),
             };
             let tag: &[u8; 32] = &frame[FRAME_TAG_OFFSET..FRAME_TAG_OFFSET + 32]
                 .try_into()
@@ -222,7 +266,7 @@ impl Transfer {
                 context,
                 tag,
             ) {
-                return Step::Retry;
+                return AcceptOutcome::Done(Step::Retry);
             }
         }
         match &mut self.phase {
@@ -231,25 +275,25 @@ impl Transfer {
                 let Some((candidate_version, _)) =
                     parse_manifest_header(self.destination, pending.header_fields())
                 else {
-                    return Step::Retry;
+                    return AcceptOutcome::Done(Step::Retry);
                 };
                 if !candidate_version.is_newer_than(self.previous) {
-                    return Step::Retry;
+                    return AcceptOutcome::Done(Step::Retry);
                 }
                 self.phase = Phase::Receiving {
                     page: BodyPage::FIRST,
                     manifest: pending,
                 };
-                Step::Next
+                AcceptOutcome::Done(Step::Next)
             }
             Phase::Receiving { page, manifest } => {
                 if !flash.replace(self.destination.as_u8(), page.as_u8(), page_bytes) {
                     self.phase = Phase::Failed;
-                    return Step::Failed;
+                    return AcceptOutcome::Done(Step::Failed);
                 }
                 if let Some(next_page) = page.next() {
                     *page = next_page;
-                    return Step::Next;
+                    return AcceptOutcome::Done(Step::Next);
                 }
                 let [slot_a, slot_b] = flash.slots();
                 let slot_bytes = match self.destination {
@@ -259,26 +303,39 @@ impl Transfer {
                 let body = SlotView::from_slot(slot_bytes).body();
                 let Some(version) = verify_pending(key, self.destination, body, manifest) else {
                     self.phase = Phase::Failed;
-                    return Step::Failed;
+                    return AcceptOutcome::Done(Step::Failed);
                 };
-                let pending = *manifest;
-                if !commit_manifest(flash, self.destination, &pending) {
-                    self.phase = Phase::Failed;
-                    return Step::Failed;
-                }
-                let confirmed = match inspect_slots(key, flash.slots()).primary() {
-                    Some(slot) => slot.id() == self.destination && slot.version() == version,
-                    None => false,
-                };
-                if !confirmed {
-                    self.phase = Phase::Failed;
-                    return Step::Failed;
-                }
-                self.phase = Phase::Installed(version);
-                Step::Installed
+                AcceptOutcome::Commit(version)
             }
-            Phase::Installed(_) | Phase::Failed => Step::Failed,
+            Phase::Installed(_) | Phase::Failed => AcceptOutcome::Done(Step::Failed),
         }
+    }
+
+    fn finish_commit(
+        &mut self,
+        key: &Key,
+        flash: &mut impl Storage,
+        version: ImageVersion,
+        scratch: &mut [u8; PAGE_SIZE],
+    ) -> Step {
+        let Phase::Receiving { manifest, .. } = &self.phase else {
+            self.phase = Phase::Failed;
+            return Step::Failed;
+        };
+        let pending = *manifest;
+        if !commit_manifest(flash, self.destination, &pending, scratch) {
+            self.phase = Phase::Failed;
+            return Step::Failed;
+        }
+        let confirmed = inspect_slots(key, flash.slots())
+            .primary()
+            .is_some_and(|slot| slot.id() == self.destination && slot.version() == version);
+        if !confirmed {
+            self.phase = Phase::Failed;
+            return Step::Failed;
+        }
+        self.phase = Phase::Installed(version);
+        Step::Installed
     }
 }
 
