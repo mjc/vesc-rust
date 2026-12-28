@@ -22,6 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 lcm-protocol = { path = "../lcm-protocol" }
+vesc-protocol = { path = "../vesc-protocol" }
 vescpkg-rs = { path = "../vescpkg-rs", features = ["macros", "in-place-init", "global-allocator"] }
 
 [dev-dependencies]

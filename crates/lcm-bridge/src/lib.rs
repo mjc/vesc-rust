@@ -42,631 +42,70 @@
 #[cfg(test)]
 extern crate std;
 
+mod ota;
+mod protocol;
+mod ring;
+mod state;
+
 use core::time::Duration;
 
-use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_END, FRAME_START, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE,
-};
+use lcm_protocol::recovery::RESPONSE_LEN;
 use vescpkg_rs::prelude::*;
-use vescpkg_rs::{BaudRate, UartDuplexMode, UartError, UartSession};
+use vescpkg_rs::{BaudRate, UartDuplexMode, UartSession};
 
-/// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
-pub const CMD_STATUS: u8 = 0x01;
-/// Command ID: queue raw bytes for transmission to the LCM over UART.
-pub const CMD_SEND_RAW: u8 = 0x02;
-/// Command ID: drain unread raw bytes received from the LCM over UART.
-pub const CMD_DRAIN_RX: u8 = 0x03;
-/// Command ID: reset counters and clear buffered RX/TX bytes.
-pub const CMD_RESET: u8 = 0x04;
-/// Command ID: begin buffering a 4 KiB packaged slot image in VESC RAM.
-pub const CMD_OTA_BEGIN: u8 = 0x10;
-/// Command ID: write one 128-byte page (`0..32`) into the buffered slot image.
-pub const CMD_OTA_PAGE: u8 = 0x11;
-/// Command ID: verify all 32 pages + CRC-16 and arm local UART OTA flashing.
-pub const CMD_OTA_ARM: u8 = 0x12;
-/// Command ID: query local UART OTA state and counters.
-pub const CMD_OTA_STATUS: u8 = 0x13;
+pub use protocol::{
+    CMD_DRAIN_RX, CMD_OTA_ARM, CMD_OTA_BEGIN, CMD_OTA_PAGE, CMD_OTA_STATUS, CMD_RESET,
+    CMD_SEND_RAW, CMD_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState,
+    RX_RING_CAP, UartStatus, handle_command,
+};
+pub use state::BridgeState;
+use state::TxAction;
 
-/// Maximum raw TX chunk queued in a single `CMD_SEND_RAW` call.
-pub const MAX_TX_CHUNK: usize = 160;
-/// Maximum raw RX bytes buffered for `CMD_DRAIN_RX`.
-pub const RX_RING_CAP: usize = 192;
-/// Maximum length of a captured short VESC frame (`0x02 <len> <payload> <crc16> 0x03`).
-pub const MAX_CAPTURED_FRAME: usize = 64;
-/// Maximum reply size returned by any command handler.
-pub const MAX_REPLY_LEN: usize = 2 + RX_RING_CAP;
-
-const PAGES_PER_SLOT: usize = SLOT_SIZE / PAGE_SIZE;
-const RECOVERY_PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
-const RECOVERY_DONE: u8 = 0xff;
-
-/// Status code describing `HW_UART_DEV` initialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum UartStatus {
-    /// Worker has not attempted `Uart::take_over` yet.
-    NotStarted = 0,
-    /// `HW_UART_DEV` is open at 115200 8N1 full-duplex.
-    Ready = 1,
-    /// Firmware did not expose the UART capability.
-    Unavailable = 2,
-    /// Another SDK owner already holds the UART.
-    Busy = 3,
-    /// Firmware rejected `uart_start`.
-    Rejected = 4,
-}
-
-impl UartStatus {
-    const fn from_error(err: UartError) -> Self {
-        match err {
-            UartError::Unavailable => Self::Unavailable,
-            UartError::Busy => Self::Busy,
-            _ => Self::Rejected,
-        }
-    }
-
-    const fn as_u8(self) -> u8 {
-        match self {
-            Self::NotStarted => 0,
-            Self::Ready => 1,
-            Self::Unavailable => 2,
-            Self::Busy => 3,
-            Self::Rejected => 4,
-        }
-    }
-}
-
-/// State of the buffered local UART OTA sender.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum OtaState {
-    /// No OTA image loaded.
-    Idle = 0,
-    /// Receiving 128-byte slot pages over BLE.
-    Loading = 1,
-    /// Verified 4 KiB slot buffered; waiting for `lcm-loader` `REQUEST` polls.
-    Armed = 2,
-    /// Actively serving pages to `lcm-loader` over UART.
-    Sending = 3,
-    /// Received valid `CONFIRM` from `lcm-loader` for the expected version.
-    Done = 4,
-    /// Loader requested a different slot or already has a newer/equal version.
-    Error = 5,
-}
-
-impl OtaState {
-    const fn as_u8(self) -> u8 {
-        match self {
-            Self::Idle => 0,
-            Self::Loading => 1,
-            Self::Armed => 2,
-            Self::Sending => 3,
-            Self::Done => 4,
-            Self::Error => 5,
-        }
-    }
-}
-
-/// Incremental parser for short VESC frames (`0x02 <len> <payload> <crc16_be> 0x03`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FrameParser {
-    buf: [u8; MAX_CAPTURED_FRAME],
-    len: usize,
-    expected: usize,
-}
-
-impl FrameParser {
-    const fn new() -> Self {
-        Self {
-            buf: [0; MAX_CAPTURED_FRAME],
-            len: 0,
-            expected: 0,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.len = 0;
-        self.expected = 0;
-    }
-
-    fn push(&mut self, byte: u8) -> Option<usize> {
-        if self.len == 0 {
-            if byte == FRAME_START
-                && let Some(slot) = self.buf.first_mut()
-            {
-                *slot = byte;
-                self.len = 1;
-            }
-            return None;
-        }
-        if self.len == 1 {
-            let payload_len = usize::from(byte);
-            let total = payload_len.saturating_add(5);
-            if payload_len == 0 || total > MAX_CAPTURED_FRAME {
-                self.reset();
-                return None;
-            }
-            if let Some(slot) = self.buf.get_mut(1) {
-                *slot = byte;
-                self.len = 2;
-                self.expected = total;
-            }
-            return None;
-        }
-        if let Some(slot) = self.buf.get_mut(self.len) {
-            *slot = byte;
-            self.len = self.len.saturating_add(1);
-        } else {
-            self.reset();
-            return None;
-        }
-        if self.len < self.expected {
-            return None;
-        }
-        let complete_len = self.expected;
-        self.reset();
-        let frame = self.buf.get(..complete_len)?;
-        if *frame.last()? != FRAME_END {
-            return None;
-        }
-        let payload_end = complete_len.checked_sub(3)?;
-        let payload = frame.get(2..payload_end)?;
-        let crc_hi = *frame.get(payload_end)?;
-        let crc_lo = *frame.get(payload_end.checked_add(1)?)?;
-        let wire_crc = u16::from_be_bytes([crc_hi, crc_lo]);
-        if lcm_protocol::crc(payload) == wire_crc {
-            Some(complete_len)
-        } else {
-            None
-        }
-    }
-}
-
-/// Shared state between the UART polling worker and BLE `COMM_CUSTOM_APP_DATA`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BridgeState {
-    uart_status: UartStatus,
-    rx_bytes: u32,
-    tx_bytes: u32,
-    rx_frames: u32,
-    last_frame: [u8; MAX_CAPTURED_FRAME],
-    last_frame_len: u8,
-    parser: FrameParser,
-    rx_ring: [u8; RX_RING_CAP],
-    rx_head: usize,
-    rx_count: usize,
-    tx_buf: [u8; MAX_TX_CHUNK],
-    tx_len: usize,
-    ota_state: OtaState,
-    ota_slot: u8,
-    ota_version: u32,
-    ota_chunks_mask: u32,
-    ota_pages_sent: u8,
-    ota_last_req_slot: u8,
-    ota_last_req_page: u8,
-    ota_last_req_ver: u32,
-    ota_confirm_ver: u32,
-    ota_slot_buf: [u8; SLOT_SIZE],
-}
-
-impl Default for BridgeState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BridgeState {
-    /// Initialize [`BridgeState`] directly in loader-owned heap memory without
-    /// staging the 4 KiB OTA slot buffer on the `LispBM` init thread stack.
-    pub(crate) fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>
-    {
-        vescpkg_rs::init_in_place!(Self {
-            uart_status: UartStatus::NotStarted,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_frames: 0,
-            last_frame: vescpkg_rs::init_zeroed_bytes(),
-            last_frame_len: 0,
-            parser: FrameParser::new(),
-            rx_ring: vescpkg_rs::init_zeroed_bytes(),
-            rx_head: 0,
-            rx_count: 0,
-            tx_buf: vescpkg_rs::init_zeroed_bytes(),
-            tx_len: 0,
-            ota_state: OtaState::Idle,
-            ota_slot: 0,
-            ota_version: 0,
-            ota_chunks_mask: 0,
-            ota_pages_sent: 0,
-            ota_last_req_slot: 0xff,
-            ota_last_req_page: 0xff,
-            ota_last_req_ver: 0,
-            ota_confirm_ver: 0,
-            ota_slot_buf: vescpkg_rs::init_zeroed_bytes(),
-        })
-    }
-
-    /// Create a fresh bridge state with empty buffers.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            uart_status: UartStatus::NotStarted,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_frames: 0,
-            last_frame: [0; MAX_CAPTURED_FRAME],
-            last_frame_len: 0,
-            parser: FrameParser::new(),
-            rx_ring: [0; RX_RING_CAP],
-            rx_head: 0,
-            rx_count: 0,
-            tx_buf: [0; MAX_TX_CHUNK],
-            tx_len: 0,
-            ota_state: OtaState::Idle,
-            ota_slot: 0,
-            ota_version: 0,
-            ota_chunks_mask: 0,
-            ota_pages_sent: 0,
-            ota_last_req_slot: 0xff,
-            ota_last_req_page: 0xff,
-            ota_last_req_ver: 0,
-            ota_confirm_ver: 0,
-            ota_slot_buf: [0xff; SLOT_SIZE],
-        }
-    }
-
-    /// Record one received byte from the LCM UART. Returns an immediate OTA
-    /// `RESPONSE_LEN` frame if an armed/sending transfer matched a loader `REQUEST`.
-    pub fn push_rx_byte(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> bool {
-        self.rx_bytes = self.rx_bytes.wrapping_add(1);
-        let tail = self
-            .rx_head
-            .wrapping_add(self.rx_count)
-            .checked_rem(RX_RING_CAP)
-            .unwrap_or(0);
-        if let Some(slot) = self.rx_ring.get_mut(tail) {
-            *slot = byte;
-        }
-        if self.rx_count == RX_RING_CAP {
-            self.rx_head = self
-                .rx_head
-                .wrapping_add(1)
-                .checked_rem(RX_RING_CAP)
-                .unwrap_or(0);
-        } else {
-            self.rx_count = self.rx_count.saturating_add(1);
-        }
-        if let Some(frame_len) = self.parser.push(byte) {
-            self.rx_frames = self.rx_frames.wrapping_add(1);
-            if let (Some(src), Some(dst), Ok(len_u8)) = (
-                self.parser.buf.get(..frame_len),
-                self.last_frame.get_mut(..frame_len),
-                u8::try_from(frame_len),
-            ) {
-                dst.copy_from_slice(src);
-                self.last_frame_len = len_u8;
-                return self.handle_recovery_frame(frame_len, ota_reply);
-            }
-        }
-        false
-    }
-
-    fn handle_recovery_frame(
-        &mut self,
-        frame_len: usize,
-        ota_reply: &mut [u8; RESPONSE_LEN],
-    ) -> bool {
-        let Some(frame) = self.last_frame.get(..frame_len) else {
-            return false;
-        };
-        if frame.get(2..7) != Some(&RECOVERY_PREFIX) {
-            return false;
-        }
-        let Some(&req_slot) = frame.get(7) else {
-            return false;
-        };
-        let Some(&req_page) = frame.get(8) else {
-            return false;
-        };
-        let Some(ver_slice) = frame.get(9..13) else {
-            return false;
-        };
-        let Ok(ver_bytes) = <[u8; 4]>::try_from(ver_slice) else {
-            return false;
-        };
-        let req_ver = u32::from_le_bytes(ver_bytes);
-
-        if frame_len == CONFIRM_LEN && req_page == RECOVERY_DONE {
-            if matches!(self.ota_state, OtaState::Armed | OtaState::Sending)
-                && req_slot == self.ota_slot
-                && req_ver == self.ota_version
-            {
-                self.ota_confirm_ver = req_ver;
-                self.ota_state = OtaState::Done;
-            }
-            return false;
-        }
-
-        if frame_len != REQUEST_LEN {
-            return false;
-        }
-
-        self.ota_last_req_slot = req_slot;
-        self.ota_last_req_page = req_page;
-        self.ota_last_req_ver = req_ver;
-
-        if !matches!(self.ota_state, OtaState::Armed | OtaState::Sending) {
-            return false;
-        }
-        if req_slot != self.ota_slot || usize::from(req_page) >= PAGES_PER_SLOT {
-            self.ota_state = OtaState::Error;
-            return false;
-        }
-
-        let Some(offset) = usize::from(req_page).checked_mul(PAGE_SIZE) else {
-            return false;
-        };
-        let Some(end) = offset.checked_add(PAGE_SIZE) else {
-            return false;
-        };
-        let Some(page_bytes) = self.ota_slot_buf.get(offset..end) else {
-            return false;
-        };
-        let Some(header) = frame.get(2..13) else {
-            return false;
-        };
-
-        ota_reply.fill(0);
-        let Ok(payload_len) = u8::try_from(RESPONSE_LEN.saturating_sub(5)) else {
-            return false;
-        };
-        if let Some(first) = ota_reply.first_mut() {
-            *first = FRAME_START;
-        }
-        if let Some(len_slot) = ota_reply.get_mut(1) {
-            *len_slot = payload_len;
-        }
-        if let Some(dst) = ota_reply.get_mut(2..13) {
-            dst.copy_from_slice(header);
-        }
-        if let Some(dst) = ota_reply.get_mut(13..141) {
-            dst.copy_from_slice(page_bytes);
-        }
-        if let Some(body) = ota_reply.get(2..173) {
-            let crc = lcm_protocol::crc(body).to_be_bytes();
-            if let Some(dst) = ota_reply.get_mut(173..175) {
-                dst.copy_from_slice(&crc);
-            }
-        }
-        if let Some(last) = ota_reply.get_mut(175) {
-            *last = FRAME_END;
-        }
-
-        self.ota_state = OtaState::Sending;
-        self.ota_pages_sent = self.ota_pages_sent.saturating_add(1);
-        true
-    }
-
-    /// Queue raw bytes to be sent to the LCM UART on the next worker tick.
-    pub fn queue_tx(&mut self, bytes: &[u8]) -> Option<u8> {
-        if self.tx_len != 0 || bytes.is_empty() || bytes.len() > MAX_TX_CHUNK {
-            return None;
-        }
-        let len_u8 = u8::try_from(bytes.len()).ok()?;
-        let dst = self.tx_buf.get_mut(..bytes.len())?;
-        dst.copy_from_slice(bytes);
-        self.tx_len = bytes.len();
-        Some(len_u8)
-    }
-
-    fn take_pending_tx(&mut self, out: &mut [u8; MAX_TX_CHUNK]) -> usize {
-        let len = self.tx_len;
-        if len == 0 {
-            return 0;
-        }
-        if let (Some(src), Some(dst)) = (self.tx_buf.get(..len), out.get_mut(..len)) {
-            dst.copy_from_slice(src);
-        }
-        self.tx_len = 0;
-        len
-    }
-
-    fn drain_rx(&mut self, out: &mut [u8]) -> usize {
-        let mut written = 0;
-        while self.rx_count > 0 {
-            let Some(dst) = out.get_mut(written) else {
-                break;
-            };
-            if let Some(&byte) = self.rx_ring.get(self.rx_head) {
-                *dst = byte;
-            }
-            self.rx_head = self
-                .rx_head
-                .wrapping_add(1)
-                .checked_rem(RX_RING_CAP)
-                .unwrap_or(0);
-            self.rx_count = self.rx_count.saturating_sub(1);
-            written = written.saturating_add(1);
-        }
-        written
-    }
-
-    fn reset_stats(&mut self) {
-        self.rx_bytes = 0;
-        self.tx_bytes = 0;
-        self.rx_frames = 0;
-        self.last_frame_len = 0;
-        self.parser.reset();
-        self.rx_head = 0;
-        self.rx_count = 0;
-        self.tx_len = 0;
-        self.ota_state = OtaState::Idle;
-        self.ota_chunks_mask = 0;
-        self.ota_pages_sent = 0;
-        self.ota_confirm_ver = 0;
-    }
-
-    fn ota_begin(&mut self, slot: u8, version: u32) -> u8 {
-        if slot > 1 || version == 0 {
-            return 1;
-        }
-        self.ota_slot = slot;
-        self.ota_version = version;
-        self.ota_chunks_mask = 0;
-        self.ota_pages_sent = 0;
-        self.ota_confirm_ver = 0;
-        self.ota_slot_buf.fill(0xff);
-        self.ota_state = OtaState::Loading;
-        0
-    }
-
-    fn ota_page(&mut self, page: u8, data: &[u8]) -> u8 {
-        if self.ota_state != OtaState::Loading || usize::from(page) >= PAGES_PER_SLOT {
-            return 0xff;
-        }
-        if data.len() != PAGE_SIZE {
-            return 0xfe;
-        }
-        let Some(offset) = usize::from(page).checked_mul(PAGE_SIZE) else {
-            return 0xff;
-        };
-        let Some(end) = offset.checked_add(PAGE_SIZE) else {
-            return 0xff;
-        };
-        let Some(dst) = self.ota_slot_buf.get_mut(offset..end) else {
-            return 0xff;
-        };
-        dst.copy_from_slice(data);
-        if let Some(bit) = 1_u32.checked_shl(u32::from(page)) {
-            self.ota_chunks_mask |= bit;
-        }
-        page
-    }
-
-    fn ota_arm(&mut self, expected_crc: u16) -> u8 {
-        if self.ota_state != OtaState::Loading {
-            return 1;
-        }
-        if self.ota_chunks_mask != u32::MAX {
-            return 2;
-        }
-        if lcm_protocol::crc(&self.ota_slot_buf) != expected_crc {
-            return 3;
-        }
-        self.ota_pages_sent = 0;
-        self.ota_confirm_ver = 0;
-        self.ota_state = OtaState::Armed;
-        0
-    }
-}
-
-/// Handle one BLE `COMM_CUSTOM_APP_DATA` command against [`BridgeState`].
-pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) -> Option<usize> {
-    let &cmd = packet.first()?;
-    match cmd {
-        CMD_STATUS => {
-            if packet.len() != 1 {
-                return None;
-            }
-            let frame_len = usize::from(state.last_frame_len);
-            let total = 15_usize.checked_add(frame_len)?;
-            let out = reply.get_mut(..total)?;
-            *out.first_mut()? = CMD_STATUS;
-            *out.get_mut(1)? = state.uart_status.as_u8();
-            out.get_mut(2..6)?
-                .copy_from_slice(&state.rx_bytes.to_le_bytes());
-            out.get_mut(6..10)?
-                .copy_from_slice(&state.tx_bytes.to_le_bytes());
-            out.get_mut(10..14)?
-                .copy_from_slice(&state.rx_frames.to_le_bytes());
-            *out.get_mut(14)? = state.last_frame_len;
-            if frame_len > 0 {
-                out.get_mut(15..total)?
-                    .copy_from_slice(state.last_frame.get(..frame_len)?);
-            }
-            Some(total)
-        }
-        CMD_SEND_RAW => {
-            let payload = packet.get(1..)?;
-            let status_byte = state.queue_tx(payload).unwrap_or(0xff);
-            let out = reply.get_mut(..2)?;
-            out.copy_from_slice(&[CMD_SEND_RAW, status_byte]);
-            Some(2)
-        }
-        CMD_DRAIN_RX => {
-            if packet.len() != 1 {
-                return None;
-            }
-            let body = reply.get_mut(2..)?;
-            let count = state.drain_rx(body);
-            let count_u8 = u8::try_from(count).ok()?;
-            *reply.first_mut()? = CMD_DRAIN_RX;
-            *reply.get_mut(1)? = count_u8;
-            2_usize.checked_add(count)
-        }
-        CMD_RESET => {
-            if packet.len() != 1 {
-                return None;
-            }
-            state.reset_stats();
-            let out = reply.get_mut(..2)?;
-            out.copy_from_slice(&[CMD_RESET, 0]);
-            Some(2)
-        }
-        CMD_OTA_BEGIN => {
-            let &slot = packet.get(1)?;
-            let ver_bytes: [u8; 4] = packet.get(2..6)?.try_into().ok()?;
-            let status = state.ota_begin(slot, u32::from_le_bytes(ver_bytes));
-            let out = reply.get_mut(..2)?;
-            out.copy_from_slice(&[CMD_OTA_BEGIN, status]);
-            Some(2)
-        }
-        CMD_OTA_PAGE => {
-            let &page = packet.get(1)?;
-            let data = packet.get(2..)?;
-            let status = state.ota_page(page, data);
-            let out = reply.get_mut(..2)?;
-            out.copy_from_slice(&[CMD_OTA_PAGE, status]);
-            Some(2)
-        }
-        CMD_OTA_ARM => {
-            let crc_bytes: [u8; 2] = packet.get(1..3)?.try_into().ok()?;
-            let status = state.ota_arm(u16::from_be_bytes(crc_bytes));
-            let out = reply.get_mut(..2)?;
-            out.copy_from_slice(&[CMD_OTA_ARM, status]);
-            Some(2)
-        }
-        CMD_OTA_STATUS => {
-            if packet.len() != 1 {
-                return None;
-            }
-            let out = reply.get_mut(..14)?;
-            *out.first_mut()? = CMD_OTA_STATUS;
-            *out.get_mut(1)? = state.ota_state.as_u8();
-            *out.get_mut(2)? = state.ota_slot;
-            *out.get_mut(3)? = state.ota_pages_sent;
-            *out.get_mut(4)? = state.ota_last_req_slot;
-            *out.get_mut(5)? = state.ota_last_req_page;
-            out.get_mut(6..10)?
-                .copy_from_slice(&state.ota_last_req_ver.to_le_bytes());
-            out.get_mut(10..14)?
-                .copy_from_slice(&state.ota_confirm_ver.to_le_bytes());
-            Some(14)
-        }
-        _ => None,
-    }
-}
+const UART_BAUD_RATE: u32 = 115_200;
+const UART_RX_CHUNK_LEN: usize = 64;
+const WORKER_STACK_BYTES: usize = 2_048;
+const UNAVAILABLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const OTA_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Worker owning `HW_UART_DEV` (`USART3` on `ADV200`) at 115200 8N1.
 pub struct LcmBridgeWorker {
     uart: Option<UartSession>,
 }
 
+impl LcmBridgeWorker {
+    fn read_uart_chunk(uart: &mut UartSession, out: &mut [u8; UART_RX_CHUNK_LEN]) -> usize {
+        let mut count = 0_usize;
+        for slot in out {
+            match uart.read() {
+                Ok(Some(byte)) => {
+                    *slot = byte;
+                    count = count.saturating_add(1);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        count
+    }
+
+    fn write_uart_and_count(
+        uart: &mut UartSession,
+        ctx: &mut ThreadContext<BridgeState>,
+        bytes: &[u8],
+    ) {
+        if let Ok(written) = uart.write(bytes) {
+            let _ = ctx.with_state_mut(|state| {
+                state.record_tx_bytes(written);
+            });
+        }
+    }
+}
+
 impl Worker for LcmBridgeWorker {
     type State = BridgeState;
 
     fn start(ctx: &mut ThreadContext<Self::State>) -> Option<Self> {
-        let baud = BaudRate::try_new(115_200).ok()?;
+        let baud = BaudRate::try_new(UART_BAUD_RATE).ok()?;
         let (uart, status) = match ctx
             .firmware()
             .uart()
@@ -676,64 +115,52 @@ impl Worker for LcmBridgeWorker {
             Err(err) => (None, UartStatus::from_error(err)),
         };
         let _ = ctx.with_state_mut(|state| {
-            state.uart_status = status;
+            state.set_uart_status(status);
         });
         Some(Self { uart })
     }
 
     fn step(&mut self, ctx: &mut ThreadContext<Self::State>) -> Option<Duration> {
         let Some(uart) = self.uart.as_mut() else {
-            return Some(Duration::from_millis(50));
+            return Some(UNAVAILABLE_POLL_INTERVAL);
         };
 
-        let mut rx_chunk = [0_u8; 64];
-        let mut rx_n = 0_usize;
-        for slot in &mut rx_chunk {
-            match uart.read() {
-                Ok(Some(byte)) => {
-                    *slot = byte;
-                    rx_n = rx_n.saturating_add(1);
-                }
-                Ok(None) | Err(_) => break,
+        let mut rx_chunk = [0_u8; UART_RX_CHUNK_LEN];
+        let rx_n = Self::read_uart_chunk(uart, &mut rx_chunk);
+        let mut tx_buf = [0_u8; RESPONSE_LEN];
+
+        let mut rx_offset = 0_usize;
+        let rx_slice = rx_chunk.get(..rx_n).unwrap_or(&[]);
+        while rx_offset < rx_n {
+            let action = ctx.with_state_mut(|state| {
+                state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
+            })?;
+            if let TxAction::Recovery { generation } = action
+                && let Ok(written) = uart.write(&tx_buf)
+            {
+                let _ = ctx.with_state_mut(|state| {
+                    state.record_recovery_sent(generation, written);
+                });
             }
         }
 
-        let mut ota_reply = [0_u8; RESPONSE_LEN];
-        let mut tx_chunk = [0_u8; MAX_TX_CHUNK];
-        let (send_ota, tx_n, fast) = ctx.with_state_mut(|state| {
-            let mut should_send_ota = false;
-            if let Some(bytes) = rx_chunk.get(..rx_n) {
-                for &b in bytes {
-                    if state.push_rx_byte(b, &mut ota_reply) {
-                        should_send_ota = true;
-                    }
-                }
-            }
-            let pending = state.take_pending_tx(&mut tx_chunk);
-            let active = matches!(state.ota_state, OtaState::Armed | OtaState::Sending);
-            (should_send_ota, pending, active)
+        let (raw_action, ota_active) = ctx.with_state_mut(|state| {
+            (
+                state.take_pending_tx_action(&mut tx_buf),
+                state.is_ota_active(),
+            )
         })?;
-
-        if send_ota
-            && let Ok(written) = uart.write(&ota_reply)
-            && let Ok(written_u32) = u32::try_from(written)
+        if let TxAction::Raw { len } = raw_action
+            && let Some(bytes) = tx_buf.get(..usize::from(len))
         {
-            let _ = ctx.with_state_mut(|state| {
-                state.tx_bytes = state.tx_bytes.wrapping_add(written_u32);
-            });
+            Self::write_uart_and_count(uart, ctx, bytes);
         }
 
-        if tx_n > 0
-            && let Some(bytes) = tx_chunk.get(..tx_n)
-            && let Ok(written) = uart.write(bytes)
-            && let Ok(written_u32) = u32::try_from(written)
-        {
-            let _ = ctx.with_state_mut(|state| {
-                state.tx_bytes = state.tx_bytes.wrapping_add(written_u32);
-            });
-        }
-
-        Some(Duration::from_millis(if fast { 2 } else { 5 }))
+        Some(if ota_active {
+            OTA_POLL_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
+        })
     }
 }
 
@@ -747,13 +174,9 @@ impl AppDataHandler for LcmBridgeAppData {
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
     ) {
-        let mut bytes = [0_u8; MAX_REPLY_LEN];
-        let Some(len) =
-            context.with_state_mut(|state| handle_command(state, packet.as_bytes(), &mut bytes))
-        else {
-            return;
-        };
-        let _ = reply.write_prefix(&bytes, len);
+        let _ = reply.write_with_scratch::<MAX_REPLY_LEN>(|bytes| {
+            context.with_state_mut(|state| handle_command(state, packet.as_bytes(), bytes))
+        });
     }
 }
 
@@ -766,9 +189,8 @@ impl VescPackage for LcmBridgePackage {
     fn start(
         start: PackageStart<'_>,
     ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        const STACK_BYTES: usize = 2_048;
         let mut started = start.install_runtime_state_in_place(BridgeState::init_in_place())?;
-        started.spawn_threads([ThreadSpec::worker::<LcmBridgeWorker, STACK_BYTES>(
+        started.spawn_threads([ThreadSpec::worker::<LcmBridgeWorker, WORKER_STACK_BYTES>(
             vescpkg_rs::thread_name!("LCM Bridge"),
         )])?;
         started.register_app_data::<LcmBridgeAppData>()?;
@@ -786,12 +208,15 @@ vescpkg_rs::vesc_package!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lcm_protocol::recovery::{CONFIRM_LEN, PAGE_SIZE, REQUEST_LEN, SLOT_SIZE};
+    use protocol::{DONE_PAGE_INDEX, FRAME_PREFIX, PAGES_PER_SLOT};
+    use vesc_protocol::seal_short_frame;
     use vescpkg_rs::testing::FirmwareTest;
 
     #[test]
     fn captures_valid_short_vesc_frame_and_reports_status() {
         let mut state = BridgeState::new();
-        state.uart_status = UartStatus::Ready;
+        state.set_uart_status(UartStatus::Ready);
         let mut ota_reply = [0_u8; RESPONSE_LEN];
         let payload = [36_u8, 101, 24];
         let crc = lcm_protocol::crc(&payload).to_be_bytes();
@@ -811,6 +236,57 @@ mod tests {
         assert_eq!(u32::from_le_bytes(reply[2..6].try_into().unwrap()), 9);
         assert_eq!(u32::from_le_bytes(reply[10..14].try_into().unwrap()), 1);
         assert_eq!(&reply[15..len], &frame);
+    }
+
+    #[test]
+    fn drains_rx_bytes_and_handles_short_reply_buffers() {
+        let mut state = BridgeState::new();
+        let mut ota_reply = [0_u8; RESPONSE_LEN];
+        for b in [0x11_u8, 0x22, 0x33] {
+            assert!(!state.push_rx_byte(b, &mut ota_reply));
+        }
+
+        // Reply buffer too short for header must not drop buffered RX bytes.
+        let mut tiny = [0_u8; 1];
+        assert_eq!(handle_command(&mut state, &[CMD_DRAIN_RX], &mut tiny), None);
+
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        assert_eq!(
+            handle_command(&mut state, &[CMD_DRAIN_RX], &mut reply),
+            Some(5)
+        );
+        assert_eq!(&reply[..5], &[CMD_DRAIN_RX, 3, 0x11, 0x22, 0x33]);
+
+        assert_eq!(
+            handle_command(&mut state, &[CMD_DRAIN_RX], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_DRAIN_RX, 0]);
+    }
+
+    #[test]
+    fn send_raw_reports_busy_and_invalid_lengths_with_0xff() {
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+
+        // Empty payload rejected.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SEND_RAW], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_SEND_RAW, 0xff]);
+
+        // First valid chunk accepted, second while pending rejected.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SEND_RAW, 0xaa, 0xbb], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_SEND_RAW, 2]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SEND_RAW, 0xcc], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_SEND_RAW, 0xff]);
     }
 
     #[test]
@@ -849,15 +325,11 @@ mod tests {
 
         // Simulate loader REQUEST for slot 1, page 31 (manifest), current version 1
         let mut req = [0_u8; REQUEST_LEN];
-        req[0] = FRAME_START;
-        req[1] = 11;
-        req[2..7].copy_from_slice(&RECOVERY_PREFIX);
+        req[2..7].copy_from_slice(&FRAME_PREFIX);
         req[7] = 1;
         req[8] = 31;
         req[9..13].copy_from_slice(&1_u32.to_le_bytes());
-        let req_crc = lcm_protocol::crc(&req[2..13]).to_be_bytes();
-        req[13..15].copy_from_slice(&req_crc);
-        req[15] = FRAME_END;
+        assert!(seal_short_frame(&mut req));
 
         let mut ota_reply = [0_u8; RESPONSE_LEN];
         let mut triggered = false;
@@ -867,7 +339,7 @@ mod tests {
             }
         }
         assert!(triggered);
-        assert_eq!(ota_reply[0], FRAME_START);
+        assert_eq!(ota_reply[0], vesc_protocol::SHORT_FRAME_START);
         assert_eq!(ota_reply[1], u8::try_from(RESPONSE_LEN - 5).unwrap());
         assert_eq!(&ota_reply[2..13], &req[2..13]);
         assert_eq!(
@@ -878,19 +350,15 @@ mod tests {
             u16::from_be_bytes([ota_reply[173], ota_reply[174]]),
             lcm_protocol::crc(&ota_reply[2..173])
         );
-        assert_eq!(ota_reply[175], FRAME_END);
+        assert_eq!(ota_reply[175], vesc_protocol::SHORT_FRAME_END);
 
         // Simulate loader CONFIRM for slot 1, version 2
         let mut confirm = [0_u8; CONFIRM_LEN];
-        confirm[0] = FRAME_START;
-        confirm[1] = 43;
-        confirm[2..7].copy_from_slice(&RECOVERY_PREFIX);
+        confirm[2..7].copy_from_slice(&FRAME_PREFIX);
         confirm[7] = 1;
-        confirm[8] = RECOVERY_DONE;
+        confirm[8] = DONE_PAGE_INDEX;
         confirm[9..13].copy_from_slice(&2_u32.to_le_bytes());
-        let confirm_crc = lcm_protocol::crc(&confirm[2..45]).to_be_bytes();
-        confirm[45..47].copy_from_slice(&confirm_crc);
-        confirm[47] = FRAME_END;
+        assert!(seal_short_frame(&mut confirm));
         for b in confirm {
             assert!(!state.push_rx_byte(b, &mut ota_reply));
         }
@@ -906,6 +374,78 @@ mod tests {
     }
 
     #[test]
+    fn ota_command_wire_error_codes_match_protocol() {
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+
+        // Bad slot / zero version -> [0x10, 1]
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 2, 1, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_BEGIN, 1]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 0, 0, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_BEGIN, 1]);
+
+        // Page while idle -> [0x11, 0xff]; arm while idle -> [0x12, 1]
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_PAGE, 0, 0xaa], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_PAGE, 0xff]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_ARM, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_ARM, 1]);
+
+        // Begin loading, wrong page length -> 0xfe, bad page index -> 0xff, missing pages -> 2
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 0, 1, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_BEGIN, 0]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_PAGE, 0, 0xaa], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_PAGE, 0xfe]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_PAGE, 32], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_PAGE, 0xff]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_ARM, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_ARM, 2]);
+
+        // Fill all pages then send wrong CRC -> 3
+        let img = [0x55_u8; SLOT_SIZE];
+        for page in 0..PAGES_PER_SLOT {
+            let mut pkt = [0_u8; 2 + PAGE_SIZE];
+            pkt[0] = CMD_OTA_PAGE;
+            pkt[1] = u8::try_from(page).unwrap();
+            pkt[2..].copy_from_slice(&img[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
+            assert_eq!(handle_command(&mut state, &pkt, &mut reply), Some(2));
+        }
+        let bad_crc = (lcm_protocol::crc(&img) ^ 0x00ff).to_be_bytes();
+        assert_eq!(
+            handle_command(
+                &mut state,
+                &[CMD_OTA_ARM, bad_crc[0], bad_crc[1]],
+                &mut reply
+            ),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_ARM, 3]);
+    }
+
+    #[test]
     fn queues_tx_bytes_and_runs_in_firmware_test() {
         let fw = FirmwareTest::new();
         let pkg = fw.start_package::<LcmBridgePackage>().unwrap();
@@ -917,6 +457,231 @@ mod tests {
 
         let reset = pkg.dispatch_app_data(&[CMD_RESET]).unwrap();
         assert_eq!(reset.as_bytes(), Some(&[CMD_RESET, 0][..]));
+        assert!(pkg.stop());
+    }
+
+    #[test]
+    fn golden_vectors_for_all_eight_commands_with_stale_scratch() {
+        let mut state = BridgeState::new();
+        state.set_uart_status(UartStatus::Ready);
+        let mut ota_reply = [0_u8; RESPONSE_LEN];
+        let payload = [36_u8, 101, 24];
+        let frame_crc = lcm_protocol::crc(&payload).to_be_bytes();
+        let frame = [
+            0x02,
+            3,
+            payload[0],
+            payload[1],
+            payload[2],
+            frame_crc[0],
+            frame_crc[1],
+            0x03,
+        ];
+        for b in frame {
+            assert!(!state.push_rx_byte(b, &mut ota_reply));
+        }
+        state.record_tx_bytes(0x12);
+
+        // Helper always pre-fills scratch with 0xa5 to catch uninitialized bytes.
+        let run = |s: &mut BridgeState, cmd: &[u8]| -> std::vec::Vec<u8> {
+            let mut scratch = [0xa5_u8; MAX_REPLY_LEN];
+            let len = handle_command(s, cmd, &mut scratch).expect("expected reply");
+            scratch[..len].to_vec()
+        };
+
+        // 0x01 STATUS
+        assert_eq!(
+            run(&mut state, &[CMD_STATUS]),
+            [
+                CMD_STATUS,
+                UartStatus::Ready.id(),
+                8,
+                0,
+                0,
+                0,
+                0x12,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                8,
+                frame[0],
+                frame[1],
+                frame[2],
+                frame[3],
+                frame[4],
+                frame[5],
+                frame[6],
+                frame[7],
+            ]
+        );
+
+        // 0x02 SEND_RAW
+        assert_eq!(
+            run(&mut state, &[CMD_SEND_RAW, 0xde, 0xad]),
+            [CMD_SEND_RAW, 2]
+        );
+
+        // 0x03 DRAIN_RX
+        let mut expected_drain = std::vec![CMD_DRAIN_RX, 8];
+        expected_drain.extend_from_slice(&frame);
+        assert_eq!(run(&mut state, &[CMD_DRAIN_RX]), expected_drain);
+
+        // 0x04 RESET
+        assert_eq!(run(&mut state, &[CMD_RESET]), [CMD_RESET, 0]);
+
+        // 0x10 OTA_BEGIN (slot 1, version 0x0403_0201)
+        assert_eq!(
+            run(&mut state, &[CMD_OTA_BEGIN, 1, 1, 2, 3, 4]),
+            [CMD_OTA_BEGIN, 0]
+        );
+
+        // 0x11 OTA_PAGE (page 0..32)
+        let img = [0x33_u8; SLOT_SIZE];
+        for page in 0..PAGES_PER_SLOT {
+            let mut pkt = [0_u8; 2 + PAGE_SIZE];
+            pkt[0] = CMD_OTA_PAGE;
+            pkt[1] = u8::try_from(page).unwrap();
+            pkt[2..].copy_from_slice(&img[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
+            assert_eq!(run(&mut state, &pkt), [CMD_OTA_PAGE, pkt[1]]);
+        }
+
+        // 0x12 OTA_ARM
+        let crc = lcm_protocol::crc(&img).to_be_bytes();
+        assert_eq!(
+            run(&mut state, &[CMD_OTA_ARM, crc[0], crc[1]]),
+            [CMD_OTA_ARM, 0]
+        );
+
+        // 0x13 OTA_STATUS (exact 14 bytes, no prior loader request -> 0xff/0xff/0)
+        assert_eq!(
+            run(&mut state, &[CMD_OTA_STATUS]),
+            [
+                CMD_OTA_STATUS,
+                OtaState::Armed.id(),
+                1,
+                0,
+                0xff,
+                0xff,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+        );
+    }
+
+    #[test]
+    fn short_reply_buffer_preflights_without_mutating_state() {
+        let mut state = BridgeState::new();
+        let mut ota_reply = [0_u8; RESPONSE_LEN];
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+
+        // Seed RX bytes and counters.
+        for b in [0x01_u8, 0x02, 0x03] {
+            assert!(!state.push_rx_byte(b, &mut ota_reply));
+        }
+
+        let mut tiny1 = [0xa5_u8; 1];
+
+        // RESET must not clear counters or RX ring.
+        assert_eq!(handle_command(&mut state, &[CMD_RESET], &mut tiny1), None);
+        assert_eq!(state.status_snapshot().rx_bytes, 3);
+
+        // SEND_RAW must not enqueue pending TX.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SEND_RAW, 0xaa], &mut tiny1),
+            None
+        );
+        let mut tx = [0_u8; MAX_TX_CHUNK];
+        assert_eq!(state.take_pending_tx(&mut tx), 0);
+
+        // DRAIN_RX must not drain bytes.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_DRAIN_RX], &mut tiny1),
+            None
+        );
+
+        // OTA_BEGIN must not transition from Idle to Loading.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 1, 5, 0, 0, 0], &mut tiny1),
+            None
+        );
+        assert_eq!(state.ota().snapshot().state, OtaState::Idle);
+
+        // OTA_STATUS requires 14 bytes.
+        let mut tiny13 = [0xa5_u8; 13];
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_STATUS], &mut tiny13),
+            None
+        );
+
+        // Start loading validly, fill 32 pages, then verify OTA_PAGE & OTA_ARM preflight.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 0, 1, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        let img = [0x11_u8; SLOT_SIZE];
+        for page in 0..PAGES_PER_SLOT {
+            let mut pkt = [0_u8; 2 + PAGE_SIZE];
+            pkt[0] = CMD_OTA_PAGE;
+            pkt[1] = u8::try_from(page).unwrap();
+            pkt[2..].copy_from_slice(&img[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
+            if page == 0 {
+                // Undersized reply rejects without accepting page 0.
+                assert_eq!(handle_command(&mut state, &pkt, &mut tiny1), None);
+                continue;
+            }
+            assert_eq!(handle_command(&mut state, &pkt, &mut reply), Some(2));
+        }
+        let crc = lcm_protocol::crc(&img).to_be_bytes();
+        // Page 0 was never accepted because its reply buffer was too small.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_ARM, crc[0], crc[1]], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_ARM, 2]);
+
+        // Now upload page 0 and verify OTA_ARM with 1-byte buffer does not arm.
+        let mut pkt0 = [0_u8; 2 + PAGE_SIZE];
+        pkt0[0] = CMD_OTA_PAGE;
+        pkt0[1] = 0;
+        pkt0[2..].copy_from_slice(&img[..PAGE_SIZE]);
+        assert_eq!(handle_command(&mut state, &pkt0, &mut reply), Some(2));
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_ARM, crc[0], crc[1]], &mut tiny1),
+            None
+        );
+        assert_eq!(state.ota().snapshot().state, OtaState::Loading);
+
+        // Verify RX bytes were preserved through the earlier failed DRAIN_RX / RESET.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_DRAIN_RX], &mut reply),
+            Some(5)
+        );
+        assert_eq!(&reply[..5], &[CMD_DRAIN_RX, 3, 0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn firmware_test_preserves_none_reply_after_valid_reply() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<LcmBridgePackage>().unwrap();
+
+        let status = pkg.dispatch_app_data(&[CMD_STATUS]).unwrap();
+        assert_eq!(status.as_bytes().map(<[u8]>::len), Some(15));
+
+        let unknown = pkg.dispatch_app_data(&[0x99]).unwrap();
+        assert_eq!(unknown.as_bytes(), None);
+
+        let ota = pkg.dispatch_app_data(&[CMD_OTA_STATUS]).unwrap();
+        assert_eq!(ota.as_bytes().map(<[u8]>::len), Some(14));
         assert!(pkg.stop());
     }
 }
