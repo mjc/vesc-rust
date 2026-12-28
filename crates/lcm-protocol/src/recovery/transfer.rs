@@ -134,11 +134,16 @@ impl Transfer {
         if !provisioned(key) {
             return None;
         }
-        let (destination, previous, protected_version) = match inspect_slots(key, slots) {
-            BootCandidates::Empty => (SlotId::A, None, None),
-            BootCandidates::One(active) => (active.id().other(), Some(active.version()), None),
-            BootCandidates::Two { primary, fallback } => match protected_slot {
-                Some(protected) => {
+        let (destination, previous, protected_version) =
+            match (inspect_slots(key, slots), protected_slot) {
+                (BootCandidates::Empty, _) => (SlotId::A, None, None),
+                (BootCandidates::One(active), _) => {
+                    (active.id().other(), Some(active.version()), None)
+                }
+                (BootCandidates::Two { primary, fallback }, None) => {
+                    (fallback.id(), Some(primary.version()), None)
+                }
+                (BootCandidates::Two { primary, fallback }, Some(protected)) => {
                     let protected_version = if protected == primary.id() {
                         primary.version()
                     } else {
@@ -150,9 +155,7 @@ impl Transfer {
                         Some(protected_version),
                     )
                 }
-                None => (fallback.id(), Some(primary.version()), None),
-            },
-        };
+            };
         Some(Self {
             destination,
             previous,
@@ -338,12 +341,7 @@ impl Transfer {
                     *page = next_page;
                     return AcceptOutcome::Done(Step::Next);
                 }
-                let [slot_a, slot_b] = flash.slots();
-                let slot_bytes = match self.destination {
-                    SlotId::A => slot_a,
-                    SlotId::B => slot_b,
-                };
-                let body = SlotView::from_slot(slot_bytes).body();
+                let body = SlotView::from_slots(flash.slots(), self.destination).body();
                 let Some(version) = verify_pending(key, self.destination, body, manifest) else {
                     self.phase = Phase::Failed;
                     return AcceptOutcome::Done(Step::Failed);

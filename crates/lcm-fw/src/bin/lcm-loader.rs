@@ -194,17 +194,18 @@ mod target {
                 Step::Retry => (),
                 Step::Failed => return false,
                 Step::Installed => {
-                    if let Some(installed) = session.installed() {
-                        let Some((frame, _)) = rx.split_first_chunk_mut::<CONFIRM_LEN>() else {
+                    let Some(installed) = session.installed() else {
+                        return true;
+                    };
+                    let Some((frame, _)) = rx.split_first_chunk_mut::<CONFIRM_LEN>() else {
+                        return true;
+                    };
+                    installed.confirm_into(frame);
+                    for _ in 0..CONFIRM_REPEAT_COUNT {
+                        if !write_bytes_timeout(&uart, frame, TX_TIMEOUT_MS) {
                             return true;
-                        };
-                        installed.confirm_into(frame);
-                        for _ in 0..CONFIRM_REPEAT_COUNT {
-                            if !write_bytes_timeout(&uart, frame, TX_TIMEOUT_MS) {
-                                return true;
-                            }
-                            wait(CONFIRM_GAP_MS);
                         }
+                        wait(CONFIRM_GAP_MS);
                     }
                     return true;
                 }
@@ -246,22 +247,20 @@ mod target {
         // maintenance and keeping `lcm-loader` inside its 8 KiB flash budget).
         let (installed, protected_slot) = match selection {
             BootSelection::Maintenance => {
-                let protected_slot = if cause.is_watchdog() {
-                    inspect_slots(key, flash.slots())
-                        .fallback()
-                        .map(|slot| slot.id())
-                } else {
-                    None
-                };
+                let protected_slot = cause
+                    .is_watchdog()
+                    .then(|| {
+                        inspect_slots(key, flash.slots())
+                            .fallback()
+                            .map(|slot| slot.id())
+                    })
+                    .flatten();
                 set_led(true);
                 while button_pressed() {
                     hk32f030m::cortex_m::asm::nop();
                 }
-                let installed = if wrpr_ok {
-                    maintenance(&mut flash, MAINTENANCE_MAX_POLLS, protected_slot)
-                } else {
-                    false
-                };
+                let installed =
+                    wrpr_ok && maintenance(&mut flash, MAINTENANCE_MAX_POLLS, protected_slot);
                 (installed, protected_slot)
             }
             BootSelection::Fallback => {
