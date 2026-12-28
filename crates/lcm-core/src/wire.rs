@@ -4,50 +4,217 @@ use crate::{Board, MAX_FRAME};
 const POLL: [u8; 3] = [36, 101, 24];
 const VALUES: u8 = 4;
 
-/// Refloat LCM telemetry state codes and flag bits carried in the first byte
-/// after the `[36, 101, 24]` poll header (`lukash/refloat 4d800386f2 src/lcm.c`
-/// and `src/state.c`).
-pub mod refloat_state {
-    /// First riding state (`1..=5` are riding states).
-    pub const RIDING_MIN: u8 = 1;
-    /// Last riding state (`1..=5` are riding states).
-    pub const RIDING_MAX: u8 = 5;
-    /// Darkride riding state (`4`): headlight direction is inverted.
-    pub const DARKRIDE: u8 = 4;
-    /// First parked state safe for guarded shutdown (`6..=13 | 15`).
-    pub const PARKED_MIN: u8 = 6;
-    /// Last parked state safe for guarded shutdown (`15`).
-    pub const PARKED_MAX: u8 = 15;
-    /// State `14` is explicitly excluded from parked shutdown eligibility.
-    pub const SHUTDOWN_EXCLUDED: u8 = 14;
+/// Maximum absolute duty cycle percentage allowed in Refloat riding frames.
+const MAX_RIDING_DUTY_PCT: u8 = 100;
+/// Maximum absolute pitch angle (degrees) allowed in Refloat parked frames.
+const MAX_PARKED_PITCH_DEG: u8 = 180;
+/// Maximum absolute electrical RPM allowed for guarded shutdown.
+const SHUTDOWN_MAX_ERPM: u32 = 10;
+/// Maximum absolute battery current (centiamps) allowed for guarded shutdown.
+const SHUTDOWN_MAX_CENTIAMPS: u32 = 100;
+/// Maximum absolute battery current (whole amps) in Refloat wire units for shutdown.
+const SHUTDOWN_MAX_REFLOAT_AMPS: u16 = 1;
+/// Consecutive missed Refloat polls allowed before falling back to `GET_VALUES`.
+const REFLOAT_MAX_MISSES: u8 = 2;
+/// Number of `GET_VALUES` slots spent before reprobing Refloat.
+const VESC_FALLBACK_SLOTS: u8 = 49;
 
-    /// Low-nibble mask for the Refloat state code (`0x0F`).
-    pub const STATE_MASK: u8 = 0x0f;
-    /// Bit shift of the 2-bit left/right footpad contact field in `flags`.
-    pub const PADS_SHIFT: u8 = 4;
-    /// Unshifted mask for the 2-bit left/right footpad contact field (`0b11`).
-    pub const PADS_MASK: u8 = 0b11;
-    /// Reserved bit in `flags` (`0x40`); frames with this bit set are rejected.
-    pub const FLAG_RESERVED: u8 = 1 << 6;
-    /// Handtest flag bit in `flags` (`0x80`).
-    pub const FLAG_HANDTEST: u8 = 1 << 7;
+/// Refloat LCM telemetry state codes (`0..=15`), carried in the low nibble of
+/// the `flags` byte after the `[36, 101, 24]` poll header
+/// (`lukash/refloat 4d800386f2 src/lcm.c` and `src/state.c`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefloatState {
+    /// State `0`: startup (neither riding nor shutdown-eligible).
+    Startup = 0,
+    /// State `1`: running.
+    Running = 1,
+    /// State `2`: running with tiltback.
+    Tiltback = 2,
+    /// State `3`: running with wheelslip.
+    Wheelslip = 3,
+    /// State `4`: darkride (inverted headlight direction).
+    Darkride = 4,
+    /// State `5`: running in flywheel mode.
+    Flywheel = 5,
+    /// State `6`: parked and eligible for guarded shutdown.
+    Parked6 = 6,
+    /// State `7`: parked and eligible for guarded shutdown.
+    Parked7 = 7,
+    /// State `8`: parked and eligible for guarded shutdown.
+    Parked8 = 8,
+    /// State `9`: parked and eligible for guarded shutdown.
+    Parked9 = 9,
+    /// State `10`: parked and eligible for guarded shutdown.
+    Parked10 = 10,
+    /// State `11`: parked and eligible for guarded shutdown.
+    Parked11 = 11,
+    /// State `12`: parked and eligible for guarded shutdown.
+    Parked12 = 12,
+    /// State `13`: parked and eligible for guarded shutdown.
+    Parked13 = 13,
+    /// State `14`: non-riding state explicitly excluded from guarded shutdown.
+    ShutdownExcluded = 14,
+    /// State `15`: parked and eligible for guarded shutdown.
+    Parked15 = 15,
+}
 
-    /// Returns `true` when `state` is in the Refloat riding range (`1..=5`).
+impl RefloatState {
+    /// Decode a 4-bit Refloat state code (`0..=15`), returning `None` if `raw > 15`.
     #[inline(always)]
     #[must_use]
-    pub const fn is_riding_state(state: u8) -> bool {
-        state.wrapping_sub(RIDING_MIN) < (RIDING_MAX - RIDING_MIN + 1)
+    pub const fn from_nibble(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Startup),
+            1 => Some(Self::Running),
+            2 => Some(Self::Tiltback),
+            3 => Some(Self::Wheelslip),
+            4 => Some(Self::Darkride),
+            5 => Some(Self::Flywheel),
+            6 => Some(Self::Parked6),
+            7 => Some(Self::Parked7),
+            8 => Some(Self::Parked8),
+            9 => Some(Self::Parked9),
+            10 => Some(Self::Parked10),
+            11 => Some(Self::Parked11),
+            12 => Some(Self::Parked12),
+            13 => Some(Self::Parked13),
+            14 => Some(Self::ShutdownExcluded),
+            15 => Some(Self::Parked15),
+            _ => None,
+        }
     }
 
-    /// Returns `true` when `state` is a parked state safe for guarded shutdown
-    /// (`6..=13 | 15`, explicitly excluding `14`).
-    ///
-    /// When passed a full `flags` byte, any set upper bit (`pads`, `reserved`,
-    /// or `handtest`) yields `>= 16`, so this rejects unsafe flags directly.
+    /// Return the raw 4-bit wire value (`0..=15`).
     #[inline(always)]
     #[must_use]
-    pub const fn is_parked_shutdown_state(state: u8) -> bool {
-        state.wrapping_sub(PARKED_MIN) < (PARKED_MAX - PARKED_MIN + 1) && state != SHUTDOWN_EXCLUDED
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Return `true` when this state represents riding (`1..=5`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_riding(self) -> bool {
+        match self {
+            Self::Running | Self::Tiltback | Self::Wheelslip | Self::Darkride | Self::Flywheel => {
+                true
+            }
+            Self::Startup
+            | Self::Parked6
+            | Self::Parked7
+            | Self::Parked8
+            | Self::Parked9
+            | Self::Parked10
+            | Self::Parked11
+            | Self::Parked12
+            | Self::Parked13
+            | Self::ShutdownExcluded
+            | Self::Parked15 => false,
+        }
+    }
+
+    /// Interpret the state-dependent `level` byte as a validated [`Motion`].
+    ///
+    /// Riding states (`1..=5`) require `duty <= 100` (with [`Self::Darkride`]
+    /// setting `inverted = true`). All other states require `pitch <= 180`.
+    #[inline(always)]
+    pub const fn motion(self, level: u8) -> Result<Motion, Error> {
+        let is_riding = self.is_riding();
+        let limit = if is_riding {
+            MAX_RIDING_DUTY_PCT
+        } else {
+            MAX_PARKED_PITCH_DEG
+        };
+        if level > limit {
+            return Err(Error::Payload);
+        }
+        Ok(if is_riding {
+            Motion::Riding {
+                duty: level,
+                inverted: self.as_u8() == Self::Darkride.as_u8(),
+            }
+        } else {
+            Motion::Parked { pitch: level }
+        })
+    }
+
+    /// Return `true` when this state allows guarded button-hold shutdown
+    /// (`6..=13 | 15`, explicitly excluding `0`, riding states `1..=5`, and `14`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn allows_shutdown(self) -> bool {
+        match self {
+            Self::Parked6
+            | Self::Parked7
+            | Self::Parked8
+            | Self::Parked9
+            | Self::Parked10
+            | Self::Parked11
+            | Self::Parked12
+            | Self::Parked13
+            | Self::Parked15 => true,
+            Self::Startup
+            | Self::Running
+            | Self::Tiltback
+            | Self::Wheelslip
+            | Self::Darkride
+            | Self::Flywheel
+            | Self::ShutdownExcluded => false,
+        }
+    }
+}
+
+/// Parsed and validated Refloat `flags` byte (first byte after the poll header).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefloatFlags {
+    /// Decoded 4-bit state code (`0..=15`).
+    pub state: RefloatState,
+    /// Two-bit left/right footpad contact mask (`0..=3`).
+    pub pads: u8,
+    /// Handtest flag bit (`0x80`).
+    pub handtest: bool,
+}
+
+impl RefloatFlags {
+    /// Low-nibble mask for the Refloat state code (`0x0F`).
+    const STATE_MASK: u8 = 0x0f;
+    /// Bit shift of the 2-bit left/right footpad contact field.
+    const PADS_SHIFT: u8 = 4;
+    /// Unshifted mask for the 2-bit left/right footpad contact field (`0b11`).
+    const PADS_MASK: u8 = 0b11;
+    /// Reserved bit (`0x40`); frames with this bit set are rejected.
+    const FLAG_RESERVED: u8 = 1 << 6;
+    /// Handtest flag bit (`0x80`).
+    const FLAG_HANDTEST: u8 = 1 << 7;
+
+    /// Parse a raw `flags` byte, rejecting frames with the reserved bit set.
+    #[inline(always)]
+    pub const fn parse(raw: u8) -> Result<Self, Error> {
+        if raw & Self::FLAG_RESERVED != 0 {
+            return Err(Error::Payload);
+        }
+        let Some(state) = RefloatState::from_nibble(raw & Self::STATE_MASK) else {
+            return Err(Error::Payload);
+        };
+        Ok(Self {
+            state,
+            pads: (raw >> Self::PADS_SHIFT) & Self::PADS_MASK,
+            handtest: raw & Self::FLAG_HANDTEST != 0,
+        })
+    }
+}
+
+#[inline(always)]
+const fn is_safe_parked_flags(
+    state: RefloatState,
+    motion: Motion,
+    pads: u8,
+    handtest: bool,
+) -> bool {
+    match motion {
+        Motion::Parked { .. } => state.allows_shutdown() && pads == 0 && !handtest,
+        Motion::Riding { .. } => false,
     }
 }
 
@@ -96,7 +263,7 @@ pub struct Telemetry {
     /// State used for display only.
     pub motion: Motion,
     /// Low four bits of Refloat state, absent on fallback.
-    pub state: Option<u8>,
+    pub state: Option<RefloatState>,
     /// Left and right contacts as a bitmask.
     pub pads: u8,
     /// Refloat handtest flag.
@@ -111,6 +278,23 @@ pub struct Telemetry {
     pub decivolts: u16,
     /// Riding light, idle light and status bar percentages.
     pub brightness: Option<[u8; 3]>,
+}
+
+impl Telemetry {
+    /// Return `true` when this sample is a fresh, idle Refloat reading that
+    /// qualifies for guarded button-hold shutdown.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_safe_parked_for_shutdown(&self) -> bool {
+        match (self.source, self.state) {
+            (Source::Refloat, Some(state)) => {
+                is_safe_parked_flags(state, self.motion, self.pads, self.handtest)
+                    && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
+                    && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
+            }
+            (Source::Vesc, _) | (Source::Refloat, None) => false,
+        }
+    }
 }
 
 /// A disabled external module is an explicit response with no telemetry.
@@ -147,6 +331,8 @@ fn validate_values(body: &[u8]) -> Result<(&[u8; 54], u16, u16), Error> {
 
 struct ValidRefloat<'a> {
     head: &'a [u8; 9],
+    flags: RefloatFlags,
+    motion: Motion,
     brightness: Option<[u8; 3]>,
     decivolts: u16,
 }
@@ -156,17 +342,8 @@ fn validate_refloat_after_poll(after_poll: &[u8]) -> Result<ValidRefloat<'_>, Er
     let Some((head, rest)) = after_poll.split_first_chunk::<9>() else {
         return Err(Error::Payload);
     };
-    let flags = head[0];
-    let level = head[2];
-    let state = flags & refloat_state::STATE_MASK;
-    let limit = if refloat_state::is_riding_state(state) {
-        100
-    } else {
-        180
-    };
-    if flags & refloat_state::FLAG_RESERVED != 0 || level > limit {
-        return Err(Error::Payload);
-    }
+    let flags = RefloatFlags::parse(head[0])?;
+    let motion = flags.state.motion(head[2])?;
     let brightness = if rest.is_empty() {
         None
     } else {
@@ -181,6 +358,8 @@ fn validate_refloat_after_poll(after_poll: &[u8]) -> Result<ValidRefloat<'_>, Er
     let decivolts = voltage(head[7], head[8])?;
     Ok(ValidRefloat {
         head,
+        flags,
+        motion,
         brightness,
         decivolts,
     })
@@ -201,26 +380,17 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
     }
     let ValidRefloat {
         head,
+        flags,
+        motion,
         brightness,
         decivolts,
     } = validate_refloat_after_poll(after_poll)?;
-    let flags = head[0];
-    let state = flags & refloat_state::STATE_MASK;
-    let level = head[2];
-    let motion = if refloat_state::is_riding_state(state) {
-        Motion::Riding {
-            duty: level,
-            inverted: state == refloat_state::DARKRIDE,
-        }
-    } else {
-        Motion::Parked { pitch: level }
-    };
     Ok(Reply::Sample(Telemetry {
         source: Source::Refloat,
         motion,
-        state: Some(state),
-        pads: (flags >> refloat_state::PADS_SHIFT) & refloat_state::PADS_MASK,
-        handtest: flags & refloat_state::FLAG_HANDTEST != 0,
+        state: Some(flags.state),
+        pads: flags.pads,
+        handtest: flags.handtest,
         fault: head[1],
         erpm: i32::from(i16::from_be_bytes([head[3], head[4]])),
         input_centiamps: i32::from(i16::from_be_bytes([head[5], head[6]])) * 100,
@@ -314,14 +484,28 @@ pub fn encode_charge(active: bool, decivolts: i16, deciamps: i16) -> [u8; 14] {
     out
 }
 
+/// Protocol discovery and fallback state for [`Link`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkPhase {
+    /// No Refloat reply received yet; counts consecutive missed probes (`0..=2`).
+    Unidentified { misses: u8 },
+    /// Spending `remaining` slots (`1..=49`) on generic VESC `GET_VALUES` before reprobing.
+    VescFallback { remaining: u8 },
+    /// Refloat responded previously; counts consecutive missed probes (`0..=2`).
+    Identified { misses: u8 },
+}
+
+impl Default for LinkPhase {
+    fn default() -> Self {
+        Self::Unidentified { misses: 0 }
+    }
+}
+
 /// Single outstanding request. Start a new slot only after a reply or timeout.
 #[derive(Default)]
 pub struct Link {
     pending: Option<Source>,
-    // 0..=2: unidentified Refloat (misses 0..=2)
-    // 3..=51: VESC GET_VALUES fallback (slots remaining = state - 2; 3 -> 2 reprobes)
-    // 52..=54: identified Refloat (misses 0..=2)
-    state: u8,
+    phase: LinkPhase,
 }
 
 impl Link {
@@ -329,27 +513,48 @@ impl Link {
     /// response, spend 49 slots on GET_VALUES before rechecking Refloat.
     pub fn request(&mut self, board: Board) -> &'static [u8] {
         if self.pending == Some(Source::Refloat) {
-            self.state = if self.state == 2 || self.state == 54 {
-                51
-            } else {
-                self.state + 1
+            self.phase = match self.phase {
+                LinkPhase::Unidentified { misses } if misses < REFLOAT_MAX_MISSES => {
+                    LinkPhase::Unidentified { misses: misses + 1 }
+                }
+                LinkPhase::Identified { misses } if misses < REFLOAT_MAX_MISSES => {
+                    LinkPhase::Identified { misses: misses + 1 }
+                }
+                LinkPhase::Unidentified { .. }
+                | LinkPhase::Identified { .. }
+                | LinkPhase::VescFallback { .. } => LinkPhase::VescFallback {
+                    remaining: VESC_FALLBACK_SLOTS,
+                },
             };
         }
-        if self.state.wrapping_sub(3) < 49 {
-            self.state -= 1;
-            self.pending = Some(Source::Vesc);
-            return &GET_VALUES;
-        }
-        self.pending = Some(Source::Refloat);
-        if self.state >= 52 {
-            return &const { poll::<8>(b"") };
-        }
-        match board {
-            Board::PintV => &const { poll::<20>(b"PintV_0_1_0\0") },
-            Board::Xrv => &const { poll::<18>(b"XRV_0_1_0\0") },
-            Board::Gtv => &const { poll::<18>(b"GTV_0_1_0\0") },
-            Board::AdvP42a | Board::AdvDg40 => &const { poll::<18>(b"ADV_0_1_0\0") },
-            Board::Adv2 => &const { poll::<19>(b"ADV2_0_1_0\0") },
+        match self.phase {
+            LinkPhase::VescFallback { remaining } => {
+                self.phase = if remaining > 1 {
+                    LinkPhase::VescFallback {
+                        remaining: remaining - 1,
+                    }
+                } else {
+                    LinkPhase::Unidentified {
+                        misses: REFLOAT_MAX_MISSES,
+                    }
+                };
+                self.pending = Some(Source::Vesc);
+                &GET_VALUES
+            }
+            LinkPhase::Identified { .. } => {
+                self.pending = Some(Source::Refloat);
+                &const { poll::<8>(b"") }
+            }
+            LinkPhase::Unidentified { .. } => {
+                self.pending = Some(Source::Refloat);
+                match board {
+                    Board::PintV => &const { poll::<20>(b"PintV_0_1_0\0") },
+                    Board::Xrv => &const { poll::<18>(b"XRV_0_1_0\0") },
+                    Board::Gtv => &const { poll::<18>(b"GTV_0_1_0\0") },
+                    Board::AdvP42a | Board::AdvDg40 => &const { poll::<18>(b"ADV_0_1_0\0") },
+                    Board::Adv2 => &const { poll::<19>(b"ADV2_0_1_0\0") },
+                }
+            }
         }
     }
 
@@ -367,12 +572,14 @@ impl Link {
         self.pending = None;
         match reply {
             Reply::Disabled => {
-                self.state = 51;
+                self.phase = LinkPhase::VescFallback {
+                    remaining: VESC_FALLBACK_SLOTS,
+                };
                 Ok(None)
             }
             Reply::Sample(t) => {
                 if source == Source::Refloat {
-                    self.state = 52;
+                    self.phase = LinkPhase::Identified { misses: 0 };
                 }
                 Ok(Some(t))
             }
@@ -394,25 +601,76 @@ impl Link {
         let [36, 101, 24, after_poll @ ..] = body else {
             return Err(Error::Payload);
         };
-        let head = if after_poll.is_empty() {
+        let refloat = if after_poll.is_empty() {
             None
         } else {
-            Some(validate_refloat_after_poll(after_poll)?.head)
+            Some(validate_refloat_after_poll(after_poll)?)
         };
         if self.pending != Some(Source::Refloat) {
             return Err(Error::Unexpected);
         }
         self.pending = None;
-        let Some(head) = head else {
-            self.state = 51;
+        let Some(valid) = refloat else {
+            self.phase = LinkPhase::VescFallback {
+                remaining: VESC_FALLBACK_SLOTS,
+            };
             return Ok(false);
         };
-        self.state = 52;
-        let flags = head[0];
-        let erpm = i16::from_be_bytes([head[3], head[4]]);
-        let amps = i16::from_be_bytes([head[5], head[6]]);
-        Ok(refloat_state::is_parked_shutdown_state(flags)
-            && erpm.wrapping_add(10) as u16 <= 20
-            && amps.wrapping_add(1) as u16 <= 2)
+        self.phase = LinkPhase::Identified { misses: 0 };
+        let erpm = i16::from_be_bytes([valid.head[3], valid.head[4]]);
+        let amps = i16::from_be_bytes([valid.head[5], valid.head[6]]);
+        Ok(is_safe_parked_flags(
+            valid.flags.state,
+            valid.motion,
+            valid.flags.pads,
+            valid.flags.handtest,
+        ) && erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM as u16
+            && amps.unsigned_abs() <= SHUTDOWN_MAX_REFLOAT_AMPS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refloat_state_round_trips_and_classifies_all_nibbles() {
+        for raw in 0..=15u8 {
+            let state = RefloatState::from_nibble(raw).expect("valid 4-bit state");
+            assert_eq!(state.as_u8(), raw);
+            let allows = matches!(raw, 6..=13 | 15);
+            assert_eq!(state.allows_shutdown(), allows, "raw={raw}");
+            if matches!(raw, 1..=5) {
+                assert_eq!(
+                    state.motion(100),
+                    Ok(Motion::Riding {
+                        duty: 100,
+                        inverted: raw == 4,
+                    })
+                );
+                assert_eq!(state.motion(101), Err(Error::Payload));
+            } else {
+                assert_eq!(state.motion(180), Ok(Motion::Parked { pitch: 180 }));
+                assert_eq!(state.motion(181), Err(Error::Payload));
+            }
+        }
+        for raw in 16..=u8::MAX {
+            assert_eq!(RefloatState::from_nibble(raw), None);
+        }
+    }
+
+    #[test]
+    fn refloat_flags_reject_reserved_bit_and_extract_fields() {
+        for raw in 0..=u8::MAX {
+            let parsed = RefloatFlags::parse(raw);
+            if raw & 0x40 != 0 {
+                assert_eq!(parsed, Err(Error::Payload), "raw={raw:#x}");
+            } else {
+                let flags = parsed.expect("unreserved flags should parse");
+                assert_eq!(flags.state.as_u8(), raw & 0x0f);
+                assert_eq!(flags.pads, (raw >> 4) & 0b11);
+                assert_eq!(flags.handtest, raw & 0x80 != 0);
+            }
+        }
     }
 }

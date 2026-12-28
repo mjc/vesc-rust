@@ -1,10 +1,13 @@
 //! Host-side slot packaging, frame reply generation, and UART sender state machine.
 
 use super::{
-    APP_BODY_SIZE, COMMIT_CRC_OFFSET, CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, Key,
-    MANIFEST_FIELDS_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX, PAGE_SIZE,
-    REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, Slots, image_crc, is_newer_version, is_valid_frame,
-    provisioned, read_u32_le, seal_frame, sign, slot_base, verify_manifest_and_body,
+    APP_BODY_SIZE, COMMIT_CRC_OFFSET, CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_DATA_OFFSET,
+    FRAME_PAGE_OFFSET, FRAME_PREFIX, FRAME_PREFIX_OFFSET, FRAME_SLOT_OFFSET, FRAME_TAG_OFFSET,
+    FRAME_VERSION_OFFSET, Key, MANIFEST_FIELDS_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC,
+    MANIFEST_PAGE_INDEX, MANIFEST_SIZE_OFFSET, MANIFEST_SLOT_BASE_OFFSET, MANIFEST_VERSION_OFFSET,
+    PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, Slots, image_crc, is_newer_version,
+    is_valid_frame, provisioned, read_u32_le, seal_frame, sign, slot_base,
+    verify_manifest_and_body,
 };
 
 /// Package a raw application binary into a full [`SLOT_SIZE`]-byte slot image
@@ -18,10 +21,11 @@ pub fn package_slot(key: &Key, slot: u8, version: u32, app: &[u8]) -> Option<[u8
     let mut out = [0xff; SLOT_SIZE];
     let (body, manifest) = out.split_at_mut(APP_BODY_SIZE);
     body[..app.len()].copy_from_slice(app);
-    manifest[..8].copy_from_slice(MANIFEST_MAGIC);
-    manifest[8..12].copy_from_slice(&slot_base(slot).to_le_bytes());
-    manifest[12..16].copy_from_slice(&version.to_le_bytes());
-    manifest[16..20].copy_from_slice(&app_len.to_le_bytes());
+    manifest[..MANIFEST_SLOT_BASE_OFFSET].copy_from_slice(MANIFEST_MAGIC);
+    manifest[MANIFEST_SLOT_BASE_OFFSET..MANIFEST_VERSION_OFFSET]
+        .copy_from_slice(&slot_base(slot).to_le_bytes());
+    manifest[MANIFEST_VERSION_OFFSET..MANIFEST_SIZE_OFFSET].copy_from_slice(&version.to_le_bytes());
+    manifest[MANIFEST_SIZE_OFFSET..MANIFEST_FIELDS_LEN].copy_from_slice(&app_len.to_le_bytes());
     let tag = sign(key, &manifest[..MANIFEST_FIELDS_LEN], body);
     manifest[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN].copy_from_slice(&tag);
     let crc = image_crc(manifest, body);
@@ -52,7 +56,9 @@ pub fn reply(
 }
 
 fn is_valid_header(frame: &[u8]) -> bool {
-    is_valid_frame(frame) && frame[2..7] == FRAME_PREFIX && frame[7] <= 1
+    is_valid_frame(frame)
+        && frame[FRAME_PREFIX_OFFSET..FRAME_SLOT_OFFSET] == FRAME_PREFIX
+        && frame[FRAME_SLOT_OFFSET] <= 1
 }
 
 fn build_response(
@@ -60,13 +66,13 @@ fn build_response(
     images: &Slots,
     request: &[u8; REQUEST_LEN],
 ) -> Result<Option<[u8; RESPONSE_LEN]>, &'static str> {
-    let slot = request[7];
-    let page = request[8];
+    let slot = request[FRAME_SLOT_OFFSET];
+    let page = request[FRAME_PAGE_OFFSET];
     let app = &images[usize::from(slot)];
     let manifest = &app[APP_BODY_SIZE..];
     let new_version = verify_manifest_and_body(key, slot, &app[..APP_BODY_SIZE], manifest)
         .ok_or("invalid image")?;
-    let current_version = read_u32_le(request, 9);
+    let current_version = read_u32_le(request, FRAME_VERSION_OFFSET);
     if page == DONE_PAGE_INDEX && current_version == new_version {
         return Ok(None);
     }
@@ -74,16 +80,17 @@ fn build_response(
         return Err("wrong page or non-increasing version");
     }
     let mut out = [0; RESPONSE_LEN];
-    out[2..13].copy_from_slice(&request[2..13]);
+    out[FRAME_PREFIX_OFFSET..FRAME_DATA_OFFSET]
+        .copy_from_slice(&request[FRAME_PREFIX_OFFSET..FRAME_DATA_OFFSET]);
     let offset = usize::from(page) * PAGE_SIZE;
-    out[13..141].copy_from_slice(&app[offset..offset + PAGE_SIZE]);
+    out[FRAME_DATA_OFFSET..FRAME_TAG_OFFSET].copy_from_slice(&app[offset..offset + PAGE_SIZE]);
     let context = if page == MANIFEST_PAGE_INDEX {
         &[][..]
     } else {
         &manifest[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN]
     };
-    let tag = sign(key, &out[2..141], context);
-    out[141..173].copy_from_slice(&tag);
+    let tag = sign(key, &out[FRAME_PREFIX_OFFSET..FRAME_TAG_OFFSET], context);
+    out[FRAME_TAG_OFFSET..RESPONSE_LEN - 3].copy_from_slice(&tag);
     seal_frame(&mut out);
     Ok(Some(out))
 }
@@ -128,9 +135,9 @@ impl Sender {
         if !is_valid_header(poll) {
             return Ok(SendStep::Ignore);
         }
-        let slot = poll[7];
-        let page = poll[8];
-        let previous_version = read_u32_le(poll, 9);
+        let slot = poll[FRAME_SLOT_OFFSET];
+        let page = poll[FRAME_PAGE_OFFSET];
+        let previous_version = read_u32_le(poll, FRAME_VERSION_OFFSET);
         if page == DONE_PAGE_INDEX {
             return Ok(SendStep::Ignore);
         }
@@ -163,10 +170,10 @@ impl Sender {
     /// for the same slot has been served. The bootloader omits HMAC computation.
     #[must_use]
     pub fn confirm(&self, key: &Key, images: &Slots, frame: &[u8; CONFIRM_LEN]) -> bool {
-        if !is_valid_header(frame) || frame[8] != DONE_PAGE_INDEX {
+        if !is_valid_header(frame) || frame[FRAME_PAGE_OFFSET] != DONE_PAGE_INDEX {
             return false;
         }
-        let slot = frame[7];
+        let slot = frame[FRAME_SLOT_OFFSET];
         if !self
             .active
             .as_ref()
@@ -181,6 +188,6 @@ impl Sender {
         else {
             return false;
         };
-        read_u32_le(frame, 9) == new_version
+        read_u32_le(frame, FRAME_VERSION_OFFSET) == new_version
     }
 }

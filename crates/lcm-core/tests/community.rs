@@ -276,7 +276,7 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
         t.is_some_and(|s| {
             s.source == Source::Refloat
                 && matches!(s.motion, Motion::Parked { .. })
-                && matches!(s.state, Some(6..=13 | 15))
+                && s.state.is_some_and(|st| matches!(st.as_u8(), 6..=13 | 15))
                 && s.pads == 0
                 && !s.handtest
                 && s.erpm.unsigned_abs() <= 10

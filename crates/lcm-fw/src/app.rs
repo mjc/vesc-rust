@@ -10,7 +10,7 @@ use crate::power::Shutdown;
 use crate::signal::{ActiveInput, ActiveOutput};
 use core::marker::PhantomData;
 use embedded_hal::delay::DelayNs;
-use lcm_core::{BoardProfile, Display, Lights, Link, MAX_FRAME};
+use lcm_core::{Board, BoardProfile, Display, Lights, Link, MAX_FRAME, Telemetry};
 use lcm_protocol::recovery::BENCH_REBOOT_FRAME;
 
 /// Frame receive timeout per Refloat poll (`ms`).
@@ -78,6 +78,126 @@ pub enum AppStep {
     SoftReset,
 }
 
+/// Result of sampling the power button for one loop tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ButtonSample {
+    pressed: bool,
+    short_click: bool,
+}
+
+/// Debounces press duration to distinguish short clicks from shutdown holds.
+#[derive(Default)]
+struct ButtonTracker {
+    was_pressed: bool,
+    hold_ticks: u8,
+}
+
+impl ButtonTracker {
+    #[inline(always)]
+    const fn new(initially_pressed: bool) -> Self {
+        Self {
+            was_pressed: initially_pressed,
+            hold_ticks: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn sample(&mut self, pressed: bool) -> ButtonSample {
+        let short_click = if pressed {
+            self.hold_ticks = self.hold_ticks.saturating_add(1);
+            false
+        } else {
+            let clicked =
+                self.was_pressed && self.hold_ticks > 0 && self.hold_ticks < SHORT_CLICK_MAX_TICKS;
+            self.hold_ticks = 0;
+            clicked
+        };
+        self.was_pressed = pressed;
+        ButtonSample {
+            pressed,
+            short_click,
+        }
+    }
+}
+
+/// Retains the most recently rendered [`Lights`] in place until telemetry goes stale.
+struct TelemetryCache {
+    stale: u8,
+    last_lights: Lights,
+}
+
+impl Default for TelemetryCache {
+    fn default() -> Self {
+        Self {
+            stale: STALE_TIMEOUT_TICKS,
+            last_lights: Lights::default(),
+        }
+    }
+}
+
+impl TelemetryCache {
+    #[inline(always)]
+    fn record_sample(&mut self, display: &mut Display, board: Board, sample: &Telemetry) {
+        self.stale = 0;
+        display.render_into(board, sample, &mut self.last_lights);
+    }
+
+    #[inline(always)]
+    fn record_disabled(&mut self) {
+        // `stale == STALE_TIMEOUT_TICKS` prevents reading `last_lights` until fresh telemetry arrives.
+        self.stale = STALE_TIMEOUT_TICKS;
+    }
+
+    #[inline(always)]
+    fn record_miss(&mut self) {
+        self.stale = self.stale.saturating_add(1).min(STALE_TIMEOUT_TICKS);
+    }
+
+    #[inline(always)]
+    fn active_lights(&self) -> Option<&Lights> {
+        (self.stale < STALE_TIMEOUT_TICKS).then_some(&self.last_lights)
+    }
+
+    #[inline(always)]
+    fn clear_pixels(&mut self) -> &[[u8; 3]; 10] {
+        self.last_lights.pixels = [[0; 3]; 10];
+        &self.last_lights.pixels
+    }
+}
+
+/// Tick counter wrapping over `0..STATUS_BLINK_PERIOD_TICKS` without division.
+#[derive(Default)]
+struct StatusClock {
+    tick: u8,
+}
+
+impl StatusClock {
+    #[inline(always)]
+    const fn led_on(&self) -> bool {
+        self.tick < STATUS_BLINK_ON_TICKS
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        // Wrap explicitly to avoid a software divider on Cortex-M0.
+        self.tick = if self.tick == STATUS_BLINK_PERIOD_TICKS - 1 {
+            0
+        } else {
+            self.tick + 1
+        };
+    }
+
+    #[inline(always)]
+    const fn alarm_beep_on(&self) -> bool {
+        self.tick & ALARM_BUZZER_MASK == 0
+    }
+
+    #[inline(always)]
+    fn standby_pixel_index(&self) -> usize {
+        usize::from(self.tick >> STANDBY_BAR_TICK_SHIFT)
+    }
+}
+
 /// Foreground LCM application state machine.
 ///
 /// `B` is a zero-sized [`BoardProfile`] marker so LLVM monomorphizes a single
@@ -89,12 +209,10 @@ pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
     link: Link,
     display: Display,
     shutdown: Shutdown,
-    count: u8,
+    clock: StatusClock,
     lights_on: bool,
-    was_pressed: bool,
-    hold_ticks: u8,
-    stale: u8,
-    last_lights: Lights,
+    button: ButtonTracker,
+    cache: TelemetryCache,
 }
 
 impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
@@ -107,12 +225,10 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             link: Link::default(),
             display: Display::default(),
             shutdown: Shutdown::default(),
-            count: 0,
+            clock: StatusClock::default(),
             lights_on: true,
-            was_pressed: initially_pressed,
-            hold_ticks: 0,
-            stale: STALE_TIMEOUT_TICKS,
-            last_lights: Lights::default(),
+            button: ButtonTracker::new(initially_pressed),
+            cache: TelemetryCache::default(),
         }
     }
 
@@ -128,27 +244,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         buzzer.activate();
         delay.delay_ms(STARTUP_CHIRP_MS);
         buzzer.deactivate();
-    }
-
-    #[inline(always)]
-    fn update_button(&mut self, pressed: bool) {
-        if pressed {
-            self.hold_ticks = self.hold_ticks.saturating_add(1);
-        } else {
-            // Short click toggles headlights on release.
-            if self.was_pressed && self.hold_ticks > 0 && self.hold_ticks < SHORT_CLICK_MAX_TICKS {
-                self.lights_on = !self.lights_on;
-            }
-            self.hold_ticks = 0;
-        }
-        self.was_pressed = pressed;
-    }
-
-    #[inline(always)]
-    fn set_standby_pixel(count: u8, bar: &mut [[u8; 3]; 10]) {
-        if let Some(pixel) = bar.get_mut(usize::from(count >> STANDBY_BAR_TICK_SHIFT)) {
-            *pixel = STANDBY_PIXEL_RGB;
-        }
     }
 
     /// Execute one foreground poll/render iteration (~76 ms nominal period).
@@ -167,13 +262,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         D: DelayNs,
     {
         platform.pet_watchdog();
-        io.status_led.set_active(self.count < STATUS_BLINK_ON_TICKS);
-        // Wrap explicitly to avoid a software divider on Cortex-M0.
-        self.count = if self.count == STATUS_BLINK_PERIOD_TICKS - 1 {
-            0
-        } else {
-            self.count + 1
-        };
+        io.status_led.set_active(self.clock.led_on());
+        self.clock.advance();
 
         let req = self.link.request(B::BOARD);
         let rx_len = platform.exchange_frame(req, frame, POLL_TIMEOUT_MS);
@@ -191,52 +281,46 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             None
         };
 
-        let btn = io.button.is_active();
-        self.update_button(btn);
+        let btn = self.button.sample(io.button.is_active());
+        if btn.short_click {
+            self.lights_on = !self.lights_on;
+        }
 
         let telemetry = match reply {
             Some(Some(t)) => {
-                self.stale = 0;
-                self.display
-                    .render_into(B::BOARD, &t, &mut self.last_lights);
+                self.cache.record_sample(&mut self.display, B::BOARD, &t);
                 Some(t)
             }
             Some(None) => {
-                // `stale == STALE_TIMEOUT_TICKS` prevents reading `last_lights` until fresh telemetry arrives.
-                self.stale = STALE_TIMEOUT_TICKS;
+                self.cache.record_disabled();
                 None
             }
             None => {
-                self.stale = self.stale.saturating_add(1).min(STALE_TIMEOUT_TICKS);
+                self.cache.record_miss();
                 None
             }
         };
 
         let should_off = if telemetry.is_some() {
-            self.shutdown.sample(btn, telemetry.as_ref())
+            self.shutdown.sample(btn.pressed, telemetry.as_ref())
         } else {
             // On bench-ota without Refloat running, allow button hold to shut off cleanly.
-            self.shutdown.sample_parked(btn, BENCH_OTA)
+            self.shutdown.sample_parked(btn.pressed, BENCH_OTA)
         };
         if should_off {
             io.buzzer.activate();
             io.delay.delay_ms(SHUTDOWN_CHIRP_MS);
             io.buzzer.deactivate();
-            self.last_lights.pixels = [[0; 3]; 10];
-            platform.show_pixels(&self.last_lights.pixels);
+            platform.show_pixels(self.cache.clear_pixels());
             return AppStep::Shutdown;
         }
 
-        if self.stale < STALE_TIMEOUT_TICKS {
-            let hl = if self.lights_on {
-                self.last_lights.headlight
-            } else {
-                0
-            };
+        if let Some(lights) = self.cache.active_lights() {
+            let hl = if self.lights_on { lights.headlight } else { 0 };
             platform.set_headlights(hl);
-            platform.show_pixels(&self.last_lights.pixels);
+            platform.show_pixels(&lights.pixels);
             io.buzzer
-                .set_active(self.last_lights.alarm && (self.count & ALARM_BUZZER_MASK == 0));
+                .set_active(lights.alarm && self.clock.alarm_beep_on());
         } else {
             // No Refloat telemetry yet (idle / bench): soft standby bar + click-toggleable headlights.
             platform.set_headlights(if self.lights_on {
@@ -245,7 +329,9 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 0
             });
             let mut bar = [[0u8; 3]; 10];
-            Self::set_standby_pixel(self.count, &mut bar);
+            if let Some(pixel) = bar.get_mut(self.clock.standby_pixel_index()) {
+                *pixel = STANDBY_PIXEL_RGB;
+            }
             platform.show_pixels(&bar);
             io.buzzer.deactivate();
         }

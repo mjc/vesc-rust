@@ -269,13 +269,13 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Source;
+    use crate::{RefloatState, Source};
 
     fn sample(motion: Motion) -> Telemetry {
         Telemetry {
             source: Source::Refloat,
             motion,
-            state: Some(11),
+            state: Some(RefloatState::Parked11),
             pads: 0,
             handtest: false,
             fault: 0,

@@ -34,7 +34,7 @@ mod target {
     };
     use lcm_fw::recovery::{
         CONFIRM_LEN, LOADER_MARKER, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, SLOTS_BASE, Slots, Step,
-        Storage, Transfer, fallback, selected,
+        Storage, Transfer, fallback, selected, slot_base,
     };
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
 
@@ -66,6 +66,15 @@ mod target {
         Fallback,
         /// Enter inactive-slot UART maintenance mode before booting.
         Maintenance,
+    }
+
+    /// Verified boot destination chosen after optional maintenance checks.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BootPlan {
+        /// Jump to `slot`, optionally arming software `IWDG` when a fallback exists.
+        Boot { slot: u8, arm_watchdog: bool },
+        /// No valid application slot exists; release power latch and halt.
+        PowerOff,
     }
 
     hk32f030m::boot_image!(marker = LOADER_MARKER, entry = loader_main);
@@ -206,21 +215,33 @@ mod target {
 
         let primary = selected(key, flash.slots());
         let prev = fallback(key, flash.slots());
-        let (slot, watch) = match (use_fallback, prev, primary) {
-            (true, Some((old, _)), _) => (old, false),
-            (_, Some(_), Some((new, _))) => (new, true),
-            (_, None, Some((only, _))) => (only, false),
-            (_, _, None) => power_off(),
+        let plan = match (use_fallback, prev, primary) {
+            (true, Some((slot, _)), _) => BootPlan::Boot {
+                slot,
+                arm_watchdog: false,
+            },
+            (_, Some(_), Some((slot, _))) => BootPlan::Boot {
+                slot,
+                arm_watchdog: true,
+            },
+            (_, None, Some((slot, _))) => BootPlan::Boot {
+                slot,
+                arm_watchdog: false,
+            },
+            (_, _, None) => BootPlan::PowerOff,
         };
 
-        // Freeze GPIO pin modes, alternate functions, and pulls until reset.
-        let locked = gpio.lock_all_ports();
-        if watch {
-            Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
+        match plan {
+            BootPlan::Boot { slot, arm_watchdog } => {
+                // Freeze GPIO pin modes, alternate functions, and pulls until reset.
+                let locked = gpio.lock_all_ports();
+                if arm_watchdog {
+                    Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
+                }
+                // SAFETY: `selected`/`fallback` verified the slot's MSP and Thumb reset vector.
+                unsafe { system::bootload(locked, slot_base(slot)) }
+            }
+            BootPlan::PowerOff => power_off(),
         }
-
-        let address = SLOTS_BASE + u32::from(slot) * SLOT_SIZE as u32;
-        // SAFETY: `selected`/`fallback` verified the slot's MSP and Thumb reset vector.
-        unsafe { system::bootload(locked, address) }
     }
 }

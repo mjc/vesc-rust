@@ -1,9 +1,9 @@
 use super::*;
-use lcm_core::Motion;
+use lcm_core::{Motion, RefloatState, Source};
 const IDLE: Telemetry = Telemetry {
     source: Source::Refloat,
     motion: Motion::Parked { pitch: 0 },
-    state: Some(11),
+    state: Some(RefloatState::Parked11),
     pads: 0,
     handtest: false,
     fault: 0,
@@ -31,11 +31,11 @@ fn unsafe_or_missing_sample_cancels_until_released() {
     for bad in [
         None,
         Some(Telemetry {
-            state: Some(1),
+            state: Some(RefloatState::Running),
             ..IDLE
         }),
         Some(Telemetry {
-            state: Some(14),
+            state: Some(RefloatState::ShutdownExcluded),
             ..IDLE
         }),
         Some(Telemetry {

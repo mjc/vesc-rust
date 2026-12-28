@@ -49,6 +49,32 @@ pub const KEY_OFFSET: usize = LOADER_SIZE - 32;
 pub const MIN_APP_LEN: usize = VECTORS_LEN + 2;
 /// Length of the fixed manifest header fields before the HMAC tag.
 pub(crate) const MANIFEST_FIELDS_LEN: usize = 20;
+/// Manifest header offset of the expected slot base address (`u32` LE).
+pub(crate) const MANIFEST_SLOT_BASE_OFFSET: usize = 8;
+/// Manifest header offset of the RFC 1982 version (`u32` LE).
+pub(crate) const MANIFEST_VERSION_OFFSET: usize = 12;
+/// Manifest header offset of the application image size (`u32` LE).
+pub(crate) const MANIFEST_SIZE_OFFSET: usize = 16;
+/// Byte offset of the reset vector inside the Cortex-M0 vector table (`u32` LE).
+const RESET_VECTOR_OFFSET: usize = 4;
+/// Byte offset of the short-frame payload prefix (`[36, 0xf5, b'P', b'V', 1]`).
+pub(crate) const FRAME_PREFIX_OFFSET: usize = 2;
+/// Byte offset of the target slot index inside a recovery frame.
+pub(crate) const FRAME_SLOT_OFFSET: usize = 7;
+/// Byte offset of the page index inside a recovery frame.
+pub(crate) const FRAME_PAGE_OFFSET: usize = 8;
+/// Byte offset of the current/expected version (`u32` LE) inside a recovery frame.
+pub(crate) const FRAME_VERSION_OFFSET: usize = 9;
+/// Byte offset of the page payload (or confirm tag) inside a recovery frame.
+pub(crate) const FRAME_DATA_OFFSET: usize = 13;
+/// Byte offset of the trailing HMAC-SHA256 tag inside a response frame.
+pub(crate) const FRAME_TAG_OFFSET: usize = FRAME_DATA_OFFSET + PAGE_SIZE;
+/// Byte offset of the CRC-16 inside a response frame.
+const RESPONSE_BODY_END: usize = RESPONSE_LEN - 3;
+/// Number of application slots in dual-slot flash.
+const SLOT_COUNT: u8 = 2;
+/// Strict half-space bound for RFC 1982 32-bit serial comparisons.
+const VERSION_HALF_SPACE: u32 = 0x7fff_ffff;
 /// Total host manifest header length including the 32-byte HMAC-SHA256 tag.
 pub const MANIFEST_HEADER_LEN: usize = MANIFEST_FIELDS_LEN + 32;
 /// VESC short-frame start delimiter (`0x02`).
@@ -122,7 +148,7 @@ pub const fn slot_base(slot: u8) -> u32 {
 // RFC 1982 serial-number comparison for non-zero versions. Exact half-space
 // (diff == 0x8000_0000) is rejected so ordering stays strictly antisymmetric.
 fn is_newer_version(current: u32, candidate: u32) -> bool {
-    current == 0 || candidate.wrapping_sub(current).wrapping_sub(1) < 0x7fff_ffff
+    current == 0 || candidate.wrapping_sub(current).wrapping_sub(1) < VERSION_HALF_SPACE
 }
 
 #[cfg(not(target_os = "none"))]
@@ -148,15 +174,16 @@ fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8; 32]) -> bool
 pub fn provisioned(key: &Key) -> bool {
     // Also reject the erased-byte pattern declared in HKMicroChip DFP 1.0.17.
     let first = key[0];
-    !matches!(first, 0x00 | 0xaa | 0xff) || key.iter().any(|&b| b != first)
+    let is_blank = first == 0x00 || first == 0xaa || first == 0xff;
+    !is_blank || key.iter().any(|&b| b != first)
 }
 
 #[allow(clippy::cast_possible_truncation)]
 fn parse_manifest_header(slot: u8, manifest: &[u8; MANIFEST_LEN]) -> Option<(u32, u32)> {
-    let size = read_u32_le(manifest, 16);
-    let version = read_u32_le(manifest, 12);
+    let size = read_u32_le(manifest, MANIFEST_SIZE_OFFSET);
+    let version = read_u32_le(manifest, MANIFEST_VERSION_OFFSET);
     (manifest.iter().zip(MANIFEST_MAGIC).all(|(a, b)| a == b)
-        && read_u32_le(manifest, 8) == slot_base(slot)
+        && read_u32_le(manifest, MANIFEST_SLOT_BASE_OFFSET) == slot_base(slot)
         && (MIN_APP_LEN as u32..=APP_BODY_SIZE as u32).contains(&size)
         && version != 0)
         .then_some((version, size))
@@ -179,7 +206,7 @@ fn verify_slot(
     let _ = key;
     let (version, size) = parse_manifest_header(slot, manifest)?;
     let start = slot_base(slot);
-    let reset = read_u32_le(body, 4);
+    let reset = read_u32_le(body, RESET_VECTOR_OFFSET);
     if read_u32_le(body, 0) != INITIAL_MSP
         || reset & 1 == 0
         || !(start + VECTORS_LEN as u32..start + size).contains(&(reset & !1))
@@ -220,7 +247,7 @@ pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
         return None;
     }
     let mut best = None;
-    for i in 0u8..2 {
+    for i in 0u8..SLOT_COUNT {
         let slot = &slots[usize::from(i)];
         let body: &[u8; APP_BODY_SIZE] = slot[..APP_BODY_SIZE].try_into().unwrap();
         let manifest: &[u8; MANIFEST_LEN] = slot[APP_BODY_SIZE..APP_BODY_SIZE + MANIFEST_LEN]
@@ -316,9 +343,12 @@ impl Transfer {
         if !provisioned(key) {
             return None;
         }
-        let (active, version) = selected(key, slots).unwrap_or((1, 0));
+        let (slot, version) = match selected(key, slots) {
+            Some((active, version)) => (active ^ 1, version),
+            None => (0, 0),
+        };
         Some(Self {
-            slot: active ^ 1,
+            slot,
             version,
             page: MANIFEST_PAGE_INDEX,
             commit_crc: 0,
@@ -327,10 +357,10 @@ impl Transfer {
     }
 
     fn fill_header(&self, out: &mut [u8]) {
-        out[2..7].copy_from_slice(&FRAME_PREFIX);
-        out[7] = self.slot;
-        out[8] = self.page;
-        out[9..13].copy_from_slice(&self.version.to_le_bytes());
+        out[FRAME_PREFIX_OFFSET..FRAME_SLOT_OFFSET].copy_from_slice(&FRAME_PREFIX);
+        out[FRAME_SLOT_OFFSET] = self.slot;
+        out[FRAME_PAGE_OFFSET] = self.page;
+        out[FRAME_VERSION_OFFSET..FRAME_DATA_OFFSET].copy_from_slice(&self.version.to_le_bytes());
     }
 
     /// Encode a poll frame for the next needed page into `out`.
@@ -355,7 +385,7 @@ impl Transfer {
             return false;
         }
         self.fill_header(out);
-        out[13..45].fill(0);
+        out[FRAME_DATA_OFFSET..CONFIRM_LEN - 3].fill(0);
         seal_frame(out);
         true
     }
@@ -376,16 +406,16 @@ impl Transfer {
         flash: &mut impl Storage,
         frame: &[u8; RESPONSE_LEN],
     ) -> Step {
-        let end = RESPONSE_LEN - 3;
         if self.page == DONE_PAGE_INDEX
             || frame[0] != FRAME_START
-            || frame[1] != (end - 2) as u8
-            || frame[end + 2] != FRAME_END
-            || frame[2..7] != FRAME_PREFIX
-            || frame[7] != self.slot
-            || frame[8] != self.page
-            || read_u32_le(frame, 9) != self.version
-            || crate::crc(&frame[2..end]) != u16::from_be_bytes([frame[end], frame[end + 1]])
+            || frame[1] != (RESPONSE_BODY_END - FRAME_PREFIX_OFFSET) as u8
+            || frame[RESPONSE_BODY_END + 2] != FRAME_END
+            || frame[FRAME_PREFIX_OFFSET..FRAME_SLOT_OFFSET] != FRAME_PREFIX
+            || frame[FRAME_SLOT_OFFSET] != self.slot
+            || frame[FRAME_PAGE_OFFSET] != self.page
+            || read_u32_le(frame, FRAME_VERSION_OFFSET) != self.version
+            || crate::crc(&frame[FRAME_PREFIX_OFFSET..RESPONSE_BODY_END])
+                != u16::from_be_bytes([frame[RESPONSE_BODY_END], frame[RESPONSE_BODY_END + 1]])
         {
             return Step::Retry;
         }
@@ -396,12 +426,21 @@ impl Transfer {
             } else {
                 &self.manifest[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN]
             };
-            let tag: &[u8; 32] = frame[141..173].try_into().unwrap();
-            if !authenticated(key, &frame[2..141], context, tag) {
+            let tag: &[u8; 32] = frame[FRAME_TAG_OFFSET..RESPONSE_BODY_END]
+                .try_into()
+                .unwrap();
+            if !authenticated(
+                key,
+                &frame[FRAME_PREFIX_OFFSET..FRAME_TAG_OFFSET],
+                context,
+                tag,
+            ) {
                 return Step::Retry;
             }
         }
-        let data: &[u8; PAGE_SIZE] = frame[13..141].try_into().unwrap();
+        let data: &[u8; PAGE_SIZE] = frame[FRAME_DATA_OFFSET..FRAME_TAG_OFFSET]
+            .try_into()
+            .unwrap();
         if self.page == MANIFEST_PAGE_INDEX {
             let hdr: &[u8; MANIFEST_LEN] = data[..MANIFEST_LEN].try_into().unwrap();
             if parse_manifest_header(self.slot, hdr)
