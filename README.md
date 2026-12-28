@@ -2,8 +2,8 @@
 
 Full-Featured Toolkit for doing VESC development with Rust.
 
-Build native [VESC](https://vesc-project.com/) packages, test your Rust code
-on a laptop, or run the Light Control Module (LCM) firmware in a simulator.
+Build native [VESC](https://vesc-project.com/) packages and test your Rust code
+on a laptop.
 The [`vescpkg-rs` SDK](crates/vescpkg-rs/src/lib.rs) gives packages access to
 VESC firmware calls, callbacks, threads and settings. This project is
 unofficial and the APIs can change.
@@ -42,19 +42,6 @@ Capturing that path works even with a custom `CARGO_TARGET_DIR`. Inside a
 package directory, `build`, `check`, `audit` and `size` infer the package
 from Cargo metadata. At the workspace root, choose one with `-p`.
 
-### Try the light bar
-
-```sh
-cargo vesc sim -p lcm-fw --board adv2 --demo
-cargo vesc sim -p lcm-fw --board adv2
-```
-
-The demo runs the light controller's Rust logic with simulated inputs.
-In the interactive session, type `ride`, `standby`, `help` or `quit`.
-To run the compiled HK32 firmware under Unicorn, use
-`cargo vesc emulate -p lcm-fw`. Simulation and emulation currently support
-only the LCM.
-
 ## Choose a project
 
 All of these commands run without a connected device.
@@ -63,11 +50,9 @@ All of these commands run without a connected device.
 | --- | --- | --- |
 | [Float Out Boy](crates/float-out-boy/README.md) | `cargo vesc test -p float-out-boy` | `cargo vesc build -p float-out-boy` |
 | [Keel](crates/keel/README.md) | `cargo vesc test -p keel` | `cargo vesc build -p keel` |
-| [LCM bridge on the ESC](crates/lcm-bridge/src/lib.rs) | `cargo vesc test -p lcm-bridge` | `cargo vesc build -p lcm-bridge` |
-| [LCM firmware on the HK32](crates/lcm-fw/README.md) | `cargo vesc test -p lcm-fw` | `cargo vesc build -p lcm-fw --board adv2` |
 
-For PintV firmware, use `--board pintv`. Run `cargo vesc size -p lcm-fw` to
-check the flash budgets for all six board profiles.
+The Floatwheel LCM firmware, simulator, flasher and VESC bridge live in
+[Ferrous Wheel](https://github.com/mjc/ferrous-wheel-lcm).
 
 ## Write your own package
 
@@ -78,12 +63,11 @@ and [SDK compatibility](docs/sdk-compatibility.md).
 
 **Deploying replaces the installed package.** Read the
 [device command reference](docs/cargo-vescpkg-command.md) before installing
-over USB or BLE. Updating the HK32 is a separate operation covered by the
-[LCM flash guide](crates/lcm-flash/README.md).
+over USB or BLE.
 
 ## Find a command
 
-- `cargo vesc --help` lists the checkout shortcuts for packages and LCM firmware.
+- `cargo vesc --help` lists the checkout shortcuts for package builds and tests.
 - `cargo vescpkg --help` covers package creation, deployment and device access.
   For [package companions](docs/package-commands.md), try
   `cargo vesc --local fob --help`.
@@ -92,4 +76,4 @@ over USB or BLE. Updating the HK32 is a separate operation covered by the
   to list individual tasks.
 
 The [workspace map](docs/workspace-layout.md) points to the code behind
-each command, package and firmware image.
+each command and package.
