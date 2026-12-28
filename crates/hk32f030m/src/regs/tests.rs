@@ -270,11 +270,14 @@ fn flash_and_usart_guard_constants_are_derived_and_complete() {
 
 #[test]
 fn hsi_trim_non_overlapping_check_covers_zero_complement_overlap_and_incomplete_pairs() {
-    // Zero low halfword is rejected so blank words cannot wipe reset HSITRIM.
+    // Zero `HSITRIM` value bits (`10:0`) are rejected so blank or high-bit-only
+    // words cannot wipe reset `HSITRIM`.
     assert!(!rcc::has_non_overlapping_hsi_trim(0x0000_0000));
     assert!(!rcc::has_non_overlapping_hsi_trim(0xffff_0000));
     assert!(!rcc::has_non_overlapping_hsi_trim(0x00ff_0000));
-    // Exact complement pairs with non-zero low halfword pass.
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x07ff_f800));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x0000_0800));
+    // Exact complement pairs with non-zero low `HSITRIM` pass.
     assert!(rcc::has_non_overlapping_hsi_trim(0x55aa_aa55));
     assert!(rcc::has_non_overlapping_hsi_trim(0xff00_00ff));
     // Overlapping bits in low and high halfwords are rejected.
@@ -282,7 +285,7 @@ fn hsi_trim_non_overlapping_check_covers_zero_complement_overlap_and_incomplete_
     assert!(!rcc::has_non_overlapping_hsi_trim(0x0100_0100));
     assert!(!rcc::has_non_overlapping_hsi_trim(0xffff_ffff));
     assert!(!rcc::has_non_overlapping_hsi_trim(0x8000_8000));
-    // Incomplete (non-complement) pairs with non-zero low halfword pass.
+    // Incomplete (non-complement) pairs with non-zero `bits 10:0` pass.
     assert!(rcc::has_non_overlapping_hsi_trim(0x0000_00ff));
     assert!(rcc::has_non_overlapping_hsi_trim(0x0001_0002));
 }

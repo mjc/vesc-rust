@@ -17,6 +17,10 @@ impl Watchdog {
     /// 12-bit [`IwdgReload`] counter (e.g. `Div256` + `1335` for ~3.0 s at
     /// HK32's ~114 kHz LSI).
     ///
+    /// Note that the `IWDG_SR` (`PVU | RVU`) readiness poll has no timeout:
+    /// if LSI fails to oscillate `start` blocks, and if the status flags stick
+    /// while LSI is running the armed watchdog resets the chip.
+    ///
     /// Loader-only: dual-slot apps must only call [`Self::pet`].
     #[inline(never)]
     pub fn start(prescaler: IwdgPrescaler, reload: IwdgReload) {

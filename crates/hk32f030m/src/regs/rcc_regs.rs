@@ -81,16 +81,18 @@ pub mod rcc {
     pub const APB2ENR_USART1: u32 = 1 << 14;
 
     /// Return `true` when the factory HSI trim word (`0x1FFF_F820`) has a
-    /// non-zero low halfword and no overlapping set bits between its low and
-    /// high halfwords (`(trim & 0xffff) != 0 && (trim & (trim >> 16)) == 0`).
+    /// non-zero 11-bit `HSITRIM` value (`CR_HSITRIM_VALUE_MASK = 0x7FF`) and no
+    /// overlapping set bits between its low and high halfwords
+    /// (`(trim & CR_HSITRIM_VALUE_MASK) != 0 && (trim & (trim >> 16)) == 0`).
     ///
-    /// Rejects blank `0x0000_0000` trim words so callers do not wipe the reset
-    /// default `HSITRIM` bits to zero. Note: this checks non-overlapping
-    /// halfwords only rather than exact bitwise complement
+    /// Rejects blank `0x0000_0000` words and words whose active `bits 10:0` are
+    /// zero (such as `0x07FF_F800`) so callers never wipe the reset default
+    /// `HSITRIM` bits to zero. Note: this checks non-overlapping halfwords only
+    /// rather than exact bitwise complement
     /// (`(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
     #[must_use]
     pub const fn has_non_overlapping_hsi_trim(trim: u32) -> bool {
-        (trim & 0xffff) != 0 && (trim & (trim >> 16)) == 0
+        (trim & CR_HSITRIM_VALUE_MASK) != 0 && (trim & (trim >> 16)) == 0
     }
 }
 

@@ -42,10 +42,17 @@ pub fn halt() -> ! {
 pub unsafe fn bootload(_locked: LockedGpio, vector_table_addr: u32) -> ! {
     // SAFETY: caller verified the target slot's MSP and Thumb reset vector,
     // masked interrupts, and proved via `LockedGpio` that `GPIOA` and `GPIOB`
-    // are locked until reset.
+    // are locked until reset. Reading `base` and `base + 4` with independent
+    // `without_provenance` pointers avoids `cortex_m::asm::bootload`'s
+    // `pointer::offset(1)` provenance requirement before `bootstrap` sets MSP
+    // and branches to the reset handler.
     unsafe {
-        cortex_m::asm::bootload(core::ptr::without_provenance::<u32>(
-            vector_table_addr as usize,
-        ))
+        let base = vector_table_addr as usize;
+        let msp = core::ptr::without_provenance::<u32>(base).read_volatile();
+        let reset = core::ptr::without_provenance::<u32>(base.wrapping_add(4)).read_volatile();
+        cortex_m::asm::bootstrap(
+            core::ptr::without_provenance::<u32>(msp as usize),
+            core::ptr::without_provenance::<u32>(reset as usize),
+        )
     }
 }

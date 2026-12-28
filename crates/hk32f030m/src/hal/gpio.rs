@@ -11,7 +11,12 @@ use crate::regs::{
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
 
-/// Zero-sized digital input pin (`PORT` = `GPIOx_BASE`, `PIN` in `0..=15`).
+/// Zero-sized digital input pin (`PORT` = `GPIOx_BASE`, register bit `PIN` in `0..=15`).
+///
+/// Validation checks the 16-bit register slot (`0..=15`) matching the host
+/// auditor's full-port model; it does **not** verify that `PIN` is physically
+/// bonded on the HK32F030MF4P6 TSSOP-20 package (for instance, `PC12` does not
+/// exist on TSSOP-20). Callers remain responsible for checking package pinout.
 #[derive(Clone, Copy, Debug)]
 pub struct Input<const PORT: u32, const PIN: u8> {
     _private: (),
@@ -23,7 +28,8 @@ impl<const PORT: u32, const PIN: u8> Input<PORT, PIN> {
         assert!(PIN < 16, "GPIO pin index must be in 0..=15");
     }
 
-    /// Construct a handle to this input pin (compile-time validated port & pin).
+    /// Construct a handle to this input pin (compile-time validated port & register bit `0..=15`;
+    /// does not check physical package bonding on TSSOP-20).
     #[must_use]
     pub const fn new() -> Self {
         const {
@@ -60,8 +66,12 @@ impl<const PORT: u32, const PIN: u8> InputPin for Input<PORT, PIN> {
     }
 }
 
-/// Zero-sized digital output pin (`PORT` = `GPIOx_BASE`, `PIN` in `0..=15`),
+/// Zero-sized digital output pin (`PORT` = `GPIOx_BASE`, register bit `PIN` in `0..=15`),
 /// compile-time guarded against protected SWD pins (`PB5`, `PD5`, `PA13`/`PA14`).
+///
+/// Like [`Input`], validation covers the 16-bit register slot and does
+/// **not** check physical TSSOP-20 package bonding; verify the board schematic
+/// before instantiating higher pin indices.
 #[derive(Clone, Copy, Debug)]
 pub struct Output<const PORT: u32, const PIN: u8> {
     _private: (),
@@ -70,7 +80,8 @@ pub struct Output<const PORT: u32, const PIN: u8> {
 impl<const PORT: u32, const PIN: u8> Output<PORT, PIN> {
     const BIT: u32 = Pin::<PORT, PIN>::new().bit();
 
-    /// Construct a handle to this output pin (compile-time checked against SWD pins).
+    /// Construct a handle to this output pin (compile-time checked against SWD pins
+    /// within register indices `0..=15`; does not check physical package bonding).
     #[must_use]
     pub const fn new() -> Self {
         let _ = Self::BIT;

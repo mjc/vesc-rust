@@ -158,12 +158,13 @@ pub fn enable_clocks(ahb: AhbClocks, apb2: Apb2Clocks) {
 ///   with cycle-timed WS2812 bitbanging. This crate retains `0b010` defensively until
 ///   `1 WS` + WS2812 pulse widths are re-characterized on an open bench chip.
 /// - **Calibration fallback:** If the factory trim word at `0x1FFF_F820` has
-///   a zero low halfword or overlapping set bits across its low and high
-///   halfwords (`!rcc::has_non_overlapping_hsi_trim(trim)`), the reset default
-///   `HSITRIM` value is retained (untrimmed nominal 32 MHz HSI). This avoids
-///   blank `0x0000_0000` words wiping `HSITRIM` while preserving current
-///   verified hardware behavior until vendor silicon encoding is confirmed; an
-///   exact complement check would be `(trim ^ (trim >> 16)) & 0xffff == 0xffff`.
+///   zero active `HSITRIM` bits (`trim & 0x7ff == 0`) or overlapping set bits
+///   across its low and high halfwords (`!rcc::has_non_overlapping_hsi_trim(trim)`),
+///   the reset default `HSITRIM` value is retained (untrimmed nominal 32 MHz HSI).
+///   This avoids blank `0x0000_0000` or upper-bit-only words wiping `HSITRIM`
+///   to zero while preserving current verified hardware behavior until vendor
+///   silicon encoding is confirmed; an exact complement check would be
+///   `(trim ^ (trim >> 16)) & 0xffff == 0xffff`.
 /// - **Verification:** Explicitly sets `RCC_CR.HSION`, waits for `HSIRDY`,
 ///   selects HSI with `/1` prescalers, and waits until `RCC_CFGR.SWS` confirms
 ///   HSI is the active system clock.

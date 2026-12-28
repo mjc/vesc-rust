@@ -146,19 +146,22 @@ macro_rules! flash_ramcode {
                             write(CR, flash::CR_PG);
                             // SAFETY: `PAGE_SIZE` is even and `offset` advances by 2
                             // while `offset < PAGE_SIZE`, so `offset` and `offset + 1`
-                            // are in bounds; raw reads avoid `panic_bounds_check`
-                            // calls into busy flash on unoptimized builds.
+                            // are in bounds; raw reads eliminate slice bounds checks in
+                            // release builds, while unoptimized debug/overflow-checked
+                            // builds remain unsupported inside `.ramcode`.
                             let p = data.as_ptr().add(offset);
                             let word = u16::from_le_bytes([*p, *p.add(1)]);
-                            core::ptr::without_provenance_mut::<u16>(dest as usize + offset)
-                                .write_volatile(word);
+                            core::ptr::without_provenance_mut::<u16>(
+                                (dest as usize).wrapping_add(offset),
+                            )
+                            .write_volatile(word);
                             wait_idle();
                             let sr = read(SR);
                             write(CR, 0);
                             if (sr & flash::SR_ERR_MASK) != 0 {
                                 break 'flash false;
                             }
-                            offset += 2;
+                            offset = offset.wrapping_add(2);
                         }
                         true
                     };

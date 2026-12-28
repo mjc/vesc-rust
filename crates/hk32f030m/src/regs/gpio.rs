@@ -116,7 +116,10 @@ pub enum AlternateFunction {
     Af7 = 7,
 }
 
-/// A single pin index (`0..=15`) within one GPIO port (`GPIOA`..=`GPIOD`).
+/// A single register-slot pin index (`0..=15`) within one GPIO port (`GPIOA`..=`GPIOD`).
+///
+/// Index bounds match the 16-bit hardware register layout and host auditor
+/// model rather than physical HK32F030MF4P6 TSSOP-20 package bonding.
 ///
 /// # Examples
 ///
@@ -137,7 +140,8 @@ pub enum AlternateFunction {
 pub struct GpioPin(u8);
 
 impl GpioPin {
-    /// Construct a validated GPIO pin number (`0..=15`).
+    /// Construct a validated GPIO register pin index (`0..=15`; does not verify
+    /// physical bonding on TSSOP-20).
     ///
     /// # Panics
     ///

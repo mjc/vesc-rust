@@ -72,6 +72,10 @@ impl MillisecondTick {
     }
 
     /// Block for at least `ms` complete 1 ms `SysTick` intervals.
+    ///
+    /// Returns immediately when `ms == 0`. For `ms >= 1`, drains any stale
+    /// `COUNTFLAG`, waits for a fresh rollover edge to synchronize phase, and
+    /// counts `ms` full intervals (blocking for `(ms..=ms + 1)` ms nominal).
     #[inline]
     #[allow(clippy::unused_self)] // typestate token proves 1 ms SysTick setup
     pub fn wait_ms_at_least(&self, ms: u32) {
