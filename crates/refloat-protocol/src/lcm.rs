@@ -4,14 +4,21 @@
 
 use crate::state::{FootpadState, RefloatState};
 use crate::{COMM_CUSTOM_APP_DATA, Command, DecodeError, PACKAGE_ID};
+use vesc_protocol::{
+    BeReader, BeWriter, SHORT_FRAME_OVERHEAD, buffer::decode_wire_bool, seal_short_frame,
+};
 
 /// Maximum length of the optional NUL-terminated LCM name string (`MAX_LCM_NAME_LENGTH`).
 pub const MAX_LCM_NAME_LENGTH: usize = 20;
 /// Maximum length of the optional LCM relay payload (`MAX_LCM_PAYLOAD_LENGTH`).
 pub const MAX_LCM_PAYLOAD_LENGTH: usize = 64;
+const TELEMETRY_LEN: usize = 9;
+const BRIGHTNESS_LEN: usize = 3;
+const POLL_PREFIX_LEN: usize = LCM_POLL_HEADER.len() + TELEMETRY_LEN;
 /// Maximum short-VESC frame length for a Refloat `COMMAND_LCM_POLL` reply
 /// (`2` header + `3` command + `9` telemetry + `3` brightness + `64` relay + `3` trailer).
-pub const MAX_LCM_POLL_FRAME: usize = 84;
+pub const MAX_LCM_POLL_FRAME: usize =
+    SHORT_FRAME_OVERHEAD + POLL_PREFIX_LEN + BRIGHTNESS_LEN + MAX_LCM_PAYLOAD_LENGTH;
 /// Magic byte required in `COMMAND_CHARGING_STATE` (`28`) packets.
 pub const CHARGING_STATE_MAGIC: u8 = 151;
 /// Exact short-VESC frame length for `COMMAND_CHARGING_STATE` (`2 + 3 + 6 + 3`).
@@ -121,23 +128,14 @@ impl LcmMotion {
     /// `100%` or a parked pitch exceeds `180°`.
     #[inline]
     pub const fn decode(state: RefloatState, level: u8) -> Result<Self, DecodeError> {
-        let is_riding = state.is_riding();
-        let limit = if is_riding {
-            MAX_RIDING_DUTY_PCT
-        } else {
-            MAX_PARKED_PITCH_DEG
-        };
-        if level > limit {
-            return Err(DecodeError::InvalidMotionLevel);
-        }
-        Ok(if is_riding {
-            Self::Riding {
+        match state.is_riding() {
+            true if level <= MAX_RIDING_DUTY_PCT => Ok(Self::Riding {
                 duty: level,
                 inverted: state.is_darkride(),
-            }
-        } else {
-            Self::Parked { pitch: level }
-        })
+            }),
+            false if level <= MAX_PARKED_PITCH_DEG => Ok(Self::Parked { pitch: level }),
+            _ => Err(DecodeError::InvalidMotionLevel),
+        }
     }
 
     /// Return the raw wire `level` byte (`duty` when riding, `pitch` when parked).
@@ -154,14 +152,7 @@ impl LcmMotion {
 /// Validated Refloat brightness percentages (`0..=100` each) from `COMMAND_LCM_POLL`
 /// and `COMMAND_LCM_LIGHT_INFO` / `COMMAND_LCM_LIGHT_CTRL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LcmBrightness {
-    /// Headlight brightness while riding (`0..=100`).
-    pub riding: u8,
-    /// Headlight brightness while idle/parked (`0..=100`).
-    pub idle: u8,
-    /// Status LED bar brightness (`0..=100`).
-    pub status: u8,
-}
+pub struct LcmBrightness([u8; BRIGHTNESS_LEN]);
 
 impl LcmBrightness {
     /// Validate a 3-byte `[riding, idle, status]` brightness triplet.
@@ -171,22 +162,21 @@ impl LcmBrightness {
     /// Returns [`DecodeError::InvalidBrightness`] if any byte exceeds `100`.
     #[inline]
     pub const fn parse(raw: [u8; 3]) -> Result<Self, DecodeError> {
-        let [riding, idle, status] = raw;
-        if riding > MAX_BRIGHTNESS_PCT || idle > MAX_BRIGHTNESS_PCT || status > MAX_BRIGHTNESS_PCT {
-            return Err(DecodeError::InvalidBrightness);
+        match raw {
+            [
+                0..=MAX_BRIGHTNESS_PCT,
+                0..=MAX_BRIGHTNESS_PCT,
+                0..=MAX_BRIGHTNESS_PCT,
+            ] => Ok(Self(raw)),
+            _ => Err(DecodeError::InvalidBrightness),
         }
-        Ok(Self {
-            riding,
-            idle,
-            status,
-        })
     }
 
     /// Return `[riding, idle, status]`.
     #[inline]
     #[must_use]
     pub const fn as_array(self) -> [u8; 3] {
-        [self.riding, self.idle, self.status]
+        self.0
     }
 }
 
@@ -225,112 +215,99 @@ pub enum LcmPollReply<'a> {
 /// # Errors
 ///
 /// Returns [`DecodeError`] if the body is truncated, has the reserved flag bit set,
-/// has out-of-range duty/pitch/brightness, or reports non-positive pack voltage.
+/// has out-of-range duty/pitch/brightness, exceeds the relay limit, or reports
+/// non-positive pack voltage.
 #[inline]
 pub fn decode_lcm_poll_body(after_poll: &[u8]) -> Result<LcmPollReply<'_>, DecodeError> {
     if after_poll.is_empty() {
         return Ok(LcmPollReply::Disabled);
     }
-    let Some((head, rest)) = after_poll.split_first_chunk::<9>() else {
-        return Err(DecodeError::Length);
-    };
-    let flags = LcmFlags::parse(head[0])?;
-    let motion = LcmMotion::decode(flags.state, head[2])?;
-    let raw_voltage = i16::from_be_bytes([head[7], head[8]]);
-    let Ok(decivolts) = u16::try_from(raw_voltage) else {
-        return Err(DecodeError::InvalidVoltage);
-    };
-    if decivolts == 0 {
-        return Err(DecodeError::InvalidVoltage);
-    }
-    let (brightness, relay) = if rest.is_empty() {
-        (None, rest)
+    let (telemetry, tail) = after_poll
+        .split_first_chunk::<TELEMETRY_LEN>()
+        .ok_or(DecodeError::Length)?;
+    let mut input = BeReader::new(telemetry);
+    let flags = LcmFlags::parse(input.read_u8()?)?;
+    let fault = input.read_u8()?;
+    let motion = LcmMotion::decode(flags.state, input.read_u8()?)?;
+    let erpm = input.read_i16()?;
+    let input_amps = input.read_i16()?;
+    let decivolts = checked_voltage(input.read_u16()?)?;
+    let (brightness, relay) = if tail.is_empty() {
+        (None, tail)
     } else {
-        let Some((rgb, tail)) = rest.split_first_chunk::<3>() else {
-            return Err(DecodeError::Length);
-        };
-        (Some(LcmBrightness::parse(*rgb)?), tail)
+        let lights = LcmLightCtrl::decode(tail)?;
+        (Some(lights.brightness), lights.relay)
     };
     Ok(LcmPollReply::Active(LcmSample {
         flags,
-        fault: head[1],
+        fault,
         motion,
-        erpm: i16::from_be_bytes([head[3], head[4]]),
-        input_amps: i16::from_be_bytes([head[5], head[6]]),
+        erpm,
+        input_amps,
         decivolts,
         brightness,
         relay,
     }))
 }
 
+// Refloat sends a signed i16. Reject zero and negative readings in both directions.
+fn checked_voltage(value: u16) -> Result<u16, DecodeError> {
+    match value {
+        1..=0x7fff => Ok(value),
+        _ => Err(DecodeError::InvalidVoltage),
+    }
+}
+
+impl LcmSample<'_> {
+    fn encoded_len(&self) -> Result<usize, DecodeError> {
+        checked_voltage(self.decivolts)?;
+        if LcmMotion::decode(self.flags.state, self.motion.wire_level())? != self.motion {
+            return Err(DecodeError::InvalidMotionLevel);
+        }
+        match self.brightness {
+            None if self.relay.is_empty() => Ok(POLL_PREFIX_LEN),
+            Some(_) if self.relay.len() <= MAX_LCM_PAYLOAD_LENGTH => {
+                Ok((POLL_PREFIX_LEN + BRIGHTNESS_LEN).saturating_add(self.relay.len()))
+            }
+            _ => Err(DecodeError::Length),
+        }
+    }
+}
+
 /// Encode a `COMMAND_LCM_POLL` reply (including leading `[36, 101, 24]`) into `out`,
 /// returning the number of bytes written.
 ///
-/// Useful for VESC packages or simulators responding to an external LCM.
+/// Validation and capacity checks precede the first write, so an error
+/// leaves the caller's buffer intact.
 ///
 /// # Errors
 ///
-/// Returns [`DecodeError::Length`] if `out` is too small or `relay.len() > 64`,
-/// or [`DecodeError::InvalidVoltage`] / [`DecodeError::InvalidMotionLevel`] /
-/// [`DecodeError::InvalidBrightness`] if `sample` violates wire bounds.
+/// Returns [`DecodeError::Length`] for insufficient capacity or a relay without
+/// brightness or over 64 bytes. Rejects invalid voltage and motion inconsistent
+/// with the reported state.
 pub fn encode_lcm_poll_reply(
     reply: &LcmPollReply<'_>,
     out: &mut [u8],
 ) -> Result<usize, DecodeError> {
-    let Some(header_slot) = out.get_mut(..LCM_POLL_HEADER.len()) else {
-        return Err(DecodeError::Length);
+    let len = match reply {
+        LcmPollReply::Disabled => LCM_POLL_HEADER.len(),
+        LcmPollReply::Active(sample) => sample.encoded_len()?,
     };
-    header_slot.copy_from_slice(&LCM_POLL_HEADER);
-    let LcmPollReply::Active(sample) = reply else {
-        return Ok(LCM_POLL_HEADER.len());
-    };
-    if sample.decivolts == 0 || i16::try_from(sample.decivolts).is_err() {
-        return Err(DecodeError::InvalidVoltage);
-    }
-    if sample.relay.len() > MAX_LCM_PAYLOAD_LENGTH {
-        return Err(DecodeError::Length);
-    }
-    let _ = LcmMotion::decode(sample.flags.state, sample.motion.wire_level())?;
-    if !sample.relay.is_empty() && sample.brightness.is_none() {
-        return Err(DecodeError::Length);
-    }
-    let Some(base) = out.get_mut(3..12) else {
-        return Err(DecodeError::Length);
-    };
-    let [erpm_hi, erpm_lo] = sample.erpm.to_be_bytes();
-    let [amp_hi, amp_lo] = sample.input_amps.to_be_bytes();
-    let [v_hi, v_lo] = sample.decivolts.to_be_bytes();
-    base.copy_from_slice(&[
-        sample.flags.encode(),
-        sample.fault,
-        sample.motion.wire_level(),
-        erpm_hi,
-        erpm_lo,
-        amp_hi,
-        amp_lo,
-        v_hi,
-        v_lo,
-    ]);
-    let mut written: usize = 12;
-    if let Some(b) = sample.brightness {
-        let validated = LcmBrightness::parse(b.as_array())?;
-        let Some(dst) = out.get_mut(12..15) else {
-            return Err(DecodeError::Length);
-        };
-        dst.copy_from_slice(&validated.as_array());
-        written = 15;
-        if !sample.relay.is_empty() {
-            let Some(end) = written.checked_add(sample.relay.len()) else {
-                return Err(DecodeError::Length);
-            };
-            let Some(dst) = out.get_mut(written..end) else {
-                return Err(DecodeError::Length);
-            };
-            dst.copy_from_slice(sample.relay);
-            written = end;
+    let mut writer = BeWriter::new(out.get_mut(..len).ok_or(DecodeError::Length)?);
+    writer.write_bytes(&LCM_POLL_HEADER)?;
+    if let LcmPollReply::Active(sample) = reply {
+        writer.write_u8(sample.flags.encode())?;
+        writer.write_u8(sample.fault)?;
+        writer.write_u8(sample.motion.wire_level())?;
+        writer.write_i16(sample.erpm)?;
+        writer.write_i16(sample.input_amps)?;
+        writer.write_u16(sample.decivolts)?;
+        if let Some(brightness) = sample.brightness {
+            writer.write_bytes(&brightness.as_array())?;
+            writer.write_bytes(sample.relay)?;
         }
     }
-    Ok(written)
+    Ok(writer.written())
 }
 
 /// Build a constant short VESC `COMMAND_LCM_POLL` (`[36, 101, 24, name...]`) frame
@@ -340,29 +317,33 @@ pub fn encode_lcm_poll_reply(
 ///
 /// # Panics
 ///
-/// Panics at compile time (or runtime) if `N != 8 + name.len()` or if `N` exceeds
-/// short-frame capacity.
+/// Use in a `const` initializer. An invalid length or a name longer than
+/// [`MAX_LCM_NAME_LENGTH`] causes a panic. For runtime input use
+/// [`write_lcm_poll_frame`].
 #[must_use]
 pub const fn encode_lcm_poll_frame<const N: usize>(name: &[u8]) -> [u8; N] {
-    assert!(
-        matches_poll_len(N, name.len()),
-        "poll frame length must equal 8 + name.len()"
-    );
     let mut frame = [0; N];
-    let (_, rest) = frame.split_at_mut(2);
-    let (cmd, rest) = rest.split_at_mut(LCM_POLL_HEADER.len());
-    cmd.copy_from_slice(&LCM_POLL_HEADER);
-    let (id, _) = rest.split_at_mut(name.len());
-    id.copy_from_slice(name);
-    assert!(vesc_protocol::seal_short_frame(&mut frame));
+    assert!(
+        write_lcm_poll_frame(name, &mut frame),
+        "invalid LCM name or frame length"
+    );
     frame
 }
 
-const fn matches_poll_len(frame_len: usize, name_len: usize) -> bool {
-    match frame_len.checked_sub(8) {
-        Some(expected) => expected == name_len,
-        None => false,
+/// Write a poll frame into an exact-sized UART buffer. Returns `false`
+/// without writing if the name exceeds 20 bytes (including any NUL) or
+/// the buffer length differs from `8 + name.len()`.
+#[must_use]
+pub const fn write_lcm_poll_frame(name: &[u8], frame: &mut [u8]) -> bool {
+    let [_, _, comm, package, cmd, id @ .., _, _, _] = frame else {
+        return false;
+    };
+    if id.len() != name.len() || id.len() > MAX_LCM_NAME_LENGTH {
+        return false;
     }
+    [*comm, *package, *cmd] = LCM_POLL_HEADER;
+    id.copy_from_slice(name);
+    seal_short_frame(frame)
 }
 
 /// Decoded `COMMAND_LCM_LIGHT_INFO` (`25`) reply body (after `[101, 25]`).
@@ -385,19 +366,12 @@ impl LcmLightInfo {
     /// Returns [`DecodeError::Length`], [`DecodeError::UnsupportedVersion`], or
     /// [`DecodeError::InvalidBrightness`].
     pub fn decode(after_cmd: &[u8]) -> Result<Self, DecodeError> {
-        let Some((&kind, rest)) = after_cmd.split_first() else {
-            return Err(DecodeError::Length);
-        };
-        match kind {
-            0 => Ok(Self::Disabled),
-            3 => {
-                let Some((rgb, _)) = rest.split_first_chunk::<3>() else {
-                    return Err(DecodeError::Length);
-                };
-                Ok(Self::External {
-                    brightness: LcmBrightness::parse(*rgb)?,
-                })
-            }
+        match after_cmd {
+            [0, ..] => Ok(Self::Disabled),
+            [3, riding, idle, status, ..] => Ok(Self::External {
+                brightness: LcmBrightness::parse([*riding, *idle, *status])?,
+            }),
+            [] | [3, ..] => Err(DecodeError::Length),
             _ => Err(DecodeError::UnsupportedVersion),
         }
     }
@@ -446,13 +420,9 @@ impl<'a> LcmDeviceInfo<'a> {
     /// Returns an empty slice when LCM is disabled or has not reported a name yet.
     #[must_use]
     pub fn decode(after_cmd: &'a [u8]) -> Self {
-        let end = after_cmd
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(after_cmd.len())
-            .min(MAX_LCM_NAME_LENGTH);
+        let name = after_cmd.get(..MAX_LCM_NAME_LENGTH).unwrap_or(after_cmd);
         Self {
-            name_bytes: after_cmd.get(..end).unwrap_or(&[]),
+            name_bytes: crate::trim_nul(name),
         }
     }
 
@@ -502,7 +472,8 @@ pub const fn encode_charging_state_frame(
         0,
         0,
     ];
-    let _ = vesc_protocol::seal_short_frame(&mut out);
+    // This fixed layout always has a 9-byte payload.
+    let _ = seal_short_frame(&mut out);
     out
 }
 
@@ -515,21 +486,14 @@ pub const fn encode_charging_state_frame(
 /// or the active byte is not `0` or `1`.
 #[inline]
 pub fn decode_charging_state_body(after_cmd: &[u8]) -> Result<ChargingState, DecodeError> {
-    let Some((raw, _)) = after_cmd.split_first_chunk::<6>() else {
-        return Err(DecodeError::Length);
-    };
-    if raw[0] != CHARGING_STATE_MAGIC {
+    let &[magic, active, vh, vl, ah, al] = after_cmd.first_chunk().ok_or(DecodeError::Length)?;
+    if magic != CHARGING_STATE_MAGIC {
         return Err(DecodeError::InvalidChargingHeader);
     }
-    let active = match raw[1] {
-        0 => false,
-        1 => true,
-        _ => return Err(DecodeError::InvalidChargingHeader),
-    };
     Ok(ChargingState {
-        active,
-        decivolts: i16::from_be_bytes([raw[2], raw[3]]),
-        deciamps: i16::from_be_bytes([raw[4], raw[5]]),
+        active: decode_wire_bool(active).ok_or(DecodeError::InvalidChargingHeader)?,
+        decivolts: i16::from_be_bytes([vh, vl]),
+        deciamps: i16::from_be_bytes([ah, al]),
     })
 }
 
@@ -569,6 +533,100 @@ mod tests {
     }
 
     #[test]
+    fn runtime_poll_requires_an_exact_buffer_and_bounded_name() {
+        let mut frame = [0xaa; 29];
+        assert!(!write_lcm_poll_frame(&[1; 21], &mut frame));
+        assert!(!write_lcm_poll_frame(&[1; 20], &mut frame));
+        assert!(!write_lcm_poll_frame(b"", &mut frame[..7]));
+        assert_eq!(frame, [0xaa; 29]);
+        assert!(write_lcm_poll_frame(&[1; 20], &mut frame[..28]));
+        assert_eq!(&frame[2..5], &[36, 101, 24]);
+        assert_eq!(&frame[5..25], &[1; 20]);
+    }
+
+    #[test]
+    fn poll_limits_relay_and_preserves_borrowed_bytes() {
+        let mut body = [0; 9 + 3 + 65];
+        body[..12].copy_from_slice(&[0xb4, 7, 100, 0xfa, 0x24, 0xff, 0xf6, 3, 32, 100, 0, 50]);
+        body[12..].fill(0xa5);
+        assert_eq!(decode_lcm_poll_body(&body), Err(DecodeError::Length));
+        let reply = decode_lcm_poll_body(&body[..76]).unwrap();
+        let LcmPollReply::Active(sample) = reply else {
+            panic!("active poll")
+        };
+        assert_eq!(
+            (sample.erpm, sample.input_amps, sample.decivolts),
+            (-1500, -10, 800)
+        );
+        assert!(core::ptr::eq(sample.relay, &raw const body[12..76]));
+        let mut out = [0; 79];
+        assert_eq!(encode_lcm_poll_reply(&reply, &mut out), Ok(79));
+        assert_eq!(&out[..3], &[36, 101, 24]);
+        assert_eq!(&out[3..], &body[..76]);
+    }
+
+    #[test]
+    fn poll_rejects_partial_fields_and_out_of_range_values() {
+        let body = [1, 0, 100, 0, 0, 0, 0, 0x7f, 0xff, 0, 0, 0];
+        for len in (1..9).chain(10..12) {
+            assert_eq!(decode_lcm_poll_body(&body[..len]), Err(DecodeError::Length));
+        }
+        for (index, byte, error) in [
+            (2, 101, DecodeError::InvalidMotionLevel),
+            (7, 0x80, DecodeError::InvalidVoltage),
+            (9, 101, DecodeError::InvalidBrightness),
+            (10, 101, DecodeError::InvalidBrightness),
+            (11, 101, DecodeError::InvalidBrightness),
+        ] {
+            let mut invalid = body;
+            invalid[index] = byte;
+            assert_eq!(decode_lcm_poll_body(&invalid), Err(error));
+        }
+        assert_eq!(
+            decode_lcm_poll_body(&[0; 9]),
+            Err(DecodeError::InvalidVoltage)
+        );
+    }
+
+    #[test]
+    fn short_output_never_exposes_a_partial_reply() {
+        let body = [1, 0, 42, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4];
+        let reply = decode_lcm_poll_body(&body).unwrap();
+        for capacity in 0..16 {
+            let mut out = [0xaa; 16];
+            assert_eq!(
+                encode_lcm_poll_reply(&reply, &mut out[..capacity]),
+                Err(DecodeError::Length)
+            );
+            assert_eq!(out, [0xaa; 16]);
+        }
+    }
+
+    #[test]
+    fn poll_rejects_motion_that_would_change_on_the_wire() {
+        let LcmPollReply::Active(mut sample) =
+            decode_lcm_poll_body(&[4, 0, 42, 0, 0, 0, 0, 0, 1]).unwrap()
+        else {
+            panic!("active poll")
+        };
+        for motion in [
+            LcmMotion::Parked { pitch: 42 },
+            LcmMotion::Riding {
+                duty: 42,
+                inverted: false,
+            },
+        ] {
+            sample.motion = motion;
+            let mut out = [0xaa; 12];
+            assert_eq!(
+                encode_lcm_poll_reply(&LcmPollReply::Active(sample), &mut out),
+                Err(DecodeError::InvalidMotionLevel)
+            );
+            assert_eq!(out, [0xaa; 12]);
+        }
+    }
+
+    #[test]
     fn poll_reply_encode_and_decode_round_trip() {
         let mut buf = [0u8; MAX_LCM_POLL_FRAME];
         let disabled_len =
@@ -593,11 +651,7 @@ mod tests {
             erpm: -1500,
             input_amps: 12,
             decivolts: 751,
-            brightness: Some(LcmBrightness {
-                riding: 80,
-                idle: 20,
-                status: 60,
-            }),
+            brightness: Some(LcmBrightness::parse([80, 20, 60]).unwrap()),
             relay: &[0xaa, 0xbb],
         };
         let len =
@@ -615,11 +669,7 @@ mod tests {
         assert_eq!(
             LcmLightInfo::decode(&[3, 90, 25, 60, 0, 0, 0, 0, 0, 0]),
             Ok(LcmLightInfo::External {
-                brightness: LcmBrightness {
-                    riding: 90,
-                    idle: 25,
-                    status: 60,
-                }
+                brightness: LcmBrightness::parse([90, 25, 60]).unwrap()
             })
         );
         assert_eq!(

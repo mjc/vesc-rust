@@ -88,7 +88,7 @@ pub use lcm::{
     LCM_POLL_HEADER, LcmBrightness, LcmDeviceInfo, LcmFlags, LcmLightCtrl, LcmLightInfo, LcmMotion,
     LcmPollReply, LcmSample, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, MAX_LCM_POLL_FRAME,
     decode_charging_state_body, decode_lcm_poll_body, encode_charging_state_frame,
-    encode_lcm_poll_frame, encode_lcm_poll_reply,
+    encode_lcm_poll_frame, encode_lcm_poll_reply, write_lcm_poll_frame,
 };
 pub use realtime::{
     REALTIME_REQUEST_LEN, RealtimeHeader, RealtimeRequest, RtControlFlags, RtExtraFlags, RtMask1,
@@ -114,7 +114,7 @@ pub enum DecodeError {
     Header,
     /// Reserved flag bit is set or a wire enum nibble/byte is unknown.
     InvalidFlags,
-    /// Duty cycle (`> 100%`) or parked pitch (`> 180°`) is out of range.
+    /// Duty, pitch or inversion is inconsistent with the reported state.
     InvalidMotionLevel,
     /// Pack voltage is zero or negative (`<= 0` decivolts).
     InvalidVoltage,
@@ -132,7 +132,7 @@ impl core::fmt::Display for DecodeError {
             Self::Length => "truncated or malformed Refloat payload length",
             Self::Header => "invalid Refloat package/command header",
             Self::InvalidFlags => "invalid or reserved Refloat flags",
-            Self::InvalidMotionLevel => "Refloat duty or pitch value out of range",
+            Self::InvalidMotionLevel => "invalid Refloat duty, pitch or inversion",
             Self::InvalidVoltage => "non-positive pack voltage",
             Self::InvalidBrightness => "Refloat brightness percentage exceeds 100%",
             Self::InvalidChargingHeader => "invalid Refloat charging state magic or active flag",
@@ -142,6 +142,16 @@ impl core::fmt::Display for DecodeError {
 }
 
 impl core::error::Error for DecodeError {}
+
+impl From<vesc_protocol::CursorError> for DecodeError {
+    fn from(_: vesc_protocol::CursorError) -> Self {
+        Self::Length
+    }
+}
+
+fn trim_nul(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&byte| byte == 0).next().unwrap_or_default()
+}
 
 vesc_protocol::wire_enum! {
     /// Refloat custom app-data command IDs (`lukash/refloat` `src/main.c`, `src/lcm.h`, `src/charging.h`).
