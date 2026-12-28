@@ -59,6 +59,7 @@ pub use protocol::{
     RX_RING_CAP, UartStatus, handle_command,
 };
 pub use state::BridgeState;
+use state::TxAction;
 
 const UART_BAUD_RATE: u32 = 115_200;
 const UART_RX_CHUNK_LEN: usize = 64;
@@ -126,27 +127,31 @@ impl Worker for LcmBridgeWorker {
 
         let mut rx_chunk = [0_u8; UART_RX_CHUNK_LEN];
         let rx_n = Self::read_uart_chunk(uart, &mut rx_chunk);
+        let mut tx_buf = [0_u8; RESPONSE_LEN];
 
-        let mut ota_reply = [0_u8; RESPONSE_LEN];
-        let mut tx_chunk = [0_u8; MAX_TX_CHUNK];
-        let (send_ota, tx_n, ota_active) = ctx.with_state_mut(|state| {
-            let mut should_send_ota = false;
-            if let Some(bytes) = rx_chunk.get(..rx_n) {
-                for &byte in bytes {
-                    if state.push_rx_byte(byte, &mut ota_reply) {
-                        should_send_ota = true;
-                    }
-                }
+        let mut rx_offset = 0_usize;
+        let rx_slice = rx_chunk.get(..rx_n).unwrap_or(&[]);
+        while rx_offset < rx_n {
+            let action = ctx.with_state_mut(|state| {
+                state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
+            })?;
+            if let TxAction::Recovery { generation } = action
+                && let Ok(written) = uart.write(&tx_buf)
+            {
+                let _ = ctx.with_state_mut(|state| {
+                    state.record_recovery_sent(generation, written);
+                });
             }
-            let pending = state.take_pending_tx(&mut tx_chunk);
-            (should_send_ota, pending, state.is_ota_active())
-        })?;
-
-        if send_ota {
-            Self::write_uart_and_count(uart, ctx, &ota_reply);
         }
-        if tx_n > 0
-            && let Some(bytes) = tx_chunk.get(..tx_n)
+
+        let (raw_action, ota_active) = ctx.with_state_mut(|state| {
+            (
+                state.take_pending_tx_action(&mut tx_buf),
+                state.is_ota_active(),
+            )
+        })?;
+        if let TxAction::Raw { len } = raw_action
+            && let Some(bytes) = tx_buf.get(..usize::from(len))
         {
             Self::write_uart_and_count(uart, ctx, bytes);
         }
@@ -169,13 +174,9 @@ impl AppDataHandler for LcmBridgeAppData {
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
     ) {
-        let mut bytes = [0_u8; MAX_REPLY_LEN];
-        let Some(len) =
-            context.with_state_mut(|state| handle_command(state, packet.as_bytes(), &mut bytes))
-        else {
-            return;
-        };
-        let _ = reply.write_prefix(&bytes, len);
+        let _ = reply.write_with_scratch::<MAX_REPLY_LEN>(|bytes| {
+            context.with_state_mut(|state| handle_command(state, packet.as_bytes(), bytes))
+        });
     }
 }
 
@@ -207,9 +208,7 @@ vescpkg_rs::vesc_package!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lcm_protocol::recovery::{
-        CONFIRM_LEN, PAGE_SIZE, REQUEST_LEN, SLOT_SIZE,
-    };
+    use lcm_protocol::recovery::{CONFIRM_LEN, PAGE_SIZE, REQUEST_LEN, SLOT_SIZE};
     use protocol::{DONE_PAGE_INDEX, FRAME_PREFIX, PAGES_PER_SLOT};
     use vesc_protocol::seal_short_frame;
     use vescpkg_rs::testing::FirmwareTest;
@@ -458,6 +457,231 @@ mod tests {
 
         let reset = pkg.dispatch_app_data(&[CMD_RESET]).unwrap();
         assert_eq!(reset.as_bytes(), Some(&[CMD_RESET, 0][..]));
+        assert!(pkg.stop());
+    }
+
+    #[test]
+    fn golden_vectors_for_all_eight_commands_with_stale_scratch() {
+        let mut state = BridgeState::new();
+        state.set_uart_status(UartStatus::Ready);
+        let mut ota_reply = [0_u8; RESPONSE_LEN];
+        let payload = [36_u8, 101, 24];
+        let frame_crc = lcm_protocol::crc(&payload).to_be_bytes();
+        let frame = [
+            0x02,
+            3,
+            payload[0],
+            payload[1],
+            payload[2],
+            frame_crc[0],
+            frame_crc[1],
+            0x03,
+        ];
+        for b in frame {
+            assert!(!state.push_rx_byte(b, &mut ota_reply));
+        }
+        state.record_tx_bytes(0x12);
+
+        // Helper always pre-fills scratch with 0xa5 to catch uninitialized bytes.
+        let run = |s: &mut BridgeState, cmd: &[u8]| -> std::vec::Vec<u8> {
+            let mut scratch = [0xa5_u8; MAX_REPLY_LEN];
+            let len = handle_command(s, cmd, &mut scratch).expect("expected reply");
+            scratch[..len].to_vec()
+        };
+
+        // 0x01 STATUS
+        assert_eq!(
+            run(&mut state, &[CMD_STATUS]),
+            [
+                CMD_STATUS,
+                UartStatus::Ready.id(),
+                8,
+                0,
+                0,
+                0,
+                0x12,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                8,
+                frame[0],
+                frame[1],
+                frame[2],
+                frame[3],
+                frame[4],
+                frame[5],
+                frame[6],
+                frame[7],
+            ]
+        );
+
+        // 0x02 SEND_RAW
+        assert_eq!(
+            run(&mut state, &[CMD_SEND_RAW, 0xde, 0xad]),
+            [CMD_SEND_RAW, 2]
+        );
+
+        // 0x03 DRAIN_RX
+        let mut expected_drain = std::vec![CMD_DRAIN_RX, 8];
+        expected_drain.extend_from_slice(&frame);
+        assert_eq!(run(&mut state, &[CMD_DRAIN_RX]), expected_drain);
+
+        // 0x04 RESET
+        assert_eq!(run(&mut state, &[CMD_RESET]), [CMD_RESET, 0]);
+
+        // 0x10 OTA_BEGIN (slot 1, version 0x0403_0201)
+        assert_eq!(
+            run(&mut state, &[CMD_OTA_BEGIN, 1, 1, 2, 3, 4]),
+            [CMD_OTA_BEGIN, 0]
+        );
+
+        // 0x11 OTA_PAGE (page 0..32)
+        let img = [0x33_u8; SLOT_SIZE];
+        for page in 0..PAGES_PER_SLOT {
+            let mut pkt = [0_u8; 2 + PAGE_SIZE];
+            pkt[0] = CMD_OTA_PAGE;
+            pkt[1] = u8::try_from(page).unwrap();
+            pkt[2..].copy_from_slice(&img[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
+            assert_eq!(run(&mut state, &pkt), [CMD_OTA_PAGE, pkt[1]]);
+        }
+
+        // 0x12 OTA_ARM
+        let crc = lcm_protocol::crc(&img).to_be_bytes();
+        assert_eq!(
+            run(&mut state, &[CMD_OTA_ARM, crc[0], crc[1]]),
+            [CMD_OTA_ARM, 0]
+        );
+
+        // 0x13 OTA_STATUS (exact 14 bytes, no prior loader request -> 0xff/0xff/0)
+        assert_eq!(
+            run(&mut state, &[CMD_OTA_STATUS]),
+            [
+                CMD_OTA_STATUS,
+                OtaState::Armed.id(),
+                1,
+                0,
+                0xff,
+                0xff,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+        );
+    }
+
+    #[test]
+    fn short_reply_buffer_preflights_without_mutating_state() {
+        let mut state = BridgeState::new();
+        let mut ota_reply = [0_u8; RESPONSE_LEN];
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+
+        // Seed RX bytes and counters.
+        for b in [0x01_u8, 0x02, 0x03] {
+            assert!(!state.push_rx_byte(b, &mut ota_reply));
+        }
+
+        let mut tiny1 = [0xa5_u8; 1];
+
+        // RESET must not clear counters or RX ring.
+        assert_eq!(handle_command(&mut state, &[CMD_RESET], &mut tiny1), None);
+        assert_eq!(state.status_snapshot().rx_bytes, 3);
+
+        // SEND_RAW must not enqueue pending TX.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SEND_RAW, 0xaa], &mut tiny1),
+            None
+        );
+        let mut tx = [0_u8; MAX_TX_CHUNK];
+        assert_eq!(state.take_pending_tx(&mut tx), 0);
+
+        // DRAIN_RX must not drain bytes.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_DRAIN_RX], &mut tiny1),
+            None
+        );
+
+        // OTA_BEGIN must not transition from Idle to Loading.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 1, 5, 0, 0, 0], &mut tiny1),
+            None
+        );
+        assert_eq!(state.ota().snapshot().state, OtaState::Idle);
+
+        // OTA_STATUS requires 14 bytes.
+        let mut tiny13 = [0xa5_u8; 13];
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_STATUS], &mut tiny13),
+            None
+        );
+
+        // Start loading validly, fill 32 pages, then verify OTA_PAGE & OTA_ARM preflight.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 0, 1, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        let img = [0x11_u8; SLOT_SIZE];
+        for page in 0..PAGES_PER_SLOT {
+            let mut pkt = [0_u8; 2 + PAGE_SIZE];
+            pkt[0] = CMD_OTA_PAGE;
+            pkt[1] = u8::try_from(page).unwrap();
+            pkt[2..].copy_from_slice(&img[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
+            if page == 0 {
+                // Undersized reply rejects without accepting page 0.
+                assert_eq!(handle_command(&mut state, &pkt, &mut tiny1), None);
+                continue;
+            }
+            assert_eq!(handle_command(&mut state, &pkt, &mut reply), Some(2));
+        }
+        let crc = lcm_protocol::crc(&img).to_be_bytes();
+        // Page 0 was never accepted because its reply buffer was too small.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_ARM, crc[0], crc[1]], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_ARM, 2]);
+
+        // Now upload page 0 and verify OTA_ARM with 1-byte buffer does not arm.
+        let mut pkt0 = [0_u8; 2 + PAGE_SIZE];
+        pkt0[0] = CMD_OTA_PAGE;
+        pkt0[1] = 0;
+        pkt0[2..].copy_from_slice(&img[..PAGE_SIZE]);
+        assert_eq!(handle_command(&mut state, &pkt0, &mut reply), Some(2));
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_ARM, crc[0], crc[1]], &mut tiny1),
+            None
+        );
+        assert_eq!(state.ota().snapshot().state, OtaState::Loading);
+
+        // Verify RX bytes were preserved through the earlier failed DRAIN_RX / RESET.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_DRAIN_RX], &mut reply),
+            Some(5)
+        );
+        assert_eq!(&reply[..5], &[CMD_DRAIN_RX, 3, 0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn firmware_test_preserves_none_reply_after_valid_reply() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<LcmBridgePackage>().unwrap();
+
+        let status = pkg.dispatch_app_data(&[CMD_STATUS]).unwrap();
+        assert_eq!(status.as_bytes().map(<[u8]>::len), Some(15));
+
+        let unknown = pkg.dispatch_app_data(&[0x99]).unwrap();
+        assert_eq!(unknown.as_bytes(), None);
+
+        let ota = pkg.dispatch_app_data(&[CMD_OTA_STATUS]).unwrap();
+        assert_eq!(ota.as_bytes().map(<[u8]>::len), Some(14));
         assert!(pkg.stop());
     }
 }

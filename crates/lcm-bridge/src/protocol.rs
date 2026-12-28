@@ -4,13 +4,14 @@ use core::ops::Range;
 
 use lcm_protocol::recovery::{CONFIRM_LEN, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE};
 
-// Matches lcm_protocol::recovery (not yet pub on main).
-const DONE_PAGE_INDEX: u8 = 0xff;
-const FRAME_PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
-use vesc_protocol::{LeReader, seal_short_frame};
+// Matches lcm_protocol::recovery (made pub in feat/lcm-firmware).
+pub(crate) const DONE_PAGE_INDEX: u8 = 0xff;
+pub(crate) const FRAME_PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
+use vesc_protocol::{LeReader, LeWriter, seal_short_frame, wire_enum};
 use vescpkg_rs::UartError;
 
-use crate::state::BridgeState;
+use crate::ota::OtaSnapshot;
+use crate::state::{BridgeState, StatusSnapshot};
 
 /// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
 pub const CMD_STATUS: u8 = 0x01;
@@ -45,8 +46,19 @@ const SHORT_FRAME_HEADER_LEN: usize = 2;
 const SHORT_FRAME_TRAILER_LEN: usize = 3;
 const RECOVERY_HEADER_LEN: usize = FRAME_PREFIX.len() + 1 + 1 + 4;
 const RECOVERY_TAG_LEN: usize = 32;
+const ACK_LEN: usize = 2;
+const STATUS_HEADER_LEN: usize = 15;
+const OTA_STATUS_LEN: usize = 14;
+const RESPONSE_TAG_OFFSET: usize = SHORT_FRAME_HEADER_LEN + RECOVERY_HEADER_LEN + PAGE_SIZE;
+const RESPONSE_TAG_END: usize = RESPONSE_TAG_OFFSET + RECOVERY_TAG_LEN;
+const PREFIX_0: u8 = FRAME_PREFIX[0];
+const PREFIX_1: u8 = FRAME_PREFIX[1];
+const PREFIX_2: u8 = FRAME_PREFIX[2];
+const PREFIX_3: u8 = FRAME_PREFIX[3];
+const PREFIX_4: u8 = FRAME_PREFIX[4];
 
 const _: () = assert!(PAGES_PER_SLOT == 32 && PAGES_PER_SLOT_U8 == 32);
+const _: () = assert!(MAX_TX_CHUNK <= RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 const _: () =
     assert!(REQUEST_LEN == SHORT_FRAME_HEADER_LEN + RECOVERY_HEADER_LEN + SHORT_FRAME_TRAILER_LEN);
 const _: () = assert!(
@@ -57,21 +69,22 @@ const _: () = assert!(
             + RECOVERY_TAG_LEN
             + SHORT_FRAME_TRAILER_LEN
 );
+const _: () = assert!(RESPONSE_TAG_OFFSET == 141 && RESPONSE_TAG_END == 173);
 
-/// Status code describing `HW_UART_DEV` initialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum UartStatus {
-    /// Worker has not attempted `Uart::take_over` yet.
-    NotStarted = 0,
-    /// `HW_UART_DEV` is open at 115200 8N1 full-duplex.
-    Ready = 1,
-    /// Firmware did not expose the UART capability.
-    Unavailable = 2,
-    /// Another SDK owner already holds the UART.
-    Busy = 3,
-    /// Firmware rejected `uart_start`.
-    Rejected = 4,
+wire_enum! {
+    /// Status code describing `HW_UART_DEV` initialization.
+    pub enum UartStatus {
+        /// Worker has not attempted `Uart::take_over` yet.
+        NotStarted = 0,
+        /// `HW_UART_DEV` is open at 115200 8N1 full-duplex.
+        Ready = 1,
+        /// Firmware did not expose the UART capability.
+        Unavailable = 2,
+        /// Another SDK owner already holds the UART.
+        Busy = 3,
+        /// Firmware rejected `uart_start`.
+        Rejected = 4,
+    }
 }
 
 impl UartStatus {
@@ -86,52 +99,33 @@ impl UartStatus {
     /// Return the wire status code byte for `CMD_STATUS`.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::NotStarted => 0,
-            Self::Ready => 1,
-            Self::Unavailable => 2,
-            Self::Busy => 3,
-            Self::Rejected => 4,
-        }
+        self.id()
     }
 }
 
-impl From<UartStatus> for u8 {
-    fn from(status: UartStatus) -> Self {
-        status.as_u8()
+wire_enum! {
+    /// State of the buffered local UART OTA sender.
+    pub enum OtaState {
+        /// No OTA image loaded.
+        Idle = 0,
+        /// Receiving 128-byte slot pages over BLE.
+        Loading = 1,
+        /// Verified 4 KiB slot buffered; waiting for `lcm-loader` `REQUEST` polls.
+        Armed = 2,
+        /// Actively serving pages to `lcm-loader` over UART.
+        Sending = 3,
+        /// Received valid `CONFIRM` from `lcm-loader` for the expected version.
+        Done = 4,
+        /// Loader requested a different slot or already has a newer/equal version.
+        Error = 5,
     }
-}
-
-/// State of the buffered local UART OTA sender.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum OtaState {
-    /// No OTA image loaded.
-    Idle = 0,
-    /// Receiving 128-byte slot pages over BLE.
-    Loading = 1,
-    /// Verified 4 KiB slot buffered; waiting for `lcm-loader` `REQUEST` polls.
-    Armed = 2,
-    /// Actively serving pages to `lcm-loader` over UART.
-    Sending = 3,
-    /// Received valid `CONFIRM` from `lcm-loader` for the expected version.
-    Done = 4,
-    /// Loader requested a different slot or already has a newer/equal version.
-    Error = 5,
 }
 
 impl OtaState {
     /// Return the wire state byte for `CMD_OTA_STATUS`.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Idle => 0,
-            Self::Loading => 1,
-            Self::Armed => 2,
-            Self::Sending => 3,
-            Self::Done => 4,
-            Self::Error => 5,
-        }
+        self.id()
     }
 
     /// Return `true` when the bridge is actively waiting for or serving loader requests.
@@ -141,12 +135,6 @@ impl OtaState {
             Self::Armed | Self::Sending => true,
             Self::Idle | Self::Loading | Self::Done | Self::Error => false,
         }
-    }
-}
-
-impl From<OtaState> for u8 {
-    fn from(state: OtaState) -> Self {
-        state.as_u8()
     }
 }
 
@@ -309,67 +297,6 @@ impl<'a> Command<'a> {
     }
 }
 
-/// Checked cursor for encoding variable-length bridge replies without raw offset indexing.
-pub(crate) struct ReplyWriter<'a> {
-    buf: &'a mut [u8],
-    written: usize,
-}
-
-impl<'a> ReplyWriter<'a> {
-    pub(crate) const fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, written: 0 }
-    }
-
-    pub(crate) fn write_u8(&mut self, value: u8) -> Option<()> {
-        let buf = core::mem::take(&mut self.buf);
-        let (head, tail) = buf.split_first_mut()?;
-        *head = value;
-        self.buf = tail;
-        self.written = self.written.wrapping_add(1);
-        Some(())
-    }
-
-    pub(crate) fn write_u32_le(&mut self, value: u32) -> Option<()> {
-        self.write_bytes(&value.to_le_bytes())
-    }
-
-    pub(crate) fn write_bytes(&mut self, src: &[u8]) -> Option<()> {
-        let buf = core::mem::take(&mut self.buf);
-        let (head, tail) = buf.split_at_mut_checked(src.len())?;
-        head.copy_from_slice(src);
-        self.buf = tail;
-        self.written = self.written.wrapping_add(src.len());
-        Some(())
-    }
-
-    pub(crate) fn write_ack(mut self, cmd: u8, status: u8) -> Option<usize> {
-        self.write_u8(cmd)?;
-        self.write_u8(status)?;
-        Some(self.finish())
-    }
-
-    /// Reserve one `u8` length prefix, let `fill` write into the remaining slice,
-    /// and backfill the actual written byte count.
-    pub(crate) fn write_u8_len_prefixed(
-        &mut self,
-        fill: impl FnOnce(&mut [u8]) -> usize,
-    ) -> Option<()> {
-        let buf = core::mem::take(&mut self.buf);
-        let (len_slot, body) = buf.split_first_mut()?;
-        let count = fill(body);
-        let count_u8 = u8::try_from(count).ok()?;
-        let (_, tail) = body.split_at_mut_checked(count)?;
-        *len_slot = count_u8;
-        self.buf = tail;
-        self.written = self.written.wrapping_add(1).wrapping_add(count);
-        Some(())
-    }
-
-    pub(crate) const fn finish(self) -> usize {
-        self.written
-    }
-}
-
 /// Decoded header fields shared by `lcm-loader` `REQUEST` and `CONFIRM` frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RecoveryHeader {
@@ -386,17 +313,23 @@ impl RecoveryHeader {
         page_bytes: &[u8; PAGE_SIZE],
         out: &mut [u8; RESPONSE_LEN],
     ) -> bool {
-        out.fill(0);
-        let Some(payload_dst) = out.get_mut(SHORT_FRAME_HEADER_LEN..) else {
+        let mut writer = LeWriter::new(out);
+        let written = writer.write_u8(0).is_ok()
+            && writer.write_u8(0).is_ok()
+            && writer.write_bytes(&FRAME_PREFIX).is_ok()
+            && writer.write_u8(self.slot).is_ok()
+            && writer.write_u8(self.page).is_ok()
+            && writer.write_u32(self.version).is_ok()
+            && writer.write_bytes(page_bytes).is_ok();
+        if !written {
             return false;
-        };
-        let mut writer = ReplyWriter::new(payload_dst);
-        let encoded = writer.write_bytes(&FRAME_PREFIX).is_some()
-            && writer.write_u8(self.slot).is_some()
-            && writer.write_u8(self.page).is_some()
-            && writer.write_u32_le(self.version).is_some()
-            && writer.write_bytes(page_bytes).is_some();
-        encoded && seal_short_frame(out)
+        }
+        if let Some(tail) = out.get_mut(RESPONSE_TAG_OFFSET..RESPONSE_TAG_END) {
+            tail.fill(0);
+        } else {
+            return false;
+        }
+        seal_short_frame(out)
     }
 }
 
@@ -412,16 +345,29 @@ pub(crate) enum RecoveryFrame {
 impl RecoveryFrame {
     /// Parse a CRC-verified short VESC frame into a loader recovery frame, if applicable.
     pub(crate) fn parse(short_frame: &[u8]) -> Option<Self> {
-        let mut reader = LeReader::new(short_frame);
-        let _frame_header = reader.read_array::<SHORT_FRAME_HEADER_LEN>().ok()?;
-        let prefix = reader.read_array::<{ FRAME_PREFIX.len() }>().ok()?;
-        if prefix != FRAME_PREFIX {
+        let [
+            _,
+            _,
+            PREFIX_0,
+            PREFIX_1,
+            PREFIX_2,
+            PREFIX_3,
+            PREFIX_4,
+            slot,
+            page,
+            v0,
+            v1,
+            v2,
+            v3,
+            ..,
+        ] = short_frame
+        else {
             return None;
-        }
+        };
         let header = RecoveryHeader {
-            slot: reader.read_u8().ok()?,
-            page: reader.read_u8().ok()?,
-            version: reader.read_u32().ok()?,
+            slot: *slot,
+            page: *page,
+            version: u32::from_le_bytes([*v0, *v1, *v2, *v3]),
         };
         if short_frame.len() == CONFIRM_LEN && header.page == DONE_PAGE_INDEX {
             Some(Self::Confirm(header))
@@ -433,65 +379,91 @@ impl RecoveryFrame {
     }
 }
 
+fn encode_ack(dst: &mut [u8; ACK_LEN], cmd: u8, status: u8) -> usize {
+    *dst = [cmd, status];
+    ACK_LEN
+}
+
+fn encode_status(reply: &mut [u8], status: &StatusSnapshot<'_>) -> Option<usize> {
+    let frame_len = u8::try_from(status.last_frame.len()).ok()?;
+    let total_len = STATUS_HEADER_LEN.checked_add(status.last_frame.len())?;
+    if reply.len() < total_len {
+        return None;
+    }
+    let mut writer = LeWriter::new(reply);
+    writer.write_u8(CMD_STATUS).ok()?;
+    writer.write_u8(status.uart_status.id()).ok()?;
+    writer.write_u32(status.rx_bytes).ok()?;
+    writer.write_u32(status.tx_bytes).ok()?;
+    writer.write_u32(status.rx_frames).ok()?;
+    writer.write_u8(frame_len).ok()?;
+    writer.write_bytes(status.last_frame).ok()?;
+    Some(writer.written())
+}
+
+fn encode_ota_status(reply: &mut [u8], ota: &OtaSnapshot) -> Option<usize> {
+    let (dst, _) = reply.split_first_chunk_mut::<OTA_STATUS_LEN>()?;
+    let mut writer = LeWriter::new(dst);
+    writer.write_u8(CMD_OTA_STATUS).ok()?;
+    writer.write_u8(ota.state.id()).ok()?;
+    writer.write_u8(ota.slot).ok()?;
+    writer.write_u8(ota.pages_sent).ok()?;
+    writer.write_u8(ota.last_request.slot).ok()?;
+    writer.write_u8(ota.last_request.page).ok()?;
+    writer.write_u32(ota.last_request.version).ok()?;
+    writer.write_u32(ota.confirm_version).ok()?;
+    Some(writer.written())
+}
+
 /// Handle one BLE `COMM_CUSTOM_APP_DATA` command against [`BridgeState`].
 pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) -> Option<usize> {
     let command = Command::parse(packet)?;
-    let mut writer = ReplyWriter::new(reply);
     match command {
         Command::Status => {
             let status = state.status_snapshot();
-            let frame_len = u8::try_from(status.last_frame.len()).ok()?;
-            writer.write_u8(CMD_STATUS)?;
-            writer.write_u8(status.uart_status.as_u8())?;
-            writer.write_u32_le(status.rx_bytes)?;
-            writer.write_u32_le(status.tx_bytes)?;
-            writer.write_u32_le(status.rx_frames)?;
-            writer.write_u8(frame_len)?;
-            writer.write_bytes(status.last_frame)?;
-            Some(writer.finish())
+            encode_status(reply, &status)
         }
         Command::SendRaw(payload) => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status_byte = state.queue_tx(payload).unwrap_or(0xff);
-            writer.write_ack(CMD_SEND_RAW, status_byte)
+            Some(encode_ack(ack, CMD_SEND_RAW, status_byte))
         }
         Command::DrainRx => {
-            writer.write_u8(CMD_DRAIN_RX)?;
-            writer.write_u8_len_prefixed(|dst| state.drain_rx(dst))?;
-            Some(writer.finish())
+            let (hdr, body) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            let count = state.drain_rx(body);
+            let count_u8 = u8::try_from(count).ok()?;
+            *hdr = [CMD_DRAIN_RX, count_u8];
+            Some(ACK_LEN.wrapping_add(count))
         }
         Command::Reset => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             state.reset_stats();
-            writer.write_ack(CMD_RESET, 0)
+            Some(encode_ack(ack, CMD_RESET, 0))
         }
         Command::OtaBegin { slot, version } => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status_byte = match state.ota_mut().begin(slot, version) {
                 Ok(()) => 0,
                 Err(err) => err.as_u8(),
             };
-            writer.write_ack(CMD_OTA_BEGIN, status_byte)
+            Some(encode_ack(ack, CMD_OTA_BEGIN, status_byte))
         }
         Command::OtaPage { page, data } => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status_byte = state.ota_mut().write_page(page, data).as_u8();
-            writer.write_ack(CMD_OTA_PAGE, status_byte)
+            Some(encode_ack(ack, CMD_OTA_PAGE, status_byte))
         }
         Command::OtaArm { expected_crc } => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status_byte = match state.ota_mut().arm(expected_crc) {
                 Ok(()) => 0,
                 Err(err) => err.as_u8(),
             };
-            writer.write_ack(CMD_OTA_ARM, status_byte)
+            Some(encode_ack(ack, CMD_OTA_ARM, status_byte))
         }
         Command::OtaStatus => {
             let ota = state.ota().snapshot();
-            writer.write_u8(CMD_OTA_STATUS)?;
-            writer.write_u8(ota.state.as_u8())?;
-            writer.write_u8(ota.slot)?;
-            writer.write_u8(ota.pages_sent)?;
-            writer.write_u8(ota.last_request.slot)?;
-            writer.write_u8(ota.last_request.page)?;
-            writer.write_u32_le(ota.last_request.version)?;
-            writer.write_u32_le(ota.confirm_version)?;
-            Some(writer.finish())
+            encode_ota_status(reply, &ota)
         }
     }
 }
@@ -556,32 +528,50 @@ mod tests {
     }
 
     #[test]
-    fn reply_writer_enforces_bounds_without_panicking() {
-        let mut small = [0_u8; 3];
-        let mut writer = ReplyWriter::new(&mut small);
-        assert_eq!(writer.write_u8(0x01), Some(()));
-        assert_eq!(writer.write_u32_le(0x1122_3344), None);
+    fn encode_ack_and_status_enforces_bounds_without_panicking() {
+        let mut ack = [0xa5_u8; ACK_LEN];
+        assert_eq!(encode_ack(&mut ack, CMD_RESET, 0), ACK_LEN);
+        assert_eq!(ack, [CMD_RESET, 0]);
 
-        let mut exact = [0_u8; 5];
-        let mut writer = ReplyWriter::new(&mut exact);
-        assert_eq!(writer.write_u8(0xaa), Some(()));
-        assert_eq!(writer.write_u32_le(0x1122_3344), Some(()));
-        assert_eq!(writer.finish(), 5);
-        assert_eq!(exact, [0xaa, 0x44, 0x33, 0x22, 0x11]);
+        let status = StatusSnapshot {
+            uart_status: UartStatus::Ready,
+            rx_bytes: 0x0102_0304,
+            tx_bytes: 0x0506_0708,
+            rx_frames: 0x090a_0b0c,
+            last_frame: &[0x02, 0x01, 0xaa, 0xbb, 0xcc, 0x03],
+        };
+        let mut tiny = [0xa5_u8; STATUS_HEADER_LEN + 5];
+        assert_eq!(encode_status(&mut tiny, &status), None);
+        assert!(tiny.iter().all(|&b| b == 0xa5));
 
-        let mut prefixed = [0_u8; 4];
-        let mut writer = ReplyWriter::new(&mut prefixed);
-        assert_eq!(writer.write_u8(CMD_DRAIN_RX), Some(()));
+        let mut exact = [0xa5_u8; STATUS_HEADER_LEN + 6];
+        assert_eq!(encode_status(&mut exact, &status), Some(exact.len()));
         assert_eq!(
-            writer.write_u8_len_prefixed(|dst| {
-                dst[0] = 0x10;
-                dst[1] = 0x20;
-                2
-            }),
-            Some(())
+            exact,
+            [
+                CMD_STATUS,
+                UartStatus::Ready.id(),
+                0x04,
+                0x03,
+                0x02,
+                0x01,
+                0x08,
+                0x07,
+                0x06,
+                0x05,
+                0x0c,
+                0x0b,
+                0x0a,
+                0x09,
+                6,
+                0x02,
+                0x01,
+                0xaa,
+                0xbb,
+                0xcc,
+                0x03,
+            ]
         );
-        assert_eq!(writer.finish(), 4);
-        assert_eq!(prefixed, [CMD_DRAIN_RX, 2, 0x10, 0x20]);
     }
 
     #[test]

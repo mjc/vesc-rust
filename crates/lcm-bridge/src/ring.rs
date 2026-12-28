@@ -1,7 +1,7 @@
 //! Fixed-capacity overwriting byte ring buffer for raw UART RX capture.
 
 /// Fixed-capacity FIFO byte ring buffer that overwrites the oldest byte when full.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct RingBuffer<const N: usize> {
     buf: [u8; N],
     head: usize,
@@ -10,6 +10,7 @@ pub(crate) struct RingBuffer<const N: usize> {
 
 impl<const N: usize> RingBuffer<N> {
     /// Create an empty ring buffer.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
