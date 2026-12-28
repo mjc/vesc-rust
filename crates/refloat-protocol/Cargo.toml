@@ -1,0 +1,17 @@
+[package]
+name = "refloat-protocol"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+description = "Allocation-free no_std Refloat VESC package wire protocol types and codecs."
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags = { version = "2.13.2", default-features = false }
+vesc-protocol = { path = "../vesc-protocol", default-features = false }
+
+[target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
+proptest.workspace = true
