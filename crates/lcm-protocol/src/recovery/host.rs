@@ -8,7 +8,7 @@ use super::{
     MANIFEST_SIZE_OFFSET, MANIFEST_SLOT_BASE_OFFSET, MANIFEST_VERSION_OFFSET, PAGE_SIZE,
     REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, Slots,
     frame::{
-        FrameError, RequestHeader, decode_confirmation, decode_raw_request,
+        FrameError, RequestHeader, ValidatedSlotHeader, decode_confirmation, decode_raw_request,
         write_response_body_into,
     },
     layout::{BodyPage, ImageVersion, RequestedPage, SlotId},
@@ -142,27 +142,24 @@ fn build_response_inner(
     key: &Key,
     slot_view: SlotView<'_>,
     new_version: ImageVersion,
-    slot: SlotId,
-    raw_page: u8,
-    raw_version: u32,
+    raw: ValidatedSlotHeader,
 ) -> Result<Option<[u8; RESPONSE_LEN]>, SendError> {
-    let previous = ImageVersion::try_new(raw_version);
-    if raw_page == DONE_PAGE_INDEX {
-        if previous == Some(new_version) {
+    if raw.page == DONE_PAGE_INDEX {
+        if raw.previous == Some(new_version) {
             return Ok(None);
         }
         return Err(SendError::InvalidPage);
     }
-    let Some(page) = RequestedPage::try_from_u8(raw_page) else {
+    let Some(page) = RequestedPage::try_from_u8(raw.page) else {
         return Err(SendError::InvalidPage);
     };
-    if !new_version.is_newer_than(previous) {
+    if !new_version.is_newer_than(raw.previous) {
         return Err(SendError::NonIncreasingVersion);
     }
     let header = RequestHeader {
-        slot,
+        slot: raw.slot,
         page,
-        previous,
+        previous: raw.previous,
     };
     Ok(Some(encode_signed_response(key, header, slot_view)))
 }
@@ -185,14 +182,11 @@ pub fn reply_verified(
     request: &[u8; REQUEST_LEN],
 ) -> Result<Option<[u8; RESPONSE_LEN]>, SendError> {
     let raw = decode_raw_request(request).map_err(map_raw_request_error)?;
-    let slot = SlotId::try_from_u8(raw.slot).ok_or(SendError::InvalidRequest)?;
     build_response_inner(
         images.key,
-        images.slot_view(slot),
-        images.version(slot),
-        slot,
-        raw.page,
-        raw.version,
+        images.slot_view(raw.slot),
+        images.version(raw.slot),
+        raw,
     )
 }
 
@@ -212,13 +206,12 @@ pub fn reply(
     request: &[u8; REQUEST_LEN],
 ) -> Result<Option<[u8; RESPONSE_LEN]>, SendError> {
     let raw = decode_raw_request(request).map_err(map_raw_request_error)?;
-    let slot = SlotId::try_from_u8(raw.slot).ok_or(SendError::InvalidRequest)?;
     if !provisioned(key) {
         return Err(SendError::InvalidImage);
     }
-    let slot_view = SlotView::from_slots(images, slot);
-    let new_version = verify_slot_view(key, slot, slot_view).ok_or(SendError::InvalidImage)?;
-    build_response_inner(key, slot_view, new_version, slot, raw.page, raw.version)
+    let slot_view = SlotView::from_slots(images, raw.slot);
+    let new_version = verify_slot_view(key, raw.slot, slot_view).ok_or(SendError::InvalidImage)?;
+    build_response_inner(key, slot_view, new_version, raw)
 }
 
 /// Host progress tracker for one UART update session.
@@ -229,11 +222,17 @@ pub struct Sender {
     active: Option<SendProgress>,
 }
 
+enum BodyProgress {
+    /// Expecting `next` (or an idempotent retry of `next.previous()`).
+    Expecting(BodyPage),
+    /// All body pages have been served; only retries of `last` are accepted.
+    AllSent { last: BodyPage },
+}
+
 struct SendProgress {
     slot: SlotId,
     previous: Option<ImageVersion>,
-    next_page: BodyPage,
-    all_body_pages_sent: bool,
+    progress: BodyProgress,
 }
 
 /// Host action after inspecting one loader poll frame.
@@ -248,55 +247,55 @@ impl Sender {
     fn respond_inner(
         &mut self,
         key: &Key,
-        slot: SlotId,
-        raw_page: u8,
-        raw_version: u32,
+        raw: ValidatedSlotHeader,
         slot_view: SlotView<'_>,
         new_version: ImageVersion,
     ) -> Result<SendStep, SendError> {
-        if raw_page == DONE_PAGE_INDEX {
+        if raw.page == DONE_PAGE_INDEX {
             return Ok(SendStep::Ignore);
         }
-        let Some(frame) =
-            build_response_inner(key, slot_view, new_version, slot, raw_page, raw_version)?
-        else {
-            return Ok(SendStep::Ignore);
-        };
-        let previous = ImageVersion::try_new(raw_version);
-        let Some(page) = RequestedPage::try_from_u8(raw_page) else {
-            return Err(SendError::InvalidPage);
+        let page = RequestedPage::try_from_u8(raw.page).ok_or(SendError::InvalidPage)?;
+        if !new_version.is_newer_than(raw.previous) {
+            return Err(SendError::NonIncreasingVersion);
+        }
+        let header = RequestHeader {
+            slot: raw.slot,
+            page,
+            previous: raw.previous,
         };
         match page {
             RequestedPage::Manifest => {
                 self.active = Some(SendProgress {
-                    slot,
-                    previous,
-                    next_page: BodyPage::FIRST,
-                    all_body_pages_sent: false,
+                    slot: raw.slot,
+                    previous: raw.previous,
+                    progress: BodyProgress::Expecting(BodyPage::FIRST),
                 });
             }
             RequestedPage::Body(body_page) => {
                 let Some(active) = &mut self.active else {
                     return Ok(SendStep::Ignore);
                 };
-                if active.slot != slot || active.previous != previous {
+                if active.slot != raw.slot || active.previous != raw.previous {
                     return Ok(SendStep::Ignore);
                 }
-                if !active.all_body_pages_sent && body_page == active.next_page {
-                    match active.next_page.next() {
-                        Some(next) => active.next_page = next,
-                        None => active.all_body_pages_sent = true,
+                match active.progress {
+                    BodyProgress::Expecting(next) if body_page == next => {
+                        active.progress = match next.next() {
+                            Some(following) => BodyProgress::Expecting(following),
+                            None => BodyProgress::AllSent { last: body_page },
+                        };
                     }
-                } else if active.all_body_pages_sent {
-                    if body_page != active.next_page {
+                    BodyProgress::Expecting(next) if Some(body_page) == next.previous() => {}
+                    BodyProgress::AllSent { last } if body_page == last => {}
+                    BodyProgress::Expecting(_) | BodyProgress::AllSent { .. } => {
                         return Ok(SendStep::Ignore);
                     }
-                } else if Some(body_page) != active.next_page.previous() {
-                    return Ok(SendStep::Ignore);
                 }
             }
         }
-        Ok(SendStep::Write(frame))
+        Ok(SendStep::Write(encode_signed_response(
+            key, header, slot_view,
+        )))
     }
 
     /// Serve the manifest page and then all body pages in order using
@@ -317,16 +316,11 @@ impl Sender {
         let Ok(raw) = decode_raw_request(poll) else {
             return Ok(SendStep::Ignore);
         };
-        let Some(slot) = SlotId::try_from_u8(raw.slot) else {
-            return Ok(SendStep::Ignore);
-        };
         self.respond_inner(
             images.key,
-            slot,
-            raw.page,
-            raw.version,
-            images.slot_view(slot),
-            images.version(slot),
+            raw,
+            images.slot_view(raw.slot),
+            images.version(raw.slot),
         )
     }
 
@@ -348,18 +342,16 @@ impl Sender {
         let Ok(raw) = decode_raw_request(poll) else {
             return Ok(SendStep::Ignore);
         };
-        let Some(slot) = SlotId::try_from_u8(raw.slot) else {
-            return Ok(SendStep::Ignore);
-        };
         if raw.page == DONE_PAGE_INDEX {
             return Ok(SendStep::Ignore);
         }
         if !provisioned(key) {
             return Err(SendError::InvalidImage);
         }
-        let slot_view = SlotView::from_slots(images, slot);
-        let new_version = verify_slot_view(key, slot, slot_view).ok_or(SendError::InvalidImage)?;
-        self.respond_inner(key, slot, raw.page, raw.version, slot_view, new_version)
+        let slot_view = SlotView::from_slots(images, raw.slot);
+        let new_version =
+            verify_slot_view(key, raw.slot, slot_view).ok_or(SendError::InvalidImage)?;
+        self.respond_inner(key, raw, slot_view, new_version)
     }
 
     /// Accept a CRC-framed 48-byte completion frame only after every body page
@@ -374,7 +366,7 @@ impl Sender {
         };
         self.active.as_ref().is_some_and(|progress| {
             progress.slot == confirm.slot
-                && progress.all_body_pages_sent
+                && matches!(progress.progress, BodyProgress::AllSent { .. })
                 && images.version(confirm.slot) == confirm.version
         })
     }
@@ -389,7 +381,10 @@ impl Sender {
         let Some(progress) = &self.active else {
             return false;
         };
-        if progress.slot != confirm.slot || !progress.all_body_pages_sent || !provisioned(key) {
+        if progress.slot != confirm.slot
+            || !matches!(progress.progress, BodyProgress::AllSent { .. })
+            || !provisioned(key)
+        {
             return false;
         }
         verify_slot_view(

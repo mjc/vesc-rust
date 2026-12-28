@@ -32,7 +32,7 @@ fn main() {}
 mod target {
     use hk32f030m::hal::{
         flash::{self, RamcodeReady},
-        gpio::UnlockedGpio,
+        gpio::{LockedGpio, UnlockedGpio},
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
         system,
         time::MillisecondTick,
@@ -83,44 +83,46 @@ mod target {
     hk32f030m::boot_image!(marker = LOADER_MARKER, entry = loader_main);
     hk32f030m::flash_ramcode!();
 
-    struct SlotFlash {
+    fn flash_slots() -> &'static Slots {
+        // SAFETY: two contiguous 4 KiB slots in memory-mapped internal flash.
+        // Never held across `OtaFlash::replace` (which requires `&mut OtaFlash`).
+        unsafe {
+            &*core::ptr::without_provenance::<Slots>(hk32f030m::hal::mmio::addr_to_usize(
+                SLOTS_BASE,
+            ))
+        }
+    }
+
+    /// Zero-sized capability proving `.ramcode` is resident in SRAM and the
+    /// loader region is write-protected (`FLASH_WRPR == LOADER_PROTECTED` on
+    /// production builds).
+    struct OtaFlash {
         ramcode: RamcodeReady,
     }
 
     const _: () = {
-        assert!(core::mem::size_of::<SlotFlash>() == 0);
+        assert!(core::mem::size_of::<OtaFlash>() == 0);
     };
 
-    impl Storage for SlotFlash {
+    impl OtaFlash {
+        fn try_new(ramcode: RamcodeReady) -> Option<Self> {
+            (cfg!(feature = "bench-ota") || flash::wrpr() == LOADER_PROTECTED)
+                .then_some(Self { ramcode })
+        }
+    }
+
+    impl Storage for OtaFlash {
         fn slots(&self) -> &Slots {
-            // SAFETY: two contiguous 4 KiB slots in memory-mapped internal flash.
-            // The exclusive `&mut self` borrow on `replace` prevents reads across writes.
-            unsafe {
-                &*core::ptr::without_provenance::<Slots>(hk32f030m::hal::mmio::addr_to_usize(
-                    SLOTS_BASE,
-                ))
-            }
+            flash_slots()
         }
 
-        fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool {
-            let wrpr_ok = cfg!(feature = "bench-ota") || flash::wrpr() == LOADER_PROTECTED;
-            let (Some(slot_id), Some(page_index)) =
-                (SlotId::try_from_u8(slot), PageIndex::try_new(page))
-            else {
-                return false;
-            };
-            if !wrpr_ok {
-                return false;
-            }
-            let Some(dest_addr) = slot_id.base().checked_add(page_index.offset_u32()) else {
-                return false;
-            };
-            let Some(page) = MainFlashPage::try_new(dest_addr) else {
+        fn replace(&mut self, slot: SlotId, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
+            let Some(page) = MainFlashPage::try_new(slot.base() + page.offset_u32()) else {
                 return false;
             };
             // SAFETY: `page` is validated 128-byte aligned inside main flash,
             // `data` is in SRAM, `self.ramcode` proves `.ramcode` was copied at boot,
-            // and interrupts are masked.
+            // `OtaFlash::try_new` verified `FLASH_WRPR`, and interrupts are masked.
             unsafe { program_and_verify_main_page(&self.ramcode, page, data) }
         }
     }
@@ -131,16 +133,13 @@ mod target {
         unsafe { MillisecondTick::inherited() }.wait_ms_at_least(ms);
     }
 
-    fn boot_slot(gpio: UnlockedGpio, slot: SlotId, arm_watchdog: bool) {
-        // Freeze GPIOA/GPIOB pin modes (and attempt C/D where supported) until reset.
-        // Fail closed if `GPIOA`/`GPIOB` fail `LCKK` verification.
-        let Ok(locked) = gpio.lock_all_ports() else {
-            return;
-        };
+    #[inline(always)]
+    fn boot_slot(locked: LockedGpio, slot: SlotId, arm_watchdog: bool) -> ! {
         if arm_watchdog {
             Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
         }
-        // SAFETY: `inspect_slots` verified the slot's MSP and Thumb reset vector.
+        // SAFETY: `inspect_slots` verified the slot's MSP and Thumb reset vector,
+        // and `locked` proves `GPIOA`/`GPIOB` passed `LCKK` verification.
         unsafe { system::bootload(locked, slot.base()) }
     }
 
@@ -165,7 +164,7 @@ mod target {
 
     #[inline(never)]
     fn maintenance(
-        flash: &mut SlotFlash,
+        flash: &mut OtaFlash,
         initial_polls: u16,
         protected_slot: Option<SlotId>,
     ) -> bool {
@@ -197,14 +196,11 @@ mod target {
                 Step::Next => limit = MAINTENANCE_MAX_POLLS,
                 Step::Retry => (),
                 Step::Failed => return false,
-                Step::Installed => {
-                    let Some(installed) = session.installed() else {
-                        return true;
-                    };
+                Step::Installed(confirm) => {
                     let Some((frame, _)) = rx.split_first_chunk_mut::<CONFIRM_LEN>() else {
                         return true;
                     };
-                    installed.confirm_into(frame);
+                    confirm.encode_into(frame);
                     for _ in 0..CONFIRM_REPEAT_COUNT {
                         if !write_bytes_timeout(&uart, frame, TX_TIMEOUT_MS) {
                             return true;
@@ -225,7 +221,6 @@ mod target {
         // SAFETY: `lcm.ld` reserves disjoint ROM/SRAM `.ramcode` regions.
         let ramcode = unsafe { flash::copy_ramcode() };
 
-        let mut flash = SlotFlash { ramcode };
         let key = &[0u8; 32];
         let mut held = 0u16;
         while button_pressed() && held < MAINTENANCE_HOLD_MS {
@@ -237,7 +232,6 @@ mod target {
             held += 1;
         }
 
-        let wrpr_ok = cfg!(feature = "bench-ota") || flash::wrpr() == LOADER_PROTECTED;
         let selection = if held == MAINTENANCE_HOLD_MS {
             BootSelection::Maintenance
         } else if cause.is_watchdog() || (FALLBACK_HOLD_MIN_MS..MAINTENANCE_HOLD_MS).contains(&held)
@@ -254,7 +248,7 @@ mod target {
                 let protected_slot = cause
                     .is_watchdog()
                     .then(|| {
-                        inspect_slots(key, flash.slots())
+                        inspect_slots(key, flash_slots())
                             .fallback()
                             .map(|slot| slot.id())
                     })
@@ -263,8 +257,9 @@ mod target {
                 while button_pressed() {
                     hk32f030m::cortex_m::asm::nop();
                 }
-                let installed =
-                    wrpr_ok && maintenance(&mut flash, MAINTENANCE_MAX_POLLS, protected_slot);
+                let installed = OtaFlash::try_new(ramcode).is_some_and(|mut flash| {
+                    maintenance(&mut flash, MAINTENANCE_MAX_POLLS, protected_slot)
+                });
                 !installed && protected_slot.is_some()
             }
             BootSelection::Fallback => true,
@@ -272,21 +267,28 @@ mod target {
                 if cfg!(feature = "bench-ota") {
                     // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
                     // can deliver an update immediately after reset without holding PC3.
-                    let _ = maintenance(&mut flash, BENCH_BOOT_POLLS, None);
+                    let _ = OtaFlash::try_new(ramcode)
+                        .is_some_and(|mut flash| maintenance(&mut flash, BENCH_BOOT_POLLS, None));
                 }
                 false
             }
         };
 
         // Always re-read flash after maintenance rather than reusing a pre-maintenance scan.
-        let target = match inspect_slots(key, flash.slots()) {
+        let target = match inspect_slots(key, flash_slots()) {
             BootCandidates::Two { fallback, .. } if prefer_fallback => Some((fallback.id(), false)),
             BootCandidates::Two { primary, .. } => Some((primary.id(), true)),
             BootCandidates::One(primary) => Some((primary.id(), false)),
             BootCandidates::Empty => None,
         };
-        if let Some((slot, arm_watchdog)) = target {
-            boot_slot(gpio, slot, arm_watchdog);
+        // Freeze GPIOA/GPIOB pin modes (and attempt C/D where supported) until reset.
+        // Fail closed to `power_off()` if `GPIOA`/`GPIOB` fail `LCKK` verification.
+        if let Some((slot, arm_watchdog, locked)) = target.and_then(|(slot, arm_watchdog)| {
+            gpio.lock_all_ports()
+                .ok()
+                .map(|locked| (slot, arm_watchdog, locked))
+        }) {
+            boot_slot(locked, slot, arm_watchdog);
         }
         power_off()
     }

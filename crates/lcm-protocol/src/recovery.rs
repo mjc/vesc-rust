@@ -149,7 +149,7 @@ pub use layout::{
 pub use manifest::{
     BootCandidates, ManifestView, PendingManifest, SlotView, VerifiedSlot, inspect_slots,
 };
-pub use transfer::{Installed, Step, Transfer};
+pub use transfer::{Step, Transfer};
 
 #[inline(always)]
 fn read_u32_le_from_array<const N: usize, const OFFSET: usize>(bytes: &[u8; N]) -> u32 {
@@ -235,7 +235,7 @@ pub trait Storage {
     fn slots(&self) -> &Slots;
     /// Erase, program, and read back one [`PAGE_SIZE`]-byte page.
     /// Returns `false` on any write or readback error.
-    fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool;
+    fn replace(&mut self, slot: SlotId, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool;
 }
 
 #[cfg(not(target_os = "none"))]

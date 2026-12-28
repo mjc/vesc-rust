@@ -595,13 +595,15 @@ fn transfer_wraps_from_u32_max_to_one() {
             break (step, frame);
         }
     };
-    assert_eq!(result, Step::Installed);
+    let Step::Installed(installed) = result else {
+        panic!("expected Step::Installed, got {result:?}");
+    };
     assert_eq!(selected(&KEY, &flash.slots), Some((0, 1)));
-    let installed = session.installed().unwrap();
-    assert_eq!(installed.slot(), SlotId::A);
-    assert_eq!(installed.version().get(), 1);
+    assert_eq!(session.installed(), Some(installed));
+    assert_eq!(installed.slot, SlotId::A);
+    assert_eq!(installed.version.get(), 1);
     let mut confirm_buf = [0u8; CONFIRM_LEN];
-    installed.confirm_into(&mut confirm_buf);
+    installed.encode_into(&mut confirm_buf);
     assert_eq!(Some(confirm_buf), session.confirm(&KEY));
 
     // A delayed duplicate of the last page cannot write again or change the completion.
@@ -652,8 +654,8 @@ fn sender_requires_valid_crc_framed_confirm_after_all_pages() {
             panic!("expected write");
         };
         let step = session.accept(&KEY, &mut flash, &frame);
-        if step == Step::Installed {
-            break session.confirm(&KEY).unwrap();
+        if let Step::Installed(confirm) = step {
+            break confirm.encode();
         }
         assert_eq!(step, Step::Next);
         if premature_confirm.is_none() {
@@ -739,13 +741,13 @@ fn verified_images_and_send_errors_work_end_to_end() {
             Ok(SendStep::Write(_))
         ));
         let step = session.accept(&KEY, &mut flash, &frame);
-        if step == Step::Installed {
+        if let Step::Installed(confirm) = step {
             // Re-requesting page 30 after all body pages were sent is idempotent.
             assert!(matches!(
                 sender.respond_verified(&verified, &poll),
                 Ok(SendStep::Write(_))
             ));
-            break session.installed().unwrap().confirm();
+            break confirm.encode();
         }
         assert_eq!(step, Step::Next);
     };
@@ -797,9 +799,8 @@ impl Storage for Flash {
     fn slots(&self) -> &Slots {
         &self.slots
     }
-    fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool {
-        let start = usize::from(page) * PAGE_SIZE;
-        let dest = &mut self.slots[usize::from(slot)][start..start + PAGE_SIZE];
+    fn replace(&mut self, slot: SlotId, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
+        let dest = &mut self.slots[slot.index()][page.byte_range()];
         self.writes += 1;
         dest.fill(0xff);
         if self.writes == self.cut {
@@ -845,7 +846,13 @@ fn torn_page_including_commit_never_loses_active_image() {
                 assert_eq!(session.accept(&KEY, &mut flash, &any_frame), Step::Failed);
                 assert_eq!(selected(&KEY, &flash.slots), Some((1, 9)));
             } else {
-                assert_eq!(result, Step::Installed);
+                assert_eq!(
+                    result,
+                    Step::Installed(Confirmation {
+                        slot: SlotId::A,
+                        version: ImageVersion::try_new(10).unwrap(),
+                    })
+                );
                 assert!(session.installed().is_some());
                 assert_eq!(selected(&KEY, &flash.slots), Some((0, 10)));
                 assert_eq!(reply(&KEY, &images, &session.request()), Ok(None));
@@ -973,7 +980,13 @@ fn transfer_start_with_protected_preserves_working_fallback_slot() {
             break step;
         }
     };
-    assert_eq!(retry_result, Step::Installed);
+    assert_eq!(
+        retry_result,
+        Step::Installed(Confirmation {
+            slot: SlotId::B,
+            version: ImageVersion::try_new(3).unwrap(),
+        })
+    );
     assert_eq!(flash.slots[0], slot_a_v1);
     assert_eq!(selected(&KEY, &flash.slots), Some((1, 3)));
     assert_eq!(fallback(&KEY, &flash.slots), Some((0, 1)));
@@ -1028,7 +1041,13 @@ fn transfer_start_with_protected_rejects_half_space_wraparound_in_both_orientati
                 break step;
             }
         };
-        assert_eq!(result, Step::Installed);
+        assert_eq!(
+            result,
+            Step::Installed(Confirmation {
+                slot: failed,
+                version: ImageVersion::try_new(valid_v).unwrap(),
+            })
+        );
         assert_eq!(flash.slots[protected.index()], protected_image);
         assert_eq!(
             selected(&KEY, &flash.slots),

@@ -11,8 +11,8 @@ use crate::chip::{
 };
 use crate::firmware::dual_slot::{APP_MARKER, test_image};
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, Key, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, Slots, Step,
-    Storage, Transfer, package_slot, reply, selected, slot_base,
+    CONFIRM_LEN, FRAME_START, Key, PAGE_SIZE, PageIndex, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE,
+    SlotId, Slots, Step, Storage, Transfer, package_slot, reply, selected, slot_base,
 };
 use probe_rs::config::{MemoryRegion, NvmRegion, Registry};
 use probe_rs::probe::list::{Accessibility, ProbeListItem};
@@ -647,9 +647,8 @@ impl Storage for MemFlash {
     fn slots(&self) -> &Slots {
         &self.slots
     }
-    fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool {
-        let start = usize::from(page) * PAGE_SIZE;
-        self.slots[usize::from(slot)][start..start + PAGE_SIZE].copy_from_slice(data);
+    fn replace(&mut self, slot: SlotId, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
+        self.slots[slot.index()][page.byte_range()].copy_from_slice(data);
         true
     }
 }
@@ -722,7 +721,7 @@ fn transfer_ignores_noise_partial_timeouts_and_unconfirmed_done() {
         let resp = reply(&TEST_KEY, &images, &poll).unwrap().unwrap();
         match session.accept(&TEST_KEY, &mut already_installed, &resp) {
             Step::Next | Step::Retry => {}
-            Step::Installed => break,
+            Step::Installed(_) => break,
             Step::Failed => panic!("fixture install failed"),
         }
     }
@@ -782,7 +781,7 @@ fn manifest_then_stale_done_cannot_complete_an_update() {
         let response = reply(&TEST_KEY, &images, &poll).unwrap().unwrap();
         match loader.accept(&TEST_KEY, &mut flash, &response) {
             Step::Next => (),
-            Step::Installed => break,
+            Step::Installed(_) => break,
             _ => panic!("fixture must install"),
         }
     }
@@ -846,7 +845,7 @@ fn resyncs_from_partial_confirm_and_wraps_u32_max_to_one() {
         let response = reply(&TEST_KEY, &target, &poll).unwrap().unwrap();
         match loader.accept(&TEST_KEY, &mut flash, &response) {
             Step::Next => (),
-            Step::Installed => break,
+            Step::Installed(_) => break,
             _ => panic!("wraparound fixture must install"),
         }
     }
@@ -908,10 +907,8 @@ fn update_completes_over_unix_socket() {
             stream.read_exact(&mut response).unwrap();
             match session.accept(&TEST_KEY, &mut flash, &response) {
                 Step::Next | Step::Retry => {}
-                Step::Installed => {
-                    stream
-                        .write_all(&session.confirm(&TEST_KEY).unwrap())
-                        .unwrap();
+                Step::Installed(confirm) => {
+                    stream.write_all(&confirm.encode()).unwrap();
                     stream.flush().unwrap();
                     return selected(&TEST_KEY, &flash.slots);
                 }
