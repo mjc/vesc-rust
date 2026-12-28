@@ -10,6 +10,7 @@ const USAGE: &str = "\
 Usage: cargo vesc <COMMAND> [ARGS...]
   build | size   -p <PKG> [ARGS...]   delegate to `cargo vescpkg`
   audit | check | inspect | doctor    delegate to `cargo vescpkg`
+  resolve [-p <PKG>] [--json]         resolve package, target, and capabilities
   --local <NS> --help                 delegate local companion help only
   test           -p <PKG> [FILTER...] run `cargo test -p <PKG> [FILTER...]`
 
@@ -78,7 +79,41 @@ fn infer_package_from_cwd(root: &Path, cwd: &Path) -> Option<String> {
     None
 }
 
-fn resolve(all: &[String], infer: impl FnOnce() -> Option<String>) -> Result<Action, String> {
+fn resolve_package_via_vescpkg(cwd: &Path) -> Result<String, String> {
+    let output = Command::new(cargo_program())
+        .current_dir(cwd)
+        .args([
+            "run",
+            "--quiet",
+            "--package",
+            "cargo-vescpkg",
+            "--",
+            "resolve",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run `cargo vescpkg resolve`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            "usage: cargo vesc test -p <PKG> [FILTER]".to_owned()
+        } else {
+            detail.to_owned()
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("package: ").map(str::trim))
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "cargo vescpkg resolve did not report a package name".to_owned())
+}
+
+fn resolve(
+    all: &[String],
+    infer: impl FnOnce() -> Result<String, String>,
+) -> Result<Action, String> {
     let Some((cmd, args)) = all.split_first() else {
         return Ok(Action::Help);
     };
@@ -90,7 +125,7 @@ fn resolve(all: &[String], infer: impl FnOnce() -> Option<String>) -> Result<Act
             }
             _ => Err("usage: cargo vesc --local <namespace> --help (help only)".to_owned()),
         },
-        "audit" | "check" | "inspect" | "doctor" | "build" | "size" => {
+        "audit" | "check" | "inspect" | "doctor" | "build" | "size" | "resolve" => {
             Ok(Action::Vescpkg(all.to_vec()))
         }
         "test" => {
@@ -100,9 +135,7 @@ fn resolve(all: &[String], infer: impl FnOnce() -> Option<String>) -> Result<Act
             let (pkgs, rest, path_override) = parse_pkg_args(args)?;
             let pkg = match pkgs.as_slice() {
                 [p] => p.clone(),
-                [] if !path_override => {
-                    infer().ok_or("usage: cargo vesc test -p <PKG> [FILTER]")?
-                }
+                [] if !path_override => infer()?,
                 _ => return Err("usage: cargo vesc test -p <PKG> [FILTER]".to_owned()),
             };
             Ok(Action::Test(pkg, rest))
@@ -115,7 +148,9 @@ fn resolve(all: &[String], infer: impl FnOnce() -> Option<String>) -> Result<Act
 
 pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let cwd = env::current_dir().map_err(|e| format!("failed to resolve cwd: {e}"))?;
-    match resolve(args, || infer_package_from_cwd(root, &cwd))? {
+    match resolve(args, || {
+        infer_package_from_cwd(root, &cwd).map_or_else(|| resolve_package_via_vescpkg(&cwd), Ok)
+    })? {
         Action::Help => {
             println!("{USAGE}");
             Ok(())
@@ -143,7 +178,10 @@ mod tests {
 
     fn r(args: &[&str], pkg: Option<&str>) -> Result<Action, String> {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        resolve(&owned, || pkg.map(str::to_owned))
+        resolve(&owned, || {
+            pkg.map(str::to_owned)
+                .ok_or_else(|| "usage: cargo vesc test -p <PKG> [FILTER]".to_owned())
+        })
     }
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
@@ -161,6 +199,8 @@ mod tests {
             vec!["check"],
             vec!["inspect", "a.vescpkg"],
             vec!["doctor", "--json"],
+            vec!["resolve", "--json"],
+            vec!["resolve", "-p", "keel", "--bin", "keel", "--json"],
             vec!["--local", "keel", "--help"],
         ] {
             assert_eq!(r(&a, None), Ok(Action::Vescpkg(v(&a))));

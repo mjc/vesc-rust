@@ -92,6 +92,7 @@ This table is checked against the live Clap subcommand list by a unit test.
 | --- | --- | --- |
 | `check` | read-only on the controller; host validation and output only | Run the package build pipeline, including native compilation, ELF audits, asset assembly, and archive validation; print the generated archive path |
 | `doctor` | read-only host diagnostics | Verify host `rustc`, `cargo`, `thumbv7em-none-eabihf` target stdlib, `arm-none-eabi-*` tools, and discovered `vescpkg-*` companions on `PATH`; use `--json` for structured output |
+| `resolve` | read-only host discovery | Resolve the selected Cargo package, target entry point (`src_path`), and safe capabilities from `cargo metadata` and optional `[package.metadata.vescpkg].capabilities`; supports `-p`, `--manifest-path`, `--bin`, `--lib`, `--features`, and `--json` |
 | `extensions` | read-only host diagnostics | List `vescpkg-*` companions found on `PATH`, including the active executable, shadowed copies, and non-executable files; use `--json` for structured output |
 | `scan` | read-only | Discover nearby VESC BLE and USB serial devices; defaults to a 3-second scan and supports human, JSON, and JSONL output. `--probe-firmware` opts into connecting to every discovered device to query firmware identity |
 | `build` | read-only on the controller; host output only | Build, link, validate, and assemble one Cargo package below `target/vescpkg/` |

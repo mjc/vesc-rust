@@ -9,6 +9,8 @@ fn selected_args() -> BuildArgs {
     BuildArgs {
         package: Some("vesc-rust".to_owned()),
         manifest_path: Some(PathBuf::from("Cargo.toml")),
+        bin: None,
+        lib: false,
         target: "thumbv7em-none-eabihf".to_owned(),
         profile: "release".to_owned(),
         features: Some("feature-a,feature-b".to_owned()),
@@ -45,6 +47,8 @@ fn build_deploy_control_loop_deploy_and_size_report_share_the_build_selection() 
     let SizeReportInput::PackageBuild {
         package,
         manifest_path,
+        bin,
+        lib,
         target,
         profile,
         features,
@@ -57,6 +61,7 @@ fn build_deploy_control_loop_deploy_and_size_report_share_the_build_selection() 
     let size_report = PackageBuildPlan::from_selection(
         package,
         manifest_path,
+        super::target_selection(bin.as_deref(), lib),
         target,
         profile,
         features,
@@ -77,6 +82,8 @@ fn elf_audit_uses_the_shared_package_selection_plan() {
     let audit = ElfAuditArgs {
         package: Some("vesc-rust".to_owned()),
         manifest_path: Some(PathBuf::from("tools/Cargo.toml")),
+        bin: None,
+        lib: false,
         elf: None,
         target: "thumbv7em-none-eabihf".to_owned(),
         profile: "release".to_owned(),

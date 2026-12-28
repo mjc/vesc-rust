@@ -69,9 +69,13 @@ path.
 
 Supported `[package.metadata.vescpkg]` keys are `name`, `version`,
 `audit-builtins` (default `true`), `deny-panic` (default `false`),
-`qml-fullscreen` (default `false`), `qml`, `readme`, and `description`. Unknown
-keys and wrong types are rejected; `qml`, `readme`, and `description` are
-currently parsed and ignored during archive assembly. When `package/pkgdesc.qml`
+`qml-fullscreen` (default `false`), `capabilities` (optional array of known
+safe names: `build`, `test`, `audit`, `size`, `inspect`, `sim`, `emulate`,
+`debug`), `qml`, `readme`, and `description`. Unknown keys, unknown or
+device-write capability names, and wrong types are rejected; `qml`, `readme`,
+and `description` are currently parsed and ignored during archive assembly.
+`cargo vescpkg resolve --json` shares this resolution with CLI commands, editor
+tasks, and CI, and reports the selected target's declared `src_path`. When `package/pkgdesc.qml`
 is present, its `pkgDescriptionMd` (`README.md`), `pkgLisp` (`code.lisp`),
 `pkgQml` (`ui.qml` or `""`), and `pkgOutput` (`<slug>-<version>.vescpkg`) values
 are validated against the staged files, and `pkgQmlIsFullscreen` must match

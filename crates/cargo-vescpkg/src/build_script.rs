@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::build::{
-    BuildError, BuildOptions, BuildTargetDirs, VESC_TARGET, VESCPKG_IN_BUILD_SCRIPT_ENV,
-    build_package_artifacts_with_metadata_and_dirs, cargo_metadata_with_deps,
+    BuildError, BuildOptions, BuildTargetDirs, TargetSelection, VESC_TARGET,
+    VESCPKG_IN_BUILD_SCRIPT_ENV, build_package_artifacts_with_metadata_and_dirs,
+    cargo_metadata_with_deps,
 };
 use crate::package_format::PackageCompression;
 
@@ -118,6 +119,7 @@ fn build_release_package_for_env(
         profile: "release".to_owned(),
         features: None,
         compression,
+        target_selection: TargetSelection::Auto,
     };
     let dirs = BuildTargetDirs {
         nested_cargo_target_dir: Some(nested_target_dir),
