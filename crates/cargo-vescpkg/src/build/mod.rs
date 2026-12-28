@@ -59,6 +59,21 @@ pub(crate) struct ResolveOptions {
 
 #[cfg(feature = "cli")]
 impl PackageMetadata {
+    pub(crate) fn capability_hint(&self, command: &str) -> String {
+        let reason = if self.declared_capabilities.contains(command) {
+            "is declared but has no runtime adapter"
+        } else {
+            "is unavailable for this target"
+        };
+        format!(
+            "`{command}` {reason}. No command was run.\nSelected target: {} ({}) in package `{}`\nSupported package alternatives: {}",
+            self.target_name,
+            self.payload_kind.as_str(),
+            self.name,
+            self.capabilities.join(", ")
+        )
+    }
+
     pub(crate) fn to_json(&self) -> Value {
         serde_json::json!({
             "package": self.name, "package_id": self.id,

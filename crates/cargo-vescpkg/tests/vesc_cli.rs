@@ -75,7 +75,7 @@ fn help_and_cargo_subcommand_normalization_work_outside_checkout() {
     }
 
     for subcmd in [
-        "build", "check", "audit", "size", "inspect", "doctor", "resolve",
+        "build", "check", "audit", "size", "inspect", "doctor", "resolve", "new", "init",
     ] {
         let out = run_at(&[subcmd, "--help"], outside.path());
         assert!(
@@ -84,8 +84,72 @@ fn help_and_cargo_subcommand_normalization_work_outside_checkout() {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("Usage:"), "{subcmd}: {stdout}");
+        assert!(
+            stdout.contains(&format!("Usage: cargo vesc {subcmd}")),
+            "{subcmd}: {stdout}"
+        );
+        let topic = run_at(&["help", subcmd], outside.path());
+        assert!(
+            topic.status.success(),
+            "help {subcmd}: {}",
+            String::from_utf8_lossy(&topic.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&topic.stdout).contains("Usage:"),
+            "help {subcmd}: {}",
+            String::from_utf8_lossy(&topic.stdout)
+        );
     }
+
+    let test_help = run_at(&["help", "test"], outside.path());
+    assert!(test_help.status.success(), "{:?}", test_help);
+    assert!(String::from_utf8_lossy(&test_help.stdout).contains("Usage: cargo test"));
+    let test_flag_help = run_at(&["test", "--help"], outside.path());
+    assert!(test_flag_help.status.success(), "{:?}", test_flag_help);
+    assert!(String::from_utf8_lossy(&test_flag_help.stdout).contains("Usage: cargo test"));
+
+    let short_version = run_at(&["-V"], outside.path());
+    assert!(short_version.status.success(), "{:?}", short_version);
+    let long_version = run_at(&["--version"], outside.path());
+    assert!(long_version.status.success(), "{:?}", long_version);
+    assert_eq!(short_version.stdout, long_version.stdout);
+}
+
+#[test]
+fn new_and_init_delegate_offline_to_shared_parser() {
+    let outside = tempfile::tempdir().expect("outside dir");
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("SDK root")
+        .to_str()
+        .expect("SDK root UTF-8");
+
+    let created = run_at(&["new", "offline-new", "--sdk-path", sdk], outside.path());
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(outside.path().join("offline-new/Cargo.toml").is_file());
+
+    let init_dir = outside.path().join("existing-project");
+    fs::create_dir(&init_dir).expect("empty init directory");
+    let initialized = run_at(
+        &[
+            "init",
+            init_dir.to_str().expect("init path UTF-8"),
+            "--sdk-path",
+            sdk,
+        ],
+        outside.path(),
+    );
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    assert!(init_dir.join("Cargo.toml").is_file());
 }
 
 #[test]
@@ -254,7 +318,7 @@ fn declarations_do_not_enable_unimplemented_verbs_or_device_commands() {
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains(verb) && stderr.contains("cargo vesc --help"),
+            stderr.contains(verb) && stderr.contains("--help"),
             "{stderr}"
         );
     }

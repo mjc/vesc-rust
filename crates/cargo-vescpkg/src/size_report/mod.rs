@@ -584,3 +584,37 @@ pub fn generate_size_report(request: &SizeReportRequest) -> Result<SizeReport, S
         top_symbols_limit: request.top_symbols_limit,
     }))
 }
+
+#[cfg(test)]
+mod size_paths_tests {
+    use super::{DisassemblyStatus, SizeReportParts, build_size_report_from_parts, report_to_json};
+    use crate::elf_audit::ElfSizeInspection;
+    use std::path::PathBuf;
+
+    #[test]
+    fn json_preserves_elf_path_with_spaces() {
+        let path = PathBuf::from("/tmp/build output/firmware.elf");
+        let report = build_size_report_from_parts(SizeReportParts {
+            label: "firmware".to_owned(),
+            elf_path: Some(path.clone()),
+            flat_bin: None,
+            package: None,
+            elf: Some(ElfSizeInspection {
+                alloc_sections: Vec::new(),
+                total_alloc_bytes: 0,
+                symbols: Vec::new(),
+                has_unwind_sections: false,
+                has_symbol_table: false,
+            }),
+            disassembly: None,
+            disassembly_status: DisassemblyStatus::NotApplicable,
+            compare: None,
+            top_symbols_limit: 0,
+        });
+
+        assert_eq!(
+            report_to_json(&report)["elf_path"],
+            path.display().to_string()
+        );
+    }
+}

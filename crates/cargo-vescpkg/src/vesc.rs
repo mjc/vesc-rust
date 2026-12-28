@@ -8,20 +8,17 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "\
-Usage: cargo vesc <COMMAND> [ARGS...]
-  build | check | audit | size | inspect | doctor | resolve
-                                      delegate to `cargo vescpkg`
-  test [ARGS...]                       delegate directly to `cargo test`
-  --local <NS> --help                  delegate local companion help only
-
-  cargo vesc build -p float-out-boy
-
-Use `cargo vescpkg` for package creation, companions, and explicit device commands.
-Use `cargo xtask` for repository gates.";
-
-const FORWARDED_COMMANDS: &[&str] = &[
-    "build", "check", "audit", "size", "inspect", "doctor", "resolve",
+pub(crate) const SHORT_COMMANDS: &[&str] = &[
+    "audit",
+    "build",
+    "check",
+    "completions",
+    "doctor",
+    "inspect",
+    "init",
+    "new",
+    "resolve",
+    "size",
 ];
 
 /// Run `cargo vesc` with string arguments and return the process exit code.
@@ -39,34 +36,42 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let args = normalize_args(args);
-    let Some((command, rest)) = args.split_first().and_then(|(_, tail)| tail.split_first()) else {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
+    let Some((_, tail)) = args.split_first() else {
+        return crate::cli::run_short_args(vec!["cargo-vesc".into(), "--help".into()]);
+    };
+    let Some((command, rest)) = tail.split_first() else {
+        return crate::cli::run_short_args(vec!["cargo-vesc".into(), "--help".into()]);
     };
 
     match command.to_str() {
-        Some("-h" | "--help" | "help") => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
-        }
+        Some("-h" | "--help" | "help") => run_help(rest),
+        Some("-V" | "--version") => crate::cli::run_short_args(args),
         Some("--local") => run_local_help(rest),
         Some("test") => run_cargo_test(rest),
-        Some(name) if FORWARDED_COMMANDS.contains(&name) => {
-            let mut forwarded = Vec::with_capacity(rest.len() + 2);
-            forwarded.push(OsString::from("cargo-vescpkg"));
-            forwarded.push(command.clone());
-            forwarded.extend_from_slice(rest);
-            crate::cli::run_os_args(forwarded)
-        }
-        Some(other) => {
-            eprintln!("cargo vesc: unknown command `{other}`; see `cargo vesc --help`");
-            ExitCode::FAILURE
-        }
-        None => {
-            eprintln!("cargo vesc: command must be valid UTF-8; see `cargo vesc --help`");
-            ExitCode::FAILURE
-        }
+        Some(name) if SHORT_COMMANDS.contains(&name) => crate::cli::run_short_args(args),
+        Some(name) => crate::cli::unsupported::report(name, rest),
+        None => crate::cli::unsupported::report(&command.to_string_lossy(), rest),
     }
+}
+
+fn run_help(args: &[OsString]) -> ExitCode {
+    let Some(topic) = args.first() else {
+        return crate::cli::run_short_args(vec!["cargo-vesc".into(), "--help".into()]);
+    };
+    if args.len() != 1 {
+        return crate::cli::unsupported::report("help", args);
+    }
+    if topic == "test" {
+        return run_cargo_test(&[OsString::from("--help")]);
+    }
+    if !topic
+        .to_str()
+        .is_some_and(|topic| SHORT_COMMANDS.contains(&topic))
+    {
+        return crate::cli::unsupported::report(&topic.to_string_lossy(), &args[1..]);
+    }
+
+    crate::cli::run_short_args(vec!["cargo-vesc".into(), topic.clone(), "--help".into()])
 }
 
 fn normalize_args<I>(args: I) -> Vec<OsString>
@@ -133,17 +138,7 @@ fn cargo_test_command(
 mod tests {
     use std::ffi::OsString;
 
-    use super::{FORWARDED_COMMANDS, cargo_test_command, normalize_args};
-
-    #[test]
-    fn routes_only_existing_package_commands() {
-        assert_eq!(
-            FORWARDED_COMMANDS,
-            &[
-                "build", "check", "audit", "size", "inspect", "doctor", "resolve"
-            ]
-        );
-    }
+    use super::{cargo_test_command, normalize_args};
 
     #[test]
     fn strips_only_cargos_inserted_vesc_selector() {

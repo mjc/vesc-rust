@@ -83,23 +83,21 @@ pub(super) fn run_deploy(command: DeployArgs) -> ExitCode {
     }
 }
 
-pub(super) fn run_resolve(args: ResolveArgs) -> ExitCode {
-    let root = match std::env::current_dir() {
-        Ok(root) => root,
-        Err(error) => {
-            eprintln!("cargo vescpkg resolve failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+pub(super) fn resolve(args: ResolveArgs) -> Result<build::PackageMetadata, build::BuildError> {
     let options = build::ResolveOptions {
         package: args.package,
         manifest_path: args.manifest_path,
         target_selection: target_selection(args.bin.as_deref(), args.lib),
         features: args.features,
     };
-    match build::resolve_project(&root, &options) {
+    build::resolve_project(&std::env::current_dir()?, &options)
+}
+
+pub(super) fn run_resolve(args: ResolveArgs) -> ExitCode {
+    let json = args.json;
+    match resolve(args) {
         Ok(resolved) => {
-            if args.json {
+            if json {
                 match serde_json::to_string_pretty(&resolved.to_json()) {
                     Ok(json) => println!("{json}"),
                     Err(error) => {

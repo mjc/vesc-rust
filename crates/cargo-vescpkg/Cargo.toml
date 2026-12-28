@@ -32,6 +32,7 @@ required-features = ["cli"]
 default = ["cli"]
 cli = [
     "dep:clap",
+    "dep:clap_complete",
     "dep:indicatif",
     "dep:same-file",
     "dep:vesc-protocol",
@@ -49,6 +50,7 @@ unused_extern_crates = "deny"
 cargo_metadata.workspace = true
 serde = { version = "1", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"], optional = true }
+clap_complete = { version = "4.6", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 indicatif = { version = "0.18", optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
