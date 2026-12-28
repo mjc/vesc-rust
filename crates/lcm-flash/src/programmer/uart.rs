@@ -2,8 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, Key, ProvisionedKey, REQUEST_LEN, SendStep, Sender, Slots,
-    VerifiedImages,
+    CONFIRM_LEN, FRAME_START, ProvisionedKey, REQUEST_LEN, SendStep, Sender, Slots, VerifiedImages,
 };
 use std::{
     io::{ErrorKind, Read, Write},
@@ -16,7 +15,7 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(super) fn transfer(
     mut port: impl Read + Write,
-    key: &Key,
+    key: &ProvisionedKey,
     images: &Slots,
     timeout: Duration,
 ) -> Result<()> {
@@ -78,7 +77,7 @@ pub fn update(port: &str, key: &ProvisionedKey, images: &Slots) -> Result<()> {
         socket
             .set_write_timeout(Some(IO_TIMEOUT))
             .context("failed to set unix socket write timeout")?;
-        return transfer(socket, key.as_bytes(), images, SESSION_TIMEOUT);
+        return transfer(socket, key, images, SESSION_TIMEOUT);
     }
 
     #[cfg(not(unix))]
@@ -90,5 +89,5 @@ pub fn update(port: &str, key: &ProvisionedKey, images: &Slots) -> Result<()> {
         .timeout(IO_TIMEOUT)
         .open()
         .with_context(|| format!("failed to open serial port {port}"))?;
-    transfer(serial, key.as_bytes(), images, SESSION_TIMEOUT)
+    transfer(serial, key, images, SESSION_TIMEOUT)
 }

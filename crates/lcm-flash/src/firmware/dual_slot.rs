@@ -101,7 +101,7 @@ fn build_slot(
     app: &[u8],
 ) -> Result<[u8; SLOT_SIZE]> {
     validate_app(slot, app)?;
-    package_slot(key.as_bytes(), slot.as_u8(), version.get(), app)
+    package_slot(key, slot, version, app)
         .ok_or_else(|| anyhow::anyhow!("invalid slot {} image", slot.as_u8()))
 }
 
@@ -109,8 +109,7 @@ fn build_slot(
 ///
 /// # Errors
 ///
-/// Returns an error if the key is unprovisioned, `version` is zero, or either
-/// application image fails validation or static audit.
+/// Returns an error if either application image fails validation or static audit.
 pub fn package(key: &ProvisionedKey, version: ImageVersion, a: &[u8], b: &[u8]) -> Result<Slots> {
     Ok([
         build_slot(key, SlotId::A, version, a)?,
@@ -122,8 +121,7 @@ pub fn package(key: &ProvisionedKey, version: ImageVersion, a: &[u8], b: &[u8]) 
 ///
 /// # Errors
 ///
-/// Returns an error if the loader or apps fail validation, `version` is zero,
-/// or random key generation fails.
+/// Returns an error if the loader or apps fail validation or random key generation fails.
 pub fn create_bundle(loader: &[u8], version: ImageVersion, a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     validate_loader(loader)?;
 

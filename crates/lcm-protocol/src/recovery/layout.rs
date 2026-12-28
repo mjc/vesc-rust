@@ -203,6 +203,9 @@ impl BodyPage {
     /// First writable body page (`0`).
     pub const FIRST: Self = Self(0);
 
+    /// Last writable body page (`30`).
+    pub const LAST: Self = Self(MANIFEST_PAGE_INDEX - 1);
+
     /// Construct a writable body page index (`0..31`).
     #[must_use]
     pub const fn try_new(raw: u8) -> Option<Self> {
