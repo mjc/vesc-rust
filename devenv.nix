@@ -15,6 +15,7 @@
   xtasks = {
     check = "Run formatting, Clippy, workspace tests, and doc tests";
     check-full = "Run the full verification gate including ARM checks and package builds";
+    pre-commit = "Run fast staged-diff formatting, Clippy, tests, and relevant safety audits";
     fmt = "Check Rust formatting across the workspace";
     clippy = "Run pedantic, target, ARM, and workspace Clippy checks";
     clippy-pedantic = "Run clippy::pedantic across core crates and examples";

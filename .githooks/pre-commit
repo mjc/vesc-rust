@@ -9,7 +9,7 @@ fi
 
 if command -v devenv >/dev/null 2>&1 && [ -f "$repo_root/devenv.nix" ]; then
 	cd "$repo_root"
-	exec devenv tasks run --show-output repo:check-full
+	exec devenv tasks run --show-output repo:pre-commit
 fi
 
 printf '%s\n' 'Run this hook inside the repository devenv (`devenv shell`).' >&2
