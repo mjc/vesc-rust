@@ -1483,6 +1483,7 @@ mod proptests {
                     deny_panic: true,
                 },
             );
+            #[cfg(feature = "cli")]
             let _ = super::super::inspect_elf_sizes(&bytes);
             let _ = super::super::inspect_elf_stack_audit(&bytes);
         }

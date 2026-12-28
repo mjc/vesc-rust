@@ -835,6 +835,7 @@ fn parses_explicit_capabilities_deduplicates_and_infers_only_safe_tasks() {
     });
 
     let package = select_package(&metadata, "cap-demo").expect("capability metadata");
+    assert_eq!(package.manifest_path, Path::new("/tmp/cap-demo/Cargo.toml"));
     assert_eq!(package.target_src_path, Path::new("/tmp/cap-demo/entry.rs"));
     assert_eq!(
         package.declared_capabilities,
@@ -844,6 +845,18 @@ fn parses_explicit_capabilities_deduplicates_and_infers_only_safe_tasks() {
         package.capabilities,
         ["build", "test", "audit", "size", "inspect"]
     );
+}
+
+#[test]
+fn cargo_test_false_excludes_a_binary_from_the_test_capability() {
+    let metadata = json!({"packages":[{
+        "name":"demo", "version":"0.1.0", "id":"demo",
+        "metadata":{"vescpkg":{"capabilities":["test"]}},
+        "targets":[{"name":"demo", "kind":["bin"], "test":false}]
+    }]});
+    let package = select_package(&metadata, "demo").unwrap();
+    assert!(package.declared_capabilities.contains("test"));
+    assert!(!package.capabilities.contains(&"test"));
 }
 
 #[test]

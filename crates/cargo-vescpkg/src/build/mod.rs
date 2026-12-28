@@ -821,23 +821,48 @@ fn package_payload(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    #[cfg(any(feature = "cli", test))]
+    let missing = |description: &str| {
+        BuildError(format!(
+            "{description} was not found in package `{name}` (available targets: {})",
+            candidates()
+        ))
+    };
     let (target, payload_kind) = match selection {
         TargetSelection::Auto => match targets.as_slice() {
             [only] => *only,
-            [] => return Err(BuildError(format!("package `{name}` has no binary, staticlib, or cdylib target"))),
+            [] => {
+                return Err(BuildError(format!(
+                    "package `{name}` has no binary, staticlib, or cdylib target"
+                )));
+            }
             [(first, _), ..] => {
-                let hint = if targets.iter().all(|(_, k)| *k == PayloadKind::Binary) {
-                    format!("Select one with --bin <NAME>, for example --bin {}.", first.name)
-                } else { "Select one with --bin <NAME> or --lib.".into() };
-                return Err(BuildError(format!("package `{name}` has multiple targets: {}. {hint}", candidates())));
+                let hint = if targets.iter().all(|(_, kind)| *kind == PayloadKind::Binary) {
+                    format!(
+                        "Select one with --bin <NAME>, for example --bin {}.",
+                        first.name
+                    )
+                } else {
+                    "Select one with --bin <NAME> or --lib.".into()
+                };
+                return Err(BuildError(format!(
+                    "package `{name}` has multiple targets: {}. {hint}",
+                    candidates()
+                )));
             }
         },
         #[cfg(any(feature = "cli", test))]
-        TargetSelection::Bin(bin) => targets.iter().copied().find(|(t, k)| *k == PayloadKind::Binary && &t.name == bin)
-            .ok_or_else(|| BuildError(format!("binary target `{bin}` was not found in package `{name}` (available targets: {})", candidates())))?,
+        TargetSelection::Bin(bin) => targets
+            .iter()
+            .copied()
+            .find(|(target, kind)| *kind == PayloadKind::Binary && &target.name == bin)
+            .ok_or_else(|| missing(&format!("binary target `{bin}`")))?,
         #[cfg(any(feature = "cli", test))]
-        TargetSelection::Lib => targets.iter().copied().find(|(_, k)| *k != PayloadKind::Binary)
-            .ok_or_else(|| BuildError(format!("library target (staticlib or cdylib) was not found in package `{name}` (available targets: {})", candidates())))?,
+        TargetSelection::Lib => targets
+            .iter()
+            .copied()
+            .find(|(_, kind)| *kind != PayloadKind::Binary)
+            .ok_or_else(|| missing("library target (staticlib or cdylib)"))?,
     };
     let display_name = vescpkg.name.unwrap_or_else(|| name.to_owned());
     let version = vescpkg
