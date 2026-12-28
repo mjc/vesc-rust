@@ -203,3 +203,83 @@ fn guarded_shutdown_requires_31_parked_samples_after_release() {
     assert_eq!(plat.pixels, [[0; 3]; 10]);
     assert!(!io.buzzer.high);
 }
+
+fn riding_reply(duty: u8, erpm: i16, fault: u8, brightness: [u8; 3]) -> [u8; 20] {
+    let mut frame = [0u8; 20];
+    let [erpm_hi, erpm_lo] = erpm.to_be_bytes();
+    let [ride, idle, bar] = brightness;
+    // Refloat riding state 1 (forward/reverse decided by erpm sign).
+    frame[2..17].copy_from_slice(&[
+        36, 101, 24, 1, fault, duty, erpm_hi, erpm_lo, 0, 0, 2, 88, ride, idle, bar,
+    ]);
+    assert!(seal_short_frame(&mut frame));
+    frame
+}
+
+#[test]
+fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
+    let mut app = App::<false>::new(false);
+    let mut plat = FakePlatform::default();
+    let mut frame = [0u8; MAX_FRAME];
+    let mut io = test_io();
+
+    // High-duty reverse riding triggers negative headlight, 9 red pixels, and alarm buzzer.
+    plat.set_reply(&riding_reply(92, -1500, 0, [80, 15, 100]));
+    let mut buzzer_states = [false; 4];
+    for slot in &mut buzzer_states {
+        assert_eq!(
+            app.step(Board::PintV, &mut plat, &mut io, &mut frame),
+            AppStep::Continue
+        );
+        assert_eq!(plat.headlight, -80);
+        assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
+        assert_eq!(plat.pixels[9], [0, 0, 0]);
+        *slot = io.buzzer.high;
+    }
+    // `count` is incremented before the buzzer check (1, 2, 3, 4), so `count & 2 == 0` yields [T, F, F, T].
+    assert_eq!(buzzer_states, [true, false, false, true]);
+}
+
+#[test]
+fn stale_telemetry_falls_back_to_standby_bar_after_timeout() {
+    let mut app = App::<false>::new(false);
+    let mut plat = FakePlatform::default();
+    let mut frame = [0u8; MAX_FRAME];
+    let mut io = test_io();
+
+    // Seed live riding telemetry first.
+    plat.set_reply(&riding_reply(95, 1500, 0, [75, 15, 100]));
+    assert_eq!(
+        app.step(Board::PintV, &mut plat, &mut io, &mut frame),
+        AppStep::Continue
+    );
+    assert_eq!(plat.headlight, 75);
+    assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
+
+    // Drop replies: 19 missed polls retain the last rendered telemetry.
+    plat.next_reply = None;
+    for _ in 0..(STALE_TIMEOUT_TICKS - 1) {
+        assert_eq!(
+            app.step(Board::PintV, &mut plat, &mut io, &mut frame),
+            AppStep::Continue
+        );
+        assert_eq!(plat.headlight, 75);
+        assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
+    }
+
+    // The 20th missed poll switches back to the soft standby bar and headlight level.
+    assert_eq!(
+        app.step(Board::PintV, &mut plat, &mut io, &mut frame),
+        AppStep::Continue
+    );
+    assert_eq!(plat.headlight, STANDBY_HEADLIGHT_PCT);
+    assert!(!io.buzzer.high);
+    assert_eq!(
+        plat.pixels
+            .iter()
+            .filter(|&&p| p == STANDBY_PIXEL_RGB)
+            .count(),
+        1
+    );
+    assert_eq!(plat.pixels.iter().filter(|&&p| p != [0; 3]).count(), 1);
+}

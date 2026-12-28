@@ -25,7 +25,9 @@ pub enum Board {
 mod display;
 pub use display::{Display, Lights};
 mod wire;
-pub use wire::{Error, Link, Motion, Reply, Source, Telemetry, crc, decode, encode_charge};
+pub use wire::{
+    Error, Link, Motion, Reply, Source, Telemetry, crc, decode, encode_charge, refloat_state,
+};
 
 impl Board {
     /// Display-only pack estimate from tenths of a volt. Never a charge cutoff.

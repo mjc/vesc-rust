@@ -4,6 +4,53 @@ use crate::{Board, MAX_FRAME};
 const POLL: [u8; 3] = [36, 101, 24];
 const VALUES: u8 = 4;
 
+/// Refloat LCM telemetry state codes and flag bits carried in the first byte
+/// after the `[36, 101, 24]` poll header (`lukash/refloat 4d800386f2 src/lcm.c`
+/// and `src/state.c`).
+pub mod refloat_state {
+    /// First riding state (`1..=5` are riding states).
+    pub const RIDING_MIN: u8 = 1;
+    /// Last riding state (`1..=5` are riding states).
+    pub const RIDING_MAX: u8 = 5;
+    /// Darkride riding state (`4`): headlight direction is inverted.
+    pub const DARKRIDE: u8 = 4;
+    /// First parked state safe for guarded shutdown (`6..=13 | 15`).
+    pub const PARKED_MIN: u8 = 6;
+    /// Last parked state safe for guarded shutdown (`15`).
+    pub const PARKED_MAX: u8 = 15;
+    /// State `14` is explicitly excluded from parked shutdown eligibility.
+    pub const SHUTDOWN_EXCLUDED: u8 = 14;
+
+    /// Low-nibble mask for the Refloat state code (`0x0F`).
+    pub const STATE_MASK: u8 = 0x0f;
+    /// Bit shift of the 2-bit left/right footpad contact field in `flags`.
+    pub const PADS_SHIFT: u8 = 4;
+    /// Unshifted mask for the 2-bit left/right footpad contact field (`0b11`).
+    pub const PADS_MASK: u8 = 0b11;
+    /// Reserved bit in `flags` (`0x40`); frames with this bit set are rejected.
+    pub const FLAG_RESERVED: u8 = 1 << 6;
+    /// Handtest flag bit in `flags` (`0x80`).
+    pub const FLAG_HANDTEST: u8 = 1 << 7;
+
+    /// Returns `true` when `state` is in the Refloat riding range (`1..=5`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_riding_state(state: u8) -> bool {
+        state.wrapping_sub(RIDING_MIN) < (RIDING_MAX - RIDING_MIN + 1)
+    }
+
+    /// Returns `true` when `state` is a parked state safe for guarded shutdown
+    /// (`6..=13 | 15`, explicitly excluding `14`).
+    ///
+    /// When passed a full `flags` byte, any set upper bit (`pads`, `reserved`,
+    /// or `handtest`) yields `>= 16`, so this rejects unsafe flags directly.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_parked_shutdown_state(state: u8) -> bool {
+        state.wrapping_sub(PARKED_MIN) < (PARKED_MAX - PARKED_MIN + 1) && state != SHUTDOWN_EXCLUDED
+    }
+}
+
 /// Rejected packet. Invalid input never counts as a successful poll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -111,9 +158,13 @@ fn validate_refloat_after_poll(after_poll: &[u8]) -> Result<ValidRefloat<'_>, Er
     };
     let flags = head[0];
     let level = head[2];
-    let state = flags & 15;
-    let limit = if state.wrapping_sub(1) < 5 { 100 } else { 180 };
-    if flags & 0x40 != 0 || level > limit {
+    let state = flags & refloat_state::STATE_MASK;
+    let limit = if refloat_state::is_riding_state(state) {
+        100
+    } else {
+        180
+    };
+    if flags & refloat_state::FLAG_RESERVED != 0 || level > limit {
         return Err(Error::Payload);
     }
     let brightness = if rest.is_empty() {
@@ -154,12 +205,12 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
         decivolts,
     } = validate_refloat_after_poll(after_poll)?;
     let flags = head[0];
-    let state = flags & 15;
+    let state = flags & refloat_state::STATE_MASK;
     let level = head[2];
-    let motion = if state.wrapping_sub(1) < 5 {
+    let motion = if refloat_state::is_riding_state(state) {
         Motion::Riding {
             duty: level,
-            inverted: state == 4,
+            inverted: state == refloat_state::DARKRIDE,
         }
     } else {
         Motion::Parked { pitch: level }
@@ -168,8 +219,8 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
         source: Source::Refloat,
         motion,
         state: Some(state),
-        pads: (flags >> 4) & 3,
-        handtest: flags & 128 != 0,
+        pads: (flags >> refloat_state::PADS_SHIFT) & refloat_state::PADS_MASK,
+        handtest: flags & refloat_state::FLAG_HANDTEST != 0,
         fault: head[1],
         erpm: i32::from(i16::from_be_bytes([head[3], head[4]])),
         input_centiamps: i32::from(i16::from_be_bytes([head[5], head[6]])) * 100,
@@ -358,8 +409,7 @@ impl Link {
         let flags = head[0];
         let erpm = i16::from_be_bytes([head[3], head[4]]);
         let amps = i16::from_be_bytes([head[5], head[6]]);
-        Ok(flags.wrapping_sub(6) < 10
-            && flags != 14
+        Ok(refloat_state::is_parked_shutdown_state(flags)
             && erpm.wrapping_add(10) as u16 <= 20
             && amps.wrapping_add(1) as u16 <= 2)
     }

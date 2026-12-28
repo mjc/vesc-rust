@@ -32,7 +32,10 @@ use hk32f030m::hal::{
     usart::{RxPoll, Usart1},
     ws2812,
 };
-use hk32f030m::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, regs::rcc};
+use hk32f030m::{
+    GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, GpioPin, OutputSpeed, OutputType, PinMode,
+    Pull, regs::rcc,
+};
 use lcm_core::{Board, MAX_FRAME};
 use vesc_protocol::push_short_frame_byte;
 
@@ -56,6 +59,25 @@ pub type Buzzer = Output<GPIOA_BASE, 3>;
 pub type HeadlightRev = Output<GPIOC_BASE, 6>;
 /// Forward headlight/taillight direction output on `PC7`.
 pub type HeadlightFwd = Output<GPIOC_BASE, 7>;
+
+const PA1: GpioPin = GpioPin::new(1); // status LED (active-low)
+const PA2: GpioPin = GpioPin::new(2); // power latch (active-high)
+const PA3: GpioPin = GpioPin::new(3); // buzzer (active-high)
+const PB4: GpioPin = GpioPin::new(4); // headlight/taillight PWM (TIM1_CH2 AF3)
+const PC3: GpioPin = GpioPin::new(3); // power button (active-low, pull-up)
+const PC4: GpioPin = GpioPin::new(4); // ADC1 input (AF7 analog)
+const PC5: GpioPin = GpioPin::new(5); // charge MOSFET (strictly LOW)
+const PC6: GpioPin = GpioPin::new(6); // reverse headlight direction
+const PC7: GpioPin = GpioPin::new(7); // forward headlight direction
+const PD1: GpioPin = GpioPin::new(1); // USART1 TX (AF1)
+const PD2: GpioPin = GpioPin::new(2); // ADC1 input (AF7 analog)
+const PD3: GpioPin = GpioPin::new(3); // ADC1 input (AF7 analog)
+const PD4: GpioPin = GpioPin::new(4); // WS2812 status bar
+const PD6: GpioPin = GpioPin::new(6); // USART1 RX (AF1)
+
+const AF_USART1: u8 = 1;
+const AF_TIM1: u8 = 3;
+const AF_ADC1: u8 = 7;
 
 /// Selected board profile for the linked app slot.
 pub const SELECTED_BOARD: Board = if cfg!(feature = "adv2") {
@@ -82,7 +104,7 @@ pub fn set_headlights(level: i8) {
         let Ok(()) = HeadlightRev::new().set_high();
     }
 
-    gpio::reset_pins::<GPIOC_BASE, { (1 << 6) | (1 << 7) }>();
+    gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
     if level == 0 {
         let Ok(()) = Tim1Ch2Pwm.set_duty_cycle(0);
         return;
@@ -151,10 +173,20 @@ pub fn init_loader_hardware() -> ResetCause {
 
     // PC3: power button (pull-up input); PC4: ADC1 (AF7 analog);
     // PC5: charge MOSFET (LOW); PC6/PC7: front/rear lights (LOW).
-    gpio::configure_pupdr::<GPIOC_BASE, { 3 << 6 }, { 1 << 6 }>();
-    gpio::reset_pins::<GPIOC_BASE, 0xe0>();
-    gpio::configure_afrl::<GPIOC_BASE, 0x000f_0000, 0x0007_0000>();
-    gpio::configure_moder::<GPIOC_BASE, 0xffc0, 0x5700>();
+    gpio::configure_pupdr::<GPIOC_BASE, { PC3.mode_mask() }, { PC3.pull(Pull::Up) }>();
+    gpio::reset_pins::<GPIOC_BASE, { PC5.bit() | PC6.bit() | PC7.bit() }>();
+    gpio::configure_afrl::<GPIOC_BASE, { PC4.afr_mask() }, { PC4.afr(AF_ADC1) }>();
+    gpio::configure_moder::<
+        GPIOC_BASE,
+        { PC3.mode_mask() | PC4.mode_mask() | PC5.mode_mask() | PC6.mode_mask() | PC7.mode_mask() },
+        {
+            PC3.mode(PinMode::Input)
+                | PC4.mode(PinMode::Analog)
+                | PC5.mode(PinMode::Output)
+                | PC6.mode(PinMode::Output)
+                | PC7.mode(PinMode::Output)
+        },
+    >();
 
     // Wait for physical power button on cold start unless built for bench-ota.
     #[cfg(not(feature = "bench-ota"))]
@@ -171,23 +203,50 @@ pub fn init_loader_hardware() -> ResetCause {
     let Ok(()) = Buzzer::new().set_low();
     // Atomically set PA1 (status LED off) and PA2 (power latch on),
     // then configure PA1..PA3 as push-pull outputs.
-    gpio::set_pins::<GPIOA_BASE, { (1 << 1) | (1 << 2) }>();
-    gpio::configure_moder::<GPIOA_BASE, 0xfc, 0x54>();
+    gpio::set_pins::<GPIOA_BASE, { PA1.bit() | PA2.bit() }>();
+    gpio::configure_moder::<
+        GPIOA_BASE,
+        { PA1.mode_mask() | PA2.mode_mask() | PA3.mode_mask() },
+        { PA1.mode(PinMode::Output) | PA2.mode(PinMode::Output) | PA3.mode(PinMode::Output) },
+    >();
 
     clock::init_hsi32();
 
     // PB4: TIM1_CH2 (AF3); PB5 (SWCLK) preserved and enforced at compile time.
-    gpio::configure_afrl::<GPIOB_BASE, 0x000f_0000, 0x0003_0000>();
-    gpio::configure_moder::<GPIOB_BASE, 0x0000_0300, 0x0000_0200>();
+    gpio::configure_afrl::<GPIOB_BASE, { PB4.afr_mask() }, { PB4.afr(AF_TIM1) }>();
+    gpio::configure_moder::<
+        GPIOB_BASE,
+        { PB4.mode_mask() },
+        { PB4.mode(PinMode::AlternateFunction) },
+    >();
     Tim1Ch2Pwm::init_100hz();
 
     // PD1/PD6: USART1 (AF1); PD2/PD3: ADC1 (AF7 analog); PD4: WS2812 LOW.
     // PD5 (SWDIO) preserved and enforced at compile time.
-    gpio::reset_pins::<GPIOD_BASE, { 1 << 4 }>();
-    gpio::configure_afrl::<GPIOD_BASE, 0x0f00_fff0, 0x0100_7710>();
-    gpio::configure_otyper::<GPIOD_BASE, 0x42, 0x40>();
-    gpio::configure_ospeedr::<GPIOD_BASE, 0x0300, 0x0100>();
-    gpio::configure_moder::<GPIOD_BASE, 0x33fc, 0x21f8>();
+    gpio::reset_pins::<GPIOD_BASE, { PD4.bit() }>();
+    gpio::configure_afrl::<
+        GPIOD_BASE,
+        { PD1.afr_mask() | PD2.afr_mask() | PD3.afr_mask() | PD6.afr_mask() },
+        { PD1.afr(AF_USART1) | PD2.afr(AF_ADC1) | PD3.afr(AF_ADC1) | PD6.afr(AF_USART1) },
+    >();
+    gpio::configure_otyper::<
+        GPIOD_BASE,
+        { PD1.bit() | PD6.bit() },
+        { PD1.otype(OutputType::PushPull) | PD6.otype(OutputType::OpenDrain) },
+    >();
+    gpio::configure_ospeedr::<GPIOD_BASE, { PD4.mode_mask() }, { PD4.speed(OutputSpeed::Medium) }>(
+    );
+    gpio::configure_moder::<
+        GPIOD_BASE,
+        { PD1.mode_mask() | PD2.mode_mask() | PD3.mode_mask() | PD4.mode_mask() | PD6.mode_mask() },
+        {
+            PD1.mode(PinMode::AlternateFunction)
+                | PD2.mode(PinMode::Analog)
+                | PD3.mode(PinMode::Analog)
+                | PD4.mode(PinMode::Output)
+                | PD6.mode(PinMode::AlternateFunction)
+        },
+    >();
 
     Usart1::init(USART1_BRR_115200);
     time::init_systick(SYSTICK_RELOAD_1MS);

@@ -33,6 +33,33 @@ mod target {
 
     /// Watchdog reload (~3.0 s at HK32's ~114 kHz LSI with `/256` prescaler).
     const IWDG_RELOAD_3S: u32 = 1335;
+    /// Minimum startup hold (`ms`) to boot the older fallback slot.
+    const FALLBACK_HOLD_MIN_MS: u16 = 1500;
+    /// Startup hold (`ms`) required to enter UART maintenance mode.
+    const MAINTENANCE_HOLD_MS: u16 = 4000;
+    /// Bitmask blinking the status LED every 64 ms during the fallback hold window.
+    const FALLBACK_BLINK_MASK: u16 = 64;
+    /// Maximum poll iterations while waiting for maintenance transfer frames.
+    const MAINTENANCE_MAX_POLLS: u16 = 600;
+    /// Brief bench-only boot poll window (~3 s) for automated OTA after reset.
+    const BENCH_BOOT_POLLS: u16 = 20;
+    /// Receive timeout per maintenance poll frame (`ms`).
+    const POLL_TIMEOUT_MS: u32 = 150;
+    /// Number of redundant completion frames emitted after committing a slot.
+    const CONFIRM_REPEAT_COUNT: usize = 3;
+    /// Delay between redundant completion frames (`ms`).
+    const CONFIRM_GAP_MS: u32 = 10;
+
+    /// Startup boot target chosen from the reset cause and `PC3` button hold time.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BootSelection {
+        /// Boot the newest verified slot normally.
+        Primary,
+        /// Boot the older fallback slot for this boot only.
+        Fallback,
+        /// Enter inactive-slot UART maintenance mode before booting.
+        Maintenance,
+    }
 
     hk32f030m::boot_image!(marker = LOADER_MARKER, entry = loader_main);
     hk32f030m::flash_ramcode!();
@@ -90,20 +117,20 @@ mod target {
             session.request_into(req);
             Usart1::write_bytes(req);
             count += 1;
-            if receive_short_frame(&mut rx, 150) != Some(RESPONSE_LEN) {
+            if receive_short_frame(&mut rx, POLL_TIMEOUT_MS) != Some(RESPONSE_LEN) {
                 continue;
             }
             match session.accept(key, flash, &rx) {
-                Step::Next => limit = 600,
+                Step::Next => limit = MAINTENANCE_MAX_POLLS,
                 Step::Retry => (),
                 Step::Failed => return,
                 Step::Installed => {
                     let frame: &mut [u8; CONFIRM_LEN] =
                         (&mut rx[..CONFIRM_LEN]).try_into().unwrap();
                     if session.confirm_into(key, frame) {
-                        for _ in 0..3 {
+                        for _ in 0..CONFIRM_REPEAT_COUNT {
                             Usart1::write_bytes(frame);
-                            wait(10);
+                            wait(CONFIRM_GAP_MS);
                         }
                     }
                     return;
@@ -120,31 +147,46 @@ mod target {
         let mut flash = SlotFlash;
         let key = &[0u8; 32];
         let mut held = 0u16;
-        while button_pressed() && held < 4000 {
-            if held >= 1500 {
+        while button_pressed() && held < MAINTENANCE_HOLD_MS {
+            if held >= FALLBACK_HOLD_MIN_MS {
                 // Fast green blink signals release here to boot the older slot.
-                set_led(held & 64 == 0);
+                set_led(held & FALLBACK_BLINK_MASK == 0);
             }
             wait(1);
             held += 1;
         }
 
         let wrpr_ok = cfg!(feature = "bench-ota") || flash::wrpr() == LOADER_PROTECTED;
-        let mut use_fallback = cause.iwdg || (1500..4000).contains(&held);
-        if held == 4000 {
-            set_led(true);
-            while button_pressed() {
-                hk32f030m::cortex_m::asm::nop();
+        let selection = if held == MAINTENANCE_HOLD_MS {
+            BootSelection::Maintenance
+        } else if cause.iwdg || (FALLBACK_HOLD_MIN_MS..MAINTENANCE_HOLD_MS).contains(&held) {
+            BootSelection::Fallback
+        } else {
+            BootSelection::Primary
+        };
+        let use_fallback = match selection {
+            BootSelection::Maintenance => {
+                set_led(true);
+                while button_pressed() {
+                    hk32f030m::cortex_m::asm::nop();
+                }
+                if wrpr_ok {
+                    maintenance(&mut flash, MAINTENANCE_MAX_POLLS);
+                    false
+                } else {
+                    cause.iwdg
+                }
             }
-            if wrpr_ok {
-                maintenance(&mut flash, 600);
-                use_fallback = false;
+            BootSelection::Fallback => true,
+            BootSelection::Primary => {
+                if cfg!(feature = "bench-ota") {
+                    // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
+                    // can deliver an update immediately after reset without holding PC3.
+                    maintenance(&mut flash, BENCH_BOOT_POLLS);
+                }
+                false
             }
-        } else if cfg!(feature = "bench-ota") && !use_fallback {
-            // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
-            // can deliver an update immediately after reset without holding PC3.
-            maintenance(&mut flash, 20);
-        }
+        };
 
         let primary = selected(key, flash.slots());
         let prev = fallback(key, flash.slots());

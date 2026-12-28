@@ -46,6 +46,11 @@ pub mod flash {
     /// `FLASH_SR` clearable status flags (`PGERR | WRPRTERR | EOP`).
     pub const SR_CLEAR_ALL: u32 = (1 << 2) | (1 << 4) | (1 << 5);
 
+    /// `FLASH_ACR` latency field mask (`bits 2:0`).
+    pub const FLASH_ACR_LATENCY_MASK: u32 = 0b111;
+    /// `FLASH_ACR` latency setting: 2 wait states for 32 MHz HSI.
+    pub const FLASH_ACR_LATENCY_2WS: u32 = 2;
+
     /// `FLASH_CR.PG`: halfword programming enable.
     pub const CR_PG: u32 = 1 << 0;
     /// `FLASH_CR.PER`: 128-byte page erase enable.
@@ -151,6 +156,23 @@ pub mod rcc {
 
     /// `RCC_CR.HSIRDY` (bit 1).
     pub const CR_HSIRDY: u32 = 1 << 1;
+    /// `RCC_CR.HSITRIM` bit shift (`bits 13:3`).
+    pub const CR_HSITRIM_SHIFT: u32 = 3;
+    /// Unshifted 11-bit `RCC_CR.HSITRIM` value mask (`0x7FF`).
+    pub const CR_HSITRIM_VALUE_MASK: u32 = 0x7ff;
+    /// Shifted `RCC_CR.HSITRIM` field mask (`0x3FF8`, bits `13:3`).
+    pub const CR_HSITRIM_MASK: u32 = CR_HSITRIM_VALUE_MASK << CR_HSITRIM_SHIFT;
+    /// `RCC_CFGR` mask for `SW[1:0] | HPRE[3:0] | PPRE[2:0]` (`0x7F3`).
+    /// Clearing selects HSI with `/1` AHB and APB prescalers.
+    pub const CFGR_HSI_PRESCALER_MASK: u32 = 0b11 | (0b1111 << 4) | (0b111 << 8);
+    /// `RCC_CFGR3.USART1SW` field mask (`bits 1:0`); clearing selects `PCLK`.
+    pub const CFGR3_USART1SW_MASK: u32 = 0b11;
+    /// Bit shift for the HK32 flash interface clock divider in `FLASH_CLK_DIV`.
+    pub const FLASH_CLK_DIV_SHIFT: u32 = 11;
+    /// Field mask for the HK32 flash interface clock divider (`bits 14:11`, `0x7800`).
+    pub const FLASH_CLK_DIV_MASK: u32 = 0b1111 << FLASH_CLK_DIV_SHIFT;
+    /// HK32 flash interface clock divider `/8` (matches vendor `SystemInit`).
+    pub const FLASH_CLK_DIV_8: u32 = 7 << FLASH_CLK_DIV_SHIFT;
     /// `RCC_CSR.RMVF` (bit 24): write 1 to clear reset flags.
     pub const CSR_RMVF: u32 = 1 << 24;
     /// `RCC_CSR.SFTRSTF` (bit 28): software reset flag.
@@ -191,6 +213,22 @@ pub mod tim1 {
     pub const CCR2: u32 = 0x38;
     /// `TIM1_BDTR` (`+0x44`): break and dead-time (`MOE`).
     pub const BDTR: u32 = 0x44;
+
+    /// `TIM1_PSC` value dividing 32 MHz `PCLK` down to a 1 MHz timer tick.
+    pub const PSC_DIV_32: u32 = 31;
+    /// `TIM1_CR1.CEN`: counter enable (bit 0).
+    pub const CR1_CEN: u32 = 1 << 0;
+    /// `TIM1_CR2.OIS2`: output idle state 2 high, `OIS2N` low (bit 10).
+    pub const CR2_OIS2_SET: u32 = 1 << 10;
+    /// `TIM1_EGR.UG`: update generation (bit 0).
+    pub const EGR_UG: u32 = 1 << 0;
+    /// `TIM1_CCMR1.OC2M`: PWM mode 2 (`0b111` at bits `14:12`).
+    pub const CCMR1_OC2M_PWM2: u32 = 0b111 << 12;
+    /// `TIM1_CCER`: channel 2 and complementary output enabled, active low
+    /// (`CC2E | CC2P | CC2NE | CC2NP`, bits `7:4`).
+    pub const CCER_CH2_ACTIVE_LOW: u32 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
+    /// `TIM1_BDTR.MOE`: main output enable (bit 15).
+    pub const BDTR_MOE: u32 = 1 << 15;
 }
 
 /// Base address of `USART1` (`0x4001_3800`).
@@ -259,7 +297,76 @@ pub const GPIO_AFRH: u32 = 0x24;
 /// `GPIOx_BRR` offset (`+0x28`): atomic per-pin output reset (bits `0..=15`).
 pub const GPIO_BRR: u32 = 0x28;
 
+/// `GPIOx_LCKR` mask selecting all 16 pins (`bits 0..=15`).
+pub const GPIO_LCKR_ALL_PINS: u32 = 0xffff;
+/// `GPIOx_LCKR.LCKK` lock-key trigger bit (bit 16).
+pub const GPIO_LCKR_LOCK_KEY: u32 = 1 << 16;
+
+/// `GPIOx_MODER` 2-bit pin mode encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PinMode {
+    /// Digital input (`0b00`).
+    Input = 0b00,
+    /// General-purpose output (`0b01`).
+    Output = 0b01,
+    /// Peripheral alternate function (`0b10`).
+    AlternateFunction = 0b10,
+    /// Analog mode (`0b11`).
+    Analog = 0b11,
+}
+
+/// `GPIOx_PUPDR` 2-bit internal pull resistor encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Pull {
+    /// No internal pull resistor (`0b00`).
+    None = 0b00,
+    /// Internal pull-up (`0b01`).
+    Up = 0b01,
+    /// Internal pull-down (`0b10`).
+    Down = 0b10,
+}
+
+/// `GPIOx_OTYPER` 1-bit output driver encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OutputType {
+    /// Push-pull output (`0`).
+    PushPull = 0,
+    /// Open-drain output (`1`).
+    OpenDrain = 1,
+}
+
+/// `GPIOx_OSPEEDR` 2-bit output slew rate encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OutputSpeed {
+    /// Low speed (`0b00`).
+    Low = 0b00,
+    /// Medium speed (`0b01`).
+    Medium = 0b01,
+    /// High speed (`0b11`).
+    High = 0b11,
+}
+
 /// A single pin index (`0..=15`) within one GPIO port (`GPIOA`..=`GPIOD`).
+///
+/// # Examples
+///
+/// ```
+/// use hk32f030m::regs::{GpioPin, OutputType, PinMode, Pull};
+///
+/// let pc3 = GpioPin::new(3);
+/// assert_eq!(pc3.mode_mask(), 0b11 << 6);
+/// assert_eq!(pc3.mode(PinMode::Input), 0);
+/// assert_eq!(pc3.pull(Pull::Up), 0b01 << 6);
+///
+/// let pd6 = GpioPin::new(6);
+/// assert_eq!(pd6.otype(OutputType::OpenDrain), 1 << 6);
+/// assert_eq!(pd6.afr_mask(), 0x0f00_0000);
+/// assert_eq!(pd6.afr(1), 0x0100_0000);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpioPin(u8);
 
@@ -293,16 +400,51 @@ impl GpioPin {
         0b11 << (self.0 * 2)
     }
 
+    /// Positioned 2-bit `GPIOx_MODER` value for this pin.
+    #[must_use]
+    pub const fn mode(self, mode: PinMode) -> u32 {
+        (mode as u32) << (self.0 * 2)
+    }
+
+    /// Positioned 2-bit `GPIOx_PUPDR` value for this pin.
+    #[must_use]
+    pub const fn pull(self, pull: Pull) -> u32 {
+        (pull as u32) << (self.0 * 2)
+    }
+
+    /// Positioned 2-bit `GPIOx_OSPEEDR` value for this pin.
+    #[must_use]
+    pub const fn speed(self, speed: OutputSpeed) -> u32 {
+        (speed as u32) << (self.0 * 2)
+    }
+
+    /// Positioned 1-bit `GPIOx_OTYPER` value for this pin.
+    #[must_use]
+    pub const fn otype(self, otype: OutputType) -> u32 {
+        (otype as u32) << self.0
+    }
+
     /// Alternate-function mode value (`0b10`) positioned for `MODER`.
     #[must_use]
     pub const fn mode_alternate_function(self) -> u32 {
-        0b10 << (self.0 * 2)
+        self.mode(PinMode::AlternateFunction)
     }
 
     /// Four-bit field mask positioned inside `AFRL` (pins `0..=7`) or `AFRH` (pins `8..=15`).
     #[must_use]
     pub const fn afr_mask(self) -> u32 {
         0b1111 << ((self.0 % 8) * 4)
+    }
+
+    /// Four-bit alternate-function selector positioned inside `AFRL` (`0..=7`) or `AFRH` (`8..=15`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `af >= 16`.
+    #[must_use]
+    pub const fn afr(self, af: u8) -> u32 {
+        assert!(af < 16, "GPIO alternate function must be in 0..=15");
+        (af as u32) << ((self.0 % 8) * 4)
     }
 }
 
@@ -481,3 +623,213 @@ pub const SWD_MODER_AF: u32 =
 pub const SWD_OTYPE_MASK: u32 = STM32_SWDIO_PIN.bit() | STM32_SWCLK_PIN.bit();
 /// `PA13`/`PA14` 4-bit field masks in `GPIOA_AFRH` (`0x0FF0_0000`).
 pub const SWD_AFRH_MASK: u32 = STM32_SWDIO_PIN.afr_mask() | STM32_SWCLK_PIN.afr_mask();
+
+/// Returns `true` if `port` is a valid HK32F030M GPIO base (`GPIOA..=GPIOD`).
+#[must_use]
+pub const fn is_valid_gpio_port(port: u32) -> bool {
+    matches!(port, GPIOA_BASE | GPIOB_BASE | GPIOC_BASE | GPIOD_BASE)
+}
+
+/// Protected SWD 2-bit field mask (`MODER`/`OSPEEDR`/`PUPDR`) for `port`.
+#[must_use]
+pub const fn swd_2bit_mask(port: u32) -> u32 {
+    match port {
+        GPIOA_BASE => SWD_MOD_MASK,
+        GPIOB_BASE | GPIOD_BASE => HK32_SWD_MOD_MASK,
+        _ => 0,
+    }
+}
+
+/// Protected SWD 1-bit field mask (`OTYPER`) for `port`.
+#[must_use]
+pub const fn swd_1bit_mask(port: u32) -> u32 {
+    match port {
+        GPIOA_BASE => SWD_OTYPE_MASK,
+        GPIOB_BASE | GPIOD_BASE => HK32_SWD_OTYPE_MASK,
+        _ => 0,
+    }
+}
+
+/// Protected SWD 4-bit field mask in `AFRL` (`PB5`/`PD5`).
+#[must_use]
+pub const fn swd_afrl_mask(port: u32) -> u32 {
+    match port {
+        GPIOB_BASE | GPIOD_BASE => HK32_SWD_AFRL_MASK,
+        _ => 0,
+    }
+}
+
+/// Protected SWD 4-bit field mask in `AFRH` (`PA13`/`PA14`).
+#[must_use]
+pub const fn swd_afrh_mask(port: u32) -> u32 {
+    match port {
+        GPIOA_BASE => SWD_AFRH_MASK,
+        _ => 0,
+    }
+}
+
+/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in a 2-bit GPIO register.
+#[must_use]
+pub const fn is_swd_safe_2bit(port: u32, clear: u32, set: u32) -> bool {
+    ((clear | set) & swd_2bit_mask(port)) == 0
+}
+
+/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in `GPIOx_OTYPER`.
+#[must_use]
+pub const fn is_swd_safe_1bit(port: u32, clear: u32, set: u32) -> bool {
+    ((clear | set) & swd_1bit_mask(port)) == 0
+}
+
+/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRL`.
+#[must_use]
+pub const fn is_swd_safe_afrl(port: u32, clear: u32, set: u32) -> bool {
+    ((clear | set) & swd_afrl_mask(port)) == 0
+}
+
+/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRH`.
+#[must_use]
+pub const fn is_swd_safe_afrh(port: u32, clear: u32, set: u32) -> bool {
+    ((clear | set) & swd_afrh_mask(port)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpio_pin_builders_match_register_layout() {
+        let pc3 = GpioPin::new(3);
+        assert_eq!(pc3.bit(), 0x0008);
+        assert_eq!(pc3.mode_mask(), 0x00c0);
+        assert_eq!(pc3.mode(PinMode::Input), 0x0000);
+        assert_eq!(pc3.mode(PinMode::Output), 0x0040);
+        assert_eq!(pc3.mode(PinMode::AlternateFunction), 0x0080);
+        assert_eq!(pc3.mode(PinMode::Analog), 0x00c0);
+        assert_eq!(pc3.pull(Pull::None), 0x0000);
+        assert_eq!(pc3.pull(Pull::Up), 0x0040);
+        assert_eq!(pc3.pull(Pull::Down), 0x0080);
+        assert_eq!(pc3.speed(OutputSpeed::Low), 0x0000);
+        assert_eq!(pc3.speed(OutputSpeed::Medium), 0x0040);
+        assert_eq!(pc3.speed(OutputSpeed::High), 0x00c0);
+
+        let pd6 = GpioPin::new(6);
+        assert_eq!(pd6.otype(OutputType::PushPull), 0);
+        assert_eq!(pd6.otype(OutputType::OpenDrain), 0x40);
+        assert_eq!(pd6.afr_mask(), 0x0f00_0000);
+        assert_eq!(pd6.afr(1), 0x0100_0000);
+
+        let pa13 = GpioPin::new(13);
+        assert_eq!(pa13.afr_mask(), 0x00f0_0000);
+        assert_eq!(pa13.afr(7), 0x0070_0000);
+    }
+
+    #[test]
+    fn board_init_masks_match_expected_values() {
+        let (pc3, pc4, pc5, pc6, pc7) = (
+            GpioPin::new(3),
+            GpioPin::new(4),
+            GpioPin::new(5),
+            GpioPin::new(6),
+            GpioPin::new(7),
+        );
+        let c_clear =
+            pc3.mode_mask() | pc4.mode_mask() | pc5.mode_mask() | pc6.mode_mask() | pc7.mode_mask();
+        let c_set = pc3.mode(PinMode::Input)
+            | pc4.mode(PinMode::Analog)
+            | pc5.mode(PinMode::Output)
+            | pc6.mode(PinMode::Output)
+            | pc7.mode(PinMode::Output);
+        assert_eq!((c_clear, c_set), (0xffc0, 0x5700));
+        assert_eq!(pc5.bit() | pc6.bit() | pc7.bit(), 0xe0);
+
+        let (pd1, pd2, pd3, pd4, pd6) = (
+            GpioPin::new(1),
+            GpioPin::new(2),
+            GpioPin::new(3),
+            GpioPin::new(4),
+            GpioPin::new(6),
+        );
+        assert_eq!(
+            pd1.afr_mask() | pd2.afr_mask() | pd3.afr_mask() | pd6.afr_mask(),
+            0x0f00_fff0
+        );
+        assert_eq!(
+            pd1.afr(1) | pd2.afr(7) | pd3.afr(7) | pd6.afr(1),
+            0x0100_7710
+        );
+        assert_eq!(pd1.bit() | pd6.bit(), 0x42);
+        assert_eq!(
+            pd1.otype(OutputType::PushPull) | pd6.otype(OutputType::OpenDrain),
+            0x40
+        );
+        assert_eq!(
+            (pd4.mode_mask(), pd4.speed(OutputSpeed::Medium)),
+            (0x0300, 0x0100)
+        );
+        assert_eq!(
+            pd1.mode_mask() | pd2.mode_mask() | pd3.mode_mask() | pd4.mode_mask() | pd6.mode_mask(),
+            0x33fc
+        );
+        assert_eq!(
+            pd1.mode(PinMode::AlternateFunction)
+                | pd2.mode(PinMode::Analog)
+                | pd3.mode(PinMode::Analog)
+                | pd4.mode(PinMode::Output)
+                | pd6.mode(PinMode::AlternateFunction),
+            0x21f8
+        );
+    }
+
+    #[test]
+    fn register_bit_constants_match_datasheet() {
+        assert_eq!(flash::FLASH_ACR_LATENCY_MASK, 0x7);
+        assert_eq!(flash::FLASH_ACR_LATENCY_2WS, 2);
+        assert_eq!(rcc::CR_HSITRIM_MASK, 0x3ff8);
+        assert_eq!(rcc::FLASH_CLK_DIV_MASK, 0x7800);
+        assert_eq!(rcc::FLASH_CLK_DIV_8, 7 << 11);
+        assert_eq!(rcc::CFGR_HSI_PRESCALER_MASK, 0x7f3);
+        assert_eq!(rcc::CFGR3_USART1SW_MASK, 0x3);
+        assert_eq!(tim1::CCMR1_OC2M_PWM2, 0x7000);
+        assert_eq!(tim1::CR2_OIS2_SET, 0x0400);
+        assert_eq!(tim1::CCER_CH2_ACTIVE_LOW, 0x00f0);
+        assert_eq!(tim1::BDTR_MOE, 0x8000);
+        assert_eq!(tim1::EGR_UG, 1);
+        assert_eq!(tim1::CR1_CEN, 1);
+    }
+
+    #[test]
+    fn swd_guards_reject_protected_pins_and_allow_all_others() {
+        let protected = [
+            (GPIOA_BASE, 13u8),
+            (GPIOA_BASE, 14u8),
+            (GPIOB_BASE, 5u8),
+            (GPIOD_BASE, 5u8),
+        ];
+
+        for port in [GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE] {
+            assert!(is_valid_gpio_port(port));
+            for index in 0..16u8 {
+                let pin = GpioPin::new(index);
+                let is_swd = protected.contains(&(port, index));
+                assert_eq!(is_swd_safe_2bit(port, pin.mode_mask(), 0), !is_swd);
+                assert_eq!(
+                    is_swd_safe_2bit(port, 0, pin.mode(PinMode::Output)),
+                    !is_swd
+                );
+                assert_eq!(is_swd_safe_1bit(port, pin.bit(), 0), !is_swd);
+                assert_eq!(
+                    is_swd_safe_1bit(port, 0, pin.otype(OutputType::OpenDrain)),
+                    !is_swd
+                );
+                if index < 8 {
+                    assert_eq!(is_swd_safe_afrl(port, pin.afr_mask(), 0), !is_swd);
+                    assert_eq!(is_swd_safe_afrl(port, 0, pin.afr(1)), !is_swd);
+                } else {
+                    assert_eq!(is_swd_safe_afrh(port, pin.afr_mask(), 0), !is_swd);
+                    assert_eq!(is_swd_safe_afrh(port, 0, pin.afr(1)), !is_swd);
+                }
+            }
+        }
+        assert!(!is_valid_gpio_port(GPIO_BASE + 0x1000));
+    }
+}

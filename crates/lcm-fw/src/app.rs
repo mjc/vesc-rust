@@ -13,6 +13,31 @@ use embedded_hal::digital::{InputPin, OutputPin, PinState};
 use lcm_core::{Board, Display, Lights, Link, MAX_FRAME};
 use lcm_protocol::recovery::BENCH_REBOOT_FRAME;
 
+/// Frame receive timeout per Refloat poll (`ms`).
+pub const POLL_TIMEOUT_MS: u32 = 25;
+/// Inter-poll delay at the end of each loop iteration (`ms`).
+pub const LOOP_DELAY_MS: u32 = 51;
+/// Status LED blink cycle length in loop ticks (wraps explicitly to avoid division on Cortex-M0).
+pub const STATUS_BLINK_PERIOD_TICKS: u8 = 20;
+/// Active-low status LED stays on for ticks `0..STATUS_BLINK_ON_TICKS`.
+pub const STATUS_BLINK_ON_TICKS: u8 = 10;
+/// Missed poll iterations before telemetry is considered stale and the standby bar takes over.
+pub const STALE_TIMEOUT_TICKS: u8 = 20;
+/// Maximum press duration (exclusive, in ticks; ~50..900 ms) treated as a headlight toggle click.
+pub const SHORT_CLICK_MAX_TICKS: u8 = 12;
+/// Standby headlight brightness percentage while waiting for Refloat telemetry.
+pub const STANDBY_HEADLIGHT_PCT: i8 = 25;
+/// Soft teal RGB color for the moving standby pixel while waiting for Refloat telemetry.
+pub const STANDBY_PIXEL_RGB: [u8; 3] = [0, 32, 24];
+/// Right-shift mapping the 20-tick status counter (`0..20`) onto the 10-pixel WS2812 bar.
+const STANDBY_BAR_TICK_SHIFT: u8 = 1;
+/// Duration of the audible startup chirp (`ms`).
+pub const STARTUP_CHIRP_MS: u32 = 40;
+/// Duration of the audible shutdown chirp (`ms`).
+pub const SHUTDOWN_CHIRP_MS: u32 = 50;
+/// Bitmask producing a 2-tick-on / 2-tick-off alarm buzzer cadence from `count`.
+pub const ALARM_BUZZER_MASK: u8 = 2;
+
 /// Board-level operations used by [`App`] alongside standard `embedded-hal` pins.
 pub trait AppPlatform {
     /// Pet the independent watchdog (`IWDG_KR = 0xAAAA`).
@@ -82,12 +107,12 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             lights_on: true,
             was_pressed: initially_pressed,
             hold_ticks: 0,
-            stale: 20,
+            stale: STALE_TIMEOUT_TICKS,
             last_lights: Lights::default(),
         }
     }
 
-    /// Play the brief 40 ms startup chirp so boot is audible on hardware.
+    /// Play the brief startup chirp so boot is audible on hardware.
     #[inline(always)]
     pub fn startup_chirp<P, B, D>(&mut self, platform: &mut P, buzzer: &mut B, delay: &mut D)
     where
@@ -97,8 +122,29 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
     {
         platform.pet_watchdog();
         let Ok(()) = buzzer.set_high();
-        delay.delay_ms(40);
+        delay.delay_ms(STARTUP_CHIRP_MS);
         let Ok(()) = buzzer.set_low();
+    }
+
+    #[inline(always)]
+    fn update_button(&mut self, pressed: bool) {
+        if pressed {
+            self.hold_ticks = self.hold_ticks.saturating_add(1);
+        } else {
+            // Short click toggles headlights on release.
+            if self.was_pressed && self.hold_ticks > 0 && self.hold_ticks < SHORT_CLICK_MAX_TICKS {
+                self.lights_on = !self.lights_on;
+            }
+            self.hold_ticks = 0;
+        }
+        self.was_pressed = pressed;
+    }
+
+    #[inline(always)]
+    fn standby_bar(count: u8) -> [[u8; 3]; 10] {
+        let mut bar = [[0u8; 3]; 10];
+        bar[usize::from(count >> STANDBY_BAR_TICK_SHIFT)] = STANDBY_PIXEL_RGB;
+        bar
     }
 
     /// Execute one foreground poll/render iteration (~76 ms nominal period).
@@ -118,13 +164,19 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
         D: DelayNs,
     {
         platform.pet_watchdog();
-        // PA1 status LED is active-low: low turns it on for ticks 0..10.
-        let Ok(()) = io.status_led.set_state(PinState::from(self.count >= 10));
+        // PA1 status LED is active-low: low turns it on for ticks 0..STATUS_BLINK_ON_TICKS.
+        let Ok(()) = io
+            .status_led
+            .set_state(PinState::from(self.count >= STATUS_BLINK_ON_TICKS));
         // Wrap explicitly to avoid a software divider on Cortex-M0.
-        self.count = if self.count == 19 { 0 } else { self.count + 1 };
+        self.count = if self.count == STATUS_BLINK_PERIOD_TICKS - 1 {
+            0
+        } else {
+            self.count + 1
+        };
 
         let req = self.link.request(board);
-        let rx_len = platform.exchange_frame(req, frame, 25);
+        let rx_len = platform.exchange_frame(req, frame, POLL_TIMEOUT_MS);
         let reply = if let Some(n) = rx_len
             && let Some(bytes) = frame.get(..n)
         {
@@ -137,16 +189,7 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
         };
 
         let Ok(btn) = io.button.is_low();
-        if btn {
-            self.hold_ticks = self.hold_ticks.saturating_add(1);
-        } else {
-            // Short click (1..12 ticks, ~50..900 ms) toggles headlights.
-            if self.was_pressed && self.hold_ticks > 0 && self.hold_ticks < 12 {
-                self.lights_on = !self.lights_on;
-            }
-            self.hold_ticks = 0;
-        }
-        self.was_pressed = btn;
+        self.update_button(btn);
 
         let telemetry = match reply {
             Some(Some(t)) => {
@@ -155,12 +198,12 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
                 Some(t)
             }
             Some(None) => {
-                self.stale = 20;
+                self.stale = STALE_TIMEOUT_TICKS;
                 self.last_lights = Lights::default();
                 None
             }
             None => {
-                self.stale = self.stale.saturating_add(1).min(20);
+                self.stale = self.stale.saturating_add(1).min(STALE_TIMEOUT_TICKS);
                 None
             }
         };
@@ -173,13 +216,13 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
         };
         if should_off {
             let Ok(()) = io.buzzer.set_high();
-            io.delay.delay_ms(50);
+            io.delay.delay_ms(SHUTDOWN_CHIRP_MS);
             let Ok(()) = io.buzzer.set_low();
             platform.show_pixels(&[[0; 3]; 10]);
             return AppStep::Shutdown;
         }
 
-        if self.stale < 20 {
+        if self.stale < STALE_TIMEOUT_TICKS {
             let hl = if self.lights_on {
                 self.last_lights.headlight
             } else {
@@ -188,18 +231,20 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             platform.set_headlights(hl);
             platform.show_pixels(&self.last_lights.pixels);
             let Ok(()) = io.buzzer.set_state(PinState::from(
-                self.last_lights.alarm && (self.count & 2 == 0),
+                self.last_lights.alarm && (self.count & ALARM_BUZZER_MASK == 0),
             ));
         } else {
             // No Refloat telemetry yet (idle / bench): soft standby bar + click-toggleable headlights.
-            platform.set_headlights(if self.lights_on { 25 } else { 0 });
-            let mut bar = [[0u8; 3]; 10];
-            bar[usize::from(self.count >> 1)] = [0, 32, 24];
-            platform.show_pixels(&bar);
+            platform.set_headlights(if self.lights_on {
+                STANDBY_HEADLIGHT_PCT
+            } else {
+                0
+            });
+            platform.show_pixels(&Self::standby_bar(self.count));
             let Ok(()) = io.buzzer.set_low();
         }
 
-        io.delay.delay_ms(51);
+        io.delay.delay_ms(LOOP_DELAY_MS);
         AppStep::Continue
     }
 }
