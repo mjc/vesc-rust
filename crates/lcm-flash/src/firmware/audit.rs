@@ -16,9 +16,11 @@
 //!   protection (`RDP`). Setting `RDP2` permanently disables the debug port
 //!   and cannot be undone. Every firmware image is forbidden from referencing
 //!   Option Byte addresses (`OB0..=OB5`), the unlock register
-//!   (`FLASH_OPTKEYR`), the unlock key words (`OPT_KEY1`/`OPT_KEY2`), or the
-//!   option-byte control bits in `FLASH_CR` (`OPTPG`, `OPTER`, `OPTWRE`,
-//!   `OBL_LAUNCH`).
+//!   (`FLASH_OPTKEYR`), the STM32F4 unlock keys, or the option-byte control
+//!   bits in `FLASH_CR` (`OPTPG`, `OPTER`, `OPTWRE`, `OBL_LAUNCH`).
+//!   Because HK32F030M reuses its main-flash keys (`0x4567_0123`/`0xCDEF_89AB`)
+//!   for `OPT_KEY1`/`OPT_KEY2`, those words are forbidden only in
+//!   [`Policy::App`] images (standalone loaders need them for main flash).
 //!
 //!   Factory calibration values such as HSI clock trim live just after `OB5`
 //!   (for example at `0x1FFF_F820`), so standalone firmware is still allowed
@@ -54,9 +56,10 @@
 //!   themselves. It enforces Option Byte and SWD-pin safety.
 //! - [`Policy::App`] applies to dual-slot applications (`lcm-a`/`lcm-b`)
 //!   launched by the loader. Hardware initialization already happened, so apps
-//!   are additionally barred from touching `FLASH`, `RCC`, `SYSCFG`/`IOMUX`,
+//!   are additionally barred from touching `FLASH`, `RCC`, `SYSCFG`,
 //!   any GPIO configuration register, `GPIOC_ODR`, `PC5` via `GPIOC_BSRR`, and
-//!   non-reload `IWDG` writes.
+//!   non-reload `IWDG` writes. `IOMUX` (`0x4001_7c00..0x4001_8000`) is
+//!   forbidden in both policies to close the `PB5`/`PD5` SWD pinmux gap.
 //!
 //! # How the analysis works
 //!
@@ -92,13 +95,17 @@ use super::thumb::{self, AluOp, ExtendOp, Insn, LowRegList, Reg, ShiftOp};
 use crate::chip::{
     CHARGER_ENABLE_PIN, FLASH_CR, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR,
     FlashCrOptionBits, GPIO_BASE, GPIO_END, GpioAddress, GpioPort, GpioRegister,
-    HK32_SWD_AFRL_MASK, HK32_SWD_MOD_MASK, HK32_SWD_MODER_AF, HK32_SWD_OTYPE_MASK, IWDG_BASE,
-    IWDG_END, IWDG_KEY_RELOAD, IWDG_KR, OPT_BYTES_BASE, OPT_BYTES_END, OPT_BYTES_WORD_END,
-    OPT_KEY1, OPT_KEY2, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF,
-    SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
+    HK32_SWD_AFRL_MASK, HK32_SWD_MOD_MASK, HK32_SWD_MODER_AF, HK32_SWD_OTYPE_MASK, IOMUX_BASE,
+    IOMUX_END, IWDG_BASE, IWDG_END, IWDG_KEY_RELOAD, IWDG_KR, OPT_BYTES_BASE, OPT_BYTES_END,
+    OPT_BYTES_WORD_END, OPT_KEY1, OPT_KEY2, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK,
+    SWD_MODER_AF, SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
 };
 use std::fmt;
 use vesc_protocol::LeReader;
+
+/// STM32F4 Option Byte unlock keys (defensively forbidden in all policies).
+const STM32F4_OPT_KEY1: u32 = 0x0819_2a3b;
+const STM32F4_OPT_KEY2: u32 = 0x4c5d_6e7f;
 
 /// Safety policy applied to a Cortex-M0 firmware image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,9 +119,10 @@ pub enum Policy {
     /// Dual-slot application (`lcm-a`/`lcm-b`) launched by `lcm-loader`.
     ///
     /// Blocks everything forbidden by [`Policy::Standalone`] plus `FLASH`,
-    /// `RCC`, and `SYSCFG`/`IOMUX` references/writes, all GPIO configuration
-    /// registers, `GPIOC_ODR`, `GPIOC_BSRR` writes that may set `PC5` (charge
-    /// MOSFET), and any `IWDG` write other than `IWDG_KR = 0xAAAA`.
+    /// `RCC`, and `SYSCFG` references/writes, HK32 `OPT_KEY1`/`OPT_KEY2`
+    /// constants, all GPIO configuration registers, `GPIOC_ODR`, `GPIOC_BSRR`
+    /// writes that may set `PC5` (charge MOSFET), and any `IWDG` write other
+    /// than `IWDG_KR = 0xAAAA`.
     App,
 }
 
@@ -129,15 +137,17 @@ impl Policy {
     }
 }
 
-/// Peripheral block completely off-limits to [`Policy::App`] images.
+/// Peripheral block off-limits to [`Policy::App`] (or all images for [`Self::Iomux`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppPeripheral {
     /// Flash memory controller (`0x4002_2000..0x4002_2400`).
     FlashCtrl,
     /// Reset and Clock Control (`0x4002_1000..0x4002_1400`).
     Rcc,
-    /// System configuration / pin mux (`SYSCFG`/`IOMUX`, `0x4001_0000..0x4001_0400`).
+    /// System configuration controller (`SYSCFG`, `0x4001_0000..0x4001_0400`).
     Syscfg,
+    /// HK32F030M pin multiplexer (`IOMUX`, `0x4001_7c00..0x4001_8000`).
+    Iomux,
 }
 
 impl fmt::Display for AppPeripheral {
@@ -145,7 +155,8 @@ impl fmt::Display for AppPeripheral {
         let name = match self {
             Self::FlashCtrl => "FLASH controller",
             Self::Rcc => "RCC",
-            Self::Syscfg => "SYSCFG/IOMUX",
+            Self::Syscfg => "SYSCFG",
+            Self::Iomux => "IOMUX",
         };
         f.write_str(name)
     }
@@ -543,7 +554,17 @@ fn scan_forbidden_constants(
         if word == FLASH_OPTKEYR {
             return Err(AuditError::ForbiddenOptKeyRegConstant { addr, value: word });
         }
-        if word == OPT_KEY1 || word == OPT_KEY2 {
+        if (IOMUX_BASE..IOMUX_END).contains(&word) {
+            return Err(AuditError::ForbiddenAppPeripheralConstant {
+                peripheral: AppPeripheral::Iomux,
+                addr,
+                value: word,
+            });
+        }
+        if word == STM32F4_OPT_KEY1 || word == STM32F4_OPT_KEY2 {
+            return Err(AuditError::ForbiddenOptUnlockKeyConstant { addr, value: word });
+        }
+        if policy.is_app() && (word == OPT_KEY1 || word == OPT_KEY2) {
             return Err(AuditError::ForbiddenOptUnlockKeyConstant { addr, value: word });
         }
         if policy.is_app()
@@ -958,12 +979,19 @@ fn check_store(
         .checked_add(width)
         .ok_or(AuditError::StoreAddressOverflow { pc, addr, width })?;
 
-    // Option Bytes and FLASH_OPTKEYR are forbidden in every firmware image.
+    // Option Bytes, FLASH_OPTKEYR, and IOMUX are forbidden in every firmware image.
     if overlaps_u32(addr, end, OPT_BYTES_BASE, OPT_BYTES_END) {
         return Err(AuditError::ForbiddenOptionBytesWrite { pc, addr });
     }
     if overlaps_u32(addr, end, FLASH_OPTKEYR, FLASH_OPTKEYR + 4) {
         return Err(AuditError::ForbiddenOptKeyRegWrite { pc, addr });
+    }
+    if overlaps_u32(addr, end, IOMUX_BASE, IOMUX_END) {
+        return Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::Iomux,
+            pc,
+            addr,
+        });
     }
 
     // FLASH_CR option-byte control bits are forbidden in standalone images;

@@ -31,7 +31,8 @@ mod target {
     use hk32f030m::regs::LOADER_PROTECTED;
     use hk32f030m::{MainFlashPage, PAGE_SIZE};
     use lcm_fw::board::{
-        PowerButton, StatusLed, init_loader_hardware, power_off, receive_short_frame,
+        PowerButton, StatusLed, TX_TIMEOUT_MS, drain_rx, init_loader_hardware, power_off,
+        receive_short_frame, write_bytes_timeout,
     };
     use lcm_fw::recovery::{
         BootCandidates, CONFIRM_LEN, LOADER_MARKER, PageIndex, REQUEST_LEN, RESPONSE_LEN,
@@ -145,12 +146,20 @@ mod target {
     }
 
     #[inline(never)]
-    fn maintenance(flash: &mut SlotFlash, initial_polls: u16) {
+    fn maintenance(flash: &mut SlotFlash, initial_polls: u16, protect_fallback: bool) -> bool {
         // SAFETY: `init_loader_hardware` initializes `USART1` before `maintenance` is called.
         let uart = unsafe { Uart1Ready::inherited() };
         let key = &[0u8; 32];
-        let Some(mut session) = Transfer::start(key, flash.slots()) else {
-            return;
+        let protected_slot = if protect_fallback {
+            inspect_slots(key, flash.slots())
+                .fallback()
+                .map(|slot| slot.id())
+        } else {
+            None
+        };
+        let Some(mut session) = Transfer::start_with_protected(key, flash.slots(), protected_slot)
+        else {
+            return false;
         };
         let mut rx = [0; RESPONSE_LEN];
         let mut limit = initial_polls;
@@ -158,10 +167,13 @@ mod target {
         while count < limit {
             set_led(count & 1 == 0);
             let Some((req, _)) = rx.split_first_chunk_mut::<REQUEST_LEN>() else {
-                return;
+                return false;
             };
             session.request_into(req);
-            uart.write_bytes(req);
+            drain_rx(&uart);
+            if !write_bytes_timeout(&uart, req, TX_TIMEOUT_MS) {
+                return false;
+            }
             count += 1;
             if receive_short_frame(&mut rx, POLL_TIMEOUT_MS) != Some(RESPONSE_LEN) {
                 continue;
@@ -169,22 +181,25 @@ mod target {
             match session.accept_in_place(key, flash, &mut rx) {
                 Step::Next => limit = MAINTENANCE_MAX_POLLS,
                 Step::Retry => (),
-                Step::Failed => return,
+                Step::Failed => return false,
                 Step::Installed => {
                     if let Some(installed) = session.installed() {
                         let Some((frame, _)) = rx.split_first_chunk_mut::<CONFIRM_LEN>() else {
-                            return;
+                            return true;
                         };
                         installed.confirm_into(frame);
                         for _ in 0..CONFIRM_REPEAT_COUNT {
-                            uart.write_bytes(frame);
+                            if !write_bytes_timeout(&uart, frame, TX_TIMEOUT_MS) {
+                                return true;
+                            }
                             wait(CONFIRM_GAP_MS);
                         }
                     }
-                    return;
+                    return true;
                 }
             }
         }
+        false
     }
 
     fn loader_main() -> ! {
@@ -221,19 +236,19 @@ mod target {
                 while button_pressed() {
                     hk32f030m::cortex_m::asm::nop();
                 }
-                if wrpr_ok {
-                    maintenance(&mut flash, MAINTENANCE_MAX_POLLS);
-                    false
+                let installed = if wrpr_ok {
+                    maintenance(&mut flash, MAINTENANCE_MAX_POLLS, cause.is_watchdog())
                 } else {
-                    cause.is_watchdog()
-                }
+                    false
+                };
+                cause.is_watchdog() && !installed
             }
             BootSelection::Fallback => true,
             BootSelection::Primary => {
                 if cfg!(feature = "bench-ota") {
                     // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
                     // can deliver an update immediately after reset without holding PC3.
-                    maintenance(&mut flash, BENCH_BOOT_POLLS);
+                    let _ = maintenance(&mut flash, BENCH_BOOT_POLLS, cause.is_watchdog());
                 }
                 false
             }

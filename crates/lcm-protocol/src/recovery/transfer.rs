@@ -1,10 +1,14 @@
 //! Loader-side inactive-slot recovery transfer state machine.
 
 use super::{
-    CONFIRM_LEN, DONE_PAGE_INDEX, Key, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, Storage,
+    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_DATA_OFFSET, Key, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN,
+    Storage,
     frame::{Confirmation, encode_confirmation_into, encode_raw_header_into, match_response_page},
     layout::{BodyPage, ImageVersion, PageIndex, RequestedPage, SlotId},
-    manifest::{PendingManifest, SlotView, inspect_slots, parse_manifest_header, verify_pending},
+    manifest::{
+        BootCandidates, PendingManifest, SlotView, inspect_slots, parse_manifest_header,
+        verify_pending,
+    },
     seal_frame,
 };
 
@@ -108,13 +112,36 @@ impl Transfer {
     /// Call once after physical maintenance authorization.
     #[must_use]
     pub fn start(key: &Key, slots: &Slots) -> Option<Self> {
+        Self::start_with_protected(key, slots, None)
+    }
+
+    /// Start an update targeting the inactive slot while optionally protecting
+    /// a known-good working fallback slot after an `IWDG` fallback reset.
+    ///
+    /// When both slots are valid and `protected_slot` is `Some(id)`, the
+    /// transfer overwrites `id.other()` (the failed newer image) while still
+    /// requiring the incoming version to be strictly newer than the newest
+    /// installed image.
+    #[must_use]
+    pub fn start_with_protected(
+        key: &Key,
+        slots: &Slots,
+        protected_slot: Option<SlotId>,
+    ) -> Option<Self> {
         #[cfg(not(target_os = "none"))]
         if !provisioned(key) {
             return None;
         }
-        let (destination, previous) = match inspect_slots(key, slots).primary() {
-            Some(active) => (active.id().other(), Some(active.version())),
-            None => (SlotId::A, None),
+        let (destination, previous) = match inspect_slots(key, slots) {
+            BootCandidates::Empty => (SlotId::A, None),
+            BootCandidates::One(active) => (active.id().other(), Some(active.version())),
+            BootCandidates::Two { primary, fallback } => {
+                let dest = match protected_slot {
+                    Some(protected) => protected.other(),
+                    None => fallback.id(),
+                };
+                (dest, Some(primary.version()))
+            }
         };
         Some(Self {
             destination,
@@ -161,7 +188,10 @@ impl Transfer {
             Phase::Installed(installed_version) => (DONE_PAGE_INDEX, installed_version.get()),
             Phase::Failed => (DONE_PAGE_INDEX, ImageVersion::option_to_raw(self.previous)),
         };
-        encode_raw_header_into(self.destination, page, version, out);
+        let Some((hdr, _)) = out.split_first_chunk_mut::<FRAME_DATA_OFFSET>() else {
+            return;
+        };
+        encode_raw_header_into(self.destination, page, version, hdr);
         seal_frame(out);
     }
 

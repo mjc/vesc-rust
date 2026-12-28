@@ -730,20 +730,19 @@ fn verified_images_and_send_errors_work_end_to_end() {
     let mut sender = Sender::default();
     let confirm = loop {
         let poll = session.request();
-        let SendStep::Write(frame) = sender.respond_verified(&KEY, &verified, &poll).unwrap()
-        else {
+        let SendStep::Write(frame) = sender.respond_verified(&verified, &poll).unwrap() else {
             panic!("expected write");
         };
         // Re-requesting the previous page is idempotent.
         assert!(matches!(
-            sender.respond_verified(&KEY, &verified, &poll),
+            sender.respond_verified(&verified, &poll),
             Ok(SendStep::Write(_))
         ));
         let step = session.accept(&KEY, &mut flash, &frame);
         if step == Step::Installed {
             // Re-requesting page 30 after all body pages were sent is idempotent.
             assert!(matches!(
-                sender.respond_verified(&KEY, &verified, &poll),
+                sender.respond_verified(&verified, &poll),
                 Ok(SendStep::Write(_))
             ));
             break session.installed().unwrap().confirm();
@@ -751,10 +750,7 @@ fn verified_images_and_send_errors_work_end_to_end() {
         assert_eq!(step, Step::Next);
     };
     assert!(sender.confirm_verified(&verified, &confirm));
-    assert_eq!(
-        reply_verified(&KEY, &verified, &session.request()),
-        Ok(None)
-    );
+    assert_eq!(reply_verified(&verified, &session.request()), Ok(None));
 
     // Verify all SendError variants and Display output.
     let bad_req = raw_sealed_request(2, 0, 0);
@@ -764,17 +760,17 @@ fn verified_images_and_send_errors_work_end_to_end() {
     );
     let bad_page = raw_sealed_request(0, 32, 0);
     assert_eq!(
-        reply_verified(&KEY, &verified, &bad_page),
+        reply_verified(&verified, &bad_page),
         Err(SendError::InvalidPage)
     );
     let wrong_done = raw_sealed_request(0, DONE_PAGE_INDEX, 9);
     assert_eq!(
-        reply_verified(&KEY, &verified, &wrong_done),
+        reply_verified(&verified, &wrong_done),
         Err(SendError::InvalidPage)
     );
     let stale_ver = raw_sealed_request(0, 31, 10);
     assert_eq!(
-        reply_verified(&KEY, &verified, &stale_ver),
+        reply_verified(&verified, &stale_ver),
         Err(SendError::NonIncreasingVersion)
     );
     assert_eq!(
@@ -925,4 +921,60 @@ fn fallback_returns_older_valid_slot_only_when_both_are_valid() {
         fallback(&KEY, &[fixture(0, u32::MAX), fixture(1, 1)]),
         Some((0, u32::MAX))
     );
+}
+
+#[test]
+fn transfer_start_with_protected_preserves_working_fallback_slot() {
+    // Slot A holds working v1, Slot B holds hanging v2.
+    let slot_a_v1 = fixture(0, 1);
+    let slot_b_v2 = fixture(1, 2);
+    let mut flash = Flash {
+        slots: [slot_a_v1, slot_b_v2],
+        writes: 0,
+        cut: 2,
+    };
+
+    // Protecting Slot A targets Slot B while keeping previous version = 2.
+    let mut session = Transfer::start_with_protected(&KEY, &flash.slots, Some(SlotId::A)).unwrap();
+    assert_eq!(session.destination(), SlotId::B);
+    assert_eq!(session.previous_version().map(ImageVersion::get), Some(2));
+
+    // Rejects v2 (must be strictly newer than newest installed v2).
+    let v2_images = [fixture(0, 2), fixture(1, 2)];
+    assert_eq!(
+        reply(&KEY, &v2_images, &session.request()),
+        Err(SendError::NonIncreasingVersion)
+    );
+
+    // Power drop mid-body writing v3 into Slot B leaves Slot A intact and bootable.
+    let v3_images = [fixture(0, 3), fixture(1, 3)];
+    let result = loop {
+        let poll = session.request();
+        let frame = reply(&KEY, &v3_images, &poll).unwrap().unwrap();
+        let step = session.accept(&KEY, &mut flash, &frame);
+        if step != Step::Next {
+            break step;
+        }
+    };
+    assert_eq!(result, Step::Failed);
+    assert_eq!(flash.slots[0], slot_a_v1);
+    assert_eq!(selected(&KEY, &flash.slots), Some((0, 1)));
+    assert_eq!(fallback(&KEY, &flash.slots), None);
+
+    // Retry installs v3 into Slot B with Slot A still untouched as fallback.
+    flash.cut = 0;
+    let mut retry = Transfer::start_with_protected(&KEY, &flash.slots, Some(SlotId::A)).unwrap();
+    assert_eq!(retry.destination(), SlotId::B);
+    let retry_result = loop {
+        let poll = retry.request();
+        let frame = reply(&KEY, &v3_images, &poll).unwrap().unwrap();
+        let step = retry.accept(&KEY, &mut flash, &frame);
+        if step != Step::Next {
+            break step;
+        }
+    };
+    assert_eq!(retry_result, Step::Installed);
+    assert_eq!(flash.slots[0], slot_a_v1);
+    assert_eq!(selected(&KEY, &flash.slots), Some((1, 3)));
+    assert_eq!(fallback(&KEY, &flash.slots), Some((0, 1)));
 }

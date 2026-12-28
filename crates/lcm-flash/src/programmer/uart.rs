@@ -47,7 +47,7 @@ pub(super) fn transfer(
         if poll[0] != FRAME_START {
             continue;
         }
-        match sender.respond_verified(key, &verified, poll)? {
+        match sender.respond_verified(&verified, poll)? {
             SendStep::Ignore => {}
             SendStep::Write(frame) => {
                 window.fill(0);

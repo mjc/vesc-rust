@@ -19,6 +19,8 @@ const TAG_LEN: usize = 32;
 
 const _: () = assert!(HEADER_LEN == REQUEST_PAYLOAD_LEN);
 const _: () = assert!(REQUEST_PAYLOAD_LEN == 11);
+const _: () = assert!(FRAME_PREFIX_OFFSET + HEADER_LEN == FRAME_DATA_OFFSET);
+const _: () = assert!(FRAME_DATA_OFFSET == 13);
 const _: () = assert!(CONFIRM_PAYLOAD_LEN == REQUEST_PAYLOAD_LEN + TAG_LEN);
 const _: () = assert!(RESPONSE_PAYLOAD_LEN == REQUEST_PAYLOAD_LEN + PAGE_SIZE + TAG_LEN);
 
@@ -351,45 +353,47 @@ pub(crate) fn match_response_page(
 
 /// Write raw recovery header bytes into `out[2..13]` without sealing the frame.
 #[inline(never)]
-pub(crate) fn encode_raw_header_into(slot: SlotId, page: u8, version: u32, out: &mut [u8]) {
-    let Some((_, rest)) = out.split_first_chunk_mut::<FRAME_PREFIX_OFFSET>() else {
-        unreachable!()
-    };
-    let Some((dst, _)) = rest.split_first_chunk_mut::<HEADER_LEN>() else {
-        unreachable!()
-    };
-    let Some((prefix_dst, fields_dst)) = dst.split_first_chunk_mut::<{ FRAME_PREFIX.len() }>()
-    else {
-        unreachable!()
-    };
-    *prefix_dst = FRAME_PREFIX;
-    let Some((slot_page_dst, ver_dst)) = fields_dst.split_first_chunk_mut::<2>() else {
-        unreachable!()
-    };
-    *slot_page_dst = [slot.as_u8(), page];
-    let Some((ver_arr, _)) = ver_dst.split_first_chunk_mut::<4>() else {
-        unreachable!()
-    };
-    *ver_arr = version.to_le_bytes();
+pub(crate) fn encode_raw_header_into(
+    slot: SlotId,
+    page: u8,
+    version: u32,
+    out: &mut [u8; FRAME_DATA_OFFSET],
+) {
+    let [p0, p1, p2, p3, p4] = FRAME_PREFIX;
+    let [v0, v1, v2, v3] = version.to_le_bytes();
+    out[FRAME_PREFIX_OFFSET] = p0;
+    out[FRAME_PREFIX_OFFSET + 1] = p1;
+    out[FRAME_PREFIX_OFFSET + 2] = p2;
+    out[FRAME_PREFIX_OFFSET + 3] = p3;
+    out[FRAME_PREFIX_OFFSET + 4] = p4;
+    out[FRAME_PREFIX_OFFSET + 5] = slot.as_u8();
+    out[FRAME_PREFIX_OFFSET + 6] = page;
+    out[FRAME_PREFIX_OFFSET + 7] = v0;
+    out[FRAME_PREFIX_OFFSET + 8] = v1;
+    out[FRAME_PREFIX_OFFSET + 9] = v2;
+    out[FRAME_PREFIX_OFFSET + 10] = v3;
 }
 
 /// Encode and seal a 16-byte loader `REQUEST` frame into `out`.
 pub fn encode_request_into(header: RequestHeader, out: &mut [u8; REQUEST_LEN]) {
+    let Some((hdr, _)) = out.split_first_chunk_mut::<FRAME_DATA_OFFSET>() else {
+        unreachable!()
+    };
     encode_raw_header_into(
         header.slot,
         header.page.as_u8(),
         ImageVersion::option_to_raw(header.previous),
-        out,
+        hdr,
     );
     seal_frame(out);
 }
 
 /// Encode and seal a 48-byte loader `CONFIRM` frame with zeroed tag bytes into `out`.
 pub fn encode_confirmation_into(confirm: Confirmation, out: &mut [u8; CONFIRM_LEN]) {
-    encode_raw_header_into(confirm.slot, DONE_PAGE_INDEX, confirm.version.get(), out);
-    let Some((_, rest)) = out.split_first_chunk_mut::<FRAME_DATA_OFFSET>() else {
+    let Some((hdr, rest)) = out.split_first_chunk_mut::<FRAME_DATA_OFFSET>() else {
         unreachable!()
     };
+    encode_raw_header_into(confirm.slot, DONE_PAGE_INDEX, confirm.version.get(), hdr);
     let Some((tag_dst, _)) = rest.split_first_chunk_mut::<TAG_LEN>() else {
         unreachable!()
     };
@@ -404,15 +408,15 @@ pub(crate) fn write_response_body_into(
     page: &[u8; PAGE_SIZE],
     out: &mut [u8; RESPONSE_LEN],
 ) {
+    let Some((hdr, rest)) = out.split_first_chunk_mut::<FRAME_DATA_OFFSET>() else {
+        unreachable!()
+    };
     encode_raw_header_into(
         request.slot,
         request.page.as_u8(),
         ImageVersion::option_to_raw(request.previous),
-        out,
+        hdr,
     );
-    let Some((_, rest)) = out.split_first_chunk_mut::<FRAME_DATA_OFFSET>() else {
-        unreachable!()
-    };
     let Some((page_dst, _)) = rest.split_first_chunk_mut::<PAGE_SIZE>() else {
         unreachable!()
     };

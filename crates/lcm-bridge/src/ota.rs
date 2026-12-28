@@ -340,7 +340,7 @@ impl OtaTransfer {
                     | OtaPhase::Done { .. }
                     | OtaPhase::Error { .. } => return false,
                 };
-                if header.slot != image.slot {
+                if header.slot != image.slot || !image.version.is_newer_than(header.previous) {
                     self.phase = OtaPhase::Error { image, pages_sent };
                     return false;
                 }
@@ -502,6 +502,47 @@ mod tests {
             &mut reply,
         ));
         assert_eq!(ota.snapshot().state, OtaState::Error);
+    }
+
+    #[test]
+    fn transitions_to_error_on_equal_older_or_half_space_version_request() {
+        let image = [0xab_u8; SLOT_SIZE];
+        let mut ota = OtaTransfer::new();
+        let mut reply = [0_u8; RESPONSE_LEN];
+
+        for (candidate, previous) in [
+            (5u32, Some(5u32)),
+            (5, Some(6)),
+            (0x7fff_ffff, Some(u32::MAX)),
+            (u32::MAX, Some(1)),
+            (0x8000_0001, Some(1)),
+        ] {
+            load_and_arm(&mut ota, 1, candidate, &image);
+            assert!(
+                !ota.handle_recovery_event(
+                    RecoveryEvent::Request(RequestHeader {
+                        slot: SlotId::B,
+                        page: RequestedPage::Manifest,
+                        previous: previous.and_then(ImageVersion::try_new),
+                    }),
+                    &mut reply,
+                ),
+                "candidate={candidate:#x} previous={previous:?} should be rejected"
+            );
+            assert_eq!(ota.snapshot().state, OtaState::Error);
+        }
+
+        // Valid RFC 1982 wraparound (u32::MAX -> 1) is accepted.
+        load_and_arm(&mut ota, 1, 1, &image);
+        assert!(ota.handle_recovery_event(
+            RecoveryEvent::Request(RequestHeader {
+                slot: SlotId::B,
+                page: RequestedPage::Manifest,
+                previous: ImageVersion::try_new(u32::MAX),
+            }),
+            &mut reply,
+        ));
+        assert_eq!(ota.snapshot().state, OtaState::Armed);
     }
 
     #[test]

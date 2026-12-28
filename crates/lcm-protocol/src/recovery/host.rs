@@ -49,6 +49,7 @@ impl core::error::Error for SendError {}
 /// every outgoing response frame individually.
 #[derive(Clone, Copy)]
 pub struct VerifiedImages<'a> {
+    key: &'a Key,
     slots: &'a Slots,
     versions: [ImageVersion; 2],
 }
@@ -60,7 +61,7 @@ impl<'a> VerifiedImages<'a> {
     ///
     /// Returns [`SendError::InvalidImage`] if `key` is unprovisioned or either
     /// packaged slot fails verification.
-    pub fn verify(key: &Key, slots: &'a Slots) -> Result<Self, SendError> {
+    pub fn verify(key: &'a Key, slots: &'a Slots) -> Result<Self, SendError> {
         if !provisioned(key) {
             return Err(SendError::InvalidImage);
         }
@@ -70,6 +71,7 @@ impl<'a> VerifiedImages<'a> {
         let ver_b = verify_slot_view(key, SlotId::B, SlotView::from_slot(slot_b))
             .ok_or(SendError::InvalidImage)?;
         Ok(Self {
+            key,
             slots,
             versions: [ver_a, ver_b],
         })
@@ -187,14 +189,13 @@ fn map_raw_request_error(_err: FrameError) -> SendError {
 /// Returns [`SendError`] if the request frame is malformed, the requested page
 /// is out of range, or the candidate version is not strictly newer.
 pub fn reply_verified(
-    key: &Key,
     images: &VerifiedImages<'_>,
     request: &[u8; REQUEST_LEN],
 ) -> Result<Option<[u8; RESPONSE_LEN]>, SendError> {
     let raw = decode_raw_request(request).map_err(map_raw_request_error)?;
     let slot = SlotId::try_from_u8(raw.slot).ok_or(SendError::InvalidRequest)?;
     build_response_inner(
-        key,
+        images.key,
         images.slot_view(slot),
         images.version(slot),
         slot,
@@ -323,7 +324,6 @@ impl Sender {
     /// non-increasing version.
     pub fn respond_verified(
         &mut self,
-        key: &Key,
         images: &VerifiedImages<'_>,
         poll: &[u8; REQUEST_LEN],
     ) -> Result<SendStep, SendError> {
@@ -334,7 +334,7 @@ impl Sender {
             return Ok(SendStep::Ignore);
         };
         self.respond_inner(
-            key,
+            images.key,
             slot,
             raw.page,
             raw.version,

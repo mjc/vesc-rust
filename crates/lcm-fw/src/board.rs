@@ -229,14 +229,55 @@ pub fn show_pixels(pixels: &[[u8; 3]; 10]) {
     ws2812::bitbang_10_grb::<GPIOD_BASE, 4>(pixels);
 }
 
-/// Drive all outputs to safe idle levels, release `PA2` power latch, and halt.
+/// Default timeout (`ms`) for transmitting one short recovery or poll frame.
+pub const TX_TIMEOUT_MS: u32 = 10;
+/// Maximum consecutive reads performed by [`drain_rx`] so a permanently faulted
+/// RX line cannot spin forever without returning to the watchdog loop.
+const MAX_DRAIN_POLLS: u8 = 64;
+
+/// Drain stale RX bytes and clear pending `USART1_ISR` line errors before TX.
+#[inline(never)]
+pub fn drain_rx(uart: &Uart1Ready) {
+    let mut remaining = MAX_DRAIN_POLLS;
+    while remaining != 0 {
+        match uart.poll_rx() {
+            RxPoll::Empty => return,
+            RxPoll::Byte(_) | RxPoll::Error => remaining -= 1,
+        }
+    }
+}
+
+/// Transmit `bytes` over `USART1` using a bounded `SysTick` timeout.
+///
+/// Returns `false` if `TXE` stalls past `timeout_ms` ticks.
+#[inline(never)]
+pub fn write_bytes_timeout(uart: &Uart1Ready, bytes: &[u8], mut timeout_ms: u32) -> bool {
+    for &b in bytes {
+        while !uart.try_write_byte(b) {
+            if timeout_ms == 0 {
+                return false;
+            }
+            if time::tick() {
+                timeout_ms -= 1;
+            }
+        }
+    }
+    true
+}
+
+/// Drive all outputs to safe idle levels, release `PA2` power latch, and keep
+/// petting `IWDG` so holding the button or an external rail past 3 s after
+/// shutdown cannot trigger a watchdog warm reboot.
 #[inline(always)]
 pub fn power_off() -> ! {
     StatusLed::default().deactivate();
     Buzzer::default().deactivate();
     set_headlights(0);
     PowerLatch::default().deactivate();
-    system::halt()
+    loop {
+        Watchdog::pet();
+        hk32f030m::cortex_m::asm::nop();
+    }
 }
 
 /// Receive one short VESC frame (`0x02 <len> <payload> <crc16_be> 0x03`) from
@@ -256,13 +297,16 @@ pub fn receive_short_frame(buf: &mut [u8], mut timeout_ms: u32) -> Option<usize>
         }
         let byte = match uart.poll_rx() {
             RxPoll::Empty => continue,
-            RxPoll::Error => return None,
+            RxPoll::Error => {
+                used = 0;
+                continue;
+            }
             RxPoll::Byte(b) => b,
         };
         match push_short_frame_byte(buf, &mut used, byte, false) {
             Ok(Some(len)) => return Some(len),
             Ok(None) => {}
-            Err(_) => return None,
+            Err(_) => used = 0,
         }
     }
     None
@@ -342,7 +386,10 @@ impl AppPlatform for LcmBoard {
         rx: &mut [u8; MAX_FRAME],
         timeout_ms: u32,
     ) -> Option<usize> {
-        self.uart.write_bytes(request);
+        drain_rx(&self.uart);
+        if !write_bytes_timeout(&self.uart, request, TX_TIMEOUT_MS) {
+            return None;
+        }
         receive_short_frame(rx, timeout_ms)
     }
 
