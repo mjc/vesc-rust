@@ -8,29 +8,35 @@ restore path. Charging stays disabled (`PC5` strictly LOW).
 
 ## Try the light bar on your laptop
 
-Run these commands from the workspace root. The simulator runs the firmware's
-`App` state machine with simulated inputs and production shutdown semantics
-(`App<B, false>`). Run `cargo xtask lcm-sim` to start on PintV.
-In interactive mode, use `standby`, `park`, `ride`, `vesc`, `click`, `hold`,
-`step`, `help`, or `quit`. For example, `ride v=600` simulates 60.0 V.
+Run these commands from the workspace root using the checkout-only
+`cargo vesc` alias. The simulator runs the firmware's `App` state machine
+with simulated inputs and production shutdown semantics (`App<B, false>`).
+`cargo vesc sim -p lcm-fw` starts interactive mode on PintV. Use `standby`,
+`park`, `ride`, `vesc`, `click`, `hold`, `step`, `help`, or `quit` (for
+example, `ride v=600` simulates 60.0 V).
 
 ```sh
-cargo xtask lcm-sim --board adv2 --demo --delay-ms 0 --no-ansi
-cargo test --locked -p hk32f030m -p lcm-core -p lcm-protocol -p lcm-fw
-cargo test --locked -p lcm-fw --features emulator --test emulator
+cargo vesc sim -p lcm-fw --board adv2 --demo --delay-ms 0 --no-ansi
+cargo vesc test -p lcm-fw
+cargo vesc emulate -p lcm-fw
 ```
+
+`cargo vesc emulate -p lcm-fw` runs the Unicorn firmware tests (emulation is
+LCM-only). To narrow host tests, pass a filter:
+`cargo vesc test -p lcm-fw [filter]`.
 
 ## Build the HK32 firmware
 
 ```sh
-cargo xtask lcm-build --board pintv
-cargo xtask lcm-build --board adv2
+cargo vesc build -p lcm-fw --board pintv
+cargo vesc build -p lcm-fw --board adv2
 ```
 
 Each command builds and audits the loader and both application slots
 (`--board pintv` is the default). It prints paths, sizes and SHA-256 digests
 for `lcm-loader.bin`, `lcm-a.bin` and `lcm-b.bin`. Use `--out-dir DIR` to copy
-all three binaries together. Under Cargo's target directory:
+all three binaries together, or `--bench-ota` for the bench profile. Under
+Cargo's target directory:
 
 - `pintv`: `thumbv6m-none-eabi/release/`
 - `pintv --bench-ota`: `lcm-profiles/pintv-bench-ota/thumbv6m-none-eabi/release/`
@@ -42,11 +48,11 @@ Because `lcm-loader`, `lcm-a`, and `lcm-b` declare `required-features = ["pintv"
 `xtask` passes `pintv,adv2` (and appends `,bench-ota` with `--bench-ota`) for ADV2.
 
 - `cargo xtask lcm` checks `adv2,bench-ota` and then production `pintv` (leaving `pintv` in the default target directory), then reports flash and stack budgets.
-- `cargo xtask lcm-size` links all six profiles (`pintv`, `xrv`, `gtv`, `adv-p42a`, `adv-dg40`, `adv2`) against `budget.ld` for size measurements. These images are for analysis only.
+- `cargo vesc size -p lcm-fw` links all six profiles (`pintv`, `xrv`, `gtv`, `adv-p42a`, `adv-dg40`, `adv2`) against `budget.ld` for firmware size measurements (not stack; use `cargo xtask lcm` for stack budgets). These images are for analysis only.
 
 ## Build the bridge or update hardware
 
-`cargo vescpkg build -p lcm-bridge` produces the BLE-to-UART bridge package
+`cargo vesc build -p lcm-bridge` produces the BLE-to-UART bridge package
 for the VESC controller. The HK32 runs the separate firmware images above.
 
 All commands above run without a device. Treat `cargo xtask lcm-ota` and
@@ -177,7 +183,8 @@ lcm-protocol      Dual-slot layout, recovery frames, CRC-16/XMODEM, host HMAC (u
 cargo fmt --all --check
 cargo clippy -p hk32f030m --target thumbv6m-none-eabi -- -D warnings -W clippy::pedantic
 cargo clippy -p lcm-fw --target thumbv6m-none-eabi --features pintv -- -D warnings
-cargo test -p lcm-fw --features emulator --test emulator
+cargo vesc emulate -p lcm-fw
+cargo test --locked -p hk32f030m -p lcm-core -p lcm-protocol -p lcm-fw
 cargo xtask doc-all
 cargo doc -p hk32f030m --target thumbv6m-none-eabi --no-deps
 ```

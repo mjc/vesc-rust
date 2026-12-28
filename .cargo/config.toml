@@ -1,5 +1,6 @@
 [alias]
 xtask = "run --package xtask --"
+vesc = "run --quiet --package xtask -- vesc"
 vescpkg = "run --quiet --package cargo-vescpkg --"
 
 [target.thumbv7em-none-eabihf]

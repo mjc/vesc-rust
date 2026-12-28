@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod vesc;
+
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
 const CLIPPY_PEDANTIC_FLAGS: &[&str] = &["-D", "warnings", "-W", "clippy::pedantic"];
@@ -124,6 +126,7 @@ Tasks:
   package-examples             build all representative example packages
   fob-production-loc [ARGS...] count Float Out Boy production Rust LOC via tools/fob-production-rust
   deploy [-p PKG] [--device N|--address A]  build and deploy a package (default: float-out-boy)
+  vesc <CMD> [ARGS...]         ergonomic offline shortcut entrypoint for `cargo vesc`
   clean                        cargo clean"
     );
 }
@@ -322,6 +325,7 @@ enum Task {
     PackageExamples,
     FobProductionLoc(Vec<String>),
     Deploy(DeployInvocation),
+    Vesc(Vec<String>),
 }
 
 fn parse_args(args: &[String]) -> Result<Task, String> {
@@ -372,6 +376,7 @@ fn parse_args(args: &[String]) -> Result<Task, String> {
         "package-examples" => no_args(name, rest, Task::PackageExamples),
         "fob-production-loc" => Ok(Task::FobProductionLoc(rest.to_vec())),
         "deploy" => parse_deploy(rest).map(Task::Deploy),
+        "vesc" => Ok(Task::Vesc(rest.to_vec())),
         other => Err(format!(
             "unknown xtask `{other}` (run `cargo xtask --help`)"
         )),
@@ -545,6 +550,7 @@ fn execute_task(task: Task) -> Result<(), String> {
         Task::PackageExamples => run_package_examples(&repo_root()?),
         Task::FobProductionLoc(args) => run_fob_production_loc(&repo_root()?, &args),
         Task::Deploy(invocation) => run_deploy(&repo_root()?, invocation),
+        Task::Vesc(args) => vesc::run(&repo_root()?, &args),
     }
 }
 

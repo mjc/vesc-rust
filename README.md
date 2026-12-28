@@ -10,22 +10,34 @@ From the repository root, run `direnv allow` to load the Nix environment
 or enter it with `nix develop`. The [Cargo aliases](.cargo/config.toml) run
 the tools from this checkout. No separate CLI installation is needed.
 
+`cargo vesc` is the checkout-only alias for packages and the LCM firmware.
+`cargo vescpkg` stays the package tool, and `cargo xtask` runs repo gates.
+
 ```sh
-cargo vescpkg doctor
-cargo vescpkg --help
+cargo vesc doctor
+cargo vesc --help
 ```
 
 Pick a row. These commands work without a connected device.
 
 | Project | Test on the host | Build and audit |
 | --- | --- | --- |
-| [Keel](crates/keel/README.md) | `cargo test -p keel --lib tests::braking` | `cargo vescpkg build -p keel` |
-| [Float Out Boy](crates/float-out-boy/README.md) | `cargo test -p float-out-boy` | `cargo vescpkg build -p float-out-boy` |
-| [LCM bridge on the ESC](crates/lcm-bridge/src/lib.rs) | `cargo test -p lcm-bridge --test ota` | `cargo vescpkg build -p lcm-bridge` |
-| [LCM firmware on the HK32](crates/lcm-fw/README.md) | `cargo xtask lcm-sim` | `cargo xtask lcm-build --board adv2` |
+| [Keel](crates/keel/README.md) | `cargo vesc test -p keel tests::braking` | `cargo vesc build -p keel` |
+| [Float Out Boy](crates/float-out-boy/README.md) | `cargo vesc test -p float-out-boy` | `cargo vesc build -p float-out-boy` |
+| [LCM bridge on the ESC](crates/lcm-bridge/src/lib.rs) | `cargo vesc test -p lcm-bridge` | `cargo vesc build -p lcm-bridge` |
+| [LCM firmware on the HK32](crates/lcm-fw/README.md) | `cargo vesc test -p lcm-fw` | `cargo vesc build -p lcm-fw --board adv2` |
 
-For PintV, use `--board pintv`. In the simulator, type `ride`, `standby`
-or `help`. To watch a scripted tour, run `cargo xtask lcm-sim --demo`.
+`cargo vesc test -p NAME [filter]` runs host tests for one crate. For
+`lcm-fw` only (there is no emulation for other projects):
+
+```sh
+cargo vesc sim -p lcm-fw           # interactive; add --demo for a scripted tour
+cargo vesc emulate -p lcm-fw       # Unicorn firmware tests
+cargo vesc size -p lcm-fw          # six linked firmware size budgets
+```
+
+For PintV firmware builds, pass `--board pintv`. In the simulator, type
+`ride`, `standby` or `help`.
 
 ## Inspect a package
 
@@ -33,15 +45,17 @@ or `help`. To watch a scripted tour, run `cargo xtask lcm-sim --demo`.
 exact file, even with a custom `CARGO_TARGET_DIR`.
 
 ```sh
-archive=$(cargo vescpkg build -p keel)
-cargo vescpkg inspect "$archive"
-cargo vescpkg size -p keel
+archive=$(cargo vesc build -p keel)
+cargo vesc inspect "$archive"
+cargo vesc size -p keel
 ```
 
-Inside a package directory, `build`, `check`, `audit` and `size` infer the
-package from Cargo metadata. At the workspace root, use `-p` to choose one.
-Run `cargo vescpkg --local keel --help` or `cargo vescpkg --local fob --help`
-to explore the [package companions](docs/package-commands.md).
+Inside a package directory, `cargo vesc build` and `size` (as well as
+`cargo vescpkg` `build`, `check`, `audit` and `size`) infer the package from
+Cargo metadata. At the workspace root, use `-p` to choose one. For local
+companion help, run `cargo vesc --local keel --help`; see the
+[package companions](docs/package-commands.md) for full `cargo vescpkg`
+commands.
 
 **Deploy replaces the installed package.** Read the
 [device command reference](docs/cargo-vescpkg-command.md) before installing
