@@ -83,8 +83,16 @@ pub(super) fn run_doctor(args: DoctorArgs) -> ExitCode {
             };
             println!("  [{status}] {}: {}", check.name, check.detail);
         }
+        if !report.ok {
+            println!(
+                "  In the SDK checkout, activate the project environment with `nix develop` and retry."
+            );
+        }
         if report.companions.is_empty() {
             println!("  companions: none found on PATH");
+            println!(
+                "  From the workspace, try `cargo vescpkg --local keel --help` or `cargo vescpkg --local fob --help`."
+            );
         } else {
             let names = report
                 .companions

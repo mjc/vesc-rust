@@ -83,7 +83,7 @@ pub(super) fn run_deploy(command: DeployArgs) -> ExitCode {
     }
 }
 
-pub(super) fn run_build(args: BuildArgs) -> ExitCode {
+pub(super) fn run_build(args: BuildArgs<false>) -> ExitCode {
     let plan = PackageBuildPlan::from_build_args(args);
     match build_package(&plan) {
         Ok(path) => {
@@ -97,7 +97,7 @@ pub(super) fn run_build(args: BuildArgs) -> ExitCode {
     }
 }
 
-pub(super) fn run_check(args: BuildArgs) -> ExitCode {
+pub(super) fn run_check(args: BuildArgs<false>) -> ExitCode {
     let plan = PackageBuildPlan::from_build_args(args);
     match build_package(&plan) {
         Ok(path) => {
@@ -289,7 +289,7 @@ impl PackageBuildPlan {
         Self::InspectArchive(path)
     }
 
-    fn from_build_args(args: BuildArgs) -> Self {
+    fn from_build_args<const EXPLICIT: bool>(args: BuildArgs<EXPLICIT>) -> Self {
         Self::from_selection(
             args.package,
             args.manifest_path,
@@ -311,24 +311,6 @@ impl PackageBuildPlan {
         )
     }
 
-    fn from_size_report_selection(
-        package: String,
-        manifest_path: Option<PathBuf>,
-        target: String,
-        profile: String,
-        features: Option<String>,
-        compression: crate::package_format::PackageCompression,
-    ) -> Self {
-        Self::from_selection(
-            package,
-            manifest_path,
-            target,
-            profile,
-            features,
-            compression,
-        )
-    }
-
     fn from_size_report_input(
         input: SizeReportInput,
         compression: crate::package_format::PackageCompression,
@@ -345,7 +327,7 @@ impl PackageBuildPlan {
                 features,
                 build,
             } => (
-                Self::from_size_report_selection(
+                Self::from_selection(
                     package,
                     manifest_path,
                     target,
@@ -359,7 +341,7 @@ impl PackageBuildPlan {
     }
 
     fn from_selection(
-        package: String,
+        package: Option<String>,
         manifest_path: Option<PathBuf>,
         target: String,
         profile: String,

@@ -7,7 +7,7 @@ use crate::cli::{BuildArgs, Command, ElfAuditArgs, SizeReportInput};
 
 fn selected_args() -> BuildArgs {
     BuildArgs {
-        package: "vesc-rust-poc".to_owned(),
+        package: Some("vesc-rust-poc".to_owned()),
         manifest_path: Some(PathBuf::from("Cargo.toml")),
         target: "thumbv7em-none-eabihf".to_owned(),
         profile: "release".to_owned(),
@@ -54,7 +54,7 @@ fn build_deploy_control_loop_deploy_and_size_report_share_the_build_selection() 
         panic!("expected Cargo package selection");
     };
     assert!(should_build);
-    let size_report = PackageBuildPlan::from_size_report_selection(
+    let size_report = PackageBuildPlan::from_selection(
         package,
         manifest_path,
         target,
@@ -75,7 +75,7 @@ fn build_deploy_control_loop_deploy_and_size_report_share_the_build_selection() 
 #[test]
 fn elf_audit_uses_the_shared_package_selection_plan() {
     let audit = ElfAuditArgs {
-        package: "vesc-rust-poc".to_owned(),
+        package: Some("vesc-rust-poc".to_owned()),
         manifest_path: Some(PathBuf::from("tools/Cargo.toml")),
         elf: None,
         target: "thumbv7em-none-eabihf".to_owned(),
@@ -260,7 +260,7 @@ fn watch_snapshot_tracks_package_inputs_and_ignores_generated_targets() {
 #[test]
 fn invalid_package_resolution_fails_without_device_access() {
     let mut args = selected_args();
-    args.package = "package-that-does-not-exist".to_owned();
+    args.package = Some("package-that-does-not-exist".to_owned());
     let plan = PackageBuildPlan::from_build_args(args);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
 

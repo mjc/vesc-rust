@@ -28,7 +28,16 @@ mod tests;
 #[command(
     name = "cargo-vescpkg",
     bin_name = "cargo vescpkg",
-    about = "Build, install, and probe Rust VESC packages; run installed companions or select workspace companions with --local <namespace>",
+    about = "Build, audit, install, and probe Rust VESC packages without VESC Tool",
+    after_help = "\
+From the workspace root:
+  cargo vescpkg doctor
+  cargo vescpkg build -p keel
+  cargo vescpkg size -p keel
+  cargo vescpkg --local keel --help
+
+Inside a VESC package, omit -p for build, check, audit and size.
+Deploy replaces the installed package. Use run to start or stop it without uploading.",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -38,36 +47,59 @@ struct Cli {
 
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 enum Command {
-    /// List external companions available on PATH without running them.
+    /// List vescpkg-* companions on PATH without running them (offline).
+    #[command(display_order = 13)]
     Extensions(ExtensionsArgs),
-    /// Check host Rust, ARM toolchain, and companion readiness without touching hardware.
+    /// Check host Rust, ARM toolchain, and companion readiness (offline).
+    #[command(display_order = 12)]
     Doctor(doctor::DoctorArgs),
-    /// Discover nearby VESC BLE and USB serial devices.
+    /// Discover nearby VESC BLE and USB serial devices (read-only).
+    #[command(display_order = 40)]
     Scan(discovery::ScanArgs),
-    /// Compile, audit, assemble, and validate a package artifact.
-    Check(BuildArgs),
-    Build(BuildArgs),
-    #[command(name = "elf-audit", visible_alias = "audit")]
+    /// Compile, audit, assemble, and validate a package artifact (offline).
+    #[command(display_order = 20)]
+    Check(BuildArgs<false>),
+    /// Build and audit a package, then print the archive path (offline).
+    #[command(display_order = 21)]
+    Build(BuildArgs<false>),
+    /// Audit an ARM ELF32 binary for layout, relocations, and stack rules (offline).
+    #[command(name = "elf-audit", visible_alias = "audit", display_order = 22)]
     ElfAudit(ElfAuditArgs),
-    #[command(name = "size-report", visible_alias = "size")]
+    /// Report ELF section, symbol, and `.vescpkg` archive sizes (offline).
+    #[command(name = "size-report", visible_alias = "size", display_order = 23)]
     SizeReport(SizeReportArgs),
-    /// Rebuild a Cargo package after its inputs change.
+    /// Rebuild on input changes; install on a device only with --auto-install.
+    #[command(display_order = 26)]
     Watch(WatchArgs),
-    /// Validate and summarize a `.vescpkg` archive without connecting to a device.
+    /// Validate and summarize a `.vescpkg` archive (offline).
+    #[command(display_order = 24)]
     Inspect(InspectArgs),
-    /// Create a new Rust VESC package from a built-in native template (`minimal`, `monitor`, or `worker`).
+    /// Create a Rust VESC package from a template: minimal, monitor, worker (offline).
+    #[command(display_order = 10)]
     New(init::NewArgs),
-    /// Initialize a Rust VESC package scaffold in an existing directory without overwriting files.
+    /// Add a package scaffold to an existing directory without overwriting (offline).
+    #[command(display_order = 11)]
     Init(init::InitArgs),
-    #[command(name = "package-pack")]
+    /// Pack a `pkgdesc.qml` descriptor and assets into a `.vescpkg` archive (offline).
+    #[command(name = "package-pack", display_order = 25)]
     PackagePack(PackagePackArgs),
+    /// Play one short FOC-audio beep via the installed loopback package (device).
+    #[command(display_order = 51)]
     AudioBeep(DeviceArgs),
-    #[command(name = "loopback")]
+    /// Probe the installed loopback package and check responses (device).
+    #[command(name = "loopback", display_order = 50)]
     Probe(DeviceArgs),
+    /// Send package app-data bytes (alias: `device message app-data`).
+    #[command(display_order = 60)]
     CustomAppData(CustomAppDataArgs),
+    /// Read raw custom-config bytes (alias: `device config custom read`).
+    #[command(display_order = 61)]
     CustomConfig(CustomConfigArgs),
+    /// Read odometer and uptime (alias: `device firmware values`).
+    #[command(display_order = 62)]
     FirmwareValues(DeviceArgs),
-    /// Stream read-only firmware IMU and wheel observations to a new CSV.
+    /// Stream read-only IMU and setup samples to a new CSV (device).
+    #[command(display_order = 42)]
     MotionLog {
         #[command(flatten)]
         device: DeviceArgs,
@@ -76,19 +108,35 @@ enum Command {
         #[arg(long, default_value = "100")]
         samples: NonZeroU16,
     },
+    /// Read or update firmware IMU gains (alias: `device config imu`).
+    #[command(display_order = 63)]
     FirmwareImu(FirmwareImuArgs),
+    /// Read LispBM runtime statistics (alias: `device firmware lisp-stats`).
+    #[command(display_order = 64)]
     LispStats(DeviceArgs),
-    #[command(name = "qml-read")]
+    /// Read and verify QML App UI bytes (alias: `device qml read`).
+    #[command(name = "qml-read", display_order = 65)]
     QmlRead(QmlReadArgs),
-    #[command(name = "control-loop")]
+    /// Probe the installed control-loop package for timing (device).
+    #[command(name = "control-loop", display_order = 52)]
     ControlLoopProbe(DeviceArgs),
-    #[command(name = "control-loop-deploy")]
+    /// Build, install, and probe the control-loop package (device).
+    #[command(name = "control-loop-deploy", display_order = 53)]
     ControlLoopDeploy(DeployArgs),
+    /// Run CAN, config, firmware, message, monitor, profile, and QML commands.
+    #[command(display_order = 41)]
     Device(DeviceCliArgs),
+    /// Install an existing `.vescpkg` archive on a device and request start.
+    #[command(display_order = 31)]
     PackageInstall(PackageInstallArgs),
-    /// Explicitly start or stop the installed LispBM package.
+    /// Start or stop the installed LispBM package without uploading (device).
+    #[command(display_order = 32)]
     Run(PackageRunArgs),
+    /// Stop and erase installed package data from a device.
+    #[command(display_order = 33)]
     ErasePackage(PackageEraseArgs),
+    /// Build a Cargo package and install it on a device (replaces package).
+    #[command(display_order = 30)]
     Deploy(DeployArgs),
 }
 
@@ -118,13 +166,17 @@ struct DeviceCliArgs {
 enum DeviceCommand {
     /// Discover CAN-connected VESC nodes via the local bridge controller.
     Can(can::DeviceCanArgs),
+    /// Export, inspect, patch, import, or verify firmware and custom configs.
     Config(DeviceConfigArgs),
+    /// Read firmware identity, setup values, and LispBM runtime stats.
     Firmware(DeviceFirmwareArgs),
+    /// Send package app-data bytes or raw VESC protocol commands.
     Message(DeviceMessageArgs),
     /// Stream read-only firmware setup values as a table, JSONL, or CSV.
     Monitor(DeviceMonitorArgs),
     /// Manage saved user-owned VESC device profiles (add, rename, remove, list, show, resolve).
     Profile(profiles::DeviceProfileArgs),
+    /// Read and verify the installed QML App UI.
     Qml(DeviceQmlArgs),
 }
 
@@ -173,7 +225,9 @@ enum DeviceConfigCommand {
     /// Export, inspect, patch, import, or verify durable firmware `app_configuration`.
     #[command(name = "appconf", visible_alias = "app")]
     AppConf(appconf::DeviceAppConfArgs),
+    /// Read firmware IMU gains, or update them with --set-live [--store].
     Imu(FirmwareImuArgs),
+    /// Read raw bytes from indexed firmware custom configs.
     Custom(DeviceCustomConfigArgs),
 }
 
@@ -229,6 +283,7 @@ struct DeviceQmlArgs {
 
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 enum DeviceQmlCommand {
+    /// Read and verify QML App UI metadata and bytes from a device.
     Read(QmlReadArgs),
 }
 
@@ -259,9 +314,10 @@ struct ExtensionsArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 #[group(skip)]
-struct BuildArgs {
-    #[arg(short = 'p', long)]
-    package: String,
+struct BuildArgs<const EXPLICIT: bool = true> {
+    /// Cargo package name. Required for deploy and watch.
+    #[arg(short = 'p', long, required = EXPLICIT)]
+    package: Option<String>,
     #[arg(long)]
     manifest_path: Option<PathBuf>,
     #[arg(long, default_value = "thumbv7em-none-eabihf")]
@@ -308,8 +364,9 @@ struct FirmwareImuArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 struct ElfAuditArgs {
-    #[arg(short = 'p', long, default_value = "float-out-boy")]
-    package: String,
+    /// Cargo package name. Defaults to the current VESC package.
+    #[arg(short = 'p', long)]
+    package: Option<String>,
     #[arg(long)]
     manifest_path: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["manifest_path", "features", "target", "profile"])]
@@ -328,8 +385,9 @@ struct ElfAuditArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 struct SizeReportArgs {
-    #[arg(short = 'p', long, default_value = "float-out-boy")]
-    package: String,
+    /// Cargo package name. Defaults to the current VESC package.
+    #[arg(short = 'p', long)]
+    package: Option<String>,
     #[arg(long, conflicts_with_all = ["elf", "vescpkg"])]
     manifest_path: Option<PathBuf>,
     #[arg(long, default_value = "thumbv7em-none-eabihf")]
@@ -380,7 +438,7 @@ pub(super) enum ExplicitArtifacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SizeReportInput {
     PackageBuild {
-        package: String,
+        package: Option<String>,
         manifest_path: Option<PathBuf>,
         target: String,
         profile: String,
@@ -421,15 +479,15 @@ impl SizeReportArgs {
                     .to_owned(),
             ),
             (Some(path), None) => Ok(SizeReportInput::Explicit {
-                package,
+                package: package.unwrap_or_default(),
                 artifacts: ExplicitArtifacts::Elf(path),
             }),
             (None, Some(path)) => Ok(SizeReportInput::Explicit {
-                package,
+                package: package.unwrap_or_default(),
                 artifacts: ExplicitArtifacts::Vescpkg(path),
             }),
             (Some(elf), Some(vescpkg)) => Ok(SizeReportInput::Explicit {
-                package,
+                package: package.unwrap_or_default(),
                 artifacts: ExplicitArtifacts::ElfAndVescpkg { elf, vescpkg },
             }),
         }

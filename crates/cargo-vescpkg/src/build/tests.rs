@@ -39,7 +39,7 @@ fn package_watch_roots_include_workspace_metadata_and_selected_local_crate() {
     let expected_workspace = root.canonicalize().expect("workspace root");
     let expected_package = manifest_dir.canonicalize().expect("package root");
     let options = BuildOptions {
-        package: "cargo-vescpkg".to_owned(),
+        package: Some("cargo-vescpkg".to_owned()),
         manifest_path: None,
         target: VESC_TARGET.to_owned(),
         profile: "release".to_owned(),
@@ -392,7 +392,7 @@ fn staticlib_build_uses_cargo_rustc_without_overriding_configured_flags() {
         deny_panic: false,
     };
     let options = BuildOptions {
-        package: "fixture".to_owned(),
+        package: Some("fixture".to_owned()),
         manifest_path: None,
         target: VESC_TARGET.to_owned(),
         profile: "release".to_owned(),
@@ -435,7 +435,7 @@ fn binary_build_uses_pic_for_the_selected_cargo_target() {
         deny_panic: false,
     };
     let options = BuildOptions {
-        package: "fixture".to_owned(),
+        package: Some("fixture".to_owned()),
         manifest_path: None,
         target: VESC_TARGET.to_owned(),
         profile: "release".to_owned(),
@@ -584,7 +584,7 @@ fn staged_artifacts_stamp_requires_matching_elf_and_options() {
     fs::write(&elf_path, b"elf-v1").expect("write elf");
 
     let options = BuildOptions {
-        package: "pkg".to_owned(),
+        package: Some("pkg".to_owned()),
         manifest_path: None,
         target: "thumbv7em-none-eabihf".to_owned(),
         profile: "release".to_owned(),
@@ -660,7 +660,7 @@ fn package_elf_prefers_verified_nested_build_over_stale_direct_build() {
     fs::write(&elf_path, b"elf-bytes").expect("write elf");
 
     let options = BuildOptions {
-        package: "pkg".to_owned(),
+        package: Some("pkg".to_owned()),
         manifest_path: None,
         target: VESC_TARGET.to_owned(),
         profile: "release".to_owned(),
@@ -692,7 +692,7 @@ fn nested_build_script_command_isolates_target_dir_and_rustflags() {
         deny_panic: false,
     };
     let options = BuildOptions {
-        package: "keel".to_owned(),
+        package: Some("keel".to_owned()),
         manifest_path: None,
         target: VESC_TARGET.to_owned(),
         profile: "release".to_owned(),
