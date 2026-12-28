@@ -12,6 +12,7 @@ const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
 const CLIPPY_PEDANTIC_FLAGS: &[&str] = &["-D", "warnings", "-W", "clippy::pedantic"];
 const PEDANTIC_PACKAGES: &[&str] = &[
+    "hk32f030m",
     "refloat-protocol",
     "vesc-protocol",
     "vescpkg-derive",

@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 lcm-protocol = { path = "../lcm-protocol" }
+vesc-protocol = { path = "../vesc-protocol" }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true

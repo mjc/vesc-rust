@@ -1,7 +1,7 @@
 //! BLE OTA updater via the `lcm-bridge` VESC package running on the ESC.
 
 use anyhow::{Context, Result, bail, ensure};
-use lcm_protocol::recovery::{PAGE_SIZE, SLOT_SIZE, Slots};
+use lcm_protocol::recovery::{BENCH_REBOOT_FRAME, PAGE_SIZE, SLOT_SIZE, Slots};
 use std::{
     thread,
     time::{Duration, Instant},
@@ -14,8 +14,6 @@ const CMD_OTA_BEGIN: u8 = 0x10;
 const CMD_OTA_PAGE: u8 = 0x11;
 const CMD_OTA_ARM: u8 = 0x12;
 const CMD_OTA_STATUS: u8 = 0x13;
-
-const BENCH_REBOOT_FRAME: [u8; 10] = [2, 5, 36, 0xf5, b'P', b'V', 0xfe, 0x56, 0xbc, 3];
 
 const OTA_STATE_ARMED: u8 = 2;
 const OTA_STATE_SENDING: u8 = 3;

@@ -79,16 +79,10 @@ pub use lcm_protocol::crc;
 
 #[inline(always)]
 fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
-    let [2, len, rest @ .., 3] = frame else {
-        return Err(Error::Frame);
-    };
-    let n = usize::from(*len);
-    // CRC-16/XMODEM (init 0, no final XOR) yields 0 over payload || crc_be iff
-    // the trailing big-endian checksum matches crc(payload).
-    if frame.len() > MAX_FRAME || n + 2 != rest.len() || crc(rest) != 0 {
+    if frame.len() > MAX_FRAME {
         return Err(Error::Frame);
     }
-    Ok(&rest[..n])
+    vesc_protocol::parse_short_frame(frame).ok_or(Error::Frame)
 }
 
 #[inline(always)]
@@ -221,12 +215,7 @@ fn values(body: &[u8]) -> Result<Telemetry, Error> {
 }
 
 const fn finish(frame: &mut [u8]) {
-    let (header, rest) = frame.split_at_mut(2);
-    let (body, tail) = rest.split_at_mut(rest.len() - 3);
-    header[0] = 2;
-    header[1] = body.len() as u8;
-    let [hi, lo] = crc(body).to_be_bytes();
-    tail.copy_from_slice(&[hi, lo, 3]);
+    assert!(vesc_protocol::seal_short_frame(frame));
 }
 
 // All poll requests are constant. Store complete frames in flash, including

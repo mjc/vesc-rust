@@ -1325,6 +1325,7 @@ version = "0.1.0"
 dependencies = [
  "lcm-protocol",
  "proptest",
+ "vesc-protocol",
  "vescpkg-client",
 ]
 
@@ -1333,10 +1334,10 @@ name = "lcm-flash"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bitflags 2.13.2",
  "clap",
  "getrandom",
  "hex",
+ "hk32f030m",
  "ihex",
  "lcm-protocol",
  "probe-rs",
@@ -1357,15 +1358,19 @@ name = "lcm-fw"
 version = "0.1.0"
 dependencies = [
  "embedded-hal 1.0.0",
+ "embedded-io",
+ "hk32f030m",
  "lcm-core",
  "lcm-protocol",
  "unicorn-engine",
+ "vesc-protocol",
 ]
 
 [[package]]
 name = "lcm-protocol"
 version = "0.1.0"
 dependencies = [
+ "hk32f030m",
  "hmac",
  "sha2",
  "vesc-protocol",

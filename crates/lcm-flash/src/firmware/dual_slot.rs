@@ -7,18 +7,15 @@ use lcm_protocol::recovery::{
     APP_BODY_SIZE, KEY_OFFSET, Key, MANIFEST_HEADER_LEN, PAGE_SIZE, SLOT_SIZE, SLOTS_BASE, Slots,
     VECTORS_LEN, package_slot, provisioned, selected, slot_base,
 };
+pub use lcm_protocol::recovery::{APP_MARKER, LOADER_MARKER};
 use vesc_protocol::LeReader;
 
 const SLOT_B_OFFSET: usize = LOADER_SIZE + SLOT_SIZE;
 /// Byte length of the loader/app identity marker immediately following the vector table.
-pub const MARKER_LEN: usize = 8;
+pub const MARKER_LEN: usize = LOADER_MARKER.len();
 /// Byte offset where executable Thumb code begins after the vectors and marker.
 pub const CODE_OFFSET: usize = VECTORS_LEN + MARKER_LEN;
 const MIN_IMAGE_LEN: usize = CODE_OFFSET + 2;
-/// Identity marker embedded in dual-slot loader binaries (retained for compatibility).
-pub const LOADER_MARKER: &[u8; MARKER_LEN] = b"PVLDR001";
-/// Identity marker embedded in dual-slot application binaries (retained for compatibility).
-pub const APP_MARKER: &[u8; MARKER_LEN] = b"PVAPP001";
 
 const _: () = assert!(KEY_OFFSET == LOADER_SIZE - 32);
 #[allow(clippy::cast_possible_truncation)]

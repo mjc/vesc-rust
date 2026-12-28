@@ -32,8 +32,7 @@ use hmac::{Hmac, Mac};
 #[cfg(not(target_os = "none"))]
 use sha2::Sha256;
 
-/// Start address of HK32F030MF4P6 main flash.
-pub const FLASH_BASE: u32 = 0x0800_0000;
+pub use hk32f030m::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, VECTORS_LEN};
 /// Size of the loader region preceding application slot A (8 KiB).
 pub const LOADER_SIZE: usize = 8192;
 /// Base address of application slot A (immediately after the 8 KiB loader).
@@ -41,19 +40,11 @@ pub const LOADER_SIZE: usize = 8192;
 pub const SLOTS_BASE: u32 = FLASH_BASE + LOADER_SIZE as u32;
 /// Size of each of the two independently linked application slots (4 KiB).
 pub const SLOT_SIZE: usize = 4096;
-/// Total HK32F030MF4P6 main flash size: loader plus two application slots (16 KiB).
-pub const FLASH_SIZE: usize = LOADER_SIZE + 2 * SLOT_SIZE;
-/// Size of one HK32F030M flash erase/program page (128 bytes).
-pub const PAGE_SIZE: usize = 128;
 /// Maximum application image length inside a slot, including its vector table.
 /// The final [`PAGE_SIZE`] bytes of each slot hold the manifest page.
 pub const APP_BODY_SIZE: usize = SLOT_SIZE - PAGE_SIZE;
 /// Byte offset of the 32-byte device key at the end of the loader region.
 pub const KEY_OFFSET: usize = LOADER_SIZE - 32;
-/// Initial main stack pointer at the top of the 2 KiB HK32F030M SRAM.
-pub const INITIAL_MSP: u32 = 0x2000_0800;
-/// Length in bytes of the Cortex-M0 vector table (48 words).
-pub const VECTORS_LEN: usize = 192;
 /// Minimum valid application length: vector table plus one 16-bit Thumb instruction.
 pub const MIN_APP_LEN: usize = VECTORS_LEN + 2;
 /// Length of the fixed manifest header fields before the HMAC tag.
@@ -61,15 +52,31 @@ pub(crate) const MANIFEST_FIELDS_LEN: usize = 20;
 /// Total host manifest header length including the 32-byte HMAC-SHA256 tag.
 pub const MANIFEST_HEADER_LEN: usize = MANIFEST_FIELDS_LEN + 32;
 /// VESC short-frame start delimiter (`0x02`).
-pub const FRAME_START: u8 = 2;
+pub const FRAME_START: u8 = vesc_protocol::SHORT_FRAME_START;
 /// VESC short-frame end delimiter (`0x03`).
-pub const FRAME_END: u8 = 3;
+pub const FRAME_END: u8 = vesc_protocol::SHORT_FRAME_END;
 /// Total wire length of a loader page-request frame.
 pub const REQUEST_LEN: usize = 16;
 /// Total wire length of a host page-response frame (`REQUEST_LEN` + page + 32-byte HMAC tag).
 pub const RESPONSE_LEN: usize = REQUEST_LEN + PAGE_SIZE + 32;
 /// Total wire length of the loader's commit-completion frame (`REQUEST_LEN` + 32 zero/tag bytes).
 pub const CONFIRM_LEN: usize = REQUEST_LEN + 32;
+/// Identity marker embedded immediately after `.vectors` in dual-slot loader binaries.
+pub const LOADER_MARKER: &[u8; 8] = b"PVLDR001";
+/// Identity marker embedded immediately after `.vectors` in dual-slot application binaries.
+pub const APP_MARKER: &[u8; 8] = b"PVAPP001";
+/// Page index carried in the loader's commit-completion (`CONFIRM`) frame.
+pub const DONE_PAGE_INDEX: u8 = 0xff;
+/// Wire prefix for recovery request, response, and confirmation frames.
+/// Original `PV` tag retained for wire compatibility with deployed loaders.
+pub const FRAME_PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
+/// Bench-only UART frame instructing a `bench-ota` app to perform a soft reset
+/// into the loader (`[0x02, 5, 36, 0xf5, b'P', b'V', 0xfe, crc_hi, crc_lo, 0x03]`).
+pub const BENCH_REBOOT_FRAME: [u8; 10] = {
+    let mut frame = [0, 0, 36, 0xf5, b'P', b'V', 0xfe, 0, 0, 0];
+    assert!(vesc_protocol::seal_short_frame(&mut frame));
+    frame
+};
 #[allow(clippy::cast_possible_truncation)]
 const MANIFEST_PAGE_INDEX: u8 = (APP_BODY_SIZE / PAGE_SIZE) as u8;
 // Keep only the required manifest header fields in RAM between polls. The
@@ -80,13 +87,10 @@ const MANIFEST_LEN: usize = MANIFEST_FIELDS_LEN;
 #[cfg(not(target_os = "none"))]
 const MANIFEST_LEN: usize = MANIFEST_HEADER_LEN;
 const COMMIT_CRC_OFFSET: usize = PAGE_SIZE - 2;
-const DONE_PAGE_INDEX: u8 = 0xff;
-// Original `PV` tag retained for wire compatibility with deployed loaders.
-const FRAME_PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
 // Original `PINTV001` magic retained for wire compatibility with deployed loaders.
 const MANIFEST_MAGIC: &[u8; 8] = b"PINTV001";
 
-const _: () = assert!(FLASH_SIZE == 16_384);
+const _: () = assert!(FLASH_SIZE == LOADER_SIZE + 2 * SLOT_SIZE);
 const _: () = assert!(APP_BODY_SIZE / PAGE_SIZE <= u8::MAX as usize);
 
 #[cfg(not(target_os = "none"))]
@@ -248,24 +252,13 @@ pub fn fallback(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
 }
 
 #[inline(never)]
-#[allow(clippy::cast_possible_truncation)]
 fn seal_frame(frame: &mut [u8]) {
-    let end = frame.len() - 3;
-    frame[0] = FRAME_START;
-    frame[1] = (end - 2) as u8;
-    let crc = crate::crc(&frame[2..end]);
-    frame[end] = (crc >> 8) as u8;
-    frame[end + 1] = crc as u8;
-    frame[end + 2] = FRAME_END;
+    let _ = vesc_protocol::seal_short_frame(frame);
 }
 
 #[cfg(not(target_os = "none"))]
 fn is_valid_frame(frame: &[u8]) -> bool {
-    let end = frame.len() - 3;
-    frame[0] == FRAME_START
-        && usize::from(frame[1]) == end - 2
-        && frame[end + 2] == FRAME_END
-        && crate::crc(&frame[2..end]) == u16::from_be_bytes([frame[end], frame[end + 1]])
+    vesc_protocol::parse_short_frame(frame).is_some()
 }
 
 /// Physical slot storage with single-page replacement only (no chip erase).

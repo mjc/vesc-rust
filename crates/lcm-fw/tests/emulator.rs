@@ -13,37 +13,38 @@ use std::{
     process::Command,
 };
 
-use lcm_protocol::{
-    crc,
-    recovery::{
-        CONFIRM_LEN, FLASH_BASE, FLASH_SIZE, INITIAL_MSP, KEY_OFFSET, Key, LOADER_SIZE,
-        REQUEST_LEN, SLOT_SIZE, SendStep, Sender, Slots, package_slot,
-    },
+use hk32f030m::{
+    FLASH_BASE, FLASH_CTRL_BASE, FLASH_SIZE, GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR,
+    GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, INITIAL_MSP, IWDG_BASE, IWDG_KEY_RELOAD,
+    IWDG_KEY_START, LOADER_PROTECTED, RCC_BASE, SRAM_BASE, USART1_BASE,
+    regs::{flash, rcc, usart1},
+};
+use lcm_protocol::recovery::{
+    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, KEY_OFFSET, Key, LOADER_SIZE, REQUEST_LEN,
+    SLOT_SIZE, SendStep, Sender, Slots, package_slot,
 };
 use unicorn_engine::{
     RegisterARM, Unicorn,
     unicorn_const::{Arch, ArmCpuModel, HookType, Mode, Prot},
 };
+use vesc_protocol::{SHORT_FRAME_OVERHEAD, seal_short_frame};
 
 const ROM: u64 = FLASH_BASE as u64;
-const RAM: u64 = 0x2000_0000;
-const IWDG: u64 = 0x4000_3000;
-const RCC_CR: u64 = 0x4002_1000;
-const RCC_CSR: u64 = 0x4002_1024;
-const FLASH: u64 = 0x4002_2000;
-const UART: u64 = 0x4001_3800;
-const GPIO: u64 = 0x4800_0000;
+const RAM: u64 = SRAM_BASE as u64;
+const IWDG: u64 = IWDG_BASE as u64;
+const RCC_CR: u64 = (RCC_BASE + rcc::CR) as u64;
+const RCC_CSR: u64 = (RCC_BASE + rcc::CSR) as u64;
+const FLASH: u64 = FLASH_CTRL_BASE as u64;
+const UART: u64 = USART1_BASE as u64;
+const GPIO: u64 = GPIO_BASE as u64;
 const TICK: u64 = 0xe000_e010;
 
 const TEST_KEY: Key = [0x42; 32];
 
 fn vesc_packet(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 5);
-    out.push(2);
-    out.push(u8::try_from(payload.len()).expect("short packet"));
-    out.extend_from_slice(payload);
-    out.extend_from_slice(&crc(payload).to_be_bytes());
-    out.push(3);
+    let mut out = vec![0u8; payload.len() + SHORT_FRAME_OVERHEAD];
+    out[2..2 + payload.len()].copy_from_slice(payload);
+    assert!(seal_short_frame(&mut out));
     out
 }
 
@@ -188,8 +189,8 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
         .unwrap_or(if cfg.update_images.is_some() { 4000 } else { 1 });
 
     let mut lckr = HashMap::new();
-    for reg in [GPIO + 0x1c, GPIO + 0x41c, GPIO + 0x81c, GPIO + 0xc1c] {
-        lckr.insert(reg, Vec::new());
+    for port in [GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE] {
+        lckr.insert(u64::from(port + GPIO_LCKR), Vec::new());
     }
 
     let state = EmuState {
@@ -241,15 +242,15 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
 
     put_u32(&mut cpu, RCC_CR, 3);
     if cfg.iwdg_reset {
-        put_u32(&mut cpu, RCC_CSR, 1 << 29);
+        put_u32(&mut cpu, RCC_CSR, rcc::CSR_IWDGRSTF);
     }
     put_u32(
         &mut cpu,
-        FLASH + 32,
+        FLASH + u64::from(flash::WRPR),
         if cfg.protected {
-            0xffff_0000
+            LOADER_PROTECTED
         } else {
-            0xffff_ffff
+            u32::MAX
         },
     );
 
@@ -267,20 +268,25 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                     5
                 };
                 put_u32(uc, addr, flag);
-            } else if addr == GPIO + 0x810 {
+            } else if addr == u64::from(GPIOC_BASE + GPIO_IDR) {
                 let idr = if st.ticks < st.held_ticks || st.polls > 25 {
                     0
                 } else {
                     8
                 };
                 put_u32(uc, addr, idr);
-            } else if addr == UART + 28 {
-                let sr = 0x80 | if st.rx.is_empty() { 0 } else { 32 };
+            } else if addr == UART + u64::from(usart1::ISR) {
+                let sr = usart1::ISR_TXE
+                    | if st.rx.is_empty() {
+                        0
+                    } else {
+                        usart1::ISR_RXNE
+                    };
                 put_u32(uc, addr, sr);
-            } else if addr == UART + 36 {
+            } else if addr == UART + u64::from(usart1::RDR) {
                 let byte = st.rx.pop_front().unwrap_or(0);
                 put_u32(uc, addr, u32::from(byte));
-            } else if addr == FLASH + 12 || addr == FLASH + 16 {
+            } else if addr == FLASH + u64::from(flash::SR) || addr == FLASH + u64::from(flash::CR) {
                 put_u32(uc, addr, 0);
             } else if let Some(seq) = st.lckr.get(&addr).cloned() {
                 st.lckr_read.insert(addr);
@@ -315,18 +321,23 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                     "stack/RAM overflow: addr={addr:#x} min_sp={:#x}",
                     st.min_sp
                 );
-            } else if addr == RCC_CSR && (val32 & (1 << 24) != 0) {
+            } else if addr == RCC_CSR && (val32 & rcc::CSR_RMVF != 0) {
                 uc.get_data_mut().csr_cleared = true;
             } else if addr == IWDG {
                 let st = uc.get_data_mut();
-                if (ROM..ROM + 8192).contains(&pc_now) && val32 == 0xcccc {
+                if (ROM..ROM + 8192).contains(&pc_now) && val32 == IWDG_KEY_START {
                     st.iwdg_enabled = true;
                 } else if (ROM + 8192..ROM + 16_384).contains(&pc_now) {
-                    assert_eq!(val32, 0xaaaa, "app wrote unexpected IWDG key {val32:#x}");
+                    assert_eq!(
+                        val32, IWDG_KEY_RELOAD,
+                        "app wrote unexpected IWDG key {val32:#x}"
+                    );
                     st.iwdg_pets += 1;
                 }
-            } else if addr == FLASH + 16 && val32 == 0x42 {
-                let dest = u64::from(read_u32(uc, FLASH + 20));
+            } else if addr == FLASH + u64::from(flash::CR)
+                && val32 == (flash::CR_PER | flash::CR_STRT)
+            {
+                let dest = u64::from(read_u32(uc, FLASH + u64::from(flash::AR)));
                 assert!(
                     (slot_start..slot_end).contains(&dest),
                     "flash erase outside inactive slot {expected}: {dest:#x}"
@@ -341,14 +352,18 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                     (RAM..RAM + 256).contains(&pc_now),
                     "flash write not executing from .ramcode: pc={pc_now:#x}"
                 );
-                assert_eq!(read_u32(uc, FLASH + 16), 1, "FLASH_CR.PG not set");
+                assert_eq!(
+                    read_u32(uc, FLASH + u64::from(flash::CR)),
+                    flash::CR_PG,
+                    "FLASH_CR.PG not set"
+                );
                 assert_eq!(size, 2, "HK32 flash writes must be halfwords");
                 let st = uc.get_data_mut();
                 st.writes += 1;
                 if st.cut_at_halfword == Some(st.writes) {
                     uc.emu_stop().expect("stop on torn cut");
                 }
-            } else if addr == GPIO + 24 && val32 == 6 {
+            } else if addr == u64::from(GPIOA_BASE + GPIO_BSRR) && val32 == 6 {
                 uc.get_data_mut().on = true;
             } else if uc.get_data().lckr.contains_key(&addr) {
                 assert!(
@@ -356,16 +371,19 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                     "GPIOx_LCKR written outside loader: pc={pc_now:#x}"
                 );
                 uc.get_data_mut().lckr.get_mut(&addr).unwrap().push(val32);
-            } else if (addr == GPIO + 24 || addr == GPIO + 40) && val32 == 2 {
+            } else if (addr == u64::from(GPIOA_BASE + GPIO_BSRR)
+                || addr == u64::from(GPIOA_BASE + GPIO_BRR))
+                && val32 == 2
+            {
                 if (ROM + 8192..ROM + 16_384).contains(&pc_now) {
                     uc.get_data_mut().leds.push(addr);
                 }
-            } else if addr == GPIO + 40 && val32 == 4 {
+            } else if addr == u64::from(GPIOA_BASE + GPIO_BRR) && val32 == 4 {
                 let st = uc.get_data_mut();
                 assert_eq!(st.polls, 56, "unexpected poll count at shutdown");
                 st.off = true;
                 uc.emu_stop().expect("stop on power off");
-            } else if addr == UART + 40 {
+            } else if addr == UART + u64::from(usart1::TDR) {
                 let st = uc.get_data_mut();
                 st.tx.push(val32 as u8);
                 if st.tx.len() < 2 || st.tx.len() != usize::from(st.tx[1]) + 5 {
@@ -385,12 +403,12 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                         vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 15, 50]);
                     st.rx.extend(reply_pkt);
                 } else {
-                    assert_eq!(&frame[2..7], b"\x24\xf5PV\x01");
+                    assert_eq!(&frame[2..7], &FRAME_PREFIX);
                     let slots = st
                         .update_slots
                         .as_ref()
                         .expect("maintenance frame without update slots");
-                    if frame[8] == 255 {
+                    if frame[8] == DONE_PAGE_INDEX {
                         assert_eq!(frame.len(), CONFIRM_LEN);
                         let confirm: [u8; CONFIRM_LEN] = frame.try_into().unwrap();
                         if !st.sender_confirmed {
