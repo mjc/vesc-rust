@@ -32,13 +32,13 @@ This repo is organized around layered responsibilities:
 - `examples/alloc-smoke/` — firmware-allocation smoke package.
 - `examples/control-loop-smoke/` — no-actuation shared-state and periodic-loop
   package.
-- `examples/float-out-boy/` — full Rust Refloat port, renamed to distinguish it
+- `crates/float-out-boy/` — full Rust Refloat port, renamed to distinguish it
   from the upstream project.
-- `examples/float-out-boy/cli/` — `vescpkg-fob` Float Out Boy companion CLI (`fob` namespace) for Refloat-compatible realtime capture.
+- `crates/float-out-boy/cli/` — `vescpkg-fob` Float Out Boy companion CLI (`fob` namespace) for Refloat-compatible realtime capture.
 - `scripts/` and `tools/` — small workspace helpers outside Rust crates.
 
 Host-only dependencies stay in `cargo-vescpkg`, `vescpkg-client`, companion CLI
-crates (`crates/keel/cli/`, `examples/float-out-boy/cli/`), and the opt-in UI
+crates (`crates/keel/cli/`, `crates/float-out-boy/cli/`), and the opt-in UI
 generation crates (`crates/vesc-ui-schema/`, `crates/qml-components/`,
 `crates/vesc-ui-macros/`, `crates/vesc-ui-codegen/`, used on the host via
 `[build-dependencies]` or host tools). Target code stays in `vescpkg-rs`,

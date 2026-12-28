@@ -26,8 +26,8 @@ QML, LispBM, description, descriptor, and default-generation contracts.
 ```console
 cargo run -p cargo-vescpkg -- doctor
 cargo run -p cargo-vescpkg -- new my-package --template worker
-cargo run -p cargo-vescpkg -- check -p vesc-example-float-out-boy
-cargo run -p cargo-vescpkg -- build -p vesc-example-float-out-boy
+cargo run -p cargo-vescpkg -- check -p float-out-boy
+cargo run -p cargo-vescpkg -- build -p float-out-boy
 ```
 
 `check`, `build`, `elf-audit` (`audit`), `size-report` (`size`), and `inspect` resolve one shared build plan. A build:

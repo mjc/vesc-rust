@@ -11,5 +11,5 @@ workspace = true
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
-refloat-protocol = { path = "../../../crates/refloat-protocol" }
-vescpkg-client = { path = "../../../crates/vescpkg-client", features = ["cli"] }
+refloat-protocol = { path = "../../refloat-protocol" }
+vescpkg-client = { path = "../../vescpkg-client", features = ["cli"] }

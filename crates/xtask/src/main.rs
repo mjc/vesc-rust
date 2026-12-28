@@ -30,7 +30,7 @@ const PEDANTIC_PACKAGES: &[&str] = &[
     "vesc-ui-macros",
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
-    "vesc-example-float-out-boy",
+    "float-out-boy",
 ];
 const NO_DEPS_PEDANTIC_PACKAGES: &[&str] = &["keel", "vescpkg-keel", "vesc-ui-codegen"];
 const LCM_FW_STACK_PACKAGES: &[&str] = &[
@@ -44,17 +44,17 @@ const ARM_CLIPPY_PACKAGES: &[&str] = &[
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
     "keel",
-    "vesc-example-float-out-boy",
+    "float-out-boy",
     "lcm-bridge",
 ];
 const SAFE_EXAMPLES: &[&str] = &[
     "examples/alloc-smoke",
     "examples/control-loop-smoke",
     "crates/keel",
-    "examples/float-out-boy",
+    "crates/float-out-boy",
 ];
 const PACKAGING_EXAMPLES: &[&str] = &[
-    "vesc-example-float-out-boy",
+    "float-out-boy",
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
     "keel",
@@ -120,7 +120,7 @@ Tasks:
   package-only                 build and audit Float Out Boy .vescpkg without running check
   package-examples             build all representative example packages
   fob-production-loc [ARGS...] count Float Out Boy production Rust LOC via tools/fob-production-rust
-  deploy [-p PKG] [--device N|--address A]  build and deploy a package (default: vesc-example-float-out-boy)
+  deploy [-p PKG] [--device N|--address A]  build and deploy a package (default: float-out-boy)
   clean                        cargo clean"
     );
 }
@@ -213,7 +213,7 @@ impl SimpleTask {
                 "--failure-output",
                 "immediate-final",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
                 "--release",
                 "--features",
                 "test-support",
@@ -269,7 +269,7 @@ impl SimpleTask {
                 "--",
                 "build",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
             ],
             Self::Clean => &["clean"],
         }
@@ -2406,7 +2406,7 @@ fn run_fob_elf_audit(root: &Path, elf: Option<PathBuf>) -> Result<(), String> {
                     "elf-audit",
                     "--deny-panic",
                     "-p",
-                    "vesc-example-float-out-boy",
+                    "float-out-boy",
                 ],
             )
         }
@@ -2440,7 +2440,7 @@ fn resolve_caller_path(candidate: &Path) -> Result<PathBuf, String> {
 
 fn run_fob_production_loc(root: &Path, rest: &[String]) -> Result<(), String> {
     let temp = TempDir::new("fob-production")?;
-    let source = Path::new("examples/float-out-boy/src");
+    let source = Path::new("crates/float-out-boy/src");
     let destination = temp.path().join(source);
     let src_arg = source.to_string_lossy().into_owned();
     let dst_arg = destination.to_string_lossy().into_owned();
@@ -2486,7 +2486,7 @@ fn build_deploy_args(
     if !invocation.show_help_or_version {
         if invocation.package.is_none() {
             owned_args.push("-p".to_owned());
-            owned_args.push("vesc-example-float-out-boy".to_owned());
+            owned_args.push("float-out-boy".to_owned());
         }
         match invocation.target {
             DeployTarget::Auto => match (
@@ -3256,7 +3256,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         // Nested CLI crates resolve to the CLI, not the parent firmware crate.
         let cli_plan = super::plan_pre_commit(
             &[
-                "examples/float-out-boy/cli/src/main.rs".to_owned(),
+                "crates/float-out-boy/cli/src/main.rs".to_owned(),
                 "crates/keel/cli/src/main.rs".to_owned(),
             ],
             &members,
@@ -3389,7 +3389,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--",
                 "deploy",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
                 "--device",
                 "VESC BLE UART",
             ]
@@ -3410,7 +3410,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--",
                 "deploy",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
                 "--device",
                 "VESC BLE UART",
                 "--skip-qml",
@@ -3496,7 +3496,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--",
                 "deploy",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
                 "--device",
                 "-p",
             ]

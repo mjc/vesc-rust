@@ -9,8 +9,8 @@ The port has a different name on purpose. It follows Refloat's behavior and pack
 From the workspace root:
 
 ```console
-$ cargo nextest run -p vesc-example-float-out-boy --features test-support
-$ cargo run -p cargo-vescpkg -- build -p vesc-example-float-out-boy
+$ cargo nextest run -p float-out-boy --features test-support
+$ cargo run -p cargo-vescpkg -- build -p float-out-boy
 ```
 
 The finished artifact is written below `target/vescpkg/Float-Out-Boy-0.1.0/`.

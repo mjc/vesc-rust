@@ -2,7 +2,7 @@
 
 Optional package-specific host commands live in standalone `vescpkg-<namespace>` executables outside `cargo-vescpkg`. Package authors can publish or install a companion CLI—in Rust with `vescpkg-client` or in any other language—without modifying `cargo-vescpkg` or `vescpkg-rs`, and without adding host dependencies to firmware release builds.
 
-In this workspace, [`crates/keel/cli`](../crates/keel/cli) builds `vescpkg-keel` (`keel` namespace) and [`examples/float-out-boy/cli`](../examples/float-out-boy/cli) builds `vescpkg-fob` (`fob` namespace).
+In this workspace, [`crates/keel/cli`](../crates/keel/cli) builds `vescpkg-keel` (`keel` namespace) and [`crates/float-out-boy/cli`](../crates/float-out-boy/cli) builds `vescpkg-fob` (`fob` namespace).
 
 ## Naming and discovery
 
@@ -75,7 +75,7 @@ VESC controllers can emit unrelated app-data frames or telemetry while waiting f
 - `AppDataReply::Ignore`: unrelated traffic (such as another protocol prefix or telemetry stream); queue it into the session's unsolicited packet queue and keep waiting until the timeout expires.
 - `AppDataReply::Reject(error)`: malformed, stale, or out-of-order reply for the active request; stop waiting immediately and return `Err(AppDataExchangeError::Rejected(error))`.
 
-Call `session.disconnect()` explicitly when finished so transport teardown errors are reported rather than silently dropped. See [`crates/keel/cli/src/transport.rs`](../crates/keel/cli/src/transport.rs) and [`examples/float-out-boy/cli/src/realtime.rs`](../examples/float-out-boy/cli/src/realtime.rs) for complete examples.
+Call `session.disconnect()` explicitly when finished so transport teardown errors are reported rather than silently dropped. See [`crates/keel/cli/src/transport.rs`](../crates/keel/cli/src/transport.rs) and [`crates/float-out-boy/cli/src/realtime.rs`](../crates/float-out-boy/cli/src/realtime.rs) for complete examples.
 
 ## Isolation from firmware release builds
 
