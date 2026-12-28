@@ -156,6 +156,14 @@ struct RunConfig<'a> {
     uart_fault_trace: bool,
 }
 
+#[derive(Default)]
+struct FaultInjection {
+    lckr_fail_port: Option<u32>,
+    flash_cr_after_unlock: u32,
+    flash_sr_sticky: u32,
+    expect_lock_abort: bool,
+}
+
 struct EmuState {
     expected_slot: u8,
     allow_recovery_writes: bool,
@@ -177,6 +185,12 @@ struct EmuState {
     rx: VecDeque<u8>,
     lckr: HashMap<u64, Vec<u32>>,
     lckr_read: HashSet<u64>,
+    lckr_fail_addr: Option<u64>,
+    flash_sr: u32,
+    flash_cr_after_unlock: u32,
+    flash_unlocked: bool,
+    flash_relocks_after_unlock: usize,
+    flash_sr_clears_before_unlock: usize,
     gpioc_set_masks: Vec<u32>,
     pc5_reset_seen: bool,
     pc5_output_verified: bool,
@@ -233,7 +247,23 @@ fn read_u32(uc: &Unicorn<'_, EmuState>, addr: u64) -> u32 {
     u32::from_le_bytes(buf)
 }
 
+struct RunOutcome {
+    polls: usize,
+    writes: usize,
+    flash_unlocked: bool,
+    flash_relocks_after_unlock: usize,
+    flash_sr_clears_before_unlock: usize,
+}
+
 fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_SIZE] {
+    run_emulation_inner(flash_in, cfg, FaultInjection::default()).1
+}
+
+fn run_emulation_inner(
+    flash_in: &[u8; FLASH_SIZE],
+    cfg: RunConfig<'_>,
+    faults: FaultInjection,
+) -> (RunOutcome, [u8; FLASH_SIZE]) {
     let sp = u32::from_le_bytes(flash_in[0..4].try_into().unwrap());
     let pc = u32::from_le_bytes(flash_in[4..8].try_into().unwrap());
     assert_eq!(sp, INITIAL_MSP);
@@ -247,7 +277,7 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
         lckr.insert(u64::from(port + GPIO_LCKR), Vec::new());
     }
 
-    let shutdown_poll_target = 56;
+    let shutdown_poll_target = if faults.expect_lock_abort { 0 } else { 56 };
     let state = EmuState {
         expected_slot: cfg.expected_slot,
         allow_recovery_writes: cfg.update_images.is_some() && cfg.protected,
@@ -269,6 +299,14 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
         rx: VecDeque::new(),
         lckr,
         lckr_read: HashSet::new(),
+        lckr_fail_addr: faults
+            .lckr_fail_port
+            .map(|port| u64::from(port + GPIO_LCKR)),
+        flash_sr: faults.flash_sr_sticky,
+        flash_cr_after_unlock: faults.flash_cr_after_unlock,
+        flash_unlocked: false,
+        flash_relocks_after_unlock: 0,
+        flash_sr_clears_before_unlock: 0,
         gpioc_set_masks: Vec::new(),
         pc5_reset_seen: false,
         pc5_output_verified: false,
@@ -378,11 +416,20 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
             } else if addr == UART + u64::from(usart1::RDR) {
                 let byte = st.rx.pop_front().unwrap_or(0);
                 put_u32(uc, addr, u32::from(byte));
-            } else if addr == FLASH + u64::from(flash::SR) || addr == FLASH + u64::from(flash::CR) {
-                put_u32(uc, addr, 0);
+            } else if addr == FLASH + u64::from(flash::SR) {
+                let sr = st.flash_sr;
+                put_u32(uc, addr, sr);
+            } else if addr == FLASH + u64::from(flash::CR) {
+                let cr = if st.flash_unlocked {
+                    st.flash_cr_after_unlock
+                } else {
+                    flash::CR_LOCK
+                };
+                put_u32(uc, addr, cr);
             } else if let Some(seq) = st.lckr.get(&addr).cloned() {
                 st.lckr_read.insert(addr);
-                let locked = seq == [0x0001_ffff, 0x0000_ffff, 0x0001_ffff];
+                let forced_fail = st.lckr_fail_addr == Some(addr);
+                let locked = !forced_fail && seq == [0x0001_ffff, 0x0000_ffff, 0x0001_ffff];
                 put_u32(uc, addr, if locked { 0x0001_ffff } else { 0 });
             }
             true
@@ -620,12 +667,29 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                     );
                     st.iwdg_pets += 1;
                 }
+            } else if addr == FLASH + u64::from(flash::SR) {
+                let st = uc.get_data_mut();
+                if val32 & flash::SR_CLEAR_ALL != 0 && !st.flash_unlocked {
+                    st.flash_sr_clears_before_unlock += 1;
+                }
+                st.flash_sr &= !(val32 & flash::SR_CLEAR_ALL);
+            } else if addr == FLASH + u64::from(flash::KEYR) {
+                if val32 == flash::KEY2 {
+                    uc.get_data_mut().flash_unlocked = true;
+                }
             } else if addr == FLASH + u64::from(flash::CR) {
                 assert_eq!(
                     val32 & FLASH_CR_FORBIDDEN_MASK,
                     0,
                     "forbidden FLASH_CR bits written: {val32:#x}"
                 );
+                if val32 == flash::CR_LOCK {
+                    let st = uc.get_data_mut();
+                    if st.flash_unlocked {
+                        st.flash_relocks_after_unlock += 1;
+                        st.flash_unlocked = false;
+                    }
+                }
                 if val32 == (flash::CR_PER | flash::CR_STRT) {
                     assert!(
                         uc.get_data().allow_recovery_writes,
@@ -780,6 +844,15 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
 
     if let Some(cut) = cfg.cut_at_halfword {
         assert_eq!(st.writes, cut);
+    } else if faults.expect_lock_abort {
+        assert!(st.on && st.off, "failed GPIO lock must power off safely");
+        assert!(!st.iwdg_enabled, "failed GPIO lock must not arm IWDG");
+        assert_eq!(st.polls, 0, "failed GPIO lock must never boot app");
+        let fail_addr = st.lckr_fail_addr.expect("expected fail port");
+        assert!(
+            st.lckr_read.contains(&fail_addr),
+            "expected LCKR readback attempt on failing port {fail_addr:#x}"
+        );
     } else {
         assert!(
             st.on && st.off,
@@ -807,7 +880,8 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
             .collect();
         assert_eq!(&st.leds[..st.leds.len() - 1], expected_leds.as_slice());
         assert_eq!(*st.leds.last().unwrap(), GPIO + 24);
-        let expect_install = cfg.update_images.is_some() && cfg.protected;
+        let expect_install =
+            cfg.update_images.is_some() && cfg.protected && faults.flash_cr_after_unlock == 0;
         assert_eq!(st.writes, if expect_install { 2048 } else { 0 });
         assert_eq!(st.confirms, if expect_install { 3 } else { 0 });
         assert_eq!(st.sender_confirmed, expect_install);
@@ -834,7 +908,14 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
         }
     }
 
-    out
+    let outcome = RunOutcome {
+        polls: st.polls,
+        writes: st.writes,
+        flash_unlocked: st.flash_unlocked,
+        flash_relocks_after_unlock: st.flash_relocks_after_unlock,
+        flash_sr_clears_before_unlock: st.flash_sr_clears_before_unlock,
+    };
+    (outcome, out)
 }
 
 #[test]
@@ -1067,4 +1148,128 @@ fn app_recovers_from_uart_errors_and_truncated_frames() {
         },
     );
     assert_eq!(after, original);
+}
+
+#[test]
+fn loader_fails_closed_on_gpioa_gpiob_lock_failure_and_allows_cd_unlocked() {
+    let (loader, app_a, _) = load_or_build_binaries();
+    let original = build_factory_image(&loader, 1, &app_a);
+
+    // GPIOA and GPIOB must lock cleanly; readback failure powers off without booting app.
+    for port in [GPIOA_BASE, GPIOB_BASE] {
+        let (_st, after) = run_emulation_inner(
+            &original,
+            RunConfig {
+                expected_slot: 0,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: None,
+                expect_iwdg: false,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                lckr_fail_port: Some(port),
+                expect_lock_abort: true,
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(after, original);
+    }
+
+    // GPIOC and GPIOD may lack hardware LCKR locking on HK32F030M; loader still boots.
+    for port in [GPIOC_BASE, GPIOD_BASE] {
+        let (st, after) = run_emulation_inner(
+            &original,
+            RunConfig {
+                expected_slot: 0,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: None,
+                expect_iwdg: false,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                lckr_fail_port: Some(port),
+                ..FaultInjection::default()
+            },
+        );
+        assert!(
+            st.polls > 0,
+            "expected app to boot when port {port:#x} reports unlocked"
+        );
+        assert_eq!(after, original);
+    }
+}
+
+#[test]
+fn loader_relocks_flash_on_forbidden_cr_bits_and_clears_sticky_sr() {
+    let (loader, app_a, app_b) = load_or_build_binaries();
+    let original = build_factory_image(&loader, 1, &app_a);
+    let v2_slots: Slots = [
+        package_slot(&TEST_KEY, 0, 2, &app_a).unwrap(),
+        package_slot(&TEST_KEY, 1, 2, &app_b).unwrap(),
+    ];
+
+    // Each forbidden CR bit observed after unlock must abort with zero writes and relock flash.
+    for bit in [
+        flash::CR_LOCK,
+        1 << 4,  // OPTPG
+        1 << 5,  // OPTER
+        1 << 9,  // OPTWRE
+        1 << 13, // OBL_LAUNCH
+    ] {
+        let (st, after) = run_emulation_inner(
+            &original,
+            RunConfig {
+                expected_slot: 0,
+                update_images: Some(&v2_slots),
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: None,
+                expect_iwdg: false,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                flash_cr_after_unlock: bit,
+                ..FaultInjection::default()
+            },
+        );
+        assert!(
+            !st.flash_unlocked && st.flash_relocks_after_unlock > 0,
+            "flash stayed unlocked for CR bit {bit:#x}"
+        );
+        assert_eq!(st.writes, 0, "unexpected flash write for CR bit {bit:#x}");
+        assert_eq!(after, original);
+    }
+
+    // Sticky PGERR | WRPRTERR before unlock must be cleared and allow the update to succeed.
+    let (st, updated) = run_emulation_inner(
+        &original,
+        RunConfig {
+            expected_slot: 1,
+            update_images: Some(&v2_slots),
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            flash_sr_sticky: (1 << 2) | (1 << 4),
+            ..FaultInjection::default()
+        },
+    );
+    assert!(
+        st.flash_sr_clears_before_unlock > 0,
+        "expected SR_CLEAR_ALL before unlock"
+    );
+    assert!(!st.flash_unlocked && st.flash_relocks_after_unlock > 0);
+    assert_eq!(st.writes, 2048);
+    assert_ne!(updated, original);
 }
