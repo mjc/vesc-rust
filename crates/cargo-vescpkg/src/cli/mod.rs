@@ -16,6 +16,7 @@ mod discovery;
 mod doctor;
 mod extensions;
 mod init;
+mod lisp;
 mod packages;
 mod probes;
 mod profiles;
@@ -47,6 +48,8 @@ struct Cli {
 
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 enum Command {
+    /// Open an interactive LispBM prompt on a controller. Expressions run on the device.
+    Lisp(lisp::LispArgs),
     /// List vescpkg-* companions on PATH without running them (offline).
     #[command(display_order = 13)]
     Extensions(ExtensionsArgs),
@@ -647,6 +650,7 @@ where
 
 fn run_command(command: Command) -> ExitCode {
     match command {
+        Command::Lisp(args) => lisp::run(args),
         Command::Extensions(args) => extensions::run_discovery(args.json),
         Command::Doctor(args) => doctor::run_doctor(args),
         Command::Resolve(args) => packages::run_resolve(args),
