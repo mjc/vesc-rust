@@ -1,40 +1,88 @@
 //! Only a new, deliberate hold while continuously parked can drop PA2.
-use lcm_core::{Source, Telemetry};
+
+#![forbid(unsafe_code)]
+
+use lcm_core::Telemetry;
+
+/// Number of consecutive fresh parked samples required after button release.
+const SHUTDOWN_HOLD_SAMPLES: u8 = 31;
+
+/// Armed/disarmed state of the guarded shutdown hold counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ShutdownHold {
+    /// Hold canceled or not yet armed by observing a released button.
+    #[default]
+    Disarmed,
+    /// Released button observed; counting consecutive parked-and-pressed samples.
+    Armed { held_samples: u8 },
+}
+
+/// Classification of the current tick's telemetry for guarded shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownEvidence {
+    /// Fresh, idle Refloat telemetry qualifying for guarded shutdown.
+    Parked,
+    /// Fresh telemetry that does not qualify (riding, charging, pads, handtest, motion, or VESC fallback).
+    Unsafe,
+    /// No telemetry received this tick (missed poll, decode error, or disabled Refloat module).
+    Missing,
+}
 
 /// Sample at intervals of at least 50 ms. Missing telemetry cancels the hold.
 #[derive(Default)]
 pub struct Shutdown {
-    // Zero disarms the hold. States 1..=31 count the next qualifying sample.
-    state: u8,
+    hold: ShutdownHold,
 }
+
 impl Shutdown {
+    /// Require a released button followed by 31 qualifying samples.
+    ///
+    /// When `BENCH_OTA` is `true`, [`ShutdownEvidence::Missing`] is permitted to
+    /// advance the hold counter so bench builds without Refloat can shut down
+    /// cleanly. Production builds (`BENCH_OTA == false`) strictly require
+    /// [`ShutdownEvidence::Parked`].
+    pub fn update<const BENCH_OTA: bool>(
+        &mut self,
+        pressed: bool,
+        evidence: ShutdownEvidence,
+    ) -> bool {
+        let qualifies = match evidence {
+            ShutdownEvidence::Parked => true,
+            ShutdownEvidence::Unsafe => false,
+            ShutdownEvidence::Missing => BENCH_OTA,
+        };
+        self.sample_parked(pressed, qualifies)
+    }
+
     /// Require a released button followed by 31 fresh parked samples.
     pub fn sample_parked(&mut self, pressed: bool, parked: bool) -> bool {
         if !pressed {
-            self.state = 1;
-        } else if !parked {
-            self.state = 0;
-        } else if self.state != 0 {
-            if self.state >= 31 {
-                return true;
-            }
-            self.state += 1;
+            self.hold = ShutdownHold::Armed { held_samples: 0 };
+            return false;
         }
-        false
+        if !parked {
+            self.hold = ShutdownHold::Disarmed;
+            return false;
+        }
+        match self.hold {
+            ShutdownHold::Disarmed => false,
+            ShutdownHold::Armed { held_samples } => {
+                let next = held_samples + 1;
+                if next >= SHUTDOWN_HOLD_SAMPLES {
+                    return true;
+                }
+                self.hold = ShutdownHold::Armed { held_samples: next };
+                false
+            }
+        }
     }
 
     /// Require a released button followed by 31 fresh parked samples.
     pub fn sample(&mut self, pressed: bool, t: Option<&Telemetry>) -> bool {
-        let parked = t.is_some_and(|s| {
-            s.source == Source::Refloat
-                && matches!(s.motion, lcm_core::Motion::Parked { .. })
-                && matches!(s.state, Some(6..=13 | 15))
-                && s.pads == 0
-                && !s.handtest
-                && s.erpm.unsigned_abs() <= 10
-                && s.input_centiamps.unsigned_abs() <= 100
-        });
-        self.sample_parked(pressed, parked)
+        self.sample_parked(
+            pressed,
+            t.is_some_and(Telemetry::is_safe_parked_for_shutdown),
+        )
     }
 }
 

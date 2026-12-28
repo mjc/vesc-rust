@@ -10,10 +10,10 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
-bitflags = { version = "2.13.2", default-features = false }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 hex = "0.4"
+hk32f030m = { path = "../hk32f030m" }
 ihex = "3"
 lcm-protocol = { path = "../lcm-protocol" }
 probe-rs = { version = "=0.32.0", default-features = false, features = ["builtin-targets"] }

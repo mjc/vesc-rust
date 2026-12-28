@@ -12,6 +12,7 @@ const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
 const CLIPPY_PEDANTIC_FLAGS: &[&str] = &["-D", "warnings", "-W", "clippy::pedantic"];
 const PEDANTIC_PACKAGES: &[&str] = &[
+    "hk32f030m",
     "refloat-protocol",
     "vesc-protocol",
     "vescpkg-derive",
@@ -33,12 +34,19 @@ const PEDANTIC_PACKAGES: &[&str] = &[
     "vesc-example-float-out-boy",
 ];
 const NO_DEPS_PEDANTIC_PACKAGES: &[&str] = &["keel", "vescpkg-keel", "vesc-ui-codegen"];
-const LCM_FW_STACK_PACKAGES: &[&str] = &["hk32f030m", "lcm-protocol", "lcm-core", "lcm-fw"];
+const LCM_FW_STACK_PACKAGES: &[&str] = &[
+    "hk32f030m",
+    "refloat-protocol",
+    "lcm-protocol",
+    "lcm-core",
+    "lcm-fw",
+];
 const ARM_CLIPPY_PACKAGES: &[&str] = &[
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
     "keel",
     "vesc-example-float-out-boy",
+    "lcm-bridge",
 ];
 const SAFE_EXAMPLES: &[&str] = &[
     "examples/alloc-smoke",
@@ -51,6 +59,7 @@ const PACKAGING_EXAMPLES: &[&str] = &[
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
     "keel",
+    "lcm-bridge",
 ];
 
 fn main() -> ExitCode {
@@ -555,6 +564,10 @@ fn run_check_full(root: &Path) -> Result<(), String> {
     run_check(root)?;
     run_arm_gates_inner(root, false)?;
     run_safe_example_check(root)?;
+    cargo_status(
+        root,
+        &["test", "--locked", "-p", "lcm-fw", "--features", "emulator"],
+    )?;
     cargo_status(root, SimpleTask::ReleaseEepromTest.cargo_args())?;
     cargo_status(root, SimpleTask::MathTest.cargo_args())?;
     cargo_status(root, SimpleTask::AllocMathTest.cargo_args())?;
@@ -1002,6 +1015,17 @@ fn run_arm_clippy(root: &Path) -> Result<(), String> {
     sys_args.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
     cargo_status(root, &sys_args)?;
 
+    let mut hk32_args = vec![
+        "clippy",
+        "-p",
+        "hk32f030m",
+        "--target",
+        "thumbv6m-none-eabi",
+        "--",
+    ];
+    hk32_args.extend_from_slice(CLIPPY_PEDANTIC_FLAGS);
+    cargo_status(root, &hk32_args)?;
+
     for package in ARM_CLIPPY_PACKAGES {
         let mut args = vec![
             "clippy",
@@ -1013,8 +1037,8 @@ fn run_arm_clippy(root: &Path) -> Result<(), String> {
             "--target",
             ARM_TARGET,
         ];
-        if *package == "keel" {
-            // Keep host packaging code out of the ARM lint group.
+        if matches!(*package, "keel" | "lcm-bridge") {
+            // Keep host packaging and non-pedantic protocol deps out of the ARM lint group.
             args.push("--no-deps");
         }
         args.push("--");
@@ -1152,51 +1176,147 @@ fn verify_elf_pt_load_bounds(
     Ok(())
 }
 
+const FORBIDDEN_LCM_SYMBOLS: &[&str] = &[
+    "u32_div_rem",
+    "__aeabi_uidiv",
+    "__aeabi_uidivmod",
+    "__aeabi_idiv",
+    "__aeabi_idivmod",
+    "__aeabi_uldivmod",
+    "__aeabi_ldivmod",
+    "memcmp",
+    "bcmp",
+    "slice_index_fail",
+    "panic",
+    "panic_explicit",
+    "panic_nounwind",
+    "panic_bounds_check",
+    "panic_fmt",
+];
+
+fn normalize_demangled_symbol(symbol: &str) -> &str {
+    let mut normalized = symbol.trim();
+    loop {
+        let mut stripped = false;
+        for marker in [".llvm.", ".constprop.", ".cold."] {
+            if let Some((prefix, _)) = normalized.rsplit_once(marker) {
+                normalized = prefix;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if let Some((prefix, hash)) = normalized.rsplit_once("::h")
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return prefix;
+    }
+    normalized
+}
+
+fn is_forbidden_lcm_symbol(normalized: &str) -> bool {
+    let tail = normalized.rsplit("::").next().unwrap_or(normalized);
+    normalized.contains("::panicking::")
+        || tail.starts_with("panic_const_")
+        || tail.starts_with("panic_nounwind")
+        || FORBIDDEN_LCM_SYMBOLS.contains(&tail)
+        || FORBIDDEN_LCM_SYMBOLS.contains(&normalized)
+}
+
+#[cfg(test)]
+fn find_forbidden_lcm_symbols(nm_output: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in nm_output.lines() {
+        let trimmed = line.trim_start();
+        let Some((_addr, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((_kind, rest)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let symbol = rest.trim();
+        if symbol.is_empty() {
+            continue;
+        }
+        let normalized = normalize_demangled_symbol(symbol);
+        if is_forbidden_lcm_symbol(normalized) {
+            found.push(symbol.to_owned());
+        }
+    }
+    found
+}
+
+fn audit_lcm_nm_output(nm_output: &str, name: &str) -> Result<(), String> {
+    let mut defined_count = 0usize;
+    let mut has_reset = false;
+    let mut forbidden = Vec::new();
+    for line in nm_output.lines() {
+        let trimmed = line.trim_start();
+        let Some((_addr, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((_kind, rest)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let symbol = rest.trim();
+        if symbol.is_empty() {
+            continue;
+        }
+        defined_count += 1;
+        let normalized = normalize_demangled_symbol(symbol);
+        let tail = normalized.rsplit("::").next().unwrap_or(normalized);
+        if normalized == "Reset" || tail == "Reset" {
+            has_reset = true;
+        }
+        if is_forbidden_lcm_symbol(normalized) {
+            forbidden.push(symbol.to_owned());
+        }
+    }
+    if defined_count == 0 {
+        return Err(format!(
+            "{name}: arm-none-eabi-nm returned zero defined symbols (empty or stripped ELF?)"
+        ));
+    }
+    if !has_reset {
+        return Err(format!(
+            "{name}: missing required `Reset` entry symbol in arm-none-eabi-nm output"
+        ));
+    }
+    if !forbidden.is_empty() {
+        return Err(format!(
+            "{name}: forbidden symbol(s) linked into Cortex-M0 ELF: {}",
+            forbidden.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn verify_lcm_forbidden_symbols(elf: &Path, name: &str) -> Result<(), String> {
+    let output = Command::new("arm-none-eabi-nm")
+        .args(["-C", "--defined-only"])
+        .arg(elf)
+        .output()
+        .map_err(|e| format!("run arm-none-eabi-nm on {}: {e}", elf.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "arm-none-eabi-nm failed on {} (status {})",
+            elf.display(),
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    audit_lcm_nm_output(&stdout, name)
+}
+
 fn run_lcm(root: &Path) -> Result<(), String> {
     const TARGET: &str = "thumbv6m-none-eabi";
     let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
-    let dir = target_dir.join(TARGET).join("release");
-    for (name, flash_start, flash_end, allow_sram_vma) in [
-        ("lcm-loader", 0x0800_0000u32, 0x0800_1fe0u32, true),
-        ("lcm-a", 0x0800_2000u32, 0x0800_2f80u32, false),
-        ("lcm-b", 0x0800_3000u32, 0x0800_3f80u32, false),
-    ] {
-        // Tune inlining only for these final Cortex-M0 binaries. With the pinned
-        // toolchain this reduces both flash use and the loader's peak stack.
-        command_status(
-            Command::new(cargo_program())
-                .current_dir(root)
-                .args([
-                    "rustc",
-                    "--locked",
-                    "--release",
-                    "-p",
-                    "lcm-fw",
-                    "--target",
-                    TARGET,
-                    "--features",
-                    "pintv",
-                    "--bin",
-                    name,
-                    "--target-dir",
-                ])
-                .arg(&target_dir)
-                .args(["--", "-Cllvm-args=-inline-threshold=40"]),
-        )?;
-        let elf = dir.join(name);
-        let elf_bytes = fs::read(&elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
-        verify_elf_pt_load_bounds(&elf_bytes, name, flash_start, flash_end, allow_sram_vma)?;
-        let bin = elf.with_extension("bin");
-        command_status(
-            Command::new("arm-none-eabi-objcopy")
-                .current_dir(root)
-                .args(["-O", "binary"])
-                .arg(&elf)
-                .arg(&bin),
-        )?;
-        let bytes = fs::metadata(&bin).map_err(|e| e.to_string())?.len();
-        eprintln!("{} ({bytes} bytes)", bin.display());
-    }
     command_status(
         Command::new(cargo_program())
             .current_dir(root)
@@ -1204,19 +1324,73 @@ fn run_lcm(root: &Path) -> Result<(), String> {
             .arg(&target_dir),
     )?;
     let tool = target_dir.join("debug").join("lcm-flash");
-    command_status(
-        Command::new(&tool)
-            .current_dir(root)
-            .arg("audit")
-            .arg(dir.join("lcm-loader.bin")),
-    )?;
-    for (name, slot) in [("lcm-a.bin", "0"), ("lcm-b.bin", "1")] {
-        command_status(
-            Command::new(&tool)
-                .current_dir(root)
-                .args(["audit", "--slot", slot])
-                .arg(dir.join(name)),
-        )?;
+
+    // Isolate non-default feature profiles under `lcm-profiles/` so canonical
+    // production `pintv` paths in `target/thumbv6m-none-eabi/release/` can never
+    // be populated with `bench-ota` binaries after an interrupted build.
+    for features in ["pintv,adv2,bench-ota", "pintv"] {
+        let profile_target_dir = if features == "pintv" {
+            target_dir.clone()
+        } else {
+            target_dir
+                .join("lcm-profiles")
+                .join(features.replace(',', "-"))
+        };
+        let dir = profile_target_dir.join(TARGET).join("release");
+        for (name, flash_start, flash_end, allow_sram_vma) in [
+            ("lcm-loader", 0x0800_0000u32, 0x0800_1fe0u32, true),
+            ("lcm-a", 0x0800_2000u32, 0x0800_2f80u32, false),
+            ("lcm-b", 0x0800_3000u32, 0x0800_3f80u32, false),
+        ] {
+            // Tune inlining only for these final Cortex-M0 binaries. With the pinned
+            // toolchain this reduces both flash use and the loader's peak stack.
+            command_status(
+                Command::new(cargo_program())
+                    .current_dir(root)
+                    .args([
+                        "rustc",
+                        "--locked",
+                        "--release",
+                        "-p",
+                        "lcm-fw",
+                        "--target",
+                        TARGET,
+                        "--features",
+                        features,
+                        "--bin",
+                        name,
+                        "--target-dir",
+                    ])
+                    .arg(&profile_target_dir)
+                    .args(["--", "-Cllvm-args=-inline-threshold=40"]),
+            )?;
+            let elf = dir.join(name);
+            let elf_bytes = fs::read(&elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
+            let label = format!("{name} ({features})");
+            verify_elf_pt_load_bounds(&elf_bytes, &label, flash_start, flash_end, allow_sram_vma)?;
+            verify_lcm_forbidden_symbols(&elf, &label)?;
+            let bin = elf.with_extension("bin");
+            command_status(
+                Command::new("arm-none-eabi-objcopy")
+                    .current_dir(root)
+                    .args(["-O", "binary"])
+                    .arg(&elf)
+                    .arg(&bin),
+            )?;
+            let bytes = fs::metadata(&bin).map_err(|e| e.to_string())?.len();
+            eprintln!("{} [{features}] ({bytes} bytes)", bin.display());
+            if name == "lcm-loader" {
+                command_status(Command::new(&tool).current_dir(root).arg("audit").arg(&bin))?;
+            } else {
+                let slot = if name == "lcm-a" { "0" } else { "1" };
+                command_status(
+                    Command::new(&tool)
+                        .current_dir(root)
+                        .args(["audit", "--slot", slot])
+                        .arg(&bin),
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -2567,6 +2741,80 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         assert!(
             super::verify_elf_pt_load_bounds(&bad_app, "lcm-a", 0x0800_2000, 0x0800_2f80, false)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn find_forbidden_lcm_symbols_matches_exact_symbol_names_and_rust_tails() {
+        let nm = "\
+080020c0 T Reset
+08002200 t lcm_fw::board::run_app::h0123456789abcdef
+08002af0 T memcmp.constprop.0
+08002b10 t core::panicking::panic_bounds_check::h0123456789abcdef
+08002b20 t core::panicking::panic_fmt::h0123456789abcdef.llvm.1234567890
+08002b28 t core::panicking::panic_const::panic_const_div_by_zero::h0123456789abcdef.cold.0
+08002b2c t core::panicking::custom_helper::h0123456789abcdef
+08002b30 t custom_memcmp_helper
+08002b40 T __aeabi_uidivmod
+08002b44 T __aeabi_uldivmod
+08002b48 T __aeabi_ldivmod
+08002b50 T __aeabi_memcpy
+08002b60 t core::panicking::panic_nounwind_fmt::h0123456789abcdef
+";
+        assert_eq!(
+            super::find_forbidden_lcm_symbols(nm),
+            vec![
+                "memcmp.constprop.0",
+                "core::panicking::panic_bounds_check::h0123456789abcdef",
+                "core::panicking::panic_fmt::h0123456789abcdef.llvm.1234567890",
+                "core::panicking::panic_const::panic_const_div_by_zero::h0123456789abcdef.cold.0",
+                "core::panicking::custom_helper::h0123456789abcdef",
+                "__aeabi_uidivmod",
+                "__aeabi_uldivmod",
+                "__aeabi_ldivmod",
+                "core::panicking::panic_nounwind_fmt::h0123456789abcdef",
+            ]
+        );
+        let nm_err = super::audit_lcm_nm_output(nm, "lcm-a")
+            .expect_err("forbidden symbols must make audit_lcm_nm_output fail");
+        assert!(
+            nm_err.contains("memcmp.constprop.0") && nm_err.contains("__aeabi_uidivmod"),
+            "expected forbidden symbol names in error: {nm_err}"
+        );
+        let clean = "\
+080020c0 T Reset
+08002200 t lcm_fw::board::run_app::h0123456789abcdef
+";
+        assert!(super::find_forbidden_lcm_symbols(clean).is_empty());
+        super::audit_lcm_nm_output(clean, "lcm-a").expect("clean ELF with Reset should pass");
+        assert!(
+            super::audit_lcm_nm_output("", "stripped").is_err(),
+            "empty/stripped nm output must fail"
+        );
+        assert!(
+            super::audit_lcm_nm_output(
+                "08002200 t lcm_fw::board::run_app::h0123456789abcdef\n",
+                "no-reset"
+            )
+            .is_err(),
+            "nm output missing Reset must fail"
+        );
+    }
+
+    #[test]
+    fn find_forbidden_lcm_symbols_preserves_spaced_demangled_names() {
+        let nm = "\
+08002c00 t <lcm_fw::Foo as core::cmp::PartialEq>::eq::h0123456789abcdef
+08002c10 t <lcm_fw::Foo as core::fmt::Debug>::panic_fmt::h0123456789abcdef.llvm.999
+08002c20 t <core::ops::Range<usize> as core::slice::index::SliceIndex<[u8]>>::slice_index_fail::h0123456789abcdef
+08002c30 t <alloc::vec::Vec<u8> as core::ops::Index<usize>>::index::h0123456789abcdef
+";
+        assert_eq!(
+            super::find_forbidden_lcm_symbols(nm),
+            vec![
+                "<lcm_fw::Foo as core::fmt::Debug>::panic_fmt::h0123456789abcdef.llvm.999",
+                "<core::ops::Range<usize> as core::slice::index::SliceIndex<[u8]>>::slice_index_fail::h0123456789abcdef",
+            ]
         );
     }
 }

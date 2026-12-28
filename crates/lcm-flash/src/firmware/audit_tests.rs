@@ -271,10 +271,24 @@ fn app_rejects_gpioc_bsrr_gpiod_afrl_and_flash_ctrl() {
 
 #[test]
 fn standalone_rejects_option_bytes_keys_optkeyr_and_flash_cr_option_bits() {
-    // Raw C-style binary (no PVLDR001 marker!) referencing Option Byte unlock key via literal pool.
-    let key_img = build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[OPT_KEY1]);
+    // Raw C-style binary referencing STM32F4 Option Byte unlock key via literal pool.
+    let key_img = build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[STM32F4_OPT_KEY1]);
     assert!(matches!(
         verify_binary(Policy::Standalone, FLASH_BASE, &key_img),
+        Err(AuditError::ForbiddenOptUnlockKeyConstant {
+            value: STM32F4_OPT_KEY1,
+            ..
+        })
+    ));
+    // HK32 OPT_KEY1 (= FLASH_KEY1) is rejected in App images.
+    let hk_key_img = build_thumb_image(
+        SLOT_A_BASE,
+        Some(APP_MARKER),
+        &[0x4800, 0xe7fe],
+        &[OPT_KEY1],
+    );
+    assert!(matches!(
+        verify_binary(Policy::App, SLOT_A_BASE, &hk_key_img),
         Err(AuditError::ForbiddenOptUnlockKeyConstant {
             value: OPT_KEY1,
             ..
@@ -487,6 +501,66 @@ fn app_allows_iwdg_reload_only() {
         verify_binary(Policy::App, SLOT_A_BASE, &pr),
         Err(AuditError::ForbiddenAppIwdgWrite { .. })
     ));
+}
+
+#[test]
+fn iomux_and_opt_keys_enforced_across_policies() {
+    // IOMUX constants and stores are forbidden in BOTH Standalone and App policies.
+    let iomux_const = build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[IOMUX_BASE]);
+    for policy in [Policy::Standalone, Policy::App] {
+        assert_eq!(
+            verify_binary(policy, FLASH_BASE, &iomux_const),
+            Err(AuditError::ForbiddenAppPeripheralConstant {
+                peripheral: AppPeripheral::Iomux,
+                addr: FLASH_BASE + 20,
+                value: IOMUX_BASE,
+            })
+        );
+    }
+
+    let iomux_store = build_thumb_image(
+        FLASH_BASE,
+        None,
+        &[0x4802, 0x3010, 0x2101, 0x6001, 0xe7fe, 0x46c0],
+        &[IOMUX_BASE - 0x10],
+    );
+    for policy in [Policy::Standalone, Policy::App] {
+        assert!(matches!(
+            verify_binary(policy, FLASH_BASE, &iomux_store),
+            Err(AuditError::ForbiddenAppPeripheralWrite {
+                peripheral: AppPeripheral::Iomux,
+                addr: IOMUX_BASE,
+                ..
+            })
+        ));
+    }
+
+    assert_eq!(AppPeripheral::Syscfg.to_string(), "SYSCFG");
+    assert_eq!(AppPeripheral::Iomux.to_string(), "IOMUX");
+
+    // HK32 main-flash / option-byte keys are allowed in Standalone (for main
+    // flash writes in lcm-loader) but forbidden in App.
+    for key in [OPT_KEY1, OPT_KEY2] {
+        let img = build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[key]);
+        verify_binary(Policy::Standalone, FLASH_BASE, &img)
+            .expect("standalone loader must be allowed to hold HK32 flash unlock keys");
+        assert!(matches!(
+            verify_binary(Policy::App, SLOT_A_BASE, &build_thumb_image(SLOT_A_BASE, Some(APP_MARKER), &[0x4800, 0xe7fe], &[key])),
+            Err(AuditError::ForbiddenOptUnlockKeyConstant { value, .. }) if value == key
+        ));
+    }
+
+    // STM32F4 option-byte keys are forbidden in both policies.
+    for key in [STM32F4_OPT_KEY1, STM32F4_OPT_KEY2] {
+        assert!(matches!(
+            verify_binary(Policy::Standalone, FLASH_BASE, &build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[key])),
+            Err(AuditError::ForbiddenOptUnlockKeyConstant { value, .. }) if value == key
+        ));
+        assert!(matches!(
+            verify_binary(Policy::App, SLOT_A_BASE, &build_thumb_image(SLOT_A_BASE, Some(APP_MARKER), &[0x4800, 0xe7fe], &[key])),
+            Err(AuditError::ForbiddenOptUnlockKeyConstant { value, .. }) if value == key
+        ));
+    }
 }
 
 #[test]

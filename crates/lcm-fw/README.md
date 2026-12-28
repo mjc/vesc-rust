@@ -1,92 +1,169 @@
-# LCM bench firmware
+# HK32F030M LCM firmware
 
-This build targets a PintV LCM with an HK32F030M, 16 KiB of flash and 2 KiB of
-SRAM. Use an isolated spare with the motor and charger disconnected, stable bench
-power, an independent power cutoff and a tested SWD restore path. The pinout,
-clock, flash protection and power behavior still need verification on the exact
-board. Keep this build off a rideable board. Charging is disabled.
+Dual-slot bootloader and foreground Light Control Module (LCM) firmware for
+the PintV / ADV2 HK32F030MF4P6 (16 KiB flash, 2 KiB SRAM). Run builds and tests
+inside the project devenv. Test new images on an isolated spare with the motor
+and charger disconnected, an independent power cutoff, and a working SWD
+restore path. Charging stays disabled (`PC5` strictly LOW).
 
-## Build and exercise the binaries
-
-Run these commands in the project devenv on Unix.
+## Quick start
 
 ```sh
 cargo xtask lcm
-B="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
-TOOL="$CARGO_TARGET_DIR/debug/lcm-flash"
-"$TOOL" --help
+cargo xtask lcm-size
+cargo test --locked -p hk32f030m -p lcm-core -p lcm-protocol -p lcm-fw --features emulator
 ```
 
-The [Rust flasher](../lcm-flash/README.md) uses `probe-rs` for ST-Link access
-and runs the static Thumb-1 safety audit during `cargo xtask lcm`. To run the
-Cortex-M0 hardware emulation test (boot, LED changes, Refloat polls, guarded
-shutdown, write-protection checks, torn updates, `IWDG`/button fallback, and
-version wraparound) inside `devenv`:
+`cargo xtask lcm` builds `lcm-loader`, `lcm-a`, and `lcm-b` for
+`thumbv6m-none-eabi`, verifies ELF `PT_LOAD` bounds, and runs the `lcm-flash`
+static Thumb-1 safety audit for both production `pintv` (`target/.../release/`)
+and isolated `pintv,adv2,bench-ota` (`target/.../lcm-profiles/pintv-adv2-bench-ota/`).
+
+To build, convert, and audit the `bench-ota` set manually (where `lcm-loader.rs`
+carries the brief automatic boot poll window, and `--target-dir` keeps bench
+binaries out of the canonical production `pintv` directory):
 
 ```sh
-cargo test -p lcm-fw --features emulator --test emulator
+for bin in lcm-loader lcm-a lcm-b; do
+  cargo rustc --locked --release -p lcm-fw --target thumbv6m-none-eabi \
+    --features pintv,adv2,bench-ota --bin "$bin" \
+    --target-dir target/lcm-profiles/pintv-adv2-bench-ota \
+    -- -Cllvm-args=-inline-threshold=40
+  arm-none-eabi-objcopy -O binary \
+    "target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/$bin" \
+    "target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/$bin.bin"
+done
+cargo run --locked -p lcm-flash -- audit \
+  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-loader.bin
+cargo run --locked -p lcm-flash -- audit --slot 0 \
+  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-a.bin
+cargo run --locked -p lcm-flash -- audit --slot 1 \
+  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-b.bin
 ```
 
-## What runs
+## Architecture
 
-A physical start on PC3 latches PA2. The app blinks the active-low PA1 status
-LED and polls stock Refloat over USART1 (PD1 TX, PD6 RX, 115200 8N1). Confirm
-that PA1 drives a status LED on the target revision. The RGB bar, headlight,
-taillight and button menus are outside this build.
+```text
+hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HAL
+  └─ vesc-protocol  Short VESC framing (0x02 <len> <payload> <crc16> 0x03)
+       └─ lcm-protocol  Dual-slot layout, recovery frames, CRC-16/XMODEM, host HMAC
+            └─ lcm-core     Refloat wire codec, battery curves, Display/Lights policy
+                 ├─ lcm-fw      Bootloader (lcm-loader) + app slots (lcm-a, lcm-b)
+                 ├─ lcm-bridge  VESC BLE-to-UART OTA bridge package
+                 └─ lcm-flash   Host packager, ST-Link flasher, Thumb-1 static auditor
+```
 
-For shutdown, release the button after startup, then hold it through 31
-consecutive parked Refloat replies (at least 1.5 seconds). Motion, loaded pads,
-hand test, missing replies or fallback telemetry cancel the hold. With no
-qualifying Refloat telemetry the button cannot turn the board off.
+- `crates/lcm-fw/src/app.rs`: hardware-agnostic `App<B: BoardProfile, BENCH_OTA>`
+  controller over `ActiveInput`/`ActiveOutput` polarity ZSTs and `DelayNs`
+  (status LED blink, Refloat poll, short-click headlight toggle, stale telemetry
+  standby bar, alarm buzzer cadence, guarded shutdown).
+- `crates/lcm-fw/src/signal.rs`: zero-sized `ActiveLow<P>` / `ActiveHigh<P>`
+  polarity wrappers (`ActiveInput` / `ActiveOutput`).
+- `crates/lcm-fw/src/board.rs`: PintV / ADV2 board adapter with compile-time
+  `PC5`-guarded `BoardOutput<PORT, PIN>` ZSTs connecting `App` to `hk32f030m::hal`.
+- `crates/lcm-fw/src/bin/lcm-loader.rs`: cold-boot init via `UnlockedGpio` →
+  `LockedGpio` and `RamcodeReady` typestate tokens, button hold / IWDG fallback
+  selection, UART maintenance mode, `GPIOx_LCKR` lock, and slot boot.
 
-## Recovery and provisioning
+## `unsafe` boundary
 
-The three binaries are packager inputs. Follow the [bench workflow](../lcm-flash/README.md)
-to create a private image, plan the transfer offline and back up the original
-main flash. First installation needs an ST-Link. The flasher leaves option bytes
-unchanged, so installing the image alone does **not** enable UART updates.
+- `crates/lcm-fw/src/lib.rs` sets `#![deny(unsafe_code)]`, with
+  `#![forbid(unsafe_code)]` on `app`, `power`, `signal`, and `module`, and three
+  scoped `#[expect(unsafe_code, ...)]` bootloader-inherited handle claims in
+  `board.rs` (`Pwm100Hz::inherited`, `Uart1Ready::inherited`, and
+  `InheritedPeripherals::from_bootloader`).
+- `crates/hk32f030m/src/memory.rs`, `crates/hk32f030m/src/regs/`, and
+  `crates/lcm-core` are `#![forbid(unsafe_code)]`.
+- Bare-metal MMIO, `GPIOx_LCKR`, `.ramcode` flash programming, and Cortex-M0
+  bootloading live inside `hk32f030m::hal` and the thin `no_std` entry points
+  (`lcm-loader`).
+- On `target_os = "none"`, `lcm-protocol` excludes SHA-256 and HMAC to stay
+  within the 8 KiB loader budget; `hmac`/`sha2` are host-only dependencies.
 
-Use non-zero 32-bit versions (`1..=u32::MAX`) that wrap modulo `2^32` with a
-forward window of `1..=2^31-1`, so `1` follows `u32::MAX` while an exact
-half-space jump (`2^31`) is rejected. Factory packaging creates a new 16 KiB
-image containing the loader, a random per-device HMAC key, slot A and an empty
-slot B padded with `0xff`. Keep this file private, offline and outside the checkout. Anyone with
-the key can authorize firmware. Flash write protection does not provide secrecy.
+## HK32F030MF4P6 pinout (TSSOP-20)
 
-| Region | Start | Capacity | Reserved |
-| --- | --- | ---: | --- |
-| Loader | 0x08000000 | 8192 B | last 32 B for key |
-| A | 0x08002000 | 4096 B | last 128 B for manifest |
-| B | 0x08003000 | 4096 B | last 128 B for manifest |
+| Pin | Function | Mode / safety constraint |
+| --- | --- | --- |
+| `PA1` | Status LED | Push-pull output, active-low |
+| `PA2` | Power latch | Push-pull output, active-high |
+| `PA3` | Buzzer | Push-pull output, active-high |
+| `PB4` | Headlight / taillight PWM | `TIM1_CH2` `AF3`, 100 Hz inverted |
+| `PB5` | `SWCLK` | Strictly preserved (compile-time checked) |
+| `PC3` | Power button | Input with internal pull-up, active-low |
+| `PC4` | `ADC1` input | Analog `AF7` |
+| `PC5` | Charge MOSFET | Output, **strictly LOW** (never enabled) |
+| `PC6` | Reverse headlight direction | Push-pull output, LOW at boot |
+| `PC7` | Forward headlight direction | Push-pull output, LOW at boot |
+| `PD1` | `USART1` TX | `AF1` push-pull, 115200 8N1 |
+| `PD2` | `ADC1` input | Analog `AF7` |
+| `PD3` | `ADC1` input | Analog `AF7` |
+| `PD4` | 10-LED WS2812 status bar | Push-pull output (medium speed), GRB order |
+| `PD5` | `SWDIO` | Strictly preserved (compile-time checked) |
+| `PD6` | `USART1` RX | `AF1` open-drain, 115200 8N1 |
 
-The loader requires a four-second startup hold followed by release and expects
-FLASH_WRPR to read 0xffff0000 (lower 64 pages protected). It never changes
-option bytes and refuses to program if `FLASH_CR` has `LOCK`, `OPTWRE`, `OPTER`,
-or `OPTPG` set. Before jumping to the selected app it locks `GPIOA`, `GPIOB`, `GPIOC`,
-and `GPIOD` via `GPIOx_LCKR` so pin configuration (including `PB5` SWCLK and
-`PD5` SWDIO) stays frozen until reset (confirm `GPIOx_LCKR` behavior on the
-physical HK32F030M spare). Verify this
-mapping on the spare before attempting any write.
-Updates use a direct, exclusive UART connection. Stock Refloat handles normal
-telemetry only. A VESC update bridge remains future work.
+## Flash layout and boot flow
 
-The loader requests the inactive slot one 128-byte page at a time. On-device
-verification avoids SHA-256/HMAC to keep the loader compact: each UART frame is
-CRC-16 checked, each programmed page is read back from flash, the body and
-vectors are checked against the manifest's trailing CRC-16/XMODEM (stored in
-bytes `126..128` of the manifest page to reject torn commits), and the manifest
-is committed last. After commit and readback it sends the 48-byte completion
-frame three times (separated by 10 ms). That frame reports commit and readback
-only, not that the new app started. If all pages were sent and `lcm-flash ota uart`
-exits with a timeout, the loader may have already committed the new slot and
-dropped the completion frame; re-running the same version then fails with
-`wrong page or non-increasing version`. Confirm the running firmware separately
-after reset. On boot it picks the newest verified image using the same wrapping
-forward-window comparison. A valid but faulty app has no automatic trial-boot
-rollback. Test recovery separately.
+| Region | Start | Capacity | Reserved | Budget |
+| --- | --- | ---: | --- | ---: |
+| Loader (`lcm-loader`) | `0x0800_0000` | 8192 B | last 32 B key | <= 8160 B |
+| Slot A (`lcm-a`) | `0x0800_2000` | 4096 B | last 128 B manifest | <= 3968 B |
+| Slot B (`lcm-b`) | `0x0800_3000` | 4096 B | last 128 B manifest | <= 3968 B |
 
-`cargo xtask lcm` verifies that every ELF `PT_LOAD` segment stays inside its
-allowed main-flash region (never Option Bytes, System Memory, or peripherals),
-and `lcm-flash` runs a static Thumb-1 write verifier before packaging or
-flashing. The six-board `cargo xtask lcm-size` probe uses a different,
-single-app budget. Only `cargo xtask lcm` produces these dual-slot binaries.
+1. **Dual-slot boot**: `lcm-loader` checks `RCC_CSR`, initializes clocks and
+   peripherals, keeps `PC5` LOW and `PB5`/`PD5` intact, and selects the newest
+   verified slot using wrapping 32-bit versions (`1..=u32::MAX`, forward window
+   `1..=2^31 - 1`).
+2. **IWDG auto-fallback**: when a fallback slot exists, the loader arms the
+   independent watchdog (~3 s at `PR = /256`, `RLR = 1335`). If `IWDGRSTF` is
+   set on the next reset, the loader boots the older slot without arming `IWDG`.
+3. **Button fallback (1.5–4.0 s)**: holding `PC3` for 1.5–4.0 s blinks the
+   status LED every 64 ms and boots the older slot for that boot only.
+4. **Maintenance mode (>= 4.0 s)**: holding `PC3` for 4.0 s turns the LED solid
+   until release, then enters inactive-slot UART recovery (requiring
+   `FLASH_WRPR == 0xFFFF_0000` on production builds). Immediately following an
+   `IWDG` fallback reset (`IWDGRSTF` set), recovery protects the working
+   fallback slot for that single boot only and requests the newer failed slot;
+   after a subsequent power cycle or `bench-ota` soft reboot, `IWDGRSTF` is
+   cleared and maintenance again targets the older inactive slot.
+5. **BLE / UART OTA flow**: `lcm-bridge` buffers a slot image over BLE
+   (verifying full-slot CRC-16 before arming), then serves 128-byte pages as
+   the loader requests them. The loader programs and reads back each page,
+   commits the manifest (with trailing CRC-16/XMODEM in bytes `126..128`) last,
+   and emits the 48-byte completion frame three times (10 ms apart). With
+   `bench-ota`, a short ~3 s boot poll window runs automatically on normal
+   boots and `BENCH_REBOOT_FRAME` triggers `SYSRESETREQ`.
+6. **Lockdown**: before jumping to an app slot, the loader locks `GPIOA` and
+   `GPIOB` with `GPIOx_LCKR` (confirming `LCKK` on the second read; failing
+   closed if either fails) and attempts `GPIOC`/`GPIOD` when clocked (the
+   HK32F030M vendor driver restricts `GPIO_PinLockConfig` to ports A/B, so
+   static auditing remains mandatory for `GPIOC`/`GPIOD` incl. `PD5` SWDIO).
+   The loader never touches Option Bytes (`0x1FFF_F800..0x1FFF_F818`,
+   `FLASH_OPTKEYR`, or `FLASH_CR` bits `0x2230`).
+
+## Runtime behavior
+
+- Short click on `PC3` (`1..12` ticks, ~50–900 ms) toggles headlights on release.
+- With no telemetry (or after 20 missed polls), the bar runs a soft teal
+  standby sweep and headlights use the standby level (25%).
+- With Refloat telemetry, `Display` drives direction/brightness, battery or
+  duty bar, fault red bar, and alarm buzzer cadence.
+- Shutdown requires releasing `PC3` and then holding it through 31 consecutive
+  parked Refloat replies (`state` in `6..=13 | 15`, excluding `14`, pads
+  clear, no handtest, `|erpm| <= 10`, `|current| <= 1 A`). On production builds,
+  missing replies, motion, or fallback telemetry cancel the hold; `bench-ota`
+  builds permit shutdown after 31 held samples with missing or disabled
+  telemetry while fresh unsafe telemetry still cancels the hold.
+
+## Useful verification commands
+
+```sh
+cargo fmt --all --check
+cargo clippy -p hk32f030m --target thumbv6m-none-eabi -- -D warnings -W clippy::pedantic
+cargo clippy -p lcm-fw --target thumbv6m-none-eabi --features pintv -- -D warnings
+cargo test -p lcm-fw --features emulator --test emulator
+cargo xtask doc-all
+cargo doc -p hk32f030m --target thumbv6m-none-eabi --no-deps
+```
+
+See [lcm-flash/README.md](../lcm-flash/README.md) for ST-Link backup,
+packaging, and recovery workflows.

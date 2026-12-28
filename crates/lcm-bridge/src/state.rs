@@ -4,7 +4,7 @@ use lcm_protocol::recovery::RESPONSE_LEN;
 use vesc_protocol::ShortFrameDecoder;
 
 use crate::ota::OtaTransfer;
-use crate::protocol::{MAX_CAPTURED_FRAME, MAX_TX_CHUNK, RX_RING_CAP, RecoveryFrame, UartStatus};
+use crate::protocol::{MAX_CAPTURED_FRAME, MAX_TX_CHUNK, RX_RING_CAP, RecoveryEvent, UartStatus};
 use crate::ring::RingBuffer;
 
 /// Most recently captured valid short VESC frame seen on the LCM UART.
@@ -211,9 +211,10 @@ impl BridgeState {
         if let Ok(Some(frame)) = self.parser.push(byte) {
             self.rx_frames = self.rx_frames.wrapping_add(1);
             if self.last_frame.record(frame)
-                && let Some(recovery) = RecoveryFrame::parse(self.last_frame.as_slice())
+                && let Some(event) =
+                    RecoveryEvent::parse_verified_short_frame(self.last_frame.as_slice())
             {
-                return self.ota.handle_recovery_frame(recovery, ota_reply);
+                return self.ota.handle_recovery_event(event, ota_reply);
             }
         }
         false
@@ -367,10 +368,9 @@ mod tests {
 
     #[test]
     fn processes_two_recovery_requests_in_one_64_byte_chunk_and_defers_accounting() {
-        use crate::protocol::{
-            CMD_OTA_ARM, CMD_OTA_BEGIN, CMD_OTA_PAGE, FRAME_PREFIX, PAGES_PER_SLOT,
-        };
-        use lcm_protocol::recovery::{PAGE_SIZE, REQUEST_LEN, SLOT_SIZE};
+        use crate::protocol::{CMD_OTA_ARM, CMD_OTA_BEGIN, CMD_OTA_PAGE};
+        use lcm_protocol::recovery::PAGES_PER_SLOT;
+        use lcm_protocol::recovery::{FRAME_PREFIX, PAGE_SIZE, REQUEST_LEN, SLOT_SIZE};
         use vesc_protocol::seal_short_frame;
 
         let mut state = BridgeState::new();

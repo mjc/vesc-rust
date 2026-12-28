@@ -1,5 +1,5 @@
 //! Wire fixtures use the stock Refloat poll layout and independent CRC-16/XMODEM values.
-use lcm_core::{Board, Link, MAX_FRAME, Motion, Reply, Source, decode, encode_charge};
+use lcm_core::{Board, Error, Link, MAX_FRAME, Motion, Reply, Source, decode, encode_charge};
 
 const RUN: [u8; 20] = [
     2, 15, 36, 101, 24, 177, 0, 91, 251, 46, 255, 249, 2, 88, 90, 15, 50, 100, 15, 3,
@@ -37,13 +37,18 @@ fn stock_poll_is_big_endian_and_preserves_handtest() {
 
 #[test]
 fn full_relay_capacity_has_no_command_side_effects() {
-    let mut payload = RUN[2..17].to_vec();
-    payload.extend([0xff; 64]);
-    let full = frame(&payload);
-    assert_eq!(full.len(), MAX_FRAME);
-    assert_eq!(decode(&full), decode(&RUN));
-    payload.push(0);
-    assert!(decode(&frame(&payload)).is_err());
+    for relay_len in [0usize, 1, 64] {
+        let mut payload = RUN[2..17].to_vec();
+        payload.extend(std::iter::repeat_n(0xff, relay_len));
+        let full = frame(&payload);
+        if relay_len == 64 {
+            assert_eq!(full.len(), MAX_FRAME);
+        }
+        assert_eq!(decode(&full), decode(&RUN));
+    }
+    let mut over = RUN[2..17].to_vec();
+    over.extend([0xff; 65]);
+    assert!(decode(&frame(&over)).is_err());
     assert!(decode(&frame(&[36, 101, 26, 1, 2, 3])).is_err());
 }
 
@@ -155,6 +160,49 @@ fn boards_use_distinct_pack_curves() {
     assert_ne!(Board::AdvP42a.battery(700), Board::AdvDg40.battery(700));
 }
 
+#[test]
+fn battery_curves_match_reference_division_exactly() {
+    const VTC6: [u32; 11] = [
+        3000, 3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200,
+    ];
+    const P42A: [u32; 11] = [
+        3000, 3342, 3460, 3543, 3618, 3695, 3776, 3854, 3938, 4065, 4200,
+    ];
+    const DG40: [u32; 11] = [
+        3000, 3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4047, 4200,
+    ];
+    const S50S: [u32; 11] = [
+        3000, 3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200,
+    ];
+    let reference = |series: u32, curve: &[u32; 11], decivolts: u16| -> u8 {
+        let mv = u32::from(decivolts) * 100 / series;
+        for i in 0..10 {
+            let (low, high) = (curve[i], curve[i + 1]);
+            if mv < high {
+                return (i as u8) * 10 + (mv.saturating_sub(low) * 10 / (high - low)) as u8;
+            }
+        }
+        100
+    };
+    for (board, series, curve) in [
+        (Board::PintV, 15, &VTC6),
+        (Board::Xrv, 15, &VTC6),
+        (Board::Gtv, 18, &P42A),
+        (Board::AdvP42a, 20, &P42A),
+        (Board::AdvDg40, 20, &DG40),
+        (Board::Adv2, 20, &S50S),
+    ] {
+        for dv in 0..=1000 {
+            assert_eq!(
+                board.battery(dv),
+                reference(series, curve, dv),
+                "mismatch for {board:?} at {dv} dV"
+            );
+        }
+        assert_eq!(board.battery(u16::MAX), 100);
+    }
+}
+
 proptest::proptest! {
     #[test]
     fn arbitrary_short_packets_never_panic(data in proptest::collection::vec(proptest::prelude::any::<u8>(),0..100)) {
@@ -233,7 +281,7 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
         t.is_some_and(|s| {
             s.source == Source::Refloat
                 && matches!(s.motion, Motion::Parked { .. })
-                && matches!(s.state, Some(6..=13 | 15))
+                && s.state.is_some_and(|st| matches!(st.as_u8(), 6..=13 | 15))
                 && s.pads == 0
                 && !s.handtest
                 && s.erpm.unsigned_abs() <= 10
@@ -321,4 +369,73 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
             }
         }
     }
+}
+
+#[test]
+fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
+    let mut link = Link::default();
+    let identity = link.request(Board::PintV);
+    assert_ne!(identity, &VALUES);
+    assert_ne!(identity, &DISABLED);
+    for _ in 0..2 {
+        assert_eq!(link.request(Board::PintV), identity);
+    }
+
+    let mut values_payload = [0; 54];
+    values_payload[0] = 4;
+    values_payload[27..29].copy_from_slice(&600_i16.to_be_bytes());
+    let values_reply = frame(&values_payload);
+    for slot in 0..49 {
+        assert_eq!(link.request(Board::PintV), VALUES, "fallback slot {slot}");
+        // A late disabled reply must not consume the VESC request or restart fallback.
+        assert_eq!(link.receive(&DISABLED), Err(Error::Unexpected));
+        let sample = link.receive(&values_reply).unwrap().unwrap();
+        assert_eq!(sample.source, Source::Vesc);
+    }
+
+    assert_eq!(link.request(Board::PintV), identity);
+    let mut corrupt = RUN;
+    corrupt[18] ^= 1;
+    assert_eq!(link.receive(&corrupt), Err(Error::Frame));
+    assert!(link.receive(&RUN).unwrap().is_some());
+    assert_eq!(link.receive(&RUN), Err(Error::Unexpected));
+
+    for _ in 0..3 {
+        assert_eq!(link.request(Board::PintV), DISABLED);
+    }
+    assert_eq!(link.request(Board::PintV), VALUES);
+}
+
+#[test]
+fn render_into_erases_old_pixels_and_clears_alarm_and_direction_on_park() {
+    let Ok(Reply::Sample(mut sample)) = decode(&RUN) else {
+        panic!("expected fixture telemetry");
+    };
+    let mut display = lcm_core::Display::default();
+    let mut lights = lcm_core::Lights::default();
+
+    sample.fault = 1;
+    display.render_into(Board::PintV, &sample, &mut lights);
+    assert_eq!(lights.headlight, -90);
+    assert!(lights.alarm);
+    assert_eq!(lights.pixels, [[127, 0, 0]; 10]);
+
+    sample.fault = 0;
+    sample.motion = Motion::Parked { pitch: 0 };
+    sample.pads = 2;
+    display.render_into(Board::PintV, &sample, &mut lights);
+    assert_eq!(lights.headlight, 15);
+    assert!(!lights.alarm);
+    assert_eq!(lights.pixels[..5], [[0; 3]; 5]);
+    assert_eq!(lights.pixels[5..], [[0, 0, 127]; 5]);
+
+    sample.motion = Motion::Riding {
+        duty: 69,
+        inverted: false,
+    };
+    sample.erpm = -100; // At the deadband edge, preserve the direction set while parked.
+    display.render_into(Board::PintV, &sample, &mut lights);
+    assert_eq!(lights.headlight, 90);
+    assert!(!lights.alarm);
+    assert_eq!(lights.pixels, [[0; 3]; 10]);
 }

@@ -1,7 +1,7 @@
 //! BLE OTA updater via the `lcm-bridge` VESC package running on the ESC.
 
 use anyhow::{Context, Result, bail, ensure};
-use lcm_protocol::recovery::{PAGE_SIZE, SLOT_SIZE, Slots};
+use lcm_protocol::recovery::{BENCH_REBOOT_FRAME, PAGE_SIZE, Slots};
 use std::{
     thread,
     time::{Duration, Instant},
@@ -14,8 +14,6 @@ const CMD_OTA_BEGIN: u8 = 0x10;
 const CMD_OTA_PAGE: u8 = 0x11;
 const CMD_OTA_ARM: u8 = 0x12;
 const CMD_OTA_STATUS: u8 = 0x13;
-
-const BENCH_REBOOT_FRAME: [u8; 10] = [2, 5, 36, 0xf5, b'P', b'V', 0xfe, 0x56, 0xbc, 3];
 
 const OTA_STATE_ARMED: u8 = 2;
 const OTA_STATE_SENDING: u8 = 3;
@@ -67,18 +65,23 @@ pub fn update(
     );
 
     // 2. Upload all 32 × 128-byte pages into VESC RAM over BLE
-    let total_pages = SLOT_SIZE / PAGE_SIZE;
-    for page in 0..total_pages {
+    let (pages, remainder) = slot_bytes.as_chunks::<PAGE_SIZE>();
+    ensure!(
+        remainder.is_empty(),
+        "slot length must be a multiple of {PAGE_SIZE}"
+    );
+    let total_pages = pages.len();
+    for (page, page_bytes) in pages.iter().enumerate() {
         let mut pkt = [0u8; 2 + PAGE_SIZE];
         pkt[0] = CMD_OTA_PAGE;
         pkt[1] = u8::try_from(page)?;
-        pkt[2..].copy_from_slice(&slot_bytes[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
+        pkt[2..].copy_from_slice(page_bytes);
         let ack = exchange(&mut session, &pkt).with_context(|| format!("CMD_OTA_PAGE {page}"))?;
         ensure!(
             ack == [CMD_OTA_PAGE, pkt[1]],
             "bridge rejected page {page}: {ack:02x?}"
         );
-        if (page + 1) % 8 == 0 || page + 1 == total_pages {
+        if (page + 1).is_multiple_of(8) || page + 1 == total_pages {
             eprintln!("Uploaded {}/{total_pages} pages to VESC RAM...", page + 1);
         }
     }
@@ -130,6 +133,7 @@ fn wait_for_confirm(
             "unexpected CMD_OTA_STATUS reply: {status:02x?}"
         );
         let state = status[1];
+        let confirm_slot = status[2];
         let pages_sent = status[3];
         let req_slot = status[4];
         let req_page = status[5];
@@ -157,8 +161,8 @@ fn wait_for_confirm(
         match state {
             OTA_STATE_DONE => {
                 ensure!(
-                    confirm_ver == version,
-                    "loader confirmed version {confirm_ver}, expected {version}"
+                    confirm_slot == slot && confirm_ver == version,
+                    "loader confirmed slot {confirm_slot} version {confirm_ver}, expected slot {slot} version {version}"
                 );
                 println!(
                     "BLE OTA complete! Loader committed slot {slot} version {version} ({pages_sent} pages sent) and sent verified CONFIRM."

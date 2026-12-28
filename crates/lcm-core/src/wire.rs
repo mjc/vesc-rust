@@ -1,8 +1,42 @@
-//! Short VESC frames. See lukash/refloat 4d800386f2 src/lcm.c and src/state.c.
-use crate::{Board, MAX_FRAME};
+//! Short VESC / Refloat link state machine and telemetry decoder.
+//!
+//! Refloat wire protocol definitions (`RefloatState`, `LcmFlags`, `LcmMotion`,
+//! `COMMAND_LCM_POLL`, `COMMAND_CHARGING_STATE`) live in [`refloat_protocol`].
 
-const POLL: [u8; 3] = [36, 101, 24];
+use crate::{Board, MAX_FRAME};
+pub use lcm_protocol::crc;
+use refloat_protocol::{Decivolts, LcmPollReply, decode_lcm_poll_payload, encode_lcm_poll_frame};
+pub use refloat_protocol::{
+    LcmBrightness, LcmFlags as RefloatFlags, LcmMotion as Motion, RefloatState,
+    encode_charging_state_frame as encode_charge,
+};
+
 const VALUES: u8 = 4;
+
+/// Maximum absolute electrical RPM allowed for guarded shutdown.
+const SHUTDOWN_MAX_ERPM: u32 = 10;
+/// Maximum absolute battery current (centiamps) allowed for guarded shutdown.
+const SHUTDOWN_MAX_CENTIAMPS: u32 = 100;
+/// Maximum absolute battery current (whole amps) in Refloat wire units for shutdown.
+#[cfg(test)]
+const SHUTDOWN_MAX_REFLOAT_AMPS: u16 = 1;
+/// Consecutive missed Refloat polls allowed before falling back to `GET_VALUES`.
+const REFLOAT_MAX_MISSES: u8 = 2;
+/// Number of `GET_VALUES` slots spent before reprobing Refloat.
+const VESC_FALLBACK_SLOTS: u8 = 49;
+
+#[inline(always)]
+const fn is_safe_parked_flags(
+    state: RefloatState,
+    motion: Motion,
+    pads_clear: bool,
+    handtest: bool,
+) -> bool {
+    match motion {
+        Motion::Parked { .. } => state.allows_shutdown() && pads_clear && !handtest,
+        Motion::Riding { .. } => false,
+    }
+}
 
 /// Rejected packet. Invalid input never counts as a successful poll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,33 +49,119 @@ pub enum Error {
     Unexpected,
 }
 
-/// Meaning of the state-dependent byte in a Refloat reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Motion {
-    /// Stopped or charging.
-    Parked {
-        /// Absolute pitch, zero when lift detection is disabled.
-        pitch: u8,
-    },
-    /// Running, including tiltback, wheelslip, darkride or flywheel.
-    Riding {
-        /// Absolute motor duty in percent.
-        duty: u8,
-        /// Darkride reverses the lights.
-        inverted: bool,
-    },
+#[cfg(not(target_os = "none"))]
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Frame => f.write_str("invalid short frame"),
+            Self::Payload => f.write_str("invalid telemetry payload"),
+            Self::Unexpected => f.write_str("unexpected telemetry reply"),
+        }
+    }
 }
+
+#[cfg(not(target_os = "none"))]
+impl core::error::Error for Error {}
 
 /// Source of a telemetry sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// External light module poll.
     Refloat,
-    /// Generic VESC GET_VALUES fallback.
+    /// Generic VESC `GET_VALUES` fallback.
     Vesc,
 }
 
+/// Validated Refloat telemetry in native wire units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefloatTelemetry {
+    flags: RefloatFlags,
+    motion: Motion,
+    fault: u8,
+    erpm: i16,
+    input_amps: i16,
+    voltage: Decivolts,
+    brightness: Option<LcmBrightness>,
+}
+
+impl RefloatTelemetry {
+    #[inline(always)]
+    const fn from_sample(sample: &refloat_protocol::LcmSample<'_>) -> Self {
+        Self {
+            flags: sample.flags(),
+            motion: sample.motion(),
+            fault: sample.fault(),
+            erpm: sample.erpm(),
+            input_amps: sample.input_amps(),
+            voltage: sample.voltage(),
+            brightness: sample.brightness(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    const fn is_safe_parked(self) -> bool {
+        is_safe_parked_flags(
+            self.flags.state,
+            self.motion,
+            self.flags.footpad.is_clear(),
+            self.flags.handtest,
+        ) && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM as u16
+            && self.input_amps.unsigned_abs() <= SHUTDOWN_MAX_REFLOAT_AMPS
+    }
+
+    #[inline(always)]
+    const fn into_telemetry(self) -> Telemetry {
+        Telemetry {
+            source: Source::Refloat,
+            motion: self.motion,
+            state: Some(self.flags.state),
+            pads: self.flags.pads_bits(),
+            handtest: self.flags.handtest,
+            fault: self.fault,
+            erpm: self.erpm as i32,
+            input_centiamps: (self.input_amps as i32) * 100,
+            decivolts: self.voltage.get(),
+            brightness: match self.brightness {
+                Some(b) => Some(b.as_array()),
+                None => None,
+            },
+        }
+    }
+}
+
+/// Validated VESC `GET_VALUES` fallback telemetry in native wire units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VescTelemetry {
+    motion: Motion,
+    fault: u8,
+    erpm: i32,
+    input_centiamps: i32,
+    voltage: Decivolts,
+}
+
+impl VescTelemetry {
+    #[inline(always)]
+    const fn into_telemetry(self) -> Telemetry {
+        Telemetry {
+            source: Source::Vesc,
+            motion: self.motion,
+            state: None,
+            pads: 0,
+            handtest: false,
+            fault: self.fault,
+            erpm: self.erpm,
+            input_centiamps: self.input_centiamps,
+            decivolts: self.voltage.get(),
+            brightness: None,
+        }
+    }
+}
+
 /// One complete sample. No pointers into the receive buffer survive decoding.
+///
+/// Compatibility fields remain public in this branch so `crates/lcm-fw/src/power/tests.rs`
+/// continues to compile unmodified until integration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Telemetry {
     /// Wire format.
@@ -49,7 +169,7 @@ pub struct Telemetry {
     /// State used for display only.
     pub motion: Motion,
     /// Low four bits of Refloat state, absent on fallback.
-    pub state: Option<u8>,
+    pub state: Option<RefloatState>,
     /// Left and right contacts as a bitmask.
     pub pads: u8,
     /// Refloat handtest flag.
@@ -66,6 +186,23 @@ pub struct Telemetry {
     pub brightness: Option<[u8; 3]>,
 }
 
+impl Telemetry {
+    /// Return `true` when this sample is a fresh, idle Refloat reading that
+    /// qualifies for guarded button-hold shutdown.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_safe_parked_for_shutdown(&self) -> bool {
+        match (self.source, self.state) {
+            (Source::Refloat, Some(state)) => {
+                is_safe_parked_flags(state, self.motion, self.pads == 0, self.handtest)
+                    && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
+                    && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
+            }
+            (Source::Vesc, _) | (Source::Refloat, None) => false,
+        }
+    }
+}
+
 /// A disabled external module is an explicit response with no telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reply {
@@ -75,70 +212,65 @@ pub enum Reply {
     Sample(Telemetry),
 }
 
-pub use lcm_protocol::crc;
+/// Validated 54-byte prefix of a VESC `GET_VALUES` response.
+struct ValuesPrefix<'a> {
+    bytes: &'a [u8; 54],
+    duty_permille: u16,
+    voltage: Decivolts,
+}
 
 #[inline(always)]
 fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
-    let [2, len, rest @ .., 3] = frame else {
-        return Err(Error::Frame);
-    };
-    let n = usize::from(*len);
-    // CRC-16/XMODEM (init 0, no final XOR) yields 0 over payload || crc_be iff
-    // the trailing big-endian checksum matches crc(payload).
-    if frame.len() > MAX_FRAME || n + 2 != rest.len() || crc(rest) != 0 {
+    if frame.len() > MAX_FRAME {
         return Err(Error::Frame);
     }
-    Ok(&rest[..n])
+    vesc_protocol::parse_short_frame(frame).ok_or(Error::Frame)
 }
 
 #[inline(always)]
-fn validate_values(body: &[u8]) -> Result<(&[u8; 54], u16, u16), Error> {
+fn validate_values(body: &[u8]) -> Result<ValuesPrefix<'_>, Error> {
     // Through the fault byte of the full GET_VALUES response. Later firmware
     // appends PID, controller ID, temperatures, d/q voltages and status.
     let bytes: &[u8; 54] = body.first_chunk().ok_or(Error::Payload)?;
-    let permille = i32::from(i16::from_be_bytes([bytes[21], bytes[22]])).unsigned_abs();
+    let permille = i16::from_be_bytes([bytes[21], bytes[22]]).unsigned_abs();
     if permille > 1000 {
         return Err(Error::Payload);
     }
-    let decivolts = voltage(bytes[27], bytes[28])?;
-    Ok((bytes, permille as u16, decivolts))
-}
-
-struct ValidRefloat<'a> {
-    head: &'a [u8; 9],
-    brightness: Option<[u8; 3]>,
-    decivolts: u16,
+    let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([bytes[27], bytes[28]]))
+        .ok_or(Error::Payload)?;
+    Ok(ValuesPrefix {
+        bytes,
+        duty_permille: permille,
+        voltage,
+    })
 }
 
 #[inline(always)]
-fn validate_refloat_after_poll(after_poll: &[u8]) -> Result<ValidRefloat<'_>, Error> {
-    let Some((head, rest)) = after_poll.split_first_chunk::<9>() else {
-        return Err(Error::Payload);
-    };
-    let flags = head[0];
-    let level = head[2];
-    let state = flags & 15;
-    let limit = if state.wrapping_sub(1) < 5 { 100 } else { 180 };
-    if flags & 0x40 != 0 || level > limit {
-        return Err(Error::Payload);
-    }
-    let brightness = if rest.is_empty() {
-        None
-    } else {
-        let Some((rgb, _)) = rest.split_first_chunk::<3>() else {
-            return Err(Error::Payload);
-        };
-        if rgb.iter().any(|&b| b > 100) {
-            return Err(Error::Payload);
+fn decode_values_from_prefix(prefix: ValuesPrefix<'_>) -> VescTelemetry {
+    let bytes = prefix.bytes;
+    let input_centiamps = i32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+    let erpm = i32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
+    let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
+        Motion::Riding {
+            // Exact for permille in 0..=1000 without linking 32-bit division.
+            duty: ((u32::from(prefix.duty_permille) * 205) >> 11) as u8,
+            inverted: false,
         }
-        Some(*rgb)
+    } else {
+        Motion::Parked { pitch: 0 }
     };
-    let decivolts = voltage(head[7], head[8])?;
-    Ok(ValidRefloat {
-        head,
-        brightness,
-        decivolts,
-    })
+    VescTelemetry {
+        motion,
+        fault: bytes[53],
+        erpm,
+        input_centiamps,
+        voltage: prefix.voltage,
+    }
+}
+
+#[inline(always)]
+fn decode_values(body: &[u8]) -> Result<VescTelemetry, Error> {
+    validate_values(body).map(decode_values_from_prefix)
 }
 
 /// Decode exactly one UART frame. The receive driver must discard partial
@@ -146,193 +278,133 @@ fn validate_refloat_after_poll(after_poll: &[u8]) -> Result<ValidRefloat<'_>, Er
 pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
     let body = frame_body(frame)?;
     if body.first() == Some(&VALUES) {
-        return values(body).map(Reply::Sample);
+        return decode_values(body).map(|v| Reply::Sample(v.into_telemetry()));
     }
-    let [36, 101, 24, after_poll @ ..] = body else {
-        return Err(Error::Payload);
-    };
-    if after_poll.is_empty() {
-        return Ok(Reply::Disabled);
+    match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
+        LcmPollReply::Disabled => Ok(Reply::Disabled),
+        LcmPollReply::Active(sample) => Ok(Reply::Sample(
+            RefloatTelemetry::from_sample(&sample).into_telemetry(),
+        )),
     }
-    let ValidRefloat {
-        head,
-        brightness,
-        decivolts,
-    } = validate_refloat_after_poll(after_poll)?;
-    let flags = head[0];
-    let state = flags & 15;
-    let level = head[2];
-    let motion = if state.wrapping_sub(1) < 5 {
-        Motion::Riding {
-            duty: level,
-            inverted: state == 4,
-        }
-    } else {
-        Motion::Parked { pitch: level }
-    };
-    Ok(Reply::Sample(Telemetry {
-        source: Source::Refloat,
-        motion,
-        state: Some(state),
-        pads: (flags >> 4) & 3,
-        handtest: flags & 128 != 0,
-        fault: head[1],
-        erpm: i32::from(i16::from_be_bytes([head[3], head[4]])),
-        input_centiamps: i32::from(i16::from_be_bytes([head[5], head[6]])) * 100,
-        decivolts,
-        brightness,
-    }))
-}
-
-// Inlining lets the LCM keep just the validity check when it needs no display.
-#[inline(always)]
-fn voltage(hi: u8, lo: u8) -> Result<u16, Error> {
-    let v = i16::from_be_bytes([hi, lo]);
-    if v <= 0 {
-        return Err(Error::Payload);
-    }
-    Ok(v as u16)
-}
-
-fn values(body: &[u8]) -> Result<Telemetry, Error> {
-    let (bytes, permille, decivolts) = validate_values(body)?;
-    let input_centiamps = i32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
-    let erpm = i32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
-    let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
-        Motion::Riding {
-            duty: (permille / 10) as u8,
-            inverted: false,
-        }
-    } else {
-        Motion::Parked { pitch: 0 }
-    };
-    Ok(Telemetry {
-        source: Source::Vesc,
-        motion,
-        state: None,
-        pads: 0,
-        handtest: false,
-        fault: bytes[53],
-        erpm,
-        input_centiamps,
-        decivolts,
-        brightness: None,
-    })
-}
-
-const fn finish(frame: &mut [u8]) {
-    let (header, rest) = frame.split_at_mut(2);
-    let (body, tail) = rest.split_at_mut(rest.len() - 3);
-    header[0] = 2;
-    header[1] = body.len() as u8;
-    let [hi, lo] = crc(body).to_be_bytes();
-    tail.copy_from_slice(&[hi, lo, 3]);
-}
-
-// All poll requests are constant. Store complete frames in flash, including
-// the terminating NUL of the optional Refloat device name and the wire CRC.
-const fn poll<const N: usize>(name: &[u8]) -> [u8; N] {
-    let mut frame = [0; N];
-    let (_, rest) = frame.split_at_mut(2);
-    let (cmd, rest) = rest.split_at_mut(POLL.len());
-    cmd.copy_from_slice(&POLL);
-    let (id, _) = rest.split_at_mut(rest.len() - 3);
-    id.copy_from_slice(name);
-    finish(&mut frame);
-    frame
 }
 
 const GET_VALUES: [u8; 6] = {
     let mut frame = [0, 0, VALUES, 0, 0, 0];
-    finish(&mut frame);
+    assert!(vesc_protocol::seal_short_frame(&mut frame));
     frame
 };
 
-/// Encode a Refloat charging notification from measured tenths of volts and amps.
-/// Only boards with validated charger sensing should send this.
-pub fn encode_charge(active: bool, decivolts: i16, deciamps: i16) -> [u8; 14] {
-    let [vh, vl] = decivolts.to_be_bytes();
-    let [ch, cl] = deciamps.to_be_bytes();
-    let mut out = [
-        0,
-        0,
-        36,
-        101,
-        28,
-        151,
-        u8::from(active),
-        vh,
-        vl,
-        ch,
-        cl,
-        0,
-        0,
-        0,
-    ];
-    finish(&mut out);
-    out
+/// Protocol discovery and fallback state for [`Link`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkPhase {
+    /// No Refloat reply received yet; counts consecutive missed probes (`0..=2`).
+    Unidentified { misses: u8 },
+    /// Spending `remaining` slots (`1..=49`) on generic VESC `GET_VALUES` before reprobing.
+    VescFallback { remaining: u8 },
+    /// Refloat responded previously; counts consecutive missed probes (`0..=2`).
+    Identified { misses: u8 },
+}
+
+impl Default for LinkPhase {
+    fn default() -> Self {
+        Self::Unidentified { misses: 0 }
+    }
 }
 
 /// Single outstanding request. Start a new slot only after a reply or timeout.
 #[derive(Default)]
 pub struct Link {
     pending: Option<Source>,
-    // 0..=2: unidentified Refloat (misses 0..=2)
-    // 3..=51: VESC GET_VALUES fallback (slots remaining = state - 2; 3 -> 2 reprobes)
-    // 52..=54: identified Refloat (misses 0..=2)
-    state: u8,
+    phase: LinkPhase,
 }
 
 impl Link {
     /// Return the next short packet. After three missed polls or a disabled
-    /// response, spend 49 slots on GET_VALUES before rechecking Refloat.
+    /// response, spend 49 slots on `GET_VALUES` before rechecking Refloat.
     pub fn request(&mut self, board: Board) -> &'static [u8] {
         if self.pending == Some(Source::Refloat) {
-            self.state = if self.state == 2 || self.state == 54 {
-                51
-            } else {
-                self.state + 1
+            self.phase = match self.phase {
+                LinkPhase::Unidentified { misses } if misses < REFLOAT_MAX_MISSES => {
+                    LinkPhase::Unidentified { misses: misses + 1 }
+                }
+                LinkPhase::Identified { misses } if misses < REFLOAT_MAX_MISSES => {
+                    LinkPhase::Identified { misses: misses + 1 }
+                }
+                LinkPhase::Unidentified { .. }
+                | LinkPhase::Identified { .. }
+                | LinkPhase::VescFallback { .. } => LinkPhase::VescFallback {
+                    remaining: VESC_FALLBACK_SLOTS,
+                },
             };
         }
-        if self.state.wrapping_sub(3) < 49 {
-            self.state -= 1;
-            self.pending = Some(Source::Vesc);
-            return &GET_VALUES;
-        }
-        self.pending = Some(Source::Refloat);
-        if self.state >= 52 {
-            return &const { poll::<8>(b"") };
-        }
-        match board {
-            Board::PintV => &const { poll::<20>(b"PintV_0_1_0\0") },
-            Board::Xrv => &const { poll::<18>(b"XRV_0_1_0\0") },
-            Board::Gtv => &const { poll::<18>(b"GTV_0_1_0\0") },
-            Board::AdvP42a | Board::AdvDg40 => &const { poll::<18>(b"ADV_0_1_0\0") },
-            Board::Adv2 => &const { poll::<19>(b"ADV2_0_1_0\0") },
+        match self.phase {
+            LinkPhase::VescFallback { remaining } => {
+                self.phase = if remaining > 1 {
+                    LinkPhase::VescFallback {
+                        remaining: remaining - 1,
+                    }
+                } else {
+                    LinkPhase::Unidentified {
+                        misses: REFLOAT_MAX_MISSES,
+                    }
+                };
+                self.pending = Some(Source::Vesc);
+                &GET_VALUES
+            }
+            LinkPhase::Identified { .. } => {
+                self.pending = Some(Source::Refloat);
+                &const { encode_lcm_poll_frame::<8>(b"") }
+            }
+            LinkPhase::Unidentified { .. } => {
+                self.pending = Some(Source::Refloat);
+                match board {
+                    Board::PintV => &const { encode_lcm_poll_frame::<20>(b"PintV_0_1_0\0") },
+                    Board::Xrv => &const { encode_lcm_poll_frame::<18>(b"XRV_0_1_0\0") },
+                    Board::Gtv => &const { encode_lcm_poll_frame::<18>(b"GTV_0_1_0\0") },
+                    Board::AdvP42a | Board::AdvDg40 => {
+                        &const { encode_lcm_poll_frame::<18>(b"ADV_0_1_0\0") }
+                    }
+                    Board::Adv2 => &const { encode_lcm_poll_frame::<19>(b"ADV2_0_1_0\0") },
+                }
+            }
         }
     }
 
-    /// Accept one matching reply. A corrupt packet leaves the slot pending.
-    pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
-        let reply = decode(frame)?;
-        let source = match reply {
-            Reply::Disabled => Source::Refloat,
-            Reply::Sample(t) => t.source,
-        };
+    #[inline(always)]
+    fn accept_source(&mut self, source: Source, disabled: bool) -> Result<(), Error> {
         if self.pending != Some(source) {
             return Err(Error::Unexpected);
         }
         self.pending = None;
-        match reply {
-            Reply::Disabled => {
-                self.state = 51;
+        if disabled {
+            self.phase = LinkPhase::VescFallback {
+                remaining: VESC_FALLBACK_SLOTS,
+            };
+        } else if source == Source::Refloat {
+            self.phase = LinkPhase::Identified { misses: 0 };
+        }
+        Ok(())
+    }
+
+    /// Accept one matching reply. A corrupt packet leaves the slot pending.
+    #[inline(never)]
+    pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
+        let body = frame_body(frame)?;
+        if body.first() == Some(&VALUES) {
+            let prefix = validate_values(body)?;
+            self.accept_source(Source::Vesc, false)?;
+            return Ok(Some(decode_values_from_prefix(prefix).into_telemetry()));
+        }
+        match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
+            LcmPollReply::Disabled => {
+                self.accept_source(Source::Refloat, true)?;
                 Ok(None)
             }
-            Reply::Sample(t) => {
-                if source == Source::Refloat {
-                    self.state = 52;
-                }
-                Ok(Some(t))
+            LcmPollReply::Active(sample) => {
+                self.accept_source(Source::Refloat, false)?;
+                Ok(Some(
+                    RefloatTelemetry::from_sample(&sample).into_telemetry(),
+                ))
             }
         }
     }
@@ -340,38 +412,50 @@ impl Link {
     /// Accept one matching reply and report whether it is a parked Refloat
     /// sample that qualifies for guarded shutdown.
     pub fn receive_parked(&mut self, frame: &[u8]) -> Result<bool, Error> {
-        let body = frame_body(frame)?;
-        if body.first() == Some(&VALUES) {
-            validate_values(body)?;
-            if self.pending != Some(Source::Vesc) {
-                return Err(Error::Unexpected);
+        Ok(self
+            .receive(frame)?
+            .as_ref()
+            .is_some_and(Telemetry::is_safe_parked_for_shutdown))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refloat_native_shutdown_check_matches_telemetry_for_all_boundaries() {
+        for raw_state in 0u8..16 {
+            let state = RefloatState::from_nibble(raw_state).expect("state");
+            for pad_bits in 0u8..4 {
+                let footpad =
+                    refloat_protocol::FootpadState::from_wire_id(pad_bits).expect("footpad");
+                for handtest in [false, true] {
+                    let flags = RefloatFlags {
+                        state,
+                        footpad,
+                        handtest,
+                    };
+                    let motion = Motion::decode(state, 0).expect("motion");
+                    for erpm in [i16::MIN, -11, -10, 0, 10, 11, i16::MAX] {
+                        for input_amps in [i16::MIN, -2, -1, 0, 1, 2, i16::MAX] {
+                            let sample = RefloatTelemetry {
+                                flags,
+                                motion,
+                                fault: 0,
+                                erpm,
+                                input_amps,
+                                voltage: Decivolts::try_new(600).expect("voltage"),
+                                brightness: None,
+                            };
+                            assert_eq!(
+                                sample.is_safe_parked(),
+                                sample.into_telemetry().is_safe_parked_for_shutdown()
+                            );
+                        }
+                    }
+                }
             }
-            self.pending = None;
-            return Ok(false);
         }
-        let [36, 101, 24, after_poll @ ..] = body else {
-            return Err(Error::Payload);
-        };
-        let head = if after_poll.is_empty() {
-            None
-        } else {
-            Some(validate_refloat_after_poll(after_poll)?.head)
-        };
-        if self.pending != Some(Source::Refloat) {
-            return Err(Error::Unexpected);
-        }
-        self.pending = None;
-        let Some(head) = head else {
-            self.state = 51;
-            return Ok(false);
-        };
-        self.state = 52;
-        let flags = head[0];
-        let erpm = i16::from_be_bytes([head[3], head[4]]);
-        let amps = i16::from_be_bytes([head[5], head[6]]);
-        Ok(flags.wrapping_sub(6) < 10
-            && flags != 14
-            && erpm.wrapping_add(10) as u16 <= 20
-            && amps.wrapping_add(1) as u16 <= 2)
     }
 }

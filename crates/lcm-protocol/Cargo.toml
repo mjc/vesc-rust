@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
+hk32f030m = { path = "../hk32f030m" }
 vesc-protocol = { path = "../vesc-protocol" }
 
 [target.'cfg(not(target_os = "none"))'.dependencies.hmac]

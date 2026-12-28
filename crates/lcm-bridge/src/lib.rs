@@ -208,8 +208,10 @@ vescpkg_rs::vesc_package!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lcm_protocol::recovery::{CONFIRM_LEN, PAGE_SIZE, REQUEST_LEN, SLOT_SIZE};
-    use protocol::{DONE_PAGE_INDEX, FRAME_PREFIX, PAGES_PER_SLOT};
+    use lcm_protocol::recovery::PAGES_PER_SLOT;
+    use lcm_protocol::recovery::{
+        CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, PAGE_SIZE, REQUEST_LEN, SLOT_SIZE,
+    };
     use vesc_protocol::seal_short_frame;
     use vescpkg_rs::testing::FirmwareTest;
 

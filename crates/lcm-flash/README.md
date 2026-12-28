@@ -49,16 +49,18 @@ writes:
 
 - All images (standalone `.bin`/`.hex`, loader, and apps) are blocked from
   referencing Option Byte addresses (`0x1FFF_F800..0x1FFF_F818`),
-  `FLASH_OPTKEYR` (`0x4002_2008`), or Option Byte unlock keys
-  (`0x0819_2A3B`, `0x4C5D_6E7F`), and from writing Option Bytes or setting
-  `FLASH_CR` option bits (`OPTPG`, `OPTER`, `OPTWRE`, `OBL_LAUNCH`).
+  `FLASH_OPTKEYR` (`0x4002_2008`), `IOMUX` (`0x4001_7C00..0x4001_8000`), or
+  legacy STM32F4 Option Byte unlock keys (`0x0819_2A3B`, `0x4C5D_6E7F`), and
+  from writing Option Bytes or setting `FLASH_CR` option bits (`OPTPG`, `OPTER`,
+  `OPTWRE`, `OBL_LAUNCH`).
 - Standalone images (`lcm-flash flash`, `lcm-flash audit`, and `lcm-loader`)
   allow normal cold-boot GPIO setup while blocking reconfiguration of the
   HK32F030MF4P6 SWD debug pins (`PD5` SWDIO, `PB5` SWCLK, and `PA13`/`PA14`).
 - Dual-slot applications (`lcm-a`, `lcm-b`, or `lcm-flash audit --slot 0|1`)
-  are blocked from reconfiguring any GPIO register or writing to the Flash
-  controller, Option Bytes, RCC, SYSCFG/IOMUX, or `GPIOC` outputs (`PC5`
-  charging).
+  are blocked from reconfiguring any GPIO register, referencing HK32 Option Byte
+  unlock keys (`0x4567_0123`, `0xCDEF_89AB`, shared with `FLASH_KEYR`), or
+  writing to the Flash controller, Option Bytes, RCC, `SYSCFG` (`0x4001_0000`),
+  `IOMUX`, or `GPIOC` outputs (`PC5` charging).
 
 Use `audit` to check any `.bin` or Intel `.hex` image offline before flashing:
 
@@ -164,9 +166,13 @@ On a provisioned spare, use the original bundle file, a newer version, both
 new app binaries and an exclusive serial port. Versions are `1..=u32::MAX` and
 wrap modulo `2^32` using a forward window of `1..=2^31-1`, so `1` follows
 `u32::MAX` while an exact half-space jump (`2^31`) is rejected. Hold the button
-for four seconds at startup and release to enter maintenance. The loader
-requests the inactive slot over 115200 8N1. Stock Refloat provides telemetry
-only.
+for four seconds at startup and release to enter maintenance. Normally the
+loader requests the older inactive slot over 115200 8N1; immediately following
+an `IWDG` fallback reset (`IWDGRSTF` set), recovery protects the working
+fallback slot for that single boot only and requests the newer failed slot
+(and any subsequent power cycle or `bench-ota` soft reboot reverts to
+targeting the older slot; `--slot` on `ota ble` must match). Stock Refloat
+provides telemetry only.
 
 ```sh
 "$TOOL" ota uart "$PRIVATE/bundle.bin" 2 "$B/lcm-a.bin" "$B/lcm-b.bin" "$PORT"
