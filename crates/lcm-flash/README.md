@@ -42,19 +42,30 @@ pack declares an erased value of `0xaa`. The factory format explicitly pads with
 `0xff`. All bytes are supplied and verified. Confirm physical erase and
 programming behavior on the spare.
 
-Before writing or packaging, `lcm-flash` runs a fail-closed static ARMv6-M
-(Thumb-1) verifier over all code reachable from the vector table (plus any
-copied loader `.ramcode`) and rejects forbidden Option Byte constants
-(`0x1FFF_F800..0x1FFF_F818`, `FLASH_OPTKEYR`, and unlock keys):
+Before writing or packaging, `lcm-flash` runs a fast, compiler-agnostic
+ARMv6-M (Thumb-1) binary check (works on regular C/ALCM firmware as well as
+Rust binaries) that scans literal pools and tracks basic-block register/store
+writes:
 
-- Applications (`lcm-a`, `lcm-b`) are blocked from reconfiguring GPIO registers
-  or writing to the Flash controller, Option Bytes, RCC, or SYSCFG (only
-  `GPIOA_BSRR`, `GPIOA_BRR`, `USART1_ICR`, `USART1_TDR`, SysTick, and SRAM are
-  permitted).
-- Loaders (`lcm-loader`) are blocked from writing Option Bytes, setting
-  `FLASH_CR` option bits (`OPTPG`, `OPTER`, `OPTWRE`, `OBL_LAUNCH`), modifying
-  SWD pin bits (`PA13`/`PA14`) in `GPIOA` configuration registers or writing
-  `GPIOA_AFRH`, or asserting `PC5` (charging) via `GPIOC_ODR`/`GPIOC_BSRR`.
+- All images (standalone `.bin`/`.hex`, loader, and apps) are blocked from
+  referencing Option Byte addresses (`0x1FFF_F800..0x1FFF_F818`),
+  `FLASH_OPTKEYR` (`0x4002_2008`), or Option Byte unlock keys
+  (`0x0819_2A3B`, `0x4C5D_6E7F`), and from writing Option Bytes or setting
+  `FLASH_CR` option bits (`OPTPG`, `OPTER`, `OPTWRE`, `OBL_LAUNCH`).
+- Standalone images (`lcm-flash flash`, `lcm-flash audit`, and `lcm-loader`)
+  allow normal cold-boot GPIO setup while blocking reconfiguration of the
+  HK32F030MF4P6 SWD debug pins (`PD5` SWDIO, `PB5` SWCLK, and `PA13`/`PA14`).
+- Dual-slot applications (`lcm-a`, `lcm-b`, or `lcm-flash audit --slot 0|1`)
+  are blocked from reconfiguring any GPIO register or writing to the Flash
+  controller, Option Bytes, RCC, SYSCFG/IOMUX, or `GPIOC` outputs (`PC5`
+  charging).
+
+Use `audit` to check any `.bin` or Intel `.hex` image offline before flashing:
+
+```sh
+"$TOOL" audit firmware.hex
+"$TOOL" audit --slot 0 "$B/lcm-a.bin"
+```
 
 ## ST-Link over SWD
 
@@ -94,23 +105,34 @@ reads of the 16 KiB main flash. It excludes EEPROM and option bytes. `lcm-flash`
 keeps SHA-256 verification on the host for backups, `plan`, and `restore`. Stop
 if the original firmware cannot be read or the restore path is unproven.
 
-`inspect`, `install`, and `restore` read `FLASH_OBR` (`OPTERR`, `RDPRT1`,
-`RDPRT2`) and the six Option Byte words at `0x1FFF_F800..0x1FFF_F818` (requiring
-unlocked RDP0 halfword `0x55AA`). `lcm-flash` strips `probe-rs`'s built-in
-Option Byte and EEPROM NVM regions and flash algorithms before creating a
-session or loader, and refuses to stage writes outside main flash.
+`inspect`, `flash`, `install`, and `restore` read `FLASH_OBR` (`OPTERR`,
+`RDPRT1`, `RDPRT2`) and the six Option Byte words at
+`0x1FFF_F800..0x1FFF_F818` (requiring unlocked RDP0 halfword `0x55AA`).
+`lcm-flash` strips `probe-rs`'s built-in Option Byte and EEPROM NVM regions and
+flash algorithms before creating a session or loader, and refuses to stage
+writes outside main flash (`0x0800_0000..0x0800_4000`).
 
-`install` and `restore` replace **all main flash**. Both require `--write`, an
-unprotected target (`FLASH_WRPR = 0xffff_ffff`), unlocked unchanged Option
-Bytes, and a `--current` file matching the current main flash byte for byte.
-They use sector erase, program one page at a time, read back the entire image,
-and confirm `FLASH_OBR` and `0x1FFF_F800..0x1FFF_F818` are unchanged before
-resetting the target. It may run as soon as the probe disconnects. Neither
-grants mass erase permission or changes option bytes. See `"$TOOL" install
---help` and `"$TOOL" restore --help` for the required arguments. For a restore,
-first back up the current contents to a new file. Pass that file as `--current`
-and the original backup's recorded digest as `--sha256`. A successful readback
-confirms storage only. Check boot separately.
+`flash` writes any regular standalone HK32F030M firmware (`.bin` or Intel
+`.hex`, such as ALCM or stock firmware) strictly inside main flash, rejecting
+any Intel HEX record targeting Option Bytes, System Memory, EEPROM, or
+peripherals:
+
+```sh
+"$TOOL" flash --probe "$PROBE" --current "$PRIVATE/original.bin" --write firmware.hex
+```
+
+`flash`, `install`, and `restore` replace **all main flash**. All three require
+`--write`, an unprotected target (`FLASH_WRPR = 0xffff_ffff`), unlocked
+unchanged Option Bytes, and a `--current` file matching the current main flash
+byte for byte. They use sector erase, program one page at a time, read back the
+entire image, and confirm `FLASH_OBR` and `0x1FFF_F800..0x1FFF_F818` are
+unchanged before resetting the target. It may run as soon as the probe
+disconnects. None grants mass erase permission or changes option bytes. See
+`"$TOOL" flash --help`, `"$TOOL" install --help`, and `"$TOOL" restore --help`
+for the required arguments. For a restore, first back up the current contents
+to a new file. Pass that file as `--current` and the original backup's recorded
+digest as `--sha256`. A successful readback confirms storage only. Check boot
+separately.
 
 If a write fails, keep the spare powered and preserve the original backup.
 After fixing the fault, run `backup` to a new file and `verify` it. Use that

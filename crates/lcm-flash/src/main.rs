@@ -3,6 +3,7 @@
 
 mod audit;
 mod bench;
+mod hex;
 mod hk32;
 mod image;
 mod swd;
@@ -82,12 +83,27 @@ enum Action {
         connection: Probe,
         file: PathBuf,
     },
-    /// Install a verified factory image over SWD. Leaves option bytes unchanged
+    /// Install a verified dual-slot factory image over SWD. Leaves option bytes unchanged
     Install {
         #[command(flatten)]
         write: Write,
         #[command(flatten)]
         input: FactoryInput,
+    },
+    /// Flash any standalone HK32F030M firmware (.bin or Intel .hex) over SWD with Option-Byte and SWD-pin guards
+    Flash {
+        #[command(flatten)]
+        write: Write,
+        /// Standalone firmware image (.bin or Intel .hex, strictly inside `0x0800_0000..0x0800_4000`)
+        image: PathBuf,
+    },
+    /// Audit any .bin or Intel .hex firmware offline for forbidden Option-Byte writes or GPIO/SWD reconfiguration
+    Audit {
+        /// Firmware image (.bin or Intel .hex)
+        image: PathBuf,
+        /// Check with the stricter dual-slot app policy (slot 0 or 1) instead of standalone policy
+        #[arg(long)]
+        slot: Option<u8>,
     },
     /// Restore main flash from a raw backup with its original SHA-256
     Restore {
@@ -176,6 +192,37 @@ fn write_main(write: &Write, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn run_audit(image: &Path, slot: Option<u8>) -> Result<()> {
+    if let Some(slot_idx) = slot {
+        ensure!(slot_idx <= 1, "slot must be 0 or 1");
+        let raw = read(image)?;
+        audit::verify_binary(
+            audit::Policy::App,
+            lcm_protocol::recovery::slot_base(slot_idx),
+            &raw,
+        )?;
+        println!(
+            "App audit passed for slot {slot_idx} ({} bytes). SHA-256 {}",
+            raw.len(),
+            bench::digest(&raw)
+        );
+    } else {
+        let loaded = hex::load_main_flash(image)?;
+        hex::validate_standalone_vectors(&loaded.bytes)?;
+        audit::verify_binary(
+            audit::Policy::Standalone,
+            hk32::FLASH_BASE,
+            &loaded.bytes[..loaded.used_len],
+        )?;
+        println!(
+            "Standalone audit passed ({} bytes populated). SHA-256 {}",
+            loaded.used_len,
+            bench::digest(&loaded.bytes)
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().action {
         Action::Factory {
@@ -222,6 +269,18 @@ fn main() -> Result<()> {
             println!("Verified all 16 KiB. SHA-256 {}", bench::digest(&bytes));
         }
         Action::Install { write, input } => write_main(&write, &prepare(&input)?)?,
+        Action::Flash { write, image } => {
+            let loaded = hex::load_main_flash(&image)?;
+            hex::validate_standalone_vectors(&loaded.bytes)?;
+            audit::verify_binary(
+                audit::Policy::Standalone,
+                hk32::FLASH_BASE,
+                &loaded.bytes[..loaded.used_len],
+            )?;
+            swd::plan(&loaded.bytes)?;
+            write_main(&write, &loaded.bytes)?;
+        }
+        Action::Audit { image, slot } => run_audit(&image, slot)?,
         Action::Restore {
             write,
             backup,
@@ -258,11 +317,11 @@ mod tests {
 
     #[test]
     fn writes_require_explicit_consent_probe_and_backup() {
-        for command in ["install", "restore"] {
+        for command in ["install", "flash", "restore"] {
             let mut args = vec!["lcm-flash", command, "image.bin"];
             if command == "install" {
                 args.push("loader.bin");
-            } else {
+            } else if command == "restore" {
                 args.extend(["--sha256", "digest"]);
             }
             assert!(Cli::try_parse_from(&args).is_err());
