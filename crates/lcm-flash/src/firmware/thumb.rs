@@ -43,7 +43,14 @@ impl Reg {
     /// Zero-based register index suitable for indexing a 16-element array.
     #[inline]
     pub(crate) const fn index(self) -> usize {
-        self.0 as usize
+        #[cfg(target_pointer_width = "32")]
+        {
+            usize::from_le_bytes([self.0, 0, 0, 0])
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            usize::from_le_bytes([self.0, 0, 0, 0, 0, 0, 0, 0])
+        }
     }
 }
 

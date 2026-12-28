@@ -33,22 +33,36 @@ use hmac::{Hmac, Mac};
 #[cfg(not(target_os = "none"))]
 use sha2::Sha256;
 
-pub use hk32f030m::memory::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, VECTORS_LEN};
+pub use hk32f030m::memory::{
+    FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, PAGE_SIZE_U32, VECTORS_LEN, VECTORS_LEN_U32,
+};
 
+/// Size of the loader region preceding application slot A in bytes (`u32`, 8 KiB).
+pub const LOADER_SIZE_U32: u32 = 8192;
 /// Size of the loader region preceding application slot A (8 KiB).
 pub const LOADER_SIZE: usize = 8192;
 /// Base address of application slot A (immediately after the 8 KiB loader).
-#[allow(clippy::cast_possible_truncation)]
-pub const SLOTS_BASE: u32 = FLASH_BASE + LOADER_SIZE as u32;
+pub const SLOTS_BASE: u32 = FLASH_BASE + LOADER_SIZE_U32;
+/// Size of each of the two independently linked application slots in bytes (`u32`, 4 KiB).
+pub const SLOT_SIZE_U32: u32 = 4096;
 /// Size of each of the two independently linked application slots (4 KiB).
 pub const SLOT_SIZE: usize = 4096;
+/// Maximum application image length inside a slot in bytes (`u32`).
+pub const APP_BODY_SIZE_U32: u32 = SLOT_SIZE_U32 - PAGE_SIZE_U32;
 /// Maximum application image length inside a slot, including its vector table.
 /// The final [`PAGE_SIZE`] bytes of each slot hold the manifest page.
 pub const APP_BODY_SIZE: usize = SLOT_SIZE - PAGE_SIZE;
 /// Byte offset of the 32-byte device key at the end of the loader region.
 pub const KEY_OFFSET: usize = LOADER_SIZE - 32;
+/// Minimum valid application length in bytes (`u32`).
+pub const MIN_APP_LEN_U32: u32 = VECTORS_LEN_U32 + 2;
 /// Minimum valid application length: vector table plus one 16-bit Thumb instruction.
 pub const MIN_APP_LEN: usize = VECTORS_LEN + 2;
+
+const _: () = assert!(LOADER_SIZE == 8192 && LOADER_SIZE_U32 == 8192);
+const _: () = assert!(SLOT_SIZE == 4096 && SLOT_SIZE_U32 == 4096);
+const _: () = assert!(APP_BODY_SIZE == 3968 && APP_BODY_SIZE_U32 == 3968);
+const _: () = assert!(MIN_APP_LEN == 194 && MIN_APP_LEN_U32 == 194);
 /// Length of the fixed manifest header fields before the HMAC tag.
 pub(crate) const MANIFEST_FIELDS_LEN: usize = 20;
 /// Manifest header offset of the expected slot base address (`u32` LE).
@@ -159,9 +173,8 @@ fn read_u32_le_from_array<const N: usize, const OFFSET: usize>(bytes: &[u8; N]) 
 
 /// Base flash address for application `slot` (`0` = slot A, `1` = slot B).
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
 pub const fn slot_base(slot: u8) -> u32 {
-    SLOTS_BASE + (slot as u32) * SLOT_SIZE as u32
+    SLOTS_BASE + u32::from_le_bytes([slot, 0, 0, 0]) * SLOT_SIZE_U32
 }
 
 #[cfg(not(target_os = "none"))]

@@ -47,12 +47,12 @@ pub unsafe fn bootload(_locked: LockedGpio, vector_table_addr: u32) -> ! {
     // `pointer::offset(1)` provenance requirement before `bootstrap` sets MSP
     // and branches to the reset handler.
     unsafe {
-        let base = vector_table_addr as usize;
+        let base = super::mmio::addr_to_usize(vector_table_addr);
         let msp = core::ptr::without_provenance::<u32>(base).read_volatile();
         let reset = core::ptr::without_provenance::<u32>(base.wrapping_add(4)).read_volatile();
         cortex_m::asm::bootstrap(
-            core::ptr::without_provenance::<u32>(msp as usize),
-            core::ptr::without_provenance::<u32>(reset as usize),
+            core::ptr::without_provenance::<u32>(super::mmio::addr_to_usize(msp)),
+            core::ptr::without_provenance::<u32>(super::mmio::addr_to_usize(reset)),
         )
     }
 }

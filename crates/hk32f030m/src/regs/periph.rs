@@ -59,11 +59,37 @@ pub enum IwdgPrescaler {
     Div256 = 6,
 }
 
+#[inline]
+const fn widen_u16_to_u32(value: u16) -> u32 {
+    let [b0, b1] = value.to_le_bytes();
+    u32::from_le_bytes([b0, b1, 0, 0])
+}
+
+#[inline]
+const fn widen_u16_to_u64(value: u16) -> u64 {
+    let [b0, b1] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline]
+const fn widen_u32_to_u64(value: u32) -> u64 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
 impl IwdgPrescaler {
     /// Raw 3-bit `IWDG_PR` register encoding.
     #[must_use]
     pub const fn raw(self) -> u32 {
-        self as u32
+        match self {
+            Self::Div4 => 0,
+            Self::Div8 => 1,
+            Self::Div16 => 2,
+            Self::Div32 => 3,
+            Self::Div64 => 4,
+            Self::Div128 => 5,
+            Self::Div256 => 6,
+        }
     }
 }
 
@@ -95,7 +121,7 @@ impl IwdgReload {
     /// Raw 12-bit reload counter value.
     #[must_use]
     pub const fn raw(self) -> u32 {
-        self.0 as u32
+        widen_u16_to_u32(self.0)
     }
 }
 
@@ -154,8 +180,14 @@ pub mod tim1 {
     /// `TIM1_BDTR.MOE`: main output enable (bit 15).
     pub const BDTR_MOE: u32 = 1 << 15;
 
+    #[inline]
     const fn clamp_percent(duty_pct: u16) -> u32 {
-        if duty_pct > 100 { 100 } else { duty_pct as u32 }
+        let clamped = if duty_pct > 100 {
+            100
+        } else {
+            duty_pct.to_le_bytes()[0]
+        };
+        u32::from_le_bytes([clamped, 0, 0, 0])
     }
 
     /// Convert a `0..=100` percentage into a true full-range PWM-mode-2
@@ -245,18 +277,20 @@ impl BaudDivider {
         if baud == 0 {
             return None;
         }
-        let rounded = (pclk_hz as u64 + (baud as u64 / 2)) / (baud as u64);
-        if rounded < Self::MIN as u64 || rounded > u16::MAX as u64 {
+        let pclk = widen_u32_to_u64(pclk_hz);
+        let baud_u64 = widen_u32_to_u64(baud);
+        let rounded = (pclk + (baud_u64 / 2)) / baud_u64;
+        if rounded < widen_u16_to_u64(Self::MIN) || rounded > widen_u16_to_u64(u16::MAX) {
             return None;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        Some(Self(rounded as u16))
+        let [b0, b1, ..] = rounded.to_le_bytes();
+        Some(Self(u16::from_le_bytes([b0, b1])))
     }
 
     /// Raw 16-bit `USART1_BRR` register value.
     #[must_use]
     pub const fn raw(self) -> u32 {
-        self.0 as u32
+        widen_u16_to_u32(self.0)
     }
 }
 

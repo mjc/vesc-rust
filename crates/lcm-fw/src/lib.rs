@@ -7,6 +7,16 @@
 
 #![no_std]
 #![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss
+    )
+)]
 
 /// Hardware-agnostic LCM application controller driven by `embedded-hal` 1.0 traits.
 pub mod app;

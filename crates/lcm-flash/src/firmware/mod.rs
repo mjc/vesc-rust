@@ -100,18 +100,22 @@ pub fn parse_intel_hex(text: &str) -> Result<LoadedImage> {
                 let start = upper_base
                     .checked_add(u64::from(offset))
                     .context("Intel HEX address overflow")?;
+                let seg_len =
+                    u64::try_from(value.len()).context("Intel HEX segment length overflow")?;
                 let end = start
-                    .checked_add(value.len() as u64)
+                    .checked_add(seg_len)
                     .context("Intel HEX segment end overflow")?;
                 check_flash_range(line_no, start, end)?;
                 let rel = usize::try_from(start - u64::from(FLASH_BASE))
                     .context("Intel HEX flash offset overflow")?;
                 for (i, &b) in value.iter().enumerate() {
-                    ensure!(
-                        !written[rel + i],
-                        "Intel HEX line {line_no}: overlapping byte at {:#010x}",
-                        start + i as u64
-                    );
+                    if written[rel + i] {
+                        let off = u64::try_from(i).context("Intel HEX byte offset overflow")?;
+                        bail!(
+                            "Intel HEX line {line_no}: overlapping byte at {:#010x}",
+                            start + off
+                        );
+                    }
                     bytes[rel + i] = b;
                     written[rel + i] = true;
                 }

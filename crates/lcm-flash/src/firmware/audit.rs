@@ -432,8 +432,11 @@ fn exception_targets(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
 fn detect_code_start(base: u32, end: u32, bytes: &[u8]) -> usize {
     let mut earliest = bytes.len();
     for target in exception_targets(bytes) {
-        if target >= base + 8 && target < end {
-            earliest = earliest.min((target - base) as usize);
+        if target >= base + 8
+            && target < end
+            && let Ok(off) = usize::try_from(target - base)
+        {
+            earliest = earliest.min(off);
         }
     }
     if earliest < bytes.len() {

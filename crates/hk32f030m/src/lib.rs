@@ -10,6 +10,16 @@
 
 #![no_std]
 #![deny(warnings, clippy::pedantic)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss
+    )
+)]
 
 /// HK32F030MF4P6 physical memory map and address-range classifier.
 pub mod memory;
