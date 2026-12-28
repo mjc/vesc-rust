@@ -169,12 +169,10 @@ impl BarPattern {
                 scale,
             } => {
                 let rgb = color.to_rgb(scale_channel(intensity, scale));
-                let (left_half, right_half) = pixels.split_at_mut(HALF_BAR_PIXELS);
-                if left {
-                    left_half.fill(rgb);
-                }
-                if right {
-                    right_half.fill(rgb);
+                let start = if left { 0 } else { HALF_BAR_PIXELS };
+                let end = if right { BAR_PIXELS } else { HALF_BAR_PIXELS };
+                if let Some(slice) = pixels.get_mut(start..end) {
+                    slice.fill(rgb);
                 }
             }
         }

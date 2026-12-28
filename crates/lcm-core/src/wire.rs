@@ -17,9 +17,6 @@ const VALUES: u8 = 4;
 const SHUTDOWN_MAX_ERPM: u32 = 10;
 /// Maximum absolute battery current (centiamps) allowed for guarded shutdown.
 const SHUTDOWN_MAX_CENTIAMPS: u32 = 100;
-/// Maximum absolute battery current (whole amps) in Refloat wire units for shutdown.
-#[cfg(test)]
-const SHUTDOWN_MAX_REFLOAT_AMPS: u16 = 1;
 /// Consecutive missed Refloat polls allowed before falling back to `GET_VALUES`.
 const REFLOAT_MAX_MISSES: u8 = 2;
 /// Number of `GET_VALUES` slots spent before reprobing Refloat.
@@ -72,86 +69,20 @@ pub enum Source {
     Vesc,
 }
 
-/// Validated Refloat telemetry in native wire units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RefloatTelemetry {
-    flags: RefloatFlags,
-    motion: Motion,
-    fault: u8,
-    erpm: i16,
-    input_amps: i16,
-    voltage: Decivolts,
-    brightness: Option<LcmBrightness>,
-}
-
-impl RefloatTelemetry {
-    #[inline(always)]
-    const fn from_sample(sample: &refloat_protocol::LcmSample<'_>) -> Self {
-        Self {
-            flags: sample.flags(),
-            motion: sample.motion(),
-            fault: sample.fault(),
-            erpm: sample.erpm(),
-            input_amps: sample.input_amps(),
-            voltage: sample.voltage(),
-            brightness: sample.brightness(),
-        }
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    fn is_safe_parked(self) -> bool {
-        is_safe_parked_flags(
-            self.flags.state,
-            self.motion,
-            self.flags.footpad.is_clear(),
-            self.flags.handtest,
-        ) && u32::from(self.erpm.unsigned_abs()) <= SHUTDOWN_MAX_ERPM
-            && self.input_amps.unsigned_abs() <= SHUTDOWN_MAX_REFLOAT_AMPS
-    }
-
-    #[inline(always)]
-    fn into_telemetry(self) -> Telemetry {
-        Telemetry {
-            source: Source::Refloat,
-            motion: self.motion,
-            state: Some(self.flags.state),
-            pads: self.flags.pads_bits(),
-            handtest: self.flags.handtest,
-            fault: self.fault,
-            erpm: i32::from(self.erpm),
-            input_centiamps: i32::from(self.input_amps) * 100,
-            decivolts: self.voltage.get(),
-            brightness: self.brightness.map(LcmBrightness::as_array),
-        }
-    }
-}
-
-/// Validated VESC `GET_VALUES` fallback telemetry in native wire units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct VescTelemetry {
-    motion: Motion,
-    fault: u8,
-    erpm: i32,
-    input_centiamps: i32,
-    voltage: Decivolts,
-}
-
-impl VescTelemetry {
-    #[inline(always)]
-    const fn into_telemetry(self) -> Telemetry {
-        Telemetry {
-            source: Source::Vesc,
-            motion: self.motion,
-            state: None,
-            pads: 0,
-            handtest: false,
-            fault: self.fault,
-            erpm: self.erpm,
-            input_centiamps: self.input_centiamps,
-            decivolts: self.voltage.get(),
-            brightness: None,
-        }
+#[inline(always)]
+fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry {
+    let flags = sample.flags();
+    Telemetry {
+        source: Source::Refloat,
+        motion: sample.motion(),
+        state: Some(flags.state),
+        pads: flags.pads_bits(),
+        handtest: flags.handtest,
+        fault: sample.fault(),
+        erpm: i32::from(sample.erpm()),
+        input_centiamps: i32::from(sample.input_amps()) * 100,
+        decivolts: sample.voltage().get(),
+        brightness: sample.brightness().map(LcmBrightness::as_array),
     }
 }
 
@@ -209,13 +140,6 @@ pub enum Reply {
     Sample(Telemetry),
 }
 
-/// Validated 54-byte prefix of a VESC `GET_VALUES` response.
-struct ValuesPrefix<'a> {
-    bytes: &'a [u8; 54],
-    duty: u8,
-    voltage: Decivolts,
-}
-
 #[inline(always)]
 fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
     if frame.len() > MAX_FRAME {
@@ -225,7 +149,7 @@ fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
 }
 
 #[inline(always)]
-fn validate_values(body: &[u8]) -> Result<ValuesPrefix<'_>, Error> {
+fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
     // Through the fault byte of the full GET_VALUES response. Later firmware
     // appends PID, controller ID, temperatures, d/q voltages and status.
     let bytes: &[u8; 54] = body.first_chunk().ok_or(Error::Payload)?;
@@ -237,38 +161,28 @@ fn validate_values(body: &[u8]) -> Result<ValuesPrefix<'_>, Error> {
     let duty = u8::try_from((u32::from(permille) * 205) >> 11).unwrap_or(u8::MAX);
     let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([bytes[27], bytes[28]]))
         .ok_or(Error::Payload)?;
-    Ok(ValuesPrefix {
-        bytes,
-        duty,
-        voltage,
-    })
-}
-
-#[inline(always)]
-fn decode_values_from_prefix(prefix: ValuesPrefix<'_>) -> VescTelemetry {
-    let bytes = prefix.bytes;
     let input_centiamps = i32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
     let erpm = i32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
     let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
         Motion::Riding {
-            duty: prefix.duty,
+            duty,
             inverted: false,
         }
     } else {
         Motion::Parked { pitch: 0 }
     };
-    VescTelemetry {
+    Ok(Telemetry {
+        source: Source::Vesc,
         motion,
+        state: None,
+        pads: 0,
+        handtest: false,
         fault: bytes[53],
         erpm,
         input_centiamps,
-        voltage: prefix.voltage,
-    }
-}
-
-#[inline(always)]
-fn decode_values(body: &[u8]) -> Result<VescTelemetry, Error> {
-    validate_values(body).map(decode_values_from_prefix)
+        decivolts: voltage.get(),
+        brightness: None,
+    })
 }
 
 /// Decode exactly one UART frame. The receive driver must discard partial
@@ -276,13 +190,11 @@ fn decode_values(body: &[u8]) -> Result<VescTelemetry, Error> {
 pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
     let body = frame_body(frame)?;
     if body.first() == Some(&VALUES) {
-        return decode_values(body).map(|v| Reply::Sample(v.into_telemetry()));
+        return decode_values(body).map(Reply::Sample);
     }
     match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
         LcmPollReply::Disabled => Ok(Reply::Disabled),
-        LcmPollReply::Active(sample) => Ok(Reply::Sample(
-            RefloatTelemetry::from_sample(&sample).into_telemetry(),
-        )),
+        LcmPollReply::Active(sample) => Ok(Reply::Sample(telemetry_from_refloat(&sample))),
     }
 }
 
@@ -389,9 +301,9 @@ impl Link {
     pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
         let body = frame_body(frame)?;
         if body.first() == Some(&VALUES) {
-            let prefix = validate_values(body)?;
+            let sample = decode_values(body)?;
             self.accept_source(Source::Vesc, false)?;
-            return Ok(Some(decode_values_from_prefix(prefix).into_telemetry()));
+            return Ok(Some(sample));
         }
         match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
             LcmPollReply::Disabled => {
@@ -400,9 +312,7 @@ impl Link {
             }
             LcmPollReply::Active(sample) => {
                 self.accept_source(Source::Refloat, false)?;
-                Ok(Some(
-                    RefloatTelemetry::from_sample(&sample).into_telemetry(),
-                ))
+                Ok(Some(telemetry_from_refloat(&sample)))
             }
         }
     }
@@ -437,19 +347,26 @@ mod tests {
                     let motion = Motion::decode(state, 0).expect("motion");
                     for erpm in [i16::MIN, -11, -10, 0, 10, 11, i16::MAX] {
                         for input_amps in [i16::MIN, -2, -1, 0, 1, 2, i16::MAX] {
-                            let sample = RefloatTelemetry {
-                                flags,
+                            let expected = is_safe_parked_flags(
+                                flags.state,
                                 motion,
+                                flags.footpad.is_clear(),
+                                flags.handtest,
+                            ) && u32::from(erpm.unsigned_abs()) <= SHUTDOWN_MAX_ERPM
+                                && input_amps.unsigned_abs() <= 1;
+                            let sample = Telemetry {
+                                source: Source::Refloat,
+                                motion,
+                                state: Some(flags.state),
+                                pads: flags.pads_bits(),
+                                handtest: flags.handtest,
                                 fault: 0,
-                                erpm,
-                                input_amps,
-                                voltage: Decivolts::try_new(600).expect("voltage"),
+                                erpm: i32::from(erpm),
+                                input_centiamps: i32::from(input_amps) * 100,
+                                decivolts: 600,
                                 brightness: None,
                             };
-                            assert_eq!(
-                                sample.is_safe_parked(),
-                                sample.into_telemetry().is_safe_parked_for_shutdown()
-                            );
+                            assert_eq!(expected, sample.is_safe_parked_for_shutdown());
                         }
                     }
                 }

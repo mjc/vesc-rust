@@ -265,7 +265,7 @@ impl TelemetryCache {
             self.fault_active = false;
             self.last_lights.headlight = STANDBY_HEADLIGHT_PCT;
             self.last_lights.alarm = false;
-            self.last_lights.pixels = [[0u8; 3]; 10];
+            self.last_lights.pixels.as_flattened_mut().fill(0);
             if let Some(pixel) = self.last_lights.pixels.get_mut(clock.standby_pixel_index()) {
                 *pixel = STANDBY_PIXEL_RGB;
             }
@@ -275,7 +275,7 @@ impl TelemetryCache {
 
     #[inline(always)]
     fn clear_pixels(&mut self) -> &[[u8; 3]; 10] {
-        self.last_lights.pixels = [[0; 3]; 10];
+        self.last_lights.pixels.as_flattened_mut().fill(0);
         &self.last_lights.pixels
     }
 }
@@ -446,9 +446,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         };
 
         let btn = self.button.sample(io.button.is_active());
-        if btn.short_click {
-            self.lights_on = !self.lights_on;
-        }
 
         if self.shutdown.update::<BENCH_OTA>(btn.pressed, evidence) {
             io.buzzer.activate();
@@ -460,8 +457,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
         let (lights, fault_active) = self.cache.output(&self.clock);
         let alarm_active = lights.alarm;
-        if btn.short_click && !alarm_active && !fault_active {
-            self.buzzer.trigger(BuzzerPattern::ACK);
+        if btn.short_click {
+            self.lights_on = !self.lights_on;
+            if !alarm_active && !fault_active {
+                self.buzzer.trigger(BuzzerPattern::ACK);
+            }
         }
         platform.set_headlights(if self.lights_on { lights.headlight } else { 0 });
         platform.show_pixels(&lights.pixels);
