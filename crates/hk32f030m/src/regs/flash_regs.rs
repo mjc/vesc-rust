@@ -47,7 +47,13 @@ pub mod flash {
 
     /// `FLASH_ACR` latency field mask (`bits 2:0`).
     pub const FLASH_ACR_LATENCY_MASK: u32 = 0b111;
-    /// `FLASH_ACR` latency setting: 2 wait states for 32 MHz HSI.
+    /// `FLASH_ACR` latency setting: `0b010` used by vendor `SetSysClockToHSI_32M`.
+    ///
+    /// Note: HK32F030M User Manual §3.5.1 documents `0b001` (1 wait state) for
+    /// 32 MHz and marks `0b010` reserved, whereas Hangshun's SPL `SetSysClockToHSI_32M`
+    /// (`system_hk32f030m.c`), shipped Floatwheel firmware, and ALCM (including
+    /// cycle-sensitive `ws2812.s`) all execute with `0b010`. Retained defensively
+    /// until `1 WS` + WS2812 timing is characterized on an exposed bench chip.
     pub const FLASH_ACR_LATENCY_2WS: u32 = 2;
 
     /// `FLASH_CR.PG`: halfword programming enable.
@@ -77,6 +83,9 @@ bitflags! {
         /// Option byte write unlock flag (`OPTWRE`, bit 9).
         const OPTWRE = 1 << 9;
         /// Reload Option Bytes from flash and reset the chip (`OBL_LAUNCH`, bit 13).
+        ///
+        /// `FLASH_CR[13]` is reserved in the HK32F030M RM (unlike STM32F0);
+        /// defensively retained in [`FLASH_CR_FORBIDDEN_MASK`].
         const OBL_LAUNCH = 1 << 13;
     }
 }
@@ -95,6 +104,12 @@ pub const OBR_RDPRT2: u32 = 1 << 2;
 pub const RDP_UNLOCKED_HALFWORD: u32 = 0x55aa;
 
 /// First magic word required to unlock Option Byte writes via `FLASH_OPTKEYR`.
-pub const OPT_KEY1: u32 = 0x0819_2a3b;
+///
+/// HK32F030M reuses the main-flash unlock key pair (`0x4567_0123` / `0xCDEF_89AB`)
+/// and distinguishes `FLASH_KEYR` vs `FLASH_OPTKEYR` by register address.
+pub const OPT_KEY1: u32 = flash::KEY1;
 /// Second magic word required to unlock Option Byte writes via `FLASH_OPTKEYR`.
-pub const OPT_KEY2: u32 = 0x4c5d_6e7f;
+///
+/// HK32F030M reuses the main-flash unlock key pair (`0x4567_0123` / `0xCDEF_89AB`)
+/// and distinguishes `FLASH_KEYR` vs `FLASH_OPTKEYR` by register address.
+pub const OPT_KEY2: u32 = flash::KEY2;

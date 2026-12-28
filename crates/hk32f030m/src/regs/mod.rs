@@ -29,8 +29,10 @@ pub use gpio::{
 };
 pub use periph::{
     BaudDivider, IWDG_BASE, IWDG_END, IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR,
-    IwdgPrescaler, IwdgReload, SysTickReload, TIM1_BASE, USART1_BASE, iwdg, tim1, usart1,
+    IWDG_SR_ADDR, IwdgPrescaler, IwdgReload, SysTickReload, TIM1_BASE, USART1_BASE, iwdg, tim1,
+    usart1,
 };
 pub use rcc_regs::{
-    AhbClocks, Apb2Clocks, RCC_BASE, RCC_END, ResetCause, SYSCFG_BASE, SYSCFG_END, rcc,
+    AhbClocks, Apb2Clocks, IOMUX_BASE, IOMUX_END, RCC_BASE, RCC_END, ResetCause, SYSCFG_BASE,
+    SYSCFG_END, rcc,
 };

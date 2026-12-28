@@ -13,7 +13,9 @@ use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
 
 /// Zero-sized digital input pin (`PORT` = `GPIOx_BASE`, `PIN` in `0..=15`).
 #[derive(Clone, Copy, Debug)]
-pub struct Input<const PORT: u32, const PIN: u8>;
+pub struct Input<const PORT: u32, const PIN: u8> {
+    _private: (),
+}
 
 impl<const PORT: u32, const PIN: u8> Input<PORT, PIN> {
     const fn assert_valid() {
@@ -27,7 +29,7 @@ impl<const PORT: u32, const PIN: u8> Input<PORT, PIN> {
         const {
             Self::assert_valid();
         }
-        Self
+        Self { _private: () }
     }
 }
 
@@ -61,7 +63,9 @@ impl<const PORT: u32, const PIN: u8> InputPin for Input<PORT, PIN> {
 /// Zero-sized digital output pin (`PORT` = `GPIOx_BASE`, `PIN` in `0..=15`),
 /// compile-time guarded against protected SWD pins (`PB5`, `PD5`, `PA13`/`PA14`).
 #[derive(Clone, Copy, Debug)]
-pub struct Output<const PORT: u32, const PIN: u8>;
+pub struct Output<const PORT: u32, const PIN: u8> {
+    _private: (),
+}
 
 impl<const PORT: u32, const PIN: u8> Output<PORT, PIN> {
     const BIT: u32 = Pin::<PORT, PIN>::new().bit();
@@ -70,7 +74,7 @@ impl<const PORT: u32, const PIN: u8> Output<PORT, PIN> {
     #[must_use]
     pub const fn new() -> Self {
         let _ = Self::BIT;
-        Self
+        Self { _private: () }
     }
 }
 
@@ -135,8 +139,9 @@ pub fn reset_pins<const PORT: u32, const MASK: u32>() {
 /// unlocked and may be modified during cold boot.
 ///
 /// Consumed by [`UnlockedGpio::lock_all_ports`], which locks and confirms
-/// `GPIOA` and `GPIOB` via two `GPIOx_LCKR` reads, attempts `GPIOC` and
-/// `GPIOD` when clocked, and returns [`LockedGpio`] (or [`GpioLockError`]).
+/// `GPIOA` and `GPIOB` on the second `GPIOx_LCKR` confirmation read, attempts
+/// `GPIOC` and `GPIOD` when clocked, and returns [`LockedGpio`] (or
+/// [`GpioLockError`]).
 #[derive(Debug)]
 pub struct UnlockedGpio {
     _private: (),
@@ -148,12 +153,13 @@ pub struct UnlockedGpio {
 pub enum GpioLockError {
     /// The port's `RCC_AHBENR` clock gate was disabled when locking ran.
     ClockDisabled(GpioPort),
-    /// Two `GPIOx_LCKR` reads did not confirm `LCKK | GPIO_LCKR_ALL_PINS`.
+    /// The second `GPIOx_LCKR` confirmation read did not report
+    /// `LCKK | GPIO_LCKR_ALL_PINS`.
     LockFailed(GpioPort),
 }
 
 /// Proof that `GPIOA` and `GPIOB` pin configurations have been locked and
-/// confirmed via two `GPIOx_LCKR` reads until reset.
+/// confirmed on the second `GPIOx_LCKR` confirmation read until reset.
 ///
 /// The HK32F030M vendor driver restricts `GPIO_PinLockConfig` to `GPIOA` and
 /// `GPIOB` (`IS_GPIO_LIST_PERIPH`). [`UnlockedGpio::lock_all_ports`] still
@@ -179,16 +185,16 @@ const _: () = {
 };
 
 impl LockedGpio {
-    /// Return `true` if `GPIOC` was clocked and both `GPIOx_LCKR` reads
-    /// confirmed `LCKK | GPIO_LCKR_ALL_PINS`.
+    /// Return `true` if `GPIOC` was clocked and the second `GPIOx_LCKR`
+    /// confirmation read reported `LCKK | GPIO_LCKR_ALL_PINS`.
     #[inline]
     #[must_use]
     pub const fn gpioc_locked(self) -> bool {
         self.cd_confirmed & GPIOC_LOCKED_BIT != 0
     }
 
-    /// Return `true` if `GPIOD` was clocked and both `GPIOx_LCKR` reads
-    /// confirmed `LCKK | GPIO_LCKR_ALL_PINS`.
+    /// Return `true` if `GPIOD` was clocked and the second `GPIOx_LCKR`
+    /// confirmation read reported `LCKK | GPIO_LCKR_ALL_PINS`.
     #[inline]
     #[must_use]
     pub const fn gpiod_locked(self) -> bool {
@@ -199,7 +205,7 @@ impl LockedGpio {
 macro_rules! configure_reg {
     (
         $(#[$meta:meta])*
-        $name:ident, $offset:expr, $guard:ident, $reg_name:literal
+        $name:ident, $offset:expr, $guard:ident, $reg_name:literal $(, max_clear = $max_clear:expr)?
     ) => {
         $(#[$meta])*
         #[inline]
@@ -207,6 +213,12 @@ macro_rules! configure_reg {
         pub fn $name<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
             const {
                 assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
+                $(
+                    assert!(
+                        CLEAR <= $max_clear,
+                        concat!($reg_name, " clear mask must only touch pins 0..=15")
+                    );
+                )?
                 assert!(
                     SET & !CLEAR == 0,
                     "set bits must be contained within field clear mask"
@@ -246,7 +258,8 @@ impl UnlockedGpio {
         configure_otyper,
         GPIO_OTYPER,
         is_swd_safe_1bit,
-        "GPIOx_OTYPER"
+        "GPIOx_OTYPER",
+        max_clear = 0xffff
     );
     configure_reg!(
         /// Update `GPIOx_OSPEEDR` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
@@ -278,7 +291,7 @@ impl UnlockedGpio {
     );
 
     /// Lock `GPIOA` and `GPIOB` (required, returning [`GpioLockError`] if
-    /// unclocked or if either of the two `GPIOx_LCKR` confirmation reads fails)
+    /// unclocked or if the second `GPIOx_LCKR` confirmation read fails)
     /// and attempt locking `GPIOC` and `GPIOD` when their clocks are enabled.
     ///
     /// Consumes `self` even on failure so callers cannot continue reconfiguring
@@ -288,7 +301,8 @@ impl UnlockedGpio {
     ///
     /// Returns [`GpioLockError::ClockDisabled`] if `GPIOA` or `GPIOB` is not
     /// enabled in `RCC_AHBENR`, or [`GpioLockError::LockFailed`] if either
-    /// port fails 2-read `LCKK | GPIO_LCKR_ALL_PINS` verification.
+    /// port fails the second `GPIOx_LCKR` confirmation read for
+    /// `LCKK | GPIO_LCKR_ALL_PINS`.
     pub fn lock_all_ports(self) -> Result<LockedGpio, GpioLockError> {
         // SAFETY: `RCC_AHBENR` is a read-only clock-gate query here.
         let ahbenr = unsafe { read(RCC_BASE + rcc::AHBENR) };
@@ -315,15 +329,14 @@ impl UnlockedGpio {
     }
 }
 
-/// Execute the vendor 3-write + 2-read `GPIOx_LCKR` lock sequence for all 16
-/// pins on `port` and confirm `LCKK | GPIO_LCKR_ALL_PINS` on the second read.
+/// Execute the vendor 3-write + 2-read `GPIOx_LCKR` lock sequence for all 8
+/// implemented HK32F030M pins (`0..=7`) on `port` and confirm
+/// `LCKK | GPIO_LCKR_ALL_PINS` (`0x0001_00ff`) on the second read.
 ///
 /// The first read after the 3-write key sequence may return `LCKK == 0` on
 /// STM32F0/HK32 silicon while latching the lock, so only the second read is
-/// checked for confirmation.
-///
-/// Note: HK32F030MF4P6 only pins out a subset of each 16-bit port; verify on
-/// physical silicon whether unimplemented pin bits read back set in `LCKR`.
+/// checked for confirmation. Reserved bits `15:8` are excluded because HK32F030M
+/// User Manual §8.3.8 defines only bits `7:0` as lockable.
 #[inline(never)]
 fn try_lock_port(port: GpioPort) -> bool {
     let lckr = port.base() + GPIO_LCKR;

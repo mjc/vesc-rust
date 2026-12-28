@@ -26,19 +26,26 @@ pub fn halt() -> ! {
 /// Reset MSP from `vector_table_addr[0]` and branch to `vector_table_addr[1]`.
 ///
 /// Consumes [`LockedGpio`] to prove `GPIOA` and `GPIOB` have been frozen and
-/// confirmed via two `GPIOx_LCKR` reads before handing control to an
-/// application slot. Because the HK32F030M vendor driver restricts
-/// `GPIO_PinLockConfig` to ports A and B, callers must either inspect
+/// confirmed on the second `GPIOx_LCKR` confirmation read before handing
+/// control to an application slot. Because the HK32F030M vendor driver
+/// restricts `GPIO_PinLockConfig` to ports A and B, callers must either inspect
 /// [`LockedGpio::gpioc_locked`] / [`LockedGpio::gpiod_locked`] or enforce
 /// unconditional static audit rules for `GPIOC` and `GPIOD` (including `PD5` SWDIO).
 ///
 /// # Safety
 ///
-/// `vector_table_addr` must point to a validated, 4-byte-aligned Cortex-M0
-/// vector table with a valid initial stack pointer and Thumb reset vector.
+/// - `vector_table_addr` must point to a validated, 4-byte-aligned Cortex-M0
+///   vector table with a valid initial stack pointer and Thumb reset vector.
+/// - Interrupts must be masked (e.g. via [`disable_interrupts`]) before
+///   switching `MSP` and jumping to the target image.
 #[inline]
 pub unsafe fn bootload(_locked: LockedGpio, vector_table_addr: u32) -> ! {
     // SAFETY: caller verified the target slot's MSP and Thumb reset vector,
-    // and proved via `LockedGpio` that `GPIOA` and `GPIOB` are locked until reset.
-    unsafe { cortex_m::asm::bootload(vector_table_addr as *const u32) }
+    // masked interrupts, and proved via `LockedGpio` that `GPIOA` and `GPIOB`
+    // are locked until reset.
+    unsafe {
+        cortex_m::asm::bootload(core::ptr::without_provenance::<u32>(
+            vector_table_addr as usize,
+        ))
+    }
 }

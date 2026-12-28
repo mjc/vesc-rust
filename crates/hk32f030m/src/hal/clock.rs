@@ -11,11 +11,13 @@ use crate::regs::{BaudDivider, FLASH_CTRL_BASE, RCC_BASE, SysTickReload, flash, 
 /// Zero-sized proof that the HK32F030M system clock (`HCLK = PCLK`) is running
 /// on 32 MHz HSI (`RCC_CFGR.SWS` verified) with 2 conservative flash wait states.
 ///
-/// Factory HSI trim (`0x1FFF_F820`) is applied when its two halfwords have
-/// no overlapping set bits (`trim & (trim >> 16) == 0`); otherwise the reset
-/// default `HSITRIM` value is retained. This preserves the current verified
-/// hardware behavior until vendor silicon encoding is confirmed (an exact
-/// complement check would be `(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
+/// Factory HSI trim (`0x1FFF_F820`) is applied when its low halfword is
+/// non-zero and its two halfwords have no overlapping set bits
+/// (`(trim & 0xffff) != 0 && (trim & (trim >> 16)) == 0`); otherwise the reset
+/// default `HSITRIM` value is retained. This rejects blank `0x0000_0000` words
+/// while preserving current verified hardware behavior until vendor silicon
+/// encoding is confirmed (an exact complement check would be
+/// `(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
 ///
 /// Required by [`Self::start_millisecond_tick`], [`Self::start_uart1`], and
 /// [`Self::start_pwm100hz`] so baud rates and timer periods cannot be
@@ -150,13 +152,16 @@ pub fn enable_clocks(ahb: AhbClocks, apb2: Apb2Clocks) {
 /// flash wait states, optional factory HSI trim (`0x1FFF_F820`), and flash
 /// interface clock `/8` (matching vendor `SystemInit`), returning [`Hsi32Clocks`].
 ///
-/// - **Wait states:** HK32F030M datasheet specifies 1 wait state at 32 MHz;
-///   this crate keeps 2 wait states as a conservative margin until silicon
-///   timing (including bitbanged WS2812 pulses) is re-characterized.
+/// - **Wait states:** HK32F030M User Manual §3.5.1 / datasheet Table 3-1 document
+///   1 wait state (`0b001`) at 32 MHz and mark `0b010` reserved, while Hangshun's
+///   SPL `SetSysClockToHSI_32M`, Floatwheel, and ALCM all run `0b010` (`FLASH_Latency_2`)
+///   with cycle-timed WS2812 bitbanging. This crate retains `0b010` defensively until
+///   `1 WS` + WS2812 pulse widths are re-characterized on an open bench chip.
 /// - **Calibration fallback:** If the factory trim word at `0x1FFF_F820` has
-///   overlapping set bits across its low and high halfwords
-///   (`!rcc::has_non_overlapping_hsi_trim(trim)`), the reset default `HSITRIM`
-///   value is retained (untrimmed nominal 32 MHz HSI). This preserves current
+///   a zero low halfword or overlapping set bits across its low and high
+///   halfwords (`!rcc::has_non_overlapping_hsi_trim(trim)`), the reset default
+///   `HSITRIM` value is retained (untrimmed nominal 32 MHz HSI). This avoids
+///   blank `0x0000_0000` words wiping `HSITRIM` while preserving current
 ///   verified hardware behavior until vendor silicon encoding is confirmed; an
 ///   exact complement check would be `(trim ^ (trim >> 16)) & 0xffff == 0xffff`.
 /// - **Verification:** Explicitly sets `RCC_CR.HSION`, waits for `HSIRDY`,

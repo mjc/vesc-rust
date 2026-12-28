@@ -40,8 +40,9 @@ pub const GPIO_AFRH: u32 = 0x24;
 /// `GPIOx_BRR` offset (`+0x28`): atomic per-pin output reset (bits `0..=15`).
 pub const GPIO_BRR: u32 = 0x28;
 
-/// `GPIOx_LCKR` mask selecting all 16 pins (`bits 0..=15`).
-pub const GPIO_LCKR_ALL_PINS: u32 = 0xffff;
+/// `GPIOx_LCKR` mask selecting the 8 implemented HK32F030M port pins (`bits 0..=7`;
+/// User Manual §8.3.8 reserves `bits 15:8` at reset value `0`).
+pub const GPIO_LCKR_ALL_PINS: u32 = 0x00ff;
 /// `GPIOx_LCKR.LCKK` lock-key trigger bit (bit 16).
 pub const GPIO_LCKR_LOCK_KEY: u32 = 1 << 16;
 

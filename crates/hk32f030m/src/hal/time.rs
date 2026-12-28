@@ -103,8 +103,10 @@ impl DelayNs for MillisecondTick {
 /// underneath an active [`MillisecondTick`].
 pub(crate) fn init_systick(_clocks: &Hsi32Clocks, reload: SysTickReload) {
     // SAFETY: single-owner bare-metal initialization of the Cortex-M0 SysTick block.
+    // Disable before updating RVR/CVR per ARMv6-M Architecture Reference Manual B3.3.1.
     unsafe {
         let syst = &*SYST::PTR;
+        syst.csr.write(0);
         syst.rvr.write(reload.raw());
         syst.cvr.write(0);
         syst.csr.write(SYST_CSR_ENABLE_PROCESSOR_CLK);
@@ -112,6 +114,9 @@ pub(crate) fn init_systick(_clocks: &Hsi32Clocks, reload: SysTickReload) {
 }
 
 /// Return `true` if `SysTick` wrapped since the previous poll (clearing `COUNTFLAG`).
+///
+/// Prefer [`MillisecondTick::tick`] when a [`MillisecondTick`] handle is available.
+/// Retained as a free function for compatibility with existing board code.
 #[inline]
 #[must_use]
 pub fn tick() -> bool {
@@ -125,7 +130,7 @@ pub fn tick() -> bool {
 /// to be shorter than `ms` milliseconds. Use [`wait_ms_at_least`] for the
 /// strict `embedded-hal` minimum-delay contract.
 #[inline(never)]
-pub fn wait_ms_ticks(mut ms: u32) {
+pub(crate) fn wait_ms_ticks(mut ms: u32) {
     while ms != 0 {
         if tick() {
             ms -= 1;
@@ -139,7 +144,7 @@ pub fn wait_ms_ticks(mut ms: u32) {
 /// `COUNTFLAG`, waits for a fresh rollover edge to synchronize phase, and then
 /// counts `ms` full intervals without computing `ms + 1` in `u32`.
 #[inline(never)]
-pub fn wait_ms_at_least(ms: u32) {
+pub(crate) fn wait_ms_at_least(ms: u32) {
     if ms == 0 {
         return;
     }

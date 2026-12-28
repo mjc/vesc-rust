@@ -27,7 +27,7 @@ pub use memory::{
     SRAM_BASE, SRAM_END, VECTORS_LEN,
 };
 pub use regs::{
-    AhbClocks, AlternateFunction, Apb2Clocks, BaudDivider, GpioPin, GpioPort, IwdgPrescaler,
-    IwdgReload, OutputSpeed, OutputType, Pin, PinMode, PortConfig, Pull, RegisterUpdate,
-    ResetCause, SysTickReload,
+    AhbClocks, AlternateFunction, Apb2Clocks, BaudDivider, GpioPin, GpioPort, IOMUX_BASE,
+    IOMUX_END, IwdgPrescaler, IwdgReload, OutputSpeed, OutputType, Pin, PinMode, PortConfig, Pull,
+    RegisterUpdate, ResetCause, SysTickReload,
 };

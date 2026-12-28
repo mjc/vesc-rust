@@ -46,12 +46,16 @@ impl Pwm100Hz {
             write(TIM1_BASE + tim1::PSC, tim1::PSC_DIV_32);
             write(TIM1_BASE + tim1::ARR, TIM1_PERIOD); // 100 Hz period
             write(TIM1_BASE + tim1::CCR2, tim1::FULL_PERIOD_TICKS); // true 0% (off at boot)
-            write(TIM1_BASE + tim1::CCMR1, tim1::CCMR1_OC2M_PWM2);
+            write(
+                TIM1_BASE + tim1::CCMR1,
+                tim1::CCMR1_OC2PE | tim1::CCMR1_OC2M_PWM2,
+            );
             write(TIM1_BASE + tim1::CR2, tim1::CR2_OIS2_SET);
             write(TIM1_BASE + tim1::CCER, tim1::CCER_CH2_ACTIVE_LOW);
             write(TIM1_BASE + tim1::BDTR, tim1::BDTR_MOE);
+            write(TIM1_BASE + tim1::CR1, tim1::CR1_ARPE);
             write(TIM1_BASE + tim1::EGR, tim1::EGR_UG);
-            write(TIM1_BASE + tim1::CR1, tim1::CR1_CEN);
+            write(TIM1_BASE + tim1::CR1, tim1::CR1_ARPE | tim1::CR1_CEN);
         }
         Self { _private: () }
     }

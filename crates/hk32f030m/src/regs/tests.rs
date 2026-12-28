@@ -96,12 +96,22 @@ fn register_bit_constants_match_datasheet() {
     assert_eq!(rcc::FLASH_CLK_DIV_8, 7 << 11);
     assert_eq!(rcc::CFGR_HSI_PRESCALER_MASK, 0x7f3);
     assert_eq!(rcc::CFGR3_USART1SW_MASK, 0x3);
+    assert_eq!(tim1::CCMR1_OC2PE, 0x0800);
     assert_eq!(tim1::CCMR1_OC2M_PWM2, 0x7000);
     assert_eq!(tim1::CR2_OIS2_SET, 0x0400);
     assert_eq!(tim1::CCER_CH2_ACTIVE_LOW, 0x00f0);
     assert_eq!(tim1::BDTR_MOE, 0x8000);
     assert_eq!(tim1::EGR_UG, 1);
+    assert_eq!(tim1::CR1_ARPE, 0x0080);
     assert_eq!(tim1::CR1_CEN, 1);
+    assert_eq!(iwdg::SR, 0x0c);
+    assert_eq!(iwdg::SR_PVU, 1 << 0);
+    assert_eq!(iwdg::SR_RVU, 1 << 1);
+    assert_eq!(IWDG_SR_ADDR, 0x4000_300c);
+    assert_eq!(GPIO_LCKR_ALL_PINS, 0x00ff);
+    assert_eq!(GPIO_LCKR_LOCK_KEY, 1 << 16);
+    assert_eq!(IOMUX_BASE, 0x4001_7c00);
+    assert_eq!(IOMUX_END, 0x4001_8000);
 }
 
 #[test]
@@ -245,6 +255,10 @@ fn validated_peripheral_configs_match_hardware_equations() {
 fn flash_and_usart_guard_constants_are_derived_and_complete() {
     assert_eq!(FLASH_CR, 0x4002_2010);
     assert_eq!(FLASH_WRPR_ADDR, 0x4002_2020);
+    assert_eq!(OPT_KEY1, flash::KEY1);
+    assert_eq!(OPT_KEY2, flash::KEY2);
+    assert_eq!(OPT_KEY1, 0x4567_0123);
+    assert_eq!(OPT_KEY2, 0xcdef_89ab);
     assert_eq!(usart1::ISR_TC, 1 << 6);
     assert_eq!(FLASH_CR_FORBIDDEN_MASK, 0x2230);
     assert_eq!(
@@ -256,20 +270,20 @@ fn flash_and_usart_guard_constants_are_derived_and_complete() {
 
 #[test]
 fn hsi_trim_non_overlapping_check_covers_zero_complement_overlap_and_incomplete_pairs() {
-    // Zero has no overlapping bits.
-    assert!(rcc::has_non_overlapping_hsi_trim(0x0000_0000));
-    // Exact complement pairs have no overlapping bits.
+    // Zero low halfword is rejected so blank words cannot wipe reset HSITRIM.
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x0000_0000));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0xffff_0000));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x00ff_0000));
+    // Exact complement pairs with non-zero low halfword pass.
     assert!(rcc::has_non_overlapping_hsi_trim(0x55aa_aa55));
     assert!(rcc::has_non_overlapping_hsi_trim(0xff00_00ff));
-    assert!(rcc::has_non_overlapping_hsi_trim(0xffff_0000));
     // Overlapping bits in low and high halfwords are rejected.
     assert!(!rcc::has_non_overlapping_hsi_trim(0x0001_0001));
     assert!(!rcc::has_non_overlapping_hsi_trim(0x0100_0100));
     assert!(!rcc::has_non_overlapping_hsi_trim(0xffff_ffff));
     assert!(!rcc::has_non_overlapping_hsi_trim(0x8000_8000));
-    // Incomplete (non-complement) pairs pass the non-overlapping check.
+    // Incomplete (non-complement) pairs with non-zero low halfword pass.
     assert!(rcc::has_non_overlapping_hsi_trim(0x0000_00ff));
-    assert!(rcc::has_non_overlapping_hsi_trim(0x00ff_0000));
     assert!(rcc::has_non_overlapping_hsi_trim(0x0001_0002));
 }
 

@@ -7,6 +7,8 @@ pub const IWDG_BASE: u32 = 0x4000_3000;
 pub const IWDG_END: u32 = 0x4000_3400;
 /// Watchdog key register (`IWDG_KR`, `0x4000_3000`).
 pub const IWDG_KR: u32 = IWDG_BASE;
+/// Watchdog status register (`IWDG_SR`, `0x4000_300C`).
+pub const IWDG_SR_ADDR: u32 = IWDG_BASE + iwdg::SR;
 /// Magic value written to `IWDG_KR` to reload ("pet") the watchdog counter.
 ///
 /// Dual-slot apps may write only this value to `IWDG_KR` to keep the chip from
@@ -25,6 +27,12 @@ pub mod iwdg {
     pub const PR: u32 = 0x04;
     /// `IWDG_RLR` offset (`+0x08`): 12-bit reload value.
     pub const RLR: u32 = 0x08;
+    /// `IWDG_SR` offset (`+0x0C`): prescaler/reload update status flags.
+    pub const SR: u32 = 0x0c;
+    /// `IWDG_SR.PVU` (bit 0): prescaler value update in progress.
+    pub const SR_PVU: u32 = 1 << 0;
+    /// `IWDG_SR.RVU` (bit 1): reload counter value update in progress.
+    pub const SR_RVU: u32 = 1 << 1;
     /// Prescaler divider `/256` (~445 Hz tick at HK32's ~114 kHz LSI).
     pub const PR_DIV256: u32 = 6;
     /// Maximum 12-bit `IWDG_RLR` reload value (`0x0FFF`).
@@ -126,12 +134,16 @@ pub mod tim1 {
     pub const PSC_DIV_32: u32 = 31;
     /// `TIM1_CR1.CEN`: counter enable (bit 0).
     pub const CR1_CEN: u32 = 1 << 0;
+    /// `TIM1_CR1.ARPE`: auto-reload preload enable (bit 7).
+    pub const CR1_ARPE: u32 = 1 << 7;
     /// `TIM1_CR2.OIS2`: output idle state 2 high, `OIS2N` low (bit 10).
     ///
     /// On HK32F030MF4P6 TSSOP-20, `PB4 AF3` is **`TIM1_CH2N`** (complementary output).
     pub const CR2_OIS2_SET: u32 = 1 << 10;
     /// `TIM1_EGR.UG`: update generation (bit 0).
     pub const EGR_UG: u32 = 1 << 0;
+    /// `TIM1_CCMR1.OC2PE`: output compare 2 preload enable (bit 11).
+    pub const CCMR1_OC2PE: u32 = 1 << 11;
     /// `TIM1_CCMR1.OC2M`: PWM mode 2 (`0b111` at bits `14:12`).
     pub const CCMR1_OC2M_PWM2: u32 = 0b111 << 12;
     /// `TIM1_CCER`: channel 2 main and complementary (`TIM1_CH2N`) outputs

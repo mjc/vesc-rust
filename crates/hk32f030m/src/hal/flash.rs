@@ -43,11 +43,20 @@ pub unsafe fn copy_ramcode() -> RamcodeReady {
         static mut ram_start: u8;
         static ram_end: u8;
     }
-    let dst = &raw mut ram_start;
-    let n = (&raw const ram_end).addr() - dst.addr();
-    // SAFETY: linker reserves disjoint ROM and SRAM regions of identical size.
+    let src_addr = (&raw const ram_source).addr();
+    let dst_addr = (&raw mut ram_start).addr();
+    let n = (&raw const ram_end).addr() - dst_addr;
+    // SAFETY: linker reserves disjoint ROM and SRAM regions of identical size;
+    // constructing integer-provenance pointers avoids UB from the 1-byte
+    // `extern "C"` linker symbols, and volatile byte accesses avoid calls into
+    // `__aeabi_memcpy`.
     unsafe {
-        core::ptr::copy_nonoverlapping(&raw const ram_source, dst, n);
+        let mut i = 0;
+        while i < n {
+            let byte = core::ptr::without_provenance::<u8>(src_addr + i).read_volatile();
+            core::ptr::without_provenance_mut::<u8>(dst_addr + i).write_volatile(byte);
+            i += 1;
+        }
     }
     cortex_m::asm::dsb();
     cortex_m::asm::isb();
@@ -129,10 +138,18 @@ macro_rules! flash_ramcode {
                         if (sr & flash::SR_ERR_MASK) != 0 {
                             break 'flash false;
                         }
+                        const {
+                            assert!($crate::PAGE_SIZE.is_multiple_of(2));
+                        }
                         let mut offset = 0usize;
                         while offset < $crate::PAGE_SIZE {
                             write(CR, flash::CR_PG);
-                            let word = u16::from_le_bytes([data[offset], data[offset + 1]]);
+                            // SAFETY: `PAGE_SIZE` is even and `offset` advances by 2
+                            // while `offset < PAGE_SIZE`, so `offset` and `offset + 1`
+                            // are in bounds; raw reads avoid `panic_bounds_check`
+                            // calls into busy flash on unoptimized builds.
+                            let p = data.as_ptr().add(offset);
+                            let word = u16::from_le_bytes([*p, *p.add(1)]);
                             core::ptr::without_provenance_mut::<u16>(dest as usize + offset)
                                 .write_volatile(word);
                             wait_idle();

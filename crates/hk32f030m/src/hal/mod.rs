@@ -22,6 +22,9 @@ pub mod ws2812;
 ///
 /// The linker script (`lcm.ld`) places `.vectors` (192 bytes) followed
 /// immediately by `.marker` (8 bytes), matching `lcm-flash`'s dual-slot format.
+///
+/// `Reset` performs no `.data`/`.bss` initialization and jumps directly to
+/// `$entry`; linked images must enforce `SIZEOF(.data) == 0 && SIZEOF(.bss) == 0`.
 #[macro_export]
 macro_rules! boot_image {
     (marker = $marker:expr, entry = $entry:path $(,)?) => {
@@ -79,6 +82,7 @@ macro_rules! boot_image {
         // these loops back into recursive `__aeabi_memcpy` / `__aeabi_memset`
         // calls.
         #[doc(hidden)]
+        #[inline(never)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn __aeabi_memcpy(
             dst: *mut core::mem::MaybeUninit<u8>,
@@ -118,7 +122,7 @@ macro_rules! boot_image {
         #[inline(never)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn __aeabi_memset(dst: *mut u8, mut n: usize, c: i32) {
-            let byte = c as u8;
+            let byte = c.to_le_bytes()[0];
             while n != 0 {
                 n -= 1;
                 // SAFETY: caller guarantees valid writable byte range of length n.

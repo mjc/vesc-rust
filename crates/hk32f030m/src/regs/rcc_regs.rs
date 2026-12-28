@@ -1,11 +1,17 @@
-//! HK32F030M Reset and Clock Control (`RCC`) and `SYSCFG` definitions.
+//! HK32F030M Reset and Clock Control (`RCC`), `SYSCFG`, and `IOMUX` definitions.
 
 use bitflags::bitflags;
 
-/// Base address of System Configuration / pin-mux controller (`SYSCFG`/`IOMUX`).
+/// Base address of System Configuration controller (`SYSCFG`, `0x4001_0000`).
 pub const SYSCFG_BASE: u32 = 0x4001_0000;
-/// Exclusive end of `SYSCFG`/`IOMUX`.
+/// Exclusive end of `SYSCFG` (`0x4001_0400`).
 pub const SYSCFG_END: u32 = 0x4001_0400;
+
+/// Base address of the pin-mux controller (`IOMUX`, containing `PKG_PIN_SEL` /
+/// `PIN_FUNC_SEL` for `PB5`/`PD5`, `0x4001_7C00`).
+pub const IOMUX_BASE: u32 = 0x4001_7c00;
+/// Exclusive end of `IOMUX` (`0x4001_8000`).
+pub const IOMUX_END: u32 = 0x4001_8000;
 
 /// Base address of Reset and Clock Control (`RCC`, `0x4002_1000`).
 pub const RCC_BASE: u32 = 0x4002_1000;
@@ -74,14 +80,17 @@ pub mod rcc {
     /// `RCC_APB2ENR.USART1EN` (bit 14).
     pub const APB2ENR_USART1: u32 = 1 << 14;
 
-    /// Return `true` when the low and high halfwords of the factory HSI trim
-    /// word (`0x1FFF_F820`) have no overlapping set bits (`trim & (trim >> 16) == 0`).
+    /// Return `true` when the factory HSI trim word (`0x1FFF_F820`) has a
+    /// non-zero low halfword and no overlapping set bits between its low and
+    /// high halfwords (`(trim & 0xffff) != 0 && (trim & (trim >> 16)) == 0`).
     ///
-    /// Note: this checks non-overlapping halfwords only rather than exact
-    /// bitwise complement (`(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
+    /// Rejects blank `0x0000_0000` trim words so callers do not wipe the reset
+    /// default `HSITRIM` bits to zero. Note: this checks non-overlapping
+    /// halfwords only rather than exact bitwise complement
+    /// (`(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
     #[must_use]
     pub const fn has_non_overlapping_hsi_trim(trim: u32) -> bool {
-        trim & (trim >> 16) == 0
+        (trim & 0xffff) != 0 && (trim & (trim >> 16)) == 0
     }
 }
 
