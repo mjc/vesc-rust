@@ -6,9 +6,10 @@ experimental SDK is unofficial and its APIs can change.
 
 ## Start in this checkout
 
-From the repository root, run `direnv allow` to load the Nix environment
-or enter it with `nix develop`. The [Cargo aliases](.cargo/config.toml) run
-the tools from this checkout. No separate CLI installation is needed.
+From the repository root, run `devenv shell` unless the environment is already
+active. For a one-time check, run `devenv shell -- cargo vesc doctor`.
+The [Cargo aliases](.cargo/config.toml) run the tools from this checkout.
+No separate CLI installation is needed.
 
 `cargo vesc` is the checkout-only alias for packages and the LCM firmware.
 `cargo vescpkg` stays the package tool, and `cargo xtask` runs repo gates.

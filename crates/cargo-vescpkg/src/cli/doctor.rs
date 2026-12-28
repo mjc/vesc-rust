@@ -84,9 +84,15 @@ pub(super) fn run_doctor(args: DoctorArgs) -> ExitCode {
             println!("  [{status}] {}: {}", check.name, check.detail);
         }
         if !report.ok {
-            println!(
-                "  In the SDK checkout, activate the project environment with `nix develop` and retry."
-            );
+            match std::env::var_os("DEVENV_ROOT").filter(|root| !root.is_empty()) {
+                Some(root) => println!(
+                    "  DEVENV_ROOT is set to {}. Required tools are still missing. Check that this is the intended checkout, then retry `cargo vescpkg doctor`.",
+                    root.to_string_lossy()
+                ),
+                None => println!(
+                    "  From this SDK checkout, run `devenv shell -- cargo vescpkg doctor` to check again with its configured tools."
+                ),
+            }
         }
         if report.companions.is_empty() {
             println!("  companions: none found on PATH");

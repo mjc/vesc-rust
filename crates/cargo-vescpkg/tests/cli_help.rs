@@ -84,21 +84,35 @@ fn representative_subcommand_help_is_clean() {
 #[test]
 fn missing_tools_give_checkout_instructions_without_polluting_json() {
     let empty = tempfile::tempdir().expect("empty tool directory");
-    let doctor = |args: &[&str]| {
+    let doctor = |args: &[&str], devenv_root: Option<&str>| {
         Command::new(env!("CARGO_BIN_EXE_cargo-vescpkg"))
             .env("PATH", empty.path())
+            .env_remove("DEVENV_ROOT")
+            .envs(devenv_root.map(|root| ("DEVENV_ROOT", root)))
             .arg("doctor")
             .args(args)
             .output()
             .expect("run doctor")
     };
-    let text = doctor(&[]);
+    let text = doctor(&[], None);
     assert!(!text.status.success());
     let report = String::from_utf8(text.stdout).expect("doctor output");
-    assert!(report.contains("nix develop"));
+    assert!(report.contains("devenv shell -- cargo vescpkg doctor"));
     assert!(report.contains("--local keel --help"));
-    let json = doctor(&["--json"]);
+    assert!(!report.contains("nix develop"));
+    let json = doctor(&["--json"], None);
     assert!(!json.status.success());
     let report: serde_json::Value = serde_json::from_slice(&json.stdout).expect("doctor JSON");
     assert_eq!(report["ok"], false);
+    assert!(report["checks"].is_array());
+    assert!(report["warnings"].is_array());
+
+    let active = doctor(&[], Some(env!("CARGO_MANIFEST_DIR")));
+    assert!(!active.status.success());
+    let active_report = String::from_utf8(active.stdout).expect("doctor output");
+    assert!(
+        active_report.contains("DEVENV_ROOT is set"),
+        "{active_report}"
+    );
+    assert!(!active_report.contains("devenv shell -- cargo vescpkg doctor"));
 }
