@@ -57,10 +57,16 @@ pub mod control_loop;
 /// VESC UART CRC-16/XMODEM checksum helpers.
 pub mod crc;
 mod declaration_macros;
+/// Short VESC UART framing (`0x02 <len> <payload> <crc16_be> 0x03`).
+pub mod short_frame;
 mod wire_support;
 
 pub use buffer::{BeReader, BeWriter, CursorError, LeReader, LeWriter, ReadBoolError};
 pub use crc::{crc16, crc16_update};
+pub use short_frame::{
+    SHORT_FRAME_END, SHORT_FRAME_OVERHEAD, SHORT_FRAME_START, ShortFrameDecoder, ShortFrameError,
+    parse_short_frame, push_short_frame_byte, seal_short_frame,
+};
 /// Derive fixed-layout wire encoding and decoding without linking firmware crates.
 ///
 /// ```
