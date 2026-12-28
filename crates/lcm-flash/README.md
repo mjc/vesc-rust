@@ -5,9 +5,8 @@ The flasher uses Rust and the HK32F030MF4P6 target included in probe-rs 0.32.0.
 It needs no Python, external pack, OpenOCD or separate probe-rs installation.
 
 ```sh
-cargo xtask lcm
-TOOL="$CARGO_TARGET_DIR/debug/lcm-flash"
-B="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
+cargo build --locked -p lcm-flash
+TOOL="${CARGO_TARGET_DIR:-target}/debug/lcm-flash"
 "$TOOL" --help
 ```
 
@@ -19,6 +18,10 @@ disconnected, stable power through reset and an independent cutoff. Confirm
 the chip marking before attaching. Do not use a rideable board.
 
 ## Offline
+
+Set `B` to the directory containing `lcm-loader.bin`, `lcm-a.bin` and
+`lcm-b.bin` from the same LCM firmware build. The flasher build above
+produces only the host tool.
 
 Choose a private directory outside the checkout. Keep one factory file per
 device and retain the original loader binary. Anyone with the factory image
@@ -97,15 +100,23 @@ you cannot get a stable readback.
 and prevents full SWD replacement. Provisioning those option bytes is a
 separate hardware step pending validation. Use `inspect` to check the register.
 
-On a provisioned spare, use the original factory file, a higher version, both
-new app binaries and an exclusive serial port. Hold the button for four
-seconds at startup and release to enter maintenance. The loader requests the
-inactive slot over 115200 8N1. Stock Refloat provides telemetry only.
+On a provisioned spare, use the original factory file, a newer version, both
+new app binaries and an exclusive serial port. Versions are `1..=u32::MAX` and
+wrap modulo `2^32` using a forward window of `1..=2^31-1`, so `1` follows
+`u32::MAX` while an exact half-space jump (`2^31`) is rejected. Hold the button
+for four seconds at startup and release to enter maintenance. The loader
+requests the inactive slot over 115200 8N1. Stock Refloat provides telemetry
+only.
 
 ```sh
 "$TOOL" uart "$PRIVATE/factory.bin" 2 "$B/lcm-a.bin" "$B/lcm-b.bin" "$PORT"
 ```
 
-The loader verifies the application before committing its manifest. Confirm
-the running firmware separately after reset. A direct UART update cannot
-replace the loader.
+The loader verifies the application before committing its manifest and sends an
+authenticated completion frame bound to the device key, slot, new version and
+committed manifest tag. That frame proves flash commit and readback on the
+keyed device, not that the new application booted. If all pages were sent and
+`lcm-flash uart` exits with a timeout, the loader may have already committed
+the new slot and dropped the completion frame; re-running the same version then
+fails with `wrong page or non-increasing version`. Confirm the running firmware
+separately after reset. A direct UART update cannot replace the loader.

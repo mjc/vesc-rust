@@ -17,6 +17,8 @@ pub const KEY_OFFSET: usize = 8192 - 32;
 pub const REQUEST: usize = 16;
 /// Reply echoes the request payload and adds a page and authentication tag.
 pub const RESPONSE: usize = REQUEST + PAGE + 32;
+/// Authenticated completion frame sent after flash commit and readback.
+pub const CONFIRM: usize = REQUEST + 32;
 const MANIFEST: u8 = (BODY / PAGE) as u8;
 // Keep only the authenticated fields in RAM between polls. Rebuild the
 // canonical erased padding only when committing the last page.
@@ -45,17 +47,28 @@ fn base(slot: u8) -> u32 {
     BASE + u32::from(slot) * SLOT as u32
 }
 
-#[inline(always)]
-fn mac(key: &Key, first: &[u8], second: &[u8]) -> Auth {
-    let mut h = Auth::new_from_slice(key).unwrap();
-    h.update(first);
-    h.update(second);
-    h
+// RFC 1982 serial-number comparison for non-zero versions. Exact half-space
+// (diff == 0x8000_0000) is rejected so ordering stays strictly antisymmetric.
+fn newer(current: u32, candidate: u32) -> bool {
+    current == 0 || candidate.wrapping_sub(current).wrapping_sub(1) < 0x7fff_ffff
 }
 
 #[inline(never)]
-fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8]) -> bool {
-    mac(key, first, second).verify_slice(tag).is_ok()
+fn sign(key: &Key, first: &[u8], second: &[u8]) -> [u8; 32] {
+    let mut h = Auth::new_from_slice(key).unwrap();
+    h.update(first);
+    h.update(second);
+    h.finalize().into_bytes().into()
+}
+
+#[inline(never)]
+fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8; 32]) -> bool {
+    let expected = sign(key, first, second);
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(tag.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 /// Reject unprovisioned loaders.
@@ -108,7 +121,7 @@ pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
         let body: &[u8; BODY] = slot[..BODY].try_into().unwrap();
         let meta: &[u8; HEADER] = slot[BODY..BODY + HEADER].try_into().unwrap();
         if let Some(version) = verify_slot(key, i, body, meta)
-            && best.is_none_or(|(_, v)| version > v)
+            && best.is_none_or(|(_, v)| newer(v, version))
         {
             best = Some((i, version))
         }
@@ -116,7 +129,6 @@ pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
     best
 }
 
-#[cfg(not(target_os = "none"))]
 fn seal(frame: &mut [u8]) {
     let end = frame.len() - 3;
     frame[0] = 2;
@@ -190,28 +202,31 @@ impl Transfer {
     /// Ask for the next page or announce the installed version.
     pub fn request(&self) -> [u8; REQUEST] {
         let [v0, v1, v2, v3] = self.version.to_le_bytes();
-        let mut out = [
-            2,
-            (REQUEST - 5) as u8,
-            PREFIX[0],
-            PREFIX[1],
-            PREFIX[2],
-            PREFIX[3],
-            PREFIX[4],
-            self.slot,
-            self.page,
-            v0,
-            v1,
-            v2,
-            v3,
-            0,
-            0,
-            3,
-        ];
-        let [hi, lo] = crate::crc(&out[2..13]).to_be_bytes();
-        out[13] = hi;
-        out[14] = lo;
+        let mut out = [0u8; REQUEST];
+        out[2..7].copy_from_slice(&PREFIX);
+        out[7] = self.slot;
+        out[8] = self.page;
+        out[9..13].copy_from_slice(&[v0, v1, v2, v3]);
+        seal(&mut out);
         out
+    }
+
+    /// Build an authenticated completion frame bound to the device key, slot,
+    /// new version and committed manifest tag.
+    pub fn confirm(&self, key: &Key) -> Option<[u8; CONFIRM]> {
+        if self.page != DONE {
+            return None;
+        }
+        let [v0, v1, v2, v3] = self.version.to_le_bytes();
+        let mut out = [0u8; CONFIRM];
+        out[2..7].copy_from_slice(&PREFIX);
+        out[7] = self.slot;
+        out[8] = self.page;
+        out[9..13].copy_from_slice(&[v0, v1, v2, v3]);
+        let tag = sign(key, &out[2..13], &self.meta[20..52]);
+        out[13..45].copy_from_slice(&tag);
+        seal(&mut out);
+        Some(out)
     }
 
     /// Check the current slot, version, page and HMAC before touching flash.
@@ -241,7 +256,7 @@ impl Transfer {
         let data: &[u8; PAGE] = frame[13..141].try_into().unwrap();
         if self.page == MANIFEST {
             let hdr: &[u8; HEADER] = data[..HEADER].try_into().unwrap();
-            if header(self.slot, hdr).is_none_or(|(v, _)| v <= self.version) {
+            if header(self.slot, hdr).is_none_or(|(v, _)| !newer(self.version, v)) {
                 return Step::Retry;
             }
             self.meta = *hdr;

@@ -12,7 +12,7 @@ pub fn image(key: &Key, slot: u8, version: u32, app: &[u8]) -> Option<[u8; SLOT]
     meta[8..12].copy_from_slice(&base(slot).to_le_bytes());
     meta[12..16].copy_from_slice(&version.to_le_bytes());
     meta[16..20].copy_from_slice(&(app.len() as u32).to_le_bytes());
-    let tag = mac(key, &meta[..20], body).finalize().into_bytes();
+    let tag = sign(key, &meta[..20], body);
     meta[20..52].copy_from_slice(&tag);
     verify(key, slot, body, meta)?;
     Some(out)
@@ -49,7 +49,7 @@ fn response(
     if page == DONE && current == new {
         return Ok(None);
     }
-    if page > MANIFEST || new <= current {
+    if page > MANIFEST || !newer(current, new) {
         return Err("wrong page or non-increasing version");
     }
     let mut out = [0; RESPONSE];
@@ -61,7 +61,7 @@ fn response(
     } else {
         &meta[20..52]
     };
-    let tag = mac(key, &out[2..141], context).finalize().into_bytes();
+    let tag = sign(key, &out[2..141], context);
     out[141..173].copy_from_slice(&tag);
     seal(&mut out);
     Ok(Some(out))
@@ -85,13 +85,11 @@ pub enum SendStep {
     Ignore,
     /// Transmit and flush this response before processing the next poll.
     Write([u8; RESPONSE]),
-    /// The loader reported completion for the slot and version just served.
-    Confirmed,
 }
 
 impl Sender {
-    /// Serve a manifest and all body pages in order. The final notification
-    /// has a CRC, not a session nonce. It cannot prove the new app booted.
+    /// Serve a manifest and all body pages in order. Unauthenticated `DONE`
+    /// polls are ignored; callers must verify completion with [`Self::confirm`].
     pub fn respond(
         &mut self,
         key: &Key,
@@ -104,16 +102,11 @@ impl Sender {
         let slot = poll[7];
         let page = poll[8];
         let previous_version = le32(poll, 9);
-        if page == DONE
-            && !self
-                .active
-                .as_ref()
-                .is_some_and(|p| p.slot == slot && p.next_page == MANIFEST)
-        {
+        if page == DONE {
             return Ok(SendStep::Ignore);
         }
         let Some(frame) = response(key, images, poll)? else {
-            return Ok(SendStep::Confirmed);
+            return Ok(SendStep::Ignore);
         };
         if page == MANIFEST {
             self.active = Some(SendProgress {
@@ -135,5 +128,32 @@ impl Sender {
             }
         }
         Ok(SendStep::Write(frame))
+    }
+
+    /// Accept an authenticated completion frame only after every body page for
+    /// the same slot was served. Proves commit and readback on the keyed
+    /// device, not that the new application booted.
+    pub fn confirm(&self, key: &Key, images: &Slots, frame: &[u8; CONFIRM]) -> bool {
+        if !valid(frame) || frame[2..7] != PREFIX || frame[7] > 1 || frame[8] != DONE {
+            return false;
+        }
+        let slot = frame[7];
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|p| p.slot == slot && p.next_page == MANIFEST)
+        {
+            return false;
+        }
+        let app = &images[usize::from(slot)];
+        let meta = &app[BODY..];
+        let Some(new) = verify(key, slot, &app[..BODY], meta) else {
+            return false;
+        };
+        if le32(frame, 9) != new {
+            return false;
+        }
+        let tag: &[u8; 32] = frame[13..45].try_into().unwrap();
+        authenticated(key, &frame[2..13], &meta[20..52], tag)
     }
 }

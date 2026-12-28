@@ -1,6 +1,6 @@
 //! Direct bench UART and Unix-socket updater for the LCM recovery loader.
 use anyhow::{Context, bail, ensure};
-use lcm_protocol::recovery::{Key, REQUEST, SendStep, Sender, Slots, provisioned};
+use lcm_protocol::recovery::{CONFIRM, Key, REQUEST, SendStep, Sender, Slots, provisioned};
 use std::{
     io::{ErrorKind, Read, Write},
     time::{Duration, Instant},
@@ -18,32 +18,36 @@ fn transfer(
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
-    let mut request = [0u8; REQUEST];
+    let mut window = [0u8; CONFIRM];
     let mut sender = Sender::default();
 
     while Instant::now() < deadline {
-        // A payload byte (e.g. version 2) can look like a start delimiter.
-        // Keep overlapping candidates until a complete poll passes its CRC.
-        request.rotate_left(1);
-        match port.read_exact(&mut request[REQUEST - 1..]) {
+        // A payload byte (e.g. version 2 or HMAC tag data) can look like a
+        // start delimiter. Keep overlapping candidates until a complete 48-byte
+        // CONFIRM or trailing 16-byte poll passes validation.
+        window.rotate_left(1);
+        match port.read_exact(&mut window[CONFIRM - 1..]) {
             Ok(()) => {}
             Err(err)
                 if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
             {
-                request.fill(0);
+                window.fill(0);
                 continue;
             }
             Err(err) => return Err(err).context("failed reading loader request"),
         }
-        if request[0] != START_BYTE {
+        if window[0] == START_BYTE && sender.confirm(key, images, &window) {
+            return Ok(());
+        }
+        let poll: &[u8; REQUEST] = window[CONFIRM - REQUEST..].try_into().unwrap();
+        if poll[0] != START_BYTE {
             continue;
         }
-        match sender.respond(key, images, &request) {
+        match sender.respond(key, images, poll) {
             Err(reason) => bail!("{reason}"),
-            Ok(SendStep::Confirmed) => return Ok(()),
             Ok(SendStep::Ignore) => continue,
             Ok(SendStep::Write(frame)) => {
-                request.fill(0);
+                window.fill(0);
                 port.write_all(&frame)
                     .context("failed writing loader response")?;
                 port.flush().context("failed flushing loader response")?;
@@ -257,13 +261,14 @@ mod tests {
                 _ => panic!("fixture must install"),
             }
         }
-        let done = loader.request();
+        let done = loader.confirm(&TEST_KEY).unwrap();
+        let done_poll = loader.request();
         let other = Transfer::start(&TEST_KEY, &[[0xff; SLOT]; 2])
             .unwrap()
             .request();
         assert_ne!(first[7], other[7]);
-        let run = |requests: Vec<[u8; REQUEST]>| {
-            let rx = requests
+        let run = |chunks: Vec<Vec<u8>>| {
+            let rx = chunks
                 .into_iter()
                 .flatten()
                 .map(Chunk::Byte)
@@ -274,16 +279,65 @@ mod tests {
             (result, port.tx.len())
         };
         for start in [first, other] {
-            let (result, written) = run(vec![start, done]);
+            let (result, written) = run(vec![start.to_vec(), done.to_vec()]);
             assert_eq!(written, RESPONSE);
             assert!(result.is_err());
         }
+        // Unauthenticated 16-byte DONE must not complete even after all pages.
+        let mut unauth = polls.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
+        unauth.push(done_poll.to_vec());
+        let (result, written) = run(unauth);
+        assert_eq!(written, 32 * RESPONSE);
+        assert!(result.is_err());
+        // Wrong-key CONFIRM must not complete even after all pages.
+        let mut wrong_key = polls.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
+        wrong_key.push(loader.confirm(&[0x22; 32]).unwrap().to_vec());
+        let (result, written) = run(wrong_key);
+        assert_eq!(written, 32 * RESPONSE);
+        assert!(result.is_err());
         // A lost response can require an identical page retransmission.
         polls.insert(2, polls[1]);
-        polls.push(done);
-        let (result, written) = run(polls);
+        let mut valid = polls.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
+        valid.push(done.to_vec());
+        let (result, written) = run(valid);
         result.unwrap();
         assert_eq!(written, 33 * RESPONSE);
+    }
+
+    #[test]
+    fn resyncs_from_partial_confirm_and_wraps_u32_max_to_one() {
+        let initial = make_images(u32::MAX);
+        let target = make_images(1);
+        let mut flash = MemFlash { slots: initial };
+        let mut loader = Transfer::start(&TEST_KEY, &flash.slots).unwrap();
+        let mut polls = Vec::new();
+        loop {
+            let poll = loader.request();
+            polls.push(poll);
+            let response = reply(&TEST_KEY, &target, &poll).unwrap().unwrap();
+            match loader.accept(&TEST_KEY, &mut flash, &response) {
+                Step::Next => (),
+                Step::Installed => break,
+                _ => panic!("wraparound fixture must install"),
+            }
+        }
+        assert_eq!(selected(&TEST_KEY, &flash.slots), Some((1, 1)));
+        let confirm = loader.confirm(&TEST_KEY).unwrap();
+        // Inject a partial corrupted CONFIRM (and a stray START_BYTE) right
+        // before the real authenticated CONFIRM frame.
+        let mut forged = confirm;
+        forged[13] ^= 1;
+        let mut rx = VecDeque::new();
+        for poll in &polls {
+            rx.extend(poll.iter().copied().map(Chunk::Byte));
+        }
+        rx.extend(forged[..CONFIRM - 7].iter().copied().map(Chunk::Byte));
+        rx.push_back(Chunk::Byte(START_BYTE));
+        rx.extend(confirm.iter().copied().map(Chunk::Byte));
+        rx.push_back(Chunk::End);
+        let mut port = ScriptedPort { rx, tx: Vec::new() };
+        transfer(&mut port, &TEST_KEY, &target, Duration::from_secs(5)).unwrap();
+        assert_eq!(port.tx.len(), 32 * RESPONSE);
     }
 
     #[test]
@@ -326,7 +380,9 @@ mod tests {
                 match session.accept(&TEST_KEY, &mut flash, &response) {
                     Step::Next | Step::Retry => {}
                     Step::Installed => {
-                        stream.write_all(&session.request()).unwrap();
+                        stream
+                            .write_all(&session.confirm(&TEST_KEY).unwrap())
+                            .unwrap();
                         stream.flush().unwrap();
                         return selected(&TEST_KEY, &flash.slots);
                     }
