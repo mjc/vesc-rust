@@ -6,6 +6,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use vesc_protocol::LeReader;
 use vescpkg_client::{DeviceTarget, VescSession, open_vesc_session};
 
 const CMD_SEND_RAW: u8 = 0x02;
@@ -96,10 +97,7 @@ pub fn update(
 
     // 4. Trigger bench-ota app reboot into loader (only until loader starts polling!)
     if trigger_reboot {
-        let mut raw = [0u8; 1 + BENCH_REBOOT_FRAME.len()];
-        raw[0] = CMD_SEND_RAW;
-        raw[1..].copy_from_slice(&BENCH_REBOOT_FRAME);
-        let _ = exchange(&mut session, &raw);
+        send_reboot_trigger(&mut session);
         eprintln!("Sent bench-ota reboot trigger to LCM over UART.");
         thread::sleep(Duration::from_millis(350));
     }
@@ -135,8 +133,15 @@ fn wait_for_confirm(
         let pages_sent = status[3];
         let req_slot = status[4];
         let req_page = status[5];
-        let req_ver = u32::from_le_bytes(status[6..10].try_into()?);
-        let confirm_ver = u32::from_le_bytes(status[10..14].try_into()?);
+        let mut reader = LeReader::new(&status[6..]);
+        let req_ver = reader
+            .read_u32()
+            .ok()
+            .context("truncated CMD_OTA_STATUS req_ver")?;
+        let confirm_ver = reader
+            .read_u32()
+            .ok()
+            .context("truncated CMD_OTA_STATUS confirm_ver")?;
         if (state, pages_sent, req_page) != last_printed {
             eprintln!(
                 "OTA state={state} pages_sent={pages_sent} last_req=(slot={req_slot}, page={req_page}, ver={req_ver}) confirm_ver={confirm_ver}"

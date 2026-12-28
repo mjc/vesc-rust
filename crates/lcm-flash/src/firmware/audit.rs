@@ -98,6 +98,7 @@ use crate::chip::{
     SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
 };
 use std::fmt;
+use vesc_protocol::LeReader;
 
 /// Safety policy applied to a Cortex-M0 firmware image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,14 +370,8 @@ impl<'a> Image<'a> {
         })
     }
 
-    fn read_u16_le(&self, off: usize) -> Option<u16> {
-        let slice = self.bytes.get(off..off + 2)?;
-        Some(u16::from_le_bytes([slice[0], slice[1]]))
-    }
-
     fn read_u32_le(&self, off: usize) -> Option<u32> {
-        let slice = self.bytes.get(off..off + 4)?;
-        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        LeReader::new(self.bytes.get(off..)?).read_u32().ok()
     }
 
     fn offset_to_addr(&self, off: usize) -> u32 {
@@ -400,15 +395,8 @@ impl<'a> Image<'a> {
     }
 
     fn decode_at(&self, off: usize) -> (Insn, usize) {
-        let Some(hw1) = self.read_u16_le(off) else {
-            return (Insn::Other, 2);
-        };
-        let hw2 = if off + 4 <= self.code_end {
-            self.read_u16_le(off + 2)
-        } else {
-            None
-        };
-        thumb::decode(self.offset_to_addr(off), hw1, hw2)
+        let slice = self.bytes.get(off..self.code_end).unwrap_or(&[]);
+        thumb::decode(self.offset_to_addr(off), slice)
     }
 
     /// Yield the Thumb entry addresses (with bit 0 cleared) from vector slots `1..`.
@@ -417,17 +405,14 @@ impl<'a> Image<'a> {
     }
 }
 
-fn read_u32_le_slice(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice = bytes.get(off..off + 4)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
 /// On Cortex-M0, vector slot 0 is the initial stack pointer; slots `1..` are
 /// Thumb function addresses whose lowest bit (`& 1`) must be `1`.
 fn exception_targets(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
     let count = (bytes.len() / 4).min(MAX_VECTOR_SLOTS);
+    let mut reader = LeReader::new(bytes);
+    let _ = reader.read_u32();
     (1..count)
-        .filter_map(|idx| read_u32_le_slice(bytes, idx * 4))
+        .filter_map(move |_| reader.read_u32().ok())
         .filter(|vec| vec & 1 == 1)
         .map(|vec| vec & !1)
 }
@@ -713,15 +698,10 @@ fn eval_add_sub(lhs: KnownValue, rhs: KnownValue, sub: bool) -> KnownValue {
 fn eval_shift_imm(val: KnownValue, op: ShiftOp, imm: u32) -> KnownValue {
     val.as_const().map_or(KnownValue::Unknown, |v| {
         KnownValue::Constant(match op {
+            ShiftOp::Lsl | ShiftOp::Lsr if imm >= 32 => 0,
             ShiftOp::Lsl => v.wrapping_shl(imm),
-            // In ARMv6-M, `LSRS #0` encodes a logical shift right by 32.
-            ShiftOp::Lsr if imm == 0 => 0,
             ShiftOp::Lsr => v.wrapping_shr(imm),
-            // In ARMv6-M, `ASRS #0` encodes a shift by 32 (fills with sign bit).
-            ShiftOp::Asr => {
-                let shift = if imm == 0 { 31 } else { imm };
-                v.cast_signed().wrapping_shr(shift).cast_unsigned()
-            }
+            ShiftOp::Asr => v.cast_signed().wrapping_shr(imm.min(31)).cast_unsigned(),
         })
     })
 }
@@ -781,7 +761,7 @@ fn eval_alu_reg(op: AluOp, a: KnownValue, b: KnownValue) -> KnownValue {
             .as_const()
             .map_or(KnownValue::Unknown, |y| KnownValue::Constant(!y)),
         // Flags-only instructions leave the destination register unchanged.
-        AluOp::Tst | AluOp::Cmp | AluOp::Cmn => a,
+        AluOp::Tst | AluOp::Cmn => a,
         // Carry-dependent ops and rotates are conservatively treated as unknown.
         AluOp::Adc | AluOp::Sbc | AluOp::Ror => KnownValue::Unknown,
     }

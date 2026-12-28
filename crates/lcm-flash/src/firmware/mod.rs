@@ -11,6 +11,7 @@ use crate::chip::{
 use anyhow::{Context, Result, bail, ensure};
 use ihex::Record;
 use std::{fs, path::Path};
+use vesc_protocol::LeReader;
 
 /// Loaded 16 KiB main-flash image padded with `0xff` and the byte length of the
 /// populated prefix.
@@ -165,12 +166,15 @@ fn check_flash_range(line_no: usize, start: u64, end: u64) -> Result<()> {
 /// pointer is not word-aligned inside SRAM, or the reset vector is not a Thumb
 /// address inside main flash.
 pub fn validate_standalone_vectors(image: &[u8]) -> Result<()> {
-    ensure!(
-        image.len() >= 8,
-        "standalone firmware image is too short for a Cortex-M0 vector table"
-    );
-    let sp = u32::from_le_bytes([image[0], image[1], image[2], image[3]]);
-    let reset = u32::from_le_bytes([image[4], image[5], image[6], image[7]]);
+    let mut reader = LeReader::new(image);
+    let sp = reader
+        .read_u32()
+        .ok()
+        .context("standalone firmware image is too short for a Cortex-M0 vector table")?;
+    let reset = reader
+        .read_u32()
+        .ok()
+        .context("standalone firmware image is too short for a Cortex-M0 vector table")?;
     ensure!(
         (SRAM_BASE + 4..=SRAM_END).contains(&sp) && sp.is_multiple_of(4),
         "invalid initial stack pointer {sp:#010x} (expected word-aligned inside {SRAM_BASE:#010x}..={SRAM_END:#010x})"

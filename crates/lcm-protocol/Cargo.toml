@@ -8,6 +8,9 @@ publish = false
 [lints]
 workspace = true
 
+[dependencies]
+vesc-protocol = { path = "../vesc-protocol" }
+
 [target.'cfg(not(target_os = "none"))'.dependencies.hmac]
 version = "0.12.1"
 default-features = false

@@ -1,25 +1,23 @@
-//! Minimal ARMv6-M (Thumb-1 and 32-bit `BL`) decoder for [`crate::audit`].
+//! Minimal ARMv6-M (Thumb-1 and 32-bit `BL`) adapter over `yaxpeax-arm` for
+//! [`crate::audit`].
 //!
-//! Cortex-M0 CPUs run 16-bit Thumb-1 instructions (plus a handful of 32-bit
-//! instructions such as `BL`, function call). This decoder only lifts the
-//! instruction forms relevant to:
+//! `yaxpeax-arm` handles all 16-bit Thumb-1 and 32-bit Thumb-2 instruction
+//! decoding (including `BL` sign extension and `LSRS #0` / `ASRS #0` shift
+//! normalization). This module maps [`yaxpeax_arm::armv7::Instruction`] into
+//! the small [`Insn`] enum consumed by `audit.rs`:
 //!
-//! - finding PC-relative **literal pools** (constant tables embedded inside
-//!   the instruction stream),
-//! - finding **basic-block** boundaries (branch targets and call sites),
-//! - propagating known register constants and read-modify-write bitmasks, and
-//! - checking memory stores (`STR`/`STRH`/`STRB`/`STMIA`) and helper calls.
+//! - PC-relative **literal pools** and `ADR` address calculations,
+//! - **basic-block** boundaries (branch targets and call sites),
+//! - register constant / read-modify-write ALU and extend operations, and
+//! - memory loads/stores (`LDR`/`STR`/`LDMIA`/`STMIA`/`POP`).
 //!
-//! Everything else maps to [`Insn::Other`] with its exact byte length (`2` or
-//! `4`). Every match arm cites the ARMv6-M Architecture Reference Manual
-//! encoding pattern so raw bit-extraction stays confined to this module.
+//! Everything else maps to [`Insn::Other`] with its decoded byte length (`2` or
+//! `4`).
+
+use yaxpeax_arch::{Decoder, U8Reader};
+use yaxpeax_arm::armv7::{ConditionCode, InstDecoder, Instruction, Opcode, Operand, Reg as YaxReg};
 
 /// One of the 16 ARM Cortex-M0 CPU registers (`r0..=r15`).
-///
-/// Thumb-1 instructions mostly encode the "low" registers `r0..=r7` (3 bits);
-/// special instructions also reach the "high" registers `r8..=r15` (4 bits),
-/// including `SP` (`r13`), `LR` (`r14`, return address), and `PC` (`r15`,
-/// program counter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reg(u8);
 
@@ -32,19 +30,14 @@ impl Reg {
     pub(crate) const R2: Self = Self(2);
     /// Intra-procedure-call scratch register (`r12`).
     pub(crate) const R12: Self = Self(12);
+    /// Stack pointer (`r13`).
+    const SP: u8 = 13;
+    /// Program counter (`r15`).
+    const PC: u8 = 15;
 
-    /// Decode a 3-bit low register field (`r0..=r7`).
     #[inline]
-    pub(crate) const fn low(bits: u16) -> Self {
-        #[allow(clippy::cast_possible_truncation)]
-        Self((bits & 7) as u8)
-    }
-
-    /// Decode a 4-bit full register field (`r0..=r15`).
-    #[inline]
-    pub(crate) const fn any(bits: u16) -> Self {
-        #[allow(clippy::cast_possible_truncation)]
-        Self((bits & 0x0f) as u8)
+    fn from_yax(reg: YaxReg) -> Self {
+        Self(reg.number())
     }
 
     /// Zero-based register index suitable for indexing a 16-element array.
@@ -59,10 +52,10 @@ impl Reg {
 pub(crate) struct LowRegList(u8);
 
 impl LowRegList {
-    /// Construct a register list from an 8-bit encoding mask (`bit i == r_i`).
+    /// Construct a register list from the low 8 bits of a Thumb register mask.
     #[inline]
-    pub(crate) const fn from_mask(mask: u8) -> Self {
-        Self(mask)
+    pub(crate) const fn from_u16(mask: u16) -> Self {
+        Self(mask.to_le_bytes()[0])
     }
 
     /// Return whether `reg` is present in this register list.
@@ -88,11 +81,11 @@ impl LowRegList {
 /// Shift operation used by immediate shifts (`LSLS`/`LSRS`/`ASRS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShiftOp {
-    /// Logical shift left (`00000`): shifts in zeros on the right.
+    /// Logical shift left (`0..=31`): shifts in zeros on the right.
     Lsl,
-    /// Logical shift right (`00001`): shifts in zeros on the left.
+    /// Logical shift right (`1..=32`): shifts in zeros on the left.
     Lsr,
-    /// Arithmetic shift right (`00010`): preserves the sign bit on the left.
+    /// Arithmetic shift right (`1..=32`): preserves the sign bit on the left.
     Asr,
 }
 
@@ -132,64 +125,39 @@ impl Width {
     }
 }
 
-/// ARMv6-M data-processing (register) ALU operation (`010000_xxxx`).
+/// ARMv6-M data-processing (register) ALU operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AluOp {
-    /// `ANDS` (`0000`): bitwise AND.
+    /// `ANDS`: bitwise AND.
     And,
-    /// `EORS` (`0001`): bitwise XOR.
+    /// `EORS`: bitwise XOR.
     Eor,
-    /// `LSLS` (`0010`): logical shift left by register.
+    /// `LSLS`: logical shift left by register.
     Lsl,
-    /// `LSRS` (`0011`): logical shift right by register.
+    /// `LSRS`: logical shift right by register.
     Lsr,
-    /// `ASRS` (`0100`): arithmetic shift right by register.
+    /// `ASRS`: arithmetic shift right by register.
     Asr,
-    /// `ADCS` (`0101`): add with carry flag.
+    /// `ADCS`: add with carry flag.
     Adc,
-    /// `SBCS` (`0110`): subtract with carry flag.
+    /// `SBCS`: subtract with carry flag.
     Sbc,
-    /// `RORS` (`0111`): rotate right by register.
+    /// `RORS`: rotate right by register.
     Ror,
-    /// `TST` (`1000`): bitwise AND, updates flags only.
+    /// `TST`: bitwise AND, updates flags only.
     Tst,
-    /// `RSBS` (`1001`): negate (`0 - Rm`).
+    /// `RSBS`: negate (`0 - Rm`).
     Rsb,
-    /// `CMP` (`1010`): compare, updates flags only.
-    Cmp,
-    /// `CMN` (`1011`): compare negative, updates flags only.
+    /// `CMN`: compare negative, updates flags only.
     Cmn,
-    /// `ORRS` (`1100`): bitwise OR.
+    /// `ORRS`: bitwise OR.
     Orr,
-    /// `MULS` (`1101`): 32-bit wrapping multiply.
+    /// `MULS`: 32-bit wrapping multiply.
     Mul,
-    /// `BICS` (`1110`): bit clear (`Rdn & !Rm`), common in MMIO register edits.
+    /// `BICS`: bit clear (`Rdn & !Rm`), common in MMIO register edits.
     Bic,
-    /// `MVNS` (`1111`): bitwise NOT (`!Rm`).
+    /// `MVNS`: bitwise NOT (`!Rm`).
     Mvn,
-}
-
-impl AluOp {
-    const fn from_opcode(op: u16) -> Self {
-        match op {
-            0 => Self::And,
-            1 => Self::Eor,
-            2 => Self::Lsl,
-            3 => Self::Lsr,
-            4 => Self::Asr,
-            5 => Self::Adc,
-            6 => Self::Sbc,
-            7 => Self::Ror,
-            8 => Self::Tst,
-            9 => Self::Rsb,
-            10 => Self::Cmp,
-            11 => Self::Cmn,
-            12 => Self::Orr,
-            13 => Self::Mul,
-            14 => Self::Bic,
-            _ => Self::Mvn,
-        }
-    }
 }
 
 /// Typed ARMv6-M (Thumb-1 and 32-bit `BL`) instruction.
@@ -211,7 +179,7 @@ pub(crate) enum Insn {
         rm: Reg,
         sub: bool,
     },
-    /// `LSLS`/`LSRS`/`ASRS Rd, Rm, #imm5` (T1).
+    /// `LSLS`/`LSRS`/`ASRS Rd, Rm, #imm` (T1; `yaxpeax-arm` normalizes `#0` to `32` for `LSR`/`ASR`).
     ShiftImm {
         op: ShiftOp,
         rd: Reg,
@@ -272,7 +240,7 @@ pub(crate) enum Insn {
     Stmia { rn: Reg, regs: LowRegList },
     /// Conditional branch `B<cond> label` (T1, `cond < 0xE`).
     BranchCond { target: Option<u32> },
-    /// Unconditional branch `B label` (T2).
+    /// Unconditional branch `B label` (T2/T4).
     Branch { target: Option<u32> },
     /// 32-bit `BL label` (T1): direct function call.
     BranchLink { target: Option<u32> },
@@ -285,358 +253,343 @@ pub(crate) enum Insn {
 /// On Cortex-M0, PC-relative instructions (`LDR literal`, `ADR`) read `PC` as
 /// `(current_instruction_addr + 4)` rounded down to a 4-byte boundary.
 #[inline]
-const fn pc_relative_addr(pc: u32, hw: u16) -> u32 {
-    let imm = (hw & 0xff) as u32 * 4;
+const fn pc_relative_addr(pc: u32, imm: u32) -> u32 {
     (pc.wrapping_add(4) & !3).wrapping_add(imm)
+}
+
+/// Compute a Thumb branch target from `yaxpeax-arm`'s halfword offset.
+#[inline]
+fn branch_target(pc: u32, halfword_offset: i32, pc_bias: i64) -> Option<u32> {
+    u32::try_from(i64::from(pc) + pc_bias + i64::from(halfword_offset) * 2).ok()
 }
 
 /// Return `true` if `hw` is the first halfword of a 32-bit Thumb-2 instruction
 /// (A6.1: `hw[15:11]` in `0b11101..=0b11111`).
 #[inline]
-pub(crate) fn is_thumb32_prefix(hw: u16) -> bool {
-    (0b11101..=0b11111).contains(&(hw >> 11))
+const fn is_thumb32_prefix(hw: u16) -> bool {
+    matches!(hw >> 11, 0b11101..=0b11111)
 }
 
-/// Decode the target address of a 32-bit Thumb `BL` instruction (A6.7.13).
-///
-/// Encoding: `hw1 = 11110_S_imm10`, `hw2 = 11_J1_1_J2_imm11`, with
-/// `I1 = !(J1 ^ S)` and `I2 = !(J2 ^ S)`.
-#[inline]
-pub(crate) fn decode_bl_target(pc: u32, hw1: u16, hw2: u16) -> Option<u32> {
-    let s = u32::from((hw1 >> 10) & 1);
-    let imm10 = u32::from(hw1 & 0x03ff);
-    let j1 = u32::from((hw2 >> 13) & 1);
-    let j2 = u32::from((hw2 >> 11) & 1);
-    let imm11 = u32::from(hw2 & 0x07ff);
-    let i1 = (!(j1 ^ s)) & 1;
-    let i2 = (!(j2 ^ s)) & 1;
-    let raw = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
-    let signed = if s != 0 {
-        (raw | 0xfe00_0000).cast_signed()
-    } else {
-        raw.cast_signed()
+/// Decode one ARMv6-M Thumb instruction at `pc` from the leading slice of the
+/// code section, returning `(insn, byte_len)`.
+pub(crate) fn decode(pc: u32, bytes: &[u8]) -> (Insn, usize) {
+    let Some([lo, hi, ..]) = bytes.get(..2) else {
+        return (Insn::Other, 2);
     };
-    u32::try_from(i64::from(pc) + 4 + i64::from(signed)).ok()
+    let decoder = InstDecoder::default_thumb();
+    let mut reader = U8Reader::new(bytes);
+    if let Ok(inst) = decoder.decode(&mut reader) {
+        let len = if inst.wide() { 4 } else { 2 };
+        (map_instruction(pc, &inst), len)
+    } else {
+        let hw1 = u16::from_le_bytes([*lo, *hi]);
+        let len = if bytes.len() >= 4 && is_thumb32_prefix(hw1) {
+            4
+        } else {
+            2
+        };
+        (Insn::Other, len)
+    }
 }
 
-/// Decode one ARMv6-M instruction at `pc`, returning `(insn, byte_len)`.
-///
-/// Pass `hw2 = Some(next_halfword)` whenever at least 4 bytes remain in the
-/// code range so 32-bit `BL` instructions decode completely.
-pub(crate) fn decode(pc: u32, hw1: u16, hw2: Option<u16>) -> (Insn, usize) {
-    if is_thumb32_prefix(hw1) {
-        return match hw2 {
-            // BL T1 (A6.7.13): 11110_S_imm10 | 11_J1_1_J2_imm11
-            Some(hw2) if (hw1 & 0xf800 == 0xf000) && (hw2 & 0xd000 == 0xd000) => (
-                Insn::BranchLink {
-                    target: decode_bl_target(pc, hw1, hw2),
-                },
-                4,
-            ),
-            // Other 32-bit Thumb-2 instruction (e.g. DSB/DMB/ISB/MRS/MSR)
-            Some(_) => (Insn::Other, 4),
-            // Truncated 32-bit prefix at end of image
-            None => (Insn::Other, 2),
-        };
+fn map_instruction(pc: u32, inst: &Instruction) -> Insn {
+    use Operand::{
+        BranchThumbOffset, Imm32, Nothing, Reg as OpReg, RegDerefPreindexOffset,
+        RegDerefPreindexReg, RegList, RegWBack,
+    };
+
+    if let Some(insn) = map_data_processing(inst.opcode, inst.operands) {
+        return insn;
     }
 
-    let insn = match hw1 >> 12 {
-        // Shift by immediate / ADD / SUB (A6.2.1: 000x_xxxx_xxxx_xxxx)
-        0x0 | 0x1 => decode_shift_add_sub(hw1),
-        // MOV / CMP / ADD / SUB immediate 8-bit (A6.2.1: 001x_xxxx_xxxx_xxxx)
-        0x2 | 0x3 => decode_imm8(hw1),
-        // Data-processing / special data / BX / BLX / LDR literal (0100_xxxx)
-        0x4 => decode_0100(pc, hw1),
-        // Load/Store register offset (A6.2.4: 0101_xxxx_xxxx_xxxx)
-        0x5 => decode_load_store_reg(hw1),
-        // Load/Store word/byte immediate offset (A6.2.4: 011x_xxxx_xxxx_xxxx)
-        0x6 | 0x7 => decode_load_store_imm_word_byte(hw1),
-        // Load/Store halfword immediate offset (A6.2.4: 1000_xxxx_xxxx_xxxx)
-        0x8 => decode_load_store_imm_half(hw1),
-        // SP-relative LDR / STR (A6.2.4: 1001_L_ttt_iiiiiiii)
-        0x9 => {
-            let rt = Reg::low(hw1 >> 8);
-            if hw1 & 0x0800 != 0 {
-                Insn::LdrSp { rt }
-            } else {
-                Insn::StrSp { rt }
+    match (inst.opcode, inst.operands) {
+        (Opcode::ADR, [OpReg(rd), Imm32(imm), Nothing, Nothing]) => Insn::Adr {
+            rd: Reg::from_yax(rd),
+            addr: pc_relative_addr(pc, imm),
+        },
+        (
+            opcode,
+            [
+                OpReg(rt),
+                RegDerefPreindexOffset(rn, imm, true, false),
+                Nothing,
+                Nothing,
+            ],
+        ) => map_load_store_imm(pc, opcode, rt, rn, u32::from(imm)),
+        (
+            opcode,
+            [
+                OpReg(rt),
+                RegDerefPreindexReg(rn, rm, true, false),
+                Nothing,
+                Nothing,
+            ],
+        ) => map_load_store_reg(opcode, rt, rn, rm),
+        (Opcode::POP, [RegList(mask), Nothing, Nothing, Nothing]) if !inst.wide() => Insn::Pop {
+            regs: LowRegList::from_u16(mask),
+            pop_pc: (mask & 0x8000) != 0,
+        },
+        (Opcode::LDM(true, false, _, _), [RegWBack(rn, _), RegList(mask), Nothing, Nothing])
+            if !inst.wide() =>
+        {
+            Insn::Ldmia {
+                rn: Reg::from_yax(rn),
+                regs: LowRegList::from_u16(mask),
             }
         }
-        // ADR (1010_0_ddd_iiiiiiii) / ADD Rd, SP, #imm8*4 (1010_1_ddd_iiiiiiii)
-        0xa => {
-            let rd = Reg::low(hw1 >> 8);
-            if hw1 & 0x0800 != 0 {
-                Insn::AddSpImm { rd }
+        (Opcode::STM(true, _, _, _), [RegWBack(rn, _), RegList(mask), Nothing, Nothing])
+            if !inst.wide() =>
+        {
+            Insn::Stmia {
+                rn: Reg::from_yax(rn),
+                regs: LowRegList::from_u16(mask),
+            }
+        }
+        (Opcode::B, [BranchThumbOffset(offset), Nothing, Nothing, Nothing]) => {
+            if inst.condition == ConditionCode::AL {
+                Insn::Branch {
+                    target: branch_target(pc, offset, 4),
+                }
             } else {
-                Insn::Adr {
-                    rd,
-                    addr: pc_relative_addr(pc, hw1),
+                // `yaxpeax-arm` pre-biases 16-bit conditional `B` offsets by +1 halfword.
+                let pc_bias = if inst.wide() { 4 } else { 2 };
+                Insn::BranchCond {
+                    target: branch_target(pc, offset, pc_bias),
                 }
             }
         }
-        // Miscellaneous 16-bit (A6.2.5: 1011_xxxx_xxxx_xxxx)
-        0xb => decode_misc(hw1),
-        // LDMIA / STMIA (A6.7.22 / A6.7.57: 1100_L_nnn_rrrrrrrr)
-        0xc => {
-            let rn = Reg::low(hw1 >> 8);
-            let regs = LowRegList::from_mask(hw1.to_le_bytes()[0]);
-            if hw1 & 0x0800 != 0 {
-                Insn::Ldmia { rn, regs }
-            } else {
-                Insn::Stmia { rn, regs }
-            }
-        }
-        // Conditional branch (A6.7.12: 1101_cccc_iiiiiiii, cond < 0xE); 0xE/0xF = UDF/SVC
-        0xd => {
-            let cond = (hw1 >> 8) & 0xf;
-            if cond < 0x0e {
-                let imm8 = i32::from(hw1.to_le_bytes()[0].cast_signed());
-                let target = u32::try_from(i64::from(pc) + 4 + i64::from(imm8) * 2).ok();
-                Insn::BranchCond { target }
-            } else {
-                Insn::Other
-            }
-        }
-        // Unconditional branch (A6.7.12 T2: 11100_iiiiiiiiiii)
-        0xe if hw1 & 0xf800 == 0xe000 => {
-            let raw = i32::from(hw1 & 0x07ff);
-            let imm11 = if raw & 0x400 != 0 { raw | !0x7ff } else { raw };
-            let target = u32::try_from(i64::from(pc) + 4 + i64::from(imm11) * 2).ok();
-            Insn::Branch { target }
-        }
+        (Opcode::BL, [BranchThumbOffset(offset), Nothing, Nothing, Nothing]) => Insn::BranchLink {
+            target: branch_target(pc, offset, 4),
+        },
+        (Opcode::BX, [OpReg(_), Nothing, Nothing, Nothing]) => Insn::BranchExchange { link: false },
+        (Opcode::BLX, [OpReg(_), Nothing, Nothing, Nothing]) => Insn::BranchExchange { link: true },
         _ => Insn::Other,
-    };
-
-    (insn, 2)
+    }
 }
 
-fn decode_shift_add_sub(hw: u16) -> Insn {
-    let op = (hw >> 11) & 3;
-    let rd = Reg::low(hw);
-    let rm = Reg::low(hw >> 3);
-    if op == 3 {
-        // ADD/SUB register or 3-bit immediate (A6.7.3 / A6.7.65: 00011_I_S_xxx_nnn_ddd)
-        let sub = (hw >> 9) & 1 != 0;
-        let is_imm = (hw >> 10) & 1 != 0;
-        let arg = (hw >> 6) & 7;
-        if is_imm {
-            Insn::AddSubImm {
+fn map_data_processing(opcode: Opcode, ops: [Operand; 4]) -> Option<Insn> {
+    use Operand::{Imm12, Imm32, Nothing, Reg as OpReg};
+
+    match (opcode, ops) {
+        (Opcode::MOV, [OpReg(rd), Imm32(imm), Nothing, Nothing]) => Some(Insn::MovImm {
+            rd: Reg::from_yax(rd),
+            imm,
+        }),
+        (Opcode::MOV, [OpReg(rd), OpReg(rm), Nothing, Nothing]) => Some(Insn::MovHigh {
+            rd: Reg::from_yax(rd),
+            rm: Reg::from_yax(rm),
+        }),
+        (Opcode::ADD, [OpReg(rd), OpReg(rn), Imm32(imm), Nothing]) if rn.number() == Reg::SP => {
+            let _ = imm;
+            Some(Insn::AddSpImm {
+                rd: Reg::from_yax(rd),
+            })
+        }
+        (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), Imm32(imm), Nothing, Nothing]) => {
+            let rd = Reg::from_yax(rd);
+            Some(Insn::AddSubImm {
                 rd,
-                rn: rm,
-                imm: u32::from(arg),
-                sub,
-            }
-        } else {
-            Insn::AddSubReg {
-                rd,
-                rn: rm,
-                rm: Reg::low(arg),
-                sub,
+                rn: rd,
+                imm,
+                sub: op == Opcode::SUB,
+            })
+        }
+        (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), OpReg(rn), Imm32(imm), Nothing]) => {
+            Some(Insn::AddSubImm {
+                rd: Reg::from_yax(rd),
+                rn: Reg::from_yax(rn),
+                imm,
+                sub: op == Opcode::SUB,
+            })
+        }
+        (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), OpReg(rn), OpReg(rm), Nothing]) => {
+            Some(Insn::AddSubReg {
+                rd: Reg::from_yax(rd),
+                rn: Reg::from_yax(rn),
+                rm: Reg::from_yax(rm),
+                sub: op == Opcode::SUB,
+            })
+        }
+        (Opcode::ADD, [OpReg(rd), OpReg(rm), Nothing, Nothing]) => Some(Insn::AddHigh {
+            rd: Reg::from_yax(rd),
+            rm: Reg::from_yax(rm),
+        }),
+        (
+            op @ (Opcode::LSL | Opcode::LSR | Opcode::ASR),
+            [OpReg(rd), OpReg(rm), Imm12(imm), Nothing],
+        ) => Some(Insn::ShiftImm {
+            op: match op {
+                Opcode::LSL => ShiftOp::Lsl,
+                Opcode::LSR => ShiftOp::Lsr,
+                _ => ShiftOp::Asr,
+            },
+            rd: Reg::from_yax(rd),
+            rm: Reg::from_yax(rm),
+            imm: u32::from(imm),
+        }),
+        (Opcode::MUL, [OpReg(rd), OpReg(rm), OpReg(_), Nothing]) => Some(Insn::AluReg {
+            op: AluOp::Mul,
+            rd: Reg::from_yax(rd),
+            rm: Reg::from_yax(rm),
+        }),
+        (Opcode::RSB, [OpReg(rd), OpReg(rm), Imm12(0), Nothing]) => Some(Insn::AluReg {
+            op: AluOp::Rsb,
+            rd: Reg::from_yax(rd),
+            rm: Reg::from_yax(rm),
+        }),
+        (opcode, [OpReg(rd), OpReg(rm), Nothing, Nothing]) => {
+            if let Some(op) = map_alu_op(opcode) {
+                Some(Insn::AluReg {
+                    op,
+                    rd: Reg::from_yax(rd),
+                    rm: Reg::from_yax(rm),
+                })
+            } else {
+                map_extend_op(opcode).map(|op| Insn::Extend {
+                    op,
+                    rd: Reg::from_yax(rd),
+                    rm: Reg::from_yax(rm),
+                })
             }
         }
-    } else {
-        // LSLS / LSRS / ASRS immediate (A6.7.29 / A6.7.31 / A6.7.7: 000_oo_iiiii_mmm_ddd)
-        let shift_op = match op {
-            0 => ShiftOp::Lsl,
-            1 => ShiftOp::Lsr,
-            _ => ShiftOp::Asr,
-        };
-        Insn::ShiftImm {
-            op: shift_op,
-            rd,
-            rm,
-            imm: u32::from((hw >> 6) & 0x1f),
-        }
+        _ => None,
     }
 }
 
-fn decode_imm8(hw: u16) -> Insn {
-    let rd = Reg::low(hw >> 8);
-    let imm = u32::from(hw & 0xff);
-    match (hw >> 11) & 3 {
-        // MOVS Rd, #imm8 (A6.7.35 T1: 00100_ddd_iiiiiiii)
-        0 => Insn::MovImm { rd, imm },
-        // CMP Rn, #imm8 (A6.7.17 T1: 00101_nnn_iiiiiiii) — flags only
-        1 => Insn::Other,
-        // ADDS Rdn, #imm8 (A6.7.2 T2: 00110_ddd_iiiiiiii)
-        2 => Insn::AddSubImm {
-            rd,
-            rn: rd,
-            imm,
-            sub: false,
-        },
-        // SUBS Rdn, #imm8 (A6.7.64 T2: 00111_ddd_iiiiiiii)
-        _ => Insn::AddSubImm {
-            rd,
-            rn: rd,
-            imm,
-            sub: true,
-        },
+const fn map_alu_op(opcode: Opcode) -> Option<AluOp> {
+    match opcode {
+        Opcode::AND => Some(AluOp::And),
+        Opcode::EOR => Some(AluOp::Eor),
+        Opcode::LSL => Some(AluOp::Lsl),
+        Opcode::LSR => Some(AluOp::Lsr),
+        Opcode::ASR => Some(AluOp::Asr),
+        Opcode::ADC => Some(AluOp::Adc),
+        Opcode::SBC => Some(AluOp::Sbc),
+        Opcode::ROR => Some(AluOp::Ror),
+        Opcode::TST => Some(AluOp::Tst),
+        Opcode::CMN => Some(AluOp::Cmn),
+        Opcode::ORR => Some(AluOp::Orr),
+        Opcode::BIC => Some(AluOp::Bic),
+        Opcode::MVN => Some(AluOp::Mvn),
+        _ => None,
     }
 }
 
-fn decode_0100(pc: u32, hw: u16) -> Insn {
-    // LDR Rt, [PC, #imm8*4] (A6.7.24 T1: 01001_ttt_iiiiiiii)
-    if hw & 0xf800 == 0x4800 {
-        return Insn::LdrLiteral {
-            rt: Reg::low(hw >> 8),
-            pool_addr: pc_relative_addr(pc, hw),
-        };
-    }
-
-    // Data-processing register (A6.2.2: 010000_oooo_mmm_ddd)
-    if hw & 0xfc00 == 0x4000 {
-        return Insn::AluReg {
-            op: AluOp::from_opcode((hw >> 6) & 0xf),
-            rd: Reg::low(hw),
-            rm: Reg::low(hw >> 3),
-        };
-    }
-
-    // Special data instructions / BX / BLX (A6.2.3: 010001_oo_x_mmmm_xxx)
-    let rm = Reg::any(hw >> 3);
-    let rd = Reg::any(((hw & 0x80) >> 4) | (hw & 7));
-    match (hw >> 8) & 3 {
-        // ADD Rdn, Rm (A6.7.4 T2: 01000100_d_mmmm_ddd)
-        0 => Insn::AddHigh { rd, rm },
-        // CMP Rn, Rm (A6.7.18 T2: 01000101_n_mmmm_nnn) — flags only
-        1 => Insn::Other,
-        // MOV Rd, Rm (A6.7.36 T1: 01000110_d_mmmm_ddd)
-        2 => Insn::MovHigh { rd, rm },
-        // BX / BLX Rm (A6.7.14 / A6.7.15: 01000111_L_mmmm_000)
-        _ => Insn::BranchExchange {
-            link: hw & 0x0080 != 0,
-        },
+const fn map_extend_op(opcode: Opcode) -> Option<ExtendOp> {
+    match opcode {
+        Opcode::SXTH => Some(ExtendOp::Sxth),
+        Opcode::SXTB => Some(ExtendOp::Sxtb),
+        Opcode::UXTH => Some(ExtendOp::Uxth),
+        Opcode::UXTB => Some(ExtendOp::Uxtb),
+        _ => None,
     }
 }
 
-fn decode_load_store_reg(hw: u16) -> Insn {
-    let rm = Reg::low(hw >> 6);
-    let rn = Reg::low(hw >> 3);
-    let rt = Reg::low(hw);
-    match (hw >> 9) & 7 {
-        // STR Rt, [Rn, Rm] (A6.7.60 T1: 0101000)
-        0 => Insn::StrReg {
+fn map_load_store_imm(pc: u32, opcode: Opcode, rt: YaxReg, rn: YaxReg, offset: u32) -> Insn {
+    let rt = Reg::from_yax(rt);
+    match opcode {
+        Opcode::LDR if rn.number() == Reg::PC => Insn::LdrLiteral {
+            rt,
+            pool_addr: pc_relative_addr(pc, offset),
+        },
+        Opcode::LDR if rn.number() == Reg::SP => Insn::LdrSp { rt },
+        Opcode::STR if rn.number() == Reg::SP => Insn::StrSp { rt },
+        Opcode::LDR => Insn::LdrImm {
+            rt,
+            rn: Reg::from_yax(rn),
+            offset,
+            width: Width::Word,
+        },
+        Opcode::LDRH => Insn::LdrImm {
+            rt,
+            rn: Reg::from_yax(rn),
+            offset,
+            width: Width::Half,
+        },
+        Opcode::LDRB => Insn::LdrImm {
+            rt,
+            rn: Reg::from_yax(rn),
+            offset,
+            width: Width::Byte,
+        },
+        Opcode::STR => Insn::StrImm {
+            rt,
+            rn: Reg::from_yax(rn),
+            offset,
+            width: Width::Word,
+        },
+        Opcode::STRH => Insn::StrImm {
+            rt,
+            rn: Reg::from_yax(rn),
+            offset,
+            width: Width::Half,
+        },
+        Opcode::STRB => Insn::StrImm {
+            rt,
+            rn: Reg::from_yax(rn),
+            offset,
+            width: Width::Byte,
+        },
+        _ => Insn::Other,
+    }
+}
+
+fn map_load_store_reg(opcode: Opcode, rt: YaxReg, rn: YaxReg, rm: YaxReg) -> Insn {
+    let (rt, rn, rm) = (Reg::from_yax(rt), Reg::from_yax(rn), Reg::from_yax(rm));
+    match opcode {
+        Opcode::STR => Insn::StrReg {
             rt,
             rn,
             rm,
             width: Width::Word,
         },
-        // STRH Rt, [Rn, Rm] (A6.7.63 T1: 0101001)
-        1 => Insn::StrReg {
+        Opcode::STRH => Insn::StrReg {
             rt,
             rn,
             rm,
             width: Width::Half,
         },
-        // STRB Rt, [Rn, Rm] (A6.7.61 T1: 0101010)
-        2 => Insn::StrReg {
+        Opcode::STRB => Insn::StrReg {
             rt,
             rn,
             rm,
             width: Width::Byte,
         },
-        // LDRSB (0101011) / LDRB (0101110) Rt, [Rn, Rm]
-        3 | 6 => Insn::LdrReg {
-            rt,
-            rn,
-            rm,
-            width: Width::Byte,
-        },
-        // LDR Rt, [Rn, Rm] (A6.7.25 T1: 0101100)
-        4 => Insn::LdrReg {
+        Opcode::LDR => Insn::LdrReg {
             rt,
             rn,
             rm,
             width: Width::Word,
         },
-        // LDRH (0101101) / LDRSH (0101111) Rt, [Rn, Rm]
-        _ => Insn::LdrReg {
+        Opcode::LDRH | Opcode::LDRSH => Insn::LdrReg {
             rt,
             rn,
             rm,
             width: Width::Half,
         },
-    }
-}
-
-fn decode_load_store_imm_word_byte(hw: u16) -> Insn {
-    // 011_B_L_iiiii_nnn_ttt (A6.7.23 / A6.7.26 / A6.7.59 / A6.7.62)
-    let width = if hw & 0x1000 != 0 {
-        Width::Byte
-    } else {
-        Width::Word
-    };
-    let offset = u32::from((hw >> 6) & 0x1f) * width.bytes();
-    let rn = Reg::low(hw >> 3);
-    let rt = Reg::low(hw);
-    if hw & 0x0800 != 0 {
-        Insn::LdrImm {
+        Opcode::LDRB | Opcode::LDRSB => Insn::LdrReg {
             rt,
             rn,
-            offset,
-            width,
-        }
-    } else {
-        Insn::StrImm {
-            rt,
-            rn,
-            offset,
-            width,
-        }
+            rm,
+            width: Width::Byte,
+        },
+        _ => Insn::Other,
     }
-}
-
-fn decode_load_store_imm_half(hw: u16) -> Insn {
-    // 1000_L_iiiii_nnn_ttt (A6.7.27 / A6.7.62)
-    let offset = u32::from((hw >> 6) & 0x1f) * 2;
-    let rn = Reg::low(hw >> 3);
-    let rt = Reg::low(hw);
-    if hw & 0x0800 != 0 {
-        Insn::LdrImm {
-            rt,
-            rn,
-            offset,
-            width: Width::Half,
-        }
-    } else {
-        Insn::StrImm {
-            rt,
-            rn,
-            offset,
-            width: Width::Half,
-        }
-    }
-}
-
-fn decode_misc(hw: u16) -> Insn {
-    // SXTH/SXTB/UXTH/UXTB (A6.2.5: 10110010_oo_mmm_ddd)
-    if hw & 0xff00 == 0xb200 {
-        let op = match (hw >> 6) & 3 {
-            0 => ExtendOp::Sxth,
-            1 => ExtendOp::Sxtb,
-            2 => ExtendOp::Uxth,
-            _ => ExtendOp::Uxtb,
-        };
-        return Insn::Extend {
-            op,
-            rd: Reg::low(hw),
-            rm: Reg::low(hw >> 3),
-        };
-    }
-    // POP {registers} (A6.7.48 T1: 1011110_P_rrrrrrrr)
-    if hw & 0xfe00 == 0xbc00 {
-        return Insn::Pop {
-            regs: LowRegList::from_mask(hw.to_le_bytes()[0]),
-            pop_pc: hw & 0x0100 != 0,
-        };
-    }
-    Insn::Other
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_hw(pc: u32, hw: u16) -> (Insn, usize) {
+        decode(pc, &hw.to_le_bytes())
+    }
+
+    fn decode_pair(pc: u32, hw1: u16, hw2: u16) -> (Insn, usize) {
+        let [a, b] = hw1.to_le_bytes();
+        let [c, d] = hw2.to_le_bytes();
+        decode(pc, &[a, b, c, d])
+    }
 
     fn encode_bl(pc: u32, target: u32) -> (u16, u16) {
         let off = i64::from(target) - (i64::from(pc) + 4);
@@ -657,7 +610,7 @@ mod tests {
     #[test]
     fn decodes_core_alu_and_immediate_forms() {
         assert_eq!(
-            decode(0x0800_0010, 0x2048, None),
+            decode_hw(0x0800_0010, 0x2048),
             (
                 Insn::MovImm {
                     rd: Reg::R0,
@@ -667,7 +620,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x0600, None),
+            decode_hw(0x0800_0010, 0x0600),
             (
                 Insn::ShiftImm {
                     op: ShiftOp::Lsl,
@@ -679,7 +632,31 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x3010, None),
+            decode_hw(0x0800_0010, 0x0800), // LSRS r0, r0, #0 -> shift by 32
+            (
+                Insn::ShiftImm {
+                    op: ShiftOp::Lsr,
+                    rd: Reg::R0,
+                    rm: Reg::R0,
+                    imm: 32,
+                },
+                2
+            )
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0x1000), // ASRS r0, r0, #0 -> shift by 32
+            (
+                Insn::ShiftImm {
+                    op: ShiftOp::Asr,
+                    rd: Reg::R0,
+                    rm: Reg::R0,
+                    imm: 32,
+                },
+                2
+            )
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0x3010),
             (
                 Insn::AddSubImm {
                     rd: Reg::R0,
@@ -691,7 +668,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x1e41, None),
+            decode_hw(0x0800_0010, 0x1e41),
             (
                 Insn::AddSubImm {
                     rd: Reg::R1,
@@ -703,7 +680,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x1881, None),
+            decode_hw(0x0800_0010, 0x1881),
             (
                 Insn::AddSubReg {
                     rd: Reg::R1,
@@ -714,8 +691,12 @@ mod tests {
                 2
             )
         );
+    }
+
+    #[test]
+    fn decodes_register_alu_forms() {
         assert_eq!(
-            decode(0x0800_0010, 0x4391, None),
+            decode_hw(0x0800_0010, 0x4391),
             (
                 Insn::AluReg {
                     op: AluOp::Bic,
@@ -726,7 +707,29 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x2800, None),
+            decode_hw(0x0800_0010, 0x4351), // MULS r1, r2, r1
+            (
+                Insn::AluReg {
+                    op: AluOp::Mul,
+                    rd: Reg::R1,
+                    rm: Reg::R2,
+                },
+                2
+            )
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0x4251), // RSBS r1, r2, #0
+            (
+                Insn::AluReg {
+                    op: AluOp::Rsb,
+                    rd: Reg::R1,
+                    rm: Reg::R2,
+                },
+                2
+            )
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0x2800),
             (Insn::Other, 2) // CMP r0, #0
         );
     }
@@ -734,7 +737,7 @@ mod tests {
     #[test]
     fn decodes_high_regs_and_branches() {
         assert_eq!(
-            decode(0x0800_0010, 0x4462, None), // ADD r2, r12
+            decode_hw(0x0800_0010, 0x4462), // ADD r2, r12
             (
                 Insn::AddHigh {
                     rd: Reg::R2,
@@ -744,7 +747,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x4668, None), // MOV r0, sp
+            decode_hw(0x0800_0010, 0x4668), // MOV r0, sp
             (
                 Insn::MovHigh {
                     rd: Reg::R0,
@@ -754,15 +757,15 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x4770, None), // BX lr
+            decode_hw(0x0800_0010, 0x4770), // BX lr
             (Insn::BranchExchange { link: false }, 2)
         );
         assert_eq!(
-            decode(0x0800_0010, 0x4798, None), // BLX r3
+            decode_hw(0x0800_0010, 0x4798), // BLX r3
             (Insn::BranchExchange { link: true }, 2)
         );
         assert_eq!(
-            decode(0x0800_0010, 0xe7fe, None), // B .
+            decode_hw(0x0800_0010, 0xe7fe), // B .
             (
                 Insn::Branch {
                     target: Some(0x0800_0010),
@@ -771,7 +774,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0xd002, None), // BEQ +8
+            decode_hw(0x0800_0010, 0xd002), // BEQ +8
             (
                 Insn::BranchCond {
                     target: Some(0x0800_0018),
@@ -779,13 +782,22 @@ mod tests {
                 2
             )
         );
-        assert_eq!(decode(0x0800_0010, 0xdf01, None), (Insn::Other, 2)); // SVC #1
+        assert_eq!(
+            decode_hw(0x0800_0010, 0xd0fe), // BEQ .
+            (
+                Insn::BranchCond {
+                    target: Some(0x0800_0010),
+                },
+                2
+            )
+        );
+        assert_eq!(decode_hw(0x0800_0010, 0xdf01), (Insn::Other, 2)); // SVC #1
     }
 
     #[test]
     fn decodes_memory_literal_and_adr() {
         assert_eq!(
-            decode(0x0800_0012, 0x4801, None), // Align(0x0800_0016, 4) + 4 = 0x0800_0018
+            decode_hw(0x0800_0012, 0x4801), // Align(0x0800_0016, 4) + 4 = 0x0800_0018
             (
                 Insn::LdrLiteral {
                     rt: Reg::R0,
@@ -795,7 +807,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0012, 0xa202, None), // ADR r2, [pc, #8]
+            decode_hw(0x0800_0012, 0xa202), // ADR r2, [pc, #8]
             (
                 Insn::Adr {
                     rd: Reg::R2,
@@ -805,11 +817,11 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0xaa02, None), // ADD r2, sp, #8
+            decode_hw(0x0800_0010, 0xaa02), // ADD r2, sp, #8
             (Insn::AddSpImm { rd: Reg::R2 }, 2)
         );
         assert_eq!(
-            decode(0x0800_0010, 0x6181, None), // STR r1, [r0, #0x18]
+            decode_hw(0x0800_0010, 0x6181), // STR r1, [r0, #0x18]
             (
                 Insn::StrImm {
                     rt: Reg::R1,
@@ -821,7 +833,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x7081, None), // STRB r1, [r0, #2]
+            decode_hw(0x0800_0010, 0x7081), // STRB r1, [r0, #2]
             (
                 Insn::StrImm {
                     rt: Reg::R1,
@@ -833,7 +845,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x8041, None), // STRH r1, [r0, #2]
+            decode_hw(0x0800_0010, 0x8041), // STRH r1, [r0, #2]
             (
                 Insn::StrImm {
                     rt: Reg::R1,
@@ -845,7 +857,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x5081, None), // STR r1, [r0, r2]
+            decode_hw(0x0800_0010, 0x5081), // STR r1, [r0, r2]
             (
                 Insn::StrReg {
                     rt: Reg::R1,
@@ -857,7 +869,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0x5881, None), // LDR r1, [r0, r2]
+            decode_hw(0x0800_0010, 0x5881), // LDR r1, [r0, r2]
             (
                 Insn::LdrReg {
                     rt: Reg::R1,
@@ -868,12 +880,20 @@ mod tests {
                 2
             )
         );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0x9801), // LDR r0, [sp, #4]
+            (Insn::LdrSp { rt: Reg::R0 }, 2)
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0x9001), // STR r0, [sp, #4]
+            (Insn::StrSp { rt: Reg::R0 }, 2)
+        );
     }
 
     #[test]
     fn decodes_extend_pop_and_multi() {
         assert_eq!(
-            decode(0x0800_0010, 0xb209, None), // SXTH r1, r1
+            decode_hw(0x0800_0010, 0xb209), // SXTH r1, r1
             (
                 Insn::Extend {
                     op: ExtendOp::Sxth,
@@ -884,31 +904,57 @@ mod tests {
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0xbd10, None), // POP {r4, pc}
+            decode_hw(0x0800_0010, 0xb289), // UXTH r1, r1
+            (
+                Insn::Extend {
+                    op: ExtendOp::Uxth,
+                    rd: Reg::R1,
+                    rm: Reg::R1,
+                },
+                2
+            )
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0xb2c9), // UXTB r1, r1
+            (
+                Insn::Extend {
+                    op: ExtendOp::Uxtb,
+                    rd: Reg::R1,
+                    rm: Reg::R1,
+                },
+                2
+            )
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0xba09), // REV r1, r1
+            (Insn::Other, 2)
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0xbd10), // POP {r4, pc}
             (
                 Insn::Pop {
-                    regs: LowRegList::from_mask(0x10),
+                    regs: LowRegList::from_u16(0x10),
                     pop_pc: true,
                 },
                 2
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0xc006, None), // STMIA r0!, {r1, r2}
+            decode_hw(0x0800_0010, 0xc006), // STMIA r0!, {r1, r2}
             (
                 Insn::Stmia {
                     rn: Reg::R0,
-                    regs: LowRegList::from_mask(0x06),
+                    regs: LowRegList::from_u16(0x06),
                 },
                 2
             )
         );
         assert_eq!(
-            decode(0x0800_0010, 0xc806, None), // LDMIA r0!, {r1, r2}
+            decode_hw(0x0800_0010, 0xc806), // LDMIA r0!, {r1, r2}
             (
                 Insn::Ldmia {
                     rn: Reg::R0,
-                    regs: LowRegList::from_mask(0x06),
+                    regs: LowRegList::from_u16(0x06),
                 },
                 2
             )
@@ -921,9 +967,8 @@ mod tests {
         for target in [0x0800_0400, 0x0800_0080, 0x0800_3ffe, 0x0800_0204] {
             let (hw1, hw2) = encode_bl(pc, target);
             assert!(is_thumb32_prefix(hw1));
-            assert_eq!(decode_bl_target(pc, hw1, hw2), Some(target));
             assert_eq!(
-                decode(pc, hw1, Some(hw2)),
+                decode_pair(pc, hw1, hw2),
                 (
                     Insn::BranchLink {
                         target: Some(target),
@@ -933,8 +978,8 @@ mod tests {
             );
         }
         // Truncated prefix at end of image yields length 2.
-        assert_eq!(decode(pc, 0xf000, None), (Insn::Other, 2));
-        // Non-BL 32-bit Thumb-2 instruction (e.g. DSB SY: 0xf3bf 0x8f4f) yields length 4.
-        assert_eq!(decode(pc, 0xf3bf, Some(0x8f4f)), (Insn::Other, 4));
+        assert_eq!(decode_hw(pc, 0xf000), (Insn::Other, 2));
+        // Non-BL 32-bit Thumb-2 instruction (DSB SY: 0xf3bf 0x8f4f) yields length 4.
+        assert_eq!(decode_pair(pc, 0xf3bf, 0x8f4f), (Insn::Other, 4));
     }
 }

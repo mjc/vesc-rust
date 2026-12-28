@@ -7,6 +7,7 @@ use lcm_protocol::recovery::{
     APP_BODY_SIZE, KEY_OFFSET, Key, MANIFEST_HEADER_LEN, PAGE_SIZE, SLOT_SIZE, SLOTS_BASE, Slots,
     VECTORS_LEN, package_slot, provisioned, selected, slot_base,
 };
+use vesc_protocol::LeReader;
 
 const SLOT_B_OFFSET: usize = LOADER_SIZE + SLOT_SIZE;
 /// Byte length of the loader/app identity marker immediately following the vector table.
@@ -25,14 +26,6 @@ const _: () = assert!(SLOTS_BASE == FLASH_BASE + LOADER_SIZE as u32);
 const _: () = assert!(FLASH_SIZE == 16_384);
 const _: () = assert!(APP_BODY_SIZE == SLOT_SIZE - PAGE_SIZE);
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32> {
-    let slice = bytes
-        .get(offset..offset + 4)
-        .context("unexpected end of image")?;
-    let word: [u8; 4] = slice.try_into().context("invalid vector word length")?;
-    Ok(u32::from_le_bytes(word))
-}
-
 fn validate_vectors_and_marker(
     bytes: &[u8],
     base: u32,
@@ -48,8 +41,9 @@ fn validate_vectors_and_marker(
         bytes.get(VECTORS_LEN..CODE_OFFSET) == Some(marker.as_slice()),
         "wrong {label} marker"
     );
+    let mut reader = LeReader::new(bytes);
     ensure!(
-        read_u32_le(bytes, 0)? == INITIAL_MSP,
+        reader.read_u32().ok().context("unexpected end of image")? == INITIAL_MSP,
         "invalid {label} initial stack pointer"
     );
     let code_offset_u32 = u32::try_from(CODE_OFFSET).context("code offset overflow")?;
@@ -61,7 +55,7 @@ fn validate_vectors_and_marker(
         .checked_add(code_end_off)
         .context("image limit overflow")?;
     for index in 1..(VECTORS_LEN / 4) {
-        let vector = read_u32_le(bytes, index * 4)?;
+        let vector = reader.read_u32().ok().context("unexpected end of image")?;
         let target = vector & !1;
         ensure!(
             vector & 1 == 1 && (code_start..=code_end).contains(&target),
@@ -182,8 +176,13 @@ pub fn validate_bundle(bundle: &[u8]) -> Result<&Key> {
         _ => bail!("bundle slot A verification failed"),
     }
 
-    let size = usize::try_from(read_u32_le(slot_a, APP_BODY_SIZE + 16)?)
-        .context("invalid bundle slot A size")?;
+    let size = usize::try_from(
+        LeReader::new(&slot_a[APP_BODY_SIZE + 16..])
+            .read_u32()
+            .ok()
+            .context("unexpected end of image")?,
+    )
+    .context("invalid bundle slot A size")?;
     ensure!(
         (MIN_IMAGE_LEN..=APP_BODY_SIZE).contains(&size),
         "bundle slot A size is out of bounds"
