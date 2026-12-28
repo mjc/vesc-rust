@@ -128,12 +128,6 @@ mod target {
     }
 
     #[inline(always)]
-    fn wait(ms: u32) {
-        // SAFETY: `init_loader_hardware` configures 1 ms `SysTick` before `wait` is called.
-        unsafe { MillisecondTick::inherited() }.wait_ms_at_least(ms);
-    }
-
-    #[inline(always)]
     fn boot_slot(locked: LockedGpio, slot: SlotId, arm_watchdog: bool) -> ! {
         if arm_watchdog {
             Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
@@ -141,15 +135,6 @@ mod target {
         // SAFETY: `inspect_slots` verified the slot's MSP and Thumb reset vector,
         // and `locked` proves `GPIOA`/`GPIOB` passed `LCKK` verification.
         unsafe { system::bootload(locked, slot.base()) }
-    }
-
-    #[inline(always)]
-    fn wait_one_tick() {
-        // Use the rollover counter (not `wait_ms_at_least`) inside the 1 ms
-        // button-hold loop so each iteration spans one interval (~1 ms) rather
-        // than draining + re-syncing every millisecond (~1.5-2 ms/iter).
-        // SAFETY: `init_loader_hardware` configures 1 ms `SysTick` before polling.
-        unsafe { MillisecondTick::inherited() }.wait_ms_ticks(1);
     }
 
     #[inline(always)]
@@ -165,11 +150,11 @@ mod target {
     #[inline(never)]
     fn maintenance(
         flash: &mut OtaFlash,
+        uart: &Uart1Ready,
+        tick: &MillisecondTick,
         initial_polls: u16,
         protected_slot: Option<SlotId>,
     ) -> bool {
-        // SAFETY: `init_loader_hardware` initializes `USART1` before `maintenance` is called.
-        let uart = unsafe { Uart1Ready::inherited() };
         let key = &[0u8; 32];
         let Some(mut session) = Transfer::start_with_protected(key, flash.slots(), protected_slot)
         else {
@@ -184,12 +169,12 @@ mod target {
                 return false;
             };
             session.request_into(req);
-            drain_rx(&uart);
-            if !write_bytes_timeout(&uart, req, TX_TIMEOUT_MS) {
+            drain_rx(uart);
+            if !write_bytes_timeout(uart, tick, req, TX_TIMEOUT_MS) {
                 return false;
             }
             count += 1;
-            if receive_short_frame(&mut rx, POLL_TIMEOUT_MS) != Some(RESPONSE_LEN) {
+            if receive_short_frame(uart, tick, &mut rx, POLL_TIMEOUT_MS) != Some(RESPONSE_LEN) {
                 continue;
             }
             match session.accept_in_place(key, flash, &mut rx) {
@@ -202,10 +187,10 @@ mod target {
                     };
                     confirm.encode_into(frame);
                     for _ in 0..CONFIRM_REPEAT_COUNT {
-                        if !write_bytes_timeout(&uart, frame, TX_TIMEOUT_MS) {
+                        if !write_bytes_timeout(uart, tick, frame, TX_TIMEOUT_MS) {
                             return true;
                         }
-                        wait(CONFIRM_GAP_MS);
+                        tick.wait_ms_at_least(CONFIRM_GAP_MS);
                     }
                     return true;
                 }
@@ -217,7 +202,7 @@ mod target {
     fn loader_main() -> ! {
         // SAFETY: cold-boot entry point before `GPIOx_LCKR` has been locked.
         let mut gpio = unsafe { UnlockedGpio::take() };
-        let cause = init_loader_hardware(&mut gpio);
+        let (cause, periph) = init_loader_hardware(&mut gpio);
         // SAFETY: `lcm.ld` reserves disjoint ROM/SRAM `.ramcode` regions.
         let ramcode = unsafe { flash::copy_ramcode() };
 
@@ -228,7 +213,10 @@ mod target {
                 // Fast green blink signals release here to boot the older slot.
                 set_led(held & FALLBACK_BLINK_MASK == 0);
             }
-            wait_one_tick();
+            // Use the rollover counter (not `wait_ms_at_least`) inside the 1 ms
+            // button-hold loop so each iteration spans one interval (~1 ms) rather
+            // than draining + re-syncing every millisecond (~1.5-2 ms/iter).
+            periph.tick.wait_ms_ticks(1);
             held += 1;
         }
 
@@ -258,7 +246,13 @@ mod target {
                     hk32f030m::cortex_m::asm::nop();
                 }
                 let installed = OtaFlash::try_new(ramcode).is_some_and(|mut flash| {
-                    maintenance(&mut flash, MAINTENANCE_MAX_POLLS, protected_slot)
+                    maintenance(
+                        &mut flash,
+                        &periph.uart1,
+                        &periph.tick,
+                        MAINTENANCE_MAX_POLLS,
+                        protected_slot,
+                    )
                 });
                 !installed && protected_slot.is_some()
             }
@@ -267,8 +261,15 @@ mod target {
                 if cfg!(feature = "bench-ota") {
                     // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
                     // can deliver an update immediately after reset without holding PC3.
-                    let _ = OtaFlash::try_new(ramcode)
-                        .is_some_and(|mut flash| maintenance(&mut flash, BENCH_BOOT_POLLS, None));
+                    let _ = OtaFlash::try_new(ramcode).is_some_and(|mut flash| {
+                        maintenance(
+                            &mut flash,
+                            &periph.uart1,
+                            &periph.tick,
+                            BENCH_BOOT_POLLS,
+                            None,
+                        )
+                    });
                 }
                 false
             }
@@ -290,6 +291,6 @@ mod target {
         }) {
             boot_slot(locked, slot, arm_watchdog);
         }
-        power_off()
+        power_off(&periph.pwm)
     }
 }

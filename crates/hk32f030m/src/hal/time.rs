@@ -100,6 +100,23 @@ impl DelayNs for MillisecondTick {
     }
 }
 
+impl DelayNs for &MillisecondTick {
+    #[inline]
+    fn delay_ns(&mut self, ns: u32) {
+        self.wait_ms_at_least(ns.div_ceil(1_000_000));
+    }
+
+    #[inline]
+    fn delay_us(&mut self, us: u32) {
+        self.wait_ms_at_least(us.div_ceil(1_000));
+    }
+
+    #[inline]
+    fn delay_ms(&mut self, ms: u32) {
+        self.wait_ms_at_least(ms);
+    }
+}
+
 /// Configure the Cortex-M0 `SysTick` timer with a validated 24-bit [`SysTickReload`]
 /// using the processor clock and no `SysTick` interrupt.
 ///
@@ -120,10 +137,9 @@ pub(crate) fn init_systick(_clocks: &Hsi32Clocks, reload: SysTickReload) {
 /// Return `true` if `SysTick` wrapped since the previous poll (clearing `COUNTFLAG`).
 ///
 /// Prefer [`MillisecondTick::tick`] when a [`MillisecondTick`] handle is available.
-/// Retained as a free function for compatibility with existing board code.
 #[inline]
 #[must_use]
-pub fn tick() -> bool {
+pub(crate) fn tick() -> bool {
     // SAFETY: reading `SYST->CSR` is side-effect safe (clears COUNTFLAG).
     unsafe { (*SYST::PTR).csr.read() & SYST_CSR_COUNTFLAG != 0 }
 }
