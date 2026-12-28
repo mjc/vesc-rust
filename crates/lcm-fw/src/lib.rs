@@ -1,12 +1,11 @@
 //! Community HK32F030MF4P6 Light Control Module (LCM) firmware.
 //!
-//! Pure, hardware-agnostic firmware logic ([`Module`], [`app`], [`power`])
-//! compiles and tests on the host with `#![forbid(unsafe_code)]`. Bare-metal
-//! `thumbv6m-none-eabi` builds wire it to the physical PintV / ADV2 LCM board
-//! through `board` on top of the [`hk32f030m`] platform crate.
+//! All library code ([`Module`], [`app`], [`power`], and the `thumbv6m-none-eabi`
+//! `board` layer) is `#![forbid(unsafe_code)]`; bare-metal MMIO and Cortex-M0
+//! primitives are encapsulated inside [`hk32f030m`].
 
 #![no_std]
-#![cfg_attr(not(target_os = "none"), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 
 /// Hardware-agnostic LCM application controller driven by `embedded-hal` 1.0 traits.
 pub mod app;

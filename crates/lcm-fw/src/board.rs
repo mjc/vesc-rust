@@ -1,5 +1,8 @@
 //! Bare-metal PintV / ADV2 LCM board support on top of [`hk32f030m`].
 //!
+//! Contains zero `unsafe`: all MMIO and Cortex-M0 operations go through
+//! compile-time SWD-checked [`hk32f030m::hal`] drivers.
+//!
 //! Pinout from `surfdado/floatwheel 5e64fdc21 LCM/Code/Drive` on the
 //! HK32F030MF4P6 TSSOP-20:
 //! - `PA1`: status LED (active-low)
@@ -21,19 +24,15 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal::pwm::SetDutyCycle;
 use hk32f030m::hal::{
     clock::{self, ResetCause},
-    gpio::{Input, Output},
+    gpio::{self, Input, Output},
     iwdg::Watchdog,
-    mmio::{modify, write},
     system,
     tim1::Tim1Ch2Pwm,
     time::{self, SysTickDelay},
     usart::{RxPoll, Usart1},
     ws2812,
 };
-use hk32f030m::{
-    GPIO_AFRL, GPIO_BRR, GPIO_BSRR, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE,
-    GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, regs::rcc,
-};
+use hk32f030m::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, regs::rcc};
 use lcm_core::{Board, MAX_FRAME};
 use vesc_protocol::push_short_frame_byte;
 
@@ -83,8 +82,7 @@ pub fn set_headlights(level: i8) {
         let Ok(()) = HeadlightRev::new().set_high();
     }
 
-    // SAFETY: `GPIOC_BRR` atomically resets only `PC6` and `PC7`.
-    unsafe { write(GPIOC_BASE + GPIO_BRR, (1 << 6) | (1 << 7)) };
+    gpio::reset_pins::<GPIOC_BASE, { (1 << 6) | (1 << 7) }>();
     if level == 0 {
         let Ok(()) = Tim1Ch2Pwm.set_duty_cycle(0);
         return;
@@ -151,16 +149,12 @@ pub fn init_loader_hardware() -> ResetCause {
         rcc::APB2ENR_USART1 | rcc::APB2ENR_TIM1 | rcc::APB2ENR_ADC1,
     );
 
-    // SAFETY: loader-only pin setup preserving PB5 (SWCLK), PD5 (SWDIO),
-    // and keeping PC5 (charge MOSFET) strictly LOW.
-    unsafe {
-        // PC3: power button (pull-up input); PC4: ADC1 (AF7 analog);
-        // PC5: charge MOSFET (LOW); PC6/PC7: front/rear lights (LOW).
-        modify(GPIOC_BASE + GPIO_PUPDR, 3 << 6, 1 << 6);
-        write(GPIOC_BASE + GPIO_BRR, 0xe0);
-        modify(GPIOC_BASE + GPIO_AFRL, 0x000f_0000, 0x0007_0000);
-        modify(GPIOC_BASE + GPIO_MODER, 0xffc0, 0x5700);
-    }
+    // PC3: power button (pull-up input); PC4: ADC1 (AF7 analog);
+    // PC5: charge MOSFET (LOW); PC6/PC7: front/rear lights (LOW).
+    gpio::configure_pupdr::<GPIOC_BASE, { 3 << 6 }, { 1 << 6 }>();
+    gpio::reset_pins::<GPIOC_BASE, 0xe0>();
+    gpio::configure_afrl::<GPIOC_BASE, 0x000f_0000, 0x0007_0000>();
+    gpio::configure_moder::<GPIOC_BASE, 0xffc0, 0x5700>();
 
     // Wait for physical power button on cold start unless built for bench-ota.
     #[cfg(not(feature = "bench-ota"))]
@@ -175,31 +169,25 @@ pub fn init_loader_hardware() -> ResetCause {
     }
 
     let Ok(()) = Buzzer::new().set_low();
-    // SAFETY: atomically set PA1 (status LED off) and PA2 (power latch on),
+    // Atomically set PA1 (status LED off) and PA2 (power latch on),
     // then configure PA1..PA3 as push-pull outputs.
-    unsafe {
-        write(GPIOA_BASE + GPIO_BSRR, (1 << 1) | (1 << 2));
-        modify(GPIOA_BASE + GPIO_MODER, 0xfc, 0x54);
-    }
+    gpio::set_pins::<GPIOA_BASE, { (1 << 1) | (1 << 2) }>();
+    gpio::configure_moder::<GPIOA_BASE, 0xfc, 0x54>();
 
     clock::init_hsi32();
 
-    // SAFETY: configure PB4 = TIM1_CH2 (AF3) while preserving PB5 (SWCLK).
-    unsafe {
-        modify(GPIOB_BASE + GPIO_AFRL, 0x000f_0000, 0x0003_0000);
-        modify(GPIOB_BASE + GPIO_MODER, 0x0000_0300, 0x0000_0200);
-    }
+    // PB4: TIM1_CH2 (AF3); PB5 (SWCLK) preserved and enforced at compile time.
+    gpio::configure_afrl::<GPIOB_BASE, 0x000f_0000, 0x0003_0000>();
+    gpio::configure_moder::<GPIOB_BASE, 0x0000_0300, 0x0000_0200>();
     Tim1Ch2Pwm::init_100hz();
 
-    // SAFETY: PD1/PD6 = USART1 (AF1), PD2/PD3 = ADC1 (AF7 analog), PD4 = WS2812 LOW.
-    // PD5 (SWDIO) is strictly preserved.
-    unsafe {
-        write(GPIOD_BASE + GPIO_BRR, 1 << 4);
-        modify(GPIOD_BASE + GPIO_AFRL, 0x0f00_fff0, 0x0100_7710);
-        modify(GPIOD_BASE + GPIO_OTYPER, 0x42, 0x40);
-        modify(GPIOD_BASE + GPIO_OSPEEDR, 0x0300, 0x0100);
-        modify(GPIOD_BASE + GPIO_MODER, 0x33fc, 0x21f8);
-    }
+    // PD1/PD6: USART1 (AF1); PD2/PD3: ADC1 (AF7 analog); PD4: WS2812 LOW.
+    // PD5 (SWDIO) preserved and enforced at compile time.
+    gpio::reset_pins::<GPIOD_BASE, { 1 << 4 }>();
+    gpio::configure_afrl::<GPIOD_BASE, 0x0f00_fff0, 0x0100_7710>();
+    gpio::configure_otyper::<GPIOD_BASE, 0x42, 0x40>();
+    gpio::configure_ospeedr::<GPIOD_BASE, 0x0300, 0x0100>();
+    gpio::configure_moder::<GPIOD_BASE, 0x33fc, 0x21f8>();
 
     Usart1::init(USART1_BRR_115200);
     time::init_systick(SYSTICK_RELOAD_1MS);
