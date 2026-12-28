@@ -7,6 +7,7 @@ mod hex;
 mod hk32;
 mod image;
 mod swd;
+mod thumb;
 mod uart;
 
 use anyhow::{Context, Result, ensure};
