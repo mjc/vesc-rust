@@ -14,6 +14,16 @@ const SYST_CSR_ENABLE_PROCESSOR_CLK: u32 = (1 << 2) | (1 << 0);
 /// Obtained from [`Hsi32Clocks::start_millisecond_tick`] in a cold-boot loader,
 /// or explicitly via [`Self::inherited`] in a separately linked application
 /// inheriting the loader's configuration.
+///
+/// # Delay semantics
+///
+/// - [`DelayNs::delay_ms`], [`DelayNs::delay_us`], and [`DelayNs::delay_ns`]
+///   honor the strict `embedded-hal` minimum-delay contract by delegating to
+///   [`Self::wait_ms_at_least`]: `0` returns immediately, while any positive
+///   duration drains stale `COUNTFLAG`, waits for a fresh rollover edge, and
+///   then counts `ms` full 1 ms intervals (elapsed time in `[ms, ms + 1]` ms).
+/// - [`Self::wait_ms_ticks`] exposes the division-free rollover counter for
+///   callers that explicitly accept phase-dependent shorter delays.
 #[derive(Debug)]
 pub struct MillisecondTick {
     _private: (),
@@ -50,44 +60,48 @@ impl MillisecondTick {
 
     /// Wait `ms` 1 ms `SysTick` `COUNTFLAG` transitions (division-free).
     ///
-    /// See [`SysTickDelay`] for phase and minimum-delay caveats.
+    /// Does **not** satisfy the strict `embedded-hal` minimum-delay contract:
+    /// a stale `COUNTFLAG` allows the first iteration to return immediately,
+    /// and starting near rollover can return up to ~1 ms early. Use
+    /// [`Self::wait_ms_at_least`] or [`DelayNs`] when a strict lower bound is
+    /// required.
     #[inline]
     #[allow(clippy::unused_self)] // typestate token proves 1 ms SysTick setup
-    pub fn wait_ms(&self, ms: u32) {
-        SysTickDelay::wait_ms(ms);
+    pub fn wait_ms_ticks(&self, ms: u32) {
+        wait_ms_ticks(ms);
     }
 
-    /// Return a [`SysTickDelay`] backed by this initialized 1 ms tick.
+    /// Block for at least `ms` complete 1 ms `SysTick` intervals.
     #[inline]
-    #[must_use]
     #[allow(clippy::unused_self)] // typestate token proves 1 ms SysTick setup
-    pub const fn delay(&self) -> SysTickDelay {
-        SysTickDelay
+    pub fn wait_ms_at_least(&self, ms: u32) {
+        wait_ms_at_least(ms);
     }
 }
 
 impl DelayNs for MillisecondTick {
     #[inline]
     fn delay_ns(&mut self, ns: u32) {
-        self.delay().delay_ns(ns);
+        self.wait_ms_at_least(ns.div_ceil(1_000_000));
     }
 
     #[inline]
     fn delay_us(&mut self, us: u32) {
-        self.delay().delay_us(us);
+        self.wait_ms_at_least(us.div_ceil(1_000));
     }
 
     #[inline]
     fn delay_ms(&mut self, ms: u32) {
-        self.wait_ms(ms);
+        self.wait_ms_at_least(ms);
     }
 }
 
 /// Configure the Cortex-M0 `SysTick` timer with a validated 24-bit [`SysTickReload`]
 /// using the processor clock and no `SysTick` interrupt.
 ///
-/// Requires `&Hsi32Clocks` so the reload divider matches the active 32 MHz `HCLK`.
-pub fn init_systick(_clocks: &Hsi32Clocks, reload: SysTickReload) {
+/// Kept `pub(crate)` so external code cannot silently reconfigure the period
+/// underneath an active [`MillisecondTick`].
+pub(crate) fn init_systick(_clocks: &Hsi32Clocks, reload: SysTickReload) {
     // SAFETY: single-owner bare-metal initialization of the Cortex-M0 SysTick block.
     unsafe {
         let syst = &*SYST::PTR;
@@ -105,52 +119,31 @@ pub fn tick() -> bool {
     unsafe { (*SYST::PTR).csr.read() & SYST_CSR_COUNTFLAG != 0 }
 }
 
-/// Blocking millisecond delay backed by the free-running 1 ms Cortex-M0
-/// `SysTick` counter.
+/// Wait `ms` 1 ms `SysTick` `COUNTFLAG` transitions (division-free hot path).
 ///
-/// # Rounding and minimum-delay contract
-///
-/// - [`Self::wait_ms`] and [`DelayNs::delay_ms`] are division-free and count
-///   `ms` `COUNTFLAG` rollovers without resetting `SYST->CVR`.
-/// - Because the counter is free-running, starting with a clear `COUNTFLAG`
-///   yields an elapsed time in `((ms - 1) ms, ms ms]` for `ms >= 1` depending on
-///   phase relative to the next rollover. If a stale `COUNTFLAG` is already set
-///   when called, the first iteration returns immediately. Callers needing a
-///   strict lower bound of at least `d` ms should drain a stale flag via
-///   [`tick`] first and wait `d + 1` ticks.
-/// - [`DelayNs::delay_us`] rounds up to whole milliseconds via
-///   `us.div_ceil(1_000)` (`0` waits `0` ticks; `1..=1_000` waits `1` tick).
-/// - [`DelayNs::delay_ns`] rounds up to whole milliseconds via
-///   `ns.div_ceil(1_000_000)` (`0` waits `0` ticks; `1..=1_000_000` waits `1`
-///   tick).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SysTickDelay;
-
-impl SysTickDelay {
-    /// Wait `ms` 1 ms `SysTick` intervals (division-free hot path).
-    #[inline(never)]
-    pub fn wait_ms(mut ms: u32) {
-        while ms != 0 {
-            if tick() {
-                ms -= 1;
-            }
+/// Note that a stale `COUNTFLAG` or imminent rollover can cause elapsed time
+/// to be shorter than `ms` milliseconds. Use [`wait_ms_at_least`] for the
+/// strict `embedded-hal` minimum-delay contract.
+#[inline(never)]
+pub fn wait_ms_ticks(mut ms: u32) {
+    while ms != 0 {
+        if tick() {
+            ms -= 1;
         }
     }
 }
 
-impl DelayNs for SysTickDelay {
-    #[inline]
-    fn delay_ns(&mut self, ns: u32) {
-        Self::wait_ms(ns.div_ceil(1_000_000));
+/// Block for at least `ms` complete 1 ms `SysTick` intervals.
+///
+/// Returns immediately when `ms == 0`. For `ms >= 1`, drains any stale
+/// `COUNTFLAG`, waits for a fresh rollover edge to synchronize phase, and then
+/// counts `ms` full intervals without computing `ms + 1` in `u32`.
+#[inline(never)]
+pub fn wait_ms_at_least(ms: u32) {
+    if ms == 0 {
+        return;
     }
-
-    #[inline]
-    fn delay_us(&mut self, us: u32) {
-        Self::wait_ms(us.div_ceil(1_000));
-    }
-
-    #[inline]
-    fn delay_ms(&mut self, ms: u32) {
-        Self::wait_ms(ms);
-    }
+    let _ = tick();
+    while !tick() {}
+    wait_ms_ticks(ms);
 }

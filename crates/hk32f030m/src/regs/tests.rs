@@ -121,6 +121,8 @@ fn swd_guards_reject_protected_pins_and_allow_all_others() {
             );
             assert_eq!(is_swd_safe_1bit(port, pin.bit(), 0), !is_swd);
             assert_eq!(is_swd_safe_1bit(port, 0, pin.bit()), !is_swd);
+            assert_eq!(is_swd_safe_bsrr(port, pin.bit()), !is_swd);
+            assert_eq!(is_swd_safe_bsrr(port, pin.bit() << 16), !is_swd);
             if pin_idx < 8 {
                 assert_eq!(is_swd_safe_afrl(port, pin.afr_mask(), 0), !is_swd);
                 assert_eq!(
@@ -137,6 +139,17 @@ fn swd_guards_reject_protected_pins_and_allow_all_others() {
         }
     }
     assert!(!is_valid_gpio_port(GPIO_END));
+    for bad_port in [0, GPIO_END, GPIOA_BASE + 4, GPIOD_BASE + 0x400] {
+        assert!(!is_swd_safe_bsrr(bad_port, 0));
+        assert!(!is_swd_safe_bsrr(bad_port, 1));
+    }
+    // Combined set + reset halves must reject protected pins in either half.
+    assert!(!is_swd_safe_bsrr(GPIOB_BASE, 1 | (1 << 21)));
+    assert!(!is_swd_safe_bsrr(GPIOD_BASE, (1 << 4) | (1 << 21)));
+    assert!(!is_swd_safe_bsrr(GPIOA_BASE, 1 | (1 << 29)));
+    assert!(!is_swd_safe_bsrr(GPIOA_BASE, 1 | (1 << 30)));
+    assert!(is_swd_safe_bsrr(GPIOB_BASE, (1 << 4) | (1 << 20)));
+    assert!(is_swd_safe_bsrr(GPIOC_BASE, 0xffff_ffff));
 }
 
 #[test]
@@ -155,6 +168,29 @@ fn reset_cause_and_clock_flags_decode_cleanly() {
     );
     assert!(ResetCause::Watchdog.is_warm());
     assert!(ResetCause::Watchdog.is_watchdog());
+
+    assert_eq!(
+        ResetCause::from_csr(rcc::CSR_WWDGRSTF),
+        ResetCause::WindowWatchdog
+    );
+    assert!(!ResetCause::WindowWatchdog.is_warm());
+    assert!(!ResetCause::WindowWatchdog.is_watchdog());
+
+    assert_eq!(
+        ResetCause::from_csr(rcc::CSR_LPWRRSTF),
+        ResetCause::LowPower
+    );
+    assert!(!ResetCause::LowPower.is_warm());
+    assert!(!ResetCause::LowPower.is_watchdog());
+
+    assert_eq!(
+        ResetCause::from_csr(rcc::CSR_WWDGRSTF | rcc::CSR_SFTRSTF),
+        ResetCause::WindowWatchdog
+    );
+    assert_eq!(
+        ResetCause::from_csr(rcc::CSR_SFTRSTF | rcc::CSR_LPWRRSTF),
+        ResetCause::Software
+    );
 
     assert_eq!(
         (AhbClocks::GPIOA | AhbClocks::GPIOB | AhbClocks::GPIOC | AhbClocks::GPIOD).bits(),
@@ -182,6 +218,17 @@ fn validated_peripheral_configs_match_hardware_equations() {
     assert_eq!(SysTickReload::try_from_hz(32_000_000, 0), None);
     assert_eq!(SysTickReload::try_from_hz(32_000_000, 32_000_000), None);
     assert_eq!(SysTickReload::try_from_hz(32_000_000, 1), None);
+    assert_eq!(SysTickReload::try_from_hz(10, 3), None);
+    assert_eq!(
+        SysTickReload::try_from_hz(10, 2).map(SysTickReload::raw),
+        Some(4)
+    );
+
+    assert_eq!(tim1::duty_to_ccr2_full_range(0), 10_000);
+    assert_eq!(tim1::duty_to_ccr2_full_range(1), 9_900);
+    assert_eq!(tim1::duty_to_ccr2_full_range(50), 5_000);
+    assert_eq!(tim1::duty_to_ccr2_full_range(100), 0);
+    assert_eq!(tim1::duty_to_ccr2_full_range(250), 0);
 
     assert_eq!(tim1::duty_to_ccr2(0), 9999);
     assert_eq!(tim1::duty_to_ccr2(1), 9900);

@@ -24,8 +24,8 @@ pub use gpio::{
     HK32_SWD_OTYPE_MASK, OutputSpeed, OutputType, Pin, PinMode, PortConfig, Pull, RegisterUpdate,
     STM32_SWCLK_PIN, STM32_SWDIO_PIN, SWCLK_PIN, SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF,
     SWD_OTYPE_MASK, SWDIO_PIN, is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrh,
-    is_swd_safe_afrl, is_valid_gpio_port, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask,
-    swd_afrl_mask,
+    is_swd_safe_afrl, is_swd_safe_bsrr, is_valid_gpio_port, swd_1bit_mask, swd_2bit_mask,
+    swd_afrh_mask, swd_afrl_mask,
 };
 pub use periph::{
     BaudDivider, IWDG_BASE, IWDG_END, IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR,

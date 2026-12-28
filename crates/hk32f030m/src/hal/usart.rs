@@ -1,4 +1,5 @@
-//! Polled `USART1` driver implementing `embedded-io::Write`.
+//! Polled `USART1` driver implementing `embedded-io::Write` (`PD1` TX / `PD6` RX
+//! on HK32F030M LCM boards).
 
 use super::clock::Hsi32Clocks;
 use super::mmio::{read, write};
@@ -18,7 +19,8 @@ pub enum RxPoll {
     Error,
 }
 
-/// Zero-sized capability proving `USART1` has been configured for `8N1` polling.
+/// Zero-sized capability proving `USART1` has been clocked and configured for
+/// `8N1` polling.
 ///
 /// Obtained from [`Hsi32Clocks::start_uart1`] in a cold-boot loader, or
 /// explicitly via [`Self::inherited`] in a separately linked application
@@ -33,8 +35,16 @@ const _: () = {
 };
 
 impl Uart1Ready {
-    #[inline]
-    pub(crate) const fn new_unchecked() -> Self {
+    /// Configure `USART1` at a validated [`BaudDivider`] (`8N1` TX+RX).
+    ///
+    /// Caller (`Hsi32Clocks::start_uart1`) enables `USART1EN` first.
+    pub(crate) fn init(_clocks: &Hsi32Clocks, brr: BaudDivider) -> Self {
+        // SAFETY: loader-only `USART1` initialization after `USART1EN` clock gate.
+        unsafe {
+            write(USART1_BASE + usart1::CR1, 0);
+            write(USART1_BASE + usart1::BRR, brr.raw());
+            write(USART1_BASE + usart1::CR1, usart1::CR1_ENABLE_TX_RX);
+        }
         Self { _private: () }
     }
 
@@ -49,11 +59,45 @@ impl Uart1Ready {
         Self { _private: () }
     }
 
-    /// Block until `TXE` is set and write `bytes`.
+    /// Return `true` if `USART1_ISR.TXE` (bit 7) is set (transmit buffer empty).
     #[inline]
+    #[must_use]
+    #[allow(clippy::unused_self)] // typestate token proves USART1 init
+    pub fn is_tx_empty(&self) -> bool {
+        // SAFETY: reading read-only status register `USART1_ISR`.
+        unsafe { read(USART1_BASE + usart1::ISR) & usart1::ISR_TXE != 0 }
+    }
+
+    /// Non-blocking single-byte transmit attempt.
+    ///
+    /// Returns `true` if `TXE` was set and `byte` was written to `USART1_TDR`.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::unused_self)] // typestate token proves USART1 init
+    pub fn try_write_byte(&self, byte: u8) -> bool {
+        if !self.is_tx_empty() {
+            return false;
+        }
+        // SAFETY: `TXE` is set, so `USART1_TDR` accepts a byte.
+        unsafe { write(USART1_BASE + usart1::TDR, u32::from(byte)) };
+        true
+    }
+
+    /// Block unconditionally until `TXE` is set and write every byte in `bytes`.
+    ///
+    /// Because `Error = Infallible`, a stalled or disabled transmitter spins
+    /// forever. Recovery-sensitive callers should poll [`Self::try_write_byte`]
+    /// with a deadline instead.
+    #[inline(never)]
     #[allow(clippy::unused_self)] // typestate token proves USART1 init
     pub fn write_bytes(&self, bytes: &[u8]) {
-        Usart1::write_bytes(bytes);
+        for &b in bytes {
+            // SAFETY: polling `USART1_ISR.TXE` and writing `USART1_TDR`.
+            unsafe {
+                while read(USART1_BASE + usart1::ISR) & usart1::ISR_TXE == 0 {}
+                write(USART1_BASE + usart1::TDR, u32::from(b));
+            }
+        }
     }
 
     /// Poll `USART1_ISR` once without blocking.
@@ -61,19 +105,41 @@ impl Uart1Ready {
     #[must_use]
     #[allow(clippy::unused_self)] // typestate token proves USART1 init
     pub fn poll_rx(&self) -> RxPoll {
-        Usart1::poll_rx()
+        // SAFETY: polling `USART1_ISR`, clearing line errors via `ICR`, reading `RDR`.
+        unsafe {
+            let status = read(USART1_BASE + usart1::ISR);
+            if status & usart1::ISR_ERRORS != 0 {
+                write(USART1_BASE + usart1::ICR, usart1::ISR_ERRORS);
+                let _ = read(USART1_BASE + usart1::RDR);
+                return RxPoll::Error;
+            }
+            if status & usart1::ISR_RXNE == 0 {
+                return RxPoll::Empty;
+            }
+            RxPoll::Byte(read(USART1_BASE + usart1::RDR).to_le_bytes()[0])
+        }
     }
 
-    /// Block until `USART1_ISR.TC` signals transmission completion.
-    ///
-    /// Requires `USART1` to be clocked and enabled (`TC` resets to `1` on
-    /// HK32F030M/STM32F0 hardware and clears while shifting out a frame). Host
-    /// emulators mocking `USART1_ISR` must assert [`usart1::ISR_TC`] if calling
-    /// `flush`.
+    /// Return `true` if `USART1_ISR.TC` (bit 6) indicates transmission completion.
     #[inline]
+    #[must_use]
     #[allow(clippy::unused_self)] // typestate token proves USART1 init
+    pub fn is_tx_complete(&self) -> bool {
+        // SAFETY: reading read-only status register `USART1_ISR`.
+        unsafe { read(USART1_BASE + usart1::ISR) & usart1::ISR_TC != 0 }
+    }
+
+    /// Block unconditionally until `USART1_ISR.TC` (bit 6) signals that the last
+    /// frame has left the shift register.
+    ///
+    /// Because `Error = Infallible`, a stalled or disabled transmitter spins
+    /// forever; recovery-sensitive callers should poll [`Self::is_tx_complete`]
+    /// with a deadline. `TC` resets to `1` on HK32F030M/STM32F0 hardware and
+    /// clears while shifting out a frame. Host emulators mocking `USART1_ISR`
+    /// must assert [`usart1::ISR_TC`] if calling `flush`.
+    #[inline]
     pub fn flush(&self) {
-        Usart1::flush_tc();
+        while !self.is_tx_complete() {}
     }
 }
 
@@ -89,84 +155,6 @@ impl Write for Uart1Ready {
 
     fn flush(&mut self) -> Result<(), Self::Error> {
         Uart1Ready::flush(self);
-        Ok(())
-    }
-}
-
-/// Polled `USART1` peripheral (`PD1` TX / `PD6` RX on HK32F030M LCM boards).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Usart1;
-
-impl Usart1 {
-    /// Configure `USART1` at a validated [`BaudDivider`] (`8N1` TX+RX).
-    ///
-    /// Requires `&Hsi32Clocks` so `PCLK = 32 MHz` is active before programming `BRR`.
-    pub fn init(_clocks: &Hsi32Clocks, brr: BaudDivider) {
-        // SAFETY: loader-only `USART1` initialization after `USART1EN` clock gate.
-        unsafe {
-            write(USART1_BASE + usart1::CR1, 0);
-            write(USART1_BASE + usart1::BRR, brr.raw());
-            write(USART1_BASE + usart1::CR1, usart1::CR1_ENABLE_TX_RX);
-        }
-    }
-
-    /// Block until `TXE` is set and write `bytes`.
-    #[inline(never)]
-    pub fn write_bytes(bytes: &[u8]) {
-        for &b in bytes {
-            // SAFETY: polling `USART1_ISR.TXE` and writing `USART1_TDR`.
-            unsafe {
-                while read(USART1_BASE + usart1::ISR) & usart1::ISR_TXE == 0 {}
-                write(USART1_BASE + usart1::TDR, u32::from(b));
-            }
-        }
-    }
-
-    /// Block until `USART1_ISR.TC` (bit 6) signals that the last frame has
-    /// left the shift register.
-    ///
-    /// Only call after `USART1` is clocked and enabled; `TC` resets to `1` on
-    /// real hardware so calling this before any write returns immediately. Host
-    /// emulators mocking `USART1_ISR` must assert [`usart1::ISR_TC`] if calling
-    /// `flush`.
-    #[inline]
-    pub fn flush_tc() {
-        // SAFETY: polling read-only `USART1_ISR.TC` on enabled `USART1`.
-        unsafe { while read(USART1_BASE + usart1::ISR) & usart1::ISR_TC == 0 {} }
-    }
-
-    /// Poll `USART1_ISR` once without blocking.
-    #[inline]
-    #[must_use]
-    pub fn poll_rx() -> RxPoll {
-        // SAFETY: polling `USART1_ISR`, clearing line errors via `ICR`, reading `RDR`.
-        unsafe {
-            let status = read(USART1_BASE + usart1::ISR);
-            if status & usart1::ISR_ERRORS != 0 {
-                write(USART1_BASE + usart1::ICR, usart1::ISR_ERRORS);
-                let _ = read(USART1_BASE + usart1::RDR);
-                return RxPoll::Error;
-            }
-            if status & usart1::ISR_RXNE == 0 {
-                return RxPoll::Empty;
-            }
-            RxPoll::Byte(read(USART1_BASE + usart1::RDR).to_le_bytes()[0])
-        }
-    }
-}
-
-impl ErrorType for Usart1 {
-    type Error = Infallible;
-}
-
-impl Write for Usart1 {
-    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        Self::write_bytes(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> Result<(), Self::Error> {
-        Self::flush_tc();
         Ok(())
     }
 }

@@ -68,11 +68,17 @@ macro_rules! boot_image {
         }
 
         // Compact ARM EABI memory helpers for this single-core Thumb target.
-        // Volatile byte accesses prevent LLVM from lowering these loops back
-        // into recursive `__aeabi_memcpy` / `__aeabi_memset` calls.
+        // Copying through `MaybeUninit<u8>` preserves uninitialized padding
+        // bytes without UB, and volatile accesses prevent LLVM from lowering
+        // these loops back into recursive `__aeabi_memcpy` / `__aeabi_memset`
+        // calls.
         #[doc(hidden)]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __aeabi_memcpy(dst: *mut u8, src: *const u8, mut n: usize) {
+        pub unsafe extern "C" fn __aeabi_memcpy(
+            dst: *mut core::mem::MaybeUninit<u8>,
+            src: *const core::mem::MaybeUninit<u8>,
+            mut n: usize,
+        ) {
             while n != 0 {
                 n -= 1;
                 // SAFETY: caller guarantees valid non-overlapping byte ranges of length n.
@@ -82,14 +88,22 @@ macro_rules! boot_image {
 
         #[doc(hidden)]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __aeabi_memcpy4(dst: *mut u8, src: *const u8, n: usize) {
+        pub unsafe extern "C" fn __aeabi_memcpy4(
+            dst: *mut core::mem::MaybeUninit<u8>,
+            src: *const core::mem::MaybeUninit<u8>,
+            n: usize,
+        ) {
             // SAFETY: byte copy covers word-aligned inputs.
             unsafe { __aeabi_memcpy(dst, src, n) }
         }
 
         #[doc(hidden)]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __aeabi_memcpy8(dst: *mut u8, src: *const u8, n: usize) {
+        pub unsafe extern "C" fn __aeabi_memcpy8(
+            dst: *mut core::mem::MaybeUninit<u8>,
+            src: *const core::mem::MaybeUninit<u8>,
+            n: usize,
+        ) {
             // SAFETY: byte copy covers doubleword-aligned inputs.
             unsafe { __aeabi_memcpy(dst, src, n) }
         }

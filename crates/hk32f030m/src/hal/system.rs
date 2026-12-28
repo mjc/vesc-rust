@@ -25,8 +25,12 @@ pub fn halt() -> ! {
 
 /// Reset MSP from `vector_table_addr[0]` and branch to `vector_table_addr[1]`.
 ///
-/// Consumes [`LockedGpio`] to prove `GPIOA..D` have been frozen via
-/// `GPIOx_LCKR` before handing control to an application slot.
+/// Consumes [`LockedGpio`] to prove `GPIOA` and `GPIOB` have been frozen and
+/// confirmed via two `GPIOx_LCKR` reads before handing control to an
+/// application slot. Because the HK32F030M vendor driver restricts
+/// `GPIO_PinLockConfig` to ports A and B, callers must still inspect
+/// [`LockedGpio::gpioc_locked`] / [`LockedGpio::gpiod_locked`] and enforce
+/// static audit rules for `GPIOC` and `GPIOD` (including `PD5` SWDIO).
 ///
 /// # Safety
 ///
@@ -35,6 +39,6 @@ pub fn halt() -> ! {
 #[inline]
 pub unsafe fn bootload(_locked: LockedGpio, vector_table_addr: u32) -> ! {
     // SAFETY: caller verified the target slot's MSP and Thumb reset vector,
-    // and proved via `LockedGpio` that `GPIOA..D` are locked until reset.
+    // and proved via `LockedGpio` that `GPIOA` and `GPIOB` are locked until reset.
     unsafe { cortex_m::asm::bootload(vector_table_addr as *const u32) }
 }

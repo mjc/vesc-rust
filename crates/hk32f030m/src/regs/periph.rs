@@ -116,26 +116,49 @@ pub mod tim1 {
     /// `TIM1_BDTR` (`+0x44`): break and dead-time (`MOE`).
     pub const BDTR: u32 = 0x44;
 
-    /// Auto-reload value (`9999`) for a 100 Hz PWM period at a 1 MHz timer tick.
+    /// Auto-reload value (`9999`) for a 100 Hz PWM period (`10_000` ticks at 1 MHz).
     pub const PERIOD_100HZ: u32 = 9999;
+    /// Full cycle tick count (`PERIOD_100HZ + 1 = 10_000`).
+    ///
+    /// In PWM mode 2, setting `CCR2 = FULL_PERIOD_TICKS` keeps the output
+    /// inactive for every counter value `0..=9999` (true 0% duty).
+    pub const FULL_PERIOD_TICKS: u32 = PERIOD_100HZ + 1;
     /// `TIM1_PSC` value dividing 32 MHz `PCLK` down to a 1 MHz timer tick.
     pub const PSC_DIV_32: u32 = 31;
     /// `TIM1_CR1.CEN`: counter enable (bit 0).
     pub const CR1_CEN: u32 = 1 << 0;
     /// `TIM1_CR2.OIS2`: output idle state 2 high, `OIS2N` low (bit 10).
+    ///
+    /// On HK32F030MF4P6 TSSOP-20, `PB4 AF3` is **`TIM1_CH2N`** (complementary output).
     pub const CR2_OIS2_SET: u32 = 1 << 10;
     /// `TIM1_EGR.UG`: update generation (bit 0).
     pub const EGR_UG: u32 = 1 << 0;
     /// `TIM1_CCMR1.OC2M`: PWM mode 2 (`0b111` at bits `14:12`).
     pub const CCMR1_OC2M_PWM2: u32 = 0b111 << 12;
-    /// `TIM1_CCER`: channel 2 and complementary output enabled, active low
-    /// (`CC2E | CC2P | CC2NE | CC2NP`, bits `7:4`).
+    /// `TIM1_CCER`: channel 2 main and complementary (`TIM1_CH2N`) outputs
+    /// enabled, active low (`CC2E | CC2P | CC2NE | CC2NP`, bits `7:4`).
+    ///
+    /// Matches the original Floatwheel configuration; `PB4 AF3` drives `CH2N`.
     pub const CCER_CH2_ACTIVE_LOW: u32 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
     /// `TIM1_BDTR.MOE`: main output enable (bit 15).
     pub const BDTR_MOE: u32 = 1 << 15;
 
+    /// Convert a `0..=100` percentage into a true full-range PWM-mode-2
+    /// `TIM1_CCR2` compare value (`10_000` = 0% active, `0` = 100% active).
+    #[inline]
+    #[must_use]
+    pub const fn duty_to_ccr2_full_range(duty_pct: u16) -> u32 {
+        let clamped = if duty_pct > 100 { 100 } else { duty_pct } as u32;
+        FULL_PERIOD_TICKS - clamped * 100
+    }
+
     /// Convert a `0..=100` headlight brightness percentage into Floatwheel's
-    /// inverted `TIM1_CCR2` compare value (`9999` = off, `99` = 100%).
+    /// legacy inverted `TIM1_CCR2` curve (`9999` = off, `99` = 100%).
+    ///
+    /// Note that `9999` and `99` leave switching intervals at both endpoints;
+    /// generic `embedded_hal::pwm::SetDutyCycle` callers should use
+    /// [`duty_to_ccr2_full_range`] instead. Board-specific Floatwheel curves
+    /// belong in board code (`lcm-fw`).
     #[inline]
     #[must_use]
     pub const fn duty_to_ccr2(duty_pct: u16) -> u32 {
@@ -266,10 +289,13 @@ impl SysTickReload {
         reload
     }
 
-    /// Fallible `SYST_RVR` calculation for `(sysclk_hz, tick_hz)`.
+    /// Fallible exact `SYST_RVR` calculation for `(sysclk_hz, tick_hz)`.
+    ///
+    /// Returns `None` if `tick_hz == 0`, `sysclk_hz` is not evenly divisible
+    /// by `tick_hz`, `sysclk_hz / tick_hz < 2`, or the reload exceeds 24 bits.
     #[must_use]
     pub const fn try_from_hz(sysclk_hz: u32, tick_hz: u32) -> Option<Self> {
-        if tick_hz == 0 {
+        if tick_hz == 0 || !sysclk_hz.is_multiple_of(tick_hz) {
             return None;
         }
         let ticks = sysclk_hz / tick_hz;

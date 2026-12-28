@@ -3,9 +3,10 @@
 
 use super::mmio::{modify, read, write};
 use crate::regs::{
-    GPIO_AFRH, GPIO_AFRL, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
-    GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GpioPort,
+    AhbClocks, GPIO_AFRH, GPIO_AFRL, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
+    GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GpioPort, RCC_BASE,
     is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrh, is_swd_safe_afrl, is_valid_gpio_port,
+    rcc,
 };
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
@@ -152,27 +153,93 @@ pub fn reset_pins<const PORT: u32, const MASK: u32>() {
 /// Zero-sized capability token proving `GPIOA..D` pin configurations are still
 /// unlocked and may be modified during cold boot.
 ///
-/// Consumed by [`UnlockedGpio::lock_all_ports`], which freezes hardware
-/// configuration registers via `GPIOx_LCKR` and returns [`LockedGpio`].
+/// Consumed by [`UnlockedGpio::lock_all_ports`], which locks and confirms
+/// `GPIOA` and `GPIOB` via two `GPIOx_LCKR` reads, attempts `GPIOC` and
+/// `GPIOD` when clocked, and returns [`LockedGpio`] (or [`GpioLockError`]).
 #[derive(Debug)]
 pub struct UnlockedGpio {
     _private: (),
 }
 
-/// Zero-sized proof that `GPIOA..D` pin modes, pulls, speeds, and alternate
-/// functions have been frozen via `GPIOx_LCKR` until reset.
+/// Error returned when [`UnlockedGpio::lock_all_ports`] cannot confirm a
+/// hardware lock on `GPIOA` or `GPIOB`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpioLockError {
+    /// The port's `RCC_AHBENR` clock gate was disabled when locking ran.
+    ClockDisabled(GpioPort),
+    /// Two `GPIOx_LCKR` reads did not confirm `LCKK | GPIO_LCKR_ALL_PINS`.
+    LockFailed(GpioPort),
+}
+
+/// Proof that `GPIOA` and `GPIOB` pin configurations have been locked and
+/// confirmed via two `GPIOx_LCKR` reads until reset.
+///
+/// The HK32F030M vendor driver restricts `GPIO_PinLockConfig` to `GPIOA` and
+/// `GPIOB` (`IS_GPIO_LIST_PERIPH`). [`UnlockedGpio::lock_all_ports`] still
+/// attempts locking on `GPIOC` and `GPIOD` when their clocks are enabled and
+/// records the verified readback status in [`Self::gpioc_locked`] and
+/// [`Self::gpiod_locked`] rather than claiming those ports are frozen without
+/// hardware confirmation. Static auditing remains mandatory for `GPIOC` and
+/// `GPIOD` (including `PD5` SWDIO).
 ///
 /// Required by [`crate::hal::system::bootload`] so a bootloader cannot jump
-/// into an application slot without locking GPIO configuration first.
-#[derive(Debug)]
+/// into an application slot without verifying `GPIOA`/`GPIOB` locking first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockedGpio {
-    _private: (),
+    cd_confirmed: u8,
 }
+
+const GPIOC_LOCKED_BIT: u8 = 1 << 0;
+const GPIOD_LOCKED_BIT: u8 = 1 << 1;
 
 const _: () = {
     assert!(core::mem::size_of::<UnlockedGpio>() == 0);
-    assert!(core::mem::size_of::<LockedGpio>() == 0);
+    assert!(core::mem::size_of::<LockedGpio>() == 1);
 };
+
+impl LockedGpio {
+    /// Return `true` if `GPIOC` was clocked and both `GPIOx_LCKR` reads
+    /// confirmed `LCKK | GPIO_LCKR_ALL_PINS`.
+    #[inline]
+    #[must_use]
+    pub const fn gpioc_locked(self) -> bool {
+        self.cd_confirmed & GPIOC_LOCKED_BIT != 0
+    }
+
+    /// Return `true` if `GPIOD` was clocked and both `GPIOx_LCKR` reads
+    /// confirmed `LCKK | GPIO_LCKR_ALL_PINS`.
+    #[inline]
+    #[must_use]
+    pub const fn gpiod_locked(self) -> bool {
+        self.cd_confirmed & GPIOD_LOCKED_BIT != 0
+    }
+}
+
+macro_rules! configure_reg {
+    (
+        $(#[$meta:meta])*
+        $name:ident, $offset:expr, $guard:ident, $reg_name:literal
+    ) => {
+        $(#[$meta])*
+        #[inline]
+        #[allow(clippy::unused_self)] // typestate token enforces unlocked GPIO
+        pub fn $name<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
+            const {
+                assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
+                assert!(
+                    SET & !CLEAR == 0,
+                    "set bits must be contained within field clear mask"
+                );
+                assert!(
+                    $guard(PORT, CLEAR, SET),
+                    concat!("refusing to modify protected SWD pin in ", $reg_name)
+                );
+            }
+            // SAFETY: `PORT` and SWD preservation are verified at compile time.
+            unsafe { modify(PORT + $offset, CLEAR, SET) };
+        }
+    };
+}
 
 impl UnlockedGpio {
     /// Mint the cold-boot unlocked GPIO configuration capability token.
@@ -186,141 +253,102 @@ impl UnlockedGpio {
         Self { _private: () }
     }
 
-    /// Update `GPIOx_MODER` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
-    #[inline]
-    #[allow(clippy::unused_self)] // typestate token enforces unlocked GPIO
-    pub fn configure_moder<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
-        const {
-            assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
-            assert!(
-                SET & !CLEAR == 0,
-                "set bits must be contained within field clear mask"
-            );
-            assert!(
-                is_swd_safe_2bit(PORT, CLEAR, SET),
-                "refusing to modify protected SWD pin in GPIOx_MODER"
-            );
-        }
-        // SAFETY: `PORT` and SWD preservation are verified at compile time.
-        unsafe { modify(PORT + GPIO_MODER, CLEAR, SET) };
-    }
+    configure_reg!(
+        /// Update `GPIOx_MODER` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
+        configure_moder,
+        GPIO_MODER,
+        is_swd_safe_2bit,
+        "GPIOx_MODER"
+    );
+    configure_reg!(
+        /// Update `GPIOx_OTYPER` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
+        configure_otyper,
+        GPIO_OTYPER,
+        is_swd_safe_1bit,
+        "GPIOx_OTYPER"
+    );
+    configure_reg!(
+        /// Update `GPIOx_OSPEEDR` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
+        configure_ospeedr,
+        GPIO_OSPEEDR,
+        is_swd_safe_2bit,
+        "GPIOx_OSPEEDR"
+    );
+    configure_reg!(
+        /// Update `GPIOx_PUPDR` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
+        configure_pupdr,
+        GPIO_PUPDR,
+        is_swd_safe_2bit,
+        "GPIOx_PUPDR"
+    );
+    configure_reg!(
+        /// Update `GPIOx_AFRL` for non-SWD pins (compile-time checked against `PB5`, `PD5`).
+        configure_afrl,
+        GPIO_AFRL,
+        is_swd_safe_afrl,
+        "GPIOx_AFRL"
+    );
+    configure_reg!(
+        /// Update `GPIOx_AFRH` for non-SWD pins (compile-time checked against `PA13`/`PA14`).
+        configure_afrh,
+        GPIO_AFRH,
+        is_swd_safe_afrh,
+        "GPIOx_AFRH"
+    );
 
-    /// Update `GPIOx_OTYPER` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
-    #[inline]
-    #[allow(clippy::unused_self)] // typestate token enforces unlocked GPIO
-    pub fn configure_otyper<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
-        const {
-            assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
-            assert!(
-                SET & !CLEAR == 0,
-                "set bits must be contained within field clear mask"
-            );
-            assert!(
-                is_swd_safe_1bit(PORT, CLEAR, SET),
-                "refusing to modify protected SWD pin in GPIOx_OTYPER"
-            );
+    /// Lock `GPIOA` and `GPIOB` (required, returning [`GpioLockError`] if
+    /// unclocked or if either of the two `GPIOx_LCKR` confirmation reads fails)
+    /// and attempt locking `GPIOC` and `GPIOD` when their clocks are enabled.
+    ///
+    /// Consumes `self` even on failure so callers cannot continue reconfiguring
+    /// ports after a partially executed lock sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpioLockError::ClockDisabled`] if `GPIOA` or `GPIOB` is not
+    /// enabled in `RCC_AHBENR`, or [`GpioLockError::LockFailed`] if either
+    /// port fails 2-read `LCKK | GPIO_LCKR_ALL_PINS` verification.
+    pub fn lock_all_ports(self) -> Result<LockedGpio, GpioLockError> {
+        // SAFETY: `RCC_AHBENR` is a read-only clock-gate query here.
+        let ahbenr = unsafe { read(RCC_BASE + rcc::AHBENR) };
+        if ahbenr & AhbClocks::GPIOA.bits() == 0 {
+            return Err(GpioLockError::ClockDisabled(GpioPort::A));
         }
-        // SAFETY: `PORT` and SWD preservation are verified at compile time.
-        unsafe { modify(PORT + GPIO_OTYPER, CLEAR, SET) };
-    }
-
-    /// Update `GPIOx_OSPEEDR` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
-    #[inline]
-    #[allow(clippy::unused_self)] // typestate token enforces unlocked GPIO
-    pub fn configure_ospeedr<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
-        const {
-            assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
-            assert!(
-                SET & !CLEAR == 0,
-                "set bits must be contained within field clear mask"
-            );
-            assert!(
-                is_swd_safe_2bit(PORT, CLEAR, SET),
-                "refusing to modify protected SWD pin in GPIOx_OSPEEDR"
-            );
+        if ahbenr & AhbClocks::GPIOB.bits() == 0 {
+            return Err(GpioLockError::ClockDisabled(GpioPort::B));
         }
-        // SAFETY: `PORT` and SWD preservation are verified at compile time.
-        unsafe { modify(PORT + GPIO_OSPEEDR, CLEAR, SET) };
-    }
-
-    /// Update `GPIOx_PUPDR` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
-    #[inline]
-    #[allow(clippy::unused_self)] // typestate token enforces unlocked GPIO
-    pub fn configure_pupdr<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
-        const {
-            assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
-            assert!(
-                SET & !CLEAR == 0,
-                "set bits must be contained within field clear mask"
-            );
-            assert!(
-                is_swd_safe_2bit(PORT, CLEAR, SET),
-                "refusing to modify protected SWD pin in GPIOx_PUPDR"
-            );
+        if !try_lock_port(GpioPort::A) {
+            return Err(GpioLockError::LockFailed(GpioPort::A));
         }
-        // SAFETY: `PORT` and SWD preservation are verified at compile time.
-        unsafe { modify(PORT + GPIO_PUPDR, CLEAR, SET) };
-    }
-
-    /// Update `GPIOx_AFRL` for non-SWD pins (compile-time checked against `PB5`, `PD5`).
-    #[inline]
-    #[allow(clippy::unused_self)] // typestate token enforces unlocked GPIO
-    pub fn configure_afrl<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
-        const {
-            assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
-            assert!(
-                SET & !CLEAR == 0,
-                "set bits must be contained within field clear mask"
-            );
-            assert!(
-                is_swd_safe_afrl(PORT, CLEAR, SET),
-                "refusing to modify protected SWD pin in GPIOx_AFRL"
-            );
+        if !try_lock_port(GpioPort::B) {
+            return Err(GpioLockError::LockFailed(GpioPort::B));
         }
-        // SAFETY: `PORT` and SWD preservation are verified at compile time.
-        unsafe { modify(PORT + GPIO_AFRL, CLEAR, SET) };
-    }
-
-    /// Update `GPIOx_AFRH` for non-SWD pins (compile-time checked against `PA13`/`PA14`).
-    #[inline]
-    #[allow(clippy::unused_self)] // typestate token enforces unlocked GPIO
-    pub fn configure_afrh<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
-        const {
-            assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
-            assert!(
-                SET & !CLEAR == 0,
-                "set bits must be contained within field clear mask"
-            );
-            assert!(
-                is_swd_safe_afrh(PORT, CLEAR, SET),
-                "refusing to modify protected SWD pin in GPIOx_AFRH"
-            );
+        let mut cd_confirmed = 0_u8;
+        if ahbenr & AhbClocks::GPIOC.bits() != 0 && try_lock_port(GpioPort::C) {
+            cd_confirmed |= GPIOC_LOCKED_BIT;
         }
-        // SAFETY: `PORT` and SWD preservation are verified at compile time.
-        unsafe { modify(PORT + GPIO_AFRH, CLEAR, SET) };
-    }
-
-    /// Lock `GPIOA`, `GPIOB`, `GPIOC`, and `GPIOD` pin configurations until
-    /// reset, consuming the unlocked capability and returning [`LockedGpio`].
-    #[must_use]
-    pub fn lock_all_ports(self) -> LockedGpio {
-        lock_port(GpioPort::A);
-        lock_port(GpioPort::B);
-        lock_port(GpioPort::C);
-        lock_port(GpioPort::D);
-        LockedGpio { _private: () }
+        if ahbenr & AhbClocks::GPIOD.bits() != 0 && try_lock_port(GpioPort::D) {
+            cd_confirmed |= GPIOD_LOCKED_BIT;
+        }
+        Ok(LockedGpio { cd_confirmed })
     }
 }
 
-/// Lock all 16 pins on `port` via the hardware `GPIOx_LCKR` sequence until reset.
+/// Execute the vendor 3-write + 2-read `GPIOx_LCKR` lock sequence for all 16
+/// pins on `port` and verify `LCKK | GPIO_LCKR_ALL_PINS` on both confirmation reads.
+///
+/// Note: HK32F030MF4P6 only pins out a subset of each 16-bit port; verify on
+/// physical silicon whether unimplemented pin bits read back set in `LCKR`.
 #[inline(never)]
-fn lock_port(port: GpioPort) {
+fn try_lock_port(port: GpioPort) -> bool {
     let lckr = port.base() + GPIO_LCKR;
-    // SAFETY: standard RM/DFP lock sequence (LCKK=1, LCKK=0, LCKK=1, readback).
-    unsafe {
-        write(lckr, GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS);
+    let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
+    // SAFETY: HK32F030M vendor `GPIO_PinLockConfig` sequence (LCKK=1, LCKK=0, LCKK=1, 2 reads).
+    let (r1, r2) = unsafe {
+        write(lckr, locked_val);
         write(lckr, GPIO_LCKR_ALL_PINS);
-        write(lckr, GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS);
-        let _ = read(lckr);
-    }
+        write(lckr, locked_val);
+        (read(lckr), read(lckr))
+    };
+    (r1 & locked_val) == locked_val && (r2 & locked_val) == locked_val
 }

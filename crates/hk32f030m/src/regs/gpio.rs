@@ -101,15 +101,15 @@ pub enum AlternateFunction {
     Af0 = 0,
     /// `AF1` (`USART1`, etc.).
     Af1 = 1,
-    /// `AF2` (`TIM2`, etc.).
+    /// `AF2` (`SPI` / `I²S`, etc.).
     Af2 = 2,
-    /// `AF3` (`TIM1`, etc.).
+    /// `AF3` (`TIM1`, including `PB4` `TIM1_CH2N`).
     Af3 = 3,
-    /// `AF4` (`TIM1`, etc.).
+    /// `AF4` (`TIM2`, etc.).
     Af4 = 4,
-    /// `AF5` (`SPI1`, etc.).
+    /// `AF5` (`RCC`, etc.).
     Af5 = 5,
-    /// `AF6` (`I2C1`, etc.).
+    /// `AF6` (beeper, etc.).
     Af6 = 6,
     /// `AF7` (`ADC1` analog / miscellaneous).
     Af7 = 7,
@@ -406,7 +406,7 @@ pub const fn swd_2bit_mask(port: u32) -> u32 {
     }
 }
 
-/// Protected SWD 1-bit field mask (`OTYPER`, `BSRR`, `BRR`) for `port`.
+/// Protected SWD low-half 1-bit pin mask (`OTYPER`, `BRR`, and set-only half of `BSRR`).
 #[must_use]
 pub const fn swd_1bit_mask(port: u32) -> u32 {
     match port {
@@ -440,10 +440,26 @@ pub const fn is_swd_safe_2bit(port: u32, clear: u32, set: u32) -> bool {
     ((clear | set) & swd_2bit_mask(port)) == 0
 }
 
-/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in a 1-bit GPIO register.
+/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in a
+/// low-half 1-bit GPIO register (`OTYPER`, `BRR`, or the `0..=15` set half of `BSRR`).
+///
+/// For full 32-bit `GPIOx_BSRR` writes covering both set (`0..=15`) and reset
+/// (`16..=31`) halves, use [`is_swd_safe_bsrr`].
 #[must_use]
 pub const fn is_swd_safe_1bit(port: u32, clear: u32, set: u32) -> bool {
     ((clear | set) & swd_1bit_mask(port)) == 0
+}
+
+/// Returns `true` if `port` is a valid HK32F030M GPIO base (`GPIOA..=GPIOD`)
+/// and a full 32-bit `GPIOx_BSRR` write leaves protected SWD pins untouched in
+/// both the set half (`bits 0..=15`) and the reset half (`bits 16..=31`).
+#[must_use]
+pub const fn is_swd_safe_bsrr(port: u32, bsrr: u32) -> bool {
+    if !is_valid_gpio_port(port) {
+        return false;
+    }
+    let combined = (bsrr & 0xffff) | (bsrr >> 16);
+    (combined & swd_1bit_mask(port)) == 0
 }
 
 /// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRL`.
@@ -536,32 +552,35 @@ impl<const PORT: u32, const N: u8> Pin<PORT, N> {
         Self { _private: () }
     }
 
-    /// Raw pin number (`0..=15`).
+    /// Underlying [`GpioPin`] (single source of truth for field encoding).
     #[must_use]
     #[allow(clippy::unused_self)]
-    pub const fn index(self) -> u8 {
-        N
+    pub const fn as_pin(self) -> GpioPin {
+        GpioPin(N)
     }
 
-    /// Single-bit mask for `OTYPER`, `IDR`, `ODR`, `BSRR`, and `BRR`.
+    /// Raw pin number (`0..=15`).
     #[must_use]
-    #[allow(clippy::unused_self)]
+    pub const fn index(self) -> u8 {
+        self.as_pin().index()
+    }
+
+    /// Single-bit mask for `OTYPER`, `IDR`, `ODR`, `BSRR` set, and `BRR`.
+    #[must_use]
     pub const fn bit(self) -> u32 {
-        1 << N
+        self.as_pin().bit()
     }
 
     /// Two-bit field mask for `MODER`, `OSPEEDR`, and `PUPDR`.
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn mode_mask(self) -> u32 {
-        0b11 << (N * 2)
+        self.as_pin().mode_mask()
     }
 
     /// Four-bit field mask inside `AFRL` (`0..=7`) or `AFRH` (`8..=15`).
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn afr_mask(self) -> u32 {
-        0b1111 << ((N % 8) * 4)
+        self.as_pin().afr_mask()
     }
 
     /// Returns `true` when alternate-function muxing resides in `AFRL` (`0..=7`).
@@ -573,37 +592,32 @@ impl<const PORT: u32, const N: u8> Pin<PORT, N> {
 
     /// Positioned 2-bit `GPIOx_MODER` value for this pin.
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn mode(self, mode: PinMode) -> u32 {
-        (mode as u32) << (N * 2)
+        self.as_pin().mode(mode)
     }
 
     /// Positioned 2-bit `GPIOx_PUPDR` value for this pin.
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn pull(self, pull: Pull) -> u32 {
-        (pull as u32) << (N * 2)
+        self.as_pin().pull(pull)
     }
 
     /// Positioned 2-bit `GPIOx_OSPEEDR` value for this pin.
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn speed(self, speed: OutputSpeed) -> u32 {
-        (speed as u32) << (N * 2)
+        self.as_pin().speed(speed)
     }
 
     /// Positioned 1-bit `GPIOx_OTYPER` value for this pin.
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn otype(self, otype: OutputType) -> u32 {
-        (otype as u32) << N
+        self.as_pin().otype(otype)
     }
 
     /// Positioned 4-bit alternate-function value for `AFRL` (`0..=7`) or `AFRH` (`8..=15`).
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn afr(self, af: AlternateFunction) -> u32 {
-        (af as u32) << ((N % 8) * 4)
+        self.as_pin().afr(af)
     }
 }
 
@@ -669,18 +683,14 @@ impl RegisterUpdate {
     /// bits already assigned in `self`.
     #[must_use]
     pub const fn merge(self, clear: u32, set: u32) -> Self {
+        if let Some(merged) = self.try_merge(clear, set) {
+            return merged;
+        }
         assert!(
             set & !clear == 0,
             "set bits must be contained within field clear mask"
         );
-        assert!(
-            self.clear & clear == 0,
-            "conflicting assignment to GPIO register field"
-        );
-        Self {
-            clear: self.clear | clear,
-            set: self.set | set,
-        }
+        panic!("conflicting assignment to GPIO register field");
     }
 
     /// Fallible merge returning `None` if `set` escapes `clear` or conflicts with `self`.
@@ -769,17 +779,8 @@ impl<const PORT: u32> PortConfig<PORT> {
     /// Panics if this pin's `MODER` field was already assigned or if `PORT`/`N` touches an SWD pin.
     #[must_use]
     pub const fn mode<const N: u8>(mut self, mode: PinMode) -> Self {
-        const {
-            Pin::<PORT, N>::assert_configurable();
-        }
-        let pin = GpioPin::new(N);
-        let clear = pin.mode_mask();
-        let set = pin.mode(mode);
-        assert!(
-            is_swd_safe_2bit(PORT, clear, set),
-            "refusing to modify protected SWD pin in GPIOx_MODER"
-        );
-        self.moder = self.moder.merge(clear, set);
+        let pin = Pin::<PORT, N>::new();
+        self.moder = self.moder.merge(pin.mode_mask(), pin.mode(mode));
         self
     }
 
@@ -790,17 +791,8 @@ impl<const PORT: u32> PortConfig<PORT> {
     /// Panics if this pin's `OTYPER` field was already assigned or if `PORT`/`N` touches an SWD pin.
     #[must_use]
     pub const fn otype<const N: u8>(mut self, otype: OutputType) -> Self {
-        const {
-            Pin::<PORT, N>::assert_configurable();
-        }
-        let pin = GpioPin::new(N);
-        let clear = pin.bit();
-        let set = pin.otype(otype);
-        assert!(
-            is_swd_safe_1bit(PORT, clear, set),
-            "refusing to modify protected SWD pin in GPIOx_OTYPER"
-        );
-        self.otyper = self.otyper.merge(clear, set);
+        let pin = Pin::<PORT, N>::new();
+        self.otyper = self.otyper.merge(pin.bit(), pin.otype(otype));
         self
     }
 
@@ -811,17 +803,8 @@ impl<const PORT: u32> PortConfig<PORT> {
     /// Panics if this pin's `OSPEEDR` field was already assigned or if `PORT`/`N` touches an SWD pin.
     #[must_use]
     pub const fn speed<const N: u8>(mut self, speed: OutputSpeed) -> Self {
-        const {
-            Pin::<PORT, N>::assert_configurable();
-        }
-        let pin = GpioPin::new(N);
-        let clear = pin.mode_mask();
-        let set = pin.speed(speed);
-        assert!(
-            is_swd_safe_2bit(PORT, clear, set),
-            "refusing to modify protected SWD pin in GPIOx_OSPEEDR"
-        );
-        self.ospeedr = self.ospeedr.merge(clear, set);
+        let pin = Pin::<PORT, N>::new();
+        self.ospeedr = self.ospeedr.merge(pin.mode_mask(), pin.speed(speed));
         self
     }
 
@@ -832,17 +815,8 @@ impl<const PORT: u32> PortConfig<PORT> {
     /// Panics if this pin's `PUPDR` field was already assigned or if `PORT`/`N` touches an SWD pin.
     #[must_use]
     pub const fn pull<const N: u8>(mut self, pull: Pull) -> Self {
-        const {
-            Pin::<PORT, N>::assert_configurable();
-        }
-        let pin = GpioPin::new(N);
-        let clear = pin.mode_mask();
-        let set = pin.pull(pull);
-        assert!(
-            is_swd_safe_2bit(PORT, clear, set),
-            "refusing to modify protected SWD pin in GPIOx_PUPDR"
-        );
-        self.pupdr = self.pupdr.merge(clear, set);
+        let pin = Pin::<PORT, N>::new();
+        self.pupdr = self.pupdr.merge(pin.mode_mask(), pin.pull(pull));
         self
     }
 
@@ -853,23 +827,11 @@ impl<const PORT: u32> PortConfig<PORT> {
     /// Panics if this pin's AFR field was already assigned or if `PORT`/`N` touches an SWD pin.
     #[must_use]
     pub const fn alternate<const N: u8>(mut self, af: AlternateFunction) -> Self {
-        const {
-            Pin::<PORT, N>::assert_configurable();
-        }
-        let pin = GpioPin::new(N);
-        let clear = pin.afr_mask();
-        let set = pin.afr(af);
-        if N < 8 {
-            assert!(
-                is_swd_safe_afrl(PORT, clear, set),
-                "refusing to modify protected SWD pin in GPIOx_AFRL"
-            );
+        let pin = Pin::<PORT, N>::new();
+        let (clear, set) = (pin.afr_mask(), pin.afr(af));
+        if pin.uses_afrl() {
             self.afrl = self.afrl.merge(clear, set);
         } else {
-            assert!(
-                is_swd_safe_afrh(PORT, clear, set),
-                "refusing to modify protected SWD pin in GPIOx_AFRH"
-            );
             self.afrh = self.afrh.merge(clear, set);
         }
         self
