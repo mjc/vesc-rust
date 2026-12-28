@@ -14,6 +14,38 @@ use vescpkg_rs_units::{
     VescSeconds, Voltage,
 };
 
+/// Samples finite `f32` values across `[low, high]` via integer steps so
+/// `proptest` 1.12's `FloatUniform` cannot panic on its negative-step
+/// `debug_assert!(self.low - result < initial.step)` when `low.abs() < high.abs()`
+/// and `low` is not a multiple of `ulp(high.abs())`.
+fn bounded_f32(low: f32, high: f32) -> impl Strategy<Value = f32> {
+    const STEPS: u32 = 1 << 24;
+    assert!(low.is_finite() && high.is_finite() && low <= high);
+    prop_oneof![
+        1 => Just(low),
+        1 => Just(high),
+        18 => (0u32..=STEPS).prop_map(move |step| {
+            if step == 0 {
+                low
+            } else if step == STEPS {
+                high
+            } else {
+                let t = f64::from(step) / f64::from(STEPS);
+                let value = f64::from(low) + t * (f64::from(high) - f64::from(low));
+                #[allow(clippy::cast_possible_truncation)]
+                let value = value as f32;
+                value.clamp(low, high)
+            }
+        }),
+    ]
+}
+
+/// Samples finite `f32` values across `[low, high)` via [`bounded_f32`].
+fn bounded_f32_open_high(low: f32, high: f32) -> impl Strategy<Value = f32> {
+    assert!(low.is_finite() && high.is_finite() && low < high);
+    bounded_f32(low, high.next_down())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 192, failure_persistence: None, .. ProptestConfig::default() })]
 
@@ -26,7 +58,7 @@ proptest! {
     }
 
     #[test]
-    fn controller_output_is_bounded_and_odd(pitch in -0.04f32..=0.04, rate in -0.4f32..=0.4, speed in -1.0f32..=1.0, iq in -10.0f32..=10.0, vertical in -3.0f32..=3.0, bound in 0.1f32..=30.0) {
+    fn controller_output_is_bounded_and_odd(pitch in -0.04f32..=0.04, rate in -0.4f32..=0.4, speed in -1.0f32..=1.0, iq in -10.0f32..=10.0, vertical in -3.0f32..=3.0, bound in bounded_f32(0.1, 30.0)) {
         let bounds = Bounds::try_symmetric(bound).unwrap();
         let observation = Observation { pitch: Angle::from_radians(pitch), rate: AngularVelocity::from_radians_per_second(rate), speed: Speed::from_meters_per_second(speed), iq: Current::from_amps(iq), dt: VescSeconds::from_seconds(0.002) };
         let mirrored = Observation { pitch: Angle::from_radians(-pitch), rate: AngularVelocity::from_radians_per_second(-rate), speed: Speed::from_meters_per_second(-speed), iq: Current::from_amps(-iq), dt: observation.dt };
@@ -40,7 +72,7 @@ proptest! {
     }
 
     #[test]
-    fn board_parameters_round_trip_and_posture_gain_is_bounded(radius in 0.05f32..=0.5, kt in 0.05f32..=5.0, mass in 25.0f32..=250.0, inertia in 0.005f32..=0.5, poles in 1u16..=128, gain in 0.0f32..=30.0) {
+    fn board_parameters_round_trip_and_posture_gain_is_bounded(radius in bounded_f32(0.05, 0.5), kt in bounded_f32(0.05, 5.0), mass in 25.0f32..=250.0, inertia in bounded_f32(0.005, 0.5), poles in 1u16..=128, gain in 0.0f32..=30.0) {
         let raw = RawBoardParams { radius_m: radius, kt_nm_per_a: kt, mass_kg: mass, wheel_inertia_kg_m2: inertia, pole_pairs: poles, posture_gain_deg_per_grade: gain, mode: keel_core::ride::EquilibriumMode::Physical };
         let parsed = BoardParams::parse(raw).unwrap();
         prop_assert_eq!(BoardParams::parse(parsed.to_raw()), Ok(parsed));
@@ -94,7 +126,7 @@ prop_compose! {
         v_span in 2.0f32..=40.0,
         max_motor_c in 20.0f32..=120.0,
         max_fet_c in 20.0f32..=120.0,
-        max_abs_duty in 0.1f32..=1.0,
+        max_abs_duty in bounded_f32(0.1, 1.0),
     ) -> Envelope {
         Envelope::parse(RawEnvelope {
             drive: Current::from_amps(drive),
@@ -117,7 +149,7 @@ prop_compose! {
         v_span in 2.0f32..=40.0,
         max_motor_c in 20.0f32..=120.0,
         max_fet_c in 20.0f32..=120.0,
-        max_abs_duty in 1e-4f32..0.05,
+        max_abs_duty in bounded_f32_open_high(1e-4, 0.05),
     ) -> Envelope {
         Envelope::parse(RawEnvelope {
             drive: Current::from_amps(drive),
@@ -136,7 +168,7 @@ prop_compose! {
     fn valid_supply()(
         discharge in 1.0f32..=60.0,
         charge in 0.0f32..=30.0,
-        resistance in 0.005f32..=0.5,
+        resistance in bounded_f32(0.005, 0.5),
     ) -> Supply {
         Supply::parse(RawSupply {
             discharge: Current::from_amps(discharge),
@@ -149,10 +181,10 @@ prop_compose! {
 
 prop_compose! {
     fn valid_board_params()(
-        radius_m in 0.08f32..=0.30,
-        kt_nm_per_a in 0.1f32..=2.0,
+        radius_m in bounded_f32(0.08, 0.30),
+        kt_nm_per_a in bounded_f32(0.1, 2.0),
         mass_kg in 40.0f32..=150.0,
-        wheel_inertia_kg_m2 in 0.01f32..=0.20,
+        wheel_inertia_kg_m2 in bounded_f32(0.01, 0.20),
         pole_pairs in 5u16..=30,
         posture_gain_deg_per_grade in 0.0f32..=15.0,
         integral in any::<bool>(),
@@ -177,10 +209,10 @@ prop_compose! {
 
 prop_compose! {
     fn distinct_handtest_params()(
-        radius_m in 0.08f32..=0.30,
-        kt_nm_per_a in prop_oneof![0.1f32..=0.45, 0.85f32..=2.0],
+        radius_m in bounded_f32(0.08, 0.30),
+        kt_nm_per_a in prop_oneof![bounded_f32(0.1, 0.45), bounded_f32(0.85, 2.0)],
         mass_kg in 40.0f32..=150.0,
-        wheel_inertia_kg_m2 in 0.01f32..=0.20,
+        wheel_inertia_kg_m2 in bounded_f32(0.01, 0.20),
         pole_pairs in 5u16..=30,
         posture_gain_deg_per_grade in 0.0f32..=15.0,
         integral in any::<bool>(),
@@ -276,7 +308,7 @@ proptest! {
         params in valid_board_params(),
         wheel_mps in -20.0f32..=20.0,
         below in any::<bool>(),
-        delta in prop_oneof![Just(0.0f32), 0.001f32..=40.0],
+        delta in prop_oneof![Just(0.0f32), bounded_f32(0.001, 40.0)],
         non_finite in non_finite_f32(),
     ) {
         let wheel = Speed::from_meters_per_second(wheel_mps);
@@ -461,7 +493,7 @@ proptest! {
         wheel_mps in 0.0f32..=8.0,
         discharge in 15.0f32..=60.0,
         charge in 0.0f32..=20.0,
-        resistance in 0.01f32..=0.2,
+        resistance in bounded_f32(0.01, 0.2),
     ) {
         let supply = Supply::parse(RawSupply {
             discharge: Current::from_amps(discharge),
@@ -513,7 +545,7 @@ proptest! {
         env in valid_envelope(),
         supply in valid_supply(),
         params in valid_board_params(),
-        v_frac in 0.01f32..=0.99,
+        v_frac in bounded_f32(0.01, 0.99),
         motor_c in -39.0f32..=125.0,
         fet_c in -39.0f32..=125.0,
         duty in -1.0f32..=1.0,
@@ -683,7 +715,7 @@ prop_compose! {
             1 => Just(f32::NAN),
         ],
         margin in prop_oneof![
-            7 => 0.1f32..=1.0,
+            7 => bounded_f32(0.1, 1.0),
             2 => Just(0.0f32),
             1 => 0.0f32..=1.0,
         ],
@@ -713,9 +745,9 @@ prop_compose! {
             1 => 85u32..=150u32,
         ],
         dt_s in prop_oneof![
-            7 => 0.001f32..=0.0028,
-            2 => 0.0031f32..=0.0095,
-            1 => 0.011f32..=0.020,
+            7 => bounded_f32(0.001, 0.0028),
+            2 => bounded_f32(0.0031, 0.0095),
+            1 => bounded_f32(0.011, 0.020),
         ],
         pads in pads_strategy(),
         protection in protection_strategy(),
@@ -1029,4 +1061,50 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn bounded_f32_respects_bounds_and_covers_endpoints() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    let mut runner = TestRunner::deterministic();
+    for (low, high) in [
+        (0.001, 0.0028),
+        (0.0031, 0.0095),
+        (0.011, 0.020),
+        (0.08, 0.30),
+        (0.1, 0.45),
+        (0.85, 2.0),
+        (0.01, 0.20),
+        (0.1, 1.0),
+    ] {
+        let strat = bounded_f32(low, high);
+        let mut saw_low = false;
+        let mut saw_high = false;
+        let mut saw_mid = false;
+        for _ in 0..512 {
+            let value = strat.new_tree(&mut runner).unwrap().current();
+            assert!(value.is_finite() && (low..=high).contains(&value));
+            saw_low |= value.to_bits() == low.to_bits();
+            saw_high |= value.to_bits() == high.to_bits();
+            saw_mid |= value > low && value < high;
+        }
+        assert!(
+            saw_low && saw_high && saw_mid,
+            "missing coverage for {low}..={high}"
+        );
+    }
+
+    let strat = bounded_f32_open_high(1e-4, 0.05);
+    let max_open = 0.05f32.next_down();
+    let mut saw_low = false;
+    let mut saw_max_open = false;
+    for _ in 0..512 {
+        let value = strat.new_tree(&mut runner).unwrap().current();
+        assert!(value.is_finite() && (1e-4..0.05).contains(&value));
+        saw_low |= value.to_bits() == 1e-4_f32.to_bits();
+        saw_max_open |= value.to_bits() == max_open.to_bits();
+    }
+    assert!(saw_low && saw_max_open);
 }
