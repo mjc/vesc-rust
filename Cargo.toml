@@ -76,3 +76,30 @@ opt-level = "z"
 
 [profile.dev]
 panic = "abort"
+
+# Optimize pure-Rust compression, hashing, and host simulation crates in
+# dev/test builds so unit/proptest suites and dev packaging avoid 10-30x
+# unoptimized debug loops. Release firmware profiles are unaffected.
+[profile.dev.package.zopfli]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.simd-adler32]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.hmac]
+opt-level = 2
+
+[profile.test.package.keel-sim]
+opt-level = 2
+
+[profile.test.package.keel-core]
+opt-level = 2

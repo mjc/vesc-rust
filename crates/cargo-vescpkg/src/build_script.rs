@@ -15,6 +15,7 @@ use crate::build::{
 use crate::package_format::PackageCompression;
 
 pub(crate) const NESTED_TARGET_DIR_NAME: &str = "vescpkg-target";
+const VESCPKG_BUILD_COMPRESSION_ENV: &str = "VESCPKG_BUILD_COMPRESSION";
 
 /// Build and validate the current Cargo package's `.vescpkg` archive during a host release build.
 ///
@@ -42,6 +43,7 @@ pub fn build_release_package() {
         "PROFILE",
         "TARGET",
         VESCPKG_IN_BUILD_SCRIPT_ENV,
+        VESCPKG_BUILD_COMPRESSION_ENV,
         "CARGO_TARGET_DIR",
     ] {
         println!("cargo::rerun-if-env-changed={var}");
@@ -80,6 +82,16 @@ fn should_build_release_package(profile: &str, target: &str, in_build_script: bo
     profile == "release" && target != VESC_TARGET && !in_build_script
 }
 
+fn resolve_build_compression(raw: Option<&str>) -> Result<PackageCompression, BuildError> {
+    match raw.map(str::trim) {
+        None | Some("" | "zopfli") => Ok(PackageCompression::Zopfli),
+        Some("fast") => Ok(PackageCompression::Fast),
+        Some(other) => Err(BuildError(format!(
+            "invalid {VESCPKG_BUILD_COMPRESSION_ENV} value `{other}` (expected `zopfli` or `fast`)"
+        ))),
+    }
+}
+
 fn build_release_package_for_env(
     manifest_dir: &Path,
     package_name: &str,
@@ -96,6 +108,8 @@ fn build_release_package_for_env(
         .or_else(|| metadata["target_directory"].as_str().map(PathBuf::from))
         .ok_or_else(|| BuildError("failed to resolve Cargo target directory".to_owned()))?;
     let nested_target_dir = outer_target_dir.join(NESTED_TARGET_DIR_NAME);
+    let compression =
+        resolve_build_compression(env::var(VESCPKG_BUILD_COMPRESSION_ENV).ok().as_deref())?;
 
     let options = BuildOptions {
         package: package_name.to_owned(),
@@ -103,7 +117,7 @@ fn build_release_package_for_env(
         target: VESC_TARGET.to_owned(),
         profile: "release".to_owned(),
         features: None,
-        compression: PackageCompression::Zopfli,
+        compression,
     };
     let dirs = BuildTargetDirs {
         nested_cargo_target_dir: Some(nested_target_dir),
@@ -333,6 +347,27 @@ fn collect_tree(dir: &Path, watched: &mut BTreeSet<PathBuf>) -> Result<(), Build
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn resolves_build_compression_with_zopfli_default() {
+        assert_eq!(
+            resolve_build_compression(None).unwrap(),
+            PackageCompression::Zopfli
+        );
+        assert_eq!(
+            resolve_build_compression(Some("")).unwrap(),
+            PackageCompression::Zopfli
+        );
+        assert_eq!(
+            resolve_build_compression(Some("zopfli")).unwrap(),
+            PackageCompression::Zopfli
+        );
+        assert_eq!(
+            resolve_build_compression(Some("fast")).unwrap(),
+            PackageCompression::Fast
+        );
+        assert!(resolve_build_compression(Some("bogus")).is_err());
+    }
 
     #[test]
     fn gating_runs_only_for_outer_host_release_builds() {

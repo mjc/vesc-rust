@@ -12,6 +12,7 @@ use vescpkg_fob::FobError;
 use vescpkg_fob::contact_replay::{
     ReplayFormat, ReplayJsonFixture, ReplayJsonLatched, ReplayJsonTick, SourceTiming,
     decode_lossless_bin, decode_replay_input, run_fob_contact_replay,
+    run_fob_contact_replay_rendered,
 };
 use vescpkg_fob::contact_score::{ScoreOptions, ScoreOutputFormat, score_csv_sources};
 use vescpkg_fob::trail::contact::{
@@ -260,6 +261,13 @@ struct ParsedReplayReport {
 }
 
 fn run_replay_cli(args: &[&str]) -> Result<ParsedReplayReport, String> {
+    let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let stdout = run_fob_contact_replay_rendered(&owned).map_err(|err| err.to_string())?;
+    serde_json::from_str(&stdout)
+        .map_err(|err| format!("failed to parse contact-replay JSON output: {err}"))
+}
+
+fn run_replay_cli_subprocess(args: &[&str]) -> Result<ParsedReplayReport, String> {
     let output = Command::new(env!("CARGO_BIN_EXE_vescpkg-fob"))
         .arg("contact-replay")
         .args(args)
@@ -1039,6 +1047,81 @@ fn assert_split_report_summary(
     prop_assert_eq!(second_stage.ticks.len(), tail_len);
     prop_assert_eq!(continuous.ticks.len(), prefix_len + tail_len);
     Ok(())
+}
+
+#[test]
+fn split_replay_cli_subprocess_smoke() {
+    let full_fixture = ReplayJsonFixture {
+        wheel_radius_m: 0.133,
+        rho_body_m: [0.01, -0.02, 0.03],
+        ticks: (0_u16..6)
+            .map(|idx| tick(10_000 + u32::from(idx) * 2_000, idx, f32::from(idx) * 0.05))
+            .collect(),
+    };
+    let head_fixture = ReplayJsonFixture {
+        wheel_radius_m: full_fixture.wheel_radius_m,
+        rho_body_m: full_fixture.rho_body_m,
+        ticks: full_fixture.ticks[..3].to_vec(),
+    };
+    let tail_fixture = ReplayJsonFixture {
+        wheel_radius_m: full_fixture.wheel_radius_m,
+        rho_body_m: full_fixture.rho_body_m,
+        ticks: full_fixture.ticks[3..].to_vec(),
+    };
+
+    let full_file = TempFileGuard::new("split_cli_full", "json");
+    let head_file = TempFileGuard::new("split_cli_head", "json");
+    let tail_file = TempFileGuard::new("split_cli_tail", "json");
+    let ckpt_file = TempFileGuard::new("split_cli_ckpt", "json");
+    for (guard, fixture) in [
+        (&full_file, &full_fixture),
+        (&head_file, &head_fixture),
+        (&tail_file, &tail_fixture),
+    ] {
+        fs::write(
+            guard.path(),
+            serde_json::to_vec(fixture).expect("serialize"),
+        )
+        .expect("write fixture");
+    }
+
+    let continuous = run_replay_cli_subprocess(&[
+        &full_file.path_string(),
+        "--history",
+        "reset",
+        "--format",
+        "json",
+        "--json",
+    ])
+    .expect("continuous subprocess replay");
+    let first_stage = run_replay_cli_subprocess(&[
+        &head_file.path_string(),
+        "--history",
+        "reset",
+        "--checkpoint-out",
+        &ckpt_file.path_string(),
+        "--format",
+        "json",
+        "--json",
+    ])
+    .expect("first-stage subprocess replay");
+    let second_stage = run_replay_cli_subprocess(&[
+        &tail_file.path_string(),
+        "--history",
+        "checkpoint",
+        "--checkpoint-in",
+        &ckpt_file.path_string(),
+        "--format",
+        "json",
+        "--json",
+    ])
+    .expect("second-stage subprocess replay");
+
+    assert_split_report_summary(3, 3, &continuous, &first_stage, &second_stage)
+        .expect("split summary matches");
+    for (resumed, baseline) in second_stage.ticks.iter().zip(&continuous.ticks[3..]) {
+        assert_tick_report_close(resumed, baseline, 3).expect("tick matches");
+    }
 }
 
 proptest! {

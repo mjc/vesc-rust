@@ -22,6 +22,7 @@ fn run_cargo(cwd: &Path, args: &[&str], target_dir: &Path) -> Output {
         .current_dir(cwd)
         .args(args)
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("VESCPKG_BUILD_COMPRESSION", "fast")
         .output()
         .expect("run cargo")
 }
@@ -177,17 +178,22 @@ fn plain_cargo_build_release_generates_and_regenerates_deployable_keel_vescpkg()
     );
     assert_keel_excludes_cli_dependency(&root);
 
-    let target_dir = tempfile::tempdir().expect("isolated target dir");
-    let expected_pkg = target_dir
-        .path()
-        .join("vescpkg/Keel-0.1.0/Keel-0.1.0.vescpkg");
+    let target_root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map_or_else(
+            || root.join("target"),
+            |p| if p.is_absolute() { p } else { root.join(p) },
+        );
+    let target_dir = target_root.join("test-cache/keel-release-build");
+    fs::create_dir_all(&target_dir).expect("create keel release build target cache");
+    let expected_pkg = target_dir.join("vescpkg/Keel-0.1.0/Keel-0.1.0.vescpkg");
+    if expected_pkg.exists() {
+        fs::remove_file(&expected_pkg).expect("remove cached Keel .vescpkg");
+    }
+    assert!(!expected_pkg.exists());
 
-    // 1. Clean build via `cargo build --release -p keel` from workspace root.
-    let clean = run_cargo(
-        &root,
-        &["build", "--release", "-p", "keel"],
-        target_dir.path(),
-    );
+    // 1. Build via `cargo build --release -p keel` from workspace root.
+    let clean = run_cargo(&root, &["build", "--release", "-p", "keel"], &target_dir);
     assert!(
         clean.status.success(),
         "clean `cargo build --release -p keel` failed:\nstdout:\n{}\nstderr:\n{}",
@@ -195,12 +201,12 @@ fn plain_cargo_build_release_generates_and_regenerates_deployable_keel_vescpkg()
         String::from_utf8_lossy(&clean.stderr),
     );
     let pkg_bytes = assert_decoded_vescpkg(&keel_dir, &expected_pkg);
-    assert_elf_audit_and_size_report(&root, target_dir.path(), pkg_bytes.len());
+    assert_elf_audit_and_size_report(&root, &target_dir, pkg_bytes.len());
 
     // 2. Delete the generated archive and rebuild with plain `cargo build --release` from `crates/keel`.
     fs::remove_file(&expected_pkg).expect("delete generated .vescpkg");
     assert!(!expected_pkg.exists());
-    let from_crate_dir = run_cargo(&keel_dir, &["build", "--release"], target_dir.path());
+    let from_crate_dir = run_cargo(&keel_dir, &["build", "--release"], &target_dir);
     assert!(
         from_crate_dir.status.success(),
         "`cargo build --release` from crates/keel failed:\n{}",
@@ -214,21 +220,13 @@ fn plain_cargo_build_release_generates_and_regenerates_deployable_keel_vescpkg()
     assert_eq!(regenerated, pkg_bytes, "regenerated archive should match");
 
     // 3. Steady-state incremental builds do not keep rewriting the archive.
-    let _ = run_cargo(
-        &root,
-        &["build", "--release", "-p", "keel"],
-        target_dir.path(),
-    );
+    let _ = run_cargo(&root, &["build", "--release", "-p", "keel"], &target_dir);
     let mtime_before = fs::metadata(&expected_pkg)
         .expect("archive metadata")
         .modified()
         .expect("archive mtime");
     std::thread::sleep(Duration::from_millis(50));
-    let steady = run_cargo(
-        &root,
-        &["build", "--release", "-p", "keel"],
-        target_dir.path(),
-    );
+    let steady = run_cargo(&root, &["build", "--release", "-p", "keel"], &target_dir);
     assert!(
         steady.status.success(),
         "steady-state `cargo build --release -p keel` failed:\n{}",

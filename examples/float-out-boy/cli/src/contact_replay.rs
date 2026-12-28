@@ -351,6 +351,18 @@ pub struct ReplayReport {
 /// Returns an error when an input, header, checkpoint, or output cannot be read, decoded,
 /// processed, or written.
 pub fn run_fob_contact_replay(args: &[String]) -> Result<(), FobError> {
+    let rendered = run_fob_contact_replay_rendered(args)?;
+    println!("{rendered}");
+    Ok(())
+}
+
+/// Run offline contact replay and return the rendered JSON or summary output without printing.
+///
+/// # Errors
+///
+/// Returns an error when an input, header, checkpoint, or output cannot be read, decoded,
+/// processed, or written.
+pub fn run_fob_contact_replay_rendered(args: &[String]) -> Result<String, FobError> {
     let opts = parse_args(args)?;
     let bytes = fs::read(&opts.input_path).map_err(|err| {
         FobError::io(
@@ -414,26 +426,20 @@ pub fn run_fob_contact_replay(args: &[String]) -> Result<(), FobError> {
         })?;
     }
     match opts.output_format {
-        ReplayOutputFormat::Json => {
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|err| FobError::json("failed to encode replay JSON", err))?;
-            println!("{json}");
-        }
-        ReplayOutputFormat::Summary => {
-            println!(
-                "replayed {} ticks (wheel_radius_m={:.4}, rho_body_m={:?}) -> final={}, air={}, spin={}, obstacle={} (ge_80ms={})",
-                report.sample_count,
-                report.wheel_radius_m,
-                report.rho_body_m,
-                report.final_regime,
-                report.airborne_episodes,
-                report.unloaded_spin_episodes,
-                report.obstacle_episodes_total,
-                report.obstacle_episodes_ge_80ms,
-            );
-        }
+        ReplayOutputFormat::Json => serde_json::to_string_pretty(&report)
+            .map_err(|err| FobError::json("failed to encode replay JSON", err)),
+        ReplayOutputFormat::Summary => Ok(format!(
+            "replayed {} ticks (wheel_radius_m={:.4}, rho_body_m={:?}) -> final={}, air={}, spin={}, obstacle={} (ge_80ms={})",
+            report.sample_count,
+            report.wheel_radius_m,
+            report.rho_body_m,
+            report.final_regime,
+            report.airborne_episodes,
+            report.unloaded_spin_episodes,
+            report.obstacle_episodes_total,
+            report.obstacle_episodes_ge_80ms,
+        )),
     }
-    Ok(())
 }
 
 fn parse_wheel_radius_arg(raw: &str) -> Result<WheelRadius, FobError> {

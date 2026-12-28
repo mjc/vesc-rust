@@ -16,6 +16,13 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn workspace_target_dir(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|p| if p.is_absolute() { p } else { root.join(p) })
+        .unwrap_or_else(|| root.join("target"))
+}
+
 fn cargo_vescpkg_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cargo-vescpkg"))
 }
@@ -48,7 +55,12 @@ fn all_generated_templates_test_audit_size_and_inspect_standalone() {
     let sdk_root = workspace_root();
     let temp = tempfile::tempdir().expect("standalone temp dir");
     let bin = cargo_vescpkg_bin();
-    let shared_target_dir = temp.path().join("shared-target");
+    let shared_target_dir = workspace_target_dir(&sdk_root).join("test-cache/template-smoke");
+    fs::create_dir_all(&shared_target_dir).expect("create template smoke target cache");
+    let vescpkg_out = shared_target_dir.join("vescpkg");
+    if vescpkg_out.exists() {
+        fs::remove_dir_all(&vescpkg_out).expect("clear stale template smoke archives");
+    }
 
     for (template, pkg_name) in [
         ("minimal", "smoke-minimal"),

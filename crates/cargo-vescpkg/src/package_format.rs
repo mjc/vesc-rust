@@ -1,11 +1,9 @@
 use std::fs;
 use std::io;
-#[cfg(any(feature = "cli", test))]
 use std::io::Write;
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(any(feature = "cli", test))]
 use flate2::{Compression, write::ZlibEncoder};
 use pulldown_cmark::{Event, Options, Parser, html};
 
@@ -44,7 +42,6 @@ pub enum PackageCompression {
     #[default]
     Zopfli,
     /// Fast zlib level-9 compression via `flate2` for rapid development iteration.
-    #[cfg(any(feature = "cli", test))]
     Fast,
 }
 
@@ -568,7 +565,6 @@ pub(crate) fn q_compress(data: &[u8], compression: PackageCompression) -> io::Re
         PackageCompression::Zopfli => {
             zopfli::compress(zopfli_options(), zopfli::Format::Zlib, data, &mut output)?;
         }
-        #[cfg(any(feature = "cli", test))]
         PackageCompression::Fast => {
             let mut encoder = ZlibEncoder::new(output, Compression::best());
             encoder.write_all(data)?;
