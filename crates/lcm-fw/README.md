@@ -36,19 +36,22 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
                  └─ lcm-flash   Host packager, ST-Link flasher, Thumb-1 static auditor
 ```
 
-- `crates/lcm-fw/src/app.rs`: hardware-agnostic `App<BENCH_OTA>` controller on
-  `embedded-hal` 1.0 traits (status LED blink, Refloat poll, short-click
-  headlight toggle, stale telemetry standby bar, alarm buzzer cadence, guarded
-  shutdown).
-- `crates/lcm-fw/src/board.rs`: PintV / ADV2 board adapter connecting `App` to
-  `hk32f030m::hal`.
-- `crates/lcm-fw/src/bin/lcm-loader.rs`: cold-boot init, button hold / IWDG
-  fallback selection, UART maintenance mode, `GPIOx_LCKR` lock, and slot boot.
+- `crates/lcm-fw/src/app.rs`: hardware-agnostic `App<B: BoardProfile, BENCH_OTA>`
+  controller over `ActiveInput`/`ActiveOutput` polarity ZSTs and `DelayNs`
+  (status LED blink, Refloat poll, short-click headlight toggle, stale telemetry
+  standby bar, alarm buzzer cadence, guarded shutdown).
+- `crates/lcm-fw/src/signal.rs`: zero-sized `ActiveLow<P>` / `ActiveHigh<P>`
+  polarity wrappers (`ActiveInput` / `ActiveOutput`).
+- `crates/lcm-fw/src/board.rs`: PintV / ADV2 board adapter with compile-time
+  `PC5`-guarded `BoardOutput<PORT, PIN>` ZSTs connecting `App` to `hk32f030m::hal`.
+- `crates/lcm-fw/src/bin/lcm-loader.rs`: cold-boot init via `UnlockedGpio` →
+  `LockedGpio` and `RamcodeReady` typestate tokens, button hold / IWDG fallback
+  selection, UART maintenance mode, `GPIOx_LCKR` lock, and slot boot.
 
 ## `unsafe` boundary
 
 - `crates/lcm-fw/src/lib.rs` sets `#![forbid(unsafe_code)]`, covering `app`,
-  `board`, `module`, and `power`.
+  `board`, `module`, `power`, and `signal`.
 - `crates/hk32f030m/src/regs.rs` and `crates/lcm-core` are `#![forbid(unsafe_code)]`.
 - Bare-metal MMIO, `GPIOx_LCKR`, `.ramcode` flash programming, and Cortex-M0
   bootloading live inside `hk32f030m::hal` and the thin `no_std` entry points

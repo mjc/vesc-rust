@@ -20,8 +20,14 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod target {
     use embedded_hal::delay::DelayNs;
-    use embedded_hal::digital::{InputPin, OutputPin, PinState};
-    use hk32f030m::hal::{flash, gpio, iwdg::Watchdog, system, time::SysTickDelay, usart::Usart1};
+    use hk32f030m::hal::{
+        flash::{self, RamcodeReady},
+        gpio::UnlockedGpio,
+        iwdg::Watchdog,
+        system,
+        time::SysTickDelay,
+        usart::Usart1,
+    };
     use hk32f030m::{LOADER_PROTECTED, PAGE_SIZE, regs::iwdg};
     use lcm_fw::board::{
         PowerButton, StatusLed, init_loader_hardware, power_off, receive_short_frame,
@@ -30,6 +36,7 @@ mod target {
         CONFIRM_LEN, LOADER_MARKER, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, SLOTS_BASE, Slots, Step,
         Storage, Transfer, fallback, selected,
     };
+    use lcm_fw::signal::{ActiveInput, ActiveOutput};
 
     /// Watchdog reload (~3.0 s at HK32's ~114 kHz LSI with `/256` prescaler).
     const IWDG_RELOAD_3S: u32 = 1335;
@@ -64,7 +71,13 @@ mod target {
     hk32f030m::boot_image!(marker = LOADER_MARKER, entry = loader_main);
     hk32f030m::flash_ramcode!();
 
-    struct SlotFlash;
+    struct SlotFlash {
+        ramcode: RamcodeReady,
+    }
+
+    const _: () = {
+        assert!(core::mem::size_of::<SlotFlash>() == 0);
+    };
 
     impl Storage for SlotFlash {
         fn slots(&self) -> &Slots {
@@ -81,8 +94,9 @@ mod target {
             let offset = usize::from(page) * PAGE_SIZE;
             let dest = SLOTS_BASE as usize + usize::from(slot) * SLOT_SIZE + offset;
             // SAFETY: `dest` is 128-byte aligned inside an inactive app slot,
-            // `data` is in SRAM, `.ramcode` was copied at boot, and interrupts are masked.
-            unsafe { program_and_verify_page(dest, data) }
+            // `data` is in SRAM, `self.ramcode` proves `.ramcode` was copied at boot,
+            // and interrupts are masked.
+            unsafe { program_and_verify_page(&self.ramcode, dest, data) }
         }
     }
 
@@ -93,13 +107,12 @@ mod target {
 
     #[inline(always)]
     fn button_pressed() -> bool {
-        let Ok(low) = PowerButton::new().is_low();
-        low
+        PowerButton::default().is_active()
     }
 
     #[inline(always)]
     fn set_led(on: bool) {
-        let Ok(()) = StatusLed::new().set_state(PinState::from(!on));
+        StatusLed::default().set_active(on);
     }
 
     #[inline(never)]
@@ -140,11 +153,13 @@ mod target {
     }
 
     fn loader_main() -> ! {
-        let cause = init_loader_hardware();
+        // SAFETY: cold-boot entry point before `GPIOx_LCKR` has been locked.
+        let mut gpio = unsafe { UnlockedGpio::take() };
+        let cause = init_loader_hardware(&mut gpio);
         // SAFETY: `lcm.ld` reserves disjoint ROM/SRAM `.ramcode` regions.
-        unsafe { flash::copy_ramcode() };
+        let ramcode = unsafe { flash::copy_ramcode() };
 
-        let mut flash = SlotFlash;
+        let mut flash = SlotFlash { ramcode };
         let key = &[0u8; 32];
         let mut held = 0u16;
         while button_pressed() && held < MAINTENANCE_HOLD_MS {
@@ -198,13 +213,13 @@ mod target {
         };
 
         // Freeze GPIO pin modes, alternate functions, and pulls until reset.
-        gpio::lock_all_ports();
+        let locked = gpio.lock_all_ports();
         if watch {
             Watchdog::start(iwdg::PR_DIV256, IWDG_RELOAD_3S);
         }
 
         let address = SLOTS_BASE + u32::from(slot) * SLOT_SIZE as u32;
         // SAFETY: `selected`/`fallback` verified the slot's MSP and Thumb reset vector.
-        unsafe { system::bootload(address) }
+        unsafe { system::bootload(locked, address) }
     }
 }

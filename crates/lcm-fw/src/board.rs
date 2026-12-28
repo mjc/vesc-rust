@@ -20,11 +20,13 @@
 //! - `PD5`: `SWDIO` (strictly preserved)
 
 use crate::app::{App, AppPeripherals, AppPlatform, AppStep};
-use embedded_hal::digital::{InputPin, OutputPin};
+use crate::signal::{ActiveHigh, ActiveInput, ActiveLow, ActiveOutput};
+use core::convert::Infallible;
+use embedded_hal::digital::{ErrorType, OutputPin};
 use embedded_hal::pwm::SetDutyCycle;
 use hk32f030m::hal::{
     clock::{self, ResetCause},
-    gpio::{self, Input, Output},
+    gpio::{self, Input, Output, UnlockedGpio},
     iwdg::Watchdog,
     system,
     tim1::Tim1Ch2Pwm,
@@ -36,7 +38,7 @@ use hk32f030m::{
     GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, GpioPin, OutputSpeed, OutputType, PinMode,
     Pull, regs::rcc,
 };
-use lcm_core::{Board, MAX_FRAME};
+use lcm_core::{Board, BoardProfile, MAX_FRAME};
 use vesc_protocol::push_short_frame_byte;
 
 #[cfg(any(
@@ -47,18 +49,73 @@ use vesc_protocol::push_short_frame_byte;
 ))]
 compile_error!("the LCM binaries currently support pintv and adv2 board features");
 
+/// Zero-sized board output pin that refuses `PC5` (charge MOSFET) at compile time.
+///
+/// The LCM firmware never enables the onboard charge MOSFET. Wrapping
+/// [`Output`] in `BoardOutput` makes driving `PC5` high impossible to compile,
+/// complementing the static Thumb-1 binary auditor.
+#[derive(Clone, Copy, Debug)]
+pub struct BoardOutput<const PORT: u32, const PIN: u8>(Output<PORT, PIN>);
+
+impl<const PORT: u32, const PIN: u8> BoardOutput<PORT, PIN> {
+    const fn assert_not_charge_mosfet() {
+        assert!(
+            !(PORT == GPIOC_BASE && PIN == 5),
+            "refusing to create an output handle for PC5 (charge MOSFET must stay LOW)"
+        );
+    }
+
+    /// Construct a handle to this board output pin (compile-time checked against `PC5`).
+    #[must_use]
+    pub const fn new() -> Self {
+        const {
+            Self::assert_not_charge_mosfet();
+        }
+        Self(Output::new())
+    }
+}
+
+impl<const PORT: u32, const PIN: u8> Default for BoardOutput<PORT, PIN> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const PORT: u32, const PIN: u8> ErrorType for BoardOutput<PORT, PIN> {
+    type Error = Infallible;
+}
+
+impl<const PORT: u32, const PIN: u8> OutputPin for BoardOutput<PORT, PIN> {
+    #[inline(always)]
+    fn set_low(&mut self) -> Result<(), Self::Error> {
+        const {
+            Self::assert_not_charge_mosfet();
+        }
+        self.0.set_low()
+    }
+
+    #[inline(always)]
+    fn set_high(&mut self) -> Result<(), Self::Error> {
+        const {
+            Self::assert_not_charge_mosfet();
+        }
+        self.0.set_high()
+    }
+}
+
 /// Active-low power button input on `PC3`.
-pub type PowerButton = Input<GPIOC_BASE, 3>;
+pub type PowerButton = ActiveLow<Input<GPIOC_BASE, 3>>;
 /// Active-low status LED output on `PA1`.
-pub type StatusLed = Output<GPIOA_BASE, 1>;
+pub type StatusLed = ActiveLow<BoardOutput<GPIOA_BASE, 1>>;
 /// Active-high power-latch output on `PA2`.
-pub type PowerLatch = Output<GPIOA_BASE, 2>;
+pub type PowerLatch = ActiveHigh<BoardOutput<GPIOA_BASE, 2>>;
 /// Active-high buzzer output on `PA3`.
-pub type Buzzer = Output<GPIOA_BASE, 3>;
+pub type Buzzer = ActiveHigh<BoardOutput<GPIOA_BASE, 3>>;
 /// Reverse headlight/taillight direction output on `PC6`.
-pub type HeadlightRev = Output<GPIOC_BASE, 6>;
+pub type HeadlightRev = ActiveHigh<BoardOutput<GPIOC_BASE, 6>>;
 /// Forward headlight/taillight direction output on `PC7`.
-pub type HeadlightFwd = Output<GPIOC_BASE, 7>;
+pub type HeadlightFwd = ActiveHigh<BoardOutput<GPIOC_BASE, 7>>;
 
 const PA1: GpioPin = GpioPin::new(1); // status LED (active-low)
 const PA2: GpioPin = GpioPin::new(2); // power latch (active-high)
@@ -79,11 +136,27 @@ const AF_USART1: u8 = 1;
 const AF_TIM1: u8 = 3;
 const AF_ADC1: u8 = 7;
 
-/// Selected board profile for the linked app slot.
-pub const SELECTED_BOARD: Board = if cfg!(feature = "adv2") {
-    Board::Adv2
-} else {
-    Board::PintV
+/// Compile-time board profile ZST for the linked app slot.
+#[cfg(feature = "adv2")]
+pub type SelectedBoard = lcm_core::Adv2;
+/// Compile-time board profile ZST for the linked app slot.
+#[cfg(not(feature = "adv2"))]
+pub type SelectedBoard = lcm_core::PintV;
+
+/// Selected board profile value for the linked app slot.
+pub const SELECTED_BOARD: Board = SelectedBoard::BOARD;
+
+const _: () = {
+    use core::mem::size_of;
+    assert!(size_of::<PowerButton>() == 0);
+    assert!(size_of::<StatusLed>() == 0);
+    assert!(size_of::<PowerLatch>() == 0);
+    assert!(size_of::<Buzzer>() == 0);
+    assert!(size_of::<HeadlightRev>() == 0);
+    assert!(size_of::<HeadlightFwd>() == 0);
+    assert!(size_of::<SelectedBoard>() == 0);
+    assert!(size_of::<LcmBoard>() == 0);
+    assert!(size_of::<AppPeripherals<PowerButton, StatusLed, Buzzer, SysTickDelay>>() == 0);
 };
 
 /// `USART1` baud divider for 115200 baud at 32 MHz PCLK (`32_000_000 / 115_200`).
@@ -97,11 +170,11 @@ pub fn set_headlights(level: i8) {
     // static Thumb-1 auditor always sees constant masks without bit 5 (`PC5`).
     #[inline(never)]
     fn enable_forward() {
-        let Ok(()) = HeadlightFwd::new().set_high();
+        HeadlightFwd::default().activate();
     }
     #[inline(never)]
     fn enable_reverse() {
-        let Ok(()) = HeadlightRev::new().set_high();
+        HeadlightRev::default().activate();
     }
 
     gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
@@ -125,10 +198,10 @@ pub fn show_pixels(pixels: &[[u8; 3]; 10]) {
 /// Drive all outputs to safe idle levels, release `PA2` power latch, and halt.
 #[inline(always)]
 pub fn power_off() -> ! {
-    let Ok(()) = StatusLed::new().set_high();
-    let Ok(()) = Buzzer::new().set_low();
+    StatusLed::default().deactivate();
+    Buzzer::default().deactivate();
     set_headlights(0);
-    let Ok(()) = PowerLatch::new().set_low();
+    PowerLatch::default().deactivate();
     system::halt()
 }
 
@@ -159,8 +232,8 @@ pub fn receive_short_frame(buf: &mut [u8], mut timeout_ms: u32) -> Option<usize>
 }
 
 /// Cold-boot hardware initialization performed once by `lcm-loader` before
-/// locking `GPIOA..D` via `GPIOx_LCKR` and jumping to an app slot.
-pub fn init_loader_hardware() -> ResetCause {
+/// consuming `gpio` via `lock_all_ports()` and jumping to an app slot.
+pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
     system::disable_interrupts();
     let cause = clock::read_and_clear_reset_cause();
 
@@ -173,10 +246,10 @@ pub fn init_loader_hardware() -> ResetCause {
 
     // PC3: power button (pull-up input); PC4: ADC1 (AF7 analog);
     // PC5: charge MOSFET (LOW); PC6/PC7: front/rear lights (LOW).
-    gpio::configure_pupdr::<GPIOC_BASE, { PC3.mode_mask() }, { PC3.pull(Pull::Up) }>();
+    gpio.configure_pupdr::<GPIOC_BASE, { PC3.mode_mask() }, { PC3.pull(Pull::Up) }>();
     gpio::reset_pins::<GPIOC_BASE, { PC5.bit() | PC6.bit() | PC7.bit() }>();
-    gpio::configure_afrl::<GPIOC_BASE, { PC4.afr_mask() }, { PC4.afr(AF_ADC1) }>();
-    gpio::configure_moder::<
+    gpio.configure_afrl::<GPIOC_BASE, { PC4.afr_mask() }, { PC4.afr(AF_ADC1) }>();
+    gpio.configure_moder::<
         GPIOC_BASE,
         { PC3.mode_mask() | PC4.mode_mask() | PC5.mode_mask() | PC6.mode_mask() | PC7.mode_mask() },
         {
@@ -191,20 +264,17 @@ pub fn init_loader_hardware() -> ResetCause {
     // Wait for physical power button on cold start unless built for bench-ota.
     #[cfg(not(feature = "bench-ota"))]
     if !cause.warm {
-        loop {
-            let Ok(pressed) = PowerButton::new().is_low();
-            if pressed {
-                break;
-            }
+        let mut button = PowerButton::default();
+        while !button.is_active() {
             hk32f030m::cortex_m::asm::nop();
         }
     }
 
-    let Ok(()) = Buzzer::new().set_low();
+    Buzzer::default().deactivate();
     // Atomically set PA1 (status LED off) and PA2 (power latch on),
     // then configure PA1..PA3 as push-pull outputs.
     gpio::set_pins::<GPIOA_BASE, { PA1.bit() | PA2.bit() }>();
-    gpio::configure_moder::<
+    gpio.configure_moder::<
         GPIOA_BASE,
         { PA1.mode_mask() | PA2.mode_mask() | PA3.mode_mask() },
         { PA1.mode(PinMode::Output) | PA2.mode(PinMode::Output) | PA3.mode(PinMode::Output) },
@@ -213,8 +283,8 @@ pub fn init_loader_hardware() -> ResetCause {
     clock::init_hsi32();
 
     // PB4: TIM1_CH2 (AF3); PB5 (SWCLK) preserved and enforced at compile time.
-    gpio::configure_afrl::<GPIOB_BASE, { PB4.afr_mask() }, { PB4.afr(AF_TIM1) }>();
-    gpio::configure_moder::<
+    gpio.configure_afrl::<GPIOB_BASE, { PB4.afr_mask() }, { PB4.afr(AF_TIM1) }>();
+    gpio.configure_moder::<
         GPIOB_BASE,
         { PB4.mode_mask() },
         { PB4.mode(PinMode::AlternateFunction) },
@@ -224,19 +294,18 @@ pub fn init_loader_hardware() -> ResetCause {
     // PD1/PD6: USART1 (AF1); PD2/PD3: ADC1 (AF7 analog); PD4: WS2812 LOW.
     // PD5 (SWDIO) preserved and enforced at compile time.
     gpio::reset_pins::<GPIOD_BASE, { PD4.bit() }>();
-    gpio::configure_afrl::<
+    gpio.configure_afrl::<
         GPIOD_BASE,
         { PD1.afr_mask() | PD2.afr_mask() | PD3.afr_mask() | PD6.afr_mask() },
         { PD1.afr(AF_USART1) | PD2.afr(AF_ADC1) | PD3.afr(AF_ADC1) | PD6.afr(AF_USART1) },
     >();
-    gpio::configure_otyper::<
+    gpio.configure_otyper::<
         GPIOD_BASE,
         { PD1.bit() | PD6.bit() },
         { PD1.otype(OutputType::PushPull) | PD6.otype(OutputType::OpenDrain) },
     >();
-    gpio::configure_ospeedr::<GPIOD_BASE, { PD4.mode_mask() }, { PD4.speed(OutputSpeed::Medium) }>(
-    );
-    gpio::configure_moder::<
+    gpio.configure_ospeedr::<GPIOD_BASE, { PD4.mode_mask() }, { PD4.speed(OutputSpeed::Medium) }>();
+    gpio.configure_moder::<
         GPIOD_BASE,
         { PD1.mode_mask() | PD2.mode_mask() | PD3.mode_mask() | PD4.mode_mask() | PD6.mode_mask() },
         {
@@ -290,19 +359,19 @@ pub fn run_app() -> ! {
     let mut board = LcmBoard;
     let mut frame = [0u8; MAX_FRAME];
     let mut io = AppPeripherals {
-        button: PowerButton::new(),
-        status_led: StatusLed::new(),
-        buzzer: Buzzer::new(),
+        button: PowerButton::default(),
+        status_led: StatusLed::default(),
+        buzzer: Buzzer::default(),
         delay: SysTickDelay,
     };
 
-    let Ok(initially_pressed) = io.button.is_low();
-    let mut app = App::<BENCH_OTA>::new(initially_pressed);
+    let initially_pressed = io.button.is_active();
+    let mut app = App::<SelectedBoard, BENCH_OTA>::new(initially_pressed);
 
     app.startup_chirp(&mut board, &mut io.buzzer, &mut io.delay);
 
     loop {
-        match app.step(SELECTED_BOARD, &mut board, &mut io, &mut frame) {
+        match app.step(&mut board, &mut io, &mut frame) {
             AppStep::Continue => {}
             AppStep::Shutdown => power_off(),
             AppStep::SoftReset => system::sys_reset(),

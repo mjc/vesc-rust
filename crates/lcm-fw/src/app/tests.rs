@@ -1,6 +1,8 @@
 use super::*;
+use crate::signal::{ActiveHigh, ActiveLow};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
+use lcm_core::{Adv2, PintV};
 use vesc_protocol::seal_short_frame;
 
 struct FakePin {
@@ -108,18 +110,19 @@ fn parked_reply() -> [u8; 20] {
     frame
 }
 
-fn test_io() -> AppPeripherals<FakePin, FakePin, FakePin, FakeDelay> {
+fn test_io()
+-> AppPeripherals<ActiveLow<FakePin>, ActiveLow<FakePin>, ActiveHigh<FakePin>, FakeDelay> {
     AppPeripherals {
-        button: FakePin::new(true), // released (active-low)
-        status_led: FakePin::new(true),
-        buzzer: FakePin::new(false),
+        button: ActiveLow::new(FakePin::new(true)), // released (active-low)
+        status_led: ActiveLow::new(FakePin::new(true)),
+        buzzer: ActiveHigh::new(FakePin::new(false)),
         delay: FakeDelay::default(),
     }
 }
 
 #[test]
 fn short_click_toggles_headlights_and_standby_bar_moves() {
-    let mut app = App::<false>::new(false);
+    let mut app = App::<Adv2, false>::new(false);
     let mut plat = FakePlatform::default();
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
@@ -127,32 +130,20 @@ fn short_click_toggles_headlights_and_standby_bar_moves() {
     app.startup_chirp(&mut plat, &mut io.buzzer, &mut io.delay);
     assert_eq!(plat.pets, 1);
     assert_eq!(io.delay.total_ms, 40);
-    assert!(!io.buzzer.high);
+    assert!(!io.buzzer.inner().high);
 
     // Idle standby: headlights at 25%, first pixel lit, status LED on (active-low).
-    assert_eq!(
-        app.step(Board::Adv2, &mut plat, &mut io, &mut frame),
-        AppStep::Continue
-    );
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
     assert_eq!(plat.headlight, 25);
     assert_eq!(plat.pixels[0], [0, 32, 24]);
-    assert!(!io.status_led.high);
+    assert!(!io.status_led.inner().high);
 
     // Short press (2 ticks) then release toggles headlights off.
-    io.button.high = false;
-    assert_eq!(
-        app.step(Board::Adv2, &mut plat, &mut io, &mut frame),
-        AppStep::Continue
-    );
-    assert_eq!(
-        app.step(Board::Adv2, &mut plat, &mut io, &mut frame),
-        AppStep::Continue
-    );
-    io.button.high = true;
-    assert_eq!(
-        app.step(Board::Adv2, &mut plat, &mut io, &mut frame),
-        AppStep::Continue
-    );
+    io.button.inner_mut().high = false;
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    io.button.inner_mut().high = true;
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
     assert_eq!(plat.headlight, 0);
 }
 
@@ -163,45 +154,33 @@ fn bench_ota_reboot_frame_triggers_soft_reset_only_when_enabled() {
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
 
-    let mut prod = App::<false>::new(false);
-    assert_eq!(
-        prod.step(Board::PintV, &mut plat, &mut io, &mut frame),
-        AppStep::Continue
-    );
+    let mut prod = App::<PintV, false>::new(false);
+    assert_eq!(prod.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
 
-    let mut bench = App::<true>::new(false);
+    let mut bench = App::<PintV, true>::new(false);
     assert_eq!(
-        bench.step(Board::PintV, &mut plat, &mut io, &mut frame),
+        bench.step(&mut plat, &mut io, &mut frame),
         AppStep::SoftReset
     );
 }
 
 #[test]
 fn guarded_shutdown_requires_31_parked_samples_after_release() {
-    let mut app = App::<false>::new(false);
+    let mut app = App::<PintV, false>::new(false);
     let mut plat = FakePlatform::default();
     plat.set_reply(&parked_reply());
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
 
     // One released sample arms shutdown hold.
-    assert_eq!(
-        app.step(Board::PintV, &mut plat, &mut io, &mut frame),
-        AppStep::Continue
-    );
-    io.button.high = false;
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    io.button.inner_mut().high = false;
     for _ in 0..30 {
-        assert_eq!(
-            app.step(Board::PintV, &mut plat, &mut io, &mut frame),
-            AppStep::Continue
-        );
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
     }
-    assert_eq!(
-        app.step(Board::PintV, &mut plat, &mut io, &mut frame),
-        AppStep::Shutdown
-    );
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Shutdown);
     assert_eq!(plat.pixels, [[0; 3]; 10]);
-    assert!(!io.buzzer.high);
+    assert!(!io.buzzer.inner().high);
 }
 
 fn riding_reply(duty: u8, erpm: i16, fault: u8, brightness: [u8; 3]) -> [u8; 20] {
@@ -218,7 +197,7 @@ fn riding_reply(duty: u8, erpm: i16, fault: u8, brightness: [u8; 3]) -> [u8; 20]
 
 #[test]
 fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
-    let mut app = App::<false>::new(false);
+    let mut app = App::<PintV, false>::new(false);
     let mut plat = FakePlatform::default();
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
@@ -227,14 +206,11 @@ fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
     plat.set_reply(&riding_reply(92, -1500, 0, [80, 15, 100]));
     let mut buzzer_states = [false; 4];
     for slot in &mut buzzer_states {
-        assert_eq!(
-            app.step(Board::PintV, &mut plat, &mut io, &mut frame),
-            AppStep::Continue
-        );
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
         assert_eq!(plat.headlight, -80);
         assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
         assert_eq!(plat.pixels[9], [0, 0, 0]);
-        *slot = io.buzzer.high;
+        *slot = io.buzzer.inner().high;
     }
     // `count` is incremented before the buzzer check (1, 2, 3, 4), so `count & 2 == 0` yields [T, F, F, T].
     assert_eq!(buzzer_states, [true, false, false, true]);
@@ -242,38 +218,29 @@ fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
 
 #[test]
 fn stale_telemetry_falls_back_to_standby_bar_after_timeout() {
-    let mut app = App::<false>::new(false);
+    let mut app = App::<PintV, false>::new(false);
     let mut plat = FakePlatform::default();
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
 
     // Seed live riding telemetry first.
     plat.set_reply(&riding_reply(95, 1500, 0, [75, 15, 100]));
-    assert_eq!(
-        app.step(Board::PintV, &mut plat, &mut io, &mut frame),
-        AppStep::Continue
-    );
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
     assert_eq!(plat.headlight, 75);
     assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
 
     // Drop replies: 19 missed polls retain the last rendered telemetry.
     plat.next_reply = None;
     for _ in 0..(STALE_TIMEOUT_TICKS - 1) {
-        assert_eq!(
-            app.step(Board::PintV, &mut plat, &mut io, &mut frame),
-            AppStep::Continue
-        );
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
         assert_eq!(plat.headlight, 75);
         assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
     }
 
     // The 20th missed poll switches back to the soft standby bar and headlight level.
-    assert_eq!(
-        app.step(Board::PintV, &mut plat, &mut io, &mut frame),
-        AppStep::Continue
-    );
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
     assert_eq!(plat.headlight, STANDBY_HEADLIGHT_PCT);
-    assert!(!io.buzzer.high);
+    assert!(!io.buzzer.inner().high);
     assert_eq!(
         plat.pixels
             .iter()

@@ -7,10 +7,10 @@
 #![forbid(unsafe_code)]
 
 use crate::power::Shutdown;
-use core::convert::Infallible;
+use crate::signal::{ActiveInput, ActiveOutput};
+use core::marker::PhantomData;
 use embedded_hal::delay::DelayNs;
-use embedded_hal::digital::{InputPin, OutputPin, PinState};
-use lcm_core::{Board, Display, Lights, Link, MAX_FRAME};
+use lcm_core::{BoardProfile, Display, Lights, Link, MAX_FRAME};
 use lcm_protocol::recovery::BENCH_REBOOT_FRAME;
 
 /// Frame receive timeout per Refloat poll (`ms`).
@@ -80,9 +80,12 @@ pub enum AppStep {
 
 /// Foreground LCM application state machine.
 ///
+/// `B` is a zero-sized [`BoardProfile`] marker so LLVM monomorphizes a single
+/// board constant and strips unused Refloat poll strings and battery curves.
 /// `BENCH_OTA` is a compile-time parameter so production builds completely omit
 /// the bench-only reboot frame and unparked-fallback shutdown path.
-pub struct App<const BENCH_OTA: bool> {
+pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
+    _board: PhantomData<B>,
     link: Link,
     display: Display,
     shutdown: Shutdown,
@@ -94,12 +97,13 @@ pub struct App<const BENCH_OTA: bool> {
     last_lights: Lights,
 }
 
-impl<const BENCH_OTA: bool> App<BENCH_OTA> {
+impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     /// Create a fresh application controller seeded with the initial button state.
     #[inline(always)]
     #[must_use]
     pub fn new(initially_pressed: bool) -> Self {
         Self {
+            _board: PhantomData,
             link: Link::default(),
             display: Display::default(),
             shutdown: Shutdown::default(),
@@ -114,16 +118,16 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
 
     /// Play the brief startup chirp so boot is audible on hardware.
     #[inline(always)]
-    pub fn startup_chirp<P, B, D>(&mut self, platform: &mut P, buzzer: &mut B, delay: &mut D)
+    pub fn startup_chirp<P, Buz, D>(&mut self, platform: &mut P, buzzer: &mut Buz, delay: &mut D)
     where
         P: AppPlatform,
-        B: OutputPin<Error = Infallible>,
+        Buz: ActiveOutput,
         D: DelayNs,
     {
         platform.pet_watchdog();
-        let Ok(()) = buzzer.set_high();
+        buzzer.activate();
         delay.delay_ms(STARTUP_CHIRP_MS);
-        let Ok(()) = buzzer.set_low();
+        buzzer.deactivate();
     }
 
     #[inline(always)]
@@ -151,23 +155,19 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
     #[inline(always)]
     pub fn step<P, Btn, Led, Buz, D>(
         &mut self,
-        board: Board,
         platform: &mut P,
         io: &mut AppPeripherals<Btn, Led, Buz, D>,
         frame: &mut [u8; MAX_FRAME],
     ) -> AppStep
     where
         P: AppPlatform,
-        Btn: InputPin<Error = Infallible>,
-        Led: OutputPin<Error = Infallible>,
-        Buz: OutputPin<Error = Infallible>,
+        Btn: ActiveInput,
+        Led: ActiveOutput,
+        Buz: ActiveOutput,
         D: DelayNs,
     {
         platform.pet_watchdog();
-        // PA1 status LED is active-low: low turns it on for ticks 0..STATUS_BLINK_ON_TICKS.
-        let Ok(()) = io
-            .status_led
-            .set_state(PinState::from(self.count >= STATUS_BLINK_ON_TICKS));
+        io.status_led.set_active(self.count < STATUS_BLINK_ON_TICKS);
         // Wrap explicitly to avoid a software divider on Cortex-M0.
         self.count = if self.count == STATUS_BLINK_PERIOD_TICKS - 1 {
             0
@@ -175,7 +175,7 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             self.count + 1
         };
 
-        let req = self.link.request(board);
+        let req = self.link.request(B::BOARD);
         let rx_len = platform.exchange_frame(req, frame, POLL_TIMEOUT_MS);
         let reply = if let Some(n) = rx_len
             && let Some(bytes) = frame.get(..n)
@@ -191,13 +191,14 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             None
         };
 
-        let Ok(btn) = io.button.is_low();
+        let btn = io.button.is_active();
         self.update_button(btn);
 
         let telemetry = match reply {
             Some(Some(t)) => {
                 self.stale = 0;
-                self.display.render_into(board, &t, &mut self.last_lights);
+                self.display
+                    .render_into(B::BOARD, &t, &mut self.last_lights);
                 Some(t)
             }
             Some(None) => {
@@ -218,9 +219,9 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             self.shutdown.sample_parked(btn, BENCH_OTA)
         };
         if should_off {
-            let Ok(()) = io.buzzer.set_high();
+            io.buzzer.activate();
             io.delay.delay_ms(SHUTDOWN_CHIRP_MS);
-            let Ok(()) = io.buzzer.set_low();
+            io.buzzer.deactivate();
             self.last_lights.pixels = [[0; 3]; 10];
             platform.show_pixels(&self.last_lights.pixels);
             return AppStep::Shutdown;
@@ -234,9 +235,8 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             };
             platform.set_headlights(hl);
             platform.show_pixels(&self.last_lights.pixels);
-            let Ok(()) = io.buzzer.set_state(PinState::from(
-                self.last_lights.alarm && (self.count & ALARM_BUZZER_MASK == 0),
-            ));
+            io.buzzer
+                .set_active(self.last_lights.alarm && (self.count & ALARM_BUZZER_MASK == 0));
         } else {
             // No Refloat telemetry yet (idle / bench): soft standby bar + click-toggleable headlights.
             platform.set_headlights(if self.lights_on {
@@ -247,7 +247,7 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             let mut bar = [[0u8; 3]; 10];
             Self::set_standby_pixel(self.count, &mut bar);
             platform.show_pixels(&bar);
-            let Ok(()) = io.buzzer.set_low();
+            io.buzzer.deactivate();
         }
 
         io.delay.delay_ms(LOOP_DELAY_MS);

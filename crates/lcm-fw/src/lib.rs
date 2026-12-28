@@ -1,8 +1,8 @@
 //! Community HK32F030MF4P6 Light Control Module (LCM) firmware.
 //!
-//! All library code ([`Module`], [`app`], [`power`], and the `thumbv6m-none-eabi`
-//! `board` layer) is `#![forbid(unsafe_code)]`; bare-metal MMIO and Cortex-M0
-//! primitives are encapsulated inside [`hk32f030m`].
+//! All library code ([`Module`], [`app`], [`power`], [`signal`], and the
+//! `thumbv6m-none-eabi` `board` layer) is `#![forbid(unsafe_code)]`; bare-metal
+//! MMIO and Cortex-M0 primitives are encapsulated inside [`hk32f030m`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -13,6 +13,8 @@ pub mod app;
 pub mod module;
 /// Conservative power-off policy for the LCM application.
 pub mod power;
+/// Zero-sized electrical polarity wrappers (`ActiveLow` / `ActiveHigh`).
+pub mod signal;
 
 /// Bare-metal PintV / ADV2 LCM board support package (HK32F030MF4P6).
 #[cfg(all(target_os = "none", feature = "pintv"))]

@@ -22,6 +22,65 @@ pub enum Board {
     Adv2,
 }
 
+/// Compile-time board profile marker.
+///
+/// Carrying the board as a zero-sized type parameter (for example
+/// `App<Adv2, BENCH_OTA>`) guarantees LLVM monomorphizes a single board
+/// constant at compile time, stripping unused Refloat poll strings and
+/// battery curves from Cortex-M0 firmware images.
+pub trait BoardProfile: Copy + Default {
+    /// Runtime [`Board`] identifier for this compile-time profile.
+    const BOARD: Board;
+}
+
+/// PintV compile-time board profile (15S VTC6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PintV;
+
+impl BoardProfile for PintV {
+    const BOARD: Board = Board::PintV;
+}
+
+/// XRV compile-time board profile (15S VTC6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Xrv;
+
+impl BoardProfile for Xrv {
+    const BOARD: Board = Board::Xrv;
+}
+
+/// GTV compile-time board profile (18S P42A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gtv;
+
+impl BoardProfile for Gtv {
+    const BOARD: Board = Board::Gtv;
+}
+
+/// Original ADV compile-time board profile (20S P42A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdvP42a;
+
+impl BoardProfile for AdvP42a {
+    const BOARD: Board = Board::AdvP42a;
+}
+
+/// Original ADV compile-time board profile (20S DG40).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdvDg40;
+
+impl BoardProfile for AdvDg40 {
+    const BOARD: Board = Board::AdvDg40;
+}
+
+/// ADV2 compile-time board profile (20S 50S).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Adv2;
+
+impl BoardProfile for Adv2 {
+    const BOARD: Board = Board::Adv2;
+}
+
 mod display;
 pub use display::{Display, Lights};
 mod wire;
@@ -69,5 +128,27 @@ impl Board {
             pct += 10;
         }
         100
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_profile_zsts_are_zero_sized_and_map_to_board_variants() {
+        assert_eq!(core::mem::size_of::<PintV>(), 0);
+        assert_eq!(core::mem::size_of::<Xrv>(), 0);
+        assert_eq!(core::mem::size_of::<Gtv>(), 0);
+        assert_eq!(core::mem::size_of::<AdvP42a>(), 0);
+        assert_eq!(core::mem::size_of::<AdvDg40>(), 0);
+        assert_eq!(core::mem::size_of::<Adv2>(), 0);
+
+        assert_eq!(PintV::BOARD, Board::PintV);
+        assert_eq!(Xrv::BOARD, Board::Xrv);
+        assert_eq!(Gtv::BOARD, Board::Gtv);
+        assert_eq!(AdvP42a::BOARD, Board::AdvP42a);
+        assert_eq!(AdvDg40::BOARD, Board::AdvDg40);
+        assert_eq!(Adv2::BOARD, Board::Adv2);
     }
 }
