@@ -20,7 +20,14 @@ fn stock_poll_is_big_endian_and_preserves_handtest() {
     let Ok(Reply::Sample(t)) = decode(&RUN) else {
         panic!()
     };
-    assert_eq!(t.source, Source::Refloat);
+    assert_eq!(
+        t.source,
+        Source::Refloat {
+            state: lcm_core::RefloatState::Running,
+            handtest: true,
+            brightness: Some([90, 15, 50]),
+        }
+    );
     assert_eq!(
         t.motion,
         Motion::Riding {
@@ -29,9 +36,8 @@ fn stock_poll_is_big_endian_and_preserves_handtest() {
         }
     );
     assert_eq!((t.erpm, t.input_centiamps, t.decivolts), (-1234, -700, 600));
-    assert!(t.handtest);
     assert_eq!(t.pads, 3);
-    assert_eq!(t.brightness, Some([90, 15, 50]));
+    assert_eq!(t.brightness(), Some([90, 15, 50]));
     assert_eq!(decode(&DISABLED), Ok(Reply::Disabled));
 }
 
@@ -279,11 +285,15 @@ fn low_pack_remains_visible_on_a_quiet_ride() {
 fn receive_parked_matches_full_receive_validation_and_fallback() {
     fn is_parked(t: Option<&lcm_core::Telemetry>) -> bool {
         t.is_some_and(|s| {
-            s.source == Source::Refloat
-                && matches!(s.motion, Motion::Parked { .. })
-                && s.state.is_some_and(|st| matches!(st.as_u8(), 6..=13 | 15))
+            matches!(
+                s.source,
+                Source::Refloat {
+                    state,
+                    handtest: false,
+                    ..
+                } if matches!(state.as_u8(), 6..=13 | 15)
+            ) && matches!(s.motion, Motion::Parked { .. })
                 && s.pads == 0
-                && !s.handtest
                 && s.erpm.unsigned_abs() <= 10
                 && s.input_centiamps.unsigned_abs() <= 100
         })

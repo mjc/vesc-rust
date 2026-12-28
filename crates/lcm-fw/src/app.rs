@@ -179,9 +179,20 @@ struct ButtonSample {
     short_click: bool,
 }
 
+/// Press-duration state distinguishing short clicks from shutdown holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ButtonState {
+    /// Held across boot or past `SHORT_CLICK_MAX_TICKS`; wait for a release.
+    WaitRelease,
+    /// Released and ready to observe a fresh press.
+    Idle,
+    /// Actively pressed for `1..SHORT_CLICK_MAX_TICKS` consecutive ticks.
+    Pressed(u8),
+}
+
 /// Debounces press duration to distinguish short clicks from shutdown holds.
 struct ButtonTracker {
-    hold_ticks: u8,
+    state: ButtonState,
 }
 
 impl Default for ButtonTracker {
@@ -194,84 +205,100 @@ impl Default for ButtonTracker {
 impl ButtonTracker {
     #[inline(always)]
     const fn new() -> Self {
-        // Start saturated so a button already held across boot cannot emit a
-        // short click when released on ticks 1..SHORT_CLICK_MAX_TICKS.
+        // Start in `WaitRelease` so a button already held across boot cannot
+        // emit a short click when released on ticks 1..SHORT_CLICK_MAX_TICKS.
         Self {
-            hold_ticks: SHORT_CLICK_MAX_TICKS,
+            state: ButtonState::WaitRelease,
         }
     }
 
     #[inline(always)]
     fn sample(&mut self, pressed: bool) -> ButtonSample {
-        // A click requires observing a release (resetting `hold_ticks` to 0)
-        // followed by `1..SHORT_CLICK_MAX_TICKS` pressed ticks and release.
-        if pressed {
-            self.hold_ticks = self.hold_ticks.saturating_add(1);
-            return ButtonSample {
-                pressed: true,
-                short_click: false,
+        let short_click = if pressed {
+            self.state = match self.state {
+                ButtonState::Idle => ButtonState::Pressed(1),
+                ButtonState::Pressed(ticks) if ticks + 1 < SHORT_CLICK_MAX_TICKS => {
+                    ButtonState::Pressed(ticks + 1)
+                }
+                ButtonState::WaitRelease | ButtonState::Pressed(_) => ButtonState::WaitRelease,
             };
-        }
-        let short_click = (1..SHORT_CLICK_MAX_TICKS).contains(&self.hold_ticks);
-        self.hold_ticks = 0;
+            false
+        } else {
+            let clicked = match self.state {
+                ButtonState::Pressed(_) => true,
+                ButtonState::WaitRelease | ButtonState::Idle => false,
+            };
+            self.state = ButtonState::Idle;
+            clicked
+        };
         ButtonSample {
-            pressed: false,
+            pressed,
             short_click,
         }
     }
 }
 
-/// Retains the most recently rendered [`Lights`] in place until telemetry goes stale.
-struct TelemetryCache {
-    stale: u8,
-    fault_active: bool,
-    last_lights: Lights,
+/// Freshness state of [`TelemetryCache`], tying `fault_active` strictly to fresh samples.
+#[derive(Clone, Copy, Default)]
+enum CacheFreshness {
+    #[default]
+    Standby,
+    Fresh {
+        misses: u8,
+        fault_active: bool,
+    },
 }
 
-impl Default for TelemetryCache {
-    fn default() -> Self {
-        Self {
-            stale: STALE_TIMEOUT_TICKS,
-            fault_active: false,
-            last_lights: Lights::default(),
-        }
-    }
+/// Retains the most recently rendered [`Lights`] in place until telemetry goes stale.
+#[derive(Default)]
+struct TelemetryCache {
+    freshness: CacheFreshness,
+    last_lights: Lights,
 }
 
 impl TelemetryCache {
     #[inline(always)]
     fn record_sample(&mut self, display: &mut Display, board: Board, sample: &Telemetry) {
-        self.stale = 0;
-        self.fault_active = sample.fault != 0;
+        self.freshness = CacheFreshness::Fresh {
+            misses: 0,
+            fault_active: sample.fault != 0,
+        };
         display.render_into(board, sample, &mut self.last_lights);
     }
 
     #[inline(always)]
     fn record_disabled(&mut self) {
-        // `stale == STALE_TIMEOUT_TICKS` makes `output()` overwrite `last_lights` with standby lighting.
-        self.stale = STALE_TIMEOUT_TICKS;
-        self.fault_active = false;
+        self.freshness = CacheFreshness::Standby;
     }
 
     #[inline(always)]
     fn record_miss(&mut self) {
-        self.stale = self.stale.saturating_add(1).min(STALE_TIMEOUT_TICKS);
+        if let CacheFreshness::Fresh { misses, .. } = &mut self.freshness {
+            let next = *misses + 1;
+            if next >= STALE_TIMEOUT_TICKS {
+                self.freshness = CacheFreshness::Standby;
+            } else {
+                *misses = next;
+            }
+        }
     }
 
     #[inline(always)]
     fn output(&mut self, clock: &StatusClock) -> (&Lights, bool) {
-        if self.stale >= STALE_TIMEOUT_TICKS {
-            // No fresh telemetry (initial, disabled, or 20 consecutive misses):
-            // write soft standby bar and headlight level in place.
-            self.fault_active = false;
-            self.last_lights.headlight = STANDBY_HEADLIGHT_PCT;
-            self.last_lights.alarm = false;
-            self.last_lights.pixels.as_flattened_mut().fill(0);
-            if let Some(pixel) = self.last_lights.pixels.get_mut(clock.standby_pixel_index()) {
-                *pixel = STANDBY_PIXEL_RGB;
+        match self.freshness {
+            CacheFreshness::Fresh { fault_active, .. } => (&self.last_lights, fault_active),
+            CacheFreshness::Standby => {
+                // No fresh telemetry (initial, disabled, or 20 consecutive misses):
+                // write soft standby bar and headlight level in place.
+                self.last_lights.headlight = STANDBY_HEADLIGHT_PCT;
+                self.last_lights.alarm = false;
+                self.last_lights.pixels.as_flattened_mut().fill(0);
+                if let Some(pixel) = self.last_lights.pixels.get_mut(clock.standby_pixel_index()) {
+                    *pixel = STANDBY_PIXEL_RGB;
+                }
+                (&self.last_lights, false)
             }
         }
-        (&self.last_lights, self.fault_active)
     }
 
     #[inline(always)]
@@ -375,38 +402,35 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         frame: &mut [u8; MAX_FRAME],
     ) -> Result<ShutdownEvidence, AppStep> {
         let req = self.link.request(B::BOARD);
-        let Some(bytes) = platform
+        if let Some(bytes) = platform
             .exchange_frame(req, frame, POLL_TIMEOUT_MS)
             .and_then(|n| frame.get(..n))
-        else {
-            self.cache.record_miss();
-            return Ok(ShutdownEvidence::Missing);
-        };
-        if BENCH_OTA
-            && bytes.len() == BENCH_REBOOT_FRAME.len()
-            && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
         {
-            return Err(AppStep::SoftReset);
+            if BENCH_OTA
+                && bytes.len() == BENCH_REBOOT_FRAME.len()
+                && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
+            {
+                return Err(AppStep::SoftReset);
+            }
+            match self.link.receive(bytes) {
+                Ok(Some(ref sample)) => {
+                    self.cache
+                        .record_sample(&mut self.display, B::BOARD, sample);
+                    return Ok(if sample.is_safe_parked_for_shutdown() {
+                        ShutdownEvidence::Parked
+                    } else {
+                        ShutdownEvidence::Unsafe
+                    });
+                }
+                Ok(None) => {
+                    self.cache.record_disabled();
+                    return Ok(ShutdownEvidence::Missing);
+                }
+                Err(_) => {}
+            }
         }
-        match self.link.receive(bytes) {
-            Ok(Some(ref sample)) => {
-                self.cache
-                    .record_sample(&mut self.display, B::BOARD, sample);
-                Ok(if sample.is_safe_parked_for_shutdown() {
-                    ShutdownEvidence::Parked
-                } else {
-                    ShutdownEvidence::Unsafe
-                })
-            }
-            Ok(None) => {
-                self.cache.record_disabled();
-                Ok(ShutdownEvidence::Missing)
-            }
-            Err(_) => {
-                self.cache.record_miss();
-                Ok(ShutdownEvidence::Missing)
-            }
-        }
+        self.cache.record_miss();
+        Ok(ShutdownEvidence::Missing)
     }
 
     /// Play the brief startup chirp so boot is audible on hardware.

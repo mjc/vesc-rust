@@ -76,7 +76,7 @@ struct Brightness {
 
 impl Brightness {
     #[inline(always)]
-    fn from_telemetry(raw: Option<[u8; 3]>) -> Self {
+    fn from_raw(raw: Option<[u8; 3]>) -> Self {
         let [ride, idle, bar] = raw.unwrap_or(DEFAULT_BRIGHTNESS);
         Self {
             ride: ride.min(100),
@@ -145,9 +145,7 @@ fn paint_gauge(
 ) {
     let rgb = color.to_rgb(intensity);
     pixels.iter_mut().take(count).for_each(|p| *p = rgb);
-    if lead_q16 != 0
-        && let Some(lead) = pixels.get_mut(count)
-    {
+    if let Some(lead) = pixels.get_mut(count).filter(|_| lead_q16 != 0) {
         *lead = rgb.map(|c| scale_q16_nonzero(c, lead_q16));
     }
 }
@@ -245,6 +243,17 @@ const fn is_parked(motion: Motion) -> bool {
     }
 }
 
+/// Return the non-zero footpad fade scale when a footpad indicator should override
+/// the battery bar.
+#[inline(always)]
+fn active_footpad_scale(t: &Telemetry, bar_intensity: u8) -> Option<u8> {
+    if t.pads == 0 {
+        return None;
+    }
+    let scale = footpad_fade_scale(t.motion, t.erpm)?;
+    (scale_channel(bar_intensity, scale) > 0).then_some(scale)
+}
+
 /// Select the highest-priority status-bar pattern for one telemetry sample.
 #[inline(always)]
 fn classify_bar(board: Board, t: &Telemetry, bar_intensity: u8) -> BarPattern {
@@ -255,8 +264,10 @@ fn classify_bar(board: Board, t: &Telemetry, bar_intensity: u8) -> BarPattern {
             color: BarColor::Red,
         };
     }
-    if let Motion::Riding { duty, .. } = t.motion
-        && duty >= DUTY_BAR_MIN
+    if let Motion::Riding {
+        duty: duty @ DUTY_BAR_MIN..,
+        ..
+    } = t.motion
     {
         return BarPattern::Gauge {
             count: usize::from(div_by_10(duty.min(100))),
@@ -268,12 +279,9 @@ fn classify_bar(board: Board, t: &Telemetry, bar_intensity: u8) -> BarPattern {
             },
         };
     }
-    if t.pads != 0
-        && let Some(scale) = footpad_fade_scale(t.motion, t.erpm)
-        && scale_channel(bar_intensity, scale) > 0
-    {
+    if let Some(scale) = active_footpad_scale(t, bar_intensity) {
         let color = match t.source {
-            Source::Refloat => BarColor::Teal,
+            Source::Refloat { .. } => BarColor::Teal,
             Source::Vesc => BarColor::Blue,
         };
         return BarPattern::Footpads {
@@ -317,7 +325,7 @@ impl Display {
     /// 32-byte [`Lights`] struct by value on stack-constrained targets.
     #[inline(never)]
     pub fn render_into(&mut self, board: Board, t: &Telemetry, out: &mut Lights) {
-        let brightness = Brightness::from_telemetry(t.brightness);
+        let brightness = Brightness::from_raw(t.brightness());
         *out = Lights::default();
         let (headlight, duty) = self.update_headlight(t, brightness);
         out.headlight = headlight;
@@ -361,18 +369,23 @@ mod tests {
     use super::*;
     use crate::RefloatState;
 
+    fn refloat_source(brightness: Option<[u8; 3]>) -> Source {
+        Source::Refloat {
+            state: RefloatState::FaultStartup,
+            handtest: false,
+            brightness,
+        }
+    }
+
     fn sample(motion: Motion) -> Telemetry {
         Telemetry {
-            source: Source::Refloat,
+            source: refloat_source(Some([80, 20, 50])),
             motion,
-            state: Some(RefloatState::FaultStartup),
             pads: 0,
-            handtest: false,
             fault: 0,
             erpm: 0,
             input_centiamps: 0,
             decivolts: 600,
-            brightness: Some([80, 20, 50]),
         }
     }
 
@@ -403,7 +416,7 @@ mod tests {
         for v in 0..=u8::MAX {
             assert_eq!(div_by_10(v), v / 10);
             assert_eq!(div_by_3(v), v / 3);
-            let bar = Brightness::from_telemetry(Some([80, 20, v])).bar_intensity;
+            let bar = Brightness::from_raw(Some([80, 20, v])).bar_intensity;
             assert_eq!(bar, ((u16::from(v.min(100)) * 255) / 100) as u8);
             assert_eq!(scale_channel(v, 0), 0);
             assert_eq!(scale_channel(v, 255), v);
@@ -415,7 +428,7 @@ mod tests {
 
     #[test]
     fn classify_bar_respects_priority_order() {
-        let bar_intensity = Brightness::from_telemetry(Some([80, 20, 50])).bar_intensity;
+        let bar_intensity = Brightness::from_raw(Some([80, 20, 50])).bar_intensity;
         let mut t = sample(Motion::Riding {
             duty: 95,
             inverted: false,
@@ -470,7 +483,7 @@ mod tests {
     fn fractional_battery_bar_and_three_color_ramp() {
         let mut display = Display::default();
         let bar = 100u8;
-        let intensity = Brightness::from_telemetry(Some([80, 20, bar])).bar_intensity;
+        let intensity = Brightness::from_raw(Some([80, 20, bar])).bar_intensity;
         assert_eq!(intensity, 255);
 
         for pct in [0u8, 1, 15, 20, 25, 40, 45, 99, 100] {
@@ -478,7 +491,7 @@ mod tests {
 
             let mut parked = sample(Motion::Parked { pitch: 0 });
             parked.decivolts = dv;
-            parked.brightness = Some([80, 20, bar]);
+            parked.source = refloat_source(Some([80, 20, bar]));
             let parked_lights = display.render(Board::PintV, &parked);
 
             let expected_color = if pct <= 20 {
@@ -513,7 +526,7 @@ mod tests {
                 inverted: false,
             });
             riding.decivolts = dv;
-            riding.brightness = Some([80, 20, bar]);
+            riding.source = refloat_source(Some([80, 20, bar]));
             let riding_lights = display.render(Board::PintV, &riding);
             if pct > 40 {
                 assert_eq!(
@@ -532,18 +545,21 @@ mod tests {
     #[test]
     fn footpads_use_teal_for_refloat_and_blue_for_vesc_for_each_zone() {
         let mut display = Display::default();
-        let intensity = 255u8;
+        let refloat_intensity = Brightness::from_raw(Some([80, 20, 100])).bar_intensity;
+        let vesc_intensity = Brightness::from_raw(None).bar_intensity;
 
         for (source, rgb) in [
-            (Source::Refloat, [0, intensity, intensity]),
-            (Source::Vesc, [0, 0, intensity]),
+            (
+                refloat_source(Some([80, 20, 100])),
+                [0, refloat_intensity, refloat_intensity],
+            ),
+            (Source::Vesc, [0, 0, vesc_intensity]),
         ] {
             for (pads, left, right) in [(1u8, true, false), (2, false, true), (3, true, true)] {
                 let mut t = sample(Motion::Parked { pitch: 0 });
                 t.source = source;
                 t.pads = pads;
                 t.erpm = 1000; // Parked footpads stay full intensity regardless of ERPM.
-                t.brightness = Some([80, 20, 100]);
                 let lights = display.render(Board::PintV, &t);
                 assert_eq!(
                     lights.pixels[..5],
@@ -563,7 +579,7 @@ mod tests {
     fn riding_footpads_fade_with_erpm_and_fall_through_to_battery_bar() {
         let mut display = Display::default();
         let bar_pct = 100u8;
-        let intensity = Brightness::from_telemetry(Some([80, 20, bar_pct])).bar_intensity;
+        let intensity = Brightness::from_raw(Some([80, 20, bar_pct])).bar_intensity;
         let low_dv = dv_for_percent(Board::PintV, 15);
 
         let cases = [
@@ -584,11 +600,10 @@ mod tests {
                 duty: 20,
                 inverted: false,
             });
-            t.source = Source::Refloat;
+            t.source = refloat_source(Some([80, 20, bar_pct]));
             t.pads = 0b11;
             t.erpm = erpm;
             t.decivolts = low_dv;
-            t.brightness = Some([80, 20, bar_pct]);
             let lights = display.render(Board::PintV, &t);
 
             match expected_scale {
@@ -614,11 +629,10 @@ mod tests {
             duty: 20,
             inverted: false,
         });
-        dim.source = Source::Refloat;
+        dim.source = refloat_source(Some([80, 20, 2])); // bar_intensity=5, scale_channel(5, 28) == 0
         dim.pads = 0b11;
         dim.erpm = 450; // step=8, scale=28
         dim.decivolts = low_dv;
-        dim.brightness = Some([80, 20, 2]); // bar_intensity=5, scale_channel(5, 28) == 0
         let dim_lights = display.render(Board::PintV, &dim);
         assert_eq!(dim_lights.pixels[0], [5, 0, 0]);
         assert_eq!(dim_lights.pixels[1], [2, 0, 0]);

@@ -1,16 +1,17 @@
 use super::*;
 use lcm_core::{Motion, RefloatState, Source};
 const IDLE: Telemetry = Telemetry {
-    source: Source::Refloat,
+    source: Source::Refloat {
+        state: RefloatState::FaultStartup,
+        handtest: false,
+        brightness: None,
+    },
     motion: Motion::Parked { pitch: 0 },
-    state: Some(RefloatState::FaultStartup),
     pads: 0,
-    handtest: false,
     fault: 0,
     erpm: 0,
     input_centiamps: 0,
     decivolts: 600,
-    brightness: None,
 };
 
 #[test]
@@ -31,11 +32,19 @@ fn unsafe_or_missing_sample_cancels_until_released() {
     for bad in [
         None,
         Some(Telemetry {
-            state: Some(RefloatState::Running),
+            source: Source::Refloat {
+                state: RefloatState::Running,
+                handtest: false,
+                brightness: None,
+            },
             ..IDLE
         }),
         Some(Telemetry {
-            state: Some(RefloatState::Charging),
+            source: Source::Refloat {
+                state: RefloatState::Charging,
+                handtest: false,
+                brightness: None,
+            },
             ..IDLE
         }),
         Some(Telemetry {
@@ -49,7 +58,11 @@ fn unsafe_or_missing_sample_cancels_until_released() {
             ..IDLE
         }),
         Some(Telemetry {
-            handtest: true,
+            source: Source::Refloat {
+                state: RefloatState::FaultStartup,
+                handtest: true,
+                brightness: None,
+            },
             ..IDLE
         }),
         Some(Telemetry {

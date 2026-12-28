@@ -56,23 +56,26 @@ impl Shutdown {
 
     /// Require a released button followed by 31 fresh parked samples.
     pub fn sample_parked(&mut self, pressed: bool, parked: bool) -> bool {
-        if !pressed {
-            self.hold = ShutdownHold::Armed { held_samples: 0 };
-            return false;
+        match (self.hold, pressed, parked) {
+            (_, false, _) => {
+                self.hold = ShutdownHold::Armed { held_samples: 0 };
+                false
+            }
+            (_, true, false) => {
+                self.hold = ShutdownHold::Disarmed;
+                false
+            }
+            (ShutdownHold::Disarmed, true, true) => false,
+            (ShutdownHold::Armed { held_samples }, true, true) => {
+                let next = held_samples + 1;
+                if next >= SHUTDOWN_HOLD_SAMPLES {
+                    true
+                } else {
+                    self.hold = ShutdownHold::Armed { held_samples: next };
+                    false
+                }
+            }
         }
-        if !parked {
-            self.hold = ShutdownHold::Disarmed;
-            return false;
-        }
-        let ShutdownHold::Armed { held_samples } = self.hold else {
-            return false;
-        };
-        let next = held_samples + 1;
-        if next >= SHUTDOWN_HOLD_SAMPLES {
-            return true;
-        }
-        self.hold = ShutdownHold::Armed { held_samples: next };
-        false
     }
 
     /// Require a released button followed by 31 fresh parked samples.
