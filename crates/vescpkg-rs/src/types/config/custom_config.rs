@@ -920,7 +920,10 @@ pub(super) fn finite_i16(value: f32) -> Option<i16> {
 /// let image = CustomConfigImage::from_raw_bytes([0]);
 /// assert_eq!(OUT_OF_RANGE.read(&image), None);
 /// ```
-#[deprecated(note = "use `#[derive(VescConfig)]` with `CustomConfigCodec` instead")]
+#[deprecated(
+    since = "0.1.0",
+    note = "use `#[derive(VescConfig)]` with `CustomConfigCodec` instead"
+)]
 #[macro_export]
 macro_rules! generated_custom_config_field {
     ($field:ty, len: $len:expr, offset: $offset:expr) => {
@@ -948,7 +951,10 @@ macro_rules! set_custom_config_fields {
 /// The package keeps its field names, semantic types, offsets, scales, and any
 /// final value mapping in one declarative list. Invalid generated offsets read
 /// as the semantic type's default, matching inert field descriptors.
-#[deprecated(note = "use `#[derive(VescConfig)]` with `CustomConfigCodec` instead")]
+#[deprecated(
+    since = "0.1.0",
+    note = "use `#[derive(VescConfig)]` with `CustomConfigCodec` instead"
+)]
 #[macro_export]
 macro_rules! generated_custom_config_view {
     (
@@ -993,7 +999,10 @@ macro_rules! generated_custom_config_view {
 }
 
 /// Define typed generated fields inside an existing custom-config image impl.
-#[deprecated(note = "use `#[derive(VescConfig)]` with `CustomConfigCodec` instead")]
+#[deprecated(
+    since = "0.1.0",
+    note = "use `#[derive(VescConfig)]` with `CustomConfigCodec` instead"
+)]
 #[macro_export]
 macro_rules! generated_custom_config_image_fields {
     (

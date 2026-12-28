@@ -467,6 +467,7 @@ mod tests {
         SerialPortInfo {
             port_name: port_name.to_owned(),
             port_type: SerialPortType::UsbPort(UsbPortInfo {
+                interface: None,
                 vid,
                 pid,
                 serial_number: None,

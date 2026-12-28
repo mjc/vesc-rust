@@ -789,97 +789,6 @@ impl<T> DeferredPersistence<T> {
     }
 }
 
-#[cfg(test)]
-mod deferred_persistence_revision_tests {
-    use super::*;
-
-    #[test]
-    fn revisions_wrap_without_changing_write_completion_semantics() {
-        let mut state = DeferredPersistence {
-            requested_revision: u32::MAX,
-            ..DeferredPersistence::default()
-        };
-
-        state.request(11);
-        assert_eq!(state.requested_revision(), 0);
-        let BeginWrite::Started { value, token } = state.begin_pending() else {
-            panic!("pending write")
-        };
-        assert_eq!(value, 11);
-        assert_eq!(state.finish(token, WriteOutcome::Stored), Ok(()));
-        assert_eq!(state.stored_revision(), Some(0));
-        assert_eq!(state.status(), DeferredPersistenceStatus::Clean);
-    }
-
-    #[test]
-    fn stale_token_does_not_complete_an_active_write() {
-        let mut state = DeferredPersistence::default();
-        state.request(11);
-        let BeginWrite::Started { token, .. } = state.begin_pending() else {
-            panic!("pending write")
-        };
-        let outdated_token = WriteToken {
-            revision: token.revision,
-            instance_id: token.instance_id,
-            generation: token.generation.wrapping_add(1),
-        };
-
-        assert_eq!(
-            state.finish(outdated_token, WriteOutcome::Stored),
-            Err(StaleWriteToken)
-        );
-        assert_eq!(state.status(), DeferredPersistenceStatus::Writing);
-        assert_eq!(state.finish(token, WriteOutcome::Stored), Ok(()));
-        assert_eq!(state.stored_revision(), Some(1));
-    }
-
-    #[test]
-    fn token_from_another_persistence_instance_is_rejected() {
-        let mut first = DeferredPersistence::default();
-        let mut second = DeferredPersistence::default();
-        first.request(11);
-        second.request(22);
-        let BeginWrite::Started {
-            token: first_token, ..
-        } = first.begin_pending()
-        else {
-            panic!("first pending write")
-        };
-        let BeginWrite::Started {
-            token: second_token,
-            ..
-        } = second.begin_pending()
-        else {
-            panic!("second pending write")
-        };
-
-        assert_eq!(
-            second.finish(first_token, WriteOutcome::Stored),
-            Err(StaleWriteToken)
-        );
-        assert_eq!(second.status(), DeferredPersistenceStatus::Writing);
-        assert_eq!(second.finish(second_token, WriteOutcome::Stored), Ok(()));
-        assert_eq!(second.stored_revision(), Some(1));
-    }
-
-    #[test]
-    fn stale_read_generation_does_not_release_the_active_read() {
-        let mut state = DeferredPersistence::<u32>::default();
-        let BeginRead::Started(token) = state.begin_read() else {
-            panic!("idle read should start")
-        };
-        let stale_token = ReadToken {
-            instance_id: token.instance_id,
-            generation: token.generation.wrapping_add(1),
-        };
-
-        assert_eq!(state.finish_read(stale_token), Err(StaleReadToken));
-        assert!(state.is_reading());
-        assert_eq!(state.finish_read(token), Ok(()));
-        assert!(!state.is_busy());
-    }
-}
-
 /// Firmware-backed package custom-EEPROM capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustomEeprom {
@@ -1417,5 +1326,96 @@ impl<'effects> Eeprom<'effects> {
         image: &[u8; N],
     ) -> Result<(), EepromError> {
         self.write_bytes_at(start, image)
+    }
+}
+
+#[cfg(test)]
+mod deferred_persistence_revision_tests {
+    use super::*;
+
+    #[test]
+    fn revisions_wrap_without_changing_write_completion_semantics() {
+        let mut state = DeferredPersistence {
+            requested_revision: u32::MAX,
+            ..DeferredPersistence::default()
+        };
+
+        state.request(11);
+        assert_eq!(state.requested_revision(), 0);
+        let BeginWrite::Started { value, token } = state.begin_pending() else {
+            panic!("pending write")
+        };
+        assert_eq!(value, 11);
+        assert_eq!(state.finish(token, WriteOutcome::Stored), Ok(()));
+        assert_eq!(state.stored_revision(), Some(0));
+        assert_eq!(state.status(), DeferredPersistenceStatus::Clean);
+    }
+
+    #[test]
+    fn stale_token_does_not_complete_an_active_write() {
+        let mut state = DeferredPersistence::default();
+        state.request(11);
+        let BeginWrite::Started { token, .. } = state.begin_pending() else {
+            panic!("pending write")
+        };
+        let outdated_token = WriteToken {
+            revision: token.revision,
+            instance_id: token.instance_id,
+            generation: token.generation.wrapping_add(1),
+        };
+
+        assert_eq!(
+            state.finish(outdated_token, WriteOutcome::Stored),
+            Err(StaleWriteToken)
+        );
+        assert_eq!(state.status(), DeferredPersistenceStatus::Writing);
+        assert_eq!(state.finish(token, WriteOutcome::Stored), Ok(()));
+        assert_eq!(state.stored_revision(), Some(1));
+    }
+
+    #[test]
+    fn token_from_another_persistence_instance_is_rejected() {
+        let mut first = DeferredPersistence::default();
+        let mut second = DeferredPersistence::default();
+        first.request(11);
+        second.request(22);
+        let BeginWrite::Started {
+            token: first_token, ..
+        } = first.begin_pending()
+        else {
+            panic!("first pending write")
+        };
+        let BeginWrite::Started {
+            token: second_token,
+            ..
+        } = second.begin_pending()
+        else {
+            panic!("second pending write")
+        };
+
+        assert_eq!(
+            second.finish(first_token, WriteOutcome::Stored),
+            Err(StaleWriteToken)
+        );
+        assert_eq!(second.status(), DeferredPersistenceStatus::Writing);
+        assert_eq!(second.finish(second_token, WriteOutcome::Stored), Ok(()));
+        assert_eq!(second.stored_revision(), Some(1));
+    }
+
+    #[test]
+    fn stale_read_generation_does_not_release_the_active_read() {
+        let mut state = DeferredPersistence::<u32>::default();
+        let BeginRead::Started(token) = state.begin_read() else {
+            panic!("idle read should start")
+        };
+        let stale_token = ReadToken {
+            instance_id: token.instance_id,
+            generation: token.generation.wrapping_add(1),
+        };
+
+        assert_eq!(state.finish_read(stale_token), Err(StaleReadToken));
+        assert!(state.is_reading());
+        assert_eq!(state.finish_read(token), Ok(()));
+        assert!(!state.is_busy());
     }
 }

@@ -810,21 +810,18 @@ impl AxisMahony {
                 yaw.angular_velocity(),
             ]
         });
-        Self::measured_gravity(acceleration).map_or_else(
-            || gyro,
-            |(accel_norm, measured_gravity)| {
-                let confidence =
-                    self.accel_confidence(accel_norm, acceleration_smoothing, confidence_falloff);
-                let [gx, gy, gz] = gyro;
-                let [ex, ey, ez] = self.accel_error(measured_gravity);
-                let [kx, ky, kz] = self.feedback_gains(confidence);
-                [
-                    gx + AngularVelocity::from_radians_per_second(kx * ex),
-                    gy + AngularVelocity::from_radians_per_second(ky * ey),
-                    gz + AngularVelocity::from_radians_per_second(kz * ez),
-                ]
-            },
-        )
+        Self::measured_gravity(acceleration).map_or(gyro, |(accel_norm, measured_gravity)| {
+            let confidence =
+                self.accel_confidence(accel_norm, acceleration_smoothing, confidence_falloff);
+            let [gx, gy, gz] = gyro;
+            let [ex, ey, ez] = self.accel_error(measured_gravity);
+            let [kx, ky, kz] = self.feedback_gains(confidence);
+            [
+                gx + AngularVelocity::from_radians_per_second(kx * ex),
+                gy + AngularVelocity::from_radians_per_second(ky * ey),
+                gz + AngularVelocity::from_radians_per_second(kz * ez),
+            ]
+        })
     }
 
     fn measured_gravity(acceleration: ImuAcceleration) -> Option<(AccelerationG, [f32; 3])> {

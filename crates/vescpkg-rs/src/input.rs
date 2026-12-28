@@ -36,7 +36,10 @@ impl RemoteInput {
 /// Use [`crate::FirmwareInputs`] for new code. This compatibility wrapper
 /// predates the capability-aware API and intentionally preserves its fallback
 /// return shapes for existing package ports.
-#[deprecated(note = "use FirmwareInputs for capability-aware input access")]
+#[deprecated(
+    since = "0.1.0",
+    note = "use FirmwareInputs for capability-aware input access"
+)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ControllerInput;
 

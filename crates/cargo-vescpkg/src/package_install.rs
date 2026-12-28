@@ -304,13 +304,11 @@ impl<'a, T: PackageInstallTransport> PackageInstallAttempt<'a, T> {
     }
 
     fn finish(self, package_name: String) -> Result<PackageInstallReport, PackageInstallError> {
-        self.first_error.map_or_else(
-            || {
-                Ok(PackageInstallReport {
-                    package_name,
-                    steps: self.steps,
-                })
-            },
+        self.first_error.map_or(
+            Ok(PackageInstallReport {
+                package_name,
+                steps: self.steps,
+            }),
             Err,
         )
     }

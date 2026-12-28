@@ -180,8 +180,8 @@ impl Session {
     }
 
     fn encode(&self, now: SystemInstant, accepted: bool) -> [u8; 64] {
-        let fields = self.reading().map_or_else(
-            || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0),
+        let fields = self.reading().map_or(
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0),
             |reading| {
                 let sample = reading.frame.sample;
                 (

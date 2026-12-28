@@ -28,3 +28,5 @@ libc = "0.2"
 
 [dev-dependencies]
 proptest.workspace = true
+# Keep the USB fixture layout identical in isolated and probe-rs workspace tests.
+serialport = { version = "4.8", default-features = false, features = ["usbportinfo-interface"] }
