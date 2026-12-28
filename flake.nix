@@ -24,7 +24,7 @@
       devShells = forSystems (pkgs:
         let
           rustToolchain = pkgs.rust-bin.stable."1.101.0".default.override {
-            targets = [ "thumbv6m-none-eabi" "thumbv7em-none-eabihf" ];
+            targets = [ "thumbv7em-none-eabihf" ];
             extensions = [ "llvm-tools-preview" "rust-src" ];
           };
 
@@ -71,7 +71,6 @@
             cargo-binutils
             cargo-hack
             libclang.lib
-            unicorn
           ];
 
           shellHook = ''
@@ -94,7 +93,7 @@
       checks = forSystems (pkgs:
         let
           rustToolchain = pkgs.rust-bin.stable."1.101.0".default.override {
-            targets = [ "thumbv6m-none-eabi" "thumbv7em-none-eabihf" ];
+            targets = [ "thumbv7em-none-eabihf" ];
             extensions = [ "llvm-tools-preview" "rust-src" ];
           };
 
@@ -153,7 +152,6 @@
               cargo-llvm-cov
               cargo-binutils
               libclang.lib
-              unicorn
             ];
           } ''
             ${checkEnv}
@@ -183,7 +181,6 @@
               cargo-llvm-cov
               cargo-binutils
               libclang.lib
-              unicorn
             ];
           } ''
             ${checkEnv}

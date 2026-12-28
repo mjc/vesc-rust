@@ -1,18 +1,17 @@
 # vesc-rust workspace map
 
-The [quick start](../README.md#start-without-hardware) walks through a
-VESC package build and the light bar simulator. Packages use the
-`vescpkg-rs` SDK. The HK32 firmware uses its own runtime.
+The [quick start](../README.md#start-without-hardware) builds and tests a
+VESC package with the `vescpkg-rs` SDK.
 
 ## Where commands go
 
 - [`cargo vesc`](../crates/xtask/src/vesc.rs) routes checkout commands to
-  the package CLI, Cargo's host tests or the LCM build and simulation tasks.
+  the package CLI or Cargo's host tests.
 - [`cargo vescpkg`](../crates/cargo-vescpkg/src/main.rs) creates, builds,
   inspects and installs packages. Its [command reference](cargo-vescpkg-command.md)
   covers USB, BLE and [package companions](package-commands.md).
 - [`cargo xtask`](../crates/xtask/src/main.rs) runs workspace checks,
-  firmware builds and size audits.
+  ARM package builds and size audits.
 
 ## SDK and shared packages
 
@@ -52,23 +51,6 @@ Start with the [package README](../crates/float-out-boy/README.md), the
 [architecture reference](float-out-boy-architecture.md), or the
 [protocol reference](float-out-boy-protocol.md), according to whether you are
 changing package behavior, internal boundaries, or client wire formats.
-
-## LCM bridge, firmware, and flashing
-
-- [`crates/lcm-bridge/src/main.rs`](../crates/lcm-bridge/src/main.rs) is the bridge package binary entry point;
-  `src/lib.rs` owns bridge behavior, with `state.rs`, `protocol.rs`, and
-  `ota.rs` for state, commands, and buffered OTA transfer.
-- [`crates/lcm-fw/src/bin/lcm-loader.rs`](../crates/lcm-fw/src/bin/lcm-loader.rs), `lcm-a.rs`, and `lcm-b.rs` are the
-  HK32 bootloader and two application-slot entry points. Shared application
-  behavior is in [`crates/lcm-fw/src/app.rs`](../crates/lcm-fw/src/app.rs), with board wiring in `board.rs`.
-- [`crates/lcm-core/src/lib.rs`](../crates/lcm-core/src/lib.rs) owns LCM display, lighting, and wire policy;
-  [`crates/lcm-protocol/src/lib.rs`](../crates/lcm-protocol/src/lib.rs) owns recovery framing and dual-slot transfer
-  types. [`crates/hk32f030m/src/lib.rs`](../crates/hk32f030m/src/lib.rs) is the chip support crate.
-- [`crates/lcm-flash/src/main.rs`](../crates/lcm-flash/src/main.rs) is the host flashing CLI. Its `firmware/`,
-  `programmer/`, and `cli/` modules handle image checks, SWD/UART/BLE
-  programming, and commands. See the [LCM firmware README](../crates/lcm-fw/README.md)
-  and [flasher README](../crates/lcm-flash/README.md) for build, audit, and
-  host-command details.
 
 ## Host tools and UI
 

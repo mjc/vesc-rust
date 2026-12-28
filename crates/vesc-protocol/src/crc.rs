@@ -1,8 +1,7 @@
 //! VESC UART CRC-16/XMODEM checksum helpers.
 //!
-//! Bare-metal targets (`target_os = "none"`) use the compact bitwise loop so
-//! tiny Cortex-M0 images (such as the HK32F030M bootloader) never pay for a
-//! 512-byte lookup table. Host builds use a compile-time 256-entry table.
+//! Bare-metal targets (`target_os = "none"`) use a bitwise loop to save 512
+//! bytes of flash. Host builds use a compile-time 256-entry lookup table.
 
 #[cfg(not(target_os = "none"))]
 const CRC16_TABLE: [u16; 256] = {

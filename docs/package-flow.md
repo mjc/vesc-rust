@@ -14,10 +14,9 @@ The checkout shortcut `cargo vesc` forwards these package operations to
 [`cargo vescpkg`](cargo-vescpkg-command.md). In a standalone project with
 the package CLI installed, use `cargo vescpkg` instead.
 
-Use `-p keel` or `-p lcm-bridge` to switch products. For a smaller example,
+Use `-p keel` to switch products. For a smaller example,
 try `-p vesc-example-control-loop-smoke`, `-p vesc-example-alloc-smoke` or
-`-p vesc-example-loopback`. For the light controller itself, see the
-[HK32 build guide](../crates/lcm-fw/README.md).
+`-p vesc-example-loopback`.
 
 ## How selection works
 

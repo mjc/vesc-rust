@@ -1,11 +1,5 @@
 [workspace]
 members = [
-    "crates/hk32f030m",
-    "crates/lcm-bridge",
-    "crates/lcm-core",
-    "crates/lcm-fw",
-    "crates/lcm-protocol",
-    "crates/lcm-flash",
     "crates/refloat-protocol",
     "crates/vescpkg-rs-sys",
     "crates/vescpkg-rs-units",
@@ -33,12 +27,6 @@ members = [
     "crates/vesc-ui-codegen",
 ]
 default-members = [
-    "crates/hk32f030m",
-    "crates/lcm-bridge",
-    "crates/lcm-core",
-    "crates/lcm-fw",
-    "crates/lcm-protocol",
-    "crates/lcm-flash",
     "crates/refloat-protocol",
     "crates/cargo-vescpkg",
     "crates/vescpkg-client",
@@ -78,7 +66,7 @@ opt-level = "z"
 [profile.dev]
 panic = "abort"
 
-# Optimize pure-Rust compression, hashing, and host simulation crates in
+# Optimize pure-Rust compression, checksums, and host simulation crates in
 # dev/test builds so unit/proptest suites and dev packaging avoid 10-30x
 # unoptimized debug loops. Release firmware profiles are unaffected.
 [profile.dev.package.zopfli]
@@ -91,12 +79,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.simd-adler32]
-opt-level = 2
-
-[profile.dev.package.sha2]
-opt-level = 2
-
-[profile.dev.package.hmac]
 opt-level = 2
 
 [profile.test.package.keel-sim]
