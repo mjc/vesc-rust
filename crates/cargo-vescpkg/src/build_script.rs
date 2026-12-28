@@ -112,7 +112,7 @@ fn build_release_package_for_env(
         resolve_build_compression(env::var(VESCPKG_BUILD_COMPRESSION_ENV).ok().as_deref())?;
 
     let options = BuildOptions {
-        package: package_name.to_owned(),
+        package: Some(package_name.to_owned()),
         manifest_path: Some(manifest_path),
         target: VESC_TARGET.to_owned(),
         profile: "release".to_owned(),

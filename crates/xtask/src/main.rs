@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod vesc;
+
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
 const CLIPPY_PEDANTIC_FLAGS: &[&str] = &["-D", "warnings", "-W", "clippy::pedantic"];
@@ -96,7 +98,10 @@ Tasks:
   thumb-dispatch-smoke         lower thumbv7em bitcode and verify VescIf dispatch offsets
   lcm                          build, audit, and report budgets for pintv and adv2,bench-ota
   lcm-build [--board B] [--bench-ota] [--out-dir DIR]
-                               build and audit lcm-loader, lcm-a, and lcm-b for one board profile
+                               build and audit the loader and both slots (pintv or adv2)
+                               print paths and sizes, optionally copy .bin files to DIR
+  lcm-sim [ARGS...]
+                               run the simulator interactively or pass --demo for a tour
   lcm-ota --slot <0|1> --version <N> --factory <PATH> [--board B] [--ble-name NAME] [--bench-ota] [--dry-run]
                                build, audit, and OTA-update an inactive LCM slot over BLE
   lcm-size                     link all six Cortex-M0 LCM profiles against budget.ld
@@ -121,6 +126,7 @@ Tasks:
   package-examples             build all representative example packages
   fob-production-loc [ARGS...] count Float Out Boy production Rust LOC via tools/fob-production-rust
   deploy [-p PKG] [--device N|--address A]  build and deploy a package (default: float-out-boy)
+  vesc <CMD> [ARGS...]         ergonomic offline shortcut entrypoint for `cargo vesc`
   clean                        cargo clean"
     );
 }
@@ -310,6 +316,7 @@ enum Task {
     LcmSize,
     Lcm,
     LcmBuild(LcmBuildInvocation),
+    LcmSim(Vec<String>),
     LcmOta(LcmOtaInvocation),
     ArmClippy,
     SafeExampleCheck,
@@ -318,6 +325,7 @@ enum Task {
     PackageExamples,
     FobProductionLoc(Vec<String>),
     Deploy(DeployInvocation),
+    Vesc(Vec<String>),
 }
 
 fn parse_args(args: &[String]) -> Result<Task, String> {
@@ -353,6 +361,7 @@ fn parse_args(args: &[String]) -> Result<Task, String> {
         "thumb-dispatch-smoke" => no_args(name, rest, Task::ThumbDispatchSmoke),
         "lcm" => no_args(name, rest, Task::Lcm),
         "lcm-build" => parse_lcm_build(rest).map(Task::LcmBuild),
+        "lcm-sim" => Ok(Task::LcmSim(rest.to_vec())),
         "lcm-ota" => parse_lcm_ota(rest).map(Task::LcmOta),
         "lcm-size" => no_args(name, rest, Task::LcmSize),
         "arm-gates" => no_args(name, rest, Task::ArmGates),
@@ -367,6 +376,7 @@ fn parse_args(args: &[String]) -> Result<Task, String> {
         "package-examples" => no_args(name, rest, Task::PackageExamples),
         "fob-production-loc" => Ok(Task::FobProductionLoc(rest.to_vec())),
         "deploy" => parse_deploy(rest).map(Task::Deploy),
+        "vesc" => Ok(Task::Vesc(rest.to_vec())),
         other => Err(format!(
             "unknown xtask `{other}` (run `cargo xtask --help`)"
         )),
@@ -526,6 +536,7 @@ fn execute_task(task: Task) -> Result<(), String> {
         Task::ThumbDispatchSmoke => run_thumb_dispatch_smoke(&repo_root()?),
         Task::Lcm => run_lcm(&repo_root()?),
         Task::LcmBuild(invocation) => run_lcm_build(&repo_root()?, &invocation),
+        Task::LcmSim(args) => run_lcm_sim(&repo_root()?, &args),
         Task::LcmOta(invocation) => run_lcm_ota(&repo_root()?, &invocation),
         Task::LcmSize => run_lcm_size(&repo_root()?),
         Task::ArmGates => run_arm_gates(&repo_root()?),
@@ -539,11 +550,15 @@ fn execute_task(task: Task) -> Result<(), String> {
         Task::PackageExamples => run_package_examples(&repo_root()?),
         Task::FobProductionLoc(args) => run_fob_production_loc(&repo_root()?, &args),
         Task::Deploy(invocation) => run_deploy(&repo_root()?, invocation),
+        Task::Vesc(args) => vesc::run(&repo_root()?, &args),
     }
 }
 
 fn repo_root() -> Result<PathBuf, String> {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    manifest_dir
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
@@ -2228,6 +2243,23 @@ fn run_lcm(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn lcm_sim_args(forwarded: &[String]) -> Vec<&str> {
+    let mut args = vec!["run", "-p", "lcm-fw", "--example", "lcm-sim", "--"];
+    if !forwarded
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--demo" | "--interactive"))
+    {
+        args.push("--interactive");
+    }
+    args.extend(forwarded.iter().map(String::as_str));
+    args
+}
+
+fn run_lcm_sim(root: &Path, forwarded: &[String]) -> Result<(), String> {
+    let args = lcm_sim_args(forwarded);
+    cargo_status(root, &args)
+}
+
 fn run_lcm_build(root: &Path, invocation: &LcmBuildInvocation) -> Result<(), String> {
     let base_target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
     let lcm_flash = ensure_lcm_flash(root, &base_target_dir)?;
@@ -2255,6 +2287,10 @@ fn run_lcm_build(root: &Path, invocation: &LcmBuildInvocation) -> Result<(), Str
         "Built LCM profile `{}` (features: {})",
         profile.label(),
         profile.features()
+    );
+    println!(
+        "  output directory: {}",
+        paths[0].parent().unwrap_or(Path::new(".")).display()
     );
     for (artifact, path) in [
         (&build.loader, &paths[0]),
@@ -3235,6 +3271,60 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         }
         assert_eq!(parse_args(&["lcm".to_owned()]), Ok(Task::Lcm));
         assert_eq!(parse_args(&["lcm-size".to_owned()]), Ok(Task::LcmSize));
+        assert_eq!(
+            parse_args(&["lcm-sim".to_owned()]),
+            Ok(Task::LcmSim(Vec::new()))
+        );
+        assert_eq!(
+            parse_args(&[
+                "lcm-sim".to_owned(),
+                "--board".to_owned(),
+                "adv2".to_owned(),
+                "--demo".to_owned(),
+                "--delay-ms".to_owned(),
+                "0".to_owned(),
+                "--no-ansi".to_owned(),
+            ]),
+            Ok(Task::LcmSim(vec![
+                "--board".to_owned(),
+                "adv2".to_owned(),
+                "--demo".to_owned(),
+                "--delay-ms".to_owned(),
+                "0".to_owned(),
+                "--no-ansi".to_owned(),
+            ]))
+        );
+        assert_eq!(
+            super::lcm_sim_args(&[]),
+            [
+                "run",
+                "-p",
+                "lcm-fw",
+                "--example",
+                "lcm-sim",
+                "--",
+                "--interactive"
+            ]
+        );
+        let demo_args = ["--demo", "--delay-ms", "0"].map(str::to_owned);
+        assert_eq!(
+            super::lcm_sim_args(&demo_args),
+            [
+                "run",
+                "-p",
+                "lcm-fw",
+                "--example",
+                "lcm-sim",
+                "--",
+                "--demo",
+                "--delay-ms",
+                "0"
+            ]
+        );
+        assert_eq!(
+            super::lcm_sim_args(&["--help".to_owned()]).last(),
+            Some(&"--help")
+        );
         assert_eq!(parse_args(&["pre-commit".to_owned()]), Ok(Task::PreCommit));
         assert_eq!(parse_args(&["check-full".to_owned()]), Ok(Task::CheckFull));
         assert_eq!(

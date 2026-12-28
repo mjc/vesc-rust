@@ -153,12 +153,13 @@ mod sim {
 
     pub(crate) fn cli_usage() -> &'static str {
         "\
-Usage: lcm-sim [OPTIONS]
+Usage: cargo xtask lcm-sim [OPTIONS]
+       lcm-sim [OPTIONS]
 
 Options:
   --board pintv|adv2   Select board profile and battery curve (default: pintv)
-  --demo               Run scripted telemetry tour (default)
-  --interactive        Read line commands from stdin
+  --demo               Run scripted telemetry tour (default for the standalone example)
+  --interactive        Read line commands from stdin (default via cargo xtask)
   --delay-ms <u64>     Delay between rendered ticks in ms (default: 80 demo, 0 interactive)
   --no-ansi            Render deterministic plain text instead of ANSI truecolor
   -h, --help           Show this help text"

@@ -29,7 +29,7 @@ pub(crate) const VESCPKG_IN_BUILD_SCRIPT_ENV: &str = "VESCPKG_IN_BUILD_SCRIPT";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuildOptions {
-    pub(crate) package: String,
+    pub(crate) package: Option<String>,
     pub(crate) manifest_path: Option<PathBuf>,
     pub(crate) target: String,
     pub(crate) profile: String,
@@ -157,7 +157,7 @@ pub(crate) fn build_package_artifacts_with_metadata_and_dirs(
     dirs: &BuildTargetDirs,
 ) -> Result<PackageArtifactPaths, BuildError> {
     validate_target(&options.target)?;
-    let package = select_package(metadata, &options.package)?;
+    let package = resolve_selection(root, metadata, options)?;
     let artifacts = cargo_build(
         root,
         options,
@@ -529,7 +529,7 @@ pub(crate) fn package_watch_roots(
         false,
         options.features.as_deref(),
     )?;
-    let package = select_package(&metadata, &options.package)?;
+    let package = resolve_selection(root, &metadata, options)?;
     let mut package_ids = std::collections::BTreeSet::from([package.id]);
     let mut pending = package_ids.iter().cloned().collect::<Vec<_>>();
     while let Some(id) = pending.pop() {
@@ -628,6 +628,62 @@ fn is_staticlib_target(target: &Value) -> bool {
     target["crate_types"]
         .as_array()
         .is_some_and(|types| types.iter().any(|kind| kind == "staticlib"))
+}
+
+fn resolve_selection(
+    root: &Path,
+    metadata: &Value,
+    options: &BuildOptions,
+) -> Result<PackageMetadata, BuildError> {
+    if let Some(name) = &options.package {
+        return select_package(metadata, name);
+    }
+
+    // Cargo metadata lists the whole workspace even when invoked from a member.
+    let manifest = match &options.manifest_path {
+        Some(path) => root.join(path),
+        None => root
+            .ancestors()
+            .map(|dir| dir.join("Cargo.toml"))
+            .find(|path| path.is_file())
+            .ok_or_else(|| BuildError("no Cargo.toml found".to_owned()))?,
+    }
+    .canonicalize()?;
+    let mut candidates = Vec::new();
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        let Some(name) = package["name"].as_str() else {
+            continue;
+        };
+        // Cargo can retain the symlink spelling of a workspace member.
+        let path = package["manifest_path"].as_str().ok_or_else(|| {
+            BuildError(format!("missing manifest path for Cargo package `{name}`"))
+        })?;
+        let current = fs::canonicalize(path)? == manifest;
+        if package["metadata"]["vescpkg"].is_null() {
+            if current {
+                return Err(BuildError(format!(
+                    "Cargo package `{name}` has no [package.metadata.vescpkg]. Select a package with -p <NAME>."
+                )));
+            }
+            continue;
+        }
+        if current {
+            return select_package(metadata, name);
+        }
+        candidates.push(name);
+    }
+    candidates.sort_unstable();
+    match candidates.as_slice() {
+        [] => Err(BuildError(
+            "no packages declare [package.metadata.vescpkg]. Select a package with -p <NAME>."
+                .to_owned(),
+        )),
+        [only] => select_package(metadata, only),
+        [first, ..] => Err(BuildError(format!(
+            "multiple VESC packages: {}. Select one with -p <NAME>, for example -p {first}.",
+            candidates.join(", ")
+        ))),
+    }
 }
 
 fn select_package(metadata: &Value, requested: &str) -> Result<PackageMetadata, BuildError> {
@@ -768,7 +824,7 @@ pub(crate) fn audit_built_package_elf(
 ) -> Result<PathBuf, BuildError> {
     validate_target(&options.target)?;
     let metadata = cargo_metadata(root, options)?;
-    let package = select_package(&metadata, &options.package)?;
+    let package = resolve_selection(root, &metadata, options)?;
     let target_dir = metadata_target_dir(&metadata)?;
     let profile_dir = match options.profile.as_str() {
         "dev" | "test" => "debug",
@@ -787,7 +843,7 @@ pub(crate) fn audit_built_package_elf(
         &target_dir,
         &relative_elf,
         &output_dir,
-        &options.package,
+        &package.name,
         options,
     );
     crate::elf_audit::audit_elf_path(&elf_path, package.audit_options(audit_builtins, deny_panic))?;
@@ -906,7 +962,7 @@ pub(crate) fn resolve_package_artifacts(
     }
     validate_target(&options.target)?;
     let metadata = cargo_metadata(root, options)?;
-    let package = select_package(&metadata, &options.package)?;
+    let package = resolve_selection(root, &metadata, options)?;
     let target_dir = metadata_target_dir(&metadata)?;
     let profile_dir = match options.profile.as_str() {
         "dev" | "test" => "debug",

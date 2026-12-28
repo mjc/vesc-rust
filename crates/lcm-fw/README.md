@@ -2,55 +2,77 @@
 
 Dual-slot bootloader and foreground Light Control Module (LCM) firmware for
 the PintV / ADV2 HK32F030MF4P6 (16 KiB flash, 2 KiB SRAM). Run builds and tests
-inside the project devenv. Test new images on an isolated spare with the motor
+in the [vesc-rust development shell](../../README.md#start-without-hardware).
+Test new images on an isolated spare with the motor
 and charger disconnected, an independent power cutoff, and a working SWD
 restore path. Charging stays disabled (`PC5` strictly LOW).
 
-## Quick start
+## Try the light bar on your laptop
+
+Run these commands from the workspace root using the checkout-only
+`cargo vesc` alias. The simulator runs the firmware's `App` state machine
+with simulated inputs and production shutdown semantics (`App<B, false>`).
+`cargo vesc sim -p lcm-fw` starts interactive mode on PintV. Use `standby`,
+`park`, `ride`, `vesc`, `click`, `hold`, `step`, `help`, or `quit` (for
+example, `ride v=600` simulates 60.0 V).
 
 ```sh
-cargo xtask lcm
-cargo xtask lcm-size
-cargo test --locked -p hk32f030m -p lcm-core -p lcm-protocol -p lcm-fw --features emulator
+cargo vesc sim -p lcm-fw --board adv2 --demo --delay-ms 0 --no-ansi
+cargo vesc test -p lcm-fw
+cargo vesc emulate -p lcm-fw
 ```
 
-`cargo xtask lcm` builds `lcm-loader`, `lcm-a`, and `lcm-b` for
-`thumbv6m-none-eabi`, verifies ELF `PT_LOAD` bounds, and runs the `lcm-flash`
-static Thumb-1 safety audit for both production `pintv` (`target/.../release/`)
-and isolated `pintv,adv2,bench-ota` (`target/.../lcm-profiles/pintv-adv2-bench-ota/`).
+`cargo vesc emulate -p lcm-fw` runs the Unicorn firmware tests (emulation is
+LCM-only). To narrow host tests, pass a filter:
+`cargo vesc test -p lcm-fw [filter]`.
 
-To build, convert, and audit the `bench-ota` set manually (where `lcm-loader.rs`
-carries the brief automatic boot poll window, and `--target-dir` keeps bench
-binaries out of the canonical production `pintv` directory):
+## Build the HK32 firmware
 
 ```sh
-for bin in lcm-loader lcm-a lcm-b; do
-  cargo rustc --locked --release -p lcm-fw --target thumbv6m-none-eabi \
-    --features pintv,adv2,bench-ota --bin "$bin" \
-    --target-dir target/lcm-profiles/pintv-adv2-bench-ota \
-    -- -Cllvm-args=-inline-threshold=40
-  arm-none-eabi-objcopy -O binary \
-    "target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/$bin" \
-    "target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/$bin.bin"
-done
-cargo run --locked -p lcm-flash -- audit \
-  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-loader.bin
-cargo run --locked -p lcm-flash -- audit --slot 0 \
-  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-a.bin
-cargo run --locked -p lcm-flash -- audit --slot 1 \
-  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-b.bin
+cargo vesc build -p lcm-fw --board pintv
+cargo vesc build -p lcm-fw --board adv2
 ```
+
+Each command builds and audits the loader and both application slots
+(`--board pintv` is the default). It prints paths, sizes and SHA-256 digests
+for `lcm-loader.bin`, `lcm-a.bin` and `lcm-b.bin`. Use `--out-dir DIR` to copy
+all three binaries together, or `--bench-ota` for the bench profile. Under
+Cargo's target directory:
+
+- `pintv`: `thumbv6m-none-eabi/release/`
+- `pintv --bench-ota`: `lcm-profiles/pintv-bench-ota/thumbv6m-none-eabi/release/`
+- `adv2`: `lcm-profiles/adv2/thumbv6m-none-eabi/release/`
+- `adv2 --bench-ota`: `lcm-profiles/adv2-bench-ota/thumbv6m-none-eabi/release/`
+
+`--bench-ota` selects a separate bench profile with an automatic boot poll window.
+Because `lcm-loader`, `lcm-a`, and `lcm-b` declare `required-features = ["pintv"]`,
+`xtask` passes `pintv,adv2` (and appends `,bench-ota` with `--bench-ota`) for ADV2.
+
+- `cargo xtask lcm` checks `adv2,bench-ota` and then production `pintv` (leaving `pintv` in the default target directory), then reports flash and stack budgets.
+- `cargo vesc size -p lcm-fw` links all six profiles (`pintv`, `xrv`, `gtv`, `adv-p42a`, `adv-dg40`, `adv2`) against `budget.ld` for firmware size measurements (not stack; use `cargo xtask lcm` for stack budgets). These images are for analysis only.
+
+## Build the bridge or update hardware
+
+`cargo vesc build -p lcm-bridge` produces the BLE-to-UART bridge package
+for the VESC controller. The HK32 runs the separate firmware images above.
+
+All commands above run without a device. Treat `cargo xtask lcm-ota` and
+SWD flashing as separate device operations. Unlike `lcm-build`, `cargo xtask lcm-ota`
+defaults to `--board adv2` and `--ble-name "VESC BLE UART"`; pass `--dry-run`
+to build, audit, and print the `lcm-flash ota ble` command without BLE access.
+See the [LCM flash guide](../lcm-flash/README.md) before updating a board.
 
 ## Architecture
 
 ```text
-hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HAL
-  └─ vesc-protocol  Short VESC framing (0x02 <len> <payload> <crc16> 0x03)
-       └─ lcm-protocol  Dual-slot layout, recovery frames, CRC-16/XMODEM, host HMAC
-            └─ lcm-core     Refloat wire codec, battery curves, Display/Lights policy
-                 ├─ lcm-fw      Bootloader (lcm-loader) + app slots (lcm-a, lcm-b)
-                 ├─ lcm-bridge  VESC BLE-to-UART OTA bridge package
-                 └─ lcm-flash   Host packager, ST-Link flasher, Thumb-1 static auditor
+hk32f030m         Memory map, typed register/pin builders, bare-metal Cortex-M0 HAL
+vesc-protocol     Short VESC framing (0x02 <len> <payload> <crc16> 0x03)
+refloat-protocol  Refloat wire types and LCM poll codec
+lcm-protocol      Dual-slot layout, recovery frames, CRC-16/XMODEM, host HMAC (uses hk32f030m, vesc-protocol)
+  ├─ lcm-core     Refloat wire codec, battery curves, Display/Lights policy (also uses refloat-protocol, vesc-protocol)
+  │    └─ lcm-fw  Bootloader (lcm-loader) + app slots (lcm-a, lcm-b)
+  ├─ lcm-bridge   VESC BLE-to-UART OTA bridge package
+  └─ lcm-flash    Host packager, ST-Link flasher, Thumb-1 static auditor
 ```
 
 - `crates/lcm-fw/src/app.rs`: hardware-agnostic `App<B: BoardProfile, BENCH_OTA>`
@@ -89,7 +111,7 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
 | `PA1` | Status LED | Push-pull output, active-low |
 | `PA2` | Power latch | Push-pull output, active-high |
 | `PA3` | Buzzer | Push-pull output, active-high |
-| `PB4` | Headlight / taillight PWM | `TIM1_CH2` `AF3`, 100 Hz inverted |
+| `PB4` | Headlight / taillight PWM | `TIM1_CH2N` `AF3`, 100 Hz inverted |
 | `PB5` | `SWCLK` | Strictly preserved (compile-time checked) |
 | `PC3` | Power button | Input with internal pull-up, active-low |
 | `PC4` | `ADC1` input | Analog `AF7` |
@@ -162,7 +184,8 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
 cargo fmt --all --check
 cargo clippy -p hk32f030m --target thumbv6m-none-eabi -- -D warnings -W clippy::pedantic
 cargo clippy -p lcm-fw --target thumbv6m-none-eabi --features pintv -- -D warnings
-cargo test -p lcm-fw --features emulator --test emulator
+cargo vesc emulate -p lcm-fw
+cargo test --locked -p hk32f030m -p lcm-core -p lcm-protocol -p lcm-fw
 cargo xtask doc-all
 cargo doc -p hk32f030m --target thumbv6m-none-eabi --no-deps
 ```
