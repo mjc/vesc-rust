@@ -813,6 +813,15 @@ fn package_payload(
             Some((target, kind))
         })
         .collect::<Vec<_>>();
+    let buildable_count = targets
+        .iter()
+        .filter(|(_, kind)| kind.supports_package_build())
+        .count();
+    // Keep cdylibs discoverable on their own and via --lib, but never let
+    // them compete with a payload the release build script can package.
+    if *selection == TargetSelection::Auto && buildable_count > 0 {
+        targets.retain(|(_, kind)| kind.supports_package_build());
+    }
     targets.sort_unstable_by_key(|(target, kind)| (&target.name, kind.as_str()));
     let candidates = || {
         targets
@@ -895,7 +904,7 @@ fn package_payload(
         #[cfg(any(feature = "cli", test))]
         manifest_path: package.manifest_path.clone().into_std_path_buf(),
         target_name: target.name.clone(),
-        multiple_payloads: targets.len() > 1,
+        multiple_payloads: buildable_count > 1,
         #[cfg(any(feature = "cli", test))]
         target_src_path: target.src_path.clone().into_std_path_buf(),
         version,

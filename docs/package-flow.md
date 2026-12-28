@@ -32,6 +32,12 @@ it inside a package that declares `[package.metadata.vescpkg]`, or point
 uses the sole declared VESC package or lists the candidates. Commands that
 can install a build (`deploy`, `control-loop-deploy` and `watch`) require `-p`.
 
+Each archive contains one binary or static library. If the package has
+several of these targets, choose a binary with `--bin NAME` or the static
+library with `--lib`. If the package has one binary and a `cdylib`, the
+builder selects the binary automatically. To see the library's metadata,
+run `cargo vesc resolve --lib`. Packaging a `cdylib` is unsupported.
+
 ## What to run after an edit
 
 - `cargo vesc build -p float-out-boy` prints only the archive path to stdout.
@@ -50,8 +56,8 @@ can install a build (`deploy`, `control-loop-deploy` and `watch`) require `-p`.
 
 For a single payload the CLI writes
 `<target-dir>/vescpkg/<slug>-<version>/<slug>-<version>.vescpkg`.
-When a package has several payloads, select one with `--bin NAME` or `--lib`.
-The directory and archive names then include the target kind and name.
+For multiple payloads, the directory and archive names include the selected
+target's kind and name.
 Use the printed path in scripts so a custom `CARGO_TARGET_DIR` works too.
 
 `size` and `audit` look up the last packaged ELF using the path Cargo
@@ -68,7 +74,7 @@ with `--features legacy-release-build`.
 
 A package contains the following files and settings.
 
-- One or more Rust binaries or a static library
+- one or more Rust binaries, a static library, or both
 - `[package.metadata.vescpkg]` metadata
 - a small `build.rs` calling `vescpkg_build_support::build_current_package()`
   or `vescpkg_build_support::build_package(...)`

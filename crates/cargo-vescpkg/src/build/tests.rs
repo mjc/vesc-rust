@@ -978,7 +978,8 @@ fn example_only_package_is_rejected_without_selecting_example() {
             "id": "path+file:///tmp/example-only#0.1.0",
             "version": "0.1.0",
             "targets": [
-                {"name": "demo", "kind": ["example"], "crate_types": ["bin"], "src_path": "/tmp/example-only/examples/demo.rs"}
+                {"name": "demo", "kind": ["example"], "crate_types": ["bin"], "src_path": "/tmp/example-only/examples/demo.rs"},
+                {"name": "plugin", "kind": ["example"], "crate_types": ["cdylib"], "src_path": "/tmp/example-only/examples/plugin.rs"}
             ],
             "metadata": {"vescpkg": {}}
         }]
@@ -991,6 +992,39 @@ fn example_only_package_is_rejected_without_selecting_example() {
         "{text}"
     );
     assert!(!text.contains("demo"), "{text}");
+}
+
+#[test]
+fn auto_selects_the_only_buildable_payload_alongside_a_cdylib() {
+    let metadata = fixture_metadata(json!({
+        "packages": [{
+            "name": "mixed",
+            "id": "path+file:///tmp/mixed#0.1.0",
+            "targets": [
+                {"name": "plugin", "kind": ["cdylib"], "crate_types": ["cdylib"]},
+                {"name": "firmware", "kind": ["bin"]}
+            ],
+            "metadata": {"vescpkg": {}}
+        }]
+    }));
+    let resolve = |selection| {
+        select_payload(
+            Path::new("/tmp"),
+            &metadata,
+            Some("mixed"),
+            None,
+            &selection,
+        )
+    };
+
+    let package = resolve(TargetSelection::Auto).expect("host release selects the binary");
+    assert_eq!(package.target_name, "firmware");
+    assert_eq!(super::package_artifact_name(&package), "mixed-0.1.0");
+    let bin = resolve(TargetSelection::Bin("firmware".into())).expect("explicit binary");
+    assert_eq!(super::package_artifact_name(&bin), "mixed-0.1.0");
+    let lib = resolve(TargetSelection::Lib).expect("explicit library discovery");
+    assert_eq!(lib.payload_kind, PayloadKind::Cdylib);
+    assert_eq!(lib.capabilities, ["test"]);
 }
 
 #[test]
