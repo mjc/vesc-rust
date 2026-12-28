@@ -16,7 +16,6 @@ const PEDANTIC_PACKAGES: &[&str] = &[
     "refloat-protocol",
     "vesc-protocol",
     "vescpkg-derive",
-    "float-out-boy-protocol",
     "keel-protocol",
     "keel-core",
     "keel-sim",
@@ -31,7 +30,7 @@ const PEDANTIC_PACKAGES: &[&str] = &[
     "vesc-ui-macros",
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
-    "vesc-example-float-out-boy",
+    "float-out-boy",
 ];
 const NO_DEPS_PEDANTIC_PACKAGES: &[&str] = &["keel", "vescpkg-keel", "vesc-ui-codegen"];
 const LCM_FW_STACK_PACKAGES: &[&str] = &[
@@ -45,17 +44,17 @@ const ARM_CLIPPY_PACKAGES: &[&str] = &[
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
     "keel",
-    "vesc-example-float-out-boy",
+    "float-out-boy",
     "lcm-bridge",
 ];
 const SAFE_EXAMPLES: &[&str] = &[
     "examples/alloc-smoke",
     "examples/control-loop-smoke",
     "crates/keel",
-    "examples/float-out-boy",
+    "crates/float-out-boy",
 ];
 const PACKAGING_EXAMPLES: &[&str] = &[
-    "vesc-example-float-out-boy",
+    "float-out-boy",
     "vesc-example-alloc-smoke",
     "vesc-example-control-loop-smoke",
     "keel",
@@ -110,8 +109,6 @@ Tasks:
   arm-embedded-hal-check       check vescpkg-rs --features embedded-hal on thumbv7em
   safe-example-check           verify safe examples deny/forbid unsafe and avoid -sys
   fob-elf-audit [ELF]          run Float Out Boy ARM ELF section, builtin, and stack audit
-  fob-contact-replay [ARGS...] replay Profile 2 54 B CCM dumps or lossless JSON/bin fixtures
-  fob-contact-score [ARGS...]  score one or more fob-contact-log CSV captures against Phase 2 gates
   test                         cargo nextest run --workspace --features test-support
   release-eeprom-test          release EEPROM lock regression test
   math-test                    vescpkg-rs math feature test suite
@@ -123,7 +120,7 @@ Tasks:
   package-only                 build and audit Float Out Boy .vescpkg without running check
   package-examples             build all representative example packages
   fob-production-loc [ARGS...] count Float Out Boy production Rust LOC via tools/fob-production-rust
-  deploy [-p PKG] [--device N|--address A]  build and deploy a package (default: vesc-example-float-out-boy)
+  deploy [-p PKG] [--device N|--address A]  build and deploy a package (default: float-out-boy)
   clean                        cargo clean"
     );
 }
@@ -216,7 +213,7 @@ impl SimpleTask {
                 "--failure-output",
                 "immediate-final",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
                 "--release",
                 "--features",
                 "test-support",
@@ -272,7 +269,7 @@ impl SimpleTask {
                 "--",
                 "build",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
             ],
             Self::Clean => &["clean"],
         }
@@ -317,8 +314,6 @@ enum Task {
     ArmClippy,
     SafeExampleCheck,
     FobElfAudit(Option<PathBuf>),
-    FobContactReplay(Vec<String>),
-    FobContactScore(Vec<String>),
     Package,
     PackageExamples,
     FobProductionLoc(Vec<String>),
@@ -368,8 +363,6 @@ fn parse_args(args: &[String]) -> Result<Task, String> {
             [path] => Ok(Task::FobElfAudit(Some(PathBuf::from(path)))),
             _ => Err("usage: cargo xtask fob-elf-audit [ELF_PATH]".to_owned()),
         },
-        "fob-contact-replay" => Ok(Task::FobContactReplay(rest.to_vec())),
-        "fob-contact-score" => Ok(Task::FobContactScore(rest.to_vec())),
         "package" => no_args(name, rest, Task::Package),
         "package-examples" => no_args(name, rest, Task::PackageExamples),
         "fob-production-loc" => Ok(Task::FobProductionLoc(rest.to_vec())),
@@ -539,8 +532,6 @@ fn execute_task(task: Task) -> Result<(), String> {
         Task::ArmClippy => run_arm_clippy(&repo_root()?),
         Task::SafeExampleCheck => run_safe_example_check(&repo_root()?),
         Task::FobElfAudit(path) => run_fob_elf_audit(&repo_root()?, path),
-        Task::FobContactReplay(args) => run_vescpkg_fob(&repo_root()?, "contact-replay", &args),
-        Task::FobContactScore(args) => run_vescpkg_fob(&repo_root()?, "contact-score", &args),
         Task::Package => {
             run_check(&repo_root()?)?;
             cargo_status(&repo_root()?, SimpleTask::PackageOnly.cargo_args())
@@ -2401,37 +2392,6 @@ fn run_package_examples(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_vescpkg_fob(root: &Path, subcommand: &str, args: &[String]) -> Result<(), String> {
-    let program = cargo_program();
-    run_vescpkg_fob_with(&program, root, subcommand, args)
-}
-
-fn run_vescpkg_fob_with(
-    program: &OsStr,
-    root: &Path,
-    subcommand: &str,
-    args: &[String],
-) -> Result<(), String> {
-    let owned_args = build_vescpkg_fob_args(subcommand, args);
-    let mut cmd = Command::new(program);
-    cmd.current_dir(root).args(&owned_args);
-    command_status(&mut cmd)
-}
-
-fn build_vescpkg_fob_args(subcommand: &str, args: &[String]) -> Vec<String> {
-    let mut owned_args = Vec::with_capacity(6 + args.len());
-    owned_args.extend([
-        "run".to_owned(),
-        "-q".to_owned(),
-        "-p".to_owned(),
-        "vescpkg-fob".to_owned(),
-        "--".to_owned(),
-        subcommand.to_owned(),
-    ]);
-    owned_args.extend(args.iter().cloned());
-    owned_args
-}
-
 fn run_fob_elf_audit(root: &Path, elf: Option<PathBuf>) -> Result<(), String> {
     match elf {
         None => {
@@ -2446,7 +2406,7 @@ fn run_fob_elf_audit(root: &Path, elf: Option<PathBuf>) -> Result<(), String> {
                     "elf-audit",
                     "--deny-panic",
                     "-p",
-                    "vesc-example-float-out-boy",
+                    "float-out-boy",
                 ],
             )
         }
@@ -2480,7 +2440,7 @@ fn resolve_caller_path(candidate: &Path) -> Result<PathBuf, String> {
 
 fn run_fob_production_loc(root: &Path, rest: &[String]) -> Result<(), String> {
     let temp = TempDir::new("fob-production")?;
-    let source = Path::new("examples/float-out-boy/src");
+    let source = Path::new("crates/float-out-boy/src");
     let destination = temp.path().join(source);
     let src_arg = source.to_string_lossy().into_owned();
     let dst_arg = destination.to_string_lossy().into_owned();
@@ -2526,7 +2486,7 @@ fn build_deploy_args(
     if !invocation.show_help_or_version {
         if invocation.package.is_none() {
             owned_args.push("-p".to_owned());
-            owned_args.push("vesc-example-float-out-boy".to_owned());
+            owned_args.push("float-out-boy".to_owned());
         }
         match invocation.target {
             DeployTarget::Auto => match (
@@ -3161,14 +3121,10 @@ impl Drop for TempDir {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::{
-        DeployTarget, SimpleTask, Task, TempDir, build_deploy_args, build_vescpkg_fob_args,
-        contains_bx_r1, contains_sys_crate_reference, function_disassembly,
-        has_forbid_or_deny_unsafe, manifest_slot_index, parse_args, repo_root,
-        run_safe_example_check, run_vescpkg_fob_with, verify_thumb_dispatch,
+        DeployTarget, SimpleTask, Task, build_deploy_args, contains_bx_r1,
+        contains_sys_crate_reference, function_disassembly, has_forbid_or_deny_unsafe,
+        manifest_slot_index, parse_args, repo_root, run_safe_example_check, verify_thumb_dispatch,
     };
 
     #[test]
@@ -3300,7 +3256,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         // Nested CLI crates resolve to the CLI, not the parent firmware crate.
         let cli_plan = super::plan_pre_commit(
             &[
-                "examples/float-out-boy/cli/src/main.rs".to_owned(),
+                "crates/float-out-boy/cli/src/main.rs".to_owned(),
                 "crates/keel/cli/src/main.rs".to_owned(),
             ],
             &members,
@@ -3433,7 +3389,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--",
                 "deploy",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
                 "--device",
                 "VESC BLE UART",
             ]
@@ -3454,7 +3410,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--",
                 "deploy",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
                 "--device",
                 "VESC BLE UART",
                 "--skip-qml",
@@ -3540,113 +3496,11 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--",
                 "deploy",
                 "-p",
-                "vesc-example-float-out-boy",
+                "float-out-boy",
                 "--device",
                 "-p",
             ]
         );
-    }
-
-    #[test]
-    fn fob_contact_tasks_build_vescpkg_fob_forwarder_args() {
-        assert_eq!(
-            parse_args(&[
-                "fob-contact-replay".to_owned(),
-                "fixture.json".to_owned(),
-                "--json".to_owned(),
-            ]),
-            Ok(Task::FobContactReplay(vec![
-                "fixture.json".to_owned(),
-                "--json".to_owned(),
-            ]))
-        );
-        assert_eq!(
-            parse_args(&[
-                "fob-contact-score".to_owned(),
-                "capture.csv".to_owned(),
-                "--cruise-gate".to_owned(),
-            ]),
-            Ok(Task::FobContactScore(vec![
-                "capture.csv".to_owned(),
-                "--cruise-gate".to_owned(),
-            ]))
-        );
-        assert_eq!(
-            build_vescpkg_fob_args(
-                "contact-replay",
-                &["fixture.json".to_owned(), "--json".to_owned()]
-            ),
-            vec![
-                "run",
-                "-q",
-                "-p",
-                "vescpkg-fob",
-                "--",
-                "contact-replay",
-                "fixture.json",
-                "--json",
-            ]
-        );
-        assert_eq!(
-            build_vescpkg_fob_args("contact-score", &["capture.csv".to_owned()]),
-            vec![
-                "run",
-                "-q",
-                "-p",
-                "vescpkg-fob",
-                "--",
-                "contact-score",
-                "capture.csv",
-            ]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn fob_contact_forwarders_preserve_cwd_args_and_exit_status() {
-        let root = repo_root().expect("repo root");
-        let temp = TempDir::new("xtask-fob-forwarder").expect("temp dir");
-        let log_path = temp.path().join("invocations.log");
-        let script_path = temp.path().join("fake-cargo.sh");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$*\" > \"{}\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--fail\" ]; then\n    exit 2\n  fi\ndone\n",
-            log_path.display()
-        );
-        std::fs::write(&script_path, script).expect("write fake cargo script");
-        let mut perms = std::fs::metadata(&script_path)
-            .expect("script metadata")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).expect("chmod fake cargo script");
-
-        run_vescpkg_fob_with(
-            script_path.as_os_str(),
-            &root,
-            "contact-replay",
-            &["--help".to_owned()],
-        )
-        .expect("zero exit status should succeed");
-        let recorded = std::fs::read_to_string(&log_path).expect("read recorded invocation");
-        let mut lines = recorded.lines();
-        let recorded_cwd = lines.next().expect("recorded cwd");
-        let recorded_args = lines.next().expect("recorded args");
-        assert_eq!(
-            std::fs::canonicalize(recorded_cwd).expect("canonical recorded cwd"),
-            std::fs::canonicalize(&root).expect("canonical root")
-        );
-        assert_eq!(
-            recorded_args,
-            "run -q -p vescpkg-fob -- contact-replay --help"
-        );
-
-        let err = run_vescpkg_fob_with(
-            script_path.as_os_str(),
-            &root,
-            "contact-score",
-            &["--fail".to_owned()],
-        )
-        .expect_err("non-zero exit status should propagate");
-        assert!(err.contains("failed with"), "unexpected error: {err}");
     }
 
     #[test]

@@ -122,8 +122,10 @@ impl RefloatState {
 
 vesc_protocol::wire_enum! {
     /// Two-bit footpad sensor contact state (`FootpadSensorState` in `src/footpad_sensor.h`).
+    #[derive(Default)]
     pub enum FootpadState {
         /// Neither footpad sensor pressed (`0b00`).
+        #[default]
         None = 0,
         /// Left footpad sensor pressed (`0b01`).
         Left = 1,
@@ -173,8 +175,10 @@ vesc_protocol::wire_enum! {
 
 vesc_protocol::wire_enum! {
     /// Refloat operating mode (`Mode` in `src/state.h`).
+    #[derive(Default)]
     pub enum Mode {
         /// Normal riding (`MODE_NORMAL = 0`).
+        #[default]
         Normal = 0,
         /// Limited-current bench handtest (`MODE_HANDTEST = 1`).
         Handtest = 1,
@@ -185,8 +189,10 @@ vesc_protocol::wire_enum! {
 
 vesc_protocol::wire_enum! {
     /// Last stop condition reported by Refloat (`StopCondition` in `src/state.h`).
+    #[derive(Default)]
     pub enum StopCondition {
         /// No stop condition (`STOP_NONE = 0`).
+        #[default]
         None = 0,
         /// Pitch angle limit exceeded (`STOP_PITCH = 1`).
         Pitch = 1,
@@ -207,8 +213,10 @@ vesc_protocol::wire_enum! {
 
 vesc_protocol::wire_enum! {
     /// Setpoint adjustment / pushback reason (`SetpointAdjustmentType` in `src/state.h`).
+    #[derive(Default)]
     pub enum SetpointAdjustmentType {
         /// No adjustment (`SAT_NONE = 0`).
+        #[default]
         None = 0,
         /// Startup nose leveling (`SAT_CENTERING = 1`).
         Centering = 1,
@@ -250,8 +258,10 @@ impl SetpointAdjustmentType {
 
 vesc_protocol::wire_enum! {
     /// Active beeper alert reason (`BeepReason` in `src/main.c`).
+    #[derive(Default)]
     pub enum BeepReason {
         /// No beep (`BEEP_NONE = 0`).
+        #[default]
         None = 0,
         /// Pack low voltage (`BEEP_LV = 1`).
         LowVoltage = 1,

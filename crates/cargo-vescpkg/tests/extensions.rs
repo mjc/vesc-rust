@@ -348,8 +348,4 @@ fn default_features_have_no_product_protocol_dependencies() {
     );
     let dependencies = String::from_utf8_lossy(&output.stdout);
     assert!(!dependencies.contains("keel-protocol"), "{dependencies}");
-    assert!(
-        !dependencies.contains("float-out-boy-protocol"),
-        "{dependencies}"
-    );
 }

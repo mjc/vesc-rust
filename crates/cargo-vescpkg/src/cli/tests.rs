@@ -306,7 +306,7 @@ fn parse_args_supports_elf_audit_options() {
         "cargo-vescpkg",
         "elf-audit",
         "-p",
-        "vesc-example-float-out-boy",
+        "float-out-boy",
         "--manifest-path",
         "tools/Cargo.toml",
         "--features",
@@ -319,7 +319,7 @@ fn parse_args_supports_elf_audit_options() {
     let Command::ElfAudit(args) = command else {
         panic!("expected elf-audit command");
     };
-    assert_eq!(args.package, "vesc-example-float-out-boy");
+    assert_eq!(args.package, "float-out-boy");
     assert_eq!(args.manifest_path, Some("tools/Cargo.toml".into()));
     assert_eq!(args.features.as_deref(), Some("feature-a,feature-b"));
     assert!(args.no_builtins);
@@ -1298,7 +1298,7 @@ fn parse_args_supports_size_report_options() {
         "cargo-vescpkg",
         "size-report",
         "-p",
-        "vesc-example-float-out-boy",
+        "float-out-boy",
         "--build",
         "--compare",
         "upstream-refloat.vescpkg",
@@ -1309,7 +1309,7 @@ fn parse_args_supports_size_report_options() {
     .expect("size-report flags parse") else {
         panic!("expected SizeReport command");
     };
-    assert_eq!(args.package, "vesc-example-float-out-boy");
+    assert_eq!(args.package, "float-out-boy");
     assert!(args.build);
     assert_eq!(
         args.compare,
@@ -1472,7 +1472,7 @@ fn size_report_input_distinguishes_build_and_explicit_files() {
     assert_eq!(
         elf.try_into_input().expect("valid ELF input"),
         SizeReportInput::Explicit {
-            package: "vesc-example-float-out-boy".to_owned(),
+            package: "float-out-boy".to_owned(),
             artifacts: ExplicitArtifacts::Elf("target/device.elf".into()),
         }
     );
@@ -1489,7 +1489,7 @@ fn size_report_input_distinguishes_build_and_explicit_files() {
     assert_eq!(
         archive.try_into_input().expect("valid archive input"),
         SizeReportInput::Explicit {
-            package: "vesc-example-float-out-boy".to_owned(),
+            package: "float-out-boy".to_owned(),
             artifacts: ExplicitArtifacts::Vescpkg("target/device.vescpkg".into()),
         }
     );
@@ -1509,7 +1509,7 @@ fn size_report_input_distinguishes_build_and_explicit_files() {
         both.try_into_input()
             .expect("valid combined explicit input"),
         SizeReportInput::Explicit {
-            package: "vesc-example-float-out-boy".to_owned(),
+            package: "float-out-boy".to_owned(),
             artifacts: ExplicitArtifacts::ElfAndVescpkg {
                 elf: "device.elf".into(),
                 vescpkg: "device.vescpkg".into(),

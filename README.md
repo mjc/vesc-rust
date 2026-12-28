@@ -38,7 +38,7 @@ Generated packages are written below `target/vescpkg/`.
 ```console
 $ cargo run -p cargo-vescpkg -- doctor
 $ cargo run -p cargo-vescpkg -- new my-monitor --template monitor
-$ cargo run -p cargo-vescpkg -- build -p vesc-example-float-out-boy
+$ cargo run -p cargo-vescpkg -- build -p float-out-boy
 ```
 
 `build` and `check` perform the ARM build and final link, run strict ELF, builtin, and stack audits by default, copy package assets, and assemble the `.vescpkg` archive without modifying the source tree. Packages that require an audit exception opt out explicitly with `audit-builtins = false` in `[package.metadata.vescpkg]`.
@@ -55,7 +55,7 @@ $ cargo run -p cargo-vescpkg -- build -p vesc-example-float-out-boy
 | `crates/vescpkg-client` | Reusable host VESC BLE/USB discovery, session, and saved device profile store |
 | `crates/cargo-vescpkg` | Host-side `cargo vescpkg` scaffolding, build, audit, size, install, device, and companion-dispatch CLI |
 | `crates/vesc-protocol` | Shared `no_std` framing, buffer, and smoke-test wire codecs used by host tools and package code |
-| `crates/float-out-boy-protocol` | Shared `no_std` wire and companion-EEPROM codecs for Float Out Boy |
+| `crates/refloat-protocol` | Allocation-free `no_std` Refloat wire protocol types and codecs shared across Float Out Boy, LCM firmware, and host tools |
 | [`crates/keel`](crates/keel/README.md) | VESC direct-drive balance package, built by `cargo build --release -p keel` as `Keel-0.1.0.vescpkg`, plus its `vescpkg-keel` companion CLI in `crates/keel/cli` |
 | `crates/keel-core` | Shared `no_std` Keel balance, calibration, and direct-drive calculations |
 | `crates/keel-protocol` | Shared `no_std` wire protocol for Keel firmware and host tools |
@@ -66,7 +66,7 @@ $ cargo run -p cargo-vescpkg -- build -p vesc-example-float-out-boy
 
 ## Examples
 
-- [Float Out Boy](examples/float-out-boy/README.md) is a full self-balancing skateboard package and a Rust port of [Refloat](https://github.com/lukash/refloat). The port is intentionally renamed to prevent confusion with the original project.
+- [Float Out Boy](crates/float-out-boy/README.md) is a full self-balancing skateboard package and a Rust port of [Refloat](https://github.com/lukash/refloat). The port is intentionally renamed to prevent confusion with the original project.
 - `alloc-smoke` proves that Rust allocation can use the firmware allocator.
 - `control-loop-smoke` exercises a no-actuation periodic thread and shared state.
 - `loopback` is a small optional BLE loopback demo package.

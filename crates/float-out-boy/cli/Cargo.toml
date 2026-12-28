@@ -1,0 +1,15 @@
+[package]
+name = "vescpkg-fob"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Float Out Boy companion CLI for Refloat-compatible realtime capture."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+refloat-protocol = { path = "../../refloat-protocol" }
+vescpkg-client = { path = "../../vescpkg-client", features = ["cli"] }

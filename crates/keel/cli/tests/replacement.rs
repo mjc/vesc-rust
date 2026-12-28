@@ -199,7 +199,7 @@ impl PackageInstallTransport for Flash {
 
 #[test]
 fn restore_float_out_boy_after_partial_and_complete_keel_installs() {
-    let original = Archive::build("vesc-example-float-out-boy", "Float Out Boy");
+    let original = Archive::build("float-out-boy", "Float Out Boy");
     let mut candidate = Archive::build("keel", "Keel");
     let before = Package::from_bytes(&original.bytes).unwrap();
     let after = Package::from_bytes(&candidate.bytes).unwrap();

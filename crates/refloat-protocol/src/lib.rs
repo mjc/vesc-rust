@@ -253,6 +253,10 @@ vesc_protocol::wire_enum! {
         AlertsControl = 36,
         /// Data recorder control (`COMMAND_DATA_RECORD = 41`).
         DataRecord = 41,
+        /// Data recorder header response (`COMMAND_DATA_RECORD_HEADER = 42`).
+        DataRecordHeader = 42,
+        /// Data recorder sample-data response (`COMMAND_DATA_RECORD_DATA = 43`).
+        DataRecordData = 43,
         /// Reserved external LCM debug command (`COMMAND_LCM_DEBUG = 99`).
         LcmDebug = 99,
     }

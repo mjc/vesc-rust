@@ -807,11 +807,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "float-out-boy-protocol"
+name = "float-out-boy"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.13.2",
+ "pin-init",
  "proptest",
+ "refloat-protocol",
  "vesc-protocol",
+ "vescpkg-build-support",
+ "vescpkg-rs",
 ]
 
 [[package]]
@@ -2577,18 +2582,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vesc-example-float-out-boy"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.13.2",
- "pin-init",
- "proptest",
- "vesc-protocol",
- "vescpkg-build-support",
- "vescpkg-rs",
-]
-
-[[package]]
 name = "vesc-example-loopback"
 version = "0.1.0"
 dependencies = [
@@ -2675,14 +2668,8 @@ name = "vescpkg-fob"
 version = "0.1.0"
 dependencies = [
  "clap",
- "float-out-boy-protocol",
- "proptest",
- "serde",
- "serde_json",
- "vesc-protocol",
+ "refloat-protocol",
  "vescpkg-client",
- "vescpkg-rs",
- "vescpkg-rs-units",
 ]
 
 [[package]]

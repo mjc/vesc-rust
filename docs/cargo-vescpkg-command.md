@@ -184,8 +184,8 @@ and validates the assembled archive. It writes only Cargo target output.
 To inspect native ELF and `.vescpkg` sizes for a built Cargo package (pass `--build` to build first, `--compare <path>` to diff against a captured upstream `.vescpkg`, `--compression <zopfli|fast>` for `--build` and QML `qCompress` measurement, or `--json` for machine-readable output):
 
 ```console
-cargo run -p cargo-vescpkg -- size-report -p vesc-example-float-out-boy --build
-cargo run -p cargo-vescpkg -- size-report -p vesc-example-float-out-boy --compare upstream-refloat.vescpkg
+cargo run -p cargo-vescpkg -- size-report -p float-out-boy --build
+cargo run -p cargo-vescpkg -- size-report -p float-out-boy --compare upstream-refloat.vescpkg
 ```
 
 To assemble an existing external `pkgdesc.qml` tree without Cargo metadata:

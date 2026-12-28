@@ -308,7 +308,7 @@ struct FirmwareImuArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 struct ElfAuditArgs {
-    #[arg(short = 'p', long, default_value = "vesc-example-float-out-boy")]
+    #[arg(short = 'p', long, default_value = "float-out-boy")]
     package: String,
     #[arg(long)]
     manifest_path: Option<PathBuf>,
@@ -328,7 +328,7 @@ struct ElfAuditArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 struct SizeReportArgs {
-    #[arg(short = 'p', long, default_value = "vesc-example-float-out-boy")]
+    #[arg(short = 'p', long, default_value = "float-out-boy")]
     package: String,
     #[arg(long, conflicts_with_all = ["elf", "vescpkg"])]
     manifest_path: Option<PathBuf>,
