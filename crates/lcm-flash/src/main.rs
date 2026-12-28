@@ -1,6 +1,7 @@
 //! Offline packager, ST-Link programmer and UART updater for the bench LCM.
 #![forbid(unsafe_code)]
 
+mod audit;
 mod bench;
 mod image;
 mod swd;
@@ -143,6 +144,24 @@ fn report(protection: u32) {
     }
 }
 
+fn report_option_bytes(ob: bench::OptionBytes) {
+    let opterr = (ob.obr & bench::OBR_OPTERR) != 0;
+    let rdprt1 = (ob.obr & bench::OBR_RDPRT1) != 0;
+    let rdprt2 = (ob.obr & bench::OBR_RDPRT2) != 0;
+    let rdp_hw = ob.words[0] & 0xffff;
+    println!(
+        "FLASH_OBR = {:#010x} (OPTERR={opterr}, RDPRT1={rdprt1}, RDPRT2={rdprt2})",
+        ob.obr
+    );
+    println!(
+        "OB0 (0x1FFFF800) = {:#010x} (RDP halfword = {rdp_hw:#06x})",
+        ob.words[0]
+    );
+    if let Err(err) = ob.verify_unlocked() {
+        eprintln!("WARNING: {err}");
+    }
+}
+
 fn write_main(write: Write, bytes: &[u8]) -> Result<()> {
     ensure!(
         write.write,
@@ -186,7 +205,9 @@ fn main() -> Result<()> {
             }
         }
         Action::Inspect(connection) => {
-            report(swd::StLink::connect(&connection.probe)?.protection()?);
+            let mut device = swd::StLink::connect(&connection.probe)?;
+            report(device.protection()?);
+            report_option_bytes(device.option_bytes()?);
         }
         Action::Backup { connection, output } => {
             let mut device = swd::StLink::connect(&connection.probe)?;
@@ -261,6 +282,7 @@ mod tests {
                 vector.copy_from_slice(&(base + 201).to_le_bytes());
             }
             bytes[192..200].copy_from_slice(marker);
+            bytes[200..202].copy_from_slice(&[0xfe, 0xe7]);
             bytes
         }
         let directory = tempfile::tempdir()?;

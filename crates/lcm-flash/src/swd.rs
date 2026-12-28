@@ -1,6 +1,6 @@
 //! ST-Link SWD transport for the HK32F030MF4P6 target.
 
-use crate::bench::SIZE as FLASH_LEN;
+use crate::bench::{FLASH_OBR_ADDR, OPT_BYTES_BASE, OptionBytes, SIZE as FLASH_LEN};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -26,6 +26,13 @@ const SRAM_NAME: &str = "SRAM";
 const SRAM_BASE: u64 = 0x2000_0000;
 const SRAM_END: u64 = 0x2000_0800;
 const FLASH_WRPR_ADDR: u64 = 0x4002_2020;
+const OPT_BYTES_START: u64 = OPT_BYTES_BASE as u64;
+const OPT_BYTES_END: u64 = OPT_BYTES_START + 0x18;
+const SYSTEM_MEM_START: u64 = 0x1fff_e000;
+const SYSTEM_MEM_END: u64 = 0x2000_0000;
+const EEPROM_START: u64 = 0x0c00_0000;
+const EEPROM_END: u64 = 0x0c00_01c0;
+const PERIPH_START: u64 = 0x4000_0000;
 
 /// Conservative SWD clock supported by ST-Link V2 (`Hz400000`) and capped on V3.
 const SWD_SPEED_KHZ: u32 = 400;
@@ -179,6 +186,24 @@ impl crate::Device for StLink {
             .with_context(|| format!("read FLASH_WRPR at {FLASH_WRPR_ADDR:#010x}"))
     }
 
+    fn option_bytes(&mut self) -> Result<OptionBytes> {
+        let mut core = self
+            .session
+            .core(self.core_index)
+            .with_context(|| format!("access {TARGET_NAME} core {CORE_NAME}"))?;
+        let obr = core
+            .read_word_32(u64::from(FLASH_OBR_ADDR))
+            .with_context(|| format!("read FLASH_OBR at {FLASH_OBR_ADDR:#010x}"))?;
+        let mut words = [0u32; 6];
+        for (i, word) in words.iter_mut().enumerate() {
+            let addr = OPT_BYTES_START + (i as u64) * 4;
+            *word = core
+                .read_word_32(addr)
+                .with_context(|| format!("read Option Bytes word at {addr:#010x}"))?;
+        }
+        Ok(OptionBytes { obr, words })
+    }
+
     fn program(&mut self, image: &[u8]) -> Result<()> {
         let (_target, _core_index, loader) = prepare_plan(image)?;
         validate_target(self.session.target())
@@ -322,9 +347,27 @@ fn prepare_plan(image: &[u8]) -> Result<(Target, usize, FlashLoader)> {
 
 fn load_and_validate_target() -> Result<Target> {
     let registry = Registry::from_builtin_families();
-    let target = registry
+    let mut target = registry
         .get_target_by_name(TARGET_NAME)
         .with_context(|| format!("load builtin target {TARGET_NAME}"))?;
+    // probe-rs 0.32's built-in HK32F030MF4P6 definition includes
+    // hk32f030mxx_opt (0x1ffff800..0x1ffff818) and hk32f030mxx_eeprom.
+    // Strip all Option Byte and EEPROM algorithms and NVM regions before any
+    // session or FlashLoader is ever created, then assert none remain.
+    target.flash_algorithms.retain(|algo| {
+        let r = &algo.flash_properties.address_range;
+        let overlaps_opt = r.end > OPT_BYTES_START && r.start < OPT_BYTES_END;
+        let overlaps_eeprom = r.end > EEPROM_START && r.start < EEPROM_END;
+        !overlaps_opt && !overlaps_eeprom
+    });
+    target.memory_map.retain(|region| match region {
+        MemoryRegion::Nvm(nvm) => {
+            let overlaps_opt = nvm.range.end > OPT_BYTES_START && nvm.range.start < OPT_BYTES_END;
+            let overlaps_eeprom = nvm.range.end > EEPROM_START && nvm.range.start < EEPROM_END;
+            !overlaps_opt && !overlaps_eeprom
+        }
+        _ => true,
+    });
     validate_target(&target)?;
     Ok(target)
 }
@@ -350,6 +393,47 @@ fn validate_target(target: &Target) -> Result<()> {
     }
 
     validate_flash_region(target)?;
+    // Explicitly reject any target definition that exposes Option Bytes or EEPROM
+    // flash algorithms or NVM regions (e.g. from a future target-gen regeneration).
+    for algo in &target.flash_algorithms {
+        let r = &algo.flash_properties.address_range;
+        ensure!(
+            r.end <= OPT_BYTES_START || r.start >= OPT_BYTES_END,
+            "target {} exposes an Option Byte flash algorithm {} ({:#x}..{:#x})",
+            target.name,
+            algo.name,
+            r.start,
+            r.end
+        );
+        ensure!(
+            r.end <= EEPROM_START || r.start >= EEPROM_END,
+            "target {} exposes an EEPROM flash algorithm {} ({:#x}..{:#x})",
+            target.name,
+            algo.name,
+            r.start,
+            r.end
+        );
+    }
+    for region in &target.memory_map {
+        if let MemoryRegion::Nvm(nvm) = region {
+            ensure!(
+                nvm.range.end <= OPT_BYTES_START || nvm.range.start >= OPT_BYTES_END,
+                "target {} exposes an Option Byte NVM region {:?} ({:#x}..{:#x})",
+                target.name,
+                nvm.name,
+                nvm.range.start,
+                nvm.range.end
+            );
+            ensure!(
+                nvm.range.end <= EEPROM_START || nvm.range.start >= EEPROM_END,
+                "target {} exposes an EEPROM NVM region {:?} ({:#x}..{:#x})",
+                target.name,
+                nvm.name,
+                nvm.range.start,
+                nvm.range.end
+            );
+        }
+    }
     let ram_region = validate_ram_region(target)?;
     let raw_algo = validate_flash_algorithm(target)?;
     let assembled = FlashAlgorithm::assemble_from_raw(raw_algo, ram_region, target)
@@ -483,8 +567,38 @@ fn validate_assembled_algorithm(assembled: &FlashAlgorithm) -> Result<()> {
 }
 
 fn validate_staged_loader(loader: &FlashLoader, image: &[u8]) -> Result<()> {
+    let chunks: Vec<(u64, &[u8])> = loader.data().collect();
+    validate_staged_chunks(&chunks, image)
+}
+
+fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> Result<()> {
+    for &(addr, data) in chunks {
+        let end = addr
+            .checked_add(data.len() as u64)
+            .context("staged chunk address overflow")?;
+        ensure!(
+            end <= OPT_BYTES_START || addr >= OPT_BYTES_END,
+            "refusing to stage write overlapping Option Bytes ({addr:#010x}..{end:#010x})"
+        );
+        ensure!(
+            end <= SYSTEM_MEM_START || addr >= SYSTEM_MEM_END,
+            "refusing to stage write overlapping System Memory ({addr:#010x}..{end:#010x})"
+        );
+        ensure!(
+            end <= EEPROM_START || addr >= EEPROM_END,
+            "refusing to stage write overlapping EEPROM ({addr:#010x}..{end:#010x})"
+        );
+        ensure!(
+            end <= PERIPH_START,
+            "refusing to stage write overlapping peripheral space ({addr:#010x}..{end:#010x})"
+        );
+        ensure!(
+            addr >= FLASH_BASE && end <= FLASH_END,
+            "staged chunk {addr:#010x}..{end:#010x} outside main flash ({FLASH_BASE:#010x}..{FLASH_END:#010x})"
+        );
+    }
     ensure!(
-        image.len() == FLASH_LEN && loader.data().eq([(FLASH_BASE, image)]),
+        image.len() == FLASH_LEN && chunks == [(FLASH_BASE, image)],
         "expected one complete main flash image and no other staged writes"
     );
     Ok(())
@@ -678,6 +792,26 @@ mod tests {
         dup.name = "other_algo".to_owned();
         overlap_algo.flash_algorithms.push(dup);
         assert!(validate_target(&overlap_algo).is_err());
+
+        // Re-introducing an Option Byte flash algorithm must fail validate_target.
+        let mut opt_algo = base.clone();
+        let mut opt = opt_algo.flash_algorithms[0].clone();
+        opt.name = "hk32f030mxx_opt".to_owned();
+        opt.default = false;
+        opt.flash_properties.address_range = OPT_BYTES_START..OPT_BYTES_END;
+        opt_algo.flash_algorithms.push(opt);
+        assert!(validate_target(&opt_algo).is_err());
+
+        // Re-introducing an Option Byte NVM region must fail validate_target.
+        let mut opt_nvm = base;
+        opt_nvm.memory_map.push(MemoryRegion::Nvm(NvmRegion {
+            name: Some("OPT".to_owned()),
+            range: OPT_BYTES_START..OPT_BYTES_END,
+            cores: vec![CORE_NAME.to_owned()],
+            is_alias: false,
+            access: None,
+        }));
+        assert!(validate_target(&opt_nvm).is_err());
     }
 
     #[test]
@@ -695,13 +829,38 @@ mod tests {
             .unwrap();
         assert!(validate_staged_loader(&shifted, &full).is_err());
 
-        let mut opt = target.flash_loader();
-        opt.add_data(0x1fff_f800, &[0xff; 2]).unwrap();
-        assert!(validate_staged_loader(&opt, &full).is_err());
+        // The stripped target refuses Option Bytes and EEPROM inside probe-rs itself.
+        let mut opt_stripped = target.flash_loader();
+        assert!(opt_stripped.add_data(OPT_BYTES_START, &[0xff; 2]).is_err());
+        let mut eeprom_stripped = target.flash_loader();
+        assert!(eeprom_stripped.add_data(EEPROM_START, &[0x00; 4]).is_err());
 
-        let mut eeprom = target.flash_loader();
-        eeprom.add_data(0x0c00_0000, &[0x00; 4]).unwrap();
-        assert!(validate_staged_loader(&eeprom, &full).is_err());
+        // Even on an unstripped raw target definition, validate_staged_loader
+        // must explicitly reject Option Bytes, System Memory, EEPROM, and peripherals.
+        let raw_target = Registry::from_builtin_families()
+            .get_target_by_name(TARGET_NAME)
+            .unwrap();
+        let mut opt = raw_target.flash_loader();
+        opt.add_data(OPT_BYTES_START, &[0xff; 2]).unwrap();
+        let err = validate_staged_loader(&opt, &full).unwrap_err().to_string();
+        assert!(err.contains("Option Bytes"), "unexpected error: {err}");
+
+        let err = validate_staged_chunks(&[(SYSTEM_MEM_START, &[0x00; 4])], &full)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("System Memory"), "unexpected error: {err}");
+
+        let mut eeprom = raw_target.flash_loader();
+        eeprom.add_data(EEPROM_START, &[0x00; 4]).unwrap();
+        let err = validate_staged_loader(&eeprom, &full)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EEPROM"), "unexpected error: {err}");
+
+        let err = validate_staged_chunks(&[(0x4002_2008, &[0x00; 4])], &full)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("peripheral space"), "unexpected error: {err}");
     }
 
     #[test]

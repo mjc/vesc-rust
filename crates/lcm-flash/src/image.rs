@@ -1,4 +1,5 @@
 //! Offline LCM factory image creation, validation, and slot packaging.
+use crate::audit::{self, Role};
 use anyhow::{Context, bail, ensure};
 use lcm_protocol::recovery::{
     BASE, BODY, KEY_OFFSET, Key, PAGE, SLOT, Slots, image, provisioned, selected,
@@ -76,7 +77,8 @@ pub fn validate_loader(loader: &[u8]) -> anyhow::Result<()> {
         "loader size {} is out of bounds",
         loader.len()
     );
-    validate_vectors_and_marker(loader, FLASH_BASE, loader.len(), LOADER_MARKER, "loader")
+    validate_vectors_and_marker(loader, FLASH_BASE, loader.len(), LOADER_MARKER, "loader")?;
+    audit::verify_binary(Role::Loader, FLASH_BASE, loader)
 }
 
 fn validate_app(slot: u8, app: &[u8]) -> anyhow::Result<()> {
@@ -90,7 +92,8 @@ fn validate_app(slot: u8, app: &[u8]) -> anyhow::Result<()> {
         "{label} size {} is out of bounds",
         app.len()
     );
-    validate_vectors_and_marker(app, slot_base(slot), app.len(), APP_MARKER, label)
+    validate_vectors_and_marker(app, slot_base(slot), app.len(), APP_MARKER, label)?;
+    audit::verify_binary(Role::App, slot_base(slot), app)
 }
 
 fn package_slot(key: &Key, slot: u8, version: u32, app: &[u8]) -> anyhow::Result<[u8; SLOT]> {
@@ -133,6 +136,7 @@ pub fn validate(factory: &[u8]) -> anyhow::Result<&Key> {
         LOADER_MARKER,
         "factory loader",
     )?;
+    audit::verify_binary(Role::Loader, FLASH_BASE, &factory[..KEY_OFFSET])?;
     let key: &Key = factory[KEY_OFFSET..LOADER_SIZE]
         .try_into()
         .context("invalid factory key length")?;
@@ -162,6 +166,7 @@ pub fn validate(factory: &[u8]) -> anyhow::Result<&Key> {
         "factory slot A size is out of bounds"
     );
     validate_vectors_and_marker(&slot_a[..size], BASE, size, APP_MARKER, "factory slot A")?;
+    audit::verify_binary(Role::App, BASE, &slot_a[..size])?;
     ensure!(
         slot_a[size..BODY].iter().all(|&byte| byte == 0xff),
         "factory slot A padding is not erased"
