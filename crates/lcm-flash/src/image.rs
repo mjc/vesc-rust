@@ -1,31 +1,24 @@
 //! Offline LCM factory image creation, validation, and slot packaging.
 use crate::audit::{self, Role};
+use crate::hk32::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, LOADER_SIZE};
 use anyhow::{Context, bail, ensure};
 use lcm_protocol::recovery::{
-    BASE, BODY, KEY_OFFSET, Key, PAGE, SLOT, Slots, image, provisioned, selected,
+    BASE, BODY, KEY_OFFSET, Key, MANIFEST_HEADER_LEN, PAGE, SLOT, Slots, VECTORS_LEN, image,
+    provisioned, selected, slot_base,
 };
 
-const FLASH_BASE: u32 = 0x0800_0000;
-const LOADER_SIZE: usize = 8192;
 const SLOT_B_OFFSET: usize = LOADER_SIZE + SLOT;
-const FLASH_SIZE: usize = LOADER_SIZE + 2 * SLOT;
-const INITIAL_MSP: u32 = 0x2000_0800;
-const VECTORS_LEN: usize = 192;
-const MARKER_LEN: usize = 8;
-const CODE_OFFSET: usize = VECTORS_LEN + MARKER_LEN;
+pub const MARKER_LEN: usize = 8;
+pub const CODE_OFFSET: usize = VECTORS_LEN + MARKER_LEN;
 const MIN_IMAGE_LEN: usize = CODE_OFFSET + 2;
-const MANIFEST_HEADER_LEN: usize = 52;
-const LOADER_MARKER: &[u8; MARKER_LEN] = b"PVLDR001";
-const APP_MARKER: &[u8; MARKER_LEN] = b"PVAPP001";
+pub const LOADER_MARKER: &[u8; MARKER_LEN] = b"PVLDR001";
+pub const APP_MARKER: &[u8; MARKER_LEN] = b"PVAPP001";
 
 const _: () = assert!(KEY_OFFSET == LOADER_SIZE - 32);
+#[allow(clippy::cast_possible_truncation)]
 const _: () = assert!(BASE == FLASH_BASE + LOADER_SIZE as u32);
-const _: () = assert!(FLASH_SIZE == 16384);
+const _: () = assert!(FLASH_SIZE == 16_384);
 const _: () = assert!(BODY == SLOT - PAGE);
-
-fn slot_base(slot: u8) -> u32 {
-    BASE + u32::from(slot) * SLOT as u32
-}
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> anyhow::Result<u32> {
     let slice = bytes
@@ -39,7 +32,7 @@ fn validate_vectors_and_marker(
     bytes: &[u8],
     base: u32,
     code_limit: usize,
-    marker: &[u8; MARKER_LEN],
+    marker: [u8; MARKER_LEN],
     label: &str,
 ) -> anyhow::Result<()> {
     ensure!(
@@ -54,11 +47,13 @@ fn validate_vectors_and_marker(
         read_u32_le(bytes, 0)? == INITIAL_MSP,
         "invalid {label} initial stack pointer"
     );
+    let code_offset_u32 = u32::try_from(CODE_OFFSET).context("code offset overflow")?;
     let code_start = base
-        .checked_add(CODE_OFFSET as u32)
+        .checked_add(code_offset_u32)
         .context("image base overflow")?;
+    let code_end_off = u32::try_from(code_limit - 2).context("image limit overflow")?;
     let code_end = base
-        .checked_add((code_limit - 2) as u32)
+        .checked_add(code_end_off)
         .context("image limit overflow")?;
     for index in 1..(VECTORS_LEN / 4) {
         let vector = read_u32_le(bytes, index * 4)?;
@@ -77,7 +72,7 @@ pub fn validate_loader(loader: &[u8]) -> anyhow::Result<()> {
         "loader size {} is out of bounds",
         loader.len()
     );
-    validate_vectors_and_marker(loader, FLASH_BASE, loader.len(), LOADER_MARKER, "loader")?;
+    validate_vectors_and_marker(loader, FLASH_BASE, loader.len(), *LOADER_MARKER, "loader")?;
     audit::verify_binary(Role::Loader, FLASH_BASE, loader)
 }
 
@@ -92,7 +87,7 @@ fn validate_app(slot: u8, app: &[u8]) -> anyhow::Result<()> {
         "{label} size {} is out of bounds",
         app.len()
     );
-    validate_vectors_and_marker(app, slot_base(slot), app.len(), APP_MARKER, label)?;
+    validate_vectors_and_marker(app, slot_base(slot), app.len(), *APP_MARKER, label)?;
     audit::verify_binary(Role::App, slot_base(slot), app)
 }
 
@@ -133,7 +128,7 @@ pub fn validate(factory: &[u8]) -> anyhow::Result<&Key> {
         &factory[..KEY_OFFSET],
         FLASH_BASE,
         KEY_OFFSET,
-        LOADER_MARKER,
+        *LOADER_MARKER,
         "factory loader",
     )?;
     audit::verify_binary(Role::Loader, FLASH_BASE, &factory[..KEY_OFFSET])?;
@@ -165,7 +160,7 @@ pub fn validate(factory: &[u8]) -> anyhow::Result<&Key> {
         (MIN_IMAGE_LEN..=BODY).contains(&size),
         "factory slot A size is out of bounds"
     );
-    validate_vectors_and_marker(&slot_a[..size], BASE, size, APP_MARKER, "factory slot A")?;
+    validate_vectors_and_marker(&slot_a[..size], BASE, size, *APP_MARKER, "factory slot A")?;
     audit::verify_binary(Role::App, BASE, &slot_a[..size])?;
     ensure!(
         slot_a[size..BODY].iter().all(|&byte| byte == 0xff),
@@ -181,28 +176,29 @@ pub fn validate(factory: &[u8]) -> anyhow::Result<&Key> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_image(base: u32, marker: [u8; MARKER_LEN], len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    out[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
+    let entry = base + u32::try_from(CODE_OFFSET).unwrap() + 1;
+    for vector in out[4..VECTORS_LEN].as_chunks_mut::<4>().0 {
+        vector.copy_from_slice(&entry.to_le_bytes());
+    }
+    out[VECTORS_LEN..CODE_OFFSET].copy_from_slice(&marker);
+    out[CODE_OFFSET..CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     const TEST_KEY: Key = [0x42; 32];
 
-    fn make_image(base: u32, marker: &[u8; MARKER_LEN], len: usize) -> Vec<u8> {
-        let mut out = vec![0u8; len];
-        out[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
-        let entry = base + CODE_OFFSET as u32 + 1;
-        for index in 1..(VECTORS_LEN / 4) {
-            out[index * 4..index * 4 + 4].copy_from_slice(&entry.to_le_bytes());
-        }
-        out[VECTORS_LEN..CODE_OFFSET].copy_from_slice(marker);
-        out[CODE_OFFSET..CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
-        out
-    }
-
     #[test]
     fn factory_round_trips_and_validates_layout() {
-        let loader = make_image(FLASH_BASE, LOADER_MARKER, 512);
-        let a = make_image(BASE, APP_MARKER, 256);
-        let b = make_image(slot_base(1), APP_MARKER, 288);
+        let loader = test_image(FLASH_BASE, *LOADER_MARKER, 512);
+        let a = test_image(BASE, *APP_MARKER, 256);
+        let b = test_image(slot_base(1), *APP_MARKER, 288);
 
         let image = factory(&loader, 7, &a, &b).unwrap();
         assert_eq!(image.len(), FLASH_SIZE);
@@ -228,37 +224,40 @@ mod tests {
 
     #[test]
     fn factory_rejects_bad_loader_and_version() {
-        let loader = make_image(FLASH_BASE, LOADER_MARKER, 256);
-        let a = make_image(BASE, APP_MARKER, 256);
-        let b = make_image(slot_base(1), APP_MARKER, 256);
+        let loader = test_image(FLASH_BASE, *LOADER_MARKER, 256);
+        let a = test_image(BASE, *APP_MARKER, 256);
+        let b = test_image(slot_base(1), *APP_MARKER, 256);
+        let code_off = u32::try_from(CODE_OFFSET).unwrap();
 
         assert!(factory(&loader, 0, &a, &b).is_err());
         assert!(factory(&loader[..CODE_OFFSET], 1, &a, &b).is_err());
         assert!(
             factory(
-                &make_image(FLASH_BASE, LOADER_MARKER, KEY_OFFSET + 1),
+                &test_image(FLASH_BASE, *LOADER_MARKER, KEY_OFFSET + 1),
                 1,
                 &a,
                 &b
             )
             .is_err()
         );
-        assert!(factory(&make_image(FLASH_BASE, APP_MARKER, 256), 1, &a, &b).is_err());
+        assert!(factory(&test_image(FLASH_BASE, *APP_MARKER, 256), 1, &a, &b).is_err());
 
         let mut bad_msp = loader.clone();
         bad_msp[..4].copy_from_slice(&(INITIAL_MSP + 4).to_le_bytes());
         assert!(factory(&bad_msp, 1, &a, &b).is_err());
 
         let mut non_thumb = loader.clone();
-        non_thumb[4..8].copy_from_slice(&(FLASH_BASE + CODE_OFFSET as u32).to_le_bytes());
+        non_thumb[4..8].copy_from_slice(&(FLASH_BASE + code_off).to_le_bytes());
         assert!(factory(&non_thumb, 1, &a, &b).is_err());
 
         let mut in_marker = loader.clone();
-        in_marker[4..8].copy_from_slice(&(FLASH_BASE + CODE_OFFSET as u32 - 1).to_le_bytes());
+        in_marker[4..8].copy_from_slice(&(FLASH_BASE + code_off - 1).to_le_bytes());
         assert!(factory(&in_marker, 1, &a, &b).is_err());
 
         let mut past_end = loader.clone();
-        past_end[4..8].copy_from_slice(&(FLASH_BASE + loader.len() as u32 + 1).to_le_bytes());
+        past_end[4..8].copy_from_slice(
+            &(FLASH_BASE + u32::try_from(loader.len()).unwrap() + 1).to_le_bytes(),
+        );
         assert!(factory(&past_end, 1, &a, &b).is_err());
 
         let mut bad_fault = loader;
@@ -268,9 +267,10 @@ mod tests {
 
     #[test]
     fn package_rejects_swapped_slots_bad_marker_and_key() {
-        let loader = make_image(FLASH_BASE, LOADER_MARKER, 256);
-        let a = make_image(BASE, APP_MARKER, 256);
-        let b = make_image(slot_base(1), APP_MARKER, 256);
+        let loader = test_image(FLASH_BASE, *LOADER_MARKER, 256);
+        let a = test_image(BASE, *APP_MARKER, 256);
+        let b = test_image(slot_base(1), *APP_MARKER, 256);
+        let code_off = u32::try_from(CODE_OFFSET).unwrap();
 
         assert!(package(&[0; 32], 1, &a, &b).is_err());
         assert!(package(&[0xff; 32], 1, &a, &b).is_err());
@@ -282,22 +282,22 @@ mod tests {
                 &TEST_KEY,
                 1,
                 &a,
-                &make_image(slot_base(1), APP_MARKER, BODY + 1)
+                &test_image(slot_base(1), *APP_MARKER, BODY + 1)
             )
             .is_err()
         );
         assert!(package(&TEST_KEY, 1, &a[..CODE_OFFSET], &b).is_err());
 
         let mut bad_fault = b.clone();
-        bad_fault[8..12].copy_from_slice(&(BASE + CODE_OFFSET as u32 + 1).to_le_bytes());
+        bad_fault[8..12].copy_from_slice(&(BASE + code_off + 1).to_le_bytes());
         assert!(package(&TEST_KEY, 1, &a, &bad_fault).is_err());
     }
 
     #[test]
     fn validate_rejects_noncanonical_slot_a_or_dirty_slot_b() {
-        let loader = make_image(FLASH_BASE, LOADER_MARKER, 256);
-        let a = make_image(BASE, APP_MARKER, 256);
-        let b = make_image(slot_base(1), APP_MARKER, 256);
+        let loader = test_image(FLASH_BASE, *LOADER_MARKER, 256);
+        let a = test_image(BASE, *APP_MARKER, 256);
+        let b = test_image(slot_base(1), *APP_MARKER, 256);
         let good = factory(&loader, 1, &a, &b).unwrap();
         let key = *validate(&good).unwrap();
 

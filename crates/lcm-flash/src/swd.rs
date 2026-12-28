@@ -1,6 +1,14 @@
 //! ST-Link SWD transport for the HK32F030MF4P6 target.
 
-use crate::bench::{FLASH_OBR_ADDR, OPT_BYTES_BASE, OptionBytes, SIZE as FLASH_LEN};
+use crate::bench::OptionBytes;
+use crate::hk32::{
+    EEPROM_END as HK32_EEPROM_END, EEPROM_START as HK32_EEPROM_START,
+    FLASH_BASE as HK32_FLASH_BASE, FLASH_OBR_ADDR, FLASH_SIZE as FLASH_LEN,
+    FLASH_WRPR_ADDR as HK32_FLASH_WRPR_ADDR, OPT_BYTES_BASE,
+    OPT_BYTES_WORD_END as HK32_OPT_BYTES_WORD_END, PERIPH_START as HK32_PERIPH_START,
+    SRAM_BASE as HK32_SRAM_BASE, SRAM_END as HK32_SRAM_END, SYSTEM_MEM_END as HK32_SYSTEM_MEM_END,
+    SYSTEM_MEM_START as HK32_SYSTEM_MEM_START, overlaps_u64,
+};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,22 +25,33 @@ const TARGET_NAME: &str = "HK32F030MF4P6";
 const CORE_NAME: &str = "main";
 const FLASH_NAME: &str = "FLASH";
 const FLASH_ALGO_NAME: &str = "hk32f030mxx_16";
-const FLASH_BASE: u64 = 0x0800_0000;
+const FLASH_BASE: u64 = HK32_FLASH_BASE as u64;
 const FLASH_END: u64 = FLASH_BASE + FLASH_LEN as u64;
 const FLASH_PAGE_SIZE: u32 = 0x80;
 const FLASH_SECTOR_SIZE: u64 = 0x80;
 const FLASH_ERASED_BYTE: u8 = 0xaa;
 const SRAM_NAME: &str = "SRAM";
-const SRAM_BASE: u64 = 0x2000_0000;
-const SRAM_END: u64 = 0x2000_0800;
-const FLASH_WRPR_ADDR: u64 = 0x4002_2020;
+const SRAM_BASE: u64 = HK32_SRAM_BASE as u64;
+const SRAM_END: u64 = HK32_SRAM_END as u64;
+const FLASH_WRPR_ADDR: u64 = HK32_FLASH_WRPR_ADDR as u64;
 const OPT_BYTES_START: u64 = OPT_BYTES_BASE as u64;
-const OPT_BYTES_END: u64 = OPT_BYTES_START + 0x18;
-const SYSTEM_MEM_START: u64 = 0x1fff_e000;
-const SYSTEM_MEM_END: u64 = 0x2000_0000;
-const EEPROM_START: u64 = 0x0c00_0000;
-const EEPROM_END: u64 = 0x0c00_01c0;
-const PERIPH_START: u64 = 0x4000_0000;
+const OPT_BYTES_END: u64 = HK32_OPT_BYTES_WORD_END as u64;
+const SYSTEM_MEM_START: u64 = HK32_SYSTEM_MEM_START as u64;
+const SYSTEM_MEM_END: u64 = HK32_SYSTEM_MEM_END as u64;
+const EEPROM_START: u64 = HK32_EEPROM_START as u64;
+const EEPROM_END: u64 = HK32_EEPROM_END as u64;
+const PERIPH_START: u64 = HK32_PERIPH_START as u64;
+
+const FORBIDDEN_NVM_RANGES: [(&str, u64, u64); 2] = [
+    ("Option Byte", OPT_BYTES_START, OPT_BYTES_END),
+    ("EEPROM", EEPROM_START, EEPROM_END),
+];
+
+fn overlaps_forbidden_nvm(start: u64, end: u64) -> Option<&'static str> {
+    FORBIDDEN_NVM_RANGES
+        .iter()
+        .find_map(|&(label, lo, hi)| overlaps_u64(start, end, lo, hi).then_some(label))
+}
 
 /// Conservative SWD clock supported by ST-Link V2 (`Hz400000`) and capped on V3.
 const SWD_SPEED_KHZ: u32 = 400;
@@ -53,9 +72,9 @@ const STLINK_USB_PIDS: &[u16] = &[
 ];
 
 /// Lists selector strings for currently attached ST-Link probes only.
-pub fn list() -> Result<Vec<String>> {
+pub fn list() -> Vec<String> {
     let probes = Lister::new().list_all();
-    Ok(stlink_selectors(&probes))
+    stlink_selectors(&probes)
 }
 
 /// Validates HK32F030MF4P6 geometry, assembles `hk32f030mxx_16`, and stages an
@@ -356,16 +375,10 @@ fn load_and_validate_target() -> Result<Target> {
     // session or FlashLoader is ever created, then assert none remain.
     target.flash_algorithms.retain(|algo| {
         let r = &algo.flash_properties.address_range;
-        let overlaps_opt = r.end > OPT_BYTES_START && r.start < OPT_BYTES_END;
-        let overlaps_eeprom = r.end > EEPROM_START && r.start < EEPROM_END;
-        !overlaps_opt && !overlaps_eeprom
+        overlaps_forbidden_nvm(r.start, r.end).is_none()
     });
     target.memory_map.retain(|region| match region {
-        MemoryRegion::Nvm(nvm) => {
-            let overlaps_opt = nvm.range.end > OPT_BYTES_START && nvm.range.start < OPT_BYTES_END;
-            let overlaps_eeprom = nvm.range.end > EEPROM_START && nvm.range.start < EEPROM_END;
-            !overlaps_opt && !overlaps_eeprom
-        }
+        MemoryRegion::Nvm(nvm) => overlaps_forbidden_nvm(nvm.range.start, nvm.range.end).is_none(),
         _ => true,
     });
     validate_target(&target)?;
@@ -397,36 +410,22 @@ fn validate_target(target: &Target) -> Result<()> {
     // flash algorithms or NVM regions (e.g. from a future target-gen regeneration).
     for algo in &target.flash_algorithms {
         let r = &algo.flash_properties.address_range;
-        ensure!(
-            r.end <= OPT_BYTES_START || r.start >= OPT_BYTES_END,
-            "target {} exposes an Option Byte flash algorithm {} ({:#x}..{:#x})",
-            target.name,
-            algo.name,
-            r.start,
-            r.end
-        );
-        ensure!(
-            r.end <= EEPROM_START || r.start >= EEPROM_END,
-            "target {} exposes an EEPROM flash algorithm {} ({:#x}..{:#x})",
-            target.name,
-            algo.name,
-            r.start,
-            r.end
-        );
+        if let Some(label) = overlaps_forbidden_nvm(r.start, r.end) {
+            bail!(
+                "target {} exposes an {label} flash algorithm {} ({:#x}..{:#x})",
+                target.name,
+                algo.name,
+                r.start,
+                r.end
+            );
+        }
     }
     for region in &target.memory_map {
-        if let MemoryRegion::Nvm(nvm) = region {
-            ensure!(
-                nvm.range.end <= OPT_BYTES_START || nvm.range.start >= OPT_BYTES_END,
-                "target {} exposes an Option Byte NVM region {:?} ({:#x}..{:#x})",
-                target.name,
-                nvm.name,
-                nvm.range.start,
-                nvm.range.end
-            );
-            ensure!(
-                nvm.range.end <= EEPROM_START || nvm.range.start >= EEPROM_END,
-                "target {} exposes an EEPROM NVM region {:?} ({:#x}..{:#x})",
+        if let MemoryRegion::Nvm(nvm) = region
+            && let Some(label) = overlaps_forbidden_nvm(nvm.range.start, nvm.range.end)
+        {
+            bail!(
+                "target {} exposes an {label} NVM region {:?} ({:#x}..{:#x})",
                 target.name,
                 nvm.name,
                 nvm.range.start,
@@ -572,22 +571,21 @@ fn validate_staged_loader(loader: &FlashLoader, image: &[u8]) -> Result<()> {
 }
 
 fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> Result<()> {
+    const REJECTED: [(&str, u64, u64); 3] = [
+        ("Option Bytes", OPT_BYTES_START, OPT_BYTES_END),
+        ("System Memory", SYSTEM_MEM_START, SYSTEM_MEM_END),
+        ("EEPROM", EEPROM_START, EEPROM_END),
+    ];
     for &(addr, data) in chunks {
         let end = addr
             .checked_add(data.len() as u64)
             .context("staged chunk address overflow")?;
-        ensure!(
-            end <= OPT_BYTES_START || addr >= OPT_BYTES_END,
-            "refusing to stage write overlapping Option Bytes ({addr:#010x}..{end:#010x})"
-        );
-        ensure!(
-            end <= SYSTEM_MEM_START || addr >= SYSTEM_MEM_END,
-            "refusing to stage write overlapping System Memory ({addr:#010x}..{end:#010x})"
-        );
-        ensure!(
-            end <= EEPROM_START || addr >= EEPROM_END,
-            "refusing to stage write overlapping EEPROM ({addr:#010x}..{end:#010x})"
-        );
+        for (label, lo, hi) in REJECTED {
+            ensure!(
+                !overlaps_u64(addr, end, lo, hi),
+                "refusing to stage write overlapping {label} ({addr:#010x}..{end:#010x})"
+            );
+        }
         ensure!(
             end <= PERIPH_START,
             "refusing to stage write overlapping peripheral space ({addr:#010x}..{end:#010x})"
@@ -610,10 +608,10 @@ mod tests {
 
     #[test]
     fn rejects_wrong_core_or_visible_device_id() {
-        assert!(check_identity(0x410cc200, Some(0x10000003)).is_ok());
-        assert!(check_identity(0x410cc200, None).is_ok());
-        assert!(check_identity(0x410fc241, None).is_err());
-        assert!(check_identity(0x410cc200, Some(0x10000fff)).is_err());
+        assert!(check_identity(0x410c_c200, Some(0x1000_0003)).is_ok());
+        assert!(check_identity(0x410c_c200, None).is_ok());
+        assert!(check_identity(0x410f_c241, None).is_err());
+        assert!(check_identity(0x410c_c200, Some(0x1000_0fff)).is_err());
     }
 
     use probe_rs::probe::{DebugProbe, DebugProbeError, ProbeFactory};
@@ -694,7 +692,9 @@ mod tests {
 
     #[test]
     fn prepare_plan_stages_only_ordinary_flash() {
-        let image: Vec<u8> = (0..FLASH_LEN).map(|i| (i & 0xff) as u8).collect();
+        let image: Vec<u8> = (0..FLASH_LEN)
+            .map(|i| u8::try_from(i & 0xff).unwrap())
+            .collect();
         let (_target, core_index, loader) = prepare_plan(&image).unwrap();
         assert_eq!(core_index, 0);
 

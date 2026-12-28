@@ -6,19 +6,19 @@ const KEY: [u8; 32] = [7; 32];
 
 fn fixture(slot: u8, version: u32) -> [u8; SLOT] {
     let mut image = [0xff; SLOT];
-    let base = 0x08002000u32 + 4096 * u32::from(slot);
-    image[..4].copy_from_slice(&0x20000800u32.to_le_bytes());
-    image[4..8].copy_from_slice(&(base + 193).to_le_bytes());
-    image[192..194].copy_from_slice(&[0xfe, 0xe7]);
+    let base = slot_base(slot);
+    image[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
+    image[4..8].copy_from_slice(&(base + u32::try_from(VECTORS_LEN).unwrap() + 1).to_le_bytes());
+    image[VECTORS_LEN..MIN_APP_LEN].copy_from_slice(&[0xfe, 0xe7]);
     let (app, meta) = image.split_at_mut(BODY);
-    meta[..8].copy_from_slice(b"PINTV001");
+    meta[..8].copy_from_slice(MAGIC);
     meta[8..12].copy_from_slice(&base.to_le_bytes());
     meta[12..16].copy_from_slice(&version.to_le_bytes());
-    meta[16..20].copy_from_slice(&194u32.to_le_bytes());
+    meta[16..20].copy_from_slice(&u32::try_from(MIN_APP_LEN).unwrap().to_le_bytes());
     let mut mac = SimpleHmac::<Sha256>::new_from_slice(&KEY).unwrap();
-    mac.update(&meta[..20]);
+    mac.update(&meta[..META_PREFIX_LEN]);
     mac.update(app);
-    meta[20..52].copy_from_slice(&mac.finalize().into_bytes());
+    meta[META_PREFIX_LEN..MANIFEST_HEADER_LEN].copy_from_slice(&mac.finalize().into_bytes());
     let crc = image_crc(meta, app);
     meta[COMMIT_CRC_OFFSET..PAGE].copy_from_slice(&crc.to_be_bytes());
     image
@@ -239,7 +239,7 @@ fn bad_key_replay_corruption_or_old_version_cannot_start_writes() {
         let mut bad = good;
         bad[i] ^= 1;
         if (2..RESPONSE - 3).contains(&i) {
-            seal(&mut bad)
+            seal(&mut bad);
         }
         assert_eq!(t.accept(&KEY, &mut flash, &bad), Step::Retry);
     }
@@ -259,10 +259,10 @@ fn package_requires_correct_vectors_and_bounded_body() {
     assert!(image(&KEY, 0, 3, &sample).is_none());
     assert!(image(&KEY, 0, 0, &sample[..194]).is_none());
     for (offset, value) in [
-        (0, 0x20000804u32),
+        (0, INITIAL_MSP + 4),
         (4, BASE),
         (4, BASE + 195),
-        (4, BASE + 192),
+        (4, BASE + u32::try_from(VECTORS_LEN).unwrap()),
     ] {
         let mut bad = sample;
         bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());

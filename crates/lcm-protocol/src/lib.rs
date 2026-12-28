@@ -18,6 +18,7 @@ pub(crate) const fn crc_from(mut crc: u16, mut bytes: &[u8]) -> u16 {
 }
 
 /// VESC UART CRC-16/XMODEM.
+#[must_use]
 pub const fn crc(bytes: &[u8]) -> u16 {
     crc_from(0, bytes)
 }

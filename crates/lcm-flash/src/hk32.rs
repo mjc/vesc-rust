@@ -1,0 +1,96 @@
+//! HK32F030MF4P6 memory map, option-byte, and peripheral register constants.
+
+use lcm_protocol::recovery::slot_base;
+
+pub use lcm_protocol::recovery::{
+    BASE as APP_FLASH_BASE, FLASH_BASE, FLASH_SIZE, INITIAL_MSP, LOADER_SIZE,
+};
+
+#[allow(clippy::cast_possible_truncation)]
+pub const FLASH_END: u32 = FLASH_BASE + FLASH_SIZE as u32;
+pub const SLOT_A_BASE: u32 = APP_FLASH_BASE;
+pub const SLOT_B_BASE: u32 = slot_base(1);
+pub const APP_FLASH_END: u32 = FLASH_END;
+
+pub const SRAM_BASE: u32 = 0x2000_0000;
+pub const SRAM_END: u32 = INITIAL_MSP;
+
+pub const EEPROM_START: u32 = 0x0c00_0000;
+pub const EEPROM_END: u32 = 0x0c00_01c0;
+pub const SYSTEM_MEM_START: u32 = 0x1fff_e000;
+pub const SYSTEM_MEM_END: u32 = 0x2000_0000;
+
+pub const OPT_BYTES_BASE: u32 = 0x1fff_f800;
+pub const OPT_BYTES_WORD_END: u32 = 0x1fff_f818;
+pub const OPT_BYTES_END: u32 = 0x2000_0000;
+
+pub const PERIPH_START: u32 = 0x4000_0000;
+
+pub const FLASH_CTRL_BASE: u32 = 0x4002_2000;
+pub const FLASH_CTRL_END: u32 = 0x4002_2400;
+pub const FLASH_ACR: u32 = 0x4002_2000;
+pub const FLASH_KEYR: u32 = 0x4002_2004;
+pub const FLASH_OPTKEYR: u32 = 0x4002_2008;
+pub const FLASH_SR: u32 = 0x4002_200c;
+pub const FLASH_CR: u32 = 0x4002_2010;
+pub const FLASH_AR: u32 = 0x4002_2014;
+pub const FLASH_OBR_ADDR: u32 = 0x4002_201c;
+pub const FLASH_WRPR_ADDR: u32 = 0x4002_2020;
+
+/// `OPTPG (1<<4) | OPTER (1<<5) | OPTWRE (1<<9) | OBL_LAUNCH (1<<13)`.
+pub const FLASH_CR_FORBIDDEN_MASK: u32 = 0x2230;
+pub const LOADER_PROTECTED: u32 = 0xffff_0000;
+pub const OBR_OPTERR: u32 = 1 << 0;
+pub const OBR_RDPRT1: u32 = 1 << 1;
+pub const OBR_RDPRT2: u32 = 1 << 2;
+pub const RDP_UNLOCKED_HALFWORD: u32 = 0x55aa;
+
+pub const OPT_KEY1: u32 = 0x0819_2a3b;
+pub const OPT_KEY2: u32 = 0x4c5d_6e7f;
+
+pub const SYSCFG_BASE: u32 = 0x4001_0000;
+pub const SYSCFG_END: u32 = 0x4001_0400;
+pub const USART1_BASE: u32 = 0x4001_3800;
+pub const USART1_END: u32 = 0x4001_3c00;
+pub const USART1_ICR: u32 = 0x4001_3820;
+pub const USART1_TDR: u32 = 0x4001_3828;
+pub const RCC_BASE: u32 = 0x4002_1000;
+pub const RCC_END: u32 = 0x4002_1400;
+pub const SYSTICK_BASE: u32 = 0xe000_e010;
+pub const SYSTICK_END: u32 = 0xe000_e020;
+
+pub const GPIO_BASE: u32 = 0x4800_0000;
+pub const GPIO_END: u32 = 0x4800_1800;
+pub const GPIOA_BASE: u32 = 0x4800_0000;
+pub const GPIOC_BASE: u32 = 0x4800_0800;
+pub const GPIOD_BASE: u32 = 0x4800_0c00;
+
+pub const GPIO_MODER: u32 = 0x00;
+pub const GPIO_OTYPER: u32 = 0x04;
+pub const GPIO_OSPEEDR: u32 = 0x08;
+pub const GPIO_PUPDR: u32 = 0x0c;
+pub const GPIO_ODR: u32 = 0x14;
+pub const GPIO_BSRR: u32 = 0x18;
+pub const GPIO_LCKR: u32 = 0x1c;
+pub const GPIO_AFRL: u32 = 0x20;
+pub const GPIO_AFRH: u32 = 0x24;
+pub const GPIO_BRR: u32 = 0x28;
+
+/// `PA13` (bits 26..=27) and `PA14` (bits 28..=29) in `MODER`/`OSPEEDR`/`PUPDR`.
+pub const SWD_MOD_MASK: u32 = 0x3c00_0000;
+/// `PA13` (bit 13) and `PA14` (bit 14) in `OTYPER`.
+pub const SWD_OTYPE_MASK: u32 = 0x6000;
+/// `PC5` (bit 5) in `GPIOC_ODR`/`GPIOC_BSRR`.
+pub const PC5_BIT: u32 = 1 << 5;
+
+/// Half-open interval overlap check for `u32` address ranges.
+#[inline]
+pub const fn overlaps_u32(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start < b_end && a_end > b_start
+}
+
+/// Half-open interval overlap check for `u64` address ranges.
+#[inline]
+pub const fn overlaps_u64(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && a_end > b_start
+}

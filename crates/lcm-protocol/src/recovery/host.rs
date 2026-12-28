@@ -1,19 +1,25 @@
-use super::*;
+use super::{
+    BODY, COMMIT_CRC_OFFSET, CONFIRM, DONE, Key, MAGIC, MANIFEST, MANIFEST_HEADER_LEN,
+    META_PREFIX_LEN, PAGE, PREFIX, REQUEST, RESPONSE, SLOT, Slots, image_crc, le32, newer,
+    provisioned, seal, sign, slot_base, valid, verify,
+};
 
 /// Package a slot-specific binary, binding the vector address and version.
+#[must_use]
 pub fn image(key: &Key, slot: u8, version: u32, app: &[u8]) -> Option<[u8; SLOT]> {
     if slot > 1 || app.len() > BODY || !provisioned(key) {
         return None;
     }
+    let app_len = u32::try_from(app.len()).ok()?;
     let mut out = [0xff; SLOT];
     let (body, meta) = out.split_at_mut(BODY);
     body[..app.len()].copy_from_slice(app);
     meta[..8].copy_from_slice(MAGIC);
-    meta[8..12].copy_from_slice(&base(slot).to_le_bytes());
+    meta[8..12].copy_from_slice(&slot_base(slot).to_le_bytes());
     meta[12..16].copy_from_slice(&version.to_le_bytes());
-    meta[16..20].copy_from_slice(&(app.len() as u32).to_le_bytes());
-    let tag = sign(key, &meta[..20], body);
-    meta[20..52].copy_from_slice(&tag);
+    meta[16..20].copy_from_slice(&app_len.to_le_bytes());
+    let tag = sign(key, &meta[..META_PREFIX_LEN], body);
+    meta[META_PREFIX_LEN..MANIFEST_HEADER_LEN].copy_from_slice(&tag);
     let crc = image_crc(meta, body);
     meta[COMMIT_CRC_OFFSET..PAGE].copy_from_slice(&crc.to_be_bytes());
     verify(key, slot, body, meta)?;
@@ -22,19 +28,25 @@ pub fn image(key: &Key, slot: u8, version: u32, app: &[u8]) -> Option<[u8; SLOT]
 
 /// Reply only to a matching loader poll. An empty reply means the loader
 /// reported the expected version after readback.
+///
+/// # Errors
+///
+/// Returns a static error message if the request frame is malformed, the
+/// target slot image fails verification, or the requested page/version is out
+/// of order or non-increasing.
 pub fn reply(
     key: &Key,
     images: &Slots,
     r: &[u8; REQUEST],
 ) -> Result<Option<[u8; RESPONSE]>, &'static str> {
-    if !valid_request(r) {
+    if !valid_frame_header(r) {
         return Err("invalid loader request");
     }
     response(key, images, r)
 }
 
-fn valid_request(r: &[u8; REQUEST]) -> bool {
-    valid(r) && r[2..7] == PREFIX && r[7] <= 1
+fn valid_frame_header(frame: &[u8]) -> bool {
+    valid(frame) && frame[2..7] == PREFIX && frame[7] <= 1
 }
 
 fn response(
@@ -61,7 +73,7 @@ fn response(
     let context = if page == MANIFEST {
         &[][..]
     } else {
-        &meta[20..52]
+        &meta[META_PREFIX_LEN..MANIFEST_HEADER_LEN]
     };
     let tag = sign(key, &out[2..141], context);
     out[141..173].copy_from_slice(&tag);
@@ -92,13 +104,18 @@ pub enum SendStep {
 impl Sender {
     /// Serve a manifest and all body pages in order. Unauthenticated `DONE`
     /// polls are ignored; callers must verify completion with [`Self::confirm`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a static error message if the target image fails verification or
+    /// the poll requests an invalid page or non-increasing version.
     pub fn respond(
         &mut self,
         key: &Key,
         images: &Slots,
         poll: &[u8; REQUEST],
     ) -> Result<SendStep, &'static str> {
-        if !valid_request(poll) {
+        if !valid_frame_header(poll) {
             return Ok(SendStep::Ignore);
         }
         let slot = poll[7];
@@ -134,8 +151,9 @@ impl Sender {
 
     /// Accept a CRC-framed 48-byte completion frame only after every body page
     /// for the same slot was served. The bootloader omits HMAC computation.
+    #[must_use]
     pub fn confirm(&self, key: &Key, images: &Slots, frame: &[u8; CONFIRM]) -> bool {
-        if !valid(frame) || frame[2..7] != PREFIX || frame[7] > 1 || frame[8] != DONE {
+        if !valid_frame_header(frame) || frame[8] != DONE {
             return false;
         }
         let slot = frame[7];

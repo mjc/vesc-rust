@@ -25,8 +25,8 @@ produces only the host tool.
 
 Choose a private directory outside the checkout. Keep one factory file per
 device and retain the original loader binary. Anyone with the factory image
-or a backup containing its key can authorize updates. Files must be new and
-are created with owner-only access on Unix.
+or a backup containing its key can pass host-side image verification. Files must
+be new and are created with owner-only access on Unix.
 
 ```sh
 PRIVATE=$(mktemp -d "$HOME/lcm.XXXXXXXX")
@@ -36,10 +36,25 @@ cp "$B/lcm-loader.bin" "$PRIVATE/loader.bin"
 ```
 
 `plan` checks the loader against the trusted copy, validates slot A and the
-empty slot B, assembles the flash algorithm in the target SRAM map and stages
-all 128 pages in memory. The vendor pack declares an erased value of `0xaa`.
-The factory format explicitly pads with `0xff`. All bytes are supplied and
-verified. Confirm physical erase and programming behavior on the spare.
+empty slot B, runs the static Thumb-1 binary verifier, assembles the flash
+algorithm in the target SRAM map and stages all 128 pages in memory. The vendor
+pack declares an erased value of `0xaa`. The factory format explicitly pads with
+`0xff`. All bytes are supplied and verified. Confirm physical erase and
+programming behavior on the spare.
+
+Before writing or packaging, `lcm-flash` runs a fail-closed static ARMv6-M
+(Thumb-1) verifier over all code reachable from the vector table (plus any
+copied loader `.ramcode`) and rejects forbidden Option Byte constants
+(`0x1FFF_F800..0x1FFF_F818`, `FLASH_OPTKEYR`, and unlock keys):
+
+- Applications (`lcm-a`, `lcm-b`) are blocked from reconfiguring GPIO registers
+  or writing to the Flash controller, Option Bytes, RCC, or SYSCFG (only
+  `GPIOA_BSRR`, `GPIOA_BRR`, `USART1_ICR`, `USART1_TDR`, SysTick, and SRAM are
+  permitted).
+- Loaders (`lcm-loader`) are blocked from writing Option Bytes, setting
+  `FLASH_CR` option bits (`OPTPG`, `OPTER`, `OPTWRE`, `OBL_LAUNCH`), modifying
+  SWD pin bits (`PA13`/`PA14`) in `GPIOA` configuration registers or writing
+  `GPIOA_AFRH`, or asserting `PC5` (charging) via `GPIOC_ODR`/`GPIOC_BSRR`.
 
 ## ST-Link over SWD
 
@@ -75,18 +90,27 @@ the exact board revision.
 ```
 
 Keep the printed backup SHA-256 separately. A backup contains two matching
-reads of the 16 KiB main flash. It excludes EEPROM and option bytes. Stop if
-the original firmware cannot be read or the restore path is unproven.
+reads of the 16 KiB main flash. It excludes EEPROM and option bytes. `lcm-flash`
+keeps SHA-256 verification on the host for backups, `plan`, and `restore`. Stop
+if the original firmware cannot be read or the restore path is unproven.
+
+`inspect`, `install`, and `restore` read `FLASH_OBR` (`OPTERR`, `RDPRT1`,
+`RDPRT2`) and the six Option Byte words at `0x1FFF_F800..0x1FFF_F818` (requiring
+unlocked RDP0 halfword `0x55AA`). `lcm-flash` strips `probe-rs`'s built-in
+Option Byte and EEPROM NVM regions and flash algorithms before creating a
+session or loader, and refuses to stage writes outside main flash.
 
 `install` and `restore` replace **all main flash**. Both require `--write`, an
-unprotected target and a `--current` file matching the current main flash
-byte for byte. They use sector erase, program one page at a time and read back the
-entire image. After a verified write the tool resets the target. It may run
-as soon as the probe disconnects. Neither grants mass erase permission or changes option bytes.
-See `"$TOOL" install --help` and `"$TOOL" restore --help` for the required
-arguments. For a restore, first back up the current contents to a new file.
-Pass that file as `--current` and the original backup's recorded digest as
-`--sha256`. A successful readback confirms storage only. Check boot separately.
+unprotected target (`FLASH_WRPR = 0xffff_ffff`), unlocked unchanged Option
+Bytes, and a `--current` file matching the current main flash byte for byte.
+They use sector erase, program one page at a time, read back the entire image,
+and confirm `FLASH_OBR` and `0x1FFF_F800..0x1FFF_F818` are unchanged before
+resetting the target. It may run as soon as the probe disconnects. Neither
+grants mass erase permission or changes option bytes. See `"$TOOL" install
+--help` and `"$TOOL" restore --help` for the required arguments. For a restore,
+first back up the current contents to a new file. Pass that file as `--current`
+and the original backup's recorded digest as `--sha256`. A successful readback
+confirms storage only. Check boot separately.
 
 If a write fails, keep the spare powered and preserve the original backup.
 After fixing the fault, run `backup` to a new file and `verify` it. Use that
@@ -112,11 +136,16 @@ only.
 "$TOOL" uart "$PRIVATE/factory.bin" 2 "$B/lcm-a.bin" "$B/lcm-b.bin" "$PORT"
 ```
 
-The loader verifies the application before committing its manifest and sends an
-authenticated completion frame bound to the device key, slot, new version and
-committed manifest tag. That frame proves flash commit and readback on the
-keyed device, not that the new application booted. If all pages were sent and
-`lcm-flash uart` exits with a timeout, the loader may have already committed
-the new slot and dropped the completion frame; re-running the same version then
-fails with `wrong page or non-increasing version`. Confirm the running firmware
-separately after reset. A direct UART update cannot replace the loader.
+The bootloader performs no SHA-256 or HMAC on-device. It checks CRC-16/XMODEM
+manifest and frame integrity, header fields, vector bounds, RFC 1982 version
+ordering, flash readback, and commit-last manifest writes with a trailing
+CRC-16. `lcm-flash` retains host-side HMAC-SHA256 for factory/package integrity
+and SHA-256 for backup/restore verification. After flash commit and readback the
+loader sends a 48-byte CRC-framed completion frame with zeroed tag bytes bound
+to the slot and new version. That frame proves flash commit and readback, not
+that the new application booted and not a cryptographic device signature. If all
+pages were sent and `lcm-flash uart` exits with a timeout, the loader may have
+already committed the new slot and dropped the completion frame; re-running the
+same version then fails with `wrong page or non-increasing version`. Confirm
+the running firmware separately after reset. A direct UART update cannot replace
+the loader.

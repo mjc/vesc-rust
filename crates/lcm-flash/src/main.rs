@@ -3,6 +3,7 @@
 
 mod audit;
 mod bench;
+mod hk32;
 mod image;
 mod swd;
 mod uart;
@@ -40,9 +41,9 @@ struct Write {
     /// Existing 16 KiB backup that must match this board before erase
     #[arg(long)]
     current: PathBuf,
-    /// Confirm an isolated LCM spare with PintV wiring and allow replacement of main flash
-    #[arg(long, required = true)]
-    write: bool,
+    /// Confirm an isolated LCM spare with `PintV` wiring and allow replacement of main flash
+    #[arg(long = "write", required = true)]
+    confirmed: bool,
 }
 
 #[derive(Args)]
@@ -113,7 +114,7 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 fn full(path: &Path) -> Result<Vec<u8>> {
     let bytes = read(path)?;
     ensure!(
-        bytes.len() == bench::SIZE,
+        bytes.len() == hk32::FLASH_SIZE,
         "{} must be a full 16 KiB image",
         path.display()
     );
@@ -136,8 +137,8 @@ fn prepare(input: &FactoryInput) -> Result<Vec<u8>> {
 fn report(protection: u32) {
     println!("FLASH_WRPR = {protection:#010x}");
     match protection {
-        bench::LOADER_PROTECTED => {
-            println!("Matches the loader's UART write-protection requirement.")
+        hk32::LOADER_PROTECTED => {
+            println!("Matches the loader's UART write-protection requirement.");
         }
         u32::MAX => println!("Main flash unprotected. UART updates remain disabled."),
         _ => println!("Unexpected protection layout. SWD writes and UART updates are blocked."),
@@ -145,26 +146,27 @@ fn report(protection: u32) {
 }
 
 fn report_option_bytes(ob: bench::OptionBytes) {
-    let opterr = (ob.obr & bench::OBR_OPTERR) != 0;
-    let rdprt1 = (ob.obr & bench::OBR_RDPRT1) != 0;
-    let rdprt2 = (ob.obr & bench::OBR_RDPRT2) != 0;
-    let rdp_hw = ob.words[0] & 0xffff;
     println!(
-        "FLASH_OBR = {:#010x} (OPTERR={opterr}, RDPRT1={rdprt1}, RDPRT2={rdprt2})",
-        ob.obr
+        "FLASH_OBR = {:#010x} (OPTERR={}, RDPRT1={}, RDPRT2={})",
+        ob.obr,
+        ob.opterr(),
+        ob.rdprt1(),
+        ob.rdprt2()
     );
     println!(
-        "OB0 (0x1FFFF800) = {:#010x} (RDP halfword = {rdp_hw:#06x})",
-        ob.words[0]
+        "OB0 ({:#010x}) = {:#010x} (RDP halfword = {:#06x})",
+        hk32::OPT_BYTES_BASE,
+        ob.words[0],
+        ob.rdp_halfword()
     );
     if let Err(err) = ob.verify_unlocked() {
         eprintln!("WARNING: {err}");
     }
 }
 
-fn write_main(write: Write, bytes: &[u8]) -> Result<()> {
+fn write_main(write: &Write, bytes: &[u8]) -> Result<()> {
     ensure!(
-        write.write,
+        write.confirmed,
         "pass --write to authorize main flash replacement"
     );
     let current = full(&write.current)?;
@@ -196,7 +198,7 @@ fn main() -> Result<()> {
             );
         }
         Action::List => {
-            let probes = swd::list()?;
+            let probes = swd::list();
             if probes.is_empty() {
                 eprintln!("No ST-Link probes found.");
             }
@@ -219,7 +221,7 @@ fn main() -> Result<()> {
             bench::verify(&mut swd::StLink::connect(&connection.probe)?, &bytes)?;
             println!("Verified all 16 KiB. SHA-256 {}", bench::digest(&bytes));
         }
-        Action::Install { write, input } => write_main(write, &prepare(&input)?)?,
+        Action::Install { write, input } => write_main(&write, &prepare(&input)?)?,
         Action::Restore {
             write,
             backup,
@@ -231,7 +233,7 @@ fn main() -> Result<()> {
                 "backup SHA-256 mismatch"
             );
             swd::plan(&bytes)?;
-            write_main(write, &bytes)?;
+            write_main(&write, &bytes)?;
         }
         Action::Uart {
             factory,
@@ -275,27 +277,17 @@ mod tests {
 
     #[test]
     fn plan_checks_loader_code_and_padding_outside_the_app_tag() -> Result<()> {
-        fn binary(base: u32, marker: &[u8]) -> Vec<u8> {
-            let mut bytes = vec![0; 256];
-            bytes[..4].copy_from_slice(&0x2000_0800u32.to_le_bytes());
-            for vector in bytes[4..192].as_chunks_mut::<4>().0 {
-                vector.copy_from_slice(&(base + 201).to_le_bytes());
-            }
-            bytes[192..200].copy_from_slice(marker);
-            bytes[200..202].copy_from_slice(&[0xfe, 0xe7]);
-            bytes
-        }
         let directory = tempfile::tempdir()?;
         let input = FactoryInput {
             factory: directory.path().join("private"),
             loader: directory.path().join("loader"),
         };
-        let loader = binary(0x0800_0000, b"PVLDR001");
+        let loader = image::test_image(hk32::FLASH_BASE, *image::LOADER_MARKER, 256);
         let bytes = image::factory(
             &loader,
             1,
-            &binary(0x08002000, b"PVAPP001"),
-            &binary(0x08003000, b"PVAPP001"),
+            &image::test_image(hk32::SLOT_A_BASE, *image::APP_MARKER, 256),
+            &image::test_image(hk32::SLOT_B_BASE, *image::APP_MARKER, 256),
         )?;
         fs::write(&input.loader, &loader)?;
         bench::save(&input.factory, &bytes)?;

@@ -1,6 +1,8 @@
 //! Direct bench UART and Unix-socket updater for the LCM recovery loader.
 use anyhow::{Context, bail, ensure};
-use lcm_protocol::recovery::{CONFIRM, Key, REQUEST, SendStep, Sender, Slots, provisioned};
+use lcm_protocol::recovery::{
+    CONFIRM, FRAME_START, Key, REQUEST, SendStep, Sender, Slots, provisioned,
+};
 use std::{
     io::{ErrorKind, Read, Write},
     time::{Duration, Instant},
@@ -9,7 +11,6 @@ use std::{
 const BAUD: u32 = 115_200;
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
-const START_BYTE: u8 = 2;
 
 fn transfer(
     mut port: impl Read + Write,
@@ -36,16 +37,16 @@ fn transfer(
             }
             Err(err) => return Err(err).context("failed reading loader request"),
         }
-        if window[0] == START_BYTE && sender.confirm(key, images, &window) {
+        if window[0] == FRAME_START && sender.confirm(key, images, &window) {
             return Ok(());
         }
         let poll: &[u8; REQUEST] = window[CONFIRM - REQUEST..].try_into().unwrap();
-        if poll[0] != START_BYTE {
+        if poll[0] != FRAME_START {
             continue;
         }
         match sender.respond(key, images, poll) {
             Err(reason) => bail!("{reason}"),
-            Ok(SendStep::Ignore) => continue,
+            Ok(SendStep::Ignore) => {}
             Ok(SendStep::Write(frame)) => {
                 window.fill(0);
                 port.write_all(&frame)
@@ -91,22 +92,14 @@ pub fn update(port: &str, key: &Key, images: &Slots) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use lcm_protocol::recovery::{
-        BASE, PAGE, RESPONSE, SLOT, Step, Storage, Transfer, image, reply, selected,
+        PAGE, RESPONSE, SLOT, Step, Storage, Transfer, image, reply, selected, slot_base,
     };
     use std::collections::VecDeque;
 
     const TEST_KEY: Key = [0x11; 32];
 
     fn make_slot(slot: u8, version: u32) -> [u8; SLOT] {
-        let base = BASE + u32::from(slot) * SLOT as u32;
-        let mut body = [0u8; 256];
-        body[..4].copy_from_slice(&0x2000_0800u32.to_le_bytes());
-        let entry = base + 201;
-        for index in 1..48 {
-            body[index * 4..index * 4 + 4].copy_from_slice(&entry.to_le_bytes());
-        }
-        body[192..200].copy_from_slice(b"PVAPP001");
-        body[200..202].copy_from_slice(&[0xfe, 0xe7]);
+        let body = crate::image::test_image(slot_base(slot), *crate::image::APP_MARKER, 256);
         image(&TEST_KEY, slot, version, &body).unwrap()
     }
 
@@ -177,14 +170,14 @@ mod tests {
     fn transfer_ignores_noise_partial_timeouts_and_unconfirmed_done() {
         let images = make_images(2);
         let mut bad_frame = [0u8; REQUEST];
-        bad_frame[0] = START_BYTE;
+        bad_frame[0] = FRAME_START;
 
         let mut rx = VecDeque::new();
         rx.push_back(Chunk::Byte(0xaa));
         for byte in bad_frame {
             rx.push_back(Chunk::Byte(byte));
         }
-        rx.push_back(Chunk::Byte(START_BYTE));
+        rx.push_back(Chunk::Byte(FRAME_START));
         rx.push_back(Chunk::Timeout);
 
         // Simulate an already-installed version before any frame was sent.
@@ -217,7 +210,7 @@ mod tests {
         let previous = make_images(2);
         let target = make_images(3);
         let poll = Transfer::start(&TEST_KEY, &previous).unwrap().request();
-        assert_eq!(poll[9], START_BYTE);
+        assert_eq!(poll[9], FRAME_START);
         let expected = reply(&TEST_KEY, &target, &poll).unwrap().unwrap();
         for offset in 1..REQUEST {
             let rx = poll[offset..]
@@ -293,8 +286,7 @@ mod tests {
         let mut wrong_slot = done;
         wrong_slot[7] ^= 1;
         let crc = lcm_protocol::crc(&wrong_slot[2..CONFIRM - 3]);
-        wrong_slot[CONFIRM - 3] = (crc >> 8) as u8;
-        wrong_slot[CONFIRM - 2] = crc as u8;
+        wrong_slot[CONFIRM - 3..CONFIRM - 1].copy_from_slice(&crc.to_be_bytes());
         let mut bad_confirm = polls.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
         bad_confirm.push(wrong_slot.to_vec());
         let (result, written) = run(bad_confirm);
@@ -337,7 +329,7 @@ mod tests {
             rx.extend(poll.iter().copied().map(Chunk::Byte));
         }
         rx.extend(forged[..CONFIRM - 7].iter().copied().map(Chunk::Byte));
-        rx.push_back(Chunk::Byte(START_BYTE));
+        rx.push_back(Chunk::Byte(FRAME_START));
         rx.extend(confirm.iter().copied().map(Chunk::Byte));
         rx.push_back(Chunk::End);
         let mut port = ScriptedPort { rx, tx: Vec::new() };

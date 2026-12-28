@@ -1,16 +1,10 @@
 //! SWD workflow independent of the connected probe.
+use crate::hk32::{
+    FLASH_SIZE as SIZE, OBR_OPTERR, OBR_RDPRT1, OBR_RDPRT2, OPT_BYTES_BASE, RDP_UNLOCKED_HALFWORD,
+};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path};
-
-pub const SIZE: usize = 16384;
-pub const LOADER_PROTECTED: u32 = 0xffff_0000;
-pub const FLASH_OBR_ADDR: u32 = 0x4002_201c;
-pub const OPT_BYTES_BASE: u32 = 0x1fff_f800;
-pub const OBR_OPTERR: u32 = 1 << 0;
-pub const OBR_RDPRT1: u32 = 1 << 1;
-pub const OBR_RDPRT2: u32 = 1 << 2;
-pub const RDP_UNLOCKED_HALFWORD: u32 = 0x55aa;
 
 /// Snapshot of `FLASH_OBR` and the 6 HK32F030M Option Byte words at `0x1FFF_F800..0x1FFF_F818`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,25 +14,45 @@ pub struct OptionBytes {
 }
 
 impl OptionBytes {
+    /// Whether `FLASH_OBR.OPTERR` is set.
+    pub const fn opterr(self) -> bool {
+        (self.obr & OBR_OPTERR) != 0
+    }
+
+    /// Whether `FLASH_OBR.RDPRT1` is set.
+    pub const fn rdprt1(self) -> bool {
+        (self.obr & OBR_RDPRT1) != 0
+    }
+
+    /// Whether `FLASH_OBR.RDPRT2` is set.
+    pub const fn rdprt2(self) -> bool {
+        (self.obr & OBR_RDPRT2) != 0
+    }
+
+    /// Raw RDP halfword from `OB0` (`0x1FFF_F800`).
+    pub const fn rdp_halfword(self) -> u32 {
+        self.words[0] & 0xffff
+    }
+
     /// Verify the chip is at unlocked RDP0 with no option-byte load errors.
-    pub fn verify_unlocked(&self) -> Result<()> {
+    pub fn verify_unlocked(self) -> Result<()> {
         ensure!(
-            self.obr & OBR_RDPRT2 == 0,
+            !self.rdprt2(),
             "permanent RDP2 protection is set (FLASH_OBR = {:#010x})",
             self.obr
         );
         ensure!(
-            self.obr & OBR_RDPRT1 == 0,
+            !self.rdprt1(),
             "RDP1 read protection is set; refusing silent mass-erase (FLASH_OBR = {:#010x})",
             self.obr
         );
         ensure!(
-            self.obr & OBR_OPTERR == 0,
+            !self.opterr(),
             "FLASH_OBR reports OPTERR option-byte load error (FLASH_OBR = {:#010x})",
             self.obr
         );
         ensure!(
-            (self.words[0] & 0xffff) == RDP_UNLOCKED_HALFWORD,
+            self.rdp_halfword() == RDP_UNLOCKED_HALFWORD,
             "Option Bytes RDP word at {OPT_BYTES_BASE:#010x} is not unlocked {RDP_UNLOCKED_HALFWORD:#06x} (got {:#010x})",
             self.words[0]
         );
@@ -235,7 +249,7 @@ mod tests {
         let mut device = Fake::default();
         let before = device.bytes.clone();
         let after = vec![2; SIZE];
-        for wrp in [0, LOADER_PROTECTED, 0xffff_fffe] {
+        for wrp in [0, crate::hk32::LOADER_PROTECTED, 0xffff_fffe] {
             device.protection = wrp;
             assert!(replace(&mut device, &before, &after).is_err());
         }
