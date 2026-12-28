@@ -100,18 +100,18 @@ impl RefloatTelemetry {
 
     #[cfg(test)]
     #[inline(always)]
-    const fn is_safe_parked(self) -> bool {
+    fn is_safe_parked(self) -> bool {
         is_safe_parked_flags(
             self.flags.state,
             self.motion,
             self.flags.footpad.is_clear(),
             self.flags.handtest,
-        ) && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM as u16
+        ) && u32::from(self.erpm.unsigned_abs()) <= SHUTDOWN_MAX_ERPM
             && self.input_amps.unsigned_abs() <= SHUTDOWN_MAX_REFLOAT_AMPS
     }
 
     #[inline(always)]
-    const fn into_telemetry(self) -> Telemetry {
+    fn into_telemetry(self) -> Telemetry {
         Telemetry {
             source: Source::Refloat,
             motion: self.motion,
@@ -119,13 +119,10 @@ impl RefloatTelemetry {
             pads: self.flags.pads_bits(),
             handtest: self.flags.handtest,
             fault: self.fault,
-            erpm: self.erpm as i32,
-            input_centiamps: (self.input_amps as i32) * 100,
+            erpm: i32::from(self.erpm),
+            input_centiamps: i32::from(self.input_amps) * 100,
             decivolts: self.voltage.get(),
-            brightness: match self.brightness {
-                Some(b) => Some(b.as_array()),
-                None => None,
-            },
+            brightness: self.brightness.map(LcmBrightness::as_array),
         }
     }
 }
@@ -215,7 +212,7 @@ pub enum Reply {
 /// Validated 54-byte prefix of a VESC `GET_VALUES` response.
 struct ValuesPrefix<'a> {
     bytes: &'a [u8; 54],
-    duty_permille: u16,
+    duty: u8,
     voltage: Decivolts,
 }
 
@@ -236,11 +233,13 @@ fn validate_values(body: &[u8]) -> Result<ValuesPrefix<'_>, Error> {
     if permille > 1000 {
         return Err(Error::Payload);
     }
+    // Exact for permille in 0..=1000 without linking 32-bit division.
+    let duty = u8::try_from((u32::from(permille) * 205) >> 11).unwrap_or(u8::MAX);
     let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([bytes[27], bytes[28]]))
         .ok_or(Error::Payload)?;
     Ok(ValuesPrefix {
         bytes,
-        duty_permille: permille,
+        duty,
         voltage,
     })
 }
@@ -252,8 +251,7 @@ fn decode_values_from_prefix(prefix: ValuesPrefix<'_>) -> VescTelemetry {
     let erpm = i32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
     let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
         Motion::Riding {
-            // Exact for permille in 0..=1000 without linking 32-bit division.
-            duty: ((u32::from(prefix.duty_permille) * 205) >> 11) as u8,
+            duty: prefix.duty,
             inverted: false,
         }
     } else {

@@ -35,8 +35,102 @@ const STANDBY_BAR_TICK_SHIFT: u8 = 1;
 pub const STARTUP_CHIRP_MS: u32 = 40;
 /// Duration of the audible shutdown chirp (`ms`).
 pub const SHUTDOWN_CHIRP_MS: u32 = 50;
-/// Bitmask producing a 2-tick-on / 2-tick-off alarm buzzer cadence from `count`.
-pub const ALARM_BUZZER_MASK: u8 = 2;
+
+/// 16-bit MSB-first buzzer melody bitmasks (one bit stepped per foreground tick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BuzzerPattern(pub(crate) u16);
+
+impl BuzzerPattern {
+    /// Positive acknowledgement chirp (`1100_0000_0000_0000`).
+    pub(crate) const ACK: Self = Self(0xC000);
+    /// High-duty danger warning loop (`1111_0000_1111_0000`).
+    pub(crate) const DANGER: Self = Self(0xF0F0);
+    /// Motor fault warning loop (`1010_1010_1010_1111`).
+    pub(crate) const FAULT: Self = Self(0xAAAF);
+}
+
+/// Compact MSB-first 16-bit bitmask buzzer sequencer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BuzzerSequencer {
+    mask: u16,
+    remaining: u8,
+}
+
+impl BuzzerSequencer {
+    /// Create an idle (silent) sequencer.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            mask: 0,
+            remaining: 0,
+        }
+    }
+
+    /// Load a 16-bit melody, replacing any pattern currently in progress.
+    #[inline(always)]
+    pub(crate) fn trigger(&mut self, pattern: BuzzerPattern) {
+        self.mask = pattern.0;
+        self.remaining = 16;
+    }
+
+    /// Silence the sequencer immediately.
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {
+        self.mask = 0;
+        self.remaining = 0;
+    }
+
+    /// Return `true` when no pattern bits remain.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn is_idle(&self) -> bool {
+        self.remaining == 0
+    }
+
+    /// Step one MSB-first bit and return whether the buzzer should be active.
+    #[inline(always)]
+    pub(crate) fn next_bit(&mut self) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        let on = (self.mask & 0x8000) != 0;
+        self.mask <<= 1;
+        self.remaining = self.remaining.saturating_sub(1);
+        on
+    }
+}
+
+/// Active looping warning tone ordered by precedence (`Fault` > `Danger` > `None`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AlarmTone {
+    #[default]
+    None,
+    Danger,
+    Fault,
+}
+
+impl AlarmTone {
+    #[inline(always)]
+    const fn classify(fault_active: bool, alarm_active: bool) -> Self {
+        if fault_active {
+            Self::Fault
+        } else if alarm_active {
+            Self::Danger
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline(always)]
+    const fn pattern(self) -> Option<BuzzerPattern> {
+        match self {
+            Self::None => None,
+            Self::Danger => Some(BuzzerPattern::DANGER),
+            Self::Fault => Some(BuzzerPattern::FAULT),
+        }
+    }
+}
 
 /// Board-level operations used by [`App`] alongside standard `embedded-hal` pins.
 pub trait AppPlatform {
@@ -129,6 +223,7 @@ impl ButtonTracker {
 /// Retains the most recently rendered [`Lights`] in place until telemetry goes stale.
 struct TelemetryCache {
     stale: u8,
+    fault_active: bool,
     last_lights: Lights,
 }
 
@@ -136,6 +231,7 @@ impl Default for TelemetryCache {
     fn default() -> Self {
         Self {
             stale: STALE_TIMEOUT_TICKS,
+            fault_active: false,
             last_lights: Lights::default(),
         }
     }
@@ -145,6 +241,7 @@ impl TelemetryCache {
     #[inline(always)]
     fn record_sample(&mut self, display: &mut Display, board: Board, sample: &Telemetry) {
         self.stale = 0;
+        self.fault_active = sample.fault != 0;
         display.render_into(board, sample, &mut self.last_lights);
     }
 
@@ -152,6 +249,7 @@ impl TelemetryCache {
     fn record_disabled(&mut self) {
         // `stale == STALE_TIMEOUT_TICKS` makes `output()` overwrite `last_lights` with standby lighting.
         self.stale = STALE_TIMEOUT_TICKS;
+        self.fault_active = false;
     }
 
     #[inline(always)]
@@ -160,10 +258,11 @@ impl TelemetryCache {
     }
 
     #[inline(always)]
-    fn output(&mut self, clock: &StatusClock) -> &Lights {
+    fn output(&mut self, clock: &StatusClock) -> (&Lights, bool) {
         if self.stale >= STALE_TIMEOUT_TICKS {
             // No fresh telemetry (initial, disabled, or 20 consecutive misses):
             // write soft standby bar and headlight level in place.
+            self.fault_active = false;
             self.last_lights.headlight = STANDBY_HEADLIGHT_PCT;
             self.last_lights.alarm = false;
             self.last_lights.pixels = [[0u8; 3]; 10];
@@ -171,35 +270,13 @@ impl TelemetryCache {
                 *pixel = STANDBY_PIXEL_RGB;
             }
         }
-        &self.last_lights
+        (&self.last_lights, self.fault_active)
     }
 
     #[inline(always)]
     fn clear_pixels(&mut self) -> &[[u8; 3]; 10] {
         self.last_lights.pixels = [[0; 3]; 10];
         &self.last_lights.pixels
-    }
-}
-
-/// Reduced per-tick outcome from polling the link so `Telemetry` is borrowed
-/// once and never copied or reconstructed after rendering.
-enum PollOutcome {
-    Fresh { parked: bool },
-    Disabled,
-    Missed,
-    Reboot,
-}
-
-#[inline(always)]
-fn apply_sample(
-    cache: &mut TelemetryCache,
-    display: &mut Display,
-    board: Board,
-    sample: &Telemetry,
-) -> PollOutcome {
-    cache.record_sample(display, board, sample);
-    PollOutcome::Fresh {
-        parked: sample.is_safe_parked_for_shutdown(),
     }
 }
 
@@ -217,17 +294,12 @@ impl StatusClock {
 
     #[inline(always)]
     fn advance(&mut self) {
-        // Wrap explicitly to avoid a software divider on Cortex-M0.
-        self.tick = if self.tick == STATUS_BLINK_PERIOD_TICKS - 1 {
+        // Explicit wrap avoids `__aeabi_uidivmod` in `-Os` Cortex-M0 builds.
+        self.tick = if self.tick + 1 >= STATUS_BLINK_PERIOD_TICKS {
             0
         } else {
             self.tick + 1
         };
-    }
-
-    #[inline(always)]
-    const fn alarm_beep_on(&self) -> bool {
-        self.tick & ALARM_BUZZER_MASK == 0
     }
 
     #[inline(always)]
@@ -251,6 +323,8 @@ pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
     lights_on: bool,
     button: ButtonTracker,
     cache: TelemetryCache,
+    buzzer: BuzzerSequencer,
+    alarm_tone: AlarmTone,
 }
 
 impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
@@ -267,6 +341,69 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             lights_on: true,
             button: ButtonTracker::new(),
             cache: TelemetryCache::default(),
+            buzzer: BuzzerSequencer::new(),
+            alarm_tone: AlarmTone::None,
+        }
+    }
+
+    /// Advance the buzzer sequencer, giving looping warnings precedence over one-shots.
+    #[inline(always)]
+    fn drive_buzzer(&mut self, fault_active: bool, alarm_active: bool) -> bool {
+        let target = AlarmTone::classify(fault_active, alarm_active);
+        let Some(pattern) = target.pattern() else {
+            if self.alarm_tone != AlarmTone::None {
+                self.alarm_tone = AlarmTone::None;
+                self.buzzer.clear();
+            }
+            return self.buzzer.next_bit();
+        };
+        if target != self.alarm_tone || self.buzzer.is_idle() {
+            self.alarm_tone = target;
+            self.buzzer.trigger(pattern);
+        }
+        self.buzzer.next_bit()
+    }
+
+    /// Poll one link frame and update cached telemetry, returning shutdown evidence
+    /// or `Err(AppStep::SoftReset)` on a `bench-ota` reboot trigger.
+    #[inline(always)]
+    fn poll_evidence<P: AppPlatform>(
+        &mut self,
+        platform: &mut P,
+        frame: &mut [u8; MAX_FRAME],
+    ) -> Result<ShutdownEvidence, AppStep> {
+        let req = self.link.request(B::BOARD);
+        let Some(bytes) = platform
+            .exchange_frame(req, frame, POLL_TIMEOUT_MS)
+            .and_then(|n| frame.get(..n))
+        else {
+            self.cache.record_miss();
+            return Ok(ShutdownEvidence::Missing);
+        };
+        if BENCH_OTA
+            && bytes.len() == BENCH_REBOOT_FRAME.len()
+            && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
+        {
+            return Err(AppStep::SoftReset);
+        }
+        match self.link.receive(bytes) {
+            Ok(Some(ref sample)) => {
+                self.cache
+                    .record_sample(&mut self.display, B::BOARD, sample);
+                Ok(if sample.is_safe_parked_for_shutdown() {
+                    ShutdownEvidence::Parked
+                } else {
+                    ShutdownEvidence::Unsafe
+                })
+            }
+            Ok(None) => {
+                self.cache.record_disabled();
+                Ok(ShutdownEvidence::Missing)
+            }
+            Err(_) => {
+                self.cache.record_miss();
+                Ok(ShutdownEvidence::Missing)
+            }
         }
     }
 
@@ -303,41 +440,9 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         io.status_led.set_active(self.clock.led_on());
         self.clock.advance();
 
-        let req = self.link.request(B::BOARD);
-        let rx_len = platform.exchange_frame(req, frame, POLL_TIMEOUT_MS);
-        let outcome = if let Some(n) = rx_len
-            && let Some(bytes) = frame.get(..n)
-        {
-            if BENCH_OTA
-                && bytes.len() == BENCH_REBOOT_FRAME.len()
-                && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
-            {
-                PollOutcome::Reboot
-            } else {
-                match self.link.receive(bytes) {
-                    Ok(Some(ref sample)) => {
-                        apply_sample(&mut self.cache, &mut self.display, B::BOARD, sample)
-                    }
-                    Ok(None) => {
-                        self.cache.record_disabled();
-                        PollOutcome::Disabled
-                    }
-                    Err(_) => {
-                        self.cache.record_miss();
-                        PollOutcome::Missed
-                    }
-                }
-            }
-        } else {
-            self.cache.record_miss();
-            PollOutcome::Missed
-        };
-
-        let evidence = match outcome {
-            PollOutcome::Fresh { parked: true } => ShutdownEvidence::Parked,
-            PollOutcome::Fresh { parked: false } => ShutdownEvidence::Unsafe,
-            PollOutcome::Disabled | PollOutcome::Missed => ShutdownEvidence::Missing,
-            PollOutcome::Reboot => return AppStep::SoftReset,
+        let evidence = match self.poll_evidence(platform, frame) {
+            Ok(ev) => ev,
+            Err(step) => return step,
         };
 
         let btn = self.button.sample(io.button.is_active());
@@ -353,11 +458,15 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             return AppStep::Shutdown;
         }
 
-        let lights = self.cache.output(&self.clock);
+        let (lights, fault_active) = self.cache.output(&self.clock);
+        let alarm_active = lights.alarm;
+        if btn.short_click && !alarm_active && !fault_active {
+            self.buzzer.trigger(BuzzerPattern::ACK);
+        }
         platform.set_headlights(if self.lights_on { lights.headlight } else { 0 });
         platform.show_pixels(&lights.pixels);
         io.buzzer
-            .set_active(lights.alarm && self.clock.alarm_beep_on());
+            .set_active(self.drive_buzzer(fault_active, alarm_active));
 
         io.delay.delay_ms(LOOP_DELAY_MS);
         AppStep::Continue

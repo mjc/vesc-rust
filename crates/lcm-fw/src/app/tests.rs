@@ -202,9 +202,9 @@ fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
 
-    // High-duty reverse riding triggers negative headlight, 9 red pixels, and alarm buzzer.
+    // High-duty reverse riding triggers negative headlight, 9 red pixels, and DANGER (0xF0F0) loop.
     plat.set_reply(&riding_reply(92, -1500, 0, [80, 15, 100]));
-    let mut buzzer_states = [false; 4];
+    let mut buzzer_states = [false; 20];
     for slot in &mut buzzer_states {
         assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
         assert_eq!(plat.headlight, -80);
@@ -212,8 +212,103 @@ fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
         assert_eq!(plat.pixels[9], [0, 0, 0]);
         *slot = io.buzzer.inner().high;
     }
-    // `count` is incremented before the buzzer check (1, 2, 3, 4), so `count & 2 == 0` yields [T, F, F, T].
-    assert_eq!(buzzer_states, [true, false, false, true]);
+    let expected: [bool; 20] = core::array::from_fn(|i| (0xF0F0u16 & (0x8000 >> (i % 16))) != 0);
+    assert_eq!(buzzer_states, expected);
+}
+
+#[test]
+fn buzzer_sequencer_plays_all_melody_bitmasks_msb_first() {
+    for pattern in [
+        BuzzerPattern::ACK,
+        BuzzerPattern::DANGER,
+        BuzzerPattern::FAULT,
+    ] {
+        let mut seq = BuzzerSequencer::new();
+        assert!(seq.is_idle());
+        assert!(!seq.next_bit());
+
+        seq.trigger(pattern);
+        assert!(!seq.is_idle());
+        let mut actual = 0u16;
+        for _ in 0..16 {
+            actual = (actual << 1) | u16::from(seq.next_bit());
+        }
+        assert_eq!(actual, pattern.0, "melody mismatch for {pattern:?}");
+        assert!(seq.is_idle());
+        assert!(!seq.next_bit());
+    }
+}
+
+#[test]
+fn short_click_plays_ack_melody_then_returns_silent() {
+    let mut app = App::<PintV, false>::new();
+    let mut plat = FakePlatform::default();
+    let mut frame = [0u8; MAX_FRAME];
+    let mut io = test_io();
+
+    // Release observed on boot, then 1-tick press.
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    io.button.inner_mut().high = false;
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+
+    // Release triggers headlight toggle + ACK (0xC000 -> [T, T, F, ...]).
+    io.button.inner_mut().high = true;
+    let mut bits = [false; 18];
+    for slot in &mut bits {
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        *slot = io.buzzer.inner().high;
+    }
+    assert_eq!(plat.headlight, 0);
+    assert!(bits[0]);
+    assert!(bits[1]);
+    assert_eq!(bits[2..], [false; 16]);
+}
+
+#[test]
+fn motor_fault_loops_fault_pattern_and_preempts_duty_danger() {
+    let mut app = App::<PintV, false>::new();
+    let mut plat = FakePlatform::default();
+    let mut frame = [0u8; MAX_FRAME];
+    let mut io = test_io();
+
+    // Start in duty DANGER (0xF0F0).
+    plat.set_reply(&riding_reply(92, 1500, 0, [80, 15, 100]));
+    for i in 0..3 {
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        let expected = (0xF0F0u16 & (0x8000 >> i)) != 0;
+        assert_eq!(io.buzzer.inner().high, expected);
+    }
+
+    // Short click during DANGER still toggles headlights without masking alarm tone.
+    io.button.inner_mut().high = false;
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    io.button.inner_mut().high = true;
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    assert_eq!(plat.headlight, 0);
+    assert!(!io.buzzer.inner().high); // bit 4 of 0xF0F0
+
+    // Motor fault preempts DANGER and loops FAULT (0xAAAF).
+    plat.set_reply(&riding_reply(92, 1500, 5, [80, 15, 100]));
+    let mut fault_bits = [false; 18];
+    for slot in &mut fault_bits {
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        *slot = io.buzzer.inner().high;
+    }
+    let expected: [bool; 18] = core::array::from_fn(|i| (0xAAAFu16 & (0x8000 >> (i % 16))) != 0);
+    assert_eq!(fault_bits, expected);
+
+    // Clearing fault while duty stays >= 90% falls back to DANGER (0xF0F0).
+    plat.set_reply(&riding_reply(92, 1500, 0, [80, 15, 100]));
+    for i in 0..6 {
+        assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        let expected = (0xF0F0u16 & (0x8000 >> i)) != 0;
+        assert_eq!(io.buzzer.inner().high, expected);
+    }
+
+    // Clearing duty below hysteresis threshold silences buzzer immediately.
+    plat.set_reply(&riding_reply(40, 1500, 0, [80, 15, 100]));
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    assert!(!io.buzzer.inner().high);
 }
 
 #[test]
