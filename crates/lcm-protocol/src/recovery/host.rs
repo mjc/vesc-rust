@@ -80,10 +80,7 @@ impl<'a> VerifiedImages<'a> {
     /// Return the verified non-zero version of `slot`.
     #[must_use]
     pub const fn version(&self, slot: SlotId) -> ImageVersion {
-        match slot {
-            SlotId::A => self.versions[0],
-            SlotId::B => self.versions[1],
-        }
+        self.versions[slot.index()]
     }
 
     /// Borrow the underlying packaged slot arrays.
@@ -93,12 +90,7 @@ impl<'a> VerifiedImages<'a> {
     }
 
     fn slot_view(&self, slot: SlotId) -> SlotView<'a> {
-        let [slot_a, slot_b] = self.slots;
-        let bytes = match slot {
-            SlotId::A => slot_a,
-            SlotId::B => slot_b,
-        };
-        SlotView::from_slot(bytes)
+        SlotView::from_slots(self.slots, slot)
     }
 }
 
@@ -224,12 +216,7 @@ pub fn reply(
     if !provisioned(key) {
         return Err(SendError::InvalidImage);
     }
-    let [slot_a, slot_b] = images;
-    let slot_bytes = match slot {
-        SlotId::A => slot_a,
-        SlotId::B => slot_b,
-    };
-    let slot_view = SlotView::from_slot(slot_bytes);
+    let slot_view = SlotView::from_slots(images, slot);
     let new_version = verify_slot_view(key, slot, slot_view).ok_or(SendError::InvalidImage)?;
     build_response_inner(key, slot_view, new_version, slot, raw.page, raw.version)
 }
@@ -370,12 +357,7 @@ impl Sender {
         if !provisioned(key) {
             return Err(SendError::InvalidImage);
         }
-        let [slot_a, slot_b] = images;
-        let slot_bytes = match slot {
-            SlotId::A => slot_a,
-            SlotId::B => slot_b,
-        };
-        let slot_view = SlotView::from_slot(slot_bytes);
+        let slot_view = SlotView::from_slots(images, slot);
         let new_version = verify_slot_view(key, slot, slot_view).ok_or(SendError::InvalidImage)?;
         self.respond_inner(key, slot, raw.page, raw.version, slot_view, new_version)
     }
@@ -390,12 +372,11 @@ impl Sender {
         let Ok(confirm) = decode_confirmation(frame) else {
             return false;
         };
-        match &self.active {
-            Some(progress) if progress.slot == confirm.slot && progress.all_body_pages_sent => {
-                images.version(confirm.slot) == confirm.version
-            }
-            _ => false,
-        }
+        self.active.as_ref().is_some_and(|progress| {
+            progress.slot == confirm.slot
+                && progress.all_body_pages_sent
+                && images.version(confirm.slot) == confirm.version
+        })
     }
 
     /// Accept a CRC-framed 48-byte completion frame only after every body page
@@ -411,12 +392,10 @@ impl Sender {
         if progress.slot != confirm.slot || !progress.all_body_pages_sent || !provisioned(key) {
             return false;
         }
-        let [slot_a, slot_b] = images;
-        let slot_bytes = match confirm.slot {
-            SlotId::A => slot_a,
-            SlotId::B => slot_b,
-        };
-        verify_slot_view(key, confirm.slot, SlotView::from_slot(slot_bytes))
-            == Some(confirm.version)
+        verify_slot_view(
+            key,
+            confirm.slot,
+            SlotView::from_slots(images, confirm.slot),
+        ) == Some(confirm.version)
     }
 }

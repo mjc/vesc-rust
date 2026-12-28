@@ -31,6 +31,12 @@ impl<'a> SlotView<'a> {
         Self { body, manifest }
     }
 
+    /// Borrow one slot from a dual-slot pair without repeating `match slot`.
+    #[must_use]
+    pub const fn from_slots(slots: &'a Slots, slot: SlotId) -> Self {
+        Self::from_slot(&slots[slot.index()])
+    }
+
     /// Borrow a slice as a [`SlotView`] if its length equals [`SLOT_SIZE`].
     #[must_use]
     pub fn try_from_slice(slice: &'a [u8]) -> Option<Self> {
