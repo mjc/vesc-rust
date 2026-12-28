@@ -1,11 +1,5 @@
 [workspace]
 members = [
-    "crates/hk32f030m",
-    "crates/lcm-bridge",
-    "crates/lcm-core",
-    "crates/lcm-fw",
-    "crates/lcm-protocol",
-    "crates/lcm-flash",
     "crates/refloat-protocol",
     "crates/vescpkg-rs-sys",
     "crates/vescpkg-rs-units",
@@ -33,12 +27,6 @@ members = [
     "crates/vesc-ui-codegen",
 ]
 default-members = [
-    "crates/hk32f030m",
-    "crates/lcm-bridge",
-    "crates/lcm-core",
-    "crates/lcm-fw",
-    "crates/lcm-protocol",
-    "crates/lcm-flash",
     "crates/refloat-protocol",
     "crates/cargo-vescpkg",
     "crates/vescpkg-client",

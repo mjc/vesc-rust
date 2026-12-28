@@ -9,7 +9,7 @@
     overlays = [(import inputs.rust-overlay)];
   };
   rustToolchain = rustPkgs.rust-bin.stable."1.101.0".default.override {
-    targets = ["thumbv6m-none-eabi" "thumbv7em-none-eabihf"];
+    targets = ["thumbv7em-none-eabihf"];
     extensions = ["llvm-tools-preview" "rust-src"];
   };
   xtasks = {
@@ -45,7 +45,6 @@ in {
     git
     libclang.lib
     pkg-config
-    unicorn
   ] ++ [rustToolchain];
 
   env.CARGO_TARGET_DIR = "${config.devenv.root}/target/devenv-rust-1.101.0";
