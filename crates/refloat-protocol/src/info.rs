@@ -1,10 +1,9 @@
 //! Refloat `COMMAND_INFO` (`0`) v1 and v2 response decoders (`cmd_info` in `lukash/refloat` `src/main.c`).
 
 use bitflags::bitflags;
-
 use vesc_protocol::BeReader;
 
-use crate::{DecodeError, trim_nul};
+use crate::{Command, DecodeError, decode_app_data_header, decode_vesc_payload_header, trim_nul};
 
 /// Fixed string buffer length used in `COMMAND_INFO` v2 (`package_name` and `version_suffix`).
 pub const INFO_STRING_LEN: usize = 20;
@@ -60,7 +59,7 @@ pub struct InfoV2<'a> {
     pub git_hash: u32,
     /// Control loop / system tick rate in Hz.
     pub system_tick_rate_hz: u32,
-    /// Advertised capabilities, including unknown bits accessible via `bits()`.
+    /// Advertised package capabilities with unknown future bits retained via [`Capabilities::from_bits_retain`].
     pub capabilities: Capabilities,
     /// Trailing extra flags byte.
     pub extra_flags: u8,
@@ -77,6 +76,20 @@ impl<'a> InfoV2<'a> {
     #[must_use]
     pub fn version_suffix_str(&self) -> Option<&'a str> {
         core::str::from_utf8(self.version_suffix).ok()
+    }
+
+    /// Return only the known capability bits defined by [`Capabilities`].
+    #[inline]
+    #[must_use]
+    pub const fn known_capabilities(&self) -> Capabilities {
+        Capabilities::from_bits_truncate(self.capabilities.bits())
+    }
+
+    /// Return the full raw 32-bit capability word including any unknown future bits.
+    #[inline]
+    #[must_use]
+    pub const fn raw_capabilities(&self) -> u32 {
+        self.capabilities.bits()
     }
 }
 
@@ -125,15 +138,46 @@ pub fn decode_info_body(after_cmd: &[u8]) -> Result<InfoReply<'_>, DecodeError> 
     }))
 }
 
+/// Decode a `COMMAND_INFO` response from a `COMM_CUSTOM_APP_DATA` payload (`[101, 0, ...]`).
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Header`] if the prefix does not match `[101, 0]`, or any error
+/// from [`decode_info_body`].
+#[inline]
+pub fn decode_info_app_data(payload: &[u8]) -> Result<InfoReply<'_>, DecodeError> {
+    decode_info_body(decode_app_data_header(payload, Command::Info)?)
+}
+
+/// Decode a `COMMAND_INFO` response from a full VESC payload (`[36, 101, 0, ...]`).
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Header`] if the prefix does not match `[36, 101, 0]`, or any error
+/// from [`decode_info_body`].
+#[inline]
+pub fn decode_info_vesc_payload(payload: &[u8]) -> Result<InfoReply<'_>, DecodeError> {
+    decode_info_body(decode_vesc_payload_header(payload, Command::Info)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
 
     #[test]
-    fn decodes_info_v1_and_v2() {
+    fn decodes_info_v1_and_v2_and_retains_unknown_capability_bits() {
         assert_eq!(
             decode_info_body(&[13, 1, 3]),
+            Ok(InfoReply::V1(InfoV1 {
+                major: 1,
+                minor: 3,
+                build: 1,
+                led_type: 3,
+            }))
+        );
+        assert_eq!(
+            decode_info_vesc_payload(&[36, 101, 0, 13, 1, 3]),
             Ok(InfoReply::V1(InfoV1 {
                 major: 1,
                 minor: 3,
@@ -152,9 +196,10 @@ mod tests {
         v2[25..29].copy_from_slice(b"beta");
         v2[45..49].copy_from_slice(&0x4d80_0386u32.to_be_bytes());
         v2[49..53].copy_from_slice(&10_000u32.to_be_bytes());
+        let unknown_bit = 0x100u32;
         let caps = (Capabilities::LEDS | Capabilities::EXTERNAL_LEDS | Capabilities::DATA_RECORDER)
             .bits()
-            | 0x100;
+            | unknown_bit;
         v2[53..57].copy_from_slice(&caps.to_be_bytes());
         v2[57] = 0;
 
@@ -169,6 +214,12 @@ mod tests {
         assert_eq!(info.system_tick_rate_hz, 10_000);
         assert!(info.capabilities.contains(Capabilities::EXTERNAL_LEDS));
         assert!(info.capabilities.contains(Capabilities::DATA_RECORDER));
+        assert_eq!(info.raw_capabilities(), caps);
+        assert_eq!(
+            info.known_capabilities(),
+            Capabilities::LEDS | Capabilities::EXTERNAL_LEDS | Capabilities::DATA_RECORDER
+        );
+        assert_eq!(info.raw_capabilities() & unknown_bit, unknown_bit);
     }
 
     proptest! {
