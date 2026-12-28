@@ -15,7 +15,7 @@ Usage: cargo vesc <COMMAND> [ARGS...]
   sim | emulate  -p lcm-fw [ARGS...]  LCM simulator or Unicorn firmware tests
   test           -p <PKG> [FILTER...] run `cargo test -p <PKG> [FILTER...]`
 
-  cargo vesc build -p keel
+  cargo vesc build -p float-out-boy
   cargo vesc build -p lcm-fw --board adv2
   cargo vesc sim -p lcm-fw --demo
 

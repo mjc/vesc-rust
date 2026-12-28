@@ -97,7 +97,7 @@ pub(super) fn run_doctor(args: DoctorArgs) -> ExitCode {
         if report.companions.is_empty() {
             println!("  companions: none found on PATH");
             println!(
-                "  From the workspace, try `cargo vescpkg --local keel --help` or `cargo vescpkg --local fob --help`."
+                "  From the workspace, try `cargo vescpkg --local fob --help` or `cargo vescpkg --local keel --help`."
             );
         } else {
             let names = report

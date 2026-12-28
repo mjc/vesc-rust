@@ -3,7 +3,7 @@
 Optional package-specific host commands live in standalone `vescpkg-<namespace>` executables outside `cargo-vescpkg`. Package authors can publish or install a companion CLI—in Rust with `vescpkg-client` or in any other language—without modifying `cargo-vescpkg` or `vescpkg-rs`, and without adding host dependencies to firmware release builds.
 
 In the [vesc-rust checkout](../README.md#start-without-hardware), try
-`cargo vesc --local keel --help` or `cargo vesc --local fob --help`.
+`cargo vesc --local fob --help` to see Float Out Boy’s commands.
 The shortcut only shows companion help. To run a companion command, use
 `cargo vescpkg --local <namespace> <command>`. See the
 [`cargo vescpkg` reference](cargo-vescpkg-command.md) for built-in commands

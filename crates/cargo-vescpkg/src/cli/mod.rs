@@ -32,9 +32,9 @@ mod tests;
     after_help = "\
 From the workspace root:
   cargo vescpkg doctor
-  cargo vescpkg build -p keel
-  cargo vescpkg size -p keel
-  cargo vescpkg --local keel --help
+  cargo vescpkg build -p float-out-boy
+  cargo vescpkg size -p float-out-boy
+  cargo vescpkg --local fob --help
 
 Inside a VESC package, omit -p for build, check, audit and size.
 Deploy replaces the installed package. Use run to start or stop it without uploading.",

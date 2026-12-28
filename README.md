@@ -27,13 +27,14 @@ run the tools from this checkout without a separate CLI install.
 
 ### Build your first package
 
-Run Keel's braking tests on the host, then build and inspect the ARM package.
+[Float Out Boy](crates/float-out-boy/README.md) is a Rust port of Refloat.
+Run its tests on your laptop, then build and inspect the ARM package.
 
 ```sh
-cargo vesc test -p keel tests::braking
-archive=$(cargo vesc build -p keel)
+cargo vesc test -p float-out-boy
+archive=$(cargo vesc build -p float-out-boy)
 cargo vesc inspect "$archive"
-cargo vesc size -p keel
+cargo vesc size -p float-out-boy
 ```
 
 The build audits the package and prints the path to its `.vescpkg` file.
@@ -60,8 +61,8 @@ All of these commands run without a connected device.
 
 | Project | Test on the host | Build and audit |
 | --- | --- | --- |
-| [Keel](crates/keel/README.md) | `cargo vesc test -p keel` | `cargo vesc build -p keel` |
 | [Float Out Boy](crates/float-out-boy/README.md) | `cargo vesc test -p float-out-boy` | `cargo vesc build -p float-out-boy` |
+| [Keel](crates/keel/README.md) | `cargo vesc test -p keel` | `cargo vesc build -p keel` |
 | [LCM bridge on the ESC](crates/lcm-bridge/src/lib.rs) | `cargo vesc test -p lcm-bridge` | `cargo vesc build -p lcm-bridge` |
 | [LCM firmware on the HK32](crates/lcm-fw/README.md) | `cargo vesc test -p lcm-fw` | `cargo vesc build -p lcm-fw --board adv2` |
 
@@ -85,7 +86,7 @@ over USB or BLE. Updating the HK32 is a separate operation covered by the
 - `cargo vesc --help` lists the checkout shortcuts for packages and LCM firmware.
 - `cargo vescpkg --help` covers package creation, deployment and device access.
   For [package companions](docs/package-commands.md), try
-  `cargo vesc --local keel --help` or `cargo vesc --local fob --help`.
+  `cargo vesc --local fob --help`.
 - `cargo xtask check` runs the standard contributor checks. Use
   `cargo xtask check-full` for the extended suite or `cargo xtask --help`
   to list individual tasks.

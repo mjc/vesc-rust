@@ -29,12 +29,12 @@ can install a build (`deploy`, `control-loop-deploy` and `watch`) require `-p`.
 
 ## What to run after an edit
 
-- `cargo vesc build -p keel` prints only the archive path to stdout.
+- `cargo vesc build -p float-out-boy` prints only the archive path to stdout.
   Use `--compression fast` for a quicker edit cycle. `check` runs the same
   build and validation and prints a confirmation.
-- `cargo vesc audit -p keel` checks an existing ARM ELF. Set
+- `cargo vesc audit -p float-out-boy` checks an existing ARM ELF. Set
   `VESCPKG_REPORT_STACK=1` for the static stack estimates.
-- `cargo vesc size -p keel` reports ELF sections and symbols. It includes
+- `cargo vesc size -p float-out-boy` reports ELF sections and symbols. It includes
   the native payload and archive when the staged build matches the ELF.
   Use `--build` to rebuild first or `--compare old.vescpkg` to compare archives.
 - `cargo vesc inspect "$archive" --json` decodes a specific file.
