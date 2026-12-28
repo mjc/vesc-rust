@@ -362,7 +362,7 @@ fn realtime_voltage_and_temperatures_refresh_from_motor_telemetry() {
         &mut reply,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
     // Float Out Boy writes realtime values as float16 at `third_party/float-out-boy/src/main.c:1943-1954`
@@ -429,7 +429,7 @@ fn darkride_traction_loss_refreshes_like_float_out_boy_loop() {
         &mut discard,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
     run_stationary_imu_tick(&mut state, Angle::ZERO);

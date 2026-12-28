@@ -118,7 +118,7 @@ impl DarkRide {
             | FloatOutBoyStopCondition::Roll
             | FloatOutBoyStopCondition::SwitchHalf
             | FloatOutBoyStopCondition::SwitchFull
-            | FloatOutBoyStopCondition::QuickStop => false,
+            | FloatOutBoyStopCondition::Quickstop => false,
         };
         if now.wrapping_duration_since(disengage_ticks) > READY_ROLL_GRACE {
             (roll_abs - UPSIDE_DOWN_ROLL).abs() < roll_tolerance

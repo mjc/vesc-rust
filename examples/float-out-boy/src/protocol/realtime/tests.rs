@@ -724,7 +724,7 @@ mod proptests {
                 &legacy[..2],
                 &[
                     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                    FloatOutBoyAppDataCommand::GetRealtimeData.id(),
+                    FloatOutBoyAppDataCommand::GetRtData.id(),
                 ],
                 "legacy realtime packet header prefix mismatch"
             );
@@ -778,7 +778,7 @@ mod proptests {
                 &bytes[..2],
                 &[
                     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                    FloatOutBoyAppDataCommand::RealtimeData.id(),
+                    FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
                 ],
                 "command-31 header prefix mismatch"
             );
@@ -860,7 +860,7 @@ mod proptests {
                 &bytes[..2],
                 &[
                     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                    FloatOutBoyAppDataCommand::RealtimeDataSelected.id(),
+                    FloatOutBoyAppDataCommand::RealtimeData.id(),
                 ],
                 "command-33 header prefix mismatch"
             );

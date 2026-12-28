@@ -9,7 +9,7 @@ use vescpkg_rs::{FirmwareFault, FirmwareFaultId};
 fn selected_packet(flags: u8, mask1: u32, mask2: &[u8]) -> Vec<u8> {
     let mut packet = vec![
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::RealtimeDataSelected.id(),
+        FloatOutBoyAppDataCommand::RealtimeData.id(),
         flags,
     ];
     packet.extend_from_slice(&mask1.to_be_bytes());
@@ -30,14 +30,14 @@ fn typed_dispatch_uses_the_decoded_command_without_rebuilding_its_wire_header() 
             response.extend_from_slice(bytes);
             true
         },
-        FloatOutBoyAppDataCommand::RealtimeDataIds,
+        FloatOutBoyAppDataCommand::RealtimeDataInternalIds,
         &[],
     ));
     assert_eq!(
         response[..2],
         [
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeDataIds.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternalIds.id(),
         ]
     );
 }
@@ -50,7 +50,7 @@ fn selected_realtime_handler_rejects_truncated_required_payload() {
     for payload_len in 0..5 {
         let mut packet = vec![
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeDataSelected.id(),
+            FloatOutBoyAppDataCommand::RealtimeData.id(),
         ];
         packet.resize(2 + payload_len, 0);
         assert!(!state.dispatch_app_data_packet(
@@ -135,7 +135,7 @@ fn realtime_packet_response_uses_system_ticks_like_float_out_boy() {
         app_data,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     );
     assert!(handled);
@@ -272,7 +272,7 @@ fn realtime_packet_reports_live_firmware_fault_alert_like_float_out_boy() {
         now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     );
     assert!(handled);
@@ -394,7 +394,7 @@ fn alerts_control_clears_the_persistent_fatal_without_hiding_the_live_fault() {
         now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     );
     assert!(handled);
@@ -432,7 +432,7 @@ fn metadata_packet_response_sends_realtime_ids_directly() {
         SystemInstant::from_ticks(0),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeDataIds.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternalIds.id(),
         ],
     );
     assert!(handled);
@@ -444,7 +444,7 @@ fn metadata_packet_response_sends_realtime_ids_directly() {
         &packet[..3],
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeDataIds.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternalIds.id(),
             19,
         ]
     );
@@ -521,7 +521,7 @@ fn realtime_data_internal_encodes_full_active_alert_mask_including_imu_timeout()
         SystemInstant::from_ticks(10),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     );
     assert!(handled);

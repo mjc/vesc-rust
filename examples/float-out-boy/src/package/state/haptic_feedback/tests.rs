@@ -154,7 +154,7 @@ fn handtest_stops_an_active_haptic_tone() {
         command.apply(firmware.audio());
     }
     let mut handtest = duty_input();
-    handtest.mode = FloatOutBoyMode::HandTest;
+    handtest.mode = FloatOutBoyMode::Handtest;
     if let Some(command) = update_haptic_feedback(
         &mut haptic,
         config.haptic(),

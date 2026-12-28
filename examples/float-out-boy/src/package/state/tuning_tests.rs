@@ -18,7 +18,7 @@ const TUNE_DEFAULTS_PACKET: &[u8] = &[
 ];
 const RUNTIME_TUNE_PACKET: &[u8] = &[
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-    FloatOutBoyAppDataCommand::RuntimeTune.id(),
+    FloatOutBoyAppDataCommand::RtTune.id(),
     0xA3,
     0x21,
     0xA3,
@@ -135,7 +135,7 @@ fn runtime_tune_refreshes_idle_epoch_like_refloat_reconfigure() {
         &mut |_| true,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RuntimeTune.id(),
+            FloatOutBoyAppDataCommand::RtTune.id(),
         ],
     ));
 
@@ -513,7 +513,7 @@ fn runtime_tune_preserves_float_out_boy_progressive_payload_lengths() {
         &mut reply,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RuntimeTune.id(),
+            FloatOutBoyAppDataCommand::RtTune.id(),
             0x11,
         ],
     ));
@@ -521,7 +521,7 @@ fn runtime_tune_preserves_float_out_boy_progressive_payload_lengths() {
 
     let mut block_one = [0_u8; 14];
     block_one[0] = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
-    block_one[1] = FloatOutBoyAppDataCommand::RuntimeTune.id();
+    block_one[1] = FloatOutBoyAppDataCommand::RtTune.id();
     block_one[2] = 0x22;
     assert!(state.dispatch_app_data_packet(
         &firmware.telemetry(),
@@ -536,7 +536,7 @@ fn runtime_tune_preserves_float_out_boy_progressive_payload_lengths() {
 
     let mut block_two = [0_u8; 18];
     block_two[0] = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
-    block_two[1] = FloatOutBoyAppDataCommand::RuntimeTune.id();
+    block_two[1] = FloatOutBoyAppDataCommand::RtTune.id();
     block_two[14] = 0x22;
     assert!(state.dispatch_app_data_packet(
         &firmware.telemetry(),
@@ -757,7 +757,7 @@ fn integer_ki_and_torque_rules_preserve_edge_values_in_semantic_reads() {
         let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
         let mut packet = vec![
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RuntimeTune.id(),
+            FloatOutBoyAppDataCommand::RtTune.id(),
         ];
         let mut payload = [0; 16];
         payload[1] = encoded;
@@ -779,7 +779,7 @@ fn integer_ki_and_torque_rules_preserve_edge_values_in_semantic_reads() {
         payload[13] = encoded;
         let mut packet = vec![
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RuntimeTune.id(),
+            FloatOutBoyAppDataCommand::RtTune.id(),
         ];
         packet.extend_from_slice(&payload);
         apply_tune_packet(&mut state, &firmware, &packet);
@@ -1067,7 +1067,7 @@ fn all_tune_commands_preserve_reloadable_config_and_avoid_led_hardware_teardown(
     let firmware = FirmwareTest::new();
     let mut full_res_min_tc = vec![
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::RuntimeTune.id(),
+        FloatOutBoyAppDataCommand::RtTune.id(),
     ];
     full_res_min_tc.extend_from_slice(&[0_u8; 94]);
     // Set atr.filter.time_constant (field 19, bytes 40..42 of payload) to minimum 0.01 s (10 ms).

@@ -52,7 +52,7 @@ impl FloatOutBoyStopReason {
             FloatOutBoyStopCondition::SwitchHalf => Some(Self::SwitchHalf),
             FloatOutBoyStopCondition::SwitchFull => Some(Self::SwitchFull),
             FloatOutBoyStopCondition::ReverseStop => Some(Self::ReverseStop),
-            FloatOutBoyStopCondition::QuickStop => Some(Self::QuickStop),
+            FloatOutBoyStopCondition::Quickstop => Some(Self::QuickStop),
             FloatOutBoyStopCondition::ImuTimeout => Some(Self::ImuTimeout),
         }
     }
@@ -64,7 +64,7 @@ impl FloatOutBoyStopReason {
             Self::SwitchHalf => FloatOutBoyStopCondition::SwitchHalf,
             Self::SwitchFull => FloatOutBoyStopCondition::SwitchFull,
             Self::ReverseStop => FloatOutBoyStopCondition::ReverseStop,
-            Self::QuickStop => FloatOutBoyStopCondition::QuickStop,
+            Self::QuickStop => FloatOutBoyStopCondition::Quickstop,
             Self::ImuTimeout => FloatOutBoyStopCondition::ImuTimeout,
         }
     }

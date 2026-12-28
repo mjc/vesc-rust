@@ -185,7 +185,7 @@ impl FloatOutBoyFlywheelRequest {
         let request_allowed = match ride_state.mode() {
             FloatOutBoyMode::Normal => ride_state.run_state() == FloatOutBoyRunState::Ready,
             FloatOutBoyMode::Flywheel => true,
-            FloatOutBoyMode::HandTest => false,
+            FloatOutBoyMode::Handtest => false,
         };
         if !request_allowed {
             return FlywheelRestoreAction::None;

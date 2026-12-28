@@ -7,7 +7,7 @@ use vescpkg_rs::{BatteryCurrent, BatteryVoltage, Current, Voltage};
 // C map: `charging_state_request` expects magic 151 plus signed float16
 // voltage/current with scale 10 at `third_party/float-out-boy/src/charging.c:37-63`.
 #[derive(VescMessage)]
-#[vesc_message(id = 151, allow_trailing)]
+#[vesc_message(id = refloat_protocol::CHARGING_STATE_MAGIC, allow_trailing)]
 struct ChargingStateCommand {
     charging: u8,
     #[vesc_message(scale = 10.0, wire = i16)]

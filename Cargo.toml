@@ -13,7 +13,6 @@ members = [
     "crates/vescpkg-derive",
     "crates/vescpkg-rs",
     "crates/vesc-protocol",
-    "crates/float-out-boy-protocol",
     "crates/cargo-vescpkg",
     "crates/vescpkg-client",
     "crates/xtask",

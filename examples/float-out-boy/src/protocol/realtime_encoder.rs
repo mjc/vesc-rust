@@ -12,7 +12,7 @@ use vescpkg_rs::VescMessage;
 #[derive(VescMessage)]
 #[vesc_message(prefix = [
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-    FloatOutBoyAppDataCommand::RealtimeData.id()
+    FloatOutBoyAppDataCommand::RealtimeDataInternal.id()
 ])]
 struct RealtimeDataHeaderWire {
     data_mask: u8,
@@ -59,7 +59,7 @@ pub fn encode_float_out_boy_get_realtime_data_response_with_remote(
     // Its IMU fields are degree-valued because `imu_update` converts them at
     // `third_party/float-out-boy/src/imu.c:35-41`.
     packet.push(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID);
-    packet.push(FloatOutBoyAppDataCommand::GetRealtimeData.id());
+    packet.push(FloatOutBoyAppDataCommand::GetRtData.id());
     for value in [
         payloads.balance_current().current().as_amps(),
         float_out_boy_degrees(payloads.balance_pitch()),

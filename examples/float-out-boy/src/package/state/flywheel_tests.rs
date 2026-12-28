@@ -682,11 +682,11 @@ fn flywheel_rejection_matrix_never_mutates_package_state() {
 
     let mut handtest = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::HandTest,
+        FloatOutBoyMode::Handtest,
     ));
     let before = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::HandTest,
+        FloatOutBoyMode::Handtest,
     ));
 
     assert!(send_flywheel(&mut handtest, &firmware.telemetry(), &valid));
@@ -883,7 +883,7 @@ fn calibrated_flywheel_pitch_commands_the_expected_final_motor_current() {
         &firmware.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
     firmware.set_clock_ticks(1);

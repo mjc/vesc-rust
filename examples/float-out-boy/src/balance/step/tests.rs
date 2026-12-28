@@ -1003,7 +1003,7 @@ mod proptests {
     fn arb_mode() -> impl Strategy<Value = FloatOutBoyMode> {
         prop_oneof![
             Just(FloatOutBoyMode::Normal),
-            Just(FloatOutBoyMode::HandTest),
+            Just(FloatOutBoyMode::Handtest),
             Just(FloatOutBoyMode::Flywheel),
         ]
     }
@@ -1396,7 +1396,7 @@ mod proptests {
             };
 
             let expected_cap = match mode {
-                FloatOutBoyMode::HandTest => 7.0,
+                FloatOutBoyMode::Handtest => 7.0,
                 FloatOutBoyMode::Flywheel => 40.0,
                 FloatOutBoyMode::Normal => {
                     if motor_current_amps < 0.0 {
@@ -1453,7 +1453,7 @@ mod proptests {
             };
             let cap = input.current_limit().as_amps();
             match mode {
-                FloatOutBoyMode::HandTest => prop_assert_eq!(
+                FloatOutBoyMode::Handtest => prop_assert_eq!(
                     cap.to_bits(),
                     7.0_f32.to_bits(),
                     "HandTest cap must equal 7 A"

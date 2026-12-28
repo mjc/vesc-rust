@@ -5,34 +5,34 @@ use crate::protocol::FloatOutBoyRealtimeSelectedRequest;
 
 const COMMANDS: [(Command, u8); 32] = [
     (Command::Info, 0),
-    (Command::GetRealtimeData, 1),
-    (Command::RuntimeTune, 2),
+    (Command::GetRtData, 1),
+    (Command::RtTune, 2),
     (Command::TuneDefaults, 3),
-    (Command::ConfigSave, 4),
-    (Command::ConfigRestore, 5),
+    (Command::CfgSave, 4),
+    (Command::CfgRestore, 5),
     (Command::TuneOther, 6),
     (Command::Booster, 8),
     (Command::PrintInfo, 9),
     (Command::GetAllData, 10),
     (Command::Experiment, 11),
     (Command::Lock, 12),
-    (Command::HandTest, 13),
+    (Command::Handtest, 13),
     (Command::TuneTilt, 14),
     (Command::Remote, 15),
     (Command::LightsControl, 20),
     (Command::Flywheel, 22),
     (Command::LcmPoll, 24),
     (Command::LcmLightInfo, 25),
-    (Command::LcmLightControl, 26),
+    (Command::LcmLightCtrl, 26),
     (Command::LcmDeviceInfo, 27),
     (Command::ChargingState, 28),
     (Command::LcmGetBattery, 29),
-    (Command::RealtimeData, 31),
-    (Command::RealtimeDataIds, 32),
-    (Command::RealtimeDataSelected, 33),
+    (Command::RealtimeDataInternal, 31),
+    (Command::RealtimeDataInternalIds, 32),
+    (Command::RealtimeData, 33),
     (Command::AlertsList, 35),
     (Command::AlertsControl, 36),
-    (Command::DataRecordRequest, 41),
+    (Command::DataRecord, 41),
     (Command::DataRecordHeader, 42),
     (Command::DataRecordData, 43),
     (Command::LcmDebug, 99),
@@ -85,10 +85,10 @@ fn selected_realtime_parser_rejects_truncated_payloads() {
 fn tune_command_classification_is_explicit() {
     for (command, _) in COMMANDS {
         assert_eq!(
-            command.is_tune_command(),
+            super::is_tune_command(command),
             matches!(
                 command,
-                Command::RuntimeTune
+                Command::RtTune
                     | Command::TuneDefaults
                     | Command::TuneTilt
                     | Command::TuneOther

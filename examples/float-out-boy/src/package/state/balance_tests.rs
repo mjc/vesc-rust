@@ -86,7 +86,7 @@ fn app_data_running_uses_balance_filter_pitch_like_float_out_boy_pid() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
     run_stationary_imu_tick(&mut state, Angle::from_degrees(5.0));
@@ -220,7 +220,7 @@ fn app_data_running_clamps_angle_i_at_default_ki_limit_like_float_out_boy_pid() 
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
     run_stationary_imu_tick(&mut state, Angle::ZERO);
@@ -252,7 +252,7 @@ fn app_data_running_limits_handtest_and_flywheel_current_like_float_out_boy_loop
     let imu = telemetry.imu();
 
     for (mode, current_limit) in [
-        (FloatOutBoyMode::HandTest, 7.0_f32),
+        (FloatOutBoyMode::Handtest, 7.0_f32),
         (FloatOutBoyMode::Flywheel, 40.0_f32),
     ] {
         let payloads = sample_all_data_payloads_with_ride_state(FloatOutBoyRunState::Running, mode);
@@ -283,7 +283,7 @@ fn app_data_running_limits_handtest_and_flywheel_current_like_float_out_boy_loop
             &imu,
             &[
                 FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                FloatOutBoyAppDataCommand::RealtimeData.id(),
+                FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
             ],
         ));
         run_stationary_imu_tick(&mut state, Angle::ZERO);
@@ -337,7 +337,7 @@ fn app_data_running_wheelslip_without_traction_control_smooths_current_like_floa
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
     run_stationary_imu_tick(&mut state, Angle::ZERO);
@@ -412,7 +412,7 @@ fn tick_realtime_data(
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     )
 }

@@ -5,9 +5,8 @@
 
 use super::{
     FloatOutBoyAllDataPayloads, FloatOutBoyBeepReason, FloatOutBoyChargingState as ChargingState,
-    FloatOutBoyDarkRideState, FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadState,
-    FloatOutBoyPacket, FloatOutBoyRideState, FloatOutBoyRunState as RunState,
-    FloatOutBoyWheelSlipState,
+    FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadState, FloatOutBoyPacket, FloatOutBoyRideState,
+    FloatOutBoyRunState as RunState,
 };
 use vescpkg_rs::protocol_buffer::flag_if;
 use vescpkg_rs::{
@@ -75,7 +74,7 @@ impl FloatOutBoyRealtimeSelectedRequest {
     /// Return the selected numeric precision.
     #[must_use]
     pub const fn precision(self) -> FloatOutBoyRealtimePrecision {
-        if self.control_flags & 1 == 0 {
+        if self.control_flags & refloat_protocol::RtControlFlags::USE_FLOAT32.bits() == 0 {
             FloatOutBoyRealtimePrecision::Float16
         } else {
             FloatOutBoyRealtimePrecision::Float32
@@ -377,30 +376,29 @@ impl FloatOutBoyRealtimeDataHeader {
     /// Return the cutoff internal-realtime extra-flags byte.
     #[must_use]
     pub fn extra_flags_compat(self) -> u8 {
-        u8::from(
-            self.data_recorder
-                .contains(FloatOutBoyDataRecorderFlags::RECORDING),
-        )
+        if self
+            .data_recorder
+            .contains(FloatOutBoyDataRecorderFlags::RECORDING)
+        {
+            refloat_protocol::RtExtraFlags::RECORDING.bits()
+        } else {
+            0
+        }
     }
 
     /// Return the cutoff internal-realtime packed state flags.
     #[must_use]
-    pub fn state_flags_compat(self) -> u32 {
-        let charging = u32::from(self.ride_state.charging() == ChargingState::Charging);
-        let fatal_error = u32::from(self.fatal_error);
-        let darkride = u32::from(self.ride_state.darkride() == FloatOutBoyDarkRideState::Active);
-        let wheelslip =
-            u32::from(self.ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected);
-        u32::from(self.ride_state.mode().id()) << 28
-            | u32::from(self.ride_state.run_state().id()) << 24
-            | u32::from(self.footpad_state.id()) << 22
-            | charging << 21
-            | fatal_error << 20
-            | darkride << 17
-            | wheelslip << 16
-            | u32::from(self.ride_state.setpoint_adjustment().id()) << 12
-            | u32::from(self.ride_state.stop_condition().id()) << 8
-            | u32::from(self.beep_reason.id())
+    pub const fn state_flags_compat(self) -> u32 {
+        refloat_protocol::StateFlags {
+            mode: self.ride_state.mode(),
+            run_state: self.ride_state.run_state(),
+            footpad: self.footpad_state,
+            status: self.ride_state.state_status_bits(self.fatal_error),
+            sat: self.ride_state.setpoint_adjustment(),
+            stop_condition: self.ride_state.stop_condition(),
+            beep_reason: self.beep_reason,
+        }
+        .encode()
     }
 }
 

@@ -13,8 +13,7 @@ use crate::protocol::{
 use vescpkg_rs::{Angle, FirmwareFaultWireCode};
 use vescpkg_rs::{MotorTelemetry, VescMessage};
 
-const MAX_LCM_NAME_LENGTH: usize = 20;
-const MAX_LCM_PAYLOAD_LENGTH: usize = 64;
+use refloat_protocol::{MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH};
 const POLL_RESPONSE_CAPACITY: usize = LcmPollHeader::WIRE_LEN + MAX_LCM_PAYLOAD_LENGTH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +303,7 @@ impl LcmPollSnapshot {
         let mut state = ride_state.float_state_compat() & 0x0f;
         state |= footpad_state.id() << 4;
         match ride_state.mode() {
-            FloatOutBoyMode::HandTest => state |= 0x80,
+            FloatOutBoyMode::Handtest => state |= 0x80,
             FloatOutBoyMode::Normal | FloatOutBoyMode::Flywheel => {}
         }
         let duty_or_pitch = if ride_state.run_state() == FloatOutBoyRunState::Running {

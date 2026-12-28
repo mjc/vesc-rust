@@ -754,7 +754,7 @@ impl FloatOutBoyPackageState {
         let ride_state = self.all_data_payloads.ride_state();
         match ride_state.mode() {
             FloatOutBoyMode::Normal => {}
-            FloatOutBoyMode::HandTest | FloatOutBoyMode::Flywheel => return false,
+            FloatOutBoyMode::Handtest | FloatOutBoyMode::Flywheel => return false,
         }
         let Ok(raw) = <&[u8; FLOAT_OUT_BOY_CONFIG_LEN]>::try_from(bytes) else {
             return false;

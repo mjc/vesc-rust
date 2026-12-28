@@ -132,7 +132,7 @@ fn feedback_type(
         return None;
     }
     match input.mode {
-        FloatOutBoyMode::HandTest => return None,
+        FloatOutBoyMode::Handtest => return None,
         FloatOutBoyMode::Normal | FloatOutBoyMode::Flywheel => {}
     }
     if input.fatal_error {

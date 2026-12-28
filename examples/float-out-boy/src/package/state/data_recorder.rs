@@ -9,7 +9,7 @@ use vescpkg_rs::{DataRecorder, RecordingWindow, SampleRate, SystemInstant, VescM
 #[derive(Debug, Clone, Copy, PartialEq, Eq, VescMessage)]
 #[vesc_message(prefix = [
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-    FloatOutBoyAppDataCommand::DataRecordRequest.id()
+    FloatOutBoyAppDataCommand::DataRecord.id()
 ])]
 pub(in crate::package) struct DataRecorderStatusResponse {
     capability: u8,

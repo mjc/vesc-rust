@@ -6,12 +6,13 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use refloat_protocol::{Command, PACKAGE_ID};
 use vescpkg_client::{
     AppDataExchangeError, AppDataReply, FirmwareVersionInfo, LoopbackTarget, VescSession,
     open_vesc_session,
 };
 
-const REALTIME_REQUEST: [u8; 2] = [101, 31];
+const REALTIME_REQUEST: [u8; 2] = [PACKAGE_ID, Command::RealtimeDataInternal.id()];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Error returned when a device reply does not match Float Out Boy realtime command `31`.

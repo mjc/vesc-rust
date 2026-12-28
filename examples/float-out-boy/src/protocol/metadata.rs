@@ -5,6 +5,7 @@ use super::realtime::{
 };
 use super::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use crate::leds::FloatOutBoyLedMode;
+use refloat_protocol::{Capabilities, INFO_V2_BODY_LEN, info::INFO_STRING_LEN};
 use vescpkg_rs::SYSTEM_TICK_RATE_HZ;
 use vescpkg_rs::VescMessage;
 
@@ -20,11 +21,11 @@ struct InfoV1Response {
 #[vesc_message(prefix = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand::Info.id(), 2])]
 struct InfoV2Response {
     flags: u8,
-    name: [u8; 20],
+    name: [u8; INFO_STRING_LEN],
     major_version: u8,
     minor_version: u8,
     patch_version: u8,
-    version_suffix: [u8; 20],
+    version_suffix: [u8; INFO_STRING_LEN],
     git_hash: u32,
     system_tick_rate_hz: u32,
     capabilities: u32,
@@ -34,7 +35,7 @@ struct InfoV2Response {
 // Float Out Boy v1.2.1 `cmd_info` writes this version-2 response shape at
 // `third_party/float-out-boy/src/main.c:2070-2139`.
 /// Length of the FOB version-2 package-info response.
-pub const FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN: usize = InfoV2Response::WIRE_LEN;
+pub const FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN: usize = 2 + INFO_V2_BODY_LEN;
 // The pinned cutoff writes this counted realtime-data ID-list packet.
 /// Length of the FOB realtime-data ID-list response.
 pub const FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN: usize = 2
@@ -52,7 +53,7 @@ const FLOAT_OUT_BOY_GIT_HASH: u32 = 0x0ef6_e99d;
 const fn build_realtime_data_ids_response() -> [u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN] {
     let mut bytes = [0; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN];
     bytes[0] = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
-    bytes[1] = FloatOutBoyAppDataCommand::RealtimeDataIds.id();
+    bytes[1] = FloatOutBoyAppDataCommand::RealtimeDataInternalIds.id();
     let (bytes, cursor) = write_counted_item_ids(bytes, 2, &FLOAT_OUT_BOY_REALTIME_DATA_ITEMS);
     let (bytes, _) = write_counted_item_ids(bytes, cursor, &FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS);
     bytes
@@ -113,10 +114,20 @@ pub fn encode_float_out_boy_info_response(
     // `third_party/float-out-boy/src/main.c:2462-2478`. Bit 0 is the LED
     // surface, bit 1 is the external LCM surface, and bit 2 is GNSS availability.
     let external_leds_operational = hardware_led_mode.id() & 0x2 != 0;
-    let mut capabilities = u32::from(internal_leds_operational || external_leds_operational)
-        | (u32::from(external_leds_operational) << 1)
-        | (u32::from(gnss_capable) << 2);
-    capabilities |= u32::from(data_recorder_capable) << 31;
+    let mut capabilities = Capabilities::empty();
+    if internal_leds_operational || external_leds_operational {
+        capabilities |= Capabilities::LEDS;
+    }
+    if external_leds_operational {
+        capabilities |= Capabilities::EXTERNAL_LEDS;
+    }
+    if gnss_capable {
+        capabilities |= Capabilities::GNSS;
+    }
+    if data_recorder_capable {
+        capabilities |= Capabilities::DATA_RECORDER;
+    }
+    let capabilities = capabilities.bits();
     // Upstream currently sends zero `extra_flags` at `third_party/float-out-boy/src/main.c:2134-2135`.
     packet.extend(
         &InfoV2Response {

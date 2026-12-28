@@ -32,7 +32,7 @@ fn state_transition_stop_action_sets_ready_and_clears_wheelslip() {
     assert_eq!(output.ride_state.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(
         output.ride_state.stop_condition(),
-        FloatOutBoyStopCondition::QuickStop
+        FloatOutBoyStopCondition::Quickstop
     );
     assert_eq!(
         output.ride_state.setpoint_adjustment(),
@@ -157,7 +157,7 @@ fn state_transition_records_requested_stop_conditions_as_ready() {
         ),
         (
             FloatOutBoyStopReason::QuickStop,
-            FloatOutBoyStopCondition::QuickStop,
+            FloatOutBoyStopCondition::Quickstop,
         ),
         (
             FloatOutBoyStopReason::Pitch,

@@ -9,9 +9,10 @@ use super::{
     FloatOutBoyChargingState, FloatOutBoyDarkRideState, FloatOutBoyMode, FloatOutBoyRunState,
     FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
 };
+use refloat_protocol::{BeepReason, FootpadState, StateFlags, StateStatusBits};
 
 /// Float Out Boy ride state as typed package-domain values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloatOutBoyRideState {
     run_state: FloatOutBoyRunState,
     mode_state: FloatOutBoyRideModeState,
@@ -19,6 +20,17 @@ pub struct FloatOutBoyRideState {
     stop_condition: FloatOutBoyStopCondition,
     wheelslip: FloatOutBoyWheelSlipState,
     darkride: FloatOutBoyDarkRideState,
+}
+
+impl Default for FloatOutBoyRideState {
+    fn default() -> Self {
+        Self::new(
+            FloatOutBoyRunState::Startup,
+            FloatOutBoyMode::default(),
+            FloatOutBoySetpointAdjustment::default(),
+            FloatOutBoyStopCondition::default(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,61 +148,64 @@ impl FloatOutBoyRideState {
         self.mode_state.charging()
     }
 
+    /// Return the Refloat packed status bits for this ride state.
+    pub(super) const fn state_status_bits(self, fatal_error: bool) -> StateStatusBits {
+        let mut status = StateStatusBits::empty();
+        if matches_charging(self.charging()) {
+            status = status.union(StateStatusBits::CHARGING);
+        }
+        if fatal_error {
+            status = status.union(StateStatusBits::FATAL_ERROR);
+        }
+        if matches_darkride(self.darkride) {
+            status = status.union(StateStatusBits::DARKRIDE);
+        }
+        if matches_wheelslip(self.wheelslip) {
+            status = status.union(StateStatusBits::WHEELSLIP);
+        }
+        status
+    }
+
     /// Return the Float Out Boy app-data Float State compatibility value.
     #[must_use]
     pub const fn float_state_compat(self) -> u8 {
-        match self.charging() {
-            FloatOutBoyChargingState::Charging => return 14,
-            FloatOutBoyChargingState::NotCharging => {}
+        StateFlags {
+            mode: self.mode(),
+            run_state: self.run_state,
+            footpad: FootpadState::None,
+            status: self.state_status_bits(false),
+            sat: self.setpoint_adjustment,
+            stop_condition: self.stop_condition,
+            beep_reason: BeepReason::None,
         }
-
-        match self.run_state {
-            FloatOutBoyRunState::Disabled => 15,
-            FloatOutBoyRunState::Startup => 0,
-            FloatOutBoyRunState::Ready => self.ready_float_state_compat(),
-            FloatOutBoyRunState::Running => self.running_float_state_compat(),
-        }
+        .to_compat_state()
+        .as_u8()
     }
 
     /// Return the Float Out Boy app-data setpoint-adjustment compatibility value.
     #[must_use]
     pub const fn setpoint_adjustment_compat(self) -> u8 {
-        match self.setpoint_adjustment {
-            FloatOutBoySetpointAdjustment::Centering => 0,
-            FloatOutBoySetpointAdjustment::ReverseStop => 1,
-            FloatOutBoySetpointAdjustment::None => 2,
-            FloatOutBoySetpointAdjustment::PushbackDuty => 3,
-            FloatOutBoySetpointAdjustment::PushbackHighVoltage => 4,
-            FloatOutBoySetpointAdjustment::PushbackLowVoltage => 5,
-            FloatOutBoySetpointAdjustment::PushbackTemperature => 6,
-            FloatOutBoySetpointAdjustment::PushbackSpeed => 7,
-            FloatOutBoySetpointAdjustment::PushbackError => 8,
-        }
+        self.setpoint_adjustment.to_compat()
     }
+}
 
-    const fn ready_float_state_compat(self) -> u8 {
-        match self.stop_condition {
-            FloatOutBoyStopCondition::Pitch => 6,
-            FloatOutBoyStopCondition::Roll => 7,
-            FloatOutBoyStopCondition::SwitchHalf => 8,
-            FloatOutBoyStopCondition::SwitchFull => 9,
-            FloatOutBoyStopCondition::ReverseStop => 12,
-            FloatOutBoyStopCondition::QuickStop => 13,
-            // FAULT_STARTUP (and ImuTimeout, which has no Float package equivalent)
-            FloatOutBoyStopCondition::None | FloatOutBoyStopCondition::ImuTimeout => 11,
-        }
+const fn matches_charging(state: FloatOutBoyChargingState) -> bool {
+    match state {
+        FloatOutBoyChargingState::NotCharging => false,
+        FloatOutBoyChargingState::Charging => true,
     }
+}
 
-    const fn running_float_state_compat(self) -> u8 {
-        if self.setpoint_adjustment.is_float_state_tiltback() {
-            2
-        } else {
-            match (self.wheelslip, self.darkride, self.mode()) {
-                (FloatOutBoyWheelSlipState::Detected, _, _) => 3,
-                (_, FloatOutBoyDarkRideState::Active, _) => 4,
-                (_, _, FloatOutBoyMode::Flywheel) => 5,
-                _ => 1,
-            }
-        }
+const fn matches_darkride(state: FloatOutBoyDarkRideState) -> bool {
+    match state {
+        FloatOutBoyDarkRideState::Upright => false,
+        FloatOutBoyDarkRideState::Active => true,
+    }
+}
+
+const fn matches_wheelslip(state: FloatOutBoyWheelSlipState) -> bool {
+    match state {
+        FloatOutBoyWheelSlipState::None => false,
+        FloatOutBoyWheelSlipState::Detected => true,
     }
 }

@@ -55,7 +55,7 @@ $ cargo run -p cargo-vescpkg -- build -p vesc-example-float-out-boy
 | `crates/vescpkg-client` | Reusable host VESC BLE/USB discovery, session, and saved device profile store |
 | `crates/cargo-vescpkg` | Host-side `cargo vescpkg` scaffolding, build, audit, size, install, device, and companion-dispatch CLI |
 | `crates/vesc-protocol` | Shared `no_std` framing, buffer, and smoke-test wire codecs used by host tools and package code |
-| `crates/float-out-boy-protocol` | Shared `no_std` wire and companion-EEPROM codecs for Float Out Boy |
+| `crates/refloat-protocol` | Allocation-free `no_std` Refloat wire protocol types and codecs shared across Float Out Boy, LCM firmware, and host tools |
 | [`crates/keel`](crates/keel/README.md) | VESC direct-drive balance package, built by `cargo build --release -p keel` as `Keel-0.1.0.vescpkg`, plus its `vescpkg-keel` companion CLI in `crates/keel/cli` |
 | `crates/keel-core` | Shared `no_std` Keel balance, calibration, and direct-drive calculations |
 | `crates/keel-protocol` | Shared `no_std` wire protocol for Keel firmware and host tools |

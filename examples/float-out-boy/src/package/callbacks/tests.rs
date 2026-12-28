@@ -137,7 +137,7 @@ fn app_data_callback_dispatches_legacy_realtime_data_like_float_out_boy() {
     let mut state = FloatOutBoyPackageState::new(payloads);
     let request = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::GetRealtimeData.id(),
+        FloatOutBoyAppDataCommand::GetRtData.id(),
     ];
 
     assert!(handle_packet(
@@ -224,7 +224,7 @@ fn app_data_callback_dispatches_without_main_loop_refresh_like_float_out_boy() {
 
     let request = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::RealtimeData.id(),
+        FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         0,
     ];
     let packet = AppDataPacket::from_bytes(&request);
@@ -256,7 +256,7 @@ fn assert_real_config_restore_context() {
 
     let _ = TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&[
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::ConfigRestore.id(),
+        FloatOutBoyAppDataCommand::CfgRestore.id(),
     ]);
     assert_eq!(state.serialized_config(), persisted.as_bytes());
 }
@@ -271,7 +271,7 @@ fn assert_real_config_save_context(firmware: &FirmwareTest) {
 
     let _ = TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&[
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::ConfigSave.id(),
+        FloatOutBoyAppDataCommand::CfgSave.id(),
     ]);
 
     let persisted = firmware
@@ -312,7 +312,7 @@ fn assert_real_handtest_restore_context() {
 
     let _ = TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&[
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::HandTest.id(),
+        FloatOutBoyAppDataCommand::Handtest.id(),
         0,
     ]);
     assert_eq!(
@@ -369,7 +369,7 @@ fn tune_application_uses_one_state_phase() {
         ][..],
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RuntimeTune.id(),
+            FloatOutBoyAppDataCommand::RtTune.id(),
             0xA3,
             0x21,
             0xA3,
@@ -536,7 +536,7 @@ fn query_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
 
     let mut selected_with_gnss = vec![
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::RealtimeDataSelected.id(),
+        FloatOutBoyAppDataCommand::RealtimeData.id(),
         0,
     ];
     selected_with_gnss.extend_from_slice(&0xffff_u32.to_be_bytes());
@@ -548,18 +548,18 @@ fn query_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
         (&[p, FloatOutBoyAppDataCommand::PrintInfo.id()], 0, false),
         (&[p, FloatOutBoyAppDataCommand::Experiment.id()], 0, false),
         (
-            &[p, FloatOutBoyAppDataCommand::RealtimeDataIds.id()],
+            &[p, FloatOutBoyAppDataCommand::RealtimeDataInternalIds.id()],
             0,
             true,
         ),
         (&[p, FloatOutBoyAppDataCommand::Info.id(), 1], 1, true),
         (&[p, FloatOutBoyAppDataCommand::Info.id(), 2], 1, true),
+        (&[p, FloatOutBoyAppDataCommand::GetRtData.id()], 1, true),
         (
-            &[p, FloatOutBoyAppDataCommand::GetRealtimeData.id()],
+            &[p, FloatOutBoyAppDataCommand::RealtimeDataInternal.id()],
             1,
             true,
         ),
-        (&[p, FloatOutBoyAppDataCommand::RealtimeData.id()], 1, true),
         (selected_with_gnss.as_slice(), 1, true),
         (
             &[
@@ -605,7 +605,7 @@ fn lcm_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
         &mut |_| true,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::LcmLightControl.id(),
+            FloatOutBoyAppDataCommand::LcmLightCtrl.id(),
             50,
             25,
             10,
@@ -664,7 +664,7 @@ fn query_app_data_early_rejections_and_fault_fast_path_skip_state_lock() {
 
     let outcome = context.app_data::<FloatOutBoyAppData>(&[
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::RealtimeDataSelected.id(),
+        FloatOutBoyAppDataCommand::RealtimeData.id(),
         0,
         0,
     ]);
@@ -673,7 +673,7 @@ fn query_app_data_early_rejections_and_fault_fast_path_skip_state_lock() {
 
     let mut gnss_selected = vec![
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::RealtimeDataSelected.id(),
+        FloatOutBoyAppDataCommand::RealtimeData.id(),
         0,
     ];
     gnss_selected.extend_from_slice(&0_u32.to_be_bytes());
@@ -706,7 +706,7 @@ fn data_recorder_status_reply_preserves_wire_bytes() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let request = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::DataRecordRequest.id(),
+        FloatOutBoyAppDataCommand::DataRecord.id(),
         1,
         1,
         1,
@@ -723,7 +723,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
     let mut context = TestCallbackContext::new(&mut state);
     let mut enable = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::DataRecordRequest.id(),
+        FloatOutBoyAppDataCommand::DataRecord.id(),
         1,
         1,
         1,
@@ -739,7 +739,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
 
     let header = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::DataRecordRequest.id(),
+        FloatOutBoyAppDataCommand::DataRecord.id(),
         2,
         1,
     ];
@@ -755,7 +755,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
         let offset = offset.to_be_bytes();
         let request = [
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::DataRecordRequest.id(),
+            FloatOutBoyAppDataCommand::DataRecord.id(),
             2,
             2,
             offset[0],
@@ -781,7 +781,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
 
     let past_end = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::DataRecordRequest.id(),
+        FloatOutBoyAppDataCommand::DataRecord.id(),
         2,
         2,
         0,
@@ -804,7 +804,7 @@ fn data_recorder_callback_suppresses_empty_and_unavailable_replies() {
         let mut context = TestCallbackContext::new(&mut state);
         let empty_data = [
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::DataRecordRequest.id(),
+            FloatOutBoyAppDataCommand::DataRecord.id(),
             2,
             2,
             0,
@@ -818,7 +818,7 @@ fn data_recorder_callback_suppresses_empty_and_unavailable_replies() {
         if unavailable {
             let unavailable_status = [
                 FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                FloatOutBoyAppDataCommand::DataRecordRequest.id(),
+                FloatOutBoyAppDataCommand::DataRecord.id(),
                 1,
                 0,
             ];

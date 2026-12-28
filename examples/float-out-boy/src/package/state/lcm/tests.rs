@@ -48,7 +48,7 @@ fn lcm_dispatch_recognizes_exactly_its_six_refloat_commands() {
             Ok(FloatOutBoyAppDataCommand::LightsControl
                 | FloatOutBoyAppDataCommand::LcmPoll
                 | FloatOutBoyAppDataCommand::LcmLightInfo
-                | FloatOutBoyAppDataCommand::LcmLightControl
+                | FloatOutBoyAppDataCommand::LcmLightCtrl
                 | FloatOutBoyAppDataCommand::LcmDeviceInfo
                 | FloatOutBoyAppDataCommand::LcmGetBattery)
         );
@@ -65,8 +65,7 @@ fn lcm_dispatch_recognizes_exactly_its_six_refloat_commands() {
             },
             &[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command_id],
         );
-        let expected_replies =
-            usize::from(command != Ok(FloatOutBoyAppDataCommand::LcmLightControl));
+        let expected_replies = usize::from(command != Ok(FloatOutBoyAppDataCommand::LcmLightCtrl));
 
         assert!(handled, "command {command_id}");
         assert_eq!(replies, expected_replies, "command {command_id}");

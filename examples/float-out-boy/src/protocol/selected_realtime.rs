@@ -7,6 +7,7 @@ use super::{
     FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimePrecision,
     FloatOutBoyRealtimeSelectedRequest, realtime_value,
 };
+use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::GnssSnapshot;
 
 /// Exact maximum size of the cutoff's currently selectable response fields.
@@ -16,14 +17,14 @@ pub const FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY: usize = 188;
 pub type FloatOutBoyRealtimeSelectedResponse =
     FloatOutBoyPacket<FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY>;
 
-const MASK1_EXTRA_FLAGS: u32 = 1 << 0;
-const MASK1_STATE_FLAGS: u32 = 1 << 1;
-const MASK1_BATTERY_SOC: u32 = 1 << 14;
-const MASK1_CONTROL_FREQUENCY: u32 = 1 << 30;
-const MASK2_ODOMETER: u32 = 1 << 0;
-const MASK2_GNSS_LAT: u32 = 1 << 9;
-const MASK2_GNSS_LON: u32 = 1 << 10;
-const MASK2_GNSS_LAST_UPDATE: u32 = 1 << 14;
+const MASK1_EXTRA_FLAGS: u32 = RtMask1::EXTRA_FLAGS.bits();
+const MASK1_STATE_FLAGS: u32 = RtMask1::STATE_FLAGS.bits();
+const MASK1_BATTERY_SOC: u32 = RtMask1::BATTERY_SOC.bits();
+const MASK1_CONTROL_FREQUENCY: u32 = RtMask1::LOOP_FREQUENCY.bits();
+const MASK2_ODOMETER: u32 = RtMask2::ODOMETER.bits();
+const MASK2_GNSS_LAT: u32 = RtMask2::GNSS_LAT.bits();
+const MASK2_GNSS_LON: u32 = RtMask2::GNSS_LON.bits();
+const MASK2_GNSS_LAST_UPDATE: u32 = RtMask2::GNSS_LAST_UPDATE.bits();
 
 const fn has_bit(mask: u32, bit: u32) -> bool {
     mask & bit != 0
@@ -74,7 +75,7 @@ pub fn encode_float_out_boy_realtime_selected_response(
 ) -> FloatOutBoyRealtimeSelectedResponse {
     let mut packet = FloatOutBoyPacket::new();
     packet.push(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID);
-    packet.push(FloatOutBoyAppDataCommand::RealtimeDataSelected.id());
+    packet.push(FloatOutBoyAppDataCommand::RealtimeData.id());
     packet.push(request.control_flags());
     packet.push_u32(request.mask1());
     packet.push_u32(request.mask2());

@@ -64,7 +64,7 @@ impl LoopInput {
     #[inline]
     pub(super) fn current_limit(self) -> MotorCurrentLimit {
         match self.mode {
-            FloatOutBoyMode::HandTest => {
+            FloatOutBoyMode::Handtest => {
                 MotorCurrentLimit::new(Current::from_amps(HANDTEST_CURRENT_LIMIT_AMPS))
             }
             FloatOutBoyMode::Flywheel => {

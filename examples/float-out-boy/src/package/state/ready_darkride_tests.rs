@@ -48,7 +48,7 @@ fn app_data_ready_darkride_first_second_engages_without_roll_gate_like_float_out
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -74,7 +74,7 @@ fn app_data_ready_darkride_after_grace_engages_with_upside_down_roll_like_float_
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -98,7 +98,7 @@ fn app_data_ready_darkride_reverse_stop_blocks_first_second_even_upside_down() {
     );
     let packet = [
         crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+        crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
     ];
 
     let mut within_grace = FloatOutBoyPackageState::new(payloads);
@@ -157,7 +157,7 @@ fn ready_darkride_disables_and_alerts_after_ten_seconds_like_float_out_boy() {
             &imu,
             &[
                 crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+                crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
             ],
         ));
 
@@ -195,7 +195,7 @@ fn ready_darkride_timeout_prevents_same_tick_reactivation_like_float_out_boy() {
         &telemetry.imu(),
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 

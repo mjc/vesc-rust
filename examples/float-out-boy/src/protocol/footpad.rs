@@ -1,54 +1,7 @@
-//! Footpad protocol types owned by Float Out Boy.
-//!
-//! These types model the decoded footpad sensor state and sample values.
-//! Raw ADC interpretation stays at the footpad/runtime boundary.
-//!
-//! Source anchors for the compatibility surface below are Float Out Boy `v1.2.1`
-//! (`0ef6e99d8701`):
-//! - `third_party/float-out-boy/src/footpad_sensor.c:28-31` stores raw ADC1/ADC2 readings.
+//! Footpad protocol types backed by [`refloat_protocol`].
 
+pub use refloat_protocol::FootpadState as FloatOutBoyFootpadState;
 use vescpkg_rs::Voltage;
-
-vesc_protocol::wire_enum! {
-    /// Float Out Boy footpad sensor state.
-    ///
-    /// C map: `third_party/float-out-boy/src/footpad_sensor.h:22-27`.
-    #[derive(Default)]
-    pub enum FloatOutBoyFootpadState {
-        /// No footpad sensor is active.
-        #[default]
-        None = 0,
-        /// Left footpad sensor is active.
-        Left = 1,
-        /// Right footpad sensor is active.
-        Right = 2,
-        /// Both footpad sensors are active.
-        Both = 3,
-    }
-}
-
-impl FloatOutBoyFootpadState {
-    /// Return whether either footpad sensor is active.
-    #[must_use]
-    pub const fn is_pressed(self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Left | Self::Right | Self::Both => true,
-        }
-    }
-
-    /// Return the Float Out Boy app-data switch compatibility value.
-    ///
-    /// C map: `third_party/float-out-boy/src/footpad_sensor.c:63-73`.
-    #[must_use]
-    pub const fn switch_compat(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Left | Self::Right => 1,
-            Self::Both => 2,
-        }
-    }
-}
 
 /// Float Out Boy footpad ADC sample and decoded state.
 ///

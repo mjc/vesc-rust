@@ -409,7 +409,7 @@ fn workspace_dependency_graph_keeps_firmware_client_and_cli_decoupled() {
     assert!(
         !cli_direct
             .iter()
-            .any(|(dep, _)| dep == "keel-protocol" || dep == "float-out-boy-protocol"),
-        "cargo-vescpkg must not depend on keel-protocol or float-out-boy-protocol: {cli_direct:?}"
+            .any(|(dep, _)| dep == "keel-protocol" || dep == "refloat-protocol"),
+        "cargo-vescpkg must not depend on keel-protocol or refloat-protocol: {cli_direct:?}"
     );
 }

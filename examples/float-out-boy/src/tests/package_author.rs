@@ -138,7 +138,7 @@ fn package_author_reads_every_float_out_boy_state_wire_id() {
     }
     for (value, id) in [
         (FloatOutBoyMode::Normal, 0),
-        (FloatOutBoyMode::HandTest, 1),
+        (FloatOutBoyMode::Handtest, 1),
         (FloatOutBoyMode::Flywheel, 2),
     ] {
         assert_eq!(value.id(), id);
@@ -151,7 +151,7 @@ fn package_author_reads_every_float_out_boy_state_wire_id() {
         (FloatOutBoyStopCondition::SwitchHalf, 3),
         (FloatOutBoyStopCondition::SwitchFull, 4),
         (FloatOutBoyStopCondition::ReverseStop, 5),
-        (FloatOutBoyStopCondition::QuickStop, 6),
+        (FloatOutBoyStopCondition::Quickstop, 6),
         (FloatOutBoyStopCondition::ImuTimeout, 7),
     ] {
         assert_eq!(value.id(), id);
@@ -175,8 +175,8 @@ fn package_author_reads_every_float_out_boy_state_wire_id() {
         (FloatOutBoyBeepReason::None, 0),
         (FloatOutBoyBeepReason::LowVoltage, 1),
         (FloatOutBoyBeepReason::HighVoltage, 2),
-        (FloatOutBoyBeepReason::MosfetTemperature, 3),
-        (FloatOutBoyBeepReason::MotorTemperature, 4),
+        (FloatOutBoyBeepReason::TempFet, 3),
+        (FloatOutBoyBeepReason::TempMotor, 4),
         (FloatOutBoyBeepReason::Current, 5),
         (FloatOutBoyBeepReason::Duty, 6),
         (FloatOutBoyBeepReason::Sensors, 7),
@@ -184,13 +184,13 @@ fn package_author_reads_every_float_out_boy_state_wire_id() {
         (FloatOutBoyBeepReason::Idle, 9),
         (FloatOutBoyBeepReason::Error, 10),
         (FloatOutBoyBeepReason::Speed, 11),
-        (FloatOutBoyBeepReason::CellUnderTemperature, 12),
-        (FloatOutBoyBeepReason::CellOverTemperature, 13),
+        (FloatOutBoyBeepReason::TempCellUnder, 12),
+        (FloatOutBoyBeepReason::TempCellOver, 13),
         (FloatOutBoyBeepReason::CellLowVoltage, 14),
         (FloatOutBoyBeepReason::CellHighVoltage, 15),
         (FloatOutBoyBeepReason::CellBalance, 16),
         (FloatOutBoyBeepReason::BmsConnection, 17),
-        (FloatOutBoyBeepReason::BmsOverTemperature, 18),
+        (FloatOutBoyBeepReason::BmsTempOver, 18),
         (FloatOutBoyBeepReason::FirmwareFault, 19),
     ] {
         assert_eq!(value.id(), id);
@@ -207,7 +207,7 @@ fn package_author_parses_float_out_boy_app_data_commands_as_domain_enum() {
     );
     assert_eq!(
         FloatOutBoyAppDataCommand::try_from(31),
-        Ok(FloatOutBoyAppDataCommand::RealtimeData)
+        Ok(FloatOutBoyAppDataCommand::RealtimeDataInternal)
     );
     assert_eq!(
         FloatOutBoyAppDataCommand::try_from(200)
@@ -243,7 +243,7 @@ fn package_author_builds_realtime_data_header_without_raw_bit_flags() {
         FloatOutBoyRunState::Running,
         FloatOutBoyMode::Flywheel,
         FloatOutBoySetpointAdjustment::PushbackLowVoltage,
-        FloatOutBoyStopCondition::QuickStop,
+        FloatOutBoyStopCondition::Quickstop,
     )
     .with_charging(FloatOutBoyChargingState::Charging)
     .with_wheelslip(FloatOutBoyWheelSlipState::Detected)

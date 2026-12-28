@@ -161,8 +161,8 @@ pub(super) fn compat_state_and_switch_bytes(payloads: &FloatOutBoyAllDataPayload
     let ride_state = payloads.ride_state();
     let state =
         (ride_state.float_state_compat() & 0x0f) | (ride_state.setpoint_adjustment_compat() << 4);
-    let handtest = ride_state.mode() == FloatOutBoyMode::HandTest;
-    let switch_state = payloads.footpad().state().switch_compat() | u8::from(handtest) << 3;
+    let handtest = ride_state.mode() == FloatOutBoyMode::Handtest;
+    let switch_state = payloads.footpad().state().to_switch_compat() | u8::from(handtest) << 3;
     [
         state,
         (switch_state & 0x0f) | (payloads.beep_reason().id() << 4),

@@ -123,7 +123,7 @@ fn running_config_save_defers_without_eeprom_writes() {
     assert!(handle_config_command(
         &firmware,
         &mut state,
-        FloatOutBoyAppDataCommand::ConfigSave,
+        FloatOutBoyAppDataCommand::CfgSave,
         &[],
     ));
 
@@ -177,7 +177,7 @@ fn flywheel_and_handtest_restore_claim_eeprom_read_lock() {
     let mut handtest_state =
         FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
             FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::HandTest,
+            FloatOutBoyMode::Handtest,
         ));
     let Some(super::PreparedConfigRestore::Read(token)) =
         handtest_state.prepare_handtest_command(&[0])
@@ -192,7 +192,7 @@ fn flywheel_and_handtest_restore_claim_eeprom_read_lock() {
     let mut dispatch_state =
         FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
             FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::HandTest,
+            FloatOutBoyMode::Handtest,
         ));
     let mut now = || SystemInstant::from_ticks(0);
     let mut discard = |_bytes: &[u8]| true;
@@ -221,7 +221,7 @@ fn config_restore_is_skipped_while_an_eeprom_write_is_in_progress() {
     assert!(handle_config_command(
         &FirmwareTest::new(),
         &mut state,
-        FloatOutBoyAppDataCommand::ConfigRestore,
+        FloatOutBoyAppDataCommand::CfgRestore,
         &[],
     ));
     assert_eq!(state.active_config_image(), active);
@@ -805,7 +805,7 @@ fn config_save_restore_and_startup_round_trip_custom_eeprom() {
     assert!(handle_config_command(
         &firmware,
         &mut state,
-        FloatOutBoyAppDataCommand::ConfigSave,
+        FloatOutBoyAppDataCommand::CfgSave,
         &[],
     ));
     let mut log = [0; 32];
@@ -850,7 +850,7 @@ fn config_save_restore_and_startup_round_trip_custom_eeprom() {
     assert!(handle_config_command(
         &firmware,
         &mut state,
-        FloatOutBoyAppDataCommand::ConfigRestore,
+        FloatOutBoyAppDataCommand::CfgRestore,
         &[],
     ));
     assert_restored_runtime_state(&firmware, &state, &saved);
@@ -917,7 +917,7 @@ fn config_save_failure_has_no_write_acknowledgement() {
     assert!(handle_config_command(
         &firmware,
         &mut state,
-        FloatOutBoyAppDataCommand::ConfigSave,
+        FloatOutBoyAppDataCommand::CfgSave,
         &[],
     ));
     assert_eq!(state.tick_beeper(), None);
@@ -939,7 +939,7 @@ fn successful_config_save_starts_led_confirmation_like_refloat() {
     assert!(state.store_serialized_config(&bytes));
     let packet = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::ConfigSave.id(),
+        FloatOutBoyAppDataCommand::CfgSave.id(),
     ];
 
     assert!(state.dispatch_app_data_packet(
@@ -1020,7 +1020,7 @@ fn lock_restores_persisted_config_then_disables_and_saves() {
     assert!(handle_config_command(
         &firmware,
         &mut state,
-        FloatOutBoyAppDataCommand::ConfigSave,
+        FloatOutBoyAppDataCommand::CfgSave,
         &[],
     ));
     let _ = drain_one_short_beep(&mut state);
@@ -1428,7 +1428,7 @@ fn store_serialized_config_rejects_bad_signature_like_float_out_boy() {
 fn store_serialized_config_rejects_special_modes_like_float_out_boy() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::HandTest,
+        FloatOutBoyMode::Handtest,
     ));
     let bytes = default_float_out_boy_config_bytes();
 

@@ -940,7 +940,7 @@ impl FloatOutBoyStatusDynamics {
         current_time: RenderTimeSeconds,
     ) -> (Ratio, FloatOutBoyStatusProgress, Ratio, Ratio, f32) {
         let status_config = &config.status;
-        if reset_idle || input.footpad.is_pressed() {
+        if reset_idle || !input.footpad.is_clear() {
             self.idle_time = current_time;
         }
 
@@ -1193,7 +1193,7 @@ impl FloatOutBoyLedRenderer {
         {
             self.animation_start = current_time;
         }
-        if input.footpad.is_pressed() || (!was_upright && upright) {
+        if !input.footpad.is_clear() || (!was_upright && upright) {
             self.status_on_front_idle_time = current_time;
         }
         let status_on_front = config.lifted.status_on_front

@@ -474,15 +474,15 @@ pub(super) fn dispatch_app_data(
         }
     };
     match command {
-        Command::ConfigSave => handle_config_save_packet(context, now),
-        Command::ConfigRestore => handle_config_restore_packet(context, now),
+        Command::CfgSave => handle_config_save_packet(context, now),
+        Command::CfgRestore => handle_config_restore_packet(context, now),
         Command::Lock => handle_lock_packet(context, payload, now),
-        Command::HandTest => handle_handtest_packet(context, payload, now),
+        Command::Handtest => handle_handtest_packet(context, payload, now),
         Command::Flywheel => handle_flywheel_packet(context, payload, now),
         Command::TuneDefaults => {
             handle_phased_tune_packet(context, reply, TuneCommand::Defaults, payload, now)
         }
-        Command::RuntimeTune => {
+        Command::RtTune => {
             handle_phased_tune_packet(context, reply, TuneCommand::Runtime, payload, now)
         }
         Command::TuneTilt => {
@@ -495,11 +495,13 @@ pub(super) fn dispatch_app_data(
             handle_phased_tune_packet(context, reply, TuneCommand::Booster, payload, now)
         }
         Command::PrintInfo | Command::Experiment => true,
-        Command::RealtimeDataIds => handle_phased_realtime_ids_packet(reply),
+        Command::RealtimeDataInternalIds => handle_phased_realtime_ids_packet(reply),
         Command::Info => handle_phased_info_packet(context, reply, payload),
-        Command::GetRealtimeData => handle_phased_legacy_realtime_packet(context, reply),
-        Command::RealtimeData => handle_phased_realtime_data_packet(context, telemetry, reply, now),
-        Command::RealtimeDataSelected => {
+        Command::GetRtData => handle_phased_legacy_realtime_packet(context, reply),
+        Command::RealtimeDataInternal => {
+            handle_phased_realtime_data_packet(context, telemetry, reply, now)
+        }
+        Command::RealtimeData => {
             handle_phased_realtime_selected_packet(context, telemetry, reply, payload, now)
         }
         Command::GetAllData => handle_phased_all_data_packet(context, telemetry, reply, payload),
@@ -508,7 +510,7 @@ pub(super) fn dispatch_app_data(
         Command::LcmLightInfo => {
             handle_phased_lcm_packet(context, telemetry, reply, LcmCommand::LightInfo, payload)
         }
-        Command::LcmLightControl => {
+        Command::LcmLightCtrl => {
             handle_phased_lcm_packet(context, telemetry, reply, LcmCommand::LightControl, payload)
         }
         Command::LcmDeviceInfo => {
@@ -518,7 +520,7 @@ pub(super) fn dispatch_app_data(
             handle_phased_lcm_packet(context, telemetry, reply, LcmCommand::GetBattery, payload)
         }
         Command::LightsControl => handle_lights_control_packet(context, reply, payload),
-        Command::DataRecordRequest => handle_phased_data_recorder_packet(context, reply, payload),
+        Command::DataRecord => handle_phased_data_recorder_packet(context, reply, payload),
         Command::ChargingState => {
             handle_phased_state_command_packet(context, StateCommand::ChargingState, payload, now)
         }

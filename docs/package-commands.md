@@ -30,7 +30,7 @@ Prefer the spaced `cargo vescpkg <ns> <subcommand>` form for new scripts and doc
 
 ### 1. Keep shared wire codecs in a `no_std` crate
 
-Put packet encoding and decoding in a small `no_std` protocol crate shared between the firmware package and the host companion (for example [`crates/keel-protocol`](../crates/keel-protocol) or [`crates/float-out-boy-protocol`](../crates/float-out-boy-protocol)). Keep host-only crates (`clap`, `serde_json`, `vescpkg-client`) in the companion crate so firmware builds stay `no_std` and isolated.
+Put packet encoding and decoding in a small `no_std` protocol crate shared between the firmware package and the host companion (for example [`crates/keel-protocol`](../crates/keel-protocol) or [`crates/refloat-protocol`](../crates/refloat-protocol)). Keep host-only crates (`clap`, `serde_json`, `vescpkg-client`) in the companion crate so firmware builds stay `no_std` and isolated.
 
 ### 2. Add `vescpkg-client` with the `cli` feature
 
@@ -83,4 +83,4 @@ Companions remain decoupled from both firmware builds and `cargo-vescpkg`:
 
 - Firmware crates (such as [`crates/keel`](../crates/keel)) depend only on target-side crates (`vescpkg-rs`, `vesc-protocol`, domain/protocol `no_std` crates) and build-script packaging (`vescpkg-build-support`, plus `cargo-vescpkg` with `default-features = false`). They never depend on `vescpkg-<namespace>` or `vescpkg-client`.
 - `cargo build --release -p keel` builds `Keel-0.1.0.vescpkg` without compiling `vescpkg-keel` or `vescpkg-client`.
-- `vescpkg-client` does not depend on `cargo-vescpkg` or any package-specific crate, and `cargo-vescpkg` does not depend on `keel-protocol` or `float-out-boy-protocol`.
+- `vescpkg-client` does not depend on `cargo-vescpkg` or any package-specific crate, and `cargo-vescpkg` does not depend on `keel-protocol` or `refloat-protocol`.

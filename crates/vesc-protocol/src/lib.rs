@@ -5,7 +5,7 @@
 //! This crate owns general VESC framing (`app_data`), checked endian slice
 //! cursors (`LeReader`, `BeReader`, `LeWriter`, `BeWriter`), VESC buffer
 //! primitive encodings, and the [`wire_enum!`] macro. Domain-specific package
-//! protocols belong in their own crates (such as `float-out-boy-protocol`), and
+//! protocols belong in their own crates (such as `refloat-protocol` or `keel-protocol`), and
 //! example smoke-test protocols are gated behind opt-in Cargo features.
 
 #![no_std]

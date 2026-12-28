@@ -22,7 +22,7 @@ fn handtest_request_selects_mode_only_while_ready_like_float_out_boy() {
         (
             FloatOutBoyRunState::Ready,
             FloatOutBoyMode::Normal,
-            FloatOutBoyMode::HandTest,
+            FloatOutBoyMode::Handtest,
         ),
         (
             FloatOutBoyRunState::Running,
@@ -59,13 +59,13 @@ fn handtest_packet_toggles_ready_mode_and_safety_config_like_float_out_boy_qml()
         &mut |_| true,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::HandTest.id(),
+            FloatOutBoyAppDataCommand::Handtest.id(),
             1,
         ],
     ));
     assert_eq!(
         state.all_data_payloads().ride_state().mode(),
-        FloatOutBoyMode::HandTest
+        FloatOutBoyMode::Handtest
     );
     let mut expected_handtest_config = editable_config_from_bytes(&original_config);
     expected_handtest_config
@@ -82,7 +82,7 @@ fn handtest_packet_toggles_ready_mode_and_safety_config_like_float_out_boy_qml()
         &mut |_| true,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::HandTest.id(),
+            FloatOutBoyAppDataCommand::Handtest.id(),
             0,
         ],
     ));
@@ -109,7 +109,7 @@ fn handtest_disable_only_refreshes_idle_epoch_like_refloat_configure() {
         &mut |_| true,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::HandTest.id(),
+            FloatOutBoyAppDataCommand::Handtest.id(),
             1,
         ],
     ));
@@ -121,7 +121,7 @@ fn handtest_disable_only_refreshes_idle_epoch_like_refloat_configure() {
         &mut |_| true,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::HandTest.id(),
+            FloatOutBoyAppDataCommand::Handtest.id(),
             0,
         ],
     ));
@@ -163,7 +163,7 @@ fn handtest_disable_restores_eeprom_not_the_enable_time_image_like_float_out_boy
         &mut |_| true,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::HandTest.id(),
+            FloatOutBoyAppDataCommand::Handtest.id(),
             1,
         ],
     ));
@@ -173,7 +173,7 @@ fn handtest_disable_restores_eeprom_not_the_enable_time_image_like_float_out_boy
         &mut |_| true,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::HandTest.id(),
+            FloatOutBoyAppDataCommand::Handtest.id(),
             0,
         ],
     ));
@@ -205,11 +205,11 @@ fn app_data_handtest_running_recenters_start_setpoint_like_float_out_boy_loop() 
     let imu = telemetry.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Running,
-        FloatOutBoyMode::HandTest,
+        FloatOutBoyMode::Handtest,
     );
     let ride_state = FloatOutBoyRideState::new(
         FloatOutBoyRunState::Running,
-        FloatOutBoyMode::HandTest,
+        FloatOutBoyMode::Handtest,
         FloatOutBoySetpointAdjustment::Centering,
         FloatOutBoyStopCondition::None,
     );
@@ -239,7 +239,7 @@ fn app_data_handtest_running_recenters_start_setpoint_like_float_out_boy_loop() 
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 

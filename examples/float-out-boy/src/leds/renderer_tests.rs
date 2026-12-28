@@ -1917,7 +1917,7 @@ mod proptests {
     fn arb_package_mode() -> impl Strategy<Value = crate::FloatOutBoyMode> {
         prop_oneof![
             Just(crate::FloatOutBoyMode::Normal),
-            Just(crate::FloatOutBoyMode::HandTest),
+            Just(crate::FloatOutBoyMode::Handtest),
             Just(crate::FloatOutBoyMode::Flywheel),
         ]
     }

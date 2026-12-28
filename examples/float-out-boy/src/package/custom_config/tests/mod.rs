@@ -321,7 +321,7 @@ fn custom_config_set_callback_rejects_special_modes_like_float_out_boy() {
     let _firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::HandTest,
+        FloatOutBoyMode::Handtest,
     ));
     let mut incoming = default_float_out_boy_config_bytes();
     incoming[4] = 0x12;

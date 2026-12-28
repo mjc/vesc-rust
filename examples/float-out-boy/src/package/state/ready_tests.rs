@@ -65,7 +65,7 @@ fn app_data_ready_uses_configured_startup_tolerances_like_float_out_boy() {
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -102,7 +102,7 @@ fn app_data_ready_pushstart_uses_wide_pitch_gate_like_float_out_boy() {
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -146,7 +146,7 @@ fn app_data_ready_pushstart_reverse_stop_blocks_negative_erpm_like_float_out_boy
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -175,7 +175,7 @@ fn app_data_ready_normal_both_footpads_engages_like_float_out_boy_start_conditio
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -212,7 +212,7 @@ fn config_persistence_in_progress_blocks_ready_engagement() {
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -244,7 +244,7 @@ fn ready_engage_plays_the_configured_three_transition_motor_click_like_refloat()
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -288,7 +288,7 @@ fn app_data_ready_flywheel_without_footpads_engages_like_float_out_boy_can_engag
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -330,7 +330,7 @@ fn app_data_ready_flywheel_pressed_footpad_stops_flywheel_like_upstream_fix() {
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -373,7 +373,7 @@ fn app_data_ready_single_footpad_engages_when_dual_switch_config_is_set() {
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -412,7 +412,7 @@ fn app_data_ready_single_footpad_default_config_does_not_engage_like_float_out_b
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -457,7 +457,7 @@ fn app_data_ready_simple_start_single_footpad_engages_after_disengage_grace_like
         &imu,
         &[
             crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeData.id(),
+            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 

@@ -162,7 +162,7 @@ fn evaluate_upright_faults(
     let flywheel = input.ride_state.mode() == FloatOutBoyMode::Flywheel;
     let half_erpm = faults.adc_half_erpm().rpm();
 
-    let switch_open = !footpad.is_pressed() && !flywheel;
+    let switch_open = footpad.is_clear() && !flywheel;
     if switch_open {
         let switch_faults_disabled = faults.moving_faults_disabled()
             && input.motor_erpm > half_erpm * 2.0
@@ -190,14 +190,14 @@ fn evaluate_upright_faults(
         && (input.pitch >= Angle::ZERO) == (input.motor_erpm >= Rpm::ZERO)
     {
         return Some(RunningFaultOutcome::Stop(
-            FloatOutBoyStopCondition::QuickStop,
+            FloatOutBoyStopCondition::Quickstop,
         ));
     }
 
     if input.ride_state.setpoint_adjustment() == FloatOutBoySetpointAdjustment::ReverseStop
         && let Some(stop_condition) = state
             .reverse_stop
-            .check_fault(footpad.is_pressed(), system_time_ticks)
+            .check_fault(!footpad.is_clear(), system_time_ticks)
     {
         return Some(RunningFaultOutcome::Stop(stop_condition));
     }
@@ -216,7 +216,7 @@ fn evaluate_upright_faults(
 
     // Check flywheel footpad abort ahead of roll faults so releasing the pad
     // after a simultaneous roll expiry still restores normal mode on READY.
-    if flywheel && footpad.is_pressed() {
+    if flywheel && !footpad.is_clear() {
         return Some(RunningFaultOutcome::FlywheelFootpad);
     }
 
@@ -475,7 +475,7 @@ fn prepare_phase_inputs(
     beeper_alert = darkride_alert.or(beeper_alert);
 
     let motor_erpm = state.all_data_payloads.electrical_speed().rpm();
-    let footpad_pressed = state.all_data_payloads.footpad().state().is_pressed();
+    let footpad_pressed = !state.all_data_payloads.footpad().state().is_clear();
     if let Some(reason) = update_footpad_beeper(
         state,
         run_state,
@@ -660,15 +660,9 @@ fn protection_signals(state: &FloatOutBoyPackageState) -> ProtectionSignals {
 
     let bms_faults = state.bms.faults();
     let bms_temperature_reason = [
-        (
-            BmsFaults::CELL_OVER_TEMPERATURE,
-            Reason::CellOverTemperature,
-        ),
-        (
-            BmsFaults::CELL_UNDER_TEMPERATURE,
-            Reason::CellUnderTemperature,
-        ),
-        (BmsFaults::BMS_OVER_TEMPERATURE, Reason::BmsOverTemperature),
+        (BmsFaults::CELL_OVER_TEMPERATURE, Reason::TempCellOver),
+        (BmsFaults::CELL_UNDER_TEMPERATURE, Reason::TempCellUnder),
+        (BmsFaults::BMS_OVER_TEMPERATURE, Reason::BmsTempOver),
     ]
     .into_iter()
     .find_map(|(fault, reason)| bms_faults.contains(fault).then_some(reason));
@@ -679,12 +673,12 @@ fn protection_signals(state: &FloatOutBoyPackageState) -> ProtectionSignals {
         (
             state.mosfet_temperature.temperature(),
             motor_config.mosfet_temperature_limit_start.temperature() - warning_margin,
-            Reason::MosfetTemperature,
+            Reason::TempFet,
         ),
         (
             state.motor_temperature.temperature(),
             motor_config.motor_temperature_limit_start.temperature() - warning_margin,
-            Reason::MotorTemperature,
+            Reason::TempMotor,
         ),
     ]
     .into_iter()
@@ -907,7 +901,7 @@ fn select_protective_setpoint(
         let target = directional_angle(state.runtime_duty_pushback_angle(), phase.motor_erpm);
         return match phase.ride_state.mode() {
             FloatOutBoyMode::Flywheel => ProtectiveDecision::FlywheelDutyPushback { target },
-            FloatOutBoyMode::Normal | FloatOutBoyMode::HandTest => {
+            FloatOutBoyMode::Normal | FloatOutBoyMode::Handtest => {
                 ProtectiveDecision::DutyPushback { target }
             }
         };
@@ -928,7 +922,7 @@ fn select_protective_setpoint(
             },
         };
     }
-    if phase.ride_state.setpoint_adjustment().is_pushback() {
+    if crate::protocol::is_pushback(phase.ride_state.setpoint_adjustment()) {
         ProtectiveDecision::ClearPushback
     } else {
         ProtectiveDecision::ReturnToZero

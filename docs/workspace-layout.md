@@ -15,7 +15,7 @@ This repo is organized around layered responsibilities:
 - `crates/vescpkg-build-support/` — Cargo build-script support for package
   assets and ARM linking.
 - `crates/vesc-protocol/` — shared `no_std` framing, buffer, and smoke-test wire types for host and target.
-- `crates/float-out-boy-protocol/` — shared `no_std` wire and companion-EEPROM codecs for Float Out Boy.
+- `crates/refloat-protocol/` — allocation-free `no_std` Refloat wire protocol types and codecs shared by Float Out Boy, LCM firmware, and host tools.
 - `crates/keel-core/` — shared `no_std` Keel wheel, deck, and balance calculations.
 - `crates/keel-protocol/` — shared `no_std` wire protocol for Keel firmware and host tools.
 - `crates/keel-sim/` — host-only rider, deck, and wheel simulations for Keel.
@@ -34,7 +34,7 @@ This repo is organized around layered responsibilities:
   package.
 - `examples/float-out-boy/` — full Rust Refloat port, renamed to distinguish it
   from the upstream project.
-- `examples/float-out-boy/cli/` — `vescpkg-fob` Float Out Boy companion CLI (`fob` namespace) and offline capture/replay tools.
+- `examples/float-out-boy/cli/` — `vescpkg-fob` Float Out Boy companion CLI (`fob` namespace) for Refloat-compatible realtime capture.
 - `scripts/` and `tools/` — small workspace helpers outside Rust crates.
 
 Host-only dependencies stay in `cargo-vescpkg`, `vescpkg-client`, companion CLI

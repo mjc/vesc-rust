@@ -71,7 +71,7 @@ fn startup_ready_gate_refreshes_imu_attitude_like_float_out_boy() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -100,7 +100,7 @@ fn startup_ready_above_low_voltage_margin_schedules_one_long_beep_like_float_out
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -133,7 +133,7 @@ fn startup_ready_below_low_voltage_margin_reports_low_battery_and_beeps_twice() 
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -212,7 +212,7 @@ fn startup_ready_gate_does_not_engage_active_footpads_until_next_loop() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -253,7 +253,7 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -317,7 +317,7 @@ fn disabled_config_applies_before_startup_ready_like_float_out_boy() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -372,7 +372,7 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -447,7 +447,7 @@ fn ready_normal_charging_does_not_engage_like_float_out_boy_can_engage() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -626,7 +626,7 @@ fn running_enters_reverse_stop_from_reverse_distance_like_refloat() {
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -667,7 +667,7 @@ fn reverse_erpm_without_distance_does_not_enter_refloat_reverse_stop() {
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -1352,7 +1352,7 @@ fn tick_running_protective_pushback(
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 }
@@ -1381,17 +1381,17 @@ fn running_temperature_warning_uses_float_out_boy_margin_priority_and_long_alert
         (
             MosfetTemperature::new(Temperature::from_degrees_celsius(82.5)),
             MotorTemperature::new(Temperature::from_degrees_celsius(20.0)),
-            FloatOutBoyBeepReason::MosfetTemperature,
+            FloatOutBoyBeepReason::TempFet,
         ),
         (
             MosfetTemperature::new(Temperature::from_degrees_celsius(20.0)),
             MotorTemperature::new(Temperature::from_degrees_celsius(92.5)),
-            FloatOutBoyBeepReason::MotorTemperature,
+            FloatOutBoyBeepReason::TempMotor,
         ),
         (
             MosfetTemperature::new(Temperature::from_degrees_celsius(82.5)),
             MotorTemperature::new(Temperature::from_degrees_celsius(92.5)),
-            FloatOutBoyBeepReason::MosfetTemperature,
+            FloatOutBoyBeepReason::TempFet,
         ),
     ];
 
@@ -1457,7 +1457,7 @@ fn running_enters_duty_pushback_above_configured_threshold_like_float_out_boy() 
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -2104,7 +2104,7 @@ fn running_duty_pushback_uses_negative_target_for_reverse_erpm_like_float_out_bo
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -2130,7 +2130,7 @@ fn running_duty_at_threshold_does_not_push_back_like_float_out_boy() {
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -2158,7 +2158,7 @@ fn running_duty_pushback_clears_below_threshold_like_float_out_boy() {
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -2189,7 +2189,7 @@ fn running_enters_high_voltage_pushback_one_volt_above_threshold_like_float_out_
         &telemetry.imu(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
 
@@ -2291,19 +2291,19 @@ fn bms_temperature_faults_use_low_voltage_angle_and_source_reason_order() {
             BmsTemperature::from_degrees_celsius(20),
             BmsTemperature::from_degrees_celsius(46),
             BmsTemperature::from_degrees_celsius(35),
-            FloatOutBoyBeepReason::CellOverTemperature,
+            FloatOutBoyBeepReason::TempCellOver,
         ),
         (
             BmsTemperature::from_degrees_celsius(-1),
             BmsTemperature::from_degrees_celsius(30),
             BmsTemperature::from_degrees_celsius(35),
-            FloatOutBoyBeepReason::CellUnderTemperature,
+            FloatOutBoyBeepReason::TempCellUnder,
         ),
         (
             BmsTemperature::from_degrees_celsius(20),
             BmsTemperature::from_degrees_celsius(30),
             BmsTemperature::from_degrees_celsius(61),
-            FloatOutBoyBeepReason::BmsOverTemperature,
+            FloatOutBoyBeepReason::BmsTempOver,
         ),
     ];
 
@@ -2640,7 +2640,7 @@ fn running_runtime_requests_balance_current_like_float_out_boy_loop() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
     run_stationary_imu_tick(&mut state, Angle::ZERO);
@@ -2665,7 +2665,7 @@ fn running_motor_apply_uses_current_branch_like_float_out_boy_loop() {
         &imu,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeData.id(),
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
     ));
     telemetry.set_clock_ticks(1);

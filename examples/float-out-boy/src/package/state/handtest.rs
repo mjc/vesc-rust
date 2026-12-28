@@ -11,9 +11,9 @@ impl FloatOutBoyPackageState {
             return false;
         }
         match ride_state.mode() {
-            FloatOutBoyMode::Normal | FloatOutBoyMode::HandTest => {
+            FloatOutBoyMode::Normal | FloatOutBoyMode::Handtest => {
                 if enable {
-                    self.set_ride_mode(FloatOutBoyMode::HandTest);
+                    self.set_ride_mode(FloatOutBoyMode::Handtest);
                     self.apply_handtest_safety_config();
                     false
                 } else {

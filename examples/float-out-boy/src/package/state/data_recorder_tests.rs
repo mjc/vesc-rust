@@ -31,14 +31,14 @@ fn recorder_control_updates_live_realtime_flags() {
 
     let (handled, sent) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     assert!(handled);
     assert_eq!(sent, [vec![101, 41, 1, 0b111, 1, 0, 3]]);
 
     let (_, sent) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::RealtimeData, &[]),
+        &request(FloatOutBoyAppDataCommand::RealtimeDataInternal, &[]),
     );
     assert_eq!(sent[0][3], 1);
 }
@@ -48,14 +48,14 @@ fn package_stop_clears_live_recorder_activity() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
 
     crate::package::stop(&mut state);
 
     let (_, sent) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::RealtimeData, &[]),
+        &request(FloatOutBoyAppDataCommand::RealtimeDataInternal, &[]),
     );
     assert_eq!(sent[0][3] & 0x07, 0);
 
@@ -74,22 +74,19 @@ fn recorder_samples_and_streams_source_wire_packets() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     state.sample_data_recorder(SystemInstant::from_ticks(0x0102_0304));
 
     let (_, header) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[2, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 1]),
     );
     assert_eq!(&header[0][..7], &[101, 42, 0, 0, 0, 1, 14]);
 
     let (_, data) = handle(
         &mut state,
-        &request(
-            FloatOutBoyAppDataCommand::DataRecordRequest,
-            &[2, 2, 0, 0, 0, 0],
-        ),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 2, 0, 0, 0, 0]),
     );
     assert_eq!(
         &data[0][..11],
@@ -104,15 +101,15 @@ fn recorder_control_preserves_autostart_and_autostop_policy() {
 
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 2, 0]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 2, 0]),
     );
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 3, 0]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 3, 0]),
     );
     let (_, sent) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::RealtimeData, &[]),
+        &request(FloatOutBoyAppDataCommand::RealtimeDataInternal, &[]),
     );
     assert_eq!(sent[0][3] & 0x07, 0);
 }
@@ -131,7 +128,7 @@ fn recorder_status_and_each_control_return_the_complete_cutoff_state() {
     ] {
         let (_, sent) = handle(
             &mut state,
-            &request(FloatOutBoyAppDataCommand::DataRecordRequest, payload),
+            &request(FloatOutBoyAppDataCommand::DataRecord, payload),
         );
         assert_eq!(sent, [expected.to_vec()], "payload {payload:?}");
     }
@@ -144,25 +141,25 @@ fn recorder_auto_decimation_tracks_live_rate_until_manually_overridden() {
 
     let (_, initial) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 0]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 0]),
     );
     assert_eq!(initial, [vec![101, 41, 1, 0b110, 20, 0, 50]]);
 
     state.configure_data_recorder_sample_rate(SampleRate::from_hertz(24.0));
     let (_, refreshed) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 0]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 0]),
     );
     assert_eq!(refreshed, [vec![101, 41, 1, 0b110, 10, 0, 100]]);
 
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 4, 7]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 4, 7]),
     );
     state.configure_data_recorder_sample_rate(SampleRate::from_hertz(48.0));
     let (_, manual) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 0]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 0]),
     );
     assert_eq!(manual, [vec![101, 41, 1, 0b110, 7, 0, 50]]);
 }
@@ -172,11 +169,11 @@ fn recorder_decimation_records_only_every_nth_sample_and_start_resets_the_counte
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 4, 3]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 4, 3]),
     );
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     for timestamp in 1..=3 {
         state.sample_data_recorder(SystemInstant::from_ticks(timestamp));
@@ -184,19 +181,19 @@ fn recorder_decimation_records_only_every_nth_sample_and_start_resets_the_counte
 
     let (_, header) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[2, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 1]),
     );
     assert_eq!(&header[0][2..6], &[0, 0, 0, 1]);
 
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     state.sample_data_recorder(SystemInstant::from_ticks(4));
     state.sample_data_recorder(SystemInstant::from_ticks(5));
     let (_, restarted_header) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[2, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 1]),
     );
     assert_eq!(&restarted_header[0][2..6], &[0, 0, 0, 0]);
 }
@@ -206,7 +203,7 @@ fn recorder_makes_duplicate_and_regressing_timestamps_strictly_increasing() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     for timestamp in [0, 0, 1, 1] {
         state.sample_data_recorder(SystemInstant::from_ticks(timestamp));
@@ -214,10 +211,7 @@ fn recorder_makes_duplicate_and_regressing_timestamps_strictly_increasing() {
 
     let (_, data) = handle(
         &mut state,
-        &request(
-            FloatOutBoyAppDataCommand::DataRecordRequest,
-            &[2, 2, 0, 0, 0, 0],
-        ),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 2, 0, 0, 0, 0]),
     );
     for (offset, expected) in [(6, 1), (39, 2), (72, 3), (105, 4)] {
         assert_eq!(&data[0][offset..offset + 4], &u32::to_be_bytes(expected));
@@ -236,7 +230,7 @@ fn recorder_triggers_and_overwrites_the_oldest_sample_like_refloat() {
 
     let (_, header) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[2, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 1]),
     );
     assert_eq!(
         u32::from_be_bytes([header[0][2], header[0][3], header[0][4], header[0][5]]),
@@ -245,10 +239,7 @@ fn recorder_triggers_and_overwrites_the_oldest_sample_like_refloat() {
 
     let (_, data) = handle(
         &mut state,
-        &request(
-            FloatOutBoyAppDataCommand::DataRecordRequest,
-            &[2, 2, 0, 0, 0, 0],
-        ),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 2, 0, 0, 0, 0]),
     );
     assert_eq!(
         u32::from_be_bytes([data[0][6], data[0][7], data[0][8], data[0][9]]),
@@ -287,7 +278,7 @@ fn unavailable_recorder_fails_closed_across_commands_flags_and_capability() {
 
     let (handled, recorder_response) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     assert!(!handled);
     assert!(
@@ -297,7 +288,7 @@ fn unavailable_recorder_fails_closed_across_commands_flags_and_capability() {
 
     let (_, realtime_response) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::RealtimeData, &[]),
+        &request(FloatOutBoyAppDataCommand::RealtimeDataInternal, &[]),
     );
     assert_eq!(realtime_response[0][3] & 0x07, 0);
 
@@ -329,7 +320,7 @@ fn malformed_and_unknown_recorder_requests_are_recognized_noops() {
         let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
         let (handled, sent) = handle(
             &mut state,
-            &request(FloatOutBoyAppDataCommand::DataRecordRequest, payload),
+            &request(FloatOutBoyAppDataCommand::DataRecord, payload),
         );
         assert!(!handled, "payload {payload:?}");
         assert!(sent.is_empty(), "payload {payload:?}");
@@ -338,7 +329,7 @@ fn malformed_and_unknown_recorder_requests_are_recognized_noops() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let (handled, sent) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 9, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 9, 1]),
     );
     assert!(handled);
     assert_eq!(sent, [vec![101, 41, 1, 0b110, 1, 0, 3]]);
@@ -349,27 +340,27 @@ fn manual_stop_preserves_samples_and_manual_start_clears_them() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     state.sample_data_recorder(SystemInstant::from_ticks(1));
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 0]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 0]),
     );
 
     let (_, stopped_header) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[2, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 1]),
     );
     assert_eq!(&stopped_header[0][2..6], &[0, 0, 0, 1]);
 
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     let (_, restarted_header) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[2, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 1]),
     );
     assert_eq!(&restarted_header[0][2..6], &[0, 0, 0, 0]);
 }
@@ -380,24 +371,18 @@ fn empty_and_out_of_range_data_requests_match_refloat_response_policy() {
 
     let (_, empty) = handle(
         &mut state,
-        &request(
-            FloatOutBoyAppDataCommand::DataRecordRequest,
-            &[2, 2, 0, 0, 0, 0],
-        ),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 2, 0, 0, 0, 0]),
     );
     assert!(empty.is_empty(), "unexpected recorder response: {empty:?}");
 
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     state.sample_data_recorder(SystemInstant::from_ticks(1));
     let (_, out_of_range) = handle(
         &mut state,
-        &request(
-            FloatOutBoyAppDataCommand::DataRecordRequest,
-            &[2, 2, 0, 0, 0, 1],
-        ),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 2, 0, 0, 0, 1]),
     );
     assert_eq!(out_of_range, [vec![101, 43, 0, 0, 0, 1]]);
 }
@@ -415,7 +400,7 @@ fn engage_and_disengage_cover_every_autostart_autostop_combination() {
             let _ = handle(
                 &mut state,
                 &request(
-                    FloatOutBoyAppDataCommand::DataRecordRequest,
+                    FloatOutBoyAppDataCommand::DataRecord,
                     &[1, submode, u8::from(enabled)],
                 ),
             );
@@ -424,14 +409,14 @@ fn engage_and_disengage_cover_every_autostart_autostop_combination() {
         state.trigger_data_recorder(true);
         let (_, engaged) = handle(
             &mut state,
-            &request(FloatOutBoyAppDataCommand::RealtimeData, &[]),
+            &request(FloatOutBoyAppDataCommand::RealtimeDataInternal, &[]),
         );
         assert_eq!(engaged[0][3] & 1 != 0, expected_after_engage);
 
         state.trigger_data_recorder(false);
         let (_, disengaged) = handle(
             &mut state,
-            &request(FloatOutBoyAppDataCommand::RealtimeData, &[]),
+            &request(FloatOutBoyAppDataCommand::RealtimeDataInternal, &[]),
         );
         assert_eq!(disengaged[0][3] & 1 != 0, expected_after_disengage);
     }
@@ -442,7 +427,7 @@ fn data_response_paginates_at_the_refloat_send_buffer_boundary() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let _ = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 1, 1]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     for timestamp in 1..=24 {
         state.sample_data_recorder(SystemInstant::from_ticks(timestamp));
@@ -450,10 +435,7 @@ fn data_response_paginates_at_the_refloat_send_buffer_boundary() {
 
     let (_, first_page) = handle(
         &mut state,
-        &request(
-            FloatOutBoyAppDataCommand::DataRecordRequest,
-            &[2, 2, 0, 0, 0, 0],
-        ),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 2, 0, 0, 0, 0]),
     );
     assert_eq!(first_page[0].len(), 501);
     assert_eq!(&first_page[0][2..6], &[0, 0, 0, 0]);
@@ -462,10 +444,7 @@ fn data_response_paginates_at_the_refloat_send_buffer_boundary() {
 
     let (_, second_page) = handle(
         &mut state,
-        &request(
-            FloatOutBoyAppDataCommand::DataRecordRequest,
-            &[2, 2, 0, 0, 0, 15],
-        ),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 2, 0, 0, 0, 15]),
     );
     assert_eq!(second_page[0].len(), 303);
     assert_eq!(&second_page[0][2..6], &[0, 0, 0, 15]);
@@ -515,7 +494,7 @@ fn refloat_recording_advertises_and_delivers_latency_at_every_page_offset() {
         state.update_imu_latency(true, vescpkg_rs::HighResInstant::from_ticks(stamp), dt);
         state.sample_data_recorder(SystemInstant::from_ticks(tick));
     }
-    let command = FloatOutBoyAppDataCommand::DataRecordRequest;
+    let command = FloatOutBoyAppDataCommand::DataRecord;
     let (_, header) = handle(&mut state, &request(command, &[2, 1]));
     let mut cursor = &header[0][7..];
     assert_eq!(usize::from(header[0][6]), ids.len());
@@ -550,7 +529,7 @@ fn zero_imu_sample_rate_falls_back_to_refloat_620hz_for_data_recorder() {
     state.initialize_frequency_tracking(SampleRate::from_hertz(0.0), SystemInstant::from_ticks(10));
     let (_, replies) = handle(
         &mut state,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 0]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 0]),
     );
     assert_eq!(replies.len(), 1);
     let mut expected = FloatOutBoyPackageState::new(sample_all_data_payloads());
@@ -560,7 +539,7 @@ fn zero_imu_sample_rate_falls_back_to_refloat_620hz_for_data_recorder() {
     );
     let (_, expected_replies) = handle(
         &mut expected,
-        &request(FloatOutBoyAppDataCommand::DataRecordRequest, &[1, 0]),
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 0]),
     );
     assert_eq!(replies, expected_replies);
 }
