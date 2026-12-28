@@ -33,8 +33,8 @@ mod target {
         PowerButton, StatusLed, init_loader_hardware, power_off, receive_short_frame,
     };
     use lcm_fw::recovery::{
-        CONFIRM_LEN, LOADER_MARKER, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, SLOTS_BASE, Slots, Step,
-        Storage, Transfer, fallback, selected, slot_base,
+        BootCandidates, CONFIRM_LEN, LOADER_MARKER, PageIndex, REQUEST_LEN, RESPONSE_LEN,
+        SLOTS_BASE, SlotId, Slots, Step, Storage, Transfer, inspect_slots,
     };
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
 
@@ -72,7 +72,7 @@ mod target {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum BootPlan {
         /// Jump to `slot`, optionally arming software `IWDG` when a fallback exists.
-        Boot { slot: u8, arm_watchdog: bool },
+        Boot { slot: SlotId, arm_watchdog: bool },
         /// No valid application slot exists; release power latch and halt.
         PowerOff,
     }
@@ -97,11 +97,15 @@ mod target {
 
         fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool {
             let wrpr_ok = cfg!(feature = "bench-ota") || flash::wrpr() == LOADER_PROTECTED;
-            if slot > 1 || usize::from(page) >= SLOT_SIZE / PAGE_SIZE || !wrpr_ok {
+            let (Some(slot_id), Some(page_index)) =
+                (SlotId::try_from_u8(slot), PageIndex::try_new(page))
+            else {
+                return false;
+            };
+            if !wrpr_ok {
                 return false;
             }
-            let offset = usize::from(page) * PAGE_SIZE;
-            let dest = SLOTS_BASE as usize + usize::from(slot) * SLOT_SIZE + offset;
+            let dest = slot_id.base() as usize + page_index.offset();
             // SAFETY: `dest` is 128-byte aligned inside an inactive app slot,
             // `data` is in SRAM, `self.ramcode` proves `.ramcode` was copied at boot,
             // and interrupts are masked.
@@ -135,7 +139,9 @@ mod target {
         let mut count = 0u16;
         while count < limit {
             set_led(count & 1 == 0);
-            let req: &mut [u8; REQUEST_LEN] = (&mut rx[..REQUEST_LEN]).try_into().unwrap();
+            let Some((req, _)) = rx.split_first_chunk_mut::<REQUEST_LEN>() else {
+                return;
+            };
             session.request_into(req);
             Usart1::write_bytes(req);
             count += 1;
@@ -147,9 +153,11 @@ mod target {
                 Step::Retry => (),
                 Step::Failed => return,
                 Step::Installed => {
-                    let frame: &mut [u8; CONFIRM_LEN] =
-                        (&mut rx[..CONFIRM_LEN]).try_into().unwrap();
-                    if session.confirm_into(key, frame) {
+                    if let Some(installed) = session.installed() {
+                        let Some((frame, _)) = rx.split_first_chunk_mut::<CONFIRM_LEN>() else {
+                            return;
+                        };
+                        installed.confirm_into(frame);
                         for _ in 0..CONFIRM_REPEAT_COUNT {
                             Usart1::write_bytes(frame);
                             wait(CONFIRM_GAP_MS);
@@ -213,22 +221,22 @@ mod target {
             }
         };
 
-        let primary = selected(key, flash.slots());
-        let prev = fallback(key, flash.slots());
-        let plan = match (use_fallback, prev, primary) {
-            (true, Some((slot, _)), _) => BootPlan::Boot {
-                slot,
+        // Always re-read flash after maintenance rather than reusing a pre-maintenance scan.
+        let candidates = inspect_slots(key, flash.slots());
+        let plan = match (use_fallback, candidates) {
+            (true, BootCandidates::Two { fallback, .. }) => BootPlan::Boot {
+                slot: fallback.id(),
                 arm_watchdog: false,
             },
-            (_, Some(_), Some((slot, _))) => BootPlan::Boot {
-                slot,
+            (_, BootCandidates::Two { primary, .. }) => BootPlan::Boot {
+                slot: primary.id(),
                 arm_watchdog: true,
             },
-            (_, None, Some((slot, _))) => BootPlan::Boot {
-                slot,
+            (_, BootCandidates::One(primary)) => BootPlan::Boot {
+                slot: primary.id(),
                 arm_watchdog: false,
             },
-            (_, _, None) => BootPlan::PowerOff,
+            (_, BootCandidates::Empty) => BootPlan::PowerOff,
         };
 
         match plan {
@@ -238,8 +246,8 @@ mod target {
                 if arm_watchdog {
                     Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
                 }
-                // SAFETY: `selected`/`fallback` verified the slot's MSP and Thumb reset vector.
-                unsafe { system::bootload(locked, slot_base(slot)) }
+                // SAFETY: `inspect_slots` verified the slot's MSP and Thumb reset vector.
+                unsafe { system::bootload(locked, slot.base()) }
             }
             BootPlan::PowerOff => power_off(),
         }

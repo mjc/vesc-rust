@@ -27,12 +27,14 @@
 //! SHA-256 and HMAC to fit in flash and RAM; instead it checks CRC-16/XMODEM
 //! framing, manifest fields, Cortex-M0 reset vector bounds, RFC 1982 version
 //! ordering, flash readback, and the manifest page's trailing CRC-16.
+
 #[cfg(not(target_os = "none"))]
 use hmac::{Hmac, Mac};
 #[cfg(not(target_os = "none"))]
 use sha2::Sha256;
 
 pub use hk32f030m::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, VECTORS_LEN};
+
 /// Size of the loader region preceding application slot A (8 KiB).
 pub const LOADER_SIZE: usize = 8192;
 /// Base address of application slot A (immediately after the 8 KiB loader).
@@ -59,20 +61,10 @@ pub(crate) const MANIFEST_SIZE_OFFSET: usize = 16;
 const RESET_VECTOR_OFFSET: usize = 4;
 /// Byte offset of the short-frame payload prefix (`[36, 0xf5, b'P', b'V', 1]`).
 pub(crate) const FRAME_PREFIX_OFFSET: usize = 2;
-/// Byte offset of the target slot index inside a recovery frame.
-pub(crate) const FRAME_SLOT_OFFSET: usize = 7;
-/// Byte offset of the page index inside a recovery frame.
-pub(crate) const FRAME_PAGE_OFFSET: usize = 8;
-/// Byte offset of the current/expected version (`u32` LE) inside a recovery frame.
-pub(crate) const FRAME_VERSION_OFFSET: usize = 9;
 /// Byte offset of the page payload (or confirm tag) inside a recovery frame.
 pub(crate) const FRAME_DATA_OFFSET: usize = 13;
 /// Byte offset of the trailing HMAC-SHA256 tag inside a response frame.
 pub(crate) const FRAME_TAG_OFFSET: usize = FRAME_DATA_OFFSET + PAGE_SIZE;
-/// Byte offset of the CRC-16 inside a response frame.
-const RESPONSE_BODY_END: usize = RESPONSE_LEN - 3;
-/// Number of application slots in dual-slot flash.
-const SLOT_COUNT: u8 = 2;
 /// Strict half-space bound for RFC 1982 32-bit serial comparisons.
 const VERSION_HALF_SPACE: u32 = 0x7fff_ffff;
 /// Total host manifest header length including the 32-byte HMAC-SHA256 tag.
@@ -103,8 +95,6 @@ pub const BENCH_REBOOT_FRAME: [u8; 10] = {
     assert!(vesc_protocol::seal_short_frame(&mut frame));
     frame
 };
-#[allow(clippy::cast_possible_truncation)]
-const MANIFEST_PAGE_INDEX: u8 = (APP_BODY_SIZE / PAGE_SIZE) as u8;
 // Keep only the required manifest header fields in RAM between polls. The
 // target bootloader omits the 32-byte HMAC tag and checks a trailing CRC-16
 // stored in the last two bytes of the manifest page so torn writes are caught.
@@ -112,12 +102,12 @@ const MANIFEST_PAGE_INDEX: u8 = (APP_BODY_SIZE / PAGE_SIZE) as u8;
 const MANIFEST_LEN: usize = MANIFEST_FIELDS_LEN;
 #[cfg(not(target_os = "none"))]
 const MANIFEST_LEN: usize = MANIFEST_HEADER_LEN;
+#[cfg(not(target_os = "none"))]
 const COMMIT_CRC_OFFSET: usize = PAGE_SIZE - 2;
 // Original `PINTV001` magic retained for wire compatibility with deployed loaders.
 const MANIFEST_MAGIC: &[u8; 8] = b"PINTV001";
 
 const _: () = assert!(FLASH_SIZE == LOADER_SIZE + 2 * SLOT_SIZE);
-const _: () = assert!(APP_BODY_SIZE / PAGE_SIZE <= u8::MAX as usize);
 
 #[cfg(not(target_os = "none"))]
 type Auth = Hmac<Sha256>;
@@ -126,16 +116,45 @@ pub type Key = [u8; 32];
 /// Full contents of both 4 KiB application slots (slot 0 = A, slot 1 = B).
 pub type Slots = [[u8; SLOT_SIZE]; 2];
 
+mod frame;
+mod layout;
+mod manifest;
+mod transfer;
+
+pub use frame::{
+    CONFIRM_PAYLOAD_LEN, Confirmation, FrameError, REQUEST_PAYLOAD_LEN, RESPONSE_PAYLOAD_LEN,
+    RawHeader, RecoveryMessage, RequestHeader, ResponseView, decode_confirmation,
+    decode_confirmation_from_validated_payload, decode_message_from_validated_payload,
+    decode_request, decode_request_from_validated_payload, decode_response,
+    decode_response_from_validated_payload, encode_confirmation_into, encode_loader_response_into,
+    encode_request_into,
+};
+pub use layout::{
+    BODY_PAGES_PER_SLOT, BodyPage, ImageVersion, PAGES_PER_SLOT, PageIndex, RequestedPage, SlotId,
+};
+pub use manifest::{
+    BootCandidates, ManifestView, PendingManifest, SlotView, VerifiedSlot, inspect_slots,
+};
+pub use transfer::{Installed, Step, Transfer};
+
 #[inline(always)]
-fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
-    // Keep bounds checks at the fixed-offset call sites and share the M0's
-    // four byte loads and shifts for unaligned words.
+fn read_u32_le_from_array<const N: usize, const OFFSET: usize>(bytes: &[u8; N]) -> u32 {
+    // Share the Cortex-M0's four byte loads and shifts for unaligned words while
+    // proving the offset bounds statically at compile time.
+    const {
+        assert!(OFFSET + 4 <= N);
+    }
     #[inline(never)]
     fn read(word: [u8; 4]) -> u32 {
         u32::from_le_bytes(word)
     }
-    let word: [u8; 4] = bytes[offset..offset + 4].try_into().unwrap();
-    read(word)
+    let Some((_, rest)) = bytes.split_first_chunk::<OFFSET>() else {
+        unreachable!()
+    };
+    let Some((word, _)) = rest.split_first_chunk::<4>() else {
+        unreachable!()
+    };
+    read(*word)
 }
 
 /// Base flash address for application `slot` (`0` = slot A, `1` = slot B).
@@ -143,12 +162,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
 #[allow(clippy::cast_possible_truncation)]
 pub const fn slot_base(slot: u8) -> u32 {
     SLOTS_BASE + (slot as u32) * SLOT_SIZE as u32
-}
-
-// RFC 1982 serial-number comparison for non-zero versions. Exact half-space
-// (diff == 0x8000_0000) is rejected so ordering stays strictly antisymmetric.
-fn is_newer_version(current: u32, candidate: u32) -> bool {
-    current == 0 || candidate.wrapping_sub(current).wrapping_sub(1) < VERSION_HALF_SPACE
 }
 
 #[cfg(not(target_os = "none"))]
@@ -161,12 +174,10 @@ fn sign(key: &Key, first: &[u8], second: &[u8]) -> [u8; 32] {
 
 #[cfg(not(target_os = "none"))]
 fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8; 32]) -> bool {
-    let expected = sign(key, first, second);
-    let mut diff = 0u8;
-    for (a, b) in expected.iter().zip(tag.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    let mut h = Auth::new_from_slice(key).unwrap();
+    h.update(first);
+    h.update(second);
+    h.verify_slice(tag).is_ok()
 }
 
 /// Return `true` when `key` is neither erased (`0xff` / `0xaa`) nor all zeroes.
@@ -178,114 +189,31 @@ pub fn provisioned(key: &Key) -> bool {
     !is_blank || key.iter().any(|&b| b != first)
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn parse_manifest_header(slot: u8, manifest: &[u8; MANIFEST_LEN]) -> Option<(u32, u32)> {
-    let size = read_u32_le(manifest, MANIFEST_SIZE_OFFSET);
-    let version = read_u32_le(manifest, MANIFEST_VERSION_OFFSET);
-    (manifest.iter().zip(MANIFEST_MAGIC).all(|(a, b)| a == b)
-        && read_u32_le(manifest, MANIFEST_SLOT_BASE_OFFSET) == slot_base(slot)
-        && (MIN_APP_LEN as u32..=APP_BODY_SIZE as u32).contains(&size)
-        && version != 0)
-        .then_some((version, size))
-}
-
-fn image_crc(manifest: &[u8], body: &[u8]) -> u16 {
-    crate::crc_from(crate::crc(&manifest[..MANIFEST_FIELDS_LEN]), body)
-}
-
-#[inline(never)]
-#[allow(clippy::cast_possible_truncation)]
-fn verify_slot(
-    key: &Key,
-    slot: u8,
-    body: &[u8; APP_BODY_SIZE],
-    manifest: &[u8; MANIFEST_LEN],
-    commit_crc: u16,
-) -> Option<u32> {
-    #[cfg(target_os = "none")]
-    let _ = key;
-    let (version, size) = parse_manifest_header(slot, manifest)?;
-    let start = slot_base(slot);
-    let reset = read_u32_le(body, RESET_VECTOR_OFFSET);
-    if read_u32_le(body, 0) != INITIAL_MSP
-        || reset & 1 == 0
-        || !(start + VECTORS_LEN as u32..start + size).contains(&(reset & !1))
-        || image_crc(manifest, body) != commit_crc
-    {
-        return None;
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let tag: &[u8; 32] = manifest[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN]
-            .try_into()
-            .unwrap();
-        if !authenticated(key, &manifest[..MANIFEST_FIELDS_LEN], body, tag) {
-            return None;
-        }
-    }
-    Some(version)
-}
-
-#[cfg(not(target_os = "none"))]
-fn verify_manifest_and_body(key: &Key, slot: u8, body: &[u8], manifest: &[u8]) -> Option<u32> {
-    let body: &[u8; APP_BODY_SIZE] = body.try_into().ok()?;
-    let hdr: &[u8; MANIFEST_LEN] = manifest.get(..MANIFEST_LEN)?.try_into().ok()?;
-    let commit_crc = u16::from_be_bytes([
-        *manifest.get(COMMIT_CRC_OFFSET)?,
-        *manifest.get(COMMIT_CRC_OFFSET + 1)?,
-    ]);
-    verify_slot(key, slot, body, hdr, commit_crc)
-}
-
 /// Choose the slot holding the newest valid application image, returning `(slot, version)`.
-/// Always recheck at reset rather than trusting cached state.
+///
+/// Prefer [`inspect_slots`] when both primary and fallback candidates are needed so
+/// each slot is verified only once. Always recheck at reset rather than trusting cached state.
 #[must_use]
-#[allow(clippy::missing_panics_doc)]
 pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
-    #[cfg(not(target_os = "none"))]
-    if !provisioned(key) {
-        return None;
-    }
-    let mut best = None;
-    for i in 0u8..SLOT_COUNT {
-        let slot = &slots[usize::from(i)];
-        let body: &[u8; APP_BODY_SIZE] = slot[..APP_BODY_SIZE].try_into().unwrap();
-        let manifest: &[u8; MANIFEST_LEN] = slot[APP_BODY_SIZE..APP_BODY_SIZE + MANIFEST_LEN]
-            .try_into()
-            .unwrap();
-        let commit_crc = u16::from_be_bytes([slot[SLOT_SIZE - 2], slot[SLOT_SIZE - 1]]);
-        if let Some(version) = verify_slot(key, i, body, manifest, commit_crc)
-            && best.is_none_or(|(_, v)| is_newer_version(v, version))
-        {
-            best = Some((i, version));
-        }
-    }
-    best
+    inspect_slots(key, slots)
+        .primary()
+        .map(|slot| (slot.id().as_u8(), slot.version().get()))
 }
 
 /// Return the older valid slot and version when both slots hold valid firmware.
+///
+/// Prefer [`inspect_slots`] when both primary and fallback candidates are needed so
+/// each slot is verified only once.
 #[must_use]
-#[allow(clippy::missing_panics_doc)]
 pub fn fallback(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
-    let (newest, _) = selected(key, slots)?;
-    let other = newest ^ 1;
-    let slot = &slots[usize::from(other)];
-    let body: &[u8; APP_BODY_SIZE] = slot[..APP_BODY_SIZE].try_into().unwrap();
-    let manifest: &[u8; MANIFEST_LEN] = slot[APP_BODY_SIZE..APP_BODY_SIZE + MANIFEST_LEN]
-        .try_into()
-        .unwrap();
-    let commit_crc = u16::from_be_bytes([slot[SLOT_SIZE - 2], slot[SLOT_SIZE - 1]]);
-    verify_slot(key, other, body, manifest, commit_crc).map(|version| (other, version))
+    inspect_slots(key, slots)
+        .fallback()
+        .map(|slot| (slot.id().as_u8(), slot.version().get()))
 }
 
 #[inline(never)]
 fn seal_frame(frame: &mut [u8]) {
     let _ = vesc_protocol::seal_short_frame(frame);
-}
-
-#[cfg(not(target_os = "none"))]
-fn is_valid_frame(frame: &[u8]) -> bool {
-    vesc_protocol::parse_short_frame(frame).is_some()
 }
 
 /// Physical slot storage with single-page replacement only (no chip erase).
@@ -297,192 +225,9 @@ pub trait Storage {
     fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool;
 }
 
-/// State machine for one inactive-slot update session on the loader.
-/// The loader always requests the manifest page before writing any body page,
-/// and commits the manifest page only after every body page is verified.
-pub struct Transfer {
-    slot: u8,
-    version: u32,
-    page: u8,
-    commit_crc: u16,
-    manifest: [u8; MANIFEST_LEN],
-}
-
-/// Outcome of feeding one host response frame into [`Transfer::accept`].
-#[derive(Debug, PartialEq, Eq)]
-pub enum Step {
-    /// Damaged or unexpected frame; repeat the current request.
-    Retry,
-    /// Accepted; request the next page.
-    Next,
-    /// All pages written, read back, and manifest committed.
-    Installed,
-    /// Flash write or post-write verification failed.
-    Failed,
-}
-
-#[inline(never)]
-fn commit_manifest(
-    flash: &mut impl Storage,
-    slot: u8,
-    manifest: &[u8; MANIFEST_LEN],
-    commit_crc: u16,
-) -> bool {
-    let mut page = [0xff; PAGE_SIZE];
-    page[..MANIFEST_LEN].copy_from_slice(manifest);
-    page[COMMIT_CRC_OFFSET..PAGE_SIZE].copy_from_slice(&commit_crc.to_be_bytes());
-    flash.replace(slot, MANIFEST_PAGE_INDEX, &page)
-}
-
-impl Transfer {
-    /// Start an update targeting the inactive slot.
-    /// Call once after physical maintenance authorization.
-    #[must_use]
-    pub fn start(key: &Key, slots: &Slots) -> Option<Self> {
-        #[cfg(not(target_os = "none"))]
-        if !provisioned(key) {
-            return None;
-        }
-        let (slot, version) = match selected(key, slots) {
-            Some((active, version)) => (active ^ 1, version),
-            None => (0, 0),
-        };
-        Some(Self {
-            slot,
-            version,
-            page: MANIFEST_PAGE_INDEX,
-            commit_crc: 0,
-            manifest: [0; MANIFEST_LEN],
-        })
-    }
-
-    fn fill_header(&self, out: &mut [u8]) {
-        out[FRAME_PREFIX_OFFSET..FRAME_SLOT_OFFSET].copy_from_slice(&FRAME_PREFIX);
-        out[FRAME_SLOT_OFFSET] = self.slot;
-        out[FRAME_PAGE_OFFSET] = self.page;
-        out[FRAME_VERSION_OFFSET..FRAME_DATA_OFFSET].copy_from_slice(&self.version.to_le_bytes());
-    }
-
-    /// Encode a poll frame for the next needed page into `out`.
-    pub fn request_into(&self, out: &mut [u8; REQUEST_LEN]) {
-        self.fill_header(out);
-        seal_frame(out);
-    }
-
-    /// Build a poll frame requesting the next needed page (or announcing `DONE`).
-    #[must_use]
-    pub fn request(&self) -> [u8; REQUEST_LEN] {
-        let mut out = [0u8; REQUEST_LEN];
-        self.request_into(&mut out);
-        out
-    }
-
-    /// Write a CRC-framed completion frame into `out` after flash commit and
-    /// readback. Tag bytes are zeroed because the bootloader omits HMAC.
-    pub fn confirm_into(&self, key: &Key, out: &mut [u8; CONFIRM_LEN]) -> bool {
-        let _ = key;
-        if self.page != DONE_PAGE_INDEX {
-            return false;
-        }
-        self.fill_header(out);
-        out[FRAME_DATA_OFFSET..CONFIRM_LEN - 3].fill(0);
-        seal_frame(out);
-        true
-    }
-
-    /// Build a CRC-framed completion frame after flash commit and readback.
-    #[must_use]
-    pub fn confirm(&self, key: &Key) -> Option<[u8; CONFIRM_LEN]> {
-        let mut out = [0u8; CONFIRM_LEN];
-        self.confirm_into(key, &mut out).then_some(out)
-    }
-
-    /// Validate `frame` against the current slot, version, page, and CRC
-    /// before touching flash. Host builds also verify the frame HMAC.
-    #[allow(clippy::cast_possible_truncation, clippy::missing_panics_doc)]
-    pub fn accept(
-        &mut self,
-        key: &Key,
-        flash: &mut impl Storage,
-        frame: &[u8; RESPONSE_LEN],
-    ) -> Step {
-        if self.page == DONE_PAGE_INDEX
-            || frame[0] != FRAME_START
-            || frame[1] != (RESPONSE_BODY_END - FRAME_PREFIX_OFFSET) as u8
-            || frame[RESPONSE_BODY_END + 2] != FRAME_END
-            || frame[FRAME_PREFIX_OFFSET..FRAME_SLOT_OFFSET] != FRAME_PREFIX
-            || frame[FRAME_SLOT_OFFSET] != self.slot
-            || frame[FRAME_PAGE_OFFSET] != self.page
-            || read_u32_le(frame, FRAME_VERSION_OFFSET) != self.version
-            || crate::crc(&frame[FRAME_PREFIX_OFFSET..RESPONSE_BODY_END])
-                != u16::from_be_bytes([frame[RESPONSE_BODY_END], frame[RESPONSE_BODY_END + 1]])
-        {
-            return Step::Retry;
-        }
-        #[cfg(not(target_os = "none"))]
-        {
-            let context = if self.page == MANIFEST_PAGE_INDEX {
-                &[][..]
-            } else {
-                &self.manifest[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN]
-            };
-            let tag: &[u8; 32] = frame[FRAME_TAG_OFFSET..RESPONSE_BODY_END]
-                .try_into()
-                .unwrap();
-            if !authenticated(
-                key,
-                &frame[FRAME_PREFIX_OFFSET..FRAME_TAG_OFFSET],
-                context,
-                tag,
-            ) {
-                return Step::Retry;
-            }
-        }
-        let data: &[u8; PAGE_SIZE] = frame[FRAME_DATA_OFFSET..FRAME_TAG_OFFSET]
-            .try_into()
-            .unwrap();
-        if self.page == MANIFEST_PAGE_INDEX {
-            let hdr: &[u8; MANIFEST_LEN] = data[..MANIFEST_LEN].try_into().unwrap();
-            if parse_manifest_header(self.slot, hdr)
-                .is_none_or(|(v, _)| !is_newer_version(self.version, v))
-            {
-                return Step::Retry;
-            }
-            self.manifest = *hdr;
-            self.commit_crc =
-                u16::from_be_bytes([data[COMMIT_CRC_OFFSET], data[COMMIT_CRC_OFFSET + 1]]);
-            self.page = 0;
-            return Step::Next;
-        }
-        if !flash.replace(self.slot, self.page, data) {
-            return Step::Failed;
-        }
-        self.page += 1;
-        if self.page < MANIFEST_PAGE_INDEX {
-            return Step::Next;
-        }
-        let Some(slot_bytes) = flash.slots().get(usize::from(self.slot)) else {
-            return Step::Failed;
-        };
-        let body: &[u8; APP_BODY_SIZE] = slot_bytes[..APP_BODY_SIZE].try_into().unwrap();
-        let Some(version) = verify_slot(key, self.slot, body, &self.manifest, self.commit_crc)
-        else {
-            return Step::Failed;
-        };
-        if !commit_manifest(flash, self.slot, &self.manifest, self.commit_crc)
-            || selected(key, flash.slots()) != Some((self.slot, version))
-        {
-            return Step::Failed;
-        }
-        self.version = version;
-        self.page = DONE_PAGE_INDEX;
-        Step::Installed
-    }
-}
-
 #[cfg(not(target_os = "none"))]
 mod host;
 #[cfg(not(target_os = "none"))]
-pub use host::{SendStep, Sender, package_slot, reply};
+pub use host::{SendError, SendStep, Sender, VerifiedImages, package_slot, reply, reply_verified};
 #[cfg(test)]
 mod tests;
