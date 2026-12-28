@@ -6,40 +6,43 @@ inside the project devenv. Test new images on an isolated spare with the motor
 and charger disconnected, an independent power cutoff, and a working SWD
 restore path. Charging stays disabled (`PC5` strictly LOW).
 
-## Quick start
+## Try the light bar on your laptop
+
+Run these commands from the workspace root. The simulator runs the firmware's
+`App` state machine with simulated inputs. Run `cargo xtask lcm-sim` for an
+interactive session, or play the demo without delays.
 
 ```sh
-cargo xtask lcm
-cargo xtask lcm-size
-cargo test --locked -p hk32f030m -p lcm-core -p lcm-protocol -p lcm-fw --features emulator
+cargo xtask lcm-sim --board adv2 --demo --delay-ms 0 --no-ansi
+cargo test --locked -p hk32f030m -p lcm-core -p lcm-protocol -p lcm-fw
+cargo test --locked -p lcm-fw --features emulator --test emulator
 ```
 
-`cargo xtask lcm` builds `lcm-loader`, `lcm-a`, and `lcm-b` for
-`thumbv6m-none-eabi`, verifies ELF `PT_LOAD` bounds, and runs the `lcm-flash`
-static Thumb-1 safety audit for both production `pintv` (`target/.../release/`)
-and isolated `pintv,adv2,bench-ota` (`target/.../lcm-profiles/pintv-adv2-bench-ota/`).
-
-To build, convert, and audit the `bench-ota` set manually (where `lcm-loader.rs`
-carries the brief automatic boot poll window, and `--target-dir` keeps bench
-binaries out of the canonical production `pintv` directory):
+## Build the HK32 firmware
 
 ```sh
-for bin in lcm-loader lcm-a lcm-b; do
-  cargo rustc --locked --release -p lcm-fw --target thumbv6m-none-eabi \
-    --features pintv,adv2,bench-ota --bin "$bin" \
-    --target-dir target/lcm-profiles/pintv-adv2-bench-ota \
-    -- -Cllvm-args=-inline-threshold=40
-  arm-none-eabi-objcopy -O binary \
-    "target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/$bin" \
-    "target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/$bin.bin"
-done
-cargo run --locked -p lcm-flash -- audit \
-  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-loader.bin
-cargo run --locked -p lcm-flash -- audit --slot 0 \
-  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-a.bin
-cargo run --locked -p lcm-flash -- audit --slot 1 \
-  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-b.bin
+cargo xtask lcm-build --board pintv
+cargo xtask lcm-build --board adv2
 ```
+
+Each command builds and audits the loader and both application slots. It prints
+paths, sizes and SHA-256 digests for `lcm-loader.bin`, `lcm-a.bin` and
+`lcm-b.bin`. Use `--out-dir DIR` to copy all three binaries together.
+Under Cargo's target directory, PintV uses `thumbv6m-none-eabi/release/`
+and ADV2 uses `lcm-profiles/adv2/thumbv6m-none-eabi/release/`.
+`--bench-ota` selects a separate bench profile with an automatic boot poll window.
+
+- `cargo xtask lcm` checks ADV2 with bench OTA and production PintV, then reports flash and stack budgets.
+- `cargo xtask lcm-size` links all six profiles against `budget.ld` for size measurements. These images are for analysis only.
+
+## Build the bridge or update hardware
+
+`cargo vescpkg build -p lcm-bridge` produces the BLE-to-UART bridge package
+for the VESC controller. The HK32 runs the separate firmware images above.
+
+All commands above run without a device. Treat `cargo xtask lcm-ota` and
+SWD flashing as separate device operations. See the
+[LCM flash guide](../lcm-flash/README.md) before updating a board.
 
 ## Architecture
 
