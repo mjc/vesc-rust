@@ -19,6 +19,8 @@ fn fixture(slot: u8, version: u32) -> [u8; SLOT] {
     mac.update(&meta[..20]);
     mac.update(app);
     meta[20..52].copy_from_slice(&mac.finalize().into_bytes());
+    let crc = image_crc(meta, app);
+    meta[COMMIT_CRC_OFFSET..PAGE].copy_from_slice(&crc.to_be_bytes());
     image
 }
 
@@ -133,18 +135,10 @@ fn sender_requires_authenticated_confirm_after_all_pages() {
         sender.respond(&KEY, &images, &session.request()),
         Ok(SendStep::Ignore)
     ));
-    // Valid authenticated CONFIRM passes.
+    // Valid 48-byte CRC-framed CONFIRM passes.
     assert!(sender.confirm(&KEY, &images, &confirm));
-    // Wrong key fails.
-    assert!(!sender.confirm(&[9; 32], &images, &confirm));
-    // Wrong manifest (same version, different body bytes) fails.
-    let mut alt = images;
-    alt[0][192] ^= 1;
-    let alt_img = image(&KEY, 0, 10, &alt[0][..194]).unwrap();
-    alt[0] = alt_img;
-    assert!(!sender.confirm(&KEY, &alt, &confirm));
-    // Flipping any byte (resealing CRC when inside payload) fails.
-    for i in 0..CONFIRM {
+    // Flipping framing, header, or CRC bytes fails (tag bytes are ignored).
+    for i in (0..13).chain(45..CONFIRM) {
         let mut bad = confirm;
         bad[i] ^= 1;
         if (2..CONFIRM - 3).contains(&i) {
@@ -152,6 +146,8 @@ fn sender_requires_authenticated_confirm_after_all_pages() {
         }
         assert!(!sender.confirm(&KEY, &images, &bad), "byte {i}");
     }
+    // Wrong key fails host image verification.
+    assert!(!sender.confirm(&[9; 32], &images, &confirm));
     // Premature CONFIRM before all pages are served fails.
     let mut partial_sender = Sender::default();
     let initial = Transfer::start(&KEY, &[fixture(0, 8), fixture(1, 9)])

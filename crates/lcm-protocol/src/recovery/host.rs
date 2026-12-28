@@ -14,6 +14,8 @@ pub fn image(key: &Key, slot: u8, version: u32, app: &[u8]) -> Option<[u8; SLOT]
     meta[16..20].copy_from_slice(&(app.len() as u32).to_le_bytes());
     let tag = sign(key, &meta[..20], body);
     meta[20..52].copy_from_slice(&tag);
+    let crc = image_crc(meta, body);
+    meta[COMMIT_CRC_OFFSET..PAGE].copy_from_slice(&crc.to_be_bytes());
     verify(key, slot, body, meta)?;
     Some(out)
 }
@@ -130,9 +132,8 @@ impl Sender {
         Ok(SendStep::Write(frame))
     }
 
-    /// Accept an authenticated completion frame only after every body page for
-    /// the same slot was served. Proves commit and readback on the keyed
-    /// device, not that the new application booted.
+    /// Accept a CRC-framed 48-byte completion frame only after every body page
+    /// for the same slot was served. The bootloader omits HMAC computation.
     pub fn confirm(&self, key: &Key, images: &Slots, frame: &[u8; CONFIRM]) -> bool {
         if !valid(frame) || frame[2..7] != PREFIX || frame[7] > 1 || frame[8] != DONE {
             return false;
@@ -150,10 +151,6 @@ impl Sender {
         let Some(new) = verify(key, slot, &app[..BODY], meta) else {
             return false;
         };
-        if le32(frame, 9) != new {
-            return false;
-        }
-        let tag: &[u8; 32] = frame[13..45].try_into().unwrap();
-        authenticated(key, &frame[2..13], &meta[20..52], tag)
+        le32(frame, 9) == new
     }
 }

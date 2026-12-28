@@ -167,7 +167,7 @@ pub fn validate(factory: &[u8]) -> anyhow::Result<&Key> {
         "factory slot A padding is not erased"
     );
     ensure!(
-        slot_a[BODY + MANIFEST_HEADER_LEN..SLOT]
+        slot_a[BODY + MANIFEST_HEADER_LEN..SLOT - 2]
             .iter()
             .all(|&byte| byte == 0xff),
         "factory slot A manifest tail is not erased"
@@ -215,7 +215,7 @@ mod tests {
                 .all(|&x| x == 0xff)
         );
         assert!(
-            image[LOADER_SIZE + BODY + MANIFEST_HEADER_LEN..SLOT_B_OFFSET]
+            image[LOADER_SIZE + BODY + MANIFEST_HEADER_LEN..SLOT_B_OFFSET - 2]
                 .iter()
                 .all(|&x| x == 0xff)
         );

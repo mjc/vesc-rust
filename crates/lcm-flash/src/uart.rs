@@ -289,10 +289,15 @@ mod tests {
         let (result, written) = run(unauth);
         assert_eq!(written, 32 * RESPONSE);
         assert!(result.is_err());
-        // Wrong-key CONFIRM must not complete even after all pages.
-        let mut wrong_key = polls.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
-        wrong_key.push(loader.confirm(&[0x22; 32]).unwrap().to_vec());
-        let (result, written) = run(wrong_key);
+        // Wrong-slot CONFIRM must not complete even after all pages.
+        let mut wrong_slot = done;
+        wrong_slot[7] ^= 1;
+        let crc = lcm_protocol::crc(&wrong_slot[2..CONFIRM - 3]);
+        wrong_slot[CONFIRM - 3] = (crc >> 8) as u8;
+        wrong_slot[CONFIRM - 2] = crc as u8;
+        let mut bad_confirm = polls.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
+        bad_confirm.push(wrong_slot.to_vec());
+        let (result, written) = run(bad_confirm);
         assert_eq!(written, 32 * RESPONSE);
         assert!(result.is_err());
         // A lost response can require an identical page retransmission.

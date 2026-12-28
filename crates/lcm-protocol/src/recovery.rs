@@ -1,6 +1,13 @@
 //! LCM bench loader. All images have fixed-size padded bodies and a final
 //! manifest page. Only the inactive slot may change during a transfer.
+//!
+//! Host builds keep HMAC-SHA256 for factory image packaging and host-side
+//! checks. The `target_os = "none"` bootloader performs no SHA-256 or HMAC:
+//! it validates CRC-16/XMODEM framing, header fields, vectors, RFC 1982
+//! version ordering, flash readback, and commit-last manifest writes.
+#[cfg(not(target_os = "none"))]
 use hmac::{Hmac, Mac};
+#[cfg(not(target_os = "none"))]
 use sha2::Sha256;
 
 /// The first 8 KiB hold the loader and its provisioned key.
@@ -20,13 +27,21 @@ pub const RESPONSE: usize = REQUEST + PAGE + 32;
 /// Authenticated completion frame sent after flash commit and readback.
 pub const CONFIRM: usize = REQUEST + 32;
 const MANIFEST: u8 = (BODY / PAGE) as u8;
-// Keep only the authenticated fields in RAM between polls. Rebuild the
-// canonical erased padding only when committing the last page.
+// Keep only the required manifest header fields in RAM between polls. The
+// target bootloader omits the 32-byte HMAC tag and checks a trailing CRC-16
+// stored in the last two bytes of the manifest page so torn writes are caught.
+#[cfg(not(target_os = "none"))]
 const HEADER: usize = 52;
+#[cfg(target_os = "none")]
+const META_LEN: usize = 20;
+#[cfg(not(target_os = "none"))]
+const META_LEN: usize = HEADER;
+const COMMIT_CRC_OFFSET: usize = PAGE - 2;
 const DONE: u8 = 0xff;
 const PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
 const MAGIC: &[u8; 8] = b"PINTV001";
 
+#[cfg(not(target_os = "none"))]
 type Auth = Hmac<Sha256>;
 /// Device-specific HMAC key. Never transmit it on UART.
 pub type Key = [u8; 32];
@@ -53,7 +68,7 @@ fn newer(current: u32, candidate: u32) -> bool {
     current == 0 || candidate.wrapping_sub(current).wrapping_sub(1) < 0x7fff_ffff
 }
 
-#[inline(never)]
+#[cfg(not(target_os = "none"))]
 fn sign(key: &Key, first: &[u8], second: &[u8]) -> [u8; 32] {
     let mut h = Auth::new_from_slice(key).unwrap();
     h.update(first);
@@ -61,7 +76,7 @@ fn sign(key: &Key, first: &[u8], second: &[u8]) -> [u8; 32] {
     h.finalize().into_bytes().into()
 }
 
-#[inline(never)]
+#[cfg(not(target_os = "none"))]
 fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8; 32]) -> bool {
     let expected = sign(key, first, second);
     let mut diff = 0u8;
@@ -78,7 +93,7 @@ pub fn provisioned(key: &Key) -> bool {
     !matches!(first, 0x00 | 0xaa | 0xff) || key.iter().any(|&b| b != first)
 }
 
-fn header(slot: u8, meta: &[u8; HEADER]) -> Option<(u32, u32)> {
+fn header(slot: u8, meta: &[u8; META_LEN]) -> Option<(u32, u32)> {
     let size = le32(meta, 16);
     let version = le32(meta, 12);
     (meta.iter().zip(MAGIC).all(|(a, b)| a == b)
@@ -88,30 +103,52 @@ fn header(slot: u8, meta: &[u8; HEADER]) -> Option<(u32, u32)> {
         .then_some((version, size))
 }
 
+fn image_crc(meta: &[u8], body: &[u8]) -> u16 {
+    crate::crc_from(crate::crc(&meta[..20]), body)
+}
+
 #[inline(never)]
-fn verify_slot(key: &Key, slot: u8, body: &[u8; BODY], meta: &[u8; HEADER]) -> Option<u32> {
+fn verify_slot(
+    _key: &Key,
+    slot: u8,
+    body: &[u8; BODY],
+    meta: &[u8; META_LEN],
+    commit_crc: u16,
+) -> Option<u32> {
     let (version, size) = header(slot, meta)?;
     let start = base(slot);
     let reset = le32(body, 4);
     if le32(body, 0) != 0x2000_0800
         || reset & 1 == 0
         || !(start + 192..start + size).contains(&(reset & !1))
+        || image_crc(meta, body) != commit_crc
     {
         return None;
     }
-    let tag: &[u8; 32] = meta[20..52].try_into().unwrap();
-    authenticated(key, &meta[..20], body, tag).then_some(version)
+    #[cfg(not(target_os = "none"))]
+    {
+        let tag: &[u8; 32] = meta[20..52].try_into().unwrap();
+        if !authenticated(_key, &meta[..20], body, tag) {
+            return None;
+        }
+    }
+    Some(version)
 }
 
 #[cfg(not(target_os = "none"))]
 fn verify(key: &Key, slot: u8, body: &[u8], meta: &[u8]) -> Option<u32> {
     let body: &[u8; BODY] = body.try_into().ok()?;
-    let meta: &[u8; HEADER] = meta.get(..HEADER)?.try_into().ok()?;
-    verify_slot(key, slot, body, meta)
+    let hdr: &[u8; META_LEN] = meta.get(..META_LEN)?.try_into().ok()?;
+    let commit_crc = u16::from_be_bytes([
+        *meta.get(COMMIT_CRC_OFFSET)?,
+        *meta.get(COMMIT_CRC_OFFSET + 1)?,
+    ]);
+    verify_slot(key, slot, body, hdr, commit_crc)
 }
 
-/// Choose the newest complete authenticated image. Always recheck at reset.
+/// Choose the newest complete image. Always recheck at reset.
 pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
+    #[cfg(not(target_os = "none"))]
     if !provisioned(key) {
         return None;
     }
@@ -119,8 +156,9 @@ pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
     for i in 0u8..2 {
         let slot = &slots[usize::from(i)];
         let body: &[u8; BODY] = slot[..BODY].try_into().unwrap();
-        let meta: &[u8; HEADER] = slot[BODY..BODY + HEADER].try_into().unwrap();
-        if let Some(version) = verify_slot(key, i, body, meta)
+        let meta: &[u8; META_LEN] = slot[BODY..BODY + META_LEN].try_into().unwrap();
+        let commit_crc = u16::from_be_bytes([slot[SLOT - 2], slot[SLOT - 1]]);
+        if let Some(version) = verify_slot(key, i, body, meta, commit_crc)
             && best.is_none_or(|(_, v)| newer(v, version))
         {
             best = Some((i, version))
@@ -129,6 +167,7 @@ pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
     best
 }
 
+#[inline(never)]
 fn seal(frame: &mut [u8]) {
     let end = frame.len() - 3;
     frame[0] = 2;
@@ -161,7 +200,8 @@ pub struct Transfer {
     slot: u8,
     version: u32,
     page: u8,
-    meta: [u8; HEADER],
+    commit_crc: u16,
+    meta: [u8; META_LEN],
 }
 
 /// A damaged frame is retryable. Storage failures require re-selection at reset.
@@ -178,15 +218,17 @@ pub enum Step {
 }
 
 #[inline(never)]
-fn commit(flash: &mut impl Storage, slot: u8, meta: &[u8; HEADER]) -> bool {
+fn commit(flash: &mut impl Storage, slot: u8, meta: &[u8; META_LEN], commit_crc: u16) -> bool {
     let mut page = [0xff; PAGE];
-    page[..HEADER].copy_from_slice(meta);
+    page[..META_LEN].copy_from_slice(meta);
+    page[COMMIT_CRC_OFFSET..PAGE].copy_from_slice(&commit_crc.to_be_bytes());
     flash.replace(slot, MANIFEST, &page)
 }
 
 impl Transfer {
     /// Call once after physical maintenance authorization.
     pub fn start(key: &Key, slots: &Slots) -> Option<Self> {
+        #[cfg(not(target_os = "none"))]
         if !provisioned(key) {
             return None;
         }
@@ -195,42 +237,52 @@ impl Transfer {
             slot: active ^ 1,
             version,
             page: MANIFEST,
-            meta: [0; HEADER],
+            commit_crc: 0,
+            meta: [0; META_LEN],
         })
+    }
+
+    fn fill_header(&self, out: &mut [u8]) {
+        out[2..7].copy_from_slice(&PREFIX);
+        out[7] = self.slot;
+        out[8] = self.page;
+        out[9..13].copy_from_slice(&self.version.to_le_bytes());
+    }
+
+    /// Write a poll for the next page into `out`.
+    pub fn request_into(&self, out: &mut [u8; REQUEST]) {
+        self.fill_header(out);
+        seal(out);
     }
 
     /// Ask for the next page or announce the installed version.
     pub fn request(&self) -> [u8; REQUEST] {
-        let [v0, v1, v2, v3] = self.version.to_le_bytes();
         let mut out = [0u8; REQUEST];
-        out[2..7].copy_from_slice(&PREFIX);
-        out[7] = self.slot;
-        out[8] = self.page;
-        out[9..13].copy_from_slice(&[v0, v1, v2, v3]);
-        seal(&mut out);
+        self.request_into(&mut out);
         out
     }
 
-    /// Build an authenticated completion frame bound to the device key, slot,
-    /// new version and committed manifest tag.
-    pub fn confirm(&self, key: &Key) -> Option<[u8; CONFIRM]> {
+    /// Write a CRC-framed completion frame into `out` after flash commit and
+    /// readback. Tag bytes are zeroed; no HMAC is computed in the bootloader.
+    pub fn confirm_into(&self, _key: &Key, out: &mut [u8; CONFIRM]) -> bool {
         if self.page != DONE {
-            return None;
+            return false;
         }
-        let [v0, v1, v2, v3] = self.version.to_le_bytes();
-        let mut out = [0u8; CONFIRM];
-        out[2..7].copy_from_slice(&PREFIX);
-        out[7] = self.slot;
-        out[8] = self.page;
-        out[9..13].copy_from_slice(&[v0, v1, v2, v3]);
-        let tag = sign(key, &out[2..13], &self.meta[20..52]);
-        out[13..45].copy_from_slice(&tag);
-        seal(&mut out);
-        Some(out)
+        self.fill_header(out);
+        out[13..45].fill(0);
+        seal(out);
+        true
     }
 
-    /// Check the current slot, version, page and HMAC before touching flash.
-    pub fn accept(&mut self, key: &Key, flash: &mut impl Storage, frame: &[u8; RESPONSE]) -> Step {
+    /// Build a CRC-framed completion frame after flash commit and readback.
+    pub fn confirm(&self, key: &Key) -> Option<[u8; CONFIRM]> {
+        let mut out = [0u8; CONFIRM];
+        self.confirm_into(key, &mut out).then_some(out)
+    }
+
+    /// Check the current slot, version, page and CRC before touching flash.
+    /// Host builds also verify the frame HMAC.
+    pub fn accept(&mut self, _key: &Key, flash: &mut impl Storage, frame: &[u8; RESPONSE]) -> Step {
         let end = RESPONSE - 3;
         if self.page == DONE
             || frame[0] != 2
@@ -244,22 +296,27 @@ impl Transfer {
         {
             return Step::Retry;
         }
-        let context = if self.page == MANIFEST {
-            &[][..]
-        } else {
-            &self.meta[20..52]
-        };
-        let tag: &[u8; 32] = frame[141..173].try_into().unwrap();
-        if !authenticated(key, &frame[2..141], context, tag) {
-            return Step::Retry;
+        #[cfg(not(target_os = "none"))]
+        {
+            let context = if self.page == MANIFEST {
+                &[][..]
+            } else {
+                &self.meta[20..52]
+            };
+            let tag: &[u8; 32] = frame[141..173].try_into().unwrap();
+            if !authenticated(_key, &frame[2..141], context, tag) {
+                return Step::Retry;
+            }
         }
         let data: &[u8; PAGE] = frame[13..141].try_into().unwrap();
         if self.page == MANIFEST {
-            let hdr: &[u8; HEADER] = data[..HEADER].try_into().unwrap();
+            let hdr: &[u8; META_LEN] = data[..META_LEN].try_into().unwrap();
             if header(self.slot, hdr).is_none_or(|(v, _)| !newer(self.version, v)) {
                 return Step::Retry;
             }
             self.meta = *hdr;
+            self.commit_crc =
+                u16::from_be_bytes([data[COMMIT_CRC_OFFSET], data[COMMIT_CRC_OFFSET + 1]]);
             self.page = 0;
             return Step::Next;
         }
@@ -274,11 +331,11 @@ impl Transfer {
             return Step::Failed;
         };
         let body: &[u8; BODY] = slot_bytes[..BODY].try_into().unwrap();
-        let Some(version) = verify_slot(key, self.slot, body, &self.meta) else {
+        let Some(version) = verify_slot(_key, self.slot, body, &self.meta, self.commit_crc) else {
             return Step::Failed;
         };
-        if !commit(flash, self.slot, &self.meta)
-            || selected(key, flash.slots()) != Some((self.slot, version))
+        if !commit(flash, self.slot, &self.meta, self.commit_crc)
+            || selected(_key, flash.slots()) != Some((self.slot, version))
         {
             return Step::Failed;
         }

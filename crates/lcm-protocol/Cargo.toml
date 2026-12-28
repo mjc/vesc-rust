@@ -8,11 +8,11 @@ publish = false
 [lints]
 workspace = true
 
-[dependencies.hmac]
+[target.'cfg(not(target_os = "none"))'.dependencies.hmac]
 version = "0.12.1"
 default-features = false
 
-[dependencies.sha2]
+[target.'cfg(not(target_os = "none"))'.dependencies.sha2]
 version = "0.10.9"
 default-features = false
 features = ["force-soft-compact"]
