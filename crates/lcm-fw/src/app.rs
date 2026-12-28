@@ -141,10 +141,10 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
     }
 
     #[inline(always)]
-    fn standby_bar(count: u8) -> [[u8; 3]; 10] {
-        let mut bar = [[0u8; 3]; 10];
-        bar[usize::from(count >> STANDBY_BAR_TICK_SHIFT)] = STANDBY_PIXEL_RGB;
-        bar
+    fn set_standby_pixel(count: u8, bar: &mut [[u8; 3]; 10]) {
+        if let Some(pixel) = bar.get_mut(usize::from(count >> STANDBY_BAR_TICK_SHIFT)) {
+            *pixel = STANDBY_PIXEL_RGB;
+        }
     }
 
     /// Execute one foreground poll/render iteration (~76 ms nominal period).
@@ -180,7 +180,10 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
         let reply = if let Some(n) = rx_len
             && let Some(bytes) = frame.get(..n)
         {
-            if BENCH_OTA && bytes == BENCH_REBOOT_FRAME {
+            if BENCH_OTA
+                && bytes.len() == BENCH_REBOOT_FRAME.len()
+                && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
+            {
                 return AppStep::SoftReset;
             }
             self.link.receive(bytes).ok()
@@ -194,12 +197,12 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
         let telemetry = match reply {
             Some(Some(t)) => {
                 self.stale = 0;
-                self.last_lights = self.display.render(board, &t);
+                self.display.render_into(board, &t, &mut self.last_lights);
                 Some(t)
             }
             Some(None) => {
+                // `stale == STALE_TIMEOUT_TICKS` prevents reading `last_lights` until fresh telemetry arrives.
                 self.stale = STALE_TIMEOUT_TICKS;
-                self.last_lights = Lights::default();
                 None
             }
             None => {
@@ -218,7 +221,8 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             let Ok(()) = io.buzzer.set_high();
             io.delay.delay_ms(SHUTDOWN_CHIRP_MS);
             let Ok(()) = io.buzzer.set_low();
-            platform.show_pixels(&[[0; 3]; 10]);
+            self.last_lights.pixels = [[0; 3]; 10];
+            platform.show_pixels(&self.last_lights.pixels);
             return AppStep::Shutdown;
         }
 
@@ -240,7 +244,9 @@ impl<const BENCH_OTA: bool> App<BENCH_OTA> {
             } else {
                 0
             });
-            platform.show_pixels(&Self::standby_bar(self.count));
+            let mut bar = [[0u8; 3]; 10];
+            Self::set_standby_pixel(self.count, &mut bar);
+            platform.show_pixels(&bar);
             let Ok(()) = io.buzzer.set_low();
         }
 

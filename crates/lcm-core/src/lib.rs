@@ -32,35 +32,41 @@ pub use wire::{
 impl Board {
     /// Display-only pack estimate from tenths of a volt. Never a charge cutoff.
     pub fn battery(self, decivolts: u16) -> u8 {
-        // Cell mV at 10% intervals, from surfdado/floatwheel 5e64fdc21
-        // CheckPowerLevel and the release target definitions.
-        const VTC6: [u32; 11] = [
-            3000, 3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200,
-        ];
-        const P42A: [u32; 11] = [
-            3000, 3342, 3460, 3543, 3618, 3695, 3776, 3854, 3938, 4065, 4200,
-        ];
-        const DG40: [u32; 11] = [
-            3000, 3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4047, 4200,
-        ];
-        const S50S: [u32; 11] = [
-            3000, 3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200,
-        ];
-        let (series, curve) = match self {
-            Self::PintV | Self::Xrv => (15, &VTC6),
-            Self::Gtv => (18, &P42A),
-            Self::AdvP42a => (20, &P42A),
-            Self::AdvDg40 => (20, &DG40),
-            Self::Adv2 => (20, &S50S),
+        // Upper bounds of each 10% interval (low starts at 3000 mV for all
+        // curves), from surfdado/floatwheel 5e64fdc21 CheckPowerLevel and the
+        // release target definitions.
+        const VTC6: [u16; 10] = [3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200];
+        const P42A: [u16; 10] = [3342, 3460, 3543, 3618, 3695, 3776, 3854, 3938, 4065, 4200];
+        const DG40: [u16; 10] = [3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4047, 4200];
+        const S50S: [u16; 10] = [3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200];
+        let dv = u32::from(decivolts);
+        // Fixed-point reciprocals match `dv * 100 / series` exactly for all
+        // pack voltages up to 100.0 V (and stay > 4200 mV above that) without
+        // linking 32-bit software division on Cortex-M0.
+        let (mv, curve) = match self {
+            Self::PintV | Self::Xrv => ((dv * 6_827) >> 10, &VTC6),
+            Self::Gtv => ((dv * 5_689) >> 10, &P42A),
+            Self::AdvP42a => (dv * 5, &P42A),
+            Self::AdvDg40 => (dv * 5, &DG40),
+            Self::Adv2 => (dv * 5, &S50S),
         };
-        let mv = u32::from(decivolts) * 100 / series;
-        for (base, (low, high)) in (0..=90)
-            .step_by(10)
-            .zip(curve.iter().copied().zip(curve.iter().copied().skip(1)))
-        {
+        let mut low = 3000u32;
+        let mut pct = 0u8;
+        for &high_u16 in curve {
+            let high = u32::from(high_u16);
             if mv < high {
-                return base + (mv.saturating_sub(low) * 10 / (high - low)) as u8;
+                // Quotient is strictly in 0..=9; repeated subtraction avoids
+                // linking 32-bit division while staying bit-exact.
+                let mut num = mv.saturating_sub(low) * 10;
+                let span = high - low;
+                while num >= span {
+                    num -= span;
+                    pct += 1;
+                }
+                return pct;
             }
+            low = high;
+            pct += 10;
         }
         100
     }

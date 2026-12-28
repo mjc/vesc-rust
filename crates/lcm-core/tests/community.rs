@@ -155,6 +155,49 @@ fn boards_use_distinct_pack_curves() {
     assert_ne!(Board::AdvP42a.battery(700), Board::AdvDg40.battery(700));
 }
 
+#[test]
+fn battery_curves_match_reference_division_exactly() {
+    const VTC6: [u32; 11] = [
+        3000, 3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200,
+    ];
+    const P42A: [u32; 11] = [
+        3000, 3342, 3460, 3543, 3618, 3695, 3776, 3854, 3938, 4065, 4200,
+    ];
+    const DG40: [u32; 11] = [
+        3000, 3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4047, 4200,
+    ];
+    const S50S: [u32; 11] = [
+        3000, 3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200,
+    ];
+    let reference = |series: u32, curve: &[u32; 11], decivolts: u16| -> u8 {
+        let mv = u32::from(decivolts) * 100 / series;
+        for i in 0..10 {
+            let (low, high) = (curve[i], curve[i + 1]);
+            if mv < high {
+                return (i as u8) * 10 + (mv.saturating_sub(low) * 10 / (high - low)) as u8;
+            }
+        }
+        100
+    };
+    for (board, series, curve) in [
+        (Board::PintV, 15, &VTC6),
+        (Board::Xrv, 15, &VTC6),
+        (Board::Gtv, 18, &P42A),
+        (Board::AdvP42a, 20, &P42A),
+        (Board::AdvDg40, 20, &DG40),
+        (Board::Adv2, 20, &S50S),
+    ] {
+        for dv in 0..=1000 {
+            assert_eq!(
+                board.battery(dv),
+                reference(series, curve, dv),
+                "mismatch for {board:?} at {dv} dV"
+            );
+        }
+        assert_eq!(board.battery(u16::MAX), 100);
+    }
+}
+
 proptest::proptest! {
     #[test]
     fn arbitrary_short_packets_never_panic(data in proptest::collection::vec(proptest::prelude::any::<u8>(),0..100)) {

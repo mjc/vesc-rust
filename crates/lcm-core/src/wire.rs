@@ -245,7 +245,8 @@ fn values(body: &[u8]) -> Result<Telemetry, Error> {
     let erpm = i32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
     let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
         Motion::Riding {
-            duty: (permille / 10) as u8,
+            // Exact for permille in 0..=1000 without linking 32-bit division.
+            duty: ((u32::from(permille) * 205) >> 11) as u8,
             inverted: false,
         }
     } else {
@@ -353,6 +354,7 @@ impl Link {
     }
 
     /// Accept one matching reply. A corrupt packet leaves the slot pending.
+    #[inline(never)]
     pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
         let reply = decode(frame)?;
         let source = match reply {
