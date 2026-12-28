@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "crates/lcm-protocol",
+    "crates/lcm-flash",
     "crates/vescpkg-rs-sys",
     "crates/vescpkg-rs-units",
     "crates/vescpkg-build-support",
@@ -27,6 +29,8 @@ members = [
     "crates/vesc-ui-codegen",
 ]
 default-members = [
+    "crates/lcm-protocol",
+    "crates/lcm-flash",
     "crates/cargo-vescpkg",
     "crates/vescpkg-client",
     "examples/loopback",

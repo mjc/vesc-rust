@@ -1,0 +1,29 @@
+[package]
+name = "lcm-flash"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+bitflags = { version = "2.13.2", default-features = false }
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+hex = "0.4"
+ihex = "3"
+lcm-protocol = { path = "../lcm-protocol" }
+probe-rs = { version = "=0.32.0", default-features = false, features = ["builtin-targets"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4.8", default-features = false }
+sha2 = "0.10.9"
+tempfile = "3"
+thiserror = "2.0.21"
+vesc-protocol = { path = "../vesc-protocol" }
+vescpkg-client = { path = "../vescpkg-client", features = ["cli"] }
+yaxpeax-arch = { version = "0.3", default-features = false }
+yaxpeax-arm = { version = "0.5", default-features = false }

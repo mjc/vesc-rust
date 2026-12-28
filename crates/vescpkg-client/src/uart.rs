@@ -11,30 +11,7 @@ const MIN_FRAME_LENGTH: usize = 1;
 const MAX_FRAME_LENGTH: usize = 1024 * 1024;
 const MAX_24BIT_PAYLOAD_LEN: usize = 0xFF_FFFF;
 
-const CRC16_TABLE: [u16; 256] = crc16_table();
-
-const fn crc16_table() -> [u16; 256] {
-    let mut table = [0; 256];
-    let mut index = 0_u8;
-    loop {
-        let mut crc = u16::from_be_bytes([index, 0]);
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-            bit += 1;
-        }
-        table[index as usize] = crc;
-        if index == u8::MAX {
-            break;
-        }
-        index += 1;
-    }
-    table
-}
+pub use vesc_protocol::crc16;
 
 /// Incremental decoder for VESC UART packet frames.
 #[derive(Debug, Default)]
@@ -311,19 +288,6 @@ pub fn build_command_packet(command: u8, payload: &[u8]) -> Result<Vec<u8>, Pack
     data.push(command);
     data.extend_from_slice(payload);
     encode_packet(&data)
-}
-
-/// Computes the VESC UART CCITT CRC-16 checksum for `buf`.
-#[must_use]
-pub fn crc16(buf: &[u8]) -> u16 {
-    buf.iter().fold(0_u16, |crc, byte| {
-        let [hi, _] = crc.to_be_bytes();
-        let entry = CRC16_TABLE
-            .get(usize::from(hi ^ *byte))
-            .copied()
-            .unwrap_or(0);
-        entry ^ (crc << 8)
-    })
 }
 
 #[cfg(test)]

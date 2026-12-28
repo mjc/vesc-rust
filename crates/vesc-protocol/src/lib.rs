@@ -54,10 +54,13 @@ pub mod can;
 /// No-actuation control-loop probe and package wire helpers (opt-in feature `control-loop`).
 #[cfg(feature = "control-loop")]
 pub mod control_loop;
+/// VESC UART CRC-16/XMODEM checksum helpers.
+pub mod crc;
 mod declaration_macros;
 mod wire_support;
 
 pub use buffer::{BeReader, BeWriter, CursorError, LeReader, LeWriter, ReadBoolError};
+pub use crc::{crc16, crc16_update};
 /// Derive fixed-layout wire encoding and decoding without linking firmware crates.
 ///
 /// ```
