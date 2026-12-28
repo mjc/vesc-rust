@@ -64,6 +64,11 @@ pub const RDP_UNLOCKED_HALFWORD: u32 = 0x55aa;
 pub const OPT_KEY1: u32 = 0x0819_2a3b;
 pub const OPT_KEY2: u32 = 0x4c5d_6e7f;
 
+pub const IWDG_BASE: u32 = 0x4000_3000;
+pub const IWDG_END: u32 = 0x4000_3400;
+pub const IWDG_KR: u32 = IWDG_BASE;
+pub const IWDG_KEY_RELOAD: u32 = 0xaaaa;
+
 pub const SYSCFG_BASE: u32 = 0x4001_0000;
 pub const SYSCFG_END: u32 = 0x4001_0400;
 pub const RCC_BASE: u32 = 0x4002_1000;

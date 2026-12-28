@@ -390,6 +390,7 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn backup(device: &mut impl Device, path: &Path) -> Result<()> {
+    device.halt().context("cannot halt target before backup")?;
     let bytes = device.read_flash()?;
     ensure!(
         device.read_flash()? == bytes,
@@ -410,8 +411,21 @@ pub fn verify(device: &mut impl Device, expected: &[u8]) -> Result<()> {
 }
 
 pub fn replace(device: &mut impl Device, expected: &[u8], new: &[u8]) -> Result<()> {
+    replace_checked(device, Some(expected), new)
+}
+
+/// Replace main flash without requiring a pre-erase image match (for recovering
+/// a chip whose previous flash write was interrupted mid-erase). All Option
+/// Byte, write-protection, and post-write 16 KiB readback checks still apply.
+pub fn replace_recover(device: &mut impl Device, new: &[u8]) -> Result<()> {
+    replace_checked(device, None, new)
+}
+
+fn replace_checked(device: &mut impl Device, expected: Option<&[u8]>, new: &[u8]) -> Result<()> {
     ensure!(new.len() == SIZE, "expected a full 16 KiB replacement");
-    ensure!(expected.len() == SIZE, "expected a 16 KiB backup");
+    if let Some(expected) = expected {
+        ensure!(expected.len() == SIZE, "expected a 16 KiB backup");
+    }
     // Freeze firmware before the last comparison. No application code may
     // run between checking the saved bytes and starting the erase.
     device
@@ -427,10 +441,12 @@ pub fn replace(device: &mut impl Device, expected: &[u8], new: &[u8]) -> Result<
         WriteProtection::from(device.protection()?).is_unprotected(),
         "main flash is write protected. No option bytes will be changed"
     );
-    verify(device, expected).context("current backup must match before erase")?;
-    if expected == new {
-        println!("Already verified. No writes needed.");
-        return Ok(());
+    if let Some(expected) = expected {
+        verify(device, expected).context("current backup must match before erase")?;
+        if expected == new {
+            println!("Already verified. No writes needed.");
+            return Ok(());
+        }
     }
     device
         .program(new)

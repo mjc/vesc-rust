@@ -1,5 +1,5 @@
 use super::*;
-use crate::hk32::{FLASH_BASE, INITIAL_MSP, SLOT_A_BASE, SLOT_B_BASE};
+use crate::hk32::{FLASH_BASE, GPIO_BRR, INITIAL_MSP, SLOT_A_BASE, SLOT_B_BASE};
 use crate::image::{APP_MARKER, CODE_OFFSET, LOADER_MARKER};
 
 fn build_thumb_image(base: u32, marker: Option<&[u8; 8]>, insns: &[u16], pool: &[u32]) -> Vec<u8> {
@@ -199,7 +199,8 @@ fn app_rejects_gpioa_moder_via_literal_and_shift() {
 
 #[test]
 fn app_rejects_gpioc_bsrr_gpiod_afrl_and_flash_ctrl() {
-    // GPIOC_BSRR: ldr r0, [pc, #4]; movs r1, #0x20; str r1, [r0, #0x18]; b .
+    // GPIOC_BSRR setting PC5 (0x20, charge MOSFET) must still be rejected:
+    // ldr r0, [pc, #4]; movs r1, #0x20; str r1, [r0, #0x18]; b .
     let pc5 = build_thumb_image(
         SLOT_A_BASE,
         Some(APP_MARKER),
@@ -207,6 +208,15 @@ fn app_rejects_gpioc_bsrr_gpiod_afrl_and_flash_ctrl() {
         &[GPIOC_BASE],
     );
     assert!(verify_binary(Policy::App, SLOT_A_BASE, &pc5).is_err());
+
+    // GPIOC_BSRR setting PC6/PC7 (0xc0, front/rear lights) is allowed:
+    let lights = build_thumb_image(
+        SLOT_A_BASE,
+        Some(APP_MARKER),
+        &[0x4801, 0x21c0, 0x6181, 0xe7fe],
+        &[GPIOC_BASE],
+    );
+    verify_binary(Policy::App, SLOT_A_BASE, &lights).unwrap();
 
     // GPIOD_AFRL: ldr r0, [pc, #4]; movs r1, #1; str r1, [r0, #0x20]; b .
     let afrl = build_thumb_image(
@@ -344,6 +354,38 @@ fn standalone_gcc_startup_fixture_passes_and_rejects_swd_or_option_bytes() {
         &[FLASH_CTRL_BASE, 1 << 9],
     );
     assert!(verify_binary(Policy::Standalone, FLASH_BASE, &bad_optwre).is_err());
+}
+
+#[test]
+fn app_allows_iwdg_reload_only() {
+    use crate::hk32::{IWDG_KEY_RELOAD, IWDG_KR};
+
+    // Allowed: ldr r0, =IWDG_KR; ldr r1, =0xAAAA; str r1, [r0, #0]; b .
+    let ok = build_thumb_image(
+        SLOT_A_BASE,
+        Some(APP_MARKER),
+        &[0x4801, 0x4902, 0x6001, 0xe7fe],
+        &[IWDG_KR, IWDG_KEY_RELOAD],
+    );
+    verify_binary(Policy::App, SLOT_A_BASE, &ok).unwrap();
+
+    // Rejected: unlocking IWDG (0x5555) from an app.
+    let unlock = build_thumb_image(
+        SLOT_A_BASE,
+        Some(APP_MARKER),
+        &[0x4801, 0x4902, 0x6001, 0xe7fe],
+        &[IWDG_KR, 0x5555],
+    );
+    assert!(verify_binary(Policy::App, SLOT_A_BASE, &unlock).is_err());
+
+    // Rejected: writing IWDG_PR (+0x04) from an app.
+    let pr = build_thumb_image(
+        SLOT_A_BASE,
+        Some(APP_MARKER),
+        &[0x4801, 0x2106, 0x6041, 0xe7fe],
+        &[IWDG_KR],
+    );
+    assert!(verify_binary(Policy::App, SLOT_A_BASE, &pr).is_err());
 }
 
 #[test]

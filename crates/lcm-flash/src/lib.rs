@@ -46,6 +46,13 @@ pub mod bench;
     clippy::missing_panics_doc,
     clippy::must_use_candidate
 )]
+pub mod ble;
+#[allow(
+    missing_docs,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate
+)]
 pub mod hex;
 #[allow(missing_docs, clippy::missing_errors_doc, clippy::must_use_candidate)]
 pub mod hk32;

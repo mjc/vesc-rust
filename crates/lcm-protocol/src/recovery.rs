@@ -203,6 +203,19 @@ pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
     best
 }
 
+/// Return the older complete image when both slots hold valid firmware.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn fallback(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
+    let (newest, _) = selected(key, slots)?;
+    let other = newest ^ 1;
+    let slot = &slots[usize::from(other)];
+    let body: &[u8; BODY] = slot[..BODY].try_into().unwrap();
+    let meta: &[u8; META_LEN] = slot[BODY..BODY + META_LEN].try_into().unwrap();
+    let commit_crc = u16::from_be_bytes([slot[SLOT - 2], slot[SLOT - 1]]);
+    verify_slot(key, other, body, meta, commit_crc).map(|version| (other, version))
+}
+
 #[inline(never)]
 #[allow(clippy::cast_possible_truncation)]
 fn seal(frame: &mut [u8]) {

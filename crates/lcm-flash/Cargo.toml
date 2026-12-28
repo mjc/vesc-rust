@@ -17,3 +17,4 @@ probe-rs = { version = "=0.32.0", default-features = false, features = ["builtin
 serialport = { version = "4.8", default-features = false }
 sha2 = "0.10.9"
 tempfile = "3"
+vescpkg-client = { path = "../vescpkg-client" }

@@ -29,11 +29,12 @@
 
 use crate::hk32::{
     FLASH_CR, FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR, GPIO_AFRH,
-    GPIO_AFRL, GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_END, GPIO_LCKR, GPIO_MODER, GPIO_ODR,
-    GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE,
-    HK32_SWD_AFRL_MASK, HK32_SWD_MOD_MASK, HK32_SWD_MODER_AF, HK32_SWD_OTYPE_MASK, OPT_BYTES_BASE,
-    OPT_BYTES_END, OPT_BYTES_WORD_END, OPT_KEY1, OPT_KEY2, RCC_BASE, RCC_END, SWD_AFRH_MASK,
-    SWD_MOD_MASK, SWD_MODER_AF, SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, overlaps_u32,
+    GPIO_AFRL, GPIO_BASE, GPIO_BSRR, GPIO_END, GPIO_LCKR, GPIO_MODER, GPIO_ODR, GPIO_OSPEEDR,
+    GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, HK32_SWD_AFRL_MASK,
+    HK32_SWD_MOD_MASK, HK32_SWD_MODER_AF, HK32_SWD_OTYPE_MASK, IWDG_BASE, IWDG_END,
+    IWDG_KEY_RELOAD, IWDG_KR, OPT_BYTES_BASE, OPT_BYTES_END, OPT_BYTES_WORD_END, OPT_KEY1,
+    OPT_KEY2, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF, SWD_OTYPE_MASK,
+    SYSCFG_BASE, SYSCFG_END, overlaps_u32,
 };
 use crate::thumb::{self, AluOp, ExtendOp, Insn, ShiftOp};
 use anyhow::{Result, bail, ensure};
@@ -597,35 +598,7 @@ fn check_store(policy: Policy, pc: u32, addr: u32, width: u32, val: Val) -> Resu
     }
 
     if policy == Policy::App {
-        if overlaps_u32(addr, end, FLASH_CTRL_BASE, FLASH_CTRL_END) {
-            bail!("app attempts forbidden write to FLASH controller ({addr:#010x}) at {pc:#010x}");
-        }
-        if overlaps_u32(addr, end, RCC_BASE, RCC_END) {
-            bail!("app attempts forbidden write to RCC ({addr:#010x}) at {pc:#010x}");
-        }
-        if overlaps_u32(addr, end, SYSCFG_BASE, SYSCFG_END) {
-            bail!("app attempts forbidden write to SYSCFG/IOMUX ({addr:#010x}) at {pc:#010x}");
-        }
-        if overlaps_u32(addr, end, GPIO_BASE, GPIO_END) {
-            let port_base = addr & !0x3ff;
-            let reg_off = addr & 0x3ff;
-            if matches!(
-                reg_off,
-                GPIO_MODER
-                    | GPIO_OTYPER
-                    | GPIO_OSPEEDR
-                    | GPIO_PUPDR
-                    | GPIO_LCKR
-                    | GPIO_AFRL
-                    | GPIO_AFRH
-            ) {
-                bail!("app attempts forbidden GPIO reconfiguration ({addr:#010x}) at {pc:#010x}");
-            }
-            if port_base == GPIOC_BASE && matches!(reg_off, GPIO_ODR | GPIO_BSRR | GPIO_BRR) {
-                bail!("app attempts forbidden GPIOC output write ({addr:#010x}) at {pc:#010x}");
-            }
-        }
-        return Ok(());
+        return check_app_store(pc, addr, end, val);
     }
 
     // Policy::Standalone: protect HK32F030MF4P6 SWD pins (PB5 = SWCLK, PD5 = SWDIO)
@@ -665,6 +638,55 @@ fn check_store(policy: Policy, pc: u32, addr: u32, width: u32, val: Val) -> Resu
         }
     }
 
+    Ok(())
+}
+
+fn check_app_store(pc: u32, addr: u32, end: u32, val: Val) -> Result<()> {
+    if overlaps_u32(addr, end, FLASH_CTRL_BASE, FLASH_CTRL_END) {
+        bail!("app attempts forbidden write to FLASH controller ({addr:#010x}) at {pc:#010x}");
+    }
+    if overlaps_u32(addr, end, RCC_BASE, RCC_END) {
+        bail!("app attempts forbidden write to RCC ({addr:#010x}) at {pc:#010x}");
+    }
+    if overlaps_u32(addr, end, SYSCFG_BASE, SYSCFG_END) {
+        bail!("app attempts forbidden write to SYSCFG/IOMUX ({addr:#010x}) at {pc:#010x}");
+    }
+    if overlaps_u32(addr, end, IWDG_BASE, IWDG_END)
+        && (addr != IWDG_KR || !matches!(val, Val::Const(IWDG_KEY_RELOAD)))
+    {
+        bail!("app attempts forbidden write to IWDG ({addr:#010x}) at {pc:#010x}");
+    }
+    if overlaps_u32(addr, end, GPIO_BASE, GPIO_END) {
+        let port_base = addr & !0x3ff;
+        let reg_off = addr & 0x3ff;
+        if matches!(
+            reg_off,
+            GPIO_MODER
+                | GPIO_OTYPER
+                | GPIO_OSPEEDR
+                | GPIO_PUPDR
+                | GPIO_LCKR
+                | GPIO_AFRL
+                | GPIO_AFRH
+        ) {
+            bail!("app attempts forbidden GPIO reconfiguration ({addr:#010x}) at {pc:#010x}");
+        }
+        if port_base == GPIOC_BASE {
+            if reg_off == GPIO_ODR {
+                bail!("app attempts forbidden GPIOC_ODR write ({addr:#010x}) at {pc:#010x}");
+            }
+            if reg_off == GPIO_BSRR {
+                // Allow PC6 (LED_F) and PC7 (LED_B) light enables, but strictly
+                // forbid setting PC5 (bit 5, charge MOSFET) or writing an unknown mask.
+                match val {
+                    Val::Const(v) if (v & (1 << 5)) == 0 => {}
+                    _ => bail!(
+                        "app attempts forbidden GPIOC_BSRR write (may set PC5 charge gate) at {pc:#010x}"
+                    ),
+                }
+            }
+        }
+    }
     Ok(())
 }
 

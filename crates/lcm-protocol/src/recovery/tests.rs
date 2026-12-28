@@ -269,3 +269,18 @@ fn package_requires_correct_vectors_and_bounded_body() {
         assert!(image(&KEY, 0, 3, &bad[..194]).is_none());
     }
 }
+
+#[test]
+fn fallback_returns_older_valid_slot_only_when_both_are_valid() {
+    let erased = [0xff; SLOT];
+    assert_eq!(fallback(&KEY, &[fixture(0, 4), erased]), None);
+    assert_eq!(fallback(&KEY, &[erased, fixture(1, 4)]), None);
+    assert_eq!(
+        fallback(&KEY, &[fixture(0, 5), fixture(1, 4)]),
+        Some((1, 4))
+    );
+    assert_eq!(
+        fallback(&KEY, &[fixture(0, u32::MAX), fixture(1, 1)]),
+        Some((0, u32::MAX))
+    );
+}

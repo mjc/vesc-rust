@@ -1,0 +1,148 @@
+//! BLE OTA updater via the `lcm-bridge` VESC package running on the ESC.
+use anyhow::{Context, Result, bail, ensure};
+use lcm_protocol::recovery::{PAGE, SLOT, Slots};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+use vescpkg_client::{BleSelector, DeviceTarget, VescSession, open_vesc_session};
+
+const CMD_SEND_RAW: u8 = 0x02;
+const CMD_OTA_BEGIN: u8 = 0x10;
+const CMD_OTA_PAGE: u8 = 0x11;
+const CMD_OTA_ARM: u8 = 0x12;
+const CMD_OTA_STATUS: u8 = 0x13;
+
+const BENCH_REBOOT_FRAME: [u8; 10] = [2, 5, 36, 0xf5, b'P', b'V', 0xfe, 0x56, 0xbc, 3];
+
+const OTA_STATE_ARMED: u8 = 2;
+const OTA_STATE_SENDING: u8 = 3;
+const OTA_STATE_DONE: u8 = 4;
+const OTA_STATE_ERROR: u8 = 5;
+
+fn exchange(session: &mut VescSession, payload: &[u8]) -> Result<Vec<u8>> {
+    session
+        .app_data_exchange_with_timeout(payload, Duration::from_secs(3))
+        .map_err(|err| anyhow::anyhow!("BLE app-data exchange failed: {err}"))
+}
+
+/// Upload one 4 KiB packaged slot to `lcm-bridge` over BLE, arm local UART OTA,
+/// optionally trigger a bench reboot, and wait for the loader's `CONFIRM` frame.
+pub fn update(
+    device_name: &str,
+    slot: u8,
+    version: u32,
+    images: &Slots,
+    trigger_reboot: bool,
+) -> Result<()> {
+    ensure!(slot <= 1, "slot must be 0 or 1");
+    ensure!(version != 0, "version must be non-zero");
+    let slot_bytes = &images[usize::from(slot)];
+    let target = DeviceTarget::Ble(BleSelector::Name(device_name.to_owned()));
+    eprintln!("Connecting to VESC BLE device {device_name:?}...");
+    let mut session = open_vesc_session(&target)
+        .map_err(|err| anyhow::anyhow!("connect VESC BLE {device_name:?}: {err}"))?;
+
+    // 1. Begin OTA session on VESC bridge
+    let mut begin = [0u8; 6];
+    begin[0] = CMD_OTA_BEGIN;
+    begin[1] = slot;
+    begin[2..6].copy_from_slice(&version.to_le_bytes());
+    let ack = exchange(&mut session, &begin).context("CMD_OTA_BEGIN")?;
+    ensure!(
+        ack == [CMD_OTA_BEGIN, 0],
+        "bridge rejected CMD_OTA_BEGIN: {ack:02x?}"
+    );
+
+    // 2. Upload all 32 × 128-byte pages into VESC RAM over BLE
+    let total_pages = SLOT / PAGE;
+    for page in 0..total_pages {
+        let mut pkt = [0u8; 2 + PAGE];
+        pkt[0] = CMD_OTA_PAGE;
+        pkt[1] = u8::try_from(page)?;
+        pkt[2..].copy_from_slice(&slot_bytes[page * PAGE..(page + 1) * PAGE]);
+        let ack = exchange(&mut session, &pkt).with_context(|| format!("CMD_OTA_PAGE {page}"))?;
+        ensure!(
+            ack == [CMD_OTA_PAGE, pkt[1]],
+            "bridge rejected page {page}: {ack:02x?}"
+        );
+        if (page + 1) % 8 == 0 || page + 1 == total_pages {
+            eprintln!("Uploaded {}/{total_pages} pages to VESC RAM...", page + 1);
+        }
+    }
+
+    // 3. Arm local UART OTA with full-slot CRC-16 check
+    let crc = lcm_protocol::crc(slot_bytes).to_be_bytes();
+    let ack = exchange(&mut session, &[CMD_OTA_ARM, crc[0], crc[1]]).context("CMD_OTA_ARM")?;
+    ensure!(
+        ack == [CMD_OTA_ARM, 0],
+        "bridge rejected CMD_OTA_ARM: {ack:02x?}"
+    );
+    eprintln!("Armed VESC bridge for slot {slot} version {version} (CRC-16 {crc:02x?}).");
+
+    // 4. Trigger bench-ota app reboot into loader (only until loader starts polling!)
+    if trigger_reboot {
+        let mut raw = [0u8; 1 + BENCH_REBOOT_FRAME.len()];
+        raw[0] = CMD_SEND_RAW;
+        raw[1..].copy_from_slice(&BENCH_REBOOT_FRAME);
+        let _ = exchange(&mut session, &raw);
+        eprintln!("Sent bench-ota reboot trigger to LCM over UART.");
+        thread::sleep(Duration::from_millis(350));
+    }
+
+    // 5. Poll OTA status until CONFIRM arrives
+    let start = Instant::now();
+    let deadline = Duration::from_secs(20);
+    let mut last_printed = (0xffu8, 0xffu8, 0xffu8);
+    let mut reboot_attempts = 1u8;
+    while start.elapsed() < deadline {
+        let status = exchange(&mut session, &[CMD_OTA_STATUS]).context("CMD_OTA_STATUS")?;
+        ensure!(
+            status.len() == 14 && status[0] == CMD_OTA_STATUS,
+            "unexpected CMD_OTA_STATUS reply: {status:02x?}"
+        );
+        let state = status[1];
+        let pages_sent = status[3];
+        let req_slot = status[4];
+        let req_page = status[5];
+        let req_ver = u32::from_le_bytes(status[6..10].try_into()?);
+        let confirm_ver = u32::from_le_bytes(status[10..14].try_into()?);
+        if (state, pages_sent, req_page) != last_printed {
+            eprintln!(
+                "OTA state={state} pages_sent={pages_sent} last_req=(slot={req_slot}, page={req_page}, ver={req_ver}) confirm_ver={confirm_ver}"
+            );
+            last_printed = (state, pages_sent, req_page);
+        }
+        // If still armed with 0 pages sent, retry the reboot frame (in case the first missed the 25 ms RX window).
+        if trigger_reboot && state == OTA_STATE_ARMED && pages_sent == 0 && reboot_attempts < 6 {
+            let mut raw = [0u8; 1 + BENCH_REBOOT_FRAME.len()];
+            raw[0] = CMD_SEND_RAW;
+            raw[1..].copy_from_slice(&BENCH_REBOOT_FRAME);
+            let _ = exchange(&mut session, &raw);
+            reboot_attempts += 1;
+            eprintln!("Retried bench-ota reboot trigger ({reboot_attempts}/6)...");
+        }
+        match state {
+            OTA_STATE_DONE => {
+                ensure!(
+                    confirm_ver == version,
+                    "loader confirmed version {confirm_ver}, expected {version}"
+                );
+                println!(
+                    "BLE OTA complete! Loader committed slot {slot} version {version} ({pages_sent} pages sent) and sent verified CONFIRM."
+                );
+                return Ok(());
+            }
+            OTA_STATE_ERROR => {
+                bail!(
+                    "bridge reported OTA error (expected slot {slot} v{version}; loader requested slot {req_slot} page {req_page} current_ver={req_ver})"
+                );
+            }
+            OTA_STATE_ARMED | OTA_STATE_SENDING => {
+                thread::sleep(Duration::from_millis(150));
+            }
+            other => bail!("unexpected bridge OTA state {other}"),
+        }
+    }
+    bail!("timed out waiting for LCM loader CONFIRM over BLE")
+}

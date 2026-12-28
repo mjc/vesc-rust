@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use lcm_flash::{Device, audit, bench, hex, hk32, image, swd, uart};
+use lcm_flash::{Device, audit, bench, ble, hex, hk32, image, swd, uart};
 use lcm_protocol::recovery::KEY_OFFSET;
 use std::{
     fs,
@@ -39,8 +39,11 @@ struct Write {
     #[command(flatten)]
     connection: Probe,
     /// Existing 16 KiB backup that must match this board before erase
+    #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+    current: Option<PathBuf>,
+    /// Recover from an interrupted write (skips pre-erase match; keeps all Option-Byte and readback checks)
     #[arg(long)]
-    current: PathBuf,
+    recover: bool,
     /// Confirm an isolated LCM spare with `PintV` wiring and allow replacement of main flash
     #[arg(long = "write", required = true)]
     confirmed: bool,
@@ -49,14 +52,21 @@ struct Write {
 #[derive(Args)]
 struct FlashArgs {
     /// Parse, validate vectors, run the Thumb-1 safety audit, and stage all 128 pages offline without hardware
-    #[arg(long, conflicts_with_all = ["probe", "current", "confirmed"])]
+    #[arg(long, conflicts_with_all = ["probe", "current", "recover", "confirmed"])]
     dry_run: bool,
     /// Exact ST-Link VID:PID:SERIAL from list (required unless --dry-run)
     #[arg(long, required_unless_present = "dry_run")]
     probe: Option<String>,
-    /// Existing 16 KiB backup that must match this board before erase (required unless --dry-run)
-    #[arg(long, required_unless_present = "dry_run")]
+    /// Existing 16 KiB backup that must match this board before erase (required unless --dry-run or --recover)
+    #[arg(
+        long,
+        required_unless_present_any = ["dry_run", "recover"],
+        conflicts_with = "recover"
+    )]
     current: Option<PathBuf>,
+    /// Recover from an interrupted write (skips pre-erase match; keeps all Option-Byte and readback checks)
+    #[arg(long)]
+    recover: bool,
     /// Confirm an isolated LCM spare with `PintV` wiring and allow replacement of main flash
     #[arg(long = "write", required_unless_present = "dry_run")]
     confirmed: bool,
@@ -136,6 +146,22 @@ enum Action {
         app_b: PathBuf,
         port: String,
     },
+    /// Update one inactive application slot over BLE via the `lcm-bridge` VESC package
+    Ble {
+        /// BLE device name to connect to (e.g. "VESC BLE UART")
+        #[arg(long, default_value = "VESC BLE UART")]
+        device: String,
+        /// Target inactive slot (0 or 1)
+        #[arg(long)]
+        slot: u8,
+        /// Do not send the bench-ota UART reboot trigger (use if holding PC3 manually)
+        #[arg(long)]
+        no_reboot: bool,
+        factory: PathBuf,
+        version: u32,
+        app_a: PathBuf,
+        app_b: PathBuf,
+    },
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -200,14 +226,24 @@ fn report_option_bytes(ob: bench::OptionBytes) {
     }
 }
 
-fn write_main(probe: &str, current_path: &Path, confirmed: bool, bytes: &[u8]) -> Result<()> {
+fn write_main(
+    probe: &str,
+    current_path: Option<&Path>,
+    recover: bool,
+    confirmed: bool,
+    bytes: &[u8],
+) -> Result<()> {
     ensure!(
         confirmed,
         "pass --write to authorize main flash replacement"
     );
-    let current = full(current_path)?;
     let mut device = swd::StLink::connect(probe)?;
-    bench::replace(&mut device, &current, bytes)?;
+    if recover {
+        bench::replace_recover(&mut device, bytes)?;
+    } else {
+        let current = full(current_path.context("pass --current <backup.bin> before erasing")?)?;
+        bench::replace(&mut device, &current, bytes)?;
+    }
     report(device.protection()?);
     Ok(())
 }
@@ -265,11 +301,13 @@ fn run_flash(write: &FlashArgs, image: &Path) -> Result<()> {
         .probe
         .as_deref()
         .context("pass --probe VID:PID:SERIAL to select an ST-Link")?;
-    let current = write
-        .current
-        .as_deref()
-        .context("pass --current <backup.bin> before erasing")?;
-    write_main(probe, current, write.confirmed, &loaded.bytes)
+    write_main(
+        probe,
+        write.current.as_deref(),
+        write.recover,
+        write.confirmed,
+        &loaded.bytes,
+    )
 }
 
 fn main() -> Result<()> {
@@ -322,7 +360,8 @@ fn main() -> Result<()> {
         }
         Action::Install { write, input } => write_main(
             &write.connection.probe,
-            &write.current,
+            write.current.as_deref(),
+            write.recover,
             write.confirmed,
             &prepare(&input)?,
         )?,
@@ -332,20 +371,7 @@ fn main() -> Result<()> {
             write,
             backup,
             sha256,
-        } => {
-            let bytes = full(&backup)?;
-            ensure!(
-                bench::digest(&bytes).eq_ignore_ascii_case(&sha256),
-                "backup SHA-256 mismatch"
-            );
-            swd::plan(&bytes)?;
-            write_main(
-                &write.connection.probe,
-                &write.current,
-                write.confirmed,
-                &bytes,
-            )?;
-        }
+        } => run_restore(&write, &backup, &sha256)?,
         Action::Uart {
             factory,
             version,
@@ -353,14 +379,52 @@ fn main() -> Result<()> {
             app_b,
             port,
         } => {
-            let bytes = full(&factory)?;
-            let key = image::validate(&bytes)?;
-            let images = image::package(key, version, &read(&app_a)?, &read(&app_b)?)?;
-            uart::update(&port, key, &images)?;
+            let (key, images) = package_slots(&factory, version, &app_a, &app_b)?;
+            uart::update(&port, &key, &images)?;
             println!("Loader reported installation. Verify the running board separately.");
+        }
+        Action::Ble {
+            device,
+            slot,
+            no_reboot,
+            factory,
+            version,
+            app_a,
+            app_b,
+        } => {
+            let (_, images) = package_slots(&factory, version, &app_a, &app_b)?;
+            ble::update(&device, slot, version, &images, !no_reboot)?;
         }
     }
     Ok(())
+}
+
+fn package_slots(
+    factory: &Path,
+    version: u32,
+    app_a: &Path,
+    app_b: &Path,
+) -> Result<(lcm_protocol::recovery::Key, lcm_protocol::recovery::Slots)> {
+    let bytes = full(factory)?;
+    let key = image::validate(&bytes)?;
+    let images = image::package(key, version, &read(app_a)?, &read(app_b)?)?;
+    Ok((*key, images))
+}
+
+fn run_restore(write: &Write, backup: &Path, sha256: &str) -> Result<()> {
+    let bytes = full(backup)?;
+    ensure!(
+        bench::digest(&bytes).eq_ignore_ascii_case(sha256),
+        "backup SHA-256 mismatch"
+    );
+    swd::plan(&bytes)?;
+    write_main(
+        &write.connection.probe,
+        write.current.as_deref(),
+        write.recover,
+        write.confirmed,
+        &bytes,
+    )
 }
 
 #[cfg(test)]

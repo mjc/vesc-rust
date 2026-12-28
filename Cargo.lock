@@ -1194,6 +1194,7 @@ dependencies = [
  "serialport",
  "sha2",
  "tempfile",
+ "vescpkg-client",
 ]
 
 [[package]]
