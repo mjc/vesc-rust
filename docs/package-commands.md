@@ -2,6 +2,12 @@
 
 Optional package-specific host commands live in standalone `vescpkg-<namespace>` executables outside `cargo-vescpkg`. Package authors can publish or install a companion CLI—in Rust with `vescpkg-client` or in any other language—without modifying `cargo-vescpkg` or `vescpkg-rs`, and without adding host dependencies to firmware release builds.
 
+This page covers companion commands only. For built-in commands such as
+`build`, `deploy`, and device operations, see the
+[`cargo vescpkg` command reference](cargo-vescpkg-command.md). Ask the local
+companion for its own flags with `cargo vescpkg <namespace> --help`, or select
+a workspace build with `cargo vescpkg --local <namespace> --help`.
+
 In this workspace, [`crates/keel/cli`](../crates/keel/cli) builds `vescpkg-keel` (`keel` namespace) and [`crates/float-out-boy/cli`](../crates/float-out-boy/cli) builds `vescpkg-fob` (`fob` namespace).
 
 ## Naming and discovery

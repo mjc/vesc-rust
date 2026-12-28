@@ -1,11 +1,15 @@
 # `cargo vescpkg` command reference
 
-`cargo-vescpkg` builds, installs, and probes Rust VESC packages. Run it from the
+`cargo vescpkg` builds, installs, and probes Rust VESC packages. Run it from the
 repository root in the development environment described by the root README:
 
 ```console
-cargo run -p cargo-vescpkg -- --help
+cargo vescpkg --help
 ```
+
+The [checkout alias](../.cargo/config.toml) runs the workspace CLI without
+a global install. See [building and inspecting a package](package-flow.md)
+and [local companion commands](package-commands.md) for offline workflows.
 
 The command does not require or invoke VESC Tool. Device operations use the
 VESC BLE UART or USB serial transport directly.
@@ -42,10 +46,10 @@ behind the directly connected BLE or USB bridge, or record `--can-id <ID>` in a
 saved profile with `cargo vescpkg device profile add <name> ... --can-id <ID>`.
 
 ```console
-cargo run -p cargo-vescpkg -- device can scan --usb
-cargo run -p cargo-vescpkg -- device can scan --usb --json
-cargo run -p cargo-vescpkg -- device firmware identity --usb --can-id 2
-cargo run -p cargo-vescpkg -- device profile add rear-vesc --usb --can-id 2
+cargo vescpkg device can scan --usb
+cargo vescpkg device can scan --usb --json
+cargo vescpkg device firmware identity --usb --can-id 2
+cargo vescpkg device profile add rear-vesc --usb --can-id 2
 ```
 
 `device can scan` sends `COMM_PING_CAN` (opcode `62`) directly to the bridge
@@ -150,26 +154,39 @@ Use `cargo vescpkg --local <namespace> <args...>` (also accepted after the
 `vescpkg-<namespace>`. `--local` requires a namespace and dispatches only to a
 matching target in the current Cargo workspace.
 
+For command-specific flags, use the local CLI help, for example
+`cargo vescpkg build --help`, `cargo vescpkg audit --help`,
+`cargo vescpkg size --help`, or `cargo vescpkg deploy --help`.
+
 ## Host-only build
 
 ```console
-cargo run -p cargo-vescpkg -- check -p vesc-example-loopback
-cargo run -p cargo-vescpkg -- build -p vesc-example-loopback
-cargo run -p cargo-vescpkg -- inspect target/vescpkg/vesc-example-loopback/vesc-example-loopback.vescpkg
-cargo run -p cargo-vescpkg -- inspect target/vescpkg/vesc-example-loopback/vesc-example-loopback.vescpkg --json
-cargo run -p cargo-vescpkg -- new sample-package
-cargo run -p cargo-vescpkg -- init existing-package --name existing-package
+cargo vescpkg check -p vesc-example-loopback
+archive=$(cargo vescpkg build -p vesc-example-loopback)
+cargo vescpkg inspect "$archive"
+cargo vescpkg inspect "$archive" --json
+cargo vescpkg new sample-package
+cargo vescpkg init existing-package --name existing-package
 ```
 
-`check` uses the same package selection and build options as `build`. It runs
-the full artifact pipeline and writes the validated `.vescpkg` and staged
-assets under Cargo's target directory, then prints the archive path.
+`check` and `build` compile, audit, assemble, and validate an artifact on the
+host. They write the `.vescpkg` and staged assets under Cargo's target
+directory; they do not connect to a controller. For `build`, `check`, `audit`,
+and Cargo-backed `size`, `-p, --package` selects a package explicitly. Without
+`-p`, selection uses the current manifest when it identifies one eligible VESC
+package, or the only eligible workspace package. If the workspace root has
+multiple eligible packages, the error lists the choices. `deploy`,
+`control-loop-deploy`, and `watch` require `-p`; `deploy` and
+`control-loop-deploy` install the selected package on a controller, while
+`watch` builds repeatedly and installs only with `--auto-install`.
 
 `new` creates a new directory; `init` adds the scaffold to an existing directory and refuses to overwrite `Cargo.toml`, `build.rs`, `src/main.rs`, or `package/README.md`. Both commands use the SDK checkout that built `cargo-vescpkg` when available. Pass `--sdk-path <checkout>` when the checkout is elsewhere. The generated manifest uses relative path dependencies to that checkout and includes the release profile required by the VESC linker and flat-image audit.
 
-Build options:
+Build and check options:
 
-- `-p, --package <package>` is required;
+- `-p, --package <package>` explicitly selects an eligible package; when
+  omitted, the command infers the package from the current manifest or a sole
+  eligible workspace member;
 - `--manifest-path <path>` selects another Cargo manifest;
 - `--target <triple>` defaults to `thumbv7em-none-eabihf`;
 - `--profile <name>` defaults to `release`;
@@ -181,17 +198,22 @@ binary or static-library payload, rejects unsupported absolute data
 relocations, flattens the ARM ELF, stages the complete `package/` asset tree,
 and validates the assembled archive. It writes only Cargo target output.
 
-To inspect native ELF and `.vescpkg` sizes for a built Cargo package (pass `--build` to build first, `--compare <path>` to diff against a captured upstream `.vescpkg`, `--compression <zopfli|fast>` for `--build` and QML `qCompress` measurement, or `--json` for machine-readable output):
+To inspect native ELF and `.vescpkg` sizes for a built Cargo package, use
+`cargo vescpkg size`; omit `-p` to use the same package inference as build and
+check. Pass `--build` to build first. This writes under Cargo's target
+directory. `--compare <path>` compares against a captured upstream archive.
+Pass `--elf <path>` or `--vescpkg <path>` to inspect an explicit artifact
+without package selection.
 
 ```console
-cargo run -p cargo-vescpkg -- size-report -p float-out-boy --build
-cargo run -p cargo-vescpkg -- size-report -p float-out-boy --compare upstream-refloat.vescpkg
+cargo vescpkg size -p float-out-boy --build
+cargo vescpkg size-report -p float-out-boy --compare upstream-refloat.vescpkg
 ```
 
 To assemble an existing external `pkgdesc.qml` tree without Cargo metadata:
 
 ```console
-cargo run -p cargo-vescpkg -- package-pack pkgdesc.qml
+cargo vescpkg package-pack pkgdesc.qml
 ```
 
 Pass `--reduce-lisp` to strip `;` comments and redundant whitespace from the
@@ -232,18 +254,19 @@ cargo vescpkg scan --probe-firmware --format json
 ```
 
 ```console
-cargo run -p cargo-vescpkg -- custom-config --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- custom-config --index 2 --output config-2.bin --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- firmware-values --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- device firmware identity --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- device firmware values --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- motion-log --device "Floatwheel PintV" --samples 100 --output motion.csv
-cargo run -p cargo-vescpkg -- firmware-imu --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- lisp-stats --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- device firmware lisp-stats --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- device config custom read --index 2 --output config-2.bin --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- device qml read --vescpkg target/vescpkg/Float-Out-Boy-0.1.0/Float-Out-Boy-0.1.0.vescpkg --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- qml-read --vescpkg target/vescpkg/Float-Out-Boy-0.1.0/Float-Out-Boy-0.1.0.vescpkg --device "Floatwheel PintV"
+cargo vescpkg custom-config --device "Floatwheel PintV"
+cargo vescpkg custom-config --index 2 --output config-2.bin --device "Floatwheel PintV"
+cargo vescpkg firmware-values --device "Floatwheel PintV"
+cargo vescpkg device firmware identity --device "Floatwheel PintV"
+cargo vescpkg device firmware values --device "Floatwheel PintV"
+cargo vescpkg motion-log --device "Floatwheel PintV" --samples 100 --output motion.csv
+cargo vescpkg firmware-imu --device "Floatwheel PintV"
+cargo vescpkg lisp-stats --device "Floatwheel PintV"
+cargo vescpkg device firmware lisp-stats --device "Floatwheel PintV"
+cargo vescpkg device config custom read --index 2 --output config-2.bin --device "Floatwheel PintV"
+archive=$(cargo vescpkg build -p float-out-boy)
+cargo vescpkg device qml read --vescpkg "$archive" --device "Floatwheel PintV"
+cargo vescpkg qml-read --vescpkg "$archive" --device "Floatwheel PintV"
 ```
 
 `device firmware identity` reads firmware identity from the selected device.
@@ -285,7 +308,7 @@ With the loopback package installed, `audio-beep` requests one 440 Hz,
 typed `Played` result:
 
 ```console
-$ cargo run -p cargo-vescpkg -- audio-beep --device "VESC BLE UART"
+$ cargo vescpkg audio-beep --device "VESC BLE UART"
 ```
 
 > **Warning:** This is physical motor output even though it does not issue a
@@ -300,8 +323,8 @@ $ cargo run -p cargo-vescpkg -- audio-beep --device "VESC BLE UART"
 ID and command byte expected by the installed package:
 
 ```console
-cargo run -p cargo-vescpkg -- device message app-data 101,0,2,0 --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- custom-app-data 101,0,2,0 --device "Floatwheel PintV"
+cargo vescpkg device message app-data 101,0,2,0 --device "Floatwheel PintV"
+cargo vescpkg custom-app-data 101,0,2,0 --device "Floatwheel PintV"
 ```
 
 `custom-app-data` remains a compatibility alias with the same payload format.
@@ -331,7 +354,7 @@ used. The payload can contain at most 511 bytes so the command and payload fit
 the 512-byte firmware packet limit.
 
 ```console
-cargo run -p cargo-vescpkg -- device message raw --command 36 --payload 1,2,3 --timeout-ms 2000 --device "Floatwheel PintV"
+cargo vescpkg device message raw --command 36 --payload 1,2,3 --timeout-ms 2000 --device "Floatwheel PintV"
 ```
 
 The command clears queued and partial packet state before sending and never
@@ -345,8 +368,8 @@ Read current values by omitting mutation flags. Update the running firmware
 configuration with:
 
 ```console
-cargo run -p cargo-vescpkg -- device config imu --set-live 0.2 0.0 0.1 --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- firmware-imu --set-live 0.2 0.0 0.1 --device "Floatwheel PintV"
+cargo vescpkg device config imu --set-live 0.2 0.0 0.1 --device "Floatwheel PintV"
+cargo vescpkg firmware-imu --set-live 0.2 0.0 0.1 --device "Floatwheel PintV"
 ```
 
 > **Warning:** `--set-live` changes the controller's live firmware IMU
@@ -355,8 +378,8 @@ cargo run -p cargo-vescpkg -- firmware-imu --set-live 0.2 0.0 0.1 --device "Floa
 Persist the same change with:
 
 ```console
-cargo run -p cargo-vescpkg -- device config imu --set-live 0.2 0.0 0.1 --store --device "Floatwheel PintV"
-cargo run -p cargo-vescpkg -- firmware-imu --set-live 0.2 0.0 0.1 --store --device "Floatwheel PintV"
+cargo vescpkg device config imu --set-live 0.2 0.0 0.1 --store --device "Floatwheel PintV"
+cargo vescpkg firmware-imu --set-live 0.2 0.0 0.1 --store --device "Floatwheel PintV"
 ```
 
 > **Warning:** `--store` writes the firmware application configuration. Back up
@@ -385,14 +408,14 @@ verifies firmware `app_configuration` images over direct BLE/USB connections or
 `--can-id` routes:
 
 ```console
-cargo run -p cargo-vescpkg -- device config appconf export --usb -o appconf.json
-cargo run -p cargo-vescpkg -- device config appconf export --usb --default -o defaults.json
-cargo run -p cargo-vescpkg -- device config appconf inspect appconf.json --filter controller_id
-cargo run -p cargo-vescpkg -- device config appconf patch --usb --set controller_id=2 --dry-run
-cargo run -p cargo-vescpkg -- device config appconf patch --usb --set controller_id=2 --mode store-requested --save-expected expected.json
-cargo run -p cargo-vescpkg -- device config appconf import appconf.json --usb --mode live-only
-cargo run -p cargo-vescpkg -- device config appconf verify-persistence --usb --expected expected.json --reboot --reconnect-delay-ms 3000
-cargo run -p cargo-vescpkg -- device config appconf verify-persistence --usb --expected expected.json --post-reboot
+cargo vescpkg device config appconf export --usb -o appconf.json
+cargo vescpkg device config appconf export --usb --default -o defaults.json
+cargo vescpkg device config appconf inspect appconf.json --filter controller_id
+cargo vescpkg device config appconf patch --usb --set controller_id=2 --dry-run
+cargo vescpkg device config appconf patch --usb --set controller_id=2 --mode store-requested --save-expected expected.json
+cargo vescpkg device config appconf import appconf.json --usb --mode live-only
+cargo vescpkg device config appconf verify-persistence --usb --expected expected.json --reboot --reconnect-delay-ms 3000
+cargo vescpkg device config appconf verify-persistence --usb --expected expected.json --post-reboot
 ```
 
 ### Subcommands
@@ -455,10 +478,10 @@ distinct states:
 
 ## Install, deploy, and erase
 
-Install an existing archive:
+Set `archive` to the path of the file you intend to install, then run
 
 ```console
-cargo run -p cargo-vescpkg -- package-install target/vescpkg/Example.vescpkg --device "VESC BLE UART"
+cargo vescpkg package-install "$archive" --device "VESC BLE UART"
 ```
 
 > **Warning:** `package-install` stops the running LispBM program and replaces
@@ -476,7 +499,7 @@ uploaded QML `qCompress` payload (and the built `.vescpkg` on deploy).
 Build and install in one command:
 
 ```console
-cargo run -p cargo-vescpkg -- deploy -p vesc-example-loopback --device "VESC BLE UART"
+cargo vescpkg deploy -p vesc-example-loopback --device "VESC BLE UART"
 ```
 
 > **Warning:** `deploy` performs the same controller mutation as
@@ -485,8 +508,8 @@ cargo run -p cargo-vescpkg -- deploy -p vesc-example-loopback --device "VESC BLE
 Start or stop an installed package without uploading it again:
 
 ```console
-cargo run -p cargo-vescpkg -- run start --device "VESC BLE UART"
-cargo run -p cargo-vescpkg -- run stop --device "VESC BLE UART"
+cargo vescpkg run start --device "VESC BLE UART"
+cargo vescpkg run stop --device "VESC BLE UART"
 ```
 
 Both actions require a positive `COMM_LISP_SET_RUNNING` acknowledgement.
@@ -494,7 +517,7 @@ Both actions require a positive `COMM_LISP_SET_RUNNING` acknowledgement.
 Build whenever package inputs change:
 
 ```console
-cargo run -p cargo-vescpkg -- watch -p vesc-example-loopback
+cargo vescpkg watch -p vesc-example-loopback
 ```
 
 `watch` builds and validates once at startup, then after the selected package's
@@ -514,7 +537,7 @@ uses a best-effort stop and erase path before reinstalling.
 Build, install, then run the no-actuation control-loop probe:
 
 ```console
-cargo run -p cargo-vescpkg -- control-loop-deploy -p vesc-example-control-loop-smoke --device "VESC BLE UART"
+cargo vescpkg control-loop-deploy -p vesc-example-control-loop-smoke --device "VESC BLE UART"
 ```
 
 > **Warning:** `control-loop-deploy` replaces the installed package before
@@ -523,7 +546,7 @@ cargo run -p cargo-vescpkg -- control-loop-deploy -p vesc-example-control-loop-s
 Erase the installed package:
 
 ```console
-cargo run -p cargo-vescpkg -- erase-package --device "VESC BLE UART"
+cargo vescpkg erase-package --device "VESC BLE UART"
 ```
 
 > **Warning:** `erase-package` removes installed package Lisp/QML/native data.

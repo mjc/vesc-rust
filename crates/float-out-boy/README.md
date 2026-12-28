@@ -4,16 +4,42 @@ Float Out Boy is an unofficial Rust port of [Refloat](https://github.com/lukash/
 
 The port has a different name on purpose. It follows Refloat's behavior and package design, but it is a separate implementation; retaining the Refloat name would create confusion around releases, bugs, and support.
 
-## Build and test
+## Daily development
 
-From the workspace root:
+Run these commands from the workspace root:
 
 ```console
-$ cargo nextest run -p float-out-boy --features test-support
-$ cargo run -p cargo-vescpkg -- build -p float-out-boy
+$ archive=$(cargo vescpkg build -p float-out-boy)
+$ cargo vescpkg inspect "$archive"
+$ cargo vescpkg size -p float-out-boy
 ```
 
-The finished artifact is written below `target/vescpkg/Float-Out-Boy-0.1.0/`.
+`build` prints the archive path. `inspect` validates that archive and summarizes
+its package metadata, Lisp data, and QML. `size -p` reports the selected
+package's ELF and archive size details.
+
+For focused host checks, run the deterministic normal-balance trace and the
+runtime-thread stack-budget test:
+
+```console
+$ cargo test -p float-out-boy app_data_normal_algorithm_trace_matches_float_out_boy_loop_order
+$ cargo test -p float-out-boy float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas
+```
+
+Run the full host-side package test suite with `cargo test -p float-out-boy`.
+For the package companion CLI's current command surface, use:
+
+```console
+$ cargo vescpkg --local fob --help
+```
+
+## Device work
+
+Commands that capture telemetry or install/run a package communicate with a
+connected controller. For example, `cargo vescpkg --local fob log` captures
+realtime command 31 responses; it needs a reachable device. Treat device
+capture and install checks as separate from the host tests and archive checks
+above.
 
 ## Protocol compatibility
 
