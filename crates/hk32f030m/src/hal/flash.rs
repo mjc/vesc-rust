@@ -44,7 +44,7 @@ pub unsafe fn copy_ramcode() -> RamcodeReady {
         static ram_end: u8;
     }
     let dst = &raw mut ram_start;
-    let n = (&raw const ram_end as usize) - (dst as usize);
+    let n = (&raw const ram_end).addr() - dst.addr();
     // SAFETY: linker reserves disjoint ROM and SRAM regions of identical size.
     unsafe {
         core::ptr::copy_nonoverlapping(&raw const ram_source, dst, n);
@@ -131,7 +131,8 @@ macro_rules! flash_ramcode {
                         while ok && offset < $crate::PAGE_SIZE {
                             write(CR, flash::CR_PG);
                             let word = u16::from_le_bytes([data[offset], data[offset + 1]]);
-                            core::ptr::write_volatile((dest as usize + offset) as *mut u16, word);
+                            core::ptr::without_provenance_mut::<u16>(dest as usize + offset)
+                                .write_volatile(word);
                             wait_idle();
                             ok = (read(SR) & flash::SR_ERR_MASK) == 0;
                             write(CR, 0);
@@ -150,7 +151,7 @@ macro_rules! flash_ramcode {
             let dest = page.address() as usize;
             data.iter().enumerate().all(|(i, byte)| {
                 // SAFETY: programming finished and the target page is readable.
-                unsafe { core::ptr::read_volatile((dest + i) as *const u8) == *byte }
+                unsafe { core::ptr::without_provenance::<u8>(dest + i).read_volatile() == *byte }
             })
         }
     };

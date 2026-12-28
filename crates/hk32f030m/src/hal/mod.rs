@@ -36,6 +36,12 @@ macro_rules! boot_image {
         #[used]
         #[unsafe(link_section = ".vectors")]
         static __HK32_VECTORS: [__Hk32Vector; 48] = {
+            const {
+                assert!(
+                    core::mem::size_of::<[__Hk32Vector; 48]>() == $crate::VECTORS_LEN,
+                    "vector table size must match VECTORS_LEN"
+                );
+            }
             let mut table = [__Hk32Vector { handler: Halt }; 48];
             table[0] = __Hk32Vector {
                 sp: $crate::INITIAL_MSP,

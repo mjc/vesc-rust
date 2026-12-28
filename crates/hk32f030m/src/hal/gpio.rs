@@ -4,7 +4,7 @@
 use super::mmio::{modify, read, write};
 use crate::regs::{
     AhbClocks, GPIO_AFRH, GPIO_AFRL, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
-    GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GpioPort, RCC_BASE,
+    GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GpioPort, Pin, RCC_BASE,
     is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrh, is_swd_safe_afrl, is_valid_gpio_port,
     rcc,
 };
@@ -54,11 +54,7 @@ impl<const PORT: u32, const PIN: u8> InputPin for Input<PORT, PIN> {
 
     #[inline]
     fn is_low(&mut self) -> Result<bool, Self::Error> {
-        const {
-            Self::assert_valid();
-        }
-        // SAFETY: `PORT + GPIO_IDR` is a compile-time validated read-only GPIO register.
-        Ok(unsafe { read(PORT + GPIO_IDR) } & (1 << PIN) == 0)
+        self.is_high().map(|high| !high)
     }
 }
 
@@ -68,21 +64,12 @@ impl<const PORT: u32, const PIN: u8> InputPin for Input<PORT, PIN> {
 pub struct Output<const PORT: u32, const PIN: u8>;
 
 impl<const PORT: u32, const PIN: u8> Output<PORT, PIN> {
-    const fn assert_valid_non_swd() {
-        assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
-        assert!(PIN < 16, "GPIO pin index must be in 0..=15");
-        assert!(
-            is_swd_safe_1bit(PORT, 1 << PIN, 0),
-            "refusing to drive protected SWD pin as GPIO output"
-        );
-    }
+    const BIT: u32 = Pin::<PORT, PIN>::new().bit();
 
     /// Construct a handle to this output pin (compile-time checked against SWD pins).
     #[must_use]
     pub const fn new() -> Self {
-        const {
-            Self::assert_valid_non_swd();
-        }
+        let _ = Self::BIT;
         Self
     }
 }
@@ -101,21 +88,15 @@ impl<const PORT: u32, const PIN: u8> ErrorType for Output<PORT, PIN> {
 impl<const PORT: u32, const PIN: u8> OutputPin for Output<PORT, PIN> {
     #[inline]
     fn set_low(&mut self) -> Result<(), Self::Error> {
-        const {
-            Self::assert_valid_non_swd();
-        }
         // SAFETY: `PORT + GPIO_BRR` atomically resets only non-SWD `PIN`.
-        unsafe { write(PORT + GPIO_BRR, 1 << PIN) };
+        unsafe { write(PORT + GPIO_BRR, Self::BIT) };
         Ok(())
     }
 
     #[inline]
     fn set_high(&mut self) -> Result<(), Self::Error> {
-        const {
-            Self::assert_valid_non_swd();
-        }
         // SAFETY: `PORT + GPIO_BSRR` atomically sets only non-SWD `PIN`.
-        unsafe { write(PORT + GPIO_BSRR, 1 << PIN) };
+        unsafe { write(PORT + GPIO_BSRR, Self::BIT) };
         Ok(())
     }
 }

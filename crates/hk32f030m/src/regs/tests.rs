@@ -140,6 +140,10 @@ fn swd_guards_reject_protected_pins_and_allow_all_others() {
     }
     assert!(!is_valid_gpio_port(GPIO_END));
     for bad_port in [0, GPIO_END, GPIOA_BASE + 4, GPIOD_BASE + 0x400] {
+        assert!(!is_swd_safe_2bit(bad_port, 0, 0));
+        assert!(!is_swd_safe_1bit(bad_port, 0, 0));
+        assert!(!is_swd_safe_afrl(bad_port, 0, 0));
+        assert!(!is_swd_safe_afrh(bad_port, 0, 0));
         assert!(!is_swd_safe_bsrr(bad_port, 0));
         assert!(!is_swd_safe_bsrr(bad_port, 1));
     }
@@ -239,6 +243,8 @@ fn validated_peripheral_configs_match_hardware_equations() {
 
 #[test]
 fn flash_and_usart_guard_constants_are_derived_and_complete() {
+    assert_eq!(FLASH_CR, 0x4002_2010);
+    assert_eq!(FLASH_WRPR_ADDR, 0x4002_2020);
     assert_eq!(usart1::ISR_TC, 1 << 6);
     assert_eq!(FLASH_CR_FORBIDDEN_MASK, 0x2230);
     assert_eq!(
@@ -246,6 +252,25 @@ fn flash_and_usart_guard_constants_are_derived_and_complete() {
         flash::CR_LOCK | FLASH_CR_FORBIDDEN_MASK
     );
     assert_eq!(flash::CR_UNSAFE_AFTER_UNLOCK, 0x22b0);
+}
+
+#[test]
+fn hsi_trim_non_overlapping_check_covers_zero_complement_overlap_and_incomplete_pairs() {
+    // Zero has no overlapping bits.
+    assert!(rcc::has_non_overlapping_hsi_trim(0x0000_0000));
+    // Exact complement pairs have no overlapping bits.
+    assert!(rcc::has_non_overlapping_hsi_trim(0x55aa_aa55));
+    assert!(rcc::has_non_overlapping_hsi_trim(0xff00_00ff));
+    assert!(rcc::has_non_overlapping_hsi_trim(0xffff_0000));
+    // Overlapping bits in low and high halfwords are rejected.
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x0001_0001));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x0100_0100));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0xffff_ffff));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x8000_8000));
+    // Incomplete (non-complement) pairs pass the non-overlapping check.
+    assert!(rcc::has_non_overlapping_hsi_trim(0x0000_00ff));
+    assert!(rcc::has_non_overlapping_hsi_trim(0x00ff_0000));
+    assert!(rcc::has_non_overlapping_hsi_trim(0x0001_0002));
 }
 
 #[test]

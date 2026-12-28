@@ -14,11 +14,14 @@
 /// calibration address on HK32F030M.
 #[doc(hidden)]
 #[inline(always)]
-#[allow(clippy::inline_always)] // must stay inlined inside `.ramcode` even in unoptimized builds
+#[expect(
+    clippy::inline_always,
+    reason = "RAM flash programming must not call code in busy flash"
+)]
 #[must_use]
 pub unsafe fn read(addr: u32) -> u32 {
     // SAFETY: caller guarantees `addr` is a valid word-aligned readable register.
-    unsafe { core::ptr::read_volatile(addr as *const u32) }
+    unsafe { core::ptr::without_provenance::<u32>(addr as usize).read_volatile() }
 }
 
 /// Write a 32-bit word-aligned MMIO register.
@@ -32,10 +35,13 @@ pub unsafe fn read(addr: u32) -> u32 {
 /// or SWD pin disablement).
 #[doc(hidden)]
 #[inline(always)]
-#[allow(clippy::inline_always)] // must stay inlined inside `.ramcode` even in unoptimized builds
+#[expect(
+    clippy::inline_always,
+    reason = "RAM flash programming must not call code in busy flash"
+)]
 pub unsafe fn write(addr: u32, value: u32) {
     // SAFETY: caller guarantees `addr` is a valid word-aligned writable register.
-    unsafe { core::ptr::write_volatile(addr as *mut u32, value) }
+    unsafe { core::ptr::without_provenance_mut::<u32>(addr as usize).write_volatile(value) }
 }
 
 /// Read-modify-write a bitfield in a 32-bit MMIO register:

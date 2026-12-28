@@ -9,11 +9,11 @@ pub const FLASH_CTRL_END: u32 = 0x4002_2400;
 /// Flash Option Byte unlock key register (`FLASH_OPTKEYR`, `0x4002_2008`).
 pub const FLASH_OPTKEYR: u32 = 0x4002_2008;
 /// Flash control register (`FLASH_CR`, `0x4002_2010`).
-pub const FLASH_CR: u32 = 0x4002_2010;
+pub const FLASH_CR: u32 = FLASH_CTRL_BASE + flash::CR;
 /// Flash Option Byte status register (`FLASH_OBR`, `0x4002_201C`).
 pub const FLASH_OBR_ADDR: u32 = 0x4002_201c;
 /// Flash write-protection status register (`FLASH_WRPR`, `0x4002_2020`).
-pub const FLASH_WRPR_ADDR: u32 = 0x4002_2020;
+pub const FLASH_WRPR_ADDR: u32 = FLASH_CTRL_BASE + flash::WRPR;
 
 /// Flash controller register offsets and constants.
 pub mod flash {

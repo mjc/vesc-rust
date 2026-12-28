@@ -11,8 +11,11 @@ use crate::regs::{BaudDivider, FLASH_CTRL_BASE, RCC_BASE, SysTickReload, flash, 
 /// Zero-sized proof that the HK32F030M system clock (`HCLK = PCLK`) is running
 /// on 32 MHz HSI (`RCC_CFGR.SWS` verified) with 2 conservative flash wait states.
 ///
-/// Factory HSI trim (`0x1FFF_F820`) is applied when its complement check
-/// passes; otherwise the reset default `HSITRIM` value is retained.
+/// Factory HSI trim (`0x1FFF_F820`) is applied when its two halfwords have
+/// no overlapping set bits (`trim & (trim >> 16) == 0`); otherwise the reset
+/// default `HSITRIM` value is retained. This preserves the current verified
+/// hardware behavior until vendor silicon encoding is confirmed (an exact
+/// complement check would be `(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
 ///
 /// Required by [`Self::start_millisecond_tick`], [`Self::start_uart1`], and
 /// [`Self::start_pwm100hz`] so baud rates and timer periods cannot be
@@ -150,9 +153,12 @@ pub fn enable_clocks(ahb: AhbClocks, apb2: Apb2Clocks) {
 /// - **Wait states:** HK32F030M datasheet specifies 1 wait state at 32 MHz;
 ///   this crate keeps 2 wait states as a conservative margin until silicon
 ///   timing (including bitbanged WS2812 pulses) is re-characterized.
-/// - **Calibration fallback:** If the factory trim word at `0x1FFF_F820` fails
-///   its complement check (`trim & (trim >> 16) != 0`), the reset default
-///   `HSITRIM` value is retained (untrimmed nominal 32 MHz HSI).
+/// - **Calibration fallback:** If the factory trim word at `0x1FFF_F820` has
+///   overlapping set bits across its low and high halfwords
+///   (`!rcc::has_non_overlapping_hsi_trim(trim)`), the reset default `HSITRIM`
+///   value is retained (untrimmed nominal 32 MHz HSI). This preserves current
+///   verified hardware behavior until vendor silicon encoding is confirmed; an
+///   exact complement check would be `(trim ^ (trim >> 16)) & 0xffff == 0xffff`.
 /// - **Verification:** Explicitly sets `RCC_CR.HSION`, waits for `HSIRDY`,
 ///   selects HSI with `/1` prescalers, and waits until `RCC_CFGR.SWS` confirms
 ///   HSI is the active system clock.
@@ -166,7 +172,7 @@ pub fn init_hsi32() -> Hsi32Clocks {
             flash::FLASH_ACR_LATENCY_2WS,
         );
         let trim = read(HSI_TRIM_ADDR);
-        if trim & (trim >> 16) == 0 {
+        if rcc::has_non_overlapping_hsi_trim(trim) {
             modify(
                 RCC_BASE + rcc::CR,
                 rcc::CR_HSITRIM_MASK,

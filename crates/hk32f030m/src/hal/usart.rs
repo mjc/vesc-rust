@@ -89,14 +89,9 @@ impl Uart1Ready {
     /// forever. Recovery-sensitive callers should poll [`Self::try_write_byte`]
     /// with a deadline instead.
     #[inline(never)]
-    #[allow(clippy::unused_self)] // typestate token proves USART1 init
     pub fn write_bytes(&self, bytes: &[u8]) {
         for &b in bytes {
-            // SAFETY: polling `USART1_ISR.TXE` and writing `USART1_TDR`.
-            unsafe {
-                while read(USART1_BASE + usart1::ISR) & usart1::ISR_TXE == 0 {}
-                write(USART1_BASE + usart1::TDR, u32::from(b));
-            }
+            while !self.try_write_byte(b) {}
         }
     }
 

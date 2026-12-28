@@ -71,8 +71,7 @@ impl IwdgReload {
     /// Panics if `ticks > 0x0FFF`.
     #[must_use]
     pub const fn new(ticks: u16) -> Self {
-        assert!(ticks <= iwdg::MAX_RELOAD, "IWDG_RLR must fit in 12 bits");
-        Self(ticks)
+        Self::try_new(ticks).expect("IWDG_RLR must fit in 12 bits")
     }
 
     /// Fallible constructor for runtime-computed watchdog reload values.
@@ -143,13 +142,16 @@ pub mod tim1 {
     /// `TIM1_BDTR.MOE`: main output enable (bit 15).
     pub const BDTR_MOE: u32 = 1 << 15;
 
+    const fn clamp_percent(duty_pct: u16) -> u32 {
+        if duty_pct > 100 { 100 } else { duty_pct as u32 }
+    }
+
     /// Convert a `0..=100` percentage into a true full-range PWM-mode-2
     /// `TIM1_CCR2` compare value (`10_000` = 0% active, `0` = 100% active).
     #[inline]
     #[must_use]
     pub const fn duty_to_ccr2_full_range(duty_pct: u16) -> u32 {
-        let clamped = if duty_pct > 100 { 100 } else { duty_pct } as u32;
-        FULL_PERIOD_TICKS - clamped * 100
+        FULL_PERIOD_TICKS - clamp_percent(duty_pct) * 100
     }
 
     /// Convert a `0..=100` headlight brightness percentage into Floatwheel's
@@ -162,12 +164,7 @@ pub mod tim1 {
     #[inline]
     #[must_use]
     pub const fn duty_to_ccr2(duty_pct: u16) -> u32 {
-        let clamped = if duty_pct > 100 { 100 } else { duty_pct } as u32;
-        if clamped == 0 {
-            PERIOD_100HZ
-        } else {
-            PERIOD_100HZ - clamped * 99
-        }
+        PERIOD_100HZ - clamp_percent(duty_pct) * 99
     }
 }
 
@@ -227,10 +224,7 @@ impl BaudDivider {
     /// Panics if `baud == 0` or the rounded divider falls outside `16..=65535`.
     #[must_use]
     pub const fn from_pclk(pclk_hz: u32, baud: u32) -> Self {
-        let Some(div) = Self::try_from_pclk(pclk_hz, baud) else {
-            panic!("USART baud divider out of 16..=65535 range");
-        };
-        div
+        Self::try_from_pclk(pclk_hz, baud).expect("USART baud divider out of 16..=65535 range")
     }
 
     /// Fallible rounded `USART1_BRR` calculation for `(pclk_hz, baud)`.
@@ -284,10 +278,8 @@ impl SysTickReload {
     /// `tick_hz`, `sysclk_hz < 2 * tick_hz`, or the reload exceeds 24 bits.
     #[must_use]
     pub const fn from_hz(sysclk_hz: u32, tick_hz: u32) -> Self {
-        let Some(reload) = Self::try_from_hz(sysclk_hz, tick_hz) else {
-            panic!("SysTick reload invalid (check non-zero exact divisor and 24-bit range)");
-        };
-        reload
+        Self::try_from_hz(sysclk_hz, tick_hz)
+            .expect("SysTick reload invalid (check non-zero exact divisor and 24-bit range)")
     }
 
     /// Fallible exact `SYST_RVR` calculation for `(sysclk_hz, tick_hz)`.

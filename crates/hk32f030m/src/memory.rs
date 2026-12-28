@@ -11,8 +11,9 @@ const FLASH_SIZE_U32: u32 = 16_384;
 pub const FLASH_SIZE: usize = FLASH_SIZE_U32 as usize;
 /// Exclusive end address of the 16 KiB main flash (`0x0800_4000`).
 pub const FLASH_END: u32 = FLASH_BASE + FLASH_SIZE_U32;
+const PAGE_SIZE_U32: u32 = 128;
 /// Size of one HK32F030M flash erase/program page (128 bytes).
-pub const PAGE_SIZE: usize = 128;
+pub const PAGE_SIZE: usize = PAGE_SIZE_U32 as usize;
 
 /// Start of on-chip 2 KiB SRAM (`0x2000_0000`).
 pub const SRAM_BASE: u32 = 0x2000_0000;
@@ -67,18 +68,14 @@ impl MainFlashPage {
     /// lies completely within main flash without arithmetic overflow.
     #[must_use]
     pub const fn try_new(address: u32) -> Option<Self> {
-        #[allow(clippy::cast_possible_truncation)]
-        let page_size = PAGE_SIZE as u32;
         const {
-            assert!(PAGE_SIZE.is_power_of_two());
+            assert!(PAGE_SIZE_U32.is_power_of_two());
+            assert!(PAGE_SIZE_U32 <= FLASH_SIZE_U32);
         }
-        if address & (page_size - 1) != 0 {
-            return None;
-        }
-        let Some(end) = address.checked_add(page_size) else {
-            return None;
-        };
-        if address < FLASH_BASE || end > FLASH_END {
+        if address < FLASH_BASE
+            || address > FLASH_END - PAGE_SIZE_U32
+            || !address.is_multiple_of(PAGE_SIZE_U32)
+        {
             return None;
         }
         Some(Self(address))

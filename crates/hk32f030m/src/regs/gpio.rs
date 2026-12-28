@@ -434,20 +434,20 @@ pub const fn swd_afrh_mask(port: u32) -> u32 {
     }
 }
 
-/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in a 2-bit GPIO register.
+/// Returns `true` if `port` is valid and `(clear, set)` leaves protected SWD pins untouched in a 2-bit GPIO register.
 #[must_use]
 pub const fn is_swd_safe_2bit(port: u32, clear: u32, set: u32) -> bool {
-    ((clear | set) & swd_2bit_mask(port)) == 0
+    is_valid_gpio_port(port) && ((clear | set) & swd_2bit_mask(port)) == 0
 }
 
-/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in a
+/// Returns `true` if `port` is valid and `(clear, set)` leaves protected SWD pins untouched in a
 /// low-half 1-bit GPIO register (`OTYPER`, `BRR`, or the `0..=15` set half of `BSRR`).
 ///
 /// For full 32-bit `GPIOx_BSRR` writes covering both set (`0..=15`) and reset
 /// (`16..=31`) halves, use [`is_swd_safe_bsrr`].
 #[must_use]
 pub const fn is_swd_safe_1bit(port: u32, clear: u32, set: u32) -> bool {
-    ((clear | set) & swd_1bit_mask(port)) == 0
+    is_valid_gpio_port(port) && ((clear | set) & swd_1bit_mask(port)) == 0
 }
 
 /// Returns `true` if `port` is a valid HK32F030M GPIO base (`GPIOA..=GPIOD`)
@@ -462,16 +462,16 @@ pub const fn is_swd_safe_bsrr(port: u32, bsrr: u32) -> bool {
     (combined & swd_1bit_mask(port)) == 0
 }
 
-/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRL`.
+/// Returns `true` if `port` is valid and `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRL`.
 #[must_use]
 pub const fn is_swd_safe_afrl(port: u32, clear: u32, set: u32) -> bool {
-    ((clear | set) & swd_afrl_mask(port)) == 0
+    is_valid_gpio_port(port) && ((clear | set) & swd_afrl_mask(port)) == 0
 }
 
-/// Returns `true` if `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRH`.
+/// Returns `true` if `port` is valid and `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRH`.
 #[must_use]
 pub const fn is_swd_safe_afrh(port: u32, clear: u32, set: u32) -> bool {
-    ((clear | set) & swd_afrh_mask(port)) == 0
+    is_valid_gpio_port(port) && ((clear | set) & swd_afrh_mask(port)) == 0
 }
 
 /// Compile-time validated GPIO pin bound to a specific port base (`GPIOA..=GPIOD`)
@@ -642,10 +642,7 @@ impl RegisterUpdate {
     /// Panics if `set` contains bits outside `clear`.
     #[must_use]
     pub const fn new(clear: u32, set: u32) -> Self {
-        let Some(update) = Self::try_new(clear, set) else {
-            panic!("set bits must be contained within field clear mask");
-        };
-        update
+        Self::try_new(clear, set).expect("set bits must be contained within field clear mask")
     }
 
     /// Fallible constructor returning `None` if `set` contains bits outside `clear`.
