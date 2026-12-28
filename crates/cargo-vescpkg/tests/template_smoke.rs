@@ -116,6 +116,12 @@ fn all_generated_templates_test_audit_size_and_inspect_standalone() {
             archive_path.display()
         );
 
+        if template == "monitor" {
+            let archive = cargo_vescpkg::package::Package::read(&archive_path).unwrap();
+            let ui = fs::read_to_string(pkg_dir.join("package/ui.qml")).unwrap();
+            assert_eq!(archive.qml_app_ui.unwrap().source().trim(), ui.trim());
+        }
+
         // 3. Run explicit `audit` alias against the package (strict builtins + panic check).
         run_checked(
             Command::new(&bin)

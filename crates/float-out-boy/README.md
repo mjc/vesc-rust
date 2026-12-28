@@ -27,12 +27,17 @@ $ cargo vesc test -p float-out-boy app_data_normal_algorithm_trace_matches_float
 $ cargo vesc test -p float-out-boy float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas
 ```
 
-Run the full host-side package test suite with `cargo test -p float-out-boy`.
+Run the full host-side package test suite with `cargo vesc test -p float-out-boy`.
 For the package companion CLI's current command surface, use:
 
 ```console
 $ cargo vescpkg --local fob --help
 ```
+
+See the [package build guide](../../docs/package-flow.md),
+[command reference](../../docs/cargo-vescpkg-command.md),
+[shell completions](../../docs/completions.md), and
+[VS Code setup](../../docs/vscode.md) for the shared workflow.
 
 ## Device work
 

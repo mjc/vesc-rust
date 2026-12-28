@@ -12,6 +12,11 @@ cargo vesc test -p keel --lib tests::braking
 cargo vesc --local keel --help
 ```
 
+See the [package build guide](../../docs/package-flow.md),
+[command reference](../../docs/cargo-vescpkg-command.md),
+[shell completions](../../docs/completions.md), and
+[VS Code setup](../../docs/vscode.md) for the shared workflow.
+
 The build prints the archive path, so `$archive` works with a custom
 `CARGO_TARGET_DIR`. For companion commands beyond help, use
 [`cargo vescpkg --local keel`](../../docs/package-commands.md). It runs

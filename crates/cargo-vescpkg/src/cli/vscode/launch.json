@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "VESC: Debug host package tests",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["test", "--no-run"]
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {},
+      "terminal": "integrated"
+    }
+  ]
+}

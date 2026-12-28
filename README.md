@@ -56,25 +56,31 @@ The Floatwheel LCM firmware, simulator, flasher and VESC bridge live in
 
 ## Write your own package
 
-To use both commands outside this checkout, install them once from its root.
+Install both Cargo commands once. To install from Git without a checkout, run
 
 ```sh
-cargo install --locked --path crates/cargo-vescpkg
+cargo install --locked --git https://github.com/mjc/vesc-rust cargo-vescpkg
 ```
 
-From your projects directory, create a standalone package with the SDK
-revision you want to use.
+If you already have this checkout, use
+`cargo install --locked --path crates/cargo-vescpkg` from its root.
+You also need the Rust and Arm tools listed by `cargo vesc doctor`.
+
+From your projects directory, create and build a monitor.
 
 ```sh
-cargo vescpkg new my-monitor --template monitor \\
-  --sdk-git https://github.com/mjc/vesc-rust --sdk-rev 12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db
+cargo vesc new my-monitor --template monitor
 cd my-monitor
 cargo test
 cargo vesc build
 ```
 
-The other templates are `minimal` and `worker`. See the
-[package build guide](docs/package-flow.md), [UI and assets](docs/package-ui.md)
+Edit `gauge_voltage` in `src/main.rs` to calibrate the reading. Change the
+display in `package/ui.qml`. The starter pins the SDK to a Git revision.
+To work against a local SDK, pass `--sdk-path <checkout>` when creating it.
+
+See [package setup and SDK upgrades](docs/package-flow.md#start-a-package),
+[VS Code tasks and debugging](docs/vscode.md), [UI and assets](docs/package-ui.md)
 and [SDK compatibility](docs/sdk-compatibility.md).
 
 **Deploying replaces the installed package.** Read the
@@ -85,9 +91,14 @@ over USB or BLE.
 
 - `cargo vesc --help` lists the offline package commands. `cargo vesc test`
   forwards its arguments to `cargo test`, including repeated `-p` options.
+- `cargo vesc --version` prints the short command's version. Use
+  [shell completions](docs/completions.md) for either binary.
 - `cargo vescpkg --help` covers package creation, deployment and device access.
   For [package companions](docs/package-commands.md), try
   `cargo vesc --local fob --help`.
+- `cargo vescpkg lisp --usb` opens a [LispBM prompt](docs/lisp.md) on the controller.
+- [Package size reports](docs/package-size.md) show the ELF and largest symbols.
+  [Optional dependency checks](docs/dependency-checks.md) run in a separate devenv profile.
 - `cargo xtask check` runs the standard contributor checks. Use
   `cargo xtask check-full` for the extended suite or `cargo xtask --help`
   to list individual tasks.

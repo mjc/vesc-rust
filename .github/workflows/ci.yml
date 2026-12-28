@@ -64,3 +64,38 @@ jobs:
           cargo install cargo-nextest --locked
       - name: Run full verification gates
         run: cargo xtask check-full
+
+  network-upgrade:
+    name: Installed CLI and real SDK upgrade
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y gcc-arm-none-eabi libnewlib-arm-none-eabi libclang-dev libdbus-1-dev pkg-config
+      - name: Install Rust 1.101.0
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: thumbv7em-none-eabihf
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Cargo binary utilities
+        run: cargo install cargo-binutils --locked
+      - name: Install both CLI binaries from this revision
+        run: cargo install --git "https://github.com/${GITHUB_REPOSITORY}" --rev "$GITHUB_SHA" --locked cargo-vescpkg --bins
+      - name: Run installed CLIs outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          cargo vescpkg --version
+          cargo vesc --version
+          cargo vesc new installed-monitor --template monitor
+      - name: Build the standalone monitor with the installed commands
+        working-directory: ${{ runner.temp }}/installed-monitor
+        run: |
+          cargo test
+          archive=$(cargo vesc build --compression fast)
+          cargo vesc inspect "$archive"
+      - name: Exercise and repeat the real SDK upgrade
+        run: cargo test --locked -p cargo-vescpkg --test vesc_cli -- --ignored upgrade_real_sdk_preserves_monitor_and_packaged_qml

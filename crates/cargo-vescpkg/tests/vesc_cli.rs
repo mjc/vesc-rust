@@ -368,7 +368,7 @@ fn test_lib_works_without_a_firmware_target() {
 #[ignore = "fetches two pinned SDK revisions and cross-compiles the monitor"]
 fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
     const OLD: &str = "7ea65f65a7576cece9f3f693aa7fbe5f51a1e5be";
-    const NEW: &str = "12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db";
+    const NEW: &str = "7848d4b0c6f63abd6dae9bc121d858739ab70da7";
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("my-monitor");
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-vescpkg"))
@@ -394,14 +394,14 @@ fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
     let manifest = project.join("Cargo.toml");
     let qml = project.join("package/ui.qml");
     let original = fs::read_to_string(&source).unwrap();
-    let edited = original
-        .replace("saturating_add(1)", "saturating_add(2)")
-        .replace("status.queries, 1", "status.queries, 2");
+    let edited = original.replace("50.4", "51.4");
     assert_ne!(original, edited);
     fs::write(&source, &edited).unwrap();
-    let ui = "import QtQuick 2.15\nItem { property string title: \"My monitor\" }\n";
-    fs::write(&qml, ui).unwrap();
-    for rev in [OLD, NEW] {
+    let existing_ui = fs::read_to_string(&qml).unwrap();
+    let ui = existing_ui.replace("Drive monitor", "My monitor");
+    assert_ne!(existing_ui, ui);
+    fs::write(&qml, &ui).unwrap();
+    for rev in [OLD, NEW, NEW] {
         if rev == NEW {
             let toml = fs::read_to_string(&manifest).unwrap().replace(OLD, NEW);
             fs::write(&manifest, toml).unwrap();
