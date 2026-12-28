@@ -4,9 +4,27 @@ dir = "target/nextest"
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+# Serialize tests that invoke Cargo against the workspace target directory to avoid
+# `.cargo-lock` contention (e.g., `independence` waiting ~48s behind `replacement`).
+[test-groups.workspace-cargo]
+max-threads = 1
+
+# Limit concurrent isolated nested Cargo builds so they do not oversubscribe CPU cores.
+[test-groups.nested-cargo]
+max-threads = 2
+
 # Integration tests that invoke nested Cargo release/template builds take longer than unit tests.
+# Give them high priority so they start immediately instead of trailing at the end of the suite.
 [[profile.default.overrides]]
-filter = '(package(cargo-vescpkg) & (binary(package_release_build) | binary(template_smoke))) | (package(vescpkg-keel) & (binary(keel_release_build) | binary(replacement) | binary(independence)))'
+filter = '(package(cargo-vescpkg) & (binary(package_release_build) | binary(template_smoke))) | (package(vescpkg-keel) & binary(keel_release_build))'
+priority = 100
+test-group = "nested-cargo"
+slow-timeout = { period = "180s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = 'package(vescpkg-keel) & (binary(replacement) | binary(independence))'
+priority = 100
+test-group = "workspace-cargo"
 slow-timeout = { period = "180s", terminate-after = 2 }
 
 # Hardware-in-the-loop only (`hil` feature + `#[ignore]`; run with

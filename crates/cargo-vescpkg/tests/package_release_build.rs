@@ -103,19 +103,31 @@ fn build_script_rebuilds_vescpkg_when_assets_sources_or_local_deps_change() {
     // Reuse workspace Cargo.lock so offline resolution needs no network access.
     fs::copy(root.join("Cargo.lock"), ws.join("Cargo.lock")).expect("copy Cargo.lock");
 
-    // Use explicit `--target-dir` flag (without CARGO_TARGET_DIR env) to verify CLI flag resolution.
-    let cli_target_dir = ws.join("cli-target");
+    // Persist the Cargo target cache under the workspace target dir so unchanged
+    // build-script dependencies are reused across runs, while keeping explicit
+    // `--target-dir` flag resolution (without CARGO_TARGET_DIR env) under test.
+    let workspace_target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|p| if p.is_absolute() { p } else { root.join(p) })
+        .unwrap_or_else(|| root.join("target"));
+    let cli_target_dir = workspace_target.join("test-cache/package-release-build");
+    fs::create_dir_all(&cli_target_dir).expect("create package release build target cache");
+    let pkg_dir = cli_target_dir.join("vescpkg/Incr-App-0.1.0");
+    if pkg_dir.exists() {
+        fs::remove_dir_all(&pkg_dir).expect("clear stale Incr-App archive");
+    }
     let run_cli_build = |cwd: &Path| {
         Command::new(env!("CARGO"))
             .current_dir(cwd)
             .env_remove("CARGO_TARGET_DIR")
+            .env("VESCPKG_BUILD_COMPRESSION", "fast")
             .args(["build", "--offline", "--release", "--target-dir"])
             .arg(&cli_target_dir)
             .output()
             .expect("run incremental cargo build")
     };
 
-    let pkg_path = cli_target_dir.join("vescpkg/Incr-App-0.1.0/Incr-App-0.1.0.vescpkg");
+    let pkg_path = pkg_dir.join("Incr-App-0.1.0.vescpkg");
 
     // 1. Clean build from crate dir with explicit `--target-dir`.
     let out1 = run_cli_build(&ws.join("app"));

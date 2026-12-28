@@ -1,8 +1,25 @@
 //! End-to-end flat-image rejection.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+fn fixture_target_dir(key: &str) -> PathBuf {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let target_root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|p| if p.is_absolute() { p } else { root.join(p) })
+        .unwrap_or_else(|| root.join("target"));
+    let dir = target_root.join("test-cache/relocation-contract").join(key);
+    fs::create_dir_all(&dir).expect("create relocation contract target cache");
+    let _ = fs::remove_file(dir.join("thumbv7em-none-eabihf/release/librelocation_package.elf"));
+    let _ = fs::remove_dir_all(dir.join("vescpkg"));
+    dir
+}
 
 fn run_cargo_vescpkg_with_target(args: &[&str], target_dir: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cargo-vescpkg"))
@@ -34,8 +51,8 @@ fn build_fixture_in_target(feature: Option<&str>, target_dir: &Path) -> Output {
 }
 
 fn build_fixture(feature: Option<&str>) -> Output {
-    let target = tempfile::tempdir().expect("fixture target directory");
-    build_fixture_in_target(feature, target.path())
+    let target = fixture_target_dir(feature.unwrap_or("default"));
+    build_fixture_in_target(feature, &target)
 }
 
 #[test]
@@ -58,8 +75,8 @@ fn rejects_an_unmarked_pic_function_pointer() {
 
 #[test]
 fn builds_and_audits_a_standalone_staticlib_with_valid_loader_entrypoints() {
-    let target = tempfile::tempdir().expect("fixture target directory");
-    let output = build_fixture_in_target(Some("clean"), target.path());
+    let target = fixture_target_dir("clean");
+    let output = build_fixture_in_target(Some("clean"), &target);
 
     assert!(
         output.status.success(),
@@ -67,18 +84,14 @@ fn builds_and_audits_a_standalone_staticlib_with_valid_loader_entrypoints() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let elf = target
-        .path()
-        .join("thumbv7em-none-eabihf/release/librelocation_package.elf");
-    let pkg = target.path().join(
+    let elf = target.join("thumbv7em-none-eabihf/release/librelocation_package.elf");
+    let pkg = target.join(
         "vescpkg/Relocation-rejection-fixture-0.1.0/Relocation-rejection-fixture-0.1.0.vescpkg",
     );
     let elf_arg = elf.to_string_lossy().into_owned();
     let pkg_arg = pkg.to_string_lossy().into_owned();
-    let audit = run_cargo_vescpkg_with_target(
-        &["elf-audit", "--no-builtins", "--elf", &elf_arg],
-        target.path(),
-    );
+    let audit =
+        run_cargo_vescpkg_with_target(&["elf-audit", "--no-builtins", "--elf", &elf_arg], &target);
     assert!(
         audit.status.success(),
         "{}",
@@ -112,8 +125,8 @@ fn builds_and_audits_a_standalone_staticlib_with_valid_loader_entrypoints() {
 
 #[test]
 fn elf_audit_no_builtins_keeps_strict_got_enforcement_for_marked_image_offset() {
-    let target = tempfile::tempdir().expect("fixture target directory");
-    let output = build_fixture_in_target(Some("marked-image-offset"), target.path());
+    let target = fixture_target_dir("marked-image-offset");
+    let output = build_fixture_in_target(Some("marked-image-offset"), &target);
 
     assert!(
         output.status.success(),
@@ -121,14 +134,10 @@ fn elf_audit_no_builtins_keeps_strict_got_enforcement_for_marked_image_offset() 
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let elf = target
-        .path()
-        .join("thumbv7em-none-eabihf/release/librelocation_package.elf");
+    let elf = target.join("thumbv7em-none-eabihf/release/librelocation_package.elf");
     let elf_arg = elf.to_string_lossy().into_owned();
-    let audit = run_cargo_vescpkg_with_target(
-        &["elf-audit", "--no-builtins", "--elf", &elf_arg],
-        target.path(),
-    );
+    let audit =
+        run_cargo_vescpkg_with_target(&["elf-audit", "--no-builtins", "--elf", &elf_arg], &target);
     assert!(
         !audit.status.success(),
         "elf-audit --no-builtins --elf must keep strict writable/GOT enforcement"
@@ -139,18 +148,16 @@ fn elf_audit_no_builtins_keeps_strict_got_enforcement_for_marked_image_offset() 
 
 #[test]
 fn elf_audit_and_build_reject_an_oversized_init_call_chain() {
-    let target = tempfile::tempdir().expect("fixture target directory");
-    let output = build_fixture_in_target(Some("oversized-init-stack"), target.path());
+    let target = fixture_target_dir("oversized-init-stack");
+    let output = build_fixture_in_target(Some("oversized-init-stack"), &target);
 
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("1024-byte package init budget"), "{error}");
 
-    let elf = target
-        .path()
-        .join("thumbv7em-none-eabihf/release/librelocation_package.elf");
+    let elf = target.join("thumbv7em-none-eabihf/release/librelocation_package.elf");
     let elf_arg = elf.to_string_lossy().into_owned();
-    let audit = run_cargo_vescpkg_with_target(&["elf-audit", "--elf", &elf_arg], target.path());
+    let audit = run_cargo_vescpkg_with_target(&["elf-audit", "--elf", &elf_arg], &target);
     assert!(!audit.status.success());
     let audit_error = String::from_utf8_lossy(&audit.stderr);
     assert!(
@@ -161,9 +168,9 @@ fn elf_audit_and_build_reject_an_oversized_init_call_chain() {
 
 #[test]
 fn elf_audit_and_build_reject_explicit_callback_and_undersized_thread_via_stack_audit() {
-    let packet_target = tempfile::tempdir().expect("packet fixture target directory");
+    let packet_target = fixture_target_dir("oversized-packet-stack-audit");
     let packet_output =
-        build_fixture_in_target(Some("oversized-packet-stack-audit"), packet_target.path());
+        build_fixture_in_target(Some("oversized-packet-stack-audit"), &packet_target);
     assert!(!packet_output.status.success());
     let packet_error = String::from_utf8_lossy(&packet_output.stderr);
     assert!(
@@ -171,9 +178,9 @@ fn elf_audit_and_build_reject_explicit_callback_and_undersized_thread_via_stack_
         "{packet_error}"
     );
 
-    let thread_target = tempfile::tempdir().expect("thread fixture target directory");
+    let thread_target = fixture_target_dir("oversized-thread-stack-audit");
     let thread_output =
-        build_fixture_in_target(Some("oversized-thread-stack-audit"), thread_target.path());
+        build_fixture_in_target(Some("oversized-thread-stack-audit"), &thread_target);
     assert!(!thread_output.status.success());
     let thread_error = String::from_utf8_lossy(&thread_output.stderr);
     assert!(

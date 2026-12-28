@@ -8,8 +8,51 @@ use cargo_vescpkg::package_install::{
 };
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+
+fn cargo_vescpkg_bin(root: &Path) -> PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let out = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "--quiet",
+                "-p",
+                "cargo-vescpkg",
+                "--bin",
+                "cargo-vescpkg",
+                "--message-format=json",
+            ])
+            .output()
+            .expect("build cargo-vescpkg binary");
+        assert!(
+            out.status.success(),
+            "failed to build cargo-vescpkg binary:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8 cargo json output");
+        for line in stdout.lines() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if value.get("reason").and_then(serde_json::Value::as_str) == Some("compiler-artifact")
+                && value
+                    .pointer("/target/name")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("cargo-vescpkg")
+                && let Some(exe) = value.get("executable").and_then(serde_json::Value::as_str)
+            {
+                return PathBuf::from(exe);
+            }
+        }
+        panic!("cargo-vescpkg executable path not found in cargo build JSON output");
+    })
+    .clone()
+}
 
 struct Archive {
     bytes: Vec<u8>,
@@ -20,17 +63,14 @@ struct Archive {
 impl Archive {
     fn build(crate_name: &str, name: &'static str) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let output = Command::new(env!("CARGO"))
+        let bin = cargo_vescpkg_bin(&root);
+        let output = Command::new(bin)
             .current_dir(&root)
             .args([
-                "run",
-                "--locked",
-                "-q",
-                "-p",
-                "cargo-vescpkg",
-                "--",
                 "size-report",
                 "--build",
+                "--compression",
+                "fast",
                 "--json",
                 "-p",
                 crate_name,
