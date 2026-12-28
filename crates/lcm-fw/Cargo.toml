@@ -15,11 +15,12 @@ lcm-protocol = { path = "../lcm-protocol" }
 [target.'cfg(target_os = "none")'.dependencies]
 embedded-hal = { version = "1.0", default-features = false }
 
-[target.'cfg(not(target_os = "none"))'.dev-dependencies]
-unicorn-engine = { version = "2.1.5", default-features = false, features = ["arch_arm", "dynamic_linkage"] }
+[target.'cfg(not(target_os = "none"))'.dependencies]
+unicorn-engine = { version = "2.1.5", default-features = false, features = ["arch_arm", "dynamic_linkage"], optional = true }
 
 [features]
 default = []
+emulator = ["dep:unicorn-engine"]
 pintv = []
 xrv = []
 gtv = []
@@ -55,3 +56,8 @@ path = "src/lcm/b.rs"
 required-features = ["pintv"]
 test = false
 bench = false
+
+[[test]]
+name = "emulator"
+path = "tests/emulator.rs"
+required-features = ["emulator"]

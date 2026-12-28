@@ -24,7 +24,7 @@ shutdown, write-protection checks, torn updates, `IWDG`/button fallback, and
 version wraparound) inside `devenv`:
 
 ```sh
-cargo test -p lcm-fw --test emulator
+cargo test -p lcm-fw --features emulator --test emulator
 ```
 
 ## What runs

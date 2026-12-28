@@ -240,7 +240,14 @@ impl SimpleTask {
                 "test-support embedded-hal",
             ],
             Self::DocTest => &["test", "--doc", "--workspace"],
-            Self::DocAll => &["doc", "--workspace", "--all-features", "--no-deps"],
+            Self::DocAll => &[
+                "doc",
+                "--workspace",
+                "--exclude",
+                "lcm-fw",
+                "--all-features",
+                "--no-deps",
+            ],
             Self::PackageOnly => &[
                 "run",
                 "-p",
@@ -492,6 +499,7 @@ fn execute_task(task: Task) -> Result<(), String> {
             print_usage();
             Ok(())
         }
+        Task::Simple(SimpleTask::DocAll) => run_doc_all(&repo_root()?),
         Task::Simple(simple) => cargo_status(&repo_root()?, simple.cargo_args()),
         Task::Check => run_check(&repo_root()?),
         Task::CheckFull => run_check_full(&repo_root()?),
@@ -544,7 +552,12 @@ fn run_check_full(root: &Path) -> Result<(), String> {
     cargo_status(root, SimpleTask::MathTest.cargo_args())?;
     cargo_status(root, SimpleTask::AllocMathTest.cargo_args())?;
     cargo_status(root, SimpleTask::EmbeddedHalTest.cargo_args())?;
-    cargo_status(root, SimpleTask::DocAll.cargo_args())
+    run_doc_all(root)
+}
+
+fn run_doc_all(root: &Path) -> Result<(), String> {
+    cargo_status(root, SimpleTask::DocAll.cargo_args())?;
+    cargo_status(root, &["doc", "-p", "lcm-fw", "--no-deps"])
 }
 
 fn run_clippy(root: &Path) -> Result<(), String> {
@@ -554,12 +567,17 @@ fn run_clippy(root: &Path) -> Result<(), String> {
     let mut args = vec![
         "clippy",
         "--workspace",
+        "--exclude",
+        "lcm-fw",
         "--all-targets",
         "--all-features",
         "--",
     ];
     args.extend_from_slice(CLIPPY_FLAGS);
-    cargo_status(root, &args)
+    cargo_status(root, &args)?;
+    let mut lcm_args = vec!["clippy", "-p", "lcm-fw", "--all-targets", "--"];
+    lcm_args.extend_from_slice(CLIPPY_FLAGS);
+    cargo_status(root, &lcm_args)
 }
 
 fn run_clippy_pedantic(root: &Path) -> Result<(), String> {
