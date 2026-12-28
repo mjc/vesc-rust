@@ -160,7 +160,7 @@ const _: () = {
 /// `USART1` baud rate (`115200` 8N1).
 const USART1_BAUD: u32 = 115_200;
 
-/// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2` brightness (`PB4`).
+/// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2N` brightness (`PB4`).
 pub fn set_headlights(level: i8) {
     // Keep each `GPIOC_BSRR` write in a separate non-inlined function so the
     // static Thumb-1 auditor always sees constant masks without bit 5 (`PC5`).
@@ -284,7 +284,7 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
 
     let clocks = clock::init_hsi32();
 
-    // PB4: TIM1_CH2 (AF3); PB5 (SWCLK) preserved and enforced at compile time.
+    // PB4: TIM1_CH2N (AF3); PB5 (SWCLK) preserved and enforced at compile time.
     gpio.configure_afrl::<GPIOB_BASE, { PB4.afr_mask() }, { PB4.afr(AF_TIM1) }>();
     gpio.configure_moder::<
         GPIOB_BASE,

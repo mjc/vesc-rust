@@ -10,7 +10,8 @@
 //!      UART maintenance mode.
 //! 3. Auto-fallback to the older slot on `RCC_CSR.IWDGRSTF`; otherwise arm
 //!    software `IWDG` (~3 s) when a fallback slot exists.
-//! 4. Lock `GPIOA..D` via `GPIOx_LCKR` and bootload the selected slot.
+//! 4. Lock `GPIOA`/`GPIOB` via `GPIOx_LCKR` (attempting `GPIOC`/`GPIOD` where
+//!    supported) and bootload the selected slot.
 
 #![cfg_attr(target_os = "none", no_std, no_main)]
 

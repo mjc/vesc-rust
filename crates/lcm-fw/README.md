@@ -108,10 +108,13 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
    and emits the 48-byte completion frame three times (10 ms apart). With
    `bench-ota`, a short ~3 s boot poll window runs automatically on normal
    boots and `BENCH_REBOOT_FRAME` triggers `SYSRESETREQ`.
-6. **Lockdown**: before jumping to an app slot, the loader locks `GPIOA..D`
-   with `GPIOx_LCKR` so pin directions, pulls, and alternate functions stay
-   frozen until reset. The loader never touches Option Bytes
-   (`0x1FFF_F800..0x1FFF_F818`, `FLASH_OPTKEYR`, or `FLASH_CR` bits `0x2230`).
+6. **Lockdown**: before jumping to an app slot, the loader locks `GPIOA` and
+   `GPIOB` with `GPIOx_LCKR` (confirming `LCKK` on the second read; failing
+   closed if either fails) and attempts `GPIOC`/`GPIOD` when clocked (the
+   HK32F030M vendor driver restricts `GPIO_PinLockConfig` to ports A/B, so
+   static auditing remains mandatory for `GPIOC`/`GPIOD` incl. `PD5` SWDIO).
+   The loader never touches Option Bytes (`0x1FFF_F800..0x1FFF_F818`,
+   `FLASH_OPTKEYR`, or `FLASH_CR` bits `0x2230`).
 
 ## Runtime behavior
 

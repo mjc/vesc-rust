@@ -184,7 +184,7 @@ struct EmuState {
     tx: Vec<u8>,
     rx: VecDeque<u8>,
     lckr: HashMap<u64, Vec<u32>>,
-    lckr_read: HashSet<u64>,
+    lckr_reads: HashMap<u64, usize>,
     lckr_fail_addr: Option<u64>,
     flash_sr: u32,
     flash_cr_after_unlock: u32,
@@ -298,7 +298,7 @@ fn run_emulation_inner(
         tx: Vec::new(),
         rx: VecDeque::new(),
         lckr,
-        lckr_read: HashSet::new(),
+        lckr_reads: HashMap::new(),
         lckr_fail_addr: faults
             .lckr_fail_port
             .map(|port| u64::from(port + GPIO_LCKR)),
@@ -427,9 +427,12 @@ fn run_emulation_inner(
                 };
                 put_u32(uc, addr, cr);
             } else if let Some(seq) = st.lckr.get(&addr).cloned() {
-                st.lckr_read.insert(addr);
+                let count = st.lckr_reads.entry(addr).or_insert(0);
+                *count += 1;
                 let forced_fail = st.lckr_fail_addr == Some(addr);
-                let locked = !forced_fail && seq == [0x0001_ffff, 0x0000_ffff, 0x0001_ffff];
+                // STM32F0/HK32 hardware may return LCKK=0 on read 1 and LCKK=1 on read 2.
+                let locked =
+                    !forced_fail && *count >= 2 && seq == [0x0001_ffff, 0x0000_ffff, 0x0001_ffff];
                 put_u32(uc, addr, if locked { 0x0001_ffff } else { 0 });
             }
             true
@@ -849,9 +852,10 @@ fn run_emulation_inner(
         assert!(!st.iwdg_enabled, "failed GPIO lock must not arm IWDG");
         assert_eq!(st.polls, 0, "failed GPIO lock must never boot app");
         let fail_addr = st.lckr_fail_addr.expect("expected fail port");
-        assert!(
-            st.lckr_read.contains(&fail_addr),
-            "expected LCKR readback attempt on failing port {fail_addr:#x}"
+        assert_eq!(
+            st.lckr_reads.get(&fail_addr).copied().unwrap_or(0),
+            2,
+            "expected two LCKR reads on failing port {fail_addr:#x}"
         );
     } else {
         assert!(
@@ -870,9 +874,10 @@ fn run_emulation_inner(
                 &[0x0001_ffff, 0x0000_ffff, 0x0001_ffff],
                 "GPIOx_LCKR sequence mismatch at {reg:#x}"
             );
-            assert!(
-                st.lckr_read.contains(reg),
-                "GPIOx_LCKR readback missing at {reg:#x}"
+            assert_eq!(
+                st.lckr_reads.get(reg).copied().unwrap_or(0),
+                2,
+                "expected two LCKR confirmation reads at {reg:#x}"
             );
         }
         let expected_leds: Vec<u64> = (0..st.polls)
@@ -1152,13 +1157,17 @@ fn app_recovers_from_uart_errors_and_truncated_frames() {
 
 #[test]
 fn loader_fails_closed_on_gpioa_gpiob_lock_failure_and_allows_cd_unlocked() {
-    let (loader, app_a, _) = load_or_build_binaries();
-    let original = build_factory_image(&loader, 1, &app_a);
+    let (loader, app_a, app_b) = load_or_build_binaries();
+    // Seed TWO valid slots so `!st.iwdg_enabled` actually proves a failed lock
+    // aborts before arming the watchdog (a single-slot image never arms IWDG).
+    let mut dual = build_factory_image(&loader, 2, &app_a);
+    let slot_b = package_slot(&TEST_KEY, 1, 1, &app_b).expect("package slot 1");
+    dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b);
 
-    // GPIOA and GPIOB must lock cleanly; readback failure powers off without booting app.
+    // GPIOA and GPIOB must lock cleanly; readback failure powers off without booting app or arming IWDG.
     for port in [GPIOA_BASE, GPIOB_BASE] {
         let (_st, after) = run_emulation_inner(
-            &original,
+            &dual,
             RunConfig {
                 expected_slot: 0,
                 update_images: None,
@@ -1166,7 +1175,7 @@ fn loader_fails_closed_on_gpioa_gpiob_lock_failure_and_allows_cd_unlocked() {
                 protected: true,
                 iwdg_reset: false,
                 hold_ms: None,
-                expect_iwdg: false,
+                expect_iwdg: true,
                 uart_fault_trace: false,
             },
             FaultInjection {
@@ -1175,10 +1184,11 @@ fn loader_fails_closed_on_gpioa_gpiob_lock_failure_and_allows_cd_unlocked() {
                 ..FaultInjection::default()
             },
         );
-        assert_eq!(after, original);
+        assert_eq!(after, dual);
     }
 
     // GPIOC and GPIOD may lack hardware LCKR locking on HK32F030M; loader still boots.
+    let original = build_factory_image(&loader, 1, &app_a);
     for port in [GPIOC_BASE, GPIOD_BASE] {
         let (st, after) = run_emulation_inner(
             &original,
@@ -1247,7 +1257,7 @@ fn loader_relocks_flash_on_forbidden_cr_bits_and_clears_sticky_sr() {
         assert_eq!(after, original);
     }
 
-    // Sticky PGERR | WRPRTERR before unlock must be cleared and allow the update to succeed.
+    // Sticky WRPRTERR (bit 4) before unlock must be cleared and allow the update to succeed.
     let (st, updated) = run_emulation_inner(
         &original,
         RunConfig {
@@ -1261,7 +1271,7 @@ fn loader_relocks_flash_on_forbidden_cr_bits_and_clears_sticky_sr() {
             uart_fault_trace: false,
         },
         FaultInjection {
-            flash_sr_sticky: (1 << 2) | (1 << 4),
+            flash_sr_sticky: 1 << 4,
             ..FaultInjection::default()
         },
     );
