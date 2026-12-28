@@ -4,6 +4,17 @@
 //! [`crate::flash_ramcode!`] can expand inside bootloader crates; application
 //! code must use the typed HAL wrappers instead of calling them directly.
 
+/// Convert a 32-bit physical address to `usize` on 32-bit targets without `as`.
+///
+/// Exported solely for [`crate::flash_ramcode!`] and 32-bit bare-metal callers.
+#[doc(hidden)]
+#[cfg(target_pointer_width = "32")]
+#[inline]
+#[must_use]
+pub const fn addr_to_usize(addr: u32) -> usize {
+    usize::from_ne_bytes(addr.to_ne_bytes())
+}
+
 /// Read a 32-bit word-aligned MMIO register.
 ///
 /// Exported solely for [`crate::flash_ramcode!`].
@@ -21,7 +32,10 @@
 #[must_use]
 pub unsafe fn read(addr: u32) -> u32 {
     // SAFETY: caller guarantees `addr` is a valid word-aligned readable register.
-    unsafe { core::ptr::without_provenance::<u32>(addr as usize).read_volatile() }
+    unsafe {
+        core::ptr::without_provenance::<u32>(usize::from_ne_bytes(addr.to_ne_bytes()))
+            .read_volatile()
+    }
 }
 
 /// Write a 32-bit word-aligned MMIO register.
@@ -41,7 +55,10 @@ pub unsafe fn read(addr: u32) -> u32 {
 )]
 pub unsafe fn write(addr: u32, value: u32) {
     // SAFETY: caller guarantees `addr` is a valid word-aligned writable register.
-    unsafe { core::ptr::without_provenance_mut::<u32>(addr as usize).write_volatile(value) }
+    unsafe {
+        core::ptr::without_provenance_mut::<u32>(usize::from_ne_bytes(addr.to_ne_bytes()))
+            .write_volatile(value);
+    }
 }
 
 /// Read-modify-write a bitfield in a 32-bit MMIO register:

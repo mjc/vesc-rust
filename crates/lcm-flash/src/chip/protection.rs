@@ -58,19 +58,15 @@ impl fmt::Display for WriteProtection {
 }
 
 #[inline]
-#[allow(clippy::cast_possible_truncation)]
 const fn option_byte(word: u32, shift: u32) -> u8 {
-    ((word >> shift) & 0xff) as u8
+    (word >> shift).to_le_bytes()[0]
 }
 
 /// Extract a complemented option byte (`[15:8]` = bitwise NOT of `[7:0]`).
 #[inline]
-#[allow(clippy::cast_possible_truncation)]
 #[must_use]
 pub const fn split_complement_byte(word: u32, shift: u32) -> (u8, bool) {
-    let half = ((word >> shift) & 0xffff) as u16;
-    let val = (half & 0xff) as u8;
-    let inv = (half >> 8) as u8;
+    let [val, inv, ..] = (word >> shift).to_le_bytes();
     (val, val == !inv)
 }
 

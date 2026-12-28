@@ -9,6 +9,16 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss
+    )
+)]
 
 #[cfg(target_os = "none")]
 fn main() {}
@@ -350,7 +360,8 @@ Commands:
             };
             body[21..23].copy_from_slice(&signed_duty_permille.to_be_bytes());
             body[23..27].copy_from_slice(&self.erpm.to_be_bytes());
-            let dv_i16 = i16::try_from(self.decivolts.min(i16::MAX as u16)).unwrap_or(i16::MAX);
+            let dv_i16 =
+                i16::try_from(self.decivolts.min(i16::MAX.cast_unsigned())).unwrap_or(i16::MAX);
             body[27..29].copy_from_slice(&dv_i16.to_be_bytes());
             body[53] = self.fault;
             let sealed = seal_short_frame(&mut frame);
@@ -549,7 +560,7 @@ Commands:
         let dv = raw
             .parse::<u16>()
             .map_err(|_| format!("invalid voltage '{raw}' (expected 1..=32767 dV)"))?;
-        if dv == 0 || dv > i16::MAX as u16 {
+        if dv == 0 || dv > i16::MAX.cast_unsigned() {
             return Err(format!("voltage {dv} out of range (expected 1..=32767 dV)"));
         }
         Ok(dv)

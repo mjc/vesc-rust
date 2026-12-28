@@ -152,7 +152,7 @@ macro_rules! flash_ramcode {
                             let p = data.as_ptr().add(offset);
                             let word = u16::from_le_bytes([*p, *p.add(1)]);
                             core::ptr::without_provenance_mut::<u16>(
-                                (dest as usize).wrapping_add(offset),
+                                $crate::hal::mmio::addr_to_usize(dest).wrapping_add(offset),
                             )
                             .write_volatile(word);
                             wait_idle();
@@ -174,7 +174,7 @@ macro_rules! flash_ramcode {
             if !unsafe { __hk32_program_ramcode(ready, page, data) } {
                 return false;
             }
-            let dest = page.address() as usize;
+            let dest = $crate::hal::mmio::addr_to_usize(page.address());
             data.iter().enumerate().all(|(i, byte)| {
                 // SAFETY: programming finished and the target page is readable.
                 unsafe { core::ptr::without_provenance::<u8>(dest + i).read_volatile() == *byte }

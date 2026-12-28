@@ -191,7 +191,7 @@ fn verify_fixed_frame<const FRAME_LEN: usize, const PAYLOAD_LEN: usize>(
 ) -> Option<&[u8; PAYLOAD_LEN]> {
     const {
         assert!(PAYLOAD_LEN > 0);
-        assert!(PAYLOAD_LEN <= u8::MAX as usize);
+        assert!(PAYLOAD_LEN <= 255);
         assert!(FRAME_LEN == PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD);
     }
     vesc_protocol::parse_short_frame(frame)?.try_into().ok()

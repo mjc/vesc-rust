@@ -173,25 +173,45 @@ impl GpioPin {
     /// Positioned 2-bit `GPIOx_MODER` value for this pin.
     #[must_use]
     pub const fn mode(self, mode: PinMode) -> u32 {
-        (mode as u32) << (self.0 * 2)
+        let bits = match mode {
+            PinMode::Input => 0b00,
+            PinMode::Output => 0b01,
+            PinMode::AlternateFunction => 0b10,
+            PinMode::Analog => 0b11,
+        };
+        bits << (self.0 * 2)
     }
 
     /// Positioned 2-bit `GPIOx_PUPDR` value for this pin.
     #[must_use]
     pub const fn pull(self, pull: Pull) -> u32 {
-        (pull as u32) << (self.0 * 2)
+        let bits = match pull {
+            Pull::None => 0b00,
+            Pull::Up => 0b01,
+            Pull::Down => 0b10,
+        };
+        bits << (self.0 * 2)
     }
 
     /// Positioned 2-bit `GPIOx_OSPEEDR` value for this pin.
     #[must_use]
     pub const fn speed(self, speed: OutputSpeed) -> u32 {
-        (speed as u32) << (self.0 * 2)
+        let bits = match speed {
+            OutputSpeed::Low => 0b00,
+            OutputSpeed::Medium => 0b01,
+            OutputSpeed::High => 0b11,
+        };
+        bits << (self.0 * 2)
     }
 
     /// Positioned 1-bit `GPIOx_OTYPER` value for this pin.
     #[must_use]
     pub const fn otype(self, otype: OutputType) -> u32 {
-        (otype as u32) << self.0
+        let bit = match otype {
+            OutputType::PushPull => 0,
+            OutputType::OpenDrain => 1,
+        };
+        bit << self.0
     }
 
     /// Alternate-function mode value (`0b10`) positioned for `MODER`.
@@ -209,7 +229,17 @@ impl GpioPin {
     /// Four-bit alternate-function selector positioned inside `AFRL` (`0..=7`) or `AFRH` (`8..=15`).
     #[must_use]
     pub const fn afr(self, af: AlternateFunction) -> u32 {
-        (af as u32) << ((self.0 % 8) * 4)
+        let bits = match af {
+            AlternateFunction::Af0 => 0,
+            AlternateFunction::Af1 => 1,
+            AlternateFunction::Af2 => 2,
+            AlternateFunction::Af3 => 3,
+            AlternateFunction::Af4 => 4,
+            AlternateFunction::Af5 => 5,
+            AlternateFunction::Af6 => 6,
+            AlternateFunction::Af7 => 7,
+        };
+        bits << ((self.0 % 8) * 4)
     }
 }
 

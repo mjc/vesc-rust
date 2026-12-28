@@ -4,8 +4,8 @@ use crate::chip::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, LOADER_SIZE};
 use crate::firmware::audit::{self, Policy};
 use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    APP_BODY_SIZE, KEY_OFFSET, Key, MANIFEST_HEADER_LEN, PAGE_SIZE, SLOT_SIZE, SLOTS_BASE, Slots,
-    VECTORS_LEN, package_slot, provisioned, selected, slot_base,
+    APP_BODY_SIZE, KEY_OFFSET, Key, LOADER_SIZE_U32, MANIFEST_HEADER_LEN, PAGE_SIZE, SLOT_SIZE,
+    SLOTS_BASE, Slots, VECTORS_LEN, package_slot, provisioned, selected, slot_base,
 };
 pub use lcm_protocol::recovery::{APP_MARKER, LOADER_MARKER};
 use vesc_protocol::LeReader;
@@ -18,8 +18,8 @@ pub const CODE_OFFSET: usize = VECTORS_LEN + MARKER_LEN;
 const MIN_IMAGE_LEN: usize = CODE_OFFSET + 2;
 
 const _: () = assert!(KEY_OFFSET == LOADER_SIZE - 32);
-#[allow(clippy::cast_possible_truncation)]
-const _: () = assert!(SLOTS_BASE == FLASH_BASE + LOADER_SIZE as u32);
+const _: () = assert!(SLOTS_BASE == FLASH_BASE + LOADER_SIZE_U32);
+const _: () = assert!(LOADER_SIZE == 8192 && LOADER_SIZE_U32 == 8192);
 const _: () = assert!(FLASH_SIZE == 16_384);
 const _: () = assert!(APP_BODY_SIZE == SLOT_SIZE - PAGE_SIZE);
 

@@ -14,6 +14,16 @@
 //!    supported) and bootload the selected slot.
 
 #![cfg_attr(target_os = "none", no_std, no_main)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss
+    )
+)]
 
 #[cfg(not(target_os = "none"))]
 fn main() {}
@@ -94,7 +104,11 @@ mod target {
         fn slots(&self) -> &Slots {
             // SAFETY: two contiguous 4 KiB slots in memory-mapped internal flash.
             // The exclusive `&mut self` borrow on `replace` prevents reads across writes.
-            unsafe { &*(SLOTS_BASE as *const Slots) }
+            unsafe {
+                &*core::ptr::without_provenance::<Slots>(hk32f030m::hal::mmio::addr_to_usize(
+                    SLOTS_BASE,
+                ))
+            }
         }
 
         fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool {
@@ -107,7 +121,7 @@ mod target {
             if !wrpr_ok {
                 return false;
             }
-            let Some(dest_addr) = slot_id.base().checked_add(page_index.offset() as u32) else {
+            let Some(dest_addr) = slot_id.base().checked_add(page_index.offset_u32()) else {
                 return false;
             };
             let Some(page) = MainFlashPage::try_new(dest_addr) else {

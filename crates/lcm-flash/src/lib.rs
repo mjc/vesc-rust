@@ -19,6 +19,16 @@
 //! - [`cli`]: `clap` command-line parser, subcommand handlers (`audit`,
 //!   `flash`, `probe`, `bundle`, `ota`), and [`run_os_args`] entrypoint.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss
+    )
+)]
 
 pub mod chip;
 pub mod cli;

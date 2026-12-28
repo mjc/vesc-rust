@@ -2,24 +2,44 @@
 
 use core::ops::Range;
 
-use super::{APP_BODY_SIZE, DONE_PAGE_INDEX, PAGE_SIZE, SLOT_SIZE, SLOTS_BASE, VERSION_HALF_SPACE};
+use super::{
+    APP_BODY_SIZE, DONE_PAGE_INDEX, PAGE_SIZE, PAGE_SIZE_U32, SLOT_SIZE, SLOT_SIZE_U32, SLOTS_BASE,
+    VERSION_HALF_SPACE,
+};
 
 /// Number of 128-byte pages in each 4 KiB application slot (`32`).
 pub const PAGES_PER_SLOT: usize = SLOT_SIZE / PAGE_SIZE;
 /// Number of writable application body pages preceding the manifest page (`31`).
 pub const BODY_PAGES_PER_SLOT: usize = APP_BODY_SIZE / PAGE_SIZE;
-#[allow(clippy::cast_possible_truncation)]
-pub(crate) const MANIFEST_PAGE_INDEX: u8 = BODY_PAGES_PER_SLOT as u8;
-#[allow(clippy::cast_possible_truncation)]
-const PAGES_PER_SLOT_U8: u8 = PAGES_PER_SLOT as u8;
+pub(crate) const MANIFEST_PAGE_INDEX: u8 = 31;
+const PAGES_PER_SLOT_U8: u8 = 32;
 
-const _: () = assert!(PAGES_PER_SLOT == 32);
-const _: () = assert!(BODY_PAGES_PER_SLOT == 31);
+const _: () = assert!(PAGES_PER_SLOT == 32 && PAGES_PER_SLOT_U8 == 32);
+const _: () = assert!(BODY_PAGES_PER_SLOT == 31 && MANIFEST_PAGE_INDEX == 31);
 const _: () = assert!(APP_BODY_SIZE.is_multiple_of(PAGE_SIZE));
 const _: () = assert!(SLOT_SIZE == APP_BODY_SIZE + PAGE_SIZE);
-const _: () = assert!(BODY_PAGES_PER_SLOT <= u8::MAX as usize);
-const _: () = assert!(PAGES_PER_SLOT <= u8::MAX as usize);
-const _: () = assert!(PAGES_PER_SLOT < DONE_PAGE_INDEX as usize);
+const _: () = assert!(PAGES_PER_SLOT_U8 < DONE_PAGE_INDEX);
+
+#[inline]
+const fn widen_u8_to_usize(v: u8) -> usize {
+    #[cfg(target_pointer_width = "16")]
+    {
+        usize::from_le_bytes([v, 0])
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes([v, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        usize::from_le_bytes([v, 0, 0, 0, 0, 0, 0, 0])
+    }
+}
+
+#[inline]
+const fn widen_u8_to_u32(v: u8) -> u32 {
+    u32::from_le_bytes([v, 0, 0, 0])
+}
 
 /// Validated dual-slot application target (`0` = slot A, `1` = slot B).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,22 +74,27 @@ impl SlotId {
     /// Return the wire slot byte (`0` or `1`).
     #[must_use]
     pub const fn as_u8(self) -> u8 {
-        self as u8
+        match self {
+            Self::A => 0,
+            Self::B => 1,
+        }
     }
 
     /// Return the array index (`0` or `1`) into [`super::Slots`].
     #[must_use]
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Self::A => 0,
+            Self::B => 1,
+        }
     }
 
     /// Return the flash base address for this slot.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub const fn base(self) -> u32 {
         match self {
             Self::A => SLOTS_BASE,
-            Self::B => SLOTS_BASE + SLOT_SIZE as u32,
+            Self::B => SLOTS_BASE + SLOT_SIZE_U32,
         }
     }
 }
@@ -110,7 +135,13 @@ impl PageIndex {
     /// Return the byte offset of this page inside a [`SLOT_SIZE`]-byte slot.
     #[must_use]
     pub const fn offset(self) -> usize {
-        (self.0 as usize) * PAGE_SIZE
+        widen_u8_to_usize(self.0) * PAGE_SIZE
+    }
+
+    /// Return the byte offset of this page inside a [`SLOT_SIZE`]-byte slot as `u32`.
+    #[must_use]
+    pub const fn offset_u32(self) -> u32 {
+        widen_u8_to_u32(self.0) * PAGE_SIZE_U32
     }
 
     /// Return the byte range `offset..offset + PAGE_SIZE` inside a slot image.
@@ -170,7 +201,7 @@ impl BodyPage {
     /// Return the byte offset of this page inside a slot image.
     #[must_use]
     pub const fn offset(self) -> usize {
-        (self.0 as usize) * PAGE_SIZE
+        widen_u8_to_usize(self.0) * PAGE_SIZE
     }
 
     /// Widen this body page into a general [`PageIndex`].

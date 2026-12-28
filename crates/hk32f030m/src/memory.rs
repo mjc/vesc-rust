@@ -6,14 +6,19 @@ use core::fmt;
 
 /// Start address of HK32F030MF4P6 main flash (`0x0800_0000`).
 pub const FLASH_BASE: u32 = 0x0800_0000;
-const FLASH_SIZE_U32: u32 = 16_384;
+/// Total HK32F030MF4P6 main flash size in bytes (`u32`, 16 KiB).
+pub const FLASH_SIZE_U32: u32 = 16_384;
 /// Total HK32F030MF4P6 main flash size (16 KiB).
-pub const FLASH_SIZE: usize = FLASH_SIZE_U32 as usize;
+pub const FLASH_SIZE: usize = 16_384;
 /// Exclusive end address of the 16 KiB main flash (`0x0800_4000`).
 pub const FLASH_END: u32 = FLASH_BASE + FLASH_SIZE_U32;
-const PAGE_SIZE_U32: u32 = 128;
+/// Size of one HK32F030M flash erase/program page in bytes (`u32`, 128 bytes).
+pub const PAGE_SIZE_U32: u32 = 128;
 /// Size of one HK32F030M flash erase/program page (128 bytes).
-pub const PAGE_SIZE: usize = PAGE_SIZE_U32 as usize;
+pub const PAGE_SIZE: usize = 128;
+
+const _: () = assert!(FLASH_SIZE == 16_384 && FLASH_SIZE_U32 == 16_384);
+const _: () = assert!(PAGE_SIZE == 128 && PAGE_SIZE_U32 == 128);
 
 /// Start of on-chip 2 KiB SRAM (`0x2000_0000`).
 pub const SRAM_BASE: u32 = 0x2000_0000;
@@ -21,8 +26,12 @@ pub const SRAM_BASE: u32 = 0x2000_0000;
 pub const SRAM_END: u32 = 0x2000_0800;
 /// Initial main stack pointer at the top of the 2 KiB HK32F030M SRAM.
 pub const INITIAL_MSP: u32 = SRAM_END;
+/// Length in bytes of the Cortex-M0 vector table (`u32`, 48 words).
+pub const VECTORS_LEN_U32: u32 = 192;
 /// Length in bytes of the Cortex-M0 vector table (48 words).
 pub const VECTORS_LEN: usize = 192;
+
+const _: () = assert!(VECTORS_LEN == 192 && VECTORS_LEN_U32 == 192);
 
 /// Start of on-chip EEPROM (`0x0C00_0000`).
 pub const EEPROM_START: u32 = 0x0c00_0000;
@@ -144,6 +153,12 @@ impl fmt::Display for MemoryArea {
     }
 }
 
+#[inline]
+const fn widen_u32(value: u32) -> u64 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
 /// Classify a half-open `start..end` address range against the `HK32F030MF4P6` memory map.
 ///
 /// Empty or reversed ranges (`start >= end`) fail closed as [`MemoryArea::OutsideFlash`].
@@ -152,19 +167,29 @@ pub const fn classify_range(start: u64, end: u64) -> MemoryArea {
     if start >= end {
         return MemoryArea::OutsideFlash;
     }
-    if overlaps_u64(start, end, OPT_BYTES_BASE as u64, OPT_BYTES_WORD_END as u64) {
+    if overlaps_u64(
+        start,
+        end,
+        widen_u32(OPT_BYTES_BASE),
+        widen_u32(OPT_BYTES_WORD_END),
+    ) {
         return MemoryArea::OptionBytes;
     }
-    if overlaps_u64(start, end, SYSTEM_MEM_START as u64, SYSTEM_MEM_END as u64) {
+    if overlaps_u64(
+        start,
+        end,
+        widen_u32(SYSTEM_MEM_START),
+        widen_u32(SYSTEM_MEM_END),
+    ) {
         return MemoryArea::SystemMemory;
     }
-    if overlaps_u64(start, end, EEPROM_START as u64, EEPROM_END as u64) {
+    if overlaps_u64(start, end, widen_u32(EEPROM_START), widen_u32(EEPROM_END)) {
         return MemoryArea::Eeprom;
     }
-    if end > PERIPH_START as u64 {
+    if end > widen_u32(PERIPH_START) {
         return MemoryArea::Peripherals;
     }
-    if start >= FLASH_BASE as u64 && end <= FLASH_END as u64 {
+    if start >= widen_u32(FLASH_BASE) && end <= widen_u32(FLASH_END) {
         return MemoryArea::MainFlash;
     }
     MemoryArea::OutsideFlash

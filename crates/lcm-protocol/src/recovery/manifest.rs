@@ -1,9 +1,9 @@
 //! Borrowed slot/manifest views and single-pass boot verification.
 
 use super::{
-    APP_BODY_SIZE, INITIAL_MSP, Key, MANIFEST_FIELDS_LEN, MANIFEST_LEN, MANIFEST_MAGIC,
-    MANIFEST_SIZE_OFFSET, MANIFEST_SLOT_BASE_OFFSET, MANIFEST_VERSION_OFFSET, MIN_APP_LEN,
-    PAGE_SIZE, RESET_VECTOR_OFFSET, SLOT_SIZE, Slots, VECTORS_LEN,
+    APP_BODY_SIZE, APP_BODY_SIZE_U32, INITIAL_MSP, Key, MANIFEST_FIELDS_LEN, MANIFEST_LEN,
+    MANIFEST_MAGIC, MANIFEST_SIZE_OFFSET, MANIFEST_SLOT_BASE_OFFSET, MANIFEST_VERSION_OFFSET,
+    MIN_APP_LEN_U32, PAGE_SIZE, RESET_VECTOR_OFFSET, SLOT_SIZE, Slots, VECTORS_LEN_U32,
     layout::{ImageVersion, PageIndex, SlotId},
     read_u32_le_from_array,
 };
@@ -262,7 +262,6 @@ impl BootCandidates {
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn parse_manifest_header(
     slot: SlotId,
     fields: &[u8; MANIFEST_FIELDS_LEN],
@@ -277,7 +276,7 @@ pub(crate) fn parse_manifest_header(
         MANIFEST_VERSION_OFFSET,
     >(fields))?;
     let size = read_u32_le_from_array::<MANIFEST_FIELDS_LEN, MANIFEST_SIZE_OFFSET>(fields);
-    (expected_base == slot.base() && (MIN_APP_LEN as u32..=APP_BODY_SIZE as u32).contains(&size))
+    (expected_base == slot.base() && (MIN_APP_LEN_U32..=APP_BODY_SIZE_U32).contains(&size))
         .then_some((version, size))
 }
 
@@ -286,7 +285,6 @@ pub(crate) fn image_crc(fields: &[u8; MANIFEST_FIELDS_LEN], body: &[u8; APP_BODY
 }
 
 #[inline(never)]
-#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn verify_components(
     key: &Key,
     slot: SlotId,
@@ -303,7 +301,7 @@ pub(crate) fn verify_components(
     let reset = read_u32_le_from_array::<APP_BODY_SIZE, RESET_VECTOR_OFFSET>(body);
     if msp != INITIAL_MSP
         || reset & 1 == 0
-        || !(start + VECTORS_LEN as u32..=start + size - 2).contains(&(reset & !1))
+        || !(start + VECTORS_LEN_U32..=start + size - 2).contains(&(reset & !1))
         || image_crc(fields, body) != commit_crc
     {
         return None;

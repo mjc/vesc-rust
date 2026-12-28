@@ -16,20 +16,28 @@ use probe_rs::probe::{DebugProbeInfo, DebugProbeSelector, WireProtocol};
 use probe_rs::{MemoryInterface, Permissions, Session, Target};
 use std::time::Duration;
 
+const fn widen_u32(value: u32) -> u64 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
 const TARGET_NAME: &str = "HK32F030MF4P6";
 const CORE_NAME: &str = "main";
 const FLASH_NAME: &str = "FLASH";
 const FLASH_ALGO_NAME: &str = "hk32f030mxx_16";
-const FLASH_BASE: u64 = HK32_FLASH_BASE as u64;
-const FLASH_END: u64 = FLASH_BASE + FLASH_LEN as u64;
+const FLASH_BASE: u64 = widen_u32(HK32_FLASH_BASE);
+const FLASH_END: u64 = FLASH_BASE + widen_u32(hk32f030m::memory::FLASH_SIZE_U32);
 const FLASH_PAGE_SIZE: u32 = 0x80;
 const FLASH_SECTOR_SIZE: u64 = 0x80;
 const FLASH_ERASED_BYTE: u8 = 0xaa;
 const SRAM_NAME: &str = "SRAM";
-const SRAM_BASE: u64 = HK32_SRAM_BASE as u64;
-const SRAM_END: u64 = HK32_SRAM_END as u64;
-const FLASH_WRPR_ADDR: u64 = HK32_FLASH_WRPR_ADDR as u64;
-const OPT_BYTES_START: u64 = crate::chip::OPT_BYTES_BASE as u64;
+const SRAM_BASE: u64 = widen_u32(HK32_SRAM_BASE);
+const SRAM_END: u64 = widen_u32(HK32_SRAM_END);
+const FLASH_WRPR_ADDR: u64 = widen_u32(HK32_FLASH_WRPR_ADDR);
+const OPT_BYTES_START: u64 = widen_u32(crate::chip::OPT_BYTES_BASE);
+
+const _: () = assert!(FLASH_LEN == 16_384 && hk32f030m::memory::FLASH_SIZE_U32 == 16_384);
+const _: () = assert!(FLASH_PAGE_SIZE == 128 && hk32f030m::memory::PAGE_SIZE == 128);
 
 fn overlaps_forbidden_nvm(start: u64, end: u64) -> Option<&'static str> {
     match classify_range(start, end) {
@@ -218,7 +226,8 @@ impl super::FlashDevice for StLink {
             .with_context(|| format!("read FLASH_OBR at {FLASH_OBR_ADDR:#010x}"))?;
         let mut words = [0u32; 6];
         for (i, word) in words.iter_mut().enumerate() {
-            let addr = OPT_BYTES_START + (i as u64) * 4;
+            let addr =
+                OPT_BYTES_START + u64::try_from(i).context("option byte index overflow")? * 4;
             *word = core
                 .read_word_32(addr)
                 .with_context(|| format!("read Option Bytes word at {addr:#010x}"))?;
@@ -556,7 +565,7 @@ fn validate_assembled_algorithm(assembled: &FlashAlgorithm) -> Result<()> {
                 .all(|&start| (SRAM_BASE..=SRAM_END - u64::from(FLASH_PAGE_SIZE)).contains(&start)),
         "no usable programmer buffers in SRAM"
     );
-    let pages = (FLASH_BASE..FLASH_END).step_by(FLASH_PAGE_SIZE as usize);
+    let pages = (FLASH_BASE..FLASH_END).step_by(hk32f030m::memory::PAGE_SIZE);
     ensure!(
         assembled
             .iter_pages()
@@ -578,8 +587,9 @@ pub(super) fn validate_staged_loader(loader: &FlashLoader, image: &[u8]) -> Resu
 
 pub(super) fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> Result<()> {
     for &(addr, data) in chunks {
+        let len = u64::try_from(data.len()).context("staged chunk length overflow")?;
         let end = addr
-            .checked_add(data.len() as u64)
+            .checked_add(len)
             .context("staged chunk address overflow")?;
         match classify_range(addr, end) {
             MemoryArea::MainFlash => {}
