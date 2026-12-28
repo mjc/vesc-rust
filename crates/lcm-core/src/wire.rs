@@ -219,6 +219,24 @@ impl Default for LinkPhase {
     }
 }
 
+impl LinkPhase {
+    const fn on_miss(self) -> Self {
+        match self {
+            Self::Unidentified { misses } if misses < REFLOAT_MAX_MISSES => {
+                Self::Unidentified { misses: misses + 1 }
+            }
+            Self::Identified { misses } if misses < REFLOAT_MAX_MISSES => {
+                Self::Identified { misses: misses + 1 }
+            }
+            Self::Unidentified { .. } | Self::Identified { .. } | Self::VescFallback { .. } => {
+                Self::VescFallback {
+                    remaining: VESC_FALLBACK_SLOTS,
+                }
+            }
+        }
+    }
+}
+
 /// Single outstanding request. Start a new slot only after a reply or timeout.
 #[derive(Default)]
 pub struct Link {
@@ -231,19 +249,7 @@ impl Link {
     /// response, spend 49 slots on `GET_VALUES` before rechecking Refloat.
     pub fn request(&mut self, board: Board) -> &'static [u8] {
         if self.pending == Some(Source::Refloat) {
-            self.phase = match self.phase {
-                LinkPhase::Unidentified { misses } if misses < REFLOAT_MAX_MISSES => {
-                    LinkPhase::Unidentified { misses: misses + 1 }
-                }
-                LinkPhase::Identified { misses } if misses < REFLOAT_MAX_MISSES => {
-                    LinkPhase::Identified { misses: misses + 1 }
-                }
-                LinkPhase::Unidentified { .. }
-                | LinkPhase::Identified { .. }
-                | LinkPhase::VescFallback { .. } => LinkPhase::VescFallback {
-                    remaining: VESC_FALLBACK_SLOTS,
-                },
-            };
+            self.phase = self.phase.on_miss();
         }
         match self.phase {
             LinkPhase::VescFallback { remaining } => {

@@ -205,16 +205,17 @@ impl ButtonTracker {
     fn sample(&mut self, pressed: bool) -> ButtonSample {
         // A click requires observing a release (resetting `hold_ticks` to 0)
         // followed by `1..SHORT_CLICK_MAX_TICKS` pressed ticks and release.
-        let short_click = if pressed {
+        if pressed {
             self.hold_ticks = self.hold_ticks.saturating_add(1);
-            false
-        } else {
-            let clicked = self.hold_ticks > 0 && self.hold_ticks < SHORT_CLICK_MAX_TICKS;
-            self.hold_ticks = 0;
-            clicked
-        };
+            return ButtonSample {
+                pressed: true,
+                short_click: false,
+            };
+        }
+        let short_click = (1..SHORT_CLICK_MAX_TICKS).contains(&self.hold_ticks);
+        self.hold_ticks = 0;
         ButtonSample {
-            pressed,
+            pressed: false,
             short_click,
         }
     }
@@ -295,10 +296,11 @@ impl StatusClock {
     #[inline(always)]
     fn advance(&mut self) {
         // Explicit wrap avoids `__aeabi_uidivmod` in `-Os` Cortex-M0 builds.
-        self.tick = if self.tick + 1 >= STATUS_BLINK_PERIOD_TICKS {
+        let next = self.tick + 1;
+        self.tick = if next >= STATUS_BLINK_PERIOD_TICKS {
             0
         } else {
-            self.tick + 1
+            next
         };
     }
 

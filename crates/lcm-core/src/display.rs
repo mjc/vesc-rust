@@ -191,10 +191,10 @@ const fn signed_headlight(magnitude: u8, reverse: bool) -> i8 {
 /// full scale through `250` ERPM and then fade via `1 + (|erpm| - 250) / 25`.
 #[inline(always)]
 fn footpad_fade_scale(motion: Motion, erpm: i32) -> Option<u8> {
-    let abs_erpm = match motion {
-        Motion::Parked { .. } => return Some(255),
-        Motion::Riding { .. } => erpm.unsigned_abs(),
+    let Motion::Riding { .. } = motion else {
+        return Some(255);
     };
+    let abs_erpm = erpm.unsigned_abs();
     if abs_erpm <= FOOTPAD_FADE_START_ERPM {
         return Some(255);
     }
