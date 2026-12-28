@@ -430,20 +430,11 @@ fn exception_targets(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
 
 /// Locate the earliest code offset referenced by the Cortex-M0 vector table.
 fn detect_code_start(base: u32, end: u32, bytes: &[u8]) -> usize {
-    let mut earliest = bytes.len();
-    for target in exception_targets(bytes) {
-        if target >= base + 8
-            && target < end
-            && let Ok(off) = usize::try_from(target - base)
-        {
-            earliest = earliest.min(off);
-        }
-    }
-    if earliest < bytes.len() {
-        earliest & !1
-    } else {
-        8
-    }
+    let earliest = exception_targets(bytes)
+        .filter(|&target| target >= base + 8 && target < end)
+        .filter_map(|target| usize::try_from(target - base).ok())
+        .min();
+    earliest.map_or(8, |off| off & !1)
 }
 
 /// Ignore trailing erased flash padding (`0xFF`), keeping an even halfword length.
@@ -482,9 +473,7 @@ impl ImageMap {
     }
 
     fn mark_block(&mut self, image: &Image<'_>, target: Option<u32>) {
-        if let Some(addr) = target
-            && let Some(off) = image.code_addr_to_offset(addr)
-        {
+        if let Some(off) = target.and_then(|addr| image.code_addr_to_offset(addr)) {
             self.is_block[off] = true;
         }
     }
@@ -570,8 +559,10 @@ fn scan_forbidden_constants(
         if policy.is_app() && (word == OPT_KEY1 || word == OPT_KEY2) {
             return Err(AuditError::ForbiddenOptUnlockKeyConstant { addr, value: word });
         }
-        if policy.is_app()
-            && let Some(peripheral) = app_forbidden_peripheral_for_addr(word)
+        if let Some(peripheral) = policy
+            .is_app()
+            .then_some(word)
+            .and_then(app_forbidden_peripheral_for_addr)
         {
             return Err(AuditError::ForbiddenAppPeripheralConstant {
                 peripheral,
@@ -1044,9 +1035,7 @@ fn check_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), 
 
     if overlaps_u32(addr, end, GPIO_BASE, GPIO_END) {
         let gpio = GpioAddress::from_addr(addr);
-        if let Some(register) = gpio.register
-            && register.is_configuration()
-        {
+        if gpio.register.is_some_and(GpioRegister::is_configuration) {
             return Err(AuditError::ForbiddenAppGpioConfigWrite { pc, addr });
         }
         if gpio.port == Some(GpioPort::C) {
