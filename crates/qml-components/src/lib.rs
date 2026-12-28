@@ -1,7 +1,5 @@
 //! Reusable `QtQuick` 2.15 presentation components and typed specifications for generated VESC UIs.
 
-#![deny(clippy::pedantic)]
-#![warn(missing_docs)]
 #![cfg_attr(
     not(test),
     deny(

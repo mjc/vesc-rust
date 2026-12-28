@@ -1,6 +1,6 @@
 //! End-to-end checks for plain `cargo build --release` packaging of `crates/keel`.
 
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

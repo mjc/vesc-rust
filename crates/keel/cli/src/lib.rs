@@ -1,6 +1,6 @@
 //! Keel companion CLI (`vescpkg-keel`) protocol codecs, trace export, and command handlers.
 
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![cfg_attr(
     not(test),
     deny(

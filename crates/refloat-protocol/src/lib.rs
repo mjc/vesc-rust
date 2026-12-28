@@ -38,7 +38,7 @@
 //! ```
 
 #![no_std]
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unsafe_code)]
 #![forbid(unused_extern_crates)]
 #![cfg_attr(

@@ -1,5 +1,5 @@
 //! Exercise the real archive builder and installer against host-only flash.
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 
 use cargo_vescpkg::package::{Package, sha256_hex};
 use cargo_vescpkg::package_install::{

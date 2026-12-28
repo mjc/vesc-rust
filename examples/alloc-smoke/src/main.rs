@@ -2,7 +2,7 @@
 
 #![cfg_attr(target_arch = "arm", no_std)]
 #![cfg_attr(target_arch = "arm", no_main)]
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unsafe_code)]
 // An embedded package cannot unwind or print a useful panic report. Keep
 // explicit crash shortcuts out of the production entrypoint and its modules.

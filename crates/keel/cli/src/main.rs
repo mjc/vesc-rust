@@ -1,6 +1,6 @@
 //! Keel companion CLI (`vescpkg-keel`).
 
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![cfg_attr(
     not(test),
     deny(

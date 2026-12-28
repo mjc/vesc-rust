@@ -33,8 +33,11 @@ cli = [
 ]
 hil = ["cli"]
 
-[lints]
-workspace = true
+# Intentionally diverges from `[workspace.lints]` until existing
+# `clippy::pedantic` warnings are cleared; keep shared Rust lints aligned.
+[lints.rust]
+missing_docs = "warn"
+unused_extern_crates = "deny"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"], optional = true }

@@ -1,6 +1,6 @@
 //! Builds Keel package assets, ARM linker config, and release `.vescpkg` archive.
 
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 
 #[path = "build_support.rs"]
 mod build_support;

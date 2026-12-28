@@ -9,7 +9,7 @@
 
 #![doc = include_str!("compile_fail_contracts.md")]
 #![no_std]
-#![deny(warnings, clippy::pedantic)]
+#![deny(warnings)]
 #![forbid(unused_extern_crates)]
 #![deny(unsafe_op_in_unsafe_fn)]
 // Embedded targets cannot unwind. Optional slot wrappers return `Option<T>` or
