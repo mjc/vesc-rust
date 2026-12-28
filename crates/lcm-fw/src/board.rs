@@ -25,20 +25,19 @@ use crate::signal::ActiveInput;
 use crate::signal::{ActiveHigh, ActiveLow, ActiveOutput};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
-use embedded_hal::pwm::SetDutyCycle;
 use hk32f030m::hal::{
-    clock::{self, ResetCause},
+    clock::{self, InheritedPeripherals, ResetCause},
     gpio::{self, Input, Output, UnlockedGpio},
     iwdg::Watchdog,
     system,
-    tim1::Tim1Ch2Pwm,
-    time::{self, SysTickDelay},
-    usart::{RxPoll, Usart1},
+    tim1::Pwm100Hz,
+    time::{self, MillisecondTick},
+    usart::{RxPoll, Uart1Ready},
     ws2812,
 };
+use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE};
 use hk32f030m::{
-    AhbClocks, AlternateFunction, Apb2Clocks, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE,
-    GpioPin, OutputSpeed, OutputType, PinMode, Pull,
+    AhbClocks, AlternateFunction, Apb2Clocks, GpioPin, OutputSpeed, OutputType, PinMode, Pull,
 };
 use lcm_core::MAX_FRAME;
 use vesc_protocol::push_short_frame_byte;
@@ -155,13 +154,11 @@ const _: () = {
     assert!(size_of::<HeadlightFwd>() == 0);
     assert!(size_of::<SelectedBoard>() == 0);
     assert!(size_of::<LcmBoard>() == 0);
-    assert!(size_of::<AppPeripherals<PowerButton, StatusLed, Buzzer, SysTickDelay>>() == 0);
+    assert!(size_of::<AppPeripherals<PowerButton, StatusLed, Buzzer, MillisecondTick>>() == 0);
 };
 
 /// `USART1` baud rate (`115200` 8N1).
 const USART1_BAUD: u32 = 115_200;
-/// `SysTick` polling tick rate (`1000 Hz` = 1 ms ticks).
-const SYSTICK_HZ: u32 = 1_000;
 
 /// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2` brightness (`PB4`).
 pub fn set_headlights(level: i8) {
@@ -177,8 +174,11 @@ pub fn set_headlights(level: i8) {
     }
 
     gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
+    #[allow(unsafe_code)]
+    // SAFETY: loader initializes `TIM1_CH2N` 100 Hz PWM before calling `set_headlights` or jumping to the app.
+    let pwm = unsafe { Pwm100Hz::inherited() };
     if level == 0 {
-        let Ok(()) = Tim1Ch2Pwm.set_duty_cycle(0);
+        pwm.set_legacy_floatwheel_percent(0);
         return;
     }
     if level > 0 {
@@ -186,7 +186,7 @@ pub fn set_headlights(level: i8) {
     } else {
         enable_reverse();
     }
-    let Ok(()) = Tim1Ch2Pwm.set_duty_cycle(u16::from(level.unsigned_abs().min(100)));
+    pwm.set_legacy_floatwheel_percent(u16::from(level.unsigned_abs().min(100)));
 }
 
 /// Bitbang 10 RGB pixels onto the `PD4` WS2812 status bar.
@@ -211,12 +211,15 @@ pub fn receive_short_frame(buf: &mut [u8], mut timeout_ms: u32) -> Option<usize>
     if buf.len() < vesc_protocol::SHORT_FRAME_OVERHEAD {
         return None;
     }
+    #[allow(unsafe_code)]
+    // SAFETY: loader enables `USART1EN` and configures 8N1 TX+RX before calling `receive_short_frame` or jumping to the app.
+    let uart = unsafe { Uart1Ready::inherited() };
     let mut used = 0;
     while timeout_ms != 0 {
         if time::tick() {
             timeout_ms -= 1;
         }
-        let byte = match Usart1::poll_rx() {
+        let byte = match uart.poll_rx() {
             RxPoll::Empty => continue,
             RxPoll::Error => return None,
             RxPoll::Byte(b) => b,
@@ -288,7 +291,7 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
         { PB4.mode_mask() },
         { PB4.mode(PinMode::AlternateFunction) },
     >();
-    Tim1Ch2Pwm::init_100hz(&clocks);
+    let _pwm = clocks.start_pwm100hz();
 
     // PD1/PD6: USART1 (AF1); PD2/PD3: ADC1 (AF7 analog); PD4: WS2812 LOW.
     // PD5 (SWDIO) preserved and enforced at compile time.
@@ -316,13 +319,15 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
         },
     >();
 
-    Usart1::init(&clocks, clocks.baud_divider::<USART1_BAUD>());
-    time::init_systick(&clocks, clocks.systick_reload_hz::<SYSTICK_HZ>());
+    let _uart = clocks.start_uart1::<USART1_BAUD>();
+    let _tick = clocks.start_millisecond_tick();
     cause
 }
 
 /// Physical HK32F030M LCM platform adapter for [`App`].
-struct LcmBoard;
+struct LcmBoard {
+    uart: Uart1Ready,
+}
 
 impl AppPlatform for LcmBoard {
     #[inline(always)]
@@ -337,7 +342,7 @@ impl AppPlatform for LcmBoard {
         rx: &mut [u8; MAX_FRAME],
         timeout_ms: u32,
     ) -> Option<usize> {
-        Usart1::write_bytes(request);
+        self.uart.write_bytes(request);
         receive_short_frame(rx, timeout_ms)
     }
 
@@ -355,13 +360,19 @@ impl AppPlatform for LcmBoard {
 /// Run the LCM foreground application on the physical HK32F030M board.
 pub fn run_app() -> ! {
     const BENCH_OTA: bool = cfg!(feature = "bench-ota");
-    let mut board = LcmBoard;
+    #[allow(unsafe_code)]
+    // SAFETY: `lcm-loader` cold-initializes 32 MHz HSI, 1 ms SysTick, USART1, and TIM1_CH2N
+    // and locks `GPIOA`/`GPIOB` before jumping to an application slot.
+    let inherited = unsafe { InheritedPeripherals::from_bootloader() };
+    let mut board = LcmBoard {
+        uart: inherited.uart1,
+    };
     let mut frame = [0u8; MAX_FRAME];
     let mut io = AppPeripherals {
         button: PowerButton::default(),
         status_led: StatusLed::default(),
         buzzer: Buzzer::default(),
-        delay: SysTickDelay,
+        delay: inherited.tick,
     };
 
     let mut app = App::<SelectedBoard, BENCH_OTA>::new();

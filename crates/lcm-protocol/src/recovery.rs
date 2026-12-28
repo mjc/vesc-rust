@@ -33,7 +33,7 @@ use hmac::{Hmac, Mac};
 #[cfg(not(target_os = "none"))]
 use sha2::Sha256;
 
-pub use hk32f030m::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, VECTORS_LEN};
+pub use hk32f030m::memory::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, VECTORS_LEN};
 
 /// Size of the loader region preceding application slot A (8 KiB).
 pub const LOADER_SIZE: usize = 8192;

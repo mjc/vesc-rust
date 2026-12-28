@@ -14,14 +14,14 @@ use std::{
     sync::OnceLock,
 };
 
-use hk32f030m::{
-    FLASH_BASE, FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR,
-    FLASH_SIZE, GPIO_AFRH, GPIO_AFRL, GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR,
-    GPIO_MODER, GPIO_ODR, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GPIOB_BASE,
-    GPIOC_BASE, GPIOD_BASE, HK32_SWD_MODER_AF, INITIAL_MSP, IWDG_BASE, IWDG_KEY_RELOAD,
-    IWDG_KEY_START, LOADER_PROTECTED, RCC_BASE, RCC_END, SRAM_BASE, SWD_MODER_AF, TIM1_BASE,
-    USART1_BASE,
-    regs::{flash, rcc, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask, swd_afrl_mask, tim1, usart1},
+use hk32f030m::memory::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, SRAM_BASE};
+use hk32f030m::regs::{
+    FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR, GPIO_AFRH, GPIO_AFRL,
+    GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_MODER, GPIO_ODR, GPIO_OSPEEDR,
+    GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, HK32_SWD_MODER_AF,
+    IWDG_BASE, IWDG_KEY_RELOAD, IWDG_KEY_START, LOADER_PROTECTED, RCC_BASE, RCC_END, SWD_MODER_AF,
+    TIM1_BASE, USART1_BASE, flash, rcc, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask, swd_afrl_mask,
+    tim1, usart1,
 };
 use lcm_protocol::recovery::{
     CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, KEY_OFFSET, Key, LOADER_SIZE, REQUEST_LEN,
@@ -367,6 +367,7 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                 put_u32(uc, addr, idr);
             } else if addr == UART + u64::from(usart1::ISR) {
                 let sr = usart1::ISR_TXE
+                    | usart1::ISR_TC
                     | st.uart_pending_errors
                     | if st.rx.is_empty() {
                         0

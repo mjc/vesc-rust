@@ -19,16 +19,16 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
-    use embedded_hal::delay::DelayNs;
     use hk32f030m::hal::{
         flash::{self, RamcodeReady},
         gpio::UnlockedGpio,
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
         system,
-        time::SysTickDelay,
-        usart::Usart1,
+        time::MillisecondTick,
+        usart::Uart1Ready,
     };
-    use hk32f030m::{LOADER_PROTECTED, PAGE_SIZE};
+    use hk32f030m::regs::LOADER_PROTECTED;
+    use hk32f030m::{MainFlashPage, PAGE_SIZE};
     use lcm_fw::board::{
         PowerButton, StatusLed, init_loader_hardware, power_off, receive_short_frame,
     };
@@ -105,17 +105,32 @@ mod target {
             if !wrpr_ok {
                 return false;
             }
-            let dest = slot_id.base() as usize + page_index.offset();
-            // SAFETY: `dest` is 128-byte aligned inside an inactive app slot,
+            let Some(dest_addr) = slot_id.base().checked_add(page_index.offset() as u32) else {
+                return false;
+            };
+            let Some(page) = MainFlashPage::try_new(dest_addr) else {
+                return false;
+            };
+            // SAFETY: `page` is validated 128-byte aligned inside main flash,
             // `data` is in SRAM, `self.ramcode` proves `.ramcode` was copied at boot,
             // and interrupts are masked.
-            unsafe { program_and_verify_page(&self.ramcode, dest, data) }
+            unsafe { program_and_verify_main_page(&self.ramcode, page, data) }
         }
     }
 
     #[inline(never)]
     fn wait(ms: u32) {
-        SysTickDelay.delay_ms(ms);
+        // SAFETY: `init_loader_hardware` configures 1 ms `SysTick` before `wait` is called.
+        unsafe { MillisecondTick::inherited() }.wait_ms_at_least(ms);
+    }
+
+    #[inline(always)]
+    fn wait_one_tick() {
+        // Use the rollover counter (not `wait_ms_at_least`) inside the 1 ms
+        // button-hold loop so each iteration spans one interval (~1 ms) rather
+        // than draining + re-syncing every millisecond (~1.5-2 ms/iter).
+        // SAFETY: `init_loader_hardware` configures 1 ms `SysTick` before polling.
+        unsafe { MillisecondTick::inherited() }.wait_ms_ticks(1);
     }
 
     #[inline(always)]
@@ -130,6 +145,8 @@ mod target {
 
     #[inline(never)]
     fn maintenance(flash: &mut SlotFlash, initial_polls: u16) {
+        // SAFETY: `init_loader_hardware` initializes `USART1` before `maintenance` is called.
+        let uart = unsafe { Uart1Ready::inherited() };
         let key = &[0u8; 32];
         let Some(mut session) = Transfer::start(key, flash.slots()) else {
             return;
@@ -143,7 +160,7 @@ mod target {
                 return;
             };
             session.request_into(req);
-            Usart1::write_bytes(req);
+            uart.write_bytes(req);
             count += 1;
             if receive_short_frame(&mut rx, POLL_TIMEOUT_MS) != Some(RESPONSE_LEN) {
                 continue;
@@ -159,7 +176,7 @@ mod target {
                         };
                         installed.confirm_into(frame);
                         for _ in 0..CONFIRM_REPEAT_COUNT {
-                            Usart1::write_bytes(frame);
+                            uart.write_bytes(frame);
                             wait(CONFIRM_GAP_MS);
                         }
                     }
@@ -184,7 +201,7 @@ mod target {
                 // Fast green blink signals release here to boot the older slot.
                 set_led(held & FALLBACK_BLINK_MASK == 0);
             }
-            wait(1);
+            wait_one_tick();
             held += 1;
         }
 
@@ -241,8 +258,11 @@ mod target {
 
         match plan {
             BootPlan::Boot { slot, arm_watchdog } => {
-                // Freeze GPIO pin modes, alternate functions, and pulls until reset.
-                let locked = gpio.lock_all_ports();
+                // Freeze GPIOA/GPIOB pin modes (and attempt C/D where supported) until reset.
+                // Fail closed if `GPIOA`/`GPIOB` fail `LCKK` verification.
+                let Ok(locked) = gpio.lock_all_ports() else {
+                    power_off();
+                };
                 if arm_watchdog {
                     Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
                 }
