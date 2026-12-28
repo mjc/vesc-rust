@@ -1,4 +1,5 @@
-/* Measurement only. No reset vector, peripheral startup or flash writer.
+/* Six-profile code-size probe only (not dual-slot production proof).
+ * No reset vector, peripheral startup or flash writer.
  * Reserve 32 x 128 B for a candidate loader and a final page for metadata.
  * Leave the upper KiB of SRAM for stack and exception frames. */
 ENTRY(lcm_probe)

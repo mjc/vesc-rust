@@ -122,7 +122,7 @@ fn test_io()
 
 #[test]
 fn short_click_toggles_headlights_and_standby_bar_moves() {
-    let mut app = App::<Adv2, false>::new(false);
+    let mut app = App::<Adv2, false>::new();
     let mut plat = FakePlatform::default();
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
@@ -154,10 +154,10 @@ fn bench_ota_reboot_frame_triggers_soft_reset_only_when_enabled() {
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
 
-    let mut prod = App::<PintV, false>::new(false);
+    let mut prod = App::<PintV, false>::new();
     assert_eq!(prod.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
 
-    let mut bench = App::<PintV, true>::new(false);
+    let mut bench = App::<PintV, true>::new();
     assert_eq!(
         bench.step(&mut plat, &mut io, &mut frame),
         AppStep::SoftReset
@@ -166,7 +166,7 @@ fn bench_ota_reboot_frame_triggers_soft_reset_only_when_enabled() {
 
 #[test]
 fn guarded_shutdown_requires_31_parked_samples_after_release() {
-    let mut app = App::<PintV, false>::new(false);
+    let mut app = App::<PintV, false>::new();
     let mut plat = FakePlatform::default();
     plat.set_reply(&parked_reply());
     let mut frame = [0u8; MAX_FRAME];
@@ -197,7 +197,7 @@ fn riding_reply(duty: u8, erpm: i16, fault: u8, brightness: [u8; 3]) -> [u8; 20]
 
 #[test]
 fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
-    let mut app = App::<PintV, false>::new(false);
+    let mut app = App::<PintV, false>::new();
     let mut plat = FakePlatform::default();
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
@@ -218,7 +218,7 @@ fn refloat_riding_telemetry_drives_headlights_bar_and_alarm_cadence() {
 
 #[test]
 fn stale_telemetry_falls_back_to_standby_bar_after_timeout() {
-    let mut app = App::<PintV, false>::new(false);
+    let mut app = App::<PintV, false>::new();
     let mut plat = FakePlatform::default();
     let mut frame = [0u8; MAX_FRAME];
     let mut io = test_io();
@@ -249,4 +249,158 @@ fn stale_telemetry_falls_back_to_standby_bar_after_timeout() {
         1
     );
     assert_eq!(plat.pixels.iter().filter(|&&p| p != [0; 3]).count(), 1);
+}
+
+fn disabled_reply() -> [u8; 8] {
+    let mut frame = [0u8; 8];
+    frame[2..5].copy_from_slice(&[36, 101, 24]);
+    assert!(seal_short_frame(&mut frame));
+    frame
+}
+
+#[test]
+fn button_tracker_short_click_boundaries_and_startup_release() {
+    // Immediate release on boot never emits a click.
+    let mut tracker = ButtonTracker::new();
+    assert_eq!(
+        tracker.sample(false),
+        ButtonSample {
+            pressed: false,
+            short_click: false,
+        }
+    );
+
+    // 1-tick press emits a short click on release.
+    assert!(!tracker.sample(true).short_click);
+    assert!(tracker.sample(false).short_click);
+
+    // SHORT_CLICK_MAX_TICKS - 1 (11) ticks still emits a short click.
+    for _ in 0..(SHORT_CLICK_MAX_TICKS - 1) {
+        assert!(!tracker.sample(true).short_click);
+    }
+    assert!(tracker.sample(false).short_click);
+
+    // SHORT_CLICK_MAX_TICKS (12) ticks is no longer a short click.
+    for _ in 0..SHORT_CLICK_MAX_TICKS {
+        assert!(!tracker.sample(true).short_click);
+    }
+    assert!(!tracker.sample(false).short_click);
+}
+
+#[test]
+fn explicit_disabled_reply_switches_to_standby_immediately() {
+    let mut app = App::<PintV, false>::new();
+    let mut plat = FakePlatform::default();
+    let mut frame = [0u8; MAX_FRAME];
+    let mut io = test_io();
+
+    plat.set_reply(&riding_reply(95, 1500, 0, [75, 15, 100]));
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    assert_eq!(plat.headlight, 75);
+    assert_eq!(plat.pixels[..9], [[255, 0, 0]; 9]);
+
+    plat.set_reply(&disabled_reply());
+    assert_eq!(app.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    assert_eq!(plat.headlight, STANDBY_HEADLIGHT_PCT);
+    assert!(!io.buzzer.inner().high);
+    assert_eq!(
+        plat.pixels
+            .iter()
+            .filter(|&&p| p == STANDBY_PIXEL_RGB)
+            .count(),
+        1
+    );
+    assert_eq!(plat.pixels.iter().filter(|&&p| p != [0; 3]).count(), 1);
+}
+
+#[test]
+fn bench_missing_telemetry_shutdown_is_isolated_from_production() {
+    let mut frame = [0u8; MAX_FRAME];
+
+    // Missing telemetry (no reply): production stays alive; bench shuts down on tick 31.
+    let mut prod = App::<PintV, false>::new();
+    let mut bench = App::<PintV, true>::new();
+    let mut plat = FakePlatform::default();
+    let mut io_prod = test_io();
+    let mut io_bench = test_io();
+
+    assert_eq!(
+        prod.step(&mut plat, &mut io_prod, &mut frame),
+        AppStep::Continue
+    );
+    assert_eq!(
+        bench.step(&mut plat, &mut io_bench, &mut frame),
+        AppStep::Continue
+    );
+    io_prod.button.inner_mut().high = false;
+    io_bench.button.inner_mut().high = false;
+    for _ in 0..30 {
+        assert_eq!(
+            prod.step(&mut plat, &mut io_prod, &mut frame),
+            AppStep::Continue
+        );
+        assert_eq!(
+            bench.step(&mut plat, &mut io_bench, &mut frame),
+            AppStep::Continue
+        );
+    }
+    assert_eq!(
+        prod.step(&mut plat, &mut io_prod, &mut frame),
+        AppStep::Continue
+    );
+    assert_eq!(
+        bench.step(&mut plat, &mut io_bench, &mut frame),
+        AppStep::Shutdown
+    );
+
+    // Explicitly disabled Refloat reply behaves as Missing in both builds.
+    let mut prod_dis = App::<PintV, false>::new();
+    let mut bench_dis = App::<PintV, true>::new();
+    let mut io_pd = test_io();
+    let mut io_bd = test_io();
+    plat.set_reply(&disabled_reply());
+    assert_eq!(
+        prod_dis.step(&mut plat, &mut io_pd, &mut frame),
+        AppStep::Continue
+    );
+    assert_eq!(
+        bench_dis.step(&mut plat, &mut io_bd, &mut frame),
+        AppStep::Continue
+    );
+    io_pd.button.inner_mut().high = false;
+    io_bd.button.inner_mut().high = false;
+    for _ in 0..30 {
+        assert_eq!(
+            prod_dis.step(&mut plat, &mut io_pd, &mut frame),
+            AppStep::Continue
+        );
+        assert_eq!(
+            bench_dis.step(&mut plat, &mut io_bd, &mut frame),
+            AppStep::Continue
+        );
+    }
+    assert_eq!(
+        prod_dis.step(&mut plat, &mut io_pd, &mut frame),
+        AppStep::Continue
+    );
+    assert_eq!(
+        bench_dis.step(&mut plat, &mut io_bd, &mut frame),
+        AppStep::Shutdown
+    );
+
+    // Fresh unsafe telemetry prevents shutdown even on bench builds.
+    let mut bench_unsafe = App::<PintV, true>::new();
+    let mut io_bu = test_io();
+    plat.set_reply(&riding_reply(20, 500, 0, [75, 15, 100]));
+    assert_eq!(
+        bench_unsafe.step(&mut plat, &mut io_bu, &mut frame),
+        AppStep::Continue
+    );
+    io_bu.button.inner_mut().high = false;
+    for _ in 0..35 {
+        assert_eq!(
+            bench_unsafe.step(&mut plat, &mut io_bu, &mut frame),
+            AppStep::Continue
+        );
+    }
 }

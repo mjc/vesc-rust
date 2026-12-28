@@ -20,7 +20,9 @@
 //! - `PD5`: `SWDIO` (strictly preserved)
 
 use crate::app::{App, AppPeripherals, AppPlatform, AppStep};
-use crate::signal::{ActiveHigh, ActiveInput, ActiveLow, ActiveOutput};
+#[cfg(not(feature = "bench-ota"))]
+use crate::signal::ActiveInput;
+use crate::signal::{ActiveHigh, ActiveLow, ActiveOutput};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use embedded_hal::pwm::SetDutyCycle;
@@ -38,7 +40,7 @@ use hk32f030m::{
     AhbClocks, AlternateFunction, Apb2Clocks, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE,
     GpioPin, OutputSpeed, OutputType, PinMode, Pull,
 };
-use lcm_core::{Board, BoardProfile, MAX_FRAME};
+use lcm_core::MAX_FRAME;
 use vesc_protocol::push_short_frame_byte;
 
 #[cfg(any(
@@ -142,9 +144,6 @@ pub type SelectedBoard = lcm_core::Adv2;
 /// Compile-time board profile ZST for the linked app slot.
 #[cfg(not(feature = "adv2"))]
 pub type SelectedBoard = lcm_core::PintV;
-
-/// Selected board profile value for the linked app slot.
-pub const SELECTED_BOARD: Board = SelectedBoard::BOARD;
 
 const _: () = {
     use core::mem::size_of;
@@ -365,8 +364,7 @@ pub fn run_app() -> ! {
         delay: SysTickDelay,
     };
 
-    let initially_pressed = io.button.is_active();
-    let mut app = App::<SelectedBoard, BENCH_OTA>::new(initially_pressed);
+    let mut app = App::<SelectedBoard, BENCH_OTA>::new();
 
     app.startup_chirp(&mut board, &mut io.buzzer, &mut io.delay);
 

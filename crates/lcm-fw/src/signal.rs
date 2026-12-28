@@ -33,51 +33,18 @@ pub trait ActiveOutput {
     }
 }
 
-/// Active-low digital signal wrapper (logical `true` maps to electrical `Low`).
+/// Digital signal wrapper whose electrical polarity is encoded in `ACTIVE_HIGH`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ActiveLow<P>(P);
+pub struct Signal<P, const ACTIVE_HIGH: bool>(P);
 
-impl<P> ActiveLow<P> {
-    /// Wrap `pin` as an active-low signal.
-    #[must_use]
-    pub const fn new(pin: P) -> Self {
-        Self(pin)
-    }
-
-    /// Borrow the wrapped raw pin.
-    #[must_use]
-    pub const fn inner(&self) -> &P {
-        &self.0
-    }
-
-    /// Mutably borrow the wrapped raw pin.
-    #[must_use]
-    pub const fn inner_mut(&mut self) -> &mut P {
-        &mut self.0
-    }
-}
-
-impl<P: InputPin<Error = Infallible>> ActiveInput for ActiveLow<P> {
-    #[inline(always)]
-    fn is_active(&mut self) -> bool {
-        let Ok(low) = self.0.is_low();
-        low
-    }
-}
-
-impl<P: OutputPin<Error = Infallible>> ActiveOutput for ActiveLow<P> {
-    #[inline(always)]
-    fn set_active(&mut self, active: bool) {
-        let Ok(()) = self.0.set_state(PinState::from(!active));
-    }
-}
+/// Active-low digital signal wrapper (logical `true` maps to electrical `Low`).
+pub type ActiveLow<P> = Signal<P, false>;
 
 /// Active-high digital signal wrapper (logical `true` maps to electrical `High`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ActiveHigh<P>(P);
+pub type ActiveHigh<P> = Signal<P, true>;
 
-impl<P> ActiveHigh<P> {
-    /// Wrap `pin` as an active-high signal.
+impl<P, const ACTIVE_HIGH: bool> Signal<P, ACTIVE_HIGH> {
+    /// Wrap `pin` with the configured electrical polarity.
     #[must_use]
     pub const fn new(pin: P) -> Self {
         Self(pin)
@@ -96,18 +63,27 @@ impl<P> ActiveHigh<P> {
     }
 }
 
-impl<P: InputPin<Error = Infallible>> ActiveInput for ActiveHigh<P> {
+impl<P: InputPin<Error = Infallible>, const ACTIVE_HIGH: bool> ActiveInput
+    for Signal<P, ACTIVE_HIGH>
+{
     #[inline(always)]
     fn is_active(&mut self) -> bool {
-        let Ok(high) = self.0.is_high();
-        high
+        if ACTIVE_HIGH {
+            let Ok(high) = self.0.is_high();
+            high
+        } else {
+            let Ok(low) = self.0.is_low();
+            low
+        }
     }
 }
 
-impl<P: OutputPin<Error = Infallible>> ActiveOutput for ActiveHigh<P> {
+impl<P: OutputPin<Error = Infallible>, const ACTIVE_HIGH: bool> ActiveOutput
+    for Signal<P, ACTIVE_HIGH>
+{
     #[inline(always)]
     fn set_active(&mut self, active: bool) {
-        let Ok(()) = self.0.set_state(PinState::from(active));
+        let Ok(()) = self.0.set_state(PinState::from(active == ACTIVE_HIGH));
     }
 }
 

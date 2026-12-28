@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::power::Shutdown;
+use crate::power::{Shutdown, ShutdownEvidence};
 use crate::signal::{ActiveInput, ActiveOutput};
 use core::marker::PhantomData;
 use embedded_hal::delay::DelayNs;
@@ -88,31 +88,27 @@ struct ButtonSample {
 /// Debounces press duration to distinguish short clicks from shutdown holds.
 #[derive(Default)]
 struct ButtonTracker {
-    was_pressed: bool,
     hold_ticks: u8,
 }
 
 impl ButtonTracker {
     #[inline(always)]
-    const fn new(initially_pressed: bool) -> Self {
-        Self {
-            was_pressed: initially_pressed,
-            hold_ticks: 0,
-        }
+    const fn new() -> Self {
+        Self { hold_ticks: 0 }
     }
 
     #[inline(always)]
     fn sample(&mut self, pressed: bool) -> ButtonSample {
+        // `hold_ticks > 0` holds iff the preceding tick observed `pressed == true`,
+        // so a button held across boot (`hold_ticks == 0`) can never emit a click on release.
         let short_click = if pressed {
             self.hold_ticks = self.hold_ticks.saturating_add(1);
             false
         } else {
-            let clicked =
-                self.was_pressed && self.hold_ticks > 0 && self.hold_ticks < SHORT_CLICK_MAX_TICKS;
+            let clicked = self.hold_ticks > 0 && self.hold_ticks < SHORT_CLICK_MAX_TICKS;
             self.hold_ticks = 0;
             clicked
         };
-        self.was_pressed = pressed;
         ButtonSample {
             pressed,
             short_click,
@@ -144,7 +140,7 @@ impl TelemetryCache {
 
     #[inline(always)]
     fn record_disabled(&mut self) {
-        // `stale == STALE_TIMEOUT_TICKS` prevents reading `last_lights` until fresh telemetry arrives.
+        // `stale == STALE_TIMEOUT_TICKS` makes `output()` overwrite `last_lights` with standby lighting.
         self.stale = STALE_TIMEOUT_TICKS;
     }
 
@@ -154,14 +150,46 @@ impl TelemetryCache {
     }
 
     #[inline(always)]
-    fn active_lights(&self) -> Option<&Lights> {
-        (self.stale < STALE_TIMEOUT_TICKS).then_some(&self.last_lights)
+    fn output(&mut self, clock: &StatusClock) -> &Lights {
+        if self.stale >= STALE_TIMEOUT_TICKS {
+            // No fresh telemetry (initial, disabled, or 20 consecutive misses):
+            // write soft standby bar and headlight level in place.
+            self.last_lights.headlight = STANDBY_HEADLIGHT_PCT;
+            self.last_lights.alarm = false;
+            self.last_lights.pixels = [[0u8; 3]; 10];
+            if let Some(pixel) = self.last_lights.pixels.get_mut(clock.standby_pixel_index()) {
+                *pixel = STANDBY_PIXEL_RGB;
+            }
+        }
+        &self.last_lights
     }
 
     #[inline(always)]
     fn clear_pixels(&mut self) -> &[[u8; 3]; 10] {
         self.last_lights.pixels = [[0; 3]; 10];
         &self.last_lights.pixels
+    }
+}
+
+/// Reduced per-tick outcome from polling the link so `Telemetry` is borrowed
+/// once and never copied or reconstructed after rendering.
+enum PollOutcome {
+    Fresh { parked: bool },
+    Disabled,
+    Missed,
+    Reboot,
+}
+
+#[inline(always)]
+fn apply_sample(
+    cache: &mut TelemetryCache,
+    display: &mut Display,
+    board: Board,
+    sample: &Telemetry,
+) -> PollOutcome {
+    cache.record_sample(display, board, sample);
+    PollOutcome::Fresh {
+        parked: sample.is_safe_parked_for_shutdown(),
     }
 }
 
@@ -216,10 +244,10 @@ pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
 }
 
 impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
-    /// Create a fresh application controller seeded with the initial button state.
+    /// Create a fresh application controller.
     #[inline(always)]
     #[must_use]
-    pub fn new(initially_pressed: bool) -> Self {
+    pub fn new() -> Self {
         Self {
             _board: PhantomData,
             link: Link::default(),
@@ -227,7 +255,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             shutdown: Shutdown::default(),
             clock: StatusClock::default(),
             lights_on: true,
-            button: ButtonTracker::new(initially_pressed),
+            button: ButtonTracker::new(),
             cache: TelemetryCache::default(),
         }
     }
@@ -267,18 +295,39 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
         let req = self.link.request(B::BOARD);
         let rx_len = platform.exchange_frame(req, frame, POLL_TIMEOUT_MS);
-        let reply = if let Some(n) = rx_len
+        let outcome = if let Some(n) = rx_len
             && let Some(bytes) = frame.get(..n)
         {
             if BENCH_OTA
                 && bytes.len() == BENCH_REBOOT_FRAME.len()
                 && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
             {
-                return AppStep::SoftReset;
+                PollOutcome::Reboot
+            } else {
+                match self.link.receive(bytes) {
+                    Ok(Some(ref sample)) => {
+                        apply_sample(&mut self.cache, &mut self.display, B::BOARD, sample)
+                    }
+                    Ok(None) => {
+                        self.cache.record_disabled();
+                        PollOutcome::Disabled
+                    }
+                    Err(_) => {
+                        self.cache.record_miss();
+                        PollOutcome::Missed
+                    }
+                }
             }
-            self.link.receive(bytes).ok()
         } else {
-            None
+            self.cache.record_miss();
+            PollOutcome::Missed
+        };
+
+        let evidence = match outcome {
+            PollOutcome::Fresh { parked: true } => ShutdownEvidence::Parked,
+            PollOutcome::Fresh { parked: false } => ShutdownEvidence::Unsafe,
+            PollOutcome::Disabled | PollOutcome::Missed => ShutdownEvidence::Missing,
+            PollOutcome::Reboot => return AppStep::SoftReset,
         };
 
         let btn = self.button.sample(io.button.is_active());
@@ -286,28 +335,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             self.lights_on = !self.lights_on;
         }
 
-        let telemetry = match reply {
-            Some(Some(t)) => {
-                self.cache.record_sample(&mut self.display, B::BOARD, &t);
-                Some(t)
-            }
-            Some(None) => {
-                self.cache.record_disabled();
-                None
-            }
-            None => {
-                self.cache.record_miss();
-                None
-            }
-        };
-
-        let should_off = if telemetry.is_some() {
-            self.shutdown.sample(btn.pressed, telemetry.as_ref())
-        } else {
-            // On bench-ota without Refloat running, allow button hold to shut off cleanly.
-            self.shutdown.sample_parked(btn.pressed, BENCH_OTA)
-        };
-        if should_off {
+        if self.shutdown.update::<BENCH_OTA>(btn.pressed, evidence) {
             io.buzzer.activate();
             io.delay.delay_ms(SHUTDOWN_CHIRP_MS);
             io.buzzer.deactivate();
@@ -315,29 +343,21 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             return AppStep::Shutdown;
         }
 
-        if let Some(lights) = self.cache.active_lights() {
-            let hl = if self.lights_on { lights.headlight } else { 0 };
-            platform.set_headlights(hl);
-            platform.show_pixels(&lights.pixels);
-            io.buzzer
-                .set_active(lights.alarm && self.clock.alarm_beep_on());
-        } else {
-            // No Refloat telemetry yet (idle / bench): soft standby bar + click-toggleable headlights.
-            platform.set_headlights(if self.lights_on {
-                STANDBY_HEADLIGHT_PCT
-            } else {
-                0
-            });
-            let mut bar = [[0u8; 3]; 10];
-            if let Some(pixel) = bar.get_mut(self.clock.standby_pixel_index()) {
-                *pixel = STANDBY_PIXEL_RGB;
-            }
-            platform.show_pixels(&bar);
-            io.buzzer.deactivate();
-        }
+        let lights = self.cache.output(&self.clock);
+        platform.set_headlights(if self.lights_on { lights.headlight } else { 0 });
+        platform.show_pixels(&lights.pixels);
+        io.buzzer
+            .set_active(lights.alarm && self.clock.alarm_beep_on());
 
         io.delay.delay_ms(LOOP_DELAY_MS);
         AppStep::Continue
+    }
+}
+
+impl<B: BoardProfile, const BENCH_OTA: bool> Default for App<B, BENCH_OTA> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
     }
 }
 

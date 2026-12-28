@@ -11,13 +11,17 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
 
 use hk32f030m::{
-    FLASH_BASE, FLASH_CTRL_BASE, FLASH_SIZE, GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR,
-    GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, INITIAL_MSP, IWDG_BASE, IWDG_KEY_RELOAD,
-    IWDG_KEY_START, LOADER_PROTECTED, RCC_BASE, SRAM_BASE, USART1_BASE,
-    regs::{flash, rcc, usart1},
+    FLASH_BASE, FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR,
+    FLASH_SIZE, GPIO_AFRH, GPIO_AFRL, GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR,
+    GPIO_MODER, GPIO_ODR, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GPIOB_BASE,
+    GPIOC_BASE, GPIOD_BASE, HK32_SWD_MODER_AF, INITIAL_MSP, IWDG_BASE, IWDG_KEY_RELOAD,
+    IWDG_KEY_START, LOADER_PROTECTED, RCC_BASE, RCC_END, SRAM_BASE, SWD_MODER_AF, TIM1_BASE,
+    USART1_BASE,
+    regs::{flash, rcc, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask, swd_afrl_mask, tim1, usart1},
 };
 use lcm_protocol::recovery::{
     CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, KEY_OFFSET, Key, LOADER_SIZE, REQUEST_LEN,
@@ -37,7 +41,15 @@ const RCC_CSR: u64 = (RCC_BASE + rcc::CSR) as u64;
 const FLASH: u64 = FLASH_CTRL_BASE as u64;
 const UART: u64 = USART1_BASE as u64;
 const GPIO: u64 = GPIO_BASE as u64;
+const TIM1: u64 = TIM1_BASE as u64;
 const TICK: u64 = 0xe000_e010;
+const TICK_RVR: u64 = 0xe000_e014;
+const OPT_BYTES_START: u64 = 0x1fff_f800;
+const OPT_BYTES_END: u64 = 0x1fff_f818;
+const PC5_BIT: u32 = 1 << 5;
+const PC6_BIT: u32 = 1 << 6;
+const PC7_BIT: u32 = 1 << 7;
+const HEADLIGHT_DIR_MASK: u32 = PC6_BIT | PC7_BIT;
 
 const TEST_KEY: Key = [0x42; 32];
 
@@ -48,72 +60,73 @@ fn vesc_packet(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Build `lcm-loader`, `lcm-a`, and `lcm-b` with `xtask lcm`'s exact compiler
+/// flags so emulator runs never silently validate stale or differently-inlined
+/// binaries. Set `LCM_EMU_BIN_DIR` to test a specific prebuilt directory.
 fn load_or_build_binaries() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-
-    let primary_dir = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map(|p| {
-            if p.is_absolute() {
-                p
-            } else {
-                workspace_root.join(p)
+    static BIN_CACHE: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
+    BIN_CACHE
+        .get_or_init(|| {
+            if let Some(explicit) = env::var_os("LCM_EMU_BIN_DIR") {
+                let dir = PathBuf::from(explicit);
+                return try_read_bins(&dir).unwrap_or_else(|| {
+                    panic!(
+                        "LCM_EMU_BIN_DIR={} is missing lcm-loader.bin, lcm-a.bin, or lcm-b.bin",
+                        dir.display()
+                    )
+                });
             }
+
+            let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let workspace_root = manifest_dir
+                .parent()
+                .and_then(Path::parent)
+                .expect("workspace root");
+
+            // Build into an isolated cache directory so parallel `cargo test` runs never
+            // contend on the main Cargo target directory lock.
+            let cache_target = workspace_root.join("target/lcm-emu-cache");
+            for name in ["lcm-loader", "lcm-a", "lcm-b"] {
+                let status = Command::new("cargo")
+                    .current_dir(workspace_root)
+                    .args([
+                        "rustc",
+                        "--locked",
+                        "-p",
+                        "lcm-fw",
+                        "--target",
+                        "thumbv6m-none-eabi",
+                        "--release",
+                        "--no-default-features",
+                        "--features",
+                        "pintv",
+                        "--bin",
+                        name,
+                        "--target-dir",
+                    ])
+                    .arg(&cache_target)
+                    .args(["--", "-Cllvm-args=-inline-threshold=40"])
+                    .status()
+                    .expect("run cargo rustc for lcm-fw");
+                assert!(status.success(), "cargo rustc lcm-fw ({name}) failed");
+            }
+
+            let release_dir = cache_target.join("thumbv6m-none-eabi/release");
+            for name in ["lcm-loader", "lcm-a", "lcm-b"] {
+                let elf = release_dir.join(name);
+                let bin = release_dir.join(format!("{name}.bin"));
+                let status = Command::new("arm-none-eabi-objcopy")
+                    .args(["-O", "binary"])
+                    .arg(&elf)
+                    .arg(&bin)
+                    .status()
+                    .expect("run arm-none-eabi-objcopy");
+                assert!(status.success(), "arm-none-eabi-objcopy failed for {name}");
+            }
+
+            try_read_bins(&release_dir).expect("built lcm binaries should exist")
         })
-        .unwrap_or_else(|| workspace_root.join("target"))
-        .join("thumbv6m-none-eabi/release");
-
-    if let Some(bins) = try_read_bins(&primary_dir) {
-        return bins;
-    }
-
-    // Build into an isolated cache directory so parallel `cargo test` runs never
-    // contend on the main Cargo target directory lock.
-    let cache_target = workspace_root.join("target/lcm-emu-cache");
-    let status = Command::new("cargo")
-        .current_dir(workspace_root)
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "lcm-fw",
-            "--target",
-            "thumbv6m-none-eabi",
-            "--release",
-            "--no-default-features",
-            "--features",
-            "pintv",
-            "--bin",
-            "lcm-loader",
-            "--bin",
-            "lcm-a",
-            "--bin",
-            "lcm-b",
-            "--target-dir",
-        ])
-        .arg(&cache_target)
-        .status()
-        .expect("run cargo build for lcm-fw");
-    assert!(status.success(), "cargo build lcm-fw failed");
-
-    let release_dir = cache_target.join("thumbv6m-none-eabi/release");
-    for name in ["lcm-loader", "lcm-a", "lcm-b"] {
-        let elf = release_dir.join(name);
-        let bin = release_dir.join(format!("{name}.bin"));
-        let status = Command::new("rust-objcopy")
-            .args(["-O", "binary"])
-            .arg(&elf)
-            .arg(&bin)
-            .status()
-            .expect("run rust-objcopy");
-        assert!(status.success(), "rust-objcopy failed for {name}");
-    }
-
-    try_read_bins(&release_dir).expect("built lcm binaries should exist")
+        .clone()
 }
 
 fn try_read_bins(dir: &Path) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
@@ -140,10 +153,12 @@ struct RunConfig<'a> {
     iwdg_reset: bool,
     hold_ms: Option<u32>,
     expect_iwdg: bool,
+    uart_fault_trace: bool,
 }
 
 struct EmuState {
     expected_slot: u8,
+    allow_recovery_writes: bool,
     cut_at_halfword: Option<usize>,
     held_ticks: u32,
     ticks: u32,
@@ -162,9 +177,48 @@ struct EmuState {
     rx: VecDeque<u8>,
     lckr: HashMap<u64, Vec<u32>>,
     lckr_read: HashSet<u64>,
+    gpioc_set_masks: Vec<u32>,
+    pc5_reset_seen: bool,
+    pc5_output_verified: bool,
+    headlight_cleared: bool,
+    headlight_enables: usize,
+    uart_fault_trace: bool,
+    uart_pending_errors: u32,
+    uart_errors_injected: usize,
+    uart_icr_clears: usize,
+    truncated_frames_injected: usize,
+    shutdown_poll_target: usize,
     update_slots: Option<Slots>,
     sender: Sender,
     sender_confirmed: bool,
+    violation: Option<String>,
+}
+
+fn fail_hook(uc: &mut Unicorn<'_, EmuState>, msg: String) -> bool {
+    let st = uc.get_data_mut();
+    if st.violation.is_none() {
+        st.violation = Some(msg);
+    }
+    let _ = uc.emu_stop();
+    false
+}
+
+fn gpio_port_for_addr(addr: u64) -> Option<u32> {
+    let addr32 = u32::try_from(addr).ok()?;
+    for port in [GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE] {
+        if (port..port + 0x400).contains(&addr32) {
+            return Some(port);
+        }
+    }
+    None
+}
+
+fn expected_swd_moder(port: u32) -> u32 {
+    match port {
+        GPIOA_BASE => SWD_MODER_AF,
+        GPIOB_BASE | GPIOD_BASE => HK32_SWD_MODER_AF,
+        _ => 0,
+    }
 }
 
 fn put_u32(uc: &mut Unicorn<'_, EmuState>, addr: u64, value: u32) {
@@ -193,8 +247,10 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
         lckr.insert(u64::from(port + GPIO_LCKR), Vec::new());
     }
 
+    let shutdown_poll_target = 56;
     let state = EmuState {
         expected_slot: cfg.expected_slot,
+        allow_recovery_writes: cfg.update_images.is_some() && cfg.protected,
         cut_at_halfword: cfg.cut_at_halfword,
         held_ticks,
         ticks: 0,
@@ -213,9 +269,21 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
         rx: VecDeque::new(),
         lckr,
         lckr_read: HashSet::new(),
+        gpioc_set_masks: Vec::new(),
+        pc5_reset_seen: false,
+        pc5_output_verified: false,
+        headlight_cleared: false,
+        headlight_enables: 0,
+        uart_fault_trace: cfg.uart_fault_trace,
+        uart_pending_errors: 0,
+        uart_errors_injected: 0,
+        uart_icr_clears: 0,
+        truncated_frames_injected: 0,
+        shutdown_poll_target,
         update_slots: cfg.update_images.copied(),
         sender: Sender::default(),
         sender_confirmed: false,
+        violation: None,
     };
 
     let mut cpu =
@@ -253,6 +321,28 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
             u32::MAX
         },
     );
+    // Seed hardware reset SWD alternate-function MODER bits so every write is verified.
+    put_u32(&mut cpu, u64::from(GPIOA_BASE + GPIO_MODER), SWD_MODER_AF);
+    put_u32(
+        &mut cpu,
+        u64::from(GPIOB_BASE + GPIO_MODER),
+        HK32_SWD_MODER_AF,
+    );
+    put_u32(
+        &mut cpu,
+        u64::from(GPIOD_BASE + GPIO_MODER),
+        HK32_SWD_MODER_AF,
+    );
+
+    cpu.add_mem_hook(
+        HookType::MEM_READ,
+        OPT_BYTES_START,
+        OPT_BYTES_END - 1,
+        |uc, _mem_type, addr, _size, _value| {
+            fail_hook(uc, format!("forbidden Option Byte read at {addr:#x}"))
+        },
+    )
+    .expect("add option-byte read hook");
 
     cpu.add_mem_hook(
         HookType::MEM_READ,
@@ -277,6 +367,7 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                 put_u32(uc, addr, idr);
             } else if addr == UART + u64::from(usart1::ISR) {
                 let sr = usart1::ISR_TXE
+                    | st.uart_pending_errors
                     | if st.rx.is_empty() {
                         0
                     } else {
@@ -306,14 +397,208 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
             let sp_now = uc.reg_read(RegisterARM::SP).expect("read SP");
             let val32 = value as u32;
+            let in_app = (ROM + 8192..ROM + 16_384).contains(&pc_now);
             let expected = uc.get_data().expected_slot;
             let slot_start = ROM + 8192 + 4096 * u64::from(expected);
             let slot_end = slot_start + 4096;
 
+            if (OPT_BYTES_START..OPT_BYTES_END).contains(&addr) {
+                return fail_hook(uc, format!("forbidden Option Byte write at {addr:#x}"));
+            }
+            if addr == u64::from(FLASH_OPTKEYR) {
+                return fail_hook(
+                    uc,
+                    format!("forbidden FLASH_OPTKEYR write val={val32:#x}"),
+                );
+            }
+            if in_app {
+                if (RCC_BASE..RCC_END).contains(&(addr as u32)) {
+                    return fail_hook(
+                        uc,
+                        format!("app-side RCC write forbidden: addr={addr:#x} val={val32:#x}"),
+                    );
+                }
+                if (FLASH_CTRL_BASE..FLASH_CTRL_END).contains(&(addr as u32)) {
+                    return fail_hook(
+                        uc,
+                        format!(
+                            "app-side FLASH controller write forbidden: addr={addr:#x} val={val32:#x}"
+                        ),
+                    );
+                }
+                if addr == TICK || addr == TICK_RVR {
+                    return fail_hook(
+                        uc,
+                        format!(
+                            "app-side SysTick reinit forbidden: addr={addr:#x} val={val32:#x}"
+                        ),
+                    );
+                }
+                if addr == UART + u64::from(usart1::CR1) || addr == UART + u64::from(usart1::BRR) {
+                    return fail_hook(
+                        uc,
+                        format!("app-side USART1 reinit forbidden: addr={addr:#x} val={val32:#x}"),
+                    );
+                }
+                if (TIM1..TIM1 + 0x400).contains(&addr) && addr != TIM1 + u64::from(tim1::CCR2) {
+                    return fail_hook(
+                        uc,
+                        format!("app-side TIM1 reinit forbidden: addr={addr:#x} val={val32:#x}"),
+                    );
+                }
+            }
+
+            if let Some(port) = gpio_port_for_addr(addr) {
+                let offset = (addr as u32) - port;
+                if offset == GPIO_ODR {
+                    return fail_hook(
+                        uc,
+                        format!("GPIOx_ODR write forbidden: port={port:#x} val={val32:#x}"),
+                    );
+                }
+                if in_app && offset != GPIO_BSRR && offset != GPIO_BRR {
+                    return fail_hook(
+                        uc,
+                        format!(
+                            "app-side GPIO config write forbidden: addr={addr:#x} val={val32:#x}"
+                        ),
+                    );
+                }
+                match offset {
+                    GPIO_MODER => {
+                        let mask = swd_2bit_mask(port);
+                        if val32 & mask != expected_swd_moder(port) {
+                            return fail_hook(
+                                uc,
+                                format!("SWD MODER field modified on port {port:#x}: {val32:#x}"),
+                            );
+                        }
+                        if port == GPIOC_BASE {
+                            let pc5_mode = (val32 >> 10) & 0b11;
+                            if pc5_mode != 0 {
+                                if !uc.get_data().pc5_reset_seen {
+                                    return fail_hook(
+                                        uc,
+                                        format!(
+                                            "PC5 configured as non-input ({pc5_mode}) before being reset LOW"
+                                        ),
+                                    );
+                                }
+                                uc.get_data_mut().pc5_output_verified = true;
+                            }
+                        }
+                    }
+                    GPIO_OSPEEDR | GPIO_PUPDR => {
+                        if val32 & swd_2bit_mask(port) != 0 {
+                            return fail_hook(
+                                uc,
+                                format!(
+                                    "SWD 2-bit field modified on port {port:#x} offset {offset:#x}: {val32:#x}"
+                                ),
+                            );
+                        }
+                    }
+                    GPIO_OTYPER => {
+                        if val32 & swd_1bit_mask(port) != 0 {
+                            return fail_hook(
+                                uc,
+                                format!("SWD OTYPER field modified on port {port:#x}: {val32:#x}"),
+                            );
+                        }
+                    }
+                    GPIO_AFRL => {
+                        if val32 & swd_afrl_mask(port) != 0 {
+                            return fail_hook(
+                                uc,
+                                format!("SWD AFRL field modified on port {port:#x}: {val32:#x}"),
+                            );
+                        }
+                    }
+                    GPIO_AFRH => {
+                        if val32 & swd_afrh_mask(port) != 0 {
+                            return fail_hook(
+                                uc,
+                                format!("SWD AFRH field modified on port {port:#x}: {val32:#x}"),
+                            );
+                        }
+                    }
+                    GPIO_BSRR => {
+                        let set_mask = val32 & 0xffff;
+                        let reset_mask = val32 >> 16;
+                        if set_mask & swd_1bit_mask(port) != 0 {
+                            return fail_hook(
+                                uc,
+                                format!("SWD BSRR set modified on port {port:#x}: {val32:#x}"),
+                            );
+                        }
+                        if reset_mask & swd_1bit_mask(port) != 0 {
+                            return fail_hook(
+                                uc,
+                                format!("SWD BSRR reset modified on port {port:#x}: {val32:#x}"),
+                            );
+                        }
+                        if port == GPIOC_BASE {
+                            if set_mask & PC5_BIT != 0 {
+                                return fail_hook(
+                                    uc,
+                                    format!(
+                                        "PC5 (charge MOSFET) driven HIGH via GPIOC_BSRR: {val32:#x}"
+                                    ),
+                                );
+                            }
+                            let st = uc.get_data_mut();
+                            if reset_mask & PC5_BIT != 0 {
+                                st.pc5_reset_seen = true;
+                            }
+                            if reset_mask & HEADLIGHT_DIR_MASK == HEADLIGHT_DIR_MASK {
+                                st.headlight_cleared = true;
+                            }
+                            if set_mask != 0 {
+                                st.gpioc_set_masks.push(set_mask);
+                                if set_mask != PC6_BIT && set_mask != PC7_BIT {
+                                    return fail_hook(
+                                        uc,
+                                        format!("unexpected GPIOC_BSRR set mask: {set_mask:#x}"),
+                                    );
+                                }
+                                if !st.headlight_cleared {
+                                    return fail_hook(
+                                        uc,
+                                        format!(
+                                            "headlight direction {set_mask:#x} enabled without clearing PC6|PC7 first"
+                                        ),
+                                    );
+                                }
+                                st.headlight_cleared = false;
+                                st.headlight_enables += 1;
+                            }
+                        }
+                    }
+                    GPIO_BRR => {
+                        if val32 & swd_1bit_mask(port) != 0 {
+                            return fail_hook(
+                                uc,
+                                format!("SWD BRR modified on port {port:#x}: {val32:#x}"),
+                            );
+                        }
+                        if port == GPIOC_BASE {
+                            let st = uc.get_data_mut();
+                            if val32 & PC5_BIT != 0 {
+                                st.pc5_reset_seen = true;
+                            }
+                            if val32 & HEADLIGHT_DIR_MASK == HEADLIGHT_DIR_MASK {
+                                st.headlight_cleared = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             if (RAM..RAM + 4096).contains(&addr) {
                 let st = uc.get_data_mut();
                 st.min_sp = st.min_sp.min(sp_now);
-                if (ROM + 8192..ROM + 16_384).contains(&pc_now) {
+                if in_app {
                     st.app_min_sp = st.app_min_sp.min(sp_now);
                 }
                 assert!(
@@ -327,23 +612,36 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                 let st = uc.get_data_mut();
                 if (ROM..ROM + 8192).contains(&pc_now) && val32 == IWDG_KEY_START {
                     st.iwdg_enabled = true;
-                } else if (ROM + 8192..ROM + 16_384).contains(&pc_now) {
+                } else if in_app {
                     assert_eq!(
                         val32, IWDG_KEY_RELOAD,
                         "app wrote unexpected IWDG key {val32:#x}"
                     );
                     st.iwdg_pets += 1;
                 }
-            } else if addr == FLASH + u64::from(flash::CR)
-                && val32 == (flash::CR_PER | flash::CR_STRT)
-            {
-                let dest = u64::from(read_u32(uc, FLASH + u64::from(flash::AR)));
-                assert!(
-                    (slot_start..slot_end).contains(&dest),
-                    "flash erase outside inactive slot {expected}: {dest:#x}"
+            } else if addr == FLASH + u64::from(flash::CR) {
+                assert_eq!(
+                    val32 & FLASH_CR_FORBIDDEN_MASK,
+                    0,
+                    "forbidden FLASH_CR bits written: {val32:#x}"
                 );
-                uc.mem_write(dest, &[0xff; 128]).expect("erase page");
+                if val32 == (flash::CR_PER | flash::CR_STRT) {
+                    assert!(
+                        uc.get_data().allow_recovery_writes,
+                        "unexpected flash erase when recovery writes are disallowed"
+                    );
+                    let dest = u64::from(read_u32(uc, FLASH + u64::from(flash::AR)));
+                    assert!(
+                        (slot_start..slot_end).contains(&dest),
+                        "flash erase outside inactive slot {expected}: {dest:#x}"
+                    );
+                    uc.mem_write(dest, &[0xff; 128]).expect("erase page");
+                }
             } else if (ROM..ROM + 16_384).contains(&addr) {
+                assert!(
+                    uc.get_data().allow_recovery_writes,
+                    "unexpected flash write when recovery writes are disallowed: {addr:#x}"
+                );
                 assert!(
                     (slot_start..slot_end).contains(&addr),
                     "flash write outside inactive slot {expected}: {addr:#x}"
@@ -375,14 +673,25 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                 || addr == u64::from(GPIOA_BASE + GPIO_BRR))
                 && val32 == 2
             {
-                if (ROM + 8192..ROM + 16_384).contains(&pc_now) {
+                if in_app {
                     uc.get_data_mut().leds.push(addr);
                 }
             } else if addr == u64::from(GPIOA_BASE + GPIO_BRR) && val32 == 4 {
                 let st = uc.get_data_mut();
-                assert_eq!(st.polls, 56, "unexpected poll count at shutdown");
+                if st.polls != st.shutdown_poll_target {
+                    let polls = st.polls;
+                    let target = st.shutdown_poll_target;
+                    return fail_hook(
+                        uc,
+                        format!("unexpected poll count at shutdown: got {polls}, expected {target}"),
+                    );
+                }
                 st.off = true;
                 uc.emu_stop().expect("stop on power off");
+            } else if addr == UART + u64::from(usart1::ICR) {
+                let st = uc.get_data_mut();
+                st.uart_pending_errors &= !val32;
+                st.uart_icr_clears += 1;
             } else if addr == UART + u64::from(usart1::TDR) {
                 let st = uc.get_data_mut();
                 st.tx.push(val32 as u8);
@@ -399,9 +708,19 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
                         "Refloat poll from wrong slot: offset={offset:#x}, expected slot {expected}"
                     );
                     st.polls += 1;
-                    let reply_pkt =
-                        vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 15, 50]);
-                    st.rx.extend(reply_pkt);
+                    if st.uart_fault_trace && st.polls == 2 {
+                        st.uart_pending_errors = usart1::ISR_ERRORS;
+                        st.uart_errors_injected += 1;
+                    } else if st.uart_fault_trace && st.polls == 3 {
+                        let reply_pkt =
+                            vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 15, 50]);
+                        st.rx.extend(&reply_pkt[..6]);
+                        st.truncated_frames_injected += 1;
+                    } else {
+                        let reply_pkt =
+                            vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 15, 50]);
+                        st.rx.extend(reply_pkt);
+                    }
                 } else {
                     assert_eq!(&frame[2..7], &FRAME_PREFIX);
                     let slots = st
@@ -442,6 +761,11 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
     cpu.mem_read(ROM, &mut out).expect("read final flash");
 
     let st = cpu.get_data();
+    assert!(
+        st.violation.is_none(),
+        "MMIO hook violation: {}",
+        st.violation.as_deref().unwrap_or("")
+    );
     let total_stack = u64::from(sp) - st.min_sp;
     let app_stack = u64::from(sp) - st.app_min_sp;
     assert!(
@@ -486,6 +810,27 @@ fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_
         assert_eq!(st.writes, if expect_install { 2048 } else { 0 });
         assert_eq!(st.confirms, if expect_install { 3 } else { 0 });
         assert_eq!(st.sender_confirmed, expect_install);
+        assert!(
+            st.pc5_reset_seen && st.pc5_output_verified,
+            "PC5 must be reset LOW before output configuration"
+        );
+        assert!(
+            st.headlight_enables > 0
+                && st
+                    .gpioc_set_masks
+                    .iter()
+                    .all(|&m| m == PC6_BIT || m == PC7_BIT),
+            "expected safe GPIOC headlight set masks, got {:?}",
+            st.gpioc_set_masks
+        );
+        if cfg.uart_fault_trace {
+            assert_eq!(st.uart_errors_injected, 1);
+            assert!(
+                st.uart_icr_clears > 0,
+                "expected USART1_ICR to clear injected line errors"
+            );
+            assert_eq!(st.truncated_frames_injected, 1);
+        }
     }
 
     out
@@ -507,6 +852,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
             iwdg_reset: false,
             hold_ms: None,
             expect_iwdg: false,
+            uart_fault_trace: false,
         },
     );
     assert_eq!(initial, original);
@@ -526,6 +872,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
             iwdg_reset: false,
             hold_ms: None,
             expect_iwdg: false,
+            uart_fault_trace: false,
         },
     );
     assert_eq!(unprotected, original);
@@ -541,6 +888,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
             iwdg_reset: false,
             hold_ms: None,
             expect_iwdg: false,
+            uart_fault_trace: false,
         },
     );
     assert_eq!(
@@ -554,6 +902,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
                 iwdg_reset: false,
                 hold_ms: None,
                 expect_iwdg: false,
+                uart_fault_trace: false,
             },
         ),
         torn
@@ -570,6 +919,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
             iwdg_reset: false,
             hold_ms: None,
             expect_iwdg: true,
+            uart_fault_trace: false,
         },
     );
     assert_eq!(
@@ -583,6 +933,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
                 iwdg_reset: false,
                 hold_ms: None,
                 expect_iwdg: true,
+                uart_fault_trace: false,
             },
         ),
         after_v2
@@ -603,6 +954,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
             iwdg_reset: false,
             hold_ms: None,
             expect_iwdg: true,
+            uart_fault_trace: false,
         },
     );
     assert_eq!(
@@ -616,6 +968,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
                 iwdg_reset: false,
                 hold_ms: None,
                 expect_iwdg: true,
+                uart_fault_trace: false,
             },
         ),
         after_v3
@@ -633,6 +986,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
                 iwdg_reset: true,
                 hold_ms: None,
                 expect_iwdg: false,
+                uart_fault_trace: false,
             },
         ),
         after_v3
@@ -650,6 +1004,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
                 iwdg_reset: false,
                 hold_ms: Some(2000),
                 expect_iwdg: false,
+                uart_fault_trace: false,
             },
         ),
         after_v3
@@ -671,6 +1026,7 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
             iwdg_reset: false,
             hold_ms: None,
             expect_iwdg: true,
+            uart_fault_trace: false,
         },
     );
     assert_eq!(
@@ -684,8 +1040,30 @@ fn lcm_loader_and_app_update_fallback_and_wraparound_in_cortex_m0_emulator() {
                 iwdg_reset: false,
                 hold_ms: None,
                 expect_iwdg: true,
+                uart_fault_trace: false,
             },
         ),
         wrapped
     );
+}
+
+#[test]
+fn app_recovers_from_uart_errors_and_truncated_frames() {
+    let (loader, app_a, _) = load_or_build_binaries();
+    let original = build_factory_image(&loader, 1, &app_a);
+
+    let after = run_emulation(
+        &original,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: false,
+            uart_fault_trace: true,
+        },
+    );
+    assert_eq!(after, original);
 }
