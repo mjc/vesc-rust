@@ -1,13 +1,11 @@
 //! Wire protocol types, BLE command parser, reply encoder, and UART recovery codec.
 
-use core::ops::Range;
-
-use lcm_protocol::recovery::{CONFIRM_LEN, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE};
-
-// Matches lcm_protocol::recovery (made pub in feat/lcm-firmware).
-pub(crate) const DONE_PAGE_INDEX: u8 = 0xff;
-pub(crate) const FRAME_PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
-use vesc_protocol::{LeReader, LeWriter, seal_short_frame, wire_enum};
+use lcm_protocol::recovery::{
+    CONFIRM_PAYLOAD_LEN, Confirmation, ImageVersion, PageIndex, REQUEST_PAYLOAD_LEN, RawHeader,
+    RequestHeader, decode_confirmation_from_validated_payload,
+    decode_request_from_validated_payload,
+};
+use vesc_protocol::{LeReader, LeWriter, SHORT_FRAME_OVERHEAD, wire_enum};
 use vescpkg_rs::UartError;
 
 use crate::ota::OtaSnapshot;
@@ -39,37 +37,11 @@ pub const MAX_CAPTURED_FRAME: usize = 64;
 /// Maximum reply size returned by any command handler.
 pub const MAX_REPLY_LEN: usize = 2 + RX_RING_CAP;
 
-/// Number of 128-byte pages in a 4 KiB LCM application slot.
-pub(crate) const PAGES_PER_SLOT: usize = SLOT_SIZE / PAGE_SIZE;
-const PAGES_PER_SLOT_U8: u8 = 32;
-const SHORT_FRAME_HEADER_LEN: usize = 2;
-const SHORT_FRAME_TRAILER_LEN: usize = 3;
-const RECOVERY_HEADER_LEN: usize = FRAME_PREFIX.len() + 1 + 1 + 4;
-const RECOVERY_TAG_LEN: usize = 32;
 const ACK_LEN: usize = 2;
 const STATUS_HEADER_LEN: usize = 15;
 const OTA_STATUS_LEN: usize = 14;
-const RESPONSE_TAG_OFFSET: usize = SHORT_FRAME_HEADER_LEN + RECOVERY_HEADER_LEN + PAGE_SIZE;
-const RESPONSE_TAG_END: usize = RESPONSE_TAG_OFFSET + RECOVERY_TAG_LEN;
-const PREFIX_0: u8 = FRAME_PREFIX[0];
-const PREFIX_1: u8 = FRAME_PREFIX[1];
-const PREFIX_2: u8 = FRAME_PREFIX[2];
-const PREFIX_3: u8 = FRAME_PREFIX[3];
-const PREFIX_4: u8 = FRAME_PREFIX[4];
 
-const _: () = assert!(PAGES_PER_SLOT == 32 && PAGES_PER_SLOT_U8 == 32);
-const _: () = assert!(MAX_TX_CHUNK <= RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
-const _: () =
-    assert!(REQUEST_LEN == SHORT_FRAME_HEADER_LEN + RECOVERY_HEADER_LEN + SHORT_FRAME_TRAILER_LEN);
-const _: () = assert!(
-    RESPONSE_LEN
-        == SHORT_FRAME_HEADER_LEN
-            + RECOVERY_HEADER_LEN
-            + PAGE_SIZE
-            + RECOVERY_TAG_LEN
-            + SHORT_FRAME_TRAILER_LEN
-);
-const _: () = assert!(RESPONSE_TAG_OFFSET == 141 && RESPONSE_TAG_END == 173);
+const _: () = assert!(MAX_TX_CHUNK <= lcm_protocol::recovery::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
 wire_enum! {
     /// Status code describing `HW_UART_DEV` initialization.
@@ -135,59 +107,6 @@ impl OtaState {
             Self::Armed | Self::Sending => true,
             Self::Idle | Self::Loading | Self::Done | Self::Error => false,
         }
-    }
-}
-
-/// Validated dual-slot application target (`0` = slot A, `1` = slot B).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum SlotId {
-    A = 0,
-    B = 1,
-}
-
-impl SlotId {
-    pub(crate) const fn try_from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::A),
-            1 => Some(Self::B),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn as_u8(self) -> u8 {
-        match self {
-            Self::A => 0,
-            Self::B => 1,
-        }
-    }
-}
-
-/// Validated 128-byte page index within a 4 KiB application slot (`0..32`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PageIndex(u8);
-
-impl PageIndex {
-    pub(crate) const fn try_new(raw: u8) -> Option<Self> {
-        if raw < PAGES_PER_SLOT_U8 {
-            Some(Self(raw))
-        } else {
-            None
-        }
-    }
-
-    pub(crate) const fn as_u8(self) -> u8 {
-        self.0
-    }
-
-    pub(crate) fn byte_range(self) -> Option<Range<usize>> {
-        let start = usize::from(self.0).checked_mul(PAGE_SIZE)?;
-        let end = start.checked_add(PAGE_SIZE)?;
-        Some(start..end)
-    }
-
-    pub(crate) fn mask_bit(self) -> u32 {
-        1_u32.checked_shl(u32::from(self.0)).unwrap_or(0)
     }
 }
 
@@ -297,87 +216,51 @@ impl<'a> Command<'a> {
     }
 }
 
-/// Decoded header fields shared by `lcm-loader` `REQUEST` and `CONFIRM` frames.
+/// Recovery event decoded from a CRC-verified short VESC frame using the shared
+/// `lcm-protocol` codec while preserving raw diagnostics for invalid requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RecoveryHeader {
-    pub(crate) slot: u8,
-    pub(crate) page: u8,
-    pub(crate) version: u32,
+pub(crate) enum RecoveryEvent {
+    /// Valid loader poll requesting one 128-byte page for an inactive slot.
+    Request(RequestHeader),
+    /// Prefix-matched `REQUEST`-length frame with an invalid slot or page byte.
+    InvalidRequest(RawHeader),
+    /// Valid loader completion confirmation after committing and verifying the slot.
+    Confirm(Confirmation),
 }
 
-impl RecoveryHeader {
-    /// Encode a complete sealed `RESPONSE_LEN` short VESC frame for `page_bytes`
-    /// with a zeroed 32-byte tag region (matching the Cortex-M0 bootloader).
-    pub(crate) fn encode_response(
-        self,
-        page_bytes: &[u8; PAGE_SIZE],
-        out: &mut [u8; RESPONSE_LEN],
-    ) -> bool {
-        let mut writer = LeWriter::new(out);
-        let written = writer.write_u8(0).is_ok()
-            && writer.write_u8(0).is_ok()
-            && writer.write_bytes(&FRAME_PREFIX).is_ok()
-            && writer.write_u8(self.slot).is_ok()
-            && writer.write_u8(self.page).is_ok()
-            && writer.write_u32(self.version).is_ok()
-            && writer.write_bytes(page_bytes).is_ok();
-        if !written {
-            return false;
+impl RecoveryEvent {
+    /// Parse a CRC-verified short VESC frame into a loader recovery event, if applicable.
+    pub(crate) fn parse_verified_short_frame(short_frame: &[u8]) -> Option<Self> {
+        let payload_len = short_frame.len().checked_sub(SHORT_FRAME_OVERHEAD)?;
+        let payload = short_frame.get(2..2_usize.checked_add(payload_len)?)?;
+        if let Ok(req) = <&[u8; REQUEST_PAYLOAD_LEN]>::try_from(payload) {
+            return match decode_request_from_validated_payload(req) {
+                Ok(header) => Some(Self::Request(header)),
+                Err(err) => err.raw_header().map(Self::InvalidRequest),
+            };
         }
-        if let Some(tail) = out.get_mut(RESPONSE_TAG_OFFSET..RESPONSE_TAG_END) {
-            tail.fill(0);
-        } else {
-            return false;
+        if let Ok(confirm) = <&[u8; CONFIRM_PAYLOAD_LEN]>::try_from(payload) {
+            return decode_confirmation_from_validated_payload(confirm)
+                .ok()
+                .map(Self::Confirm);
         }
-        seal_short_frame(out)
+        None
     }
 }
 
-/// Validated `lcm-loader` UART recovery frame parsed from a short VESC frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecoveryFrame {
-    /// Loader poll requesting one 128-byte page for an inactive slot.
-    Request(RecoveryHeader),
-    /// Loader completion confirmation after committing and verifying the slot.
-    Confirm(RecoveryHeader),
+pub(crate) const fn observed_from_request(header: RequestHeader) -> (u8, u8, u32) {
+    (
+        header.slot.as_u8(),
+        header.page.as_u8(),
+        ImageVersion::option_to_raw(header.previous),
+    )
 }
 
-impl RecoveryFrame {
-    /// Parse a CRC-verified short VESC frame into a loader recovery frame, if applicable.
-    pub(crate) fn parse(short_frame: &[u8]) -> Option<Self> {
-        let [
-            _,
-            _,
-            PREFIX_0,
-            PREFIX_1,
-            PREFIX_2,
-            PREFIX_3,
-            PREFIX_4,
-            slot,
-            page,
-            v0,
-            v1,
-            v2,
-            v3,
-            ..,
-        ] = short_frame
-        else {
-            return None;
-        };
-        let header = RecoveryHeader {
-            slot: *slot,
-            page: *page,
-            version: u32::from_le_bytes([*v0, *v1, *v2, *v3]),
-        };
-        if short_frame.len() == CONFIRM_LEN && header.page == DONE_PAGE_INDEX {
-            Some(Self::Confirm(header))
-        } else if short_frame.len() == REQUEST_LEN {
-            Some(Self::Request(header))
-        } else {
-            None
-        }
-    }
-}
+#[cfg(test)]
+pub(crate) use lcm_protocol::recovery::{
+    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN,
+    RequestedPage, SlotId, encode_loader_response_into,
+};
 
 fn encode_ack(dst: &mut [u8; ACK_LEN], cmd: u8, status: u8) -> usize {
     *dst = [cmd, status];
@@ -576,6 +459,8 @@ mod tests {
 
     #[test]
     fn parses_recovery_request_and_confirm_and_encodes_response() {
+        use vesc_protocol::seal_short_frame;
+
         let mut req = [0_u8; REQUEST_LEN];
         req[2..7].copy_from_slice(&FRAME_PREFIX);
         req[7] = 1;
@@ -583,12 +468,24 @@ mod tests {
         req[9..13].copy_from_slice(&42_u32.to_le_bytes());
         assert!(seal_short_frame(&mut req));
 
-        let parsed = RecoveryFrame::parse(&req);
+        let header = RequestHeader {
+            slot: SlotId::B,
+            page: RequestedPage::try_from_u8(5).unwrap(),
+            previous: ImageVersion::try_new(42),
+        };
         assert_eq!(
-            parsed,
-            Some(RecoveryFrame::Request(RecoveryHeader {
+            RecoveryEvent::parse_verified_short_frame(&req),
+            Some(RecoveryEvent::Request(header))
+        );
+
+        let mut bad_page_req = req;
+        bad_page_req[8] = 32;
+        assert!(seal_short_frame(&mut bad_page_req));
+        assert_eq!(
+            RecoveryEvent::parse_verified_short_frame(&bad_page_req),
+            Some(RecoveryEvent::InvalidRequest(RawHeader {
                 slot: 1,
-                page: 5,
+                page: 32,
                 version: 42,
             }))
         );
@@ -600,29 +497,23 @@ mod tests {
         confirm[9..13].copy_from_slice(&99_u32.to_le_bytes());
         assert!(seal_short_frame(&mut confirm));
         assert_eq!(
-            RecoveryFrame::parse(&confirm),
-            Some(RecoveryFrame::Confirm(RecoveryHeader {
-                slot: 0,
-                page: DONE_PAGE_INDEX,
-                version: 99,
+            RecoveryEvent::parse_verified_short_frame(&confirm),
+            Some(RecoveryEvent::Confirm(Confirmation {
+                slot: SlotId::A,
+                version: ImageVersion::try_new(99).unwrap(),
             }))
         );
 
         // Wrong prefix or length is ignored.
         let mut bad_prefix = req;
         bad_prefix[6] = 0xfe;
-        assert_eq!(RecoveryFrame::parse(&bad_prefix), None);
-        assert_eq!(RecoveryFrame::parse(&req[..10]), None);
+        assert_eq!(RecoveryEvent::parse_verified_short_frame(&bad_prefix), None);
+        assert_eq!(RecoveryEvent::parse_verified_short_frame(&req[..10]), None);
 
-        // Encode response and verify CRC + zeroed tag region.
+        // Encode response using shared lcm-protocol encoder and verify CRC + zeroed tag region.
         let page = [0x5a_u8; PAGE_SIZE];
         let mut out = [0xff_u8; RESPONSE_LEN];
-        let header = RecoveryHeader {
-            slot: 1,
-            page: 5,
-            version: 42,
-        };
-        assert!(header.encode_response(&page, &mut out));
+        encode_loader_response_into(header, &page, &mut out);
         assert_eq!(out[0], vesc_protocol::SHORT_FRAME_START);
         assert_eq!(out[1], u8::try_from(RESPONSE_LEN - 5).unwrap());
         assert_eq!(&out[2..13], &req[2..13]);

@@ -1,11 +1,12 @@
 //! Buffered local UART OTA transfer state machine and 4 KiB slot buffer.
 
-use core::num::NonZeroU32;
-
-use lcm_protocol::recovery::{PAGE_SIZE, RESPONSE_LEN, SLOT_SIZE};
+use lcm_protocol::recovery::{
+    ImageVersion, PAGE_SIZE, PageIndex, RESPONSE_LEN, SLOT_SIZE, SlotId,
+    encode_loader_response_into,
+};
 
 use crate::protocol::{
-    OtaArmError, OtaBeginError, OtaPageStatus, OtaState, PageIndex, RecoveryFrame, SlotId,
+    OtaArmError, OtaBeginError, OtaPageStatus, OtaState, RecoveryEvent, observed_from_request,
 };
 
 const UNSET_REQUEST_FIELD: u8 = 0xff;
@@ -31,7 +32,7 @@ impl LastRequest {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct ImageId {
     slot: SlotId,
-    version: NonZeroU32,
+    version: ImageVersion,
 }
 
 /// Bitmask tracking which of the 32 pages have been uploaded since `CMD_OTA_BEGIN`.
@@ -219,7 +220,7 @@ impl OtaTransfer {
         let Some(slot_id) = SlotId::try_from_u8(slot) else {
             return Err(OtaBeginError::InvalidArgs);
         };
-        let Some(nonzero_version) = NonZeroU32::new(version) else {
+        let Some(nonzero_version) = ImageVersion::try_new(version) else {
             return Err(OtaBeginError::InvalidArgs);
         };
         self.phase = OtaPhase::Loading {
@@ -272,21 +273,20 @@ impl OtaTransfer {
         Ok(())
     }
 
-    /// Process a validated `lcm-loader` recovery frame, populating `ota_reply`
+    /// Process a validated `lcm-loader` recovery event, populating `ota_reply`
     /// and returning `true` when a UART response must be transmitted. Call
     /// [`Self::record_response_sent`] with the session generation captured at
     /// preparation time only after UART write succeeds.
-    pub(crate) fn handle_recovery_frame(
+    pub(crate) fn handle_recovery_event(
         &mut self,
-        frame: RecoveryFrame,
+        event: RecoveryEvent,
         ota_reply: &mut [u8; RESPONSE_LEN],
     ) -> bool {
-        match frame {
-            RecoveryFrame::Confirm(header) => {
+        match event {
+            RecoveryEvent::Confirm(confirm) => {
                 match self.phase {
                     OtaPhase::Armed { image } | OtaPhase::Sending { image, .. }
-                        if header.slot == image.slot.as_u8()
-                            && header.version == image.version.get() =>
+                        if confirm.slot == image.slot && confirm.version == image.version =>
                     {
                         self.phase = OtaPhase::Done {
                             image,
@@ -302,11 +302,35 @@ impl OtaTransfer {
                 }
                 false
             }
-            RecoveryFrame::Request(header) => {
+            RecoveryEvent::InvalidRequest(raw) => {
                 self.last_request = Some(ObservedRequest {
-                    slot: header.slot,
-                    page: header.page,
-                    version: header.version,
+                    slot: raw.slot,
+                    page: raw.page,
+                    version: raw.version,
+                });
+                match self.phase {
+                    OtaPhase::Armed { image } => {
+                        self.phase = OtaPhase::Error {
+                            image,
+                            pages_sent: 0,
+                        };
+                    }
+                    OtaPhase::Sending { image, pages_sent } => {
+                        self.phase = OtaPhase::Error { image, pages_sent };
+                    }
+                    OtaPhase::Idle { .. }
+                    | OtaPhase::Loading { .. }
+                    | OtaPhase::Done { .. }
+                    | OtaPhase::Error { .. } => {}
+                }
+                false
+            }
+            RecoveryEvent::Request(header) => {
+                let (slot, page, version) = observed_from_request(header);
+                self.last_request = Some(ObservedRequest {
+                    slot,
+                    page,
+                    version,
                 });
                 let (image, pages_sent) = match self.phase {
                     OtaPhase::Armed { image } => (image, 0),
@@ -316,18 +340,15 @@ impl OtaTransfer {
                     | OtaPhase::Done { .. }
                     | OtaPhase::Error { .. } => return false,
                 };
-                let Some(page_index) = PageIndex::try_new(header.page) else {
-                    self.phase = OtaPhase::Error { image, pages_sent };
-                    return false;
-                };
-                if header.slot != image.slot.as_u8() {
+                if header.slot != image.slot {
                     self.phase = OtaPhase::Error { image, pages_sent };
                     return false;
                 }
-                let Some(page_bytes) = self.page_slot(page_index) else {
+                let Some(page_bytes) = self.page_slot(header.page.as_page_index()) else {
                     return false;
                 };
-                header.encode_response(page_bytes, ota_reply)
+                encode_loader_response_into(header, page_bytes, ota_reply);
+                true
             }
         }
     }
@@ -359,20 +380,20 @@ impl OtaTransfer {
     }
 
     fn page_slot(&self, page: PageIndex) -> Option<&[u8; PAGE_SIZE]> {
-        let range = page.byte_range()?;
-        self.slot_buf.get(range)?.try_into().ok()
+        self.slot_buf.get(page.byte_range())?.try_into().ok()
     }
 
     fn page_slot_mut(&mut self, page: PageIndex) -> Option<&mut [u8; PAGE_SIZE]> {
-        let range = page.byte_range()?;
-        self.slot_buf.get_mut(range)?.try_into().ok()
+        self.slot_buf.get_mut(page.byte_range())?.try_into().ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{DONE_PAGE_INDEX, PAGES_PER_SLOT, RecoveryHeader};
+    use lcm_protocol::recovery::{
+        Confirmation, PAGES_PER_SLOT, RawHeader, RequestHeader, RequestedPage,
+    };
     use vescpkg_rs::pin_init::PtrPinWith;
 
     fn load_and_arm(ota: &mut OtaTransfer, slot: u8, version: u32, image: &[u8; SLOT_SIZE]) {
@@ -451,11 +472,11 @@ mod tests {
         load_and_arm(&mut ota, 1, 5, &image);
 
         let mut reply = [0_u8; RESPONSE_LEN];
-        assert!(!ota.handle_recovery_frame(
-            RecoveryFrame::Request(RecoveryHeader {
-                slot: 0,
-                page: 31,
-                version: 4,
+        assert!(!ota.handle_recovery_event(
+            RecoveryEvent::Request(RequestHeader {
+                slot: SlotId::A,
+                page: RequestedPage::Manifest,
+                previous: ImageVersion::try_new(4),
             }),
             &mut reply,
         ));
@@ -472,8 +493,8 @@ mod tests {
 
         // Invalid page index (>= 32) also transitions to Error.
         load_and_arm(&mut ota, 0, 6, &image);
-        assert!(!ota.handle_recovery_frame(
-            RecoveryFrame::Request(RecoveryHeader {
+        assert!(!ota.handle_recovery_event(
+            RecoveryEvent::InvalidRequest(RawHeader {
                 slot: 0,
                 page: 32,
                 version: 5,
@@ -490,32 +511,29 @@ mod tests {
         load_and_arm(&mut ota, 1, 9, &image);
 
         let mut reply = [0_u8; RESPONSE_LEN];
-        assert!(!ota.handle_recovery_frame(
-            RecoveryFrame::Confirm(RecoveryHeader {
-                slot: 1,
-                page: DONE_PAGE_INDEX,
-                version: 8,
+        assert!(!ota.handle_recovery_event(
+            RecoveryEvent::Confirm(Confirmation {
+                slot: SlotId::B,
+                version: ImageVersion::try_new(8).unwrap(),
             }),
             &mut reply,
         ));
         assert_eq!(ota.snapshot().state, OtaState::Armed);
         assert_eq!(ota.snapshot().confirm_version, 0);
 
-        assert!(!ota.handle_recovery_frame(
-            RecoveryFrame::Confirm(RecoveryHeader {
-                slot: 0,
-                page: DONE_PAGE_INDEX,
-                version: 9,
+        assert!(!ota.handle_recovery_event(
+            RecoveryEvent::Confirm(Confirmation {
+                slot: SlotId::A,
+                version: ImageVersion::try_new(9).unwrap(),
             }),
             &mut reply,
         ));
         assert_eq!(ota.snapshot().state, OtaState::Armed);
 
-        assert!(!ota.handle_recovery_frame(
-            RecoveryFrame::Confirm(RecoveryHeader {
-                slot: 1,
-                page: DONE_PAGE_INDEX,
-                version: 9,
+        assert!(!ota.handle_recovery_event(
+            RecoveryEvent::Confirm(Confirmation {
+                slot: SlotId::B,
+                version: ImageVersion::try_new(9).unwrap(),
             }),
             &mut reply,
         ));
@@ -527,11 +545,11 @@ mod tests {
     fn records_last_request_even_while_idle() {
         let mut ota = OtaTransfer::new();
         let mut reply = [0_u8; RESPONSE_LEN];
-        assert!(!ota.handle_recovery_frame(
-            RecoveryFrame::Request(RecoveryHeader {
-                slot: 1,
-                page: 31,
-                version: 1,
+        assert!(!ota.handle_recovery_event(
+            RecoveryEvent::Request(RequestHeader {
+                slot: SlotId::B,
+                page: RequestedPage::Manifest,
+                previous: ImageVersion::try_new(1),
             }),
             &mut reply,
         ));
@@ -569,11 +587,11 @@ mod tests {
 
         // Page data cannot be served from Loading.
         let mut reply = [0_u8; RESPONSE_LEN];
-        assert!(!ota.handle_recovery_frame(
-            RecoveryFrame::Request(RecoveryHeader {
-                slot: 1,
-                page: 0,
-                version: 1,
+        assert!(!ota.handle_recovery_event(
+            RecoveryEvent::Request(RequestHeader {
+                slot: SlotId::B,
+                page: RequestedPage::try_from_u8(0).unwrap(),
+                previous: ImageVersion::try_new(1),
             }),
             &mut reply,
         ));
@@ -630,11 +648,11 @@ mod tests {
         let gen1 = ota.generation();
 
         let mut reply = [0_u8; RESPONSE_LEN];
-        assert!(ota.handle_recovery_frame(
-            RecoveryFrame::Request(RecoveryHeader {
-                slot: 1,
-                page: 31,
-                version: 4,
+        assert!(ota.handle_recovery_event(
+            RecoveryEvent::Request(RequestHeader {
+                slot: SlotId::B,
+                page: RequestedPage::Manifest,
+                previous: ImageVersion::try_new(4),
             }),
             &mut reply,
         ));
