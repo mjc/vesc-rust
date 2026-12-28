@@ -35,8 +35,8 @@ use hk32f030m::hal::{
     ws2812,
 };
 use hk32f030m::{
-    GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, GpioPin, OutputSpeed, OutputType, PinMode,
-    Pull, regs::rcc,
+    AhbClocks, AlternateFunction, Apb2Clocks, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE,
+    GpioPin, OutputSpeed, OutputType, PinMode, Pull,
 };
 use lcm_core::{Board, BoardProfile, MAX_FRAME};
 use vesc_protocol::push_short_frame_byte;
@@ -132,9 +132,9 @@ const PD3: GpioPin = GpioPin::new(3); // ADC1 input (AF7 analog)
 const PD4: GpioPin = GpioPin::new(4); // WS2812 status bar
 const PD6: GpioPin = GpioPin::new(6); // USART1 RX (AF1)
 
-const AF_USART1: u8 = 1;
-const AF_TIM1: u8 = 3;
-const AF_ADC1: u8 = 7;
+const AF_USART1: AlternateFunction = AlternateFunction::Af1;
+const AF_TIM1: AlternateFunction = AlternateFunction::Af3;
+const AF_ADC1: AlternateFunction = AlternateFunction::Af7;
 
 /// Compile-time board profile ZST for the linked app slot.
 #[cfg(feature = "adv2")]
@@ -159,10 +159,10 @@ const _: () = {
     assert!(size_of::<AppPeripherals<PowerButton, StatusLed, Buzzer, SysTickDelay>>() == 0);
 };
 
-/// `USART1` baud divider for 115200 baud at 32 MHz PCLK (`32_000_000 / 115_200`).
-const USART1_BRR_115200: u32 = 278;
-/// SysTick reload for 1 ms ticks at 32 MHz HCLK (`32_000 - 1`).
-const SYSTICK_RELOAD_1MS: u32 = 31_999;
+/// `USART1` baud rate (`115200` 8N1).
+const USART1_BAUD: u32 = 115_200;
+/// `SysTick` polling tick rate (`1000 Hz` = 1 ms ticks).
+const SYSTICK_HZ: u32 = 1_000;
 
 /// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2` brightness (`PB4`).
 pub fn set_headlights(level: i8) {
@@ -240,8 +240,8 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
     // Enable GPIOA..D clocks and APB2 clocks (USART1, TIM1, ADC1) so all
     // LCM peripherals are ready before GPIOx_LCKR locks pin modes.
     clock::enable_clocks(
-        rcc::AHBENR_GPIOA_TO_D,
-        rcc::APB2ENR_USART1 | rcc::APB2ENR_TIM1 | rcc::APB2ENR_ADC1,
+        AhbClocks::GPIOA_TO_D,
+        Apb2Clocks::USART1 | Apb2Clocks::TIM1 | Apb2Clocks::ADC1,
     );
 
     // PC3: power button (pull-up input); PC4: ADC1 (AF7 analog);
@@ -263,7 +263,7 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
 
     // Wait for physical power button on cold start unless built for bench-ota.
     #[cfg(not(feature = "bench-ota"))]
-    if !cause.warm {
+    if !cause.is_warm() {
         let mut button = PowerButton::default();
         while !button.is_active() {
             hk32f030m::cortex_m::asm::nop();
@@ -280,7 +280,7 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
         { PA1.mode(PinMode::Output) | PA2.mode(PinMode::Output) | PA3.mode(PinMode::Output) },
     >();
 
-    clock::init_hsi32();
+    let clocks = clock::init_hsi32();
 
     // PB4: TIM1_CH2 (AF3); PB5 (SWCLK) preserved and enforced at compile time.
     gpio.configure_afrl::<GPIOB_BASE, { PB4.afr_mask() }, { PB4.afr(AF_TIM1) }>();
@@ -289,7 +289,7 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
         { PB4.mode_mask() },
         { PB4.mode(PinMode::AlternateFunction) },
     >();
-    Tim1Ch2Pwm::init_100hz();
+    Tim1Ch2Pwm::init_100hz(&clocks);
 
     // PD1/PD6: USART1 (AF1); PD2/PD3: ADC1 (AF7 analog); PD4: WS2812 LOW.
     // PD5 (SWDIO) preserved and enforced at compile time.
@@ -317,8 +317,8 @@ pub fn init_loader_hardware(gpio: &mut UnlockedGpio) -> ResetCause {
         },
     >();
 
-    Usart1::init(USART1_BRR_115200);
-    time::init_systick(SYSTICK_RELOAD_1MS);
+    Usart1::init(&clocks, clocks.baud_divider::<USART1_BAUD>());
+    time::init_systick(&clocks, clocks.systick_reload_hz::<SYSTICK_HZ>());
     cause
 }
 

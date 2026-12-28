@@ -23,12 +23,12 @@ mod target {
     use hk32f030m::hal::{
         flash::{self, RamcodeReady},
         gpio::UnlockedGpio,
-        iwdg::Watchdog,
+        iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
         system,
         time::SysTickDelay,
         usart::Usart1,
     };
-    use hk32f030m::{LOADER_PROTECTED, PAGE_SIZE, regs::iwdg};
+    use hk32f030m::{LOADER_PROTECTED, PAGE_SIZE};
     use lcm_fw::board::{
         PowerButton, StatusLed, init_loader_hardware, power_off, receive_short_frame,
     };
@@ -39,7 +39,7 @@ mod target {
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
 
     /// Watchdog reload (~3.0 s at HK32's ~114 kHz LSI with `/256` prescaler).
-    const IWDG_RELOAD_3S: u32 = 1335;
+    const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
     /// Minimum startup hold (`ms`) to boot the older fallback slot.
     const FALLBACK_HOLD_MIN_MS: u16 = 1500;
     /// Startup hold (`ms`) required to enter UART maintenance mode.
@@ -174,7 +174,8 @@ mod target {
         let wrpr_ok = cfg!(feature = "bench-ota") || flash::wrpr() == LOADER_PROTECTED;
         let selection = if held == MAINTENANCE_HOLD_MS {
             BootSelection::Maintenance
-        } else if cause.iwdg || (FALLBACK_HOLD_MIN_MS..MAINTENANCE_HOLD_MS).contains(&held) {
+        } else if cause.is_watchdog() || (FALLBACK_HOLD_MIN_MS..MAINTENANCE_HOLD_MS).contains(&held)
+        {
             BootSelection::Fallback
         } else {
             BootSelection::Primary
@@ -189,7 +190,7 @@ mod target {
                     maintenance(&mut flash, MAINTENANCE_MAX_POLLS);
                     false
                 } else {
-                    cause.iwdg
+                    cause.is_watchdog()
                 }
             }
             BootSelection::Fallback => true,
@@ -215,7 +216,7 @@ mod target {
         // Freeze GPIO pin modes, alternate functions, and pulls until reset.
         let locked = gpio.lock_all_ports();
         if watch {
-            Watchdog::start(iwdg::PR_DIV256, IWDG_RELOAD_3S);
+            Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
         }
 
         let address = SLOTS_BASE + u32::from(slot) * SLOT_SIZE as u32;

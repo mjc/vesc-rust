@@ -52,7 +52,8 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
 
 - `crates/lcm-fw/src/lib.rs` sets `#![forbid(unsafe_code)]`, covering `app`,
   `board`, `module`, `power`, and `signal`.
-- `crates/hk32f030m/src/regs.rs` and `crates/lcm-core` are `#![forbid(unsafe_code)]`.
+- `crates/hk32f030m/src/memory.rs`, `crates/hk32f030m/src/regs/`, and
+  `crates/lcm-core` are `#![forbid(unsafe_code)]`.
 - Bare-metal MMIO, `GPIOx_LCKR`, `.ramcode` flash programming, and Cortex-M0
   bootloading live inside `hk32f030m::hal` and the thin `no_std` entry points
   (`lcm-loader`).
