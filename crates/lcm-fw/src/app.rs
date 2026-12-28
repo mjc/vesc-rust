@@ -10,7 +10,9 @@ use crate::power::{Shutdown, ShutdownEvidence};
 use crate::signal::{ActiveInput, ActiveOutput};
 use core::marker::PhantomData;
 use embedded_hal::delay::DelayNs;
-use lcm_core::{Board, BoardProfile, Display, Lights, Link, MAX_FRAME, Telemetry};
+use lcm_core::{
+    Board, BoardProfile, Display, Headlight, Lights, Link, MAX_FRAME, Percent, Telemetry,
+};
 use lcm_protocol::recovery::BENCH_REBOOT_FRAME;
 
 /// Frame receive timeout per Refloat poll (`ms`).
@@ -25,8 +27,9 @@ pub const STATUS_BLINK_ON_TICKS: u8 = 10;
 pub const STALE_TIMEOUT_TICKS: u8 = 20;
 /// Maximum press duration (exclusive, in ticks; ~50..900 ms) treated as a headlight toggle click.
 pub const SHORT_CLICK_MAX_TICKS: u8 = 12;
-/// Standby headlight brightness percentage while waiting for Refloat telemetry.
-pub const STANDBY_HEADLIGHT_PCT: i8 = 25;
+/// Standby headlight target while waiting for Refloat telemetry (`25%` forward).
+pub const STANDBY_HEADLIGHT: Headlight =
+    Headlight::forward(const { Percent::try_new(25).unwrap() });
 /// Soft teal RGB color for the moving standby pixel while waiting for Refloat telemetry.
 pub const STANDBY_PIXEL_RGB: [u8; 3] = [0, 32, 24];
 /// Right-shift mapping the 20-tick status counter (`0..20`) onto the 10-pixel WS2812 bar.
@@ -144,7 +147,7 @@ pub trait AppPlatform {
         timeout_ms: u32,
     ) -> Option<usize>;
     /// Set headlight/taillight direction (`PC6`/`PC7`) and PWM brightness (`-100..=100`).
-    fn set_headlights(&mut self, level: i8);
+    fn set_headlights(&mut self, level: Headlight);
     /// Push 10 RGB pixels to the WS2812 status bar.
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
 }
@@ -261,7 +264,7 @@ impl TelemetryCache {
     fn record_sample(&mut self, display: &mut Display, board: Board, sample: &Telemetry) {
         self.freshness = CacheFreshness::Fresh {
             misses: 0,
-            fault_active: sample.fault != 0,
+            fault_active: sample.fault.is_some(),
         };
         display.render_into(board, sample, &mut self.last_lights);
     }
@@ -290,7 +293,7 @@ impl TelemetryCache {
             CacheFreshness::Standby => {
                 // No fresh telemetry (initial, disabled, or 20 consecutive misses):
                 // write soft standby bar and headlight level in place.
-                self.last_lights.headlight = STANDBY_HEADLIGHT_PCT;
+                self.last_lights.headlight = STANDBY_HEADLIGHT;
                 self.last_lights.alarm = false;
                 self.last_lights.pixels.as_flattened_mut().fill(0);
                 if let Some(pixel) = self.last_lights.pixels.get_mut(clock.standby_pixel_index()) {
@@ -489,7 +492,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 self.buzzer.trigger(BuzzerPattern::ACK);
             }
         }
-        platform.set_headlights(if self.lights_on { lights.headlight } else { 0 });
+        platform.set_headlights(if self.lights_on {
+            lights.headlight
+        } else {
+            Headlight::OFF
+        });
         platform.show_pixels(&lights.pixels);
         io.buzzer
             .set_active(self.drive_buzzer(fault_active, alarm_active));

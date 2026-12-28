@@ -34,7 +34,9 @@ mod sim {
     use core::fmt::Write as _;
     use embedded_hal::delay::DelayNs;
     use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
-    use lcm_core::{Adv2, Board, BoardProfile, MAX_FRAME, PintV, RefloatState};
+    use lcm_core::{
+        Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
+    };
     use lcm_fw::app::{App, AppPeripherals, AppPlatform, AppStep};
     use lcm_fw::signal::{ActiveHigh, ActiveLow};
     use std::io::{self, BufRead, Write};
@@ -391,7 +393,7 @@ Commands:
     pub(crate) struct SimPlatform {
         source: TelemetrySource,
         pub(crate) pets: usize,
-        pub(crate) headlight: i8,
+        pub(crate) headlight: Headlight,
         pub(crate) pixels: [[u8; 3]; PIXEL_COUNT],
         pub(crate) last_link_note: Option<&'static str>,
     }
@@ -401,7 +403,7 @@ Commands:
             Self {
                 source: TelemetrySource::Standby,
                 pets: 0,
-                headlight: 0,
+                headlight: Headlight::OFF,
                 pixels: [[0; 3]; PIXEL_COUNT],
                 last_link_note: None,
             }
@@ -460,7 +462,7 @@ Commands:
             }
         }
 
-        fn set_headlights(&mut self, level: i8) {
+        fn set_headlights(&mut self, level: Headlight) {
             self.headlight = level;
         }
 
@@ -474,7 +476,7 @@ Commands:
     pub(crate) struct FrameSnapshot {
         pub(crate) tick: usize,
         pub(crate) pixels: [[u8; 3]; PIXEL_COUNT],
-        pub(crate) headlight: i8,
+        pub(crate) headlight: Headlight,
         pub(crate) status_led_on: bool,
         pub(crate) buzzer_on: bool,
         pub(crate) button_held: bool,
@@ -498,12 +500,10 @@ Commands:
             }
         }
 
-        let (hl_dir, hl_pct) = if snap.headlight > 0 {
-            ("FWD", snap.headlight.unsigned_abs())
-        } else if snap.headlight < 0 {
-            ("REV", snap.headlight.unsigned_abs())
-        } else {
-            ("OFF", 0)
+        let (hl_dir, hl_pct) = match snap.headlight.drive() {
+            HeadlightDrive::Forward(pct) => ("FWD", pct.get()),
+            HeadlightDrive::Reverse(pct) => ("REV", pct.get()),
+            HeadlightDrive::Off => ("OFF", 0),
         };
         let led = if snap.status_led_on { "ON " } else { "off" };
         let buz = if snap.buzzer_on { "BEEP" } else { "----" };
@@ -1312,7 +1312,7 @@ mod tests {
         CliConfig, FrameSnapshot, RefloatSpec, SimBoard, SimCommand, SimMode, Simulator, VescSpec,
         format_frame, parse_args, parse_command, run_demo, run_interactive,
     };
-    use lcm_core::{Adv2, PintV};
+    use lcm_core::{Adv2, Headlight, PintV};
     use lcm_fw::app::AppStep;
     use std::io::Cursor;
 
@@ -1420,7 +1420,9 @@ mod tests {
         let snap = FrameSnapshot {
             tick: 7,
             pixels,
-            headlight: -85,
+            headlight: Headlight::reverse(
+                lcm_core::Percent::try_new(85).expect("valid reverse headlight level"),
+            ),
             status_led_on: true,
             buzzer_on: true,
             button_held: true,
@@ -1443,7 +1445,7 @@ mod tests {
         assert!(plain.contains("HL:REV  85%"));
 
         let off_snap = FrameSnapshot {
-            headlight: 0,
+            headlight: Headlight::OFF,
             status_led_on: false,
             buzzer_on: false,
             button_held: false,

@@ -1,5 +1,5 @@
 use super::*;
-use lcm_core::{Motion, RefloatState, Source};
+use lcm_core::{Decivolts, FootpadState, Motion, RefloatState, Source};
 const IDLE: Telemetry = Telemetry {
     source: Source::Refloat {
         state: RefloatState::FaultStartup,
@@ -7,11 +7,11 @@ const IDLE: Telemetry = Telemetry {
         brightness: None,
     },
     motion: Motion::Parked { pitch: 0 },
-    pads: 0,
-    fault: 0,
+    pads: FootpadState::None,
+    fault: None,
     erpm: 0,
     input_centiamps: 0,
-    decivolts: 600,
+    decivolts: const { Decivolts::try_new(600).unwrap() },
 };
 
 #[test]
@@ -52,7 +52,10 @@ fn unsafe_or_missing_sample_cancels_until_released() {
             ..IDLE
         }),
         Some(Telemetry { erpm: -11, ..IDLE }),
-        Some(Telemetry { pads: 1, ..IDLE }),
+        Some(Telemetry {
+            pads: FootpadState::Left,
+            ..IDLE
+        }),
         Some(Telemetry {
             input_centiamps: -101,
             ..IDLE

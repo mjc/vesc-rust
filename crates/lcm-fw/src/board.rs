@@ -39,7 +39,7 @@ use hk32f030m::hal::{
 };
 use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, Pin, PortConfig};
 use hk32f030m::{AhbClocks, AlternateFunction, Apb2Clocks, OutputSpeed, OutputType, PinMode, Pull};
-use lcm_core::MAX_FRAME;
+use lcm_core::{Headlight, HeadlightDrive, MAX_FRAME};
 use vesc_protocol::push_short_frame_byte;
 
 #[cfg(any(
@@ -202,7 +202,7 @@ const _: () = {
 const USART1_BAUD: u32 = 115_200;
 
 /// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2N` brightness (`PB4`).
-pub fn set_headlights(pwm: &Pwm100Hz, level: i8) {
+pub fn set_headlights(pwm: &Pwm100Hz, level: Headlight) {
     // Keep each `GPIOC_BSRR` write in a separate non-inlined function so the
     // static Thumb-1 auditor always sees constant masks without bit 5 (`PC5`).
     #[inline(never)]
@@ -215,16 +215,18 @@ pub fn set_headlights(pwm: &Pwm100Hz, level: i8) {
     }
 
     gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
-    if level == 0 {
-        pwm.set_legacy_floatwheel_percent(0);
-        return;
-    }
-    if level > 0 {
-        enable_forward();
-    } else {
-        enable_reverse();
-    }
-    pwm.set_legacy_floatwheel_percent(u16::from(level.unsigned_abs().min(100)));
+    let duty = match level.drive() {
+        HeadlightDrive::Off => 0,
+        HeadlightDrive::Forward(pct) => {
+            enable_forward();
+            u16::from(pct.get())
+        }
+        HeadlightDrive::Reverse(pct) => {
+            enable_reverse();
+            u16::from(pct.get())
+        }
+    };
+    pwm.set_legacy_floatwheel_percent(duty);
 }
 
 /// Bitbang 10 RGB pixels onto the `PD4` WS2812 status bar.
@@ -280,7 +282,7 @@ pub fn write_bytes_timeout(
 pub fn power_off(pwm: &Pwm100Hz) -> ! {
     StatusLed::default().deactivate();
     Buzzer::default().deactivate();
-    set_headlights(pwm, 0);
+    set_headlights(pwm, Headlight::OFF);
     PowerLatch::default().deactivate();
     loop {
         Watchdog::pet();
@@ -406,7 +408,7 @@ impl AppPlatform for LcmBoard<'_> {
     }
 
     #[inline(always)]
-    fn set_headlights(&mut self, level: i8) {
+    fn set_headlights(&mut self, level: Headlight) {
         set_headlights(&self.pwm, level);
     }
 

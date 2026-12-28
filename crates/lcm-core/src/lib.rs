@@ -15,9 +15,6 @@
 /// Maximum Refloat poll response with all 64 optional bytes.
 pub const MAX_FRAME: usize = refloat_protocol::MAX_LCM_POLL_FRAME;
 
-/// Percentage transitions used by the ten-pixel LCM battery status bar.
-const GAUGE_PERCENT_THRESHOLDS: [u8; 11] = [6, 11, 16, 21, 31, 41, 51, 61, 71, 81, 91];
-
 /// Upper bounds (mV/cell) of each 10% interval starting at 3000 mV, from
 /// `surfdado/floatwheel` `5e64fdc21` `CheckPowerLevel` and release definitions.
 const VTC6_CURVE: [u16; 10] = [3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200];
@@ -69,8 +66,7 @@ const fn percent_from_curve(series: u8, upper_mv: &[u16; 10], decivolts: u16) ->
     100
 }
 
-/// Pack chemistry curve shared by exact percentage estimation and compile-time
-/// display gauge thresholds.
+/// Pack chemistry curve shared by exact percentage estimation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatteryCurve {
     series: u8,
@@ -93,89 +89,6 @@ impl BatteryCurve {
     #[must_use]
     pub const fn percent(self, decivolts: u16) -> u8 {
         percent_from_curve(self.series, &self.upper_mv, decivolts)
-    }
-
-    /// Derive compile-time minimum pack voltages (dV) for each status-bar
-    /// percentage transition (`6, 11, 16, 21, 31, 41, 51, 61, 71, 81, 91`).
-    #[must_use]
-    pub const fn gauge_thresholds(self) -> GaugeThresholds {
-        let mut minimum_dv = [0u16; 11];
-        let mut dv = 0u16;
-        let mut idx = 0usize;
-        while idx < GAUGE_PERCENT_THRESHOLDS.len() {
-            let target = GAUGE_PERCENT_THRESHOLDS[idx];
-            while self.percent(dv) < target {
-                dv += 1;
-            }
-            minimum_dv[idx] = dv;
-            idx += 1;
-        }
-        GaugeThresholds { minimum_dv }
-    }
-}
-
-/// Battery color zone for the status bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BatteryZone {
-    /// `0..=5%` (critical red).
-    Critical,
-    /// `6..=15%` (low amber).
-    Low,
-    /// `16..=100%` (normal white when parked, hidden when riding).
-    Normal,
-}
-
-/// Classified ten-pixel battery gauge state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatteryGauge {
-    /// Color zone derived from pack percentage thresholds.
-    pub zone: BatteryZone,
-    /// Number of lit status-bar pixels (`1..=10`).
-    pub pixels: u8,
-}
-
-/// Compile-time pack-voltage thresholds derived directly from [`BatteryCurve`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GaugeThresholds {
-    minimum_dv: [u16; 11],
-}
-
-impl GaugeThresholds {
-    /// Return the derived minimum pack voltage (dV) for each transition
-    /// `[6, 11, 16, 21, 31, 41, 51, 61, 71, 81, 91]`.
-    #[inline]
-    #[must_use]
-    pub const fn minimum_dv(self) -> [u16; 11] {
-        self.minimum_dv
-    }
-
-    /// Classify a pack voltage in tenths of a volt into a status-bar zone and pixel count.
-    #[inline]
-    #[must_use]
-    pub fn classify(&self, decivolts: u16) -> BatteryGauge {
-        let tier = self
-            .minimum_dv
-            .iter()
-            .take_while(|&&min_dv| decivolts >= min_dv)
-            .count();
-        match tier {
-            0 => BatteryGauge {
-                zone: BatteryZone::Critical,
-                pixels: 1,
-            },
-            1 => BatteryGauge {
-                zone: BatteryZone::Low,
-                pixels: 1,
-            },
-            2 => BatteryGauge {
-                zone: BatteryZone::Low,
-                pixels: 2,
-            },
-            _ => BatteryGauge {
-                zone: BatteryZone::Normal,
-                pixels: u8::try_from(tier - 1).unwrap_or(10),
-            },
-        }
     }
 }
 
@@ -256,11 +169,11 @@ impl BoardProfile for Adv2 {
 }
 
 mod display;
-pub use display::{Display, Lights};
+pub use display::{Display, Headlight, HeadlightDrive, Lights};
 mod wire;
 pub use wire::{
-    Error, Link, Motion, RefloatFlags, RefloatState, Reply, Source, Telemetry, crc, decode,
-    encode_charge,
+    Decivolts, Error, FootpadState, LcmBrightness, Link, Motion, Percent, RefloatFlags,
+    RefloatState, Reply, Source, Telemetry, crc, decode, encode_charge,
 };
 
 impl Board {
@@ -289,19 +202,6 @@ impl Board {
                 series: 20,
                 upper_mv: S50S_CURVE,
             },
-        }
-    }
-
-    /// Return compile-time status-bar gauge thresholds derived from [`Self::battery_curve`].
-    #[inline]
-    #[must_use]
-    pub const fn gauge_thresholds(self) -> GaugeThresholds {
-        match self {
-            Self::PintV | Self::Xrv => const { Self::PintV.battery_curve().gauge_thresholds() },
-            Self::Gtv => const { Self::Gtv.battery_curve().gauge_thresholds() },
-            Self::AdvP42a => const { Self::AdvP42a.battery_curve().gauge_thresholds() },
-            Self::AdvDg40 => const { Self::AdvDg40.battery_curve().gauge_thresholds() },
-            Self::Adv2 => const { Self::Adv2.battery_curve().gauge_thresholds() },
         }
     }
 
@@ -338,45 +238,5 @@ mod tests {
         assert_eq!(AdvP42a::BOARD, Board::AdvP42a);
         assert_eq!(AdvDg40::BOARD, Board::AdvDg40);
         assert_eq!(Adv2::BOARD, Board::Adv2);
-    }
-
-    #[test]
-    fn pintv_derived_thresholds_match_expected_values() {
-        assert_eq!(
-            Board::PintV.gauge_thresholds().minimum_dv(),
-            [477, 497, 509, 521, 536, 550, 563, 575, 587, 603, 612]
-        );
-    }
-
-    #[test]
-    fn gauge_thresholds_match_battery_percent_for_all_boards_and_all_u16() {
-        for board in [
-            Board::PintV,
-            Board::Xrv,
-            Board::Gtv,
-            Board::AdvP42a,
-            Board::AdvDg40,
-            Board::Adv2,
-        ] {
-            let thresholds = board.gauge_thresholds();
-            for dv in 0..=u16::MAX {
-                let pct = board.battery(dv);
-                let expected_zone = match pct {
-                    0..=5 => BatteryZone::Critical,
-                    6..=15 => BatteryZone::Low,
-                    _ => BatteryZone::Normal,
-                };
-                let raw_pixels = pct.div_ceil(10);
-                let expected_pixels = if raw_pixels == 0 { 1 } else { raw_pixels };
-                assert_eq!(
-                    thresholds.classify(dv),
-                    BatteryGauge {
-                        zone: expected_zone,
-                        pixels: expected_pixels,
-                    },
-                    "mismatch for {board:?} at {dv} dV (pct={pct})"
-                );
-            }
-        }
     }
 }

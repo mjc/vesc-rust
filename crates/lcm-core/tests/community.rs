@@ -1,5 +1,9 @@
 //! Wire fixtures use the stock Refloat poll layout and independent CRC-16/XMODEM values.
-use lcm_core::{Board, Error, Link, MAX_FRAME, Motion, Reply, Source, decode, encode_charge};
+use lcm_core::{
+    Board, Error, FootpadState, LcmBrightness, Link, MAX_FRAME, Motion, Reply, Source, decode,
+    encode_charge,
+};
+use std::num::NonZeroU8;
 
 const RUN: [u8; 20] = [
     2, 15, 36, 101, 24, 177, 0, 91, 251, 46, 255, 249, 2, 88, 90, 15, 50, 100, 15, 3,
@@ -25,7 +29,7 @@ fn stock_poll_is_big_endian_and_preserves_handtest() {
         Source::Refloat {
             state: lcm_core::RefloatState::Running,
             handtest: true,
-            brightness: Some([90, 15, 50]),
+            brightness: Some(LcmBrightness::parse([90, 15, 50]).unwrap()),
         }
     );
     assert_eq!(
@@ -35,9 +39,15 @@ fn stock_poll_is_big_endian_and_preserves_handtest() {
             inverted: false
         }
     );
-    assert_eq!((t.erpm, t.input_centiamps, t.decivolts), (-1234, -700, 600));
-    assert_eq!(t.pads, 3);
-    assert_eq!(t.brightness(), Some([90, 15, 50]));
+    assert_eq!(
+        (t.erpm, t.input_centiamps, t.decivolts.get()),
+        (-1234, -700, 600)
+    );
+    assert_eq!(t.pads, FootpadState::Both);
+    assert_eq!(
+        t.brightness(),
+        Some(LcmBrightness::parse([90, 15, 50]).unwrap())
+    );
     assert_eq!(decode(&DISABLED), Ok(Reply::Disabled));
 }
 
@@ -135,8 +145,8 @@ fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
         }
     );
     assert_eq!(
-        (t.erpm, t.input_centiamps, t.decivolts, t.fault),
-        (-72000, -230, 621, 8)
+        (t.erpm, t.input_centiamps, t.decivolts.get(), t.fault),
+        (-72000, -230, 621, NonZeroU8::new(8))
     );
     assert!(link.receive(&frame(&p)).is_err());
 }
@@ -235,7 +245,7 @@ fn reverse_duty_and_alarm_hysteresis() {
             panic!()
         };
         let lights = display.render(Board::PintV, &t);
-        assert_eq!(lights.headlight, -90);
+        assert_eq!(lights.headlight.signed_percent(), -90);
         assert_eq!(lights.alarm, alarm);
         assert_eq!(
             lights.pixels.iter().filter(|&&p| p != [0; 3]).count(),
@@ -255,7 +265,7 @@ fn idle_lift_and_contacts_and_fault() {
             panic!()
         };
         let lights = display.render(Board::PintV, &t);
-        assert_eq!(lights.headlight, headlight);
+        assert_eq!(lights.headlight.signed_percent(), headlight);
         assert_eq!(lights.pixels[..5], [[0, 127, 127]; 5]);
         assert_eq!(lights.pixels[5..], [[0; 3]; 5]);
     }
@@ -293,7 +303,7 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
                     ..
                 } if matches!(state.as_u8(), 6..=13 | 15)
             ) && matches!(s.motion, Motion::Parked { .. })
-                && s.pads == 0
+                && s.pads.is_clear()
                 && s.erpm.unsigned_abs() <= 10
                 && s.input_centiamps.unsigned_abs() <= 100
         })
@@ -424,17 +434,17 @@ fn render_into_erases_old_pixels_and_clears_alarm_and_direction_on_park() {
     let mut display = lcm_core::Display::default();
     let mut lights = lcm_core::Lights::default();
 
-    sample.fault = 1;
+    sample.fault = NonZeroU8::new(1);
     display.render_into(Board::PintV, &sample, &mut lights);
-    assert_eq!(lights.headlight, -90);
+    assert_eq!(lights.headlight.signed_percent(), -90);
     assert!(lights.alarm);
     assert_eq!(lights.pixels, [[127, 0, 0]; 10]);
 
-    sample.fault = 0;
+    sample.fault = None;
     sample.motion = Motion::Parked { pitch: 0 };
-    sample.pads = 2;
+    sample.pads = FootpadState::Right;
     display.render_into(Board::PintV, &sample, &mut lights);
-    assert_eq!(lights.headlight, 15);
+    assert_eq!(lights.headlight.signed_percent(), 15);
     assert!(!lights.alarm);
     assert_eq!(lights.pixels[..5], [[0; 3]; 5]);
     assert_eq!(lights.pixels[5..], [[0, 127, 127]; 5]);
@@ -445,7 +455,7 @@ fn render_into_erases_old_pixels_and_clears_alarm_and_direction_on_park() {
     };
     sample.erpm = -100; // At the deadband edge, preserve the direction set while parked.
     display.render_into(Board::PintV, &sample, &mut lights);
-    assert_eq!(lights.headlight, 90);
+    assert_eq!(lights.headlight.signed_percent(), 90);
     assert!(!lights.alarm);
     // At |erpm| = 100 (inside the 250 ERPM footpad hold), right pad stays teal while direction holds.
     assert_eq!(lights.pixels[..5], [[0; 3]; 5]);

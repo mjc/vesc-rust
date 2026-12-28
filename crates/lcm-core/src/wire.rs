@@ -4,12 +4,13 @@
 //! `COMMAND_LCM_POLL`, `COMMAND_CHARGING_STATE`) live in [`refloat_protocol`].
 
 use crate::{Board, MAX_FRAME};
+use core::num::NonZeroU8;
 pub use lcm_protocol::crc;
-use refloat_protocol::{Decivolts, LcmPollReply, decode_lcm_poll_payload, encode_lcm_poll_frame};
 pub use refloat_protocol::{
-    LcmBrightness, LcmFlags as RefloatFlags, LcmMotion as Motion, RefloatState,
-    encode_charging_state_frame as encode_charge,
+    Decivolts, FootpadState, LcmBrightness, LcmFlags as RefloatFlags, LcmMotion as Motion, Percent,
+    RefloatState, encode_charging_state_frame as encode_charge,
 };
+use refloat_protocol::{LcmPollReply, decode_lcm_poll_payload, encode_lcm_poll_frame};
 
 const VALUES: u8 = 4;
 
@@ -69,8 +70,8 @@ pub enum Source {
         state: RefloatState,
         /// Refloat handtest flag.
         handtest: bool,
-        /// Riding light, idle light, and status bar percentages.
-        brightness: Option<[u8; 3]>,
+        /// Validated riding, idle, and status-bar brightness percentages (`0..=100`).
+        brightness: Option<LcmBrightness>,
     },
     /// Generic VESC `GET_VALUES` fallback.
     Vesc,
@@ -83,14 +84,14 @@ fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry
         source: Source::Refloat {
             state: flags.state,
             handtest: flags.handtest,
-            brightness: sample.brightness().map(LcmBrightness::as_array),
+            brightness: sample.brightness(),
         },
         motion: sample.motion(),
-        pads: flags.pads_bits(),
-        fault: sample.fault(),
+        pads: flags.footpad,
+        fault: NonZeroU8::new(sample.fault()),
         erpm: i32::from(sample.erpm()),
         input_centiamps: i32::from(sample.input_amps()) * 100,
-        decivolts: sample.voltage().get(),
+        decivolts: sample.voltage(),
     }
 }
 
@@ -101,23 +102,23 @@ pub struct Telemetry {
     pub source: Source,
     /// State used for display only.
     pub motion: Motion,
-    /// Left and right contacts as a bitmask.
-    pub pads: u8,
-    /// Motor fault code.
-    pub fault: u8,
+    /// Left and right footpad contact state.
+    pub pads: FootpadState,
+    /// Non-zero motor fault code, or `None` when healthy.
+    pub fault: Option<NonZeroU8>,
     /// Electrical RPM.
     pub erpm: i32,
     /// Signed battery current in hundredths of an amp.
     pub input_centiamps: i32,
-    /// Pack voltage in tenths of a volt.
-    pub decivolts: u16,
+    /// Validated positive pack voltage in tenths of a volt (`1..=32767`).
+    pub decivolts: Decivolts,
 }
 
 impl Telemetry {
-    /// Return the Refloat `[riding, idle, status_bar]` brightness percentages, if present.
+    /// Return the validated Refloat brightness percentages, if present.
     #[inline(always)]
     #[must_use]
-    pub const fn brightness(&self) -> Option<[u8; 3]> {
+    pub const fn brightness(&self) -> Option<LcmBrightness> {
         match self.source {
             Source::Refloat { brightness, .. } => brightness,
             Source::Vesc => None,
@@ -135,7 +136,7 @@ impl Telemetry {
         else {
             return false;
         };
-        is_safe_parked_flags(state, self.motion, self.pads == 0, handtest)
+        is_safe_parked_flags(state, self.motion, self.pads.is_clear(), handtest)
             && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
             && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
     }
@@ -184,11 +185,11 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
     Ok(Telemetry {
         source: Source::Vesc,
         motion,
-        pads: 0,
-        fault: bytes[53],
+        pads: FootpadState::None,
+        fault: NonZeroU8::new(bytes[53]),
         erpm,
         input_centiamps,
-        decivolts: voltage.get(),
+        decivolts: voltage,
     })
 }
 
@@ -387,11 +388,11 @@ mod tests {
                                     brightness: None,
                                 },
                                 motion,
-                                pads: flags.pads_bits(),
-                                fault: 0,
+                                pads: flags.footpad,
+                                fault: None,
                                 erpm: i32::from(erpm),
                                 input_centiamps: i32::from(input_amps) * 100,
-                                decivolts: 600,
+                                decivolts: Decivolts::try_new(600).unwrap(),
                             };
                             assert_eq!(expected, sample.is_safe_parked_for_shutdown());
                         }
