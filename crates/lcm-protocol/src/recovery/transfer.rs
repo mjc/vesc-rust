@@ -45,6 +45,7 @@ enum Phase {
 pub struct Transfer {
     destination: SlotId,
     previous: Option<ImageVersion>,
+    protected_version: Option<ImageVersion>,
     phase: Phase,
 }
 
@@ -119,9 +120,10 @@ impl Transfer {
     /// a known-good working fallback slot after an `IWDG` fallback reset.
     ///
     /// When both slots are valid and `protected_slot` is `Some(id)`, the
-    /// transfer overwrites `id.other()` (the failed newer image) while still
-    /// requiring the incoming version to be strictly newer than the newest
-    /// installed image.
+    /// transfer overwrites `id.other()` (the failed newer image) while
+    /// requiring the incoming version to be strictly newer than both the
+    /// newest installed image and `protected_slot`'s version so non-transitive
+    /// RFC 1982 half-space wraparound cannot invert slot ranking on commit.
     #[must_use]
     pub fn start_with_protected(
         key: &Key,
@@ -132,20 +134,29 @@ impl Transfer {
         if !provisioned(key) {
             return None;
         }
-        let (destination, previous) = match inspect_slots(key, slots) {
-            BootCandidates::Empty => (SlotId::A, None),
-            BootCandidates::One(active) => (active.id().other(), Some(active.version())),
-            BootCandidates::Two { primary, fallback } => {
-                let dest = match protected_slot {
-                    Some(protected) => protected.other(),
-                    None => fallback.id(),
-                };
-                (dest, Some(primary.version()))
-            }
+        let (destination, previous, protected_version) = match inspect_slots(key, slots) {
+            BootCandidates::Empty => (SlotId::A, None, None),
+            BootCandidates::One(active) => (active.id().other(), Some(active.version()), None),
+            BootCandidates::Two { primary, fallback } => match protected_slot {
+                Some(protected) => {
+                    let protected_version = if protected == primary.id() {
+                        primary.version()
+                    } else {
+                        fallback.version()
+                    };
+                    (
+                        protected.other(),
+                        Some(primary.version()),
+                        Some(protected_version),
+                    )
+                }
+                None => (fallback.id(), Some(primary.version()), None),
+            },
         };
         Some(Self {
             destination,
             previous,
+            protected_version,
             phase: Phase::AwaitManifest,
         })
     }
@@ -307,7 +318,9 @@ impl Transfer {
                 else {
                     return AcceptOutcome::Done(Step::Retry);
                 };
-                if !candidate_version.is_newer_than(self.previous) {
+                if !candidate_version.is_newer_than(self.previous)
+                    || !candidate_version.is_newer_than(self.protected_version)
+                {
                     return AcceptOutcome::Done(Step::Retry);
                 }
                 self.phase = Phase::Receiving {

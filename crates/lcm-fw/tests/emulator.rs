@@ -158,6 +158,12 @@ struct RunConfig<'a> {
     uart_fault_trace: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    HoldAfterPowerOff,
+    TxeStallDeadline,
+}
+
 #[derive(Default)]
 struct FaultInjection {
     lckr_fail_port: Option<u32>,
@@ -165,6 +171,7 @@ struct FaultInjection {
     flash_sr_sticky: u32,
     expect_lock_abort: bool,
     hold_after_power_off_ticks: Option<u32>,
+    ignore_power_off_iwdg_pets: bool,
     txe_stall_immediate: bool,
     txe_stall_at_poll: Option<usize>,
     stop_after_ticks: Option<u32>,
@@ -187,11 +194,16 @@ struct EmuState {
     iwdg_reload: Option<u32>,
     iwdg_sr_busy_reads: u8,
     iwdg_sr_cleared_seen: bool,
+    iwdg_initial_reload_seen: bool,
     iwdg_ticks_remaining: u32,
     iwdg_pets: usize,
+    iwdg_pets_at_txe_stall: Option<usize>,
     power_off_tick: Option<u32>,
+    power_off_insn_count: u32,
     power_off_iwdg_pets: usize,
     hold_after_power_off_ticks: Option<u32>,
+    ignore_power_off_iwdg_pets: bool,
+    stop_reason: Option<StopReason>,
     csr_cleared: bool,
     on: bool,
     off: bool,
@@ -224,8 +236,10 @@ struct EmuState {
     truncated_frames_injected: usize,
     late_ore_injected: bool,
     poll2_reply_consumed_before_poll3: bool,
+    poll2_ccr2_33_observed: bool,
     poll5_started_clean_after_late_ore: bool,
     maintenance_previous_seen: Option<u32>,
+    maintenance_ignored_polls: usize,
     app_entered: bool,
     shutdown_poll_target: usize,
     update_slots: Option<Slots>,
@@ -299,12 +313,41 @@ struct RunOutcome {
     polls: usize,
     writes: usize,
     iwdg_pets: usize,
+    iwdg_pets_at_txe_stall: Option<usize>,
+    power_off_tick: Option<u32>,
     power_off_iwdg_pets: usize,
+    stop_reason: Option<StopReason>,
     flash_unlocked: bool,
     flash_relocks_after_unlock: usize,
     flash_sr_clears_before_unlock: usize,
     maintenance_previous_seen: Option<u32>,
+    maintenance_ignored_polls: usize,
     app_entered: bool,
+    violation: Option<String>,
+}
+
+fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
+    let st = uc.get_data_mut();
+    st.ticks += 1;
+    if countflag && st.iwdg_enabled {
+        if st.iwdg_ticks_remaining == 0 {
+            return fail_hook(uc, "IWDG counter expired (warm reset triggered)".to_owned());
+        }
+        st.iwdg_ticks_remaining -= 1;
+    }
+    let st = uc.get_data_mut();
+    if let (Some(off_tick), Some(extra)) = (st.power_off_tick, st.hold_after_power_off_ticks)
+        && st.ticks >= off_tick + extra
+    {
+        st.stop_reason = Some(StopReason::HoldAfterPowerOff);
+        let _ = uc.emu_stop();
+    } else if let (Some(stall_tick), Some(limit)) = (st.txe_stall_start_tick, st.stop_after_ticks)
+        && st.ticks >= stall_tick + limit
+    {
+        st.stop_reason = Some(StopReason::TxeStallDeadline);
+        let _ = uc.emu_stop();
+    }
+    true
 }
 
 fn run_emulation(flash_in: &[u8; FLASH_SIZE], cfg: RunConfig<'_>) -> [u8; FLASH_SIZE] {
@@ -347,11 +390,16 @@ fn run_emulation_inner(
         iwdg_reload: None,
         iwdg_sr_busy_reads: 0,
         iwdg_sr_cleared_seen: false,
+        iwdg_initial_reload_seen: false,
         iwdg_ticks_remaining: IWDG_SIM_RELOAD_TICKS,
         iwdg_pets: 0,
+        iwdg_pets_at_txe_stall: None,
         power_off_tick: None,
+        power_off_insn_count: 0,
         power_off_iwdg_pets: 0,
         hold_after_power_off_ticks: faults.hold_after_power_off_ticks,
+        ignore_power_off_iwdg_pets: faults.ignore_power_off_iwdg_pets,
+        stop_reason: None,
         csr_cleared: false,
         on: false,
         off: false,
@@ -386,8 +434,10 @@ fn run_emulation_inner(
         truncated_frames_injected: 0,
         late_ore_injected: false,
         poll2_reply_consumed_before_poll3: false,
+        poll2_ccr2_33_observed: false,
         poll5_started_clean_after_late_ore: false,
         maintenance_previous_seen: None,
+        maintenance_ignored_polls: 0,
         app_entered: false,
         shutdown_poll_target,
         update_slots: cfg.update_images.copied(),
@@ -454,6 +504,21 @@ fn run_emulation_inner(
     )
     .expect("add option-byte read hook");
 
+    if faults.hold_after_power_off_ticks.is_some() {
+        // Advance simulated time + IWDG countdown during power_off(), which pets
+        // IWDG and executes `nop()` without polling SysTick.
+        cpu.add_code_hook(ROM, ROM + 16_384, |uc, _addr, _size| {
+            let st = uc.get_data_mut();
+            if st.power_off_tick.is_some() {
+                st.power_off_insn_count += 1;
+                if st.power_off_insn_count.is_multiple_of(200) {
+                    advance_sim_tick(uc, true);
+                }
+            }
+        })
+        .expect("add power_off code hook");
+    }
+
     cpu.add_mem_hook(
         HookType::MEM_READ,
         0x4000_0000,
@@ -462,35 +527,22 @@ fn run_emulation_inner(
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
             let st = uc.get_data_mut();
             if (ROM + 8192..ROM + 16_384).contains(&pc_now) {
+                if st.iwdg_enabled && !st.iwdg_initial_reload_seen {
+                    return fail_hook(
+                        uc,
+                        "IWDG armed without completing initial reload after SR clear".to_owned(),
+                    );
+                }
                 st.app_entered = true;
             }
             if addr == TICK {
-                st.ticks += 1;
                 let flag = if st.rdr.is_none() || st.uart_txe_stalled || st.ticks % 12 == 0 {
                     0x10005
                 } else {
                     5
                 };
-                if flag & 0x10000 != 0 && st.iwdg_enabled {
-                    if st.iwdg_ticks_remaining == 0 {
-                        return fail_hook(
-                            uc,
-                            "IWDG counter expired (warm reset triggered)".to_owned(),
-                        );
-                    }
-                    st.iwdg_ticks_remaining -= 1;
-                }
-                let should_stop = (matches!(
-                    (st.power_off_tick, st.hold_after_power_off_ticks),
-                    (Some(off_tick), Some(extra)) if st.ticks >= off_tick + extra
-                )) || (matches!(
-                    (st.txe_stall_start_tick, st.stop_after_ticks),
-                    (Some(stall_tick), Some(limit)) if st.ticks >= stall_tick + limit
-                ));
                 put_u32(uc, addr, flag);
-                if should_stop {
-                    let _ = uc.emu_stop();
-                }
+                return advance_sim_tick(uc, flag & 0x10000 != 0);
             } else if addr == u64::from(GPIOC_BASE + GPIO_IDR) {
                 let idr = if st.ticks < st.held_ticks || st.polls > 25 {
                     0
@@ -546,7 +598,9 @@ fn run_emulation_inner(
                     st.iwdg_sr_busy_reads -= 1;
                     put_u32(uc, addr, iwdg::SR_PVU | iwdg::SR_RVU);
                 } else {
-                    st.iwdg_sr_cleared_seen = true;
+                    if st.iwdg_prescaler.is_some() && st.iwdg_reload.is_some() {
+                        st.iwdg_sr_cleared_seen = true;
+                    }
                     put_u32(uc, addr, 0);
                 }
             } else if let Some(seq) = st.lckr.get(&addr).cloned() {
@@ -809,30 +863,44 @@ fn run_emulation_inner(
                 } else if val32 == IWDG_KEY_RELOAD {
                     if !in_app && st.iwdg_enabled && st.iwdg_prescaler.is_some() {
                         assert!(
-                            st.iwdg_sr_cleared_seen,
-                            "loader must wait for IWDG_SR PVU/RVU clear before initial RELOAD"
+                            st.iwdg_reload.is_some() && st.iwdg_sr_cleared_seen,
+                            "loader must write PR+RLR and wait for IWDG_SR PVU/RVU clear before initial RELOAD"
                         );
+                        st.iwdg_initial_reload_seen = true;
                     }
-                    st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
                     if st.power_off_tick.is_some() {
                         st.power_off_iwdg_pets += 1;
-                    } else if in_app {
-                        st.iwdg_pets += 1;
+                        if !st.ignore_power_off_iwdg_pets {
+                            st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
+                        }
+                    } else {
+                        st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
+                        if in_app {
+                            st.iwdg_pets += 1;
+                        }
                     }
                 } else if in_app {
                     panic!("app wrote unexpected IWDG key {val32:#x}");
                 }
             } else if addr == IWDG + u64::from(iwdg::PR) {
                 let st = uc.get_data_mut();
-                assert!(st.iwdg_unlocked, "IWDG_PR written while locked");
+                assert!(
+                    st.iwdg_unlocked && st.iwdg_prescaler.is_none() && st.iwdg_reload.is_none(),
+                    "IWDG_PR must be written once while unlocked before IWDG_RLR"
+                );
                 assert_eq!(val32, 6, "expected IWDG_PR = /256 (6)");
                 st.iwdg_prescaler = Some(val32);
+                st.iwdg_sr_cleared_seen = false;
                 st.iwdg_sr_busy_reads = 2;
             } else if addr == IWDG + u64::from(iwdg::RLR) {
                 let st = uc.get_data_mut();
-                assert!(st.iwdg_unlocked, "IWDG_RLR written while locked");
+                assert!(
+                    st.iwdg_unlocked && st.iwdg_prescaler.is_some(),
+                    "IWDG_RLR must follow unlock and IWDG_PR"
+                );
                 assert_eq!(val32, 1335, "expected IWDG_RLR = 1335 (~3 s at 114 kHz)");
                 st.iwdg_reload = Some(val32);
+                st.iwdg_sr_cleared_seen = false;
                 st.iwdg_sr_busy_reads = 2;
             } else if addr == FLASH + u64::from(flash::SR) {
                 let st = uc.get_data_mut();
@@ -940,6 +1008,15 @@ fn run_emulation_inner(
                 } else {
                     uc.emu_stop().expect("stop on power off");
                 }
+            } else if addr == TIM1 + u64::from(tim1::CCR2) {
+                let st = uc.get_data_mut();
+                if in_app
+                    && st.uart_fault_trace
+                    && st.polls == 2
+                    && val32 == hk32f030m::regs::tim1::duty_to_ccr2(33)
+                {
+                    st.poll2_ccr2_33_observed = true;
+                }
             } else if addr == UART + u64::from(usart1::ICR) {
                 let st = uc.get_data_mut();
                 st.uart_pending_errors &= !val32;
@@ -973,13 +1050,16 @@ fn run_emulation_inner(
                     if st.txe_stall_at_poll == Some(st.polls) {
                         st.uart_txe_stalled = true;
                         st.txe_stall_start_tick = Some(st.ticks);
+                        st.iwdg_pets_at_txe_stall = Some(st.iwdg_pets);
                     } else if st.uart_fault_trace && st.polls == 2 {
-                        // Inject an overrun error followed immediately by the real
-                        // reply on the SAME poll to prove receive_short_frame recovers
-                        // without returning None early.
+                        // Inject an overrun error followed immediately by a distinct
+                        // 33% parked idle-headlights reply on the SAME poll so we
+                        // verify both ORE recovery and hardware application before poll 3.
+                        let poll2_reply =
+                            vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 33, 50]);
                         st.deliver_byte_overrun(0xaa);
                         st.deliver_byte_overrun(0xbb);
-                        st.queue_rx_bytes(&reply_pkt);
+                        st.queue_rx_bytes(&poll2_reply);
                     } else if st.uart_fault_trace && st.polls == 3 {
                         st.queue_rx_bytes(&reply_pkt[..6]);
                         st.truncated_frames_injected += 1;
@@ -988,10 +1068,10 @@ fn run_emulation_inner(
                     }
                 } else {
                     assert_eq!(&frame[2..7], &FRAME_PREFIX);
-                    let slots = st
-                        .update_slots
-                        .as_ref()
-                        .expect("maintenance frame without update slots");
+                    let Some(slots) = st.update_slots.as_ref() else {
+                        st.maintenance_ignored_polls += 1;
+                        return true;
+                    };
                     if frame[8] == DONE_PAGE_INDEX {
                         assert_eq!(frame.len(), CONFIRM_LEN);
                         let confirm: [u8; CONFIRM_LEN] = frame.try_into().unwrap();
@@ -1030,6 +1110,26 @@ fn run_emulation_inner(
     cpu.mem_read(ROM, &mut out).expect("read final flash");
 
     let st = cpu.get_data();
+    if faults.ignore_power_off_iwdg_pets {
+        let outcome = RunOutcome {
+            ticks: st.ticks,
+            polls: st.polls,
+            writes: st.writes,
+            iwdg_pets: st.iwdg_pets,
+            iwdg_pets_at_txe_stall: st.iwdg_pets_at_txe_stall,
+            power_off_tick: st.power_off_tick,
+            power_off_iwdg_pets: st.power_off_iwdg_pets,
+            stop_reason: st.stop_reason,
+            flash_unlocked: st.flash_unlocked,
+            flash_relocks_after_unlock: st.flash_relocks_after_unlock,
+            flash_sr_clears_before_unlock: st.flash_sr_clears_before_unlock,
+            maintenance_previous_seen: st.maintenance_previous_seen,
+            maintenance_ignored_polls: st.maintenance_ignored_polls,
+            app_entered: st.app_entered,
+            violation: st.violation.clone(),
+        };
+        return (outcome, out);
+    }
     assert!(
         st.violation.is_none(),
         "MMIO hook violation: {}",
@@ -1075,6 +1175,7 @@ fn run_emulation_inner(
             assert_eq!(st.iwdg_prescaler, Some(6));
             assert_eq!(st.iwdg_reload, Some(1335));
             assert!(st.iwdg_sr_cleared_seen);
+            assert!(st.iwdg_initial_reload_seen);
         }
         assert!(st.iwdg_pets >= st.polls, "app must pet IWDG every loop");
         for (reg, seq) in &st.lckr {
@@ -1124,6 +1225,10 @@ fn run_emulation_inner(
                 "real reply on ORE-faulted poll 2 was not consumed before poll 3"
             );
             assert!(
+                st.poll2_ccr2_33_observed,
+                "poll 2 33%-headlights reply after ORE errors did not update TIM1_CCR2"
+            );
+            assert!(
                 st.poll5_started_clean_after_late_ore,
                 "late ORE from delay_ms(51) was not drained before poll 5 TX"
             );
@@ -1136,12 +1241,17 @@ fn run_emulation_inner(
         polls: st.polls,
         writes: st.writes,
         iwdg_pets: st.iwdg_pets,
+        iwdg_pets_at_txe_stall: st.iwdg_pets_at_txe_stall,
+        power_off_tick: st.power_off_tick,
         power_off_iwdg_pets: st.power_off_iwdg_pets,
+        stop_reason: st.stop_reason,
         flash_unlocked: st.flash_unlocked,
         flash_relocks_after_unlock: st.flash_relocks_after_unlock,
         flash_sr_clears_before_unlock: st.flash_sr_clears_before_unlock,
         maintenance_previous_seen: st.maintenance_previous_seen,
+        maintenance_ignored_polls: st.maintenance_ignored_polls,
         app_entered: st.app_entered,
+        violation: st.violation.clone(),
     };
     (outcome, out)
 }
@@ -1511,14 +1621,18 @@ fn loader_relocks_flash_on_forbidden_cr_bits_and_clears_sticky_sr() {
 fn txe_stall_times_out_cleanly_in_app_and_maintenance() {
     let (loader, app_a, app_b) = load_or_build_binaries();
     let original = build_factory_image(&loader, 1, &app_a);
+    let mut dual = build_factory_image(&loader, 2, &app_a);
+    let slot_b_v1 = package_slot(&TEST_KEY, 1, 1, &app_b).expect("package slot 1");
+    dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v1);
     let v2_slots: Slots = [
         package_slot(&TEST_KEY, 0, 2, &app_a).unwrap(),
         package_slot(&TEST_KEY, 1, 2, &app_b).unwrap(),
     ];
 
-    // 1. TXE stalls mid-run in the app: must time out cleanly and keep petting IWDG.
+    // 1. TXE stalls mid-run in the app with dual slots + armed IWDG: must time out
+    // cleanly, make repeated foreground-loop progress, and hit the simulated deadline.
     let (app_st, after_app) = run_emulation_inner(
-        &original,
+        &dual,
         RunConfig {
             expected_slot: 0,
             update_images: None,
@@ -1526,7 +1640,7 @@ fn txe_stall_times_out_cleanly_in_app_and_maintenance() {
             protected: true,
             iwdg_reset: false,
             hold_ms: None,
-            expect_iwdg: false,
+            expect_iwdg: true,
             uart_fault_trace: false,
         },
         FaultInjection {
@@ -1536,10 +1650,19 @@ fn txe_stall_times_out_cleanly_in_app_and_maintenance() {
         },
     );
     assert_eq!(app_st.polls, 2);
-    assert!(app_st.iwdg_pets >= 4, "expected continued watchdog petting");
-    assert_eq!(after_app, original);
+    assert_eq!(app_st.stop_reason, Some(StopReason::TxeStallDeadline));
+    let pets_at_stall = app_st
+        .iwdg_pets_at_txe_stall
+        .expect("stall poll should record pet count");
+    assert!(
+        app_st.iwdg_pets >= pets_at_stall + 4,
+        "expected continued foreground-loop IWDG petting after TXE stall (before={pets_at_stall}, after={})",
+        app_st.iwdg_pets
+    );
+    assert_eq!(after_app, dual);
 
-    // 2. TXE stalls immediately in maintenance: must exit cleanly and boot Slot A.
+    // 2. TXE stalls immediately in maintenance: must exit cleanly, boot Slot A,
+    // and reach the simulated deadline without hanging in UART TX.
     let (maint_st, after_maint) = run_emulation_inner(
         &original,
         RunConfig {
@@ -1562,6 +1685,7 @@ fn txe_stall_times_out_cleanly_in_app_and_maintenance() {
         maint_st.app_entered,
         "loader should exit maintenance and boot app"
     );
+    assert_eq!(maint_st.stop_reason, Some(StopReason::TxeStallDeadline));
     assert_eq!(maint_st.writes, 0);
     assert_eq!(after_maint, original);
 }
@@ -1590,12 +1714,44 @@ fn power_off_pets_iwdg_past_3s_without_resetting() {
             ..FaultInjection::default()
         },
     );
+    let off_tick = st.power_off_tick.expect("PA2 power_off edge expected");
+    assert_eq!(st.stop_reason, Some(StopReason::HoldAfterPowerOff));
     assert!(
-        st.power_off_iwdg_pets > 0,
-        "power_off() must pet IWDG while powered off"
+        st.ticks >= off_tick + 3500,
+        "expected >= 3500 ticks after PA2 drop (off={off_tick}, end={})",
+        st.ticks
     );
-    assert!(st.ticks > 3500);
+    assert!(
+        st.power_off_iwdg_pets >= 1000,
+        "power_off() must keep petting IWDG across 3.5 s window (pets={})",
+        st.power_off_iwdg_pets
+    );
     assert_eq!(after, dual);
+
+    // Negative control: the same > 3 s post-shutdown interval expires IWDG if
+    // subsequent reloads are suppressed.
+    let (neg_st, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            hold_after_power_off_ticks: Some(3500),
+            ignore_power_off_iwdg_pets: true,
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(
+        neg_st.violation.as_deref(),
+        Some("IWDG counter expired (warm reset triggered)")
+    );
 }
 
 #[test]
@@ -1666,5 +1822,62 @@ fn iwdg_fallback_maintenance_protects_working_slot_across_power_drop() {
             },
         ),
         torn
+    );
+}
+
+#[test]
+fn iwdg_fallback_maintenance_timeout_and_success_outcomes() {
+    let (loader, app_a, app_b) = load_or_build_binaries();
+    // Slot A holds working v1, Slot B holds hanging v2.
+    let mut dual = build_factory_image(&loader, 1, &app_a);
+    let slot_a_v1 = dual[LOADER_SIZE..LOADER_SIZE + SLOT_SIZE].to_vec();
+    let slot_b_v2 = package_slot(&TEST_KEY, 1, 2, &app_b).expect("package slot 1 v2");
+    dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v2);
+
+    // 1. Timeout after IWDG reset with both slots valid: must boot working fallback
+    // Slot A without IWDG and leave both flash slots untouched.
+    let (timeout_st, after_timeout) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: true,
+            hold_ms: Some(4000),
+            expect_iwdg: false,
+            uart_fault_trace: false,
+        },
+        FaultInjection::default(),
+    );
+    assert!(timeout_st.app_entered);
+    assert_eq!(timeout_st.maintenance_ignored_polls, 600);
+    assert_eq!(timeout_st.writes, 0);
+    assert_eq!(after_timeout, dual);
+
+    // 2. Successful install after IWDG reset: installs v3 into Slot B, preserves
+    // working Slot A v1 as fallback, and boots Slot B with IWDG armed.
+    let v3_slots: Slots = [
+        package_slot(&TEST_KEY, 0, 3, &app_a).unwrap(),
+        package_slot(&TEST_KEY, 1, 3, &app_b).unwrap(),
+    ];
+    let (ok_st, updated) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: Some(&v3_slots),
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: true,
+            hold_ms: Some(4000),
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection::default(),
+    );
+    assert_eq!(ok_st.writes, 2048);
+    assert_eq!(
+        &updated[LOADER_SIZE..LOADER_SIZE + SLOT_SIZE],
+        slot_a_v1.as_slice()
     );
 }

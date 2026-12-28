@@ -978,3 +978,62 @@ fn transfer_start_with_protected_preserves_working_fallback_slot() {
     assert_eq!(selected(&KEY, &flash.slots), Some((1, 3)));
     assert_eq!(fallback(&KEY, &flash.slots), Some((0, 1)));
 }
+
+#[test]
+fn transfer_start_with_protected_rejects_half_space_wraparound_in_both_orientations() {
+    for protected in [SlotId::A, SlotId::B] {
+        let failed = protected.other();
+        let protected_image = fixture(protected.as_u8(), 1);
+        let failed_image = fixture(failed.as_u8(), 2);
+        let mut slots = [[0xffu8; SLOT_SIZE]; 2];
+        slots[protected.index()] = protected_image;
+        slots[failed.index()] = failed_image;
+
+        let mut flash = Flash {
+            slots,
+            writes: 0,
+            cut: 0,
+        };
+        let mut session =
+            Transfer::start_with_protected(&KEY, &flash.slots, Some(protected)).unwrap();
+        assert_eq!(session.destination(), failed);
+        assert_eq!(session.previous_version().map(ImageVersion::get), Some(2));
+
+        // 0x8000_0001 is newer than failed v2 (diff 0x7fff_ffff), yet reaches the
+        // exact RFC 1982 half-space boundary against protected v1 (diff 0x8000_0000).
+        // Accepting it would commit a candidate ranked behind protected v1!
+        let ambiguous = 0x8000_0001u32;
+        let ambiguous_images = [fixture(0, ambiguous), fixture(1, ambiguous)];
+        let ambiguous_poll = session.request();
+        let ambiguous_frame = reply(&KEY, &ambiguous_images, &ambiguous_poll)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session.accept(&KEY, &mut flash, &ambiguous_frame),
+            Step::Retry
+        );
+        assert_eq!(flash.writes, 0);
+        assert_eq!(flash.slots[protected.index()], protected_image);
+        assert_eq!(flash.slots[failed.index()], failed_image);
+
+        // 0x8000_0000 is strictly newer than both v2 and v1, so it installs cleanly
+        // and ranks ahead of the untouched protected slot.
+        let valid_v = 0x8000_0000u32;
+        let valid_images = [fixture(0, valid_v), fixture(1, valid_v)];
+        let result = loop {
+            let poll = session.request();
+            let frame = reply(&KEY, &valid_images, &poll).unwrap().unwrap();
+            let step = session.accept(&KEY, &mut flash, &frame);
+            if step != Step::Next {
+                break step;
+            }
+        };
+        assert_eq!(result, Step::Installed);
+        assert_eq!(flash.slots[protected.index()], protected_image);
+        assert_eq!(
+            selected(&KEY, &flash.slots),
+            Some((failed.as_u8(), valid_v))
+        );
+        assert_eq!(fallback(&KEY, &flash.slots), Some((protected.as_u8(), 1)));
+    }
+}

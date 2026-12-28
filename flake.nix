@@ -71,6 +71,7 @@
             cargo-binutils
             cargo-hack
             libclang.lib
+            unicorn
           ];
 
           shellHook = ''
@@ -152,6 +153,7 @@
               cargo-llvm-cov
               cargo-binutils
               libclang.lib
+              unicorn
             ];
           } ''
             ${checkEnv}
@@ -181,6 +183,7 @@
               cargo-llvm-cov
               cargo-binutils
               libclang.lib
+              unicorn
             ];
           } ''
             ${checkEnv}

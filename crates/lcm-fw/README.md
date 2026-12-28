@@ -16,12 +16,29 @@ cargo test --locked -p hk32f030m -p lcm-core -p lcm-protocol -p lcm-fw --feature
 
 `cargo xtask lcm` builds `lcm-loader`, `lcm-a`, and `lcm-b` for
 `thumbv6m-none-eabi`, verifies ELF `PT_LOAD` bounds, and runs the `lcm-flash`
-static Thumb-1 safety audit. For the `bench-ota` variant (enables the brief
-boot poll window and UART soft-reset reboot frame):
+static Thumb-1 safety audit for both production `pintv` (`target/.../release/`)
+and isolated `pintv,adv2,bench-ota` (`target/.../lcm-profiles/pintv-adv2-bench-ota/`).
+
+To build, convert, and audit the `bench-ota` set manually (where `lcm-loader.rs`
+carries the brief automatic boot poll window, and `--target-dir` keeps bench
+binaries out of the canonical production `pintv` directory):
 
 ```sh
-cargo build --locked --release -p lcm-fw --target thumbv6m-none-eabi \
-  --features pintv,adv2,bench-ota --bin lcm-a
+for bin in lcm-loader lcm-a lcm-b; do
+  cargo rustc --locked --release -p lcm-fw --target thumbv6m-none-eabi \
+    --features pintv,adv2,bench-ota --bin "$bin" \
+    --target-dir target/lcm-profiles/pintv-adv2-bench-ota \
+    -- -Cllvm-args=-inline-threshold=40
+  arm-none-eabi-objcopy -O binary \
+    "target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/$bin" \
+    "target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/$bin.bin"
+done
+cargo run --locked -p lcm-flash -- audit \
+  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-loader.bin
+cargo run --locked -p lcm-flash -- audit --slot 0 \
+  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-a.bin
+cargo run --locked -p lcm-flash -- audit --slot 1 \
+  target/lcm-profiles/pintv-adv2-bench-ota/thumbv6m-none-eabi/release/lcm-b.bin
 ```
 
 ## Architecture

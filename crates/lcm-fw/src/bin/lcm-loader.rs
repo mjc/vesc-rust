@@ -146,17 +146,14 @@ mod target {
     }
 
     #[inline(never)]
-    fn maintenance(flash: &mut SlotFlash, initial_polls: u16, protect_fallback: bool) -> bool {
+    fn maintenance(
+        flash: &mut SlotFlash,
+        initial_polls: u16,
+        protected_slot: Option<SlotId>,
+    ) -> bool {
         // SAFETY: `init_loader_hardware` initializes `USART1` before `maintenance` is called.
         let uart = unsafe { Uart1Ready::inherited() };
         let key = &[0u8; 32];
-        let protected_slot = if protect_fallback {
-            inspect_slots(key, flash.slots())
-                .fallback()
-                .map(|slot| slot.id())
-        } else {
-            None
-        };
         let Some(mut session) = Transfer::start_with_protected(key, flash.slots(), protected_slot)
         else {
             return false;
@@ -230,46 +227,65 @@ mod target {
         } else {
             BootSelection::Primary
         };
-        let use_fallback = match selection {
+        // Watchdog-fallback protection is keyed off the immediate `IWDG` reset
+        // cause (avoiding persistent flash/Option Byte markers before explicit
+        // maintenance and keeping `lcm-loader` inside its 8 KiB flash budget).
+        let (installed, protected_slot) = match selection {
             BootSelection::Maintenance => {
+                let protected_slot = if cause.is_watchdog() {
+                    inspect_slots(key, flash.slots())
+                        .fallback()
+                        .map(|slot| slot.id())
+                } else {
+                    None
+                };
                 set_led(true);
                 while button_pressed() {
                     hk32f030m::cortex_m::asm::nop();
                 }
                 let installed = if wrpr_ok {
-                    maintenance(&mut flash, MAINTENANCE_MAX_POLLS, cause.is_watchdog())
+                    maintenance(&mut flash, MAINTENANCE_MAX_POLLS, protected_slot)
                 } else {
                     false
                 };
-                cause.is_watchdog() && !installed
+                (installed, protected_slot)
             }
-            BootSelection::Fallback => true,
+            BootSelection::Fallback => {
+                let fallback_slot = inspect_slots(key, flash.slots())
+                    .fallback()
+                    .map(|slot| slot.id());
+                (false, fallback_slot)
+            }
             BootSelection::Primary => {
                 if cfg!(feature = "bench-ota") {
                     // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
                     // can deliver an update immediately after reset without holding PC3.
-                    let _ = maintenance(&mut flash, BENCH_BOOT_POLLS, cause.is_watchdog());
+                    let _ = maintenance(&mut flash, BENCH_BOOT_POLLS, None);
                 }
-                false
+                (false, None)
             }
         };
 
         // Always re-read flash after maintenance rather than reusing a pre-maintenance scan.
         let candidates = inspect_slots(key, flash.slots());
-        let plan = match (use_fallback, candidates) {
-            (true, BootCandidates::Two { fallback, .. }) => BootPlan::Boot {
-                slot: fallback.id(),
-                arm_watchdog: false,
-            },
-            (_, BootCandidates::Two { primary, .. }) => BootPlan::Boot {
+        let plan = match (installed, protected_slot, candidates) {
+            (false, Some(working), BootCandidates::Two { primary, fallback })
+                if primary.id() == working || fallback.id() == working =>
+            {
+                BootPlan::Boot {
+                    slot: working,
+                    arm_watchdog: false,
+                }
+            }
+            (_, _, BootCandidates::Two { primary, .. }) => BootPlan::Boot {
                 slot: primary.id(),
                 arm_watchdog: true,
             },
-            (_, BootCandidates::One(primary)) => BootPlan::Boot {
+            (_, _, BootCandidates::One(primary)) => BootPlan::Boot {
                 slot: primary.id(),
                 arm_watchdog: false,
             },
-            (_, BootCandidates::Empty) => BootPlan::PowerOff,
+            (_, _, BootCandidates::Empty) => BootPlan::PowerOff,
         };
 
         match plan {

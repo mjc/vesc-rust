@@ -1189,7 +1189,6 @@ const FORBIDDEN_LCM_SYMBOLS: &[&str] = &[
     "slice_index_fail",
     "panic",
     "panic_explicit",
-    "panic_const_",
     "panic_nounwind",
     "panic_bounds_check",
     "panic_fmt",
@@ -1318,7 +1317,6 @@ fn verify_lcm_forbidden_symbols(elf: &Path, name: &str) -> Result<(), String> {
 fn run_lcm(root: &Path) -> Result<(), String> {
     const TARGET: &str = "thumbv6m-none-eabi";
     let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
-    let dir = target_dir.join(TARGET).join("release");
     command_status(
         Command::new(cargo_program())
             .current_dir(root)
@@ -1327,9 +1325,18 @@ fn run_lcm(root: &Path) -> Result<(), String> {
     )?;
     let tool = target_dir.join("debug").join("lcm-flash");
 
-    // Build and audit `pintv,adv2,bench-ota` first so `pintv` remains the final
-    // artifact left in `target/thumbv6m-none-eabi/release/`.
+    // Isolate non-default feature profiles under `lcm-profiles/` so canonical
+    // production `pintv` paths in `target/thumbv6m-none-eabi/release/` can never
+    // be populated with `bench-ota` binaries after an interrupted build.
     for features in ["pintv,adv2,bench-ota", "pintv"] {
+        let profile_target_dir = if features == "pintv" {
+            target_dir.clone()
+        } else {
+            target_dir
+                .join("lcm-profiles")
+                .join(features.replace(',', "-"))
+        };
+        let dir = profile_target_dir.join(TARGET).join("release");
         for (name, flash_start, flash_end, allow_sram_vma) in [
             ("lcm-loader", 0x0800_0000u32, 0x0800_1fe0u32, true),
             ("lcm-a", 0x0800_2000u32, 0x0800_2f80u32, false),
@@ -1354,7 +1361,7 @@ fn run_lcm(root: &Path) -> Result<(), String> {
                         name,
                         "--target-dir",
                     ])
-                    .arg(&target_dir)
+                    .arg(&profile_target_dir)
                     .args(["--", "-Cllvm-args=-inline-threshold=40"]),
             )?;
             let elf = dir.join(name);
@@ -2767,6 +2774,12 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "__aeabi_ldivmod",
                 "core::panicking::panic_nounwind_fmt::h0123456789abcdef",
             ]
+        );
+        let nm_err = super::audit_lcm_nm_output(nm, "lcm-a")
+            .expect_err("forbidden symbols must make audit_lcm_nm_output fail");
+        assert!(
+            nm_err.contains("memcmp.constprop.0") && nm_err.contains("__aeabi_uidivmod"),
+            "expected forbidden symbol names in error: {nm_err}"
         );
         let clean = "\
 080020c0 T Reset
