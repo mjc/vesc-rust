@@ -555,7 +555,10 @@ fn execute_task(task: Task) -> Result<(), String> {
 }
 
 fn repo_root() -> Result<PathBuf, String> {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    manifest_dir
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf)

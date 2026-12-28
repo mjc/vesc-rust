@@ -12,9 +12,14 @@ Usage: cargo vesc <COMMAND> [ARGS...]
   build | size   -p <PKG> [ARGS...]   vescpkg, or lcm-build / lcm-size for lcm-fw
   audit | check | inspect | doctor    delegate to `cargo vescpkg`
   --local <NS> --help                 delegate local companion help only
-  sim | emulate  -p lcm-fw [ARGS...]  LCM simulator or unicorn emulator tests
+  sim | emulate  -p lcm-fw [ARGS...]  LCM simulator or Unicorn firmware tests
   test           -p <PKG> [FILTER...] run `cargo test -p <PKG> [FILTER...]`
-Offline shortcut only; use `cargo vescpkg` or `cargo xtask` for device commands.";
+
+  cargo vesc build -p keel
+  cargo vesc build -p lcm-fw --board adv2
+  cargo vesc sim -p lcm-fw --demo
+
+Omit -p inside a package directory. Use `cargo vescpkg` or `cargo xtask` for device commands.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -164,13 +169,6 @@ fn resolve(all: &[String], infer: impl FnOnce() -> Option<String>) -> Result<Act
 }
 
 pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
-    if args
-        .first()
-        .is_none_or(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
-    {
-        println!("{USAGE}");
-        return Ok(());
-    }
     let cwd = env::current_dir().map_err(|e| format!("failed to resolve cwd: {e}"))?;
     match resolve(args, || infer_package_from_cwd(root, &cwd))? {
         Action::Help => {

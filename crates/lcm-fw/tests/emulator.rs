@@ -95,7 +95,9 @@ fn load_or_build_binaries() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
                 });
             }
 
-            let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
             let workspace_root = manifest_dir
                 .parent()
                 .and_then(Path::parent)
