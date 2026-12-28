@@ -1,10 +1,10 @@
 use super::{
-    BuildOptions, Capability, PackageCompression, PackageMetadata, PayloadKind, TargetSelection,
-    VESC_TARGET, VESCPKG_IN_BUILD_SCRIPT_ENV, build_package_bytes, cargo_build_command,
+    BuildOptions, PackageCompression, PackageMetadata, PayloadKind, TargetSelection, VESC_TARGET,
+    VESCPKG_IN_BUILD_SCRIPT_ENV, build_package_bytes, cargo_build_command,
     cargo_build_command_with_target_dir, cargo_message_artifacts, command_failure_message,
-    package_elf_path, package_slug, package_watch_roots, select_package,
-    select_package_with_options, stage_generated_assets, staged_artifacts_match_stamp,
-    sync_staged_directory, validate_descriptor_fullscreen, validate_target, write_build_stamp,
+    fixture_metadata, package_slug, package_watch_roots, select_package, select_payload,
+    stage_generated_assets, stamped_artifact_paths, sync_staged_directory,
+    validate_descriptor_fullscreen, validate_target, write_build_stamp,
 };
 use crate::package::Package;
 use crate::package_wire::parse_vescpkg;
@@ -12,6 +12,25 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+
+fn cargo_message(mut message: serde_json::Value) -> cargo_metadata::Message {
+    if message["reason"] == "compiler-artifact" {
+        message["target"]["src_path"] = json!("/tmp/src/main.rs");
+        message["profile"] = json!({"opt_level":"s","debug_assertions":false,"overflow_checks":false,"test":false,"debuginfo":0});
+        message["features"] = json!([]);
+        message["fresh"] = json!(false);
+        message
+            .as_object_mut()
+            .unwrap()
+            .entry("filenames")
+            .or_insert(json!([]));
+    } else {
+        for field in ["linked_libs", "linked_paths", "cfgs", "env"] {
+            message[field] = json!([]);
+        }
+    }
+    serde_json::from_value(message).expect("Cargo message fixture")
+}
 
 #[test]
 fn package_slug_matches_existing_artifact_names() {
@@ -46,13 +65,65 @@ fn package_watch_roots_include_workspace_metadata_and_selected_local_crate() {
         profile: "release".to_owned(),
         features: None,
         compression: PackageCompression::Fast,
-        target_selection: TargetSelection::Auto,
+        target_selection: TargetSelection::Bin("cargo-vescpkg".to_owned()),
     };
 
     let roots = package_watch_roots(&root, &options).expect("Cargo watch roots");
 
     assert!(roots.contains(&expected_workspace.join("Cargo.toml")));
-    assert!(roots.contains(&expected_package));
+    assert!(roots.contains(&expected_package.join("src")));
+    assert!(roots.contains(&expected_package.join("Cargo.toml")));
+}
+
+#[test]
+fn watch_refreshes_local_dependencies_without_watching_dev_only_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for name in ["app", "test-only", "helper"] {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .unwrap();
+    }
+    let app = root.join("app");
+    let manifest = app.join("Cargo.toml");
+    let contents = format!(
+        "{}\n[lib]\ncrate-type = [\"staticlib\"]\n[package.metadata.vescpkg]\n[dev-dependencies]\ntest-only = {{path = \"../test-only\"}}\n",
+        fs::read_to_string(&manifest).unwrap()
+    );
+    fs::write(&manifest, &contents).unwrap();
+    let options = BuildOptions {
+        package: None,
+        manifest_path: None,
+        target: VESC_TARGET.into(),
+        profile: "release".into(),
+        features: None,
+        compression: PackageCompression::Fast,
+        target_selection: TargetSelection::Lib,
+    };
+    let initial = package_watch_roots(&app, &options).unwrap();
+    assert!(initial.contains(&app.join("package")));
+    assert!(
+        !initial
+            .iter()
+            .any(|p| p.starts_with(root.join("test-only")))
+    );
+    fs::write(
+        &manifest,
+        format!("{contents}\n[build-dependencies]\nhelper = {{path = \"../helper\"}}\n"),
+    )
+    .unwrap();
+    let updated = package_watch_roots(&app, &options).unwrap();
+    assert!(updated.contains(&root.join("helper/src")));
+    assert!(
+        !updated
+            .iter()
+            .any(|p| p.starts_with(root.join("test-only")))
+    );
 }
 
 #[test]
@@ -172,16 +243,17 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
     let package = PackageMetadata {
         id: "fixture".to_owned(),
         name: "fixture".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "fixture".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Fixture".to_owned(),
         payload_kind: PayloadKind::Binary,
         qml_fullscreen: false,
         audit_builtins: true,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
 
@@ -253,16 +325,17 @@ fn builds_and_decodes_a_fullscreen_qml_package() {
     let package = PackageMetadata {
         id: "fixture".to_owned(),
         name: "fixture".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "fixture".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Fullscreen fixture".to_owned(),
         payload_kind: PayloadKind::Binary,
         qml_fullscreen: true,
         audit_builtins: false,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
 
@@ -309,16 +382,17 @@ fn archive_embeds_a_descriptor_matching_its_staged_files() {
     let package = PackageMetadata {
         id: "fixture-pkg".to_owned(),
         name: "vesc-example-fixture-pkg".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "vesc-example-fixture-pkg".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Fixture Pkg".to_owned(),
         payload_kind: PayloadKind::Binary,
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
 
@@ -368,16 +442,17 @@ fn rejects_descriptor_paths_that_do_not_match_the_staged_artifact() {
     let package = PackageMetadata {
         id: "fixture".to_owned(),
         name: "fixture".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "fixture".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Fixture".to_owned(),
         payload_kind: PayloadKind::Binary,
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
 
@@ -401,16 +476,17 @@ fn staticlib_build_uses_cargo_rustc_without_overriding_configured_flags() {
     let package = PackageMetadata {
         id: "fixture".to_owned(),
         name: "fixture".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "fixture".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Fixture".to_owned(),
         payload_kind: PayloadKind::Staticlib,
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
     let options = BuildOptions {
@@ -449,16 +525,17 @@ fn binary_build_uses_pic_for_the_selected_cargo_target() {
     let package = PackageMetadata {
         id: "fixture".to_owned(),
         name: "fixture".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "fixture-bin".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Fixture".to_owned(),
         payload_kind: PayloadKind::Binary,
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
     let options = BuildOptions {
@@ -513,16 +590,17 @@ fn selects_only_matching_build_artifacts() {
     let package = PackageMetadata {
         id: "path+file:///tmp/minimal-package#0.1.0".to_owned(),
         name: "minimal-package".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "minimal-package".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Minimal package".to_owned(),
         payload_kind: PayloadKind::Binary,
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
     let artifact = json!({
@@ -544,14 +622,17 @@ fn selects_only_matching_build_artifacts() {
     });
 
     assert_eq!(
-        cargo_message_artifacts(&artifact, &package),
+        cargo_message_artifacts(&cargo_message(artifact), &package),
         (Some("/tmp/minimal-package".into()), None)
     );
     assert_eq!(
-        cargo_message_artifacts(&build_script, &package),
+        cargo_message_artifacts(&cargo_message(build_script), &package),
         (None, Some("/tmp/out".into()))
     );
-    assert_eq!(cargo_message_artifacts(&unrelated, &package), (None, None));
+    assert_eq!(
+        cargo_message_artifacts(&cargo_message(unrelated), &package),
+        (None, None)
+    );
 }
 
 #[test]
@@ -559,16 +640,17 @@ fn selects_staticlib_archive_from_build_artifacts() {
     let package = PackageMetadata {
         id: "path+file:///tmp/static-package#0.1.0".to_owned(),
         name: "static-package".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "static_package".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Static package".to_owned(),
         payload_kind: PayloadKind::Staticlib,
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
     let artifact = json!({
@@ -583,7 +665,7 @@ fn selects_staticlib_archive_from_build_artifacts() {
     });
 
     assert_eq!(
-        cargo_message_artifacts(&artifact, &package),
+        cargo_message_artifacts(&cargo_message(artifact), &package),
         (Some("/tmp/libstatic_package.a".into()), None)
     );
 }
@@ -628,110 +710,24 @@ fn staged_artifacts_stamp_requires_matching_elf_and_options() {
         compression: PackageCompression::Fast,
         target_selection: TargetSelection::Auto,
     };
-    assert!(!staged_artifacts_match_stamp(
-        &output_dir,
-        "pkg",
-        "pkg",
-        &options,
-        &elf_path,
-    ));
-
-    write_build_stamp(&output_dir, "pkg", "pkg", &options, &elf_path).expect("write stamp");
-    assert!(staged_artifacts_match_stamp(
-        &output_dir,
-        "pkg",
-        "pkg",
-        &options,
-        &elf_path,
-    ));
-
-    let reordered_features = BuildOptions {
-        features: Some("alpha beta".to_owned()),
-        ..options.clone()
-    };
-    assert!(staged_artifacts_match_stamp(
-        &output_dir,
-        "pkg",
-        "pkg",
-        &reordered_features,
-        &elf_path,
-    ));
-
-    let different_features = BuildOptions {
-        features: Some("gamma".to_owned()),
-        ..options.clone()
-    };
-    assert!(!staged_artifacts_match_stamp(
-        &output_dir,
-        "pkg",
-        "pkg",
-        &different_features,
-        &elf_path,
-    ));
-
-    let different_profile = BuildOptions {
-        profile: "dev".to_owned(),
-        ..options.clone()
-    };
-    assert!(!staged_artifacts_match_stamp(
-        &output_dir,
-        "pkg",
-        "pkg",
-        &different_profile,
-        &elf_path,
-    ));
-
-    let different_bin = BuildOptions {
-        target_selection: TargetSelection::Bin("other-bin".to_owned()),
-        ..options.clone()
-    };
-    assert!(!staged_artifacts_match_stamp(
-        &output_dir,
-        "pkg",
-        "other-bin",
-        &different_bin,
-        &elf_path,
-    ));
-
-    fs::write(&elf_path, b"elf-v2").expect("overwrite elf");
-    assert!(!staged_artifacts_match_stamp(
-        &output_dir,
-        "pkg",
-        "pkg",
-        &options,
-        &elf_path,
-    ));
-}
-
-#[test]
-fn package_elf_prefers_verified_nested_build_over_stale_direct_build() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let output_dir = dir.path().join("pkg-0.1.0");
-    fs::create_dir_all(&output_dir).expect("output dir");
-    let elf_path = dir
-        .path()
-        .join("vescpkg-target/thumbv7em-none-eabihf/release/pkg");
-    fs::create_dir_all(elf_path.parent().expect("elf parent")).expect("elf parent dir");
-    fs::write(&elf_path, b"elf-bytes").expect("write elf");
-
-    let options = BuildOptions {
-        package: Some("pkg".to_owned()),
-        manifest_path: None,
-        target: VESC_TARGET.to_owned(),
-        profile: "release".to_owned(),
-        features: None,
-        compression: PackageCompression::Zopfli,
-        target_selection: TargetSelection::Auto,
-    };
-    write_build_stamp(&output_dir, "pkg", "pkg", &options, &elf_path).expect("write stamp");
-    let relative = std::path::Path::new("thumbv7em-none-eabihf/release/pkg");
-    let direct = dir.path().join(relative);
-    fs::create_dir_all(direct.parent().unwrap()).unwrap();
-    fs::write(&direct, b"old direct build").unwrap();
-    let resolve = || package_elf_path(dir.path(), relative, &output_dir, "pkg", "pkg", &options);
-    assert_eq!(resolve(), elf_path);
-    fs::write(&elf_path, b"mutated-elf").expect("mutate elf");
-    assert_eq!(resolve(), direct);
+    let resolve =
+        |target, opts: &BuildOptions| stamped_artifact_paths(&output_dir, "pkg", target, opts);
+    assert!(resolve("pkg", &options).is_none());
+    fs::create_dir_all(output_dir.join("src")).unwrap();
+    fs::write(output_dir.join("src/package_lib.bin"), b"payload").unwrap();
+    fs::write(output_dir.join("pkg-0.1.0.vescpkg"), b"archive").unwrap();
+    write_build_stamp(&output_dir, "pkg-0.1.0", "pkg", "pkg", &options, &elf_path).unwrap();
+    assert_eq!(resolve("pkg", &options).unwrap().0, elf_path);
+    for (features, expected) in [("alpha beta", true), ("gamma", false)] {
+        let changed = BuildOptions {
+            features: Some(features.into()),
+            ..options.clone()
+        };
+        assert_eq!(resolve("pkg", &changed).is_some(), expected);
+    }
+    assert!(resolve("other", &options).is_none());
+    fs::write(&elf_path, b"elf-v2").unwrap();
+    assert!(resolve("pkg", &options).is_none());
 }
 
 #[test]
@@ -739,16 +735,17 @@ fn nested_build_script_command_isolates_target_dir_and_rustflags() {
     let package = PackageMetadata {
         id: "fixture".to_owned(),
         name: "keel".to_owned(),
-        manifest_path: None,
+        manifest_path: Default::default(),
+        multiple_payloads: false,
         target_name: "keel".to_owned(),
-        target_src_path: None,
+        target_src_path: Default::default(),
         version: "0.1.0".to_owned(),
         display_name: "Keel".to_owned(),
         payload_kind: PayloadKind::Binary,
         qml_fullscreen: false,
         audit_builtins: true,
         deny_panic: false,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
     let options = BuildOptions {
@@ -838,26 +835,14 @@ fn parses_explicit_capabilities_deduplicates_and_infers_only_safe_tasks() {
     });
 
     let package = select_package(&metadata, "cap-demo").expect("capability metadata");
-    assert_eq!(
-        package.target_src_path.as_deref(),
-        Some(Path::new("/tmp/cap-demo/entry.rs"))
-    );
+    assert_eq!(package.target_src_path, Path::new("/tmp/cap-demo/entry.rs"));
     assert_eq!(
         package.declared_capabilities,
-        BTreeSet::from([Capability::Debug, Capability::Emulate, Capability::Sim])
+        BTreeSet::from(["debug".into(), "emulate".into(), "sim".into()])
     );
     assert_eq!(
         package.capabilities,
-        BTreeSet::from([
-            Capability::Audit,
-            Capability::Build,
-            Capability::Debug,
-            Capability::Emulate,
-            Capability::Inspect,
-            Capability::Sim,
-            Capability::Size,
-            Capability::Test,
-        ])
+        ["build", "test", "audit", "size", "inspect"]
     );
 }
 
@@ -918,13 +903,7 @@ fn never_infers_sim_emulate_debug_or_device_writes_without_declaration() {
     assert!(package.declared_capabilities.is_empty());
     assert_eq!(
         package.capabilities,
-        BTreeSet::from([
-            Capability::Audit,
-            Capability::Build,
-            Capability::Inspect,
-            Capability::Size,
-            Capability::Test,
-        ])
+        ["build", "test", "audit", "size", "inspect"]
     );
 }
 
@@ -952,22 +931,24 @@ fn multiple_targets_error_names_every_candidate_and_ignores_examples() {
     assert!(text.contains("/tmp/multi-target/b.rs"), "{text}");
     assert!(!text.contains("unrelated-example"), "{text}");
 
-    let selected = select_package_with_options(
-        &metadata,
-        "multi-target",
+    let selected = select_payload(
+        Path::new("/tmp"),
+        &fixture_metadata(metadata.clone()),
+        Some("multi-target"),
         None,
         &TargetSelection::Bin("beta-bin".to_owned()),
     )
     .expect("explicit bin selection");
     assert_eq!(selected.target_name, "beta-bin");
     assert_eq!(
-        selected.target_src_path.as_deref(),
-        Some(Path::new("/tmp/multi-target/b.rs"))
+        selected.target_src_path,
+        Path::new("/tmp/multi-target/b.rs")
     );
 
-    let missing = select_package_with_options(
-        &metadata,
-        "multi-target",
+    let missing = select_payload(
+        Path::new("/tmp"),
+        &fixture_metadata(metadata.clone()),
+        Some("multi-target"),
         None,
         &TargetSelection::Bin("nope".to_owned()),
     )
@@ -1018,10 +999,7 @@ fn cdylib_target_is_discovered_without_build_capabilities_and_rejected_for_packa
 
     let package = select_package(&metadata, "cdylib-pkg").expect("discover cdylib");
     assert_eq!(package.payload_kind, PayloadKind::Cdylib);
-    assert_eq!(
-        package.capabilities,
-        BTreeSet::from([Capability::Sim, Capability::Test])
-    );
+    assert_eq!(package.capabilities, ["test"]);
     let build_err = cargo_build_command(
         Path::new("/tmp/cdylib-pkg"),
         &BuildOptions {

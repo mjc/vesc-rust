@@ -333,11 +333,12 @@ fn resolves_paths_containing_spaces_and_rejects_unknown_capabilities() {
             .contains("source files/my entry.rs")
     );
     assert!(
-        resolved["capabilities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|cap| cap == "emulate")
+        resolved["declared_capabilities"] == serde_json::json!(["emulate"])
+            && !resolved["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|cap| cap == "emulate")
     );
     assert_missing_bin_elf(
         &output_at(

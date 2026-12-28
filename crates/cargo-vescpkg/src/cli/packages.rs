@@ -682,7 +682,7 @@ pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let roots = match build::package_watch_roots(&root, &options) {
+    let mut roots = match build::package_watch_roots(&root, &options) {
         Ok(roots) => roots,
         Err(error) => {
             eprintln!("watch failed to resolve package inputs: {error}");
@@ -738,9 +738,19 @@ pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
         let mut stable = observed;
         loop {
             thread::sleep(poll_interval);
-            match InputSnapshot::capture(&roots) {
-                Ok(next) if next == stable => break,
-                Ok(next) => stable = next,
+            match build::package_watch_roots(&root, &options).and_then(|next_roots| {
+                InputSnapshot::capture(&next_roots)
+                    .map(|snapshot| (next_roots, snapshot))
+                    .map_err(build::BuildError::from)
+            }) {
+                Ok((next_roots, next)) if next == stable => {
+                    roots = next_roots;
+                    break;
+                }
+                Ok((next_roots, next)) => {
+                    roots = next_roots;
+                    stable = next;
+                }
                 Err(error) => {
                     eprintln!("watch failed to inspect package inputs: {error}");
                     stable = snapshot.clone();

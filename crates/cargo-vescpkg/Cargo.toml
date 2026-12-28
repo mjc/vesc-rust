@@ -3,11 +3,17 @@ name = "cargo-vescpkg"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+default-run = "cargo-vescpkg"
 description = "Unofficial Cargo subcommand for building, installing, and debugging Rust VESC package artifacts."
 
 [[bin]]
 name = "cargo-vescpkg"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "cargo-vesc"
+path = "src/bin/cargo-vesc.rs"
 required-features = ["cli"]
 
 [[test]]
@@ -40,6 +46,8 @@ missing_docs = "warn"
 unused_extern_crates = "deny"
 
 [dependencies]
+cargo_metadata.workspace = true
+serde = { version = "1", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 indicatif = { version = "0.18", optional = true }

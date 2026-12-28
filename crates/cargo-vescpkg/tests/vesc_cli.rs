@@ -1,0 +1,372 @@
+//! Black-box integration tests for the standalone `cargo-vesc` binary.
+//!
+//! All fixture workspaces and standalone packages live in temp directories
+//! outside the SDK checkout and contain no `xtask` crate.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_cargo-vesc"))
+}
+
+fn run_at(args: &[&str], cwd: &Path) -> Output {
+    binary()
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap_or_else(|err| panic!("run cargo-vesc {args:?} at {}: {err}", cwd.display()))
+}
+
+fn write_bin_package(root: &Path, name: &str, version: &str, extra_metadata: &str, body: &str) {
+    let dir = root.join(name);
+    fs::create_dir_all(dir.join("src")).expect("package src dir");
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2024\"\n\n[package.metadata.vescpkg]\n{extra_metadata}\n[[bin]]\nname = \"{name}\"\npath = \"src/main.rs\"\n"
+        ),
+    )
+    .expect("package manifest");
+    fs::write(dir.join("src/main.rs"), body).expect("package source");
+}
+
+fn write_workspace(names: &[&str], extra_metadata: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp workspace");
+    let members = names
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        format!("[workspace]\nmembers = [{members}]\nresolver = \"3\"\n"),
+    )
+    .expect("workspace manifest");
+    for name in names {
+        let body = format!(
+            "fn main() {{}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn smoke_{}() {{ assert_eq!(2 + 2, 4); }}\n}}\n",
+            name.replace('-', "_")
+        );
+        write_bin_package(dir.path(), name, "0.1.0", extra_metadata, &body);
+    }
+    dir
+}
+
+#[test]
+fn help_and_cargo_subcommand_normalization_work_outside_checkout() {
+    let outside = tempfile::tempdir().expect("outside dir");
+    let base = run_at(&["--help"], outside.path());
+    assert!(base.status.success(), "{:?}", base);
+    let help = String::from_utf8(base.stdout).expect("UTF-8 help");
+    assert!(help.contains("Usage: cargo vesc"), "{help}");
+    assert!(help.contains("cargo vescpkg"), "{help}");
+    assert!(help.contains("cargo xtask"), "{help}");
+
+    for args in [&[][..], &["-h"], &["help"], &["vesc", "--help"]] {
+        let out = run_at(args, outside.path());
+        assert!(out.status.success(), "{args:?}: {:?}", out);
+        assert_eq!(
+            String::from_utf8(out.stdout).expect("UTF-8"),
+            help,
+            "{args:?}"
+        );
+    }
+
+    for subcmd in [
+        "build", "check", "audit", "size", "inspect", "doctor", "resolve",
+    ] {
+        let out = run_at(&[subcmd, "--help"], outside.path());
+        assert!(
+            out.status.success(),
+            "{subcmd} --help failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"), "{subcmd}: {stdout}");
+    }
+}
+
+#[test]
+fn local_companion_flag_is_restricted_to_help_only() {
+    let outside = tempfile::tempdir().expect("outside dir");
+    for bad in [
+        &["--local"][..],
+        &["--local", "keel"],
+        &["--local", "keel", "deploy"],
+        &["--local", "keel", "deploy", "--help"],
+        &["--local", "--help", "--help"],
+    ] {
+        let out = run_at(bad, outside.path());
+        assert!(!out.status.success(), "{bad:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("help only"), "{bad:?}: {stderr}");
+    }
+}
+
+#[test]
+fn member_directory_and_repeated_packages_use_cargo_test_selection() {
+    let ws = write_workspace(&["alpha", "beta"], "");
+    let member_dir = ws.path().join("alpha");
+
+    let resolved = run_at(&["resolve", "--json"], &member_dir);
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&resolved.stdout).expect("resolve JSON");
+    assert_eq!(json["package"], "alpha");
+    assert_eq!(json["target"]["name"], "alpha");
+    assert_eq!(json["target"]["kind"], "bin");
+
+    let test = binary()
+        .current_dir(&member_dir)
+        .env("CARGO_TARGET_DIR", ws.path().join("target"))
+        .args(["test", "smoke_alpha"])
+        .output()
+        .expect("run cargo-vesc test");
+    assert!(
+        test.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&test.stdout);
+    assert!(stdout.contains("smoke_alpha ... ok"), "{stdout}");
+
+    let multi = binary()
+        .current_dir(ws.path())
+        .env("CARGO_TARGET_DIR", ws.path().join("target"))
+        .args([
+            "test",
+            "--offline",
+            "-p",
+            "alpha",
+            "-p",
+            "beta",
+            "--",
+            "--list",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi.status.success(),
+        "{}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+    let listed = String::from_utf8_lossy(&multi.stdout);
+    assert!(
+        listed.contains("smoke_alpha") && listed.contains("smoke_beta"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn explicit_manifest_path_with_spaces_works_from_unrelated_directory() {
+    let base = tempfile::tempdir().expect("base dir");
+    let unrelated = tempfile::tempdir().expect("unrelated cwd");
+    let pkg_dir = base.path().join("my workspace/my app");
+    let entry_dir = pkg_dir.join("entry points");
+    fs::create_dir_all(&entry_dir).expect("entry dir");
+    let manifest_path = pkg_dir.join("Cargo.toml");
+    fs::write(
+        &manifest_path,
+        "[package]\nname = \"space-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[package.metadata.vescpkg]\n\n[[bin]]\nname = \"space-app\"\npath = \"entry points/app entry.rs\"\n",
+    )
+    .expect("manifest");
+    fs::write(
+        entry_dir.join("app entry.rs"),
+        "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn space_ok() { assert!(true); }\n}\n",
+    )
+    .expect("source");
+
+    let manifest_arg = manifest_path.to_str().expect("UTF-8 manifest path");
+
+    let resolved = run_at(
+        &["resolve", "--manifest-path", manifest_arg, "--json"],
+        unrelated.path(),
+    );
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&resolved.stdout).expect("resolve JSON");
+    assert_eq!(json["package"], "space-app");
+    assert!(
+        json["target"]["src_path"]
+            .as_str()
+            .unwrap()
+            .contains("entry points/app entry.rs"),
+        "{json}"
+    );
+
+    let test = binary()
+        .current_dir(unrelated.path())
+        .env("CARGO_TARGET_DIR", base.path().join("target"))
+        .args(["test", "--manifest-path", manifest_arg, "--", "--nocapture"])
+        .output()
+        .expect("run cargo-vesc test");
+    assert!(
+        test.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&test.stdout).contains("space_ok ... ok"),
+        "{}",
+        String::from_utf8_lossy(&test.stdout)
+    );
+}
+
+#[test]
+fn ambiguous_workspace_lists_every_candidate_for_packaging() {
+    let ws = write_workspace(&["alpha", "beta"], "");
+    for args in [
+        &["resolve", "--json"][..],
+        &["build"],
+        &["audit"],
+        &["size"],
+    ] {
+        let out = run_at(args, ws.path());
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("alpha") && stderr.contains("beta"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn declarations_do_not_enable_unimplemented_verbs_or_device_commands() {
+    let ws = write_workspace(
+        &["starter"],
+        "capabilities = [\"sim\", \"emulate\", \"debug\"]",
+    );
+    for verb in [
+        "sim", "emulate", "debug", "deploy", "install", "erase", "bogus",
+    ] {
+        let out = run_at(&[verb], ws.path());
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(verb) && stderr.contains("cargo vesc --help"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_lib_works_without_a_firmware_target() {
+    let dir = tempfile::tempdir().expect("rlib+bin");
+    let pkg = dir.path().join("hybrid-app");
+    fs::create_dir_all(pkg.join("src")).expect("src dir");
+    fs::write(
+        pkg.join("Cargo.toml"),
+        "[package]\nname = \"hybrid-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[package.metadata.vescpkg]\n\n[features]\nextra = []\n",
+    )
+    .expect("manifest");
+    fs::write(
+        pkg.join("src/lib.rs"),
+        "pub fn value() -> u32 { if cfg!(feature = \"extra\") { 99 } else { 42 } }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn lib_check() { assert_eq!(super::value(), if cfg!(feature = \"extra\") { 99 } else { 42 }); }\n}\n",
+    )
+    .expect("lib.rs");
+
+    let out = binary()
+        .current_dir(dir.path())
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .args([
+            "test",
+            "--manifest-path",
+            pkg.join("Cargo.toml").to_str().unwrap(),
+            "--lib",
+            "--features",
+            "extra",
+            "lib_check",
+        ])
+        .output()
+        .expect("run cargo-vesc test --lib");
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("lib_check ... ok"));
+}
+
+/// Run explicitly with the ARM toolchain and Git dependencies available.
+#[test]
+#[ignore = "fetches two pinned SDK revisions and cross-compiles the monitor"]
+fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
+    const OLD: &str = "7ea65f65a7576cece9f3f693aa7fbe5f51a1e5be";
+    const NEW: &str = "12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db";
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("my-monitor");
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-vescpkg"))
+        .current_dir(root.path())
+        .args([
+            "new",
+            "my-monitor",
+            "--template",
+            "monitor",
+            "--sdk-git",
+            "https://github.com/mjc/vesc-rust",
+            "--sdk-rev",
+            OLD,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let source = project.join("src/main.rs");
+    let manifest = project.join("Cargo.toml");
+    let qml = project.join("package/ui.qml");
+    let original = fs::read_to_string(&source).unwrap();
+    let edited = original
+        .replace("saturating_add(1)", "saturating_add(2)")
+        .replace("status.queries, 1", "status.queries, 2");
+    assert_ne!(original, edited);
+    fs::write(&source, &edited).unwrap();
+    let ui = "import QtQuick 2.15\nItem { property string title: \"My monitor\" }\n";
+    fs::write(&qml, ui).unwrap();
+    for rev in [OLD, NEW] {
+        if rev == NEW {
+            let toml = fs::read_to_string(&manifest).unwrap().replace(OLD, NEW);
+            fs::write(&manifest, toml).unwrap();
+        }
+        for args in [&["test"][..], &["build", "--compression", "fast"]] {
+            let out = binary()
+                .current_dir(&project)
+                .env("CARGO_TARGET_DIR", root.path().join("target"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{rev} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if args[0] == "build" {
+                let path = String::from_utf8(out.stdout).unwrap();
+                let archive = cargo_vescpkg::package::Package::read(path.trim()).unwrap();
+                assert_eq!(archive.qml_app_ui.unwrap().source().trim(), ui.trim());
+                assert!(!archive.lisp_data.is_empty());
+            }
+        }
+        assert!(
+            fs::read_to_string(project.join("Cargo.lock"))
+                .unwrap()
+                .contains(rev)
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), edited);
+        assert_eq!(fs::read_to_string(&qml).unwrap(), ui);
+    }
+}

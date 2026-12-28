@@ -5,8 +5,9 @@ VESC package with the `vescpkg-rs` SDK.
 
 ## Where commands go
 
-- [`cargo vesc`](../crates/xtask/src/vesc.rs) routes checkout commands to
-  the package CLI or Cargo's host tests.
+- [`cargo vesc`](../crates/cargo-vescpkg/src/vesc.rs) shares the package
+  commands with `cargo vescpkg`. Its `test` command calls Cargo directly.
+  Both binaries work outside this workspace.
 - [`cargo vescpkg`](../crates/cargo-vescpkg/src/main.rs) creates, builds,
   inspects and installs packages. Its [command reference](cargo-vescpkg-command.md)
   covers USB, BLE and [package companions](package-commands.md).

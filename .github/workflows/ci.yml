@@ -35,6 +35,8 @@ jobs:
         run: |
           cargo install cargo-binutils --locked
           cargo install cargo-nextest --locked
+      - name: Check the packaging library without the CLI
+        run: cargo clippy --locked -p cargo-vescpkg --lib --no-default-features -- -D warnings
       - name: Run standard gates
         run: cargo xtask check
 

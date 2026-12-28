@@ -1,12 +1,12 @@
 //! Cargo build-script integration for assembling `.vescpkg` archives on host release builds.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use cargo_metadata::{DependencyKind, Metadata};
 
 use crate::build::{
     BuildError, BuildOptions, BuildTargetDirs, TargetSelection, VESC_TARGET,
@@ -102,12 +102,9 @@ fn build_release_package_for_env(
 ) -> Result<Vec<PathBuf>, BuildError> {
     let manifest_path = manifest_dir.join("Cargo.toml");
     let metadata = cargo_metadata_with_deps(manifest_dir, Some(&manifest_path))?;
-    let workspace_root = metadata["workspace_root"]
-        .as_str()
-        .map_or_else(|| manifest_dir.to_path_buf(), PathBuf::from);
+    let workspace_root = metadata.workspace_root.as_std_path();
     let outer_target_dir = resolve_outer_target_dir(out_dir, host_target, env_target_dir)
-        .or_else(|| metadata["target_directory"].as_str().map(PathBuf::from))
-        .ok_or_else(|| BuildError("failed to resolve Cargo target directory".to_owned()))?;
+        .unwrap_or_else(|| metadata.target_directory.clone().into_std_path_buf());
     let nested_target_dir = outer_target_dir.join(NESTED_TARGET_DIR_NAME);
     let compression =
         resolve_build_compression(env::var(VESCPKG_BUILD_COMPRESSION_ENV).ok().as_deref())?;
@@ -125,12 +122,8 @@ fn build_release_package_for_env(
         nested_cargo_target_dir: Some(nested_target_dir),
         artifact_target_dir: Some(outer_target_dir),
     };
-    let artifacts = build_package_artifacts_with_metadata_and_dirs(
-        &workspace_root,
-        &options,
-        &metadata,
-        &dirs,
-    )?;
+    let artifacts =
+        build_package_artifacts_with_metadata_and_dirs(workspace_root, &options, &metadata, &dirs)?;
     let output_vescpkg = artifacts.vescpkg_path.ok_or_else(|| {
         BuildError(format!(
             "package build for `{package_name}` did not produce a .vescpkg artifact"
@@ -182,151 +175,94 @@ fn resolve_outer_target_dir(
 }
 
 fn collect_rerun_paths(
-    metadata: &Value,
+    metadata: &Metadata,
     package_name: &str,
     output_vescpkg: &Path,
 ) -> Result<Vec<PathBuf>, BuildError> {
-    let mut watched = BTreeSet::new();
-
-    if let Some(workspace_root) = metadata["workspace_root"].as_str().map(Path::new) {
-        for relative in [
-            "Cargo.toml",
-            "Cargo.lock",
-            ".cargo/config.toml",
-            ".cargo/config",
-            "lispBM/c_libs/vesc_c_if.h",
-        ] {
-            let candidate = workspace_root.join(relative);
-            if candidate.exists() {
-                watched.insert(candidate);
-            }
-        }
-    }
-
-    let packages = metadata["packages"]
-        .as_array()
-        .ok_or_else(|| BuildError("Cargo metadata missing `packages` array".to_owned()))?;
-    let root_id = packages
-        .iter()
-        .find(|pkg| pkg["name"].as_str() == Some(package_name))
-        .and_then(|pkg| pkg["id"].as_str())
+    let package = metadata
+        .workspace_packages()
+        .into_iter()
+        .find(|pkg| pkg.name.as_str() == package_name)
         .ok_or_else(|| BuildError(format!("Cargo metadata missing package `{package_name}`")))?;
-
-    let reachable = reachable_package_ids(metadata, root_id);
-    for package in packages {
-        let Some(id) = package["id"].as_str() else {
-            continue;
-        };
-        if !reachable.contains(id) || !package["source"].is_null() {
-            continue;
-        }
-        let Some(manifest_path) = package["manifest_path"].as_str().map(Path::new) else {
-            continue;
-        };
-        if manifest_path.exists() {
-            watched.insert(manifest_path.to_path_buf());
-        }
-        let Some(pkg_dir) = manifest_path.parent() else {
-            continue;
-        };
-        for file in ["build.rs", "vescpkg-link.ld"] {
-            let candidate = pkg_dir.join(file);
-            if candidate.exists() {
-                watched.insert(candidate);
-            }
-        }
-        for dir in ["src", "vendor", "package"] {
-            let candidate = pkg_dir.join(dir);
-            if candidate.is_dir() {
-                collect_tree(&candidate, &mut watched)?;
-            }
-        }
-        if let Some(targets) = package["targets"].as_array() {
-            for target in targets {
-                let is_runtime_or_build = target["kind"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .any(|kind| {
-                        [
-                            "lib",
-                            "rlib",
-                            "staticlib",
-                            "bin",
-                            "custom-build",
-                            "proc-macro",
-                        ]
-                        .contains(&kind)
-                    });
-                if is_runtime_or_build
-                    && let Some(src_path) = target["src_path"].as_str().map(Path::new)
-                    && src_path.exists()
-                {
-                    watched.insert(src_path.to_path_buf());
-                }
-            }
+    let mut watched = BTreeSet::new();
+    for path in package_inputs(metadata, &package.id.repr) {
+        if path.is_dir() {
+            collect_tree(&path, &mut watched)?;
+        } else if path.is_file() {
+            watched.insert(path);
         }
     }
-
-    if output_vescpkg.exists() {
-        watched.insert(output_vescpkg.to_path_buf());
-    }
-
+    watched.insert(output_vescpkg.to_owned());
     Ok(watched.into_iter().collect())
 }
 
-fn reachable_package_ids(metadata: &Value, root_id: &str) -> HashSet<String> {
-    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
-    if let Some(nodes) = metadata["resolve"]["nodes"].as_array() {
-        for node in nodes {
-            let Some(id) = node["id"].as_str() else {
-                continue;
-            };
-            let deps = if let Some(dep_entries) = node["deps"].as_array() {
-                dep_entries
-                    .iter()
-                    .filter(|dep| dep_is_normal_or_build(dep))
-                    .filter_map(|dep| dep["pkg"].as_str())
-                    .collect::<Vec<_>>()
-            } else {
-                node["dependencies"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-            };
-            adjacency.insert(id, deps);
+/// Inputs common to watch and the optional release hook. The watcher also
+/// keeps missing paths so creating an asset directory triggers a rebuild.
+pub(crate) fn package_inputs(metadata: &Metadata, root_id: &str) -> BTreeSet<PathBuf> {
+    let reachable = reachable_package_ids(metadata, root_id);
+    let mut inputs: BTreeSet<_> = [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        ".cargo/config",
+        "lispBM/c_libs/vesc_c_if.h",
+    ]
+    .into_iter()
+    .map(|path| metadata.workspace_root.as_std_path().join(path))
+    .collect();
+    for package in &metadata.packages {
+        if package.source.is_some() || !reachable.contains(&package.id.repr) {
+            continue;
         }
+        let manifest = package.manifest_path.as_std_path();
+        inputs.insert(manifest.to_owned());
+        if let Some(dir) = manifest.parent() {
+            inputs.extend(
+                ["build.rs", "vescpkg-link.ld", "src", "vendor", "package"]
+                    .into_iter()
+                    .map(|path| dir.join(path)),
+            );
+        }
+        inputs.extend(
+            package
+                .targets
+                .iter()
+                .filter(|t| !t.is_test() && !t.is_example() && !t.is_bench())
+                .map(|t| t.src_path.as_std_path().to_owned()),
+        );
     }
+    inputs
+}
 
+fn reachable_package_ids(metadata: &Metadata, root_id: &str) -> HashSet<String> {
+    let nodes: HashMap<_, _> = metadata
+        .resolve
+        .iter()
+        .flat_map(|resolve| &resolve.nodes)
+        .map(|node| (node.id.repr.as_str(), node))
+        .collect();
     let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(root_id.to_owned());
-    queue.push_back(root_id);
-    while let Some(current) = queue.pop_front() {
-        if let Some(neighbors) = adjacency.get(current) {
-            for &neighbor in neighbors {
-                if visited.insert(neighbor.to_owned()) {
-                    queue.push_back(neighbor);
-                }
-            }
+    let mut pending = vec![root_id];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.to_owned()) {
+            continue;
+        }
+        if let Some(node) = nodes.get(id) {
+            pending.extend(
+                node.deps
+                    .iter()
+                    .filter(|dep| {
+                        dep.dep_kinds.is_empty()
+                            || dep
+                                .dep_kinds
+                                .iter()
+                                .any(|edge| edge.kind != DependencyKind::Development)
+                    })
+                    .map(|dep| dep.pkg.repr.as_str()),
+            );
         }
     }
     visited
-}
-
-fn dep_is_normal_or_build(dep: &Value) -> bool {
-    let Some(kinds) = dep["dep_kinds"].as_array() else {
-        return true;
-    };
-    if kinds.is_empty() {
-        return true;
-    }
-    kinds
-        .iter()
-        .any(|entry| entry["kind"].is_null() || entry["kind"].as_str() == Some("build"))
 }
 
 fn collect_tree(dir: &Path, watched: &mut BTreeSet<PathBuf>) -> Result<(), BuildError> {
@@ -519,7 +455,12 @@ mod tests {
             }
         });
 
-        let watched = collect_rerun_paths(&metadata, "keel", &output_pkg).expect("rerun paths");
+        let watched = collect_rerun_paths(
+            &crate::build::fixture_metadata(metadata),
+            "keel",
+            &output_pkg,
+        )
+        .expect("rerun paths");
         assert!(watched.contains(&root.join("Cargo.toml")));
         assert!(watched.contains(&root.join("Cargo.lock")));
         assert!(watched.contains(&root.join(".cargo/config.toml")));
@@ -529,5 +470,44 @@ mod tests {
         assert!(watched.contains(&output_pkg));
         assert!(!watched.contains(&dev_dir.join("src/lib.rs")));
         assert!(!watched.contains(&root.join("registry/Cargo.toml")));
+    }
+
+    #[test]
+    fn dependency_reachability_uses_refreshed_graph_and_ignores_dev_only_edges() {
+        let initial = json!({
+            "resolve": { "nodes": [
+                { "id": "root", "deps": [
+                    { "pkg": "runtime", "dep_kinds": [{ "kind": null }] },
+                    { "pkg": "tests", "dep_kinds": [{ "kind": "dev" }] }
+                ] },
+                { "id": "runtime", "deps": [] },
+                { "id": "tests", "deps": [] }
+            ] }
+        });
+        assert_eq!(
+            reachable_package_ids(&crate::build::fixture_metadata(initial), "root"),
+            HashSet::from(["root".to_owned(), "runtime".to_owned()])
+        );
+
+        let refreshed = json!({
+            "resolve": { "nodes": [
+                { "id": "root", "deps": [
+                    { "pkg": "runtime", "dep_kinds": [{ "kind": null }] },
+                    { "pkg": "tests", "dep_kinds": [{ "kind": "dev" }] },
+                    { "pkg": "external", "dep_kinds": [{ "kind": "build" }] }
+                ] },
+                { "id": "runtime", "deps": [] },
+                { "id": "tests", "deps": [] },
+                { "id": "external", "deps": [] }
+            ] }
+        });
+        assert_eq!(
+            reachable_package_ids(&crate::build::fixture_metadata(refreshed), "root"),
+            HashSet::from([
+                "root".to_owned(),
+                "runtime".to_owned(),
+                "external".to_owned()
+            ])
+        );
     }
 }
