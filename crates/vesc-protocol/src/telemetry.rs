@@ -74,13 +74,23 @@ impl Values {
         self.duty_permille
     }
 
+    /// Return a copy with `duty_permille` replaced if it is within `-1000..=1000`.
+    #[inline]
+    #[must_use]
+    pub const fn with_duty_permille(mut self, duty_permille: i16) -> Option<Self> {
+        if duty_permille.unsigned_abs() <= 1000 {
+            self.duty_permille = duty_permille;
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     /// Absolute duty as a whole percentage, rounded down.
     #[inline]
     #[must_use]
     pub fn duty_percent(&self) -> u8 {
-        // Exact division by ten on 0..=1000 without a Thumb-1 division helper.
-        let magnitude = u32::from(self.duty_permille.unsigned_abs());
-        (magnitude.wrapping_mul(205) >> 11).to_le_bytes()[0]
+        duty_percent_from_permille(self.duty_permille)
     }
 
     /// Return `true` when the raw controller fault code is zero.
@@ -89,6 +99,284 @@ impl Values {
     pub const fn is_healthy(&self) -> bool {
         self.fault == 0
     }
+
+    /// Encode this prefix back into its canonical 54-byte `COMM_GET_VALUES` wire form.
+    #[must_use]
+    pub const fn encode(&self) -> [u8; 54] {
+        let [fet0, fet1] = self.fet_decicelsius.to_be_bytes();
+        let [mot0, mot1] = self.motor_decicelsius.to_be_bytes();
+        let [mc0, mc1, mc2, mc3] = self.motor_centiamps.to_be_bytes();
+        let [ic0, ic1, ic2, ic3] = self.input_centiamps.to_be_bytes();
+        let [dc0, dc1, dc2, dc3] = self.d_centiamps.to_be_bytes();
+        let [qc0, qc1, qc2, qc3] = self.q_centiamps.to_be_bytes();
+        let [d0, d1] = self.duty_permille.to_be_bytes();
+        let [e0, e1, e2, e3] = self.erpm.to_be_bytes();
+        let [v0, v1] = self.decivolts.to_be_bytes();
+        let [ah0, ah1, ah2, ah3] = self.amp_hours_1e4.to_be_bytes();
+        let [ca0, ca1, ca2, ca3] = self.amp_hours_charged_1e4.to_be_bytes();
+        let [wh0, wh1, wh2, wh3] = self.watt_hours_1e4.to_be_bytes();
+        let [cw0, cw1, cw2, cw3] = self.watt_hours_charged_1e4.to_be_bytes();
+        let [t0, t1, t2, t3] = self.tachometer.to_be_bytes();
+        let [ta0, ta1, ta2, ta3] = self.tachometer_abs.to_be_bytes();
+        [
+            COMM_GET_VALUES,
+            fet0,
+            fet1,
+            mot0,
+            mot1,
+            mc0,
+            mc1,
+            mc2,
+            mc3,
+            ic0,
+            ic1,
+            ic2,
+            ic3,
+            dc0,
+            dc1,
+            dc2,
+            dc3,
+            qc0,
+            qc1,
+            qc2,
+            qc3,
+            d0,
+            d1,
+            e0,
+            e1,
+            e2,
+            e3,
+            v0,
+            v1,
+            ah0,
+            ah1,
+            ah2,
+            ah3,
+            ca0,
+            ca1,
+            ca2,
+            ca3,
+            wh0,
+            wh1,
+            wh2,
+            wh3,
+            cw0,
+            cw1,
+            cw2,
+            cw3,
+            t0,
+            t1,
+            t2,
+            t3,
+            ta0,
+            ta1,
+            ta2,
+            ta3,
+            self.fault,
+        ]
+    }
+}
+
+#[inline]
+const fn duty_percent_from_permille(duty_permille: i16) -> u8 {
+    // Exact division by ten on 0..=1000 without a Thumb-1 division helper.
+    let [lo, hi] = duty_permille.unsigned_abs().to_le_bytes();
+    let magnitude = u32::from_le_bytes([lo, hi, 0, 0]);
+    let [percent, _, _, _] = (magnitude.wrapping_mul(205) >> 11).to_le_bytes();
+    percent
+}
+
+/// Zero-copy view over a validated 54-byte `COMM_GET_VALUES` reply prefix.
+///
+/// Validates command byte `4`, `duty_permille` in `-1000..=1000`, and positive
+/// `decivolts` once on construction, then reads individual big-endian fields on
+/// demand without materializing a full [`Values`] struct on the stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValuesView<'a>(&'a [u8; 54]);
+
+impl<'a> ValuesView<'a> {
+    /// Borrow the underlying validated 54-byte wire prefix.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'a [u8; 54] {
+        self.0
+    }
+
+    /// FET temperature in tenths of a degree Celsius.
+    #[inline]
+    #[must_use]
+    pub const fn fet_decicelsius(&self) -> i16 {
+        i16::from_be_bytes([self.0[1], self.0[2]])
+    }
+
+    /// Motor temperature in tenths of a degree Celsius.
+    #[inline]
+    #[must_use]
+    pub const fn motor_decicelsius(&self) -> i16 {
+        i16::from_be_bytes([self.0[3], self.0[4]])
+    }
+
+    /// Average motor current in hundredths of an ampere.
+    #[inline]
+    #[must_use]
+    pub const fn motor_centiamps(&self) -> i32 {
+        i32::from_be_bytes([self.0[5], self.0[6], self.0[7], self.0[8]])
+    }
+
+    /// Average input current in hundredths of an ampere.
+    #[inline]
+    #[must_use]
+    pub const fn input_centiamps(&self) -> i32 {
+        i32::from_be_bytes([self.0[9], self.0[10], self.0[11], self.0[12]])
+    }
+
+    /// Average d-axis current in hundredths of an ampere.
+    #[inline]
+    #[must_use]
+    pub const fn d_centiamps(&self) -> i32 {
+        i32::from_be_bytes([self.0[13], self.0[14], self.0[15], self.0[16]])
+    }
+
+    /// Average q-axis current in hundredths of an ampere.
+    #[inline]
+    #[must_use]
+    pub const fn q_centiamps(&self) -> i32 {
+        i32::from_be_bytes([self.0[17], self.0[18], self.0[19], self.0[20]])
+    }
+
+    /// Signed duty in thousandths, in `-1000..=1000`.
+    #[inline]
+    #[must_use]
+    pub const fn duty_permille(&self) -> i16 {
+        i16::from_be_bytes([self.0[21], self.0[22]])
+    }
+
+    /// Absolute duty as a whole percentage, rounded down.
+    #[inline]
+    #[must_use]
+    pub const fn duty_percent(&self) -> u8 {
+        duty_percent_from_permille(self.duty_permille())
+    }
+
+    /// Signed electrical revolutions per minute.
+    #[inline]
+    #[must_use]
+    pub const fn erpm(&self) -> i32 {
+        i32::from_be_bytes([self.0[23], self.0[24], self.0[25], self.0[26]])
+    }
+
+    /// Positive input voltage in tenths of a volt.
+    #[inline]
+    #[must_use]
+    pub const fn decivolts(&self) -> i16 {
+        i16::from_be_bytes([self.0[27], self.0[28]])
+    }
+
+    /// Discharged amp-hours multiplied by 10,000.
+    #[inline]
+    #[must_use]
+    pub const fn amp_hours_1e4(&self) -> i32 {
+        i32::from_be_bytes([self.0[29], self.0[30], self.0[31], self.0[32]])
+    }
+
+    /// Charged amp-hours multiplied by 10,000.
+    #[inline]
+    #[must_use]
+    pub const fn amp_hours_charged_1e4(&self) -> i32 {
+        i32::from_be_bytes([self.0[33], self.0[34], self.0[35], self.0[36]])
+    }
+
+    /// Discharged watt-hours multiplied by 10,000.
+    #[inline]
+    #[must_use]
+    pub const fn watt_hours_1e4(&self) -> i32 {
+        i32::from_be_bytes([self.0[37], self.0[38], self.0[39], self.0[40]])
+    }
+
+    /// Charged watt-hours multiplied by 10,000.
+    #[inline]
+    #[must_use]
+    pub const fn watt_hours_charged_1e4(&self) -> i32 {
+        i32::from_be_bytes([self.0[41], self.0[42], self.0[43], self.0[44]])
+    }
+
+    /// Directional tachometer count.
+    #[inline]
+    #[must_use]
+    pub const fn tachometer(&self) -> i32 {
+        i32::from_be_bytes([self.0[45], self.0[46], self.0[47], self.0[48]])
+    }
+
+    /// Absolute tachometer count, transmitted as a signed integer.
+    #[inline]
+    #[must_use]
+    pub const fn tachometer_abs(&self) -> i32 {
+        i32::from_be_bytes([self.0[49], self.0[50], self.0[51], self.0[52]])
+    }
+
+    /// Raw controller fault code (zero when healthy).
+    #[inline]
+    #[must_use]
+    pub const fn fault(&self) -> u8 {
+        self.0[53]
+    }
+
+    /// Return `true` when the raw controller fault code is zero.
+    #[inline]
+    #[must_use]
+    pub const fn is_healthy(&self) -> bool {
+        self.fault() == 0
+    }
+
+    /// Materialize all fields into an owned [`Values`].
+    #[inline]
+    #[must_use]
+    pub const fn to_values(&self) -> Values {
+        Values {
+            fet_decicelsius: self.fet_decicelsius(),
+            motor_decicelsius: self.motor_decicelsius(),
+            motor_centiamps: self.motor_centiamps(),
+            input_centiamps: self.input_centiamps(),
+            d_centiamps: self.d_centiamps(),
+            q_centiamps: self.q_centiamps(),
+            duty_permille: self.duty_permille(),
+            erpm: self.erpm(),
+            decivolts: self.decivolts(),
+            amp_hours_1e4: self.amp_hours_1e4(),
+            amp_hours_charged_1e4: self.amp_hours_charged_1e4(),
+            watt_hours_1e4: self.watt_hours_1e4(),
+            watt_hours_charged_1e4: self.watt_hours_charged_1e4(),
+            tachometer: self.tachometer(),
+            tachometer_abs: self.tachometer_abs(),
+            fault: self.fault(),
+        }
+    }
+}
+
+/// Validate a 54-byte `COMM_GET_VALUES` prefix and return a zero-copy view over it.
+/// Reject other commands, short prefixes, duty outside ±1000 and nonpositive voltage.
+#[inline]
+#[must_use]
+pub const fn decode_values_view(payload: &[u8]) -> Option<ValuesView<'_>> {
+    let Some(prefix) = payload.first_chunk::<54>() else {
+        return None;
+    };
+    if prefix[0] != COMM_GET_VALUES {
+        return None;
+    }
+    let view = ValuesView(prefix);
+    if view.duty_permille().unsigned_abs() <= 1000 && view.decivolts() > 0 {
+        Some(view)
+    } else {
+        None
+    }
+}
+
+/// Validate a complete short UART frame and return a zero-copy view of its `COMM_GET_VALUES` prefix.
+#[inline]
+#[must_use]
+pub fn decode_values_view_frame(frame: &[u8]) -> Option<ValuesView<'_>> {
+    decode_values_view(parse_short_frame(frame)?)
 }
 
 /// Decode through the fault byte, ignoring any later firmware extensions.
@@ -96,29 +384,7 @@ impl Values {
 #[inline]
 #[must_use]
 pub fn decode_values(payload: &[u8]) -> Option<Values> {
-    let [COMM_GET_VALUES, body @ ..] = payload.first_chunk::<54>()? else {
-        return None;
-    };
-    let mut r = BeReader::new(body);
-    let values = Values {
-        fet_decicelsius: r.read_i16().ok()?,
-        motor_decicelsius: r.read_i16().ok()?,
-        motor_centiamps: r.read_i32().ok()?,
-        input_centiamps: r.read_i32().ok()?,
-        d_centiamps: r.read_i32().ok()?,
-        q_centiamps: r.read_i32().ok()?,
-        duty_permille: r.read_i16().ok()?,
-        erpm: r.read_i32().ok()?,
-        decivolts: r.read_i16().ok()?,
-        amp_hours_1e4: r.read_i32().ok()?,
-        amp_hours_charged_1e4: r.read_i32().ok()?,
-        watt_hours_1e4: r.read_i32().ok()?,
-        watt_hours_charged_1e4: r.read_i32().ok()?,
-        tachometer: r.read_i32().ok()?,
-        tachometer_abs: r.read_i32().ok()?,
-        fault: r.read_u8().ok()?,
-    };
-    (values.duty_permille.unsigned_abs() <= 1000 && values.decivolts > 0).then_some(values)
+    decode_values_view(payload).map(|view| view.to_values())
 }
 
 /// Validate a complete short UART frame and decode its `COMM_GET_VALUES` prefix.
@@ -169,6 +435,30 @@ pub fn decode_imu_roll_pitch(payload: &[u8]) -> Option<ImuRollPitch> {
 #[must_use]
 pub fn decode_imu_roll_pitch_frame(frame: &[u8]) -> Option<ImuRollPitch> {
     decode_imu_roll_pitch(parse_short_frame(frame)?)
+}
+
+/// Encode an 11-byte `COMM_GET_IMU_DATA` roll-and-pitch reply from raw IEEE binary32 radian bits.
+#[inline]
+#[must_use]
+pub const fn encode_imu_roll_pitch(roll_bits: u32, pitch_bits: u32) -> [u8; 11] {
+    let [cmd, hi, lo] = IMU_ROLL_PITCH_REQUEST;
+    let [r0, r1, r2, r3] = roll_bits.to_be_bytes();
+    let [p0, p1, p2, p3] = pitch_bits.to_be_bytes();
+    [cmd, hi, lo, r0, r1, r2, r3, p0, p1, p2, p3]
+}
+
+/// Encode a 12-byte `COMM_GET_IMU_DATA` roll-and-pitch reply with a trailing controller ID.
+#[inline]
+#[must_use]
+pub const fn encode_imu_roll_pitch_with_id(
+    roll_bits: u32,
+    pitch_bits: u32,
+    controller_id: u8,
+) -> [u8; 12] {
+    let [cmd, hi, lo] = IMU_ROLL_PITCH_REQUEST;
+    let [r0, r1, r2, r3] = roll_bits.to_be_bytes();
+    let [p0, p1, p2, p3] = pitch_bits.to_be_bytes();
+    [cmd, hi, lo, r0, r1, r2, r3, p0, p1, p2, p3, controller_id]
 }
 
 /// Convert binary32 radian bits to approximate whole degrees without floating point.
