@@ -191,6 +191,17 @@ impl<'a, T: crate::PackageRuntimeState> StatefulCallbackContext<'a, T> {
         }
     }
 
+    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+    pub(crate) fn for_test_with_shared(state: &'a mut T, shared: &'a T::Shared) -> Self
+    where
+        T: crate::SharedPackageRuntimeState,
+    {
+        Self {
+            state: crate::runtime::PackageStateSession::direct_with_shared(state, shared),
+            state_phase_count: 0,
+        }
+    }
+
     /// Access firmware capabilities for this callback.
     #[must_use]
     pub fn firmware(&self) -> crate::Firmware {

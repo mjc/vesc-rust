@@ -1374,6 +1374,37 @@ impl<S: crate::PackageRuntimeState> StatefulPackageStart<'_, S> {
         }
     }
 
+    /// Read loader-owned shared package state during startup without acquiring `state_lock`.
+    ///
+    /// Returns `None` if package state was installed without a shared slot.
+    pub fn with_runtime_shared_state<R>(
+        &mut self,
+        operation: impl for<'shared> FnOnce(&'shared S::Shared) -> R,
+    ) -> Option<R>
+    where
+        S: crate::SharedPackageRuntimeState,
+    {
+        #[cfg(all(not(test), not(feature = "test-support"), not(target_arch = "arm")))]
+        {
+            let _ = operation;
+            match self.unreachable {}
+        }
+        #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+        {
+            // SAFETY: `StatefulPackageStart` holds the `active = 1` startup hold
+            // for `self.state`, keeping it live until `finish_start` or `Drop`.
+            unsafe { S::runtime_store().with_startup_shared_state(self.state, operation) }
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            // SAFETY: `StatefulPackageStart` holds the `active = 1` startup hold
+            // for `self.state`, keeping its payload live until `finish_start` or `Drop`.
+            unsafe {
+                crate::PackageStateStore::<S>::with_startup_shared_state(self.state, operation)
+            }
+        }
+    }
+
     /// Read loader-owned package state during startup.
     pub fn with_runtime_state<R>(
         &mut self,

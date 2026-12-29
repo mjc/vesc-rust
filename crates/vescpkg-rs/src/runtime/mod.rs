@@ -509,7 +509,10 @@ enum PackageStateSessionInner<'a, T: Send + 'static> {
         _entry: LifecycleEntry<'a>,
     },
     #[cfg(any(test, feature = "test-support"))]
-    Direct(&'a mut T),
+    Direct {
+        state: &'a mut T,
+        shared: Option<NonNull<()>>,
+    },
 }
 
 #[cfg(not(target_arch = "arm"))]
@@ -525,7 +528,20 @@ pub(crate) struct PackageStateSession<'a, T: Send + 'static> {
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 impl<'a, T: Send + 'static> PackageStateSession<'a, T> {
     pub(crate) fn direct(state: &'a mut T) -> Self {
-        Self(PackageStateSessionInner::Direct(state))
+        Self(PackageStateSessionInner::Direct {
+            state,
+            shared: None,
+        })
+    }
+
+    pub(crate) fn direct_with_shared(state: &'a mut T, shared: &'a T::Shared) -> Self
+    where
+        T: SharedPackageRuntimeState,
+    {
+        Self(PackageStateSessionInner::Direct {
+            state,
+            shared: Some(NonNull::from(shared).cast()),
+        })
     }
 }
 
@@ -547,7 +563,7 @@ impl<T: Send + 'static> PackageStateSession<'_, T> {
                 operation(unsafe { state.as_ref() })
             }
             #[cfg(any(test, feature = "test-support"))]
-            PackageStateSessionInner::Direct(state) => operation(&**state),
+            PackageStateSessionInner::Direct { state, .. } => operation(&**state),
         }
         #[cfg(target_arch = "arm")]
         {
@@ -574,7 +590,7 @@ impl<T: Send + 'static> PackageStateSession<'_, T> {
                 operation(unsafe { state.as_mut() })
             }
             #[cfg(any(test, feature = "test-support"))]
-            PackageStateSessionInner::Direct(state) => operation(&mut **state),
+            PackageStateSessionInner::Direct { state, .. } => operation(&mut **state),
         }
         #[cfg(target_arch = "arm")]
         {
@@ -609,7 +625,12 @@ impl<T: Send + 'static> PackageStateSession<'_, T> {
                 Some(operation(unsafe { shared.cast::<T::Shared>().as_ref() }))
             }
             #[cfg(any(test, feature = "test-support"))]
-            PackageStateSessionInner::Direct(_) => None,
+            PackageStateSessionInner::Direct { shared, .. } => {
+                let shared = (*shared)?;
+                // SAFETY: `direct_with_shared` requires `shared: &'a T::Shared`,
+                // so it stays valid and immutably aliased for the session lifetime `'a`.
+                Some(operation(unsafe { shared.cast::<T::Shared>().as_ref() }))
+            }
         }
         #[cfg(target_arch = "arm")]
         {
@@ -1138,6 +1159,43 @@ impl<T: Send + 'static> PackageStateStore<T> {
         let (_guard, payload) = Self::acquire_expected_payload(expected)?;
         // SAFETY: `_guard` keeps `payload.state` live and serialized.
         Some(f(unsafe { &*payload.state.get() }))
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    pub(crate) unsafe fn with_startup_shared_state<R>(
+        &self,
+        state: NonNull<T>,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        if NonNull::new(self.slot.state.load(Ordering::Acquire)) != Some(state) {
+            return None;
+        }
+        let shared = NonNull::new(self.slot.shared.load(Ordering::Acquire))?;
+        // SAFETY: the caller holds the startup `active = 1` lifecycle guard for
+        // `state`, keeping the `HostSharedAllocation<T, T::Shared>` live until
+        // after `drain_active()`. `shared` is disjoint from `state` and is never
+        // borrowed mutably after startup installation.
+        Some(f(unsafe { shared.cast::<T::Shared>().as_ref() }))
+    }
+
+    #[cfg(target_arch = "arm")]
+    pub(crate) unsafe fn with_startup_shared_state<R>(
+        handle: NonNull<T>,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        // SAFETY: `handle` is the live `FirmwareRuntimeHeader` allocated by
+        // `allocate_and_install_firmware_runtime_with_shared::<T>` whose startup
+        // hold keeps its payload allocated and initialized for startup.
+        let header = unsafe { handle.cast::<FirmwareRuntimeHeader>().as_ref() };
+        // SAFETY: the startup hold guarantees the payload stays live for `f`,
+        // and `header.state_type == TypeId::of::<T>()` holds by construction.
+        unsafe { header.with_shared_ref::<T, R>(f) }
     }
 
     #[cfg(not(target_arch = "arm"))]

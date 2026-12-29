@@ -530,6 +530,17 @@ impl<'a, S: crate::PackageRuntimeState> TestCallbackContext<'a, S> {
         }
     }
 
+    /// Wrap borrowed package state and lock-free shared state for direct callback invocation.
+    #[must_use]
+    pub fn new_with_shared(state: &'a mut S, shared: &'a S::Shared) -> Self
+    where
+        S: crate::SharedPackageRuntimeState,
+    {
+        Self {
+            context: crate::StatefulCallbackContext::for_test_with_shared(state, shared),
+        }
+    }
+
     /// Borrow the underlying production [`crate::StatefulCallbackContext`].
     #[must_use]
     pub fn context_mut(&mut self) -> &mut crate::StatefulCallbackContext<'a, S> {
