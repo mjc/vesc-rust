@@ -16,12 +16,10 @@ use vescpkg_rs::*;
 
 #[test]
 fn float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas() {
-    // The persisted-config call chain measured 1976 bytes before ChibiOS's
-    // thread metadata, saved contexts, and interrupt reserve. The aux LED
-    // reconfiguration chain measures 1948 bytes.
-    let working_area =
-        vescpkg_rs::ThreadWorkingAreaSize::new_const(super::FLOAT_OUT_BOY_WORKING_AREA_BYTES);
-    assert_eq!(working_area.usable_stack_bytes(), 2_656);
+    let main = ThreadWorkingAreaSize::new_const(super::MAIN_WORKING_AREA_BYTES);
+    let aux = ThreadWorkingAreaSize::new_const(super::AUX_WORKING_AREA_BYTES);
+    assert_eq!(main.usable_stack_bytes(), 3_680);
+    assert_eq!(aux.usable_stack_bytes(), 2_656);
 }
 
 #[test]
@@ -78,14 +76,17 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     super::prepare_main_thread_state_tick(
         &mut state,
+        &mut crate::package::state::MainWorkerHistory::default(),
         *firmware.firmware(),
         input,
-        &telemetry_snapshot,
-        (
-            AdcVoltage::new(Voltage::ZERO),
-            AdcVoltage::new(Voltage::ZERO),
-        ),
-        VescSeconds::from_seconds(0.002),
+        &crate::package::state::MainSample {
+            telemetry: telemetry_snapshot,
+            footpads: (
+                AdcVoltage::new(Voltage::ZERO),
+                AdcVoltage::new(Voltage::ZERO),
+            ),
+            elapsed: VescSeconds::from_seconds(0.002),
+        },
         &mut None,
     );
 
@@ -120,14 +121,17 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
     let mut write = None;
     let (outcome, _) = super::prepare_main_thread_state_tick(
         &mut state,
+        &mut crate::package::state::MainWorkerHistory::default(),
         *firmware.firmware(),
         super::ControllerInputSnapshot::DISABLED,
-        &telemetry,
-        (
-            AdcVoltage::new(Voltage::ZERO),
-            AdcVoltage::new(Voltage::ZERO),
-        ),
-        VescSeconds::ZERO,
+        &crate::package::state::MainSample {
+            telemetry,
+            footpads: (
+                AdcVoltage::new(Voltage::ZERO),
+                AdcVoltage::new(Voltage::ZERO),
+            ),
+            elapsed: VescSeconds::ZERO,
+        },
         &mut write,
     );
 
@@ -287,14 +291,17 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
 
     let outcome = super::prepare_main_thread_state_tick(
         &mut state,
+        &mut crate::package::state::MainWorkerHistory::default(),
         *firmware.firmware(),
         input,
-        &telemetry_snapshot,
-        (
-            AdcVoltage::new(Voltage::from_volts(2.5)),
-            AdcVoltage::new(Voltage::from_volts(2.5)),
-        ),
-        VescSeconds::from_seconds(0.002),
+        &crate::package::state::MainSample {
+            telemetry: telemetry_snapshot,
+            footpads: (
+                AdcVoltage::new(Voltage::from_volts(2.5)),
+                AdcVoltage::new(Voltage::from_volts(2.5)),
+            ),
+            elapsed: VescSeconds::from_seconds(0.002),
+        },
         &mut None,
     );
 
@@ -323,14 +330,17 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
 
     super::prepare_main_thread_state_tick(
         &mut state,
+        &mut crate::package::state::MainWorkerHistory::default(),
         *firmware.firmware(),
         input,
-        &telemetry_snapshot,
-        (
-            AdcVoltage::new(Voltage::from_volts(2.5)),
-            AdcVoltage::new(Voltage::from_volts(2.5)),
-        ),
-        VescSeconds::from_seconds(0.002),
+        &crate::package::state::MainSample {
+            telemetry: telemetry_snapshot,
+            footpads: (
+                AdcVoltage::new(Voltage::from_volts(2.5)),
+                AdcVoltage::new(Voltage::from_volts(2.5)),
+            ),
+            elapsed: VescSeconds::from_seconds(0.002),
+        },
         &mut None,
     );
 

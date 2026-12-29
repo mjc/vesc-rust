@@ -1,4 +1,4 @@
-use crate::balance::{BalanceFilter, LoopConfig, LoopInput, LoopState};
+use crate::balance::{BalanceFilter, LoopConfig, LoopInput, LoopState, PidState};
 use crate::beeper::{FloatOutBoyBeeper, FloatOutBoyBeeperAlert, FloatOutBoyBeeperLevel};
 use crate::config::FloatOutBoyConfigImage;
 use crate::motor_torque::{MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
@@ -93,8 +93,33 @@ pub(in crate::package) use motor_runtime::{
 use remote_control::RemoteControlState;
 pub(in crate::package) use remote_control::{ControllerInputSnapshot, ControllerInputSource};
 use reverse_stop::ReverseStop;
-use ride_modifiers::{RideModifierInput, RideModifierState};
+use ride_modifiers::{AtrReadings, RideModifierInput, RideModifierState};
 use transition::{FloatOutBoyStateTransition, apply_float_out_boy_transition};
+
+/// Inputs sampled before taking the shared state lock.
+pub(super) struct MainSample {
+    pub(super) telemetry: MotorRuntimeSnapshot,
+    pub(super) footpads: (AdcVoltage, AdcVoltage),
+    pub(super) elapsed: VescSeconds,
+}
+
+/// Private to the main worker. Neither callbacks nor aux need filter history.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct MainWorkerHistory {
+    motor_kinematics: MotorKinematicsTracker,
+    ride_modifiers: RideModifierState,
+}
+
+impl MainWorkerHistory {
+    fn configure_if_needed(&mut self, state: &mut FloatOutBoyPackageState) {
+        if core::mem::take(&mut state.main_filters_dirty) {
+            let frequency = state.frequency_trackers.main.filter_frequency();
+            self.motor_kinematics.configure(frequency);
+            self.ride_modifiers
+                .configure_smooth_setpoints(state.serialized_config.balance(), frequency);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct LedRuntimeOverrides {
@@ -263,6 +288,8 @@ fn imu_recovery_requires_a_fresh_check_and_grace_after_the_last_timeout() {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct TestDiagnostics {
     #[cfg(test)]
+    history: MainWorkerHistory,
+    #[cfg(test)]
     config_load_outcome: FloatOutBoyConfigLoadOutcome,
     #[cfg(test)]
     firmware_version: Option<FirmwareVersion>,
@@ -277,9 +304,10 @@ enum StartupConfig {
 
 vescpkg_rs::typed_field_groups! {
     attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
-    /// Latest ride readings and control history shared by main and the IMU callback.
+    /// Ride readings and control outputs copied by app-data requests.
     pub(crate) struct RideData {
-        balance_loop: LoopState => balance_loop,
+        balance_current: MotorCurrent => balance_current => with_balance_current,
+        booster_torque: MotorTorque => booster_torque => with_booster_torque,
         balance_pitch: Angle => balance_pitch => with_balance_pitch,
         roll: Angle => roll => with_roll,
         pitch: Angle => pitch => with_pitch,
@@ -298,24 +326,6 @@ vescpkg_rs::typed_field_groups! {
 }
 
 impl RideData {
-    pub(crate) fn balance_current(&self) -> MotorCurrent {
-        self.balance_loop.balance_current
-    }
-    pub(crate) fn booster_torque(&self) -> MotorTorque {
-        self.balance_loop.booster_torque
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_balance_current(mut self, current: MotorCurrent) -> Self {
-        self.balance_loop.balance_current = current;
-        self
-    }
-    #[cfg(test)]
-    pub(crate) fn with_booster_torque(mut self, torque: MotorTorque) -> Self {
-        self.balance_loop.booster_torque = torque;
-        self
-    }
-
     vescpkg_rs::const_forward_getters! {
         /// Return motor current.
         pub fn motor_current -> MotorCurrent = currents.motor();
@@ -348,6 +358,8 @@ impl RideData {
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct FloatOutBoyPackageState {
     all_data_payloads: RideData,
+    pid: PidState,
+    softstart_pid_limit: MotorCurrent,
     serialized_config: FloatOutBoyConfigImage,
     deferred_config_persistence: DeferredConfigPersistence,
     startup: StartupConfig,
@@ -370,12 +382,13 @@ pub struct FloatOutBoyPackageState {
     latency_tracker: frequency_tracker::LatencyTracker,
     frequency_trackers: frequency_tracker::FrequencyTrackers,
     reverse_stop: ReverseStop,
-    motor_kinematics: MotorKinematicsTracker,
     motor_current_filter: vescpkg_rs::BiquadLowPass,
     motor_config: MotorConfigSnapshot,
     remote_control: RemoteControlState,
     runtime_board_setpoint: vescpkg_rs::Angle,
-    ride_modifiers: RideModifierState,
+    atr: AtrReadings,
+    smoothed_motor_erpm: Rpm,
+    main_filters_dirty: bool,
     charging_ticks: SystemInstant,
     engage_ticks: SystemInstant,
     disengage_ticks: SystemInstant,
@@ -419,6 +432,8 @@ impl FloatOutBoyPackageState {
     -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(FloatOutBoyPackageState {
             all_data_payloads: RideData::default(),
+            pid: PidState::default(),
+            softstart_pid_limit: MotorCurrent::ZERO,
             serialized_config: FloatOutBoyConfigImage::default(),
             deferred_config_persistence: DeferredConfigPersistence::default(),
             startup: StartupConfig::Unloaded,
@@ -442,12 +457,13 @@ impl FloatOutBoyPackageState {
             latency_tracker: frequency_tracker::LatencyTracker::default(),
             frequency_trackers: frequency_tracker::FrequencyTrackers::default(),
             reverse_stop: ReverseStop::default(),
-            motor_kinematics: MotorKinematicsTracker::default_in_place(),
             motor_current_filter: vescpkg_rs::BiquadLowPass::default(),
             motor_config: MotorConfigSnapshot::default(),
             remote_control: RemoteControlState::default(),
             runtime_board_setpoint: Angle::default(),
-            ride_modifiers: RideModifierState::default(),
+            atr: AtrReadings::default(),
+            smoothed_motor_erpm: Rpm::ZERO,
+            main_filters_dirty: true,
             charging_ticks: SystemInstant::default(),
             engage_ticks: SystemInstant::default(),
             disengage_ticks: SystemInstant::default(),
@@ -475,16 +491,16 @@ impl FloatOutBoyPackageState {
         imu: &frequency_tracker::FrequencyTracker,
         latency: frequency_tracker::LatencyTracker,
         remote: &RemoteControlState,
-        modifiers: &RideModifierState,
+        modifiers: AtrReadings,
     ) -> FloatOutBoyRealtimeLiveValues {
         FloatOutBoyRealtimeLiveValues::new(
             imu.elapsed(),
             imu.frequency(),
             FloatOutBoyRealtimeControlLatency::from_milliseconds(latency.excess_ms()),
             remote.input(),
-            FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(modifiers.atr_accel_diff()),
-            FloatOutBoyRealtimeAtrSpeedBoost::from_units(modifiers.atr_speed_boost()),
-            modifiers.atr_transition_boost(),
+            FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(modifiers.accel_diff),
+            FloatOutBoyRealtimeAtrSpeedBoost::from_units(modifiers.speed_boost),
+            modifiers.transition_boost,
             crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
         )
     }
@@ -696,7 +712,7 @@ impl FloatOutBoyPackageState {
         self.motor_control.apply(
             motor,
             run_state,
-            self.motor_kinematics.motion.smoothed_abs_erpm(),
+            self.smoothed_motor_erpm,
             system_time_ticks,
             (config.parking_brake_mode(), config.brake_current()),
             requested_current,
@@ -760,6 +776,22 @@ impl FloatOutBoyPackageState {
         self.handle_imu_control_sample_with_inputs(sample, imu.pitch(), imu.roll(), motor, now);
     }
 
+    fn balance_loop(&self) -> LoopState {
+        LoopState {
+            balance_current: self.all_data_payloads.balance_current,
+            booster_torque: self.all_data_payloads.booster_torque,
+            pid: self.pid,
+            softstart_pid_limit: self.softstart_pid_limit,
+        }
+    }
+
+    fn set_balance_loop(&mut self, balance: LoopState) {
+        self.all_data_payloads.balance_current = balance.balance_current;
+        self.all_data_payloads.booster_torque = balance.booster_torque;
+        self.pid = balance.pid;
+        self.softstart_pid_limit = balance.softstart_pid_limit;
+    }
+
     pub(in crate::package) fn handle_imu_control_sample_with_inputs(
         &mut self,
         sample: ImuReadSample,
@@ -780,38 +812,34 @@ impl FloatOutBoyPackageState {
             let setpoints = self.all_data_payloads.setpoints();
             let darkride = ride_state.darkride();
             let elapsed = sample.period();
-            let output = self
-                .all_data_payloads
-                .balance_loop
-                .advance_balance_loop_elapsed(
-                    self.active_balance_loop_config,
-                    LoopInput {
-                        setpoint: setpoints.board(),
-                        brake_tilt_setpoint: setpoints.brake_tilt(),
-                        balance_pitch,
-                        raw_pitch: pitch,
-                        pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
-                            imu_roll,
-                            angular_rate.pitch(),
-                            angular_rate.yaw(),
-                        )),
-                        motor_erpm: self.all_data_payloads.electrical_speed(),
-                        motor_current: self.all_data_payloads.motor_current(),
-                        motor_current_limits: self.motor_config.motor_current_limits,
-                        mode: ride_state.mode(),
-                        motor_torque_constant: self.motor_torque_constant(),
-                    },
-                    elapsed,
-                );
-            let balance = &mut self.all_data_payloads.balance_loop;
-            *balance = output.state;
-            let requested_current = if self.traction_control {
+            let output = self.balance_loop().advance_balance_loop_elapsed(
+                self.active_balance_loop_config,
+                LoopInput {
+                    setpoint: setpoints.board(),
+                    brake_tilt_setpoint: setpoints.brake_tilt(),
+                    balance_pitch,
+                    raw_pitch: pitch,
+                    pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
+                        imu_roll,
+                        angular_rate.pitch(),
+                        angular_rate.yaw(),
+                    )),
+                    motor_erpm: self.all_data_payloads.electrical_speed(),
+                    motor_current: self.all_data_payloads.motor_current(),
+                    motor_current_limits: self.motor_config.motor_current_limits,
+                    mode: ride_state.mode(),
+                    motor_torque_constant: self.motor_torque_constant(),
+                },
+                elapsed,
+            );
+            let mut balance = output.state;
+            if self.traction_control {
                 balance.balance_current = MotorCurrent::ZERO;
-                MotorCurrent::ZERO
             } else {
-                balance.smooth_current(darkride.apply_sign(output.target_current), elapsed)
-            };
-            Some(requested_current)
+                balance.smooth_current(darkride.apply_sign(output.target_current), elapsed);
+            }
+            self.set_balance_loop(balance);
+            Some(balance.balance_current)
         } else if ride_state.run_state() == FloatOutBoyRunState::Ready {
             self.remote_control.request_ready_current(
                 self.all_data_payloads.vehicle_speed().speed(),
@@ -868,8 +896,7 @@ impl FloatOutBoyPackageState {
 
     pub(super) fn reconfigure_main_loop_filters(&mut self, frequency: vescpkg_rs::SampleRate) {
         motor_runtime::reconfigure_filters(self, frequency);
-        self.ride_modifiers
-            .configure_smooth_setpoints(self.serialized_config.balance(), frequency);
+        self.main_filters_dirty = true;
         self.remote_control.configure_input_tilt(
             self.serialized_config
                 .balance()
@@ -1102,15 +1129,19 @@ impl FloatOutBoyPackageState {
             });
             self.refresh_motor_config_runtime_state(telemetry, settings);
         }
-        let telemetry_snapshot = motor_runtime::snapshot_motor_runtime(telemetry);
+        let mut history = self.diagnostics.history;
         let (config_read, foc_audio) = self.refresh_main_loop_runtime_state_elapsed(
-            &telemetry_snapshot,
+            &mut history,
+            &MainSample {
+                telemetry: motor_runtime::snapshot_motor_runtime(telemetry),
+                footpads: (footpad_adc1, footpad_adc2),
+                elapsed: crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
+            },
             imu,
             motor,
-            (footpad_adc1, footpad_adc2),
             system_time_ticks,
-            crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         );
+        self.diagnostics.history = history;
         if let Some(command) = foc_audio {
             vescpkg_rs::test_support::with_firmware_effects(|effects| {
                 command.apply(effects.firmware().audio());
@@ -1119,19 +1150,22 @@ impl FloatOutBoyPackageState {
         config_read
     }
 
-    pub(in crate::package) fn refresh_main_loop_runtime_state_elapsed(
+    pub(super) fn refresh_main_loop_runtime_state_elapsed(
         &mut self,
-        telemetry: &MotorRuntimeSnapshot,
+        history: &mut MainWorkerHistory,
+        sample: &MainSample,
         imu: &impl Imu,
         motor: &impl MotorOutput,
-        footpads: (AdcVoltage, AdcVoltage),
         system_time_ticks: SystemInstant,
-        elapsed: vescpkg_rs::VescSeconds,
     ) -> (Option<ReadToken>, Option<HapticAudioCommand>) {
+        let telemetry = &sample.telemetry;
+        let elapsed = sample.elapsed;
+        let footpads = sample.footpads;
         self.frequency_trackers.main.update(elapsed);
+        history.configure_if_needed(self);
         // Keep the ARM refresh phases in separate frames so LTO cannot merge
         // their independent stack use inside VESC's fixed thread working area.
-        self.refresh_motor_runtime_state_elapsed(telemetry, elapsed);
+        motor_runtime::refresh(self, &mut history.motor_kinematics, telemetry, elapsed);
         let foc_audio = self.refresh_haptic_runtime_state(system_time_ticks);
         self.alert_tracker.update(
             telemetry.firmware_fault,
@@ -1148,8 +1182,14 @@ impl FloatOutBoyPackageState {
         );
         self.refresh_charging_runtime_state(system_time_ticks);
         self.refresh_bms_runtime_state(system_time_ticks);
-        let imu_restore =
-            imu_runtime::refresh(self, telemetry, &imu_snapshot, system_time_ticks, elapsed);
+        let imu_restore = imu_runtime::refresh(
+            self,
+            history,
+            telemetry,
+            &imu_snapshot,
+            system_time_ticks,
+            elapsed,
+        );
         let config_read = if config_read.is_some() {
             config_read
         } else if imu_restore {
@@ -1266,13 +1306,16 @@ impl FloatOutBoyPackageState {
         );
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[cfg(test)]
     pub(in crate::package) fn refresh_motor_runtime_state_elapsed(
         &mut self,
         telemetry: &MotorRuntimeSnapshot,
         elapsed: vescpkg_rs::VescSeconds,
     ) {
-        motor_runtime::refresh(self, telemetry, elapsed);
+        let mut history = self.diagnostics.history;
+        history.configure_if_needed(self);
+        motor_runtime::refresh(self, &mut history.motor_kinematics, telemetry, elapsed);
+        self.diagnostics.history = history;
     }
 
     pub(crate) fn refresh_motor_config_runtime_state(
@@ -1296,13 +1339,17 @@ impl FloatOutBoyPackageState {
         system_time_ticks: SystemInstant,
     ) -> bool {
         let snapshot = motor_runtime::snapshot_motor_runtime(telemetry);
-        imu_runtime::refresh(
+        let mut history = self.diagnostics.history;
+        let restored = imu_runtime::refresh(
             self,
+            &mut history,
             &snapshot,
             &ImuRuntimeSnapshot::sample(imu),
             system_time_ticks,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
-        )
+        );
+        self.diagnostics.history = history;
+        restored
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]

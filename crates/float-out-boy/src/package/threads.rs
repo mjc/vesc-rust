@@ -22,7 +22,8 @@ use vescpkg_rs::{SystemInstant, VescSeconds};
 const FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ: u32 = 30;
 const FLOAT_OUT_BOY_AUX_LOOP_TIME_US: u32 = 1_000_000 / FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ;
 
-const FLOAT_OUT_BOY_WORKING_AREA_BYTES: usize = 3_072;
+const MAIN_WORKING_AREA_BYTES: usize = 4_096;
+const AUX_WORKING_AREA_BYTES: usize = 3_072;
 const AUX_BACKUP_DISTANCE_METERS: u64 = 200;
 const AUX_BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_secs(5);
@@ -36,25 +37,14 @@ pub(in crate::package) fn aux_motor_config_refresh_due(
     now.wrapping_duration_since(last_refresh) > AUX_MOTOR_CONFIG_REFRESH_INTERVAL
 }
 
-/// Describe the Float Out Boy runtime threads.
-///
-/// Upstream passes its position-independent `float_out_boy_thd` and `aux_thd` to spawn
-/// with working areas of 1536 and 1024 bytes at
-/// third_party/float-out-boy/src/main.c:2438-2445. The Rust main loop reserves
-/// 3072 bytes because its entry also performs the persisted-config read moved off
-/// VESC's undersized evaluator stack. The auxiliary thread reserves 3072 bytes
-/// because it performs Refloat's post-spawn LED hardware setup without
-/// consuming the loader's fixed 2048-byte evaluator stack. Its linked LED
-/// reconfiguration chain measures 1948 bytes, so it also requests 3072 bytes
-/// and retains 2656 usable bytes after VESC/ChibiOS working-area overhead. VESC
-/// forwards these byte counts directly to chThdCreateStatic at
-/// third_party/vesc/lispBM/lispif_c_lib.c:98-125.
+/// Main keeps motion and tilt history in its working area for the worker lifetime.
+/// Aux owns a separate renderer allocation only when the strip is enabled.
 fn float_out_boy_runtime_threads() -> impl vescpkg_rs::ThreadSpecGroup<FloatOutBoyPackageState> {
     (
-        vescpkg_rs::ThreadSpec::worker::<FloatOutBoyMainWorker, FLOAT_OUT_BOY_WORKING_AREA_BYTES>(
+        vescpkg_rs::ThreadSpec::worker::<FloatOutBoyMainWorker, MAIN_WORKING_AREA_BYTES>(
             vescpkg_rs::thread_name!("FOB main"),
         ),
-        vescpkg_rs::ThreadSpec::worker::<FloatOutBoyAuxWorker, FLOAT_OUT_BOY_WORKING_AREA_BYTES>(
+        vescpkg_rs::ThreadSpec::worker::<FloatOutBoyAuxWorker, AUX_WORKING_AREA_BYTES>(
             vescpkg_rs::thread_name!("FOB aux"),
         ),
     )
@@ -136,11 +126,10 @@ enum MainThreadTickOutcome {
 
 fn prepare_main_thread_state_tick(
     state: &mut FloatOutBoyPackageState,
+    history: &mut super::state::MainWorkerHistory,
     firmware: Firmware,
     input: ControllerInputSnapshot,
-    telemetry: &super::state::MotorRuntimeSnapshot,
-    footpads: (AdcVoltage, AdcVoltage),
-    elapsed: VescSeconds,
+    sample: &super::state::MainSample,
     write: &mut Option<ConfigWrite>,
 ) -> (MainThreadTickOutcome, Option<FloatOutBoyHapticAudioCommand>) {
     // A callback can commit during sampling. Read time under the lock so
@@ -154,12 +143,11 @@ fn prepare_main_thread_state_tick(
     state.refresh_controller_input(input, system_time_ticks, age);
     let alert_level = state.tick_beeper_at(system_time_ticks);
     let (config_read_token, audio) = state.refresh_main_loop_runtime_state_elapsed(
-        telemetry,
+        history,
+        sample,
         &firmware.imu(),
         &firmware.motor(),
-        footpads,
         system_time_ticks,
-        elapsed,
     );
     // Assign only on success. Copying the entire Option also copies 300 bytes
     // under the lock on every idle ARM tick.
@@ -187,26 +175,33 @@ fn finish_pending_main_thread_tick(
     alert_level: Option<FloatOutBoyBeeperLevel>,
 ) -> Option<FloatOutBoyBeeperLevel> {
     if let Some(token) = config_read_token {
-        let loaded = ctx.with_effects(super::state::load_persisted_config);
-        let now = ctx.firmware().clock().now();
-        let _ = ctx.with_state_mut(|state| {
-            state.begin_restore_persisted_config(&loaded, now);
-            state.finish_config_eeprom_read(token);
-        });
+        {
+            let loaded = ctx.with_effects(super::state::load_persisted_config);
+            let now = ctx.firmware().clock().now();
+            let _ = ctx.with_state_mut(|state| {
+                state.begin_restore_persisted_config(&loaded, now);
+                state.finish_config_eeprom_read(token);
+            });
+        }
         ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
         let clock = ctx.firmware().clock();
         ctx.with_state_mut(|state| {
             state.alert_after_configure();
-            *config_write = state.begin_deferred_config_persistence(clock.now());
+            if let Some(pending) = state.begin_deferred_config_persistence(clock.now()) {
+                *config_write = Some(pending);
+            }
         })?;
     }
 
-    let written = config_write.take().map(|(config, token)| {
+    let written = if let Some((config, _)) = config_write.as_ref() {
         let stored =
-            ctx.with_effects(|effects| super::state::store_persisted_config(effects, &config));
+            ctx.with_effects(|effects| super::state::store_persisted_config(effects, config));
         ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-        (token, stored, ctx.firmware().clock().now())
-    });
+        let token = config_write.take().map(|(_, token)| token)?;
+        Some((token, stored, ctx.firmware().clock().now()))
+    } else {
+        None
+    };
 
     ctx.with_state_mut(|state| {
         if let Some((token, stored, finished_at)) = written {
@@ -264,26 +259,23 @@ fn run_main_thread_startup(ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackag
 pub(crate) struct FloatOutBoyMainWorker {
     timing: FixedRateLoopTiming,
     loop_timer: vescpkg_rs::HighResInstant,
+    history: super::state::MainWorkerHistory,
 }
 
 fn run_main_tick(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    history: &mut super::state::MainWorkerHistory,
     elapsed: VescSeconds,
 ) -> Option<FloatOutBoyBeeperLevel> {
     let firmware = ctx.firmware();
-    let footpads = read_float_out_boy_footpads(firmware.gpio());
-    let telemetry = snapshot_motor_runtime(&firmware.telemetry());
+    let sample = super::state::MainSample {
+        footpads: read_float_out_boy_footpads(firmware.gpio()),
+        telemetry: snapshot_motor_runtime(&firmware.telemetry()),
+        elapsed,
+    };
     let mut config_write = None;
     let mut prepare = |state: &mut FloatOutBoyPackageState, input| {
-        prepare_main_thread_state_tick(
-            state,
-            firmware,
-            input,
-            &telemetry,
-            footpads,
-            elapsed,
-            &mut config_write,
-        )
+        prepare_main_thread_state_tick(state, history, firmware, input, &sample, &mut config_write)
     };
 
     // Only physical inputs require leaving the lock to sample firmware.
@@ -327,6 +319,7 @@ impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
                 crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
             ),
             loop_timer: ctx.firmware().clock().high_res_now(),
+            history: super::state::MainWorkerHistory::default(),
         })
     }
 
@@ -338,7 +331,7 @@ impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
         let firmware = ctx.firmware();
         let elapsed = firmware.clock().high_res_elapsed_since(self.loop_timer);
         self.loop_timer = firmware.clock().high_res_now();
-        if let Some(level) = run_main_tick(ctx, elapsed) {
+        if let Some(level) = run_main_tick(ctx, &mut self.history, elapsed) {
             let _ = firmware.gpio().write_digital(DigitalPin::PPM, level);
         }
         Some(

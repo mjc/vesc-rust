@@ -150,6 +150,37 @@ fn eeprom_read_and_write_phases_are_mutually_exclusive() {
 }
 
 #[test]
+fn queued_save_survives_a_failed_write_and_a_later_volatile_edit() {
+    let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    let mut state = board(FloatOutBoyRunState::Disabled, FloatOutBoyMode::Normal);
+    let first = state.active_config_image();
+    let mut latest = first;
+    assert!(latest.editor().set(
+        crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
+        Angle::from_degrees(9.0)
+    ));
+
+    let (active, token) = state
+        .begin_active_config_persistence(now)
+        .expect("the initial config should begin writing");
+    assert_eq!(active, first);
+
+    state.commit_custom_config(&latest, now);
+    assert!(state.begin_active_config_persistence(now).is_none());
+    state.replace_active_config(&first);
+    state.finish_config_persistence(token, false, now);
+
+    let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 4);
+    let (queued, token) = state
+        .begin_deferred_config_persistence(now)
+        .expect("a distinct config changed during the write");
+    assert_eq!(queued, latest);
+    state.finish_config_persistence(token, true, now);
+    assert!(state.begin_deferred_config_persistence(now).is_none());
+    assert_eq!(state.active_config_image(), first);
+}
+
+#[test]
 fn flywheel_and_handtest_restore_claim_eeprom_read_lock() {
     let mut flywheel_state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Flywheel);
     let Some(super::PreparedConfigRestore::Read(token)) =

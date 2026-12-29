@@ -12,7 +12,10 @@ const DEFERRED_CONFIG_PERSISTENCE_DELAY: TickDuration = TickDuration::saturating
 
 #[derive(Debug, Default)]
 pub(super) struct DeferredConfigPersistence {
-    persistence: vescpkg_rs::DeferredPersistence<FloatOutBoyConfigImage>,
+    // Volatile tuning may change the live image before a save or retry.
+    // A newer request replaces this snapshot while the writer owns its copy.
+    requested: FloatOutBoyConfigImage,
+    persistence: vescpkg_rs::DeferredPersistence<()>,
 }
 
 impl DeferredConfigPersistence {
@@ -20,9 +23,16 @@ impl DeferredConfigPersistence {
         self.persistence.retry_failed();
     }
 
+    fn supersede(&mut self, image: &FloatOutBoyConfigImage) {
+        if self.persistence.is_writing() {
+            self.requested = *image;
+        }
+        self.persistence.supersede(());
+    }
+
     fn begin_pending(&mut self) -> Option<(FloatOutBoyConfigImage, WriteToken)> {
         match self.persistence.begin_pending() {
-            BeginWrite::Started { value, token } => Some((value, token)),
+            BeginWrite::Started { token, .. } => Some((self.requested, token)),
             BeginWrite::Blocked(_) => None,
         }
     }
@@ -165,9 +175,8 @@ impl FloatOutBoyPackageState {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn request_active_config_persistence(&mut self) {
-        self.deferred_config_persistence
-            .persistence
-            .request(self.active_config_image());
+        self.deferred_config_persistence.requested = self.active_config_image();
+        self.deferred_config_persistence.persistence.request(());
     }
 
     fn config_can_persist_now(&self, now: SystemInstant) -> bool {
@@ -299,9 +308,7 @@ impl FloatOutBoyPackageState {
         {
             self.diagnostics.config_load_outcome = loaded.outcome();
         }
-        self.deferred_config_persistence
-            .persistence
-            .supersede(*loaded.value());
+        self.deferred_config_persistence.supersede(loaded.value());
     }
 
     pub(in crate::package) fn begin_restore_persisted_config(
@@ -373,8 +380,7 @@ impl FloatOutBoyPackageState {
                 self.diagnostics.config_load_outcome = FloatOutBoyConfigLoadOutcome::Persisted;
             }
             self.deferred_config_persistence
-                .persistence
-                .supersede(self.serialized_config);
+                .supersede(&self.serialized_config);
         }
         self.initialize_time_epochs(now);
         self.reconfigure_active_config();

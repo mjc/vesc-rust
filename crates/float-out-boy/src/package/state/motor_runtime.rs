@@ -104,8 +104,10 @@ pub(super) fn refresh_config(
     state.motor_config = snapshot_motor_config(telemetry, settings);
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh(
     state: &mut FloatOutBoyPackageState,
+    kinematics: &mut super::MotorKinematicsTracker,
     telemetry: &MotorRuntimeSnapshot,
     elapsed: vescpkg_rs::VescSeconds,
 ) {
@@ -117,7 +119,7 @@ pub(super) fn refresh(
     let next_battery_current = telemetry.battery_current.current();
     let previous_duty_cycle = state.all_data_payloads.duty_cycle().ratio().as_ratio();
     let motor_duty = telemetry.duty_cycle.magnitude();
-    let smoothing = state.motor_kinematics.smoothing;
+    let smoothing = kinematics.smoothing;
     state.motor_duty_raw = motor_duty;
     let directional_current = telemetry.directional_motor_current;
     let filtered_current = DirectionalMotorCurrent::new(Current::from_amps(
@@ -129,7 +131,8 @@ pub(super) fn refresh(
     let motor_erpm = electrical_speed.rpm();
     // Upstream averages acceleration over `ACCEL_ARRAY_SIZE == 40` samples
     // in `third_party/float-out-boy/src/motor_data.c:128-133`.
-    state.motor_kinematics.motion.record(motor_erpm, elapsed);
+    kinematics.motion.record(motor_erpm, elapsed);
+    state.smoothed_motor_erpm = kinematics.motion.smoothed_abs_erpm();
     let ride = &mut state.all_data_payloads;
     ride.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage.voltage());
     ride.electrical_speed = electrical_speed;
@@ -152,5 +155,4 @@ pub(super) fn reconfigure_filters(state: &mut FloatOutBoyPackageState, frequency
         frequency,
         CURRENT_FILTER_Q,
     );
-    state.motor_kinematics.configure(frequency);
 }

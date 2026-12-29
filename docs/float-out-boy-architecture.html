@@ -637,7 +637,7 @@
       const components = [
         [
           "Main worker · where ride decisions happen",
-          "Reads footpads, remote input, motor measurements and IMU attitude. Checks engagement and faults. Combines centering, pushback, terrain response, braking and remote tilt into the target angle. Advances beeper and haptics.",
+          "Reads footpads, remote input, motor measurements and IMU attitude. Owns motor kinematics and ride-modifier history in its working area, publishing smoothed speed, ATR outputs and target angles. Checks engagement and faults and advances beeper and haptics.",
           "threads.rs → state.rs → imu_runtime.rs → ride_modifiers.rs",
           0,
         ],
@@ -1437,7 +1437,7 @@
               3,
               "Read targets and motor limits",
               "IMU holds the lock",
-              "While Running, the callback reads the prepared PID gains and booster settings. It computes current from pitch error, angular rate, PID history and the actual sample period. Telemetry reads current and booster torque directly from the balance loop in RideData.",
+              "While Running, the callback reads the prepared PID gains and booster settings. It computes current from pitch error, angular rate, PID history and the actual sample period, then publishes current and booster torque to RideData while keeping private PID and soft-start state out of telemetry copies.",
               3,
             ],
             [

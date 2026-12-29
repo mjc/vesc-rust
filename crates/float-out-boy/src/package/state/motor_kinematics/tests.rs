@@ -1,5 +1,4 @@
 use super::*;
-use pin_init::PtrPinWith;
 use vescpkg_rs::{Frequency, Rpm, SampleRate, VescSeconds};
 
 fn tracker(sample_rate: SampleRate) -> MotorKinematicsTracker {
@@ -10,7 +9,7 @@ fn tracker(sample_rate: SampleRate) -> MotorKinematicsTracker {
 
 #[test]
 fn motor_data_smoothing_matches_ema_alpha_at_initial_and_reconfigured_rates() {
-    let mut tracker = MotorKinematicsTracker::default();
+    let mut tracker = tracker(crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE);
     let cutoff = Frequency::from_hertz(1.0);
 
     assert_f32_eq!(
@@ -22,17 +21,6 @@ fn motor_data_smoothing_matches_ema_alpha_at_initial_and_reconfigured_rates() {
         tracker.configure(frequency);
         assert_f32_eq!(tracker.smoothing, vescpkg_rs::ema_alpha(cutoff, frequency),);
     }
-}
-
-#[test]
-fn in_place_default_matches_the_regular_default() {
-    let actual =
-        Box::pin_with(MotorKinematicsTracker::default_in_place()).expect("infallible initializer");
-
-    assert_eq!(
-        *actual,
-        tracker(crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE)
-    );
 }
 
 #[test]

@@ -350,6 +350,7 @@ fn footpad_warning(state: &FloatOutBoyPackageState, tick: &ControlTick) -> bool 
 
 fn prepare_tick(
     state: &mut FloatOutBoyPackageState,
+    history: &mut super::MainWorkerHistory,
     imu: &ImuRuntimeSnapshot,
     system_time_ticks: SystemInstant,
     elapsed: VescSeconds,
@@ -370,7 +371,7 @@ fn prepare_tick(
 
     let (imu_pitch, imu_roll, balance_pitch) =
         state.control_attitude(ride_state.mode(), imu.pitch, imu.roll);
-    state.ride_modifiers.aggregate_yaw(imu.yaw, elapsed);
+    history.ride_modifiers.aggregate_yaw(imu.yaw, elapsed);
     let (ride_state, darkride_alert) = state.darkride.refresh_state(
         ride_state,
         state.serialized_config.faults().darkride_enabled(),
@@ -764,12 +765,13 @@ fn adjustment_step(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn advance_running_control(
     state: &mut FloatOutBoyPackageState,
+    history: &mut super::MainWorkerHistory,
     telemetry: &MotorRuntimeSnapshot,
     system_time_ticks: SystemInstant,
     phase: &mut ControlTick,
     elapsed: VescSeconds,
 ) {
-    let acceleration = state.motor_kinematics.motion.average();
+    let acceleration = history.motor_kinematics.motion.average();
     let signals = protection_signals(state);
     if signals.battery_voltage < signals.high_voltage_threshold
         && !signals.bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE)
@@ -825,11 +827,11 @@ fn advance_running_control(
         elapsed,
     );
     let setpoints = if darkride.is_active() {
-        state
+        history
             .ride_modifiers
             .frozen_setpoints(board_setpoint, remote_setpoint)
     } else {
-        state.ride_modifiers.advance_elapsed(
+        history.ride_modifiers.advance_elapsed(
             &state.serialized_config,
             RideModifierInput {
                 base_setpoint: board_setpoint,
@@ -846,6 +848,7 @@ fn advance_running_control(
             elapsed,
         )
     };
+    state.atr = history.ride_modifiers.results();
     state.all_data_payloads.setpoints = setpoints;
 }
 
@@ -858,12 +861,13 @@ fn advance_running_control(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh(
     state: &mut FloatOutBoyPackageState,
+    history: &mut super::MainWorkerHistory,
     telemetry: &MotorRuntimeSnapshot,
     imu: &ImuRuntimeSnapshot,
     system_time_ticks: SystemInstant,
     elapsed: VescSeconds,
 ) -> bool {
-    let mut phase = prepare_tick(state, imu, system_time_ticks, elapsed);
+    let mut phase = prepare_tick(state, history, imu, system_time_ticks, elapsed);
     let mut continuous_beep = footpad_warning(state, &phase);
     if continuous_beep {
         phase.beep_reason = FloatOutBoyBeepReason::Sensors;
@@ -895,15 +899,16 @@ pub(super) fn refresh(
     if reset_runtime {
         // Upstream `reset_runtime_vars` clears control-loop history and seeds only
         // the board setpoint from the current balance pitch.
-        state.all_data_payloads.balance_loop.reset_runtime();
+        state.set_balance_loop(super::LoopState::default());
         state
             .reverse_stop
             .reset(telemetry.signed_trip_distance.distance());
-        state.motor_kinematics.motion.reset_acceleration();
+        history.motor_kinematics.motion.reset_acceleration();
         state.motor_current_filter.reset();
         state.traction_control = false;
         state.remote_control.reset_runtime_vars();
-        state.ride_modifiers.reset();
+        history.ride_modifiers.reset();
+        state.atr = history.ride_modifiers.results();
         let balance_pitch = phase.balance_pitch;
         state.runtime_board_setpoint = balance_pitch;
         state.all_data_payloads.setpoints =
@@ -912,7 +917,14 @@ pub(super) fn refresh(
     }
 
     if run_state == FloatOutBoyRunState::Running && transition == FloatOutBoyStateTransition::None {
-        advance_running_control(state, telemetry, system_time_ticks, &mut phase, elapsed);
+        advance_running_control(
+            state,
+            history,
+            telemetry,
+            system_time_ticks,
+            &mut phase,
+            elapsed,
+        );
         if phase.ride_state.mode() != FloatOutBoyMode::Flywheel
             && phase.ride_state.setpoint_adjustment() == FloatOutBoySetpointAdjustment::PushbackDuty
             && (state.serialized_config.duty_beep_enabled()
