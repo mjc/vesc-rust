@@ -55,10 +55,7 @@ pub use const_div::{
     scale_ratio_round,
 };
 pub use exp_pow::{exp, exp_neg, one_minus_exp_neg, pow, pow2_neg_quarter, tanh};
-pub use fixed_point::{
-    div_rem_permille_by_10, div_rem_u16_by_10, div_u8_by_3, div_u16_by_10, div_u32_by_10_000,
-    percent_floor_from_permille, percent_to_u8, scale_u8, scale_u8_by_tenths, slew_toward_i8,
-};
+pub use fixed_point::{scale_u8, slew_toward_i8};
 pub use inv_trig::{acos, acos_with, asin, asin_with, atan, atan2, fast_atan2};
 pub use ring::FixedRingIndex;
 pub use round_rem::{floor, fmod, round};

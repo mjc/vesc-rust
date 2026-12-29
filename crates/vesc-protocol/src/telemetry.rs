@@ -231,7 +231,9 @@ impl Values {
 
 #[inline]
 const fn duty_percent_from_permille(duty_permille: i16) -> u8 {
-    vesc_math::percent_floor_from_permille(duty_permille.unsigned_abs())
+    let [lo, hi] = duty_permille.unsigned_abs().to_le_bytes();
+    vesc_math::scale_ratio_floor::<1, 10, 1_000>(u32::from_le_bytes([lo, hi, 0, 0])).to_le_bytes()
+        [0]
 }
 
 /// Zero-copy view over a validated 54-byte `COMM_GET_VALUES` reply prefix.

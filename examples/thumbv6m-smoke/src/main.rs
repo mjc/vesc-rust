@@ -16,8 +16,8 @@ use refloat_protocol::lcm::{
     ChargingState, LcmPollReply, decode_lcm_poll_body, encode_lcm_poll_reply,
 };
 use vesc_math::{
-    By, DivConst, FixedRingIndex, floor, fmod, percent_floor_from_permille, round,
-    scale_ratio_floor, scale_ratio_round, scale_u8, slew_toward_i8, sqrt,
+    By, DivConst, FixedRingIndex, floor, fmod, round, scale_ratio_floor, scale_ratio_round,
+    scale_u8, slew_toward_i8, sqrt,
 };
 use vesc_protocol::crc::{crc16, crc32_ieee};
 use vesc_protocol::short_frame::{parse_short_frame, seal_short_frame};
@@ -52,7 +52,7 @@ fn exercise_math_and_units(seed: u32) -> u32 {
         .wrapping_add(scale_ratio_floor::<180, 10_000, 5_000>(seed))
         .wrapping_add(scale_ratio_round::<1, 3, 1_000>(seed))
         .wrapping_add(scale_ratio_floor::<2_000, 10_000, 3_000_000>(seed))
-        .wrapping_add(u32::from(percent_floor_from_permille(h)))
+        .wrapping_add(scale_ratio_floor::<1, 10, 1_000>(u32::from(h)))
         .wrapping_add(u32::from(scale_u8(b, q8)))
         .wrapping_add(u32::from(
             slew_toward_i8(i8::from_le_bytes([b]), 100, 7).unsigned_abs(),

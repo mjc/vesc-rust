@@ -99,6 +99,39 @@ const fn signed_decivolts_from_mag(mag: u32, negative: bool) -> DecivoltVoltage 
     DecivoltVoltage::from_decivolts(signed_i16_from_mag(mag, negative))
 }
 
+#[inline]
+const fn signed_decivolts_from_bounded_mag(
+    mag: u32,
+    negative: bool,
+    fits_i16: bool,
+) -> DecivoltVoltage {
+    if fits_i16 {
+        let [b0, b1, _, _] = mag.to_le_bytes();
+        let pos = i16::from_le_bytes([b0, b1]);
+        DecivoltVoltage::from_decivolts(if negative { pos.wrapping_neg() } else { pos })
+    } else {
+        signed_decivolts_from_mag(mag, negative)
+    }
+}
+
+const fn widen_u32(value: u32) -> u64 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+const fn voltage_drop_fits_i16(max_ca: u32, milliohms: u32, round: bool) -> bool {
+    let product = widen_u32(max_ca).wrapping_mul(widen_u32(milliohms));
+    let adjusted = if round {
+        product.saturating_add(5_000)
+    } else {
+        product
+    };
+    let Some(max_dv) = adjusted.checked_div(10_000) else {
+        return false;
+    };
+    max_dv <= 32_767
+}
+
 /// Signed current in hundredths of an amp guaranteed by construction to satisfy
 /// `|current| <= MAX_CA` (`MAX_CA <= i32::MAX`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -178,7 +211,8 @@ impl<const MAX_CA: u32> BoundedCentiampCurrent<MAX_CA> {
     #[must_use]
     pub const fn voltage_drop_floor<const MILLIOHMS: u32>(self) -> DecivoltVoltage {
         let mag = self.magnitude().scale_ratio_floor::<MILLIOHMS, 10_000>();
-        signed_decivolts_from_mag(mag, self.0.is_negative())
+        let fits_i16 = const { voltage_drop_fits_i16(MAX_CA, MILLIOHMS, false) };
+        signed_decivolts_from_bounded_mag(mag, self.0.is_negative(), fits_i16)
     }
 
     /// Compute signed voltage drop `current * MILLIOHMS / 10_000` in decivolts, rounded half away from zero.
@@ -186,7 +220,8 @@ impl<const MAX_CA: u32> BoundedCentiampCurrent<MAX_CA> {
     #[must_use]
     pub const fn voltage_drop_round<const MILLIOHMS: u32>(self) -> DecivoltVoltage {
         let mag = self.magnitude().scale_ratio_round::<MILLIOHMS, 10_000>();
-        signed_decivolts_from_mag(mag, self.0.is_negative())
+        let fits_i16 = const { voltage_drop_fits_i16(MAX_CA, MILLIOHMS, true) };
+        signed_decivolts_from_bounded_mag(mag, self.0.is_negative(), fits_i16)
     }
 }
 
@@ -235,8 +270,11 @@ impl CentiampCurrent {
     pub const fn voltage_drop_floor<const MILLIOHMS: u32, const MAX_CA: u32>(
         self,
     ) -> DecivoltVoltage {
-        self.clamped_to::<MAX_CA>()
-            .voltage_drop_floor::<MILLIOHMS>()
+        let mag = self
+            .abs_clamped::<MAX_CA>()
+            .scale_ratio_floor::<MILLIOHMS, 10_000>();
+        let fits_i16 = const { voltage_drop_fits_i16(MAX_CA, MILLIOHMS, false) };
+        signed_decivolts_from_bounded_mag(mag, self.is_negative(), fits_i16)
     }
 
     /// Compute signed voltage drop `current * MILLIOHMS / 10_000` in decivolts, rounded half away from zero.
@@ -247,8 +285,11 @@ impl CentiampCurrent {
     pub const fn voltage_drop_round<const MILLIOHMS: u32, const MAX_CA: u32>(
         self,
     ) -> DecivoltVoltage {
-        self.clamped_to::<MAX_CA>()
-            .voltage_drop_round::<MILLIOHMS>()
+        let mag = self
+            .abs_clamped::<MAX_CA>()
+            .scale_ratio_round::<MILLIOHMS, 10_000>();
+        let fits_i16 = const { voltage_drop_fits_i16(MAX_CA, MILLIOHMS, true) };
+        signed_decivolts_from_bounded_mag(mag, self.is_negative(), fits_i16)
     }
 
     /// Compute signed voltage drop `current * resistance / 10_000` in decivolts,
