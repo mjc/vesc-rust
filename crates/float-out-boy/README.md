@@ -1,5 +1,10 @@
 # Float Out Boy
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="package/resources/icon.svg">
+  <img align="right" src="package/resources/icon_light.svg" width="112" height="112" alt="A one-wheeled board with a pink-streaked emo fringe">
+</picture>
+
 Float Out Boy is an unofficial Rust port of [Refloat](https://github.com/lukash/refloat), built as a real-world example of the `vescpkg-rs` SDK and `cargo-vescpkg` packaging flow.
 
 The port has a different name on purpose. It follows Refloat's behavior and package design, but it is a separate implementation; retaining the Refloat name would create confusion around releases, bugs, and support.
