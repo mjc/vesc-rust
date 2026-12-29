@@ -2,10 +2,9 @@
 //!
 //! Picks the optimal exact strategy per target at compile time:
 //! - On **Cortex-M0 / M0+** (`thumbv6m`, no hardware `udiv` and no `umull`):
-//!   uses shift, single `u32` multiply-shift, pure-32-bit single/double split
-//!   multiply-shift, or pure-32-bit Granlund-Montgomery `mulhi_u32` so every
-//!   `u8`, `u16`, and `u32` divisor `1..=u32::MAX` avoids both `__aeabi_uidiv`
-//!   and `__aeabi_lmul`.
+//!   uses shift, single `u32` multiply-shift, pure-32-bit split multiply-shift,
+//!   or pure-32-bit Granlund-Montgomery `mulhi_u32` so every `u8`, `u16`, and
+//!   `u32` divisor `1..=u32::MAX` avoids both `__aeabi_uidiv` and `__aeabi_lmul`.
 //! - On **Cortex-M3 / M4F / M7 and host targets** (hardware `udiv` or wide multiply):
 //!   dispatches directly to native `value / D` so LLVM emits `udiv` or its optimal
 //!   wide magic multiply without split overhead.
@@ -120,15 +119,6 @@ enum DivPlan {
         tz: u32,
         d_odd: u32,
         split_bits: u32,
-        q_hi: u32,
-        rem_hi: u32,
-        mul: u32,
-        shift: u32,
-        needs_correction: bool,
-    },
-    DoubleSplit {
-        tz: u32,
-        d_odd: u32,
         q_hi: u32,
         rem_hi: u32,
         mul: u32,
@@ -429,37 +419,6 @@ const fn plan_div(divisor: u32, max_in: u32) -> DivPlan {
             };
         }
     }
-    // Double-split at 16 bits handles small odd `u32` divisors such as `3`.
-    let base = 1_u32 << 16;
-    if base <= max_scaled
-        && let (Some(q_hi), Some(rem_hi)) = (base.checked_div(d_odd), base.checked_rem(d_odd))
-        && rem_hi != 0
-    {
-        let hi1_max = max_scaled >> 16;
-        let lo_max = 0xffff_u32;
-        let rem1_wide = widen_u32(hi1_max)
-            .wrapping_mul(widen_u32(rem_hi))
-            .wrapping_add(widen_u32(lo_max));
-        if let Some(rem1_max) = u64_to_u32_checked(rem1_wide) {
-            let hi2_max = rem1_max >> 16;
-            let rem2_wide = widen_u32(hi2_max)
-                .wrapping_mul(widen_u32(rem_hi))
-                .wrapping_add(widen_u32(lo_max));
-            if let Some(rem2_max) = u64_to_u32_checked(rem2_wide)
-                && let Some((mul, shift, needs_correction)) = find_mul_for_rem(d_odd, rem2_max)
-            {
-                return DivPlan::DoubleSplit {
-                    tz,
-                    d_odd,
-                    q_hi,
-                    rem_hi,
-                    mul,
-                    shift,
-                    needs_correction,
-                };
-            }
-        }
-    }
     let (mul, shift, add) = find_mulhi_u32(d_odd, max_scaled);
     DivPlan::MulHi {
         tz,
@@ -502,30 +461,6 @@ macro_rules! eval_div_plan {
                     q_est
                 };
                 hi.wrapping_mul(q_hi).wrapping_add(q_lo)
-            }
-            DivPlan::DoubleSplit {
-                tz,
-                d_odd,
-                q_hi,
-                rem_hi,
-                mul,
-                shift,
-                needs_correction,
-            } => {
-                let scaled = value >> tz;
-                let hi1 = scaled >> 16;
-                let lo1 = scaled & 0xffff;
-                let rem1 = hi1.wrapping_mul(rem_hi).wrapping_add(lo1);
-                let hi2 = rem1 >> 16;
-                let lo2 = rem1 & 0xffff;
-                let rem2 = hi2.wrapping_mul(rem_hi).wrapping_add(lo2);
-                let q_est = rem2.wrapping_mul(mul) >> shift;
-                let q_lo = if needs_correction && q_est.wrapping_mul(d_odd) > rem2 {
-                    q_est.wrapping_sub(1)
-                } else {
-                    q_est
-                };
-                hi1.wrapping_add(hi2).wrapping_mul(q_hi).wrapping_add(q_lo)
             }
             DivPlan::MulHi {
                 tz,
@@ -1173,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn m0_double_split_handles_small_odd_u32_divisors() {
+    fn m0_handles_small_odd_u32_divisors() {
         macro_rules! check_m0 {
             ($($d:literal),+ $(,)?) => {
                 $(

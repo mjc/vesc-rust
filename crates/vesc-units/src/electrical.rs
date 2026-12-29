@@ -5,7 +5,7 @@ use core::ops::{Div, Mul};
 use crate::battery::Energy;
 use crate::time::TickDuration;
 use crate::{scalar_int_unit, scalar_signed_int_unit, scalar_unit};
-use vesc_math::{BoundedU32, div_const_u32};
+use vesc_math::{BoundedU32, div_const_u32, div_rem_const_u32};
 
 scalar_unit!(Voltage, from_volts, as_volts, "volts");
 scalar_signed_int_unit!(
@@ -195,8 +195,7 @@ impl CentiampCurrent {
     #[must_use]
     pub fn as_current(self) -> Current {
         let mag = self.as_centiamps().unsigned_abs();
-        let whole_amps = div_const_u32::<100>(mag);
-        let frac_ca = mag.wrapping_sub(whole_amps.wrapping_mul(100));
+        let (whole_amps, frac_ca) = div_rem_const_u32::<100>(mag);
         let [w0, w1, w2, w3] = whole_amps.to_le_bytes();
         let lo16 = u16::from_le_bytes([w0, w1]);
         let hi16 = u16::from_le_bytes([w2, w3]);

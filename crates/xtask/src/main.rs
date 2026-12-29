@@ -27,6 +27,7 @@ const THUMBV6M_FORBIDDEN_SYMBOLS: &[&str] = &[
     "__aeabi_idiv",
     "__aeabi_ldiv",
     "__aeabi_uldiv",
+    "__aeabi_lmul",
     "u32_div_rem",
 ];
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
@@ -1881,6 +1882,7 @@ vesc_protocol-abc.vesc_protocol.o:
             "__aeabi_idivmod",
             "__aeabi_ldivmod",
             "__aeabi_uldivmod",
+            "__aeabi_lmul",
             "_RNvCs123_13vesc_protocol11u32_div_rem",
         ] {
             let dirty = format!("foo.o:\n         U {sym}\n");

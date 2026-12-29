@@ -106,7 +106,7 @@ impl Values {
     /// Absolute duty as a whole percentage, rounded down.
     #[inline]
     #[must_use]
-    pub fn duty_percent(&self) -> u8 {
+    pub const fn duty_percent(&self) -> u8 {
         duty_percent_from_permille(self.duty_permille)
     }
 

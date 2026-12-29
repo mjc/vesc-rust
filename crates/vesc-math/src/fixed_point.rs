@@ -88,9 +88,7 @@ pub const fn scale_u8_by_tenths(value: u8, tenths: u8) -> u8 {
         tenths
     };
     let product = u16::from_le_bytes([value, 0]).wrapping_mul(u16::from_le_bytes([clamped, 0]));
-    let [lo, hi] = div_const_u16::<10>(product).to_le_bytes();
-    let _ = hi;
-    lo
+    div_const_u16::<10>(product).to_le_bytes()[0]
 }
 
 /// Split a clamped permille value (`0..=1_000`) into `(percent, tenth_percent)`.
