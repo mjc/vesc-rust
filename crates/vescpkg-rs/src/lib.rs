@@ -7,6 +7,11 @@
 //!
 //! Device builds stay `no_std`; package crates must opt into the `alloc`
 //! feature before installing the VESC-backed global allocator.
+//!
+//! The default `runtime-probe` feature enables terminal reply matching.
+//! Packages that disable default features can still submit commands and
+//! register their own reply handlers. Enable `runtime-probe` to wait for
+//! matching terminal output. `provisional-bulk-eeprom` enables it automatically.
 
 #![doc = include_str!("compile_fail_contracts.md")]
 #![no_std]
@@ -683,10 +688,9 @@ mod sample_time;
 pub mod thread;
 
 pub use advanced_foc::{AdvancedFoc, AdvancedFocError};
-pub use commands::{
-    CommandError, CommandReplyHandler, CommandReplyLease, Commands, TerminalProbeBranchOutcome,
-    TerminalProbeOutcome, TerminalProbePatterns,
-};
+pub use commands::{CommandError, CommandReplyHandler, CommandReplyLease, Commands};
+#[cfg(feature = "runtime-probe")]
+pub use commands::{TerminalProbeBranchOutcome, TerminalProbeOutcome, TerminalProbePatterns};
 pub use gpio::{
     AnalogGpioLease, AnalogPin, DigitalGpioLease, DigitalInputMode, DigitalOutputLevel,
     DigitalOutputMode, DigitalPin, Gpio, GpioError, GpioMode, Input, Output, Unconfigured,

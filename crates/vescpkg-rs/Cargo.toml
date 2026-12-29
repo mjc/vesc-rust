@@ -20,7 +20,7 @@ vescpkg-rs-sys = { path = "../vescpkg-rs-sys" }
 vescpkg-rs-units = { path = "../vescpkg-rs-units", default-features = false }
 
 [features]
-default = ["panic-halt"]
+default = ["panic-halt", "runtime-probe"]
 alloc = []
 embedded-hal = ["dep:embedded-hal"]
 embedded-io = ["dep:embedded-io"]
@@ -31,7 +31,8 @@ macros = ["dep:vescpkg-derive"]
 math = ["dep:libm"]
 panic-halt = []
 panic-never = []
-provisional-bulk-eeprom = []
+provisional-bulk-eeprom = ["runtime-probe"]
+runtime-probe = []
 test-support = []
 
 [dev-dependencies]

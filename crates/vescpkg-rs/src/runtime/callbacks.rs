@@ -1,6 +1,10 @@
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+#[cfg(any(test, feature = "runtime-probe"))]
+use core::sync::atomic::AtomicU8;
+#[cfg(any(test, feature = "runtime-probe", target_arch = "arm"))]
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 use super::FirmwareRuntimeHeader;
@@ -68,13 +72,16 @@ impl CallbackRegistrations {
     }
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 pub(crate) const MAX_TERMINAL_PROBE_PREFIX: usize = 63;
 
+#[cfg(any(test, feature = "runtime-probe"))]
 pub(crate) struct ProbePatternSlot {
     pub(crate) len: AtomicU8,
     pub(crate) bytes: [AtomicU8; MAX_TERMINAL_PROBE_PREFIX],
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 impl ProbePatternSlot {
     #[cfg(not(target_arch = "arm"))]
     pub(crate) const fn new() -> Self {
@@ -93,6 +100,7 @@ impl ProbePatternSlot {
     }
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 pub(crate) struct RuntimeProbeState {
     #[cfg(feature = "provisional-bulk-eeprom")]
     pub(crate) fw_version_reply: AtomicU32,
@@ -107,6 +115,7 @@ pub(crate) struct RuntimeProbeState {
     pub(crate) reject_prefix: ProbePatternSlot,
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 impl RuntimeProbeState {
     #[cfg(not(target_arch = "arm"))]
     pub(crate) const fn new() -> Self {
@@ -148,7 +157,7 @@ pub(super) struct RuntimePayloadMeta {
     pub(super) threads: UnsafeCell<Option<crate::thread::ThreadGroup>>,
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
     pub(super) callbacks: UnsafeCell<CallbackRegistrations>,
-    #[cfg(target_arch = "arm")]
+    #[cfg(all(target_arch = "arm", any(test, feature = "runtime-probe")))]
     pub(super) probe: RuntimeProbeState,
 }
 
@@ -177,7 +186,7 @@ impl RuntimePayloadMeta {
             (&raw mut (*dst).state_lock).write(RuntimeMutex::new());
             (&raw mut (*dst).threads).write(UnsafeCell::new(None));
             (&raw mut (*dst).callbacks).write(UnsafeCell::new(CallbackRegistrations::new()));
-            #[cfg(target_arch = "arm")]
+            #[cfg(all(target_arch = "arm", any(test, feature = "runtime-probe")))]
             RuntimeProbeState::init_in_place(&raw mut (*dst).probe);
         }
     }

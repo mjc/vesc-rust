@@ -434,7 +434,7 @@ fn optional_extensions_outcome(
 /// Safe startup context for package authors before runtime state is installed.
 ///
 /// Transition into [`StatefulPackageStart`] with [`Self::install_runtime_state`],
-/// [`Self::install_runtime_state_in_place`], or [`Self::install_stateless`] to
+/// `install_runtime_state_in_place` (with `in-place-init`), or [`Self::install_stateless`] to
 /// spawn threads or register state-backed callbacks and extensions.
 ///
 /// Dropping this context without calling [`Self::finish_start`] rolls back any

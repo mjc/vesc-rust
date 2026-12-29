@@ -616,13 +616,13 @@ pub(crate) fn current_uart_owned() -> Option<&'static AtomicBool> {
         .then_some(&header.uart_owned)
 }
 
-#[cfg(all(not(test), target_arch = "arm"))]
+#[cfg(all(not(test), target_arch = "arm", feature = "runtime-probe"))]
 pub(crate) struct RuntimeProbeGuard<'a> {
     probe: &'a super::callbacks::RuntimeProbeState,
     entry: Option<super::LifecycleEntry<'a>>,
 }
 
-#[cfg(all(not(test), target_arch = "arm"))]
+#[cfg(all(not(test), target_arch = "arm", feature = "runtime-probe"))]
 impl core::ops::Deref for RuntimeProbeGuard<'_> {
     type Target = super::callbacks::RuntimeProbeState;
 
@@ -631,7 +631,7 @@ impl core::ops::Deref for RuntimeProbeGuard<'_> {
     }
 }
 
-#[cfg(all(not(test), target_arch = "arm"))]
+#[cfg(all(not(test), target_arch = "arm", feature = "runtime-probe"))]
 impl Drop for RuntimeProbeGuard<'_> {
     #[inline(never)]
     fn drop(&mut self) {
@@ -639,7 +639,7 @@ impl Drop for RuntimeProbeGuard<'_> {
     }
 }
 
-#[cfg(all(not(test), target_arch = "arm"))]
+#[cfg(all(not(test), target_arch = "arm", feature = "runtime-probe"))]
 #[inline(never)]
 pub(crate) fn enter_runtime_probe() -> Option<RuntimeProbeGuard<'static>> {
     let header = current_firmware_header()?;
@@ -652,11 +652,11 @@ pub(crate) fn enter_runtime_probe() -> Option<RuntimeProbeGuard<'static>> {
     })
 }
 
-#[cfg(not(target_arch = "arm"))]
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "runtime-probe")))]
 static HOST_RUNTIME_PROBE: super::callbacks::RuntimeProbeState =
     super::callbacks::RuntimeProbeState::new();
 
-#[cfg(not(target_arch = "arm"))]
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "runtime-probe")))]
 #[allow(
     clippy::unnecessary_wraps,
     reason = "ARM resolves Option dynamically from RuntimePayloadMeta"
