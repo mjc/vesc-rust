@@ -1006,7 +1006,7 @@ fn lock_restores_persisted_config_then_disables_and_saves() {
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
     ));
-    state.refresh_config_runtime_state();
+    state.apply_config_runtime_state();
     assert!(state.serialized_config.editor().set(
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
         vescpkg_rs::AngleCurrentGain::new(15.0)
@@ -1143,6 +1143,35 @@ fn lock_is_ignored_while_running_like_float_out_boy() {
     assert_eq!(
         FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default()).serialized_config,
         FloatOutBoyConfigImage::defaults(),
+    );
+}
+
+#[test]
+fn disabled_config_keeps_running_until_the_ride_stops() {
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Running,
+        FloatOutBoyMode::Normal,
+    ));
+    assert!(state.serialized_config.editor().set(
+        crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
+        true
+    ));
+
+    state.apply_config_runtime_state();
+    assert_eq!(
+        state.all_data_payloads.ride_state().run_state(),
+        FloatOutBoyRunState::Running,
+    );
+
+    let ride_state = state
+        .all_data_payloads
+        .ride_state()
+        .with_run_state(FloatOutBoyRunState::Ready);
+    state.all_data_payloads.set_ride_state(ride_state);
+    state.apply_config_runtime_state();
+    assert_eq!(
+        state.all_data_payloads.ride_state().run_state(),
+        FloatOutBoyRunState::Disabled,
     );
 }
 

@@ -23,6 +23,12 @@ fn internal_config(pin: FloatOutBoyLedPin) -> FloatOutBoyConfigImage {
     FloatOutBoyConfigImage::from_serialized(&bytes).unwrap()
 }
 
+fn external_config() -> FloatOutBoyConfigImage {
+    let mut bytes = default_float_out_boy_config_bytes();
+    bytes[232] = FloatOutBoyLedMode::External.id();
+    FloatOutBoyConfigImage::from_serialized(&bytes).unwrap()
+}
+
 fn active_owner() -> FloatOutBoyInternalLedOwner {
     let mut owner = FloatOutBoyInternalLedOwner::new();
     let hardware = FloatOutBoyHardwareLedsConfig {
@@ -279,6 +285,27 @@ fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish
     assert!(state.leds_reserve_ppm());
     let outcome = owner.run_step(&c9_snapshot, &firmware.telemetry(), 0.01, |_| {});
     state.finish_internal_led_step(outcome);
+    assert!(!owner.uses_b6());
+    assert!(!state.leds_reserve_ppm());
+}
+
+#[test]
+fn switching_from_internal_b6_to_external_tears_down_driver_before_releasing_ppm() {
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut owner = FloatOutBoyInternalLedOwner::new();
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::B6));
+    state.request_internal_led_refresh();
+    step_owner(&mut state, &mut owner, &firmware, 0, 0.0);
+    assert!(owner.uses_b6());
+    assert!(state.leds_reserve_ppm());
+
+    state.replace_serialized_config_for_test(&external_config());
+    state.request_internal_led_refresh();
+    assert!(state.leds_reserve_ppm());
+    step_owner(&mut state, &mut owner, &firmware, 100, 0.01);
+
+    assert!(!owner.has_runtime_for_test());
     assert!(!owner.uses_b6());
     assert!(!state.leds_reserve_ppm());
 }

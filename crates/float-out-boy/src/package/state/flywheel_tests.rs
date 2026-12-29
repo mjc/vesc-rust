@@ -4,8 +4,7 @@ use crate::package::imu_callback::FloatOutBoyImuRead;
 use crate::package::test_support::FloatOutBoyAppDataTestExt;
 use crate::package::test_support::{
     collect_beeper_ticks, output_alpha, run_stationary_imu_tick,
-    sample_all_data_payloads_with_ride_state, stationary_imu_sample,
-    tick_float_out_boy_state_and_handle_packet,
+    sample_all_data_payloads_with_ride_state, stationary_imu_sample, tick_float_out_boy_state,
 };
 use crate::protocol::{FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyRideState};
 use vescpkg_rs::WireByte;
@@ -879,16 +878,12 @@ fn calibrated_flywheel_pitch_commands_the_expected_final_motor_current() {
         .with_balance_current(MotorCurrent::new(Current::ZERO))
         .with_booster_torque(crate::motor_torque::MotorTorque::ZERO);
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
+    tick_float_out_boy_state(
         &mut state,
         SystemInstant::from_ticks(1),
         &firmware.telemetry(),
         &firmware.imu(),
-        &[
-            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    );
     firmware.set_clock_ticks(1);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 

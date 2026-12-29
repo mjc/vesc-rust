@@ -1,10 +1,13 @@
 use super::FloatOutBoyPackageState;
 use crate::protocol::FloatOutBoyRunState;
 
-pub(super) fn refresh(state: &mut FloatOutBoyPackageState) {
+pub(super) fn apply_config(state: &mut FloatOutBoyPackageState) {
     state
         .beeper
         .set_enabled(state.serialized_config.beeper_enabled());
+    state
+        .bms
+        .configure(state.serialized_config.bms().monitoring_config());
     refresh_disabled_state(state);
 }
 
@@ -31,10 +34,11 @@ pub(super) fn refresh_disabled_state(state: &mut FloatOutBoyPackageState) {
 }
 
 pub(super) fn refresh_leds(state: &mut FloatOutBoyPackageState) {
-    state
-        .lcm
-        .set_hardware_mode(state.serialized_config.hardware_led_mode());
-    if let Some((_, config)) = state.effective_led_config() {
+    let mode = state.serialized_config.hardware_led_mode();
+    state.lcm.set_hardware_mode(mode);
+    if mode.uses_external_leds()
+        && let Some((_, config)) = state.effective_led_config()
+    {
         state.lcm.configure(&config);
     }
     state.request_internal_led_refresh();
@@ -42,8 +46,13 @@ pub(super) fn refresh_leds(state: &mut FloatOutBoyPackageState) {
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh_led_effects(state: &mut FloatOutBoyPackageState) {
-    if let Some((_, config)) = state.effective_led_config() {
+    let mode = state.serialized_config.hardware_led_mode();
+    if mode.uses_external_leds()
+        && let Some((_, config)) = state.effective_led_config()
+    {
         state.lcm.configure(&config);
+    }
+    if mode.uses_internal_leds() {
         state.mark_internal_led_effects_dirty();
     }
 }

@@ -65,7 +65,7 @@ fn package_start_installs_float_out_boy_state_before_callbacks_like_float_out_bo
 #[test]
 fn refloat_startup_and_main_thread_see_the_same_persisted_bms_settings() {
     use crate::config::{FloatOutBoyBmsConfig, FloatOutBoyConfigImage};
-    use crate::package::state::{load_persisted_config, store_persisted_config};
+    use crate::package::state::store_persisted_config;
     for enabled in [false, true] {
         for gain in [1.0, 5.0, 10.0, 15.0] {
             let firmware = FirmwareTest::new();
@@ -78,25 +78,78 @@ fn refloat_startup_and_main_thread_see_the_same_persisted_bms_settings() {
             ));
             assert!(firmware.with_effects(|effects| store_persisted_config(effects, &config)));
             let package = firmware
-                .start_package_with::<crate::FloatOutBoyPackage>(|start| {
-                    let mut started = super::install_float_out_boy_package_state(start)?;
-                    super::seed_startup_config_from_eeprom(&mut started);
-                    Ok(started)
-                })
+                .start_package::<crate::FloatOutBoyPackage>()
                 .unwrap();
             assert_eq!(
                 package.with_state(FloatOutBoyPackageState::bms_enabled),
                 Some(enabled)
             );
+            // A successful load must survive EEPROM becoming unavailable before the worker runs.
+            firmware.fail_eeprom_read(vescpkg_rs::EepromWordOffset::from_index(1));
+            let _main = package
+                .worker::<crate::package::threads::FloatOutBoyMainWorker>()
+                .unwrap();
             assert_eq!(
                 package.with_state(FloatOutBoyPackageState::active_config_image),
                 Some(config)
             );
-            assert!(package.stop());
-            assert_eq!(
-                firmware.with_effects(load_persisted_config).value(),
-                &config
-            );
         }
     }
+}
+
+#[test]
+fn main_retries_an_unavailable_startup_image() {
+    use crate::config::{FloatOutBoyBmsConfig, FloatOutBoyConfigImage};
+    let firmware = FirmwareTest::new();
+    let package = firmware
+        .start_package::<crate::FloatOutBoyPackage>()
+        .unwrap();
+    let mut config = FloatOutBoyConfigImage::defaults();
+    let enabled = !config.bms().enabled();
+    assert!(
+        config
+            .editor()
+            .set(FloatOutBoyBmsConfig::ENABLED_FIELD, enabled)
+    );
+    assert!(firmware.with_effects(|effects| {
+        crate::package::state::store_persisted_config(effects, &config)
+    }));
+    let _main = package
+        .worker::<crate::package::threads::FloatOutBoyMainWorker>()
+        .unwrap();
+    assert_eq!(
+        package.with_state(FloatOutBoyPackageState::bms_enabled),
+        Some(enabled)
+    );
+}
+
+#[test]
+fn startup_config_seed_does_not_read_eeprom_words_after_config_payload() {
+    use crate::config::{FloatOutBoyBmsConfig, FloatOutBoyConfigImage};
+    use crate::package::state::store_persisted_config;
+
+    let firmware = FirmwareTest::new();
+    let mut config = FloatOutBoyConfigImage::defaults();
+    let enabled = !config.bms().enabled();
+    assert!(
+        config
+            .editor()
+            .set(FloatOutBoyBmsConfig::ENABLED_FIELD, enabled)
+    );
+    assert!(firmware.with_effects(|effects| store_persisted_config(effects, &config)));
+
+    // The 282-byte image occupies EEPROM words 0 through 70. Failure beyond
+    // that payload must not block seeding or trigger a second main-thread read.
+    firmware.fail_eeprom_read(vescpkg_rs::EepromWordOffset::from_index(71));
+    let package = firmware
+        .start_package::<crate::FloatOutBoyPackage>()
+        .unwrap();
+    let _main = package
+        .worker::<crate::package::threads::FloatOutBoyMainWorker>()
+        .unwrap();
+
+    assert_eq!(
+        package.with_state(FloatOutBoyPackageState::active_config_image),
+        Some(config)
+    );
 }

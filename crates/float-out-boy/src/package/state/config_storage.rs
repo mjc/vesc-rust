@@ -675,11 +675,6 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(super) fn reconfigure_tune_config(&mut self) {
-        self.reconfigure_with_mode(ReconfigureMode::LedEffectsOnly);
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
     fn reconfigure_with_mode(&mut self, mode: ReconfigureMode) {
         self.refresh_balance_filter_config();
         self.reconfigure_main_loop_filters(self.frequency_trackers.main.filter_frequency());
@@ -687,7 +682,7 @@ impl FloatOutBoyPackageState {
             ReconfigureMode::WithLedHardware => self.refresh_led_config_runtime_state(),
             ReconfigureMode::LedEffectsOnly => super::config_runtime::refresh_led_effects(self),
         }
-        self.refresh_config_runtime_state();
+        self.apply_config_runtime_state();
     }
 
     pub(in crate::package) fn apply_persisted_config(
@@ -799,10 +794,20 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn begin_startup_configure(
         &mut self,
-        loaded: &FloatOutBoyPersistedConfig,
+        fallback: Option<&FloatOutBoyPersistedConfig>,
         now: SystemInstant,
     ) {
-        self.apply_persisted_config(loaded);
+        if let Some(loaded) = fallback {
+            self.apply_persisted_config(loaded);
+        } else {
+            #[cfg(test)]
+            {
+                self.diagnostics.config_load_outcome = FloatOutBoyConfigLoadOutcome::Persisted;
+            }
+            self.deferred_config_persistence
+                .persistence
+                .supersede(self.serialized_config);
+        }
         self.initialize_time_epochs(now);
         self.reconfigure_with_mode(ReconfigureMode::LedEffectsOnly);
     }

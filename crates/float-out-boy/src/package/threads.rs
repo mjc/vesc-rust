@@ -18,6 +18,18 @@ const FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ: u32 = 30;
 const FLOAT_OUT_BOY_AUX_LOOP_TIME_US: u32 = 1_000_000 / FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ;
 
 const FLOAT_OUT_BOY_WORKING_AREA_BYTES: usize = 3_072;
+const AUX_BACKUP_DISTANCE_METERS: u64 = 200;
+const AUX_BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
+    vescpkg_rs::TickDuration::saturating_from_secs(5);
+const AUX_MOTOR_CONFIG_REFRESH_INTERVAL: vescpkg_rs::TickDuration =
+    vescpkg_rs::TickDuration::saturating_from_millis(500);
+
+pub(in crate::package) fn aux_motor_config_refresh_due(
+    last_refresh: SystemInstant,
+    now: SystemInstant,
+) -> bool {
+    now.wrapping_duration_since(last_refresh) > AUX_MOTOR_CONFIG_REFRESH_INTERVAL
+}
 
 /// Describe the Float Out Boy runtime threads.
 ///
@@ -103,7 +115,7 @@ fn finish_float_out_boy_main_thread_tick(
     FloatOutBoyMainThreadTick { beeper_pin_level }
 }
 
-/// Refresh the source-backed auxiliary state and report whether a backup is due.
+/// Prepare the source-backed auxiliary LED snapshot for one worker iteration.
 ///
 /// `aux_thd` renders LEDs, conditionally stores the backup, then refreshes motor
 /// configuration after a strict half-second interval at
@@ -284,9 +296,12 @@ fn run_main_thread_startup_config(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
     startup_time: SystemInstant,
 ) -> bool {
-    let loaded = ctx.with_effects(super::state::load_persisted_config);
+    let seeded = ctx
+        .with_state_mut(FloatOutBoyPackageState::take_startup_config_seeded)
+        .unwrap_or(false);
+    let loaded = (!seeded).then(|| ctx.with_effects(super::state::load_persisted_config));
     ctx.with_state_mut(|state| {
-        state.begin_startup_configure(&loaded, startup_time);
+        state.begin_startup_configure(loaded.as_ref(), startup_time);
         state.initialize_imu_timeout(startup_time);
         state.take_beeper_configuration_request()
     })
@@ -456,45 +471,6 @@ fn run_aux_led_step(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn run_aux_housekeeping_step(
-    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
-    odometer: OdometerMeters,
-    system_time_ticks: SystemInstant,
-) {
-    use super::state::{AuxBackupOutcome, AuxHousekeepingPlan, AuxMotorConfigRefresh};
-
-    let plan = ctx
-        .with_state(|state| state.plan_aux_housekeeping(odometer, system_time_ticks))
-        .unwrap_or(AuxHousekeepingPlan::Idle);
-    let run_ocv = matches!(plan, AuxHousekeepingPlan::Idle);
-    let refresh_motor_config = match plan {
-        AuxHousekeepingPlan::AttemptBackup(pending) => {
-            let outcome = ctx.with_effects(|effects| {
-                AuxBackupOutcome::from_store_result(&effects.inputs().store_backup())
-            });
-            ctx.with_state_mut(|state| state.finish_aux_backup(pending, outcome))
-                .unwrap_or(AuxMotorConfigRefresh::Skip)
-        }
-        AuxHousekeepingPlan::RefreshMotorConfig => AuxMotorConfigRefresh::Due,
-        AuxHousekeepingPlan::Idle => AuxMotorConfigRefresh::Skip,
-    };
-    match refresh_motor_config {
-        AuxMotorConfigRefresh::Due => {
-            let firmware = ctx.firmware();
-            let telemetry = firmware.telemetry();
-            let config = snapshot_motor_config(&telemetry, firmware.settings());
-            let _ = ctx.with_state_mut(|state| {
-                state.finish_aux_motor_config_refresh(config, system_time_ticks);
-            });
-        }
-        AuxMotorConfigRefresh::Skip => {}
-    }
-    if run_ocv {
-        run_aux_ocv_housekeeping(ctx);
-    }
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn run_aux_ocv_housekeeping(ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>) {
     use super::state::ParkedOcvAction;
 
@@ -557,43 +533,52 @@ fn run_aux_ocv_housekeeping(ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPacka
     }
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn run_aux_thread_tick(
-    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
-    last_imu_sample_rate: &mut vescpkg_rs::SampleRate,
-    internal_leds: &mut super::state::FloatOutBoyInternalLedOwner,
-) {
-    let (odometer, system_time_ticks, current_time, changed_imu_sample_rate) = {
-        let firmware = ctx.firmware();
-        let odometer = firmware.telemetry().odometer();
-        let clock = firmware.clock();
-        let system_time_ticks = clock.now();
-        let current_imu_sample_rate = firmware.settings().imu_sample_rate();
-        let changed_imu_sample_rate =
-            (current_imu_sample_rate != *last_imu_sample_rate).then(|| {
-                *last_imu_sample_rate = current_imu_sample_rate;
-                current_imu_sample_rate
-            });
-        (
-            odometer,
-            system_time_ticks,
-            clock.uptime().as_seconds(),
-            changed_imu_sample_rate,
-        )
-    };
-    run_aux_led_step(
-        ctx,
-        internal_leds,
-        system_time_ticks,
-        current_time,
-        changed_imu_sample_rate,
-    );
-    run_aux_housekeeping_step(ctx, odometer, system_time_ticks);
-}
-
 pub(crate) struct FloatOutBoyAuxWorker {
     last_imu_sample_rate: vescpkg_rs::SampleRate,
     internal_leds: super::state::FloatOutBoyInternalLedOwner,
+    backup_odometer: OdometerMeters,
+    backup_failed_at: Option<SystemInstant>,
+    last_motor_config_refresh: SystemInstant,
+}
+
+impl FloatOutBoyAuxWorker {
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn housekeeping(
+        &mut self,
+        ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+        odometer: OdometerMeters,
+        now: SystemInstant,
+    ) {
+        let attempted_backup = odometer.as_meters()
+            > self
+                .backup_odometer
+                .as_meters()
+                .saturating_add(AUX_BACKUP_DISTANCE_METERS)
+            && self.backup_failed_at.is_none_or(|failed_at| {
+                now.wrapping_duration_since(failed_at) > AUX_BACKUP_RETRY_COOLDOWN
+            })
+            && ctx.with_state(FloatOutBoyPackageState::is_running) == Some(false);
+        if attempted_backup {
+            if ctx
+                .with_effects(|effects| effects.inputs().store_backup())
+                .is_ok()
+            {
+                self.backup_odometer = odometer;
+                self.backup_failed_at = None;
+            } else {
+                self.backup_failed_at = Some(now);
+            }
+        }
+
+        if aux_motor_config_refresh_due(self.last_motor_config_refresh, now) {
+            let firmware = ctx.firmware();
+            let config = snapshot_motor_config(&firmware.telemetry(), firmware.settings());
+            let _ = ctx.with_state_mut(|state| state.refresh_aux_motor_config(config));
+            self.last_motor_config_refresh = now;
+        } else if !attempted_backup {
+            run_aux_ocv_housekeeping(ctx);
+        }
+    }
 }
 
 impl vescpkg_rs::Worker for FloatOutBoyAuxWorker {
@@ -605,14 +590,47 @@ impl vescpkg_rs::Worker for FloatOutBoyAuxWorker {
         if !run_aux_thread_startup(ctx) {
             return None;
         }
+        let initial_odometer = ctx
+            .with_state_mut(super::state::FloatOutBoyPackageState::take_aux_initial_odometer)
+            .flatten()
+            .unwrap_or_else(|| ctx.firmware().telemetry().odometer());
         Some(Self {
             last_imu_sample_rate: ctx.firmware().settings().imu_sample_rate(),
             internal_leds: super::state::FloatOutBoyInternalLedOwner::new(),
+            backup_odometer: initial_odometer,
+            backup_failed_at: None,
+            last_motor_config_refresh: SystemInstant::default(),
         })
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn step(&mut self, ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Duration> {
-        run_aux_thread_tick(ctx, &mut self.last_imu_sample_rate, &mut self.internal_leds);
+        let (odometer, system_time_ticks, current_time, changed_imu_sample_rate) = {
+            let firmware = ctx.firmware();
+            let odometer = firmware.telemetry().odometer();
+            let clock = firmware.clock();
+            let system_time_ticks = clock.now();
+            let current_imu_sample_rate = firmware.settings().imu_sample_rate();
+            let changed_imu_sample_rate = (current_imu_sample_rate != self.last_imu_sample_rate)
+                .then(|| {
+                    self.last_imu_sample_rate = current_imu_sample_rate;
+                    current_imu_sample_rate
+                });
+            (
+                odometer,
+                system_time_ticks,
+                clock.uptime().as_seconds(),
+                changed_imu_sample_rate,
+            )
+        };
+        run_aux_led_step(
+            ctx,
+            &mut self.internal_leds,
+            system_time_ticks,
+            current_time,
+            changed_imu_sample_rate,
+        );
+        self.housekeeping(ctx, odometer, system_time_ticks);
         Some(Duration::from_micros(u64::from(
             FLOAT_OUT_BOY_AUX_LOOP_TIME_US,
         )))

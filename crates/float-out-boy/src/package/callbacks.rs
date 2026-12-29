@@ -78,25 +78,11 @@ pub(super) enum TuneCommand {
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_phased_tune_packet(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    reply: &mut vescpkg_rs::AppDataReply<'_>,
     command: TuneCommand,
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    reply
-        .with_scratch::<{ crate::config::FLOAT_OUT_BOY_CONFIG_LEN }, _>(|config| {
-            context.with_state_mut(|state| {
-                config.copy_from_slice(state.serialized_config());
-                let Some(commit) =
-                    FloatOutBoyPackageState::prepare_tune_config(config, command, payload)
-                else {
-                    return false;
-                };
-                state.commit_prepared_tune(config, commit, now());
-                true
-            })
-        })
-        .unwrap_or(false)
+    context.with_state_mut(|state| state.apply_tune_config(command, payload, now()))
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -282,7 +268,7 @@ fn handle_phased_realtime_data_packet(
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let sampled = super::state::RealtimeTelemetrySnapshot::sample(telemetry);
+    let sampled = super::state::RuntimeAllDataTelemetrySnapshot::sample_realtime(telemetry);
     let timestamp = now();
     let snapshot = context.with_state_mut(|state| state.realtime_data_snapshot());
     let mut write_reply = |bytes: &[u8]| reply.write(bytes).is_ok();
@@ -308,7 +294,8 @@ fn handle_phased_realtime_selected_packet(
     } else {
         None
     };
-    let sampled = super::state::RuntimeAllDataTelemetrySnapshot::sample(telemetry, true, true);
+    let sampled =
+        super::state::RuntimeAllDataTelemetrySnapshot::sample_selected(telemetry, request);
     let timestamp = now();
     let snapshot = context.with_state_mut(|state| state.realtime_selected_snapshot());
     let mut write_reply = |bytes: &[u8]| reply.write(bytes).is_ok();
@@ -504,20 +491,12 @@ pub(super) fn dispatch_app_data(
         Command::Handtest => handle_handtest_packet(context, payload, now),
         Command::Flywheel => handle_flywheel_packet(context, payload, now),
         Command::TuneDefaults => {
-            handle_phased_tune_packet(context, reply, TuneCommand::Defaults, payload, now)
+            handle_phased_tune_packet(context, TuneCommand::Defaults, payload, now)
         }
-        Command::RtTune => {
-            handle_phased_tune_packet(context, reply, TuneCommand::Runtime, payload, now)
-        }
-        Command::TuneTilt => {
-            handle_phased_tune_packet(context, reply, TuneCommand::Tilt, payload, now)
-        }
-        Command::TuneOther => {
-            handle_phased_tune_packet(context, reply, TuneCommand::Other, payload, now)
-        }
-        Command::Booster => {
-            handle_phased_tune_packet(context, reply, TuneCommand::Booster, payload, now)
-        }
+        Command::RtTune => handle_phased_tune_packet(context, TuneCommand::Runtime, payload, now),
+        Command::TuneTilt => handle_phased_tune_packet(context, TuneCommand::Tilt, payload, now),
+        Command::TuneOther => handle_phased_tune_packet(context, TuneCommand::Other, payload, now),
+        Command::Booster => handle_phased_tune_packet(context, TuneCommand::Booster, payload, now),
         Command::PrintInfo | Command::Experiment => true,
         Command::RealtimeDataInternalIds => handle_phased_realtime_ids_packet(reply),
         Command::Info => handle_phased_info_packet(context, reply, payload),

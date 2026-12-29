@@ -23,6 +23,7 @@ pub(crate) fn REFLOAT_BMS_POLICY() -> BmsPolicy {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct BmsRuntimeState {
     monitor: BmsMonitoring,
+    config: BmsConfig,
     alert_ticks: SystemInstant,
 }
 
@@ -30,6 +31,7 @@ impl Default for BmsRuntimeState {
     fn default() -> Self {
         Self {
             monitor: BmsMonitoring::enabled(REFLOAT_BMS_POLICY()),
+            config: BmsConfig::Disabled,
             alert_ticks: SystemInstant::default(),
         }
     }
@@ -44,8 +46,12 @@ impl BmsRuntimeState {
         self.monitor.initialize_start_epoch(now);
     }
 
-    pub(super) fn refresh(&mut self, config: BmsConfig, now: SystemInstant) {
-        match config {
+    pub(super) fn configure(&mut self, config: BmsConfig) {
+        self.config = config;
+    }
+
+    pub(super) fn refresh(&mut self, now: SystemInstant) {
+        match self.config {
             BmsConfig::Enabled(thresholds) => {
                 if let BmsMonitoring::Disabled = self.monitor {
                     self.monitor.enable(REFLOAT_BMS_POLICY());
@@ -136,16 +142,19 @@ mod tests {
             BmsTemperature::from_degrees_celsius(70),
             VescSeconds::from_seconds(1.0),
         ));
-        runtime.refresh(BmsConfig::Enabled(thresholds()), now);
+        runtime.configure(BmsConfig::Enabled(thresholds()));
+        runtime.refresh(now);
         assert_ne!(runtime.faults(), BmsFaults::empty());
 
-        runtime.refresh(BmsConfig::Disabled, now);
+        runtime.configure(BmsConfig::Disabled);
+        runtime.refresh(now);
         assert_eq!(runtime.faults(), BmsFaults::empty());
 
         let restarted_at = SystemInstant::from_ticks(1);
-        runtime.refresh(BmsConfig::Enabled(thresholds()), restarted_at);
+        runtime.configure(BmsConfig::Enabled(thresholds()));
+        runtime.refresh(restarted_at);
         runtime.record_sample(sample());
-        runtime.refresh(BmsConfig::Enabled(thresholds()), restarted_at);
+        runtime.refresh(restarted_at);
         assert_eq!(runtime.sample(), sample());
         assert_eq!(runtime.faults(), BmsFaults::empty());
     }

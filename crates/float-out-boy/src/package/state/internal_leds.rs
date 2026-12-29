@@ -309,16 +309,25 @@ impl FloatOutBoyPackageState {
             .filter(|&timestamp| {
                 !ConfirmationCooldown::Active(timestamp).can_trigger(system_time_ticks)
             });
-        let command = match core::mem::take(&mut self.internal_leds.pending_update) {
+        let pending = core::mem::take(&mut self.internal_leds.pending_update);
+        let configuration = if pending != PendingLedUpdate::None
+            && self
+                .serialized_config
+                .hardware_led_mode()
+                .uses_internal_leds()
+        {
+            self.effective_led_config()
+        } else {
+            None
+        };
+        let command = match pending {
             PendingLedUpdate::Refresh => {
                 // Reserve B6 while the refresh snapshot is in flight in case config
                 // switches away before `finish_internal_led_step` publishes status.
                 self.internal_leds.driver_uses_b6 |= self.configured_for_b6();
-                LedCommand::Replace {
-                    configuration: self.effective_led_config(),
-                }
+                LedCommand::Replace { configuration }
             }
-            PendingLedUpdate::EffectsDirty => match self.effective_led_config() {
+            PendingLedUpdate::EffectsDirty => match configuration {
                 Some((_, config)) => LedCommand::UpdateConfig(config),
                 None => LedCommand::None,
             },

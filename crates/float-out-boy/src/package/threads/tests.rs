@@ -583,72 +583,73 @@ fn startup_seeds_aux_backup_threshold_from_required_firmware_odometer() {
         OdometerMeters::from_meters(42_000),
     );
 
-    assert!(!state.aux_backup_due(OdometerMeters::from_meters(42_200)));
-    assert!(state.aux_backup_due(OdometerMeters::from_meters(42_201)));
-}
-
-#[test]
-fn float_out_boy_aux_backup_threshold_matches_source_and_run_state() {
-    let mut ready = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
-    ready.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    assert!(!ready.aux_backup_due(OdometerMeters::from_meters(1_200)));
-    assert!(ready.aux_backup_due(OdometerMeters::from_meters(1_201)));
-
-    let mut running = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
-    running.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    assert!(!running.aux_backup_due(OdometerMeters::from_meters(1_201)));
-}
-
-#[test]
-fn failed_aux_backup_is_diagnosable_and_does_not_advance_threshold() {
-    use crate::package::state::{AuxBackupOutcome, AuxHousekeepingPlan};
-
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    let AuxHousekeepingPlan::AttemptBackup(pending) = state.plan_aux_housekeeping(
-        OdometerMeters::from_meters(1_201),
-        SystemInstant::from_ticks(0),
-    ) else {
-        panic!("expected backup plan after threshold");
-    };
-    state.finish_aux_backup(pending, AuxBackupOutcome::Failed);
-
-    assert_eq!(state.aux_backup_failures(), 1);
-    assert!(state.aux_backup_due(OdometerMeters::from_meters(1_201)));
-    let AuxHousekeepingPlan::AttemptBackup(pending) = state.plan_aux_housekeeping(
-        OdometerMeters::from_meters(1_201),
-        SystemInstant::from_ticks(60_000),
-    ) else {
-        panic!("expected retry backup plan after cooldown");
-    };
-    state.finish_aux_backup(pending, AuxBackupOutcome::Stored);
-    assert!(!state.aux_backup_due(OdometerMeters::from_meters(1_201)));
-}
-
-#[test]
-fn aux_tick_reports_backup_due_without_running_the_firmware_effect() {
-    let firmware = FirmwareTest::new().with_motor_current_limits(
-        MotorCurrentLimit::new(Current::from_amps(42.0)),
-        MotorCurrentLimit::new(Current::from_amps(17.0)),
+    assert_eq!(
+        state.take_aux_initial_odometer(),
+        Some(OdometerMeters::from_meters(42_000))
     );
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
-    state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    let snapshot = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
-    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_step(outcome);
-    let backup_due = state.aux_backup_due(OdometerMeters::from_meters(1_201));
+    assert_eq!(state.take_aux_initial_odometer(), None);
+}
 
-    assert!(backup_due);
+#[test]
+fn aux_backs_up_only_after_more_than_200_meters_outside_running() {
+    let fw = FirmwareTest::new().with_ride_totals(
+        OdometerMeters::from_meters(1_201),
+        AmpHoursDischarged::ZERO,
+        AmpHoursCharged::ZERO,
+        WattHoursDischarged::ZERO,
+        WattHoursCharged::ZERO,
+        BatteryLevel::from_fraction(0.0),
+    );
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let _main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
+    let set_ride = |run_state| {
+        pkg.with_state_mut(|state| {
+            *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+                run_state,
+                FloatOutBoyMode::Normal,
+            ));
+        })
+        .unwrap();
+    };
+    fw.set_backup_available(true);
+    set_ride(FloatOutBoyRunState::Ready);
+    aux.inner_mut().backup_odometer = OdometerMeters::from_meters(1_001);
+    aux.step().unwrap();
+    assert_eq!(
+        aux.inner().backup_odometer,
+        OdometerMeters::from_meters(1_001)
+    );
+
+    set_ride(FloatOutBoyRunState::Running);
+    aux.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
+    aux.step().unwrap();
+    assert_eq!(
+        aux.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
+
+    set_ride(FloatOutBoyRunState::Ready);
+    aux.step().unwrap();
+    assert_eq!(
+        aux.inner().backup_odometer,
+        OdometerMeters::from_meters(1_201)
+    );
+    assert_eq!(aux.inner().backup_failed_at, None);
+}
+
+#[test]
+fn aux_motor_config_refresh_uses_strict_half_second_interval() {
+    let last_refresh = SystemInstant::from_ticks(5_000);
+
+    assert!(!super::aux_motor_config_refresh_due(
+        last_refresh,
+        SystemInstant::from_ticks(10_000),
+    ));
+    assert!(super::aux_motor_config_refresh_due(
+        last_refresh,
+        SystemInstant::from_ticks(10_001),
+    ));
 }
 
 #[test]
@@ -697,60 +698,8 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
             .unwrap_or_default();
     });
     state.finish_internal_led_step(outcome);
-    let backup_due = state.aux_backup_due(OdometerMeters::from_meters(0));
-
-    assert!(!backup_due);
     assert_eq!(paints, 1);
     assert_eq!(painted, [0, 0, 0x1a, 0]);
-}
-
-#[test]
-fn aux_tick_does_not_touch_backup_before_threshold() {
-    let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    let mut stores = 0;
-
-    let snapshot = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
-    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_step(outcome);
-    let backup_due = state.aux_backup_due(OdometerMeters::from_meters(1_200));
-    if backup_due {
-        stores += 1;
-    }
-
-    assert!(!backup_due);
-    assert_eq!(stores, 0);
-}
-
-#[test]
-fn aux_tick_retries_a_rejected_backup_without_advancing_threshold() {
-    let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
-    state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-
-    let snapshot = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
-    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_step(outcome);
-    let backup_due = state.aux_backup_due(OdometerMeters::from_meters(1_201));
-    let crate::package::state::AuxHousekeepingPlan::AttemptBackup(pending) = state
-        .plan_aux_housekeeping(
-            OdometerMeters::from_meters(1_201),
-            SystemInstant::from_ticks(0),
-        )
-    else {
-        panic!("expected backup plan after threshold");
-    };
-    state.finish_aux_backup(pending, crate::package::state::AuxBackupOutcome::Failed);
-
-    assert!(backup_due);
-    assert_eq!(state.aux_backup_failures(), 1);
-    assert!(state.aux_backup_due(OdometerMeters::from_meters(1_201)));
 }
 
 #[test]
@@ -771,59 +720,49 @@ fn failed_aux_backup_cools_down_and_retries_after_expiry() {
     let mut main = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    let mut aux = pkg
-        .worker::<super::FloatOutBoyAuxWorker>()
-        .expect("aux worker");
     pkg.with_state_mut(|state| {
         state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
     })
     .expect("package state");
+    let mut aux = pkg
+        .worker::<super::FloatOutBoyAuxWorker>()
+        .expect("aux worker");
     fw.advance_us(2_000);
     assert!(main.step().is_some());
 
-    // First aux tick attempts backup (fails) without advancing `aux_odometer`, then cools down.
-    assert!(aux.step().is_some());
-    let after_failure = fw.with_effects(|effects| effects.firmware().clock().now());
-    pkg.with_state(|state| {
-        assert_eq!(state.aux_backup_failures(), 1);
-        assert!(state.aux_backup_due(OdometerMeters::from_meters(1_201)));
-        assert!(!matches!(
-            state.plan_aux_housekeeping(OdometerMeters::from_meters(1_201), after_failure),
-            crate::package::state::AuxHousekeepingPlan::AttemptBackup(_)
-        ));
-    })
-    .expect("package state");
+    fw.set_clock_ticks(100);
+    aux.step().unwrap();
+    assert_eq!(
+        aux.inner().backup_failed_at,
+        Some(SystemInstant::from_ticks(100))
+    );
+    assert_eq!(
+        aux.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
 
-    // Repeated aux ticks during the 5 s cooldown do not retry `store_backup`.
-    for _ in 0..3 {
-        fw.advance_us(33_333);
-        assert!(aux.step().is_some());
-    }
-    pkg.with_state(|state| {
-        assert_eq!(state.aux_backup_failures(), 1);
-        assert!(state.aux_backup_due(OdometerMeters::from_meters(1_201)));
-    })
-    .expect("package state");
+    fw.set_clock_ticks(50_100);
+    aux.step().unwrap();
+    assert_eq!(
+        aux.inner().backup_failed_at,
+        Some(SystemInstant::from_ticks(100))
+    );
 
-    // A second failure after cooldown expiry re-arms the 5 s cooldown.
-    fw.advance_us(6_000_000);
-    assert!(aux.step().is_some());
-    assert!(aux.step().is_some());
-    pkg.with_state(|state| {
-        assert_eq!(state.aux_backup_failures(), 2);
-        assert!(state.aux_backup_due(OdometerMeters::from_meters(1_201)));
-    })
-    .expect("package state");
+    fw.set_clock_ticks(50_101);
+    aux.step().unwrap();
+    assert_eq!(
+        aux.inner().backup_failed_at,
+        Some(SystemInstant::from_ticks(50_101))
+    );
 
-    // Once the 5 s cooldown expires and backup becomes available, the next tick retries and succeeds.
     fw.set_backup_available(true);
-    fw.advance_us(6_000_000);
-    assert!(aux.step().is_some());
-    pkg.with_state(|state| {
-        assert_eq!(state.aux_backup_failures(), 2);
-        assert!(!state.aux_backup_due(OdometerMeters::from_meters(1_201)));
-    })
-    .expect("package state");
+    fw.set_clock_ticks(100_102);
+    aux.step().unwrap();
+    assert_eq!(aux.inner().backup_failed_at, None);
+    assert_eq!(
+        aux.inner().backup_odometer,
+        OdometerMeters::from_meters(1_201)
+    );
 }
 
 #[test]
@@ -1331,9 +1270,6 @@ fn failed_aux_backup_cools_down_without_starving_ocv_housekeeping() {
     let mut main = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    let mut aux = pkg
-        .worker::<super::FloatOutBoyAuxWorker>()
-        .expect("aux worker");
     pkg.with_state_mut(|state| {
         *state = FloatOutBoyPackageState::new(parked_ocv_payloads());
         state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
@@ -1341,6 +1277,9 @@ fn failed_aux_backup_cools_down_without_starving_ocv_housekeeping() {
         state.mark_ocv_parked_save_needed();
     })
     .expect("package state");
+    let mut aux = pkg
+        .worker::<super::FloatOutBoyAuxWorker>()
+        .expect("aux worker");
     fw.advance_us(2_000);
     assert!(main.step().is_some());
     // Wait past the 1 s disengage persistence delay so OCV writes are eligible once parked.
@@ -1349,16 +1288,12 @@ fn failed_aux_backup_cools_down_without_starving_ocv_housekeeping() {
     // First aux tick attempts backup (fails) without advancing `aux_odometer`, then cools down.
     fw.set_terminal_reply(b"OCV enable (saved)\n");
     assert!(aux.step().is_some());
-    let after_failure = fw.with_effects(|effects| effects.firmware().clock().now());
-    pkg.with_state(|state| {
-        assert_eq!(state.aux_backup_failures(), 1);
-        assert!(state.aux_backup_due(OdometerMeters::from_meters(1_201)));
-        assert!(matches!(
-            state.plan_aux_housekeeping(OdometerMeters::from_meters(1_201), after_failure),
-            crate::package::state::AuxHousekeepingPlan::Idle
-        ));
-    })
-    .expect("package state");
+    let failed_at = aux.inner().backup_failed_at;
+    assert!(failed_at.is_some());
+    assert_eq!(
+        aux.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
 
     // Next aux tick (33 ms later, still in backup cooldown) proceeds with OCV startup probe.
     fw.advance_us(33_333);
@@ -1370,9 +1305,8 @@ fn failed_aux_backup_cools_down_without_starving_ocv_housekeeping() {
     fw.advance_us(33_333);
     assert!(aux.step().is_some());
     assert_eq!(fw.command_packet_count(), 2);
+    assert_eq!(aux.inner().backup_failed_at, failed_at);
     pkg.with_state(|state| {
-        assert_eq!(state.aux_backup_failures(), 1);
-        assert!(state.aux_backup_due(OdometerMeters::from_meters(1_201)));
         assert_eq!(
             state.parked_ocv_action_ready(SystemInstant::from_ticks(100_000)),
             None
@@ -1384,11 +1318,11 @@ fn failed_aux_backup_cools_down_without_starving_ocv_housekeeping() {
     fw.set_backup_available(true);
     fw.advance_us(6_000_000);
     assert!(aux.step().is_some());
-    pkg.with_state(|state| {
-        assert_eq!(state.aux_backup_failures(), 1);
-        assert!(!state.aux_backup_due(OdometerMeters::from_meters(1_201)));
-    })
-    .expect("package state");
+    assert_eq!(aux.inner().backup_failed_at, None);
+    assert_eq!(
+        aux.inner().backup_odometer,
+        OdometerMeters::from_meters(1_201)
+    );
 
     // Wait past 35 s post-disengage: first aux tick refreshes motor config (> 0.5 s elapsed),
     // then the next aux tick checks `batt_soc ocv`, stays waiting on `in trip`, and finally

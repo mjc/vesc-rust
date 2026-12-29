@@ -5,8 +5,9 @@ use vescpkg_rs::{PackageStart, StatefulPackageStart};
 ///
 /// Upstream uses firmware `malloc(sizeof(Data))` at `third_party/float-out-boy/src/main.c:2419`,
 /// reads config in `data_init` at `third_party/float-out-boy/src/main.c:2424`, and stores the same
-/// pointer in `info->arg` at `third_party/float-out-boy/src/main.c:2432`. Rust defers the EEPROM read
-/// to the main-thread entry so the loader call chain stays within VESC's 2048-byte evaluator stack.
+/// pointer in `info->arg` at `third_party/float-out-boy/src/main.c:2432`. The config prefix is seeded
+/// during native-lib initialization so persisted settings are visible immediately; the main thread
+/// performs the validated fallback load when that seed is unavailable.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub fn install_float_out_boy_package_state(
     start: PackageStart<'_>,
@@ -64,9 +65,11 @@ pub(super) fn seed_startup_config_from_eeprom(
     }
 
     start.with_runtime_state_mut(|state| {
-        if !read_ok || !state.has_valid_startup_config() {
+        let seeded = read_ok && state.has_valid_startup_config();
+        if !seeded {
             state.reset_startup_config();
         }
+        state.mark_startup_config_seeded(seeded);
     });
 }
 

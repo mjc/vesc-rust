@@ -3,10 +3,7 @@ use super::{
     edit_full_res_runtime_tune, tune_angle_from, tune_booster_current, tune_brake_gain,
     tune_torque_tilt_strength,
 };
-use crate::config::{
-    FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigEditor,
-    FloatOutBoyConfigImage,
-};
+use crate::config::FloatOutBoyConfigImage;
 use vescpkg_rs::{Angle, Current, MotorCurrent, PidScale, RateCurrentGain, WireByte};
 
 #[test]
@@ -63,15 +60,8 @@ fn full_res_runtime_tune_applies_and_clamps_values() {
     words[18] = 0; // Turn tilt boost end: min 100.
     words[19] = 0; // Yaw aggregate: min 50.
     let payload = full_res_payload(words);
-    let mut bytes = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-    edit_full_res_runtime_tune(
-        &mut FloatOutBoyConfigEditor::from_bytes(&mut bytes),
-        &payload,
-    );
-
     let mut config = FloatOutBoyConfigImage::defaults();
-    let config_bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN] = &bytes;
-    config.copy_from_bytes(config_bytes);
+    edit_full_res_runtime_tune(&mut config.editor(), &payload);
     let balance = config.balance();
     assert_f32_eq!(balance.kp().effective_amps_per_degree(), 60.0);
     assert_f32_eq!(
@@ -102,13 +92,8 @@ fn full_res_tune_decodes_signed_big_endian_turn_tilt_before_clamping() {
     ] {
         let mut words = [0; 34];
         words[14] = u16::from_be_bytes(raw.to_be_bytes());
-        let mut bytes = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-        edit_full_res_runtime_tune(
-            &mut FloatOutBoyConfigEditor::from_bytes(&mut bytes),
-            &full_res_payload(words),
-        );
         let mut config = FloatOutBoyConfigImage::defaults();
-        config.copy_from_bytes(&bytes);
+        edit_full_res_runtime_tune(&mut config.editor(), &full_res_payload(words));
         assert_f32_eq!(config.balance().turn_tilt_strength().value(), expected);
     }
 }
@@ -117,21 +102,7 @@ fn full_res_tune_decodes_signed_big_endian_turn_tilt_before_clamping() {
 fn full_res_runtime_tune_ignores_incomplete_override_block() {
     let mut payload = vec![0; FULL_RES_RUNTIME_TUNE_LEN - 1];
     payload[FULL_RES_RUNTIME_TUNE_OFFSET..].fill(0xff);
-    let mut bytes = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-    let original_kp = FloatOutBoyConfigImage::defaults()
-        .balance()
-        .kp()
-        .effective_amps_per_degree();
-
-    edit_full_res_runtime_tune(
-        &mut FloatOutBoyConfigEditor::from_bytes(&mut bytes),
-        &payload,
-    );
-
     let mut config = FloatOutBoyConfigImage::defaults();
-    config.copy_from_bytes(&bytes);
-    assert_f32_eq!(
-        config.balance().kp().effective_amps_per_degree(),
-        original_kp
-    );
+    edit_full_res_runtime_tune(&mut config.editor(), &payload);
+    assert_eq!(config, FloatOutBoyConfigImage::defaults());
 }

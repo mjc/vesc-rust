@@ -71,12 +71,6 @@ const TUNE_DEFAULT_BYTE_RANGES: &[core::ops::RangeInclusive<usize>] = &[
     248..=248,
 ];
 
-fn is_tune_default_byte(index: usize) -> bool {
-    TUNE_DEFAULT_BYTE_RANGES
-        .iter()
-        .any(|range| range.contains(&index))
-}
-
 fn wire_speed_kph(value: WireByte) -> Speed {
     value.scaled(1.0, 0.0, Speed::from_kilometers_per_hour)
 }
@@ -265,6 +259,7 @@ impl FloatOutBoyConfigImage {
             && (!bms.enabled() || bms.try_thresholds().is_ok())
     }
 
+    #[cfg(test)]
     pub(crate) fn copy_from_bytes(&mut self, bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
         self.inner_mut().copy_from_raw_bytes(bytes);
     }
@@ -282,6 +277,14 @@ impl FloatOutBoyConfigImage {
     pub(crate) fn reset_to_defaults_in_place(&mut self) {
         self.inner_mut()
             .copy_from_raw_bytes(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
+    }
+
+    pub(crate) fn reset_tune_defaults_in_place(&mut self) {
+        for range in TUNE_DEFAULT_BYTE_RANGES {
+            if let Some(defaults) = FLOAT_OUT_BOY_DEFAULT_CONFIG.get(range.clone()) {
+                let _ = self.write_payload_bytes(*range.start(), defaults);
+            }
+        }
     }
 
     pub(crate) fn led_configs(
@@ -466,18 +469,6 @@ fn decode_led_strip(cursor: &mut LedConfigReader<'_>) -> Option<FloatOutBoyLedSt
 
 pub(crate) struct FloatOutBoyConfigEditor<'a>(CustomConfigEditor<'a, FLOAT_OUT_BOY_CONFIG_LEN>);
 
-pub(crate) fn reset_tune_defaults(bytes: &mut [u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
-    for (index, (byte, default)) in bytes
-        .iter_mut()
-        .zip(FLOAT_OUT_BOY_DEFAULT_CONFIG.iter())
-        .enumerate()
-    {
-        if is_tune_default_byte(index) {
-            *byte = *default;
-        }
-    }
-}
-
 impl<'a> core::ops::Deref for FloatOutBoyConfigEditor<'a> {
     type Target = CustomConfigEditor<'a, FLOAT_OUT_BOY_CONFIG_LEN>;
 
@@ -492,11 +483,7 @@ impl core::ops::DerefMut for FloatOutBoyConfigEditor<'_> {
     }
 }
 
-impl<'a> FloatOutBoyConfigEditor<'a> {
-    pub(crate) fn from_bytes(bytes: &'a mut [u8; FLOAT_OUT_BOY_CONFIG_LEN]) -> Self {
-        Self(CustomConfigEditor::from_bytes(bytes))
-    }
-
+impl FloatOutBoyConfigEditor<'_> {
     pub(crate) fn clear_meta_is_default(&mut self) {
         // C map: `set_cfg` always clears `meta.is_default` after a write at
         // `third_party/float-out-boy/src/main.c:2375-2377`.

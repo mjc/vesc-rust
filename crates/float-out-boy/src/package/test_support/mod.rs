@@ -117,6 +117,15 @@ impl FloatOutBoyConfigTestBytes for [u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN
     }
 }
 
+pub(super) fn tick_float_out_boy_state(
+    state: &mut FloatOutBoyPackageState,
+    now: SystemInstant,
+    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    imu: &impl vescpkg_rs::Imu,
+) {
+    state.refresh_runtime_state(telemetry, imu, now);
+}
+
 pub(super) fn tick_float_out_boy_state_and_handle_packet(
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
@@ -124,7 +133,7 @@ pub(super) fn tick_float_out_boy_state_and_handle_packet(
     imu: &impl vescpkg_rs::Imu,
     bytes: &[u8],
 ) -> bool {
-    state.refresh_runtime_state(telemetry, imu, now);
+    tick_float_out_boy_state(state, now, telemetry, imu);
     let mut now = || now;
     let mut discard = |_bytes: &[u8]| true;
     dispatch_app_data_with_telemetry(state, telemetry, &mut now, &mut discard, bytes)

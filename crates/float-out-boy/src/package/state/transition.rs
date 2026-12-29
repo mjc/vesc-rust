@@ -26,61 +26,22 @@ pub(crate) struct FloatOutBoyStateTransitionInput {
 pub(crate) enum FloatOutBoyStateTransitionAction {
     None,
     RestoreFlywheel,
-    Stop(FloatOutBoyStopReason),
-    StopAndAbortFlywheel(FloatOutBoyStopReason),
+    Stop(FloatOutBoyStopCondition),
     FlywheelFootpadStop,
     Engage,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FloatOutBoyStopReason {
-    Pitch,
-    Roll,
-    SwitchHalf,
-    SwitchFull,
-    ReverseStop,
-    QuickStop,
-    ImuTimeout,
-}
-
-impl FloatOutBoyStopReason {
-    pub(crate) const fn from_condition(condition: FloatOutBoyStopCondition) -> Option<Self> {
-        match condition {
-            FloatOutBoyStopCondition::None => None,
-            FloatOutBoyStopCondition::Pitch => Some(Self::Pitch),
-            FloatOutBoyStopCondition::Roll => Some(Self::Roll),
-            FloatOutBoyStopCondition::SwitchHalf => Some(Self::SwitchHalf),
-            FloatOutBoyStopCondition::SwitchFull => Some(Self::SwitchFull),
-            FloatOutBoyStopCondition::ReverseStop => Some(Self::ReverseStop),
-            FloatOutBoyStopCondition::Quickstop => Some(Self::QuickStop),
-            FloatOutBoyStopCondition::ImuTimeout => Some(Self::ImuTimeout),
-        }
-    }
-
-    pub(crate) const fn condition(self) -> FloatOutBoyStopCondition {
-        match self {
-            Self::Pitch => FloatOutBoyStopCondition::Pitch,
-            Self::Roll => FloatOutBoyStopCondition::Roll,
-            Self::SwitchHalf => FloatOutBoyStopCondition::SwitchHalf,
-            Self::SwitchFull => FloatOutBoyStopCondition::SwitchFull,
-            Self::ReverseStop => FloatOutBoyStopCondition::ReverseStop,
-            Self::QuickStop => FloatOutBoyStopCondition::Quickstop,
-            Self::ImuTimeout => FloatOutBoyStopCondition::ImuTimeout,
-        }
-    }
 }
 
 impl FloatOutBoyStateTransitionAction {
     pub(crate) const fn stop_condition(self) -> Option<FloatOutBoyStopCondition> {
         match self {
-            Self::Stop(reason) | Self::StopAndAbortFlywheel(reason) => Some(reason.condition()),
+            Self::Stop(condition) => Some(condition),
             Self::None | Self::RestoreFlywheel | Self::FlywheelFootpadStop | Self::Engage => None,
         }
     }
 
     pub(crate) const fn aborts_flywheel(self) -> bool {
         match self {
-            Self::StopAndAbortFlywheel(_) | Self::FlywheelFootpadStop => true,
+            Self::FlywheelFootpadStop => true,
             Self::None | Self::RestoreFlywheel | Self::Stop(_) | Self::Engage => false,
         }
     }
@@ -121,7 +82,6 @@ pub(crate) fn float_out_boy_state_transition(
         FloatOutBoyStateTransitionAction::RestoreFlywheel => FloatOutBoyMode::Normal,
         FloatOutBoyStateTransitionAction::None
         | FloatOutBoyStateTransitionAction::Stop(_)
-        | FloatOutBoyStateTransitionAction::StopAndAbortFlywheel(_)
         | FloatOutBoyStateTransitionAction::FlywheelFootpadStop
         | FloatOutBoyStateTransitionAction::Engage => previous.mode(),
     };
@@ -129,11 +89,10 @@ pub(crate) fn float_out_boy_state_transition(
     // C map: stop checks win over READY engagement at
     // `third_party/float-out-boy/src/main.c:357-509,957-1067`.
     let effect = match input.action {
-        FloatOutBoyStateTransitionAction::Stop(reason)
-        | FloatOutBoyStateTransitionAction::StopAndAbortFlywheel(reason) => {
+        FloatOutBoyStateTransitionAction::Stop(condition) => {
             ride_state = ride_state
                 .with_run_state(FloatOutBoyRunState::Ready)
-                .with_stop_condition(reason.condition())
+                .with_stop_condition(condition)
                 .with_wheelslip(FloatOutBoyWheelSlipState::None);
             FloatOutBoyStateTransitionEffect::Stopped
         }

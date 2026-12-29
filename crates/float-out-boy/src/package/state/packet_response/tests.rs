@@ -83,6 +83,47 @@ fn selected_realtime_handler_treats_partial_mask2_as_zero() {
 }
 
 #[test]
+fn selected_telemetry_samples_only_requested_fields() {
+    let firmware = FirmwareTest::new();
+    let sample = |mask1: RtMask1, mask2: RtMask2| {
+        let packet = selected_packet(0, mask1.bits(), &mask2.bits().to_be_bytes());
+        let request = FloatOutBoyRealtimeSelectedRequest::parse(&packet[2..]).unwrap();
+        let values =
+            RuntimeAllDataTelemetrySnapshot::sample_selected(&firmware.telemetry(), request);
+        [
+            values.motor_battery_voltage.is_some(),
+            values.battery_level.is_some(),
+            values.mosfet_temperature.is_some(),
+            values.motor_temperature.is_some(),
+            values.odometer.is_some(),
+            values.distance_abs.is_some(),
+            values.discharged_charge.is_some(),
+            values.charged_charge.is_some(),
+            values.discharged_energy.is_some(),
+            values.charged_energy.is_some(),
+        ]
+    };
+    assert_eq!(sample(RtMask1::PITCH, RtMask2::empty()), [false; 10]);
+    for (index, (mask1, mask2)) in [
+        (RtMask1::BATTERY_VOLTAGE, RtMask2::empty()),
+        (RtMask1::BATTERY_SOC, RtMask2::empty()),
+        (RtMask1::MOSFET_TEMP, RtMask2::empty()),
+        (RtMask1::MOTOR_TEMP, RtMask2::empty()),
+        (RtMask1::empty(), RtMask2::ODOMETER),
+        (RtMask1::empty(), RtMask2::DISTANCE_ABS),
+        (RtMask1::empty(), RtMask2::AMP_HOURS),
+        (RtMask1::empty(), RtMask2::AMP_HOURS_CHARGED),
+        (RtMask1::empty(), RtMask2::WATT_HOURS),
+        (RtMask1::empty(), RtMask2::WATT_HOURS_CHARGED),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(sample(mask1, mask2), core::array::from_fn(|i| i == index));
+    }
+}
+
+#[test]
 fn selected_realtime_handler_refreshes_live_telemetry_before_encoding() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());

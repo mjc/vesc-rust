@@ -3,8 +3,7 @@ use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::package::test_support::FloatOutBoyAppDataTestExt;
 use crate::package::test_support::{
     balance_filter_with_pitch, collect_beeper_ticks, editable_config_from_bytes,
-    editable_config_from_state, sample_all_data_payloads_with_ride_state,
-    tick_float_out_boy_state_and_handle_packet,
+    editable_config_from_state, sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
 };
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyMode,
@@ -232,16 +231,7 @@ fn app_data_handtest_running_recenters_start_setpoint_like_float_out_boy_loop() 
     ));
     state.replace_serialized_config_for_test(&config);
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let payloads = state.all_data_payloads();
     // Float Out Boy RUNNING `SAT_CENTERING` uses startup speed and the fixed

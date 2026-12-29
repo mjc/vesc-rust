@@ -1,6 +1,6 @@
 use super::super::test_support::{
     FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, configure_startup_click, edit_config,
-    sample_all_data_payloads_with_ride_state, tick_float_out_boy_state_and_handle_packet,
+    sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
 };
 use super::FloatOutBoyPackageState;
 use crate::protocol::{
@@ -58,16 +58,7 @@ fn app_data_ready_uses_configured_startup_tolerances_like_float_out_boy() {
         ));
     });
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     // Upstream READY engages only inside configured startup pitch/roll
     // tolerances at `third_party/float-out-boy/src/main.c:1033-1036`.
@@ -95,16 +86,7 @@ fn app_data_ready_pushstart_uses_wide_pitch_gate_like_float_out_boy() {
         ));
     });
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream READY push-start engages above 1000 ERPM when `can_engage`
@@ -139,16 +121,7 @@ fn app_data_ready_pushstart_reverse_stop_blocks_negative_erpm_like_float_out_boy
         ));
     });
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream ignores backwards push-start when reverse stop is enabled
@@ -168,16 +141,7 @@ fn app_data_ready_normal_both_footpads_engages_like_float_out_boy_start_conditio
     ));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream READY engages when startup pitch/roll tolerances and
@@ -205,16 +169,7 @@ fn config_persistence_in_progress_blocks_ready_engagement() {
     state.initialize_time_epochs(lifecycle);
     assert!(state.begin_active_config_persistence(lifecycle).is_some());
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
@@ -237,16 +192,7 @@ fn ready_engage_plays_the_configured_three_transition_motor_click_like_refloat()
         .initialize_frequency_tracking(SampleRate::from_hertz(832.0), SystemInstant::from_ticks(0));
     configure_startup_click(&mut state, WireByte::new(6));
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     for expected in [6.0, -6.0, -6.0] {
         assert!(state.apply_motor_control(
@@ -281,16 +227,7 @@ fn app_data_ready_flywheel_without_footpads_engages_like_float_out_boy_can_engag
         no_footpads,
     ));
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream `can_engage(d)` keeps FLYWHEEL mode engaged after footpad
@@ -323,16 +260,7 @@ fn app_data_ready_flywheel_pressed_footpad_stops_flywheel_like_upstream_fix() {
             .with_footpad(pressed_footpad),
     );
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream READY handles FLYWHEEL abort/both-footpad before start
@@ -366,16 +294,7 @@ fn app_data_ready_single_footpad_engages_when_dual_switch_config_is_set() {
         ));
     });
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream `can_engage(d)` allows a single footpad when
@@ -405,16 +324,7 @@ fn app_data_ready_single_footpad_default_config_does_not_engage_like_float_out_b
             .with_footpad(single_footpad),
     );
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream `can_engage(d)` keeps a single footpad gated unless
@@ -450,16 +360,7 @@ fn app_data_ready_simple_start_single_footpad_engages_after_disengage_grace_like
         ));
     });
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Running);

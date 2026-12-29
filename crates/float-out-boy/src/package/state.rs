@@ -98,9 +98,9 @@ pub(in crate::package) use motor_runtime::{
     MotorConfigSnapshot, MotorRuntimeSnapshot, snapshot_motor_config, snapshot_motor_runtime,
 };
 pub(in crate::package) use packet_response::{
-    AllDataQueryPlan, RealtimeTelemetrySnapshot, RuntimeAllDataTelemetrySnapshot,
-    prepare_all_data_query, reply_all_data, reply_info_snapshot, reply_legacy_realtime_data,
-    reply_realtime_data, reply_realtime_data_ids, reply_realtime_selected,
+    AllDataQueryPlan, RuntimeAllDataTelemetrySnapshot, prepare_all_data_query, reply_all_data,
+    reply_info_snapshot, reply_legacy_realtime_data, reply_realtime_data, reply_realtime_data_ids,
+    reply_realtime_selected,
 };
 pub(in crate::package) use remote_control::ControllerInputSnapshot;
 #[cfg(test)]
@@ -110,106 +110,8 @@ use reverse_stop::ReverseStop;
 use ride_modifiers::{RideModifierInput, RideModifierState};
 use transition::{
     FloatOutBoyStateTransitionAction, FloatOutBoyStateTransitionEffect,
-    FloatOutBoyStateTransitionInput, FloatOutBoyStopReason, float_out_boy_state_transition,
+    FloatOutBoyStateTransitionInput, float_out_boy_state_transition,
 };
-
-// C map: `aux_thd` stores backup data after more than 200 m while not running
-// at `third_party/float-out-boy/src/main.c:1142-1146`.
-const FLOAT_OUT_BOY_AUX_BACKUP_DISTANCE_METERS: u64 = 200;
-const AUX_BACKUP_RETRY_COOLDOWN: TickDuration = TickDuration::saturating_from_secs(5);
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum AuxBackupCooldown {
-    #[default]
-    Ready,
-    CoolingDown(SystemInstant),
-}
-
-impl AuxBackupCooldown {
-    fn is_ready(self, now: SystemInstant) -> bool {
-        match self {
-            Self::Ready => true,
-            Self::CoolingDown(timer) => {
-                now.wrapping_duration_since(timer) > AUX_BACKUP_RETRY_COOLDOWN
-            }
-        }
-    }
-}
-
-/// Result of one auxiliary EEPROM backup write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum AuxBackupOutcome {
-    Stored,
-    Failed,
-}
-
-impl AuxBackupOutcome {
-    pub(in crate::package) fn from_store_result<T, E>(result: &Result<T, E>) -> Self {
-        match result {
-            Ok(_) => Self::Stored,
-            Err(_) => Self::Failed,
-        }
-    }
-}
-
-/// Snapshot proving an auxiliary backup attempt was due at `now` for `odometer`.
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::package) struct PendingAuxBackup {
-    odometer: OdometerMeters,
-    now: SystemInstant,
-}
-
-/// Scheduled work for one auxiliary housekeeping step.
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::package) enum AuxHousekeepingPlan {
-    AttemptBackup(PendingAuxBackup),
-    RefreshMotorConfig,
-    Idle,
-}
-
-/// Whether the auxiliary thread should refresh its cached motor configuration this tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum AuxMotorConfigRefresh {
-    Due,
-    Skip,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct AuxBackupState {
-    odometer: OdometerMeters,
-    cooldown: AuxBackupCooldown,
-}
-
-impl AuxBackupState {
-    fn reset(&mut self, odometer: OdometerMeters) {
-        self.odometer = odometer;
-        self.cooldown = AuxBackupCooldown::Ready;
-    }
-
-    fn threshold_crossed(&self, odometer: OdometerMeters) -> bool {
-        odometer.as_meters()
-            > self
-                .odometer
-                .as_meters()
-                .saturating_add(FLOAT_OUT_BOY_AUX_BACKUP_DISTANCE_METERS)
-    }
-
-    fn is_due(&self, odometer: OdometerMeters, now: SystemInstant) -> bool {
-        self.threshold_crossed(odometer) && self.cooldown.is_ready(now)
-    }
-
-    fn record(&mut self, odometer: OdometerMeters, outcome: AuxBackupOutcome, now: SystemInstant) {
-        match outcome {
-            AuxBackupOutcome::Stored => {
-                self.odometer = odometer;
-                self.cooldown = AuxBackupCooldown::Ready;
-            }
-            AuxBackupOutcome::Failed => {
-                self.cooldown = AuxBackupCooldown::CoolingDown(now);
-            }
-        }
-    }
-}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct BeeperRuntimeFlags {
@@ -386,7 +288,6 @@ fn imu_recovery_requires_a_fresh_check_and_grace_after_the_last_timeout() {
 struct TestDiagnostics {
     config_load_outcome: FloatOutBoyConfigLoadOutcome,
     firmware_imu_migration: FirmwareImuMigration,
-    aux_backup_failures: u32,
     firmware_version: Option<FirmwareVersion>,
 }
 
@@ -425,6 +326,7 @@ pub struct FloatOutBoyPackageState {
     ocv_parked_save: config_storage::OcvParkedSaveState,
     motor_telemetry_sampling: MotorTelemetrySampling,
     startup_configured: bool,
+    startup_config_seeded: bool,
     data_recorder: FloatOutBoyDataRecorder,
     alert_tracker: vescpkg_rs::FirmwareFaultHistory<20>,
     lcm: LcmState,
@@ -464,8 +366,7 @@ pub struct FloatOutBoyPackageState {
     motor_duty_raw: Ratio,
     mosfet_temperature: MosfetTemperature,
     motor_temperature: MotorTemperature,
-    aux_backup: AuxBackupState,
-    aux_motor_config_refresh_ticks: SystemInstant,
+    aux_initial_odometer: Option<OdometerMeters>,
     internal_leds: internal_leds::InternalLedSharedState,
     diagnostics: TestDiagnostics,
 }
@@ -487,6 +388,14 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn reset_startup_config(&mut self) {
         self.serialized_config.reset_to_defaults_in_place();
     }
+
+    pub(in crate::package) fn mark_startup_config_seeded(&mut self, seeded: bool) {
+        self.startup_config_seeded = seeded;
+    }
+
+    pub(in crate::package) fn take_startup_config_seeded(&mut self) -> bool {
+        core::mem::take(&mut self.startup_config_seeded)
+    }
     #[cfg(test)]
     fn default_test_value() -> Self {
         use pin_init::PtrPinWith;
@@ -503,6 +412,7 @@ impl FloatOutBoyPackageState {
             ocv_parked_save: config_storage::OcvParkedSaveState::default(),
             motor_telemetry_sampling: MotorTelemetrySampling::Unsampled,
             startup_configured: false,
+            startup_config_seeded: false,
             data_recorder: data_recorder::default_data_recorder(),
             alert_tracker: vescpkg_rs::FirmwareFaultHistory::default(),
             lcm: LcmState::default(),
@@ -543,8 +453,7 @@ impl FloatOutBoyPackageState {
             motor_duty_raw: Ratio::default(),
             mosfet_temperature: MosfetTemperature::default(),
             motor_temperature: MotorTemperature::default(),
-            aux_backup: AuxBackupState::default(),
-            aux_motor_config_refresh_ticks: SystemInstant::default(),
+            aux_initial_odometer: None,
             internal_leds: internal_leds::InternalLedSharedState::default(),
             diagnostics: TestDiagnostics::new(),
         })
@@ -640,85 +549,16 @@ impl FloatOutBoyPackageState {
 
     /// Seed the auxiliary backup threshold from the firmware odometer at startup.
     pub(crate) fn initialize_aux_odometer(&mut self, odometer: OdometerMeters) {
-        self.aux_backup.reset(odometer);
+        self.aux_initial_odometer = Some(odometer);
     }
 
-    /// Return whether the source-backed auxiliary backup threshold has been crossed.
-    #[cfg(test)]
-    pub(crate) fn aux_backup_due(&self, odometer: OdometerMeters) -> bool {
-        self.all_data_payloads.ride_state().run_state() != FloatOutBoyRunState::Running
-            && self.aux_backup.threshold_crossed(odometer)
+    /// Give the pre-thread odometer sample to the auxiliary worker exactly once.
+    pub(crate) fn take_aux_initial_odometer(&mut self) -> Option<OdometerMeters> {
+        self.aux_initial_odometer.take()
     }
 
-    fn aux_backup_attempt_due(&self, odometer: OdometerMeters, now: SystemInstant) -> bool {
-        self.all_data_payloads.ride_state().run_state() != FloatOutBoyRunState::Running
-            && self.aux_backup.is_due(odometer, now)
-    }
-
-    /// Plan the next auxiliary housekeeping step for the current odometer and tick timestamp.
-    pub(in crate::package) fn plan_aux_housekeeping(
-        &self,
-        odometer: OdometerMeters,
-        now: SystemInstant,
-    ) -> AuxHousekeepingPlan {
-        if self.aux_backup_attempt_due(odometer, now) {
-            AuxHousekeepingPlan::AttemptBackup(PendingAuxBackup { odometer, now })
-        } else if self.aux_motor_config_refresh_due(now) {
-            AuxHousekeepingPlan::RefreshMotorConfig
-        } else {
-            AuxHousekeepingPlan::Idle
-        }
-    }
-
-    /// Commit the outcome of a planned auxiliary backup and return whether motor config refresh is due.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "consumes the single-use typestate token"
-    )]
-    pub(in crate::package) fn finish_aux_backup(
-        &mut self,
-        pending: PendingAuxBackup,
-        outcome: AuxBackupOutcome,
-    ) -> AuxMotorConfigRefresh {
-        self.record_aux_backup_outcome(pending.odometer, outcome, pending.now);
-        if self.aux_motor_config_refresh_due(pending.now) {
-            AuxMotorConfigRefresh::Due
-        } else {
-            AuxMotorConfigRefresh::Skip
-        }
-    }
-
-    fn record_aux_backup_outcome(
-        &mut self,
-        odometer: OdometerMeters,
-        outcome: AuxBackupOutcome,
-        now: SystemInstant,
-    ) {
-        self.aux_backup.record(odometer, outcome, now);
-        #[cfg(test)]
-        if let AuxBackupOutcome::Failed = outcome {
-            self.diagnostics.aux_backup_failures =
-                self.diagnostics.aux_backup_failures.saturating_add(1);
-        }
-    }
-
-    pub(crate) fn aux_motor_config_refresh_due(&self, now: SystemInstant) -> bool {
-        now.wrapping_duration_since(self.aux_motor_config_refresh_ticks)
-            > TickDuration::saturating_from_millis(500)
-    }
-
-    pub(in crate::package) fn finish_aux_motor_config_refresh(
-        &mut self,
-        config: MotorConfigSnapshot,
-        now: SystemInstant,
-    ) {
+    pub(in crate::package) fn refresh_aux_motor_config(&mut self, config: MotorConfigSnapshot) {
         self.motor_config = config;
-        self.aux_motor_config_refresh_ticks = now;
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn aux_backup_failures(&self) -> u32 {
-        self.diagnostics.aux_backup_failures
     }
 
     #[cfg(test)]
@@ -782,10 +622,7 @@ impl FloatOutBoyPackageState {
     /// `third_party/float-out-boy/src/main.c:824-831`.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn refresh_bms_runtime_state(&mut self, system_time_ticks: SystemInstant) {
-        self.bms.refresh(
-            self.serialized_config.bms().monitoring_config(),
-            system_time_ticks,
-        );
+        self.bms.refresh(system_time_ticks);
     }
 
     #[cfg(test)]
@@ -1150,8 +987,8 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn refresh_config_runtime_state(&mut self) {
-        config_runtime::refresh(self);
+    pub(super) fn apply_config_runtime_state(&mut self) {
+        config_runtime::apply_config(self);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -1215,7 +1052,7 @@ impl FloatOutBoyPackageState {
         imu: &impl Imu,
         system_time_ticks: SystemInstant,
     ) {
-        self.refresh_config_runtime_state();
+        self.apply_config_runtime_state();
         self.refresh_motor_runtime_state(telemetry);
         self.alert_tracker.update(
             telemetry.firmware_fault(),
@@ -1270,7 +1107,7 @@ impl FloatOutBoyPackageState {
         self.frequency_trackers.main.update(elapsed);
         // Keep the ARM refresh phases in separate frames so LTO cannot merge
         // their independent stack use inside VESC's fixed thread working area.
-        self.refresh_config_runtime_state();
+        config_runtime::refresh_disabled_state(self);
         self.refresh_motor_runtime_state_elapsed(telemetry, elapsed);
         let foc_audio = self.refresh_haptic_runtime_state(system_time_ticks);
         self.alert_tracker.update(

@@ -8,9 +8,8 @@ use super::{
     Angle, Current, FloatOutBoyBeeperAlert, FloatOutBoyChargingState, FloatOutBoyFootpadState,
     FloatOutBoyMode, FloatOutBoyPackageState, FloatOutBoyRunState, FloatOutBoySetpointAdjustment,
     FloatOutBoyStateTransitionAction, FloatOutBoyStateTransitionEffect,
-    FloatOutBoyStateTransitionInput, FloatOutBoyStopCondition, FloatOutBoyStopReason,
-    FloatOutBoyWheelSlipState, Imu, RideModifierInput, Rpm, SystemInstant,
-    float_out_boy_state_transition,
+    FloatOutBoyStateTransitionInput, FloatOutBoyStopCondition, FloatOutBoyWheelSlipState, Imu,
+    RideModifierInput, Rpm, SystemInstant, float_out_boy_state_transition,
 };
 use crate::protocol::saturating_trunc_f32_to_u8;
 use crate::protocol::{FloatOutBoyBeepReason, FloatOutBoyRideState};
@@ -107,22 +106,6 @@ enum RunningFaultOutcome {
     None,
     Stop(FloatOutBoyStopCondition),
     FlywheelFootpad,
-}
-
-impl RunningFaultOutcome {
-    const fn stop_condition(self) -> Option<FloatOutBoyStopCondition> {
-        match self {
-            Self::None | Self::FlywheelFootpad => None,
-            Self::Stop(condition) => Some(condition),
-        }
-    }
-
-    const fn flywheel_footpad_pressed(self) -> bool {
-        match self {
-            Self::FlywheelFootpad => true,
-            Self::None | Self::Stop(_) => false,
-        }
-    }
 }
 
 fn evaluate_can_engage(
@@ -506,23 +489,16 @@ fn select_transition_action(
     state_engage: bool,
     ready_flywheel_stop: bool,
 ) -> FloatOutBoyStateTransitionAction {
-    let stop_reason = fault_outcome
-        .stop_condition()
-        .and_then(FloatOutBoyStopReason::from_condition);
-    match (
-        stop_reason,
-        fault_outcome.flywheel_footpad_pressed(),
-        state_engage,
-        ready_flywheel_stop,
-    ) {
-        (Some(reason), true, _, _) => {
-            FloatOutBoyStateTransitionAction::StopAndAbortFlywheel(reason)
+    match fault_outcome {
+        RunningFaultOutcome::Stop(condition) => FloatOutBoyStateTransitionAction::Stop(condition),
+        RunningFaultOutcome::FlywheelFootpad => {
+            FloatOutBoyStateTransitionAction::FlywheelFootpadStop
         }
-        (Some(reason), false, _, _) => FloatOutBoyStateTransitionAction::Stop(reason),
-        (None, true, _, _) => FloatOutBoyStateTransitionAction::FlywheelFootpadStop,
-        (None, false, true, _) => FloatOutBoyStateTransitionAction::Engage,
-        (None, false, false, true) => FloatOutBoyStateTransitionAction::RestoreFlywheel,
-        (None, false, false, false) => FloatOutBoyStateTransitionAction::None,
+        RunningFaultOutcome::None if state_engage => FloatOutBoyStateTransitionAction::Engage,
+        RunningFaultOutcome::None if ready_flywheel_stop => {
+            FloatOutBoyStateTransitionAction::RestoreFlywheel
+        }
+        RunningFaultOutcome::None => FloatOutBoyStateTransitionAction::None,
     }
 }
 

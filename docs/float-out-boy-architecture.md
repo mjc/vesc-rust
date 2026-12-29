@@ -74,10 +74,11 @@ IMU callbacks. Each takes the state lock independently.
   than 100 ms old, updates the balance filter, applies motor output and offers
   the recorder a sample while holding the lock.
 - Aux takes a [frame snapshot](../crates/float-out-boy/src/package/state/internal_leds.rs),
-  renders outside the lock and publishes strip status. It then checks ride
-  state. A backup requires more than 200 m since the baseline and a board
-  outside Running. Failed writes leave the baseline intact and block retries
-  for five seconds. The motor configuration refresh has its own 500 ms timer.
+  renders outside the lock and publishes strip status. Aux checks its local
+  distance and retry time before taking the lock to check ride state. Backup
+  requires more than 200 m since the baseline and a board outside Running.
+  Failed writes leave the baseline intact and block retries for five seconds.
+  The motor configuration refresh has its own 500 ms timer.
 
 The [fixed-rate scheduler](../crates/vescpkg-rs/src/timer.rs) subtracts work
 time from the 2 ms main period and sleeps for at least one system tick.

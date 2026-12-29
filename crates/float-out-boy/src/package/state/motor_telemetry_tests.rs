@@ -243,42 +243,38 @@ fn auxiliary_tick_refreshes_only_motor_config_after_strict_half_second() {
         .with_duty_cycle_limit(DutyCycleLimit::new(Ratio::from_ratio_const(0.93)))
         .with_battery_cell_count(BatteryCellCount::try_new(18).expect("18s battery"));
     firmware.with_effects(|effects| {
-        let settings = effects.settings();
-        settings
+        effects
+            .settings()
             .set_input_current_max(InputCurrent::new(Current::from_amps(31.0)))
             .unwrap();
-        settings
+        effects
+            .settings()
             .set_input_current_min(InputCurrent::new(Current::from_amps(13.0)))
             .unwrap();
     });
+
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let initial_electrical_speed = state.all_data_payloads.electrical_speed();
     state.initialize_aux_odometer(OdometerMeters::from_meters(0));
-    let mut owner = super::FloatOutBoyInternalLedOwner::new();
-    let snapshot = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
-        &mut state,
+    assert!(!crate::package::threads::aux_motor_config_refresh_due(
         SystemInstant::from_ticks(5_000),
-    );
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.5, |_| {});
-    state.finish_internal_led_step(outcome);
-    assert!(!state.aux_backup_due(OdometerMeters::from_meters(0)));
-    assert!(!state.aux_motor_config_refresh_due(SystemInstant::from_ticks(5_000)));
+        SystemInstant::from_ticks(10_000),
+    ));
     assert_eq!(
         state.motor_config.motor_current_limits.positive(),
         MotorCurrentLimit::new(Current::ZERO)
     );
 
-    let snapshot = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
-        &mut state,
-        SystemInstant::from_ticks(5_001),
-    );
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.501, |_| {});
-    state.finish_internal_led_step(outcome);
-    assert!(!state.aux_backup_due(OdometerMeters::from_meters(0)));
-    let now = SystemInstant::from_ticks(5_001);
-    assert!(state.aux_motor_config_refresh_due(now));
-    let config = super::snapshot_motor_config(&firmware.telemetry(), firmware.settings());
-    state.finish_aux_motor_config_refresh(config, now);
+    let now = SystemInstant::from_ticks(10_001);
+    assert!(crate::package::threads::aux_motor_config_refresh_due(
+        SystemInstant::from_ticks(5_000),
+        now,
+    ));
+    state.refresh_aux_motor_config(super::snapshot_motor_config(
+        &firmware.telemetry(),
+        firmware.settings(),
+    ));
+
     assert_eq!(
         state.motor_config.motor_current_limits.positive(),
         MotorCurrentLimit::new(Current::from_amps(42.0))

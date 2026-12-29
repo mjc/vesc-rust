@@ -248,7 +248,7 @@ fn booster_command_decodes_nibbles_and_acknowledges_like_float_out_boy() {
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
     ));
-    state.refresh_config_runtime_state();
+    state.apply_config_runtime_state();
     let mut now = || SystemInstant::from_ticks(0);
     let mut reply = |_bytes: &[u8]| true;
 
@@ -292,7 +292,7 @@ fn booster_command_rejects_wrong_payload_length_without_alerting() {
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
     ));
-    state.refresh_config_runtime_state();
+    state.apply_config_runtime_state();
     let before = state.serialized_config;
     let mut now = || SystemInstant::from_ticks(0);
     let mut reply = |_bytes: &[u8]| true;
@@ -321,7 +321,7 @@ fn runtime_tune_applies_all_three_float_out_boy_blocks_and_long_acknowledgement(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
     ));
-    state.refresh_config_runtime_state();
+    state.apply_config_runtime_state();
     let balance_filter_before_tune = state.balance_filter;
     let mut now = || SystemInstant::from_ticks(0);
     let mut reply = |_bytes: &[u8]| true;
@@ -502,7 +502,7 @@ fn runtime_tune_preserves_float_out_boy_progressive_payload_lengths() {
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
     ));
-    state.refresh_config_runtime_state();
+    state.apply_config_runtime_state();
     let original = state.serialized_config;
     let mut now = || SystemInstant::from_ticks(0);
     let mut reply = |_bytes: &[u8]| true;
@@ -621,7 +621,7 @@ fn tilt_tune_applies_duty_settings_and_three_short_beeps() {
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
     ));
-    state.refresh_config_runtime_state();
+    state.apply_config_runtime_state();
     let mut now = || SystemInstant::from_ticks(0);
     let mut reply = |_bytes: &[u8]| true;
 
@@ -1126,7 +1126,6 @@ fn all_tune_commands_preserve_reloadable_config_and_avoid_led_hardware_teardown(
 #[cfg(not(target_arch = "arm"))]
 mod proptests {
     use super::*;
-    use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfigImage};
     use crate::package::callbacks::TuneCommand;
     use proptest::prelude::*;
 
@@ -1142,7 +1141,7 @@ mod proptests {
         #![proptest_config(proptest_config())]
 
         #[test]
-        fn tune_preparation_handles_arbitrary_payloads_for_each_command(
+        fn direct_tune_edits_keep_active_config_decodable_for_arbitrary_payloads(
             payload in prop::collection::vec(any::<u8>(), 0..=160),
             command_index in 0_usize..5,
         ) {
@@ -1153,14 +1152,14 @@ mod proptests {
                 3 => TuneCommand::Other,
                 _ => TuneCommand::Booster,
             };
-            let mut bytes = *FloatOutBoyConfigImage::defaults().as_bytes();
-            let _ = FloatOutBoyPackageState::prepare_tune_config(&mut bytes, command, &payload);
+            let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+            let _ = state.apply_tune_config(command, &payload, SystemInstant::from_ticks(1));
 
-            prop_assert_eq!(bytes.len(), FLOAT_OUT_BOY_CONFIG_LEN);
-            prop_assert_eq!(&bytes[..4], &[0x19, 0x1a, 0x6c, 0x1b]);
-            let decoded = FloatOutBoyConfigImage::from_serialized(&bytes);
-            prop_assert!(decoded.is_some(), "prepared tune image must remain decodable");
-            prop_assert!(decoded.expect("checked above").has_valid_startup_signature_and_semantics());
+            prop_assert_eq!(
+                &state.serialized_config.as_bytes()[..4],
+                &[0x19, 0x1a, 0x6c, 0x1b]
+            );
+            prop_assert!(state.serialized_config.has_valid_startup_signature_and_semantics());
         }
     }
 }

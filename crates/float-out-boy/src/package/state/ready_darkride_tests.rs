@@ -1,6 +1,5 @@
 use super::super::test_support::{
-    edit_config, sample_all_data_payloads_with_ride_state,
-    tick_float_out_boy_state_and_handle_packet,
+    edit_config, sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
 };
 use super::FloatOutBoyPackageState;
 use crate::protocol::{
@@ -41,16 +40,7 @@ fn app_data_ready_darkride_first_second_engages_without_roll_gate_like_float_out
     let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(ready_darkride_payloads());
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream READY darkride ignores roll during the first second after
@@ -67,16 +57,7 @@ fn app_data_ready_darkride_after_grace_engages_with_upside_down_roll_like_float_
     let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(ready_darkride_payloads());
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
-        &mut state,
-        lifecycle,
-        &telemetry.telemetry(),
-        &imu,
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream READY darkride engages after one second when roll is near
@@ -96,19 +77,14 @@ fn app_data_ready_darkride_reverse_stop_blocks_first_second_even_upside_down() {
             .ride_state()
             .with_stop_condition(FloatOutBoyStopCondition::ReverseStop),
     );
-    let packet = [
-        crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-    ];
 
     let mut within_grace = FloatOutBoyPackageState::new(payloads);
-    assert!(tick_float_out_boy_state_and_handle_packet(
+    tick_float_out_boy_state(
         &mut within_grace,
         SystemInstant::from_ticks(5_000),
         &telemetry.telemetry(),
         &telemetry.imu(),
-        &packet,
-    ));
+    );
     let within_ride_state = within_grace.all_data_payloads().ride_state();
     assert_eq!(within_ride_state.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(
@@ -117,13 +93,12 @@ fn app_data_ready_darkride_reverse_stop_blocks_first_second_even_upside_down() {
     );
 
     let mut after_grace = FloatOutBoyPackageState::new(payloads);
-    assert!(tick_float_out_boy_state_and_handle_packet(
+    tick_float_out_boy_state(
         &mut after_grace,
         SystemInstant::from_ticks(10_001),
         &telemetry.telemetry(),
         &telemetry.imu(),
-        &packet,
-    ));
+    );
     let after_ride_state = after_grace.all_data_payloads().ride_state();
     assert_eq!(after_ride_state.run_state(), FloatOutBoyRunState::Running);
     assert_eq!(
@@ -148,18 +123,14 @@ fn ready_darkride_disables_and_alerts_after_ten_seconds_like_float_out_boy() {
             crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
             true
         ));
-        state.refresh_config_runtime_state();
+        state.apply_config_runtime_state();
 
-        assert!(tick_float_out_boy_state_and_handle_packet(
+        tick_float_out_boy_state(
             &mut state,
             SystemInstant::from_ticks(ticks),
             &telemetry.telemetry(),
             &imu,
-            &[
-                crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-            ],
-        ));
+        );
 
         let ride_state = state.all_data_payloads().ride_state();
         assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
@@ -188,16 +159,12 @@ fn ready_darkride_timeout_prevents_same_tick_reactivation_like_float_out_boy() {
     });
     state.darkride.enable_for_test();
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
+    tick_float_out_boy_state(
         &mut state,
         SystemInstant::from_ticks(100_001),
         &telemetry.telemetry(),
         &telemetry.imu(),
-        &[
-            crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            crate::protocol::FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
-    ));
+    );
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);

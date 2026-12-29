@@ -1,6 +1,7 @@
 use super::super::test_support::{
     FloatOutBoyConfigTestBytes, FloatOutBoyFirmwareTestExt, output_alpha, run_stationary_imu_tick,
-    sample_all_data_payloads_with_ride_state, tick_float_out_boy_state_and_handle_packet,
+    sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
+    tick_float_out_boy_state_and_handle_packet,
 };
 use super::FloatOutBoyPackageState;
 use crate::protocol::{
@@ -270,16 +271,7 @@ fn running_limits_normal_current_from_motor_config_like_float_out_boy_loop() {
         });
         assert!(state.store_serialized_config(&config));
 
-        assert!(tick_float_out_boy_state_and_handle_packet(
-            &mut state,
-            lifecycle,
-            &telemetry.telemetry(),
-            &imu,
-            &[
-                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-            ],
-        ));
+        tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
         run_stationary_imu_tick(&mut state, Angle::ZERO);
 
         // Upstream `motor_data_update` caches `l_current_max` and

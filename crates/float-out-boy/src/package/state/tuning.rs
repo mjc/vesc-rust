@@ -1,8 +1,8 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
 use crate::config::{
-    FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyBalanceConfig as B, FloatOutBoyConfigEditor,
-    FloatOutBoyConfigImage as C, FloatOutBoyFaultConfig as F, FloatOutBoyFilterConfig as H,
-    FloatOutBoyMotorControlConfig as M, FloatOutBoyStartupConfig as S, reset_tune_defaults,
+    FloatOutBoyBalanceConfig as B, FloatOutBoyConfigEditor, FloatOutBoyConfigImage as C,
+    FloatOutBoyFaultConfig as F, FloatOutBoyFilterConfig as H, FloatOutBoyMotorControlConfig as M,
+    FloatOutBoyStartupConfig as S,
 };
 use crate::package::callbacks::TuneCommand;
 #[cfg(test)]
@@ -656,15 +656,6 @@ fn apply_flag_rules(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8], ru
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum PreparedTuneCommit {
-    Defaults,
-    Runtime { brake_tune: bool },
-    Tilt,
-    Other,
-    Booster,
-}
-
 #[expect(
     clippy::verbose_bit_mask,
     reason = "Keep the protocol's low-nibble sign test explicit."
@@ -912,66 +903,60 @@ fn edit_booster_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) -
 }
 
 impl FloatOutBoyPackageState {
-    pub(in crate::package) fn prepare_tune_config(
-        config: &mut [u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    pub(in crate::package) fn apply_tune_config(
+        &mut self,
         command: TuneCommand,
         payload: &[u8],
-    ) -> Option<PreparedTuneCommit> {
-        match command {
+        now: SystemInstant,
+    ) -> bool {
+        let brake_tune = match command {
             TuneCommand::Defaults => {
-                reset_tune_defaults(config);
-                Some(PreparedTuneCommit::Defaults)
+                self.serialized_config.reset_tune_defaults_in_place();
+                true
             }
             TuneCommand::Runtime => {
-                let mut editor = FloatOutBoyConfigEditor::from_bytes(config);
+                let mut editor = self.serialized_config.editor();
                 edit_primary_runtime_tune(&mut editor, payload);
                 edit_torque_runtime_tune(&mut editor, payload);
                 edit_brake_runtime_tune(&mut editor, payload);
                 edit_extended_runtime_tune(&mut editor, payload);
                 edit_full_res_runtime_tune(&mut editor, payload);
-                Some(PreparedTuneCommit::Runtime {
-                    brake_tune: payload.get(16).is_some(),
-                })
+                payload.get(16).is_some()
             }
             TuneCommand::Tilt => {
-                let mut editor = FloatOutBoyConfigEditor::from_bytes(config);
-                edit_tilt_tune(&mut editor, payload).then_some(PreparedTuneCommit::Tilt)
+                let mut editor = self.serialized_config.editor();
+                if !edit_tilt_tune(&mut editor, payload) {
+                    return false;
+                }
+                self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
+                return true;
             }
             TuneCommand::Other => {
-                let mut editor = FloatOutBoyConfigEditor::from_bytes(config);
-                edit_other_tune(&mut editor, payload).then_some(PreparedTuneCommit::Other)
+                let mut editor = self.serialized_config.editor();
+                if !edit_other_tune(&mut editor, payload) {
+                    return false;
+                }
+                self.reconfigure_active_config();
+                self.refresh_idle_epoch(now);
+                return true;
             }
             TuneCommand::Booster => {
-                let mut editor = FloatOutBoyConfigEditor::from_bytes(config);
-                edit_booster_tune(&mut editor, payload).then_some(PreparedTuneCommit::Booster)
+                let mut editor = self.serialized_config.editor();
+                if !edit_booster_tune(&mut editor, payload) {
+                    return false;
+                }
+                self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
+                return true;
             }
-        }
-    }
-
-    pub(in crate::package) fn commit_prepared_tune(
-        &mut self,
-        config: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
-        commit: PreparedTuneCommit,
-        now: SystemInstant,
-    ) {
-        self.serialized_config.copy_from_bytes(config);
-        if let PreparedTuneCommit::Runtime { brake_tune: true } = commit {
+        };
+        if command == TuneCommand::Runtime && brake_tune {
             self.alert_beeper(FloatOutBoyBeeperAlert::Long(1));
         }
-        match commit {
-            PreparedTuneCommit::Defaults
-            | PreparedTuneCommit::Runtime { .. }
-            | PreparedTuneCommit::Other => {
-                // Refloat `reconfigure(d)` updates filters/LED parameters in place
-                // without tearing down LED hardware DMA.
-                self.reconfigure_tune_config();
-                self.refresh_idle_epoch(now);
-            }
-            // Refloat `cmd_runtime_tune_tilt` and `cmd_booster` update config fields
-            // directly without calling `reconfigure(d)`.
-            PreparedTuneCommit::Tilt => self.alert_beeper(FloatOutBoyBeeperAlert::Short(3)),
-            PreparedTuneCommit::Booster => self.alert_beeper(FloatOutBoyBeeperAlert::Short(1)),
-        }
+        // Refloat `reconfigure(d)` updates filters/LED parameters in place without
+        // tearing down LED hardware DMA.
+        self.reconfigure_active_config();
+        self.refresh_idle_epoch(now);
+        true
     }
 }
 
