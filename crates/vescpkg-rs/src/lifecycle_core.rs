@@ -1,10 +1,15 @@
 //! Package lifecycle helpers built on binding traits.
 
 use crate::bindings::LbmBindings;
+#[cfg(all(test, feature = "test-support"))]
 use crate::extension::{ExtensionDescriptor, ExtensionRegistration, ExtensionRegistrationError};
+#[cfg(test)]
+use vescpkg_rs_sys::ExtensionHandler;
 use vescpkg_rs_sys::LbmValue;
-use vescpkg_rs_sys::{ExtensionHandler, NativeImage};
+#[cfg(all(test, feature = "test-support"))]
+use vescpkg_rs_sys::NativeImage;
 
+#[cfg(test)]
 #[expect(
     clippy::as_conversions,
     reason = "Rust provides no non-cast conversion from a function pointer to its code address"
@@ -25,7 +30,7 @@ impl<B: LbmBindings> LbmApi<B> {
     }
 
     /// Register one `LispBM` extension name and handler.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub fn register_extension(
         &self,
         name: crate::ExtensionName,
@@ -77,10 +82,12 @@ impl<B: LbmBindings> LbmApi<B> {
 }
 
 /// Package lifecycle controller that owns the shared `LispBM` API wrapper.
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) struct PackageLifecycle<B> {
     api: LbmApi<B>,
 }
 
+#[cfg(all(test, feature = "test-support"))]
 impl<B: LbmBindings> PackageLifecycle<B> {
     /// Construct a package lifecycle controller.
     pub fn new(bindings: B) -> Self {
@@ -90,7 +97,6 @@ impl<B: LbmBindings> PackageLifecycle<B> {
     }
 
     /// Register a validated extension descriptor with firmware.
-    #[cfg(test)]
     pub fn register_extension<S>(
         &self,
         descriptor: ExtensionDescriptor<S>,

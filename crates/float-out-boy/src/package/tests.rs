@@ -1,9 +1,10 @@
+use super::FloatOutBoyPackageState;
 use super::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
-use super::{FloatOutBoyPackageState, start};
-use crate::package::test_support::default_float_out_boy_config_bytes;
-use vescpkg_rs::SystemInstant;
-use vescpkg_rs::TickDuration;
-use vescpkg_rs::test_support::{FirmwareTest, is_package_state_installed};
+use crate::package::test_support::{
+    FloatOutBoyPackageTestExt, default_float_out_boy_config_bytes, stationary_imu_sample,
+};
+use vescpkg_rs::test_support::FirmwareTest;
+use vescpkg_rs::{Angle, PackageStopDisposition, SystemInstant, TickDuration};
 
 #[test]
 fn deadline_expires_only_after_the_last_allowed_tick() {
@@ -34,12 +35,17 @@ fn deadline_preserves_the_strict_boundary_across_wrap() {
 }
 
 #[test]
-fn start_rejects_missing_loader_before_spawning_or_registering() {
-    let _firmware = FirmwareTest::new();
-    let missing_loader = vescpkg_rs::test_support::package_start_without_loader();
+fn start_rejects_failed_aux_spawn_before_registering_extensions() {
+    let firmware = FirmwareTest::new();
+    firmware.fail_second_thread_spawn();
 
-    assert!(start(missing_loader).is_err());
-    assert!(!is_package_state_installed::<FloatOutBoyPackageState>());
+    assert!(
+        firmware
+            .start_package::<crate::FloatOutBoyPackage>()
+            .is_err()
+    );
+    assert_eq!(firmware.thread_spawn_count(), 2);
+    assert_eq!(firmware.registered_extension_count(), 0);
 }
 
 #[test]
@@ -49,9 +55,11 @@ fn start_installs_state_and_returns_ok_with_loader() {
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start float-out-boy");
 
-    assert!(package.is_state_installed());
-    assert!(package.stop());
-    assert!(!is_package_state_installed::<FloatOutBoyPackageState>());
+    assert_eq!(
+        package.get_custom_config(false),
+        default_float_out_boy_config_bytes().to_vec()
+    );
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -69,11 +77,7 @@ fn firmware_test_starts_and_steps_float_out_boy_workers_and_callbacks() {
         .expect("FOB aux worker");
 
     fw.advance_us(2_000);
-    assert!(
-        pkg.dispatch_imu_read(crate::package::test_support::stationary_imu_sample(
-            vescpkg_rs::Angle::ZERO
-        ))
-    );
+    assert!(pkg.dispatch_imu_read(stationary_imu_sample(Angle::ZERO)));
     assert!(main.step().is_some());
     assert!(aux.step().is_some());
 
@@ -83,7 +87,7 @@ fn firmware_test_starts_and_steps_float_out_boy_workers_and_callbacks() {
     let bytes = reply.as_bytes().expect("realtime response");
     assert_eq!(&bytes[..2], &[101, 31]);
     assert!(bytes.len() > 2, "realtime response has a payload");
-    assert!(pkg.stop());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -95,8 +99,7 @@ fn package_stops_after_aux_worker_with_active_leds_exits() {
         .expect("start FOB");
     let mut config = default_float_out_boy_config_bytes();
     config[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
-    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
-        .expect("package state");
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     {
         let _main = pkg
             .worker::<FloatOutBoyMainWorker>()
@@ -105,9 +108,8 @@ fn package_stops_after_aux_worker_with_active_leds_exits() {
             .worker::<FloatOutBoyAuxWorker>()
             .expect("FOB aux worker");
         assert!(aux.step().is_some());
-        pkg.with_state(|state| assert!(state.internal_leds_operational()))
-            .expect("package state");
+        assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
     }
 
-    assert!(pkg.stop());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 }

@@ -2,8 +2,9 @@
 //! Integration coverage for command reply ownership.
 
 use vescpkg_rs::{
-    CommandError, CommandReplyHandler, CommandReplyLease, PackageRuntimeState, PackageStateStore,
-    test_support::FirmwareTest,
+    CommandError, CommandReplyHandler, CommandReplyLease, Firmware, FirmwareEffects,
+    NoAppDataReply, PackageMutex, PackageStartContext, PackageStartError, PackageStopDisposition,
+    PayloadInit, VescPackage, test_support::FirmwareTest,
 };
 
 struct Handler;
@@ -13,14 +14,37 @@ impl CommandReplyHandler for Handler {
 }
 
 struct PackageState {
-    _lease: Option<CommandReplyLease<Handler>>,
+    _lease: PackageMutex<Option<CommandReplyLease<Handler>>>,
 }
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct CommandPackage;
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+impl VescPackage for CommandPackage {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let mut packet = [1_u8];
+        let lease = fw
+            .commands()
+            .process::<Handler>(&mut packet)
+            .expect("command reply callback");
+        payload.write_shared(PackageState {
+            _lease: PackageMutex::new(Some(lease)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -75,19 +99,10 @@ fn command_processing_rejects_empty_packets_without_claiming_the_reply_slot() {
 #[test]
 fn package_stop_releases_command_reply_state_before_next_registration() {
     let firmware = FirmwareTest::new();
-    let mut packet = [1_u8];
-    let lease = firmware
-        .commands()
-        .process::<Handler>(&mut packet)
-        .expect("command reply callback");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _lease: Some(lease),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let package = firmware
+        .start_package::<CommandPackage>()
+        .expect("start package with command reply callback");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let mut packet = [2_u8];
     let _reacquired = firmware

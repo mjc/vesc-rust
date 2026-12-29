@@ -5,116 +5,6 @@ These examples protect API boundaries that ordinary runtime tests cannot
 exercise. Each block checks one invariant so one remaining compiler error
 cannot hide a regression in another.
 
-Callback state must implement `PackageRuntimeState`:
-
-```compile_fail
-struct State;
-struct Callback;
-
-impl vescpkg_rs::AppDataHandler for Callback {
-    type State = State;
-
-    fn handle(
-        _context: &mut vescpkg_rs::StatefulCallbackContext<'_, Self::State>,
-        _packet: vescpkg_rs::AppDataPacket<'_>,
-        _reply: &mut vescpkg_rs::AppDataReply<'_>,
-    ) {
-    }
-}
-```
-
-Package-state references cannot escape a callback state phase:
-
-```compile_fail
-use vescpkg_rs::{
-    PackageRuntimeState, PackageStateStore, StatefulCallbackContext,
-};
-
-struct State;
-
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-fn escape_state<'a>(
-    context: &'a mut StatefulCallbackContext<'_, State>,
-) -> &'a State {
-    context.with_state(|state| state)
-}
-```
-
-```compile_fail
-use vescpkg_rs::{
-    PackageRuntimeState, PackageStateStore, StatefulCallbackContext,
-};
-
-struct State {
-    count: u32,
-}
-
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-fn escape_state_mut<'a>(
-    context: &'a mut StatefulCallbackContext<'_, State>,
-) -> &'a mut State {
-    context.with_state_mut(|state| state)
-}
-```
-
-```compile_fail
-use vescpkg_rs::{
-    PackageRuntimeState, PackageStateStore, StatefulCallbackContext,
-};
-
-struct State {
-    count: u32,
-}
-
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-fn mutate_in_shared_phase(context: &mut StatefulCallbackContext<'_, State>) {
-    context.with_state(|state| state.count += 1);
-}
-```
-
-Only SDK callback trampolines can begin a callback context:
-
-```compile_fail
-use vescpkg_rs::{
-    PackageRuntimeState, PackageStateAccess, PackageStateStore, StatefulCallbackContext,
-};
-
-struct State;
-
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-let mut store = PackageStateStore::<State>::new();
-let access = PackageStateAccess::runtime(&mut store);
-let _ = StatefulCallbackContext::begin(&access);
-```
-
 Custom EEPROM access requires an SDK-issued firmware-effect phase:
 
 ```compile_fail
@@ -172,182 +62,16 @@ Firmware-effect permission cannot be constructed by package code:
 let _ = vescpkg_rs::FirmwareEffects { _private: () };
 ```
 
-Firmware-effect permission cannot escape an effect phase:
-
 ```compile_fail
-fn escape_effects(
-    ctx: &mut vescpkg_rs::StatelessThreadContext,
-) -> &vescpkg_rs::FirmwareEffects {
-    ctx.with_effects(|effects| effects)
-}
+let _ = vescpkg_rs::FirmwareEffects::new();
 ```
 
-An effect phase cannot be nested inside a callback state phase:
-
 ```compile_fail
-use vescpkg_rs::{
-    AppDataHandler, AppDataPacket, AppDataReply, PackageRuntimeState,
-    PackageStateStore, StatefulCallbackContext,
-};
-
-struct State;
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-struct Callback;
-
-impl AppDataHandler for Callback {
-    type State = State;
-
-    fn handle(
-        context: &mut StatefulCallbackContext<'_, State>,
-        _packet: AppDataPacket<'_>,
-        _reply: &mut AppDataReply<'_>,
-    ) {
-        context.with_state(|_| context.with_effects(|_| ()));
-    }
-}
+let _ = vescpkg_rs::sync::NoSlowIo::new();
 ```
 
-A callback state phase cannot be nested inside an effect phase:
-
 ```compile_fail
-use vescpkg_rs::{
-    AppDataHandler, AppDataPacket, AppDataReply, PackageRuntimeState,
-    PackageStateStore, StatefulCallbackContext,
-};
-
-struct State;
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-struct Callback;
-
-impl AppDataHandler for Callback {
-    type State = State;
-
-    fn handle(
-        context: &mut StatefulCallbackContext<'_, State>,
-        _packet: AppDataPacket<'_>,
-        _reply: &mut AppDataReply<'_>,
-    ) {
-        context.with_effects(|_| context.with_state(|_| ()));
-    }
-}
-```
-
-A thread effect phase cannot be nested inside a mutable state phase:
-
-```compile_fail
-use vescpkg_rs::{
-    FirmwareThread, PackageRuntimeState, PackageStateStore, ThreadContext,
-};
-
-struct State;
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-#[derive(Default)]
-struct Thread;
-
-impl FirmwareThread for Thread {
-    type State = State;
-
-    fn run(self, context: &mut ThreadContext<State>) {
-        let _ = context.with_state_mut(|_| context.with_effects(|_| ()));
-    }
-}
-```
-
-A thread mutable state phase cannot be nested inside an effect phase:
-
-```compile_fail
-use vescpkg_rs::{
-    FirmwareThread, PackageRuntimeState, PackageStateStore, ThreadContext,
-};
-
-struct State;
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-#[derive(Default)]
-struct Thread;
-
-impl FirmwareThread for Thread {
-    type State = State;
-
-    fn run(self, context: &mut ThreadContext<State>) {
-        context.with_effects(|_| {
-            let _ = context.with_state_mut(|_| ());
-        });
-    }
-}
-```
-
-A startup effect phase cannot be nested inside a mutable state phase:
-
-```compile_fail
-use vescpkg_rs::{
-    PackageRuntimeState, PackageStateStore, StatefulPackageStart,
-};
-
-struct State;
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-fn nested(start: &mut StatefulPackageStart<'_, State>) {
-    let _ = start.with_runtime_state_mut(|_| {
-        start.with_effects(|_| ());
-    });
-}
-```
-
-A startup mutable state phase cannot be nested inside an effect phase:
-
-```compile_fail
-use vescpkg_rs::{
-    PackageRuntimeState, PackageStateStore, StatefulPackageStart,
-};
-
-struct State;
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-fn nested(start: &mut StatefulPackageStart<'_, State>) {
-    start.with_effects(|_| {
-        let _ = start.with_runtime_state_mut(|_| ());
-    });
-}
+let _ = vescpkg_rs::sync::NoSlowIo { _private: () };
 ```
 
 Macro implementation traits are not available at the package-author root:
@@ -372,26 +96,10 @@ fn send_app_data(firmware: &vescpkg_rs::Firmware) {
 }
 ```
 
-App-data reply storage is runtime-owned:
-
-```compile_fail
-let _ = vescpkg_rs::AppDataResponse::new();
-```
-
-```compile_fail
-use vescpkg_rs::AppDataReplyBuffer;
-```
+App-data reply writers remain callback-scoped:
 
 ```compile_fail
 let _ = vescpkg_rs::AppDataReply::new();
-```
-
-```compile_fail
-use vescpkg_rs::PackageCustomConfigCallback;
-```
-
-```compile_fail
-use vescpkg_rs::PackageImuReadCallback;
 ```
 
 Macro implementation traits require an unsafe implementation:
@@ -406,22 +114,6 @@ impl PackageAppDataCallback for Callback {
         0
     }
 }
-```
-
-Firmware fallback state access remains internal:
-
-```compile_fail
-use core::ptr::NonNull;
-use vescpkg_rs::{PackageStateAccess, PackageStateStore};
-
-struct State;
-
-unsafe fn firmware_state() -> Option<NonNull<State>> {
-    None
-}
-
-let runtime = PackageStateStore::new();
-let _ = unsafe { PackageStateAccess::with_firmware_fallback(&runtime, firmware_state) };
 ```
 
 IMU acceleration and angular-rate vectors are not interchangeable:
@@ -549,14 +241,6 @@ use vescpkg_rs::{BrakeCurrent, Current, MotorCurrent};
 fn set_brake_current(_: BrakeCurrent) {}
 
 set_brake_current(MotorCurrent::new(Current::from_amps(1.0)));
-```
-
-Package runtime state must be `Send`:
-
-```compile_fail
-use std::rc::Rc;
-
-static STATE: vescpkg_rs::PackageStateStore<Rc<()>> = vescpkg_rs::PackageStateStore::new();
 ```
 
 Non-zero firmware tokens do not implement `Default`:
@@ -773,64 +457,6 @@ requires_default::<vescpkg_rs::Firmware>();
 let _ = vescpkg_rs::FirmwareCapabilities::new(vescpkg_rs::VescIfPresence::empty());
 ```
 
-`StatelessThreadContext` cannot be forged to bypass `FirmwareEffects` non-nesting:
-
-```compile_fail
-let mut ctx = vescpkg_rs::StatelessThreadContext::new();
-ctx.with_effects(|_| ());
-```
-
-```compile_fail
-fn requires_default<T: Default>() {}
-requires_default::<vescpkg_rs::StatelessThreadContext>();
-```
-
-Same-thread package-state access cannot be nested or invoked through a shared `static` store:
-
-```compile_fail
-use vescpkg_rs::{PackageRuntimeState, PackageStateStore, ThreadContext};
-
-struct State;
-static STATE: PackageStateStore<State> = PackageStateStore::new();
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE
-    }
-}
-
-fn nested(ctx: &mut ThreadContext<State>) {
-    let _ = ctx.with_state_mut(|_| {
-        let _ = ctx.with_state_mut(|_| ());
-    });
-}
-```
-
-```compile_fail
-static STATE: vescpkg_rs::PackageStateStore<u32> = vescpkg_rs::PackageStateStore::new();
-let _ = STATE.with_mut(|value| *value += 1);
-```
-
-```compile_fail
-let mut store = vescpkg_rs::PackageStateStore::<u32>::new();
-let _ = store.with_mut(|_| {
-    let _ = store.with_mut(|_| ());
-});
-```
-
-```compile_fail
-let mut store = vescpkg_rs::PackageStateStore::<u32>::new();
-let mut access = vescpkg_rs::PackageStateAccess::runtime(&mut store);
-let _ = access.with_mut(|_| {
-    let _ = access.with_mut(|_| ());
-});
-```
-
-```compile_fail
-fn requires_copy<T: Copy>() {}
-requires_copy::<vescpkg_rs::PackageStateAccess<'static, u32>>();
-```
-
 FOC audio sample buffers and terminal metadata require `'static` storage:
 
 ```compile_fail
@@ -871,164 +497,233 @@ fn local_metadata(terminal: Terminal) {
 }
 ```
 
-App-data callbacks cannot be detached from `PackageStart`:
-
-```compile_fail
-fn detach(start: &mut vescpkg_rs::PackageStart<'_>) {
-    let _ = start.app_data_callback();
-}
-```
-
-`FirmwareMutex<T>` and `FirmwareSemaphore` are `Send + Sync` when `T: Send`, while `!Send` values remain rejected and locked borrows cannot escape `with_lock`:
+`PackageMutex`, `Seqlock`, `SpscQueue`, and `FirmwareSemaphore` are `Send + Sync` when their contents allow it, while capability tokens are non-`Copy` single-owner handles:
 
 ```rust
-use vescpkg_rs::{FirmwareMutex, FirmwareSemaphore};
+use vescpkg_rs::sync::{
+    FirmwareSemaphore, PackageMutex, Seqlock, SpscQueue,
+};
+
+struct WriterTag;
+struct ProducerTag;
+struct ConsumerTag;
 
 fn requires_send_sync<T: Send + Sync>() {}
 
-requires_send_sync::<FirmwareMutex<u32>>();
+requires_send_sync::<PackageMutex<u32>>();
 requires_send_sync::<FirmwareSemaphore>();
+requires_send_sync::<Seqlock<u32, WriterTag>>();
+requires_send_sync::<SpscQueue<u32, 4, ProducerTag, ConsumerTag>>();
 ```
 
 ```compile_fail
 use std::rc::Rc;
-use vescpkg_rs::FirmwareMutex;
+use vescpkg_rs::sync::PackageMutex;
 
 fn requires_send<T: Send>() {}
 
-requires_send::<FirmwareMutex<Rc<u32>>>();
+requires_send::<PackageMutex<Rc<u32>>>();
 ```
 
 ```compile_fail
 use std::rc::Rc;
-use vescpkg_rs::FirmwareMutex;
+use vescpkg_rs::sync::PackageMutex;
 
 fn requires_sync<T: Sync>() {}
 
-requires_sync::<FirmwareMutex<Rc<u32>>>();
+requires_sync::<PackageMutex<Rc<u32>>>();
 ```
 
 ```compile_fail
-use vescpkg_rs::FirmwareMutex;
-
-fn escape_inner<'a>(mutex: &'a FirmwareMutex<u32>) -> &'a mut u32 {
-    mutex.with_lock(|value| value)
-}
+fn requires_copy<T: Copy>() {}
+requires_copy::<vescpkg_rs::sync::WriterPerm>();
 ```
 
 ```compile_fail
-use vescpkg_rs::FirmwareMutexGuard;
-```
-
-Blocking flash/backup operations require an SDK-issued firmware-effect phase, and lifetime-bound effect handles cannot escape `with_effects`:
-
-```compile_fail
-use vescpkg_rs::{Nvm, NvmOffset};
-
-fn read_without_effects(nvm: Nvm) {
-    let mut buf = [0_u8; 4];
-    let _ = nvm.read(NvmOffset::new(0), &mut buf);
-}
+fn requires_copy<T: Copy>() {}
+requires_copy::<vescpkg_rs::sync::ProducerPerm>();
 ```
 
 ```compile_fail
-use vescpkg_rs::FirmwareInputs;
-
-fn store_backup_without_effects(inputs: FirmwareInputs) {
-    let _ = inputs.store_backup();
-}
+fn requires_copy<T: Copy>() {}
+requires_copy::<vescpkg_rs::sync::ConsumerPerm>();
 ```
 
 ```compile_fail
-fn escape_eeprom(ctx: &mut vescpkg_rs::StatelessThreadContext) -> vescpkg_rs::Eeprom<'_> {
-    ctx.with_effects(|effects| effects.eeprom())
-}
+fn requires_clone<T: Clone>() {}
+requires_clone::<vescpkg_rs::sync::WriterPerm>();
 ```
 
 ```compile_fail
-fn escape_settings(ctx: &mut vescpkg_rs::StatelessThreadContext) -> vescpkg_rs::SettingsMut<'_> {
-    ctx.with_effects(|effects| effects.settings())
-}
+fn requires_clone<T: Clone>() {}
+requires_clone::<vescpkg_rs::sync::ProducerPerm>();
 ```
 
 ```compile_fail
-fn escape_nvm(ctx: &mut vescpkg_rs::StatelessThreadContext) -> vescpkg_rs::NvmEffects<'_> {
-    ctx.with_effects(|effects| effects.nvm())
+fn requires_clone<T: Clone>() {}
+requires_clone::<vescpkg_rs::sync::ConsumerPerm>();
+```
+
+Slow blocking I/O (`eeprom`, `nvm`, `settings`) cannot be invoked while a `PackageMutex` is held:
+
+```compile_fail
+use vescpkg_rs::FirmwareEffects;
+use vescpkg_rs::sync::PackageMutex;
+
+fn eeprom_during_lock(mutex: &PackageMutex<u32>, io: &mut FirmwareEffects) {
+    mutex.with_lock(io, |_| {
+        let _ = io.eeprom();
+    });
 }
 ```
 
 ```compile_fail
-fn escape_inputs(ctx: &mut vescpkg_rs::StatelessThreadContext) -> vescpkg_rs::InputsEffects<'_> {
-    ctx.with_effects(|effects| effects.inputs())
-}
-```
+use vescpkg_rs::FirmwareEffects;
+use vescpkg_rs::sync::PackageMutex;
 
-`StatefulPackageStart` enforces matching runtime state types at compile time and `PackageStart` does not expose state-backed operations before installation:
-
-```compile_fail
-use vescpkg_rs::PackageStart;
-
-fn access_before_install(start: &mut PackageStart<'_>) {
-    let _ = start.with_runtime_state(|_| ());
+fn nvm_during_lock(mutex: &PackageMutex<u32>, io: &mut FirmwareEffects) {
+    mutex.with_lock(io, |_| {
+        let _ = io.nvm();
+    });
 }
 ```
 
 ```compile_fail
-use vescpkg_rs::{
-    ExtensionDescriptor, PackageRuntimeState, PackageStateStore, StatefulLbmExtension,
-    StatefulPackageStart, extension_name,
-};
+use vescpkg_rs::FirmwareEffects;
+use vescpkg_rs::sync::PackageMutex;
 
-struct StateA;
-struct StateB;
-static STATE_A: PackageStateStore<StateA> = PackageStateStore::new();
-static STATE_B: PackageStateStore<StateB> = PackageStateStore::new();
-
-impl PackageRuntimeState for StateA {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE_A
-    }
-}
-impl PackageRuntimeState for StateB {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &STATE_B
-    }
-}
-
-struct ExtB;
-impl StatefulLbmExtension for ExtB {
-    type State = StateB;
-
-    fn call(_: &mut StateB, _: vescpkg_rs::LispArgs<'_>) -> vescpkg_rs::LispValue {
-        vescpkg_rs::LispValue::nil()
-    }
-}
-
-fn mismatched_extension(start: &mut StatefulPackageStart<'_, StateA>) {
-    let desc = ExtensionDescriptor::stateful::<ExtB>(extension_name!("ext-b"));
-    let _ = start.register_extensions([desc]);
+fn settings_during_lock(mutex: &PackageMutex<u32>, io: &mut FirmwareEffects) {
+    mutex.with_lock(io, |_| {
+        let _ = io.settings();
+    });
 }
 ```
 
-`spawn_threads` enforces the 20-thread package limit at compile time:
+`SlowIo` is the public name of the same `FirmwareEffects` permission, so a `SlowIo` borrow cannot be used inside a `PackageMutex` critical section either:
 
 ```compile_fail
-use vescpkg_rs::{
-    StatelessFirmwareThread, StatelessThreadContext, StatefulPackageStart, ThreadSpec, thread_name,
-};
+use vescpkg_rs::SlowIo;
+use vescpkg_rs::sync::PackageMutex;
 
-#[derive(Default)]
-struct Worker;
-impl StatelessFirmwareThread for Worker {
-    fn run(self, _ctx: &mut StatelessThreadContext) {}
+fn slow_io_during_lock(mutex: &PackageMutex<u32>, io: &mut SlowIo) {
+    mutex.with_lock(io, |_| {
+        let _ = io.nvm();
+    });
 }
+```
 
-fn too_many_threads(start: &mut StatefulPackageStart<'_, ()>) {
-    let specs = [ThreadSpec::stateless::<Worker, 1024>(thread_name!("w")); 21];
-    let _ = start.spawn_threads(specs);
+A `PackageMutex` critical section cannot be nested inside another critical section using the same `FirmwareEffects` token:
+
+```compile_fail
+use vescpkg_rs::FirmwareEffects;
+use vescpkg_rs::sync::PackageMutex;
+
+fn nested_lock(
+    outer: &PackageMutex<u32>,
+    inner: &PackageMutex<u32>,
+    io: &mut FirmwareEffects,
+) {
+    outer.with_lock(io, |_| {
+        inner.with_lock(io, |_| ());
+    });
 }
+```
 
-let _: fn(&mut StatefulPackageStart<'_, ()>) = too_many_threads;
+A `NoSlowIo` token cannot be reused inside a nested `PackageMutex` critical section:
+
+```compile_fail
+use vescpkg_rs::sync::{NoSlowIo, PackageMutex};
+
+fn nested_no_slow_io(
+    outer: &PackageMutex<u32>,
+    inner: &PackageMutex<u32>,
+    token: &mut NoSlowIo,
+) {
+    outer.with_lock(token, |_| {
+        inner.with_lock(token, |_| ());
+    });
+}
+```
+
+Lock tokens are single-owner capabilities, so neither `NoSlowIo` nor `FirmwareEffects` can be copied or cloned:
+
+```compile_fail
+fn requires_copy<T: Copy>() {}
+requires_copy::<vescpkg_rs::sync::NoSlowIo>();
+```
+
+```compile_fail
+fn requires_clone<T: Clone>() {}
+requires_clone::<vescpkg_rs::sync::NoSlowIo>();
+```
+
+```compile_fail
+fn requires_copy<T: Copy>() {}
+requires_copy::<vescpkg_rs::FirmwareEffects>();
+```
+
+```compile_fail
+fn requires_clone<T: Clone>() {}
+requires_clone::<vescpkg_rs::FirmwareEffects>();
+```
+
+A `WriterPerm` only authorizes writes to its matching `Seqlock` tag:
+
+```compile_fail
+use vescpkg_rs::sync::{Seqlock, WriterPerm};
+
+struct RightTag;
+struct WrongTag;
+
+fn wrong_writer(
+    lock: &Seqlock<u32, RightTag>,
+    perm: &mut WriterPerm<WrongTag>,
+) {
+    lock.write(perm, 1);
+}
+```
+
+A `ProducerPerm` only authorizes pushes to its matching `SpscQueue` producer tag, and a `ConsumerPerm` only authorizes pops for its matching consumer tag:
+
+```compile_fail
+use vescpkg_rs::sync::{ProducerPerm, SpscQueue};
+
+struct RightTag;
+struct WrongTag;
+
+fn wrong_producer(
+    queue: &SpscQueue<u32, 4, RightTag, ()>,
+    tx: &mut ProducerPerm<WrongTag>,
+) {
+    let _ = queue.push(tx, 1);
+}
+```
+
+```compile_fail
+use vescpkg_rs::sync::{ConsumerPerm, SpscQueue};
+
+struct RightTag;
+struct WrongTag;
+
+fn wrong_consumer(
+    queue: &SpscQueue<u32, 4, (), RightTag>,
+    rx: &mut ConsumerPerm<WrongTag>,
+) -> Option<u32> {
+    queue.pop(rx)
+}
+```
+
+A locked borrow cannot escape `PackageMutex::with_lock`:
+
+```compile_fail
+use vescpkg_rs::sync::{LockToken, PackageMutex};
+
+fn escape_inner<'a>(
+    mutex: &'a PackageMutex<u32>,
+    token: &mut impl LockToken,
+) -> &'a mut u32 {
+    mutex.with_lock(token, |value| value)
+}
 ```
 
 `Firmware` subsystem accessors return concrete `Copy` handles:

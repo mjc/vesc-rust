@@ -1,13 +1,12 @@
 use super::*;
 
 #[test]
-fn boot_in_place_initializes_armed_ride_state() {
-    use alloc::boxed::Box;
+fn boot_initializes_armed_ride_state() {
     use vescpkg_rs::pin_init::PtrPinWith;
-
-    let session = *core::pin::Pin::into_inner(
-        Box::pin_with(Session::boot_in_place()).expect("infallible initializer"),
+    let mut session = *core::pin::Pin::into_inner(
+        alloc::boxed::Box::pin_with(Session::init_in_place()).expect("infallible initializer"),
     );
+    session.attach_recorder(None).expect("attach heap trace");
     assert!(session.is_armed());
     assert!(session.is_ride());
     assert_eq!(session.control.stage(), 1);

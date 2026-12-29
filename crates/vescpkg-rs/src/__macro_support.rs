@@ -75,26 +75,65 @@ macro_rules! __vescpkg_stack_audit_record {
     };
 }
 
-/// Build package state access from a macro-generated firmware lookup.
-///
-/// # Safety
-///
-/// `firmware_state` must return the live state installed in `runtime`, and that state must
-/// remain valid for the duration of each callback.
+/// Convert an IMU read callback function pointer into its package-local address.
 #[doc(hidden)]
-pub const unsafe fn __package_state_access<T: Send + 'static>(
-    runtime: &crate::PackageStateStore<T>,
-    firmware_state: unsafe fn() -> Option<core::ptr::NonNull<T>>,
-) -> crate::PackageStateAccess<'_, T> {
-    // SAFETY: this hook forwards the macro-generated lookup contract unchanged.
-    unsafe { crate::PackageStateAccess::with_firmware_fallback(runtime, firmware_state) }
+#[must_use]
+#[expect(
+    clippy::as_conversions,
+    reason = "Rust provides no non-cast conversion from a function pointer to its code address"
+)]
+pub fn __imu_read_addr(func: crate::ffi::ImuReadCallback) -> usize {
+    func as usize
 }
 
-pub use crate::firmware::__firmware_package_state_ptr;
-pub use crate::firmware::app_data_handler;
-pub use crate::firmware::{PackageAppDataCallback, PackageCustomConfigCallback};
-pub use crate::imu::{PackageImuReadCallback, imu_read_callback};
-pub use crate::init::__package_start_from_raw;
+/// Convert an app-data callback function pointer into its package-local address.
+#[doc(hidden)]
+#[must_use]
+#[expect(
+    clippy::as_conversions,
+    reason = "Rust provides no non-cast conversion from a function pointer to its code address"
+)]
+pub fn __app_data_addr(func: crate::ffi::AppDataHandler) -> usize {
+    func as usize
+}
+
+/// Convert a custom-config getter function pointer into its package-local address.
+#[doc(hidden)]
+#[must_use]
+#[expect(
+    clippy::as_conversions,
+    reason = "Rust provides no non-cast conversion from a function pointer to its code address"
+)]
+pub fn __custom_config_get_addr(func: crate::ffi::CustomConfigGet) -> usize {
+    func as usize
+}
+
+/// Convert a custom-config setter function pointer into its package-local address.
+#[doc(hidden)]
+#[must_use]
+#[expect(
+    clippy::as_conversions,
+    reason = "Rust provides no non-cast conversion from a function pointer to its code address"
+)]
+pub fn __custom_config_set_addr(func: crate::ffi::CustomConfigSet) -> usize {
+    func as usize
+}
+
+/// Convert a custom-config XML getter function pointer into its package-local address.
+#[doc(hidden)]
+#[must_use]
+#[expect(
+    clippy::as_conversions,
+    reason = "Rust provides no non-cast conversion from a function pointer to its code address"
+)]
+pub fn __custom_config_xml_addr(func: crate::ffi::CustomConfigXml) -> usize {
+    func as usize
+}
+
+pub use crate::init::{
+    PackageTrampolines, dispatch_app_data, dispatch_custom_config_get, dispatch_custom_config_set,
+    dispatch_custom_config_xml, dispatch_imu_read, run_package_init,
+};
 pub use crate::types::loader::{LoaderInfo, PackageProgramAddress};
 
 /// Drop guard that drops an already-initialized struct field if a later field

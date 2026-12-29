@@ -3,16 +3,31 @@
 //! Integration coverage for leased GPIO access.
 
 use vescpkg_rs::{
-    DigitalOutputLevel, DigitalPin, GpioError, GpioMode, PackageRuntimeState, PackageStateStore,
+    DigitalOutputLevel, DigitalPin, Firmware, FirmwareEffects, GpioError, GpioMode, NoAppDataReply,
+    PackageStartContext, PackageStartError, PackageStopDisposition, PayloadInit, VescPackage,
 };
 
-struct PackageState;
+struct GpioPackage;
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+impl VescPackage for GpioPackage {
+    type Shared = ();
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(());
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -113,12 +128,10 @@ fn package_stop_invalidates_retained_gpio_leases() {
     let retained_analog = gpio
         .acquire_analog(vescpkg_rs::AnalogPin::ADC1)
         .expect("retained analog lease");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState)
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let package = firmware
+        .start_package::<GpioPackage>()
+        .expect("start GPIO package");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let replacement = gpio
         .acquire_digital(DigitalPin::HW_2)

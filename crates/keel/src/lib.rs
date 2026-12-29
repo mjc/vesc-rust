@@ -76,23 +76,58 @@ pub(crate) const HANDTEST_CURRENT: Current = Handtest::CURRENT_LIMIT;
 
 /// Keel balance package.
 pub struct Keel;
-pub(crate) struct Panel;
-pub(crate) struct Sample;
+/// Keel app-data panel handler.
+pub struct Panel;
+pub use config_store::KeelCustomConfig;
+pub use sample_handoff::Sample;
 
-impl VescPackage for Keel {
-    type State = Session;
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Session>, PackageStartError> {
-        startup::start_package(start)
+/// Shared package state used by firmware callbacks and the Keel worker.
+pub struct KeelShared {
+    pub(crate) session: vescpkg_rs::PackageMutex<Session>,
+}
+
+impl KeelShared {
+    pub(crate) fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>
+    {
+        vescpkg_rs::init_in_place!(KeelShared {
+            session: vescpkg_rs::PackageMutex::init_in_place(Session::init_in_place()),
+        })
+    }
+
+    pub(crate) fn with_session<R>(
+        &self,
+        token: &mut impl vescpkg_rs::LockToken,
+        f: impl FnOnce(&mut Session) -> R,
+    ) -> R {
+        self.session.with_lock(token, f)
     }
 }
 
-vescpkg_rs::vesc_package!(
-    Keel,
-    state = Session,
-    app_data = Panel,
-    imu_read = Sample,
-    custom_config = (config_store::KeelCustomConfig, 55),
-    library
-);
+impl VescPackage for Keel {
+    type Shared = KeelShared;
+    type Imu = Sample;
+    type AppData = Panel;
+    type AppDataReply = vescpkg_rs::AppDataReplyBuffer<511>;
+    type CustomConfig = config_store::KeelCustomConfig;
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<Self::StartTokens, PackageStartError> {
+        payload.init_shared_in_place(KeelShared::init_in_place());
+        payload.write_imu(Sample);
+        payload.write_app_data(Panel);
+        Ok(())
+    }
+
+    fn start(
+        ctx: &mut PackageStartContext<'_, Self>,
+        _tokens: Self::StartTokens,
+    ) -> Result<(), PackageStartError> {
+        startup::start_package(ctx)
+    }
+}
+
+vescpkg_rs::vesc_package!(Keel, library);

@@ -7,13 +7,14 @@ use vescpkg_rs::{
     AverageMosfetTemperature, AverageMotorTemperature, BatteryCellCount, BatteryLevel,
     BrakeCurrent, BrakeCurrentRelative, Charge, Current, CurrentRelative, DCurrent,
     DirectionalMotorCurrent, Distance, DutyCycle, DutyCycleLimit, ElectricalSpeed, Energy,
-    EnergyCounterReset, FirmwareFault, FirmwareFaultId, FirmwareFaultWireCode, HandbrakeCurrent,
-    HandbrakeRelative, InputCurrent, InputError, MosfetTemperature, MotorCommandError,
-    MotorCommandSession, MotorCurrent, MotorCurrentLimit, MotorReleaseOutcome, MotorSelection,
-    MotorSessionError, MotorTemperature, OdometerMeters, OpenLoopCurrent, OpenLoopPhase,
-    PackageStart, PackageStartError, PeakMosfetTemperature, PeakMotorTemperature, PidPosition,
-    PidPositionOffsetPersistence, PwmCallbackError, Ratio, Rpm, SignedRatio, SignedTripDistance,
-    Speed, StatefulPackageStart, TachometerReset, TachometerSteps, Temperature,
+    EnergyCounterReset, Firmware, FirmwareEffects, FirmwareFault, FirmwareFaultId,
+    FirmwareFaultWireCode, HandbrakeCurrent, HandbrakeRelative, InputCurrent, InputError,
+    MosfetTemperature, MotorCommandError, MotorCommandSession, MotorCurrent, MotorCurrentLimit,
+    MotorReleaseOutcome, MotorSelection, MotorSessionError, MotorTemperature, NoAppDataReply,
+    OdometerMeters, OpenLoopCurrent, OpenLoopPhase, PackageMutex, PackageStartContext,
+    PackageStartError, PackageStopDisposition, PayloadInit, PeakMosfetTemperature,
+    PeakMotorTemperature, PidPosition, PidPositionOffsetPersistence, PwmCallbackError, Ratio, Rpm,
+    SignedRatio, SignedTripDistance, Speed, TachometerReset, TachometerSteps, Temperature,
     TemperatureLimitEnd, TemperatureLimitStart, TotalMotorCurrent, TripDistance, VehicleSpeed,
     VescIfPresence, VescPackage, VescSeconds, WattHoursRemaining,
 };
@@ -924,28 +925,42 @@ fn motor_session_drop_cleans_up_on_handler_failure_and_unwind() {
     assert!(!firmware.shutdown_disabled());
 }
 
-#[derive(Default)]
 struct MotorSessionPackageState {
-    session: Option<MotorCommandSession>,
+    _session: PackageMutex<Option<MotorCommandSession>>,
 }
 
 struct MotorSessionPackage;
 
 impl VescPackage for MotorSessionPackage {
-    type State = MotorSessionPackageState;
+    type Shared = MotorSessionPackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        start.install_runtime_state(MotorSessionPackageState::default())
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let mut session = fw
+            .motor()
+            .begin_session(fw.inputs())
+            .expect("acquire motor session in package");
+        session
+            .set_current(MotorCurrent::new(Current::from_amps(5.0)))
+            .expect("apply motor current");
+        payload.write_shared(MotorSessionPackageState {
+            _session: PackageMutex::new(Some(session)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
-
-vescpkg_rs::vesc_package!(
-    MotorSessionPackage,
-    state = MotorSessionPackageState,
-    library
-);
 
 #[test]
 fn package_unload_drops_motor_session_and_restores_shutdown_inhibition() {
@@ -955,24 +970,13 @@ fn package_unload_drops_motor_session_and_restores_shutdown_inhibition() {
     let pkg = firmware
         .start_package::<MotorSessionPackage>()
         .expect("start motor package");
-    pkg.with_state_mut(|state| {
-        let mut session = firmware
-            .motor()
-            .begin_session(firmware.inputs())
-            .expect("acquire motor session in package");
-        session
-            .set_current(MotorCurrent::new(Current::from_amps(5.0)))
-            .expect("apply motor current");
-        state.session = Some(session);
-    })
-    .expect("state access");
 
     assert!(firmware.shutdown_disabled());
     assert_eq!(firmware.motor_release_count(), 0);
     let trace_while_active = motor_command_trace(&firmware);
     assert_eq!(trace_while_active, (1, 0, 0, 0, 0));
 
-    assert!(pkg.stop());
+    assert!(matches!(pkg.stop(), PackageStopDisposition::Drop));
     assert_eq!(firmware.motor_release_count(), 1);
     assert!(!firmware.shutdown_disabled());
     assert_eq!(motor_command_trace(&firmware), trace_while_active);

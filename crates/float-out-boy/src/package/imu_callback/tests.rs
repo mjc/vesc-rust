@@ -1,7 +1,7 @@
 use crate::package::FloatOutBoyPackageState;
-use crate::package::test_support::{balance_filter_with_pitch, board, edit_config};
+use crate::package::test_support::{balance_filter_with_pitch, board, edit_config, run_in_package};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
-use vescpkg_rs::test_support::{FirmwareTest, TestCallbackContext};
+use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
 
 fn pitch_rate_imu_sample() -> ImuReadSample {
@@ -54,11 +54,9 @@ fn imu_read_handler_updates_float_out_boy_balance_filter() {
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(5.0)));
     state.refresh_motor_config_runtime_state(&telemetry.telemetry(), telemetry.settings());
 
-    assert_eq!(
-        TestCallbackContext::new(&mut state)
-            .imu_read::<super::FloatOutBoyImuRead>(pitch_rate_imu_sample()),
-        1
-    );
+    assert!(run_in_package(&telemetry, &mut state, |package| {
+        package.dispatch_imu_read(pitch_rate_imu_sample())
+    }));
     assert_eq!(telemetry.current_command_count(), 1);
     assert!(!telemetry.commanded_current().current().is_zero());
 
@@ -75,8 +73,9 @@ fn imu_callback_state_update_feeds_normal_balance_pitch_like_float_out_boy_loop(
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
 
     let mut local = crate::package::state::MainLoopLocalState::for_state(&state);
-    TestCallbackContext::new(&mut state)
-        .imu_read::<super::FloatOutBoyImuRead>(pitch_rate_imu_sample());
+    assert!(run_in_package(&telemetry, &mut state, |package| {
+        package.dispatch_imu_read(pitch_rate_imu_sample())
+    }));
     state.refresh_runtime_state(
         &mut local,
         &telemetry.telemetry(),

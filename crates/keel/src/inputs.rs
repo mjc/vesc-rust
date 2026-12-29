@@ -1,6 +1,5 @@
 use super::{
-    Firmware, Frame, HANDTEST_CURRENT, Observation, Pads, Protection, Reading, Sample, Session,
-    StatefulCallbackContext,
+    Firmware, Frame, HANDTEST_CURRENT, KeelShared, Observation, Pads, Protection, Reading, Sample,
 };
 use keel_core::balance::Bounds;
 use keel_core::lifecycle::{
@@ -9,8 +8,8 @@ use keel_core::lifecycle::{
 };
 use vescpkg_rs::{
     Acceleration, AdcVoltage, AnalogPin, Angle, AngularVelocity, AttitudeEstimate, AttitudeStep,
-    CentripetalAttitude, Current, FirmwareImu, ImuReadHandler, ImuReadSample, ImuReadiness, Ratio,
-    Rpm, SignedRatio, Speed, Temperature, VescSeconds, Voltage,
+    CentripetalAttitude, Current, FirmwareImu, ImuReadHandler, ImuReadSample, ImuReadiness,
+    NoSlowIo, Ratio, Rpm, SignedRatio, Speed, Temperature, VescSeconds, Voltage,
 };
 
 const PAD_MIN_V: Voltage = Voltage::ZERO;
@@ -539,17 +538,21 @@ const fn check_protection(protection: Protection, contact: super::Motion) -> Res
     }
 }
 
-impl ImuReadHandler for Sample {
-    type State = Session;
-    fn read(ctx: &mut StatefulCallbackContext<'_, Session>, sample: ImuReadSample) {
-        let fw = ctx.firmware();
+impl ImuReadHandler<KeelShared> for Sample {
+    fn read(
+        &mut self,
+        shared: &KeelShared,
+        sample: ImuReadSample,
+        fw: &Firmware,
+        lock: &mut NoSlowIo,
+    ) {
         let start = fw.clock().high_res_now();
-        let (generation, acquired, snapshot) = ctx.with_state(|session| {
+        let (generation, acquired, snapshot) = shared.with_session(lock, |session| {
             let acquired = fw.clock().now();
             (session.generation, acquired, session.command_snapshot())
         });
-        let captured = Reading::capture(fw, sample, acquired);
-        ctx.with_state_mut(|session| {
+        let captured = Reading::capture(*fw, sample, acquired);
+        shared.with_session(lock, |session| {
             if session.generation == generation {
                 let reading = captured.assess(
                     &session.settings,

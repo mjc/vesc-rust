@@ -108,6 +108,7 @@ pub(super) fn refresh_config(
 pub(super) fn refresh(
     state: &mut FloatOutBoyPackageState,
     kinematics: &mut super::MotorKinematicsTracker,
+    motor_current_filter: &mut vescpkg_rs::BiquadLowPass,
     telemetry: &MotorRuntimeSnapshot,
     elapsed: vescpkg_rs::VescSeconds,
 ) {
@@ -123,9 +124,7 @@ pub(super) fn refresh(
     state.motor_duty_raw = motor_duty;
     let directional_current = telemetry.directional_motor_current;
     let filtered_current = DirectionalMotorCurrent::new(Current::from_amps(
-        state
-            .motor_current_filter
-            .process(directional_current.current().as_amps()),
+        motor_current_filter.process(directional_current.current().as_amps()),
     ));
     let electrical_speed = telemetry.electrical_speed;
     let motor_erpm = electrical_speed.rpm();
@@ -149,8 +148,12 @@ pub(super) fn refresh(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub(super) fn reconfigure_filters(state: &mut FloatOutBoyPackageState, frequency: SampleRate) {
-    state.motor_current_filter.configure(
+pub(super) fn reconfigure_filters(
+    state: &FloatOutBoyPackageState,
+    motor_current_filter: &mut vescpkg_rs::BiquadLowPass,
+    frequency: SampleRate,
+) {
+    motor_current_filter.configure(
         current_filter_frequency(state.serialized_config.motor_current_filter_frequency()),
         frequency,
         CURRENT_FILTER_Q,

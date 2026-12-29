@@ -20,7 +20,7 @@ fn send_flywheel(
     telemetry: &impl vescpkg_rs::MotorTelemetry,
     packet: &[u8],
 ) -> bool {
-    crate::package::test_support::dispatch(
+    crate::package::test_support::dispatch_with_telemetry(
         state,
         telemetry,
         &mut || {
@@ -515,11 +515,22 @@ fn flywheel_pitch_rate_projection_uses_raw_roll_before_calibration_offset() {
             template.magnetic_field(),
             template.period(),
         );
-        vescpkg_rs::test_support::TestCallbackContext::new(&mut state)
-            .imu_read::<FloatOutBoyImuRead>(sample);
-        let mut local = super::MainLoopLocalState::for_state(&state);
+        let (mut shared, perms) =
+            super::FloatOutBoyShared::from_state_with_imu_perms_for_test(state);
+        let mut imu_handler = FloatOutBoyImuRead::from_perms_for_test(perms);
+        let mut lock = vescpkg_rs::NoSlowIo::new_for_test();
+        vescpkg_rs::ImuReadHandler::read(
+            &mut imu_handler,
+            &shared,
+            sample,
+            firmware.firmware(),
+            &mut lock,
+        );
+        shared.sync_imu_into_state(&mut lock);
+        let state = shared.state_mut();
+        let mut local = super::MainLoopLocalState::for_state(state);
         assert!(!refresh_imu_and_finish_flywheel_restore(
-            &mut state,
+            state,
             &mut local,
             &firmware,
             SystemInstant::from_ticks(1),

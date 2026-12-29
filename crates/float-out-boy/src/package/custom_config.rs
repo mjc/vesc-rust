@@ -1,10 +1,9 @@
-use super::FloatOutBoyPackageState;
+use super::FloatOutBoyShared;
 use crate::config::{
     FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_XML, FLOAT_OUT_BOY_DEFAULT_CONFIG,
     FloatOutBoyConfigImage,
 };
-use vescpkg_rs::StatefulPackageStart;
-use vescpkg_rs::{ConfigBytes, ConfigXml};
+use vescpkg_rs::ConfigXml;
 
 /// Float Out Boy's typed custom-config callback set.
 ///
@@ -14,36 +13,49 @@ pub struct FloatOutBoyCustomConfig;
 
 // C map: this trait is the typed equivalent of `get_cfg`, `set_cfg`, and
 // `get_cfg_xml` in `third_party/float-out-boy/src/main.c:2334-2396`.
-impl vescpkg_rs::StatefulCustomConfigCallback<FLOAT_OUT_BOY_CONFIG_LEN>
-    for FloatOutBoyCustomConfig
-{
-    type State = FloatOutBoyPackageState;
+impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomConfig {
+    const LEN: usize = FLOAT_OUT_BOY_CONFIG_LEN;
     type Error = ();
 
     // C map: `get_cfg` serializes `data_float_out_boy_config` for the default request.
-    fn default_config() -> ConfigBytes<'static, FLOAT_OUT_BOY_CONFIG_LEN> {
-        ConfigBytes::new(&FLOAT_OUT_BOY_DEFAULT_CONFIG)
+    fn default_config() -> &'static [u8] {
+        &FLOAT_OUT_BOY_DEFAULT_CONFIG
     }
 
     // C map: `get_cfg` serializes active `d->float_conf` for the current request.
-    fn current_config(state: &Self::State) -> ConfigBytes<'_, FLOAT_OUT_BOY_CONFIG_LEN> {
-        ConfigBytes::new(state.serialized_config())
+    fn write_current_config(
+        shared: &FloatOutBoyShared,
+        out: &mut [u8],
+        _fw: &vescpkg_rs::Firmware,
+        lock: &mut vescpkg_rs::NoSlowIo,
+    ) -> usize {
+        shared.with_state(lock, |state| {
+            let bytes = state.serialized_config();
+            let Some(dst) = out.get_mut(..bytes.len()) else {
+                return 0;
+            };
+            for (slot, &byte) in dst.iter_mut().zip(bytes) {
+                *slot = byte;
+            }
+            bytes.len()
+        })
     }
 
     // C map: `set_cfg` in upstream validates/sanitizes, stores into `d->float_conf`,
     // and (in C) persists/reconfigures via EEPROM + `configure(d)`.
     fn set_config(
-        context: &mut vescpkg_rs::StatefulCallbackContext<'_, Self::State>,
-        config: ConfigBytes<'_, FLOAT_OUT_BOY_CONFIG_LEN>,
+        shared: &FloatOutBoyShared,
+        bytes: &[u8],
+        fw: &vescpkg_rs::Firmware,
+        io: &mut vescpkg_rs::FirmwareEffects,
     ) -> Result<(), Self::Error> {
         // VESC 6.06+ releases motor control during flash. Apply in RAM first and
         // defer persistence until the package has remained safely stopped.
         let mut candidate = FloatOutBoyConfigImage::from_raw_bytes([0; FLOAT_OUT_BOY_CONFIG_LEN]);
-        let bms = candidate.parse_into_staging(config.as_bytes()).ok_or(())?;
-        let firmware = context.firmware();
-        let pending = context.with_state_mut(|state| {
+        let bms = candidate.parse_into_staging(bytes).ok_or(())?;
+        let pending = shared.with_state_mut(io, |state| {
             state.prepare_custom_config(&mut candidate)?;
-            let now = firmware.clock().now();
+            let now = fw.clock().now();
             state.apply_settings(&candidate, bms);
             state.refresh_idle_epoch(now);
             let pending = state.begin_active_config_persistence(now);
@@ -53,7 +65,7 @@ impl vescpkg_rs::StatefulCustomConfigCallback<FLOAT_OUT_BOY_CONFIG_LEN>
             Ok(pending)
         })?;
         if pending.is_some() {
-            finish_config_change(context, pending, || firmware.clock().now());
+            finish_config_change(shared, io, pending, || fw.clock().now());
         }
         Ok(())
     }
@@ -67,42 +79,22 @@ impl vescpkg_rs::StatefulCustomConfigCallback<FLOAT_OUT_BOY_CONFIG_LEN>
 /// Complete an applied change outside the original state phase. A lock command
 /// can require migration and an alert even when the image needs no write.
 pub(super) fn finish_config_change(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut vescpkg_rs::FirmwareEffects,
     pending: Option<(FloatOutBoyConfigImage, vescpkg_rs::WriteToken)>,
     now: impl FnOnce() -> vescpkg_rs::SystemInstant,
 ) {
     let written = pending.map(|(config, token)| {
-        let stored =
-            context.with_effects(|effects| super::state::store_persisted_config(effects, &config));
+        let stored = super::state::store_persisted_config(io, &config);
         (token, stored)
     });
-    context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-    context.with_state_mut(|state| {
+    super::state::migrate_legacy_firmware_imu_settings(io);
+    shared.with_state_mut(io, |state| {
         if let Some((token, stored)) = written {
             state.finish_config_persistence(token, stored, now());
         }
         state.alert_after_configure();
     });
-}
-
-vescpkg_rs::firmware_stateful_custom_config_callbacks!(
-    FloatOutBoyCustomConfig,
-    FLOAT_OUT_BOY_CONFIG_LEN
-);
-
-/// Register Float Out Boy custom config and app data through the typed package API.
-///
-/// C map: upstream registers custom config followed by `on_command_received`
-/// at `third_party/float-out-boy/src/main.c:2455-2456`.
-#[cfg_attr(target_arch = "arm", inline(never))]
-pub(super) fn register_float_out_boy_callbacks(
-    start: &mut StatefulPackageStart<'_, FloatOutBoyPackageState>,
-) -> Result<(), vescpkg_rs::PackageStartError> {
-    start.register_callbacks::<
-        FloatOutBoyCustomConfig,
-        super::callbacks::FloatOutBoyAppData,
-        FLOAT_OUT_BOY_CONFIG_LEN,
-    >()
 }
 
 fn runtime_float_out_boy_config_xml() -> ConfigXml<'static> {

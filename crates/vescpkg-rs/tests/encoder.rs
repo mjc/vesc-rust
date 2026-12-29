@@ -3,8 +3,9 @@
 
 use core::ffi::CStr;
 use vescpkg_rs::{
-    Angle, EncoderHandler, EncoderRegistration, PackageRuntimeState, PackageStateStore,
-    test_support::FirmwareTest,
+    Angle, EncoderHandler, EncoderRegistration, Firmware, FirmwareEffects, NoAppDataReply,
+    PackageMutex, PackageStartContext, PackageStartError, PackageStopDisposition, PayloadInit,
+    VescPackage, test_support::FirmwareTest,
 };
 
 struct Handler;
@@ -22,14 +23,36 @@ impl EncoderHandler for Handler {
 }
 
 struct PackageState {
-    _registration: Option<EncoderRegistration<Handler>>,
+    _registration: PackageMutex<Option<EncoderRegistration<Handler>>>,
 }
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct EncoderPackage;
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+impl VescPackage for EncoderPackage {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let registration = fw
+            .encoder()
+            .register::<Handler>()
+            .expect("encoder callback");
+        payload.write_shared(PackageState {
+            _registration: PackageMutex::new(Some(registration)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -57,18 +80,10 @@ fn encoder_registration_reports_absent_optional_slots() {
 #[test]
 fn package_stop_releases_encoder_state_before_next_registration() {
     let firmware = FirmwareTest::new();
-    let registration = firmware
-        .encoder()
-        .register::<Handler>()
-        .expect("encoder callback");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _registration: Some(registration),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let package = firmware
+        .start_package::<EncoderPackage>()
+        .expect("start package with encoder callback");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let _reacquired = firmware
         .encoder()

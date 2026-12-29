@@ -347,8 +347,14 @@ impl FloatOutBoyPackageState {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn reconfigure_active_config(&mut self) {
         self.refresh_runtime_balance_loop_config();
-        self.refresh_balance_filter_config();
-        self.reconfigure_main_loop_filters(self.frequency_trackers.main.filter_frequency());
+        #[cfg(test)]
+        {
+            let filter = self.serialized_config.filter();
+            self.test_imu
+                .balance_filter
+                .configure(filter.mahony_kp(), filter.mahony_kp_roll());
+        }
+        self.reconfigure_main_loop_filters(self.main_frequency_tracker.filter_frequency());
     }
 
     fn record_persisted_config(
@@ -535,14 +541,6 @@ impl FloatOutBoyPackageState {
         vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
         self.alert_after_configure();
         true
-    }
-
-    pub(super) fn refresh_balance_filter_config(&mut self) {
-        // C map: `reconfigure(d)` refreshes Mahony filter gains through
-        // `balance_filter_configure` at `third_party/float-out-boy/src/main.c:154-160`.
-        let filter = self.serialized_config.filter();
-        self.balance_filter
-            .configure(filter.mahony_kp(), filter.mahony_kp_roll());
     }
 
     #[cfg(test)]

@@ -2,22 +2,19 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(target_arch = "arm")]
-use super::FirmwareRuntimeHeader;
 use super::yield_wait;
 
-/// Exclusive lock serializing runtime state and app-data reply buffer access.
+/// Exclusive lock serializing runtime and package synchronization access.
 ///
 /// # Firmware context contract
 ///
-/// All callers of `state_lock` and `app_data_reply_buffer_lock` execute in
-/// `ChibiOS` thread context (`init`/`stop` on the `LispBM` loader thread, spawned
-/// `FirmwareThread`s, `AppDataHandler` and `StatefulCustomConfigCallback` on
-/// VESC comm threads, `ImuReadHandler` on VESC's `imu_read` thread, and
-/// `StatefulLbmExtension` on the `LispBM` evaluator thread) and release locks in
-/// strict closure-scoped LIFO order. ISR-context callbacks such as
-/// `PwmCallbackHandler` are stateless and only read lock-free atomics in
-/// `CallbackFlags`.
+/// All callers execute in `ChibiOS` thread context (`init`/`stop` on the
+/// `LispBM` loader thread, spawned `FirmwareThread`s, `AppDataHandler` and
+/// `StatefulCustomConfigCallback` on VESC comm threads, `ImuReadHandler` on
+/// VESC's `imu_read` thread, and `StatefulLbmExtension` on the `LispBM`
+/// evaluator thread) and release locks in strict closure-scoped LIFO order.
+/// ISR-context callbacks such as `PwmCallbackHandler` are stateless and only
+/// read lock-free atomics in `CallbackFlags`.
 ///
 /// On ARM firmware this acquires a priority-inheriting `ChibiOS` mutex via
 /// `VESC_IF->mutex_create` / `mutex_lock` / `mutex_unlock` (preventing priority
@@ -25,10 +22,10 @@ use super::yield_wait;
 /// atomic spin-sleep (`vesc_sleep_us(1)`) if `mutex_create` is absent or OOM.
 /// On host builds it uses an atomic spinlock so cross-thread host tests get
 /// real mutual exclusion without perturbing `FirmwareTest`'s user-mutex counters.
-pub(super) struct RuntimeMutex {
+pub(crate) struct RuntimeMutex {
     #[cfg(any(test, target_arch = "arm"))]
     os_mutex: Option<NonNull<core::ffi::c_void>>,
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "arm")))]
     os_mutex_free: Option<unsafe fn(*mut core::ffi::c_void)>,
     pub(super) fallback_lock: AtomicBool,
 }
@@ -41,7 +38,7 @@ unsafe impl Send for RuntimeMutex {}
 // `Drop` runs only after exclusive ownership is reclaimed.
 unsafe impl Sync for RuntimeMutex {}
 
-pub(super) struct RuntimeMutexGuard<'a> {
+pub(crate) struct RuntimeMutexGuard<'a> {
     mutex: &'a RuntimeMutex,
 }
 
@@ -54,45 +51,6 @@ impl Drop for RuntimeMutexGuard<'_> {
         }
         #[cfg(not(target_arch = "arm"))]
         self.mutex.fallback_lock.store(false, Ordering::Release);
-    }
-}
-
-#[cfg(target_arch = "arm")]
-pub(super) struct HeaderStateLockGuard<'a> {
-    pub(super) header: &'a FirmwareRuntimeHeader,
-}
-
-#[cfg(target_arch = "arm")]
-impl Drop for HeaderStateLockGuard<'_> {
-    #[inline(never)]
-    fn drop(&mut self) {
-        // SAFETY: `HeaderStateLockGuard` is only constructed while holding a live
-        // `FirmwareLifecycleEntry` on `self.header`, so `payload` remains live
-        // and its offset-0 `RuntimePayloadMeta` holds the locked `state_lock`.
-        if let Some(meta) = unsafe { self.header.payload_meta() } {
-            // SAFETY: this guard locked `meta.state_lock` and releases it in LIFO order.
-            unsafe { meta.state_lock.unlock_raw() };
-        }
-    }
-}
-
-#[cfg(target_arch = "arm")]
-pub(super) struct HeaderEntryStateLockGuard<'a> {
-    pub(super) header: &'a FirmwareRuntimeHeader,
-}
-
-#[cfg(target_arch = "arm")]
-impl Drop for HeaderEntryStateLockGuard<'_> {
-    #[inline(never)]
-    fn drop(&mut self) {
-        // SAFETY: `HeaderEntryStateLockGuard` holds both a live lifecycle entry
-        // on `self.header` and `meta.state_lock`, so `payload` remains live
-        // until `leave()` runs below.
-        if let Some(meta) = unsafe { self.header.payload_meta() } {
-            // SAFETY: this guard locked `meta.state_lock` and releases it before leaving.
-            unsafe { meta.state_lock.unlock_raw() };
-        }
-        self.header.lifecycle.leave();
     }
 }
 
@@ -118,7 +76,7 @@ impl Drop for RuntimeMutex {
 
 impl RuntimeMutex {
     #[cfg(not(target_arch = "arm"))]
-    pub(super) const fn new_const() -> Self {
+    pub(crate) const fn new_const() -> Self {
         Self {
             #[cfg(test)]
             os_mutex: None,
@@ -129,7 +87,7 @@ impl RuntimeMutex {
     }
 
     #[cfg(any(test, target_arch = "arm"))]
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         #[cfg(target_arch = "arm")]
         // SAFETY: `mutex_create` takes no pointers and returns `None` or null when
         // unavailable or OOM, in which case `fallback_lock` is used instead.
@@ -139,8 +97,6 @@ impl RuntimeMutex {
         Self {
             #[cfg(any(test, target_arch = "arm"))]
             os_mutex,
-            #[cfg(all(test, target_arch = "arm"))]
-            os_mutex_free: None,
             #[cfg(all(test, not(target_arch = "arm")))]
             os_mutex_free,
             fallback_lock: AtomicBool::new(false),
@@ -165,6 +121,11 @@ impl RuntimeMutex {
         }
     }
 
+    /// Release a lock previously acquired with [`Self::lock_raw`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must currently hold this mutex and release locks in LIFO order.
     #[cfg(target_arch = "arm")]
     #[inline(never)]
     pub(super) unsafe fn unlock_raw(&self) {
@@ -179,7 +140,7 @@ impl RuntimeMutex {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(super) fn lock(&self) -> RuntimeMutexGuard<'_> {
+    pub(crate) fn lock(&self) -> RuntimeMutexGuard<'_> {
         #[cfg(target_arch = "arm")]
         {
             self.lock_raw();
@@ -210,19 +171,6 @@ pub(super) mod test_mutex_hooks {
 
     std::thread_local! {
         static HOOKS: Cell<Option<(CreateFn, FreeFn)>> = const { Cell::new(None) };
-    }
-
-    pub(in crate::runtime) struct Guard(Option<(CreateFn, FreeFn)>);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            HOOKS.with(|cell| cell.set(self.0));
-        }
-    }
-
-    pub(in crate::runtime) unsafe fn install(create_fn: CreateFn, free_fn: FreeFn) -> Guard {
-        let prev = HOOKS.with(|cell| cell.replace(Some((create_fn, free_fn))));
-        Guard(prev)
     }
 
     pub(in crate::runtime) fn create() -> (Option<NonNull<c_void>>, Option<FreeFn>) {

@@ -5,13 +5,14 @@
 //! internal LED DMA rendering remains a separate runtime slice.
 
 use super::FloatOutBoyPackageState;
+use super::FloatOutBoyShared;
 #[cfg(test)]
 use crate::leds::FloatOutBoyLedMode;
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyFootpadState,
     FloatOutBoyMode, FloatOutBoyPacket, FloatOutBoyRideState, FloatOutBoyRunState, degrees,
 };
-use vescpkg_rs::{Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext};
+use vescpkg_rs::{Angle, AppDataReply, DutyCycle, LockToken, MotorTelemetry};
 
 use refloat_protocol::{
     LCM_POLL_APP_HEADER, LcmBrightness, LcmDeviceInfo, LcmGetBattery, LcmLightInfo,
@@ -245,10 +246,11 @@ impl LcmPollSnapshot {
 // Keep response buffers off the common app-data dispatch frame.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn light_info(
-    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut impl LockToken,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let info = context.with_state(|state| {
+    let info = shared.with_state(io, |state| {
         if state.external_leds_enabled() {
             let [riding, idle, status] = state.lcm.brightness;
             LcmLightInfo::External {
@@ -270,15 +272,18 @@ pub(in crate::package) fn light_info(
         LcmLightInfo::Disabled => encoded_len,
         LcmLightInfo::External { .. } => bytes.len(),
     };
-    reply.write(bytes.get(..len).unwrap_or(&[])).is_ok()
+    reply.write_bytes(bytes.get(..len).unwrap_or(&[])).is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn device_info(
-    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut impl LockToken,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let name = context.with_state(|state| state.external_leds_enabled().then_some(state.lcm.name));
+    let name = shared.with_state(io, |state| {
+        state.external_leds_enabled().then_some(state.lcm.name)
+    });
     let mut packet =
         lcm_packet::<{ MAX_LCM_NAME_LENGTH + 2 }>(FloatOutBoyAppDataCommand::LcmDeviceInfo);
     if let Some(name) = name {
@@ -287,16 +292,16 @@ pub(in crate::package) fn device_info(
         packet.extend(info.name_bytes.get(..name_len).unwrap_or(&[]));
         packet.push(0);
     }
-    reply.write(packet.as_bytes()).is_ok()
+    reply.write_bytes(packet.as_bytes()).is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn battery(
-    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
     telemetry: &impl MotorTelemetry,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let message = if context.with_state(FloatOutBoyPackageState::external_leds_enabled) {
+    let message = if shared.runtime_flags().external_leds_enabled() {
         LcmGetBattery::Active(telemetry.battery_level().as_fraction())
     } else {
         LcmGetBattery::Disabled
@@ -305,7 +310,7 @@ pub(in crate::package) fn battery(
     let Ok(len) = encode_lcm_get_battery_app_data(message, &mut bytes) else {
         return false;
     };
-    reply.write(bytes.get(..len).unwrap_or(&[])).is_ok()
+    reply.write_bytes(bytes.get(..len).unwrap_or(&[])).is_ok()
 }
 
 pub(in crate::package) fn encode_lights_control_response(

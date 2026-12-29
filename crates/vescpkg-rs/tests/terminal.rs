@@ -2,8 +2,9 @@
 //! Integration coverage for terminal callback ownership.
 
 use vescpkg_rs::{
-    PackageRuntimeState, PackageStateStore, TerminalError, TerminalHandler, TerminalRegistration,
-    test_support::FirmwareTest,
+    Firmware, FirmwareEffects, NoAppDataReply, PackageMutex, PackageStartContext,
+    PackageStartError, PackageStopDisposition, PayloadInit, TerminalError, TerminalHandler,
+    TerminalRegistration, VescPackage, test_support::FirmwareTest,
 };
 
 struct Handler;
@@ -15,14 +16,36 @@ impl TerminalHandler for Handler {
 }
 
 struct PackageState {
-    _registration: Option<TerminalRegistration<Handler>>,
+    _registration: PackageMutex<Option<TerminalRegistration<Handler>>>,
 }
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct TerminalPackage;
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+impl VescPackage for TerminalPackage {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let registration = fw
+            .terminal()
+            .register::<Handler>(c"sdk", c"SDK command", c"arg")
+            .expect("terminal callback");
+        payload.write_shared(PackageState {
+            _registration: PackageMutex::new(Some(registration)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -56,18 +79,10 @@ fn terminal_registration_reports_absent_optional_slots() {
 #[test]
 fn package_stop_releases_terminal_state_before_next_registration() {
     let firmware = FirmwareTest::new();
-    let registration = firmware
-        .terminal()
-        .register::<Handler>(c"sdk", c"SDK command", c"arg")
-        .expect("terminal callback");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _registration: Some(registration),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let package = firmware
+        .start_package::<TerminalPackage>()
+        .expect("start package with terminal callback");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let _reacquired = firmware
         .terminal()

@@ -13,7 +13,7 @@
 
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 use core::sync::atomic::{AtomicBool, AtomicUsize};
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
+#[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Supported STM32F4 WS2812 output.
@@ -376,6 +376,50 @@ const fn peripheral_lease_mask(pin: OutputPin) -> u8 {
     }
 }
 
+#[cfg(all(target_arch = "arm", feature = "alloc"))]
+#[derive(Clone, Copy)]
+struct PeripheralLeases(&'static crate::runtime::CallbackFlags);
+
+#[cfg(not(target_arch = "arm"))]
+#[derive(Clone, Copy)]
+struct PeripheralLeases(&'static AtomicU8);
+
+#[cfg(all(target_arch = "arm", feature = "alloc"))]
+impl PeripheralLeases {
+    fn try_claim(self, mask: u8) -> bool {
+        self.0.try_claim_ws2812(mask)
+    }
+
+    fn release(self, mask: u8) {
+        self.0.release_ws2812(mask);
+    }
+}
+
+#[cfg(not(target_arch = "arm"))]
+impl PeripheralLeases {
+    fn try_claim(self, mask: u8) -> bool {
+        let mut current = self.0.load(Ordering::Acquire);
+        loop {
+            if current & mask != 0 {
+                return false;
+            }
+            match self.0.compare_exchange_weak(
+                current,
+                current | mask,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(self, mask: u8) {
+        self.0.fetch_and(!mask, Ordering::Release);
+    }
+}
+
 #[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 #[cfg_attr(
     not(all(not(test), target_arch = "arm")),
@@ -384,40 +428,32 @@ const fn peripheral_lease_mask(pin: OutputPin) -> u8 {
         reason = "ARM firmware returns Err(RuntimeUnavailable) when no runtime header is installed"
     )
 )]
-fn lease_bitmap() -> Result<&'static AtomicU8, Ws2812Error> {
+fn peripheral_leases() -> Result<PeripheralLeases, Ws2812Error> {
     #[cfg(all(not(test), target_arch = "arm"))]
     {
-        crate::runtime::current_ws2812_leases().ok_or(Ws2812Error::RuntimeUnavailable)
+        crate::runtime::current_callback_flags()
+            .map(PeripheralLeases)
+            .ok_or(Ws2812Error::RuntimeUnavailable)
     }
     #[cfg(not(all(not(test), target_arch = "arm")))]
     {
-        Ok(&WS2812_LEASES)
+        Ok(PeripheralLeases(&WS2812_LEASES))
     }
 }
 
 #[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
-fn claim_peripheral_lease(leases: &AtomicU8, pin: OutputPin) -> Result<u8, Ws2812Error> {
+fn claim_peripheral_lease(leases: PeripheralLeases, pin: OutputPin) -> Result<u8, Ws2812Error> {
     let mask = peripheral_lease_mask(pin);
-    let mut current = leases.load(Ordering::Acquire);
-    loop {
-        if current & mask != 0 {
-            return Err(Ws2812Error::PeripheralBusy);
-        }
-        match leases.compare_exchange_weak(
-            current,
-            current | mask,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Ok(mask),
-            Err(actual) => current = actual,
-        }
+    if leases.try_claim(mask) {
+        Ok(mask)
+    } else {
+        Err(Ws2812Error::PeripheralBusy)
     }
 }
 
 #[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
-fn release_peripheral_lease(leases: &AtomicU8, mask: u8) {
-    leases.fetch_and(!mask, Ordering::Release);
+fn release_peripheral_lease(leases: PeripheralLeases, mask: u8) {
+    leases.release(mask);
 }
 
 #[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
@@ -530,7 +566,7 @@ pub struct Ws2812Strip<const MAX_PULSES: usize> {
     storage: super::DmaHalfWordStorage<MAX_PULSES>,
     state: StripState,
     lease_mask: u8,
-    leases: &'static AtomicU8,
+    leases: PeripheralLeases,
 }
 
 #[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
@@ -574,7 +610,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         if pulse_count < 2 || pulse_count > MAX_PULSES || pulse_count > usize::from(u16::MAX) {
             return Err(Ws2812Error::InvalidPulseCount);
         }
-        let leases = lease_bitmap()?;
+        let leases = peripheral_leases()?;
         let lease_mask = claim_peripheral_lease(leases, pin)?;
         let mut storage = super::DmaHalfWordStorage::<MAX_PULSES>::new();
         if !storage.prepare(pulse_count) {

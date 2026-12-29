@@ -1,7 +1,7 @@
 use crate::session::{Diagnostics, PendingConfigWrite, Reading};
-use crate::{Session, Worker, config_store, control::ControlState, feedback};
+use crate::{KeelShared, Worker, config_store, control::ControlState, feedback};
 use crate::{leds, rt_plot};
-use vescpkg_rs::{Firmware, Ratio, Voltage, WriteOutcome};
+use vescpkg_rs::{Firmware, FirmwareEffects, Ratio, Voltage, WriteOutcome};
 
 pub(crate) fn status_led_snapshot(
     control: ControlState,
@@ -50,24 +50,28 @@ impl Worker {
     // one idle save or driving warning, and one frame per indicator.
     pub(super) fn run_services(
         &mut self,
-        ctx: &mut vescpkg_rs::ThreadContext<Session>,
+        shared: &KeelShared,
         fw: Firmware,
-    ) -> Option<()> {
-        let plot_enabled = ctx.with_state(|session| session.plot_enabled)?;
+        io: &mut FirmwareEffects,
+    ) {
+        let (plot_enabled, sample) = shared.with_session(io, |session| {
+            (session.plot_enabled, session.bms_sample.take())
+        });
         self.plot.set_enabled(plot_enabled);
-        if let Some(sample) = ctx.with_state_mut(|session| session.bms_sample.take())? {
+        if let Some(sample) = sample {
             self.bms.record_sample(sample, fw.clock().now());
         }
-        let warning_active = self.service_output(ctx, fw)?;
-        self.update_indicators(ctx, fw, warning_active)
+        let warning_active = self.service_output(shared, fw, io);
+        self.update_indicators(shared, fw, io, warning_active);
     }
 
     fn service_output(
         &mut self,
-        ctx: &mut vescpkg_rs::ThreadContext<Session>,
+        shared: &KeelShared,
         fw: Firmware,
-    ) -> Option<bool> {
-        let work = ctx.with_state_mut(|state| match state.control {
+        io: &mut FirmwareEffects,
+    ) -> bool {
+        let work = shared.with_session(io, |state| match state.control {
             ControlState::Driving { .. } => {
                 ServiceWork::Driving(state.reading().map(|reading| DrivingReading {
                     reading,
@@ -79,7 +83,7 @@ impl Worker {
             ControlState::Disarmed { .. } | ControlState::ArmedIdle { .. } => {
                 ServiceWork::Idle(state.begin_config_save())
             }
-        })?;
+        });
 
         match work {
             ServiceWork::Idle(pending) => {
@@ -87,9 +91,9 @@ impl Worker {
                 self.shutdown_guard = None;
                 self.haptic.silence(fw.audio());
                 if let Some(write) = pending {
-                    save_config(ctx, fw, write)?;
+                    save_config(shared, fw, io, write);
                 }
-                Some(false)
+                false
             }
             ServiceWork::Driving(snapshot) => {
                 self.live_output = Some(fw.motor());
@@ -98,7 +102,7 @@ impl Worker {
                 }
                 let Some(snapshot) = snapshot else {
                     self.haptic.silence(fw.audio());
-                    return Some(false);
+                    return false;
                 };
                 let stamp = fw.clock().now();
                 let bms = self.bms.refresh(stamp);
@@ -124,26 +128,27 @@ impl Worker {
                 );
                 self.haptic
                     .update(warning, reading.wheel_speed(), stamp, fw.audio());
-                Some(warning.is_some())
+                warning.is_some()
             }
         }
     }
 
     fn update_indicators(
         &mut self,
-        ctx: &mut vescpkg_rs::ThreadContext<Session>,
+        shared: &KeelShared,
         fw: Firmware,
+        io: &mut FirmwareEffects,
         warning_active: bool,
-    ) -> Option<()> {
+    ) {
         let stamp = fw.clock().now();
         let status = self.bms.refresh(stamp);
-        let snapshot = ctx.with_state(|session| IndicatorSnapshot {
+        let snapshot = shared.with_session(io, |session| IndicatorSnapshot {
             control: session.control,
             reading: session.reading(),
             diagnostics: session.diagnostics,
             min_voltage: session.settings.min_voltage(),
             max_voltage: session.settings.max_voltage(),
-        })?;
+        });
         let IndicatorSnapshot {
             control,
             reading,
@@ -185,7 +190,6 @@ impl Worker {
             ),
             stamp,
         );
-        Some(())
     }
 }
 
@@ -198,15 +202,16 @@ struct IndicatorSnapshot {
 }
 
 fn save_config(
-    ctx: &mut vescpkg_rs::ThreadContext<Session>,
+    shared: &KeelShared,
     fw: Firmware,
+    io: &mut FirmwareEffects,
     write: PendingConfigWrite,
-) -> Option<()> {
-    let stored = ctx.with_effects(|effects| config_store::persist(fw, effects, write.settings()));
+) {
+    let stored = config_store::persist(fw, io, write.settings());
     let outcome = if stored {
         WriteOutcome::Stored
     } else {
         WriteOutcome::Failed
     };
-    ctx.with_state_mut(|state| state.finish_config_save(write, outcome))
+    shared.with_session(io, |state| state.finish_config_save(write, outcome));
 }

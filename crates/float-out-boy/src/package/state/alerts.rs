@@ -3,18 +3,17 @@ use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataComma
 use vescpkg_rs::MotorTelemetry;
 use vescpkg_rs::{FirmwareFaultWireCode, SystemInstant};
 
-pub(in crate::package) const ALERTS_RESPONSE_CAPACITY: usize = 511;
 pub(super) const IMU_TIMEOUT_ALERT_ID: u8 = 2;
 const FAULT_NAME_MAX_BYTES: usize = 50;
 const FAULT_NAME_PREFIX_BYTES: usize = 11;
 
 struct AlertsScratch<'a> {
-    bytes: &'a mut [u8; ALERTS_RESPONSE_CAPACITY],
+    bytes: &'a mut [u8],
     len: usize,
 }
 
 impl<'a> AlertsScratch<'a> {
-    fn new(bytes: &'a mut [u8; ALERTS_RESPONSE_CAPACITY]) -> Self {
+    fn new(bytes: &'a mut [u8]) -> Self {
         Self { bytes, len: 0 }
     }
 
@@ -68,7 +67,7 @@ pub(in crate::package) fn encode_alerts_list<const N: usize>(
     history: &vescpkg_rs::FirmwareFaultHistory<N>,
     telemetry: &impl MotorTelemetry,
     payload: &[u8],
-    buf: &mut [u8; ALERTS_RESPONSE_CAPACITY],
+    buf: &mut [u8],
 ) -> usize {
     let since = match payload {
         [a, b, c, d, ..] => SystemInstant::from_ticks(u32::from_be_bytes([*a, *b, *c, *d])),

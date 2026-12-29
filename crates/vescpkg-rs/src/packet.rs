@@ -6,9 +6,10 @@
 
 use core::marker::PhantomData;
 #[cfg(not(target_arch = "arm"))]
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_arch = "arm")]
+use crate::runtime::flag_bits;
 #[cfg(feature = "alloc")]
 use crate::rust_alloc::boxed::Box;
 use vescpkg_rs_sys::raw::{PACKET_BUFFER_LEN, PACKET_MAX_PL_LEN, PacketState};
@@ -34,7 +35,7 @@ fn is_packet_codec_active() -> bool {
 #[cfg(target_arch = "arm")]
 fn is_packet_codec_active() -> bool {
     crate::runtime::current_callback_flags()
-        .is_some_and(|flags| flags.packet_codec_active.load(Ordering::Acquire))
+        .is_some_and(|flags| flags.is_set(flag_bits::PACKET_CODEC_ACTIVE))
 }
 
 struct RegisteredCodec {
@@ -138,21 +139,21 @@ impl<H: PacketHandler> PacketCodec<H> {
         #[cfg(target_arch = "arm")]
         let flags = crate::runtime::current_callback_flags().ok_or(PacketError::Unavailable)?;
         #[cfg(target_arch = "arm")]
-        let (registered_flag, active_flag) =
-            (&flags.packet_codec_registered, &flags.packet_codec_active);
+        let claimed = flags.try_claim(flag_bits::PACKET_CODEC_REGISTERED);
         #[cfg(not(target_arch = "arm"))]
-        let (registered_flag, active_flag) = (&PACKET_CODEC_REGISTERED, &PACKET_CODEC_ACTIVE);
-
-        if registered_flag
+        let claimed = PACKET_CODEC_REGISTERED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+            .is_ok();
+        if !claimed {
             return Err(PacketError::Busy);
         }
-        active_flag.store(true, Ordering::Release);
+        #[cfg(target_arch = "arm")]
+        flags.set(flag_bits::PACKET_CODEC_ACTIVE);
+        #[cfg(not(target_arch = "arm"))]
+        PACKET_CODEC_ACTIVE.store(true, Ordering::Release);
         // SAFETY: `self.state` is exclusively owned for the lifetime of the
         // returned registration, and `packet_send`/`packet_process` are static
-        // C ABI trampolines gated by `active_flag`.
+        // C ABI trampolines gated by the active callback flag.
         let registered = unsafe {
             crate::ffi::packet_init(packet_send::<H>, packet_process::<H>, &raw mut self.state)
         };
@@ -162,8 +163,16 @@ impl<H: PacketHandler> PacketCodec<H> {
                 flags,
             });
         }
-        active_flag.store(false, Ordering::Release);
-        registered_flag.store(false, Ordering::Release);
+        #[cfg(target_arch = "arm")]
+        {
+            flags.clear(flag_bits::PACKET_CODEC_ACTIVE);
+            flags.clear(flag_bits::PACKET_CODEC_REGISTERED);
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            PACKET_CODEC_ACTIVE.store(false, Ordering::Release);
+            PACKET_CODEC_REGISTERED.store(false, Ordering::Release);
+        }
         Err(PacketError::Unavailable)
     }
 }
@@ -235,18 +244,16 @@ fn release(state: &mut PacketState, registration: &RegisteredCodec) {
     #[cfg(not(target_arch = "arm"))]
     let _ = registration;
     #[cfg(target_arch = "arm")]
-    let (registered_flag, active_flag) = (
-        &registration.flags.packet_codec_registered,
-        &registration.flags.packet_codec_active,
-    );
+    registration.flags.clear(flag_bits::PACKET_CODEC_ACTIVE);
     #[cfg(not(target_arch = "arm"))]
-    let (registered_flag, active_flag) = (&PACKET_CODEC_REGISTERED, &PACKET_CODEC_ACTIVE);
-
-    active_flag.store(false, Ordering::Release);
+    PACKET_CODEC_ACTIVE.store(false, Ordering::Release);
     // SAFETY: `state` is exclusively borrowed during registration drop and
     // resetting it clears firmware framing state before releasing ownership.
     let _ = unsafe { crate::ffi::packet_reset(state) };
-    registered_flag.store(false, Ordering::Release);
+    #[cfg(target_arch = "arm")]
+    registration.flags.clear(flag_bits::PACKET_CODEC_REGISTERED);
+    #[cfg(not(target_arch = "arm"))]
+    PACKET_CODEC_REGISTERED.store(false, Ordering::Release);
 }
 
 unsafe extern "C" fn packet_send<H: PacketHandler>(data: *mut u8, len: u32) {

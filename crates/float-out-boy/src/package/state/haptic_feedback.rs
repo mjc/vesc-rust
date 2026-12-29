@@ -70,7 +70,7 @@ impl FloatOutBoyPackageState {
         {
             HapticPlayback::Silent => None,
             HapticPlayback::Stop => {
-                self.motor_control.stop_tone();
+                self.enqueue_tone_command(super::super::channels::ImuToneCommand::Stop);
                 Some(HapticAudioCommand {
                     frequency: Frequency::from_hertz(1.0),
                     voltage: Voltage::ZERO,
@@ -103,11 +103,10 @@ impl FloatOutBoyPackageState {
                 });
                 let vibrate_strength = config.vibrate_strength();
                 if vibrate_strength.is_positive() {
-                    self.motor_control.play_tone(
-                        config.vibrate_frequency(),
-                        vibrate_strength * strength,
-                        self.frequency_trackers.imu.filter_frequency(),
-                    );
+                    self.enqueue_tone_command(super::super::channels::ImuToneCommand::PlayTone {
+                        frequency: config.vibrate_frequency(),
+                        intensity: vibrate_strength * strength,
+                    });
                 }
                 foc_audio
             }

@@ -2,19 +2,45 @@
 //! Integration coverage for the optional FOC audio subsystem.
 
 use vescpkg_rs::{
-    AudioChannel, FocAudioSampleTable, FocAudioStopMode, Frequency, PackageRuntimeState,
-    PackageStateStore, SampleRate, VescSeconds, Voltage, test_support::FirmwareTest,
+    AudioChannel, Firmware, FirmwareEffects, FocAudioSampleTable, FocAudioStopMode, Frequency,
+    NoAppDataReply, PackageMutex, PackageStartContext, PackageStartError, PackageStopDisposition,
+    PayloadInit, SampleRate, VescPackage, VescSeconds, Voltage, test_support::FirmwareTest,
 };
 
+static PACKAGE_SAMPLES: [f32; 3] = [0.1, 0.2, 0.3];
+
 struct PackageState {
-    _table: Option<FocAudioSampleTable>,
+    _table: PackageMutex<Option<FocAudioSampleTable>>,
 }
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct AudioPackage;
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+impl VescPackage for AudioPackage {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let channel = AudioChannel::try_new(1).expect("audio channel");
+        let table = fw
+            .audio()
+            .set_sample_table(channel, &PACKAGE_SAMPLES)
+            .expect("audio sample table");
+        payload.write_shared(PackageState {
+            _table: PackageMutex::new(Some(table)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -213,25 +239,16 @@ fn firmware_audio_requires_stop_slot_before_borrowing_sample_table() {
 
 #[test]
 fn package_stop_releases_audio_table_before_next_registration() {
-    static SAMPLES: [f32; 3] = [0.1, 0.2, 0.3];
     let firmware = FirmwareTest::new();
     let channel = AudioChannel::try_new(1).unwrap();
-    let table = firmware
-        .audio()
-        .set_sample_table(channel, &SAMPLES)
-        .expect("audio sample table");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _table: Some(table),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let package = firmware
+        .start_package::<AudioPackage>()
+        .expect("start package with audio sample table");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let _reacquired = firmware
         .audio()
-        .set_sample_table(channel, &SAMPLES)
+        .set_sample_table(channel, &PACKAGE_SAMPLES)
         .expect("stop released audio table");
 }
 

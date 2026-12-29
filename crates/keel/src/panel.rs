@@ -1,8 +1,8 @@
 use super::wire::{ConfigReply, DiagnosticsReply, PersistenceReply, StatusReply};
 mod lcm;
 use super::{
-    AppDataHandler, AppDataPacket, AppDataReply, Current, Output, Pads, Panel, Session, Speed,
-    StatefulCallbackContext, SystemInstant, TickDuration,
+    AppDataHandler, AppDataPacket, AppDataReply, Current, Firmware, FirmwareEffects, KeelShared,
+    Output, Pads, Panel, Session, Speed, SystemInstant, TickDuration,
 };
 
 #[derive(Clone, Copy)]
@@ -291,41 +291,43 @@ impl Session {
     }
 }
 
-impl AppDataHandler for Panel {
-    type State = Session;
+impl AppDataHandler<KeelShared> for Panel {
     fn handle(
-        ctx: &mut StatefulCallbackContext<'_, Session>,
+        &mut self,
+        shared: &KeelShared,
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
     ) {
-        let fw = ctx.firmware();
         let bytes = packet.as_bytes();
         if let Some(request) = lcm::Request::parse(bytes) {
-            let response = ctx.with_state_mut(|session| lcm::handle_request(session, &request));
+            let response =
+                shared.with_session(io, |session| lcm::handle_request(session, &request));
             match response {
                 lcm::Response::Poll(snapshot) => match snapshot {
                     Some(snapshot) => {
                         let telemetry = lcm::Telemetry::sample(&fw.telemetry());
                         let bytes = snapshot.encode(telemetry);
-                        let _ = reply.write(&bytes);
+                        let _ = reply.write_bytes(&bytes);
                     }
                     None => {
-                        let _ = reply.write(&refloat_protocol::LCM_POLL_APP_HEADER);
+                        let _ = reply.write_bytes(&refloat_protocol::LCM_POLL_APP_HEADER);
                     }
                 },
                 lcm::Response::DeviceInfo(info) => {
-                    let _ = reply.write(info.as_slice());
+                    let _ = reply.write_bytes(info.as_slice());
                 }
                 lcm::Response::LightInfo(bytes) => {
-                    let _ = reply.write(&bytes);
+                    let _ = reply.write_bytes(&bytes);
                 }
             }
             return;
         }
-        if let Some(bytes) = ctx.with_state_mut(|session| {
+        if let Some(bytes) = shared.with_session(io, |session| {
             session.packet(packet.as_bytes(), fw.clock().now(), &fw.motor())
         }) {
-            let _ = reply.write(&bytes);
+            let _ = reply.write_bytes(&bytes);
         }
     }
 }

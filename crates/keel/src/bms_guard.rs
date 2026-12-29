@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
+use crate::KeelShared;
 use vescpkg_rs::{
     BmsFaults, BmsMonitor, BmsPolicy, BmsSample, BmsTemperature, BmsTemperaturePolicy,
-    BmsThresholds, ExtensionDescriptor, LispArgs, LispValue, StatefulLbmExtension, SystemInstant,
-    VescSeconds, Voltage,
+    BmsThresholds, LispArgs, LispValue, NoSlowIo, SystemInstant, VescSeconds, Voltage,
 };
 
 pub(crate) struct ExtKeelBms;
@@ -16,20 +16,14 @@ fn bms_sample_from_lisp_args(args: &LispArgs<'_>) -> Option<BmsSample> {
     )
 }
 
-impl StatefulLbmExtension for ExtKeelBms {
-    type State = super::Session;
-
-    fn call(state: &mut Self::State, args: LispArgs<'_>) -> LispValue {
+impl vescpkg_rs::LbmExtension<KeelShared> for ExtKeelBms {
+    fn call(shared: &KeelShared, args: LispArgs<'_>, lock: &mut NoSlowIo) -> LispValue {
         let Some(sample) = bms_sample_from_lisp_args(&args) else {
             return LispValue::boolean(false);
         };
-        state.record_bms_sample(sample);
+        shared.with_session(lock, |session| session.record_bms_sample(sample));
         LispValue::boolean(true)
     }
-}
-
-pub(crate) fn bms_extension_descriptor() -> ExtensionDescriptor<super::Session> {
-    ExtensionDescriptor::stateful::<ExtKeelBms>(vescpkg_rs::extension_name!("ext-keel-bms"))
 }
 
 fn policy() -> BmsPolicy {

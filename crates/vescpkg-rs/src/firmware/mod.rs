@@ -9,21 +9,14 @@ mod custom_config;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-pub(crate) use app_data::AppDataReplyBuffer;
 pub use app_data::{
-    AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyError, AppDataReplyOutcome,
-    MAX_APP_DATA_PAYLOAD_LEN, PackageAppDataCallback, PacketWriter, app_data_handler,
+    AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyBuffer, AppDataReplyError,
+    AppDataReplyOutcome, AppDataReplyStorage, MAX_APP_DATA_PAYLOAD_LEN, NoAppDataReply,
+    PacketWriter, dispatch_app_data_for_package,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use app_data::{
-    invoke_stateful_app_data_handler, invoke_stateful_app_data_handler_with_phase_count,
-    invoke_stateful_app_data_handler_with_reply,
-};
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use custom_config::invoke_stateful_custom_config_handler;
 pub use custom_config::{
-    ConfigBytes, ConfigXml, PackageCustomConfigCallback, StatefulCustomConfigCallback,
+    ConfigBytes, ConfigXml, CustomConfigHandler, dispatch_custom_config_get_for_package,
+    dispatch_custom_config_set_for_package, dispatch_custom_config_xml_for_package,
 };
 
 /// Borrow nullable loader metadata from a firmware entrypoint.
@@ -68,9 +61,6 @@ pub(crate) fn stop_handler_for_loader(info: &LibInfo, stop_handler: StopHandler)
 }
 
 /// Permission to perform slow or re-entrant firmware effects.
-///
-/// Production package code cannot construct or retain this value. Lifecycle
-/// contexts lend it only for an explicit effect phase.
 pub struct FirmwareEffects {
     #[cfg(all(not(test), target_arch = "arm"))]
     gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
@@ -78,29 +68,31 @@ pub struct FirmwareEffects {
 }
 
 impl FirmwareEffects {
-    #[cfg(not(all(not(test), target_arch = "arm")))]
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new_with_gpio_leases(
+        #[cfg(all(not(test), target_arch = "arm"))] gpio_leases: Option<
+            &'static crate::sync::AtomicBitmask,
+        >,
+        #[cfg(not(all(not(test), target_arch = "arm")))] _gpio_leases: Option<
+            &'static crate::sync::AtomicBitmask,
+        >,
+    ) -> Self {
         Self {
             #[cfg(all(not(test), target_arch = "arm"))]
-            gpio_leases: None,
+            gpio_leases,
             _private: (),
         }
     }
 
-    #[cfg(all(not(test), target_arch = "arm"))]
-    pub(crate) fn with_gpio_leases<R>(
-        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
-        operation: impl for<'effects> FnOnce(&'effects Self) -> R,
-    ) -> R {
-        operation(&Self {
-            gpio_leases,
-            _private: (),
-        })
+    #[cfg(test)]
+    pub(crate) const fn new() -> Self {
+        Self::new_with_gpio_leases(None)
     }
 
-    #[cfg(not(all(not(test), target_arch = "arm")))]
-    pub(crate) fn with<R>(operation: impl for<'effects> FnOnce(&'effects Self) -> R) -> R {
-        operation(&Self::new())
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    /// Construct an effects token for tests and test-support integrations.
+    pub fn new_for_test() -> Self {
+        Self::new_with_gpio_leases(None)
     }
 
     /// Access firmware capabilities during this unlocked effect phase.
@@ -162,129 +154,8 @@ impl FirmwareEffects {
     }
 }
 
-/// One admitted firmware callback with short, exclusive package-state phases.
-///
-/// The callback keeps package state alive until this context is dropped.
-/// [`Self::with_state`] acquires the state lock only for its closure, while
-/// [`Self::with_effects`] lends firmware-effect permission only outside that
-/// state borrow.
-pub struct StatefulCallbackContext<'a, T: crate::PackageRuntimeState> {
-    state: crate::runtime::PackageStateSession<'a, T>,
-    #[cfg(any(test, feature = "test-support"))]
-    state_phase_count: usize,
-}
-
-impl<'a, T: crate::PackageRuntimeState> StatefulCallbackContext<'a, T> {
-    pub(crate) fn begin(source: &crate::PackageStateAccess<'a, T>) -> Option<Self> {
-        source.begin_callback().map(|state| Self {
-            state,
-            #[cfg(any(test, feature = "test-support"))]
-            state_phase_count: 0,
-        })
-    }
-
-    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-    pub(crate) fn for_test(state: &'a mut T) -> Self {
-        Self {
-            state: crate::runtime::PackageStateSession::direct(state),
-            state_phase_count: 0,
-        }
-    }
-
-    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-    pub(crate) fn for_test_with_shared(state: &'a mut T, shared: &'a T::Shared) -> Self
-    where
-        T: crate::SharedPackageRuntimeState,
-    {
-        Self {
-            state: crate::runtime::PackageStateSession::direct_with_shared(state, shared),
-            state_phase_count: 0,
-        }
-    }
-
-    /// Access firmware capabilities for this callback.
-    #[must_use]
-    pub fn firmware(&self) -> crate::Firmware {
-        #[cfg(target_arch = "arm")]
-        {
-            crate::Firmware::from_gpio_leases(Some(self.state.gpio_leases()))
-        }
-        #[cfg(not(target_arch = "arm"))]
-        {
-            crate::Firmware::new()
-        }
-    }
-
-    /// Run one short, shared read-only package-state phase.
-    ///
-    /// The state lock is released before this method returns while the callback
-    /// lifecycle admission remains active. References borrowed from package
-    /// state cannot escape the closure.
-    pub fn with_state<R>(&mut self, operation: impl for<'state> FnOnce(&'state T) -> R) -> R {
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.state_phase_count += 1;
-        }
-        self.state.with_state(operation)
-    }
-
-    /// Run one short, exclusive mutable package-state phase.
-    ///
-    /// The state lock is released before this method returns while the callback
-    /// lifecycle admission remains active. References borrowed from package
-    /// state cannot escape the closure.
-    pub fn with_state_mut<R>(
-        &mut self,
-        operation: impl for<'state> FnOnce(&'state mut T) -> R,
-    ) -> R {
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.state_phase_count += 1;
-        }
-        self.state.with_state_mut(operation)
-    }
-
-    /// Run a lock-free read-only closure against `T::Shared` without acquiring
-    /// `state_lock`.
-    ///
-    /// Returns `None` before startup finishes (`finish_start(true)`), after stop
-    /// begins, or when state was installed without a shared slot (including
-    /// direct `TestCallbackContext` fixtures).
-    #[must_use]
-    pub fn with_shared_state<R>(
-        &self,
-        operation: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
-    ) -> Option<R>
-    where
-        T: crate::SharedPackageRuntimeState,
-    {
-        self.state.with_shared_state(operation)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) const fn state_phase_count(&self) -> usize {
-        self.state_phase_count
-    }
-
-    /// Run one slow or potentially re-entrant firmware-effect phase.
-    ///
-    /// The borrowed permission cannot escape this closure. Because both state
-    /// and effect phases require exclusive context access, safe package code
-    /// cannot nest one inside the other.
-    pub fn with_effects<R>(
-        &mut self,
-        operation: impl for<'effects> FnOnce(&'effects FirmwareEffects) -> R,
-    ) -> R {
-        #[cfg(all(not(test), target_arch = "arm"))]
-        {
-            FirmwareEffects::with_gpio_leases(Some(self.state.gpio_leases()), operation)
-        }
-        #[cfg(not(all(not(test), target_arch = "arm")))]
-        {
-            FirmwareEffects::with(operation)
-        }
-    }
-}
+/// Alias for the permission token used during slow firmware I/O.
+pub type SlowIo = FirmwareEffects;
 
 /// Convert `LispBM` extension callback arguments into typed values.
 ///
@@ -323,17 +194,6 @@ macro_rules! firmware_package_program_address {
         // declared C ABI and return type.
         $crate::__macro_support::PackageProgramAddress::new(unsafe { __vescpkg_program_address() })
     }};
-}
-
-/// Macro implementation hook for scoped firmware callback state access.
-#[doc(hidden)]
-#[must_use]
-pub unsafe fn __firmware_package_state_ptr<T: 'static>(
-    program: crate::PackageProgramAddress,
-) -> Option<NonNull<T>> {
-    let bindings = crate::bindings::RealBindings;
-    // SAFETY: the caller guarantees the loader ARG contains a live `T`.
-    unsafe { crate::bindings::AppDataBindings::arg_state_ptr::<T>(&bindings, program) }
 }
 
 /// Copy a fixed-size firmware array into Rust-owned storage.

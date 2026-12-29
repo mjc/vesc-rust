@@ -13,15 +13,16 @@ use vescpkg_rs::*;
 
 #[test]
 fn test_package_lib_init_installs_state_and_runs_startup() {
-    let _firmware = FirmwareTest::new();
-    let package = TestPackage::<crate::FloatOutBoyPackage>::start()
+    let firmware = FirmwareTest::new();
+    let package = TestPackage::<crate::FloatOutBoyPackage>::start(&firmware)
         .expect("start Float Out Boy package in host tests");
     // Upstream Float Out Boy v1.2.1 installs `stop`/`Data *` at
     // `third_party/float-out-boy/src/main.c:2431-2432` before the registration tail at
     // `third_party/float-out-boy/src/main.c:2456-2459`; host test builds run
     // the full startup sequence against the `test-support` firmware shims.
-    assert!(package.is_state_installed());
-    assert!(package.stop());
+    let mut lock = NoSlowIo::new_for_test();
+    assert!(!package.shared().is_startup_configured(&mut lock));
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]

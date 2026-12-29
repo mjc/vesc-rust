@@ -1,13 +1,14 @@
-use super::ExtBms;
 use crate::config::{BmsConfig, FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigImage};
+use crate::package::FloatOutBoyPackageState;
 use crate::package::REFLOAT_BMS_POLICY;
-use crate::package::test_support::sample_all_data_payloads;
-use crate::package::{FloatOutBoyCustomConfig, FloatOutBoyPackageState};
-use vescpkg_rs::test_support::{FirmwareTest, TestCallbackContext};
+use crate::package::test_support::{
+    FloatOutBoyPackageTestExt, run_in_package, sample_all_data_payloads, set_custom_config,
+};
+use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{
     BmsFaults, BmsMonitoring, BmsSample, BmsStartupGrace, BmsTemperature, BmsThresholds,
 };
-use vescpkg_rs::{LispArgs, LispValue, StatefulLbmExtension, SystemInstant, VescSeconds, Voltage};
+use vescpkg_rs::{LispValue, SystemInstant, VescSeconds, Voltage};
 
 fn sample() -> BmsSample {
     BmsSample::new(
@@ -33,24 +34,32 @@ fn thresholds() -> BmsThresholds {
 }
 
 fn apply_config(
+    firmware: &FirmwareTest,
     state: &mut FloatOutBoyPackageState,
     config: &[u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN],
 ) {
-    TestCallbackContext::new(state)
-        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
-            config,
-        )
-        .unwrap();
+    assert!(set_custom_config(firmware, state, config));
 }
 
-fn enabled_state() -> FloatOutBoyPackageState {
+fn enabled_state(firmware: &FirmwareTest) -> FloatOutBoyPackageState {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
     // The pinned cutoff order places `bms.enabled` after the final haptic
     // field and before the BMS thresholds.
     config[271] = 1;
-    apply_config(&mut state, &config);
+    apply_config(firmware, &mut state, &config);
     state
+}
+
+fn ext_bms(
+    firmware: &FirmwareTest,
+    state: &mut FloatOutBoyPackageState,
+    values: &[LispValue],
+) -> LispValue {
+    run_in_package(firmware, state, |package| {
+        package.dispatch_extension("ext-bms", values)
+    })
+    .expect("ext-bms is registered")
 }
 
 fn encoded_sample() -> [LispValue; 6] {
@@ -316,8 +325,8 @@ fn bms_state_starts_like_float_out_boy_bms_init() {
 
 #[test]
 fn bms_state_records_one_typed_lisp_poll_sample() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
     let sample = sample();
 
     state.record_bms_sample(sample);
@@ -329,31 +338,31 @@ fn bms_state_records_one_typed_lisp_poll_sample() {
 fn ext_bms_returns_nil_when_bms_integration_is_disabled() {
     // Float Out Boy returns `d->float_conf.bms.enabled` at
     // `third_party/float-out-boy/src/main.c:2319-2331`.
+    let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
-    let args = LispArgs::empty();
     let nil = LispValue::nil();
-    let value = ExtBms::call(&mut state, args);
+    let value = ext_bms(&firmware, &mut state, &[]);
 
     assert_eq!(value, nil);
 }
 
 #[test]
 fn ext_bms_returns_true_when_bms_integration_is_enabled() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
 
-    let value = ExtBms::call(&mut state, LispArgs::empty());
+    let value = ext_bms(&firmware, &mut state, &[]);
 
     assert_eq!(value, LispValue::true_value());
 }
 
 #[test]
 fn ext_bms_complete_sample_replaces_every_field_atomically() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
     let values = encoded_sample();
 
-    let value = ExtBms::call(&mut state, LispArgs::from_values(&values));
+    let value = ext_bms(&firmware, &mut state, &values);
 
     assert_eq!(value, LispValue::true_value());
     assert_eq!(state.bms_sample_for_test(), decoded_integer_sample());
@@ -361,13 +370,13 @@ fn ext_bms_complete_sample_replaces_every_field_atomically() {
 
 #[test]
 fn ext_bms_short_calls_do_not_partially_replace_the_sample() {
-    let _firmware = FirmwareTest::new();
+    let firmware = FirmwareTest::new();
     let values = encoded_sample();
     for len in 0..6 {
-        let mut state = enabled_state();
+        let mut state = enabled_state(&firmware);
         let before = state.bms_sample_for_test();
 
-        let value = ExtBms::call(&mut state, LispArgs::from_values(&values[..len]));
+        let value = ext_bms(&firmware, &mut state, &values[..len]);
 
         assert_eq!(value, LispValue::true_value());
         assert_eq!(state.bms_sample_for_test(), before, "argument count {len}");
@@ -376,13 +385,13 @@ fn ext_bms_short_calls_do_not_partially_replace_the_sample() {
 
 #[test]
 fn ext_bms_ignores_extra_arguments_like_refloat() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
     let sample_values = encoded_sample();
     let mut values = [LispValue::nil(); 7];
     values[..6].copy_from_slice(&sample_values);
 
-    let value = ExtBms::call(&mut state, LispArgs::from_values(&values));
+    let value = ext_bms(&firmware, &mut state, &values);
 
     assert_eq!(value, LispValue::true_value());
     assert_eq!(state.bms_sample_for_test(), decoded_integer_sample());
@@ -423,13 +432,13 @@ fn bms_sample_accepts_finite_numeric_extremes() {
 
 #[test]
 fn ext_bms_invalid_type_leaves_the_sample_unchanged() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
     let before = state.bms_sample_for_test();
     let mut values = encoded_sample();
     values[0] = LispValue::nil();
 
-    let value = ExtBms::call(&mut state, LispArgs::from_values(&values));
+    let value = ext_bms(&firmware, &mut state, &values);
 
     assert_eq!(value, LispValue::true_value());
     assert_eq!(state.bms_sample_for_test(), before);
@@ -437,11 +446,12 @@ fn ext_bms_invalid_type_leaves_the_sample_unchanged() {
 
 #[test]
 fn ext_bms_disabled_complete_call_does_not_replace_the_sample() {
+    let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let before = state.bms_sample_for_test();
     let values = encoded_sample();
 
-    let value = ExtBms::call(&mut state, LispArgs::from_values(&values));
+    let value = ext_bms(&firmware, &mut state, &values);
 
     assert_eq!(value, LispValue::nil());
     assert_eq!(state.bms_sample_for_test(), before);
@@ -455,16 +465,14 @@ fn registered_ext_bms_dispatches_through_float_out_boy_package() {
         .expect("Float Out Boy package must start in host tests");
     assert_eq!(firmware.registered_extension_count(), 2);
 
-    let before = package
-        .with_state(FloatOutBoyPackageState::bms_sample_for_test)
-        .expect("package state must be installed");
+    let before = package.with_state(FloatOutBoyPackageState::bms_sample_for_test);
     assert_eq!(
         package.dispatch_extension("ext-bms", &encoded_sample()),
         Some(LispValue::boolean(false))
     );
     assert_eq!(
         package.with_state(FloatOutBoyPackageState::bms_sample_for_test),
-        Some(before)
+        before
     );
 
     let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
@@ -476,36 +484,30 @@ fn registered_ext_bms_dispatches_through_float_out_boy_package() {
     );
     assert_eq!(
         package.with_state(FloatOutBoyPackageState::bms_sample_for_test),
-        Some(decoded_integer_sample())
+        decoded_integer_sample()
     );
-    assert!(package.stop());
+    assert_eq!(package.stop(), vescpkg_rs::PackageStopDisposition::Drop);
 }
 
 #[test]
 fn ext_bms_disable_and_reenable_apply_immediately() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
     let values = encoded_sample();
     assert_eq!(
-        ExtBms::call(&mut state, LispArgs::from_values(&values)),
+        ext_bms(&firmware, &mut state, &values),
         LispValue::true_value()
     );
     let recorded = state.bms_sample_for_test();
 
     let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-    apply_config(&mut state, &config);
-    assert_eq!(
-        ExtBms::call(&mut state, LispArgs::empty()),
-        LispValue::nil()
-    );
+    apply_config(&firmware, &mut state, &config);
+    assert_eq!(ext_bms(&firmware, &mut state, &[]), LispValue::nil());
     assert_ne!(state.bms_sample_for_test(), recorded);
 
     config[271] = 1;
-    apply_config(&mut state, &config);
-    assert_eq!(
-        ExtBms::call(&mut state, LispArgs::empty()),
-        LispValue::true_value()
-    );
+    apply_config(&firmware, &mut state, &config);
+    assert_eq!(ext_bms(&firmware, &mut state, &[]), LispValue::true_value());
     assert_ne!(state.bms_sample_for_test(), recorded);
     assert_eq!(
         state.bms_sample_for_test(),
@@ -515,24 +517,21 @@ fn ext_bms_disable_and_reenable_apply_immediately() {
 
 #[test]
 fn ext_bms_reenable_before_next_tick_accepts_the_first_sample() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(10_000));
 
-    apply_config(&mut state, &FLOAT_OUT_BOY_DEFAULT_CONFIG);
+    apply_config(&firmware, &mut state, &FLOAT_OUT_BOY_DEFAULT_CONFIG);
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(10_001));
-    assert_eq!(
-        ExtBms::call(&mut state, LispArgs::empty()),
-        LispValue::nil()
-    );
+    assert_eq!(ext_bms(&firmware, &mut state, &[]), LispValue::nil());
 
     let mut enabled_config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
     enabled_config[271] = 1;
-    apply_config(&mut state, &enabled_config);
+    apply_config(&firmware, &mut state, &enabled_config);
 
     let first_sample = encoded_sample();
     assert_eq!(
-        ExtBms::call(&mut state, LispArgs::from_values(&first_sample)),
+        ext_bms(&firmware, &mut state, &first_sample),
         LispValue::true_value()
     );
     assert_eq!(state.bms_sample_for_test(), decoded_integer_sample());
@@ -540,11 +539,11 @@ fn ext_bms_reenable_before_next_tick_accepts_the_first_sample() {
 
 #[test]
 fn bms_threshold_edits_keep_the_current_sample() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
     let values = encoded_sample();
     assert_eq!(
-        ExtBms::call(&mut state, LispArgs::from_values(&values)),
+        ext_bms(&firmware, &mut state, &values),
         LispValue::true_value()
     );
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(60_001));
@@ -557,7 +556,7 @@ fn bms_threshold_edits_keep_the_current_sample() {
     let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
     config[271] = 1;
     config[272..274].copy_from_slice(&3100_u16.to_be_bytes());
-    apply_config(&mut state, &config);
+    apply_config(&firmware, &mut state, &config);
 
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(60_002));
     assert!(
@@ -570,8 +569,8 @@ fn bms_threshold_edits_keep_the_current_sample() {
 
 #[test]
 fn runtime_bms_connection_fault_uses_float_out_boy_startup_timer_boundary() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
 
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(10_000));
     assert_eq!(state.bms_faults_for_test(), BmsFaults::empty());
@@ -585,8 +584,8 @@ fn runtime_bms_connection_fault_uses_float_out_boy_startup_timer_boundary() {
 
 #[test]
 fn runtime_bms_sample_age_includes_time_since_last_push() {
-    let _firmware = FirmwareTest::new();
-    let mut state = enabled_state();
+    let firmware = FirmwareTest::new();
+    let mut state = enabled_state(&firmware);
     let fresh = BmsSample::new(
         Voltage::from_volts(3.9),
         Voltage::from_volts(4.0),

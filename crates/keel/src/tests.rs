@@ -2,6 +2,8 @@ use core::cell::Cell;
 
 use keel_core::balance::Bounds;
 use keel_core::lifecycle::{BrakeMargin, RollingLimit};
+use vescpkg_rs::test_support::TestPackage;
+use vescpkg_rs::{NoSlowIo, PackageStopDisposition};
 
 fn brake_margin_for(margin: Ratio) -> BrakeMargin {
     if margin == Ratio::FULL {
@@ -28,6 +30,23 @@ impl Session {
             ControlState::Disarmed { challenge } => challenge,
             _ => None,
         }
+    }
+}
+
+/// Host-test access to a started package's locked session state.
+trait SessionAccess {
+    fn with_state<R>(&self, read: impl FnOnce(&Session) -> R) -> R;
+    fn with_state_mut<R>(&self, edit: impl FnOnce(&mut Session) -> R) -> R;
+}
+
+impl SessionAccess for TestPackage<Keel> {
+    fn with_state<R>(&self, read: impl FnOnce(&Session) -> R) -> R {
+        self.with_state_mut(|session| read(session))
+    }
+
+    fn with_state_mut<R>(&self, edit: impl FnOnce(&mut Session) -> R) -> R {
+        let mut token = NoSlowIo::new_for_test();
+        self.shared().with_session(&mut token, edit)
     }
 }
 

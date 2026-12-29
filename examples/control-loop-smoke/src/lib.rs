@@ -1,8 +1,9 @@
 //! Usage-shaped, no-actuation control-loop example.
 //!
-//! The loop owns a small state record, updates it under the SDK runtime gate, and sleeps
-//! only after releasing the state borrow. App-data commands use the same state gate and
-//! expose a bounded status response suitable for a host probe.
+//! The control worker is the only writer of the status snapshot and the
+//! app-data handler is the only writer of the command snapshot. Each side
+//! publishes through its own single-writer [`Seqlock`], so the periodic loop and
+//! host commands never block one another.
 
 #![no_std]
 #![deny(warnings)]
@@ -37,6 +38,7 @@ extern crate std;
 use core::time::Duration;
 
 use vescpkg_rs::prelude::*;
+use vescpkg_rs::{AppDataReplyBuffer, Seqlock, WriterPerm};
 
 pub use vesc_protocol::control_loop::{
     CommandError, SETPOINT_COMMAND, STATUS_BYTES, STATUS_COMMAND, encode_setpoint_command,
@@ -118,16 +120,41 @@ impl PeriodMs {
     }
 }
 
-/// State shared by the periodic loop and app-data callback.
+/// Host-written loop settings, published to the control worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ControlCommand {
+    period: PeriodMs,
+    setpoint: i16,
+}
+
+impl Default for ControlCommand {
+    fn default() -> Self {
+        Self {
+            period: PeriodMs(33),
+            setpoint: 0,
+        }
+    }
+}
+
+/// Seqlock tag for the host command snapshot; its writer stays with the app-data handler.
+pub struct CommandTag;
+
+/// Seqlock tag for the loop status snapshot; its writer seeds the control worker.
+pub struct StatusTag;
+
+/// Lock-free state shared by the control worker and app-data commands.
+pub struct ControlLoopShared {
+    command: Seqlock<ControlCommand, CommandTag>,
+    status: Seqlock<ControlLoopStatus, StatusTag>,
+}
+
+/// Control-loop state owned by the worker; only that worker mutates it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlLoopState {
-    period: PeriodMs,
     setpoint: i16,
     sampled_input: i16,
     output: i16,
     tick_count: u32,
-    #[cfg(feature = "multi-worker")]
-    aux_tick_count: u32,
 }
 
 impl Default for ControlLoopState {
@@ -141,13 +168,10 @@ impl ControlLoopState {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            period: PeriodMs(33),
             setpoint: 0,
             sampled_input: 0,
             output: 0,
             tick_count: 0,
-            #[cfg(feature = "multi-worker")]
-            aux_tick_count: 0,
         }
     }
 
@@ -175,22 +199,20 @@ impl ControlLoopState {
         self.tick_count
     }
 
-    /// Return the number of completed auxiliary worker ticks.
-    #[cfg(feature = "multi-worker")]
-    #[must_use]
-    pub const fn aux_tick_count(self) -> u32 {
-        self.aux_tick_count
-    }
-
-    /// Record one auxiliary worker tick.
-    #[cfg(feature = "multi-worker")]
-    pub fn aux_tick(&mut self) {
-        self.aux_tick_count = self.aux_tick_count.wrapping_add(1);
-    }
-
     /// Replace the requested setpoint without touching the sampled input.
     pub const fn set_setpoint(&mut self, setpoint: i16) {
         self.setpoint = setpoint;
+    }
+
+    /// Return this state as the wire status payload.
+    #[must_use]
+    pub const fn status(self) -> ControlLoopStatus {
+        ControlLoopStatus::new(
+            self.setpoint,
+            self.sampled_input,
+            self.output,
+            self.tick_count,
+        )
     }
 
     /// Advance the deliberately simple proportional control step.
@@ -210,126 +232,157 @@ fn saturating_i16(value: i32) -> i16 {
     })
 }
 
-/// Handle one host command without touching firmware or performing I/O.
-///
-/// # Errors
-///
-/// Returns a typed command error for an unknown command, malformed request, or
-/// response buffer that cannot hold the selected reply.
-pub fn handle_command(
-    state: &mut ControlLoopState,
-    packet: &[u8],
-    response: &mut [u8],
-) -> Result<usize, CommandError> {
-    let Some(&command) = packet.first() else {
-        return Err(CommandError::InvalidLength);
-    };
-    match command {
-        PERIOD_COMMAND => {
-            if packet.len() != 2 {
-                return Err(CommandError::InvalidLength);
-            }
-            let Some(ack) = response.get_mut(..2) else {
-                return Err(CommandError::ResponseTooShort);
-            };
-            let accepted = PeriodMs::decode(packet);
-            if let Some(period) = accepted {
-                state.period = period;
-            }
-            ack.copy_from_slice(&[PERIOD_COMMAND, accepted.map_or(0, |period| period.0)]);
-            Ok(2)
-        }
-        SETPOINT_COMMAND => {
-            let request = SetpointRequest::decode(packet).ok_or(CommandError::InvalidLength)?;
-            let written = SetpointAck { status: 0 }
-                .encode(response)
-                .ok_or(CommandError::ResponseTooShort)?;
-            state.set_setpoint(request.setpoint);
-            Ok(written)
-        }
-        STATUS_COMMAND => {
-            if packet.len() != 1 {
-                return Err(CommandError::InvalidLength);
-            }
-            ControlLoopStatus::new(
-                state.setpoint,
-                state.sampled_input,
-                state.output,
-                state.tick_count,
-            )
-            .encode(response)
-            .ok_or(CommandError::ResponseTooShort)
-        }
-        _ => Err(CommandError::UnknownCommand),
-    }
+/// Bounded worker that advances one non-actuating control-loop tick at a time.
+pub struct ControlLoopWorker {
+    state: ControlLoopState,
+    command: ControlCommand,
+    status: WriterPerm<StatusTag>,
 }
 
-/// Bounded worker that advances one non-actuating control-loop tick at a time.
-pub struct ControlLoopWorker;
+impl Worker<ControlLoopShared> for ControlLoopWorker {
+    type Seed = WriterPerm<StatusTag>;
 
-impl Worker for ControlLoopWorker {
-    type State = ControlLoopState;
-
-    fn start(_ctx: &mut ThreadContext<Self::State>) -> Option<Self> {
-        Some(Self)
+    fn start(
+        shared: &ControlLoopShared,
+        status: Self::Seed,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Self> {
+        Some(Self {
+            state: ControlLoopState::new(),
+            command: shared.command.read().unwrap_or_default(),
+            status,
+        })
     }
 
-    fn step(&mut self, ctx: &mut ThreadContext<Self::State>) -> Option<Duration> {
-        let (period, output) = ctx.with_state_mut(|state| {
-            state.tick();
-            (state.period, state.output())
-        })?;
+    fn step(
+        &mut self,
+        shared: &ControlLoopShared,
+        _fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) -> Option<Duration> {
+        self.command = shared.command.read().unwrap_or(self.command);
+        self.state.set_setpoint(self.command.setpoint);
+        self.state.tick();
+        shared.status.write(&mut self.status, self.state.status());
         #[cfg(feature = "log-output")]
-        ctx.with_effects(|effects| {
+        {
             let mut log = vescpkg_rs::FirmwareLog::<24>::new();
             log.write_bytes(b"output=");
-            log.write_i32(i32::from(output));
-            let _ = log.flush(effects);
-        });
+            log.write_i32(i32::from(self.state.output()));
+            let _ = log.flush(io);
+        }
         #[cfg(not(feature = "log-output"))]
-        let _ = output;
-        Some(Duration::from_millis(u64::from(period.0)))
+        let _ = io;
+        Some(Duration::from_millis(u64::from(self.command.period.0)))
     }
 }
 
 /// Bounded auxiliary worker used to exercise multiple package threads.
 #[cfg(feature = "multi-worker")]
-pub struct ControlLoopAuxWorker;
+pub struct ControlLoopAuxWorker {
+    ticks: u32,
+}
 
 #[cfg(feature = "multi-worker")]
-impl Worker for ControlLoopAuxWorker {
-    type State = ControlLoopState;
+impl ControlLoopAuxWorker {
+    /// Return the number of completed auxiliary worker ticks.
+    #[must_use]
+    pub const fn ticks(&self) -> u32 {
+        self.ticks
+    }
+}
 
-    fn start(ctx: &mut ThreadContext<Self::State>) -> Option<Self> {
+#[cfg(feature = "multi-worker")]
+impl Worker<ControlLoopShared> for ControlLoopAuxWorker {
+    type Seed = ();
+
+    fn start(
+        _shared: &ControlLoopShared,
+        (): (),
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Self> {
         if let Ok(priority) = vescpkg_rs::ThreadPriority::try_new(-1) {
-            let _ = ctx.firmware().threads().set_priority(priority);
+            let _ = fw.threads().set_priority(priority);
         }
-        Some(Self)
+        Some(Self { ticks: 0 })
     }
 
-    fn step(&mut self, ctx: &mut ThreadContext<Self::State>) -> Option<Duration> {
-        let _ = ctx.with_state_mut(ControlLoopState::aux_tick);
+    fn step(
+        &mut self,
+        _shared: &ControlLoopShared,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Duration> {
+        self.ticks = self.ticks.wrapping_add(1);
         Some(Duration::from_millis(100))
     }
 }
 
-struct ControlLoopAppData;
+/// Host command handler: the only writer of the command snapshot.
+pub struct ControlLoopAppData {
+    command: ControlCommand,
+    command_perm: WriterPerm<CommandTag>,
+}
 
-impl AppDataHandler for ControlLoopAppData {
-    type State = ControlLoopState;
+impl ControlLoopAppData {
+    fn handle_command(
+        &mut self,
+        shared: &ControlLoopShared,
+        packet: &[u8],
+        response: &mut [u8],
+    ) -> Option<usize> {
+        let &command = packet.first()?;
+        match command {
+            PERIOD_COMMAND => {
+                if packet.len() != 2 {
+                    return None;
+                }
+                let ack = response.get_mut(..2)?;
+                let accepted = PeriodMs::decode(packet);
+                if let Some(period) = accepted {
+                    self.command.period = period;
+                    shared.command.write(&mut self.command_perm, self.command);
+                }
+                ack.copy_from_slice(&[PERIOD_COMMAND, accepted.map_or(0, |period| period.0)]);
+                Some(2)
+            }
+            SETPOINT_COMMAND => {
+                let request = SetpointRequest::decode(packet)?;
+                let written = SetpointAck { status: 0 }.encode(response)?;
+                self.command.setpoint = request.setpoint;
+                shared.command.write(&mut self.command_perm, self.command);
+                Some(written)
+            }
+            STATUS_COMMAND => {
+                if packet.len() != 1 {
+                    return None;
+                }
+                shared.status.read()?.encode(response)
+            }
+            _ => None,
+        }
+    }
+}
 
+impl AppDataHandler<ControlLoopShared> for ControlLoopAppData {
     fn handle(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        shared: &ControlLoopShared,
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
     ) {
         let mut bytes = [0_u8; STATUS_BYTES];
-        let Ok(response_len) =
-            context.with_state_mut(|state| handle_command(state, packet.as_bytes(), &mut bytes))
-        else {
+        let Some(response_len) = self.handle_command(shared, packet.as_bytes(), &mut bytes) else {
             return;
         };
-        let _ = reply.write_prefix(&bytes, response_len);
+        let Some(response) = bytes.get(..response_len) else {
+            return;
+        };
+        let _ = reply.write_bytes(response);
     }
 }
 
@@ -337,86 +390,101 @@ impl AppDataHandler for ControlLoopAppData {
 pub struct ControlLoopPackage;
 
 impl VescPackage for ControlLoopPackage {
-    type State = ControlLoopState;
+    type Shared = ControlLoopShared;
+    type Imu = ();
+    type AppData = ControlLoopAppData;
+    type AppDataReply = AppDataReplyBuffer<STATUS_BYTES>;
+    type CustomConfig = ();
+    type StartTokens = WriterPerm<StatusTag>;
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<Self::StartTokens, PackageStartError> {
+        let command = ControlCommand::default();
+        let (command_lock, command_perm) = Seqlock::new_pair(command);
+        let (status_lock, status_perm) = Seqlock::new_pair(ControlLoopStatus::new(0, 0, 0, 0));
+        payload.write_shared(ControlLoopShared {
+            command: command_lock,
+            status: status_lock,
+        });
+        payload.write_app_data(ControlLoopAppData {
+            command,
+            command_perm,
+        });
+        Ok(status_perm)
+    }
 
     fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        let mut started = start.install_runtime_state(ControlLoopState::new())?;
-        crate::start(&mut started)?;
-        Ok(started)
+        ctx: &mut PackageStartContext<'_, Self>,
+        status: Self::StartTokens,
+    ) -> Result<(), PackageStartError> {
+        const STACK_BYTES: usize = 1_024;
+        ctx.spawn_worker::<ControlLoopWorker, STACK_BYTES>(
+            vescpkg_rs::thread_name!("Control Loop"),
+            status,
+        )?;
+        #[cfg(feature = "multi-worker")]
+        ctx.spawn_worker::<ControlLoopAuxWorker, STACK_BYTES>(
+            vescpkg_rs::thread_name!("Control Aux"),
+            (),
+        )?;
+        Ok(())
     }
 }
 
-vescpkg_rs::vesc_package!(
-    ControlLoopPackage,
-    state = ControlLoopState,
-    app_data = ControlLoopAppData,
-    library
-);
-
-/// Initialize the example package.
-///
-/// # Errors
-///
-/// Returns an error when thread creation or app-data callback registration fails.
-pub fn start(
-    start: &mut StatefulPackageStart<'_, ControlLoopState>,
-) -> Result<(), PackageStartError> {
-    const STACK_BYTES: usize = 1_024;
-    #[cfg(feature = "multi-worker")]
-    start.spawn_threads((
-        ThreadSpec::worker::<ControlLoopWorker, STACK_BYTES>(vescpkg_rs::thread_name!(
-            "Control Loop"
-        )),
-        ThreadSpec::worker::<ControlLoopAuxWorker, STACK_BYTES>(vescpkg_rs::thread_name!(
-            "Control Aux"
-        )),
-    ))?;
-    #[cfg(not(feature = "multi-worker"))]
-    start.spawn_threads([ThreadSpec::worker::<ControlLoopWorker, STACK_BYTES>(
-        vescpkg_rs::thread_name!("Control Loop"),
-    )])?;
-    start.register_app_data::<ControlLoopAppData>()
-}
+vescpkg_rs::vesc_package!(ControlLoopPackage, library);
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CommandError, ControlLoopPackage, ControlLoopState, ControlLoopStatus, ControlLoopWorker,
-        SETPOINT_COMMAND, STATUS_BYTES, STATUS_COMMAND, encode_setpoint_command,
-        encode_status_command, handle_command,
+        ControlLoopPackage, ControlLoopState, ControlLoopStatus, ControlLoopWorker,
+        SETPOINT_COMMAND, STATUS_BYTES, STATUS_COMMAND, StatusTag, encode_setpoint_command,
+        encode_status_command,
     };
     use core::time::Duration;
-    use vescpkg_rs::testing::FirmwareTest;
+    use vescpkg_rs::PackageStopDisposition;
+    use vescpkg_rs::sync::{Seqlock, WriterPerm};
+    use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
+
+    fn status_seed() -> WriterPerm<StatusTag> {
+        // The harness worker publishes through the package's own status lock;
+        // the seed only supplies the zero-sized writer capability.
+        Seqlock::<ControlLoopStatus, StatusTag>::new_pair(ControlLoopStatus::new(0, 0, 0, 0)).1
+    }
 
     #[test]
     fn period_command_validates_before_changing_the_worker_schedule() {
         let fw = FirmwareTest::new();
-        let pkg = fw.start_package::<ControlLoopPackage>().unwrap();
-        let mut worker = pkg.worker::<ControlLoopWorker>().unwrap();
-        for ms in [10, 250, 33] {
-            let reply = pkg.dispatch_app_data(&[3, ms]).unwrap();
-            assert_eq!(reply.as_bytes(), Some(&[3, ms][..]));
-            for invalid in [9, 251] {
-                assert_eq!(
-                    pkg.dispatch_app_data(&[3, invalid]).unwrap().as_bytes(),
-                    Some(&[3, 0][..])
-                );
-                assert_eq!(worker.step(), Some(Duration::from_millis(u64::from(ms))));
-            }
-            for bad in [&[3][..], &[3, ms, 1]] {
-                assert_eq!(pkg.dispatch_app_data(bad).unwrap().as_bytes(), None);
-                assert_eq!(worker.step(), Some(Duration::from_millis(u64::from(ms))));
-            }
-        }
-        #[cfg(feature = "log-output")]
+        let pkg = TestPackage::<ControlLoopPackage>::start(&fw).unwrap();
         {
-            let mut line = [0; 32];
-            let len = fw.copy_last_log(&mut line);
-            assert_eq!(&line[..len], b"output=0");
+            let mut worker = pkg
+                .spawn_worker_harness::<ControlLoopWorker>(status_seed())
+                .unwrap();
+            for ms in [10, 250, 33] {
+                let reply = pkg.dispatch_app_data(&[3, ms]).unwrap();
+                assert_eq!(reply.as_bytes(), Some(&[3, ms][..]));
+                for invalid in [9, 251] {
+                    assert_eq!(
+                        pkg.dispatch_app_data(&[3, invalid]).unwrap().as_bytes(),
+                        Some(&[3, 0][..])
+                    );
+                    assert_eq!(worker.step(), Some(Duration::from_millis(u64::from(ms))));
+                }
+                for bad in [&[3][..], &[3, ms, 1]] {
+                    assert_eq!(pkg.dispatch_app_data(bad).unwrap().as_bytes(), None);
+                    assert_eq!(worker.step(), Some(Duration::from_millis(u64::from(ms))));
+                }
+            }
+            #[cfg(feature = "log-output")]
+            {
+                let mut line = [0; 32];
+                let len = fw.copy_last_log(&mut line);
+                assert_eq!(&line[..len], b"output=0");
+            }
         }
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]
@@ -447,43 +515,15 @@ mod tests {
     }
 
     #[test]
-    fn setpoint_and_status_commands_share_state() {
-        let mut state = ControlLoopState::new();
-        let mut response = [0_u8; STATUS_BYTES];
-
-        assert_eq!(
-            handle_command(&mut state, &encode_setpoint_command(100), &mut response,),
-            Ok(2)
-        );
-        state.tick();
-        let len =
-            handle_command(&mut state, &encode_status_command(), &mut response).expect("status");
-
-        assert_eq!(len, STATUS_BYTES);
-        let status = ControlLoopStatus::decode(&response).expect("decode status");
-        assert_eq!(status.setpoint(), 100);
-        assert_eq!(status.sampled_input(), 50);
-        assert_eq!(status.output(), 100);
-        assert_eq!(status.tick_count(), 1);
-    }
-
-    #[test]
-    fn command_decoder_rejects_malformed_requests_and_buffers() {
-        let mut state = ControlLoopState::new();
-        let mut response = [0_u8; STATUS_BYTES];
-
-        assert_eq!(
-            handle_command(&mut state, &[1, 1], &mut response),
-            Err(CommandError::InvalidLength)
-        );
-        assert_eq!(
-            handle_command(&mut state, &[99], &mut response),
-            Err(CommandError::UnknownCommand)
-        );
-        assert_eq!(
-            handle_command(&mut state, &[2], &mut [0_u8; 2]),
-            Err(CommandError::ResponseTooShort)
-        );
+    fn command_decoder_rejects_malformed_requests() {
+        let fw = FirmwareTest::new();
+        let pkg = TestPackage::<ControlLoopPackage>::start(&fw).expect("start");
+        let packets: [&[u8]; 3] = [&[1, 1], &[99], &[]];
+        for packet in packets {
+            let reply = pkg.dispatch_app_data(packet).expect("registered callback");
+            assert_eq!(reply.as_bytes(), None);
+        }
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]
@@ -508,79 +548,89 @@ mod tests {
 
     #[test]
     fn package_start_installs_the_shared_state_on_host() {
-        use vescpkg_rs::test_support::FirmwareTest;
-
         let firmware = FirmwareTest::new();
-        let package = firmware
-            .start_package::<super::ControlLoopPackage>()
+        let package = TestPackage::<ControlLoopPackage>::start(&firmware)
             .expect("start control-loop package");
 
-        assert!(package.is_state_installed());
-        let outcome = package
-            .app_data::<super::ControlLoopAppData>(&encode_setpoint_command(120))
+        let reply = package
+            .dispatch_app_data(&encode_setpoint_command(120))
             .expect("dispatch setpoint");
-        assert_eq!(outcome.reply(), Some(&[SETPOINT_COMMAND, 0][..]));
-        assert_eq!(package.with_state(|state| state.setpoint()), Some(120));
-        assert!(package.stop());
+        assert_eq!(reply.as_bytes(), Some(&[SETPOINT_COMMAND, 0][..]));
+        assert_eq!(
+            package
+                .shared()
+                .command
+                .read()
+                .map(|command| command.setpoint),
+            Some(120)
+        );
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]
     fn firmware_test_dispatches_registered_command_and_advances_worker() {
         let fw = FirmwareTest::new();
-        let pkg = fw.start_package::<ControlLoopPackage>().expect("start");
-        let mut worker = pkg.worker::<ControlLoopWorker>().expect("spawned worker");
+        let pkg = TestPackage::<ControlLoopPackage>::start(&fw).expect("start");
+        {
+            let mut worker = pkg
+                .spawn_worker_harness::<ControlLoopWorker>(status_seed())
+                .expect("control worker");
 
-        let command = encode_setpoint_command(100);
-        let reply = pkg
-            .dispatch_app_data(&command)
-            .expect("registered callback");
-        assert_eq!(reply.as_bytes(), Some(&[SETPOINT_COMMAND, 0][..]));
+            let command = encode_setpoint_command(100);
+            let reply = pkg
+                .dispatch_app_data(&command)
+                .expect("registered callback");
+            assert_eq!(reply.as_bytes(), Some(&[SETPOINT_COMMAND, 0][..]));
 
-        fw.advance_us(33_000);
-        assert_eq!(worker.step(), Some(Duration::from_millis(33)));
+            fw.advance_us(33_000);
+            assert_eq!(worker.step(), Some(Duration::from_millis(33)));
 
-        let reply = pkg
-            .dispatch_app_data(&encode_status_command())
-            .expect("registered callback");
-        let status = ControlLoopStatus::decode(reply.as_bytes().expect("status reply"))
-            .expect("decode status");
-        assert_eq!(status.setpoint(), 100);
-        assert_eq!(status.sampled_input(), 50);
-        assert_eq!(status.output(), 100);
-        assert_eq!(status.tick_count(), 1);
-        assert!(pkg.stop());
+            let reply = pkg
+                .dispatch_app_data(&encode_status_command())
+                .expect("registered callback");
+            let status = ControlLoopStatus::decode(reply.as_bytes().expect("status reply"))
+                .expect("decode status");
+            assert_eq!(status.setpoint(), 100);
+            assert_eq!(status.sampled_input(), 50);
+            assert_eq!(status.output(), 100);
+            assert_eq!(status.tick_count(), 1);
+        }
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 
     #[cfg(feature = "multi-worker")]
     #[test]
     fn firmware_test_runs_two_workers_on_shared_state_and_dispatches_commands() {
         let fw = FirmwareTest::new();
-        let pkg = fw.start_package::<ControlLoopPackage>().expect("start");
-        let mut worker = pkg.worker::<ControlLoopWorker>().expect("control worker");
-        let mut aux_worker = pkg
-            .worker::<super::ControlLoopAuxWorker>()
-            .expect("auxiliary worker");
+        let pkg = TestPackage::<ControlLoopPackage>::start(&fw).expect("start");
+        {
+            let mut worker = pkg
+                .spawn_worker_harness::<ControlLoopWorker>(status_seed())
+                .expect("control worker");
+            let mut aux_worker = pkg
+                .spawn_worker_harness::<super::ControlLoopAuxWorker>(())
+                .expect("auxiliary worker");
 
-        let reply = pkg
-            .dispatch_app_data(&encode_setpoint_command(100))
-            .expect("dispatch setpoint");
-        assert_eq!(reply.as_bytes(), Some(&[SETPOINT_COMMAND, 0][..]));
+            let reply = pkg
+                .dispatch_app_data(&encode_setpoint_command(100))
+                .expect("dispatch setpoint");
+            assert_eq!(reply.as_bytes(), Some(&[SETPOINT_COMMAND, 0][..]));
 
-        assert_eq!(worker.step(), Some(Duration::from_millis(33)));
-        assert_eq!(aux_worker.step(), Some(Duration::from_millis(100)));
-        assert_eq!(aux_worker.step(), Some(Duration::from_millis(100)));
-        assert_eq!(pkg.with_state(|state| state.tick_count()), Some(1));
-        assert_eq!(pkg.with_state(|state| state.aux_tick_count()), Some(2));
+            assert_eq!(worker.step(), Some(Duration::from_millis(33)));
+            assert_eq!(aux_worker.step(), Some(Duration::from_millis(100)));
+            assert_eq!(aux_worker.step(), Some(Duration::from_millis(100)));
+            assert_eq!(aux_worker.inner().ticks(), 2);
 
-        let reply = pkg
-            .dispatch_app_data(&encode_status_command())
-            .expect("dispatch status");
-        let status = ControlLoopStatus::decode(reply.as_bytes().expect("status reply"))
-            .expect("decode status");
-        assert_eq!(status.setpoint(), 100);
-        assert_eq!(status.sampled_input(), 50);
-        assert_eq!(status.output(), 100);
-        assert_eq!(status.tick_count(), 1);
-        assert!(pkg.stop());
+            let reply = pkg
+                .dispatch_app_data(&encode_status_command())
+                .expect("dispatch status");
+            let status = ControlLoopStatus::decode(reply.as_bytes().expect("status reply"))
+                .expect("decode status");
+            assert_eq!(status.setpoint(), 100);
+            assert_eq!(status.sampled_input(), 50);
+            assert_eq!(status.output(), 100);
+            assert_eq!(status.tick_count(), 1);
+        }
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 }

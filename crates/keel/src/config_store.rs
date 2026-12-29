@@ -18,8 +18,8 @@ const _: () = assert!(
 );
 use keel_core::ride::RawBoardParams;
 use vescpkg_rs::{
-    ConfigBytes, ConfigXml, EepromWordOffset, Firmware, FirmwareEffects, StatefulCallbackContext,
-    StatefulCustomConfigCallback, VescConfig,
+    ConfigXml, CustomConfigHandler, EepromWordOffset, Firmware, FirmwareEffects, NoSlowIo,
+    VescConfig,
 };
 
 const IMAGE_LEN: usize = 64;
@@ -306,26 +306,41 @@ pub(crate) fn persist(fw: Firmware, effects: &FirmwareEffects, settings: KeelSet
 }
 
 /// VESC Tool settings bridge for the active Keel session.
-pub(crate) struct KeelCustomConfig;
+/// Keel custom-config callback handler.
+pub struct KeelCustomConfig;
 
-impl StatefulCustomConfigCallback<VESC_TOOL_CONFIG_LEN> for KeelCustomConfig {
-    type State = super::Session;
+impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
+    const LEN: usize = VESC_TOOL_CONFIG_LEN;
     type Error = ();
 
-    fn default_config() -> ConfigBytes<'static, VESC_TOOL_CONFIG_LEN> {
-        ConfigBytes::new(&VESC_TOOL_DEFAULT_CONFIG)
+    fn default_config() -> &'static [u8] {
+        &VESC_TOOL_DEFAULT_CONFIG
     }
 
-    fn current_config(state: &Self::State) -> ConfigBytes<'_, VESC_TOOL_CONFIG_LEN> {
-        ConfigBytes::new(state.vesc_tool_config.as_bytes())
+    fn write_current_config(
+        shared: &super::KeelShared,
+        out: &mut [u8],
+        _fw: &Firmware,
+        lock: &mut NoSlowIo,
+    ) -> usize {
+        shared.with_session(lock, |state| {
+            out.get_mut(..VESC_TOOL_CONFIG_LEN)
+                .map_or(0, |destination| {
+                    destination.copy_from_slice(state.vesc_tool_config.as_bytes());
+                    VESC_TOOL_CONFIG_LEN
+                })
+        })
     }
 
     fn set_config(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
-        config: ConfigBytes<'_, VESC_TOOL_CONFIG_LEN>,
+        shared: &super::KeelShared,
+        bytes: &[u8],
+        _fw: &Firmware,
+        io: &mut FirmwareEffects,
     ) -> Result<(), Self::Error> {
-        let settings = decode_vesc_tool_config(config.as_bytes()).map_err(|_| ())?;
-        context.with_state_mut(|state| state.apply_settings(settings).map_err(|_| ()))
+        let config: &[u8; VESC_TOOL_CONFIG_LEN] = bytes.try_into().map_err(|_| ())?;
+        let settings = decode_vesc_tool_config(config).map_err(|_| ())?;
+        shared.with_session(io, |state| state.apply_settings(settings).map_err(|_| ()))
     }
 
     fn config_xml() -> ConfigXml<'static> {

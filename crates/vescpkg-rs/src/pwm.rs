@@ -6,8 +6,10 @@
 
 use core::marker::PhantomData;
 #[cfg(not(target_arch = "arm"))]
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_arch = "arm")]
+use crate::runtime::flag_bits;
 
 /// Firmware-compatible PWM callback function.
 pub type PwmCallback = unsafe extern "C" fn();
@@ -46,7 +48,7 @@ fn is_pwm_callback_active() -> bool {
 #[cfg(target_arch = "arm")]
 fn is_pwm_callback_active() -> bool {
     crate::runtime::current_callback_flags()
-        .is_some_and(|flags| flags.pwm_callback_active.load(Ordering::Acquire))
+        .is_some_and(|flags| flags.is_set(flag_bits::PWM_CALLBACK_ACTIVE))
 }
 
 /// Safe behavior for a typed PWM callback.
@@ -112,18 +114,16 @@ fn release_pwm_callback(lease: &RegisteredLease) {
     #[cfg(not(target_arch = "arm"))]
     let _ = lease;
     #[cfg(target_arch = "arm")]
-    let (registered, active) = (
-        &lease.flags.pwm_callback_registered,
-        &lease.flags.pwm_callback_active,
-    );
+    lease.flags.clear(flag_bits::PWM_CALLBACK_ACTIVE);
     #[cfg(not(target_arch = "arm"))]
-    let (registered, active) = (&PWM_CALLBACK_REGISTERED, &PWM_CALLBACK_ACTIVE);
-
-    active.store(false, Ordering::Release);
+    PWM_CALLBACK_ACTIVE.store(false, Ordering::Release);
     // Retain ownership if the callback cannot be cleared from firmware.
     // SAFETY: passing `None` clears the firmware's PWM callback slot.
     if unsafe { crate::ffi::mc_set_pwm_callback(None) }.is_some() {
-        registered.store(false, Ordering::Release);
+        #[cfg(target_arch = "arm")]
+        lease.flags.clear(flag_bits::PWM_CALLBACK_REGISTERED);
+        #[cfg(not(target_arch = "arm"))]
+        PWM_CALLBACK_REGISTERED.store(false, Ordering::Release);
     }
 }
 
@@ -131,17 +131,18 @@ fn register_impl(callback: PwmCallback) -> Result<RegisteredLease, PwmCallbackEr
     #[cfg(target_arch = "arm")]
     let flags = crate::runtime::current_callback_flags().ok_or(PwmCallbackError::Unavailable)?;
     #[cfg(target_arch = "arm")]
-    let (registered, active) = (&flags.pwm_callback_registered, &flags.pwm_callback_active);
+    let claimed = flags.try_claim(flag_bits::PWM_CALLBACK_REGISTERED);
     #[cfg(not(target_arch = "arm"))]
-    let (registered, active) = (&PWM_CALLBACK_REGISTERED, &PWM_CALLBACK_ACTIVE);
-
-    if registered
+    let claimed = PWM_CALLBACK_REGISTERED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+        .is_ok();
+    if !claimed {
         return Err(PwmCallbackError::AlreadyRegistered);
     }
-    active.store(true, Ordering::Release);
+    #[cfg(target_arch = "arm")]
+    flags.set(flag_bits::PWM_CALLBACK_ACTIVE);
+    #[cfg(not(target_arch = "arm"))]
+    PWM_CALLBACK_ACTIVE.store(true, Ordering::Release);
     // SAFETY: `callback` obeys VESC's PWM callback C ABI and remains valid until
     // the returned lease clears it on drop.
     if unsafe { crate::ffi::mc_set_pwm_callback(Some(callback)) }.is_some() {
@@ -150,8 +151,16 @@ fn register_impl(callback: PwmCallback) -> Result<RegisteredLease, PwmCallbackEr
             flags,
         });
     }
-    active.store(false, Ordering::Release);
-    registered.store(false, Ordering::Release);
+    #[cfg(target_arch = "arm")]
+    {
+        flags.clear(flag_bits::PWM_CALLBACK_ACTIVE);
+        flags.clear(flag_bits::PWM_CALLBACK_REGISTERED);
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        PWM_CALLBACK_ACTIVE.store(false, Ordering::Release);
+        PWM_CALLBACK_REGISTERED.store(false, Ordering::Release);
+    }
     Err(PwmCallbackError::Unavailable)
 }
 

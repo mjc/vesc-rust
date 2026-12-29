@@ -181,10 +181,34 @@ fn remote_command_owns_input(now: SystemInstant, command_epoch: SystemInstant) -
         .is_none_or(|age| age <= REMOTE_INPUT_TIMEOUT.saturating_to_ticks())
 }
 
+pub(in crate::package) fn request_ready_current(
+    move_target: Option<Speed>,
+    move_integral: &mut MotorTorque,
+    vehicle_speed: Speed,
+    elapsed: VescSeconds,
+    torque_constant: MotorTorqueConstant,
+) -> Option<MotorCurrent> {
+    let Some(target) = move_target else {
+        *move_integral = MotorTorque::ZERO;
+        return None;
+    };
+    let error = target.as_kilometers_per_hour() - vehicle_speed.as_kilometers_per_hour();
+    advance_remote_move_integral(move_integral, error, elapsed);
+    Some(
+        torque_constant.motor_current_from_torque(MotorTorque::from_newton_meters(
+            (1.2 * error + move_integral.as_newton_meters()).clamp(-10.0, 10.0),
+        )),
+    )
+}
+
 impl RemoteControlState {
     #[cfg(test)]
     pub(super) fn set_input(&mut self, input: SignedRatio) {
         self.input = input;
+    }
+
+    pub(super) const fn move_target(self) -> Option<Speed> {
+        self.move_target
     }
 
     pub(super) fn reset_runtime_vars(&mut self) {
@@ -347,22 +371,19 @@ impl RemoteControlState {
         self.move_target = target;
     }
 
+    #[cfg(test)]
     pub(super) fn request_ready_current(
         &mut self,
         vehicle_speed: Speed,
         elapsed: VescSeconds,
         torque_constant: MotorTorqueConstant,
     ) -> Option<MotorCurrent> {
-        let Some(target) = self.move_target else {
-            self.move_integral = MotorTorque::ZERO;
-            return None;
-        };
-        let error = target.as_kilometers_per_hour() - vehicle_speed.as_kilometers_per_hour();
-        advance_remote_move_integral(&mut self.move_integral, error, elapsed);
-        Some(
-            torque_constant.motor_current_from_torque(MotorTorque::from_newton_meters(
-                (1.2 * error + self.move_integral.as_newton_meters()).clamp(-10.0, 10.0),
-            )),
+        request_ready_current(
+            self.move_target,
+            &mut self.move_integral,
+            vehicle_speed,
+            elapsed,
+            torque_constant,
         )
     }
 }

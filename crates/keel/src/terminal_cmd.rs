@@ -3,7 +3,7 @@
 
 use core::ffi::CStr;
 use vescpkg_rs::{
-    Current, FirmwareFaultWireCode, FirmwareLog, Resistance, StatefulCallbackContext,
+    Current, Firmware, FirmwareEffects, FirmwareFaultWireCode, FirmwareLog, Resistance,
     StatefulTerminalHandler, TerminalArgs, VescSeconds, Voltage,
 };
 
@@ -69,17 +69,20 @@ struct ConfigSnapshot {
     max_voltage: Voltage,
 }
 
-impl StatefulTerminalHandler for KeelTerminal {
-    type State = super::Session;
-
-    fn run(ctx: &mut StatefulCallbackContext<'_, Self::State>, mut args: TerminalArgs<'_>) {
+impl StatefulTerminalHandler<super::KeelShared> for KeelTerminal {
+    fn run(
+        shared: &super::KeelShared,
+        mut args: TerminalArgs<'_>,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) {
         let arg = args.next();
         let subarg = args.next();
         let third = args.next();
         let mut log = FirmwareLog::<320>::new();
         match parse_command(arg, subarg, third) {
             Command::Status => {
-                let snapshot = ctx.with_state(|s| Status {
+                let snapshot = shared.with_session(io, |s| Status {
                     control: s.control,
                     count: s.sample_count(),
                     observed_hz: s.observed_hz,
@@ -93,7 +96,6 @@ impl StatefulTerminalHandler for KeelTerminal {
                     last_limit: s.last_limit,
                     assist_limit: s.reading().and_then(|reading| reading.assistance_limit()),
                 });
-                let fw = ctx.firmware();
                 let telemetry = fw.telemetry();
                 let fault_desc =
                     telemetry.firmware_fault_description_for(snapshot.active_fault_code);
@@ -105,7 +107,7 @@ impl StatefulTerminalHandler for KeelTerminal {
                 format_status_line(&mut log, snapshot, fault_desc, abi_rev);
             }
             Command::Config => {
-                let snapshot = ctx.with_state(|s| ConfigSnapshot {
+                let snapshot = shared.with_session(io, |s| ConfigSnapshot {
                     board: s.settings.board(),
                     resistance: s.settings.resistance(),
                     drive: s.settings.drive_current(),
@@ -121,23 +123,21 @@ impl StatefulTerminalHandler for KeelTerminal {
                 let enabled = match action {
                     PlotAction::Enable => {
                         let enabled = true;
-                        ctx.with_state_mut(|s| s.plot_enabled = enabled);
+                        shared.with_session(io, |s| s.plot_enabled = enabled);
                         enabled
                     }
                     PlotAction::Disable => {
                         let enabled = false;
-                        ctx.with_state_mut(|s| s.plot_enabled = enabled);
+                        shared.with_session(io, |s| s.plot_enabled = enabled);
                         enabled
                     }
-                    PlotAction::Query => ctx.with_state(|s| s.plot_enabled),
+                    PlotAction::Query => shared.with_session(io, |s| s.plot_enabled),
                 };
                 format_plot_line(&mut log, enabled);
             }
             Command::Usage => log.write_bytes(USAGE),
         }
-        ctx.with_effects(|effects| {
-            let _ = log.flush(effects);
-        });
+        let _ = log.flush(io);
     }
 }
 

@@ -43,32 +43,43 @@ pub mod extensions;
 pub mod sync;
 pub mod threads;
 
+use vesc_protocol::ble_loopback::MAX_LOOPBACK_FRAME_BYTES;
 pub use vesc_protocol::{Frame as ProtocolFrame, WireCommand, WireVersion};
+use vescpkg_rs::AppDataReplyBuffer;
 use vescpkg_rs::prelude::*;
 
 struct LoopbackPackage;
 
 impl VescPackage for LoopbackPackage {
-    type State = ();
+    type Shared = ();
+    type Imu = ();
+    type AppData = app_data::LoopbackAppData;
+    type AppDataReply = AppDataReplyBuffer<MAX_LOOPBACK_FRAME_BYTES>;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(start: PackageStart<'_>) -> Result<StatefulPackageStart<'_, ()>, PackageStartError> {
-        let mut started = start.install_stateless()?;
-        crate::start(&mut started)?;
-        Ok(started)
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(());
+        payload.write_app_data(app_data::LoopbackAppData);
+        Ok(())
+    }
+
+    fn start(ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        threads::register(ctx)?;
+        extensions::register(ctx)
     }
 }
 
 vescpkg_rs::vesc_package!(LoopbackPackage);
 
-pub(crate) fn start(start: &mut StatefulPackageStart<'_, ()>) -> Result<(), PackageStartError> {
-    threads::register(start)?;
-    app_data::register(start)?;
-    start.register_extensions(extensions::package_extension_descriptors())
-}
-
 #[cfg(test)]
 mod tests {
     use super::extensions;
+    use vescpkg_rs::PackageStopDisposition;
     use vescpkg_rs::test_support::FirmwareTest;
 
     #[test]
@@ -84,21 +95,17 @@ mod tests {
             .start_package::<super::LoopbackPackage>()
             .expect("start loopback package");
 
-        assert!(package.is_state_installed());
-        assert!(package.stop());
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]
     fn loopback_start_returns_ok_without_duplicate_app_data_claim() {
         let firmware = FirmwareTest::new();
         let package = firmware
-            .start_package_with::<super::LoopbackPackage>(|start| {
-                let mut started = start.install_stateless()?;
-                super::start(&mut started)?;
-                Ok(started)
-            })
+            .start_package::<super::LoopbackPackage>()
             .expect("start loopback");
 
-        assert!(package.stop());
+        assert_eq!(firmware.registered_extension_count(), 2);
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 }

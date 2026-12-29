@@ -4,7 +4,7 @@ use vesc_protocol::audio_smoke::{
     BEEP_COMMAND, BEEP_RESPONSE_BYTES, BeepStatus, encode_beep_response,
 };
 use vescpkg_rs::prelude::*;
-use vescpkg_rs::{FocAudio, FocAudioError};
+use vescpkg_rs::{AbiError, FocAudio, FocAudioError};
 
 /// Error returned before the fixed audio request reaches firmware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,12 +17,15 @@ pub enum AudioSmokeCommandError {
 
 /// Handle the fixed short-beep command, or return `None` for another protocol.
 ///
+/// An unobserved audio capability is reported as [`BeepStatus::Unavailable`]
+/// in the response rather than as an error.
+///
 /// # Errors
 ///
 /// Returns an error when the recognized request has the wrong length or the
 /// response buffer is too short.
 pub fn handle_audio_smoke_command(
-    audio: FocAudio,
+    audio: Result<FocAudio, AbiError>,
     packet: &[u8],
     response: &mut [u8],
 ) -> Result<Option<usize>, AudioSmokeCommandError> {
@@ -35,11 +38,14 @@ pub fn handle_audio_smoke_command(
     let output = response
         .get_mut(..BEEP_RESPONSE_BYTES)
         .ok_or(AudioSmokeCommandError::ResponseTooShort)?;
-    let status = match audio.beep(
-        Frequency::from_hertz(440.0),
-        VescSeconds::from_seconds(0.05),
-        Voltage::from_volts(0.5),
-    ) {
+    let beep = audio.map_or(Err(FocAudioError::Unavailable), |audio| {
+        audio.beep(
+            Frequency::from_hertz(440.0),
+            VescSeconds::from_seconds(0.05),
+            Voltage::from_volts(0.5),
+        )
+    });
+    let status = match beep {
         Ok(()) => BeepStatus::Played,
         Err(FocAudioError::Unavailable) => BeepStatus::Unavailable,
         Err(
@@ -66,10 +72,13 @@ mod tests {
         let firmware = FirmwareTest::new();
         let mut response = [0_u8; 2];
 
-        let len =
-            handle_audio_smoke_command(firmware.audio(), &encode_beep_command(), &mut response)
-                .expect("valid command")
-                .expect("audio command");
+        let len = handle_audio_smoke_command(
+            firmware.capabilities().audio(),
+            &encode_beep_command(),
+            &mut response,
+        )
+        .expect("valid command")
+        .expect("audio command");
         assert_eq!(len, response.len());
         assert_eq!(
             BeepResponse::decode(&response).map(BeepResponse::status),
@@ -77,9 +86,13 @@ mod tests {
         );
 
         firmware.set_audio_available(false);
-        handle_audio_smoke_command(firmware.audio(), &encode_beep_command(), &mut response)
-            .expect("valid command")
-            .expect("audio command");
+        handle_audio_smoke_command(
+            firmware.capabilities().audio(),
+            &encode_beep_command(),
+            &mut response,
+        )
+        .expect("valid command")
+        .expect("audio command");
         assert_eq!(
             BeepResponse::decode(&response).map(BeepResponse::status),
             Ok(BeepStatus::Unavailable)
@@ -92,15 +105,19 @@ mod tests {
         let mut response = [0_u8; 2];
 
         assert_eq!(
-            handle_audio_smoke_command(firmware.audio(), &[BEEP_COMMAND, 0], &mut response),
+            handle_audio_smoke_command(
+                firmware.capabilities().audio(),
+                &[BEEP_COMMAND, 0],
+                &mut response
+            ),
             Err(AudioSmokeCommandError::InvalidLength)
         );
         assert_eq!(
-            handle_audio_smoke_command(firmware.audio(), &[0], &mut response),
+            handle_audio_smoke_command(firmware.capabilities().audio(), &[0], &mut response),
             Ok(None)
         );
         assert_eq!(
-            handle_audio_smoke_command(firmware.audio(), &[BEEP_COMMAND], &mut []),
+            handle_audio_smoke_command(firmware.capabilities().audio(), &[BEEP_COMMAND], &mut []),
             Err(AudioSmokeCommandError::ResponseTooShort)
         );
     }

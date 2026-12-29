@@ -92,40 +92,63 @@ fn package_motor_construction_reports_a_missing_required_slot() {
 
 #[test]
 fn firmware_and_contexts_expose_live_capabilities_and_effect_handles() {
+    use core::sync::atomic::{AtomicBool, Ordering};
     use vescpkg_rs::{
-        AppDataHandler, AppDataPacket, AppDataReply, EepromWord, EepromWordOffset,
-        PackageRuntimeState, PackageStateStore, StatefulCallbackContext,
+        AppDataHandler, AppDataPacket, AppDataReply, EepromWord, EepromWordOffset, Firmware,
+        FirmwareEffects, NoAppDataReply, PackageStartContext, PackageStartError, PayloadInit,
+        VescPackage,
     };
 
     const EXPECTED: EepromWord = EepromWord::from_u32(0x1234_5678);
-    struct CallbackState {
-        saw_nvm_missing: bool,
-        saw_expected_eeprom: bool,
-    }
-    static CALLBACK_STATE: PackageStateStore<CallbackState> = PackageStateStore::new();
-    impl PackageRuntimeState for CallbackState {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &CALLBACK_STATE
-        }
+    #[derive(Default)]
+    struct CallbackShared {
+        saw_nvm_missing: AtomicBool,
+        saw_expected_eeprom: AtomicBool,
     }
     struct Callback;
-    impl AppDataHandler for Callback {
-        type State = CallbackState;
-
+    impl AppDataHandler<CallbackShared> for Callback {
         fn handle(
-            context: &mut StatefulCallbackContext<'_, Self::State>,
+            &mut self,
+            shared: &CallbackShared,
             _packet: AppDataPacket<'_>,
             _reply: &mut AppDataReply<'_>,
+            fw: &Firmware,
+            io: &mut FirmwareEffects,
         ) {
-            let missing_nvm = context.firmware().capabilities().nvm().is_err();
-            let eeprom_matches = context.with_effects(|effects| {
-                let address = EepromWordOffset::from_index(0);
-                effects.eeprom().read(address) == Some(EXPECTED)
-            });
-            context.with_state_mut(|state| {
-                state.saw_nvm_missing = missing_nvm;
-                state.saw_expected_eeprom = eeprom_matches;
-            });
+            let missing_nvm = fw.capabilities().nvm().is_err();
+            let address = EepromWordOffset::from_index(0);
+            let eeprom_matches = io.eeprom().read(address) == Some(EXPECTED);
+            shared.saw_nvm_missing.store(missing_nvm, Ordering::SeqCst);
+            shared
+                .saw_expected_eeprom
+                .store(eeprom_matches, Ordering::SeqCst);
+        }
+    }
+    struct CapabilityPackage;
+    impl VescPackage for CapabilityPackage {
+        type Shared = CallbackShared;
+        type Imu = ();
+        type AppData = Callback;
+        type AppDataReply = NoAppDataReply;
+        type CustomConfig = ();
+        type StartTokens = ();
+
+        fn init_payload(
+            payload: &mut PayloadInit<'_, Self>,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Result<(), PackageStartError> {
+            payload.write_shared(CallbackShared::default());
+            payload.write_app_data(Callback);
+            Ok(())
+        }
+
+        fn start(ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+            assert_eq!(
+                ctx.firmware().capabilities().nvm().unwrap_err().slot(),
+                VescIfAbi::READ_NVM
+            );
+            Ok(())
         }
     }
 
@@ -149,13 +172,6 @@ fn firmware_and_contexts_expose_live_capabilities_and_effect_handles() {
     );
     assert!(firmware.capabilities().can_bus().is_ok());
 
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let start = vescpkg_rs::test_support::package_start(&mut info);
-    assert_eq!(
-        start.firmware().capabilities().nvm().unwrap_err().slot(),
-        VescIfAbi::READ_NVM
-    );
-
     let address = EepromWordOffset::from_index(0);
     firmware.with_effects(|effects| {
         assert_eq!(
@@ -167,16 +183,12 @@ fn firmware_and_contexts_expose_live_capabilities_and_effect_handles() {
         assert!(effects.settings().motor_current_max().current().as_amps() > 0.0);
     });
 
-    let mut state = CallbackState {
-        saw_nvm_missing: false,
-        saw_expected_eeprom: false,
-    };
-    let guard =
-        vescpkg_rs::test_support::install_state(&CALLBACK_STATE, &mut state).expect("installed");
-    assert!(vescpkg_rs::test_support::invoke_stateful_app_data_handler::<Callback>(&[]));
-    drop(guard);
-    assert!(state.saw_nvm_missing);
-    assert!(state.saw_expected_eeprom);
+    let package = firmware
+        .start_package::<CapabilityPackage>()
+        .expect("start capability package");
+    let _ = package.send_app_data(&[]);
+    assert!(package.shared().saw_nvm_missing.load(Ordering::SeqCst));
+    assert!(package.shared().saw_expected_eeprom.load(Ordering::SeqCst));
 
     firmware.set_presence(VescIfPresence::empty());
     assert_eq!(firmware.capabilities().presence(), VescIfPresence::empty());

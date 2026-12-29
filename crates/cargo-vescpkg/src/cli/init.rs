@@ -341,49 +341,65 @@ fn render_template_main(template: PackageTemplate) -> &'static str {
 #![cfg_attr(target_arch = "arm", no_main)]
 #![forbid(unsafe_code)]
 
+use vescpkg_rs::AppDataReplyBuffer;
 use vescpkg_rs::prelude::*;
 
 struct Package;
+struct Shared;
 struct EchoAppData;
 
 impl VescPackage for Package {
-    type State = ();
+    type Shared = Shared;
+    type Imu = ();
+    type AppData = EchoAppData;
+    type AppDataReply = AppDataReplyBuffer;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(start: PackageStart<'_>) -> Result<StatefulPackageStart<'_, ()>, PackageStartError> {
-        let mut started = start.install_stateless()?;
-        started.register_app_data::<EchoAppData>()?;
-        Ok(started)
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(Shared);
+        payload.write_app_data(EchoAppData);
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
-vescpkg_rs::vesc_package!(Package, app_data = EchoAppData);
+vescpkg_rs::vesc_package!(Package);
 
-impl AppDataHandler for EchoAppData {
-    type State = ();
-
+impl AppDataHandler<Shared> for EchoAppData {
     fn handle(
-        _context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        _shared: &Shared,
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
     ) {
-        let bytes = packet.as_bytes();
-        let _ = reply.write_prefix(bytes, bytes.len());
+        let _ = reply.write_bytes(packet.as_bytes());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Package;
-    use vescpkg_rs::testing::FirmwareTest;
+    use vescpkg_rs::PackageStopDisposition;
+    use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
 
     #[test]
     fn echoes_app_data_packets_through_production_handler() {
         let fw = FirmwareTest::new();
-        let pkg = fw.start_package::<Package>().expect("start package");
+        let mut pkg = TestPackage::<Package>::start(&fw).expect("start package");
 
-        let reply = pkg.dispatch_app_data(b"vesc").expect("dispatch");
-        assert_eq!(reply.as_bytes(), Some(&b"vesc"[..]));
-        assert!(pkg.stop());
+        let reply = pkg.send_app_data(b"vesc").expect("reply");
+        assert_eq!(reply, b"vesc");
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 }
 "#
@@ -393,8 +409,10 @@ mod tests {
 #![cfg_attr(target_arch = "arm", no_main)]
 #![forbid(unsafe_code)]
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use vescpkg_rs::AppDataReplyBuffer;
 use vescpkg_rs::prelude::*;
-use vescpkg_rs::FirmwareMotorTelemetry;
 
 const STATUS_COMMAND: u8 = 1;
 
@@ -416,65 +434,72 @@ fn gauge_voltage(input: vescpkg_rs::InputVoltage) -> f32 {
     input.voltage().as_volts() + OFFSET_V
 }
 
-struct MonitorState {
-    telemetry: FirmwareMotorTelemetry,
-    queries: u32,
+struct MonitorShared {
+    queries: AtomicU32,
 }
 
 struct Package;
 struct MonitorAppData;
 
 impl VescPackage for Package {
-    type State = MonitorState;
+    type Shared = MonitorShared;
+    type Imu = ();
+    type AppData = MonitorAppData;
+    type AppDataReply = AppDataReplyBuffer<{ MonitorStatus::WIRE_LEN }>;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        let telemetry = start.firmware().telemetry();
-        let mut started = start.install_runtime_state(MonitorState {
-            telemetry,
-            queries: 0,
-        })?;
-        started.register_app_data::<MonitorAppData>()?;
-        Ok(started)
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(MonitorShared {
+            queries: AtomicU32::new(0),
+        });
+        payload.write_app_data(MonitorAppData);
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
-vescpkg_rs::vesc_package!(Package, state = MonitorState, app_data = MonitorAppData);
+vescpkg_rs::vesc_package!(Package);
 
-impl AppDataHandler for MonitorAppData {
-    type State = MonitorState;
-
+impl AppDataHandler<MonitorShared> for MonitorAppData {
     fn handle(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        shared: &MonitorShared,
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
     ) {
         if packet.as_bytes() != [STATUS_COMMAND] {
             return;
         }
-        let mut encoded = [0_u8; MonitorStatus::WIRE_LEN];
-        let Some(len) = context.with_state_mut(|state| {
-            state.queries = state.queries.saturating_add(1);
-            let status = MonitorStatus {
-                voltage_v: gauge_voltage(state.telemetry.input_voltage()),
-                mosfet_temp_c: state
-                    .telemetry
-                    .mosfet_temperature()
-                    .temperature()
-                    .as_degrees_celsius(),
-                motor_temp_c: state
-                    .telemetry
-                    .motor_temperature()
-                    .temperature()
-                    .as_degrees_celsius(),
-                queries: state.queries,
-            };
-            status.encode(&mut encoded)
-        }) else {
-            return;
+        let telemetry = fw.telemetry();
+        let status = MonitorStatus {
+            voltage_v: gauge_voltage(telemetry.input_voltage()),
+            mosfet_temp_c: telemetry
+                .mosfet_temperature()
+                .temperature()
+                .as_degrees_celsius(),
+            motor_temp_c: telemetry
+                .motor_temperature()
+                .temperature()
+                .as_degrees_celsius(),
+            queries: shared
+                .queries
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1),
         };
-        let _ = reply.write_prefix(&encoded, len);
+        let mut encoded = [0_u8; MonitorStatus::WIRE_LEN];
+        if status.encode(&mut encoded).is_some() {
+            let _ = reply.write_bytes(&encoded);
+        }
     }
 }
 
@@ -482,8 +507,8 @@ impl AppDataHandler for MonitorAppData {
 mod tests {
     use super::{MonitorStatus, Package, STATUS_COMMAND};
     use vescpkg_rs::prelude::{Temperature, Voltage};
-    use vescpkg_rs::testing::FirmwareTest;
-    use vescpkg_rs::{InputVoltage, MosfetTemperature, MotorTemperature};
+    use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
+    use vescpkg_rs::{InputVoltage, MosfetTemperature, MotorTemperature, PackageStopDisposition};
 
     #[test]
     fn monitor_reports_live_telemetry_through_production_handler() {
@@ -493,11 +518,10 @@ mod tests {
             MosfetTemperature::new(Temperature::from_degrees_celsius(32.5)),
             MotorTemperature::new(Temperature::from_degrees_celsius(41.0)),
         );
-        let pkg = fw.start_package::<Package>().expect("start package");
+        let mut pkg = TestPackage::<Package>::start(&fw).expect("start package");
 
-        let reply = pkg.dispatch_app_data(&[STATUS_COMMAND]).expect("dispatch");
-        let status = MonitorStatus::decode(reply.as_bytes().expect("reply bytes"))
-            .expect("decode status");
+        let reply = pkg.send_app_data(&[STATUS_COMMAND]).expect("reply");
+        let status = MonitorStatus::decode(&reply).expect("decode status");
         assert!((status.voltage_v - 50.4).abs() < 0.02);
         assert!((status.mosfet_temp_c - 32.5).abs() < 0.2);
         assert!((status.motor_temp_c - 41.0).abs() < 0.2);
@@ -508,10 +532,10 @@ mod tests {
             MosfetTemperature::new(Temperature::from_degrees_celsius(30.0)),
             MotorTemperature::new(Temperature::from_degrees_celsius(-5.0)),
         );
-        let reply = pkg.dispatch_app_data(&[STATUS_COMMAND]).expect("second dispatch");
+        let reply = pkg.send_app_data(&[STATUS_COMMAND]).expect("second reply");
         // Big-endian fields read by package/ui.qml, including the command ID.
-        assert_eq!(reply.as_bytes().unwrap(), &[1, 0x12, 0xc0, 1, 44, 0xff, 0xce, 0, 0, 0, 2]);
-        assert!(pkg.stop());
+        assert_eq!(reply, [1_u8, 0x12, 0xc0, 1, 44, 0xff, 0xce, 0, 0, 0, 2]);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 }
 "#
@@ -521,7 +545,10 @@ mod tests {
 #![cfg_attr(target_arch = "arm", no_main)]
 #![forbid(unsafe_code)]
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
+
+use vescpkg_rs::AppDataReplyBuffer;
 use vescpkg_rs::prelude::*;
 
 const STATUS_COMMAND: u8 = 1;
@@ -533,87 +560,112 @@ struct WorkerStatus {
     ticks: u32,
 }
 
-struct WorkerState {
-    ticks: u32,
+struct WorkerShared {
+    ticks: AtomicU32,
 }
 
 struct Package;
 struct LoopWorker;
 struct WorkerAppData;
 
-impl Worker for LoopWorker {
-    type State = WorkerState;
+impl Worker<WorkerShared> for LoopWorker {
+    type Seed = ();
 
-    fn start(_context: &mut ThreadContext<Self::State>) -> Option<Self> {
+    fn start(
+        _shared: &WorkerShared,
+        (): (),
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Self> {
         Some(Self)
     }
 
-    fn step(&mut self, context: &mut ThreadContext<Self::State>) -> Option<Duration> {
-        let _ = context.with_state_mut(|state| {
-            state.ticks = state.ticks.saturating_add(1);
-        });
+    fn step(
+        &mut self,
+        shared: &WorkerShared,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Duration> {
+        shared.ticks.fetch_add(1, Ordering::AcqRel);
         Some(WORKER_PERIOD)
     }
 }
 
-impl AppDataHandler for WorkerAppData {
-    type State = WorkerState;
-
+impl AppDataHandler<WorkerShared> for WorkerAppData {
     fn handle(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        shared: &WorkerShared,
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
     ) {
         if packet.as_bytes() != [STATUS_COMMAND] {
             return;
         }
-        let mut encoded = [0_u8; WorkerStatus::WIRE_LEN];
-        let Some(len) = context.with_state(|state| {
-            WorkerStatus { ticks: state.ticks }.encode(&mut encoded)
-        }) else {
-            return;
+        let status = WorkerStatus {
+            ticks: shared.ticks.load(Ordering::Acquire),
         };
-        let _ = reply.write_prefix(&encoded, len);
+        let mut encoded = [0_u8; WorkerStatus::WIRE_LEN];
+        if status.encode(&mut encoded).is_some() {
+            let _ = reply.write_bytes(&encoded);
+        }
     }
 }
 
 impl VescPackage for Package {
-    type State = WorkerState;
+    type Shared = WorkerShared;
+    type Imu = ();
+    type AppData = WorkerAppData;
+    type AppDataReply = AppDataReplyBuffer<{ WorkerStatus::WIRE_LEN }>;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(WorkerShared {
+            ticks: AtomicU32::new(0),
+        });
+        payload.write_app_data(WorkerAppData);
+        Ok(())
+    }
+
+    fn start(ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
         const STACK_BYTES: usize = 1_024;
-        let mut started = start.install_runtime_state(WorkerState { ticks: 0 })?;
-        started.spawn_threads([ThreadSpec::worker::<LoopWorker, STACK_BYTES>(
+        ctx.spawn_worker::<LoopWorker, STACK_BYTES>(
             vescpkg_rs::thread_name!("Package Worker"),
-        )])?;
-        started.register_app_data::<WorkerAppData>()?;
-        Ok(started)
+            (),
+        )
     }
 }
 
-vescpkg_rs::vesc_package!(Package, state = WorkerState, app_data = WorkerAppData);
+vescpkg_rs::vesc_package!(Package);
 
 #[cfg(test)]
 mod tests {
     use super::{LoopWorker, Package, STATUS_COMMAND, WORKER_PERIOD, WorkerStatus};
-    use vescpkg_rs::testing::FirmwareTest;
+    use vescpkg_rs::PackageStopDisposition;
+    use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
 
     #[test]
     fn worker_advances_state_and_reports_status() {
         let fw = FirmwareTest::new();
-        let pkg = fw.start_package::<Package>().expect("start package");
-        let mut worker = pkg.worker::<LoopWorker>().expect("spawned worker");
+        let mut pkg = TestPackage::<Package>::start(&fw).expect("start package");
+        {
+            let mut worker = pkg
+                .spawn_worker_harness::<LoopWorker>(())
+                .expect("spawned worker");
+            assert_eq!(worker.step(), Some(WORKER_PERIOD));
+            assert_eq!(worker.step(), Some(WORKER_PERIOD));
+        }
 
-        assert_eq!(worker.step(), Some(WORKER_PERIOD));
-        assert_eq!(worker.step(), Some(WORKER_PERIOD));
-
-        let reply = pkg.dispatch_app_data(&[STATUS_COMMAND]).expect("dispatch");
-        let status = WorkerStatus::decode(reply.as_bytes().expect("reply bytes"))
-            .expect("decode status");
+        let reply = pkg.send_app_data(&[STATUS_COMMAND]).expect("reply");
+        let status = WorkerStatus::decode(&reply).expect("decode status");
         assert_eq!(status.ticks, 2);
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 }
 "#
@@ -877,7 +929,7 @@ mod tests {
         ));
         let entrypoint = std::fs::read_to_string(package.join("src/main.rs")).expect("entrypoint");
         assert!(entrypoint.contains("#![forbid(unsafe_code)]"));
-        assert!(entrypoint.contains("vescpkg_rs::vesc_package!(Package, app_data = EchoAppData);"));
+        assert!(entrypoint.contains("vescpkg_rs::vesc_package!(Package);"));
         assert!(entrypoint.contains("FirmwareTest::new()"));
     }
 
@@ -918,8 +970,8 @@ mod tests {
         .expect("initialize worker");
         let worker_main =
             std::fs::read_to_string(worker_dir.join("src/main.rs")).expect("worker main");
-        assert!(worker_main.contains("impl Worker for LoopWorker"));
-        assert!(worker_main.contains("ThreadSpec::worker"));
+        assert!(worker_main.contains("impl Worker<WorkerShared> for LoopWorker"));
+        assert!(worker_main.contains("spawn_worker::<LoopWorker, STACK_BYTES>"));
     }
 
     #[test]
@@ -978,6 +1030,41 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn templates_use_v2_vesc_package_lifecycle() {
+        const REMOVED_API: [&str; 11] = [
+            "PackageRuntimeState",
+            "PackageStart<",
+            "StatefulPackageStart",
+            "StatefulCallbackContext",
+            "FirmwareMutex",
+            "install_runtime_state",
+            "install_stateless",
+            "ThreadSpec",
+            "ThreadContext",
+            "write_prefix",
+            "vescpkg_rs::testing",
+        ];
+        for template in [
+            PackageTemplate::Minimal,
+            PackageTemplate::Monitor,
+            PackageTemplate::Worker,
+        ] {
+            let source = super::render_template_main(template);
+            for removed in REMOVED_API {
+                assert!(
+                    !source.contains(removed),
+                    "{template:?} template still uses `{removed}`"
+                );
+            }
+            assert!(source.contains("impl VescPackage for Package"));
+            assert!(source.contains("type Imu = ();"));
+            assert!(source.contains("type CustomConfig = ();"));
+            assert!(source.contains("vescpkg_rs::vesc_package!(Package);"));
+            assert!(source.contains("TestPackage::<Package>::start(&fw)"));
         }
     }
 }

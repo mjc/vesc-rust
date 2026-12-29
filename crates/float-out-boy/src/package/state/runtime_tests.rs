@@ -157,7 +157,7 @@ fn startup_balance_filter_uses_firmware_orientation_like_float_out_boy_data_init
         ),
     ));
 
-    assert!((state.balance_filter.pitch().as_radians() - 0.2).abs() < 1.0e-5);
+    assert!((state.test_imu.balance_filter.pitch().as_radians() - 0.2).abs() < 1.0e-5);
 }
 
 #[test]
@@ -190,14 +190,14 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
     );
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(1.2)));
-    state.pid.integral_torque = state
+    state.test_imu.pid.integral_torque = state
         .motor_torque_constant()
         .torque_from_motor_current(MotorCurrent::new(Current::from_amps(8.0)));
-    state.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
-    state.pid.kp_brake_scale = PidScale::new(0.2);
-    state.pid.kp2_brake_scale = PidScale::new(0.3);
-    state.pid.kp_accel_scale = PidScale::new(0.4);
-    state.pid.kp2_accel_scale = PidScale::new(0.5);
+    state.test_imu.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
+    state.test_imu.pid.kp_brake_scale = PidScale::new(0.2);
+    state.test_imu.pid.kp2_brake_scale = PidScale::new(0.3);
+    state.test_imu.pid.kp_accel_scale = PidScale::new(0.4);
+    state.test_imu.pid.kp2_accel_scale = PidScale::new(0.5);
 
     tick(&mut state, &telemetry, app_data.as_ticks());
 
@@ -320,14 +320,14 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     let mut state =
         FloatOutBoyPackageState::new(payloads.with_balance_pitch(Angle::from_radians(0.05)));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
-    state.pid.integral_torque = state
+    state.test_imu.pid.integral_torque = state
         .motor_torque_constant()
         .torque_from_motor_current(MotorCurrent::new(Current::from_amps(8.0)));
-    state.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
-    state.pid.kp_brake_scale = PidScale::new(0.2);
-    state.pid.kp2_brake_scale = PidScale::new(0.3);
-    state.pid.kp_accel_scale = PidScale::new(0.4);
-    state.pid.kp2_accel_scale = PidScale::new(0.5);
+    state.test_imu.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
+    state.test_imu.pid.kp_brake_scale = PidScale::new(0.2);
+    state.test_imu.pid.kp2_brake_scale = PidScale::new(0.3);
+    state.test_imu.pid.kp_accel_scale = PidScale::new(0.4);
+    state.test_imu.pid.kp2_accel_scale = PidScale::new(0.5);
 
     let mut local = super::MainLoopLocalState::for_state(&state);
     super::super::test_support::tick_with(&mut state, &mut local, &telemetry, app_data.as_ticks());

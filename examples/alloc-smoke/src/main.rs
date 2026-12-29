@@ -32,6 +32,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use vesc_protocol::ble_loopback::{LoopbackError, MAX_LOOPBACK_FRAME_BYTES, handle_loopback_frame};
+use vescpkg_rs::AppDataReplyBuffer;
 use vescpkg_rs::prelude::*;
 
 const ALLOC_SMOKE_CANDIDATES: usize = 5;
@@ -40,31 +41,47 @@ struct AllocSmokePackage;
 struct AllocSmokeAppData;
 
 impl VescPackage for AllocSmokePackage {
-    type State = ();
+    type Shared = ();
+    type Imu = ();
+    type AppData = AllocSmokeAppData;
+    type AppDataReply = AppDataReplyBuffer<MAX_LOOPBACK_FRAME_BYTES>;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(start: PackageStart<'_>) -> Result<StatefulPackageStart<'_, ()>, PackageStartError> {
-        let mut started = start.install_stateless()?;
-        started.register_app_data::<AllocSmokeAppData>()?;
-        Ok(started)
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(());
+        payload.write_app_data(AllocSmokeAppData);
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
-vescpkg_rs::vesc_package!(AllocSmokePackage, app_data = AllocSmokeAppData);
+vescpkg_rs::vesc_package!(AllocSmokePackage);
 
-impl AppDataHandler for AllocSmokeAppData {
-    type State = ();
-
+impl AppDataHandler<()> for AllocSmokeAppData {
     fn handle(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        _shared: &(),
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
     ) {
-        let firmware = context.firmware();
-        let now_ms = u64::from(firmware.clock().now().since_wrap().as_millis());
+        let now_ms = u64::from(fw.clock().now().since_wrap().as_millis());
         let Ok((bytes, response_len)) = alloc_smoke_loopback(packet.as_bytes(), now_ms) else {
             return;
         };
-        let _ = reply.write_prefix(&bytes, response_len);
+        let Some(response) = bytes.get(..response_len) else {
+            return;
+        };
+        let _ = reply.write_bytes(response);
     }
 }
 
@@ -94,7 +111,8 @@ fn alloc_smoke_loopback(
 
 #[cfg(test)]
 mod tests {
-    use vescpkg_rs::test_support::FirmwareTest;
+    use vescpkg_rs::PackageStopDisposition;
+    use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
 
     #[test]
     fn alloc_smoke_loopback_allocates_and_preserves_echo() {
@@ -106,14 +124,13 @@ mod tests {
     #[test]
     fn package_start_runs_alloc_smoke_and_handles_app_data() {
         let firmware = FirmwareTest::new();
-        let package = firmware
-            .start_package::<super::AllocSmokePackage>()
-            .expect("start alloc-smoke");
+        let package =
+            TestPackage::<super::AllocSmokePackage>::start(&firmware).expect("start alloc-smoke");
 
-        let outcome = package
-            .app_data::<super::AllocSmokeAppData>(&[1, 2, 2, 9, 8])
+        let reply = package
+            .dispatch_app_data(&[1, 2, 2, 9, 8])
             .expect("dispatch app data");
-        assert_eq!(outcome.reply(), Some(&[1, 2, 2, 9, 8][..]));
-        assert!(package.stop());
+        assert_eq!(reply.as_bytes(), Some(&[1, 2, 2, 9, 8][..]));
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 }

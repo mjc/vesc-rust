@@ -216,33 +216,29 @@ fn assert_handtest_input_safety_stop(
     fw.set_analog_voltages(adc1, adc2);
     let package = fw.start_package::<Keel>().unwrap();
     fw.set_clock_ticks(20);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
-    package
-        .with_state_mut(|s| {
-            s.control = ControlState::Driving {
-                mode: ArmedMode::Handtest,
-                command: Command {
-                    time: SystemInstant::from_ticks(20),
-                    issued: Current::ZERO,
-                },
-            }
-        })
-        .unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+    package.with_state_mut(|s| {
+        s.control = ControlState::Driving {
+            mode: ArmedMode::Handtest,
+            command: Command {
+                time: SystemInstant::from_ticks(20),
+                issued: Current::ZERO,
+            },
+        }
+    });
     fw.set_clock_ticks(40);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
-    let state = package
-        .with_state_mut(|s| {
-            (
-                s.is_armed(),
-                s.is_driving(),
-                s.mode_code(),
-                s.control.stage(),
-            )
-        })
-        .unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+    let state = package.with_state_mut(|s| {
+        (
+            s.is_armed(),
+            s.is_driving(),
+            s.mode_code(),
+            s.control.stage(),
+        )
+    });
     assert_eq!(state, (true, false, 1, expected_stage));
     assert_eq!(fw.motor_release_count(), 1);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -265,7 +261,7 @@ fn exercise_footpad(drive: f32, brake: f32, expected: f32) {
         .with_directional_motor_current(DirectionalMotorCurrent::new(Current::ZERO));
     fw.set_imu_ready(true);
     let package = fw.start_package::<Keel>().unwrap();
-    package.app_data::<Panel>(b"KEEL\x02\x03").unwrap();
+    package.dispatch_app_data(b"KEEL\x02\x03").unwrap();
     let mut worker = Worker::default();
     let mut ticks = 0;
     let mut simulate = |a, b, n| {
@@ -273,25 +269,22 @@ fn exercise_footpad(drive: f32, brake: f32, expected: f32) {
         for _ in 0..n {
             ticks += 20;
             fw.set_clock_ticks(ticks);
-            package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
+            assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
             let time = SystemInstant::from_ticks(ticks);
             let job = package
                 .with_state_mut(|s| worker.take(s, time, &fw.motor()))
-                .unwrap()
                 .unwrap();
             let decision = worker.solve(&job, time);
-            package
-                .with_state_mut(|s| {
-                    s.finish(
-                        &job,
-                        decision,
-                        time.wrapping_add(TickDuration::from_ticks(2)),
-                        VescSeconds::from_seconds(0.0002),
-                        Diagnostics::default(),
-                        &fw.motor(),
-                    );
-                })
-                .unwrap();
+            package.with_state_mut(|s| {
+                s.finish(
+                    &job,
+                    decision,
+                    time.wrapping_add(TickDuration::from_ticks(2)),
+                    VescSeconds::from_seconds(0.0002),
+                    Diagnostics::default(),
+                    &fw.motor(),
+                );
+            });
         }
     };
     for (a, b, direction) in [(2.4, 0., 1.), (0., 2.4, -1.)] {
@@ -301,11 +294,11 @@ fn exercise_footpad(drive: f32, brake: f32, expected: f32) {
             Angle::from_degrees(0.),
         );
         simulate(0., 0., 3);
-        let status = package.app_data::<Panel>(b"KEEL\x02\x00").unwrap();
+        let status = package.dispatch_app_data(b"KEEL\x02\x00").unwrap();
         let mut select = *b"KEEL\x02\x04\0\0\0\0";
-        select[6..].copy_from_slice(&status.reply().unwrap()[8..12]);
-        let selected = package.app_data::<Panel>(&select).unwrap();
-        assert_eq!(&selected.reply().unwrap()[5..8], &[1, 1, 1]);
+        select[6..].copy_from_slice(&status.as_bytes().unwrap()[8..12]);
+        let selected = package.dispatch_app_data(&select).unwrap();
+        assert_eq!(&selected.as_bytes().unwrap()[5..8], &[1, 1, 1]);
         let issued = fw.current_command_count();
         let releases = fw.motor_release_count();
         simulate(0., 0., 55);
@@ -324,10 +317,10 @@ fn exercise_footpad(drive: f32, brake: f32, expected: f32) {
         assert!(issued.abs() <= HANDTEST_CURRENT.as_amps());
         simulate(a, b, 1);
         assert_eq!(fw.motor_release_count(), releases);
-        assert!(package.with_state_mut(|s| s.is_driving()).unwrap());
-        package.app_data::<Panel>(b"KEEL\x02\x03").unwrap();
+        assert!(package.with_state_mut(|s| s.is_driving()));
+        package.dispatch_app_data(b"KEEL\x02\x03").unwrap();
     }
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.current_command_count(), fw.reset_timeout_count());
 }
 

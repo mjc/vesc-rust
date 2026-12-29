@@ -1,7 +1,7 @@
 use super::*;
 use crate::package::RideData;
 use crate::package::test_support::send_app_data_reply;
-use crate::package::test_support::{dispatch as capture, send};
+use crate::package::test_support::{dispatch_with_telemetry as capture, send};
 use crate::protocol::FloatOutBoyRunState;
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -64,7 +64,7 @@ fn lcm_dispatch_recognizes_exactly_its_six_refloat_commands() {
         );
         assert!(handled, "command {command_id}");
         assert_eq!(
-            reply.as_bytes().is_some(),
+            reply.is_some(),
             command != Ok(FloatOutBoyAppDataCommand::LcmLightCtrl),
             "command {command_id}"
         );
@@ -415,7 +415,7 @@ fn refloat_reserved_lcm_debug_command_remains_undispatched() {
         &[101, FloatOutBoyAppDataCommand::LcmDebug.id()],
     );
     assert!(!handled);
-    assert!(reply.as_bytes().is_none());
+    assert!(reply.is_none());
 }
 
 #[test]
@@ -475,6 +475,26 @@ fn battery_response_uses_float32_auto_and_disabled_lcm_stays_minimal() {
     assert_eq!(dispatch(&mut state, &firmware, &[101, 27]), [101, 27]);
     assert_eq!(dispatch(&mut state, &firmware, &[101, 25]), [101, 25, 0]);
     assert_eq!(dispatch(&mut state, &firmware, &[101, 24]), [101, 24]);
+}
+
+#[test]
+fn battery_reads_published_led_mode_while_state_is_locked() {
+    use crate::package::FloatOutBoyShared;
+    use vescpkg_rs::{AppDataReply, MAX_APP_DATA_PAYLOAD_LEN, NoSlowIo};
+
+    let firmware = FirmwareTest::new();
+    let shared = FloatOutBoyShared::from_state_for_test(external_state());
+    let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
+    let mut reply = AppDataReply::new_for_test(&mut response);
+
+    let handled = shared.with_state(&mut NoSlowIo::new_for_test(), |_| {
+        super::battery(&shared, &firmware.telemetry(), &mut reply)
+    });
+
+    assert!(handled);
+    let bytes = reply.staged_bytes().unwrap_or_default();
+    assert_eq!(bytes.get(..2), Some(&[101, 29][..]));
+    assert_eq!(bytes.len(), 6);
 }
 
 #[test]

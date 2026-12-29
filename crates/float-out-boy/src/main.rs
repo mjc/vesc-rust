@@ -90,24 +90,39 @@ mod refloat;
 pub struct FloatOutBoyPackage;
 
 impl vescpkg_rs::VescPackage for FloatOutBoyPackage {
-    type State = crate::package::FloatOutBoyPackageState;
+    type Shared = crate::package::FloatOutBoyShared;
+    type Imu = crate::package::FloatOutBoyImuRead;
+    type AppData = crate::package::FloatOutBoyAppData;
+    type AppDataReply = vescpkg_rs::AppDataReplyBuffer<511>;
+    type CustomConfig = crate::package::FloatOutBoyCustomConfig;
+    type StartTokens = ();
 
-    fn start(
-        start: vescpkg_rs::PackageStart<'_>,
-    ) -> Result<vescpkg_rs::StatefulPackageStart<'_, Self::State>, vescpkg_rs::PackageStartError>
-    {
-        crate::package::start(start)
+    fn init_payload(
+        payload: &mut vescpkg_rs::PayloadInit<'_, Self>,
+        _fw: &vescpkg_rs::Firmware,
+        io: &mut vescpkg_rs::FirmwareEffects,
+    ) -> Result<Self::StartTokens, vescpkg_rs::PackageStartError> {
+        crate::package::init_payload(payload, io);
+        Ok(())
     }
 
-    fn stop(state: &mut Self::State) -> vescpkg_rs::PackageStopDisposition {
-        crate::package::stop(state)
+    fn start(
+        ctx: &mut vescpkg_rs::PackageStartContext<'_, Self>,
+        (): Self::StartTokens,
+    ) -> Result<(), vescpkg_rs::PackageStartError> {
+        crate::package::start(ctx)
+    }
+
+    fn stop(
+        shared: &mut Self::Shared,
+        _imu: &mut Self::Imu,
+        _app_data: &mut Self::AppData,
+    ) -> vescpkg_rs::PackageStopDisposition {
+        crate::package::stop(shared.state_mut())
     }
 }
 
-vescpkg_rs::vesc_package!(
-    FloatOutBoyPackage,
-    state = crate::package::FloatOutBoyPackageState
-);
+vescpkg_rs::vesc_package!(FloatOutBoyPackage);
 
 #[cfg(test)]
 mod tests;

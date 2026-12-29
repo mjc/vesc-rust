@@ -1,5 +1,7 @@
 use super::*;
-use crate::package::test_support::{dispatch, sample_all_data_payloads, send, send_app_data_reply};
+use crate::package::test_support::{
+    dispatch_with_telemetry as dispatch, sample_all_data_payloads, send, send_app_data_reply,
+};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -151,10 +153,7 @@ fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
     assert_f32_eq!(remote.remote_input().as_ratio(), 0.75);
     assert_f32_eq!(remote.control_frequency().as_hertz(), 0.0);
     let frequency = selected(RtMask1::LOOP_FREQUENCY);
-    assert_eq!(
-        frequency.control_frequency(),
-        state.frequency_trackers.imu.frequency()
-    );
+    assert_eq!(frequency.control_frequency(), state.imu_frequency);
     assert_f32_eq!(frequency.remote_input().as_ratio(), 0.0);
 }
 
@@ -189,7 +188,7 @@ fn selected_realtime_handler_fails_closed_without_requested_gnss() {
         &selected_packet(0, 0, &(1_u32 << 9).to_be_bytes()),
     );
     assert!(!handled);
-    assert!(reply.as_bytes().is_none());
+    assert!(reply.is_none());
 }
 
 #[test]
@@ -721,4 +720,23 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
     }
     assert!(state.store_serialized_config(&config));
     assert!(!has_leds(&mut state));
+}
+
+#[test]
+fn info_reads_published_led_and_recorder_flags_while_state_is_locked() {
+    use crate::package::FloatOutBoyShared;
+    use vescpkg_rs::{AppDataReply, MAX_APP_DATA_PAYLOAD_LEN, NoSlowIo};
+
+    let firmware = FirmwareTest::new();
+    let shared =
+        FloatOutBoyShared::from_state_for_test(FloatOutBoyPackageState::new(RideData::default()));
+    let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
+    let mut reply = AppDataReply::new_for_test(&mut response);
+
+    let handled = shared.with_state(&mut NoSlowIo::new_for_test(), |_| {
+        super::info(&shared, *firmware.firmware(), &mut reply, &[2, 0])
+    });
+
+    assert!(handled);
+    assert_ne!(reply.staged_bytes().unwrap_or_default(), []);
 }

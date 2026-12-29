@@ -3,12 +3,13 @@
 #![allow(missing_docs)]
 
 use vescpkg_rs::{
-    AccelerationG, AngularVelocity, FirmwareAhrs, FirmwareAhrsError, FirmwareAhrsParameters,
-    ImuAcceleration, ImuAccelerationX, ImuAccelerationY, ImuAccelerationZ, ImuAngularRate,
-    ImuAngularRatePitch, ImuAngularRateRoll, ImuAngularRateYaw, ImuMagneticField,
-    ImuMagneticFieldX, ImuMagneticFieldY, ImuMagneticFieldZ, ImuReadCallback, ImuReadCallbackError,
-    ImuReadCallbackLease, ImuReadSample, MagneticFluxDensity, PackageRuntimeState,
-    PackageStateStore, VescSeconds, register_imu_read_callback,
+    AccelerationG, AngularVelocity, Firmware, FirmwareAhrs, FirmwareAhrsError,
+    FirmwareAhrsParameters, FirmwareEffects, ImuAcceleration, ImuAccelerationX, ImuAccelerationY,
+    ImuAccelerationZ, ImuAngularRate, ImuAngularRatePitch, ImuAngularRateRoll, ImuAngularRateYaw,
+    ImuMagneticField, ImuMagneticFieldX, ImuMagneticFieldY, ImuMagneticFieldZ, ImuReadCallback,
+    ImuReadCallbackError, ImuReadCallbackLease, ImuReadSample, MagneticFluxDensity, NoAppDataReply,
+    PackageMutex, PackageStartContext, PackageStartError, PackageStopDisposition, PayloadInit,
+    VescPackage, VescSeconds, register_imu_read_callback,
 };
 
 fn vectors() -> (ImuAcceleration, ImuMagneticField) {
@@ -110,22 +111,33 @@ impl ImuReadCallback for Callback {
 }
 
 struct PackageState {
-    _lease: Option<ImuReadCallbackLease<Callback>>,
+    _lease: PackageMutex<Option<ImuReadCallbackLease<Callback>>>,
 }
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct ImuCallbackPackage;
 
-struct StopPackageOnDrop(vescpkg_rs::test_support::LoaderInfo);
+impl VescPackage for ImuCallbackPackage {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-impl Drop for StopPackageOnDrop {
-    fn drop(&mut self) {
-        let _ = vescpkg_rs::test_support::stop_package(&mut self.0);
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let lease = unsafe { register_imu_read_callback::<Callback>() }.expect("IMU callback");
+        payload.write_shared(PackageState {
+            _lease: PackageMutex::new(Some(lease)),
+        });
+        Ok(())
     }
-}
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -143,16 +155,11 @@ fn imu_read_callback_registration_is_exclusive_and_released_on_drop() {
 
 #[test]
 fn package_stop_releases_imu_read_callback_before_next_registration() {
-    let _firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let lease = unsafe { register_imu_read_callback::<Callback>() }.expect("IMU callback");
-    let mut package = StopPackageOnDrop(vescpkg_rs::test_support::LoaderInfo::new());
-    let started = vescpkg_rs::test_support::package_start(&mut package.0)
-        .install_runtime_state(PackageState {
-            _lease: Some(lease),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut package.0));
+    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+    let package = firmware
+        .start_package::<ImuCallbackPackage>()
+        .expect("start package with IMU callback");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let _reacquired =
         unsafe { register_imu_read_callback::<Callback>() }.expect("stop released IMU callback");

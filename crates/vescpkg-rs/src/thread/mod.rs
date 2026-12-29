@@ -7,7 +7,6 @@
 #![allow(deprecated)]
 
 use core::ffi::{CStr, c_char, c_void};
-use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::time::Duration;
 
@@ -15,22 +14,23 @@ use crate::types::ThreadPriority;
 
 mod firmware;
 mod worker;
-#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "arm")))]
 pub(crate) use worker::MIN_WORKER_SLEEP;
-pub use worker::{Worker, WorkerThread};
+pub use worker::Worker;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
-use firmware::VESC_MAX_SAFE_SLEEP_MICROS;
-pub use firmware::{
-    Firmware, FirmwareThread, FirmwareThreadControl, StatelessFirmwareThread,
-    StatelessThreadContext, ThreadContext,
-};
+const VESC_MAX_SAFE_SLEEP_MICROS: u32 = 1_000_000;
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+pub(crate) use firmware::spawn_package_worker;
+pub use firmware::{Firmware, FirmwareThreadControl};
 #[cfg(feature = "embedded-hal")]
-use firmware::{VESC_MAX_GUARANTEED_SLEEP_CHUNK_MICROS, VESC_SLEEP_TICK_MICROS};
-pub(crate) use firmware::{firmware_thread_entry, stateless_firmware_thread_entry};
+const VESC_SLEEP_TICK_MICROS: u32 = 100;
+#[cfg(feature = "embedded-hal")]
+const VESC_MAX_GUARANTEED_SLEEP_CHUNK_MICROS: u32 =
+    VESC_MAX_SAFE_SLEEP_MICROS - VESC_SLEEP_TICK_MICROS;
 
 mod private {
     pub trait FirmwareThreads {}
@@ -224,430 +224,54 @@ impl TryFrom<usize> for ThreadWorkingAreaSize {
     }
 }
 
-/// Marker for a stateful firmware thread specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StatefulThread;
-
-/// Marker for a stateless firmware thread specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StatelessThread;
-
-/// Typed firmware thread spawn specification carrying its thread type and working-area size.
-///
-/// Stack-audit metadata is emitted only when this specification is passed to
-/// [`crate::StatefulPackageStart::spawn_threads`], never on mere construction.
-#[derive(Debug)]
-pub struct TypedThreadSpec<S: 'static, T, const WORKING_AREA_BYTES: usize, Kind> {
-    name: ThreadName,
-    _marker: PhantomData<fn(&mut S, T, Kind)>,
-}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize, Kind> Copy
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, Kind>
-{
-}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize, Kind> Clone
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, Kind>
-{
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-/// Factory for typed firmware thread spawn specifications.
-#[derive(Debug, Clone, Copy)]
-pub struct ThreadSpec<S: 'static = ()> {
-    _state: PhantomData<fn(&mut S)>,
-}
-
-mod sealed {
-    use super::{ThreadEntry, ThreadName, ThreadWorkingAreaSize};
-    use core::marker::PhantomData;
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum ThreadArgument {
-        PackageState,
-        GpioLeases,
-        #[cfg(test)]
-        None,
-    }
-
-    #[derive(Debug)]
-    pub struct RawThreadSpec<S: 'static = ()> {
-        pub(super) entry: ThreadEntry,
-        pub(super) stack_size: ThreadWorkingAreaSize,
-        pub(super) name: ThreadName,
-        pub(super) argument: ThreadArgument,
-        #[cfg(all(feature = "test-support", not(test)))]
-        pub(super) type_id: Option<core::any::TypeId>,
-        _state: PhantomData<fn(&mut S)>,
-    }
-
-    impl<S: 'static> Copy for RawThreadSpec<S> {}
-
-    impl<S: 'static> Clone for RawThreadSpec<S> {
-        fn clone(&self) -> Self {
-            *self
-        }
-    }
-
-    impl<S: 'static> RawThreadSpec<S> {
-        pub(super) const fn from_entry(
-            entry: ThreadEntry,
-            stack_size: ThreadWorkingAreaSize,
-            name: ThreadName,
-            argument: ThreadArgument,
-        ) -> Self {
-            Self {
-                entry,
-                stack_size,
-                name,
-                argument,
-                #[cfg(all(feature = "test-support", not(test)))]
-                type_id: None,
-                _state: PhantomData,
-            }
-        }
-
-        #[cfg(all(feature = "test-support", not(test)))]
-        pub(super) fn with_type_id<T: 'static>(mut self) -> Self {
-            self.type_id = Some(core::any::TypeId::of::<T>());
-            self
-        }
-    }
-
-    pub trait SealedSpec<S: 'static> {
-        fn emit_stack_audit_record();
-        fn into_raw(self) -> RawThreadSpec<S>;
-    }
-
-    pub trait SealedGroup<S: 'static> {
-        fn emit_stack_audit_records();
-        fn for_each_raw(self, visit: &mut impl FnMut(RawThreadSpec<S>) -> bool) -> bool;
-    }
-}
-
-use sealed::{RawThreadSpec, ThreadArgument};
-
-/// Single typed thread specification that can be spawned and stack-audited.
-pub trait SpawnThreadSpec<S: 'static>: sealed::SealedSpec<S> {}
-
-/// Collection of up to `MAX_PACKAGE_THREADS` typed thread specifications.
-pub trait ThreadSpecGroup<S: 'static>: sealed::SealedGroup<S> {}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize> sealed::SealedSpec<S>
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatefulThread>
-where
-    T: FirmwareThread<State = S> + 'static,
-{
-    fn emit_stack_audit_record() {
-        let _ = ValidWorkingArea::<WORKING_AREA_BYTES>::SIZE;
-        crate::__vescpkg_stack_audit_record!(
-            crate::__macro_support::__STACK_AUDIT_THREAD_SPAWN,
-            ValidWorkingArea::<WORKING_AREA_BYTES>::SIZE_U32,
-            firmware_thread_entry::<T>
-        );
-    }
-
-    fn into_raw(self) -> RawThreadSpec<S> {
-        let raw = RawThreadSpec::from_entry(
-            firmware_thread_entry::<T>,
-            ValidWorkingArea::<WORKING_AREA_BYTES>::SIZE,
-            self.name,
-            ThreadArgument::PackageState,
-        );
-        #[cfg(all(feature = "test-support", not(test)))]
-        {
-            raw.with_type_id::<T>()
-        }
-        #[cfg(not(all(feature = "test-support", not(test))))]
-        {
-            raw
-        }
-    }
-}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize> SpawnThreadSpec<S>
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatefulThread>
-where
-    T: FirmwareThread<State = S> + 'static,
-{
-}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize> sealed::SealedSpec<S>
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatelessThread>
-where
-    T: StatelessFirmwareThread + 'static,
-{
-    fn emit_stack_audit_record() {
-        let _ = ValidWorkingArea::<WORKING_AREA_BYTES>::SIZE;
-        crate::__vescpkg_stack_audit_record!(
-            crate::__macro_support::__STACK_AUDIT_THREAD_SPAWN,
-            ValidWorkingArea::<WORKING_AREA_BYTES>::SIZE_U32,
-            stateless_firmware_thread_entry::<T>
-        );
-    }
-
-    fn into_raw(self) -> RawThreadSpec<S> {
-        let raw = RawThreadSpec::from_entry(
-            stateless_firmware_thread_entry::<T>,
-            ValidWorkingArea::<WORKING_AREA_BYTES>::SIZE,
-            self.name,
-            ThreadArgument::GpioLeases,
-        );
-        #[cfg(all(feature = "test-support", not(test)))]
-        {
-            raw.with_type_id::<T>()
-        }
-        #[cfg(not(all(feature = "test-support", not(test))))]
-        {
-            raw
-        }
-    }
-}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize> SpawnThreadSpec<S>
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatelessThread>
-where
-    T: StatelessFirmwareThread + 'static,
-{
-}
-
-#[cfg(test)]
-impl<S: 'static> sealed::SealedSpec<S> for RawThreadSpec<S> {
-    fn emit_stack_audit_record() {}
-
-    fn into_raw(self) -> RawThreadSpec<S> {
-        self
-    }
-}
-
-#[cfg(test)]
-impl<S: 'static> SpawnThreadSpec<S> for RawThreadSpec<S> {}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize> sealed::SealedGroup<S>
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatefulThread>
-where
-    T: FirmwareThread<State = S> + 'static,
-{
-    fn emit_stack_audit_records() {
-        <Self as sealed::SealedSpec<S>>::emit_stack_audit_record();
-    }
-
-    fn for_each_raw(self, visit: &mut impl FnMut(RawThreadSpec<S>) -> bool) -> bool {
-        visit(<Self as sealed::SealedSpec<S>>::into_raw(self))
-    }
-}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize> ThreadSpecGroup<S>
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatefulThread>
-where
-    T: FirmwareThread<State = S> + 'static,
-{
-}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize> sealed::SealedGroup<S>
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatelessThread>
-where
-    T: StatelessFirmwareThread + 'static,
-{
-    fn emit_stack_audit_records() {
-        <Self as sealed::SealedSpec<S>>::emit_stack_audit_record();
-    }
-
-    fn for_each_raw(self, visit: &mut impl FnMut(RawThreadSpec<S>) -> bool) -> bool {
-        visit(<Self as sealed::SealedSpec<S>>::into_raw(self))
-    }
-}
-
-impl<S: 'static, T, const WORKING_AREA_BYTES: usize> ThreadSpecGroup<S>
-    for TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatelessThread>
-where
-    T: StatelessFirmwareThread + 'static,
-{
-}
-
-impl<S: 'static, T: SpawnThreadSpec<S>, const N: usize> sealed::SealedGroup<S> for [T; N] {
-    fn emit_stack_audit_records() {
-        const {
-            assert!(
-                N <= MAX_PACKAGE_THREADS,
-                "cannot spawn more than MAX_PACKAGE_THREADS (20) threads in one call"
-            );
-        }
-        if N > 0 {
-            T::emit_stack_audit_record();
-        }
-    }
-
-    fn for_each_raw(self, visit: &mut impl FnMut(RawThreadSpec<S>) -> bool) -> bool {
-        const {
-            assert!(
-                N <= MAX_PACKAGE_THREADS,
-                "cannot spawn more than MAX_PACKAGE_THREADS (20) threads in one call"
-            );
-        }
-        for spec in self {
-            if !visit(spec.into_raw()) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-impl<S: 'static, T: SpawnThreadSpec<S>, const N: usize> ThreadSpecGroup<S> for [T; N] {}
-
-macro_rules! impl_thread_spec_group_tuples {
-    ($(($($name:ident : $idx:tt),+)),* $(,)?) => {
-        $(
-            impl<S: 'static, $($name: SpawnThreadSpec<S>),+> sealed::SealedGroup<S> for ($($name,)+) {
-                fn emit_stack_audit_records() {
-                    $(
-                        $name::emit_stack_audit_record();
-                    )+
-                }
-
-                fn for_each_raw(self, visit: &mut impl FnMut(RawThreadSpec<S>) -> bool) -> bool {
-                    $(
-                        if !visit(self.$idx.into_raw()) {
-                            return false;
-                        }
-                    )+
-                    true
-                }
-            }
-
-            impl<S: 'static, $($name: SpawnThreadSpec<S>),+> ThreadSpecGroup<S> for ($($name,)+) {}
-        )*
-    };
-}
-
-impl_thread_spec_group_tuples!(
-    (T0: 0),
-    (T0: 0, T1: 1),
-    (T0: 0, T1: 1, T2: 2),
-    (T0: 0, T1: 1, T2: 2, T3: 3),
-    (T0: 0, T1: 1, T2: 2, T3: 3, T4: 4),
-    (T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5),
-    (T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6),
-    (T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6, T7: 7),
-);
-
-struct ValidWorkingArea<const BYTES: usize>;
-
-impl<const BYTES: usize> ValidWorkingArea<BYTES> {
-    const SIZE: ThreadWorkingAreaSize = {
-        assert!(
-            BYTES <= u32::MAX as usize,
-            "thread working area exceeds u32"
-        );
-        ThreadWorkingAreaSize::new_const(BYTES)
-    };
-    #[cfg(all(not(test), target_arch = "arm"))]
-    const SIZE_U32: u32 = {
-        let bytes = BYTES.to_le_bytes();
-        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    };
-}
-
-impl<S: 'static> ThreadSpec<S> {
-    /// Build spawn settings for a stateful typed firmware thread with a compile-time working area.
-    ///
-    /// Stack-audit metadata is emitted when the returned spec is passed to `spawn_threads`.
-    #[must_use]
-    pub const fn stateful<T, const WORKING_AREA_BYTES: usize>(
-        name: ThreadName,
-    ) -> TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatefulThread>
-    where
-        T: FirmwareThread<State = S>,
-    {
-        let _ = ValidWorkingArea::<WORKING_AREA_BYTES>::SIZE;
-        TypedThreadSpec {
-            name,
-            _marker: PhantomData,
-        }
-    }
-
-    /// Build spawn settings for a stateless typed firmware thread with a compile-time working area.
-    ///
-    /// Stack-audit metadata is emitted when the returned spec is passed to `spawn_threads`.
-    #[must_use]
-    pub const fn stateless<T, const WORKING_AREA_BYTES: usize>(
-        name: ThreadName,
-    ) -> TypedThreadSpec<S, T, WORKING_AREA_BYTES, StatelessThread>
-    where
-        T: StatelessFirmwareThread,
-    {
-        let _ = ValidWorkingArea::<WORKING_AREA_BYTES>::SIZE;
-        TypedThreadSpec {
-            name,
-            _marker: PhantomData,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn from_stateful_entry(
-        entry: ThreadEntry,
-        stack_size: ThreadWorkingAreaSize,
-        name: ThreadName,
-    ) -> RawThreadSpec<S> {
-        RawThreadSpec::from_entry(entry, stack_size, name, ThreadArgument::PackageState)
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn from_stateless_entry(
-        entry: ThreadEntry,
-        stack_size: ThreadWorkingAreaSize,
-        name: ThreadName,
-    ) -> RawThreadSpec<S> {
-        RawThreadSpec::from_entry(entry, stack_size, name, ThreadArgument::None)
-    }
-}
-
-impl ThreadSpec<()> {
-    /// Build spawn settings for a bounded stateful firmware worker.
-    #[must_use]
-    pub const fn worker<W, const WORKING_AREA_BYTES: usize>(
-        name: ThreadName,
-    ) -> TypedThreadSpec<W::State, WorkerThread<W>, WORKING_AREA_BYTES, StatefulThread>
-    where
-        W: Worker,
-    {
-        ThreadSpec::<W::State>::stateful::<WorkerThread<W>, WORKING_AREA_BYTES>(name)
-    }
-}
-
 pub(crate) const MAX_PACKAGE_THREADS: usize = 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ThreadGroup {
     handles: [Option<ThreadHandle>; MAX_PACKAGE_THREADS],
+    len: usize,
 }
 
 impl ThreadGroup {
-    fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             handles: [const { None }; MAX_PACKAGE_THREADS],
+            len: 0,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_handles<const N: usize>(handles: [ThreadHandle; N]) -> Self {
-        assert!(N <= MAX_PACKAGE_THREADS);
-        let mut group = Self::new();
-        for (slot, handle) in group.handles.iter_mut().zip(handles) {
-            *slot = Some(handle);
-        }
-        group
+    #[allow(dead_code)]
+    pub(crate) fn push(&mut self, handle: ThreadHandle) -> bool {
+        let Some(slot) = self.handles.get_mut(self.len) else {
+            return false;
+        };
+        *slot = Some(handle);
+        self.len += 1;
+        true
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_full(&self) -> bool {
+        self.len == MAX_PACKAGE_THREADS
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn terminate_reverse<B: ThreadBindings>(self, threads: &ThreadApi<B>) {
         self.handles
             .into_iter()
-            .rev()
+            .take(self.len)
             .flatten()
+            .rev()
             .for_each(|thread| threads.request_terminate(thread));
     }
 }
@@ -813,78 +437,22 @@ impl<B: ThreadBindings> ThreadApi<B> {
         Self { bindings }
     }
 
-    /// Spawn firmware threads in order, terminating the started subset if one cannot start.
-    ///
-    /// C map: Float Out Boy passes its position-independent thread and string addresses
-    /// directly to spawn at third_party/float-out-boy/src/main.c:2438-2444.
-    /// VESC's `lib_request_terminate` does not return until the thread has
-    /// terminated (`lispBM/lispif_c_lib.c:126-145`).
-    ///
-    /// The 20-slot limit is shared by all native libraries in firmware. This
-    /// local bound only prevents one start operation from exceeding that hard
-    /// ceiling; firmware remains authoritative when other libraries use slots.
-    pub(crate) fn spawn_threads<S, G>(&self, specs: G, state: NonNull<S>) -> Option<ThreadGroup>
-    where
-        S: 'static,
-        G: ThreadSpecGroup<S>,
-    {
-        G::emit_stack_audit_records();
-        let mut threads = ThreadGroup::new();
-        let mut slots = threads.handles.iter_mut();
-        let all_spawned = specs.for_each_raw(&mut |spec| {
-            let Some(slot) = slots.next() else {
-                return false;
-            };
-            let arg = match spec.argument {
-                ThreadArgument::PackageState => state.as_ptr().cast::<c_void>(),
-                ThreadArgument::GpioLeases => {
-                    #[cfg(target_arch = "arm")]
-                    {
-                        // SAFETY: `state` is the runtime-installed package state for this group.
-                        unsafe {
-                            crate::runtime::firmware_runtime_untyped_gpio_leases(state.cast())
-                        }
-                        .map_or(core::ptr::null_mut(), |leases| {
-                            core::ptr::from_ref(leases).cast_mut().cast::<c_void>()
-                        })
-                    }
-                    #[cfg(not(target_arch = "arm"))]
-                    {
-                        core::ptr::null_mut()
-                    }
-                }
-                #[cfg(test)]
-                ThreadArgument::None => core::ptr::null_mut(),
-            };
-            // C map: lispif_spawn consumes the runtime entry, name, and
-            // argument addresses unchanged at
-            // third_party/vesc/lispBM/lispif_c_lib.c:98-125.
-            // SAFETY: each spec contains static entry/name pointers, and `arg`
-            // is either null or the live package state for this thread group.
-            let thread = unsafe {
-                self.bindings.spawn(
-                    spec.entry,
-                    spec.stack_size.bytes(),
-                    spec.name.as_cstr().as_ptr(),
-                    arg,
-                )
-            };
-            // SAFETY: firmware returns null or an opaque live thread handle.
-            let Some(handle) = (unsafe { ThreadHandle::from_firmware(thread) }) else {
-                return false;
-            };
-            #[cfg(all(feature = "test-support", not(test)))]
-            if let Some(type_id) = spec.type_id {
-                crate::test_ffi::record_spawned_thread_type(type_id);
-            }
-            *slot = Some(handle);
-            true
-        });
-        if !all_spawned {
-            threads.terminate_reverse(self);
-            return None;
-        }
-        Some(threads)
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    pub(crate) fn spawn(
+        &self,
+        entry: ThreadEntry,
+        stack_bytes: usize,
+        name: ThreadName,
+        arg: *mut c_void,
+    ) -> Option<ThreadHandle> {
+        // SAFETY: the caller supplies static entry/name data and an argument
+        // whose ownership remains valid for the firmware thread lifetime.
+        let thread = unsafe {
+            self.bindings
+                .spawn(entry, stack_bytes, name.as_cstr().as_ptr(), arg)
+        };
+        // SAFETY: firmware returns null or an opaque live thread handle.
+        unsafe { ThreadHandle::from_firmware(thread) }
     }
 
     /// Ask a firmware thread to terminate.

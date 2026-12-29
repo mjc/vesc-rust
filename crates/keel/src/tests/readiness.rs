@@ -15,10 +15,9 @@ fn initializing_imu_blocks_protection_and_motor_output_until_ready() {
     let package = fw.start_package::<Keel>().expect("start Keel package");
 
     fw.set_clock_ticks(20);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     let initializing = package
-        .with_state_mut(|session| session.reading().expect("IMU callback publishes reading"))
-        .expect("package state");
+        .with_state_mut(|session| session.reading().expect("IMU callback publishes reading"));
     assert!(matches!(
         initializing.frame.protection,
         Protection::Blocked(_)
@@ -29,25 +28,23 @@ fn initializing_imu_blocks_protection_and_motor_output_until_ready() {
     ));
     fw.set_imu_ready(true);
     fw.set_clock_ticks(40);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     let ready = package
-        .with_state_mut(|session| session.reading().expect("IMU callback publishes reading"))
-        .expect("package state");
+        .with_state_mut(|session| session.reading().expect("IMU callback publishes reading"));
     assert!(matches!(ready.frame.protection, Protection::Available(_)));
     assert_eq!(ready.reject(Motion::Idle), None);
     fw.set_imu_ready(false);
     fw.set_clock_ticks(60);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     let unready = package
-        .with_state_mut(|session| session.reading().expect("IMU callback publishes reading"))
-        .expect("package state");
+        .with_state_mut(|session| session.reading().expect("IMU callback publishes reading"));
     assert!(matches!(unready.frame.protection, Protection::Blocked(_)));
     assert!(matches!(
         unready.reject(Motion::Driving),
         Some(Stop::Limit(_))
     ));
     assert_eq!(fw.current_command_count(), 0);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -65,10 +62,9 @@ fn initializing_imu_tracks_firmware_orientation_until_ready() {
         fw.set_imu_attitude(Angle::ZERO, Angle::from_degrees(pitch_deg), Angle::ZERO);
         fw.set_imu_orientation(orientation_with_pitch(pitch_deg));
         fw.set_clock_ticks(ticks);
-        package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
-        let reading = package
-            .with_state(|session| session.reading().expect("initializing reading"))
-            .expect("package state");
+        assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+        let reading =
+            package.with_state(|session| session.reading().expect("initializing reading"));
         assert_eq!(
             reading.frame.sample.pitch.as_degrees().to_bits(),
             (-pitch_deg).to_bits()
@@ -77,16 +73,14 @@ fn initializing_imu_tracks_firmware_orientation_until_ready() {
 
     fw.set_imu_ready(true);
     fw.set_clock_ticks(60);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
-    let ready = package
-        .with_state(|session| session.reading().expect("ready reading"))
-        .expect("package state");
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+    let ready = package.with_state(|session| session.reading().expect("ready reading"));
     assert!(
         (ready.frame.sample.pitch.as_degrees() + 12.0).abs() < 0.1,
         "ready pitch should immediately reflect firmware orientation, got {} degrees",
         ready.frame.sample.pitch.as_degrees()
     );
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 fn orientation_with_pitch(pitch_deg: f32) -> ImuOrientation {
@@ -107,24 +101,24 @@ fn faulted_sample_reaches_diagnostics_without_starting_control_or_warnings() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(2.4, 2.4);
     let package = fw.start_package::<Keel>().expect("start package");
-    let mut worker = package.worker::<Worker>().expect("start worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
     fw.set_clock_ticks(20);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     worker.step().unwrap();
-    package
-        .with_state_mut(|s| {
-            assert!(matches!(
-                s.control,
-                ControlState::ArmedIdle {
-                    stage: IdleStage::Stopped(Stop::Limit(_)),
-                    ..
-                }
-            ));
-            assert_eq!(s.active_fault_code, fault.active_and_wire_code().1);
-            assert_eq!(s.fault_events, 1);
-        })
-        .unwrap();
+    package.with_state_mut(|s| {
+        assert!(matches!(
+            s.control,
+            ControlState::ArmedIdle {
+                stage: IdleStage::Stopped(Stop::Limit(_)),
+                ..
+            }
+        ));
+        assert_eq!(s.active_fault_code, fault.active_and_wire_code().1);
+        assert_eq!(s.fault_events, 1);
+    });
     assert_eq!(fw.current_command_count(), 0);
     assert_eq!(fw.foc_tone_command_count(), 0);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }

@@ -7,45 +7,39 @@ fn invalid_imu_period_releases_output_through_the_registered_callback() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
-    let mut worker = package.worker::<Worker>().expect("start worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
 
     fw.set_clock_ticks(20);
-    package
-        .imu_read::<Sample>(pitch_rate_imu_sample())
-        .expect("registered IMU callback");
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     worker.step().expect("process initial safe sample");
 
-    package
-        .with_state_mut(|session| {
-            session.control = ControlState::Driving {
-                mode: ArmedMode::Ride,
-                command: Command {
-                    time: SystemInstant::from_ticks(20),
-                    issued: Current::from_amps(4.0),
-                },
-            };
-        })
-        .expect("live package state");
+    package.with_state_mut(|session| {
+        session.control = ControlState::Driving {
+            mode: ArmedMode::Ride,
+            command: Command {
+                time: SystemInstant::from_ticks(20),
+                issued: Current::from_amps(4.0),
+            },
+        };
+    });
 
     fw.set_clock_ticks(40);
-    package
-        .imu_read::<Sample>(imu_sample_with_period(0.02))
-        .expect("registered IMU callback");
+    assert!(package.dispatch_imu_read(imu_sample_with_period(0.02)));
 
-    package
-        .with_state(|session| {
-            assert!(matches!(
-                session.control,
-                ControlState::ArmedIdle {
-                    mode: ArmedMode::Ride,
-                    stage: IdleStage::Stopped(Stop::Sensor),
-                }
-            ));
-        })
-        .expect("live package state");
+    package.with_state(|session| {
+        assert!(matches!(
+            session.control,
+            ControlState::ArmedIdle {
+                mode: ArmedMode::Ride,
+                stage: IdleStage::Stopped(Stop::Sensor),
+            }
+        ));
+    });
     assert_eq!(fw.motor_release_count(), 1);
     assert_eq!(fw.current_command_count(), 0);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -57,49 +51,43 @@ fn motor_fault_releases_a_driving_session_through_the_registered_callback() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
-    let mut worker = package.worker::<Worker>().expect("start worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
 
     fw.set_clock_ticks(20);
-    package
-        .imu_read::<Sample>(pitch_rate_imu_sample())
-        .expect("registered IMU callback");
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     worker.step().expect("process fault sample");
 
-    package
-        .with_state_mut(|session| {
-            session.control = ControlState::Driving {
-                mode: ArmedMode::Ride,
-                command: Command {
-                    time: SystemInstant::from_ticks(20),
-                    issued: Current::from_amps(4.0),
-                },
-            };
-        })
-        .expect("live package state");
+    package.with_state_mut(|session| {
+        session.control = ControlState::Driving {
+            mode: ArmedMode::Ride,
+            command: Command {
+                time: SystemInstant::from_ticks(20),
+                issued: Current::from_amps(4.0),
+            },
+        };
+    });
 
     fw.set_clock_ticks(40);
-    package
-        .imu_read::<Sample>(pitch_rate_imu_sample())
-        .expect("registered IMU callback");
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
 
-    package
-        .with_state(|session| {
-            assert!(matches!(
-                session.control,
-                ControlState::ArmedIdle {
-                    mode: ArmedMode::Ride,
-                    stage: IdleStage::Stopped(Stop::Limit(_)),
-                }
-            ));
-            assert_eq!(
-                session.reading().map(|reading| reading.firmware_fault),
-                Some(fault)
-            );
-        })
-        .expect("live package state");
+    package.with_state(|session| {
+        assert!(matches!(
+            session.control,
+            ControlState::ArmedIdle {
+                mode: ArmedMode::Ride,
+                stage: IdleStage::Stopped(Stop::Limit(_)),
+            }
+        ));
+        assert_eq!(
+            session.reading().map(|reading| reading.firmware_fault),
+            Some(fault)
+        );
+    });
     assert_eq!(fw.motor_release_count(), 1);
     assert_eq!(fw.current_command_count(), 0);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -112,23 +100,19 @@ fn eeprom_read_failure_during_real_worker_start_falls_back_without_output() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
     let mut worker = package
-        .worker::<Worker>()
+        .spawn_worker_harness::<Worker>(())
         .expect("start worker with failed EEPROM read");
 
     fw.set_clock_ticks(20);
-    package
-        .imu_read::<Sample>(pitch_rate_imu_sample())
-        .expect("registered IMU callback");
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     worker.step().expect("process sample after EEPROM fallback");
 
-    package
-        .with_state(|session| {
-            assert_eq!(session.settings.drive_current(), Current::from_amps(60.0));
-            assert!(!session.is_driving());
-        })
-        .expect("live package state");
+    package.with_state(|session| {
+        assert_eq!(session.settings.drive_current(), Current::from_amps(60.0));
+        assert!(!session.is_driving());
+    });
     assert_eq!(fw.current_command_count(), 0);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -154,39 +138,33 @@ fn unchanged_motor_telemetry_is_replayed_by_later_imu_callbacks() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
-    let mut worker = package.worker::<Worker>().expect("start worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
 
     fw.set_clock_ticks(20);
-    package
-        .imu_read::<Sample>(pitch_rate_imu_sample())
-        .expect("first registered IMU callback");
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     worker.step().expect("process first sample");
 
-    package
-        .with_state_mut(|session| {
-            session.control = ControlState::Driving {
-                mode: ArmedMode::Ride,
-                command: Command {
-                    time: SystemInstant::from_ticks(20),
-                    issued: Current::from_amps(4.0),
-                },
-            };
-        })
-        .expect("live package state");
+    package.with_state_mut(|session| {
+        session.control = ControlState::Driving {
+            mode: ArmedMode::Ride,
+            command: Command {
+                time: SystemInstant::from_ticks(20),
+                issued: Current::from_amps(4.0),
+            },
+        };
+    });
 
     // No motor telemetry update occurs between these callbacks. The firmware
     // clock and IMU acquisition advance, while getter values remain at the
     // injected snapshot.
     fw.set_clock_ticks(40);
-    package
-        .imu_read::<Sample>(pitch_rate_imu_sample())
-        .expect("later registered IMU callback");
-    let replayed = package
-        .with_state(|session| {
-            let reading = session.reading().expect("callback publishes reading");
-            (reading.frame.acquired, reading.frame.sample.speed)
-        })
-        .expect("live package state");
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+    let replayed = package.with_state(|session| {
+        let reading = session.reading().expect("callback publishes reading");
+        (reading.frame.acquired, reading.frame.sample.speed)
+    });
     assert_eq!(replayed.0, SystemInstant::from_ticks(40));
     assert_eq!(
         replayed.1.as_meters_per_second().to_bits(),
@@ -194,21 +172,19 @@ fn unchanged_motor_telemetry_is_replayed_by_later_imu_callbacks() {
     );
 
     worker.step().expect("process replayed motor values");
-    package
-        .with_state(|session| {
-            assert!(matches!(
-                session.control,
-                ControlState::ArmedIdle {
-                    mode: ArmedMode::Ride,
-                    stage: IdleStage::Waiting,
-                }
-            ));
-        })
-        .expect("live package state");
+    package.with_state(|session| {
+        assert!(matches!(
+            session.control,
+            ControlState::ArmedIdle {
+                mode: ArmedMode::Ride,
+                stage: IdleStage::Waiting,
+            }
+        ));
+    });
     assert_eq!(fw.current_command_count(), 0);
     assert_eq!(fw.brake_current_command_count(), 0);
     assert_eq!(fw.motor_release_count(), 1);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 fn imu_sample_with_period(period: f32) -> vescpkg_rs::ImuReadSample {

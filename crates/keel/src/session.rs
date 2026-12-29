@@ -9,7 +9,6 @@ use crate::{
 };
 use keel_core::lifecycle::{BrakeMargin, Decision, Frame, Protection, RollingLimit, Stop};
 use vescpkg_rs::MotorCurrent;
-#[cfg(test)]
 use vescpkg_rs::PackageStartError;
 
 /// One complete callback observation shared by control, warnings and recording.
@@ -134,6 +133,50 @@ impl Output for vescpkg_rs::FirmwareMotorOutput {
 }
 
 impl Session {
+    /// Initialize the session directly in heap payload storage without staging it on the stack.
+    pub(crate) fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>
+    {
+        vescpkg_rs::init_in_place!(Session {
+            attitude: vescpkg_rs::CentripetalAttitude::default(),
+            trace: trace::Trace::default(),
+            timing: timing::Timing::default(),
+            sample_handoff: SampleHandoff::default(),
+            generation: 0,
+            config_revision: 0,
+            saved_config_revision: None,
+            control: ControlState::waiting(ArmedMode::Ride),
+            settings: settings::KeelSettings::DEFAULT,
+            vesc_tool_config: config_store::VescToolConfigBytes(
+                config_store::encode_vesc_tool_config(settings::KeelSettings::DEFAULT),
+            ),
+            max_work: VescSeconds::default(),
+            predicted: Current::default(),
+            processed: 0,
+            diagnostics: Diagnostics::default(),
+            transient_timing_faults: 0,
+            late_timing_faults: 0,
+            eeprom_persist: vescpkg_rs::DeferredPersistence::default(),
+            observed_hz: 0,
+            active_fault_code: vescpkg_rs::FirmwareFaultWireCode::default(),
+            fault_events: 0,
+            plot_enabled: false,
+            lcm_name: [0; 20],
+            bms_sample: None,
+            bms_brake_inhibited: false,
+            last_limit: None,
+            last_motion: None,
+            imu_signal: vescpkg_rs::FirmwareSemaphore::new()
+                .and_then(|semaphore| vescpkg_rs::FallibleArc::try_new(semaphore).ok()),
+        })
+    }
+
+    pub(crate) fn attach_recorder(
+        &mut self,
+        recorder: Option<vescpkg_rs::FirmwareDataRecorderBuffer>,
+    ) -> Result<(), PackageStartError> {
+        self.trace.attach_recorder(recorder)
+    }
+
     pub(crate) const fn reading(&self) -> Option<Reading> {
         self.sample_handoff.latest()
     }
@@ -268,13 +311,6 @@ impl Session {
         self.publish_at_with_snapshot(reading, now, motor, snapshot);
     }
 
-    pub(crate) fn install_imu_signal(
-        &mut self,
-        signal: vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>,
-    ) {
-        self.imu_signal = Some(signal);
-    }
-
     pub(crate) fn record_bms_sample(&mut self, sample: vescpkg_rs::BmsSample) {
         self.bms_sample = Some(sample);
     }
@@ -296,41 +332,6 @@ impl Session {
             vescpkg_rs::DeferredPersistenceStatus::Failed => ConfigPersistenceStatus::Failed,
         }
     }
-    pub(crate) fn boot_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>
-    {
-        vescpkg_rs::init_in_place!(Session {
-            attitude: vescpkg_rs::CentripetalAttitude::default(),
-            trace: trace::Trace::default(),
-            timing: timing::Timing::default(),
-            sample_handoff: SampleHandoff::default(),
-            generation: 0,
-            config_revision: 0,
-            saved_config_revision: None,
-            control: ControlState::waiting(ArmedMode::Ride),
-            settings: settings::KeelSettings::DEFAULT,
-            vesc_tool_config: config_store::VescToolConfigBytes(
-                config_store::encode_vesc_tool_config(settings::KeelSettings::DEFAULT),
-            ),
-            max_work: VescSeconds::ZERO,
-            predicted: Current::ZERO,
-            processed: 0,
-            diagnostics: Diagnostics::default(),
-            transient_timing_faults: 0,
-            late_timing_faults: 0,
-            eeprom_persist: vescpkg_rs::DeferredPersistence::default(),
-            observed_hz: 0,
-            active_fault_code: vescpkg_rs::FirmwareFaultWireCode::from_wire_code(0),
-            fault_events: 0,
-            plot_enabled: false,
-            lcm_name: [0; 20],
-            bms_sample: None,
-            bms_brake_inhibited: false,
-            last_limit: None,
-            last_motion: None,
-            imu_signal: None,
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn new() -> Result<Self, PackageStartError> {
         Self::new_with(settings::KeelSettings::DEFAULT, None)

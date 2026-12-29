@@ -446,8 +446,7 @@ fn main_frequency_drift_reconfigures_filters_through_frequency_tracking() {
     state_250hz.reconfigure_active_config();
     let mut local_250hz = super::MainLoopLocalState::for_state(&state_250hz);
     state_250hz
-        .frequency_trackers
-        .main
+        .main_frequency_tracker
         .recalibrate(SampleRate::from_hertz(250.0), SystemInstant::from_ticks(0));
     state_250hz.check_frequency_tracking(false, SystemInstant::from_ticks(10_001));
     state_250hz.check_frequency_tracking(false, SystemInstant::from_ticks(20_002));

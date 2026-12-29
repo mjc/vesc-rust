@@ -44,6 +44,10 @@ fn refresh_ready_alert(
 
     // READY nags after 30 idle minutes, at most once per minute, and suppresses
     // the alert while pack voltage rises.
+    if state.idle_ticks != local.last_idle_ticks {
+        local.last_idle_ticks = state.idle_ticks;
+        local.idle_voltage = vescpkg_rs::BatteryVoltage::default();
+    }
     if system_time_ticks.wrapping_duration_since(state.idle_ticks)
         <= TickDuration::saturating_from_secs(1_800)
     {
@@ -53,8 +57,8 @@ fn refresh_ready_alert(
     {
         local.nag_ticks = system_time_ticks;
         let voltage = state.all_data_payloads.motor_battery_voltage();
-        if voltage > state.idle_voltage {
-            state.idle_voltage = voltage;
+        if voltage > local.idle_voltage {
+            local.idle_voltage = voltage;
         } else if alert.is_none() {
             alert = Some((FloatOutBoyBeepReason::Idle, FloatOutBoyBeeperAlert::Long(2)));
         }
@@ -933,7 +937,7 @@ pub(super) fn refresh(
             .reverse_stop
             .reset(telemetry.signed_trip_distance.distance());
         local.motor_kinematics.motion.reset_acceleration();
-        state.motor_current_filter.reset();
+        local.motor_current_filter.reset();
         state.traction_control = false;
         state.remote_control.reset_runtime_vars();
         local.ride_modifiers.reset();

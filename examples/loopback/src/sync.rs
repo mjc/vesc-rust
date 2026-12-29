@@ -2,10 +2,13 @@
 
 use vescpkg_rs::prelude::*;
 
-/// Run a package operation while holding a firmware-owned mutex.
-pub fn with_probe_lock<R>(operation: impl FnOnce() -> R) -> Option<R> {
-    let mutex = FirmwareMutex::try_new(())?;
-    Some(mutex.with_lock(|()| operation()))
+/// Run a package operation while holding a package-owned mutex.
+///
+/// The caller's effects token is the lock token, so the operation cannot
+/// perform slow firmware I/O while the mutex is held.
+pub fn with_probe_lock<R>(io: &mut FirmwareEffects, operation: impl FnOnce() -> R) -> R {
+    let mutex = PackageMutex::new(());
+    mutex.with_lock(io, |()| operation())
 }
 
 /// Run a package operation after a bounded firmware-semaphore wait.
@@ -22,11 +25,13 @@ pub fn after_probe_signal<R>(operation: impl FnOnce() -> R) -> Option<R> {
 mod tests {
     use super::{after_probe_signal, with_probe_lock};
     use vescpkg_rs::test_support::FirmwareTest;
+    use vescpkg_rs::{FirmwareEffects, PackageMutex};
 
     #[test]
     fn package_sync_operation_uses_a_scoped_firmware_mutex() {
         let _firmware = FirmwareTest::new();
-        assert_eq!(with_probe_lock(|| 42), Some(42));
+        let mut effects = FirmwareEffects::new_for_test();
+        assert_eq!(with_probe_lock(&mut effects, || 42), 42);
     }
 
     #[test]
@@ -36,14 +41,17 @@ mod tests {
     }
 
     #[test]
-    fn package_mutex_guard_unlocks_and_frees_on_panic() {
-        let firmware = FirmwareTest::new();
+    fn package_mutex_guard_unlocks_on_panic() {
+        let _firmware = FirmwareTest::new();
+        let mutex = PackageMutex::new(7_u32);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = with_probe_lock(|| panic!("probe panic"));
+            let mut effects = FirmwareEffects::new_for_test();
+            mutex.with_lock(&mut effects, |_| panic!("probe panic"));
         }));
 
         assert!(result.is_err());
-        assert_eq!(firmware.mutex_free_count(), 1);
+        let mut effects = FirmwareEffects::new_for_test();
+        assert_eq!(mutex.with_lock(&mut effects, |value| *value), 7);
     }
 
     #[test]

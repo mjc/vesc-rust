@@ -1,11 +1,11 @@
 use core::any::TypeId;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use super::firmware::{CallbackFlags, FirmwareRuntimeHeader, RUNTIME_MAGIC};
+use super::firmware::FirmwareRuntimeHeader;
 use super::mutex::RuntimeMutex;
-use super::{LifecyclePhase, MAX_RETAINED_TOMBSTONE_GENERATIONS, RuntimeLifecycle};
+use super::{LifecyclePhase, MAX_RETAINED_TOMBSTONE_GENERATIONS};
 
 struct HostSlotRecord {
     generations: usize,
@@ -15,11 +15,14 @@ struct HostSlotRecord {
 struct HostHeaderRecord {
     header: NonNull<FirmwareRuntimeHeader>,
     slot_addr: usize,
+    package_type: TypeId,
 }
 
 struct HostSlotRegistry {
     slots: crate::rust_alloc::collections::BTreeMap<usize, HostSlotRecord>,
     headers: crate::rust_alloc::collections::BTreeMap<usize, HostHeaderRecord>,
+    active_by_type:
+        crate::rust_alloc::collections::BTreeMap<TypeId, NonNull<FirmwareRuntimeHeader>>,
 }
 
 impl HostSlotRegistry {
@@ -27,6 +30,7 @@ impl HostSlotRegistry {
         Self {
             slots: crate::rust_alloc::collections::BTreeMap::new(),
             headers: crate::rust_alloc::collections::BTreeMap::new(),
+            active_by_type: crate::rust_alloc::collections::BTreeMap::new(),
         }
     }
 }
@@ -44,14 +48,26 @@ static HOST_SLOTS: HostSlotRegistryCell = HostSlotRegistryCell {
     registry: UnsafeCell::new(HostSlotRegistry::new()),
 };
 
+static ACTIVE_HOST_HEADER: AtomicPtr<FirmwareRuntimeHeader> = AtomicPtr::new(core::ptr::null_mut());
+static HOST_APP_DATA_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn try_claim_host_app_data() -> bool {
+    HOST_APP_DATA_CLAIMED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+pub(crate) fn release_host_app_data() {
+    HOST_APP_DATA_CLAIMED.store(false, Ordering::Release);
+}
+
 fn with_host_slot_registry<R>(f: impl FnOnce(&mut HostSlotRegistry) -> R) -> R {
     let _guard = HOST_SLOTS.lock.lock();
     // SAFETY: `_guard` provides exclusive access to `HOST_SLOTS.registry`.
     f(unsafe { &mut *HOST_SLOTS.registry.get() })
 }
 
-/// Verify a host loader slot is eligible for a new runtime installation without
-/// dereferencing untrusted `LibInfo.arg` pointers.
+/// Verify a host loader slot can accept a runtime without dereferencing `arg`.
 pub(crate) fn prepare_host_slot_install(
     info: &crate::ffi::LibInfo,
 ) -> Result<(), crate::PackageStartError> {
@@ -63,8 +79,7 @@ pub(crate) fn prepare_host_slot_install(
         if let Some(active) = slot.active_header
             && let Some(record) = registry.headers.get(&active.as_ptr().addr())
         {
-            // SAFETY: `record.header` was allocated by `alloc_and_register_host_runtime_header`
-            // and stays retained as a `'static` tombstone for the host session.
+            // SAFETY: registered headers remain allocated as host tombstones.
             let header = unsafe { record.header.as_ref() };
             if header.lifecycle.load_phase() != LifecyclePhase::Stopped {
                 return Err(crate::PackageStartError::StateAlreadyInstalled);
@@ -77,29 +92,21 @@ pub(crate) fn prepare_host_slot_install(
     })
 }
 
-pub(crate) fn alloc_and_register_host_runtime_header<T: 'static>(
+/// Register a firmware-shaped header as this host loader slot's active runtime.
+pub(crate) fn register_host_runtime_header<P: 'static>(
     info: &crate::ffi::LibInfo,
-    state: NonNull<T>,
-) -> NonNull<FirmwareRuntimeHeader> {
+    header: NonNull<FirmwareRuntimeHeader>,
+) {
     let slot_addr = core::ptr::from_ref(info).addr();
-    let boxed = crate::rust_alloc::boxed::Box::new(FirmwareRuntimeHeader {
-        magic: RUNTIME_MAGIC,
-        uart_owned: AtomicBool::new(false),
-        state_type: TypeId::of::<T>(),
-        lifecycle: RuntimeLifecycle::new_installing(),
-        payload: AtomicPtr::new(state.as_ptr().cast()),
-        gpio_leases: crate::sync::AtomicBitmask::new(0),
-        ws2812_leases: AtomicU8::new(0),
-        data_recorder_claimed: crate::sync::AtomicFlag::new(false),
-        callback_flags: CallbackFlags::new(),
-    });
-    // SAFETY: `Box::into_raw` returns a non-null aligned pointer retained in
-    // `HOST_SLOTS.headers` as the slot's reload tombstone for the host session.
-    let header = unsafe { NonNull::new_unchecked(crate::rust_alloc::boxed::Box::into_raw(boxed)) };
+    let package_type = TypeId::of::<P>();
     with_host_slot_registry(|registry| {
         registry.headers.insert(
             header.as_ptr().addr(),
-            HostHeaderRecord { header, slot_addr },
+            HostHeaderRecord {
+                header,
+                slot_addr,
+                package_type,
+            },
         );
         let slot = registry.slots.entry(slot_addr).or_insert(HostSlotRecord {
             generations: 0,
@@ -107,74 +114,94 @@ pub(crate) fn alloc_and_register_host_runtime_header<T: 'static>(
         });
         slot.generations = slot.generations.saturating_add(1);
         slot.active_header = Some(header);
+        registry
+            .active_by_type
+            .entry(package_type)
+            .or_insert(header);
     });
-    header
+    let _ = ACTIVE_HOST_HEADER.compare_exchange(
+        core::ptr::null_mut(),
+        header.as_ptr(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
 }
 
-pub(crate) fn host_header_and_state_for_stop<T: 'static>(
+/// Resolve a stop argument only when it is a header retained in `HOST_SLOTS`.
+pub(crate) fn host_header_for_stop(
     arg: NonNull<core::ffi::c_void>,
-) -> Option<(&'static FirmwareRuntimeHeader, NonNull<T>)> {
-    let header = with_host_slot_registry(|registry| {
+) -> Option<&'static FirmwareRuntimeHeader> {
+    with_host_slot_registry(|registry| {
         let record = registry.headers.get(&arg.as_ptr().addr())?;
-        // SAFETY: `record.header` was allocated by `alloc_and_register_host_runtime_header`
-        // and stays retained for `'static` in `HOST_SLOTS.headers`.
+        // SAFETY: registered headers remain allocated as host tombstones.
         Some(unsafe { record.header.as_ref() })
-    })?;
-    if header.state_type != TypeId::of::<T>() {
-        return None;
-    }
-    let state = NonNull::new(header.payload.load(Ordering::Acquire).cast::<T>())?;
-    Some((header, state))
+    })
 }
 
-pub(crate) fn finish_stop_host_header<T: 'static>(
-    header: &'static FirmwareRuntimeHeader,
-) -> Option<NonNull<T>> {
-    let state = header.finish_stop_host::<T>();
-    let header_addr = core::ptr::from_ref(header).addr();
+/// Return the header used by host callback and peripheral lookups.
+pub(crate) fn active_host_header() -> Option<&'static FirmwareRuntimeHeader> {
+    let ptr = NonNull::new(ACTIVE_HOST_HEADER.load(Ordering::Acquire))?;
+    // SAFETY: ACTIVE_HOST_HEADER only receives registered, retained tombstones.
+    let header = unsafe { ptr.as_ref() };
+    (header.magic == super::firmware::RUNTIME_MAGIC).then_some(header)
+}
+
+/// Return the active host header registered specifically for package type `P`.
+pub(crate) fn active_host_header_for<P: 'static>() -> Option<&'static FirmwareRuntimeHeader> {
+    let package_type = TypeId::of::<P>();
     with_host_slot_registry(|registry| {
-        if let Some(record) = registry.headers.get(&header_addr)
-            && let Some(slot) = registry.slots.get_mut(&record.slot_addr)
-            && slot.active_header.map(|ptr| ptr.as_ptr().addr()) == Some(header_addr)
-        {
-            slot.active_header = None;
+        let ptr = *registry.active_by_type.get(&package_type)?;
+        // SAFETY: registered headers remain allocated as host tombstones.
+        let header = unsafe { ptr.as_ref() };
+        (header.magic == super::firmware::RUNTIME_MAGIC).then_some(header)
+    })
+}
+
+/// Clear the active pointer after this header has completed stop.
+pub(crate) fn clear_active_host_header(header: NonNull<FirmwareRuntimeHeader>) {
+    let _ = ACTIVE_HOST_HEADER.compare_exchange(
+        header.as_ptr(),
+        core::ptr::null_mut(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    let header_addr = header.as_ptr().addr();
+    with_host_slot_registry(|registry| {
+        if let Some(record) = registry.headers.get(&header_addr) {
+            let slot_addr = record.slot_addr;
+            let package_type = record.package_type;
+            if let Some(slot) = registry.slots.get_mut(&slot_addr)
+                && slot.active_header.map(|active| active.as_ptr().addr()) == Some(header_addr)
+            {
+                slot.active_header = None;
+            }
+            if registry
+                .active_by_type
+                .get(&package_type)
+                .map(|active| active.as_ptr().addr())
+                == Some(header_addr)
+            {
+                registry.active_by_type.remove(&package_type);
+            }
         }
     });
-    state
 }
 
+/// Remove a dropped host `LoaderInfo` slot from the host registry.
 pub(crate) fn unregister_host_loader_slot(info: &crate::ffi::LibInfo) {
     let slot_addr = core::ptr::from_ref(info).addr();
-    let arg_addr = NonNull::new(info.arg).map(|ptr| ptr.as_ptr().addr());
     with_host_slot_registry(|registry| {
         registry.slots.remove(&slot_addr);
-        if let Some(arg_addr) = arg_addr
-            && let Some(record) = registry.headers.get(&arg_addr)
-        {
-            let recorded_slot = record.slot_addr;
-            registry.slots.remove(&recorded_slot);
-        }
     });
 }
 
-#[cfg(test)]
-pub(crate) fn probe_live_host_header_for_tests<T: 'static>(
-    arg: *mut core::ffi::c_void,
-) -> Option<()> {
-    let ptr = NonNull::new(arg)?;
-    let header = with_host_slot_registry(|registry| {
-        let record = registry.headers.get(&ptr.as_ptr().addr())?;
-        // SAFETY: `record.header` stays retained for `'static` in `HOST_SLOTS.headers`.
-        Some(unsafe { record.header.as_ref() })
-    })?;
-    if header.state_type != TypeId::of::<T>() {
-        return None;
-    }
-    if !header.lifecycle.is_admitting() {
-        return None;
-    }
-    if header.payload.load(Ordering::Acquire).is_null() {
-        return None;
-    }
-    Some(())
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn reset_host_slot_registry_for_test() {
+    with_host_slot_registry(|registry| {
+        registry.slots.clear();
+        registry.headers.clear();
+        registry.active_by_type.clear();
+    });
+    ACTIVE_HOST_HEADER.store(core::ptr::null_mut(), Ordering::Release);
+    HOST_APP_DATA_CLAIMED.store(false, Ordering::Release);
 }

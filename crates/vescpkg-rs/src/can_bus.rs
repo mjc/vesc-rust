@@ -4,6 +4,8 @@
     reason = "error variants document failures"
 )]
 
+#[cfg(target_arch = "arm")]
+use crate::runtime::flag_bits;
 use crate::types::{
     AdcVoltage, AmpHoursCharged, AmpHoursDischarged, BrakeCurrent, BrakeCurrentRelative,
     CanControllerId, CanExtendedId, CanPayloadLen, CanStandardId, CurrentRelative, DutyCycle,
@@ -15,8 +17,7 @@ use crate::units::{
     VescSeconds,
 };
 #[cfg(not(target_arch = "arm"))]
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Raw callback ABI used by the explicitly unsafe CAN registration methods.
 pub type CanReceiverCallback = unsafe extern "C" fn(u32, *mut u8, u8) -> bool;
@@ -80,7 +81,7 @@ fn is_sid_receiver_active() -> bool {
 #[cfg(target_arch = "arm")]
 fn is_sid_receiver_active() -> bool {
     crate::runtime::current_callback_flags()
-        .is_some_and(|flags| flags.can_sid_active.load(Ordering::Acquire))
+        .is_some_and(|flags| flags.is_set(flag_bits::CAN_SID_ACTIVE))
 }
 
 #[cfg(not(target_arch = "arm"))]
@@ -91,7 +92,7 @@ fn is_eid_receiver_active() -> bool {
 #[cfg(target_arch = "arm")]
 fn is_eid_receiver_active() -> bool {
     crate::runtime::current_callback_flags()
-        .is_some_and(|flags| flags.can_eid_active.load(Ordering::Acquire))
+        .is_some_and(|flags| flags.is_set(flag_bits::CAN_EID_ACTIVE))
 }
 
 /// Failure returned by a CAN operation.
@@ -502,20 +503,19 @@ impl Drop for CanReceiverGuard {
     fn drop(&mut self) {
         #[cfg(target_arch = "arm")]
         let (registered, active) = match self.slot {
-            CanReceiverSlot::Extended => {
-                (&self.flags.can_eid_registered, &self.flags.can_eid_active)
-            }
-            CanReceiverSlot::Standard => {
-                (&self.flags.can_sid_registered, &self.flags.can_sid_active)
-            }
+            CanReceiverSlot::Extended => (flag_bits::CAN_EID_REGISTERED, flag_bits::CAN_EID_ACTIVE),
+            CanReceiverSlot::Standard => (flag_bits::CAN_SID_REGISTERED, flag_bits::CAN_SID_ACTIVE),
         };
+        #[cfg(target_arch = "arm")]
+        self.flags.clear(active);
         #[cfg(not(target_arch = "arm"))]
         let (registered, active) = match self.slot {
             CanReceiverSlot::Extended => (&EID_RECEIVER_REGISTERED, &EID_RECEIVER_ACTIVE),
             CanReceiverSlot::Standard => (&SID_RECEIVER_REGISTERED, &SID_RECEIVER_ACTIVE),
         };
-
+        #[cfg(not(target_arch = "arm"))]
         active.store(false, Ordering::Release);
+
         let cleared = match self.slot {
             CanReceiverSlot::Extended => {
                 // SAFETY: passing `None` clears the firmware's extended-ID CAN receive callback slot.
@@ -527,6 +527,9 @@ impl Drop for CanReceiverGuard {
             }
         };
         if cleared.is_some() {
+            #[cfg(target_arch = "arm")]
+            self.flags.clear(registered);
+            #[cfg(not(target_arch = "arm"))]
             registered.store(false, Ordering::Release);
         }
     }
@@ -572,19 +575,31 @@ impl CanBus {
         #[cfg(target_arch = "arm")]
         let flags = crate::runtime::current_callback_flags().ok_or(CanError::Unsupported)?;
         #[cfg(target_arch = "arm")]
-        let (registered, active) = (&flags.can_sid_registered, &flags.can_sid_active);
+        let claimed = flags.try_claim(flag_bits::CAN_SID_REGISTERED);
         #[cfg(not(target_arch = "arm"))]
-        let (registered, active) = (&SID_RECEIVER_REGISTERED, &SID_RECEIVER_ACTIVE);
-
-        registered
+        let claimed = SID_RECEIVER_REGISTERED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| CanError::ReceiverBusy)?;
-        active.store(true, Ordering::Release);
+            .is_ok();
+        if !claimed {
+            return Err(CanError::ReceiverBusy);
+        }
+        #[cfg(target_arch = "arm")]
+        flags.set(flag_bits::CAN_SID_ACTIVE);
+        #[cfg(not(target_arch = "arm"))]
+        SID_RECEIVER_ACTIVE.store(true, Ordering::Release);
         // SAFETY: `callback` obeys VESC's CAN receiver C ABI and remains valid
         // until the returned guard clears it on drop.
         if unsafe { crate::ffi::can_set_sid_cb(Some(callback)) }.is_none() {
-            active.store(false, Ordering::Release);
-            registered.store(false, Ordering::Release);
+            #[cfg(target_arch = "arm")]
+            {
+                flags.clear(flag_bits::CAN_SID_ACTIVE);
+                flags.clear(flag_bits::CAN_SID_REGISTERED);
+            }
+            #[cfg(not(target_arch = "arm"))]
+            {
+                SID_RECEIVER_ACTIVE.store(false, Ordering::Release);
+                SID_RECEIVER_REGISTERED.store(false, Ordering::Release);
+            }
             return Err(CanError::Unsupported);
         }
         Ok(CanReceiverGuard {
@@ -620,19 +635,31 @@ impl CanBus {
         #[cfg(target_arch = "arm")]
         let flags = crate::runtime::current_callback_flags().ok_or(CanError::Unsupported)?;
         #[cfg(target_arch = "arm")]
-        let (registered, active) = (&flags.can_eid_registered, &flags.can_eid_active);
+        let claimed = flags.try_claim(flag_bits::CAN_EID_REGISTERED);
         #[cfg(not(target_arch = "arm"))]
-        let (registered, active) = (&EID_RECEIVER_REGISTERED, &EID_RECEIVER_ACTIVE);
-
-        registered
+        let claimed = EID_RECEIVER_REGISTERED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| CanError::ReceiverBusy)?;
-        active.store(true, Ordering::Release);
+            .is_ok();
+        if !claimed {
+            return Err(CanError::ReceiverBusy);
+        }
+        #[cfg(target_arch = "arm")]
+        flags.set(flag_bits::CAN_EID_ACTIVE);
+        #[cfg(not(target_arch = "arm"))]
+        EID_RECEIVER_ACTIVE.store(true, Ordering::Release);
         // SAFETY: `callback` obeys VESC's CAN receiver C ABI and remains valid
         // until the returned guard clears it on drop.
         if unsafe { crate::ffi::can_set_eid_cb(Some(callback)) }.is_none() {
-            active.store(false, Ordering::Release);
-            registered.store(false, Ordering::Release);
+            #[cfg(target_arch = "arm")]
+            {
+                flags.clear(flag_bits::CAN_EID_ACTIVE);
+                flags.clear(flag_bits::CAN_EID_REGISTERED);
+            }
+            #[cfg(not(target_arch = "arm"))]
+            {
+                EID_RECEIVER_ACTIVE.store(false, Ordering::Release);
+                EID_RECEIVER_REGISTERED.store(false, Ordering::Release);
+            }
             return Err(CanError::Unsupported);
         }
         Ok(CanReceiverGuard {

@@ -8,6 +8,9 @@
 //! cancellation abandons the worker iteration, while Session generation checks
 //! reject stale samples and results.
 
+/// Keel IMU read callback handler.
+pub struct Sample;
+
 #[derive(Clone, Copy)]
 pub(crate) struct SampleHandoff<T> {
     latest: Option<T>,
@@ -175,16 +178,16 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let handoff = Arc::new(
-            vescpkg_rs::FirmwareMutex::try_new(SampleHandoff::<CoherentSample>::default())
-                .expect("host mutex"),
-        );
+        let handoff = Arc::new(vescpkg_rs::PackageMutex::new(
+            SampleHandoff::<CoherentSample>::default(),
+        ));
         let finished = Arc::new(AtomicBool::new(false));
         let producer_handoff = Arc::clone(&handoff);
         let producer_finished = Arc::clone(&finished);
         let producer = std::thread::spawn(move || {
+            let mut lock = vescpkg_rs::NoSlowIo::new_for_test();
             for sequence in 1..=10_000 {
-                producer_handoff.with_lock(|slot| {
+                producer_handoff.with_lock(&mut lock, |slot| {
                     slot.publish(CoherentSample {
                         sequence,
                         acquired: sequence.wrapping_mul(10),
@@ -195,8 +198,10 @@ mod tests {
             producer_finished.store(true, Ordering::Release);
         });
 
+        let mut lock = vescpkg_rs::NoSlowIo::new_for_test();
         while !finished.load(Ordering::Acquire) {
-            if let Some(sample) = handoff.with_lock(|slot| SampleHandoff::latest(&*slot)) {
+            if let Some(sample) = handoff.with_lock(&mut lock, |slot| SampleHandoff::latest(&*slot))
+            {
                 assert_eq!(sample.acquired, sample.sequence.wrapping_mul(10));
                 assert_eq!(sample.fields, [sample.sequence; 4]);
             }

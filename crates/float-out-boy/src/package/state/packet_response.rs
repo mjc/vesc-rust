@@ -1,4 +1,5 @@
 use super::FloatOutBoyPackageState;
+use super::FloatOutBoyShared;
 use crate::package::RideData;
 use crate::protocol::{
     FloatOutBoyAllDataLiveValues, FloatOutBoyAllDataRequest, FloatOutBoyRealtimeDataHeader,
@@ -10,9 +11,84 @@ use crate::protocol::{
 };
 use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::{
-    AppDataReply, BatteryVoltage, FirmwareFault, MotorTelemetry, SignedRatio,
-    StatefulCallbackContext, SystemInstant,
+    AppDataReply, BatteryVoltage, Firmware, FirmwareFault, LockToken, MotorTelemetry, SignedRatio,
+    SystemInstant,
 };
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn read_ride_snapshot_into(
+    shared: &FloatOutBoyShared,
+    io: &mut impl LockToken,
+    dst: &mut crate::package::channels::RideTelemetrySnapshot,
+) {
+    if !shared.ride_telemetry.read_into(dst) {
+        *dst = shared.with_state(io, FloatOutBoyPackageState::ride_telemetry_snapshot);
+    }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn read_imu_snapshot_into(
+    shared: &FloatOutBoyShared,
+    io: &mut impl LockToken,
+    dst: &mut crate::package::channels::ImuToMainTelemetry,
+) {
+    if !shared.imu_to_main.read_into(dst) {
+        *dst = shared.with_state(io, |state| crate::package::channels::ImuToMainTelemetry {
+            balance_current: state.all_data_payloads.balance_current(),
+            booster_torque: state.all_data_payloads.booster_torque(),
+            balance_pitch: state.all_data_payloads.balance_pitch(),
+            roll: state.all_data_payloads.roll(),
+            pitch: state.all_data_payloads.pitch(),
+            imu_elapsed: state.imu_elapsed,
+            imu_frequency: state.imu_frequency,
+            imu_filter_frequency: state.imu_filter_frequency,
+            latency_excess_ms: state.latency_excess_ms,
+            sample_seq: state.last_imu_sample_seq,
+            applied_balance_reset_epoch: state.balance_reset_epoch,
+            ..crate::package::channels::ImuToMainTelemetry::default()
+        });
+    }
+}
+
+fn merge_imu_telemetry(
+    ride: &mut crate::package::channels::RideTelemetrySnapshot,
+    imu: &crate::package::channels::ImuToMainTelemetry,
+) {
+    if imu.sample_seq == 0 {
+        return;
+    }
+    ride.ride_data = ride
+        .ride_data
+        .with_balance_pitch(imu.balance_pitch)
+        .with_roll(imu.roll)
+        .with_pitch(imu.pitch);
+    if imu.applied_balance_reset_epoch == ride.balance_reset_epoch {
+        ride.ride_data = ride
+            .ride_data
+            .with_balance_current(imu.balance_current)
+            .with_booster_torque(imu.booster_torque);
+    }
+}
+
+fn realtime_live_values(
+    ride: &crate::package::channels::RideTelemetrySnapshot,
+    imu: &crate::package::channels::ImuToMainTelemetry,
+) -> FloatOutBoyRealtimeLiveValues {
+    FloatOutBoyRealtimeLiveValues::new(
+        imu.imu_elapsed,
+        imu.imu_frequency,
+        crate::protocol::FloatOutBoyRealtimeControlLatency::from_milliseconds(
+            imu.latency_excess_ms,
+        ),
+        ride.remote_input,
+        crate::protocol::FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(
+            ride.atr_accel_diff,
+        ),
+        crate::protocol::FloatOutBoyRealtimeAtrSpeedBoost::from_units(ride.atr_speed_boost),
+        ride.atr_transition_boost,
+        crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
+    )
+}
 
 fn sample_telemetry(
     mut payloads: RideData,
@@ -71,7 +147,8 @@ fn sample_telemetry(
 // Copy the shared state once. Firmware reads, encoding and replies run outside the lock.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn all_data(
-    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut impl LockToken,
     telemetry: &impl MotorTelemetry,
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
@@ -83,7 +160,9 @@ pub(in crate::package) fn all_data(
         FirmwareFault::Unknown => return false,
         FirmwareFault::Active(fault) => {
             return reply
-                .write(encode_float_out_boy_all_data_fault_response(fault.wire_code()).as_bytes())
+                .write_bytes(
+                    encode_float_out_boy_all_data_fault_response(fault.wire_code()).as_bytes(),
+                )
                 .is_ok();
         }
         FirmwareFault::None => {}
@@ -103,58 +182,54 @@ pub(in crate::package) fn all_data(
             | RtMask2::WATT_HOURS
             | RtMask2::WATT_HOURS_CHARGED;
     }
-    let (payloads, duty) =
-        context.with_state(|state| (state.all_data_payloads, state.motor_duty_raw));
+    let mut snapshot = crate::package::channels::RideTelemetrySnapshot::default();
+    let mut imu = crate::package::channels::ImuToMainTelemetry::default();
+    read_ride_snapshot_into(shared, io, &mut snapshot);
+    read_imu_snapshot_into(shared, io, &mut imu);
+    merge_imu_telemetry(&mut snapshot, &imu);
+    let (payloads, duty) = (snapshot.ride_data, snapshot.motor_duty_raw);
     let (mut payloads, live) = sample_telemetry(payloads, telemetry, mask1, mask2);
     // Command 10 reports raw duty and leaves the last beep reason intact.
     payloads.set_duty_cycle(vescpkg_rs::DutyCycle::new(SignedRatio::clamped(
         duty.as_ratio(),
     )));
     reply
-        .write(payloads.encode_response(live, request).as_bytes())
+        .write_bytes(payloads.encode_response(live, request).as_bytes())
         .is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn info(
-    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    fw: Firmware,
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
-    let gnss = context
-        .firmware()
+    let gnss = fw
         .gnss()
         .snapshot()
         .is_ok_and(|sample| sample.sample_time() != vescpkg_rs::SampleTime::Unavailable);
-    let recorder = context
-        .with_shared_state(super::FloatOutBoySharedState::data_recorder_capable)
-        .unwrap_or(false);
-    let (mode, internal) = context.with_state(|state| {
-        (
-            state.serialized_config.hardware_led_mode().id(),
-            state.internal_leds_capable(),
-        )
-    });
+    let recorder = shared.recorder_capable.is_set();
+    let flags = shared.runtime_flags();
+    let (mode, internal) = (flags.hardware_led_mode_id(), flags.internal_leds_capable());
     let response = encode_float_out_boy_info_response(payload, mode, internal, recorder, gnss);
-    reply.write(response.as_bytes()).is_ok()
+    reply.write_bytes(response.as_bytes()).is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn legacy_realtime(
-    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut impl LockToken,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let (payloads, remote, accel_diff) = context.with_state(|state| {
-        (
-            state.all_data_payloads,
-            state.remote_control.input(),
-            state.atr.accel_diff,
-        )
-    });
+    let mut snapshot = crate::package::channels::RideTelemetrySnapshot::default();
+    read_ride_snapshot_into(shared, io, &mut snapshot);
     reply
-        .write(
+        .write_bytes(
             &encode_float_out_boy_get_realtime_data_response_with_remote(
-                &payloads, remote, accel_diff,
+                &snapshot.ride_data,
+                snapshot.remote_input,
+                snapshot.atr_accel_diff,
             ),
         )
         .is_ok()
@@ -164,37 +239,30 @@ pub(in crate::package) fn legacy_realtime(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn realtime_ids(reply: &mut AppDataReply<'_>) -> bool {
     reply
-        .write(&crate::protocol::encode_float_out_boy_realtime_data_ids_response())
+        .write_bytes(&crate::protocol::encode_float_out_boy_realtime_data_ids_response())
         .is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn realtime_data(
-    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut impl LockToken,
     telemetry: &impl MotorTelemetry,
     reply: &mut AppDataReply<'_>,
     now: &mut impl FnMut() -> SystemInstant,
 ) -> bool {
     let timestamp = now();
-    let recorder_flags = context
-        .with_shared_state(super::FloatOutBoySharedState::data_recorder_flags)
-        .unwrap_or_default();
-    let (payloads, header, tail, live) = context.with_state(|state| {
-        (
-            state.all_data_payloads,
-            state.realtime_header(timestamp, recorder_flags),
-            FloatOutBoyRealtimeTail::new(
-                state.alert_tracker.active_alert_mask(),
-                state.alert_tracker.firmware_fault_code(),
-            ),
-            FloatOutBoyPackageState::realtime_live_values(
-                &state.frequency_trackers.imu,
-                state.latency_tracker,
-                &state.remote_control,
-                state.atr,
-            ),
-        )
-    });
+    let recorder_flags = shared.data_recorder_flags(io);
+    let mut snapshot = crate::package::channels::RideTelemetrySnapshot::default();
+    let mut imu = crate::package::channels::ImuToMainTelemetry::default();
+    read_ride_snapshot_into(shared, io, &mut snapshot);
+    read_imu_snapshot_into(shared, io, &mut imu);
+    merge_imu_telemetry(&mut snapshot, &imu);
+    let payloads = snapshot.ride_data;
+    let header = realtime_header_from_snapshot(timestamp, recorder_flags, &snapshot);
+    let tail =
+        FloatOutBoyRealtimeTail::new(snapshot.active_alert_mask, snapshot.firmware_fault_code);
+    let live = realtime_live_values(&snapshot, &imu);
     let (payloads, sampled) = sample_telemetry(
         payloads,
         telemetry,
@@ -207,12 +275,30 @@ pub(in crate::package) fn realtime_data(
         tail,
         live.with_temperatures(sampled.temperatures()),
     );
-    reply.write(packet.as_bytes()).is_ok()
+    reply.write_bytes(packet.as_bytes()).is_ok()
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn realtime_header_from_snapshot(
+    timestamp: SystemInstant,
+    recorder_flags: crate::protocol::FloatOutBoyDataRecorderFlags,
+    snapshot: &crate::package::channels::RideTelemetrySnapshot,
+) -> FloatOutBoyRealtimeDataHeader {
+    FloatOutBoyRealtimeDataHeader::new(
+        timestamp,
+        snapshot.ride_data.ride_state(),
+        snapshot.ride_data.footpad().state(),
+        snapshot.ride_data.beep_reason(),
+    )
+    .with_fatal_error(snapshot.fatal_error)
+    .with_data_recorder(recorder_flags)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn realtime_selected(
-    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    fw: Firmware,
+    io: &mut impl LockToken,
     telemetry: &impl MotorTelemetry,
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
@@ -222,7 +308,7 @@ pub(in crate::package) fn realtime_selected(
         return false;
     };
     let gnss = if request.selects_gnss() {
-        let Ok(snapshot) = context.firmware().gnss().snapshot() else {
+        let Ok(snapshot) = fw.gnss().snapshot() else {
             return false;
         };
         Some(snapshot)
@@ -232,40 +318,31 @@ pub(in crate::package) fn realtime_selected(
     let mask1 = RtMask1::from_bits_retain(request.mask1());
     let mask2 = RtMask2::from_bits_retain(request.mask2());
     let timestamp = now();
-    let recorder_flags = context
-        .with_shared_state(super::FloatOutBoySharedState::data_recorder_flags)
-        .unwrap_or_default();
-    let (payloads, header, live) = context.with_state(|state| {
-        (
-            state.all_data_payloads,
-            state.realtime_header(timestamp, recorder_flags),
-            state.selected_live_values(request),
-        )
-    });
+    let recorder_flags = shared.data_recorder_flags(io);
+    let mut snapshot = crate::package::channels::RideTelemetrySnapshot::default();
+    let mut imu = crate::package::channels::ImuToMainTelemetry::default();
+    read_ride_snapshot_into(shared, io, &mut snapshot);
+    read_imu_snapshot_into(shared, io, &mut imu);
+    merge_imu_telemetry(&mut snapshot, &imu);
+    let payloads = snapshot.ride_data;
+    let header = realtime_header_from_snapshot(timestamp, recorder_flags, &snapshot);
+    let mask = RtMask1::from_bits_retain(request.mask1());
+    let mut live = FloatOutBoyRealtimeLiveValues::default();
+    if mask.contains(RtMask1::LOOP_FREQUENCY) {
+        live = live.with_control_frequency(imu.imu_frequency);
+    }
+    if mask.contains(RtMask1::REMOTE_INPUT) {
+        live = live.with_remote_input(snapshot.remote_input);
+    }
     let (payloads, sampled) = sample_telemetry(payloads, telemetry, mask1, mask2);
     let packet = encode_float_out_boy_realtime_selected_response(
         request, &payloads, sampled, header, live, gnss,
     );
-    reply.write(packet.as_bytes()).is_ok()
+    reply.write_bytes(packet.as_bytes()).is_ok()
 }
 
+#[cfg(test)]
 impl FloatOutBoyPackageState {
-    fn realtime_header(
-        &self,
-        timestamp: SystemInstant,
-        recorder_flags: crate::protocol::FloatOutBoyDataRecorderFlags,
-    ) -> FloatOutBoyRealtimeDataHeader {
-        let payloads = &self.all_data_payloads;
-        FloatOutBoyRealtimeDataHeader::new(
-            timestamp,
-            payloads.ride_state(),
-            payloads.footpad().state(),
-            payloads.beep_reason(),
-        )
-        .with_fatal_error(self.alert_tracker.fatal_error())
-        .with_data_recorder(recorder_flags)
-    }
-
     fn selected_live_values(
         &self,
         request: FloatOutBoyRealtimeSelectedRequest,
@@ -273,8 +350,7 @@ impl FloatOutBoyPackageState {
         let mask = RtMask1::from_bits_retain(request.mask1());
         let mut live_values = FloatOutBoyRealtimeLiveValues::default();
         if mask.contains(RtMask1::LOOP_FREQUENCY) {
-            live_values =
-                live_values.with_control_frequency(self.frequency_trackers.imu.frequency());
+            live_values = live_values.with_control_frequency(self.imu_frequency);
         }
         if mask.contains(RtMask1::REMOTE_INPUT) {
             live_values = live_values.with_remote_input(self.remote_control.input());

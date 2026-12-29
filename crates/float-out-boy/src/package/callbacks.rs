@@ -3,10 +3,13 @@
 //! C map: package init stores loader ARG/stop handlers and registers app-data
 //! callbacks at `third_party/float-out-boy/src/main.c:2419-2461`.
 
-use super::state::{DATA_RESPONSE_CAPACITY, DATA_RESPONSE_HEADER_LEN, FloatOutBoyPackageState};
+use super::FloatOutBoyShared;
+use super::state::{DATA_RESPONSE_HEADER_LEN, FloatOutBoyPackageState};
 use super::state::{PreparedConfigRestore, lcm, packet_response};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
-pub(crate) struct FloatOutBoyAppData;
+use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects};
+#[derive(Default)]
+pub struct FloatOutBoyAppData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyCommandHeaderError {
@@ -78,25 +81,28 @@ pub(super) enum TuneCommand {
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_phased_tune_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     command: TuneCommand,
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    context.with_state_mut(|state| state.apply_tune_config(command, payload, now()))
+    shared.with_state_mut(io, |state| state.apply_tune_config(command, payload, now()))
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_config_save_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
     if let Some((config, token)) =
-        context.with_state_mut(|state| state.begin_active_config_persistence(now()))
+        shared.with_state_mut(io, |state| state.begin_active_config_persistence(now()))
     {
-        let stored =
-            context.with_effects(|effects| super::state::store_persisted_config(effects, &config));
-        context.with_state_mut(|state| state.finish_config_persistence(token, stored, now()));
+        let stored = super::state::store_persisted_config(io, &config);
+        shared.with_state_mut(io, |state| {
+            state.finish_config_persistence(token, stored, now());
+        });
     }
     true
 }
@@ -110,11 +116,12 @@ enum RestoreRequest<'a> {
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_restore_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     request: RestoreRequest<'_>,
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let action = context.with_state_mut(|state| match request {
+    let action = shared.with_state_mut(io, |state| match request {
         RestoreRequest::Settings => Some(state.begin_config_eeprom_read().map_or(
             PreparedConfigRestore::AcceptedWithoutRead,
             PreparedConfigRestore::Read,
@@ -128,9 +135,8 @@ fn handle_restore_packet(
         Some(PreparedConfigRestore::Read(token)) => token,
     };
     let mut config = crate::config::FloatOutBoyConfigImage::default();
-    let outcome = context
-        .with_effects(|effects| super::state::load_persisted_config_into(effects, &mut config));
-    let committed = context.with_state_mut(|state| {
+    let outcome = super::state::load_persisted_config_into(io, &mut config);
+    let committed = shared.with_state_mut(io, |state| {
         let committed = match request {
             RestoreRequest::Handtest(_) => state.commit_handtest_restore(&config, outcome, now()),
             RestoreRequest::Settings | RestoreRequest::Flywheel(_) => {
@@ -142,22 +148,23 @@ fn handle_restore_packet(
         committed
     });
     if committed {
-        context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-        context.with_state_mut(FloatOutBoyPackageState::alert_after_configure);
+        super::state::migrate_legacy_firmware_imu_settings(io);
+        shared.with_state_mut(io, FloatOutBoyPackageState::alert_after_configure);
     }
     true
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_lock_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
     let Some(disabled) = payload.first() else {
         return false;
     };
-    let token = context.with_state_mut(|state| {
+    let token = shared.with_state_mut(io, |state| {
         if state.is_running() {
             None
         } else {
@@ -166,10 +173,10 @@ fn handle_lock_packet(
     });
     if let Some(read_token) = token {
         let mut config = crate::config::FloatOutBoyConfigImage::default();
-        let outcome = context
-            .with_effects(|effects| super::state::load_persisted_config_into(effects, &mut config));
+        let outcome = super::state::load_persisted_config_into(io, &mut config);
         apply_lock_change(
-            context,
+            shared,
+            io,
             &mut config,
             outcome,
             read_token,
@@ -183,14 +190,15 @@ fn handle_lock_packet(
 // Allocate the pending write only after the EEPROM read buffer is gone.
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn apply_lock_change(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     config: &mut crate::config::FloatOutBoyConfigImage,
     outcome: super::state::FloatOutBoyConfigLoadOutcome,
     read_token: vescpkg_rs::ReadToken,
     disabled: bool,
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) {
-    let (applied, write_token) = context.with_state_mut(|state| {
+    let (applied, write_token) = shared.with_state_mut(io, |state| {
         let applied = state.apply_lock_from_persisted(config, outcome, disabled, now());
         state.finish_config_eeprom_read(read_token);
         let write_token = if applied {
@@ -201,21 +209,22 @@ fn apply_lock_change(
         (applied, write_token)
     });
     if applied {
-        super::custom_config::finish_config_change(context, write_token, now);
+        super::custom_config::finish_config_change(shared, io, write_token, now);
     }
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_phased_alerts_list_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     telemetry: &impl vescpkg_rs::MotorTelemetry,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
-    let history = context.with_state(FloatOutBoyPackageState::alert_tracker_snapshot);
+    let history = shared.with_state(io, FloatOutBoyPackageState::alert_tracker_snapshot);
     reply
-        .write_with_scratch::<{ super::state::ALERTS_RESPONSE_CAPACITY }>(|scratch| {
-            Some(super::state::encode_alerts_list(
+        .write_with_scratch(|scratch| {
+            Ok(super::state::encode_alerts_list(
                 &history, telemetry, payload, scratch,
             ))
         })
@@ -224,24 +233,28 @@ fn handle_phased_alerts_list_packet(
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_phased_lcm_poll_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     telemetry: &impl vescpkg_rs::MotorTelemetry,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
-    let snapshot = context.with_state_mut(|state| state.take_lcm_poll_snapshot(payload));
-    reply.write(snapshot.encode(telemetry).as_bytes()).is_ok()
+    let snapshot = shared.with_state_mut(io, |state| state.take_lcm_poll_snapshot(payload));
+    reply
+        .write_bytes(snapshot.encode(telemetry).as_bytes())
+        .is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_lights_control_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
-    let status = context.with_state_mut(|state| state.apply_lights_control_command(payload));
+    let status = shared.with_state_mut(io, |state| state.apply_lights_control_command(payload));
     reply
-        .write(&super::state::encode_lights_control_response(
+        .write_bytes(&super::state::encode_lights_control_response(
             status.enabled,
             status.headlights_enabled,
         ))
@@ -250,27 +263,30 @@ fn handle_lights_control_packet(
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_phased_data_recorder_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    io: &mut FirmwareEffects,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
     reply
-        .write_with_scratch::<DATA_RESPONSE_CAPACITY>(|response| {
-            let data = response.get_mut(DATA_RESPONSE_HEADER_LEN..)?;
-            let snapshot = context
-                .with_shared_state(|shared| shared.prepare_data_recorder_reply(payload, data))
-                .unwrap_or(super::state::DataRecorderReplySnapshot::Unsupported);
+        .write_with_scratch(|response| {
+            let Some(data) = response.get_mut(DATA_RESPONSE_HEADER_LEN..) else {
+                return Err(AppDataReplyError::SliceOutOfBounds);
+            };
+            let snapshot = shared.prepare_data_recorder_reply(payload, data, io);
             let len = snapshot.write_to(response);
             if len.is_none() {
-                context.with_effects(|effects| snapshot.log_rejection(effects, payload));
+                snapshot.log_rejection(io, payload);
             }
-            len
+            len.ok_or(AppDataReplyError::SliceOutOfBounds)
         })
-        .is_ok_and(|outcome| outcome == vescpkg_rs::AppDataReplyOutcome::Staged)
+        .is_ok()
 }
 
 pub(super) fn dispatch_app_data(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    shared: &FloatOutBoyShared,
+    fw: Firmware,
+    io: &mut FirmwareEffects,
     telemetry: &impl vescpkg_rs::MotorTelemetry,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     bytes: &[u8],
@@ -282,79 +298,91 @@ pub(super) fn dispatch_app_data(
         Ok(Some(command)) => command,
         Ok(None) => return false,
         Err(error) => {
-            context.with_effects(|effects| log_float_out_boy_command_header_error(effects, error));
+            log_float_out_boy_command_header_error(io, error);
             return false;
         }
     };
     match command {
-        Command::CfgSave => handle_config_save_packet(context, now),
-        Command::CfgRestore => handle_restore_packet(context, RestoreRequest::Settings, now),
-        Command::Lock => handle_lock_packet(context, payload, now),
-        Command::Handtest => handle_restore_packet(context, RestoreRequest::Handtest(payload), now),
-        Command::Flywheel => handle_restore_packet(context, RestoreRequest::Flywheel(payload), now),
-        Command::TuneDefaults => {
-            handle_phased_tune_packet(context, TuneCommand::Defaults, payload, now)
+        Command::CfgSave => handle_config_save_packet(shared, io, now),
+        Command::CfgRestore => handle_restore_packet(shared, io, RestoreRequest::Settings, now),
+        Command::Lock => handle_lock_packet(shared, io, payload, now),
+        Command::Handtest => {
+            handle_restore_packet(shared, io, RestoreRequest::Handtest(payload), now)
         }
-        Command::RtTune => handle_phased_tune_packet(context, TuneCommand::Runtime, payload, now),
-        Command::TuneTilt => handle_phased_tune_packet(context, TuneCommand::Tilt, payload, now),
-        Command::TuneOther => handle_phased_tune_packet(context, TuneCommand::Other, payload, now),
-        Command::Booster => handle_phased_tune_packet(context, TuneCommand::Booster, payload, now),
+        Command::Flywheel => {
+            handle_restore_packet(shared, io, RestoreRequest::Flywheel(payload), now)
+        }
+        Command::TuneDefaults => {
+            handle_phased_tune_packet(shared, io, TuneCommand::Defaults, payload, now)
+        }
+        Command::RtTune => {
+            handle_phased_tune_packet(shared, io, TuneCommand::Runtime, payload, now)
+        }
+        Command::TuneTilt => handle_phased_tune_packet(shared, io, TuneCommand::Tilt, payload, now),
+        Command::TuneOther => {
+            handle_phased_tune_packet(shared, io, TuneCommand::Other, payload, now)
+        }
+        Command::Booster => {
+            handle_phased_tune_packet(shared, io, TuneCommand::Booster, payload, now)
+        }
         Command::PrintInfo | Command::Experiment => true,
         Command::RealtimeDataInternalIds => packet_response::realtime_ids(reply),
-        Command::Info => packet_response::info(context, reply, payload),
-        Command::GetRtData => packet_response::legacy_realtime(context, reply),
+        Command::Info => packet_response::info(shared, fw, reply, payload),
+        Command::GetRtData => packet_response::legacy_realtime(shared, io, reply),
         Command::RealtimeDataInternal => {
-            packet_response::realtime_data(context, telemetry, reply, now)
+            packet_response::realtime_data(shared, io, telemetry, reply, now)
         }
         Command::RealtimeData => {
-            packet_response::realtime_selected(context, telemetry, reply, payload, now)
+            packet_response::realtime_selected(shared, fw, io, telemetry, reply, payload, now)
         }
-        Command::GetAllData => packet_response::all_data(context, telemetry, reply, payload),
-        Command::AlertsList => handle_phased_alerts_list_packet(context, telemetry, reply, payload),
-        Command::LcmPoll => handle_phased_lcm_poll_packet(context, telemetry, reply, payload),
-        Command::LcmLightInfo => lcm::light_info(context, reply),
+        Command::GetAllData => packet_response::all_data(shared, io, telemetry, reply, payload),
+        Command::AlertsList => {
+            handle_phased_alerts_list_packet(shared, io, telemetry, reply, payload)
+        }
+        Command::LcmPoll => handle_phased_lcm_poll_packet(shared, io, telemetry, reply, payload),
+        Command::LcmLightInfo => lcm::light_info(shared, io, reply),
         Command::LcmLightCtrl => {
-            context.with_state_mut(|state| state.apply_lcm_light_control(payload));
+            shared.with_state_mut(io, |state| state.apply_lcm_light_control(payload));
             true
         }
-        Command::LcmDeviceInfo => lcm::device_info(context, reply),
-        Command::LcmGetBattery => lcm::battery(context, telemetry, reply),
-        Command::LightsControl => handle_lights_control_packet(context, reply, payload),
-        Command::DataRecord => handle_phased_data_recorder_packet(context, reply, payload),
-        Command::ChargingState => {
-            context.with_state_mut(|state| state.handle_charging_state_command(now(), payload))
-        }
+        Command::LcmDeviceInfo => lcm::device_info(shared, io, reply),
+        Command::LcmGetBattery => lcm::battery(shared, telemetry, reply),
+        Command::LightsControl => handle_lights_control_packet(shared, io, reply, payload),
+        Command::DataRecord => handle_phased_data_recorder_packet(shared, io, reply, payload),
+        Command::ChargingState => shared.with_state_mut(io, |state| {
+            state.handle_charging_state_command(now(), payload)
+        }),
         Command::Remote => {
-            context.with_state_mut(|state| state.handle_remote_command(now(), payload))
+            shared.with_state_mut(io, |state| state.handle_remote_command(now(), payload))
         }
         Command::AlertsControl => {
-            context.with_state_mut(|state| state.handle_alerts_control(payload));
+            shared.with_state_mut(io, |state| state.handle_alerts_control(payload));
             true
         }
         Command::DataRecordHeader | Command::DataRecordData | Command::LcmDebug => false,
     }
 }
 
-impl vescpkg_rs::AppDataHandler for FloatOutBoyAppData {
-    type State = FloatOutBoyPackageState;
-
+impl vescpkg_rs::AppDataHandler<FloatOutBoyShared> for FloatOutBoyAppData {
     fn handle(
-        context: &mut vescpkg_rs::StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        shared: &FloatOutBoyShared,
         packet: vescpkg_rs::AppDataPacket<'_>,
         reply: &mut vescpkg_rs::AppDataReply<'_>,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
     ) {
-        let firmware = context.firmware();
         let _ = dispatch_app_data(
-            context,
-            &firmware.telemetry(),
+            shared,
+            *fw,
+            io,
+            &fw.telemetry(),
             reply,
             packet.as_bytes(),
-            &mut || firmware.clock().now(),
+            &mut || fw.clock().now(),
         );
     }
 }
-
-vescpkg_rs::firmware_stateful_app_data_callback!(FloatOutBoyAppData);
 
 #[cfg(test)]
 mod tests;

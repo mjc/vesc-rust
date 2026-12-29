@@ -72,13 +72,11 @@ fn zero_charge_app_data_edit_persists_through_worker_and_package_restart() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
-    let mut worker = package.worker::<Worker>().expect("start worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
     fw.set_clock_ticks(20);
-    assert!(
-        package
-            .imu_read::<Sample>(pitch_rate_imu_sample())
-            .is_some()
-    );
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     assert!(worker.step().is_some());
 
     let mut request = config_write_request(41.0, 0.0);
@@ -104,9 +102,10 @@ fn zero_charge_app_data_edit_persists_through_worker_and_package_restart() {
         None,
     );
 
-    let cached_config = package
-        .current_custom_config::<config_store::KeelCustomConfig, { config_store::VESC_TOOL_CONFIG_LEN }>()
-        .expect("cached custom config");
+    let cached_config: [u8; config_store::VESC_TOOL_CONFIG_LEN] = package
+        .get_custom_config(false)
+        .try_into()
+        .expect("cached custom config length");
     let decoded =
         config_store::decode_vesc_tool_config(&cached_config).expect("decode cached custom config");
     assert_eq!(decoded.drive_current(), Current::from_amps(42.0));
@@ -157,16 +156,18 @@ fn zero_charge_app_data_edit_persists_through_worker_and_package_restart() {
     assert_eq!(restored.settings.drive_a().to_bits(), 43.0_f32.to_bits());
 
     drop(worker);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
     let restarted = fw.start_package::<Keel>().expect("restart Keel");
-    let mut restarted_worker = restarted.worker::<Worker>().expect("restart worker");
+    let mut restarted_worker = restarted
+        .spawn_worker_harness::<Worker>(())
+        .expect("restart worker");
     assert_eq!(
         restarted.with_state(|state| state.settings.charge_a().to_bits()),
-        Some(0.0_f32.to_bits())
+        0.0_f32.to_bits()
     );
     assert_eq!(
         restarted.with_state(|state| state.settings.drive_a().to_bits()),
-        Some(43.0_f32.to_bits())
+        43.0_f32.to_bits()
     );
     restarted_worker.step();
 }
@@ -586,14 +587,12 @@ fn driving_rejects_app_data_and_custom_config_edits_and_defers_eeprom_write() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
-    let mut worker = package.worker::<Worker>().expect("start worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
 
     fw.set_clock_ticks(20);
-    assert!(
-        package
-            .imu_read::<Sample>(pitch_rate_imu_sample())
-            .is_some()
-    );
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     assert!(worker.step().is_some());
 
     // Queue an idle RAM edit first so persistence is pending before driving begins.
@@ -608,17 +607,15 @@ fn driving_rejects_app_data_and_custom_config_edits_and_defers_eeprom_write() {
     );
     let writes_before_driving = fw.eeprom_write_count();
 
-    package
-        .with_state_mut(|session| {
-            session.control = ControlState::Driving {
-                mode: ArmedMode::Ride,
-                command: Command {
-                    time: SystemInstant::from_ticks(20),
-                    issued: Current::from_amps(4.0),
-                },
-            };
-        })
-        .expect("enter driving state");
+    package.with_state_mut(|session| {
+        session.control = ControlState::Driving {
+            mode: ArmedMode::Ride,
+            command: Command {
+                time: SystemInstant::from_ticks(20),
+                issued: Current::from_amps(4.0),
+            },
+        };
+    });
 
     fw.set_clock_ticks(40);
     assert!(worker.step().is_some());
@@ -631,8 +628,10 @@ fn driving_rejects_app_data_and_custom_config_edits_and_defers_eeprom_write() {
         .expect("driving config reject reply");
     assert_eq!(app_reject.as_bytes().expect("reply")[6], 0);
 
-    let mut candidate_bytes =
-        package.current_custom_config::<config_store::KeelCustomConfig, { config_store::VESC_TOOL_CONFIG_LEN }>().unwrap();
+    let mut candidate_bytes: [u8; config_store::VESC_TOOL_CONFIG_LEN] = package
+        .get_custom_config(false)
+        .try_into()
+        .expect("installed custom config length");
     let mut parsed_candidate = config_store::decode_vesc_tool_config(&candidate_bytes).unwrap();
     parsed_candidate = settings::KeelSettings::parse_stored(
         parsed_candidate.board().to_raw(),
@@ -661,7 +660,7 @@ fn driving_rejects_app_data_and_custom_config_edits_and_defers_eeprom_write() {
     assert_eq!(u32::from_le_bytes(status[8..12].try_into().unwrap()), 2);
     assert_eq!(
         package.with_state(|s| s.settings.drive_a().to_bits()),
-        Some(41.0_f32.to_bits())
+        41.0_f32.to_bits()
     );
 
     let stopped = package

@@ -3,7 +3,7 @@ use super::prepare_float_out_boy_aux_thread_tick;
 use crate::beeper::FloatOutBoyBeeperAlert;
 use crate::package::RideData;
 use crate::package::test_support::{
-    FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, board,
+    FloatOutBoyFirmwareTestExt, FloatOutBoyPackageTestExt, balance_filter_with_pitch, board,
     default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
 };
 use crate::protocol::{
@@ -16,8 +16,8 @@ use vescpkg_rs::*;
 
 #[test]
 fn float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas() {
-    let main = ThreadWorkingAreaSize::new_const(super::MAIN_WORKING_AREA_BYTES);
-    let aux = ThreadWorkingAreaSize::new_const(super::AUX_WORKING_AREA_BYTES);
+    let main = ThreadWorkingAreaSize::new_const(super::MAIN_WORKER_WORKING_AREA_BYTES);
+    let aux = ThreadWorkingAreaSize::new_const(super::AUX_WORKER_WORKING_AREA_BYTES);
     assert_eq!(main.usable_stack_bytes(), 3_168);
     assert_eq!(aux.usable_stack_bytes(), 2_656);
 }
@@ -46,14 +46,10 @@ fn main_worker_follows_input_changes_without_reusing_the_last_sample() {
             WireByte::new(source)
         ));
         assert!(editor.set(FloatOutBoyConfigImage::INPUT_TILT_INVERT_FIELD, false));
-        package
-            .with_state_mut(|state| state.replace_serialized_config_for_test(&config))
-            .unwrap();
+        package.with_state_mut(|state| state.replace_serialized_config_for_test(&config));
         firmware.advance_us(2_000);
         assert!(worker.step().is_some());
-        let input = package
-            .with_state(FloatOutBoyPackageState::remote_input_for_test)
-            .unwrap();
+        let input = package.with_state(FloatOutBoyPackageState::remote_input_for_test);
         assert_f32_eq!(input.as_ratio(), expected);
     }
 }
@@ -121,7 +117,7 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
     let telemetry = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     let mut local = super::MainLoopLocalState::for_state(&state);
     let mut write = super::ConfigSlot::empty();
-    let (outcome, _, _) = super::prepare_main_thread_state_tick(
+    let (outcome, _, _, _) = super::prepare_main_thread_state_tick(
         &mut state,
         &mut local,
         *firmware.firmware(),
@@ -205,8 +201,7 @@ fn float_out_boy_main_thread_tick_refreshes_runtime_state_and_sleeps_like_float_
         );
         assert!((payloads.roll().as_radians() - 0.9).abs() < 1.0e-6);
         assert!((payloads.pitch().as_radians() - 14.0).abs() < 1.0e-5);
-    })
-    .expect("package state");
+    });
 }
 #[test]
 fn float_out_boy_main_thread_tick_applies_motor_control_like_float_out_boy_loop() {
@@ -232,8 +227,7 @@ fn float_out_boy_main_thread_tick_applies_motor_control_like_float_out_boy_loop(
             state.all_data_payloads().footpad().state(),
             FloatOutBoyFootpadState::Left
         );
-    })
-    .expect("package state");
+    });
 }
 #[test]
 fn float_out_boy_main_thread_tick_drives_duty_haptic_through_typed_motor_audio() {
@@ -261,8 +255,7 @@ fn float_out_boy_main_thread_tick_drives_duty_haptic_through_typed_motor_audio()
     let mut worker = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    pkg.with_state_mut(|state| *state = FloatOutBoyPackageState::new(payloads))
-        .expect("package state");
+    pkg.with_state_mut(|state| *state = FloatOutBoyPackageState::new(payloads));
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert_eq!(fw.foc_tone_command_count(), 1);
@@ -294,7 +287,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     let mut local = super::MainLoopLocalState::for_state(&state);
 
-    let (outcome, command, _) = super::prepare_main_thread_state_tick(
+    let (outcome, command, _, _) = super::prepare_main_thread_state_tick(
         &mut state,
         &mut local,
         *firmware.firmware(),
@@ -370,18 +363,15 @@ fn float_out_boy_main_thread_drives_typed_ppm_beeper_levels_like_float_out_boy_l
         .expect("main worker");
     let mut config = default_float_out_boy_config_bytes();
     config[248] = 1;
-    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
-        .expect("package state");
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     // Consume the configure beep queued by the config update before testing
     // the explicitly requested three short beeps.
     for _ in 0..64 {
         pkg.with_state_mut(|state| {
             let _ = state.tick_beeper();
-        })
-        .expect("package state");
+        });
     }
-    pkg.with_state_mut(|state| state.alert_beeper(FloatOutBoyBeeperAlert::Short(3)))
-        .expect("package state");
+    pkg.with_state_mut(|state| state.alert_beeper(FloatOutBoyBeeperAlert::Short(3)));
     let mut changes = std::vec::Vec::new();
     for tick in 1..=182 {
         fw.clear_digital_writes();
@@ -407,8 +397,7 @@ fn float_out_boy_main_thread_drives_typed_ppm_beeper_levels_like_float_out_boy_l
             (157, DigitalOutputLevel::Low),
         ]
     );
-    pkg.with_state(|state| assert!(state.startup_configured()))
-        .expect("package state");
+    assert!(pkg.with_state(FloatOutBoyPackageState::startup_configured));
 }
 #[test]
 fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
@@ -420,15 +409,13 @@ fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
     let mut worker = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    pkg.with_state_mut(FloatOutBoyPackageState::force_beeper_on)
-        .expect("package state");
+    pkg.with_state_mut(FloatOutBoyPackageState::force_beeper_on);
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert!(worker.inner().local.beeper_pin_configured());
     pkg.with_state_mut(|state| {
         assert!(!state.take_beeper_configuration_request(&mut worker.inner_mut().local));
-    })
-    .expect("package state");
+    });
 }
 #[test]
 fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
@@ -489,8 +476,7 @@ fn float_out_boy_main_thread_forces_footpad_warning_on_and_off_like_float_out_bo
         for _ in 0..=240 {
             let _ = state.tick_beeper();
         }
-    })
-    .expect("package state");
+    });
     fw.set_analog_voltages(0.0, 0.0);
     let high_written = (0..8).any(|_| {
         fw.clear_digital_writes();
@@ -542,8 +528,7 @@ fn float_out_boy_main_thread_holds_duty_warning_for_duty_pushback_like_float_out
         for _ in 0..=240 {
             let _ = state.tick_beeper();
         }
-    })
-    .expect("package state");
+    });
     fw.set_analog_voltages(3.0, 3.0);
     let warning_tick = (0..400).find(|_| {
         fw.clear_digital_writes();
@@ -567,8 +552,7 @@ fn float_out_boy_main_thread_holds_duty_warning_for_duty_pushback_like_float_out
             state.all_data_payloads().beep_reason(),
             FloatOutBoyBeepReason::Duty
         );
-    })
-    .expect("package state");
+    });
 
     fw = fw.with_motor_erpm(1_200.0);
     let release_tick = (0..400).find(|_| {
@@ -687,8 +671,7 @@ fn aux_backs_up_only_after_more_than_200_meters_outside_running() {
                 run_state,
                 FloatOutBoyMode::Normal,
             ));
-        })
-        .unwrap();
+        });
     };
     fw.set_backup_available(true);
     set_ride(FloatOutBoyRunState::Ready);
@@ -801,8 +784,7 @@ fn failed_aux_backup_cools_down_and_retries_after_expiry() {
         .expect("main worker");
     pkg.with_state_mut(|state| {
         state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    })
-    .expect("package state");
+    });
     let mut aux = pkg
         .worker::<super::FloatOutBoyAuxWorker>()
         .expect("aux worker");
@@ -881,30 +863,24 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     config[232] = FloatOutBoyLedMode::Internal.id();
     config[233] = FloatOutBoyLedPin::B6.id();
     config[248] = 1;
-    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
-        .unwrap();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     fw.clear_digital_writes();
     let mut worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
     let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
     assert!(aux.step().is_some());
-    pkg.with_state(|state| {
-        assert!(state.internal_leds_operational());
-    })
-    .unwrap();
+    assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
     for enabled in [1, 0, 1] {
         config[248] = enabled;
         pkg.with_state_mut(|state| {
             assert!(state.store_serialized_config(&config));
             state.force_beeper_on();
-        })
-        .unwrap();
+        });
         fw.advance_us(2_000);
         assert!(worker.step().is_some());
         assert_eq!(fw.last_digital_write(), None);
     }
     config[232] = FloatOutBoyLedMode::Off.id();
-    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
-        .unwrap();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert_eq!(fw.last_digital_write(), None);
@@ -921,13 +897,8 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
-    assert_eq!(
-        pkg.with_state(FloatOutBoyPackageState::startup_configured),
-        Some(false)
-    );
-    let signal = pkg
-        .with_shared_state(crate::package::FloatOutBoySharedState::clone_startup_signal)
-        .expect("shared state");
+    assert!(!pkg.with_state(FloatOutBoyPackageState::startup_configured));
+    let signal = pkg.shared().clone_startup_signal();
     assert!(
         signal.is_present(),
         "startup semaphore installed before threads spawn"
@@ -943,7 +914,7 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
                     .expect("main worker"),
             );
         }
-        pkg.with_state(FloatOutBoyPackageState::startup_configured)
+        Some(pkg.with_state(FloatOutBoyPackageState::startup_configured))
     });
     assert_eq!(ready, Some(true));
     assert_eq!(
@@ -958,7 +929,7 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
     assert_eq!(fw.thread_sleep_count(), 0);
     assert_eq!(fw.thread_priority_change_count(), 1);
     assert_eq!(fw.semaphore_free_count(), 0);
-    assert!(pkg.stop());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.semaphore_free_count(), 1);
 }
 
@@ -989,11 +960,7 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
-    assert!(
-        !pkg.with_shared_state(crate::package::FloatOutBoySharedState::clone_startup_signal)
-            .expect("shared state")
-            .is_present()
-    );
+    assert!(!pkg.shared().clone_startup_signal().is_present());
 
     fw.terminate_threads_after_checks(2);
     assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());

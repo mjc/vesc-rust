@@ -30,7 +30,7 @@ impl FlywheelRuntimeValues {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(super) enum FloatOutBoyFlywheelOffsets {
+pub(in crate::package) enum FloatOutBoyFlywheelOffsets {
     #[default]
     Uncalibrated,
     Calibrated {
@@ -51,7 +51,12 @@ impl FloatOutBoyFlywheelOffsets {
         }
     }
 
-    fn apply(self, mode: FloatOutBoyMode, pitch: Angle, roll: Angle) -> (Angle, Angle) {
+    pub(in crate::package) fn apply(
+        self,
+        mode: FloatOutBoyMode,
+        pitch: Angle,
+        roll: Angle,
+    ) -> (Angle, Angle) {
         if mode != FloatOutBoyMode::Flywheel {
             return (pitch, roll);
         }
@@ -100,6 +105,10 @@ pub(super) struct FloatOutBoyFlywheelRuntime {
 }
 
 impl FloatOutBoyFlywheelRuntime {
+    pub(super) const fn offsets(self) -> FloatOutBoyFlywheelOffsets {
+        self.offsets
+    }
+
     pub(super) fn latch_abort(&mut self, abort: bool) {
         if abort && let FloatOutBoyFlywheelPhase::Active { abort, .. } = &mut self.phase {
             *abort = FlywheelAbort::Latched;

@@ -4,6 +4,7 @@
 //! [`c_libs/examples/extension`](https://github.com/vedderb/vesc_pkg/blob/ddf1e162d5b7d01d848263af317cc7f8f14c0d14/c_libs/examples/extension/code.c)
 //! callback through the typed SDK surface.
 
+use vescpkg_rs::NoSlowIo;
 use vescpkg_rs::prelude::*;
 
 /// `LispBM` extension name registered on device (`ext-rust-probe-diag-v4`).
@@ -14,25 +15,36 @@ const EXT_TEST_NAME: ExtensionName = vescpkg_rs::extension_name!("ext-test");
 /// Extension names exported by this loopback example package.
 pub const PACKAGE_EXTENSION_NAMES: [ExtensionName; 2] = [EXT_RUST_PROBE_DIAG_NAME, EXT_TEST_NAME];
 
-fn rust_probe_diag(_args: LispArgs<'_>) -> LispValue {
-    LispValue::from(42_i16)
+struct RustProbeDiag;
+
+impl LbmExtension<()> for RustProbeDiag {
+    fn call(_shared: &(), _args: LispArgs<'_>, _lock: &mut NoSlowIo) -> LispValue {
+        LispValue::from(42_i16)
+    }
 }
 
 /// Port of the official `c_libs/examples/extension` `LispBM` callback.
-fn official_ext_test(args: LispArgs<'_>) -> LispValue {
-    args.extract::<(i32,)>()
-        .and_then(|(value,)| value.checked_mul(3))
-        .and_then(|value| LispValue::try_from_immediate_i28(value).ok())
-        .unwrap_or_else(LispValue::error_value)
+struct OfficialExtTest;
+
+impl LbmExtension<()> for OfficialExtTest {
+    fn call(_shared: &(), args: LispArgs<'_>, _lock: &mut NoSlowIo) -> LispValue {
+        args.extract::<(i32,)>()
+            .and_then(|(value,)| value.checked_mul(3))
+            .and_then(|value| LispValue::try_from_immediate_i28(value).ok())
+            .unwrap_or_else(LispValue::error_value)
+    }
 }
 
-/// Returns extension descriptors registered by the loopback example package.
-#[must_use]
-pub const fn package_extension_descriptors() -> [ExtensionDescriptor; 2] {
-    [
-        ExtensionDescriptor::stateless(EXT_RUST_PROBE_DIAG_NAME, rust_probe_diag),
-        ExtensionDescriptor::stateless(EXT_TEST_NAME, official_ext_test),
-    ]
+/// Register the package's `LispBM` extensions during startup.
+///
+/// # Errors
+///
+/// Returns [`PackageStartError`] when firmware rejects an extension.
+pub fn register<P: VescPackage<Shared = ()>>(
+    ctx: &mut PackageStartContext<'_, P>,
+) -> Result<(), PackageStartError> {
+    ctx.register_extension::<RustProbeDiag>(EXT_RUST_PROBE_DIAG_NAME)?;
+    ctx.register_extension::<OfficialExtTest>(EXT_TEST_NAME)
 }
 
 #[cfg(test)]
@@ -48,34 +60,27 @@ fn rust_add_extension_value() -> LispValue {
 #[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::{
-        EXT_RUST_PROBE_DIAG_NAME, EXT_TEST_NAME, PACKAGE_EXTENSION_NAMES, official_ext_test,
-        package_extension_descriptors, rust_add_extension_value, rust_probe_diag,
+        EXT_RUST_PROBE_DIAG_NAME, EXT_TEST_NAME, OfficialExtTest, PACKAGE_EXTENSION_NAMES,
+        RustProbeDiag, rust_add_extension_value,
     };
+    use crate::LoopbackPackage;
     use vescpkg_rs::prelude::*;
-    use vescpkg_rs::test_support::{LoaderInfo, TestExtensionRegistry, package_start};
+    use vescpkg_rs::test_support::FirmwareTest;
 
     #[test]
     fn package_extension_table_lists_the_device_probe_descriptor() {
-        let [descriptor, _] = package_extension_descriptors();
-
-        assert_eq!(descriptor.name(), EXT_RUST_PROBE_DIAG_NAME);
         assert_eq!(PACKAGE_EXTENSION_NAMES[0], EXT_RUST_PROBE_DIAG_NAME);
     }
 
     #[test]
     fn package_start_registers_extension_descriptor_table() {
-        let registry = TestExtensionRegistry::accepting();
-        let mut info = LoaderInfo::new();
-        let descriptors = package_extension_descriptors();
-        let mut start = package_start(&mut info);
-        assert_eq!(start.install_stop_hook(), Ok(()));
+        let firmware = FirmwareTest::new();
+        let package = firmware
+            .start_package::<LoopbackPackage>()
+            .expect("start loopback package");
 
-        assert!(
-            registry
-                .register(&mut start, descriptors)
-                .is_ok_and(ExtensionRegistration::is_complete)
-        );
-        assert_eq!(registry.registration_count(), 2);
+        assert_eq!(firmware.registered_extension_count(), 2);
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]
@@ -98,17 +103,33 @@ mod tests {
 
     #[test]
     fn rust_probe_diag_ignores_lisp_arguments() {
+        let firmware = FirmwareTest::new();
+        let package = firmware
+            .start_package::<LoopbackPackage>()
+            .expect("start loopback package");
+
         assert_eq!(
-            rust_probe_diag(LispArgs::empty()),
+            package.call_extension::<RustProbeDiag>(&[]),
             LispValue::try_from(42).unwrap()
         );
+        assert_eq!(
+            package.call_extension::<RustProbeDiag>(&[LispValue::try_from(7).unwrap()]),
+            LispValue::try_from(42).unwrap()
+        );
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]
     fn official_extension_rejects_wrong_arity_with_canonical_error() {
+        let firmware = FirmwareTest::new();
+        let package = firmware
+            .start_package::<LoopbackPackage>()
+            .expect("start loopback package");
+
         assert_eq!(
-            official_ext_test(LispArgs::empty()),
+            package.call_extension::<OfficialExtTest>(&[]),
             LispValue::error_value()
         );
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 }

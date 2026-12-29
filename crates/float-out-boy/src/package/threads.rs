@@ -3,17 +3,17 @@
 //! Source oracle: Float Out Boy v1.2.1 `third_party/float-out-boy/src/main.c:2439-2449`
 //! spawns the main and aux threads after loader metadata setup and before the registration tail.
 
+use super::FloatOutBoyShared;
 use super::state::{
     ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, MainLoopLocalState, snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::FloatOutBoyConfigImage;
-use core::ops::ControlFlow;
 use core::time::Duration;
 use vescpkg_rs::{
-    AdcVoltage, AnalogPin, DigitalPin, Firmware, FirmwareThreads, FixedRateLoopTiming,
-    MotorTelemetry, OdometerMeters, ReadToken, ThreadPriority, WriteToken,
+    AdcVoltage, AnalogPin, DigitalPin, Firmware, FirmwareEffects, FirmwareThreads,
+    FixedRateLoopTiming, MotorTelemetry, OdometerMeters, ReadToken, ThreadPriority, WriteToken,
 };
 use vescpkg_rs::{SystemInstant, VescSeconds};
 
@@ -22,8 +22,8 @@ use vescpkg_rs::{SystemInstant, VescSeconds};
 const FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ: u32 = 30;
 const FLOAT_OUT_BOY_AUX_LOOP_TIME_US: u32 = 1_000_000 / FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ;
 
-const MAIN_WORKING_AREA_BYTES: usize = 3_584;
-const AUX_WORKING_AREA_BYTES: usize = 3_072;
+const MAIN_WORKER_WORKING_AREA_BYTES: usize = 3_584;
+const AUX_WORKER_WORKING_AREA_BYTES: usize = 3_072;
 const AUX_BACKUP_DISTANCE_METERS: u64 = 200;
 const AUX_BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_secs(5);
@@ -41,15 +41,33 @@ pub(in crate::package) fn aux_motor_config_refresh_due(
 
 /// Main keeps motion and tilt history in its working area for the worker lifetime.
 /// Aux owns a separate renderer allocation only when the strip is enabled.
-fn float_out_boy_runtime_threads() -> impl vescpkg_rs::ThreadSpecGroup<FloatOutBoyPackageState> {
-    (
-        vescpkg_rs::ThreadSpec::worker::<FloatOutBoyMainWorker, MAIN_WORKING_AREA_BYTES>(
-            vescpkg_rs::thread_name!("FOB main"),
-        ),
-        vescpkg_rs::ThreadSpec::worker::<FloatOutBoyAuxWorker, AUX_WORKING_AREA_BYTES>(
-            vescpkg_rs::thread_name!("FOB aux"),
-        ),
-    )
+type FloatOutBoyWorkerContext<'a> = WorkerContext<'a>;
+
+struct WorkerContext<'a> {
+    shared: &'a FloatOutBoyShared,
+    firmware: Firmware,
+    io: &'a mut FirmwareEffects,
+}
+
+impl WorkerContext<'_> {
+    fn firmware(&self) -> Firmware {
+        self.firmware
+    }
+
+    fn with_state_mut<R>(&mut self, f: impl FnOnce(&mut FloatOutBoyPackageState) -> R) -> R {
+        self.shared.with_state_mut(self.io, f)
+    }
+
+    fn with_effects<R>(&mut self, f: impl FnOnce(&mut FirmwareEffects) -> R) -> R {
+        f(self.io)
+    }
+
+    fn with_shared_state<R>(
+        &mut self,
+        f: impl FnOnce(&FloatOutBoyShared, &mut FirmwareEffects) -> R,
+    ) -> R {
+        f(self.shared, self.io)
+    }
 }
 
 fn take_beeper_output(
@@ -109,18 +127,26 @@ fn read_float_out_boy_footpads(gpio: vescpkg_rs::Gpio) -> (AdcVoltage, AdcVoltag
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub fn start_float_out_boy_runtime_threads(
-    start: &mut vescpkg_rs::StatefulPackageStart<'_, FloatOutBoyPackageState>,
+pub(crate) fn spawn_float_out_boy_threads(
+    ctx: &mut vescpkg_rs::PackageStartContext<'_, crate::FloatOutBoyPackage>,
 ) -> Result<(), vescpkg_rs::PackageStartError> {
-    let firmware = start.firmware();
+    let firmware = ctx.firmware();
     let telemetry = firmware.telemetry();
     let odometer = telemetry.odometer();
     let settings = firmware.settings();
     let orientation = firmware.imu().orientation();
-    start.with_runtime_state_mut(|state| {
+    let shared = ctx.shared();
+    shared.with_state_mut(ctx.effects(), |state| {
         initialize_float_out_boy_runtime_state(state, &telemetry, settings, orientation, odometer);
     });
-    start.spawn_threads(float_out_boy_runtime_threads())
+    ctx.spawn_worker::<FloatOutBoyMainWorker, MAIN_WORKER_WORKING_AREA_BYTES>(
+        vescpkg_rs::thread_name!("FOB main"),
+        (),
+    )?;
+    ctx.spawn_worker::<FloatOutBoyAuxWorker, AUX_WORKER_WORKING_AREA_BYTES>(
+        vescpkg_rs::thread_name!("FOB aux"),
+        (),
+    )
 }
 
 struct ActiveConfigSlot {
@@ -175,6 +201,7 @@ fn prepare_main_thread_state_tick(
     MainThreadTickOutcome,
     Option<FloatOutBoyHapticAudioCommand>,
     Option<super::state::DataRecorderTrigger>,
+    Option<vescpkg_rs::SampleRate>,
 ) {
     // A callback can commit during sampling. Read time under the lock so
     // that callback cannot appear to be in the future.
@@ -194,6 +221,7 @@ fn prepare_main_thread_state_tick(
             &firmware.motor(),
             system_time_ticks,
         );
+    let recorder_sample_rate = state.take_changed_imu_filter_frequency();
     // Assign only on success. Copying the entire slot also copies ~288 bytes
     // under the lock on every idle ARM tick.
     if config_read_token.is_none()
@@ -211,12 +239,12 @@ fn prepare_main_thread_state_tick(
     } else {
         MainThreadTickOutcome::Finished(take_beeper_output(state, local, alert_level))
     };
-    (outcome, audio, recorder_trigger)
+    (outcome, audio, recorder_trigger, recorder_sample_rate)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn finish_pending_main_thread_tick(
-    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    ctx: &mut FloatOutBoyWorkerContext,
     local: &mut MainLoopLocalState,
     config_read_token: Option<ReadToken>,
     config_slot: &mut ConfigSlot,
@@ -229,17 +257,17 @@ fn finish_pending_main_thread_tick(
             super::state::load_persisted_config_into(effects, &mut slot.image)
         });
         let now = ctx.firmware().clock().now();
-        let _ = ctx.with_state_mut(|state| {
+        ctx.with_state_mut(|state| {
             state.begin_restore_persisted_config(&slot.image, outcome, now);
             state.finish_config_eeprom_read(token);
         });
-        ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+        ctx.with_effects(|effects| super::state::migrate_legacy_firmware_imu_settings(effects));
         let clock = ctx.firmware().clock();
         ctx.with_state_mut(|state| {
             state.alert_after_configure();
             slot.write_token =
                 state.begin_deferred_config_persistence_into(clock.now(), &mut slot.image);
-        })?;
+        });
     }
 
     let written = if let Some(slot) = config_slot.0.as_mut()
@@ -247,7 +275,7 @@ fn finish_pending_main_thread_tick(
     {
         let stored =
             ctx.with_effects(|effects| super::state::store_persisted_config(effects, &slot.image));
-        ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+        ctx.with_effects(|effects| super::state::migrate_legacy_firmware_imu_settings(effects));
         Some((token, stored, ctx.firmware().clock().now()))
     } else {
         None
@@ -258,12 +286,12 @@ fn finish_pending_main_thread_tick(
             state.finish_config_persistence(token, stored, finished_at);
         }
         take_beeper_output(state, local, alert_level)
-    })?
+    })
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn run_main_thread_startup_config(
-    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    ctx: &mut FloatOutBoyWorkerContext,
     startup_time: SystemInstant,
 ) -> bool {
     let configure = |state: &mut FloatOutBoyPackageState, fallback| {
@@ -271,27 +299,21 @@ fn run_main_thread_startup_config(
         state.initialize_imu_timeout(startup_time);
         state.should_configure_beeper_on_startup()
     };
-    if let Some(result) = ctx
-        .with_state_mut(|state| {
-            state
-                .startup_config_seeded()
-                .then(|| configure(state, None))
-        })
-        .flatten()
-    {
+    if let Some(result) = ctx.with_state_mut(|state| {
+        state
+            .startup_config_seeded()
+            .then(|| configure(state, None))
+    }) {
         return result;
     }
     let mut config = FloatOutBoyConfigImage::default();
     let outcome =
         ctx.with_effects(|effects| super::state::load_persisted_config_into(effects, &mut config));
     ctx.with_state_mut(|state| configure(state, Some((&config, outcome))))
-        .unwrap_or(false)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn run_main_thread_startup(
-    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
-) -> (SystemInstant, bool) {
+fn run_main_thread_startup(ctx: &mut FloatOutBoyWorkerContext) -> (SystemInstant, bool) {
     let startup_time = ctx.firmware().clock().now();
     let configure_beeper = run_main_thread_startup_config(ctx, startup_time);
     if configure_beeper {
@@ -300,7 +322,7 @@ fn run_main_thread_startup(
             .gpio()
             .write_digital(DigitalPin::PPM, FloatOutBoyBeeperLevel::Low);
     }
-    ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+    ctx.with_effects(|effects| super::state::migrate_legacy_firmware_imu_settings(effects));
     let imu_frequency = ctx.firmware().settings().imu_sample_rate();
     let frequency_epoch = ctx.firmware().clock().now();
     // Publish startup config immediately so the aux thread initializes LEDs.
@@ -308,10 +330,8 @@ fn run_main_thread_startup(
         state.finish_startup_configure();
         state.initialize_frequency_tracking(imu_frequency, frequency_epoch)
     });
-    let _ = ctx.with_shared_state(|shared| {
-        if let Some(rate) = imu_filter_frequency {
-            shared.configure_data_recorder_sample_rate(rate);
-        }
+    ctx.with_shared_state(|shared, io| {
+        shared.configure_data_recorder_sample_rate(imu_filter_frequency, io);
         shared.signal_startup();
     });
     (startup_time, configure_beeper)
@@ -324,11 +344,12 @@ pub(crate) struct FloatOutBoyMainWorker {
 }
 
 fn run_main_tick(
-    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    ctx: &mut FloatOutBoyWorkerContext,
     local: &mut MainLoopLocalState,
     elapsed: VescSeconds,
 ) -> Option<FloatOutBoyBeeperLevel> {
     let firmware = ctx.firmware();
+    let imu_telemetry = ctx.shared.read_imu_telemetry();
     let sample = super::state::MainSample {
         footpads: read_float_out_boy_footpads(firmware.gpio()),
         telemetry: snapshot_motor_runtime(&firmware.telemetry()),
@@ -337,29 +358,34 @@ fn run_main_tick(
     let mut config_slot = ConfigSlot::empty();
     let mut prepare =
         |state: &mut FloatOutBoyPackageState, local: &mut MainLoopLocalState, input| {
+            if let Some(tel) = imu_telemetry {
+                state.ingest_imu_telemetry(tel);
+            }
             prepare_main_thread_state_tick(state, local, firmware, input, &sample, &mut config_slot)
         };
 
-    // Only physical inputs require leaving the lock to sample firmware.
-    // On reentry refresh_controller_input checks both the source and the age.
-    let next = ctx.with_state_mut(|state| match state.controller_input_source() {
-        ControllerInputSource::Disabled => {
-            ControlFlow::Break(prepare(state, local, ControllerInputSnapshot::DISABLED))
-        }
-        source => ControlFlow::Continue(source),
-    })?;
-    let (outcome, audio, recorder_trigger) = match next {
-        ControlFlow::Break(tick) => tick,
-        ControlFlow::Continue(source) => {
-            let input = ControllerInputSnapshot::sample(source, firmware.inputs(), || {
-                firmware.clock().high_res_now()
-            });
-            ctx.with_state_mut(|state| prepare(state, local, input))?
-        }
+    // Physical inputs are sampled before the state lock. refresh_controller_input
+    // drops a sample whose source no longer matches the committed config.
+    let source = ctx.shared.runtime_flags().controller_input_source();
+    let input = match source {
+        ControllerInputSource::Disabled => ControllerInputSnapshot::DISABLED,
+        source => ControllerInputSnapshot::sample(source, firmware.inputs(), || {
+            firmware.clock().high_res_now()
+        }),
     };
-    if let Some(trigger) = recorder_trigger {
-        let _ = ctx.with_shared_state(|shared| shared.trigger_data_recorder(trigger));
-    }
+    // Drain any IMU recorder samples from the preceding 2 ms window against
+    // the ride snapshot that was live when they fired, before Main updates it.
+    ctx.with_shared_state(FloatOutBoyShared::drain_recorder_queue);
+    let (outcome, audio, recorder_trigger, recorder_sample_rate) =
+        ctx.with_state_mut(|state| prepare(state, local, input));
+    ctx.with_shared_state(|shared, io| {
+        if let Some(rate) = recorder_sample_rate {
+            shared.configure_data_recorder_sample_rate(rate, io);
+        }
+        if let Some(trigger) = recorder_trigger {
+            shared.trigger_data_recorder(trigger, io);
+        }
+    });
     if let Some(command) = audio {
         command.apply(firmware.audio());
     }
@@ -378,11 +404,21 @@ fn run_main_tick(
     }
 }
 
-impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
-    type State = FloatOutBoyPackageState;
+impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
+    type Seed = ();
 
-    fn start(ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Self> {
-        let (startup_time, beeper_pin_configured) = run_main_thread_startup(ctx);
+    fn start(
+        shared: &FloatOutBoyShared,
+        _seed: Self::Seed,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) -> Option<Self> {
+        let mut ctx = FloatOutBoyWorkerContext {
+            shared,
+            firmware: *fw,
+            io,
+        };
+        let (startup_time, beeper_pin_configured) = run_main_thread_startup(&mut ctx);
         Some(Self {
             local: MainLoopLocalState::from_startup(startup_time, beeper_pin_configured),
             timing: FixedRateLoopTiming::from_sample_rate(
@@ -397,11 +433,21 @@ impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn step(&mut self, ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Duration> {
+    fn step(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) -> Option<Duration> {
+        let mut ctx = FloatOutBoyWorkerContext {
+            shared,
+            firmware: *fw,
+            io,
+        };
         let firmware = ctx.firmware();
         let elapsed = firmware.clock().high_res_elapsed_since(self.loop_timer);
         self.loop_timer = firmware.clock().high_res_now();
-        if let Some(level) = run_main_tick(ctx, &mut self.local, elapsed) {
+        if let Some(level) = run_main_tick(&mut ctx, &mut self.local, elapsed) {
             let _ = firmware.gpio().write_digital(DigitalPin::PPM, level);
         }
         Some(
@@ -412,20 +458,17 @@ impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn run_aux_thread_startup(
-    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
-) -> Option<OdometerMeters> {
+fn run_aux_thread_startup(ctx: &mut FloatOutBoyWorkerContext) -> Option<OdometerMeters> {
     let firmware = ctx.firmware();
     let threads = firmware.threads();
-    let configured = ctx.with_state(FloatOutBoyPackageState::startup_configured)?;
+    let configured = ctx.shared.runtime_flags().startup_configured();
     let ready = if configured {
         !threads.should_terminate()
     } else {
-        let startup_signal = ctx
-            .with_shared_state(super::state::FloatOutBoySharedState::clone_startup_signal)
-            .unwrap_or_default();
+        let startup_signal =
+            ctx.with_shared_state(|shared, _io| shared.startup_signal().clone_handle());
         startup_signal.wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
-            ctx.with_state(FloatOutBoyPackageState::startup_configured)
+            Some(ctx.shared.runtime_flags().startup_configured())
         })?
     };
     if !ready {
@@ -435,7 +478,7 @@ fn run_aux_thread_startup(
     let odometer = ctx.with_state_mut(|state| {
         state.setup_loaded_led_hardware_after_threads(first, second);
         state.take_aux_initial_odometer()
-    })?;
+    });
     if let Ok(priority) = ThreadPriority::try_new(-1) {
         let _ = threads.set_priority(priority);
     }
@@ -444,20 +487,27 @@ fn run_aux_thread_startup(
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn run_aux_led_step(
-    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    ctx: &mut FloatOutBoyWorkerContext,
     internal_leds: &mut super::state::FloatOutBoyInternalLedOwner,
     system_time_ticks: SystemInstant,
     imu_sample_rate: vescpkg_rs::SampleRate,
 ) {
-    let Some((snapshot, sample_rate)) = ctx.with_state_mut(|state| {
+    let imu_telemetry = ctx.shared.read_imu_telemetry();
+    let (snapshot, sample_rate) = ctx.with_state_mut(|state| {
+        if let Some(tel) = imu_telemetry {
+            state.ingest_imu_telemetry(tel);
+        }
         state.recalibrate_imu_frequency(imu_sample_rate, system_time_ticks);
-        prepare_float_out_boy_aux_thread_tick(state, internal_leds, system_time_ticks)
-    }) else {
-        return;
-    };
+        let (led_step, rate) =
+            prepare_float_out_boy_aux_thread_tick(state, internal_leds, system_time_ticks);
+        (
+            led_step,
+            rate.or_else(|| state.take_changed_imu_filter_frequency()),
+        )
+    });
     if let Some(sample_rate) = sample_rate {
-        let _ = ctx.with_shared_state(|shared| {
-            shared.configure_data_recorder_sample_rate(sample_rate);
+        ctx.with_shared_state(|shared, io| {
+            shared.configure_data_recorder_sample_rate(sample_rate, io);
         });
     }
     // Render and update WS2812 DMA outside the package state lock.
@@ -469,7 +519,7 @@ fn run_aux_led_step(
     let telemetry = ctx.firmware().telemetry();
     let outcome = internal_leds.run_step(&snapshot, &telemetry, current_time, |_| {});
     if snapshot.needs_publication(&outcome) {
-        let _ = ctx.with_state_mut(|state| state.finish_internal_led_step(outcome));
+        ctx.with_state_mut(|state| state.finish_internal_led_step(outcome));
     }
 }
 
@@ -484,7 +534,7 @@ impl FloatOutBoyAuxWorker {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn housekeeping(
         &mut self,
-        ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+        ctx: &mut FloatOutBoyWorkerContext,
         odometer: OdometerMeters,
         now: SystemInstant,
     ) {
@@ -496,7 +546,7 @@ impl FloatOutBoyAuxWorker {
             && self.backup_failed_at.is_none_or(|failed_at| {
                 now.wrapping_duration_since(failed_at) > AUX_BACKUP_RETRY_COOLDOWN
             })
-            && ctx.with_state(FloatOutBoyPackageState::is_running) == Some(false);
+            && !ctx.shared.runtime_flags().is_running();
         if attempted_backup {
             if ctx
                 .with_effects(|effects| effects.inputs().store_backup())
@@ -512,19 +562,29 @@ impl FloatOutBoyAuxWorker {
         if aux_motor_config_refresh_due(self.last_motor_config_refresh, now) {
             let firmware = ctx.firmware();
             let config = snapshot_motor_config(&firmware.telemetry(), firmware.settings());
-            let _ = ctx.with_state_mut(|state| state.refresh_aux_motor_config(config));
+            ctx.with_state_mut(|state| state.refresh_aux_motor_config(config));
             self.last_motor_config_refresh = now;
         }
     }
 }
 
-impl vescpkg_rs::Worker for FloatOutBoyAuxWorker {
-    type State = FloatOutBoyPackageState;
+impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
+    type Seed = ();
 
-    fn start(ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Self> {
+    fn start(
+        shared: &FloatOutBoyShared,
+        _seed: Self::Seed,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) -> Option<Self> {
+        let mut ctx = FloatOutBoyWorkerContext {
+            shared,
+            firmware: *fw,
+            io,
+        };
         // C map: Float Out Boy v1.2.1 `aux_thd` starts at
         // `third_party/float-out-boy/src/main.c:1130`.
-        let initial_odometer = run_aux_thread_startup(ctx)?;
+        let initial_odometer = run_aux_thread_startup(&mut ctx)?;
         Some(Self {
             internal_leds: super::state::FloatOutBoyInternalLedOwner::new(),
             backup_odometer: initial_odometer,
@@ -534,17 +594,27 @@ impl vescpkg_rs::Worker for FloatOutBoyAuxWorker {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn step(&mut self, ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Duration> {
+    fn step(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) -> Option<Duration> {
+        let mut ctx = FloatOutBoyWorkerContext {
+            shared,
+            firmware: *fw,
+            io,
+        };
         let firmware = ctx.firmware();
         let odometer = firmware.telemetry().odometer();
         let system_time_ticks = firmware.clock().now();
         run_aux_led_step(
-            ctx,
+            &mut ctx,
             &mut self.internal_leds,
             system_time_ticks,
             firmware.settings().imu_sample_rate(),
         );
-        self.housekeeping(ctx, odometer, system_time_ticks);
+        self.housekeeping(&mut ctx, odometer, system_time_ticks);
         Some(Duration::from_micros(u64::from(
             FLOAT_OUT_BOY_AUX_LOOP_TIME_US,
         )))

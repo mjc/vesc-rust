@@ -30,7 +30,7 @@ impl LispArgs<'_> {
         LispArgs { values }
     }
 
-    pub(super) fn from_raw(args: *mut u32, arg_count: u32) -> Option<Self> {
+    pub(crate) fn from_raw(args: *mut u32, arg_count: u32) -> Option<Self> {
         let len = usize::try_from(arg_count).ok()?;
         if len == 0 {
             return Some(Self { values: &[] });

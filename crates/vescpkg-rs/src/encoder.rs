@@ -7,10 +7,11 @@
 use core::ffi::{CStr, c_char};
 use core::marker::PhantomData;
 #[cfg(not(target_arch = "arm"))]
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Angle;
+#[cfg(target_arch = "arm")]
+use crate::runtime::flag_bits;
 
 #[cfg(not(target_arch = "arm"))]
 static ENCODER_OWNED: AtomicBool = AtomicBool::new(false);
@@ -31,7 +32,7 @@ fn is_encoder_active() -> bool {
 #[cfg(target_arch = "arm")]
 fn is_encoder_active() -> bool {
     crate::runtime::current_callback_flags()
-        .is_some_and(|flags| flags.encoder_active.load(Ordering::Acquire))
+        .is_some_and(|flags| flags.is_set(flag_bits::ENCODER_ACTIVE))
 }
 
 /// Failure returned by encoder callback registration.
@@ -83,24 +84,33 @@ impl Encoder {
         #[cfg(target_arch = "arm")]
         let flags = crate::runtime::current_callback_flags().ok_or(EncoderError::Unavailable)?;
         #[cfg(target_arch = "arm")]
-        let (owned, active) = (&flags.encoder_owned, &flags.encoder_active);
+        let claimed = flags.try_claim(flag_bits::ENCODER_OWNED);
         #[cfg(not(target_arch = "arm"))]
-        let (owned, active) = (&ENCODER_OWNED, &ENCODER_ACTIVE);
-
-        if owned
+        let claimed = ENCODER_OWNED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+            .is_ok();
+        if !claimed {
             return Err(EncoderError::Busy);
         }
-        active.store(true, Ordering::Release);
+        #[cfg(target_arch = "arm")]
+        flags.set(flag_bits::ENCODER_ACTIVE);
+        #[cfg(not(target_arch = "arm"))]
+        ENCODER_ACTIVE.store(true, Ordering::Release);
         // SAFETY: `read::<H>`, `fault::<H>`, and `info::<H>` are static C ABI
         // trampolines whose dispatch is gated by `active` before registration ends.
         let installed =
             unsafe { crate::ffi::encoder_set_custom_callbacks(read::<H>, fault::<H>, info::<H>) };
         if installed.is_none() {
-            active.store(false, Ordering::Release);
-            owned.store(false, Ordering::Release);
+            #[cfg(target_arch = "arm")]
+            {
+                flags.clear(flag_bits::ENCODER_ACTIVE);
+                flags.clear(flag_bits::ENCODER_OWNED);
+            }
+            #[cfg(not(target_arch = "arm"))]
+            {
+                ENCODER_ACTIVE.store(false, Ordering::Release);
+                ENCODER_OWNED.store(false, Ordering::Release);
+            }
             return Err(EncoderError::Unavailable);
         }
         Ok(EncoderRegistration {
@@ -114,11 +124,9 @@ impl Encoder {
 impl<H: EncoderHandler> Drop for EncoderRegistration<H> {
     fn drop(&mut self) {
         #[cfg(target_arch = "arm")]
-        let (owned, active) = (&self.flags.encoder_owned, &self.flags.encoder_active);
+        self.flags.clear(flag_bits::ENCODER_ACTIVE);
         #[cfg(not(target_arch = "arm"))]
-        let (owned, active) = (&ENCODER_OWNED, &ENCODER_ACTIVE);
-
-        active.store(false, Ordering::Release);
+        ENCODER_ACTIVE.store(false, Ordering::Release);
         // Do not admit a second provider when firmware rejected the disable set.
         // SAFETY: `disabled_read`, `disabled_fault`, and `disabled_info` are
         // static fail-closed C ABI trampolines.
@@ -126,7 +134,10 @@ impl<H: EncoderHandler> Drop for EncoderRegistration<H> {
             crate::ffi::encoder_set_custom_callbacks(disabled_read, disabled_fault, disabled_info)
         };
         if cleared.is_some() {
-            owned.store(false, Ordering::Release);
+            #[cfg(target_arch = "arm")]
+            self.flags.clear(flag_bits::ENCODER_OWNED);
+            #[cfg(not(target_arch = "arm"))]
+            ENCODER_OWNED.store(false, Ordering::Release);
         }
     }
 }
