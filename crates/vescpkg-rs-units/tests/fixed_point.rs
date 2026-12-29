@@ -1,8 +1,8 @@
 //! Exhaustive domain verification for division-free fixed-point helpers.
 
 use vescpkg_rs_units::{
-    div_rem_permille_by_10, div_rem_u16_by_10, div_u16_by_10, div_u32_by_10_000,
-    percent_floor_from_permille, percent_to_u8, scale_u8_by_tenths,
+    div_rem_permille_by_10, div_rem_u16_by_10, div_u8_by_3, div_u16_by_10, div_u32_by_10_000,
+    percent_floor_from_permille, percent_to_u8, scale_u8, scale_u8_by_tenths,
 };
 
 #[test]
@@ -117,5 +117,30 @@ fn div_u32_by_10_000_matches_reference_across_boundaries() {
         assert_eq!(div_u32_by_10_000(base - 1), q - 1);
         assert_eq!(div_u32_by_10_000(base), q);
         assert_eq!(div_u32_by_10_000(base + 9_999), q);
+    }
+}
+
+#[test]
+fn scale_u8_matches_reference_for_all_u8_pairs() {
+    const SCALED: u8 = scale_u8(200, 128);
+    assert_eq!(SCALED, 100);
+    for value in u8::MIN..=u8::MAX {
+        for factor in u8::MIN..=u8::MAX {
+            let expected = ((u16::from(value) * u16::from(factor) + 128) >> 8) as u8;
+            assert_eq!(
+                scale_u8(value, factor),
+                expected,
+                "value={value}, factor={factor}"
+            );
+        }
+    }
+}
+
+#[test]
+fn div_u8_by_3_is_exact_for_all_u8() {
+    const MAX_DIV3: u8 = div_u8_by_3(u8::MAX);
+    assert_eq!(MAX_DIV3, 85);
+    for value in u8::MIN..=u8::MAX {
+        assert_eq!(div_u8_by_3(value), value / 3, "value={value}");
     }
 }

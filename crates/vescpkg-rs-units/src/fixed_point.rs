@@ -56,6 +56,13 @@ const DIV_BY_10_000_U32_DIVISOR: u32 = 625;
 const DIV_BY_10_000_U32_MUL: u32 = 1_678;
 const DIV_BY_10_000_U32_SHIFT: u32 = 20;
 
+/// Multiplier for exact `floor(value / 3)` on all `u8` inputs.
+///
+/// Since `3 * 171 = 513 = 2^9 + 1`, for any `v = 3q + r` with `q <= 85` and
+/// `r <= 2`, the error satisfies `q + 171r <= 85 + 342 = 427 < 2^9`.
+const DIV_BY_3_U8_MUL: u16 = 171;
+const DIV_BY_3_U8_SHIFT: u32 = 9;
+
 /// Compute exact `floor(value / 10)` for every `value` in `0..=u16::MAX`.
 ///
 /// # Examples
@@ -251,4 +258,49 @@ pub const fn div_u32_by_10_000(value: u32) -> u32 {
     };
     hi.wrapping_mul(DIV_BY_10_000_U32_QUOT_HI)
         .wrapping_add(q_lo)
+}
+
+/// Scale a byte by `factor / 256` with half-up rounding (`(a * b + 128) >> 8`).
+///
+/// Zero floats, zero divisions, and zero `u64` operations. Note that dividing by
+/// `256` rather than `255` means `scale_u8(255, 255) == 254`.
+///
+/// # Examples
+///
+/// ```
+/// use vescpkg_rs_units::scale_u8;
+///
+/// assert_eq!(scale_u8(0, 255), 0);
+/// assert_eq!(scale_u8(200, 128), 100);
+/// assert_eq!(scale_u8(255, 255), 254);
+/// ```
+#[inline]
+#[must_use]
+pub const fn scale_u8(value: u8, factor: u8) -> u8 {
+    let a = u16::from_le_bytes([value, 0]);
+    let b = u16::from_le_bytes([factor, 0]);
+    let [_, scaled] = a.wrapping_mul(b).wrapping_add(128).to_le_bytes();
+    scaled
+}
+
+/// Compute exact `floor(value / 3)` for every `value` in `0..=u8::MAX`.
+///
+/// Avoids software division routines via `(value * 171) >> 9`.
+///
+/// # Examples
+///
+/// ```
+/// use vescpkg_rs_units::div_u8_by_3;
+///
+/// assert_eq!(div_u8_by_3(0), 0);
+/// assert_eq!(div_u8_by_3(2), 0);
+/// assert_eq!(div_u8_by_3(3), 1);
+/// assert_eq!(div_u8_by_3(255), 85);
+/// ```
+#[inline]
+#[must_use]
+pub const fn div_u8_by_3(value: u8) -> u8 {
+    let wide = u16::from_le_bytes([value, 0]);
+    let [q, _] = (wide.wrapping_mul(DIV_BY_3_U8_MUL) >> DIV_BY_3_U8_SHIFT).to_le_bytes();
+    q
 }
