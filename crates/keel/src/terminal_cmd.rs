@@ -3,7 +3,7 @@
 
 use core::ffi::CStr;
 use vescpkg_rs::{
-    Current, FirmwareFaultWireCode, FirmwareLog, Resistance, StatefulCallbackContext,
+    Current, DivConst, FirmwareFaultWireCode, FirmwareLog, Resistance, StatefulCallbackContext,
     StatefulTerminalHandler, TerminalArgs, VescSeconds, Voltage,
 };
 
@@ -159,7 +159,7 @@ fn write_fixed<const N: usize>(log: &mut FirmwareLog<N>, value: f32) {
     if value.is_sign_negative() {
         log.write_bytes(b"-");
     }
-    let (whole, fractional) = (scaled / 1000, scaled % 1000);
+    let (whole, fractional) = scaled.div_rem_const::<1_000>();
     log.write_u32(whole);
     log.write_bytes(b".");
     if fractional < 100 {

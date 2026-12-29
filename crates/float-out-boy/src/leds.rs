@@ -10,7 +10,7 @@ mod mode;
 pub use self::hardware::FloatOutBoyHardwareLedsConfig;
 pub use self::mode::FloatOutBoyLedMode;
 
-use vescpkg_rs::Ratio;
+use vescpkg_rs::{DivConst, Ratio};
 
 const LED_FADE_STEP: Ratio = Ratio::from_ratio_const(3.0 / 30.0);
 const SENSOR_FADE_STEP: Ratio = Ratio::from_ratio_const(10.0 / 30.0);
@@ -1793,7 +1793,7 @@ impl FloatOutBoyLedStripFrame {
         }
 
         let len_float = f32::from(pixel_count);
-        let tail = f32::from((pixel_count / 3).saturating_add(1));
+        let tail = f32::from(pixel_count.div_const::<3>().saturating_add(1));
         let time = time * 0.7;
         let backlight = if time > 0.3 { 0.08 } else { 0.0 };
         let first = len_float * vescpkg_rs_units::math::fmod(time, 2.0) - 0.5 * len_float - 1.0;
@@ -1847,7 +1847,8 @@ impl FloatOutBoyLedStripFrame {
             FloatOutBoyLedAnimationMode::RainbowCycle => {
                 let step = crate::protocol::saturating_trunc_f32_to_u8(
                     vescpkg_rs_units::math::fmod(time.max(0.0) * 10.0, 10.0),
-                ) % 10;
+                )
+                .rem_const::<10>();
                 let hue = crate::protocol::saturating_trunc_f32_to_u8(f32::from(step) * 25.5);
                 refloat_hue_to_pixel(hue)
             }
