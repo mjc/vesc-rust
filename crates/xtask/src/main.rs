@@ -20,9 +20,23 @@ const THUMBV6M_PORTABLE_PACKAGES: &[&str] = &[
     "refloat-protocol",
     "vesc-units",
 ];
+// Crates audited on lowered Thumb-1 object code (`lto = false`):
+// - `refloat-protocol` is strictly integer-only (no soft-float, div, or lmul).
+// - `vesc-protocol` has optional float codecs in `appconf`/`buffer`, so it is
+//   audited for integer division and 64-bit multiply helpers only.
+const THUMBV6M_NO_FLOAT_OR_DIV_PACKAGES: &[&str] = &["refloat-protocol"];
+const THUMBV6M_NO_INT_DIV_PACKAGES: &[&str] = &["vesc-protocol"];
 const THUMBV6M_FORBIDDEN_SYMBOLS: &[&str] = &[
     "__aeabi_f",
     "__aeabi_d",
+    "__aeabi_uidiv",
+    "__aeabi_idiv",
+    "__aeabi_ldiv",
+    "__aeabi_uldiv",
+    "__aeabi_lmul",
+    "u32_div_rem",
+];
+const THUMBV6M_INT_DIV_FORBIDDEN_SYMBOLS: &[&str] = &[
     "__aeabi_uidiv",
     "__aeabi_idiv",
     "__aeabi_ldiv",
@@ -1306,12 +1320,21 @@ fn run_thumbv6m_check(root: &Path) -> Result<(), String> {
             "build",
             "--lib",
             "--release",
+            // Disable LTO so `.rlib` archives contain lowered Thumb-1 object code
+            // rather than unlowered LLVM bitcode (where libcalls are not emitted yet).
+            "--config",
+            "profile.release.lto=false",
             "--target",
             THUMBV6M_TARGET,
             "--no-default-features",
             "--message-format=json-render-diagnostics",
         ]);
-    for package in THUMBV6M_PORTABLE_PACKAGES {
+    let audit_packages: Vec<&str> = THUMBV6M_NO_FLOAT_OR_DIV_PACKAGES
+        .iter()
+        .chain(THUMBV6M_NO_INT_DIV_PACKAGES.iter())
+        .copied()
+        .collect();
+    for package in &audit_packages {
         build_cmd.args(["-p", package]);
     }
     let build_stdout = command_stdout(&mut build_cmd)?;
@@ -1326,22 +1349,21 @@ fn run_thumbv6m_check(root: &Path) -> Result<(), String> {
                 .and_then(|dir| dir.file_name())
                 .map(str::to_owned);
             let target_name = artifact.target.name.replace('_', "-");
-            let is_checked = THUMBV6M_PORTABLE_PACKAGES
+            let is_checked = audit_packages
                 .iter()
                 .any(|pkg| *pkg == target_name || pkg_name.as_deref() == Some(*pkg));
             if is_checked {
                 for filename in artifact.filenames {
                     if filename.extension() == Some("rlib") {
-                        rlibs.push((artifact.target.name.clone(), PathBuf::from(filename)));
+                        rlibs.push((target_name.clone(), PathBuf::from(filename)));
                     }
                 }
             }
         }
     }
 
-    for package in THUMBV6M_PORTABLE_PACKAGES {
-        let expected_target = package.replace('-', "_");
-        if !rlibs.iter().any(|(name, _)| name == &expected_target) {
+    for package in &audit_packages {
+        if !rlibs.iter().any(|(name, _)| name == package) {
             return Err(format!(
                 "failed to locate `{package}` rlib in cargo build output for {THUMBV6M_TARGET}"
             ));
@@ -1349,24 +1371,38 @@ fn run_thumbv6m_check(root: &Path) -> Result<(), String> {
     }
 
     let llvm_nm = resolve_sysroot_llvm_dir(root)?.join("llvm-nm");
-    for (target_name, rlib) in rlibs {
+    for (package, rlib) in rlibs {
         let nm_output = command_stdout(Command::new(&llvm_nm).arg(&rlib))?;
-        check_forbidden_symbols(&nm_output, THUMBV6M_FORBIDDEN_SYMBOLS)
-            .map_err(|error| format!("{target_name} ({THUMBV6M_TARGET}): {error}"))?;
+        let forbidden = if THUMBV6M_NO_FLOAT_OR_DIV_PACKAGES.contains(&package.as_str()) {
+            THUMBV6M_FORBIDDEN_SYMBOLS
+        } else {
+            THUMBV6M_INT_DIV_FORBIDDEN_SYMBOLS
+        };
+        check_forbidden_symbols(&nm_output, forbidden)
+            .map_err(|error| format!("{package} ({THUMBV6M_TARGET}): {error}"))?;
     }
     Ok(())
 }
 
 fn check_forbidden_symbols(nm_output: &str, forbidden: &[&str]) -> Result<(), String> {
     let mut hits = Vec::new();
+    let mut saw_defined_text = false;
     for line in nm_output.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.ends_with(':') {
             continue;
         }
-        let Some(symbol) = trimmed.split_whitespace().last() else {
+        let mut parts = trimmed.split_whitespace();
+        let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
             continue;
         };
+        let (sym_type, symbol) = match parts.next() {
+            Some(third) => (second, third),
+            None => (first, second),
+        };
+        if sym_type == "T" || sym_type == "t" {
+            saw_defined_text = true;
+        }
         if let Some(pattern) = forbidden
             .iter()
             .copied()
@@ -1374,6 +1410,9 @@ fn check_forbidden_symbols(nm_output: &str, forbidden: &[&str]) -> Result<(), St
         {
             hits.push(format!("{symbol} (matched `{pattern}`)"));
         }
+    }
+    if !saw_defined_text {
+        return Err("no lowered text symbols found in archive (check LTO setting)".to_owned());
     }
     if hits.is_empty() {
         Ok(())
@@ -1875,6 +1914,10 @@ vesc_protocol-abc.vesc_protocol.o:
 ";
         assert!(check_forbidden_symbols(clean, THUMBV6M_FORBIDDEN_SYMBOLS).is_ok());
 
+        let err = check_forbidden_symbols("", THUMBV6M_FORBIDDEN_SYMBOLS)
+            .expect_err("empty archive output should fail");
+        assert!(err.contains("no lowered text symbols"));
+
         for sym in [
             "__aeabi_fadd",
             "__aeabi_ddiv",
@@ -1885,7 +1928,8 @@ vesc_protocol-abc.vesc_protocol.o:
             "__aeabi_lmul",
             "_RNvCs123_13vesc_protocol11u32_div_rem",
         ] {
-            let dirty = format!("foo.o:\n         U {sym}\n");
+            let dirty =
+                format!("foo.o:\n00000000 T _RNvCs123_13vesc_protocol6encode\n         U {sym}\n");
             let err = check_forbidden_symbols(&dirty, THUMBV6M_FORBIDDEN_SYMBOLS)
                 .expect_err("forbidden symbol should fail");
             assert!(err.contains(sym), "expected `{sym}` in error: {err}");

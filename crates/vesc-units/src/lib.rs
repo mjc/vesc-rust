@@ -126,10 +126,11 @@ pub use temperature::Temperature;
 pub use time::{
     Frequency, SYSTEM_TICK_RATE_HZ, SampleRate, SystemInstant, TickDuration, VescSeconds,
 };
+pub use vesc_math::BoundedU32;
 /// Common package-author imports for typed unit calculations.
 pub mod prelude {
     pub use crate::{
-        Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent,
+        Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent, BoundedU32,
         BoundedUnitError, CentiampCurrent, Charge, Current, DeciampCurrent, DecivoltVoltage,
         Distance, DistancePerEnergy, Energy, EnergyPerDistance, Finite, FiniteScalarValue,
         FluxLinkage, Frequency, Height, Inductance, Latitude, Longitude, MagneticFluxDensity,

@@ -374,13 +374,13 @@ pub use vesc_protocol::buffer as protocol_buffer;
 pub use vesc_protocol::{UnknownWireId, wire_enum};
 use vesc_units as units;
 pub use vesc_units::{
-    Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent, BoundedUnitError,
-    CentiampCurrent, Charge, Current, DeciampCurrent, DecivoltVoltage, Distance, DistancePerEnergy,
-    Energy, EnergyPerDistance, FluxLinkage, Frequency, Height, Inductance, Latitude, Longitude,
-    MagneticFluxDensity, MilliohmResistance, Percent, Power, PropulsionGain, PropulsionGainError,
-    Ratio, Resistance, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2, SYSTEM_TICK_RATE_HZ, SampleRate,
-    SignedRatio, Speed, SystemInstant, TachometerSteps, Temperature, TickDuration, Torque,
-    VescSeconds, Voltage,
+    Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent, BoundedU32,
+    BoundedUnitError, CentiampCurrent, Charge, Current, DeciampCurrent, DecivoltVoltage, Distance,
+    DistancePerEnergy, Energy, EnergyPerDistance, FluxLinkage, Frequency, Height, Inductance,
+    Latitude, Longitude, MagneticFluxDensity, MilliohmResistance, Percent, Power, PropulsionGain,
+    PropulsionGainError, Ratio, Resistance, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2,
+    SYSTEM_TICK_RATE_HZ, SampleRate, SignedRatio, Speed, SystemInstant, TachometerSteps,
+    Temperature, TickDuration, Torque, VescSeconds, Voltage,
 };
 pub use vescpkg_rs_sys::{AbiError, Stm32AbiRevision, VescIfPresence};
 

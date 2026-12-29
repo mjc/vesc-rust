@@ -756,21 +756,61 @@ macro_rules! impl_by_ops {
 
 impl_by_ops!(u8, u16, u32);
 
+#[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
+#[derive(Debug, Clone, Copy)]
+enum RatioPlan {
+    MulShift { mul: u32, shift: u32 },
+    Narrow { n: u32, d: u32, plan: DivPlan },
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))))]
+#[derive(Debug, Clone, Copy)]
+enum RatioPlan {
+    MulShift { mul: u32, shift: u32 },
+    Narrow { n: u32, d: u32 },
+    Wide { n: u32, d: u32 },
+}
+
+#[inline]
+const fn reduce_ratio(num: u32, den: u32) -> (u32, u32) {
+    assert!(den > 0, "denominator must be non-zero");
+    if num == 0 {
+        return (0, 1);
+    }
+    let g = gcd_u32(num, den);
+    let n = match num.checked_div(g) {
+        Some(v) => v,
+        None => 0,
+    };
+    let d = match den.checked_div(g) {
+        Some(v) => v,
+        None => 1,
+    };
+    (n, d)
+}
+
 #[inline]
 const fn scale_ratio_floor_inner<const NUM: u32, const DEN: u32, const MAX_IN: u32>(
     bounded: u32,
 ) -> u32 {
     match const {
-        assert!(DEN > 0, "denominator must be non-zero");
-        if let Some(pair) = find_ratio_floor(NUM, DEN, MAX_IN) {
-            Some(pair)
+        let (n, d) = reduce_ratio(NUM, DEN);
+        if let Some((mul, shift)) = find_ratio_floor(n, d, MAX_IN) {
+            RatioPlan::MulShift { mul, shift }
         } else {
+            let max_num_wide = widen_u32(MAX_IN).wrapping_mul(widen_u32(n));
             #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
             {
-                assert!(
-                    widen_u32(MAX_IN).wrapping_mul(widen_u32(NUM)) <= widen_u32(u32::MAX),
-                    "bounded rational floor MAX_IN * NUM exceeds 32-bit numerator on Cortex-M0"
-                );
+                let Some(max_num) = u64_to_u32_checked(max_num_wide) else {
+                    panic!(
+                        "bounded rational floor reduced MAX_IN * n exceeds 32-bit numerator on Cortex-M0"
+                    );
+                };
+                RatioPlan::Narrow {
+                    n,
+                    d,
+                    plan: plan_div(d, max_num),
+                }
             }
             #[cfg(not(all(
                 target_arch = "arm",
@@ -778,43 +818,41 @@ const fn scale_ratio_floor_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
                 not(target_has_atomic = "32")
             )))]
             {
-                let max_out = match widen_u32(MAX_IN)
-                    .wrapping_mul(widen_u32(NUM))
-                    .checked_div(widen_u32(DEN))
-                {
-                    Some(q) => q,
-                    None => 0,
-                };
-                assert!(
-                    max_out <= widen_u32(u32::MAX),
-                    "bounded rational floor output exceeds u32::MAX"
-                );
+                if max_num_wide <= widen_u32(u32::MAX) {
+                    RatioPlan::Narrow { n, d }
+                } else {
+                    let max_out = match max_num_wide.checked_div(widen_u32(d)) {
+                        Some(q) => q,
+                        None => 0,
+                    };
+                    assert!(
+                        max_out <= widen_u32(u32::MAX),
+                        "bounded rational floor output exceeds u32::MAX"
+                    );
+                    RatioPlan::Wide { n, d }
+                }
             }
-            None
         }
     } {
-        Some((mul, shift)) => bounded.wrapping_mul(mul) >> shift,
-        None => {
-            #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
+        RatioPlan::MulShift { mul, shift } => bounded.wrapping_mul(mul) >> shift,
+        #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
+        RatioPlan::Narrow { n, d: _, plan } => eval_div_plan!(plan, bounded.wrapping_mul(n)),
+        #[cfg(not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))))]
+        RatioPlan::Narrow { n, d } => match bounded.wrapping_mul(n).checked_div(d) {
+            Some(q) => q,
+            None => 0,
+        },
+        #[cfg(not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))))]
+        RatioPlan::Wide { n, d } => {
+            let q = match widen_u32(bounded)
+                .wrapping_mul(widen_u32(n))
+                .checked_div(widen_u32(d))
             {
-                div_const_u32::<DEN>(bounded.wrapping_mul(NUM))
-            }
-            #[cfg(not(all(
-                target_arch = "arm",
-                target_os = "none",
-                not(target_has_atomic = "32")
-            )))]
-            {
-                let q = match widen_u32(bounded)
-                    .wrapping_mul(widen_u32(NUM))
-                    .checked_div(widen_u32(DEN))
-                {
-                    Some(q) => q,
-                    None => 0,
-                };
-                let [b0, b1, b2, b3, ..] = q.to_le_bytes();
-                u32::from_le_bytes([b0, b1, b2, b3])
-            }
+                Some(q) => q,
+                None => 0,
+            };
+            let [b0, b1, b2, b3, ..] = q.to_le_bytes();
+            u32::from_le_bytes([b0, b1, b2, b3])
         }
     }
 }
@@ -824,19 +862,25 @@ const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
     bounded: u32,
 ) -> u32 {
     match const {
-        assert!(DEN > 0, "denominator must be non-zero");
-        if let Some(pair) = find_ratio_round(NUM, DEN, MAX_IN) {
-            Some(pair)
+        let (n, d) = reduce_ratio(NUM, DEN);
+        if let Some((mul, shift)) = find_ratio_round(n, d, MAX_IN) {
+            RatioPlan::MulShift { mul, shift }
         } else {
+            let max_num_wide = widen_u32(MAX_IN)
+                .wrapping_mul(widen_u32(n))
+                .wrapping_add(widen_u32(d >> 1));
             #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
             {
-                assert!(
-                    widen_u32(MAX_IN)
-                        .wrapping_mul(widen_u32(NUM))
-                        .wrapping_add(widen_u32(DEN >> 1))
-                        <= widen_u32(u32::MAX),
-                    "bounded rational round MAX_IN * NUM + DEN / 2 exceeds 32-bit numerator on Cortex-M0"
-                );
+                let Some(max_num) = u64_to_u32_checked(max_num_wide) else {
+                    panic!(
+                        "bounded rational round reduced MAX_IN * n + d / 2 exceeds 32-bit numerator on Cortex-M0"
+                    );
+                };
+                RatioPlan::Narrow {
+                    n,
+                    d,
+                    plan: plan_div(d, max_num),
+                }
             }
             #[cfg(not(all(
                 target_arch = "arm",
@@ -844,23 +888,23 @@ const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
                 not(target_has_atomic = "32")
             )))]
             {
-                let max_out = match widen_u32(MAX_IN)
-                    .wrapping_mul(widen_u32(NUM))
-                    .wrapping_add(widen_u32(DEN >> 1))
-                    .checked_div(widen_u32(DEN))
-                {
-                    Some(q) => q,
-                    None => 0,
-                };
-                assert!(
-                    max_out <= widen_u32(u32::MAX),
-                    "bounded rational round output exceeds u32::MAX"
-                );
+                if max_num_wide <= widen_u32(u32::MAX) {
+                    RatioPlan::Narrow { n, d }
+                } else {
+                    let max_out = match max_num_wide.checked_div(widen_u32(d)) {
+                        Some(q) => q,
+                        None => 0,
+                    };
+                    assert!(
+                        max_out <= widen_u32(u32::MAX),
+                        "bounded rational round output exceeds u32::MAX"
+                    );
+                    RatioPlan::Wide { n, d }
+                }
             }
-            None
         }
     } {
-        Some((mul, shift)) => {
+        RatioPlan::MulShift { mul, shift } => {
             if shift == 0 {
                 bounded.wrapping_mul(mul)
             } else {
@@ -868,28 +912,29 @@ const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
                 bounded.wrapping_mul(mul).wrapping_add(half) >> shift
             }
         }
-        None => {
-            #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
-            {
-                div_const_u32::<DEN>(bounded.wrapping_mul(NUM).wrapping_add(DEN >> 1))
+        #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
+        RatioPlan::Narrow { n, d, plan } => {
+            eval_div_plan!(plan, bounded.wrapping_mul(n).wrapping_add(d >> 1))
+        }
+        #[cfg(not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))))]
+        RatioPlan::Narrow { n, d } => {
+            match bounded.wrapping_mul(n).wrapping_add(d >> 1).checked_div(d) {
+                Some(q) => q,
+                None => 0,
             }
-            #[cfg(not(all(
-                target_arch = "arm",
-                target_os = "none",
-                not(target_has_atomic = "32")
-            )))]
+        }
+        #[cfg(not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))))]
+        RatioPlan::Wide { n, d } => {
+            let q = match widen_u32(bounded)
+                .wrapping_mul(widen_u32(n))
+                .wrapping_add(widen_u32(d >> 1))
+                .checked_div(widen_u32(d))
             {
-                let q = match widen_u32(bounded)
-                    .wrapping_mul(widen_u32(NUM))
-                    .wrapping_add(widen_u32(DEN >> 1))
-                    .checked_div(widen_u32(DEN))
-                {
-                    Some(q) => q,
-                    None => 0,
-                };
-                let [b0, b1, b2, b3, ..] = q.to_le_bytes();
-                u32::from_le_bytes([b0, b1, b2, b3])
-            }
+                Some(q) => q,
+                None => 0,
+            };
+            let [b0, b1, b2, b3, ..] = q.to_le_bytes();
+            u32::from_le_bytes([b0, b1, b2, b3])
         }
     }
 }
@@ -1094,6 +1139,19 @@ mod tests {
     fn scale_ratio_fallback_handles_wide_ratios() {
         assert_eq!(find_ratio_floor(1_000_000, 3, 10_000), None);
         assert_eq!(find_ratio_round(1_000_000, 3, 10_000), None);
+        // Reducible ratio whose unreduced product exceeds u32::MAX (`3_000_000 * 2_000`),
+        // but reduced `(1, 5)` fits cleanly in pure 32-bit math on both M0 and M4F.
+        for x in [0_u32, 1, 2, 3, 4, 5, 6, 2_999_999, 3_000_000, 5_000_000] {
+            let clamped = x.min(3_000_000);
+            assert_eq!(
+                scale_ratio_floor::<2_000, 10_000, 3_000_000>(x),
+                clamped / 5
+            );
+            assert_eq!(
+                scale_ratio_round::<2_000, 10_000, 3_000_000>(x),
+                (clamped + 2) / 5
+            );
+        }
         for x in [0_u32, 1, 2, 3, 7, 999, 10_000, 20_000] {
             let bounded = x.min(10_000);
             let floor_exact =
