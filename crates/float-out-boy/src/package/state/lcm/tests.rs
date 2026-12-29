@@ -171,7 +171,23 @@ fn external_lights_follow_the_active_brightness_channels() {
             &firmware,
             &[101, FloatOutBoyAppDataCommand::LcmLightInfo.id()],
         );
-        assert_eq!(&reply[3..6], &expected);
+        assert_eq!(
+            reply,
+            [
+                101,
+                25,
+                3,
+                expected[0],
+                expected[1],
+                expected[2],
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        );
     }
 }
 
@@ -456,8 +472,31 @@ fn battery_response_uses_float32_auto_and_disabled_lcm_stays_minimal() {
 
     state.set_lcm_hardware_mode_for_test(FloatOutBoyLedMode::Off);
     assert_eq!(dispatch(&mut state, &firmware, &[101, 29]), [101, 29]);
+    assert_eq!(dispatch(&mut state, &firmware, &[101, 27]), [101, 27]);
     assert_eq!(dispatch(&mut state, &firmware, &[101, 25]), [101, 25, 0]);
     assert_eq!(dispatch(&mut state, &firmware, &[101, 24]), [101, 24]);
+}
+
+#[test]
+fn device_info_empty_and_unterminated_storage_emit_single_nul() {
+    let firmware = FirmwareTest::new();
+    let mut state = external_state();
+
+    assert_eq!(dispatch(&mut state, &firmware, &[101, 27]), [101, 27, 0]);
+
+    state.lcm.name.fill(b'Z');
+    let mut expected = vec![101, 27];
+    expected.extend(core::iter::repeat_n(b'Z', MAX_LCM_NAME_LENGTH - 1));
+    expected.push(0);
+    assert_eq!(dispatch(&mut state, &firmware, &[101, 27]), expected);
+}
+
+#[test]
+fn lights_control_response_matches_refloat_golden_bytes() {
+    assert_eq!(encode_lights_control_response(false, false), [101, 20, 0]);
+    assert_eq!(encode_lights_control_response(true, false), [101, 20, 1]);
+    assert_eq!(encode_lights_control_response(false, true), [101, 20, 2]);
+    assert_eq!(encode_lights_control_response(true, true), [101, 20, 3]);
 }
 
 #[test]

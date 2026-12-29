@@ -14,7 +14,8 @@ use crate::protocol::{
 use vescpkg_rs::{Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext};
 
 use refloat_protocol::{
-    LCM_POLL_APP_HEADER, LcmPollTelemetry, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH,
+    LCM_POLL_APP_HEADER, LcmBrightness, LcmDeviceInfo, LcmLightInfo, LcmPollTelemetry,
+    LightsStatus, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, Percent,
 };
 use vesc_protocol::buffer::saturating_round_f32_to_i16;
 
@@ -22,13 +23,16 @@ const POLL_RESPONSE_CAPACITY: usize =
     LcmPollTelemetry::WITH_BRIGHTNESS_LEN + MAX_LCM_PAYLOAD_LENGTH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) struct Brightness(u8);
+pub(in crate::package) struct Brightness(Percent);
 
 impl Brightness {
-    const ZERO: Self = Self(0);
+    const ZERO: Self = Self(Percent::MIN);
 
     const fn from_percent_clamped(percent: u8) -> Self {
-        Self(if percent > 100 { 100 } else { percent })
+        match Percent::try_new(percent) {
+            Some(value) => Self(value),
+            None => Self(Percent::MAX),
+        }
     }
 
     fn from_ratio_clamped(ratio: f32) -> Self {
@@ -38,6 +42,10 @@ impl Brightness {
     }
 
     const fn as_percent(self) -> u8 {
+        self.0.get()
+    }
+
+    const fn into_percent(self) -> Percent {
         self.0
     }
 }
@@ -239,20 +247,29 @@ pub(in crate::package) fn light_info(
     context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let brightness = context.with_state(|state| {
-        state
-            .external_leds_enabled()
-            .then_some(state.lcm.brightness)
+    let info = context.with_state(|state| {
+        if state.external_leds_enabled() {
+            let [riding, idle, status] = state.lcm.brightness;
+            LcmLightInfo::External {
+                brightness: LcmBrightness::new(
+                    riding.into_percent(),
+                    idle.into_percent(),
+                    status.into_percent(),
+                ),
+            }
+        } else {
+            LcmLightInfo::Disabled
+        }
     });
-    let mut packet = lcm_packet::<12>(FloatOutBoyAppDataCommand::LcmLightInfo);
-    if let Some(channels) = brightness {
-        packet.push(3);
-        packet.extend(&channels.map(Brightness::as_percent));
-        packet.extend(&[0; 6]);
-    } else {
-        packet.push(0);
-    }
-    reply.write(packet.as_bytes()).is_ok()
+    let mut bytes = [0u8; 12];
+    let Ok(encoded_len) = info.encode_app_data_into(&mut bytes) else {
+        return false;
+    };
+    let len = match info {
+        LcmLightInfo::Disabled => encoded_len,
+        LcmLightInfo::External { .. } => bytes.len(),
+    };
+    reply.write(bytes.get(..len).unwrap_or(&[])).is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -261,9 +278,13 @@ pub(in crate::package) fn device_info(
     reply: &mut AppDataReply<'_>,
 ) -> bool {
     let name = context.with_state(|state| state.external_leds_enabled().then_some(state.lcm.name));
-    let mut packet = lcm_packet::<22>(FloatOutBoyAppDataCommand::LcmDeviceInfo);
+    let mut packet =
+        lcm_packet::<{ MAX_LCM_NAME_LENGTH + 2 }>(FloatOutBoyAppDataCommand::LcmDeviceInfo);
     if let Some(name) = name {
-        packet.extend(nul_terminated_prefix(&name));
+        let info = LcmDeviceInfo::decode(&name);
+        let name_len = info.name_bytes.len().min(MAX_LCM_NAME_LENGTH - 1);
+        packet.extend(info.name_bytes.get(..name_len).unwrap_or(&[]));
+        packet.push(0);
     }
     reply.write(packet.as_bytes()).is_ok()
 }
@@ -285,11 +306,11 @@ pub(in crate::package) fn encode_lights_control_response(
     enabled: bool,
     headlights_enabled: bool,
 ) -> [u8; 3] {
-    [
-        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::LightsControl.id(),
-        u8::from(enabled) | (u8::from(headlights_enabled) << 1),
-    ]
+    LightsStatus {
+        enabled,
+        headlights_enabled,
+    }
+    .encode_app_data()
 }
 
 fn lcm_packet<const N: usize>(command: FloatOutBoyAppDataCommand) -> FloatOutBoyPacket<N> {

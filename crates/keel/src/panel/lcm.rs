@@ -3,7 +3,8 @@
 use super::super::{ArmedMode, ControlState, Reading, Session};
 use crate::control::IdleStage;
 use refloat_protocol::{
-    Command, LcmPollTelemetry, MAX_LCM_NAME_LENGTH as NAME_CAPACITY, PACKAGE_ID,
+    Command, LcmBrightness, LcmDeviceInfo, LcmLightInfo, LcmPollTelemetry,
+    MAX_LCM_NAME_LENGTH as NAME_CAPACITY, PACKAGE_ID, Percent,
 };
 use vesc_protocol::buffer::saturating_trunc_f32_to_i16;
 use vescpkg_rs::{FirmwareFaultWireCode, MotorTelemetry};
@@ -11,7 +12,13 @@ use vescpkg_rs::{FirmwareFaultWireCode, MotorTelemetry};
 const POLL: u8 = Command::LcmPoll.id();
 const LIGHT_INFO: u8 = Command::LcmLightInfo.id();
 const DEVICE_INFO: u8 = Command::LcmDeviceInfo.id();
-const BRIGHTNESS: [u8; 3] = [50, 50, crate::leds::STATUS_BRIGHTNESS_PERCENT];
+const BRIGHTNESS: LcmBrightness =
+    match LcmBrightness::parse([50, 50, crate::leds::STATUS_BRIGHTNESS_PERCENT]) {
+        Ok(brightness) => brightness,
+        Err(_) => LcmBrightness::new(Percent::MIN, Percent::MIN, Percent::MIN),
+    };
+const _: () =
+    assert!(LcmBrightness::parse([50, 50, crate::leds::STATUS_BRIGHTNESS_PERCENT]).is_ok());
 
 pub(super) enum Response {
     Poll(Option<PollSnapshot>),
@@ -115,34 +122,24 @@ pub(super) fn handle_request(session: &mut Session, request: &Request<'_>) -> Re
             if let Some(header) = bytes.get_mut(..2) {
                 header.copy_from_slice(&[PACKAGE_ID, DEVICE_INFO]);
             }
-            let name_len = session
-                .lcm_name
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(NAME_CAPACITY - 1);
-            let len = name_len.saturating_add(1);
-            if let Some(destination) = bytes.get_mut(2..2_usize.saturating_add(len)) {
-                for (slot, byte) in destination
-                    .iter_mut()
-                    .zip(session.lcm_name.iter())
-                    .take(len)
-                {
+            let name = LcmDeviceInfo::decode(&session.lcm_name).name_bytes;
+            let name_len = name.len().min(NAME_CAPACITY - 1);
+            if let Some(destination) = bytes.get_mut(2..2_usize.saturating_add(name_len)) {
+                for (slot, byte) in destination.iter_mut().zip(name.iter()).take(name_len) {
                     *slot = *byte;
                 }
             }
             Response::DeviceInfo(DeviceInfo {
                 bytes,
-                len: len.saturating_add(2),
+                len: name_len.saturating_add(3),
             })
         }
         Request::LightInfo => {
             let mut bytes = [0; 12];
-            if let Some(header) = bytes.get_mut(..3) {
-                header.copy_from_slice(&[PACKAGE_ID, LIGHT_INFO, 3]);
+            let _ = LcmLightInfo::External {
+                brightness: BRIGHTNESS,
             }
-            if let Some(brightness) = bytes.get_mut(3..6) {
-                brightness.copy_from_slice(&BRIGHTNESS);
-            }
+            .encode_app_data_into(&mut bytes);
             Response::LightInfo(bytes)
         }
     }
@@ -163,7 +160,7 @@ fn encode_poll(state: u8, duty_or_pitch: u8, telemetry: Telemetry) -> [u8; 14] {
         input_amps: saturating_trunc_f32_to_i16(telemetry.input_current),
         decivolts: saturating_trunc_f32_to_i16(telemetry.voltage * 10.0),
     }
-    .with_brightness(BRIGHTNESS)
+    .with_brightness(BRIGHTNESS.as_array())
 }
 
 fn compatibility_state(
@@ -363,5 +360,75 @@ mod tests {
             Response::Poll(None)
         ));
         assert_eq!(POLL, 24);
+        assert_eq!(LIGHT_INFO, 25);
+        assert_eq!(DEVICE_INFO, 27);
+    }
+
+    #[test]
+    fn device_info_empty_and_max_length_names_preserve_single_nul_terminator() {
+        let mut session = Session::default();
+        let Some(info_request) = Request::parse(&[PACKAGE_ID, DEVICE_INFO]) else {
+            panic!("device info request must parse");
+        };
+        let Response::DeviceInfo(empty) = handle_request(&mut session, &info_request) else {
+            panic!("device info request must respond");
+        };
+        assert_eq!(empty.as_slice(), &[PACKAGE_ID, DEVICE_INFO, 0]);
+
+        for extra_len in [19_u8, 20, 25] {
+            let mut poll = [0_u8; 27];
+            poll[0] = PACKAGE_ID;
+            poll[1] = POLL;
+            for (i, slot) in poll[2..2 + usize::from(extra_len)].iter_mut().enumerate() {
+                *slot = b'A' + u8::try_from(i).expect("index fits in u8");
+            }
+            let Some(parsed) = Request::parse(&poll[..2 + usize::from(extra_len)]) else {
+                panic!("poll request must parse");
+            };
+            let _ = handle_request(&mut session, &parsed);
+            let Response::DeviceInfo(info) = handle_request(&mut session, &info_request) else {
+                panic!("device info request must respond");
+            };
+            let mut expected = [0_u8; super::NAME_CAPACITY + 2];
+            expected[0] = PACKAGE_ID;
+            expected[1] = DEVICE_INFO;
+            for (i, slot) in expected[2..2 + super::NAME_CAPACITY - 1]
+                .iter_mut()
+                .enumerate()
+            {
+                *slot = b'A' + u8::try_from(i).expect("index fits in u8");
+            }
+            assert_eq!(info.as_slice(), &expected);
+            assert_eq!(info.as_slice()[super::NAME_CAPACITY + 1], 0);
+        }
+
+        // Defensive boundary: even if storage lacks a NUL byte, output still terminates once.
+        session.lcm_name.fill(b'Z');
+        let Response::DeviceInfo(info) = handle_request(&mut session, &info_request) else {
+            panic!("device info request must respond");
+        };
+        let mut expected = [b'Z'; super::NAME_CAPACITY + 2];
+        expected[0] = PACKAGE_ID;
+        expected[1] = DEVICE_INFO;
+        expected[super::NAME_CAPACITY + 1] = 0;
+        assert_eq!(info.as_slice(), &expected);
+    }
+
+    #[test]
+    fn light_info_wire_bytes_match_golden_and_round_trip_refloat_protocol() {
+        let mut session = Session::default();
+        let Some(light_request) = Request::parse(&[PACKAGE_ID, LIGHT_INFO]) else {
+            panic!("light info request must parse");
+        };
+        let Response::LightInfo(bytes) = handle_request(&mut session, &light_request) else {
+            panic!("light info request must respond");
+        };
+        assert_eq!(bytes, [101, 25, 3, 50, 50, 20, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            refloat_protocol::LcmLightInfo::decode_app_data(&bytes),
+            Ok(refloat_protocol::LcmLightInfo::External {
+                brightness: super::BRIGHTNESS,
+            })
+        );
     }
 }
