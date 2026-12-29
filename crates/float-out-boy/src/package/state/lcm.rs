@@ -14,8 +14,9 @@ use crate::protocol::{
 use vescpkg_rs::{Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext};
 
 use refloat_protocol::{
-    LCM_POLL_APP_HEADER, LcmBrightness, LcmDeviceInfo, LcmLightInfo, LcmPollTelemetry,
-    LightsStatus, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, Percent,
+    LCM_POLL_APP_HEADER, LcmBrightness, LcmDeviceInfo, LcmGetBattery, LcmLightInfo,
+    LcmPollTelemetry, LightsStatus, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, Percent,
+    encode_lcm_get_battery_app_data,
 };
 use vesc_protocol::buffer::saturating_round_f32_to_i16;
 
@@ -295,11 +296,16 @@ pub(in crate::package) fn battery(
     telemetry: &impl MotorTelemetry,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let mut packet = lcm_packet::<6>(FloatOutBoyAppDataCommand::LcmGetBattery);
-    if context.with_state(FloatOutBoyPackageState::external_leds_enabled) {
-        packet.push_float32_auto(telemetry.battery_level().as_fraction());
-    }
-    reply.write(packet.as_bytes()).is_ok()
+    let message = if context.with_state(FloatOutBoyPackageState::external_leds_enabled) {
+        LcmGetBattery::Active(telemetry.battery_level().as_fraction())
+    } else {
+        LcmGetBattery::Disabled
+    };
+    let mut bytes = [0u8; 6];
+    let Ok(len) = encode_lcm_get_battery_app_data(message, &mut bytes) else {
+        return false;
+    };
+    reply.write(bytes.get(..len).unwrap_or(&[])).is_ok()
 }
 
 pub(in crate::package) fn encode_lights_control_response(
