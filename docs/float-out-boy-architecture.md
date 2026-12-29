@@ -81,10 +81,13 @@ The SDK protects the reply buffer separately.
 - The [IMU callback](../crates/float-out-boy/src/package/imu_callback.rs)
   samples firmware attitude before taking the lock. It accepts samples less
   than 100 ms old, updates the balance filter, applies motor output and offers
-  the recorder a sample while holding the lock.
+  the recorder a sample while holding the lock. The recorder checks whether
+  the sample is due before the callback collects flags and live values.
 - Aux takes a [frame snapshot](../crates/float-out-boy/src/package/state/internal_leds.rs),
-  then renders outside the lock. Only initial setup, a hardware refresh or
-  a change in driver health needs a second acquisition for the strip.
+  then renders outside the lock. During startup or after the strip has faded
+  to black, the renderer skips distance, battery and speed reads. Only initial
+  setup, a hardware refresh or a change in driver health needs a second
+  acquisition for the strip.
   B6 stays reserved until the old driver closes. Housekeeping is separate.
   Aux checks distance and retry time locally before locking to check ride state. Backup
   requires more than 200 m since the baseline and a board outside Running.
@@ -131,8 +134,9 @@ before engagement checks can pass. Ready can also accept a remote move.
    Each [smooth setpoint](../crates/vescpkg-rs/src/numeric/smooth_setpoint_compat.rs)
    tracks its value and direction. Inverted riding freezes some modifiers.
 3. While Running, the IMU callback reads the targets and advances the
-   [balance loop](../crates/float-out-boy/src/balance/step.rs). It computes PID
-   and booster torque. The [motor constant](../crates/float-out-boy/src/motor_torque.rs)
+   [balance loop](../crates/float-out-boy/src/balance/step.rs). It uses the PID
+   gains and booster settings prepared when the configuration or mode
+   changed. The [motor constant](../crates/float-out-boy/src/motor_torque.rs)
    converts rate and booster torque to current for soft start. The loop adds
    the current from the angle and integral terms and clamps the result.
 4. Traction control can zero the request. Otherwise the callback applies the
@@ -142,9 +146,11 @@ before engagement checks can pass. Ready can also accept a remote move.
 
 ```mermaid
 flowchart LR
-    full["Custom config"] -->|parse| candidate["Staged image"]
-    candidate -->|accepted| active["Active settings in RAM"]
+    full["Custom config"] -->|parse outside lock| candidate["Staged image"]
+    candidate -->|check ride mode under lock| active["Active settings in RAM"]
     tune["Tune commands"] -->|edit fields| active
+    active -->|refresh gains and booster settings| gains["Balance loop settings"]
+    gains --> imu["Running IMU callback"]
     active -->|custom write or save| pending["Pending image"]
     pending -->|eligible to write| storage["EEPROM"]
     storage -->|startup or restore| active
@@ -158,9 +164,10 @@ last. [Defaults](../crates/float-out-boy/src/conf/default_config.dat) are
 embedded in the native image.
 
 The [custom configuration callback](../crates/float-out-boy/src/package/custom_config.rs)
-rejects malformed images and writes in Handtest or Flywheel. It preserves the
-enabled state while running. It applies accepted settings in RAM and requests
-persistence. A [tune packet](../crates/float-out-boy/src/package/state/tuning.rs)
+parses the image before taking the state lock. A malformed image never needs
+the lock. Under the lock, the callback rejects writes in Handtest or Flywheel
+and keeps the board enabled while running. It applies accepted settings in RAM
+and requests persistence. A [tune packet](../crates/float-out-boy/src/package/state/tuning.rs)
 changes active fields in place. Command 4 requests a save and command 5
 reloads stored settings.
 
