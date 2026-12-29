@@ -26,7 +26,7 @@ conversion belongs in `vesc-protocol`.
 
 - `no_std`, no `alloc` unless proven necessary
 - Default features do not enable `std`, `alloc`, or `uom`
-- Use `fugit` for `TickDuration`. Keep `SystemInstant` unordered because its counter wraps.
+- Store `TickDuration` directly as `u32` ticks using `vesc-math` for target-aware constant division (zero external dependencies). Keep `SystemInstant` unordered because its counter wraps.
 - Use explicit named accessors; do not add `From<Unit> for f32`
 - No dependency on host-only `cargo-vescpkg`
 - Keep VESC-specific meaning out of the units crate
@@ -49,4 +49,4 @@ to retain double precision.
 ## Status
 
 Implemented for VESCR-46/VESCR-47. The current crate is intentionally small,
-`no_std`, `fugit`-backed for system time, and consumed by `vescpkg_rs`'s domain types.
+`no_std`, zero-external-dep (built on `vesc-math`), and consumed by `vesc-protocol` and `vescpkg-rs`'s domain types.

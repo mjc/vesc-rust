@@ -461,7 +461,7 @@ fn ratios_slew_between_boolean_endpoints_without_leaving_bounds() {
 }
 
 #[test]
-fn fugit_timer_aliases_model_vesc_system_ticks() {
+fn tick_duration_models_vesc_system_ticks() {
     let ticks = TickDuration::from_ticks(10_000);
 
     assert_eq!(ticks.as_ticks(), 10_000);

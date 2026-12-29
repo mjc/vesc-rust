@@ -14,7 +14,6 @@ fmt = []
 std = []
 
 [dependencies]
-fugit = { version = "0.6", default-features = false }
 vesc-math = { path = "../vesc-math", default-features = false }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
