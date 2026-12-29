@@ -102,7 +102,7 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
 
     let firmware = FirmwareTest::new();
     let started = SystemInstant::from_ticks(0);
-    let eligible_at = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ + 1);
+    let eligible_at = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 10 + 1);
     firmware.set_clock_ticks(eligible_at.as_ticks());
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let mut config = FloatOutBoyConfigImage::defaults();
@@ -613,30 +613,27 @@ fn float_out_boy_aux_thread_lowers_priority_and_sleeps_like_float_out_boy_aux_lo
     assert_eq!(fw.thread_priorities()[0], ThreadPriority::try_new(-1).ok());
 }
 #[test]
-fn startup_seeds_aux_backup_threshold_from_required_firmware_odometer() {
-    let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
-
-    super::initialize_float_out_boy_runtime_state(
-        &mut state,
-        &firmware.telemetry(),
-        firmware.settings(),
-        firmware.imu().orientation(),
+fn main_worker_seeds_backup_odometer_from_firmware_odometer() {
+    let fw = FirmwareTest::new().with_ride_totals(
         OdometerMeters::from_meters(42_000),
+        AmpHoursDischarged::ZERO,
+        AmpHoursCharged::ZERO,
+        WattHoursDischarged::ZERO,
+        WattHoursCharged::ZERO,
+        BatteryLevel::from_fraction(0.0),
     );
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
 
     assert_eq!(
-        state.take_aux_initial_odometer(),
-        Some(OdometerMeters::from_meters(42_000))
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(42_000)
     );
-    assert_eq!(state.take_aux_initial_odometer(), None);
+    assert_eq!(main.inner().backup_failed_at, None);
 }
 
 #[test]
-fn aux_backs_up_only_after_more_than_200_meters_outside_running() {
+fn main_backs_up_only_when_parked_and_after_200_meters() {
     let fw = FirmwareTest::new().with_ride_totals(
         OdometerMeters::from_meters(1_201),
         AmpHoursDischarged::ZERO,
@@ -645,41 +642,245 @@ fn aux_backs_up_only_after_more_than_200_meters_outside_running() {
         WattHoursCharged::ZERO,
         BatteryLevel::from_fraction(0.0),
     );
+    fw.set_imu_ready(true);
+    fw.set_backup_available(true);
+    fw.set_analog_voltages(0.0, 0.0);
     let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
-    let _main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
-    let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
-    let set_ride = |run_state| {
+    let mut main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let set_parked_ready = |now: SystemInstant| {
         pkg.with_state_mut(|state| {
             *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-                run_state,
+                FloatOutBoyRunState::Ready,
                 FloatOutBoyMode::Normal,
             ));
+            state.make_parked_for_test(now);
         });
     };
-    fw.set_backup_available(true);
-    set_ride(FloatOutBoyRunState::Ready);
-    aux.inner_mut().backup_odometer = OdometerMeters::from_meters(1_001);
-    aux.step().unwrap();
+
+    // Exactly 200 m delta does not trigger backup.
+    let parked_now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    fw.set_clock_ticks(parked_now.as_ticks());
+    set_parked_ready(parked_now);
+    main.inner_mut().backup_odometer = OdometerMeters::from_meters(1_001);
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_001)
     );
 
-    set_ride(FloatOutBoyRunState::Running);
-    aux.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
-    aux.step().unwrap();
+    // Running blocks backup even above 200 m.
+    main.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
+    pkg.with_state_mut(|state| {
+        *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Running,
+            FloatOutBoyMode::Normal,
+        ));
+    });
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_000)
     );
 
-    set_ride(FloatOutBoyRunState::Ready);
-    aux.step().unwrap();
+    // Post-disengage (1.0 s) and brake cooldown (1.1 s) block backup in Ready.
+    let started = SystemInstant::from_ticks(0);
+    for blocked_ticks in [
+        SYSTEM_TICK_RATE_HZ,
+        SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 10,
+    ] {
+        fw.set_clock_ticks(blocked_ticks);
+        set_parked_ready(SystemInstant::from_ticks(blocked_ticks));
+        pkg.with_state_mut(|state| state.set_disengage_and_brake_ticks_for_test(started, started));
+        main.step().unwrap();
+        assert_eq!(
+            main.inner().backup_odometer,
+            OdometerMeters::from_meters(1_000)
+        );
+    }
+
+    // Spinning motor (> 100 ERPM) blocks backup.
+    let eligible_ticks = SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 10 + 1;
+    fw.set_clock_ticks(eligible_ticks);
+    set_parked_ready(SystemInstant::from_ticks(eligible_ticks));
+    fw.set_runtime_motor(
+        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(150.0)),
+        VehicleSpeed::new(Speed::ZERO),
+        TotalMotorCurrent::new(Current::ZERO),
+        InputCurrent::new(Current::ZERO),
+        DutyCycle::new(SignedRatio::from_ratio_const(0.0)),
+    );
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
+
+    // Active footpad sensor blocks backup when configured.
+    fw.set_runtime_motor(
+        ElectricalSpeed::new(Rpm::ZERO),
+        VehicleSpeed::new(Speed::ZERO),
+        TotalMotorCurrent::new(Current::ZERO),
+        InputCurrent::new(Current::ZERO),
+        DutyCycle::new(SignedRatio::from_ratio_const(0.0)),
+    );
+    fw.set_analog_voltages(3.0, 3.0);
+    set_parked_ready(SystemInstant::from_ticks(eligible_ticks));
+    main.step().unwrap();
+    assert_eq!(
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
+
+    // Fully parked Ready stores backup and advances backup_odometer.
+    fw.set_analog_voltages(0.0, 0.0);
+    set_parked_ready(SystemInstant::from_ticks(eligible_ticks));
+    main.step().unwrap();
+    assert_eq!(
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_201)
     );
-    assert_eq!(aux.inner().backup_failed_at, None);
+    assert_eq!(main.inner().backup_failed_at, None);
+}
+
+#[test]
+fn main_backup_helper_blocks_unparked_states_and_resyncs_odometer_reset() {
+    let fw = FirmwareTest::new().with_ride_totals(
+        OdometerMeters::from_meters(1_201),
+        AmpHoursDischarged::ZERO,
+        AmpHoursCharged::ZERO,
+        WattHoursDischarged::ZERO,
+        WattHoursCharged::ZERO,
+        BatteryLevel::from_fraction(0.0),
+    );
+    let mut io = FirmwareEffects::new_for_test();
+    let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+
+    // Odometer reset resyncs backup_odometer without calling store_backup.
+    fw.set_backup_available(false);
+    let mut parked = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    parked.make_parked_for_test(now);
+    let mut backup_odometer = OdometerMeters::from_meters(5_000);
+    let mut backup_failed_at = None;
+    super::maybe_store_odometer_backup(
+        &parked,
+        &mut io,
+        *fw.firmware(),
+        now,
+        false,
+        &mut backup_odometer,
+        &mut backup_failed_at,
+    );
+    assert_eq!(backup_odometer, OdometerMeters::from_meters(1_201));
+    assert_eq!(backup_failed_at, None);
+
+    // Startup, Handtest, Flywheel, darkride, remote move, and should_terminate all block backup.
+    fw.set_backup_available(true);
+    let darkride_ride = sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Ready,
+        FloatOutBoyMode::Normal,
+    )
+    .ride_state()
+    .with_darkride(crate::protocol::FloatOutBoyDarkRideState::Active);
+    let mut darkride = FloatOutBoyPackageState::new(
+        sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Ready,
+            FloatOutBoyMode::Normal,
+        )
+        .with_ride_state(darkride_ride),
+    );
+    darkride.make_parked_for_test(now);
+
+    let mut remote_move = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    remote_move.make_parked_for_test(now);
+    assert!(remote_move.handle_remote_command(now, &[64]));
+
+    let mut startup = board(FloatOutBoyRunState::Startup, FloatOutBoyMode::Normal);
+    startup.make_parked_for_test(now);
+    let mut handtest = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Handtest);
+    handtest.make_parked_for_test(now);
+    let mut flywheel = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Flywheel);
+    flywheel.make_parked_for_test(now);
+
+    for (state, should_terminate) in [
+        (&startup, false),
+        (&handtest, false),
+        (&flywheel, false),
+        (&darkride, false),
+        (&remote_move, false),
+        (&parked, true),
+    ] {
+        let mut odo = OdometerMeters::from_meters(1_000);
+        let mut failed_at = None;
+        super::maybe_store_odometer_backup(
+            state,
+            &mut io,
+            *fw.firmware(),
+            now,
+            should_terminate,
+            &mut odo,
+            &mut failed_at,
+        );
+        assert_eq!(odo, OdometerMeters::from_meters(1_000));
+        assert_eq!(failed_at, None);
+    }
+
+    // Parked Ready with should_terminate == false succeeds.
+    let mut odo = OdometerMeters::from_meters(1_000);
+    let mut failed_at = None;
+    super::maybe_store_odometer_backup(
+        &parked,
+        &mut io,
+        *fw.firmware(),
+        now,
+        false,
+        &mut odo,
+        &mut failed_at,
+    );
+    assert_eq!(odo, OdometerMeters::from_meters(1_201));
+    assert_eq!(failed_at, None);
+}
+
+#[test]
+fn main_backup_does_not_run_in_same_tick_as_config_save() {
+    let fw = FirmwareTest::new().with_ride_totals(
+        OdometerMeters::from_meters(1_201),
+        AmpHoursDischarged::ZERO,
+        AmpHoursCharged::ZERO,
+        WattHoursDischarged::ZERO,
+        WattHoursCharged::ZERO,
+        BatteryLevel::from_fraction(0.0),
+    );
+    fw.set_imu_ready(true);
+    fw.set_backup_available(true);
+    fw.set_analog_voltages(0.0, 0.0);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    fw.set_clock_ticks(now.as_ticks());
+    main.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
+    let writes_before = fw.eeprom_write_count();
+    pkg.with_state_mut(|state| {
+        *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Ready,
+            FloatOutBoyMode::Normal,
+        ));
+        state.make_parked_for_test(now);
+        state.request_active_config_persistence();
+    });
+
+    main.step().unwrap();
+    assert!(fw.eeprom_write_count() > writes_before);
+    assert_eq!(
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
+
+    fw.advance_us(2_000);
+    main.step().unwrap();
+    assert_eq!(
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(1_201)
+    );
 }
 
 #[test]
@@ -748,7 +949,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
 }
 
 #[test]
-fn failed_aux_backup_cools_down_and_retries_after_expiry() {
+fn failed_main_backup_cools_down_and_retries_after_expiry() {
     let fw = FirmwareTest::new().with_ride_totals(
         OdometerMeters::from_meters(1_201),
         AmpHoursDischarged::ZERO,
@@ -759,51 +960,57 @@ fn failed_aux_backup_cools_down_and_retries_after_expiry() {
     );
     fw.set_imu_ready(true);
     fw.set_backup_available(false);
+    fw.set_analog_voltages(0.0, 0.0);
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
     let mut main = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    pkg.shared()
-        .publish_aux_initial_odometer(OdometerMeters::from_meters(1_000));
-    let mut aux = pkg
-        .worker::<super::FloatOutBoyAuxWorker>()
-        .expect("aux worker");
-    fw.advance_us(2_000);
-    assert!(main.step().is_some());
+    main.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
 
+    let first_attempt = SystemInstant::from_ticks(100);
+    pkg.with_state_mut(|state| {
+        *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Ready,
+            FloatOutBoyMode::Normal,
+        ));
+        state.make_parked_for_test(first_attempt);
+    });
     fw.set_clock_ticks(100);
-    aux.step().unwrap();
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_failed_at,
+        main.inner().backup_failed_at,
         Some(SystemInstant::from_ticks(100))
     );
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_000)
     );
+    let mut log = [0; 32];
+    let len = fw.copy_last_log(&mut log);
+    assert_eq!(&log[..len], b"backup fail");
 
     fw.set_clock_ticks(50_100);
-    aux.step().unwrap();
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_failed_at,
+        main.inner().backup_failed_at,
         Some(SystemInstant::from_ticks(100))
     );
 
     fw.set_clock_ticks(50_101);
-    aux.step().unwrap();
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_failed_at,
+        main.inner().backup_failed_at,
         Some(SystemInstant::from_ticks(50_101))
     );
 
     fw.set_backup_available(true);
     fw.set_clock_ticks(100_102);
-    aux.step().unwrap();
-    assert_eq!(aux.inner().backup_failed_at, None);
+    main.step().unwrap();
+    assert_eq!(main.inner().backup_failed_at, None);
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_201)
     );
 }

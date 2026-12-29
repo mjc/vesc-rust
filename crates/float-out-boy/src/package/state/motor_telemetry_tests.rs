@@ -247,7 +247,6 @@ fn auxiliary_tick_refreshes_only_motor_config_after_strict_half_second() {
 
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let initial_electrical_speed = state.all_data_payloads.electrical_speed();
-    state.initialize_aux_odometer(OdometerMeters::from_meters(0));
     assert!(!crate::package::threads::aux_motor_config_refresh_due(
         SystemInstant::from_ticks(5_000),
         SystemInstant::from_ticks(10_000),

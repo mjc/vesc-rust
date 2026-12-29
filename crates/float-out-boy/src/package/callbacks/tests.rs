@@ -233,6 +233,7 @@ fn assert_real_config_restore_context(firmware: &FirmwareTest) {
 
 fn assert_real_config_save_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.make_parked_for_test(SystemInstant::from_ticks(0));
     let mut local = crate::package::state::MainLoopLocalState::default();
     state.initialize_time_epochs(&mut local, SystemInstant::from_ticks(0));
     let expected = *state.serialized_config();
@@ -256,6 +257,7 @@ fn assert_real_config_save_context(firmware: &FirmwareTest) {
 fn assert_real_lock_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
+    state.make_parked_for_test(SystemInstant::from_ticks(0));
 
     let _ = dispatch(
         &mut state,

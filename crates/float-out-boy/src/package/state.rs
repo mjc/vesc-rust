@@ -17,8 +17,8 @@ use crate::protocol::{
 };
 use vescpkg_rs::{
     AdcVoltage, Angle, BatteryCurrent, BatteryVoltage, BmsSample, Current, DirectionalMotorCurrent,
-    DutyCycle, ElectricalSpeed, MotorCurrent, MotorTorque, OdometerMeters, Ratio, Rpm,
-    SystemInstant, TickDuration, VehicleSpeed, VescSeconds,
+    DutyCycle, ElectricalSpeed, MotorCurrent, MotorTorque, Ratio, Rpm, SystemInstant, TickDuration,
+    VehicleSpeed, VescSeconds,
 };
 #[cfg(test)]
 use vescpkg_rs::{FirmwareVersion, ImuReadSample, SignedRatio};
@@ -1069,7 +1069,6 @@ pub struct FloatOutBoyShared {
         vescpkg_rs::SpscQueue<RecorderSampleFrame, 16, RecorderProdTag, RecorderConsTag>,
     pub(super) runtime_flags: PublishedRuntimeFlags,
     pub(super) lcm_sync: lcm::LcmSyncWord,
-    pub(super) aux_initial_odometer: vescpkg_rs::Seqlock<[u32; 3], vescpkg_rs::SharedWriter>,
     pub(super) recorder_capable: vescpkg_rs::AtomicFlag,
     pub(super) recorder_active: vescpkg_rs::AtomicFlag,
     test_staging: TestStaging,
@@ -1351,7 +1350,6 @@ impl FloatOutBoyShared {
             },
             runtime_flags: PublishedRuntimeFlags::new(),
             lcm_sync: lcm::LcmSyncWord::new(),
-            aux_initial_odometer: vescpkg_rs::Seqlock::init_in_place_zeroed_shared(),
             recorder_capable: vescpkg_rs::AtomicFlag::new(false),
             recorder_active: vescpkg_rs::AtomicFlag::new(false),
             test_staging: TestStaging::new(),
@@ -1463,7 +1461,6 @@ impl FloatOutBoyShared {
         let runtime_flags = PublishedRuntimeFlags::new();
         runtime_flags.store(state.runtime_flags_snapshot());
         let lcm_sync = lcm::LcmSyncWord::from_snapshot(state.lcm_sync_snapshot());
-        let aux_initial_odometer = vescpkg_rs::Seqlock::new_shared([0_u32; 3]);
         active_config.write_ref(&mut active_config_tx, &cfg_words);
         state.last_alerts_summary = alerts_summary(&state.alert_tracker);
         let (main_state, main_state_perm) = vescpkg_rs::OwnerCell::new_pair(state);
@@ -1491,7 +1488,6 @@ impl FloatOutBoyShared {
             recorder_queue,
             runtime_flags,
             lcm_sync,
-            aux_initial_odometer,
             recorder_capable: vescpkg_rs::AtomicFlag::new(cfg!(test)),
             recorder_active: vescpkg_rs::AtomicFlag::new(false),
             test_staging: TestStaging::new(),
@@ -1539,36 +1535,6 @@ impl FloatOutBoyShared {
     #[inline]
     pub(crate) fn runtime_flags(&self) -> RuntimeFlagsSnapshot {
         self.runtime_flags.load()
-    }
-
-    /// Publish the pre-thread odometer sample lock-free for `FloatOutBoyAuxWorker`.
-    #[inline]
-    pub(in crate::package) fn publish_aux_initial_odometer(&self, odometer: OdometerMeters) {
-        let [lo, hi] = [
-            u32::from_le_bytes({
-                let b = odometer.as_meters().to_le_bytes();
-                [b[0], b[1], b[2], b[3]]
-            }),
-            u32::from_le_bytes({
-                let b = odometer.as_meters().to_le_bytes();
-                [b[4], b[5], b[6], b[7]]
-            }),
-        ];
-        self.aux_initial_odometer.write_ref_shared(&[1, lo, hi]);
-    }
-
-    /// Read the pre-thread odometer sample lock-free.
-    #[inline]
-    pub(in crate::package) fn read_aux_initial_odometer(&self) -> Option<OdometerMeters> {
-        let [present, lo, hi] = self.aux_initial_odometer.read()?;
-        if present == 0 {
-            return None;
-        }
-        let lb = lo.to_le_bytes();
-        let hb = hi.to_le_bytes();
-        Some(OdometerMeters::from_meters(u64::from_le_bytes([
-            lb[0], lb[1], lb[2], lb[3], hb[0], hb[1], hb[2], hb[3],
-        ])))
     }
 
     /// Publish snapshots readable before `FloatOutBoyMainWorker::start` wakes `Aux`.
@@ -1869,9 +1835,9 @@ pub struct FloatOutBoyPackageState {
     main_filters_state: MainFiltersState,
     charging_ticks: SystemInstant,
     disengage_ticks: SystemInstant,
+    brake_timer_ticks: SystemInstant,
     pub(in crate::package) idle_ticks: SystemInstant,
     motor_duty_raw: Ratio,
-    aux_initial_odometer: Option<OdometerMeters>,
     internal_leds: internal_leds::InternalLedSharedState,
     main_to_aux_replace_seq: u32,
     main_to_aux_replace_open: bool,
@@ -1966,9 +1932,9 @@ impl FloatOutBoyPackageState {
             main_filters_state: MainFiltersState::Dirty,
             charging_ticks: SystemInstant::default(),
             disengage_ticks: SystemInstant::default(),
+            brake_timer_ticks: SystemInstant::default(),
             idle_ticks: SystemInstant::default(),
             motor_duty_raw: Ratio::default(),
-            aux_initial_odometer: None,
             internal_leds: internal_leds::InternalLedSharedState::default(),
             main_to_aux_replace_seq: 0,
             main_to_aux_replace_open: false,
@@ -2230,7 +2196,7 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(in crate::package) fn park_persistence_for_test(&mut self, now: SystemInstant) -> bool {
         self.parked_persistence
-            .can_flush(self.config_can_persist_now(now))
+            .can_flush(self.config_can_persist_now(now, false))
     }
 
     pub(in crate::package) fn ingest_imu_telemetry(
@@ -2252,6 +2218,7 @@ impl FloatOutBoyPackageState {
             self.all_data_payloads.balance_current = tel.balance_current;
             self.all_data_payloads.booster_torque = tel.booster_torque;
         }
+        self.brake_timer_ticks = tel.brake_timer_ticks;
         self.imu_elapsed = tel.imu_elapsed;
         self.imu_frequency = tel.imu_frequency;
         self.imu_filter_frequency = tel.imu_filter_frequency;
@@ -2387,17 +2354,6 @@ impl FloatOutBoyPackageState {
         state
     }
 
-    /// Seed the auxiliary backup threshold from the firmware odometer at startup.
-    pub(crate) fn initialize_aux_odometer(&mut self, odometer: OdometerMeters) {
-        self.aux_initial_odometer = Some(odometer);
-    }
-
-    /// Give the pre-thread odometer sample to the auxiliary worker exactly once.
-    #[cfg(test)]
-    pub(crate) fn take_aux_initial_odometer(&mut self) -> Option<OdometerMeters> {
-        self.aux_initial_odometer.take()
-    }
-
     pub(in crate::package) fn refresh_aux_motor_config(&mut self, config: MotorConfigSnapshot) {
         self.motor_config = config;
     }
@@ -2528,14 +2484,16 @@ impl FloatOutBoyPackageState {
         requested_current: Option<MotorCurrent>,
     ) -> bool {
         let config = self.serialized_config.motor_control();
-        self.test_imu.motor_control.apply(
+        let applied = self.test_imu.motor_control.apply(
             motor,
             run_state,
             self.smoothed_motor_erpm,
             system_time_ticks,
             (config.parking_brake_mode(), config.brake_current()),
             requested_current,
-        )
+        );
+        self.brake_timer_ticks = self.test_imu.motor_control.brake_timer_ticks();
+        applied
     }
 
     // Flywheel uses the calibrated pitch directly. Other modes use the balance filter pitch.
@@ -2846,6 +2804,7 @@ impl FloatOutBoyPackageState {
         // Refloat fixed its 1.2.1 tick/second mismatch in `f727e1d` so the
         // startup disengage epoch is actually one minute old.
         self.disengage_ticks = now.wrapping_sub(TickDuration::saturating_from_secs(60));
+        self.brake_timer_ticks = now.wrapping_sub(TickDuration::saturating_from_secs(60));
         self.refresh_idle_epoch(now);
         self.bms.initialize_start_epoch(now);
         self.beeper.sync_clock(now);

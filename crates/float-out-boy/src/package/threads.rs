@@ -75,8 +75,8 @@ const FLOAT_OUT_BOY_AUX_LOOP_TIME_US: u32 = 1_000_000 / FLOAT_OUT_BOY_LEDS_REFRE
 
 const MAIN_WORKER_WORKING_AREA_BYTES: usize = 3_584;
 const AUX_WORKER_WORKING_AREA_BYTES: usize = 3_072;
-const AUX_BACKUP_DISTANCE_METERS: u64 = 200;
-const AUX_BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
+const BACKUP_DISTANCE_METERS: u64 = 200;
+const BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_secs(5);
 const AUX_MOTOR_CONFIG_REFRESH_INTERVAL: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_millis(500);
@@ -135,11 +135,9 @@ fn initialize_float_out_boy_runtime_state(
     telemetry: &impl MotorTelemetry,
     settings: vescpkg_rs::FirmwareSettings,
     orientation: vescpkg_rs::ImuOrientation,
-    odometer: OdometerMeters,
 ) {
     state.refresh_motor_config_runtime_state(telemetry, settings);
     state.initialize_balance_filter(orientation);
-    state.initialize_aux_odometer(odometer);
 }
 
 fn read_float_out_boy_footpads(gpio: vescpkg_rs::Gpio) -> (AdcVoltage, AdcVoltage) {
@@ -199,23 +197,15 @@ pub(crate) fn spawn_float_out_boy_threads(
 ) -> Result<(), vescpkg_rs::PackageStartError> {
     let firmware = ctx.firmware();
     let telemetry = firmware.telemetry();
-    let odometer = telemetry.odometer();
     let settings = firmware.settings();
     let orientation = firmware.imu().orientation();
     let shared = ctx.shared();
     let _ = shared
         .main_state
         .with_mut(&mut tokens.main_seed.main_state, |state| {
-            initialize_float_out_boy_runtime_state(
-                state,
-                &telemetry,
-                settings,
-                orientation,
-                odometer,
-            );
+            initialize_float_out_boy_runtime_state(state, &telemetry, settings, orientation);
             shared.publish_pre_worker_snapshots(state, &mut tokens.main_seed.tx);
         });
-    shared.publish_aux_initial_odometer(odometer);
     #[cfg(test)]
     let (main_seed, aux_seed) = {
         shared.stage_test_seeds(tokens);
@@ -314,12 +304,15 @@ fn drain_main_cmd_queue(
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
-) {
+    should_terminate: bool,
+) -> bool {
+    let mut wrote_flash = false;
     while let Some(cmd) = shared.main_cmd_queue.pop(main_cmd_rx) {
         match cmd {
             MainCommand::CfgSave => {
                 state.request_active_config_persistence();
-                let _ = state.flush_parked_config_persistence(io, now, false);
+                wrote_flash |=
+                    state.flush_parked_config_persistence(io, now, false, should_terminate);
             }
             MainCommand::CfgRestore => {
                 state.queue_config_restore(super::state::RestoreKind::Settings);
@@ -380,6 +373,7 @@ fn drain_main_cmd_queue(
             }
         }
     }
+    wrote_flash
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -390,11 +384,12 @@ pub(in crate::package) fn drain_main_inputs(
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
-) {
+    should_terminate: bool,
+) -> bool {
     drain_pending_config_mailbox(shared, state, now);
     drain_bms_sample_mailbox(shared, state);
     drain_aux_events_queue(shared, aux_event_rx, state);
-    drain_main_cmd_queue(shared, main_cmd_rx, state, io, now);
+    drain_main_cmd_queue(shared, main_cmd_rx, state, io, now, should_terminate)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -402,11 +397,53 @@ fn execute_pending_persistence(
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
-) {
-    while let Some(kind) = state.take_queued_config_restore() {
-        state.execute_queued_config_restore(io, kind, now);
+    should_terminate: bool,
+) -> bool {
+    if let Some(kind) = state.take_queued_config_restore()
+        && state.execute_queued_config_restore(io, kind, now, should_terminate)
+    {
+        return true;
     }
-    let _ = state.flush_parked_config_persistence(io, now, true);
+    state.flush_parked_config_persistence(io, now, true, should_terminate)
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn log_backup_store_failed(effects: &FirmwareEffects) {
+    let mut log = vescpkg_rs::FirmwareLog::<16>::new();
+    log.write_bytes(b"backup fail");
+    let _ = log.flush(effects);
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn maybe_store_odometer_backup(
+    state: &FloatOutBoyPackageState,
+    io: &mut FirmwareEffects,
+    firmware: Firmware,
+    now: SystemInstant,
+    should_terminate: bool,
+    backup_odometer: &mut OdometerMeters,
+    backup_failed_at: &mut Option<SystemInstant>,
+) {
+    let current_odometer = firmware.telemetry().odometer();
+    if current_odometer.as_meters() < backup_odometer.as_meters() {
+        *backup_odometer = current_odometer;
+        return;
+    }
+    let distance_exceeded = current_odometer
+        .as_meters()
+        .saturating_sub(backup_odometer.as_meters())
+        > BACKUP_DISTANCE_METERS;
+    let cooldown_elapsed = backup_failed_at
+        .is_none_or(|failed_at| now.wrapping_duration_since(failed_at) > BACKUP_RETRY_COOLDOWN);
+    if distance_exceeded && cooldown_elapsed && state.can_store_backup_now(now, should_terminate) {
+        if io.inputs().store_backup().is_ok() {
+            *backup_odometer = firmware.telemetry().odometer();
+            *backup_failed_at = None;
+        } else {
+            *backup_failed_at = Some(now);
+            log_backup_store_failed(io);
+        }
+    }
 }
 
 pub(super) fn prepare_main_thread_state_tick(
@@ -512,83 +549,107 @@ pub(crate) struct FloatOutBoyMainWorker {
     local: MainLoopLocalState,
     timing: FixedRateLoopTiming,
     loop_timer: vescpkg_rs::HighResInstant,
+    backup_odometer: OdometerMeters,
+    backup_failed_at: Option<SystemInstant>,
     freq_check_counter: u8,
 }
 
-fn run_main_tick(
-    shared: &FloatOutBoyShared,
-    seed: &mut MainWorkerSeed,
-    local: &mut MainLoopLocalState,
-    freq_check_counter: &mut u8,
-    firmware: Firmware,
-    io: &mut FirmwareEffects,
-    elapsed: VescSeconds,
-) -> Option<FloatOutBoyBeeperLevel> {
-    let imu_telemetry = shared.read_imu_telemetry();
-    let sample = super::state::MainSample {
-        footpads: read_float_out_boy_footpads(firmware.gpio()),
-        telemetry: snapshot_motor_runtime(&firmware.telemetry()),
-        elapsed,
-    };
+impl FloatOutBoyMainWorker {
+    fn run_tick(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        firmware: Firmware,
+        io: &mut FirmwareEffects,
+        elapsed: VescSeconds,
+    ) -> Option<FloatOutBoyBeeperLevel> {
+        let imu_telemetry = shared.read_imu_telemetry();
+        let sample = super::state::MainSample {
+            footpads: read_float_out_boy_footpads(firmware.gpio()),
+            telemetry: snapshot_motor_runtime(&firmware.telemetry()),
+            elapsed,
+        };
 
-    // Physical inputs are sampled before taking `main_state`. `refresh_controller_input`
-    // drops a sample whose source no longer matches the committed config.
-    let source = shared.runtime_flags().controller_input_source();
-    let input = match source {
-        ControllerInputSource::Disabled => ControllerInputSnapshot::DISABLED,
-        source => ControllerInputSnapshot::sample(source, firmware.inputs(), || {
-            firmware.clock().high_res_now()
-        }),
-    };
-    // Drain any IMU recorder samples from the preceding 2 ms window against
-    // the ride snapshot that was live when they fired, before Main updates it.
-    shared.drain_recorder_queue(io);
+        // Physical inputs are sampled before taking `main_state`. `refresh_controller_input`
+        // drops a sample whose source no longer matches the committed config.
+        let source = shared.runtime_flags().controller_input_source();
+        let input = match source {
+            ControllerInputSource::Disabled => ControllerInputSnapshot::DISABLED,
+            source => ControllerInputSnapshot::sample(source, firmware.inputs(), || {
+                firmware.clock().high_res_now()
+            }),
+        };
+        // Drain any IMU recorder samples from the preceding 2 ms window against
+        // the ride snapshot that was live when they fired, before Main updates it.
+        shared.drain_recorder_queue(io);
 
-    let check_freq = *freq_check_counter == 0;
-    *freq_check_counter = freq_check_counter
-        .wrapping_add(1)
-        .wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
+        let check_freq = self.freq_check_counter == 0;
+        self.freq_check_counter = self
+            .freq_check_counter
+            .wrapping_add(1)
+            .wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
 
-    let (beeper_level, audio, recorder_trigger, recorder_sample_rate) = shared
-        .main_state
-        .with_mut(&mut seed.main_state, |state| {
-            let now = firmware.clock().now();
-            drain_main_inputs(
-                shared,
-                &mut seed.tx.main_cmd_rx,
-                &mut seed.tx.aux_event_rx,
-                state,
-                io,
-                now,
-            );
-            if let Some(tel) = imu_telemetry {
-                state.ingest_imu_telemetry(tel);
-            }
-            let (alert_level, audio, recorder_trigger, mut recorder_sample_rate) =
-                prepare_main_thread_state_tick(state, local, firmware, input, &sample);
-            let now = firmware.clock().now();
-            execute_pending_persistence(state, io, now);
-            if check_freq
-                && let Some(rate) = state.check_frequency_tracking(state.is_running(), now)
-            {
-                recorder_sample_rate = Some(rate);
-            }
-            let level = take_beeper_output(state, local, alert_level);
-            shared.publish_main_tick_snapshots(state, &mut seed.tx, now);
-            (level, audio, recorder_trigger, recorder_sample_rate)
-        })
-        .unwrap_or((None, None, None, None));
+        let (beeper_level, audio, recorder_trigger, recorder_sample_rate) = shared
+            .main_state
+            .with_mut(&mut self.seed.main_state, |state| {
+                let now = firmware.clock().now();
+                let should_terminate = firmware.threads().should_terminate();
+                let wrote_in_drain = drain_main_inputs(
+                    shared,
+                    &mut self.seed.tx.main_cmd_rx,
+                    &mut self.seed.tx.aux_event_rx,
+                    state,
+                    io,
+                    now,
+                    should_terminate,
+                );
+                if let Some(tel) = imu_telemetry {
+                    state.ingest_imu_telemetry(tel);
+                }
+                let (alert_level, audio, recorder_trigger, mut recorder_sample_rate) =
+                    prepare_main_thread_state_tick(
+                        state,
+                        &mut self.local,
+                        firmware,
+                        input,
+                        &sample,
+                    );
+                let now = firmware.clock().now();
+                let should_terminate = firmware.threads().should_terminate();
+                let wrote_in_persistence =
+                    execute_pending_persistence(state, io, now, should_terminate);
+                if !wrote_in_drain && !wrote_in_persistence {
+                    maybe_store_odometer_backup(
+                        state,
+                        io,
+                        firmware,
+                        now,
+                        should_terminate,
+                        &mut self.backup_odometer,
+                        &mut self.backup_failed_at,
+                    );
+                }
+                if check_freq
+                    && let Some(rate) = state.check_frequency_tracking(state.is_running(), now)
+                {
+                    recorder_sample_rate = Some(rate);
+                }
+                let level = take_beeper_output(state, &mut self.local, alert_level);
+                shared.publish_main_tick_snapshots(state, &mut self.seed.tx, now);
+                (level, audio, recorder_trigger, recorder_sample_rate)
+            })
+            .unwrap_or((None, None, None, None));
 
-    if let Some(rate) = recorder_sample_rate {
-        shared.configure_data_recorder_sample_rate(rate, io);
+        if let Some(rate) = recorder_sample_rate {
+            shared.configure_data_recorder_sample_rate(rate, io);
+        }
+        if let Some(trigger) = recorder_trigger {
+            shared.trigger_data_recorder(trigger, io);
+        }
+        if let Some(command) = audio {
+            command.apply(firmware.audio());
+        }
+        beeper_level
     }
-    if let Some(trigger) = recorder_trigger {
-        shared.trigger_data_recorder(trigger, io);
-    }
-    if let Some(command) = audio {
-        command.apply(firmware.audio());
-    }
-    beeper_level
 }
 
 impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
@@ -609,6 +670,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
         let mut seed = seed;
         let (startup_time, beeper_pin_configured) =
             run_main_thread_startup(shared, &mut seed, *fw, io);
+        let backup_odometer = fw.telemetry().odometer();
         Some(Self {
             seed,
             local: MainLoopLocalState::from_startup(startup_time, beeper_pin_configured),
@@ -616,6 +678,8 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
                 crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
             ),
             loop_timer: fw.clock().high_res_now(),
+            backup_odometer,
+            backup_failed_at: None,
             freq_check_counter: 0,
         })
     }
@@ -633,15 +697,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
     ) -> Option<Duration> {
         let elapsed = fw.clock().high_res_elapsed_since(self.loop_timer);
         self.loop_timer = fw.clock().high_res_now();
-        if let Some(level) = run_main_tick(
-            shared,
-            &mut self.seed,
-            &mut self.local,
-            &mut self.freq_check_counter,
-            *fw,
-            io,
-            elapsed,
-        ) {
+        if let Some(level) = self.run_tick(shared, *fw, io, elapsed) {
             let _ = fw.gpio().write_digital(DigitalPin::PPM, level);
         }
         Some(
@@ -652,30 +708,27 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn run_aux_thread_startup(
-    shared: &FloatOutBoyShared,
-    firmware: Firmware,
-) -> Option<OdometerMeters> {
+fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> bool {
     let threads = firmware.threads();
     let configured = shared.runtime_flags().startup_configured();
     let ready = if configured {
         !threads.should_terminate()
     } else {
         let startup_signal = shared.startup_signal().clone_handle();
-        startup_signal.wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
+        let Some(ready) = startup_signal.wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
             Some(shared.runtime_flags().startup_configured())
-        })?
+        }) else {
+            return false;
+        };
+        ready
     };
     if !ready {
-        return None;
+        return false;
     }
-    let odometer = shared
-        .read_aux_initial_odometer()
-        .unwrap_or_else(|| firmware.telemetry().odometer());
     if let Ok(priority) = ThreadPriority::try_new(-1) {
         let _ = threads.set_priority(priority);
     }
-    Some(odometer)
+    true
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -710,8 +763,6 @@ fn read_ride_telemetry_for_led(
 pub(crate) struct FloatOutBoyAuxWorker {
     seed: AuxWorkerSeed,
     internal_leds: super::state::FloatOutBoyInternalLedOwner,
-    backup_odometer: OdometerMeters,
-    backup_failed_at: Option<SystemInstant>,
     last_motor_config_refresh: SystemInstant,
     last_replace_seq: u32,
     last_effects_seq: u32,
@@ -859,32 +910,7 @@ impl FloatOutBoyAuxWorker {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn housekeeping(
-        &mut self,
-        shared: &FloatOutBoyShared,
-        firmware: Firmware,
-        io: &mut FirmwareEffects,
-        odometer: OdometerMeters,
-        now: SystemInstant,
-    ) {
-        let attempted_backup = odometer.as_meters()
-            > self
-                .backup_odometer
-                .as_meters()
-                .saturating_add(AUX_BACKUP_DISTANCE_METERS)
-            && self.backup_failed_at.is_none_or(|failed_at| {
-                now.wrapping_duration_since(failed_at) > AUX_BACKUP_RETRY_COOLDOWN
-            })
-            && !shared.runtime_flags().is_running();
-        if attempted_backup {
-            if io.inputs().store_backup().is_ok() {
-                self.backup_odometer = odometer;
-                self.backup_failed_at = None;
-            } else {
-                self.backup_failed_at = Some(now);
-            }
-        }
-
+    fn housekeeping(&mut self, shared: &FloatOutBoyShared, firmware: Firmware, now: SystemInstant) {
         if aux_motor_config_refresh_due(self.last_motor_config_refresh, now) {
             let config = snapshot_motor_config(&firmware.telemetry(), firmware.settings());
             if self.push_event(shared, AuxEvent::MotorConfig(config)) {
@@ -910,12 +936,12 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
         };
         // C map: Float Out Boy v1.2.1 `aux_thd` starts at
         // `third_party/float-out-boy/src/main.c:1130`.
-        let initial_odometer = run_aux_thread_startup(shared, *fw)?;
+        if !run_aux_thread_startup(shared, *fw) {
+            return None;
+        }
         Some(Self {
             seed,
             internal_leds: super::state::FloatOutBoyInternalLedOwner::new(),
-            backup_odometer: initial_odometer,
-            backup_failed_at: None,
             last_motor_config_refresh: SystemInstant::default(),
             last_replace_seq: 0,
             last_effects_seq: 0,
@@ -930,12 +956,11 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
         &mut self,
         shared: &FloatOutBoyShared,
         fw: &Firmware,
-        io: &mut FirmwareEffects,
+        _io: &mut FirmwareEffects,
     ) -> Option<Duration> {
-        let odometer = fw.telemetry().odometer();
         let system_time_ticks = fw.clock().now();
         self.run_led_step(shared, *fw, system_time_ticks);
-        self.housekeeping(shared, *fw, io, odometer, system_time_ticks);
+        self.housekeeping(shared, *fw, system_time_ticks);
         Some(Duration::from_micros(u64::from(
             FLOAT_OUT_BOY_AUX_LOOP_TIME_US,
         )))
@@ -949,16 +974,18 @@ pub(in crate::package) fn drain_main_inputs_only_for_test(
     io: &FirmwareEffects,
     now: SystemInstant,
 ) {
+    let should_terminate = io.firmware().threads().should_terminate();
     let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        drain_main_inputs(
+        let _ = drain_main_inputs(
             shared,
             &mut seed.tx.main_cmd_rx,
             &mut seed.tx.aux_event_rx,
             state,
             io,
             now,
+            should_terminate,
         );
-        execute_pending_persistence(state, io, now);
+        let _ = execute_pending_persistence(state, io, now, should_terminate);
     });
 }
 
@@ -969,16 +996,18 @@ pub(in crate::package) fn flush_main_inputs_for_test(
     io: &FirmwareEffects,
     now: SystemInstant,
 ) {
+    let should_terminate = io.firmware().threads().should_terminate();
     let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        drain_main_inputs(
+        let _ = drain_main_inputs(
             shared,
             &mut seed.tx.main_cmd_rx,
             &mut seed.tx.aux_event_rx,
             state,
             io,
             now,
+            should_terminate,
         );
-        execute_pending_persistence(state, io, now);
+        let _ = execute_pending_persistence(state, io, now, should_terminate);
         shared.publish_main_to_imu(state, &mut seed.tx);
         shared.publish_ride_telemetry(state, &mut seed.tx.ride_telemetry_tx);
         shared.publish_active_config(state, &mut seed.tx.active_config_tx);

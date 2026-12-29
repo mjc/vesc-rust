@@ -111,6 +111,12 @@ impl ToneState {
 }
 
 impl MotorControl {
+    /// Return the tick timestamp of the last moving sample that refreshed the idle brake timer.
+    #[must_use]
+    pub const fn brake_timer_ticks(&self) -> SystemInstant {
+        self.brake_timer_ticks
+    }
+
     /// Start or update current-modulated motor tone output.
     pub fn play_tone(
         &mut self,

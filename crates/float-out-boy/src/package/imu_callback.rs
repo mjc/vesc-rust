@@ -238,6 +238,7 @@ pub(in crate::package) struct ImuToMainTelemetry {
     pub(in crate::package) imu_filter_frequency: SampleRate,
     pub(in crate::package) latency_excess_ms: f32,
     pub(in crate::package) last_sample_ticks: SystemInstant,
+    pub(in crate::package) brake_timer_ticks: SystemInstant,
     pub(in crate::package) sample_seq: u32,
     pub(in crate::package) applied_balance_reset_epoch: u32,
 }
@@ -566,6 +567,7 @@ impl ImuCore {
             imu_filter_frequency: self.imu_frequency.filter_frequency(),
             latency_excess_ms: self.latency_tracker.excess_ms(),
             last_sample_ticks: self.last_sample_ticks,
+            brake_timer_ticks: self.motor_control.brake_timer_ticks(),
             sample_seq: self.sample_seq,
             applied_balance_reset_epoch: self.last_balance_reset_epoch,
         }
