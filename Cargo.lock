@@ -557,6 +557,7 @@ name = "float-out-boy"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "flate2",
  "pin-init",
  "proptest",
  "refloat-protocol",

@@ -14,10 +14,10 @@ fn info_v2_response_matches_float_out_boy_qml_metadata() {
     assert_eq!(&bytes[..4], &[101, 0, 2, 0]);
     assert_eq!(&bytes[4..17], b"Float Out Boy");
     assert_eq!(&bytes[24..27], &[0, 1, 0]);
-    assert_eq!(
-        u32::from_be_bytes([bytes[47], bytes[48], bytes[49], bytes[50]]),
-        0x0ef6_e99d
-    );
+    let description = include_str!(concat!(env!("OUT_DIR"), "/vescpkg/README.md"));
+    let hash = u32::from_be_bytes(bytes[47..51].try_into().unwrap());
+    assert!(description.contains(&format!("\n- Git Commit: #{hash:08x}\n")));
+    assert!(description.contains(&format!("\n- Version: {}\n", env!("CARGO_PKG_VERSION"))));
     assert_eq!(
         u32::from_be_bytes([bytes[51], bytes[52], bytes[53], bytes[54]]),
         SYSTEM_TICK_RATE_HZ

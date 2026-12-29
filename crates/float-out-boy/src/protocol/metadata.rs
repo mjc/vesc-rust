@@ -48,7 +48,8 @@ const FLOAT_OUT_BOY_MAJOR_VERSION: u8 = 0;
 const FLOAT_OUT_BOY_MINOR_VERSION: u8 = 1;
 const FLOAT_OUT_BOY_PATCH_VERSION: u8 = 0;
 const FLOAT_OUT_BOY_BUILD_NUMBER: u8 = 0;
-const FLOAT_OUT_BOY_GIT_HASH: u32 = 0x0ef6_e99d;
+const FLOAT_OUT_BOY_GIT_HASH: u32 =
+    u32::from_be_bytes(*include_bytes!(concat!(env!("OUT_DIR"), "/revision.bin")));
 
 const fn build_realtime_data_ids_response() -> [u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN] {
     let mut bytes = [0; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN];

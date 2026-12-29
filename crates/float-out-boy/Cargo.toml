@@ -28,10 +28,12 @@ vesc-protocol = { path = "../vesc-protocol" }
 vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "in-place-init", "math", "macros", "panic-never"] }
 
 [build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 vescpkg-build-support = { path = "../vescpkg-build-support" }
 
 [dev-dependencies]
 vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "in-place-init", "math", "macros", "panic-never", "test-support"] }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 proptest.workspace = true

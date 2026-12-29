@@ -74,6 +74,9 @@ failure.
 - `[101, 0]` requests the five-byte legacy info response.
 - `[101, 0, 2, flags]` requests the 60-byte version 2 response. Unknown
   requested versions use the version 2 shape with request flags cleared.
+  Bytes 47 through 50 carry the first four bytes of the Float Out Boy build
+  commit, or zero when the build has no Git revision. The package description
+  shows the same revision alongside the package version.
 - `[101, 1]` returns the fixed legacy realtime packet.
 - `[101, 10, mode]` returns legacy all-data mode `1` through `4`. Higher mode
   numbers include every earlier extension block.
