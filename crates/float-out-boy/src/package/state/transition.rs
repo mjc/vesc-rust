@@ -10,60 +10,13 @@ use crate::protocol::{
     FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
 };
 
-/// Inputs needed to mirror Float Out Boy's state-transition writes.
-///
-/// Source map: upstream combines `check_faults`, READY engage, and flywheel abort
-/// in `third_party/float-out-boy/src/main.c:357-509` and
-/// `third_party/float-out-boy/src/main.c:957-1067`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FloatOutBoyStateTransitionInput {
-    pub(crate) previous: FloatOutBoyRideState,
-    pub(crate) run_state: FloatOutBoyRunState,
-    pub(crate) action: FloatOutBoyStateTransitionAction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FloatOutBoyStateTransitionAction {
+pub(crate) enum FloatOutBoyStateTransition {
     None,
     RestoreFlywheel,
     Stop(FloatOutBoyStopCondition),
     FlywheelFootpadStop,
     Engage,
-}
-
-impl FloatOutBoyStateTransitionAction {
-    pub(crate) const fn stop_condition(self) -> Option<FloatOutBoyStopCondition> {
-        match self {
-            Self::Stop(condition) => Some(condition),
-            Self::None | Self::RestoreFlywheel | Self::FlywheelFootpadStop | Self::Engage => None,
-        }
-    }
-
-    pub(crate) const fn aborts_flywheel(self) -> bool {
-        match self {
-            Self::FlywheelFootpadStop => true,
-            Self::None | Self::RestoreFlywheel | Self::Stop(_) | Self::Engage => false,
-        }
-    }
-}
-
-/// Lifecycle transition performed by [`float_out_boy_state_transition`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FloatOutBoyStateTransitionEffect {
-    Unchanged,
-    Stopped,
-    Engaged,
-}
-
-/// Output state plus the timer-routing decisions owned by the caller.
-///
-/// Source map: `state_stop` refreshes disengage timing through `float_out_boy_thd`
-/// around `third_party/float-out-boy/src/main.c:1071-1074`, while `engage(d)` refreshes
-/// engage timing at `third_party/float-out-boy/src/main.c:263-270`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FloatOutBoyStateTransitionOutput {
-    pub(crate) ride_state: FloatOutBoyRideState,
-    pub(crate) effect: FloatOutBoyStateTransitionEffect,
 }
 
 /// Apply Float Out Boy's run-state writes after fault and engage decisions.
@@ -74,48 +27,27 @@ pub(crate) struct FloatOutBoyStateTransitionOutput {
 /// READY flywheel abort returns to NORMAL before startup checks at
 /// `third_party/float-out-boy/src/main.c:957-963` via `third_party/float-out-boy/src/main.c:1869-1873`.
 #[inline]
-pub(crate) fn float_out_boy_state_transition(
-    input: FloatOutBoyStateTransitionInput,
-) -> FloatOutBoyStateTransitionOutput {
-    let previous = input.previous;
-    let mode = match input.action {
-        FloatOutBoyStateTransitionAction::RestoreFlywheel => FloatOutBoyMode::Normal,
-        FloatOutBoyStateTransitionAction::None
-        | FloatOutBoyStateTransitionAction::Stop(_)
-        | FloatOutBoyStateTransitionAction::FlywheelFootpadStop
-        | FloatOutBoyStateTransitionAction::Engage => previous.mode(),
-    };
-    let mut ride_state = previous.with_run_state(input.run_state).with_mode(mode);
-    // C map: stop checks win over READY engagement at
-    // `third_party/float-out-boy/src/main.c:357-509,957-1067`.
-    let effect = match input.action {
-        FloatOutBoyStateTransitionAction::Stop(condition) => {
-            ride_state = ride_state
-                .with_run_state(FloatOutBoyRunState::Ready)
-                .with_stop_condition(condition)
-                .with_wheelslip(FloatOutBoyWheelSlipState::None);
-            FloatOutBoyStateTransitionEffect::Stopped
-        }
-        FloatOutBoyStateTransitionAction::FlywheelFootpadStop => {
-            ride_state = ride_state
-                .with_run_state(FloatOutBoyRunState::Ready)
-                .with_wheelslip(FloatOutBoyWheelSlipState::None);
-            FloatOutBoyStateTransitionEffect::Stopped
-        }
-        FloatOutBoyStateTransitionAction::Engage => {
-            ride_state = ride_state
-                .with_run_state(FloatOutBoyRunState::Running)
-                .with_setpoint_adjustment(FloatOutBoySetpointAdjustment::Centering)
-                .with_stop_condition(FloatOutBoyStopCondition::None);
-            FloatOutBoyStateTransitionEffect::Engaged
-        }
-        FloatOutBoyStateTransitionAction::None
-        | FloatOutBoyStateTransitionAction::RestoreFlywheel => {
-            FloatOutBoyStateTransitionEffect::Unchanged
-        }
-    };
-
-    FloatOutBoyStateTransitionOutput { ride_state, effect }
+pub(crate) fn apply_float_out_boy_transition(
+    previous: FloatOutBoyRideState,
+    run_state: FloatOutBoyRunState,
+    transition: FloatOutBoyStateTransition,
+) -> FloatOutBoyRideState {
+    let ride = previous.with_run_state(run_state);
+    match transition {
+        FloatOutBoyStateTransition::None => ride,
+        FloatOutBoyStateTransition::RestoreFlywheel => ride.with_mode(FloatOutBoyMode::Normal),
+        FloatOutBoyStateTransition::Stop(condition) => ride
+            .with_run_state(FloatOutBoyRunState::Ready)
+            .with_stop_condition(condition)
+            .with_wheelslip(FloatOutBoyWheelSlipState::None),
+        FloatOutBoyStateTransition::FlywheelFootpadStop => ride
+            .with_run_state(FloatOutBoyRunState::Ready)
+            .with_wheelslip(FloatOutBoyWheelSlipState::None),
+        FloatOutBoyStateTransition::Engage => ride
+            .with_run_state(FloatOutBoyRunState::Running)
+            .with_setpoint_adjustment(FloatOutBoySetpointAdjustment::Centering)
+            .with_stop_condition(FloatOutBoyStopCondition::None),
+    }
 }
 
 #[cfg(test)]

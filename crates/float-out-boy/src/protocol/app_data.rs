@@ -4,45 +4,6 @@ pub use refloat_protocol::{
     Command as FloatOutBoyAppDataCommand, PACKAGE_ID as FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
 };
 
-/// Return whether this Refloat command changes tune/config values.
-#[must_use]
-pub const fn is_tune_command(command: FloatOutBoyAppDataCommand) -> bool {
-    match command {
-        FloatOutBoyAppDataCommand::TuneDefaults
-        | FloatOutBoyAppDataCommand::RtTune
-        | FloatOutBoyAppDataCommand::TuneTilt
-        | FloatOutBoyAppDataCommand::TuneOther
-        | FloatOutBoyAppDataCommand::Booster => true,
-        FloatOutBoyAppDataCommand::Info
-        | FloatOutBoyAppDataCommand::GetRtData
-        | FloatOutBoyAppDataCommand::CfgSave
-        | FloatOutBoyAppDataCommand::CfgRestore
-        | FloatOutBoyAppDataCommand::PrintInfo
-        | FloatOutBoyAppDataCommand::GetAllData
-        | FloatOutBoyAppDataCommand::Experiment
-        | FloatOutBoyAppDataCommand::Lock
-        | FloatOutBoyAppDataCommand::Handtest
-        | FloatOutBoyAppDataCommand::Remote
-        | FloatOutBoyAppDataCommand::LightsControl
-        | FloatOutBoyAppDataCommand::Flywheel
-        | FloatOutBoyAppDataCommand::LcmPoll
-        | FloatOutBoyAppDataCommand::LcmLightInfo
-        | FloatOutBoyAppDataCommand::LcmLightCtrl
-        | FloatOutBoyAppDataCommand::LcmDeviceInfo
-        | FloatOutBoyAppDataCommand::ChargingState
-        | FloatOutBoyAppDataCommand::LcmGetBattery
-        | FloatOutBoyAppDataCommand::RealtimeDataInternal
-        | FloatOutBoyAppDataCommand::RealtimeDataInternalIds
-        | FloatOutBoyAppDataCommand::RealtimeData
-        | FloatOutBoyAppDataCommand::AlertsList
-        | FloatOutBoyAppDataCommand::AlertsControl
-        | FloatOutBoyAppDataCommand::DataRecord
-        | FloatOutBoyAppDataCommand::DataRecordHeader
-        | FloatOutBoyAppDataCommand::DataRecordData
-        | FloatOutBoyAppDataCommand::LcmDebug => false,
-    }
-}
-
 vescpkg_rs::typed_newtypes! {
     attributes { #[derive(Debug, Clone, Copy, PartialEq, Eq)] }
     /// Float Out Boy all-data request mode byte.

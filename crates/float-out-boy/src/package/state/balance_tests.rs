@@ -1,6 +1,6 @@
 use super::super::test_support::{
     FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, edit_config, output_alpha,
-    run_stationary_imu_tick, sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
+    run_stationary_imu_tick, sample_all_data_payloads_with_ride_state, tick,
 };
 use super::FloatOutBoyPackageState;
 use crate::motor_torque::REFLOAT_COMPAT_TORQUE_CONSTANT;
@@ -62,7 +62,6 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
 
 #[test]
 fn app_data_running_uses_balance_filter_pitch_like_float_out_boy_pid() {
-    let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(
@@ -70,7 +69,6 @@ fn app_data_running_uses_balance_filter_pitch_like_float_out_boy_pid() {
         Angle::from_radians(0.0),
         Angle::from_radians(0.0),
     );
-    let imu = telemetry.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Running,
         FloatOutBoyMode::Normal,
@@ -114,7 +112,7 @@ fn app_data_running_uses_balance_filter_pitch_like_float_out_boy_pid() {
     });
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(5.0)));
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, 0);
     run_stationary_imu_tick(&mut state, Angle::from_degrees(5.0));
 
     // C refreshes `imu.balance_pitch` from `balance_filter_get_pitch` at
@@ -168,7 +166,7 @@ fn app_data_running_accumulates_angle_i_balance_current_like_float_out_boy_pid()
             IntegralCurrentGain::new(0.1)
         ));
     });
-    tick_runtime_state(&mut state, &telemetry, 0);
+    tick(&mut state, &telemetry, 0);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
     let first_payloads = state.all_data_payloads();
     let first_error = first_payloads.setpoints().board().as_degrees()
@@ -187,7 +185,7 @@ fn app_data_running_accumulates_angle_i_balance_current_like_float_out_boy_pid()
         first_current,
         first_integral * torque_output_scale(&state) * output_alpha
     );
-    tick_runtime_state(&mut state, &telemetry, 0);
+    tick(&mut state, &telemetry, 0);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
     // Upstream `pid_update` accumulates `pid->i += pid->p * config->ki`
     // and clamps it at `third_party/float-out-boy/src/pid.c:40-46`; RUNNING adds P + I before
@@ -208,7 +206,6 @@ fn app_data_running_accumulates_angle_i_balance_current_like_float_out_boy_pid()
 
 #[test]
 fn app_data_running_clamps_angle_i_at_default_ki_limit_like_float_out_boy_pid() {
-    let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(
@@ -216,7 +213,6 @@ fn app_data_running_clamps_angle_i_at_default_ki_limit_like_float_out_boy_pid() 
         Angle::from_radians(0.0),
         Angle::from_radians(0.0),
     );
-    let imu = telemetry.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Running,
         FloatOutBoyMode::Normal,
@@ -239,7 +235,7 @@ fn app_data_running_clamps_angle_i_at_default_ki_limit_like_float_out_boy_pid() 
         ));
     });
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, 0);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 
     // Float Out Boy default `ki_limit` is 30A (`settings.xml:1679-1707`);
@@ -258,7 +254,6 @@ fn app_data_running_clamps_angle_i_at_default_ki_limit_like_float_out_boy_pid() 
 
 #[test]
 fn app_data_running_limits_handtest_and_flywheel_current_like_float_out_boy_loop() {
-    let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(
@@ -266,7 +261,6 @@ fn app_data_running_limits_handtest_and_flywheel_current_like_float_out_boy_loop
         Angle::from_radians(0.0),
         Angle::from_radians(0.0),
     );
-    let imu = telemetry.imu();
 
     for (mode, current_limit) in [
         (FloatOutBoyMode::Handtest, 7.0_f32),
@@ -293,7 +287,7 @@ fn app_data_running_limits_handtest_and_flywheel_current_like_float_out_boy_loop
         };
         let mut state = FloatOutBoyPackageState::new(payloads);
 
-        tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+        tick(&mut state, &telemetry, 0);
         run_stationary_imu_tick(&mut state, Angle::ZERO);
         let expected_current = current_limit * output_alpha();
 
@@ -310,7 +304,6 @@ fn app_data_running_limits_handtest_and_flywheel_current_like_float_out_boy_loop
 
 #[test]
 fn app_data_running_wheelslip_without_traction_control_smooths_current_like_float_out_boy_loop() {
-    let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(
@@ -318,7 +311,6 @@ fn app_data_running_wheelslip_without_traction_control_smooths_current_like_floa
         Angle::from_radians(0.0),
         Angle::from_radians(0.0),
     );
-    let imu = telemetry.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Running,
         FloatOutBoyMode::Normal,
@@ -338,7 +330,7 @@ fn app_data_running_wheelslip_without_traction_control_smooths_current_like_floa
             .with_setpoints(setpoints),
     );
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, 0);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 
     // Upstream RUNNING only sets `balance_current = 0` when
@@ -399,15 +391,6 @@ fn normal_algorithm_trace_fixture() -> (FirmwareTest, FloatOutBoyPackageState) {
     (telemetry, state)
 }
 
-fn tick_runtime_state(state: &mut FloatOutBoyPackageState, telemetry: &FirmwareTest, tick: u32) {
-    tick_float_out_boy_state(
-        state,
-        SystemInstant::from_ticks(tick),
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
-}
-
 fn expected_smoothed_current(state: &FloatOutBoyPackageState, setpoint_error: f32) -> f32 {
     let balance = state.balance_config_for_test();
     let sample_rate = crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE;
@@ -435,7 +418,7 @@ fn expected_smoothed_current(state: &FloatOutBoyPackageState, setpoint_error: f3
 fn app_data_normal_algorithm_trace_matches_float_out_boy_loop_order() {
     let (telemetry, mut state) = normal_algorithm_trace_fixture();
 
-    tick_runtime_state(&mut state, &telemetry, 0);
+    tick(&mut state, &telemetry, 0);
     let engaged_payloads = state.all_data_payloads();
     let engaged_ride_state = engaged_payloads.ride_state();
     // Upstream READY/NORMAL engages through `engage(d)` at
@@ -452,7 +435,7 @@ fn app_data_normal_algorithm_trace_matches_float_out_boy_loop_order() {
     assert!((engaged_payloads.setpoints().board().as_degrees() - 2.0).abs() < 0.0001);
     assert_f32_eq!(engaged_payloads.balance_current().current().as_amps(), 0.0);
 
-    tick_runtime_state(&mut state, &telemetry, 1);
+    tick(&mut state, &telemetry, 1);
     telemetry.set_clock_ticks(1);
     run_stationary_imu_tick(&mut state, Angle::from_degrees(2.0));
     let running_payloads = state.all_data_payloads();
@@ -502,8 +485,8 @@ fn app_data_input_tilt_changes_final_motor_current_with_source_cadence() {
         ));
     });
 
-    tick_runtime_state(&mut state, &telemetry, 0);
-    tick_runtime_state(&mut state, &telemetry, 1);
+    tick(&mut state, &telemetry, 0);
+    tick(&mut state, &telemetry, 1);
     telemetry.set_clock_ticks(1);
     run_stationary_imu_tick(&mut state, Angle::from_degrees(2.0));
     let payloads = state.all_data_payloads();

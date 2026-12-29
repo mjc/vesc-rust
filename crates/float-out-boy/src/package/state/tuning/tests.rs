@@ -1,43 +1,22 @@
 use super::{
     FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET,
-    edit_full_res_runtime_tune, tune_angle_from, tune_booster_current, tune_brake_gain,
-    tune_torque_tilt_strength,
+    edit_booster_tune, edit_full_res_runtime_tune,
 };
 use crate::config::FloatOutBoyConfigImage;
-use vescpkg_rs::{Angle, Current, MotorCurrent, PidScale, RateCurrentGain, WireByte};
+use vescpkg_rs::{Angle, Current, MotorCurrent};
 
 #[test]
-fn tune_nibble_keeps_exact_endpoints_without_primitive_conversions() {
-    assert_eq!(WireByte::low_nibble(0xF0), WireByte::new(0));
-    assert_eq!(WireByte::high_nibble(0xF0), WireByte::new(15));
-    assert_eq!(
-        tune_angle_from(WireByte::new(0), Angle::from_degrees(5.0)),
-        Angle::from_degrees(5.0),
-    );
-    assert_eq!(
-        tune_angle_from(WireByte::new(15), Angle::from_degrees(5.0)),
-        Angle::from_degrees(20.0),
-    );
-    assert_eq!(
-        tune_booster_current(WireByte::new(0)),
-        MotorCurrent::new(Current::ZERO),
-    );
-    assert_eq!(
-        tune_booster_current(WireByte::new(15)),
-        MotorCurrent::new(Current::from_amps(38.0)),
-    );
-    assert_eq!(
-        WireByte::new(9).divided(10.0, 0.0, RateCurrentGain::new),
-        RateCurrentGain::new(9.0 / 10.0),
-    );
-    assert_eq!(
-        tune_torque_tilt_strength(WireByte::new(9)),
-        PidScale::new((9.0 / 10.0) * 0.3),
-    );
-    assert_eq!(
-        tune_brake_gain(WireByte::new(6)),
-        PidScale::new((6.0 + 1.0) / 10.0),
-    );
+fn booster_tune_decodes_both_nibble_endpoints() {
+    let mut config = FloatOutBoyConfigImage::defaults();
+    for (byte, degrees, amps) in [(0, 5.0, 0.0), (255, 20.0, 38.0)] {
+        assert!(edit_booster_tune(&mut config.editor(), &[byte; 4]));
+        let balance = config.balance();
+        assert_eq!(balance.booster_angle(), Angle::from_degrees(degrees));
+        assert_eq!(
+            balance.booster_current(),
+            MotorCurrent::new(Current::from_amps(amps))
+        );
+    }
 }
 
 fn full_res_payload(words: [u16; 34]) -> [u8; FULL_RES_RUNTIME_TUNE_LEN] {

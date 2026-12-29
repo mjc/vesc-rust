@@ -1,7 +1,6 @@
 use super::super::test_support::{
-    FloatOutBoyConfigTestBytes, FloatOutBoyFirmwareTestExt, output_alpha, run_stationary_imu_tick,
-    sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
-    tick_float_out_boy_state_and_handle_packet,
+    FloatOutBoyFirmwareTestExt, edit_config, output_alpha, run_stationary_imu_tick,
+    sample_all_data_payloads_with_ride_state, send, tick,
 };
 use super::FloatOutBoyPackageState;
 use crate::protocol::{
@@ -13,28 +12,6 @@ use crate::protocol::{
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::types::*;
-
-#[test]
-fn float_out_boy_run_states_map_to_shared_motor_control_states() {
-    use crate::package::motor_control::MotorControlRunState;
-
-    assert_eq!(
-        MotorControlRunState::from(FloatOutBoyRunState::Disabled),
-        MotorControlRunState::Disabled
-    );
-    assert_eq!(
-        MotorControlRunState::from(FloatOutBoyRunState::Startup),
-        MotorControlRunState::Idle
-    );
-    assert_eq!(
-        MotorControlRunState::from(FloatOutBoyRunState::Ready),
-        MotorControlRunState::Idle
-    );
-    assert_eq!(
-        MotorControlRunState::from(FloatOutBoyRunState::Running),
-        MotorControlRunState::Running
-    );
-}
 
 #[test]
 fn requested_current_applies_like_float_out_boy_motor_control() {
@@ -60,7 +37,6 @@ fn requested_current_applies_like_float_out_boy_motor_control() {
 #[test]
 fn unified_remote_move_drives_the_ready_motor_path_through_typed_torque() {
     let firmware = FirmwareTest::new().with_zero_motor();
-    let imu = firmware.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
@@ -71,18 +47,17 @@ fn unified_remote_move_drives_the_ready_motor_path_through_typed_torque() {
         FloatOutBoyFootpadState::None,
     ));
     let mut state = FloatOutBoyPackageState::new(payloads);
-    let command_time = SystemInstant::from_ticks(30_001);
 
-    assert!(tick_float_out_boy_state_and_handle_packet(
+    tick(&mut state, &firmware, 30_001);
+    assert!(send(
         &mut state,
-        command_time,
-        &firmware.telemetry(),
-        &imu,
+        &firmware,
+        30_001,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::Remote.id(),
-            127,
-        ],
+            127
+        ]
     ));
     assert_eq!(
         state.remote_move_target_for_test(),
@@ -118,7 +93,6 @@ fn unified_remote_move_drives_the_ready_motor_path_through_typed_torque() {
 fn ready_remote_move_never_interleaves_braking_at_asymmetric_imu_and_main_rates() {
     let firmware = FirmwareTest::new().with_zero_motor();
     firmware.set_imu_ready(true);
-    let imu = firmware.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
@@ -133,16 +107,16 @@ fn ready_remote_move_never_interleaves_braking_at_asymmetric_imu_and_main_rates(
     state.initialize_time_epochs(SystemInstant::from_ticks(1));
 
     // Send a READY remote move command at 30_001 ticks (past 2 s disengage grace).
-    assert!(tick_float_out_boy_state_and_handle_packet(
+    tick(&mut state, &firmware, 30_001);
+    assert!(send(
         &mut state,
-        SystemInstant::from_ticks(30_001),
-        &firmware.telemetry(),
-        &imu,
+        &firmware,
+        30_001,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::Remote.id(),
-            127,
-        ],
+            127
+        ]
     ));
 
     // Simulate 10 IMU callbacks at ~833 Hz (1.2 ms = 12 ticks) without intervening
@@ -208,7 +182,6 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
 
 #[test]
 fn running_limits_normal_current_from_motor_config_like_float_out_boy_loop() {
-    let lifecycle = SystemInstant::from_ticks(0);
     for (motor_current, current_limit) in [(1.0_f32, 3.0_f32), (-1.0_f32, -2.0_f32)] {
         let expected_current = current_limit * output_alpha();
         let telemetry = FirmwareTest::new()
@@ -229,7 +202,6 @@ fn running_limits_normal_current_from_motor_config_like_float_out_boy_loop() {
             Angle::from_radians(0.0),
             Angle::from_radians(0.0),
         );
-        let imu = telemetry.imu();
         let payloads = sample_all_data_payloads_with_ride_state(
             FloatOutBoyRunState::Running,
             FloatOutBoyMode::Normal,
@@ -256,22 +228,18 @@ fn running_limits_normal_current_from_motor_config_like_float_out_boy_loop() {
                 .with_setpoints(setpoints)
                 .with_booster_torque(crate::motor_torque::MotorTorque::from_newton_meters(0.0)),
         );
-        let mut config = *state.serialized_config();
-        config.edit_float_out_boy_config(|config| {
+        edit_config(&mut state, |config| {
             assert!(config.set(
                 crate::config::FloatOutBoyBalanceConfig::KP2_FIELD,
                 vescpkg_rs::RateCurrentGain::new(0.0)
             ));
-        });
-        config.edit_float_out_boy_config(|config| {
             assert!(config.set(
                 crate::config::FloatOutBoyBalanceConfig::KI_FIELD,
                 vescpkg_rs::IntegralCurrentGain::new(0.0)
             ));
         });
-        assert!(state.store_serialized_config(&config));
 
-        tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+        tick(&mut state, &telemetry, 0);
         run_stationary_imu_tick(&mut state, Angle::ZERO);
 
         // Upstream `motor_data_update` caches `l_current_max` and

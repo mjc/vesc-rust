@@ -276,8 +276,8 @@ vescpkg_rs::typed_field_groups! {
     /// Float Out Boy realtime motor-temperature values that are always sent.
     #[derive(Default)]
     pub struct FloatOutBoyRealtimeMotorTemperatures {
-        mosfet: MosfetTemperature => mosfet,
-        motor: MotorTemperature => motor,
+        mosfet: MosfetTemperature => mosfet => with_mosfet,
+        motor: MotorTemperature => motor => with_motor,
     }
     /// Float Out Boy runtime setpoint values sent only while running.
     #[derive(Default)]

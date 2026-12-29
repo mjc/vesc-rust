@@ -1,5 +1,5 @@
 use super::super::test_support::{
-    edit_config, sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
+    board, edit_config, sample_all_data_payloads_with_ride_state, tick,
 };
 use super::FloatOutBoyPackageState;
 use crate::protocol::{
@@ -33,37 +33,23 @@ fn configure_ready_darkride_imu(firmware: &FirmwareTest) {
 }
 
 #[test]
-fn app_data_ready_darkride_first_second_engages_without_roll_gate_like_float_out_boy() {
-    let lifecycle = SystemInstant::from_ticks(5_000);
+fn app_data_ready_darkride_engages_on_both_sides_of_roll_grace_boundary_like_float_out_boy() {
     let telemetry = FirmwareTest::new();
     configure_ready_darkride_imu(&telemetry);
-    let imu = telemetry.imu();
-    let mut state = FloatOutBoyPackageState::new(ready_darkride_payloads());
+    // READY darkride ignores roll during the first second after disengage,
+    // then engages with an upside-down roll after the grace period.
+    for (ticks, boundary) in [(5_000, "inside grace"), (10_001, "after grace")] {
+        let mut state = FloatOutBoyPackageState::new(ready_darkride_payloads());
+        tick(&mut state, &telemetry, ticks);
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
-
-    let ride_state = state.all_data_payloads().ride_state();
-    // Upstream READY darkride ignores roll during the first second after
-    // disengage at `third_party/float-out-boy/src/main.c:1038-1054`.
-    assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Running);
-    assert_eq!(ride_state.stop_condition(), FloatOutBoyStopCondition::None);
-}
-
-#[test]
-fn app_data_ready_darkride_after_grace_engages_with_upside_down_roll_like_float_out_boy() {
-    let lifecycle = SystemInstant::from_ticks(10_001);
-    let telemetry = FirmwareTest::new();
-    configure_ready_darkride_imu(&telemetry);
-    let imu = telemetry.imu();
-    let mut state = FloatOutBoyPackageState::new(ready_darkride_payloads());
-
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
-
-    let ride_state = state.all_data_payloads().ride_state();
-    // Upstream READY darkride engages after one second when roll is near
-    // upside-down at `third_party/float-out-boy/src/main.c:1038-1054`.
-    assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Running);
-    assert_eq!(ride_state.stop_condition(), FloatOutBoyStopCondition::None);
+        let ride_state = state.all_data_payloads().ride_state();
+        assert_eq!(
+            ride_state.run_state(),
+            FloatOutBoyRunState::Running,
+            "{boundary}"
+        );
+        assert_eq!(ride_state.stop_condition(), FloatOutBoyStopCondition::None);
+    }
 }
 
 #[test]
@@ -79,12 +65,7 @@ fn app_data_ready_darkride_reverse_stop_blocks_first_second_even_upside_down() {
     );
 
     let mut within_grace = FloatOutBoyPackageState::new(payloads);
-    tick_float_out_boy_state(
-        &mut within_grace,
-        SystemInstant::from_ticks(5_000),
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut within_grace, &telemetry, 5_000);
     let within_ride_state = within_grace.all_data_payloads().ride_state();
     assert_eq!(within_ride_state.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(
@@ -93,12 +74,7 @@ fn app_data_ready_darkride_reverse_stop_blocks_first_second_even_upside_down() {
     );
 
     let mut after_grace = FloatOutBoyPackageState::new(payloads);
-    tick_float_out_boy_state(
-        &mut after_grace,
-        SystemInstant::from_ticks(10_001),
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut after_grace, &telemetry, 10_001);
     let after_ride_state = after_grace.all_data_payloads().ride_state();
     assert_eq!(after_ride_state.run_state(), FloatOutBoyRunState::Running);
     assert_eq!(
@@ -112,7 +88,6 @@ fn ready_darkride_disables_and_alerts_after_ten_seconds_like_float_out_boy() {
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(Angle::from_degrees(90.0), Angle::ZERO, Angle::ZERO);
-    let imu = telemetry.imu();
 
     for (ticks, expected_darkride, expected_first_high) in [
         (100_000, FloatOutBoyDarkRideState::Active, None),
@@ -125,12 +100,7 @@ fn ready_darkride_disables_and_alerts_after_ten_seconds_like_float_out_boy() {
         ));
         state.apply_config_runtime_state();
 
-        tick_float_out_boy_state(
-            &mut state,
-            SystemInstant::from_ticks(ticks),
-            &telemetry.telemetry(),
-            &imu,
-        );
+        tick(&mut state, &telemetry, ticks);
 
         let ride_state = state.all_data_payloads().ride_state();
         assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
@@ -150,21 +120,13 @@ fn ready_darkride_timeout_prevents_same_tick_reactivation_like_float_out_boy() {
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(Angle::from_degrees(151.0), Angle::ZERO, Angle::ZERO);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     edit_config(&mut state, |config| {
         assert!(config.set(crate::config::FloatOutBoyFaultConfig::DARKRIDE_FIELD, true));
     });
     state.darkride.enable_for_test();
 
-    tick_float_out_boy_state(
-        &mut state,
-        SystemInstant::from_ticks(100_001),
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut state, &telemetry, 100_001);
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);

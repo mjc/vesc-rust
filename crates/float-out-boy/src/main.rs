@@ -77,12 +77,12 @@ macro_rules! assert_f32_ne {
 mod balance;
 mod beeper;
 mod config;
-pub mod extensions;
-pub use protocol::{FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRunState};
-pub mod leds;
+mod extensions;
+use protocol::{FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRunState};
+mod leds;
 mod motor_torque;
-pub mod package;
-pub mod protocol;
+mod package;
+mod protocol;
 #[cfg(test)]
 mod refloat;
 

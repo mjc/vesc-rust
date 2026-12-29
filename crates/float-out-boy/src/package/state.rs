@@ -72,7 +72,7 @@ mod tuning_tests;
 pub(in crate::package) use alerts::{ALERTS_RESPONSE_CAPACITY, encode_alerts_list};
 use config_storage::DeferredConfigPersistence;
 #[cfg(test)]
-pub(in crate::package) use config_storage::{FirmwareImuMigration, FloatOutBoyConfigLoadOutcome};
+pub(in crate::package) use config_storage::FloatOutBoyConfigLoadOutcome;
 pub(in crate::package) use config_storage::{
     FloatOutBoyPersistedConfig, load_persisted_config, migrate_legacy_firmware_imu_settings,
     store_persisted_config,
@@ -97,10 +97,7 @@ use remote_control::RemoteControlState;
 pub(in crate::package) use remote_control::{ControllerInputSnapshot, ControllerInputSource};
 use reverse_stop::ReverseStop;
 use ride_modifiers::{RideModifierInput, RideModifierState};
-use transition::{
-    FloatOutBoyStateTransitionAction, FloatOutBoyStateTransitionEffect,
-    FloatOutBoyStateTransitionInput, float_out_boy_state_transition,
-};
+use transition::{FloatOutBoyStateTransition, apply_float_out_boy_transition};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct BeeperRuntimeFlags {
@@ -272,30 +269,12 @@ fn imu_recovery_requires_a_fresh_check_and_grace_after_the_last_timeout() {
     assert!(tracker.data_settled(at(7_002)));
 }
 
-#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct TestDiagnostics {
+    #[cfg(test)]
     config_load_outcome: FloatOutBoyConfigLoadOutcome,
-    firmware_imu_migration: FirmwareImuMigration,
+    #[cfg(test)]
     firmware_version: Option<FirmwareVersion>,
-}
-
-#[cfg(test)]
-impl TestDiagnostics {
-    fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[cfg(not(test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TestDiagnostics;
-
-#[cfg(not(test))]
-impl TestDiagnostics {
-    const fn new() -> Self {
-        Self
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -436,7 +415,7 @@ impl FloatOutBoyPackageState {
             motor_temperature: MotorTemperature::default(),
             aux_initial_odometer: None,
             internal_leds: internal_leds::InternalLedSharedState::default(),
-            diagnostics: TestDiagnostics::new(),
+            diagnostics: TestDiagnostics::default(),
         })
     }
 
@@ -677,7 +656,7 @@ impl FloatOutBoyPackageState {
         // the serialized config as source of truth until full `Data` parity.
         self.motor_control.apply(
             motor,
-            run_state.into(),
+            run_state,
             self.motor_kinematics.motion.smoothed_abs_erpm(),
             system_time_ticks,
             self.serialized_config.motor_control().parking_brake_mode(),
@@ -1294,16 +1273,6 @@ impl FloatOutBoyPackageState {
             true
         } else {
             false
-        }
-    }
-}
-
-impl From<FloatOutBoyRunState> for super::motor_control::MotorControlRunState {
-    fn from(state: FloatOutBoyRunState) -> Self {
-        match state {
-            FloatOutBoyRunState::Disabled => Self::Disabled,
-            FloatOutBoyRunState::Running => Self::Running,
-            FloatOutBoyRunState::Startup | FloatOutBoyRunState::Ready => Self::Idle,
         }
     }
 }

@@ -17,6 +17,7 @@ mod startup;
 mod state;
 mod threads;
 
+#[cfg(test)]
 pub use self::custom_config::FloatOutBoyCustomConfig;
 pub use self::state::FloatOutBoyPackageState;
 #[cfg(test)]

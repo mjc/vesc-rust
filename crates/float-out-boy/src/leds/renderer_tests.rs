@@ -1,4 +1,4 @@
-use super::{FloatOutBoyLedColor, FloatOutBoyLedColorOrder, FloatOutBoyLedPixel, pow_unit};
+use super::{FloatOutBoyLedColor, FloatOutBoyLedColorOrder, FloatOutBoyLedPixel};
 use vescpkg_rs::Ratio;
 
 fn bar_solid(color: FloatOutBoyLedColor) -> super::FloatOutBoyLedBarConfig {
@@ -53,6 +53,22 @@ fn ride_only(ride: super::FloatOutBoyLedUpdate) -> super::FloatOutBoyLedUpdate {
     }
 }
 
+fn renderer_with_strip_count(
+    config: super::FloatOutBoyLedsConfig,
+    status_count: u8,
+    front_count: u8,
+    rear_count: u8,
+) -> super::FloatOutBoyLedRenderer {
+    let hardware = crate::leds::FloatOutBoyHardwareLedsConfig {
+        mode: crate::leds::FloatOutBoyLedMode::Internal,
+        status: strip_first(status_count),
+        front: strip_first(front_count),
+        rear: strip_first(rear_count),
+        ..Default::default()
+    };
+    super::FloatOutBoyLedRenderer::new(hardware, config, 0.0)
+}
+
 #[test]
 fn hue_pixels_match_the_libm_power_reference_for_every_byte() {
     for hue in 0_u8..=u8::MAX {
@@ -81,21 +97,6 @@ fn hue_pixels_match_the_libm_power_reference_for_every_byte() {
         );
         assert_eq!(super::refloat_hue_to_pixel(hue), expected, "hue={hue}");
     }
-}
-
-#[test]
-fn pow_unit_preserves_subnormal_base_exponents() {
-    for base in [f32::from_bits(0x0040_0000), f32::from_bits(1)] {
-        let actual = pow_unit(base, 0.5);
-        let expected = vescpkg_rs::pow(base, 0.5);
-        assert!(actual > 0.0);
-        assert!(
-            (actual / expected - 1.0).abs() < 0.001,
-            "base={base:?} actual={actual:?} expected={expected:?}"
-        );
-    }
-
-    assert_eq!(pow_unit(f32::from_bits(1), 2.2).to_bits(), 0);
 }
 
 #[test]
@@ -850,7 +851,8 @@ fn front_rear_bar_selection_matches_refloat_direction_roles() {
             (FloatOutBoyLedColor::Red, FloatOutBoyLedColor::WhiteRgb),
         ),
     ] {
-        let (front, rear) = super::select_front_rear_bars(config, headlights_on, direction_forward);
+        let polarity = super::HeadlightPolarity::from_flags(headlights_on, direction_forward);
+        let (front, rear) = super::select_front_rear_bars_ref(&config, polarity);
         assert_eq!(
             (front.primary_color, rear.primary_color),
             expected,
@@ -870,14 +872,6 @@ fn front_rear_renderer_composes_headlight_and_direction_transitions() {
         rear: bar_solid(FloatOutBoyLedColor::Green),
         ..Default::default()
     };
-    let strip = strip_first(3);
-    let hardware = crate::leds::FloatOutBoyHardwareLedsConfig {
-        mode: crate::leds::FloatOutBoyLedMode::Internal,
-        status: strip,
-        front: strip,
-        rear: strip,
-        ..Default::default()
-    };
     let input = |run_state, distance| super::FloatOutBoyLedUpdate {
         run_state,
         pitch_degrees: 1.0,
@@ -892,7 +886,7 @@ fn front_rear_renderer_composes_headlight_and_direction_transitions() {
             .unwrap_or_default()
     };
 
-    let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
+    let mut renderer = renderer_with_strip_count(config, 3, 3, 3);
     for tick in 1..=10 {
         renderer.update(
             config,
@@ -926,7 +920,7 @@ fn front_rear_renderer_composes_headlight_and_direction_transitions() {
     assert_eq!(first(&renderer.front), [0xff, 0, 0, 0]);
     assert_eq!(first(&renderer.rear), [0xff, 0xff, 0xff, 0]);
 
-    let mut cancelled = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
+    let mut cancelled = renderer_with_strip_count(config, 3, 3, 3);
     for tick in 1..=10 {
         cancelled.update(
             config,
@@ -971,11 +965,6 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
         status_idle: bar_solid(FloatOutBoyLedColor::Blue),
         ..Default::default()
     };
-    let hardware = crate::leds::FloatOutBoyHardwareLedsConfig {
-        mode: crate::leds::FloatOutBoyLedMode::Internal,
-        status: strip_first(5),
-        ..Default::default()
-    };
     let input = |footpad, duty_cycle, motor_current_saturation, battery_current_saturation| {
         super::FloatOutBoyLedUpdate {
             run_state: crate::FloatOutBoyRunState::Running,
@@ -998,7 +987,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
         })
     };
 
-    let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
+    let mut renderer = renderer_with_strip_count(config, 5, 0, 0);
     for tick in 1..=10 {
         renderer.update(
             config,
@@ -1035,7 +1024,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
         ]
     );
 
-    renderer.start_confirmation(17.0 / 30.0);
+    renderer.force_confirmation(17.0 / 30.0);
     renderer.update(
         config,
         input(crate::FloatOutBoyFootpadState::Both, 0.0, 0.0, 0.0),
@@ -1052,7 +1041,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
         ]
     );
 
-    let mut motor_current = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
+    let mut motor_current = renderer_with_strip_count(config, 5, 0, 0);
     for tick in 1..=10 {
         motor_current.update(
             config,
@@ -1071,7 +1060,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
         ]
     );
 
-    let mut battery_current = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
+    let mut battery_current = renderer_with_strip_count(config, 5, 0, 0);
     for tick in 1..=10 {
         battery_current.update(
             config,
@@ -1108,11 +1097,6 @@ fn composed_status_idle_and_sensor_fade_follow_source_order() {
         },
         ..Default::default()
     };
-    let hardware = crate::leds::FloatOutBoyHardwareLedsConfig {
-        mode: crate::leds::FloatOutBoyLedMode::Internal,
-        status: strip_first(2),
-        ..Default::default()
-    };
     let frame = super::FloatOutBoyLedUpdate {
         run_state: crate::FloatOutBoyRunState::Ready,
         battery_level: 1.0,
@@ -1125,7 +1109,7 @@ fn composed_status_idle_and_sensor_fade_follow_source_order() {
             .map(|pixel| pixel.channels)
             .unwrap_or_default()
     };
-    let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
+    let mut renderer = renderer_with_strip_count(config, 2, 0, 0);
 
     renderer.update(config, frame, 1.0);
     assert_eq!(pixel(&renderer), [1, 1, 1, 0]);
@@ -1168,13 +1152,6 @@ fn lifted_status_blends_onto_front_then_idles_and_restores_bars() {
         status_idle: bar_solid(FloatOutBoyLedColor::Green),
         ..Default::default()
     };
-    let strip = strip_first(2);
-    let hardware = crate::leds::FloatOutBoyHardwareLedsConfig {
-        mode: crate::leds::FloatOutBoyLedMode::Internal,
-        front: strip,
-        rear: strip,
-        ..Default::default()
-    };
     let frame = |pitch_degrees| super::FloatOutBoyLedUpdate {
         run_state: crate::FloatOutBoyRunState::Ready,
         pitch_degrees,
@@ -1187,7 +1164,7 @@ fn lifted_status_blends_onto_front_then_idles_and_restores_bars() {
             .map(|pixel| pixel.channels)
             .unwrap_or_default()
     };
-    let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
+    let mut renderer = renderer_with_strip_count(config, 0, 2, 2);
 
     for tick in 1..=10 {
         renderer.update(
@@ -2112,12 +2089,12 @@ mod proptests {
             let mut frame = FloatOutBoyLedStripFrame::new(strip_cfg);
             let clamped = usize::from(strip_cfg.count.min(MAX_LED_STRIP_PIXELS_U8));
             prop_assert_eq!(
-                frame.pixel_count().as_usize(),
+                usize::from(frame.pixel_count()),
                 clamped,
                 "pixel_count must clamp raw strip count to MAX_LED_STRIP_PIXELS"
             );
             prop_assert!(
-                frame.pixel_count().as_usize() <= MAX_LED_STRIP_PIXELS,
+                usize::from(frame.pixel_count()) <= MAX_LED_STRIP_PIXELS,
                 "strip pixel count exceeded MAX_LED_STRIP_PIXELS"
             );
             prop_assert!(
@@ -2151,7 +2128,7 @@ mod proptests {
                 first_update.distance,
             );
             if trigger_confirm {
-                renderer.start_confirmation(confirm_time);
+                renderer.force_confirmation(confirm_time);
             }
             let _ = renderer.update(config, first_update, first_time);
             let _ = renderer.update(config, second_update, second_time);
@@ -2161,7 +2138,7 @@ mod proptests {
                 ("front", &mut renderer.front, hardware.front),
                 ("rear", &mut renderer.rear, hardware.rear),
             ] {
-                let len = frame.pixel_count().as_usize();
+                let len = usize::from(frame.pixel_count());
                 prop_assert!(
                     len <= MAX_LED_STRIP_PIXELS,
                     "{name} strip emitted {len} > MAX_LED_STRIP_PIXELS"
@@ -2210,7 +2187,7 @@ mod proptests {
             frame.render_disabled(fade, time);
             frame.render_confirmation(fade, progress);
 
-            let len = frame.pixel_count().as_usize();
+            let len = usize::from(frame.pixel_count());
             prop_assert!(
                 len <= MAX_LED_STRIP_PIXELS,
                 "direct strip render emitted {len} > MAX_LED_STRIP_PIXELS"

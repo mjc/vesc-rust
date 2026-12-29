@@ -1,8 +1,5 @@
 use super::*;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
-use crate::package::test_support::{
-    sample_all_data_payloads, sample_all_data_payloads_with_ride_state,
-};
+use crate::package::test_support::{board, sample_all_data_payloads, send};
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyMode,
     FloatOutBoyRunState,
@@ -94,11 +91,7 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
-    let mut state =
-        crate::package::FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-            FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::Normal,
-        ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let packet = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::ChargingState.id(),
@@ -109,14 +102,7 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
         0,
         123,
     ];
-    let mut now = || SystemInstant::from_ticks(10_000);
-    let mut discard = |_bytes: &[u8]| true;
-    assert!(state.dispatch_app_data_packet(
-        &telemetry.telemetry(),
-        &mut now,
-        &mut discard,
-        &packet,
-    ));
+    assert!(send(&mut state, &telemetry, 10_000, &packet));
 
     state.refresh_main_loop_runtime_state(
         &telemetry.telemetry(),

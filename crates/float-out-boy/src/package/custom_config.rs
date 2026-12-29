@@ -76,12 +76,12 @@ pub(super) fn finish_config_change(
             context.with_effects(|effects| super::state::store_persisted_config(effects, &config));
         (token, stored)
     });
-    let migration = context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+    context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
     context.with_state_mut(|state| {
         if let Some((token, stored)) = written {
             state.finish_config_persistence(token, stored, now());
         }
-        state.finish_configure_active(migration);
+        state.alert_after_configure();
     });
 }
 

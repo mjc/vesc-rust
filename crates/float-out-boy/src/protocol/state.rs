@@ -52,51 +52,22 @@ pub enum FloatOutBoyDarkRideState {
     Active,
 }
 
-/// Float-backed domain quantity whose sign can be flipped without integer overflow.
-pub(crate) trait DarkRideSigned: Copy {
-    fn negate(self) -> Self;
-}
-
-impl DarkRideSigned for vescpkg_rs::Angle {
-    #[inline]
-    fn negate(self) -> Self {
-        -self
-    }
-}
-
-impl DarkRideSigned for vescpkg_rs::AngularVelocity {
-    #[inline]
-    fn negate(self) -> Self {
-        -self
-    }
-}
-
-impl DarkRideSigned for vescpkg_rs::MotorCurrent {
-    #[inline]
-    fn negate(self) -> Self {
-        -self
-    }
-}
-
 impl FloatOutBoyDarkRideState {
     /// Return whether darkride/upside-down mode is active.
     #[inline]
     #[must_use]
     pub const fn is_active(self) -> bool {
-        match self {
-            Self::Upright => false,
-            Self::Active => true,
-        }
+        matches!(self, Self::Active)
     }
 
     /// Negate `value` when darkride is active, leaving upright values unchanged.
     #[inline]
     #[must_use]
-    pub(crate) fn apply_sign<T: DarkRideSigned>(self, value: T) -> T {
-        match self {
-            Self::Upright => value,
-            Self::Active => value.negate(),
-        }
+    pub(crate) fn apply_sign<T>(self, value: T) -> T
+    where
+        T: core::ops::Neg<Output = T>,
+    {
+        if self.is_active() { value.neg() } else { value }
     }
 }
 

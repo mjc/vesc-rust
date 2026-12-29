@@ -1,9 +1,8 @@
 use super::FloatOutBoyAppData;
 use crate::package::FloatOutBoyPackageState;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
 use crate::package::test_support::{
-    default_float_out_boy_config_bytes, editable_config_from_state, sample_all_data_payloads,
-    sample_all_data_payloads_with_ride_state,
+    board, default_float_out_boy_config_bytes, editable_config_from_state,
+    sample_all_data_payloads, send,
 };
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataMode, FloatOutBoyAppDataCommand,
@@ -20,17 +19,12 @@ fn handle_packet(
     telemetry: &impl vescpkg_rs::MotorTelemetry,
     packet: AppDataPacket<'_>,
 ) -> bool {
-    let mut now = || now;
-    crate::package::test_support::dispatch_app_data_with_telemetry(
-        state,
-        telemetry,
-        &mut now,
-        &mut |bytes| {
-            sent.push(Vec::from(bytes));
-            true
-        },
-        packet.as_bytes(),
-    )
+    let (handled, reply) =
+        crate::package::test_support::dispatch(state, telemetry, &mut || now, packet.as_bytes());
+    if let Some(bytes) = reply.as_bytes() {
+        sent.push(bytes.to_vec());
+    }
+    handled
 }
 
 fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
@@ -42,7 +36,7 @@ fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
 #[test]
 fn app_data_callback_logs_exact_truncated_header_lengths_before_dispatch() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut context = TestCallbackContext::new(&mut state);
 
     for (packet, expected) in [
@@ -82,7 +76,7 @@ fn malformed_payloads_log_the_full_packet_length_without_touching_state() {
         (Command::Flywheel, 7),
     ] {
         let firmware = FirmwareTest::new();
-        let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+        let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
         let mut context = TestCallbackContext::new(&mut state);
         let mut packet = std::vec![0; len];
         packet[..2].copy_from_slice(&[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command.id()]);
@@ -97,7 +91,7 @@ fn malformed_payloads_log_the_full_packet_length_without_touching_state() {
 #[test]
 fn recorder_responses_and_reserved_debug_are_rejected_without_state_access() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut context = TestCallbackContext::new(&mut state);
 
     for command in [
@@ -121,7 +115,7 @@ fn recorder_responses_and_reserved_debug_are_rejected_without_state_access() {
 fn handler_rejects_empty_and_sends_valid_packets() {
     let app_data = SystemInstant::from_ticks(0);
     let mut sent = Vec::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
 
     let telemetry = FirmwareTest::new();
     let empty_packet = AppDataPacket::from_bytes(&[]);
@@ -183,7 +177,7 @@ fn app_data_callback_rejects_malformed_legacy_realtime_data_requests() {
     let app_data = SystemInstant::from_ticks(0);
     let mut sent = Vec::new();
     let telemetry = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
 
     for request in [
         &[][..],
@@ -203,66 +197,39 @@ fn app_data_callback_rejects_malformed_legacy_realtime_data_requests() {
 
 #[test]
 fn app_data_callback_routes_unified_remote_without_reply_and_rejects_removed_rc_move() {
-    let mut sent = Vec::new();
     let telemetry = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
-    let now = SystemInstant::from_ticks(30_001);
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let command = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::Remote.id(),
         127,
     ];
 
-    assert!(handle_packet(
-        &mut state,
-        now,
-        &mut sent,
-        &telemetry.telemetry(),
-        AppDataPacket::from_bytes(&command),
-    ));
+    assert!(send(&mut state, &telemetry, 30_001, &command));
     assert_eq!(
         state.remote_input_for_test(),
         SignedRatio::from_ratio_const(1.0)
     );
-    assert!(sent.is_empty(), "unexpected packets: {sent:?}");
-
-    assert!(!handle_packet(
+    assert!(!send(
         &mut state,
-        now,
-        &mut sent,
-        &telemetry.telemetry(),
-        AppDataPacket::from_bytes(&[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, 7, 1, 40, 2, 42]),
+        &telemetry,
+        30_001,
+        &[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, 7, 1, 40, 2, 42],
     ));
-    assert!(sent.is_empty(), "unexpected packets: {sent:?}");
 }
 
 #[test]
 fn app_data_callback_dispatches_without_main_loop_refresh_like_float_out_boy() {
-    let app_data = SystemInstant::from_ticks(0);
-    let mut sent = Vec::new();
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
 
     let request = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         0,
     ];
-    let packet = AppDataPacket::from_bytes(&request);
-    assert!(handle_packet(
-        &mut state,
-        app_data,
-        &mut sent,
-        &telemetry.telemetry(),
-        packet,
-    ));
+    assert!(send(&mut state, &telemetry, 0, &request,));
 
     // Upstream `on_command_received` only dispatches app commands at
     // `third_party/float-out-boy/src/main.c:2143-2225`; READY engage and
@@ -274,10 +241,7 @@ fn app_data_callback_dispatches_without_main_loop_refresh_like_float_out_boy() {
 }
 
 fn assert_real_config_restore_context() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
     let persisted = editable_config_from_state(&state);
     state.replace_serialized_config_for_test(&crate::config::FloatOutBoyConfigImage::defaults());
@@ -290,10 +254,7 @@ fn assert_real_config_restore_context() {
 }
 
 fn assert_real_config_save_context(firmware: &FirmwareTest) {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.initialize_time_epochs(SystemInstant::from_ticks(0));
     let expected = *state.serialized_config();
 
@@ -309,10 +270,7 @@ fn assert_real_config_save_context(firmware: &FirmwareTest) {
 }
 
 fn assert_real_lock_context() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
 
     let outcome = TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&[
@@ -328,10 +286,7 @@ fn assert_real_lock_context() {
 }
 
 fn assert_real_handtest_restore_context() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
     assert!(matches!(
         state.prepare_handtest_command(&[1]),
@@ -350,10 +305,7 @@ fn assert_real_handtest_restore_context() {
 }
 
 fn assert_real_flywheel_restore_context() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
     assert!(matches!(
         state.prepare_flywheel_command(&[0x81, 90, 50, 30, 20, 1]),
@@ -452,10 +404,7 @@ fn tune_application_uses_one_state_phase() {
             0xF2,
         ],
     ];
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut expected = state.clone();
     let mut sent = Vec::new();
     for packet in packets {
@@ -486,7 +435,7 @@ fn app_data_callback_encodes_alerts_list_in_single_state_phase() {
     let firmware = FirmwareTest::new().with_firmware_fault(vescpkg_rs::FirmwareFault::Active(
         vescpkg_rs::FirmwareFaultId::OverTemperatureFet,
     ));
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     state.refresh_runtime_state(
         &firmware.telemetry(),
         &firmware.imu(),
@@ -559,7 +508,7 @@ fn phased_query_test_firmware() -> FirmwareTest {
 #[test]
 fn query_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
     let firmware = phased_query_test_firmware();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut expected = state.clone();
 
     let mut selected_with_gnss = vec![
@@ -625,12 +574,12 @@ fn query_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
 #[test]
 fn lcm_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
     let firmware = phased_query_test_firmware();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     state.set_lcm_hardware_mode_for_test(crate::leds::FloatOutBoyLedMode::External);
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::LcmLightCtrl.id(),
@@ -687,7 +636,7 @@ fn query_app_data_early_rejections_and_fault_fast_path_skip_state_lock() {
         vescpkg_rs::FirmwareFaultId::AbsoluteOverCurrent,
     ));
     firmware.set_gnss_available(false);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut context = TestCallbackContext::new(&mut state);
 
     let outcome = context.app_data::<FloatOutBoyAppData>(&[
@@ -732,7 +681,7 @@ fn query_app_data_early_rejections_and_fault_fast_path_skip_state_lock() {
 #[test]
 fn recorder_reports_missing_request_fields_and_unavailable_storage() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let assert_rejected = |state: &mut FloatOutBoyPackageState, payload: &[u8], message: &str| {
         let mut request = std::vec![
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -762,7 +711,7 @@ fn recorder_reports_missing_request_fields_and_unavailable_storage() {
 
 #[test]
 fn data_recorder_status_reply_preserves_wire_bytes() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let request = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::DataRecord.id(),
@@ -778,7 +727,7 @@ fn data_recorder_status_reply_preserves_wire_bytes() {
 
 #[test]
 fn data_recorder_callback_preserves_header_and_paged_data() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut context = TestCallbackContext::new(&mut state);
     let mut enable = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -856,7 +805,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
 #[test]
 fn data_recorder_callback_suppresses_empty_and_unavailable_replies() {
     for unavailable in [false, true] {
-        let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+        let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
         if unavailable {
             state.stop_data_recorder();
         }

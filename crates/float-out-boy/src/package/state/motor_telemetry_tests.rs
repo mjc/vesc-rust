@@ -1,9 +1,9 @@
 use super::FloatOutBoyPackageState;
 use crate::motor_torque::REFLOAT_COMPAT_TORQUE_CONSTANT;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
 use crate::package::test_support::{
     run_stationary_imu_tick, sample_all_data_payloads, sample_all_data_payloads_with_ride_state,
 };
+use crate::package::test_support::{send, send_app_data_reply};
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataMode, FloatOutBoyAllDataPayloads,
     FloatOutBoyAppDataCommand, FloatOutBoyDarkRideState, FloatOutBoyFootpadSample,
@@ -37,26 +37,17 @@ fn handle_all_data_mode(
     telemetry: &impl vescpkg_rs::MotorTelemetry,
     mode: u8,
 ) -> Option<Vec<u8>> {
-    let mut packet = None;
-    let mut now = || now;
-    let mut reply = |bytes: &[u8]| {
-        packet = Some(Vec::from(bytes));
-        true
-    };
-
-    state
-        .dispatch_app_data_packet(
-            telemetry,
-            &mut now,
-            &mut reply,
-            &[
-                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                FloatOutBoyAppDataCommand::GetAllData.id(),
-                mode,
-            ],
-        )
-        .then_some(packet)
-        .flatten()
+    let (handled, reply) = send_app_data_reply(
+        state,
+        telemetry,
+        now,
+        &[
+            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+            FloatOutBoyAppDataCommand::GetAllData.id(),
+            mode,
+        ],
+    );
+    (handled && !reply.is_empty()).then_some(reply)
 }
 
 #[test]
@@ -346,22 +337,16 @@ fn realtime_voltage_and_temperatures_refresh_from_motor_telemetry() {
     );
     let telemetry = bindings.telemetry();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut packet = Vec::new();
-    let mut now = || now;
-    let mut reply = |bytes: &[u8]| {
-        packet.extend_from_slice(bytes);
-        true
-    };
-
-    assert!(state.dispatch_app_data_packet(
+    let (handled, packet) = send_app_data_reply(
+        &mut state,
         &telemetry,
-        &mut now,
-        &mut reply,
+        now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
         ],
-    ));
+    );
+    assert!(handled);
     // Float Out Boy writes realtime values as float16 at `third_party/float-out-boy/src/main.c:1943-1954`
     // using `buffer_append_float16_auto` from `third_party/float-out-boy/src/conf/buffer.c:143-145`.
     assert_eq!(packet.len(), 59);
@@ -417,17 +402,14 @@ fn darkride_traction_loss_refreshes_like_float_out_boy_loop() {
 
     state.refresh_runtime_state(&telemetry, &imu, now);
     let expected_wheelslip_ticks = now;
-    let mut now = || now;
-    let mut discard = |_bytes: &[u8]| true;
-    assert!(state.dispatch_app_data_packet_with_runtime(
-        &telemetry,
-        &imu,
-        &mut now,
-        &mut discard,
+    assert!(send(
+        &mut state,
+        &firmware,
+        now.as_ticks(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        ],
+            FloatOutBoyAppDataCommand::RealtimeDataInternal.id()
+        ]
     ));
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 

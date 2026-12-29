@@ -1,10 +1,10 @@
 use super::*;
 use crate::motor_torque::REFLOAT_COMPAT_TORQUE_CONSTANT;
 use crate::package::imu_callback::FloatOutBoyImuRead;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
+use crate::package::test_support::{board, send};
 use crate::package::test_support::{
     collect_beeper_ticks, output_alpha, run_stationary_imu_tick,
-    sample_all_data_payloads_with_ride_state, stationary_imu_sample, tick_float_out_boy_state,
+    sample_all_data_payloads_with_ride_state, stationary_imu_sample, tick,
 };
 use crate::protocol::{FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyRideState};
 use vescpkg_rs::WireByte;
@@ -20,22 +20,29 @@ fn send_flywheel(
     telemetry: &impl vescpkg_rs::MotorTelemetry,
     packet: &[u8],
 ) -> bool {
-    state.dispatch_app_data_packet(
+    crate::package::test_support::dispatch(
+        state,
         telemetry,
         &mut || {
             vescpkg_rs::test_support::with_firmware_effects(|effects| {
                 effects.firmware().clock().now()
             })
         },
-        &mut |_bytes| true,
         packet,
     )
+    .0
 }
 
 fn ready_at(pitch: Angle, roll: Angle) -> FloatOutBoyAllDataPayloads {
     sample_all_data_payloads_with_ride_state(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal)
         .with_roll(roll)
         .with_pitch(pitch)
+}
+
+fn ready_board(pitch: Angle, roll: Angle) -> FloatOutBoyPackageState {
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.all_data_payloads = state.all_data_payloads.with_pitch(pitch).with_roll(roll);
+    state
 }
 
 fn flywheel_packet(payload: &[u8]) -> std::vec::Vec<u8> {
@@ -80,8 +87,8 @@ fn refresh_imu_and_finish_flywheel_restore(
     if restore {
         let loaded = firmware.with_effects(load_persisted_config);
         state.begin_restore_persisted_config(&loaded, now);
-        let migration = firmware.with_effects(migrate_legacy_firmware_imu_settings);
-        state.finish_configure_active(migration);
+        firmware.with_effects(migrate_legacy_firmware_imu_settings);
+        state.alert_after_configure();
     }
     restore
 }
@@ -105,10 +112,10 @@ fn flywheel_start_calibrates_upright_attitude_and_applies_payload_overrides() {
         Angle::from_degrees(12.0),
     ));
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_bytes| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
         &flywheel_packet(&[0x81, 90, 50, 30, 20, 1, 12]),
     ));
 
@@ -167,7 +174,7 @@ fn flywheel_start_calibrates_upright_attitude_and_applies_payload_overrides() {
 #[test]
 fn flywheel_uses_unserialized_command_values_like_float_out_boy_runtime() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     assert!(send_flywheel(
         &mut state,
         &firmware.telemetry(),
@@ -202,7 +209,7 @@ fn flywheel_uses_unserialized_command_values_like_float_out_boy_runtime() {
 #[test]
 fn flywheel_zero_override_bytes_use_typed_runtime_defaults() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
 
     assert!(send_flywheel(
         &mut state,
@@ -229,11 +236,11 @@ fn flywheel_start_rejects_first_calibration_below_seventy_degrees() {
     let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(69.0), Angle::ZERO));
     let before = state.serialized_config;
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_bytes| true,
-        &flywheel_packet(&[0x81, 0, 0, 0, 0, 1]),
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
+        &flywheel_packet(&[0x81, 0, 0, 0, 0, 1])
     ));
 
     assert_eq!(
@@ -287,8 +294,7 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
     for run_state in [FloatOutBoyRunState::Ready, FloatOutBoyRunState::Running] {
         let firmware = FirmwareTest::new();
         firmware.set_clock_ticks(42);
-        let mut state =
-            FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+        let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
         state.idle_ticks = SystemInstant::from_ticks(7);
         assert!(state.serialized_config.editor().set(
             crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
@@ -310,10 +316,10 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
         let return_step = state.runtime_tiltback_return_step();
         let balance = state.active_balance_loop_config;
 
-        assert!(state.dispatch_app_data_packet(
-            &firmware.telemetry(),
-            &mut || SystemInstant::from_ticks(99),
-            &mut |_bytes| true,
+        assert!(send(
+            &mut state,
+            &firmware,
+            99,
             &flywheel_packet(&[0x81, 90, 50, 30, 20, 1]),
         ));
         for _ in 0..900 {
@@ -322,10 +328,10 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
         assert_eq!(state.idle_ticks, SystemInstant::from_ticks(7));
         set_ride_state(&mut state, run_state);
         set_footpad(&mut state, FloatOutBoyFootpadState::None);
-        assert!(state.dispatch_app_data_packet(
-            &firmware.telemetry(),
-            &mut || SystemInstant::from_ticks(99),
-            &mut |_bytes| true,
+        assert!(send(
+            &mut state,
+            &firmware,
+            99,
             &flywheel_packet(&[0x80, 0, 0, 0, 0, 0]),
         ));
         assert_eq!(state.idle_ticks, SystemInstant::from_ticks(99));
@@ -360,18 +366,18 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
 fn rejected_forced_recalibration_restores_the_persisted_config() {
     let firmware = FirmwareTest::new();
     firmware.set_imu_ready(true);
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     assert!(state.serialized_config.editor().set(
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
         vescpkg_rs::AngleCurrentGain::new(12.0)
     ));
     let persisted = *state.serialized_config.as_bytes();
     assert!(state.store_serialized_config(&persisted));
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_bytes| true,
-        &flywheel_packet(&[0x81, 90, 50, 30, 20, 1]),
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
+        &flywheel_packet(&[0x81, 90, 50, 30, 20, 1])
     ));
     state.all_data_payloads = state
         .all_data_payloads
@@ -390,11 +396,11 @@ fn rejected_forced_recalibration_restores_the_persisted_config() {
         9.0
     );
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(2),
-        &mut |_bytes| true,
-        &flywheel_packet(&[0x82, 0, 0, 0, 0, 1]),
+    assert!(send(
+        &mut state,
+        &firmware,
+        2,
+        &flywheel_packet(&[0x82, 0, 0, 0, 0, 1])
     ));
 
     assert_eq!(
@@ -419,11 +425,11 @@ fn flywheel_runtime_applies_calibrated_pitch_and_roll_offsets() {
         Angle::from_degrees(80.0),
         Angle::from_degrees(12.0),
     ));
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_bytes| true,
-        &flywheel_packet(&[0x81, 0, 0, 0, 0, 1]),
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
+        &flywheel_packet(&[0x81, 0, 0, 0, 0, 1])
     ));
     firmware.set_imu_attitude(
         Angle::from_degrees(15.0),
@@ -450,11 +456,11 @@ fn flywheel_pitch_rate_projection_uses_raw_roll_before_calibration_offset() {
             Angle::from_degrees(80.0),
             Angle::from_degrees(90.0),
         ));
-        assert!(state.dispatch_app_data_packet(
-            &firmware.telemetry(),
-            &mut || SystemInstant::from_ticks(0),
-            &mut |_bytes| true,
-            &flywheel_packet(&[0x81, 0, 0, 0, 0, 1]),
+        assert!(send(
+            &mut state,
+            &firmware,
+            0,
+            &flywheel_packet(&[0x81, 0, 0, 0, 0, 1])
         ));
         set_ride_state(&mut state, FloatOutBoyRunState::Running);
         set_footpad(&mut state, FloatOutBoyFootpadState::None);
@@ -508,7 +514,7 @@ fn flywheel_applies_duty_pushback_without_exposing_pushback_status() {
     );
     firmware.set_imu_ready(true);
     firmware.set_imu_attitude(Angle::ZERO, Angle::from_degrees(80.0), Angle::ZERO);
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     let ready_payloads = state.all_data_payloads;
     state.refresh_motor_runtime_state(&firmware.telemetry());
     state.all_data_payloads = ready_payloads;
@@ -553,12 +559,12 @@ fn flywheel_applies_duty_pushback_without_exposing_pushback_status() {
 #[test]
 fn flywheel_roll_wrap_uses_float_out_boy_strict_boundaries() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_bytes| true,
-        &flywheel_packet(&[0x81, 0, 0, 0, 0, 1]),
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
+        &flywheel_packet(&[0x81, 0, 0, 0, 0, 1])
     ));
 
     let transformed_roll = |roll| {
@@ -588,13 +594,13 @@ fn flywheel_roll_wrap_uses_float_out_boy_strict_boundaries() {
 #[test]
 fn flywheel_defaults_optional_speed_and_relaxed_roll_match_float_out_boy() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_bytes| true,
-        &flywheel_packet(&[0x85, 0, 0, 0, 0, 1, 99]),
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
+        &flywheel_packet(&[0x85, 0, 0, 0, 0, 1, 99])
     ));
 
     assert_f32_eq!(
@@ -650,9 +656,8 @@ fn flywheel_rejection_matrix_never_mutates_package_state() {
 
     let firmware = FirmwareTest::new();
     for packet in malformed {
-        let mut state =
-            FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
-        let before = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+        let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
+        let before = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
 
         assert!(
             !send_flywheel(&mut state, &firmware.telemetry(), &packet),
@@ -695,7 +700,7 @@ fn flywheel_rejection_matrix_never_mutates_package_state() {
 #[test]
 fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
     let firmware = FirmwareTest::new();
-    let mut konami = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut konami = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     set_footpad(&mut konami, FloatOutBoyFootpadState::Left);
     refresh_konami_at(&mut konami, Angle::from_degrees(80.0), 1_501);
     set_footpad(&mut konami, FloatOutBoyFootpadState::Right);
@@ -726,7 +731,7 @@ fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
         );
     }
 
-    let mut direct = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut direct = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     assert!(send_flywheel(
         &mut direct,
         &firmware.telemetry(),
@@ -758,7 +763,7 @@ fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
 
 #[test]
 fn flywheel_konami_uses_the_current_imu_pitch_like_float_out_boy() {
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
 
     for (index, footpad) in [
         FloatOutBoyFootpadState::Left,
@@ -865,7 +870,7 @@ fn calibrated_flywheel_pitch_commands_the_expected_final_motor_current() {
         ImuAngularRatePitch::new(AngularVelocity::ZERO),
         ImuAngularRateYaw::new(AngularVelocity::ZERO),
     ));
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     assert!(send_flywheel(
         &mut state,
         &firmware.telemetry(),
@@ -878,12 +883,7 @@ fn calibrated_flywheel_pitch_commands_the_expected_final_motor_current() {
         .with_balance_current(MotorCurrent::new(Current::ZERO))
         .with_booster_torque(crate::motor_torque::MotorTorque::ZERO);
 
-    tick_float_out_boy_state(
-        &mut state,
-        SystemInstant::from_ticks(1),
-        &firmware.telemetry(),
-        &firmware.imu(),
-    );
+    tick(&mut state, &firmware, 1);
     firmware.set_clock_ticks(1);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 
@@ -916,8 +916,7 @@ fn either_single_footpad_aborts_flywheel_and_restores_config_without_current() {
         let firmware = FirmwareTest::new();
         firmware.set_imu_ready(true);
         firmware.set_imu_attitude(Angle::ZERO, Angle::from_degrees(80.0), Angle::ZERO);
-        let mut state =
-            FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+        let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
         assert!(state.serialized_config.editor().set(
             crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
             vescpkg_rs::AngleCurrentGain::new(12.0)
@@ -988,8 +987,7 @@ fn either_single_footpad_aborts_flywheel_and_restores_config_without_current() {
 fn flywheel_stop_and_failed_recalibration_while_running_return_to_ready_normal() {
     let firmware = FirmwareTest::new();
     // 1. Explicit stop command (0) while Running must drop to Ready + Normal.
-    let mut stopping =
-        FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut stopping = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     assert!(send_flywheel(
         &mut stopping,
         &firmware.telemetry(),
@@ -1016,7 +1014,7 @@ fn flywheel_stop_and_failed_recalibration_while_running_return_to_ready_normal()
     );
 
     // 2. Failed recalibration (pitch out of calibration range) while Running must drop to Ready + Normal.
-    let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(80.0), Angle::ZERO));
+    let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     assert!(send_flywheel(
         &mut state,
         &firmware.telemetry(),

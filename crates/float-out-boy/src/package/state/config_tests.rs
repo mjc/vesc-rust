@@ -1,17 +1,16 @@
 use super::{
     FloatOutBoyPackageState,
     config_storage::{
-        FLOAT_OUT_BOY_EEPROM_LEN, FirmwareImuMigration, FloatOutBoyConfigLoadOutcome,
-        float_out_boy_config_from_eeprom, float_out_boy_eeprom_image,
+        FLOAT_OUT_BOY_EEPROM_LEN, FloatOutBoyConfigLoadOutcome, float_out_boy_config_from_eeprom,
+        float_out_boy_eeprom_image,
     },
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::FloatOutBoyConfigImage;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
 use crate::package::test_support::{
-    FloatOutBoyConfigTestBytes, collect_beeper_ticks, default_float_out_boy_config_bytes,
+    FloatOutBoyConfigTestBytes, board, collect_beeper_ticks, default_float_out_boy_config_bytes,
     editable_config_from_bytes, editable_config_from_state,
-    sample_all_data_payloads_with_ride_state,
+    sample_all_data_payloads_with_ride_state, send,
 };
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
@@ -40,9 +39,8 @@ fn persist_deferred_config_for_test(
     else {
         return false;
     };
-    let migration = firmware.with_effects(super::migrate_legacy_firmware_imu_settings);
+    firmware.with_effects(super::migrate_legacy_firmware_imu_settings);
     state.finish_config_persistence(token, stored, now);
-    state.record_firmware_imu_migration(migration);
     true
 }
 
@@ -51,10 +49,7 @@ fn deferred_config_waits_until_stopped_and_persists_the_latest_appui_snapshot() 
     let firmware = FirmwareTest::new();
     let started = SystemInstant::from_ticks(0);
     let one_second = SYSTEM_TICK_RATE_HZ;
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut first = FloatOutBoyConfigImage::defaults();
     assert!(first.editor().set(
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
@@ -109,10 +104,7 @@ fn deferred_config_waits_until_stopped_and_persists_the_latest_appui_snapshot() 
 #[test]
 fn running_config_save_defers_without_eeprom_writes() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut config = FloatOutBoyConfigImage::defaults();
     assert!(config.editor().set(
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
@@ -138,10 +130,7 @@ fn running_config_save_defers_without_eeprom_writes() {
 #[test]
 fn eeprom_read_and_write_phases_are_mutually_exclusive() {
     let now = SystemInstant::from_ticks(0);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Disabled,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Disabled, FloatOutBoyMode::Normal);
 
     let read_token = state.begin_config_eeprom_read().expect("read can begin");
     assert!(state.begin_active_config_persistence(now).is_none());
@@ -161,11 +150,7 @@ fn eeprom_read_and_write_phases_are_mutually_exclusive() {
 
 #[test]
 fn flywheel_and_handtest_restore_claim_eeprom_read_lock() {
-    let mut flywheel_state =
-        FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-            FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::Flywheel,
-        ));
+    let mut flywheel_state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Flywheel);
     let Some(super::PreparedConfigRestore::Read(token)) =
         flywheel_state.prepare_flywheel_command(&[0x80, 0, 0, 0, 0, 0])
     else {
@@ -174,11 +159,7 @@ fn flywheel_and_handtest_restore_claim_eeprom_read_lock() {
     assert!(flywheel_state.config_eeprom_operation_in_progress());
     flywheel_state.finish_config_eeprom_read(token);
 
-    let mut handtest_state =
-        FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-            FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::Handtest,
-        ));
+    let mut handtest_state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Handtest);
     let Some(super::PreparedConfigRestore::Read(token)) =
         handtest_state.prepare_handtest_command(&[0])
     else {
@@ -188,19 +169,11 @@ fn flywheel_and_handtest_restore_claim_eeprom_read_lock() {
     handtest_state.finish_config_eeprom_read(token);
 
     let telemetry = FirmwareTest::new();
-    let imu = telemetry.imu();
-    let mut dispatch_state =
-        FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-            FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::Handtest,
-        ));
-    let mut now = || SystemInstant::from_ticks(0);
-    let mut discard = |_bytes: &[u8]| true;
-    assert!(dispatch_state.dispatch_app_data_packet_with_runtime(
-        &telemetry.telemetry(),
-        &imu,
-        &mut now,
-        &mut discard,
+    let mut dispatch_state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Handtest);
+    assert!(send(
+        &mut dispatch_state,
+        &telemetry,
+        0,
         &[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, 13, 0],
     ));
     assert!(!dispatch_state.config_eeprom_operation_in_progress());
@@ -209,10 +182,7 @@ fn flywheel_and_handtest_restore_claim_eeprom_read_lock() {
 #[test]
 fn config_restore_is_skipped_while_an_eeprom_write_is_in_progress() {
     let now = SystemInstant::from_ticks(0);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Disabled,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Disabled, FloatOutBoyMode::Normal);
     let (_, write_token) = state
         .begin_active_config_persistence(now)
         .expect("a stopped state can begin a write");
@@ -234,10 +204,7 @@ fn failed_deferred_config_waits_for_another_ride_before_retrying() {
     let firmware = FirmwareTest::new();
     let one_second = SYSTEM_TICK_RATE_HZ;
     let started = SystemInstant::from_ticks(0);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut pending = FloatOutBoyConfigImage::defaults();
     assert!(pending.editor().set(
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
@@ -293,10 +260,7 @@ fn restart_before_the_safe_flush_restores_the_previous_persisted_config() {
     let previous = FloatOutBoyConfigImage::defaults();
     assert!(firmware.with_effects(|effects| super::store_persisted_config(effects, &previous)));
     let started = SystemInstant::from_ticks(0);
-    let mut running = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut running = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut pending = previous;
     assert!(pending.editor().set(
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
@@ -346,12 +310,7 @@ fn handle_config_command(
 ) -> bool {
     let mut packet = vec![FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command.id()];
     packet.extend_from_slice(payload);
-    state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_bytes| true,
-        &packet,
-    )
+    send(state, firmware, 0, &packet)
 }
 
 fn config_with_mahony_and_hardware_mode(
@@ -420,7 +379,7 @@ fn assert_firmware_imu_settings(
     );
 }
 
-fn assert_live_only_firmware_imu_migration(firmware: &FirmwareTest, float_writes: usize) {
+fn assert_live_setting_write_counts(firmware: &FirmwareTest, float_writes: usize) {
     assert_eq!(firmware.float_setting_write_count(), float_writes);
     assert_eq!(firmware.settings_store_count(), 0);
 }
@@ -535,10 +494,6 @@ fn accepted_config_replacement_uses_cutoff_firmware_mahony_defaults() {
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
 
     assert_firmware_imu_settings(&firmware, 0.2, 0.0, 0.1);
-    assert_eq!(
-        state.firmware_imu_migration_for_test(),
-        FirmwareImuMigration::Applied
-    );
 }
 
 #[test]
@@ -552,10 +507,6 @@ fn accepted_config_replacement_keeps_current_firmware_imu_settings() {
         assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
 
         assert_firmware_imu_settings(&firmware, proportional_gain, 0.25, 0.8);
-        assert_eq!(
-            state.firmware_imu_migration_for_test(),
-            FirmwareImuMigration::NotRequired
-        );
     }
 }
 
@@ -567,17 +518,13 @@ fn repeated_configure_is_idempotent_after_legacy_firmware_imu_migration() {
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
 
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
-    assert_live_only_firmware_imu_migration(&firmware, 3);
+    assert_live_setting_write_counts(&firmware, 3);
 
     firmware.clear_settings_write_observations();
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
 
     assert_firmware_imu_settings(&firmware, 0.2, 0.0, 0.1);
-    assert_live_only_firmware_imu_migration(&firmware, 0);
-    assert_eq!(
-        state.firmware_imu_migration_for_test(),
-        FirmwareImuMigration::NotRequired
-    );
+    assert_live_setting_write_counts(&firmware, 0);
 }
 
 #[test]
@@ -595,11 +542,7 @@ fn package_reload_keeps_migrated_firmware_imu_settings_live_only() {
     reloaded.configure_loaded_config_on_main_thread();
 
     assert_firmware_imu_settings(&firmware, 0.2, 0.0, 0.1);
-    assert_live_only_firmware_imu_migration(&firmware, 0);
-    assert_eq!(
-        reloaded.firmware_imu_migration_for_test(),
-        FirmwareImuMigration::NotRequired
-    );
+    assert_live_setting_write_counts(&firmware, 0);
 }
 
 #[test]
@@ -620,27 +563,21 @@ fn firmware_imu_migration_does_not_change_package_mahony_gains() {
         MahonyRollGain::new(1.4)
     );
     assert_firmware_imu_settings(&firmware, 0.2, 0.0, 0.1);
-    assert_live_only_firmware_imu_migration(&firmware, 3);
+    assert_live_setting_write_counts(&firmware, 3);
 }
 
 #[test]
 fn rejected_legacy_firmware_imu_writes_leave_live_settings_unchanged() {
     let firmware = FirmwareTest::new();
     set_firmware_imu_settings(&firmware, 2.0, 0.25, 0.8);
+    firmware.clear_settings_write_observations();
     firmware.fail_settings_writes();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
 
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
 
     assert_firmware_imu_settings(&firmware, 2.0, 0.25, 0.8);
-    assert_eq!(
-        state.firmware_imu_migration_for_test(),
-        FirmwareImuMigration::UnexpectedRejection {
-            proportional_gain: true,
-            integral_gain: true,
-            acceleration_confidence_decay: true,
-        }
-    );
+    assert_live_setting_write_counts(&firmware, 3);
 }
 
 #[test]
@@ -648,36 +585,13 @@ fn each_rejected_legacy_firmware_imu_write_has_an_explicit_partial_outcome() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
 
-    for (write_results, expected_settings, expected_migration) in [
-        (
-            [false, true, true],
-            [2.0, 0.0, 0.1],
-            FirmwareImuMigration::UnexpectedRejection {
-                proportional_gain: true,
-                integral_gain: false,
-                acceleration_confidence_decay: false,
-            },
-        ),
-        (
-            [true, false, true],
-            [0.2, 0.25, 0.1],
-            FirmwareImuMigration::UnexpectedRejection {
-                proportional_gain: false,
-                integral_gain: true,
-                acceleration_confidence_decay: false,
-            },
-        ),
-        (
-            [true, true, false],
-            [0.2, 0.0, 0.8],
-            FirmwareImuMigration::UnexpectedRejection {
-                proportional_gain: false,
-                integral_gain: false,
-                acceleration_confidence_decay: true,
-            },
-        ),
+    for (write_results, expected_settings) in [
+        ([false, true, true], [2.0, 0.0, 0.1]),
+        ([true, false, true], [0.2, 0.25, 0.1]),
+        ([true, true, false], [0.2, 0.0, 0.8]),
     ] {
         set_firmware_imu_settings(&firmware, 2.0, 0.25, 0.8);
+        firmware.clear_settings_write_observations();
         firmware.set_float_setting_write_results(&write_results);
 
         assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
@@ -688,15 +602,16 @@ fn each_rejected_legacy_firmware_imu_write_has_an_explicit_partial_outcome() {
             expected_settings[1],
             expected_settings[2],
         );
-        assert_eq!(state.firmware_imu_migration_for_test(), expected_migration);
+        assert_live_setting_write_counts(&firmware, 3);
     }
 }
 
 #[test]
-fn invalid_legacy_firmware_imu_read_is_diagnosed_without_writes() {
+fn invalid_legacy_firmware_imu_read_leaves_settings_unchanged() {
     let firmware = FirmwareTest::new();
     set_firmware_imu_settings(&firmware, 2.0, 0.25, 0.8);
     firmware.set_raw_float_setting(FirmwareFloatSetting::ImuMahonyKp, f32::NAN);
+    firmware.clear_settings_write_observations();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
 
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
@@ -722,10 +637,7 @@ fn invalid_legacy_firmware_imu_read_is_diagnosed_without_writes() {
             .as_ratio(),
         0.8
     );
-    assert_eq!(
-        state.firmware_imu_migration_for_test(),
-        FirmwareImuMigration::InvalidRead
-    );
+    assert_live_setting_write_counts(&firmware, 0);
 }
 
 #[test]
@@ -770,11 +682,7 @@ fn assert_restored_runtime_state(
         state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Disabled,
     );
-    assert_eq!(
-        state.firmware_imu_migration_for_test(),
-        FirmwareImuMigration::Applied
-    );
-    assert_live_only_firmware_imu_migration(firmware, 3);
+    assert_live_setting_write_counts(firmware, 3);
 }
 
 #[test]
@@ -942,20 +850,10 @@ fn successful_config_save_starts_led_confirmation_like_refloat() {
         FloatOutBoyAppDataCommand::CfgSave.id(),
     ];
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(1_500),
-        &mut |_bytes| true,
-        &packet,
-    ));
+    assert!(send(&mut state, &firmware, 1_500, &packet));
     assert_eq!(state.internal_led_confirmation_start_for_test(), Some(0.15));
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(2_000),
-        &mut |_bytes| true,
-        &packet,
-    ));
+    assert!(send(&mut state, &firmware, 2_000, &packet));
     assert_eq!(state.internal_led_confirmation_start_for_test(), Some(0.15));
 }
 
@@ -1057,12 +955,8 @@ fn lock_restores_persisted_config_then_disables_and_saves() {
         state.lcm_hardware_mode_for_test(),
         crate::leds::FloatOutBoyLedMode::External
     );
-    assert_eq!(
-        state.firmware_imu_migration_for_test(),
-        FirmwareImuMigration::Applied
-    );
     assert!(!state.config_eeprom_operation_in_progress());
-    assert_live_only_firmware_imu_migration(&firmware, 3);
+    assert_live_setting_write_counts(&firmware, 3);
     assert!(state.serialized_config.metadata().disabled());
     assert!(matches!(
         state.all_data_payloads.ride_state().run_state(),
@@ -1109,22 +1003,14 @@ fn successful_lock_starts_led_confirmation_like_refloat() {
         1,
     ];
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(1_500),
-        &mut |_bytes| true,
-        &packet,
-    ));
+    assert!(send(&mut state, &firmware, 1_500, &packet));
     assert_eq!(state.internal_led_confirmation_start_for_test(), Some(0.15));
 }
 
 #[test]
 fn lock_is_ignored_while_running_like_float_out_boy() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     assert!(state.serialized_config.editor().set(
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
         vescpkg_rs::AngleCurrentGain::new(15.0)
@@ -1148,10 +1034,7 @@ fn lock_is_ignored_while_running_like_float_out_boy() {
 
 #[test]
 fn disabled_config_keeps_running_until_the_ride_stops() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     assert!(state.serialized_config.editor().set(
         crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
         true
@@ -1418,10 +1301,7 @@ fn float_out_boy_config_image_rejects_bad_signature_like_confparser() {
 
 #[test]
 fn store_serialized_config_rejects_short_payload_like_float_out_boy() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let bytes = default_float_out_boy_config_bytes();
 
     assert!(!state.store_serialized_config(&bytes[..275]));
@@ -1436,10 +1316,7 @@ fn store_serialized_config_rejects_short_payload_like_float_out_boy() {
 
 #[test]
 fn store_serialized_config_rejects_bad_signature_like_float_out_boy() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[0] ^= 0xff;
 
@@ -1455,10 +1332,7 @@ fn store_serialized_config_rejects_bad_signature_like_float_out_boy() {
 
 #[test]
 fn store_serialized_config_rejects_special_modes_like_float_out_boy() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Handtest,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Handtest);
     let bytes = default_float_out_boy_config_bytes();
 
     assert!(!state.store_serialized_config(&bytes));
@@ -1474,10 +1348,7 @@ fn store_serialized_config_rejects_special_modes_like_float_out_boy() {
 #[test]
 fn store_serialized_config_clears_default_and_keeps_enabled_while_running_like_float_out_boy() {
     let _firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     let mut bytes = default_float_out_boy_config_bytes();
     bytes.edit_float_out_boy_config(|config| {
         assert!(config.set(
@@ -1525,10 +1396,7 @@ fn config_write_acknowledgement_wins_over_the_following_configure_alert_like_ref
             (18, FloatOutBoyBeeperLevel::Low),
         ),
     ] {
-        let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-            FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::Normal,
-        ));
+        let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
         let mut active_config = state.serialized_config;
         assert!(active_config.editor().set(
             crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
@@ -1564,10 +1432,7 @@ fn failed_config_write_still_applies_valid_custom_config_like_refloat() {
     let firmware = FirmwareTest::new();
     let address = vescpkg_rs::EepromWordOffset::from_index(0);
     firmware.fail_eeprom_write(address);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let original = state.serialized_config;
     let mut bytes = default_float_out_boy_config_bytes();
     bytes.edit_float_out_boy_config(|config| {
@@ -1746,10 +1611,7 @@ fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
 #[test]
 fn storing_internal_led_config_while_both_footpads_are_pressed_still_sets_up() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let mut owner = super::FloatOutBoyInternalLedOwner::new();
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();

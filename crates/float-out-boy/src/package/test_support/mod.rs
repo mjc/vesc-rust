@@ -5,6 +5,29 @@ use crate::protocol::*;
 use vescpkg_rs::test_support::{FirmwareTest, TestCallbackContext};
 use vescpkg_rs::*;
 
+pub(crate) fn board(run: FloatOutBoyRunState, mode: FloatOutBoyMode) -> FloatOutBoyPackageState {
+    FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(run, mode))
+}
+
+pub(super) fn tick(state: &mut FloatOutBoyPackageState, fw: &FirmwareTest, at: u32) {
+    state.refresh_runtime_state(&fw.telemetry(), &fw.imu(), SystemInstant::from_ticks(at));
+}
+
+pub(crate) fn send(
+    state: &mut FloatOutBoyPackageState,
+    fw: &FirmwareTest,
+    at: u32,
+    packet: &[u8],
+) -> bool {
+    dispatch(
+        state,
+        &fw.telemetry(),
+        &mut || SystemInstant::from_ticks(at),
+        packet,
+    )
+    .0
+}
+
 pub(crate) fn sample_all_data_payloads() -> FloatOutBoyAllDataPayloads {
     sample_all_data_payloads_with_ride_state(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal)
 }
@@ -117,28 +140,6 @@ impl FloatOutBoyConfigTestBytes for [u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN
     }
 }
 
-pub(super) fn tick_float_out_boy_state(
-    state: &mut FloatOutBoyPackageState,
-    now: SystemInstant,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
-    imu: &impl vescpkg_rs::Imu,
-) {
-    state.refresh_runtime_state(telemetry, imu, now);
-}
-
-pub(super) fn tick_float_out_boy_state_and_handle_packet(
-    state: &mut FloatOutBoyPackageState,
-    now: SystemInstant,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
-    imu: &impl vescpkg_rs::Imu,
-    bytes: &[u8],
-) -> bool {
-    tick_float_out_boy_state(state, now, telemetry, imu);
-    let mut now = || now;
-    let mut discard = |_bytes: &[u8]| true;
-    dispatch_app_data_with_telemetry(state, telemetry, &mut now, &mut discard, bytes)
-}
-
 pub(super) fn edit_config(
     state: &mut FloatOutBoyPackageState,
     edit: impl FnOnce(&mut FloatOutBoyConfigEditor<'_>),
@@ -157,33 +158,23 @@ pub(super) fn configure_startup_click(state: &mut FloatOutBoyPackageState, curre
     });
 }
 
-pub(super) fn stationary_imu_sample(pitch: Angle) -> vescpkg_rs::ImuReadSample {
+pub(super) fn stationary_imu_sample(pitch: Angle) -> ImuReadSample {
     let pitch_radians = pitch.as_radians();
-    vescpkg_rs::ImuReadSample::from_parts(
-        vescpkg_rs::ImuAcceleration::from_axes(
-            vescpkg_rs::ImuAccelerationX::new(vescpkg_rs::AccelerationG::from_g(-vescpkg_rs::sin(
-                pitch_radians,
-            ))),
-            vescpkg_rs::ImuAccelerationY::new(vescpkg_rs::AccelerationG::ZERO),
-            vescpkg_rs::ImuAccelerationZ::new(vescpkg_rs::AccelerationG::from_g(vescpkg_rs::cos(
-                pitch_radians,
-            ))),
+    ImuReadSample::from_parts(
+        ImuAcceleration::from_axes(
+            ImuAccelerationX::new(AccelerationG::from_g(-sin(pitch_radians))),
+            ImuAccelerationY::new(AccelerationG::ZERO),
+            ImuAccelerationZ::new(AccelerationG::from_g(cos(pitch_radians))),
         ),
-        vescpkg_rs::ImuAngularRate::from_axes(
-            vescpkg_rs::ImuAngularRateRoll::new(AngularVelocity::ZERO),
-            vescpkg_rs::ImuAngularRatePitch::new(AngularVelocity::ZERO),
-            vescpkg_rs::ImuAngularRateYaw::new(AngularVelocity::ZERO),
+        ImuAngularRate::from_axes(
+            ImuAngularRateRoll::new(AngularVelocity::ZERO),
+            ImuAngularRatePitch::new(AngularVelocity::ZERO),
+            ImuAngularRateYaw::new(AngularVelocity::ZERO),
         ),
-        vescpkg_rs::ImuMagneticField::from_axes(
-            vescpkg_rs::ImuMagneticFieldX::new(vescpkg_rs::MagneticFluxDensity::from_microteslas(
-                0.0,
-            )),
-            vescpkg_rs::ImuMagneticFieldY::new(vescpkg_rs::MagneticFluxDensity::from_microteslas(
-                0.0,
-            )),
-            vescpkg_rs::ImuMagneticFieldZ::new(vescpkg_rs::MagneticFluxDensity::from_microteslas(
-                0.0,
-            )),
+        ImuMagneticField::from_axes(
+            ImuMagneticFieldX::new(MagneticFluxDensity::from_microteslas(0.0)),
+            ImuMagneticFieldY::new(MagneticFluxDensity::from_microteslas(0.0)),
+            ImuMagneticFieldZ::new(MagneticFluxDensity::from_microteslas(0.0)),
         ),
         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
     )
@@ -217,101 +208,19 @@ pub(super) fn send_app_data_reply(
     now: SystemInstant,
     packet: &[u8],
 ) -> (bool, std::vec::Vec<u8>) {
-    let mut reply = std::vec::Vec::new();
-    let handled = dispatch_app_data_with_telemetry(
-        state,
-        telemetry,
-        &mut || now,
-        &mut |bytes| {
-            reply.extend_from_slice(bytes);
-            true
-        },
-        packet,
-    );
-    (handled, reply)
+    let (handled, reply) = dispatch(state, telemetry, &mut || now, packet);
+    (handled, reply.as_bytes().unwrap_or_default().to_vec())
 }
 
-pub(super) fn dispatch_app_data_with_telemetry(
+pub(super) fn dispatch(
     state: &mut FloatOutBoyPackageState,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: &impl MotorTelemetry,
     now: &mut impl FnMut() -> SystemInstant,
-    on_reply: &mut impl FnMut(&[u8]) -> bool,
     packet: &[u8],
-) -> bool {
-    let mut context = TestCallbackContext::new(state);
-    let (handled, reply) = context.with_reply(|context, reply| {
-        crate::package::callbacks::dispatch_app_data(context, telemetry, reply, packet, now)
-    });
-    if let Some(bytes) = reply.as_bytes() {
-        let _ = on_reply(bytes);
-    }
-    handled
-}
-
-/// Compatibility adapter for state tests; all packet behavior runs through the
-/// production phased callback dispatcher.
-pub(crate) trait FloatOutBoyAppDataTestExt {
-    fn dispatch_app_data_packet(
-        &mut self,
-        telemetry: &impl vescpkg_rs::MotorTelemetry,
-        now: &mut impl FnMut() -> SystemInstant,
-        reply: &mut impl FnMut(&[u8]) -> bool,
-        bytes: &[u8],
-    ) -> bool;
-    fn dispatch_app_data_command(
-        &mut self,
-        telemetry: &impl vescpkg_rs::MotorTelemetry,
-        now: &mut impl FnMut() -> SystemInstant,
-        reply: &mut impl FnMut(&[u8]) -> bool,
-        command: FloatOutBoyAppDataCommand,
-        payload: &[u8],
-    ) -> bool;
-    fn dispatch_app_data_packet_with_runtime(
-        &mut self,
-        telemetry: &impl vescpkg_rs::MotorTelemetry,
-        _imu: &impl vescpkg_rs::Imu,
-        now: &mut impl FnMut() -> SystemInstant,
-        reply: &mut impl FnMut(&[u8]) -> bool,
-        bytes: &[u8],
-    ) -> bool;
-}
-
-impl FloatOutBoyAppDataTestExt for FloatOutBoyPackageState {
-    fn dispatch_app_data_packet(
-        &mut self,
-        telemetry: &impl vescpkg_rs::MotorTelemetry,
-        now: &mut impl FnMut() -> SystemInstant,
-        reply: &mut impl FnMut(&[u8]) -> bool,
-        bytes: &[u8],
-    ) -> bool {
-        dispatch_app_data_with_telemetry(self, telemetry, now, reply, bytes)
-    }
-
-    fn dispatch_app_data_command(
-        &mut self,
-        telemetry: &impl vescpkg_rs::MotorTelemetry,
-        now: &mut impl FnMut() -> SystemInstant,
-        reply: &mut impl FnMut(&[u8]) -> bool,
-        command: FloatOutBoyAppDataCommand,
-        payload: &[u8],
-    ) -> bool {
-        let mut packet = std::vec::Vec::with_capacity(payload.len() + 2);
-        packet.push(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID);
-        packet.push(command.id());
-        packet.extend_from_slice(payload);
-        dispatch_app_data_with_telemetry(self, telemetry, now, reply, &packet)
-    }
-
-    fn dispatch_app_data_packet_with_runtime(
-        &mut self,
-        telemetry: &impl vescpkg_rs::MotorTelemetry,
-        _imu: &impl vescpkg_rs::Imu,
-        now: &mut impl FnMut() -> SystemInstant,
-        reply: &mut impl FnMut(&[u8]) -> bool,
-        bytes: &[u8],
-    ) -> bool {
-        dispatch_app_data_with_telemetry(self, telemetry, now, reply, bytes)
-    }
+) -> (bool, vescpkg_rs::test_support::TestAppDataReply) {
+    TestCallbackContext::new(state).with_reply(|context, reply| {
+        super::callbacks::dispatch_app_data(context, telemetry, reply, packet, now)
+    })
 }
 
 pub(crate) trait FloatOutBoyFirmwareTestExt {

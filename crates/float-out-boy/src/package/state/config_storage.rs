@@ -146,80 +146,24 @@ fn log_config_store_result(effects: &FirmwareEffects, stored: bool) {
     log_config_message(effects, message);
 }
 
-#[cfg(test)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum FirmwareImuMigration {
-    #[default]
-    Pending,
-    NotRequired,
-    Applied,
-    InvalidRead,
-    // Pinned VESC accepts all three supported parameter IDs unconditionally.
-    // Retain the outcome for defensive ABI diagnostics and test fakes.
-    UnexpectedRejection {
-        proportional_gain: bool,
-        integral_gain: bool,
-        acceleration_confidence_decay: bool,
-    },
-}
-
-#[cfg(not(test))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) struct FirmwareImuMigration;
-
-pub(in crate::package) fn migrate_legacy_firmware_imu_settings(
-    effects: &FirmwareEffects,
-) -> FirmwareImuMigration {
+pub(in crate::package) fn migrate_legacy_firmware_imu_settings(effects: &FirmwareEffects) {
     let settings = effects.settings();
     let Ok(gain) = settings.imu_mahony_proportional_gain() else {
-        #[cfg(test)]
-        return FirmwareImuMigration::InvalidRead;
-        #[cfg(not(test))]
-        return FirmwareImuMigration;
+        return;
     };
     if gain.value() <= 1.0 {
-        #[cfg(test)]
-        return FirmwareImuMigration::NotRequired;
-        #[cfg(not(test))]
-        return FirmwareImuMigration;
+        return;
     }
     let Some(proportional_gain) = vescpkg_rs::ImuMahonyProportionalGain::try_new(0.2) else {
-        #[cfg(test)]
-        return FirmwareImuMigration::Pending;
-        #[cfg(not(test))]
-        return FirmwareImuMigration;
+        return;
     };
     let Some(integral_gain) = vescpkg_rs::ImuMahonyIntegralGain::try_new(0.0) else {
-        #[cfg(test)]
-        return FirmwareImuMigration::Pending;
-        #[cfg(not(test))]
-        return FirmwareImuMigration;
+        return;
     };
-    let proportional_failed = settings
-        .set_imu_mahony_proportional_gain(proportional_gain)
-        .is_err();
-    let integral_failed = settings
-        .set_imu_mahony_integral_gain(integral_gain)
-        .is_err();
-    let decay_failed = settings
-        .set_imu_acceleration_confidence_decay(vescpkg_rs::Ratio::from_ratio_const(0.1))
-        .is_err();
-
-    #[cfg(test)]
-    if proportional_failed || integral_failed || decay_failed {
-        FirmwareImuMigration::UnexpectedRejection {
-            proportional_gain: proportional_failed,
-            integral_gain: integral_failed,
-            acceleration_confidence_decay: decay_failed,
-        }
-    } else {
-        FirmwareImuMigration::Applied
-    }
-    #[cfg(not(test))]
-    {
-        let _ = (proportional_failed, integral_failed, decay_failed);
-        FirmwareImuMigration
-    }
+    let _ = settings.set_imu_mahony_proportional_gain(proportional_gain);
+    let _ = settings.set_imu_mahony_integral_gain(integral_gain);
+    let _ =
+        settings.set_imu_acceleration_confidence_decay(vescpkg_rs::Ratio::from_ratio_const(0.1));
 }
 
 #[cfg(test)]
@@ -632,14 +576,6 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg(test)]
-    pub(in crate::package) fn record_firmware_imu_migration(
-        &mut self,
-        migration: FirmwareImuMigration,
-    ) {
-        self.diagnostics.firmware_imu_migration = migration;
-    }
-
-    #[cfg(test)]
     pub(super) fn replace_active_config(&mut self, config: &FloatOutBoyConfigImage) {
         self.apply_settings(config, config.bms().monitoring_config());
     }
@@ -693,14 +629,6 @@ impl FloatOutBoyPackageState {
         self.apply_settings(loaded.value(), loaded.value().bms().monitoring_config());
         self.record_persisted_config(loaded);
         self.refresh_idle_epoch(now);
-    }
-
-    pub(in crate::package) fn finish_configure_active(&mut self, migration: FirmwareImuMigration) {
-        #[cfg(test)]
-        self.record_firmware_imu_migration(migration);
-        #[cfg(not(test))]
-        let _ = migration;
-        self.alert_after_configure();
     }
 
     #[cfg(test)]
@@ -770,8 +698,8 @@ impl FloatOutBoyPackageState {
         super::config_runtime::apply_beeper_and_disabled(self);
     }
 
-    pub(in crate::package) fn finish_startup_configure(&mut self, migration: FirmwareImuMigration) {
-        self.finish_configure_active(migration);
+    pub(in crate::package) fn finish_startup_configure(&mut self) {
+        self.alert_after_configure();
         self.startup_configured = true;
     }
 
@@ -787,9 +715,8 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn configure_loaded_config_on_main_thread(&mut self) {
         self.reconfigure_active_config();
         self.apply_config_runtime_state();
-        let migration =
-            vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
-        self.finish_startup_configure(migration);
+        vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
+        self.finish_startup_configure();
     }
 
     pub(in crate::package) const fn startup_configured(&self) -> bool {
@@ -858,9 +785,8 @@ impl FloatOutBoyPackageState {
             self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
         }
         self.replace_active_config(&candidate);
-        let migration =
-            vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
-        self.finish_configure_active(migration);
+        vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
+        self.alert_after_configure();
         true
     }
 
@@ -877,11 +803,6 @@ impl FloatOutBoyPackageState {
         // Refloat 7c72c6d3 hardcodes the main thread to 500 Hz; legacy `hertz`
         // bytes are retained only as storage-layout padding.
         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_LOOP_TIME_US
-    }
-
-    #[cfg(test)]
-    pub(super) const fn firmware_imu_migration_for_test(&self) -> FirmwareImuMigration {
-        self.diagnostics.firmware_imu_migration
     }
 
     #[cfg(test)]

@@ -80,20 +80,3 @@ fn selected_realtime_parser_rejects_truncated_payloads() {
     }
     assert!(FloatOutBoyRealtimeSelectedRequest::parse(&[0, 0, 0, 0, 1]).is_some());
 }
-
-#[test]
-fn tune_command_classification_is_explicit() {
-    for (command, _) in COMMANDS {
-        assert_eq!(
-            super::is_tune_command(command),
-            matches!(
-                command,
-                Command::RtTune
-                    | Command::TuneDefaults
-                    | Command::TuneTilt
-                    | Command::TuneOther
-                    | Command::Booster
-            )
-        );
-    }
-}

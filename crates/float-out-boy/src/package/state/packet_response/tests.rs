@@ -1,6 +1,5 @@
 use super::*;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
-use crate::package::test_support::{sample_all_data_payloads, send_app_data_reply};
+use crate::package::test_support::{dispatch, sample_all_data_payloads, send, send_app_data_reply};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -18,31 +17,6 @@ fn selected_packet(flags: u8, mask1: u32, mask2: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn typed_dispatch_uses_the_decoded_command_without_rebuilding_its_wire_header() {
-    let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut response = Vec::new();
-
-    assert!(state.dispatch_app_data_command(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |bytes| {
-            response.extend_from_slice(bytes);
-            true
-        },
-        FloatOutBoyAppDataCommand::RealtimeDataInternalIds,
-        &[],
-    ));
-    assert_eq!(
-        response[..2],
-        [
-            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::RealtimeDataInternalIds.id(),
-        ]
-    );
-}
-
-#[test]
 fn selected_realtime_handler_rejects_truncated_required_payload() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
@@ -53,12 +27,7 @@ fn selected_realtime_handler_rejects_truncated_required_payload() {
             FloatOutBoyAppDataCommand::RealtimeData.id(),
         ];
         packet.resize(2 + payload_len, 0);
-        assert!(!state.dispatch_app_data_packet(
-            &firmware.telemetry(),
-            &mut || SystemInstant::from_ticks(0),
-            &mut |_| true,
-            &packet,
-        ));
+        assert!(!send(&mut state, &firmware, 0, &packet));
     }
 }
 
@@ -68,42 +37,25 @@ fn selected_realtime_handler_treats_partial_mask2_as_zero() {
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
 
     for partial in [&[0xaa][..], &[0xaa, 0xbb][..], &[0xaa, 0xbb, 0xcc][..]] {
-        let mut response = Vec::new();
-        assert!(state.dispatch_app_data_packet(
+        let (handled, response) = send_app_data_reply(
+            &mut state,
             &firmware.telemetry(),
-            &mut || SystemInstant::from_ticks(7),
-            &mut |bytes| {
-                response.extend_from_slice(bytes);
-                true
-            },
+            SystemInstant::from_ticks(7),
             &selected_packet(0, 0, partial),
-        ));
+        );
+        assert!(handled);
         assert_eq!(response, [101, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
     }
 }
 
 #[test]
-fn selected_telemetry_samples_only_requested_fields() {
+fn selected_telemetry_updates_only_requested_fields() {
     let firmware = FirmwareTest::new();
-    let sample = |mask1: RtMask1, mask2: RtMask2| {
-        let packet = selected_packet(0, mask1.bits(), &mask2.bits().to_be_bytes());
-        let request = FloatOutBoyRealtimeSelectedRequest::parse(&packet[2..]).unwrap();
-        let values = TelemetrySample::sample_selected(&firmware.telemetry(), request);
-        [
-            values.motor_battery_voltage.is_some(),
-            values.battery_level.is_some(),
-            values.mosfet_temperature.is_some(),
-            values.motor_temperature.is_some(),
-            values.odometer.is_some(),
-            values.distance_abs.is_some(),
-            values.discharged_charge.is_some(),
-            values.charged_charge.is_some(),
-            values.discharged_energy.is_some(),
-            values.charged_energy.is_some(),
-        ]
-    };
-    assert_eq!(sample(RtMask1::PITCH, RtMask2::empty()), [false; 10]);
-    for (index, (mask1, mask2)) in [
+    let telemetry = firmware.telemetry();
+    let baseline = sample_all_data_payloads();
+    let sample = |mask1, mask2| sample_telemetry(baseline, &telemetry, mask1, mask2);
+    assert_eq!(sample(RtMask1::PITCH, RtMask2::empty()), baseline);
+    let requests = [
         (RtMask1::BATTERY_VOLTAGE, RtMask2::empty()),
         (RtMask1::BATTERY_SOC, RtMask2::empty()),
         (RtMask1::MOSFET_TEMP, RtMask2::empty()),
@@ -114,11 +66,22 @@ fn selected_telemetry_samples_only_requested_fields() {
         (RtMask1::empty(), RtMask2::AMP_HOURS_CHARGED),
         (RtMask1::empty(), RtMask2::WATT_HOURS),
         (RtMask1::empty(), RtMask2::WATT_HOURS_CHARGED),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(sample(mask1, mask2), core::array::from_fn(|i| i == index));
+    ];
+    for (index, (mask1, mask2)) in requests.into_iter().enumerate() {
+        let values = sample(mask1, mask2);
+        let changed = [
+            values.motor_battery_voltage() != baseline.motor_battery_voltage(),
+            values.battery_level() != baseline.battery_level(),
+            values.temperatures().mosfet() != baseline.temperatures().mosfet(),
+            values.temperatures().motor() != baseline.temperatures().motor(),
+            values.odometer() != baseline.odometer(),
+            values.distance_abs() != baseline.distance_abs(),
+            values.discharged_charge() != baseline.discharged_charge(),
+            values.charged_charge() != baseline.charged_charge(),
+            values.discharged_energy() != baseline.discharged_energy(),
+            values.charged_energy() != baseline.charged_energy(),
+        ];
+        assert_eq!(changed, core::array::from_fn(|i| i == index));
     }
 }
 
@@ -153,17 +116,13 @@ fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
 fn selected_realtime_handler_refreshes_live_telemetry_before_encoding() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
-    let mut response = Vec::new();
-
-    assert!(state.dispatch_app_data_packet(
+    let (handled, response) = send_app_data_reply(
+        &mut state,
         &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(9),
-        &mut |bytes| {
-            response.extend_from_slice(bytes);
-            true
-        },
+        SystemInstant::from_ticks(9),
         &selected_packet(0, 0, &(1_u32 << 0).to_be_bytes()),
-    ));
+    );
+    assert!(handled);
 
     assert_eq!(
         &response[..15],
@@ -177,18 +136,14 @@ fn selected_realtime_handler_fails_closed_without_requested_gnss() {
     let firmware = FirmwareTest::new();
     firmware.set_gnss_available(false);
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut replied = false;
-
-    assert!(!state.dispatch_app_data_packet(
+    let (handled, reply) = dispatch(
+        &mut state,
         &firmware.telemetry(),
         &mut || SystemInstant::from_ticks(0),
-        &mut |_| {
-            replied = true;
-            true
-        },
         &selected_packet(0, 0, &(1_u32 << 9).to_be_bytes()),
-    ));
-    assert!(!replied);
+    );
+    assert!(!handled);
+    assert!(reply.as_bytes().is_none());
 }
 
 #[test]
@@ -251,12 +206,7 @@ fn all_data_fault_response_preserves_pending_beep_reason_like_refloat() {
         0,
     ];
 
-    assert!(state.dispatch_app_data_packet(
-        &faulted.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_| true,
-        &request,
-    ));
+    assert!(send(&mut state, &faulted, 0, &request));
     drop(faulted);
 
     let healthy = FirmwareTest::new();
@@ -271,7 +221,7 @@ fn all_data_fault_response_preserves_pending_beep_reason_like_refloat() {
 }
 
 #[test]
-fn rejected_all_data_send_retains_last_beep_reason_like_upstream_fix() {
+fn dropping_an_all_data_reply_retains_the_last_beep_reason() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let request = [
@@ -280,12 +230,7 @@ fn rejected_all_data_send_retains_last_beep_reason_like_upstream_fix() {
         0,
     ];
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_| false,
-        &request,
-    ));
+    assert!(send(&mut state, &firmware, 0, &request));
 
     let (handled, response) = send_app_data_reply(
         &mut state,
@@ -302,14 +247,14 @@ fn malformed_all_data_request_preserves_pending_beep_reason_like_refloat() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
 
-    assert!(!state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_| true,
+    assert!(!send(
+        &mut state,
+        &firmware,
+        0,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::GetAllData.id(),
-        ],
+        ]
     ));
 
     let (handled, response) = send_app_data_reply(
@@ -444,15 +389,15 @@ fn alerts_control_clears_the_persistent_fatal_without_hiding_the_live_fault() {
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
     state.refresh_runtime_state(&firmware.telemetry(), &firmware.imu(), now);
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || now,
-        &mut |_| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        now.as_ticks(),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::AlertsControl.id(),
             1,
-        ],
+        ]
     ));
 
     let (handled, packet) = send_app_data_reply(
@@ -525,20 +470,16 @@ fn alerts_list_command_encodes_imu_timeout_alert_without_fault_name() {
         true,
         SystemInstant::from_ticks(75),
     );
-    let mut packet = Vec::new();
-
-    assert!(state.dispatch_app_data_packet(
+    let (handled, packet) = send_app_data_reply(
+        &mut state,
         &FirmwareTest::new().telemetry(),
-        &mut || SystemInstant::from_ticks(75),
-        &mut |bytes| {
-            packet.extend_from_slice(bytes);
-            true
-        },
+        SystemInstant::from_ticks(75),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::AlertsList.id(),
         ],
-    ));
+    );
+    assert!(handled);
 
     assert_eq!(
         packet,

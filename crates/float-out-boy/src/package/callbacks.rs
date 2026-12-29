@@ -140,8 +140,8 @@ fn handle_restore_packet(
         committed
     });
     if committed {
-        let migration = context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-        context.with_state_mut(|state| state.finish_configure_active(migration));
+        context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+        context.with_state_mut(FloatOutBoyPackageState::alert_after_configure);
     }
     true
 }

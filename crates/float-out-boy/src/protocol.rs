@@ -15,20 +15,22 @@ mod selected_realtime;
 mod state;
 
 pub use self::all_data::{
-    FloatOutBoyAllDataPayloads, FloatOutBoyAllDataResponse,
-    encode_float_out_boy_all_data_fault_response,
+    FloatOutBoyAllDataPayloads, encode_float_out_boy_all_data_fault_response,
 };
+#[cfg(test)]
+pub use self::app_data::FloatOutBoyAllDataMode;
 pub use self::app_data::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataMode, FloatOutBoyAllDataRequest,
-    FloatOutBoyAppDataCommand, is_tune_command,
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataRequest, FloatOutBoyAppDataCommand,
 };
 pub use self::footpad::{
     FloatOutBoyFootpadAdcMapping, FloatOutBoyFootpadSample, FloatOutBoyFootpadState,
 };
+#[cfg(test)]
 pub use self::metadata::{
     FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN, FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN,
-    FloatOutBoyInfoResponse, encode_float_out_boy_info_response,
-    encode_float_out_boy_realtime_data_ids_response,
+};
+pub use self::metadata::{
+    encode_float_out_boy_info_response, encode_float_out_boy_realtime_data_ids_response,
 };
 pub use vescpkg_rs::protocol_buffer::{
     FixedBuffer as FloatOutBoyPacket, saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8,
@@ -41,25 +43,27 @@ pub fn degrees(angle: vescpkg_rs::Angle) -> f32 {
     angle.as_degrees()
 }
 
+#[cfg(test)]
+pub use self::realtime::FloatOutBoyRealtimeMotorTemperatures;
 pub use self::realtime::{
     FLOAT_OUT_BOY_REALTIME_DATA_ITEMS, FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS,
     FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyRealtimeAtrAccelerationDiff,
     FloatOutBoyRealtimeAtrSpeedBoost, FloatOutBoyRealtimeAtrTransitionBoost,
     FloatOutBoyRealtimeControlLatency, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem,
-    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeMotorCurrents,
-    FloatOutBoyRealtimeMotorTemperatures, FloatOutBoyRealtimePrecision,
+    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeMotorCurrents, FloatOutBoyRealtimePrecision,
     FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRealtimeSelectedRequest,
     FloatOutBoyRealtimeTail, counted_item_ids_len, realtime_value, write_counted_item_ids,
 };
+#[cfg(test)]
+pub use self::realtime_encoder::FloatOutBoyRealtimeDataResponse;
 pub use self::realtime_encoder::{
-    FloatOutBoyRealtimeDataResponse, encode_float_out_boy_get_realtime_data_response_with_remote,
+    encode_float_out_boy_get_realtime_data_response_with_remote,
     encode_float_out_boy_realtime_data_response_with_runtime,
 };
 pub use self::ride_state::FloatOutBoyRideState;
-pub use self::selected_realtime::{
-    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyRealtimeSelectedResponse,
-    encode_float_out_boy_realtime_selected_response,
-};
+#[cfg(test)]
+pub use self::selected_realtime::FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY;
+pub use self::selected_realtime::encode_float_out_boy_realtime_selected_response;
 pub use self::state::{
     FloatOutBoyBeepReason, FloatOutBoyChargingState, FloatOutBoyDarkRideState,
     FloatOutBoyDataRecorderFlags, FloatOutBoyMode, FloatOutBoyRunState,

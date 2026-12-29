@@ -218,19 +218,17 @@ fn finish_pending_main_thread_tick(
     config_write: &mut Option<ConfigWrite>,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 ) -> Option<FloatOutBoyBeeperLevel> {
-    let restored = config_read_token.map(|token| {
+    if let Some(token) = config_read_token {
         let loaded = ctx.with_effects(super::state::load_persisted_config);
         let now = ctx.firmware().clock().now();
         let _ = ctx.with_state_mut(|state| {
             state.begin_restore_persisted_config(&loaded, now);
             state.finish_config_eeprom_read(token);
         });
-        ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings)
-    });
-    if let Some(migration) = restored {
+        ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
         let clock = ctx.firmware().clock();
         *config_write = ctx.with_state_mut(|state| {
-            state.finish_configure_active(migration);
+            state.alert_after_configure();
             state.begin_deferred_config_persistence(clock.now())
         })?;
     }
@@ -238,17 +236,13 @@ fn finish_pending_main_thread_tick(
     let written = config_write.take().map(|(config, token)| {
         let stored =
             ctx.with_effects(|effects| super::state::store_persisted_config(effects, &config));
-        let migration = ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-        (token, stored, ctx.firmware().clock().now(), migration)
+        ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+        (token, stored, ctx.firmware().clock().now())
     });
 
     ctx.with_state_mut(|state| {
-        if let Some((token, stored, finished_at, migration)) = written {
+        if let Some((token, stored, finished_at)) = written {
             state.finish_config_persistence(token, stored, finished_at);
-            #[cfg(test)]
-            state.record_firmware_imu_migration(migration);
-            #[cfg(not(test))]
-            let _ = migration;
         }
         take_beeper_output(state, alert_level)
     })?
@@ -289,13 +283,13 @@ fn run_main_thread_startup(ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackag
             .gpio()
             .write_digital(DigitalPin::PPM, FloatOutBoyBeeperLevel::Low);
     }
-    let migration = ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+    ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
     let imu_frequency = ctx.firmware().settings().imu_sample_rate();
     let frequency_epoch = ctx.firmware().clock().now();
     // Publish startup config immediately so the aux thread initializes LEDs without
     // waiting on optional OCV terminal probing (handled asynchronously in aux housekeeping).
     let _ = ctx.with_state_mut(|state| {
-        state.finish_startup_configure(migration);
+        state.finish_startup_configure();
         state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
     });
 }

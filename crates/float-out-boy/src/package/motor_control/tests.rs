@@ -1,6 +1,7 @@
 //! Coverage for Float Out Boy package motor-control state.
 
-use super::{MotorControl, MotorControlRunState, ParkingBrakeMode};
+use super::{MotorControl, ParkingBrakeMode};
+use crate::protocol::FloatOutBoyRunState;
 use vescpkg_rs::MotorCurrent;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{Current, Frequency, Rpm, SampleRate, SystemInstant, VescSeconds, WireByte};
@@ -27,7 +28,7 @@ fn shared_motor_control_owns_requested_current_and_idle_parking_brake() {
 
     assert!(control.apply(
         &firmware.motor(),
-        MotorControlRunState::Idle,
+        FloatOutBoyRunState::Ready,
         Rpm::ZERO,
         SystemInstant::from_ticks(5_000),
         ParkingBrakeMode::IDLE,
@@ -37,13 +38,31 @@ fn shared_motor_control_owns_requested_current_and_idle_parking_brake() {
 }
 
 #[test]
+fn startup_and_ready_both_apply_idle_parking_brake_policy() {
+    for run_state in [FloatOutBoyRunState::Startup, FloatOutBoyRunState::Ready] {
+        let firmware = FirmwareTest::new();
+        let mut control = MotorControl::default();
+
+        assert!(control.apply(
+            &firmware.motor(),
+            run_state,
+            Rpm::ZERO,
+            SystemInstant::from_ticks(0),
+            ParkingBrakeMode::IDLE,
+            MotorCurrent::new(Current::from_amps(50.0)),
+        ));
+        assert_eq!(firmware.duty_command_count(), 1);
+    }
+}
+
+#[test]
 fn shared_motor_control_sets_zero_once_while_disabled() {
     let firmware = FirmwareTest::new();
     let mut control = MotorControl::default();
 
     assert!(control.apply(
         &firmware.motor(),
-        MotorControlRunState::Disabled,
+        FloatOutBoyRunState::Disabled,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
         ParkingBrakeMode::IDLE,
@@ -53,7 +72,7 @@ fn shared_motor_control_sets_zero_once_while_disabled() {
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
     assert!(!control.apply(
         &firmware.motor(),
-        MotorControlRunState::Disabled,
+        FloatOutBoyRunState::Disabled,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
         ParkingBrakeMode::IDLE,
@@ -70,7 +89,7 @@ fn shared_motor_control_holds_above_10_erpm_and_does_not_reset_expired_timer_on_
     // Stationary > 1 s since default timer epoch: parking-brake entry must NOT reset the expired timer.
     assert!(control.apply(
         &firmware.motor(),
-        MotorControlRunState::Idle,
+        FloatOutBoyRunState::Ready,
         Rpm::ZERO,
         SystemInstant::from_ticks(20_000),
         ParkingBrakeMode::IDLE,
@@ -84,7 +103,7 @@ fn shared_motor_control_holds_above_10_erpm_and_does_not_reset_expired_timer_on_
     // Moving at 15 ERPM (> 10 ERPM threshold) refreshes the brake timer and engages duty-0 hold.
     assert!(control.apply(
         &firmware.motor(),
-        MotorControlRunState::Idle,
+        FloatOutBoyRunState::Ready,
         Rpm::from_revolutions_per_minute(15.0),
         SystemInstant::from_ticks(20_100),
         ParkingBrakeMode::IDLE,
@@ -107,7 +126,7 @@ fn shared_motor_control_modulates_requested_current_for_tones() {
         control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
         assert!(control.apply(
             &firmware.motor(),
-            MotorControlRunState::Running,
+            FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
             ParkingBrakeMode::IDLE,
@@ -119,7 +138,7 @@ fn shared_motor_control_modulates_requested_current_for_tones() {
     control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
     assert!(control.apply(
         &firmware.motor(),
-        MotorControlRunState::Running,
+        FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
         ParkingBrakeMode::IDLE,
@@ -131,7 +150,7 @@ fn shared_motor_control_modulates_requested_current_for_tones() {
     control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
     assert!(control.apply(
         &firmware.motor(),
-        MotorControlRunState::Running,
+        FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
         ParkingBrakeMode::IDLE,
@@ -159,7 +178,7 @@ fn continuous_tone_replaces_a_click_without_inheriting_its_stop_count() {
         }
         assert!(control.apply(
             &firmware.motor(),
-            MotorControlRunState::Running,
+            FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
             ParkingBrakeMode::NEVER,
@@ -182,7 +201,7 @@ fn shared_motor_control_keeps_high_frequency_tones_alive() {
     control.request_current(MotorCurrent::new(Current::ZERO));
     assert!(control.apply(
         &firmware.motor(),
-        MotorControlRunState::Running,
+        FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
         ParkingBrakeMode::NEVER,
@@ -204,7 +223,7 @@ fn shared_motor_control_preserves_long_tone_half_periods_above_255_ticks() {
     for tick in 1..=500 {
         assert!(control.apply(
             &firmware.motor(),
-            MotorControlRunState::Running,
+            FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(tick),
             ParkingBrakeMode::NEVER,
@@ -244,7 +263,7 @@ fn shared_motor_control_stops_tone_on_invalid_frequency_rate_or_intensity() {
         control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
         assert!(control.apply(
             &firmware.motor(),
-            MotorControlRunState::Running,
+            FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
             ParkingBrakeMode::NEVER,

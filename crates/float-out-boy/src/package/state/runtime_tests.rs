@@ -1,10 +1,9 @@
 use super::FloatOutBoyPackageState;
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
 use crate::package::test_support::{
-    FloatOutBoyConfigTestBytes, balance_filter_with_pitch, collect_beeper_ticks,
+    FloatOutBoyConfigTestBytes, balance_filter_with_pitch, board, collect_beeper_ticks,
     default_float_out_boy_config_bytes, edit_config, editable_config_from_state,
-    run_stationary_imu_tick, sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
+    run_stationary_imu_tick, sample_all_data_payloads_with_ride_state, tick,
 };
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
@@ -18,8 +17,8 @@ use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::types::*;
 use vescpkg_rs::{BmsSample, BmsTemperature};
 
+use crate::package::test_support::send_app_data_reply;
 use std::cell::Cell;
-use std::vec::Vec;
 
 #[test]
 fn startup_expires_disengage_epoch_one_minute_like_fixed_refloat() {
@@ -60,10 +59,9 @@ fn startup_ready_gate_refreshes_imu_attitude_like_float_out_boy() {
         Angle::from_radians(-0.125),
         Angle::from_radians(0.0),
     );
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
 
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     assert_eq!(
@@ -75,66 +73,49 @@ fn startup_ready_gate_refreshes_imu_attitude_like_float_out_boy() {
 }
 
 #[test]
-fn startup_ready_above_low_voltage_margin_schedules_one_long_beep_like_float_out_boy() {
-    let telemetry = FirmwareTest::new()
-        .with_input_voltage(InputVoltage::new(Voltage::from_volts(60.0)))
-        .with_battery_cell_count(BatteryCellCount::try_new(18).expect("18s battery"));
-    telemetry.set_imu_ready(true);
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    enable_beeper(&mut state);
+fn startup_ready_beep_sequence_tracks_low_voltage_margin_like_float_out_boy() {
+    let one_beep = [
+        (1, FloatOutBoyBeeperLevel::Low),
+        (26, FloatOutBoyBeeperLevel::Low),
+        (52, FloatOutBoyBeeperLevel::High),
+        (78, FloatOutBoyBeeperLevel::Low),
+    ];
+    let two_beeps = [
+        (1, FloatOutBoyBeeperLevel::Low),
+        (26, FloatOutBoyBeeperLevel::Low),
+        (52, FloatOutBoyBeeperLevel::High),
+        (78, FloatOutBoyBeeperLevel::Low),
+        (104, FloatOutBoyBeeperLevel::High),
+        (130, FloatOutBoyBeeperLevel::Low),
+    ];
 
-    tick_float_out_boy_state(
-        &mut state,
-        SystemInstant::from_ticks(0),
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    for (battery_voltage, low_battery, limit, expected) in [
+        (60.0, false, 900, &one_beep[..]),
+        (58.0, true, 1_500, &two_beeps[..]),
+    ] {
+        let telemetry = FirmwareTest::new()
+            .with_input_voltage(InputVoltage::new(Voltage::from_volts(battery_voltage)))
+            .with_battery_cell_count(BatteryCellCount::try_new(18).expect("18s battery"));
+        telemetry.set_imu_ready(true);
+        let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+        enable_beeper(&mut state);
 
-    let changes = collect_beeper_ticks(&mut state, 1..=900);
+        tick(&mut state, &telemetry, 0);
 
-    assert_eq!(
-        changes,
-        [
-            (1, FloatOutBoyBeeperLevel::Low),
-            (26, FloatOutBoyBeeperLevel::Low),
-            (52, FloatOutBoyBeeperLevel::High),
-            (78, FloatOutBoyBeeperLevel::Low),
-        ]
-    );
-}
-
-#[test]
-fn startup_ready_below_low_voltage_margin_reports_low_battery_and_beeps_twice() {
-    let telemetry = FirmwareTest::new()
-        .with_input_voltage(InputVoltage::new(Voltage::from_volts(58.0)))
-        .with_battery_cell_count(BatteryCellCount::try_new(18).expect("18s battery"));
-    telemetry.set_imu_ready(true);
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    enable_beeper(&mut state);
-
-    tick_float_out_boy_state(
-        &mut state,
-        SystemInstant::from_ticks(0),
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
-
-    assert_eq!(
-        state.all_data_payloads().beep_reason(),
-        FloatOutBoyBeepReason::LowBattery
-    );
-    let changes = collect_beeper_ticks(&mut state, 1..=1_500);
-    assert_eq!(
-        changes,
-        [
-            (1, FloatOutBoyBeeperLevel::Low),
-            (26, FloatOutBoyBeeperLevel::Low),
-            (52, FloatOutBoyBeeperLevel::High),
-            (78, FloatOutBoyBeeperLevel::Low),
-            (104, FloatOutBoyBeeperLevel::High),
-            (130, FloatOutBoyBeeperLevel::Low),
-        ]
-    );
+        if low_battery {
+            assert_eq!(
+                state.all_data_payloads().beep_reason(),
+                FloatOutBoyBeepReason::LowBattery,
+                "battery voltage: {battery_voltage} V"
+            );
+        }
+        let changes = collect_beeper_ticks(&mut state, 1..=limit);
+        assert_eq!(
+            changes.as_slice(),
+            expected,
+            "battery voltage: {battery_voltage} V"
+        );
+    }
 }
 
 #[test]
@@ -181,13 +162,9 @@ fn startup_ready_gate_does_not_engage_active_footpads_until_next_loop() {
     let app_data = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
-    let imu = telemetry.imu();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Startup,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Startup, FloatOutBoyMode::Normal);
 
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     // C map: `STATE_STARTUP` sets READY and breaks at
     // `third_party/float-out-boy/src/main.c:833-852`; READY engagement cannot run
@@ -208,7 +185,6 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
         Angle::from_radians(0.25),
         Angle::from_radians(0.0),
     );
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(1.2)));
     state.balance_loop.pid.integral_torque = state
@@ -219,7 +195,7 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
     state.balance_loop.pid.kp_accel_scale = PidScale::new(0.4);
     state.balance_loop.pid.kp2_accel_scale = PidScale::new(0.5);
 
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     assert_eq!(
@@ -263,7 +239,6 @@ fn disabled_config_applies_before_startup_ready_like_float_out_boy() {
     let app_data = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
-    let imu = telemetry.imu();
     let mut incoming = default_float_out_boy_config_bytes();
     incoming.edit_float_out_boy_config(|config| {
         assert!(config.set(
@@ -274,7 +249,7 @@ fn disabled_config_applies_before_startup_ready_like_float_out_boy() {
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
 
     assert!(state.store_serialized_config(&incoming));
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     // Upstream `configure(d)` applies `disabled` before the control-loop
     // startup gate at `third_party/float-out-boy/src/main.c:184-190`; `state_set_disabled` forces
@@ -293,10 +268,7 @@ fn disabled_config_applies_when_imu_timeout_stops_running() {
     telemetry.set_imu_ready(true);
     let imu = telemetry.imu();
     let motor = telemetry.motor();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     assert!(state.serialized_config.editor().set(
         crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
         true
@@ -345,7 +317,6 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
         Angle::from_radians(0.0),
         Angle::from_radians(0.0),
     );
-    let imu = telemetry.imu();
     let bindings = telemetry.motor();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
@@ -362,7 +333,7 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     state.balance_loop.pid.kp_accel_scale = PidScale::new(0.4);
     state.balance_loop.pid.kp2_accel_scale = PidScale::new(0.5);
 
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     let ride_state = payloads.ride_state();
@@ -414,7 +385,6 @@ fn ready_normal_charging_does_not_engage_like_float_out_boy_can_engage() {
     let app_data = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
-    let imu = telemetry.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
@@ -428,7 +398,7 @@ fn ready_normal_charging_does_not_engage_like_float_out_boy_can_engage() {
             .with_ride_state(charging_state),
     );
 
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream `can_engage(d)` rejects charging state before checking
@@ -449,11 +419,10 @@ fn motor_payload_refreshes_like_float_out_boy_motor_data_update() {
             DutyCycle::new(SignedRatio::from_ratio_const(-0.375)),
         )
         .with_directional_motor_current(DirectionalMotorCurrent::new(Current::from_amps(-6.75)));
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
     state.reconfigure_active_config();
 
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     assert_f32_eq!(
@@ -492,24 +461,17 @@ fn foc_id_current_refreshes_like_float_out_boy_all_data() {
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
     state.refresh_runtime_state(&telemetry.telemetry(), &imu, now);
 
-    let mut packet = Vec::new();
-    let mut now = || now;
-    let mut reply = |bytes: &[u8]| {
-        packet.extend_from_slice(bytes);
-        true
-    };
-    assert!(state.dispatch_app_data_packet_with_runtime(
+    let (handled, packet) = send_app_data_reply(
+        &mut state,
         &telemetry.telemetry(),
-        &imu,
-        &mut now,
-        &mut reply,
+        now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::GetAllData.id(),
             0,
         ],
-    ));
-
+    );
+    assert!(handled);
     let payloads = state.all_data_payloads();
     assert_f32_eq!(
         payloads
@@ -577,10 +539,7 @@ fn running_enters_reverse_stop_from_reverse_distance_like_refloat() {
         )
         .with_signed_trip_distance(SignedTripDistance::new(Distance::from_meters(-0.03)));
     telemetry.set_imu_ready(true);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyFaultConfig::REVERSESTOP_FIELD,
@@ -588,12 +547,7 @@ fn running_enters_reverse_stop_from_reverse_distance_like_refloat() {
         ));
     });
 
-    tick_float_out_boy_state(
-        &mut state,
-        app_data,
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     // Refloat starts reverse-stop after more than two approximate motor steps
     // of reverse travel.
@@ -614,10 +568,7 @@ fn reverse_erpm_without_distance_does_not_enter_refloat_reverse_stop() {
         DutyCycle::new(SignedRatio::from_ratio_const(0.0)),
     );
     telemetry.set_imu_ready(true);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyFaultConfig::REVERSESTOP_FIELD,
@@ -625,12 +576,7 @@ fn reverse_erpm_without_distance_does_not_enter_refloat_reverse_stop() {
         ));
     });
 
-    tick_float_out_boy_state(
-        &mut state,
-        app_data,
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     assert_eq!(
         state.all_data_payloads().ride_state().setpoint_adjustment(),
@@ -1306,7 +1252,7 @@ fn tick_running_protective_pushback(
     telemetry: &FirmwareTest,
     now: SystemInstant,
 ) {
-    tick_float_out_boy_state(state, now, &telemetry.telemetry(), &telemetry.imu());
+    tick(state, telemetry, now.as_ticks());
 }
 
 fn enable_bms(state: &mut FloatOutBoyPackageState) {
@@ -1402,12 +1348,7 @@ fn running_enters_duty_pushback_above_configured_threshold_like_float_out_boy() 
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
 
-    tick_float_out_boy_state(
-        &mut state,
-        app_data,
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     // Default Float Out Boy duty pushback targets 5 degrees above 0.80 duty and
     // moves by `duty_pushback_speed / hertz` each loop.
@@ -2045,12 +1986,7 @@ fn running_duty_pushback_uses_negative_target_for_reverse_erpm_like_float_out_bo
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
 
-    tick_float_out_boy_state(
-        &mut state,
-        app_data,
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     assert_eq!(
         state.all_data_payloads().setpoints().board(),
@@ -2067,12 +2003,7 @@ fn running_duty_at_threshold_does_not_push_back_like_float_out_boy() {
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
 
-    tick_float_out_boy_state(
-        &mut state,
-        app_data,
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     assert_eq!(
@@ -2091,12 +2022,7 @@ fn running_duty_pushback_clears_below_threshold_like_float_out_boy() {
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
 
-    tick_float_out_boy_state(
-        &mut state,
-        app_data,
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     assert_eq!(
@@ -2118,12 +2044,7 @@ fn running_enters_high_voltage_pushback_one_volt_above_threshold_like_float_out_
         InputVoltage::new(Voltage::from_volts(78.5)),
     );
 
-    tick_float_out_boy_state(
-        &mut state,
-        app_data,
-        &telemetry.telemetry(),
-        &telemetry.imu(),
-    );
+    tick(&mut state, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     assert_eq!(
@@ -2563,9 +2484,8 @@ fn running_duty_pushback_precedes_high_voltage_like_float_out_boy() {
 #[test]
 fn running_runtime_requests_balance_current_like_float_out_boy_loop() {
     let (app_data, telemetry, mut state) = running_runtime_fixture();
-    let imu = telemetry.imu();
 
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 
     // Upstream RUNNING computes `d->balance_current` and applies it from the
@@ -2579,9 +2499,8 @@ fn running_runtime_requests_balance_current_like_float_out_boy_loop() {
 #[test]
 fn running_motor_apply_uses_current_branch_like_float_out_boy_loop() {
     let (app_data, telemetry, mut state) = running_runtime_fixture();
-    let imu = telemetry.imu();
 
-    tick_float_out_boy_state(&mut state, app_data, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, app_data.as_ticks());
     telemetry.set_clock_ticks(1);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 
@@ -2673,10 +2592,7 @@ fn engage_reset_preserves_configured_ride_modifier_filters() {
 
 #[test]
 fn running_config_write_preserves_motor_kinematics_acceleration_history() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     state.motor_kinematics.motion.record(
         Rpm::from_revolutions_per_minute(1_500.0),
         VescSeconds::from_seconds(0.002),

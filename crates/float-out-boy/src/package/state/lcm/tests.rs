@@ -1,6 +1,6 @@
 use super::*;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
 use crate::package::test_support::send_app_data_reply;
+use crate::package::test_support::{dispatch as capture, send};
 use crate::protocol::{FloatOutBoyAllDataPayloads, FloatOutBoyRunState};
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -55,30 +55,23 @@ fn lcm_dispatch_recognizes_exactly_its_six_refloat_commands() {
         if !expected_lcm {
             continue;
         }
-        let mut replies = 0;
-        let handled = state.dispatch_app_data_packet(
+        let (handled, reply) = capture(
+            &mut state,
             &firmware.telemetry(),
             &mut || vescpkg_rs::SystemInstant::from_ticks(0),
-            &mut |_| {
-                replies += 1;
-                true
-            },
             &[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command_id],
         );
-        let expected_replies = usize::from(command != Ok(FloatOutBoyAppDataCommand::LcmLightCtrl));
-
         assert!(handled, "command {command_id}");
-        assert_eq!(replies, expected_replies, "command {command_id}");
+        assert_eq!(
+            reply.as_bytes().is_some(),
+            command != Ok(FloatOutBoyAppDataCommand::LcmLightCtrl),
+            "command {command_id}"
+        );
     }
 
     for packet in [&[][..], &[101][..], &[100, 24][..]] {
         let mut state = external_state();
-        assert!(!state.dispatch_app_data_packet(
-            &firmware.telemetry(),
-            &mut || vescpkg_rs::SystemInstant::from_ticks(0),
-            &mut |_| true,
-            packet,
-        ));
+        assert!(!send(&mut state, &firmware, 0, packet));
     }
 }
 
@@ -320,11 +313,11 @@ fn light_control_payload_is_forwarded_once_by_poll_and_device_info_echoes_name()
     let firmware = FirmwareTest::new();
     let mut state = external_state();
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || vescpkg_rs::SystemInstant::from_ticks(0),
-        &mut |_| true,
-        &[101, 26, 10, 20, 30, 0xaa, 0x55],
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
+        &[101, 26, 10, 20, 30, 0xaa, 0x55]
     ));
 
     let first = dispatch(&mut state, &firmware, &[101, 24, b'L', b'C', b'M', 0]);
@@ -387,12 +380,7 @@ fn light_control_relay_is_safely_capped_at_refloats_64_byte_storage() {
     let mut command = vec![101, 26, 10, 20, 30];
     command.extend(0_u8..70);
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || vescpkg_rs::SystemInstant::from_ticks(0),
-        &mut |_| true,
-        &command,
-    ));
+    assert!(send(&mut state, &firmware, 0, &command));
 
     let response = dispatch(&mut state, &firmware, &[101, 24]);
     assert_eq!(response.len(), 14 + MAX_LCM_PAYLOAD_LENGTH);
@@ -403,18 +391,14 @@ fn light_control_relay_is_safely_capped_at_refloats_64_byte_storage() {
 fn refloat_reserved_lcm_debug_command_remains_undispatched() {
     let firmware = FirmwareTest::new();
     let mut state = external_state();
-    let mut sent = false;
-
-    assert!(!state.dispatch_app_data_packet(
+    let (handled, reply) = capture(
+        &mut state,
         &firmware.telemetry(),
         &mut || vescpkg_rs::SystemInstant::from_ticks(0),
-        &mut |_| {
-            sent = true;
-            true
-        },
         &[101, FloatOutBoyAppDataCommand::LcmDebug.id()],
-    ));
-    assert!(!sent);
+    );
+    assert!(!handled);
+    assert!(reply.as_bytes().is_none());
 }
 
 #[test]

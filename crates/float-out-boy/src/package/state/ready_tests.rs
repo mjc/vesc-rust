@@ -1,6 +1,6 @@
 use super::super::test_support::{
     FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, configure_startup_click, edit_config,
-    sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
+    sample_all_data_payloads_with_ride_state, tick,
 };
 use super::FloatOutBoyPackageState;
 use crate::protocol::{
@@ -41,7 +41,6 @@ fn app_data_ready_uses_configured_startup_tolerances_like_float_out_boy() {
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::ZERO);
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(ready_payloads(
         FloatOutBoyMode::Normal,
         Angle::from_degrees(20.0),
@@ -58,7 +57,7 @@ fn app_data_ready_uses_configured_startup_tolerances_like_float_out_boy() {
         ));
     });
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     // Upstream READY engages only inside configured startup pitch/roll
     // tolerances at `third_party/float-out-boy/src/main.c:1033-1036`.
@@ -73,7 +72,6 @@ fn app_data_ready_pushstart_uses_wide_pitch_gate_like_float_out_boy() {
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new().with_motor_erpm(1200.0);
     configure_ready_imu(&telemetry, Angle::ZERO);
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(ready_payloads(
         FloatOutBoyMode::Normal,
         Angle::from_degrees(20.0),
@@ -86,7 +84,7 @@ fn app_data_ready_pushstart_uses_wide_pitch_gate_like_float_out_boy() {
         ));
     });
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream READY push-start engages above 1000 ERPM when `can_engage`
@@ -104,7 +102,6 @@ fn app_data_ready_pushstart_reverse_stop_blocks_negative_erpm_like_float_out_boy
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new().with_motor_erpm(-1200.0);
     configure_ready_imu(&telemetry, Angle::ZERO);
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(ready_payloads(
         FloatOutBoyMode::Normal,
         Angle::from_degrees(20.0),
@@ -121,7 +118,7 @@ fn app_data_ready_pushstart_reverse_stop_blocks_negative_erpm_like_float_out_boy
         ));
     });
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream ignores backwards push-start when reverse stop is enabled
@@ -134,14 +131,13 @@ fn app_data_ready_normal_both_footpads_engages_like_float_out_boy_start_conditio
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::from_radians(0.1));
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(ready_payloads(
         FloatOutBoyMode::Normal,
         Angle::from_degrees(0.05),
     ));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream READY engages when startup pitch/roll tolerances and
@@ -160,7 +156,6 @@ fn config_persistence_in_progress_blocks_ready_engagement() {
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::from_radians(0.1));
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(ready_payloads(
         FloatOutBoyMode::Normal,
         Angle::from_degrees(0.05),
@@ -169,7 +164,7 @@ fn config_persistence_in_progress_blocks_ready_engagement() {
     state.initialize_time_epochs(lifecycle);
     assert!(state.begin_active_config_persistence(lifecycle).is_some());
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
@@ -182,7 +177,6 @@ fn ready_engage_plays_the_configured_three_transition_motor_click_like_refloat()
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::from_radians(0.1));
-    let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(ready_payloads(
         FloatOutBoyMode::Normal,
         Angle::from_degrees(0.05),
@@ -192,7 +186,7 @@ fn ready_engage_plays_the_configured_three_transition_motor_click_like_refloat()
         .initialize_frequency_tracking(SampleRate::from_hertz(832.0), SystemInstant::from_ticks(0));
     configure_startup_click(&mut state, WireByte::new(6));
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     for expected in [6.0, -6.0, -6.0] {
         assert!(state.apply_motor_control(
@@ -215,7 +209,6 @@ fn app_data_ready_flywheel_without_footpads_engages_like_float_out_boy_can_engag
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::from_radians(0.1));
-    let imu = telemetry.imu();
     let no_footpads = FloatOutBoyFootpadSample::new(
         Voltage::from_volts(0.0),
         Voltage::from_volts(0.0),
@@ -227,7 +220,7 @@ fn app_data_ready_flywheel_without_footpads_engages_like_float_out_boy_can_engag
         no_footpads,
     ));
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream `can_engage(d)` keeps FLYWHEEL mode engaged after footpad
@@ -244,7 +237,6 @@ fn app_data_ready_flywheel_pressed_footpad_stops_flywheel_like_upstream_fix() {
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::ZERO);
-    let imu = telemetry.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Flywheel,
@@ -260,7 +252,7 @@ fn app_data_ready_flywheel_pressed_footpad_stops_flywheel_like_upstream_fix() {
             .with_footpad(pressed_footpad),
     );
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     let ride_state = state.all_data_payloads().ride_state();
     // Upstream READY handles FLYWHEEL abort/both-footpad before start
@@ -271,101 +263,73 @@ fn app_data_ready_flywheel_pressed_footpad_stops_flywheel_like_upstream_fix() {
 }
 
 #[test]
-fn app_data_ready_single_footpad_engages_when_dual_switch_config_is_set() {
-    let lifecycle = SystemInstant::from_ticks(0);
+fn app_data_ready_single_footpad_engagement_obeys_dual_switch_and_simple_start_gates() {
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::from_radians(0.1));
-    let imu = telemetry.imu();
-    let payloads = ready_payloads(FloatOutBoyMode::Normal, Angle::from_degrees(0.05));
     let single_footpad = FloatOutBoyFootpadSample::new(
         Voltage::from_volts(0.8),
         Voltage::from_volts(0.0),
         FloatOutBoyFootpadState::Left,
     );
-    let mut state = FloatOutBoyPackageState::new(
-        payloads
-            .with_balance_pitch(Angle::from_radians(0.05))
-            .with_footpad(single_footpad),
-    );
-    edit_config(&mut state, |config| {
-        assert!(config.set(
-            crate::config::FloatOutBoyFaultConfig::DUAL_SWITCH_FIELD,
-            true
-        ));
-    });
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    for (case, dual_switch, simple_start, ticks, expected_run_state, expected_adjustment) in [
+        (
+            "dual switch enabled",
+            true,
+            false,
+            0,
+            FloatOutBoyRunState::Running,
+            FloatOutBoySetpointAdjustment::Centering,
+        ),
+        (
+            "default config",
+            false,
+            false,
+            0,
+            FloatOutBoyRunState::Ready,
+            FloatOutBoySetpointAdjustment::None,
+        ),
+        (
+            "simple start after disengage grace",
+            false,
+            true,
+            20_001,
+            FloatOutBoyRunState::Running,
+            FloatOutBoySetpointAdjustment::Centering,
+        ),
+    ] {
+        let mut state = FloatOutBoyPackageState::new(
+            ready_payloads(FloatOutBoyMode::Normal, Angle::from_radians(0.05))
+                .with_footpad(single_footpad),
+        );
+        state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
+        if dual_switch || simple_start {
+            edit_config(&mut state, |config| {
+                if dual_switch {
+                    assert!(config.set(
+                        crate::config::FloatOutBoyFaultConfig::DUAL_SWITCH_FIELD,
+                        true
+                    ));
+                }
+                if simple_start {
+                    assert!(config.set(
+                        crate::config::FloatOutBoyStartupConfig::SIMPLESTART_FIELD,
+                        true
+                    ));
+                }
+            });
+        }
 
-    let ride_state = state.all_data_payloads().ride_state();
-    // Upstream `can_engage(d)` allows a single footpad when
-    // `fault_is_dual_switch` is enabled at `third_party/float-out-boy/src/main.c:338-342`.
-    assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Running);
-    assert_eq!(
-        ride_state.setpoint_adjustment(),
-        FloatOutBoySetpointAdjustment::Centering
-    );
-}
+        tick(&mut state, &telemetry, ticks);
 
-#[test]
-fn app_data_ready_single_footpad_default_config_does_not_engage_like_float_out_boy_can_engage() {
-    let lifecycle = SystemInstant::from_ticks(0);
-    let telemetry = FirmwareTest::new();
-    configure_ready_imu(&telemetry, Angle::from_radians(0.1));
-    let imu = telemetry.imu();
-    let payloads = ready_payloads(FloatOutBoyMode::Normal, Angle::from_degrees(0.05));
-    let single_footpad = FloatOutBoyFootpadSample::new(
-        Voltage::from_volts(0.8),
-        Voltage::from_volts(0.0),
-        FloatOutBoyFootpadState::Left,
-    );
-    let mut state = FloatOutBoyPackageState::new(
-        payloads
-            .with_balance_pitch(Angle::from_radians(0.05))
-            .with_footpad(single_footpad),
-    );
-
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
-
-    let ride_state = state.all_data_payloads().ride_state();
-    // Upstream `can_engage(d)` keeps a single footpad gated unless
-    // `fault_is_dual_switch` or simple start is enabled at `third_party/float-out-boy/src/main.c:338-342`.
-    assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
-    assert_eq!(
-        ride_state.setpoint_adjustment(),
-        FloatOutBoySetpointAdjustment::None
-    );
-}
-
-#[test]
-fn app_data_ready_simple_start_single_footpad_engages_after_disengage_grace_like_float_out_boy() {
-    let lifecycle = SystemInstant::from_ticks(20_001);
-    let telemetry = FirmwareTest::new();
-    configure_ready_imu(&telemetry, Angle::from_radians(0.1));
-    let imu = telemetry.imu();
-    let payloads = ready_payloads(FloatOutBoyMode::Normal, Angle::from_degrees(0.05));
-    let single_footpad = FloatOutBoyFootpadSample::new(
-        Voltage::from_volts(0.8),
-        Voltage::from_volts(0.0),
-        FloatOutBoyFootpadState::Left,
-    );
-    let mut state = FloatOutBoyPackageState::new(
-        payloads
-            .with_balance_pitch(Angle::from_radians(0.05))
-            .with_footpad(single_footpad),
-    );
-    edit_config(&mut state, |config| {
-        assert!(config.set(
-            crate::config::FloatOutBoyStartupConfig::SIMPLESTART_FIELD,
-            true
-        ));
-    });
-
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
-
-    let ride_state = state.all_data_payloads().ride_state();
-    assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Running);
-    assert_eq!(
-        ride_state.setpoint_adjustment(),
-        FloatOutBoySetpointAdjustment::Centering
-    );
+        let ride_state = state.all_data_payloads().ride_state();
+        // `can_engage` admits a single footpad with dual-switch or simple-start
+        // enabled; simple-start also waits through the disengage grace period.
+        assert_eq!(ride_state.run_state(), expected_run_state, "{case}");
+        assert_eq!(
+            ride_state.setpoint_adjustment(),
+            expected_adjustment,
+            "{case}"
+        );
+    }
 }

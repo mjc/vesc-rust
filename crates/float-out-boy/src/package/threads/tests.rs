@@ -2,8 +2,8 @@ use super::super::state::FloatOutBoyPackageState;
 use super::prepare_float_out_boy_aux_thread_tick;
 use crate::beeper::FloatOutBoyBeeperAlert;
 use crate::package::test_support::{
-    FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, default_float_out_boy_config_bytes,
-    sample_all_data_payloads_with_ride_state, strip_of,
+    FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, board,
+    default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
 };
 use crate::protocol::{
     FloatOutBoyAllDataPayloads, FloatOutBoyBeepReason, FloatOutBoyFootpadState, FloatOutBoyMode,
@@ -66,10 +66,7 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     firmware.set_imu_ready(true);
     let sampled_at = SystemInstant::from_ticks(1_000);
     firmware.set_clock_ticks(sampled_at.as_ticks());
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Running,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.initialize_imu_timeout(sampled_at);
     let input = super::ControllerInputSnapshot::DISABLED;
@@ -110,10 +107,7 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
     let started = SystemInstant::from_ticks(0);
     let eligible_at = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ + 1);
     firmware.set_clock_ticks(eligible_at.as_ticks());
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let mut config = FloatOutBoyConfigImage::defaults();
     assert!(config.editor().set(
         FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
@@ -323,10 +317,7 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
     let firmware = FirmwareTest::new();
     firmware.set_imu_ready(true);
     firmware.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
@@ -475,10 +466,7 @@ fn float_out_boy_main_thread_forces_footpad_warning_on_and_off_like_float_out_bo
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
     pkg.with_state_mut(|state| {
-        *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-            FloatOutBoyRunState::Running,
-            FloatOutBoyMode::Normal,
-        ));
+        *state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
         let mut config = default_float_out_boy_config_bytes();
         config[248] = 1;
         let _ = state.store_serialized_config(&config);
@@ -530,10 +518,7 @@ fn float_out_boy_main_thread_holds_duty_warning_for_duty_pushback_like_float_out
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
     pkg.with_state_mut(|state| {
-        *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-            FloatOutBoyRunState::Running,
-            FloatOutBoyMode::Normal,
-        ));
+        *state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
         let mut config = default_float_out_boy_config_bytes();
         config[70] = 1;
         config[248] = 1;
@@ -1351,7 +1336,7 @@ fn failed_aux_backup_cools_down_without_starving_ocv_housekeeping() {
     pkg.with_state_mut(|state| {
         *state = FloatOutBoyPackageState::new(parked_ocv_payloads());
         state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-        state.finish_startup_configure(crate::package::state::FirmwareImuMigration::NotRequired);
+        state.finish_startup_configure();
         state.mark_ocv_parked_save_needed();
     })
     .expect("package state");

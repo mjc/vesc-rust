@@ -4,6 +4,7 @@
 //! `src/motor_control.c`; the package retains ownership of its run-state mapping
 //! and configured parking-brake/current values.
 
+use crate::protocol::FloatOutBoyRunState;
 use core::num::{NonZeroU8, NonZeroU16};
 use vescpkg_rs::{BrakeCurrent, DutyCycle, MotorCurrent, MotorOutput, WireByte};
 use vescpkg_rs::{
@@ -12,17 +13,6 @@ use vescpkg_rs::{
 
 const CURRENT_OFF_DELAY: VescSeconds = VescSeconds::from_seconds(0.05);
 const ERPM_MOVING_THRESHOLD: Rpm = Rpm::from_revolutions_per_minute(10.0);
-
-/// Package run-state distinctions consumed by motor-output policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MotorControlRunState {
-    /// Apply zero current once, then leave disabled motor output untouched.
-    Disabled,
-    /// Apply package idle and parking-brake policy.
-    Idle,
-    /// Apply running motor requests and running idle fallback.
-    Running,
-}
 
 /// Open byte value for package parking-brake policy.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -221,13 +211,13 @@ impl MotorControl {
     pub fn apply(
         &mut self,
         motor: &impl MotorOutput,
-        run_state: MotorControlRunState,
+        run_state: FloatOutBoyRunState,
         abs_erpm: Rpm,
         system_time_ticks: SystemInstant,
         parking_brake_mode: ParkingBrakeMode,
         brake_current: MotorCurrent,
     ) -> bool {
-        if run_state == MotorControlRunState::Disabled {
+        if run_state == FloatOutBoyRunState::Disabled {
             if !self.disabled {
                 let applied = motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok();
                 self.disabled = true;
@@ -239,12 +229,12 @@ impl MotorControl {
         self.disabled = false;
         if parking_brake_mode == ParkingBrakeMode::ALWAYS
             || parking_brake_mode == ParkingBrakeMode::IDLE
-                && run_state == MotorControlRunState::Idle
+                && run_state != FloatOutBoyRunState::Running
                 && abs_erpm < Rpm::from_revolutions_per_minute(50.0)
         {
             self.parking_brake_active = true;
         } else if parking_brake_mode == ParkingBrakeMode::NEVER
-            || run_state == MotorControlRunState::Running
+            || run_state == FloatOutBoyRunState::Running
         {
             self.parking_brake_active = false;
         }

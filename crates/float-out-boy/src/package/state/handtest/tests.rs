@@ -1,9 +1,8 @@
 use super::*;
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::package::test_support::FloatOutBoyAppDataTestExt;
 use crate::package::test_support::{
-    balance_filter_with_pitch, collect_beeper_ticks, editable_config_from_bytes,
-    editable_config_from_state, sample_all_data_payloads_with_ride_state, tick_float_out_boy_state,
+    balance_filter_with_pitch, board, collect_beeper_ticks, editable_config_from_bytes,
+    editable_config_from_state, sample_all_data_payloads_with_ride_state, send, tick,
 };
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyMode,
@@ -34,8 +33,7 @@ fn handtest_request_selects_mode_only_while_ready_like_float_out_boy() {
             FloatOutBoyMode::Flywheel,
         ),
     ] {
-        let mut state =
-            FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(run_state, mode));
+        let mut state = board(run_state, mode);
         assert!(matches!(
             state.prepare_handtest_command(&[1]),
             Some(PreparedConfigRestore::AcceptedWithoutRead)
@@ -49,16 +47,13 @@ fn handtest_packet_toggles_ready_mode_and_safety_config_like_float_out_boy_qml()
     let firmware = FirmwareTest::new();
     // QML sends COMMAND_HANDTEST at `float-out-boy/ui.qml.in:764-768`; C toggles
     // mode and temporary safety config at `third_party/float-out-boy/src/main.c:1421-1450`.
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let original_config = *state.serialized_config();
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::Handtest.id(),
@@ -78,10 +73,10 @@ fn handtest_packet_toggles_ready_mode_and_safety_config_like_float_out_boy_qml()
         expected_handtest_config.as_bytes()
     );
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::Handtest.id(),
@@ -99,16 +94,13 @@ fn handtest_packet_toggles_ready_mode_and_safety_config_like_float_out_boy_qml()
 fn handtest_disable_only_refreshes_idle_epoch_like_refloat_configure() {
     let firmware = FirmwareTest::new();
     firmware.set_clock_ticks(42);
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.idle_ticks = SystemInstant::from_ticks(7);
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(99),
-        &mut |_| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        99,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::Handtest.id(),
@@ -117,10 +109,10 @@ fn handtest_disable_only_refreshes_idle_epoch_like_refloat_configure() {
     ));
     assert_eq!(state.idle_ticks, SystemInstant::from_ticks(7));
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(99),
-        &mut |_| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        99,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::Handtest.id(),
@@ -133,10 +125,7 @@ fn handtest_disable_only_refreshes_idle_epoch_like_refloat_configure() {
 #[test]
 fn handtest_disable_restores_eeprom_not_the_enable_time_image_like_float_out_boy() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let mut persisted = editable_config_from_state(&state);
     assert!(persisted.editor().set(
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
@@ -159,20 +148,20 @@ fn handtest_disable_restores_eeprom_not_the_enable_time_image_like_float_out_boy
     ));
     state.replace_serialized_config_for_test(&volatile);
 
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::Handtest.id(),
             1,
         ],
     ));
-    assert!(state.dispatch_app_data_packet(
-        &firmware.telemetry(),
-        &mut || SystemInstant::from_ticks(0),
-        &mut |_| true,
+    assert!(send(
+        &mut state,
+        &firmware,
+        0,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::Handtest.id(),
@@ -201,10 +190,8 @@ fn handtest_disable_restores_eeprom_not_the_enable_time_image_like_float_out_boy
 
 #[test]
 fn app_data_handtest_running_recenters_start_setpoint_like_float_out_boy_loop() {
-    let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
-    let imu = telemetry.imu();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Running,
         FloatOutBoyMode::Handtest,
@@ -234,7 +221,7 @@ fn app_data_handtest_running_recenters_start_setpoint_like_float_out_boy_loop() 
     ));
     state.replace_serialized_config_for_test(&config);
 
-    tick_float_out_boy_state(&mut state, lifecycle, &telemetry.telemetry(), &imu);
+    tick(&mut state, &telemetry, 0);
 
     let payloads = state.all_data_payloads();
     // Float Out Boy RUNNING `SAT_CENTERING` uses startup speed and the fixed

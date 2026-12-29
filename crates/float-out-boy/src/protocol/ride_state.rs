@@ -15,7 +15,8 @@ use refloat_protocol::{BeepReason, FootpadState, StateFlags, StateStatusBits};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloatOutBoyRideState {
     run_state: FloatOutBoyRunState,
-    mode_state: FloatOutBoyRideModeState,
+    mode: FloatOutBoyMode,
+    charging: FloatOutBoyChargingState,
     setpoint_adjustment: FloatOutBoySetpointAdjustment,
     stop_condition: FloatOutBoyStopCondition,
     wheelslip: FloatOutBoyWheelSlipState,
@@ -33,47 +34,6 @@ impl Default for FloatOutBoyRideState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FloatOutBoyRideModeState {
-    NotCharging(FloatOutBoyMode),
-    Charging(FloatOutBoyMode),
-}
-
-impl Default for FloatOutBoyRideModeState {
-    fn default() -> Self {
-        Self::NotCharging(FloatOutBoyMode::default())
-    }
-}
-
-impl FloatOutBoyRideModeState {
-    const fn mode(self) -> FloatOutBoyMode {
-        match self {
-            Self::NotCharging(mode) | Self::Charging(mode) => mode,
-        }
-    }
-
-    const fn charging(self) -> FloatOutBoyChargingState {
-        match self {
-            Self::NotCharging(_) => FloatOutBoyChargingState::NotCharging,
-            Self::Charging(_) => FloatOutBoyChargingState::Charging,
-        }
-    }
-
-    const fn with_mode(self, mode: FloatOutBoyMode) -> Self {
-        match self {
-            Self::NotCharging(_) => Self::NotCharging(mode),
-            Self::Charging(_) => Self::Charging(mode),
-        }
-    }
-
-    const fn with_charging(self, charging: FloatOutBoyChargingState) -> Self {
-        match charging {
-            FloatOutBoyChargingState::NotCharging => Self::NotCharging(self.mode()),
-            FloatOutBoyChargingState::Charging => Self::Charging(self.mode()),
-        }
-    }
-}
-
 impl FloatOutBoyRideState {
     /// Build a Float Out Boy ride state from required enum-shaped state.
     #[must_use]
@@ -85,7 +45,8 @@ impl FloatOutBoyRideState {
     ) -> Self {
         Self {
             run_state,
-            mode_state: FloatOutBoyRideModeState::NotCharging(mode),
+            mode,
+            charging: FloatOutBoyChargingState::NotCharging,
             setpoint_adjustment,
             stop_condition,
             wheelslip: FloatOutBoyWheelSlipState::None,
@@ -125,42 +86,42 @@ impl FloatOutBoyRideState {
     /// Return this state with the requested runtime mode.
     #[must_use]
     pub const fn with_mode(mut self, mode: FloatOutBoyMode) -> Self {
-        self.mode_state = self.mode_state.with_mode(mode);
+        self.mode = mode;
         self
     }
 
     /// Return this state with the requested charging state.
     #[must_use]
     pub const fn with_charging(mut self, charging: FloatOutBoyChargingState) -> Self {
-        self.mode_state = self.mode_state.with_charging(charging);
+        self.charging = charging;
         self
     }
 
     /// Return the runtime mode.
     #[must_use]
     pub const fn mode(self) -> FloatOutBoyMode {
-        self.mode_state.mode()
+        self.mode
     }
 
     /// Return the charging state.
     #[must_use]
     pub const fn charging(self) -> FloatOutBoyChargingState {
-        self.mode_state.charging()
+        self.charging
     }
 
     /// Return the Refloat packed status bits for this ride state.
     pub(super) const fn state_status_bits(self, fatal_error: bool) -> StateStatusBits {
         let mut status = StateStatusBits::empty();
-        if matches_charging(self.charging()) {
+        if matches!(self.charging, FloatOutBoyChargingState::Charging) {
             status = status.union(StateStatusBits::CHARGING);
         }
         if fatal_error {
             status = status.union(StateStatusBits::FATAL_ERROR);
         }
-        if matches_darkride(self.darkride) {
+        if matches!(self.darkride, FloatOutBoyDarkRideState::Active) {
             status = status.union(StateStatusBits::DARKRIDE);
         }
-        if matches_wheelslip(self.wheelslip) {
+        if matches!(self.wheelslip, FloatOutBoyWheelSlipState::Detected) {
             status = status.union(StateStatusBits::WHEELSLIP);
         }
         status
@@ -186,26 +147,5 @@ impl FloatOutBoyRideState {
     #[must_use]
     pub const fn setpoint_adjustment_compat(self) -> u8 {
         self.setpoint_adjustment.to_compat()
-    }
-}
-
-const fn matches_charging(state: FloatOutBoyChargingState) -> bool {
-    match state {
-        FloatOutBoyChargingState::NotCharging => false,
-        FloatOutBoyChargingState::Charging => true,
-    }
-}
-
-const fn matches_darkride(state: FloatOutBoyDarkRideState) -> bool {
-    match state {
-        FloatOutBoyDarkRideState::Upright => false,
-        FloatOutBoyDarkRideState::Active => true,
-    }
-}
-
-const fn matches_wheelslip(state: FloatOutBoyWheelSlipState) -> bool {
-    match state {
-        FloatOutBoyWheelSlipState::None => false,
-        FloatOutBoyWheelSlipState::Detected => true,
     }
 }
