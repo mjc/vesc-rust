@@ -27,6 +27,15 @@ impl Snapshot {
             right: id,
         }
     }
+
+    const fn pack(self) -> [u32; 2] {
+        [self.left, self.right]
+    }
+
+    const fn unpack(words: [u32; 2]) -> Self {
+        let [left, right] = words;
+        Self { left, right }
+    }
 }
 
 struct SnapshotTag;
@@ -47,7 +56,7 @@ fn assert_send<T: Send>() {}
 #[test]
 fn sync_types_have_expected_marker_traits_and_token_sizes() {
     assert_send_sync::<PackageMutex<u32>>();
-    assert_send_sync::<Seqlock<Snapshot, SnapshotTag>>();
+    assert_send_sync::<Seqlock<[u32; 2], SnapshotTag>>();
     assert_send_sync::<SpscQueue<u32, 4, ProducerTag, ConsumerTag>>();
     assert_send_sync::<FirmwareSemaphore>();
     assert_send_sync::<AtomicFlag>();
@@ -135,27 +144,44 @@ fn package_mutex_serializes_concurrent_cross_thread_mutations() {
 
 #[test]
 fn seqlock_round_trips_snapshots_and_advances_even_sequence() {
-    let (seqlock, mut writer) = Seqlock::<Snapshot, SnapshotTag>::new_pair(Snapshot::from_id(7));
+    let (seqlock, mut writer) =
+        Seqlock::<[u32; 2], SnapshotTag>::new_pair(Snapshot::from_id(7).pack());
     assert_eq!(seqlock.sequence(), 0);
-    assert_eq!(seqlock.try_read(), Some(Snapshot::from_id(7)));
-    assert_eq!(seqlock.read(), Some(Snapshot::from_id(7)));
+    assert_eq!(
+        seqlock.try_read().map(Snapshot::unpack),
+        Some(Snapshot::from_id(7))
+    );
+    assert_eq!(
+        seqlock.read().map(Snapshot::unpack),
+        Some(Snapshot::from_id(7))
+    );
 
-    seqlock.write(&mut writer, Snapshot::from_id(42));
+    seqlock.write(&mut writer, Snapshot::from_id(42).pack());
     assert_eq!(seqlock.sequence(), 2);
     assert_eq!(seqlock.sequence() % 2, 0);
-    assert_eq!(seqlock.try_read(), Some(Snapshot::from_id(42)));
-    assert_eq!(seqlock.read(), Some(Snapshot::from_id(42)));
+    assert_eq!(
+        seqlock.try_read().map(Snapshot::unpack),
+        Some(Snapshot::from_id(42))
+    );
+    assert_eq!(
+        seqlock.read().map(Snapshot::unpack),
+        Some(Snapshot::from_id(42))
+    );
 
-    seqlock.write(&mut writer, Snapshot::from_id(u32::MAX));
+    seqlock.write(&mut writer, Snapshot::from_id(u32::MAX).pack());
     assert_eq!(seqlock.sequence(), 4);
-    assert_eq!(seqlock.read(), Some(Snapshot::from_id(u32::MAX)));
+    assert_eq!(
+        seqlock.read().map(Snapshot::unpack),
+        Some(Snapshot::from_id(u32::MAX))
+    );
 }
 
 #[test]
 fn seqlock_preserves_snapshot_consistency_under_concurrent_writes() {
     const WRITES: u32 = 2_000;
 
-    let (seqlock, mut writer) = Seqlock::<Snapshot, SnapshotTag>::new_pair(Snapshot::from_id(0));
+    let (seqlock, mut writer) =
+        Seqlock::<[u32; 2], SnapshotTag>::new_pair(Snapshot::from_id(0).pack());
     let seqlock = Arc::new(seqlock);
     let done = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(Barrier::new(2));
@@ -167,29 +193,34 @@ fn seqlock_preserves_snapshot_consistency_under_concurrent_writes() {
         reader_barrier.wait();
         let mut saw_snapshot = false;
         while !reader_done.load(Ordering::Acquire) {
-            if let Some(snapshot) = reader_lock.try_read() {
+            if let Some(words) = reader_lock.try_read() {
+                let snapshot = Snapshot::unpack(words);
                 assert_eq!(snapshot.left, snapshot.right);
                 saw_snapshot = true;
             }
-            if let Some(snapshot) = reader_lock.read() {
+            if let Some(words) = reader_lock.read() {
+                let snapshot = Snapshot::unpack(words);
                 assert_eq!(snapshot.left, snapshot.right);
                 saw_snapshot = true;
             }
         }
-        let final_snapshot = reader_lock.read().expect("final snapshot readable");
+        let final_snapshot = Snapshot::unpack(reader_lock.read().expect("final snapshot readable"));
         assert_eq!(final_snapshot, Snapshot::from_id(WRITES));
         assert!(saw_snapshot);
     });
 
     barrier.wait();
     for id in 1..=WRITES {
-        seqlock.write(&mut writer, Snapshot::from_id(id));
+        seqlock.write(&mut writer, Snapshot::from_id(id).pack());
     }
     done.store(true, Ordering::Release);
     reader.join().expect("reader thread joined");
 
     assert_eq!(seqlock.sequence(), WRITES * 2);
-    assert_eq!(seqlock.read(), Some(Snapshot::from_id(WRITES)));
+    assert_eq!(
+        seqlock.read().map(Snapshot::unpack),
+        Some(Snapshot::from_id(WRITES))
+    );
 }
 
 #[test]
@@ -481,4 +512,333 @@ fn atomic_bitmask_preserves_exclusive_claims_under_contention() {
         handle.join().expect("bitmask thread joined");
     }
     assert_eq!(mask.bits(), 0);
+}
+
+#[cfg(feature = "macros")]
+#[forbid(unsafe_code)]
+mod derived_seqlock_tests {
+    use core::num::NonZeroU16;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use vescpkg_rs::{
+        Angle, BatteryCellCount, BmsSample, BmsTemperature, Current, DirectionalCurrentLimits,
+        DutyCycle, DutyCycleLimit, ElectricalSpeed, FirmwareFaultRecord, FirmwareFaultWireCode,
+        MotorCurrent, MotorCurrentLimit, MotorTorqueConstant, Seqlock, SeqlockField, SharedWriter,
+        SystemInstant, Temperature, TemperatureLimitStart, TickDuration, VescSeconds, Voltage,
+        WireByte,
+    };
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SeqlockField)]
+    enum DriveState {
+        Idle,
+        #[default]
+        Ready,
+        Running,
+        Fault,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, SeqlockField)]
+    enum SingleVariant {
+        Only,
+    }
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SeqlockField)]
+    struct UnitMarker;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, SeqlockField)]
+    struct NewtypeAngle(Angle);
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SeqlockField)]
+    struct PairTuple(u8, u32);
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, SeqlockField)]
+    struct PaddedTelemetry {
+        flag: bool,
+        seq: u32,
+        state: DriveState,
+        sample_ns: u64,
+        ratio: f64,
+        nested: NewtypeAngle,
+        pair: PairTuple,
+        marker: UnitMarker,
+        optional_code: Option<u16>,
+        values: [i16; 3],
+    }
+
+    impl PaddedTelemetry {
+        fn from_id(id: u32) -> Self {
+            let state = match id % 4 {
+                0 => DriveState::Idle,
+                1 => DriveState::Ready,
+                2 => DriveState::Running,
+                _ => DriveState::Fault,
+            };
+            let seq_i16 = i16::try_from(id % 1000).expect("fits in i16");
+            Self {
+                flag: id.is_multiple_of(2),
+                seq: id,
+                state,
+                sample_ns: u64::from(id) * 1000 + u64::from(!id),
+                ratio: f64::from(id) * 0.25,
+                nested: NewtypeAngle(Angle::from_degrees(f32::from(seq_i16))),
+                pair: PairTuple(u8::try_from(id & 0xff).expect("masked byte"), !id),
+                marker: UnitMarker,
+                optional_code: id
+                    .is_multiple_of(3)
+                    .then_some(u16::try_from(id & 0xffff).expect("masked")),
+                values: [seq_i16, -seq_i16, seq_i16.saturating_mul(2)],
+            }
+        }
+
+        fn check_invariants(self) {
+            let expected = Self::from_id(self.seq);
+            assert_eq!(self, expected);
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, SeqlockField)]
+    struct GenericSample<T: Copy> {
+        id: u32,
+        payload: T,
+    }
+
+    #[test]
+    fn derive_seqlock_field_covers_padding_enums_option_arrays_and_generics() {
+        let initial = PaddedTelemetry::from_id(0);
+        let (lock, mut perm) = Seqlock::<PaddedTelemetry>::new_pair(initial);
+        assert_eq!(lock.read(), Some(initial));
+
+        for id in [1_u32, 2, 3, 42, 777] {
+            let next = PaddedTelemetry::from_id(id);
+            lock.write(&mut perm, next);
+            assert_eq!(lock.read(), Some(next));
+        }
+
+        let (single, mut single_perm) = Seqlock::<SingleVariant>::new_pair(SingleVariant::Only);
+        single.write(&mut single_perm, SingleVariant::Only);
+        assert_eq!(single.read(), Some(SingleVariant::Only));
+
+        let (generic, mut generic_perm) =
+            Seqlock::<GenericSample<Option<u64>>, SharedWriter>::new_pair(GenericSample {
+                id: 5,
+                payload: Some(99),
+            });
+        generic.write_shared(GenericSample {
+            id: 6,
+            payload: None,
+        });
+        assert_eq!(
+            generic.read(),
+            Some(GenericSample {
+                id: 6,
+                payload: None,
+            })
+        );
+        generic.write(
+            &mut generic_perm,
+            GenericSample {
+                id: 7,
+                payload: Some(123),
+            },
+        );
+        assert_eq!(
+            generic.read(),
+            Some(GenericSample {
+                id: 7,
+                payload: Some(123),
+            })
+        );
+    }
+
+    #[test]
+    fn sdk_unit_and_value_types_round_trip_in_seqlock() {
+        #[derive(Debug, Clone, Copy, PartialEq, SeqlockField)]
+        struct UnitBundle {
+            voltage: Voltage,
+            current: Current,
+            motor_current: MotorCurrent,
+            duty: DutyCycle,
+            duty_limit: DutyCycleLimit,
+            erpm: ElectricalSpeed,
+            temp: Temperature,
+            temp_limit: TemperatureLimitStart,
+            ticks: TickDuration,
+            instant: SystemInstant,
+            seconds: VescSeconds,
+            cells: BatteryCellCount,
+            kt: MotorTorqueConstant,
+            wire: WireByte,
+            limits: DirectionalCurrentLimits<MotorCurrentLimit>,
+            bms: BmsSample,
+            fault: FirmwareFaultRecord,
+        }
+
+        let sample = UnitBundle {
+            voltage: Voltage::from_volts(50.4),
+            current: Current::from_amps(12.5),
+            motor_current: MotorCurrent::from_amps(-30.0),
+            duty: DutyCycle::clamped(0.75),
+            duty_limit: DutyCycleLimit::clamped(0.95),
+            erpm: ElectricalSpeed::from_revolutions_per_minute(12_000.0),
+            temp: Temperature::from_degrees_celsius(45.5),
+            temp_limit: TemperatureLimitStart::from_degrees_celsius(85.0),
+            ticks: TickDuration::from_ticks(1234),
+            instant: SystemInstant::from_ticks(5678),
+            seconds: VescSeconds::from_seconds(1.25),
+            cells: BatteryCellCount::new(NonZeroU16::new(16).expect("nonzero")),
+            kt: MotorTorqueConstant::try_from_newton_meters_per_amp(0.45).expect("positive"),
+            wire: WireByte::new(0xab),
+            limits: DirectionalCurrentLimits::new(
+                MotorCurrentLimit::from_amps(60.0),
+                MotorCurrentLimit::from_amps(40.0),
+            ),
+            bms: BmsSample::new(
+                Voltage::from_volts(3.7),
+                Voltage::from_volts(3.8),
+                BmsTemperature::from_degrees_celsius(22),
+                BmsTemperature::from_degrees_celsius(28),
+                BmsTemperature::from_degrees_celsius(31),
+                VescSeconds::from_seconds(0.1),
+            ),
+            fault: FirmwareFaultRecord {
+                timestamp: SystemInstant::from_ticks(999),
+                id: 1,
+                active: true,
+                code: FirmwareFaultWireCode::from_wire_code(7),
+            },
+        };
+
+        let (lock, _perm) = Seqlock::<UnitBundle>::new_pair(sample);
+        assert_eq!(lock.read(), Some(sample));
+    }
+
+    #[test]
+    fn derived_padded_struct_is_consistent_under_concurrent_writes() {
+        const WRITES: u32 = 4_000;
+
+        let (lock, mut perm) = Seqlock::<PaddedTelemetry>::new_pair(PaddedTelemetry::from_id(0));
+        let lock = Arc::new(lock);
+        let done = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(3));
+
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let lock = Arc::clone(&lock);
+                let done = Arc::clone(&done);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    while !done.load(Ordering::Acquire) {
+                        if let Some(snap) = lock.try_read() {
+                            snap.check_invariants();
+                        }
+                    }
+                    let final_snap = lock.read().expect("final snapshot readable");
+                    assert_eq!(final_snap, PaddedTelemetry::from_id(WRITES));
+                })
+            })
+            .collect();
+
+        barrier.wait();
+        for id in 1..=WRITES {
+            lock.write(&mut perm, PaddedTelemetry::from_id(id));
+        }
+        done.store(true, Ordering::Release);
+
+        for reader in readers {
+            reader.join().expect("reader thread joined");
+        }
+    }
+
+    #[cfg(feature = "in-place-init")]
+    #[test]
+    fn derive_seqlock_default_init_works_without_unsafe() {
+        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SeqlockField)]
+        #[seqlock(default_init)]
+        enum DefaultMode {
+            Off,
+            #[default]
+            Standby,
+            Active,
+        }
+
+        #[derive(Debug, Default, Clone, Copy, PartialEq, SeqlockField)]
+        #[seqlock(default_init)]
+        struct DefaultConfig {
+            mode: DefaultMode,
+            enabled: bool,
+            counts: [u32; 4],
+            voltage: Voltage,
+            extra: Option<u64>,
+        }
+
+        let (init, mut perm) = Seqlock::<DefaultConfig>::init_in_place_default();
+        let _ = (init, &mut perm);
+
+        let (lock, mut lock_perm) = Seqlock::<DefaultConfig>::new_pair(DefaultConfig::default());
+        assert_eq!(lock.read().map(|c| c.mode), Some(DefaultMode::Standby));
+        lock.write(
+            &mut lock_perm,
+            DefaultConfig {
+                mode: DefaultMode::Active,
+                enabled: true,
+                counts: [1, 2, 3, 4],
+                voltage: Voltage::from_volts(48.0),
+                extra: Some(42),
+            },
+        );
+        assert_eq!(lock.read().map(|c| c.extra), Some(Some(42)));
+    }
+}
+
+#[cfg(all(feature = "macros", feature = "in-place-init"))]
+#[test]
+fn derive_seqlock_default_init_executes_in_place_for_large_arrays_and_enums() {
+    use vescpkg_rs::pin_init::Init as _;
+    use vescpkg_rs::{SeqlockField, Voltage};
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SeqlockField)]
+    #[seqlock(default_init)]
+    enum DefaultMode {
+        Off,
+        #[default]
+        Standby,
+        Active,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, SeqlockField)]
+    #[seqlock(default_init)]
+    struct LargeConfig {
+        mode: DefaultMode,
+        enabled: bool,
+        words: [u32; 64],
+        voltage: Voltage,
+        extra: Option<u64>,
+    }
+
+    let (init, mut perm) = Seqlock::<LargeConfig>::init_in_place_default();
+    let mut storage = core::mem::MaybeUninit::uninit();
+    // SAFETY: `storage` is exclusively owned, valid for `Seqlock<LargeConfig>`,
+    // and `__init` is infallible so `storage` is initialized on return.
+    let lock = unsafe {
+        let _ok = init.__init(vescpkg_rs::pin_init::PinUninit::new(&mut storage));
+        storage.assume_init_ref()
+    };
+
+    let initial = lock.read().expect("initial snapshot readable");
+    assert_eq!(initial.mode, DefaultMode::Standby);
+    assert!(!initial.enabled);
+    assert_eq!(initial.words, [0; 64]);
+    assert_eq!(initial.voltage, Voltage::ZERO);
+    assert_eq!(initial.extra, None);
+
+    let mut updated = initial;
+    updated.mode = DefaultMode::Active;
+    updated.enabled = true;
+    updated.words[63] = 0xdead_beef;
+    updated.extra = Some(99);
+    lock.write(&mut perm, updated);
+    assert_eq!(lock.read(), Some(updated));
 }

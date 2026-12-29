@@ -12,29 +12,13 @@ use super::AtomicFlag;
 ///
 /// This token is intentionally neither `Copy` nor `Clone` so that a single
 /// token enforces single-producer discipline in the type system.
-pub struct ProducerPerm<P = ()>(PhantomData<*const P>);
-
-// SAFETY: `ProducerPerm` is a zero-sized marker carrying no `P` value; sending
-// it across threads never accesses or drops a `P`.
-unsafe impl<P> Send for ProducerPerm<P> {}
-
-// SAFETY: `ProducerPerm` is a zero-sized marker carrying no `P` value; sharing
-// a reference across threads never accesses or drops a `P`.
-unsafe impl<P> Sync for ProducerPerm<P> {}
+pub struct ProducerPerm<P = ()>(PhantomData<fn(P) -> P>);
 
 /// Zero-sized capability token granting consumer access to an [`SpscQueue`].
 ///
 /// This token is intentionally neither `Copy` nor `Clone` so that a single
 /// token enforces single-consumer discipline in the type system.
-pub struct ConsumerPerm<C = ()>(PhantomData<*const C>);
-
-// SAFETY: `ConsumerPerm` is a zero-sized marker carrying no `C` value; sending
-// it across threads never accesses or drops a `C`.
-unsafe impl<C> Send for ConsumerPerm<C> {}
-
-// SAFETY: `ConsumerPerm` is a zero-sized marker carrying no `C` value; sharing
-// a reference across threads never accesses or drops a `C`.
-unsafe impl<C> Sync for ConsumerPerm<C> {}
+pub struct ConsumerPerm<C = ()>(PhantomData<fn(C) -> C>);
 
 /// Error returned when [`SpscQueue::push`] cannot enqueue an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +59,8 @@ impl Drop for FlagGuard<'_> {
     }
 }
 
+type RoleMarkers<P, C> = PhantomData<(fn(P) -> P, fn(C) -> C)>;
+
 /// Fixed-capacity wait-free SPSC ring buffer with inline storage.
 ///
 /// Capacity `N` is fully usable (all `N` slots can be occupied simultaneously)
@@ -93,7 +79,7 @@ pub struct SpscQueue<T, const N: usize, P = (), C = ()> {
     tail: AtomicUsize,
     producing: AtomicFlag,
     consuming: AtomicFlag,
-    _markers: PhantomData<(P, C)>,
+    _markers: RoleMarkers<P, C>,
 }
 
 // SAFETY: `SpscQueue` owns its queued `T` items and moves them across threads
@@ -127,6 +113,47 @@ impl<T, const N: usize, P, C> SpscQueue<T, N, P, C> {
             _markers: PhantomData,
         };
         (queue, ProducerPerm(PhantomData), ConsumerPerm(PhantomData))
+    }
+
+    /// Construct an in-place initializer for an empty queue alongside its unique
+    /// producer and consumer permission tokens, leaving the ring buffer slots
+    /// uninitialized without staging `[MaybeUninit<T>; N]` on the caller's stack.
+    ///
+    /// Fails to compile if `N` is not a power of two or exceeds `usize::MAX / 2`.
+    #[cfg(feature = "in-place-init")]
+    #[must_use]
+    pub fn init_in_place() -> (
+        impl pin_init::Init<Self, core::convert::Infallible>,
+        ProducerPerm<P>,
+        ConsumerPerm<C>,
+    ) {
+        const {
+            assert!(N.is_power_of_two() && N <= (usize::MAX / 2));
+        }
+        let initializer = pin_init::init_from_closure(|mut slot: pin_init::PinUninit<'_, Self>| {
+            let ptr = slot.get_mut().as_mut_ptr();
+            // SAFETY: `ptr` points to exclusively owned, uninitialized
+            // `SpscQueue<T, N, P, C>` storage. Every element of `buf`
+            // (`UnsafeCell<[MaybeUninit<T>; N]>`) is a `MaybeUninit<T>`,
+            // which is already valid when uninitialized, so leaving `buf`
+            // untouched avoids staging or zeroing `[MaybeUninit<T>; N]`.
+            // `head` and `tail` are initialized to `0`, so `pop` and `Drop`
+            // treat no slot as initialized until `push` writes one and
+            // advances `tail`. All other fields are written exactly once.
+            unsafe {
+                (&raw mut (*ptr).head).write(AtomicUsize::new(0));
+                (&raw mut (*ptr).tail).write(AtomicUsize::new(0));
+                (&raw mut (*ptr).producing).write(AtomicFlag::new(false));
+                (&raw mut (*ptr).consuming).write(AtomicFlag::new(false));
+                (&raw mut (*ptr)._markers).write(PhantomData);
+                Ok(slot.init_ok())
+            }
+        });
+        (
+            initializer,
+            ProducerPerm(PhantomData),
+            ConsumerPerm(PhantomData),
+        )
     }
 
     /// Push `item` into the back of the queue without blocking or spinning.
@@ -537,5 +564,108 @@ mod tests {
         producer.join().expect("producer thread finished");
         assert!(queue.is_empty());
         assert_eq!(queue.len(), 0);
+    }
+
+    #[cfg(feature = "in-place-init")]
+    #[test]
+    fn init_in_place_large_element_push_pop_round_trip() {
+        use pin_init::Init as _;
+        use std::boxed::Box;
+
+        let (init, mut tx, mut rx) = SpscQueue::<[u8; 256], 8>::init_in_place();
+        let mut storage = Box::<SpscQueue<[u8; 256], 8>>::new_uninit();
+        // SAFETY: `storage` is exclusively owned, valid for
+        // `SpscQueue<[u8; 256], 8>`, and `__init` is infallible so `storage`
+        // is initialized on return.
+        let queue = unsafe {
+            let _ok = init.__init(pin_init::PinUninit::new(&mut storage));
+            storage.assume_init()
+        };
+
+        assert_eq!(queue.capacity(), 8);
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.pop(&mut rx), None);
+
+        for tag in 0_u8..8 {
+            assert_eq!(queue.push(&mut tx, [tag; 256]), Ok(()));
+        }
+        assert_eq!(queue.len(), 8);
+        assert_eq!(
+            queue.push(&mut tx, [9; 256]),
+            Err(SpscPushError::Full([9; 256]))
+        );
+
+        for expected in 0_u8..8 {
+            assert_eq!(queue.pop(&mut rx), Some([expected; 256]));
+        }
+        assert!(queue.is_empty());
+        assert_eq!(queue.pop(&mut rx), None);
+    }
+
+    #[cfg(feature = "in-place-init")]
+    #[test]
+    fn init_in_place_empty_drop_never_drops_uninit_slots() {
+        use pin_init::Init as _;
+        use std::boxed::Box;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let dropped_mask = Arc::new(AtomicUsize::new(0));
+        let (init, _tx, _rx) = SpscQueue::<DropTracker, 8>::init_in_place();
+        let mut storage = Box::<SpscQueue<DropTracker, 8>>::new_uninit();
+        // SAFETY: `storage` is exclusively owned, valid for
+        // `SpscQueue<DropTracker, 8>`, and `__init` is infallible so `storage`
+        // is initialized on return.
+        let queue = unsafe {
+            let _ok = init.__init(pin_init::PinUninit::new(&mut storage));
+            storage.assume_init()
+        };
+
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
+        drop(queue);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(dropped_mask.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "in-place-init")]
+    #[test]
+    fn init_in_place_partial_drop_drops_only_queued_items() {
+        use pin_init::Init as _;
+        use std::boxed::Box;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let dropped_mask = Arc::new(AtomicUsize::new(0));
+        let (init, mut tx, mut rx) = SpscQueue::<DropTracker, 8>::init_in_place();
+        let mut storage = Box::<SpscQueue<DropTracker, 8>>::new_uninit();
+        // SAFETY: `storage` is exclusively owned, valid for
+        // `SpscQueue<DropTracker, 8>`, and `__init` is infallible so `storage`
+        // is initialized on return.
+        let queue = unsafe {
+            let _ok = init.__init(pin_init::PinUninit::new(&mut storage));
+            storage.assume_init()
+        };
+
+        for id in 0_usize..5 {
+            assert!(
+                queue
+                    .push(&mut tx, DropTracker::new(&drops, &dropped_mask, id))
+                    .is_ok()
+            );
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        let first = queue.pop(&mut rx).expect("item 0");
+        assert_eq!(first.id, 0);
+        drop(first);
+        let second = queue.pop(&mut rx).expect("item 1");
+        assert_eq!(second.id, 1);
+        drop(second);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert_eq!(dropped_mask.load(Ordering::Relaxed), 0b0_0011);
+
+        drop(queue);
+        assert_eq!(drops.load(Ordering::Relaxed), 5);
+        assert_eq!(dropped_mask.load(Ordering::Relaxed), (1_usize << 5) - 1);
     }
 }

@@ -8,6 +8,7 @@
 mod common;
 mod config;
 mod message;
+mod seqlock;
 
 use proc_macro::TokenStream;
 use syn::{DeriveInput, parse_macro_input};
@@ -95,6 +96,40 @@ pub fn derive_vesc_protocol_message(input: TokenStream) -> TokenStream {
 pub fn derive_vesc_config(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     config::expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive a safe, zero-`unsafe`, field-atomic [`SeqlockField`](::vescpkg_rs::SeqlockField)
+/// implementation for structs and unit-only enums.
+///
+/// Each leaf field is stored in its own real atomic (`AtomicU8`, `AtomicU16`,
+/// `AtomicU32`, etc.) and accessed with `Ordering::Relaxed` inside the
+/// seqlock's Release/Acquire sequence window. Padding bytes are never touched,
+/// and unit-only enums safely decode any torn byte to their first variant
+/// (which `Seqlock` discards when the sequence number changes).
+///
+/// # Container attributes (`#[seqlock(...)]`)
+/// - `crate = path`: override the `vescpkg_rs` crate path (defaults to `::vescpkg_rs`).
+/// - `default_init`: also emit `impl SeqlockDefaultInit` for zero-stack
+///   in-place initialization (requires `vescpkg-rs`'s `in-place-init` feature).
+///   For structs, initializes every field via `<FieldTy as SeqlockDefaultInit>::init_storage_default()`
+///   (matching `#[derive(Default)]`). For unit-only enums, initializes the tag
+///   from `<Self as Default>::default()`.
+///
+/// # Field attributes (`#[seqlock(...)]`, structs only)
+/// - `via = Type, encode = expr, decode = expr`: store the field using
+///   `<Type as SeqlockField>::Storage`, converting by value with `(encode)(field)`
+///   on write/init and `(decode)(raw)` on read. All three keys are required when
+///   any one is present. Both function paths (e.g. `MyEnum::id`) and closures
+///   (e.g. `|raw| MyEnum::from_id(raw).unwrap_or(MyEnum::Default)`) are accepted.
+///   With `#[seqlock(default_init)]`, default-init delegates to
+///   `<Type as SeqlockDefaultInit>::init_storage_default()`.
+///   Not supported on enum variants.
+#[proc_macro_derive(SeqlockField, attributes(seqlock))]
+pub fn derive_seqlock_field(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    seqlock::expand(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

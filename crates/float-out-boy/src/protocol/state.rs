@@ -23,7 +23,10 @@ pub const fn is_pushback(adjustment: FloatOutBoySetpointAdjustment) -> bool {
 }
 
 /// Float Out Boy charging state.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, vescpkg_rs::SeqlockField,
+)]
+#[seqlock(default_init)]
 pub enum FloatOutBoyChargingState {
     /// Not charging.
     #[default]
@@ -33,7 +36,10 @@ pub enum FloatOutBoyChargingState {
 }
 
 /// Float Out Boy wheel-slip state.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, vescpkg_rs::SeqlockField,
+)]
+#[seqlock(default_init)]
 pub enum FloatOutBoyWheelSlipState {
     /// No wheel slip detected.
     #[default]
@@ -43,7 +49,10 @@ pub enum FloatOutBoyWheelSlipState {
 }
 
 /// Float Out Boy darkride/upside-down state.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, vescpkg_rs::SeqlockField,
+)]
+#[seqlock(default_init)]
 pub enum FloatOutBoyDarkRideState {
     /// Board is upright.
     #[default]

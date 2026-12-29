@@ -271,7 +271,6 @@ impl FloatOutBoyLedBarConfig {
     }
 }
 
-#[cfg(test)]
 impl Default for FloatOutBoyLedBarConfig {
     fn default() -> Self {
         Self {
@@ -307,7 +306,6 @@ impl FloatOutBoyStatusBarConfig {
     }
 }
 
-#[cfg(test)]
 impl Default for FloatOutBoyStatusBarConfig {
     fn default() -> Self {
         Self {
@@ -357,7 +355,6 @@ pub struct FloatOutBoyLedsConfig {
     pub status_idle: FloatOutBoyLedBarConfig,
 }
 
-#[cfg(test)]
 impl Default for FloatOutBoyLedsConfig {
     fn default() -> Self {
         Self {

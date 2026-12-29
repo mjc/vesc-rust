@@ -15,7 +15,8 @@ const CURRENT_OFF_DELAY: VescSeconds = VescSeconds::from_seconds(0.05);
 const ERPM_MOVING_THRESHOLD: Rpm = Rpm::from_revolutions_per_minute(10.0);
 
 /// Open byte value for package parking-brake policy.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
+#[seqlock(default_init)]
 #[repr(transparent)]
 pub struct ParkingBrakeMode(u8);
 

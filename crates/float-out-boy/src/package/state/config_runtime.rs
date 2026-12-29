@@ -31,9 +31,16 @@ pub(super) fn refresh_disabled_state(state: &mut FloatOutBoyPackageState) {
 }
 
 fn refresh_led_runtime_status(state: &mut FloatOutBoyPackageState) {
-    state
-        .lcm
-        .configure(&state.serialized_config, state.led_runtime_status());
+    if state
+        .serialized_config
+        .hardware_led_mode()
+        .uses_external_leds()
+    {
+        state.lcm_external_brightness =
+            super::lcm::configured_brightness(&state.serialized_config, state.led_runtime_status());
+        state.lcm_config_gen =
+            super::lcm::LcmSyncSnapshot::next_config_generation(state.lcm_config_gen);
+    }
 }
 
 pub(super) fn refresh_leds(state: &mut FloatOutBoyPackageState) {

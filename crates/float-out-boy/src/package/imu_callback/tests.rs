@@ -187,3 +187,80 @@ fn imu_callback_sample_age_boundary_accepts_sub_100ms_and_handles_timer_wrap() {
         FloatOutBoyRunState::Running
     );
 }
+
+#[test]
+fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
+    use super::ImuToMainTelemetry;
+    use crate::package::RideData;
+
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
+    let initial = state.main_to_imu_control();
+    assert_eq!(initial.balance_reset_epoch, 0);
+
+    // Simulate a reset epoch bump (like engage / startup->ready).
+    state.initialize_balance_filter(crate::balance::BalanceFilter::default().orientation());
+    state.refresh_idle_epoch(SystemInstant::from_ticks(10));
+    let mut frame = ImuToMainTelemetry {
+        balance_current: MotorCurrent::new(Current::from_amps(12.5)),
+        sample_seq: 1,
+        applied_balance_reset_epoch: 0,
+        last_sample_ticks: SystemInstant::from_ticks(5),
+        ..ImuToMainTelemetry::default()
+    };
+    state.ingest_imu_telemetry(frame);
+    assert_f32_eq!(
+        state
+            .all_data_payloads()
+            .balance_current()
+            .current()
+            .as_amps(),
+        12.5
+    );
+
+    let firmware = FirmwareTest::new();
+    firmware.set_imu_ready(true);
+    let mut local = crate::package::state::MainLoopLocalState::for_state(&state);
+    state.refresh_runtime_state(
+        &mut local,
+        &firmware.telemetry(),
+        &firmware.imu(),
+        SystemInstant::from_ticks(20),
+    );
+    assert_f32_eq!(
+        state
+            .all_data_payloads()
+            .balance_current()
+            .current()
+            .as_amps(),
+        0.0
+    );
+    let new_epoch = state.main_to_imu_control().balance_reset_epoch;
+    assert_eq!(new_epoch, 1);
+
+    // A stale IMU telemetry snapshot from epoch 0 must NOT restore 12.5 A.
+    frame.sample_seq = 2;
+    frame.applied_balance_reset_epoch = 0;
+    state.ingest_imu_telemetry(frame);
+    assert_f32_eq!(
+        state
+            .all_data_payloads()
+            .balance_current()
+            .current()
+            .as_amps(),
+        0.0
+    );
+
+    // Once IMU publishes with the new epoch, its current is accepted again.
+    frame.sample_seq = 3;
+    frame.applied_balance_reset_epoch = new_epoch;
+    frame.balance_current = MotorCurrent::new(Current::from_amps(2.5));
+    state.ingest_imu_telemetry(frame);
+    assert_f32_eq!(
+        state
+            .all_data_payloads()
+            .balance_current()
+            .current()
+            .as_amps(),
+        2.5
+    );
+}

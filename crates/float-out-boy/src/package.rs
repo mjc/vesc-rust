@@ -10,7 +10,6 @@
 //! config, BMS, threads, and stop cleanup.
 
 mod callbacks;
-mod channels;
 mod custom_config;
 mod imu_callback;
 pub(crate) mod motor_control;
@@ -24,7 +23,7 @@ pub use self::imu_callback::FloatOutBoyImuRead;
 pub(crate) use self::state::RideData;
 #[cfg(test)]
 pub(crate) use self::state::bms_runtime::REFLOAT_BMS_POLICY;
-pub use self::state::{FloatOutBoyPackageState, FloatOutBoyShared};
+pub use self::state::{FloatOutBoyPackageState, FloatOutBoyShared, FloatOutBoyStartTokens};
 
 pub(crate) fn stop(_state: &mut FloatOutBoyPackageState) -> vescpkg_rs::PackageStopDisposition {
     vescpkg_rs::PackageStopDisposition::Drop
@@ -34,13 +33,14 @@ pub(crate) fn stop(_state: &mut FloatOutBoyPackageState) -> vescpkg_rs::PackageS
 pub(crate) fn init_payload(
     payload: &mut vescpkg_rs::PayloadInit<'_, crate::FloatOutBoyPackage>,
     io: &mut vescpkg_rs::FirmwareEffects,
-) {
-    startup::init_float_out_boy_payload(payload, io);
+) -> Result<FloatOutBoyStartTokens, vescpkg_rs::PackageStartError> {
+    startup::init_float_out_boy_payload(payload, io)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn start(
     ctx: &mut vescpkg_rs::PackageStartContext<'_, crate::FloatOutBoyPackage>,
+    mut tokens: FloatOutBoyStartTokens,
 ) -> Result<(), vescpkg_rs::PackageStartError> {
     // C map: package init allocates Data, refreshes motor config, installs stop
     // state, spawns main/aux threads, registers callbacks, and adds loader
@@ -52,8 +52,8 @@ pub(crate) fn start(
     // at `third_party/float-out-boy/src/main.c:2454-2459` without failing init.
     // Callbacks (`CustomConfig`, `AppData`, `Imu`) are registered automatically
     // by `vescpkg-rs` after `start` returns `Ok(())`.
-    startup::seed_float_out_boy_startup(ctx);
-    threads::spawn_float_out_boy_threads(ctx)?;
+    startup::seed_float_out_boy_startup(ctx, &mut tokens.main_seed);
+    threads::spawn_float_out_boy_threads(ctx, tokens)?;
     let _ = crate::extensions::register_float_out_boy_extensions(ctx);
     Ok(())
 }

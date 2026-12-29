@@ -27,13 +27,14 @@ fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() 
     let package = firmware
         .start_package::<crate::FloatOutBoyPackage>()
         .unwrap();
-    let _main = package.worker::<FloatOutBoyMainWorker>().unwrap();
+    let mut main = package.worker::<FloatOutBoyMainWorker>().unwrap();
     let estimate = || package.with_state(|state| state.imu_frequency);
     assert_eq!(estimate(), SampleRate::from_hertz(620.0));
 
     firmware.set_raw_float_setting(ImuSampleRate, 250.0);
     let mut aux = package.worker::<FloatOutBoyAuxWorker>().unwrap();
     assert!(aux.step().is_some());
+    assert!(main.step().is_some());
     assert_eq!(estimate(), SampleRate::from_hertz(250.0));
 
     package.with_state_mut(|state| {
@@ -47,6 +48,7 @@ fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() 
     assert_ne!(measured, SampleRate::from_hertz(250.0));
     let rate_epoch = package.with_state(|state| state.imu_rate_epoch);
     assert!(aux.step().is_some());
+    assert!(main.step().is_some());
     assert_eq!(package.with_state(|state| state.imu_rate_epoch), rate_epoch);
     assert_eq!(estimate(), measured);
 }

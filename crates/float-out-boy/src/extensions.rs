@@ -28,6 +28,13 @@ fn float_out_boy_bms_sample_from_lisp_args(args: &LispArgs<'_>) -> Option<BmsSam
     )
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
+#[seqlock(default_init)]
+pub(crate) struct BmsSampleMailbox {
+    pub(crate) generation: u32,
+    pub(crate) sample: vescpkg_rs::BmsSample,
+}
+
 /// Called from Float Out Boy's Lisp loader and BMS polling loop.
 ///
 /// Upstream returns `d->float_conf.bms.enabled` at
@@ -35,21 +42,20 @@ fn float_out_boy_bms_sample_from_lisp_args(args: &LispArgs<'_>) -> Option<BmsSam
 pub(crate) struct ExtBms;
 
 impl vescpkg_rs::LbmExtension<FloatOutBoyShared> for ExtBms {
-    fn call(shared: &FloatOutBoyShared, args: LispArgs<'_>, lock: &mut NoSlowIo) -> LispValue {
+    fn call(shared: &FloatOutBoyShared, args: LispArgs<'_>, _lock: &mut NoSlowIo) -> LispValue {
         if !shared.runtime_flags().bms_enabled() {
             return LispValue::boolean(false);
         }
-        let Some(sample) = float_out_boy_bms_sample_from_lisp_args(&args) else {
-            return LispValue::boolean(true);
-        };
-        let enabled = shared.with_state_mut(lock, |state| {
-            let enabled = state.bms_enabled();
-            if enabled {
-                state.record_bms_sample(sample);
-            }
-            enabled
-        });
-        LispValue::boolean(enabled)
+        if let Some(sample) = float_out_boy_bms_sample_from_lisp_args(&args) {
+            let generation = shared
+                .bms_sample_gen
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1);
+            shared
+                .bms_sample
+                .write_ref_shared(&BmsSampleMailbox { generation, sample });
+        }
+        LispValue::boolean(true)
     }
 }
 
@@ -61,7 +67,7 @@ impl vescpkg_rs::LbmExtension<FloatOutBoyShared> for ExtBms {
 struct ExtSetFwVersion;
 
 impl vescpkg_rs::LbmExtension<FloatOutBoyShared> for ExtSetFwVersion {
-    fn call(shared: &FloatOutBoyShared, args: LispArgs<'_>, lock: &mut NoSlowIo) -> LispValue {
+    fn call(shared: &FloatOutBoyShared, args: LispArgs<'_>, _lock: &mut NoSlowIo) -> LispValue {
         #[cfg(test)]
         if args.len() > 2 {
             let mut values = args.iter();
@@ -70,13 +76,11 @@ impl vescpkg_rs::LbmExtension<FloatOutBoyShared> for ExtSetFwVersion {
                 values.next().and_then(LispValue::decode_number_as_i32),
                 values.next().and_then(LispValue::decode_number_as_i32),
             ) {
-                shared.with_state_mut(lock, |state| {
-                    record_float_out_boy_firmware_version(state, &[major, minor, beta]);
-                });
+                shared.record_test_firmware_version(FirmwareVersion::new(major, minor, beta));
             }
         }
         #[cfg(not(test))]
-        let _ = (shared, args, lock);
+        let _ = (shared, args);
         LispValue::true_value()
     }
 }

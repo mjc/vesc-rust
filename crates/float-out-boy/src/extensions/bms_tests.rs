@@ -478,10 +478,12 @@ fn registered_ext_bms_dispatches_through_float_out_boy_package() {
     let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
     config[271] = 1;
     assert_eq!(package.dispatch_custom_config_set(&config), Some(true));
+    package.flush_main_commands(vescpkg_rs::SystemInstant::from_ticks(0));
     assert_eq!(
         package.dispatch_extension("ext-bms", &encoded_sample()),
         Some(LispValue::true_value())
     );
+    package.flush_main_commands(vescpkg_rs::SystemInstant::from_ticks(1));
     assert_eq!(
         package.with_state(FloatOutBoyPackageState::bms_sample_for_test),
         decoded_integer_sample()

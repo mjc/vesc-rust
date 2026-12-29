@@ -203,7 +203,7 @@ pub(super) fn run_stationary_imu_tick(state: &mut FloatOutBoyPackageState, pitch
         &fw,
         &mut lock,
     );
-    shared.sync_imu_into_state(&mut lock);
+    shared.sync_imu_into_state();
     *state = core::mem::take(shared.state_mut());
     state.set_test_imu_core_for_test(handler.into_core_for_test());
 }
@@ -216,22 +216,38 @@ pub(crate) fn dispatch_with_telemetry(
     now: &mut impl FnMut() -> SystemInstant,
     packet: &[u8],
 ) -> (bool, Option<std::vec::Vec<u8>>) {
-    let mut shared = FloatOutBoyShared::from_state_for_test(core::mem::take(state));
+    let saved_imu_publish_cache = state.imu_publish_cache_for_test();
+    let (mut shared, _imu_perms, app_perms, mut tokens) =
+        FloatOutBoyShared::from_state_with_perms_for_test(core::mem::take(state));
+    let mut app_data = super::FloatOutBoyAppData::from_perms_for_test(app_perms);
     let mut effects = FirmwareEffects::new_for_test();
     let fw = effects.firmware();
     let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
     let mut reply = AppDataReply::new_for_test(&mut response);
     let handled = super::callbacks::dispatch_app_data(
+        &mut app_data,
         &shared,
-        fw,
-        &mut effects,
-        telemetry,
+        &mut super::callbacks::AppDataDispatch {
+            fw,
+            io: &mut effects,
+            telemetry,
+            now,
+        },
         &mut reply,
         packet,
-        now,
     );
+    if handled {
+        let flush_now = now();
+        super::threads::drain_main_inputs_only_for_test(
+            &shared,
+            &mut tokens.main_seed,
+            &effects,
+            flush_now,
+        );
+    }
     let bytes = reply.staged_bytes().map(<[u8]>::to_vec);
     *state = core::mem::take(shared.state_mut());
+    state.restore_imu_publish_cache_for_test(saved_imu_publish_cache);
     (handled, bytes)
 }
 
@@ -270,12 +286,25 @@ pub(crate) fn run_in_package<R>(
     let mut package = firmware
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start Float Out Boy");
-    package.with_state_mut(|installed| core::mem::swap(installed, state));
+    let saved_imu_publish_cache = state.imu_publish_cache_for_test();
+    package.with_state_mut(|installed| {
+        core::mem::swap(installed, state);
+        installed.reset_mailbox_cursors_for_test();
+    });
     let result = operation(&mut package);
-    package
-        .shared()
-        .sync_imu_into_state(&mut NoSlowIo::new_for_test());
-    package.with_state_mut(|installed| core::mem::swap(installed, state));
+    let mut seed = super::state::MainWorkerSeed::dummy_for_test();
+    let effects = FirmwareEffects::new_for_test();
+    super::threads::drain_main_inputs_only_for_test(
+        package.shared(),
+        &mut seed,
+        &effects,
+        firmware.firmware().clock().now(),
+    );
+    package.shared().sync_imu_into_state();
+    package.with_state_mut(|installed| {
+        core::mem::swap(installed, state);
+        state.restore_imu_publish_cache_for_test(saved_imu_publish_cache);
+    });
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
     result
 }
@@ -314,29 +343,102 @@ pub(crate) fn current_custom_config(
     run_in_package(firmware, state, |package| package.get_custom_config(false))
 }
 
+pub(crate) trait TestWorkerSeed: Sized {
+    fn dummy_for_test() -> Self;
+}
+
+impl TestWorkerSeed for super::state::MainWorkerSeed {
+    fn dummy_for_test() -> Self {
+        Self {
+            main_state: vescpkg_rs::OwnerCell::<(), super::state::MainStateTag>::new_pair(()).1,
+            tx: super::state::MainPublishPerms {
+                main_to_imu_tx:
+                    vescpkg_rs::Seqlock::<u32, super::imu_callback::MainToImuTag>::new_pair(0).1,
+                main_to_imu_cfg_tx:
+                    vescpkg_rs::Seqlock::<u32, super::imu_callback::MainToImuCfgTag>::new_pair(0).1,
+                main_to_imu_events_tx: vescpkg_rs::Seqlock::<
+                    u32,
+                    super::imu_callback::MainToImuEventsTag,
+                >::new_pair(0)
+                .1,
+                ride_telemetry_tx: vescpkg_rs::Seqlock::<
+                    u32,
+                    super::state::packet_response::RideTelemetryTag,
+                >::new_pair(0)
+                .1,
+                active_config_tx:
+                    vescpkg_rs::Seqlock::<u32, super::custom_config::ActiveConfigTag>::new_pair(0).1,
+                alerts_history_tx:
+                    vescpkg_rs::Seqlock::<u32, super::state::alerts::AlertsHistoryTag>::new_pair(0)
+                        .1,
+                main_to_aux_tx: vescpkg_rs::Seqlock::<u32, super::threads::MainToAuxTag>::new_pair(
+                    0,
+                )
+                .1,
+                main_cmd_rx: vescpkg_rs::SpscQueue::<
+                    u8,
+                    1,
+                    super::callbacks::MainCmdProdTag,
+                    super::callbacks::MainCmdConsTag,
+                >::new_parts()
+                .2,
+                aux_event_rx: vescpkg_rs::SpscQueue::<
+                    u8,
+                    1,
+                    super::threads::AuxEventProdTag,
+                    super::threads::AuxEventConsTag,
+                >::new_parts()
+                .2,
+            },
+        }
+    }
+}
+
+impl TestWorkerSeed for super::state::AuxWorkerSeed {
+    fn dummy_for_test() -> Self {
+        Self {
+            aux_event_tx: vescpkg_rs::SpscQueue::<
+                u8,
+                1,
+                super::threads::AuxEventProdTag,
+                super::threads::AuxEventConsTag,
+            >::new_parts()
+            .1,
+        }
+    }
+}
+
 pub(crate) trait FloatOutBoyPackageTestExt {
     fn with_state<R>(&self, f: impl FnOnce(&FloatOutBoyPackageState) -> R) -> R;
     fn with_state_mut<R>(&self, f: impl FnOnce(&mut FloatOutBoyPackageState) -> R) -> R;
+    fn flush_main_commands(&self, now: SystemInstant);
     fn worker<W>(&self) -> Option<TestWorker<'_, crate::FloatOutBoyPackage, W>>
     where
-        W: Worker<FloatOutBoyShared, Seed = ()>;
+        W: Worker<FloatOutBoyShared>,
+        W::Seed: TestWorkerSeed;
 }
 
 impl FloatOutBoyPackageTestExt for TestPackage<crate::FloatOutBoyPackage> {
     fn with_state<R>(&self, f: impl FnOnce(&FloatOutBoyPackageState) -> R) -> R {
-        self.shared().with_state(&mut NoSlowIo::new_for_test(), f)
+        self.shared().with_state(f)
     }
 
     fn with_state_mut<R>(&self, f: impl FnOnce(&mut FloatOutBoyPackageState) -> R) -> R {
-        self.shared()
-            .with_state_mut(&mut NoSlowIo::new_for_test(), f)
+        self.shared().with_state_mut(f)
+    }
+
+    fn flush_main_commands(&self, now: SystemInstant) {
+        let mut seed = super::state::MainWorkerSeed::dummy_for_test();
+        let effects = FirmwareEffects::new_for_test();
+        super::threads::flush_main_inputs_for_test(self.shared(), &mut seed, &effects, now);
     }
 
     fn worker<W>(&self) -> Option<TestWorker<'_, crate::FloatOutBoyPackage, W>>
     where
-        W: Worker<FloatOutBoyShared, Seed = ()>,
+        W: Worker<FloatOutBoyShared>,
+        W::Seed: TestWorkerSeed,
     {
-        self.spawn_worker_harness::<W>(())
+        self.spawn_worker_harness::<W>(W::Seed::dummy_for_test())
     }
 }
 

@@ -22,14 +22,32 @@ fn request(
     let mut effects = FirmwareEffects::new_for_test();
     let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
     let mut reply = AppDataReply::new_for_test(&mut response);
+    let mut app_data = crate::package::FloatOutBoyAppData::from_perms_for_test(
+        crate::package::state::AppDataChannelPerms {
+            main_cmd_tx: vescpkg_rs::SpscQueue::<
+                u8,
+                1,
+                crate::package::callbacks::MainCmdProdTag,
+                crate::package::callbacks::MainCmdConsTag,
+            >::new_parts()
+            .1,
+            rt_tune_full_tx:
+                vescpkg_rs::Seqlock::<u32, crate::package::callbacks::RtTuneFullTag>::new_pair(0).1,
+        },
+    );
+    let telemetry = firmware.telemetry();
+    let mut now = || SystemInstant::from_ticks(123);
     let handled = crate::package::callbacks::dispatch_app_data(
+        &mut app_data,
         shared,
-        *firmware.firmware(),
-        &mut effects,
-        &firmware.telemetry(),
+        &mut crate::package::callbacks::AppDataDispatch {
+            fw: *firmware.firmware(),
+            io: &mut effects,
+            telemetry: &telemetry,
+            now: &mut now,
+        },
         &mut reply,
         &packet,
-        &mut || SystemInstant::from_ticks(123),
     );
     (handled, reply.staged_bytes().map(<[u8]>::to_vec))
 }
@@ -42,10 +60,7 @@ fn reply(shared: &FloatOutBoyShared, command: Command, payload: &[u8]) -> Vec<u8
 
 fn sample(shared: &FloatOutBoyShared, timestamp: SystemInstant) {
     let mut lock = NoSlowIo::new_for_test();
-    let snapshot = shared.with_state(
-        &mut lock,
-        super::FloatOutBoyPackageState::data_recorder_sample_snapshot,
-    );
+    let snapshot = shared.with_state(super::FloatOutBoyPackageState::data_recorder_sample_snapshot);
     shared.sample_data_recorder(timestamp, snapshot, &mut lock);
 }
 
@@ -412,7 +427,7 @@ fn refloat_recording_advertises_and_delivers_latency_at_every_page_offset() {
     let dt = vescpkg_rs::VescSeconds::from_seconds(0.001);
     let mut stamp = 14_000;
     for initial in [0, stamp] {
-        shared.with_state_mut(&mut lock, |state| {
+        shared.with_state_mut(|state| {
             state.test_imu.latency_tracker.update(
                 true,
                 vescpkg_rs::HighResInstant::from_ticks(initial),
@@ -423,7 +438,7 @@ fn refloat_recording_advertises_and_delivers_latency_at_every_page_offset() {
     }
     for tick in 1..=24 {
         stamp += 28_000;
-        shared.with_state_mut(&mut lock, |state| {
+        shared.with_state_mut(|state| {
             state.test_imu.latency_tracker.update(
                 true,
                 vescpkg_rs::HighResInstant::from_ticks(stamp),
@@ -466,7 +481,7 @@ fn refloat_recording_advertises_and_delivers_latency_at_every_page_offset() {
 fn zero_imu_sample_rate_falls_back_to_refloat_620hz_for_data_recorder() {
     let shared = new_shared();
     let mut lock = NoSlowIo::new_for_test();
-    let rate = shared.with_state_mut(&mut lock, |state| {
+    let rate = shared.with_state_mut(|state| {
         state.initialize_frequency_tracking(
             SampleRate::from_hertz(0.0),
             SystemInstant::from_ticks(10),
@@ -475,7 +490,7 @@ fn zero_imu_sample_rate_falls_back_to_refloat_620hz_for_data_recorder() {
     shared.configure_data_recorder_sample_rate(rate, &mut lock);
     let actual = reply(&shared, Command::DataRecord, &[1, 0]);
     let expected_shared = new_shared();
-    let rate = expected_shared.with_state_mut(&mut lock, |state| {
+    let rate = expected_shared.with_state_mut(|state| {
         state.initialize_frequency_tracking(
             SampleRate::from_hertz(620.0),
             SystemInstant::from_ticks(10),
@@ -484,4 +499,100 @@ fn zero_imu_sample_rate_falls_back_to_refloat_620hz_for_data_recorder() {
     expected_shared.configure_data_recorder_sample_rate(rate, &mut lock);
     let expected = reply(&expected_shared, Command::DataRecord, &[1, 0]);
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
+    use crate::package::imu_callback::FloatOutBoyImuRead;
+    use crate::package::test_support::{
+        sample_all_data_payloads_with_ride_state, stationary_imu_sample,
+    };
+    use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+    use vescpkg_rs::{Angle, ImuReadHandler};
+
+    let firmware = FirmwareTest::new();
+    firmware.set_imu_ready(true);
+    let state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Running,
+        FloatOutBoyMode::Normal,
+    ));
+    let (shared, perms, app_perms, _tokens) =
+        FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut imu = FloatOutBoyImuRead::from_perms_for_test(perms);
+    let mut app_data = crate::package::FloatOutBoyAppData::from_perms_for_test(app_perms);
+    let mut lock = NoSlowIo::new_for_test();
+
+    // Recorder starts inactive: IMU sample must NOT enqueue anything.
+    firmware.set_clock_ticks(10);
+    imu.read(
+        &shared,
+        stationary_imu_sample(Angle::ZERO),
+        firmware.firmware(),
+        &mut lock,
+    );
+    assert!(shared.recorder_queue.is_empty());
+    assert!(!shared.recorder_active.is_set());
+
+    // Start recording via AppData command -> recorder_active flips on.
+    let mut effects = FirmwareEffects::new_for_test();
+    let mut buf = [0_u8; MAX_APP_DATA_PAYLOAD_LEN];
+    let mut reply = AppDataReply::new_for_test(&mut buf);
+    let start_pkt = [
+        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+        Command::DataRecord.id(),
+        1,
+        1,
+        1,
+    ];
+    let telemetry = firmware.telemetry();
+    let mut now = || SystemInstant::from_ticks(15);
+    assert!(crate::package::callbacks::dispatch_app_data(
+        &mut app_data,
+        &shared,
+        &mut crate::package::callbacks::AppDataDispatch {
+            fw: *firmware.firmware(),
+            io: &mut effects,
+            telemetry: &telemetry,
+            now: &mut now,
+        },
+        &mut reply,
+        &start_pkt,
+    ));
+    assert!(shared.recorder_active.is_set());
+
+    // Now IMU pushes lock-free frames without touching data_recorder mutex.
+    firmware.set_clock_ticks(20);
+    imu.read(
+        &shared,
+        stationary_imu_sample(Angle::ZERO),
+        firmware.firmware(),
+        &mut lock,
+    );
+    assert_eq!(shared.recorder_queue.len(), 1);
+
+    // Requesting the header drains queued IMU frames automatically.
+    let mut buf = [0_u8; MAX_APP_DATA_PAYLOAD_LEN];
+    let mut reply = AppDataReply::new_for_test(&mut buf);
+    let header_pkt = [
+        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+        Command::DataRecord.id(),
+        2,
+        1,
+    ];
+    let mut now = || SystemInstant::from_ticks(25);
+    assert!(crate::package::callbacks::dispatch_app_data(
+        &mut app_data,
+        &shared,
+        &mut crate::package::callbacks::AppDataDispatch {
+            fw: *firmware.firmware(),
+            io: &mut effects,
+            telemetry: &telemetry,
+            now: &mut now,
+        },
+        &mut reply,
+        &header_pkt,
+    ));
+    assert!(shared.recorder_queue.is_empty());
+    let bytes = reply.staged_bytes().expect("header reply");
+    assert_eq!(&bytes[2..6], &1_u32.to_be_bytes());
 }

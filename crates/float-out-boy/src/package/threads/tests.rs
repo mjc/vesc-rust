@@ -84,7 +84,6 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(
@@ -98,7 +97,7 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
 }
 
 #[test]
-fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check() {
+fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
     use crate::config::{FloatOutBoyConfigImage, FloatOutBoyStartupConfig};
 
     let firmware = FirmwareTest::new();
@@ -112,12 +111,11 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
         Angle::from_degrees(7.0)
     ));
     state.commit_custom_config(&config, started);
-    assert!(state.begin_active_config_persistence(started).is_none());
+    assert!(!state.park_persistence_for_test(started));
 
     let telemetry = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     let mut local = super::MainLoopLocalState::for_state(&state);
-    let mut write = super::ConfigSlot::empty();
-    let (outcome, _, _, _) = super::prepare_main_thread_state_tick(
+    let _ = super::prepare_main_thread_state_tick(
         &mut state,
         &mut local,
         *firmware.firmware(),
@@ -130,39 +128,26 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
             ),
             elapsed: VescSeconds::ZERO,
         },
-        &mut write,
     );
 
-    let super::MainThreadTickOutcome::Pending {
-        config_read_token: None,
-        ..
-    } = outcome
-    else {
-        panic!("eligible deferred config should be reserved during the state tick");
-    };
-    let (snapshot, token) = write
-        .into_write()
-        .expect("write reserved under the main tick lock");
+    let snapshot = state
+        .take_ready_config_persistence(eligible_at)
+        .expect("eligible deferred config should be ready after the delay");
     assert_eq!(snapshot, config);
-    assert!(
-        state
-            .begin_deferred_config_persistence(eligible_at)
-            .is_none()
-    );
+    assert!(state.take_ready_config_persistence(eligible_at).is_none());
 
-    let mut edited_during_write = config;
-    assert!(edited_during_write.editor().set(
+    let mut edited_after_take = config;
+    assert!(edited_after_take.editor().set(
         FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(8.0)
     ));
-    state.commit_custom_config(&edited_during_write, eligible_at);
-    assert!(state.begin_active_config_persistence(eligible_at).is_none());
-    state.finish_config_persistence(token, true, eligible_at);
-    let Some((latest, latest_token)) = state.begin_deferred_config_persistence(eligible_at) else {
-        panic!("a concurrent config edit must stay pending after the reserved snapshot finishes");
+    state.commit_custom_config(&edited_after_take, eligible_at);
+    state.finish_parked_config_persistence(&snapshot, true, eligible_at);
+    let Some(latest) = state.take_ready_config_persistence(eligible_at) else {
+        panic!("a newer config edit must stay pending after the earlier snapshot finishes");
     };
-    assert_eq!(latest, edited_during_write);
-    state.finish_config_persistence(latest_token, true, eligible_at);
+    assert_eq!(latest, edited_after_take);
+    state.finish_parked_config_persistence(&latest, true, eligible_at);
 }
 
 #[test]
@@ -287,7 +272,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     let mut local = super::MainLoopLocalState::for_state(&state);
 
-    let (outcome, command, _, _) = super::prepare_main_thread_state_tick(
+    let (_alert, command, _, _) = super::prepare_main_thread_state_tick(
         &mut state,
         &mut local,
         *firmware.firmware(),
@@ -300,12 +285,11 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(firmware.foc_tone_command_count(), 0);
-    let (super::MainThreadTickOutcome::Finished(_), Some(command)) = (outcome, command) else {
-        panic!("expected finished tick with deferred haptic audio command");
+    let Some(command) = command else {
+        panic!("expected deferred haptic audio command");
     };
     command.apply(firmware.audio());
     assert_eq!(firmware.foc_tone_command_count(), 1);
@@ -340,7 +324,6 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(
@@ -782,9 +765,8 @@ fn failed_aux_backup_cools_down_and_retries_after_expiry() {
     let mut main = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    pkg.with_state_mut(|state| {
-        state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    });
+    pkg.shared()
+        .publish_aux_initial_odometer(OdometerMeters::from_meters(1_000));
     let mut aux = pkg
         .worker::<super::FloatOutBoyAuxWorker>()
         .expect("aux worker");
@@ -868,6 +850,7 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     let mut worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
     let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
     assert!(aux.step().is_some());
+    assert!(worker.step().is_some());
     assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
     for enabled in [1, 0, 1] {
         config[248] = enabled;

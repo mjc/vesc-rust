@@ -526,7 +526,7 @@ fn flywheel_pitch_rate_projection_uses_raw_roll_before_calibration_offset() {
             firmware.firmware(),
             &mut lock,
         );
-        shared.sync_imu_into_state(&mut lock);
+        shared.sync_imu_into_state();
         let state = shared.state_mut();
         let mut local = super::MainLoopLocalState::for_state(state);
         assert!(!refresh_imu_and_finish_flywheel_restore(

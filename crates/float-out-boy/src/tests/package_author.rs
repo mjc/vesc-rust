@@ -20,8 +20,7 @@ fn test_package_lib_init_installs_state_and_runs_startup() {
     // `third_party/float-out-boy/src/main.c:2431-2432` before the registration tail at
     // `third_party/float-out-boy/src/main.c:2456-2459`; host test builds run
     // the full startup sequence against the `test-support` firmware shims.
-    let mut lock = NoSlowIo::new_for_test();
-    assert!(!package.shared().is_startup_configured(&mut lock));
+    assert!(!package.shared().runtime_flags().startup_configured());
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 

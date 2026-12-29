@@ -497,14 +497,15 @@ fn local_metadata(terminal: Terminal) {
 }
 ```
 
-`PackageMutex`, `Seqlock`, `SpscQueue`, and `FirmwareSemaphore` are `Send + Sync` when their contents allow it, while capability tokens are non-`Copy` single-owner handles:
+`PackageMutex`, `Seqlock`, `OwnerCell`, `SpscQueue`, and `FirmwareSemaphore` are `Send + Sync` when their contents allow it, while capability tokens are non-`Copy` single-owner handles:
 
 ```rust
 use vescpkg_rs::sync::{
-    FirmwareSemaphore, PackageMutex, Seqlock, SpscQueue,
+    FirmwareSemaphore, OwnerCell, OwnerPerm, PackageMutex, Seqlock, SharedWriter, SpscQueue,
 };
 
 struct WriterTag;
+struct OwnerTag;
 struct ProducerTag;
 struct ConsumerTag;
 
@@ -513,6 +514,10 @@ fn requires_send_sync<T: Send + Sync>() {}
 requires_send_sync::<PackageMutex<u32>>();
 requires_send_sync::<FirmwareSemaphore>();
 requires_send_sync::<Seqlock<u32, WriterTag>>();
+requires_send_sync::<Seqlock<u32, SharedWriter>>();
+requires_send_sync::<SharedWriter>();
+requires_send_sync::<OwnerCell<u32, OwnerTag>>();
+requires_send_sync::<OwnerPerm<OwnerTag>>();
 requires_send_sync::<SpscQueue<u32, 4, ProducerTag, ConsumerTag>>();
 ```
 
@@ -681,6 +686,46 @@ fn wrong_writer(
 ) {
     lock.write(perm, 1);
 }
+```
+
+An `OwnerPerm` only authorizes access to its matching `OwnerCell` tag, and is neither `Copy` nor `Clone`:
+
+```compile_fail
+use vescpkg_rs::sync::{OwnerCell, OwnerPerm};
+
+struct RightTag;
+struct WrongTag;
+
+fn wrong_owner(
+    cell: &OwnerCell<u32, RightTag>,
+    perm: &mut OwnerPerm<WrongTag>,
+) {
+    let _ = cell.with_mut(perm, |value| *value = 1);
+}
+```
+
+```compile_fail
+fn requires_copy<T: Copy>() {}
+requires_copy::<vescpkg_rs::sync::OwnerPerm>();
+```
+
+```compile_fail
+fn requires_clone<T: Clone>() {}
+requires_clone::<vescpkg_rs::sync::OwnerPerm>();
+```
+
+`Seqlock` rejects types that do not implement `SeqlockField`:
+
+```compile_fail
+use vescpkg_rs::sync::Seqlock;
+
+#[derive(Clone, Copy)]
+struct NotAtomic {
+    tag: u8,
+    value: u32,
+}
+
+let _ = Seqlock::<NotAtomic>::new_pair(NotAtomic { tag: 1, value: 2 });
 ```
 
 A `ProducerPerm` only authorizes pushes to its matching `SpscQueue` producer tag, and a `ConsumerPerm` only authorizes pops for its matching consumer tag:

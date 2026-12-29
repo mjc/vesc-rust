@@ -1,3 +1,4 @@
+use super::state::{FloatOutBoyStartTokens, InitPermStaging, MainWorkerSeed};
 use super::{FloatOutBoyAppData, FloatOutBoyImuRead, FloatOutBoyShared};
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES};
 use vescpkg_rs::{EepromWordOffset, FirmwareEffects, PackageStartContext, PayloadInit};
@@ -5,17 +6,25 @@ use vescpkg_rs::{EepromWordOffset, FirmwareEffects, PackageStartContext, Payload
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn init_shared_slot(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
-    imu_perms: &mut Option<super::channels::ImuChannelPerms>,
+    staging: &InitPermStaging,
 ) {
-    payload.init_shared_in_place(FloatOutBoyShared::init_in_place(imu_perms));
+    payload.init_shared_in_place(FloatOutBoyShared::init_in_place(staging));
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn init_imu_slot(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
-    perms: super::channels::ImuChannelPerms,
+    perms: super::imu_callback::ImuChannelPerms,
 ) {
     payload.init_imu_in_place(FloatOutBoyImuRead::init_in_place(perms));
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn init_app_data_slot(
+    payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
+    perms: super::state::AppDataChannelPerms,
+) {
+    payload.init_app_data_in_place(FloatOutBoyAppData::init_in_place(perms));
 }
 
 /// Initialize Float Out Boy's heap-owned payload domains directly in place.
@@ -28,17 +37,21 @@ fn init_imu_slot(
 pub fn init_float_out_boy_payload(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
     _io: &mut FirmwareEffects,
-) {
-    let mut imu_perms = None;
-    init_shared_slot(payload, &mut imu_perms);
-    if let Some(perms) = imu_perms {
-        init_imu_slot(payload, perms);
-    }
-    payload.write_app_data(FloatOutBoyAppData);
+) -> Result<FloatOutBoyStartTokens, vescpkg_rs::PackageStartError> {
+    let staging = InitPermStaging::default();
+    init_shared_slot(payload, &staging);
+    let (tokens, imu_perms, app_perms) = staging.take_all()?;
+    init_imu_slot(payload, imu_perms);
+    init_app_data_slot(payload, app_perms);
+    Ok(tokens)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn seed_startup_config_from_eeprom(shared: &FloatOutBoyShared, io: &mut FirmwareEffects) {
+fn seed_startup_config_from_eeprom(
+    shared: &FloatOutBoyShared,
+    seed: &mut MainWorkerSeed,
+    io: &mut FirmwareEffects,
+) -> bool {
     // Read before storing so a missing tail word cannot publish a partial image.
     let mut image = [0; FLOAT_OUT_BOY_CONFIG_LEN];
     let loaded = {
@@ -51,15 +64,30 @@ fn seed_startup_config_from_eeprom(shared: &FloatOutBoyShared, io: &mut Firmware
                 .is_ok()
     };
     if loaded {
-        shared.with_state_mut(io, |state| state.seed_startup_config(&image));
+        let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
+            state.seed_startup_config(&image);
+        });
     }
+    loaded
 }
 
 /// Seed persisted config and initialize the optional data-recorder buffer before workers start.
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub fn seed_float_out_boy_startup(ctx: &mut PackageStartContext<'_, crate::FloatOutBoyPackage>) {
+pub fn seed_float_out_boy_startup(
+    ctx: &mut PackageStartContext<'_, crate::FloatOutBoyPackage>,
+    main_seed: &mut MainWorkerSeed,
+) {
     let shared = ctx.shared();
-    seed_startup_config_from_eeprom(shared, ctx.effects());
+    if seed_startup_config_from_eeprom(shared, main_seed, ctx.effects()) {
+        // Publish after `seed_startup_config_from_eeprom` returns so its 282 B
+        // EEPROM buffer does not overlap with snapshot packing on the 1 KiB init stack.
+        // `main_to_aux` is published by `FloatOutBoyMainWorker::start` before waking `Aux`.
+        let _ = shared
+            .main_state
+            .with_mut(&mut main_seed.main_state, |state| {
+                shared.publish_pre_worker_snapshots(state, &mut main_seed.tx);
+            });
+    }
     let buffer = ctx.take_data_recorder_buffer();
     shared.initialize_data_recorder(buffer, ctx.effects());
 }

@@ -153,7 +153,7 @@ fn app_data_ready_normal_both_footpads_engages_like_float_out_boy_start_conditio
 }
 
 #[test]
-fn config_persistence_in_progress_blocks_ready_engagement() {
+fn pending_deferred_save_does_not_block_ready_engagement() {
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::from_radians(0.1));
@@ -164,14 +164,15 @@ fn config_persistence_in_progress_blocks_ready_engagement() {
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
     let mut local = super::MainLoopLocalState::for_state(&state);
     state.initialize_time_epochs(&mut local, lifecycle);
-    assert!(state.begin_active_config_persistence(lifecycle).is_some());
+    state.request_active_config_persistence();
 
     super::super::test_support::tick_with(&mut state, &mut local, &telemetry, lifecycle.as_ticks());
 
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
-        FloatOutBoyRunState::Ready
+        FloatOutBoyRunState::Running
     );
+    assert!(!state.park_persistence_for_test(lifecycle));
 }
 
 #[test]

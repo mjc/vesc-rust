@@ -285,9 +285,6 @@ fn evaluate_ready_engagement(
     phase: &ControlTick,
     system_time_ticks: SystemInstant,
 ) -> bool {
-    if state.config_persistence_blocks_engagement() {
-        return false;
-    }
     let ride_state = phase.ride_state;
     let roll_abs = phase.imu_roll.abs();
     let motor_erpm = phase.motor_erpm;
@@ -416,7 +413,6 @@ fn decide_transition(
     if run_state == FloatOutBoyRunState::Ready
         && ride_state.mode() == FloatOutBoyMode::Flywheel
         && state.flywheel.should_stop(!phase.footpad.is_clear())
-        && !state.config_eeprom_operation_in_progress()
     {
         state.prepare_flywheel_restore();
         return FloatOutBoyStateTransition::RestoreFlywheel;

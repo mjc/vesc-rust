@@ -46,7 +46,7 @@ pub use vesc_protocol::control_loop::{
 };
 
 /// Owned status returned by the control-loop example's wire protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, vescpkg_rs::VescMessage)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vescpkg_rs::VescMessage, vescpkg_rs::SeqlockField)]
 #[vesc_message(id = STATUS_COMMAND, endian = "le")]
 pub struct ControlLoopStatus {
     setpoint: i16,
@@ -108,7 +108,7 @@ struct SetpointAck {
 
 const PERIOD_COMMAND: u8 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
 struct PeriodMs(u8);
 
 impl PeriodMs {
@@ -121,7 +121,7 @@ impl PeriodMs {
 }
 
 /// Host-written loop settings, published to the control worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
 struct ControlCommand {
     period: PeriodMs,
     setpoint: i16,

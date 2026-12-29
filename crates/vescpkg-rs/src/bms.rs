@@ -14,6 +14,12 @@ impl BmsTemperature {
         Self(degrees_celsius)
     }
 
+    /// Return the temperature in whole degrees Celsius.
+    #[must_use]
+    pub const fn as_degrees_celsius(self) -> i32 {
+        self.0
+    }
+
     /// Decode VESC's signed one-byte BMS temperature configuration.
     #[must_use]
     pub fn from_config_byte(encoded: u8) -> Self {
@@ -977,5 +983,11 @@ mod tests {
             BmsTemperature::from_degrees_celsius(-10).try_to_config_byte(),
             Some((-10_i8) as u8)
         );
+        for degrees in [i32::MIN, -10, 0, 25, i32::MAX] {
+            assert_eq!(
+                BmsTemperature::from_degrees_celsius(degrees).as_degrees_celsius(),
+                degrees
+            );
+        }
     }
 }

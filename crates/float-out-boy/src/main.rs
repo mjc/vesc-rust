@@ -95,22 +95,21 @@ impl vescpkg_rs::VescPackage for FloatOutBoyPackage {
     type AppData = crate::package::FloatOutBoyAppData;
     type AppDataReply = vescpkg_rs::AppDataReplyBuffer<511>;
     type CustomConfig = crate::package::FloatOutBoyCustomConfig;
-    type StartTokens = ();
+    type StartTokens = crate::package::FloatOutBoyStartTokens;
 
     fn init_payload(
         payload: &mut vescpkg_rs::PayloadInit<'_, Self>,
         _fw: &vescpkg_rs::Firmware,
         io: &mut vescpkg_rs::FirmwareEffects,
     ) -> Result<Self::StartTokens, vescpkg_rs::PackageStartError> {
-        crate::package::init_payload(payload, io);
-        Ok(())
+        crate::package::init_payload(payload, io)
     }
 
     fn start(
         ctx: &mut vescpkg_rs::PackageStartContext<'_, Self>,
-        (): Self::StartTokens,
+        tokens: Self::StartTokens,
     ) -> Result<(), vescpkg_rs::PackageStartError> {
-        crate::package::start(ctx)
+        crate::package::start(ctx, tokens)
     }
 
     fn stop(

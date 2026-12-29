@@ -12,7 +12,7 @@ use vescpkg_rs::{
 /// `third_party/float-out-boy/src/pid.c:37-73`,
 /// `third_party/float-out-boy/src/booster.c:32-75`, and
 /// `third_party/float-out-boy/src/main.c:924-942`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(crate) struct LoopConfig {
     pub(crate) kp: AngleCurrentGain,
     pub(crate) kp2: RateCurrentGain,

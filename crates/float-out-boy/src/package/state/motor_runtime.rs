@@ -14,15 +14,15 @@ const DEFAULT_CURRENT_FILTER_FREQUENCY: Frequency = Frequency::from_hertz(20.0);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(in crate::package) struct MotorConfigSnapshot {
-    pub(super) duty_max_with_margin: DutyCycleLimit,
-    pub(super) motor_current_limits: DirectionalCurrentLimits<MotorCurrentLimit>,
-    pub(super) battery_current_limits: DirectionalCurrentLimits<InputCurrent>,
-    pub(super) mosfet_temperature_limit_start: TemperatureLimitStart,
-    pub(super) motor_temperature_limit_start: TemperatureLimitStart,
-    pub(super) battery_cell_count: Option<BatteryCellCount>,
-    pub(super) motor_torque_constant: Option<crate::motor_torque::MotorTorqueConstant>,
+    pub(in crate::package) duty_max_with_margin: DutyCycleLimit,
+    pub(in crate::package) motor_current_limits: DirectionalCurrentLimits<MotorCurrentLimit>,
+    pub(in crate::package) battery_current_limits: DirectionalCurrentLimits<InputCurrent>,
+    pub(in crate::package) mosfet_temperature_limit_start: TemperatureLimitStart,
+    pub(in crate::package) motor_temperature_limit_start: TemperatureLimitStart,
+    pub(in crate::package) battery_cell_count: Option<BatteryCellCount>,
+    pub(in crate::package) motor_torque_constant: Option<crate::motor_torque::MotorTorqueConstant>,
     #[cfg(test)]
-    pub(super) initialized: bool,
+    pub(in crate::package) initialized: bool,
 }
 
 pub(super) fn current_filter_frequency(configured: Frequency) -> Frequency {

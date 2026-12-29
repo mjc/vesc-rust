@@ -501,8 +501,7 @@ fn assert_f32_auto_be(bytes: &[u8], offset: usize, expected: f32) {
 #[cfg(not(target_arch = "arm"))]
 mod proptests {
     use proptest::prelude::{
-        BoxedStrategy, Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq,
-        prop_oneof, proptest,
+        Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
     };
     use vescpkg_rs::{
         AmpHoursCharged, AmpHoursDischarged, Angle, BatteryCurrent, BatteryLevel, BatteryVoltage,
@@ -534,18 +533,34 @@ mod proptests {
 
     const REALTIME_DATA_CAPACITY: usize = 85;
 
+    fn map_telemetry_f32(raw: u32, kind: u8) -> f32 {
+        match kind {
+            4 => f32::NAN,
+            5 => f32::INFINITY,
+            6 => f32::NEG_INFINITY,
+            7 => f32::MAX,
+            8 => f32::MIN,
+            9 => 1.25e-38_f32,
+            10 => 0.0_f32,
+            11 => -0.0_f32,
+            _ => f32::from_bits(raw),
+        }
+    }
+
     fn arb_telemetry_f32() -> impl Strategy<Value = f32> {
-        prop_oneof![
-            4 => any::<f32>(),
-            1 => Just(f32::NAN),
-            1 => Just(f32::INFINITY),
-            1 => Just(f32::NEG_INFINITY),
-            1 => Just(f32::MAX),
-            1 => Just(f32::MIN),
-            1 => Just(1.25e-38_f32),
-            1 => Just(0.0_f32),
-            1 => Just(-0.0_f32),
-        ]
+        (any::<u32>(), 0_u8..12).prop_map(|(raw, kind)| map_telemetry_f32(raw, kind))
+    }
+
+    fn arb_telemetry_f32_32() -> impl Strategy<Value = [f32; 32]> {
+        (any::<[u32; 32]>(), any::<[u8; 32]>()).prop_map(|(raws, kinds)| {
+            core::array::from_fn(|i| map_telemetry_f32(raws[i], kinds[i] % 12))
+        })
+    }
+
+    fn arb_telemetry_f32_7() -> impl Strategy<Value = [f32; 7]> {
+        (any::<[u32; 7]>(), any::<[u8; 7]>()).prop_map(|(raws, kinds)| {
+            core::array::from_fn(|i| map_telemetry_f32(raws[i], kinds[i] % 12))
+        })
     }
 
     fn arb_ride_state() -> impl Strategy<Value = FloatOutBoyRideState> {
@@ -598,13 +613,12 @@ mod proptests {
                         .with_darkride(darkride)
                 },
             )
-            .boxed()
     }
 
     fn arb_all_data_payloads()
-    -> BoxedStrategy<(RideData, crate::protocol::FloatOutBoyAllDataLiveValues)> {
+    -> impl Strategy<Value = (RideData, crate::protocol::FloatOutBoyAllDataLiveValues)> {
         (
-            proptest::collection::vec(arb_telemetry_f32(), 32),
+            arb_telemetry_f32_32(),
             arb_ride_state(),
             0_u8..=19,
             0_u8..=3,
@@ -674,39 +688,29 @@ mod proptests {
                     )
                 },
             )
-            .boxed()
     }
 
-    fn arb_live_values() -> BoxedStrategy<FloatOutBoyRealtimeLiveValues> {
-        proptest::collection::vec(arb_telemetry_f32(), 7)
-            .prop_map(|f| {
-                FloatOutBoyRealtimeLiveValues::new(
-                    VescSeconds::from_seconds(f[0]),
-                    SampleRate::from_hertz(f[1]),
-                    FloatOutBoyRealtimeControlLatency::from_milliseconds(f[2]),
-                    SignedRatio::clamped(f[3]),
-                    FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(f[4]),
-                    FloatOutBoyRealtimeAtrSpeedBoost::from_units(f[5]),
-                    FloatOutBoyRealtimeAtrTransitionBoost::from_factor(f[6]),
-                    crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
-                )
-            })
-            .boxed()
+    fn arb_live_values() -> impl Strategy<Value = FloatOutBoyRealtimeLiveValues> {
+        arb_telemetry_f32_7().prop_map(|f| {
+            FloatOutBoyRealtimeLiveValues::new(
+                VescSeconds::from_seconds(f[0]),
+                SampleRate::from_hertz(f[1]),
+                FloatOutBoyRealtimeControlLatency::from_milliseconds(f[2]),
+                SignedRatio::clamped(f[3]),
+                FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(f[4]),
+                FloatOutBoyRealtimeAtrSpeedBoost::from_units(f[5]),
+                FloatOutBoyRealtimeAtrTransitionBoost::from_factor(f[6]),
+                crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
+            )
+        })
     }
 
     #[inline(never)]
     fn sample_gnss_snapshot() -> vescpkg_rs::GnssSnapshot {
         static SNAPSHOT: std::sync::OnceLock<vescpkg_rs::GnssSnapshot> = std::sync::OnceLock::new();
         *SNAPSHOT.get_or_init(|| {
-            std::thread::Builder::new()
-                .stack_size(8 * 1024 * 1024)
-                .spawn(|| {
-                    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-                    firmware.gnss().snapshot().expect("GNSS snapshot")
-                })
-                .expect("spawn gnss fixture thread")
-                .join()
-                .expect("join gnss fixture thread")
+            let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+            firmware.gnss().snapshot().expect("GNSS snapshot")
         })
     }
 

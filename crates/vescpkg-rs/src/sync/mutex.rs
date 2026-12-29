@@ -94,6 +94,7 @@ impl<T> PackageMutex<T> {
     #[must_use]
     pub fn init_in_place<I>(init: I) -> impl pin_init::Init<Self, core::convert::Infallible>
     where
+        T: Unpin,
         I: pin_init::Init<T, core::convert::Infallible>,
     {
         pin_init::init_from_closure(move |mut slot: pin_init::PinUninit<'_, Self>| {

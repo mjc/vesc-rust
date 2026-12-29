@@ -16,7 +16,7 @@ const REMOTE_MOVE_IDLE_TIMEOUT: TickDuration = TickDuration::saturating_from_sec
 const REMOTE_COMMAND_MOVE_GRACE: TickDuration = TickDuration::saturating_from_secs(2);
 const REMOTE_COMMAND_DEFAULT_MOVE_SPEED: Speed = Speed::from_kilometers_per_hour(5.0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) enum ControllerInputSource {
     Disabled,
     Remote,

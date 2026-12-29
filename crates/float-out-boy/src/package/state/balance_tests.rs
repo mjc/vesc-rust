@@ -42,7 +42,10 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
     );
-    assert!(state.prepare_handtest_command(&[1]).is_some());
+    assert_ne!(
+        state.prepare_handtest_command(&[1]),
+        super::ModeCommandOutcome::InvalidPayload
+    );
     assert_eq!(
         state.active_balance_loop_config,
         state.serialized_config.balance_loop_config()

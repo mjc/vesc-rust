@@ -293,33 +293,41 @@ fn physical_channels_match_refloat_gamma_for_every_input() {
 
 #[test]
 fn pixel_blend_matches_refloat_channel_math_for_every_byte_pair() {
-    for first in 0_u8..=u8::MAX {
-        for second in 0_u8..=u8::MAX {
-            for blend in [f32::NAN, -1.0, 0.0, 0.1, 0.5, 0.999, 1.0, 2.0] {
-                let expected = if blend <= 0.0 {
-                    first
-                } else if blend >= 1.0 {
-                    second
-                } else {
-                    crate::protocol::saturating_trunc_f32_to_u8(
-                        f32::from(first) * (1.0 - blend) + f32::from(second) * blend,
-                    )
-                };
-
-                assert_eq!(
-                    FloatOutBoyLedPixel::blend(
-                        FloatOutBoyLedPixel {
-                            channels: [first; 4],
-                        },
-                        FloatOutBoyLedPixel {
-                            channels: [second; 4],
-                        },
-                        blend,
-                    )
-                    .channels,
-                    [expected; 4],
-                    "first={first}, second={second}, blend={blend}",
-                );
+    let expected_channel = |first: u8, second: u8, blend: f32| {
+        if blend <= 0.0 {
+            first
+        } else if blend >= 1.0 {
+            second
+        } else {
+            crate::protocol::saturating_trunc_f32_to_u8(
+                f32::from(first) * (1.0 - blend) + f32::from(second) * blend,
+            )
+        }
+    };
+    // Pack 4 consecutive `second` values into the 4 independent pixel lanes so every
+    // `(first, second, blend)` combination (256 * 256 * 8 = 524,288) is checked in 1/4 the calls.
+    for blend in [f32::NAN, -1.0, 0.0, 0.1, 0.5, 0.999, 1.0, 2.0] {
+        for first in 0_u8..=u8::MAX {
+            let first_px = FloatOutBoyLedPixel {
+                channels: [first; 4],
+            };
+            for base in (0_u8..=u8::MAX).step_by(4) {
+                let second_channels = [base, base + 1, base + 2, base + 3];
+                let expected = second_channels.map(|second| expected_channel(first, second, blend));
+                let actual = FloatOutBoyLedPixel::blend(
+                    first_px,
+                    FloatOutBoyLedPixel {
+                        channels: second_channels,
+                    },
+                    blend,
+                )
+                .channels;
+                if actual != expected {
+                    assert_eq!(
+                        actual, expected,
+                        "first={first}, second={second_channels:?}, blend={blend}",
+                    );
+                }
             }
         }
     }

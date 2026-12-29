@@ -421,6 +421,7 @@ pub(crate) fn header_from_program_address_for<P: 'static>(
 ) -> Option<&'static FirmwareRuntimeHeader> {
     #[cfg(target_arch = "arm")]
     {
+        let _ = core::marker::PhantomData::<P>;
         header_from_program_address(program)
     }
     #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
@@ -430,7 +431,7 @@ pub(crate) fn header_from_program_address_for<P: 'static>(
     }
     #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "test-support"))))]
     {
-        let _ = program;
+        let _ = (program, core::marker::PhantomData::<P>);
         None
     }
 }

@@ -293,7 +293,7 @@ pub fn init_zeroed_bytes<const N: usize>() -> impl pin_init::Init<[u8; N], core:
     })
 }
 #[cfg(feature = "macros")]
-pub use vescpkg_derive::{VescConfig, VescMessage};
+pub use vescpkg_derive::{SeqlockField, VescConfig, VescMessage};
 
 /// Hidden runtime helpers called by `#[derive(VescMessage)]` and `#[derive(VescConfig)]`.
 #[cfg(feature = "macros")]
@@ -468,9 +468,12 @@ pub use runtime::{MAX_RETAINED_TOMBSTONE_GENERATIONS, PackageStopDisposition};
 pub use sample_rate_tracker::{
     SampleRateTracker, SampleRateTrackingPolicy, SampleRateTrackingPolicyError,
 };
+#[cfg(feature = "in-place-init")]
+pub use sync::{__seqlock_init_pair, SeqlockDefaultInit};
 pub use sync::{
-    AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo, PackageMutex,
-    ProducerPerm, SemaphoreWaitOutcome, Seqlock, SpscPushError, SpscQueue, WriterPerm,
+    AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,
+    OptionSeqlockStorage, OwnerCell, OwnerPerm, PackageMutex, ProducerPerm, SemaphoreWaitOutcome,
+    Seqlock, SeqlockField, SeqlockPair, SharedWriter, SpscPushError, SpscQueue, WriterPerm,
 };
 pub use terminal::{
     StatefulTerminalHandler, StatefulTerminalRegistration, Terminal, TerminalArgs, TerminalError,
@@ -544,7 +547,7 @@ pub mod prelude {
     #[cfg(feature = "alloc")]
     pub use crate::{FallibleArc, FallibleBox, VescAllocator};
     #[cfg(feature = "macros")]
-    pub use crate::{VescConfig, VescMessage};
+    pub use crate::{SeqlockField, VescConfig, VescMessage};
 }
 
 /// VESC-domain semantic wrappers over generic embedded units.

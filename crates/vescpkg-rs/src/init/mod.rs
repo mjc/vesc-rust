@@ -293,8 +293,8 @@ pub struct PayloadInit<'a, P: VescPackage> {
     app_data_init: bool,
 }
 
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 impl<'a, P: VescPackage> PayloadInit<'a, P> {
-    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
     pub(crate) fn new(
         shared: &'a mut MaybeUninit<P::Shared>,
         imu: &'a mut MaybeUninit<P::Imu>,
@@ -309,7 +309,9 @@ impl<'a, P: VescPackage> PayloadInit<'a, P> {
             app_data_init: false,
         }
     }
+}
 
+impl<P: VescPackage> PayloadInit<'_, P> {
     /// Write the initialized `P::Shared` value into payload storage.
     pub fn write_shared(&mut self, value: P::Shared) {
         if self.shared_init {
@@ -744,7 +746,7 @@ unsafe extern "C" fn extension_entry<P: VescPackage, E: crate::LbmExtension<P::S
     let nil = crate::LispValue::nil().raw().0;
     #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
     {
-        let _ = (args, arg_count);
+        let _ = (args, arg_count, core::marker::PhantomData::<(P, E)>);
         nil
     }
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
@@ -779,7 +781,7 @@ where
     let nil = crate::LispValue::nil().raw().0;
     #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
     {
-        let _ = (args, arg_count);
+        let _ = (args, arg_count, core::marker::PhantomData::<(P, F)>);
         nil
     }
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
@@ -1313,7 +1315,7 @@ unsafe fn roll_back_failed_start<P: VescPackage>(
 pub unsafe extern "C" fn package_stop<P: VescPackage>(arg: *mut c_void) {
     #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
     {
-        let _ = arg;
+        let _ = (arg, core::marker::PhantomData::<P>);
     }
 
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]

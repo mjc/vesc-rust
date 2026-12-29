@@ -7,11 +7,21 @@ use vescpkg_rs::Voltage;
 ///
 /// C map: `adc_left`, `adc_right`, and `state` in the pinned cutoff's
 /// `third_party/float-out-boy/src/footpad_sensor.h`.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
+#[seqlock(default_init)]
 pub struct FloatOutBoyFootpadSample {
     left_voltage: Voltage,
     right_voltage: Voltage,
+    #[seqlock(
+        via = u8,
+        encode = FloatOutBoyFootpadState::id,
+        decode = decode_footpad_state,
+    )]
     state: FloatOutBoyFootpadState,
+}
+
+fn decode_footpad_state(raw: u8) -> FloatOutBoyFootpadState {
+    FloatOutBoyFootpadState::from_wire_id(raw).unwrap_or(FloatOutBoyFootpadState::None)
 }
 
 impl FloatOutBoyFootpadSample {

@@ -34,10 +34,10 @@ fn handtest_request_selects_mode_only_while_ready_like_float_out_boy() {
         ),
     ] {
         let mut state = board(run_state, mode);
-        assert!(matches!(
+        assert_eq!(
             state.prepare_handtest_command(&[1]),
-            Some(PreparedConfigRestore::AcceptedWithoutRead)
-        ));
+            super::super::ModeCommandOutcome::Applied
+        );
         assert_eq!(state.all_data_payloads().ride_state().mode(), expected);
     }
 }

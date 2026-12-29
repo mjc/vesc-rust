@@ -589,6 +589,7 @@ impl FloatOutBoyPackageState {
                     return false;
                 }
                 self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
+                self.active_config_dirty = true;
                 return true;
             }
             TuneCommand::Other => {
@@ -599,6 +600,7 @@ impl FloatOutBoyPackageState {
                 self.beeper
                     .set_enabled(self.serialized_config.beeper_enabled());
                 self.refresh_idle_epoch(now);
+                self.active_config_dirty = true;
                 return true;
             }
             TuneCommand::Booster => {
@@ -608,6 +610,7 @@ impl FloatOutBoyPackageState {
                 }
                 self.refresh_runtime_balance_loop_config();
                 self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
+                self.active_config_dirty = true;
                 return true;
             }
         };

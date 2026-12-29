@@ -72,7 +72,11 @@ fn selected_telemetry_updates_only_requested_fields() {
         )));
     let telemetry = firmware.telemetry();
     let baseline = sample_all_data_payloads();
-    let sample = |mask1, mask2| sample_telemetry(baseline, &telemetry, mask1, mask2);
+    let sample = |mask1, mask2| {
+        let mut payloads = baseline;
+        let live = sample_telemetry(&mut payloads, &telemetry, mask1, mask2);
+        (payloads, live)
+    };
     assert_eq!(
         sample(RtMask1::PITCH, RtMask2::empty()),
         (baseline, FloatOutBoyAllDataLiveValues::default())
@@ -725,7 +729,7 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
 #[test]
 fn info_reads_published_led_and_recorder_flags_while_state_is_locked() {
     use crate::package::FloatOutBoyShared;
-    use vescpkg_rs::{AppDataReply, MAX_APP_DATA_PAYLOAD_LEN, NoSlowIo};
+    use vescpkg_rs::{AppDataReply, MAX_APP_DATA_PAYLOAD_LEN};
 
     let firmware = FirmwareTest::new();
     let shared =
@@ -733,9 +737,8 @@ fn info_reads_published_led_and_recorder_flags_while_state_is_locked() {
     let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
     let mut reply = AppDataReply::new_for_test(&mut response);
 
-    let handled = shared.with_state(&mut NoSlowIo::new_for_test(), |_| {
-        super::info(&shared, *firmware.firmware(), &mut reply, &[2, 0])
-    });
+    let handled =
+        shared.with_state(|_| super::info(&shared, *firmware.firmware(), &mut reply, &[2, 0]));
 
     assert!(handled);
     assert_ne!(reply.staged_bytes().unwrap_or_default(), []);

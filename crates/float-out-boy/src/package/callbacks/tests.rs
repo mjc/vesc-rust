@@ -276,10 +276,10 @@ fn assert_real_lock_context(firmware: &FirmwareTest) {
 fn assert_real_handtest_restore_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
-    assert!(matches!(
+    assert_eq!(
         state.prepare_handtest_command(&[1]),
-        Some(super::super::state::PreparedConfigRestore::AcceptedWithoutRead)
-    ));
+        super::super::state::ModeCommandOutcome::Applied
+    );
 
     let _ = dispatch(
         &mut state,
@@ -300,10 +300,10 @@ fn assert_real_handtest_restore_context(firmware: &FirmwareTest) {
 fn assert_real_flywheel_restore_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
-    assert!(matches!(
+    assert_eq!(
         state.prepare_flywheel_command(&[0x81, 90, 50, 30, 20, 1]),
-        Some(super::super::state::PreparedConfigRestore::AcceptedWithoutRead)
-    ));
+        super::super::state::ModeCommandOutcome::Applied
+    );
 
     let _ = dispatch(
         &mut state,

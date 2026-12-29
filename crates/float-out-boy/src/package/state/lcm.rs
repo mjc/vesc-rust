@@ -12,14 +12,128 @@ use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyFootpadState,
     FloatOutBoyMode, FloatOutBoyPacket, FloatOutBoyRideState, FloatOutBoyRunState, degrees,
 };
-use vescpkg_rs::{Angle, AppDataReply, DutyCycle, LockToken, MotorTelemetry};
+use vescpkg_rs::{Angle, AppDataReply, DutyCycle, MotorTelemetry};
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use refloat_protocol::{
     LCM_POLL_APP_HEADER, LcmBrightness, LcmDeviceInfo, LcmGetBattery, LcmLightInfo,
     LcmPollTelemetry, LightsStatus, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, Percent,
     encode_lcm_get_battery_app_data,
 };
 use vesc_protocol::buffer::saturating_round_f32_to_i16;
+
+const LCM_EXTERNAL_LEDS_FLAG: u8 = 1 << 0; // overall bit 24
+const LCM_LIGHTS_OFF_LIFTED_FLAG: u8 = 1 << 1; // overall bit 25
+const LCM_CONFIG_GEN_SHIFT: u32 = 2; // overall bits 26..32
+const LCM_CONFIG_GEN_MASK: u8 = 0x3f;
+
+/// Snapshot of the single-word LCM synchronization state published from `Main`
+/// to `AppData`.
+///
+/// Bit layout inside the packed `u32`:
+/// - bits `0..8`: `riding_brightness` (`u8`)
+/// - bits `8..16`: `idle_brightness` (`u8`)
+/// - bits `16..24`: `status_brightness` (`u8`)
+/// - bit `24`: `external_leds_enabled`
+/// - bit `25`: `lights_off_when_lifted`
+/// - bits `26..32`: 6-bit wrapping `config_generation` (`0..=63`) so `AppData`
+///   can distinguish fresh configured brightness pushes from live
+///   `LcmLightCtrl` overrides.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) struct LcmSyncSnapshot {
+    pub(in crate::package) riding_brightness: u8,
+    pub(in crate::package) idle_brightness: u8,
+    pub(in crate::package) status_brightness: u8,
+    pub(in crate::package) external_leds_enabled: bool,
+    pub(in crate::package) lights_off_when_lifted: bool,
+    pub(in crate::package) config_generation: u8,
+}
+
+impl LcmSyncSnapshot {
+    /// Pack all fields into a single `u32` (bits `26..32` hold `config_generation & 0x3f`).
+    #[inline]
+    #[must_use]
+    pub(in crate::package) const fn pack(self) -> u32 {
+        let mut flags = (self.config_generation & LCM_CONFIG_GEN_MASK) << LCM_CONFIG_GEN_SHIFT;
+        if self.external_leds_enabled {
+            flags |= LCM_EXTERNAL_LEDS_FLAG;
+        }
+        if self.lights_off_when_lifted {
+            flags |= LCM_LIGHTS_OFF_LIFTED_FLAG;
+        }
+        u32::from_le_bytes([
+            self.riding_brightness,
+            self.idle_brightness,
+            self.status_brightness,
+            flags,
+        ])
+    }
+
+    /// Unpack a snapshot from a single `u32`.
+    #[inline]
+    #[must_use]
+    pub(in crate::package) const fn unpack(bits: u32) -> Self {
+        let [riding_brightness, idle_brightness, status_brightness, flags] = bits.to_le_bytes();
+        Self {
+            riding_brightness,
+            idle_brightness,
+            status_brightness,
+            external_leds_enabled: flags & LCM_EXTERNAL_LEDS_FLAG != 0,
+            lights_off_when_lifted: flags & LCM_LIGHTS_OFF_LIFTED_FLAG != 0,
+            config_generation: flags >> LCM_CONFIG_GEN_SHIFT,
+        }
+    }
+
+    /// Advance the 6-bit brightness config generation with wraparound (`0..=63`).
+    #[inline]
+    #[must_use]
+    pub(in crate::package) const fn next_config_generation(current: u8) -> u8 {
+        current.wrapping_add(1) & LCM_CONFIG_GEN_MASK
+    }
+}
+
+/// Wait-free atomic cell holding a packed [`LcmSyncSnapshot`].
+#[derive(Default)]
+#[repr(transparent)]
+pub(in crate::package) struct LcmSyncWord(AtomicU32);
+
+impl LcmSyncWord {
+    /// Create a zero-initialized LCM sync word.
+    #[inline]
+    #[must_use]
+    pub(in crate::package) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// Create an LCM sync word initialized with `snapshot`.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(in crate::package) const fn from_snapshot(snapshot: LcmSyncSnapshot) -> Self {
+        Self(AtomicU32::new(snapshot.pack()))
+    }
+
+    /// Publish a new snapshot with release ordering.
+    #[inline]
+    pub(in crate::package) fn store(&self, snapshot: LcmSyncSnapshot) {
+        self.0.store(snapshot.pack(), Ordering::Release);
+    }
+
+    /// Read the latest snapshot with acquire ordering.
+    #[inline]
+    #[must_use]
+    pub(in crate::package) fn load(&self) -> LcmSyncSnapshot {
+        LcmSyncSnapshot::unpack(self.0.load(Ordering::Acquire))
+    }
+
+    /// Read the raw packed `u32` with acquire ordering.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(in crate::package) fn raw(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 const POLL_RESPONSE_CAPACITY: usize =
     LcmPollTelemetry::WITH_BRIGHTNESS_LEN + MAX_LCM_PAYLOAD_LENGTH;
@@ -28,9 +142,9 @@ const POLL_RESPONSE_CAPACITY: usize =
 pub(in crate::package) struct Brightness(Percent);
 
 impl Brightness {
-    const ZERO: Self = Self(Percent::MIN);
+    pub(super) const ZERO: Self = Self(Percent::MIN);
 
-    const fn from_percent_clamped(percent: u8) -> Self {
+    pub(in crate::package) const fn from_percent_clamped(percent: u8) -> Self {
         match Percent::try_new(percent) {
             Some(value) => Self(value),
             None => Self(Percent::MAX),
@@ -43,7 +157,7 @@ impl Brightness {
         ))
     }
 
-    const fn as_percent(self) -> u8 {
+    pub(in crate::package) const fn as_percent(self) -> u8 {
         self.0.get()
     }
 
@@ -92,7 +206,7 @@ fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
     dst.len().min(src.len())
 }
 
-fn configured_brightness(
+pub(super) fn configured_brightness(
     config: &crate::config::FloatOutBoyConfigImage,
     status: crate::leds::FloatOutBoyLedRuntimeStatus,
 ) -> [Brightness; 3] {
@@ -113,7 +227,7 @@ fn configured_brightness(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LcmState {
+pub(in crate::package) struct LcmState {
     brightness: [Brightness; 3],
     name: [u8; MAX_LCM_NAME_LENGTH],
     payload: LcmPayload,
@@ -129,7 +243,7 @@ impl LcmState {
     // Keep the buffer initialization in its own frame so the loader's direct
     // `package_lib_init` frame stays below the 1,024-byte stack budget.
     #[inline(never)]
-    pub(super) fn new() -> Self {
+    pub(in crate::package) fn new() -> Self {
         Self {
             brightness: [Brightness::ZERO; 3],
             name: [0; MAX_LCM_NAME_LENGTH],
@@ -137,13 +251,21 @@ impl LcmState {
         }
     }
 
-    pub(super) fn configure(
+    pub(in crate::package) fn brightness(&self) -> [Brightness; 3] {
+        self.brightness
+    }
+
+    pub(in crate::package) fn name(&self) -> [u8; MAX_LCM_NAME_LENGTH] {
+        self.name
+    }
+
+    pub(in crate::package) fn set_configured_brightness(
         &mut self,
-        config: &crate::config::FloatOutBoyConfigImage,
-        status: crate::leds::FloatOutBoyLedRuntimeStatus,
+        external_leds_enabled: bool,
+        brightness: [Brightness; 3],
     ) {
-        if config.hardware_led_mode().uses_external_leds() {
-            self.brightness = configured_brightness(config, status);
+        if external_leds_enabled {
+            self.brightness = brightness;
         }
     }
 
@@ -159,7 +281,38 @@ impl LcmState {
         }
     }
 
-    fn light_control(&mut self, payload: &[u8]) {
+    pub(in crate::package) fn take_poll_snapshot(
+        &mut self,
+        external_leds_enabled: bool,
+        lights_off_when_lifted: bool,
+        ride: &crate::package::RideData,
+        payload: &[u8],
+    ) -> LcmPollSnapshot {
+        if !external_leds_enabled {
+            return LcmPollSnapshot::Disabled;
+        }
+        self.poll_request(payload);
+        let snapshot = LcmPollSnapshot::Enabled {
+            lights_off_when_lifted,
+            brightness: self.brightness,
+            payload: self.payload,
+            ride_state: ride.ride_state(),
+            footpad_state: ride.footpad().state(),
+            duty_cycle: ride.duty_cycle(),
+            pitch: ride.pitch(),
+        };
+        self.payload.clear();
+        snapshot
+    }
+
+    pub(in crate::package) fn apply_light_control(
+        &mut self,
+        external_leds_enabled: bool,
+        payload: &[u8],
+    ) {
+        if !external_leds_enabled {
+            return;
+        }
         let [b0, b1, b2, extra @ ..] = payload else {
             return;
         };
@@ -245,25 +398,23 @@ impl LcmPollSnapshot {
 
 // Keep response buffers off the common app-data dispatch frame.
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub(in crate::package) fn light_info(
-    shared: &FloatOutBoyShared,
-    io: &mut impl LockToken,
+pub(in crate::package) fn encode_light_info_reply(
+    enabled: bool,
+    brightness: [Brightness; 3],
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let info = shared.with_state(io, |state| {
-        if state.external_leds_enabled() {
-            let [riding, idle, status] = state.lcm.brightness;
-            LcmLightInfo::External {
-                brightness: LcmBrightness::new(
-                    riding.into_percent(),
-                    idle.into_percent(),
-                    status.into_percent(),
-                ),
-            }
-        } else {
-            LcmLightInfo::Disabled
+    let info = if enabled {
+        let [riding, idle, status] = brightness;
+        LcmLightInfo::External {
+            brightness: LcmBrightness::new(
+                riding.into_percent(),
+                idle.into_percent(),
+                status.into_percent(),
+            ),
         }
-    });
+    } else {
+        LcmLightInfo::Disabled
+    };
     let mut bytes = [0u8; 12];
     let Ok(encoded_len) = info.encode_app_data_into(&mut bytes) else {
         return false;
@@ -276,14 +427,10 @@ pub(in crate::package) fn light_info(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub(in crate::package) fn device_info(
-    shared: &FloatOutBoyShared,
-    io: &mut impl LockToken,
+pub(in crate::package) fn encode_device_info_reply(
+    name: Option<[u8; MAX_LCM_NAME_LENGTH]>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let name = shared.with_state(io, |state| {
-        state.external_leds_enabled().then_some(state.lcm.name)
-    });
     let mut packet =
         lcm_packet::<{ MAX_LCM_NAME_LENGTH + 2 }>(FloatOutBoyAppDataCommand::LcmDeviceInfo);
     if let Some(name) = name {
@@ -332,48 +479,37 @@ fn lcm_packet<const N: usize>(command: FloatOutBoyAppDataCommand) -> FloatOutBoy
 }
 
 impl FloatOutBoyPackageState {
-    fn external_leds_enabled(&self) -> bool {
+    pub(in crate::package) fn external_leds_enabled(&self) -> bool {
         self.serialized_config
             .hardware_led_mode()
             .uses_external_leds()
     }
 
-    pub(in crate::package) fn take_lcm_poll_snapshot(&mut self, payload: &[u8]) -> LcmPollSnapshot {
-        if !self.external_leds_enabled() {
-            return LcmPollSnapshot::Disabled;
-        }
-        self.lcm.poll_request(payload);
-        let snapshot = LcmPollSnapshot::Enabled {
+    pub(in crate::package) fn lcm_sync_snapshot(&self) -> LcmSyncSnapshot {
+        let [riding, idle, status] = self.lcm_external_brightness;
+        LcmSyncSnapshot {
+            riding_brightness: riding.as_percent(),
+            idle_brightness: idle.as_percent(),
+            status_brightness: status.as_percent(),
+            external_leds_enabled: self.external_leds_enabled(),
             lights_off_when_lifted: self.serialized_config.lights_off_when_lifted(),
-            brightness: self.lcm.brightness,
-            payload: self.lcm.payload,
-            ride_state: self.all_data_payloads.ride_state(),
-            footpad_state: self.all_data_payloads.footpad().state(),
-            duty_cycle: self.all_data_payloads.duty_cycle(),
-            pitch: self.all_data_payloads.pitch(),
-        };
-        self.lcm.payload.clear();
-        snapshot
-    }
-
-    pub(in crate::package) fn apply_lcm_light_control(&mut self, payload: &[u8]) {
-        if self.external_leds_enabled() {
-            self.lcm.light_control(payload);
+            config_generation: self.lcm_config_gen,
         }
     }
 
     pub(in crate::package) fn apply_lights_control_command(
         &mut self,
-        payload: &[u8],
+        mask: u8,
+        value: u8,
+        seq: u8,
     ) -> crate::leds::FloatOutBoyLedRuntimeStatus {
-        if let [_, _, _, mask, value, ..] = payload
-            && *mask != 0
-        {
+        if mask != 0 {
             self.set_led_runtime_overrides(
                 (mask & 1 != 0).then_some(value & 1 != 0),
                 (mask & 2 != 0).then_some(value & 2 != 0),
             );
         }
+        self.lights_cmd_ack = seq & 0x3f;
         self.led_runtime_status()
     }
 

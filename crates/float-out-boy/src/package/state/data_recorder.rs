@@ -9,7 +9,49 @@ use crate::protocol::{
 };
 #[cfg(test)]
 use vescpkg_rs::SystemInstant;
-use vescpkg_rs::{DataRecorder, LockToken, RecordingWindow, SampleRate, VescMessage};
+use vescpkg_rs::{
+    Angle, DataRecorder, LockToken, MotorCurrent, RecordingWindow, SampleRate, VescMessage,
+    VescSeconds,
+};
+
+/// Zero-sized capability tag for the IMU -> Recorder SPSC producer.
+pub(in crate::package) struct RecorderProdTag;
+
+/// Zero-sized capability tag for the IMU -> Recorder SPSC consumer.
+pub(in crate::package) struct RecorderConsTag;
+
+/// One compact IMU sample frame queued lock-free for the data recorder consumer.
+///
+/// Stores only the timestamp and IMU-produced fields actually encoded by
+/// `FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS` (28 bytes/frame -> 448 bytes for 16 slots).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(in crate::package) struct RecorderSampleFrame {
+    pub(in crate::package) timestamp: vescpkg_rs::SystemInstant,
+    pub(in crate::package) balance_current: MotorCurrent,
+    pub(in crate::package) balance_pitch: Angle,
+    pub(in crate::package) pitch: Angle,
+    pub(in crate::package) imu_elapsed: VescSeconds,
+    pub(in crate::package) imu_frequency: SampleRate,
+    pub(in crate::package) latency_excess_ms: f32,
+}
+
+impl RecorderSampleFrame {
+    #[inline]
+    pub(in crate::package) const fn from_imu(
+        timestamp: vescpkg_rs::SystemInstant,
+        imu: super::super::imu_callback::ImuToMainTelemetry,
+    ) -> Self {
+        Self {
+            timestamp,
+            balance_current: imu.balance_current,
+            balance_pitch: imu.balance_pitch,
+            pitch: imu.pitch,
+            imu_elapsed: imu.imu_elapsed,
+            imu_frequency: imu.imu_frequency,
+            latency_excess_ms: imu.latency_excess_ms,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, VescMessage)]
 #[vesc_message(prefix = [
@@ -56,7 +98,7 @@ pub(super) type FloatOutBoyDataRecorder = DataRecorder<DataRecorderStorage, SAMP
 
 pub(super) struct DataRecorderDomain {
     pub(super) recorder: FloatOutBoyDataRecorder,
-    pub(super) rx: vescpkg_rs::ConsumerPerm<super::super::channels::RecorderConsTag>,
+    pub(super) rx: vescpkg_rs::ConsumerPerm<RecorderConsTag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +196,7 @@ fn encode_sample(snapshot: DataRecorderSampleSnapshot) -> [u8; SAMPLE_SIZE] {
 }
 
 pub(super) fn default_data_recorder_domain(
-    rx: vescpkg_rs::ConsumerPerm<super::super::channels::RecorderConsTag>,
+    rx: vescpkg_rs::ConsumerPerm<RecorderConsTag>,
 ) -> DataRecorderDomain {
     DataRecorderDomain {
         recorder: DataRecorder::new(
@@ -185,8 +227,8 @@ impl FloatOutBoyPackageState {
 }
 
 fn recorder_snapshot_from_channels(
-    ride: super::super::channels::RideTelemetrySnapshot,
-    frame: super::super::channels::RecorderSampleFrame,
+    ride: super::packet_response::RideTelemetrySnapshot,
+    frame: RecorderSampleFrame,
 ) -> DataRecorderSampleSnapshot {
     let all_data_payloads = ride
         .ride_data
@@ -234,18 +276,14 @@ impl FloatOutBoyShared {
     /// Drain all lock-free IMU frames queued for the data recorder.
     ///
     /// Fast-paths immediately without locking `data_recorder` when empty, and
-    /// reads `ride_telemetry` wait-free so `state` and `data_recorder` locks
-    /// are never nested.
+    /// reads `ride_telemetry` wait-free so no state lock is ever acquired.
     pub(in crate::package) fn drain_recorder_queue(&self, token: &mut impl LockToken) {
         if self.recorder_queue.is_empty() {
             return;
         }
-        let mut ride = super::super::channels::RideTelemetrySnapshot::default();
+        let mut ride = super::packet_response::RideTelemetrySnapshot::default();
         if !self.ride_telemetry.read_into(&mut ride) {
-            ride = self.with_state(
-                token,
-                super::FloatOutBoyPackageState::ride_telemetry_snapshot,
-            );
+            return;
         }
         self.data_recorder.with_lock(token, |domain| {
             while let Some(frame) = self.recorder_queue.pop(&mut domain.rx) {
@@ -256,6 +294,15 @@ impl FloatOutBoyShared {
             }
             self.sync_recorder_flags(&domain.recorder);
         });
+    }
+
+    #[cfg(test)]
+    pub(in crate::package) fn with_data_recorder_locked_for_test<R>(
+        &self,
+        token: &mut impl LockToken,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        self.data_recorder.with_lock(token, |_| f())
     }
 
     #[cfg(test)]
@@ -345,10 +392,7 @@ impl FloatOutBoyShared {
         self.recorder_capable.is_set()
     }
 
-    pub(in crate::package) fn data_recorder_flags(
-        &self,
-        _token: &mut impl LockToken,
-    ) -> FloatOutBoyDataRecorderFlags {
+    pub(in crate::package) fn data_recorder_flags_lock_free(&self) -> FloatOutBoyDataRecorderFlags {
         if !self.recorder_capable.is_set() {
             FloatOutBoyDataRecorderFlags::empty()
         } else if self.recorder_active.is_set() {
