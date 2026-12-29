@@ -1,6 +1,5 @@
 use super::FloatOutBoyPackageState;
 use super::limits::traction_loss;
-use super::motor_kinematics::MOTOR_KINEMATICS_CONFIG;
 use crate::protocol::FloatOutBoyRealtimeMotorCurrents;
 use vescpkg_rs::{
     BatteryCellCount, BatteryCurrent, BatteryVoltage, Current, DCurrent, DirectionalMotorCurrent,
@@ -12,7 +11,6 @@ use vescpkg_rs::{DirectionalCurrentLimits, MotorTelemetry};
 
 const CURRENT_FILTER_Q: f32 = 0.707;
 const DEFAULT_CURRENT_FILTER_FREQUENCY: Frequency = Frequency::from_hertz(20.0);
-const MOTOR_DATA_EMA_CUTOFF: Frequency = Frequency::from_hertz(1.0);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(in crate::package) struct MotorConfigSnapshot {
@@ -121,10 +119,7 @@ pub(super) fn refresh(
     let next_battery_current = telemetry.battery_current.current();
     let previous_duty_cycle = state.all_data_payloads.duty_cycle().ratio().as_ratio();
     let motor_duty = telemetry.duty_cycle.magnitude();
-    let smoothing = vescpkg_rs::ema_alpha(
-        MOTOR_DATA_EMA_CUTOFF,
-        state.frequency_trackers.main.filter_frequency(),
-    );
+    let smoothing = state.motor_kinematics.smoothing;
     state.motor_duty_raw = motor_duty;
     state.motor_distance = telemetry.signed_trip_distance.distance();
     state.mosfet_temperature = telemetry.mosfet_temperature;
@@ -139,7 +134,7 @@ pub(super) fn refresh(
     let motor_erpm = electrical_speed.rpm();
     // Upstream averages acceleration over `ACCEL_ARRAY_SIZE == 40` samples
     // in `third_party/float-out-boy/src/motor_data.c:128-133`.
-    state.motor_kinematics.0.record(motor_erpm, elapsed);
+    state.motor_kinematics.motion.record(motor_erpm, elapsed);
     state.all_data_payloads.update_motor_fields(
         BatteryVoltage::new(telemetry.input_voltage.voltage()),
         electrical_speed,
@@ -168,5 +163,5 @@ pub(super) fn reconfigure_filters(state: &mut FloatOutBoyPackageState, frequency
         frequency,
         CURRENT_FILTER_Q,
     );
-    MOTOR_KINEMATICS_CONFIG.configure(&mut state.motor_kinematics.0, frequency);
+    state.motor_kinematics.configure(frequency);
 }

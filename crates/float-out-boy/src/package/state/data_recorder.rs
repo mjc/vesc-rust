@@ -127,22 +127,10 @@ impl FloatOutBoyPackageState {
             self.data_recorder.replace_storage(None);
             return;
         };
-        #[cfg(not(test))]
-        let initialized = self
-            .data_recorder
-            .initialize(buffer.filter(|buffer| buffer.len() >= SAMPLE_SIZE), window);
+        let storage = buffer.filter(|buffer| buffer.len() >= SAMPLE_SIZE);
         #[cfg(test)]
-        {
-            let storage = buffer
-                .filter(|buffer| buffer.len() >= SAMPLE_SIZE)
-                .map(|_| [0; TEST_SAMPLE_CAPACITY * SAMPLE_SIZE]);
-            let initialized = self.data_recorder.initialize(storage, window);
-            if initialized.is_err() {
-                self.data_recorder.replace_storage(None);
-            }
-        }
-        #[cfg(not(test))]
-        if initialized.is_err() {
+        let storage = storage.map(|_| [0; TEST_SAMPLE_CAPACITY * SAMPLE_SIZE]);
+        if self.data_recorder.initialize(storage, window).is_err() {
             self.data_recorder.replace_storage(None);
         }
     }
@@ -158,13 +146,18 @@ impl FloatOutBoyPackageState {
     }
 
     pub(crate) fn sample_data_recorder(&mut self, timestamp: SystemInstant) {
-        let ride_state = self.all_data_payloads.ride_state();
-        let flags = ride_state.setpoint_adjustment().id() << 4
-            | self.all_data_payloads.footpad().state().id() << 2
-            | u8::from(ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected) << 1
-            | u8::from(ride_state.run_state() == FloatOutBoyRunState::Running);
-        let live_values = self.realtime_live_values();
         let _ = self.data_recorder.sample_with(timestamp, || {
+            let ride_state = self.all_data_payloads.ride_state();
+            let flags = ride_state.setpoint_adjustment().id() << 4
+                | self.all_data_payloads.footpad().state().id() << 2
+                | u8::from(ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected) << 1
+                | u8::from(ride_state.run_state() == FloatOutBoyRunState::Running);
+            let live_values = Self::realtime_live_values(
+                &self.frequency_trackers.imu,
+                self.latency_tracker,
+                &self.remote_control,
+                &self.ride_modifiers,
+            );
             let mut sample = [0_u8; SAMPLE_SIZE];
             sample[4] = flags;
             for (target, item) in sample[5..]

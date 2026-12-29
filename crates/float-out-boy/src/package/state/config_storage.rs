@@ -671,6 +671,7 @@ impl FloatOutBoyPackageState {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn reconfigure_with_mode(&mut self, mode: ReconfigureMode) {
+        self.refresh_runtime_balance_loop_config();
         self.refresh_balance_filter_config();
         self.reconfigure_main_loop_filters(self.frequency_trackers.main.filter_frequency());
         match mode {
@@ -680,10 +681,7 @@ impl FloatOutBoyPackageState {
         self.apply_config_runtime_state();
     }
 
-    pub(in crate::package) fn apply_persisted_config(
-        &mut self,
-        loaded: &FloatOutBoyPersistedConfig,
-    ) {
+    fn apply_persisted_config(&mut self, loaded: &FloatOutBoyPersistedConfig) {
         let config = *loaded.value();
         self.serialized_config = config;
         #[cfg(test)]
@@ -876,6 +874,7 @@ impl FloatOutBoyPackageState {
         config: &crate::config::FloatOutBoyConfigImage,
     ) {
         self.serialized_config = *config;
+        self.refresh_runtime_balance_loop_config();
     }
 
     #[cfg(test)]

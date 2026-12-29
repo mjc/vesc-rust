@@ -24,6 +24,43 @@ fn torque_output_scale(state: &FloatOutBoyPackageState) -> f32 {
 }
 
 #[test]
+fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
+    let mut seeded = crate::config::FloatOutBoyConfigImage::defaults();
+    assert!(seeded.editor().set(
+        crate::config::FloatOutBoyBalanceConfig::KI_FIELD,
+        IntegralCurrentGain::new(0.25)
+    ));
+    let mut state = FloatOutBoyPackageState::default_test_value();
+
+    state.seed_startup_config(seeded.as_bytes());
+    assert_eq!(
+        state.active_balance_loop_config,
+        seeded.balance_loop_config()
+    );
+
+    state.all_data_payloads = sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Ready,
+        FloatOutBoyMode::Normal,
+    );
+    assert!(state.prepare_handtest_command(&[1]).is_some());
+    assert_eq!(
+        state.active_balance_loop_config,
+        state.serialized_config.balance_loop_config()
+    );
+
+    let firmware = FirmwareTest::new();
+    assert!(firmware.with_effects(|effects| {
+        crate::package::state::store_persisted_config(effects, &seeded)
+    }));
+    let loaded = firmware.with_effects(crate::package::state::load_persisted_config);
+    state.begin_restore_persisted_config(&loaded, SystemInstant::from_ticks(1));
+    assert_eq!(
+        state.active_balance_loop_config,
+        seeded.balance_loop_config()
+    );
+}
+
+#[test]
 fn app_data_running_uses_balance_filter_pitch_like_float_out_boy_pid() {
     let lifecycle = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();

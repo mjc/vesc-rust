@@ -115,19 +115,22 @@ fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
     copied
 }
 
-fn configured_brightness(config: &crate::leds::FloatOutBoyLedsConfig) -> [Brightness; 3] {
-    if !config.on {
+fn configured_brightness(
+    config: &crate::config::FloatOutBoyConfigImage,
+    status: crate::leds::FloatOutBoyLedRuntimeStatus,
+) -> [Brightness; 3] {
+    if !status.enabled {
         return [Brightness::ZERO; 3];
     }
 
-    let front = config.front.brightness;
-    let (active, status) = if config.headlights_on {
+    let front = config.front_brightness();
+    let (active, status) = if status.headlights_enabled {
         (
-            config.headlights.brightness,
-            config.status.brightness_headlights_on,
+            config.headlights_brightness(),
+            config.status_brightness_on(),
         )
     } else {
-        (front, config.status.brightness_headlights_off)
+        (front, config.status_brightness_off())
     };
     [active, front, status].map(|ratio| Brightness::from_ratio_clamped(ratio.as_ratio()))
 }
@@ -173,16 +176,20 @@ impl LcmState {
         self.hardware_mode
     }
 
-    pub(super) fn configure(&mut self, config: &crate::leds::FloatOutBoyLedsConfig) {
+    pub(super) fn configure(
+        &mut self,
+        config: &crate::config::FloatOutBoyConfigImage,
+        status: crate::leds::FloatOutBoyLedRuntimeStatus,
+    ) {
         if !self.enabled() {
             return;
         }
 
-        self.brightness = configured_brightness(config);
-        self.lights_off_when_lifted = config.lifted.lights_off;
+        self.brightness = configured_brightness(config, status);
+        self.lights_off_when_lifted = config.lights_off_when_lifted();
     }
 
-    const fn enabled(self) -> bool {
+    const fn enabled(&self) -> bool {
         self.hardware_mode.uses_external_leds()
     }
 

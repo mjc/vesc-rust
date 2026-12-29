@@ -124,7 +124,7 @@ fn serialized_image_rejects_noncanonical_led_boolean_bytes() {
 
 #[cfg(not(target_arch = "arm"))]
 mod proptests {
-    use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, proptest};
+    use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, proptest};
 
     use super::{FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigImage};
 
@@ -287,10 +287,12 @@ mod proptests {
                 parsed.is_some(),
                 "generated valid LED slice must pass from_serialized"
             );
-            prop_assert!(
-                parsed.expect("checked above").led_configs().is_some(),
-                "generated valid LED slice must decode via led_configs"
-            );
+            let config = parsed.expect("checked above");
+            let (_, leds) = config.led_configs().expect("valid LED slice");
+            prop_assert_eq!(config.front_brightness(), leds.front.brightness);
+            prop_assert_eq!(config.headlights_brightness(), leds.headlights.brightness);
+            prop_assert_eq!(config.status_brightness_off(), leds.status.brightness_headlights_off);
+            prop_assert_eq!(config.status_brightness_on(), leds.status.brightness_headlights_on);
 
             let bool_offsets = [180_usize, 181, 184, 185, 218, 238, 242, 246];
             let mut bad_bool_bytes = valid_bytes;

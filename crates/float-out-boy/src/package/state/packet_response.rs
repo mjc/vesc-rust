@@ -360,15 +360,32 @@ impl FloatOutBoyPackageState {
                 self.alert_tracker.active_alert_mask(),
                 self.alert_tracker.firmware_fault_code(),
             ),
-            live_values: self.realtime_live_values(),
+            live_values: Self::realtime_live_values(
+                &self.frequency_trackers.imu,
+                self.latency_tracker,
+                &self.remote_control,
+                &self.ride_modifiers,
+            ),
         }
     }
 
-    pub(in crate::package) fn realtime_selected_snapshot(&self) -> RealtimeSelectedSnapshot {
+    pub(in crate::package) fn realtime_selected_snapshot(
+        &self,
+        request: FloatOutBoyRealtimeSelectedRequest,
+    ) -> RealtimeSelectedSnapshot {
+        let mask = RtMask1::from_bits_retain(request.mask1());
+        let mut live_values = FloatOutBoyRealtimeLiveValues::default();
+        if mask.contains(RtMask1::LOOP_FREQUENCY) {
+            live_values =
+                live_values.with_control_frequency(self.frequency_trackers.imu.frequency());
+        }
+        if mask.contains(RtMask1::REMOTE_INPUT) {
+            live_values = live_values.with_remote_input(self.remote_control.input());
+        }
         RealtimeSelectedSnapshot {
             all_data_payloads: self.all_data_payloads,
             header: self.realtime_header_snapshot(),
-            live_values: self.realtime_live_values(),
+            live_values,
         }
     }
 }

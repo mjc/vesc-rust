@@ -123,6 +123,27 @@ fn runtime_only_tunes_leave_persisted_config_unchanged_across_restart() {
 }
 
 #[test]
+fn active_balance_loop_config_tracks_each_tune_edit_before_main_reconfigure() {
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    for packet in [
+        TUNE_DEFAULTS_PACKET,
+        RUNTIME_TUNE_PACKET,
+        TILT_TUNE_PACKET,
+        OTHER_TUNE_PACKET,
+        BOOSTER_PACKET,
+    ] {
+        apply_tune_packet(&mut state, &firmware, packet);
+        assert_eq!(
+            state.active_balance_loop_config,
+            state.serialized_config.balance_loop_config(),
+            "tune command {} left cached balance settings stale",
+            packet[1]
+        );
+    }
+}
+
+#[test]
 fn runtime_tune_refreshes_idle_epoch_like_refloat_reconfigure() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());

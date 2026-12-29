@@ -357,7 +357,7 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     assert_eq!(state.balance_loop.pid.kp_accel_scale, PidScale::new(1.0));
     assert_eq!(state.balance_loop.pid.kp2_accel_scale, PidScale::new(1.0));
     assert_eq!(
-        state.motor_kinematics.0.average(),
+        state.motor_kinematics.motion.average(),
         vescpkg_rs::RpmPerSecond::ZERO
     );
     assert_eq!(
@@ -1254,7 +1254,7 @@ fn settle_motor_acceleration(state: &mut FloatOutBoyPackageState, motor_erpm: Rp
     for _ in 0..255 {
         state
             .motor_kinematics
-            .0
+            .motion
             .record(motor_erpm, VescSeconds::from_seconds(1.0 / 720.0));
     }
 }
@@ -1974,10 +1974,10 @@ fn running_traction_loss_clears_pushback_and_enables_wheelslip() {
         FloatOutBoySetpointAdjustment::PushbackDuty,
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
-    state.motor_kinematics.0.reset_acceleration();
+    state.motor_kinematics.motion.reset_acceleration();
     // Single step from 0 to 3000 ERPM at 500 Hz yields > 10_000 ERPM/s average acceleration.
     for _ in 0..40 {
-        state.motor_kinematics.0.record(
+        state.motor_kinematics.motion.record(
             Rpm::from_revolutions_per_minute(0.0),
             VescSeconds::from_seconds(0.002),
         );
@@ -2635,18 +2635,18 @@ fn running_config_write_preserves_motor_kinematics_acceleration_history() {
         FloatOutBoyRunState::Running,
         FloatOutBoyMode::Normal,
     ));
-    state.motor_kinematics.0.record(
+    state.motor_kinematics.motion.record(
         Rpm::from_revolutions_per_minute(1_500.0),
         VescSeconds::from_seconds(0.002),
     );
-    let before = state.motor_kinematics.0.average();
+    let before = state.motor_kinematics.motion.average();
     assert_ne!(before, vescpkg_rs::RpmPerSecond::ZERO);
 
     edit_config(&mut state, |config| {
         assert!(config.set(crate::config::FloatOutBoyConfigImage::LEDS_ON_FIELD, false));
     });
 
-    assert_eq!(state.motor_kinematics.0.average(), before);
+    assert_eq!(state.motor_kinematics.motion.average(), before);
 }
 
 #[test]

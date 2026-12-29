@@ -40,6 +40,51 @@ fn active_owner() -> FloatOutBoyInternalLedOwner {
     owner
 }
 
+#[test]
+fn led_snapshot_skips_current_saturations_without_an_active_strip_or_during_startup() {
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Ready,
+        FloatOutBoyMode::Normal,
+    ));
+    let limit = vescpkg_rs::MotorCurrentLimit::new(vescpkg_rs::Current::from_amps(10.0));
+    state.motor_config.motor_current_limits =
+        vescpkg_rs::DirectionalCurrentLimits::new(limit, limit);
+    state.replace_serialized_config_for_test(&external_config());
+    let no_strip = state.take_internal_led_step(SystemInstant::from_ticks(0));
+    assert_f32_eq!(no_strip.motor_saturation, 0.0);
+    assert_f32_eq!(no_strip.battery_saturation, 0.0);
+
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
+    let active_strip = state.take_internal_led_step(SystemInstant::from_ticks(0));
+    assert_f32_eq!(active_strip.motor_saturation, 0.5);
+
+    let ride = state
+        .all_data_payloads
+        .ride_state()
+        .with_run_state(FloatOutBoyRunState::Startup);
+    state.all_data_payloads.set_ride_state(ride);
+    let startup = state.take_internal_led_step(SystemInstant::from_ticks(0));
+    assert_eq!(startup.ride_state.run_state(), FloatOutBoyRunState::Startup);
+    assert_f32_eq!(startup.motor_saturation, 0.0);
+    assert_f32_eq!(startup.battery_saturation, 0.0);
+}
+
+#[test]
+fn startup_led_step_preserves_operational_status_without_painting() {
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::default();
+    let mut owner = FloatOutBoyInternalLedOwner::new();
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
+    state.request_internal_led_refresh();
+    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(0));
+    let mut painted = false;
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| painted = true);
+    state.finish_internal_led_step(outcome);
+
+    assert!(!painted);
+    assert!(owner.is_operational());
+}
+
 fn step_owner(
     state: &mut FloatOutBoyPackageState,
     owner: &mut FloatOutBoyInternalLedOwner,

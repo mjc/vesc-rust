@@ -153,13 +153,6 @@ impl ToneState {
 }
 
 impl MotorControl {
-    /// Build cleared motor-control state for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Queue one motor-current request for the next apply pass.
     #[inline]
     pub fn request_current(&mut self, current: MotorCurrent) {

@@ -1,8 +1,8 @@
 use core::num::NonZeroU32;
 
-use crate::config::FloatOutBoyHapticConfig;
+use super::FloatOutBoyPackageState;
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState, FloatOutBoySetpointAdjustment};
-use vescpkg_rs::{AudioChannel, Frequency, Ratio, SampleRate, Speed, SystemInstant, Voltage};
+use vescpkg_rs::{AudioChannel, Frequency, Ratio, SystemInstant, Voltage};
 use vescpkg_rs::{
     HapticBeatDuration, HapticPlayback, HapticPulsePattern, HapticPulsePlayer, HapticStrengthCurve,
     haptic_strength_scale,
@@ -13,18 +13,6 @@ const TONE_LENGTH: HapticBeatDuration = match HapticBeatDuration::from_ticks(TON
     Some(duration) => duration,
     None => panic!("VESC haptic tone length must be nonzero"),
 };
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct HapticFeedbackInput {
-    pub(super) run_state: FloatOutBoyRunState,
-    pub(super) mode: FloatOutBoyMode,
-    pub(super) setpoint_adjustment: FloatOutBoySetpointAdjustment,
-    pub(super) duty_cycle: Ratio,
-    pub(super) duty_solid_threshold: Ratio,
-    pub(super) speed: Speed,
-    pub(super) current_saturation: f32,
-    pub(super) fatal_error: bool,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HapticFeedbackType {
@@ -68,100 +56,109 @@ impl HapticAudioCommand {
     }
 }
 
-pub(super) fn update_haptic_feedback(
-    state: &mut HapticFeedbackState,
-    config: FloatOutBoyHapticConfig<'_>,
-    input: HapticFeedbackInput,
-    motor_control: &mut super::super::motor_control::MotorControl,
-    now: SystemInstant,
-    sample_rate: SampleRate,
-) -> Option<HapticAudioCommand> {
-    match state.update(
-        feedback_type(config, input),
-        now,
-        HapticFeedbackType::pattern,
-    ) {
-        HapticPlayback::Silent => None,
-        HapticPlayback::Stop => {
-            motor_control.stop_tone();
-            Some(HapticAudioCommand {
-                frequency: Frequency::from_hertz(1.0),
-                voltage: Voltage::ZERO,
-            })
-        }
-        HapticPlayback::Play(kind) => {
-            let curve = HapticStrengthCurve::try_new(
-                config.min_strength(),
-                config.max_strength_speed(),
-                config.strength_curvature(),
-            )
-            .unwrap_or(HapticStrengthCurve::DEFAULT);
-            let strength = haptic_strength_scale(input.speed, curve).as_ratio();
-            let (frequency, voltage) = match kind {
-                HapticFeedbackType::DutySpeed | HapticFeedbackType::DutyContinuous => {
-                    (config.duty_frequency(), config.duty_strength())
-                }
-                HapticFeedbackType::ErrorTemperature
-                | HapticFeedbackType::ErrorVoltage
-                | HapticFeedbackType::ErrorFatal => {
-                    (config.error_frequency(), config.error_strength())
-                }
-            };
-            let foc_audio = voltage.is_positive().then(|| HapticAudioCommand {
-                frequency,
-                voltage: Voltage::from_volts(voltage.as_volts() * strength),
-            });
-            let vibrate_strength = config.vibrate_strength();
-            if vibrate_strength.is_positive() {
-                motor_control.play_tone(
-                    config.vibrate_frequency(),
-                    vibrate_strength * strength,
-                    sample_rate,
-                );
+impl FloatOutBoyPackageState {
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn refresh_haptic_runtime_state(
+        &mut self,
+        now: SystemInstant,
+    ) -> Option<HapticAudioCommand> {
+        let requested = self.feedback_type();
+        match self
+            .haptic_feedback
+            .update(requested, now, HapticFeedbackType::pattern)
+        {
+            HapticPlayback::Silent => None,
+            HapticPlayback::Stop => {
+                self.motor_control.stop_tone();
+                Some(HapticAudioCommand {
+                    frequency: Frequency::from_hertz(1.0),
+                    voltage: Voltage::ZERO,
+                })
             }
-            foc_audio
+            HapticPlayback::Play(kind) => {
+                let config = self.serialized_config.haptic();
+                let curve = HapticStrengthCurve::try_new(
+                    config.min_strength(),
+                    config.max_strength_speed(),
+                    config.strength_curvature(),
+                )
+                .unwrap_or(HapticStrengthCurve::DEFAULT);
+                let strength =
+                    haptic_strength_scale(self.all_data_payloads.vehicle_speed().speed(), curve)
+                        .as_ratio();
+                let (frequency, voltage) = match kind {
+                    HapticFeedbackType::DutySpeed | HapticFeedbackType::DutyContinuous => {
+                        (config.duty_frequency(), config.duty_strength())
+                    }
+                    HapticFeedbackType::ErrorTemperature
+                    | HapticFeedbackType::ErrorVoltage
+                    | HapticFeedbackType::ErrorFatal => {
+                        (config.error_frequency(), config.error_strength())
+                    }
+                };
+                let foc_audio = voltage.is_positive().then(|| HapticAudioCommand {
+                    frequency,
+                    voltage: Voltage::from_volts(voltage.as_volts() * strength),
+                });
+                let vibrate_strength = config.vibrate_strength();
+                if vibrate_strength.is_positive() {
+                    self.motor_control.play_tone(
+                        config.vibrate_frequency(),
+                        vibrate_strength * strength,
+                        self.frequency_trackers.imu.filter_frequency(),
+                    );
+                }
+                foc_audio
+            }
         }
     }
-}
 
-fn feedback_type(
-    config: FloatOutBoyHapticConfig<'_>,
-    input: HapticFeedbackInput,
-) -> Option<HapticFeedbackType> {
-    if input.run_state != FloatOutBoyRunState::Running {
-        return None;
-    }
-    match input.mode {
-        FloatOutBoyMode::Handtest => return None,
-        FloatOutBoyMode::Normal | FloatOutBoyMode::Flywheel => {}
-    }
-    if input.fatal_error {
-        return Some(HapticFeedbackType::ErrorFatal);
-    }
-    let pushback = match input.setpoint_adjustment {
-        FloatOutBoySetpointAdjustment::PushbackDuty => {
-            Some(if input.duty_cycle > input.duty_solid_threshold {
-                HapticFeedbackType::DutyContinuous
-            } else {
-                HapticFeedbackType::DutySpeed
-            })
+    fn feedback_type(&self) -> Option<HapticFeedbackType> {
+        let ride = self.all_data_payloads.ride_state();
+        if ride.run_state() != FloatOutBoyRunState::Running
+            || ride.mode() == FloatOutBoyMode::Handtest
+        {
+            return None;
         }
-        FloatOutBoySetpointAdjustment::PushbackSpeed => Some(HapticFeedbackType::DutySpeed),
-        FloatOutBoySetpointAdjustment::PushbackTemperature => {
-            Some(HapticFeedbackType::ErrorTemperature)
+        if self.alert_tracker.fatal_error() {
+            return Some(HapticFeedbackType::ErrorFatal);
         }
-        FloatOutBoySetpointAdjustment::PushbackLowVoltage
-        | FloatOutBoySetpointAdjustment::PushbackHighVoltage
-        | FloatOutBoySetpointAdjustment::PushbackError => Some(HapticFeedbackType::ErrorVoltage),
-        FloatOutBoySetpointAdjustment::None
-        | FloatOutBoySetpointAdjustment::Centering
-        | FloatOutBoySetpointAdjustment::ReverseStop => None,
-    };
-    pushback.or_else(|| {
-        let threshold = config.current_threshold();
-        (!threshold.is_zero() && input.current_saturation > threshold.as_ratio())
-            .then_some(HapticFeedbackType::DutyContinuous)
-    })
+        let config = self.serialized_config.haptic();
+        match ride.setpoint_adjustment() {
+            FloatOutBoySetpointAdjustment::PushbackDuty => {
+                let duty_cycle = self.all_data_payloads.duty_cycle().magnitude();
+                let duty_solid_threshold = Ratio::clamped(
+                    self.runtime_duty_pushback_threshold().as_ratio()
+                        + config.duty_solid_offset().as_ratio(),
+                );
+                Some(if duty_cycle > duty_solid_threshold {
+                    HapticFeedbackType::DutyContinuous
+                } else {
+                    HapticFeedbackType::DutySpeed
+                })
+            }
+            FloatOutBoySetpointAdjustment::PushbackSpeed => Some(HapticFeedbackType::DutySpeed),
+            FloatOutBoySetpointAdjustment::PushbackTemperature => {
+                Some(HapticFeedbackType::ErrorTemperature)
+            }
+            FloatOutBoySetpointAdjustment::PushbackLowVoltage
+            | FloatOutBoySetpointAdjustment::PushbackHighVoltage
+            | FloatOutBoySetpointAdjustment::PushbackError => {
+                Some(HapticFeedbackType::ErrorVoltage)
+            }
+            FloatOutBoySetpointAdjustment::None
+            | FloatOutBoySetpointAdjustment::Centering
+            | FloatOutBoySetpointAdjustment::ReverseStop => {
+                let threshold = config.current_threshold();
+                if threshold.is_zero() {
+                    return None;
+                }
+                let (motor, battery) = self.current_saturations();
+                (motor.max(battery) > threshold.as_ratio())
+                    .then_some(HapticFeedbackType::DutyContinuous)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

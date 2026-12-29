@@ -945,6 +945,7 @@ impl FloatOutBoyPackageState {
                 if !edit_booster_tune(&mut editor, payload) {
                     return false;
                 }
+                self.refresh_runtime_balance_loop_config();
                 self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
                 return true;
             }

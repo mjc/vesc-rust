@@ -167,6 +167,27 @@ fn external_lcm_configuration_uses_serialized_led_brightness_like_refloat() {
 }
 
 #[test]
+fn external_lights_follow_the_active_brightness_channels() {
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::default();
+    let mut config = *state.serialized_config.as_bytes();
+    config[232] = FloatOutBoyLedMode::Both.id();
+    for (offset, value) in [(187, 3300_u16), (201, 7600), (214, 1200), (216, 6200)] {
+        config[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    assert!(state.store_serialized_config(&config));
+    for (flags, expected) in [(3, [76, 33, 62]), (1, [33, 33, 12]), (0, [0; 3])] {
+        state.apply_lights_control_command(&[0, 0, 0, 3, flags]);
+        let reply = dispatch(
+            &mut state,
+            &firmware,
+            &[101, FloatOutBoyAppDataCommand::LcmLightInfo.id()],
+        );
+        assert_eq!(&reply[3..6], &expected);
+    }
+}
+
+#[test]
 fn lights_control_is_temporary_across_later_config_writes() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());

@@ -83,9 +83,7 @@ use data_recorder::FloatOutBoyDataRecorder;
 pub(in crate::package) use data_recorder::{DATA_RESPONSE_CAPACITY, DATA_RESPONSE_HEADER_LEN};
 use flywheel::FloatOutBoyFlywheelRuntime;
 pub(in crate::package) use haptic_feedback::HapticAudioCommand as FloatOutBoyHapticAudioCommand;
-use haptic_feedback::{
-    HapticAudioCommand, HapticFeedbackInput, HapticFeedbackState, update_haptic_feedback,
-};
+use haptic_feedback::{HapticAudioCommand, HapticFeedbackState};
 use imu_runtime::ImuRuntimeSnapshot;
 pub(in crate::package) use internal_leds::{FloatOutBoyInternalLedOwner, InternalLedStepSnapshot};
 use konami::FloatOutBoyKonami;
@@ -337,6 +335,7 @@ pub struct FloatOutBoyPackageState {
     flywheel: FloatOutBoyFlywheelRuntime,
     traction_control: bool,
     motor_control: super::motor_control::MotorControl,
+    active_balance_loop_config: LoopConfig,
     balance_filter: BalanceFilter,
     balance_filter_accel_smoothing: Ratio,
     imu_timeout: ImuTimeoutTracker,
@@ -375,6 +374,7 @@ impl FloatOutBoyPackageState {
         if !self.startup_config_seeded {
             self.serialized_config.reset_to_defaults_in_place();
         }
+        self.refresh_runtime_balance_loop_config();
     }
 
     pub(in crate::package) fn take_startup_config_seeded(&mut self) -> bool {
@@ -409,6 +409,7 @@ impl FloatOutBoyPackageState {
             flywheel: FloatOutBoyFlywheelRuntime::default(),
             traction_control: false,
             motor_control: super::motor_control::MotorControl::default(),
+            active_balance_loop_config: FloatOutBoyConfigImage::default().balance_loop_config(),
             balance_filter: BalanceFilter::default(),
             balance_filter_accel_smoothing:
                 frequency_tracker::default_balance_filter_accel_smoothing(),
@@ -449,17 +450,20 @@ impl FloatOutBoyPackageState {
             .unwrap_or(REFLOAT_COMPAT_TORQUE_CONSTANT)
     }
 
-    fn realtime_live_values(&self) -> FloatOutBoyRealtimeLiveValues {
+    fn realtime_live_values(
+        imu: &frequency_tracker::FrequencyTracker,
+        latency: frequency_tracker::LatencyTracker,
+        remote: &RemoteControlState,
+        modifiers: &RideModifierState,
+    ) -> FloatOutBoyRealtimeLiveValues {
         FloatOutBoyRealtimeLiveValues::new(
-            self.frequency_trackers.imu.elapsed(),
-            self.frequency_trackers.imu.frequency(),
-            FloatOutBoyRealtimeControlLatency::from_milliseconds(self.latency_tracker.excess_ms()),
-            self.remote_control.input(),
-            FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(
-                self.ride_modifiers.atr_accel_diff(),
-            ),
-            FloatOutBoyRealtimeAtrSpeedBoost::from_units(self.ride_modifiers.atr_speed_boost()),
-            self.ride_modifiers.atr_transition_boost(),
+            imu.elapsed(),
+            imu.frequency(),
+            FloatOutBoyRealtimeControlLatency::from_milliseconds(latency.excess_ms()),
+            remote.input(),
+            FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(modifiers.atr_accel_diff()),
+            FloatOutBoyRealtimeAtrSpeedBoost::from_units(modifiers.atr_speed_boost()),
+            modifiers.atr_transition_boost(),
         )
     }
 
@@ -674,7 +678,7 @@ impl FloatOutBoyPackageState {
         self.motor_control.apply_with_current_bounds(
             motor,
             run_state.into(),
-            self.motor_kinematics.0.smoothed_abs_erpm(),
+            self.motor_kinematics.motion.smoothed_abs_erpm(),
             system_time_ticks,
             self.serialized_config.motor_control().parking_brake_mode(),
             self.serialized_config.motor_control().brake_current(),
@@ -740,7 +744,7 @@ impl FloatOutBoyPackageState {
             let darkride = ride_state.darkride();
             let elapsed = sample.period();
             let output = self.balance_loop.advance_balance_loop_elapsed(
-                self.runtime_balance_loop_config(),
+                self.active_balance_loop_config,
                 LoopInput {
                     setpoint: setpoints.board(),
                     brake_tilt_setpoint: setpoints.brake_tilt(),
@@ -1002,9 +1006,11 @@ impl FloatOutBoyPackageState {
         self.serialized_config
             .led_configs()
             .map(|(hardware, mut config)| {
-                let status = self.led_runtime_status();
-                config.on = status.enabled;
-                config.headlights_on = status.headlights_enabled;
+                config.on = self.led_runtime_overrides.enabled.unwrap_or(config.on);
+                config.headlights_on = self
+                    .led_runtime_overrides
+                    .headlights_enabled
+                    .unwrap_or(config.headlights_on);
                 (hardware, config)
             })
     }
@@ -1206,40 +1212,6 @@ impl FloatOutBoyPackageState {
             .for_current(battery_current);
         let battery_saturation = unbounded_saturation(battery_current, battery_limit.current());
         (motor_saturation, battery_saturation)
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn refresh_haptic_runtime_state(
-        &mut self,
-        system_time_ticks: SystemInstant,
-    ) -> Option<HapticAudioCommand> {
-        let config = &self.serialized_config;
-        let payloads = &self.all_data_payloads;
-        let ride_state = payloads.ride_state();
-        let (motor_saturation, battery_saturation) = self.current_saturations();
-        let duty_solid_threshold = Ratio::clamped(
-            self.runtime_duty_pushback_threshold().as_ratio()
-                + config.haptic().duty_solid_offset().as_ratio(),
-        );
-        let duty_cycle = payloads.duty_cycle().magnitude();
-        let speed = payloads.vehicle_speed().speed();
-        update_haptic_feedback(
-            &mut self.haptic_feedback,
-            self.serialized_config.haptic(),
-            HapticFeedbackInput {
-                run_state: ride_state.run_state(),
-                mode: ride_state.mode(),
-                setpoint_adjustment: ride_state.setpoint_adjustment(),
-                duty_cycle,
-                duty_solid_threshold,
-                speed,
-                current_saturation: motor_saturation.max(battery_saturation),
-                fatal_error: self.alert_tracker.fatal_error(),
-            },
-            &mut self.motor_control,
-            system_time_ticks,
-            self.frequency_trackers.imu.filter_frequency(),
-        )
     }
 
     #[cfg(test)]

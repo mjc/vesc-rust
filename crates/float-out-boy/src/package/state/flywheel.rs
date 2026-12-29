@@ -1,5 +1,5 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyRunState};
-use super::{FloatOutBoyMode, FloatOutBoyPackageState, LoopConfig};
+use super::{FloatOutBoyMode, FloatOutBoyPackageState};
 use crate::config::FloatOutBoyFlywheelConfig;
 use vescpkg_rs::{Angle, Ratio, VescSeconds};
 
@@ -256,8 +256,8 @@ impl FloatOutBoyPackageState {
         self.serialized_config
             .editor()
             .apply_flywheel_overrides(start.config);
-        self.reconfigure_active_config();
         self.flywheel.activate(start.config);
+        self.reconfigure_active_config();
         FlywheelRestoreAction::None
     }
 
@@ -271,6 +271,7 @@ impl FloatOutBoyPackageState {
             .with_wheelslip(crate::protocol::FloatOutBoyWheelSlipState::None);
         self.all_data_payloads.set_ride_state(ride_state);
         self.flywheel.deactivate();
+        self.refresh_runtime_balance_loop_config();
     }
 
     pub(super) fn runtime_duty_pushback_threshold(&self) -> Ratio {
@@ -313,13 +314,13 @@ impl FloatOutBoyPackageState {
         vescpkg_rs::angle_step(speed, elapsed)
     }
 
-    pub(super) fn runtime_balance_loop_config(&self) -> LoopConfig {
+    pub(super) fn refresh_runtime_balance_loop_config(&mut self) {
         let mut config = self.serialized_config.balance_loop_config();
         if let Some(flywheel) = self.flywheel.config() {
             config.kp = flywheel.kp();
             config.kp2 = flywheel.kp2();
         }
-        config
+        self.active_balance_loop_config = config;
     }
 
     pub(super) fn flywheel_attitude(

@@ -124,6 +124,33 @@ fn selected_telemetry_samples_only_requested_fields() {
 }
 
 #[test]
+fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
+    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    state
+        .remote_control
+        .set_input(vescpkg_rs::SignedRatio::from_ratio_const(0.75));
+
+    let selected = |mask: RtMask1| {
+        let packet = selected_packet(0, mask.bits(), &[]);
+        let request = FloatOutBoyRealtimeSelectedRequest::parse(&packet[2..]).unwrap();
+        state.realtime_selected_snapshot(request).live_values
+    };
+    assert_eq!(
+        selected(RtMask1::empty()),
+        FloatOutBoyRealtimeLiveValues::default()
+    );
+    let remote = selected(RtMask1::REMOTE_INPUT);
+    assert_f32_eq!(remote.remote_input().as_ratio(), 0.75);
+    assert_f32_eq!(remote.control_frequency().as_hertz(), 0.0);
+    let frequency = selected(RtMask1::LOOP_FREQUENCY);
+    assert_eq!(
+        frequency.control_frequency(),
+        state.frequency_trackers.imu.frequency()
+    );
+    assert_f32_eq!(frequency.remote_input().as_ratio(), 0.0);
+}
+
+#[test]
 fn selected_realtime_handler_refreshes_live_telemetry_before_encoding() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());

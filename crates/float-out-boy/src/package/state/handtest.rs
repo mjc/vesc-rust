@@ -64,6 +64,7 @@ impl FloatOutBoyPackageState {
         self.serialized_config
             .editor()
             .apply_handtest_safety_overrides();
+        self.refresh_runtime_balance_loop_config();
     }
 
     pub(in crate::package) fn commit_handtest_restore(

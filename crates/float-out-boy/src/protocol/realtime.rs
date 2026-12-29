@@ -290,11 +290,12 @@ vescpkg_rs::typed_field_groups! {
         remote: Angle => remote,
     }
     /// Live values outside the cached all-data payload.
+    #[derive(Default)]
     pub struct FloatOutBoyRealtimeLiveValues {
         control_period: VescSeconds => control_period,
-        control_frequency: SampleRate => control_frequency,
+        control_frequency: SampleRate => control_frequency => with_control_frequency,
         control_latency: FloatOutBoyRealtimeControlLatency => control_latency,
-        remote_input: SignedRatio => remote_input,
+        remote_input: SignedRatio => remote_input => with_remote_input,
         atr_accel_diff: FloatOutBoyRealtimeAtrAccelerationDiff => atr_accel_diff,
         atr_speed_boost: FloatOutBoyRealtimeAtrSpeedBoost => atr_speed_boost,
         atr_transition_boost: FloatOutBoyRealtimeAtrTransitionBoost => atr_transition_boost,

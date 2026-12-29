@@ -667,19 +667,29 @@ impl FloatOutBoyLedDynamics {
         input: FloatOutBoyLedUpdate,
         current_time: f32,
     ) -> bool {
-        self.update_ref(&config, &input, current_time)
+        if !self.begin_frame(&config, input.run_state) {
+            return false;
+        }
+        self.update_validated(
+            &config,
+            &input.validated(),
+            RenderTimeSeconds::finite_or_zero(current_time),
+        );
+        true
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(crate) fn update_ref(
+    fn begin_frame(
         &mut self,
         config: &FloatOutBoyLedsConfig,
-        input: &FloatOutBoyLedUpdate,
-        current_time: f32,
+        run_state: crate::FloatOutBoyRunState,
     ) -> bool {
-        let input = input.validated();
-        let time = RenderTimeSeconds::finite_or_zero(current_time);
-        self.update_validated(config, &input, time)
+        if run_state == crate::FloatOutBoyRunState::Startup
+            || (!config.on && self.on_off_fade.is_zero())
+        {
+            self.run_state = run_state;
+            return false;
+        }
+        true
     }
 
     fn update_validated(
@@ -687,7 +697,7 @@ impl FloatOutBoyLedDynamics {
         config: &FloatOutBoyLedsConfig,
         input: &ValidatedLedUpdate,
         current_time: RenderTimeSeconds,
-    ) -> bool {
+    ) {
         let ValidatedLedUpdate {
             run_state,
             mode,
@@ -697,15 +707,6 @@ impl FloatOutBoyLedDynamics {
             distance,
             ..
         } = *input;
-        if run_state == crate::FloatOutBoyRunState::Startup {
-            self.run_state = run_state;
-            return false;
-        }
-
-        if !config.on && self.on_off_fade.is_zero() {
-            self.run_state = run_state;
-            return false;
-        }
         self.on_off_fade = self.on_off_fade.slew_toward(config.on, LED_FADE_STEP);
 
         if !self.board_is_upright && pitch_degrees > 60.0 {
@@ -728,7 +729,7 @@ impl FloatOutBoyLedDynamics {
         }
         self.run_state = run_state;
         if run_state == crate::FloatOutBoyRunState::Disabled {
-            return true;
+            return;
         }
 
         let show_sensors = config.status.show_sensors_while_running || !running;
@@ -746,7 +747,6 @@ impl FloatOutBoyLedDynamics {
             distance,
             current_time,
         );
-        true
     }
 
     fn update_headlights_and_direction(
@@ -1058,24 +1058,26 @@ impl FloatOutBoyLedRenderer {
         input: FloatOutBoyLedUpdate,
         current_time: f32,
     ) -> bool {
-        self.update_ref(&config, &input, current_time)
+        self.update_with(&config, input.run_state, current_time, || input)
     }
 
-    /// Advance and compose the front/rear frame in Refloat's transition order.
+    /// Read frame telemetry only while the strip is drawing or fading.
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(crate) fn update_ref(
+    pub(crate) fn update_with(
         &mut self,
         config: &FloatOutBoyLedsConfig,
-        input: &FloatOutBoyLedUpdate,
+        run_state: crate::FloatOutBoyRunState,
         current_time: f32,
+        frame: impl FnOnce() -> FloatOutBoyLedUpdate,
     ) -> bool {
-        let input = input.validated();
+        if !self.dynamics.begin_frame(config, run_state) {
+            return false;
+        }
+        let input = frame().validated();
         let current_time = RenderTimeSeconds::finite_or_zero(current_time);
         let previous = self.dynamics;
         let was_upright = previous.board_is_upright;
-        if !self.dynamics.update_validated(config, &input, current_time) {
-            return false;
-        }
+        self.dynamics.update_validated(config, &input, current_time);
         let upright = self.dynamics.board_is_upright;
         let upright_changed = upright != was_upright;
 

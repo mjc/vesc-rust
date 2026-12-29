@@ -297,7 +297,7 @@ fn handle_phased_realtime_selected_packet(
     let sampled =
         super::state::RuntimeAllDataTelemetrySnapshot::sample_selected(telemetry, request);
     let timestamp = now();
-    let snapshot = context.with_state_mut(|state| state.realtime_selected_snapshot());
+    let snapshot = context.with_state_mut(|state| state.realtime_selected_snapshot(request));
     let mut write_reply = |bytes: &[u8]| reply.write(bytes).is_ok();
     super::state::reply_realtime_selected(
         request,

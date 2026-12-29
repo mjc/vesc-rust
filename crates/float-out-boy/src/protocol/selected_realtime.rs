@@ -21,11 +21,6 @@ const MASK1_EXTRA_FLAGS: u32 = RtMask1::EXTRA_FLAGS.bits();
 const MASK1_STATE_FLAGS: u32 = RtMask1::STATE_FLAGS.bits();
 const MASK1_BATTERY_SOC: u32 = RtMask1::BATTERY_SOC.bits();
 const MASK1_CONTROL_FREQUENCY: u32 = RtMask1::LOOP_FREQUENCY.bits();
-const MASK2_ODOMETER: u32 = RtMask2::ODOMETER.bits();
-const MASK2_GNSS_LAT: u32 = RtMask2::GNSS_LAT.bits();
-const MASK2_GNSS_LON: u32 = RtMask2::GNSS_LON.bits();
-const MASK2_GNSS_LAST_UPDATE: u32 = RtMask2::GNSS_LAST_UPDATE.bits();
-
 const fn has_bit(mask: u32, bit: u32) -> bool {
     mask & bit != 0
 }
@@ -39,28 +34,15 @@ fn append_masked_items(
     payloads: &FloatOutBoyAllDataPayloads,
     live: FloatOutBoyRealtimeLiveValues,
 ) {
-    let mut bit = 1_u32.wrapping_shl(start_shift);
+    let mut selected = mask.wrapping_shr(start_shift);
     for &item in items {
-        if has_bit(mask, bit) {
+        if selected == 0 {
+            break;
+        }
+        if selected & 1 != 0 {
             precision.push(packet, realtime_value(payloads, item, live));
         }
-        bit = bit.wrapping_shl(1);
-    }
-}
-
-fn append_masked_values(
-    packet: &mut FloatOutBoyRealtimeSelectedResponse,
-    mask: u32,
-    start_shift: u32,
-    values: &[f32],
-    precision: FloatOutBoyRealtimePrecision,
-) {
-    let mut bit = 1_u32.wrapping_shl(start_shift);
-    for &value in values {
-        if has_bit(mask, bit) {
-            precision.push(packet, value);
-        }
-        bit = bit.wrapping_shl(1);
+        selected >>= 1;
     }
 }
 
@@ -161,48 +143,64 @@ fn append_mask2(
     payloads: &FloatOutBoyAllDataPayloads,
     gnss: Option<GnssSnapshot>,
 ) {
-    if has_bit(mask, MASK2_ODOMETER) {
+    let mask = RtMask2::from_bits_retain(mask);
+    if mask.is_empty() {
+        return;
+    }
+    if mask.contains(RtMask2::ODOMETER) {
         packet.push_u32(super::truncating_u64_to_u32(
             payloads.odometer().as_meters(),
         ));
     }
-    append_masked_values(
-        packet,
-        mask,
-        1,
-        &[
-            payloads.distance_abs().distance().as_meters(),
-            payloads.charging_voltage().voltage().as_volts(),
-            payloads.charging_current().current().as_amps(),
-            payloads.discharged_charge().charge().as_amp_hours(),
-            payloads.charged_charge().charge().as_amp_hours(),
+    if mask.contains(RtMask2::DISTANCE_ABS) {
+        precision.push(packet, payloads.distance_abs().distance().as_meters());
+    }
+    if mask.contains(RtMask2::CHARGING_VOLTAGE) {
+        precision.push(packet, payloads.charging_voltage().voltage().as_volts());
+    }
+    if mask.contains(RtMask2::CHARGING_CURRENT) {
+        precision.push(packet, payloads.charging_current().current().as_amps());
+    }
+    if mask.contains(RtMask2::AMP_HOURS) {
+        precision.push(packet, payloads.discharged_charge().charge().as_amp_hours());
+    }
+    if mask.contains(RtMask2::AMP_HOURS_CHARGED) {
+        precision.push(packet, payloads.charged_charge().charge().as_amp_hours());
+    }
+    if mask.contains(RtMask2::WATT_HOURS) {
+        precision.push(
+            packet,
             payloads.discharged_energy().energy().as_watt_hours(),
-            payloads.charged_energy().energy().as_watt_hours(),
+        );
+    }
+    if mask.contains(RtMask2::WATT_HOURS_CHARGED) {
+        precision.push(packet, payloads.charged_energy().energy().as_watt_hours());
+    }
+    if mask.contains(RtMask2::MOTOR_ID) {
+        precision.push(
+            packet,
             payloads
                 .foc_id_current()
                 .map_or(0.0, |current| current.current().as_amps()),
-        ],
-        precision,
-    );
+        );
+    }
     let Some(gnss) = gnss else { return };
-    if has_bit(mask, MASK2_GNSS_LAT) {
+    if mask.contains(RtMask2::GNSS_LAT) {
         packet.extend(&gnss.latitude().as_degrees().to_be_bytes());
     }
-    if has_bit(mask, MASK2_GNSS_LON) {
+    if mask.contains(RtMask2::GNSS_LON) {
         packet.extend(&gnss.longitude().as_degrees().to_be_bytes());
     }
-    append_masked_values(
-        packet,
-        mask,
-        11,
-        &[
-            gnss.altitude().as_meters(),
-            gnss.speed().as_meters_per_second() * 3.6,
-            gnss.hdop().as_unitless(),
-        ],
-        precision,
-    );
-    if has_bit(mask, MASK2_GNSS_LAST_UPDATE) {
+    if mask.contains(RtMask2::GNSS_ALTITUDE) {
+        precision.push(packet, gnss.altitude().as_meters());
+    }
+    if mask.contains(RtMask2::GNSS_SPEED) {
+        precision.push(packet, gnss.speed().as_meters_per_second() * 3.6);
+    }
+    if mask.contains(RtMask2::GNSS_ACCURACY) {
+        precision.push(packet, gnss.hdop().as_unitless());
+    }
+    if mask.contains(RtMask2::GNSS_LAST_UPDATE) {
         packet.push_u32(gnss.last_update().as_ticks());
     }
 }

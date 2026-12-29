@@ -1281,7 +1281,11 @@ fn fully_faded_leds_freeze_hidden_transitions_like_refloat() {
         ..Default::default()
     };
     let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, off, 0.0);
-    assert!(!renderer.update(off, ride_only(running), 2.0,));
+    for run_state in [crate::FloatOutBoyRunState::Startup, running.run_state] {
+        assert!(!renderer.update_with(&off, run_state, 2.0, || panic!(
+            "hidden frame sampled telemetry"
+        )));
+    }
 }
 
 #[test]

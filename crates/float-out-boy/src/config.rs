@@ -179,6 +179,14 @@ pub(crate) struct FloatOutBoyCoreSchema {
     headlights_enabled: bool,
     #[vesc_config(offset = 184, const_name = LEDS_LIGHTS_OFF_WHEN_LIFTED_FIELD)]
     lights_off_when_lifted: bool,
+    #[vesc_config(offset = 187, scale = 10000.0)]
+    front_brightness: Ratio,
+    #[vesc_config(offset = 201, scale = 10000.0)]
+    headlights_brightness: Ratio,
+    #[vesc_config(offset = 214, scale = 10000.0)]
+    status_brightness_off: Ratio,
+    #[vesc_config(offset = 216, scale = 10000.0)]
+    status_brightness_on: Ratio,
     #[vesc_config(offset = 99)]
     input_tilt_remote_type: u8,
     #[vesc_config(offset = 102, const_name = INPUT_TILT_INVERT_FIELD)]
@@ -362,28 +370,27 @@ pub(crate) struct FloatOutBoyHapticSchema {
 fn decode_led_config(
     bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
 ) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
-    let bytes = <&[u8; 67]>::try_from(bytes.get(180..247)?).ok()?;
-    let mut cursor = LedConfigReader::new(bytes);
+    let mut cursor = CustomConfigCursor::new(bytes.get(180..247)?, 0);
     let leds = FloatOutBoyLedsConfig {
-        on: cursor.boolean()?,
-        headlights_on: cursor.boolean()?,
+        on: led_flag(&mut cursor)?,
+        headlights_on: led_flag(&mut cursor)?,
         headlights_transition: cursor.enum_value()?,
         direction_transition: cursor.enum_value()?,
         lifted: crate::leds::FloatOutBoyLiftedLedsConfig {
-            lights_off: cursor.boolean()?,
-            status_on_front: cursor.boolean()?,
+            lights_off: led_flag(&mut cursor)?,
+            status_on_front: led_flag(&mut cursor)?,
         },
         front: decode_led_bar(&mut cursor)?,
         rear: decode_led_bar(&mut cursor)?,
         headlights: decode_led_bar(&mut cursor)?,
         taillights: decode_led_bar(&mut cursor)?,
         status: FloatOutBoyStatusBarConfig {
-            brightness_headlights_off: cursor.scaled_ratio()?,
-            brightness_headlights_on: cursor.scaled_ratio()?,
-            show_sensors_while_running: cursor.boolean()?,
-            duty_threshold: cursor.scaled_ratio()?,
-            red_bar_percentage: cursor.scaled_ratio()?,
-            idle_timeout: cursor.be_u16(),
+            brightness_headlights_off: cursor.scaled_ratio(10_000.0)?,
+            brightness_headlights_on: cursor.scaled_ratio(10_000.0)?,
+            show_sensors_while_running: led_flag(&mut cursor)?,
+            duty_threshold: cursor.scaled_ratio(10_000.0)?,
+            red_bar_percentage: cursor.scaled_ratio(10_000.0)?,
+            idle_timeout: cursor.be_u16()?,
         },
         status_idle: decode_led_bar(&mut cursor)?,
     };
@@ -399,65 +406,32 @@ fn decode_led_config(
     Some((hardware, leds))
 }
 
-struct LedConfigReader<'a> {
-    bytes: &'a [u8; 67],
-    offset: usize,
-}
-
-impl<'a> LedConfigReader<'a> {
-    const fn new(bytes: &'a [u8; 67]) -> Self {
-        Self { bytes, offset: 0 }
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn byte(&mut self) -> u8 {
-        let value = self.bytes.get(self.offset).copied().unwrap_or_default();
-        self.offset = self.offset.saturating_add(1);
-        value
-    }
-
-    fn boolean(&mut self) -> Option<bool> {
-        match self.byte() {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    }
-
-    fn enum_value<T>(&mut self) -> Option<T>
-    where
-        T: TryFrom<u8>,
-    {
-        T::try_from(self.byte()).ok()
-    }
-
-    fn be_u16(&mut self) -> u16 {
-        u16::from_be_bytes([self.byte(), self.byte()])
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn scaled_ratio(&mut self) -> Option<Ratio> {
-        Ratio::from_ratio(f32::from(self.be_u16()) / 10_000.0).ok()
+// Unlike the general SDK boolean, the LED wire format accepts only 0 and 1.
+fn led_flag(cursor: &mut CustomConfigCursor<'_>) -> Option<bool> {
+    match cursor.byte()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
     }
 }
 
-fn decode_led_bar(cursor: &mut LedConfigReader<'_>) -> Option<FloatOutBoyLedBarConfig> {
+fn decode_led_bar(cursor: &mut CustomConfigCursor<'_>) -> Option<FloatOutBoyLedBarConfig> {
     let animation_mode = cursor.enum_value()?;
     Some(FloatOutBoyLedBarConfig {
-        brightness: cursor.scaled_ratio()?,
+        brightness: cursor.scaled_ratio(10_000.0)?,
         primary_color: cursor.enum_value()?,
         secondary_color: cursor.enum_value()?,
         animation_mode,
-        animation_speed: f32::from(cursor.be_u16()) / 1_000.0,
+        animation_speed: f32::from(cursor.be_u16()?) / 1_000.0,
     })
 }
 
-fn decode_led_strip(cursor: &mut LedConfigReader<'_>) -> Option<FloatOutBoyLedStripConfig> {
+fn decode_led_strip(cursor: &mut CustomConfigCursor<'_>) -> Option<FloatOutBoyLedStripConfig> {
     Some(FloatOutBoyLedStripConfig {
         order: cursor.enum_value()?,
-        count: cursor.byte(),
+        count: cursor.byte()?,
         color_order: cursor.enum_value()?,
-        reverse: cursor.boolean()?,
+        reverse: led_flag(cursor)?,
     })
 }
 

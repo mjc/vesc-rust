@@ -602,6 +602,36 @@ fn atr_expected_acceleration_preserves_torque_and_erpm_signs() {
 }
 
 #[test]
+fn atr_zero_cutoff_clears_tracking_without_skipping_setpoint_recovery() {
+    let config = FloatOutBoyConfigImage::defaults();
+    let balance = config.balance();
+    let elapsed = nominal_elapsed();
+    let mut state = RideModifierState::default();
+    configure_modifiers(&mut state, &config, elapsed);
+    state.atr.accel_diff = 12.0;
+    state.atr.speed_boost = 0.5;
+    state.atr.angle.set_value_for_test(Angle::from_degrees(2.0));
+    let before = state.atr.angle.value();
+    let low_speed = RideModifierInput {
+        motor_erpm: Rpm::from_revolutions_per_minute(250.0),
+        filtered_torque: compat_torque(30.0),
+        ..input()
+    };
+
+    state.update_atr(
+        balance,
+        low_speed,
+        ModifierMotorState::from_input(low_speed),
+        elapsed,
+        nominal_rate(),
+    );
+
+    assert_f32_eq!(state.atr.accel_diff, 0.0);
+    assert_f32_eq!(state.atr.speed_boost, 0.0);
+    assert!(state.atr.angle.value() < before);
+}
+
+#[test]
 fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
     let mut config = FloatOutBoyConfigImage::defaults();
     let mut editor = config.editor();

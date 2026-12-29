@@ -383,17 +383,7 @@ impl RideModifierState {
         elapsed: VescSeconds,
         update_rate: SampleRate,
     ) {
-        let ratio = if motor.braking {
-            config.atr_amps_decel_ratio()
-        } else {
-            config.atr_amps_accel_ratio()
-        };
-        let expected = atr_expected_acceleration(input.filtered_torque, motor.erpm, ratio);
         let forward = motor.direction.is_forward();
-        // The motor tracker reports ERPM/s. ATR gains are calibrated in ERPM per 720 Hz step.
-        let measured =
-            (input.acceleration.as_rpm_per_second() / LOOP_HERTZ_COMPAT).clamp(-5.0, 5.0);
-        let new_diff = expected - measured;
         let abs_erpm = motor.abs_erpm();
         let cutoff_hertz = if abs_erpm > 2_000.0 {
             1.0
@@ -408,6 +398,16 @@ impl RideModifierState {
         self.atr.accel_diff = if accept == 0.0 {
             0.0
         } else {
+            let ratio = if motor.braking {
+                config.atr_amps_decel_ratio()
+            } else {
+                config.atr_amps_accel_ratio()
+            };
+            let expected = atr_expected_acceleration(input.filtered_torque, motor.erpm, ratio);
+            // The motor tracker reports ERPM/s. ATR gains are calibrated in ERPM per 720 Hz step.
+            let measured =
+                (input.acceleration.as_rpm_per_second() / LOOP_HERTZ_COMPAT).clamp(-5.0, 5.0);
+            let new_diff = expected - measured;
             self.atr.accel_diff * (1.0 - accept) + new_diff * accept
         };
         let mut strength = if forward == (self.atr.accel_diff > 0.0) {

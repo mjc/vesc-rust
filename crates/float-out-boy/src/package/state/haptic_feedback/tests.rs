@@ -1,38 +1,35 @@
 use super::*;
 use crate::config::FloatOutBoyConfigImage;
-use vescpkg_rs::Ratio;
 use vescpkg_rs::test_support::FirmwareTest;
+use vescpkg_rs::{
+    Current, DutyCycle, FirmwareFault, FirmwareFaultId, MotorCurrentLimit, SignedRatio, Speed,
+};
 use vescpkg_rs::{HapticStrengthCurve, haptic_strength_scale};
 
-fn duty_input() -> HapticFeedbackInput {
-    HapticFeedbackInput {
-        run_state: FloatOutBoyRunState::Running,
-        mode: FloatOutBoyMode::Normal,
-        setpoint_adjustment: FloatOutBoySetpointAdjustment::PushbackDuty,
-        duty_cycle: Ratio::from_ratio_const(0.81),
-        duty_solid_threshold: Ratio::from_ratio_const(0.85),
-        speed: Speed::ZERO,
-        current_saturation: 0.0,
-        fatal_error: false,
+fn duty_state() -> FloatOutBoyPackageState {
+    let mut state = FloatOutBoyPackageState::default();
+    let ride = state
+        .all_data_payloads
+        .ride_state()
+        .with_run_state(FloatOutBoyRunState::Running)
+        .with_setpoint_adjustment(FloatOutBoySetpointAdjustment::PushbackDuty);
+    state.all_data_payloads.set_ride_state(ride);
+    state
+        .all_data_payloads
+        .set_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.81)));
+    state
+}
+
+fn tick(state: &mut FloatOutBoyPackageState, firmware: &FirmwareTest, ticks: u32) {
+    if let Some(command) = state.refresh_haptic_runtime_state(SystemInstant::from_ticks(ticks)) {
+        command.apply(firmware.audio());
     }
 }
 
 #[test]
 fn duty_pushback_starts_the_scaled_warning_tone_like_float_out_boy() {
     let firmware = FirmwareTest::new();
-    let mut haptic = HapticFeedbackState::new();
-    let mut motor_control = crate::package::motor_control::MotorControl::new();
-
-    if let Some(command) = update_haptic_feedback(
-        &mut haptic,
-        FloatOutBoyConfigImage::defaults().haptic(),
-        duty_input(),
-        &mut motor_control,
-        SystemInstant::from_ticks(0),
-        SampleRate::from_hertz(832.0),
-    ) {
-        command.apply(firmware.audio());
-    }
+    tick(&mut duty_state(), &firmware, 0);
 
     assert_eq!(firmware.foc_tone_command_count(), 1);
     assert_f32_eq!(firmware.commanded_foc_tone_frequency().as_hertz(), 495.0);
@@ -76,20 +73,9 @@ fn haptic_strength_scaling_uses_speed_magnitude_in_reverse() {
 #[test]
 fn warning_pattern_stops_on_the_odd_beat_and_restarts_on_the_next_even_beat() {
     let firmware = FirmwareTest::new();
-    let config = FloatOutBoyConfigImage::defaults();
-    let mut haptic = HapticFeedbackState::new();
-    let mut motor_control = crate::package::motor_control::MotorControl::new();
-    for tick in [0, TONE_LENGTH_TICKS, TONE_LENGTH_TICKS * 2] {
-        if let Some(command) = update_haptic_feedback(
-            &mut haptic,
-            config.haptic(),
-            duty_input(),
-            &mut motor_control,
-            SystemInstant::from_ticks(tick),
-            SampleRate::from_hertz(832.0),
-        ) {
-            command.apply(firmware.audio());
-        }
+    let mut state = duty_state();
+    for time in [0, TONE_LENGTH_TICKS, TONE_LENGTH_TICKS * 2] {
+        tick(&mut state, &firmware, time);
     }
 
     assert_eq!(firmware.foc_tone_command_count(), 3);
@@ -118,84 +104,78 @@ fn haptic_player_keeps_the_original_fixed_state_size() {
 #[test]
 fn fatal_alert_uses_the_error_tone_before_pushback_selection() {
     let firmware = FirmwareTest::new();
-    let mut haptic = HapticFeedbackState::new();
-    let mut motor_control = crate::package::motor_control::MotorControl::new();
-    let mut input = duty_input();
-    input.fatal_error = true;
-
-    if let Some(command) = update_haptic_feedback(
-        &mut haptic,
-        FloatOutBoyConfigImage::defaults().haptic(),
-        input,
-        &mut motor_control,
-        SystemInstant::from_ticks(0),
-        SampleRate::from_hertz(832.0),
-    ) {
-        command.apply(firmware.audio());
-    }
-
+    let mut state = duty_state();
+    state.alert_tracker.update(
+        FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet),
+        SystemInstant::default(),
+        true,
+    );
+    tick(&mut state, &firmware, 0);
     assert_f32_eq!(firmware.commanded_foc_tone_frequency().as_hertz(), 550.0);
 }
 
 #[test]
-fn handtest_stops_an_active_haptic_tone() {
-    let firmware = FirmwareTest::new();
-    let config = FloatOutBoyConfigImage::defaults();
-    let mut haptic = HapticFeedbackState::new();
-    let mut motor_control = crate::package::motor_control::MotorControl::new();
-    if let Some(command) = update_haptic_feedback(
-        &mut haptic,
-        config.haptic(),
-        duty_input(),
-        &mut motor_control,
-        SystemInstant::from_ticks(0),
-        SampleRate::from_hertz(832.0),
-    ) {
-        command.apply(firmware.audio());
+fn leaving_running_or_entering_handtest_stops_an_active_tone_once() {
+    for (run, mode) in [
+        (FloatOutBoyRunState::Running, FloatOutBoyMode::Handtest),
+        (FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal),
+    ] {
+        let firmware = FirmwareTest::new();
+        let mut state = duty_state();
+        tick(&mut state, &firmware, 0);
+        state.all_data_payloads.set_ride_state(
+            state
+                .all_data_payloads
+                .ride_state()
+                .with_run_state(run)
+                .with_mode(mode),
+        );
+        tick(&mut state, &firmware, 1);
+        tick(&mut state, &firmware, 2);
+        assert_eq!(firmware.foc_tone_command_count(), 2);
+        assert_f32_eq!(firmware.commanded_foc_tone_voltage().as_volts(), 0.0);
     }
-    let mut handtest = duty_input();
-    handtest.mode = FloatOutBoyMode::Handtest;
-    if let Some(command) = update_haptic_feedback(
-        &mut haptic,
-        config.haptic(),
-        handtest,
-        &mut motor_control,
-        SystemInstant::from_ticks(1),
-        SampleRate::from_hertz(832.0),
-    ) {
-        command.apply(firmware.audio());
-    }
-
-    assert_eq!(firmware.foc_tone_command_count(), 2);
-    assert_f32_eq!(firmware.commanded_foc_tone_voltage().as_volts(), 0.0);
 }
 
 #[test]
-fn configured_current_saturation_starts_the_continuous_warning() {
-    let firmware = FirmwareTest::new();
-    let mut config = FloatOutBoyConfigImage::defaults();
-    assert!(config.editor().set(
-        crate::config::FloatOutBoyHapticConfig::CURRENT_THRESHOLD_FIELD,
-        Ratio::from_ratio_const(0.8),
-    ));
-    let mut haptic = HapticFeedbackState::new();
-    let mut motor_control = crate::package::motor_control::MotorControl::new();
-    let mut input = duty_input();
-    input.setpoint_adjustment = FloatOutBoySetpointAdjustment::None;
-    input.current_saturation = 0.81;
-
-    if let Some(command) = update_haptic_feedback(
-        &mut haptic,
-        config.haptic(),
-        input,
-        &mut motor_control,
-        SystemInstant::from_ticks(0),
-        SampleRate::from_hertz(832.0),
-    ) {
-        command.apply(firmware.audio());
+fn current_warning_uses_unclamped_saturation_only_when_enabled() {
+    for (threshold, amps, warning) in [
+        (0.0, 110.0, false),
+        (0.8, 80.0, false),
+        (0.8, 81.0, true),
+        (1.0, 110.0, true),
+    ] {
+        let mut state = duty_state();
+        assert!(state.serialized_config.editor().set(
+            crate::config::FloatOutBoyHapticConfig::CURRENT_THRESHOLD_FIELD,
+            Ratio::from_ratio(threshold).unwrap(),
+        ));
+        let ride = state
+            .all_data_payloads
+            .ride_state()
+            .with_setpoint_adjustment(FloatOutBoySetpointAdjustment::None);
+        state.all_data_payloads = state.all_data_payloads.with_ride_state(ride).with_currents(
+            crate::protocol::FloatOutBoyRealtimeMotorCurrents::new(
+                vescpkg_rs::MotorCurrent::default(),
+                vescpkg_rs::DirectionalMotorCurrent::default(),
+                vescpkg_rs::DirectionalMotorCurrent::new(Current::from_amps(amps)),
+                vescpkg_rs::BatteryCurrent::default(),
+            ),
+        );
+        let limit = MotorCurrentLimit::new(Current::from_amps(100.0));
+        state.motor_config.motor_current_limits =
+            vescpkg_rs::DirectionalCurrentLimits::new(limit, limit);
+        assert_eq!(
+            state.feedback_type(),
+            warning.then_some(HapticFeedbackType::DutyContinuous)
+        );
+        assert_eq!(
+            state
+                .refresh_haptic_runtime_state(SystemInstant::default())
+                .is_some(),
+            warning
+        );
     }
-
-    assert_eq!(firmware.foc_tone_command_count(), 1);
 }
 
 #[test]
@@ -206,32 +186,4 @@ fn negative_regen_limit_produces_refloat_battery_saturation() {
     );
 
     assert_eq!(saturation, Ratio::from_ratio_const(0.5));
-}
-
-#[test]
-fn full_current_threshold_triggers_when_filtered_current_exceeds_limit() {
-    let firmware = FirmwareTest::new();
-    let mut config = FloatOutBoyConfigImage::defaults();
-    assert!(config.editor().set(
-        crate::config::FloatOutBoyHapticConfig::CURRENT_THRESHOLD_FIELD,
-        Ratio::from_ratio_const(1.0),
-    ));
-    let mut haptic = HapticFeedbackState::new();
-    let mut motor_control = crate::package::motor_control::MotorControl::new();
-    let mut input = duty_input();
-    input.setpoint_adjustment = FloatOutBoySetpointAdjustment::None;
-    input.current_saturation = 1.1;
-
-    if let Some(command) = update_haptic_feedback(
-        &mut haptic,
-        config.haptic(),
-        input,
-        &mut motor_control,
-        SystemInstant::from_ticks(0),
-        SampleRate::from_hertz(832.0),
-    ) {
-        command.apply(firmware.audio());
-    }
-
-    assert_eq!(firmware.foc_tone_command_count(), 1);
 }

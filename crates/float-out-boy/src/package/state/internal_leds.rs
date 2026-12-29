@@ -182,32 +182,33 @@ impl FloatOutBoyInternalLedOwner {
                     .force_confirmation(timestamp.since_wrap().as_vesc_seconds().as_seconds());
             }
             let ride_state = snapshot.ride_state;
-            let frame = FloatOutBoyLedUpdate {
-                run_state: ride_state.run_state(),
-                mode: ride_state.mode(),
-                travel_direction: if ride_state.darkride().is_active() {
-                    FloatOutBoyLedTravelDirection::Reversed
-                } else {
-                    FloatOutBoyLedTravelDirection::Normal
+            if runtime.renderer.update_with(
+                &runtime.config,
+                ride_state.run_state(),
+                current_time,
+                || FloatOutBoyLedUpdate {
+                    run_state: ride_state.run_state(),
+                    mode: ride_state.mode(),
+                    travel_direction: if ride_state.darkride().is_active() {
+                        FloatOutBoyLedTravelDirection::Reversed
+                    } else {
+                        FloatOutBoyLedTravelDirection::Normal
+                    },
+                    footpad: snapshot.footpad,
+                    pitch_degrees: crate::protocol::degrees(snapshot.pitch),
+                    distance: telemetry.signed_trip_distance().distance().as_meters(),
+                    battery_level: telemetry.battery_level().as_fraction(),
+                    duty_cycle: snapshot.duty_cycle,
+                    motor_current_saturation: snapshot.motor_saturation,
+                    battery_current_saturation: snapshot.battery_saturation,
+                    moving: telemetry
+                        .electrical_speed()
+                        .rpm()
+                        .as_revolutions_per_minute()
+                        .abs()
+                        > 10.0,
                 },
-                footpad: snapshot.footpad,
-                pitch_degrees: crate::protocol::degrees(snapshot.pitch),
-                distance: telemetry.signed_trip_distance().distance().as_meters(),
-                battery_level: telemetry.battery_level().as_fraction(),
-                duty_cycle: snapshot.duty_cycle,
-                motor_current_saturation: snapshot.motor_saturation,
-                battery_current_saturation: snapshot.battery_saturation,
-                moving: telemetry
-                    .electrical_speed()
-                    .rpm()
-                    .as_revolutions_per_minute()
-                    .abs()
-                    > 10.0,
-            };
-            if runtime
-                .renderer
-                .update_ref(&runtime.config, &frame, current_time)
-                && runtime.driver.render(&runtime.renderer)
+            ) && runtime.driver.render(&runtime.renderer)
             {
                 paint(&runtime.renderer);
             }
@@ -342,12 +343,22 @@ impl FloatOutBoyPackageState {
             },
             PendingLedUpdate::None => LedCommand::None,
         };
-        let (motor_saturation, battery_saturation) = self.current_saturations();
+        let ride_state = self.all_data_payloads.ride_state();
+        let (motor_saturation, battery_saturation) = if self
+            .serialized_config
+            .hardware_led_mode()
+            .uses_internal_leds()
+            && ride_state.run_state() != crate::protocol::FloatOutBoyRunState::Startup
+        {
+            self.current_saturations()
+        } else {
+            (0.0, 0.0)
+        };
         InternalLedStepSnapshot {
             command,
             operational: self.internal_leds.operational,
             confirmation,
-            ride_state: self.all_data_payloads.ride_state(),
+            ride_state,
             footpad: self.all_data_payloads.footpad().state(),
             pitch: self.all_data_payloads.pitch(),
             duty_cycle: self.all_data_payloads.duty_cycle().ratio().as_ratio(),

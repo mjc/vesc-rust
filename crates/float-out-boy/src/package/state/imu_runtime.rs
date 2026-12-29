@@ -570,7 +570,7 @@ fn evaluate_transition_phase(
             system_time_ticks,
         );
     let action = select_transition_action(fault_outcome, state_engage, ready_flywheel_stop);
-    let motor_acceleration = state.motor_kinematics.0.average();
+    let motor_acceleration = state.motor_kinematics.motion.average();
     let transition = float_out_boy_state_transition(FloatOutBoyStateTransitionInput {
         previous: ride_state,
         run_state,
@@ -1160,7 +1160,7 @@ pub(super) fn refresh(
         // the board setpoint from the current balance pitch.
         state.balance_loop.reset_runtime();
         state.reverse_stop.reset(state.motor_distance);
-        state.motor_kinematics.0.reset_acceleration();
+        state.motor_kinematics.motion.reset_acceleration();
         state.motor_current_filter.reset();
         state.traction_control = false;
         state.remote_control.reset_runtime_vars();
