@@ -52,8 +52,8 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
     assert!(firmware.with_effects(|effects| {
         crate::package::state::store_persisted_config(effects, &seeded)
     }));
-    let loaded = firmware.with_effects(crate::package::state::load_persisted_config);
-    state.begin_restore_persisted_config(&loaded, SystemInstant::from_ticks(1));
+    let (loaded, outcome) = firmware.with_effects(crate::package::state::load_persisted_config);
+    state.begin_restore_persisted_config(&loaded, outcome, SystemInstant::from_ticks(1));
     assert_eq!(
         state.active_balance_loop_config,
         seeded.balance_loop_config()

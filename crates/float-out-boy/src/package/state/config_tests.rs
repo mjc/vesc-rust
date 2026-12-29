@@ -301,9 +301,9 @@ fn restart_before_the_safe_flush_restores_the_previous_persisted_config() {
     running.commit_custom_config(&pending, started);
     assert!(running.begin_active_config_persistence(started).is_none());
 
-    let loaded = firmware.with_effects(super::load_persisted_config);
+    let (loaded, outcome) = firmware.with_effects(super::load_persisted_config);
     let mut restarted = FloatOutBoyPackageState::new(RideData::default());
-    restarted.begin_restore_persisted_config(&loaded, started);
+    restarted.begin_restore_persisted_config(&loaded, outcome, started);
 
     assert_eq!(restarted.active_config_image(), previous);
     assert_ne!(restarted.active_config_image(), pending);

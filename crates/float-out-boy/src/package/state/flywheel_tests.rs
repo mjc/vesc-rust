@@ -85,8 +85,8 @@ fn refresh_imu_and_finish_flywheel_restore(
 ) -> bool {
     let restore = state.refresh_imu_runtime_state(&firmware.telemetry(), &firmware.imu(), now);
     if restore {
-        let loaded = firmware.with_effects(load_persisted_config);
-        state.begin_restore_persisted_config(&loaded, now);
+        let (loaded, outcome) = firmware.with_effects(load_persisted_config);
+        state.begin_restore_persisted_config(&loaded, outcome, now);
         firmware.with_effects(migrate_legacy_firmware_imu_settings);
         state.alert_after_configure();
     }

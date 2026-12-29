@@ -18,7 +18,7 @@ use vescpkg_rs::*;
 fn float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas() {
     let main = ThreadWorkingAreaSize::new_const(super::MAIN_WORKING_AREA_BYTES);
     let aux = ThreadWorkingAreaSize::new_const(super::AUX_WORKING_AREA_BYTES);
-    assert_eq!(main.usable_stack_bytes(), 3_680);
+    assert_eq!(main.usable_stack_bytes(), 3_168);
     assert_eq!(aux.usable_stack_bytes(), 2_656);
 }
 
@@ -87,7 +87,7 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut None,
+        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(
@@ -118,7 +118,7 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
     assert!(state.begin_active_config_persistence(started).is_none());
 
     let telemetry = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
-    let mut write = None;
+    let mut write = super::ConfigSlot::empty();
     let (outcome, _) = super::prepare_main_thread_state_tick(
         &mut state,
         &mut crate::package::state::MainWorkerHistory::default(),
@@ -142,7 +142,9 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
     else {
         panic!("eligible deferred config should be reserved during the state tick");
     };
-    let (snapshot, token) = write.expect("write reserved under the main tick lock");
+    let (snapshot, token) = write
+        .into_write()
+        .expect("write reserved under the main tick lock");
     assert_eq!(snapshot, config);
     assert!(
         state
@@ -302,7 +304,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut None,
+        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(firmware.foc_tone_command_count(), 0);
@@ -341,7 +343,7 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut None,
+        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(

@@ -127,12 +127,14 @@ fn handle_restore_packet(
         Some(PreparedConfigRestore::AcceptedWithoutRead) => return true,
         Some(PreparedConfigRestore::Read(token)) => token,
     };
-    let loaded = context.with_effects(super::state::load_persisted_config);
+    let mut config = crate::config::FloatOutBoyConfigImage::default();
+    let outcome = context
+        .with_effects(|effects| super::state::load_persisted_config_into(effects, &mut config));
     let committed = context.with_state_mut(|state| {
         let committed = match request {
-            RestoreRequest::Handtest(_) => state.commit_handtest_restore(&loaded, now()),
+            RestoreRequest::Handtest(_) => state.commit_handtest_restore(&config, outcome, now()),
             RestoreRequest::Settings | RestoreRequest::Flywheel(_) => {
-                state.begin_restore_persisted_config(&loaded, now());
+                state.begin_restore_persisted_config(&config, outcome, now());
                 true
             }
         };
@@ -163,8 +165,17 @@ fn handle_lock_packet(
         }
     });
     if let Some(read_token) = token {
-        let mut loaded = context.with_effects(super::state::load_persisted_config);
-        apply_lock_change(context, &mut loaded, read_token, *disabled != 0, now);
+        let mut config = crate::config::FloatOutBoyConfigImage::default();
+        let outcome = context
+            .with_effects(|effects| super::state::load_persisted_config_into(effects, &mut config));
+        apply_lock_change(
+            context,
+            &mut config,
+            outcome,
+            read_token,
+            *disabled != 0,
+            now,
+        );
     }
     true
 }
@@ -173,13 +184,14 @@ fn handle_lock_packet(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn apply_lock_change(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    loaded: &mut super::state::FloatOutBoyPersistedConfig,
+    config: &mut crate::config::FloatOutBoyConfigImage,
+    outcome: super::state::FloatOutBoyConfigLoadOutcome,
     read_token: vescpkg_rs::ReadToken,
     disabled: bool,
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) {
     let (applied, write_token) = context.with_state_mut(|state| {
-        let applied = state.apply_lock_from_persisted(loaded, disabled, now());
+        let applied = state.apply_lock_from_persisted(config, outcome, disabled, now());
         state.finish_config_eeprom_read(read_token);
         let write_token = if applied {
             state.begin_pending_config_write()

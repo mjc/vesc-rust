@@ -13,6 +13,8 @@ use crate::{
     },
 };
 #[cfg(test)]
+use vescpkg_rs::CustomConfigImage;
+#[cfg(test)]
 use vescpkg_rs::CustomConfigWireByteField;
 use vescpkg_rs::{
     Angle, AngleCurrentGain, AngularVelocity, ElectricalSpeed, Frequency, IntegralCurrentGain,
@@ -21,8 +23,7 @@ use vescpkg_rs::{
 };
 use vescpkg_rs::{BmsTemperature, BmsThresholds, BmsThresholdsError};
 use vescpkg_rs::{
-    CustomConfigCursor, CustomConfigEditor, CustomConfigImage, SmoothSetpointConfig, VescConfig,
-    WireByte,
+    CustomConfigCursor, CustomConfigEditor, SmoothSetpointConfig, VescConfig, WireByte,
 };
 
 mod flywheel;
@@ -214,6 +215,7 @@ impl FloatOutBoyConfigImage {
         Self::from_raw_bytes(FLOAT_OUT_BOY_DEFAULT_CONFIG)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_serialized(bytes: &[u8]) -> Option<Self> {
         // C map: `read_cfg_from_eeprom` and `set_cfg` both accept only
         // successfully deserialized Float Out Boy config images at

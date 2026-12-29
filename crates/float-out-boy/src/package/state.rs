@@ -70,9 +70,9 @@ mod tuning_tests;
 pub(in crate::package) use alerts::{ALERTS_RESPONSE_CAPACITY, encode_alerts_list};
 use config_storage::DeferredConfigPersistence;
 #[cfg(test)]
-pub(in crate::package) use config_storage::FloatOutBoyConfigLoadOutcome;
+pub(in crate::package) use config_storage::load_persisted_config;
 pub(in crate::package) use config_storage::{
-    FloatOutBoyPersistedConfig, load_persisted_config, migrate_legacy_firmware_imu_settings,
+    FloatOutBoyConfigLoadOutcome, load_persisted_config_into, migrate_legacy_firmware_imu_settings,
     store_persisted_config,
 };
 use darkride::DarkRide;

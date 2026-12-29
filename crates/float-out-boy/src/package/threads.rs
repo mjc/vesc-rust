@@ -22,7 +22,7 @@ use vescpkg_rs::{SystemInstant, VescSeconds};
 const FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ: u32 = 30;
 const FLOAT_OUT_BOY_AUX_LOOP_TIME_US: u32 = 1_000_000 / FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ;
 
-const MAIN_WORKING_AREA_BYTES: usize = 4_096;
+const MAIN_WORKING_AREA_BYTES: usize = 3_584;
 const AUX_WORKING_AREA_BYTES: usize = 3_072;
 const AUX_BACKUP_DISTANCE_METERS: u64 = 200;
 const AUX_BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
@@ -114,7 +114,37 @@ pub fn start_float_out_boy_runtime_threads(
     start.spawn_threads(float_out_boy_runtime_threads())
 }
 
-type ConfigWrite = (FloatOutBoyConfigImage, WriteToken);
+struct ActiveConfigSlot {
+    image: FloatOutBoyConfigImage,
+    write_token: Option<WriteToken>,
+}
+
+struct ConfigSlot(Option<ActiveConfigSlot>);
+
+impl ConfigSlot {
+    const fn empty() -> Self {
+        Self(None)
+    }
+
+    fn activate(&mut self) -> &mut ActiveConfigSlot {
+        self.0.insert(ActiveConfigSlot {
+            image: FloatOutBoyConfigImage::default(),
+            write_token: None,
+        })
+    }
+
+    fn has_write(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|slot| slot.write_token.is_some())
+    }
+
+    #[cfg(test)]
+    fn into_write(self) -> Option<(FloatOutBoyConfigImage, WriteToken)> {
+        let slot = self.0?;
+        Some((slot.image, slot.write_token?))
+    }
+}
 
 enum MainThreadTickOutcome {
     Finished(Option<FloatOutBoyBeeperLevel>),
@@ -130,7 +160,7 @@ fn prepare_main_thread_state_tick(
     firmware: Firmware,
     input: ControllerInputSnapshot,
     sample: &super::state::MainSample,
-    write: &mut Option<ConfigWrite>,
+    config_slot: &mut ConfigSlot,
 ) -> (MainThreadTickOutcome, Option<FloatOutBoyHapticAudioCommand>) {
     // A callback can commit during sampling. Read time under the lock so
     // that callback cannot appear to be in the future.
@@ -149,14 +179,15 @@ fn prepare_main_thread_state_tick(
         &firmware.motor(),
         system_time_ticks,
     );
-    // Assign only on success. Copying the entire Option also copies 300 bytes
+    // Assign only on success. Copying the entire slot also copies ~288 bytes
     // under the lock on every idle ARM tick.
-    if config_read_token.is_none()
-        && let Some(pending) = state.begin_deferred_config_persistence(system_time_ticks)
+    if config_read_token.is_none() && state.can_begin_deferred_config_persistence(system_time_ticks)
     {
-        *write = Some(pending);
+        let slot = config_slot.activate();
+        slot.write_token =
+            state.begin_deferred_config_persistence_into(system_time_ticks, &mut slot.image);
     }
-    let outcome = if config_read_token.is_some() || write.is_some() {
+    let outcome = if config_read_token.is_some() || config_slot.has_write() {
         MainThreadTickOutcome::Pending {
             config_read_token,
             alert_level,
@@ -171,33 +202,34 @@ fn prepare_main_thread_state_tick(
 fn finish_pending_main_thread_tick(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
     config_read_token: Option<ReadToken>,
-    config_write: &mut Option<ConfigWrite>,
+    config_slot: &mut ConfigSlot,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 ) -> Option<FloatOutBoyBeeperLevel> {
     if let Some(token) = config_read_token {
-        {
-            let loaded = ctx.with_effects(super::state::load_persisted_config);
-            let now = ctx.firmware().clock().now();
-            let _ = ctx.with_state_mut(|state| {
-                state.begin_restore_persisted_config(&loaded, now);
-                state.finish_config_eeprom_read(token);
-            });
-        }
+        let slot = config_slot.activate();
+        let outcome = ctx.with_effects(|effects| {
+            super::state::load_persisted_config_into(effects, &mut slot.image)
+        });
+        let now = ctx.firmware().clock().now();
+        let _ = ctx.with_state_mut(|state| {
+            state.begin_restore_persisted_config(&slot.image, outcome, now);
+            state.finish_config_eeprom_read(token);
+        });
         ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
         let clock = ctx.firmware().clock();
         ctx.with_state_mut(|state| {
             state.alert_after_configure();
-            if let Some(pending) = state.begin_deferred_config_persistence(clock.now()) {
-                *config_write = Some(pending);
-            }
+            slot.write_token =
+                state.begin_deferred_config_persistence_into(clock.now(), &mut slot.image);
         })?;
     }
 
-    let written = if let Some((config, _)) = config_write.as_ref() {
+    let written = if let Some(slot) = config_slot.0.as_mut()
+        && let Some(token) = slot.write_token.take()
+    {
         let stored =
-            ctx.with_effects(|effects| super::state::store_persisted_config(effects, config));
+            ctx.with_effects(|effects| super::state::store_persisted_config(effects, &slot.image));
         ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-        let token = config_write.take().map(|(_, token)| token)?;
         Some((token, stored, ctx.firmware().clock().now()))
     } else {
         None
@@ -231,8 +263,10 @@ fn run_main_thread_startup_config(
     {
         return result;
     }
-    let loaded = ctx.with_effects(super::state::load_persisted_config);
-    ctx.with_state_mut(|state| configure(state, Some(&loaded)))
+    let mut config = FloatOutBoyConfigImage::default();
+    let outcome =
+        ctx.with_effects(|effects| super::state::load_persisted_config_into(effects, &mut config));
+    ctx.with_state_mut(|state| configure(state, Some((&config, outcome))))
         .unwrap_or(false)
 }
 
@@ -273,9 +307,9 @@ fn run_main_tick(
         telemetry: snapshot_motor_runtime(&firmware.telemetry()),
         elapsed,
     };
-    let mut config_write = None;
+    let mut config_slot = ConfigSlot::empty();
     let mut prepare = |state: &mut FloatOutBoyPackageState, input| {
-        prepare_main_thread_state_tick(state, history, firmware, input, &sample, &mut config_write)
+        prepare_main_thread_state_tick(state, history, firmware, input, &sample, &mut config_slot)
     };
 
     // Only physical inputs require leaving the lock to sample firmware.
@@ -303,9 +337,7 @@ fn run_main_tick(
         MainThreadTickOutcome::Pending {
             config_read_token,
             alert_level,
-        } => {
-            finish_pending_main_thread_tick(ctx, config_read_token, &mut config_write, alert_level)
-        }
+        } => finish_pending_main_thread_tick(ctx, config_read_token, &mut config_slot, alert_level),
     }
 }
 
@@ -327,6 +359,7 @@ impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
         self.timing.nominal_sleep()
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn step(&mut self, ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Duration> {
         let firmware = ctx.firmware();
         let elapsed = firmware.clock().high_res_elapsed_since(self.loop_timer);
