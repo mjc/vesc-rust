@@ -56,6 +56,26 @@ The Floatwheel LCM firmware, simulator, flasher and VESC bridge live in
 
 ## Write your own package
 
+Start with a Rust toolchain. On Linux the CLI needs `pkg-config` and D-Bus
+development headers for Bluetooth. The SDK uses libclang to generate VESC
+bindings, even for host tests. Building the controller image also needs the
+Arm cross compiler and C headers.
+
+On Debian or Ubuntu, install the native dependencies with `apt-get`.
+
+```sh
+sudo apt-get install --no-install-recommends pkg-config libdbus-1-dev libclang-dev \
+    gcc-arm-none-eabi libnewlib-arm-none-eabi
+```
+
+If you manage Rust with rustup, add the target and binary tools once.
+
+```sh
+rustup target add thumbv7em-none-eabihf
+rustup component add llvm-tools-preview
+cargo install --locked cargo-binutils
+```
+
 Install both Cargo commands once. To install from Git without a checkout, run
 
 ```sh
@@ -64,7 +84,7 @@ cargo install --locked --git https://github.com/mjc/vesc-rust cargo-vescpkg
 
 If you already have this checkout, use
 `cargo install --locked --path crates/cargo-vescpkg` from its root.
-You also need the Rust and Arm tools listed by `cargo vesc doctor`.
+`cargo vesc doctor` checks the Rust and Arm tools needed to build packages.
 
 From your projects directory, create and build a monitor.
 

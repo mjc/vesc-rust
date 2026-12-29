@@ -19,8 +19,10 @@ with `cargo vescpkg`.
 
 ## Start a package
 
-[Install the CLI](../README.md#write-your-own-package) and run these
-commands outside the SDK checkout.
+[Install the CLI and build dependencies](../README.md#write-your-own-package).
+On Linux the Bluetooth client needs D-Bus development headers. The SDK needs
+libclang to generate bindings for host tests and an Arm toolchain to build
+the controller image. Run these commands outside the SDK checkout.
 
 ```sh
 cargo vesc new my-monitor --template monitor

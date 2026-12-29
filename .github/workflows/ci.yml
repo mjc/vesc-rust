@@ -71,6 +71,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Cargo fetches the pinned revision from this local Git repository.
+          fetch-depth: 0
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -83,16 +86,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Cargo binary utilities
         run: cargo install cargo-binutils --locked
+      - name: Create isolated install smoke-test directory
+        run: |
+          install_smoke_dir="$(mktemp -d "${RUNNER_TEMP}/vesc-install.XXXXXX")"
+          echo "INSTALL_SMOKE_DIR=${install_smoke_dir}" >> "$GITHUB_ENV"
       - name: Install both CLI binaries from this revision
-        run: cargo install --git "https://github.com/${GITHUB_REPOSITORY}" --rev "$GITHUB_SHA" --locked cargo-vescpkg --bins
+        run: cargo install --git "file://${GITHUB_WORKSPACE}" --rev "$GITHUB_SHA" --locked cargo-vescpkg --bins
       - name: Run installed CLIs outside the checkout
-        working-directory: ${{ runner.temp }}
+        working-directory: ${{ env.INSTALL_SMOKE_DIR }}
         run: |
           cargo vescpkg --version
           cargo vesc --version
           cargo vesc new installed-monitor --template monitor
       - name: Build the standalone monitor with the installed commands
-        working-directory: ${{ runner.temp }}/installed-monitor
+        working-directory: ${{ env.INSTALL_SMOKE_DIR }}/installed-monitor
         run: |
           cargo test
           archive=$(cargo vesc build --compression fast)
