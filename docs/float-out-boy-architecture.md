@@ -40,6 +40,9 @@ storage. The SDK then starts workers and registers callbacks and extensions. Lis
 then query `ext-bms` even if main has yet to finish startup. With monitoring
 enabled and firmware 6.05 or later, the [BMS loop](../crates/float-out-boy/package/bms.lisp)
 sends cell voltages, temperatures and sample age every 200 ms when available.
+The monitor accepts samples as soon as monitoring is enabled, including
+before the first main tick. Main evaluates faults from the latest sample.
+Changing thresholds keeps the sample. Disabling monitoring clears it.
 
 Main reuses a successful early read. If it failed, main retries the EEPROM
 load with default fallback. Main initializes timing and publishes readiness
@@ -83,9 +86,12 @@ The SDK protects the reply buffer separately.
   than 100 ms old, updates the balance filter, applies motor output and offers
   the recorder a sample while holding the lock. The recorder checks whether
   the sample is due before the callback collects flags and live values.
-- Aux takes a [frame snapshot](../crates/float-out-boy/src/package/state/internal_leds.rs),
-  then renders outside the lock. During startup or after the strip has faded
-  to black, the renderer skips distance, battery and speed reads. Only initial
+- Aux checks its renderer and any pending lighting command while taking a
+  [snapshot](../crates/float-out-boy/src/package/state/internal_leds.rs).
+  A change to effects leaves the wiring alone. Ordinary frames reuse the
+  settings in the renderer. With no strip, during startup or after the strip
+  fades to black, aux skips frame inputs, current ratios and the animation
+  clock. Rendering and device reads happen outside the lock. Only initial
   setup, a hardware refresh or a change in driver health needs a second
   acquisition for the strip.
   B6 stays reserved until the old driver closes. Housekeeping is separate.
@@ -98,7 +104,10 @@ The [fixed-rate scheduler](../crates/vescpkg-rs/src/timer.rs) subtracts work
 time from the 2 ms main period and sleeps for at least one system tick.
 Control uses measured elapsed time. The [frequency trackers](../crates/float-out-boy/src/package/state/frequency_tracker.rs)
 start with the configured IMU rate or a 620 Hz estimate if firmware reports
-zero. Aux checks when the measured rates have settled.
+zero. Aux compares the firmware setting with the raw rate main used to
+start the tracker. This catches changes during startup and keeps a firmware
+setting of zero distinct from the estimated rate. Aux also checks when the
+measured rates have settled.
 
 ## Engagement and motor output
 
@@ -132,7 +141,8 @@ before engagement checks can pass. Ready can also accept a remote move.
 2. [Ride modifiers](../crates/float-out-boy/src/package/state/ride_modifiers.rs)
    combine the base target with remote, terrain, torque, brake and turn tilt.
    Each [smooth setpoint](../crates/vescpkg-rs/src/numeric/smooth_setpoint_compat.rs)
-   tracks its value and direction. Inverted riding freezes some modifiers.
+   tracks its value and direction. Engagement clears motion history and
+   keeps the filter coefficients. Inverted riding freezes some modifiers.
 3. While Running, the IMU callback reads the targets and advances the
    [balance loop](../crates/float-out-boy/src/balance/step.rs). It uses the PID
    gains and booster settings prepared when the configuration or mode
@@ -168,7 +178,8 @@ parses the image before taking the state lock. A malformed image never needs
 the lock. Under the lock, the callback rejects writes in Handtest or Flywheel
 and keeps the board enabled while running. It applies accepted settings in RAM
 and requests persistence. A [tune packet](../crates/float-out-boy/src/package/state/tuning.rs)
-changes active fields in place. Command 4 requests a save and command 5
+changes active fields in place. Runtime tuning updates control filters without
+queuing a lighting update. Command 4 requests a save and command 5
 reloads stored settings.
 
 The [persistence code](../crates/float-out-boy/src/package/state/config_storage.rs)

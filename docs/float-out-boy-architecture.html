@@ -643,7 +643,7 @@
         ],
         [
           "IMU callback · where torque becomes current",
-          "Rejects stale samples. For a running board, filters attitude and compares pitch to the latest target. PID and booster torque feed a current request. The motor output code applies limits, then the callback offers a sample to the recorder.",
+          "Rejects stale samples. For a running board, the balance loop filters attitude, compares pitch to the target and limits the current request. The callback applies motor output and offers a sample to the recorder.",
           "imu_callback.rs → state.rs → balance/step.rs → motor_control.rs",
           1,
         ],
@@ -1421,7 +1421,7 @@
               2,
               "Publish angle targets",
               "Main holds the lock",
-              "Pushback, remote tilt, braking and other modifiers produce target angles. Main leaves those in the shared payload and releases the lock.",
+              "On engagement, main resets motion history and keeps the filter coefficients. During the ride it combines pushback, remote tilt, braking and other modifiers and publishes the target angles.",
               3,
             ],
             [
@@ -1545,7 +1545,7 @@
               0,
               "Read BMS enable flag",
               "Lisp after native load",
-              "Lisp checks whether to start polling the battery management system. The early image makes that answer available even if main has not finished.",
+              "Lisp checks whether to start polling the battery management system. The monitor can accept a sample before main starts. Main keeps that sample when it applies the loaded settings.",
               2,
             ],
             [
@@ -1561,7 +1561,7 @@
               2,
               "Publish startup complete",
               "Aux can initialize LEDs",
-              "Main initializes timing, controller configuration and the IMU timeout. Aux waits for this signal before setting up the LED hardware.",
+              "Main records the configured IMU rate and initializes timing and the IMU timeout. Aux waits for this signal before setting up the LEDs. It compares the next rate reading with the one main applied.",
               3,
             ],
           ],
@@ -1673,9 +1673,9 @@
             [
               0,
               1,
-              "Take a frame snapshot",
+              "Check whether the strip needs a frame",
               "Brief SDK lock",
-              "Aux takes the latest inputs, effects or replacement command. A pin remains reserved until the previous driver has closed.",
+              "Aux checks pending commands and the renderer’s fade state. It collects frame inputs only if the strip will draw. The old pin stays reserved until its driver closes.",
               3,
             ],
             [
