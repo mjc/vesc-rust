@@ -919,13 +919,16 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
     );
     let signal = pkg
         .with_state(FloatOutBoyPackageState::clone_startup_signal)
-        .flatten()
-        .expect("startup semaphore installed before threads spawn");
+        .expect("package state");
+    assert!(
+        signal.is_present(),
+        "startup semaphore installed before threads spawn"
+    );
     assert_eq!(fw.semaphore_signal_count(), 0);
 
     // Exercise the bounded wait path with a semaphore signal completing startup.
     let mut main = None;
-    let ready = super::wait_for_startup_configured(&fw.threads(), Some(&signal), || {
+    let ready = signal.wait_until(&fw.threads(), super::AUX_STARTUP_WAIT_TIMEOUT, || {
         if main.is_none() {
             main = Some(
                 pkg.worker::<super::FloatOutBoyMainWorker>()
@@ -942,11 +945,10 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
     assert_eq!(fw.semaphore_signal_count(), 1);
     assert_eq!(fw.thread_sleep_count(), 0);
     assert!(
-        pkg.with_state(FloatOutBoyPackageState::clone_startup_signal)
-            .flatten()
-            .is_none()
+        !pkg.with_state(FloatOutBoyPackageState::clone_startup_signal)
+            .expect("package state")
+            .is_present()
     );
-    drop(signal);
 
     let aux = pkg.worker::<super::FloatOutBoyAuxWorker>();
     assert!(aux.is_some());
@@ -983,9 +985,9 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
     assert!(
-        pkg.with_state(FloatOutBoyPackageState::clone_startup_signal)
-            .flatten()
-            .is_none()
+        !pkg.with_state(FloatOutBoyPackageState::clone_startup_signal)
+            .expect("package state")
+            .is_present()
     );
 
     fw.terminate_threads_after_checks(2);
@@ -995,10 +997,14 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
 
     fw.terminate_threads_after_checks(usize::MAX);
     let mut checks = 0;
-    let ready = super::wait_for_startup_configured(&fw.threads(), None, || {
-        checks += 1;
-        Some(checks >= 2)
-    });
+    let ready = crate::package::state::StartupSignal::default().wait_until(
+        &fw.threads(),
+        super::AUX_STARTUP_WAIT_TIMEOUT,
+        || {
+            checks += 1;
+            Some(checks >= 2)
+        },
+    );
     assert_eq!(ready, Some(true));
     assert_eq!(fw.semaphore_timed_wait_ticks(), None);
     assert_eq!(fw.thread_sleep_count(), 3);

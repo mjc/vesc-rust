@@ -275,11 +275,60 @@ enum StartupConfig {
     Configured,
 }
 
-/// Optional wakeup hint shared between main and aux startup.
+/// Optional semaphore wakeup hint from main startup to aux startup.
 ///
-/// Transient synchronization state is ignored by test equality comparisons.
+/// Falls back to a 1 ms sleep when firmware semaphore allocation is unavailable.
+/// Equality ignores this transient synchronization handle in tests.
 #[derive(Default)]
-struct StartupSignal(Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>);
+pub(in crate::package) struct StartupSignal(
+    Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>,
+);
+
+impl StartupSignal {
+    pub(in crate::package) fn try_new() -> Self {
+        Self(
+            vescpkg_rs::FirmwareSemaphore::new()
+                .and_then(|semaphore| vescpkg_rs::FallibleArc::try_new(semaphore).ok()),
+        )
+    }
+
+    pub(in crate::package) fn clone_handle(&self) -> Self {
+        Self(self.0.as_ref().and_then(vescpkg_rs::FallibleArc::try_clone))
+    }
+
+    #[cfg(test)]
+    pub(in crate::package) const fn is_present(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(in crate::package) fn notify(self) {
+        if let Some(semaphore) = self.0 {
+            semaphore.signal();
+        }
+    }
+
+    pub(in crate::package) fn wait_until(
+        self,
+        threads: &impl vescpkg_rs::FirmwareThreads,
+        timeout: vescpkg_rs::TickDuration,
+        mut is_ready: impl FnMut() -> Option<bool>,
+    ) -> Option<bool> {
+        while !threads.should_terminate() {
+            if let Some(semaphore) = &self.0 {
+                let _ = semaphore.wait_timeout(timeout);
+            } else {
+                threads.sleep_for(core::time::Duration::from_millis(1));
+            }
+            if threads.should_terminate() {
+                return Some(false);
+            }
+            if is_ready()? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
 
 impl core::fmt::Debug for StartupSignal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -607,26 +656,16 @@ impl FloatOutBoyPackageState {
         self.aux_initial_odometer.take()
     }
 
-    pub(in crate::package) fn install_startup_signal(
-        &mut self,
-        signal: vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>,
-    ) {
-        self.startup_signal = StartupSignal(Some(signal));
+    pub(in crate::package) fn install_startup_signal(&mut self, signal: StartupSignal) {
+        self.startup_signal = signal;
     }
 
-    pub(in crate::package) fn clone_startup_signal(
-        &self,
-    ) -> Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>> {
-        self.startup_signal
-            .0
-            .as_ref()
-            .and_then(vescpkg_rs::FallibleArc::try_clone)
+    pub(in crate::package) fn clone_startup_signal(&self) -> StartupSignal {
+        self.startup_signal.clone_handle()
     }
 
-    pub(in crate::package) fn take_startup_signal(
-        &mut self,
-    ) -> Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>> {
-        self.startup_signal.0.take()
+    pub(in crate::package) fn take_startup_signal(&mut self) -> StartupSignal {
+        core::mem::take(&mut self.startup_signal)
     }
 
     pub(in crate::package) fn refresh_aux_motor_config(&mut self, config: MotorConfigSnapshot) {
