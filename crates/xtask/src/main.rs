@@ -13,6 +13,18 @@ use cargo_metadata::{MetadataCommand, PackageId};
 mod vesc;
 
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
+const THUMBV6M_TARGET: &str = "thumbv6m-none-eabi";
+const THUMBV6M_PORTABLE_PACKAGES: &[&str] =
+    &["vesc-protocol", "refloat-protocol", "vescpkg-rs-units"];
+const THUMBV6M_FORBIDDEN_SYMBOLS: &[&str] = &[
+    "__aeabi_f",
+    "__aeabi_d",
+    "__aeabi_uidiv",
+    "__aeabi_idiv",
+    "__aeabi_ldiv",
+    "__aeabi_uldiv",
+    "u32_div_rem",
+];
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
 // Keep in sync with crates that intentionally opt out of `[workspace.lints]`
 // until their `clippy::pedantic` warnings are cleared.
@@ -69,6 +81,7 @@ Tasks:
   clippy-pedantic              clippy::pedantic across workspace crates (excluding cargo-vescpkg, xtask)
   vescpkg-rs-sys-target-check  verify zero normal deps and thumbv7em check
   thumb-dispatch-smoke         lower thumbv7em bitcode and verify VescIf dispatch offsets
+  thumbv6m-check               check portable crates on thumbv6m-none-eabi and audit forbidden symbols
   arm-gates                    all ARM target checks, thumb smoke, and representative package builds
   arm-noalloc-check            check vescpkg-rs without default features on thumbv7em
   arm-clippy                   pedantic clippy for vescpkg-rs-sys and release ARM examples
@@ -269,6 +282,7 @@ enum Task {
     ClippyPedantic,
     VescpkgRsSysTargetCheck,
     ThumbDispatchSmoke,
+    Thumbv6mCheck,
     ArmGates,
     ArmClippy,
     SafeExampleCheck,
@@ -311,6 +325,7 @@ fn parse_args(args: &[String]) -> Result<Task, String> {
         "clippy-pedantic" => no_args(name, rest, Task::ClippyPedantic),
         "vescpkg-rs-sys-target-check" => no_args(name, rest, Task::VescpkgRsSysTargetCheck),
         "thumb-dispatch-smoke" => no_args(name, rest, Task::ThumbDispatchSmoke),
+        "thumbv6m-check" => no_args(name, rest, Task::Thumbv6mCheck),
         "arm-gates" => no_args(name, rest, Task::ArmGates),
         "arm-clippy" => no_args(name, rest, Task::ArmClippy),
         "safe-example-check" => no_args(name, rest, Task::SafeExampleCheck),
@@ -480,6 +495,7 @@ fn execute_task(task: Task) -> Result<(), String> {
         Task::ClippyPedantic => run_clippy_pedantic(&repo_root()?),
         Task::VescpkgRsSysTargetCheck => run_vescpkg_rs_sys_target_check(&repo_root()?),
         Task::ThumbDispatchSmoke => run_thumb_dispatch_smoke(&repo_root()?),
+        Task::Thumbv6mCheck => run_thumbv6m_check(&repo_root()?),
         Task::ArmGates => run_arm_gates(&repo_root()?),
         Task::ArmClippy => run_arm_clippy(&repo_root()?),
         Task::SafeExampleCheck => run_safe_example_check(&repo_root()?),
@@ -862,6 +878,7 @@ fn run_arm_gates_inner(root: &Path, include_clippy: bool) -> Result<(), String> 
         run_vescpkg_rs_sys_target_check(root)?;
     }
     run_thumb_dispatch_smoke(root)?;
+    run_thumbv6m_check(root)?;
     cargo_status(root, SimpleTask::ArmNoallocCheck.cargo_args())?;
     if include_clippy {
         run_arm_clippy(root)?;
@@ -1262,6 +1279,107 @@ fn is_crate_separator(byte: &u8) -> bool {
     *byte == b'-' || *byte == b'_'
 }
 
+fn run_thumbv6m_check(root: &Path) -> Result<(), String> {
+    let mut check_args = vec![
+        "check",
+        "--target",
+        THUMBV6M_TARGET,
+        "--no-default-features",
+    ];
+    for package in THUMBV6M_PORTABLE_PACKAGES {
+        check_args.push("-p");
+        check_args.push(package);
+    }
+    cargo_status(root, &check_args)?;
+
+    let temp = TempDir::new("thumbv6m-check")?;
+    let mut build_cmd = Command::new(cargo_program());
+    build_cmd
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", temp.path())
+        .args([
+            "build",
+            "--lib",
+            "--release",
+            "--target",
+            THUMBV6M_TARGET,
+            "--no-default-features",
+            "--message-format=json-render-diagnostics",
+        ]);
+    for package in THUMBV6M_PORTABLE_PACKAGES {
+        build_cmd.args(["-p", package]);
+    }
+    let build_stdout = command_stdout(&mut build_cmd)?;
+
+    let mut rlibs = Vec::new();
+    for message in cargo_metadata::Message::parse_stream(build_stdout.as_bytes()) {
+        let message = message.map_err(|error| format!("parse cargo build message: {error}"))?;
+        if let cargo_metadata::Message::CompilerArtifact(artifact) = message {
+            let pkg_name = artifact
+                .manifest_path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .map(str::to_owned);
+            let target_name = artifact.target.name.replace('_', "-");
+            let is_checked = THUMBV6M_PORTABLE_PACKAGES
+                .iter()
+                .any(|pkg| *pkg == target_name || pkg_name.as_deref() == Some(*pkg));
+            if is_checked {
+                for filename in artifact.filenames {
+                    if filename.extension() == Some("rlib") {
+                        rlibs.push((artifact.target.name.clone(), PathBuf::from(filename)));
+                    }
+                }
+            }
+        }
+    }
+
+    for package in THUMBV6M_PORTABLE_PACKAGES {
+        let expected_target = package.replace('-', "_");
+        if !rlibs.iter().any(|(name, _)| name == &expected_target) {
+            return Err(format!(
+                "failed to locate `{package}` rlib in cargo build output for {THUMBV6M_TARGET}"
+            ));
+        }
+    }
+
+    let llvm_nm = resolve_sysroot_llvm_dir(root)?.join("llvm-nm");
+    for (target_name, rlib) in rlibs {
+        let nm_output = command_stdout(Command::new(&llvm_nm).arg(&rlib))?;
+        check_forbidden_symbols(&nm_output, THUMBV6M_FORBIDDEN_SYMBOLS)
+            .map_err(|error| format!("{target_name} ({THUMBV6M_TARGET}): {error}"))?;
+    }
+    Ok(())
+}
+
+fn check_forbidden_symbols(nm_output: &str, forbidden: &[&str]) -> Result<(), String> {
+    let mut hits = Vec::new();
+    for line in nm_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.ends_with(':') {
+            continue;
+        }
+        let Some(symbol) = trimmed.split_whitespace().last() else {
+            continue;
+        };
+        if let Some(pattern) = forbidden
+            .iter()
+            .copied()
+            .find(|pattern| symbol.contains(pattern))
+        {
+            hits.push(format!("{symbol} (matched `{pattern}`)"));
+        }
+    }
+    if hits.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "forbidden Cortex-M0 symbols found: {}",
+            hits.join(", ")
+        ))
+    }
+}
+
 fn run_thumb_dispatch_smoke(root: &Path) -> Result<(), String> {
     let temp = TempDir::new("thumb-dispatch-smoke")?;
     let mut cmd = Command::new(cargo_program());
@@ -1618,9 +1736,10 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeployTarget, SimpleTask, Task, build_deploy_args, contains_bx_r1,
-        contains_sys_crate_reference, function_disassembly, has_forbid_or_deny_unsafe,
-        manifest_slot_index, parse_args, repo_root, run_safe_example_check, verify_thumb_dispatch,
+        DeployTarget, SimpleTask, THUMBV6M_FORBIDDEN_SYMBOLS, Task, build_deploy_args,
+        check_forbidden_symbols, contains_bx_r1, contains_sys_crate_reference,
+        function_disassembly, has_forbid_or_deny_unsafe, manifest_slot_index, parse_args,
+        repo_root, run_safe_example_check, verify_thumb_dispatch,
     };
 
     #[test]
@@ -1732,9 +1851,39 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         assert_eq!(parse_args(&["pre-commit".to_owned()]), Ok(Task::PreCommit));
         assert_eq!(parse_args(&["check-full".to_owned()]), Ok(Task::CheckFull));
         assert_eq!(
+            parse_args(&["thumbv6m-check".to_owned()]),
+            Ok(Task::Thumbv6mCheck)
+        );
+        assert!(parse_args(&["thumbv6m-check".to_owned(), "extra".to_owned()]).is_err());
+        assert_eq!(
             parse_args(&["fmt".to_owned()]),
             Ok(Task::Simple(SimpleTask::Fmt))
         );
+    }
+
+    #[test]
+    fn check_forbidden_symbols_rejects_soft_float_div_and_u32_div_rem() {
+        let clean = "\
+vesc_protocol-abc.vesc_protocol.o:
+00000000 T _RNvCs123_13vesc_protocol6encode
+         U _RNvCs456_4core9panicking5panic
+";
+        assert!(check_forbidden_symbols(clean, THUMBV6M_FORBIDDEN_SYMBOLS).is_ok());
+
+        for sym in [
+            "__aeabi_fadd",
+            "__aeabi_ddiv",
+            "__aeabi_uidiv",
+            "__aeabi_idivmod",
+            "__aeabi_ldivmod",
+            "__aeabi_uldivmod",
+            "_RNvCs123_13vesc_protocol11u32_div_rem",
+        ] {
+            let dirty = format!("foo.o:\n         U {sym}\n");
+            let err = check_forbidden_symbols(&dirty, THUMBV6M_FORBIDDEN_SYMBOLS)
+                .expect_err("forbidden symbol should fail");
+            assert!(err.contains(sym), "expected `{sym}` in error: {err}");
+        }
     }
 
     #[test]
