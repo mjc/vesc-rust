@@ -1188,7 +1188,8 @@ fn flywheel_footpad_press_latches_abort_even_when_roll_fault_expires() {
             relaxed_roll: false,
         });
 
-    tick(&mut state, &telemetry, 5_000);
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 5_000);
     let stopped = state.all_data_payloads().ride_state();
     assert_eq!(stopped.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(stopped.stop_condition(), FloatOutBoyStopCondition::None);
@@ -1202,7 +1203,7 @@ fn flywheel_footpad_press_latches_abort_even_when_roll_fault_expires() {
                 Voltage::ZERO,
                 FloatOutBoyFootpadState::None,
             ));
-    tick(&mut state, &telemetry, 5_010);
+    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 5_010);
     assert_eq!(
         state.all_data_payloads().ride_state().mode(),
         FloatOutBoyMode::Normal

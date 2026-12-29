@@ -690,7 +690,8 @@ fn stale_duty_warning_does_not_cancel_current_footpad_warning() {
         crate::config::FloatOutBoyConfigImage::DUTY_BEEP_ENABLED_FIELD,
         true,
     ));
-    tick(&mut state, &telemetry, now.as_ticks());
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, now.as_ticks());
     assert_eq!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::Duty
@@ -711,7 +712,12 @@ fn stale_duty_warning_does_not_cancel_current_footpad_warning() {
             FloatOutBoyFootpadState::None,
         ));
     let telemetry = telemetry.with_motor_erpm(3_000.0);
-    tick(&mut state, &telemetry, now.as_ticks().wrapping_add(1));
+    super::super::test_support::tick_with(
+        &mut state,
+        &mut local,
+        &telemetry,
+        now.as_ticks().wrapping_add(1),
+    );
 
     assert_eq!(
         state.all_data_payloads().beep_reason(),

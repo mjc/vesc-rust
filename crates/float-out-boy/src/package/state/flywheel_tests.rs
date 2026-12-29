@@ -80,12 +80,12 @@ fn set_footpad(state: &mut FloatOutBoyPackageState, footpad: FloatOutBoyFootpadS
 
 fn refresh_imu_and_finish_flywheel_restore(
     state: &mut FloatOutBoyPackageState,
+    local: &mut super::MainLoopLocalState,
     firmware: &FirmwareTest,
     now: SystemInstant,
 ) -> bool {
-    let mut local = super::MainLoopLocalState::for_state(state);
     let restore =
-        state.refresh_imu_runtime_state(&mut local, &firmware.telemetry(), &firmware.imu(), now);
+        state.refresh_imu_runtime_state(local, &firmware.telemetry(), &firmware.imu(), now);
     if restore {
         let loaded = firmware.with_effects(load_persisted_config);
         state.begin_restore_persisted_config(&loaded, now);
@@ -517,8 +517,10 @@ fn flywheel_pitch_rate_projection_uses_raw_roll_before_calibration_offset() {
         );
         vescpkg_rs::test_support::TestCallbackContext::new(&mut state)
             .imu_read::<FloatOutBoyImuRead>(sample);
+        let mut local = super::MainLoopLocalState::for_state(&state);
         assert!(!refresh_imu_and_finish_flywheel_restore(
             &mut state,
+            &mut local,
             &firmware,
             SystemInstant::from_ticks(1),
         ));
@@ -1041,6 +1043,7 @@ fn either_single_footpad_aborts_flywheel_and_restores_config_without_current() {
         set_footpad(&mut state, FloatOutBoyFootpadState::None);
         assert!(refresh_imu_and_finish_flywheel_restore(
             &mut state,
+            &mut local,
             &firmware,
             SystemInstant::from_ticks(2),
         ));
