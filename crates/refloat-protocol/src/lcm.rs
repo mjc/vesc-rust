@@ -1,10 +1,12 @@
-//! External Light Control Module (`COMMAND_LCM_* = 24..=28`) and charging
+//! External Light Control Module (`COMMAND_LCM_* = 24..=29`) and charging
 //! notification (`COMMAND_CHARGING_STATE = 28`) wire codecs
 //! (`lukash/refloat` `src/lcm.{h,c}` and `src/charging.{h,c}`).
 
 use core::num::NonZeroU16;
 use vesc_protocol::{
-    BeReader, BeWriter, SHORT_FRAME_OVERHEAD, buffer::decode_wire_bool, seal_short_frame,
+    BeReader, BeWriter, SHORT_FRAME_OVERHEAD,
+    buffer::{decode_wire_bool, float32_auto_bits, read_float32_auto},
+    seal_short_frame,
 };
 
 use crate::state::{FootpadState, RefloatState};
@@ -19,8 +21,31 @@ pub const MAX_LCM_NAME_LENGTH: usize = 20;
 pub const MAX_LCM_PAYLOAD_LENGTH: usize = 64;
 const TELEMETRY_LEN: usize = 9;
 const BRIGHTNESS_LEN: usize = 3;
+/// ESC callback header and complete disabled poll reply.
+pub const LCM_POLL_APP_HEADER: [u8; 2] = [PACKAGE_ID, Command::LcmPoll.id()];
 /// Three-byte VESC custom app-data prefix for `COMMAND_LCM_POLL` (`[36, 101, 24]`).
 pub const LCM_POLL_HEADER: [u8; 3] = [COMM_CUSTOM_APP_DATA, PACKAGE_ID, Command::LcmPoll.id()];
+/// ESC callback header for `COMMAND_LCM_LIGHT_INFO` (`[101, 25]`).
+pub const LCM_LIGHT_INFO_APP_HEADER: [u8; 2] = [PACKAGE_ID, Command::LcmLightInfo.id()];
+/// Three-byte VESC custom app-data prefix for `COMMAND_LCM_LIGHT_INFO` (`[36, 101, 25]`).
+pub const LCM_LIGHT_INFO_HEADER: [u8; 3] =
+    [COMM_CUSTOM_APP_DATA, PACKAGE_ID, Command::LcmLightInfo.id()];
+/// ESC callback header and complete disabled device-info reply (`[101, 27]`).
+pub const LCM_DEVICE_INFO_APP_HEADER: [u8; 2] = [PACKAGE_ID, Command::LcmDeviceInfo.id()];
+/// Three-byte VESC custom app-data prefix for `COMMAND_LCM_DEVICE_INFO` (`[36, 101, 27]`).
+pub const LCM_DEVICE_INFO_HEADER: [u8; 3] = [
+    COMM_CUSTOM_APP_DATA,
+    PACKAGE_ID,
+    Command::LcmDeviceInfo.id(),
+];
+/// ESC callback header and complete disabled battery reply (`[101, 29]`).
+pub const LCM_GET_BATTERY_APP_HEADER: [u8; 2] = [PACKAGE_ID, Command::LcmGetBattery.id()];
+/// Three-byte VESC custom app-data prefix for `COMMAND_LCM_GET_BATTERY` (`[36, 101, 29]`).
+pub const LCM_GET_BATTERY_HEADER: [u8; 3] = [
+    COMM_CUSTOM_APP_DATA,
+    PACKAGE_ID,
+    Command::LcmGetBattery.id(),
+];
 /// Three-byte VESC custom app-data prefix for `COMMAND_CHARGING_STATE` (`[36, 101, 28]`).
 pub const CHARGING_STATE_HEADER: [u8; 3] = [
     COMM_CUSTOM_APP_DATA,
@@ -647,6 +672,15 @@ impl LcmPollReply<'_> {
         }
     }
 
+    /// Exact ESC callback length including `[101, 24]`.
+    #[inline]
+    #[must_use]
+    pub const fn encoded_app_data_len(&self) -> usize {
+        LCM_POLL_APP_HEADER
+            .len()
+            .saturating_add(self.encoded_body_len())
+    }
+
     /// Exact encoded byte length including `[36, 101, 24]`.
     #[inline]
     #[must_use]
@@ -727,35 +761,113 @@ pub fn decode_lcm_poll_payload(payload: &[u8]) -> Result<LcmPollReply<'_>, Decod
     decode_lcm_poll_body(body)
 }
 
-/// Write a `COMMAND_LCM_POLL` reply (including `[36, 101, 24]`) into `out`.
+/// Raw ESC poll fields after producer-specific scaling and saturation.
 ///
-/// Checks [`LcmPollReply::encoded_len`] before writing any byte, so errors leave
-/// `out` untouched.
+/// Use this for compatibility with firmware that can report e.g. zero voltage
+/// during startup. It preserves every byte, including values rejected by
+/// [`decode_lcm_poll_app_data`]. Use [`LcmSample`] for validated replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LcmPollTelemetry {
+    /// Packed state, footpad and handtest flags.
+    pub flags: u8,
+    /// Firmware fault code.
+    pub fault: u8,
+    /// Duty percentage or absolute pitch in degrees.
+    pub level: u8,
+    /// Electrical revolutions per minute.
+    pub erpm: i16,
+    /// Input current in whole amperes.
+    pub input_amps: i16,
+    /// Input voltage in tenths of a volt.
+    pub decivolts: i16,
+}
+
+impl LcmPollTelemetry {
+    /// Size of the callback header, telemetry and brightness, before any relay.
+    pub const WITH_BRIGHTNESS_LEN: usize =
+        LCM_POLL_APP_HEADER.len() + TELEMETRY_LEN + BRIGHTNESS_LEN;
+
+    /// Encode a compact ESC reply without lighting or relay bytes.
+    #[inline]
+    #[must_use]
+    pub const fn to_app_data(self) -> [u8; LCM_POLL_APP_HEADER.len() + TELEMETRY_LEN] {
+        let [package, command] = LCM_POLL_APP_HEADER;
+        let [rh, rl] = self.erpm.to_be_bytes();
+        let [ah, al] = self.input_amps.to_be_bytes();
+        let [vh, vl] = self.decivolts.to_be_bytes();
+        [
+            package, command, self.flags, self.fault, self.level, rh, rl, ah, al, vh, vl,
+        ]
+    }
+
+    /// Encode the fixed ESC reply preceding any opaque relay bytes.
+    #[inline]
+    #[must_use]
+    pub const fn with_brightness(self, brightness: [u8; 3]) -> [u8; Self::WITH_BRIGHTNESS_LEN] {
+        let mut out = [0; Self::WITH_BRIGHTNESS_LEN];
+        let data = self.to_app_data();
+        let (prefix, lights) = out.split_at_mut(data.len());
+        prefix.copy_from_slice(&data);
+        lights.copy_from_slice(&brightness);
+        out
+    }
+}
+
+/// Write ESC callback bytes starting with `[101, 24]`. The firmware supplies
+/// `COMM_CUSTOM_APP_DATA` when it transmits the reply.
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError::BufferTooSmall`] if `out.len() < reply.encoded_len()`.
+/// Returns [`EncodeError::BufferTooSmall`] without modifying a short destination.
+pub fn encode_lcm_poll_app_data(
+    reply: &LcmPollReply<'_>,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    check_capacity(reply.encoded_app_data_len(), out.len())?;
+    let mut w = BeWriter::new(out);
+    match reply {
+        LcmPollReply::Disabled => {
+            let _ = w.write_bytes(&LCM_POLL_APP_HEADER);
+        }
+        LcmPollReply::Active(sample) => {
+            let telemetry = LcmPollTelemetry {
+                flags: sample.flags().encode(),
+                fault: sample.fault(),
+                level: sample.level(),
+                erpm: sample.erpm(),
+                input_amps: sample.input_amps(),
+                decivolts: sample.decivolts().cast_signed(),
+            };
+            let _ = w.write_bytes(&telemetry.to_app_data());
+            if let LcmExtension::Lighting { brightness, relay } = sample.extension() {
+                let _ = w.write_bytes(&brightness.as_array());
+                let _ = w.write_bytes(relay.as_bytes());
+            }
+        }
+    }
+    Ok(w.written())
+}
+
+/// Write a full VESC poll reply payload starting with `[36, 101, 24]`.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::BufferTooSmall`] without modifying a short destination.
 pub fn encode_lcm_poll_reply(
     reply: &LcmPollReply<'_>,
     out: &mut [u8],
 ) -> Result<usize, EncodeError> {
     let required = reply.encoded_len();
-    check_capacity(required, out.len())?;
-    let mut w = BeWriter::new(out);
-    let _ = w.write_bytes(&LCM_POLL_HEADER);
-    if let LcmPollReply::Active(sample) = reply {
-        let _ = w.write_u8(sample.flags().encode());
-        let _ = w.write_u8(sample.fault());
-        let _ = w.write_u8(sample.level());
-        let _ = w.write_i16(sample.erpm());
-        let _ = w.write_i16(sample.input_amps());
-        let _ = w.write_bytes(&sample.voltage().to_be_bytes());
-        if let LcmExtension::Lighting { brightness, relay } = sample.extension() {
-            let _ = w.write_bytes(&brightness.as_array());
-            let _ = w.write_bytes(relay.as_bytes());
-        }
-    }
-    Ok(w.written())
+    let available = out.len();
+    let Some((command, app_data)) = out.get_mut(..required).and_then(<[_]>::split_first_mut) else {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available,
+        });
+    };
+    *command = COMM_CUSTOM_APP_DATA;
+    encode_lcm_poll_app_data(reply, app_data)?;
+    Ok(required)
 }
 
 /// Encode a `COMMAND_LCM_POLL` reply as a sealed short VESC frame into `out`.
@@ -771,7 +883,6 @@ pub fn encode_lcm_poll_reply_frame_into(
 ) -> Result<usize, EncodeError> {
     let required = reply.encoded_frame_len();
     check_capacity(required, out.len())?;
-    let app_data_len = reply.encoded_len();
     let Some(payload) = out.get_mut(2..required.saturating_sub(3)) else {
         return Err(EncodeError::BufferTooSmall {
             required,
@@ -779,7 +890,7 @@ pub fn encode_lcm_poll_reply_frame_into(
         });
     };
     let written = encode_lcm_poll_reply(reply, payload)?;
-    seal_frame_with_app_data(out, written.max(app_data_len))
+    seal_frame_with_app_data(out, written)
 }
 
 /// Build a constant short VESC `COMMAND_LCM_POLL` (`[36, 101, 24, name...]`) frame
@@ -845,6 +956,63 @@ pub fn encode_lcm_poll_request_frame_into(
     Ok(required)
 }
 
+fn encode_app_data_from_body(
+    header: [u8; 2],
+    required_body_len: usize,
+    out: &mut [u8],
+    write_body: impl FnOnce(&mut [u8]) -> Result<usize, EncodeError>,
+) -> Result<usize, EncodeError> {
+    let required = header.len().saturating_add(required_body_len);
+    check_capacity(required, out.len())?;
+    let Some((hdr, body)) = out
+        .get_mut(..required)
+        .and_then(|dst| dst.split_at_mut_checked(header.len()))
+    else {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available: out.len(),
+        });
+    };
+    let written = write_body(body)?;
+    hdr.copy_from_slice(&header);
+    Ok(header.len().saturating_add(written))
+}
+
+fn encode_vesc_payload_from_app_data(
+    required_app_data_len: usize,
+    out: &mut [u8],
+    write_app_data: impl FnOnce(&mut [u8]) -> Result<usize, EncodeError>,
+) -> Result<usize, EncodeError> {
+    let required = required_app_data_len.saturating_add(1);
+    check_capacity(required, out.len())?;
+    let Some((comm, app_data)) = out.get_mut(..required).and_then(<[_]>::split_first_mut) else {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available: out.len(),
+        });
+    };
+    let written = write_app_data(app_data)?;
+    *comm = COMM_CUSTOM_APP_DATA;
+    Ok(written.saturating_add(1))
+}
+
+fn encode_frame_from_vesc_payload(
+    required_vesc_len: usize,
+    out: &mut [u8],
+    write_vesc: impl FnOnce(&mut [u8]) -> Result<usize, EncodeError>,
+) -> Result<usize, EncodeError> {
+    let required = SHORT_FRAME_OVERHEAD.saturating_add(required_vesc_len);
+    check_capacity(required, out.len())?;
+    let Some(payload) = out.get_mut(2..required.saturating_sub(3)) else {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available: out.len(),
+        });
+    };
+    let written = write_vesc(payload)?;
+    seal_frame_with_app_data(out, written)
+}
+
 /// Decoded `COMMAND_LCM_LIGHT_INFO` (`25`) reply body (after `[101, 25]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LcmLightInfo {
@@ -866,6 +1034,31 @@ impl LcmLightInfo {
             Self::Disabled => 1,
             Self::External { .. } => 4,
         }
+    }
+
+    /// Exact ESC callback payload length including `[101, 25]` (`3` for disabled, `6` for external).
+    #[inline]
+    #[must_use]
+    pub const fn encoded_app_data_len(self) -> usize {
+        LCM_LIGHT_INFO_APP_HEADER
+            .len()
+            .saturating_add(self.encoded_body_len())
+    }
+
+    /// Exact full VESC payload length including `[36, 101, 25]` (`4` for disabled, `7` for external).
+    #[inline]
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        LCM_LIGHT_INFO_HEADER
+            .len()
+            .saturating_add(self.encoded_body_len())
+    }
+
+    /// Exact encoded byte length of a sealed short VESC frame (`9` for disabled, `12` for external).
+    #[inline]
+    #[must_use]
+    pub const fn encoded_frame_len(self) -> usize {
+        SHORT_FRAME_OVERHEAD.saturating_add(self.encoded_len())
     }
 
     /// Encode the minimal verified body following `[101, 25]` into `out`.
@@ -895,19 +1088,23 @@ impl LcmLightInfo {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
     pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let required = self.encoded_body_len().saturating_add(2);
-        check_capacity(required, out.len())?;
-        let mut w = BeWriter::new(out);
-        let _ = w.write_u8(PACKAGE_ID);
-        let _ = w.write_u8(Command::LcmLightInfo.id());
-        let Some(rest) = out.get_mut(2..required) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let written = self.encode_body_into(rest)?;
-        Ok(written.saturating_add(2))
+        encode_app_data_from_body(
+            LCM_LIGHT_INFO_APP_HEADER,
+            self.encoded_body_len(),
+            out,
+            |body| self.encode_body_into(body),
+        )
+    }
+
+    /// Encode as a full VESC payload (`[36, 101, 25, ...]`) into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
+    pub fn encode_vesc_payload_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        encode_vesc_payload_from_app_data(self.encoded_app_data_len(), out, |app_data| {
+            self.encode_app_data_into(app_data)
+        })
     }
 
     /// Encode as a sealed short VESC frame into `out`.
@@ -916,26 +1113,9 @@ impl LcmLightInfo {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
     pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let app_data_len = self.encoded_body_len().saturating_add(3);
-        let required = SHORT_FRAME_OVERHEAD.saturating_add(app_data_len);
-        check_capacity(required, out.len())?;
-        let Some(payload) = out.get_mut(2..required.saturating_sub(3)) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        if let Some(first) = payload.first_mut() {
-            *first = COMM_CUSTOM_APP_DATA;
-        }
-        let Some(app_data) = payload.get_mut(1..) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let _ = self.encode_app_data_into(app_data)?;
-        seal_frame_with_app_data(out, app_data_len)
+        encode_frame_from_vesc_payload(self.encoded_len(), out, |payload| {
+            self.encode_vesc_payload_into(payload)
+        })
     }
 
     /// Decode the bytes following `[101, 25]` (`lcm_light_info_response`).
@@ -1113,6 +1293,19 @@ impl<'a> LcmLightCtrl<'a> {
     }
 }
 
+/// Write ESC callback bytes starting with `[101, 25]`. The firmware supplies
+/// `COMM_CUSTOM_APP_DATA` when it transmits the reply.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::BufferTooSmall`] without modifying a short destination.
+pub fn encode_lcm_light_info_app_data(
+    info: LcmLightInfo,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    info.encode_app_data_into(out)
+}
+
 /// Decoded `COMMAND_LCM_DEVICE_INFO` (`27`) reply body (after `[101, 27]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LcmDeviceInfo<'a> {
@@ -1121,6 +1314,104 @@ pub struct LcmDeviceInfo<'a> {
 }
 
 impl<'a> LcmDeviceInfo<'a> {
+    #[inline]
+    fn checked_name(self) -> Result<&'a [u8], EncodeError> {
+        let trimmed = crate::trim_nul(self.name_bytes);
+        if trimmed.len() >= MAX_LCM_NAME_LENGTH {
+            return Err(EncodeError::InvalidName);
+        }
+        Ok(trimmed)
+    }
+
+    #[inline]
+    const fn body_len_for_trimmed(trimmed: &[u8]) -> usize {
+        if trimmed.is_empty() {
+            0
+        } else {
+            trimmed.len().saturating_add(1)
+        }
+    }
+
+    /// Encode the body following `[101, 27]` into `out`.
+    ///
+    /// Empty `name_bytes` (or leading NUL) encodes the empty disabled/unset body (`0` bytes).
+    /// Non-empty names are trimmed at the first NUL and emitted with one trailing NUL
+    /// terminator (`len + 1` bytes, max [`MAX_LCM_NAME_LENGTH`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidName`] when the trimmed name is
+    /// `>= MAX_LCM_NAME_LENGTH` bytes (leaving no room for the NUL terminator), or
+    /// [`EncodeError::BufferTooSmall`] without modifying `out`.
+    pub fn encode_body_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let trimmed = self.checked_name()?;
+        let required = Self::body_len_for_trimmed(trimmed);
+        check_capacity(required, out.len())?;
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let mut w = BeWriter::new(out);
+        let _ = w.write_bytes(trimmed);
+        let _ = w.write_u8(0);
+        Ok(w.written())
+    }
+
+    /// Encode as a `COMM_CUSTOM_APP_DATA` payload (`[101, 27, ...]`) into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidName`] or [`EncodeError::BufferTooSmall`]
+    /// without modifying `out`.
+    pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let trimmed = self.checked_name()?;
+        encode_app_data_from_body(
+            LCM_DEVICE_INFO_APP_HEADER,
+            Self::body_len_for_trimmed(trimmed),
+            out,
+            |body| {
+                if trimmed.is_empty() {
+                    return Ok(0);
+                }
+                let mut w = BeWriter::new(body);
+                let _ = w.write_bytes(trimmed);
+                let _ = w.write_u8(0);
+                Ok(w.written())
+            },
+        )
+    }
+
+    /// Encode as a full VESC payload (`[36, 101, 27, ...]`) into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidName`] or [`EncodeError::BufferTooSmall`]
+    /// without modifying `out`.
+    pub fn encode_vesc_payload_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let trimmed = self.checked_name()?;
+        let app_data_len = LCM_DEVICE_INFO_APP_HEADER
+            .len()
+            .saturating_add(Self::body_len_for_trimmed(trimmed));
+        encode_vesc_payload_from_app_data(app_data_len, out, |app_data| {
+            self.encode_app_data_into(app_data)
+        })
+    }
+
+    /// Encode as a sealed short VESC frame into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidName`] or [`EncodeError::BufferTooSmall`]
+    /// without modifying `out`.
+    pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let trimmed = self.checked_name()?;
+        let vesc_len = LCM_DEVICE_INFO_HEADER
+            .len()
+            .saturating_add(Self::body_len_for_trimmed(trimmed));
+        encode_frame_from_vesc_payload(vesc_len, out, |payload| {
+            self.encode_vesc_payload_into(payload)
+        })
+    }
+
     /// Decode the bytes following `[101, 27]` (`lcm_device_info_response`).
     ///
     /// Returns an empty slice when LCM is disabled or has not reported a name yet.
@@ -1132,11 +1423,212 @@ impl<'a> LcmDeviceInfo<'a> {
         }
     }
 
+    /// Alias for [`Self::decode`].
+    #[inline]
+    #[must_use]
+    pub fn decode_body(after_cmd: &'a [u8]) -> Self {
+        Self::decode(after_cmd)
+    }
+
+    /// Decode from a `COMM_CUSTOM_APP_DATA` payload (`[101, 27, ...]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Header`] if `payload` does not start with `[101, 27]`.
+    #[inline]
+    pub fn decode_app_data(payload: &'a [u8]) -> Result<Self, DecodeError> {
+        Ok(Self::decode_body(decode_app_data_header(
+            payload,
+            Command::LcmDeviceInfo,
+        )?))
+    }
+
+    /// Decode from a full VESC payload (`[36, 101, 27, ...]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Header`] if `payload` does not start with `[36, 101, 27]`.
+    #[inline]
+    pub fn decode_vesc_payload(payload: &'a [u8]) -> Result<Self, DecodeError> {
+        Ok(Self::decode_body(decode_vesc_payload_header(
+            payload,
+            Command::LcmDeviceInfo,
+        )?))
+    }
+
     /// Borrow the firmware identifier as UTF-8 if valid.
     #[must_use]
     pub fn as_str(&self) -> Option<&'a str> {
         core::str::from_utf8(self.name_bytes).ok()
     }
+}
+
+/// Write ESC callback bytes starting with `[101, 27]`. The firmware supplies
+/// `COMM_CUSTOM_APP_DATA` when it transmits the reply.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::InvalidName`] when the trimmed name exceeds 19 bytes, or
+/// [`EncodeError::BufferTooSmall`] without modifying a short destination.
+pub fn encode_lcm_device_info_app_data(
+    info: LcmDeviceInfo<'_>,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    info.encode_app_data_into(out)
+}
+
+/// Decoded `COMMAND_LCM_GET_BATTERY` (`29`) reply body (after `[101, 29]`).
+///
+/// Matches Refloat's `lcm_get_battery_response()` (`[101, 29]` when disabled,
+/// `[101, 29, float32_auto(fraction)]` when enabled). Non-finite floats pass
+/// through [`float32_auto_bits`] verbatim (matching `float-out-boy`); note that
+/// upstream Refloat C has undefined behavior on non-finite input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LcmGetBattery {
+    /// External light module mode is disabled (`[]`).
+    Disabled,
+    /// External light module mode is enabled with `float32_auto` battery fraction.
+    Active(f32),
+}
+
+impl LcmGetBattery {
+    /// Encoded body length following `[101, 29]` (`0` for disabled, `4` for active).
+    #[inline]
+    #[must_use]
+    pub const fn encoded_body_len(self) -> usize {
+        match self {
+            Self::Disabled => 0,
+            Self::Active(_) => 4,
+        }
+    }
+
+    /// Exact ESC callback payload length including `[101, 29]` (`2` for disabled, `6` for active).
+    #[inline]
+    #[must_use]
+    pub const fn encoded_app_data_len(self) -> usize {
+        LCM_GET_BATTERY_APP_HEADER
+            .len()
+            .saturating_add(self.encoded_body_len())
+    }
+
+    /// Exact full VESC payload length including `[36, 101, 29]` (`3` for disabled, `7` for active).
+    #[inline]
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        LCM_GET_BATTERY_HEADER
+            .len()
+            .saturating_add(self.encoded_body_len())
+    }
+
+    /// Exact encoded byte length of a sealed short VESC frame (`8` for disabled, `12` for active).
+    #[inline]
+    #[must_use]
+    pub const fn encoded_frame_len(self) -> usize {
+        SHORT_FRAME_OVERHEAD.saturating_add(self.encoded_len())
+    }
+
+    /// Encode the body following `[101, 29]` into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
+    pub fn encode_body_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let required = self.encoded_body_len();
+        check_capacity(required, out.len())?;
+        match self {
+            Self::Disabled => Ok(0),
+            Self::Active(fraction) => {
+                let mut w = BeWriter::new(out);
+                let _ = w.write_u32(float32_auto_bits(fraction));
+                Ok(w.written())
+            }
+        }
+    }
+
+    /// Encode as a `COMM_CUSTOM_APP_DATA` payload (`[101, 29, ...]`) into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
+    pub fn encode_app_data(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        encode_app_data_from_body(
+            LCM_GET_BATTERY_APP_HEADER,
+            self.encoded_body_len(),
+            out,
+            |body| self.encode_body_into(body),
+        )
+    }
+
+    /// Encode as a full VESC payload (`[36, 101, 29, ...]`) into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
+    pub fn encode_vesc_payload(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        encode_vesc_payload_from_app_data(self.encoded_app_data_len(), out, |app_data| {
+            self.encode_app_data(app_data)
+        })
+    }
+
+    /// Encode as a sealed short VESC frame into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
+    pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        encode_frame_from_vesc_payload(self.encoded_len(), out, |payload| {
+            self.encode_vesc_payload(payload)
+        })
+    }
+
+    /// Decode the bytes following `[101, 29]` (`lcm_get_battery_response`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Length`] when `after_cmd` is neither empty (`0` bytes)
+    /// nor a single `float32_auto` (`4` bytes).
+    pub fn decode_body(after_cmd: &[u8]) -> Result<Self, DecodeError> {
+        match after_cmd {
+            [] => Ok(Self::Disabled),
+            &[b0, b1, b2, b3] => Ok(Self::Active(
+                read_float32_auto(&[b0, b1, b2, b3], &mut 0).unwrap_or(0.0),
+            )),
+            _ => Err(DecodeError::Length),
+        }
+    }
+
+    /// Decode from a `COMM_CUSTOM_APP_DATA` payload (`[101, 29, ...]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Header`] or [`DecodeError::Length`].
+    #[inline]
+    pub fn decode_app_data(payload: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode_body(decode_app_data_header(payload, Command::LcmGetBattery)?)
+    }
+
+    /// Decode from a full VESC payload (`[36, 101, 29, ...]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Header`] or [`DecodeError::Length`].
+    #[inline]
+    pub fn decode_vesc_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode_body(decode_vesc_payload_header(payload, Command::LcmGetBattery)?)
+    }
+}
+
+/// Write ESC callback bytes starting with `[101, 29]`. The firmware supplies
+/// `COMM_CUSTOM_APP_DATA` when it transmits the reply.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::BufferTooSmall`] without modifying a short destination.
+pub fn encode_lcm_get_battery_app_data(
+    reply: LcmGetBattery,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    reply.encode_app_data(out)
 }
 
 /// Decoded `COMMAND_CHARGING_STATE` (`28`) payload.

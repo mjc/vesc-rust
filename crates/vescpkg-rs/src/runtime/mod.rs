@@ -5,9 +5,7 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 #[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::AtomicPtr;
-#[cfg(target_arch = "arm")]
-use core::sync::atomic::AtomicU32;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering, fence};
 
 /// Maximum number of package runtime generations retained as `STOPPED`
 /// tombstones in one host loader slot fixture within a single `LispBM` session.
@@ -110,16 +108,20 @@ use firmware::firmware_runtime_header_from_untyped;
 #[cfg(target_arch = "arm")]
 use firmware::update_firmware_callbacks;
 #[cfg(any(test, target_arch = "arm"))]
-use firmware::{FirmwareRuntimePayload, firmware_runtime_header_from_handle};
+use firmware::{
+    FirmwareRuntimePayload, FirmwareRuntimePayloadWithShared, firmware_runtime_header_from_handle,
+};
 #[cfg(test)]
 use firmware::{
     aligned_block_raw, aligned_block_size, allocate_and_install_firmware_runtime_with,
+    allocate_and_install_firmware_runtime_with_shared_with, drop_and_free_aligned_with,
     drop_and_free_firmware_payload_with,
 };
 #[cfg(target_arch = "arm")]
 pub(crate) use firmware::{
-    allocate_and_install_firmware_runtime, disable_firmware_runtime_callback_dispatch,
-    drop_and_free_firmware_payload, firmware_runtime_gpio_leases,
+    allocate_and_install_firmware_runtime, allocate_and_install_firmware_runtime_with_shared,
+    disable_firmware_runtime_callback_dispatch, drop_and_free_firmware_payload,
+    drop_and_free_firmware_payload_with_shared, firmware_runtime_gpio_leases,
     firmware_runtime_untyped_data_recorder_claimed, firmware_runtime_untyped_gpio_leases,
     reset_firmware_runtime_gpio_leases,
 };
@@ -216,6 +218,10 @@ impl RuntimeLifecycle {
         }
     }
 
+    fn is_running(&self) -> bool {
+        self.load_phase() == LifecyclePhase::Running
+    }
+
     #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
     fn try_claim_for_install(&self) -> bool {
         let phase = self.load_phase();
@@ -269,6 +275,9 @@ impl RuntimeLifecycle {
             return false;
         }
         self.active.fetch_add(1, Ordering::AcqRel);
+        // Pair with begin_stop's SeqCst fence so admission cannot observe the
+        // pre-Stopping phase while drain_active observes active == 0.
+        fence(Ordering::SeqCst);
         if self.is_admitting() {
             true
         } else {
@@ -284,6 +293,27 @@ impl RuntimeLifecycle {
 
     fn enter(&self) -> Option<LifecycleEntry<'_>> {
         self.try_enter_raw()
+            .then(|| LifecycleEntry { lifecycle: self })
+    }
+
+    fn try_enter_running_raw(&self) -> bool {
+        if !self.is_running() {
+            return false;
+        }
+        self.active.fetch_add(1, Ordering::AcqRel);
+        // Pair with begin_stop's SeqCst fence so lock-free shared-state
+        // admission cannot pass while drain_active observes active == 0.
+        fence(Ordering::SeqCst);
+        if self.is_running() {
+            true
+        } else {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            false
+        }
+    }
+
+    fn enter_running(&self) -> Option<LifecycleEntry<'_>> {
+        self.try_enter_running_raw()
             .then(|| LifecycleEntry { lifecycle: self })
     }
 
@@ -308,6 +338,9 @@ impl RuntimeLifecycle {
                 )
                 .is_ok()
             {
+                // Pair with try_enter_*'s SeqCst fence so drain_active cannot
+                // observe active == 0 while an admission observes pre-Stopping.
+                fence(Ordering::SeqCst);
                 return true;
             }
         }
@@ -333,6 +366,7 @@ impl RuntimeLifecycle {
 struct RuntimeSlot<T> {
     lifecycle: RuntimeLifecycle,
     state: AtomicPtr<T>,
+    shared: AtomicPtr<()>,
     meta: RuntimePayloadMeta,
 }
 
@@ -342,6 +376,7 @@ impl<T> RuntimeSlot<T> {
         Self {
             lifecycle: RuntimeLifecycle::new_empty(),
             state: AtomicPtr::new(core::ptr::null_mut()),
+            shared: AtomicPtr::new(core::ptr::null_mut()),
             meta: RuntimePayloadMeta::new_const(),
         }
     }
@@ -391,6 +426,24 @@ pub trait PackageRuntimeState: Sized + Send + 'static {
     fn stop(&mut self) -> PackageStopDisposition {
         PackageStopDisposition::Drop
     }
+}
+
+/// Opt-in extension of [`PackageRuntimeState`] providing a lock-free shared
+/// domain stored alongside `Self` inside the runtime payload.
+///
+/// While the package lifecycle is in the `Running` phase (after
+/// `finish_start(true)` and before `begin_stop()`), callbacks and threads may
+/// borrow `&Self::Shared` via `with_shared_state` without acquiring
+/// `state_lock`. The runtime never exposes `&mut Self::Shared` after startup
+/// finishes; `Self::Shared` is dropped (or retained) alongside `Self` during
+/// package stop after every active lifecycle guard drains to zero.
+///
+/// Use this to split disjoint atomics or [`crate::FirmwareMutex`] domains out
+/// from behind `state_lock`.
+pub trait SharedPackageRuntimeState: PackageRuntimeState {
+    /// Immutable-reference shared state domain (for example atomics or
+    /// disjoint [`crate::FirmwareMutex`] values).
+    type Shared: Send + Sync + 'static;
 }
 
 static UNIT_PACKAGE_STATE: PackageStateStore<()> = PackageStateStore::new();
@@ -458,7 +511,10 @@ enum PackageStateSessionInner<'a, T: Send + 'static> {
         _entry: LifecycleEntry<'a>,
     },
     #[cfg(any(test, feature = "test-support"))]
-    Direct(&'a mut T),
+    Direct {
+        state: &'a mut T,
+        shared: Option<NonNull<()>>,
+    },
 }
 
 #[cfg(not(target_arch = "arm"))]
@@ -474,13 +530,26 @@ pub(crate) struct PackageStateSession<'a, T: Send + 'static> {
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 impl<'a, T: Send + 'static> PackageStateSession<'a, T> {
     pub(crate) fn direct(state: &'a mut T) -> Self {
-        Self(PackageStateSessionInner::Direct(state))
+        Self(PackageStateSessionInner::Direct {
+            state,
+            shared: None,
+        })
+    }
+
+    pub(crate) fn direct_with_shared(state: &'a mut T, shared: &'a T::Shared) -> Self
+    where
+        T: SharedPackageRuntimeState,
+    {
+        Self(PackageStateSessionInner::Direct {
+            state,
+            shared: Some(NonNull::from(shared).cast()),
+        })
     }
 }
 
 impl<T: Send + 'static> PackageStateSession<'_, T> {
     #[cfg(target_arch = "arm")]
-    pub(crate) fn gpio_leases(&self) -> &'static AtomicU32 {
+    pub(crate) fn gpio_leases(&self) -> &'static crate::sync::AtomicBitmask {
         &self.entry.header.gpio_leases
     }
 
@@ -496,7 +565,7 @@ impl<T: Send + 'static> PackageStateSession<'_, T> {
                 operation(unsafe { state.as_ref() })
             }
             #[cfg(any(test, feature = "test-support"))]
-            PackageStateSessionInner::Direct(state) => operation(&**state),
+            PackageStateSessionInner::Direct { state, .. } => operation(&**state),
         }
         #[cfg(target_arch = "arm")]
         {
@@ -523,7 +592,7 @@ impl<T: Send + 'static> PackageStateSession<'_, T> {
                 operation(unsafe { state.as_mut() })
             }
             #[cfg(any(test, feature = "test-support"))]
-            PackageStateSessionInner::Direct(state) => operation(&mut **state),
+            PackageStateSessionInner::Direct { state, .. } => operation(&mut **state),
         }
         #[cfg(target_arch = "arm")]
         {
@@ -534,6 +603,46 @@ impl<T: Send + 'static> PackageStateSession<'_, T> {
             let payload = unsafe { &*payload.cast::<FirmwareRuntimePayload<T>>() };
             // SAFETY: `self.entry` keeps `payload` live and `_borrow` serializes mutable access.
             operation(unsafe { &mut *payload.state.get() })
+        }
+    }
+
+    pub(crate) fn with_shared_state<R>(
+        &self,
+        operation: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        #[cfg(not(target_arch = "arm"))]
+        match &self.0 {
+            PackageStateSessionInner::Installed { store, .. } => {
+                if !store.slot.lifecycle.is_running() {
+                    return None;
+                }
+                let shared = NonNull::new(store.slot.shared.load(Ordering::Acquire))?;
+                // SAFETY: `_entry` keeps the `HostSharedAllocation<T, T::Shared>`
+                // live until after `drain_active()`. `store.slot.shared` points
+                // strictly to its `shared` field, which is disjoint from `state`
+                // and is never borrowed mutably after startup finishes.
+                Some(operation(unsafe { shared.cast::<T::Shared>().as_ref() }))
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            PackageStateSessionInner::Direct { shared, .. } => {
+                let shared = (*shared)?;
+                // SAFETY: `direct_with_shared` requires `shared: &'a T::Shared`,
+                // so it stays valid and immutably aliased for the session lifetime `'a`.
+                Some(operation(unsafe { shared.cast::<T::Shared>().as_ref() }))
+            }
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            if !self.entry.header.lifecycle.is_running() {
+                return None;
+            }
+            // SAFETY: `self.entry` holds a live `FirmwareLifecycleEntry` keeping
+            // the payload live until after `drain_active()`, and `begin_callback`
+            // verified `self.entry.header.state_type == TypeId::of::<T>()`.
+            unsafe { self.entry.header.with_shared_ref::<T, R>(operation) }
         }
     }
 }
@@ -604,6 +713,30 @@ impl<'a, T: Send + 'static> PackageStateAccess<'a, T> {
         #[cfg(target_arch = "arm")]
         {
             PackageStateStore::<T>::with_expected_mut(expected, f)
+        }
+    }
+
+    /// Run `f` with lock-free shared access to `T::Shared` without acquiring
+    /// `state_lock`.
+    ///
+    /// Returns `None` before startup finishes (`finish_start(true)`), after stop
+    /// begins, or when state was installed without a shared slot.
+    #[must_use]
+    pub fn with_shared_state<R>(
+        &self,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        let expected = self.expected_state()?;
+        #[cfg(not(target_arch = "arm"))]
+        {
+            self.runtime.with_expected_shared(expected, f)
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            PackageStateStore::<T>::with_expected_shared(expected, f)
         }
     }
 
@@ -690,6 +823,29 @@ impl<T: Send + 'static> PackageStateStore<T> {
         self.slot
             .state
             .store(core::ptr::from_mut(state), Ordering::Release);
+        self.slot
+            .shared
+            .store(core::ptr::null_mut(), Ordering::Release);
+        self.slot.lifecycle.publish_installing();
+        true
+    }
+
+    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+    pub(crate) unsafe fn install_owned_with_shared(
+        &self,
+        state: NonNull<T>,
+        shared: NonNull<T::Shared>,
+    ) -> bool
+    where
+        T: SharedPackageRuntimeState,
+    {
+        if !self.slot.lifecycle.try_claim_for_install() {
+            return false;
+        }
+        self.slot.state.store(state.as_ptr(), Ordering::Release);
+        self.slot
+            .shared
+            .store(shared.as_ptr().cast(), Ordering::Release);
         self.slot.lifecycle.publish_installing();
         true
     }
@@ -860,6 +1016,9 @@ impl<T: Send + 'static> PackageStateStore<T> {
         self.slot
             .state
             .store(core::ptr::null_mut(), Ordering::Release);
+        self.slot
+            .shared
+            .store(core::ptr::null_mut(), Ordering::Release);
         drop(borrow);
         self.slot.lifecycle.mark_stopped();
     }
@@ -872,6 +1031,19 @@ impl<T: Send + 'static> PackageStateStore<T> {
         // as the reload tombstone for the lifetime of the firmware process.
         let header = unsafe { firmware_runtime_header_from_handle(handle) }?;
         header.finish_stop_and_take_payload::<T>()
+    }
+
+    #[cfg(target_arch = "arm")]
+    pub(crate) fn finish_stop_and_take_payload_with_shared(
+        handle: NonNull<T>,
+    ) -> Option<NonNull<FirmwareRuntimePayloadWithShared<T, T::Shared>>>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        // SAFETY: stop receives the exact `FirmwareRuntimeHeader` pointer retained
+        // as the reload tombstone for the lifetime of the firmware process.
+        let header = unsafe { firmware_runtime_header_from_handle(handle) }?;
+        header.finish_stop_and_take_payload_with_shared::<T>()
     }
 
     /// Whether startup has installed state.
@@ -893,6 +1065,62 @@ impl<T: Send + 'static> PackageStateStore<T> {
     #[cfg(not(target_arch = "arm"))]
     pub fn with_mut<R>(&mut self, f: impl for<'state> FnOnce(&'state mut T) -> R) -> Option<R> {
         self.with_expected_mut(ExpectedState::Any, f)
+    }
+
+    /// Run `f` with lock-free shared access to `T::Shared` without acquiring
+    /// `state_lock`.
+    ///
+    /// Returns `None` before startup finishes (`finish_start(true)`), after stop
+    /// begins, or when state was installed without a shared slot.
+    #[must_use]
+    #[cfg(not(target_arch = "arm"))]
+    pub fn with_shared_state<R>(
+        &self,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        self.with_expected_shared(ExpectedState::Any, f)
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    pub(crate) fn with_expected_shared<R>(
+        &self,
+        expected: ExpectedState<T>,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        let _entry = self.slot.lifecycle.enter_running()?;
+        let state = NonNull::new(self.slot.state.load(Ordering::Acquire))?;
+        match expected {
+            ExpectedState::Any => {}
+            ExpectedState::Exact(expected) if expected == state => {}
+            ExpectedState::Exact(_) => return None,
+        }
+        let shared = NonNull::new(self.slot.shared.load(Ordering::Acquire))?;
+        // SAFETY: `_entry` keeps the `HostSharedAllocation<T, T::Shared>` live
+        // until after `drain_active()`. `self.slot.shared` points strictly to
+        // its `shared` field, which is disjoint from `state` and is never
+        // borrowed mutably after startup finishes.
+        Some(f(unsafe { shared.cast::<T::Shared>().as_ref() }))
+    }
+
+    #[cfg(target_arch = "arm")]
+    pub(crate) fn with_expected_shared<R>(
+        expected: ExpectedState<T>,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        let header = Self::running_firmware_header(expected)?;
+        let _entry = header.lifecycle.enter_running()?;
+        // SAFETY: `running_firmware_header` verified `state_type == TypeId::of::<T>()`
+        // and `_entry` keeps the payload live until after `drain_active()`.
+        unsafe { header.with_shared_ref::<T, R>(f) }
     }
 
     #[cfg(not(target_arch = "arm"))]
@@ -933,6 +1161,43 @@ impl<T: Send + 'static> PackageStateStore<T> {
         let (_guard, payload) = Self::acquire_expected_payload(expected)?;
         // SAFETY: `_guard` keeps `payload.state` live and serialized.
         Some(f(unsafe { &*payload.state.get() }))
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    pub(crate) unsafe fn with_startup_shared_state<R>(
+        &self,
+        state: NonNull<T>,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        if NonNull::new(self.slot.state.load(Ordering::Acquire)) != Some(state) {
+            return None;
+        }
+        let shared = NonNull::new(self.slot.shared.load(Ordering::Acquire))?;
+        // SAFETY: the caller holds the startup `active = 1` lifecycle guard for
+        // `state`, keeping the `HostSharedAllocation<T, T::Shared>` live until
+        // after `drain_active()`. `shared` is disjoint from `state` and is never
+        // borrowed mutably after startup installation.
+        Some(f(unsafe { shared.cast::<T::Shared>().as_ref() }))
+    }
+
+    #[cfg(target_arch = "arm")]
+    pub(crate) unsafe fn with_startup_shared_state<R>(
+        handle: NonNull<T>,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: SharedPackageRuntimeState,
+    {
+        // SAFETY: `handle` is the live `FirmwareRuntimeHeader` allocated by
+        // `allocate_and_install_firmware_runtime_with_shared::<T>` whose startup
+        // hold keeps its payload allocated and initialized for startup.
+        let header = unsafe { handle.cast::<FirmwareRuntimeHeader>().as_ref() };
+        // SAFETY: the startup hold guarantees the payload stays live for `f`,
+        // and `header.state_type == TypeId::of::<T>()` holds by construction.
+        unsafe { header.with_shared_ref::<T, R>(f) }
     }
 
     #[cfg(not(target_arch = "arm"))]

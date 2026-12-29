@@ -9,7 +9,7 @@
     overlays = [(import inputs.rust-overlay)];
   };
   rustToolchain = rustPkgs.rust-bin.stable."1.101.0".default.override {
-    targets = ["thumbv7em-none-eabihf"];
+    targets = ["thumbv7em-none-eabihf" "thumbv6m-none-eabi"];
     extensions = ["llvm-tools-preview" "rust-src"];
   };
   xtasks = {
@@ -21,6 +21,7 @@
     clippy-pedantic = "Run clippy::pedantic across core crates and examples";
     vescpkg-rs-sys-target-check = "Verify vescpkg-rs-sys zero normal deps and thumbv7em check";
     thumb-dispatch-smoke = "Lower thumbv7em bitcode and verify VescIf dispatch offsets";
+    thumbv6m-check = "Check portable protocol/unit crates on thumbv6m-none-eabi and audit forbidden symbols";
     arm-gates = "Run ARM target checks, Thumb smoke, and representative package builds";
     safe-example-check = "Verify safe examples forbid/deny unsafe and avoid vescpkg-rs-sys";
     fob-elf-audit = "Run pure-Rust Float Out Boy ARM ELF section and builtin audit";
@@ -45,7 +46,7 @@ in {
     git
     libclang.lib
     pkg-config
-  ] ++ [rustToolchain];
+  ] ++ [rustToolchain] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.dbus.dev];
 
   env.CARGO_TARGET_DIR = "${config.devenv.root}/target/devenv-rust-1.101.0";
   env.LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";

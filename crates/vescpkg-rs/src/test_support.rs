@@ -272,6 +272,20 @@ impl<P: crate::VescPackage> TestPackage<P> {
             .with_expected_mut(crate::runtime::ExpectedState::Any, f)
     }
 
+    /// Run a read-only lock-free closure against the installed shared package
+    /// state while the runtime is in `Running`.
+    pub fn with_shared_state<R>(
+        &self,
+        f: impl for<'shared> FnOnce(
+            &'shared <P::State as crate::SharedPackageRuntimeState>::Shared,
+        ) -> R,
+    ) -> Option<R>
+    where
+        P::State: crate::SharedPackageRuntimeState,
+    {
+        <P::State as crate::PackageRuntimeState>::runtime_store().with_shared_state(f)
+    }
+
     /// Invoke a production [`crate::AppDataHandler`] against the installed package state.
     #[must_use]
     pub fn app_data<H>(&self, packet: &[u8]) -> Option<TestAppDataOutcome>
@@ -527,6 +541,17 @@ impl<'a, S: crate::PackageRuntimeState> TestCallbackContext<'a, S> {
     pub fn new(state: &'a mut S) -> Self {
         Self {
             context: crate::StatefulCallbackContext::for_test(state),
+        }
+    }
+
+    /// Wrap borrowed package state and lock-free shared state for direct callback invocation.
+    #[must_use]
+    pub fn new_with_shared(state: &'a mut S, shared: &'a S::Shared) -> Self
+    where
+        S: crate::SharedPackageRuntimeState,
+    {
+        Self {
+            context: crate::StatefulCallbackContext::for_test_with_shared(state, shared),
         }
     }
 

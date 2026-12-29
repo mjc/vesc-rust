@@ -121,7 +121,7 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
     let telemetry = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     let mut local = super::MainLoopLocalState::for_state(&state);
     let mut write = super::ConfigSlot::empty();
-    let (outcome, _) = super::prepare_main_thread_state_tick(
+    let (outcome, _, _) = super::prepare_main_thread_state_tick(
         &mut state,
         &mut local,
         *firmware.firmware(),
@@ -294,7 +294,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     let mut local = super::MainLoopLocalState::for_state(&state);
 
-    let outcome = super::prepare_main_thread_state_tick(
+    let (outcome, command, _) = super::prepare_main_thread_state_tick(
         &mut state,
         &mut local,
         *firmware.firmware(),
@@ -311,7 +311,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     );
 
     assert_eq!(firmware.foc_tone_command_count(), 0);
-    let (super::MainThreadTickOutcome::Finished(_), Some(command)) = outcome else {
+    let (super::MainThreadTickOutcome::Finished(_), Some(command)) = (outcome, command) else {
         panic!("expected finished tick with deferred haptic audio command");
     };
     command.apply(firmware.audio());
@@ -766,7 +766,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
     let mut paints = 0;
     let mut painted = [0; 4];
 
-    let snapshot =
+    let (snapshot, _) =
         prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0 / 30.0, |renderer| {
         paints += 1;
@@ -912,4 +912,105 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert!(fw.last_digital_write().is_some());
+}
+
+#[test]
+fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    assert_eq!(
+        pkg.with_state(FloatOutBoyPackageState::startup_configured),
+        Some(false)
+    );
+    let signal = pkg
+        .with_shared_state(crate::package::FloatOutBoySharedState::clone_startup_signal)
+        .expect("shared state");
+    assert!(
+        signal.is_present(),
+        "startup semaphore installed before threads spawn"
+    );
+    assert_eq!(fw.semaphore_signal_count(), 0);
+
+    // Exercise the bounded wait path with a semaphore signal completing startup.
+    let mut main = None;
+    let ready = signal.wait_until(&fw.threads(), super::AUX_STARTUP_WAIT_TIMEOUT, || {
+        if main.is_none() {
+            main = Some(
+                pkg.worker::<super::FloatOutBoyMainWorker>()
+                    .expect("main worker"),
+            );
+        }
+        pkg.with_state(FloatOutBoyPackageState::startup_configured)
+    });
+    assert_eq!(ready, Some(true));
+    assert_eq!(
+        fw.semaphore_timed_wait_ticks(),
+        Some(super::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
+    );
+    assert_eq!(fw.semaphore_signal_count(), 1);
+    assert_eq!(fw.thread_sleep_count(), 0);
+
+    let aux = pkg.worker::<super::FloatOutBoyAuxWorker>();
+    assert!(aux.is_some());
+    assert_eq!(fw.thread_sleep_count(), 0);
+    assert_eq!(fw.thread_priority_change_count(), 1);
+    assert_eq!(fw.semaphore_free_count(), 0);
+    assert!(pkg.stop());
+    assert_eq!(fw.semaphore_free_count(), 1);
+}
+
+#[test]
+fn aux_startup_returns_none_when_terminated_without_hanging() {
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    fw.fail_semaphore_timeout();
+    fw.terminate_threads_after_checks(2);
+
+    assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());
+    assert_eq!(
+        fw.semaphore_timed_wait_ticks(),
+        Some(super::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
+    );
+    assert_eq!(fw.thread_sleep_count(), 0);
+    assert_eq!(fw.thread_priority_change_count(), 0);
+}
+
+#[test]
+fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    fw.fail_semaphore_creation();
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    assert!(
+        !pkg.with_shared_state(crate::package::FloatOutBoySharedState::clone_startup_signal)
+            .expect("shared state")
+            .is_present()
+    );
+
+    fw.terminate_threads_after_checks(2);
+    assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());
+    assert_eq!(fw.semaphore_timed_wait_ticks(), None);
+    assert_eq!(fw.thread_sleep_count(), 1);
+
+    fw.terminate_threads_after_checks(usize::MAX);
+    let mut checks = 0;
+    let ready = crate::package::state::StartupSignal::default().wait_until(
+        &fw.threads(),
+        super::AUX_STARTUP_WAIT_TIMEOUT,
+        || {
+            checks += 1;
+            Some(checks >= 2)
+        },
+    );
+    assert_eq!(ready, Some(true));
+    assert_eq!(fw.semaphore_timed_wait_ticks(), None);
+    assert_eq!(fw.thread_sleep_count(), 3);
 }

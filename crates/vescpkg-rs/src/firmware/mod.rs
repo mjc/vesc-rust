@@ -73,7 +73,7 @@ pub(crate) fn stop_handler_for_loader(info: &LibInfo, stop_handler: StopHandler)
 /// contexts lend it only for an explicit effect phase.
 pub struct FirmwareEffects {
     #[cfg(all(not(test), target_arch = "arm"))]
-    gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
     _private: (),
 }
 
@@ -89,7 +89,7 @@ impl FirmwareEffects {
 
     #[cfg(all(not(test), target_arch = "arm"))]
     pub(crate) fn with_gpio_leases<R>(
-        gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
         operation: impl for<'effects> FnOnce(&'effects Self) -> R,
     ) -> R {
         operation(&Self {
@@ -191,6 +191,17 @@ impl<'a, T: crate::PackageRuntimeState> StatefulCallbackContext<'a, T> {
         }
     }
 
+    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+    pub(crate) fn for_test_with_shared(state: &'a mut T, shared: &'a T::Shared) -> Self
+    where
+        T: crate::SharedPackageRuntimeState,
+    {
+        Self {
+            state: crate::runtime::PackageStateSession::direct_with_shared(state, shared),
+            state_phase_count: 0,
+        }
+    }
+
     /// Access firmware capabilities for this callback.
     #[must_use]
     pub fn firmware(&self) -> crate::Firmware {
@@ -231,6 +242,23 @@ impl<'a, T: crate::PackageRuntimeState> StatefulCallbackContext<'a, T> {
             self.state_phase_count += 1;
         }
         self.state.with_state_mut(operation)
+    }
+
+    /// Run a lock-free read-only closure against `T::Shared` without acquiring
+    /// `state_lock`.
+    ///
+    /// Returns `None` before startup finishes (`finish_start(true)`), after stop
+    /// begins, or when state was installed without a shared slot (including
+    /// direct `TestCallbackContext` fixtures).
+    #[must_use]
+    pub fn with_shared_state<R>(
+        &self,
+        operation: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: crate::SharedPackageRuntimeState,
+    {
+        self.state.with_shared_state(operation)
     }
 
     #[cfg(any(test, feature = "test-support"))]

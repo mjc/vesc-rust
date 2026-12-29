@@ -646,12 +646,12 @@ pub use packet::{PacketCodec, PacketError, PacketHandler, PacketRegistration};
 pub use plot::{FinitePlotPoint, GraphHandle, InitializedPlot, Plot, PlotError, SelectedGraph};
 pub use runtime::{
     MAX_RETAINED_TOMBSTONE_GENERATIONS, PackageRuntimeState, PackageStateAccess, PackageStateStore,
-    PackageStopDisposition,
+    PackageStopDisposition, SharedPackageRuntimeState,
 };
 pub use sample_rate_tracker::{
     SampleRateTracker, SampleRateTrackingPolicy, SampleRateTrackingPolicyError,
 };
-pub use sync::{FirmwareMutex, FirmwareSemaphore, SemaphoreWaitOutcome};
+pub use sync::{AtomicBitmask, AtomicFlag, FirmwareMutex, FirmwareSemaphore, SemaphoreWaitOutcome};
 pub use terminal::{
     StatefulTerminalHandler, StatefulTerminalRegistration, Terminal, TerminalArgs, TerminalError,
     TerminalHandler, TerminalRegistration,

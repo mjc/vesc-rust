@@ -101,6 +101,7 @@ pub(crate) use macros::{
 
 pub mod battery;
 pub mod electrical;
+pub mod fixed_point;
 pub mod gnss;
 pub mod mechanics;
 pub mod motion;
@@ -113,12 +114,15 @@ pub use electrical::{
     Current, DeciampCurrent, FluxLinkage, Inductance, MagneticFluxDensity, Power, Resistance,
     Voltage,
 };
+pub use fixed_point::{
+    div_rem_u16_by_10, div_u16_by_10, percent_floor_from_permille, scale_u8_by_tenths,
+};
 pub use gnss::{GnssCoordinateError, Height, Latitude, Longitude};
 pub use motion::{
     Acceleration, AccelerationG, Angle, AngularVelocity, Distance, PropulsionGain,
     PropulsionGainError, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2, Speed, TachometerSteps, Torque,
 };
-pub use ratio::{Percent, Ratio, SignedRatio};
+pub use ratio::{Percent, Ratio, SignedRatio, slew_toward_i8};
 pub use temperature::Temperature;
 pub use time::{
     Frequency, SYSTEM_TICK_RATE_HZ, SampleRate, SystemInstant, TickDuration, VescSeconds,

@@ -1,12 +1,11 @@
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
+#[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::AtomicBool;
-#[cfg(any(test, feature = "runtime-probe"))]
-use core::sync::atomic::AtomicU8;
-#[cfg(any(test, feature = "runtime-probe", target_arch = "arm"))]
-use core::sync::atomic::AtomicU32;
 #[cfg(any(test, feature = "runtime-probe", not(target_arch = "arm")))]
 use core::sync::atomic::Ordering;
+#[cfg(any(test, feature = "runtime-probe"))]
+use core::sync::atomic::{AtomicU8, AtomicU32};
 
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 use super::FirmwareRuntimeHeader;
@@ -159,6 +158,8 @@ pub(super) struct RuntimePayloadMeta {
     pub(super) threads: UnsafeCell<Option<crate::thread::ThreadGroup>>,
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
     pub(super) callbacks: UnsafeCell<CallbackRegistrations>,
+    #[cfg(any(test, target_arch = "arm"))]
+    pub(super) shared_installed: bool,
     #[cfg(all(target_arch = "arm", any(test, feature = "runtime-probe")))]
     pub(super) probe: RuntimeProbeState,
 }
@@ -174,6 +175,8 @@ impl RuntimePayloadMeta {
             threads: UnsafeCell::new(None),
             #[cfg(any(test, feature = "test-support"))]
             callbacks: UnsafeCell::new(CallbackRegistrations::new()),
+            #[cfg(test)]
+            shared_installed: false,
         }
     }
 
@@ -182,12 +185,13 @@ impl RuntimePayloadMeta {
     ///
     /// # Safety
     /// `dst` must point to writable, aligned storage for `RuntimePayloadMeta`.
-    pub(super) unsafe fn init_in_place(dst: *mut Self) {
+    pub(super) unsafe fn init_in_place(dst: *mut Self, shared_installed: bool) {
         // SAFETY: caller provides writable aligned storage for `RuntimePayloadMeta`.
         unsafe {
             (&raw mut (*dst).state_lock).write(RuntimeMutex::new());
             (&raw mut (*dst).threads).write(UnsafeCell::new(None));
             (&raw mut (*dst).callbacks).write(UnsafeCell::new(CallbackRegistrations::new()));
+            (&raw mut (*dst).shared_installed).write(shared_installed);
             #[cfg(all(target_arch = "arm", any(test, feature = "runtime-probe")))]
             RuntimeProbeState::init_in_place(&raw mut (*dst).probe);
         }
@@ -460,12 +464,12 @@ impl CallbackRecorder {
         Self(handle.cast())
     }
 
-    pub(crate) fn gpio_leases(self) -> Option<&'static AtomicU32> {
+    pub(crate) fn gpio_leases(self) -> Option<&'static crate::sync::AtomicBitmask> {
         // SAFETY: `CallbackRecorder::new` receives the live `FirmwareRuntimeHeader` pointer.
         unsafe { firmware_runtime_untyped_gpio_leases(self.0) }
     }
 
-    pub(crate) fn data_recorder_claimed(self) -> Option<&'static AtomicBool> {
+    pub(crate) fn data_recorder_claimed(self) -> Option<&'static crate::sync::AtomicFlag> {
         // SAFETY: `CallbackRecorder::new` receives the live `FirmwareRuntimeHeader` pointer.
         unsafe { firmware_runtime_untyped_data_recorder_claimed(self.0) }
     }

@@ -11,21 +11,29 @@ use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyFootpadState,
     FloatOutBoyMode, FloatOutBoyPacket, FloatOutBoyRideState, FloatOutBoyRunState, degrees,
 };
-use vescpkg_rs::{
-    Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext, VescMessage,
-};
+use vescpkg_rs::{Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext};
 
-use refloat_protocol::{MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH};
-const POLL_RESPONSE_CAPACITY: usize = LcmPollHeader::WIRE_LEN + MAX_LCM_PAYLOAD_LENGTH;
+use refloat_protocol::{
+    LCM_POLL_APP_HEADER, LcmBrightness, LcmDeviceInfo, LcmGetBattery, LcmLightInfo,
+    LcmPollTelemetry, LightsStatus, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, Percent,
+    encode_lcm_get_battery_app_data,
+};
+use vesc_protocol::buffer::saturating_round_f32_to_i16;
+
+const POLL_RESPONSE_CAPACITY: usize =
+    LcmPollTelemetry::WITH_BRIGHTNESS_LEN + MAX_LCM_PAYLOAD_LENGTH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) struct Brightness(u8);
+pub(in crate::package) struct Brightness(Percent);
 
 impl Brightness {
-    const ZERO: Self = Self(0);
+    const ZERO: Self = Self(Percent::MIN);
 
     const fn from_percent_clamped(percent: u8) -> Self {
-        Self(if percent > 100 { 100 } else { percent })
+        match Percent::try_new(percent) {
+            Some(value) => Self(value),
+            None => Self(Percent::MAX),
+        }
     }
 
     fn from_ratio_clamped(ratio: f32) -> Self {
@@ -35,6 +43,10 @@ impl Brightness {
     }
 
     const fn as_percent(self) -> u8 {
+        self.0.get()
+    }
+
+    const fn into_percent(self) -> Percent {
         self.0
     }
 }
@@ -62,24 +74,6 @@ impl LcmPayload {
     fn as_slice(&self) -> &[u8] {
         self.bytes.get(..self.size).unwrap_or(&[])
     }
-}
-
-#[derive(VescMessage)]
-#[vesc_message(prefix = [
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-    FloatOutBoyAppDataCommand::LcmPoll.id()
-])]
-struct LcmPollHeader {
-    state: u8,
-    firmware_fault: u8,
-    duty_or_pitch: u8,
-    #[vesc_message(scale = 1.0, wire = i16)]
-    electrical_speed_rpm: f32,
-    #[vesc_message(scale = 1.0, wire = i16)]
-    battery_current_amps: f32,
-    #[vesc_message(scale = 10.0, wire = i16)]
-    input_voltage_volts: f32,
-    brightness: [u8; 3],
 }
 
 fn nul_terminated_prefix(bytes: &[u8]) -> &[u8] {
@@ -193,6 +187,7 @@ impl LcmPollSnapshot {
         self,
         telemetry: &impl MotorTelemetry,
     ) -> FloatOutBoyPacket<POLL_RESPONSE_CAPACITY> {
+        let mut packet = FloatOutBoyPacket::new();
         let Self::Enabled {
             lights_off_when_lifted,
             brightness,
@@ -203,7 +198,8 @@ impl LcmPollSnapshot {
             pitch,
         } = self
         else {
-            return lcm_packet(FloatOutBoyAppDataCommand::LcmPoll);
+            packet.extend(&LCM_POLL_APP_HEADER);
+            return packet;
         };
 
         let mut state = ride_state.float_state_compat() & 0x0f;
@@ -222,26 +218,25 @@ impl LcmPollSnapshot {
             0
         };
 
-        let mut packet = FloatOutBoyPacket::new();
-        packet.extend(
-            &LcmPollHeader {
-                state,
-                firmware_fault: telemetry
-                    .firmware_fault()
-                    .active_and_wire_code()
-                    .1
-                    .wire_code(),
-                duty_or_pitch,
-                electrical_speed_rpm: telemetry
+        let (_, fault) = telemetry.firmware_fault().active_and_wire_code();
+        let header = LcmPollTelemetry {
+            flags: state,
+            fault: fault.wire_code(),
+            level: duty_or_pitch,
+            erpm: saturating_round_f32_to_i16(
+                telemetry
                     .electrical_speed()
                     .rpm()
                     .as_revolutions_per_minute(),
-                battery_current_amps: telemetry.battery_current_unfiltered().current().as_amps(),
-                input_voltage_volts: telemetry.input_voltage().voltage().as_volts(),
-                brightness: brightness.map(Brightness::as_percent),
-            }
-            .to_wire_bytes(),
-        );
+            ),
+            input_amps: saturating_round_f32_to_i16(
+                telemetry.battery_current_unfiltered().current().as_amps(),
+            ),
+            decivolts: saturating_round_f32_to_i16(
+                telemetry.input_voltage().voltage().as_volts() * 10.0,
+            ),
+        };
+        packet.extend(&header.with_brightness(brightness.map(Brightness::as_percent)));
         packet.extend(payload.as_slice());
         packet
     }
@@ -253,20 +248,29 @@ pub(in crate::package) fn light_info(
     context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let brightness = context.with_state(|state| {
-        state
-            .external_leds_enabled()
-            .then_some(state.lcm.brightness)
+    let info = context.with_state(|state| {
+        if state.external_leds_enabled() {
+            let [riding, idle, status] = state.lcm.brightness;
+            LcmLightInfo::External {
+                brightness: LcmBrightness::new(
+                    riding.into_percent(),
+                    idle.into_percent(),
+                    status.into_percent(),
+                ),
+            }
+        } else {
+            LcmLightInfo::Disabled
+        }
     });
-    let mut packet = lcm_packet::<12>(FloatOutBoyAppDataCommand::LcmLightInfo);
-    if let Some(channels) = brightness {
-        packet.push(3);
-        packet.extend(&channels.map(Brightness::as_percent));
-        packet.extend(&[0; 6]);
-    } else {
-        packet.push(0);
-    }
-    reply.write(packet.as_bytes()).is_ok()
+    let mut bytes = [0u8; 12];
+    let Ok(encoded_len) = info.encode_app_data_into(&mut bytes) else {
+        return false;
+    };
+    let len = match info {
+        LcmLightInfo::Disabled => encoded_len,
+        LcmLightInfo::External { .. } => bytes.len(),
+    };
+    reply.write(bytes.get(..len).unwrap_or(&[])).is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -275,9 +279,13 @@ pub(in crate::package) fn device_info(
     reply: &mut AppDataReply<'_>,
 ) -> bool {
     let name = context.with_state(|state| state.external_leds_enabled().then_some(state.lcm.name));
-    let mut packet = lcm_packet::<22>(FloatOutBoyAppDataCommand::LcmDeviceInfo);
+    let mut packet =
+        lcm_packet::<{ MAX_LCM_NAME_LENGTH + 2 }>(FloatOutBoyAppDataCommand::LcmDeviceInfo);
     if let Some(name) = name {
-        packet.extend(nul_terminated_prefix(&name));
+        let info = LcmDeviceInfo::decode(&name);
+        let name_len = info.name_bytes.len().min(MAX_LCM_NAME_LENGTH - 1);
+        packet.extend(info.name_bytes.get(..name_len).unwrap_or(&[]));
+        packet.push(0);
     }
     reply.write(packet.as_bytes()).is_ok()
 }
@@ -288,22 +296,27 @@ pub(in crate::package) fn battery(
     telemetry: &impl MotorTelemetry,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let mut packet = lcm_packet::<6>(FloatOutBoyAppDataCommand::LcmGetBattery);
-    if context.with_state(FloatOutBoyPackageState::external_leds_enabled) {
-        packet.push_float32_auto(telemetry.battery_level().as_fraction());
-    }
-    reply.write(packet.as_bytes()).is_ok()
+    let message = if context.with_state(FloatOutBoyPackageState::external_leds_enabled) {
+        LcmGetBattery::Active(telemetry.battery_level().as_fraction())
+    } else {
+        LcmGetBattery::Disabled
+    };
+    let mut bytes = [0u8; 6];
+    let Ok(len) = encode_lcm_get_battery_app_data(message, &mut bytes) else {
+        return false;
+    };
+    reply.write(bytes.get(..len).unwrap_or(&[])).is_ok()
 }
 
 pub(in crate::package) fn encode_lights_control_response(
     enabled: bool,
     headlights_enabled: bool,
 ) -> [u8; 3] {
-    [
-        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::LightsControl.id(),
-        u8::from(enabled) | (u8::from(headlights_enabled) << 1),
-    ]
+    LightsStatus {
+        enabled,
+        headlights_enabled,
+    }
+    .encode_app_data()
 }
 
 fn lcm_packet<const N: usize>(command: FloatOutBoyAppDataCommand) -> FloatOutBoyPacket<N> {

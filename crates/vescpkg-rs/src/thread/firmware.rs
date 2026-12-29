@@ -59,7 +59,7 @@ impl embedded_hal::delay::DelayNs for FirmwareThreadControl {
 #[derive(Clone, Copy)]
 pub struct Firmware {
     #[cfg(target_arch = "arm")]
-    gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
 }
 
 impl Firmware {
@@ -157,7 +157,7 @@ impl Firmware {
 
     #[cfg(target_arch = "arm")]
     pub(crate) fn from_gpio_leases(
-        gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
     ) -> Self {
         Self { gpio_leases }
     }
@@ -167,7 +167,7 @@ impl Firmware {
 pub struct StatelessThreadContext {
     threads: FirmwareThreadControl,
     #[cfg(target_arch = "arm")]
-    gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
 }
 
 impl StatelessThreadContext {
@@ -206,7 +206,7 @@ impl StatelessThreadContext {
     }
 
     pub(super) fn with_gpio_leases(
-        gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
     ) -> Self {
         #[cfg(not(target_arch = "arm"))]
         let _ = gpio_leases;
@@ -222,7 +222,7 @@ impl StatelessThreadContext {
 pub struct ThreadContext<S: PackageRuntimeState> {
     state: NonNull<S>,
     #[cfg(all(not(test), target_arch = "arm"))]
-    gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
 }
 
 impl<S: PackageRuntimeState> ThreadContext<S> {
@@ -241,7 +241,7 @@ impl<S: PackageRuntimeState> ThreadContext<S> {
     }
 
     #[cfg(test)]
-    pub(super) fn test(state: NonNull<S>) -> Self {
+    pub(crate) fn test(state: NonNull<S>) -> Self {
         Self { state }
     }
 
@@ -285,6 +285,30 @@ impl<S: PackageRuntimeState> ThreadContext<S> {
         #[cfg(target_arch = "arm")]
         {
             crate::PackageStateStore::<S>::with_expected_mut(expected, operation)
+        }
+    }
+
+    /// Run a closure with lock-free shared access to `S::Shared` without
+    /// acquiring `state_lock`.
+    ///
+    /// Returns `None` before startup finishes (`finish_start(true)`), after stop
+    /// begins, or when state was installed without a shared slot.
+    #[must_use]
+    pub fn with_shared_state<R>(
+        &self,
+        operation: impl for<'shared> FnOnce(&'shared S::Shared) -> R,
+    ) -> Option<R>
+    where
+        S: crate::SharedPackageRuntimeState,
+    {
+        let expected = crate::runtime::ExpectedState::Exact(self.state);
+        #[cfg(not(target_arch = "arm"))]
+        {
+            S::runtime_store().with_expected_shared(expected, operation)
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            crate::PackageStateStore::<S>::with_expected_shared(expected, operation)
         }
     }
 
@@ -421,7 +445,7 @@ pub(crate) unsafe extern "C" fn stateless_firmware_thread_entry<T: StatelessFirm
     #[cfg(not(test))]
     {
         #[cfg(target_arch = "arm")]
-        let leases = NonNull::new(arg.cast::<core::sync::atomic::AtomicU32>())
+        let leases = NonNull::new(arg.cast::<crate::sync::AtomicBitmask>())
             // SAFETY: `ThreadSpec::stateless` supplies either null or the
             // runtime's `'static` `gpio_leases` pointer.
             .map(|ptr| unsafe { &*ptr.as_ptr().cast_const() });

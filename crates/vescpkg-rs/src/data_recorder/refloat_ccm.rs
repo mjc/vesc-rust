@@ -1,9 +1,10 @@
 //! Validated descriptor and exclusive handle for Refloat's optional CCM recorder buffer.
 
 #[cfg(any(target_arch = "arm", test, not(feature = "test-support")))]
-use core::ptr::NonNull;
+use crate::sync::AtomicFlag;
 #[cfg(any(target_arch = "arm", test, not(feature = "test-support")))]
-use core::sync::atomic::AtomicBool;
+use core::ptr::NonNull;
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 use core::sync::atomic::Ordering;
 
 use super::FixedRecordStorage;
@@ -163,7 +164,7 @@ pub(crate) fn set_host_buffer_len(len: Option<usize>) {
 }
 
 #[cfg(test)]
-static DATA_RECORDER_BUFFER_CLAIMED: AtomicBool = AtomicBool::new(false);
+static DATA_RECORDER_BUFFER_CLAIMED: AtomicFlag = AtomicFlag::new(false);
 
 /// Exclusive package handle to a validated recorder-firmware RAM region.
 #[must_use = "dropping FirmwareDataRecorderBuffer releases exclusive access to the recorder region"]
@@ -173,7 +174,7 @@ pub struct FirmwareDataRecorderBuffer {
     #[cfg(not(all(not(target_arch = "arm"), any(test, feature = "test-support"))))]
     len: usize,
     #[cfg(not(all(not(target_arch = "arm"), any(test, feature = "test-support"))))]
-    claimed: &'static AtomicBool,
+    claimed: &'static AtomicFlag,
     #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
     storage: HostRecorderBufferStorage,
 }
@@ -185,17 +186,17 @@ enum HostRecorderBufferStorage {
     Raw {
         address: NonNull<u8>,
         len: usize,
-        claimed: &'static AtomicBool,
+        claimed: &'static AtomicFlag,
     },
 }
 
 impl Drop for FirmwareDataRecorderBuffer {
     fn drop(&mut self) {
         #[cfg(not(all(not(target_arch = "arm"), any(test, feature = "test-support"))))]
-        self.claimed.store(false, Ordering::Release);
+        self.claimed.clear();
         #[cfg(all(not(target_arch = "arm"), test))]
         if let HostRecorderBufferStorage::Raw { claimed, .. } = &self.storage {
-            claimed.store(false, Ordering::Release);
+            claimed.clear();
         }
     }
 }
@@ -266,13 +267,13 @@ impl FirmwareDataRecorderBuffer {
     unsafe fn from_descriptor_and_address(
         descriptor: FirmwareDataRecorderDescriptor,
         address: *mut u8,
-        claimed: &'static AtomicBool,
+        claimed: &'static AtomicFlag,
     ) -> Option<Self> {
         let address = NonNull::new(address)?;
         let len = usize::try_from(descriptor.len()).ok()?;
-        claimed
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()?;
+        if !claimed.try_claim() {
+            return None;
+        }
         #[cfg(target_arch = "arm")]
         {
             Some(Self {
@@ -294,7 +295,7 @@ impl FirmwareDataRecorderBuffer {
     }
 
     #[cfg(target_arch = "arm")]
-    pub(crate) fn discover(claimed: &'static AtomicBool) -> Option<Self> {
+    pub(crate) fn discover(claimed: &'static AtomicFlag) -> Option<Self> {
         let words = core::array::from_fn(|index| {
             // SAFETY: native ARM VESC packages use the fixed F407 VESC_IF
             // region. The special firmware places three aligned words at
@@ -487,7 +488,7 @@ mod tests {
 
     #[test]
     fn recorder_buffer_rejects_null_and_aliasing_claims_until_dropped() {
-        static TEST_CLAIM: AtomicBool = AtomicBool::new(false);
+        static TEST_CLAIM: AtomicFlag = AtomicFlag::new(false);
         let mut storage = [0_u8; 16];
         let descriptor =
             FirmwareDataRecorderDescriptor::try_from_words([0xcafe_1111, 0x1000_0000, 16])

@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 use core::ptr::NonNull;
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, Ordering};
 
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 use super::RuntimeLifecycle;
@@ -125,7 +125,7 @@ pub(crate) struct FirmwareRuntimeHeader {
     pub(super) state_type: TypeId,
     pub(super) lifecycle: RuntimeLifecycle,
     pub(super) payload: AtomicPtr<core::ffi::c_void>,
-    pub(super) gpio_leases: AtomicU32,
+    pub(super) gpio_leases: crate::sync::AtomicBitmask,
     #[cfg_attr(
         not(all(not(test), target_arch = "arm", feature = "alloc")),
         allow(
@@ -134,7 +134,7 @@ pub(crate) struct FirmwareRuntimeHeader {
         )
     )]
     pub(super) ws2812_leases: AtomicU8,
-    pub(super) data_recorder_claimed: AtomicBool,
+    pub(super) data_recorder_claimed: crate::sync::AtomicFlag,
     pub(super) callback_flags: CallbackFlags,
 }
 
@@ -170,6 +170,26 @@ pub(crate) struct FirmwareRuntimePayload<T> {
 // `app_data_reply_buffer` is serialized by `app_data_reply_buffer_lock`.
 unsafe impl<T: Send> Sync for FirmwareRuntimePayload<T> {}
 
+/// Heap-allocated runtime payload carrying an opt-in lock-free `shared: S`
+/// domain strictly disjoint from `base` (and therefore from `base.state: T`).
+///
+/// Because `#[repr(C)]` places `shared` strictly after `base` (never inside
+/// `base`'s trailing padding), `&base` (or `&mut T` under `state_lock`) and
+/// `&shared` never overlap in memory.
+#[cfg(any(test, target_arch = "arm"))]
+#[repr(C)]
+pub(crate) struct FirmwareRuntimePayloadWithShared<T, S> {
+    pub(super) base: FirmwareRuntimePayload<T>,
+    pub(super) shared: S,
+}
+
+#[cfg(any(test, target_arch = "arm"))]
+// SAFETY: `base` has the exact same synchronization contract as
+// `FirmwareRuntimePayload<T>`. `shared` requires `S: Send + Sync` and is only
+// ever borrowed as `&S` while `lifecycle` is `Running`; exclusive ownership for
+// drop only occurs after `drain_active()` reaches 0 during stop.
+unsafe impl<T: Send, S: Send + Sync> Sync for FirmwareRuntimePayloadWithShared<T, S> {}
+
 #[cfg(target_arch = "arm")]
 impl<T> FirmwareRuntimePayload<T> {
     /// Return exclusive mutable access to `T` after stop has drained every guard.
@@ -180,6 +200,19 @@ impl<T> FirmwareRuntimePayload<T> {
     /// `finish_stop_and_take_payload` drained active guards to zero).
     pub(crate) unsafe fn state_mut(&mut self) -> &mut T {
         self.state.get_mut()
+    }
+}
+
+#[cfg(target_arch = "arm")]
+impl<T, S> FirmwareRuntimePayloadWithShared<T, S> {
+    /// Return exclusive mutable access to `T` after stop has drained every guard.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold exclusive ownership of this payload (after
+    /// `finish_stop_and_take_payload_with_shared` drained active guards to zero).
+    pub(crate) unsafe fn state_mut(&mut self) -> &mut T {
+        self.base.state.get_mut()
     }
 }
 
@@ -239,6 +272,68 @@ pub(super) unsafe fn aligned_block_raw<U>(aligned: NonNull<U>) -> *mut core::ffi
 }
 
 #[cfg(any(test, target_arch = "arm"))]
+/// Initialize the common [`FirmwareRuntimePayload<T>`] prefix directly in heap storage.
+///
+/// # Safety
+///
+/// `payload` must point to aligned, uninitialized, exclusively owned storage for
+/// `FirmwareRuntimePayload<T>`.
+unsafe fn init_firmware_payload_base<T>(
+    payload: *mut FirmwareRuntimePayload<T>,
+    shared_installed: bool,
+    initialize: impl FnOnce(&mut core::mem::MaybeUninit<T>),
+) {
+    // SAFETY: `payload` points to aligned uninitialized storage for
+    // `FirmwareRuntimePayload<T>`; every field is initialized before exposure.
+    unsafe {
+        RuntimePayloadMeta::init_in_place(&raw mut (*payload).meta, shared_installed);
+        (&raw mut (*payload).app_data_reply_buffer_lock).write(RuntimeMutex::new());
+        crate::firmware::AppDataReplyBuffer::init_in_place(
+            (&raw mut (*payload).app_data_reply_buffer).cast(),
+        );
+    }
+    // SAFETY: `UnsafeCell<T>` has the exact same layout as `MaybeUninit<T>`
+    // and is exclusively owned here.
+    let state_uninit =
+        unsafe { &mut *(&raw mut (*payload).state).cast::<core::mem::MaybeUninit<T>>() };
+    initialize(state_uninit);
+}
+
+#[cfg(any(test, target_arch = "arm"))]
+/// Allocate and initialize the fixed-size [`FirmwareRuntimeHeader`] referencing `payload`.
+///
+/// # Safety
+///
+/// `malloc` must return a writable unaligned block of at least the requested
+/// byte count (or null on failure), and `payload` must point to a completely
+/// initialized payload for `T`.
+unsafe fn alloc_firmware_header<T: 'static>(
+    malloc: unsafe fn(usize) -> *mut core::ffi::c_void,
+    payload: *mut core::ffi::c_void,
+) -> Option<NonNull<FirmwareRuntimeHeader>> {
+    let header_bytes = aligned_block_size::<FirmwareRuntimeHeader>()?;
+    // SAFETY: caller supplies a valid allocator function.
+    let raw_header = NonNull::new(unsafe { malloc(header_bytes) })?;
+    // SAFETY: `raw_header` has at least `header_bytes` writable bytes.
+    let header_ptr = unsafe { aligned_block_ptr::<FirmwareRuntimeHeader>(raw_header) };
+    // SAFETY: `header_ptr` points to aligned uninitialized `FirmwareRuntimeHeader` storage.
+    unsafe {
+        header_ptr.as_ptr().write(FirmwareRuntimeHeader {
+            magic: RUNTIME_MAGIC,
+            uart_owned: AtomicBool::new(false),
+            state_type: TypeId::of::<T>(),
+            lifecycle: RuntimeLifecycle::new_installing(),
+            payload: AtomicPtr::new(payload),
+            gpio_leases: crate::sync::AtomicBitmask::new(0),
+            ws2812_leases: AtomicU8::new(0),
+            data_recorder_claimed: crate::sync::AtomicFlag::new(false),
+            callback_flags: CallbackFlags::new(),
+        });
+    }
+    Some(header_ptr)
+}
+
+#[cfg(any(test, target_arch = "arm"))]
 /// Allocate and initialize the split `FirmwareRuntimeHeader` + `FirmwareRuntimePayload<T>`.
 ///
 /// Initializes `T` and `AppDataReplyBuffer` directly in heap memory so large
@@ -260,48 +355,59 @@ pub(crate) unsafe fn allocate_and_install_firmware_runtime_with<T: 'static>(
     // SAFETY: `raw_payload` has at least `payload_bytes` writable bytes.
     let payload_ptr = unsafe { aligned_block_ptr::<FirmwareRuntimePayload<T>>(raw_payload) };
     let payload = payload_ptr.as_ptr();
-    // SAFETY: `payload` points to aligned uninitialized storage for
-    // `FirmwareRuntimePayload<T>`; every field is initialized before exposure.
-    unsafe {
-        RuntimePayloadMeta::init_in_place(&raw mut (*payload).meta);
-        (&raw mut (*payload).app_data_reply_buffer_lock).write(RuntimeMutex::new());
-        crate::firmware::AppDataReplyBuffer::init_in_place(
-            (&raw mut (*payload).app_data_reply_buffer).cast(),
-        );
-    }
-    // SAFETY: `UnsafeCell<T>` has the exact same layout as `MaybeUninit<T>`
-    // and is exclusively owned here.
-    let state_uninit =
-        unsafe { &mut *(&raw mut (*payload).state).cast::<core::mem::MaybeUninit<T>>() };
-    initialize(state_uninit);
+    // SAFETY: `payload` points to aligned uninitialized `FirmwareRuntimePayload<T>` storage.
+    unsafe { init_firmware_payload_base(payload, false, initialize) };
 
-    let Some(header_bytes) = aligned_block_size::<FirmwareRuntimeHeader>() else {
-        // SAFETY: `payload_ptr` was completely initialized immediately above.
-        unsafe { drop_and_free_firmware_payload_with(payload_ptr, free) };
-        return None;
-    };
-    // SAFETY: caller supplies a valid allocator pair.
-    let Some(raw_header) = NonNull::new(unsafe { malloc(header_bytes) }) else {
+    // SAFETY: caller supplies a valid allocator function and `payload` is fully initialized.
+    let Some(header_ptr) = (unsafe { alloc_firmware_header::<T>(malloc, payload.cast()) }) else {
         // SAFETY: `payload_ptr` was completely initialized and not yet published.
         unsafe { drop_and_free_firmware_payload_with(payload_ptr, free) };
         return None;
     };
-    // SAFETY: `raw_header` has at least `header_bytes` writable bytes.
-    let header_ptr = unsafe { aligned_block_ptr::<FirmwareRuntimeHeader>(raw_header) };
-    // SAFETY: `header_ptr` points to aligned uninitialized `FirmwareRuntimeHeader` storage.
-    unsafe {
-        header_ptr.as_ptr().write(FirmwareRuntimeHeader {
-            magic: RUNTIME_MAGIC,
-            uart_owned: AtomicBool::new(false),
-            state_type: TypeId::of::<T>(),
-            lifecycle: RuntimeLifecycle::new_installing(),
-            payload: AtomicPtr::new(payload.cast()),
-            gpio_leases: AtomicU32::new(0),
-            ws2812_leases: AtomicU8::new(0),
-            data_recorder_claimed: AtomicBool::new(false),
-            callback_flags: CallbackFlags::new(),
-        });
-    }
+    Some(header_ptr)
+}
+
+#[cfg(any(test, target_arch = "arm"))]
+/// Allocate and initialize the split `FirmwareRuntimeHeader` +
+/// `FirmwareRuntimePayloadWithShared<T, T::Shared>`.
+///
+/// Initializes `T`, `T::Shared`, and `AppDataReplyBuffer` directly in a single
+/// heap allocation so large package state is never staged on the loader's stack.
+/// If header allocation fails after payload initialization, both `T` and
+/// `T::Shared` are dropped and freed cleanly.
+///
+/// # Safety
+///
+/// `malloc` and `free` must be a matching allocator pair returning writable
+/// unaligned blocks of at least the requested byte count (or null on failure).
+pub(crate) unsafe fn allocate_and_install_firmware_runtime_with_shared_with<
+    T: crate::SharedPackageRuntimeState,
+>(
+    malloc: unsafe fn(usize) -> *mut core::ffi::c_void,
+    free: unsafe fn(*mut core::ffi::c_void),
+    initialize_state: impl FnOnce(&mut core::mem::MaybeUninit<T>),
+    initialize_shared: impl FnOnce(&mut core::mem::MaybeUninit<T::Shared>),
+) -> Option<NonNull<FirmwareRuntimeHeader>> {
+    let payload_bytes = aligned_block_size::<FirmwareRuntimePayloadWithShared<T, T::Shared>>()?;
+    // SAFETY: caller supplies a valid allocator pair.
+    let raw_payload = NonNull::new(unsafe { malloc(payload_bytes) })?;
+    // SAFETY: `raw_payload` has at least `payload_bytes` writable bytes.
+    let payload_ptr =
+        unsafe { aligned_block_ptr::<FirmwareRuntimePayloadWithShared<T, T::Shared>>(raw_payload) };
+    let payload = payload_ptr.as_ptr();
+    // SAFETY: `payload` points to aligned uninitialized storage; `base` is initialized completely.
+    unsafe { init_firmware_payload_base(&raw mut (*payload).base, true, initialize_state) };
+    // SAFETY: `payload` is exclusively owned and `shared` is uninitialized storage.
+    let shared_uninit =
+        unsafe { &mut *(&raw mut (*payload).shared).cast::<core::mem::MaybeUninit<T::Shared>>() };
+    initialize_shared(shared_uninit);
+
+    // SAFETY: caller supplies a valid allocator function and `payload` is fully initialized.
+    let Some(header_ptr) = (unsafe { alloc_firmware_header::<T>(malloc, payload.cast()) }) else {
+        // SAFETY: `payload_ptr` was completely initialized and not yet published.
+        unsafe { drop_and_free_aligned_with(payload_ptr, free) };
+        return None;
+    };
     Some(header_ptr)
 }
 
@@ -341,6 +447,47 @@ pub(crate) fn allocate_and_install_firmware_runtime<T: 'static>(
     .map(NonNull::cast)
 }
 
+#[cfg(target_arch = "arm")]
+/// Allocate and install a split firmware runtime with an opt-in lock-free
+/// `T::Shared` slot using `VESC_IF->malloc`/`free`.
+pub(crate) fn allocate_and_install_firmware_runtime_with_shared<
+    T: crate::SharedPackageRuntimeState,
+>(
+    initialize_state: impl FnOnce(&mut core::mem::MaybeUninit<T>),
+    initialize_shared: impl FnOnce(&mut core::mem::MaybeUninit<T::Shared>),
+) -> Option<NonNull<T>> {
+    // SAFETY: `malloc` and `free` are the matching firmware allocator
+    // pair while `VESC_IF` is live during package startup.
+    unsafe {
+        allocate_and_install_firmware_runtime_with_shared_with::<T>(
+            crate::ffi::malloc,
+            crate::ffi::free,
+            initialize_state,
+            initialize_shared,
+        )
+    }
+    .map(NonNull::cast)
+}
+
+#[cfg(any(test, target_arch = "arm"))]
+/// Drop an aligned heap block in place and free it via `free`.
+///
+/// # Safety
+///
+/// `payload` must have been produced by [`aligned_block_ptr`] using the
+/// matching `free` function, and the caller must hold exclusive ownership.
+pub(crate) unsafe fn drop_and_free_aligned_with<U>(
+    payload: NonNull<U>,
+    free: unsafe fn(*mut core::ffi::c_void),
+) {
+    // SAFETY: `payload` was produced by `aligned_block_ptr`.
+    let raw = unsafe { aligned_block_raw(payload) };
+    // SAFETY: the caller holds exclusive ownership of the initialized payload.
+    unsafe { payload.as_ptr().drop_in_place() };
+    // SAFETY: `raw` was returned by the matching `malloc` and is freed once.
+    unsafe { free(raw) };
+}
+
 #[cfg(any(test, target_arch = "arm"))]
 /// Drop `FirmwareRuntimePayload<T>` in place (dropping `T`, `AppDataReplyBuffer`,
 /// `ThreadGroup`, and freeing `ChibiOS` mutex handles) and free its heap block.
@@ -354,12 +501,8 @@ pub(crate) unsafe fn drop_and_free_firmware_payload_with<T>(
     payload: NonNull<FirmwareRuntimePayload<T>>,
     free: unsafe fn(*mut core::ffi::c_void),
 ) {
-    // SAFETY: `payload` was produced by `aligned_block_ptr`.
-    let raw = unsafe { aligned_block_raw(payload) };
-    // SAFETY: the caller holds exclusive ownership of the initialized payload.
-    unsafe { payload.as_ptr().drop_in_place() };
-    // SAFETY: `raw` was returned by the matching `malloc` and is freed once.
-    unsafe { free(raw) };
+    // SAFETY: caller upholds the allocator and exclusive-ownership contracts.
+    unsafe { drop_and_free_aligned_with(payload, free) };
 }
 
 #[cfg(target_arch = "arm")]
@@ -374,6 +517,20 @@ pub(crate) unsafe fn drop_and_free_firmware_payload<T>(
 ) {
     // SAFETY: `payload` was allocated via `malloc` and is exclusively owned.
     unsafe { drop_and_free_firmware_payload_with(payload, crate::ffi::free) };
+}
+
+#[cfg(target_arch = "arm")]
+/// Drop and free `FirmwareRuntimePayloadWithShared<T, S>` back to the VESC firmware heap.
+///
+/// # Safety
+///
+/// `payload` must come from [`super::PackageStateStore::finish_stop_and_take_payload_with_shared`]
+/// after draining all active guards (including any in-flight `with_shared_state` borrows).
+pub(crate) unsafe fn drop_and_free_firmware_payload_with_shared<T, S>(
+    payload: NonNull<FirmwareRuntimePayloadWithShared<T, S>>,
+) {
+    // SAFETY: `payload` was allocated via `malloc` and is exclusively owned.
+    unsafe { drop_and_free_aligned_with(payload, crate::ffi::free) };
 }
 
 #[cfg(any(test, target_arch = "arm"))]
@@ -506,6 +663,44 @@ impl FirmwareRuntimeHeader {
     }
 
     #[cfg(any(test, target_arch = "arm"))]
+    /// Borrow `&T::Shared` without acquiring `state_lock`.
+    ///
+    /// Returns `None` if `payload` was cleared or was installed without a
+    /// `T::Shared` slot.
+    ///
+    /// # Safety
+    ///
+    /// `T` must match `self.state_type`, and the caller must hold a live
+    /// lifecycle guard keeping `payload` allocated until after `drain_active()`
+    /// reaches zero.
+    pub(super) unsafe fn with_shared_ref<T: crate::SharedPackageRuntimeState, R>(
+        &self,
+        f: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R> {
+        let ptr = NonNull::new(self.payload.load(Ordering::Acquire))?;
+        // SAFETY: `self.state_type == TypeId::of::<T>()` guarantees the payload
+        // begins with `FirmwareRuntimePayload<T>`, whose offset-0 field is
+        // `RuntimePayloadMeta`. `shared_installed` is immutable after payload
+        // initialization and synchronized by the Acquire load of `self.payload`.
+        let shared_installed = unsafe {
+            core::ptr::addr_of!((*ptr.as_ptr().cast::<RuntimePayloadMeta>()).shared_installed)
+                .read()
+        };
+        if !shared_installed {
+            return None;
+        }
+        let payload = ptr
+            .as_ptr()
+            .cast::<FirmwareRuntimePayloadWithShared<T, T::Shared>>();
+        // SAFETY: `shared_installed == true` guarantees `payload` was allocated
+        // and initialized as `FirmwareRuntimePayloadWithShared<T, T::Shared>`.
+        // Its `shared` field is strictly disjoint from `base` (including `state`),
+        // is never borrowed mutably after initialization, and is kept live by
+        // the caller's lifecycle guard until after `drain_active()` reaches 0.
+        Some(f(unsafe { &*core::ptr::addr_of!((*payload).shared) }))
+    }
+
+    #[cfg(any(test, target_arch = "arm"))]
     pub(super) fn finish_stop_and_take_payload<T: 'static>(
         &self,
     ) -> Option<NonNull<FirmwareRuntimePayload<T>>> {
@@ -524,12 +719,40 @@ impl FirmwareRuntimeHeader {
         self.lifecycle.mark_stopped();
         payload
     }
+
+    #[cfg(any(test, target_arch = "arm"))]
+    pub(super) fn finish_stop_and_take_payload_with_shared<T: crate::SharedPackageRuntimeState>(
+        &self,
+    ) -> Option<NonNull<FirmwareRuntimePayloadWithShared<T, T::Shared>>> {
+        if self.state_type != TypeId::of::<T>() {
+            return None;
+        }
+        self.lifecycle.drain_active();
+        let ptr = NonNull::new(self.payload.load(Ordering::Acquire))?;
+        // SAFETY: `drain_active` reached 0 under exclusive `Stopping` ownership
+        // and `ptr` is non-null with `RuntimePayloadMeta` at offset 0.
+        let shared_installed = unsafe {
+            core::ptr::addr_of!((*ptr.as_ptr().cast::<RuntimePayloadMeta>()).shared_installed)
+                .read()
+        };
+        if !shared_installed {
+            return None;
+        }
+        let payload = NonNull::new(self.payload.swap(core::ptr::null_mut(), Ordering::AcqRel))
+            .map(NonNull::cast::<FirmwareRuntimePayloadWithShared<T, T::Shared>>)?;
+        // SAFETY: `drain_active` reached 0 and `self.payload` is now null,
+        // so `payload` is exclusively owned; locking and unlocking ensures
+        // a clean release fence with any prior lock holder.
+        let _borrow = unsafe { payload.as_ref() }.base.meta.lock();
+        self.lifecycle.mark_stopped();
+        Some(payload)
+    }
 }
 
 #[cfg(target_arch = "arm")]
 pub(crate) unsafe fn firmware_runtime_gpio_leases<T: 'static>(
     handle: NonNull<T>,
-) -> Option<&'static AtomicU32> {
+) -> Option<&'static crate::sync::AtomicBitmask> {
     // SAFETY: `handle` is the live `FirmwareRuntimeHeader` pointer from thread entry.
     unsafe { firmware_runtime_header_from_handle(handle) }.map(|header| &header.gpio_leases)
 }
@@ -537,7 +760,7 @@ pub(crate) unsafe fn firmware_runtime_gpio_leases<T: 'static>(
 #[cfg(target_arch = "arm")]
 pub(crate) unsafe fn firmware_runtime_untyped_gpio_leases(
     handle: NonNull<core::ffi::c_void>,
-) -> Option<&'static AtomicU32> {
+) -> Option<&'static crate::sync::AtomicBitmask> {
     // SAFETY: `handle` is the live `FirmwareRuntimeHeader` pointer.
     unsafe { firmware_runtime_header_from_untyped(handle) }.map(|header| &header.gpio_leases)
 }
@@ -545,7 +768,7 @@ pub(crate) unsafe fn firmware_runtime_untyped_gpio_leases(
 #[cfg(target_arch = "arm")]
 pub(crate) unsafe fn firmware_runtime_untyped_data_recorder_claimed(
     handle: NonNull<core::ffi::c_void>,
-) -> Option<&'static AtomicBool> {
+) -> Option<&'static crate::sync::AtomicFlag> {
     // SAFETY: `handle` is the live `FirmwareRuntimeHeader` pointer.
     unsafe { firmware_runtime_header_from_untyped(handle) }
         .map(|header| &header.data_recorder_claimed)
@@ -555,7 +778,7 @@ pub(crate) unsafe fn firmware_runtime_untyped_data_recorder_claimed(
 pub(crate) unsafe fn reset_firmware_runtime_gpio_leases<T: 'static>(handle: NonNull<T>) {
     // SAFETY: `handle` is the live `FirmwareRuntimeHeader` pointer.
     if let Some(leases) = unsafe { firmware_runtime_gpio_leases(handle) } {
-        leases.store(0, Ordering::Release);
+        leases.clear();
     }
 }
 
@@ -666,7 +889,7 @@ pub(crate) fn enter_runtime_probe() -> Option<&'static super::callbacks::Runtime
 }
 
 #[cfg(all(not(test), target_arch = "arm"))]
-pub(crate) fn current_gpio_leases() -> Option<&'static AtomicU32> {
+pub(crate) fn current_gpio_leases() -> Option<&'static crate::sync::AtomicBitmask> {
     let header = current_firmware_header()?;
     header
         .lifecycle

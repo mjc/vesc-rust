@@ -77,7 +77,10 @@ pub(in crate::package) use config_storage::{
 };
 use darkride::DarkRide;
 use data_recorder::FloatOutBoyDataRecorder;
-pub(in crate::package) use data_recorder::{DATA_RESPONSE_CAPACITY, DATA_RESPONSE_HEADER_LEN};
+pub(in crate::package) use data_recorder::{
+    DATA_RESPONSE_CAPACITY, DATA_RESPONSE_HEADER_LEN, DataRecorderReplySnapshot,
+    DataRecorderSampleSnapshot, DataRecorderTrigger,
+};
 use flywheel::{FloatOutBoyFlywheelRequest, FloatOutBoyFlywheelRuntime};
 pub(in crate::package) use haptic_feedback::HapticAudioCommand as FloatOutBoyHapticAudioCommand;
 use haptic_feedback::{HapticAudioCommand, HapticFeedbackState};
@@ -282,6 +285,83 @@ enum StartupConfig {
     Configured,
 }
 
+/// Optional semaphore wakeup hint from main startup to aux startup.
+///
+/// Falls back to a 1 ms sleep when firmware semaphore allocation is unavailable.
+/// Equality ignores this transient synchronization handle in tests.
+#[derive(Default)]
+pub(in crate::package) struct StartupSignal(
+    Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>,
+);
+
+impl StartupSignal {
+    pub(in crate::package) fn try_new() -> Self {
+        Self(
+            vescpkg_rs::FirmwareSemaphore::new()
+                .and_then(|semaphore| vescpkg_rs::FallibleArc::try_new(semaphore).ok()),
+        )
+    }
+
+    pub(in crate::package) fn clone_handle(&self) -> Self {
+        Self(self.0.as_ref().and_then(vescpkg_rs::FallibleArc::try_clone))
+    }
+
+    #[cfg(test)]
+    pub(in crate::package) const fn is_present(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(in crate::package) fn signal(&self) {
+        if let Some(semaphore) = &self.0 {
+            semaphore.signal();
+        }
+    }
+
+    pub(in crate::package) fn wait_until(
+        self,
+        threads: &impl vescpkg_rs::FirmwareThreads,
+        timeout: vescpkg_rs::TickDuration,
+        mut is_ready: impl FnMut() -> Option<bool>,
+    ) -> Option<bool> {
+        while !threads.should_terminate() {
+            if let Some(semaphore) = &self.0 {
+                let _ = semaphore.wait_timeout(timeout);
+            } else {
+                threads.sleep_for(core::time::Duration::from_millis(1));
+            }
+            if threads.should_terminate() {
+                return Some(false);
+            }
+            if is_ready()? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+impl core::fmt::Debug for StartupSignal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("StartupSignal")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+impl Clone for StartupSignal {
+    fn clone(&self) -> Self {
+        Self(self.0.as_ref().and_then(vescpkg_rs::FallibleArc::try_clone))
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for StartupSignal {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 vescpkg_rs::typed_field_groups! {
     attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
     /// Ride readings and control outputs copied by app-data requests.
@@ -402,6 +482,45 @@ impl MainLoopLocalState {
     }
 }
 
+/// Lock-free shared domain handles for Float Out Boy.
+///
+/// Accessed via `with_shared_state` without acquiring `state_lock`. No code
+/// path in `float-out-boy` holds `state_lock` and `data_recorder` at the same
+/// time: callers build snapshots or decide transitions under `state_lock`,
+/// release it, and then lock `data_recorder` (or signal `startup_signal`).
+pub struct FloatOutBoySharedState {
+    startup_signal: StartupSignal,
+    data_recorder: Option<vescpkg_rs::FirmwareMutex<FloatOutBoyDataRecorder>>,
+}
+
+impl FloatOutBoySharedState {
+    /// Allocate the startup wakeup hint and data-recorder mutex.
+    ///
+    /// Both fall back cleanly (1 ms startup sleep / unavailable recorder) if
+    /// firmware allocation fails.
+    #[must_use]
+    pub(in crate::package) fn new() -> Self {
+        Self {
+            startup_signal: StartupSignal::try_new(),
+            data_recorder: vescpkg_rs::FirmwareMutex::try_new(
+                data_recorder::default_data_recorder(),
+            ),
+        }
+    }
+
+    pub(in crate::package) fn signal_startup(&self) {
+        self.startup_signal.signal();
+    }
+
+    pub(in crate::package) fn clone_startup_signal(&self) -> StartupSignal {
+        self.startup_signal.clone_handle()
+    }
+}
+
+impl vescpkg_rs::SharedPackageRuntimeState for FloatOutBoyPackageState {
+    type Shared = FloatOutBoySharedState;
+}
+
 /// Float Out Boy package state.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
@@ -412,7 +531,6 @@ pub struct FloatOutBoyPackageState {
     serialized_config: FloatOutBoyConfigImage,
     deferred_config_persistence: DeferredConfigPersistence,
     startup: StartupConfig,
-    data_recorder: FloatOutBoyDataRecorder,
     alert_tracker: vescpkg_rs::FirmwareFaultHistory<20>,
     lcm: LcmState,
     led_runtime_overrides: LedRuntimeOverrides,
@@ -475,7 +593,6 @@ impl FloatOutBoyPackageState {
             serialized_config: FloatOutBoyConfigImage::default(),
             deferred_config_persistence: DeferredConfigPersistence::default(),
             startup: StartupConfig::Unloaded,
-            data_recorder: data_recorder::default_data_recorder(),
             alert_tracker: vescpkg_rs::FirmwareFaultHistory::default(),
             lcm: LcmState::default(),
             led_runtime_overrides: LedRuntimeOverrides::default(),
@@ -780,15 +897,16 @@ impl FloatOutBoyPackageState {
         sampled_at: vescpkg_rs::HighResInstant,
         clock: vescpkg_rs::FirmwareClock,
         motor: &impl MotorOutput,
-    ) {
+    ) -> Option<(SystemInstant, DataRecorderSampleSnapshot)> {
         let entered_at = clock.high_res_now();
         let now = clock.now();
         let age = clock.high_res_elapsed_since(sampled_at);
         self.latency_tracker
             .update(imu_ready, entered_at, sample.period());
-        if Self::accept_imu_callback_sample(age) {
+        Self::accept_imu_callback_sample(age).then(|| {
             self.handle_imu_control_sample_with_inputs(sample, pitch, roll, motor, now);
-        }
+            (now, self.data_recorder_sample_snapshot())
+        })
     }
 
     pub(in crate::package) fn accept_imu_callback_sample(
@@ -887,14 +1005,13 @@ impl FloatOutBoyPackageState {
         self.all_data_payloads.pitch = pitch;
 
         self.apply_motor_control(motor, ride_state.run_state(), now, requested_current);
-        self.sample_data_recorder(now);
     }
 
     pub(crate) fn initialize_frequency_tracking(
         &mut self,
         imu_frequency: vescpkg_rs::SampleRate,
         now: SystemInstant,
-    ) {
+    ) -> vescpkg_rs::SampleRate {
         self.frequency_trackers.main = frequency_tracker::FrequencyTracker::new(
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
             now,
@@ -906,10 +1023,10 @@ impl FloatOutBoyPackageState {
             frequency_tracker::TRACKING_POLICY,
         );
         self.frequency_trackers.configured_imu_sample_rate = imu_frequency;
-        self.balance_filter_accel_smoothing = frequency_tracker::balance_filter_accel_smoothing(
-            self.frequency_trackers.imu.filter_frequency(),
-        );
-        self.configure_data_recorder_sample_rate(self.frequency_trackers.imu.filter_frequency());
+        let filter_frequency = self.frequency_trackers.imu.filter_frequency();
+        self.balance_filter_accel_smoothing =
+            frequency_tracker::balance_filter_accel_smoothing(filter_frequency);
+        filter_frequency
     }
 
     pub(crate) fn recalibrate_imu_frequency(
@@ -937,7 +1054,11 @@ impl FloatOutBoyPackageState {
         );
     }
 
-    pub(crate) fn check_frequency_tracking(&mut self, running: bool, now: SystemInstant) {
+    pub(crate) fn check_frequency_tracking(
+        &mut self,
+        running: bool,
+        now: SystemInstant,
+    ) -> Option<vescpkg_rs::SampleRate> {
         if let Some(frequency) =
             self.frequency_trackers
                 .main
@@ -945,15 +1066,15 @@ impl FloatOutBoyPackageState {
         {
             self.reconfigure_main_loop_filters(frequency);
         }
-        if let Some(frequency) =
+        let imu_frequency =
             self.frequency_trackers
                 .imu
-                .check(running, now, frequency_tracker::TRACKING_POLICY)
-        {
+                .check(running, now, frequency_tracker::TRACKING_POLICY);
+        if let Some(frequency) = imu_frequency {
             self.balance_filter_accel_smoothing =
                 frequency_tracker::balance_filter_accel_smoothing(frequency);
-            self.configure_data_recorder_sample_rate(frequency);
         }
+        imu_frequency
     }
 
     pub(crate) fn initialize_imu_timeout(&mut self, now: SystemInstant) {
@@ -976,7 +1097,12 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    fn check_imu_timeout(&mut self, motor: &impl MotorOutput, now: SystemInstant) {
+    fn check_imu_timeout(
+        &mut self,
+        motor: &impl MotorOutput,
+        now: SystemInstant,
+    ) -> Option<DataRecorderTrigger> {
+        let mut recorder_trigger = None;
         let timed_out = self.imu_timeout.check(now);
         if timed_out {
             let ride_state = self.all_data_payloads.ride_state();
@@ -988,7 +1114,7 @@ impl FloatOutBoyPackageState {
                         .with_wheelslip(FloatOutBoyWheelSlipState::None),
                 );
                 self.disengage_ticks = now;
-                self.trigger_data_recorder(false);
+                recorder_trigger = Some(DataRecorderTrigger::Stop);
                 config_runtime::refresh_disabled_state(self);
             }
             let run_state = self.all_data_payloads.ride_state().run_state();
@@ -996,6 +1122,7 @@ impl FloatOutBoyPackageState {
         }
         self.alert_tracker
             .record_alert(alerts::IMU_TIMEOUT_ALERT_ID, timed_out, now);
+        recorder_trigger
     }
 
     pub(crate) fn initialize_balance_filter(&mut self, orientation: vescpkg_rs::ImuOrientation) {
@@ -1059,12 +1186,16 @@ impl FloatOutBoyPackageState {
         self.initialize_shared_time_epochs(now);
     }
 
-    pub(super) fn record_engage(&mut self, local: &mut MainLoopLocalState, now: SystemInstant) {
+    pub(super) fn record_engage(
+        &mut self,
+        local: &mut MainLoopLocalState,
+        now: SystemInstant,
+    ) -> DataRecorderTrigger {
         self.play_motor_click();
         local.engage_ticks = now;
         self.idle_voltage = BatteryVoltage::default();
         local.faults.reset_on_engage(now);
-        self.trigger_data_recorder(true);
+        DataRecorderTrigger::Start
     }
 
     pub(super) fn record_fault_stop(
@@ -1074,14 +1205,14 @@ impl FloatOutBoyPackageState {
         stop_condition: Option<FloatOutBoyStopCondition>,
         darkride_active: bool,
         flywheel_footpad_pressed: bool,
-    ) {
+    ) -> DataRecorderTrigger {
         self.play_motor_click();
         self.disengage_ticks = now;
-        self.trigger_data_recorder(false);
         local
             .faults
             .record_stop(now, stop_condition, darkride_active);
         self.flywheel.latch_abort(flywheel_footpad_pressed);
+        DataRecorderTrigger::Stop
     }
 
     #[cfg(test)]
@@ -1178,7 +1309,7 @@ impl FloatOutBoyPackageState {
             });
             self.refresh_motor_config_runtime_state(telemetry, settings);
         }
-        let (config_read, foc_audio) = self.refresh_main_loop_runtime_state_elapsed(
+        let (config_read, foc_audio, _) = self.refresh_main_loop_runtime_state_elapsed(
             local,
             &MainSample {
                 telemetry: motor_runtime::snapshot_motor_runtime(telemetry),
@@ -1204,7 +1335,11 @@ impl FloatOutBoyPackageState {
         imu: &impl Imu,
         motor: &impl MotorOutput,
         system_time_ticks: SystemInstant,
-    ) -> (Option<ReadToken>, Option<HapticAudioCommand>) {
+    ) -> (
+        Option<ReadToken>,
+        Option<HapticAudioCommand>,
+        Option<DataRecorderTrigger>,
+    ) {
         let telemetry = &sample.telemetry;
         let elapsed = sample.elapsed;
         let footpads = sample.footpads;
@@ -1219,7 +1354,7 @@ impl FloatOutBoyPackageState {
             system_time_ticks,
             self.serialized_config.persistent_fatal_error(),
         );
-        self.check_imu_timeout(motor, system_time_ticks);
+        let timeout_trigger = self.check_imu_timeout(motor, system_time_ticks);
         self.refresh_footpad_runtime_state(footpads.0, footpads.1);
         let imu_snapshot = ImuRuntimeSnapshot::sample(imu);
         let config_read = self.refresh_konami_runtime_state(
@@ -1230,7 +1365,7 @@ impl FloatOutBoyPackageState {
         );
         self.refresh_charging_runtime_state(system_time_ticks);
         self.refresh_bms_runtime_state(system_time_ticks);
-        let imu_restore = imu_runtime::refresh(
+        let (imu_restore, imu_trigger) = imu_runtime::refresh(
             self,
             local,
             telemetry,
@@ -1245,7 +1380,7 @@ impl FloatOutBoyPackageState {
         } else {
             None
         };
-        (config_read, foc_audio)
+        (config_read, foc_audio, imu_trigger.or(timeout_trigger))
     }
 
     fn refresh_konami_runtime_state(
@@ -1406,6 +1541,7 @@ impl FloatOutBoyPackageState {
             system_time_ticks,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         )
+        .0
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]

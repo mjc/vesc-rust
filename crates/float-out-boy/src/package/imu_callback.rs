@@ -17,10 +17,13 @@ impl vescpkg_rs::ImuReadHandler for FloatOutBoyImuRead {
         let imu_ready = imu.is_ready();
         let attitude = (imu.pitch(), imu.roll());
         let motor = firmware.motor();
-        context.with_state_mut(|state| {
-            state
-                .handle_imu_callback_sample(sample, imu_ready, attitude, sampled_at, clock, &motor);
+        let sample_snapshot = context.with_state_mut(|state| {
+            state.handle_imu_callback_sample(sample, imu_ready, attitude, sampled_at, clock, &motor)
         });
+        if let Some((timestamp, snapshot)) = sample_snapshot {
+            let _ = context
+                .with_shared_state(|shared| shared.sample_data_recorder(timestamp, snapshot));
+        }
     }
 }
 

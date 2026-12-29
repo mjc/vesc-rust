@@ -59,6 +59,7 @@ pub mod crc;
 mod declaration_macros;
 /// Short VESC UART framing (`0x02 <len> <payload> <crc16_be> 0x03`).
 pub mod short_frame;
+pub mod telemetry;
 mod wire_support;
 
 pub use buffer::{BeReader, BeWriter, CursorError, LeReader, LeWriter, ReadBoolError};

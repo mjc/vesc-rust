@@ -458,18 +458,27 @@ struct ProtectionSignals {
 
 fn protection_signals(
     state: &FloatOutBoyPackageState,
-    local: &MainLoopLocalState,
+    local: &mut MainLoopLocalState,
+    now: SystemInstant,
 ) -> ProtectionSignals {
+    let high_voltage_threshold = pack_voltage_threshold(
+        state.serialized_config.high_voltage_threshold(),
+        state.motor_config.battery_cell_count,
+    );
+    let battery_voltage = state.all_data_payloads.motor_battery_voltage().voltage();
+    let bms_faults = state.bms.faults();
+    if battery_voltage < high_voltage_threshold
+        && !bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE)
+    {
+        local.high_voltage_ticks = now;
+    }
     ProtectionSignals {
         above_duty_limit: state.all_data_payloads.duty_cycle().magnitude()
             > state.motor_config.duty_max_with_margin.ratio(),
-        high_voltage_threshold: pack_voltage_threshold(
-            state.serialized_config.high_voltage_threshold(),
-            state.motor_config.battery_cell_count,
-        ),
+        high_voltage_threshold,
         high_voltage_ticks: local.high_voltage_ticks,
-        battery_voltage: state.all_data_payloads.motor_battery_voltage().voltage(),
-        bms_faults: state.bms.faults(),
+        battery_voltage,
+        bms_faults,
     }
 }
 
@@ -789,13 +798,7 @@ fn advance_running_control(
     elapsed: VescSeconds,
 ) {
     let acceleration = local.motor_kinematics.motion.average();
-    let mut signals = protection_signals(state, local);
-    if signals.battery_voltage < signals.high_voltage_threshold
-        && !signals.bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE)
-    {
-        local.high_voltage_ticks = system_time_ticks;
-        signals.high_voltage_ticks = system_time_ticks;
-    }
+    let signals = protection_signals(state, local, system_time_ticks);
     let darkride = phase.ride_state.darkride();
     // Warning-only and slip paths hold the current angle. Continuing toward a
     // previous fault's target could add tilt after its trigger has cleared.
@@ -885,7 +888,7 @@ pub(super) fn refresh(
     imu: &ImuRuntimeSnapshot,
     system_time_ticks: SystemInstant,
     elapsed: VescSeconds,
-) -> bool {
+) -> (bool, Option<super::DataRecorderTrigger>) {
     let mut phase = prepare_tick(state, local, imu, system_time_ticks, elapsed);
     let mut continuous_beep = footpad_warning(state, &phase);
     if continuous_beep {
@@ -896,27 +899,26 @@ pub(super) fn refresh(
     let ride_state = phase.ride_state;
     let run_state = ride_state.run_state();
     let darkride_active = ride_state.darkride().is_active();
-    match transition {
-        FloatOutBoyStateTransition::Stop(condition) => {
-            state.record_fault_stop(
-                local,
-                system_time_ticks,
-                Some(condition),
-                darkride_active,
-                false,
-            );
-        }
+    let recorder_trigger = match transition {
+        FloatOutBoyStateTransition::Stop(condition) => Some(state.record_fault_stop(
+            local,
+            system_time_ticks,
+            Some(condition),
+            darkride_active,
+            false,
+        )),
         FloatOutBoyStateTransition::FlywheelFootpadStop => {
-            state.record_fault_stop(local, system_time_ticks, None, darkride_active, true);
+            Some(state.record_fault_stop(local, system_time_ticks, None, darkride_active, true))
         }
-        FloatOutBoyStateTransition::Engage => state.record_engage(local, system_time_ticks),
+        FloatOutBoyStateTransition::Engage => Some(state.record_engage(local, system_time_ticks)),
         FloatOutBoyStateTransition::None if run_state == FloatOutBoyRunState::Running => {
             local
                 .darkride
                 .note_running_tick(ride_state.darkride(), system_time_ticks);
+            None
         }
-        FloatOutBoyStateTransition::None | FloatOutBoyStateTransition::RestoreFlywheel => {}
-    }
+        FloatOutBoyStateTransition::None | FloatOutBoyStateTransition::RestoreFlywheel => None,
+    };
     phase.ride_state = apply_float_out_boy_transition(ride_state, transition);
 
     let reset_runtime =
@@ -994,7 +996,10 @@ pub(super) fn refresh(
     ) {
         super::config_runtime::refresh_disabled_state(state);
     }
-    transition == FloatOutBoyStateTransition::RestoreFlywheel
+    (
+        transition == FloatOutBoyStateTransition::RestoreFlywheel,
+        recorder_trigger,
+    )
 }
 
 #[cfg(test)]

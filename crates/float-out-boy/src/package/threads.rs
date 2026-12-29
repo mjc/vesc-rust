@@ -29,6 +29,8 @@ const AUX_BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_secs(5);
 const AUX_MOTOR_CONFIG_REFRESH_INTERVAL: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_millis(500);
+const AUX_STARTUP_WAIT_TIMEOUT: vescpkg_rs::TickDuration =
+    vescpkg_rs::TickDuration::saturating_from_millis(20);
 
 pub(in crate::package) fn aux_motor_config_refresh_due(
     last_refresh: SystemInstant,
@@ -72,9 +74,15 @@ pub(crate) fn prepare_float_out_boy_aux_thread_tick(
     state: &mut FloatOutBoyPackageState,
     owner: &super::state::FloatOutBoyInternalLedOwner,
     system_time_ticks: SystemInstant,
-) -> super::state::InternalLedStepSnapshot {
-    state.check_frequency_tracking(state.is_running(), system_time_ticks);
-    state.take_internal_led_step(owner, system_time_ticks)
+) -> (
+    super::state::InternalLedStepSnapshot,
+    Option<vescpkg_rs::SampleRate>,
+) {
+    let sample_rate = state.check_frequency_tracking(state.is_running(), system_time_ticks);
+    (
+        state.take_internal_led_step(owner, system_time_ticks),
+        sample_rate,
+    )
 }
 
 /// Start Float Out Boy runtime threads from loader-owned package state.
@@ -163,7 +171,11 @@ fn prepare_main_thread_state_tick(
     input: ControllerInputSnapshot,
     sample: &super::state::MainSample,
     config_slot: &mut ConfigSlot,
-) -> (MainThreadTickOutcome, Option<FloatOutBoyHapticAudioCommand>) {
+) -> (
+    MainThreadTickOutcome,
+    Option<FloatOutBoyHapticAudioCommand>,
+    Option<super::state::DataRecorderTrigger>,
+) {
     // A callback can commit during sampling. Read time under the lock so
     // that callback cannot appear to be in the future.
     let clock = firmware.clock();
@@ -174,13 +186,14 @@ fn prepare_main_thread_state_tick(
     };
     state.refresh_controller_input(input, system_time_ticks, age);
     let alert_level = state.tick_beeper_at(system_time_ticks);
-    let (config_read_token, audio) = state.refresh_main_loop_runtime_state_elapsed(
-        local,
-        sample,
-        &firmware.imu(),
-        &firmware.motor(),
-        system_time_ticks,
-    );
+    let (config_read_token, audio, recorder_trigger) = state
+        .refresh_main_loop_runtime_state_elapsed(
+            local,
+            sample,
+            &firmware.imu(),
+            &firmware.motor(),
+            system_time_ticks,
+        );
     // Assign only on success. Copying the entire slot also copies ~288 bytes
     // under the lock on every idle ARM tick.
     if config_read_token.is_none()
@@ -198,7 +211,7 @@ fn prepare_main_thread_state_tick(
     } else {
         MainThreadTickOutcome::Finished(take_beeper_output(state, local, alert_level))
     };
-    (outcome, audio)
+    (outcome, audio, recorder_trigger)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -291,9 +304,15 @@ fn run_main_thread_startup(
     let imu_frequency = ctx.firmware().settings().imu_sample_rate();
     let frequency_epoch = ctx.firmware().clock().now();
     // Publish startup config immediately so the aux thread initializes LEDs.
-    let _ = ctx.with_state_mut(|state| {
+    let imu_filter_frequency = ctx.with_state_mut(|state| {
         state.finish_startup_configure();
-        state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
+        state.initialize_frequency_tracking(imu_frequency, frequency_epoch)
+    });
+    let _ = ctx.with_shared_state(|shared| {
+        if let Some(rate) = imu_filter_frequency {
+            shared.configure_data_recorder_sample_rate(rate);
+        }
+        shared.signal_startup();
     });
     (startup_time, configure_beeper)
 }
@@ -329,7 +348,7 @@ fn run_main_tick(
         }
         source => ControlFlow::Continue(source),
     })?;
-    let (outcome, audio) = match next {
+    let (outcome, audio, recorder_trigger) = match next {
         ControlFlow::Break(tick) => tick,
         ControlFlow::Continue(source) => {
             let input = ControllerInputSnapshot::sample(source, firmware.inputs(), || {
@@ -338,6 +357,9 @@ fn run_main_tick(
             ctx.with_state_mut(|state| prepare(state, local, input))?
         }
     };
+    if let Some(trigger) = recorder_trigger {
+        let _ = ctx.with_shared_state(|shared| shared.trigger_data_recorder(trigger));
+    }
     if let Some(command) = audio {
         command.apply(firmware.audio());
     }
@@ -395,12 +417,18 @@ fn run_aux_thread_startup(
 ) -> Option<OdometerMeters> {
     let firmware = ctx.firmware();
     let threads = firmware.threads();
-    while !threads.should_terminate()
-        && !ctx.with_state(FloatOutBoyPackageState::startup_configured)?
-    {
-        threads.sleep_for(Duration::from_millis(1));
-    }
-    if threads.should_terminate() {
+    let configured = ctx.with_state(FloatOutBoyPackageState::startup_configured)?;
+    let ready = if configured {
+        !threads.should_terminate()
+    } else {
+        let startup_signal = ctx
+            .with_shared_state(super::state::FloatOutBoySharedState::clone_startup_signal)
+            .unwrap_or_default();
+        startup_signal.wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
+            ctx.with_state(FloatOutBoyPackageState::startup_configured)
+        })?
+    };
+    if !ready {
         return None;
     }
     let (first, second) = read_float_out_boy_footpads(firmware.gpio());
@@ -421,14 +449,18 @@ fn run_aux_led_step(
     system_time_ticks: SystemInstant,
     imu_sample_rate: vescpkg_rs::SampleRate,
 ) {
-    let snapshot = ctx.with_state_mut(|state| {
+    let Some((snapshot, sample_rate)) = ctx.with_state_mut(|state| {
         state.recalibrate_imu_frequency(imu_sample_rate, system_time_ticks);
         prepare_float_out_boy_aux_thread_tick(state, internal_leds, system_time_ticks)
-    });
-    // Render and update WS2812 DMA outside the package state lock.
-    let Some(snapshot) = snapshot else {
+    }) else {
         return;
     };
+    if let Some(sample_rate) = sample_rate {
+        let _ = ctx.with_shared_state(|shared| {
+            shared.configure_data_recorder_sample_rate(sample_rate);
+        });
+    }
+    // Render and update WS2812 DMA outside the package state lock.
     let current_time = if snapshot.needs_clock() {
         ctx.firmware().clock().uptime().as_seconds()
     } else {

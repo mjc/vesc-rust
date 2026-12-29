@@ -46,12 +46,17 @@ fn package_start_installs_typed_float_out_boy_state_for_handler_retrieval() {
 fn package_start_installs_float_out_boy_state_before_callbacks_like_float_out_boy_startup() {
     let firmware = FirmwareTest::new();
     firmware.set_data_recorder_buffer_len(None);
-    let mut expected = FloatOutBoyPackageState::default();
-    expected.initialize_data_recorder(None);
+    let expected = FloatOutBoyPackageState::default();
     let package = firmware
         .start_package_with::<crate::FloatOutBoyPackage>(|start| {
             let mut started = super::install_float_out_boy_package_state(start)?;
             assert!(started.with_runtime_state(|state| *state == expected));
+            assert_eq!(
+                started.with_runtime_shared_state(
+                    crate::package::FloatOutBoySharedState::data_recorder_capable
+                ),
+                Some(false)
+            );
             Ok(started)
         })
         .expect("install startup state");
