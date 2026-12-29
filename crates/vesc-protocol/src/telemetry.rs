@@ -1,13 +1,22 @@
 //! Standard VESC telemetry payloads, including the command byte but excluding UART framing.
 
-use crate::BeReader;
+use crate::{BeReader, parse_short_frame};
 
 /// Single-byte request for the standard, non-selective values reply.
 pub const COMM_GET_VALUES: u8 = 4;
 /// IMU telemetry command.
 pub const COMM_GET_IMU_DATA: u8 = 65;
-/// Request roll and pitch only (big-endian mask 0x0003).
-pub const IMU_ROLL_PITCH_REQUEST: [u8; 3] = [COMM_GET_IMU_DATA, 0, 3];
+/// IMU channel mask bit for roll (radians).
+pub const IMU_MASK_ROLL: u16 = 0x0001;
+/// IMU channel mask bit for pitch (radians).
+pub const IMU_MASK_PITCH: u16 = 0x0002;
+/// IMU channel mask requesting roll and pitch (`0x0003`).
+pub const IMU_MASK_ROLL_PITCH: u16 = IMU_MASK_ROLL | IMU_MASK_PITCH;
+/// Request roll and pitch only (big-endian mask `0x0003`).
+pub const IMU_ROLL_PITCH_REQUEST: [u8; 3] = {
+    let [hi, lo] = IMU_MASK_ROLL_PITCH.to_be_bytes();
+    [COMM_GET_IMU_DATA, hi, lo]
+};
 
 /// The first 54 bytes of a `COMM_GET_VALUES` reply, in integer wire units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +69,13 @@ impl Values {
         let magnitude = u32::from(self.duty_permille.unsigned_abs());
         (magnitude.wrapping_mul(205) >> 11).to_le_bytes()[0]
     }
+
+    /// Return `true` when the raw controller fault code is zero.
+    #[inline]
+    #[must_use]
+    pub const fn is_healthy(&self) -> bool {
+        self.fault == 0
+    }
 }
 
 /// Decode through the fault byte, ignoring any later firmware extensions.
@@ -90,6 +106,13 @@ pub fn decode_values(payload: &[u8]) -> Option<Values> {
         fault: r.read_u8().ok()?,
     };
     (values.duty_permille.unsigned_abs() <= 1000 && values.decivolts > 0).then_some(values)
+}
+
+/// Validate a complete short UART frame and decode its `COMM_GET_VALUES` prefix.
+#[inline]
+#[must_use]
+pub fn decode_values_frame(frame: &[u8]) -> Option<Values> {
+    decode_values(parse_short_frame(frame)?)
 }
 
 /// Roll and pitch rounded to whole degrees in `-180..=180`.
@@ -126,6 +149,13 @@ pub fn decode_imu_roll_pitch(payload: &[u8]) -> Option<ImuRollPitch> {
         pitch_degrees,
         controller_id,
     })
+}
+
+/// Validate a complete short UART frame and decode its roll-and-pitch IMU reply.
+#[inline]
+#[must_use]
+pub fn decode_imu_roll_pitch_frame(frame: &[u8]) -> Option<ImuRollPitch> {
+    decode_imu_roll_pitch(parse_short_frame(frame)?)
 }
 
 /// Convert binary32 radian bits to approximate whole degrees without floating point.
