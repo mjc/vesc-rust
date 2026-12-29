@@ -20,7 +20,7 @@ use vescpkg_rs::{
     MahonyPitchGain, MahonyRollGain, MotorCurrent, MotorCurrentLimit, PidScale, RateCurrentGain,
     Ratio, Rpm, SampleRate, Speed, VescSeconds, Voltage,
 };
-use vescpkg_rs::{BmsTemperature, BmsThresholds};
+use vescpkg_rs::{BmsTemperature, BmsThresholds, BmsThresholdsError};
 use vescpkg_rs::{
     CustomConfigCursor, CustomConfigEditor, CustomConfigImage, SmoothSetpointConfig, VescConfig,
     WireByte,
@@ -255,7 +255,7 @@ impl FloatOutBoyConfigImage {
             && haptic.duty_frequency().as_hertz() > 0.0
             && haptic.error_frequency().as_hertz() > 0.0
             && haptic.vibrate_frequency().as_hertz() > 0.0
-            && (!bms.enabled() || bms.checked_thresholds().is_some())
+            && (!bms.enabled() || bms.try_thresholds().is_ok())
     }
 
     pub(crate) fn copy_from_bytes(&mut self, bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
@@ -601,14 +601,14 @@ impl FloatOutBoyBmsConfig<'_> {
     }
 
     pub(crate) fn thresholds(self) -> BmsThresholds {
-        self.checked_thresholds().unwrap_or(BmsThresholds::DEFAULT)
+        self.try_thresholds().unwrap_or(BmsThresholds::DEFAULT)
     }
 
-    fn checked_thresholds(self) -> Option<BmsThresholds> {
+    fn try_thresholds(self) -> Result<BmsThresholds, BmsThresholdsError> {
         // Refloat disables both cell temperature checks at zero. Keep the saved
         // low limit intact for re-enabling them, but omit it from range validation.
         let high = self.cell_high_temperature();
-        let low = if high == BmsTemperature::default() {
+        let low = if high == BmsTemperature::from_degrees_celsius(0) {
             high
         } else {
             self.cell_low_temperature()
@@ -621,7 +621,6 @@ impl FloatOutBoyBmsConfig<'_> {
             high,
             self.bms_high_temperature(),
         )
-        .ok()
     }
 }
 

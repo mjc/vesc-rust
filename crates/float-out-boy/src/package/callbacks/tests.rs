@@ -40,7 +40,7 @@ fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
 }
 
 #[test]
-fn app_data_callback_logs_malformed_commands_before_state_access() {
+fn app_data_callback_logs_exact_truncated_header_lengths_before_dispatch() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let mut context = TestCallbackContext::new(&mut state);
@@ -55,24 +55,8 @@ fn app_data_callback_logs_malformed_commands_before_state_access() {
             b"Received command data too short: 1 byte.".as_slice(),
         ),
         (
-            [
-                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                FloatOutBoyAppDataCommand::Lock.id(),
-            ]
-            .as_slice(),
-            b"Command data length incorrect: 2".as_slice(),
-        ),
-        (
             [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID - 1, 0].as_slice(),
             b"Invalid Package ID: 100".as_slice(),
-        ),
-        (
-            [
-                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                FloatOutBoyAppDataCommand::Handtest.id(),
-            ]
-            .as_slice(),
-            b"Command data length incorrect: 2".as_slice(),
         ),
     ] {
         let outcome = context.app_data::<FloatOutBoyAppData>(packet);
@@ -87,6 +71,8 @@ fn malformed_payloads_log_the_full_packet_length_without_touching_state() {
     use FloatOutBoyAppDataCommand as Command;
 
     for (command, len) in [
+        (Command::Lock, 2),
+        (Command::Handtest, 2),
         (Command::TuneOther, 13),
         (Command::TuneTilt, 6),
         (Command::GetAllData, 2),
@@ -348,7 +334,7 @@ fn assert_real_handtest_restore_context() {
     ));
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
     assert!(matches!(
-        state.prepare_handtest_command(true),
+        state.prepare_handtest_command(&[1]),
         Some(super::super::state::PreparedConfigRestore::AcceptedWithoutRead)
     ));
 
@@ -747,6 +733,17 @@ fn query_app_data_early_rejections_and_fault_fast_path_skip_state_lock() {
 fn recorder_reports_missing_request_fields_and_unavailable_storage() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let assert_rejected = |state: &mut FloatOutBoyPackageState, payload: &[u8], message: &str| {
+        let mut request = std::vec![
+            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+            FloatOutBoyAppDataCommand::DataRecord.id()
+        ];
+        request.extend_from_slice(payload);
+        let outcome = TestCallbackContext::new(state).app_data::<FloatOutBoyAppData>(&request);
+        assert_eq!(outcome.state_phase_count(), 1);
+        assert_eq!(outcome.reply(), None);
+        assert_eq!(last_log(&firmware), message.as_bytes());
+    };
     for (payload, message) in [
         (&[1][..], "Data Record request missing data."),
         (&[1, 4][..], "Data Record request missing value, length: 2"),
@@ -755,17 +752,12 @@ fn recorder_reports_missing_request_fields_and_unavailable_storage() {
             "Data Record request missing offset, length: 5",
         ),
     ] {
-        let mut request = std::vec![101, 41];
-        request.extend_from_slice(payload);
-        let outcome = TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&request);
-        assert_eq!(outcome.reply(), None);
-        assert_eq!(last_log(&firmware), message.as_bytes());
+        assert_rejected(&mut state, payload, message);
     }
     state.stop_data_recorder();
-    let outcome =
-        TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&[101, 41, 1, 0]);
-    assert_eq!(outcome.reply(), None);
-    assert_eq!(last_log(&firmware), b"Data Record not supported.");
+    for payload in [&[1, 0][..], &[1]] {
+        assert_rejected(&mut state, payload, "Data Record not supported.");
+    }
 }
 
 #[test]

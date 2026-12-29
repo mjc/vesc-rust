@@ -8,7 +8,7 @@ use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataComma
 pub(crate) struct FloatOutBoyAppData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandError {
+enum FloatOutBoyCommandHeaderError {
     Truncated(usize),
     InvalidPackageId(u8),
     InvalidLength(usize),
@@ -16,16 +16,16 @@ enum CommandError {
 
 fn float_out_boy_command(
     bytes: &[u8],
-) -> Result<Option<(FloatOutBoyAppDataCommand, &[u8])>, CommandError> {
+) -> Result<Option<(FloatOutBoyAppDataCommand, &[u8])>, FloatOutBoyCommandHeaderError> {
     use FloatOutBoyAppDataCommand as Command;
 
     let [package_id, command, payload @ ..] = bytes else {
-        return Err(CommandError::Truncated(bytes.len()));
+        return Err(FloatOutBoyCommandHeaderError::Truncated(bytes.len()));
     };
     if *package_id != FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID {
-        return Err(CommandError::InvalidPackageId(*package_id));
+        return Err(FloatOutBoyCommandHeaderError::InvalidPackageId(*package_id));
     }
-    let Ok(command) = FloatOutBoyAppDataCommand::try_from(*command) else {
+    let Ok(command) = Command::try_from(*command) else {
         return Ok(None);
     };
     let valid_length = match command {
@@ -38,24 +38,27 @@ fn float_out_boy_command(
         _ => true,
     };
     if !valid_length {
-        return Err(CommandError::InvalidLength(bytes.len()));
+        return Err(FloatOutBoyCommandHeaderError::InvalidLength(bytes.len()));
     }
     Ok(Some((command, payload)))
 }
 
 #[inline(never)]
-fn log_command_error(effects: &vescpkg_rs::FirmwareEffects, error: CommandError) {
+fn log_float_out_boy_command_header_error(
+    effects: &vescpkg_rs::FirmwareEffects,
+    error: FloatOutBoyCommandHeaderError,
+) {
     let mut log = vescpkg_rs::FirmwareLog::<64>::new();
     match error {
-        CommandError::Truncated(len) => {
+        FloatOutBoyCommandHeaderError::Truncated(len) => {
             log.write_bytes(b"Received command data too short: ");
             log.write_bytes(if len == 0 { b"0 bytes." } else { b"1 byte." });
         }
-        CommandError::InvalidLength(len) => {
+        FloatOutBoyCommandHeaderError::InvalidLength(len) => {
             log.write_bytes(b"Command data length incorrect: ");
             log.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
         }
-        CommandError::InvalidPackageId(package_id) => {
+        FloatOutBoyCommandHeaderError::InvalidPackageId(package_id) => {
             log.write_bytes(b"Invalid Package ID: ");
             log.write_u8_decimal(package_id);
         }
@@ -167,10 +170,9 @@ fn handle_lock_packet(
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let [flag, ..] = payload else {
+    let Some(disabled) = payload.first() else {
         return false;
     };
-    let disabled = *flag != 0;
     let token = context.with_state_mut(|state| {
         if state.is_running() {
             None
@@ -181,7 +183,7 @@ fn handle_lock_packet(
     if let Some(read_token) = token {
         let mut loaded = context.with_effects(super::state::load_persisted_config);
         let (applied, write_token) = context.with_state_mut(|state| {
-            let applied = state.apply_lock_from_persisted(&mut loaded, disabled, now());
+            let applied = state.apply_lock_from_persisted(&mut loaded, *disabled != 0, now());
             state.finish_config_eeprom_read(read_token);
             let write_token = if applied {
                 state.begin_pending_config_write()
@@ -215,11 +217,7 @@ fn handle_handtest_packet(
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let [flag, ..] = payload else {
-        return false;
-    };
-    let enable = *flag != 0;
-    let Some(action) = context.with_state_mut(|state| state.prepare_handtest_command(enable))
+    let Some(action) = context.with_state_mut(|state| state.prepare_handtest_command(payload))
     else {
         return false;
     };
@@ -495,7 +493,7 @@ pub(super) fn dispatch_app_data(
         Ok(Some(command)) => command,
         Ok(None) => return false,
         Err(error) => {
-            context.with_effects(|effects| log_command_error(effects, error));
+            context.with_effects(|effects| log_float_out_boy_command_header_error(effects, error));
             return false;
         }
     };

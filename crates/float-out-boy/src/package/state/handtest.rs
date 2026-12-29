@@ -28,12 +28,18 @@ impl FloatOutBoyPackageState {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn prepare_handtest_command(
         &mut self,
-        enable: bool,
+        payload: &[u8],
     ) -> Option<super::PreparedConfigRestore> {
+        // QML sends `[101, COMMAND_HANDTEST, on]` from `ui.qml.in:764-768`;
+        // Float Out Boy C dispatches it at `third_party/float-out-boy/src/main.c:2226-2228`
+        // and applies READY/NORMAL/HANDTEST gates at `third_party/float-out-boy/src/main.c:1421-1430`.
+        let [on, ..] = payload else {
+            return None;
+        };
         if self.config_eeprom_operation_in_progress() {
             return None;
         }
-        let restore = self.apply_handtest_request(enable);
+        let restore = self.apply_handtest_request(*on != 0);
         if restore {
             let token = self.begin_config_eeprom_read()?;
             Some(super::PreparedConfigRestore::Read(token))

@@ -180,7 +180,7 @@ fn flywheel_and_handtest_restore_claim_eeprom_read_lock() {
             FloatOutBoyMode::Handtest,
         ));
     let Some(super::PreparedConfigRestore::Read(token)) =
-        handtest_state.prepare_handtest_command(false)
+        handtest_state.prepare_handtest_command(&[0])
     else {
         panic!("handtest disable should reserve a config read");
     };

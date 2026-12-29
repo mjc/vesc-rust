@@ -1193,6 +1193,12 @@ mod tests {
         );
         assert!(recorder.flags().contains(DataRecorderFlags::RECORDING));
 
+        let before = recorder;
+        for payload in [&[][..], &[2], &[1, 1], &[1, 255], &[2, 2], &[2, 2, 0, 0, 0]] {
+            assert_eq!(recorder.handle_request(payload), DataRecorderReply::None);
+            assert_eq!(recorder, before);
+        }
+
         assert!(recorder.sample([0, 0, 0, 0]));
         assert!(recorder.sample([0, 0, 0, 0]));
         assert_eq!(recorder.records().get(0), Some([0, 0, 0, 1]));

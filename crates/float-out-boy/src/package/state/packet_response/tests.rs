@@ -625,7 +625,13 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
             ],
         );
         assert!(handled);
-        packet[58] & 1 != 0
+        let refloat_protocol::InfoReply::V2(info) =
+            refloat_protocol::info::decode_info_app_data(&packet).unwrap()
+        else {
+            panic!("expected Info v2");
+        };
+        info.capabilities
+            .contains(refloat_protocol::Capabilities::LEDS)
     };
     let mut config = *state.serialized_config();
     config[232] = FloatOutBoyLedMode::Internal.id();

@@ -179,6 +179,14 @@ fn zero_decimation_selects_every_sample_even_after_rate_changes() {
         &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
     );
     assert_eq!(started, [vec![101, 41, 1, 0b111, 1, 0, 100]]);
+    for tick in 1..=2 {
+        state.sample_data_recorder(SystemInstant::from_ticks(tick));
+    }
+    let (_, header) = handle(
+        &mut state,
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 1]),
+    );
+    assert_eq!(header[0][2..6], 2_u32.to_be_bytes());
 }
 
 #[test]
