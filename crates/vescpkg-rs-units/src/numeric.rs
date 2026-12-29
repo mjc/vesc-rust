@@ -171,46 +171,12 @@ pub fn ema_alpha_elapsed(cutoff: Frequency, elapsed: VescSeconds) -> f32 {
         .map_or(0.0, |rate| ema_alpha(cutoff, rate))
 }
 
-/// Approximate `exp(-x)` for `x` in `[0.1, 10.0)` without `std` or `libm`.
-///
-/// Reduces `x = k * ln(2) + r` with `|r| <= ln(2) / 2` using a high/low split
-/// of `ln(2)` so `k * LN2_HI` is exact in `f32`, then evaluates a degree-7
-/// Taylor polynomial for `exp(-r)` and scales by `2^-k`.
-fn exp_neg(x: f32) -> f32 {
-    const MAGIC: f32 = 8_388_608.0; // 2^23: adding this rounds non-negative values to integer.
-    const LN2_HI: f32 = 0.693_115_23; // 0x3f31_7000; lower 12 mantissa bits are zero.
-    const LN2_LO: f32 = 3.194_618_3e-5; // 0x3805_fdf4; residual so LN2_HI + LN2_LO approximates ln(2).
-    const EXPONENT_SCALE: u32 = 0x0080_0000; // 1 << 23.
-    const EXPONENT_BIAS: u32 = 127;
-
-    let shifted = x * core::f32::consts::LOG2_E + MAGIC;
-    let k = shifted - MAGIC;
-    let exponent_drop = shifted.to_bits().saturating_sub(MAGIC.to_bits());
-    let neg_r = (k * LN2_HI - x) + k * LN2_LO;
-    let p = ((((((neg_r * (1.0 / 5040.0) + (1.0 / 720.0)) * neg_r + (1.0 / 120.0)) * neg_r
-        + (1.0 / 24.0))
-        * neg_r
-        + (1.0 / 6.0))
-        * neg_r
-        + 0.5)
-        * neg_r
-        + 1.0)
-        * neg_r
-        + 1.0;
-    let scale = f32::from_bits(
-        EXPONENT_BIAS
-            .saturating_sub(exponent_drop)
-            .saturating_mul(EXPONENT_SCALE),
-    );
-    p * scale
-}
-
 /// Return the continuous-time exponential smoothing coefficient `1 - exp(-elapsed / tau)`,
 /// or `0.0` when either duration is non-finite or not strictly positive.
 ///
 /// Matches `mjc/bldc` PR #33 (`util/batt_esr.c`): returns `1.0` for
 /// `elapsed / tau >= 10.0`, uses a 4th-order Taylor series for `x < 0.1` to avoid
-/// cancellation, and uses a `no_std` range-reduced exponential otherwise.
+/// cancellation, and uses [`crate::math::exp_neg`] otherwise.
 #[must_use]
 pub fn ema_alpha_tau(elapsed: VescSeconds, tau: VescSeconds) -> f32 {
     if !elapsed.is_finite() || !elapsed.is_positive() || !tau.is_finite() || !tau.is_positive() {
@@ -223,10 +189,7 @@ pub fn ema_alpha_tau(elapsed: VescSeconds, tau: VescSeconds) -> f32 {
     if x >= 10.0 {
         return 1.0;
     }
-    if x < 0.1 {
-        return x * (1.0 - x * (0.5 - x * (1.0 / 6.0 - x / 24.0)));
-    }
-    1.0 - exp_neg(x)
+    crate::math::one_minus_exp_neg(x)
 }
 
 /// Fixed-state smoothed, rate-limited angle output.

@@ -35,7 +35,6 @@ runtime-probe = []
 test-support = []
 
 [dev-dependencies]
-libm = "0.2"
 rstest = "0.29.1"
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]

@@ -2,7 +2,7 @@
 //!
 //! These helpers avoid software division routines (such as `u32_div_rem` and
 //! `__aeabi_uidiv` on Cortex-M0 / Thumb-1) using exact multiply-shift math with
-//! proven integer domains. All functions are `const fn`, panic-free, float-arithmetic-free,
+//! proven integer domains. All functions are `const fn`, panic-free, float-free,
 //! and avoid `as` casts and checked arithmetic side effects.
 
 /// Magic multiplier for exact `floor(value / 10)` on all `u16` inputs.
@@ -237,54 +237,4 @@ pub const fn div_u32_by_10_000(value: u32) -> u32 {
     let [q0, q1, q2, q3, _, _, _, _] =
         (wide.wrapping_mul(DIV_BY_10_000_U32_MUL) >> DIV_BY_10_000_U32_SHIFT).to_le_bytes();
     u32::from_le_bytes([q0, q1, q2, q3])
-}
-
-/// IEEE-754 `f32` bit patterns for `2^(-r/4)` with `r` in `0..=3`, matching
-/// `bldc` PR #79 (`fast_pow2_neg_quarter`).
-const POW2_NEG_QUARTER_FRAC: [u32; 4] = [
-    0x3f80_0000, // 1.0f         = 2^(-0/4)
-    0x3f57_44fd, // 0.840896415f = 2^(-1/4)
-    0x3f35_04f3, // 0.707106781f = 2^(-2/4)
-    0x3f18_37f0, // 0.594603558f = 2^(-3/4)
-];
-const POW2_NEG_QUARTER_MAX_N: i32 = 504;
-const F32_EXP_SHIFT: u32 = 23;
-
-/// Compute `2^(-n/4)` via a 4-entry fractional table and IEEE-754 exponent
-/// subtraction, matching `bldc` PR #79's `fast_pow2_neg_quarter`.
-///
-/// Exact to 0 ULP for every `n` in `0..=503` (biased exponent remains `>= 1`,
-/// so every value in this range is a normal `f32`). Clamps `n <= 0` to `1.0`
-/// and `n >= 504` to `0.0`. Note that `n = 504` (`2^-126 = f32::MIN_POSITIVE`)
-/// is clamped to `0.0` to match PR #79 bit-for-bit.
-///
-/// # Examples
-///
-/// ```
-/// use vescpkg_rs_units::fixed_point::pow2_neg_quarter;
-///
-/// assert_eq!(pow2_neg_quarter(0), 1.0);
-/// assert_eq!(pow2_neg_quarter(-4), 1.0);
-/// assert_eq!(pow2_neg_quarter(4), 0.5);
-/// assert_eq!(pow2_neg_quarter(504), 0.0);
-/// ```
-#[inline]
-#[must_use]
-pub const fn pow2_neg_quarter(n: i32) -> f32 {
-    if n <= 0 {
-        return 1.0;
-    }
-    if n >= POW2_NEG_QUARTER_MAX_N {
-        return 0.0;
-    }
-    let u = u32::from_le_bytes(n.to_le_bytes());
-    let [f0, f1, f2, f3] = POW2_NEG_QUARTER_FRAC;
-    let frac_bits = match u & 3 {
-        0 => f0,
-        1 => f1,
-        2 => f2,
-        _ => f3,
-    };
-    let bits = frac_bits.wrapping_sub((u >> 2) << F32_EXP_SHIFT);
-    f32::from_bits(bits)
 }

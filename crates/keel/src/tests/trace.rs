@@ -129,7 +129,8 @@ fn trace_preserves_contact_edge_and_previous_command_after_logger_stop() {
     assert_eq!(word(&last, 16), f.acquired.as_ticks());
     assert_eq!(signed(&last, 22), 16);
     assert_eq!(signed(&last, 30), -201);
-    assert!((f32::from(signed(&last, 34)) * 0.005 - command.as_amps()).abs() < 0.0026);
+    // `amps` is truncated at 0.005 A resolution (`saturating_trunc_f32_to_i16`).
+    assert!((f32::from(signed(&last, 34)) * 0.005 - command.as_amps()).abs() < 0.0051);
     assert_eq!(signed(&last, 36), 125);
     assert_eq!(signed(&last, 38), 3125);
     assert_eq!(r.motor.releases.get(), 1);

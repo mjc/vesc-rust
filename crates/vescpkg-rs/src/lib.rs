@@ -139,19 +139,17 @@ mod firmware_str;
 pub mod gnss;
 mod lifecycle_core;
 pub mod logging;
-/// Pure-Rust `no_std` float math entrypoints (zero `libm` dependency).
+/// Hardware `vsqrt.f32` override on Cortex-M4F; falls back to `vescpkg_rs_units::math::sqrt`.
 #[cfg(feature = "math")]
-pub mod math;
+mod sqrt;
+#[cfg(feature = "math")]
+pub(crate) use sqrt::sqrt;
 /// Allocation-free filters, slews, kinematics, and ring-index math helpers.
 pub mod numeric;
 pub mod nvm;
 pub mod packet;
 pub mod plot;
 pub mod pwm;
-#[cfg(feature = "math")]
-pub use math::{
-    acos, asin, atan, atan2, cos, exp, fast_atan2, floor, fmod, pow, round, sin, sqrt, tan, tanh,
-};
 pub mod runtime;
 pub mod sample_rate_tracker;
 pub mod settings;

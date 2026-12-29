@@ -293,9 +293,9 @@ pub struct Controller {
     plan: [f32; 4],
 }
 
-// 1 - exp(-x), via the [2/2] Pade approximation. Only used for 0 <= x <= 2.
+// 1 - exp(-x), via `vescpkg_rs_units::math::one_minus_exp_neg`.
 pub(crate) fn relax(x: f32) -> f32 {
-    12. * x / (12. + x * (6. + x))
+    vescpkg_rs_units::math::one_minus_exp_neg(x)
 }
 
 fn advance_current_estimate(

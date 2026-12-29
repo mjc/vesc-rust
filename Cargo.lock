@@ -1816,7 +1816,6 @@ dependencies = [
  "bitflags 2.13.3",
  "embedded-hal",
  "embedded-io",
- "libm",
  "pin-init",
  "proptest",
  "rstest",
@@ -1842,6 +1841,7 @@ name = "vescpkg-rs-units"
 version = "0.1.0"
 dependencies = [
  "fugit",
+ "libm",
  "proptest",
 ]
 

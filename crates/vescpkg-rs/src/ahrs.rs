@@ -124,8 +124,8 @@ impl CentripetalAttitude {
             -(gyro_rad_s[1] * u[2] - gyro_rad_s[2] * u[1]) / crate::sqrt(yz)
         };
         AttitudeStep::Updated(AttitudeEstimate {
-            pitch_rad: crate::asin(u[0].clamp(-1.0, 1.0)),
-            roll_rad: crate::atan2(u[1], u[2]),
+            pitch_rad: vescpkg_rs_units::math::asin_with(u[0].clamp(-1.0, 1.0), crate::sqrt),
+            roll_rad: vescpkg_rs_units::math::atan2(u[1], u[2]),
             vertical_mps2: KEEL_GRAVITY * (keel_dot(u, accel_g) - 1.0),
             pitch_rate_rad_s,
         })
@@ -334,7 +334,10 @@ impl CentripetalAttitude {
     /// Nose-down positive Keel pitch in radians.
     #[must_use]
     pub fn pitch_rad(&self) -> f32 {
-        crate::asin(keel_up(self.quaternion())[0].clamp(-1.0, 1.0))
+        vescpkg_rs_units::math::asin_with(
+            keel_up(self.quaternion())[0].clamp(-1.0, 1.0),
+            crate::sqrt,
+        )
     }
     /// Nose-down positive typed pitch angle.
     #[must_use]
@@ -345,7 +348,7 @@ impl CentripetalAttitude {
     #[must_use]
     pub fn roll_rad(&self) -> f32 {
         let u = keel_up(self.quaternion());
-        crate::atan2(u[1], u[2])
+        vescpkg_rs_units::math::atan2(u[1], u[2])
     }
     /// Right-wing-down positive typed roll angle.
     #[must_use]
@@ -666,19 +669,19 @@ fn initial_quaternion(
     {
         return None;
     }
-    let roll = crate::atan2(ay, az);
-    let pitch = crate::atan2(-ax, crate::sqrt(ay * ay + az * az));
-    let (sr, cr) = (crate::sin(roll), crate::cos(roll));
-    let (sp, cp) = (crate::sin(pitch), crate::cos(pitch));
+    let roll = vescpkg_rs_units::math::atan2(ay, az);
+    let pitch = vescpkg_rs_units::math::atan2(-ax, crate::sqrt(ay * ay + az * az));
+    let (sr, cr) = vescpkg_rs_units::math::sin_cos(roll);
+    let (sp, cp) = vescpkg_rs_units::math::sin_cos(pitch);
     let horizontal_x = mx * cp + mz * sp;
     let horizontal_y = mx * sr * sp + my * cr - mz * sr * cp;
     if crate::sqrt(horizontal_x * horizontal_x + horizontal_y * horizontal_y) <= f32::EPSILON {
         return None;
     }
-    let yaw = crate::atan2(-horizontal_y, horizontal_x);
-    let (sr, cr) = (crate::sin(roll * 0.5), crate::cos(roll * 0.5));
-    let (sp, cp) = (crate::sin(pitch * 0.5), crate::cos(pitch * 0.5));
-    let (sy, cy) = (crate::sin(yaw * 0.5), crate::cos(yaw * 0.5));
+    let yaw = vescpkg_rs_units::math::atan2(-horizontal_y, horizontal_x);
+    let (sr, cr) = vescpkg_rs_units::math::sin_cos(roll * 0.5);
+    let (sp, cp) = vescpkg_rs_units::math::sin_cos(pitch * 0.5);
+    let (sy, cy) = vescpkg_rs_units::math::sin_cos(yaw * 0.5);
     Some([
         cr * cp * cy + sr * sp * sy,
         sr * cp * cy - cr * sp * sy,
@@ -762,7 +765,10 @@ impl AxisMahony {
     pub fn pitch(&self) -> Angle {
         let [scalar, body_x, body_y, body_z] = self.orientation;
         let projection = -2.0 * (body_x * body_z - scalar * body_y);
-        Angle::from_radians(crate::asin(projection.clamp(-1.0, 1.0)))
+        Angle::from_radians(vescpkg_rs_units::math::asin_with(
+            projection.clamp(-1.0, 1.0),
+            crate::sqrt,
+        ))
     }
 
     /// Integrate one IMU sample with caller-owned acceleration confidence policy.

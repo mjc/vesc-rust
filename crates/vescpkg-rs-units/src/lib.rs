@@ -103,6 +103,7 @@ pub mod battery;
 pub mod electrical;
 pub mod fixed_point;
 pub mod gnss;
+pub mod math;
 pub mod mechanics;
 pub mod motion;
 pub mod numeric;
