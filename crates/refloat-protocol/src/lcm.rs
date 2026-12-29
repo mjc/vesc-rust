@@ -19,6 +19,8 @@ pub const MAX_LCM_NAME_LENGTH: usize = 20;
 pub const MAX_LCM_PAYLOAD_LENGTH: usize = 64;
 const TELEMETRY_LEN: usize = 9;
 const BRIGHTNESS_LEN: usize = 3;
+/// ESC callback header and complete disabled poll reply.
+pub const LCM_POLL_APP_HEADER: [u8; 2] = [PACKAGE_ID, Command::LcmPoll.id()];
 /// Three-byte VESC custom app-data prefix for `COMMAND_LCM_POLL` (`[36, 101, 24]`).
 pub const LCM_POLL_HEADER: [u8; 3] = [COMM_CUSTOM_APP_DATA, PACKAGE_ID, Command::LcmPoll.id()];
 /// Three-byte VESC custom app-data prefix for `COMMAND_CHARGING_STATE` (`[36, 101, 28]`).
@@ -647,6 +649,15 @@ impl LcmPollReply<'_> {
         }
     }
 
+    /// Exact ESC callback length including `[101, 24]`.
+    #[inline]
+    #[must_use]
+    pub const fn encoded_app_data_len(&self) -> usize {
+        LCM_POLL_APP_HEADER
+            .len()
+            .saturating_add(self.encoded_body_len())
+    }
+
     /// Exact encoded byte length including `[36, 101, 24]`.
     #[inline]
     #[must_use]
@@ -727,35 +738,113 @@ pub fn decode_lcm_poll_payload(payload: &[u8]) -> Result<LcmPollReply<'_>, Decod
     decode_lcm_poll_body(body)
 }
 
-/// Write a `COMMAND_LCM_POLL` reply (including `[36, 101, 24]`) into `out`.
+/// Raw ESC poll fields after producer-specific scaling and saturation.
 ///
-/// Checks [`LcmPollReply::encoded_len`] before writing any byte, so errors leave
-/// `out` untouched.
+/// Use this for compatibility with firmware that can report e.g. zero voltage
+/// during startup. It preserves every byte, including values rejected by
+/// [`decode_lcm_poll_app_data`]. Use [`LcmSample`] for validated replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LcmPollTelemetry {
+    /// Packed state, footpad and handtest flags.
+    pub flags: u8,
+    /// Firmware fault code.
+    pub fault: u8,
+    /// Duty percentage or absolute pitch in degrees.
+    pub level: u8,
+    /// Electrical revolutions per minute.
+    pub erpm: i16,
+    /// Input current in whole amperes.
+    pub input_amps: i16,
+    /// Input voltage in tenths of a volt.
+    pub decivolts: i16,
+}
+
+impl LcmPollTelemetry {
+    /// Size of the callback header, telemetry and brightness, before any relay.
+    pub const WITH_BRIGHTNESS_LEN: usize =
+        LCM_POLL_APP_HEADER.len() + TELEMETRY_LEN + BRIGHTNESS_LEN;
+
+    /// Encode a compact ESC reply without lighting or relay bytes.
+    #[inline]
+    #[must_use]
+    pub const fn to_app_data(self) -> [u8; LCM_POLL_APP_HEADER.len() + TELEMETRY_LEN] {
+        let [package, command] = LCM_POLL_APP_HEADER;
+        let [rh, rl] = self.erpm.to_be_bytes();
+        let [ah, al] = self.input_amps.to_be_bytes();
+        let [vh, vl] = self.decivolts.to_be_bytes();
+        [
+            package, command, self.flags, self.fault, self.level, rh, rl, ah, al, vh, vl,
+        ]
+    }
+
+    /// Encode the fixed ESC reply preceding any opaque relay bytes.
+    #[inline]
+    #[must_use]
+    pub const fn with_brightness(self, brightness: [u8; 3]) -> [u8; Self::WITH_BRIGHTNESS_LEN] {
+        let mut out = [0; Self::WITH_BRIGHTNESS_LEN];
+        let data = self.to_app_data();
+        let (prefix, lights) = out.split_at_mut(data.len());
+        prefix.copy_from_slice(&data);
+        lights.copy_from_slice(&brightness);
+        out
+    }
+}
+
+/// Write ESC callback bytes starting with `[101, 24]`. The firmware supplies
+/// `COMM_CUSTOM_APP_DATA` when it transmits the reply.
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError::BufferTooSmall`] if `out.len() < reply.encoded_len()`.
+/// Returns [`EncodeError::BufferTooSmall`] without modifying a short destination.
+pub fn encode_lcm_poll_app_data(
+    reply: &LcmPollReply<'_>,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    check_capacity(reply.encoded_app_data_len(), out.len())?;
+    let mut w = BeWriter::new(out);
+    match reply {
+        LcmPollReply::Disabled => {
+            let _ = w.write_bytes(&LCM_POLL_APP_HEADER);
+        }
+        LcmPollReply::Active(sample) => {
+            let telemetry = LcmPollTelemetry {
+                flags: sample.flags().encode(),
+                fault: sample.fault(),
+                level: sample.level(),
+                erpm: sample.erpm(),
+                input_amps: sample.input_amps(),
+                decivolts: sample.decivolts().cast_signed(),
+            };
+            let _ = w.write_bytes(&telemetry.to_app_data());
+            if let LcmExtension::Lighting { brightness, relay } = sample.extension() {
+                let _ = w.write_bytes(&brightness.as_array());
+                let _ = w.write_bytes(relay.as_bytes());
+            }
+        }
+    }
+    Ok(w.written())
+}
+
+/// Write a full VESC poll reply payload starting with `[36, 101, 24]`.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::BufferTooSmall`] without modifying a short destination.
 pub fn encode_lcm_poll_reply(
     reply: &LcmPollReply<'_>,
     out: &mut [u8],
 ) -> Result<usize, EncodeError> {
     let required = reply.encoded_len();
-    check_capacity(required, out.len())?;
-    let mut w = BeWriter::new(out);
-    let _ = w.write_bytes(&LCM_POLL_HEADER);
-    if let LcmPollReply::Active(sample) = reply {
-        let _ = w.write_u8(sample.flags().encode());
-        let _ = w.write_u8(sample.fault());
-        let _ = w.write_u8(sample.level());
-        let _ = w.write_i16(sample.erpm());
-        let _ = w.write_i16(sample.input_amps());
-        let _ = w.write_bytes(&sample.voltage().to_be_bytes());
-        if let LcmExtension::Lighting { brightness, relay } = sample.extension() {
-            let _ = w.write_bytes(&brightness.as_array());
-            let _ = w.write_bytes(relay.as_bytes());
-        }
-    }
-    Ok(w.written())
+    let available = out.len();
+    let Some((command, app_data)) = out.get_mut(..required).and_then(<[_]>::split_first_mut) else {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available,
+        });
+    };
+    *command = COMM_CUSTOM_APP_DATA;
+    encode_lcm_poll_app_data(reply, app_data)?;
+    Ok(required)
 }
 
 /// Encode a `COMMAND_LCM_POLL` reply as a sealed short VESC frame into `out`.
@@ -771,7 +860,6 @@ pub fn encode_lcm_poll_reply_frame_into(
 ) -> Result<usize, EncodeError> {
     let required = reply.encoded_frame_len();
     check_capacity(required, out.len())?;
-    let app_data_len = reply.encoded_len();
     let Some(payload) = out.get_mut(2..required.saturating_sub(3)) else {
         return Err(EncodeError::BufferTooSmall {
             required,
@@ -779,7 +867,7 @@ pub fn encode_lcm_poll_reply_frame_into(
         });
     };
     let written = encode_lcm_poll_reply(reply, payload)?;
-    seal_frame_with_app_data(out, written.max(app_data_len))
+    seal_frame_with_app_data(out, written)
 }
 
 /// Build a constant short VESC `COMMAND_LCM_POLL` (`[36, 101, 24, name...]`) frame

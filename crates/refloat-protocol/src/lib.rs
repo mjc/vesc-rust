@@ -85,13 +85,13 @@ pub use info::{
 };
 pub use lcm::{
     CHARGING_STATE_FRAME_LEN, CHARGING_STATE_HEADER, CHARGING_STATE_MAGIC, ChargingState,
-    Decivolts, LCM_POLL_HEADER, LcmBrightness, LcmDeviceInfo, LcmExtension, LcmFlags, LcmLightCtrl,
-    LcmLightInfo, LcmMotion, LcmPollReply, LcmSample, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH,
-    MAX_LCM_POLL_FRAME, POLL_FRAME_OVERHEAD, Percent, PitchDegrees, Relay,
-    decode_charging_state_body, decode_lcm_poll_app_data, decode_lcm_poll_body,
-    decode_lcm_poll_payload, encode_charging_state_frame, encode_lcm_poll_frame,
-    encode_lcm_poll_reply, encode_lcm_poll_reply_frame_into, encode_lcm_poll_request_frame_into,
-    write_lcm_poll_frame,
+    Decivolts, LCM_POLL_APP_HEADER, LCM_POLL_HEADER, LcmBrightness, LcmDeviceInfo, LcmExtension,
+    LcmFlags, LcmLightCtrl, LcmLightInfo, LcmMotion, LcmPollReply, LcmPollTelemetry, LcmSample,
+    MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, MAX_LCM_POLL_FRAME, POLL_FRAME_OVERHEAD, Percent,
+    PitchDegrees, Relay, decode_charging_state_body, decode_lcm_poll_app_data,
+    decode_lcm_poll_body, decode_lcm_poll_payload, encode_charging_state_frame,
+    encode_lcm_poll_app_data, encode_lcm_poll_frame, encode_lcm_poll_reply,
+    encode_lcm_poll_reply_frame_into, encode_lcm_poll_request_frame_into, write_lcm_poll_frame,
 };
 pub use realtime::{
     REALTIME_REQUEST_LEN, RealtimeHeader, RealtimeRequest, RtControlFlags, RtExtraFlags, RtMask1,
