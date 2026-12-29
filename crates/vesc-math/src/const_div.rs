@@ -232,7 +232,7 @@ const fn find_ratio_floor(num: u32, den: u32, max_in: u32) -> Option<(u32, u32)>
     let max_x = widen_u32(max_in);
     let max_u32 = widen_u32(u32::MAX);
     let mut shift = 0_u32;
-    while shift <= 32 {
+    while shift < 32 {
         let two_s = 1_u128 << shift;
         let scaled = widen_u64(n) << shift;
         let d_wide = widen_u64(d);
@@ -274,7 +274,7 @@ const fn find_ratio_round(num: u32, den: u32, max_in: u32) -> Option<(u32, u32)>
     let max_x = widen_u64(widen_u32(max_in));
     let max_u32 = widen_u64(widen_u32(u32::MAX));
     let mut shift = 1_u32;
-    while shift <= 32 {
+    while shift < 32 {
         let two_s = 1_u128 << shift;
         let half = 1_u128 << shift.wrapping_sub(1);
         let scaled = n_wide << shift;
@@ -304,7 +304,7 @@ const fn find_mul_for_rem(d_odd: u32, rem_max: u32) -> Option<(u32, u32, bool)> 
     let rem_wide = widen_u64(widen_u32(rem_max));
     let max_u32 = widen_u64(widen_u32(u32::MAX));
     let mut shift = 1_u32;
-    while shift <= 32 {
+    while shift < 32 {
         let two_s = 1_u128 << shift;
         let m_wide = two_s.div_ceil(d_wide);
         if m_wide > max_u32 || rem_wide.saturating_mul(m_wide) > max_u32 {
@@ -1017,9 +1017,9 @@ mod tests {
     use super::{
         By, DivConst, div_ceil_const_u8, div_ceil_const_u16, div_ceil_const_u32, div_const_u8,
         div_const_u16, div_const_u32, div_rem_const_u8, div_rem_const_u16, div_rem_const_u32,
-        eval_plan, exec_div_u32_m0_for_test, find_mulhi_u32, find_ratio_floor, find_ratio_round,
-        mulhi_u32, plan_div, rem_const_u8, rem_const_u16, rem_const_u32, scale_ratio_floor,
-        scale_ratio_round,
+        eval_plan, exec_div_u32_m0_for_test, find_mul_for_rem, find_mulhi_u32, find_ratio_floor,
+        find_ratio_round, mulhi_u32, plan_div, rem_const_u8, rem_const_u16, rem_const_u32,
+        scale_ratio_floor, scale_ratio_round,
     };
 
     #[test]
@@ -1111,6 +1111,42 @@ mod tests {
         check_ratio_round!(3, 4, 1_000);
         check_ratio_round!(5, 1, 1_000);
         check_ratio_round!(0, 7, 1_000);
+    }
+
+    #[test]
+    fn planners_never_select_shift_32() {
+        for &(num, den, max_in) in &[
+            (1_000_000_000_u32, 3_000_000_001_u32, 1_u32),
+            (2_000_000_000, 3_000_000_001, 1),
+            (1, 0x8000_0001, 1),
+            (1, u32::MAX, 1),
+        ] {
+            if let Some((_, shift)) = find_ratio_floor(num, den, max_in) {
+                assert!(
+                    shift < 32,
+                    "find_ratio_floor({num}/{den}, {max_in}) shift={shift}"
+                );
+            }
+            if let Some((_, shift)) = find_ratio_round(num, den, max_in) {
+                assert!(
+                    shift < 32,
+                    "find_ratio_round({num}/{den}, {max_in}) shift={shift}"
+                );
+            }
+            if let Some((_, shift, _)) = find_mul_for_rem(den, max_in) {
+                assert!(
+                    shift < 32,
+                    "find_mul_for_rem({den}, {max_in}) shift={shift}"
+                );
+            }
+        }
+
+        // Exact regression for the odd-denominator shift-32 edge case (now handled via fallback).
+        assert_eq!(find_ratio_round(1_000_000_000, 3_000_000_001, 1), None);
+        assert_eq!(scale_ratio_round::<1_000_000_000, 3_000_000_001, 1>(0), 0);
+        assert_eq!(scale_ratio_round::<1_000_000_000, 3_000_000_001, 1>(1), 0);
+        assert_eq!(scale_ratio_floor::<1_000_000_000, 3_000_000_001, 1>(1), 0);
+        assert_eq!(scale_ratio_round::<2_000_000_000, 3_000_000_001, 1>(1), 1);
     }
 
     #[test]
