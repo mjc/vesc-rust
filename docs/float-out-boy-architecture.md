@@ -34,8 +34,9 @@ realtime responses to CSV.
 
 The [Lisp loader](../crates/float-out-boy/package/code.lisp) loads the native
 library. [Package startup](../crates/float-out-boy/src/package.rs) installs
-state, takes the optional recorder buffer and reads settings in place before
-starting the workers and registering callbacks and Lisp extensions. Lisp can
+state and reads the 282-byte EEPROM image outside the state lock. One lock
+acquisition covers recorder setup and parsing the complete image into package
+storage. The SDK then starts workers and registers callbacks and extensions. Lisp can
 then query `ext-bms` even if main has yet to finish startup. With monitoring
 enabled and firmware 6.05 or later, the [BMS loop](../crates/float-out-boy/package/bms.lisp)
 sends cell voltages, temperatures and sample age every 200 ms when available.
@@ -66,20 +67,26 @@ flowchart TD
 ```
 
 The arrows show data dependencies. A main tick can see the results of several
-IMU callbacks. Each takes the state lock independently.
+IMU callbacks. Each takes the state lock independently. On ARM, read-only and
+mutable access both use the [same state lock](../crates/vescpkg-rs/src/runtime/mod.rs).
+The SDK protects the reply buffer separately.
 
-- [Main](../crates/float-out-boy/src/package/threads.rs) samples footpads,
-  motor telemetry and controller input outside the lock. After reacquiring
-  state it reads the clock, checks input age and remote priority, and reads
-  attitude. It updates ride state, alerts, charging and BMS faults. GPIO and
-  haptic audio commands run after the lock is released.
+- [Main](../crates/float-out-boy/src/package/threads.rs) samples footpads and
+  motor telemetry before locking. With physical input disabled, one acquisition
+  covers an ordinary tick. With UART or PPM selected, main releases the lock
+  to sample that input. It checks the source and sample age again under the
+  lock. Both paths honor recent app commands, read attitude and update ride
+  state, alerts, charging and BMS faults. GPIO and haptic audio run after
+  release. A pending settings read or write takes additional acquisitions.
 - The [IMU callback](../crates/float-out-boy/src/package/imu_callback.rs)
   samples firmware attitude before taking the lock. It accepts samples less
   than 100 ms old, updates the balance filter, applies motor output and offers
   the recorder a sample while holding the lock.
 - Aux takes a [frame snapshot](../crates/float-out-boy/src/package/state/internal_leds.rs),
-  renders outside the lock and publishes strip status. Aux checks its local
-  distance and retry time before taking the lock to check ride state. Backup
+  then renders outside the lock. Only initial setup, a hardware refresh or
+  a change in driver health needs a second acquisition for the strip.
+  B6 stays reserved until the old driver closes. Housekeeping is separate.
+  Aux checks distance and retry time locally before locking to check ride state. Backup
   requires more than 200 m since the baseline and a board outside Running.
   Failed writes leave the baseline intact and block retries for five seconds.
   The motor configuration refresh has its own 500 ms timer.

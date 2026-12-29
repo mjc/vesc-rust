@@ -661,7 +661,7 @@
         ],
         [
           "Auxiliary worker · owns the strip and its schedule",
-          "Takes a short snapshot under the lock. Renders the LED frame and updates DMA after releasing the lock. Maintains the backup distance, retry time and motor settings refresh clock. It checks ride state before a backup and publishes fresh motor settings for control.",
+          "Takes a short snapshot under the lock. Renders and submits DMA outside the lock. Publishes status on setup, hardware refresh or a change in driver health. Maintains the backup distance, retry time and motor settings refresh clock. It checks ride state before a backup and publishes fresh motor settings for control.",
           "threads.rs → internal_leds.rs → driver.rs",
           0,
         ],
@@ -1305,7 +1305,7 @@
           ["Shared state", "Hold frame inputs and pending settings"],
           ["Aux worker", "Take snapshot and release the lock"],
           ["Strip driver", "Order strips, encode pulses, submit DMA"],
-          ["Shared state", "Publish pin use and driver status"],
+          ["Shared state", "Report hardware and health changes"],
         ],
         [
           ["Client", "Send package ID 101 and a command"],
@@ -1403,9 +1403,9 @@
             [
               0,
               1,
-              "Sample footpads, motor and remote",
+              "Read footpads and motor",
               "Outside the lock",
-              "Main samples controller input against a high-resolution timestamp. The physical input can expire while waiting for the state lock.",
+              "Main reads both footpads and motor telemetry before taking the state lock. This example shows a board with physical remote input disabled.",
               0,
             ],
             [
@@ -1413,7 +1413,7 @@
               2,
               "Check freshness and faults",
               "Main holds the lock",
-              "Main checks whether the selected input source changed and whether a remote command takes priority. It updates motor measurements, fault timers and the engagement decision.",
+              "With physical input disabled, main keeps this lock through target publication. It still honors recent app commands and clears expired input. With UART or PPM enabled, main releases the lock to sample the device and checks source and age on return.",
               3,
             ],
             [
@@ -1529,7 +1529,7 @@
               2,
               "Seed active settings",
               "Early read",
-              "Startup reads the saved settings into package storage so the battery extension can answer immediately. An incomplete or invalid load cannot become the active tune.",
+              "The loader reads the signature and payload outside the lock. It takes the lock once to initialize the recorder and parse a complete image into package storage. A missing word or invalid image leaves defaults in place.",
               3,
             ],
             [
@@ -1689,9 +1689,9 @@
             [
               1,
               0,
-              "Publish driver status",
-              "Brief SDK lock",
-              "The outcome publishes actual capability and pin usage. A late config update can still be pending.",
+              "Report changes if needed",
+              "Conditional SDK lock",
+              "Aux skips this step on steady frames. Hardware refreshes always publish pin use and retry status. A change in driver health also triggers publication. New requests during rendering remain queued.",
               3,
             ],
             [
@@ -1817,6 +1817,66 @@
       }
 
       const diffs = [
+        [
+          "Main loop lock",
+          "When does main need a second lock?",
+          "With physical input disabled, the 500 Hz worker can check the input source and update the ride in one pass. App commands still take priority.",
+          [
+            "Two acquisitions",
+            "Read footpads",
+            "Lock to look up the source|Physical input disabled",
+            "Unlock and read motor telemetry|No remote to sample",
+            "Lock again to update the ride|Check app commands and faults",
+            "Release and apply audio and GPIO",
+          ],
+          [
+            "One acquisition",
+            "Read footpads and motor telemetry",
+            "Lock to look up the source|Physical input disabled",
+            "Keep the lock and update the ride|Check app commands and faults",
+            "Release and apply audio and GPIO",
+          ],
+          "For UART or PPM, main releases the lock to sample firmware and reacquires it to check the source and sample age. EEPROM work can require additional acquisitions.",
+        ],
+        [
+          "LED frame lock",
+          "What changed on the strip?",
+          "Aux owns the renderer and DMA driver. A new frame can change every pixel while the shared driver status stays the same.",
+          [
+            "Every frame",
+            "Lock to take the snapshot",
+            "Unlock and render",
+            "Lock again to publish the same status",
+            "Run housekeeping",
+          ],
+          [
+            "Steady frame",
+            "Lock to take the snapshot",
+            "Unlock and render",
+            "Skip publication when status is unchanged",
+            "Run housekeeping",
+          ],
+          "Setup, replacements and driver health changes still publish status. A failed teardown keeps B6 reserved and queues a retry. Housekeeping makes its own lock decisions.",
+        ],
+        [
+          "Loader lock",
+          "Who needs to see a partial EEPROM image?",
+          "Before workers start, the loader reads 71 words for a valid image. The final word contributes two bytes. These counts include recorder setup and config seeding only.",
+          [
+            "72 acquisitions",
+            "Lock to initialize the recorder",
+            "Read the signature",
+            "Read 70 payload words|Lock once per word to update state",
+            "Lock to check and accept the image",
+          ],
+          [
+            "One acquisition",
+            "Read the signature",
+            "Read the payload outside the lock|Stop on a missing word",
+            "Lock to initialize the recorder and parse the complete image",
+          ],
+          "The loader checks the signature before reading the payload. A failed read or parse leaves defaults active. Main retries if the loader could not seed the settings.",
+        ],
         [
           "Auxiliary scheduling",
           "Who remembers the last backup?",
