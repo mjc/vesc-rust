@@ -482,8 +482,15 @@ proptest! {
             } else {
                 prop_assert_eq!(encoded32, value.to_bits());
             }
+        } else if value.is_infinite() {
+            let expected = if value.is_sign_positive() {
+                f32::MAX.to_bits()
+            } else {
+                (-f32::MAX).to_bits()
+            };
+            prop_assert_eq!(encoded32, expected);
         } else {
-            prop_assert_eq!(encoded32, value.to_bits());
+            prop_assert_eq!(encoded32, 0);
         }
 
         // Zero and negative-zero exact checks

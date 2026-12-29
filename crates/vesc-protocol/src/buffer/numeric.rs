@@ -1,14 +1,38 @@
 /// Convert a float to VESC's automatic 32-bit wire representation.
+///
+/// Matches firmware `buffer_append_float32_auto` using pure integer IEEE-754
+/// binary32 bit inspection: magnitudes below `1.5e-38` (`0x00a3_55e6`,
+/// including subnormals and `-0.0`) and `NaN` flush to `0`, while `±Inf`
+/// clamps to `±f32::MAX`.
 #[must_use]
 pub const fn float32_auto_bits(value: f32) -> u32 {
-    let value = if value.abs() < 1.5e-38 { 0.0 } else { value };
-    value.to_bits()
+    let bits = value.to_bits();
+    let mag = bits & 0x7fff_ffff;
+    if mag >= 0x7f80_0000 {
+        // 0x7f80_0000 - 1 == 0x7f7f_ffff (+f32::MAX);
+        // 0xff80_0000 - 1 == 0xff7f_ffff (-f32::MAX).
+        if mag == 0x7f80_0000 {
+            bits.wrapping_sub(1)
+        } else {
+            0
+        }
+    } else if mag < 0x00a3_55e6 {
+        0
+    } else {
+        bits
+    }
 }
 
 /// Convert a float to VESC's automatic 16-bit wire representation.
 #[must_use]
 pub fn float16_auto_bits(value: f32) -> u16 {
-    let bits = value.to_bits().wrapping_add(0x0000_1000);
+    let raw = value.to_bits();
+    let mag = raw & 0x7fff_ffff;
+    if mag >= 0x7f80_0000 {
+        let sign = (raw >> 16) & 0x8000;
+        return u16::try_from(sign | 0x7fff).unwrap_or(u16::MAX);
+    }
+    let bits = raw.wrapping_add(0x0000_1000);
     let exponent = (bits & 0x7f80_0000) >> 23;
     let mantissa = bits & 0x007f_ffff;
     let normalized = if exponent > 112 {

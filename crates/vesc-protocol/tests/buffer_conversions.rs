@@ -1,7 +1,7 @@
 //! Conversion and canonical protocol-constant regression coverage.
 
 use vesc_protocol::buffer::{
-    decode_float16_bits, decode_float32_auto, saturating_round_f32_to_i8,
+    decode_float16_bits, decode_float32_auto, float32_auto_bits, saturating_round_f32_to_i8,
     saturating_round_f32_to_i32, saturating_round_f32_to_u8, saturating_round_f32_to_u16,
     saturating_round_f32_to_u32,
 };
@@ -28,6 +28,74 @@ fn decodes_float32_auto_big_endian_bits() {
         decode_float32_auto((-0.0_f32).to_bits().to_be_bytes()).to_bits(),
         0x8000_0000
     );
+}
+
+#[test]
+fn encodes_float32_auto_bits_with_integer_edge_cases() {
+    const THRESHOLD_BITS: u32 = 0x00a3_55e6;
+    const CONST_EVAL_NAN: u32 = float32_auto_bits(f32::NAN);
+
+    assert_eq!(CONST_EVAL_NAN, 0);
+    assert_eq!(1.5e-38_f32.to_bits(), THRESHOLD_BITS);
+
+    // Zeroes and subnormals (positive and negative) flush to +0.0 bits.
+    for bits in [
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // smallest positive subnormal
+        0x8000_0001, // smallest negative subnormal
+        0x007f_ffff, // largest positive subnormal
+        0x807f_ffff, // largest negative subnormal
+        0x0080_0000, // +f32::MIN_POSITIVE (< 1.5e-38)
+        0x8080_0000, // -f32::MIN_POSITIVE (|x| < 1.5e-38)
+        THRESHOLD_BITS - 1,
+        0x8000_0000 | (THRESHOLD_BITS - 1),
+    ] {
+        assert_eq!(
+            float32_auto_bits(f32::from_bits(bits)),
+            0,
+            "expected flush to 0 for bits 0x{bits:08x}"
+        );
+    }
+
+    // Threshold and normal finite values (positive and negative) round-trip verbatim.
+    for bits in [
+        THRESHOLD_BITS,
+        0x8000_0000 | THRESHOLD_BITS,
+        1.0_f32.to_bits(),
+        (-1.0_f32).to_bits(),
+        1.25_f32.to_bits(),
+        (-42.5_f32).to_bits(),
+        f32::MAX.to_bits(),
+        (-f32::MAX).to_bits(),
+    ] {
+        assert_eq!(
+            float32_auto_bits(f32::from_bits(bits)),
+            bits,
+            "expected verbatim bits for 0x{bits:08x}"
+        );
+    }
+
+    // ±Inf clamps to ±f32::MAX.
+    assert_eq!(float32_auto_bits(f32::INFINITY), f32::MAX.to_bits());
+    assert_eq!(float32_auto_bits(f32::NEG_INFINITY), (-f32::MAX).to_bits());
+
+    // Quiet and signaling NaNs (positive and negative) flush to 0.
+    for bits in [
+        f32::NAN.to_bits(),
+        0x7fc0_0000, // +qNaN
+        0xffc0_0000, // -qNaN
+        0x7f80_0001, // +sNaN (min payload)
+        0xff80_0001, // -sNaN (min payload)
+        0x7fff_ffff, // +qNaN (max payload)
+        0xffff_ffff, // -qNaN (max payload)
+    ] {
+        assert_eq!(
+            float32_auto_bits(f32::from_bits(bits)),
+            0,
+            "expected flush to 0 for NaN bits 0x{bits:08x}"
+        );
+    }
 }
 
 #[test]

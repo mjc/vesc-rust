@@ -45,8 +45,9 @@ fn patch_vesc_tool_float(
     value: f32,
 ) -> [u8; VESC_TOOL_CONFIG_LEN] {
     let mut bytes = *base;
-    let bits = vesc_protocol::buffer::float32_auto_bits(value);
-    bytes[offset..offset + 4].copy_from_slice(&bits.to_be_bytes());
+    // Inject raw IEEE-754 bits so corrupt non-finite values actually reach the decoder
+    // instead of being flushed to 0.0 by `float32_auto_bits`.
+    bytes[offset..offset + 4].copy_from_slice(&value.to_bits().to_be_bytes());
     bytes
 }
 

@@ -1480,8 +1480,8 @@ pub fn encode_lcm_device_info_app_data(
 /// Decoded `COMMAND_LCM_GET_BATTERY` (`29`) reply body (after `[101, 29]`).
 ///
 /// Matches Refloat's `lcm_get_battery_response()` (`[101, 29]` when disabled,
-/// `[101, 29, float32_auto(fraction)]` when enabled). Non-finite floats pass
-/// through [`float32_auto_bits`] verbatim (matching `float-out-boy`); note that
+/// `[101, 29, float32_auto(fraction)]` when enabled). Non-finite floats are
+/// normalized by [`float32_auto_bits`] (`NaN` to `0.0`, `±Inf` to `±f32::MAX`);
 /// upstream Refloat C has undefined behavior on non-finite input.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LcmGetBattery {

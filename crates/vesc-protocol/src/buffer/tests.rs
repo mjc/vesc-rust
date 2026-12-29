@@ -197,6 +197,11 @@ fn fixed_buffer_encodes_vesc_float16_values() {
         (131_008.0, 0x7fff),
         (f32::INFINITY, 0x7fff),
         (f32::NEG_INFINITY, 0xffff),
+        (f32::from_bits(0x7fc0_0000), 0x7fff),
+        (f32::from_bits(0x7fff_f000), 0x7fff),
+        (f32::from_bits(0x7fff_ffff), 0x7fff),
+        (f32::from_bits(0xffff_f000), 0xffff),
+        (f32::from_bits(0xffff_ffff), 0xffff),
     ] {
         assert_eq!(float16_auto_bits(value), expected);
     }
