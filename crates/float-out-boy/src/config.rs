@@ -268,12 +268,6 @@ impl FloatOutBoyConfigImage {
         self.inner_mut().write_payload_bytes(offset, bytes)
     }
 
-    pub(crate) fn has_valid_startup_signature_and_semantics(&self) -> bool {
-        self.as_bytes()
-            .starts_with(&FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES)
-            && self.has_valid_semantics()
-    }
-
     pub(crate) fn reset_to_defaults_in_place(&mut self) {
         self.inner_mut()
             .copy_from_raw_bytes(&FLOAT_OUT_BOY_DEFAULT_CONFIG);

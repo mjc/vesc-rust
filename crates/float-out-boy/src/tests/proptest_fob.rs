@@ -27,7 +27,6 @@ fn default_config_image_has_the_cutoff_signature_and_round_trips() {
         &image.as_bytes()[..4],
         &FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES
     );
-    assert!(image.has_valid_startup_signature_and_semantics());
 
     let decoded = FloatOutBoyConfigImage::from_serialized(image.as_bytes())
         .expect("the valid default image must decode");

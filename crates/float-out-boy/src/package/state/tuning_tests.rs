@@ -1159,7 +1159,7 @@ mod proptests {
                 &state.serialized_config.as_bytes()[..4],
                 &[0x19, 0x1a, 0x6c, 0x1b]
             );
-            prop_assert!(state.serialized_config.has_valid_startup_signature_and_semantics());
+            prop_assert!(crate::config::FloatOutBoyConfigImage::from_serialized(state.serialized_config.as_bytes()).is_some());
         }
     }
 }

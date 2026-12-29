@@ -124,11 +124,10 @@ fn main_retries_an_unavailable_startup_image() {
 }
 
 #[test]
-fn startup_config_seed_does_not_read_eeprom_words_after_config_payload() {
+fn startup_publishes_only_complete_config_images() {
     use crate::config::{FloatOutBoyBmsConfig, FloatOutBoyConfigImage};
     use crate::package::state::store_persisted_config;
 
-    let firmware = FirmwareTest::new();
     let mut config = FloatOutBoyConfigImage::defaults();
     let enabled = !config.bms().enabled();
     assert!(
@@ -136,20 +135,25 @@ fn startup_config_seed_does_not_read_eeprom_words_after_config_payload() {
             .editor()
             .set(FloatOutBoyBmsConfig::ENABLED_FIELD, enabled)
     );
-    assert!(firmware.with_effects(|effects| store_persisted_config(effects, &config)));
-
-    // The 282-byte image occupies EEPROM words 0 through 70. Failure beyond
-    // that payload must not block seeding or trigger a second main-thread read.
-    firmware.fail_eeprom_read(vescpkg_rs::EepromWordOffset::from_index(71));
-    let package = firmware
-        .start_package::<crate::FloatOutBoyPackage>()
-        .unwrap();
-    let _main = package
-        .worker::<crate::package::threads::FloatOutBoyMainWorker>()
-        .unwrap();
-
-    assert_eq!(
-        package.with_state(FloatOutBoyPackageState::active_config_image),
-        Some(config)
-    );
+    // The last two bytes are in word 70. Losing that word must leave
+    // defaults intact, and a failure beyond the image must have no effect.
+    for (missing, expected) in [(70, FloatOutBoyConfigImage::defaults()), (71, config)] {
+        let firmware = FirmwareTest::new();
+        assert!(firmware.with_effects(|effects| store_persisted_config(effects, &config)));
+        firmware.fail_eeprom_read(vescpkg_rs::EepromWordOffset::from_index(missing));
+        let package = firmware
+            .start_package::<crate::FloatOutBoyPackage>()
+            .unwrap();
+        assert_eq!(
+            package.with_state(FloatOutBoyPackageState::active_config_image),
+            Some(expected)
+        );
+        let _main = package
+            .worker::<crate::package::threads::FloatOutBoyMainWorker>()
+            .unwrap();
+        assert_eq!(
+            package.with_state(FloatOutBoyPackageState::active_config_image),
+            Some(expected)
+        );
+    }
 }

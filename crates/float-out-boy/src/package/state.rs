@@ -372,25 +372,11 @@ pub struct FloatOutBoyPackageState {
 }
 
 impl FloatOutBoyPackageState {
-    pub(in crate::package) fn write_startup_config_payload(
-        &mut self,
-        offset: usize,
-        bytes: &[u8],
-    ) -> bool {
-        self.serialized_config.write_payload_bytes(offset, bytes)
-    }
-
-    pub(in crate::package) fn has_valid_startup_config(&self) -> bool {
-        self.serialized_config
-            .has_valid_startup_signature_and_semantics()
-    }
-
-    pub(in crate::package) fn reset_startup_config(&mut self) {
-        self.serialized_config.reset_to_defaults_in_place();
-    }
-
-    pub(in crate::package) fn mark_startup_config_seeded(&mut self, seeded: bool) {
-        self.startup_config_seeded = seeded;
+    pub(in crate::package) fn seed_startup_config(&mut self, bytes: &[u8]) {
+        self.startup_config_seeded = self.serialized_config.parse_into_staging(bytes);
+        if !self.startup_config_seeded {
+            self.serialized_config.reset_to_defaults_in_place();
+        }
     }
 
     pub(in crate::package) fn take_startup_config_seeded(&mut self) -> bool {
