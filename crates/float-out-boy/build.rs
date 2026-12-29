@@ -19,16 +19,20 @@ fn revision() -> Option<u32> {
         return None;
     }
     // HEAD is per worktree. An ordinary commit usually changes only the branch ref.
-    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
-    for name in ["HEAD", "logs/HEAD", "packed-refs"]
-        .into_iter()
-        .chain(branch.as_deref())
-    {
+    for name in ["HEAD", "logs/HEAD", "packed-refs"] {
         if let Some(path) = git(&["rev-parse", "--git-path", name])
             && Path::new(&path).is_file()
         {
             println!("cargo::rerun-if-changed={path}");
         }
+    }
+    // A packed branch has no loose file yet. Watch its closest existing
+    // directory so the first commit invalidates the build even without reflogs.
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git(&["rev-parse", "--git-path", &branch])
+        && let Some(existing) = Path::new(&path).ancestors().find(|entry| entry.exists())
+    {
+        println!("cargo::rerun-if-changed={}", existing.display());
     }
     let commit = git(&["rev-parse", "--verify", "HEAD"])?;
     u32::from_str_radix(commit.get(..8)?, 16).ok()
