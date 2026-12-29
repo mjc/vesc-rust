@@ -5,14 +5,14 @@ use core::{error::Error, fmt};
 
 use crate::{SampleRate, SystemInstant, TickDuration, VescSeconds};
 
-mod refloat_ccm;
+mod ccm_buffer;
 
-pub use refloat_ccm::{
+pub use ccm_buffer::{
     FirmwareDataRecorderBuffer, FirmwareDataRecorderDescriptor,
     FirmwareDataRecorderDescriptorError, FirmwareDataRecorderVersion,
 };
 #[cfg(all(not(target_arch = "arm"), feature = "test-support", not(test)))]
-pub(crate) use refloat_ccm::{reset_host_buffer, set_host_buffer_len};
+pub(crate) use ccm_buffer::{reset_host_buffer, set_host_buffer_len};
 
 /// Invalid duration or derived limit in a recorder window configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
