@@ -89,6 +89,7 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
             AdcVoltage::new(Voltage::ZERO),
         ),
         VescSeconds::from_seconds(0.002),
+        &mut None,
     );
 
     assert_eq!(
@@ -99,6 +100,71 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
         state.all_data_payloads().ride_state().stop_condition(),
         FloatOutBoyStopCondition::None
     );
+}
+
+#[test]
+fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check() {
+    use crate::config::{FloatOutBoyConfigImage, FloatOutBoyStartupConfig};
+
+    let firmware = FirmwareTest::new();
+    let started = SystemInstant::from_ticks(0);
+    let eligible_at = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ + 1);
+    firmware.set_clock_ticks(eligible_at.as_ticks());
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Ready,
+        FloatOutBoyMode::Normal,
+    ));
+    let mut config = FloatOutBoyConfigImage::defaults();
+    assert!(config.editor().set(
+        FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
+        Angle::from_degrees(7.0)
+    ));
+    state.commit_custom_config(&config, started);
+    assert!(state.begin_active_config_persistence(started).is_none());
+
+    let telemetry = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
+    let mut write = None;
+    let (outcome, _) = super::prepare_main_thread_state_tick(
+        &mut state,
+        *firmware.firmware(),
+        super::ControllerInputSnapshot::DISABLED,
+        &telemetry,
+        (
+            AdcVoltage::new(Voltage::ZERO),
+            AdcVoltage::new(Voltage::ZERO),
+        ),
+        VescSeconds::ZERO,
+        &mut write,
+    );
+
+    let super::MainThreadTickOutcome::Pending {
+        config_read_token: None,
+        ..
+    } = outcome
+    else {
+        panic!("eligible deferred config should be reserved during the state tick");
+    };
+    let (snapshot, token) = write.expect("write reserved under the main tick lock");
+    assert_eq!(snapshot, config);
+    assert!(
+        state
+            .begin_deferred_config_persistence(eligible_at)
+            .is_none()
+    );
+
+    let mut edited_during_write = config;
+    assert!(edited_during_write.editor().set(
+        FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
+        Angle::from_degrees(8.0)
+    ));
+    state.commit_custom_config(&edited_during_write, eligible_at);
+    assert!(state.begin_active_config_persistence(eligible_at).is_none());
+    state.finish_config_persistence(token, true, eligible_at);
+    let Some((latest, latest_token)) = state.begin_deferred_config_persistence(eligible_at) else {
+        panic!("a concurrent config edit must stay pending after the reserved snapshot finishes");
+    };
+    assert_eq!(latest, edited_during_write);
+    state.finish_config_persistence(latest_token, true, eligible_at);
 }
 
 #[test]
@@ -240,6 +306,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
             AdcVoltage::new(Voltage::from_volts(2.5)),
         ),
         VescSeconds::from_seconds(0.002),
+        &mut None,
     );
 
     assert_eq!(firmware.foc_tone_command_count(), 0);
@@ -278,6 +345,7 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
             AdcVoltage::new(Voltage::from_volts(2.5)),
         ),
         VescSeconds::from_seconds(0.002),
+        &mut None,
     );
 
     assert_eq!(
@@ -697,7 +765,8 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
     let mut paints = 0;
     let mut painted = [0; 4];
 
-    let snapshot = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
+    let snapshot =
+        prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0 / 30.0, |renderer| {
         paints += 1;
         painted = renderer

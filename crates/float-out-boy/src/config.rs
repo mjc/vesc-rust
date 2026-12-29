@@ -234,22 +234,24 @@ impl FloatOutBoyConfigImage {
         let image =
             CustomConfigImage::from_serialized(bytes, FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES)?;
         let config = Self::from_image(image);
-        config.has_valid_semantics().then_some(config)
+        config.parse_runtime_settings().map(|_| config)
     }
 
     /// Parse into scratch space to keep a second 282-byte image off the ARM stack.
     /// Discard the scratch image on failure.
-    pub(crate) fn parse_into_staging(&mut self, bytes: &[u8]) -> bool {
+    pub(crate) fn parse_into_staging(&mut self, bytes: &[u8]) -> Option<BmsConfig> {
         self.inner_mut()
             .copy_from_serialized(bytes, FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES)
-            && self.has_valid_semantics()
+            .then_some(())?;
+        self.parse_runtime_settings()
     }
 
-    fn has_valid_semantics(&self) -> bool {
+    fn parse_runtime_settings(&self) -> Option<BmsConfig> {
         let balance = self.balance();
         let haptic = self.haptic();
         let bms = self.bms();
-        (0.01..=4.0).contains(&balance.atr_filter_time_constant().as_seconds())
+        let bms_config = bms.validated_monitoring_config()?;
+        ((0.01..=4.0).contains(&balance.atr_filter_time_constant().as_seconds())
             && Self::INPUT_TILT_DEADBAND_FIELD
                 .read(self.inner())
                 .is_some_and(|deadband| (0.0..1.0).contains(&deadband.as_ratio()))
@@ -263,8 +265,8 @@ impl FloatOutBoyConfigImage {
             && balance.turn_tilt_yaw_aggregate().as_degrees() > 0.0
             && haptic.duty_frequency().as_hertz() > 0.0
             && haptic.error_frequency().as_hertz() > 0.0
-            && haptic.vibrate_frequency().as_hertz() > 0.0
-            && (!bms.enabled() || bms.try_thresholds().is_ok())
+            && haptic.vibrate_frequency().as_hertz() > 0.0)
+            .then_some(bms_config)
     }
 
     #[cfg(test)]
@@ -521,13 +523,18 @@ pub(crate) enum BmsConfig {
 
 impl FloatOutBoyBmsConfig<'_> {
     pub(crate) fn monitoring_config(self) -> BmsConfig {
-        if self.enabled() {
-            BmsConfig::Enabled(self.thresholds())
-        } else {
-            BmsConfig::Disabled
-        }
+        self.validated_monitoring_config()
+            .unwrap_or(BmsConfig::Enabled(BmsThresholds::DEFAULT))
     }
 
+    fn validated_monitoring_config(self) -> Option<BmsConfig> {
+        if !self.enabled() {
+            return Some(BmsConfig::Disabled);
+        }
+        self.try_thresholds().ok().map(BmsConfig::Enabled)
+    }
+
+    #[cfg(test)]
     pub(crate) fn thresholds(self) -> BmsThresholds {
         self.try_thresholds().unwrap_or(BmsThresholds::DEFAULT)
     }

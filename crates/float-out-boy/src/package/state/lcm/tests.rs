@@ -288,7 +288,7 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
     let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
     let now = vescpkg_rs::SystemInstant::from_ticks(10_000);
     state.start_internal_led_confirmation(now);
-    let snapshot = state.take_internal_led_step(now);
+    let snapshot = state.take_internal_led_step(&owner, now);
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0, |_| {});
     state.finish_internal_led_step(outcome);
     let headlights = owner.config_for_test().unwrap().headlights_on;
@@ -307,7 +307,8 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
         ],
     );
 
-    let snapshot = state.take_internal_led_step(vescpkg_rs::SystemInstant::from_ticks(10_333));
+    let snapshot =
+        state.take_internal_led_step(&owner, vescpkg_rs::SystemInstant::from_ticks(10_333));
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0333, |_| {});
     state.finish_internal_led_step(outcome);
     assert_ne!(owner.config_for_test().unwrap().headlights_on, headlights);

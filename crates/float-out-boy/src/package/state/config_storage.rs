@@ -272,22 +272,6 @@ pub(in crate::package) fn store_persisted_config(
     stored
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReconfigureMode {
-    LedEffectsOnly,
-    WithLedHardware,
-}
-
-impl ReconfigureMode {
-    fn for_config_change(previous: &FloatOutBoyConfigImage, next: &FloatOutBoyConfigImage) -> Self {
-        if previous.hardware_led_config_bytes() == next.hardware_led_config_bytes() {
-            Self::LedEffectsOnly
-        } else {
-            Self::WithLedHardware
-        }
-    }
-}
-
 impl FloatOutBoyPackageState {
     pub(in crate::package) fn acknowledge_command_config_write(&mut self, now: SystemInstant) {
         self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
@@ -336,18 +320,16 @@ impl FloatOutBoyPackageState {
         self.deferred_config_persistence.begin_pending()
     }
 
-    pub(in crate::package) fn deferred_config_persistence_ready(&self, now: SystemInstant) -> bool {
-        self.deferred_config_persistence.persistence.has_pending()
-            && !self.deferred_config_persistence.persistence.is_busy()
-            && self.config_can_persist_now(now)
-    }
-
     pub(in crate::package) fn begin_deferred_config_persistence(
         &mut self,
         now: SystemInstant,
     ) -> Option<(FloatOutBoyConfigImage, WriteToken)> {
-        let can_begin = self.config_can_persist_now(now);
-        if can_begin {
+        if !self.deferred_config_persistence.persistence.has_pending()
+            || self.deferred_config_persistence.persistence.is_busy()
+        {
+            return None;
+        }
+        if self.config_can_persist_now(now) {
             self.deferred_config_persistence.begin_pending()
         } else {
             None
@@ -657,39 +639,49 @@ impl FloatOutBoyPackageState {
         self.diagnostics.firmware_imu_migration = migration;
     }
 
+    #[cfg(test)]
     pub(super) fn replace_active_config(&mut self, config: &FloatOutBoyConfigImage) {
-        let mode = ReconfigureMode::for_config_change(&self.serialized_config, config);
+        self.apply_settings(config, config.bms().monitoring_config());
+    }
+
+    pub(in crate::package) fn apply_settings(
+        &mut self,
+        config: &FloatOutBoyConfigImage,
+        bms: crate::config::BmsConfig,
+    ) {
+        let previous = &self.serialized_config;
+        let hardware_changed =
+            previous.hardware_led_config_bytes() != config.hardware_led_config_bytes();
+        let effects_changed = previous.as_bytes().get(180..232) != config.as_bytes().get(180..232);
+        let control_changed = !self.startup_configured
+            || previous.as_bytes().get(4..180) != config.as_bytes().get(4..180);
         self.serialized_config = *config;
-        self.reconfigure_with_mode(mode);
+        if control_changed {
+            self.reconfigure_active_config();
+        }
+        if hardware_changed {
+            self.refresh_led_config_runtime_state();
+        } else if effects_changed {
+            super::config_runtime::refresh_led_effects(self);
+        }
+        super::config_runtime::apply_config(self, bms);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn reconfigure_active_config(&mut self) {
-        self.reconfigure_with_mode(ReconfigureMode::LedEffectsOnly);
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn reconfigure_with_mode(&mut self, mode: ReconfigureMode) {
         self.refresh_runtime_balance_loop_config();
         self.refresh_balance_filter_config();
         self.reconfigure_main_loop_filters(self.frequency_trackers.main.filter_frequency());
-        match mode {
-            ReconfigureMode::WithLedHardware => self.refresh_led_config_runtime_state(),
-            ReconfigureMode::LedEffectsOnly => super::config_runtime::refresh_led_effects(self),
-        }
-        self.apply_config_runtime_state();
     }
 
-    fn apply_persisted_config(&mut self, loaded: &FloatOutBoyPersistedConfig) {
-        let config = *loaded.value();
-        self.serialized_config = config;
+    fn record_persisted_config(&mut self, loaded: &FloatOutBoyPersistedConfig) {
         #[cfg(test)]
         {
             self.diagnostics.config_load_outcome = loaded.outcome();
         }
         self.deferred_config_persistence
             .persistence
-            .supersede(config);
+            .supersede(*loaded.value());
     }
 
     pub(in crate::package) fn begin_restore_persisted_config(
@@ -697,9 +689,8 @@ impl FloatOutBoyPackageState {
         loaded: &FloatOutBoyPersistedConfig,
         now: SystemInstant,
     ) {
-        let mode = ReconfigureMode::for_config_change(&self.serialized_config, loaded.value());
-        self.apply_persisted_config(loaded);
-        self.reconfigure_with_mode(mode);
+        self.apply_settings(loaded.value(), loaded.value().bms().monitoring_config());
+        self.record_persisted_config(loaded);
         self.refresh_idle_epoch(now);
     }
 
@@ -711,6 +702,7 @@ impl FloatOutBoyPackageState {
         self.alert_after_configure();
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn commit_custom_config(
         &mut self,
         config: &FloatOutBoyConfigImage,
@@ -759,7 +751,8 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
     ) {
         if let Some(loaded) = fallback {
-            self.apply_persisted_config(loaded);
+            self.serialized_config = *loaded.value();
+            self.record_persisted_config(loaded);
         } else {
             #[cfg(test)]
             {
@@ -770,7 +763,8 @@ impl FloatOutBoyPackageState {
                 .supersede(self.serialized_config);
         }
         self.initialize_time_epochs(now);
-        self.reconfigure_with_mode(ReconfigureMode::LedEffectsOnly);
+        self.reconfigure_active_config();
+        self.apply_config_runtime_state();
     }
 
     pub(in crate::package) fn finish_startup_configure(&mut self, migration: FirmwareImuMigration) {
@@ -781,13 +775,15 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(in crate::package) fn load_persisted_config_on_main_thread(&mut self, now: SystemInstant) {
         let loaded = vescpkg_rs::test_support::with_firmware_effects(load_persisted_config);
-        self.apply_persisted_config(&loaded);
+        self.serialized_config = *loaded.value();
+        self.record_persisted_config(&loaded);
         self.initialize_time_epochs(now);
     }
 
     #[cfg(test)]
     pub(in crate::package) fn configure_loaded_config_on_main_thread(&mut self) {
-        self.reconfigure_with_mode(ReconfigureMode::LedEffectsOnly);
+        self.reconfigure_active_config();
+        self.apply_config_runtime_state();
         let migration =
             vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
         self.finish_startup_configure(migration);
@@ -818,10 +814,6 @@ impl FloatOutBoyPackageState {
             }
         };
         self.alert_beeper(alert);
-    }
-
-    pub(crate) fn bms_enabled(&self) -> bool {
-        self.serialized_config.bms().enabled()
     }
 
     pub(in crate::package) fn serialized_config(

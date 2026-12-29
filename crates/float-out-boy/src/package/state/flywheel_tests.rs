@@ -825,7 +825,7 @@ fn headlight_konami_actions_are_temporary_and_start_confirmation() {
         Some(0.7505)
     );
     let mut owner = super::FloatOutBoyInternalLedOwner::new();
-    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(7_505));
+    let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(7_505));
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.7505, |_| {});
     state.finish_internal_led_step(outcome);
 

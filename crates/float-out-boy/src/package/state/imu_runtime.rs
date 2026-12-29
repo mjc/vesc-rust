@@ -441,11 +441,7 @@ fn prepare_phase_inputs(
     let (imu_pitch, imu_roll) = read_phase_attitude(state, ride_state.mode(), imu);
     let pitch_abs = imu_pitch.abs();
     let roll_abs = imu_roll.abs();
-    state.ride_modifiers.aggregate_yaw(
-        imu.yaw,
-        elapsed,
-        state.frequency_trackers.main.filter_frequency(),
-    );
+    state.ride_modifiers.aggregate_yaw(imu.yaw, elapsed);
     let (next_ride_state, darkride_alert) = state.darkride.refresh_state(
         ride_state,
         run_state,
@@ -1148,10 +1144,6 @@ pub(super) fn refresh(
         state.traction_control = false;
         state.remote_control.reset_runtime_vars();
         state.ride_modifiers.reset();
-        state.ride_modifiers.configure_smooth_setpoints(
-            state.serialized_config.balance(),
-            state.frequency_trackers.main.filter_frequency(),
-        );
         let balance_pitch = phase.balance_pitch;
         state.runtime_board_setpoint = balance_pitch;
         state.all_data_payloads.reset_runtime_outputs(balance_pitch);
@@ -1189,6 +1181,9 @@ pub(super) fn refresh(
         phase.ride_state,
         beep_reason,
     );
+    if phase.transition_effect == FloatOutBoyStateTransitionEffect::Stopped {
+        super::config_runtime::refresh_disabled_state(state);
+    }
     phase.ready_flywheel_stop
 }
 

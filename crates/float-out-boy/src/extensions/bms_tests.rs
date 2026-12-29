@@ -69,6 +69,32 @@ fn decoded_integer_sample() -> BmsSample {
 }
 
 #[test]
+fn staging_parse_returns_the_validated_bms_runtime_selection() {
+    let mut image = FloatOutBoyConfigImage::defaults();
+    assert_eq!(
+        image.parse_into_staging(&FLOAT_OUT_BOY_DEFAULT_CONFIG),
+        Some(BmsConfig::Disabled)
+    );
+
+    let mut enabled = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    enabled[271] = 1;
+    let bms = FloatOutBoyConfigImage::defaults()
+        .parse_into_staging(&enabled)
+        .expect("enabled default BMS thresholds are valid");
+    assert!(matches!(bms, BmsConfig::Enabled(_)));
+}
+
+#[test]
+fn staging_parse_rejects_invalid_enabled_bms_thresholds() {
+    let mut bytes = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    bytes[271] = 1;
+    bytes[272..274].copy_from_slice(&u16::MAX.to_be_bytes());
+
+    let mut image = FloatOutBoyConfigImage::defaults();
+    assert_eq!(image.parse_into_staging(&bytes), None);
+}
+
+#[test]
 fn default_bms_thresholds_decode_like_float_out_boy_generated_config() {
     let config = FloatOutBoyConfigImage::defaults();
 
@@ -283,7 +309,8 @@ fn bms_state_starts_like_float_out_boy_bms_init() {
 
 #[test]
 fn bms_state_records_one_typed_lisp_poll_sample() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let _firmware = FirmwareTest::new();
+    let mut state = enabled_state();
     let sample = sample();
 
     state.record_bms_sample(sample);
@@ -448,7 +475,7 @@ fn registered_ext_bms_dispatches_through_float_out_boy_package() {
 }
 
 #[test]
-fn ext_bms_disable_and_reenable_preserve_the_last_sample_like_refloat() {
+fn ext_bms_disable_and_reenable_apply_immediately() {
     let _firmware = FirmwareTest::new();
     let mut state = enabled_state();
     let values = encoded_sample();
@@ -468,7 +495,7 @@ fn ext_bms_disable_and_reenable_preserve_the_last_sample_like_refloat() {
         ExtBms::call(&mut state, LispArgs::empty()),
         LispValue::nil()
     );
-    assert_eq!(state.bms_sample_for_test(), recorded);
+    assert_ne!(state.bms_sample_for_test(), recorded);
 
     config[271] = 1;
     assert!(TestCallbackContext::new(&mut state)
@@ -480,7 +507,78 @@ fn ext_bms_disable_and_reenable_preserve_the_last_sample_like_refloat() {
         ExtBms::call(&mut state, LispArgs::empty()),
         LispValue::true_value()
     );
-    assert_eq!(state.bms_sample_for_test(), recorded);
+    assert_ne!(state.bms_sample_for_test(), recorded);
+    assert_eq!(
+        state.bms_sample_for_test(),
+        BmsSample::with_startup_age(REFLOAT_BMS_POLICY().startup_sample_age())
+    );
+}
+
+#[test]
+fn ext_bms_reenable_before_next_tick_accepts_the_first_sample() {
+    let _firmware = FirmwareTest::new();
+    let mut state = enabled_state();
+    state.refresh_bms_runtime_state(SystemInstant::from_ticks(10_000));
+
+    let disabled_config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    assert!(TestCallbackContext::new(&mut state)
+        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
+            &disabled_config
+        )
+        .is_ok());
+    assert_eq!(
+        ExtBms::call(&mut state, LispArgs::empty()),
+        LispValue::nil()
+    );
+
+    let mut enabled_config = disabled_config;
+    enabled_config[271] = 1;
+    assert!(TestCallbackContext::new(&mut state)
+        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
+            &enabled_config
+        )
+        .is_ok());
+
+    let first_sample = encoded_sample();
+    assert_eq!(
+        ExtBms::call(&mut state, LispArgs::from_values(&first_sample)),
+        LispValue::true_value()
+    );
+    assert_eq!(state.bms_sample_for_test(), decoded_integer_sample());
+}
+
+#[test]
+fn bms_threshold_edits_keep_the_current_sample() {
+    let _firmware = FirmwareTest::new();
+    let mut state = enabled_state();
+    let values = encoded_sample();
+    assert_eq!(
+        ExtBms::call(&mut state, LispArgs::from_values(&values)),
+        LispValue::true_value()
+    );
+    state.refresh_bms_runtime_state(SystemInstant::from_ticks(60_001));
+    assert!(
+        !state
+            .bms_faults_for_test()
+            .contains(BmsFaults::CELL_UNDER_VOLTAGE)
+    );
+
+    let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    config[271] = 1;
+    config[272..274].copy_from_slice(&3100_u16.to_be_bytes());
+    assert!(TestCallbackContext::new(&mut state)
+        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
+            &config
+        )
+        .is_ok());
+
+    state.refresh_bms_runtime_state(SystemInstant::from_ticks(60_002));
+    assert!(
+        state
+            .bms_faults_for_test()
+            .contains(BmsFaults::CELL_UNDER_VOLTAGE)
+    );
+    assert_eq!(state.bms_sample_for_test(), decoded_integer_sample());
 }
 
 #[test]

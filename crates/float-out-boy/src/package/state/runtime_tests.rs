@@ -288,6 +288,48 @@ fn disabled_config_applies_before_startup_ready_like_float_out_boy() {
 }
 
 #[test]
+fn disabled_config_applies_when_imu_timeout_stops_running() {
+    let telemetry = FirmwareTest::new();
+    telemetry.set_imu_ready(true);
+    let imu = telemetry.imu();
+    let motor = telemetry.motor();
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Running,
+        FloatOutBoyMode::Normal,
+    ));
+    assert!(state.serialized_config.editor().set(
+        crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
+        true
+    ));
+    state.apply_config_runtime_state();
+    assert_eq!(
+        state.all_data_payloads().ride_state().run_state(),
+        FloatOutBoyRunState::Running,
+    );
+    state.initialize_imu_timeout(SystemInstant::from_ticks(0));
+
+    let _ = state.refresh_main_loop_runtime_state(
+        &telemetry.telemetry(),
+        &imu,
+        &motor,
+        AdcVoltage::new(Voltage::from_volts(3.0)),
+        AdcVoltage::new(Voltage::from_volts(3.0)),
+        SystemInstant::from_ticks(1_001),
+    );
+
+    let ride_state = state.all_data_payloads().ride_state();
+    assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Disabled);
+    assert_eq!(
+        ride_state.stop_condition(),
+        crate::protocol::FloatOutBoyStopCondition::ImuTimeout,
+    );
+    assert_eq!(
+        state.all_data_payloads().beep_reason(),
+        crate::protocol::FloatOutBoyBeepReason::Error,
+    );
+}
+
+#[test]
 fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     let app_data = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new().with_runtime_motor(

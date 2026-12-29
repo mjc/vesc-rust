@@ -1,13 +1,11 @@
 use super::FloatOutBoyPackageState;
 use crate::protocol::FloatOutBoyRunState;
 
-pub(super) fn apply_config(state: &mut FloatOutBoyPackageState) {
+pub(super) fn apply_config(state: &mut FloatOutBoyPackageState, bms: crate::config::BmsConfig) {
     state
         .beeper
         .set_enabled(state.serialized_config.beeper_enabled());
-    state
-        .bms
-        .configure(state.serialized_config.bms().monitoring_config());
+    state.bms.configure(bms);
     refresh_disabled_state(state);
 }
 

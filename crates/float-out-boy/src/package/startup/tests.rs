@@ -80,9 +80,11 @@ fn refloat_startup_and_main_thread_see_the_same_persisted_bms_settings() {
             let package = firmware
                 .start_package::<crate::FloatOutBoyPackage>()
                 .unwrap();
+            // Lisp can send the first sample before the main worker starts.
+            let sample = [3, 4, -2, 43, 55, 1].map(vescpkg_rs::LispValue::from_i32);
             assert_eq!(
-                package.with_state(FloatOutBoyPackageState::bms_enabled),
-                Some(enabled)
+                package.dispatch_extension("ext-bms", &sample),
+                Some(vescpkg_rs::LispValue::boolean(enabled))
             );
             // A successful load must survive EEPROM becoming unavailable before the worker runs.
             firmware.fail_eeprom_read(vescpkg_rs::EepromWordOffset::from_index(1));
@@ -92,6 +94,14 @@ fn refloat_startup_and_main_thread_see_the_same_persisted_bms_settings() {
             assert_eq!(
                 package.with_state(FloatOutBoyPackageState::active_config_image),
                 Some(config)
+            );
+            assert_eq!(
+                package.with_state(|state| state.bms_sample_for_test().cell_low_voltage()),
+                Some(vescpkg_rs::Voltage::from_volts(if enabled {
+                    3.0
+                } else {
+                    0.0
+                }))
             );
         }
     }

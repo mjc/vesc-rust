@@ -9,6 +9,7 @@ pub(super) const TRACKING_POLICY: vescpkg_rs::SampleRateTrackingPolicy =
 pub(super) struct FrequencyTrackers {
     pub(super) main: FrequencyTracker,
     pub(super) imu: FrequencyTracker,
+    pub(super) configured_imu_sample_rate: SampleRate,
 }
 
 impl Default for FrequencyTrackers {
@@ -21,6 +22,7 @@ impl Default for FrequencyTrackers {
                 TRACKING_POLICY,
             ),
             imu: FrequencyTracker::new(SampleRate::from_hertz(620.0), epoch, TRACKING_POLICY),
+            configured_imu_sample_rate: SampleRate::from_hertz(0.0),
         }
     }
 }

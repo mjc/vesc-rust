@@ -66,6 +66,17 @@ pub(super) struct InternalLedSharedState {
 }
 
 #[derive(Clone, Copy)]
+struct InternalLedFrameSnapshot {
+    mode: crate::protocol::FloatOutBoyMode,
+    travel_direction: FloatOutBoyLedTravelDirection,
+    footpad: crate::protocol::FloatOutBoyFootpadState,
+    pitch: vescpkg_rs::Angle,
+    duty_cycle: f32,
+    motor_saturation: f32,
+    battery_saturation: f32,
+}
+
+#[derive(Clone, Copy)]
 enum LedCommand {
     None,
     UpdateConfig(FloatOutBoyLedsConfig),
@@ -79,15 +90,15 @@ pub(in crate::package) struct InternalLedStepSnapshot {
     command: LedCommand,
     operational: Option<bool>,
     confirmation: Option<SystemInstant>,
-    ride_state: crate::protocol::FloatOutBoyRideState,
-    footpad: crate::protocol::FloatOutBoyFootpadState,
-    pitch: vescpkg_rs::Angle,
-    duty_cycle: f32,
-    motor_saturation: f32,
-    battery_saturation: f32,
+    run_state: crate::protocol::FloatOutBoyRunState,
+    frame: Option<InternalLedFrameSnapshot>,
 }
 
 impl InternalLedStepSnapshot {
+    pub(in crate::package) fn needs_clock(&self) -> bool {
+        self.frame.is_some()
+    }
+
     pub(in crate::package) fn needs_publication(&self, outcome: &InternalLedStepOutcome) -> bool {
         // Only a hardware refresh can change pins or need a retry. It always
         // clears the published status, even when replacing a working strip.
@@ -181,32 +192,30 @@ impl FloatOutBoyInternalLedOwner {
                     .renderer
                     .force_confirmation(timestamp.since_wrap().as_vesc_seconds().as_seconds());
             }
-            let ride_state = snapshot.ride_state;
             if runtime.renderer.update_with(
                 &runtime.config,
-                ride_state.run_state(),
+                snapshot.run_state,
                 current_time,
-                || FloatOutBoyLedUpdate {
-                    run_state: ride_state.run_state(),
-                    mode: ride_state.mode(),
-                    travel_direction: if ride_state.darkride().is_active() {
-                        FloatOutBoyLedTravelDirection::Reversed
-                    } else {
-                        FloatOutBoyLedTravelDirection::Normal
-                    },
-                    footpad: snapshot.footpad,
-                    pitch_degrees: crate::protocol::degrees(snapshot.pitch),
-                    distance: telemetry.signed_trip_distance().distance().as_meters(),
-                    battery_level: telemetry.battery_level().as_fraction(),
-                    duty_cycle: snapshot.duty_cycle,
-                    motor_current_saturation: snapshot.motor_saturation,
-                    battery_current_saturation: snapshot.battery_saturation,
-                    moving: telemetry
-                        .electrical_speed()
-                        .rpm()
-                        .as_revolutions_per_minute()
-                        .abs()
-                        > 10.0,
+                || {
+                    let frame = snapshot.frame?;
+                    Some(FloatOutBoyLedUpdate {
+                        run_state: snapshot.run_state,
+                        mode: frame.mode,
+                        travel_direction: frame.travel_direction,
+                        footpad: frame.footpad,
+                        pitch_degrees: crate::protocol::degrees(frame.pitch),
+                        distance: telemetry.signed_trip_distance().distance().as_meters(),
+                        battery_level: telemetry.battery_level().as_fraction(),
+                        duty_cycle: frame.duty_cycle,
+                        motor_current_saturation: frame.motor_saturation,
+                        battery_current_saturation: frame.battery_saturation,
+                        moving: telemetry
+                            .electrical_speed()
+                            .rpm()
+                            .as_revolutions_per_minute()
+                            .abs()
+                            > 10.0,
+                    })
                 },
             ) && runtime.driver.render(&runtime.renderer)
             {
@@ -307,6 +316,7 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn take_internal_led_step(
         &mut self,
+        owner: &FloatOutBoyInternalLedOwner,
         system_time_ticks: SystemInstant,
     ) -> InternalLedStepSnapshot {
         self.internal_leds
@@ -343,23 +353,43 @@ impl FloatOutBoyPackageState {
             PendingLedUpdate::None => LedCommand::None,
         };
         let ride_state = self.all_data_payloads.ride_state();
-        let (motor_saturation, battery_saturation) = if internal
-            && ride_state.run_state() != crate::protocol::FloatOutBoyRunState::Startup
-        {
-            self.current_saturations()
-        } else {
-            (0.0, 0.0)
+        let drawing = match &command {
+            LedCommand::Replace { configuration } => {
+                configuration.as_ref().is_some_and(|(_, c)| c.on)
+            }
+            LedCommand::UpdateConfig(next) => owner
+                .runtime
+                .as_deref()
+                .is_some_and(|r| r.renderer.needs_frame(next)),
+            LedCommand::None => owner
+                .runtime
+                .as_deref()
+                .is_some_and(|r| r.renderer.needs_frame(&r.config)),
         };
+        let frame = (drawing
+            && ride_state.run_state() != crate::protocol::FloatOutBoyRunState::Startup)
+            .then(|| {
+                let (motor_saturation, battery_saturation) = self.current_saturations();
+                InternalLedFrameSnapshot {
+                    mode: ride_state.mode(),
+                    travel_direction: if ride_state.darkride().is_active() {
+                        FloatOutBoyLedTravelDirection::Reversed
+                    } else {
+                        FloatOutBoyLedTravelDirection::Normal
+                    },
+                    footpad: self.all_data_payloads.footpad().state(),
+                    pitch: self.all_data_payloads.pitch(),
+                    duty_cycle: self.all_data_payloads.duty_cycle().ratio().as_ratio(),
+                    motor_saturation,
+                    battery_saturation,
+                }
+            });
         InternalLedStepSnapshot {
             command,
             operational: self.internal_leds.operational,
             confirmation,
-            ride_state,
-            footpad: self.all_data_payloads.footpad().state(),
-            pitch: self.all_data_payloads.pitch(),
-            duty_cycle: self.all_data_payloads.duty_cycle().ratio().as_ratio(),
-            motor_saturation,
-            battery_saturation,
+            run_state: ride_state.run_state(),
+            frame,
         }
     }
 

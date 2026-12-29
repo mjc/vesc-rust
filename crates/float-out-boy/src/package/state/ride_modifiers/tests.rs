@@ -39,6 +39,44 @@ fn configure_modifiers(
 }
 
 #[test]
+fn reset_clears_modifier_motion_but_keeps_smooth_setpoint_configuration() {
+    let config = FloatOutBoyConfigImage::defaults();
+    let mut state = RideModifierState::default();
+    configure_modifiers(
+        &mut state,
+        &config,
+        crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
+    );
+    let mut configured_fresh = state;
+    state.nose = Angle::from_degrees(2.0);
+    state.torque.set_value_for_test(Angle::from_degrees(3.0));
+    state.atr.angle.set_value_for_test(Angle::from_degrees(4.0));
+    state.atr.accel_diff = 5.0;
+    state.atr.speed_boost = 0.25;
+    state.atr.transition_target = Angle::from_degrees(6.0);
+    state.atr.transition_boost = SmoothSetpointMultiplier::from_factor(1.5).unwrap();
+    state.brake.set_value_for_test(Angle::from_degrees(7.0));
+    state
+        .turn
+        .angle
+        .set_value_for_test(Angle::from_degrees(8.0));
+    state.aggregate_yaw(Angle::from_degrees(10.0), nominal_elapsed());
+
+    state.reset();
+    assert_eq!(state, configured_fresh);
+
+    let input = RideModifierInput {
+        motor_erpm: Rpm::from_revolutions_per_minute(6_000.0),
+        filtered_torque: compat_torque(20.0),
+        ..input()
+    };
+    assert_eq!(
+        state.advance(&config, input),
+        configured_fresh.advance(&config, input)
+    );
+}
+
+#[test]
 fn nose_angling_uses_measured_elapsed_time_after_a_delayed_iteration() {
     let config = FloatOutBoyConfigImage::defaults();
     let mut input = input();
@@ -84,11 +122,10 @@ fn turn_tilt_uses_filtered_yaw_and_erpm_direction_like_float_out_boy() {
         state.aggregate_yaw(
             Angle::from_degrees(f32::from(tick) * 0.1),
             nominal_elapsed(),
-            nominal_rate(),
         );
         state.advance(&config, input());
     }
-    state.aggregate_yaw(Angle::from_degrees(10.0), nominal_elapsed(), nominal_rate());
+    state.aggregate_yaw(Angle::from_degrees(10.0), nominal_elapsed());
     let setpoints = state.advance(&config, input());
 
     assert!(setpoints.turn_tilt().is_positive());
@@ -99,19 +136,25 @@ fn turn_tilt_uses_filtered_yaw_and_erpm_direction_like_float_out_boy() {
 fn turn_tilt_yaw_rate_matches_over_equal_time_at_different_cadences() {
     let mut fast = RideModifierState::default();
     let mut slow = RideModifierState::default();
+    fast.configure_smooth_setpoints(
+        FloatOutBoyConfigImage::defaults().balance(),
+        SampleRate::from_hertz(500.0),
+    );
+    slow.configure_smooth_setpoints(
+        FloatOutBoyConfigImage::defaults().balance(),
+        SampleRate::from_hertz(250.0),
+    );
 
     for step in 1..=50_i16 {
         fast.aggregate_yaw(
             Angle::from_degrees(f32::from(step) * 0.1),
             VescSeconds::from_seconds(0.002),
-            SampleRate::from_hertz(500.0),
         );
     }
     for step in 1..=25_i16 {
         slow.aggregate_yaw(
             Angle::from_degrees(f32::from(step) * 0.2),
             VescSeconds::from_seconds(0.004),
-            SampleRate::from_hertz(250.0),
         );
     }
 
@@ -154,11 +197,10 @@ fn disabling_turn_tilt_preserves_an_existing_setpoint_like_refloat() {
         state.aggregate_yaw(
             Angle::from_degrees(f32::from(tick) * 0.1),
             nominal_elapsed(),
-            nominal_rate(),
         );
         state.advance(&config, input());
     }
-    state.aggregate_yaw(Angle::from_degrees(10.0), nominal_elapsed(), nominal_rate());
+    state.aggregate_yaw(Angle::from_degrees(10.0), nominal_elapsed());
     let active = state.advance(&config, input()).turn_tilt();
     assert!(active.is_positive());
 
@@ -910,7 +952,7 @@ fn refloat_ride_modifier_traces() {
         };
         for _ in 0..p.ticks {
             yaw += 60.0 * dt.as_seconds();
-            state.aggregate_yaw(Angle::from_degrees(yaw), dt, SampleRate::from_hertz(p.hz));
+            state.aggregate_yaw(Angle::from_degrees(yaw), dt);
             state.advance_elapsed(&config, input, dt);
         }
         p.check(

@@ -81,7 +81,7 @@ pub(in crate::package) use config_storage::{OcvProbeOutcome, ParkedOcvAction};
 use darkride::DarkRide;
 use data_recorder::FloatOutBoyDataRecorder;
 pub(in crate::package) use data_recorder::{DATA_RESPONSE_CAPACITY, DATA_RESPONSE_HEADER_LEN};
-use flywheel::FloatOutBoyFlywheelRuntime;
+use flywheel::{FloatOutBoyFlywheelRequest, FloatOutBoyFlywheelRuntime};
 pub(in crate::package) use haptic_feedback::HapticAudioCommand as FloatOutBoyHapticAudioCommand;
 use haptic_feedback::{HapticAudioCommand, HapticFeedbackState};
 use imu_runtime::ImuRuntimeSnapshot;
@@ -363,8 +363,11 @@ pub struct FloatOutBoyPackageState {
 
 impl FloatOutBoyPackageState {
     pub(in crate::package) fn seed_startup_config(&mut self, bytes: &[u8]) {
-        self.startup_config_seeded = self.serialized_config.parse_into_staging(bytes);
-        if !self.startup_config_seeded {
+        let bms = self.serialized_config.parse_into_staging(bytes);
+        self.startup_config_seeded = bms.is_some();
+        if let Some(config) = bms {
+            self.bms.configure(config);
+        } else {
             self.serialized_config.reset_to_defaults_in_place();
         }
         self.refresh_runtime_balance_loop_config();
@@ -551,6 +554,10 @@ impl FloatOutBoyPackageState {
         self.bms.record_sample(sample);
     }
 
+    pub(crate) const fn bms_enabled(&self) -> bool {
+        self.bms.enabled()
+    }
+
     pub(crate) fn alert_beeper(&mut self, alert: FloatOutBoyBeeperAlert) {
         self.beeper.alert(alert);
     }
@@ -668,14 +675,13 @@ impl FloatOutBoyPackageState {
         // Upstream `motor_control_configure` copies brake and parking config at
         // `third_party/float-out-boy/src/motor_control.c:36-40`; this Rust state keeps
         // the serialized config as source of truth until full `Data` parity.
-        self.motor_control.apply_with_current_bounds(
+        self.motor_control.apply(
             motor,
             run_state.into(),
             self.motor_kinematics.motion.smoothed_abs_erpm(),
             system_time_ticks,
             self.serialized_config.motor_control().parking_brake_mode(),
             self.serialized_config.motor_control().brake_current(),
-            None,
         )
     }
 
@@ -802,6 +808,7 @@ impl FloatOutBoyPackageState {
             now,
             frequency_tracker::TRACKING_POLICY,
         );
+        self.frequency_trackers.configured_imu_sample_rate = imu_frequency;
         self.balance_filter_accel_smoothing = frequency_tracker::balance_filter_accel_smoothing(
             self.frequency_trackers.imu.filter_frequency(),
         );
@@ -813,6 +820,10 @@ impl FloatOutBoyPackageState {
         configured: vescpkg_rs::SampleRate,
         now: SystemInstant,
     ) {
+        if configured == self.frequency_trackers.configured_imu_sample_rate {
+            return;
+        }
+        self.frequency_trackers.configured_imu_sample_rate = configured;
         self.frequency_trackers
             .imu
             .recalibrate(frequency_tracker::imu_start_frequency(configured), now);
@@ -882,14 +893,13 @@ impl FloatOutBoyPackageState {
                 );
                 self.disengage_ticks = now;
                 self.trigger_data_recorder(false);
+                config_runtime::refresh_disabled_state(self);
             }
             let run_state = self.all_data_payloads.ride_state().run_state();
             self.apply_motor_control(motor, run_state, now);
         }
         self.alert_tracker
             .record_alert(alerts::IMU_TIMEOUT_ALERT_ID, timed_out, now);
-        let beep_reason = self.resolve_alert_beep_reason(self.all_data_payloads.beep_reason());
-        self.all_data_payloads.set_beep_reason(beep_reason);
     }
 
     pub(crate) fn initialize_balance_filter(&mut self, orientation: vescpkg_rs::ImuOrientation) {
@@ -969,7 +979,7 @@ impl FloatOutBoyPackageState {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn apply_config_runtime_state(&mut self) {
-        config_runtime::apply_config(self);
+        config_runtime::apply_config(self, self.serialized_config.bms().monitoring_config());
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -1092,7 +1102,6 @@ impl FloatOutBoyPackageState {
         self.frequency_trackers.main.update(elapsed);
         // Keep the ARM refresh phases in separate frames so LTO cannot merge
         // their independent stack use inside VESC's fixed thread working area.
-        config_runtime::refresh_disabled_state(self);
         self.refresh_motor_runtime_state_elapsed(telemetry, elapsed);
         let foc_audio = self.refresh_haptic_runtime_state(system_time_ticks);
         self.alert_tracker.update(
@@ -1147,7 +1156,7 @@ impl FloatOutBoyPackageState {
             self.start_internal_led_confirmation(system_time_ticks);
             // C map: `main.c:85-89` and `main.c:945-949`; this is the same
             // armed default flywheel command used by the native handler.
-            match self.prepare_flywheel_command(&[0x82, 0, 0, 0, 0, 1]) {
+            match self.prepare_flywheel_request(FloatOutBoyFlywheelRequest::konami_start()) {
                 Some(PreparedConfigRestore::Read(token)) => Some(token),
                 Some(PreparedConfigRestore::AcceptedWithoutRead) | None => None,
             }

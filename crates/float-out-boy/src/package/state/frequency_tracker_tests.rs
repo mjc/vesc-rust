@@ -16,6 +16,44 @@ fn firmware_602_zero_imu_rate_uses_refloat_settling_seed() {
 }
 
 #[test]
+fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() {
+    use crate::package::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
+    use vescpkg_rs::FirmwareFloatSetting::ImuSampleRate;
+    use vescpkg_rs::test_support::FirmwareTest;
+
+    let firmware = FirmwareTest::new();
+    firmware.set_raw_float_setting(ImuSampleRate, 0.0);
+    let package = firmware
+        .start_package::<crate::FloatOutBoyPackage>()
+        .unwrap();
+    let _main = package.worker::<FloatOutBoyMainWorker>().unwrap();
+    let estimate = || {
+        package
+            .with_state(|state| state.frequency_trackers.imu.frequency())
+            .unwrap()
+    };
+    assert_eq!(estimate(), SampleRate::from_hertz(620.0));
+
+    firmware.set_raw_float_setting(ImuSampleRate, 250.0);
+    let mut aux = package.worker::<FloatOutBoyAuxWorker>().unwrap();
+    assert!(aux.step().is_some());
+    assert_eq!(estimate(), SampleRate::from_hertz(250.0));
+
+    package
+        .with_state_mut(|state| {
+            state
+                .frequency_trackers
+                .imu
+                .update(VescSeconds::from_seconds(0.002));
+        })
+        .unwrap();
+    let measured = estimate();
+    assert_ne!(measured, SampleRate::from_hertz(250.0));
+    assert!(aux.step().is_some());
+    assert_eq!(estimate(), measured);
+}
+
+#[test]
 fn imu_frequency_change_updates_balance_filter_accel_smoothing_and_recorder() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     state

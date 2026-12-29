@@ -1058,7 +1058,7 @@ impl FloatOutBoyLedRenderer {
         input: FloatOutBoyLedUpdate,
         current_time: f32,
     ) -> bool {
-        self.update_with(&config, input.run_state, current_time, || input)
+        self.update_with(&config, input.run_state, current_time, || Some(input))
     }
 
     /// Read frame telemetry only while the strip is drawing or fading.
@@ -1068,12 +1068,13 @@ impl FloatOutBoyLedRenderer {
         config: &FloatOutBoyLedsConfig,
         run_state: crate::FloatOutBoyRunState,
         current_time: f32,
-        frame: impl FnOnce() -> FloatOutBoyLedUpdate,
+        frame: impl FnOnce() -> Option<FloatOutBoyLedUpdate>,
     ) -> bool {
         if !self.dynamics.begin_frame(config, run_state) {
             return false;
         }
-        let input = frame().validated();
+        let Some(input) = frame() else { return false };
+        let input = input.validated();
         let current_time = RenderTimeSeconds::finite_or_zero(current_time);
         let previous = self.dynamics;
         let was_upright = previous.board_is_upright;
@@ -1153,6 +1154,10 @@ impl FloatOutBoyLedRenderer {
             self.front.render_status_layers(&status_layers);
         }
         true
+    }
+
+    pub(crate) fn needs_frame(&self, config: &FloatOutBoyLedsConfig) -> bool {
+        config.on || !self.dynamics.on_off_fade.is_zero()
     }
 
     fn update_brightness_and_epochs(

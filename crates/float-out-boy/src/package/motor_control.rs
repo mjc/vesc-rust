@@ -50,38 +50,6 @@ impl From<ParkingBrakeMode> for u8 {
     }
 }
 
-/// Validated finite motor-current clamp interval `[min, max]` in amperes.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MotorCurrentBounds {
-    min_amps: f32,
-    max_amps: f32,
-}
-
-impl MotorCurrentBounds {
-    /// Construct checked motor-current bounds, rejecting non-finite or inverted intervals.
-    #[must_use]
-    #[cfg(test)]
-    pub const fn try_new(min: MotorCurrent, max: MotorCurrent) -> Option<Self> {
-        let min_amps = min.current().as_amps();
-        let max_amps = max.current().as_amps();
-        if min_amps.is_finite() && max_amps.is_finite() && min_amps <= max_amps {
-            Some(Self { min_amps, max_amps })
-        } else {
-            None
-        }
-    }
-
-    /// Clamp a motor current request into `[min, max]`, mapping non-finite inputs to `0 A` clamped into bounds.
-    #[must_use]
-    pub fn clamp(self, current: MotorCurrent) -> MotorCurrent {
-        let amps = current.current().as_amps();
-        let finite = if amps.is_finite() { amps } else { 0.0 };
-        MotorCurrent::new(Current::from_amps(
-            finite.clamp(self.min_amps, self.max_amps),
-        ))
-    }
-}
-
 /// Allocation-free Float Out Boy motor-control state.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct MotorControl {
@@ -248,7 +216,6 @@ impl MotorControl {
     }
 
     /// Apply one motor-control pass.
-    #[cfg(test)]
     #[must_use]
     #[inline]
     pub fn apply(
@@ -259,34 +226,6 @@ impl MotorControl {
         system_time_ticks: SystemInstant,
         parking_brake_mode: ParkingBrakeMode,
         brake_current: MotorCurrent,
-    ) -> bool {
-        self.apply_with_current_bounds(
-            motor,
-            run_state,
-            abs_erpm,
-            system_time_ticks,
-            parking_brake_mode,
-            brake_current,
-            None,
-        )
-    }
-
-    /// Apply one motor-control pass, optionally clamping the final
-    /// post-tone current request to `[min, max]` before calling `set_current`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors apply() with one optional post-tone current bound"
-    )]
-    #[inline]
-    pub fn apply_with_current_bounds(
-        &mut self,
-        motor: &impl MotorOutput,
-        run_state: MotorControlRunState,
-        abs_erpm: Rpm,
-        system_time_ticks: SystemInstant,
-        parking_brake_mode: ParkingBrakeMode,
-        brake_current: MotorCurrent,
-        current_bounds: Option<MotorCurrentBounds>,
     ) -> bool {
         if run_state == MotorControlRunState::Disabled {
             if !self.disabled {
@@ -312,10 +251,6 @@ impl MotorControl {
 
         if let Some(current) = self.tone.next_current(self.requested_current) {
             self.request_current(current);
-        }
-
-        if let (Some(requested), Some(bounds)) = (self.requested_current, current_bounds) {
-            self.requested_current = Some(bounds.clamp(requested));
         }
 
         if self.apply_requested_current(motor) {

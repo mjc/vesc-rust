@@ -30,6 +30,7 @@ struct AtrState {
 struct TurnTiltState {
     angle: SmoothSetpoint,
     yaw: WrappedAngleMotion,
+    yaw_filter_alpha: vescpkg_rs::Ratio,
 }
 
 fn combine_torque_offsets(ab: Angle, torque: Angle) -> Angle {
@@ -232,15 +233,19 @@ impl RideModifierState {
     }
 
     pub(super) fn reset(&mut self) {
-        *self = Self::default();
+        self.nose = Angle::ZERO;
+        self.torque.reset();
+        self.atr.angle.reset();
+        self.atr.accel_diff = 0.0;
+        self.atr.speed_boost = 0.0;
+        self.atr.transition_target = Angle::ZERO;
+        self.atr.transition_boost = SmoothSetpointMultiplier::ONE;
+        self.brake.reset();
+        self.turn.angle.reset();
+        self.turn.yaw = WrappedAngleMotion::default();
     }
 
-    pub(super) fn aggregate_yaw(
-        &mut self,
-        yaw: Angle,
-        elapsed: VescSeconds,
-        filter_rate: SampleRate,
-    ) {
+    pub(super) fn aggregate_yaw(&mut self, yaw: Angle, elapsed: VescSeconds) {
         // C map: yaw filtering and aggregation run before the state switch at
         // `third_party/float-out-boy/src/turn_tilt.c:45-72` and
         // `third_party/float-out-boy/src/main.c:800`.
@@ -248,7 +253,7 @@ impl RideModifierState {
             yaw,
             elapsed,
             TURN_TILT_YAW_RATE_LIMIT,
-            vescpkg_rs::Ratio::clamped(vescpkg_rs::ema_alpha(TURN_TILT_YAW_CUTOFF, filter_rate)),
+            self.turn.yaw_filter_alpha,
             TURN_TILT_YAW_RATE_THRESHOLD,
         );
     }
@@ -283,17 +288,14 @@ impl RideModifierState {
         input: RideModifierInput,
         elapsed: VescSeconds,
     ) {
-        let Some(frequency) = elapsed.as_sample_rate() else {
-            if input.wheelslip == FloatOutBoyWheelSlipState::Detected {
-                self.wind_down_for_wheelslip();
-            }
-            return;
-        };
-        let balance = config.balance();
         if input.wheelslip == FloatOutBoyWheelSlipState::Detected {
             self.wind_down_for_wheelslip();
             return;
         }
+        let Some(frequency) = elapsed.as_sample_rate() else {
+            return;
+        };
+        let balance = config.balance();
 
         let motor = ModifierMotorState::from_input(input);
         self.update_nose(config, input.motor_erpm, elapsed);
@@ -523,6 +525,8 @@ impl RideModifierState {
         config: crate::config::FloatOutBoyBalanceConfig<'_>,
         frequency: SampleRate,
     ) {
+        self.turn.yaw_filter_alpha =
+            vescpkg_rs::Ratio::clamped(vescpkg_rs::ema_alpha(TURN_TILT_YAW_CUTOFF, frequency));
         let winddown_time_constant = VescSeconds::from_seconds(0.2);
         let time_constant = config.turn_tilt_filter_time_constant();
         let speed_time_constant = VescSeconds::from_seconds(time_constant.as_seconds() * 0.5);

@@ -929,7 +929,8 @@ impl FloatOutBoyPackageState {
                 if !edit_other_tune(&mut editor, payload) {
                     return false;
                 }
-                self.reconfigure_active_config();
+                self.beeper
+                    .set_enabled(self.serialized_config.beeper_enabled());
                 self.refresh_idle_epoch(now);
                 return true;
             }
@@ -946,9 +947,12 @@ impl FloatOutBoyPackageState {
         if command == TuneCommand::Runtime && brake_tune {
             self.alert_beeper(FloatOutBoyBeeperAlert::Long(1));
         }
-        // Refloat `reconfigure(d)` updates filters/LED parameters in place without
-        // tearing down LED hardware DMA.
+        // Runtime packets can change modifier filter speeds and time constants.
         self.reconfigure_active_config();
+        if command == TuneCommand::Defaults {
+            self.beeper
+                .set_enabled(self.serialized_config.beeper_enabled());
+        }
         self.refresh_idle_epoch(now);
         true
     }

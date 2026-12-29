@@ -116,7 +116,7 @@ impl FloatOutBoyFlywheelRuntime {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum FloatOutBoyFlywheelRequest {
+pub(super) enum FloatOutBoyFlywheelRequest {
     Stop,
     Start {
         recalibrate: bool,
@@ -125,6 +125,20 @@ enum FloatOutBoyFlywheelRequest {
 }
 
 impl FloatOutBoyFlywheelRequest {
+    pub(super) const fn konami_start() -> Self {
+        Self::Start {
+            recalibrate: true,
+            config: FloatOutBoyFlywheelConfig {
+                kp_raw: 0,
+                kp2_raw: 0,
+                duty_angle_raw: 0,
+                duty_threshold_raw: 0,
+                duty_speed_half_deg_s: 10,
+                relaxed_roll: false,
+            },
+        }
+    }
+
     fn from_payload(payload: &[u8]) -> Option<Self> {
         let [
             command,
@@ -172,6 +186,13 @@ impl FloatOutBoyPackageState {
         payload: &[u8],
     ) -> Option<PreparedConfigRestore> {
         let request = FloatOutBoyFlywheelRequest::from_payload(payload)?;
+        self.prepare_flywheel_request(request)
+    }
+
+    pub(super) fn prepare_flywheel_request(
+        &mut self,
+        request: FloatOutBoyFlywheelRequest,
+    ) -> Option<PreparedConfigRestore> {
         if self.config_eeprom_operation_in_progress() {
             return None;
         }

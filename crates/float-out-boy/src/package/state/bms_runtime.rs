@@ -2,8 +2,7 @@ use crate::config::BmsConfig;
 use crate::protocol::FloatOutBoyBeepReason;
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::{
-    BmsFaults, BmsMonitoring, BmsPolicy, BmsSample, BmsTemperaturePolicy, SystemInstant,
-    VescSeconds,
+    BmsFaults, BmsMonitor, BmsPolicy, BmsSample, BmsTemperaturePolicy, SystemInstant, VescSeconds,
 };
 
 #[expect(
@@ -22,7 +21,7 @@ pub(crate) fn REFLOAT_BMS_POLICY() -> BmsPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct BmsRuntimeState {
-    monitor: BmsMonitoring,
+    monitor: BmsMonitor,
     config: BmsConfig,
     alert_ticks: SystemInstant,
 }
@@ -30,7 +29,7 @@ pub(super) struct BmsRuntimeState {
 impl Default for BmsRuntimeState {
     fn default() -> Self {
         Self {
-            monitor: BmsMonitoring::enabled(REFLOAT_BMS_POLICY()),
+            monitor: BmsMonitor::new(REFLOAT_BMS_POLICY()),
             config: BmsConfig::Disabled,
             alert_ticks: SystemInstant::default(),
         }
@@ -39,7 +38,9 @@ impl Default for BmsRuntimeState {
 
 impl BmsRuntimeState {
     pub(super) fn record_sample(&mut self, sample: BmsSample) {
-        self.monitor.ingest_sample(sample);
+        if self.enabled() {
+            self.monitor.record_sample(sample);
+        }
     }
 
     pub(super) fn initialize_start_epoch(&mut self, now: SystemInstant) {
@@ -47,20 +48,20 @@ impl BmsRuntimeState {
     }
 
     pub(super) fn configure(&mut self, config: BmsConfig) {
+        if self.enabled() && config == BmsConfig::Disabled {
+            self.monitor = BmsMonitor::new(REFLOAT_BMS_POLICY());
+        }
         self.config = config;
     }
 
     pub(super) fn refresh(&mut self, now: SystemInstant) {
-        match self.config {
-            BmsConfig::Enabled(thresholds) => {
-                if let BmsMonitoring::Disabled = self.monitor {
-                    self.monitor.enable(REFLOAT_BMS_POLICY());
-                    self.monitor.initialize_start_epoch(now);
-                }
-                let _ = self.monitor.refresh(now, thresholds);
-            }
-            BmsConfig::Disabled => self.monitor.disable(),
+        if let BmsConfig::Enabled(thresholds) = self.config {
+            self.monitor.refresh(thresholds, now);
         }
+    }
+
+    pub(super) const fn enabled(&self) -> bool {
+        matches!(self.config, BmsConfig::Enabled(_))
     }
 
     pub(super) const fn faults(&self) -> BmsFaults {
@@ -69,10 +70,7 @@ impl BmsRuntimeState {
 
     #[cfg(test)]
     pub(super) fn sample(&self) -> BmsSample {
-        match self.monitor.monitor() {
-            Some(monitor) => monitor.sample(),
-            None => BmsSample::default(),
-        }
+        self.monitor.sample()
     }
 
     pub(super) fn take_ready_alert_reason(
@@ -134,6 +132,7 @@ mod tests {
         let mut runtime = BmsRuntimeState::default();
         let now = SystemInstant::from_ticks(0);
         runtime.initialize_start_epoch(now);
+        runtime.configure(BmsConfig::Enabled(thresholds()));
         runtime.record_sample(BmsSample::new(
             Voltage::from_volts(2.0),
             Voltage::from_volts(4.5),
@@ -142,7 +141,6 @@ mod tests {
             BmsTemperature::from_degrees_celsius(70),
             VescSeconds::from_seconds(1.0),
         ));
-        runtime.configure(BmsConfig::Enabled(thresholds()));
         runtime.refresh(now);
         assert_ne!(runtime.faults(), BmsFaults::empty());
 
