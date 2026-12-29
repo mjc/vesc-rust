@@ -1,41 +1,7 @@
 use super::FloatOutBoyPackageState;
-use vescpkg_rs::{Angle, SystemInstant, VescSeconds};
-use vescpkg_rs::{HighResInstant, Imu, ImuReadSample, MotorOutput};
+use vescpkg_rs::ImuReadSample;
 
 pub(super) struct FloatOutBoyImuRead;
-
-struct ImuCallbackInputs {
-    sampled_at: HighResInstant,
-    imu_ready: bool,
-    pitch: Angle,
-    roll: Angle,
-}
-
-impl ImuCallbackInputs {
-    fn sample(imu: &impl Imu, clock: vescpkg_rs::FirmwareClock) -> Self {
-        Self {
-            sampled_at: clock.high_res_now(),
-            imu_ready: imu.is_ready(),
-            pitch: imu.pitch(),
-            roll: imu.roll(),
-        }
-    }
-}
-
-fn commit_imu_callback_sample(
-    state: &mut FloatOutBoyPackageState,
-    inputs: &ImuCallbackInputs,
-    sample: ImuReadSample,
-    entered_at: HighResInstant,
-    now: SystemInstant,
-    sample_age: VescSeconds,
-    motor: &impl MotorOutput,
-) {
-    state.update_imu_latency(inputs.imu_ready, entered_at, sample.period());
-    if FloatOutBoyPackageState::accept_imu_callback_sample(sample_age) {
-        state.handle_imu_control_sample_with_inputs(sample, inputs.pitch, inputs.roll, motor, now);
-    }
-}
 
 impl vescpkg_rs::ImuReadHandler for FloatOutBoyImuRead {
     type State = FloatOutBoyPackageState;
@@ -47,13 +13,13 @@ impl vescpkg_rs::ImuReadHandler for FloatOutBoyImuRead {
         let firmware = context.firmware();
         let clock = firmware.clock();
         let imu = firmware.imu();
-        let inputs = ImuCallbackInputs::sample(&imu, clock);
+        let sampled_at = clock.high_res_now();
+        let imu_ready = imu.is_ready();
+        let attitude = (imu.pitch(), imu.roll());
         let motor = firmware.motor();
         context.with_state_mut(|state| {
-            let entered_at = clock.high_res_now();
-            let now = clock.now();
-            let sample_age = clock.high_res_elapsed_since(inputs.sampled_at);
-            commit_imu_callback_sample(state, &inputs, sample, entered_at, now, sample_age, &motor);
+            state
+                .handle_imu_callback_sample(sample, imu_ready, attitude, sampled_at, clock, &motor);
         });
     }
 }

@@ -364,11 +364,15 @@ fn refloat_recording_advertises_and_delivers_latency_at_every_page_offset() {
     let dt = vescpkg_rs::VescSeconds::from_seconds(0.001);
     let mut stamp = 14_000;
     for initial in [0, stamp] {
-        state.update_imu_latency(true, vescpkg_rs::HighResInstant::from_ticks(initial), dt);
+        state
+            .latency_tracker
+            .update(true, vescpkg_rs::HighResInstant::from_ticks(initial), dt);
     }
     for tick in 1..=24 {
         stamp += 28_000;
-        state.update_imu_latency(true, vescpkg_rs::HighResInstant::from_ticks(stamp), dt);
+        state
+            .latency_tracker
+            .update(true, vescpkg_rs::HighResInstant::from_ticks(stamp), dt);
         state.sample_data_recorder(SystemInstant::from_ticks(tick));
     }
     let command = Command::DataRecord;

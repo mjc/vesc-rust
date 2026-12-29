@@ -28,11 +28,9 @@ pub(crate) enum FloatOutBoyStateTransition {
 /// `third_party/float-out-boy/src/main.c:957-963` via `third_party/float-out-boy/src/main.c:1869-1873`.
 #[inline]
 pub(crate) fn apply_float_out_boy_transition(
-    previous: FloatOutBoyRideState,
-    run_state: FloatOutBoyRunState,
+    ride: FloatOutBoyRideState,
     transition: FloatOutBoyStateTransition,
 ) -> FloatOutBoyRideState {
-    let ride = previous.with_run_state(run_state);
     match transition {
         FloatOutBoyStateTransition::None => ride,
         FloatOutBoyStateTransition::RestoreFlywheel => ride.with_mode(FloatOutBoyMode::Normal),

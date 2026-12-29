@@ -670,20 +670,44 @@ impl FloatOutBoyPackageState {
             .update(sample, self.balance_filter_accel_smoothing, 0.02);
     }
 
-    pub(crate) fn update_imu_latency(
+    // Flywheel uses the calibrated pitch directly. Other modes use the balance filter.
+    fn control_attitude(
+        &self,
+        mode: FloatOutBoyMode,
+        pitch: Angle,
+        roll: Angle,
+    ) -> (Angle, Angle, Angle) {
+        if mode == FloatOutBoyMode::Flywheel {
+            let (pitch, roll) = self.flywheel_attitude(mode, pitch, roll);
+            (pitch, roll, pitch)
+        } else {
+            (pitch, roll, self.balance_filter.pitch())
+        }
+    }
+
+    pub(in crate::package) fn handle_imu_callback_sample(
         &mut self,
+        sample: ImuReadSample,
         imu_ready: bool,
-        timer_now: vescpkg_rs::HighResInstant,
-        dt: vescpkg_rs::VescSeconds,
+        (pitch, roll): (Angle, Angle),
+        sampled_at: vescpkg_rs::HighResInstant,
+        clock: vescpkg_rs::FirmwareClock,
+        motor: &impl MotorOutput,
     ) {
-        self.latency_tracker.update(imu_ready, timer_now, dt);
+        let entered_at = clock.high_res_now();
+        let now = clock.now();
+        let age = clock.high_res_elapsed_since(sampled_at);
+        self.latency_tracker
+            .update(imu_ready, entered_at, sample.period());
+        if Self::accept_imu_callback_sample(age) {
+            self.handle_imu_control_sample_with_inputs(sample, pitch, roll, motor, now);
+        }
     }
 
     pub(in crate::package) fn accept_imu_callback_sample(
         sample_age: vescpkg_rs::VescSeconds,
     ) -> bool {
-        let age = sample_age.as_seconds();
-        age.is_finite() && age >= 0.0 && age < IMU_TIMEOUT.as_seconds()
+        (0.0..IMU_TIMEOUT.as_seconds()).contains(&sample_age.as_seconds())
     }
 
     #[cfg(test)]
@@ -709,12 +733,8 @@ impl FloatOutBoyPackageState {
         self.update_balance_filter(sample);
 
         let ride_state = self.all_data_payloads.ride_state();
-        let (pitch, roll) = self.flywheel_attitude(ride_state.mode(), imu_pitch, imu_roll);
-        let balance_pitch = if ride_state.mode() == FloatOutBoyMode::Flywheel {
-            pitch
-        } else {
-            self.balance_filter.pitch()
-        };
+        let (pitch, roll, balance_pitch) =
+            self.control_attitude(ride_state.mode(), imu_pitch, imu_roll);
 
         if ride_state.run_state() == FloatOutBoyRunState::Running {
             let angular_rate = sample.angular_rate();
@@ -1088,8 +1108,7 @@ impl FloatOutBoyPackageState {
         let config_read = self.refresh_konami_runtime_state(imu_snapshot.pitch, system_time_ticks);
         self.refresh_charging_runtime_state(system_time_ticks);
         self.refresh_bms_runtime_state(system_time_ticks);
-        let imu_restore =
-            self.refresh_imu_runtime_state_elapsed(&imu_snapshot, system_time_ticks, elapsed);
+        let imu_restore = imu_runtime::refresh(self, &imu_snapshot, system_time_ticks, elapsed);
         let config_read = if config_read.is_some() {
             config_read
         } else if imu_restore {
@@ -1236,22 +1255,12 @@ impl FloatOutBoyPackageState {
         imu: &impl Imu,
         system_time_ticks: SystemInstant,
     ) -> bool {
-        let snapshot = imu_runtime::ImuRuntimeSnapshot::sample(imu);
-        self.refresh_imu_runtime_state_elapsed(
-            &snapshot,
+        imu_runtime::refresh(
+            self,
+            &ImuRuntimeSnapshot::sample(imu),
             system_time_ticks,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         )
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn refresh_imu_runtime_state_elapsed(
-        &mut self,
-        imu: &ImuRuntimeSnapshot,
-        system_time_ticks: SystemInstant,
-        elapsed: vescpkg_rs::VescSeconds,
-    ) -> bool {
-        imu_runtime::refresh(self, imu, system_time_ticks, elapsed)
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]

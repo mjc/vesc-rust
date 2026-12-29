@@ -548,15 +548,14 @@ fn torque_tilt_covers_source_threshold_regen_limit_and_return() {
 
     let mut state = RideModifierState::default();
     configure_modifiers(&mut state, &config, VescSeconds::from_seconds(0.01));
-    let motor = ModifierMotorState {
-        erpm: Rpm::from_revolutions_per_minute(3_000.0),
-        direction: SmoothSetpointDirection::Forward,
-        braking: false,
+    let driving = RideModifierInput {
+        filtered_torque: compat_torque(100.0),
+        ..input()
     };
     state.update_torque(
         balance,
-        compat_torque(100.0),
-        motor,
+        driving,
+        driving.direction(),
         VescSeconds::from_seconds(0.01),
     );
     let active = state.torque.value();
@@ -564,8 +563,8 @@ fn torque_tilt_covers_source_threshold_regen_limit_and_return() {
     for _ in 0..100 {
         state.update_torque(
             balance,
-            MotorTorque::ZERO,
-            motor,
+            input(),
+            input().direction(),
             VescSeconds::from_seconds(0.01),
         );
     }
@@ -663,7 +662,7 @@ fn atr_zero_cutoff_clears_tracking_without_skipping_setpoint_recovery() {
     state.update_atr(
         balance,
         low_speed,
-        ModifierMotorState::from_input(low_speed),
+        low_speed.direction(),
         elapsed,
         nominal_rate(),
     );
@@ -733,7 +732,7 @@ fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
         state.update_atr(
             balance,
             accelerating,
-            ModifierMotorState::from_input(accelerating),
+            accelerating.direction(),
             elapsed,
             update_rate,
         );
@@ -749,13 +748,7 @@ fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
         ..accelerating
     };
     for _ in 0..400 {
-        state.update_atr(
-            balance,
-            braking,
-            ModifierMotorState::from_input(braking),
-            elapsed,
-            update_rate,
-        );
+        state.update_atr(balance, braking, braking.direction(), elapsed, update_rate);
     }
     assert!(state.atr.angle.value().is_negative());
     assert!(state.atr.angle.value() >= Angle::from_degrees(-3.0));
@@ -771,7 +764,7 @@ fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
         state.update_atr(
             balance,
             recovery,
-            ModifierMotorState::from_input(recovery),
+            recovery.direction(),
             elapsed,
             update_rate,
         );
@@ -844,7 +837,7 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
         state.update_brake(
             balance,
             braking,
-            ModifierMotorState::from_input(braking),
+            braking.direction(),
             VescSeconds::from_seconds(0.01),
         );
     }
@@ -858,7 +851,7 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
         state.update_brake(
             balance,
             coasting,
-            ModifierMotorState::from_input(coasting),
+            coasting.direction(),
             VescSeconds::from_seconds(0.01),
         );
     }
@@ -866,7 +859,8 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
 
     state.update_turn(
         balance,
-        ModifierMotorState::from_input(input()),
+        input().motor_erpm,
+        input().direction(),
         VescSeconds::from_seconds(0.01),
     );
     let active_turn = state.turn.angle.value();
@@ -875,7 +869,8 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
     for _ in 0..100 {
         state.update_turn(
             balance,
-            ModifierMotorState::from_input(input()),
+            input().motor_erpm,
+            input().direction(),
             VescSeconds::from_seconds(0.01),
         );
     }
@@ -1025,18 +1020,18 @@ fn brake_tilt_releases_after_pitch_crosses_neutral_even_under_regen() {
                 motor_current: MotorCurrent::new(Current::from_amps(-5.0)),
                 ..input()
             };
-            let motor = ModifierMotorState::from_input(sample);
-            assert!(motor.braking);
+            let smoothing = sample.direction();
+            assert!(sample.motor_current.is_negative());
             for _ in 0..1000 {
-                state.update_brake(config.balance(), sample, motor, dt);
+                state.update_brake(config.balance(), sample, smoothing, dt);
             }
             let sustained = state.brake.value().as_degrees() * direction;
             assert!(sustained > 0.5);
             sample.balance_pitch = -sample.balance_pitch;
-            state.update_brake(config.balance(), sample, motor, dt);
+            state.update_brake(config.balance(), sample, smoothing, dt);
             assert!(state.brake.value().as_degrees() * direction > sustained * 0.9);
             for _ in 0..3000 {
-                state.update_brake(config.balance(), sample, motor, dt);
+                state.update_brake(config.balance(), sample, smoothing, dt);
             }
             assert!(state.brake.value().as_degrees().abs() < 0.001);
         }

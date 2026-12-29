@@ -244,13 +244,6 @@ impl FloatOutBoyPackageState {
     }
 
     fn stop_flywheel_command(&mut self) -> Option<PreparedConfigRestore> {
-        self.prepare_flywheel_restore();
-        self.begin_config_eeprom_read()
-            .map(PreparedConfigRestore::Read)
-    }
-
-    pub(super) fn prepare_flywheel_restore(&mut self) {
-        self.force_beeper_on();
         let ride_state = self
             .all_data_payloads
             .ride_state()
@@ -258,6 +251,13 @@ impl FloatOutBoyPackageState {
             .with_run_state(FloatOutBoyRunState::Ready)
             .with_wheelslip(crate::protocol::FloatOutBoyWheelSlipState::None);
         self.all_data_payloads.set_ride_state(ride_state);
+        self.prepare_flywheel_restore();
+        self.begin_config_eeprom_read()
+            .map(PreparedConfigRestore::Read)
+    }
+
+    pub(super) fn prepare_flywheel_restore(&mut self) {
+        self.force_beeper_on();
         self.flywheel.deactivate();
         self.refresh_runtime_balance_loop_config();
     }

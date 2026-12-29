@@ -45,7 +45,6 @@ impl DarkRide {
     pub(super) fn refresh_state(
         &mut self,
         mut ride_state: FloatOutBoyRideState,
-        run_state: FloatOutBoyRunState,
         feature_enabled: bool,
         roll_abs: Angle,
         disengage_ticks: SystemInstant,
@@ -70,7 +69,7 @@ impl DarkRide {
             }
         }
 
-        let reset_after_disengage = run_state == FloatOutBoyRunState::Ready
+        let reset_after_disengage = ride_state.run_state() == FloatOutBoyRunState::Ready
             && now.wrapping_duration_since(disengage_ticks) > READY_TIMEOUT;
         if !reset_after_disengage {
             return (ride_state, None);

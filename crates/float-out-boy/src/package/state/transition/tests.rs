@@ -10,17 +10,10 @@ fn running_normal() -> FloatOutBoyRideState {
     )
 }
 
-fn transition(
-    previous: FloatOutBoyRideState,
-    decision: FloatOutBoyStateTransition,
-) -> FloatOutBoyRideState {
-    apply_float_out_boy_transition(previous, previous.run_state(), decision)
-}
-
 #[test]
 fn state_transition_stop_action_sets_ready_and_clears_wheelslip() {
     let previous = running_normal().with_wheelslip(FloatOutBoyWheelSlipState::Detected);
-    let output = transition(
+    let output = apply_float_out_boy_transition(
         previous,
         FloatOutBoyStateTransition::Stop(FloatOutBoyStopCondition::Quickstop),
     );
@@ -42,7 +35,8 @@ fn state_transition_flywheel_footpad_stop_preserves_stop_reason() {
     let previous = running_normal()
         .with_stop_condition(FloatOutBoyStopCondition::Pitch)
         .with_wheelslip(FloatOutBoyWheelSlipState::Detected);
-    let output = transition(previous, FloatOutBoyStateTransition::FlywheelFootpadStop);
+    let output =
+        apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::FlywheelFootpadStop);
 
     assert_eq!(output.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(output.stop_condition(), FloatOutBoyStopCondition::Pitch);
@@ -58,7 +52,7 @@ fn state_transition_engage_sets_running_centering_and_clears_stop_like_float_out
         FloatOutBoyStopCondition::Pitch,
     )
     .with_charging(FloatOutBoyChargingState::NotCharging);
-    let output = transition(previous, FloatOutBoyStateTransition::Engage);
+    let output = apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::Engage);
 
     // Upstream `state_engage` writes RUNNING, SAT_CENTERING, and STOP_NONE
     // at `third_party/float-out-boy/src/state.c:36-39`.
@@ -78,7 +72,8 @@ fn state_transition_ready_flywheel_stop_returns_to_normal_like_float_out_boy_rea
         FloatOutBoySetpointAdjustment::None,
         FloatOutBoyStopCondition::None,
     );
-    let output = transition(previous, FloatOutBoyStateTransition::RestoreFlywheel);
+    let output =
+        apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::RestoreFlywheel);
 
     // Upstream READY stops FLYWHEEL before startup checks at
     // `third_party/float-out-boy/src/main.c:957-963`.
@@ -91,7 +86,7 @@ fn state_transition_preserves_pushback_without_stop_or_engage() {
     let previous =
         running_normal().with_setpoint_adjustment(FloatOutBoySetpointAdjustment::PushbackDuty);
 
-    let output = transition(previous, FloatOutBoyStateTransition::None);
+    let output = apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::None);
 
     assert_eq!(
         output.setpoint_adjustment(),
@@ -110,7 +105,7 @@ fn state_transition_records_requested_stop_conditions_as_ready() {
         FloatOutBoyStopCondition::Roll,
         FloatOutBoyStopCondition::ReverseStop,
     ] {
-        let output = transition(
+        let output = apply_float_out_boy_transition(
             running_normal(),
             FloatOutBoyStateTransition::Stop(condition),
         );

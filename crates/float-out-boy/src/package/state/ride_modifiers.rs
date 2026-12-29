@@ -202,24 +202,9 @@ pub(super) struct RideModifierInput {
     pub(super) wheelslip: FloatOutBoyWheelSlipState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ModifierMotorState {
-    erpm: Rpm,
-    direction: SmoothSetpointDirection,
-    braking: bool,
-}
-
-impl ModifierMotorState {
-    fn from_input(input: RideModifierInput) -> Self {
-        Self {
-            erpm: input.motor_erpm,
-            direction: motor_direction(input.motor_erpm, input.filtered_torque),
-            braking: input.motor_current.is_negative(),
-        }
-    }
-
-    fn abs_erpm(self) -> f32 {
-        self.erpm.abs().as_revolutions_per_minute()
+impl RideModifierInput {
+    fn direction(self) -> SmoothSetpointDirection {
+        motor_direction(self.motor_erpm, self.filtered_torque)
     }
 }
 
@@ -297,12 +282,12 @@ impl RideModifierState {
         };
         let balance = config.balance();
 
-        let motor = ModifierMotorState::from_input(input);
+        let direction = input.direction();
         self.update_nose(config, input.motor_erpm, elapsed);
-        self.update_turn(balance, motor, elapsed);
-        self.update_torque(balance, input.filtered_torque, motor, elapsed);
-        self.update_atr(balance, input, motor, elapsed, frequency);
-        self.update_brake(balance, input, motor, elapsed);
+        self.update_turn(balance, input.motor_erpm, direction, elapsed);
+        self.update_torque(balance, input, direction, elapsed);
+        self.update_atr(balance, input, direction, elapsed, frequency);
+        self.update_brake(balance, input, direction, elapsed);
     }
 
     fn wind_down_for_wheelslip(&mut self) {
@@ -365,13 +350,17 @@ impl RideModifierState {
     fn update_torque(
         &mut self,
         config: crate::config::FloatOutBoyBalanceConfig<'_>,
-        torque: MotorTorque,
-        motor: ModifierMotorState,
+        input: RideModifierInput,
+        direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
         self.torque.update(
-            torque_target(config, torque, motor.braking),
-            motor.direction,
+            torque_target(
+                config,
+                input.filtered_torque,
+                input.motor_current.is_negative(),
+            ),
+            direction,
             SmoothSetpointMultiplier::ONE,
             elapsed,
         );
@@ -381,12 +370,13 @@ impl RideModifierState {
         &mut self,
         config: crate::config::FloatOutBoyBalanceConfig<'_>,
         input: RideModifierInput,
-        motor: ModifierMotorState,
+        direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
         update_rate: SampleRate,
     ) {
-        let forward = motor.direction.is_forward();
-        let abs_erpm = motor.abs_erpm();
+        let forward = direction.is_forward();
+        let braking = input.motor_current.is_negative();
+        let abs_erpm = input.motor_erpm.abs().as_revolutions_per_minute();
         let cutoff_hertz = if abs_erpm > 2_000.0 {
             1.0
         } else if abs_erpm > 1_000.0 {
@@ -400,12 +390,13 @@ impl RideModifierState {
         self.atr.accel_diff = if accept == 0.0 {
             0.0
         } else {
-            let ratio = if motor.braking {
+            let ratio = if braking {
                 config.atr_amps_decel_ratio()
             } else {
                 config.atr_amps_accel_ratio()
             };
-            let expected = atr_expected_acceleration(input.filtered_torque, motor.erpm, ratio);
+            let expected =
+                atr_expected_acceleration(input.filtered_torque, input.motor_erpm, ratio);
             // The motor tracker reports ERPM/s. ATR gains are calibrated in ERPM per 720 Hz step.
             let measured =
                 (input.acceleration.as_rpm_per_second() / LOOP_HERTZ_COMPAT).clamp(-5.0, 5.0);
@@ -417,7 +408,7 @@ impl RideModifierState {
         } else {
             config.atr_strength_down().value()
         };
-        if abs_erpm > 3_000.0 && !motor.braking {
+        if abs_erpm > 3_000.0 && !braking {
             let configured = config.atr_speed_boost().value();
             let divisor = if configured.abs() > 0.4 {
                 (configured.abs() - 0.4) * 5_000.0 + 3_000.0
@@ -429,7 +420,7 @@ impl RideModifierState {
         } else {
             self.atr.speed_boost = 0.0;
         }
-        let threshold = if motor.braking {
+        let threshold = if braking {
             config.atr_threshold_down().as_degrees()
         } else {
             config.atr_threshold_up().as_degrees()
@@ -449,59 +440,52 @@ impl RideModifierState {
             self.atr.transition_target,
             config.atr_transition_boost(),
         );
-        self.atr.angle.update(
-            target,
-            SmoothSetpointDirection::from_forward(forward),
-            self.atr.transition_boost,
-            elapsed,
-        );
+        self.atr
+            .angle
+            .update(target, direction, self.atr.transition_boost, elapsed);
     }
 
     fn update_brake(
         &mut self,
         config: crate::config::FloatOutBoyBalanceConfig<'_>,
         input: RideModifierInput,
-        motor: ModifierMotorState,
+        direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
         let strength = config.brake_tilt_strength().value();
-        let factor = if strength == 0.0 {
-            0.0
-        } else {
-            -(0.5 + (20.0 - strength) / 5.0)
-        };
-        let balance_offset = input.base_setpoint + input.remote_setpoint - input.balance_pitch;
         let mut target = Angle::ZERO;
-        if factor < 0.0
-            && motor.braking
-            && motor.abs_erpm() > 2_000.0
-            && balance_offset.as_degrees().is_sign_negative()
-                != motor.erpm.signum().is_sign_negative()
+        if strength != 0.0
+            && input.motor_current.is_negative()
+            && input.motor_erpm.abs() > Rpm::from_revolutions_per_minute(2_000.0)
         {
-            let mut downhill = 1.0;
-            if (input.motor_erpm.as_revolutions_per_minute() > 1_000.0
-                && self.atr.accel_diff < -1.0)
-                || (input.motor_erpm.as_revolutions_per_minute() < -1_000.0
-                    && self.atr.accel_diff > 1.0)
-            {
-                downhill += self.atr.accel_diff.abs() / 2.0;
-            }
-            if downhill <= 2.0 {
-                target = balance_offset / (factor * downhill);
+            let factor = -(0.5 + (20.0 - strength) / 5.0);
+            let offset = input.base_setpoint + input.remote_setpoint - input.balance_pitch;
+            let reverse = input.motor_erpm.is_negative();
+            if factor < 0.0 && offset.as_degrees().is_sign_negative() != reverse {
+                let downhill_diff = if reverse {
+                    self.atr.accel_diff
+                } else {
+                    -self.atr.accel_diff
+                };
+                let downhill = if downhill_diff > 1.0 {
+                    1.0 + downhill_diff / 2.0
+                } else {
+                    1.0
+                };
+                if downhill <= 2.0 {
+                    target = offset / (factor * downhill);
+                }
             }
         }
-        self.brake.update(
-            target,
-            motor.direction,
-            SmoothSetpointMultiplier::ONE,
-            elapsed,
-        );
+        self.brake
+            .update(target, direction, SmoothSetpointMultiplier::ONE, elapsed);
     }
 
     fn update_turn(
         &mut self,
         config: crate::config::FloatOutBoyBalanceConfig<'_>,
-        motor: ModifierMotorState,
+        erpm: Rpm,
+        direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
         let strength = config.turn_tilt_strength().value();
@@ -510,13 +494,10 @@ impl RideModifierState {
         }
         // C map: turn target gates, boosts, direction, and ramp mirror
         // `src/turn_tilt.c` at the pinned Refloat cutoff.
-        let target = turn_target(&self.turn, config, strength, motor.erpm);
-        self.turn.angle.update(
-            target,
-            motor.direction,
-            SmoothSetpointMultiplier::ONE,
-            elapsed,
-        );
+        let target = turn_target(&self.turn, config, strength, erpm);
+        self.turn
+            .angle
+            .update(target, direction, SmoothSetpointMultiplier::ONE, elapsed);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]

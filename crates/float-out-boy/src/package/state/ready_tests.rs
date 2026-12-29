@@ -233,33 +233,24 @@ fn app_data_ready_flywheel_without_footpads_engages_like_float_out_boy_can_engag
 }
 
 #[test]
-fn app_data_ready_flywheel_pressed_footpad_stops_flywheel_like_upstream_fix() {
-    let lifecycle = SystemInstant::from_ticks(0);
+fn pressed_footpad_stops_flywheel_on_the_first_ready_tick() {
     let telemetry = FirmwareTest::new();
     configure_ready_imu(&telemetry, Angle::ZERO);
-    let payloads = sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Flywheel,
-    );
-    let pressed_footpad = FloatOutBoyFootpadSample::new(
-        Voltage::from_volts(0.0),
+    let pressed = FloatOutBoyFootpadSample::new(
+        Voltage::ZERO,
         Voltage::from_volts(1.0),
         FloatOutBoyFootpadState::Left,
     );
-    let mut state = FloatOutBoyPackageState::new(
-        payloads
+    for initial in [FloatOutBoyRunState::Startup, FloatOutBoyRunState::Ready] {
+        let payloads = sample_all_data_payloads_with_ride_state(initial, FloatOutBoyMode::Flywheel)
             .with_balance_pitch(Angle::from_radians(0.05))
-            .with_footpad(pressed_footpad),
-    );
-
-    tick(&mut state, &telemetry, lifecycle.as_ticks());
-
-    let ride_state = state.all_data_payloads().ride_state();
-    // Upstream READY handles FLYWHEEL abort/both-footpad before start
-    // conditions at `third_party/float-out-boy/src/main.c:957-963`; `flywheel_stop` returns to
-    // NORMAL mode at `third_party/float-out-boy/src/main.c:1869-1873`.
-    assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
-    assert_eq!(ride_state.mode(), FloatOutBoyMode::Normal);
+            .with_footpad(pressed);
+        let mut state = FloatOutBoyPackageState::new(payloads);
+        tick(&mut state, &telemetry, 0);
+        let ride = state.all_data_payloads().ride_state();
+        assert_eq!(ride.run_state(), FloatOutBoyRunState::Ready, "{initial:?}");
+        assert_eq!(ride.mode(), FloatOutBoyMode::Normal, "{initial:?}");
+    }
 }
 
 #[test]
