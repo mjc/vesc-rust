@@ -351,10 +351,11 @@ fn builds_and_decodes_a_fullscreen_qml_package() {
     assert!(decoded.qml_app_ui.expect("QML app UI").mode.is_fullscreen());
 }
 
-#[test]
-fn archive_embeds_a_descriptor_matching_its_staged_files() {
+fn icon_fixture() -> (tempfile::TempDir, PackageMetadata) {
     let temp = tempfile::tempdir().expect("tempdir");
     for (name, contents) in [
+        ("dark.svg", "<svg>dark</svg>"),
+        ("light.svg", "<svg>light</svg>"),
         ("README.md", "# Test Package\n"),
         (
             "code.lisp",
@@ -370,6 +371,8 @@ fn archive_embeds_a_descriptor_matching_its_staged_files() {
                      property string pkgLisp: \"code.lisp\"\n\
                      property string pkgQml: \"ui.qml\"\n\
                      property bool pkgQmlIsFullscreen: false\n\
+                     property string icon: \"dark.svg\"\n\
+                     property string iconLight: \"light.svg\"\n\
                      property string pkgOutput: \"Fixture-Pkg-0.1.0.vescpkg\"\n\
                      function isCompatible(fwRxParams) { return true; }\n\
                  }\n",
@@ -396,6 +399,36 @@ fn archive_embeds_a_descriptor_matching_its_staged_files() {
         declared_capabilities: BTreeSet::new(),
     };
 
+    (temp, package)
+}
+
+#[test]
+fn rejects_icons_that_would_be_overwritten_by_cargo_outputs() {
+    for output in ["Fixture-Pkg-0.1.0.vescpkg", super::BUILD_STAMP_FILENAME] {
+        let (temp, package) = icon_fixture();
+        let descriptor = temp.path().join("pkgdesc.qml");
+        let source = fs::read_to_string(&descriptor)
+            .unwrap()
+            .replace("dark.svg", output);
+        fs::write(descriptor, source).unwrap();
+        let icon = temp.path().join(output);
+        fs::rename(temp.path().join("dark.svg"), &icon).unwrap();
+
+        let error = build_package_bytes(
+            &package,
+            "Fixture-Pkg-0.1.0",
+            temp.path(),
+            PackageCompression::Fast,
+        )
+        .expect_err("reserved output used as icon");
+        assert!(error.to_string().contains(output), "{error}");
+        assert_eq!(fs::read_to_string(icon).unwrap(), "<svg>dark</svg>");
+    }
+}
+
+#[test]
+fn archive_embeds_a_descriptor_matching_its_staged_files() {
+    let (temp, package) = icon_fixture();
     let bytes = build_package_bytes(
         &package,
         "Fixture-Pkg-0.1.0",
@@ -403,12 +436,18 @@ fn archive_embeds_a_descriptor_matching_its_staged_files() {
         PackageCompression::Fast,
     )
     .expect("build package");
-    let descriptor = parse_vescpkg(&bytes)
-        .expect("decode package")
-        .into_iter()
-        .find(|field| field.key == "pkgDescQml")
-        .map(|field| String::from_utf8(field.value).expect("UTF-8 descriptor"))
-        .expect("embedded descriptor");
+    let fields = parse_vescpkg(&bytes).expect("decode package");
+    let field = |key: &str| {
+        fields
+            .iter()
+            .find(|field| field.key == key)
+            .unwrap_or_else(|| panic!("missing package field {key}"))
+            .value
+            .as_slice()
+    };
+    assert_eq!(field("icon"), b"<svg>dark</svg>");
+    assert_eq!(field("iconLight"), b"<svg>light</svg>");
+    let descriptor = std::str::from_utf8(field("pkgDescQml")).expect("UTF-8 descriptor");
 
     assert!(descriptor.contains("pkgDescriptionMd: \"README.md\""));
     assert!(descriptor.contains("pkgLisp: \"code.lisp\""));

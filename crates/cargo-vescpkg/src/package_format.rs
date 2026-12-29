@@ -102,7 +102,8 @@ pub fn build_vesc_package_with_options(
         pack_lisp_imports_with_options(input.lisp_source, options.reduce_lisp, |path| {
             join_relative(input.lisp_editor_path, path, "Lisp import")
         })?;
-    encode_package(input, &lisp_data, options.compression)
+    let icons = PackageIcons::read(input.pkg_desc_qml, input.lisp_editor_path, drop)?;
+    encode_package(input, &lisp_data, &icons, options.compression)
 }
 
 /// Packs and validates a `.vescpkg` archive described by an external `pkgdesc.qml`.
@@ -152,16 +153,12 @@ pub fn pack_vesc_package_from_descriptor_with_options(
     }
 
     let mut consumed = vec![descriptor];
-    let mut read_asset = |property| {
-        let value = optional_string_property(&pkg_desc_qml, property)?.unwrap_or_default();
-        if value.is_empty() {
-            return Ok::<_, io::Error>((String::new(), pkg_root.clone()));
-        }
+    let mut read_asset = |property| -> io::Result<_> {
+        let Some(value) = asset_property(&pkg_desc_qml, property)? else {
+            return Ok((String::new(), pkg_root.clone()));
+        };
         let path = join_relative(&pkg_root, value, property)?;
-        let resolved = path
-            .canonicalize()
-            .map_err(|error| path_error(property, &path, &error))?;
-        check_package_root(&pkg_root, &resolved, property)?;
+        let resolved = resolve_asset(&pkg_root, &path, property)?;
         let contents = fs::read_to_string(&resolved)
             .map_err(|error| path_error(property, &resolved, &error))?;
         consumed.push(resolved);
@@ -276,12 +273,65 @@ fn build_vesc_package_with_import_roots(
             Ok(resolved)
         })?
     };
-    encode_package(input, &lisp_data, options.compression)
+    let icons = PackageIcons::read(input.pkg_desc_qml, pkg_root, |path| consumed.push(path))?;
+    encode_package(input, &lisp_data, &icons, options.compression)
+}
+
+fn resolve_asset(root: &Path, path: &Path, property: &str) -> io::Result<PathBuf> {
+    let resolved = path
+        .canonicalize()
+        .map_err(|error| path_error(property, path, &error))?;
+    check_package_root(root, &resolved, property)?;
+    Ok(resolved)
+}
+
+fn asset_property<'a>(descriptor: &'a str, property: &str) -> io::Result<Option<&'a str>> {
+    Ok(optional_string_property(descriptor, property)?.filter(|value| !value.is_empty()))
+}
+
+#[derive(Default)]
+struct PackageIcons {
+    dark: Vec<u8>,
+    light: Vec<u8>,
+}
+
+impl PackageIcons {
+    const DARK: &str = "icon";
+    const LIGHT: &str = "iconLight";
+
+    fn read(
+        descriptor: &str,
+        root: &Path,
+        mut record_input: impl FnMut(PathBuf),
+    ) -> io::Result<Self> {
+        let dark = asset_property(descriptor, Self::DARK)?;
+        let light = asset_property(descriptor, Self::LIGHT)?;
+        if dark.is_none() && light.is_none() {
+            return Ok(Self::default());
+        }
+        let root = root.canonicalize()?;
+        let mut read = |property, value: Option<&str>| -> io::Result<Vec<u8>> {
+            let Some(value) = value else {
+                return Ok(Vec::new());
+            };
+            let path = join_relative(&root, value, property)?;
+            let resolved = resolve_asset(&root, &path, property)?;
+            let bytes =
+                fs::read(&resolved).map_err(|error| path_error(property, &resolved, &error))?;
+            record_input(resolved);
+            Ok(bytes)
+        };
+        Ok(Self {
+            dark: read(Self::DARK, dark)?,
+            light: read(Self::LIGHT, light)?,
+        })
+    }
 }
 
 fn encode_package(
     input: &VescPackageInput<'_>,
     lisp_data: &[u8],
+    icons: &PackageIcons,
     compression: PackageCompression,
 ) -> io::Result<Vec<u8>> {
     validate_vesc_lisp_data_len(lisp_data.len())?;
@@ -312,6 +362,14 @@ fn encode_package(
             PackageField::Text {
                 key: "pkgDescQml",
                 value: input.pkg_desc_qml,
+            },
+            PackageField::Bytes {
+                key: PackageIcons::DARK,
+                value: &icons.dark,
+            },
+            PackageField::Bytes {
+                key: PackageIcons::LIGHT,
+                value: &icons.light,
             },
             PackageField::Bool {
                 key: "qmlIsFullscreen",
@@ -835,7 +893,6 @@ fn join_relative(root: &Path, value: &str, label: &str) -> io::Result<PathBuf> {
     Ok(root.join(path))
 }
 
-#[cfg(any(feature = "cli", test))]
 fn check_package_root(root: &Path, path: &Path, label: &str) -> io::Result<()> {
     if !path.starts_with(root) {
         return Err(io::Error::new(
@@ -977,6 +1034,48 @@ mod tests {
         )
         .expect("write descriptor");
         (temp, descriptor)
+    }
+
+    #[test]
+    fn descriptor_icons_are_binary_inputs_relative_to_the_package_root() {
+        let (root, descriptor) = qml_fixture(
+            "property string pkgLisp: \"lisp/main.lisp\"\n\
+             property string icon: \"\"\n\
+             property string iconLight: \"resources/light.png\"\n\
+             property string pkgOutput: \"out.vescpkg\"",
+        );
+        fs::create_dir(root.path().join("lisp")).unwrap();
+        fs::write(root.path().join("lisp/main.lisp"), "(print 1)").unwrap();
+        fs::create_dir(root.path().join("resources")).unwrap();
+        let icon = root.path().join("resources/light.png");
+        let payload = b"\x89PNG\0\xff";
+        fs::write(&icon, payload).unwrap();
+        let report = pack_vesc_package_from_descriptor(&descriptor, None).unwrap();
+        let fields =
+            crate::package_wire::parse_vescpkg(&fs::read(report.output_path).unwrap()).unwrap();
+        assert!(!fields.iter().any(|field| field.key == "icon"));
+        assert_eq!(
+            fields
+                .iter()
+                .find(|field| field.key == "iconLight")
+                .unwrap()
+                .value,
+            payload
+        );
+        let error = pack_vesc_package_from_descriptor(&descriptor, Some(&icon)).unwrap_err();
+        assert!(error.to_string().contains("overwrite"));
+        assert_eq!(fs::read(icon).unwrap(), payload);
+    }
+
+    #[test]
+    fn descriptor_icons_must_exist_inside_the_package() {
+        for path in ["missing.svg", "../outside.svg"] {
+            let (_root, descriptor) = qml_fixture(&format!(
+                "property string pkgQml: \"ui.qml\"\nproperty string icon: \"{path}\"\nproperty string pkgOutput: \"out.vescpkg\"",
+            ));
+            let error = pack_vesc_package_from_descriptor(&descriptor, None).unwrap_err();
+            assert!(error.to_string().contains("icon"), "{error}");
+        }
     }
 
     #[test]
@@ -1167,6 +1266,7 @@ property string pkgName: "/* New */"
         let outside = tempfile::tempdir().expect("create external directory");
         fs::write(outside.path().join("ui.qml"), "Item {}").expect("write external QML");
         for properties in [
+            "property string pkgQml: \"ui.qml\"\nproperty string icon: \"link/ui.qml\"\nproperty string pkgOutput: \"out.vescpkg\"",
             "property string pkgQml: \"link/ui.qml\"\nproperty string pkgOutput: \"out.vescpkg\"",
             "property string pkgQml: \"ui.qml\"\nproperty string pkgOutput: \"link/new/out.vescpkg\"",
             "property string pkgLisp: \"main.lisp\"\nproperty string pkgOutput: \"out.vescpkg\"",

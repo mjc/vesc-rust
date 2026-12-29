@@ -41,6 +41,10 @@ jobs:
           cargo test --locked -p cargo-vescpkg --lib --no-default-features
       - name: Run standard gates
         run: cargo xtask check
+      - name: Test the Float Out Boy ARM archive and AppUI
+        run: |
+          archive=$(cargo vesc build -p float-out-boy)
+          FOB_ARCHIVE="$archive" node --test crates/float-out-boy/tests/package.test.mjs
 
   full-check:
     name: Full hardware-free checks
@@ -64,6 +68,10 @@ jobs:
           cargo install cargo-nextest --locked
       - name: Run full verification gates
         run: cargo xtask check-full
+      - name: Test the Float Out Boy ARM archive and AppUI
+        run: |
+          archive=$(cargo vesc build -p float-out-boy)
+          FOB_ARCHIVE="$archive" node --test crates/float-out-boy/tests/package.test.mjs
 
   network-upgrade:
     name: Installed CLI and real SDK upgrade

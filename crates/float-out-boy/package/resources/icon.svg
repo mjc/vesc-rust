@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">
+  <title>Float Out Boy</title>
+  <g transform="translate(0 -3) rotate(-10 48 54)" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Split footpads and tire -->
+    <path fill="#191624" stroke="#fff6e9" stroke-width="4" d="M27 54H10l-6-3v9l7 5h16a23 23 0 0 0 44 0h14l7-5v-9l-6 3H71a23 23 0 0 0-44 0Z"/>
+    <path stroke="#ff558c" stroke-width="4" fill="none" d="m8 57 4 2h13m48 0h11l4-2"/>
+    <g transform="translate(7 10) scale(.85)">
+      <circle cx="49" cy="56" r="17" fill="#fff6e9"/>
+      <path fill="none" stroke="#807c97" stroke-width="3" d="m32 70 3 3m11 5h5m11-5 3-3"/>
+      <!-- Eyeliner, one eye and a frown -->
+      <path fill="#191624" d="M52 52q7 1 13-4l-2 5-2 1c2 10-9 11-7 1Z"/>
+      <circle fill="#fff6e9" cx="58" cy="56" r="1.6"/>
+      <path d="M46 66q4-4 8-1" stroke="#191624" stroke-width="2.8" fill="none"/>
+      <!-- Side-swept fringe -->
+      <path fill="#191624" stroke="#fff6e9" stroke-width="4" d="M65 24q10 1 16 13l-7-2 4 14q-12-4-15-15-8 16-32 28l4-9-15 7 5-15-9 5q3-13 13-21l-11 1q12-10 24-10l-6-5q12-1 21 4l13-6Z"/>
+      <path fill="#ff558c" d="M57 24Q37 26 26 45l10-6-5 9q15-8 26-24Z"/>
+      <path fill="#807c97" d="m65 28 7 4 1 8Z"/>
+    </g>
+  </g>
+</svg>
