@@ -227,9 +227,9 @@ fn finish_pending_main_thread_tick(
         });
         ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
         let clock = ctx.firmware().clock();
-        *config_write = ctx.with_state_mut(|state| {
+        ctx.with_state_mut(|state| {
             state.alert_after_configure();
-            state.begin_deferred_config_persistence(clock.now())
+            *config_write = state.begin_deferred_config_persistence(clock.now());
         })?;
     }
 
