@@ -98,6 +98,7 @@ pub(super) struct InternalLedRuntime {
     runtime: Option<RuntimeAllocation>,
     pending_config: Option<FloatOutBoyLedsConfig>,
     phase: LedPhase,
+    setup_complete: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,7 @@ enum LedPhase {
     PendingRefresh(Option<SystemInstant>),
     InFlightTick {
         status: DriverStatus,
+        b6_reserved: bool,
         requests: TickRequests,
     },
 }
@@ -155,7 +157,48 @@ fn queue_confirmation(pending: &mut Option<SystemInstant>, now: SystemInstant) {
 }
 
 impl FloatOutBoyPackageState {
+    fn configured_for_b6(&self) -> bool {
+        self.serialized_config
+            .hardware_led_mode()
+            .uses_internal_leds()
+            && self.serialized_config.hardware_led_pin() == crate::leds::FloatOutBoyLedPin::B6
+    }
+
+    pub(super) fn leds_reserve_ppm(&self) -> bool {
+        // Keep the old pin reserved until the aux worker finishes closing it.
+        self.configured_for_b6()
+            || match self.internal_leds.phase {
+                LedPhase::InFlightTick { b6_reserved, .. } => b6_reserved,
+                LedPhase::Idle | LedPhase::PendingRefresh(_) => self
+                    .internal_leds
+                    .runtime
+                    .as_deref()
+                    .is_some_and(|runtime| runtime.driver.uses_b6()),
+            }
+    }
+
+    pub(super) fn internal_leds_capable(&self) -> bool {
+        if !self
+            .serialized_config
+            .hardware_led_mode()
+            .uses_internal_leds()
+        {
+            return false;
+        }
+        // The AppUI can query Info only once, before the first aux tick. Use
+        // wiring viability until setup finishes, then honor actual open failures.
+        if self.internal_leds.setup_complete {
+            return self.internal_leds_operational();
+        }
+        self.serialized_config
+            .led_configs()
+            .is_some_and(|(hardware, _)| {
+                FloatOutBoyInternalLedDriver::required_pulse_count(hardware).is_some()
+            })
+    }
+
     pub(super) fn request_internal_led_refresh(&mut self) {
+        self.internal_leds.setup_complete = false;
         match &mut self.internal_leds.phase {
             phase @ LedPhase::Idle => *phase = LedPhase::PendingRefresh(None),
             LedPhase::PendingRefresh(_) => {}
@@ -174,6 +217,7 @@ impl FloatOutBoyPackageState {
             return;
         }
         self.internal_leds.phase = LedPhase::Idle;
+        self.internal_leds.setup_complete = true;
         if let Some((hardware, config)) = self.effective_led_config() {
             self.refresh_internal_leds_from_config(hardware, config);
         }
@@ -224,6 +268,7 @@ impl FloatOutBoyPackageState {
         &mut self,
         system_time_ticks: SystemInstant,
     ) -> FloatOutBoyInternalLedTick {
+        let b6_reserved = self.leds_reserve_ppm();
         let mut runtime = self.internal_leds.runtime.take();
         let status = if runtime
             .as_deref()
@@ -261,6 +306,7 @@ impl FloatOutBoyPackageState {
         };
         self.internal_leds.phase = LedPhase::InFlightTick {
             status,
+            b6_reserved,
             requests: TickRequests::Unchanged(cooldown),
         };
         let (motor_saturation, battery_saturation) = self.current_saturations();
@@ -294,10 +340,12 @@ impl FloatOutBoyPackageState {
                 LedPhase::PendingRefresh(requests.confirmation().or(confirmation));
             return;
         }
+        self.internal_leds.setup_complete = true;
         match requests {
             TickRequests::Unchanged(_) => {}
             TickRequests::Confirm(timestamp) => self.start_internal_led_confirmation(timestamp),
             TickRequests::Refresh(pending) => {
+                self.internal_leds.setup_complete = false;
                 self.internal_leds.phase = LedPhase::PendingRefresh(pending);
             }
         }

@@ -80,7 +80,7 @@ pub type FloatOutBoyInfoResponse = FloatOutBoyPacket<FLOAT_OUT_BOY_INFO_RESPONSE
 pub fn encode_float_out_boy_info_response(
     request_payload: &[u8],
     hardware_led_mode: u8,
-    internal_leds_operational: bool,
+    internal_leds_capable: bool,
     data_recorder_capable: bool,
     gnss_capable: bool,
 ) -> FloatOutBoyInfoResponse {
@@ -116,7 +116,7 @@ pub fn encode_float_out_boy_info_response(
     // surface, bit 1 is the external LCM surface, and bit 2 is GNSS availability.
     let external_leds_operational = hardware_led_mode.id() & 0x2 != 0;
     let mut capabilities = Capabilities::empty();
-    if internal_leds_operational || external_leds_operational {
+    if internal_leds_capable || external_leds_operational {
         capabilities |= Capabilities::LEDS;
     }
     if external_leds_operational {

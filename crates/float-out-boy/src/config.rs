@@ -86,6 +86,10 @@ fn wire_angle_deg(value: WireByte) -> Angle {
     value.scaled(1.0, 0.0, Angle::from_degrees)
 }
 
+fn wire_led_pin(value: WireByte) -> FloatOutBoyLedPin {
+    FloatOutBoyLedPin::try_from(value.as_u8()).unwrap_or(FloatOutBoyLedPin::B6)
+}
+
 fn wire_led_mode(value: WireByte) -> FloatOutBoyLedMode {
     FloatOutBoyLedMode::try_from(value.as_u8()).unwrap_or(FloatOutBoyLedMode::Off)
 }
@@ -194,6 +198,8 @@ pub(crate) struct FloatOutBoyCoreSchema {
     speed_pushback_threshold: Speed,
     #[vesc_config(offset = 232, wire_byte, map = wire_led_mode)]
     hardware_led_mode: FloatOutBoyLedMode,
+    #[vesc_config(offset = 233, wire_byte, map = wire_led_pin)]
+    hardware_led_pin: FloatOutBoyLedPin,
 }
 
 impl Default for FloatOutBoyConfigImage {

@@ -359,8 +359,7 @@ mod proptests {
                 ..Default::default()
             };
             let renderer = FloatOutBoyLedRenderer::new(hardware, enabled_config(), 0.0);
-            let driver = FloatOutBoyInternalLedDriver::new(hardware);
-            let required = driver.required_pulse_count();
+            let required = FloatOutBoyInternalLedDriver::required_pulse_count(hardware);
             prop_assert!(required.is_some(), "valid strip configuration must fit the pulse buffer");
             let required = required.expect("checked above");
             let mut pulses = vec![0_u16; required];

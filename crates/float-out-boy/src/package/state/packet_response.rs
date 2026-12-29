@@ -18,7 +18,7 @@ use vescpkg_rs::{DataRecorderFlags, MotorTelemetry};
 #[derive(Clone, Copy)]
 pub(in crate::package) struct InfoSnapshot {
     hardware_led_mode_id: u8,
-    internal_leds_operational: bool,
+    internal_leds_capable: bool,
     data_recorder_capable: bool,
 }
 
@@ -201,7 +201,7 @@ pub(in crate::package) fn reply_info_snapshot(
     let response = encode_float_out_boy_info_response(
         payload,
         snapshot.hardware_led_mode_id,
-        snapshot.internal_leds_operational,
+        snapshot.internal_leds_capable,
         snapshot.data_recorder_capable,
         gnss_capable,
     );
@@ -311,7 +311,7 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn info_snapshot(&self) -> InfoSnapshot {
         InfoSnapshot {
             hardware_led_mode_id: self.serialized_config.hardware_led_mode().id(),
-            internal_leds_operational: self.internal_leds_operational(),
+            internal_leds_capable: self.internal_leds_capable(),
             data_recorder_capable: self.data_recorder.has_capability(),
         }
     }
