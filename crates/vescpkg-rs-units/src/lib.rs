@@ -118,7 +118,7 @@ pub use motion::{
     Acceleration, AccelerationG, Angle, AngularVelocity, Distance, PropulsionGain,
     PropulsionGainError, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2, Speed, TachometerSteps, Torque,
 };
-pub use ratio::{Percent, Ratio, SignedRatio};
+pub use ratio::{Percent, Ratio, SignedRatio, slew_toward_i8};
 pub use temperature::Temperature;
 pub use time::{
     Frequency, SYSTEM_TICK_RATE_HZ, SampleRate, SystemInstant, TickDuration, VescSeconds,

@@ -2,6 +2,30 @@
 
 use crate::bounded_unit;
 
+/// Move a signed level toward `target` by at most `step`, without overshooting.
+/// The unsigned step can span the entire distance from -128 to 127 in one call.
+/// A step may cross zero. Choose zero as the target to stop there first.
+///
+/// ```
+/// use vescpkg_rs_units::slew_toward_i8;
+///
+/// assert_eq!(slew_toward_i8(-128, 127, 200), 72);
+/// assert_eq!(slew_toward_i8(127, -128, 255), -128);
+/// ```
+#[inline]
+#[must_use]
+pub const fn slew_toward_i8(current: i8, target: i8, step: u8) -> i8 {
+    // A smaller step stays within the endpoints, even if the
+    // step itself cannot be represented as an i8.
+    if step >= current.abs_diff(target) {
+        target
+    } else if current < target {
+        current.wrapping_add_unsigned(step)
+    } else {
+        current.wrapping_sub_unsigned(step)
+    }
+}
+
 bounded_unit!(
     Ratio,
     from_ratio,

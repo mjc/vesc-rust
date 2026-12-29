@@ -425,6 +425,8 @@ impl WrappedAngleMotion {
 ///
 /// `step` is expected to be non-negative. The generic bounds keep this usable
 /// for both primitive floats and VESC unit types without discarding units.
+/// The difference between endpoints must fit in `T`. For signed byte levels
+/// and unsigned steps use [`vescpkg_rs_units::slew_toward_i8`].
 pub fn slew_toward<T>(value: T, target: T, step: T) -> T
 where
     T: Copy + PartialOrd + Add<Output = T> + Sub<Output = T>,
