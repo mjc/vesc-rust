@@ -42,13 +42,19 @@ const PERCENT_TO_U8_MUL: u32 = 5_223;
 const PERCENT_TO_U8_SHIFT: u32 = 11;
 const PERCENT_FULL: u8 = 100;
 
-/// Magic multiplier for exact `floor(value / 10_000)` on all `u32` inputs.
+/// Split `value >> 4` at bit 14 to compute exact `floor(value / 10_000)` in pure 32-bit
+/// arithmetic (no `u64` multiply / `__aeabi_lmul` on Cortex-M0).
 ///
-/// Since `10_000 * 3_518_437_209 = 2^45 + 1_168`, for any `v = 10_000q + r` with
-/// `q <= 429_496` and `r <= 9_999`, the error satisfies
-/// `q * 1_168 + r * 3_518_437_209 = 35_181_355_320_331 < 2^45`.
-const DIV_BY_10_000_U32_MUL: u64 = 3_518_437_209;
-const DIV_BY_10_000_U32_SHIFT: u32 = 45;
+/// Since `10_000 = 16 * 625` and `2^14 = 26 * 625 + 134`, every `u32` input yields
+/// `hi = (value >> 4) >> 14 <= 16_383`, `lo <= 16_383`, and
+/// `rem = 134 * hi + lo <= 2_211_705`. Multiplying by `1_678` stays below `2^32`
+/// (`3_711_240_990`), and `1_678 / 2^20` slightly exceeds `1 / 625`, so the quotient
+/// estimate is always in `{exact, exact + 1}` and one comparison corrects it.
+const DIV_BY_10_000_U32_REM_HI: u32 = 134;
+const DIV_BY_10_000_U32_QUOT_HI: u32 = 26;
+const DIV_BY_10_000_U32_DIVISOR: u32 = 625;
+const DIV_BY_10_000_U32_MUL: u32 = 1_678;
+const DIV_BY_10_000_U32_SHIFT: u32 = 20;
 
 /// Compute exact `floor(value / 10)` for every `value` in `0..=u16::MAX`.
 ///
@@ -217,7 +223,8 @@ pub const fn percent_to_u8(percent: u8) -> u8 {
 
 /// Compute exact `floor(value / 10_000)` for every `value` in `0..=u32::MAX`.
 ///
-/// Avoids hardware/software division routines via a proven 45-bit multiply-shift.
+/// Avoids hardware/software division and 64-bit multiplies (`__aeabi_lmul`) via pure
+/// 32-bit arithmetic.
 ///
 /// # Examples
 ///
@@ -232,9 +239,16 @@ pub const fn percent_to_u8(percent: u8) -> u8 {
 #[inline]
 #[must_use]
 pub const fn div_u32_by_10_000(value: u32) -> u32 {
-    let [b0, b1, b2, b3] = value.to_le_bytes();
-    let wide = u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0]);
-    let [q0, q1, q2, q3, _, _, _, _] =
-        (wide.wrapping_mul(DIV_BY_10_000_U32_MUL) >> DIV_BY_10_000_U32_SHIFT).to_le_bytes();
-    u32::from_le_bytes([q0, q1, q2, q3])
+    let scaled = value >> 4;
+    let hi = scaled >> 14;
+    let lo = scaled & 0x3fff;
+    let rem = hi.wrapping_mul(DIV_BY_10_000_U32_REM_HI).wrapping_add(lo);
+    let q_est = rem.wrapping_mul(DIV_BY_10_000_U32_MUL) >> DIV_BY_10_000_U32_SHIFT;
+    let q_lo = if q_est.wrapping_mul(DIV_BY_10_000_U32_DIVISOR) > rem {
+        q_est.wrapping_sub(1)
+    } else {
+        q_est
+    };
+    hi.wrapping_mul(DIV_BY_10_000_U32_QUOT_HI)
+        .wrapping_add(q_lo)
 }
