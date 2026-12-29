@@ -400,7 +400,8 @@ fn darkride_traction_loss_refreshes_like_float_out_boy_loop() {
             .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.5))),
     );
 
-    state.refresh_runtime_state(&telemetry, &imu, now);
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    state.refresh_runtime_state(&mut local, &telemetry, &imu, now);
     let expected_wheelslip_ticks = now;
     assert!(send(
         &mut state,
@@ -422,7 +423,7 @@ fn darkride_traction_loss_refreshes_like_float_out_boy_loop() {
         ride_state.setpoint_adjustment(),
         crate::protocol::FloatOutBoySetpointAdjustment::None
     );
-    assert_eq!(state.wheelslip_ticks, expected_wheelslip_ticks);
+    assert_eq!(local.wheelslip_ticks, expected_wheelslip_ticks);
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
 }
 

@@ -76,8 +76,10 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     state.initialize_imu_timeout(committed_at);
 
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
+    let mut local = super::MainLoopLocalState::for_state(&state);
     super::prepare_main_thread_state_tick(
         &mut state,
+        &mut local,
         *firmware.firmware(),
         input,
         &telemetry_snapshot,
@@ -117,9 +119,11 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
     assert!(state.begin_active_config_persistence(started).is_none());
 
     let telemetry = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
+    let mut local = super::MainLoopLocalState::for_state(&state);
     let mut write = None;
     let (outcome, _) = super::prepare_main_thread_state_tick(
         &mut state,
+        &mut local,
         *firmware.firmware(),
         super::ControllerInputSnapshot::DISABLED,
         &telemetry,
@@ -284,9 +288,11 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
     let input = super::ControllerInputSnapshot::DISABLED;
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
+    let mut local = super::MainLoopLocalState::for_state(&state);
 
     let outcome = super::prepare_main_thread_state_tick(
         &mut state,
+        &mut local,
         *firmware.firmware(),
         input,
         &telemetry_snapshot,
@@ -320,9 +326,11 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
 
     // Simulate an intervening roll beyond startup tolerance before the tick enters the lock.
     firmware.set_imu_attitude(Angle::from_degrees(80.0), Angle::ZERO, Angle::ZERO);
+    let mut local = super::MainLoopLocalState::for_state(&state);
 
     super::prepare_main_thread_state_tick(
         &mut state,
+        &mut local,
         *firmware.firmware(),
         input,
         &telemetry_snapshot,
@@ -408,25 +416,29 @@ fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
         .expect("package state");
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
-    pkg.with_state_mut(|state| assert!(!state.take_beeper_configuration_request()))
-        .expect("package state");
+    assert!(worker.inner().local.beeper_pin_configured());
+    pkg.with_state_mut(|state| {
+        assert!(!state.take_beeper_configuration_request(&mut worker.inner_mut().local));
+    })
+    .expect("package state");
 }
 #[test]
 fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
     let _firmware = FirmwareTest::new();
     for (remote_type, expected) in [(0, true), (1, true), (2, false)] {
         let mut state = FloatOutBoyPackageState::new(RideData::default());
+        let mut local = super::MainLoopLocalState::default();
         let mut config = default_float_out_boy_config_bytes();
         config[99] = remote_type;
         config[248] = 0;
         assert!(state.store_serialized_config(&config));
 
         assert_eq!(
-            state.take_beeper_configuration_request(),
+            state.take_beeper_configuration_request(&mut local),
             expected,
             "remote_type={remote_type}"
         );
-        assert!(!state.take_beeper_configuration_request());
+        assert!(!state.take_beeper_configuration_request(&mut local));
     }
 }
 
@@ -434,17 +446,18 @@ fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
 fn enabling_the_beeper_after_startup_acquires_ppm_instead_of_reproducing_refloats_bug() {
     let _firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
+    let mut local = super::MainLoopLocalState::default();
     let mut config = default_float_out_boy_config_bytes();
     config[99] = 2;
     config[248] = 0;
     assert!(state.store_serialized_config(&config));
-    assert!(!state.take_beeper_configuration_request());
+    assert!(!state.take_beeper_configuration_request(&mut local));
 
     config[248] = 1;
     assert!(state.store_serialized_config(&config));
 
-    assert!(state.take_beeper_configuration_request());
-    assert!(!state.take_beeper_configuration_request());
+    assert!(state.take_beeper_configuration_request(&mut local));
+    assert!(!state.take_beeper_configuration_request(&mut local));
 }
 
 #[test]

@@ -359,6 +359,7 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn begin_startup_configure(
         &mut self,
+        local: &mut super::MainLoopLocalState,
         fallback: Option<&FloatOutBoyPersistedConfig>,
         now: SystemInstant,
     ) {
@@ -376,7 +377,7 @@ impl FloatOutBoyPackageState {
                 .persistence
                 .supersede(self.serialized_config);
         }
-        self.initialize_time_epochs(now);
+        self.initialize_time_epochs(local, now);
         self.reconfigure_active_config();
         super::config_runtime::apply_beeper_and_disabled(self);
     }
@@ -387,11 +388,15 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg(test)]
-    pub(in crate::package) fn load_persisted_config_on_main_thread(&mut self, now: SystemInstant) {
+    pub(in crate::package) fn load_persisted_config_on_main_thread(
+        &mut self,
+        local: &mut super::MainLoopLocalState,
+        now: SystemInstant,
+    ) {
         let loaded = vescpkg_rs::test_support::with_firmware_effects(load_persisted_config);
         self.serialized_config = *loaded.value();
         self.record_persisted_config(&loaded);
-        self.initialize_time_epochs(now);
+        self.initialize_time_epochs(local, now);
     }
 
     #[cfg(test)]

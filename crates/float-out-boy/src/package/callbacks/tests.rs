@@ -255,7 +255,8 @@ fn assert_real_config_restore_context() {
 
 fn assert_real_config_save_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
-    state.initialize_time_epochs(SystemInstant::from_ticks(0));
+    let mut local = crate::package::state::MainLoopLocalState::default();
+    state.initialize_time_epochs(&mut local, SystemInstant::from_ticks(0));
     let expected = *state.serialized_config();
 
     let _ = TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&[
@@ -436,7 +437,9 @@ fn app_data_callback_encodes_alerts_list_in_single_state_phase() {
         vescpkg_rs::FirmwareFaultId::OverTemperatureFet,
     ));
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    let mut local = crate::package::state::MainLoopLocalState::for_state(&state);
     state.refresh_runtime_state(
+        &mut local,
         &firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(42),

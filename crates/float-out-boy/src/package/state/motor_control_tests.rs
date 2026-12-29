@@ -114,8 +114,9 @@ fn ready_remote_move_never_interleaves_braking_at_asymmetric_imu_and_main_rates(
         FloatOutBoyFootpadState::None,
     ));
     let mut state = FloatOutBoyPackageState::new(payloads);
+    let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
-    state.initialize_time_epochs(SystemInstant::from_ticks(1));
+    state.initialize_time_epochs(&mut local, SystemInstant::from_ticks(1));
 
     // Send a READY remote move command at 30_001 ticks (past 2 s disengage grace).
     tick(&mut state, &firmware, 30_001);

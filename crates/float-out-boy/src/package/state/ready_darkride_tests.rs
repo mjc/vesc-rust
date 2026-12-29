@@ -124,9 +124,10 @@ fn ready_darkride_timeout_prevents_same_tick_reactivation_like_float_out_boy() {
     edit_config(&mut state, |config| {
         assert!(config.set(crate::config::FloatOutBoyFaultConfig::DARKRIDE_FIELD, true));
     });
-    state.darkride.enable_for_test();
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    local.darkride.enable_for_test();
 
-    tick(&mut state, &telemetry, 100_001);
+    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 100_001);
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);

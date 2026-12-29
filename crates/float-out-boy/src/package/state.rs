@@ -343,6 +343,37 @@ impl RideData {
     }
 }
 
+/// State owned exclusively by `FloatOutBoyMainWorker` outside the package lock.
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
+pub(in crate::package) struct MainLoopLocalState {
+    konami: KonamiRuntime,
+    haptic_feedback: HapticFeedbackState,
+    beeper_pin_configured: bool,
+    reverse_stop: ReverseStop,
+    runtime_board_setpoint: vescpkg_rs::Angle,
+    engage_ticks: SystemInstant,
+    nag_ticks: SystemInstant,
+    faults: FaultTimers,
+    high_voltage_ticks: SystemInstant,
+    wheelslip_ticks: SystemInstant,
+    darkride: DarkRide,
+}
+
+impl MainLoopLocalState {
+    pub(in crate::package) const fn beeper_pin_configured(&self) -> bool {
+        self.beeper_pin_configured
+    }
+
+    #[cfg(test)]
+    pub(in crate::package) fn for_state(state: &FloatOutBoyPackageState) -> Self {
+        Self {
+            runtime_board_setpoint: state.all_data_payloads.setpoints().board(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Float Out Boy package state.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
@@ -355,10 +386,7 @@ pub struct FloatOutBoyPackageState {
     alert_tracker: vescpkg_rs::FirmwareFaultHistory<20>,
     lcm: LcmState,
     led_runtime_overrides: LedRuntimeOverrides,
-    konami: KonamiRuntime,
-    haptic_feedback: HapticFeedbackState,
     beeper: FloatOutBoyBeeper,
-    beeper_pin_configured: bool,
     bms: bms_runtime::BmsRuntimeState,
     flywheel: FloatOutBoyFlywheelRuntime,
     traction_control: bool,
@@ -369,23 +397,15 @@ pub struct FloatOutBoyPackageState {
     imu_timeout: ImuTimeoutTracker,
     latency_tracker: frequency_tracker::LatencyTracker,
     frequency_trackers: frequency_tracker::FrequencyTrackers,
-    reverse_stop: ReverseStop,
     motor_kinematics: MotorKinematicsTracker,
     motor_current_filter: vescpkg_rs::BiquadLowPass,
     motor_config: MotorConfigSnapshot,
     remote_control: RemoteControlState,
-    runtime_board_setpoint: vescpkg_rs::Angle,
     ride_modifiers: RideModifierState,
     charging_ticks: SystemInstant,
-    engage_ticks: SystemInstant,
     disengage_ticks: SystemInstant,
     pub(in crate::package) idle_ticks: SystemInstant,
-    nag_ticks: SystemInstant,
     idle_voltage: BatteryVoltage,
-    faults: FaultTimers,
-    high_voltage_ticks: SystemInstant,
-    wheelslip_ticks: SystemInstant,
-    darkride: DarkRide,
     motor_duty_raw: Ratio,
     aux_initial_odometer: Option<OdometerMeters>,
     internal_leds: internal_leds::InternalLedSharedState,
@@ -426,10 +446,7 @@ impl FloatOutBoyPackageState {
             alert_tracker: vescpkg_rs::FirmwareFaultHistory::default(),
             lcm: LcmState::default(),
             led_runtime_overrides: LedRuntimeOverrides::default(),
-            konami: KonamiRuntime::default(),
-            haptic_feedback: HapticFeedbackState::default(),
             beeper: FloatOutBoyBeeper::default(),
-            beeper_pin_configured: false,
             bms: bms_runtime::BmsRuntimeState::default(),
             flywheel: FloatOutBoyFlywheelRuntime::default(),
             traction_control: false,
@@ -441,23 +458,15 @@ impl FloatOutBoyPackageState {
             imu_timeout: ImuTimeoutTracker::default(),
             latency_tracker: frequency_tracker::LatencyTracker::default(),
             frequency_trackers: frequency_tracker::FrequencyTrackers::default(),
-            reverse_stop: ReverseStop::default(),
             motor_kinematics: MotorKinematicsTracker::default_in_place(),
             motor_current_filter: vescpkg_rs::BiquadLowPass::default(),
             motor_config: MotorConfigSnapshot::default(),
             remote_control: RemoteControlState::default(),
-            runtime_board_setpoint: Angle::default(),
             ride_modifiers: RideModifierState::default(),
             charging_ticks: SystemInstant::default(),
-            engage_ticks: SystemInstant::default(),
             disengage_ticks: SystemInstant::default(),
             idle_ticks: SystemInstant::default(),
-            nag_ticks: SystemInstant::default(),
             idle_voltage: BatteryVoltage::default(),
-            faults: FaultTimers::default(),
-            high_voltage_ticks: SystemInstant::default(),
-            wheelslip_ticks: SystemInstant::default(),
-            darkride: DarkRide::default(),
             motor_duty_raw: Ratio::default(),
             aux_initial_odometer: None,
             internal_leds: internal_leds::InternalLedSharedState::default(),
@@ -493,10 +502,10 @@ impl FloatOutBoyPackageState {
     #[must_use]
     #[cfg(test)]
     pub(crate) fn new(all_data_payloads: RideData) -> Self {
-        let mut state = Self::default();
-        state.all_data_payloads = all_data_payloads;
-        state.runtime_board_setpoint = state.all_data_payloads.setpoints().board();
-        state
+        Self {
+            all_data_payloads,
+            ..Self::default()
+        }
     }
 
     pub(in crate::package) fn refresh_controller_input(
@@ -549,10 +558,11 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(super) fn from_persisted_config(all_data_payloads: RideData) -> Self {
         let mut state = Self::new(all_data_payloads);
+        let mut local = MainLoopLocalState::for_state(&state);
         let now = vescpkg_rs::test_support::with_firmware_effects(|effects| {
             effects.firmware().clock().now()
         });
-        state.load_persisted_config_on_main_thread(now);
+        state.load_persisted_config_on_main_thread(&mut local, now);
         state.configure_loaded_config_on_main_thread();
         state
     }
@@ -609,24 +619,23 @@ impl FloatOutBoyPackageState {
         self.beeper.take_level()
     }
 
-    pub(crate) fn beeper_pin_configured(&self) -> bool {
-        self.beeper_pin_configured
-    }
-
-    pub(crate) fn take_beeper_configuration_request(&mut self) -> bool {
+    pub(in crate::package) fn take_beeper_configuration_request(
+        &self,
+        local: &mut MainLoopLocalState,
+    ) -> bool {
         let uses_ppm_input = self.serialized_config.input_tilt_remote_type() == 2;
         // write_digital sets the mode on every edge, so suppress even a
         // pending low level while the LED timer owns the shared pad.
         if self.leds_reserve_ppm() {
-            self.beeper_pin_configured = false;
+            local.beeper_pin_configured = false;
             return false;
         }
-        if self.beeper_pin_configured
+        if local.beeper_pin_configured
             || (uses_ppm_input && !self.serialized_config.beeper_enabled())
         {
             return false;
         }
-        self.beeper_pin_configured = true;
+        local.beeper_pin_configured = true;
         true
     }
 
@@ -981,26 +990,31 @@ impl FloatOutBoyPackageState {
         self.idle_ticks = now;
     }
 
-    pub(super) fn initialize_time_epochs(&mut self, now: SystemInstant) {
+    pub(super) fn initialize_time_epochs(
+        &mut self,
+        local: &mut MainLoopLocalState,
+        now: SystemInstant,
+    ) {
         // Refloat fixed its 1.2.1 tick/second mismatch in `f727e1d` so the
         // startup disengage epoch is actually one minute old.
-        self.engage_ticks = now;
+        local.engage_ticks = now;
         self.disengage_ticks = now.wrapping_sub(TickDuration::saturating_from_secs(60));
         self.refresh_idle_epoch(now);
         self.bms.initialize_start_epoch(now);
         self.beeper.sync_clock(now);
     }
 
-    pub(super) fn record_engage(&mut self, now: SystemInstant) {
+    pub(super) fn record_engage(&mut self, local: &mut MainLoopLocalState, now: SystemInstant) {
         self.play_motor_click();
-        self.engage_ticks = now;
+        local.engage_ticks = now;
         self.idle_voltage = BatteryVoltage::default();
-        self.faults.reset_on_engage(now);
+        local.faults.reset_on_engage(now);
         self.trigger_data_recorder(true);
     }
 
     pub(super) fn record_fault_stop(
         &mut self,
+        local: &mut MainLoopLocalState,
         now: SystemInstant,
         stop_condition: Option<FloatOutBoyStopCondition>,
         darkride_active: bool,
@@ -1009,7 +1023,8 @@ impl FloatOutBoyPackageState {
         self.play_motor_click();
         self.disengage_ticks = now;
         self.trigger_data_recorder(false);
-        self.faults
+        local
+            .faults
             .record_stop(now, stop_condition, darkride_active);
         self.flywheel.latch_abort(flywheel_footpad_pressed);
     }
@@ -1070,8 +1085,9 @@ impl FloatOutBoyPackageState {
     /// `third_party/float-out-boy/src/main.c:796`, and performs the `STATE_STARTUP` -> `STATE_READY`
     /// gate at `third_party/float-out-boy/src/main.c:833-838`.
     #[cfg(test)]
-    pub(crate) fn refresh_runtime_state(
+    pub(in crate::package) fn refresh_runtime_state(
         &mut self,
+        local: &mut MainLoopLocalState,
         telemetry: &impl MotorTelemetry,
         imu: &impl Imu,
         system_time_ticks: SystemInstant,
@@ -1083,12 +1099,17 @@ impl FloatOutBoyPackageState {
             system_time_ticks,
             self.serialized_config.persistent_fatal_error(),
         );
-        let _ = self.refresh_imu_runtime_state(telemetry, imu, system_time_ticks);
+        let _ = self.refresh_imu_runtime_state(local, telemetry, imu, system_time_ticks);
     }
 
     #[cfg(test)]
-    pub(crate) fn refresh_main_loop_runtime_state(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test entry point mirrors main-loop inputs plus worker-owned state"
+    )]
+    pub(in crate::package) fn refresh_main_loop_runtime_state(
         &mut self,
+        local: &mut MainLoopLocalState,
         telemetry: &impl MotorTelemetry,
         imu: &impl Imu,
         motor: &impl MotorOutput,
@@ -1104,6 +1125,7 @@ impl FloatOutBoyPackageState {
         }
         let telemetry_snapshot = motor_runtime::snapshot_motor_runtime(telemetry);
         let (config_read, foc_audio) = self.refresh_main_loop_runtime_state_elapsed(
+            local,
             &telemetry_snapshot,
             imu,
             motor,
@@ -1119,8 +1141,13 @@ impl FloatOutBoyPackageState {
         config_read
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "main-loop refresh keeps worker-owned state separate from locked package state"
+    )]
     pub(in crate::package) fn refresh_main_loop_runtime_state_elapsed(
         &mut self,
+        local: &mut MainLoopLocalState,
         telemetry: &MotorRuntimeSnapshot,
         imu: &impl Imu,
         motor: &impl MotorOutput,
@@ -1132,7 +1159,7 @@ impl FloatOutBoyPackageState {
         // Keep the ARM refresh phases in separate frames so LTO cannot merge
         // their independent stack use inside VESC's fixed thread working area.
         self.refresh_motor_runtime_state_elapsed(telemetry, elapsed);
-        let foc_audio = self.refresh_haptic_runtime_state(system_time_ticks);
+        let foc_audio = self.refresh_haptic_runtime_state(local, system_time_ticks);
         self.alert_tracker.update(
             telemetry.firmware_fault,
             system_time_ticks,
@@ -1142,14 +1169,21 @@ impl FloatOutBoyPackageState {
         self.refresh_footpad_runtime_state(footpads.0, footpads.1);
         let imu_snapshot = ImuRuntimeSnapshot::sample(imu);
         let config_read = self.refresh_konami_runtime_state(
+            local,
             imu_snapshot.pitch,
             imu_snapshot.roll,
             system_time_ticks,
         );
         self.refresh_charging_runtime_state(system_time_ticks);
         self.refresh_bms_runtime_state(system_time_ticks);
-        let imu_restore =
-            imu_runtime::refresh(self, telemetry, &imu_snapshot, system_time_ticks, elapsed);
+        let imu_restore = imu_runtime::refresh(
+            self,
+            local,
+            telemetry,
+            &imu_snapshot,
+            system_time_ticks,
+            elapsed,
+        );
         let config_read = if config_read.is_some() {
             config_read
         } else if imu_restore {
@@ -1162,6 +1196,7 @@ impl FloatOutBoyPackageState {
 
     fn refresh_konami_runtime_state(
         &mut self,
+        local: &mut MainLoopLocalState,
         current_pitch: Angle,
         current_roll: Angle,
         system_time_ticks: SystemInstant,
@@ -1182,7 +1217,7 @@ impl FloatOutBoyPackageState {
         }
 
         let config_read = if ride_state.mode() != FloatOutBoyMode::Flywheel
-            && self
+            && local
                 .konami
                 .flywheel
                 .check_flywheel(current_pitch, footpad, system_time_ticks)
@@ -1205,12 +1240,17 @@ impl FloatOutBoyPackageState {
             return config_read;
         }
         let status = self.led_runtime_status();
-        if !status.headlights_enabled && self.konami.headlights_on.check(footpad, system_time_ticks)
+        if !status.headlights_enabled
+            && local.konami.headlights_on.check(footpad, system_time_ticks)
         {
             self.start_internal_led_confirmation(system_time_ticks);
             self.set_led_runtime_overrides(None, Some(true));
         }
-        if status.headlights_enabled && self.konami.headlights_off.check(footpad, system_time_ticks)
+        if status.headlights_enabled
+            && local
+                .konami
+                .headlights_off
+                .check(footpad, system_time_ticks)
         {
             self.start_internal_led_confirmation(system_time_ticks);
             self.set_led_runtime_overrides(None, Some(false));
@@ -1291,6 +1331,7 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     fn refresh_imu_runtime_state(
         &mut self,
+        local: &mut MainLoopLocalState,
         telemetry: &impl MotorTelemetry,
         imu: &impl Imu,
         system_time_ticks: SystemInstant,
@@ -1298,6 +1339,7 @@ impl FloatOutBoyPackageState {
         let snapshot = motor_runtime::snapshot_motor_runtime(telemetry);
         imu_runtime::refresh(
             self,
+            local,
             &snapshot,
             &ImuRuntimeSnapshot::sample(imu),
             system_time_ticks,

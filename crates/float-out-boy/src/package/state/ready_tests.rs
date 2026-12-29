@@ -162,10 +162,11 @@ fn config_persistence_in_progress_blocks_ready_engagement() {
         Angle::from_degrees(0.05),
     ));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
-    state.initialize_time_epochs(lifecycle);
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    state.initialize_time_epochs(&mut local, lifecycle);
     assert!(state.begin_active_config_persistence(lifecycle).is_some());
 
-    tick(&mut state, &telemetry, lifecycle.as_ticks());
+    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, lifecycle.as_ticks());
 
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),

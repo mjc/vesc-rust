@@ -5,7 +5,7 @@
 
 use super::state::{
     ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
-    FloatOutBoyPackageState, snapshot_motor_config, snapshot_motor_runtime,
+    FloatOutBoyPackageState, MainLoopLocalState, snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::FloatOutBoyConfigImage;
@@ -62,11 +62,12 @@ fn float_out_boy_runtime_threads() -> impl vescpkg_rs::ThreadSpecGroup<FloatOutB
 
 fn take_beeper_output(
     state: &mut FloatOutBoyPackageState,
+    local: &mut MainLoopLocalState,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 ) -> Option<FloatOutBoyBeeperLevel> {
     let level = state.take_beeper_level().or(alert_level);
-    let configure = state.take_beeper_configuration_request();
-    if !state.beeper_pin_configured() {
+    let configure = state.take_beeper_configuration_request(local);
+    if !local.beeper_pin_configured() {
         return None;
     }
     level.or(configure.then_some(FloatOutBoyBeeperLevel::Low))
@@ -134,8 +135,13 @@ enum MainThreadTickOutcome {
     },
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "main-thread tick keeps worker-owned state separate from locked package state"
+)]
 fn prepare_main_thread_state_tick(
     state: &mut FloatOutBoyPackageState,
+    local: &mut MainLoopLocalState,
     firmware: Firmware,
     input: ControllerInputSnapshot,
     telemetry: &super::state::MotorRuntimeSnapshot,
@@ -154,6 +160,7 @@ fn prepare_main_thread_state_tick(
     state.refresh_controller_input(input, system_time_ticks, age);
     let alert_level = state.tick_beeper_at(system_time_ticks);
     let (config_read_token, audio) = state.refresh_main_loop_runtime_state_elapsed(
+        local,
         telemetry,
         &firmware.imu(),
         &firmware.motor(),
@@ -174,7 +181,7 @@ fn prepare_main_thread_state_tick(
             alert_level,
         }
     } else {
-        MainThreadTickOutcome::Finished(take_beeper_output(state, alert_level))
+        MainThreadTickOutcome::Finished(take_beeper_output(state, local, alert_level))
     };
     (outcome, audio)
 }
@@ -182,6 +189,7 @@ fn prepare_main_thread_state_tick(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn finish_pending_main_thread_tick(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    local: &mut MainLoopLocalState,
     config_read_token: Option<ReadToken>,
     config_write: &mut Option<ConfigWrite>,
     alert_level: Option<FloatOutBoyBeeperLevel>,
@@ -212,19 +220,20 @@ fn finish_pending_main_thread_tick(
         if let Some((token, stored, finished_at)) = written {
             state.finish_config_persistence(token, stored, finished_at);
         }
-        take_beeper_output(state, alert_level)
+        take_beeper_output(state, local, alert_level)
     })?
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn run_main_thread_startup_config(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    local: &mut MainLoopLocalState,
     startup_time: SystemInstant,
 ) -> bool {
-    let configure = |state: &mut FloatOutBoyPackageState, fallback| {
-        state.begin_startup_configure(fallback, startup_time);
+    let mut configure = |state: &mut FloatOutBoyPackageState, fallback| {
+        state.begin_startup_configure(local, fallback, startup_time);
         state.initialize_imu_timeout(startup_time);
-        state.take_beeper_configuration_request()
+        state.take_beeper_configuration_request(local)
     };
     if let Some(result) = ctx
         .with_state_mut(|state| {
@@ -242,9 +251,12 @@ fn run_main_thread_startup_config(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn run_main_thread_startup(ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>) {
+fn run_main_thread_startup(
+    ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    local: &mut MainLoopLocalState,
+) {
     let startup_time = ctx.firmware().clock().now();
-    let configure_beeper = run_main_thread_startup_config(ctx, startup_time);
+    let configure_beeper = run_main_thread_startup_config(ctx, local, startup_time);
     if configure_beeper {
         let _ = ctx
             .firmware()
@@ -262,35 +274,39 @@ fn run_main_thread_startup(ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackag
 }
 
 pub(crate) struct FloatOutBoyMainWorker {
+    local: MainLoopLocalState,
     timing: FixedRateLoopTiming,
     loop_timer: vescpkg_rs::HighResInstant,
 }
 
 fn run_main_tick(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    local: &mut MainLoopLocalState,
     elapsed: VescSeconds,
 ) -> Option<FloatOutBoyBeeperLevel> {
     let firmware = ctx.firmware();
     let footpads = read_float_out_boy_footpads(firmware.gpio());
     let telemetry = snapshot_motor_runtime(&firmware.telemetry());
     let mut config_write = None;
-    let mut prepare = |state: &mut FloatOutBoyPackageState, input| {
-        prepare_main_thread_state_tick(
-            state,
-            firmware,
-            input,
-            &telemetry,
-            footpads,
-            elapsed,
-            &mut config_write,
-        )
-    };
+    let mut prepare =
+        |state: &mut FloatOutBoyPackageState, local: &mut MainLoopLocalState, input| {
+            prepare_main_thread_state_tick(
+                state,
+                local,
+                firmware,
+                input,
+                &telemetry,
+                footpads,
+                elapsed,
+                &mut config_write,
+            )
+        };
 
     // Only physical inputs require leaving the lock to sample firmware.
     // On reentry refresh_controller_input checks both the source and the age.
     let next = ctx.with_state_mut(|state| match state.controller_input_source() {
         ControllerInputSource::Disabled => {
-            ControlFlow::Break(prepare(state, ControllerInputSnapshot::DISABLED))
+            ControlFlow::Break(prepare(state, local, ControllerInputSnapshot::DISABLED))
         }
         source => ControlFlow::Continue(source),
     })?;
@@ -300,7 +316,7 @@ fn run_main_tick(
             let input = ControllerInputSnapshot::sample(source, firmware.inputs(), || {
                 firmware.clock().high_res_now()
             });
-            ctx.with_state_mut(|state| prepare(state, input))?
+            ctx.with_state_mut(|state| prepare(state, local, input))?
         }
     };
     if let Some(command) = audio {
@@ -311,9 +327,13 @@ fn run_main_tick(
         MainThreadTickOutcome::Pending {
             config_read_token,
             alert_level,
-        } => {
-            finish_pending_main_thread_tick(ctx, config_read_token, &mut config_write, alert_level)
-        }
+        } => finish_pending_main_thread_tick(
+            ctx,
+            local,
+            config_read_token,
+            &mut config_write,
+            alert_level,
+        ),
     }
 }
 
@@ -321,8 +341,10 @@ impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
     type State = FloatOutBoyPackageState;
 
     fn start(ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Self> {
-        run_main_thread_startup(ctx);
+        let mut local = MainLoopLocalState::default();
+        run_main_thread_startup(ctx, &mut local);
         Some(Self {
+            local,
             timing: FixedRateLoopTiming::from_sample_rate(
                 crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
             ),
@@ -338,7 +360,7 @@ impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
         let firmware = ctx.firmware();
         let elapsed = firmware.clock().high_res_elapsed_since(self.loop_timer);
         self.loop_timer = firmware.clock().high_res_now();
-        if let Some(level) = run_main_tick(ctx, elapsed) {
+        if let Some(level) = run_main_tick(ctx, &mut self.local, elapsed) {
             let _ = firmware.gpio().write_digital(DigitalPin::PPM, level);
         }
         Some(

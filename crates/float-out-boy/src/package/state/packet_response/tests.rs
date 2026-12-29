@@ -323,7 +323,8 @@ fn realtime_packet_reports_live_firmware_fault_alert_like_float_out_boy() {
     let firmware = FirmwareTest::new()
         .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.refresh_runtime_state(&firmware.telemetry(), &firmware.imu(), now);
+    let mut local = super::super::MainLoopLocalState::default();
+    state.refresh_runtime_state(&mut local, &firmware.telemetry(), &firmware.imu(), now);
     let (handled, packet) = send_app_data_reply(
         &mut state,
         &firmware.telemetry(),
@@ -367,7 +368,8 @@ fn alerts_list_command_returns_firmware_fault_name_and_record() {
     let firmware = FirmwareTest::new()
         .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.refresh_runtime_state(&firmware.telemetry(), &firmware.imu(), now);
+    let mut local = super::super::MainLoopLocalState::default();
+    state.refresh_runtime_state(&mut local, &firmware.telemetry(), &firmware.imu(), now);
     let (handled, packet) = send_app_data_reply(
         &mut state,
         &firmware.telemetry(),
@@ -390,9 +392,11 @@ fn alerts_list_command_returns_firmware_fault_name_and_record() {
 #[test]
 fn alerts_list_uses_each_historical_fault_code_for_its_name() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
+    let mut local = super::super::MainLoopLocalState::default();
     let firmware = FirmwareTest::new()
         .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverVoltage));
     state.refresh_runtime_state(
+        &mut local,
         &firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(1),
@@ -400,6 +404,7 @@ fn alerts_list_uses_each_historical_fault_code_for_its_name() {
     let firmware =
         firmware.with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     state.refresh_runtime_state(
+        &mut local,
         &firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(2),
@@ -433,7 +438,8 @@ fn alerts_control_clears_the_persistent_fatal_without_hiding_the_live_fault() {
     let firmware = FirmwareTest::new()
         .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.refresh_runtime_state(&firmware.telemetry(), &firmware.imu(), now);
+    let mut local = super::super::MainLoopLocalState::default();
+    state.refresh_runtime_state(&mut local, &firmware.telemetry(), &firmware.imu(), now);
 
     assert!(send(
         &mut state,
@@ -603,7 +609,13 @@ fn all_data_encodes_unfiltered_motor_duty_raw() {
     );
     let imu = firmware.imu();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.refresh_runtime_state(&firmware.telemetry(), &imu, SystemInstant::from_ticks(10));
+    let mut local = super::super::MainLoopLocalState::default();
+    state.refresh_runtime_state(
+        &mut local,
+        &firmware.telemetry(),
+        &imu,
+        SystemInstant::from_ticks(10),
+    );
 
     let (handled, packet) = send_app_data_reply(
         &mut state,
