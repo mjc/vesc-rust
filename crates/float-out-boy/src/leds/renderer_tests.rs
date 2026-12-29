@@ -272,7 +272,7 @@ fn physical_channels_apply_refloat_gamma_and_color_order() {
 }
 
 #[test]
-fn physical_channels_match_refloat_gamma_for_every_input() {
+fn physical_channels_match_exact_square_gamma_for_every_input() {
     for channel in 0_u8..=u8::MAX {
         let pixel = FloatOutBoyLedPixel {
             channels: [channel; 4],
@@ -280,8 +280,8 @@ fn physical_channels_match_refloat_gamma_for_every_input() {
         let widened = u16::from(channel);
         let expected = widened
             .checked_mul(widened)
-            .and_then(|square| square.checked_add(widened))
-            .and_then(|value| u8::try_from(value / 256).ok())
+            .and_then(|square| square.checked_add(127))
+            .and_then(|value| u8::try_from(value / 255).ok())
             .expect("gamma stays in u8");
 
         assert_eq!(

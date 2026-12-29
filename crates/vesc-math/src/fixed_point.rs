@@ -151,9 +151,11 @@ pub const fn div_u32_by_10_000(value: u32) -> u32 {
     div_const_u32::<10_000>(value)
 }
 
-/// Scale a byte by `factor / 256` with half-up rounding (`(a * b + 128) >> 8`).
+/// Scale a byte by `factor / 255` with exact nearest rounding (`round(a * b / 255)`).
 ///
-/// Note that dividing by `256` rather than `255` means `scale_u8(255, 255) == 254`.
+/// Uses the pure-`u16`, division-free identity `t = a * b + 128; (t + (t >> 8)) >> 8`,
+/// which matches `(u16::from(a) * u16::from(b) + 127) / 255` for all 65,536 `(u8, u8)`
+/// pairs, preserves `scale_u8(x, 255) == x` and `scale_u8(x, 0) == 0`, and is commutative.
 ///
 /// # Examples
 ///
@@ -162,14 +164,15 @@ pub const fn div_u32_by_10_000(value: u32) -> u32 {
 ///
 /// assert_eq!(scale_u8(0, 255), 0);
 /// assert_eq!(scale_u8(200, 128), 100);
-/// assert_eq!(scale_u8(255, 255), 254);
+/// assert_eq!(scale_u8(255, 255), 255);
 /// ```
 #[inline]
 #[must_use]
 pub const fn scale_u8(value: u8, factor: u8) -> u8 {
     let a = u16::from_le_bytes([value, 0]);
     let b = u16::from_le_bytes([factor, 0]);
-    let [_, scaled] = a.wrapping_mul(b).wrapping_add(128).to_le_bytes();
+    let t = a.wrapping_mul(b).wrapping_add(128);
+    let [_, scaled] = t.wrapping_add(t >> 8).to_le_bytes();
     scaled
 }
 

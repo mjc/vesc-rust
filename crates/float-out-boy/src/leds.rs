@@ -162,9 +162,9 @@ impl FloatOutBoyLedPixel {
         }
     }
 
-    /// Gamma-correct and reorder this pixel for one physical strip.
+    /// Gamma-correct (`round(c^2 / 255)`) and reorder this pixel for one physical strip.
     pub fn physical_channels(self, order: FloatOutBoyLedColorOrder) -> ([u8; 4], usize) {
-        let [red, green, blue, white] = self.channels.map(refloat_led_gamma);
+        let [red, green, blue, white] = self.channels.map(|c| vesc_math::scale_u8(c, c));
         let (bytes, len) = match order {
             FloatOutBoyLedColorOrder::Grb => ([green, red, blue, 0], 3),
             FloatOutBoyLedColorOrder::Grbw => ([green, red, blue, white], 4),
@@ -202,11 +202,6 @@ impl FloatOutBoyLedPixel {
         }
         first.scaled_and_blended(second, Ratio::FULL, Ratio::clamped(blend))
     }
-}
-
-fn refloat_led_gamma(channel: u8) -> u8 {
-    let channel = u16::from(channel);
-    u8::try_from(channel.saturating_mul(channel.saturating_add(1)) / 256).unwrap_or_default()
 }
 
 vescpkg_rs::wire_enum! {
