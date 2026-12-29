@@ -164,27 +164,24 @@ impl FloatOutBoyPackageState {
             | u8::from(ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected) << 1
             | u8::from(ride_state.run_state() == FloatOutBoyRunState::Running);
         let live_values = self.realtime_live_values();
-        let ts = timestamp.as_ticks().to_be_bytes();
-        let mut sample = [0_u8; SAMPLE_SIZE];
-        sample[0] = ts[0];
-        sample[1] = ts[1];
-        sample[2] = ts[2];
-        sample[3] = ts[3];
-        sample[4] = flags;
-        for (target, item) in sample[5..]
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS)
-        {
-            *target = vescpkg_rs::protocol_buffer::float16_auto_bits(realtime_value(
-                &self.all_data_payloads,
-                item,
-                live_values,
-            ))
-            .to_be_bytes();
-        }
-        let _ = self.data_recorder.sample(sample);
+        let _ = self.data_recorder.sample_with(timestamp, || {
+            let mut sample = [0_u8; SAMPLE_SIZE];
+            sample[4] = flags;
+            for (target, item) in sample[5..]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS)
+            {
+                *target = vescpkg_rs::protocol_buffer::float16_auto_bits(realtime_value(
+                    &self.all_data_payloads,
+                    item,
+                    live_values,
+                ))
+                .to_be_bytes();
+            }
+            sample
+        });
     }
 
     pub(super) fn trigger_data_recorder(&mut self, engage: bool) {
