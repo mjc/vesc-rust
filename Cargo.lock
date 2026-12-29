@@ -841,6 +841,7 @@ dependencies = [
  "keel-protocol",
  "keel-sim",
  "proptest",
+ "refloat-protocol",
  "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",

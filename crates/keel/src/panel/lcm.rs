@@ -2,13 +2,15 @@
 
 use super::super::{ArmedMode, ControlState, Reading, Session};
 use crate::control::IdleStage;
+use refloat_protocol::{
+    Command, LcmPollTelemetry, MAX_LCM_NAME_LENGTH as NAME_CAPACITY, PACKAGE_ID,
+};
+use vesc_protocol::buffer::saturating_trunc_f32_to_i16;
 use vescpkg_rs::{FirmwareFaultWireCode, MotorTelemetry};
 
-const PACKAGE_ID: u8 = 101;
-const POLL: u8 = 24;
-const LIGHT_INFO: u8 = 25;
-const DEVICE_INFO: u8 = 27;
-const NAME_CAPACITY: usize = 20;
+const POLL: u8 = Command::LcmPoll.id();
+const LIGHT_INFO: u8 = Command::LcmLightInfo.id();
+const DEVICE_INFO: u8 = Command::LcmDeviceInfo.id();
 const BRIGHTNESS: [u8; 3] = [50, 50, crate::leds::STATUS_BRIGHTNESS_PERCENT];
 
 pub(super) enum Response {
@@ -153,23 +155,15 @@ impl PollSnapshot {
 }
 
 fn encode_poll(state: u8, duty_or_pitch: u8, telemetry: Telemetry) -> [u8; 14] {
-    let mut bytes = [0; 14];
-    if let Some(header) = bytes.get_mut(..5) {
-        header.copy_from_slice(&[
-            PACKAGE_ID,
-            POLL,
-            state,
-            telemetry.fault.wire_code(),
-            duty_or_pitch,
-        ]);
+    LcmPollTelemetry {
+        flags: state,
+        fault: telemetry.fault.wire_code(),
+        level: duty_or_pitch,
+        erpm: saturating_trunc_f32_to_i16(telemetry.erpm),
+        input_amps: saturating_trunc_f32_to_i16(telemetry.input_current),
+        decivolts: saturating_trunc_f32_to_i16(telemetry.voltage * 10.0),
     }
-    write_i16(&mut bytes, 5, telemetry.erpm);
-    write_i16(&mut bytes, 7, telemetry.input_current);
-    write_i16(&mut bytes, 9, telemetry.voltage * 10.0);
-    if let Some(brightness) = bytes.get_mut(11..14) {
-        brightness.copy_from_slice(&BRIGHTNESS);
-    }
-    bytes
+    .with_brightness(BRIGHTNESS)
 }
 
 fn compatibility_state(
@@ -250,14 +244,6 @@ fn nul_prefix(bytes: &[u8]) -> &[u8] {
     bytes.get(..len).unwrap_or(&[])
 }
 
-fn write_i16(bytes: &mut [u8; 14], offset: usize, value: f32) {
-    let integer = vesc_protocol::buffer::saturating_trunc_f32_to_i16(value);
-    let encoded = integer.to_be_bytes();
-    if let Some(destination) = bytes.get_mut(offset..offset.saturating_add(2)) {
-        destination.copy_from_slice(&encoded);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -299,6 +285,27 @@ mod tests {
         }
         assert_eq!(encode_poll(0x0b, 4, telemetry())[2..5], [0x0b, 0, 4]);
         assert_eq!(encode_poll(0x81, duty, telemetry())[2], 0x81);
+    }
+
+    #[test]
+    fn poll_truncates_signed_fields_and_preserves_raw_limits() {
+        let mut sample = Telemetry {
+            fault: FirmwareFaultWireCode::from_wire_code(7),
+            erpm: -1500.9,
+            input_current: 10.9,
+            voltage: 75.19,
+        };
+        assert_eq!(
+            encode_poll(0xb1, 42, sample),
+            [101, 24, 0xb1, 7, 42, 0xfa, 0x24, 0, 10, 2, 0xef, 50, 50, 20]
+        );
+        sample.erpm = f32::INFINITY;
+        sample.input_current = -40_000.0;
+        sample.voltage = f32::NAN;
+        assert_eq!(
+            encode_poll(11, 255, sample),
+            [101, 24, 11, 7, 255, 0x7f, 0xff, 0x80, 0, 0, 0, 50, 50, 20]
+        );
     }
 
     #[test]

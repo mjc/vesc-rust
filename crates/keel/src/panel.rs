@@ -310,7 +310,7 @@ impl AppDataHandler for Panel {
                         let _ = reply.write(&bytes);
                     }
                     None => {
-                        let _ = reply.write(&[101, 24]);
+                        let _ = reply.write(&refloat_protocol::LCM_POLL_APP_HEADER);
                     }
                 },
                 lcm::Response::DeviceInfo(info) => {
