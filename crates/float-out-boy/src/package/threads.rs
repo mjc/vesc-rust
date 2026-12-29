@@ -348,6 +348,7 @@ fn run_main_tick(
 impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
     type State = FloatOutBoyPackageState;
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn start(ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Self> {
         let mut local = MainLoopLocalState::default();
         run_main_thread_startup(ctx, &mut local);

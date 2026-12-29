@@ -458,18 +458,27 @@ struct ProtectionSignals {
 
 fn protection_signals(
     state: &FloatOutBoyPackageState,
-    local: &MainLoopLocalState,
+    local: &mut MainLoopLocalState,
+    now: SystemInstant,
 ) -> ProtectionSignals {
+    let high_voltage_threshold = pack_voltage_threshold(
+        state.serialized_config.high_voltage_threshold(),
+        state.motor_config.battery_cell_count,
+    );
+    let battery_voltage = state.all_data_payloads.motor_battery_voltage().voltage();
+    let bms_faults = state.bms.faults();
+    if battery_voltage < high_voltage_threshold
+        && !bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE)
+    {
+        local.high_voltage_ticks = now;
+    }
     ProtectionSignals {
         above_duty_limit: state.all_data_payloads.duty_cycle().magnitude()
             > state.motor_config.duty_max_with_margin.ratio(),
-        high_voltage_threshold: pack_voltage_threshold(
-            state.serialized_config.high_voltage_threshold(),
-            state.motor_config.battery_cell_count,
-        ),
+        high_voltage_threshold,
         high_voltage_ticks: local.high_voltage_ticks,
-        battery_voltage: state.all_data_payloads.motor_battery_voltage().voltage(),
-        bms_faults: state.bms.faults(),
+        battery_voltage,
+        bms_faults,
     }
 }
 
@@ -789,13 +798,7 @@ fn advance_running_control(
     elapsed: VescSeconds,
 ) {
     let acceleration = state.motor_kinematics.motion.average();
-    let mut signals = protection_signals(state, local);
-    if signals.battery_voltage < signals.high_voltage_threshold
-        && !signals.bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE)
-    {
-        local.high_voltage_ticks = system_time_ticks;
-        signals.high_voltage_ticks = system_time_ticks;
-    }
+    let signals = protection_signals(state, local, system_time_ticks);
     let darkride = phase.ride_state.darkride();
     // Warning-only and slip paths hold the current angle. Continuing toward a
     // previous fault's target could add tilt after its trigger has cleared.
