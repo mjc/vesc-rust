@@ -3,9 +3,173 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::units::TickDuration;
+
+/// A zero-cost atomic boolean flag with fixed acquire/release orderings.
+///
+/// Wraps [`AtomicBool`] for common VESC signaling, readiness, and single-owner
+/// claim patterns without requiring callers to pick raw memory orderings.
+///
+/// - [`Self::is_set`] loads with `Ordering::Acquire`.
+/// - [`Self::set`] and [`Self::clear`] store with `Ordering::Release`.
+/// - [`Self::swap`] uses `Ordering::AcqRel`.
+/// - [`Self::try_claim`] transitions `false` to `true` using
+///   `Ordering::Acquire` on success and `Ordering::Relaxed` on failure.
+///
+/// ```
+/// use vescpkg_rs::AtomicFlag;
+///
+/// const READY: AtomicFlag = AtomicFlag::new(false);
+/// fn requires_send_sync<T: Send + Sync>() {}
+/// requires_send_sync::<AtomicFlag>();
+///
+/// assert!(!READY.is_set());
+/// ```
+#[derive(Default)]
+#[repr(transparent)]
+pub struct AtomicFlag(AtomicBool);
+
+impl AtomicFlag {
+    /// Construct a new flag initialized to `value`.
+    #[must_use]
+    pub const fn new(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+
+    /// Return whether the flag is currently set (`Ordering::Acquire`).
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Set the flag to `true` (`Ordering::Release`).
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Clear the flag to `false` (`Ordering::Release`).
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    /// Replace the flag with `value` and return its previous state (`Ordering::AcqRel`).
+    #[must_use]
+    pub fn swap(&self, value: bool) -> bool {
+        self.0.swap(value, Ordering::AcqRel)
+    }
+
+    /// Atomically transition the flag from `false` to `true`.
+    ///
+    /// Returns `true` if this call claimed the flag, or `false` if it was
+    /// already set. Uses `Ordering::Acquire` on success and `Ordering::Relaxed`
+    /// on failure.
+    #[must_use]
+    pub fn try_claim(&self) -> bool {
+        self.0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+impl core::fmt::Debug for AtomicFlag {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_tuple("AtomicFlag")
+            .field(&self.is_set())
+            .finish()
+    }
+}
+
+/// A zero-cost 32-bit atomic lease bitmask with fixed acquire/release orderings.
+///
+/// Wraps [`AtomicU32`] for claiming and releasing disjoint sets of resource bits
+/// (such as leased GPIO pins) without requiring callers to manage raw CAS loops
+/// or memory orderings.
+///
+/// - [`Self::bits`] loads with `Ordering::Acquire`.
+/// - [`Self::try_claim`] claims all bits in `mask` atomically if none are set,
+///   using `Ordering::Acquire` on success and `Ordering::Relaxed` on failure.
+/// - [`Self::release`] clears `mask` with `Ordering::Release`.
+/// - [`Self::clear`] stores `0` with `Ordering::Release`.
+///
+/// ```
+/// use vescpkg_rs::AtomicBitmask;
+///
+/// const LEASES: AtomicBitmask = AtomicBitmask::new(0);
+/// fn requires_send_sync<T: Send + Sync>() {}
+/// requires_send_sync::<AtomicBitmask>();
+///
+/// assert_eq!(LEASES.bits(), 0);
+/// ```
+#[derive(Default)]
+#[repr(transparent)]
+pub struct AtomicBitmask(AtomicU32);
+
+impl AtomicBitmask {
+    /// Construct a new bitmask initialized to `bits`.
+    #[must_use]
+    pub const fn new(bits: u32) -> Self {
+        Self(AtomicU32::new(bits))
+    }
+
+    /// Return the current bitmask value (`Ordering::Acquire`).
+    #[must_use]
+    pub fn bits(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Atomically set every bit in `mask` if none of them are currently set.
+    ///
+    /// Returns `false` if `mask == 0` or if any bit in `mask` is already set.
+    /// Uses `Ordering::Acquire` on success and `Ordering::Relaxed` on failure.
+    #[must_use]
+    pub fn try_claim(&self, mask: u32) -> bool {
+        if mask == 0 {
+            return false;
+        }
+        let mut current = self.0.load(Ordering::Acquire);
+        loop {
+            if current & mask != 0 {
+                return false;
+            }
+            match self.0.compare_exchange_weak(
+                current,
+                current | mask,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Clear every bit in `mask` (`Ordering::Release`).
+    ///
+    /// Clearing unset bits is a harmless no-op. When `mask == 0`, this returns
+    /// immediately without issuing an atomic read-modify-write.
+    pub fn release(&self, mask: u32) {
+        if mask != 0 {
+            self.0.fetch_and(!mask, Ordering::Release);
+        }
+    }
+
+    /// Clear all bits to `0` (`Ordering::Release`).
+    pub fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+impl core::fmt::Debug for AtomicBitmask {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_tuple("AtomicBitmask")
+            .field(&format_args!("{:#x}", self.bits()))
+            .finish()
+    }
+}
 
 /// Outcome of a bounded firmware semaphore wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +231,7 @@ impl Drop for RawFirmwareMutex {
 /// ```
 pub struct FirmwareMutex<T> {
     data: UnsafeCell<T>,
-    locked: AtomicBool,
+    locked: AtomicFlag,
     handle: RawFirmwareMutex,
 }
 
@@ -93,7 +257,7 @@ impl<T> FirmwareMutex<T> {
         let handle = NonNull::new(unsafe { crate::ffi::mutex_create() }?)?;
         Some(Self {
             data: UnsafeCell::new(value),
-            locked: AtomicBool::new(false),
+            locked: AtomicFlag::new(false),
             handle: RawFirmwareMutex(handle),
         })
     }
@@ -112,12 +276,12 @@ impl<T> FirmwareMutex<T> {
     pub fn with_lock<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         struct UnlockGuard<'a> {
             handle: &'a RawFirmwareMutex,
-            locked: &'a AtomicBool,
+            locked: &'a AtomicFlag,
         }
 
         impl Drop for UnlockGuard<'_> {
             fn drop(&mut self) {
-                self.locked.store(false, Ordering::Release);
+                self.locked.clear();
                 // SAFETY: `self.handle.0` is a live firmware mutex locked when
                 // this guard was created.
                 unsafe { crate::ffi::mutex_unlock(self.handle.0.as_ptr()) };
@@ -126,11 +290,7 @@ impl<T> FirmwareMutex<T> {
 
         // SAFETY: `self.handle.0` is a live firmware mutex owned by `self`.
         unsafe { crate::ffi::mutex_lock(self.handle.0.as_ptr()) };
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        while !self.locked.try_claim() {
             core::hint::spin_loop();
         }
         let guard = UnlockGuard {
@@ -237,5 +397,254 @@ impl Drop for FirmwareSemaphore {
         // SAFETY: `self.handle` was allocated by `sem_create` and is
         // freed exactly once here.
         unsafe { crate::ffi::free(self.handle.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::{align_of, size_of};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::format;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::vec::Vec;
+
+    use super::{AtomicBitmask, AtomicFlag};
+
+    #[test]
+    fn atomic_flag_layout_default_debug_and_transitions() {
+        assert_eq!(size_of::<AtomicFlag>(), size_of::<AtomicBool>());
+        assert_eq!(align_of::<AtomicFlag>(), align_of::<AtomicBool>());
+
+        let flag = AtomicFlag::default();
+        assert!(!flag.is_set());
+        assert_eq!(format!("{flag:?}"), "AtomicFlag(false)");
+
+        flag.set();
+        assert!(flag.is_set());
+        assert_eq!(format!("{flag:?}"), "AtomicFlag(true)");
+
+        assert!(!flag.try_claim());
+        assert!(flag.is_set());
+
+        flag.clear();
+        assert!(!flag.is_set());
+
+        assert!(flag.try_claim());
+        assert!(!flag.try_claim());
+        assert!(flag.is_set());
+
+        assert!(flag.swap(false));
+        assert!(!flag.is_set());
+        assert!(!flag.swap(true));
+        assert!(flag.is_set());
+        assert!(flag.swap(true));
+
+        let initialized = AtomicFlag::new(true);
+        assert!(initialized.is_set());
+    }
+
+    #[test]
+    fn atomic_flag_try_claim_allows_one_winner_per_round() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 200;
+
+        let flag = Arc::new(AtomicFlag::new(false));
+        let start = Arc::new(Barrier::new(THREADS));
+        let end = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let flag = Arc::clone(&flag);
+                let start = Arc::clone(&start);
+                let end = Arc::clone(&end);
+                let winners = Arc::clone(&winners);
+                thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        start.wait();
+                        let won = flag.try_claim();
+                        if won {
+                            winners.fetch_add(1, Ordering::Relaxed);
+                        }
+                        end.wait();
+                        if won {
+                            flag.clear();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("contention thread finished");
+        }
+
+        assert_eq!(winners.load(Ordering::Relaxed), ROUNDS);
+        assert!(!flag.is_set());
+    }
+
+    #[test]
+    fn atomic_flag_set_and_clear_synchronize_relaxed_payload() {
+        let ready = Arc::new(AtomicFlag::new(false));
+        let payload = Arc::new(AtomicU32::new(0));
+
+        let ready_tx = Arc::clone(&ready);
+        let payload_tx = Arc::clone(&payload);
+        let producer = thread::spawn(move || {
+            payload_tx.store(0x5eed_c0de, Ordering::Relaxed);
+            ready_tx.set();
+        });
+
+        while !ready.is_set() {
+            core::hint::spin_loop();
+        }
+        assert_eq!(payload.load(Ordering::Relaxed), 0x5eed_c0de);
+        producer.join().expect("producer finished");
+    }
+
+    #[test]
+    fn atomic_bitmask_layout_default_debug_and_edge_cases() {
+        assert_eq!(size_of::<AtomicBitmask>(), size_of::<AtomicU32>());
+        assert_eq!(align_of::<AtomicBitmask>(), align_of::<AtomicU32>());
+
+        let mask = AtomicBitmask::default();
+        assert_eq!(mask.bits(), 0);
+        assert_eq!(format!("{mask:?}"), "AtomicBitmask(0x0)");
+
+        assert!(!mask.try_claim(0));
+        assert_eq!(mask.bits(), 0);
+
+        let seeded = AtomicBitmask::new(0b0101);
+        assert_eq!(seeded.bits(), 0b0101);
+        assert_eq!(format!("{seeded:?}"), "AtomicBitmask(0x5)");
+
+        assert!(seeded.try_claim(0b0010));
+        assert_eq!(seeded.bits(), 0b0111);
+
+        // Overlapping claim must fail atomically without setting bit 3.
+        assert!(!seeded.try_claim(0b1100));
+        assert_eq!(seeded.bits(), 0b0111);
+
+        seeded.release(0);
+        assert_eq!(seeded.bits(), 0b0111);
+
+        seeded.release(0b0010);
+        assert_eq!(seeded.bits(), 0b0101);
+
+        seeded.release(0b1000);
+        assert_eq!(seeded.bits(), 0b0101);
+
+        seeded.clear();
+        assert_eq!(seeded.bits(), 0);
+
+        assert!(seeded.try_claim(u32::MAX));
+        assert_eq!(seeded.bits(), u32::MAX);
+        assert!(!seeded.try_claim(1));
+        seeded.release(u32::MAX);
+        assert_eq!(seeded.bits(), 0);
+    }
+
+    #[test]
+    fn atomic_bitmask_try_claim_preserves_exclusivity_under_contention() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 200;
+
+        let mask = Arc::new(AtomicBitmask::new(0));
+        let start = Arc::new(Barrier::new(THREADS));
+        let mid = Arc::new(Barrier::new(THREADS));
+        let checked = Arc::new(Barrier::new(THREADS));
+        let end = Arc::new(Barrier::new(THREADS));
+        let single_bit_winners = Arc::new(AtomicUsize::new(0));
+        let disjoint_winners = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|id| {
+                let mask = Arc::clone(&mask);
+                let start = Arc::clone(&start);
+                let mid = Arc::clone(&mid);
+                let checked = Arc::clone(&checked);
+                let end = Arc::clone(&end);
+                let single_bit_winners = Arc::clone(&single_bit_winners);
+                let disjoint_winners = Arc::clone(&disjoint_winners);
+                let own_bit = 1_u32 << id;
+                thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        // Phase 1: all threads contend on the same bit.
+                        start.wait();
+                        let won_shared = mask.try_claim(1);
+                        if won_shared {
+                            single_bit_winners.fetch_add(1, Ordering::Relaxed);
+                        }
+                        mid.wait();
+                        if won_shared {
+                            mask.release(1);
+                        }
+                        end.wait();
+                        assert_eq!(mask.bits(), 0);
+
+                        // Phase 2: all threads claim disjoint bits concurrently.
+                        start.wait();
+                        assert!(mask.try_claim(own_bit));
+                        disjoint_winners.fetch_add(1, Ordering::Relaxed);
+                        mid.wait();
+                        assert_eq!(mask.bits(), (1_u32 << THREADS) - 1);
+                        checked.wait();
+                        mask.release(own_bit);
+                        end.wait();
+                        assert_eq!(mask.bits(), 0);
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("bitmask contention thread finished");
+        }
+
+        assert_eq!(single_bit_winners.load(Ordering::Relaxed), ROUNDS);
+        assert_eq!(disjoint_winners.load(Ordering::Relaxed), THREADS * ROUNDS);
+        assert_eq!(mask.bits(), 0);
+    }
+
+    #[test]
+    fn atomic_bitmask_try_claim_rejects_overlapping_multi_bit_masks() {
+        const ROUNDS: usize = 200;
+
+        let mask = Arc::new(AtomicBitmask::new(0));
+        let start = Arc::new(Barrier::new(3));
+        let mid = Arc::new(Barrier::new(3));
+        let end = Arc::new(Barrier::new(3));
+        let active_bits_masks = [0b0011_u32, 0b0110_u32, 0b1100_u32];
+
+        let handles: Vec<_> = active_bits_masks
+            .into_iter()
+            .map(|claim_mask| {
+                let mask = Arc::clone(&mask);
+                let start = Arc::clone(&start);
+                let mid = Arc::clone(&mid);
+                let end = Arc::clone(&end);
+                thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        start.wait();
+                        let won = mask.try_claim(claim_mask);
+                        mid.wait();
+                        if won {
+                            assert_eq!(mask.bits() & claim_mask, claim_mask);
+                            mask.release(claim_mask);
+                        }
+                        end.wait();
+                        assert_eq!(mask.bits(), 0);
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle
+                .join()
+                .expect("overlapping bitmask contention thread finished");
+        }
+        assert_eq!(mask.bits(), 0);
     }
 }

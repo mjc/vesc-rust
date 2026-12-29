@@ -1,11 +1,10 @@
 //! RAII synchronization handles for the Express shared runtime.
 
+use super::ExpressRuntime;
+use crate::sync::AtomicFlag;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
-
-use super::ExpressRuntime;
 use vescpkg_rs_sys::express::{ExpressCallError, MutexUnlock};
 
 /// Error returned while creating an Express synchronization handle.
@@ -64,7 +63,7 @@ impl Drop for RawExpressMutex<'_> {
 #[derive(Debug)]
 pub struct ExpressMutex<'a, T> {
     data: UnsafeCell<T>,
-    locked: AtomicBool,
+    locked: AtomicFlag,
     handle: RawExpressMutex<'a>,
 }
 
@@ -93,7 +92,7 @@ impl<'a, T> ExpressMutex<'a, T> {
         };
         Ok(Self {
             data: UnsafeCell::new(value),
-            locked: AtomicBool::new(false),
+            locked: AtomicFlag::new(false),
             handle: RawExpressMutex { runtime, handle },
         })
     }
@@ -109,13 +108,13 @@ impl<'a, T> ExpressMutex<'a, T> {
     pub fn with_lock<R>(&self, f: impl FnOnce(&mut T) -> R) -> Result<R, ExpressCallError> {
         struct UnlockGuard<'mutex, 'runtime> {
             handle: &'mutex RawExpressMutex<'runtime>,
-            locked: &'mutex AtomicBool,
+            locked: &'mutex AtomicFlag,
             unlock: MutexUnlock,
         }
 
         impl Drop for UnlockGuard<'_, '_> {
             fn drop(&mut self) {
-                self.locked.store(false, Ordering::Release);
+                self.locked.clear();
                 // SAFETY: `self.handle.handle` is a live firmware mutex locked when
                 // this guard was created, and `self.unlock` was resolved from
                 // `self.handle.runtime` with the `MutexUnlock` C ABI.
@@ -126,11 +125,7 @@ impl<'a, T> ExpressMutex<'a, T> {
         let unlock = self.handle.runtime.resolve_mutex_unlock()?;
         // SAFETY: `self.handle.handle` is a live non-null mutex handle created by `self.handle.runtime`.
         unsafe { self.handle.runtime.mutex_lock(self.handle.handle.as_ptr()) }?;
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        while !self.locked.try_claim() {
             core::hint::spin_loop();
         }
         let guard = UnlockGuard {
@@ -243,13 +238,14 @@ mod tests {
     use core::cell::UnsafeCell;
     use core::ffi::c_void;
     use core::ptr::NonNull;
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{ExpressMutex, RawExpressMutex};
     use crate::express::{
         EXPRESS_C_IF_VERSION, EXPRESS_IF_SLOT_COUNT, ExpressCallError, ExpressInterface,
         ExpressRuntime, ExpressSlot,
     };
+    use crate::sync::AtomicFlag;
 
     #[test]
     fn with_lock_resolves_mutex_unlock_before_locking() {
@@ -274,7 +270,7 @@ mod tests {
         let runtime = unsafe { ExpressRuntime::from_interface(interface) };
         let mutex = ExpressMutex {
             data: UnsafeCell::new(7_u32),
-            locked: AtomicBool::new(false),
+            locked: AtomicFlag::new(false),
             handle: RawExpressMutex {
                 runtime,
                 handle: NonNull::dangling(),
@@ -292,7 +288,7 @@ mod tests {
             })
         );
         assert_eq!(LOCK_CALLS.load(Ordering::Relaxed), 0);
-        assert!(!mutex.locked.load(Ordering::Relaxed));
+        assert!(!mutex.locked.is_set());
         assert_eq!(mutex.into_inner(), 7);
     }
 }
