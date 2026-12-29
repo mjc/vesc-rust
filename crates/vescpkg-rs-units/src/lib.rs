@@ -113,10 +113,13 @@ pub mod temperature;
 pub mod time;
 
 pub use battery::{Charge, DistancePerEnergy, Energy, EnergyPerDistance};
-pub use const_div::{By, DivConst, scale_ratio_floor, scale_ratio_round};
+pub use const_div::{
+    BoundedU32, By, DivConst, div_const_u8, div_const_u16, div_const_u32, div_rem_const_u16,
+    scale_ratio_floor, scale_ratio_round,
+};
 pub use electrical::{
-    Current, DeciampCurrent, FluxLinkage, Inductance, MagneticFluxDensity, Power, Resistance,
-    Voltage,
+    CentiampCurrent, Current, DeciampCurrent, DecivoltVoltage, FluxLinkage, Inductance,
+    MagneticFluxDensity, MilliohmResistance, Power, Resistance, Voltage,
 };
 pub use fixed_point::{
     div_rem_permille_by_10, div_rem_u16_by_10, div_u8_by_3, div_u16_by_10, div_u32_by_10_000,

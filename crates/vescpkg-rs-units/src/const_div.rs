@@ -1,22 +1,67 @@
-//! Compile-time constant division and bounded rational scaling for `no_std` targets.
+//! Compile-time constant division, bounded integers, and rational scaling for `no_std` targets.
 //!
-//! Selects the smallest provably exact pure-32-bit strategy at compile time:
-//! - `D == 1` or `D > MAX_SELF`: trivial constant result.
-//! - Power of two: single right shift / bitmask.
-//! - Single `u32` multiply-shift: exact for every `u8` divisor (`1..=255`) and
-//!   many `u16` / bounded rational ratios.
-//! - Split pure-32-bit multiply-shift (with optional single comparison-subtract
-//!   correction): avoids both `__aeabi_uidiv` and `__aeabi_lmul` on Cortex-M0
-//!   for common `u32` divisors such as `6`, `10`, `18`, `43`, `60`, `100`,
-//!   `1_000`, `3_600`, and `10_000`.
-//! - Explicit fallback to normal Rust division (`self / D`) when no pure-32-bit
-//!   proof exists (never silently claimed to be division-free).
+//! Picks the optimal exact strategy per target at compile time:
+//! - On **Cortex-M0 / M0+** (`thumbv6m`, no hardware `udiv` and no `umull`):
+//!   uses shift, single `u32` multiply-shift, or pure-32-bit single/double split
+//!   multiply-shift so common divisors (`3`, `6`, `10`, `18`, `43`, `60`, `100`,
+//!   `1_000`, `3_600`, `10_000`, and every `u8` divisor `1..=255`) avoid both
+//!   `__aeabi_uidiv` and `__aeabi_lmul`.
+//! - On **Cortex-M3 / M4F / M7 and host targets** (hardware `udiv` or wide multiply):
+//!   dispatches directly to native `value / D` so LLVM emits `udiv` or its optimal
+//!   wide magic multiply without split overhead.
+//! - Falls back explicitly to native division when no pure-32-bit M0 proof exists.
 
 use core::ops::{Div, Rem};
 
 /// Zero-sized constant divisor operand enabling `x / By::<D>` and `x % By::<D>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct By<const D: u32>;
+
+/// Unsigned 32-bit value guaranteed by construction to satisfy `value <= MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct BoundedU32<const MAX: u32>(u32);
+
+impl<const MAX: u32> BoundedU32<MAX> {
+    /// Construct a bounded value, clamping inputs above `MAX` down to `MAX`.
+    #[inline]
+    #[must_use]
+    pub const fn clamped(value: u32) -> Self {
+        Self(if value > MAX { MAX } else { value })
+    }
+
+    /// Construct a bounded value if `value <= MAX`, returning `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub const fn try_new(value: u32) -> Option<Self> {
+        if value <= MAX {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// Return the underlying value (guaranteed `<= MAX`).
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Compute exact `floor(self * NUM / DEN)` with a compile-time-proven single `u32` multiply-shift.
+    #[inline]
+    #[must_use]
+    pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32>(self) -> u32 {
+        scale_ratio_floor_inner::<NUM, DEN, MAX>(self.0)
+    }
+
+    /// Compute exact half-up `floor((self * NUM + DEN / 2) / DEN)` with a compile-time-proven single `u32` multiply-shift.
+    #[inline]
+    #[must_use]
+    pub const fn scale_ratio_round<const NUM: u32, const DEN: u32>(self) -> u32 {
+        scale_ratio_round_inner::<NUM, DEN, MAX>(self.0)
+    }
+}
 
 /// Compile-time constant division and remainder operations.
 ///
@@ -40,6 +85,10 @@ pub trait DivConst: Sized {
     fn div_ceil_const<const D: u32>(self) -> Self;
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))
+))]
 #[derive(Debug, Clone, Copy)]
 enum DivPlan {
     One,
@@ -56,6 +105,15 @@ enum DivPlan {
         tz: u32,
         d_odd: u32,
         split_bits: u32,
+        q_hi: u32,
+        rem_hi: u32,
+        mul: u32,
+        shift: u32,
+        needs_correction: bool,
+    },
+    DoubleSplit {
+        tz: u32,
+        d_odd: u32,
         q_hi: u32,
         rem_hi: u32,
         mul: u32,
@@ -79,16 +137,6 @@ const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
 }
 
 #[inline]
-const fn u64_to_u32_checked(value: u64) -> Option<u32> {
-    if value <= widen_u32(u32::MAX) {
-        let [b0, b1, b2, b3, _, _, _, _] = value.to_le_bytes();
-        Some(u32::from_le_bytes([b0, b1, b2, b3]))
-    } else {
-        None
-    }
-}
-
-#[inline]
 const fn widen_u32(value: u32) -> u64 {
     let [b0, b1, b2, b3] = value.to_le_bytes();
     u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
@@ -98,6 +146,20 @@ const fn widen_u32(value: u32) -> u64 {
 const fn widen_u64(value: u64) -> u128 {
     let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
     u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))
+))]
+#[inline]
+const fn u64_to_u32_checked(value: u64) -> Option<u32> {
+    if value <= widen_u32(u32::MAX) {
+        let [b0, b1, b2, b3, _, _, _, _] = value.to_le_bytes();
+        Some(u32::from_le_bytes([b0, b1, b2, b3]))
+    } else {
+        None
+    }
 }
 
 /// Find the smallest `(mul, shift)` such that `floor((x * mul) / 2^shift) == floor(x * num / den)`
@@ -176,6 +238,46 @@ const fn find_ratio_round(num: u32, den: u32, max_in: u32) -> Option<(u32, u32)>
     None
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))
+))]
+const fn find_mul_for_rem(d_odd: u32, rem_max: u32) -> Option<(u32, u32, bool)> {
+    let d_wide = widen_u64(widen_u32(d_odd));
+    let rem_wide = widen_u64(widen_u32(rem_max));
+    let max_u32 = widen_u64(widen_u32(u32::MAX));
+    let mut shift = 1_u32;
+    while shift <= 32 {
+        let two_s = 1_u128 << shift;
+        let m_wide = two_s.div_ceil(d_wide);
+        if m_wide > max_u32 || rem_wide.saturating_mul(m_wide) > max_u32 {
+            shift = shift.wrapping_add(1);
+            continue;
+        }
+        let err = m_wide.wrapping_mul(d_wide).wrapping_sub(two_s);
+        let q_est_max = rem_wide.wrapping_mul(m_wide) >> shift;
+        if q_est_max.saturating_mul(d_wide) > max_u32 {
+            shift = shift.wrapping_add(1);
+            continue;
+        }
+        let exact_err = rem_wide.saturating_mul(err);
+        if exact_err < d_wide.saturating_mul(two_s) {
+            let [b0, b1, b2, b3, ..] = m_wide.to_le_bytes();
+            return Some((
+                u32::from_le_bytes([b0, b1, b2, b3]),
+                shift,
+                exact_err >= two_s,
+            ));
+        }
+        shift = shift.wrapping_add(1);
+    }
+    None
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))
+))]
 const fn plan_div(divisor: u32, max_in: u32) -> DivPlan {
     assert!(divisor > 0, "divisor must be non-zero");
     if divisor == 1 {
@@ -197,7 +299,7 @@ const fn plan_div(divisor: u32, max_in: u32) -> DivPlan {
     if let Some((mul, shift)) = find_ratio_floor(1, d_odd, max_scaled) {
         return DivPlan::MulShift { tz, mul, shift };
     }
-    // Search split bit widths for an exact pure-32-bit `hi * q_hi + rem / d_odd` plan.
+    // Single-split pure-32-bit plan.
     let candidates = [14_u32, 16, 12, 10, 8, 15, 13, 11, 9, 17, 18];
     let mut rem_candidates = candidates.as_slice();
     while let Some((&sb, rest)) = rem_candidates.split_first() {
@@ -220,45 +322,59 @@ const fn plan_div(divisor: u32, max_in: u32) -> DivPlan {
         let Some(rem_max) = u64_to_u32_checked(rem_max_wide) else {
             continue;
         };
-        let d_wide = widen_u64(widen_u32(d_odd));
-        let rem_wide = widen_u64(widen_u32(rem_max));
-        let max_u32 = widen_u64(widen_u32(u32::MAX));
-        let mut shift = 1_u32;
-        while shift <= 32 {
-            let two_s = 1_u128 << shift;
-            let m_wide = two_s.div_ceil(d_wide);
-            if m_wide > max_u32 || rem_wide.saturating_mul(m_wide) > max_u32 {
-                shift = shift.wrapping_add(1);
-                continue;
-            }
-            let err = m_wide.wrapping_mul(d_wide).wrapping_sub(two_s);
-            let q_est_max = rem_wide.wrapping_mul(m_wide) >> shift;
-            if q_est_max.saturating_mul(d_wide) > max_u32 {
-                shift = shift.wrapping_add(1);
-                continue;
-            }
-            let exact_err = rem_wide.saturating_mul(err);
-            if exact_err < d_wide.saturating_mul(two_s) {
-                let [b0, b1, b2, b3, ..] = m_wide.to_le_bytes();
-                return DivPlan::Split {
+        if let Some((mul, shift, needs_correction)) = find_mul_for_rem(d_odd, rem_max) {
+            return DivPlan::Split {
+                tz,
+                d_odd,
+                split_bits: sb,
+                q_hi,
+                rem_hi,
+                mul,
+                shift,
+                needs_correction,
+            };
+        }
+    }
+    // Double-split at 16 bits handles small odd `u32` divisors such as `3`.
+    let base = 1_u32 << 16;
+    if base <= max_scaled
+        && let (Some(q_hi), Some(rem_hi)) = (base.checked_div(d_odd), base.checked_rem(d_odd))
+        && rem_hi != 0
+    {
+        let hi1_max = max_scaled >> 16;
+        let lo_max = 0xffff_u32;
+        let rem1_wide = widen_u32(hi1_max)
+            .wrapping_mul(widen_u32(rem_hi))
+            .wrapping_add(widen_u32(lo_max));
+        if let Some(rem1_max) = u64_to_u32_checked(rem1_wide) {
+            let hi2_max = rem1_max >> 16;
+            let rem2_wide = widen_u32(hi2_max)
+                .wrapping_mul(widen_u32(rem_hi))
+                .wrapping_add(widen_u32(lo_max));
+            if let Some(rem2_max) = u64_to_u32_checked(rem2_wide)
+                && let Some((mul, shift, needs_correction)) = find_mul_for_rem(d_odd, rem2_max)
+            {
+                return DivPlan::DoubleSplit {
                     tz,
                     d_odd,
-                    split_bits: sb,
                     q_hi,
                     rem_hi,
-                    mul: u32::from_le_bytes([b0, b1, b2, b3]),
+                    mul,
                     shift,
-                    needs_correction: exact_err >= two_s,
+                    needs_correction,
                 };
             }
-            shift = shift.wrapping_add(1);
         }
     }
     DivPlan::Native
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))
+))]
 #[inline]
-const fn exec_div_u32<const D: u32, const MAX_IN: u32>(value: u32) -> u32 {
+const fn exec_div_u32_m0<const D: u32, const MAX_IN: u32>(value: u32) -> u32 {
     const {
         assert!(D > 0, "divisor must be non-zero");
     }
@@ -289,6 +405,30 @@ const fn exec_div_u32<const D: u32, const MAX_IN: u32>(value: u32) -> u32 {
             };
             hi.wrapping_mul(q_hi).wrapping_add(q_lo)
         }
+        DivPlan::DoubleSplit {
+            tz,
+            d_odd,
+            q_hi,
+            rem_hi,
+            mul,
+            shift,
+            needs_correction,
+        } => {
+            let scaled = value >> tz;
+            let hi1 = scaled >> 16;
+            let lo1 = scaled & 0xffff;
+            let rem1 = hi1.wrapping_mul(rem_hi).wrapping_add(lo1);
+            let hi2 = rem1 >> 16;
+            let lo2 = rem1 & 0xffff;
+            let rem2 = hi2.wrapping_mul(rem_hi).wrapping_add(lo2);
+            let q_est = rem2.wrapping_mul(mul) >> shift;
+            let q_lo = if needs_correction && q_est.wrapping_mul(d_odd) > rem2 {
+                q_est.wrapping_sub(1)
+            } else {
+                q_est
+            };
+            hi1.wrapping_add(hi2).wrapping_mul(q_hi).wrapping_add(q_lo)
+        }
         DivPlan::Native => match value.checked_div(D) {
             Some(q) => q,
             None => 0,
@@ -296,11 +436,98 @@ const fn exec_div_u32<const D: u32, const MAX_IN: u32>(value: u32) -> u32 {
     }
 }
 
+/// Exact `floor(value / D)` for `u8`, usable in `const` contexts.
+///
+/// Uses a single `u32` multiply-shift on Cortex-M0 and native division (LLVM
+/// optimal sequence) on targets with hardware `udiv` or wide multiplies.
+#[inline]
+#[must_use]
+pub const fn div_const_u8<const D: u32>(value: u8) -> u8 {
+    const {
+        assert!(D > 0, "divisor must be non-zero");
+    }
+    #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
+    {
+        let q = exec_div_u32_m0::<D, 255>(u32::from_le_bytes([value, 0, 0, 0]));
+        q.to_le_bytes()[0]
+    }
+    #[cfg(not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))))]
+    {
+        match u32::from_le_bytes([value, 0, 0, 0]).checked_div(D) {
+            Some(q) => q.to_le_bytes()[0],
+            None => 0,
+        }
+    }
+}
+
+/// Exact `floor(value / D)` for `u16`, usable in `const` contexts.
+#[inline]
+#[must_use]
+pub const fn div_const_u16<const D: u32>(value: u16) -> u16 {
+    const {
+        assert!(D > 0, "divisor must be non-zero");
+    }
+    #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
+    {
+        let [v0, v1] = value.to_le_bytes();
+        let q = exec_div_u32_m0::<D, 65_535>(u32::from_le_bytes([v0, v1, 0, 0]));
+        let [lo, hi, _, _] = q.to_le_bytes();
+        u16::from_le_bytes([lo, hi])
+    }
+    #[cfg(not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))))]
+    {
+        let [v0, v1] = value.to_le_bytes();
+        match u32::from_le_bytes([v0, v1, 0, 0]).checked_div(D) {
+            Some(q) => {
+                let [lo, hi, _, _] = q.to_le_bytes();
+                u16::from_le_bytes([lo, hi])
+            }
+            None => 0,
+        }
+    }
+}
+
+/// Exact `(floor(value / D), value % D)` for `u16`, usable in `const` contexts.
+#[inline]
+#[must_use]
+pub const fn div_rem_const_u16<const D: u32>(value: u16) -> (u16, u16) {
+    let q = div_const_u16::<D>(value);
+    let [d0, d1, _, _] = D.to_le_bytes();
+    let d_low = u16::from_le_bytes([d0, d1]);
+    // Since `q == floor(value / D)`, `q * D <= value <= u16::MAX`.
+    let r = value.wrapping_sub(q.wrapping_mul(d_low));
+    (q, r)
+}
+
+/// Exact `floor(value / D)` for `u32`, usable in `const` contexts.
+#[inline]
+#[must_use]
+pub const fn div_const_u32<const D: u32>(value: u32) -> u32 {
+    const {
+        assert!(D > 0, "divisor must be non-zero");
+    }
+    #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
+    {
+        exec_div_u32_m0::<D, { u32::MAX }>(value)
+    }
+    #[cfg(not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32"))))]
+    {
+        match value.checked_div(D) {
+            Some(q) => q,
+            None => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) const fn exec_div_u32_m0_for_test<const D: u32, const MAX_IN: u32>(value: u32) -> u32 {
+    exec_div_u32_m0::<D, MAX_IN>(value)
+}
+
 impl DivConst for u8 {
     #[inline]
     fn div_const<const D: u32>(self) -> Self {
-        let q = exec_div_u32::<D, 255>(u32::from(self));
-        q.to_le_bytes()[0]
+        div_const_u8::<D>(self)
     }
 
     #[inline]
@@ -312,7 +539,6 @@ impl DivConst for u8 {
     fn div_rem_const<const D: u32>(self) -> (Self, Self) {
         let q = self.div_const::<D>();
         let d_low = D.to_le_bytes()[0];
-        // Since `q == floor(self / D)`, `q * D <= self <= u8::MAX`.
         let r = self.wrapping_sub(q.wrapping_mul(d_low));
         (q, r)
     }
@@ -327,9 +553,7 @@ impl DivConst for u8 {
 impl DivConst for u16 {
     #[inline]
     fn div_const<const D: u32>(self) -> Self {
-        let q = exec_div_u32::<D, 65_535>(u32::from(self));
-        let [lo, hi, _, _] = q.to_le_bytes();
-        u16::from_le_bytes([lo, hi])
+        div_const_u16::<D>(self)
     }
 
     #[inline]
@@ -339,12 +563,7 @@ impl DivConst for u16 {
 
     #[inline]
     fn div_rem_const<const D: u32>(self) -> (Self, Self) {
-        let q = self.div_const::<D>();
-        let [d0, d1, _, _] = D.to_le_bytes();
-        let d_low = u16::from_le_bytes([d0, d1]);
-        // Since `q == floor(self / D)`, `q * D <= self <= u16::MAX`.
-        let r = self.wrapping_sub(q.wrapping_mul(d_low));
-        (q, r)
+        div_rem_const_u16::<D>(self)
     }
 
     #[inline]
@@ -357,7 +576,7 @@ impl DivConst for u16 {
 impl DivConst for u32 {
     #[inline]
     fn div_const<const D: u32>(self) -> Self {
-        exec_div_u32::<D, { u32::MAX }>(self)
+        div_const_u32::<D>(self)
     }
 
     #[inline]
@@ -368,7 +587,6 @@ impl DivConst for u32 {
     #[inline]
     fn div_rem_const<const D: u32>(self) -> (Self, Self) {
         let q = self.div_const::<D>();
-        // Since `q == floor(self / D)`, `q * D <= self <= u32::MAX`.
         let r = self.wrapping_sub(q.wrapping_mul(D));
         (q, r)
     }
@@ -406,11 +624,41 @@ macro_rules! impl_by_ops {
 
 impl_by_ops!(u8, u16, u32);
 
+#[inline]
+const fn scale_ratio_floor_inner<const NUM: u32, const DEN: u32, const MAX_IN: u32>(
+    bounded: u32,
+) -> u32 {
+    let (mul, shift) = const {
+        assert!(DEN > 0, "denominator must be non-zero");
+        match find_ratio_floor(NUM, DEN, MAX_IN) {
+            Some(pair) => pair,
+            None => panic!("bounded rational floor needs a wider multiply"),
+        }
+    };
+    bounded.wrapping_mul(mul) >> shift
+}
+
+#[inline]
+const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u32>(
+    bounded: u32,
+) -> u32 {
+    let (mul, shift) = const {
+        assert!(DEN > 0, "denominator must be non-zero");
+        match find_ratio_round(NUM, DEN, MAX_IN) {
+            Some(pair) => pair,
+            None => panic!("bounded rational round needs a wider multiply"),
+        }
+    };
+    if shift == 0 {
+        bounded.wrapping_mul(mul)
+    } else {
+        let half = 1_u32 << shift.wrapping_sub(1);
+        bounded.wrapping_mul(mul).wrapping_add(half) >> shift
+    }
+}
+
 /// Compute exact `floor(min(value, MAX_IN) * NUM / DEN)` using a compile-time-proven
 /// single `u32` multiply-shift.
-///
-/// Rejects `DEN == 0` and any `(NUM, DEN, MAX_IN)` triple that requires a wider
-/// than 32-bit multiply at compile time.
 ///
 /// # Examples
 ///
@@ -426,22 +674,11 @@ impl_by_ops!(u8, u16, u32);
 pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32, const MAX_IN: u32>(
     value: u32,
 ) -> u32 {
-    let (mul, shift) = const {
-        assert!(DEN > 0, "denominator must be non-zero");
-        match find_ratio_floor(NUM, DEN, MAX_IN) {
-            Some(pair) => pair,
-            None => panic!("bounded rational floor needs a wider multiply"),
-        }
-    };
-    let bounded = if value > MAX_IN { MAX_IN } else { value };
-    bounded.wrapping_mul(mul) >> shift
+    scale_ratio_floor_inner::<NUM, DEN, MAX_IN>(BoundedU32::<MAX_IN>::clamped(value).get())
 }
 
 /// Compute exact half-up `floor((min(value, MAX_IN) * NUM + DEN / 2) / DEN)` using a
 /// compile-time-proven single `u32` multiply-shift.
-///
-/// Rejects `DEN == 0` and any `(NUM, DEN, MAX_IN)` triple that requires a wider
-/// than 32-bit multiply at compile time.
 ///
 /// # Examples
 ///
@@ -456,18 +693,44 @@ pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32, const MAX_IN: u32
 pub const fn scale_ratio_round<const NUM: u32, const DEN: u32, const MAX_IN: u32>(
     value: u32,
 ) -> u32 {
-    let (mul, shift) = const {
-        assert!(DEN > 0, "denominator must be non-zero");
-        match find_ratio_round(NUM, DEN, MAX_IN) {
-            Some(pair) => pair,
-            None => panic!("bounded rational round needs a wider multiply"),
+    scale_ratio_round_inner::<NUM, DEN, MAX_IN>(BoundedU32::<MAX_IN>::clamped(value).get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exec_div_u32_m0_for_test;
+
+    #[test]
+    fn m0_double_split_handles_small_odd_u32_divisors() {
+        macro_rules! check_m0 {
+            ($($d:literal),+ $(,)?) => {
+                $(
+                    for x in (0_u32..=2_000).chain([
+                        $d - 1,
+                        $d,
+                        $d + 1,
+                        65_535,
+                        65_536,
+                        131_071,
+                        131_072,
+                        i32::MAX as u32,
+                        u32::MAX - $d,
+                        u32::MAX - 1,
+                        u32::MAX,
+                    ]) {
+                        let d: u32 = $d;
+                        assert_eq!(
+                            exec_div_u32_m0_for_test::<$d, { u32::MAX }>(x),
+                            x / d,
+                            "m0 u32 {x} / {d}"
+                        );
+                    }
+                )+
+            };
         }
-    };
-    let bounded = if value > MAX_IN { MAX_IN } else { value };
-    if shift == 0 {
-        bounded.wrapping_mul(mul)
-    } else {
-        let half = 1_u32 << shift.wrapping_sub(1);
-        bounded.wrapping_mul(mul).wrapping_add(half) >> shift
+
+        check_m0!(
+            3, 5, 6, 7, 9, 10, 11, 13, 18, 43, 60, 100, 1_000, 3_600, 10_000
+        );
     }
 }

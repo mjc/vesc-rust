@@ -1,7 +1,10 @@
 //! Exhaustive and boundary verification for compile-time constant division
 //! and bounded rational scaling.
 
-use vescpkg_rs_units::{By, DivConst, scale_ratio_floor, scale_ratio_round};
+use vescpkg_rs_units::{
+    BoundedU32, By, CentiampCurrent, DecivoltVoltage, DivConst, MilliohmResistance,
+    scale_ratio_floor, scale_ratio_round,
+};
 
 #[test]
 fn all_u8_divisors_match_reference_for_div_rem_and_ceil() {
@@ -113,4 +116,77 @@ fn battery_sag_bounded_ratios_match_reference_and_signed_extremes() {
     }
 
     check_r!(180, 220, 240, 260);
+}
+
+#[test]
+fn electrical_integer_units_compute_exact_voltage_drops_and_saturate() {
+    assert_eq!(BoundedU32::<5_000>::try_new(5_001), None);
+    assert_eq!(BoundedU32::<5_000>::clamped(9_999).get(), 5_000);
+    assert_eq!(
+        CentiampCurrent::from_centiamps(-5_000)
+            .abs_clamped::<5_000>()
+            .scale_ratio_floor::<180, 10_000>(),
+        90
+    );
+
+    let resistance = MilliohmResistance::from_milliohms(180);
+    for current_ca in (-5_001_i32..=5_001).chain([i32::MIN, i32::MAX]) {
+        let current = CentiampCurrent::from_centiamps(current_ca);
+        let mag_clamped = current_ca.unsigned_abs().min(5_000);
+        let sign = if current_ca < 0 { -1_i16 } else { 1_i16 };
+        let expected_floor = sign * i16::try_from(mag_clamped * 180 / 10_000).unwrap();
+        let expected_round = sign * i16::try_from((mag_clamped * 180 + 5_000) / 10_000).unwrap();
+        assert_eq!(
+            current.voltage_drop_floor::<180, 5_000>(),
+            DecivoltVoltage::from_decivolts(expected_floor),
+            "floor current={current_ca}"
+        );
+        assert_eq!(
+            current.voltage_drop_round::<180, 5_000>(),
+            DecivoltVoltage::from_decivolts(expected_round),
+            "round current={current_ca}"
+        );
+    }
+
+    assert_eq!(
+        CentiampCurrent::from_centiamps(2_500) * resistance,
+        DecivoltVoltage::from_decivolts(45)
+    );
+    assert_eq!(
+        resistance * CentiampCurrent::from_centiamps(-2_500),
+        DecivoltVoltage::from_decivolts(-45)
+    );
+    assert_eq!(
+        CentiampCurrent::from_centiamps(i32::MAX) * MilliohmResistance::from_milliohms(u16::MAX),
+        DecivoltVoltage::from_decivolts(i16::MAX)
+    );
+    assert_eq!(
+        CentiampCurrent::from_centiamps(i32::MIN) * MilliohmResistance::from_milliohms(u16::MAX),
+        DecivoltVoltage::from_decivolts(i16::MIN)
+    );
+    assert!(
+        (CentiampCurrent::from_centiamps(50_025)
+            .as_current()
+            .as_amps()
+            - 500.25)
+            .abs()
+            < 1e-4
+    );
+    assert!(
+        (CentiampCurrent::from_centiamps(-50_025)
+            .as_current()
+            .as_amps()
+            + 500.25)
+            .abs()
+            < 1e-4
+    );
+    assert!(
+        (MilliohmResistance::from_milliohms(180)
+            .as_resistance()
+            .as_ohms()
+            - 0.18)
+            .abs()
+            < 1e-6
+    );
+    assert!((DecivoltVoltage::from_decivolts(504).as_voltage().as_volts() - 50.4).abs() < 1e-4);
 }
