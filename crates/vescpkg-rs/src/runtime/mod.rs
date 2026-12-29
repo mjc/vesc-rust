@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 #[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::AtomicPtr;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering, fence};
 
 /// Maximum number of package runtime generations retained as `STOPPED`
 /// tombstones in one host loader slot fixture within a single `LispBM` session.
@@ -273,6 +273,9 @@ impl RuntimeLifecycle {
             return false;
         }
         self.active.fetch_add(1, Ordering::AcqRel);
+        // Pair with begin_stop's SeqCst fence so admission cannot observe the
+        // pre-Stopping phase while drain_active observes active == 0.
+        fence(Ordering::SeqCst);
         if self.is_admitting() {
             true
         } else {
@@ -296,6 +299,9 @@ impl RuntimeLifecycle {
             return false;
         }
         self.active.fetch_add(1, Ordering::AcqRel);
+        // Pair with begin_stop's SeqCst fence so lock-free shared-state
+        // admission cannot pass while drain_active observes active == 0.
+        fence(Ordering::SeqCst);
         if self.is_running() {
             true
         } else {
@@ -330,6 +336,9 @@ impl RuntimeLifecycle {
                 )
                 .is_ok()
             {
+                // Pair with try_enter_*'s SeqCst fence so drain_active cannot
+                // observe active == 0 while an admission observes pre-Stopping.
+                fence(Ordering::SeqCst);
                 return true;
             }
         }
