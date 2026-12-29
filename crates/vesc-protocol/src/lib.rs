@@ -65,10 +65,11 @@ pub mod telemetry;
 mod wire_support;
 
 pub use buffer::{BeReader, BeWriter, CursorError, LeReader, LeWriter, ReadBoolError};
-pub use crc::{crc16, crc16_update};
+pub use crc::{crc16, crc16_update, crc32_ieee, crc32_ieee_update};
 pub use short_frame::{
     PACKET_START_16B, PACKET_START_24B, SHORT_FRAME_END, SHORT_FRAME_OVERHEAD, SHORT_FRAME_START,
-    ShortFrameDecoder, ShortFrameError, parse_short_frame, push_short_frame_byte, seal_short_frame,
+    ShortFrameDecoder, ShortFrameError, encode_short_frame, parse_short_frame,
+    push_short_frame_byte, seal_short_frame, write_short_frame,
 };
 /// Derive fixed-layout wire encoding and decoding without linking firmware crates.
 ///

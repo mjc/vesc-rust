@@ -29,7 +29,7 @@ pub const IMU_ROLL_PITCH_REQUEST_FRAME: [u8; 8] = {
 };
 
 /// The first 54 bytes of a `COMM_GET_VALUES` reply, in integer wire units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Values {
     /// FET temperature in tenths of a degree Celsius.
     pub fet_decicelsius: i16,
@@ -65,6 +65,26 @@ pub struct Values {
 }
 
 impl Values {
+    /// All-zero `COMM_GET_VALUES` prefix (`duty_permille == 0`, `fault == 0`).
+    pub const ZERO: Self = Self {
+        fet_decicelsius: 0,
+        motor_decicelsius: 0,
+        motor_centiamps: 0,
+        input_centiamps: 0,
+        d_centiamps: 0,
+        q_centiamps: 0,
+        duty_permille: 0,
+        erpm: 0,
+        decivolts: 0,
+        amp_hours_1e4: 0,
+        amp_hours_charged_1e4: 0,
+        watt_hours_1e4: 0,
+        watt_hours_charged_1e4: 0,
+        tachometer: 0,
+        tachometer_abs: 0,
+        fault: 0,
+    };
+
     /// Signed duty in thousandths, in `-1000..=1000`.
     #[must_use]
     pub const fn duty_permille(&self) -> i16 {

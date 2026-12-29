@@ -4,8 +4,20 @@ use vesc_protocol::comm::COMM_GET_VALUES;
 use vesc_protocol::seal_short_frame;
 use vesc_protocol::telemetry::{
     IMU_ROLL_PITCH_REQUEST, IMU_ROLL_PITCH_REQUEST_FRAME, ImuRollPitch, VALUES_REQUEST_FRAME,
-    decode_imu_roll_pitch, decode_values, radians_bits_to_degrees,
+    Values, decode_imu_roll_pitch, decode_values, radians_bits_to_degrees,
 };
+
+#[test]
+fn values_zero_and_default_encode_round_trip() {
+    assert_eq!(Values::default(), Values::ZERO);
+    let mut values = Values::ZERO.with_duty_permille(-250).unwrap();
+    values.decivolts = 504;
+    values.fault = 3;
+    let encoded = values.encode();
+    assert_eq!(decode_values(&encoded), Some(values));
+    assert_eq!(values.duty_permille(), -250);
+    assert_eq!(values.with_duty_permille(1001), None);
+}
 
 #[test]
 fn request_payloads_seal_to_known_frames() {

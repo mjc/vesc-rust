@@ -26,9 +26,37 @@ pub const fn crc16(bytes: &[u8]) -> u16 {
     crc16_update(0, bytes)
 }
 
+/// Continue an IEEE 802.3 CRC-32 (`0xedb8_8320`) checksum over `bytes`.
+///
+/// Uses a tableless, branchless bitwise step so bare-metal Cortex-M0 builds
+/// stay free of lookup tables, `u64`, and division helpers. Passing the output
+/// of a previous call yields the same checksum as hashing the concatenated
+/// slices in one pass (`crc32_ieee_update(crc32_ieee(a), b) == crc32_ieee(a || b)`).
+#[must_use]
+pub const fn crc32_ieee_update(crc: u32, mut bytes: &[u8]) -> u32 {
+    let mut state = !crc;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = rest;
+        state ^= u32::from_le_bytes([byte, 0, 0, 0]);
+        let mut bit = 0_u8;
+        while bit < 8 {
+            let mask = (state & 1).wrapping_neg();
+            state = (state >> 1) ^ (0xedb8_8320 & mask);
+            bit = bit.wrapping_add(1);
+        }
+    }
+    !state
+}
+
+/// Compute the IEEE 802.3 CRC-32 (`0xedb8_8320`) checksum for `bytes`.
+#[must_use]
+pub const fn crc32_ieee(bytes: &[u8]) -> u32 {
+    crc32_ieee_update(0, bytes)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{crc16, crc16_byte, crc16_update};
+    use super::{crc16, crc16_byte, crc16_update, crc32_ieee, crc32_ieee_update};
 
     fn crc16_byte_bitwise(mut crc: u16, byte: u8) -> u16 {
         crc ^= u16::from_be_bytes([byte, 0]);
@@ -68,5 +96,18 @@ mod tests {
         assert_eq!(crc16(data), bitwise);
         let (head, tail) = data.split_at(11);
         assert_eq!(crc16_update(crc16(head), tail), bitwise);
+    }
+
+    #[test]
+    fn crc32_ieee_matches_standard_vector_and_incremental_update() {
+        const EMPTY: u32 = crc32_ieee(&[]);
+        const CHECK: u32 = crc32_ieee(b"123456789");
+        assert_eq!(EMPTY, 0);
+        assert_eq!(CHECK, 0xcbf4_3926);
+        assert_eq!(crc32_ieee(&[]), 0x0000_0000);
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        let data = b"123456789";
+        let (head, tail) = data.split_at(4);
+        assert_eq!(crc32_ieee_update(crc32_ieee(head), tail), 0xcbf4_3926);
     }
 }
