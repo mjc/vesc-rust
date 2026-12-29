@@ -1223,6 +1223,7 @@ dependencies = [
  "bitflags 2.13.3",
  "proptest",
  "vesc-protocol",
+ "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1718,6 +1719,7 @@ dependencies = [
  "no-panic",
  "proptest",
  "vescpkg-derive",
+ "vescpkg-rs-units",
 ]
 
 [[package]]
