@@ -126,11 +126,12 @@ impl ConfigSlot {
         Self(None)
     }
 
-    fn activate(&mut self) -> &mut ActiveConfigSlot {
-        self.0.insert(ActiveConfigSlot {
+    fn activate(&mut self) -> Option<&mut ActiveConfigSlot> {
+        self.0 = Some(ActiveConfigSlot {
             image: FloatOutBoyConfigImage::default(),
             write_token: None,
-        })
+        });
+        self.0.as_mut()
     }
 
     fn has_write(&self) -> bool {
@@ -181,9 +182,10 @@ fn prepare_main_thread_state_tick(
     );
     // Assign only on success. Copying the entire slot also copies ~288 bytes
     // under the lock on every idle ARM tick.
-    if config_read_token.is_none() && state.can_begin_deferred_config_persistence(system_time_ticks)
+    if config_read_token.is_none()
+        && state.can_begin_deferred_config_persistence(system_time_ticks)
+        && let Some(slot) = config_slot.activate()
     {
-        let slot = config_slot.activate();
         slot.write_token =
             state.begin_deferred_config_persistence_into(system_time_ticks, &mut slot.image);
     }
@@ -205,8 +207,9 @@ fn finish_pending_main_thread_tick(
     config_slot: &mut ConfigSlot,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 ) -> Option<FloatOutBoyBeeperLevel> {
-    if let Some(token) = config_read_token {
-        let slot = config_slot.activate();
+    if let Some(token) = config_read_token
+        && let Some(slot) = config_slot.activate()
+    {
         let outcome = ctx.with_effects(|effects| {
             super::state::load_persisted_config_into(effects, &mut slot.image)
         });
