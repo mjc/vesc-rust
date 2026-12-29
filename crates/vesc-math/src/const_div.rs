@@ -55,8 +55,9 @@ impl<const MAX: u32> BoundedU32<MAX> {
     }
 
     /// Compute exact `floor(self * NUM / DEN)` with a compile-time-proven single `u32` multiply-shift
-    /// when available, falling back to `u64` on non-M0 targets or pure-32-bit `div_const_u32` on
-    /// Cortex-M0 (compile error on M0 if `MAX * NUM` exceeds `u32::MAX`).
+    /// when available; otherwise reduces `(NUM, DEN)` by `gcd` and uses pure 32-bit arithmetic when
+    /// the reduced numerator fits in `u32` (falling back to `u64` on non-M0 targets, or a compile
+    /// error on Cortex-M0 if the reduced numerator exceeds `u32::MAX`).
     #[inline]
     #[must_use]
     pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32>(self) -> u32 {
@@ -64,9 +65,9 @@ impl<const MAX: u32> BoundedU32<MAX> {
     }
 
     /// Compute exact half-up `floor((self * NUM + DEN / 2) / DEN)` with a compile-time-proven
-    /// single `u32` multiply-shift when available, falling back to `u64` on non-M0 targets or
-    /// pure-32-bit `div_const_u32` on Cortex-M0 (compile error on M0 if `MAX * NUM + DEN / 2`
-    /// exceeds `u32::MAX`).
+    /// single `u32` multiply-shift when available; otherwise reduces `(NUM, DEN)` by `gcd` and uses
+    /// pure 32-bit arithmetic when the reduced numerator fits in `u32` (falling back to `u64` on
+    /// non-M0 targets, or a compile error on Cortex-M0 if it exceeds `u32::MAX`).
     #[inline]
     #[must_use]
     pub const fn scale_ratio_round<const NUM: u32, const DEN: u32>(self) -> u32 {
@@ -801,11 +802,12 @@ const fn scale_ratio_floor_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
             let max_num_wide = widen_u32(MAX_IN).wrapping_mul(widen_u32(n));
             #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
             {
-                let Some(max_num) = u64_to_u32_checked(max_num_wide) else {
-                    panic!(
-                        "bounded rational floor reduced MAX_IN * n exceeds 32-bit numerator on Cortex-M0"
-                    );
-                };
+                assert!(
+                    max_num_wide <= widen_u32(u32::MAX),
+                    "bounded rational floor reduced MAX_IN * n exceeds 32-bit numerator on Cortex-M0"
+                );
+                let [b0, b1, b2, b3, ..] = max_num_wide.to_le_bytes();
+                let max_num = u32::from_le_bytes([b0, b1, b2, b3]);
                 RatioPlan::Narrow {
                     n,
                     d,
@@ -871,11 +873,12 @@ const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
                 .wrapping_add(widen_u32(d >> 1));
             #[cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "32")))]
             {
-                let Some(max_num) = u64_to_u32_checked(max_num_wide) else {
-                    panic!(
-                        "bounded rational round reduced MAX_IN * n + d / 2 exceeds 32-bit numerator on Cortex-M0"
-                    );
-                };
+                assert!(
+                    max_num_wide <= widen_u32(u32::MAX),
+                    "bounded rational round reduced MAX_IN * n + d / 2 exceeds 32-bit numerator on Cortex-M0"
+                );
+                let [b0, b1, b2, b3, ..] = max_num_wide.to_le_bytes();
+                let max_num = u32::from_le_bytes([b0, b1, b2, b3]);
                 RatioPlan::Narrow {
                     n,
                     d,
@@ -940,9 +943,10 @@ const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
 }
 
 /// Compute exact `floor(min(value, MAX_IN) * NUM / DEN)` using a compile-time-proven
-/// single `u32` multiply-shift when available, falling back to `u64` on non-M0 targets
-/// or pure-32-bit `div_const_u32` on Cortex-M0 (compile error on M0 if `MAX_IN * NUM`
-/// exceeds `u32::MAX`).
+/// single `u32` multiply-shift when available; otherwise reduces `(NUM, DEN)` by `gcd`
+/// and uses pure 32-bit arithmetic when the reduced numerator fits in `u32` (falling
+/// back to `u64` on non-M0 targets, or a compile error on Cortex-M0 if it exceeds
+/// `u32::MAX`).
 ///
 /// Zero denominators are rejected at compile time:
 ///
@@ -970,9 +974,10 @@ pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32, const MAX_IN: u32
 }
 
 /// Compute exact half-up `floor((min(value, MAX_IN) * NUM + DEN / 2) / DEN)` using a
-/// compile-time-proven single `u32` multiply-shift when available, falling back to `u64`
-/// on non-M0 targets or pure-32-bit `div_const_u32` on Cortex-M0 (compile error on M0 if
-/// `MAX_IN * NUM + DEN / 2` exceeds `u32::MAX`).
+/// compile-time-proven single `u32` multiply-shift when available; otherwise reduces
+/// `(NUM, DEN)` by `gcd` and uses pure 32-bit arithmetic when the reduced numerator
+/// fits in `u32` (falling back to `u64` on non-M0 targets, or a compile error on
+/// Cortex-M0 if it exceeds `u32::MAX`).
 ///
 /// Zero denominators are rejected at compile time:
 ///
