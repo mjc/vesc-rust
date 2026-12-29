@@ -10,6 +10,15 @@ pub(crate) fn report(command: &str, rest: &[OsString]) -> ExitCode {
         name => name,
     };
     if matches!(command, "sim" | "emulate" | "debug") {
+        if rest
+            .iter()
+            .any(|arg| matches!(arg.to_str(), Some("-h" | "--help")))
+        {
+            eprintln!(
+                "cargo vesc {command} is unavailable. See `cargo vesc resolve --help` to inspect package capabilities."
+            );
+            return ExitCode::FAILURE;
+        }
         let argv = ["cargo-vescpkg", "resolve"].map(OsString::from);
         match super::Cli::try_parse_from(argv.iter().chain(rest)) {
             Ok(super::Cli {

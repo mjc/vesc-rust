@@ -121,6 +121,22 @@ fn help_and_cargo_subcommand_normalization_work_outside_checkout() {
 }
 
 #[test]
+fn help_rejects_multiple_topics_with_a_usage_error() {
+    let outside = tempfile::tempdir().expect("outside dir");
+    for args in [
+        &["help", "bogus", "xyz"][..],
+        &["help", "build", "extra"][..],
+        &["help", "build", "-p", "foo"][..],
+        &["help", "help"][..],
+    ] {
+        let output = run_at(args, outside.path());
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Usage:"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn new_and_init_delegate_offline_to_shared_parser() {
     let outside = tempfile::tempdir().expect("outside dir");
     let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))

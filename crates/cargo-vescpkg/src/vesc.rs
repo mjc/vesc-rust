@@ -58,8 +58,9 @@ fn run_help(args: &[OsString]) -> ExitCode {
     let Some(topic) = args.first() else {
         return crate::cli::run_short_args(vec!["cargo-vesc".into(), "--help".into()]);
     };
-    if args.len() != 1 {
-        return crate::cli::unsupported::report("help", args);
+    if args.len() != 1 || topic == "help" {
+        eprintln!("Usage: cargo vesc help [COMMAND]");
+        return ExitCode::FAILURE;
     }
     if topic == "test" {
         return run_cargo_test(&[OsString::from("--help")]);

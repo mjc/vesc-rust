@@ -175,6 +175,7 @@ fn collect_report(path_env: Option<&OsStr>) -> DoctorReport {
         probe_command("arm-none-eabi-objdump", &["--version"], true),
         probe_command("rust-objcopy", &["--version"], true),
         probe_command("arm-none-eabi-size", &["--version"], false),
+        probe_libclang(std::env::var_os("LIBCLANG_PATH").as_deref()),
     ];
     let discovery = extensions::discover(path_env);
     let companions = discovery
@@ -241,30 +242,39 @@ fn collect_project(cwd: Option<&Path>) -> (Option<ProjectSummary>, Option<String
     let Some(cwd) = cwd else {
         return (None, Some("could not read current directory".to_owned()));
     };
+    let Some(current_manifest) = cwd
+        .ancestors()
+        .map(|dir| dir.join("Cargo.toml"))
+        .find(|path| path.is_file())
+    else {
+        return (None, None);
+    };
     let mut command = MetadataCommand::new();
     command.current_dir(cwd).no_deps();
     command.other_options(vec!["--offline".into()]);
     match command.exec() {
         Ok(metadata) => {
             let members = metadata.workspace_packages();
-            let current_manifest = cwd
-                .ancestors()
-                .map(|dir| dir.join("Cargo.toml"))
-                .find(|path| path.is_file())
-                .and_then(|path| path.canonicalize().ok());
+            let current_manifest = current_manifest.canonicalize().ok();
             let current_package = current_manifest.as_ref().and_then(|manifest| {
                 members.iter().copied().find(|package| {
                     package.manifest_path.canonicalize().ok().as_ref() == Some(manifest)
                 })
             });
-            let selected = current_package.or_else(|| (members.len() == 1).then(|| members[0]));
+            let eligible = crate::build::eligible_vescpkg_packages(&members);
+            let sole_package = match (members.as_slice(), current_package, eligible.as_slice()) {
+                ([only], _, _) => Some(*only),
+                (_, None, [only]) => Some(*only),
+                _ => None,
+            };
+            let selected = current_package.or(sole_package);
             let sdk_source = selected.and_then(sdk_source);
             (
                 Some(ProjectSummary {
                     workspace_root: metadata.workspace_root.to_string(),
                     package_count: members.len(),
                     current_package: current_package.map(package_label),
-                    sole_package: (members.len() == 1).then(|| package_label(members[0])),
+                    sole_package: sole_package.map(package_label),
                     sdk_source,
                 }),
                 None,
@@ -354,6 +364,51 @@ fn find_command_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| extensions::is_executable_file(candidate))
 }
 
+fn is_libclang_library(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    // Exclude LLVM's static archives and the separate libclang-cpp library.
+    let candidate = matches!(name, "libclang.dylib" | "libclang.dll" | "clang.dll")
+        || name.split_once(".so").is_some_and(|(stem, suffix)| {
+            let version = |s: &str| !s.is_empty() && s.split('.').all(|n| n.parse::<u32>().is_ok());
+            (stem == "libclang" || stem.strip_prefix("libclang-").is_some_and(version))
+                && (suffix.is_empty() || suffix.strip_prefix('.').is_some_and(version))
+        });
+    candidate && path.is_file()
+}
+
+fn probe_libclang(path: Option<&OsStr>) -> ToolCheck {
+    let Some(path) = path else {
+        return ToolCheck {
+            name: "libclang",
+            required: false,
+            ok: false,
+            path: None,
+            detail: "LIBCLANG_PATH is unset. If bindgen cannot find libclang, set it to the shared library or its directory.".to_owned(),
+        };
+    };
+
+    let path = Path::new(path);
+    let library_found = is_libclang_library(path)
+        || path.read_dir().is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| is_libclang_library(&entry.path()))
+        });
+    ToolCheck {
+        name: "libclang",
+        required: false,
+        ok: library_found,
+        path: Some(path.display().to_string()),
+        detail: if library_found {
+            "found a shared library candidate. Loadability is not verified.".to_owned()
+        } else {
+            "Set LIBCLANG_PATH to the libclang shared library or its directory.".to_owned()
+        },
+    }
+}
+
 fn probe_arm_target() -> ToolCheck {
     let output = Command::new("rustc")
         .args(["--print", "target-libdir", "--target", ARM_TARGET])
@@ -415,7 +470,7 @@ fn probe_arm_target() -> ToolCheck {
 mod tests {
     use std::fs;
 
-    use super::{collect_project, collect_report};
+    use super::{collect_project, collect_report, probe_libclang};
 
     #[test]
     fn project_summary_reports_workspace_package_and_local_sdk_source() {
@@ -462,11 +517,109 @@ mod tests {
     }
 
     #[test]
+    fn virtual_workspace_selects_sole_vescpkg_member_and_reports_total_count() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"vesc-app\", \"helper\"]\nexclude = [\"sdk/vescpkg-rs\"]\nresolver = \"3\"\n",
+        )
+        .expect("workspace manifest");
+        let sdk = root.path().join("sdk/vescpkg-rs");
+        fs::create_dir_all(sdk.join("src")).expect("SDK crate source directory");
+        fs::write(
+            sdk.join("Cargo.toml"),
+            "[package]\nname = \"vescpkg-rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("SDK crate manifest");
+        fs::write(sdk.join("src/lib.rs"), "").expect("SDK crate source");
+        for (name, vescpkg) in [("vesc-app", true), ("helper", false)] {
+            let package = root.path().join(name);
+            fs::create_dir_all(package.join("src")).expect("member source directory");
+            let metadata = if vescpkg {
+                "\n[package.metadata.vescpkg]\n"
+            } else {
+                ""
+            };
+            let dependency = if vescpkg {
+                "\n[dependencies]\nvescpkg-rs = { path = \"../sdk/vescpkg-rs\" }\n"
+            } else {
+                ""
+            };
+            fs::write(
+                package.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{metadata}{dependency}"
+                ),
+            )
+            .expect("member manifest");
+            fs::write(package.join("src/lib.rs"), "").expect("member source");
+        }
+        let (project, error) = collect_project(Some(root.path()));
+        let project = project.unwrap_or_else(|| panic!("missing project summary: {error:?}"));
+        assert_eq!(project.package_count, 2);
+        assert_eq!(project.current_package, None);
+        assert_eq!(project.sole_package.as_deref(), Some("vesc-app 0.1.0"));
+        assert!(
+            project
+                .sdk_source
+                .as_deref()
+                .is_some_and(|source| source.contains("vescpkg-rs: path ")),
+            "missing selected SDK source: {project:?}"
+        );
+    }
+
+    #[test]
     fn missing_cargo_project_is_nonfatal() {
         let root = tempfile::tempdir().expect("temporary non-project directory");
         let (project, error) = collect_project(Some(root.path()));
         assert!(project.is_none());
-        assert!(error.is_some());
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn malformed_cargo_manifest_error_is_preserved() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        fs::write(root.path().join("Cargo.toml"), "[package\nmalformed").unwrap();
+        let (project, error) = collect_project(Some(root.path()));
+        assert!(project.is_none());
+        assert!(error.is_some(), "malformed manifest error was hidden");
+    }
+
+    #[test]
+    fn libclang_check_reports_unset_and_checks_explicit_path_without_claiming_loadability() {
+        use std::ffi::OsStr;
+
+        let unset = probe_libclang(None);
+        assert!(!unset.required && !unset.ok);
+        assert!(unset.detail.contains("LIBCLANG_PATH"));
+
+        let root = tempfile::tempdir().expect("temporary library directory");
+        for name in ["libclangAST.a", "libclang-cpp.so", "libclang.txt"] {
+            fs::write(root.path().join(name), "").unwrap();
+        }
+        assert!(!probe_libclang(Some(root.path().as_os_str())).ok);
+        for name in [
+            "libclang-18.so.1",
+            "libclang.so.17",
+            "libclang.dll",
+            "clang.dll",
+        ] {
+            let library = root.path().join(name);
+            fs::write(&library, "").unwrap();
+            assert!(probe_libclang(Some(library.as_os_str())).ok, "{name}");
+            fs::remove_file(library).unwrap();
+        }
+        fs::write(root.path().join("libclang.dylib"), "not a real library")
+            .expect("candidate library file");
+        let found = probe_libclang(Some(OsStr::new(root.path())));
+        assert!(found.ok);
+        assert!(!found.required);
+        assert!(found.detail.contains("Loadability is not verified"));
+
+        let missing = root.path().join("missing");
+        let missing = probe_libclang(Some(missing.as_os_str()));
+        assert!(!missing.ok);
+        assert!(!missing.required);
     }
 
     #[test]

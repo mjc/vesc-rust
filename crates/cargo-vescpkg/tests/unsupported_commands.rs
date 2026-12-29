@@ -42,6 +42,18 @@ fn suggests_common_command_typos_and_keeps_help_hint() {
 }
 
 #[test]
+fn capability_help_does_not_print_resolve_usage() {
+    let root = tempfile::tempdir().expect("temp directory");
+    for command in ["sim", "emulate", "debug"] {
+        let output = run(&[command, "--help"], root.path());
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("Usage:"), "{stderr}");
+        assert!(stderr.contains("cargo vesc resolve --help"), "{stderr}");
+    }
+}
+
+#[test]
 fn device_verbs_point_to_the_full_cli_without_running_operations() {
     let root = tempfile::tempdir().expect("temp directory");
     for command in ["deploy", "install", "erase", "scan", "device"] {
