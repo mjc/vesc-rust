@@ -761,18 +761,14 @@ impl FloatOutBoyPackageState {
 
     pub(crate) fn take_beeper_configuration_request(&mut self) -> bool {
         let uses_ppm_input = self.serialized_config.input_tilt_remote_type() == 2;
-        let uses_b6_leds = self
-            .serialized_config
-            .led_configs()
-            .is_some_and(|(hardware, _)| {
-                hardware.mode.uses_internal_leds()
-                    && hardware.pin == crate::leds::FloatOutBoyLedPin::B6
-            });
-        // Refloat checks this only during startup, so enabling the beeper later
-        // can write through a PPM pin that is still configured as an input.
-        // Acquire it on the first configuration that actually needs the output.
+        // write_digital sets the mode on every edge, so suppress even a
+        // pending low level while the LED timer owns the shared pad.
+        if self.leds_reserve_ppm() {
+            self.beeper_flags.pin_configured = false;
+            return false;
+        }
         if self.beeper_flags.pin_configured
-            || (!self.serialized_config.beeper_enabled() && (uses_ppm_input || uses_b6_leds))
+            || (uses_ppm_input && !self.serialized_config.beeper_enabled())
         {
             return false;
         }

@@ -357,34 +357,27 @@ fn atr_transition_boost_scales_only_opposite_sign_transitions() {
 
 #[test]
 fn low_speed_high_torque_uses_torque_direction_like_refloat() {
-    assert_eq!(
-        motor_direction(
-            Rpm::from_revolutions_per_minute(-250.0),
-            MotorTorque::from_newton_meters(18.0),
-        ),
-        SmoothSetpointDirection::Forward
-    );
-    assert_eq!(
-        motor_direction(
-            Rpm::from_revolutions_per_minute(-251.0),
-            MotorTorque::from_newton_meters(18.0),
-        ),
-        SmoothSetpointDirection::Reverse
-    );
-    assert_eq!(
-        motor_direction(
-            Rpm::from_revolutions_per_minute(-250.0),
-            MotorTorque::from_newton_meters(17.9),
-        ),
-        SmoothSetpointDirection::Reverse
-    );
-    assert_eq!(
-        motor_direction(
-            Rpm::from_revolutions_per_minute(-250.0),
-            MotorTorque::from_newton_meters(-18.0),
-        ),
-        SmoothSetpointDirection::Reverse
-    );
+    use SmoothSetpointDirection::{Forward, Reverse};
+
+    for (erpm, torque, expected) in [
+        (-250.0, 18.0, Forward),
+        (250.0, -18.0, Reverse),
+        (0.0, -20.0, Reverse),
+        (-251.0, 18.0, Reverse),
+        (251.0, -18.0, Forward),
+        (-250.0, 17.9, Reverse),
+        (250.0, -17.9, Forward),
+        (-250.0, -18.0, Reverse),
+    ] {
+        assert_eq!(
+            motor_direction(
+                Rpm::from_revolutions_per_minute(erpm),
+                MotorTorque::from_newton_meters(torque),
+            ),
+            expected,
+            "{erpm} ERPM, {torque} Nm",
+        );
+    }
 }
 
 #[test]

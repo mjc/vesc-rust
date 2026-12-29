@@ -606,3 +606,53 @@ fn info_v2_advertises_gnss_capability_when_gnss_has_updated() {
     ]);
     assert_eq!(capabilities_off & (1 << 2), 0);
 }
+
+#[test]
+fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
+    use crate::leds::FloatOutBoyLedMode;
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let has_leds = |state: &mut FloatOutBoyPackageState| {
+        let (handled, packet) = send_app_data_reply(
+            state,
+            &firmware.telemetry(),
+            SystemInstant::from_ticks(42),
+            &[
+                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+                FloatOutBoyAppDataCommand::Info.id(),
+                2,
+                0,
+            ],
+        );
+        assert!(handled);
+        let refloat_protocol::InfoReply::V2(info) =
+            refloat_protocol::info::decode_info_app_data(&packet).unwrap()
+        else {
+            panic!("expected Info v2");
+        };
+        info.capabilities
+            .contains(refloat_protocol::Capabilities::LEDS)
+    };
+    let mut config = *state.serialized_config();
+    config[232] = FloatOutBoyLedMode::Internal.id();
+    assert!(state.store_serialized_config(&config));
+    let mut restarted =
+        FloatOutBoyPackageState::from_persisted_config(FloatOutBoyAllDataPayloads::default());
+    assert!(has_leds(&mut restarted));
+    assert!(has_leds(&mut state));
+    let mut tick = state.prepare_internal_led_tick(SystemInstant::from_ticks(42));
+    assert!(has_leds(&mut state));
+    tick.run(&firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_tick(tick);
+    assert!(has_leds(&mut state));
+
+    config[232] = FloatOutBoyLedMode::Off.id();
+    assert!(state.store_serialized_config(&config));
+    assert!(!has_leds(&mut state));
+    config[232] = FloatOutBoyLedMode::Internal.id();
+    for count in [236, 240, 244] {
+        config[count] = 0;
+    }
+    assert!(state.store_serialized_config(&config));
+    assert!(!has_leds(&mut state));
+}

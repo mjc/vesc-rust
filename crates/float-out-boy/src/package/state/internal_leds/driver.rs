@@ -61,12 +61,16 @@ impl FloatOutBoyInternalLedDriver {
         }
     }
 
-    fn required_pulse_count(&self) -> Option<usize> {
-        if !self.hardware.mode.uses_internal_leds() {
+    pub(super) fn uses_b6(&self) -> bool {
+        self.hardware.pin == crate::leds::FloatOutBoyLedPin::B6
+    }
+
+    pub(super) fn required_pulse_count(hardware: FloatOutBoyHardwareLedsConfig) -> Option<usize> {
+        if !hardware.mode.uses_internal_leds() {
             return None;
         }
         let mut bits = 0_usize;
-        let valid = for_each_ordered_strip(self.hardware, |_, strip| {
+        let valid = for_each_ordered_strip(hardware, |_, strip| {
             if usize::from(strip.count) > MAX_STRIP_PIXELS {
                 return false;
             }
@@ -94,7 +98,7 @@ impl FloatOutBoyInternalLedDriver {
         let Some(pin) = self.hardware.pin.ws2812_pin() else {
             return false;
         };
-        let Some(count) = self.required_pulse_count() else {
+        let Some(count) = Self::required_pulse_count(self.hardware) else {
             return false;
         };
         let Ok(strip) = Ws2812Strip::try_open(pin, self.hardware.pin_config.into(), count) else {
@@ -135,7 +139,7 @@ impl FloatOutBoyInternalLedDriver {
         setup: impl FnOnce(FloatOutBoyLedPin, FloatOutBoyLedPinConfig, &mut [u16]) -> bool,
         rollback: impl FnOnce(FloatOutBoyLedPin),
     ) -> bool {
-        let Some(pulse_count) = self.required_pulse_count() else {
+        let Some(pulse_count) = Self::required_pulse_count(self.hardware) else {
             return false;
         };
         let hardware = self.hardware;

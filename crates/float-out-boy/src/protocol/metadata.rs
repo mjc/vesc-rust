@@ -48,7 +48,8 @@ const FLOAT_OUT_BOY_MAJOR_VERSION: u8 = 0;
 const FLOAT_OUT_BOY_MINOR_VERSION: u8 = 1;
 const FLOAT_OUT_BOY_PATCH_VERSION: u8 = 0;
 const FLOAT_OUT_BOY_BUILD_NUMBER: u8 = 0;
-const FLOAT_OUT_BOY_GIT_HASH: u32 = 0x0ef6_e99d;
+const FLOAT_OUT_BOY_GIT_HASH: u32 =
+    u32::from_be_bytes(*include_bytes!(concat!(env!("OUT_DIR"), "/revision.bin")));
 
 const fn build_realtime_data_ids_response() -> [u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN] {
     let mut bytes = [0; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN];
@@ -79,7 +80,7 @@ pub type FloatOutBoyInfoResponse = FloatOutBoyPacket<FLOAT_OUT_BOY_INFO_RESPONSE
 pub fn encode_float_out_boy_info_response(
     request_payload: &[u8],
     hardware_led_mode: u8,
-    internal_leds_operational: bool,
+    internal_leds_capable: bool,
     data_recorder_capable: bool,
     gnss_capable: bool,
 ) -> FloatOutBoyInfoResponse {
@@ -115,7 +116,7 @@ pub fn encode_float_out_boy_info_response(
     // surface, bit 1 is the external LCM surface, and bit 2 is GNSS availability.
     let external_leds_operational = hardware_led_mode.id() & 0x2 != 0;
     let mut capabilities = Capabilities::empty();
-    if internal_leds_operational || external_leds_operational {
+    if internal_leds_capable || external_leds_operational {
         capabilities |= Capabilities::LEDS;
     }
     if external_leds_operational {

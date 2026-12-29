@@ -825,9 +825,9 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
                 DataRecorderReply::Status
             }
             [1, 4, value, ..] => {
-                if let Some(decimation) = NonZeroU8::new(*value) {
-                    self.records.set_decimation(decimation);
-                }
+                // A zero control value explicitly selects every sample, disabling auto mode.
+                self.records
+                    .set_decimation(NonZeroU8::new(*value).unwrap_or(NonZeroU8::MIN));
                 DataRecorderReply::Status
             }
             [1, 0, ..] | [1, _, _, ..] => DataRecorderReply::Status,
@@ -1192,6 +1192,12 @@ mod tests {
             DataRecorderReply::Status
         );
         assert!(recorder.flags().contains(DataRecorderFlags::RECORDING));
+
+        let before = recorder;
+        for payload in [&[][..], &[2], &[1, 1], &[1, 255], &[2, 2], &[2, 2, 0, 0, 0]] {
+            assert_eq!(recorder.handle_request(payload), DataRecorderReply::None);
+            assert_eq!(recorder, before);
+        }
 
         assert!(recorder.sample([0, 0, 0, 0]));
         assert!(recorder.sample([0, 0, 0, 0]));

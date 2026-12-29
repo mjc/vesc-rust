@@ -2853,3 +2853,37 @@ fn voltage_warning_holds_applied_angle_without_continuing_an_old_duty_ramp() {
         assert_eq!(state.runtime_board_setpoint, applied);
     }
 }
+
+#[test]
+fn disabled_cell_temperatures_preserve_bms_voltage_faults_across_restart() {
+    use vescpkg_rs::BmsFaults;
+
+    let _firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut config = default_float_out_boy_config_bytes();
+    config[271] = 1;
+    config[278] = 0;
+    config[279] = 5;
+    config[281] = 0; // A user-written configuration clears the defaults flag.
+    assert!(state.store_serialized_config(&config));
+    let mut restarted =
+        FloatOutBoyPackageState::from_persisted_config(FloatOutBoyAllDataPayloads::default());
+    assert_eq!(restarted.serialized_config(), &config);
+    record_bms_sample(
+        &mut restarted,
+        Voltage::from_volts(2.5),
+        Voltage::from_volts(4.5),
+        BmsTemperature::from_degrees_celsius(-10),
+        BmsTemperature::from_degrees_celsius(55),
+        BmsTemperature::from_degrees_celsius(22),
+        VescSeconds::ZERO,
+    );
+    restarted.refresh_bms_runtime_state(SystemInstant::from_ticks(0));
+    assert_eq!(
+        restarted.bms_faults_for_test(),
+        BmsFaults::CELL_BALANCE | BmsFaults::CELL_UNDER_VOLTAGE | BmsFaults::CELL_OVER_VOLTAGE
+    );
+
+    config[278] = 4;
+    assert!(!restarted.store_serialized_config(&config));
+}

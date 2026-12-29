@@ -1,6 +1,6 @@
 use super::FloatOutBoyCustomConfig;
 use crate::FloatOutBoyPackage;
-use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_XML};
+use crate::config::FLOAT_OUT_BOY_CONFIG_LEN;
 use crate::package::FloatOutBoyPackageState;
 use crate::package::test_support::{
     FloatOutBoyConfigTestBytes, default_float_out_boy_config_bytes, editable_config_from_state,
@@ -39,12 +39,22 @@ fn set_config_direct(
 
 #[test]
 fn custom_config_xml_callback_returns_float_out_boy_settings_blob() {
-    let bytes = FloatOutBoyCustomConfig::config_xml();
+    use std::io::Read;
 
-    assert_eq!(bytes.as_bytes().len(), FLOAT_OUT_BOY_CONFIG_XML.len());
+    let expected = include_bytes!("../../../conf/settings.xml");
+    let bytes = FloatOutBoyCustomConfig::config_xml();
+    let (size, compressed) = bytes.as_bytes().split_at(4);
     assert_eq!(
-        &bytes.as_bytes()[..6],
-        &[0x00, 0x05, 0xb6, 0xba, 0x78, 0xda]
+        u32::from_be_bytes(size.try_into().unwrap()) as usize,
+        expected.len()
+    );
+    let mut decoded = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed)
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert!(
+        decoded.as_slice() == expected,
+        "served settings differ from settings.xml"
     );
 }
 

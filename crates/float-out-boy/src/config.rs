@@ -20,7 +20,7 @@ use vescpkg_rs::{
     MahonyPitchGain, MahonyRollGain, MotorCurrent, MotorCurrentLimit, PidScale, RateCurrentGain,
     Ratio, Rpm, SampleRate, Speed, VescSeconds, Voltage,
 };
-use vescpkg_rs::{BmsTemperature, BmsThresholds};
+use vescpkg_rs::{BmsTemperature, BmsThresholds, BmsThresholdsError};
 use vescpkg_rs::{
     CustomConfigCursor, CustomConfigEditor, CustomConfigImage, SmoothSetpointConfig, VescConfig,
     WireByte,
@@ -31,13 +31,11 @@ mod handtest_safety;
 
 pub(crate) use flywheel::FloatOutBoyFlywheelConfig;
 
-// Pinned Refloat cutoff generated custom-config XML blob. The checked source is
-// `conf/settings.xml`; upstream generates the equivalent data from that file via
-// `third_party/float-out-boy/src/Makefile:28-31` and exposes `data_float_out_boy_config_` through `get_cfg_xml` at
-// `third_party/float-out-boy/src/main.c:2388-2396`.
+const CONFIG_XML_LEN: usize = include_bytes!(concat!(env!("OUT_DIR"), "/settings.dat")).len();
 vescpkg_rs::firmware_section_static!(
     ".text.float_out_boy_config_xml",
-    pub(crate) static FLOAT_OUT_BOY_CONFIG_XML: [u8; 28_075] = *include_bytes!("conf/float_out_boy_config.dat")
+    pub(crate) static FLOAT_OUT_BOY_CONFIG_XML: [u8; CONFIG_XML_LEN] =
+        *include_bytes!(concat!(env!("OUT_DIR"), "/settings.dat"))
 );
 
 // Pinned Refloat cutoff generated serialized default custom config. Upstream
@@ -86,6 +84,10 @@ fn wire_speed_kph(value: WireByte) -> Speed {
 
 fn wire_angle_deg(value: WireByte) -> Angle {
     value.scaled(1.0, 0.0, Angle::from_degrees)
+}
+
+fn wire_led_pin(value: WireByte) -> FloatOutBoyLedPin {
+    FloatOutBoyLedPin::try_from(value.as_u8()).unwrap_or(FloatOutBoyLedPin::B6)
 }
 
 fn wire_led_mode(value: WireByte) -> FloatOutBoyLedMode {
@@ -196,6 +198,8 @@ pub(crate) struct FloatOutBoyCoreSchema {
     speed_pushback_threshold: Speed,
     #[vesc_config(offset = 232, wire_byte, map = wire_led_mode)]
     hardware_led_mode: FloatOutBoyLedMode,
+    #[vesc_config(offset = 233, wire_byte, map = wire_led_pin)]
+    hardware_led_pin: FloatOutBoyLedPin,
 }
 
 impl Default for FloatOutBoyConfigImage {
@@ -251,16 +255,7 @@ impl FloatOutBoyConfigImage {
             && haptic.duty_frequency().as_hertz() > 0.0
             && haptic.error_frequency().as_hertz() > 0.0
             && haptic.vibrate_frequency().as_hertz() > 0.0
-            && (!bms.enabled()
-                || BmsThresholds::try_new(
-                    bms.cell_low_voltage(),
-                    bms.cell_high_voltage(),
-                    bms.cell_balance_voltage(),
-                    bms.cell_low_temperature(),
-                    bms.cell_high_temperature(),
-                    bms.bms_high_temperature(),
-                )
-                .is_ok())
+            && (!bms.enabled() || bms.try_thresholds().is_ok())
     }
 
     pub(crate) fn copy_from_bytes(&mut self, bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
@@ -606,15 +601,26 @@ impl FloatOutBoyBmsConfig<'_> {
     }
 
     pub(crate) fn thresholds(self) -> BmsThresholds {
+        self.try_thresholds().unwrap_or(BmsThresholds::DEFAULT)
+    }
+
+    fn try_thresholds(self) -> Result<BmsThresholds, BmsThresholdsError> {
+        // Refloat disables both cell temperature checks at zero. Keep the saved
+        // low limit intact for re-enabling them, but omit it from range validation.
+        let high = self.cell_high_temperature();
+        let low = if high == BmsTemperature::from_degrees_celsius(0) {
+            high
+        } else {
+            self.cell_low_temperature()
+        };
         BmsThresholds::try_new(
             self.cell_low_voltage(),
             self.cell_high_voltage(),
             self.cell_balance_voltage(),
-            self.cell_low_temperature(),
-            self.cell_high_temperature(),
+            low,
+            high,
             self.bms_high_temperature(),
         )
-        .unwrap_or(BmsThresholds::DEFAULT)
     }
 }
 

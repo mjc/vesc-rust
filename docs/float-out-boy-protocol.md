@@ -2,9 +2,9 @@
 
 This is the wire reference for clients talking to the Float Out Boy package.
 The implementation source of truth is
-[`FloatOutBoyAppDataCommand`](../crates/float-out-boy/src/domain/app_data.rs)
+[`FloatOutBoyAppDataCommand`](../crates/float-out-boy/src/protocol/app_data.rs)
 and the package dispatch in
-[`state.rs`](../crates/float-out-boy/src/package/state.rs).
+[`callbacks.rs`](../crates/float-out-boy/src/package/callbacks.rs).
 
 Every request begins with package ID `101`, followed by a command byte and its
 payload:
@@ -18,6 +18,11 @@ Float16 codec unless a command 33 request selects Float32. A packet with the
 wrong package ID, an unknown command, or a truncated required block is ignored.
 Trailing bytes are accepted where the command parser explicitly treats a
 payload as extensible.
+
+`Lock` and `HandTest` read the first payload byte and ignore trailing bytes.
+A nonzero byte locks the board or enables hand-test mode. Zero unlocks it or
+leaves hand-test mode. If the byte is missing, the package logs the packet
+length and returns without accessing board state or EEPROM.
 
 ## Command IDs
 
@@ -69,6 +74,9 @@ failure.
 - `[101, 0]` requests the five-byte legacy info response.
 - `[101, 0, 2, flags]` requests the 60-byte version 2 response. Unknown
   requested versions use the version 2 shape with request flags cleared.
+  Bytes 47 through 50 carry the first four bytes of the Float Out Boy build
+  commit, or zero when the build has no Git revision. The package description
+  shows the same revision alongside the package version.
 - `[101, 1]` returns the fixed legacy realtime packet.
 - `[101, 10, mode]` returns legacy all-data mode `1` through `4`. Higher mode
   numbers include every earlier extension block.
@@ -246,8 +254,8 @@ followed by the two four-byte selection masks.
 Recorder storage is optional. Before exposing it, the SDK validates the
 firmware descriptor magic, major version `1`, minimum minor version `1`, word
 alignment, nonzero size, overflow, and containment in the reserved recorder
-RAM range. Without a valid descriptor, status remains available but header and
-data requests intentionally receive no response.
+RAM range. Without a valid descriptor, the package logs that recording is
+unavailable and sends no recorder replies, including status.
 
 All requests use command `41`:
 
@@ -257,7 +265,7 @@ All requests use command `41`:
 | `[1, 1, value]` | Stop (`0`) or start (`>0`) | Status |
 | `[1, 2, value]` | Set autostart | Status |
 | `[1, 3, value]` | Set autostop | Status |
-| `[1, 4, value]` | Set decimation; zero normalizes to one | Status |
+| `[1, 4, value]` | Set manual decimation (zero selects every sample) | Status |
 | `[2, 1]` | Stop recording and request header | Command `42` |
 | `[2, 2, offset:u32]` | Request samples starting at offset | Command `43` |
 

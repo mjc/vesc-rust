@@ -52,6 +52,7 @@ pub(super) type FloatOutBoyDataRecorder = DataRecorder<DataRecorderStorage, SAMP
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) enum DataRecorderReplySnapshot {
+    Unsupported,
     None,
     Status(DataRecorderStatusResponse),
     Header { count: u32 },
@@ -59,12 +60,34 @@ pub(in crate::package) enum DataRecorderReplySnapshot {
 }
 
 impl DataRecorderReplySnapshot {
+    #[inline(never)]
+    pub(in crate::package) fn log_rejection(
+        self,
+        effects: &vescpkg_rs::FirmwareEffects,
+        payload: &[u8],
+    ) {
+        let mut log = vescpkg_rs::FirmwareLog::<64>::new();
+        match (self, payload) {
+            (Self::Unsupported, _) => log.write_bytes(b"Data Record not supported."),
+            (_, [] | [_]) => log.write_bytes(b"Data Record request missing data."),
+            (_, [1, 1..=u8::MAX]) => {
+                log.write_bytes(b"Data Record request missing value, length: 2");
+            }
+            (_, [2, 2, ..]) if payload.len() < 6 => {
+                log.write_bytes(b"Data Record request missing offset, length: ");
+                log.write_u32(u32::try_from(payload.len()).unwrap_or(u32::MAX));
+            }
+            _ => return,
+        }
+        let _ = log.flush(effects);
+    }
+
     pub(in crate::package) fn write_to(
         self,
         response: &mut [u8; DATA_RESPONSE_CAPACITY],
     ) -> Option<usize> {
         match self {
-            Self::None => None,
+            Self::Unsupported | Self::None => None,
             Self::Status(status) => status.encode(response),
             Self::Header { count } => {
                 response[..HEADER_RESPONSE_LEN].copy_from_slice(&DATA_RECORD_HEADER_BYTES);
@@ -174,7 +197,7 @@ impl FloatOutBoyPackageState {
         data_buffer: &mut [u8],
     ) -> DataRecorderReplySnapshot {
         if !self.data_recorder.has_capability() {
-            return DataRecorderReplySnapshot::None;
+            return DataRecorderReplySnapshot::Unsupported;
         }
         #[cfg(test)]
         let reported_capacity = Some(TEST_SAMPLE_CAPACITY);

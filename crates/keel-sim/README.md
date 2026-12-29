@@ -296,7 +296,7 @@ Keep exits visible. Check `samples` against `expected_samples` before comparing 
 
 ## Check the Refloat adapter
 
-The reference is [lukash/refloat on main](https://github.com/lukash/refloat/commit/e96ddab412de8877c79242260a925b3832b95813) at `e96ddab412de8877c79242260a925b3832b95813`. The level loop uses the upstream integral limit of 30 and a fixed 500 Hz IMU rate for this experiment. Refloat tracks the IMU rate at runtime. Its default ATR and torque tilt can change the setpoint during a ride, so this comparison isolates only level stabilization.
+The adapter uses the Refloat version pinned by the replay script. The level loop uses the upstream integral limit of 30 and a fixed 500 Hz IMU rate for this experiment. Refloat tracks the IMU rate at runtime. Its default ATR and torque tilt can change the setpoint during a ride, so this comparison isolates only level stabilization.
 
 Rust tests use recorded vectors. To replay the full simulation against upstream C on macOS, set `REFLOAT` to a local Git repository containing the pinned commit. Run from the workspace root with Git, Clang and Python 3.12 or newer.
 

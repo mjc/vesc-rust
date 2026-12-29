@@ -165,6 +165,31 @@ fn recorder_auto_decimation_tracks_live_rate_until_manually_overridden() {
 }
 
 #[test]
+fn zero_decimation_selects_every_sample_even_after_rate_changes() {
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    state.configure_data_recorder_sample_rate(SampleRate::from_hertz(48.0));
+    let (_, manual) = handle(
+        &mut state,
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 4, 0]),
+    );
+    assert_eq!(manual, [vec![101, 41, 1, 0b110, 1, 0, 50]]);
+    state.configure_data_recorder_sample_rate(SampleRate::from_hertz(24.0));
+    let (_, started) = handle(
+        &mut state,
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[1, 1, 1]),
+    );
+    assert_eq!(started, [vec![101, 41, 1, 0b111, 1, 0, 100]]);
+    for tick in 1..=2 {
+        state.sample_data_recorder(SystemInstant::from_ticks(tick));
+    }
+    let (_, header) = handle(
+        &mut state,
+        &request(FloatOutBoyAppDataCommand::DataRecord, &[2, 1]),
+    );
+    assert_eq!(header[0][2..6], 2_u32.to_be_bytes());
+}
+
+#[test]
 fn recorder_decimation_records_only_every_nth_sample_and_start_resets_the_counter() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let _ = handle(

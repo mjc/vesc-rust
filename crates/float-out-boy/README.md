@@ -5,7 +5,7 @@
   <img align="right" src="package/resources/icon_light.svg" width="112" height="112" alt="A one-wheeled board with a pink-streaked emo fringe">
 </picture>
 
-Float Out Boy is an unofficial Rust port of [Refloat](https://github.com/lukash/refloat), built as a real-world example of the `vescpkg-rs` SDK and `cargo-vescpkg` packaging flow.
+Float Out Boy is an unofficial Rust port of Refloat, built as a real-world example of the `vescpkg-rs` SDK and `cargo-vescpkg` packaging flow.
 
 The port has a different name on purpose. It follows Refloat's behavior and package design, but it is a separate implementation; retaining the Refloat name would create confusion around releases, bugs, and support.
 
@@ -54,7 +54,12 @@ above.
 
 ## Protocol compatibility
 
-The legacy realtime and all-data commands remain implemented for existing clients. New integrations should use the mask-selected realtime command; the package AppUI uses the internal realtime path and recorder protocol from the pinned cutoff.
+The AppUI writes `1.3.2` to exported tunes for migration compatibility.
+The package and its `Info` response use Float Out Boy’s own version, `0.1.0`.
+
+Use the mask-selected realtime command for new integrations. The AppUI uses
+the internal realtime and recorder commands. Legacy realtime and all-data
+commands remain available for existing clients.
 
 See the [app-data protocol](../../docs/float-out-boy-protocol.md) for client
 wire formats and the
@@ -67,11 +72,6 @@ maintainer-facing control, timing, and persistence boundaries.
 - `package/` contains the QML, LispBM, and rider-facing package assets.
 - [`package/README.md`](package/README.md) contains installation, safety, and configuration guidance shown with the packaged application.
 
-## Upstream lineage
+## Credits
 
 Refloat is authored by Lukáš Hrázký and builds on the original Float package by Mitch Lustig, Dado Mista, and Nico Aleman.
-
-- [Refloat source](https://github.com/lukash/refloat)
-- [Refloat releases](https://github.com/lukash/refloat/releases)
-- [Refloat 1.2 release notes](https://pev.dev/t/refloat-version-1-2/2795)
-- [Refloat 1.3 release notes](https://pev.dev/t/refloat-version-1-3/2995)

@@ -526,6 +526,11 @@ fn refloat_main_loop_timing_uses_system_ticks_and_compensates_work() {
         timing.sleep_after_work(VescSeconds::from_seconds(0.000_31)),
         Duration::from_micros(900),
     );
+    // Refloat rounds 2.5 ticks of work up to 3, even when the lower tick is even.
+    assert_eq!(
+        timing.sleep_after_work(VescSeconds::from_seconds(0.000_25)),
+        Duration::from_micros(900),
+    );
 }
 
 #[test]
@@ -1443,4 +1448,48 @@ fn ocv_startup_probe_bounds_transient_and_unmatched_retries_before_unsupported()
     state.mark_ocv_parked_save_needed();
     assert!(!state.ocv_startup_probe_due(t_later));
     assert_eq!(state.parked_ocv_action_ready(t_later), None);
+}
+
+#[test]
+fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
+    use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
+
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut config = default_float_out_boy_config_bytes();
+    config[232] = FloatOutBoyLedMode::Internal.id();
+    config[233] = FloatOutBoyLedPin::B6.id();
+    config[248] = 1;
+    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
+        .unwrap();
+    fw.clear_digital_writes();
+    let mut worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    pkg.with_state_mut(|state| {
+        state.apply_pending_internal_led_refresh();
+        assert!(state.internal_leds_operational());
+    })
+    .unwrap();
+    for enabled in [1, 0, 1] {
+        config[248] = enabled;
+        pkg.with_state_mut(|state| {
+            assert!(state.store_serialized_config(&config));
+            state.force_beeper_on();
+        })
+        .unwrap();
+        fw.advance_us(2_000);
+        assert!(worker.step().is_some());
+        assert_eq!(fw.last_digital_write(), None);
+    }
+    config[232] = FloatOutBoyLedMode::Off.id();
+    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(worker.step().is_some());
+    assert_eq!(fw.last_digital_write(), None);
+    pkg.with_state_mut(FloatOutBoyPackageState::apply_pending_internal_led_refresh)
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(worker.step().is_some());
+    assert!(fw.last_digital_write().is_some());
 }
