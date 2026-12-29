@@ -249,8 +249,6 @@ impl FloatOutBoyConfigImage {
     fn parse_runtime_settings(&self) -> Option<BmsConfig> {
         let balance = self.balance();
         let haptic = self.haptic();
-        let bms = self.bms();
-        let bms_config = bms.validated_monitoring_config()?;
         ((0.01..=4.0).contains(&balance.atr_filter_time_constant().as_seconds())
             && Self::INPUT_TILT_DEADBAND_FIELD
                 .read(self.inner())
@@ -266,7 +264,8 @@ impl FloatOutBoyConfigImage {
             && haptic.duty_frequency().as_hertz() > 0.0
             && haptic.error_frequency().as_hertz() > 0.0
             && haptic.vibrate_frequency().as_hertz() > 0.0)
-            .then_some(bms_config)
+            .then_some(())?;
+        self.bms().validated_monitoring_config()
     }
 
     #[cfg(test)]

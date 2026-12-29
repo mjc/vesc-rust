@@ -164,21 +164,33 @@ fn handle_lock_packet(
     });
     if let Some(read_token) = token {
         let mut loaded = context.with_effects(super::state::load_persisted_config);
-        let (applied, write_token) = context.with_state_mut(|state| {
-            let applied = state.apply_lock_from_persisted(&mut loaded, *disabled != 0, now());
-            state.finish_config_eeprom_read(read_token);
-            let write_token = if applied {
-                state.begin_pending_config_write()
-            } else {
-                None
-            };
-            (applied, write_token)
-        });
-        if applied {
-            super::custom_config::finish_config_change(context, write_token, now);
-        }
+        apply_lock_change(context, &mut loaded, read_token, *disabled != 0, now);
     }
     true
+}
+
+// Allocate the pending write only after the EEPROM read buffer is gone.
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn apply_lock_change(
+    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    loaded: &mut super::state::FloatOutBoyPersistedConfig,
+    read_token: vescpkg_rs::ReadToken,
+    disabled: bool,
+    now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
+) {
+    let (applied, write_token) = context.with_state_mut(|state| {
+        let applied = state.apply_lock_from_persisted(loaded, disabled, now());
+        state.finish_config_eeprom_read(read_token);
+        let write_token = if applied {
+            state.begin_pending_config_write()
+        } else {
+            None
+        };
+        (applied, write_token)
+    });
+    if applied {
+        super::custom_config::finish_config_change(context, write_token, now);
+    }
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
