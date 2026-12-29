@@ -408,17 +408,19 @@ pub struct ImuRollPitch {
 #[must_use]
 pub fn decode_imu_roll_pitch(payload: &[u8]) -> Option<ImuRollPitch> {
     let (reply, tail) = payload.split_first_chunk::<11>()?;
-    let [cmd, hi, lo, r0, r1, r2, r3, p0, p1, p2, p3] = *reply;
-    if [cmd, hi, lo] != IMU_ROLL_PITCH_REQUEST {
+    let (header, rest) = reply.split_first_chunk::<3>()?;
+    if *header != IMU_ROLL_PITCH_REQUEST {
         return None;
     }
-    let roll_degrees = radians_bits_to_degrees(u32::from_be_bytes([r0, r1, r2, r3]))?;
-    let pitch_degrees = radians_bits_to_degrees(u32::from_be_bytes([p0, p1, p2, p3]))?;
     let controller_id = match tail {
         [] => None,
         [id] => Some(*id),
         _ => return None,
     };
+    let (roll_bytes, rest) = rest.split_first_chunk::<4>()?;
+    let pitch_bytes = rest.first_chunk::<4>()?;
+    let roll_degrees = radians_bits_to_degrees(u32::from_be_bytes(*roll_bytes))?;
+    let pitch_degrees = radians_bits_to_degrees(u32::from_be_bytes(*pitch_bytes))?;
     Some(ImuRollPitch {
         roll_degrees,
         pitch_degrees,
