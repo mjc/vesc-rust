@@ -1689,54 +1689,67 @@ fn store_serialized_config_persists_for_restart_like_float_out_boy_set_cfg() {
 
 #[test]
 fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
-    let _firmware = FirmwareTest::new();
+    let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut owner = super::FloatOutBoyInternalLedOwner::new();
     let mut bytes = default_float_out_boy_config_bytes();
 
-    assert!(!state.has_internal_led_runtime_for_test());
+    assert!(!owner.has_runtime_for_test());
     bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
     assert!(state.store_serialized_config(&bytes));
-    assert!(!state.has_internal_led_runtime_for_test());
-    state.apply_pending_internal_led_refresh();
-    assert!(state.has_internal_led_runtime_for_test());
+    assert!(!owner.has_runtime_for_test());
+    assert!(state.internal_led_refresh_pending_for_test());
+    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(0));
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_step(outcome);
+    assert!(owner.has_runtime_for_test());
 
     bytes[232] = crate::leds::FloatOutBoyLedMode::Off.id();
     assert!(state.store_serialized_config(&bytes));
-    assert!(state.has_internal_led_runtime_for_test());
-    state.apply_pending_internal_led_refresh();
-    assert!(!state.has_internal_led_runtime_for_test());
+    assert!(owner.has_runtime_for_test());
+    assert!(state.internal_led_refresh_pending_for_test());
+    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(1));
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.001, |_| {});
+    state.finish_internal_led_step(outcome);
+    assert!(!owner.has_runtime_for_test());
 }
 
 #[test]
 fn failed_internal_led_teardown_retains_runtime_for_retry() {
-    let _firmware = FirmwareTest::new();
+    let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut owner = super::FloatOutBoyInternalLedOwner::new();
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
     assert!(state.store_serialized_config(&bytes));
-    state.apply_pending_internal_led_refresh();
+    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(0));
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_step(outcome);
 
-    assert!(!state.destroy_internal_leds_with(|_| false));
-    assert!(state.has_internal_led_runtime_for_test());
-    assert!(!state.internal_leds_operational());
+    assert!(!owner.close_with(|_| false));
+    assert!(owner.has_runtime_for_test());
+    assert!(!owner.is_operational());
 
-    assert!(state.destroy_internal_leds_with(|_| true));
-    assert!(!state.has_internal_led_runtime_for_test());
+    assert!(owner.close_with(|_| true));
+    assert!(!owner.has_runtime_for_test());
 }
 
 #[test]
 fn storing_internal_led_config_while_both_footpads_are_pressed_still_sets_up() {
-    let _firmware = FirmwareTest::new();
+    let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
     ));
+    let mut owner = super::FloatOutBoyInternalLedOwner::new();
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
 
     assert!(state.store_serialized_config(&bytes));
-    state.apply_pending_internal_led_refresh();
-    assert!(state.has_internal_led_runtime_for_test());
+    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(0));
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_step(outcome);
+    assert!(owner.has_runtime_for_test());
     assert!(state.internal_leds_operational());
 }
 
@@ -1744,13 +1757,14 @@ fn storing_internal_led_config_while_both_footpads_are_pressed_still_sets_up() {
 fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_both_are_pressed() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut owner = super::FloatOutBoyInternalLedOwner::new();
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
     state.serialized_config = editable_config_from_bytes(&bytes);
 
     state.configure_loaded_config_on_main_thread();
 
-    assert!(!state.has_internal_led_runtime_for_test());
+    assert!(!owner.has_runtime_for_test());
 
     state.setup_loaded_led_hardware_after_threads(
         vescpkg_rs::AdcVoltage::new(vescpkg_rs::Voltage::from_volts(3.0)),
@@ -1761,14 +1775,14 @@ fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_bot
         state.all_data_payloads().footpad().state(),
         crate::FloatOutBoyFootpadState::Both,
     );
-    assert!(!state.has_internal_led_runtime_for_test());
+    assert!(!owner.has_runtime_for_test());
     assert!(state.internal_led_refresh_pending_for_test());
 
-    let mut tick = state.prepare_internal_led_tick(vescpkg_rs::SystemInstant::from_ticks(0));
-    tick.run(&firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_tick(tick);
+    let snapshot = state.take_internal_led_step(vescpkg_rs::SystemInstant::from_ticks(0));
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_step(outcome);
 
-    assert!(state.has_internal_led_runtime_for_test());
+    assert!(owner.has_runtime_for_test());
     assert!(state.internal_leds_operational());
 }
 

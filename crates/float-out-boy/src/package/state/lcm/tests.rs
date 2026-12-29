@@ -270,14 +270,15 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
     let mut config = state.serialized_config.as_bytes().to_vec();
     config[232] = crate::leds::FloatOutBoyLedMode::Both.id();
     assert!(state.store_serialized_config(&config));
-    let mut tick = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
+    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
+    let snapshot = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
         &mut state,
         vescpkg_rs::SystemInstant::from_ticks(0),
     );
-    tick.run(&firmware.telemetry(), 1.0, |_| {});
-    state.finish_internal_led_tick(tick);
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0, |_| {});
+    state.finish_internal_led_step(outcome);
     assert!(!state.aux_backup_due(vescpkg_rs::OdometerMeters::from_meters(0)));
-    let before = state.internal_led_renderer_for_test().unwrap();
+    let before = owner.renderer_for_test().unwrap();
 
     dispatch(
         &mut state,
@@ -293,7 +294,7 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
         ],
     );
 
-    assert_eq!(state.internal_led_renderer_for_test(), Some(before));
+    assert_eq!(owner.renderer_for_test(), Some(before));
 }
 
 #[test]

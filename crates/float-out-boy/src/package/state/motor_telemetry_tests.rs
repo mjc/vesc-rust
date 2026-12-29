@@ -254,12 +254,13 @@ fn auxiliary_tick_refreshes_only_motor_config_after_strict_half_second() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let initial_electrical_speed = state.all_data_payloads.electrical_speed();
     state.initialize_aux_odometer(OdometerMeters::from_meters(0));
-    let mut tick = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
+    let mut owner = super::FloatOutBoyInternalLedOwner::new();
+    let snapshot = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
         &mut state,
         SystemInstant::from_ticks(5_000),
     );
-    tick.run(&firmware.telemetry(), 0.5, |_| {});
-    state.finish_internal_led_tick(tick);
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.5, |_| {});
+    state.finish_internal_led_step(outcome);
     assert!(!state.aux_backup_due(OdometerMeters::from_meters(0)));
     assert!(!state.aux_motor_config_refresh_due(SystemInstant::from_ticks(5_000)));
     assert_eq!(
@@ -267,12 +268,12 @@ fn auxiliary_tick_refreshes_only_motor_config_after_strict_half_second() {
         MotorCurrentLimit::new(Current::ZERO)
     );
 
-    let mut tick = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
+    let snapshot = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
         &mut state,
         SystemInstant::from_ticks(5_001),
     );
-    tick.run(&firmware.telemetry(), 0.501, |_| {});
-    state.finish_internal_led_tick(tick);
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.501, |_| {});
+    state.finish_internal_led_step(outcome);
     assert!(!state.aux_backup_due(OdometerMeters::from_meters(0)));
     let now = SystemInstant::from_ticks(5_001);
     assert!(state.aux_motor_config_refresh_due(now));

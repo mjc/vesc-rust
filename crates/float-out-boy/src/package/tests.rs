@@ -1,5 +1,5 @@
 use super::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
-use super::{FloatOutBoyPackageState, start, stop, stop_with};
+use super::{FloatOutBoyPackageState, start, stop};
 use crate::{
     package::test_support::default_float_out_boy_config_bytes, protocol::FloatOutBoyAllDataPayloads,
 };
@@ -89,33 +89,30 @@ fn firmware_test_starts_and_steps_float_out_boy_workers_and_callbacks() {
 }
 
 #[test]
-fn stop_tears_down_internal_led_runtime() {
-    let _firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+fn stop_drops_state_because_aux_worker_owns_internal_led_runtime() {
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
     let mut config = default_float_out_boy_config_bytes();
     config[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
-    assert!(state.store_serialized_config(&config));
-    state.apply_pending_internal_led_refresh();
-    assert!(state.internal_leds_operational());
+    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
+        .expect("package state");
+    {
+        let _main = pkg
+            .worker::<FloatOutBoyMainWorker>()
+            .expect("FOB main worker");
+        let mut aux = pkg
+            .worker::<FloatOutBoyAuxWorker>()
+            .expect("FOB aux worker");
+        assert!(aux.step().is_some());
+        pkg.with_state(|state| assert!(state.internal_leds_operational()))
+            .expect("package state");
+    }
 
-    assert_eq!(stop(&mut state), vescpkg_rs::PackageStopDisposition::Drop,);
-
-    assert!(!state.internal_leds_operational());
-}
-
-#[test]
-fn stop_retains_state_when_internal_led_dma_cannot_quiesce() {
-    let _firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut config = default_float_out_boy_config_bytes();
-    config[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
     assert!(state.store_serialized_config(&config));
-    state.apply_pending_internal_led_refresh();
-
-    let disposition = stop_with(&mut state, |state| {
-        state.destroy_internal_leds_with(|_| false)
-    });
-
-    assert_eq!(disposition, vescpkg_rs::PackageStopDisposition::Retain,);
-    assert!(!state.internal_leds_operational());
+    assert_eq!(stop(&mut state), vescpkg_rs::PackageStopDisposition::Drop);
+    assert!(pkg.stop());
 }

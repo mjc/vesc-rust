@@ -44,6 +44,6 @@ pub(super) fn refresh_leds(state: &mut FloatOutBoyPackageState) {
 pub(super) fn refresh_led_effects(state: &mut FloatOutBoyPackageState) {
     if let Some((_, config)) = state.effective_led_config() {
         state.lcm.configure(&config);
-        state.update_internal_led_config(&config);
+        state.mark_internal_led_effects_dirty();
     }
 }

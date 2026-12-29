@@ -22,19 +22,8 @@ pub use self::state::FloatOutBoyPackageState;
 #[cfg(test)]
 pub(crate) use self::state::bms_runtime::REFLOAT_BMS_POLICY;
 pub(crate) fn stop(state: &mut FloatOutBoyPackageState) -> vescpkg_rs::PackageStopDisposition {
-    stop_with(state, FloatOutBoyPackageState::destroy_internal_leds)
-}
-
-fn stop_with(
-    state: &mut FloatOutBoyPackageState,
-    destroy_internal_leds: impl FnOnce(&mut FloatOutBoyPackageState) -> bool,
-) -> vescpkg_rs::PackageStopDisposition {
     state.stop_data_recorder();
-    if destroy_internal_leds(state) {
-        vescpkg_rs::PackageStopDisposition::Drop
-    } else {
-        vescpkg_rs::PackageStopDisposition::Retain
-    }
+    vescpkg_rs::PackageStopDisposition::Drop
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]

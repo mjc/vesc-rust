@@ -793,7 +793,7 @@ fn flywheel_konami_uses_the_current_imu_pitch_like_float_out_boy() {
 
 #[test]
 fn headlight_konami_actions_are_temporary_and_start_confirmation() {
-    let _firmware = FirmwareTest::new();
+    let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(ready_at(Angle::ZERO, Angle::ZERO));
     set_footpad(&mut state, FloatOutBoyFootpadState::None);
     let mut config = state.serialized_config.as_bytes().to_vec();
@@ -825,7 +825,10 @@ fn headlight_konami_actions_are_temporary_and_start_confirmation() {
         state.internal_led_confirmation_start_for_test(),
         Some(0.7505)
     );
-    state.apply_pending_internal_led_refresh();
+    let mut owner = super::FloatOutBoyInternalLedOwner::new();
+    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(7_505));
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.7505, |_| {});
+    state.finish_internal_led_step(outcome);
 
     for (index, footpad) in [
         FloatOutBoyFootpadState::Left,

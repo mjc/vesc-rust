@@ -640,10 +640,11 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
         FloatOutBoyPackageState::from_persisted_config(FloatOutBoyAllDataPayloads::default());
     assert!(has_leds(&mut restarted));
     assert!(has_leds(&mut state));
-    let mut tick = state.prepare_internal_led_tick(SystemInstant::from_ticks(42));
+    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
+    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(42));
     assert!(has_leds(&mut state));
-    tick.run(&firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_tick(tick);
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_step(outcome);
     assert!(has_leds(&mut state));
 
     config[232] = FloatOutBoyLedMode::Off.id();

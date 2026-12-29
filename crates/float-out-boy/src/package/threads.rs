@@ -111,11 +111,11 @@ fn finish_float_out_boy_main_thread_tick(
 pub(crate) fn prepare_float_out_boy_aux_thread_tick(
     state: &mut FloatOutBoyPackageState,
     system_time_ticks: SystemInstant,
-) -> super::state::FloatOutBoyInternalLedTick {
+) -> super::state::InternalLedStepSnapshot {
     let running = state.all_data_payloads().ride_state().run_state()
         == crate::protocol::FloatOutBoyRunState::Running;
     state.check_frequency_tracking(running, system_time_ticks);
-    state.prepare_internal_led_tick(system_time_ticks)
+    state.take_internal_led_step(system_time_ticks)
 }
 
 /// Start Float Out Boy runtime threads from loader-owned package state.
@@ -435,30 +435,24 @@ fn run_aux_thread_startup(ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackage
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn run_aux_led_step(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
+    internal_leds: &mut super::state::FloatOutBoyInternalLedOwner,
     system_time_ticks: SystemInstant,
     current_time: f32,
     changed_imu_sample_rate: Option<vescpkg_rs::SampleRate>,
 ) {
-    let mut led_tick = ctx.with_state_mut(|state| {
+    let snapshot = ctx.with_state_mut(|state| {
         if let Some(rate) = changed_imu_sample_rate {
             state.recalibrate_imu_frequency(rate, system_time_ticks);
         }
         prepare_float_out_boy_aux_thread_tick(state, system_time_ticks)
     });
-    // Sample after releasing the state lock so any confirmation captured in
-    // the detached tick starts no later than the frame rendered below.
-    if let Some(tick) = led_tick.as_mut() {
-        let telemetry = ctx.firmware().telemetry();
-        tick.run(&telemetry, current_time, |_| {});
-    }
-    let _ = ctx.with_state_mut(|state| {
-        if let Some(tick) = led_tick.take() {
-            state.finish_internal_led_tick(tick);
-        }
-    });
-    // If shutdown prevented returning `led_tick` to shared state, dropping
-    // `led_tick` at scope exit tears down its `Ws2812Strip` via RAII and automatically
-    // retains the pinned DMA buffer and peripheral lease if teardown fails.
+    // Render and update WS2812 DMA outside the package state lock.
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let telemetry = ctx.firmware().telemetry();
+    let outcome = internal_leds.run_step(&snapshot, &telemetry, current_time, |_| {});
+    let _ = ctx.with_state_mut(|state| state.finish_internal_led_step(outcome));
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -567,6 +561,7 @@ fn run_aux_ocv_housekeeping(ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPacka
 fn run_aux_thread_tick(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
     last_imu_sample_rate: &mut vescpkg_rs::SampleRate,
+    internal_leds: &mut super::state::FloatOutBoyInternalLedOwner,
 ) {
     let (odometer, system_time_ticks, current_time, changed_imu_sample_rate) = {
         let firmware = ctx.firmware();
@@ -588,6 +583,7 @@ fn run_aux_thread_tick(
     };
     run_aux_led_step(
         ctx,
+        internal_leds,
         system_time_ticks,
         current_time,
         changed_imu_sample_rate,
@@ -597,6 +593,7 @@ fn run_aux_thread_tick(
 
 pub(crate) struct FloatOutBoyAuxWorker {
     last_imu_sample_rate: vescpkg_rs::SampleRate,
+    internal_leds: super::state::FloatOutBoyInternalLedOwner,
 }
 
 impl vescpkg_rs::Worker for FloatOutBoyAuxWorker {
@@ -610,11 +607,12 @@ impl vescpkg_rs::Worker for FloatOutBoyAuxWorker {
         }
         Some(Self {
             last_imu_sample_rate: ctx.firmware().settings().imu_sample_rate(),
+            internal_leds: super::state::FloatOutBoyInternalLedOwner::new(),
         })
     }
 
     fn step(&mut self, ctx: &mut vescpkg_rs::ThreadContext<Self::State>) -> Option<Duration> {
-        run_aux_thread_tick(ctx, &mut self.last_imu_sample_rate);
+        run_aux_thread_tick(ctx, &mut self.last_imu_sample_rate, &mut self.internal_leds);
         Some(Duration::from_micros(u64::from(
             FLOAT_OUT_BOY_AUX_LOOP_TIME_US,
         )))

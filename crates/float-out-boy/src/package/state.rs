@@ -87,7 +87,7 @@ use haptic_feedback::{
     HapticAudioCommand, HapticFeedbackInput, HapticFeedbackState, update_haptic_feedback,
 };
 use imu_runtime::ImuRuntimeSnapshot;
-pub(in crate::package) use internal_leds::FloatOutBoyInternalLedTick;
+pub(in crate::package) use internal_leds::{FloatOutBoyInternalLedOwner, InternalLedStepSnapshot};
 use konami::FloatOutBoyKonami;
 use lcm::LcmState;
 pub(in crate::package) use lcm::{
@@ -466,7 +466,7 @@ pub struct FloatOutBoyPackageState {
     motor_temperature: MotorTemperature,
     aux_backup: AuxBackupState,
     aux_motor_config_refresh_ticks: SystemInstant,
-    internal_leds: internal_leds::InternalLedRuntime,
+    internal_leds: internal_leds::InternalLedSharedState,
     diagnostics: TestDiagnostics,
 }
 
@@ -545,7 +545,7 @@ impl FloatOutBoyPackageState {
             motor_temperature: MotorTemperature::default(),
             aux_backup: AuxBackupState::default(),
             aux_motor_config_refresh_ticks: SystemInstant::default(),
-            internal_leds: internal_leds::InternalLedRuntime::default(),
+            internal_leds: internal_leds::InternalLedSharedState::default(),
             diagnostics: TestDiagnostics::new(),
         })
     }

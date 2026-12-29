@@ -642,9 +642,10 @@ fn aux_tick_reports_backup_due_without_running_the_firmware_effect() {
         FloatOutBoyMode::Normal,
     ));
     state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    let mut tick = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
-    tick.run(&firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_tick(tick);
+    let snapshot = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
+    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_step(outcome);
     let backup_due = state.aux_backup_due(OdometerMeters::from_meters(1_201));
 
     assert!(backup_due);
@@ -681,12 +682,13 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
         front: strip,
         ..Default::default()
     };
-    state.configure_internal_leds(hardware, config);
+    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
+    owner.configure(hardware, config);
     let mut paints = 0;
     let mut painted = [0; 4];
 
-    let mut tick = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
-    tick.run(&firmware.telemetry(), 1.0 / 30.0, |renderer| {
+    let snapshot = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0 / 30.0, |renderer| {
         paints += 1;
         painted = renderer
             .front
@@ -694,7 +696,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
             .map(|pixel| pixel.channels)
             .unwrap_or_default();
     });
-    state.finish_internal_led_tick(tick);
+    state.finish_internal_led_step(outcome);
     let backup_due = state.aux_backup_due(OdometerMeters::from_meters(0));
 
     assert!(!backup_due);
@@ -709,9 +711,10 @@ fn aux_tick_does_not_touch_backup_before_threshold() {
     state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
     let mut stores = 0;
 
-    let mut tick = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
-    tick.run(&firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_tick(tick);
+    let snapshot = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
+    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_step(outcome);
     let backup_due = state.aux_backup_due(OdometerMeters::from_meters(1_200));
     if backup_due {
         stores += 1;
@@ -730,9 +733,10 @@ fn aux_tick_retries_a_rejected_backup_without_advancing_threshold() {
     ));
     state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
 
-    let mut tick = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
-    tick.run(&firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_tick(tick);
+    let snapshot = prepare_float_out_boy_aux_thread_tick(&mut state, SystemInstant::from_ticks(0));
+    let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    state.finish_internal_led_step(outcome);
     let backup_due = state.aux_backup_due(OdometerMeters::from_meters(1_201));
     let crate::package::state::AuxHousekeepingPlan::AttemptBackup(pending) = state
         .plan_aux_housekeeping(
@@ -1465,8 +1469,9 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
         .unwrap();
     fw.clear_digital_writes();
     let mut worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
-    pkg.with_state_mut(|state| {
-        state.apply_pending_internal_led_refresh();
+    let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
+    assert!(aux.step().is_some());
+    pkg.with_state(|state| {
         assert!(state.internal_leds_operational());
     })
     .unwrap();
@@ -1487,8 +1492,7 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert_eq!(fw.last_digital_write(), None);
-    pkg.with_state_mut(FloatOutBoyPackageState::apply_pending_internal_led_refresh)
-        .unwrap();
+    assert!(aux.step().is_some());
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert!(fw.last_digital_write().is_some());
