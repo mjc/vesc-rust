@@ -194,8 +194,9 @@ The [dispatcher](../crates/float-out-boy/src/package/callbacks.rs) routes
 package ID 101. The [AppUI](../crates/float-out-boy/package/ui.qml) looks up
 field IDs with command 32 and requests realtime values with 31. Command 33
 lets a client select fields. A pitch-only request skips battery, temperature,
-trip and GNSS reads. The callback copies the package snapshot under the lock
-and encodes the reply after releasing it.
+trip and GNSS reads. The callback reads GNSS if requested, copies the package
+snapshot under the lock, then reads any requested motor and battery values
+into that copy. It encodes and sends the reply outside the lock.
 
 The [recorder](../crates/float-out-boy/src/package/state/data_recorder.rs)
 uses a separate ring buffer. The SDK checks whether a sample is due before

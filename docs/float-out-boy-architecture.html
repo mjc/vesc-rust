@@ -1309,9 +1309,9 @@
         ],
         [
           ["Client", "Send package ID 101 and a command"],
-          ["App callback", "Dispatch and parse the request"],
-          ["Firmware", "Sample requested live fields if needed"],
+          ["App callback", "Parse field masks and read GNSS if requested"],
           ["Shared state", "Copy a consistent package snapshot"],
+          ["Firmware", "Read selected motor and battery values"],
           ["App callback", "Encode and return the response"],
         ],
         [
@@ -1346,9 +1346,9 @@
         "Charger messages take a second route via command 28. Main expires stale charging status independently of the BMS sample. The loader only spawns the optional polling worker when enabled and supported.",
         "App commands 35 and 36 read the alert list and clear the fatal latch. Tuning also requests audible confirmations. B6 strip ownership affects whether the PPM pin is available for beeping.",
         "The external module uses its own app-data commands. It never needs the strip buffer. During a mode change the old strip can keep a pin reserved until driver teardown finishes.",
-        "This is the telemetry read path. Legacy readers use 1 and 10. Command 33 selects fields. Recording uses a separate ring buffer, with command 41 for control or reads and replies 42 and 43 for headers and data.",
+        "Command 33 reads GNSS before the lock and fills in requested motor and battery values after releasing it. Legacy readers use 1 and 10. Recording uses a separate ring buffer, with command 41 for control or reads and replies 42 and 43 for headers and data.",
         "The CLI is an independent reader. It checks command 31 replies and exports raw captures. The AppUI also handles custom settings, saved tunes, version conversion, alerts and recorder downloads.",
-        "The package description names the store files. The native image embeds defaults and compressed XML. The CLI, parity generator and host mocks stay on the build machine.",
+        "The package description names the store files. The native image embeds defaults, compressed XML and a palette of 256 rainbow colors generated at build time. The CLI, parity generator and host mocks stay on the build machine.",
         "Separate host tests exercise callbacks, packets, configuration and state transitions. The host LED shim uses the SDK buffer model. Only the ARM path opens a physical strip. Archive tests inspect embedded files and run QML JavaScript with VESC Tool stubs. None of these checks exercises a physical board.",
       ];
       function owners() {
@@ -2017,7 +2017,7 @@
             "Copy shared state",
             "Encode pitch",
           ],
-          "A request for live voltage or temperatures still samples those fields. GNSS stays conditional. Encoding and reply delivery happen outside the lock.",
+          "For a pitch and voltage request, the callback copies pitch under the lock, releases it, then reads voltage directly into the snapshot. It encodes and sends the reply outside the lock.",
         ],
         [
           "Startup",
