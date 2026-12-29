@@ -5,20 +5,14 @@ use super::{Current, PackageStartError, Reading, SystemInstant};
 use alloc::vec::Vec;
 use keel_core::lifecycle::RollingLimit;
 use keel_protocol::{TraceResumeReply, TraceTargetsReply};
-use vesc_protocol::buffer::saturating_trunc_f32_to_i16 as quantize;
+use vesc_protocol::buffer::{
+    saturating_round_f32_to_i16 as quantize_nearest, saturating_trunc_f32_to_i16 as quantize,
+};
 use vescpkg_rs::{Angle, FirmwareDataRecorderBuffer, FixedRecordRing, FixedRecordStorage};
 
 const CAPACITY: usize = (448 * 24) / ROW_BYTES;
 const RUNDOWN_DENSE_SAMPLES: usize = 12;
 const RUNDOWN_INTERVAL_TICKS: u32 = 200;
-
-fn quantize_nearest(value: f32) -> i16 {
-    if value.is_finite() {
-        quantize(value + 0.5_f32.copysign(value))
-    } else {
-        quantize(value)
-    }
-}
 
 #[inline(never)]
 fn encode_row(
