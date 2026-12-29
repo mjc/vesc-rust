@@ -139,7 +139,7 @@ mod firmware_str;
 pub mod gnss;
 mod lifecycle_core;
 pub mod logging;
-/// Float math entrypoints backed by Rust `libm` on package and host builds.
+/// Pure-Rust `no_std` float math entrypoints (zero `libm` dependency).
 #[cfg(feature = "math")]
 pub mod math;
 /// Allocation-free filters, slews, kinematics, and ring-index math helpers.

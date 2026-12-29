@@ -1,6 +1,6 @@
-//! Float math entrypoints for native package code.
+//! Pure-Rust, position-independent `no_std` float math entrypoints.
 //!
-//! Rust `libm` keeps package math position-independent on both firmware and host.
+//! No `libm` dependency is linked in production builds on firmware or host.
 
 #[inline]
 fn asin_poly(z: f32) -> f32 {
@@ -174,18 +174,100 @@ const PI_2_2: f32 = f32::from_bits(0x39fd_a000); // 0.0004837513 (12 exact manti
 const PI_2_3: f32 = f32::from_bits(0x33a2_2169); // 7.54979e-8
 const PI_2_4: f32 = f32::from_bits(0xa700_0000); // -1.7763568e-15
 const TRIG_MAGIC_ROUND: f32 = 12_582_912.0; // 1.5 * 2^23
-const TRIG_FAST_LIMIT: f32 = 6_433.0; // |q| <= 4095 so qf * PI_2_{1,2} are exact in f32
+const TRIG_FAST_LIMIT: f32 = 6_433.0; // |q| <= 4096 so qf * PI_2_{1,2} are exact in f32
 
-fn reduce_pi_2(x: f32) -> (u32, f32) {
-    let x = if x.abs() > TRIG_FAST_LIMIT {
-        fmod(x, core::f32::consts::TAU)
-    } else {
-        x
-    };
-    let shifted = x * INV_PI_2 + TRIG_MAGIC_ROUND;
+// 192-bit expansion of `2 / pi` = sum_i W[i] * 2^(-32 * (i + 1)).
+// Covers every finite `f32` up to `f32::MAX` with >35 guard bits remaining.
+const TWO_OVER_PI_WORDS: [u32; 6] = [
+    0xa2f9_836e,
+    0x4e44_1529,
+    0xfc27_57d1,
+    0xf534_ddc0,
+    0xdb62_9599,
+    0x3c43_9041,
+];
+
+const MASK_62: u64 = (1_u64 << 62) - 1;
+
+fn reduce_pi_2(angle: f32) -> (u32, f32) {
+    if angle.abs() > TRIG_FAST_LIMIT {
+        return reduce_pi_2_payne_hanek(angle);
+    }
+    let shifted = angle * INV_PI_2 + TRIG_MAGIC_ROUND;
     let qf = shifted - TRIG_MAGIC_ROUND;
-    let r = (((x - qf * PI_2_1) - qf * PI_2_2) - qf * PI_2_3) - qf * PI_2_4;
-    (shifted.to_bits() & 3, r)
+    let reduced = (((angle - qf * PI_2_1) - qf * PI_2_2) - qf * PI_2_3) - qf * PI_2_4;
+    (shifted.to_bits() & 3, reduced)
+}
+
+fn reduce_pi_2_payne_hanek(angle: f32) -> (u32, f32) {
+    let bits = angle.to_bits();
+    let negative = (bits >> 31) != 0;
+    let biased_exp = u32::cast_signed((bits >> 23) & 0xff);
+    let mantissa = (bits & 0x007f_ffff) | 0x0080_0000;
+    let exp2 = biased_exp - 150; // unbiased_exp - 23
+
+    let mut acc = 0_u64;
+    for (idx, &word) in TWO_OVER_PI_WORDS.iter().enumerate() {
+        let word_shift = i32::try_from(idx.saturating_add(1).saturating_mul(32)).unwrap_or(192);
+        let shift = exp2 - word_shift + 60;
+        let product = u64::from(mantissa) * u64::from(word);
+        if shift >= 62 {
+            continue;
+        }
+        if shift >= 0 {
+            let shifted = (product << i32::cast_unsigned(shift)) & MASK_62;
+            acc = acc.wrapping_add(shifted) & MASK_62;
+        } else if shift > -56 {
+            acc = acc.wrapping_add(product >> i32::cast_unsigned(-shift)) & MASK_62;
+        }
+    }
+
+    let rounded_q = acc.wrapping_add(1_u64 << 59) >> 60;
+    let frac = acc.wrapping_sub(rounded_q << 60) & MASK_62;
+    let frac_neg = (frac >> 61) != 0;
+    let mag = if frac_neg {
+        0_u64.wrapping_sub(frac) & MASK_62
+    } else {
+        frac
+    };
+    let reduced = q60_to_radians(mag, frac_neg);
+    let quadrant = u32::try_from(rounded_q & 3).unwrap_or(0);
+    if negative {
+        ((0_u32.wrapping_sub(quadrant)) & 3, -reduced)
+    } else {
+        (quadrant, reduced)
+    }
+}
+
+fn q60_to_radians(mag: u64, frac_neg: bool) -> f32 {
+    if mag == 0 {
+        return 0.0;
+    }
+    let lz = mag.leading_zeros();
+    let rshift = 40_i32 - u32::cast_signed(lz);
+    let mut unbiased_exp = 3_i32 - u32::cast_signed(lz);
+    let mut mant = if rshift > 0 {
+        let rs = i32::cast_unsigned(rshift);
+        let half = 1_u64 << (rs - 1);
+        let round_bit = (mag & half) != 0;
+        let sticky = (mag & (half - 1)) != 0;
+        let mut shifted = mag >> rs;
+        if round_bit && (sticky || (shifted & 1) != 0) {
+            shifted = shifted.wrapping_add(1);
+        }
+        if shifted >= (1_u64 << 24) {
+            shifted >>= 1;
+            unbiased_exp += 1;
+        }
+        shifted
+    } else {
+        mag << i32::cast_unsigned(-rshift)
+    };
+    mant &= 0x007f_ffff;
+    let exp_bits = i32::cast_unsigned(unbiased_exp + 127) << 23;
+    let mant_bits = u32::try_from(mant).unwrap_or(0);
+    let sign_bit = if frac_neg { 0x8000_0000_u32 } else { 0 };
+    f32::from_bits(sign_bit | exp_bits | mant_bits) * core::f32::consts::FRAC_PI_2
 }
 
 fn sin_core(r: f32) -> f32 {
@@ -217,16 +299,223 @@ pub fn cos(x: f32) -> f32 {
     }
 }
 
-/// Rounds a single-precision input down toward negative infinity.
+/// Rounds a single-precision input down toward negative infinity without `libm`.
 #[must_use]
-pub fn floor(x: f32) -> f32 {
-    libm::floorf(x)
+pub const fn floor(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff).wrapping_sub(127);
+    let biased = (bits >> 23) & 0xff;
+    if biased >= 150 {
+        // Already integral, infinity, or NaN.
+        return x;
+    }
+    if biased < 127 {
+        if bits.trailing_zeros() >= 31 {
+            return x;
+        }
+        return if (bits >> 31) != 0 { -1.0 } else { 0.0 };
+    }
+    let frac_mask = 0x007f_ffff_u32 >> exp;
+    if (bits & frac_mask) == 0 {
+        return x;
+    }
+    let adjusted = if (bits >> 31) != 0 {
+        bits.wrapping_add(frac_mask.wrapping_add(1))
+    } else {
+        bits
+    };
+    f32::from_bits(adjusted & !frac_mask)
 }
 
-/// Raises one single-precision value to a single-precision power.
+const LN2_HI: f32 = 0.693_115_23; // exact 12 mantissa bits
+const LN2_LO: f32 = 3.194_618_3e-5;
+const INV_LN2: f32 = core::f32::consts::LOG2_E;
+const EXP_LN2_HI: f32 = core::f32::consts::LN_2; // top 24 bits of ln(2)
+const EXP_LN2_LO: f32 = -1.904_654_2e-9;
+const INV_LN2_HI: f32 = core::f32::consts::LOG2_E; // top 24 bits of 1 / ln(2)
+const INV_LN2_LO: f32 = 1.925_963e-8;
+const THIRD_HI: f32 = 0.333_333_34;
+const THIRD_LO: f32 = -9.934_108e-9;
+
+#[inline]
+const fn two_sum(lhs: f32, rhs: f32) -> (f32, f32) {
+    let sum = lhs + rhs;
+    let delta = sum - lhs;
+    let err = (lhs - (sum - delta)) + (rhs - delta);
+    (sum, err)
+}
+
+#[inline]
+const fn two_prod(lhs: f32, rhs: f32) -> (f32, f32) {
+    let prod = lhs * rhs;
+    let split_lhs = 4_097.0 * lhs;
+    let lhs_hi = split_lhs - (split_lhs - lhs);
+    let lhs_lo = lhs - lhs_hi;
+    let split_rhs = 4_097.0 * rhs;
+    let rhs_hi = split_rhs - (split_rhs - rhs);
+    let rhs_lo = rhs - rhs_hi;
+    let err = (((lhs_hi * rhs_hi - prod) + lhs_hi * rhs_lo) + lhs_lo * rhs_hi) + lhs_lo * rhs_lo;
+    (prod, err)
+}
+
+#[inline]
+const fn scale_pow2(val: f32, power: i32) -> f32 {
+    if power > 126 {
+        let first = f32::from_bits(i32::cast_unsigned(power - 64 + 127) << 23);
+        let second = f32::from_bits(i32::cast_unsigned(64 + 127) << 23);
+        (val * first) * second
+    } else if power >= -126 {
+        val * f32::from_bits(i32::cast_unsigned(power + 127) << 23)
+    } else {
+        let first = f32::from_bits(i32::cast_unsigned(power + 24 + 127) << 23);
+        let second = f32::from_bits(i32::cast_unsigned(-24 + 127) << 23);
+        (val * first) * second
+    }
+}
+
+#[inline]
+fn magic_round_i32(value: f32) -> (f32, i32) {
+    let shifted = value + TRIG_MAGIC_ROUND;
+    let rounded_f32 = shifted - TRIG_MAGIC_ROUND;
+    let offset = u32::cast_signed((shifted.to_bits() & 0x007f_ffff).wrapping_sub(0x0040_0000));
+    (rounded_f32, offset)
+}
+
+fn log2_df(value: f32) -> (f32, f32) {
+    let mut bits = value.to_bits();
+    let mut biased_exp = u32::cast_signed((bits >> 23) & 0xff);
+    if biased_exp == 0 {
+        let scaled = value * 16_777_216.0; // 2^24
+        bits = scaled.to_bits();
+        biased_exp = u32::cast_signed((bits >> 23) & 0xff) - 24;
+    }
+    let mut int_exp = biased_exp - 127;
+    let mut mantissa = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    if mantissa > core::f32::consts::SQRT_2 {
+        mantissa *= 0.5;
+        int_exp += 1;
+    }
+    let (num_hi, num_lo) = two_sum(mantissa, -1.0);
+    let (den_hi, den_lo) = two_sum(mantissa, 1.0);
+    let quot0 = num_hi / den_hi;
+    let (prod_hi, prod_lo) = two_prod(quot0, den_hi);
+    let (rem_hi, mut rem_lo) = two_sum(num_hi, -prod_hi);
+    rem_lo = (rem_lo + num_lo) - prod_lo - quot0 * den_lo;
+    let quot1 = (rem_hi + rem_lo) / den_hi;
+    let (arg_hi, arg_lo) = two_sum(quot0, quot1);
+    let (sq_hi, mut sq_lo) = two_prod(arg_hi, arg_hi);
+    sq_lo += 2.0 * arg_hi * arg_lo;
+    let tail = sq_hi * (0.2 + sq_hi * (1.0 / 7.0 + sq_hi * (1.0 / 9.0 + sq_hi * (1.0 / 11.0))));
+    let (cube_hi, mut cube_lo) = two_prod(arg_hi, sq_hi);
+    cube_lo += arg_hi * sq_lo + arg_lo * sq_hi;
+    let (c3_hi, mut c3_lo) = two_prod(cube_hi, THIRD_HI);
+    c3_lo += cube_hi * THIRD_LO + cube_lo * THIRD_HI;
+    let (sum_hi, mut sum_lo) = two_sum(arg_hi, c3_hi);
+    sum_lo = (sum_lo + arg_lo) + c3_lo + cube_hi * tail;
+    let ln_hi = 2.0 * sum_hi;
+    let ln_lo = 2.0 * sum_lo;
+    let (log_hi, mut log_lo) = two_prod(ln_hi, INV_LN2_HI);
+    log_lo += ln_hi * INV_LN2_LO + ln_lo * INV_LN2_HI;
+    let exp_f32 = f32::from(i16::try_from(int_exp).unwrap_or(0));
+    let (out_hi, mut out_lo) = two_sum(exp_f32, log_hi);
+    out_lo += log_lo;
+    (out_hi, out_lo)
+}
+
+fn exp2_df(exp_hi: f32, exp_lo: f32) -> f32 {
+    if exp_hi > 129.0 {
+        return f32::INFINITY;
+    }
+    if exp_hi < -151.0 {
+        return 0.0;
+    }
+    let (kf, power) = magic_round_i32(exp_hi);
+    let (rem_hi, mut rem_lo) = two_sum(exp_hi, -kf);
+    rem_lo += exp_lo;
+    let (scaled_hi, mut scaled_lo) = two_prod(rem_hi, EXP_LN2_HI);
+    scaled_lo += rem_hi * EXP_LN2_LO + rem_lo * EXP_LN2_HI;
+    let term = scaled_hi + scaled_lo;
+    let poly = 1.0
+        + term
+            * (1.0
+                + term
+                    * (0.5
+                        + term
+                            * (1.0 / 6.0
+                                + term
+                                    * (1.0 / 24.0 + term * (1.0 / 120.0 + term * (1.0 / 720.0))))));
+    scale_pow2(poly, power)
+}
+
+fn is_odd_integer(value: f32) -> bool {
+    let bits = value.to_bits() & 0x7fff_ffff;
+    let biased = (bits >> 23) & 0xff;
+    if !(127..150).contains(&biased) {
+        return false;
+    }
+    let exp = biased.wrapping_sub(127);
+    let frac_mask = 0x007f_ffff_u32 >> exp;
+    if (bits & frac_mask) != 0 {
+        return false;
+    }
+    let one_bit = frac_mask.wrapping_add(1);
+    (bits & one_bit) != 0
+}
+
+/// Raises one single-precision value to a single-precision power without `libm`.
 #[must_use]
 pub fn pow(base: f32, exponent: f32) -> f32 {
-    libm::powf(base, exponent)
+    if exponent == 0.0 || base.to_bits() == 0x3f80_0000 {
+        return 1.0;
+    }
+    if base.is_nan() || exponent.is_nan() {
+        return f32::NAN;
+    }
+    let odd_int = is_odd_integer(exponent);
+    if exponent.is_infinite() {
+        let abs_base = base.abs();
+        if abs_base.to_bits() == 0x3f80_0000 {
+            return 1.0;
+        }
+        return if (abs_base < 1.0) == exponent.is_sign_positive() {
+            0.0
+        } else {
+            f32::INFINITY
+        };
+    }
+    if base == 0.0 {
+        let mag = if exponent.is_sign_positive() {
+            0.0
+        } else {
+            f32::INFINITY
+        };
+        return if odd_int { mag.copysign(base) } else { mag };
+    }
+    if base.is_infinite() {
+        let mag = if exponent.is_sign_positive() {
+            f32::INFINITY
+        } else {
+            0.0
+        };
+        return if base.is_sign_negative() && odd_int {
+            -mag
+        } else {
+            mag
+        };
+    }
+    let negative_result = if base.is_sign_negative() {
+        if floor(exponent).to_bits() != exponent.to_bits() {
+            return f32::NAN;
+        }
+        odd_int
+    } else {
+        false
+    };
+    let (log_hi, log_lo) = log2_df(base.abs());
+    let (prod_hi, mut prod_lo) = two_prod(log_hi, exponent);
+    prod_lo += log_lo * exponent;
+    let mag = exp2_df(prod_hi, prod_lo);
+    if negative_result { -mag } else { mag }
 }
 
 /// Computes the floating-point remainder after truncated division (`fmodf`) for
@@ -275,10 +564,25 @@ fn reduce_significand(mut value: u32, exponent: u32, divisor: u32) -> u32 {
     value.checked_sub(divisor).unwrap_or(value)
 }
 
-/// Rounds a single-precision input halfway away from zero.
+/// Rounds a single-precision input halfway away from zero without `libm`.
 #[must_use]
-pub fn round(x: f32) -> f32 {
-    libm::roundf(x)
+pub const fn round(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let biased = (bits >> 23) & 0xff;
+    if biased >= 150 {
+        return x;
+    }
+    let sign = bits & 0x8000_0000;
+    if biased < 126 {
+        return f32::from_bits(sign);
+    }
+    if biased == 126 {
+        return f32::from_bits(sign | 0x3f80_0000);
+    }
+    let exp = biased.wrapping_sub(127);
+    let half_bit = 0x0040_0000_u32 >> exp;
+    let frac_mask = 0x007f_ffff_u32 >> exp;
+    f32::from_bits(bits.wrapping_add(half_bit) & !frac_mask)
 }
 
 /// Computes sine for a single-precision input without calling `libm`.
@@ -299,16 +603,57 @@ pub fn sin(x: f32) -> f32 {
     }
 }
 
-/// Computes base-e exponential for a single-precision input.
+/// Computes base-e exponential for a single-precision input without `libm`.
 #[must_use]
 pub fn exp(x: f32) -> f32 {
-    libm::expf(x)
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    if x > 88.722_84 {
+        return f32::INFINITY;
+    }
+    if x < -103.972_08 {
+        return 0.0;
+    }
+    let (kf, power) = magic_round_i32(x * INV_LN2);
+    let rem = (x - kf * LN2_HI) - kf * LN2_LO;
+    let poly = 1.0
+        + rem
+            * (1.0
+                + rem
+                    * (0.5
+                        + rem
+                            * (1.0 / 6.0
+                                + rem
+                                    * (1.0 / 24.0
+                                        + rem
+                                            * (1.0 / 120.0
+                                                + rem * (1.0 / 720.0 + rem * (1.0 / 5_040.0)))))));
+    scale_pow2(poly, power)
 }
 
-/// Computes hyperbolic tangent for a single-precision input.
+/// Computes hyperbolic tangent for a single-precision input without `libm`.
 #[must_use]
 pub fn tanh(x: f32) -> f32 {
-    libm::tanhf(x)
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    let ax = x.abs();
+    if ax >= 9.0 {
+        return 1.0_f32.copysign(x);
+    }
+    if ax < 1.0e-3 {
+        return x;
+    }
+    let two_ax = 2.0 * ax;
+    let one_minus_e = if two_ax < 0.1 {
+        two_ax
+            * (1.0 - two_ax * (0.5 - two_ax * (1.0 / 6.0 - two_ax * (1.0 / 24.0 - two_ax / 120.0))))
+    } else {
+        1.0 - exp(-two_ax)
+    };
+    let mag = one_minus_e / (2.0 - one_minus_e);
+    mag.copysign(x)
 }
 
 /// Computes tangent for a single-precision input without calling `libm`.
@@ -370,7 +715,66 @@ pub fn sqrt(x: f32) -> f32 {
         vsqrt_f32(x)
     }
     #[cfg(not(all(target_arch = "arm", target_abi = "eabihf")))]
-    libm::sqrtf(x)
+    {
+        // Exact correctly-rounded IEEE-754 binary32 square root using integer
+        // bit-by-bit digit extraction (zero `libm` dependency).
+        let bits = x.to_bits();
+        if bits == 0 || bits == 0x8000_0000 {
+            return x;
+        }
+        if (bits >> 31) != 0 || bits > 0x7f80_0000 {
+            return f32::NAN;
+        }
+        if bits == 0x7f80_0000 {
+            return x;
+        }
+        let mut exp = u32::cast_signed((bits >> 23) & 0xff) - 127;
+        let mut mant = bits & 0x007f_ffff;
+        if exp == -127 {
+            let shift = mant.leading_zeros().saturating_sub(8);
+            mant = (mant << shift) & 0x007f_ffff;
+            exp = -126 - u32::cast_signed(shift);
+        }
+        let mut rad = u64::from(mant | 0x0080_0000);
+        if (exp & 1) != 0 {
+            rad <<= 1;
+            exp -= 1;
+        }
+        // Scale radicand so the restoring square root produces 26 bits (24 + round + sticky).
+        rad <<= 27;
+        let mut rem = 0_u64;
+        let mut q = 0_u64;
+        let mut shift = 52_u32;
+        loop {
+            rem = (rem << 2) | ((rad >> shift) & 3);
+            let trial = (q << 2) | 1;
+            if rem >= trial {
+                rem -= trial;
+                q = (q << 1) | 1;
+            } else {
+                q <<= 1;
+            }
+            if shift == 0 {
+                break;
+            }
+            shift -= 2;
+        }
+        // `q` has 26 bits: top 24 are significand, bit 1 is halfway, bit 0 + `rem` are sticky.
+        let sticky = (rem != 0) || ((q & 1) != 0);
+        let round_bit = (q & 2) != 0;
+        let mut sig = q >> 2;
+        if round_bit && (sticky || ((sig & 1) != 0)) {
+            sig = sig.wrapping_add(1);
+        }
+        let mut out_exp = exp / 2;
+        if sig >= (1_u64 << 24) {
+            sig >>= 1;
+            out_exp += 1;
+        }
+        let sig_bits = u32::try_from(sig & 0x007f_ffff).unwrap_or(0);
+        let exp_bits = i32::cast_unsigned(out_exp + 127) << 23;
+        f32::from_bits(exp_bits | sig_bits)
+    }
 }
 
 #[cfg(test)]
@@ -807,18 +1211,147 @@ mod tests {
             assert!((sin(large) - libm::sinf(large)).abs() <= 2.0e-7);
             assert!((cos(large) - libm::cosf(large)).abs() <= 2.0e-7);
         }
-        for huge in [10_000.0_f32, -10_000.0] {
-            assert!((sin(huge) - libm::sinf(huge)).abs() <= 1.0e-3);
-            assert!((cos(huge) - libm::cosf(huge)).abs() <= 1.0e-3);
+        for huge in [
+            10_000.0_f32,
+            -10_000.0,
+            1.0e6,
+            1.0e9,
+            -1.0e9,
+            1.0e20,
+            -1.0e20,
+            f32::MAX,
+            -f32::MAX,
+        ] {
+            assert!(
+                (sin(huge) - libm::sinf(huge)).abs() <= 2.0e-7,
+                "sin({huge:?})={} ref={}",
+                sin(huge),
+                libm::sinf(huge)
+            );
+            assert!(
+                (cos(huge) - libm::cosf(huge)).abs() <= 2.0e-7,
+                "cos({huge:?})={} ref={}",
+                cos(huge),
+                libm::cosf(huge)
+            );
         }
         eprintln!("trig max_sin={max_sin:?} max_cos={max_cos:?} max_tan_rel={max_tan_rel:?}");
     }
 
     #[test]
     fn expf_and_tanhf_match_host_libm() {
-        for value in [-3.0, -0.5, 0.0, 0.5, 2.0] {
-            approx_eq(exp(value), libm::expf(value));
-            approx_eq(tanh(value), libm::tanhf(value));
+        let mut max_exp_rel = 0.0_f32;
+        for index in -10_300_i32..=8_870_i32 {
+            let value = f32::from(i16::try_from(index).unwrap_or(0)) * 0.01;
+            let actual = exp(value);
+            let expected = libm::expf(value);
+            if expected > 0.0 && expected.is_finite() {
+                let rel = (actual - expected).abs() / expected;
+                max_exp_rel = max_exp_rel.max(rel);
+                assert!(
+                    rel <= 2.0e-6,
+                    "exp({value:?})={actual:?} expected={expected:?} rel={rel:?}"
+                );
+            }
         }
+        assert!(exp(f32::NAN).is_nan());
+        assert_eq!(exp(f32::INFINITY), f32::INFINITY);
+        assert_eq!(exp(f32::NEG_INFINITY), 0.0);
+        assert_eq!(exp(0.0).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(exp(-0.0).to_bits(), 1.0_f32.to_bits());
+
+        let mut max_tanh_err = 0.0_f32;
+        for index in -10_000_i32..=10_000_i32 {
+            let value = f32::from(i16::try_from(index).unwrap_or(0)) * 0.001;
+            let err = (tanh(value) - libm::tanhf(value)).abs();
+            max_tanh_err = max_tanh_err.max(err);
+            assert!(err <= 2.0e-6, "tanh({value:?}) err={err:?}");
+        }
+        assert!(tanh(f32::NAN).is_nan());
+        assert_eq!(tanh(f32::INFINITY), 1.0);
+        assert_eq!(tanh(f32::NEG_INFINITY), -1.0);
+        assert_eq!(tanh(0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(tanh(-0.0).to_bits(), (-0.0_f32).to_bits());
+        eprintln!("exp max_rel={max_exp_rel:?} tanh max_err={max_tanh_err:?}");
+    }
+
+    #[test]
+    fn floor_round_pow_and_sqrt_match_libm() {
+        for value in [
+            0.0_f32,
+            -0.0,
+            0.25,
+            -0.25,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            8_388_607.5,
+            -8_388_607.5,
+            8_388_608.0,
+            -8_388_608.0,
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            let fl = floor(value);
+            let fl_ref = libm::floorf(value);
+            let rd = round(value);
+            let rd_ref = libm::roundf(value);
+            if fl_ref.is_nan() {
+                assert!(fl.is_nan());
+                assert!(rd.is_nan());
+            } else {
+                assert_eq!(fl.to_bits(), fl_ref.to_bits(), "floor({value:?})");
+                assert_eq!(rd.to_bits(), rd_ref.to_bits(), "round({value:?})");
+            }
+            if value >= 0.0 && value.is_finite() {
+                assert_eq!(
+                    sqrt(value).to_bits(),
+                    libm::sqrtf(value).to_bits(),
+                    "sqrt({value:?})"
+                );
+            }
+        }
+        let mut max_pow_rel = 0.0_f32;
+        for base in [
+            0.1_f32,
+            0.5,
+            0.99,
+            1.01,
+            2.0,
+            core::f32::consts::PI,
+            10.0,
+            100.0,
+        ] {
+            for exponent in [-3.2_f32, -1.5, -0.5, 0.3, 0.5, 1.5, 2.7, 3.2, 5.0] {
+                let actual = pow(base, exponent);
+                let expected = libm::powf(base, exponent);
+                let rel = (actual - expected).abs() / expected;
+                max_pow_rel = max_pow_rel.max(rel);
+                assert!(
+                    rel <= 5.0e-7,
+                    "pow({base:?}, {exponent:?})={actual:?} expected={expected:?} rel={rel:?}"
+                );
+            }
+        }
+        assert_eq!(pow(-2.0, 3.0), -8.0);
+        assert_eq!(pow(-2.0, 4.0), 16.0);
+        assert!(pow(-2.0, 0.5).is_nan());
+        assert_eq!(pow(f32::NAN, 0.0), 1.0);
+        assert_eq!(pow(1.0, f32::NAN), 1.0);
+        assert_eq!(pow(-0.0, -3.0), f32::NEG_INFINITY);
+        assert_eq!(pow(-0.0, -2.0), f32::INFINITY);
+        assert_eq!(pow(-0.0, 3.0).to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(pow(-0.0, 2.0).to_bits(), 0.0_f32.to_bits());
+        eprintln!("pow max_rel={max_pow_rel:?}");
     }
 }
