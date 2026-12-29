@@ -26,13 +26,20 @@ lisp> (+ 40 2)
 ```
 
 The session stays open until EOF (Ctrl-D on Unix), a transport error or a
-timeout. The prompt rejects expressions over 500 UTF-8 bytes or containing
+timeout. While waiting for input, the prompt displays background prints
+and reports disconnects. It discards queued replies before sending a new
+expression. LispBM prints have no request ID, so a background print that
+looks like a result during evaluation can still be mistaken for one.
+
+The prompt rejects expressions over 500 UTF-8 bytes or containing
 an embedded NUL. It reports the error locally and waits for another line.
 
 The prompt waits for the firmware's `> ` result marker. Special commands
 such as `:info` have no marker, so the prompt waits for the first reply
 and then half a second of silence after the last print. If the timeout
-expires first, the session ends even if some output arrived.
+expires first, the session ends even if some output arrived. Firmware sends
+no acknowledgment for `:continue`. The prompt reports that it sent the
+command and immediately accepts more input.
 Firmware with a custom print prefix may need that prefix cleared to recognize
 results. The client spaces submissions to accommodate the firmware's 500 ms
 REPL guard.

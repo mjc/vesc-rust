@@ -1,6 +1,7 @@
 use std::ffi::{CStr, CString};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -11,6 +12,7 @@ const COMM_LISP_REPL_CMD: u8 = 138;
 const MAX_LISP_EXPRESSION_BYTES: usize = 500;
 const DEFAULT_TIMEOUT_MS: u16 = 10_000;
 const PRINT_QUIET_PERIOD: Duration = Duration::from_millis(500);
+const IDLE_TRANSPORT_WAIT: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub(super) struct LispArgs {
@@ -29,6 +31,12 @@ trait LispTransport {
 impl LispTransport for VescSession {
     fn send_expression(&mut self, expression: &[u8]) -> Result<(), String> {
         self.clear_packet_state();
+        // Clearing the decoder preserves complete frames. None can answer this submission.
+        while self
+            .receive_unsolicited_packet(Duration::ZERO)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {}
         self.send_command_bytes(COMM_LISP_REPL_CMD, expression)
             .map_err(|error| error.to_string())
     }
@@ -72,12 +80,8 @@ pub(super) fn run(args: LispArgs) -> ExitCode {
     };
 
     let timeout = Duration::from_millis(u64::from(args.timeout_ms));
-    let result = run_interactive(
-        &mut session,
-        io::stdin().lock(),
-        io::stdout().lock(),
-        timeout,
-    );
+    let input = spawn_input_reader(io::stdin());
+    let result = run_interactive(&mut session, input, io::stdout().lock(), timeout);
     let disconnect = session.disconnect();
     match (result, disconnect) {
         (Ok(()), Ok(())) => ExitCode::SUCCESS,
@@ -92,29 +96,54 @@ pub(super) fn run(args: LispArgs) -> ExitCode {
     }
 }
 
-fn run_interactive<T, R, W>(
+fn spawn_input_reader<R>(input: R) -> Receiver<io::Result<String>>
+where
+    R: Read + Send + 'static,
+{
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        for line in BufReader::new(input).lines() {
+            let failed = line.is_err();
+            if sender.send(line).is_err() || failed {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+fn run_interactive<T, W>(
     transport: &mut T,
-    mut input: R,
+    input: Receiver<io::Result<String>>,
     mut output: W,
     timeout: Duration,
 ) -> Result<(), String>
 where
     T: LispTransport,
-    R: BufRead,
     W: Write,
 {
-    let mut line = String::new();
     let mut last_result: Option<Instant> = None;
     loop {
         output.write_all(b"lisp> ").map_err(io_error)?;
         output.flush().map_err(io_error)?;
-        line.clear();
-        let read = input.read_line(&mut line).map_err(io_error)?;
-        if read == 0 {
-            output.write_all(b"\n").map_err(io_error)?;
-            output.flush().map_err(io_error)?;
-            return Ok(());
-        }
+        // Wait on the device so a burst of prints drains at transport speed.
+        // Check stdin between frames, even when the device never goes quiet.
+        let line = loop {
+            match input.try_recv() {
+                Ok(line) => break line.map_err(io_error)?,
+                Err(TryRecvError::Disconnected) => {
+                    output.write_all(b"\n").map_err(io_error)?;
+                    return output.flush().map_err(io_error);
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            if let Some(print) = transport.receive_print(IDLE_TRANSPORT_WAIT)? {
+                output.write_all(b"\n").map_err(io_error)?;
+                output.write_all(&print).map_err(io_error)?;
+                output.write_all(b"\nlisp> ").map_err(io_error)?;
+                output.flush().map_err(io_error)?;
+            }
+        };
         let expression = line.trim();
         if expression.is_empty() {
             continue;
@@ -152,6 +181,14 @@ where
     W: Write,
 {
     transport.send_expression(expression.to_bytes_with_nul())?;
+    if expression.to_bytes() == b":continue" {
+        writeln!(
+            output,
+            ":continue sent. Firmware does not acknowledge this command."
+        )
+        .map_err(io_error)?;
+        return Ok(());
+    }
     let start = Instant::now();
     let mut special_output = false;
     loop {
@@ -198,10 +235,14 @@ fn io_error(error: io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::io::Cursor;
+    use std::io::{self, Cursor, Read, Write};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::time::Duration;
 
-    use super::{LispTransport, evaluate_once, run_interactive};
+    use vescpkg_client::VescSession;
+    use vescpkg_client::uart::encode_packet;
+
+    use super::{LispTransport, evaluate_once, run_interactive, spawn_input_reader};
 
     #[derive(Default)]
     struct FakeTransport {
@@ -216,6 +257,10 @@ mod tests {
         }
 
         fn receive_print(&mut self, _timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+            if self.sent.is_empty() || self.sent.last().is_some_and(|line| line == b":continue\0") {
+                std::thread::yield_now();
+                return Ok(None);
+            }
             Ok(self.prints.pop_front().flatten())
         }
     }
@@ -274,6 +319,75 @@ mod tests {
     }
 
     #[test]
+    fn session_send_discards_queued_stale_print_before_fresh_response() {
+        struct ChannelReader {
+            rx: Receiver<Vec<u8>>,
+            pending: Vec<u8>,
+        }
+        impl Read for ChannelReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.pending.is_empty() {
+                    match self.rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(bytes) => self.pending = bytes,
+                        Err(RecvTimeoutError::Timeout) => {
+                            return Err(io::ErrorKind::WouldBlock.into());
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return Ok(0),
+                    }
+                }
+                let count = buffer.len().min(self.pending.len());
+                buffer[..count].copy_from_slice(&self.pending[..count]);
+                self.pending.drain(..count);
+                Ok(count)
+            }
+        }
+        struct FreshResponder(Sender<Vec<u8>>);
+        impl Write for FreshResponder {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let frame = encode_packet(&[super::COMM_LISP_PRINT, b'>', b' ', b'n', b'e', b'w'])
+                    .expect("encode fresh print");
+                self.0.send(frame).expect("reader remains connected");
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (device_tx, reader_rx) = mpsc::channel();
+        let noise = encode_packet(&[1]).expect("encode noise frame");
+        let stale = encode_packet(&[super::COMM_LISP_PRINT, b'>', b' ', b'o', b'l', b'd'])
+            .expect("encode stale print");
+        let mut initial = noise;
+        initial.extend(stale);
+        device_tx.send(initial).expect("queue pre-send frames");
+        let mut session = VescSession::from_stream(
+            Box::new(ChannelReader {
+                rx: reader_rx,
+                pending: Vec::new(),
+            }),
+            Box::new(FreshResponder(device_tx)),
+        );
+        assert_eq!(
+            session
+                .receive_unsolicited_packet(Duration::from_secs(1))
+                .expect("noise frame is available"),
+            Some(vec![1])
+        );
+
+        let transport: &mut dyn LispTransport = &mut session;
+        transport
+            .send_expression(b"(+ 1 1)\0")
+            .expect("send expression after clearing stale output");
+        assert_eq!(
+            transport
+                .receive_print(Duration::from_secs(1))
+                .expect("fresh print arrives"),
+            Some(b"> new".to_vec())
+        );
+    }
+
+    #[test]
     fn special_commands_finish_after_the_last_print_without_a_result_marker() {
         let mut transport = FakeTransport::default();
         transport.prints.push_back(Some(b"Free memory".to_vec()));
@@ -291,6 +405,55 @@ mod tests {
     }
 
     #[test]
+    fn continue_returns_to_the_prompt_without_waiting_for_a_print() {
+        let mut transport = FakeTransport::default();
+        transport.prints.push_back(Some(b"> 2".to_vec()));
+        let input = spawn_input_reader(Cursor::new(b":continue\n(+ 1 1)\n".to_vec()));
+        let mut output = Vec::new();
+        run_interactive(
+            &mut transport,
+            input,
+            &mut output,
+            Duration::from_millis(20),
+        )
+        .expect(":continue is sent without requiring a print");
+        assert_eq!(
+            transport.sent,
+            [b":continue\0".to_vec(), b"(+ 1 1)\0".to_vec()]
+        );
+        assert_eq!(output, b"lisp> :continue sent. Firmware does not acknowledge this command.\nlisp> > 2\nlisp> \n");
+    }
+
+    #[test]
+    fn idle_transport_prints_are_shown_and_disconnect_is_reported() {
+        struct DisconnectingTransport {
+            prints: VecDeque<Option<Vec<u8>>>,
+        }
+        impl LispTransport for DisconnectingTransport {
+            fn send_expression(&mut self, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn receive_print(&mut self, _: Duration) -> Result<Option<Vec<u8>>, String> {
+                match self.prints.pop_front() {
+                    Some(print) => Ok(print),
+                    None => Err("device disconnected".to_owned()),
+                }
+            }
+        }
+
+        let (sender, input) = std::sync::mpsc::sync_channel(1);
+        let mut transport = DisconnectingTransport {
+            prints: VecDeque::from([None, Some(b"background status".to_vec()), None]),
+        };
+        let mut output = Vec::new();
+        let error = run_interactive(&mut transport, input, &mut output, Duration::from_secs(1))
+            .expect_err("idle disconnect is surfaced");
+        drop(sender);
+        assert_eq!(error, "device disconnected");
+        assert_eq!(output, b"lisp> \nbackground status\nlisp> ");
+    }
+
+    #[test]
     fn invalid_lines_are_reported_locally_and_the_next_expression_runs() {
         let mut transport = FakeTransport::default();
         transport.prints.push_back(Some(b"> 42".to_vec()));
@@ -298,7 +461,7 @@ mod tests {
         let mut output = Vec::new();
         run_interactive(
             &mut transport,
-            input.as_bytes(),
+            spawn_input_reader(Cursor::new(input.into_bytes())),
             &mut output,
             Duration::from_secs(1),
         )
@@ -317,7 +480,7 @@ mod tests {
         let mut output = Vec::new();
         let error = run_interactive(
             &mut transport,
-            &b":info\n(+ 40 2)\n"[..],
+            spawn_input_reader(Cursor::new(b":info\n(+ 40 2)\n".to_vec())),
             &mut output,
             Duration::from_millis(20),
         )
@@ -338,7 +501,7 @@ mod tests {
         let mut output = Vec::new();
         run_interactive(
             &mut transport,
-            Cursor::new(Vec::<u8>::new()),
+            spawn_input_reader(Cursor::new(Vec::<u8>::new())),
             &mut output,
             Duration::from_secs(1),
         )
