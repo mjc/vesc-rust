@@ -1,7 +1,5 @@
 //! Portable numeric helpers for fixed storage and typed motion.
 
-use core::ops::{Add, Sub};
-
 use crate::{Angle, AngularVelocity, Frequency, Ratio, SampleRate, VescSeconds};
 
 /// Cursor for replacing the oldest value in a small fixed-size ring.
@@ -48,10 +46,6 @@ impl WrappedAngleMotion {
     }
 
     /// Observe an angle, low-pass its wrapped rate, and aggregate sustained motion.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "typed angle and velocity operations preserve their units"
-    )]
     pub fn observe(
         &mut self,
         angle: Angle,
@@ -100,40 +94,51 @@ impl WrappedAngleMotion {
     }
 }
 
+/// Ordered scalar value that can be slewed with primitive `f32` arithmetic.
+pub trait SlewValue: Copy {
+    /// Move `self` toward `target` by at most `step`.
+    #[must_use]
+    fn slew_toward(self, target: Self, step: Self) -> Self;
+}
+
+impl SlewValue for f32 {
+    fn slew_toward(self, target: Self, step: Self) -> Self {
+        let difference = if target > self {
+            target - self
+        } else {
+            self - target
+        };
+        if difference < step {
+            target
+        } else if target > self {
+            self + step
+        } else {
+            self - step
+        }
+    }
+}
+
+impl SlewValue for Angle {
+    fn slew_toward(self, target: Self, step: Self) -> Self {
+        Self::from_degrees(
+            self.as_degrees()
+                .slew_toward(target.as_degrees(), step.as_degrees()),
+        )
+    }
+}
+
 /// Move `value` toward `target` by at most `step`.
 ///
-/// `step` is expected to be non-negative. The generic bounds keep this usable
-/// for both primitive floats and VESC unit types without discarding units.
-/// The difference between endpoints must fit in `T`. For signed byte levels
-/// and unsigned steps use [`crate::slew_toward_i8`].
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "the caller provides an ordered numeric type and a non-negative step"
-)]
-pub fn slew_toward<T>(value: T, target: T, step: T) -> T
-where
-    T: Copy + PartialOrd + Add<Output = T> + Sub<Output = T>,
-{
-    let difference = if target > value {
-        target - value
-    } else {
-        value - target
-    };
-    if difference < step {
-        target
-    } else if target > value {
-        value + step
-    } else {
-        value - step
-    }
+/// `step` is expected to be non-negative. The [`SlewValue`] bound keeps this
+/// usable for both primitive `f32` values and [`Angle`] without discarding units.
+/// For signed byte levels and unsigned steps use [`crate::slew_toward_i8`].
+#[must_use]
+pub fn slew_toward<T: SlewValue>(value: T, target: T, step: T) -> T {
+    value.slew_toward(target, step)
 }
 
 /// Convert an angular velocity and measured elapsed time into one typed control-loop step.
 #[must_use]
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "typed angular velocity times seconds produces an angle"
-)]
 pub fn angle_step(speed: AngularVelocity, elapsed: VescSeconds) -> Angle {
     if elapsed.as_seconds().is_finite() && elapsed.is_positive() {
         speed * elapsed
@@ -166,6 +171,64 @@ pub fn ema_alpha_elapsed(cutoff: Frequency, elapsed: VescSeconds) -> f32 {
         .map_or(0.0, |rate| ema_alpha(cutoff, rate))
 }
 
+/// Approximate `exp(-x)` for `x` in `[0.1, 10.0)` without `std` or `libm`.
+///
+/// Reduces `x = k * ln(2) + r` with `|r| <= ln(2) / 2` using a high/low split
+/// of `ln(2)` so `k * LN2_HI` is exact in `f32`, then evaluates a degree-7
+/// Taylor polynomial for `exp(-r)` and scales by `2^-k`.
+fn exp_neg(x: f32) -> f32 {
+    const MAGIC: f32 = 8_388_608.0; // 2^23: adding this rounds non-negative values to integer.
+    const LN2_HI: f32 = 0.693_115_23; // 0x3f31_7000; lower 12 mantissa bits are zero.
+    const LN2_LO: f32 = 3.194_618_3e-5; // 0x3805_fdf4; residual so LN2_HI + LN2_LO approximates ln(2).
+    const EXPONENT_SCALE: u32 = 0x0080_0000; // 1 << 23.
+    const EXPONENT_BIAS: u32 = 127;
+
+    let shifted = x * core::f32::consts::LOG2_E + MAGIC;
+    let k = shifted - MAGIC;
+    let exponent_drop = shifted.to_bits().saturating_sub(MAGIC.to_bits());
+    let neg_r = (k * LN2_HI - x) + k * LN2_LO;
+    let p = ((((((neg_r * (1.0 / 5040.0) + (1.0 / 720.0)) * neg_r + (1.0 / 120.0)) * neg_r
+        + (1.0 / 24.0))
+        * neg_r
+        + (1.0 / 6.0))
+        * neg_r
+        + 0.5)
+        * neg_r
+        + 1.0)
+        * neg_r
+        + 1.0;
+    let scale = f32::from_bits(
+        EXPONENT_BIAS
+            .saturating_sub(exponent_drop)
+            .saturating_mul(EXPONENT_SCALE),
+    );
+    p * scale
+}
+
+/// Return the continuous-time exponential smoothing coefficient `1 - exp(-elapsed / tau)`,
+/// or `0.0` when either duration is non-finite or not strictly positive.
+///
+/// Matches `mjc/bldc` PR #33 (`util/batt_esr.c`): returns `1.0` for
+/// `elapsed / tau >= 10.0`, uses a 4th-order Taylor series for `x < 0.1` to avoid
+/// cancellation, and uses a `no_std` range-reduced exponential otherwise.
+#[must_use]
+pub fn ema_alpha_tau(elapsed: VescSeconds, tau: VescSeconds) -> f32 {
+    if !elapsed.is_finite() || !elapsed.is_positive() || !tau.is_finite() || !tau.is_positive() {
+        return 0.0;
+    }
+    let x = elapsed.as_seconds() / tau.as_seconds();
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 10.0 {
+        return 1.0;
+    }
+    if x < 0.1 {
+        return x * (1.0 - x * (0.5 - x * (1.0 / 6.0 - x / 24.0)));
+    }
+    1.0 - exp_neg(x)
+}
+
 /// Fixed-state smoothed, rate-limited angle output.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SmoothedAngleSlew {
@@ -175,10 +238,6 @@ pub struct SmoothedAngleSlew {
 
 impl SmoothedAngleSlew {
     /// Advance toward `target` with caller-owned smoothing and center-window policy.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "the calculation operates on bounded smoothing and typed angles"
-    )]
     pub fn advance(
         &mut self,
         target: Angle,

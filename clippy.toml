@@ -1,7 +1,12 @@
 # These wrappers implement arithmetic by delegating to primitive `f32`, whose
 # operators do not panic or overflow. Keep integer and unaudited operator types
 # covered by `clippy::arithmetic_side_effects`.
+# Clippy matches crate-relative def paths inside the defining crate (`vescpkg-rs-units`).
 arithmetic-side-effects-allowed = [
+  "motion::Angle",
+  "motion::AngularVelocity",
+  "ratio::Ratio",
+  "time::VescSeconds",
   "vescpkg_rs::Acceleration",
   "vescpkg_rs::AccelerationG",
   "vescpkg_rs::Angle",
