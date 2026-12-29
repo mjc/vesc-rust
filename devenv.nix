@@ -45,7 +45,7 @@ in {
     git
     libclang.lib
     pkg-config
-  ] ++ [rustToolchain];
+  ] ++ [rustToolchain] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.dbus.dev];
 
   env.CARGO_TARGET_DIR = "${config.devenv.root}/target/devenv-rust-1.101.0";
   env.LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
