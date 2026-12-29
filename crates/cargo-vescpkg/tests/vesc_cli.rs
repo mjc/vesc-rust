@@ -75,7 +75,7 @@ fn help_and_cargo_subcommand_normalization_work_outside_checkout() {
     }
 
     for subcmd in [
-        "build", "check", "audit", "size", "inspect", "doctor", "resolve",
+        "build", "check", "audit", "size", "inspect", "doctor", "resolve", "new", "init",
     ] {
         let out = run_at(&[subcmd, "--help"], outside.path());
         assert!(
@@ -84,8 +84,93 @@ fn help_and_cargo_subcommand_normalization_work_outside_checkout() {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("Usage:"), "{subcmd}: {stdout}");
+        assert!(
+            stdout.contains(&format!("Usage: cargo vesc {subcmd}")),
+            "{subcmd}: {stdout}"
+        );
+        let topic = run_at(&["help", subcmd], outside.path());
+        assert!(
+            topic.status.success(),
+            "help {subcmd}: {}",
+            String::from_utf8_lossy(&topic.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&topic.stdout).contains("Usage:"),
+            "help {subcmd}: {}",
+            String::from_utf8_lossy(&topic.stdout)
+        );
     }
+
+    let cargo_help = Command::new(env!("CARGO"))
+        .current_dir(outside.path())
+        .args(["test", "--help"])
+        .output()
+        .expect("run cargo test --help");
+    assert!(cargo_help.status.success() && !cargo_help.stdout.is_empty());
+    for args in [["help", "test"], ["test", "--help"]] {
+        let forwarded = run_at(&args, outside.path());
+        assert!(forwarded.status.success(), "{forwarded:?}");
+        assert_eq!(forwarded.stdout, cargo_help.stdout, "{args:?}");
+    }
+
+    let short_version = run_at(&["-V"], outside.path());
+    assert!(short_version.status.success(), "{:?}", short_version);
+    let long_version = run_at(&["--version"], outside.path());
+    assert!(long_version.status.success(), "{:?}", long_version);
+    assert_eq!(short_version.stdout, long_version.stdout);
+}
+
+#[test]
+fn help_rejects_multiple_topics_with_a_usage_error() {
+    let outside = tempfile::tempdir().expect("outside dir");
+    for args in [
+        &["help", "bogus", "xyz"][..],
+        &["help", "build", "extra"][..],
+        &["help", "build", "-p", "foo"][..],
+        &["help", "help"][..],
+    ] {
+        let output = run_at(args, outside.path());
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Usage:"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn new_and_init_delegate_offline_to_shared_parser() {
+    let outside = tempfile::tempdir().expect("outside dir");
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("SDK root")
+        .to_str()
+        .expect("SDK root UTF-8");
+
+    let created = run_at(&["new", "offline-new", "--sdk-path", sdk], outside.path());
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(outside.path().join("offline-new/Cargo.toml").is_file());
+
+    let init_dir = outside.path().join("existing-project");
+    fs::create_dir(&init_dir).expect("empty init directory");
+    let initialized = run_at(
+        &[
+            "init",
+            init_dir.to_str().expect("init path UTF-8"),
+            "--sdk-path",
+            sdk,
+        ],
+        outside.path(),
+    );
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    assert!(init_dir.join("Cargo.toml").is_file());
 }
 
 #[test]
@@ -254,7 +339,7 @@ fn declarations_do_not_enable_unimplemented_verbs_or_device_commands() {
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains(verb) && stderr.contains("cargo vesc --help"),
+            stderr.contains(verb) && stderr.contains("--help"),
             "{stderr}"
         );
     }
@@ -304,7 +389,7 @@ fn test_lib_works_without_a_firmware_target() {
 #[ignore = "fetches two pinned SDK revisions and cross-compiles the monitor"]
 fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
     const OLD: &str = "7ea65f65a7576cece9f3f693aa7fbe5f51a1e5be";
-    const NEW: &str = "12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db";
+    const NEW: &str = "7848d4b0c6f63abd6dae9bc121d858739ab70da7";
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("my-monitor");
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-vescpkg"))
@@ -330,14 +415,14 @@ fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
     let manifest = project.join("Cargo.toml");
     let qml = project.join("package/ui.qml");
     let original = fs::read_to_string(&source).unwrap();
-    let edited = original
-        .replace("saturating_add(1)", "saturating_add(2)")
-        .replace("status.queries, 1", "status.queries, 2");
+    let edited = original.replace("50.4", "51.4");
     assert_ne!(original, edited);
     fs::write(&source, &edited).unwrap();
-    let ui = "import QtQuick 2.15\nItem { property string title: \"My monitor\" }\n";
-    fs::write(&qml, ui).unwrap();
-    for rev in [OLD, NEW] {
+    let existing_ui = fs::read_to_string(&qml).unwrap();
+    let ui = existing_ui.replace("Drive monitor", "My monitor");
+    assert_ne!(existing_ui, ui);
+    fs::write(&qml, &ui).unwrap();
+    for rev in [OLD, NEW, NEW] {
         if rev == NEW {
             let toml = fs::read_to_string(&manifest).unwrap().replace(OLD, NEW);
             fs::write(&manifest, toml).unwrap();

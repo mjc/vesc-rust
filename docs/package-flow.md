@@ -13,9 +13,50 @@ cargo vesc size -p float-out-boy
 The `cargo vesc` command runs the standalone [`cargo-vesc`](../crates/cargo-vescpkg/src/bin/cargo-vesc.rs)
 binary shipped alongside [`cargo vescpkg`](cargo-vescpkg-command.md), so it
 works both inside this checkout and in standalone consumer projects without
-`xtask`.
+`xtask`. Use `cargo vesc` for host-only package work, `test`, `new`, `init`,
+shell `completions`, and `--version`. Keep controller operations explicit
+with `cargo vescpkg`.
 
-Use `-p keel` to switch products. For a smaller example,
+## Start a package
+
+[Install the CLI and build dependencies](../README.md#write-your-own-package).
+On Linux the Bluetooth client needs D-Bus development headers. The SDK needs
+libclang to generate bindings for host tests and an Arm toolchain to build
+the controller image. Run these commands outside the SDK checkout.
+
+```sh
+cargo vesc new my-monitor --template monitor
+cd my-monitor
+cargo test
+cargo vesc build
+```
+
+The starter includes an editable `package/ui.qml`. To initialize an existing
+directory, use `cargo vesc init --template monitor`. Existing scaffold files
+are protected. An existing `.vscode` directory is left alone.
+
+Both commands pin the SDK by default. Use `--sdk-path <checkout>` for a local
+SDK or `--sdk-git <url>` with `--sdk-rev`, `--sdk-branch`, or `--sdk-tag`
+to select a different Git source.
+
+### Update the SDK
+
+Set the same new `rev` in all three SDK entries in `Cargo.toml`. Update
+`vescpkg-rs` in both `[dependencies]` and `[dev-dependencies]` and
+`vescpkg-build-support` in `[build-dependencies]`. Cargo updates the
+lockfile on the next test run.
+
+```sh
+cargo test
+archive=$(cargo vesc build)
+cargo vesc inspect "$archive"
+git diff -- Cargo.toml Cargo.lock
+```
+
+Review the pinned revision in both files and keep the lockfile with the
+project. Check [SDK compatibility](sdk-compatibility.md) before installing.
+
+Back in the SDK checkout, use `-p keel` to switch products. For a smaller example,
 try `-p vesc-example-control-loop-smoke`, `-p vesc-example-alloc-smoke` or
 `-p vesc-example-loopback`.
 
@@ -63,7 +104,7 @@ Use the printed path in scripts so a custom `CARGO_TARGET_DIR` works too.
 `size` and `audit` look up the last packaged ELF using the path Cargo
 reported. The stamp records the selected target, profile, features and
 digests of the ELF, flat payload and archive. Source and QML edits take
-effect on the next build. Use `size --build` for a fresh measurement.
+effect on the next build. Use `size --build` for a fresh measurement. See [size reports](package-size.md) for symbol and archive comparisons.
 
 Run `cargo vesc build -p keel` for the Keel archive. Ordinary
 `cargo build --release -p keel` builds the Rust targets. Older scripts

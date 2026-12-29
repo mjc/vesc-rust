@@ -52,6 +52,12 @@ in {
   # The host Cargo config can point at a cross-worktree cache with incompatible rustc metadata.
   env.RUSTC_WRAPPER = "";
 
+  profiles.dependency-checks.module.packages = with pkgs; [
+    cargo-bloat
+    cargo-deny
+    cargo-machete
+  ];
+
   tasks = pkgs.lib.mapAttrs' (name: description:
     pkgs.lib.nameValuePair "repo:${name}" {
       inherit description;

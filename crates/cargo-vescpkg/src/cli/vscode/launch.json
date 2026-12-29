@@ -1,0 +1,24 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "VESC: Debug starter binary tests",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["test", "--bin", "${input:vescpkgBinary}", "--no-run"]
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {},
+      "terminal": "integrated"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "vescpkgBinary",
+      "type": "promptString",
+      "description": "Starter binary target name (usually the package name)"
+    }
+  ]
+}

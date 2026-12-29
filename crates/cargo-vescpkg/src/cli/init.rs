@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Args, ValueEnum};
 
-const CARGO_VESCPKG_MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
+const DEFAULT_SDK_GIT: &str = "https://github.com/mjc/vesc-rust";
+const DEFAULT_SDK_REV: &str = "7848d4b0c6f63abd6dae9bc121d858739ab70da7";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(super) enum PackageTemplate {
@@ -73,15 +74,15 @@ impl SdkSourceArgs {
                 spec,
             });
         }
-        let sdk_root = self
-            .sdk_path
-            .clone()
-            .or_else(|| find_sdk_root(Path::new(CARGO_VESCPKG_MANIFEST_DIR)))
-            .ok_or_else(|| {
-                "could not locate the VESC Rust SDK checkout; pass `--sdk-path <checkout>` or `--sdk-git <url>`".to_owned()
-            })?;
-        validate_sdk_root(&sdk_root)?;
-        Ok(SdkSource::LocalPath(sdk_root))
+        if let Some(sdk_root) = &self.sdk_path {
+            validate_sdk_root(sdk_root)?;
+            return Ok(SdkSource::LocalPath(sdk_root.clone()));
+        }
+
+        Ok(SdkSource::Git {
+            url: DEFAULT_SDK_GIT.to_owned(),
+            spec: Some(GitRef::Rev(DEFAULT_SDK_REV.to_owned())),
+        })
     }
 }
 
@@ -98,7 +99,7 @@ pub(super) struct NewArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub(super) struct InitArgs {
-    /// Existing empty directory to initialize (defaults to the current directory).
+    /// Existing directory to initialize (defaults to the current directory).
     pub(super) path: Option<PathBuf>,
     /// Cargo package name (defaults to the directory name).
     #[arg(long)]
@@ -115,12 +116,15 @@ pub(super) fn run_new(args: NewArgs) -> ExitCode {
 pub(super) fn run_init(args: InitArgs) -> ExitCode {
     let path = args.path.unwrap_or_else(|| PathBuf::from("."));
     let name = args.name.or_else(|| {
-        path.file_name()
-            .and_then(|value| value.to_str())
-            .map(str::to_owned)
+        let directory = if path.file_name().is_some() {
+            path.clone()
+        } else {
+            path.canonicalize().ok()?
+        };
+        directory.file_name()?.to_str().map(str::to_owned)
     });
     let Some(name) = name else {
-        eprintln!("cargo vescpkg init failed: pass --name when initializing `.`");
+        eprintln!("cargo vescpkg init failed: cannot infer the package name, pass --name");
         return ExitCode::FAILURE;
     };
     run_initialize(&name, &path, &args.sdk, false)
@@ -139,14 +143,11 @@ fn run_initialize(
                 template_name(sdk.template),
                 path.display()
             );
-            println!(
-                "Test it with `cargo test --manifest-path {}/Cargo.toml`",
-                path.display()
-            );
-            println!(
-                "Check & package it with `cargo vescpkg check --manifest-path {}/Cargo.toml -p {name}`",
-                path.display()
-            );
+            println!("Next steps:");
+            println!("  cd {}", shell_quote(&path.display().to_string()));
+            println!("  cargo test");
+            println!("  cargo vesc build");
+            println!("  cargo vesc size");
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -215,7 +216,7 @@ fn initialize(
     };
 
     let display_name = display_name(name);
-    let files = [
+    let mut files = vec![
         (
             ".cargo/config.toml",
             "[target.thumbv7em-none-eabihf]\nlinker = \"arm-none-eabi-gcc\"\n".to_owned(),
@@ -239,7 +240,36 @@ fn initialize(
                 template_readme_summary(sdk.template)
             ),
         ),
+        (
+            "README.md",
+            render_project_readme(&display_name, sdk.template),
+        ),
+        (".gitignore", "/target\n".to_owned()),
     ];
+    if sdk.template == PackageTemplate::Monitor {
+        files.push(("package/ui.qml", include_str!("monitor.qml").to_owned()));
+    }
+    // An existing project can have its own editor configuration.
+    if !manifest_dir.join(".vscode").exists() {
+        files.extend([
+            (
+                ".vscode/extensions.json",
+                include_str!("vscode/extensions.json").to_owned(),
+            ),
+            (
+                ".vscode/launch.json",
+                include_str!("vscode/launch.json").to_owned(),
+            ),
+            (
+                ".vscode/settings.json",
+                include_str!("vscode/settings.json").to_owned(),
+            ),
+            (
+                ".vscode/tasks.json",
+                include_str!("vscode/tasks.json").to_owned(),
+            ),
+        ]);
+    }
     for (relative, _) in &files {
         if manifest_dir.join(relative).exists() {
             return Err(format!(
@@ -286,9 +316,22 @@ fn template_name(template: PackageTemplate) -> &'static str {
 fn template_readme_summary(template: PackageTemplate) -> &'static str {
     match template {
         PackageTemplate::Minimal => "A minimal no-alloc Rust VESC package.",
-        PackageTemplate::Monitor => "A typed telemetry monitor Rust VESC package.",
+        PackageTemplate::Monitor => {
+            "Change `gauge_voltage` in `src/main.rs` to calibrate the voltage reading. Edit `package/ui.qml` to change the gauge in VESC Tool."
+        }
         PackageTemplate::Worker => "A periodic worker Rust VESC package with typed status replies.",
     }
+}
+
+fn render_project_readme(display_name: &str, template: PackageTemplate) -> String {
+    format!(
+        "# {display_name}\n\n{}\n\n## Build and test\n\nRun these commands from this project directory:\n\n```sh\ncargo test\ncargo vesc build\ncargo vesc size\n```\n\n`cargo vesc build` creates and audits the installable `.vescpkg` package. `cargo vesc size` reports the compiled package size.\n",
+        template_readme_summary(template)
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn render_template_main(template: PackageTemplate) -> &'static str {
@@ -367,6 +410,12 @@ struct MonitorStatus {
     queries: u32,
 }
 
+// Adjust this offset to calibrate the display against a reference reading.
+fn gauge_voltage(input: vescpkg_rs::InputVoltage) -> f32 {
+    const OFFSET_V: f32 = 0.0;
+    input.voltage().as_volts() + OFFSET_V
+}
+
 struct MonitorState {
     telemetry: FirmwareMotorTelemetry,
     queries: u32,
@@ -408,7 +457,7 @@ impl AppDataHandler for MonitorAppData {
         let Some(len) = context.with_state_mut(|state| {
             state.queries = state.queries.saturating_add(1);
             let status = MonitorStatus {
-                voltage_v: state.telemetry.input_voltage().voltage().as_volts(),
+                voltage_v: gauge_voltage(state.telemetry.input_voltage()),
                 mosfet_temp_c: state
                     .telemetry
                     .mosfet_temperature()
@@ -453,6 +502,15 @@ mod tests {
         assert!((status.mosfet_temp_c - 32.5).abs() < 0.2);
         assert!((status.motor_temp_c - 41.0).abs() < 0.2);
         assert_eq!(status.queries, 1);
+
+        fw.set_input_voltage_and_temperatures(
+            InputVoltage::new(Voltage::from_volts(48.0)),
+            MosfetTemperature::new(Temperature::from_degrees_celsius(30.0)),
+            MotorTemperature::new(Temperature::from_degrees_celsius(-5.0)),
+        );
+        let reply = pkg.dispatch_app_data(&[STATUS_COMMAND]).expect("second dispatch");
+        // Big-endian fields read by package/ui.qml, including the command ID.
+        assert_eq!(reply.as_bytes().unwrap(), &[1, 0x12, 0xc0, 1, 44, 0xff, 0xce, 0, 0, 0, 2]);
         assert!(pkg.stop());
     }
 }
@@ -605,16 +663,6 @@ fn validate_sdk_root(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn find_sdk_root(start: &Path) -> Option<PathBuf> {
-    start.ancestors().find_map(|ancestor| {
-        (ancestor.join("crates/vescpkg-rs/Cargo.toml").is_file()
-            && ancestor
-                .join("crates/vescpkg-build-support/Cargo.toml")
-                .is_file())
-        .then(|| ancestor.to_path_buf())
-    })
-}
-
 fn relative_path(from: &Path, to: &Path) -> Result<String, String> {
     let from_components = from.components().collect::<Vec<_>>();
     let to_components = to.components().collect::<Vec<_>>();
@@ -693,11 +741,99 @@ fn toml_escape(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{PackageTemplate, SdkSourceArgs, find_sdk_root, initialize};
+    use super::{GitRef, PackageTemplate, SdkSource, SdkSourceArgs, initialize};
     use std::path::{Path, PathBuf};
 
     fn sdk_root() -> PathBuf {
-        find_sdk_root(Path::new(env!("CARGO_MANIFEST_DIR"))).expect("locate SDK checkout")
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .find(|ancestor| {
+                ancestor.join("crates/vescpkg-rs/Cargo.toml").is_file()
+                    && ancestor
+                        .join("crates/vescpkg-build-support/Cargo.toml")
+                        .is_file()
+            })
+            .expect("locate SDK checkout")
+            .to_path_buf()
+    }
+
+    #[test]
+    fn sdk_source_defaults_to_portable_pinned_git_checkout() {
+        let source = SdkSourceArgs {
+            template: PackageTemplate::Minimal,
+            sdk_path: None,
+            sdk_git: None,
+            sdk_rev: None,
+            sdk_branch: None,
+            sdk_tag: None,
+        }
+        .resolve()
+        .expect("resolve default SDK source");
+
+        assert_eq!(
+            source,
+            SdkSource::Git {
+                url: "https://github.com/mjc/vesc-rust".to_owned(),
+                spec: Some(GitRef::Rev(
+                    "7848d4b0c6f63abd6dae9bc121d858739ab70da7".to_owned()
+                )),
+            }
+        );
+    }
+
+    #[test]
+    fn sdk_source_preserves_explicit_local_path() {
+        let sdk_root = sdk_root();
+        let source = SdkSourceArgs {
+            template: PackageTemplate::Minimal,
+            sdk_path: Some(sdk_root.clone()),
+            sdk_git: None,
+            sdk_rev: None,
+            sdk_branch: None,
+            sdk_tag: None,
+        }
+        .resolve()
+        .expect("resolve explicit local SDK source");
+
+        assert_eq!(source, SdkSource::LocalPath(sdk_root));
+    }
+
+    #[test]
+    fn sdk_source_preserves_explicit_git_ref_kinds() {
+        for (rev, branch, tag, expected) in [
+            (
+                Some("0123456789abcdef"),
+                None,
+                None,
+                GitRef::Rev("0123456789abcdef".to_owned()),
+            ),
+            (
+                None,
+                Some("release/1.x"),
+                None,
+                GitRef::Branch("release/1.x".to_owned()),
+            ),
+            (None, None, Some("v1.2.3"), GitRef::Tag("v1.2.3".to_owned())),
+        ] {
+            let source = SdkSourceArgs {
+                template: PackageTemplate::Minimal,
+                sdk_path: None,
+                sdk_git: Some("https://example.invalid/vesc-rust.git".to_owned()),
+                sdk_rev: rev.map(str::to_owned),
+                sdk_branch: branch.map(str::to_owned),
+                sdk_tag: tag.map(str::to_owned),
+            }
+            .resolve()
+            .expect("resolve explicit git source");
+
+            assert_eq!(
+                source,
+                SdkSource::Git {
+                    url: "https://example.invalid/vesc-rust.git".to_owned(),
+                    spec: Some(expected),
+                }
+            );
+        }
     }
 
     fn local_sdk(template: PackageTemplate) -> SdkSourceArgs {
@@ -789,7 +925,9 @@ mod tests {
     #[test]
     fn init_adds_scaffold_to_existing_directory_without_overwriting_files() {
         let root = tempfile::tempdir().expect("temp root");
-        std::fs::write(root.path().join("keep.txt"), "preserve").expect("sentinel");
+        let editor = root.path().join(".vscode");
+        std::fs::create_dir(&editor).expect("editor directory");
+        std::fs::write(editor.join("settings.json"), "{}").expect("user settings");
 
         initialize(
             "sample-package",
@@ -801,9 +939,10 @@ mod tests {
 
         assert!(root.path().join("Cargo.toml").is_file());
         assert_eq!(
-            std::fs::read_to_string(root.path().join("keep.txt")).expect("sentinel"),
-            "preserve"
+            std::fs::read_to_string(editor.join("settings.json")).expect("user settings"),
+            "{}"
         );
+        assert!(!editor.join("tasks.json").exists());
     }
 
     #[test]

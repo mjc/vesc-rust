@@ -59,6 +59,21 @@ pub(crate) struct ResolveOptions {
 
 #[cfg(feature = "cli")]
 impl PackageMetadata {
+    pub(crate) fn capability_hint(&self, command: &str) -> String {
+        let reason = if self.declared_capabilities.contains(command) {
+            "is declared but has no runtime adapter"
+        } else {
+            "is unavailable for this target"
+        };
+        format!(
+            "`{command}` {reason}. No command was run.\nSelected target: {} ({}) in package `{}`\nSupported package alternatives: {}",
+            self.target_name,
+            self.payload_kind.as_str(),
+            self.name,
+            self.capabilities.join(", ")
+        )
+    }
+
     pub(crate) fn to_json(&self) -> Value {
         serde_json::json!({
             "package": self.name, "package_id": self.id,
@@ -754,11 +769,9 @@ fn select_payload(
             .ok_or_else(|| BuildError("no Cargo.toml found".to_owned()))?,
     }
     .canonicalize()?;
-    let mut candidates = Vec::new();
-    for package in members {
-        let is_vesc = !package.metadata["vescpkg"].is_null();
+    for &package in &members {
         if package.manifest_path.canonicalize()? == current {
-            if is_vesc {
+            if !package.metadata["vescpkg"].is_null() {
                 return package_payload(package, selection);
             }
             return Err(BuildError(format!(
@@ -766,11 +779,8 @@ fn select_payload(
                 package.name
             )));
         }
-        if is_vesc {
-            candidates.push(package);
-        }
     }
-    candidates.sort_unstable_by_key(|p| &p.name);
+    let candidates = eligible_vescpkg_packages(&members);
     match candidates.as_slice() {
         [] => Err(BuildError(
             "no packages declare [package.metadata.vescpkg]. Select a package with -p <NAME>."
@@ -787,6 +797,19 @@ fn select_payload(
             first.name
         ))),
     }
+}
+
+/// Workspace packages eligible for implicit VESC package selection.
+pub(crate) fn eligible_vescpkg_packages<'a>(
+    members: &[&'a cargo_metadata::Package],
+) -> Vec<&'a cargo_metadata::Package> {
+    let mut packages = members
+        .iter()
+        .copied()
+        .filter(|package| !package.metadata["vescpkg"].is_null())
+        .collect::<Vec<_>>();
+    packages.sort_unstable_by_key(|package| &package.name);
+    packages
 }
 
 fn package_payload(

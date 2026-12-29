@@ -64,3 +64,49 @@ jobs:
           cargo install cargo-nextest --locked
       - name: Run full verification gates
         run: cargo xtask check-full
+
+  network-upgrade:
+    name: Installed CLI and real SDK upgrade
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Cargo fetches the pinned revision from this local Git repository.
+          fetch-depth: 0
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y gcc-arm-none-eabi libnewlib-arm-none-eabi libclang-dev libdbus-1-dev pkg-config
+      - name: Install Rust 1.101.0
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: thumbv7em-none-eabihf
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Cargo binary utilities
+        run: cargo install cargo-binutils --locked
+      - name: Create isolated install smoke-test directory
+        run: |
+          install_smoke_dir="$(mktemp -d "${RUNNER_TEMP}/vesc-install.XXXXXX")"
+          echo "INSTALL_SMOKE_DIR=${install_smoke_dir}" >> "$GITHUB_ENV"
+      - name: Install both CLI binaries from this revision
+        run: |
+          cargo install --git "file://${GITHUB_WORKSPACE}" --rev "$GITHUB_SHA" \
+            --target-dir "$INSTALL_SMOKE_DIR/cli-target" --locked cargo-vescpkg --bins
+      - name: Run installed CLIs outside the checkout
+        working-directory: ${{ env.INSTALL_SMOKE_DIR }}
+        run: |
+          cargo vescpkg --version
+          cargo vesc --version
+          cargo vesc new installed-monitor --template monitor
+          cmp "$GITHUB_WORKSPACE/crates/cargo-vescpkg/src/cli/monitor.qml" installed-monitor/package/ui.qml
+          cmp "$GITHUB_WORKSPACE/crates/cargo-vescpkg/src/cli/vscode/launch.json" installed-monitor/.vscode/launch.json
+      - name: Build the standalone monitor with the installed commands
+        working-directory: ${{ env.INSTALL_SMOKE_DIR }}/installed-monitor
+        run: |
+          cargo test
+          archive=$(cargo vesc build --compression fast)
+          cargo vesc inspect "$archive"
+      - name: Exercise and repeat the real SDK upgrade
+        run: cargo test --locked -p cargo-vescpkg --test vesc_cli -- --ignored upgrade_real_sdk_preserves_monitor_and_packaged_qml

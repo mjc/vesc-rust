@@ -7,11 +7,13 @@ repository root in the [vesc-rust development shell](../README.md#start-without-
 cargo vescpkg --help
 ```
 
-The [checkout alias](../.cargo/config.toml) runs the workspace CLI without
-a global install. For everyday builds and tests, start with
-`cargo vesc --help`. Use `cargo vescpkg` for package creation and device
-operations. See [building and inspecting a package](package-flow.md)
-and [local companion commands](package-commands.md) for offline workflows.
+The [checkout aliases](../.cargo/config.toml) run the workspace CLI without
+a global install. For host-only package work, start with `cargo vesc --help`;
+it supports the offline commands, `new`, `init`, `completions`, and
+`--version`. Use `cargo vescpkg` for device operations. See
+[building and inspecting a package](package-flow.md),
+[shell completions](completions.md), [VS Code setup](vscode.md), and
+[local companion commands](package-commands.md).
 
 The command does not require or invoke VESC Tool. Device operations use the
 VESC BLE UART or USB serial transport directly.
@@ -100,7 +102,9 @@ This table is checked against the live Clap subcommand list by a unit test.
 | `size-report` | read-only on the controller; host output only | Alias: `size`. Report native payload, `.vescpkg` archive, ELF section, symbol-category, double soft-float call-path, and thread-entry child sizes, with optional comparison against a supplied upstream `.vescpkg` archive |
 | `watch` | host build; package-mutating only with `--auto-install` | Build and validate on startup and after package input changes; install each successful archive only when explicitly enabled |
 | `inspect` | read-only on the controller; host validation only | Validate a `.vescpkg` archive and summarize its name, description, Lisp payload size, and QML metadata; use `--json` for structured output |
-| `new` | host-only | Create a standalone `#![forbid(unsafe_code)]`, panic-free native Rust VESC package from a built-in template (`--template minimal\|monitor\|worker`) using `--sdk-path` or `--sdk-git` (`--sdk-rev`/`--sdk-branch`/`--sdk-tag`), including `.cargo/config.toml` and host `FirmwareTest` coverage |
+| `completions` | host-only | [Generate shell completions](completions.md) for the invoked CLI |
+| `lisp` | device | [Run LispBM expressions](lisp.md) interactively on the controller |
+| `new` | host-only | Create a standalone project with a pinned SDK and host tests. Select `--template minimal\|monitor\|worker` or override the [SDK source](package-flow.md#start-a-package). |
 | `init` | host-only | Add a Rust VESC package scaffold (`--template minimal\|monitor\|worker`) to an existing directory without overwriting files |
 | `package-pack` | read-only on the controller; host output only | Pack an external `pkgdesc.qml` descriptor and its Lisp, QML, markdown, and native assets into a `.vescpkg` archive |
 | `audio-beep` | physical-output, package-specific | Ask the installed loopback package for one fixed, short FOC-audio beep and validate its typed response |
@@ -164,12 +168,12 @@ For command-specific flags, use the local CLI help, for example
 ## Host-only build
 
 ```console
-cargo vescpkg check -p vesc-example-loopback
-archive=$(cargo vescpkg build -p vesc-example-loopback)
-cargo vescpkg inspect "$archive"
-cargo vescpkg inspect "$archive" --json
-cargo vescpkg new sample-package
-cargo vescpkg init existing-package --name existing-package
+cargo vesc check -p vesc-example-loopback
+archive=$(cargo vesc build -p vesc-example-loopback)
+cargo vesc inspect "$archive"
+cargo vesc inspect "$archive" --json
+cargo vesc completions bash
+cargo vesc --version
 ```
 
 `check` and `build` compile, audit, assemble, and validate an artifact on the
@@ -183,7 +187,11 @@ multiple eligible packages, the error lists the choices. `deploy`,
 `control-loop-deploy` install the selected package on a controller, while
 `watch` builds repeatedly and installs only with `--auto-install`.
 
-`new` creates a new directory; `init` adds the scaffold to an existing directory and refuses to overwrite `Cargo.toml`, `build.rs`, `src/main.rs`, or `package/README.md`. Both commands use the SDK checkout that built `cargo-vescpkg` when available. Pass `--sdk-path <checkout>` when the checkout is elsewhere. The generated manifest uses relative path dependencies to that checkout and includes the release profile required by the VESC linker and flat-image audit.
+Outside this checkout, run `cargo vesc new sample-package` to create a project
+or `cargo vesc init` inside an existing directory. Both
+support `--template minimal|monitor|worker`. The monitor includes
+`package/ui.qml`. The [package guide](package-flow.md#start-a-package)
+covers the default SDK pin, local SDK overrides and upgrades.
 
 Build and check options:
 
@@ -202,15 +210,15 @@ relocations, flattens the ARM ELF, stages the complete `package/` asset tree,
 and validates the assembled archive. It writes only Cargo target output.
 
 To inspect native ELF and `.vescpkg` sizes for a built Cargo package, use
-`cargo vescpkg size`; omit `-p` to use the same package inference as build and
+`cargo vesc size`; omit `-p` to use the same package inference as build and
 check. Pass `--build` to build first. This writes under Cargo's target
 directory. `--compare <path>` compares against a captured upstream archive.
 Pass `--elf <path>` or `--vescpkg <path>` to inspect an explicit artifact
 without package selection.
 
 ```console
-cargo vescpkg size -p float-out-boy --build
-cargo vescpkg size-report -p float-out-boy --compare upstream-refloat.vescpkg
+cargo vesc size -p float-out-boy --build
+cargo vesc size -p float-out-boy --compare upstream-refloat.vescpkg
 ```
 
 To assemble an existing external `pkgdesc.qml` tree without Cargo metadata:

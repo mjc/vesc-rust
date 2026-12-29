@@ -1,0 +1,41 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "VESC: Debug workspace library tests",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["test", "-p", "${input:vescpkgPackage}", "--lib", "--no-run"]
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {},
+      "terminal": "integrated"
+    },
+    {
+      "name": "VESC: Debug workspace binary tests",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["test", "-p", "${input:vescpkgPackage}", "--bin", "${input:vescpkgBinary}", "--no-run"]
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {},
+      "terminal": "integrated"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "vescpkgPackage",
+      "type": "promptString",
+      "description": "Cargo workspace package name"
+    },
+    {
+      "id": "vescpkgBinary",
+      "type": "promptString",
+      "description": "Binary target name in the selected package"
+    }
+  ]
+}

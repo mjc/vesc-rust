@@ -1,0 +1,35 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "VESC: Check package",
+      "type": "process",
+      "command": "cargo",
+      "args": ["vesc", "check"],
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "VESC: Build package",
+      "group": "build",
+      "type": "process",
+      "command": "cargo",
+      "args": ["vesc", "build"],
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "VESC: Size report",
+      "type": "process",
+      "command": "cargo",
+      "args": ["vesc", "size", "--build"],
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "VESC: Host tests",
+      "group": "test",
+      "type": "process",
+      "command": "cargo",
+      "args": ["vesc", "test"],
+      "problemMatcher": ["$rustc"]
+    }
+  ]
+}

@@ -2,7 +2,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use vescpkg_client::DeviceArgs;
 #[cfg(test)]
 use vescpkg_client::{BleSelector, DeviceTarget};
@@ -12,14 +12,17 @@ use crate::package_transport::motion::{MonitorFormat, MonitorOptions, monitor};
 
 mod appconf;
 mod can;
+mod completions;
 mod discovery;
 mod doctor;
 mod extensions;
 mod init;
+mod lisp;
 mod packages;
 mod probes;
 mod profiles;
 mod qml;
+pub(crate) mod unsupported;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +30,7 @@ mod tests;
 #[derive(Debug, Parser)]
 #[command(
     name = "cargo-vescpkg",
+    version,
     bin_name = "cargo vescpkg",
     about = "Build, audit, install, and probe Rust VESC packages without VESC Tool",
     after_help = "\
@@ -47,6 +51,10 @@ struct Cli {
 
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 enum Command {
+    /// Generate shell completions for this CLI.
+    Completions { shell: clap_complete::Shell },
+    /// Open an interactive LispBM prompt on a controller. Expressions run on the device.
+    Lisp(lisp::LispArgs),
     /// List vescpkg-* companions on PATH without running them (offline).
     #[command(display_order = 13)]
     Extensions(ExtensionsArgs),
@@ -645,8 +653,46 @@ where
     }
 }
 
+fn short_command() -> clap::Command {
+    let full = Cli::command();
+    let commands = crate::vesc::SHORT_COMMANDS.iter().map(|&name| {
+        full.find_subcommand(name)
+            .expect("short commands must have a matching package command")
+            .clone()
+            .alias(None)
+            .name(name)
+    });
+    clap::Command::new("cargo-vesc")
+        .bin_name("cargo vesc")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about("Create, build and inspect Rust VESC packages")
+        .subcommands(commands)
+        .subcommand(clap::Command::new("test").about("Forward arguments to cargo test"))
+        .after_help("Try cargo vesc build -p float-out-boy\nUse cargo vesc --local <NS> --help for companion help, cargo vescpkg for device commands and cargo xtask for repository checks.")
+}
+
+pub(crate) fn run_short_args(args: Vec<std::ffi::OsString>) -> ExitCode {
+    let matches = match short_command().try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(error) => return print_clap_error(error),
+    };
+    // The short CLI displays the aliases as the actual subcommand names.
+    let parsed = match matches.subcommand() {
+        Some(("audit", args)) => ElfAuditArgs::from_arg_matches(args).map(Command::ElfAudit),
+        Some(("size", args)) => SizeReportArgs::from_arg_matches(args).map(Command::SizeReport),
+        _ => Command::from_arg_matches(&matches),
+    };
+    match parsed {
+        Ok(Command::Completions { shell }) => completions::run(shell, true),
+        Ok(command) => run_command(command),
+        Err(error) => print_clap_error(error),
+    }
+}
+
 fn run_command(command: Command) -> ExitCode {
     match command {
+        Command::Completions { shell } => completions::run(shell, false),
+        Command::Lisp(args) => lisp::run(args),
         Command::Extensions(args) => extensions::run_discovery(args.json),
         Command::Doctor(args) => doctor::run_doctor(args),
         Command::Resolve(args) => packages::run_resolve(args),
