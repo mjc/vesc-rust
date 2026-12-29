@@ -17,7 +17,9 @@ audio-smoke = []
 control-loop = []
 
 [dependencies]
+vesc-math = { path = "../vesc-math", default-features = false }
 vescpkg-derive = { path = "../vescpkg-derive", optional = true }
+vesc-units = { path = "../vesc-units", default-features = false }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
 no-panic = { version = "0.1.38", optional = true }

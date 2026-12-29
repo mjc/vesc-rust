@@ -34,7 +34,7 @@ fn settings_with(electrical: RawElectricalLimits, resistance_ohm: f32) -> KeelSe
 fn patch_kl02_float(base: &[u8; IMAGE_LEN], offset: usize, value: f32) -> [u8; IMAGE_LEN] {
     let mut image = *base;
     image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    let checksum = crc32(&image[..60]);
+    let checksum = vesc_protocol::crc32_ieee(&image[..60]);
     image[60..64].copy_from_slice(&checksum.to_le_bytes());
     image
 }

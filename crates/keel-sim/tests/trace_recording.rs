@@ -2,7 +2,7 @@
 
 use keel_sim::recording::TraceRecording;
 use keel_trace::{TraceActionMarker, TraceStopState};
-use vescpkg_rs_units::mechanics::{Current, Seconds};
+use vesc_units::mechanics::{Current, Seconds};
 
 const TRACE_CSV: &str = "# snapshot_id=42 count=3 stop_stage=false stop_reason=0\ntime_ticks,dt_s,cmd_age_ticks,pitch_rad,rate_rad_s,speed_mps,erpm,iq_a,cmd_a,adc0_v,adc1_v\n4294967280,0.002,, -0.25,-0.1,1.5,100,-3,2,1.2,1.3\n44,0.002,3,0.5,0.2,-2,-200,4,-5,2.1,2.2\n64,0.002,4,-0.75,-0.3,3,300,-6,7,3.1,3.2\n";
 

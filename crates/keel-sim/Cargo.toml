@@ -27,7 +27,7 @@ test = true
 
 [dependencies]
 keel-trace = { path = "../keel-trace" }
-vescpkg-rs-units = { path = "../vescpkg-rs-units", features = ["std"] }
+vesc-units = { path = "../vesc-units", features = ["std"] }
 
 [dev-dependencies]
 keel-core = { path = "../keel-core" }

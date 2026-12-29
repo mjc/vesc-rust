@@ -1,7 +1,6 @@
 //! Compare the embedded bench controller with the original f64 solver.
 use super::Predictive;
 use keel_core::balance::{Bounds, Controller, Observation};
-use vescpkg_rs_units as vesc_units;
 
 fn observe(pitch: f32, rate: f32, speed: f32, iq: f32) -> Observation {
     Observation {

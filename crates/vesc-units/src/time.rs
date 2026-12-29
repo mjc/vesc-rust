@@ -6,33 +6,18 @@
 use core::time::Duration;
 
 use crate::scalar_unit;
+use vesc_math::{div_const_u32, div_rem_const_u32};
 
 /// VESC system tick rate: 100 us resolution.
 pub const SYSTEM_TICK_RATE_HZ: u32 = 10_000;
 
-#[expect(
-    clippy::as_conversions,
-    reason = "fugit takes the clock frequency as a u64 const parameter"
-)]
-type Ticks = fugit::TimerDurationU32<{ SYSTEM_TICK_RATE_HZ as u64 }>;
+const TICKS_PER_MILLI: u32 = SYSTEM_TICK_RATE_HZ / 1_000;
 const NANOS_PER_TICK: u32 = 1_000_000_000 / SYSTEM_TICK_RATE_HZ;
 
 /// Duration measured in VESC 100 us system ticks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct TickDuration(Ticks);
-
-impl Default for TickDuration {
-    fn default() -> Self {
-        Self::ZERO
-    }
-}
-
-impl core::hash::Hash for TickDuration {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.as_ticks().hash(state);
-    }
-}
+pub struct TickDuration(u32);
 
 impl TickDuration {
     /// The smallest interval the system counter can measure.
@@ -44,19 +29,19 @@ impl TickDuration {
     /// Construct a duration from VESC 100 us ticks.
     #[must_use]
     pub const fn from_ticks(ticks: u32) -> Self {
-        Self(fugit::TimerDurationU32::from_ticks(ticks))
+        Self(ticks)
     }
 
     /// Return the raw 100 us tick count.
     #[must_use]
     pub const fn as_ticks(self) -> u32 {
-        self.0.as_ticks()
+        self.0
     }
 
     /// Return this duration truncated to whole milliseconds.
     #[must_use]
     pub const fn as_millis(self) -> u32 {
-        self.0.as_millis()
+        div_const_u32::<TICKS_PER_MILLI>(self.0)
     }
 
     /// Convert this duration to VESC's floating-point seconds representation.
@@ -68,15 +53,18 @@ impl TickDuration {
     /// Convert a standard duration only if it fits in whole system ticks.
     #[must_use]
     pub fn checked_from_duration(duration: Duration) -> Option<Self> {
-        let nanos = duration.subsec_nanos();
-        if !nanos.is_multiple_of(NANOS_PER_TICK) {
+        const MAX_WHOLE_SECS: u32 = u32::MAX / SYSTEM_TICK_RATE_HZ;
+        let (subsec_ticks, rem_nanos) =
+            div_rem_const_u32::<NANOS_PER_TICK>(duration.subsec_nanos());
+        if rem_nanos != 0 {
             return None;
         }
-        let whole = u32::try_from(duration.as_secs())
-            .ok()?
-            .checked_mul(SYSTEM_TICK_RATE_HZ)?;
-        whole
-            .checked_add(nanos / NANOS_PER_TICK)
+        let secs = u32::try_from(duration.as_secs()).ok()?;
+        if secs > MAX_WHOLE_SECS {
+            return None;
+        }
+        secs.wrapping_mul(SYSTEM_TICK_RATE_HZ)
+            .checked_add(subsec_ticks)
             .map(Self::from_ticks)
     }
 
@@ -89,7 +77,7 @@ impl TickDuration {
     /// Convert milliseconds, clamping at the largest representable interval.
     #[must_use]
     pub const fn saturating_from_millis(millis: u32) -> Self {
-        Self::from_ticks(millis.saturating_mul(SYSTEM_TICK_RATE_HZ / 1_000))
+        Self::from_ticks(millis.saturating_mul(TICKS_PER_MILLI))
     }
 
     /// Return the exact number of microseconds, including intervals longer than an hour.
@@ -99,29 +87,14 @@ impl TickDuration {
     }
 }
 
-impl From<Ticks> for TickDuration {
-    fn from(duration: Ticks) -> Self {
-        Self(duration)
-    }
-}
-
-impl From<TickDuration> for Ticks {
-    fn from(ticks: TickDuration) -> Self {
-        ticks.0
-    }
-}
-
 impl From<TickDuration> for Duration {
     fn from(ticks: TickDuration) -> Self {
-        let raw = ticks.as_ticks();
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "SYSTEM_TICK_RATE_HZ is nonzero and (raw % SYSTEM_TICK_RATE_HZ) * NANOS_PER_TICK < 1_000_000_000"
-        )]
-        Self::new(
-            u64::from(raw / SYSTEM_TICK_RATE_HZ),
-            (raw % SYSTEM_TICK_RATE_HZ) * NANOS_PER_TICK,
-        )
+        const MAX_REM_TICKS: u32 = SYSTEM_TICK_RATE_HZ - 1;
+        let (secs, rem_ticks) = div_rem_const_u32::<SYSTEM_TICK_RATE_HZ>(ticks.as_ticks());
+        // Bound `rem_ticks` visibly so LLVM proves `nanos < 1_000_000_000` and
+        // eliminates `Duration::new`'s division-by-1e9 normalization branch.
+        let bounded_rem = rem_ticks.min(MAX_REM_TICKS);
+        Self::new(u64::from(secs), bounded_rem.wrapping_mul(NANOS_PER_TICK))
     }
 }
 
@@ -132,12 +105,12 @@ impl From<TickDuration> for Duration {
 /// cannot be distinguished from a reversed pair.
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::SystemInstant;
+/// use vesc_units::SystemInstant;
 /// let _ = SystemInstant::from_ticks(1) > SystemInstant::from_ticks(u32::MAX);
 /// ```
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::SystemInstant;
+/// use vesc_units::SystemInstant;
 /// let now = SystemInstant::from_ticks(10);
 /// let _ = now.wrapping_add(now);
 /// ```

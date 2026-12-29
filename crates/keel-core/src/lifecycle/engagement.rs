@@ -5,7 +5,7 @@
 //! [`BoardParams`] preservation invariants. Direct-drive EUC callers never
 //! synthesize `Pads::Both`.
 
-use vescpkg_rs_units::{Acceleration, Angle, Current, Speed};
+use vesc_units::{Acceleration, Angle, Current, Speed};
 
 use crate::balance::Observation;
 use crate::lifecycle::{Decision, Pads, Protection, Stop};
@@ -485,7 +485,7 @@ impl<P: EngagementPolicy> VehicleLifecycle<P> {
 
 #[cfg(test)]
 mod tests {
-    use vescpkg_rs_units::{Acceleration, Angle, AngularVelocity, Current, Speed, VescSeconds};
+    use vesc_units::{Acceleration, Angle, AngularVelocity, Current, Speed, VescSeconds};
 
     use super::{
         BoardFootpadPolicy, EngagementPolicy, EngagementStatus, EucEngagement, EucEngagementPolicy,

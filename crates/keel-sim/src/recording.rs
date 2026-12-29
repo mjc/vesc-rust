@@ -1,8 +1,8 @@
 //! Typed host import for Keel trace recordings.
 
 use keel_trace::{TraceActionMarker, TraceError, TraceSnapshot, TraceStopState, read_trace_csv};
-use vescpkg_rs_units::mechanics::{Angle, AngularVelocity, Current, Seconds, Speed};
-use vescpkg_rs_units::{Rpm, Voltage};
+use vesc_units::mechanics::{Angle, AngularVelocity, Current, Seconds, Speed};
+use vesc_units::{Rpm, Voltage};
 
 /// One imported Keel sample with stable row identity and typed measurements.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -3,7 +3,7 @@
 use core::error::Error;
 use core::fmt;
 
-use vescpkg_rs_units::mechanics::{
+use vesc_units::mechanics::{
     Acceleration, Angle, AngularAcceleration, AngularVelocity, Curvature, Energy, Force, Power,
     Speed, Torque,
 };

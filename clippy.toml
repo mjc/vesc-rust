@@ -1,7 +1,7 @@
 # These wrappers implement arithmetic by delegating to primitive `f32`, whose
 # operators do not panic or overflow. Keep integer and unaudited operator types
 # covered by `clippy::arithmetic_side_effects`.
-# Clippy matches crate-relative def paths inside the defining crate (`vescpkg-rs-units`).
+# Clippy matches crate-relative def paths inside the defining crate (`vesc-units`).
 arithmetic-side-effects-allowed = [
   "motion::Angle",
   "motion::AngularVelocity",
@@ -30,20 +30,20 @@ arithmetic-side-effects-allowed = [
   "vescpkg_rs::Torque",
   "vescpkg_rs::VescSeconds",
   "vescpkg_rs::Voltage",
-  "vescpkg_rs_units::Acceleration",
-  "vescpkg_rs_units::AccelerationG",
-  "vescpkg_rs_units::Angle",
-  "vescpkg_rs_units::AngularVelocity",
-  "vescpkg_rs_units::Current",
-  "vescpkg_rs_units::PropulsionGain",
-  "vescpkg_rs_units::Ratio",
-  "vescpkg_rs_units::Resistance",
-  "vescpkg_rs_units::Rpm",
-  "vescpkg_rs_units::SampleRate",
-  "vescpkg_rs_units::SignedRatio",
-  "vescpkg_rs_units::Speed",
-  "vescpkg_rs_units::Temperature",
-  "vescpkg_rs_units::Torque",
-  "vescpkg_rs_units::VescSeconds",
-  "vescpkg_rs_units::Voltage",
+  "vesc_units::Acceleration",
+  "vesc_units::AccelerationG",
+  "vesc_units::Angle",
+  "vesc_units::AngularVelocity",
+  "vesc_units::Current",
+  "vesc_units::PropulsionGain",
+  "vesc_units::Ratio",
+  "vesc_units::Resistance",
+  "vesc_units::Rpm",
+  "vesc_units::SampleRate",
+  "vesc_units::SignedRatio",
+  "vesc_units::Speed",
+  "vesc_units::Temperature",
+  "vesc_units::Torque",
+  "vesc_units::VescSeconds",
+  "vesc_units::Voltage",
 ]

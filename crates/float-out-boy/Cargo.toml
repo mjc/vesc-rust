@@ -24,9 +24,10 @@ test-support = ["vescpkg-rs/test-support"]
 bitflags = { version = "2.13.3", default-features = false }
 pin-init = "0.2.0"
 refloat-protocol = { path = "../refloat-protocol" }
+vesc-math = { path = "../vesc-math", default-features = false }
 vesc-protocol = { path = "../vesc-protocol" }
 vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "in-place-init", "math", "macros", "panic-never"] }
-vescpkg-rs-units = { path = "../vescpkg-rs-units", default-features = false }
+vesc-units = { path = "../vesc-units", default-features = false }
 
 [build-dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

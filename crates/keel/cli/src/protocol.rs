@@ -6,8 +6,8 @@ use keel_protocol::{
     ActionRequest, ArmCommand, ArmMode, ConfigReply, ConfigWritePayload, DiagnosticsReply,
     EquilibriumMode, PersistenceReply, PersistenceState, StatusReply, TimingReply,
 };
+use vesc_units::SystemInstant;
 use vescpkg_client::VescClientError;
-use vescpkg_rs_units::SystemInstant;
 
 use crate::cli::ConfigArgs;
 

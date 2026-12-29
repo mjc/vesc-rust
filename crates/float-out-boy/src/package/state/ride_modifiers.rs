@@ -1,6 +1,7 @@
 use crate::config::FloatOutBoyConfigImage;
 use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyWheelSlipState};
+use vesc_units::numeric::WrappedAngleMotion;
 #[cfg(test)]
 use vescpkg_rs::Current;
 use vescpkg_rs::{
@@ -9,7 +10,6 @@ use vescpkg_rs::{
 use vescpkg_rs::{
     SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection, SmoothSetpointMultiplier,
 };
-use vescpkg_rs_units::numeric::WrappedAngleMotion;
 
 const LOOP_HERTZ_COMPAT: f32 = 720.0;
 const TURN_TILT_YAW_CUTOFF: Frequency = Frequency::from_hertz(25.0);
@@ -361,10 +361,10 @@ impl RideModifierState {
     fn update_nose(&mut self, config: &FloatOutBoyConfigImage, erpm: Rpm, elapsed: VescSeconds) {
         // C map: constant/variable nose target and rate limit mirror
         // `third_party/float-out-boy/src/main.c:746-758` and configuration at `:165-173`.
-        self.nose = vescpkg_rs_units::numeric::slew_toward(
+        self.nose = vesc_units::numeric::slew_toward(
             self.nose,
             nose_target(config, erpm),
-            vescpkg_rs_units::numeric::angle_step(config.nose_angling_speed(), elapsed),
+            vesc_units::numeric::angle_step(config.nose_angling_speed(), elapsed),
         );
     }
 
@@ -408,7 +408,7 @@ impl RideModifierState {
             0.0
         };
         let accept =
-            vescpkg_rs_units::numeric::ema_alpha(Frequency::from_hertz(cutoff_hertz), update_rate);
+            vesc_units::numeric::ema_alpha(Frequency::from_hertz(cutoff_hertz), update_rate);
         self.atr.accel_diff = if accept == 0.0 {
             0.0
         } else {
@@ -456,7 +456,7 @@ impl RideModifierState {
         let limit = config.atr_angle_limit().as_degrees().abs();
         let target = Angle::from_degrees(clamp_f32(target, -limit, limit));
         let transition_alpha =
-            vescpkg_rs_units::numeric::ema_alpha(Frequency::from_hertz(6.0), update_rate);
+            vesc_units::numeric::ema_alpha(Frequency::from_hertz(6.0), update_rate);
         self.atr.transition_target = self.atr.transition_target.lerp(target, transition_alpha);
         self.atr.transition_boost = atr_transition_multiplier(
             self.atr.angle.value(),
@@ -529,9 +529,10 @@ impl RideModifierState {
         config: crate::config::FloatOutBoyBalanceConfig<'_>,
         frequency: SampleRate,
     ) {
-        self.turn.yaw_filter_alpha = vescpkg_rs::Ratio::clamped(
-            vescpkg_rs_units::numeric::ema_alpha(TURN_TILT_YAW_CUTOFF, frequency),
-        );
+        self.turn.yaw_filter_alpha = vescpkg_rs::Ratio::clamped(vesc_units::numeric::ema_alpha(
+            TURN_TILT_YAW_CUTOFF,
+            frequency,
+        ));
         let winddown_time_constant = VescSeconds::from_seconds(0.2);
         let time_constant = config.turn_tilt_filter_time_constant();
         let speed_time_constant = VescSeconds::from_seconds(time_constant.as_seconds() * 0.5);

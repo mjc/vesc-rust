@@ -568,7 +568,7 @@ impl ImuOrientation {
         let Some([qw, qx, qy, qz]) = self.0.normalized_wxyz() else {
             return Angle::ZERO;
         };
-        Angle::from_radians(vescpkg_rs_units::math::atan2(
+        Angle::from_radians(vesc_math::atan2(
             2.0 * (qw * qx + qy * qz),
             1.0 - 2.0 * (qx * qx + qy * qy),
         ))
@@ -582,7 +582,7 @@ impl ImuOrientation {
             return Angle::ZERO;
         };
         let projection = -2.0 * (qx * qz - qw * qy);
-        Angle::from_radians(vescpkg_rs_units::math::asin_with(
+        Angle::from_radians(vesc_math::asin_with(
             projection.clamp(-1.0, 1.0),
             crate::sqrt,
         ))

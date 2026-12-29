@@ -1,8 +1,9 @@
 [workspace]
 members = [
     "crates/refloat-protocol",
+    "crates/vesc-math",
     "crates/vescpkg-rs-sys",
-    "crates/vescpkg-rs-units",
+    "crates/vesc-units",
     "crates/vescpkg-build-support",
     "crates/vescpkg-derive",
     "crates/vescpkg-rs",
@@ -13,6 +14,7 @@ members = [
     "examples/loopback",
     "examples/alloc-smoke",
     "examples/control-loop-smoke",
+    "examples/thumbv6m-smoke",
     "crates/float-out-boy",
     "crates/float-out-boy/cli",
     "crates/keel-core",
@@ -33,6 +35,7 @@ default-members = [
     "examples/loopback",
     "examples/alloc-smoke",
     "examples/control-loop-smoke",
+    "examples/thumbv6m-smoke",
     "crates/float-out-boy",
     "crates/float-out-boy/cli",
     "crates/keel-core",

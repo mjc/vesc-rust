@@ -1,9 +1,10 @@
 //! Reusable `no_std` measurement newtypes for VESC-related Rust code.
 //!
 //! This crate owns physical units only. VESC-specific meanings such as motor
-//! current versus battery current belong in `vescpkg-rs-types`; raw firmware ABI
+//! current versus battery current belong in `vescpkg-rs::types`; raw firmware ABI
 //! values belong in `vescpkg-rs-sys`; raw protocol byte conversion belongs in
-//! `vesc-protocol`.
+//! `vesc-protocol`; pure embedded math and constant division belong in
+//! `vesc-math`.
 //!
 //! This is an unofficial Rust crate for VESC package experiments; it is not an
 //! official VESC project or endorsed package API.
@@ -20,7 +21,7 @@
 //! Use these local newtypes as the normal public API for physical measurements:
 //!
 //! ```
-//! use vescpkg_rs_units::prelude::*;
+//! use vesc_units::prelude::*;
 //!
 //! let pack_voltage = Voltage::from_volts(50.4);
 //! let speed = Speed::from_kilometers_per_hour(36.0);
@@ -37,7 +38,7 @@
 //! to pass measurements around:
 //!
 //! ```
-//! use vescpkg_rs_units::Voltage;
+//! use vesc_units::Voltage;
 //!
 //! let voltage = Voltage::from_volts(57.0);
 //! let abi_value: f32 = voltage.as_volts();
@@ -48,13 +49,13 @@
 //! Implicit primitive erasure is intentionally not available:
 //!
 //! ```compile_fail
-//! use vescpkg_rs_units::Voltage;
+//! use vesc_units::Voltage;
 //!
 //! let _: f32 = Voltage::from_volts(57.0).into();
 //! ```
 //!
 //! ```compile_fail
-//! use vescpkg_rs_units::Ratio;
+//! use vesc_units::Ratio;
 //!
 //! let ratio = Ratio::from_ratio(0.75).expect("valid");
 //! let _: f32 = ratio.into();
@@ -96,15 +97,13 @@ extern crate std;
 
 mod macros;
 pub(crate) use macros::{
-    bounded_unit, scalar_int_unit, scalar_unit, scalar_unit_f64, scalar_unit_f64_ops,
+    bounded_unit, scalar_int_unit, scalar_signed_int_unit, scalar_unit, scalar_unit_f64,
+    scalar_unit_f64_ops,
 };
 
 pub mod battery;
-pub mod const_div;
 pub mod electrical;
-pub mod fixed_point;
 pub mod gnss;
-pub mod math;
 pub mod mechanics;
 pub mod motion;
 pub mod numeric;
@@ -113,32 +112,29 @@ pub mod temperature;
 pub mod time;
 
 pub use battery::{Charge, DistancePerEnergy, Energy, EnergyPerDistance};
-pub use const_div::{By, DivConst, scale_ratio_floor, scale_ratio_round};
 pub use electrical::{
-    Current, DeciampCurrent, FluxLinkage, Inductance, MagneticFluxDensity, Power, Resistance,
-    Voltage,
-};
-pub use fixed_point::{
-    div_rem_permille_by_10, div_rem_u16_by_10, div_u8_by_3, div_u16_by_10, div_u32_by_10_000,
-    percent_floor_from_permille, percent_to_u8, scale_u8, scale_u8_by_tenths,
+    BoundedCentiampCurrent, CentiampCurrent, Current, DeciampCurrent, DecivoltVoltage, FluxLinkage,
+    Inductance, MagneticFluxDensity, MilliohmResistance, Power, Resistance, Voltage,
 };
 pub use gnss::{GnssCoordinateError, Height, Latitude, Longitude};
 pub use motion::{
     Acceleration, AccelerationG, Angle, AngularVelocity, Distance, PropulsionGain,
     PropulsionGainError, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2, Speed, TachometerSteps, Torque,
 };
-pub use ratio::{Percent, Ratio, SignedRatio, slew_toward_i8};
+pub use ratio::{Percent, Ratio, SignedRatio};
 pub use temperature::Temperature;
 pub use time::{
     Frequency, SYSTEM_TICK_RATE_HZ, SampleRate, SystemInstant, TickDuration, VescSeconds,
 };
+pub use vesc_math::BoundedU32;
 /// Common package-author imports for typed unit calculations.
 pub mod prelude {
     pub use crate::{
-        Acceleration, AccelerationG, Angle, AngularVelocity, BoundedUnitError, Charge, Current,
-        DeciampCurrent, Distance, DistancePerEnergy, Energy, EnergyPerDistance, Finite,
-        FiniteScalarValue, FluxLinkage, Frequency, Height, Inductance, Latitude, Longitude,
-        MagneticFluxDensity, NonFiniteValueError, Percent, Power, PropulsionGain,
+        Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent, BoundedU32,
+        BoundedUnitError, CentiampCurrent, Charge, Current, DeciampCurrent, DecivoltVoltage,
+        Distance, DistancePerEnergy, Energy, EnergyPerDistance, Finite, FiniteScalarValue,
+        FluxLinkage, Frequency, Height, Inductance, Latitude, Longitude, MagneticFluxDensity,
+        MilliohmResistance, NonFiniteValueError, Percent, Power, PropulsionGain,
         PropulsionGainError, Ratio, Resistance, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2,
         SYSTEM_TICK_RATE_HZ, SampleRate, SignedRatio, Speed, SystemInstant, TachometerSteps,
         Temperature, TickDuration, Torque, VescSeconds, Voltage,

@@ -1,6 +1,6 @@
 //! Opt-in rolling, tire-slip, and airborne contact dynamics.
 
-use vescpkg_rs_units::mechanics::{
+use vesc_units::mechanics::{
     Acceleration, Angle, AngularAcceleration, Distance, Force, Seconds, Speed,
 };
 
@@ -153,7 +153,7 @@ impl ContactState {
             forward,
             up,
             self.state.deck_rate(),
-            vescpkg_rs_units::mechanics::AngularVelocity::from_radians_per_second(rotor_rate),
+            vesc_units::mechanics::AngularVelocity::from_radians_per_second(rotor_rate),
         )
         .ok_or(PhysicsError::NonFiniteOutput)
     }
@@ -704,7 +704,7 @@ impl ContactState {
             .try_with_speed(Speed::from_meters_per_second(common))
             .and_then(|state| {
                 state.try_with_rider_rate(
-                    vescpkg_rs_units::mechanics::AngularVelocity::from_radians_per_second(
+                    vesc_units::mechanics::AngularVelocity::from_radians_per_second(
                         state.rider_rate().as_radians_per_second() + delta_rider_rate,
                     ),
                 )
@@ -746,7 +746,7 @@ impl ContactState {
             ))
             .and_then(|state| {
                 state.try_with_rider_rate(
-                    vescpkg_rs_units::mechanics::AngularVelocity::from_radians_per_second(
+                    vesc_units::mechanics::AngularVelocity::from_radians_per_second(
                         state.rider_rate().as_radians_per_second() + delta_rider_rate,
                     ),
                 )
@@ -771,13 +771,13 @@ impl ContactState {
             Angle::from_radians(
                 state.deck().as_radians() + (deck_rate + 0.5 * deck_accel * dt) * dt,
             ),
-            vescpkg_rs_units::mechanics::AngularVelocity::from_radians_per_second(
+            vesc_units::mechanics::AngularVelocity::from_radians_per_second(
                 deck_rate + deck_accel * dt,
             ),
             Angle::from_radians(
                 state.rider().as_radians() + (rider_rate + 0.5 * rider_accel * dt) * dt,
             ),
-            vescpkg_rs_units::mechanics::AngularVelocity::from_radians_per_second(
+            vesc_units::mechanics::AngularVelocity::from_radians_per_second(
                 rider_rate + rider_accel * dt,
             ),
         )
@@ -814,13 +814,13 @@ impl ContactState {
             Angle::from_radians(
                 state.deck().as_radians() + (deck_rate + 0.5 * deck_accel * dt) * dt,
             ),
-            vescpkg_rs_units::mechanics::AngularVelocity::from_radians_per_second(
+            vesc_units::mechanics::AngularVelocity::from_radians_per_second(
                 deck_rate + deck_accel * dt,
             ),
             Angle::from_radians(
                 state.rider().as_radians() + (rider_rate + 0.5 * rider_accel * dt) * dt,
             ),
-            vescpkg_rs_units::mechanics::AngularVelocity::from_radians_per_second(
+            vesc_units::mechanics::AngularVelocity::from_radians_per_second(
                 rider_rate + rider_accel * dt,
             ),
         )
@@ -880,7 +880,7 @@ fn crossing_fraction(gap: f64, rate: f64, accel: f64, dt: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::vehicle::{BoardMechanics, RiderMechanics};
-    use vescpkg_rs_units::mechanics::{Seconds, Torque};
+    use vesc_units::mechanics::{Seconds, Torque};
 
     fn plant() -> Plant {
         Plant::new(

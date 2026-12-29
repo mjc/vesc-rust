@@ -9,7 +9,7 @@ use keel_core::lifecycle::{
 use keel_core::ride::{BoardParams, EquilibriumMode, PostureGain, RawBoardParams};
 use keel_core::{SystemInstant, TickDuration};
 use proptest::prelude::*;
-use vescpkg_rs_units::{
+use vesc_units::{
     Acceleration, Angle, AngularVelocity, Current, Ratio, Resistance, Speed, Temperature,
     VescSeconds, Voltage,
 };

@@ -23,7 +23,7 @@ const _: [(); 916] = [(); core::mem::size_of::<MotorKinematicsTracker>()];
 impl MotorKinematicsTracker {
     pub(super) fn configure(&mut self, sample_rate: vescpkg_rs::SampleRate) {
         MOTOR_KINEMATICS_CONFIG.configure(&mut self.motion, sample_rate);
-        self.smoothing = vescpkg_rs_units::numeric::ema_alpha(MOTOR_DATA_EMA_CUTOFF, sample_rate);
+        self.smoothing = vesc_units::numeric::ema_alpha(MOTOR_DATA_EMA_CUTOFF, sample_rate);
     }
 }
 

@@ -9,7 +9,7 @@ mod transient;
 
 use core::f32::consts::TAU;
 
-use vescpkg_rs_units::{Acceleration, Angle, AngularVelocity, Current, Ratio, VescSeconds};
+use vesc_units::{Acceleration, Angle, AngularVelocity, Current, Ratio, VescSeconds};
 
 use crate::balance::{Bounds, Observation, relax};
 pub(crate) use board_params::KT;

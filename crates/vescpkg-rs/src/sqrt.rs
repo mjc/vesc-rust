@@ -1,5 +1,5 @@
 //! Cortex-M4F hardware `vsqrt.f32` wrapper, falling back to
-//! [`vescpkg_rs_units::math::sqrt`] on non-VFP targets.
+//! [`vesc_math::sqrt`] on non-VFP targets.
 
 #[cfg(all(
     target_arch = "arm",
@@ -41,6 +41,6 @@ pub(crate) fn sqrt(x: f32) -> f32 {
     }
     #[cfg(not(all(target_arch = "arm", target_abi = "eabihf")))]
     {
-        vescpkg_rs_units::math::sqrt(x)
+        vesc_math::sqrt(x)
     }
 }

@@ -44,7 +44,7 @@ pub use lifecycle::engagement::{
     EucLiftSwitch, EucModeSwitch, VehicleFrame, VehicleLifecycle,
 };
 pub use ride::{ControlAllocation, RawVehicleProfile, VehicleProfile};
-pub use vescpkg_rs_units::{SystemInstant, TickDuration};
+pub use vesc_units::{SystemInstant, TickDuration};
 
 /// Local first move in amps for a fresh predictive solve about upright.
 /// Pitch and pitch rate are nose-down positive in rad and rad/s. The third

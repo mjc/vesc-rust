@@ -1,5 +1,5 @@
 [package]
-name = "vescpkg-rs-units"
+name = "vesc-units"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
@@ -14,10 +14,7 @@ fmt = []
 std = []
 
 [dependencies]
-fugit = { version = "0.6", default-features = false }
-
-[dev-dependencies]
-libm = "0.2"
+vesc-math = { path = "../vesc-math", default-features = false }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true

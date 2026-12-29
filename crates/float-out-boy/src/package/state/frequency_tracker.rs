@@ -95,7 +95,7 @@ pub(super) fn default_balance_filter_accel_smoothing() -> Ratio {
 }
 
 pub(super) fn balance_filter_accel_smoothing(imu_frequency: SampleRate) -> Ratio {
-    Ratio::from_ratio(vescpkg_rs_units::numeric::ema_alpha(
+    Ratio::from_ratio(vesc_units::numeric::ema_alpha(
         Frequency::from_hertz(8.0),
         imu_frequency,
     ))

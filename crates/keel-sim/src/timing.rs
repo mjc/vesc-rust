@@ -1,6 +1,6 @@
 //! Separate delay lines for sampled sensors and the realized current.
 
-use vescpkg_rs_units::mechanics::{Current, Seconds};
+use vesc_units::mechanics::{Current, Seconds};
 
 use crate::state::TimeStep;
 

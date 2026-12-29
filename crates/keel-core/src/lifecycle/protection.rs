@@ -1,7 +1,7 @@
 //! Independent vetoes for a low-speed test fixture. The phase-current
 //! caps must already account for firmware derating and battery authority.
 
-use vescpkg_rs_units::{Current, Power, Ratio, Resistance, Speed, Temperature, Voltage};
+use vesc_units::{Current, Power, Ratio, Resistance, Speed, Temperature, Voltage};
 
 use super::{Bounds, BrakeMargin, Protection};
 use crate::ride::BoardParams;

@@ -7,13 +7,13 @@ use super::{
 use crate::balance::{Bounds, Observation};
 use crate::ride::{Assistance, BoardParams, ContactInput, ControlContext, EquilibriumMode, Ride};
 use crate::{SystemInstant, TickDuration};
-use vescpkg_rs_units::{Acceleration, Angle, Current, Ratio, Speed, VescSeconds};
+use vesc_units::{Acceleration, Angle, Current, Ratio, Speed, VescSeconds};
 
 mod timing {
     use core::ops::RangeInclusive;
 
     use crate::TickDuration;
-    use vescpkg_rs_units::{Current, VescSeconds};
+    use vesc_units::{Current, VescSeconds};
 
     pub(super) const INITIAL_GAP: TickDuration = TickDuration::from_ticks(20);
     pub(super) const MAX_CLEAN_AGE: TickDuration = TickDuration::from_ticks(40);
@@ -30,7 +30,7 @@ mod timing {
 
 mod engagement {
     use crate::TickDuration;
-    use vescpkg_rs_units::{Angle, Speed};
+    use vesc_units::{Angle, Speed};
 
     pub(super) const RELEASE_HOLD: TickDuration = TickDuration::from_ticks(1_000);
     pub(super) const SETTLE_HOLD: TickDuration = TickDuration::from_ticks(1_500);
@@ -42,14 +42,14 @@ mod engagement {
 }
 
 mod pushback {
-    use vescpkg_rs_units::Angle;
+    use vesc_units::Angle;
 
     pub(super) const TARGET: Angle = Angle::from_degrees(5.0);
     pub(super) const SLEW_RATE_DEG_PER_S: f32 = 3.0;
 }
 
 mod attitude {
-    use vescpkg_rs_units::Angle;
+    use vesc_units::Angle;
 
     pub(super) const MAX_PITCH_RAD: f32 = 0.27;
     pub(super) const MAX_ROLL: Angle = Angle::from_degrees(60.0);

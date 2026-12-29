@@ -4,6 +4,7 @@
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 use proptest::prelude::*;
 use std::collections::VecDeque;
+use vesc_units::numeric::{WrappedAngleMotion, ema_alpha, ema_alpha_elapsed};
 use vescpkg_rs::{
     Angle, AngularVelocity, BeginRead, BeginWrite, BmsSample, BmsTemperature, DataRecorder,
     DataRecorderFlags, DataRecorderProtocol, DataRecorderReply, DecimatedRecordRing,
@@ -14,7 +15,6 @@ use vescpkg_rs::{
     SmoothSetpointDirection, SmoothSetpointMultiplier, Speed, SystemInstant, VescSeconds,
     WriteOutcome, haptic_strength_scale,
 };
-use vescpkg_rs_units::numeric::{WrappedAngleMotion, ema_alpha, ema_alpha_elapsed};
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, .. ProptestConfig::default() })]

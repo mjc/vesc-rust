@@ -6,6 +6,8 @@
 
 use core::fmt;
 
+use vesc_math::DivConst;
+
 /// Failure reported when a bounded log cannot be sent to firmware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogError {
@@ -88,11 +90,9 @@ impl<const CAPACITY: usize> FirmwareLog<CAPACITY> {
 
     /// Append one byte value as allocation-free base-10 ASCII.
     pub fn write_u8_decimal(&mut self, value: u8) {
-        let digits = [
-            b'0' + value / 100,
-            b'0' + value / 10 % 10,
-            b'0' + value % 10,
-        ];
+        let (tens_and_hundreds, ones) = value.div_rem_const::<10>();
+        let (hundreds, tens) = tens_and_hundreds.div_rem_const::<10>();
+        let digits = [b'0' + hundreds, b'0' + tens, b'0' + ones];
         let first = usize::from(value < 100) + usize::from(value < 10);
         if let Some(slice) = digits.get(first..) {
             self.write_bytes(slice);
@@ -105,10 +105,11 @@ impl<const CAPACITY: usize> FirmwareLog<CAPACITY> {
         let mut pos = buf.len();
         loop {
             pos = pos.saturating_sub(1);
+            let (next, digit) = value.div_rem_const::<10>();
             if let Some(slot) = buf.get_mut(pos) {
-                *slot = b'0' + u8::try_from(value % 10).unwrap_or(0);
+                *slot = b'0' + u8::try_from(digit).unwrap_or(0);
             }
-            value /= 10;
+            value = next;
             if value == 0 {
                 break;
             }

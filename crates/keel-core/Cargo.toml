@@ -10,7 +10,8 @@ publish = false
 host-replay = []
 
 [dependencies]
-vescpkg-rs-units = { path = "../vescpkg-rs-units", default-features = false }
+vesc-math = { path = "../vesc-math", default-features = false }
+vesc-units = { path = "../vesc-units", default-features = false }
 keel-protocol = { path = "../keel-protocol" }
 
 [lints]

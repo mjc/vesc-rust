@@ -485,6 +485,15 @@ macro_rules! scalar_int_unit {
         pub struct $name($storage);
 
         impl $name {
+            /// Zero value for this unit.
+            pub const ZERO: Self = Self(0);
+
+            /// Minimum representable value for this unit.
+            pub const MIN: Self = Self(<$storage>::MIN);
+
+            /// Maximum representable value for this unit.
+            pub const MAX: Self = Self(<$storage>::MAX);
+
             #[doc = concat!("Create a value from ", $unit, ".")]
             #[must_use]
             pub const fn $from(value: $storage) -> Self {
@@ -495,6 +504,95 @@ macro_rules! scalar_int_unit {
             #[must_use]
             pub const fn $as(self) -> $storage {
                 self.0
+            }
+
+            /// Return true when this value is exactly zero.
+            #[inline]
+            #[must_use]
+            pub const fn is_zero(self) -> bool {
+                self.0 == 0
+            }
+
+            /// Add two same-unit values, saturating at the storage bounds.
+            #[inline]
+            #[must_use]
+            pub const fn saturating_add(self, rhs: Self) -> Self {
+                Self(self.0.saturating_add(rhs.0))
+            }
+
+            /// Subtract `rhs` from `self`, saturating at the storage bounds.
+            #[inline]
+            #[must_use]
+            pub const fn saturating_sub(self, rhs: Self) -> Self {
+                Self(self.0.saturating_sub(rhs.0))
+            }
+
+            /// Return the smaller same-unit value.
+            #[inline]
+            #[must_use]
+            pub const fn min(self, rhs: Self) -> Self {
+                if self.0 <= rhs.0 { self } else { rhs }
+            }
+
+            /// Return the larger same-unit value.
+            #[inline]
+            #[must_use]
+            pub const fn max(self, rhs: Self) -> Self {
+                if self.0 >= rhs.0 { self } else { rhs }
+            }
+
+            /// Clamp this value into the inclusive range `min..=max` without panicking.
+            #[inline]
+            #[must_use]
+            pub const fn clamp(self, min: Self, max: Self) -> Self {
+                let (lo, hi) = if min.0 <= max.0 {
+                    (min, max)
+                } else {
+                    (max, min)
+                };
+                if self.0 < lo.0 {
+                    lo
+                } else if self.0 > hi.0 {
+                    hi
+                } else {
+                    self
+                }
+            }
+        }
+    };
+}
+
+macro_rules! scalar_signed_int_unit {
+    ($name:ident, $from:ident, $as:ident, $storage:ty, $unit:literal) => {
+        scalar_int_unit!($name, $from, $as, $storage, $unit);
+
+        impl $name {
+            /// Return true when this value is less than zero.
+            #[inline]
+            #[must_use]
+            pub const fn is_negative(self) -> bool {
+                self.0 < 0
+            }
+
+            /// Return true when this value is greater than zero.
+            #[inline]
+            #[must_use]
+            pub const fn is_positive(self) -> bool {
+                self.0 > 0
+            }
+
+            /// Return the negated value, saturating at the storage maximum.
+            #[inline]
+            #[must_use]
+            pub const fn saturating_neg(self) -> Self {
+                Self(self.0.saturating_neg())
+            }
+
+            /// Return the absolute value, saturating at the storage maximum.
+            #[inline]
+            #[must_use]
+            pub const fn saturating_abs(self) -> Self {
+                Self(self.0.saturating_abs())
             }
         }
     };
@@ -619,6 +717,7 @@ macro_rules! bounded_unit {
 
 pub(crate) use bounded_unit;
 pub(crate) use scalar_int_unit;
+pub(crate) use scalar_signed_int_unit;
 pub(crate) use scalar_unit;
 pub(crate) use scalar_unit_f64;
 pub(crate) use scalar_unit_f64_ops;

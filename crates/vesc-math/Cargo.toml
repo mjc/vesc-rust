@@ -1,0 +1,15 @@
+[package]
+name = "vesc-math"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Zero-dependency no_std embedded math, constant division, and fixed-point primitives for VESC crates."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dev-dependencies]
+libm = "0.2"
