@@ -1,14 +1,14 @@
 use super::super::state::FloatOutBoyPackageState;
 use super::prepare_float_out_boy_aux_thread_tick;
 use crate::beeper::FloatOutBoyBeeperAlert;
+use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, board,
     default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
 };
 use crate::protocol::{
-    FloatOutBoyAllDataPayloads, FloatOutBoyBeepReason, FloatOutBoyFootpadState, FloatOutBoyMode,
-    FloatOutBoyRideState, FloatOutBoyRunState, FloatOutBoySetpointAdjustment,
-    FloatOutBoyStopCondition,
+    FloatOutBoyBeepReason, FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRideState,
+    FloatOutBoyRunState, FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
 };
 use core::time::Duration;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -415,7 +415,7 @@ fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
 fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
     let _firmware = FirmwareTest::new();
     for (remote_type, expected) in [(0, true), (1, true), (2, false)] {
-        let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+        let mut state = FloatOutBoyPackageState::new(RideData::default());
         let mut config = default_float_out_boy_config_bytes();
         config[99] = remote_type;
         config[248] = 0;
@@ -433,7 +433,7 @@ fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
 #[test]
 fn enabling_the_beeper_after_startup_acquires_ppm_instead_of_reproducing_refloats_bug() {
     let _firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut config = default_float_out_boy_config_bytes();
     config[99] = 2;
     config[248] = 0;

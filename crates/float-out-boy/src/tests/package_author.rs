@@ -1,12 +1,12 @@
+use crate::package::RideData;
 use crate::protocol::{
     FLOAT_OUT_BOY_REALTIME_DATA_ITEMS, FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS,
-    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataMode, FloatOutBoyAllDataPayloads,
-    FloatOutBoyAllDataRequest, FloatOutBoyBeepReason, FloatOutBoyChargingState,
-    FloatOutBoyDarkRideState, FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadState,
-    FloatOutBoyMode, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem,
-    FloatOutBoyRideState, FloatOutBoyRunState, FloatOutBoySetpointAdjustment,
-    FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
-    encode_float_out_boy_all_data_fault_response,
+    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataMode, FloatOutBoyAllDataRequest,
+    FloatOutBoyBeepReason, FloatOutBoyChargingState, FloatOutBoyDarkRideState,
+    FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadState, FloatOutBoyMode,
+    FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem, FloatOutBoyRideState,
+    FloatOutBoyRunState, FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
+    FloatOutBoyWheelSlipState, encode_float_out_boy_all_data_fault_response,
 };
 use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
 use vescpkg_rs::*;
@@ -26,7 +26,7 @@ fn test_package_lib_init_installs_state_and_runs_startup() {
 
 #[test]
 fn package_author_builds_source_startup_all_data_payload() {
-    let payloads = FloatOutBoyAllDataPayloads::default();
+    let payloads = RideData::default();
     let response = payloads.encode_response(
         crate::protocol::FloatOutBoyAllDataLiveValues::default(),
         FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(4)),

@@ -130,20 +130,19 @@ pub(super) fn refresh(
     // Upstream averages acceleration over `ACCEL_ARRAY_SIZE == 40` samples
     // in `third_party/float-out-boy/src/motor_data.c:128-133`.
     state.motor_kinematics.motion.record(motor_erpm, elapsed);
-    state.all_data_payloads.update_motor_fields(
-        BatteryVoltage::new(telemetry.input_voltage.voltage()),
-        electrical_speed,
-        telemetry.vehicle_speed,
-        FloatOutBoyRealtimeMotorCurrents::new(
-            MotorCurrent::new(telemetry.motor_current.current()),
-            directional_current,
-            filtered_current,
-            BatteryCurrent::new(previous_battery_current.lerp(next_battery_current, smoothing)),
-        ),
-        DutyCycle::new(SignedRatio::clamped(
-            previous_duty_cycle + smoothing * (motor_duty.as_ratio() - previous_duty_cycle),
-        )),
+    let ride = &mut state.all_data_payloads;
+    ride.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage.voltage());
+    ride.electrical_speed = electrical_speed;
+    ride.vehicle_speed = telemetry.vehicle_speed;
+    ride.currents = FloatOutBoyRealtimeMotorCurrents::new(
+        MotorCurrent::new(telemetry.motor_current.current()),
+        directional_current,
+        filtered_current,
+        BatteryCurrent::new(previous_battery_current.lerp(next_battery_current, smoothing)),
     );
+    ride.duty_cycle = DutyCycle::new(SignedRatio::clamped(
+        previous_duty_cycle + smoothing * (motor_duty.as_ratio() - previous_duty_cycle),
+    ));
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]

@@ -1,6 +1,7 @@
 use super::state::FloatOutBoyPackageState;
 use crate::balance::BalanceFilter;
 use crate::config::{FloatOutBoyConfigEditor, FloatOutBoyConfigImage};
+use crate::package::RideData;
 use crate::protocol::*;
 use vescpkg_rs::test_support::{FirmwareTest, TestCallbackContext};
 use vescpkg_rs::*;
@@ -28,14 +29,14 @@ pub(crate) fn send(
     .0
 }
 
-pub(crate) fn sample_all_data_payloads() -> FloatOutBoyAllDataPayloads {
+pub(crate) fn sample_all_data_payloads() -> RideData {
     sample_all_data_payloads_with_ride_state(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal)
 }
 
 pub(super) fn sample_all_data_payloads_with_ride_state(
     run_state: FloatOutBoyRunState,
     mode: FloatOutBoyMode,
-) -> FloatOutBoyAllDataPayloads {
+) -> RideData {
     let ride_state = FloatOutBoyRideState::new(
         run_state,
         mode,
@@ -56,8 +57,12 @@ pub(super) fn sample_all_data_payloads_with_ride_state(
         Angle::from_degrees(3.0),
     );
 
-    FloatOutBoyAllDataPayloads::new(
-        MotorCurrent::new(Current::from_amps(9.0)),
+    RideData::new(
+        crate::balance::LoopState {
+            balance_current: MotorCurrent::new(Current::from_amps(9.0)),
+            booster_torque: crate::motor_torque::MotorTorque::from_newton_meters(4.0),
+            ..crate::balance::LoopState::default()
+        },
         Angle::from_radians(1.2),
         Angle::from_radians(-0.5),
         Angle::from_radians(2.3),
@@ -65,7 +70,6 @@ pub(super) fn sample_all_data_payloads_with_ride_state(
         FloatOutBoyBeepReason::LowVoltage,
         footpad,
         setpoints,
-        crate::motor_torque::MotorTorque::from_newton_meters(4.0),
         BatteryVoltage::new(Voltage::from_volts(72.0)),
         ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1200.0)),
         VehicleSpeed::new(Speed::from_meters_per_second(3.0)),

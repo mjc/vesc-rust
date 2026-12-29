@@ -14,7 +14,7 @@ use vescpkg_rs::*;
 
 fn integral_current_amps(state: &FloatOutBoyPackageState) -> f32 {
     REFLOAT_COMPAT_TORQUE_CONSTANT
-        .current_from_torque(state.balance_loop.pid.integral_torque)
+        .current_from_torque(state.all_data_payloads.balance_loop.pid.integral_torque)
         .as_amps()
 }
 
@@ -572,8 +572,11 @@ fn darkride_balance_fixture(
         MotorCurrentLimit::new(Current::from_amps(limits.0)),
         MotorCurrentLimit::new(Current::from_amps(limits.1)),
     );
-    state.balance_loop.balance_current = MotorCurrent::new(Current::from_amps(seeded_balance_amps));
-    state.balance_loop.softstart_pid_limit = MotorCurrent::new(Current::from_amps(100.0));
+    state.all_data_payloads.balance_loop = crate::balance::LoopState {
+        balance_current: MotorCurrent::new(Current::from_amps(seeded_balance_amps)),
+        softstart_pid_limit: MotorCurrent::new(Current::from_amps(100.0)),
+        ..crate::balance::LoopState::default()
+    };
     state
 }
 

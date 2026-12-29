@@ -336,22 +336,16 @@ impl ImuRuntimeSnapshot {
     }
 }
 
-fn update_footpad_beeper(state: &mut FloatOutBoyPackageState, tick: &mut ControlTick) {
+fn footpad_warning(state: &FloatOutBoyPackageState, tick: &ControlTick) -> bool {
     let warning_erpm = if state.serialized_config.foot_beep_enabled() {
         Rpm::from_revolutions_per_minute(2_000.0)
     } else {
         Rpm::from_revolutions_per_minute(100_000.0)
     };
-    if tick.ride_state.run_state() == FloatOutBoyRunState::Running
+    tick.ride_state.run_state() == FloatOutBoyRunState::Running
         && tick.ride_state.mode() != FloatOutBoyMode::Flywheel
         && tick.footpad.is_clear()
         && tick.motor_erpm.abs() > warning_erpm
-    {
-        state.force_beeper_on();
-        tick.beep_reason = FloatOutBoyBeepReason::Sensors;
-    } else {
-        state.release_beeper();
-    }
 }
 
 fn prepare_tick(
@@ -688,20 +682,6 @@ fn apply_protective_setpoint(
     *target = Angle::ZERO;
 }
 
-fn update_duty_warning(state: &mut FloatOutBoyPackageState, phase: &mut ControlTick) {
-    if phase.ride_state.mode() == FloatOutBoyMode::Flywheel {
-        return;
-    }
-    let warning = phase.ride_state.setpoint_adjustment()
-        == FloatOutBoySetpointAdjustment::PushbackDuty
-        && (state.serialized_config.duty_beep_enabled()
-            || state.serialized_config.duty_pushback_angle().is_zero());
-    if warning {
-        state.force_beeper_on();
-        phase.beep_reason = FloatOutBoyBeepReason::Duty;
-    }
-}
-
 fn advance_traction_or_protective(
     state: &mut FloatOutBoyPackageState,
     telemetry: &MotorRuntimeSnapshot,
@@ -866,8 +846,7 @@ fn advance_running_control(
             elapsed,
         )
     };
-    state.all_data_payloads.set_setpoints(setpoints);
-    update_duty_warning(state, phase);
+    state.all_data_payloads.setpoints = setpoints;
 }
 
 /// Float Out Boy runtime refresh of IMU-derived state and control-loop faults.
@@ -885,7 +864,10 @@ pub(super) fn refresh(
     elapsed: VescSeconds,
 ) -> bool {
     let mut phase = prepare_tick(state, imu, system_time_ticks, elapsed);
-    update_footpad_beeper(state, &mut phase);
+    let mut continuous_beep = footpad_warning(state, &phase);
+    if continuous_beep {
+        phase.beep_reason = FloatOutBoyBeepReason::Sensors;
+    }
     let transition = decide_transition(state, telemetry, &phase, system_time_ticks, elapsed);
     // This tick runs the control or alert branch for the state it started in.
     let ride_state = phase.ride_state;
@@ -913,7 +895,7 @@ pub(super) fn refresh(
     if reset_runtime {
         // Upstream `reset_runtime_vars` clears control-loop history and seeds only
         // the board setpoint from the current balance pitch.
-        state.balance_loop.reset_runtime();
+        state.all_data_payloads.balance_loop.reset_runtime();
         state
             .reverse_stop
             .reset(telemetry.signed_trip_distance.distance());
@@ -924,11 +906,27 @@ pub(super) fn refresh(
         state.ride_modifiers.reset();
         let balance_pitch = phase.balance_pitch;
         state.runtime_board_setpoint = balance_pitch;
-        state.all_data_payloads.reset_runtime_outputs(balance_pitch);
+        state.all_data_payloads.setpoints =
+            super::FloatOutBoyRealtimeRuntimeSetpoints::default().with_board(balance_pitch);
+        state.all_data_payloads.duty_cycle = super::DutyCycle::default();
     }
 
     if run_state == FloatOutBoyRunState::Running && transition == FloatOutBoyStateTransition::None {
         advance_running_control(state, telemetry, system_time_ticks, &mut phase, elapsed);
+        if phase.ride_state.mode() != FloatOutBoyMode::Flywheel
+            && phase.ride_state.setpoint_adjustment() == FloatOutBoySetpointAdjustment::PushbackDuty
+            && (state.serialized_config.duty_beep_enabled()
+                || state.serialized_config.duty_pushback_angle().is_zero())
+        {
+            continuous_beep = true;
+            phase.beep_reason = FloatOutBoyBeepReason::Duty;
+        }
+    }
+
+    if continuous_beep {
+        state.force_beeper_on();
+    } else if transition != FloatOutBoyStateTransition::RestoreFlywheel {
+        state.release_beeper();
     }
 
     if run_state == FloatOutBoyRunState::Ready
@@ -947,13 +945,12 @@ pub(super) fn refresh(
     // normal mode comes from the balance filter at `third_party/float-out-boy/src/imu.c:35-41`,
     // while FLYWHEEL mirrors raw pitch at `third_party/float-out-boy/src/imu.c:56-58`.
     let beep_reason = state.resolve_alert_beep_reason(phase.beep_reason);
-    state.all_data_payloads.update_imu_runtime_fields(
-        phase.balance_pitch,
-        phase.imu_roll,
-        phase.imu_pitch,
-        phase.ride_state,
-        beep_reason,
-    );
+    let ride = &mut state.all_data_payloads;
+    ride.balance_pitch = phase.balance_pitch;
+    ride.roll = phase.imu_roll;
+    ride.pitch = phase.imu_pitch;
+    ride.ride_state = phase.ride_state;
+    ride.beep_reason = beep_reason;
     if matches!(
         transition,
         FloatOutBoyStateTransition::Stop(_) | FloatOutBoyStateTransition::FlywheelFootpadStop

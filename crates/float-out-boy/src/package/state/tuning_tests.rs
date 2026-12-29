@@ -1,10 +1,9 @@
 use super::{FloatOutBoyPackageState, config_storage::FLOAT_OUT_BOY_EEPROM_LEN};
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::FloatOutBoyParkingBrakeMode;
+use crate::package::RideData;
 use crate::package::test_support::{collect_beeper_ticks, send};
-use crate::protocol::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
-};
+use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{
     Angle, AngleCurrentGain, AngularVelocity, Current, MahonyRollGain, MotorCurrent, Ratio,
@@ -73,7 +72,7 @@ const BOOSTER_PACKET: &[u8] = &[
 ];
 
 fn new_state() -> FloatOutBoyPackageState {
-    FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default())
+    FloatOutBoyPackageState::new(RideData::default())
 }
 
 #[test]
@@ -113,8 +112,7 @@ fn runtime_only_tunes_leave_persisted_config_unchanged_across_restart() {
     }
 
     assert_ne!(state.serialized_config, persisted_config);
-    let restarted =
-        FloatOutBoyPackageState::from_persisted_config(FloatOutBoyAllDataPayloads::default());
+    let restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
     assert_eq!(restarted.serialized_config, persisted_config);
 }
 

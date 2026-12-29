@@ -1,8 +1,8 @@
 use super::FloatOutBoyPackageState;
+use crate::package::RideData;
 use crate::protocol::{
-    FloatOutBoyAllDataLiveValues, FloatOutBoyAllDataPayloads, FloatOutBoyAllDataRequest,
-    FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
-    FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
+    FloatOutBoyAllDataLiveValues, FloatOutBoyAllDataRequest, FloatOutBoyRealtimeDataHeader,
+    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
     encode_float_out_boy_all_data_fault_response,
     encode_float_out_boy_get_realtime_data_response_with_remote,
     encode_float_out_boy_info_response, encode_float_out_boy_realtime_data_response_with_runtime,
@@ -15,11 +15,11 @@ use vescpkg_rs::{
 };
 
 fn sample_telemetry(
-    mut payloads: FloatOutBoyAllDataPayloads,
+    mut payloads: RideData,
     telemetry: &impl MotorTelemetry,
     mask1: RtMask1,
     mask2: RtMask2,
-) -> (FloatOutBoyAllDataPayloads, FloatOutBoyAllDataLiveValues) {
+) -> (RideData, FloatOutBoyAllDataLiveValues) {
     let mut live = FloatOutBoyAllDataLiveValues::default();
     if mask1.contains(RtMask1::BATTERY_VOLTAGE) {
         payloads = payloads

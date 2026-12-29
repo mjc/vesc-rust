@@ -1,14 +1,14 @@
 use super::FloatOutBoyPackageState;
 use crate::motor_torque::REFLOAT_COMPAT_TORQUE_CONSTANT;
+use crate::package::RideData;
 use crate::package::test_support::{
     run_stationary_imu_tick, sample_all_data_payloads, sample_all_data_payloads_with_ride_state,
 };
 use crate::package::test_support::{send, send_app_data_reply};
 use crate::protocol::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataMode, FloatOutBoyAllDataPayloads,
-    FloatOutBoyAppDataCommand, FloatOutBoyDarkRideState, FloatOutBoyFootpadSample,
-    FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeRuntimeSetpoints,
-    FloatOutBoyRunState, FloatOutBoyWheelSlipState,
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataMode, FloatOutBoyAppDataCommand,
+    FloatOutBoyDarkRideState, FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode,
+    FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRunState, FloatOutBoyWheelSlipState,
 };
 use std::vec::Vec;
 use vescpkg_rs::FluxLinkage;
@@ -336,7 +336,7 @@ fn realtime_voltage_and_temperatures_refresh_from_motor_telemetry() {
         MotorTemperature::new(Temperature::from_degrees_celsius(48.5)),
     );
     let telemetry = bindings.telemetry();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let (handled, packet) = send_app_data_reply(
         &mut state,
         &telemetry,
@@ -431,14 +431,14 @@ fn main_frequency_drift_reconfigures_filters_through_frequency_tracking() {
     let firmware = FirmwareTest::new()
         .with_directional_motor_current(DirectionalMotorCurrent::new(Current::from_amps(-6.75)));
     let telemetry = super::motor_runtime::snapshot_motor_runtime(&firmware.telemetry());
-    let mut state_500hz = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state_500hz = FloatOutBoyPackageState::new(RideData::default());
     state_500hz.reconfigure_active_config();
     state_500hz.refresh_motor_runtime_state_elapsed(
         &telemetry,
         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
     );
 
-    let mut state_250hz = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state_250hz = FloatOutBoyPackageState::new(RideData::default());
     state_250hz.reconfigure_active_config();
     state_250hz
         .frequency_trackers

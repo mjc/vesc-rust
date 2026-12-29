@@ -1,4 +1,5 @@
 use super::FloatOutBoyInternalLedOwner;
+use crate::package::RideData;
 use crate::{
     config::FloatOutBoyConfigImage,
     leds::{
@@ -11,7 +12,7 @@ use crate::{
             default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
         },
     },
-    protocol::{FloatOutBoyAllDataPayloads, FloatOutBoyMode, FloatOutBoyRunState},
+    protocol::{FloatOutBoyMode, FloatOutBoyRunState},
 };
 use vescpkg_rs::SystemInstant;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -171,7 +172,7 @@ fn only_led_setup_and_driver_changes_need_a_second_lock() {
 #[test]
 fn unlocked_led_step_preserves_live_status_and_applies_late_config_and_confirmation() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = FloatOutBoyInternalLedOwner::new();
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.request_internal_led_refresh();
@@ -223,7 +224,7 @@ fn queued_confirmation_is_applied_before_the_first_frame_after_led_refresh() {
 #[test]
 fn later_confirmation_during_unlocked_step_replaces_an_expired_queued_request() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(1_500));
 
@@ -240,7 +241,7 @@ fn later_confirmation_during_unlocked_step_replaces_an_expired_queued_request() 
 #[test]
 fn refresh_step_uses_queued_confirmation_as_its_cooldown_reference() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.request_internal_led_refresh();
@@ -260,7 +261,7 @@ fn refresh_step_uses_queued_confirmation_as_its_cooldown_reference() {
 #[test]
 fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(1_500));
@@ -283,7 +284,7 @@ fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
 #[test]
 fn failed_refresh_teardown_retains_confirmation_for_retry() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
@@ -306,7 +307,7 @@ fn failed_refresh_teardown_retains_confirmation_for_retry() {
 #[test]
 fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.request_internal_led_refresh();
     let original = SystemInstant::from_ticks(3_000);
@@ -330,7 +331,7 @@ fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
 #[test]
 fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = FloatOutBoyInternalLedOwner::new();
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::B6));
     state.request_internal_led_refresh();
@@ -376,7 +377,7 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
 #[test]
 fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = FloatOutBoyInternalLedOwner::new();
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::B6));
     state.request_internal_led_refresh();
@@ -408,7 +409,7 @@ fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish
 #[test]
 fn switching_from_internal_b6_to_external_tears_down_driver_before_releasing_ppm() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = FloatOutBoyInternalLedOwner::new();
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::B6));
     state.request_internal_led_refresh();
@@ -429,7 +430,7 @@ fn switching_from_internal_b6_to_external_tears_down_driver_before_releasing_ppm
 #[test]
 fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_rollover() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
 
     // Exact 0.8 s boundary (8_000 ticks) stays blocked; 8_001 ticks triggers.
@@ -508,7 +509,7 @@ fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_ro
 #[test]
 fn failed_refresh_retry_expires_stale_confirmation_cooldown_across_long_gaps() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));

@@ -1,11 +1,11 @@
 use super::all_data::compat_state_and_switch_bytes;
 use super::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_DATA_ITEMS,
-    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
-    FloatOutBoyChargingState, FloatOutBoyPacket, FloatOutBoyRealtimeDataHeader,
-    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeTail, FloatOutBoyRunState,
-    degrees as float_out_boy_degrees, realtime_value,
+    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAppDataCommand, FloatOutBoyChargingState,
+    FloatOutBoyPacket, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
+    FloatOutBoyRealtimeTail, FloatOutBoyRunState, degrees as float_out_boy_degrees, realtime_value,
 };
+use crate::package::RideData;
 use vescpkg_rs::SignedRatio;
 use vescpkg_rs::VescMessage;
 
@@ -44,7 +44,7 @@ pub type FloatOutBoyRealtimeDataResponse =
 /// Encode FOB's legacy realtime response with live remote and ATR input.
 #[must_use]
 pub fn encode_float_out_boy_get_realtime_data_response_with_remote(
-    payloads: &FloatOutBoyAllDataPayloads,
+    payloads: &RideData,
     remote_input: SignedRatio,
     atr_accel_diff: f32,
 ) -> [u8; FLOAT_OUT_BOY_GET_REALTIME_DATA_RESPONSE_LEN] {
@@ -105,7 +105,7 @@ pub fn encode_float_out_boy_get_realtime_data_response_with_remote(
 /// Encode FOB's command-31 realtime response from typed runtime values.
 #[must_use]
 pub fn encode_float_out_boy_realtime_data_response_with_runtime(
-    payloads: &FloatOutBoyAllDataPayloads,
+    payloads: &RideData,
     header: FloatOutBoyRealtimeDataHeader,
     tail: FloatOutBoyRealtimeTail,
     live: FloatOutBoyRealtimeLiveValues,

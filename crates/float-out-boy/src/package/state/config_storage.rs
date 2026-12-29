@@ -163,10 +163,6 @@ impl FloatOutBoyPackageState {
         self.serialized_config
     }
 
-    pub(in crate::package) fn is_running(&self) -> bool {
-        self.all_data_payloads.ride_state().run_state() == FloatOutBoyRunState::Running
-    }
-
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn request_active_config_persistence(&mut self) {
         self.deferred_config_persistence

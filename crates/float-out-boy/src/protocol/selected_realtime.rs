@@ -2,11 +2,12 @@
 
 use super::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_DATA_ITEMS,
-    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataLiveValues, FloatOutBoyAllDataPayloads,
-    FloatOutBoyAppDataCommand, FloatOutBoyPacket, FloatOutBoyRealtimeDataHeader,
-    FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimePrecision,
+    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataLiveValues, FloatOutBoyAppDataCommand,
+    FloatOutBoyPacket, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem,
+    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimePrecision,
     FloatOutBoyRealtimeSelectedRequest, realtime_value,
 };
+use crate::package::RideData;
 use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::GnssSnapshot;
 
@@ -31,7 +32,7 @@ fn append_masked_items(
     start_shift: u32,
     items: &[FloatOutBoyRealtimeDataItem],
     precision: FloatOutBoyRealtimePrecision,
-    payloads: &FloatOutBoyAllDataPayloads,
+    payloads: &RideData,
     live: FloatOutBoyRealtimeLiveValues,
 ) {
     let mut selected = mask.wrapping_shr(start_shift);
@@ -50,7 +51,7 @@ fn append_masked_items(
 #[must_use]
 pub fn encode_float_out_boy_realtime_selected_response(
     request: FloatOutBoyRealtimeSelectedRequest,
-    payloads: &FloatOutBoyAllDataPayloads,
+    payloads: &RideData,
     telemetry: FloatOutBoyAllDataLiveValues,
     header: FloatOutBoyRealtimeDataHeader,
     live: FloatOutBoyRealtimeLiveValues,
@@ -87,7 +88,7 @@ fn append_mask1(
     packet: &mut FloatOutBoyRealtimeSelectedResponse,
     mask: u32,
     precision: FloatOutBoyRealtimePrecision,
-    payloads: &FloatOutBoyAllDataPayloads,
+    payloads: &RideData,
     telemetry: FloatOutBoyAllDataLiveValues,
     header: FloatOutBoyRealtimeDataHeader,
     live: FloatOutBoyRealtimeLiveValues,
@@ -144,7 +145,7 @@ fn append_mask2(
     packet: &mut FloatOutBoyRealtimeSelectedResponse,
     mask: u32,
     precision: FloatOutBoyRealtimePrecision,
-    payloads: &FloatOutBoyAllDataPayloads,
+    payloads: &RideData,
     telemetry: FloatOutBoyAllDataLiveValues,
     gnss: Option<GnssSnapshot>,
 ) {

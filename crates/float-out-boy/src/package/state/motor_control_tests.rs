@@ -3,11 +3,12 @@ use super::super::test_support::{
     sample_all_data_payloads_with_ride_state, send, tick,
 };
 use super::FloatOutBoyPackageState;
+use crate::package::RideData;
 use crate::protocol::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
-    FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode,
-    FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRideState, FloatOutBoyRunState,
-    FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyFootpadSample,
+    FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeRuntimeSetpoints,
+    FloatOutBoyRideState, FloatOutBoyRunState, FloatOutBoySetpointAdjustment,
+    FloatOutBoyStopCondition,
 };
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -17,7 +18,7 @@ use vescpkg_rs::types::*;
 fn supplied_current_applies_directly_and_none_uses_idle_brake_fallback() {
     let motor = FirmwareTest::new();
     let bindings = motor.motor();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
 
     assert!(state.apply_motor_control(
         &bindings,

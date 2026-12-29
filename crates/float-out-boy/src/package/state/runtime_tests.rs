@@ -1,5 +1,6 @@
 use super::FloatOutBoyPackageState;
 use crate::beeper::FloatOutBoyBeeperLevel;
+use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyConfigTestBytes, FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, board,
     collect_beeper_ticks, default_float_out_boy_config_bytes, edit_config,
@@ -7,11 +8,10 @@ use crate::package::test_support::{
     tick,
 };
 use crate::protocol::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
-    FloatOutBoyBeepReason, FloatOutBoyChargingState, FloatOutBoyFootpadSample,
-    FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeRuntimeSetpoints,
-    FloatOutBoyRideState, FloatOutBoyRunState, FloatOutBoySetpointAdjustment,
-    FloatOutBoyWheelSlipState,
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyBeepReason,
+    FloatOutBoyChargingState, FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode,
+    FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRideState, FloatOutBoyRunState,
+    FloatOutBoySetpointAdjustment, FloatOutBoyWheelSlipState,
 };
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -24,7 +24,7 @@ use std::cell::Cell;
 #[test]
 fn startup_expires_disengage_epoch_one_minute_like_fixed_refloat() {
     let now = SystemInstant::from_ticks(1_000_000);
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
 
     state.initialize_time_epochs(now);
 
@@ -38,7 +38,7 @@ fn startup_expires_disengage_epoch_one_minute_like_fixed_refloat() {
 
 #[test]
 fn startup_epoch_also_controls_bms_connection_grace_like_refloat() {
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     enable_bms(&mut state);
     state.initialize_time_epochs(SystemInstant::from_ticks(10_000));
 
@@ -60,7 +60,7 @@ fn startup_ready_gate_refreshes_imu_attitude_like_float_out_boy() {
         Angle::from_radians(-0.125),
         Angle::from_radians(0.0),
     );
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
 
     tick(&mut state, &telemetry, app_data.as_ticks());
 
@@ -98,7 +98,7 @@ fn startup_ready_beep_sequence_tracks_low_voltage_margin_like_float_out_boy() {
             .with_input_voltage(InputVoltage::new(Voltage::from_volts(battery_voltage)))
             .with_battery_cell_count(BatteryCellCount::try_new(18).expect("18s battery"));
         telemetry.set_imu_ready(true);
-        let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+        let mut state = FloatOutBoyPackageState::new(RideData::default());
         enable_beeper(&mut state);
 
         tick(&mut state, &telemetry, 0);
@@ -145,7 +145,7 @@ fn startup_ready_beep_count_truncates_and_caps_voltage_deficit_like_float_out_bo
 
 #[test]
 fn startup_balance_filter_uses_firmware_orientation_like_float_out_boy_data_init() {
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.initialize_balance_filter(ImuOrientation::from_quaternion(
         ImuQuaternion::from_components(
             ImuQuaternionW::new(0.995_004_2),
@@ -186,15 +186,15 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
         Angle::from_radians(0.25),
         Angle::from_radians(0.0),
     );
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(1.2)));
-    state.balance_loop.pid.integral_torque = state
+    state.all_data_payloads.balance_loop.pid.integral_torque = state
         .motor_torque_constant()
         .torque_from_motor_current(MotorCurrent::new(Current::from_amps(8.0)));
-    state.balance_loop.pid.kp_brake_scale = PidScale::new(0.2);
-    state.balance_loop.pid.kp2_brake_scale = PidScale::new(0.3);
-    state.balance_loop.pid.kp_accel_scale = PidScale::new(0.4);
-    state.balance_loop.pid.kp2_accel_scale = PidScale::new(0.5);
+    state.all_data_payloads.balance_loop.pid.kp_brake_scale = PidScale::new(0.2);
+    state.all_data_payloads.balance_loop.pid.kp2_brake_scale = PidScale::new(0.3);
+    state.all_data_payloads.balance_loop.pid.kp_accel_scale = PidScale::new(0.4);
+    state.all_data_payloads.balance_loop.pid.kp2_accel_scale = PidScale::new(0.5);
 
     tick(&mut state, &telemetry, app_data.as_ticks());
 
@@ -214,14 +214,26 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
     assert_eq!(
         state
             .motor_torque_constant()
-            .motor_current_from_torque(state.balance_loop.pid.integral_torque)
+            .motor_current_from_torque(state.all_data_payloads.balance_loop.pid.integral_torque)
             .current(),
         Current::ZERO
     );
-    assert_eq!(state.balance_loop.pid.kp_brake_scale, PidScale::new(1.0));
-    assert_eq!(state.balance_loop.pid.kp2_brake_scale, PidScale::new(1.0));
-    assert_eq!(state.balance_loop.pid.kp_accel_scale, PidScale::new(1.0));
-    assert_eq!(state.balance_loop.pid.kp2_accel_scale, PidScale::new(1.0));
+    assert_eq!(
+        state.all_data_payloads.balance_loop.pid.kp_brake_scale,
+        PidScale::new(1.0)
+    );
+    assert_eq!(
+        state.all_data_payloads.balance_loop.pid.kp2_brake_scale,
+        PidScale::new(1.0)
+    );
+    assert_eq!(
+        state.all_data_payloads.balance_loop.pid.kp_accel_scale,
+        PidScale::new(1.0)
+    );
+    assert_eq!(
+        state.all_data_payloads.balance_loop.pid.kp2_accel_scale,
+        PidScale::new(1.0)
+    );
     let expected_startup_setpoint = Angle::from_radians(1.2).as_degrees();
     assert!((payloads.setpoints().board().as_degrees() - expected_startup_setpoint).abs() < 0.0001);
     for setpoint in [
@@ -247,7 +259,7 @@ fn disabled_config_applies_before_startup_ready_like_float_out_boy() {
             true
         ));
     });
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
 
     assert!(state.store_serialized_config(&incoming));
     tick(&mut state, &telemetry, app_data.as_ticks());
@@ -325,13 +337,13 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     let mut state =
         FloatOutBoyPackageState::new(payloads.with_balance_pitch(Angle::from_radians(0.05)));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
-    state.balance_loop.pid.integral_torque = state
+    state.all_data_payloads.balance_loop.pid.integral_torque = state
         .motor_torque_constant()
         .torque_from_motor_current(MotorCurrent::new(Current::from_amps(8.0)));
-    state.balance_loop.pid.kp_brake_scale = PidScale::new(0.2);
-    state.balance_loop.pid.kp2_brake_scale = PidScale::new(0.3);
-    state.balance_loop.pid.kp_accel_scale = PidScale::new(0.4);
-    state.balance_loop.pid.kp2_accel_scale = PidScale::new(0.5);
+    state.all_data_payloads.balance_loop.pid.kp_brake_scale = PidScale::new(0.2);
+    state.all_data_payloads.balance_loop.pid.kp2_brake_scale = PidScale::new(0.3);
+    state.all_data_payloads.balance_loop.pid.kp_accel_scale = PidScale::new(0.4);
+    state.all_data_payloads.balance_loop.pid.kp2_accel_scale = PidScale::new(0.5);
 
     tick(&mut state, &telemetry, app_data.as_ticks());
 
@@ -361,14 +373,26 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     assert_eq!(
         state
             .motor_torque_constant()
-            .motor_current_from_torque(state.balance_loop.pid.integral_torque)
+            .motor_current_from_torque(state.all_data_payloads.balance_loop.pid.integral_torque)
             .current(),
         Current::ZERO
     );
-    assert_eq!(state.balance_loop.pid.kp_brake_scale, PidScale::new(1.0));
-    assert_eq!(state.balance_loop.pid.kp2_brake_scale, PidScale::new(1.0));
-    assert_eq!(state.balance_loop.pid.kp_accel_scale, PidScale::new(1.0));
-    assert_eq!(state.balance_loop.pid.kp2_accel_scale, PidScale::new(1.0));
+    assert_eq!(
+        state.all_data_payloads.balance_loop.pid.kp_brake_scale,
+        PidScale::new(1.0)
+    );
+    assert_eq!(
+        state.all_data_payloads.balance_loop.pid.kp2_brake_scale,
+        PidScale::new(1.0)
+    );
+    assert_eq!(
+        state.all_data_payloads.balance_loop.pid.kp_accel_scale,
+        PidScale::new(1.0)
+    );
+    assert_eq!(
+        state.all_data_payloads.balance_loop.pid.kp2_accel_scale,
+        PidScale::new(1.0)
+    );
     assert_eq!(
         state.motor_kinematics.motion.average(),
         vescpkg_rs::RpmPerSecond::ZERO
@@ -418,7 +442,7 @@ fn motor_payload_refreshes_like_float_out_boy_motor_data_update() {
             DutyCycle::new(SignedRatio::from_ratio_const(-0.375)),
         )
         .with_directional_motor_current(DirectionalMotorCurrent::new(Current::from_amps(-6.75)));
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.reconfigure_active_config();
 
     tick(&mut state, &telemetry, app_data.as_ticks());
@@ -457,7 +481,7 @@ fn foc_id_current_refreshes_like_float_out_boy_all_data() {
     let telemetry =
         FirmwareTest::new().with_d_axis_current(Some(DCurrent::new(Current::from_amps(-4.0))));
     let imu = telemetry.imu();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.refresh_runtime_state(&telemetry.telemetry(), &imu, now);
 
     let (handled, packet) = send_app_data_reply(
@@ -738,7 +762,7 @@ fn controller_input_selects_connected_uart_or_ppm_and_applies_deadband_like_floa
             JoystickY::new(SignedRatio::from_ratio_const(uart)),
             VescSeconds::from_seconds(0.4999),
         );
-        let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+        let mut state = FloatOutBoyPackageState::new(RideData::default());
         edit_config(&mut state, |config| {
             assert!(config.set(
                 crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -779,7 +803,7 @@ fn controller_input_selects_connected_uart_or_ppm_and_applies_deadband_like_floa
             JoystickY::new(SignedRatio::from_ratio_const(0.8)),
             VescSeconds::from_seconds(0.5),
         );
-        let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+        let mut state = FloatOutBoyPackageState::new(RideData::default());
         edit_config(&mut state, |config| {
             assert!(config.set(
                 crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -805,7 +829,7 @@ fn controller_input_fails_closed_when_the_selected_optional_slot_is_absent() {
         let firmware = FirmwareTest::new();
         firmware.set_remote_supported(remote_type != 1);
         firmware.set_ppm_available(remote_type != 2);
-        let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+        let mut state = FloatOutBoyPackageState::new(RideData::default());
         edit_config(&mut state, |config| {
             assert!(config.set(
                 crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -827,7 +851,7 @@ fn controller_input_fails_closed_when_the_selected_optional_slot_is_absent() {
 
 #[test]
 fn controller_input_discards_a_sample_when_its_configured_source_changes() {
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -874,7 +898,7 @@ fn controller_input_sample_that_ages_past_timeout_before_commit_is_discarded() {
         JoystickY::new(SignedRatio::from_ratio_const(0.8)),
         VescSeconds::from_seconds(0.4999),
     );
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -915,7 +939,7 @@ fn controller_input_expires_when_the_system_timestamp_stalls_between_real_ticks(
     );
     firmware.set_clock_ticks(20_480_000);
     firmware.set_timer_ticks(1_000);
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -955,7 +979,7 @@ fn controller_input_sample_expires_at_the_exact_half_second_boundary() {
         JoystickY::new(SignedRatio::from_ratio_const(0.8)),
         VescSeconds::from_seconds(0.4998),
     );
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -993,7 +1017,7 @@ fn controller_ppm_age_truncation_cannot_keep_input_after_the_timeout() {
         // 0.499 s may represent an actual age just under 0.500 s.
         VescSeconds::from_seconds(0.499),
     );
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -1025,7 +1049,7 @@ fn controller_ppm_age_truncation_cannot_keep_input_after_the_timeout() {
 
 #[test]
 fn controller_input_sub_tick_age_rounding_cannot_accept_an_expired_sample() {
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
@@ -2767,15 +2791,14 @@ fn disabled_cell_temperatures_preserve_bms_voltage_faults_across_restart() {
     use vescpkg_rs::BmsFaults;
 
     let _firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut config = default_float_out_boy_config_bytes();
     config[271] = 1;
     config[278] = 0;
     config[279] = 5;
     config[281] = 0; // A user-written configuration clears the defaults flag.
     assert!(state.store_serialized_config(&config));
-    let mut restarted =
-        FloatOutBoyPackageState::from_persisted_config(FloatOutBoyAllDataPayloads::default());
+    let mut restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
     assert_eq!(restarted.serialized_config(), &config);
     record_bms_sample(
         &mut restarted,

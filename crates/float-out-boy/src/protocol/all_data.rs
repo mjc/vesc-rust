@@ -3,22 +3,16 @@
 //! C map: `cmd_send_all_data` encodes these response variants at
 //! `third_party/float-out-boy/src/main.c:1313-1399`.
 
-use super::realtime::{
-    FloatOutBoyRealtimeMotorCurrents, FloatOutBoyRealtimeMotorTemperatures,
-    FloatOutBoyRealtimeRuntimeSetpoints,
-};
+use super::realtime::FloatOutBoyRealtimeMotorTemperatures;
 use super::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataRequest, FloatOutBoyAppDataCommand,
-    FloatOutBoyBeepReason, FloatOutBoyFootpadSample, FloatOutBoyMode, FloatOutBoyPacket,
-    FloatOutBoyRideState, degrees, saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8,
-    truncating_u64_to_u32,
+    FloatOutBoyMode, FloatOutBoyPacket, degrees, saturating_trunc_f32_to_i16,
+    saturating_trunc_f32_to_u8, truncating_u64_to_u32,
 };
-use vescpkg_rs::VescMessage;
+use crate::package::RideData;
 use vescpkg_rs::{
-    AmpHoursCharged, AmpHoursDischarged, Angle, BatteryCurrent, BatteryLevel, BatteryVoltage,
-    DirectionalMotorCurrent, DutyCycle, ElectricalSpeed, FirmwareFaultWireCode, MotorCurrent,
-    MotorTorque, OdometerMeters, Temperature, TripDistance, VehicleSpeed, WattHoursCharged,
-    WattHoursDischarged,
+    AmpHoursCharged, AmpHoursDischarged, BatteryLevel, FirmwareFaultWireCode, MotorCurrent,
+    OdometerMeters, Temperature, TripDistance, VescMessage, WattHoursCharged, WattHoursDischarged,
 };
 
 #[derive(VescMessage)]
@@ -122,29 +116,6 @@ pub fn encode_float_out_boy_all_data_fault_response(
 
 vescpkg_rs::typed_field_groups! {
     attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
-    /// One flat, typed telemetry snapshot shared by control and wire encoders.
-    pub struct FloatOutBoyAllDataPayloads {
-        balance_current: MotorCurrent => balance_current => with_balance_current,
-        balance_pitch: Angle => balance_pitch => with_balance_pitch,
-        roll: Angle => roll => with_roll,
-        pitch: Angle => pitch => with_pitch,
-        ride_state: FloatOutBoyRideState => ride_state => with_ride_state,
-        beep_reason: FloatOutBoyBeepReason => beep_reason => with_beep_reason,
-        footpad: FloatOutBoyFootpadSample => footpad => with_footpad,
-        setpoints: FloatOutBoyRealtimeRuntimeSetpoints => setpoints => with_setpoints,
-        booster_torque: MotorTorque => booster_torque => with_booster_torque,
-        motor_battery_voltage: BatteryVoltage => motor_battery_voltage => with_motor_battery_voltage,
-        electrical_speed: ElectricalSpeed => electrical_speed => with_electrical_speed,
-        vehicle_speed: VehicleSpeed => vehicle_speed => with_vehicle_speed,
-        currents: FloatOutBoyRealtimeMotorCurrents => currents => with_currents,
-        duty_cycle: DutyCycle => duty_cycle => with_duty_cycle,
-        charging_current: BatteryCurrent => charging_current => with_charging_current,
-        charging_voltage: BatteryVoltage => charging_voltage => with_charging_voltage,
-    }
-}
-
-vescpkg_rs::typed_field_groups! {
-    attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
     /// Protocol telemetry sampled for one reply and never retained in runtime state.
     pub struct FloatOutBoyAllDataLiveValues {
         foc_id_current: Option<MotorCurrent> => foc_id_current => with_foc_id_current,
@@ -164,7 +135,7 @@ vescpkg_rs::typed_field_groups! {
 #[path = "all_data/tests.rs"]
 mod tests;
 
-pub(super) fn compat_state_and_switch_bytes(payloads: &FloatOutBoyAllDataPayloads) -> [u8; 2] {
+pub(super) fn compat_state_and_switch_bytes(payloads: &RideData) -> [u8; 2] {
     let ride_state = payloads.ride_state();
     let state =
         (ride_state.float_state_compat() & 0x0f) | (ride_state.setpoint_adjustment_compat() << 4);
@@ -176,18 +147,7 @@ pub(super) fn compat_state_and_switch_bytes(payloads: &FloatOutBoyAllDataPayload
     ]
 }
 
-impl FloatOutBoyAllDataPayloads {
-    vescpkg_rs::const_forward_getters! {
-        /// Return motor current.
-        pub fn motor_current -> MotorCurrent = currents.motor();
-        /// Return directional motor current.
-        pub fn directional_motor_current -> DirectionalMotorCurrent = currents.directional();
-        /// Return Float Out Boy's filtered directional motor current.
-        pub fn filtered_motor_current -> DirectionalMotorCurrent = currents.filtered();
-        /// Return battery current.
-        pub fn battery_current -> BatteryCurrent = currents.battery();
-    }
-
+impl RideData {
     /// Encode the compact all-data base response bytes.
     ///
     /// C map: `cmd_all_data` writes degree-valued IMU fields with scale 10 at
@@ -283,94 +243,6 @@ impl FloatOutBoyAllDataPayloads {
             charging_current: self.charging_current().current().as_amps(),
             charging_voltage: self.charging_voltage().voltage().as_volts(),
         }
-    }
-
-    /// Update the IMU-derived telemetry fields in place without copying the full snapshot.
-    pub fn update_imu_fields(
-        &mut self,
-        balance_current: MotorCurrent,
-        balance_pitch: Angle,
-        roll: Angle,
-        pitch: Angle,
-        booster_torque: MotorTorque,
-    ) {
-        self.balance_current = balance_current;
-        self.balance_pitch = balance_pitch;
-        self.roll = roll;
-        self.pitch = pitch;
-        self.booster_torque = booster_torque;
-    }
-
-    /// Update the ride state in place.
-    pub fn set_ride_state(&mut self, ride_state: FloatOutBoyRideState) {
-        self.ride_state = ride_state;
-    }
-
-    /// Update the footpad sample in place.
-    pub fn set_footpad(&mut self, footpad: FloatOutBoyFootpadSample) {
-        self.footpad = footpad;
-    }
-
-    /// Update the runtime setpoints in place.
-    pub fn set_setpoints(&mut self, setpoints: FloatOutBoyRealtimeRuntimeSetpoints) {
-        self.setpoints = setpoints;
-    }
-
-    /// Reset runtime control outputs in place when transitioning into READY or RUNNING.
-    pub fn reset_runtime_outputs(&mut self, board_setpoint: vescpkg_rs::Angle) {
-        self.balance_current = MotorCurrent::default();
-        self.setpoints = FloatOutBoyRealtimeRuntimeSetpoints::default().with_board(board_setpoint);
-        self.booster_torque = MotorTorque::default();
-        self.duty_cycle = DutyCycle::new(vescpkg_rs::SignedRatio::from_ratio_const(0.0));
-    }
-
-    /// Update the motor telemetry fields in place without copying the full snapshot.
-    pub fn update_motor_fields(
-        &mut self,
-        motor_battery_voltage: BatteryVoltage,
-        electrical_speed: ElectricalSpeed,
-        vehicle_speed: VehicleSpeed,
-        currents: FloatOutBoyRealtimeMotorCurrents,
-        duty_cycle: DutyCycle,
-    ) {
-        self.motor_battery_voltage = motor_battery_voltage;
-        self.electrical_speed = electrical_speed;
-        self.vehicle_speed = vehicle_speed;
-        self.currents = currents;
-        self.duty_cycle = duty_cycle;
-    }
-
-    /// Update the IMU runtime fields in place without copying the full snapshot.
-    pub fn update_imu_runtime_fields(
-        &mut self,
-        balance_pitch: Angle,
-        roll: Angle,
-        pitch: Angle,
-        ride_state: FloatOutBoyRideState,
-        beep_reason: FloatOutBoyBeepReason,
-    ) {
-        self.balance_pitch = balance_pitch;
-        self.roll = roll;
-        self.pitch = pitch;
-        self.ride_state = ride_state;
-        self.beep_reason = beep_reason;
-    }
-
-    /// Update the charging state and measurements in place without copying the full snapshot.
-    pub fn update_charging_fields(
-        &mut self,
-        ride_state: FloatOutBoyRideState,
-        charging_current: BatteryCurrent,
-        charging_voltage: BatteryVoltage,
-    ) {
-        self.ride_state = ride_state;
-        self.charging_current = charging_current;
-        self.charging_voltage = charging_voltage;
-    }
-
-    /// Update the duty cycle in place.
-    pub fn set_duty_cycle(&mut self, duty_cycle: DutyCycle) {
-        self.duty_cycle = duty_cycle;
     }
 
     /// Encode the source-compatible response for a parsed all-data request.

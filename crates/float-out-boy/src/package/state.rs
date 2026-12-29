@@ -1,22 +1,21 @@
 use crate::balance::{BalanceFilter, LoopConfig, LoopInput, LoopState};
-use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::beeper::{FloatOutBoyBeeper, FloatOutBoyBeeperAlert};
+use crate::beeper::{FloatOutBoyBeeper, FloatOutBoyBeeperAlert, FloatOutBoyBeeperLevel};
 use crate::config::FloatOutBoyConfigImage;
 use crate::motor_torque::{MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
 #[cfg(test)]
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use crate::protocol::{
-    FloatOutBoyAllDataPayloads, FloatOutBoyChargingState, FloatOutBoyFootpadState, FloatOutBoyMode,
-    FloatOutBoyRealtimeAtrAccelerationDiff, FloatOutBoyRealtimeAtrSpeedBoost,
-    FloatOutBoyRealtimeControlLatency, FloatOutBoyRealtimeLiveValues, FloatOutBoyRunState,
+    FloatOutBoyBeepReason, FloatOutBoyChargingState, FloatOutBoyFootpadSample,
+    FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeAtrAccelerationDiff,
+    FloatOutBoyRealtimeAtrSpeedBoost, FloatOutBoyRealtimeControlLatency,
+    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeMotorCurrents,
+    FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRideState, FloatOutBoyRunState,
     FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
 };
-use vescpkg_rs::AdcVoltage;
-use vescpkg_rs::BmsSample;
-use vescpkg_rs::OdometerMeters;
-use vescpkg_rs::TickDuration;
 use vescpkg_rs::{
-    Angle, BatteryVoltage, Current, MotorCurrent, Ratio, Rpm, SystemInstant, VescSeconds,
+    AdcVoltage, Angle, BatteryCurrent, BatteryVoltage, BmsSample, Current, DirectionalMotorCurrent,
+    DutyCycle, ElectricalSpeed, MotorCurrent, MotorTorque, OdometerMeters, Ratio, Rpm,
+    SystemInstant, TickDuration, VehicleSpeed, VescSeconds,
 };
 #[cfg(test)]
 use vescpkg_rs::{FirmwareVersion, SignedRatio};
@@ -276,11 +275,79 @@ enum StartupConfig {
     Configured,
 }
 
+vescpkg_rs::typed_field_groups! {
+    attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
+    /// Latest ride readings and control history shared by main and the IMU callback.
+    pub(crate) struct RideData {
+        balance_loop: LoopState => balance_loop,
+        balance_pitch: Angle => balance_pitch => with_balance_pitch,
+        roll: Angle => roll => with_roll,
+        pitch: Angle => pitch => with_pitch,
+        ride_state: FloatOutBoyRideState => ride_state => with_ride_state,
+        beep_reason: FloatOutBoyBeepReason => beep_reason => with_beep_reason,
+        footpad: FloatOutBoyFootpadSample => footpad => with_footpad,
+        setpoints: FloatOutBoyRealtimeRuntimeSetpoints => setpoints => with_setpoints,
+        motor_battery_voltage: BatteryVoltage => motor_battery_voltage => with_motor_battery_voltage,
+        electrical_speed: ElectricalSpeed => electrical_speed => with_electrical_speed,
+        vehicle_speed: VehicleSpeed => vehicle_speed => with_vehicle_speed,
+        currents: FloatOutBoyRealtimeMotorCurrents => currents => with_currents,
+        duty_cycle: DutyCycle => duty_cycle => with_duty_cycle,
+        charging_current: BatteryCurrent => charging_current => with_charging_current,
+        charging_voltage: BatteryVoltage => charging_voltage => with_charging_voltage,
+    }
+}
+
+impl RideData {
+    pub(crate) fn balance_current(&self) -> MotorCurrent {
+        self.balance_loop.balance_current
+    }
+    pub(crate) fn booster_torque(&self) -> MotorTorque {
+        self.balance_loop.booster_torque
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_balance_current(mut self, current: MotorCurrent) -> Self {
+        self.balance_loop.balance_current = current;
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn with_booster_torque(mut self, torque: MotorTorque) -> Self {
+        self.balance_loop.booster_torque = torque;
+        self
+    }
+
+    vescpkg_rs::const_forward_getters! {
+        /// Return motor current.
+        pub fn motor_current -> MotorCurrent = currents.motor();
+        /// Return directional motor current.
+        pub fn directional_motor_current -> DirectionalMotorCurrent = currents.directional();
+        /// Return Float Out Boy's filtered directional motor current.
+        pub fn filtered_motor_current -> DirectionalMotorCurrent = currents.filtered();
+        /// Return battery current.
+        pub fn battery_current -> BatteryCurrent = currents.battery();
+    }
+
+    /// Update the ride state in place.
+    pub fn set_ride_state(&mut self, ride_state: FloatOutBoyRideState) {
+        self.ride_state = ride_state;
+    }
+
+    /// Update the footpad sample in place.
+    pub fn set_footpad(&mut self, footpad: FloatOutBoyFootpadSample) {
+        self.footpad = footpad;
+    }
+
+    /// Update the duty cycle in place.
+    pub fn set_duty_cycle(&mut self, duty_cycle: DutyCycle) {
+        self.duty_cycle = duty_cycle;
+    }
+}
+
 /// Float Out Boy package state.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct FloatOutBoyPackageState {
-    all_data_payloads: FloatOutBoyAllDataPayloads,
+    all_data_payloads: RideData,
     serialized_config: FloatOutBoyConfigImage,
     deferred_config_persistence: DeferredConfigPersistence,
     startup: StartupConfig,
@@ -301,7 +368,6 @@ pub struct FloatOutBoyPackageState {
     balance_filter_accel_smoothing: Ratio,
     imu_timeout: ImuTimeoutTracker,
     latency_tracker: frequency_tracker::LatencyTracker,
-    balance_loop: LoopState,
     frequency_trackers: frequency_tracker::FrequencyTrackers,
     reverse_stop: ReverseStop,
     motor_kinematics: MotorKinematicsTracker,
@@ -352,7 +418,7 @@ impl FloatOutBoyPackageState {
     pub(crate) fn default_in_place()
     -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(FloatOutBoyPackageState {
-            all_data_payloads: FloatOutBoyAllDataPayloads::default(),
+            all_data_payloads: RideData::default(),
             serialized_config: FloatOutBoyConfigImage::default(),
             deferred_config_persistence: DeferredConfigPersistence::default(),
             startup: StartupConfig::Unloaded,
@@ -374,7 +440,6 @@ impl FloatOutBoyPackageState {
                 frequency_tracker::default_balance_filter_accel_smoothing(),
             imu_timeout: ImuTimeoutTracker::default(),
             latency_tracker: frequency_tracker::LatencyTracker::default(),
-            balance_loop: LoopState::default(),
             frequency_trackers: frequency_tracker::FrequencyTrackers::default(),
             reverse_stop: ReverseStop::default(),
             motor_kinematics: MotorKinematicsTracker::default_in_place(),
@@ -427,7 +492,7 @@ impl FloatOutBoyPackageState {
     /// Build app-data state from the current all-data payload snapshot.
     #[must_use]
     #[cfg(test)]
-    pub fn new(all_data_payloads: FloatOutBoyAllDataPayloads) -> Self {
+    pub(crate) fn new(all_data_payloads: RideData) -> Self {
         let mut state = Self::default();
         state.all_data_payloads = all_data_payloads;
         state.runtime_board_setpoint = state.all_data_payloads.setpoints().board();
@@ -482,7 +547,7 @@ impl FloatOutBoyPackageState {
     /// Upstream `data_init` reads EEPROM and falls back to generated defaults
     /// at `third_party/float-out-boy/src/main.c:1160-1185`.
     #[cfg(test)]
-    pub(super) fn from_persisted_config(all_data_payloads: FloatOutBoyAllDataPayloads) -> Self {
+    pub(super) fn from_persisted_config(all_data_payloads: RideData) -> Self {
         let mut state = Self::new(all_data_payloads);
         let now = vescpkg_rs::test_support::with_firmware_effects(|effects| {
             effects.firmware().clock().now()
@@ -589,9 +654,13 @@ impl FloatOutBoyPackageState {
         self.diagnostics.firmware_version
     }
 
-    /// Return the current all-data payload snapshot.
+    pub(in crate::package) fn is_running(&self) -> bool {
+        self.all_data_payloads.ride_state().run_state() == FloatOutBoyRunState::Running
+    }
+
+    #[cfg(test)]
     #[must_use]
-    pub const fn all_data_payloads(&self) -> FloatOutBoyAllDataPayloads {
+    pub(crate) const fn all_data_payloads(&self) -> RideData {
         self.all_data_payloads
     }
 
@@ -711,33 +780,36 @@ impl FloatOutBoyPackageState {
             let setpoints = self.all_data_payloads.setpoints();
             let darkride = ride_state.darkride();
             let elapsed = sample.period();
-            let output = self.balance_loop.advance_balance_loop_elapsed(
-                self.active_balance_loop_config,
-                LoopInput {
-                    setpoint: setpoints.board(),
-                    brake_tilt_setpoint: setpoints.brake_tilt(),
-                    balance_pitch,
-                    raw_pitch: pitch,
-                    pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
-                        imu_roll,
-                        angular_rate.pitch(),
-                        angular_rate.yaw(),
-                    )),
-                    motor_erpm: self.all_data_payloads.electrical_speed(),
-                    motor_current: self.all_data_payloads.motor_current(),
-                    motor_current_limits: self.motor_config.motor_current_limits,
-                    mode: ride_state.mode(),
-                    motor_torque_constant: self.motor_torque_constant(),
-                },
-                elapsed,
-            );
-            self.balance_loop = output.state;
+            let output = self
+                .all_data_payloads
+                .balance_loop
+                .advance_balance_loop_elapsed(
+                    self.active_balance_loop_config,
+                    LoopInput {
+                        setpoint: setpoints.board(),
+                        brake_tilt_setpoint: setpoints.brake_tilt(),
+                        balance_pitch,
+                        raw_pitch: pitch,
+                        pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
+                            imu_roll,
+                            angular_rate.pitch(),
+                            angular_rate.yaw(),
+                        )),
+                        motor_erpm: self.all_data_payloads.electrical_speed(),
+                        motor_current: self.all_data_payloads.motor_current(),
+                        motor_current_limits: self.motor_config.motor_current_limits,
+                        mode: ride_state.mode(),
+                        motor_torque_constant: self.motor_torque_constant(),
+                    },
+                    elapsed,
+                );
+            let balance = &mut self.all_data_payloads.balance_loop;
+            *balance = output.state;
             let requested_current = if self.traction_control {
-                self.balance_loop.balance_current = MotorCurrent::ZERO;
+                balance.balance_current = MotorCurrent::ZERO;
                 MotorCurrent::ZERO
             } else {
-                self.balance_loop
-                    .smooth_current(darkride.apply_sign(output.target_current), elapsed)
+                balance.smooth_current(darkride.apply_sign(output.target_current), elapsed)
             };
             Some(requested_current)
         } else if ride_state.run_state() == FloatOutBoyRunState::Ready {
@@ -750,13 +822,9 @@ impl FloatOutBoyPackageState {
             None
         };
 
-        self.all_data_payloads.update_imu_fields(
-            self.balance_loop.balance_current,
-            balance_pitch,
-            roll,
-            pitch,
-            self.balance_loop.booster_torque,
-        );
+        self.all_data_payloads.balance_pitch = balance_pitch;
+        self.all_data_payloads.roll = roll;
+        self.all_data_payloads.pitch = pitch;
 
         self.apply_motor_control(motor, ride_state.run_state(), now, requested_current);
         self.sample_data_recorder(now);

@@ -20,6 +20,7 @@ mod threads;
 #[cfg(test)]
 pub use self::custom_config::FloatOutBoyCustomConfig;
 pub use self::state::FloatOutBoyPackageState;
+pub(crate) use self::state::RideData;
 #[cfg(test)]
 pub(crate) use self::state::bms_runtime::REFLOAT_BMS_POLICY;
 pub(crate) fn stop(state: &mut FloatOutBoyPackageState) -> vescpkg_rs::PackageStopDisposition {

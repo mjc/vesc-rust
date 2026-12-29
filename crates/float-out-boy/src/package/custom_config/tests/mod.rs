@@ -2,11 +2,12 @@ use super::FloatOutBoyCustomConfig;
 use crate::FloatOutBoyPackage;
 use crate::config::FLOAT_OUT_BOY_CONFIG_LEN;
 use crate::package::FloatOutBoyPackageState;
+use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyConfigTestBytes, default_float_out_boy_config_bytes, editable_config_from_state,
     sample_all_data_payloads, sample_all_data_payloads_with_ride_state,
 };
-use crate::protocol::{FloatOutBoyAllDataPayloads, FloatOutBoyMode, FloatOutBoyRunState};
+use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 use vescpkg_rs::test_support::{
     FirmwareTest, TestCallbackContext, invoke_stateful_custom_config_handler,
     is_package_state_installed,
@@ -171,7 +172,7 @@ fn custom_config_current_callback_reads_state_serialized_config() {
 fn custom_config_set_callback_stores_serialized_config_in_state() {
     let firmware = FirmwareTest::new();
     firmware.set_clock_ticks(1_500);
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.idle_ticks = SystemInstant::from_ticks(7);
     let mut incoming = default_float_out_boy_config_bytes();
     incoming[232] = crate::leds::FloatOutBoyLedMode::Internal.id();

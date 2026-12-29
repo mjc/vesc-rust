@@ -1,10 +1,10 @@
+use crate::package::RideData;
 use crate::package::test_support::sample_all_data_payloads;
 use crate::protocol::{
-    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyAllDataPayloads,
-    FloatOutBoyRealtimeAtrAccelerationDiff, FloatOutBoyRealtimeAtrSpeedBoost,
-    FloatOutBoyRealtimeAtrTransitionBoost, FloatOutBoyRealtimeControlLatency,
-    FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues,
-    FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
+    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyRealtimeAtrAccelerationDiff,
+    FloatOutBoyRealtimeAtrSpeedBoost, FloatOutBoyRealtimeAtrTransitionBoost,
+    FloatOutBoyRealtimeControlLatency, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem,
+    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
     encode_float_out_boy_get_realtime_data_response_with_remote,
     encode_float_out_boy_realtime_data_response_with_runtime,
     encode_float_out_boy_realtime_selected_response, realtime_value,
@@ -40,7 +40,7 @@ fn selected_request(flags: u8, mask1: u32, mask2: u32) -> FloatOutBoyRealtimeSel
     FloatOutBoyRealtimeSelectedRequest::parse(&payload).expect("selected request")
 }
 
-fn selected_header(payloads: &FloatOutBoyAllDataPayloads) -> FloatOutBoyRealtimeDataHeader {
+fn selected_header(payloads: &RideData) -> FloatOutBoyRealtimeDataHeader {
     FloatOutBoyRealtimeDataHeader::new(
         SystemInstant::from_ticks(0x0102_0304),
         payloads.ride_state(),
@@ -54,9 +54,7 @@ fn selected_live_values() -> FloatOutBoyRealtimeLiveValues {
         .with_temperatures(crate::package::test_support::sample_reply_telemetry().temperatures())
 }
 
-fn encode_float_out_boy_get_realtime_data_response(
-    payloads: &FloatOutBoyAllDataPayloads,
-) -> [u8; 72] {
+fn encode_float_out_boy_get_realtime_data_response(payloads: &RideData) -> [u8; 72] {
     encode_float_out_boy_get_realtime_data_response_with_remote(
         payloads,
         SignedRatio::from_ratio_const(0.0),
@@ -65,7 +63,7 @@ fn encode_float_out_boy_get_realtime_data_response(
 }
 
 fn encode_float_out_boy_realtime_data_response(
-    payloads: &FloatOutBoyAllDataPayloads,
+    payloads: &RideData,
     timestamp: SystemInstant,
 ) -> crate::protocol::FloatOutBoyRealtimeDataResponse {
     encode_float_out_boy_realtime_data_response_with_runtime(
@@ -81,7 +79,7 @@ fn encode_float_out_boy_realtime_data_response(
     )
 }
 
-fn sample_payloads_with_speed(meters_per_second: f32) -> FloatOutBoyAllDataPayloads {
+fn sample_payloads_with_speed(meters_per_second: f32) -> RideData {
     sample_all_data_payloads().with_vehicle_speed(VehicleSpeed::new(Speed::from_meters_per_second(
         meters_per_second,
     )))
@@ -192,7 +190,7 @@ fn float32_auto_zeros_small_normal_like_float_out_boy() {
 #[test]
 fn app_data_processes_non_running_realtime_data_like_float_out_boy_qml() {
     let response = encode_float_out_boy_realtime_data_response(
-        &FloatOutBoyAllDataPayloads::default(),
+        &RideData::default(),
         SystemInstant::from_ticks(0),
     );
     let bytes = response.as_bytes();
@@ -515,20 +513,21 @@ mod proptests {
     };
 
     use crate::motor_torque::MotorTorque;
+    use crate::package::RideData;
     use crate::protocol::{
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_DATA_ITEMS,
         FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY,
-        FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand, FloatOutBoyBeepReason,
-        FloatOutBoyChargingState, FloatOutBoyDarkRideState, FloatOutBoyDataRecorderFlags,
-        FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode,
-        FloatOutBoyRealtimeAtrAccelerationDiff, FloatOutBoyRealtimeAtrSpeedBoost,
-        FloatOutBoyRealtimeAtrTransitionBoost, FloatOutBoyRealtimeControlLatency,
-        FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
-        FloatOutBoyRealtimeMotorCurrents, FloatOutBoyRealtimeMotorTemperatures,
-        FloatOutBoyRealtimePrecision, FloatOutBoyRealtimeRuntimeSetpoints,
-        FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail, FloatOutBoyRideState,
-        FloatOutBoyRunState, FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
-        FloatOutBoyWheelSlipState, encode_float_out_boy_get_realtime_data_response_with_remote,
+        FloatOutBoyAppDataCommand, FloatOutBoyBeepReason, FloatOutBoyChargingState,
+        FloatOutBoyDarkRideState, FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadSample,
+        FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeAtrAccelerationDiff,
+        FloatOutBoyRealtimeAtrSpeedBoost, FloatOutBoyRealtimeAtrTransitionBoost,
+        FloatOutBoyRealtimeControlLatency, FloatOutBoyRealtimeDataHeader,
+        FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeMotorCurrents,
+        FloatOutBoyRealtimeMotorTemperatures, FloatOutBoyRealtimePrecision,
+        FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRealtimeSelectedRequest,
+        FloatOutBoyRealtimeTail, FloatOutBoyRideState, FloatOutBoyRunState,
+        FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
+        encode_float_out_boy_get_realtime_data_response_with_remote,
         encode_float_out_boy_realtime_data_response_with_runtime,
         encode_float_out_boy_realtime_selected_response,
     };
@@ -602,10 +601,8 @@ mod proptests {
             .boxed()
     }
 
-    fn arb_all_data_payloads() -> BoxedStrategy<(
-        FloatOutBoyAllDataPayloads,
-        crate::protocol::FloatOutBoyAllDataLiveValues,
-    )> {
+    fn arb_all_data_payloads()
+    -> BoxedStrategy<(RideData, crate::protocol::FloatOutBoyAllDataLiveValues)> {
         (
             proptest::collection::vec(arb_telemetry_f32(), 32),
             arb_ride_state(),
@@ -644,8 +641,12 @@ mod proptests {
                     let beep = FloatOutBoyBeepReason::try_from(beep_id)
                         .unwrap_or(FloatOutBoyBeepReason::None);
                     (
-                        FloatOutBoyAllDataPayloads::new(
-                            MotorCurrent::new(Current::from_amps(f[14])),
+                        RideData::new(
+                            crate::balance::LoopState {
+                                balance_current: MotorCurrent::new(Current::from_amps(f[14])),
+                                booster_torque: MotorTorque::from_newton_meters(f[18]),
+                                ..crate::balance::LoopState::default()
+                            },
                             Angle::from_radians(f[15]),
                             Angle::from_radians(f[16]),
                             Angle::from_radians(f[17]),
@@ -653,7 +654,6 @@ mod proptests {
                             beep,
                             footpad,
                             setpoints,
-                            MotorTorque::from_newton_meters(f[18]),
                             BatteryVoltage::new(Voltage::from_volts(f[19])),
                             ElectricalSpeed::new(Rpm::from_revolutions_per_minute(f[20])),
                             VehicleSpeed::new(Speed::from_meters_per_second(f[21])),

@@ -4,10 +4,11 @@
 //! `third_party/float-out-boy/src/rt_data.h:38-66` and `third_party/float-out-boy/src/main.c:1876-1960`.
 
 use super::{
-    FloatOutBoyAllDataPayloads, FloatOutBoyBeepReason, FloatOutBoyChargingState as ChargingState,
-    FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadState, FloatOutBoyPacket, FloatOutBoyRideState,
+    FloatOutBoyBeepReason, FloatOutBoyChargingState as ChargingState, FloatOutBoyDataRecorderFlags,
+    FloatOutBoyFootpadState, FloatOutBoyPacket, FloatOutBoyRideState,
     FloatOutBoyRunState as RunState,
 };
+use crate::package::RideData;
 use vescpkg_rs::protocol_buffer::flag_if;
 use vescpkg_rs::{
     Angle, BatteryCurrent, DirectionalMotorCurrent, FirmwareFaultWireCode, MosfetTemperature,
@@ -178,7 +179,7 @@ macro_rules! realtime_data_items {
         /// Project one typed FOB realtime item to its protocol float value.
         #[must_use]
         pub fn realtime_value(
-            $payloads: &FloatOutBoyAllDataPayloads,
+            $payloads: &RideData,
             item: FloatOutBoyRealtimeDataItem,
             $live: FloatOutBoyRealtimeLiveValues,
         ) -> f32 {

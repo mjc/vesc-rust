@@ -7,10 +7,7 @@ use crate::protocol::{
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{AdcVoltage, Angle, SystemInstant};
 
-fn handle_packet(
-    mut payloads: FloatOutBoyAllDataPayloads,
-    bytes: &[u8],
-) -> Option<FloatOutBoyAllDataPayloads> {
+fn handle_packet(mut payloads: RideData, bytes: &[u8]) -> Option<RideData> {
     let (command, payload) = vescpkg_rs::protocol_app_data::parse_app_data_command::<
         FloatOutBoyAppDataCommand,
     >(bytes, FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)?;

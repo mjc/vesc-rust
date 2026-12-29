@@ -82,9 +82,7 @@ pub(crate) fn prepare_float_out_boy_aux_thread_tick(
     owner: &super::state::FloatOutBoyInternalLedOwner,
     system_time_ticks: SystemInstant,
 ) -> super::state::InternalLedStepSnapshot {
-    let running = state.all_data_payloads().ride_state().run_state()
-        == crate::protocol::FloatOutBoyRunState::Running;
-    state.check_frequency_tracking(running, system_time_ticks);
+    state.check_frequency_tracking(state.is_running(), system_time_ticks);
     state.take_internal_led_step(owner, system_time_ticks)
 }
 

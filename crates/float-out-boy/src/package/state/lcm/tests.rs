@@ -1,7 +1,8 @@
 use super::*;
+use crate::package::RideData;
 use crate::package::test_support::send_app_data_reply;
 use crate::package::test_support::{dispatch as capture, send};
-use crate::protocol::{FloatOutBoyAllDataPayloads, FloatOutBoyRunState};
+use crate::protocol::FloatOutBoyRunState;
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
 
@@ -16,7 +17,7 @@ fn brightness_stays_within_percent_bounds_for_wire_and_ratio_inputs() {
 }
 
 fn external_state() -> FloatOutBoyPackageState {
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.set_lcm_hardware_mode_for_test(FloatOutBoyLedMode::External);
     state
 }
@@ -138,7 +139,7 @@ fn startup_lights_control_reflects_serialized_led_flags() {
 #[test]
 fn external_lcm_configuration_uses_serialized_led_brightness_like_refloat() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut config = state.serialized_config.as_bytes().to_vec();
     config[232] = crate::leds::FloatOutBoyLedMode::External.id();
     assert!(state.store_serialized_config(&config));
@@ -177,7 +178,7 @@ fn external_lights_follow_the_active_brightness_channels() {
 #[test]
 fn lights_control_is_temporary_across_later_config_writes() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut config = state.serialized_config.as_bytes().to_vec();
     config[232] = crate::leds::FloatOutBoyLedMode::External.id();
     assert!(state.store_serialized_config(&config));
@@ -224,7 +225,7 @@ fn lights_control_is_temporary_across_later_config_writes() {
 #[test]
 fn lights_control_partial_mask_tracks_unoverridden_config_field() {
     let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut config = state.serialized_config.as_bytes().to_vec();
     config[232] = crate::leds::FloatOutBoyLedMode::External.id();
     assert!(state.store_serialized_config(&config));

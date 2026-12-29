@@ -15,8 +15,7 @@ mod selected_realtime;
 mod state;
 
 pub use self::all_data::{
-    FloatOutBoyAllDataLiveValues, FloatOutBoyAllDataPayloads,
-    encode_float_out_boy_all_data_fault_response,
+    FloatOutBoyAllDataLiveValues, encode_float_out_boy_all_data_fault_response,
 };
 #[cfg(test)]
 pub use self::app_data::FloatOutBoyAllDataMode;

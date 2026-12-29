@@ -33,7 +33,7 @@ fn send_flywheel(
     .0
 }
 
-fn ready_at(pitch: Angle, roll: Angle) -> FloatOutBoyAllDataPayloads {
+fn ready_at(pitch: Angle, roll: Angle) -> RideData {
     sample_all_data_payloads_with_ride_state(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal)
         .with_roll(roll)
         .with_pitch(pitch)

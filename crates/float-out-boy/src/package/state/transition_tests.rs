@@ -3,20 +3,20 @@ use super::super::test_support::{
     edit_config, sample_all_data_payloads_with_ride_state, tick,
 };
 use super::FloatOutBoyPackageState;
+use crate::package::RideData;
 use crate::protocol::{
-    FloatOutBoyAllDataPayloads, FloatOutBoyDarkRideState, FloatOutBoyFootpadSample,
-    FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRunState, FloatOutBoyStopCondition,
-    FloatOutBoyWheelSlipState,
+    FloatOutBoyDarkRideState, FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode,
+    FloatOutBoyRunState, FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
 };
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::types::*;
 
-fn running_payloads(mode: FloatOutBoyMode) -> FloatOutBoyAllDataPayloads {
+fn running_payloads(mode: FloatOutBoyMode) -> RideData {
     sample_all_data_payloads_with_ride_state(FloatOutBoyRunState::Running, mode)
 }
 
-fn darkride_payloads(mode: FloatOutBoyMode) -> FloatOutBoyAllDataPayloads {
+fn darkride_payloads(mode: FloatOutBoyMode) -> RideData {
     let payloads = running_payloads(mode);
     let ride_state = payloads
         .ride_state()
@@ -24,7 +24,7 @@ fn darkride_payloads(mode: FloatOutBoyMode) -> FloatOutBoyAllDataPayloads {
     payloads.with_ride_state(ride_state)
 }
 
-fn darkride_no_footpads_payloads(mode: FloatOutBoyMode) -> FloatOutBoyAllDataPayloads {
+fn darkride_no_footpads_payloads(mode: FloatOutBoyMode) -> RideData {
     let no_footpads = FloatOutBoyFootpadSample::new(
         Voltage::from_volts(0.0),
         Voltage::from_volts(0.0),
@@ -33,7 +33,7 @@ fn darkride_no_footpads_payloads(mode: FloatOutBoyMode) -> FloatOutBoyAllDataPay
     darkride_payloads(mode).with_footpad(no_footpads)
 }
 
-fn upright_no_footpads_payloads() -> FloatOutBoyAllDataPayloads {
+fn upright_no_footpads_payloads() -> RideData {
     let no_footpads =
         FloatOutBoyFootpadSample::new(Voltage::ZERO, Voltage::ZERO, FloatOutBoyFootpadState::None);
     running_payloads(FloatOutBoyMode::Normal).with_footpad(no_footpads)

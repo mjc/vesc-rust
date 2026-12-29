@@ -2,10 +2,9 @@ use super::{
     ControllerInputSnapshot, ControllerInputSource, PhysicalRemoteInput, RemoteControlState,
 };
 use crate::motor_torque::REFLOAT_COMPAT_TORQUE_CONSTANT;
+use crate::package::RideData;
 use crate::package::state::FloatOutBoyPackageState;
-use crate::protocol::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
-};
+use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vescpkg_rs::{Angle, Ratio, SampleRate, SignedRatio, Speed, SystemInstant, VescSeconds};
 
 fn remote_packet(value: i8) -> [u8; 3] {
@@ -207,7 +206,7 @@ fn runtime_reset_clears_remote_tilt_motion() {
 
 #[test]
 fn cutoff_remote_config_decodes_zero_move_limit_and_ten_second_grace() {
-    let state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
+    let state = FloatOutBoyPackageState::new(RideData::default());
 
     assert_eq!(
         state.serialized_config.remote().max_move_speed(),

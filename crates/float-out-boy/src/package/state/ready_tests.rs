@@ -3,15 +3,16 @@ use super::super::test_support::{
     sample_all_data_payloads_with_ride_state, tick,
 };
 use super::FloatOutBoyPackageState;
+use crate::package::RideData;
 use crate::protocol::{
-    FloatOutBoyAllDataPayloads, FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode,
-    FloatOutBoyRunState, FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
+    FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRunState,
+    FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
 };
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::types::*;
 
-fn ready_payloads(mode: FloatOutBoyMode, balance_pitch: Angle) -> FloatOutBoyAllDataPayloads {
+fn ready_payloads(mode: FloatOutBoyMode, balance_pitch: Angle) -> RideData {
     // C map: these READY fixtures build the same startup attitude and base payload
     // shape that Float Out Boy feeds into `can_engage(d)` before the READY branch in
     // `third_party/float-out-boy/src/main.c:1033-1067`.
@@ -23,7 +24,7 @@ fn ready_payloads_with_footpads(
     mode: FloatOutBoyMode,
     balance_pitch: Angle,
     footpad: FloatOutBoyFootpadSample,
-) -> FloatOutBoyAllDataPayloads {
+) -> RideData {
     // C map: this variant keeps the same READY base shape while substituting the
     // footpad sample that Float Out Boy's READY loop inspects before engagement.
     ready_payloads(mode, balance_pitch).with_footpad(footpad)

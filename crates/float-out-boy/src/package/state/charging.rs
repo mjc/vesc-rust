@@ -1,4 +1,5 @@
-use crate::protocol::{FloatOutBoyAllDataPayloads, FloatOutBoyChargingState};
+use crate::package::RideData;
+use crate::protocol::FloatOutBoyChargingState;
 use vescpkg_rs::SystemInstant;
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::VescMessage;
@@ -16,7 +17,7 @@ struct ChargingStateCommand {
     current_amps: f32,
 }
 
-pub(super) fn handle_command(payloads: &mut FloatOutBoyAllDataPayloads, payload: &[u8]) -> bool {
+pub(super) fn handle_command(payloads: &mut RideData, payload: &[u8]) -> bool {
     // Float Out Boy v1.2.1 routes COMMAND_CHARGING_STATE at `third_party/float-out-boy/src/main.c:2267-2269`;
     // the command ID is defined in `third_party/float-out-boy/src/charging.h:25`.
     let Some(command) = ChargingStateCommand::decode(payload) else {
@@ -40,15 +41,13 @@ pub(super) fn handle_command(payloads: &mut FloatOutBoyAllDataPayloads, payload:
         0 => FloatOutBoyChargingState::NotCharging,
         _ => FloatOutBoyChargingState::Charging,
     });
-    payloads.update_charging_fields(ride_state, current, voltage);
+    payloads.ride_state = ride_state;
+    payloads.charging_current = current;
+    payloads.charging_voltage = voltage;
     true
 }
 
-pub(super) fn timeout(
-    payloads: &mut FloatOutBoyAllDataPayloads,
-    now: SystemInstant,
-    last_update: SystemInstant,
-) {
+pub(super) fn timeout(payloads: &mut RideData, now: SystemInstant, last_update: SystemInstant) {
     let ride_state = payloads.ride_state();
     match ride_state.charging() {
         FloatOutBoyChargingState::NotCharging => return,

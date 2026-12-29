@@ -154,6 +154,8 @@ before engagement checks can pass. Ready can also accept a remote move.
 4. Traction control can zero the request. Otherwise the callback applies the
    orientation sign and smooths current. It passes the result directly to
    the [motor policy](../crates/float-out-boy/src/package/motor_control.rs).
+   Telemetry reads current and booster torque from the same balance loop
+   in [RideData](../crates/float-out-boy/src/package/state.rs).
    A zero request commands zero current. With no request, the policy can
    still play a tone or apply the idle brake.
 

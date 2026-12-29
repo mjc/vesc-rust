@@ -2,14 +2,14 @@ use super::super::test_support::{
     board, edit_config, sample_all_data_payloads_with_ride_state, tick,
 };
 use super::FloatOutBoyPackageState;
+use crate::package::RideData;
 use crate::protocol::{
-    FloatOutBoyAllDataPayloads, FloatOutBoyDarkRideState, FloatOutBoyMode, FloatOutBoyRunState,
-    FloatOutBoyStopCondition,
+    FloatOutBoyDarkRideState, FloatOutBoyMode, FloatOutBoyRunState, FloatOutBoyStopCondition,
 };
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::test_support::FirmwareTest;
 
-fn ready_darkride_payloads() -> FloatOutBoyAllDataPayloads {
+fn ready_darkride_payloads() -> RideData {
     // C map: darkride READY fixtures keep the same startup payload shape
     // while forcing `FloatOutBoyDarkRideState::Active` for the READY branch in
     // `third_party/float-out-boy/src/main.c:1038-1054`.
