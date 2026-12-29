@@ -28,6 +28,7 @@ fn live_values(
         FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(0.0),
         FloatOutBoyRealtimeAtrSpeedBoost::from_units(0.0),
         FloatOutBoyRealtimeAtrTransitionBoost::from_factor(transition_boost),
+        crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
     )
 }
 
@@ -50,6 +51,7 @@ fn selected_header(payloads: &FloatOutBoyAllDataPayloads) -> FloatOutBoyRealtime
 
 fn selected_live_values() -> FloatOutBoyRealtimeLiveValues {
     live_values(SignedRatio::from_ratio_const(0.5), 0.004, 250.0, 1.0)
+        .with_temperatures(crate::package::test_support::sample_reply_telemetry().temperatures())
 }
 
 fn encode_float_out_boy_get_realtime_data_response(
@@ -239,6 +241,7 @@ fn selected_realtime_echoes_unknown_bits_with_an_exact_empty_response() {
     let response = encode_float_out_boy_realtime_selected_response(
         selected_request(0xfe, 1 << 2, 1 << 31),
         &payloads,
+        crate::package::test_support::sample_reply_telemetry(),
         selected_header(&payloads),
         selected_live_values(),
         None,
@@ -257,6 +260,7 @@ fn selected_realtime_float16_fields_follow_mask1_wire_order() {
     let response = encode_float_out_boy_realtime_selected_response(
         selected_request(0, (1 << 0) | (1 << 1) | (1 << 6) | (1 << 14) | (1 << 30), 0),
         &payloads,
+        crate::package::test_support::sample_reply_telemetry(),
         header,
         selected_live_values(),
         None,
@@ -277,6 +281,7 @@ fn selected_realtime_float32_fields_keep_mask1_width_and_order() {
     let response = encode_float_out_boy_realtime_selected_response(
         selected_request(1, (1 << 6) | (1 << 8) | (1 << 14), 0),
         &payloads,
+        crate::package::test_support::sample_reply_telemetry(),
         selected_header(&payloads),
         selected_live_values(),
         None,
@@ -326,6 +331,7 @@ fn selected_realtime_mask1_bits_project_the_typed_realtime_inventory() {
         let response = encode_float_out_boy_realtime_selected_response(
             selected_request(1, 1 << bit, 0),
             &payloads,
+            crate::package::test_support::sample_reply_telemetry(),
             header,
             live,
             None,
@@ -346,6 +352,7 @@ fn selected_realtime_mask2_keeps_odometer_integer_and_numeric_order() {
     let response = encode_float_out_boy_realtime_selected_response(
         selected_request(1, 0, 0x01ff),
         &payloads,
+        crate::package::test_support::sample_reply_telemetry(),
         selected_header(&payloads),
         selected_live_values(),
         None,
@@ -379,6 +386,7 @@ fn selected_realtime_gnss_keeps_float64_coordinates_and_converts_speed() {
         let response = encode_float_out_boy_realtime_selected_response(
             selected_request(flags, 0, mask),
             &payloads,
+            crate::package::test_support::sample_reply_telemetry(),
             selected_header(&payloads),
             selected_live_values(),
             Some(gnss),
@@ -404,6 +412,7 @@ fn selected_realtime_all_current_float32_fields_fit_the_exact_capacity() {
     let response = encode_float_out_boy_realtime_selected_response(
         selected_request(1, 0x7fff_ffc3, 0x0000_7fff),
         &payloads,
+        crate::package::test_support::sample_reply_telemetry(),
         selected_header(&payloads),
         selected_live_values(),
         Some(firmware.gnss().snapshot().expect("GNSS snapshot")),
@@ -593,7 +602,10 @@ mod proptests {
             .boxed()
     }
 
-    fn arb_all_data_payloads() -> BoxedStrategy<FloatOutBoyAllDataPayloads> {
+    fn arb_all_data_payloads() -> BoxedStrategy<(
+        FloatOutBoyAllDataPayloads,
+        crate::protocol::FloatOutBoyAllDataLiveValues,
+    )> {
         (
             proptest::collection::vec(arb_telemetry_f32(), 32),
             arb_ride_state(),
@@ -631,33 +643,37 @@ mod proptests {
                     );
                     let beep = FloatOutBoyBeepReason::try_from(beep_id)
                         .unwrap_or(FloatOutBoyBeepReason::None);
-                    FloatOutBoyAllDataPayloads::new(
-                        MotorCurrent::new(Current::from_amps(f[14])),
-                        Angle::from_radians(f[15]),
-                        Angle::from_radians(f[16]),
-                        Angle::from_radians(f[17]),
-                        ride_state,
-                        beep,
-                        footpad,
-                        setpoints,
-                        MotorTorque::from_newton_meters(f[18]),
-                        BatteryVoltage::new(Voltage::from_volts(f[19])),
-                        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(f[20])),
-                        VehicleSpeed::new(Speed::from_meters_per_second(f[21])),
-                        currents,
-                        DutyCycle::new(SignedRatio::clamped(f[22])),
-                        has_opt_curr.then(|| MotorCurrent::new(Current::from_amps(f[23]))),
-                        TripDistance::new(Distance::from_meters(f[24])),
-                        temps,
-                        has_opt_temp.then(|| Temperature::from_degrees_celsius(f[25])),
-                        OdometerMeters::from_meters(odometer),
-                        AmpHoursDischarged::new(Charge::from_amp_hours(f[26])),
-                        AmpHoursCharged::new(Charge::from_amp_hours(f[27])),
-                        WattHoursDischarged::new(Energy::from_watt_hours(f[28])),
-                        WattHoursCharged::new(Energy::from_watt_hours(f[29])),
-                        BatteryLevel::from_fraction(f[30]),
-                        BatteryCurrent::new(Current::from_amps(f[31])),
-                        BatteryVoltage::new(Voltage::from_volts(f[19])),
+                    (
+                        FloatOutBoyAllDataPayloads::new(
+                            MotorCurrent::new(Current::from_amps(f[14])),
+                            Angle::from_radians(f[15]),
+                            Angle::from_radians(f[16]),
+                            Angle::from_radians(f[17]),
+                            ride_state,
+                            beep,
+                            footpad,
+                            setpoints,
+                            MotorTorque::from_newton_meters(f[18]),
+                            BatteryVoltage::new(Voltage::from_volts(f[19])),
+                            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(f[20])),
+                            VehicleSpeed::new(Speed::from_meters_per_second(f[21])),
+                            currents,
+                            DutyCycle::new(SignedRatio::clamped(f[22])),
+                            BatteryCurrent::new(Current::from_amps(f[31])),
+                            BatteryVoltage::new(Voltage::from_volts(f[19])),
+                        ),
+                        crate::protocol::FloatOutBoyAllDataLiveValues::new(
+                            has_opt_curr.then(|| MotorCurrent::new(Current::from_amps(f[23]))),
+                            TripDistance::new(Distance::from_meters(f[24])),
+                            temps,
+                            has_opt_temp.then(|| Temperature::from_degrees_celsius(f[25])),
+                            OdometerMeters::from_meters(odometer),
+                            AmpHoursDischarged::new(Charge::from_amp_hours(f[26])),
+                            AmpHoursCharged::new(Charge::from_amp_hours(f[27])),
+                            WattHoursDischarged::new(Energy::from_watt_hours(f[28])),
+                            WattHoursCharged::new(Energy::from_watt_hours(f[29])),
+                            BatteryLevel::from_fraction(f[30]),
+                        ),
                     )
                 },
             )
@@ -675,6 +691,7 @@ mod proptests {
                     FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(f[4]),
                     FloatOutBoyRealtimeAtrSpeedBoost::from_units(f[5]),
                     FloatOutBoyRealtimeAtrTransitionBoost::from_factor(f[6]),
+                    crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
                 )
             })
             .boxed()
@@ -705,7 +722,7 @@ mod proptests {
 
         #[test]
         fn realtime_and_legacy_encoders_never_panic_and_match_exact_lengths(
-            payloads in arb_all_data_payloads(),
+            (payloads, _sampled) in arb_all_data_payloads(),
             live_values in arb_live_values(),
             ticks in any::<u32>(),
             alert_mask in any::<u32>(),
@@ -803,7 +820,7 @@ mod proptests {
             secondary_mask in any::<u32>(),
             ticks in any::<u32>(),
             include_gnss in any::<bool>(),
-            payloads in arb_all_data_payloads(),
+            (payloads, sampled) in arb_all_data_payloads(),
             live_values in arb_live_values(),
         ) {
             let mut request_bytes = [0_u8; 9];
@@ -824,6 +841,7 @@ mod proptests {
             let response = encode_float_out_boy_realtime_selected_response(
                 request,
                 &payloads,
+                sampled,
                 header,
                 live_values,
                 gnss,

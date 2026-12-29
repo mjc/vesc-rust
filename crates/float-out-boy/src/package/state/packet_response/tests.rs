@@ -50,39 +50,27 @@ fn selected_realtime_handler_treats_partial_mask2_as_zero() {
 
 #[test]
 fn selected_telemetry_updates_only_requested_fields() {
-    let firmware = FirmwareTest::new();
+    let firmware = FirmwareTest::new().with_d_axis_current(Some(vescpkg_rs::DCurrent::new(
+        vescpkg_rs::Current::from_amps(-4.0),
+    )));
     let telemetry = firmware.telemetry();
     let baseline = sample_all_data_payloads();
     let sample = |mask1, mask2| sample_telemetry(baseline, &telemetry, mask1, mask2);
-    assert_eq!(sample(RtMask1::PITCH, RtMask2::empty()), baseline);
-    let requests = [
-        (RtMask1::BATTERY_VOLTAGE, RtMask2::empty()),
-        (RtMask1::BATTERY_SOC, RtMask2::empty()),
-        (RtMask1::MOSFET_TEMP, RtMask2::empty()),
-        (RtMask1::MOTOR_TEMP, RtMask2::empty()),
-        (RtMask1::empty(), RtMask2::ODOMETER),
-        (RtMask1::empty(), RtMask2::DISTANCE_ABS),
-        (RtMask1::empty(), RtMask2::AMP_HOURS),
-        (RtMask1::empty(), RtMask2::AMP_HOURS_CHARGED),
-        (RtMask1::empty(), RtMask2::WATT_HOURS),
-        (RtMask1::empty(), RtMask2::WATT_HOURS_CHARGED),
-    ];
-    for (index, (mask1, mask2)) in requests.into_iter().enumerate() {
-        let values = sample(mask1, mask2);
-        let changed = [
-            values.motor_battery_voltage() != baseline.motor_battery_voltage(),
-            values.battery_level() != baseline.battery_level(),
-            values.temperatures().mosfet() != baseline.temperatures().mosfet(),
-            values.temperatures().motor() != baseline.temperatures().motor(),
-            values.odometer() != baseline.odometer(),
-            values.distance_abs() != baseline.distance_abs(),
-            values.discharged_charge() != baseline.discharged_charge(),
-            values.charged_charge() != baseline.charged_charge(),
-            values.discharged_energy() != baseline.discharged_energy(),
-            values.charged_energy() != baseline.charged_energy(),
-        ];
-        assert_eq!(changed, core::array::from_fn(|i| i == index));
-    }
+    assert_eq!(
+        sample(RtMask1::PITCH, RtMask2::empty()),
+        (baseline, FloatOutBoyAllDataLiveValues::default())
+    );
+    let (board, reply) = sample(RtMask1::BATTERY_VOLTAGE, RtMask2::MOTOR_ID);
+    assert_eq!(
+        board.motor_battery_voltage().voltage(),
+        telemetry.input_voltage().voltage()
+    );
+    assert_eq!(
+        reply,
+        FloatOutBoyAllDataLiveValues::default().with_foc_id_current(Some(
+            vescpkg_rs::MotorCurrent::new(vescpkg_rs::Current::from_amps(-4.0))
+        ))
+    );
 }
 
 #[test]

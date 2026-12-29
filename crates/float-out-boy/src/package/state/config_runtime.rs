@@ -30,27 +30,21 @@ pub(super) fn refresh_disabled_state(state: &mut FloatOutBoyPackageState) {
         .set_ride_state(ride_state.with_run_state(run_state));
 }
 
-fn refresh_external_leds(state: &mut FloatOutBoyPackageState) {
+fn refresh_led_runtime_status(state: &mut FloatOutBoyPackageState) {
     state
         .lcm
         .configure(&state.serialized_config, state.led_runtime_status());
 }
 
 pub(super) fn refresh_leds(state: &mut FloatOutBoyPackageState) {
-    let mode = state.serialized_config.hardware_led_mode();
-    state.lcm.set_hardware_mode(mode);
-    if mode.uses_external_leds() {
-        refresh_external_leds(state);
-    }
+    refresh_led_runtime_status(state);
     state.request_internal_led_refresh();
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh_led_effects(state: &mut FloatOutBoyPackageState) {
     let mode = state.serialized_config.hardware_led_mode();
-    if mode.uses_external_leds() {
-        refresh_external_leds(state);
-    }
+    refresh_led_runtime_status(state);
     if mode.uses_internal_leds() {
         state.mark_internal_led_effects_dirty();
     }

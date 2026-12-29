@@ -44,7 +44,6 @@ impl From<ParkingBrakeMode> for u8 {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct MotorControl {
     disabled: bool,
-    requested_current: Option<MotorCurrent>,
     parking_brake_active: bool,
     brake_timer_ticks: SystemInstant,
     tone: ToneState,
@@ -111,12 +110,6 @@ impl ToneState {
 }
 
 impl MotorControl {
-    /// Queue one motor-current request for the next apply pass.
-    #[inline]
-    pub fn request_current(&mut self, current: MotorCurrent) {
-        self.requested_current = Some(current);
-    }
-
     /// Start or update current-modulated motor tone output.
     pub fn play_tone(
         &mut self,
@@ -194,17 +187,6 @@ impl MotorControl {
         }
     }
 
-    /// Apply and consume one queued current request.
-    #[must_use]
-    #[inline]
-    pub fn apply_requested_current(&mut self, motor: &impl MotorOutput) -> bool {
-        self.requested_current.take().is_some_and(|command| {
-            motor.reset_timeout();
-            motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok()
-                && motor.set_current(command).is_ok()
-        })
-    }
-
     /// Apply one motor-control pass.
     #[must_use]
     #[inline]
@@ -214,8 +196,8 @@ impl MotorControl {
         run_state: FloatOutBoyRunState,
         abs_erpm: Rpm,
         system_time_ticks: SystemInstant,
-        parking_brake_mode: ParkingBrakeMode,
-        brake_current: MotorCurrent,
+        (parking_brake_mode, brake_current): (ParkingBrakeMode, MotorCurrent),
+        requested_current: Option<MotorCurrent>,
     ) -> bool {
         if run_state == FloatOutBoyRunState::Disabled {
             if !self.disabled {
@@ -239,12 +221,17 @@ impl MotorControl {
             self.parking_brake_active = false;
         }
 
-        if let Some(current) = self.tone.next_current(self.requested_current) {
-            self.request_current(current);
-        }
-
-        if self.apply_requested_current(motor) {
-            return true;
+        let requested_current = self
+            .tone
+            .next_current(requested_current)
+            .or(requested_current);
+        if let Some(command) = requested_current {
+            motor.reset_timeout();
+            if motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok()
+                && motor.set_current(command).is_ok()
+            {
+                return true;
+            }
         }
 
         motor.reset_timeout();

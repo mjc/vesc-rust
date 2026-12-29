@@ -2,10 +2,10 @@ use super::FloatOutBoyPackageState;
 use super::limits::traction_loss;
 use crate::protocol::FloatOutBoyRealtimeMotorCurrents;
 use vescpkg_rs::{
-    BatteryCellCount, BatteryCurrent, BatteryVoltage, Current, DCurrent, DirectionalMotorCurrent,
-    DutyCycle, DutyCycleLimit, ElectricalSpeed, FirmwareFault, Frequency, InputCurrent,
-    InputVoltage, MosfetTemperature, MotorCurrent, MotorCurrentLimit, MotorTemperature, SampleRate,
-    SignedRatio, SignedTripDistance, TemperatureLimitStart, TotalMotorCurrent, VehicleSpeed,
+    BatteryCellCount, BatteryCurrent, BatteryVoltage, Current, DirectionalMotorCurrent, DutyCycle,
+    DutyCycleLimit, ElectricalSpeed, FirmwareFault, Frequency, InputCurrent, InputVoltage,
+    MosfetTemperature, MotorCurrent, MotorCurrentLimit, MotorTemperature, SampleRate, SignedRatio,
+    SignedTripDistance, TemperatureLimitStart, TotalMotorCurrent, VehicleSpeed,
 };
 use vescpkg_rs::{DirectionalCurrentLimits, MotorTelemetry};
 
@@ -75,7 +75,6 @@ pub(in crate::package) struct MotorRuntimeSnapshot {
     pub(super) input_voltage: InputVoltage,
     pub(super) vehicle_speed: VehicleSpeed,
     pub(super) motor_current: TotalMotorCurrent,
-    pub(super) d_axis_current: Option<DCurrent>,
     pub(super) firmware_fault: FirmwareFault,
 }
 
@@ -93,7 +92,6 @@ pub(in crate::package) fn snapshot_motor_runtime(
         input_voltage: telemetry.input_voltage(),
         vehicle_speed: telemetry.vehicle_speed(),
         motor_current: telemetry.motor_current(),
-        d_axis_current: telemetry.d_axis_current(),
         firmware_fault: telemetry.firmware_fault(),
     }
 }
@@ -121,9 +119,6 @@ pub(super) fn refresh(
     let motor_duty = telemetry.duty_cycle.magnitude();
     let smoothing = state.motor_kinematics.smoothing;
     state.motor_duty_raw = motor_duty;
-    state.motor_distance = telemetry.signed_trip_distance.distance();
-    state.mosfet_temperature = telemetry.mosfet_temperature;
-    state.motor_temperature = telemetry.motor_temperature;
     let directional_current = telemetry.directional_motor_current;
     let filtered_current = DirectionalMotorCurrent::new(Current::from_amps(
         state
@@ -148,11 +143,6 @@ pub(super) fn refresh(
         DutyCycle::new(SignedRatio::clamped(
             previous_duty_cycle + smoothing * (motor_duty.as_ratio() - previous_duty_cycle),
         )),
-        // Upstream compact all-data reads optional `VESC_IF->foc_get_id` at
-        // `third_party/float-out-boy/src/main.c:1364-1368` and writes 222 when the slot is absent.
-        telemetry
-            .d_axis_current
-            .map(|current| MotorCurrent::new(current.current())),
     );
 }
 

@@ -15,7 +15,8 @@ mod selected_realtime;
 mod state;
 
 pub use self::all_data::{
-    FloatOutBoyAllDataPayloads, encode_float_out_boy_all_data_fault_response,
+    FloatOutBoyAllDataLiveValues, FloatOutBoyAllDataPayloads,
+    encode_float_out_boy_all_data_fault_response,
 };
 #[cfg(test)]
 pub use self::app_data::FloatOutBoyAllDataMode;
@@ -43,7 +44,6 @@ pub fn degrees(angle: vescpkg_rs::Angle) -> f32 {
     angle.as_degrees()
 }
 
-#[cfg(test)]
 pub use self::realtime::FloatOutBoyRealtimeMotorTemperatures;
 pub use self::realtime::{
     FLOAT_OUT_BOY_REALTIME_DATA_ITEMS, FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS,

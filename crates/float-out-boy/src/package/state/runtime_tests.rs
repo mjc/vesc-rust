@@ -1,9 +1,10 @@
 use super::FloatOutBoyPackageState;
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::package::test_support::{
-    FloatOutBoyConfigTestBytes, balance_filter_with_pitch, board, collect_beeper_ticks,
-    default_float_out_boy_config_bytes, edit_config, editable_config_from_state,
-    run_stationary_imu_tick, sample_all_data_payloads_with_ride_state, tick,
+    FloatOutBoyConfigTestBytes, FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, board,
+    collect_beeper_ticks, default_float_out_boy_config_bytes, edit_config,
+    editable_config_from_state, run_stationary_imu_tick, sample_all_data_payloads_with_ride_state,
+    tick,
 };
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
@@ -317,7 +318,6 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
         Angle::from_radians(0.0),
         Angle::from_radians(0.0),
     );
-    let bindings = telemetry.motor();
     let payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
@@ -377,7 +377,6 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
         payloads.duty_cycle(),
         DutyCycle::new(SignedRatio::from_ratio_const(0.0))
     );
-    assert!(!state.apply_requested_motor_current(&bindings));
 }
 
 #[test]
@@ -472,15 +471,7 @@ fn foc_id_current_refreshes_like_float_out_boy_all_data() {
         ],
     );
     assert!(handled);
-    let payloads = state.all_data_payloads();
-    assert_f32_eq!(
-        payloads
-            .foc_id_current()
-            .expect("measured Id current")
-            .current()
-            .as_amps(),
-        -4.0
-    );
+    // GetAllData samples d-axis current for this reply only.
     assert_eq!(packet[33], 12);
 }
 
@@ -655,6 +646,53 @@ fn running_speed_or_sag_fixture(
         )
         .with_directional_motor_current(directional_current);
     (now, telemetry, state)
+}
+
+#[test]
+fn stale_duty_warning_does_not_cancel_current_footpad_warning() {
+    let (now, telemetry, mut state) = running_protective_pushback_fixture(
+        SignedRatio::from_ratio_const(0.85),
+        Rpm::from_revolutions_per_minute(1_000.0),
+        FloatOutBoySetpointAdjustment::None,
+        InputVoltage::new(Voltage::from_volts(72.0)),
+    );
+    enable_beeper(&mut state);
+    assert!(state.serialized_config.editor().set(
+        crate::config::FloatOutBoyConfigImage::DUTY_BEEP_ENABLED_FIELD,
+        true,
+    ));
+    tick(&mut state, &telemetry, now.as_ticks());
+    assert_eq!(
+        state.all_data_payloads().beep_reason(),
+        FloatOutBoyBeepReason::Duty
+    );
+
+    assert_eq!(
+        state.take_beeper_level(),
+        Some(FloatOutBoyBeeperLevel::High)
+    );
+    state
+        .all_data_payloads
+        .set_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.1)));
+    state
+        .all_data_payloads
+        .set_footpad(FloatOutBoyFootpadSample::new(
+            Voltage::from_volts(0.0),
+            Voltage::from_volts(0.0),
+            FloatOutBoyFootpadState::None,
+        ));
+    let telemetry = telemetry.with_motor_erpm(3_000.0);
+    tick(&mut state, &telemetry, now.as_ticks().wrapping_add(1));
+
+    assert_eq!(
+        state.all_data_payloads().beep_reason(),
+        FloatOutBoyBeepReason::Sensors
+    );
+    assert_eq!(
+        state.take_beeper_level(),
+        Some(FloatOutBoyBeeperLevel::High),
+        "the stale duty latch must not turn off this tick's footpad warning"
+    );
 }
 
 #[test]
@@ -2257,13 +2295,21 @@ fn ready_bms_connection_alert_uses_strict_fifteen_second_timer_like_float_out_bo
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(0));
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(50_001));
 
-    state.refresh_imu_runtime_state(&telemetry.imu(), SystemInstant::from_ticks(150_000));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &telemetry.imu(),
+        SystemInstant::from_ticks(150_000),
+    );
     assert_ne!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::BmsConnection,
     );
 
-    state.refresh_imu_runtime_state(&telemetry.imu(), SystemInstant::from_ticks(150_001));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &telemetry.imu(),
+        SystemInstant::from_ticks(150_001),
+    );
     assert_eq!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::BmsConnection,
@@ -2290,7 +2336,11 @@ fn ready_bms_connection_alert_schedules_four_short_beeps_like_float_out_boy() {
     );
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(0));
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(50_001));
-    state.refresh_imu_runtime_state(&telemetry.imu(), SystemInstant::from_ticks(150_001));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &telemetry.imu(),
+        SystemInstant::from_ticks(150_001),
+    );
 
     let changes = collect_beeper_ticks(&mut state, 1..=720);
 
@@ -2318,13 +2368,21 @@ fn ready_bms_cell_balance_alert_requires_disengage_and_alert_delays_like_float_o
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(0));
     state.disengage_ticks = SystemInstant::from_ticks(100_000);
 
-    state.refresh_imu_runtime_state(&telemetry.imu(), SystemInstant::from_ticks(150_000));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &telemetry.imu(),
+        SystemInstant::from_ticks(150_000),
+    );
     assert_ne!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::CellBalance,
     );
 
-    state.refresh_imu_runtime_state(&telemetry.imu(), SystemInstant::from_ticks(150_001));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &telemetry.imu(),
+        SystemInstant::from_ticks(150_001),
+    );
     assert_eq!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::CellBalance,
@@ -2337,31 +2395,51 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     enable_beeper(&mut state);
     let imu = telemetry.imu();
 
-    state.refresh_imu_runtime_state(&imu, SystemInstant::from_ticks(18_000_000));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &imu,
+        SystemInstant::from_ticks(18_000_000),
+    );
     assert_ne!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::Idle,
     );
 
-    state.refresh_imu_runtime_state(&imu, SystemInstant::from_ticks(18_600_000));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &imu,
+        SystemInstant::from_ticks(18_600_000),
+    );
     assert_ne!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::Idle,
     );
 
-    state.refresh_imu_runtime_state(&imu, SystemInstant::from_ticks(18_600_001));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &imu,
+        SystemInstant::from_ticks(18_600_001),
+    );
     assert_ne!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::Idle,
     );
 
-    state.refresh_imu_runtime_state(&imu, SystemInstant::from_ticks(19_200_001));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &imu,
+        SystemInstant::from_ticks(19_200_001),
+    );
     assert_ne!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::Idle,
     );
 
-    state.refresh_imu_runtime_state(&imu, SystemInstant::from_ticks(19_200_002));
+    state.refresh_imu_runtime_state(
+        &telemetry.telemetry(),
+        &imu,
+        SystemInstant::from_ticks(19_200_002),
+    );
     assert_eq!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::Idle,

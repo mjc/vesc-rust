@@ -27,9 +27,10 @@ fn test_package_lib_init_installs_state_and_runs_startup() {
 #[test]
 fn package_author_builds_source_startup_all_data_payload() {
     let payloads = FloatOutBoyAllDataPayloads::default();
-    let response = payloads.encode_response(FloatOutBoyAllDataRequest::new(
-        FloatOutBoyAllDataMode::from_source_id(4),
-    ));
+    let response = payloads.encode_response(
+        crate::protocol::FloatOutBoyAllDataLiveValues::default(),
+        FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(4)),
+    );
 
     assert_eq!(
         (payloads.ride_state(), payloads.beep_reason()),
@@ -276,7 +277,7 @@ fn package_author_encodes_all_data_base_response_like_float_out_boy_v1_2_1() {
     let payload = crate::package::test_support::sample_all_data_payloads();
 
     assert_eq!(
-        payload.encode_base_response(1),
+        payload.encode_base_response(1, &crate::package::test_support::sample_reply_telemetry()),
         [
             101, 10, 1, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
             38, 132, 2, 208, 4, 176, 0, 30, 0, 50, 255, 236, 103, 6,
@@ -299,9 +300,10 @@ fn package_author_dispatches_all_data_responses_from_typed_request_mode() {
 
     assert_eq!(
         payloads
-            .encode_response(FloatOutBoyAllDataRequest::new(
-                FloatOutBoyAllDataMode::from_source_id(1)
-            ))
+            .encode_response(
+                crate::package::test_support::sample_reply_telemetry(),
+                FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(1))
+            )
             .as_bytes(),
         &[
             101, 10, 1, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
@@ -310,9 +312,10 @@ fn package_author_dispatches_all_data_responses_from_typed_request_mode() {
     );
     assert_eq!(
         payloads
-            .encode_response(FloatOutBoyAllDataRequest::new(
-                FloatOutBoyAllDataMode::from_source_id(2)
-            ))
+            .encode_response(
+                crate::package::test_support::sample_reply_telemetry(),
+                FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(2))
+            )
             .as_bytes(),
         &[
             101, 10, 2, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
@@ -321,9 +324,10 @@ fn package_author_dispatches_all_data_responses_from_typed_request_mode() {
     );
     assert_eq!(
         payloads
-            .encode_response(FloatOutBoyAllDataRequest::new(
-                FloatOutBoyAllDataMode::from_source_id(3)
-            ))
+            .encode_response(
+                crate::package::test_support::sample_reply_telemetry(),
+                FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(3))
+            )
             .as_bytes(),
         &[
             101, 10, 3, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
@@ -333,9 +337,10 @@ fn package_author_dispatches_all_data_responses_from_typed_request_mode() {
     );
     assert_eq!(
         payloads
-            .encode_response(FloatOutBoyAllDataRequest::new(
-                FloatOutBoyAllDataMode::from_source_id(9)
-            ))
+            .encode_response(
+                crate::package::test_support::sample_reply_telemetry(),
+                FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(9))
+            )
             .as_bytes(),
         &[
             101, 10, 9, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,

@@ -1,12 +1,33 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyRunState};
 use super::{FloatOutBoyMode, FloatOutBoyPackageState, PreparedConfigRestore};
 use crate::config::FloatOutBoyFlywheelConfig;
-use vescpkg_rs::{Angle, Ratio, VescSeconds};
+use vescpkg_rs::{Angle, AngleCurrentGain, AngularVelocity, RateCurrentGain, Ratio, VescSeconds};
 
 const FLYWHEEL_COMMAND_ARMED: u8 = 0x80;
 const FLYWHEEL_COMMAND_MASK: u8 = 0x7f;
 const FLYWHEEL_RECALIBRATE: u8 = 2;
 const FLYWHEEL_RELAX_ROLL: u8 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FlywheelRuntimeValues {
+    kp: AngleCurrentGain,
+    kp2: RateCurrentGain,
+    duty_angle: Angle,
+    duty_threshold: Ratio,
+    duty_speed: AngularVelocity,
+}
+
+impl FlywheelRuntimeValues {
+    fn from_command(config: FloatOutBoyFlywheelConfig) -> Self {
+        Self {
+            kp: config.kp(),
+            kp2: config.kp2(),
+            duty_angle: config.duty_angle(),
+            duty_threshold: config.duty_threshold(),
+            duty_speed: config.duty_speed(),
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) enum FloatOutBoyFlywheelOffsets {
@@ -55,12 +76,12 @@ impl FloatOutBoyFlywheelOffsets {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 enum FloatOutBoyFlywheelPhase {
     #[default]
     Inactive,
     Active {
-        config: FloatOutBoyFlywheelConfig,
+        runtime_values: FlywheelRuntimeValues,
         abort: FlywheelAbort,
     },
 }
@@ -96,16 +117,16 @@ impl FloatOutBoyFlywheelRuntime {
             }
     }
 
-    const fn config(self) -> Option<FloatOutBoyFlywheelConfig> {
+    const fn runtime_values(self) -> Option<FlywheelRuntimeValues> {
         match self.phase {
             FloatOutBoyFlywheelPhase::Inactive => None,
-            FloatOutBoyFlywheelPhase::Active { config, .. } => Some(config),
+            FloatOutBoyFlywheelPhase::Active { runtime_values, .. } => Some(runtime_values),
         }
     }
 
     pub(super) fn activate(&mut self, config: FloatOutBoyFlywheelConfig) {
         self.phase = FloatOutBoyFlywheelPhase::Active {
-            config,
+            runtime_values: FlywheelRuntimeValues::from_command(config),
             abort: FlywheelAbort::Clear,
         };
     }
@@ -193,6 +214,14 @@ impl FloatOutBoyPackageState {
         &mut self,
         request: FloatOutBoyFlywheelRequest,
     ) -> Option<PreparedConfigRestore> {
+        self.prepare_flywheel_request_at(request, None)
+    }
+
+    pub(super) fn prepare_flywheel_request_at(
+        &mut self,
+        request: FloatOutBoyFlywheelRequest,
+        current_attitude: Option<(Angle, Angle)>,
+    ) -> Option<PreparedConfigRestore> {
         if self.config_eeprom_operation_in_progress() {
             return None;
         }
@@ -214,9 +243,14 @@ impl FloatOutBoyPackageState {
         };
         self.set_ride_mode(FloatOutBoyMode::Flywheel);
         if !self.flywheel.offsets.is_calibrated() || recalibrate {
-            let pitch = self.all_data_payloads.pitch();
+            let (pitch, roll) = current_attitude.unwrap_or_else(|| {
+                (
+                    self.all_data_payloads.pitch(),
+                    self.all_data_payloads.roll(),
+                )
+            });
             if pitch.abs() < Angle::from_degrees(70.0) {
-                if self.flywheel.config().is_some() {
+                if self.flywheel.runtime_values().is_some() {
                     return self.stop_flywheel_command();
                 }
                 let ride_state = self
@@ -228,8 +262,7 @@ impl FloatOutBoyPackageState {
                 self.all_data_payloads.set_ride_state(ride_state);
                 return Some(PreparedConfigRestore::AcceptedWithoutRead);
             }
-            self.flywheel.offsets =
-                FloatOutBoyFlywheelOffsets::calibrated(pitch, self.all_data_payloads.roll());
+            self.flywheel.offsets = FloatOutBoyFlywheelOffsets::calibrated(pitch, roll);
             self.alert_beeper(FloatOutBoyBeeperAlert::Long(1));
         } else {
             self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
@@ -263,16 +296,16 @@ impl FloatOutBoyPackageState {
     }
 
     pub(super) fn runtime_duty_pushback_threshold(&self) -> Ratio {
-        self.flywheel.config().map_or_else(
+        self.flywheel.runtime_values().map_or_else(
             || self.serialized_config.duty_pushback_threshold(),
-            FloatOutBoyFlywheelConfig::duty_threshold,
+            |values| values.duty_threshold,
         )
     }
 
     pub(super) fn runtime_duty_pushback_angle(&self) -> Angle {
-        self.flywheel.config().map_or_else(
+        self.flywheel.runtime_values().map_or_else(
             || self.serialized_config.duty_pushback_angle(),
-            FloatOutBoyFlywheelConfig::duty_angle,
+            |values| values.duty_angle,
         )
     }
 
@@ -282,9 +315,9 @@ impl FloatOutBoyPackageState {
     }
 
     pub(super) fn runtime_duty_pushback_step_elapsed(&self, elapsed: VescSeconds) -> Angle {
-        let speed = self.flywheel.config().map_or_else(
+        let speed = self.flywheel.runtime_values().map_or_else(
             || self.serialized_config.duty_pushback_speed(),
-            FloatOutBoyFlywheelConfig::duty_speed,
+            |values| values.duty_speed,
         );
         vescpkg_rs::angle_step(speed, elapsed)
     }
@@ -295,18 +328,18 @@ impl FloatOutBoyPackageState {
     }
 
     pub(super) fn runtime_tiltback_return_step_elapsed(&self, elapsed: VescSeconds) -> Angle {
-        let speed = self.flywheel.config().map_or_else(
+        let speed = self.flywheel.runtime_values().map_or_else(
             || self.serialized_config.tiltback_return_speed(),
-            FloatOutBoyFlywheelConfig::duty_speed,
+            |values| values.duty_speed,
         );
         vescpkg_rs::angle_step(speed, elapsed)
     }
 
     pub(super) fn refresh_runtime_balance_loop_config(&mut self) {
         let mut config = self.serialized_config.balance_loop_config();
-        if let Some(flywheel) = self.flywheel.config() {
-            config.kp = flywheel.kp();
-            config.kp2 = flywheel.kp2();
+        if let Some(flywheel) = self.flywheel.runtime_values() {
+            config.kp = flywheel.kp;
+            config.kp2 = flywheel.kp2;
         }
         self.active_balance_loop_config = config;
     }

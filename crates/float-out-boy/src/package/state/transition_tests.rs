@@ -117,6 +117,7 @@ fn running_both_footpads_at_zero_erpm_keep_balancing_past_refloat_switch_delays(
         &telemetry.motor(),
         FloatOutBoyRunState::Running,
         SystemInstant::from_ticks(10_001),
+        None,
     ));
     assert_eq!(telemetry.current_command_count(), 1);
 }
@@ -511,7 +512,6 @@ fn app_data_running_roll_stopped_after_delay_like_float_out_boy_fault_check() {
     // Upstream `state_stop` leaves modifier state intact; READY suppresses motor
     // output, and the next `engage` clears it through `reset_runtime_vars`.
     assert_eq!(state.all_data_payloads().setpoints(), setpoints_before_stop);
-    assert!(!state.apply_requested_motor_current(&telemetry.motor()));
     assert_eq!(telemetry.current_command_count(), 0);
 }
 
@@ -548,7 +548,7 @@ fn app_data_running_pitch_stopped_after_delay_like_float_out_boy_fault_check() {
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(ride_state.stop_condition(), FloatOutBoyStopCondition::Pitch);
-    assert!(state.apply_motor_control(&telemetry.motor(), ride_state.run_state(), lifecycle));
+    assert!(state.apply_motor_control(&telemetry.motor(), ride_state.run_state(), lifecycle, None));
     assert_f32_eq!(telemetry.commanded_current().current().as_amps(), 6.0);
 
     telemetry.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);

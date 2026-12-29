@@ -193,14 +193,18 @@ fn ready_engage_plays_the_configured_three_transition_motor_click_like_refloat()
             &telemetry.motor(),
             FloatOutBoyRunState::Running,
             lifecycle,
+            None,
         ));
         assert_f32_eq!(telemetry.commanded_current().current().as_amps(), expected);
     }
     assert_eq!(telemetry.current_command_count(), 3);
 
-    assert!(
-        state.apply_motor_control(&telemetry.motor(), FloatOutBoyRunState::Running, lifecycle,)
-    );
+    assert!(state.apply_motor_control(
+        &telemetry.motor(),
+        FloatOutBoyRunState::Running,
+        lifecycle,
+        None,
+    ));
     assert_eq!(telemetry.current_command_count(), 3);
 }
 

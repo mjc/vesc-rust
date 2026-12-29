@@ -5,6 +5,7 @@
 //! internal LED DMA rendering remains a separate runtime slice.
 
 use super::FloatOutBoyPackageState;
+#[cfg(test)]
 use crate::leds::FloatOutBoyLedMode;
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyFootpadState,
@@ -118,19 +119,14 @@ fn configured_brightness(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LcmState {
-    hardware_mode: FloatOutBoyLedMode,
     brightness: [Brightness; 3],
-    lights_off_when_lifted: bool,
     name: [u8; MAX_LCM_NAME_LENGTH],
     payload: LcmPayload,
 }
 
 impl Default for LcmState {
     fn default() -> Self {
-        Self::new(
-            crate::config::FloatOutBoyConfigImage::default_hardware_led_mode(),
-            crate::config::FloatOutBoyConfigImage::default_lights_off_when_lifted(),
-        )
+        Self::new()
     }
 }
 
@@ -138,23 +134,12 @@ impl LcmState {
     // Keep the buffer initialization in its own frame so the loader's direct
     // `package_lib_init` frame stays below the 1,024-byte stack budget.
     #[inline(never)]
-    pub(super) fn new(hardware_mode: FloatOutBoyLedMode, lights_off_when_lifted: bool) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            hardware_mode,
             brightness: [Brightness::ZERO; 3],
-            lights_off_when_lifted,
             name: [0; MAX_LCM_NAME_LENGTH],
             payload: LcmPayload::EMPTY,
         }
-    }
-
-    pub(super) const fn set_hardware_mode(&mut self, hardware_mode: FloatOutBoyLedMode) {
-        self.hardware_mode = hardware_mode;
-    }
-
-    #[cfg(test)]
-    pub(super) const fn hardware_mode(self) -> FloatOutBoyLedMode {
-        self.hardware_mode
     }
 
     pub(super) fn configure(
@@ -162,20 +147,13 @@ impl LcmState {
         config: &crate::config::FloatOutBoyConfigImage,
         status: crate::leds::FloatOutBoyLedRuntimeStatus,
     ) {
-        if !self.enabled() {
-            return;
+        if config.hardware_led_mode().uses_external_leds() {
+            self.brightness = configured_brightness(config, status);
         }
-
-        self.brightness = configured_brightness(config, status);
-        self.lights_off_when_lifted = config.lights_off_when_lifted();
-    }
-
-    const fn enabled(&self) -> bool {
-        self.hardware_mode.uses_external_leds()
     }
 
     fn poll_request(&mut self, payload: &[u8]) {
-        if !self.enabled() || payload.is_empty() {
+        if payload.is_empty() {
             return;
         }
 
@@ -190,9 +168,6 @@ impl LcmState {
         let [b0, b1, b2, extra @ ..] = payload else {
             return;
         };
-        if !self.enabled() {
-            return;
-        }
 
         self.brightness = [*b0, *b1, *b2].map(Brightness::from_percent_clamped);
         self.payload.replace(extra);
@@ -278,8 +253,11 @@ pub(in crate::package) fn light_info(
     context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let brightness =
-        context.with_state(|state| state.lcm.enabled().then_some(state.lcm.brightness));
+    let brightness = context.with_state(|state| {
+        state
+            .external_leds_enabled()
+            .then_some(state.lcm.brightness)
+    });
     let mut packet = lcm_packet::<12>(FloatOutBoyAppDataCommand::LcmLightInfo);
     if let Some(channels) = brightness {
         packet.push(3);
@@ -296,7 +274,7 @@ pub(in crate::package) fn device_info(
     context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let name = context.with_state(|state| state.lcm.enabled().then_some(state.lcm.name));
+    let name = context.with_state(|state| state.external_leds_enabled().then_some(state.lcm.name));
     let mut packet = lcm_packet::<22>(FloatOutBoyAppDataCommand::LcmDeviceInfo);
     if let Some(name) = name {
         packet.extend(nul_terminated_prefix(&name));
@@ -311,7 +289,7 @@ pub(in crate::package) fn battery(
     reply: &mut AppDataReply<'_>,
 ) -> bool {
     let mut packet = lcm_packet::<6>(FloatOutBoyAppDataCommand::LcmGetBattery);
-    if context.with_state(|state| state.lcm.enabled()) {
+    if context.with_state(FloatOutBoyPackageState::external_leds_enabled) {
         packet.push_float32_auto(telemetry.battery_level().as_fraction());
     }
     reply.write(packet.as_bytes()).is_ok()
@@ -336,13 +314,19 @@ fn lcm_packet<const N: usize>(command: FloatOutBoyAppDataCommand) -> FloatOutBoy
 }
 
 impl FloatOutBoyPackageState {
+    fn external_leds_enabled(&self) -> bool {
+        self.serialized_config
+            .hardware_led_mode()
+            .uses_external_leds()
+    }
+
     pub(in crate::package) fn take_lcm_poll_snapshot(&mut self, payload: &[u8]) -> LcmPollSnapshot {
-        self.lcm.poll_request(payload);
-        if !self.lcm.enabled() {
+        if !self.external_leds_enabled() {
             return LcmPollSnapshot::Disabled;
         }
+        self.lcm.poll_request(payload);
         let snapshot = LcmPollSnapshot::Enabled {
-            lights_off_when_lifted: self.lcm.lights_off_when_lifted,
+            lights_off_when_lifted: self.serialized_config.lights_off_when_lifted(),
             brightness: self.lcm.brightness,
             payload: self.lcm.payload,
             ride_state: self.all_data_payloads.ride_state(),
@@ -355,7 +339,9 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn apply_lcm_light_control(&mut self, payload: &[u8]) {
-        self.lcm.light_control(payload);
+        if self.external_leds_enabled() {
+            self.lcm.light_control(payload);
+        }
     }
 
     pub(in crate::package) fn apply_lights_control_command(
@@ -375,7 +361,10 @@ impl FloatOutBoyPackageState {
 
     #[cfg(test)]
     pub(in crate::package) fn set_lcm_hardware_mode_for_test(&mut self, mode: FloatOutBoyLedMode) {
-        self.lcm.set_hardware_mode(mode);
+        let _ = self.serialized_config.editor().set(
+            crate::config::FloatOutBoyConfigImage::HARDWARE_LED_MODE_FIELD,
+            vescpkg_rs::WireByte::new(mode.id()),
+        );
     }
 }
 

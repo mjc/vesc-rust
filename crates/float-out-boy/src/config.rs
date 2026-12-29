@@ -214,18 +214,6 @@ impl FloatOutBoyConfigImage {
         Self::from_raw_bytes(FLOAT_OUT_BOY_DEFAULT_CONFIG)
     }
 
-    pub(crate) fn default_hardware_led_mode() -> FloatOutBoyLedMode {
-        Self::HARDWARE_LED_MODE_FIELD
-            .read_bytes(&FLOAT_OUT_BOY_DEFAULT_CONFIG)
-            .map_or(FloatOutBoyLedMode::Off, wire_led_mode)
-    }
-
-    pub(crate) fn default_lights_off_when_lifted() -> bool {
-        Self::LEDS_LIGHTS_OFF_WHEN_LIFTED_FIELD
-            .read_bytes(&FLOAT_OUT_BOY_DEFAULT_CONFIG)
-            .unwrap_or(false)
-    }
-
     pub(crate) fn from_serialized(bytes: &[u8]) -> Option<Self> {
         // C map: `read_cfg_from_eeprom` and `set_cfg` both accept only
         // successfully deserialized Float Out Boy config images at

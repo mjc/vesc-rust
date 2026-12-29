@@ -138,6 +138,15 @@ vescpkg_rs::typed_field_groups! {
         vehicle_speed: VehicleSpeed => vehicle_speed => with_vehicle_speed,
         currents: FloatOutBoyRealtimeMotorCurrents => currents => with_currents,
         duty_cycle: DutyCycle => duty_cycle => with_duty_cycle,
+        charging_current: BatteryCurrent => charging_current => with_charging_current,
+        charging_voltage: BatteryVoltage => charging_voltage => with_charging_voltage,
+    }
+}
+
+vescpkg_rs::typed_field_groups! {
+    attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
+    /// Protocol telemetry sampled for one reply and never retained in runtime state.
+    pub struct FloatOutBoyAllDataLiveValues {
         foc_id_current: Option<MotorCurrent> => foc_id_current => with_foc_id_current,
         distance_abs: TripDistance => distance_abs => with_distance_abs,
         temperatures: FloatOutBoyRealtimeMotorTemperatures => temperatures => with_temperatures,
@@ -148,8 +157,6 @@ vescpkg_rs::typed_field_groups! {
         discharged_energy: WattHoursDischarged => discharged_energy => with_discharged_energy,
         charged_energy: WattHoursCharged => charged_energy => with_charged_energy,
         battery_level: BatteryLevel => battery_level => with_battery_level,
-        charging_current: BatteryCurrent => charging_current => with_charging_current,
-        charging_voltage: BatteryVoltage => charging_voltage => with_charging_voltage,
     }
 }
 
@@ -187,11 +194,15 @@ impl FloatOutBoyAllDataPayloads {
     /// `third_party/float-out-boy/src/main.c:1328-1365`; Rust stores the source IMU
     /// readings as typed radians and converts at this wire boundary.
     #[must_use]
-    pub fn encode_base_response(&self, mode: u8) -> [u8; 34] {
-        self.base_wire_frame(mode).to_wire_bytes()
+    pub fn encode_base_response(&self, mode: u8, live: &FloatOutBoyAllDataLiveValues) -> [u8; 34] {
+        self.base_wire_frame(mode, live).to_wire_bytes()
     }
 
-    fn base_wire_frame(&self, mode: u8) -> AllDataBaseResponse {
+    fn base_wire_frame(
+        &self,
+        mode: u8,
+        live: &FloatOutBoyAllDataLiveValues,
+    ) -> AllDataBaseResponse {
         let setpoints = [
             self.setpoints().board(),
             self.setpoints().atr(),
@@ -221,47 +232,47 @@ impl FloatOutBoyAllDataPayloads {
             motor_current: self.motor_current().current().as_amps(),
             battery_current: self.battery_current().current().as_amps(),
             duty_cycle: offset_scaled_u8(self.duty_cycle().ratio().as_ratio(), 100.0, 128.0),
-            foc_id_current: self.foc_id_current().map_or(222, |current| {
+            foc_id_current: live.foc_id_current().map_or(222, |current| {
                 scaled_u8(current.current().as_amps().abs(), 3.0)
             }),
         }
     }
 
-    fn mode2_wire_block(&self) -> AllDataMode2Block {
+    fn mode2_wire_block(live: &FloatOutBoyAllDataLiveValues) -> AllDataMode2Block {
         // C map: mode >= 2 appends distance, motor temperatures, and the zero
         // battery-temperature placeholder at `third_party/float-out-boy/src/main.c:1373-1379`.
         AllDataMode2Block {
-            distance_abs: self.distance_abs().distance().as_meters(),
+            distance_abs: live.distance_abs().distance().as_meters(),
             mosfet_temp: nonnegative_scaled_u8(
-                self.temperatures()
+                live.temperatures()
                     .mosfet()
                     .temperature()
                     .as_degrees_celsius(),
                 2.0,
             ),
             motor_temp: nonnegative_scaled_u8(
-                self.temperatures()
+                live.temperatures()
                     .motor()
                     .temperature()
                     .as_degrees_celsius(),
                 2.0,
             ),
-            battery_temp: self.battery_temperature().map_or(0, |temp| {
+            battery_temp: live.battery_temperature().map_or(0, |temp| {
                 nonnegative_scaled_u8(temp.as_degrees_celsius(), 2.0)
             }),
         }
     }
 
-    fn mode3_wire_block(&self) -> AllDataMode3Block {
+    fn mode3_wire_block(live: &FloatOutBoyAllDataLiveValues) -> AllDataMode3Block {
         // C map: mode >= 3 appends odometer, Ah/Wh totals, and battery level at
         // `third_party/float-out-boy/src/main.c:1381-1389`.
         AllDataMode3Block {
-            odometer: truncating_u64_to_u32(self.odometer().as_meters()),
-            discharged_charge: self.discharged_charge().charge().as_amp_hours(),
-            charged_charge: self.charged_charge().charge().as_amp_hours(),
-            discharged_energy: self.discharged_energy().energy().as_watt_hours(),
-            charged_energy: self.charged_energy().energy().as_watt_hours(),
-            battery_level: scaled_u8(self.battery_level().as_fraction().min(1.25), 200.0),
+            odometer: truncating_u64_to_u32(live.odometer().as_meters()),
+            discharged_charge: live.discharged_charge().charge().as_amp_hours(),
+            charged_charge: live.charged_charge().charge().as_amp_hours(),
+            discharged_energy: live.discharged_energy().energy().as_watt_hours(),
+            charged_energy: live.charged_energy().energy().as_watt_hours(),
+            battery_level: scaled_u8(live.battery_level().as_fraction().min(1.25), 200.0),
         }
     }
 
@@ -321,14 +332,12 @@ impl FloatOutBoyAllDataPayloads {
         vehicle_speed: VehicleSpeed,
         currents: FloatOutBoyRealtimeMotorCurrents,
         duty_cycle: DutyCycle,
-        foc_id_current: Option<MotorCurrent>,
     ) {
         self.motor_battery_voltage = motor_battery_voltage;
         self.electrical_speed = electrical_speed;
         self.vehicle_speed = vehicle_speed;
         self.currents = currents;
         self.duty_cycle = duty_cycle;
-        self.foc_id_current = foc_id_current;
     }
 
     /// Update the IMU runtime fields in place without copying the full snapshot.
@@ -372,16 +381,17 @@ impl FloatOutBoyAllDataPayloads {
     #[must_use]
     pub fn encode_response(
         &self,
+        live: FloatOutBoyAllDataLiveValues,
         request: FloatOutBoyAllDataRequest,
     ) -> FloatOutBoyAllDataResponse {
         let mode = request.mode();
         let mut response = FloatOutBoyAllDataResponse::new();
-        response.extend(&self.encode_base_response(mode.source_id()));
+        response.extend(&self.encode_base_response(mode.source_id(), &live));
         if mode.includes_mode2() {
-            response.extend(&self.mode2_wire_block().to_wire_bytes());
+            response.extend(&Self::mode2_wire_block(&live).to_wire_bytes());
         }
         if mode.includes_mode3() {
-            response.extend(&self.mode3_wire_block().to_wire_bytes());
+            response.extend(&Self::mode3_wire_block(&live).to_wire_bytes());
         }
         if mode.includes_mode4() {
             response.extend(&self.mode4_wire_block().to_wire_bytes());

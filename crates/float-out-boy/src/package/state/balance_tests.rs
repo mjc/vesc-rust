@@ -378,8 +378,7 @@ fn normal_algorithm_trace_fixture() -> (FirmwareTest, FloatOutBoyPackageState) {
                 DirectionalMotorCurrent::new(Current::from_amps(0.0)),
                 BatteryCurrent::new(Current::from_amps(0.0)),
             ))
-            .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.0)))
-            .with_foc_id_current(Some(MotorCurrent::new(Current::from_amps(0.0)))),
+            .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.0))),
     );
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(2.0)));
     edit_config(&mut state, |config| {

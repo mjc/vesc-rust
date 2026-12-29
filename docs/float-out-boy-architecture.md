@@ -75,7 +75,9 @@ mutable access both use the [same state lock](../crates/vescpkg-rs/src/runtime/m
 The SDK protects the reply buffer separately.
 
 - [Main](../crates/float-out-boy/src/package/threads.rs) samples footpads and
-  motor telemetry before locking. With physical input disabled, one acquisition
+  motor telemetry before locking. Signed trip distance feeds reverse stop.
+  Motor and MOSFET temperatures feed thermal protection. Those three readings
+  live for one tick. With physical input disabled, one acquisition
   covers an ordinary tick. With UART or PPM selected, main releases the lock
   to sample that input. It checks the source and sample age again under the
   lock. Both paths honor recent app commands, read attitude and update ride
@@ -150,7 +152,10 @@ before engagement checks can pass. Ready can also accept a remote move.
    converts rate and booster torque to current for soft start. The loop adds
    the current from the angle and integral terms and clamps the result.
 4. Traction control can zero the request. Otherwise the callback applies the
-   orientation sign and smooths current before the output policy runs.
+   orientation sign and smooths current. It passes the result directly to
+   the [motor policy](../crates/float-out-boy/src/package/motor_control.rs).
+   A zero request commands zero current. With no request, the policy can
+   still play a tone or apply the idle brake.
 
 ## Configuration and persistence
 
@@ -194,9 +199,11 @@ The [dispatcher](../crates/float-out-boy/src/package/callbacks.rs) routes
 package ID 101. The [AppUI](../crates/float-out-boy/package/ui.qml) looks up
 field IDs with command 32 and requests realtime values with 31. Command 33
 lets a client select fields. A pitch-only request skips battery, temperature,
-trip and GNSS reads. The callback reads GNSS if requested, copies the package
-snapshot under the lock, then reads any requested motor and battery values
-into that copy. It encodes and sends the reply outside the lock.
+trip, d-axis current and GNSS reads. The callback reads GNSS if requested
+and copies ride data under the lock. After releasing it, the callback reads
+the requested firmware values and encodes the reply. Command 10 also reads
+d-axis current when building its reply. The recorder uses the readings from
+control and never needs those extra firmware calls.
 
 The [recorder](../crates/float-out-boy/src/package/state/data_recorder.rs)
 uses a separate ring buffer. The SDK checks whether a sample is due before

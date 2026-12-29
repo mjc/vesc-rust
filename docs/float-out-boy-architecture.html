@@ -649,8 +649,8 @@
         ],
         [
           "Shared package state · one SDK lock",
-          "Main writes the target angles into all_data_payloads. The IMU callback reads them and publishes attitude and balance current. Main also updates the attitude fields during ride decisions. App queries copy from that same typed object. The lock protects access while each caller runs on its own clock.",
-          "FloatOutBoyPackageState → all_data_payloads · serialized_config · balance_loop · data_recorder",
+          "Main publishes target angles and ride state. The IMU callback reads those targets and updates attitude and balance current. Main also updates attitude during ride decisions. App queries copy the latest values under the lock, then read any extra firmware data after releasing it.",
+          "FloatOutBoyPackageState → ride state · setpoints · balance loop · recorder",
           3,
         ],
         [
@@ -667,7 +667,7 @@
         ],
         [
           "Motor output · one policy with two callers",
-          "The IMU callback normally applies the current request. If accepted samples stop for over 100 ms, main can leave Running and apply the idle policy without waiting for another callback. That policy can command braking, parking duty or zero current.",
+          "The IMU callback passes its current request directly to the motor policy. A zero request commands zero current. If accepted samples stop for over 100 ms, main invokes the policy without a request. It can apply braking, parking duty or zero current.",
           "state.rs → apply_motor_control → motor_control.rs",
           1,
         ],
@@ -1310,7 +1310,7 @@
         [
           ["Client", "Send package ID 101 and a command"],
           ["App callback", "Parse field masks and read GNSS if requested"],
-          ["Shared state", "Copy a consistent package snapshot"],
+          ["Shared state", "Copy ride data under the lock"],
           ["Firmware", "Read selected motor and battery values"],
           ["App callback", "Encode and return the response"],
         ],
@@ -1342,10 +1342,10 @@
         "A command 15 remote request can take priority over physical input. An input sampled before a lock wait may already have expired by the time main uses it. Aux refreshes the motor configuration separately.",
         "This path runs on main despite the name imu_runtime.rs. Engagement resets filter history and seeds the target from pitch. The normal adjustment path runs on subsequent steady Running ticks.",
         "The illustrated path assumes Running. Traction control can zero the request. Ready can accept a remote move. Main invokes motor policy independently when the IMU times out.",
-        "Footpad sequences also feed flywheel and headlight actions through Konami. Darkride is a separate orientation flag. It changes signs and freezes some modifiers.",
+        "A footpad sequence can trigger Flywheel or switch headlights. Flywheel uses the triggering IMU sample for both the pitch check and calibration. Darkride is a separate orientation flag. It changes signs and freezes some modifiers.",
         "Charger messages take a second route via command 28. Main expires stale charging status independently of the BMS sample. The loader only spawns the optional polling worker when enabled and supported.",
         "App commands 35 and 36 read the alert list and clear the fatal latch. Tuning also requests audible confirmations. B6 strip ownership affects whether the PPM pin is available for beeping.",
-        "The external module uses its own app-data commands. It never needs the strip buffer. During a mode change the old strip can keep a pin reserved until driver teardown finishes.",
+        "The external light controller keeps its name, brightness and pending payload. It reads hardware mode and lift behavior from the active settings. During a mode change the old strip can keep a pin reserved until driver teardown finishes.",
         "Command 33 reads GNSS before the lock and fills in requested motor and battery values after releasing it. Legacy readers use 1 and 10. Recording uses a separate ring buffer, with command 41 for control or reads and replies 42 and 43 for headers and data.",
         "The CLI is an independent reader. It checks command 31 replies and exports raw captures. The AppUI also handles custom settings, saved tunes, version conversion, alerts and recorder downloads.",
         "The package description names the store files. The native image embeds defaults, compressed XML and a palette of 256 rainbow colors generated at build time. The CLI, parity generator and host mocks stay on the build machine.",

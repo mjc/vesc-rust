@@ -6,18 +6,29 @@ use vescpkg_rs::MotorCurrent;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{Current, Frequency, Rpm, SampleRate, SystemInstant, VescSeconds, WireByte};
 
+const IDLE_BRAKE: (ParkingBrakeMode, MotorCurrent) = (
+    ParkingBrakeMode::IDLE,
+    MotorCurrent::new(Current::from_amps(50.0)),
+);
+
 #[test]
 fn parking_brake_mode_preserves_unknown_firmware_values() {
     assert_eq!(u8::from(ParkingBrakeMode::from(0xff)), 0xff);
 }
 
 #[test]
-fn shared_motor_control_owns_requested_current_and_idle_parking_brake() {
+fn shared_motor_control_applies_supplied_current_and_idle_parking_brake() {
     let firmware = FirmwareTest::new();
     let mut control = MotorControl::default();
 
-    control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
-    assert!(control.apply_requested_current(&firmware.motor()));
+    assert!(control.apply(
+        &firmware.motor(),
+        FloatOutBoyRunState::Ready,
+        Rpm::ZERO,
+        SystemInstant::from_ticks(5_000),
+        IDLE_BRAKE,
+        Some(MotorCurrent::new(Current::from_amps(5.0))),
+    ));
     assert_eq!(firmware.reset_timeout_count(), 1);
     assert_eq!(firmware.current_off_delay_count(), 1);
     assert_eq!(
@@ -31,8 +42,8 @@ fn shared_motor_control_owns_requested_current_and_idle_parking_brake() {
         FloatOutBoyRunState::Ready,
         Rpm::ZERO,
         SystemInstant::from_ticks(5_000),
-        ParkingBrakeMode::IDLE,
-        MotorCurrent::new(Current::from_amps(50.0)),
+        IDLE_BRAKE,
+        None,
     ));
     assert_eq!(firmware.duty_command_count(), 1);
 }
@@ -48,8 +59,8 @@ fn startup_and_ready_both_apply_idle_parking_brake_policy() {
             run_state,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
-            ParkingBrakeMode::IDLE,
-            MotorCurrent::new(Current::from_amps(50.0)),
+            IDLE_BRAKE,
+            None,
         ));
         assert_eq!(firmware.duty_command_count(), 1);
     }
@@ -65,8 +76,8 @@ fn shared_motor_control_sets_zero_once_while_disabled() {
         FloatOutBoyRunState::Disabled,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
-        ParkingBrakeMode::IDLE,
-        MotorCurrent::new(Current::from_amps(50.0)),
+        IDLE_BRAKE,
+        None,
     ));
     assert_eq!(firmware.current_command_count(), 1);
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
@@ -75,8 +86,8 @@ fn shared_motor_control_sets_zero_once_while_disabled() {
         FloatOutBoyRunState::Disabled,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
-        ParkingBrakeMode::IDLE,
-        MotorCurrent::new(Current::from_amps(50.0)),
+        IDLE_BRAKE,
+        None,
     ));
     assert_eq!(firmware.current_command_count(), 1);
 }
@@ -92,8 +103,8 @@ fn shared_motor_control_holds_above_10_erpm_and_does_not_reset_expired_timer_on_
         FloatOutBoyRunState::Ready,
         Rpm::ZERO,
         SystemInstant::from_ticks(20_000),
-        ParkingBrakeMode::IDLE,
-        MotorCurrent::new(Current::from_amps(50.0)),
+        IDLE_BRAKE,
+        None,
     ));
     assert_eq!(firmware.reset_timeout_count(), 1);
     assert_eq!(firmware.current_command_count(), 1);
@@ -106,8 +117,8 @@ fn shared_motor_control_holds_above_10_erpm_and_does_not_reset_expired_timer_on_
         FloatOutBoyRunState::Ready,
         Rpm::from_revolutions_per_minute(15.0),
         SystemInstant::from_ticks(20_100),
-        ParkingBrakeMode::IDLE,
-        MotorCurrent::new(Current::from_amps(50.0)),
+        IDLE_BRAKE,
+        None,
     ));
     assert_eq!(firmware.duty_command_count(), 1);
 }
@@ -123,38 +134,35 @@ fn shared_motor_control_modulates_requested_current_for_tones() {
     );
 
     for _ in 0..4 {
-        control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
         assert!(control.apply(
             &firmware.motor(),
             FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
-            ParkingBrakeMode::IDLE,
-            MotorCurrent::new(Current::from_amps(50.0)),
+            IDLE_BRAKE,
+            Some(MotorCurrent::new(Current::from_amps(5.0))),
         ));
         assert_f32_eq!(firmware.commanded_current().current().as_amps(), 3.0);
     }
 
-    control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
     assert!(control.apply(
         &firmware.motor(),
         FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
-        ParkingBrakeMode::IDLE,
-        MotorCurrent::new(Current::from_amps(50.0)),
+        IDLE_BRAKE,
+        Some(MotorCurrent::new(Current::from_amps(5.0))),
     ));
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 7.0);
 
     control.stop_tone();
-    control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
     assert!(control.apply(
         &firmware.motor(),
         FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
-        ParkingBrakeMode::IDLE,
-        MotorCurrent::new(Current::from_amps(50.0)),
+        IDLE_BRAKE,
+        Some(MotorCurrent::new(Current::from_amps(5.0))),
     ));
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 5.0);
 }
@@ -181,8 +189,8 @@ fn continuous_tone_replaces_a_click_without_inheriting_its_stop_count() {
             FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
-            ParkingBrakeMode::NEVER,
-            MotorCurrent::new(Current::ZERO),
+            (ParkingBrakeMode::NEVER, MotorCurrent::ZERO),
+            None,
         ));
         assert_f32_eq!(firmware.commanded_current().current().as_amps(), expected);
     }
@@ -198,14 +206,13 @@ fn shared_motor_control_keeps_high_frequency_tones_alive() {
         SampleRate::from_hertz(500.0),
     );
 
-    control.request_current(MotorCurrent::new(Current::ZERO));
     assert!(control.apply(
         &firmware.motor(),
         FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
-        ParkingBrakeMode::NEVER,
-        MotorCurrent::new(Current::ZERO),
+        (ParkingBrakeMode::NEVER, MotorCurrent::ZERO),
+        Some(MotorCurrent::new(Current::ZERO)),
     ));
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 2.0);
 }
@@ -226,8 +233,8 @@ fn shared_motor_control_preserves_long_tone_half_periods_above_255_ticks() {
             FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(tick),
-            ParkingBrakeMode::NEVER,
-            MotorCurrent::new(Current::ZERO),
+            (ParkingBrakeMode::NEVER, MotorCurrent::ZERO),
+            None,
         ));
         let expected = if tick == 500 { 1.0 } else { -1.0 };
         assert_f32_eq!(firmware.commanded_current().current().as_amps(), expected);
@@ -260,14 +267,13 @@ fn shared_motor_control_stops_tone_on_invalid_frequency_rate_or_intensity() {
             MotorCurrent::new(Current::from_amps(intensity)),
             SampleRate::from_hertz(rate),
         );
-        control.request_current(MotorCurrent::new(Current::from_amps(5.0)));
         assert!(control.apply(
             &firmware.motor(),
             FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
-            ParkingBrakeMode::NEVER,
-            MotorCurrent::new(Current::ZERO),
+            (ParkingBrakeMode::NEVER, MotorCurrent::ZERO),
+            Some(MotorCurrent::new(Current::from_amps(5.0))),
         ));
         assert_f32_eq!(firmware.commanded_current().current().as_amps(), 5.0);
     }

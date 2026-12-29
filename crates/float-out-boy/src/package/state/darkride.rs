@@ -25,19 +25,13 @@ const UPRIGHT_ROLL_LOWER: Angle = Angle::from_degrees(100.0);
 const UPRIGHT_ROLL_UPPER: Angle = Angle::from_degrees(135.0);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum DarkRidePhase {
+pub(super) enum DarkRide {
     #[default]
     Disabled,
     Enabled,
-    ActiveUnstarted,
     Active {
         fault_ticks: SystemInstant,
     },
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct DarkRide {
-    phase: DarkRidePhase,
 }
 
 impl DarkRide {
@@ -54,16 +48,13 @@ impl DarkRide {
             match ride_state.darkride() {
                 FloatOutBoyDarkRideState::Active if roll_abs < CLEAR_ROLL => {
                     ride_state = ride_state.with_darkride(FloatOutBoyDarkRideState::Upright);
-                    self.phase = match self.phase {
-                        DarkRidePhase::ActiveUnstarted | DarkRidePhase::Active { .. } => {
-                            DarkRidePhase::Enabled
-                        }
-                        phase => phase,
-                    };
+                    if self.enabled() {
+                        *self = Self::Enabled;
+                    }
                 }
                 FloatOutBoyDarkRideState::Upright if self.enabled() && roll_abs > ACTIVATE_ROLL => {
                     ride_state = ride_state.with_darkride(FloatOutBoyDarkRideState::Active);
-                    self.phase = DarkRidePhase::ActiveUnstarted;
+                    *self = Self::Enabled;
                 }
                 FloatOutBoyDarkRideState::Active | FloatOutBoyDarkRideState::Upright => {}
             }
@@ -81,7 +72,7 @@ impl DarkRide {
             .darkride()
             .is_active()
             .then_some(FloatOutBoyBeeperAlert::Long(1));
-        self.phase = DarkRidePhase::Disabled;
+        *self = Self::Disabled;
         (
             ride_state.with_darkride(FloatOutBoyDarkRideState::Upright),
             alert,
@@ -170,32 +161,25 @@ impl DarkRide {
         darkride: FloatOutBoyDarkRideState,
         now: SystemInstant,
     ) {
-        match (self.phase, darkride.is_active()) {
-            (DarkRidePhase::Active { .. }, true) => {}
+        match (*self, darkride.is_active()) {
+            (Self::Active { .. }, true) => {}
             (_, true) => {
-                self.phase = DarkRidePhase::Active { fault_ticks: now };
+                *self = Self::Active { fault_ticks: now };
             }
             (_, false) => {
-                self.phase = DarkRidePhase::Enabled;
+                *self = Self::Enabled;
             }
         }
     }
 
     fn enabled(self) -> bool {
-        match self.phase {
-            DarkRidePhase::Disabled => false,
-            DarkRidePhase::Enabled
-            | DarkRidePhase::ActiveUnstarted
-            | DarkRidePhase::Active { .. } => true,
-        }
+        self != Self::Disabled
     }
 
     fn fault_ticks(self) -> SystemInstant {
-        match self.phase {
-            DarkRidePhase::Active { fault_ticks } => fault_ticks,
-            DarkRidePhase::Disabled | DarkRidePhase::Enabled | DarkRidePhase::ActiveUnstarted => {
-                SystemInstant::default()
-            }
+        match self {
+            Self::Active { fault_ticks } => fault_ticks,
+            Self::Disabled | Self::Enabled => SystemInstant::default(),
         }
     }
 
@@ -206,12 +190,12 @@ impl DarkRide {
 
     #[cfg(test)]
     pub(super) fn enable_for_test(&mut self) {
-        self.phase = DarkRidePhase::Enabled;
+        *self = Self::Enabled;
     }
 
     #[cfg(test)]
     pub(super) fn start_fault_timer_for_test(&mut self, started_at: SystemInstant) {
-        self.phase = DarkRidePhase::Active {
+        *self = Self::Active {
             fault_ticks: started_at,
         };
     }

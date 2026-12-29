@@ -438,7 +438,7 @@ fn lcm_name_stops_at_nul_and_reserves_a_terminator_at_refloats_twenty_byte_limit
 
 #[test]
 fn battery_response_uses_float32_auto_and_disabled_lcm_stays_minimal() {
-    let values = crate::package::test_support::sample_all_data_payloads();
+    let values = crate::package::test_support::sample_reply_telemetry();
     let firmware = FirmwareTest::new().with_ride_totals(
         values.odometer(),
         values.discharged_charge(),

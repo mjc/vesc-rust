@@ -76,6 +76,13 @@ pub(super) fn sample_all_data_payloads_with_ride_state(
             BatteryCurrent::new(Current::from_amps(-2.0)),
         ),
         DutyCycle::new(SignedRatio::from_ratio_const(-0.25)),
+        BatteryCurrent::new(Current::from_amps(1.2)),
+        BatteryVoltage::new(Voltage::from_volts(82.4)),
+    )
+}
+
+pub(crate) fn sample_reply_telemetry() -> FloatOutBoyAllDataLiveValues {
+    FloatOutBoyAllDataLiveValues::new(
         Some(MotorCurrent::new(Current::from_amps(2.0))),
         TripDistance::new(Distance::from_meters(64.0)),
         FloatOutBoyRealtimeMotorTemperatures::new(
@@ -89,8 +96,6 @@ pub(super) fn sample_all_data_payloads_with_ride_state(
         WattHoursDischarged::new(Energy::from_watt_hours(170.0)),
         WattHoursCharged::new(Energy::from_watt_hours(18.5)),
         BatteryLevel::from_fraction(0.72),
-        BatteryCurrent::new(Current::from_amps(1.2)),
-        BatteryVoltage::new(Voltage::from_volts(82.4)),
     )
 }
 

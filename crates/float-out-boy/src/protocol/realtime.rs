@@ -208,8 +208,8 @@ realtime_data_items! {
         MotorDutyCycle => "duty_cycle" => payloads.duty_cycle().ratio().as_ratio(),
         MotorBatteryVoltage => "batt_voltage" => payloads.motor_battery_voltage().voltage().as_volts(),
         MotorBatteryCurrent => "batt_current" => payloads.battery_current().current().as_amps(),
-        MotorMosfetTemperature => "mosfet_temp" => payloads.temperatures().mosfet().temperature().as_degrees_celsius(),
-        MotorTemperature => "motor_temp" => payloads.temperatures().motor().temperature().as_degrees_celsius(),
+        MotorMosfetTemperature => "mosfet_temp" => live.temperatures().mosfet().temperature().as_degrees_celsius(),
+        MotorTemperature => "motor_temp" => live.temperatures().motor().temperature().as_degrees_celsius(),
         ImuPitch => "pitch" => super::degrees(payloads.pitch()),
         ImuBalancePitch => "balance_pitch" => super::degrees(payloads.balance_pitch()),
         ImuRoll => "roll" => super::degrees(payloads.roll()),
@@ -299,6 +299,7 @@ vescpkg_rs::typed_field_groups! {
         atr_accel_diff: FloatOutBoyRealtimeAtrAccelerationDiff => atr_accel_diff,
         atr_speed_boost: FloatOutBoyRealtimeAtrSpeedBoost => atr_speed_boost,
         atr_transition_boost: FloatOutBoyRealtimeAtrTransitionBoost => atr_transition_boost,
+        temperatures: FloatOutBoyRealtimeMotorTemperatures => temperatures => with_temperatures,
     }
     /// Float Out Boy realtime tail fields appended after conditional payload values.
     ///

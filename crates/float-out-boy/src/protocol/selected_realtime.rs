@@ -2,9 +2,9 @@
 
 use super::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_DATA_ITEMS,
-    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataPayloads, FloatOutBoyAppDataCommand,
-    FloatOutBoyPacket, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem,
-    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimePrecision,
+    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataLiveValues, FloatOutBoyAllDataPayloads,
+    FloatOutBoyAppDataCommand, FloatOutBoyPacket, FloatOutBoyRealtimeDataHeader,
+    FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimePrecision,
     FloatOutBoyRealtimeSelectedRequest, realtime_value,
 };
 use refloat_protocol::{RtMask1, RtMask2};
@@ -51,6 +51,7 @@ fn append_masked_items(
 pub fn encode_float_out_boy_realtime_selected_response(
     request: FloatOutBoyRealtimeSelectedRequest,
     payloads: &FloatOutBoyAllDataPayloads,
+    telemetry: FloatOutBoyAllDataLiveValues,
     header: FloatOutBoyRealtimeDataHeader,
     live: FloatOutBoyRealtimeLiveValues,
     gnss: Option<GnssSnapshot>,
@@ -67,14 +68,16 @@ pub fn encode_float_out_boy_realtime_selected_response(
         request.mask1(),
         request.precision(),
         payloads,
+        telemetry,
         header,
-        live,
+        live.with_temperatures(telemetry.temperatures()),
     );
     append_mask2(
         &mut packet,
         request.mask2(),
         request.precision(),
         payloads,
+        telemetry,
         gnss,
     );
     packet
@@ -85,6 +88,7 @@ fn append_mask1(
     mask: u32,
     precision: FloatOutBoyRealtimePrecision,
     payloads: &FloatOutBoyAllDataPayloads,
+    telemetry: FloatOutBoyAllDataLiveValues,
     header: FloatOutBoyRealtimeDataHeader,
     live: FloatOutBoyRealtimeLiveValues,
 ) {
@@ -104,7 +108,7 @@ fn append_mask1(
         live,
     );
     if has_bit(mask, MASK1_BATTERY_SOC) {
-        precision.push(packet, payloads.battery_level().as_fraction());
+        precision.push(packet, telemetry.battery_level().as_fraction());
     }
     append_masked_items(
         packet,
@@ -141,6 +145,7 @@ fn append_mask2(
     mask: u32,
     precision: FloatOutBoyRealtimePrecision,
     payloads: &FloatOutBoyAllDataPayloads,
+    telemetry: FloatOutBoyAllDataLiveValues,
     gnss: Option<GnssSnapshot>,
 ) {
     let mask = RtMask2::from_bits_retain(mask);
@@ -149,11 +154,11 @@ fn append_mask2(
     }
     if mask.contains(RtMask2::ODOMETER) {
         packet.push_u32(super::truncating_u64_to_u32(
-            payloads.odometer().as_meters(),
+            telemetry.odometer().as_meters(),
         ));
     }
     if mask.contains(RtMask2::DISTANCE_ABS) {
-        precision.push(packet, payloads.distance_abs().distance().as_meters());
+        precision.push(packet, telemetry.distance_abs().distance().as_meters());
     }
     if mask.contains(RtMask2::CHARGING_VOLTAGE) {
         precision.push(packet, payloads.charging_voltage().voltage().as_volts());
@@ -162,24 +167,27 @@ fn append_mask2(
         precision.push(packet, payloads.charging_current().current().as_amps());
     }
     if mask.contains(RtMask2::AMP_HOURS) {
-        precision.push(packet, payloads.discharged_charge().charge().as_amp_hours());
+        precision.push(
+            packet,
+            telemetry.discharged_charge().charge().as_amp_hours(),
+        );
     }
     if mask.contains(RtMask2::AMP_HOURS_CHARGED) {
-        precision.push(packet, payloads.charged_charge().charge().as_amp_hours());
+        precision.push(packet, telemetry.charged_charge().charge().as_amp_hours());
     }
     if mask.contains(RtMask2::WATT_HOURS) {
         precision.push(
             packet,
-            payloads.discharged_energy().energy().as_watt_hours(),
+            telemetry.discharged_energy().energy().as_watt_hours(),
         );
     }
     if mask.contains(RtMask2::WATT_HOURS_CHARGED) {
-        precision.push(packet, payloads.charged_energy().energy().as_watt_hours());
+        precision.push(packet, telemetry.charged_energy().energy().as_watt_hours());
     }
     if mask.contains(RtMask2::MOTOR_ID) {
         precision.push(
             packet,
-            payloads
+            telemetry
                 .foc_id_current()
                 .map_or(0.0, |current| current.current().as_amps()),
         );

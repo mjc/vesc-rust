@@ -14,13 +14,17 @@ use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::types::*;
 
 #[test]
-fn requested_current_applies_like_float_out_boy_motor_control() {
+fn supplied_current_applies_directly_and_none_uses_idle_brake_fallback() {
     let motor = FirmwareTest::new();
     let bindings = motor.motor();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
 
-    state.request_motor_current(MotorCurrent::new(Current::from_amps(6.25)));
-    assert!(state.apply_requested_motor_current(&bindings));
+    assert!(state.apply_motor_control(
+        &bindings,
+        FloatOutBoyRunState::Running,
+        SystemInstant::from_ticks(0),
+        Some(MotorCurrent::new(Current::from_amps(6.25))),
+    ));
 
     // Upstream `motor_control_apply` resets timeout, keeps current control
     // on for 50ms, sends the requested current, then clears the request at
@@ -30,8 +34,14 @@ fn requested_current_applies_like_float_out_boy_motor_control() {
     assert_f32_eq!(motor.commanded_current_off_delay().as_seconds(), 0.05);
     assert_eq!(motor.current_command_count(), 1);
     assert_f32_eq!(motor.commanded_current().current().as_amps(), 6.25);
-    assert!(!state.apply_requested_motor_current(&bindings));
     assert_eq!(motor.current_command_count(), 1);
+    assert!(state.apply_motor_control(
+        &bindings,
+        FloatOutBoyRunState::Ready,
+        SystemInstant::from_ticks(0),
+        None,
+    ));
+    assert_eq!(motor.duty_command_count(), 1);
 }
 
 #[test]
@@ -152,6 +162,7 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
         &firmware.motor(),
         FloatOutBoyRunState::Ready,
         SystemInstant::from_ticks(0),
+        None,
     ));
 
     let firmware = firmware.with_motor_erpm(50.0);
@@ -160,6 +171,7 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
         &firmware.motor(),
         FloatOutBoyRunState::Ready,
         SystemInstant::from_ticks(10_001),
+        None,
     ));
 
     // Refloat smooths 0 -> 50 ERPM to 5 ERPM before motor control, which
@@ -176,6 +188,7 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
         &firmware.motor(),
         FloatOutBoyRunState::Ready,
         SystemInstant::from_ticks(10_021),
+        None,
     ));
     assert_eq!(firmware.duty_command_count(), 2);
 }
