@@ -319,7 +319,7 @@ impl FloatOutBoyPackageState {
             || self.serialized_config.duty_pushback_speed(),
             |values| values.duty_speed,
         );
-        vescpkg_rs::angle_step(speed, elapsed)
+        vescpkg_rs_units::numeric::angle_step(speed, elapsed)
     }
 
     #[cfg(test)]
@@ -332,7 +332,7 @@ impl FloatOutBoyPackageState {
             || self.serialized_config.tiltback_return_speed(),
             |values| values.duty_speed,
         );
-        vescpkg_rs::angle_step(speed, elapsed)
+        vescpkg_rs_units::numeric::angle_step(speed, elapsed)
     }
 
     pub(super) fn refresh_runtime_balance_loop_config(&mut self) {

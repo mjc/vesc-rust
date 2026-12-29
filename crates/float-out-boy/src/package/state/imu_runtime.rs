@@ -768,20 +768,21 @@ fn adjustment_step(
     use FloatOutBoySetpointAdjustment as Adjustment;
     match adjustment {
         Adjustment::None => state.runtime_tiltback_return_step_elapsed(elapsed),
-        Adjustment::Centering => {
-            vescpkg_rs::angle_step(state.serialized_config.startup().startup_speed(), elapsed)
-        }
+        Adjustment::Centering => vescpkg_rs_units::numeric::angle_step(
+            state.serialized_config.startup().startup_speed(),
+            elapsed,
+        ),
         Adjustment::ReverseStop => Angle::from_degrees(100.0 * elapsed.as_seconds()),
         Adjustment::PushbackSpeed | Adjustment::PushbackDuty => {
             state.runtime_duty_pushback_step_elapsed(elapsed)
         }
         Adjustment::PushbackHighVoltage
         | Adjustment::PushbackTemperature
-        | Adjustment::PushbackError => vescpkg_rs::angle_step(
+        | Adjustment::PushbackError => vescpkg_rs_units::numeric::angle_step(
             state.serialized_config.high_voltage_pushback_speed(),
             elapsed,
         ),
-        Adjustment::PushbackLowVoltage => vescpkg_rs::angle_step(
+        Adjustment::PushbackLowVoltage => vescpkg_rs_units::numeric::angle_step(
             state.serialized_config.low_voltage_pushback_speed(),
             elapsed,
         ),
@@ -842,7 +843,8 @@ fn advance_running_control(
         target = Angle::ZERO;
     }
     let step = adjustment_step(state, phase.ride_state.setpoint_adjustment(), elapsed);
-    let board_setpoint = vescpkg_rs::slew_toward(local.runtime_board_setpoint, target, step);
+    let board_setpoint =
+        vescpkg_rs_units::numeric::slew_toward(local.runtime_board_setpoint, target, step);
     local.runtime_board_setpoint = board_setpoint;
     let remote_setpoint = state.remote_control.update_input_tilt_elapsed(
         darkride.apply_sign(state.serialized_config.input_tilt_angle_limit()),

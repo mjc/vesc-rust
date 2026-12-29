@@ -70,7 +70,7 @@ fn imu_frequency_change_updates_balance_filter_accel_smoothing_and_recorder() {
     state.check_frequency_tracking(true, SystemInstant::from_ticks(10_002));
     state.check_frequency_tracking(true, SystemInstant::from_ticks(15_003));
 
-    let expected = Ratio::from_ratio(vescpkg_rs::ema_alpha(
+    let expected = Ratio::from_ratio(vescpkg_rs_units::numeric::ema_alpha(
         vescpkg_rs::Frequency::from_hertz(8.0),
         state.frequency_trackers.imu.filter_frequency(),
     ))

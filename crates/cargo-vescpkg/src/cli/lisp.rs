@@ -5,10 +5,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use clap::Args;
+use vesc_protocol::comm::{COMM_LISP_PRINT, COMM_LISP_REPL_CMD};
 use vescpkg_client::{DeviceArgs, VescSession, open_vesc_session};
 
-const COMM_LISP_PRINT: u8 = 135;
-const COMM_LISP_REPL_CMD: u8 = 138;
 const MAX_LISP_EXPRESSION_BYTES: usize = 500;
 const DEFAULT_TIMEOUT_MS: u16 = 10_000;
 const PRINT_QUIET_PERIOD: Duration = Duration::from_millis(500);

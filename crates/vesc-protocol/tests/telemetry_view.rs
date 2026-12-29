@@ -1,9 +1,10 @@
 //! Zero-copy `ValuesView` and integer test-fixture encoder tests.
 
+use vesc_protocol::comm::COMM_GET_VALUES;
 use vesc_protocol::seal_short_frame;
 use vesc_protocol::telemetry::{
-    COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST_FRAME, VALUES_REQUEST_FRAME, decode_imu_roll_pitch,
-    decode_values, decode_values_view, decode_values_view_frame, encode_imu_roll_pitch,
+    IMU_ROLL_PITCH_REQUEST_FRAME, VALUES_REQUEST_FRAME, decode_imu_roll_pitch, decode_values,
+    decode_values_view, decode_values_view_frame, encode_imu_roll_pitch,
     encode_imu_roll_pitch_with_id,
 };
 

@@ -7,6 +7,10 @@ use crate::crc16;
 
 /// Short VESC frame start delimiter (`0x02`).
 pub const SHORT_FRAME_START: u8 = 0x02;
+/// Medium VESC frame start delimiter with a 16-bit payload length (`0x03`).
+pub const PACKET_START_16B: u8 = 0x03;
+/// Long VESC frame start delimiter with a 24-bit payload length (`0x04`).
+pub const PACKET_START_24B: u8 = 0x04;
 /// Short VESC frame end delimiter (`0x03`).
 pub const SHORT_FRAME_END: u8 = 0x03;
 /// Framing bytes around a short VESC payload: start, length, 2-byte CRC, end.

@@ -28,8 +28,10 @@ impl EmaAlpha {
 }
 
 fn ema_alpha(cutoff_hertz: f32, elapsed: vescpkg_rs::VescSeconds) -> EmaAlpha {
-    EmaAlpha(vescpkg_rs::Ratio::clamped(vescpkg_rs::ema_alpha_elapsed(
-        vescpkg_rs::Frequency::from_hertz(cutoff_hertz),
-        elapsed,
-    )))
+    EmaAlpha(vescpkg_rs::Ratio::clamped(
+        vescpkg_rs_units::numeric::ema_alpha_elapsed(
+            vescpkg_rs::Frequency::from_hertz(cutoff_hertz),
+            elapsed,
+        ),
+    ))
 }

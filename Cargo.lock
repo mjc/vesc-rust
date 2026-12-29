@@ -556,6 +556,7 @@ dependencies = [
  "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
+ "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1803,6 +1804,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "tempfile",
+ "vesc-protocol",
  "vescpkg-client",
  "vescpkg-rs-units",
 ]

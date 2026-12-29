@@ -1,6 +1,5 @@
 use super::{
-    APP_CONFIG_IMU_AHRS_OFFSET_6_06, APP_CONFIG_IMU_AHRS_OFFSET_7_0, CHUNK_SIZE, COMM_GET_APPCONF,
-    COMM_LISP_ERASE_CODE, COMM_LISP_GET_STATS, COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE,
+    APP_CONFIG_IMU_AHRS_OFFSET_6_06, APP_CONFIG_IMU_AHRS_OFFSET_7_0, CHUNK_SIZE,
     FirmwareImuSettings, FirmwareSetupValues, FirmwareVersion, HardwareType, PlainUploadProgress,
     ProgressMode, RetryOutcome, WRITE_RETRIES, app_config_imu_ahrs_offset,
     build_lisp_upload_payload, parse_firmware_imu_settings, parse_firmware_setup_values,
@@ -13,13 +12,16 @@ use std::num::NonZeroUsize;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use vesc_protocol::comm::{
+    COMM_FW_VERSION, COMM_GET_APPCONF, COMM_GET_QML_UI_APP, COMM_LISP_ERASE_CODE,
+    COMM_LISP_GET_STATS, COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE,
+    COMM_QMLUI_WRITE,
+};
 use vescpkg_client::{VescClientFailure, VescSession};
-
-const COMM_FW_VERSION: u8 = 0;
 
 #[test]
 fn parses_qml_app_chunks_and_rejects_mismatched_offsets() {
-    let mut reply = vec![super::COMM_GET_QML_UI_APP];
+    let mut reply = vec![COMM_GET_QML_UI_APP];
     reply.extend_from_slice(&41448_i32.to_be_bytes());
     reply.extend_from_slice(&10_i32.to_be_bytes());
     reply.extend_from_slice(b"chunk-data");
@@ -30,7 +32,7 @@ fn parses_qml_app_chunks_and_rejects_mismatched_offsets() {
     );
     assert!(super::parse_qml_app_chunk(&reply, 0).is_err());
 
-    let mut empty = vec![super::COMM_GET_QML_UI_APP];
+    let mut empty = vec![COMM_GET_QML_UI_APP];
     empty.extend_from_slice(&0_i32.to_be_bytes());
     empty.extend_from_slice(&0_i32.to_be_bytes());
     assert_eq!(
@@ -62,7 +64,7 @@ fn parses_qml_app_chunks_and_rejects_mismatched_offsets() {
     impl std::io::Write for ShortQmlResponder {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             for packet in self.decoder.push(buf).expect("decode") {
-                if packet.first() == Some(&super::COMM_GET_QML_UI_APP) && packet.len() == 9 {
+                if packet.first() == Some(&COMM_GET_QML_UI_APP) && packet.len() == 9 {
                     let req_len = i32::from_be_bytes(packet[1..5].try_into().unwrap());
                     let req_off = i32::from_be_bytes(packet[5..9].try_into().unwrap());
                     self.requests.lock().unwrap().push((req_len, req_off));
@@ -71,7 +73,7 @@ fn parses_qml_app_chunks_and_rejects_mismatched_offsets() {
                     if req_off >= 0 && req_len >= 0 && (req_off + req_len) <= total {
                         let start = usize::try_from(req_off).unwrap();
                         let end = start + usize::try_from(req_len).unwrap();
-                        let mut payload = vec![super::COMM_GET_QML_UI_APP];
+                        let mut payload = vec![COMM_GET_QML_UI_APP];
                         payload.extend_from_slice(&total.to_be_bytes());
                         payload.extend_from_slice(&req_off.to_be_bytes());
                         payload.extend_from_slice(&self.slot[start..end]);
@@ -412,9 +414,9 @@ fn erase_lisp_and_qml_send_length_payloads_and_handle_acks_and_rejections() {
         observed,
         vec![
             (COMM_LISP_ERASE_CODE, 4096),
-            (super::COMM_QMLUI_ERASE, 4096),
+            (COMM_QMLUI_ERASE, 4096),
             (COMM_LISP_ERASE_CODE, 16),
-            (super::COMM_QMLUI_ERASE, 16),
+            (COMM_QMLUI_ERASE, 16),
         ]
     );
 }
@@ -999,15 +1001,15 @@ fn serial_transport_preflight_and_chunked_install_work_over_in_memory_stream() {
                         fw.extend_from_slice(&[0, 0, 1, 0, 0, 0, 1]);
                         let _ = dev_to_host_tx.send(encode_packet(&fw));
                     }
-                    Some(super::COMM_QMLUI_ERASE) => {
-                        let _ = dev_to_host_tx.send(encode_packet(&[super::COMM_QMLUI_ERASE, 1]));
+                    Some(COMM_QMLUI_ERASE) => {
+                        let _ = dev_to_host_tx.send(encode_packet(&[COMM_QMLUI_ERASE, 1]));
                     }
-                    Some(super::COMM_QMLUI_WRITE) => {
+                    Some(COMM_QMLUI_WRITE) => {
                         let offset =
                             u32::from_be_bytes(packet[1..5].try_into().expect("offset")) as usize;
                         assert_eq!(offset, qml_written.len());
                         qml_written.extend_from_slice(&packet[5..]);
-                        let mut ack = vec![super::COMM_QMLUI_WRITE, 1];
+                        let mut ack = vec![COMM_QMLUI_WRITE, 1];
                         ack.extend_from_slice(&packet[1..5]);
                         let _ = dev_to_host_tx.send(encode_packet(&ack));
                     }

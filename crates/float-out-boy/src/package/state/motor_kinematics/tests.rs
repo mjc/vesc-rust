@@ -14,12 +14,18 @@ fn motor_data_smoothing_matches_ema_alpha_at_initial_and_reconfigured_rates() {
 
     assert_f32_eq!(
         tracker.smoothing,
-        vescpkg_rs::ema_alpha(cutoff, crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE),
+        vescpkg_rs_units::numeric::ema_alpha(
+            cutoff,
+            crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE
+        ),
     );
 
     for frequency in [SampleRate::from_hertz(250.0), SampleRate::from_hertz(832.0)] {
         tracker.configure(frequency);
-        assert_f32_eq!(tracker.smoothing, vescpkg_rs::ema_alpha(cutoff, frequency),);
+        assert_f32_eq!(
+            tracker.smoothing,
+            vescpkg_rs_units::numeric::ema_alpha(cutoff, frequency),
+        );
     }
 }
 

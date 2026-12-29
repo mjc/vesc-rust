@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use vesc_protocol::appconf::AppConfWireType;
+use vesc_protocol::comm::COMM_REBOOT;
 use vescpkg_client::{
     AppConfClientError, AppConfExportDocument, AppConfFieldValue, AppConfImage,
     AppConfNoWriteReason, AppConfProvenance, AppConfSchemaVersion, AppConfTransport,
-    AppConfWriteOutcome, AppConfWritePolicy, AppConfWriteReport, COMM_REBOOT, CanRoute, DeviceArgs,
+    AppConfWriteOutcome, AppConfWritePolicy, AppConfWriteReport, CanRoute, DeviceArgs,
     VescClientError, detect_appconf_schema, export_appconf, open_vesc_session,
     patch_appconf_fields, read_appconf_default, verify_durable_persistence_after_reboot,
     write_appconf_image,
@@ -607,9 +608,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use vesc_protocol::appconf::{
-        AppConfError, COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_SET_APPCONF,
-        COMM_SET_APPCONF_NO_STORE,
+    use vesc_protocol::appconf::AppConfError;
+    use vesc_protocol::comm::{
+        COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
     };
     use vescpkg_client::{
         AppConfClientError, AppConfExportDocument, AppConfFieldValue, AppConfImage,

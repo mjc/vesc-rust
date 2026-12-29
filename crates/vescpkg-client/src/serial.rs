@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn polled_serial_session_yields_idle_reads_to_writes() {
-        const COMM_LISP_SET_RUNNING: u8 = 133;
+        use vesc_protocol::comm::COMM_LISP_SET_RUNNING;
 
         struct MockPolledPort {
             inbound: VecDeque<u8>,

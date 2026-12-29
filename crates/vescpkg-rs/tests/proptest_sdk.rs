@@ -12,8 +12,9 @@ use vescpkg_rs::{
     HapticStrengthCurve, HapticStrengthCurveError, Ratio, ReadToken, SampleRate, SampleRateTracker,
     SampleRateTrackingPolicy, SampleRateTrackingPolicyError, SmoothSetpoint, SmoothSetpointConfig,
     SmoothSetpointDirection, SmoothSetpointMultiplier, Speed, SystemInstant, VescSeconds,
-    WrappedAngleMotion, WriteOutcome, ema_alpha, ema_alpha_elapsed, haptic_strength_scale,
+    WriteOutcome, haptic_strength_scale,
 };
+use vescpkg_rs_units::numeric::{WrappedAngleMotion, ema_alpha, ema_alpha_elapsed};
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, .. ProptestConfig::default() })]

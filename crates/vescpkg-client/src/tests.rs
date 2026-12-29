@@ -8,6 +8,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use vesc_protocol::can::{CAN_FORWARD_MAX_INNER_LEN, CanNodeId, CanRoute};
+use vesc_protocol::comm::{
+    COMM_CUSTOM_APP_DATA, COMM_FW_VERSION, COMM_GET_CUSTOM_CONFIG, COMM_LISP_ERASE_CODE,
+    COMM_LISP_GET_STATS, COMM_LISP_SET_RUNNING, COMM_PRINT,
+};
 
 use crate::error::{AppDataExchangeError, AppDataReply, VescClientFailure};
 use crate::session::{
@@ -17,13 +21,6 @@ use crate::session::{
 };
 use crate::uart::{PacketDecoder, build_command_packet, encode_packet};
 
-const COMM_FW_VERSION: u8 = 0;
-const COMM_PRINT: u8 = 8;
-const COMM_CUSTOM_APP_DATA: u8 = 36;
-const COMM_GET_CUSTOM_CONFIG: u8 = 93;
-const COMM_LISP_ERASE_CODE: u8 = 132;
-const COMM_LISP_SET_RUNNING: u8 = 133;
-const COMM_LISP_GET_STATS: u8 = 134;
 const UNSOLICITED_CAPACITY: usize = 64;
 
 struct ChannelReader {

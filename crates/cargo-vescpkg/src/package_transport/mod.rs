@@ -16,14 +16,12 @@ mod tests;
 
 pub use ble::BtlePackageInstallTransport;
 #[cfg(test)]
-pub use vescpkg_client::COMM_LISP_GET_STATS;
+use vesc_protocol::comm::COMM_LISP_GET_STATS;
+use vesc_protocol::comm::{COMM_GET_APPCONF, COMM_GET_QML_UI_APP, COMM_GET_VALUES_SETUP_SELECTIVE};
 pub use vescpkg_client::{
-    COMM_GET_APPCONF, COMM_GET_CUSTOM_CONFIG, COMM_GET_QML_UI_APP, COMM_GET_VALUES_SETUP_SELECTIVE,
-    COMM_LISP_ERASE_CODE, COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE,
-    COMM_QMLUI_WRITE, COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE, DiscoveredDevice,
-    DiscoveryTransport, FirmwareVersion, FirmwareVersionInfo, HardwareType, LispStatsReport,
-    RetryOutcome, VescClientError, VescClientFailure, VescSession, discover_devices,
-    open_vesc_session, retry_unless_fatal,
+    DiscoveredDevice, DiscoveryTransport, FirmwareVersion, FirmwareVersionInfo, HardwareType,
+    LispStatsReport, RetryOutcome, VescClientError, VescClientFailure, VescSession,
+    discover_devices, open_vesc_session, retry_unless_fatal,
 };
 
 const fn nonzero(n: usize) -> NonZeroUsize {
@@ -515,23 +513,40 @@ fn parse_write_ack(response: &[u8], expected_command: u8) -> Result<bool, Packag
     Ok(ok)
 }
 
-fn read_u8(cursor: &mut &[u8]) -> Result<u8, PackageInstallError> {
+pub(super) fn read_u8(cursor: &mut &[u8]) -> Result<u8, PackageInstallError> {
     Ok(take_array::<1>(cursor)?[0])
 }
 
-fn read_i16_be(cursor: &mut &[u8]) -> Result<i16, PackageInstallError> {
-    Ok(i16::from_be_bytes(take_array::<2>(cursor)?))
+pub(super) fn read_i16_be(cursor: &mut &[u8]) -> Result<i16, PackageInstallError> {
+    let mut reader = BeReader::new(cursor);
+    let value = reader
+        .read_i16()
+        .map_err(|_| malformed_reply("truncated VESC reply"))?;
+    *cursor = reader.rest();
+    Ok(value)
 }
 
-fn read_u32_be(cursor: &mut &[u8]) -> Result<u32, PackageInstallError> {
-    Ok(u32::from_be_bytes(take_array::<4>(cursor)?))
+pub(super) fn read_u32_be(cursor: &mut &[u8]) -> Result<u32, PackageInstallError> {
+    let mut reader = BeReader::new(cursor);
+    let value = reader
+        .read_u32()
+        .map_err(|_| malformed_reply("truncated VESC reply"))?;
+    *cursor = reader.rest();
+    Ok(value)
 }
 
-fn read_i32_be(cursor: &mut &[u8]) -> Result<i32, PackageInstallError> {
-    Ok(i32::from_be_bytes(take_array::<4>(cursor)?))
+pub(super) fn read_i32_be(cursor: &mut &[u8]) -> Result<i32, PackageInstallError> {
+    let mut reader = BeReader::new(cursor);
+    let value = reader
+        .read_i32()
+        .map_err(|_| malformed_reply("truncated VESC reply"))?;
+    *cursor = reader.rest();
+    Ok(value)
 }
 
-fn take_array<const N: usize>(cursor: &mut &[u8]) -> Result<[u8; N], PackageInstallError> {
+pub(super) fn take_array<const N: usize>(
+    cursor: &mut &[u8],
+) -> Result<[u8; N], PackageInstallError> {
     let Some((chunk, rest)) = cursor.split_first_chunk::<N>() else {
         return Err(malformed_reply("truncated VESC reply"));
     };

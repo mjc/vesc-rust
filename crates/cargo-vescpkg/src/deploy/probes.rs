@@ -384,7 +384,7 @@ fn run_loopback_on_session(
             hex_snippet(&payload[..len], 48)
         ));
         session
-            .send_command_bytes(vescpkg_client::COMM_CUSTOM_APP_DATA, &payload[..len])
+            .send_command_bytes(vesc_protocol::comm::COMM_CUSTOM_APP_DATA, &payload[..len])
             .map_err(map_client_device_error)?;
 
         let response = session

@@ -14,16 +14,9 @@ use core::fmt;
 
 use crate::buffer::{decode_wire_bool, float32_auto_bits};
 
-/// VESC packet command ID to write `app_configuration` and request flash/EEPROM storage.
-pub const COMM_SET_APPCONF: u8 = 16;
-/// VESC packet command ID to read the active `app_configuration` image.
-pub const COMM_GET_APPCONF: u8 = 17;
-/// VESC packet command ID to read the firmware default `app_configuration` image.
-pub const COMM_GET_APPCONF_DEFAULT: u8 = 18;
-/// VESC packet command ID to reboot the controller.
-pub const COMM_REBOOT: u8 = 29;
-/// VESC packet command ID to apply `app_configuration` in RAM without flash/EEPROM storage.
-pub const COMM_SET_APPCONF_NO_STORE: u8 = 149;
+use crate::comm::{
+    COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
+};
 
 /// Length in bytes of the leading big-endian Castagnoli CRC32C schema signature.
 pub const APPCONF_SIGNATURE_LEN: usize = 4;

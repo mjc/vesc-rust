@@ -8,8 +8,10 @@ use proptest::test_runner::TestCaseError;
 use vesc_protocol::appconf::{
     APPCONF_SIGNATURE_LEN, AppConfError, AppConfFieldSpec, AppConfFieldValue, AppConfImage,
     AppConfImuAhrs, AppConfNoWriteReason, AppConfSchemaVersion, AppConfWireType, AppConfWriteMode,
-    AppConfWriteOutcome, COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_SET_APPCONF,
-    COMM_SET_APPCONF_NO_STORE, DurablePersistenceProof,
+    AppConfWriteOutcome, DurablePersistenceProof,
+};
+use vesc_protocol::comm::{
+    COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
 };
 
 fn ok_or_fail<T, E: core::fmt::Debug>(res: Result<T, E>) -> Result<T, TestCaseError> {

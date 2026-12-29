@@ -7,18 +7,16 @@
 //! of truncated or malformed inputs.
 
 use refloat_protocol::{
-    COMM_CUSTOM_APP_DATA, Command, Decivolts, DecodeError, EncodeError, FootpadState,
-    LcmBrightness, LcmExtension, LcmFlags, LcmMotion, LcmPollReply, LcmSample, MAX_LCM_POLL_FRAME,
-    PACKAGE_ID, RefloatState, Relay, decode_lcm_poll_app_data, decode_lcm_poll_payload,
-    encode_lcm_poll_app_data, encode_lcm_poll_reply, encode_lcm_poll_reply_frame_into,
+    Command, Decivolts, DecodeError, EncodeError, FootpadState, LcmBrightness, LcmExtension,
+    LcmFlags, LcmMotion, LcmPollReply, LcmSample, MAX_LCM_POLL_FRAME, PACKAGE_ID, RefloatState,
+    Relay, decode_lcm_poll_app_data, decode_lcm_poll_payload, encode_lcm_poll_app_data,
+    encode_lcm_poll_reply, encode_lcm_poll_reply_frame_into,
 };
+use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_GET_IMU_DATA, COMM_GET_VALUES};
 use vesc_protocol::short_frame::{
     SHORT_FRAME_END, SHORT_FRAME_OVERHEAD, SHORT_FRAME_START, parse_short_frame, seal_short_frame,
 };
-use vesc_protocol::telemetry::{
-    COMM_GET_IMU_DATA, COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST, decode_imu_roll_pitch,
-    decode_values,
-};
+use vesc_protocol::telemetry::{IMU_ROLL_PITCH_REQUEST, decode_imu_roll_pitch, decode_values};
 
 struct SyntheticState {
     name: &'static str,

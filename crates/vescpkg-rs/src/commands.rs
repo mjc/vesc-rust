@@ -7,12 +7,13 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU16, Ordering};
 
-const MAX_COMMAND_PACKET: usize = 512;
 #[cfg(feature = "provisional-bulk-eeprom")]
-const COMM_FW_VERSION_PACKET_ID: u8 = 0;
-const COMM_TERMINAL_CMD_PACKET_ID: u8 = 20;
+use vesc_protocol::comm::COMM_FW_VERSION;
 #[cfg(any(test, feature = "runtime-probe"))]
-const COMM_PRINT_PACKET_ID: u8 = 21;
+use vesc_protocol::comm::COMM_PRINT;
+use vesc_protocol::comm::COMM_TERMINAL_CMD;
+
+const MAX_COMMAND_PACKET: usize = 512;
 const MAX_TERMINAL_PROBE_PACKET: usize = 64;
 #[cfg(any(test, feature = "runtime-probe"))]
 const TERMINAL_PROBE_IDLE: u32 = 0;
@@ -243,7 +244,7 @@ impl ProbeCommandReply {
             return;
         };
         #[cfg(feature = "provisional-bulk-eeprom")]
-        if packet_id == COMM_FW_VERSION_PACKET_ID
+        if packet_id == COMM_FW_VERSION
             && let (Some(&major), Some(&minor)) = (data.get(1), data.get(2))
         {
             let waiting = fw_waiting_word(gen_tag);
@@ -256,7 +257,7 @@ impl ProbeCommandReply {
             );
             return;
         }
-        if packet_id == COMM_PRINT_PACKET_ID {
+        if packet_id == COMM_PRINT {
             let Some(body) = data.get(1..) else {
                 return;
             };
@@ -566,7 +567,7 @@ impl Commands {
         ) -> Result<L, (CommandError, CommandReplyOwner)>,
         release_lease: impl FnOnce(L, &mut dyn FnMut()),
     ) -> Result<(u8, u8), CommandError> {
-        let mut packet = [COMM_FW_VERSION_PACKET_ID];
+        let mut packet = [COMM_FW_VERSION];
         let _len = validate_packet_len(&packet)?;
         // Claim ownership before clearing shared `fw_version_reply` so concurrent Busy
         // callers never wipe an active firmware probe's reply state.
@@ -621,7 +622,7 @@ impl Commands {
         let Some(first) = packet.first_mut() else {
             return Err(CommandError::PacketTooLong);
         };
-        *first = COMM_TERMINAL_CMD_PACKET_ID;
+        *first = COMM_TERMINAL_CMD;
         Ok((packet, packet_len))
     }
 
@@ -1624,7 +1625,7 @@ mod tests {
                 |owner, packet, before_arm| {
                     mock_probe_send(owner, packet, before_arm, |_, _, reply_fn| {
                         let mut buf = [0_u8; 128];
-                        buf[0] = super::COMM_PRINT_PACKET_ID;
+                        buf[0] = super::COMM_PRINT;
                         let len = 1 + reply_bytes.len();
                         buf[1..len].copy_from_slice(reply_bytes);
                         // SAFETY: `buf[..len]` stays valid for synchronous callback.

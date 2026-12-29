@@ -2,8 +2,11 @@ use super::{
     APPCONF_MAX_LEN, APPCONF_SIGNATURE_LEN, APPCONF_V6_06_LEN, APPCONF_V6_06_SIGNATURE,
     APPCONF_V7_00_LEN, APPCONF_V7_00_SIGNATURE, AppConfError, AppConfFieldSpec, AppConfFieldValue,
     AppConfImage, AppConfImuAhrs, AppConfNoWriteReason, AppConfSchemaVersion, AppConfWireType,
-    AppConfWriteMode, AppConfWriteOutcome, COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_REBOOT,
-    COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE, DurablePersistenceProof,
+    AppConfWriteMode, AppConfWriteOutcome, DurablePersistenceProof,
+};
+use crate::comm::{
+    COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_REBOOT, COMM_SET_APPCONF,
+    COMM_SET_APPCONF_NO_STORE,
 };
 
 fn crc32c_castagnoli(data: &[u8]) -> u32 {

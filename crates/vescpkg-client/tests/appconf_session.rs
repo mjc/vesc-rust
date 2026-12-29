@@ -7,7 +7,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use vesc_protocol::appconf::COMM_GET_APPCONF_DEFAULT;
+use vesc_protocol::comm::{
+    COMM_FW_VERSION, COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_SET_APPCONF,
+    COMM_SET_APPCONF_NO_STORE,
+};
 use vescpkg_client::appconf::{
     APPCONF_DOCUMENT_SCHEMA_VERSION, APPCONF_MAX_LEN, AppConfClientError, AppConfError,
     AppConfExportDocument, AppConfFieldValue, AppConfImage, AppConfNoWriteReason,
@@ -16,7 +19,6 @@ use vescpkg_client::appconf::{
     verify_durable_persistence_after_reboot, write_appconf_image,
 };
 use vescpkg_client::{
-    COMM_FW_VERSION, COMM_GET_APPCONF, COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
     FirmwareVersionInfo, PacketDecoder, VescClientError, VescClientFailure, VescSession,
     encode_packet,
 };

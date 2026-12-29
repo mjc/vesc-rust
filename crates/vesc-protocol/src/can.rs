@@ -11,10 +11,7 @@ use core::str::FromStr;
 #[cfg(any(test, feature = "fmt"))]
 use core::fmt;
 
-/// Command that asks the bridge to forward a packet to a CAN node.
-pub const COMM_FORWARD_CAN: u8 = 34;
-/// Command that asks the bridge to discover responding CAN nodes.
-pub const COMM_PING_CAN: u8 = 62;
+use crate::comm::{COMM_FORWARD_CAN, COMM_PING_CAN};
 /// Maximum number of bytes in the CAN reassembly buffer.
 pub const CAN_RX_BUFFER_MAX_LEN: usize = 512;
 /// Number of bytes occupied by the forwarding command and target ID.

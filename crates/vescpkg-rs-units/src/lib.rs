@@ -105,6 +105,7 @@ pub mod fixed_point;
 pub mod gnss;
 pub mod mechanics;
 pub mod motion;
+pub mod numeric;
 pub mod ratio;
 pub mod temperature;
 pub mod time;

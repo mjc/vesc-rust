@@ -2,10 +2,7 @@
 
 use crate::{BeReader, parse_short_frame, seal_short_frame};
 
-/// Single-byte request for the standard, non-selective values reply.
-pub const COMM_GET_VALUES: u8 = 4;
-/// IMU telemetry command.
-pub const COMM_GET_IMU_DATA: u8 = 65;
+use crate::comm::{COMM_GET_IMU_DATA, COMM_GET_VALUES};
 /// IMU channel mask bit for roll (radians).
 pub const IMU_MASK_ROLL: u16 = 0x0001;
 /// IMU channel mask bit for pitch (radians).

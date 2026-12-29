@@ -1,9 +1,10 @@
 //! Public telemetry fixtures independent of the SDK encoders.
 
+use vesc_protocol::comm::COMM_GET_VALUES;
 use vesc_protocol::seal_short_frame;
 use vesc_protocol::telemetry::{
-    COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST, IMU_ROLL_PITCH_REQUEST_FRAME, ImuRollPitch,
-    VALUES_REQUEST_FRAME, decode_imu_roll_pitch, decode_values, radians_bits_to_degrees,
+    IMU_ROLL_PITCH_REQUEST, IMU_ROLL_PITCH_REQUEST_FRAME, ImuRollPitch, VALUES_REQUEST_FRAME,
+    decode_imu_roll_pitch, decode_values, radians_bits_to_degrees,
 };
 
 #[test]

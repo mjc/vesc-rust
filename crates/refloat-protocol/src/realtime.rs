@@ -49,7 +49,7 @@
 
 use bitflags::bitflags;
 use vesc_protocol::buffer::{
-    unit_fraction_f16_bits_to_percent, unit_fraction_f16_bits_to_permille,
+    decode_float16_bits, unit_fraction_f16_bits_to_percent, unit_fraction_f16_bits_to_permille,
     unit_fraction_f32_bits_to_percent, unit_fraction_f32_bits_to_permille,
 };
 use vesc_protocol::{BeReader, BeWriter, SHORT_FRAME_OVERHEAD, seal_short_frame};
@@ -689,28 +689,6 @@ fn read_opt_scalar(
         decode_float16_bits(input.read_u16()?)
     };
     Ok(Some(value))
-}
-
-fn decode_float16_bits(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let frac = u32::from(bits & 0x03ff);
-    if exp == 0 {
-        if frac == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e = 113_u32;
-        let mut m = frac;
-        while m & 0x0400 == 0 {
-            m <<= 1;
-            e = e.saturating_sub(1);
-        }
-        f32::from_bits(sign | (e << 23) | ((m & 0x03ff) << 13))
-    } else if exp == 0x1f {
-        f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
-    } else {
-        f32::from_bits(sign | (exp.saturating_add(112) << 23) | (frac << 13))
-    }
 }
 
 /// Decode the header of a `COMMAND_REALTIME_DATA` (`33`) reply following `[101, 33]`.

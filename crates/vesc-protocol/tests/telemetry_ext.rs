@@ -1,9 +1,10 @@
 //! Golden framing and streaming tests for `vesc_protocol::telemetry`.
 
+use vesc_protocol::comm::{COMM_GET_IMU_DATA, COMM_GET_VALUES};
 use vesc_protocol::telemetry::{
-    COMM_GET_IMU_DATA, COMM_GET_VALUES, IMU_MASK_PITCH, IMU_MASK_ROLL, IMU_MASK_ROLL_PITCH,
-    IMU_ROLL_PITCH_REQUEST, ImuRollPitch, decode_imu_roll_pitch, decode_imu_roll_pitch_frame,
-    decode_values, decode_values_frame, radians_bits_to_degrees,
+    IMU_MASK_PITCH, IMU_MASK_ROLL, IMU_MASK_ROLL_PITCH, IMU_ROLL_PITCH_REQUEST, ImuRollPitch,
+    decode_imu_roll_pitch, decode_imu_roll_pitch_frame, decode_values, decode_values_frame,
+    radians_bits_to_degrees,
 };
 use vesc_protocol::{
     SHORT_FRAME_OVERHEAD, SHORT_FRAME_START, ShortFrameDecoder, ShortFrameError, parse_short_frame,

@@ -1,8 +1,8 @@
 //! Package-independent observations from VESC comm/commands.c. One session,
 //! one outstanding request at a time. The two replies are not simultaneous.
 use super::{
-    BtlePackageInstallTransport, COMM_GET_VALUES_SETUP_SELECTIVE, PackageInstallError,
-    malformed_reply, read_i16_be, read_i32_be, read_u8, read_u32_be, take_array,
+    BtlePackageInstallTransport, PackageInstallError, malformed_reply, read_i16_be, read_i32_be,
+    read_u8, read_u32_be, take_array,
 };
 use crate::loopback::LoopbackTarget;
 use std::{
@@ -13,8 +13,8 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use vesc_protocol::comm::{COMM_GET_IMU_DATA as IMU, COMM_GET_VALUES_SETUP_SELECTIVE};
 
-const IMU: u8 = 65;
 // RPY, acceleration, gyro and quaternion. Exclude magnetometer.
 const IMU_MASK: u16 = 0xf1ff;
 // Filtered setup totals (not Iq), duty, ERPM, speed, voltage,

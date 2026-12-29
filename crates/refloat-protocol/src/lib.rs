@@ -108,8 +108,7 @@ pub use state::{
     RefloatState, RunState, SetpointAdjustmentType, StateFlags, StateStatusBits, StopCondition,
 };
 
-/// VESC `COMM_CUSTOM_APP_DATA` packet command ID (`36`).
-pub const COMM_CUSTOM_APP_DATA: u8 = 36;
+use vesc_protocol::comm::COMM_CUSTOM_APP_DATA;
 
 /// Refloat package interface ID inside `COMM_CUSTOM_APP_DATA` (`101`).
 pub const PACKAGE_ID: u8 = 101;

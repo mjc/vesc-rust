@@ -97,7 +97,8 @@ impl ReverseStop {
             self.current_distance_meters = new_distance;
         }
         let target_progress = self.current_distance_meters / self.target_distance_meters;
-        let alpha = vescpkg_rs::ema_alpha_elapsed(Frequency::from_hertz(3.0), elapsed);
+        let alpha =
+            vescpkg_rs_units::numeric::ema_alpha_elapsed(Frequency::from_hertz(3.0), elapsed);
         self.progress += alpha * (target_progress - self.progress);
 
         if self.progress >= 1.0 {

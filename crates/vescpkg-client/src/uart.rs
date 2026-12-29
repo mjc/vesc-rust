@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-const START_8B: u8 = 2;
-const START_16B: u8 = 3;
-const START_24B: u8 = 4;
-const STOP_BYTE: u8 = 3;
+use vesc_protocol::{
+    PACKET_START_16B as START_16B, PACKET_START_24B as START_24B, SHORT_FRAME_END as STOP_BYTE,
+    SHORT_FRAME_START as START_8B,
+};
+
 const MIN_FRAME_LENGTH: usize = 1;
 const MAX_FRAME_LENGTH: usize = 1024 * 1024;
 const MAX_24BIT_PAYLOAD_LEN: usize = 0xFF_FFFF;

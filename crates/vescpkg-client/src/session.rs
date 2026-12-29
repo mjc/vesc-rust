@@ -13,12 +13,14 @@ use btleplug::platform::{Peripheral, PeripheralId};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::time;
 use vesc_protocol::BeReader;
-pub use vesc_protocol::appconf::{COMM_GET_APPCONF_DEFAULT, COMM_REBOOT};
 use vesc_protocol::can::{
     CAN_FORWARD_MAX_INNER_LEN, CAN_RX_BUFFER_MAX_LEN, CanForwardError, CanNodeId, CanRoute,
     decode_ping_can_reply, encode_forward_can, encode_ping_can_request,
 };
-pub use vesc_protocol::can::{COMM_FORWARD_CAN, COMM_PING_CAN};
+use vesc_protocol::comm::{
+    COMM_CUSTOM_APP_DATA, COMM_FW_VERSION, COMM_GET_CUSTOM_CONFIG, COMM_LISP_ERASE_CODE,
+    COMM_LISP_GET_STATS, COMM_LISP_SET_RUNNING, COMM_PING_CAN,
+};
 
 use crate::ble::{
     AbortOnDropTask, BLE_DISCONNECT_TIMEOUT, ble_write_chunk_size, open_ble_session,
@@ -37,35 +39,6 @@ const FW_VERSION_TIMEOUT: Duration = Duration::from_secs(8);
 const FW_VERSION_OPEN_ATTEMPTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2);
 const FW_VERSION_OPEN_RETRY_DELAY: Duration = Duration::from_millis(750);
 const UNSOLICITED_PACKET_QUEUE_CAPACITY: usize = 64;
-
-/// VESC command ID for querying firmware identity (`COMM_FW_VERSION`).
-pub const COMM_FW_VERSION: u8 = 0;
-/// VESC command ID for storing app configuration (`COMM_SET_APPCONF`).
-pub const COMM_SET_APPCONF: u8 = 16;
-/// VESC command ID for reading app configuration (`COMM_GET_APPCONF`).
-pub const COMM_GET_APPCONF: u8 = 17;
-/// VESC command ID for custom app-data exchange (`COMM_CUSTOM_APP_DATA`).
-pub const COMM_CUSTOM_APP_DATA: u8 = 36;
-/// VESC command ID for selective setup telemetry (`COMM_GET_VALUES_SETUP_SELECTIVE`).
-pub const COMM_GET_VALUES_SETUP_SELECTIVE: u8 = 51;
-/// VESC command ID for reading custom package config (`COMM_GET_CUSTOM_CONFIG`).
-pub const COMM_GET_CUSTOM_CONFIG: u8 = 93;
-/// VESC command ID for reading the QML App UI (`COMM_GET_QML_UI_APP`).
-pub const COMM_GET_QML_UI_APP: u8 = 118;
-/// VESC command ID for erasing the QML App UI (`COMM_QMLUI_ERASE`).
-pub const COMM_QMLUI_ERASE: u8 = 120;
-/// VESC command ID for writing QML App UI chunks (`COMM_QMLUI_WRITE`).
-pub const COMM_QMLUI_WRITE: u8 = 121;
-/// VESC command ID for writing Lisp code chunks (`COMM_LISP_WRITE_CODE`).
-pub const COMM_LISP_WRITE_CODE: u8 = 131;
-/// VESC command ID for erasing Lisp code (`COMM_LISP_ERASE_CODE`).
-pub const COMM_LISP_ERASE_CODE: u8 = 132;
-/// VESC command ID for starting/stopping the Lisp VM (`COMM_LISP_SET_RUNNING`).
-pub const COMM_LISP_SET_RUNNING: u8 = 133;
-/// VESC command ID for querying Lisp runtime stats (`COMM_LISP_GET_STATS`).
-pub const COMM_LISP_GET_STATS: u8 = 134;
-/// VESC command ID for updating app configuration in RAM only (`COMM_SET_APPCONF_NO_STORE`).
-pub const COMM_SET_APPCONF_NO_STORE: u8 = 149;
 
 /// VESC hardware family reported by `COMM_FW_VERSION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

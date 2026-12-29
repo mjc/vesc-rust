@@ -1167,8 +1167,7 @@ fn trace_capture_across_clock_wrap_and_dropped_sample_gaps_preserves_order_and_s
     );
 }
 
-const COMM_PRINT: u8 = 8;
-const COMM_CUSTOM_APP_DATA: u8 = 36;
+use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_PRINT};
 
 struct ChannelReader {
     rx: mpsc::Receiver<Vec<u8>>,

@@ -18,9 +18,8 @@ pub use vesc_protocol::appconf::{
     AppConfNoWriteReason, AppConfSchemaVersion, AppConfWriteMode, AppConfWriteOutcome,
     DurablePersistenceProof,
 };
-use vesc_protocol::appconf::{
-    AppConfFieldSpec, AppConfWireType, COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT,
-};
+use vesc_protocol::appconf::{AppConfFieldSpec, AppConfWireType};
+use vesc_protocol::comm::{COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT};
 
 use crate::error::VescClientError;
 use crate::profile::format_controller_uuid;
