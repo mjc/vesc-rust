@@ -163,10 +163,12 @@ fn prepare_main_thread_state_tick(
         system_time_ticks,
         elapsed,
     );
-    // Reserve eligible writes in the caller's buffer. Keep the image out of
-    // the ordinary tick result as it crosses the state lock.
-    if config_read_token.is_none() {
-        *write = state.begin_deferred_config_persistence(system_time_ticks);
+    // Assign only on success. Copying the entire Option also copies 300 bytes
+    // under the lock on every idle ARM tick.
+    if config_read_token.is_none()
+        && let Some(pending) = state.begin_deferred_config_persistence(system_time_ticks)
+    {
+        *write = Some(pending);
     }
     let outcome = if config_read_token.is_some() || write.is_some() {
         MainThreadTickOutcome::Pending {
@@ -213,7 +215,7 @@ fn probe_ocv_support(
 fn finish_pending_main_thread_tick(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
     config_read_token: Option<ReadToken>,
-    mut config_write: Option<ConfigWrite>,
+    config_write: &mut Option<ConfigWrite>,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 ) -> Option<FloatOutBoyBeeperLevel> {
     let restored = config_read_token.map(|token| {
@@ -227,13 +229,13 @@ fn finish_pending_main_thread_tick(
     });
     if let Some(migration) = restored {
         let clock = ctx.firmware().clock();
-        config_write = ctx.with_state_mut(|state| {
+        *config_write = ctx.with_state_mut(|state| {
             state.finish_configure_active(migration);
             state.begin_deferred_config_persistence(clock.now())
         })?;
     }
 
-    let written = config_write.map(|(config, token)| {
+    let written = config_write.take().map(|(config, token)| {
         let stored =
             ctx.with_effects(|effects| super::state::store_persisted_config(effects, &config));
         let migration = ctx.with_effects(super::state::migrate_legacy_firmware_imu_settings);
@@ -348,7 +350,9 @@ fn run_main_tick(
         MainThreadTickOutcome::Pending {
             config_read_token,
             alert_level,
-        } => finish_pending_main_thread_tick(ctx, config_read_token, config_write, alert_level),
+        } => {
+            finish_pending_main_thread_tick(ctx, config_read_token, &mut config_write, alert_level)
+        }
     }
 }
 
