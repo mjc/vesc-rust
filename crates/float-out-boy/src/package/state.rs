@@ -997,6 +997,8 @@ impl FloatOutBoyPackageState {
         }
     }
 
+    // Keep the large configuration copy out of the per-frame ARM path.
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn effective_led_config(
         &self,
     ) -> Option<(

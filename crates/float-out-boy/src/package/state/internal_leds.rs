@@ -320,12 +320,11 @@ impl FloatOutBoyPackageState {
                 !ConfirmationCooldown::Active(timestamp).can_trigger(system_time_ticks)
             });
         let pending = core::mem::take(&mut self.internal_leds.pending_update);
-        let configuration = if pending != PendingLedUpdate::None
-            && self
-                .serialized_config
-                .hardware_led_mode()
-                .uses_internal_leds()
-        {
+        let internal = self
+            .serialized_config
+            .hardware_led_mode()
+            .uses_internal_leds();
+        let configuration = if pending != PendingLedUpdate::None && internal {
             self.effective_led_config()
         } else {
             None
@@ -344,10 +343,7 @@ impl FloatOutBoyPackageState {
             PendingLedUpdate::None => LedCommand::None,
         };
         let ride_state = self.all_data_payloads.ride_state();
-        let (motor_saturation, battery_saturation) = if self
-            .serialized_config
-            .hardware_led_mode()
-            .uses_internal_leds()
+        let (motor_saturation, battery_saturation) = if internal
             && ride_state.run_state() != crate::protocol::FloatOutBoyRunState::Startup
         {
             self.current_saturations()
