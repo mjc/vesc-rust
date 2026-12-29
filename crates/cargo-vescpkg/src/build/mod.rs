@@ -314,7 +314,7 @@ pub(crate) fn build_package_artifacts_with_metadata_and_dirs(
     )?;
     Package::from_bytes(&bytes)
         .map_err(|error| BuildError(format!("generated package failed validation: {error}")))?;
-    let archive_name = format!("{artifact_name}.vescpkg");
+    let archive_name = archive_filename(&artifact_name);
     let staged_archive = staging.path().join(&archive_name);
     fs::write(&staged_archive, bytes)?;
     let flat_bin_path = output_dir.join("src/package_lib.bin");
@@ -412,6 +412,10 @@ fn collect_relative_entries(
     Ok(entries)
 }
 
+fn archive_filename(artifact_name: &str) -> String {
+    format!("{artifact_name}.vescpkg")
+}
+
 fn build_package_bytes(
     package: &PackageMetadata,
     artifact_name: &str,
@@ -420,7 +424,7 @@ fn build_package_bytes(
 ) -> Result<Vec<u8>, BuildError> {
     // The fresh staging directory contains only inputs so far. Both files are
     // written after packing, and must never replace assets used by the descriptor.
-    let archive = format!("{artifact_name}.vescpkg");
+    let archive = archive_filename(artifact_name);
     for output in [archive.as_str(), BUILD_STAMP_FILENAME] {
         if output_dir.join(output).try_exists()? {
             return Err(BuildError(format!(
@@ -442,15 +446,15 @@ fn build_package_bytes(
     let qml_path = if qml.is_empty() { "" } else { "ui.qml" };
     let descriptor = match read("pkgdesc.qml")? {
         Some(descriptor) => {
-            validate_descriptor_artifacts(&descriptor, artifact_name, qml_path, output_dir)?;
+            validate_descriptor_artifacts(&descriptor, &archive, qml_path, output_dir)?;
             descriptor
         }
         None => format!(
-            "import QtQuick 2.15\n\nItem {{\n    property string pkgName: \"{}\"\n    property string pkgDescriptionMd: \"README.md\"\n    property string pkgLisp: \"code.lisp\"\n    property string pkgQml: \"{}\"\n    property bool pkgQmlIsFullscreen: {}\n    property string pkgOutput: \"{}.vescpkg\"\n}}\n",
+            "import QtQuick 2.15\n\nItem {{\n    property string pkgName: \"{}\"\n    property string pkgDescriptionMd: \"README.md\"\n    property string pkgLisp: \"code.lisp\"\n    property string pkgQml: \"{}\"\n    property bool pkgQmlIsFullscreen: {}\n    property string pkgOutput: \"{}\"\n}}\n",
             qml_escape_string(&package.display_name),
             qml_escape_string(qml_path),
             package.qml_fullscreen,
-            qml_escape_string(artifact_name),
+            qml_escape_string(&archive),
         ),
     };
     validate_descriptor_fullscreen(&descriptor, package.qml_fullscreen)?;
@@ -494,16 +498,15 @@ fn qml_escape_string(value: &str) -> String {
 
 fn validate_descriptor_artifacts(
     descriptor: &str,
-    artifact_name: &str,
+    output_name: &str,
     qml_path: &str,
     output_dir: &Path,
 ) -> Result<(), BuildError> {
-    let output_name = format!("{artifact_name}.vescpkg");
     for (property, expected) in [
         ("pkgDescriptionMd", "README.md"),
         ("pkgLisp", "code.lisp"),
         ("pkgQml", qml_path),
-        ("pkgOutput", output_name.as_str()),
+        ("pkgOutput", output_name),
     ] {
         let actual = descriptor_string_property(descriptor, property)
             .map_err(|error| BuildError(error.to_string()))?;
@@ -1128,7 +1131,7 @@ fn write_build_stamp(
         elf_path: elf.to_owned(),
         elf_sha256: file_digest(elf)?,
         flat_bin_sha256: file_digest(&staging.join("src/package_lib.bin"))?,
-        vescpkg_sha256: file_digest(&staging.join(format!("{artifact_name}.vescpkg")))?,
+        vescpkg_sha256: file_digest(&staging.join(archive_filename(artifact_name)))?,
     };
     let bytes = serde_json::to_vec_pretty(&stamp).map_err(|error| BuildError(error.to_string()))?;
     fs::write(staging.join(BUILD_STAMP_FILENAME), bytes)?;
@@ -1153,7 +1156,7 @@ fn stamped_artifact_paths(
         return None;
     }
     let flat = output_dir.join("src/package_lib.bin");
-    let archive = output_dir.join(format!("{}.vescpkg", output_dir.file_name()?.to_str()?));
+    let archive = output_dir.join(archive_filename(output_dir.file_name()?.to_str()?));
     (file_digest(&stamp.elf_path).ok()? == stamp.elf_sha256
         && file_digest(&flat).ok()? == stamp.flat_bin_sha256
         && file_digest(&archive).ok()? == stamp.vescpkg_sha256)

@@ -437,24 +437,17 @@ fn archive_embeds_a_descriptor_matching_its_staged_files() {
     )
     .expect("build package");
     let fields = parse_vescpkg(&bytes).expect("decode package");
-    for (key, expected) in [
-        ("icon", "<svg>dark</svg>"),
-        ("iconLight", "<svg>light</svg>"),
-    ] {
-        assert_eq!(
-            fields
-                .iter()
-                .find(|field| field.key == key)
-                .map(|field| field.value.as_slice()),
-            Some(expected.as_bytes()),
-            "{key}",
-        );
-    }
-    let descriptor = fields
-        .into_iter()
-        .find(|field| field.key == "pkgDescQml")
-        .map(|field| String::from_utf8(field.value).expect("UTF-8 descriptor"))
-        .expect("embedded descriptor");
+    let field = |key: &str| {
+        fields
+            .iter()
+            .find(|field| field.key == key)
+            .unwrap_or_else(|| panic!("missing package field {key}"))
+            .value
+            .as_slice()
+    };
+    assert_eq!(field("icon"), b"<svg>dark</svg>");
+    assert_eq!(field("iconLight"), b"<svg>light</svg>");
+    let descriptor = std::str::from_utf8(field("pkgDescQml")).expect("UTF-8 descriptor");
 
     assert!(descriptor.contains("pkgDescriptionMd: \"README.md\""));
     assert!(descriptor.contains("pkgLisp: \"code.lisp\""));

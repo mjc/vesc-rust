@@ -102,7 +102,7 @@ pub fn build_vesc_package_with_options(
         pack_lisp_imports_with_options(input.lisp_source, options.reduce_lisp, |path| {
             join_relative(input.lisp_editor_path, path, "Lisp import")
         })?;
-    let icons = PackageIcons::read(input.pkg_desc_qml, input.lisp_editor_path, &mut Vec::new())?;
+    let icons = PackageIcons::read(input.pkg_desc_qml, input.lisp_editor_path, drop)?;
     encode_package(input, &lisp_data, &icons, options.compression)
 }
 
@@ -153,11 +153,10 @@ pub fn pack_vesc_package_from_descriptor_with_options(
     }
 
     let mut consumed = vec![descriptor];
-    let mut read_asset = |property| {
-        let value = optional_string_property(&pkg_desc_qml, property)?.unwrap_or_default();
-        if value.is_empty() {
-            return Ok::<_, io::Error>((String::new(), pkg_root.clone()));
-        }
+    let mut read_asset = |property| -> io::Result<_> {
+        let Some(value) = asset_property(&pkg_desc_qml, property)? else {
+            return Ok((String::new(), pkg_root.clone()));
+        };
         let path = join_relative(&pkg_root, value, property)?;
         let resolved = resolve_asset(&pkg_root, &path, property)?;
         let contents = fs::read_to_string(&resolved)
@@ -274,7 +273,7 @@ fn build_vesc_package_with_import_roots(
             Ok(resolved)
         })?
     };
-    let icons = PackageIcons::read(input.pkg_desc_qml, pkg_root, consumed)?;
+    let icons = PackageIcons::read(input.pkg_desc_qml, pkg_root, |path| consumed.push(path))?;
     encode_package(input, &lisp_data, &icons, options.compression)
 }
 
@@ -286,30 +285,45 @@ fn resolve_asset(root: &Path, path: &Path, property: &str) -> io::Result<PathBuf
     Ok(resolved)
 }
 
+fn asset_property<'a>(descriptor: &'a str, property: &str) -> io::Result<Option<&'a str>> {
+    Ok(optional_string_property(descriptor, property)?.filter(|value| !value.is_empty()))
+}
+
+#[derive(Default)]
 struct PackageIcons {
     dark: Vec<u8>,
     light: Vec<u8>,
 }
 
 impl PackageIcons {
-    fn read(descriptor: &str, root: &Path, consumed: &mut Vec<PathBuf>) -> io::Result<Self> {
-        let mut read = |property| {
-            let Some(value) =
-                optional_string_property(descriptor, property)?.filter(|s| !s.is_empty())
-            else {
-                return Ok::<_, io::Error>(Vec::new());
+    const DARK: &str = "icon";
+    const LIGHT: &str = "iconLight";
+
+    fn read(
+        descriptor: &str,
+        root: &Path,
+        mut record_input: impl FnMut(PathBuf),
+    ) -> io::Result<Self> {
+        let dark = asset_property(descriptor, Self::DARK)?;
+        let light = asset_property(descriptor, Self::LIGHT)?;
+        if dark.is_none() && light.is_none() {
+            return Ok(Self::default());
+        }
+        let root = root.canonicalize()?;
+        let mut read = |property, value: Option<&str>| -> io::Result<Vec<u8>> {
+            let Some(value) = value else {
+                return Ok(Vec::new());
             };
-            let root = root.canonicalize()?;
             let path = join_relative(&root, value, property)?;
             let resolved = resolve_asset(&root, &path, property)?;
             let bytes =
                 fs::read(&resolved).map_err(|error| path_error(property, &resolved, &error))?;
-            consumed.push(resolved);
+            record_input(resolved);
             Ok(bytes)
         };
         Ok(Self {
-            dark: read("icon")?,
-            light: read("iconLight")?,
+            dark: read(Self::DARK, dark)?,
+            light: read(Self::LIGHT, light)?,
         })
     }
 }
@@ -350,11 +364,11 @@ fn encode_package(
                 value: input.pkg_desc_qml,
             },
             PackageField::Bytes {
-                key: "icon",
+                key: PackageIcons::DARK,
                 value: &icons.dark,
             },
             PackageField::Bytes {
-                key: "iconLight",
+                key: PackageIcons::LIGHT,
                 value: &icons.light,
             },
             PackageField::Bool {
