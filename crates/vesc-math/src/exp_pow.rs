@@ -291,7 +291,7 @@ pub fn tanh(x: f32) -> f32 {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::math::pow2_neg_quarter;
+/// use vesc_math::pow2_neg_quarter;
 ///
 /// assert_eq!(pow2_neg_quarter(0), 1.0);
 /// assert_eq!(pow2_neg_quarter(-4), 1.0);

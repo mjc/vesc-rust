@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 bitflags = { version = "2.13.3", default-features = false }
 vesc-protocol = { path = "../vesc-protocol", default-features = false }
-vescpkg-rs-units = { path = "../vescpkg-rs-units", default-features = false }
+vesc-math = { path = "../vesc-math", default-features = false }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true

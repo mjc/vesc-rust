@@ -17,7 +17,7 @@ use core::ops::{Div, Rem};
 /// Zero divisors are rejected at compile time:
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::const_div::By;
+/// use vesc_math::const_div::By;
 ///
 /// let _ = 10_u8 / By::<0>;
 /// ```
@@ -78,7 +78,7 @@ impl<const MAX: u32> BoundedU32<MAX> {
 /// so callers pay for only one constant division.
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::const_div::DivConst;
+/// use vesc_math::const_div::DivConst;
 ///
 /// let _ = 10_u32.div_const::<0>();
 /// ```
@@ -674,7 +674,7 @@ pub const fn div_ceil_const_u16<const D: u32>(value: u16) -> u16 {
 /// Zero divisors are rejected at compile time:
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::const_div::div_const_u32;
+/// use vesc_math::const_div::div_const_u32;
 ///
 /// let _ = div_const_u32::<0>(10);
 /// ```
@@ -962,7 +962,7 @@ const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
 /// Zero denominators are rejected at compile time:
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::const_div::scale_ratio_floor;
+/// use vesc_math::const_div::scale_ratio_floor;
 ///
 /// let _ = scale_ratio_floor::<1, 0, 100>(10);
 /// ```
@@ -970,7 +970,7 @@ const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::scale_ratio_floor;
+/// use vesc_math::scale_ratio_floor;
 ///
 /// // centiamps * milliohms / 10_000 -> decivolts (clamped at 50.00 A)
 /// let drop_dv = scale_ratio_floor::<180, 10_000, 5_000>(2_500);
@@ -991,7 +991,7 @@ pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32, const MAX_IN: u32
 /// Zero denominators are rejected at compile time:
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::const_div::scale_ratio_round;
+/// use vesc_math::const_div::scale_ratio_round;
 ///
 /// let _ = scale_ratio_round::<1, 0, 100>(10);
 /// ```
@@ -999,7 +999,7 @@ pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32, const MAX_IN: u32
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::scale_ratio_round;
+/// use vesc_math::scale_ratio_round;
 ///
 /// let drop_dv = scale_ratio_round::<180, 10_000, 5_000>(1_000);
 /// assert_eq!(drop_dv, 18);

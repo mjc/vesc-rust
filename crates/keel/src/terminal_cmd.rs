@@ -2,8 +2,9 @@
 //! Allocation-free terminal reporting for Keel Balance.
 
 use core::ffi::CStr;
+use vesc_math::DivConst;
 use vescpkg_rs::{
-    Current, DivConst, FirmwareFaultWireCode, FirmwareLog, Resistance, StatefulCallbackContext,
+    Current, FirmwareFaultWireCode, FirmwareLog, Resistance, StatefulCallbackContext,
     StatefulTerminalHandler, TerminalArgs, VescSeconds, Voltage,
 };
 

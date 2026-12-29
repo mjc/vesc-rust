@@ -1,9 +1,10 @@
 //! Reusable `no_std` measurement newtypes for VESC-related Rust code.
 //!
 //! This crate owns physical units only. VESC-specific meanings such as motor
-//! current versus battery current belong in `vescpkg-rs-types`; raw firmware ABI
+//! current versus battery current belong in `vescpkg-rs::types`; raw firmware ABI
 //! values belong in `vescpkg-rs-sys`; raw protocol byte conversion belongs in
-//! `vesc-protocol`.
+//! `vesc-protocol`; pure embedded math and constant division belong in
+//! `vesc-math`.
 //!
 //! This is an unofficial Rust crate for VESC package experiments; it is not an
 //! official VESC project or endorsed package API.
@@ -101,11 +102,8 @@ pub(crate) use macros::{
 };
 
 pub mod battery;
-pub mod const_div;
 pub mod electrical;
-pub mod fixed_point;
 pub mod gnss;
-pub mod math;
 pub mod mechanics;
 pub mod motion;
 pub mod numeric;
@@ -114,26 +112,16 @@ pub mod temperature;
 pub mod time;
 
 pub use battery::{Charge, DistancePerEnergy, Energy, EnergyPerDistance};
-pub use const_div::{
-    BoundedU32, By, DivConst, div_ceil_const_u8, div_ceil_const_u16, div_ceil_const_u32,
-    div_const_u8, div_const_u16, div_const_u32, div_rem_const_u8, div_rem_const_u16,
-    div_rem_const_u32, rem_const_u8, rem_const_u16, rem_const_u32, scale_ratio_floor,
-    scale_ratio_round,
-};
 pub use electrical::{
     BoundedCentiampCurrent, CentiampCurrent, Current, DeciampCurrent, DecivoltVoltage, FluxLinkage,
     Inductance, MagneticFluxDensity, MilliohmResistance, Power, Resistance, Voltage,
-};
-pub use fixed_point::{
-    div_rem_permille_by_10, div_rem_u16_by_10, div_u8_by_3, div_u16_by_10, div_u32_by_10_000,
-    percent_floor_from_permille, percent_to_u8, scale_u8, scale_u8_by_tenths,
 };
 pub use gnss::{GnssCoordinateError, Height, Latitude, Longitude};
 pub use motion::{
     Acceleration, AccelerationG, Angle, AngularVelocity, Distance, PropulsionGain,
     PropulsionGainError, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2, Speed, TachometerSteps, Torque,
 };
-pub use ratio::{Percent, Ratio, SignedRatio, slew_toward_i8};
+pub use ratio::{Percent, Ratio, SignedRatio};
 pub use temperature::Temperature;
 pub use time::{
     Frequency, SYSTEM_TICK_RATE_HZ, SampleRate, SystemInstant, TickDuration, VescSeconds,
@@ -141,14 +129,14 @@ pub use time::{
 /// Common package-author imports for typed unit calculations.
 pub mod prelude {
     pub use crate::{
-        Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent, BoundedU32,
-        BoundedUnitError, By, CentiampCurrent, Charge, Current, DeciampCurrent, DecivoltVoltage,
-        Distance, DistancePerEnergy, DivConst, Energy, EnergyPerDistance, Finite,
-        FiniteScalarValue, FluxLinkage, Frequency, Height, Inductance, Latitude, Longitude,
-        MagneticFluxDensity, MilliohmResistance, NonFiniteValueError, Percent, Power,
-        PropulsionGain, PropulsionGainError, Ratio, Resistance, Rpm, RpmPerSecond,
-        STANDARD_GRAVITY_MPS2, SYSTEM_TICK_RATE_HZ, SampleRate, SignedRatio, Speed, SystemInstant,
-        TachometerSteps, Temperature, TickDuration, Torque, VescSeconds, Voltage,
+        Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent,
+        BoundedUnitError, CentiampCurrent, Charge, Current, DeciampCurrent, DecivoltVoltage,
+        Distance, DistancePerEnergy, Energy, EnergyPerDistance, Finite, FiniteScalarValue,
+        FluxLinkage, Frequency, Height, Inductance, Latitude, Longitude, MagneticFluxDensity,
+        MilliohmResistance, NonFiniteValueError, Percent, Power, PropulsionGain,
+        PropulsionGainError, Ratio, Resistance, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2,
+        SYSTEM_TICK_RATE_HZ, SampleRate, SignedRatio, Speed, SystemInstant, TachometerSteps,
+        Temperature, TickDuration, Torque, VescSeconds, Voltage,
     };
 }
 

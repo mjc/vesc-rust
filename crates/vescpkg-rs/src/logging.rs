@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use crate::DivConst;
+use vesc_math::DivConst;
 
 /// Failure reported when a bounded log cannot be sent to firmware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

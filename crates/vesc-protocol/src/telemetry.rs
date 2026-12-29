@@ -231,7 +231,7 @@ impl Values {
 
 #[inline]
 const fn duty_percent_from_permille(duty_permille: i16) -> u8 {
-    vescpkg_rs_units::percent_floor_from_permille(duty_permille.unsigned_abs())
+    vesc_math::percent_floor_from_permille(duty_permille.unsigned_abs())
 }
 
 /// Zero-copy view over a validated 54-byte `COMM_GET_VALUES` reply prefix.

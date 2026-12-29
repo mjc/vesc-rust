@@ -1,31 +1,10 @@
 //! Boundary and wrapping checks for portable numeric helpers.
 
 use vescpkg_rs_units::numeric::{
-    FixedRingIndex, SmoothedAngleSlew, WrappedAngleMotion, angle_step, ema_alpha,
-    ema_alpha_elapsed, ema_alpha_tau, slew_toward,
+    SmoothedAngleSlew, WrappedAngleMotion, angle_step, ema_alpha, ema_alpha_elapsed, ema_alpha_tau,
+    slew_toward,
 };
 use vescpkg_rs_units::{Angle, AngularVelocity, Frequency, Ratio, SampleRate, VescSeconds};
-
-#[test]
-fn fixed_ring_index_replaces_values_and_wraps_at_capacity() {
-    let mut slots = [10, 20, 30];
-    let mut index = FixedRingIndex::default();
-    assert_eq!(index.replace_and_advance(&mut slots, 11), 10);
-    assert_eq!(index.replace_and_advance(&mut slots, 21), 20);
-    assert_eq!(index.replace_and_advance(&mut slots, 31), 30);
-    assert_eq!(index.replace_and_advance(&mut slots, 12), 11);
-    assert_eq!(slots, [12, 21, 31]);
-}
-
-#[test]
-fn fixed_ring_index_supports_maximum_capacity() {
-    let mut slots = [0_u8; 256];
-    let mut index = FixedRingIndex::default();
-    for value in 0..=u8::MAX {
-        assert_eq!(index.replace_and_advance(&mut slots, value), 0);
-    }
-    assert!(slots.iter().copied().eq(0..=u8::MAX));
-}
 
 #[test]
 fn slew_toward_clamps_overshoot_and_preserves_typed_units() {

@@ -14,8 +14,12 @@ mod vesc;
 
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const THUMBV6M_TARGET: &str = "thumbv6m-none-eabi";
-const THUMBV6M_PORTABLE_PACKAGES: &[&str] =
-    &["vesc-protocol", "refloat-protocol", "vescpkg-rs-units"];
+const THUMBV6M_PORTABLE_PACKAGES: &[&str] = &[
+    "vesc-math",
+    "vesc-protocol",
+    "refloat-protocol",
+    "vescpkg-rs-units",
+];
 const THUMBV6M_FORBIDDEN_SYMBOLS: &[&str] = &[
     "__aeabi_f",
     "__aeabi_d",

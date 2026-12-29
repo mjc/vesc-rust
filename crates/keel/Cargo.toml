@@ -23,6 +23,7 @@ legacy-release-build = ["dep:cargo-vescpkg"]
 keel-core = { path = "../keel-core" }
 keel-protocol = { path = "../keel-protocol" }
 refloat-protocol = { path = "../refloat-protocol" }
+vesc-math = { path = "../vesc-math", default-features = false }
 vesc-protocol = { path = "../vesc-protocol" }
 vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "in-place-init", "macros", "math", "panic-never"] }
 

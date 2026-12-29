@@ -17,7 +17,7 @@ const TENTHS_FULL: u8 = 10;
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::div_u16_by_10;
+/// use vesc_math::div_u16_by_10;
 ///
 /// assert_eq!(div_u16_by_10(0), 0);
 /// assert_eq!(div_u16_by_10(9), 0);
@@ -35,7 +35,7 @@ pub const fn div_u16_by_10(value: u16) -> u16 {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::div_rem_u16_by_10;
+/// use vesc_math::div_rem_u16_by_10;
 ///
 /// assert_eq!(div_rem_u16_by_10(0), (0, 0));
 /// assert_eq!(div_rem_u16_by_10(12_349), (1_234, 9));
@@ -52,7 +52,7 @@ pub const fn div_rem_u16_by_10(value: u16) -> (u16, u8) {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::percent_floor_from_permille;
+/// use vesc_math::percent_floor_from_permille;
 ///
 /// assert_eq!(percent_floor_from_permille(0), 0);
 /// assert_eq!(percent_floor_from_permille(999), 99);
@@ -72,7 +72,7 @@ pub const fn percent_floor_from_permille(permille: u16) -> u8 {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::scale_u8_by_tenths;
+/// use vesc_math::scale_u8_by_tenths;
 ///
 /// assert_eq!(scale_u8_by_tenths(255, 0), 0);
 /// assert_eq!(scale_u8_by_tenths(255, 5), 127);
@@ -98,7 +98,7 @@ pub const fn scale_u8_by_tenths(value: u8, tenths: u8) -> u8 {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::div_rem_permille_by_10;
+/// use vesc_math::div_rem_permille_by_10;
 ///
 /// assert_eq!(div_rem_permille_by_10(0), (0, 0));
 /// assert_eq!(div_rem_permille_by_10(753), (75, 3));
@@ -121,7 +121,7 @@ pub const fn div_rem_permille_by_10(permille: u16) -> (u8, u8) {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::percent_to_u8;
+/// use vesc_math::percent_to_u8;
 ///
 /// assert_eq!(percent_to_u8(0), 0);
 /// assert_eq!(percent_to_u8(50), 127);
@@ -140,7 +140,7 @@ pub const fn percent_to_u8(percent: u8) -> u8 {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::div_u32_by_10_000;
+/// use vesc_math::div_u32_by_10_000;
 ///
 /// assert_eq!(div_u32_by_10_000(0), 0);
 /// assert_eq!(div_u32_by_10_000(9_999), 0);
@@ -160,7 +160,7 @@ pub const fn div_u32_by_10_000(value: u32) -> u32 {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::scale_u8;
+/// use vesc_math::scale_u8;
 ///
 /// assert_eq!(scale_u8(0, 255), 0);
 /// assert_eq!(scale_u8(200, 128), 100);
@@ -180,7 +180,7 @@ pub const fn scale_u8(value: u8, factor: u8) -> u8 {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs_units::div_u8_by_3;
+/// use vesc_math::div_u8_by_3;
 ///
 /// assert_eq!(div_u8_by_3(0), 0);
 /// assert_eq!(div_u8_by_3(2), 0);
@@ -191,4 +191,26 @@ pub const fn scale_u8(value: u8, factor: u8) -> u8 {
 #[must_use]
 pub const fn div_u8_by_3(value: u8) -> u8 {
     div_const_u8::<3>(value)
+}
+
+/// Move a signed level toward `target` by at most `step`, without overshooting.
+/// The unsigned step can span the entire distance from -128 to 127 in one call.
+/// A step may cross zero. Choose zero as the target to stop there first.
+///
+/// ```
+/// use vesc_math::slew_toward_i8;
+///
+/// assert_eq!(slew_toward_i8(-128, 127, 200), 72);
+/// assert_eq!(slew_toward_i8(127, -128, 255), -128);
+/// ```
+#[inline]
+#[must_use]
+pub const fn slew_toward_i8(current: i8, target: i8, step: u8) -> i8 {
+    if step >= current.abs_diff(target) {
+        target
+    } else if current < target {
+        current.wrapping_add_unsigned(step)
+    } else {
+        current.wrapping_sub_unsigned(step)
+    }
 }

@@ -43,7 +43,7 @@ impl FirmwareThreads for FirmwareThreadControl {
 impl embedded_hal::delay::DelayNs for FirmwareThreadControl {
     fn delay_ns(&mut self, ns: u32) {
         self.api
-            .delay_micros_at_least(u64::from(crate::DivConst::div_ceil_const::<1_000>(ns)));
+            .delay_micros_at_least(u64::from(vesc_math::DivConst::div_ceil_const::<1_000>(ns)));
     }
 
     fn delay_us(&mut self, us: u32) {

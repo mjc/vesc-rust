@@ -11,8 +11,8 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::time::Duration;
 
-use crate::DivConst;
 use crate::types::ThreadPriority;
+use vesc_math::DivConst;
 
 mod firmware;
 mod worker;

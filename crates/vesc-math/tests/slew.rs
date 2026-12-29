@@ -1,6 +1,6 @@
 //! Compare all byte-sized steps with widened signed arithmetic.
 
-use vescpkg_rs_units::slew_toward_i8;
+use vesc_math::slew_toward_i8;
 
 #[test]
 fn every_signed_endpoint_and_unsigned_step() {

@@ -3,9 +3,9 @@
 use core::ops::{Div, Mul};
 
 use crate::battery::Energy;
-use crate::const_div::{BoundedU32, div_const_u32};
 use crate::time::TickDuration;
 use crate::{scalar_int_unit, scalar_signed_int_unit, scalar_unit};
+use vesc_math::{BoundedU32, div_const_u32};
 
 scalar_unit!(Voltage, from_volts, as_volts, "volts");
 scalar_signed_int_unit!(

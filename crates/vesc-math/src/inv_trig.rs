@@ -11,7 +11,7 @@ fn asin_poly(z: f32) -> f32 {
 /// Computes arcsine for a single-precision input using a caller-supplied square root.
 ///
 /// Allows Cortex-M4F callers (such as `vescpkg-rs`) to inject hardware `vsqrt.f32`
-/// without pulling `unsafe` into `vescpkg-rs-units`.
+/// without pulling `unsafe` into `vesc-math`.
 #[inline]
 #[must_use]
 pub fn asin_with(x: f32, sqrt_fn: impl FnOnce(f32) -> f32) -> f32 {

@@ -73,14 +73,14 @@ fn renderer_with_strip_count(
 fn hue_pixels_match_the_libm_power_reference_for_every_byte() {
     for hue in 0_u8..=u8::MAX {
         let normalized = f32::from(hue) / 255.0 * 3.0;
-        let red = vescpkg_rs_units::math::fmod(normalized + 0.5, 3.0);
-        let green = vescpkg_rs_units::math::fmod(normalized + 2.5, 3.0);
-        let blue = vescpkg_rs_units::math::fmod(normalized + 1.5, 3.0);
+        let red = vesc_math::fmod(normalized + 0.5, 3.0);
+        let green = vesc_math::fmod(normalized + 2.5, 3.0);
+        let blue = vesc_math::fmod(normalized + 1.5, 3.0);
         let tweak = |channel: f32, exponent: f32| {
             if channel < 1.0 {
-                1.0 - vescpkg_rs_units::math::pow(1.0 - channel, exponent)
+                1.0 - vesc_math::pow(1.0 - channel, exponent)
             } else if channel < 2.0 {
-                1.0 + vescpkg_rs_units::math::pow(channel - 1.0, exponent)
+                1.0 + vesc_math::pow(channel - 1.0, exponent)
             } else {
                 0.0
             }
@@ -1646,8 +1646,8 @@ fn knight_rider_keeps_pixels_behind_tail_at_backlight_across_strip_lengths() {
         let tail = f32::from((count / 3).saturating_add(1));
         let len_f = f32::from(count);
         let t = 2.0 * 0.7;
-        let x1 = len_f * vescpkg_rs_units::math::fmod(t, 2.0) - 0.5 * len_f - 1.0;
-        let x2 = 1.5 * len_f - len_f * vescpkg_rs_units::math::fmod(t - 1.0, 2.0);
+        let x1 = len_f * vesc_math::fmod(t, 2.0) - 0.5 * len_f - 1.0;
+        let x2 = 1.5 * len_f - len_f * vesc_math::fmod(t - 1.0, 2.0);
         for (i, px) in frame.pixels[..usize::from(count)].iter().enumerate() {
             let idx = f32::from(u8::try_from(i).unwrap_or_default());
             let d1 = x1 - idx;

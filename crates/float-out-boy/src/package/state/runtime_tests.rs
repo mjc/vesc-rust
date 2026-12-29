@@ -425,7 +425,7 @@ fn motor_payload_refreshes_like_float_out_boy_motor_data_update() {
         -6.75
     );
     let normalized_frequency = 5.0 / 500.0;
-    let k = vescpkg_rs_units::math::tan(core::f32::consts::PI * normalized_frequency);
+    let k = vesc_math::tan(core::f32::consts::PI * normalized_frequency);
     let first_filtered_sample = -6.75 * k * k / (1.0 + k / 0.707 + k * k);
     assert!(
         (payloads.filtered_motor_current().current().as_amps() - first_filtered_sample).abs()

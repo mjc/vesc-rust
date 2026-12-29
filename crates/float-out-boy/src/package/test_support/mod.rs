@@ -281,4 +281,4 @@ pub(crate) fn strip_of(
     }
 }
 
-use vescpkg_rs_units::math::{cos, sin};
+use vesc_math::{cos, sin};

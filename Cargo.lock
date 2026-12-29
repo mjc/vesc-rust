@@ -553,6 +553,7 @@ dependencies = [
  "pin-init",
  "proptest",
  "refloat-protocol",
+ "vesc-math",
  "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
@@ -826,6 +827,7 @@ dependencies = [
  "keel-sim",
  "proptest",
  "refloat-protocol",
+ "vesc-math",
  "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
@@ -837,6 +839,7 @@ version = "0.1.0"
 dependencies = [
  "keel-protocol",
  "proptest",
+ "vesc-math",
  "vescpkg-rs-units",
 ]
 
@@ -1222,8 +1225,8 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.13.3",
  "proptest",
+ "vesc-math",
  "vesc-protocol",
- "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1713,11 +1716,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesc-math"
+version = "0.1.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "vesc-protocol"
 version = "0.1.0"
 dependencies = [
  "no-panic",
  "proptest",
+ "vesc-math",
  "vescpkg-derive",
  "vescpkg-rs-units",
 ]
@@ -1821,6 +1832,7 @@ dependencies = [
  "pin-init",
  "proptest",
  "rstest",
+ "vesc-math",
  "vesc-protocol",
  "vescpkg-derive",
  "vescpkg-rs-sys",
@@ -1843,8 +1855,8 @@ name = "vescpkg-rs-units"
 version = "0.1.0"
 dependencies = [
  "fugit",
- "libm",
  "proptest",
+ "vesc-math",
 ]
 
 [[package]]

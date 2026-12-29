@@ -3,7 +3,7 @@ use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use vescpkg_rs::Rpm;
 use vescpkg_rs::{Angle, AngularVelocity, ElectricalSpeed, PidScale};
 
-use vescpkg_rs_units::math::sin_cos;
+use vesc_math::sin_cos;
 
 /// Project pitch and yaw gyro rates onto the board pitch axis using roll.
 #[inline]
@@ -122,7 +122,7 @@ impl LoopState {
 
 #[cfg(test)]
 mod tests {
-    use vescpkg_rs_units::math::{cos, sin, sin_cos};
+    use vesc_math::{cos, sin, sin_cos};
 
     #[test]
     fn sin_cos_matches_individual_trig_across_flywheel_roll_range() {

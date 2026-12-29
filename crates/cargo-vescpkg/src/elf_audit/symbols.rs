@@ -787,7 +787,7 @@ pub(super) fn is_forbidden_demangled(demangled: &str) -> bool {
         }
     }
 
-    for tail in crate_path_tails(demangled, "vescpkg_rs_units::math::") {
+    for tail in crate_path_tails(demangled, "vesc_math::") {
         let matched = tail
             .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
             .any(|token| ["pow", "sin", "cos", "tan"].contains(&token));

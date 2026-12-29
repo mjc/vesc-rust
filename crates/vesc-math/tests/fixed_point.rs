@@ -1,6 +1,6 @@
 //! Exhaustive domain verification for division-free fixed-point helpers.
 
-use vescpkg_rs_units::{
+use vesc_math::{
     div_rem_permille_by_10, div_rem_u16_by_10, div_u8_by_3, div_u16_by_10, div_u32_by_10_000,
     percent_floor_from_permille, percent_to_u8, scale_u8, scale_u8_by_tenths,
 };

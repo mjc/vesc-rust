@@ -352,9 +352,10 @@ mod tests {
     use crate::{
         Angle, AngularVelocity, Frequency, Ratio, Rpm, RpmPerSecond, SampleRate, VescSeconds,
     };
+    use vesc_math::FixedRingIndex;
     use vescpkg_rs_units::numeric::{
-        FixedRingIndex, SmoothedAngleSlew, WrappedAngleMotion, angle_step, ema_alpha,
-        ema_alpha_elapsed, slew_toward,
+        SmoothedAngleSlew, WrappedAngleMotion, angle_step, ema_alpha, ema_alpha_elapsed,
+        slew_toward,
     };
 
     #[test]

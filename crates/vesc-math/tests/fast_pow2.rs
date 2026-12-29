@@ -1,7 +1,7 @@
 //! Verification for `pow2_neg_quarter` against `f32::powf` across clamping,
 //! normal, and underflow boundaries.
 
-use vescpkg_rs_units::math::pow2_neg_quarter;
+use vesc_math::pow2_neg_quarter;
 
 #[test]
 fn clamps_non_positive_and_extreme_inputs_to_one() {

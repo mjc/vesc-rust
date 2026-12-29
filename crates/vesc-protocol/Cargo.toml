@@ -17,6 +17,7 @@ audio-smoke = []
 control-loop = []
 
 [dependencies]
+vesc-math = { path = "../vesc-math", default-features = false }
 vescpkg-derive = { path = "../vescpkg-derive", optional = true }
 vescpkg-rs-units = { path = "../vescpkg-rs-units", default-features = false }
 

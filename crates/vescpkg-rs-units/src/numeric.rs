@@ -1,30 +1,6 @@
-//! Portable numeric helpers for fixed storage and typed motion.
+//! Portable numeric helpers for typed motion.
 
 use crate::{Angle, AngularVelocity, Frequency, Ratio, SampleRate, VescSeconds};
-
-/// Cursor for replacing the oldest value in a small fixed-size ring.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct FixedRingIndex<const N: usize>(u8);
-
-impl<const N: usize> FixedRingIndex<N> {
-    const VALID_LENGTH: () = assert!(N > 0 && N <= 256);
-
-    /// Replace the current slot, advance with wraparound, and return its old value.
-    pub fn replace_and_advance<T: Copy>(&mut self, values: &mut [T; N], value: T) -> T {
-        let () = Self::VALID_LENGTH;
-        let index = usize::from(self.0);
-        let Some(slot) = values.get_mut(index) else {
-            return value;
-        };
-        let previous = core::mem::replace(slot, value);
-        self.0 = if index.saturating_add(1) == N {
-            0
-        } else {
-            self.0.saturating_add(1)
-        };
-        previous
-    }
-}
 
 /// Fixed-state angular motion tracker with degree-wrap correction.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -131,7 +107,7 @@ impl SlewValue for Angle {
 ///
 /// `step` is expected to be non-negative. The [`SlewValue`] bound keeps this
 /// usable for both primitive `f32` values and [`Angle`] without discarding units.
-/// For signed byte levels and unsigned steps use [`crate::slew_toward_i8`].
+/// For signed byte levels and unsigned steps use `vesc_math::slew_toward_i8`.
 #[must_use]
 pub fn slew_toward<T: SlewValue>(value: T, target: T, step: T) -> T {
     value.slew_toward(target, step)
@@ -176,7 +152,7 @@ pub fn ema_alpha_elapsed(cutoff: Frequency, elapsed: VescSeconds) -> f32 {
 ///
 /// Matches `mjc/bldc` PR #33 (`util/batt_esr.c`): returns `1.0` for
 /// `elapsed / tau >= 10.0`, uses a 4th-order Taylor series for `x < 0.1` to avoid
-/// cancellation, and uses [`crate::math::exp_neg`] otherwise.
+/// cancellation, and uses `vesc_math::exp_neg` otherwise.
 #[must_use]
 pub fn ema_alpha_tau(elapsed: VescSeconds, tau: VescSeconds) -> f32 {
     if !elapsed.is_finite() || !elapsed.is_positive() || !tau.is_finite() || !tau.is_positive() {
@@ -189,7 +165,7 @@ pub fn ema_alpha_tau(elapsed: VescSeconds, tau: VescSeconds) -> f32 {
     if x >= 10.0 {
         return 1.0;
     }
-    crate::math::one_minus_exp_neg(x)
+    vesc_math::one_minus_exp_neg(x)
 }
 
 /// Fixed-state smoothed, rate-limited angle output.

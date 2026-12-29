@@ -293,9 +293,9 @@ pub struct Controller {
     plan: [f32; 4],
 }
 
-// 1 - exp(-x), via `vescpkg_rs_units::math::one_minus_exp_neg`.
+// 1 - exp(-x), via `vesc_math::one_minus_exp_neg`.
 pub(crate) fn relax(x: f32) -> f32 {
-    vescpkg_rs_units::math::one_minus_exp_neg(x)
+    vesc_math::one_minus_exp_neg(x)
 }
 
 fn advance_current_estimate(

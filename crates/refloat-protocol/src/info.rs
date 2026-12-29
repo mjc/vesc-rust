@@ -110,7 +110,7 @@ pub enum InfoReply<'a> {
 /// if a multi-byte response does not match v1 (`3 B`) or v2 (`version == 2`, `>= 58 B`).
 pub fn decode_info_body(after_cmd: &[u8]) -> Result<InfoReply<'_>, DecodeError> {
     if let [version, build, led_type] = *after_cmd {
-        let (major, minor) = vescpkg_rs_units::const_div::div_rem_const_u8::<10>(version);
+        let (major, minor) = vesc_math::div_rem_const_u8::<10>(version);
         return Ok(InfoReply::V1(InfoV1 {
             major,
             minor,

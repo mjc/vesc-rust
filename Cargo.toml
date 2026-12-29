@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/refloat-protocol",
+    "crates/vesc-math",
     "crates/vescpkg-rs-sys",
     "crates/vescpkg-rs-units",
     "crates/vescpkg-build-support",
