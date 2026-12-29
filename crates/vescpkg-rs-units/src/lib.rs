@@ -100,6 +100,7 @@ pub(crate) use macros::{
 };
 
 pub mod battery;
+pub mod const_div;
 pub mod electrical;
 pub mod fixed_point;
 pub mod gnss;
@@ -112,6 +113,7 @@ pub mod temperature;
 pub mod time;
 
 pub use battery::{Charge, DistancePerEnergy, Energy, EnergyPerDistance};
+pub use const_div::{By, DivConst, scale_ratio_floor, scale_ratio_round};
 pub use electrical::{
     Current, DeciampCurrent, FluxLinkage, Inductance, MagneticFluxDensity, Power, Resistance,
     Voltage,
