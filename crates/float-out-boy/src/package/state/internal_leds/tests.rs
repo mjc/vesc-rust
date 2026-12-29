@@ -46,10 +46,37 @@ fn step_owner(
     firmware: &FirmwareTest,
     ticks: u32,
     current_time: f32,
-) {
+) -> bool {
     let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(ticks));
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), current_time, |_| {});
+    if !snapshot.needs_publication(&outcome) {
+        return false;
+    }
     state.finish_internal_led_step(outcome);
+    true
+}
+
+#[test]
+fn only_led_setup_and_driver_changes_need_a_second_lock() {
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::default();
+    let mut owner = FloatOutBoyInternalLedOwner::new();
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
+    state.request_internal_led_refresh();
+    assert!(step_owner(&mut state, &mut owner, &firmware, 0, 0.0));
+    assert!(state.internal_leds_capable());
+    assert!(!step_owner(&mut state, &mut owner, &firmware, 340, 0.034));
+    state.mark_internal_led_effects_dirty();
+    assert!(!step_owner(&mut state, &mut owner, &firmware, 680, 0.068));
+
+    // A failed driver must still be reported without a hardware request.
+    owner = FloatOutBoyInternalLedOwner::new();
+    assert!(step_owner(&mut state, &mut owner, &firmware, 1_020, 0.102));
+    assert!(!state.internal_leds_capable());
+    assert!(!step_owner(&mut state, &mut owner, &firmware, 1_360, 0.136));
+    state.request_internal_led_refresh();
+    assert!(step_owner(&mut state, &mut owner, &firmware, 1_700, 0.170));
+    assert!(state.internal_leds_capable());
 }
 
 #[test]

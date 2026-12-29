@@ -102,10 +102,8 @@ pub(in crate::package) use packet_response::{
     reply_info_snapshot, reply_legacy_realtime_data, reply_realtime_data, reply_realtime_data_ids,
     reply_realtime_selected,
 };
-pub(in crate::package) use remote_control::ControllerInputSnapshot;
-#[cfg(test)]
-pub(in crate::package) use remote_control::ControllerInputSource;
 use remote_control::RemoteControlState;
+pub(in crate::package) use remote_control::{ControllerInputSnapshot, ControllerInputSource};
 use reverse_stop::ReverseStop;
 use ride_modifiers::{RideModifierInput, RideModifierState};
 use transition::{

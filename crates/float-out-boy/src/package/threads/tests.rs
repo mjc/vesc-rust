@@ -25,6 +25,42 @@ fn float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas() {
 }
 
 #[test]
+fn main_worker_follows_input_changes_without_reusing_the_last_sample() {
+    use crate::config::FloatOutBoyConfigImage;
+    let firmware = FirmwareTest::new();
+    firmware.set_remote_input(
+        JoystickY::new(SignedRatio::from_ratio_const(1.0)),
+        VescSeconds::ZERO,
+    );
+    firmware.set_ppm_input(
+        PpmInput::new(SignedRatio::from_ratio_const(-1.0)),
+        VescSeconds::ZERO,
+    );
+    let package = firmware
+        .start_package::<crate::FloatOutBoyPackage>()
+        .unwrap();
+    let mut worker = package.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    for (source, expected) in [(1, 1.0), (0, 0.0), (2, -1.0), (0, 0.0)] {
+        let mut config = FloatOutBoyConfigImage::defaults();
+        let mut editor = config.editor();
+        assert!(editor.set(
+            FloatOutBoyConfigImage::INPUT_TILT_REMOTE_TYPE_FIELD,
+            WireByte::new(source)
+        ));
+        assert!(editor.set(FloatOutBoyConfigImage::INPUT_TILT_INVERT_FIELD, false));
+        package
+            .with_state_mut(|state| state.replace_serialized_config_for_test(&config))
+            .unwrap();
+        firmware.advance_us(2_000);
+        assert!(worker.step().is_some());
+        let input = package
+            .with_state(FloatOutBoyPackageState::remote_input_for_test)
+            .unwrap();
+        assert_f32_eq!(input.as_ratio(), expected);
+    }
+}
+
+#[test]
 fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_sampling() {
     let firmware = FirmwareTest::new();
     firmware.set_imu_ready(true);
@@ -36,11 +72,7 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     ));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.initialize_imu_timeout(sampled_at);
-    let input = crate::package::state::ControllerInputSnapshot::sample(
-        crate::package::state::ControllerInputSource::Disabled,
-        firmware.inputs(),
-        || firmware.clock().high_res_now(),
-    );
+    let input = super::ControllerInputSnapshot::DISABLED;
 
     let committed_at = SystemInstant::from_ticks(1_001);
     firmware.set_clock_ticks(committed_at.as_ticks());
@@ -49,19 +81,14 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     super::prepare_main_thread_state_tick(
         &mut state,
-        &super::MainThreadStateTickInputs {
-            input,
-            telemetry: &telemetry_snapshot,
-            imu: &firmware.imu(),
-            motor: &firmware.motor(),
-            footpads: (
-                AdcVoltage::new(Voltage::ZERO),
-                AdcVoltage::new(Voltage::ZERO),
-            ),
-            elapsed: VescSeconds::from_seconds(0.002),
-        },
-        || firmware.clock().now(),
-        || firmware.clock().high_res_elapsed_since(input.sampled_at()),
+        *firmware.firmware(),
+        input,
+        &telemetry_snapshot,
+        (
+            AdcVoltage::new(Voltage::ZERO),
+            AdcVoltage::new(Voltage::ZERO),
+        ),
+        VescSeconds::from_seconds(0.002),
     );
 
     assert_eq!(
@@ -200,32 +227,23 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     ));
     let mut state = FloatOutBoyPackageState::new(payloads);
     state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
-    let input = crate::package::state::ControllerInputSnapshot::sample(
-        crate::package::state::ControllerInputSource::Disabled,
-        firmware.inputs(),
-        || firmware.clock().high_res_now(),
-    );
+    let input = super::ControllerInputSnapshot::DISABLED;
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
 
     let outcome = super::prepare_main_thread_state_tick(
         &mut state,
-        &super::MainThreadStateTickInputs {
-            input,
-            telemetry: &telemetry_snapshot,
-            imu: &firmware.imu(),
-            motor: &firmware.motor(),
-            footpads: (
-                AdcVoltage::new(Voltage::from_volts(2.5)),
-                AdcVoltage::new(Voltage::from_volts(2.5)),
-            ),
-            elapsed: VescSeconds::from_seconds(0.002),
-        },
-        || firmware.clock().now(),
-        || firmware.clock().high_res_elapsed_since(input.sampled_at()),
+        *firmware.firmware(),
+        input,
+        &telemetry_snapshot,
+        (
+            AdcVoltage::new(Voltage::from_volts(2.5)),
+            AdcVoltage::new(Voltage::from_volts(2.5)),
+        ),
+        VescSeconds::from_seconds(0.002),
     );
 
     assert_eq!(firmware.foc_tone_command_count(), 0);
-    let super::MainThreadTickOutcome::Finished(_, Some(command)) = outcome else {
+    let (super::MainThreadTickOutcome::Finished(_), Some(command)) = outcome else {
         panic!("expected finished tick with deferred haptic audio command");
     };
     command.apply(firmware.audio());
@@ -245,30 +263,21 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
-    let input = crate::package::state::ControllerInputSnapshot::sample(
-        crate::package::state::ControllerInputSource::Disabled,
-        firmware.inputs(),
-        || firmware.clock().high_res_now(),
-    );
+    let input = super::ControllerInputSnapshot::DISABLED;
 
     // Simulate an intervening roll beyond startup tolerance before the tick enters the lock.
     firmware.set_imu_attitude(Angle::from_degrees(80.0), Angle::ZERO, Angle::ZERO);
 
     super::prepare_main_thread_state_tick(
         &mut state,
-        &super::MainThreadStateTickInputs {
-            input,
-            telemetry: &telemetry_snapshot,
-            imu: &firmware.imu(),
-            motor: &firmware.motor(),
-            footpads: (
-                AdcVoltage::new(Voltage::from_volts(2.5)),
-                AdcVoltage::new(Voltage::from_volts(2.5)),
-            ),
-            elapsed: VescSeconds::from_seconds(0.002),
-        },
-        || firmware.clock().now(),
-        || firmware.clock().high_res_elapsed_since(input.sampled_at()),
+        *firmware.firmware(),
+        input,
+        &telemetry_snapshot,
+        (
+            AdcVoltage::new(Voltage::from_volts(2.5)),
+            AdcVoltage::new(Voltage::from_volts(2.5)),
+        ),
+        VescSeconds::from_seconds(0.002),
     );
 
     assert_eq!(

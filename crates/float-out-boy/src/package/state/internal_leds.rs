@@ -60,8 +60,8 @@ pub(super) struct InternalLedSharedState {
     pending_confirmation: Option<SystemInstant>,
     confirmation_cooldown: ConfirmationCooldown,
     pending_update: PendingLedUpdate,
-    setup_complete: bool,
-    operational: bool,
+    // Unknown until the worker has completed the latest hardware request.
+    operational: Option<bool>,
     driver_uses_b6: bool,
 }
 
@@ -77,6 +77,7 @@ enum LedCommand {
 /// Snapshot taken under the state lock and rendered outside it by `FloatOutBoyAuxWorker`.
 pub(in crate::package) struct InternalLedStepSnapshot {
     command: LedCommand,
+    operational: Option<bool>,
     confirmation: Option<SystemInstant>,
     ride_state: crate::protocol::FloatOutBoyRideState,
     footpad: crate::protocol::FloatOutBoyFootpadState,
@@ -84,6 +85,14 @@ pub(in crate::package) struct InternalLedStepSnapshot {
     duty_cycle: f32,
     motor_saturation: f32,
     battery_saturation: f32,
+}
+
+impl InternalLedStepSnapshot {
+    pub(in crate::package) fn needs_publication(&self, outcome: &InternalLedStepOutcome) -> bool {
+        // Only a hardware refresh can change pins or need a retry. It always
+        // clears the published status, even when replacing a working strip.
+        self.operational != Some(outcome.operational)
+    }
 }
 
 /// Status and retry metadata published back after an unlocked LED step.
@@ -262,8 +271,8 @@ impl FloatOutBoyPackageState {
         }
         // The AppUI can query Info only once, before the first aux tick. Use
         // wiring viability until setup finishes, then honor actual open failures.
-        if self.internal_leds.setup_complete {
-            return self.internal_leds.operational;
+        if let Some(operational) = self.internal_leds.operational {
+            return operational;
         }
         self.serialized_config
             .led_configs()
@@ -273,7 +282,7 @@ impl FloatOutBoyPackageState {
     }
 
     pub(super) fn request_internal_led_refresh(&mut self) {
-        self.internal_leds.setup_complete = false;
+        self.internal_leds.operational = None;
         self.internal_leds.pending_update = PendingLedUpdate::Refresh;
     }
 
@@ -336,6 +345,7 @@ impl FloatOutBoyPackageState {
         let (motor_saturation, battery_saturation) = self.current_saturations();
         InternalLedStepSnapshot {
             command,
+            operational: self.internal_leds.operational,
             confirmation,
             ride_state: self.all_data_payloads.ride_state(),
             footpad: self.all_data_payloads.footpad().state(),
@@ -347,7 +357,6 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn finish_internal_led_step(&mut self, outcome: InternalLedStepOutcome) {
-        self.internal_leds.operational = outcome.operational;
         self.internal_leds.driver_uses_b6 = outcome.driver_uses_b6;
         if outcome.retry_refresh {
             self.request_internal_led_refresh();
@@ -355,13 +364,13 @@ impl FloatOutBoyPackageState {
                 self.internal_leds.pending_confirmation = outcome.confirmation;
             }
         } else if self.internal_leds.pending_update != PendingLedUpdate::Refresh {
-            self.internal_leds.setup_complete = true;
+            self.internal_leds.operational = Some(outcome.operational);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn internal_leds_operational(&self) -> bool {
-        self.internal_leds.operational
+        self.internal_leds.operational == Some(true)
     }
 
     #[cfg(test)]

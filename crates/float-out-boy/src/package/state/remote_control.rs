@@ -24,28 +24,23 @@ pub(in crate::package) enum ControllerInputSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum ControllerInputState {
-    Disconnected {
-        source: ControllerInputSource,
-    },
-    Connected {
-        source: ControllerInputSource,
-        raw: SignedRatio,
-        age_at_sample: VescSeconds,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) struct ControllerInputSnapshot {
-    state: ControllerInputState,
+    source: ControllerInputSource,
+    observed: Option<(SignedRatio, VescSeconds)>,
     sampled_at: HighResInstant,
 }
 
 impl ControllerInputSnapshot {
+    pub(in crate::package) const DISABLED: Self = Self {
+        source: ControllerInputSource::Disabled,
+        observed: None,
+        sampled_at: HighResInstant::from_ticks(0),
+    };
+
     pub(in crate::package) fn sample(
         source: ControllerInputSource,
         inputs: FirmwareInputs,
-        sampled_at: impl FnMut() -> HighResInstant,
+        sampled_at: impl FnOnce() -> HighResInstant,
     ) -> Self {
         Self::sample_with(
             source,
@@ -66,8 +61,8 @@ impl ControllerInputSnapshot {
 
     pub(super) fn sample_with(
         source: ControllerInputSource,
-        mut read_input: impl FnMut() -> Option<(SignedRatio, VescSeconds)>,
-        mut sampled_at: impl FnMut() -> HighResInstant,
+        read_input: impl FnOnce() -> Option<(SignedRatio, VescSeconds)>,
+        sampled_at: impl FnOnce() -> HighResInstant,
     ) -> Self {
         // Anchor before the firmware age read. At long uptimes the system
         // timestamp may be derived from f32 seconds and stay unchanged over
@@ -79,30 +74,18 @@ impl ControllerInputSnapshot {
             read_input().filter(|(_, age)| *age < REMOTE_INPUT_TIMEOUT)
         };
 
-        let state = match observed {
-            Some((raw, age_at_sample)) => ControllerInputState::Connected {
-                source,
-                raw,
-                age_at_sample,
-            },
-            None => ControllerInputState::Disconnected { source },
-        };
-        Self { state, sampled_at }
+        Self {
+            source,
+            observed,
+            sampled_at,
+        }
     }
 
     pub(super) fn raw_at(self, elapsed_since_sample: VescSeconds) -> Option<SignedRatio> {
-        let (source, raw, age) = match self.state {
-            ControllerInputState::Disconnected { .. } => return None,
-            ControllerInputState::Connected {
-                source,
-                raw,
-                age_at_sample,
-                ..
-            } => (source, raw, age_at_sample),
-        };
+        let (raw, age) = self.observed?;
         // `servodec_get_time_since_update()` reports whole milliseconds, so
         // the actual PPM age can approach one millisecond beyond its value.
-        let age_uncertainty = if source == ControllerInputSource::Ppm {
+        let age_uncertainty = if self.source == ControllerInputSource::Ppm {
             PPM_AGE_TRUNCATION.as_seconds()
         } else {
             0.0
@@ -127,11 +110,8 @@ impl ControllerInputSnapshot {
         self.sampled_at
     }
 
-    pub(super) const fn source(self) -> ControllerInputSource {
-        match self.state {
-            ControllerInputState::Disconnected { source }
-            | ControllerInputState::Connected { source, .. } => source,
-        }
+    pub(in crate::package) const fn source(self) -> ControllerInputSource {
+        self.source
     }
 }
 

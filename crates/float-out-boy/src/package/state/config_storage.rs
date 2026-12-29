@@ -325,13 +325,8 @@ impl FloatOutBoyPackageState {
         &mut self,
         now: SystemInstant,
     ) -> Option<(FloatOutBoyConfigImage, WriteToken)> {
-        let can_begin = self.config_can_persist_now(now);
         self.request_active_config_persistence();
-        if can_begin {
-            self.deferred_config_persistence.begin_pending()
-        } else {
-            None
-        }
+        self.begin_deferred_config_persistence(now)
     }
 
     pub(in crate::package) fn begin_pending_config_write(
