@@ -2,8 +2,8 @@
 
 use vesc_protocol::seal_short_frame;
 use vesc_protocol::telemetry::{
-    COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST, ImuRollPitch, decode_imu_roll_pitch, decode_values,
-    radians_bits_to_degrees,
+    COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST, IMU_ROLL_PITCH_REQUEST_FRAME, ImuRollPitch,
+    VALUES_REQUEST_FRAME, decode_imu_roll_pitch, decode_values, radians_bits_to_degrees,
 };
 
 #[test]
@@ -11,10 +11,12 @@ fn request_payloads_seal_to_known_frames() {
     let mut values = [0, 0, COMM_GET_VALUES, 0, 0, 0];
     assert!(seal_short_frame(&mut values));
     assert_eq!(values, [2, 1, 4, 0x40, 0x84, 3]);
+    assert_eq!(VALUES_REQUEST_FRAME, values);
     let [cmd, hi, lo] = IMU_ROLL_PITCH_REQUEST;
     let mut imu = [0, 0, cmd, hi, lo, 0, 0, 0];
     assert!(seal_short_frame(&mut imu));
     assert_eq!(imu, [2, 3, 65, 0, 3, 0x1a, 0xfe, 3]);
+    assert_eq!(IMU_ROLL_PITCH_REQUEST_FRAME, imu);
 }
 
 const VALUES: [u8; 54] = [

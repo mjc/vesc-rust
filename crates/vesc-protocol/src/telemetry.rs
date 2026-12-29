@@ -1,6 +1,6 @@
 //! Standard VESC telemetry payloads, including the command byte but excluding UART framing.
 
-use crate::{BeReader, parse_short_frame};
+use crate::{BeReader, parse_short_frame, seal_short_frame};
 
 /// Single-byte request for the standard, non-selective values reply.
 pub const COMM_GET_VALUES: u8 = 4;
@@ -16,6 +16,19 @@ pub const IMU_MASK_ROLL_PITCH: u16 = IMU_MASK_ROLL | IMU_MASK_PITCH;
 pub const IMU_ROLL_PITCH_REQUEST: [u8; 3] = {
     let [hi, lo] = IMU_MASK_ROLL_PITCH.to_be_bytes();
     [COMM_GET_IMU_DATA, hi, lo]
+};
+/// Pre-sealed short UART frame requesting `COMM_GET_VALUES` (`[2, 1, 4, 0x40, 0x84, 3]`).
+pub const VALUES_REQUEST_FRAME: [u8; 6] = {
+    let mut frame = [0, 0, COMM_GET_VALUES, 0, 0, 0];
+    let _ = seal_short_frame(&mut frame);
+    frame
+};
+/// Pre-sealed short UART frame requesting roll and pitch (`[2, 3, 65, 0, 3, 0x1a, 0xfe, 3]`).
+pub const IMU_ROLL_PITCH_REQUEST_FRAME: [u8; 8] = {
+    let [cmd, hi, lo] = IMU_ROLL_PITCH_REQUEST;
+    let mut frame = [0, 0, cmd, hi, lo, 0, 0, 0];
+    let _ = seal_short_frame(&mut frame);
+    frame
 };
 
 /// The first 54 bytes of a `COMM_GET_VALUES` reply, in integer wire units.
