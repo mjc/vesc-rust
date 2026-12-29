@@ -646,7 +646,7 @@ pub use runtime::{
 pub use sample_rate_tracker::{
     SampleRateTracker, SampleRateTrackingPolicy, SampleRateTrackingPolicyError,
 };
-pub use sync::{FirmwareMutex, FirmwareSemaphore, SemaphoreWaitOutcome};
+pub use sync::{AtomicBitmask, AtomicFlag, FirmwareMutex, FirmwareSemaphore, SemaphoreWaitOutcome};
 pub use terminal::{
     StatefulTerminalHandler, StatefulTerminalRegistration, Terminal, TerminalArgs, TerminalError,
     TerminalHandler, TerminalRegistration,
