@@ -62,9 +62,9 @@ the internal realtime and recorder commands. Legacy realtime and all-data
 commands remain available for existing clients.
 
 See the [app-data protocol](../../docs/float-out-boy-protocol.md) for client
-wire formats and the
-[architecture reference](../../docs/float-out-boy-architecture.md) for
-maintainer-facing control, timing, and persistence boundaries.
+wire formats. The [architecture guide](../../docs/float-out-boy-architecture.md)
+and [interactive diagrams](../../docs/float-out-boy-architecture.html) trace
+control, timing and persistence. Open the HTML file locally to explore it.
 
 ## Layout
 

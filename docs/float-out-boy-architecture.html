@@ -1,0 +1,2063 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Float Out Boy · Runtime maps</title>
+    <style>
+      :root {
+        --background: #191827;
+        --foreground: #f0eef7;
+        --muted-foreground: #b5b2c6;
+        --border: #48455b;
+        --card: #222033;
+        --chart-1: #aa91ff;
+        --chart-2: #45d7c6;
+        --chart-3: #ffc662;
+        --chart-4: #de9bff;
+        --secondary: #322f49;
+        --radius: 9px;
+        --ring: var(--chart-2);
+        --font-sans: system-ui, sans-serif;
+        --font-mono: ui-monospace, monospace;
+        color-scheme: dark;
+        background: var(--background);
+      }
+      body {
+        max-width: 780px;
+        margin: 18px auto !important;
+        padding: 12px;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: var(--foreground);
+        font: 14px/1.45 var(--font-sans);
+        --ink: var(--foreground);
+        --fade: var(--muted-foreground);
+        --a: var(--chart-1);
+        --b: var(--chart-2);
+        --c: var(--chart-3);
+        --d: var(--chart-4);
+        --line: var(--border);
+        --bg: var(--background);
+        --panel: var(--card);
+      }
+      nav {
+        display: flex;
+        flex-wrap: wrap;
+        border-bottom: 1px solid var(--line);
+        gap: 4px;
+      }
+      button,
+      select {
+        font: inherit;
+        font-weight: 540;
+        color: inherit;
+        cursor: pointer;
+        background: transparent;
+        border: 0;
+        border-radius: 6px;
+        padding: 7px 10px;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      g:focus-visible rect {
+        outline: 2px solid var(--ring);
+        outline-offset: 1px;
+      }
+      nav button {
+        font-size: 13px;
+        padding: 8px 9px;
+        border-radius: 0;
+        border-bottom: 2px solid transparent;
+        color: var(--fade);
+      }
+      button:hover,
+      select:hover {
+        background: var(--secondary);
+      }
+      nav button[aria-pressed="true"] {
+        border-bottom-color: var(--a);
+        color: var(--ink);
+        font-weight: 650;
+      }
+      button.active {
+        background: var(--secondary);
+      }
+      select {
+        min-width: 0;
+        max-width: 100%;
+        border: 1px solid var(--line);
+        background: var(--panel);
+        font-size: 13px;
+      }
+      h2 {
+        font-size: 19px;
+        letter-spacing: -0.45px;
+        line-height: 1.24;
+        margin: 14px 0 4px;
+      }
+      h3 {
+        font-size: 15px;
+        margin: 0 0 6px;
+      }
+      p {
+        margin: 3px 0 8px;
+      }
+      .muted,
+      small {
+        color: var(--fade);
+        font-size: 12px;
+      }
+      .lede {
+        color: var(--fade);
+        margin: 5px 0 12px;
+        font-size: 13px;
+      }
+      svg {
+        display: block;
+        width: 100%;
+        overflow: visible;
+      }
+      svg text {
+        fill: var(--ink);
+        font-family: var(--font-sans);
+      }
+      svg .small {
+        font-size: 12px;
+        fill: var(--fade);
+      }
+      svg .key {
+        font-size: 10.8px;
+        font-weight: 650;
+        letter-spacing: 1.1px;
+        fill: var(--color);
+      }
+      svg .bold {
+        font-size: 15px;
+        font-weight: 650;
+      }
+      svg .node rect {
+        stroke: color-mix(in srgb, var(--color) 56%, var(--line));
+        fill: color-mix(in srgb, var(--color) 6%, var(--panel));
+      }
+      svg .node:hover rect,
+      svg .node.on rect {
+        stroke: var(--color);
+        stroke-width: 2;
+        fill: color-mix(in srgb, var(--color) 13%, var(--panel));
+      }
+      svg .node {
+        cursor: pointer;
+      }
+      svg .link {
+        font-size: 12px;
+        paint-order: stroke;
+        stroke: var(--bg);
+        stroke-width: 6px;
+        stroke-linejoin: round;
+        fill: var(--fade);
+      }
+      .note {
+        border-left: 3px solid var(--color, var(--a));
+        background: color-mix(in srgb, var(--color, var(--a)) 6%, transparent);
+        padding: 13px 16px;
+        margin: 11px 0 6px;
+        border-radius: 0 var(--radius) var(--radius) 0;
+      }
+      .note p {
+        margin: 3px 0;
+        font-size: 13px;
+      }
+      .path {
+        font: 11.5px/1.5 var(--font-mono);
+        overflow-wrap: anywhere;
+        color: var(--fade);
+        margin-top: 6px;
+      }
+      .toolbar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 12px 0;
+      }
+      .toolbar button {
+        font-size: 13px;
+        border: 1px solid var(--line);
+      }
+      .toolbar label {
+        font-size: 12px;
+        color: var(--fade);
+      }
+      .legend {
+        display: flex;
+        gap: 7px 13px;
+        align-items: center;
+        flex-wrap: wrap;
+        font-size: 12px;
+        color: var(--fade);
+      }
+      .legend span {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .legend i {
+        height: 8px;
+        width: 8px;
+        border-radius: 50%;
+        background: var(--color);
+      }
+      .cols {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 16px;
+        margin-top: 15px;
+      }
+      .flow {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        position: relative;
+      }
+      .step {
+        border-radius: var(--radius);
+        padding: 12px 14px;
+        border: 1px solid var(--line);
+        font-size: 13px;
+        line-height: 1.35;
+      }
+      .step strong {
+        display: block;
+        font-size: 14px;
+        margin-bottom: 3px;
+      }
+      .step em {
+        font-style: normal;
+        color: var(--fade);
+        font-size: 12px;
+      }
+      .step.mark {
+        border-color: color-mix(in srgb, var(--color) 50%, var(--line));
+        background: color-mix(in srgb, var(--color) 8%, transparent);
+      }
+      .cap {
+        font: 600 11px/1.3 var(--font-mono);
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--color);
+        margin-bottom: 9px;
+      }
+      .arrow {
+        color: var(--fade);
+        display: flex;
+        justify-content: center;
+        font-size: 17px;
+        line-height: 1.3;
+      }
+      .actors {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        margin-top: 15px;
+        gap: 4px;
+      }
+      .actors b {
+        text-align: center;
+        background: var(--secondary);
+        font-size: 12px;
+        line-height: 1.3;
+        padding: 8px 2px;
+        border-radius: 4px;
+        display: grid;
+        place-items: center;
+      }
+      .sequence {
+        position: relative;
+        padding: 4px 0 11px;
+      }
+      .sequence:before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(
+            to right,
+            transparent calc(50% - 0.5px),
+            var(--line) calc(50% - 0.5px),
+            var(--line) calc(50% + 0.5px),
+            transparent calc(50% + 0.5px)
+          )
+          0 0/25% 100%;
+        pointer-events: none;
+      }
+      .event {
+        display: block;
+        width: 100%;
+        position: relative;
+        height: 49px;
+        padding: 0;
+        border: 0;
+      }
+      .event .label {
+        position: absolute;
+        top: 5px;
+        left: var(--x);
+        transform: translateX(-50%);
+        font-weight: 500;
+        white-space: nowrap;
+        background: var(--bg);
+        padding: 1px 5px;
+        max-width: 96%;
+        font-size: 12px;
+      }
+      .event .wire {
+        position: absolute;
+        bottom: 10px;
+        left: var(--l);
+        width: var(--w);
+        height: 1.6px;
+        background: var(--color);
+      }
+      .event .wire:after {
+        content: "";
+        border: solid var(--color);
+        border-width: 0 2px 2px 0;
+        padding: 3px;
+        position: absolute;
+        right: 0;
+        top: -3px;
+        transform: rotate(-45deg);
+      }
+      .event.reverse .wire:after {
+        left: 0;
+        right: auto;
+        transform: rotate(135deg);
+      }
+      .event .n {
+        font: 600 11px var(--font-mono);
+        color: var(--color);
+        padding-right: 5px;
+      }
+      .event[aria-pressed="true"] {
+        background: color-mix(in srgb, var(--color) 9%, transparent);
+      }
+      .event[aria-pressed="true"] .label {
+        font-weight: 700;
+      }
+      .event[aria-pressed="true"] .wire {
+        height: 2.5px;
+      }
+      .footer {
+        margin: 13px 0 2px;
+        border-top: 1px solid var(--line);
+        padding-top: 8px;
+        font-size: 11.5px;
+        color: var(--fade);
+      }
+      .mini {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+      }
+      .mini div {
+        border-top: 1px solid var(--line);
+        padding-top: 9px;
+        font-size: 13px;
+      }
+      .mini b {
+        display: block;
+        margin-bottom: 4px;
+      }
+      .mini p {
+        font-size: 12px;
+        margin: 0;
+        color: var(--fade);
+      }
+      .index {
+        font: 11px var(--font-mono);
+        color: var(--fade);
+        margin-left: auto;
+      }
+      .flex {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .flex button {
+        padding: 3px 10px;
+        border: 1px solid var(--line);
+      }
+      @media (max-width: 520px) {
+        nav button {
+          font-size: 12px;
+          padding: 7px 6px;
+        }
+        h2 {
+          font-size: 17px;
+        }
+        .cols {
+          gap: 8px;
+        }
+        .step {
+          padding: 10px 8px;
+          font-size: 12px;
+        }
+        .step strong {
+          font-size: 13px;
+        }
+        .cap {
+          font-size: 10px;
+        }
+        .event .label {
+          font-size: 11px;
+        }
+        .actors b {
+          font-size: 11px;
+        }
+        .note {
+          padding: 12px;
+        }
+        .mini {
+          gap: 9px;
+        }
+        .toolbar {
+          gap: 5px;
+        }
+        .toolbar button {
+          font-size: 12px;
+          padding: 6px 8px;
+        }
+        .path {
+          font-size: 11px;
+        }
+        .index {
+          display: none;
+        }
+      }
+      @media (max-width: 650px) {
+        nav {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 0;
+        }
+        nav button {
+          padding: 7px 2px;
+          font-size: 12px;
+        }
+      }
+      .files {
+        margin-top: 10px;
+        overflow-wrap: anywhere;
+        font: 12px/1.7 var(--font-mono);
+      }
+      .files div {
+        border-top: 1px solid var(--line);
+        padding: 4px 0;
+      }
+      .files small {
+        float: right;
+        font: 11px/1.7 var(--font-sans);
+        margin-left: 5px;
+      }
+      .files summary {
+        font: 13px var(--font-sans);
+        cursor: pointer;
+        padding: 10px 0;
+      }
+      svg .bold {
+        letter-spacing: -0.25px;
+      }
+      .chain > div:not(.down) {
+        display: grid;
+        grid-template-columns: 31% 1fr;
+        align-items: center;
+        background: color-mix(in srgb, var(--color) 6%, transparent);
+        border: 1px solid color-mix(in srgb, var(--color) 45%, var(--line));
+        border-radius: var(--radius);
+        padding: 10px 15px;
+        gap: 6px;
+        font-size: 13px;
+      }
+      .chain strong {
+        color: var(--color);
+      }
+      .down {
+        color: var(--fade);
+        line-height: 20px;
+        text-align: center;
+      }
+      .files {
+        max-height: 295px;
+        overflow: auto;
+      }
+      .files summary {
+        position: sticky;
+        top: 0;
+        background: var(--background);
+      }
+      @media (max-width: 495px) {
+        .chain > div:not(.down) {
+          grid-template-columns: 34% 1fr;
+          padding: 8px;
+          font-size: 12px;
+        }
+        .files small {
+          float: none;
+          display: block;
+          margin-left: 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <nav id="nav" aria-label="Diagrams"></nav>
+    <main id="body"></main>
+    <div class="footer">
+      Float Out Boy · Source walkthrough · Arrows show data or control flow. Timing is schematic.
+    </div>
+    <script>
+      const $ = (id) => document.getElementById(id),
+        names = [
+          "System",
+          "Runtime",
+          "Ride states",
+          "Timing & locks",
+          "Before & after",
+          "Owners & files",
+        ],
+        colors = ["var(--a)", "var(--b)", "var(--c)", "var(--d)", "var(--fade)"];
+      let tab = 0,
+        sel = 2,
+        flow = 0,
+        seq = 0,
+        tick = 0,
+        phase = 2;
+      const title = (h, p) => "<h2>" + h + "</h2><div class=lede>" + p + "</div>";
+      const note = (h, t, p, c = 0) =>
+        '<div class=note style="--color:' +
+        colors[c] +
+        '"><h3>' +
+        h +
+        "</h3><p>" +
+        t +
+        "</p>" +
+        (p ? "<div class=path>" + p + "</div>" : "") +
+        "</div>";
+      const legend = (ls) =>
+        "<div class=legend>" +
+        ls.map(([i, t]) => '<span><i style="--color:' + colors[i] + '"></i>' + t + "</span>").join("") +
+        "</div>";
+      const defs =
+        "<defs>" +
+        colors
+          .map(
+            (c, i) =>
+              '<marker id="m' +
+              i +
+              '" markerWidth="7" markerHeight="7" refX="6.2" refY="3.5" orient="auto-start-reverse"><path d="M0 0L7 3.5L0 7Z" fill="' +
+              c +
+              '"/></marker>',
+          )
+          .join("") +
+        "</defs>";
+      function arrow(d, i = 4, two = false, dash = false) {
+        return (
+          '<path d="' +
+          d +
+          '" stroke="' +
+          colors[i] +
+          '" stroke-width="1.5" fill="none" marker-end="url(#m' +
+          i +
+          ')" ' +
+          (two ? 'marker-start="url(#m' + i + ')"' : "") +
+          (dash ? ' stroke-dasharray="5 4"' : "") +
+          "/>"
+        );
+      }
+      const label = (x, y, t, cl = "link", a = "middle") =>
+        '<text x="' + x + '" y="' + y + '" text-anchor="' + a + '" class="' + cl + '">' + t + "</text>";
+      function box(x, y, w, h, c, k, b, t, n, focus) {
+        let mid = x + w / 2;
+        return (
+          '<g role="button" tabindex="0" aria-label="' +
+          b +
+          '" aria-pressed="' +
+          (focus === n) +
+          '" data-pick="' +
+          n +
+          '" style="--color:' +
+          colors[c] +
+          '" class="node ' +
+          (focus === n ? "on" : "") +
+          '"><rect x="' +
+          x +
+          '" y="' +
+          y +
+          '" width="' +
+          w +
+          '" height="' +
+          h +
+          '" rx="8"/>' +
+          label(mid, y + 18, k, "key") +
+          label(mid, y + 39, b, "bold") +
+          (t ? label(mid, y + 57, t, "small") : "") +
+          "</g>"
+        );
+      }
+      function svg(w, h, g, desc) {
+        return (
+          '<svg viewBox="0 0 ' +
+          w +
+          " " +
+          h +
+          '" role="group" aria-label="' +
+          desc +
+          '">' +
+          defs +
+          g +
+          "</svg>"
+        );
+      }
+      function bind(pick) {
+        document.querySelectorAll("[data-pick]").forEach((x) => {
+          x.onclick = () => pick(+x.dataset.pick);
+          x.onkeydown = (e) => {
+            if (["Enter", " "].includes(e.key)) {
+              e.preventDefault();
+              pick(+x.dataset.pick);
+              document.querySelector('[data-pick="' + x.dataset.pick + '"]').focus();
+            }
+          };
+        });
+      }
+
+      const components = [
+        [
+          "Main worker · where ride decisions happen",
+          "Reads footpads, remote input, motor measurements and IMU attitude. Checks engagement and faults. Combines centering, pushback, terrain response, braking and remote tilt into the target angle. Advances beeper and haptics.",
+          "threads.rs → state.rs → imu_runtime.rs → ride_modifiers.rs",
+          0,
+        ],
+        [
+          "IMU callback · where torque becomes current",
+          "Rejects stale samples. For a running board, filters attitude and compares pitch to the latest target. PID and booster torque feed a current request. The motor output code applies limits, then the callback offers a sample to the recorder.",
+          "imu_callback.rs → state.rs → balance/step.rs → motor_control.rs",
+          1,
+        ],
+        [
+          "Shared package state · one SDK lock",
+          "Main writes the target angles into all_data_payloads. The IMU callback reads them and publishes attitude and balance current. Main also updates the attitude fields during ride decisions. App queries copy from that same typed object. The lock protects access while each caller runs on its own clock.",
+          "FloatOutBoyPackageState → all_data_payloads · serialized_config · balance_loop · data_recorder",
+          3,
+        ],
+        [
+          "Commands · entry points that can change the board",
+          "QML reads telemetry, edits settings and changes modes. The CLI only logs command 31. Other clients can send tuning packets. The custom configuration callback can apply an image in RAM and defer its EEPROM write. The external light controller also communicates over app data. Lisp sends battery samples through a separate extension.",
+          "callbacks.rs · custom_config.rs · extensions.rs · lcm.rs",
+          2,
+        ],
+        [
+          "Auxiliary worker · owns the strip and its schedule",
+          "Takes a short snapshot under the lock. Renders the LED frame and updates DMA after releasing the lock. Maintains the backup distance, retry time and motor settings refresh clock. It checks ride state before a backup and publishes fresh motor settings for control.",
+          "threads.rs → internal_leds.rs → driver.rs",
+          0,
+        ],
+        [
+          "Motor output · one policy with two callers",
+          "The IMU callback normally applies the current request. If accepted samples stop for over 100 ms, main can leave Running and apply the idle policy without waiting for another callback. That policy can command braking, parking duty or zero current.",
+          "state.rs → apply_motor_control → motor_control.rs",
+          1,
+        ],
+        [
+          "Clients of the native package",
+          "VESC Tool runs the QML interface. A companion CLI can request data. The Lisp loader starts the native Rust package and can poll the battery management system every 200 ms. The SDK connects the package to VESC services.",
+          "package/code.lisp · bms.lisp · ui.qml · cli",
+          4,
+        ],
+        [
+          "Physical outputs and storage",
+          "The auxiliary worker owns the internal strip renderer and DMA driver. The main worker handles beeper and haptic output. Custom settings and deferred saves use EEPROM. Backups use the firmware backup operation.",
+          "internal_leds/driver.rs · threads.rs · config_storage.rs",
+          4,
+        ],
+      ];
+      function arch() {
+        const w = Math.max(344, Math.min($("body").clientWidth, 770)),
+          x = w / 2,
+          l = x / 2,
+          r = w - l,
+          b = x - 10,
+          sm = w < 525;
+        let g = "",
+          boxAt = (n, X, Y, W, c, k, name, desc) => box(X, Y, W, 68, c, k, name, desc, n, sel);
+        g += boxAt(
+          5,
+          w * 0.23,
+          5,
+          w * 0.54,
+          1,
+          "VESC MOTOR",
+          "Motor output",
+          sm ? "Drive · brake · idle" : "Bounded current · brake · idle",
+        );
+        g +=
+          arrow("M" + l + " 131 V103 H" + 0.35 * w + " V75", 4, false, true) +
+          label(l + 8, 97, "Timeout only");
+        g += arrow("M" + r + " 131 V103 H" + 0.65 * w + " V75", 1) + label(r - 8, 97, "Normal path");
+        g += boxAt(
+          0,
+          3,
+          133,
+          b,
+          0,
+          "500 HZ",
+          "Main worker",
+          sm ? "Ride decisions" : "Footpads · remote · motor data",
+        );
+        g += boxAt(
+          1,
+          x + 7,
+          133,
+          b,
+          1,
+          sm ? "IMU SAMPLE" : "EACH ACCEPTED IMU SAMPLE",
+          "IMU callback",
+          sm ? "Balance controller" : "Attitude filter · PID · recorder",
+        );
+        g += arrow("M" + l + " 204 V263", 0, true) + arrow("M" + r + " 204 V263", 1, true);
+        g +=
+          label(l, 229, "↓ Targets, faults") +
+          label(l, 246, "↑ Attitude, settings") +
+          label(r, 229, "↓ Pitch, current") +
+          label(r, 246, "↑ Targets, limits");
+        g += boxAt(
+          2,
+          3,
+          266,
+          w - 6,
+          3,
+          "SDK STATE LOCK",
+          "FloatOutBoyPackageState",
+          sm
+            ? "Ride · config · filters · alerts · recorder"
+            : "Ride state · targets · sensor readings · filters · settings · recorder · alerts",
+        );
+        g += arrow("M" + l + " 337 V397", 2, true) + arrow("M" + r + " 337 V397", 0, true);
+        g +=
+          label(l, 362, "↑ Commands, BMS") +
+          label(l, 379, "↓ Telemetry, status") +
+          label(r, 362, "↑ Limits, LED status") +
+          label(r, 379, "↓ Frame, ride state");
+        g += boxAt(
+          3,
+          3,
+          400,
+          b,
+          2,
+          "ON DEMAND",
+          "Callbacks",
+          sm ? "App · config · Lisp" : "App data · custom config · Lisp",
+        );
+        g += boxAt(
+          4,
+          x + 7,
+          400,
+          b,
+          0,
+          "~30 HZ",
+          "Aux worker",
+          sm ? "Lights · backups" : "LED rendering · maintenance",
+        );
+        g += arrow("M" + l + " 471 V506", 2, true) + arrow("M" + r + " 471 V506", 0);
+        g += boxAt(
+          6,
+          3,
+          509,
+          b,
+          4,
+          "CLIENTS",
+          "App, CLI, Lisp",
+          sm ? "External lights · BMS" : "QML · external lights · BMS",
+        );
+        g += boxAt(
+          7,
+          x + 7,
+          509,
+          b,
+          4,
+          "AUX OUTPUTS",
+          sm ? "Strip and backup" : "LED strip and backup",
+          sm ? "DMA · firmware" : "DMA · firmware storage",
+        );
+        $("body").innerHTML =
+          title(
+            "Who talks to whom?",
+            "Choose a box to see its responsibilities. The dashed line is the independent timeout path.",
+          ) +
+          svg(w, 582, g, "Runtime connections and the motor timeout path") +
+          "<div id=detail aria-live=polite>" +
+          note(...components[sel]) +
+          "</div>";
+        bind((i) => {
+          sel = i;
+          arch();
+        });
+      }
+      const states = [
+        [
+          "Disabled",
+          "A disabled configuration prevents normal engagement. Enabling the board moves it back through Startup. Running continues until the ride stops. Main then honors the disabled flag.",
+          "config_runtime.rs · refresh_disabled_state",
+          4,
+        ],
+        [
+          "Startup",
+          "Configuration and timing are initialized. Once the IMU is ready, main moves to Ready, seeds the target from the balance pitch and resets control history. It skips engagement on that same tick.",
+          "threads.rs · imu_runtime.rs",
+          0,
+        ],
+        [
+          "Ready",
+          "The main worker checks the footpad, board angles, charging state, recovery grace and pending persistence. Push start, dirty landing and inverted riding have their own conditions. Ready can also accept a remote move request.",
+          "imu_runtime.rs · evaluate_ready_engagement",
+          0,
+        ],
+        [
+          "Running",
+          "Main adjusts the target while the IMU callback drives the motor. Protective tilt can change the target without ending a ride. A stop returns to Ready and clears wheelslip. Footpad abort in Flywheel retains the previous stop reason.",
+          "imu_runtime.rs · transition.rs · state.rs",
+          1,
+        ],
+      ];
+      function ride() {
+        const w = Math.max(356, Math.min($("body").clientWidth, 770)),
+          x = w / 2,
+          b = Math.min(226, w * 0.48),
+          a = x - b / 2,
+          sm = w < 530;
+        let g =
+          box(a, 6, b, 50, 4, "CONFIG", "Disabled", "", 0, phase) +
+          box(a, 114, b, 50, 0, "MAIN", "Startup", "", 1, phase) +
+          box(a, 231, b, 50, 0, "MAIN", "Ready", "", 2, phase) +
+          box(a, 361, b, 50, 1, "MAIN + IMU", "Running", "", 3, phase);
+        g +=
+          arrow("M" + x + " 58 V111", 0) +
+          label(x, 88, "Enable") +
+          arrow("M" + x + " 166 V228", 0) +
+          label(x, 200, "IMU ready") +
+          arrow("M" + x + " 283 V358", 1) +
+          label(x, 316, "Engage") +
+          label(x, 333, "when allowed");
+        g +=
+          arrow("M" + (x + b / 2 + 2) + " 386 H" + (w - 21) + " V256 H" + (x + b / 2 + 3), 2) +
+          label(w - 22, 303, "Stop") +
+          label(w - 36, 321, "or timeout");
+        g += arrow("M" + (a - 2) + " 256 H22 V31 H" + (a - 3), 4) + label(sm ? 34 : 55, 193, "Disable");
+        g += arrow("M" + (a - 2) + " 139 H22 V31 H" + (a - 3), 4);
+        $("body").innerHTML =
+          title(
+            "When can the board balance?",
+            "Select a run state. The mode, orientation and protection flags can change independently of this lifecycle.",
+          ) +
+          svg(w, 423, g, "Run state transitions") +
+          note(...states[phase]) +
+          "<div class=mini><div><b>Mode</b><p>Normal · Handtest · Flywheel</p></div><div><b>Orientation and traction</b><p>Upright or inverted · wheelslip</p></div><div><b>Target adjustment</b><p>Centering · reverse stop · speed, duty, voltage or temperature pushback</p></div><div><b>Reason for stopping</b><p>Pitch · roll · footpad · quickstop · reverse stop · IMU timeout</p></div></div>";
+        bind((i) => {
+          phase = i;
+          ride();
+        });
+      }
+
+      let area = 4;
+      const whole = [
+        [
+          "Build inputs",
+          "The ARM binary contains the default 282-byte configuration, compressed settings XML and revision. The XML describes 174 parameters, with 172 entries in serialization order. The package builder combines the binary with the loader, QML, store description and icons.",
+          "build.rs · src/conf · Cargo.toml · package/pkgdesc.qml",
+          0,
+        ],
+        [
+          "One archive, two execution environments",
+          "VESC Tool reads the package metadata and runs ui.qml. On the controller, code.lisp loads the embedded native library. The companion CLI is a separate host program. The arrows below the archive distinguish installation from live traffic.",
+          "package/README.md · resources/icon*.svg · code.lisp · ui.qml",
+          0,
+        ],
+        [
+          "VESC Tool · the rider interface",
+          "QML asks for metadata (0), field IDs (32) and realtime values (31). It also controls lights, remote input, modes, alerts and the recorder. Full settings use the VESC custom configuration API. Tune backups and CSV conversion happen on the host.",
+          "package/ui.qml → custom_config.rs + callbacks.rs",
+          2,
+        ],
+        [
+          "LispBM · loader and optional battery worker",
+          "After native startup, Lisp calls ext-bms to check the setting. With compatible firmware (6.05+) it can poll every 200 ms for cell limits, temperatures and message age. A second call passes the sample into Rust. The firmware-version extension acknowledges calls on device.",
+          "code.lisp → bms.lisp → extensions.rs → bms_runtime.rs",
+          1,
+        ],
+        [
+          "Rust on the controller",
+          "The SDK installs shared state, runs workers and dispatches callbacks. Float Out Boy decides engagement, target angle and motor current. Select Runtime to see the separate clocks. The SDK also handles unloading the package.",
+          "main.rs → package.rs → startup.rs · threads.rs · imu_callback.rs",
+          3,
+        ],
+        [
+          "Companion logger · a separate client",
+          "The log command opens a device session, reads the firmware version, exchanges [101, 31] packets and writes CSV. It checks the reply prefix. It never goes through QML or requests the selectable field mask.",
+          "cli/src/main.rs → realtime.rs → vescpkg-client",
+          2,
+        ],
+        [
+          "Firmware services and board hardware",
+          "The SDK exposes IMU, ADC, controller inputs, motor readings, clocks and storage. Outputs include current, brake, duty, GPIO, haptic audio and strip DMA. A separate light controller can poll the package and report charging over app data.",
+          "vescpkg-rs · motor_control.rs · internal_leds/driver.rs · lcm.rs",
+          1,
+        ],
+        [
+          "External light controller · optional peer",
+          "Commands 24–29 cover polling, lighting, device identity, charging updates and battery queries. This peer owns its own hardware. The auxiliary worker drives only the internal strips. The configured mode can enable both.",
+          "callbacks.rs → lcm.rs · charging.rs",
+          2,
+        ],
+      ];
+      function systemMap() {
+        const w = Math.max(345, Math.min($("body").clientWidth, 770)),
+          x = w / 2,
+          l = w / 4,
+          r = w - l,
+          b = x - 10,
+          sm = w < 548;
+        let g = "",
+          put = (n, X, Y, W, c, k, name, t) => box(X, Y, W, 68, c, k, name, t, n, area);
+        g += put(
+          0,
+          3,
+          4,
+          b,
+          0,
+          "BUILD HOST",
+          sm ? "Package inputs" : "Rust, settings and assets",
+          sm ? "Rust · XML · QML · Lisp" : "ARM binary · defaults · UI · loader",
+        );
+        g += put(
+          1,
+          x + 7,
+          4,
+          b,
+          0,
+          "DISTRIBUTION",
+          ".vescpkg",
+          sm ? "Code and assets" : "Native library · scripts · store data",
+        );
+        g += arrow("M" + (x - 6) + " 38 H" + (x + 5), 0);
+        g +=
+          arrow("M" + r + " 74 V117", 0, false, true) +
+          arrow("M" + (r - 34) + " 74 V94 H" + l + " V117", 0, false, true);
+        g += put(
+          2,
+          3,
+          120,
+          b,
+          2,
+          "VESC TOOL",
+          "AppUI",
+          sm ? "Settings · charts" : "Settings · charts · recorder · modes",
+        );
+        g += put(
+          3,
+          x + 7,
+          120,
+          b,
+          1,
+          "ON DEVICE",
+          "LispBM",
+          sm ? "Load · poll BMS" : "Load native code · poll battery",
+        );
+        g +=
+          arrow("M" + l + " 191 V251", 2, true) +
+          label(l, 224, sm ? "Packets + config" : "App data + custom config");
+        g += arrow("M" + r + " 191 V251", 1, true) + label(r, 224, "Load + extensions");
+        g += put(
+          4,
+          3,
+          254,
+          w - 6,
+          3,
+          "NATIVE PACKAGE",
+          "Float Out Boy",
+          sm
+            ? "Main · IMU · aux · callbacks"
+            : "Main worker · IMU callback · auxiliary worker · command handlers",
+        );
+        g += arrow("M" + l + " 325 V380", 1, true) + label(l, 357, "SDK calls");
+        g += arrow("M" + r + " 325 V380", 2, true) + label(r, 357, "Command 31");
+        g += put(
+          6,
+          3,
+          383,
+          b,
+          1,
+          "VESC",
+          "Firmware",
+          sm ? "Sensors · outputs" : "Sensors · motor · LEDs · EEPROM",
+        );
+        g += put(
+          5,
+          x + 7,
+          383,
+          b,
+          2,
+          "HOST CLI",
+          "vescpkg-fob",
+          sm ? "Log to CSV" : "Capture realtime data to CSV",
+        );
+        g += arrow("M" + l + " 454 V505", 2, true) + label(l, 484, "App data · 24–29");
+        g += put(
+          7,
+          3,
+          508,
+          b,
+          2,
+          "OPTIONAL",
+          sm ? "Light controller" : "External light controller",
+          sm ? "Lights · charger" : "Remote lights · charger status",
+        );
+        g +=
+          label(r, 527, "Dashed arrows", "small") +
+          label(r, 544, "deliver package files.", "small") +
+          label(r, 569, "Select any box.", "small");
+        $("body").innerHTML =
+          title(
+            "Where does Float Out Boy run?",
+            "The package installs code on the controller and an interface in VESC Tool. The CLI talks directly to the controller.",
+          ) +
+          svg(w, 581, g, "Build, installation and runtime relationships") +
+          note(...whole[area]);
+        bind((i) => {
+          area = i;
+          systemMap();
+        });
+      }
+
+      const index = [
+        [
+          "Lifecycle and workers",
+          [
+            ["src/main.rs", "device"],
+            ["src/package.rs", "device"],
+            ["src/package/startup.rs", "device"],
+            ["src/package/startup/tests.rs", "host"],
+            ["src/package/state.rs", "device"],
+            ["src/package/state/default_tests.rs", "host"],
+            ["src/package/state/frequency_tracker.rs", "device"],
+            ["src/package/state/frequency_tracker_tests.rs", "host"],
+            ["src/package/tests.rs", "host"],
+            ["src/package/threads.rs", "device"],
+            ["src/package/threads/tests.rs", "host"],
+          ],
+        ],
+        [
+          "Settings and persistence",
+          [
+            ["src/conf/default_config.dat", "asset"],
+            ["src/conf/settings.xml", "asset"],
+            ["src/config.rs", "device"],
+            ["src/config/flywheel.rs", "device"],
+            ["src/config/handtest_safety.rs", "device"],
+            ["src/config/led_config_tests.rs", "host"],
+            ["src/package/custom_config.rs", "device"],
+            ["src/package/custom_config/tests/mod.rs", "host"],
+            ["src/package/state/config_runtime.rs", "device"],
+            ["src/package/state/config_storage.rs", "device"],
+            ["src/package/state/config_tests.rs", "host"],
+            ["src/package/state/tuning.rs", "device"],
+            ["src/package/state/tuning/tests.rs", "host"],
+            ["src/package/state/tuning_tests.rs", "host"],
+          ],
+        ],
+        [
+          "Sensors and remote input",
+          [
+            ["src/package/state/footpad_runtime.rs", "device"],
+            ["src/package/state/footpad_tests.rs", "host"],
+            ["src/package/state/motor_kinematics.rs", "device"],
+            ["src/package/state/motor_kinematics/tests.rs", "host"],
+            ["src/package/state/motor_runtime.rs", "device"],
+            ["src/package/state/motor_telemetry_tests.rs", "host"],
+            ["src/package/state/remote_control.rs", "device"],
+            ["src/package/state/remote_control/tests.rs", "host"],
+            ["src/protocol/footpad.rs", "device"],
+          ],
+        ],
+        [
+          "Ride decisions and protection",
+          [
+            ["src/package/state/darkride.rs", "device"],
+            ["src/package/state/imu_runtime.rs", "device"],
+            ["src/package/state/limits.rs", "device"],
+            ["src/package/state/limits/tests.rs", "host"],
+            ["src/package/state/ready_darkride_tests.rs", "host"],
+            ["src/package/state/ready_tests.rs", "host"],
+            ["src/package/state/reverse_stop.rs", "device"],
+            ["src/package/state/reverse_stop_tests.rs", "host"],
+            ["src/package/state/ride_modifiers.rs", "device"],
+            ["src/package/state/ride_modifiers/tests.rs", "host"],
+            ["src/package/state/runtime_tests.rs", "host"],
+            ["src/package/state/transition.rs", "device"],
+            ["src/package/state/transition/tests.rs", "host"],
+            ["src/package/state/transition_tests.rs", "host"],
+            ["src/protocol/ride_state.rs", "device"],
+            ["src/protocol/state.rs", "device"],
+          ],
+        ],
+        [
+          "Balance and motor output",
+          [
+            ["src/balance/booster.rs", "device"],
+            ["src/balance/current.rs", "device"],
+            ["src/balance/loop_io.rs", "device"],
+            ["src/balance/mod.rs", "device"],
+            ["src/balance/pid.rs", "device"],
+            ["src/balance/step.rs", "device"],
+            ["src/balance/step/tests.rs", "host"],
+            ["src/motor_torque.rs", "device"],
+            ["src/package/imu_callback.rs", "device"],
+            ["src/package/imu_callback/tests.rs", "host"],
+            ["src/package/motor_control.rs", "device"],
+            ["src/package/motor_control/tests.rs", "host"],
+            ["src/package/state/balance_tests.rs", "host"],
+            ["src/package/state/motor_control_tests.rs", "host"],
+          ],
+        ],
+        [
+          "Modes and footpad gestures",
+          [
+            ["src/package/state/flywheel.rs", "device"],
+            ["src/package/state/flywheel_tests.rs", "host"],
+            ["src/package/state/handtest.rs", "device"],
+            ["src/package/state/handtest/tests.rs", "host"],
+            ["src/package/state/konami.rs", "device"],
+            ["src/package/state/konami/tests.rs", "host"],
+          ],
+        ],
+        [
+          "Battery and charging",
+          [
+            ["package/bms.lisp", "asset"],
+            ["src/extensions.rs", "device"],
+            ["src/extensions/bms_tests.rs", "host"],
+            ["src/extensions/tests.rs", "host"],
+            ["src/package/state/bms_runtime.rs", "device"],
+            ["src/package/state/charging.rs", "device"],
+            ["src/package/state/charging/tests.rs", "host"],
+          ],
+        ],
+        [
+          "Alerts, beeper and haptics",
+          [
+            ["src/beeper.rs", "device"],
+            ["src/beeper/tests.rs", "host"],
+            ["src/package/state/alerts.rs", "device"],
+            ["src/package/state/alerts/tests.rs", "host"],
+            ["src/package/state/haptic_feedback.rs", "device"],
+            ["src/package/state/haptic_feedback/tests.rs", "host"],
+          ],
+        ],
+        [
+          "Internal and external lights",
+          [
+            ["src/leds.rs", "device"],
+            ["src/leds/hardware.rs", "device"],
+            ["src/leds/hardware/tests.rs", "host"],
+            ["src/leds/mode.rs", "device"],
+            ["src/leds/renderer_tests.rs", "host"],
+            ["src/package/state/internal_leds.rs", "device"],
+            ["src/package/state/internal_leds/driver.rs", "device"],
+            ["src/package/state/internal_leds/driver/tests.rs", "host"],
+            ["src/package/state/internal_leds/hardware.rs", "host"],
+            ["src/package/state/internal_leds/tests.rs", "host"],
+            ["src/package/state/lcm.rs", "device"],
+            ["src/package/state/lcm/tests.rs", "host"],
+          ],
+        ],
+        [
+          "Packets and recording",
+          [
+            ["src/package/callbacks.rs", "device"],
+            ["src/package/callbacks/tests.rs", "host"],
+            ["src/package/state/data_recorder.rs", "device"],
+            ["src/package/state/data_recorder_tests.rs", "host"],
+            ["src/package/state/packet_response.rs", "device"],
+            ["src/package/state/packet_response/tests.rs", "host"],
+            ["src/protocol.rs", "device"],
+            ["src/protocol/all_data.rs", "device"],
+            ["src/protocol/all_data/tests.rs", "host"],
+            ["src/protocol/app_data.rs", "device"],
+            ["src/protocol/app_data/tests.rs", "host"],
+            ["src/protocol/metadata.rs", "device"],
+            ["src/protocol/metadata/tests.rs", "host"],
+            ["src/protocol/realtime.rs", "device"],
+            ["src/protocol/realtime/tests.rs", "host"],
+            ["src/protocol/realtime_encoder.rs", "device"],
+            ["src/protocol/selected_realtime.rs", "device"],
+          ],
+        ],
+        [
+          "QML and command line",
+          [
+            ["cli/Cargo.toml", "asset"],
+            ["cli/src/lib.rs", "cli"],
+            ["cli/src/main.rs", "cli"],
+            ["cli/src/realtime.rs", "cli"],
+            ["package/ui.qml", "asset"],
+          ],
+        ],
+        [
+          "Build, store and loader",
+          [
+            ["Cargo.toml", "asset"],
+            ["README.md", "asset"],
+            ["build.rs", "device"],
+            ["package/README.md", "asset"],
+            ["package/code.lisp", "asset"],
+            ["package/pkgdesc.qml", "asset"],
+            ["package/resources/icon.svg", "asset"],
+            ["package/resources/icon_light.svg", "asset"],
+          ],
+        ],
+        [
+          "Host checks and parity",
+          [
+            ["parity/generate.sh", "asset"],
+            ["parity/trace.c", "asset"],
+            ["parity/trace.csv", "asset"],
+            ["src/package/test_support/mod.rs", "host"],
+            ["src/refloat.rs", "host"],
+            ["src/tests.rs", "host"],
+            ["src/tests/package_author.rs", "host"],
+            ["src/tests/proptest_fob.rs", "host"],
+            ["tests/package.test.mjs", "asset"],
+          ],
+        ],
+      ];
+      let owner = 0;
+      const chains = [
+        [
+          ["Loader", "Install state and seed settings"],
+          ["SDK", "Start main and aux, then register handlers"],
+          ["Workers", "Main publishes readiness, aux waits for it"],
+          ["Unload", "Block new callbacks and drain workers"],
+          ["Package stop", "Stop recorder and return state to SDK"],
+        ],
+        [
+          ["VESC Tool", "Send a complete settings image"],
+          ["Custom config", "Parse into staging before applying"],
+          ["Shared state", "Install the tune and update consumers"],
+          ["Callback or main", "Take a pending image and release the lock"],
+          ["EEPROM", "Write and report the result by token"],
+        ],
+        [
+          ["Firmware", "ADC channels, controller, motor data"],
+          ["Main worker", "Read physical input with a timestamp"],
+          ["Shared state", "Check age, source and remote priority"],
+          ["Ride logic", "Use footpad state, speed and acceleration"],
+          ["IMU callback", "Consume published setpoints and limits"],
+        ],
+        [
+          ["Main worker", "Sample attitude and evaluate engagement"],
+          ["Transition", "Stop, engage or keep the current state"],
+          ["Protection", "Center, reverse stop or choose pushback"],
+          ["Modifiers", "Blend remote, terrain, brake and turn tilt"],
+          ["Shared state", "Publish board and brake targets"],
+        ],
+        [
+          ["IMU callback", "Filter attitude and read current targets"],
+          ["Balance loop", "Compute PID and filtered booster torque"],
+          ["Current limits", "Convert torque, limit and smooth current"],
+          ["Motor policy", "Select drive, braking or idle output"],
+          ["Recorder", "Offer this sample after applying output"],
+        ],
+        [
+          ["App data", "Handtest 13 or Flywheel 22"],
+          ["Mode handler", "Apply overrides or start calibration"],
+          ["Ride checks", "Consider mode, attitude and footpad"],
+          ["Control", "Apply mode-specific limits or angles"],
+          ["Mode exit", "Restore settings through the exit path"],
+        ],
+        [
+          ["BMS link", "Read cell voltage, temperatures and age"],
+          ["Lisp worker", "Submit available values through ext-bms"],
+          ["Shared state", "Keep sample and configured thresholds"],
+          ["Main worker", "Check sample freshness and active faults"],
+          ["Protection", "Adjust target and publish warnings"],
+        ],
+        [
+          ["Firmware and ride", "Faults, timeouts and protection signals"],
+          ["Main worker", "Update alerts and choose feedback"],
+          ["Shared state", "Advance beeper and haptic patterns"],
+          ["Main worker", "Issue pending effects outside the lock"],
+          ["Outputs", "GPIO level and motor audio"],
+        ],
+        [
+          ["Configuration", "Select internal, external, both or off"],
+          ["Shared state", "Hold frame inputs and pending settings"],
+          ["Aux worker", "Take snapshot and release the lock"],
+          ["Strip driver", "Order strips, encode pulses, submit DMA"],
+          ["Shared state", "Publish pin use and driver status"],
+        ],
+        [
+          ["Client", "Send package ID 101 and a command"],
+          ["App callback", "Dispatch and parse the request"],
+          ["Firmware", "Sample requested live fields if needed"],
+          ["Shared state", "Copy a consistent package snapshot"],
+          ["App callback", "Encode and return the response"],
+        ],
+        [
+          ["VESC Tool", "Discover field IDs with command 32"],
+          ["AppUI", "Request realtime data with command 31"],
+          ["Controller", "Assemble fields in protocol order"],
+          ["AppUI", "Decode responses and update charts"],
+          ["Host storage", "Save exported data or tune backups"],
+        ],
+        [
+          ["Build script", "Compress XML and stamp revision"],
+          ["Rust toolchain", "Compile native ARM payload"],
+          ["Package builder", "Embed native image, Lisp, QML and assets"],
+          ["VESC Tool", "Install package and load the interface"],
+          ["LispBM", "Load native library on the controller"],
+        ],
+        [
+          ["C harness", "Generate reference outputs offline"],
+          ["CSV fixture", "39 phases of PID and tilt data"],
+          ["Host Rust", "Replay matching inputs and compare"],
+          ["Checks", "Compare PID, booster and modifier outputs"],
+          ["Result", "Report the phase and any mismatched value"],
+        ],
+      ];
+      const caveats = [
+        "Thread scheduling can overlap loader work. Aux waits for main to publish readiness. The SDK frees the package data after the recorder stops.",
+        "Tuning packets edit the active image in RAM. A full custom configuration update and an explicit save can request persistence. A failed or superseded write has to reconcile with newer requests.",
+        "A command 15 remote request can take priority over physical input. An input sampled before a lock wait may already have expired by the time main uses it. Aux refreshes the motor configuration separately.",
+        "This path runs on main despite the name imu_runtime.rs. Engagement resets filter history and seeds the target from pitch. The normal adjustment path runs on subsequent steady Running ticks.",
+        "The illustrated path assumes Running. Traction control can zero the request. Ready can accept a remote move. Main invokes motor policy independently when the IMU times out.",
+        "Footpad sequences also feed flywheel and headlight actions through Konami. Darkride is a separate orientation flag. It changes signs and freezes some modifiers.",
+        "Charger messages take a second route via command 28. Main expires stale charging status independently of the BMS sample. The loader only spawns the optional polling worker when enabled and supported.",
+        "App commands 35 and 36 read the alert list and clear the fatal latch. Tuning also requests audible confirmations. B6 strip ownership affects whether the PPM pin is available for beeping.",
+        "The external module uses its own app-data commands. It never needs the strip buffer. During a mode change the old strip can keep a pin reserved until driver teardown finishes.",
+        "This is the telemetry read path. Legacy readers use 1 and 10. Command 33 selects fields. Recording uses a separate ring buffer, with command 41 for control or reads and replies 42 and 43 for headers and data.",
+        "The CLI is an independent reader. It checks command 31 replies and exports raw captures. The AppUI also handles custom settings, saved tunes, version conversion, alerts and recorder downloads.",
+        "The package description names the store files. The native image embeds defaults and compressed XML. The CLI, parity generator and host mocks stay on the build machine.",
+        "Separate host tests exercise callbacks, packets, configuration and state transitions. The host LED shim uses the SDK buffer model. Only the ARM path opens a physical strip. Archive tests inspect embedded files and run QML JavaScript with VESC Tool stubs. None of these checks exercises a physical board.",
+      ];
+      function owners() {
+        let [h, files] = index[owner];
+        let roles = {
+          device: "ARM source",
+          host: "Host support / tests",
+          asset: "Input / resource",
+          cli: "Companion",
+          build: "Build script",
+        };
+        $("body").innerHTML =
+          title(
+            "Who owns each step?",
+            "Choose a subsystem to trace the handoffs and locate its source. Each of the 134 tracked files appears under one primary responsibility.",
+          ) +
+          picker("which", "Subsystem", index, owner) +
+          "<div class=chain>" +
+          chains[owner]
+            .map(
+              ([k, t], i) =>
+                '<div style="--color:' +
+                colors[[2, 0, 3, 1, 0][i]] +
+                '"><strong>' +
+                k +
+                "</strong><span>" +
+                t +
+                "</span></div>",
+            )
+            .join("<div class=down>↓</div>") +
+          "</div>" +
+          note(h, caveats[owner], "", 1) +
+          "<details class=files open><summary>" +
+          files.length +
+          " files in crates/float-out-boy</summary>" +
+          files
+            .map(([file, kind]) => "<div><small>" + roles[kind] + "</small>" + file + "</div>")
+            .join("") +
+          "</details>";
+        $("which").onchange = (e) => {
+          owner = +e.target.value;
+          owners();
+          $("which").focus();
+        };
+      }
+
+      const examples = [
+        [
+          "One ride cycle",
+          ["VESC I/O", "Main worker", "Shared state", "IMU callback"],
+          [
+            [
+              0,
+              1,
+              "Sample footpads, motor and remote",
+              "Outside the lock",
+              "Main samples controller input against a high-resolution timestamp. The physical input can expire while waiting for the state lock.",
+              0,
+            ],
+            [
+              1,
+              2,
+              "Check freshness and faults",
+              "Main holds the lock",
+              "Main checks whether the selected input source changed and whether a remote command takes priority. It updates motor measurements, fault timers and the engagement decision.",
+              3,
+            ],
+            [
+              1,
+              2,
+              "Publish angle targets",
+              "Main holds the lock",
+              "Pushback, remote tilt, braking and other modifiers produce target angles. Main leaves those in the shared payload and releases the lock.",
+              3,
+            ],
+            [
+              0,
+              3,
+              "Deliver an IMU sample",
+              "Firmware callback",
+              "An IMU callback can arrive between main ticks. It samples attitude before taking the lock. It accepts a finite age from zero up to, but excluding, 100 ms.",
+              1,
+            ],
+            [
+              2,
+              3,
+              "Read targets and motor limits",
+              "IMU holds the lock",
+              "While Running, the callback computes a current request from pitch error, angular rate, PID history and the actual sample period.",
+              3,
+            ],
+            [
+              3,
+              0,
+              "Apply motor output",
+              "IMU holds the lock",
+              "The motor policy applies the request and any current bounds. When traction control intervenes the requested balance current can be zero.",
+              1,
+            ],
+            [
+              3,
+              2,
+              "Update recorder if due",
+              "IMU holds the lock",
+              "The callback has published attitude and balance current. The recorder decides whether to encode this sample. Another execution path can then enter shared state.",
+              3,
+            ],
+          ],
+        ],
+        [
+          "IMU timeout",
+          ["IMU callback", "Shared state", "Main worker", "Motor"],
+          [
+            [
+              0,
+              1,
+              "Last good sample",
+              "Start with a running ride",
+              "Each accepted callback updates the timestamp of the last accepted sample and refreshes the attitude filter.",
+              1,
+            ],
+            [
+              2,
+              1,
+              "Check sample age",
+              "Main checks every tick",
+              "The IMU stops delivering samples. Main keeps running at its own rate. At exactly 100 ms the timeout has not yet fired.",
+              0,
+            ],
+            [
+              2,
+              1,
+              "Over 100 ms → Ready",
+              "Main holds the lock",
+              "While running, main records ImuTimeout, clears wheelslip, updates disengagement time and triggers the recorder stop policy.",
+              3,
+            ],
+            [
+              2,
+              3,
+              "Apply idle motor policy",
+              "Independent output path",
+              "Main can apply the motor policy directly even when no new callback arrives. Idle output depends on speed and parking brake settings.",
+              2,
+            ],
+            [
+              0,
+              1,
+              "Fresh sample arrives",
+              "Recovery starts",
+              "A callback updates the last-sample timestamp. It cannot clear the timeout by itself.",
+              1,
+            ],
+            [
+              2,
+              1,
+              "Check recovery and grace",
+              "Engagement remains gated",
+              "Main must see fresh data and wait more than 200 ms after the last timeout before the IMU recovery condition allows engagement. Other ride checks still apply.",
+              0,
+            ],
+          ],
+        ],
+        [
+          "Boot and settings",
+          ["Lisp loader", "EEPROM", "Shared state", "Main worker"],
+          [
+            [
+              0,
+              2,
+              "Install native state",
+              "Before threads start",
+              "The SDK installs the package and provides a recorder buffer when available. The loader has a strict stack budget.",
+              2,
+            ],
+            [
+              1,
+              2,
+              "Seed active settings",
+              "Early read",
+              "Startup reads the saved settings into package storage so the battery extension can answer immediately. An incomplete or invalid load cannot become the active tune.",
+              3,
+            ],
+            [
+              0,
+              3,
+              "Start workers",
+              "Independent scheduling",
+              "Rust starts main and aux, then registers callbacks and Lisp extensions. The loader and main worker can finish their respective setup at different times.",
+              0,
+            ],
+            [
+              2,
+              0,
+              "Read BMS enable flag",
+              "Lisp after native load",
+              "Lisp checks whether to start polling the battery management system. The early image makes that answer available even if main has not finished.",
+              2,
+            ],
+            [
+              2,
+              3,
+              "Reuse the loaded settings",
+              "Successful startup",
+              "Main applies the existing image without reading it again. If the initial read failed, it retries the normal EEPROM load with default fallback.",
+              0,
+            ],
+            [
+              3,
+              2,
+              "Publish startup complete",
+              "Aux can initialize LEDs",
+              "Main initializes timing, controller configuration and the IMU timeout. Aux waits for this signal before setting up the LED hardware.",
+              3,
+            ],
+          ],
+        ],
+        [
+          "Change a tune",
+          ["Tune client", "Callbacks", "Shared state", "EEPROM"],
+          [
+            [
+              0,
+              1,
+              "Send a tune command",
+              "Packet boundary",
+              "The app-data handler checks the header and command shape. Malformed lengths are reported before taking the state lock.",
+              2,
+            ],
+            [
+              1,
+              2,
+              "Edit active fields",
+              "One state borrow",
+              "The command updates only its fields in the active image. The progressive runtime command supports several payload lengths.",
+              3,
+            ],
+            [
+              1,
+              2,
+              "Apply command effects",
+              "Still inside that borrow",
+              "Runtime, defaults and other tuning refresh affected settings. Tilt and booster commands have their own acknowledgement behavior.",
+              3,
+            ],
+            [
+              0,
+              1,
+              "Request a save",
+              "A separate operation",
+              "Runtime tuning alone does not make an EEPROM write. Explicit save and full custom configuration writes can request persistence.",
+              2,
+            ],
+            [
+              1,
+              2,
+              "Capture the pending image",
+              "Decide when to write",
+              "Persistence tracks the requested image and checks whether the current ride state permits writing. Running defers the write. In Ready, the last disengagement must be more than a second ago.",
+              3,
+            ],
+            [
+              2,
+              3,
+              "Write after releasing lock",
+              "Callback or main worker",
+              "The callback can write immediately if allowed. Main can flush a deferred request later. Firmware I/O happens outside the state lock.",
+              1,
+            ],
+            [
+              3,
+              2,
+              "Finish the write",
+              "Reacquire to commit",
+              "The writer reports the outcome with its token so a newer pending write is not lost. Failure and retry behavior remains in the persistence code.",
+              3,
+            ],
+          ],
+        ],
+        [
+          "Read pitch",
+          ["Client", "Dispatcher", "Field mask", "Shared state"],
+          [
+            [
+              0,
+              1,
+              "Request pitch only",
+              "Command 33",
+              "The client sends field masks and a precision flag. Pitch is bit 17 in the first mask. A request for pitch alone skips trip totals, battery level and GNSS.",
+              2,
+            ],
+            [
+              1,
+              2,
+              "Check field masks",
+              "Skip unrelated device calls",
+              "For pitch alone the handler skips the extra firmware telemetry getters. When requested, device reads occur outside the package lock.",
+              0,
+            ],
+            [
+              3,
+              1,
+              "Copy a consistent snapshot",
+              "Brief SDK lock",
+              "The package provides the latest stored attitude and header flags. A snapshot lets the callback release the lock before encoding.",
+              3,
+            ],
+            [
+              1,
+              0,
+              "Encode and send selected fields",
+              "Outside the lock",
+              "The reply contains the protocol header, timestamp and selected values. A telemetry request does not advance ride control.",
+              2,
+            ],
+          ],
+        ],
+        [
+          "Lights and backup",
+          ["Shared state", "Aux worker", "LED driver", "VESC services"],
+          [
+            [
+              0,
+              1,
+              "Take a frame snapshot",
+              "Brief SDK lock",
+              "Aux takes the latest inputs, effects or replacement command. A pin remains reserved until the previous driver has closed.",
+              3,
+            ],
+            [
+              1,
+              2,
+              "Render and submit DMA",
+              "Outside the lock",
+              "Aux owns the renderer and LED driver. Hardware changes can replace or close the driver. Effects-only changes keep the hardware open.",
+              1,
+            ],
+            [
+              1,
+              0,
+              "Publish driver status",
+              "Brief SDK lock",
+              "The outcome publishes actual capability and pin usage. A late config update can still be pending.",
+              3,
+            ],
+            [
+              0,
+              1,
+              "Check ride state",
+              "Read after the LED step",
+              "Aux checks distance and retry time locally first. Only when both allow a backup does it take the lock to confirm the board is outside Running.",
+              0,
+            ],
+            [
+              1,
+              3,
+              "Back up when due",
+              "Outside the lock",
+              "The odometer must advance more than 200 m. A successful backup advances the baseline. After failure, retry requires more than five seconds.",
+              1,
+            ],
+            [
+              3,
+              1,
+              "Refresh motor settings",
+              "Independent timer",
+              "When more than 500 ms have elapsed, aux fetches fresh motor limits and settings. Both backup and refresh can be due on one iteration.",
+              0,
+            ],
+            [
+              1,
+              0,
+              "Publish motor settings",
+              "Brief SDK lock",
+              "Control consumes the updated settings. The backup baseline and refresh timestamp stay with the worker.",
+              3,
+            ],
+          ],
+        ],
+      ];
+      function picker(key, title, options, i) {
+        return (
+          '<div class=toolbar><label for="' +
+          key +
+          '">' +
+          title +
+          '</label><select id="' +
+          key +
+          '">' +
+          options
+            .map(
+              (a, k) =>
+                '<option value="' + k + '" ' + (k === i ? "selected" : "") + ">" + a[0] + "</option>",
+            )
+            .join("") +
+          "</select></div>"
+        );
+      }
+      function timing() {
+        let [titleText, actors, steps] = examples[seq],
+          n = steps.length;
+        $("body").innerHTML =
+          title(
+            "Which code runs, and when?",
+            "Follow the arrows from top to bottom. Select a step for details. The order shows one possible schedule.",
+          ) +
+          picker("which", "Scenario", examples, seq) +
+          "<div class=actors>" +
+          actors.map((a) => "<b>" + a + "</b>").join("") +
+          "</div><div class=sequence>" +
+          steps
+            .map(
+              ([a, b, name, h, d, c], i) =>
+                '<button class="event ' +
+                (b < a ? "reverse" : "") +
+                '" data-i="' +
+                i +
+                '" aria-pressed="' +
+                (i === tick) +
+                '" aria-label="' +
+                actors[a] +
+                " to " +
+                actors[b] +
+                ", " +
+                name +
+                '" style="--color:' +
+                colors[c] +
+                ";--l:" +
+                (12.5 + Math.min(a, b) * 25) +
+                "%;--w:" +
+                Math.abs(b - a) * 25 +
+                "%;--x:" +
+                Math.max(32, Math.min(68, 12.5 + (a + b) * 12.5)) +
+                '%"><span class=label><span class=n>' +
+                (i + 1) +
+                "</span>" +
+                name +
+                "</span><span class=wire></span></button>",
+            )
+            .join("") +
+          '</div><div class=flex><button id=prev aria-label="Previous step">←</button><button id=next aria-label="Next step">→</button><span class=muted>Step ' +
+          (tick + 1) +
+          " of " +
+          n +
+          "</span><span class=index>" +
+          actors[steps[tick][0]] +
+          " → " +
+          actors[steps[tick][1]] +
+          "</span></div><div aria-live=polite>" +
+          note(steps[tick][3], steps[tick][4], "", steps[tick][5]) +
+          "</div>";
+        $("which").onchange = (e) => {
+          seq = +e.target.value;
+          tick = 0;
+          timing();
+          $("which").focus();
+        };
+        let go = (i, focus) => {
+          tick = (i + n) % n;
+          timing();
+          if (focus) $(focus).focus({ preventScroll: true });
+        };
+        document.querySelectorAll("[data-i]").forEach((b) => (b.onclick = () => go(+b.dataset.i)));
+        $("prev").onclick = () => go(tick - 1, "prev");
+        $("next").onclick = () => go(tick + 1, "next");
+      }
+
+      const diffs = [
+        [
+          "Auxiliary scheduling",
+          "Who remembers the last backup?",
+          "The worker only needs shared ride state and a place to publish motor settings. It can remember its own timers.",
+          [
+            "Package stores history",
+            "Ask shared state for a plan|Lock and inspect timers",
+            "Receive a backup token|Carry odometer and time",
+            "Store the backup|Firmware I/O",
+            "Return token and outcome|Lock and modify history",
+            "Receive a refresh decision|Due or skip",
+          ],
+          [
+            "Aux owns its history",
+            "Check local distance and cooldown|After the LED step",
+            "Read ride state only when due|One brief lock",
+            "Store the backup if due|Update local history",
+            "Check local refresh time|Publish new limits if due",
+          ],
+          "Backup still runs only while the board is out of Running. A failed write leaves the odometer baseline unchanged.",
+        ],
+        [
+          "Fault decisions",
+          "How does a pitch fault reach Ready?",
+          "The evaluator already knows the stop reason. The lifecycle transition can carry that same value.",
+          [
+            "Rebuild the reason",
+            "Detect pitch fault|StopCondition",
+            "Unpack fault outcome|Optional condition",
+            "Map to another enum|StopReason",
+            "Choose stop action|Convert back to StopCondition",
+            "Set Ready|Retain the reason",
+          ],
+          [
+            "Carry the reason",
+            "Detect pitch fault|StopCondition",
+            "Choose stop action|Carry that condition directly",
+            "Set Ready|Retain the reason",
+          ],
+          "Flywheel footpad abort is a distinct outcome. It keeps the prior stop reason. A single fault result cannot be both an ordinary stop and that abort.",
+        ],
+        [
+          "Tuning",
+          "What does one tune packet touch?",
+          "Both old copies happened during one acquisition of the same lock. The editor can operate on the active image directly.",
+          [
+            "Stage and copy",
+            "Check packet shape",
+            "Copy 282 bytes to scratch",
+            "Edit scratch image",
+            "Map to a commit variant",
+            "Copy 282 bytes back",
+            "Apply command effects",
+          ],
+          [
+            "Edit in place",
+            "Check packet shape",
+            "Edit active settings|One state borrow",
+            "Apply command effects",
+          ],
+          "Invalid packet lengths still fail before shared state access. A tune stays in RAM until a save is requested.",
+        ],
+        [
+          "Recording",
+          "Who decides whether a sample is worth encoding?",
+          "The SDK knows whether recording is active and whether this sample is due. It can make that decision before calling the field encoder.",
+          [
+            "Encode first",
+            "IMU sample arrives",
+            "Encode 14 values|Build a complete record",
+            "Ask SDK whether to keep it",
+            "Discard or store",
+          ],
+          [
+            "Decide first",
+            "IMU sample arrives",
+            "SDK checks recording and decimation|Skip → return immediately",
+            "Encode 14 values only if due",
+            "Store with monotonic time",
+          ],
+          "The timestamp rule and record format stay in place. Only the expensive encoding is gated. No measured CPU speedup is implied.",
+        ],
+        [
+          "Telemetry",
+          "What happens when the client asks for pitch?",
+          "Command 33 already names the requested fields. It can select which firmware readings to collect as well as which values to send.",
+          [
+            "Read all groups",
+            "Parse pitch mask",
+            "Read voltage and temperatures",
+            "Read trip and battery totals",
+            "Copy shared state",
+            "Encode pitch",
+          ],
+          [
+            "Use the request mask",
+            "Parse pitch mask",
+            "Skip unrelated firmware reads",
+            "Copy shared state",
+            "Encode pitch",
+          ],
+          "A request for live voltage or temperatures still samples those fields. GNSS stays conditional. Encoding and reply delivery happen outside the lock.",
+        ],
+        [
+          "Startup",
+          "Who reads EEPROM?",
+          "Lisp needs the BMS enable flag immediately. The main worker can reuse that early configuration when the loader succeeds.",
+          [
+            "Two successful reads",
+            "Loader reads settings",
+            "Lisp can see BMS setting",
+            "Worker reads EEPROM again",
+            "Initialize worker",
+          ],
+          [
+            "One successful read",
+            "Loader reads settings",
+            "Lisp can see BMS setting",
+            "Worker reuses image|Retry if loading failed",
+            "Initialize worker",
+          ],
+          "The loader still fits settings into installed state. Missing or invalid storage goes through the normal fallback path.",
+        ],
+        [
+          "Configuration",
+          "What changes at 500 Hz?",
+          "Battery readings and their age are live. The voltage and temperature limits usually stay fixed until a settings update.",
+          [
+            "On every tick",
+            "Read settings bytes",
+            "Construct BMS thresholds",
+            "Evaluate sample age and faults",
+          ],
+          [
+            "On configuration change",
+            "Decode and retain BMS thresholds",
+            "On every tick|Use configured limits",
+            "Evaluate sample age and faults",
+          ],
+          "The disabled-state rule depends on the current ride. It must still handle a board that has just stopped.",
+        ],
+        [
+          "Lighting",
+          "Which lights need settings?",
+          "Internal strips and the external controller use different parts of the same image. The hardware mode says which consumers are present.",
+          [
+            "Internal lights only",
+            "Decode settings for external lights",
+            "External controller exits|No external hardware",
+            "Aux decodes internal settings",
+            "Render strip",
+          ],
+          [
+            "Internal lights only",
+            "Check hardware mode",
+            "Skip external decode",
+            "Aux decodes internal settings",
+            "Render strip",
+          ],
+          "Switching from internal to external lighting still closes the old physical driver. The pin stays reserved through teardown.",
+        ],
+        [
+          "Ride tests",
+          "Does a heel-lift test need an app packet?",
+          "A ride test can advance state and check the exact time boundary directly. Actual app tests still exercise the packet interface.",
+          [
+            "Combined helper",
+            "Set footpad voltages",
+            "Advance simulated time",
+            "Build a telemetry request",
+            "Encode and discard reply",
+            "Assert ride state",
+          ],
+          ["Direct tick", "Set footpad voltages", "Advance simulated time", "Assert ride state"],
+          "Remote commands and tests of real response bytes retain explicit dispatch. The simulation remains a host test, separate from hardware validation.",
+        ],
+      ];
+      function compare() {
+        const [k, t, d, a, b, last] = diffs[flow];
+        let col = (arr, j) =>
+          '<section class=flow style="--color:' +
+          colors[j ? 1 : 0] +
+          '"><div class=cap>' +
+          (j ? "After" : "Before") +
+          "</div><h3>" +
+          arr[0] +
+          "</h3>" +
+          arr
+            .slice(1)
+            .map((s, i) => {
+              const [name, hint] = s.split("|");
+              return (
+                '<div class="step ' +
+                (i > 0 && i < arr.length - 2 ? "mark" : "") +
+                '"><strong>' +
+                name +
+                "</strong>" +
+                (hint ? "<em>" + hint + "</em>" : "") +
+                "</div>"
+              );
+            })
+            .join("<div class=arrow>↓</div>") +
+          "</section>";
+        $("body").innerHTML =
+          picker("which", "Change", diffs, flow) +
+          title(t, d) +
+          "<div class=cols>" +
+          col(a, 0) +
+          col(b, 1) +
+          "</div>" +
+          note("What stays the same", last, "", 1);
+        $("which").onchange = (e) => {
+          flow = +e.target.value;
+          compare();
+          $("which").focus();
+        };
+      }
+      function draw() {
+        document
+          .querySelectorAll("nav button")
+          .forEach((b, i) => b.setAttribute("aria-pressed", i === tab));
+        [systemMap, arch, ride, timing, compare, owners][tab]();
+      }
+      $("nav").innerHTML = names
+        .map((x, i) => '<button data-tab="' + i + '">' + x + "</button>")
+        .join("");
+      document.querySelectorAll("nav button").forEach(
+        (b) =>
+          (b.onclick = () => {
+            tab = +b.dataset.tab;
+            draw();
+          }),
+      );
+      draw();
+      let width = innerWidth;
+      window.addEventListener("resize", () => {
+        if (width !== innerWidth) {
+          width = innerWidth;
+          draw();
+        }
+      });
+    </script>
+  </body>
+</html>

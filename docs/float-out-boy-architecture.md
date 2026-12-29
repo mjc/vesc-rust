@@ -6,6 +6,10 @@ and sensor sample. The auxiliary worker owns the LED strip and maintenance
 timers. They share one SDK-managed
 [`FloatOutBoyPackageState`](../crates/float-out-boy/src/package/state.rs).
 
+Open the [interactive diagrams](float-out-boy-architecture.html) in a local
+browser to follow a ride, inspect lock boundaries or find the files that own
+each step. The diagrams work offline.
+
 ## What runs where
 
 ```mermaid
