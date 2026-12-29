@@ -275,6 +275,34 @@ enum StartupConfig {
     Configured,
 }
 
+/// Optional wakeup hint shared between main and aux startup.
+///
+/// Transient synchronization state is ignored by test equality comparisons.
+#[derive(Default)]
+struct StartupSignal(Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>);
+
+impl core::fmt::Debug for StartupSignal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("StartupSignal")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+impl Clone for StartupSignal {
+    fn clone(&self) -> Self {
+        Self(self.0.as_ref().and_then(vescpkg_rs::FallibleArc::try_clone))
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for StartupSignal {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 vescpkg_rs::typed_field_groups! {
     attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
     /// Latest ride readings and control history shared by main and the IMU callback.
@@ -408,6 +436,7 @@ pub struct FloatOutBoyPackageState {
     idle_voltage: BatteryVoltage,
     motor_duty_raw: Ratio,
     aux_initial_odometer: Option<OdometerMeters>,
+    startup_signal: StartupSignal,
     internal_leds: internal_leds::InternalLedSharedState,
     diagnostics: TestDiagnostics,
 }
@@ -469,6 +498,7 @@ impl FloatOutBoyPackageState {
             idle_voltage: BatteryVoltage::default(),
             motor_duty_raw: Ratio::default(),
             aux_initial_odometer: None,
+            startup_signal: StartupSignal::default(),
             internal_leds: internal_leds::InternalLedSharedState::default(),
             diagnostics: TestDiagnostics::default(),
         })
@@ -575,6 +605,28 @@ impl FloatOutBoyPackageState {
     /// Give the pre-thread odometer sample to the auxiliary worker exactly once.
     pub(crate) fn take_aux_initial_odometer(&mut self) -> Option<OdometerMeters> {
         self.aux_initial_odometer.take()
+    }
+
+    pub(in crate::package) fn install_startup_signal(
+        &mut self,
+        signal: vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>,
+    ) {
+        self.startup_signal = StartupSignal(Some(signal));
+    }
+
+    pub(in crate::package) fn clone_startup_signal(
+        &self,
+    ) -> Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>> {
+        self.startup_signal
+            .0
+            .as_ref()
+            .and_then(vescpkg_rs::FallibleArc::try_clone)
+    }
+
+    pub(in crate::package) fn take_startup_signal(
+        &mut self,
+    ) -> Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>> {
+        self.startup_signal.0.take()
     }
 
     pub(in crate::package) fn refresh_aux_motor_config(&mut self, config: MotorConfigSnapshot) {

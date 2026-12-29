@@ -905,3 +905,101 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     assert!(worker.step().is_some());
     assert!(fw.last_digital_write().is_some());
 }
+
+#[test]
+fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    assert_eq!(
+        pkg.with_state(FloatOutBoyPackageState::startup_configured),
+        Some(false)
+    );
+    let signal = pkg
+        .with_state(FloatOutBoyPackageState::clone_startup_signal)
+        .flatten()
+        .expect("startup semaphore installed before threads spawn");
+    assert_eq!(fw.semaphore_signal_count(), 0);
+
+    // Exercise the bounded wait path with a semaphore signal completing startup.
+    let mut main = None;
+    let ready = super::wait_for_startup_configured(&fw.threads(), Some(&signal), || {
+        if main.is_none() {
+            main = Some(
+                pkg.worker::<super::FloatOutBoyMainWorker>()
+                    .expect("main worker"),
+            );
+        }
+        pkg.with_state(FloatOutBoyPackageState::startup_configured)
+    });
+    assert_eq!(ready, Some(true));
+    assert_eq!(
+        fw.semaphore_timed_wait_ticks(),
+        Some(super::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
+    );
+    assert_eq!(fw.semaphore_signal_count(), 1);
+    assert_eq!(fw.thread_sleep_count(), 0);
+    assert!(
+        pkg.with_state(FloatOutBoyPackageState::clone_startup_signal)
+            .flatten()
+            .is_none()
+    );
+    drop(signal);
+
+    let aux = pkg.worker::<super::FloatOutBoyAuxWorker>();
+    assert!(aux.is_some());
+    assert_eq!(fw.thread_sleep_count(), 0);
+    assert_eq!(fw.thread_priority_change_count(), 1);
+    assert_eq!(fw.semaphore_free_count(), 1);
+}
+
+#[test]
+fn aux_startup_returns_none_when_terminated_without_hanging() {
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    fw.fail_semaphore_timeout();
+    fw.terminate_threads_after_checks(2);
+
+    assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());
+    assert_eq!(
+        fw.semaphore_timed_wait_ticks(),
+        Some(super::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
+    );
+    assert_eq!(fw.thread_sleep_count(), 0);
+    assert_eq!(fw.thread_priority_change_count(), 0);
+}
+
+#[test]
+fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    fw.fail_semaphore_creation();
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    assert!(
+        pkg.with_state(FloatOutBoyPackageState::clone_startup_signal)
+            .flatten()
+            .is_none()
+    );
+
+    fw.terminate_threads_after_checks(2);
+    assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());
+    assert_eq!(fw.semaphore_timed_wait_ticks(), None);
+    assert_eq!(fw.thread_sleep_count(), 1);
+
+    fw.terminate_threads_after_checks(usize::MAX);
+    let mut checks = 0;
+    let ready = super::wait_for_startup_configured(&fw.threads(), None, || {
+        checks += 1;
+        Some(checks >= 2)
+    });
+    assert_eq!(ready, Some(true));
+    assert_eq!(fw.semaphore_timed_wait_ticks(), None);
+    assert_eq!(fw.thread_sleep_count(), 3);
+}
