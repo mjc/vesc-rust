@@ -1212,6 +1212,7 @@ dependencies = [
  "proptest",
  "vesc-math",
  "vesc-protocol",
+ "vesc-units",
 ]
 
 [[package]]

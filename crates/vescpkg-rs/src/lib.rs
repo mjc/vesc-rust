@@ -144,7 +144,7 @@ pub mod logging;
 mod sqrt;
 #[cfg(feature = "math")]
 pub(crate) use sqrt::sqrt;
-/// Allocation-free filters, slews, kinematics, and ring-index math helpers.
+/// Allocation-free filters, slews, and kinematics helpers.
 pub mod numeric;
 pub mod nvm;
 pub mod packet;

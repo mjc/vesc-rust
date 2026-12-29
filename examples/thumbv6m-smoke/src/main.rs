@@ -12,7 +12,9 @@ use core::hint::black_box;
 use core::time::Duration;
 
 use refloat_protocol::info::{InfoReply, decode_info_body};
-use refloat_protocol::lcm::{LcmPollReply, decode_lcm_poll_body, encode_lcm_poll_reply};
+use refloat_protocol::lcm::{
+    ChargingState, LcmPollReply, decode_lcm_poll_body, encode_lcm_poll_reply,
+};
 use vesc_math::{
     By, DivConst, FixedRingIndex, percent_floor_from_permille, scale_ratio_floor,
     scale_ratio_round, scale_u8, slew_toward_i8,
@@ -25,6 +27,12 @@ use vesc_units::{
 };
 
 fn exercise(seed: u32) -> u32 {
+    let b = seed.to_le_bytes()[0];
+    let (q8, _) = b.div_rem_const::<10>();
+    exercise_math_and_units(seed).wrapping_add(exercise_protocols(b, q8))
+}
+
+fn exercise_math_and_units(seed: u32) -> u32 {
     let b = seed.to_le_bytes()[0];
     let h = u16::from_le_bytes([b, seed.to_le_bytes()[1]]);
     let signed = i32::from_le_bytes(seed.to_le_bytes());
@@ -75,11 +83,14 @@ fn exercise(seed: u32) -> u32 {
     let ticks = TickDuration::from_ticks(seed);
     let dur = Duration::from(ticks);
     let round_trip = TickDuration::checked_from_duration(dur).unwrap_or(TickDuration::ZERO);
-    acc = acc
-        .wrapping_add(u32::from(pack.as_decivolts().unsigned_abs()))
+    acc.wrapping_add(u32::from(pack.as_decivolts().unsigned_abs()))
         .wrapping_add(back_ca.as_centiamps().unsigned_abs())
         .wrapping_add(ticks.as_millis())
-        .wrapping_add(round_trip.as_ticks());
+        .wrapping_add(round_trip.as_ticks())
+}
+
+fn exercise_protocols(b: u8, q8: u8) -> u32 {
+    let mut acc = 0_u32;
 
     // vesc-protocol: telemetry view, IMU integer decode, short framing, CRC-16/32
     let mut raw_values = [0_u8; 54];
@@ -119,12 +130,26 @@ fn exercise(seed: u32) -> u32 {
     let mut reply_buf = [0_u8; 20];
     if let Ok(reply) = decode_lcm_poll_body(&poll_body) {
         if let LcmPollReply::Active(sample) = reply {
-            acc = acc.wrapping_add(u32::from(sample.voltage().get()));
+            acc = acc.wrapping_add(u32::from(
+                sample
+                    .voltage()
+                    .as_decivolt_voltage()
+                    .as_decivolts()
+                    .unsigned_abs(),
+            ));
         }
         if let Ok(len) = encode_lcm_poll_reply(&reply, &mut reply_buf) {
             acc = acc.wrapping_add(u32::try_from(len).unwrap_or(0));
         }
     }
+    let charging = black_box(ChargingState {
+        active: true,
+        decivolts: 504,
+        deciamps: 25,
+    });
+    acc = acc
+        .wrapping_add(u32::from(charging.voltage().as_decivolts().unsigned_abs()))
+        .wrapping_add(u32::from(charging.current().as_deciamps().unsigned_abs()));
 
     acc
 }

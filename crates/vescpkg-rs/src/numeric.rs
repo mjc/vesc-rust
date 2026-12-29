@@ -33,23 +33,6 @@ enum BiquadState {
 pub struct BiquadLowPass(BiquadState);
 
 #[cfg(feature = "math")]
-#[inline]
-fn biquad_tangent(radians: f32) -> f32 {
-    let x = radians.min(core::f32::consts::FRAC_PI_2 - 1e-5);
-    let invert = x > core::f32::consts::FRAC_PI_4;
-    let u = if invert {
-        core::f32::consts::FRAC_PI_2 - x
-    } else {
-        x
-    };
-    let u2 = u * u;
-    let numerator = u * (135_135.0 - u2 * (17_325.0 - u2 * (378.0 - u2)));
-    let denominator = 135_135.0 - u2 * (62_370.0 - u2 * (3_150.0 - 28.0 * u2));
-    let tangent = numerator / denominator;
-    if invert { 1.0 / tangent } else { tangent }
-}
-
-#[cfg(feature = "math")]
 impl BiquadLowPass {
     /// Configure the cutoff, sample rate, and quality factor.
     pub fn configure(&mut self, frequency: Frequency, sample_rate: SampleRate, quality: f32) {
@@ -68,7 +51,9 @@ impl BiquadLowPass {
             self.0 = BiquadState::Bypassed;
             return;
         }
-        let k = biquad_tangent(core::f32::consts::PI * ratio);
+        let k = vesc_math::tan(
+            (core::f32::consts::PI * ratio).min(core::f32::consts::FRAC_PI_2 - 1e-5),
+        );
         let norm = 1.0 / (1.0 + k / quality + k * k);
         if !norm.is_finite() {
             self.0 = BiquadState::Bypassed;
@@ -349,14 +334,9 @@ mod tests {
     #[cfg(feature = "math")]
     use super::MotorKinematicsConfig;
     use super::{FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier, MotorKinematics};
-    use crate::{
-        Angle, AngularVelocity, Frequency, Ratio, Rpm, RpmPerSecond, SampleRate, VescSeconds,
-    };
-    use vesc_math::FixedRingIndex;
-    use vesc_units::numeric::{
-        SmoothedAngleSlew, WrappedAngleMotion, angle_step, ema_alpha, ema_alpha_elapsed,
-        slew_toward,
-    };
+    #[cfg(feature = "math")]
+    use crate::Frequency;
+    use crate::{Angle, AngularVelocity, Ratio, Rpm, RpmPerSecond, SampleRate, VescSeconds};
 
     #[test]
     fn filtered_slew_preserves_the_second_order_step() {
@@ -379,81 +359,6 @@ mod tests {
         );
 
         assert!((state.value().as_degrees() - 0.000_112_55).abs() < 0.000_000_1);
-    }
-
-    #[test]
-    fn typed_angle_ramp_preserves_centering_and_per_sample_step() {
-        let step = angle_step(
-            AngularVelocity::from_degrees_per_second(30.0),
-            VescSeconds::from_seconds(0.01),
-        );
-        let mut state = SmoothedAngleSlew::default();
-
-        let output = state.advance(
-            Angle::from_degrees(3.0),
-            step,
-            Ratio::from_ratio_const(0.04),
-            Angle::from_degrees(1.5),
-        );
-        assert!((step.as_degrees() - 0.3).abs() <= f32::EPSILON);
-        assert!((output.as_degrees() - 0.012).abs() <= f32::EPSILON);
-        assert_eq!(state.setpoint(), output);
-    }
-
-    #[test]
-    fn smoothed_angle_slew_keeps_fixed_state_and_custom_center_window() {
-        let mut state = SmoothedAngleSlew::default();
-        let output = state.advance(
-            Angle::from_degrees(1.0),
-            Angle::from_degrees(0.25),
-            Ratio::from_ratio_const(0.02),
-            Angle::from_degrees(2.0),
-        );
-
-        assert_eq!(core::mem::size_of::<SmoothedAngleSlew>(), 8);
-        assert_eq!(output.as_degrees().to_bits(), 0.0025_f32.to_bits());
-    }
-
-    #[test]
-    fn clamps_without_overshooting_in_either_direction() {
-        assert_eq!(slew_toward(1.0_f32, 1.25, 0.5), 1.25);
-        assert_eq!(slew_toward(1.0_f32, 0.75, 0.5), 0.75);
-    }
-
-    #[test]
-    fn advances_by_one_step_in_either_direction() {
-        assert_eq!(slew_toward(1.0_f32, 3.0, 0.5), 1.5);
-        assert_eq!(slew_toward(1.0_f32, -1.0, 0.5), 0.5);
-    }
-
-    #[test]
-    fn preserves_typed_units() {
-        assert_eq!(
-            slew_toward(
-                Angle::from_degrees(1.0),
-                Angle::from_degrees(3.0),
-                Angle::from_degrees(0.5),
-            ),
-            Angle::from_degrees(1.5),
-        );
-    }
-
-    #[test]
-    fn preserves_source_nan_behavior() {
-        assert_eq!(slew_toward(1.0_f32, f32::NAN, 0.5), 0.5);
-        assert!(slew_toward(f32::NAN, 1.0, 0.5).is_nan());
-    }
-
-    #[test]
-    fn fixed_ring_index_replaces_the_oldest_slot_and_wraps() {
-        let mut values = [0; 3];
-        let mut index = FixedRingIndex::default();
-
-        assert_eq!(index.replace_and_advance(&mut values, 1), 0);
-        assert_eq!(index.replace_and_advance(&mut values, 2), 0);
-        assert_eq!(index.replace_and_advance(&mut values, 3), 0);
-        assert_eq!(index.replace_and_advance(&mut values, 4), 1);
-        assert_eq!(values, [4, 2, 3]);
     }
 
     #[test]
@@ -669,119 +574,6 @@ mod tests {
                 quality,
             );
             assert_f32_eq!(filter.process(12.5), 12.5);
-        }
-    }
-
-    #[test]
-    fn wrapped_angle_motion_filters_boundary_crossings_and_aggregates_motion() {
-        let mut motion = WrappedAngleMotion::default();
-        let elapsed = VescSeconds::from_seconds(0.01);
-        let limit = AngularVelocity::from_degrees_per_second(10.0);
-        let smoothing = Ratio::from_ratio_const(0.2);
-        let threshold = AngularVelocity::from_degrees_per_second(1.0);
-
-        motion.observe(
-            Angle::from_degrees(179.95),
-            elapsed,
-            limit,
-            smoothing,
-            threshold,
-        );
-        motion.observe(
-            Angle::from_degrees(-179.95),
-            elapsed,
-            limit,
-            smoothing,
-            threshold,
-        );
-
-        assert!(motion.rate().is_positive());
-        assert!(motion.aggregate().is_positive());
-        assert!(motion.rate() <= limit);
-    }
-
-    #[test]
-    fn wrapped_angle_motion_clears_aggregate_when_filtered_direction_reverses() {
-        let mut motion = WrappedAngleMotion::default();
-        let elapsed = VescSeconds::from_seconds(1.0);
-        let limit = AngularVelocity::from_degrees_per_second(1.0);
-        let smoothing = Ratio::from_ratio_const(1.0);
-        let threshold = AngularVelocity::from_degrees_per_second(0.01);
-
-        motion.observe(
-            Angle::from_degrees(1.0),
-            elapsed,
-            limit,
-            smoothing,
-            threshold,
-        );
-        motion.observe(Angle::ZERO, elapsed, limit, smoothing, threshold);
-
-        assert!(motion.rate().is_negative());
-        assert_eq!(motion.aggregate(), Angle::from_degrees(-1.0));
-    }
-
-    #[test]
-    fn wrapped_angle_motion_preserves_layout_wrap_and_zero_delta_filtering() {
-        assert_eq!(core::mem::size_of::<WrappedAngleMotion>(), 12);
-        let elapsed = VescSeconds::from_seconds(0.01);
-        let limit = AngularVelocity::from_degrees_per_second(10.0);
-        let smoothing = Ratio::from_ratio_const(0.2);
-        let threshold = AngularVelocity::from_degrees_per_second(4.0);
-        let mut wrapped = WrappedAngleMotion::from_parts(
-            Angle::from_degrees(179.95),
-            AngularVelocity::ZERO,
-            Angle::ZERO,
-        );
-        wrapped.observe(
-            Angle::from_degrees(-179.95),
-            elapsed,
-            limit,
-            smoothing,
-            threshold,
-        );
-        assert!((wrapped.rate().as_degrees_per_second() - 2.0).abs() < 0.000_1);
-
-        let mut stationary = WrappedAngleMotion::from_parts(
-            Angle::from_degrees(10.0),
-            AngularVelocity::from_degrees_per_second(10.0),
-            Angle::ZERO,
-        );
-        stationary.observe(
-            Angle::from_degrees(10.0),
-            elapsed,
-            limit,
-            smoothing,
-            threshold,
-        );
-        assert!((stationary.rate().as_degrees_per_second() - 8.0).abs() < 0.000_01);
-    }
-
-    #[test]
-    fn ema_alpha_elapsed_handles_positive_and_non_positive_steps() {
-        assert_eq!(
-            ema_alpha_elapsed(Frequency::from_hertz(25.0), VescSeconds::from_seconds(0.0)),
-            0.0
-        );
-        assert_eq!(
-            ema_alpha_elapsed(
-                Frequency::from_hertz(2.0),
-                VescSeconds::from_seconds(0.03125)
-            ),
-            ema_alpha(Frequency::from_hertz(2.0), SampleRate::from_hertz(32.0))
-        );
-        for invalid in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_f32_eq!(
-                ema_alpha(
-                    Frequency::from_hertz(invalid),
-                    SampleRate::from_hertz(500.0)
-                ),
-                0.0
-            );
-            assert_f32_eq!(
-                ema_alpha(Frequency::from_hertz(10.0), SampleRate::from_hertz(invalid)),
-                0.0
-            );
         }
     }
 

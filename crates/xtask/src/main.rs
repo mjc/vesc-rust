@@ -77,7 +77,7 @@ Tasks:
   clippy-pedantic              clippy::pedantic across workspace crates (excluding cargo-vescpkg, xtask)
   vescpkg-rs-sys-target-check  verify zero normal deps and thumbv7em check
   thumb-dispatch-smoke         lower thumbv7em bitcode and verify VescIf dispatch offsets
-  thumbv6m-check               check portable crates on thumbv6m-none-eabi and audit forbidden symbols
+  thumbv6m-check               check portable crates and link thumbv6m-smoke on thumbv6m-none-eabi
   arm-gates                    all ARM target checks, thumb smoke, and representative package builds
   arm-noalloc-check            check vescpkg-rs without default features on thumbv7em
   arm-clippy                   pedantic clippy for vescpkg-rs-sys and release ARM examples

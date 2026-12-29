@@ -74,6 +74,7 @@ fn angle_step_rejects_non_positive_or_non_finite_elapsed_time() {
 
 #[test]
 fn wrapped_angle_motion_crosses_both_degree_boundaries_and_limits_rate() {
+    assert_eq!(core::mem::size_of::<WrappedAngleMotion>(), 12);
     let mut clockwise = WrappedAngleMotion::default();
     clockwise.observe(
         Angle::from_degrees(179.9),
@@ -274,6 +275,7 @@ fn ema_alpha_tau_matches_exact_exponential_and_is_continuous() {
 
 #[test]
 fn smoothed_angle_slew_advances_and_exposes_its_setpoint() {
+    assert_eq!(core::mem::size_of::<SmoothedAngleSlew>(), 8);
     let mut slew = SmoothedAngleSlew::default();
     let output = slew.advance(
         Angle::from_degrees(3.0),

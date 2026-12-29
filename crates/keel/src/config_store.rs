@@ -234,7 +234,7 @@ pub(crate) fn decode_image(bytes: &[u8; IMAGE_LEN]) -> Result<KeelSettings, Conf
         .get(60..64)
         .and_then(|slice| slice.try_into().ok())
         .ok_or(ConfigParseError::InvalidLength)?;
-    if crc32(prefix) != u32::from_le_bytes(stored_crc_bytes) {
+    if vesc_protocol::crc32_ieee(prefix) != u32::from_le_bytes(stored_crc_bytes) {
         return Err(ConfigParseError::ChecksumMismatch);
     }
     let mode_byte = *bytes.get(5).ok_or(ConfigParseError::InvalidLength)?;
@@ -357,30 +357,6 @@ const fn config_floats(settings: KeelSettings) -> [f32; 12] {
     ]
 }
 
-const fn crc32_with_poly(bytes: &[u8], poly: u32, limit: usize) -> u32 {
-    let mut crc = !0_u32;
-    let mut index = 0_usize;
-    let mut remaining = bytes;
-    while index < limit {
-        let Some((&byte, tail)) = remaining.split_first() else {
-            break;
-        };
-        crc ^= u32::from_le_bytes([byte, 0, 0, 0]);
-        let mut bit = 0_u8;
-        while bit < 8 {
-            crc = (crc >> 1) ^ (poly & 0_u32.wrapping_sub(crc & 1));
-            bit = bit.saturating_add(1);
-        }
-        index = index.saturating_add(1);
-        remaining = tail;
-    }
-    !crc
-}
-
-const fn crc32(bytes: &[u8]) -> u32 {
-    crc32_with_poly(bytes, 0xedb8_8320, bytes.len())
-}
-
 const fn write_bytes_at<const N: usize>(bytes: &mut [u8; N], index: usize, encoded: &[u8]) {
     let mut remaining: &mut [u8] = bytes;
     let mut offset = 0_usize;
@@ -423,7 +399,10 @@ const fn write_u32_le<const N: usize>(bytes: &mut [u8; N], index: usize, value: 
 }
 
 const fn crc32_image_prefix(image: &[u8; IMAGE_LEN]) -> u32 {
-    crc32_with_poly(image, 0xedb8_8320, 60)
+    let Some((prefix, _)) = image.split_first_chunk::<60>() else {
+        return 0;
+    };
+    vesc_protocol::crc32_ieee(prefix)
 }
 
 #[cfg(test)]

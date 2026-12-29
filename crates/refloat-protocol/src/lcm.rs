@@ -8,6 +8,7 @@ use vesc_protocol::{
     buffer::{decode_wire_bool, float32_auto_bits, read_float32_auto},
     seal_short_frame,
 };
+use vesc_units::{DeciampCurrent, DecivoltVoltage};
 
 use crate::state::{FootpadState, RefloatState};
 use crate::{
@@ -174,6 +175,13 @@ impl Decivolts {
     pub const fn to_be_bytes(self) -> [u8; 2] {
         self.0.get().to_be_bytes()
     }
+
+    /// Convert this validated pack voltage to a signed [`DecivoltVoltage`].
+    #[inline]
+    #[must_use]
+    pub const fn as_decivolt_voltage(self) -> DecivoltVoltage {
+        DecivoltVoltage::from_decivolts(self.0.get().cast_signed())
+    }
 }
 
 impl From<Decivolts> for u16 {
@@ -183,12 +191,28 @@ impl From<Decivolts> for u16 {
     }
 }
 
+impl From<Decivolts> for DecivoltVoltage {
+    #[inline]
+    fn from(value: Decivolts) -> Self {
+        value.as_decivolt_voltage()
+    }
+}
+
 impl TryFrom<u16> for Decivolts {
     type Error = DecodeError;
 
     #[inline]
     fn try_from(value: u16) -> Result<Self, Self::Error> {
         Self::try_new(value).ok_or(DecodeError::InvalidVoltage)
+    }
+}
+
+impl TryFrom<DecivoltVoltage> for Decivolts {
+    type Error = DecodeError;
+
+    #[inline]
+    fn try_from(value: DecivoltVoltage) -> Result<Self, Self::Error> {
+        Self::from_wire_i16(value.as_decivolts()).ok_or(DecodeError::InvalidVoltage)
     }
 }
 
@@ -786,6 +810,13 @@ impl LcmPollTelemetry {
     /// Size of the callback header, telemetry and brightness, before any relay.
     pub const WITH_BRIGHTNESS_LEN: usize =
         LCM_POLL_APP_HEADER.len() + TELEMETRY_LEN + BRIGHTNESS_LEN;
+
+    /// Pack input voltage as a typed [`DecivoltVoltage`].
+    #[inline]
+    #[must_use]
+    pub const fn voltage(self) -> DecivoltVoltage {
+        DecivoltVoltage::from_decivolts(self.decivolts)
+    }
 
     /// Encode a compact ESC reply without lighting or relay bytes.
     #[inline]
@@ -1714,6 +1745,20 @@ impl ChargingState {
     /// Exact byte length of the `COMM_CUSTOM_APP_DATA` payload (`[101, 28, ...]`).
     pub const APP_DATA_LEN: usize = 8;
 
+    /// Charger/pack voltage as a typed [`DecivoltVoltage`].
+    #[inline]
+    #[must_use]
+    pub const fn voltage(self) -> DecivoltVoltage {
+        DecivoltVoltage::from_decivolts(self.decivolts)
+    }
+
+    /// Charge current as a typed [`DeciampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn current(self) -> DeciampCurrent {
+        DeciampCurrent::from_deciamps(self.deciamps)
+    }
+
     /// Encode the 6-byte body following `[36, 101, 28]`.
     #[inline]
     #[must_use]
@@ -2272,5 +2317,43 @@ mod tests {
             let _ = LcmLightCtrl::decode(&bytes);
             let _ = LcmDeviceInfo::decode(&bytes);
         }
+    }
+
+    #[test]
+    fn typed_electrical_unit_accessors_match_raw_lcm_fields() {
+        const VALID: Decivolts = match Decivolts::try_new(504) {
+            Some(v) => v,
+            None => panic!("504 dV is valid"),
+        };
+        const TYPED_V: DecivoltVoltage = VALID.as_decivolt_voltage();
+        assert_eq!(TYPED_V, DecivoltVoltage::from_decivolts(504));
+        assert_eq!(DecivoltVoltage::from(VALID), TYPED_V);
+        assert_eq!(Decivolts::try_from(TYPED_V), Ok(VALID));
+        assert_eq!(
+            Decivolts::try_from(DecivoltVoltage::ZERO),
+            Err(DecodeError::InvalidVoltage)
+        );
+        assert_eq!(
+            Decivolts::try_from(DecivoltVoltage::from_decivolts(-1)),
+            Err(DecodeError::InvalidVoltage)
+        );
+
+        let telemetry = LcmPollTelemetry {
+            flags: 0,
+            fault: 0,
+            level: 0,
+            erpm: 0,
+            input_amps: 0,
+            decivolts: 625,
+        };
+        assert_eq!(telemetry.voltage(), DecivoltVoltage::from_decivolts(625));
+
+        let charging = ChargingState {
+            active: true,
+            decivolts: 840,
+            deciamps: -35,
+        };
+        assert_eq!(charging.voltage(), DecivoltVoltage::from_decivolts(840));
+        assert_eq!(charging.current(), DeciampCurrent::from_deciamps(-35));
     }
 }
