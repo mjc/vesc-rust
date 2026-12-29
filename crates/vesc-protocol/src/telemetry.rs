@@ -1,6 +1,6 @@
 //! Standard VESC telemetry payloads, including the command byte but excluding UART framing.
 
-use crate::{BeReader, parse_short_frame, seal_short_frame};
+use crate::{parse_short_frame, seal_short_frame};
 
 use crate::comm::{COMM_GET_IMU_DATA, COMM_GET_VALUES};
 /// IMU channel mask bit for roll (radians).
@@ -408,13 +408,12 @@ pub struct ImuRollPitch {
 #[must_use]
 pub fn decode_imu_roll_pitch(payload: &[u8]) -> Option<ImuRollPitch> {
     let (reply, tail) = payload.split_first_chunk::<11>()?;
-    let (header, body) = reply.split_first_chunk::<3>()?;
-    if *header != IMU_ROLL_PITCH_REQUEST {
+    let [cmd, hi, lo, r0, r1, r2, r3, p0, p1, p2, p3] = *reply;
+    if [cmd, hi, lo] != IMU_ROLL_PITCH_REQUEST {
         return None;
     }
-    let mut r = BeReader::new(body);
-    let roll_degrees = radians_bits_to_degrees(r.read_u32().ok()?)?;
-    let pitch_degrees = radians_bits_to_degrees(r.read_u32().ok()?)?;
+    let roll_degrees = radians_bits_to_degrees(u32::from_be_bytes([r0, r1, r2, r3]))?;
+    let pitch_degrees = radians_bits_to_degrees(u32::from_be_bytes([p0, p1, p2, p3]))?;
     let controller_id = match tail {
         [] => None,
         [id] => Some(*id),

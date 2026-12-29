@@ -37,13 +37,7 @@ pub const fn seal_short_frame(frame: &mut [u8]) -> bool {
     if body.is_empty() || body.len() > 255 {
         return false;
     }
-    // `body.len()`` is checked in `1..=255` above.
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "body.len() is explicitly bounded to 1..=255"
-    )]
-    let body_len = body.len() as u8;
+    let body_len = body.len().to_le_bytes()[0];
     *start = SHORT_FRAME_START;
     *len_slot = body_len;
     let [hi, lo] = crc16(body).to_be_bytes();
