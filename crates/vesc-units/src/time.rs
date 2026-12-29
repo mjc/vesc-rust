@@ -53,15 +53,19 @@ impl TickDuration {
     /// Convert a standard duration only if it fits in whole system ticks.
     #[must_use]
     pub fn checked_from_duration(duration: Duration) -> Option<Self> {
+        const MAX_WHOLE_SECS: u32 = u32::MAX / SYSTEM_TICK_RATE_HZ;
         let (subsec_ticks, rem_nanos) =
             div_rem_const_u32::<NANOS_PER_TICK>(duration.subsec_nanos());
         if rem_nanos != 0 {
             return None;
         }
-        let whole = u32::try_from(duration.as_secs())
-            .ok()?
-            .checked_mul(SYSTEM_TICK_RATE_HZ)?;
-        whole.checked_add(subsec_ticks).map(Self::from_ticks)
+        let secs = u32::try_from(duration.as_secs()).ok()?;
+        if secs > MAX_WHOLE_SECS {
+            return None;
+        }
+        secs.wrapping_mul(SYSTEM_TICK_RATE_HZ)
+            .checked_add(subsec_ticks)
+            .map(Self::from_ticks)
     }
 
     /// Convert whole seconds, clamping at the largest representable interval.
@@ -85,9 +89,12 @@ impl TickDuration {
 
 impl From<TickDuration> for Duration {
     fn from(ticks: TickDuration) -> Self {
+        const MAX_REM_TICKS: u32 = SYSTEM_TICK_RATE_HZ - 1;
         let (secs, rem_ticks) = div_rem_const_u32::<SYSTEM_TICK_RATE_HZ>(ticks.as_ticks());
-        // `rem_ticks < SYSTEM_TICK_RATE_HZ`, so `rem_ticks * NANOS_PER_TICK < 1_000_000_000`.
-        Self::new(u64::from(secs), rem_ticks.wrapping_mul(NANOS_PER_TICK))
+        // Bound `rem_ticks` visibly so LLVM proves `nanos < 1_000_000_000` and
+        // eliminates `Duration::new`'s division-by-1e9 normalization branch.
+        let bounded_rem = rem_ticks.min(MAX_REM_TICKS);
+        Self::new(u64::from(secs), bounded_rem.wrapping_mul(NANOS_PER_TICK))
     }
 }
 
