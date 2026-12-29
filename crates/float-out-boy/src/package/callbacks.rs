@@ -8,37 +8,54 @@ use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataComma
 pub(crate) struct FloatOutBoyAppData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FloatOutBoyCommandHeaderError {
+enum CommandError {
     Truncated(usize),
     InvalidPackageId(u8),
+    InvalidLength(usize),
 }
 
 fn float_out_boy_command(
     bytes: &[u8],
-) -> Result<Option<(FloatOutBoyAppDataCommand, &[u8])>, FloatOutBoyCommandHeaderError> {
+) -> Result<Option<(FloatOutBoyAppDataCommand, &[u8])>, CommandError> {
+    use FloatOutBoyAppDataCommand as Command;
+
     let [package_id, command, payload @ ..] = bytes else {
-        return Err(FloatOutBoyCommandHeaderError::Truncated(bytes.len()));
+        return Err(CommandError::Truncated(bytes.len()));
     };
     if *package_id != FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID {
-        return Err(FloatOutBoyCommandHeaderError::InvalidPackageId(*package_id));
+        return Err(CommandError::InvalidPackageId(*package_id));
     }
-    Ok(FloatOutBoyAppDataCommand::try_from(*command)
-        .ok()
-        .map(|command| (command, payload)))
+    let Ok(command) = FloatOutBoyAppDataCommand::try_from(*command) else {
+        return Ok(None);
+    };
+    let valid_length = match command {
+        Command::TuneOther => payload.len() >= 12,
+        Command::TuneTilt => payload.len() >= 5,
+        Command::GetAllData => payload.len() == 1,
+        Command::Lock | Command::Handtest => !payload.is_empty(),
+        Command::Booster => payload.len() == 4,
+        Command::Flywheel => payload.len() >= 6,
+        _ => true,
+    };
+    if !valid_length {
+        return Err(CommandError::InvalidLength(bytes.len()));
+    }
+    Ok(Some((command, payload)))
 }
 
 #[inline(never)]
-fn log_float_out_boy_command_header_error(
-    effects: &vescpkg_rs::FirmwareEffects,
-    error: FloatOutBoyCommandHeaderError,
-) {
+fn log_command_error(effects: &vescpkg_rs::FirmwareEffects, error: CommandError) {
     let mut log = vescpkg_rs::FirmwareLog::<64>::new();
     match error {
-        FloatOutBoyCommandHeaderError::Truncated(len) => {
+        CommandError::Truncated(len) => {
             log.write_bytes(b"Received command data too short: ");
             log.write_bytes(if len == 0 { b"0 bytes." } else { b"1 byte." });
         }
-        FloatOutBoyCommandHeaderError::InvalidPackageId(package_id) => {
+        CommandError::InvalidLength(len) => {
+            log.write_bytes(b"Command data length incorrect: ");
+            log.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
+        }
+        CommandError::InvalidPackageId(package_id) => {
             log.write_bytes(b"Invalid Package ID: ");
             log.write_u8_decimal(package_id);
         }
@@ -144,31 +161,16 @@ fn handle_config_restore_packet(
     true
 }
 
-fn command_flag(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    payload: &[u8],
-) -> Option<bool> {
-    let [flag, ..] = payload else {
-        // Only the two-byte package and command header was received.
-        context.with_effects(|effects| {
-            let mut log = vescpkg_rs::FirmwareLog::<64>::new();
-            log.write_bytes(b"Command data length incorrect: 2");
-            let _ = log.flush(effects);
-        });
-        return None;
-    };
-    Some(*flag != 0)
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_lock_packet(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let Some(disabled) = command_flag(context, payload) else {
+    let [flag, ..] = payload else {
         return false;
     };
+    let disabled = *flag != 0;
     let token = context.with_state_mut(|state| {
         if state.is_running() {
             None
@@ -213,9 +215,10 @@ fn handle_handtest_packet(
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let Some(enable) = command_flag(context, payload) else {
+    let [flag, ..] = payload else {
         return false;
     };
+    let enable = *flag != 0;
     let Some(action) = context.with_state_mut(|state| state.prepare_handtest_command(enable))
     else {
         return false;
@@ -488,7 +491,7 @@ pub(super) fn dispatch_app_data(
         Ok(Some(command)) => command,
         Ok(None) => return false,
         Err(error) => {
-            context.with_effects(|effects| log_float_out_boy_command_header_error(effects, error));
+            context.with_effects(|effects| log_command_error(effects, error));
             return false;
         }
     };

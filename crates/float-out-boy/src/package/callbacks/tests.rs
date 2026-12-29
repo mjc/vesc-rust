@@ -83,6 +83,32 @@ fn app_data_callback_logs_malformed_commands_before_state_access() {
 }
 
 #[test]
+fn malformed_payloads_log_the_full_packet_length_without_touching_state() {
+    use FloatOutBoyAppDataCommand as Command;
+
+    for (command, len) in [
+        (Command::TuneOther, 13),
+        (Command::TuneTilt, 6),
+        (Command::GetAllData, 2),
+        (Command::GetAllData, 4),
+        (Command::Booster, 5),
+        (Command::Booster, 260),
+        (Command::Flywheel, 7),
+    ] {
+        let firmware = FirmwareTest::new();
+        let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+        let mut context = TestCallbackContext::new(&mut state);
+        let mut packet = std::vec![0; len];
+        packet[..2].copy_from_slice(&[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command.id()]);
+        let outcome = context.app_data::<FloatOutBoyAppData>(&packet);
+        assert_eq!(outcome.state_phase_count(), 0, "{command:?}");
+        assert_eq!(outcome.reply(), None, "{command:?}");
+        let expected = std::format!("Command data length incorrect: {len}");
+        assert_eq!(last_log(&firmware), expected.as_bytes(), "{command:?}");
+    }
+}
+
+#[test]
 fn recorder_responses_and_reserved_debug_are_rejected_without_state_access() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
