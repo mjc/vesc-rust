@@ -887,7 +887,7 @@ pub(super) fn refresh(
     imu: &ImuRuntimeSnapshot,
     system_time_ticks: SystemInstant,
     elapsed: VescSeconds,
-) -> bool {
+) -> (bool, Option<super::DataRecorderTrigger>) {
     let mut phase = prepare_tick(state, local, imu, system_time_ticks, elapsed);
     let mut continuous_beep = footpad_warning(state, &phase);
     if continuous_beep {
@@ -898,27 +898,26 @@ pub(super) fn refresh(
     let ride_state = phase.ride_state;
     let run_state = ride_state.run_state();
     let darkride_active = ride_state.darkride().is_active();
-    match transition {
-        FloatOutBoyStateTransition::Stop(condition) => {
-            state.record_fault_stop(
-                local,
-                system_time_ticks,
-                Some(condition),
-                darkride_active,
-                false,
-            );
-        }
+    let recorder_trigger = match transition {
+        FloatOutBoyStateTransition::Stop(condition) => Some(state.record_fault_stop(
+            local,
+            system_time_ticks,
+            Some(condition),
+            darkride_active,
+            false,
+        )),
         FloatOutBoyStateTransition::FlywheelFootpadStop => {
-            state.record_fault_stop(local, system_time_ticks, None, darkride_active, true);
+            Some(state.record_fault_stop(local, system_time_ticks, None, darkride_active, true))
         }
-        FloatOutBoyStateTransition::Engage => state.record_engage(local, system_time_ticks),
+        FloatOutBoyStateTransition::Engage => Some(state.record_engage(local, system_time_ticks)),
         FloatOutBoyStateTransition::None if run_state == FloatOutBoyRunState::Running => {
             local
                 .darkride
                 .note_running_tick(ride_state.darkride(), system_time_ticks);
+            None
         }
-        FloatOutBoyStateTransition::None | FloatOutBoyStateTransition::RestoreFlywheel => {}
-    }
+        FloatOutBoyStateTransition::None | FloatOutBoyStateTransition::RestoreFlywheel => None,
+    };
     phase.ride_state = apply_float_out_boy_transition(ride_state, transition);
 
     let reset_runtime =
@@ -995,7 +994,10 @@ pub(super) fn refresh(
     ) {
         super::config_runtime::refresh_disabled_state(state);
     }
-    transition == FloatOutBoyStateTransition::RestoreFlywheel
+    (
+        transition == FloatOutBoyStateTransition::RestoreFlywheel,
+        recorder_trigger,
+    )
 }
 
 #[cfg(test)]

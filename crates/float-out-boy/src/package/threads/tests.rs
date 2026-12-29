@@ -121,7 +121,7 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
     let telemetry = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     let mut local = super::MainLoopLocalState::for_state(&state);
     let mut write = None;
-    let (outcome, _) = super::prepare_main_thread_state_tick(
+    let (outcome, _, _) = super::prepare_main_thread_state_tick(
         &mut state,
         &mut local,
         *firmware.firmware(),
@@ -290,7 +290,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
     let mut local = super::MainLoopLocalState::for_state(&state);
 
-    let outcome = super::prepare_main_thread_state_tick(
+    let (outcome, command, _) = super::prepare_main_thread_state_tick(
         &mut state,
         &mut local,
         *firmware.firmware(),
@@ -305,7 +305,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     );
 
     assert_eq!(firmware.foc_tone_command_count(), 0);
-    let (super::MainThreadTickOutcome::Finished(_), Some(command)) = outcome else {
+    let (super::MainThreadTickOutcome::Finished(_), Some(command)) = (outcome, command) else {
         panic!("expected finished tick with deferred haptic audio command");
     };
     command.apply(firmware.audio());
@@ -758,7 +758,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
     let mut paints = 0;
     let mut painted = [0; 4];
 
-    let snapshot =
+    let (snapshot, _) =
         prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0 / 30.0, |renderer| {
         paints += 1;
@@ -918,8 +918,8 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
         Some(false)
     );
     let signal = pkg
-        .with_state(FloatOutBoyPackageState::clone_startup_signal)
-        .expect("package state");
+        .with_shared_state(crate::package::FloatOutBoySharedState::clone_startup_signal)
+        .expect("shared state");
     assert!(
         signal.is_present(),
         "startup semaphore installed before threads spawn"
@@ -944,16 +944,13 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
     );
     assert_eq!(fw.semaphore_signal_count(), 1);
     assert_eq!(fw.thread_sleep_count(), 0);
-    assert!(
-        !pkg.with_state(FloatOutBoyPackageState::clone_startup_signal)
-            .expect("package state")
-            .is_present()
-    );
 
     let aux = pkg.worker::<super::FloatOutBoyAuxWorker>();
     assert!(aux.is_some());
     assert_eq!(fw.thread_sleep_count(), 0);
     assert_eq!(fw.thread_priority_change_count(), 1);
+    assert_eq!(fw.semaphore_free_count(), 0);
+    assert!(pkg.stop());
     assert_eq!(fw.semaphore_free_count(), 1);
 }
 
@@ -985,8 +982,8 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
     assert!(
-        !pkg.with_state(FloatOutBoyPackageState::clone_startup_signal)
-            .expect("package state")
+        !pkg.with_shared_state(crate::package::FloatOutBoySharedState::clone_startup_signal)
+            .expect("shared state")
             .is_present()
     );
 

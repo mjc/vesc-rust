@@ -126,11 +126,13 @@ pub(in crate::package) fn info(
         .gnss()
         .snapshot()
         .is_ok_and(|sample| sample.sample_time() != vescpkg_rs::SampleTime::Unavailable);
-    let (mode, internal, recorder) = context.with_state(|state| {
+    let recorder = context
+        .with_shared_state(super::FloatOutBoySharedState::data_recorder_capable)
+        .unwrap_or(false);
+    let (mode, internal) = context.with_state(|state| {
         (
             state.serialized_config.hardware_led_mode().id(),
             state.internal_leds_capable(),
-            state.data_recorder.has_capability(),
         )
     });
     let response = encode_float_out_boy_info_response(payload, mode, internal, recorder, gnss);
@@ -174,10 +176,13 @@ pub(in crate::package) fn realtime_data(
     now: &mut impl FnMut() -> SystemInstant,
 ) -> bool {
     let timestamp = now();
+    let recorder_flags = context
+        .with_shared_state(super::FloatOutBoySharedState::data_recorder_flags)
+        .unwrap_or_default();
     let (payloads, header, tail, live) = context.with_state(|state| {
         (
             state.all_data_payloads,
-            state.realtime_header(timestamp),
+            state.realtime_header(timestamp, recorder_flags),
             FloatOutBoyRealtimeTail::new(
                 state.alert_tracker.active_alert_mask(),
                 state.alert_tracker.firmware_fault_code(),
@@ -227,10 +232,13 @@ pub(in crate::package) fn realtime_selected(
     let mask1 = RtMask1::from_bits_retain(request.mask1());
     let mask2 = RtMask2::from_bits_retain(request.mask2());
     let timestamp = now();
+    let recorder_flags = context
+        .with_shared_state(super::FloatOutBoySharedState::data_recorder_flags)
+        .unwrap_or_default();
     let (payloads, header, live) = context.with_state(|state| {
         (
             state.all_data_payloads,
-            state.realtime_header(timestamp),
+            state.realtime_header(timestamp, recorder_flags),
             state.selected_live_values(request),
         )
     });
@@ -242,7 +250,11 @@ pub(in crate::package) fn realtime_selected(
 }
 
 impl FloatOutBoyPackageState {
-    fn realtime_header(&self, timestamp: SystemInstant) -> FloatOutBoyRealtimeDataHeader {
+    fn realtime_header(
+        &self,
+        timestamp: SystemInstant,
+        recorder_flags: crate::protocol::FloatOutBoyDataRecorderFlags,
+    ) -> FloatOutBoyRealtimeDataHeader {
         let payloads = &self.all_data_payloads;
         FloatOutBoyRealtimeDataHeader::new(
             timestamp,
@@ -251,7 +263,7 @@ impl FloatOutBoyPackageState {
             payloads.beep_reason(),
         )
         .with_fatal_error(self.alert_tracker.fatal_error())
-        .with_data_recorder(self.data_recorder.available_flags())
+        .with_data_recorder(recorder_flags)
     }
 
     fn selected_live_values(

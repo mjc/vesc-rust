@@ -1,8 +1,9 @@
-use super::FloatOutBoyPackageState;
+use super::{FloatOutBoyPackageState, FloatOutBoySharedState};
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS,
-    FloatOutBoyAppDataCommand, FloatOutBoyRunState, FloatOutBoyWheelSlipState,
-    counted_item_ids_len, realtime_value, write_counted_item_ids,
+    FloatOutBoyAppDataCommand, FloatOutBoyDataRecorderFlags, FloatOutBoyRealtimeLiveValues,
+    FloatOutBoyRunState, FloatOutBoyWheelSlipState, counted_item_ids_len, realtime_value,
+    write_counted_item_ids,
 };
 use vescpkg_rs::{DataRecorder, RecordingWindow, SampleRate, SystemInstant, VescMessage};
 
@@ -104,6 +105,42 @@ impl DataRecorderReplySnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum DataRecorderTrigger {
+    Start,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::package) struct DataRecorderSampleSnapshot {
+    pub(super) all_data_payloads: super::RideData,
+    pub(super) live_values: FloatOutBoyRealtimeLiveValues,
+}
+
+fn encode_sample(snapshot: DataRecorderSampleSnapshot) -> [u8; SAMPLE_SIZE] {
+    let ride_state = snapshot.all_data_payloads.ride_state();
+    let flags = ride_state.setpoint_adjustment().id() << 4
+        | snapshot.all_data_payloads.footpad().state().id() << 2
+        | u8::from(ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected) << 1
+        | u8::from(ride_state.run_state() == FloatOutBoyRunState::Running);
+    let mut sample = [0_u8; SAMPLE_SIZE];
+    sample[4] = flags;
+    for (target, item) in sample[5..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS)
+    {
+        *target = vescpkg_rs::protocol_buffer::float16_auto_bits(realtime_value(
+            &snapshot.all_data_payloads,
+            item,
+            snapshot.live_values,
+        ))
+        .to_be_bytes();
+    }
+    sample
+}
+
 pub(super) const fn default_data_recorder() -> FloatOutBoyDataRecorder {
     DataRecorder::new(
         #[cfg(test)]
@@ -115,126 +152,149 @@ pub(super) const fn default_data_recorder() -> FloatOutBoyDataRecorder {
 }
 
 impl FloatOutBoyPackageState {
-    pub(crate) fn stop_data_recorder(&mut self) {
-        self.data_recorder.replace_storage(None);
-    }
-
-    pub(crate) fn initialize_data_recorder(
-        &mut self,
-        buffer: Option<vescpkg_rs::FirmwareDataRecorderBuffer>,
-    ) {
-        let Ok(window) = RecordingWindow::try_new(TARGET_RECORDING_WINDOW) else {
-            self.data_recorder.replace_storage(None);
-            return;
-        };
-        let storage = buffer.filter(|buffer| buffer.len() >= SAMPLE_SIZE);
-        #[cfg(test)]
-        let storage = storage.map(|_| [0; TEST_SAMPLE_CAPACITY * SAMPLE_SIZE]);
-        if self.data_recorder.initialize(storage, window).is_err() {
-            self.data_recorder.replace_storage(None);
-        }
-    }
-
-    pub(crate) fn configure_data_recorder_sample_rate(&mut self, sample_rate: SampleRate) {
-        let Ok(window) = RecordingWindow::try_new(TARGET_RECORDING_WINDOW) else {
-            return;
-        };
-        let _ = self
-            .data_recorder
-            .records_mut()
-            .configure_sample_rate(sample_rate, Some(window));
-    }
-
-    pub(crate) fn sample_data_recorder(&mut self, timestamp: SystemInstant) {
-        let _ = self.data_recorder.sample_with(timestamp, || {
-            let ride_state = self.all_data_payloads.ride_state();
-            let flags = ride_state.setpoint_adjustment().id() << 4
-                | self.all_data_payloads.footpad().state().id() << 2
-                | u8::from(ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected) << 1
-                | u8::from(ride_state.run_state() == FloatOutBoyRunState::Running);
-            let live_values = Self::realtime_live_values(
+    pub(in crate::package) fn data_recorder_sample_snapshot(&self) -> DataRecorderSampleSnapshot {
+        DataRecorderSampleSnapshot {
+            all_data_payloads: self.all_data_payloads,
+            live_values: Self::realtime_live_values(
                 &self.frequency_trackers.imu,
                 self.latency_tracker,
                 &self.remote_control,
                 &self.ride_modifiers,
-            );
-            let mut sample = [0_u8; SAMPLE_SIZE];
-            sample[4] = flags;
-            for (target, item) in sample[5..]
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS)
-            {
-                *target = vescpkg_rs::protocol_buffer::float16_auto_bits(realtime_value(
-                    &self.all_data_payloads,
-                    item,
-                    live_values,
-                ))
-                .to_be_bytes();
+            ),
+        }
+    }
+}
+
+impl FloatOutBoySharedState {
+    #[cfg(test)]
+    pub(in crate::package) fn stop_data_recorder(&self) {
+        if let Some(recorder) = &self.data_recorder {
+            recorder.with_lock(|recorder| recorder.replace_storage(None));
+        }
+    }
+
+    pub(in crate::package) fn initialize_data_recorder(
+        &self,
+        buffer: Option<vescpkg_rs::FirmwareDataRecorderBuffer>,
+    ) {
+        let Some(recorder) = &self.data_recorder else {
+            return;
+        };
+        recorder.with_lock(|recorder| {
+            let Ok(window) = RecordingWindow::try_new(TARGET_RECORDING_WINDOW) else {
+                recorder.replace_storage(None);
+                return;
+            };
+            let storage = buffer.filter(|buffer| buffer.len() >= SAMPLE_SIZE);
+            #[cfg(test)]
+            let storage = storage.map(|_| [0; TEST_SAMPLE_CAPACITY * SAMPLE_SIZE]);
+            if recorder.initialize(storage, window).is_err() {
+                recorder.replace_storage(None);
             }
-            sample
         });
     }
 
-    pub(super) fn trigger_data_recorder(&mut self, engage: bool) {
-        self.data_recorder.trigger(engage);
+    pub(in crate::package) fn configure_data_recorder_sample_rate(&self, sample_rate: SampleRate) {
+        let Ok(window) = RecordingWindow::try_new(TARGET_RECORDING_WINDOW) else {
+            return;
+        };
+        if let Some(recorder) = &self.data_recorder {
+            recorder.with_lock(|recorder| {
+                let _ = recorder
+                    .records_mut()
+                    .configure_sample_rate(sample_rate, Some(window));
+            });
+        }
+    }
+
+    pub(in crate::package) fn sample_data_recorder(
+        &self,
+        timestamp: SystemInstant,
+        snapshot: DataRecorderSampleSnapshot,
+    ) {
+        if let Some(recorder) = &self.data_recorder {
+            recorder.with_lock(|recorder| {
+                let _ = recorder.sample_with(timestamp, || encode_sample(snapshot));
+            });
+        }
+    }
+
+    pub(in crate::package) fn trigger_data_recorder(&self, trigger: DataRecorderTrigger) {
+        let engage = matches!(trigger, DataRecorderTrigger::Start);
+        if let Some(recorder) = &self.data_recorder {
+            recorder.with_lock(|recorder| recorder.trigger(engage));
+        }
+    }
+
+    pub(in crate::package) fn data_recorder_capable(&self) -> bool {
+        self.data_recorder
+            .as_ref()
+            .is_some_and(|recorder| recorder.with_lock(|recorder| recorder.has_capability()))
+    }
+
+    pub(in crate::package) fn data_recorder_flags(&self) -> FloatOutBoyDataRecorderFlags {
+        self.data_recorder
+            .as_ref()
+            .map_or_else(FloatOutBoyDataRecorderFlags::empty, |recorder| {
+                recorder.with_lock(|recorder| recorder.available_flags())
+            })
     }
 
     pub(in crate::package) fn prepare_data_recorder_reply(
-        &mut self,
+        &self,
         payload: &[u8],
         data_buffer: &mut [u8],
     ) -> DataRecorderReplySnapshot {
-        if !self.data_recorder.has_capability() {
+        let Some(recorder) = &self.data_recorder else {
             return DataRecorderReplySnapshot::Unsupported;
-        }
-        #[cfg(test)]
-        let reported_capacity = Some(TEST_SAMPLE_CAPACITY);
-        #[cfg(not(test))]
-        let reported_capacity = None;
-        match self.data_recorder.handle_request(payload) {
-            vescpkg_rs::DataRecorderReply::None => DataRecorderReplySnapshot::None,
-            vescpkg_rs::DataRecorderReply::Status => {
-                let duration = reported_capacity.map_or_else(
-                    || {
-                        self.data_recorder
-                            .records()
-                            .recording_duration_centiseconds()
-                    },
-                    |capacity| {
-                        self.data_recorder
-                            .records()
-                            .recording_duration_centiseconds_at_capacity(capacity)
-                    },
-                );
-                DataRecorderReplySnapshot::Status(DataRecorderStatusResponse {
-                    capability: u8::from(self.data_recorder.has_capability()),
-                    flags: self.data_recorder.flags().bits(),
-                    decimation: self.data_recorder.records().decimation().get(),
-                    duration,
-                })
+        };
+        recorder.with_lock(|recorder| {
+            if !recorder.has_capability() {
+                return DataRecorderReplySnapshot::Unsupported;
             }
-            vescpkg_rs::DataRecorderReply::Header => DataRecorderReplySnapshot::Header {
-                count: u32::try_from(self.data_recorder.records().len()).unwrap_or(u32::MAX),
-            },
-            vescpkg_rs::DataRecorderReply::Data(offset) => {
-                let mut sample_len = 0_usize;
-                let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
-                for target in data_buffer.as_chunks_mut::<SAMPLE_SIZE>().0 {
-                    if !self.data_recorder.records().read_into(index, target) {
-                        break;
+            #[cfg(test)]
+            let reported_capacity = Some(TEST_SAMPLE_CAPACITY);
+            #[cfg(not(test))]
+            let reported_capacity = None;
+            match recorder.handle_request(payload) {
+                vescpkg_rs::DataRecorderReply::None => DataRecorderReplySnapshot::None,
+                vescpkg_rs::DataRecorderReply::Status => {
+                    let duration = reported_capacity.map_or_else(
+                        || recorder.records().recording_duration_centiseconds(),
+                        |capacity| {
+                            recorder
+                                .records()
+                                .recording_duration_centiseconds_at_capacity(capacity)
+                        },
+                    );
+                    DataRecorderReplySnapshot::Status(DataRecorderStatusResponse {
+                        capability: u8::from(recorder.has_capability()),
+                        flags: recorder.flags().bits(),
+                        decimation: recorder.records().decimation().get(),
+                        duration,
+                    })
+                }
+                vescpkg_rs::DataRecorderReply::Header => DataRecorderReplySnapshot::Header {
+                    count: u32::try_from(recorder.records().len()).unwrap_or(u32::MAX),
+                },
+                vescpkg_rs::DataRecorderReply::Data(offset) => {
+                    let mut sample_len = 0_usize;
+                    let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
+                    for target in data_buffer.as_chunks_mut::<SAMPLE_SIZE>().0 {
+                        if !recorder.records().read_into(index, target) {
+                            break;
+                        }
+                        sample_len = sample_len.saturating_add(SAMPLE_SIZE);
+                        index = index.saturating_add(1);
                     }
-                    sample_len = sample_len.saturating_add(SAMPLE_SIZE);
-                    index = index.saturating_add(1);
-                }
-                if self.data_recorder.records().is_empty() {
-                    DataRecorderReplySnapshot::None
-                } else {
-                    DataRecorderReplySnapshot::Data { offset, sample_len }
+                    if recorder.records().is_empty() {
+                        DataRecorderReplySnapshot::None
+                    } else {
+                        DataRecorderReplySnapshot::Data { offset, sample_len }
+                    }
                 }
             }
-        }
+        })
     }
 }
 

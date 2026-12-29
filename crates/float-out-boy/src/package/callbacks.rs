@@ -245,8 +245,9 @@ fn handle_phased_data_recorder_packet(
     reply
         .write_with_scratch::<DATA_RESPONSE_CAPACITY>(|response| {
             let data = response.get_mut(DATA_RESPONSE_HEADER_LEN..)?;
-            let snapshot =
-                context.with_state_mut(|state| state.prepare_data_recorder_reply(payload, data));
+            let snapshot = context
+                .with_shared_state(|shared| shared.prepare_data_recorder_reply(payload, data))
+                .unwrap_or(super::state::DataRecorderReplySnapshot::Unsupported);
             let len = snapshot.write_to(response);
             if len.is_none() {
                 context.with_effects(|effects| snapshot.log_rejection(effects, payload));

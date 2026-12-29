@@ -1,4 +1,4 @@
-use super::FloatOutBoyPackageState;
+use super::{FloatOutBoyPackageState, FloatOutBoySharedState};
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES};
 use vescpkg_rs::{EepromWordOffset, PackageStart, StatefulPackageStart};
 
@@ -13,9 +13,12 @@ use vescpkg_rs::{EepromWordOffset, PackageStart, StatefulPackageStart};
 pub fn install_float_out_boy_package_state(
     start: PackageStart<'_>,
 ) -> Result<StatefulPackageStart<'_, FloatOutBoyPackageState>, vescpkg_rs::PackageStartError> {
-    let mut started =
-        start.install_runtime_state_in_place(FloatOutBoyPackageState::default_in_place())?;
+    let mut started = start.install_runtime_state_with_shared_in_place(
+        FloatOutBoyPackageState::default_in_place(),
+        FloatOutBoySharedState::new(),
+    )?;
     let buffer = started.take_data_recorder_buffer();
+    let _ = started.with_runtime_shared_state(|shared| shared.initialize_data_recorder(buffer));
     // Read before locking so a missing tail word cannot publish a partial image.
     let mut image = [0; FLOAT_OUT_BOY_CONFIG_LEN];
     let loaded = started.with_effects(|effects| {
@@ -28,7 +31,6 @@ pub fn install_float_out_boy_package_state(
                 .is_ok()
     });
     started.with_runtime_state_mut(|state| {
-        state.initialize_data_recorder(buffer);
         if loaded {
             state.seed_startup_config(&image);
         }

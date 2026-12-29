@@ -1,9 +1,9 @@
 use super::FloatOutBoyAppData;
-use crate::package::FloatOutBoyPackageState;
 use crate::package::test_support::{
     board, default_float_out_boy_config_bytes, editable_config_from_state,
     sample_all_data_payloads, send,
 };
+use crate::package::{FloatOutBoyPackageState, FloatOutBoySharedState};
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataMode, FloatOutBoyAppDataCommand,
     FloatOutBoyMode, FloatOutBoyRunState,
@@ -685,14 +685,19 @@ fn query_app_data_early_rejections_and_fault_fast_path_skip_state_lock() {
 fn recorder_reports_missing_request_fields_and_unavailable_storage() {
     let firmware = FirmwareTest::new();
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    let assert_rejected = |state: &mut FloatOutBoyPackageState, payload: &[u8], message: &str| {
+    let shared = FloatOutBoySharedState::new();
+    let assert_rejected = |state: &mut FloatOutBoyPackageState,
+                           shared: &FloatOutBoySharedState,
+                           payload: &[u8],
+                           message: &str| {
         let mut request = std::vec![
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::DataRecord.id()
         ];
         request.extend_from_slice(payload);
-        let outcome = TestCallbackContext::new(state).app_data::<FloatOutBoyAppData>(&request);
-        assert_eq!(outcome.state_phase_count(), 1);
+        let outcome = TestCallbackContext::new_with_shared(state, shared)
+            .app_data::<FloatOutBoyAppData>(&request);
+        assert_eq!(outcome.state_phase_count(), 0);
         assert_eq!(outcome.reply(), None);
         assert_eq!(last_log(&firmware), message.as_bytes());
     };
@@ -704,17 +709,18 @@ fn recorder_reports_missing_request_fields_and_unavailable_storage() {
             "Data Record request missing offset, length: 5",
         ),
     ] {
-        assert_rejected(&mut state, payload, message);
+        assert_rejected(&mut state, &shared, payload, message);
     }
-    state.stop_data_recorder();
+    shared.stop_data_recorder();
     for payload in [&[1, 0][..], &[1]] {
-        assert_rejected(&mut state, payload, "Data Record not supported.");
+        assert_rejected(&mut state, &shared, payload, "Data Record not supported.");
     }
 }
 
 #[test]
 fn data_recorder_status_reply_preserves_wire_bytes() {
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    let shared = FloatOutBoySharedState::new();
     let request = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::DataRecord.id(),
@@ -722,16 +728,18 @@ fn data_recorder_status_reply_preserves_wire_bytes() {
         1,
         1,
     ];
-    let outcome = TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&request);
+    let outcome = TestCallbackContext::new_with_shared(&mut state, &shared)
+        .app_data::<FloatOutBoyAppData>(&request);
 
-    assert_eq!(outcome.state_phase_count(), 1);
+    assert_eq!(outcome.state_phase_count(), 0);
     assert_eq!(outcome.reply(), Some(&[101, 41, 1, 0b111, 1, 0, 3][..]));
 }
 
 #[test]
 fn data_recorder_callback_preserves_header_and_paged_data() {
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    let mut context = TestCallbackContext::new(&mut state);
+    let shared = FloatOutBoySharedState::new();
+    let mut context = TestCallbackContext::new_with_shared(&mut state, &shared);
     let mut enable = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::DataRecord.id(),
@@ -741,9 +749,15 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
     ];
     let _ = context.app_data::<FloatOutBoyAppData>(&enable);
     for timestamp in 1..=24 {
-        context.context_mut().with_state_mut(|state| {
-            state.sample_data_recorder(SystemInstant::from_ticks(timestamp));
-        });
+        let snapshot = context
+            .context_mut()
+            .with_state(FloatOutBoyPackageState::data_recorder_sample_snapshot);
+        context
+            .context_mut()
+            .with_shared_state(|shared| {
+                shared.sample_data_recorder(SystemInstant::from_ticks(timestamp), snapshot);
+            })
+            .expect("shared state");
     }
     enable[4] = 0;
     let _ = context.app_data::<FloatOutBoyAppData>(&enable);
@@ -755,7 +769,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
         1,
     ];
     let outcome = context.app_data::<FloatOutBoyAppData>(&header);
-    assert_eq!(outcome.state_phase_count(), 1);
+    assert_eq!(outcome.state_phase_count(), 0);
     let reply = outcome.reply().expect("header reply");
     assert_eq!(reply.len(), 188);
     assert_eq!(&reply[..6], &[101, 42, 0, 0, 0, 24]);
@@ -775,7 +789,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
             offset[3],
         ];
         let outcome = context.app_data::<FloatOutBoyAppData>(&request);
-        assert_eq!(outcome.state_phase_count(), 1);
+        assert_eq!(outcome.state_phase_count(), 0);
         let reply = outcome.reply().expect("data reply");
         assert_eq!(reply.len(), expected_len);
         assert_eq!(
@@ -801,7 +815,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
         24,
     ];
     let outcome = context.app_data::<FloatOutBoyAppData>(&past_end);
-    assert_eq!(outcome.state_phase_count(), 1);
+    assert_eq!(outcome.state_phase_count(), 0);
     assert_eq!(outcome.reply(), Some(&[101, 43, 0, 0, 0, 24][..]));
 }
 
@@ -809,10 +823,11 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
 fn data_recorder_callback_suppresses_empty_and_unavailable_replies() {
     for unavailable in [false, true] {
         let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+        let shared = FloatOutBoySharedState::new();
         if unavailable {
-            state.stop_data_recorder();
+            shared.stop_data_recorder();
         }
-        let mut context = TestCallbackContext::new(&mut state);
+        let mut context = TestCallbackContext::new_with_shared(&mut state, &shared);
         let empty_data = [
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             FloatOutBoyAppDataCommand::DataRecord.id(),
@@ -824,7 +839,7 @@ fn data_recorder_callback_suppresses_empty_and_unavailable_replies() {
             0,
         ];
         let outcome = context.app_data::<FloatOutBoyAppData>(&empty_data);
-        assert_eq!(outcome.state_phase_count(), 1);
+        assert_eq!(outcome.state_phase_count(), 0);
         assert_eq!(outcome.reply(), None);
         if unavailable {
             let unavailable_status = [
@@ -834,7 +849,7 @@ fn data_recorder_callback_suppresses_empty_and_unavailable_replies() {
                 0,
             ];
             let outcome = context.app_data::<FloatOutBoyAppData>(&unavailable_status);
-            assert_eq!(outcome.state_phase_count(), 1);
+            assert_eq!(outcome.state_phase_count(), 0);
             assert_eq!(outcome.reply(), None);
         }
     }
