@@ -825,9 +825,9 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
                 DataRecorderReply::Status
             }
             [1, 4, value, ..] => {
-                if let Some(decimation) = NonZeroU8::new(*value) {
-                    self.records.set_decimation(decimation);
-                }
+                // A zero control value explicitly selects every sample, disabling auto mode.
+                self.records
+                    .set_decimation(NonZeroU8::new(*value).unwrap_or(NonZeroU8::MIN));
                 DataRecorderReply::Status
             }
             [1, 0, ..] | [1, _, _, ..] => DataRecorderReply::Status,

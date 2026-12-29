@@ -251,8 +251,8 @@ followed by the two four-byte selection masks.
 Recorder storage is optional. Before exposing it, the SDK validates the
 firmware descriptor magic, major version `1`, minimum minor version `1`, word
 alignment, nonzero size, overflow, and containment in the reserved recorder
-RAM range. Without a valid descriptor, status remains available but header and
-data requests intentionally receive no response.
+RAM range. Without a valid descriptor, the package logs that recording is
+unavailable and sends no recorder replies, including status.
 
 All requests use command `41`:
 
@@ -262,7 +262,7 @@ All requests use command `41`:
 | `[1, 1, value]` | Stop (`0`) or start (`>0`) | Status |
 | `[1, 2, value]` | Set autostart | Status |
 | `[1, 3, value]` | Set autostop | Status |
-| `[1, 4, value]` | Set decimation; zero normalizes to one | Status |
+| `[1, 4, value]` | Set manual decimation (zero selects every sample) | Status |
 | `[2, 1]` | Stop recording and request header | Command `42` |
 | `[2, 2, offset:u32]` | Request samples starting at offset | Command `43` |
 

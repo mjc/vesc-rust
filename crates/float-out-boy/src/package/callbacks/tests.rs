@@ -744,6 +744,31 @@ fn query_app_data_early_rejections_and_fault_fast_path_skip_state_lock() {
 }
 
 #[test]
+fn recorder_reports_missing_request_fields_and_unavailable_storage() {
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    for (payload, message) in [
+        (&[1][..], "Data Record request missing data."),
+        (&[1, 4][..], "Data Record request missing value, length: 2"),
+        (
+            &[2, 2, 0, 0, 0][..],
+            "Data Record request missing offset, length: 5",
+        ),
+    ] {
+        let mut request = std::vec![101, 41];
+        request.extend_from_slice(payload);
+        let outcome = TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&request);
+        assert_eq!(outcome.reply(), None);
+        assert_eq!(last_log(&firmware), message.as_bytes());
+    }
+    state.stop_data_recorder();
+    let outcome =
+        TestCallbackContext::new(&mut state).app_data::<FloatOutBoyAppData>(&[101, 41, 1, 0]);
+    assert_eq!(outcome.reply(), None);
+    assert_eq!(last_log(&firmware), b"Data Record not supported.");
+}
+
+#[test]
 fn data_recorder_status_reply_preserves_wire_bytes() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let request = [

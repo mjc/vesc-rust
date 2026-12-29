@@ -445,7 +445,11 @@ fn handle_phased_data_recorder_packet(
             let data = response.get_mut(DATA_RESPONSE_HEADER_LEN..)?;
             let snapshot =
                 context.with_state_mut(|state| state.prepare_data_recorder_reply(payload, data));
-            snapshot.write_to(response)
+            let len = snapshot.write_to(response);
+            if len.is_none() {
+                context.with_effects(|effects| snapshot.log_rejection(effects, payload));
+            }
+            len
         })
         .is_ok_and(|outcome| outcome == vescpkg_rs::AppDataReplyOutcome::Staged)
 }
