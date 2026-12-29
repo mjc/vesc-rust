@@ -32,7 +32,6 @@ const fn alert_bit_mask(id: u8) -> u32 {
 /// Mirrors `FirmwareFaultHistory<20>`'s public read API without requiring
 /// reconstruction mutators in `vescpkg-rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) struct AlertsHistorySnapshot {
     pub(in crate::package) active_alert_mask: u32,
     pub(in crate::package) firmware_fault_code: FirmwareFaultWireCode,

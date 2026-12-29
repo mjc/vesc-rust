@@ -1131,9 +1131,7 @@ fn init_main_to_imu_seqlock(
     vescpkg_rs::Seqlock<super::imu_callback::MainToImuFast, super::imu_callback::MainToImuTag>,
     core::convert::Infallible,
 > {
-    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_with(
-        super::imu_callback::MainToImuFast::init_storage_default(),
-    );
+    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_unwritten();
     staging.main_to_imu_tx.set(Some(perm));
     init
 }
@@ -1145,9 +1143,7 @@ fn init_main_to_imu_cfg_seqlock(
     vescpkg_rs::Seqlock<super::imu_callback::MainToImuConfig, super::imu_callback::MainToImuCfgTag>,
     core::convert::Infallible,
 > {
-    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_with(
-        super::imu_callback::MainToImuConfig::init_storage_default(),
-    );
+    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_unwritten();
     staging.main_to_imu_cfg_tx.set(Some(perm));
     init
 }
@@ -1162,7 +1158,7 @@ fn init_main_to_imu_events_seqlock(
     >,
     core::convert::Infallible,
 > {
-    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_default();
+    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_unwritten();
     staging.main_to_imu_events_tx.set(Some(perm));
     init
 }
@@ -1174,7 +1170,7 @@ fn init_imu_to_main_seqlock(
     vescpkg_rs::Seqlock<super::imu_callback::ImuToMainTelemetry, super::imu_callback::ImuToMainTag>,
     core::convert::Infallible,
 > {
-    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_default();
+    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_zeroed();
     staging.imu_tx.set(Some(perm));
     init
 }
@@ -1186,9 +1182,7 @@ fn init_ride_telemetry_seqlock(
     vescpkg_rs::Seqlock<packet_response::RideTelemetrySnapshot, packet_response::RideTelemetryTag>,
     core::convert::Infallible,
 > {
-    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_with(
-        packet_response::RideTelemetrySnapshot::init_storage_default(),
-    );
+    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_unwritten();
     staging.ride_telemetry_tx.set(Some(perm));
     init
 }
@@ -1200,7 +1194,7 @@ fn init_alerts_history_seqlock(
     vescpkg_rs::Seqlock<alerts::AlertsHistorySnapshot, alerts::AlertsHistoryTag>,
     core::convert::Infallible,
 > {
-    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_default();
+    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_zeroed();
     staging.alerts_history_tx.set(Some(perm));
     init
 }
@@ -1210,7 +1204,7 @@ fn init_bms_sample_seqlock() -> impl vescpkg_rs::pin_init::Init<
     vescpkg_rs::Seqlock<crate::extensions::BmsSampleMailbox, vescpkg_rs::SharedWriter>,
     core::convert::Infallible,
 > {
-    vescpkg_rs::Seqlock::init_in_place_default_shared()
+    vescpkg_rs::Seqlock::init_in_place_zeroed_shared()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -1220,8 +1214,23 @@ fn init_main_to_aux_seqlock(
     vescpkg_rs::Seqlock<super::threads::AuxLedState, super::threads::MainToAuxTag>,
     core::convert::Infallible,
 > {
-    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_default();
+    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_zeroed();
     staging.main_to_aux_tx.set(Some(perm));
+    init
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn init_rt_tune_full_seqlock(
+    staging: &InitPermStaging,
+) -> impl vescpkg_rs::pin_init::Init<
+    vescpkg_rs::Seqlock<
+        [u32; super::callbacks::RT_TUNE_FULL_WORDS],
+        super::callbacks::RtTuneFullTag,
+    >,
+    core::convert::Infallible,
+> {
+    let (init, perm) = vescpkg_rs::Seqlock::init_in_place_zeroed();
+    staging.rt_tune_full_tx.set(Some(perm));
     init
 }
 
@@ -1255,7 +1264,6 @@ type TestMainToImuChannels = (
 fn init_test_main_to_imu_channels(state: &mut FloatOutBoyPackageState) -> TestMainToImuChannels {
     let cfg_payload = state.main_to_imu_cfg_payload();
     state.imu_cfg_gen = 1;
-    state.last_imu_cfg = cfg_payload;
     let cfg = super::imu_callback::MainToImuConfig {
         cfg_gen: 1,
         payload: cfg_payload,
@@ -1263,7 +1271,7 @@ fn init_test_main_to_imu_channels(state: &mut FloatOutBoyPackageState) -> TestMa
     let (main_to_imu_cfg, mut main_to_imu_cfg_tx) = vescpkg_rs::Seqlock::new_pair(cfg);
     let events_payload = state.main_to_imu_events_payload();
     state.imu_events_gen = 1;
-    state.last_imu_events = events_payload;
+    state.imu_sync_dirty = 0;
     let events = super::imu_callback::MainToImuEvents {
         events_gen: 1,
         payload: events_payload,
@@ -1303,12 +1311,7 @@ fn init_test_telemetry_channels(state: &FloatOutBoyPackageState) -> TestTelemetr
 }
 
 #[cfg(test)]
-type TestImuPublishCache = (
-    u32,
-    super::imu_callback::MainToImuConfigPayload,
-    u32,
-    super::imu_callback::MainToImuEventsPayload,
-);
+type TestImuPublishCache = (u32, u32, u8);
 
 impl FloatOutBoyShared {
     /// Initialize shared package state directly in heap payload storage without
@@ -1327,19 +1330,14 @@ impl FloatOutBoyShared {
                 super::custom_config::pack_default_config_words,
                 |perm| staging.active_config_tx.set(Some(perm)),
             ),
-            pending_config: vescpkg_rs::Seqlock::init_in_place_shared(|_| ()),
+            pending_config: vescpkg_rs::Seqlock::init_in_place_zeroed_shared(),
             pending_config_gen: core::sync::atomic::AtomicU32::new(0),
             alerts_history: init_alerts_history_seqlock(staging),
             bms_sample: init_bms_sample_seqlock(),
             bms_sample_gen: core::sync::atomic::AtomicU32::new(0),
             aux_events: init_aux_events_queue(staging),
             main_to_aux: init_main_to_aux_seqlock(staging),
-            rt_tune_full: vescpkg_rs::Seqlock::init_in_place(
-                |_| (),
-                |perm| {
-                    staging.rt_tune_full_tx.set(Some(perm));
-                }
-            ),
+            rt_tune_full: init_rt_tune_full_seqlock(staging),
             main_cmd_queue: init_main_cmd_queue(staging),
             recorder_queue: init_recorder_queue(staging),
             main_state: init_main_state_cell(staging),
@@ -1353,7 +1351,7 @@ impl FloatOutBoyShared {
             },
             runtime_flags: PublishedRuntimeFlags::new(),
             lcm_sync: lcm::LcmSyncWord::new(),
-            aux_initial_odometer: vescpkg_rs::Seqlock::init_in_place_shared(|_| ()),
+            aux_initial_odometer: vescpkg_rs::Seqlock::init_in_place_zeroed_shared(),
             recorder_capable: vescpkg_rs::AtomicFlag::new(false),
             recorder_active: vescpkg_rs::AtomicFlag::new(false),
             test_staging: TestStaging::new(),
@@ -1635,24 +1633,22 @@ impl FloatOutBoyShared {
         state: &mut FloatOutBoyPackageState,
         tx: &mut MainPublishPerms,
     ) {
-        let cfg_payload = state.main_to_imu_cfg_payload();
-        if state.imu_cfg_gen == 0 || cfg_payload != state.last_imu_cfg {
+        if state.imu_cfg_gen == 0 || (state.imu_sync_dirty & IMU_SYNC_CFG_DIRTY) != 0 {
             state.imu_cfg_gen = state.imu_cfg_gen.wrapping_add(1);
-            state.last_imu_cfg = cfg_payload;
+            state.imu_sync_dirty &= !IMU_SYNC_CFG_DIRTY;
             let cfg = super::imu_callback::MainToImuConfig {
                 cfg_gen: state.imu_cfg_gen,
-                payload: cfg_payload,
+                payload: state.main_to_imu_cfg_payload(),
             };
             self.main_to_imu_cfg
                 .write_ref(&mut tx.main_to_imu_cfg_tx, &cfg);
         }
-        let events_payload = state.main_to_imu_events_payload();
-        if state.imu_events_gen == 0 || events_payload != state.last_imu_events {
+        if state.imu_events_gen == 0 || (state.imu_sync_dirty & IMU_SYNC_EVENTS_DIRTY) != 0 {
             state.imu_events_gen = state.imu_events_gen.wrapping_add(1);
-            state.last_imu_events = events_payload;
+            state.imu_sync_dirty &= !IMU_SYNC_EVENTS_DIRTY;
             let events = super::imu_callback::MainToImuEvents {
                 events_gen: state.imu_events_gen,
-                payload: events_payload,
+                payload: state.main_to_imu_events_payload(),
             };
             self.main_to_imu_events
                 .write_ref(&mut tx.main_to_imu_events_tx, &events);
@@ -1821,6 +1817,10 @@ enum AuxPublishState {
     Published,
 }
 
+const IMU_SYNC_CFG_DIRTY: u8 = 1 << 0;
+const IMU_SYNC_EVENTS_DIRTY: u8 = 1 << 1;
+const IMU_SYNC_ALL_DIRTY: u8 = IMU_SYNC_CFG_DIRTY | IMU_SYNC_EVENTS_DIRTY;
+
 /// Float Out Boy package state.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
@@ -1885,9 +1885,8 @@ pub struct FloatOutBoyPackageState {
     active_config_dirty: bool,
     last_alerts_summary: (u32, u8, bool, usize, u32),
     imu_cfg_gen: u32,
-    last_imu_cfg: super::imu_callback::MainToImuConfigPayload,
     imu_events_gen: u32,
-    last_imu_events: super::imu_callback::MainToImuEventsPayload,
+    imu_sync_dirty: u8,
     pending_config_scratch: [u8; FLOAT_OUT_BOY_CONFIG_LEN],
     diagnostics: TestDiagnostics,
     test_imu: TestImuSlot,
@@ -1983,9 +1982,8 @@ impl FloatOutBoyPackageState {
             active_config_dirty: true,
             last_alerts_summary: (0, 0, false, 0, 0),
             imu_cfg_gen: 0,
-            last_imu_cfg: super::imu_callback::MainToImuConfigPayload::default(),
             imu_events_gen: 0,
-            last_imu_events: super::imu_callback::MainToImuEventsPayload::default(),
+            imu_sync_dirty: IMU_SYNC_ALL_DIRTY,
             pending_config_scratch: [0_u8; FLOAT_OUT_BOY_CONFIG_LEN],
             diagnostics: TestDiagnostics::new(),
             test_imu: default_test_imu_slot(),
@@ -2175,12 +2173,7 @@ impl FloatOutBoyPackageState {
 
     #[cfg(test)]
     pub(in crate::package) fn imu_publish_cache_for_test(&self) -> TestImuPublishCache {
-        (
-            self.imu_cfg_gen,
-            self.last_imu_cfg,
-            self.imu_events_gen,
-            self.last_imu_events,
-        )
+        (self.imu_cfg_gen, self.imu_events_gen, self.imu_sync_dirty)
     }
 
     #[cfg(test)]
@@ -2189,9 +2182,8 @@ impl FloatOutBoyPackageState {
         cache: TestImuPublishCache,
     ) {
         self.imu_cfg_gen = cache.0;
-        self.last_imu_cfg = cache.1;
-        self.imu_events_gen = cache.2;
-        self.last_imu_events = cache.3;
+        self.imu_events_gen = cache.1;
+        self.imu_sync_dirty = cache.2;
     }
 
     #[cfg(test)]
@@ -2283,6 +2275,7 @@ impl FloatOutBoyPackageState {
     ) {
         self.tone_seq = self.tone_seq.wrapping_add(1);
         self.tone_cmd = cmd;
+        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
         #[cfg(test)]
         match cmd.kind {
             super::imu_callback::ImuToneKind::None => {}
@@ -2606,6 +2599,7 @@ impl FloatOutBoyPackageState {
         self.all_data_payloads.booster_torque = balance.booster_torque;
         if balance == LoopState::default() {
             self.balance_reset_epoch = self.balance_reset_epoch.wrapping_add(1);
+            self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
         }
         #[cfg(test)]
         self.test_imu.set_balance_loop(balance);
@@ -2643,6 +2637,7 @@ impl FloatOutBoyPackageState {
         self.imu_rate_update = super::imu_callback::ImuRateUpdate::Initialize;
         self.imu_rate_now = now;
         self.imu_rate_epoch = self.imu_rate_epoch.wrapping_add(1);
+        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
         self.imu_frequency = start;
         self.imu_filter_frequency = start;
         self.last_imu_filter_frequency = start;
@@ -2672,6 +2667,7 @@ impl FloatOutBoyPackageState {
         self.imu_rate_update = super::imu_callback::ImuRateUpdate::Recalibrate;
         self.imu_rate_now = now;
         self.imu_rate_epoch = self.imu_rate_epoch.wrapping_add(1);
+        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
         self.imu_frequency = start;
         self.imu_filter_frequency = start;
         #[cfg(test)]
@@ -2708,6 +2704,7 @@ impl FloatOutBoyPackageState {
         };
         self.imu_check_now = now;
         self.imu_check_epoch = self.imu_check_epoch.wrapping_add(1);
+        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
         #[cfg(test)]
         {
             let imu_frequency =
@@ -2784,6 +2781,7 @@ impl FloatOutBoyPackageState {
         // `third_party/float-out-boy/src/balance_filter.c:53-61`.
         self.filter_init_orientation = orientation;
         self.filter_init_epoch = self.filter_init_epoch.wrapping_add(1);
+        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
         let filter_instance = BalanceFilter::from_orientation(orientation);
         self.imu_balance_pitch = filter_instance.pitch();
         #[cfg(test)]
@@ -2817,6 +2815,7 @@ impl FloatOutBoyPackageState {
     pub(crate) fn set_balance_filter_for_test(&mut self, balance_filter: BalanceFilter) {
         self.filter_init_orientation = balance_filter.orientation();
         self.filter_init_epoch = self.filter_init_epoch.wrapping_add(1);
+        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
         self.imu_balance_pitch = balance_filter.pitch();
         self.test_imu.balance_filter = balance_filter;
     }
@@ -2920,6 +2919,7 @@ impl FloatOutBoyPackageState {
     }
 
     // Keep the large configuration copy out of the per-frame ARM path.
+    #[cfg(test)]
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn effective_led_effects(&self) -> Option<crate::leds::FloatOutBoyLedsConfig> {
         let mut config = self.serialized_config.led_effects()?;

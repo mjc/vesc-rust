@@ -58,7 +58,6 @@ pub(in crate::package) enum AuxEvent {
 /// runtime enable/headlights overrides from `runtime_flags`, and ride frame inputs
 /// from `ride_telemetry`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) struct AuxLedState {
     pub(in crate::package) replace_seq: u32,
     pub(in crate::package) replace_open: bool,
@@ -689,16 +688,6 @@ fn read_active_config_image(shared: &FloatOutBoyShared) -> Option<FloatOutBoyCon
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn read_led_effects_from_active(shared: &FloatOutBoyShared) -> Option<FloatOutBoyLedsConfig> {
-    let image = read_active_config_image(shared)?;
-    let mut effects = image.led_effects()?;
-    let flags = shared.runtime_flags();
-    effects.on = flags.lights_enabled();
-    effects.headlights_on = flags.headlights_enabled();
-    Some(effects)
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn read_led_configs_from_active(
     shared: &FloatOutBoyShared,
 ) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
@@ -762,7 +751,8 @@ impl FloatOutBoyAuxWorker {
             }
         } else if mail.effects_seq != self.last_effects_seq {
             next_effects_seq = mail.effects_seq;
-            LedCommand::UpdateConfig(read_led_effects_from_active(shared)?)
+            let (_, effects) = read_led_configs_from_active(shared)?;
+            LedCommand::UpdateConfig(effects)
         } else {
             LedCommand::None
         };

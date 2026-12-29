@@ -29,7 +29,6 @@ fn float_out_boy_bms_sample_from_lisp_args(args: &LispArgs<'_>) -> Option<BmsSam
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(crate) struct BmsSampleMailbox {
     pub(crate) generation: u32,
     pub(crate) sample: vescpkg_rs::BmsSample,

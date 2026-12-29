@@ -394,6 +394,7 @@ impl FloatOutBoyPackageState {
             config.kp2 = flywheel.kp2;
         }
         self.active_balance_loop_config = config;
+        self.imu_sync_dirty |= super::IMU_SYNC_CFG_DIRTY;
     }
 
     pub(super) fn flywheel_attitude(

@@ -36,27 +36,6 @@ pub(in crate::package) struct RideTelemetrySnapshot {
     pub(in crate::package) beeper_enabled: bool,
 }
 
-impl RideTelemetrySnapshot {
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn init_storage_default() -> impl vescpkg_rs::pin_init::Init<
-        <Self as vescpkg_rs::SeqlockField>::Storage,
-        core::convert::Infallible,
-    > {
-        vescpkg_rs::pin_init::init_from_closure(
-            |slot: vescpkg_rs::pin_init::PinUninit<
-                '_,
-                <Self as vescpkg_rs::SeqlockField>::Storage,
-            >| {
-                Ok(
-                    slot.init_with_value(<Self as vescpkg_rs::SeqlockField>::new_storage(
-                        &Self::default(),
-                    )),
-                )
-            },
-        )
-    }
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn read_ride_snapshot_into(shared: &FloatOutBoyShared, dst: &mut RideTelemetrySnapshot) -> bool {
     shared.ride_telemetry.read_into(dst)

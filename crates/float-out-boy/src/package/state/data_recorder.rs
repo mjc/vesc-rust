@@ -277,6 +277,7 @@ impl FloatOutBoyShared {
     ///
     /// Fast-paths immediately without locking `data_recorder` when empty, and
     /// reads `ride_telemetry` wait-free so no state lock is ever acquired.
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn drain_recorder_queue(&self, token: &mut impl LockToken) {
         if self.recorder_queue.is_empty() {
             return;
@@ -341,6 +342,7 @@ impl FloatOutBoyShared {
         });
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn configure_data_recorder_sample_rate(
         &self,
         sample_rate: SampleRate,
@@ -372,6 +374,7 @@ impl FloatOutBoyShared {
         });
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn trigger_data_recorder(
         &self,
         trigger: DataRecorderTrigger,

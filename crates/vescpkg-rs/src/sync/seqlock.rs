@@ -1,6 +1,8 @@
 //! Allocation-free single-writer, multi-reader sequence lock.
 
 use core::marker::PhantomData;
+#[cfg(feature = "in-place-init")]
+use core::sync::atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicU16, AtomicUsize};
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering, fence};
 
 use super::AtomicFlag;
@@ -34,6 +36,70 @@ pub trait SeqlockDefaultInit: SeqlockField {
     /// Return an infallible initializer that populates `Self::Storage` directly
     /// in destination memory without staging `Self` on the stack.
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible>;
+}
+
+/// Marker trait for [`SeqlockField::Storage`] representations whose all-zero
+/// bit pattern is a valid initialized value.
+///
+/// # Safety
+///
+/// An all-zero byte pattern of length `core::mem::size_of::<Self>()` must be a
+/// valid, initialized instance of `Self`.
+#[cfg(feature = "in-place-init")]
+pub unsafe trait ZeroableSeqlockStorage: Send + Sync {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: The unit type has size 0 and is validly initialized by zero bytes.
+unsafe impl ZeroableSeqlockStorage for () {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: An all-zero bit pattern is a valid `AtomicU8` with value `0`.
+unsafe impl ZeroableSeqlockStorage for AtomicU8 {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: An all-zero bit pattern is a valid `AtomicU16` with value `0`.
+unsafe impl ZeroableSeqlockStorage for AtomicU16 {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: An all-zero bit pattern is a valid `AtomicU32` with value `0`.
+unsafe impl ZeroableSeqlockStorage for AtomicU32 {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: An all-zero bit pattern is a valid `AtomicI8` with value `0`.
+unsafe impl ZeroableSeqlockStorage for AtomicI8 {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: An all-zero bit pattern is a valid `AtomicI16` with value `0`.
+unsafe impl ZeroableSeqlockStorage for AtomicI16 {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: An all-zero bit pattern is a valid `AtomicI32` with value `0`.
+unsafe impl ZeroableSeqlockStorage for AtomicI32 {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: An all-zero bit pattern is a valid `AtomicUsize` with value `0`.
+unsafe impl ZeroableSeqlockStorage for AtomicUsize {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: An all-zero bit pattern is a valid `AtomicIsize` with value `0`.
+unsafe impl ZeroableSeqlockStorage for AtomicIsize {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: Every element of `[S; N]` is `ZeroableSeqlockStorage`, so an all-zero
+// bit pattern validly initializes every element.
+unsafe impl<S: ZeroableSeqlockStorage, const N: usize> ZeroableSeqlockStorage for [S; N] {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: `AtomicU8(0)` represents `None` and `S: ZeroableSeqlockStorage` is
+// valid when zero-initialized.
+unsafe impl<S: ZeroableSeqlockStorage> ZeroableSeqlockStorage for OptionSeqlockStorage<S> {}
+
+#[cfg(feature = "in-place-init")]
+// SAFETY: Both `first` and `second` are `ZeroableSeqlockStorage`, so an
+// all-zero bit pattern validly initializes `SeqlockPair<A, B>`.
+unsafe impl<A: ZeroableSeqlockStorage, B: ZeroableSeqlockStorage> ZeroableSeqlockStorage
+    for SeqlockPair<A, B>
+{
 }
 
 /// Backing storage used by `impl<T: SeqlockField + Default> SeqlockField for Option<T>`.
@@ -143,7 +209,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         )
     }
 
-    #[inline]
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn write_ref_inner(&self, value: &T) {
         while !self.writing.try_claim() {
             core::hint::spin_loop();
@@ -373,6 +439,90 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
             }
         });
         (init, WriterPerm(PhantomData))
+    }
+}
+
+#[cfg(feature = "in-place-init")]
+impl<T: SeqlockField, Tag> Seqlock<T, Tag>
+where
+    T::Storage: ZeroableSeqlockStorage,
+{
+    fn init_in_place_zeroed_with_seq(
+        initial_seq: u32,
+    ) -> (
+        impl pin_init::Init<Self, core::convert::Infallible>,
+        WriterPerm<Tag>,
+    ) {
+        let init = pin_init::init_from_closure(move |mut slot: pin_init::PinUninit<'_, Self>| {
+            let ptr = slot.get_mut().as_mut_ptr();
+            // SAFETY: `ptr` points to exclusively owned, uninitialized
+            // `Seqlock<T, Tag>` storage. `T::Storage: ZeroableSeqlockStorage`
+            // guarantees all-zero bytes are a valid `T::Storage`, and each
+            // remaining field is initialized exactly once via `&raw mut`.
+            unsafe {
+                (&raw mut (*ptr).storage).write_bytes(0, 1);
+                (&raw mut (*ptr).seq).write(AtomicU32::new(initial_seq));
+                (&raw mut (*ptr).writing).write(AtomicFlag::new(false));
+                (&raw mut (*ptr)._tag).write(PhantomData);
+                Ok(slot.init_ok())
+            }
+        });
+        (init, WriterPerm(PhantomData))
+    }
+
+    /// Initialize a `Seqlock` directly in place with all-zero atomic storage
+    /// and sequence number `0`, returning its paired [`WriterPerm`].
+    ///
+    /// Intended for types where all-zero atomic storage represents a valid
+    /// initial snapshot (such as zero-default structs).
+    #[must_use]
+    pub fn init_in_place_zeroed() -> (
+        impl pin_init::Init<Self, core::convert::Infallible>,
+        WriterPerm<Tag>,
+    ) {
+        Self::init_in_place_zeroed_with_seq(0)
+    }
+
+    /// Initialize a `Seqlock` directly in place with all-zero atomic storage
+    /// and an odd initial sequence number (`1`), returning its paired
+    /// [`WriterPerm`].
+    ///
+    /// Readers return `None` until the first [`Self::write`] or
+    /// [`Self::write_ref`] publishes a real snapshot, which advances `seq`
+    /// from `1` to `3` to `4`.
+    #[must_use]
+    pub fn init_in_place_unwritten() -> (
+        impl pin_init::Init<Self, core::convert::Infallible>,
+        WriterPerm<Tag>,
+    ) {
+        Self::init_in_place_zeroed_with_seq(1)
+    }
+}
+
+#[cfg(feature = "in-place-init")]
+impl<T: SeqlockField> Seqlock<T, SharedWriter>
+where
+    T::Storage: ZeroableSeqlockStorage,
+{
+    /// Initialize a shared-writer `Seqlock` directly in place with all-zero
+    /// atomic storage and sequence number `0`.
+    ///
+    /// Intended for types where all-zero atomic storage represents a valid
+    /// initial snapshot (such as zero-default structs).
+    #[must_use]
+    pub fn init_in_place_zeroed_shared() -> impl pin_init::Init<Self, core::convert::Infallible> {
+        Self::init_in_place_zeroed().0
+    }
+
+    /// Initialize a shared-writer `Seqlock` directly in place with all-zero
+    /// atomic storage and an odd initial sequence number (`1`).
+    ///
+    /// Readers return `None` until the first [`Self::write_shared`] or
+    /// [`Self::write_ref_shared`] publishes a real snapshot.
+    #[must_use]
+    pub fn init_in_place_unwritten_shared() -> impl pin_init::Init<Self, core::convert::Infallible>
+    {
+        Self::init_in_place_unwritten().0
     }
 }
 
@@ -1046,5 +1196,65 @@ mod tests {
         assert_eq!(lock.read(), Some([7, 8, 0]));
         lock.write_shared([10, 20, 30]);
         assert_eq!(lock.read(), Some([10, 20, 30]));
+    }
+
+    #[cfg(feature = "in-place-init")]
+    #[test]
+    fn init_in_place_zeroed_and_unwritten_work() {
+        use pin_init::Init as _;
+
+        let (zero_init, mut zero_perm) = Seqlock::<Option<u64>, ()>::init_in_place_zeroed();
+        let mut zero_storage = core::mem::MaybeUninit::uninit();
+        // SAFETY: `zero_storage` is exclusively owned and `__init` is infallible.
+        let zero_lock = unsafe {
+            let _ok = zero_init.__init(pin_init::PinUninit::new(&mut zero_storage));
+            zero_storage.assume_init_ref()
+        };
+        assert_eq!(zero_lock.sequence(), 0);
+        assert_eq!(zero_lock.read(), Some(None));
+        zero_lock.write(&mut zero_perm, Some(55));
+        assert_eq!(zero_lock.read(), Some(Some(55)));
+        assert_eq!(zero_lock.sequence(), 2);
+
+        let (init, mut perm) = Seqlock::<u32, ()>::init_in_place_unwritten();
+        let mut storage = core::mem::MaybeUninit::uninit();
+        // SAFETY: `storage` is exclusively owned and `__init` is infallible.
+        let lock = unsafe {
+            let _ok = init.__init(pin_init::PinUninit::new(&mut storage));
+            storage.assume_init_ref()
+        };
+        assert_eq!(lock.sequence(), 1);
+        assert_eq!(lock.try_read(), None);
+        assert_eq!(lock.read(), None);
+
+        lock.write(&mut perm, 42);
+        assert_eq!(lock.read(), Some(42));
+        assert_eq!(lock.sequence(), 4);
+
+        let zero_shared_init = Seqlock::<[u32; 2], SharedWriter>::init_in_place_zeroed_shared();
+        let mut zero_shared_storage = core::mem::MaybeUninit::uninit();
+        // SAFETY: `zero_shared_storage` is exclusively owned and `__init` is infallible.
+        let zero_shared = unsafe {
+            let _ok = zero_shared_init.__init(pin_init::PinUninit::new(&mut zero_shared_storage));
+            zero_shared_storage.assume_init_ref()
+        };
+        assert_eq!(zero_shared.sequence(), 0);
+        assert_eq!(zero_shared.read(), Some([0, 0]));
+
+        let unwritten_shared_init =
+            Seqlock::<[u32; 2], SharedWriter>::init_in_place_unwritten_shared();
+        let mut unwritten_shared_storage = core::mem::MaybeUninit::uninit();
+        // SAFETY: `unwritten_shared_storage` is exclusively owned and `__init` is infallible.
+        let unwritten_shared = unsafe {
+            let _ok = unwritten_shared_init
+                .__init(pin_init::PinUninit::new(&mut unwritten_shared_storage));
+            unwritten_shared_storage.assume_init_ref()
+        };
+        assert_eq!(unwritten_shared.sequence(), 1);
+        assert_eq!(unwritten_shared.try_read(), None);
+        assert_eq!(unwritten_shared.read(), None);
+        unwritten_shared.write_shared([3, 4]);
+        assert_eq!(unwritten_shared.read(), Some([3, 4]));
+        assert_eq!(unwritten_shared.sequence(), 4);
     }
 }

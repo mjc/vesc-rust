@@ -81,6 +81,29 @@ fn init_atomic_f32(value: f32) -> impl pin_init::Init<AtomicU32, core::convert::
     })
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn load_ratio(storage: &AtomicU32) -> crate::Ratio {
+    crate::Ratio::clamped(f32::from_bits(storage.load(Ordering::Relaxed)))
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn load_signed_ratio(storage: &AtomicU32) -> crate::SignedRatio {
+    crate::SignedRatio::clamped(f32::from_bits(storage.load(Ordering::Relaxed)))
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn load_percent(storage: &AtomicU32) -> crate::Percent {
+    crate::Percent::clamped(f32::from_bits(storage.load(Ordering::Relaxed)))
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn load_motor_torque_constant(storage: &AtomicU32) -> crate::MotorTorqueConstant {
+    crate::MotorTorqueConstant::try_from_newton_meters_per_amp(f32::from_bits(
+        storage.load(Ordering::Relaxed),
+    ))
+    .unwrap_or(crate::MotorTorqueConstant::UNITY)
+}
+
 impl SeqlockField for () {
     type Storage = ();
 
@@ -714,9 +737,6 @@ impl_delegated_default_seqlock!(
     crate::SystemInstant => u32, |v| v.as_ticks(), |r| Self::from_ticks(r);
     crate::SampleRate => f32, |v| v.as_hertz(), |r| Self::from_hertz(r);
     crate::Frequency => f32, |v| v.as_hertz(), |r| Self::from_hertz(r);
-    crate::Ratio => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::SignedRatio => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::Percent => f32, |v| v.as_percent(), |r| Self::clamped(r);
     crate::Distance => f32, |v| v.as_meters(), |r| Self::from_meters(r);
     crate::Speed => f32, |v| v.as_meters_per_second(), |r| Self::from_meters_per_second(r);
     crate::Acceleration => f32, |v| v.as_meters_per_second_squared(), |r| Self::from_meters_per_second_squared(r);
@@ -767,16 +787,16 @@ impl_delegated_default_seqlock!(
     crate::PeakMotorTemperature => f32, |v| v.as_degrees_celsius(), |r| Self::from_degrees_celsius(r);
     crate::TemperatureLimitStart => f32, |v| v.as_degrees_celsius(), |r| Self::from_degrees_celsius(r);
     crate::TemperatureLimitEnd => f32, |v| v.as_degrees_celsius(), |r| Self::from_degrees_celsius(r);
-    crate::DutyCycle => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::DutyCycleLimit => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::DutyCycleMinimum => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::Pwm => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::CurrentRelative => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::BrakeCurrentRelative => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::HandbrakeRelative => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::PpmInput => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::JoystickX => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::JoystickY => f32, |v| v.as_ratio(), |r| Self::clamped(r);
+    crate::DutyCycle => crate::SignedRatio, |v| v.ratio(), |r| Self::new(r);
+    crate::DutyCycleLimit => crate::Ratio, |v| v.ratio(), |r| Self::new(r);
+    crate::DutyCycleMinimum => crate::Ratio, |v| v.ratio(), |r| Self::new(r);
+    crate::Pwm => crate::Ratio, |v| v.ratio(), |r| Self::new(r);
+    crate::CurrentRelative => crate::SignedRatio, |v| v.ratio(), |r| Self::new(r);
+    crate::BrakeCurrentRelative => crate::Ratio, |v| v.ratio(), |r| Self::new(r);
+    crate::HandbrakeRelative => crate::Ratio, |v| v.ratio(), |r| Self::new(r);
+    crate::PpmInput => crate::SignedRatio, |v| v.ratio(), |r| Self::new(r);
+    crate::JoystickX => crate::SignedRatio, |v| v.ratio(), |r| Self::new(r);
+    crate::JoystickY => crate::SignedRatio, |v| v.ratio(), |r| Self::new(r);
     crate::MotorCurrentLimit => f32, |v| v.as_amps(), |r| Self::from_amps(r);
     crate::InputCurrentLimit => f32, |v| v.as_amps(), |r| Self::from_amps(r);
     crate::ElectricalSpeed => f32, |v| v.as_revolutions_per_minute(), |r| Self::from_revolutions_per_minute(r);
@@ -808,17 +828,113 @@ impl_delegated_default_seqlock!(
     crate::DataRecorderFlags => u8, |v| v.bits(), |r| Self::from_bits_truncate(r);
 );
 
+impl SeqlockField for crate::Ratio {
+    type Storage = AtomicU32;
+
+    #[inline]
+    fn new_storage(initial: &Self) -> Self::Storage {
+        f32::new_storage(&initial.as_ratio())
+    }
+
+    #[inline]
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        f32::store_relaxed(storage, &value.as_ratio());
+    }
+
+    #[inline]
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        load_ratio(storage)
+    }
+}
+
+#[cfg(feature = "in-place-init")]
+impl SeqlockDefaultInit for crate::Ratio {
+    fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
+        <f32 as SeqlockDefaultInit>::init_storage_default()
+    }
+}
+
+impl SeqlockField for crate::SignedRatio {
+    type Storage = AtomicU32;
+
+    #[inline]
+    fn new_storage(initial: &Self) -> Self::Storage {
+        f32::new_storage(&initial.as_ratio())
+    }
+
+    #[inline]
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        f32::store_relaxed(storage, &value.as_ratio());
+    }
+
+    #[inline]
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        load_signed_ratio(storage)
+    }
+}
+
+#[cfg(feature = "in-place-init")]
+impl SeqlockDefaultInit for crate::SignedRatio {
+    fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
+        <f32 as SeqlockDefaultInit>::init_storage_default()
+    }
+}
+
+impl SeqlockField for crate::Percent {
+    type Storage = AtomicU32;
+
+    #[inline]
+    fn new_storage(initial: &Self) -> Self::Storage {
+        f32::new_storage(&initial.as_percent())
+    }
+
+    #[inline]
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        f32::store_relaxed(storage, &value.as_percent());
+    }
+
+    #[inline]
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        load_percent(storage)
+    }
+}
+
+#[cfg(feature = "in-place-init")]
+impl SeqlockDefaultInit for crate::Percent {
+    fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
+        <f32 as SeqlockDefaultInit>::init_storage_default()
+    }
+}
+
+impl SeqlockField for crate::MotorTorqueConstant {
+    type Storage = AtomicU32;
+
+    #[inline]
+    fn new_storage(initial: &Self) -> Self::Storage {
+        f32::new_storage(&initial.as_newton_meters_per_amp())
+    }
+
+    #[inline]
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        f32::store_relaxed(storage, &value.as_newton_meters_per_amp());
+    }
+
+    #[inline]
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        load_motor_torque_constant(storage)
+    }
+}
+
 impl_delegated_seqlock!(
     crate::BatteryCellCount => NonZeroU16, |v| v.get(), |r| Self::new(r);
     crate::MotorPoleCount => NonZeroU16, |v| v.get(), |r| Self::new(r);
     crate::BaudRate => NonZeroU32, |v| v.get(), |r| Self::new(r);
     crate::PacketLength => NonZeroU32, |v| v.get(), |r| Self::new(r);
-    crate::MotorTorqueConstant => f32, |v| v.as_newton_meters_per_amp(), |r| Self::try_from_newton_meters_per_amp(r).unwrap_or(Self::UNITY);
     crate::MotorTorqueLimit => f32, |v| v.as_newton_meters(), |r| Self::from_newton_meters(r);
     crate::GearRatio => f32, |v| v.as_f32(), |r| Self::try_new(r).unwrap_or(Self::UNITY);
     crate::AdcVoltage => f32, |v| v.as_volts(), |r| Self::from_volts(r);
-    crate::AdcDecodedLevel => f32, |v| v.as_ratio(), |r| Self::clamped(r);
-    crate::BrakeLeverLevel => f32, |v| v.as_ratio(), |r| Self::clamped(r);
+    crate::AdcDecodedLevel => crate::Ratio, |v| v.ratio(), |r| Self::new(r);
+    crate::BrakeLeverLevel => crate::Ratio, |v| v.ratio(), |r| Self::new(r);
     crate::BrakeSwitch => bool, |v| matches!(v, Self::Pressed), |r| if r { Self::Pressed } else { Self::Released };
     crate::GnssHdop => f32, |v| v.as_unitless(), |r| Self::from_unitless(r);
     crate::AveragePower => f32, |v| v.as_watts(), |r| Self::from_watts(r);

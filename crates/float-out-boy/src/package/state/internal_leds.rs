@@ -448,8 +448,9 @@ impl FloatOutBoyPackageState {
                     .serialized_config
                     .led_hardware()
                     .filter(|hw| hw.mode.uses_internal_leds());
-                let effects_opt = hw_opt.and_then(|_| self.effective_led_effects());
-                if let (Some(hardware), Some(_)) = (hw_opt, effects_opt) {
+                if let Some(hardware) =
+                    hw_opt.filter(|_| self.serialized_config.has_valid_led_effects())
+                {
                     self.internal_leds.driver_uses_b6 |=
                         hardware.pin == crate::leds::FloatOutBoyLedPin::B6;
                     self.main_to_aux_replace_open = true;
@@ -459,7 +460,7 @@ impl FloatOutBoyPackageState {
                 self.main_to_aux_replace_seq = self.main_to_aux_replace_seq.wrapping_add(1);
             }
             PendingLedUpdate::EffectsDirty => {
-                if self.effective_led_effects().is_some() {
+                if self.serialized_config.has_valid_led_effects() {
                     self.main_to_aux_effects_seq = self.main_to_aux_effects_seq.wrapping_add(1);
                 }
             }

@@ -37,7 +37,6 @@ pub(in crate::package) struct ImuChannelPerms {
 
 /// Discriminant for [`ImuToneCommand`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) enum ImuToneKind {
     #[default]
     None,
@@ -48,7 +47,6 @@ pub(in crate::package) enum ImuToneKind {
 
 /// Motor-current tone command published from Main to IMU.
 #[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) struct ImuToneCommand {
     pub(in crate::package) kind: ImuToneKind,
     pub(in crate::package) frequency: Frequency,
@@ -98,7 +96,6 @@ impl ImuToneCommand {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) enum ImuRateUpdate {
     Initialize,
     #[default]
@@ -106,7 +103,6 @@ pub(in crate::package) enum ImuRateUpdate {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) enum ImuCheckState {
     Running,
     #[default]
@@ -157,27 +153,6 @@ impl Default for MainToImuFast {
     }
 }
 
-impl MainToImuFast {
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn init_storage_default() -> impl vescpkg_rs::pin_init::Init<
-        <Self as vescpkg_rs::SeqlockField>::Storage,
-        core::convert::Infallible,
-    > {
-        vescpkg_rs::pin_init::init_from_closure(
-            |slot: vescpkg_rs::pin_init::PinUninit<
-                '_,
-                <Self as vescpkg_rs::SeqlockField>::Storage,
-            >| {
-                Ok(
-                    slot.init_with_value(<Self as vescpkg_rs::SeqlockField>::new_storage(
-                        &Self::default(),
-                    )),
-                )
-            },
-        )
-    }
-}
-
 /// Slow balance/filter/flywheel configuration payload compared across Main ticks.
 #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct MainToImuConfigPayload {
@@ -207,30 +182,8 @@ pub(in crate::package) struct MainToImuConfig {
     pub(in crate::package) payload: MainToImuConfigPayload,
 }
 
-impl MainToImuConfig {
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn init_storage_default() -> impl vescpkg_rs::pin_init::Init<
-        <Self as vescpkg_rs::SeqlockField>::Storage,
-        core::convert::Infallible,
-    > {
-        vescpkg_rs::pin_init::init_from_closure(
-            |slot: vescpkg_rs::pin_init::PinUninit<
-                '_,
-                <Self as vescpkg_rs::SeqlockField>::Storage,
-            >| {
-                Ok(
-                    slot.init_with_value(<Self as vescpkg_rs::SeqlockField>::new_storage(
-                        &Self::default(),
-                    )),
-                )
-            },
-        )
-    }
-}
-
 /// Epoch, tone, and orientation events payload compared across Main ticks.
 #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) struct MainToImuEventsPayload {
     pub(in crate::package) balance_reset_epoch: u32,
     pub(in crate::package) filter_init_epoch: u32,
@@ -267,7 +220,6 @@ impl Default for MainToImuEventsPayload {
 
 /// Slow events snapshot published from Main to IMU with its generation tag.
 #[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) struct MainToImuEvents {
     pub(in crate::package) events_gen: u32,
     pub(in crate::package) payload: MainToImuEventsPayload,
@@ -275,7 +227,6 @@ pub(in crate::package) struct MainToImuEvents {
 
 /// Complete telemetry snapshot published from the 1 kHz IMU callback to Main/AppData.
 #[derive(Debug, Clone, Copy, Default, PartialEq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 pub(in crate::package) struct ImuToMainTelemetry {
     pub(in crate::package) balance_current: MotorCurrent,
     pub(in crate::package) booster_torque: MotorTorque,

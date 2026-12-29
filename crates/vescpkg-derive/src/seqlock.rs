@@ -364,6 +364,12 @@ fn expand_struct(
     let field_generics = add_trait_bounds(&input.generics, crate_path, "SeqlockField");
     let (impl_generics, ty_generics, where_clause) = field_generics.split_for_impl();
 
+    let inline_attr = if field_specs.len() >= 4 {
+        quote!(#[cfg_attr(target_arch = "arm", inline(never))])
+    } else {
+        quote!(#[inline])
+    };
+
     let field_impl = quote! {
         impl #impl_generics #crate_path::SeqlockField for #name #ty_generics #where_clause {
             type Storage = #storage_ty;
@@ -373,12 +379,12 @@ fn expand_struct(
                 #new_storage_body
             }
 
-            #[inline]
+            #inline_attr
             fn store_relaxed(#storage_ident: &Self::Storage, #value_ident: &Self) {
                 #store_relaxed_body
             }
 
-            #[inline]
+            #inline_attr
             fn load_relaxed(#storage_ident: &Self::Storage) -> Self {
                 #load_relaxed_body
             }
