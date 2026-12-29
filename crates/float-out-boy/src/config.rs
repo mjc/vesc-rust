@@ -8,9 +8,8 @@ use crate::protocol::FloatOutBoyFootpadAdcMapping;
 use crate::{
     leds::{FloatOutBoyHardwareLedsConfig, FloatOutBoyLedMode},
     leds::{
-        FloatOutBoyLedBarConfig, FloatOutBoyLedPin, FloatOutBoyLedPinConfig,
-        FloatOutBoyLedStripConfig, FloatOutBoyLedTransition, FloatOutBoyLedsConfig,
-        FloatOutBoyStatusBarConfig,
+        FloatOutBoyLedBarConfig, FloatOutBoyLedPin, FloatOutBoyLedStripConfig,
+        FloatOutBoyLedsConfig, FloatOutBoyStatusBarConfig,
     },
 };
 #[cfg(test)]
@@ -236,6 +235,14 @@ impl FloatOutBoyConfigImage {
         config.has_valid_semantics().then_some(config)
     }
 
+    /// Parse into scratch space to keep a second 282-byte image off the ARM stack.
+    /// Discard the scratch image on failure.
+    pub(crate) fn parse_into_staging(&mut self, bytes: &[u8]) -> bool {
+        self.inner_mut()
+            .copy_from_serialized(bytes, FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES)
+            && self.has_valid_semantics()
+    }
+
     fn has_valid_semantics(&self) -> bool {
         let balance = self.balance();
         let haptic = self.haptic();
@@ -246,7 +253,7 @@ impl FloatOutBoyConfigImage {
                 .is_some_and(|deadband| (0.0..1.0).contains(&deadband.as_ratio()))
             && self.input_tilt_remote_type() <= 2
             && u8::from(self.motor_control().parking_brake_mode()) <= 2
-            && validate_led_config(self.as_bytes()).is_some()
+            && decode_led_config(self.as_bytes()).is_some()
             && balance
                 .turn_tilt_erpm_boost_end()
                 .as_revolutions_per_minute()
@@ -350,6 +357,11 @@ pub(crate) struct FloatOutBoyHapticSchema {
     max_strength_speed: Speed,
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "discard unused decoded fields to fit the ARM app-data callback stack"
+)]
+#[inline(always)]
 fn decode_led_config(
     bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
 ) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
@@ -390,14 +402,6 @@ fn decode_led_config(
     Some((hardware, leds))
 }
 
-// Validate LED fields with the same cursor traversal as `decode_led_config`,
-// discarding the small per-bar/per-strip results so decoded LED structs stay off
-// the 1536-byte ARM app-data callback stack budget.
-fn validate_led_config(bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) -> Option<()> {
-    let bytes = <&[u8; 67]>::try_from(bytes.get(180..247)?).ok()?;
-    validate_led_fields(LedConfigReader::new(bytes))
-}
-
 struct LedConfigReader<'a> {
     bytes: &'a [u8; 67],
     offset: usize,
@@ -430,10 +434,6 @@ impl<'a> LedConfigReader<'a> {
         T::try_from(self.byte()).ok()
     }
 
-    fn skip(&mut self, count: usize) {
-        self.offset = self.offset.saturating_add(count);
-    }
-
     fn be_u16(&mut self) -> u16 {
         u16::from_be_bytes([self.byte(), self.byte()])
     }
@@ -442,33 +442,6 @@ impl<'a> LedConfigReader<'a> {
     fn scaled_ratio(&mut self) -> Option<Ratio> {
         Ratio::from_ratio(f32::from(self.be_u16()) / 10_000.0).ok()
     }
-}
-
-fn validate_led_fields(mut cursor: LedConfigReader<'_>) -> Option<()> {
-    cursor.boolean()?;
-    cursor.boolean()?;
-    for _ in 0..2 {
-        cursor.enum_value::<FloatOutBoyLedTransition>()?;
-    }
-    cursor.boolean()?;
-    cursor.boolean()?;
-    for _ in 0..4 {
-        decode_led_bar(&mut cursor)?;
-    }
-    cursor.scaled_ratio()?;
-    cursor.scaled_ratio()?;
-    cursor.boolean()?;
-    cursor.scaled_ratio()?;
-    cursor.scaled_ratio()?;
-    cursor.skip(2);
-    decode_led_bar(&mut cursor)?;
-    cursor.enum_value::<FloatOutBoyLedMode>()?;
-    cursor.enum_value::<FloatOutBoyLedPin>()?;
-    cursor.enum_value::<FloatOutBoyLedPinConfig>()?;
-    for _ in 0..3 {
-        decode_led_strip(&mut cursor)?;
-    }
-    Some(())
 }
 
 fn decode_led_bar(cursor: &mut LedConfigReader<'_>) -> Option<FloatOutBoyLedBarConfig> {

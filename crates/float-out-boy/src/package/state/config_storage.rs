@@ -725,16 +725,6 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg(test)]
-    pub(in crate::package) fn prepare_serialized_config(
-        &self,
-        config: &[u8],
-    ) -> Option<FloatOutBoyConfigImage> {
-        let mut candidate = FloatOutBoyConfigImage::defaults();
-        self.prepare_custom_config_into(config, &mut candidate)
-            .then_some(candidate)
-    }
-
-    #[cfg(test)]
     pub(in crate::package) fn commit_custom_config(
         &mut self,
         config: &FloatOutBoyConfigImage,
@@ -746,7 +736,7 @@ impl FloatOutBoyPackageState {
         self.refresh_idle_epoch(now);
     }
 
-    fn prepare_custom_config_into(
+    fn parse_custom_config_into(
         &self,
         bytes: &[u8],
         candidate: &mut FloatOutBoyConfigImage,
@@ -756,11 +746,7 @@ impl FloatOutBoyPackageState {
             FloatOutBoyMode::Normal => {}
             FloatOutBoyMode::Handtest | FloatOutBoyMode::Flywheel => return false,
         }
-        let Ok(raw) = <&[u8; FLOAT_OUT_BOY_CONFIG_LEN]>::try_from(bytes) else {
-            return false;
-        };
-        candidate.copy_from_bytes(raw);
-        if !candidate.has_valid_startup_signature_and_semantics() {
+        if !candidate.parse_into_staging(bytes) {
             return false;
         }
         if ride_state.run_state() == FloatOutBoyRunState::Running {
@@ -772,8 +758,8 @@ impl FloatOutBoyPackageState {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn stage_custom_config_bytes(&mut self, bytes: &[u8]) -> Option<ReconfigureMode> {
-        let mut candidate = FloatOutBoyConfigImage::defaults();
-        if !self.prepare_custom_config_into(bytes, &mut candidate) {
+        let mut candidate = FloatOutBoyConfigImage::from_raw_bytes([0; FLOAT_OUT_BOY_CONFIG_LEN]);
+        if !self.parse_custom_config_into(bytes, &mut candidate) {
             return None;
         }
         let mode = ReconfigureMode::for_config_change(&self.serialized_config, &candidate);
@@ -901,16 +887,17 @@ impl FloatOutBoyPackageState {
 
     #[cfg(test)]
     pub(in crate::package) fn store_serialized_config(&mut self, config: &[u8]) -> bool {
-        let Some(config) = self.prepare_serialized_config(config) else {
+        let mut candidate = FloatOutBoyConfigImage::defaults();
+        if !self.parse_custom_config_into(config, &mut candidate) {
             return false;
-        };
+        }
         let stored = vescpkg_rs::test_support::with_firmware_effects(|effects| {
-            store_persisted_config(effects, &config)
+            store_persisted_config(effects, &candidate)
         });
         if stored {
             self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
         }
-        self.replace_active_config(&config);
+        self.replace_active_config(&candidate);
         let migration =
             vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
         self.finish_configure_active(migration);

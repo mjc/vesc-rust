@@ -253,34 +253,33 @@ fn custom_config_set_callback_rejects_full_input_deadband() {
 #[test]
 fn custom_config_set_callback_rejects_zero_runtime_divisors() {
     let _firmware = FirmwareTest::new();
-    let state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
 
-    for offset in [153, 250, 254, 258] {
+    for (offset, width) in [(153, 2), (155, 1), (250, 2), (254, 2), (258, 2)] {
         let mut incoming = default_float_out_boy_config_bytes();
-        incoming[offset..offset + 2].fill(0);
-        assert!(
-            state.prepare_serialized_config(&incoming).is_none(),
-            "zero divisor at offset {offset} must be rejected"
-        );
+        incoming[offset..offset + width].fill(0);
+        assert!(!set_config_direct(&mut state, &incoming), "offset {offset}");
     }
-
-    let mut incoming = default_float_out_boy_config_bytes();
-    incoming[155] = 0;
-    assert!(state.prepare_serialized_config(&incoming).is_none());
 }
 
 #[test]
-fn custom_config_set_callback_rejects_invalid_modes_and_led_layout() {
-    let _firmware = FirmwareTest::new();
-    let state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+fn malformed_config_leaves_active_and_persisted_settings_untouched() {
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Ready,
+        FloatOutBoyMode::Normal,
+    ));
+    state.initialize_time_epochs(SystemInstant::from_ticks(0));
+    let active = nondefault_float_out_boy_config();
+    assert!(set_config_direct(&mut state, &active));
+    let writes = firmware.eeprom_write_count();
 
-    for (offset, value) in [(99, 3), (118, u8::MAX), (232, u8::MAX)] {
+    for (offset, value) in [(99, 3), (118, u8::MAX), (232, u8::MAX), (246, 2)] {
         let mut incoming = default_float_out_boy_config_bytes();
         incoming[offset] = value;
-        assert!(
-            state.prepare_serialized_config(&incoming).is_none(),
-            "invalid mode at offset {offset} must be rejected"
-        );
+        assert!(!set_config_direct(&mut state, &incoming), "offset {offset}");
+        assert_eq!(state.serialized_config(), &active);
+        assert_eq!(firmware.eeprom_write_count(), writes);
     }
 }
 

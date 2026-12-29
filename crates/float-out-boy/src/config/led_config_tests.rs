@@ -7,9 +7,7 @@ use crate::{
     },
 };
 
-use super::{
-    FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigImage, decode_led_config, validate_led_config,
-};
+use super::{FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigImage};
 
 #[test]
 fn decodes_pinned_refloat_cutoff_default_led_config() {
@@ -124,31 +122,11 @@ fn serialized_image_rejects_noncanonical_led_boolean_bytes() {
     }
 }
 
-#[test]
-fn led_validation_acceptance_matches_typed_decode_for_every_single_byte_mutation() {
-    for offset in 180..247 {
-        for value in u8::MIN..=u8::MAX {
-            let mut bytes = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-            bytes[offset] = value;
-
-            assert_eq!(
-                validate_led_config(&bytes).is_some(),
-                decode_led_config(&bytes).is_some(),
-                "different acceptance at offset {offset} for value {value}"
-            );
-        }
-    }
-}
-
 #[cfg(not(target_arch = "arm"))]
 mod proptests {
-    use proptest::collection::vec;
-    use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, proptest};
+    use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, proptest};
 
-    use super::super::{
-        FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigImage, decode_led_config,
-        validate_led_config,
-    };
+    use super::{FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigImage};
 
     fn write_bar(
         out: &mut [u8],
@@ -291,36 +269,6 @@ mod proptests {
         })]
 
         #[test]
-        fn arbitrary_67_byte_led_slices_agree_between_validate_and_decode(
-            led_slice in vec(any::<u8>(), 67),
-        ) {
-            let mut bytes = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-            bytes[180..247].copy_from_slice(&led_slice);
-
-            let validated = validate_led_config(&bytes);
-            let decoded = decode_led_config(&bytes);
-            let serialized = FloatOutBoyConfigImage::from_serialized(&bytes);
-
-            prop_assert_eq!(
-                validated.is_some(),
-                decoded.is_some(),
-                "validate_led_config and decode_led_config must agree for arbitrary 67-byte slices"
-            );
-            prop_assert_eq!(
-                serialized.is_some(),
-                validated.is_some(),
-                "from_serialized must agree with validate_led_config when only LED bytes vary"
-            );
-            if let Some(image) = serialized {
-                prop_assert_eq!(
-                    image.led_configs(),
-                    decoded,
-                    "decoded LED configs from serialized image must match decode_led_config"
-                );
-            }
-        }
-
-        #[test]
         fn valid_led_slices_accept_and_invalid_booleans_enums_ratios_or_divisors_reject(
             led_slice in arb_valid_led_slice(),
             bool_idx in 0_usize..8,
@@ -334,30 +282,19 @@ mod proptests {
             let mut valid_bytes = FLOAT_OUT_BOY_DEFAULT_CONFIG;
             valid_bytes[180..247].copy_from_slice(&led_slice);
 
+            let parsed = FloatOutBoyConfigImage::from_serialized(&valid_bytes);
             prop_assert!(
-                validate_led_config(&valid_bytes).is_some(),
-                "generated valid LED slice must pass validate_led_config"
-            );
-            prop_assert!(
-                decode_led_config(&valid_bytes).is_some(),
-                "generated valid LED slice must pass decode_led_config"
-            );
-            prop_assert!(
-                FloatOutBoyConfigImage::from_serialized(&valid_bytes).is_some(),
+                parsed.is_some(),
                 "generated valid LED slice must pass from_serialized"
+            );
+            prop_assert!(
+                parsed.expect("checked above").led_configs().is_some(),
+                "generated valid LED slice must decode via led_configs"
             );
 
             let bool_offsets = [180_usize, 181, 184, 185, 218, 238, 242, 246];
             let mut bad_bool_bytes = valid_bytes;
             bad_bool_bytes[bool_offsets[bool_idx]] = bad_bool;
-            prop_assert!(
-                validate_led_config(&bad_bool_bytes).is_none(),
-                "noncanonical boolean byte must fail validate_led_config"
-            );
-            prop_assert!(
-                decode_led_config(&bad_bool_bytes).is_none(),
-                "noncanonical boolean byte must fail decode_led_config"
-            );
             prop_assert!(
                 FloatOutBoyConfigImage::from_serialized(&bad_bool_bytes).is_none(),
                 "noncanonical boolean byte must fail from_serialized"
@@ -380,14 +317,6 @@ mod proptests {
             let mut bad_enum_bytes = valid_bytes;
             bad_enum_bytes[enum_offset] = bad_enum;
             prop_assert!(
-                validate_led_config(&bad_enum_bytes).is_none(),
-                "out-of-range enum byte must fail validate_led_config"
-            );
-            prop_assert!(
-                decode_led_config(&bad_enum_bytes).is_none(),
-                "out-of-range enum byte must fail decode_led_config"
-            );
-            prop_assert!(
                 FloatOutBoyConfigImage::from_serialized(&bad_enum_bytes).is_none(),
                 "out-of-range enum byte must fail from_serialized"
             );
@@ -397,14 +326,6 @@ mod proptests {
             let ratio_offset = ratio_offsets[ratio_idx];
             bad_ratio_bytes[ratio_offset..ratio_offset + 2]
                 .copy_from_slice(&bad_ratio.to_be_bytes());
-            prop_assert!(
-                validate_led_config(&bad_ratio_bytes).is_none(),
-                "out-of-range scaled ratio must fail validate_led_config"
-            );
-            prop_assert!(
-                decode_led_config(&bad_ratio_bytes).is_none(),
-                "out-of-range scaled ratio must fail decode_led_config"
-            );
             prop_assert!(
                 FloatOutBoyConfigImage::from_serialized(&bad_ratio_bytes).is_none(),
                 "out-of-range scaled ratio must fail from_serialized"
@@ -420,10 +341,6 @@ mod proptests {
             let (divisor_offset, divisor_width) = divisor_specs[divisor_idx];
             let mut bad_divisor_bytes = valid_bytes;
             bad_divisor_bytes[divisor_offset..divisor_offset + divisor_width].fill(0);
-            prop_assert!(
-                validate_led_config(&bad_divisor_bytes).is_some(),
-                "non-LED semantic divisor mutation must leave LED validation valid"
-            );
             prop_assert!(
                 FloatOutBoyConfigImage::from_serialized(&bad_divisor_bytes).is_none(),
                 "zero semantic divisor must be rejected by from_serialized"
