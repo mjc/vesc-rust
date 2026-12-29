@@ -1212,3 +1212,575 @@ fn host_slot_budget_tracks_slot_metadata_without_dereferencing_untrusted_arg() {
     assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
     super::unregister_host_loader_slot(&info.0);
 }
+
+fn test_lib_info() -> HostSlotGuard {
+    HostSlotGuard(vescpkg_rs_sys::LibInfo {
+        stop_fun: None,
+        arg: core::ptr::null_mut(),
+        base_addr: 0x2000,
+    })
+}
+
+#[test]
+fn shared_state_returns_none_before_start_and_after_stop_begins() {
+    use crate::{PackageRuntimeState, PackageStart, SharedPackageRuntimeState};
+
+    struct State {
+        _value: u32,
+    }
+    struct Shared {
+        counter: core::sync::atomic::AtomicU32,
+    }
+    static STORE: PackageStateStore<State> = PackageStateStore::new();
+    impl PackageRuntimeState for State {
+        fn runtime_store() -> &'static PackageStateStore<Self> {
+            &STORE
+        }
+    }
+    impl SharedPackageRuntimeState for State {
+        type Shared = Shared;
+    }
+
+    // Empty phase -> None
+    assert!(
+        STORE
+            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
+            .is_none()
+    );
+
+    let mut info = test_lib_info();
+    let start = PackageStart::from_lib_info(&mut info.0);
+    let started = start
+        .install_runtime_state_with_shared(
+            State { _value: 1 },
+            Shared {
+                counter: core::sync::atomic::AtomicU32::new(42),
+            },
+        )
+        .expect("install with shared");
+
+    // Installing phase (before finish_start(true)) -> None
+    assert!(
+        STORE
+            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
+            .is_none()
+    );
+    let access = PackageStateAccess::from_store(&STORE);
+    assert!(
+        access
+            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
+            .is_none()
+    );
+
+    // After finish_start(true) -> Some
+    assert!(started.finish_start(true));
+    assert_eq!(
+        STORE.with_shared_state(|s| s.counter.load(Ordering::Relaxed)),
+        Some(42)
+    );
+    assert_eq!(
+        access.with_shared_state(|s| s.counter.load(Ordering::Relaxed)),
+        Some(42)
+    );
+
+    // Begin stop (Stopping phase, before drain finishes) -> None
+    let state_ptr = NonNull::new(STORE.slot.state.load(Ordering::Acquire)).expect("state ptr");
+    let hold_entry = STORE.slot.lifecycle.enter().expect("active guard");
+    assert!(STORE.begin_stop(state_ptr));
+    assert!(
+        STORE
+            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
+            .is_none()
+    );
+    assert!(
+        access
+            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
+            .is_none()
+    );
+    drop(hold_entry);
+    STORE.finish_stop(state_ptr);
+
+    // Complete stop through the installed stop_fun (Stopped phase) -> None
+    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
+    // SAFETY: `stop_fun` and `info.0.arg` were installed by `install_runtime_state_with_shared`.
+    unsafe { stop_fun(info.0.arg) };
+    assert!(
+        STORE
+            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
+            .is_none()
+    );
+    assert_eq!(STORE.slot.lifecycle.load_phase(), LifecyclePhase::Stopped);
+}
+
+#[test]
+fn shared_state_borrows_without_acquiring_state_lock_across_threads() {
+    use crate::{
+        PackageRuntimeState, PackageStart, SharedPackageRuntimeState, StatefulCallbackContext,
+        ThreadContext,
+    };
+
+    struct State {
+        value: u32,
+    }
+    struct Shared {
+        flag: core::sync::atomic::AtomicU32,
+    }
+    static STORE: PackageStateStore<State> = PackageStateStore::new();
+    impl PackageRuntimeState for State {
+        fn runtime_store() -> &'static PackageStateStore<Self> {
+            &STORE
+        }
+    }
+    impl SharedPackageRuntimeState for State {
+        type Shared = Shared;
+    }
+
+    let mut info = test_lib_info();
+    let start = PackageStart::from_lib_info(&mut info.0);
+    let started = start
+        .install_runtime_state_with_shared(
+            State { value: 1 },
+            Shared {
+                flag: core::sync::atomic::AtomicU32::new(7),
+            },
+        )
+        .expect("install with shared");
+    assert!(started.finish_start(true));
+
+    let state_ptr = NonNull::new(STORE.slot.state.load(Ordering::Acquire)).expect("state ptr");
+    let access = PackageStateAccess::from_store(&STORE);
+    let callback_ctx = StatefulCallbackContext::begin(&access).expect("callback context");
+    let thread_ctx = ThreadContext::test(state_ptr);
+
+    let locked = std::sync::Arc::new(AtomicBool::new(false));
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let locked_bg = std::sync::Arc::clone(&locked);
+    let done_bg = std::sync::Arc::clone(&done);
+
+    // Hold `state_lock` via `with_expected_mut` on a separate thread until the
+    // main thread finishes calling `with_shared_state` through every surface.
+    let holder = std::thread::spawn(move || {
+        let updated = STORE.with_expected_mut(ExpectedState::Any, |state| {
+            state.value += 1;
+            locked_bg.store(true, Ordering::Release);
+            while !done_bg.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            state.value
+        });
+        assert_eq!(updated, Some(2));
+    });
+
+    while !locked.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+
+    // Confirm `state_lock` really is held right now.
+    let lock_held = &STORE.slot.meta.state_lock.fallback_lock;
+    assert!(lock_held.load(Ordering::Acquire));
+
+    // All four entrypoints succeed without touching `state_lock`.
+    let bump = |s: &Shared| s.flag.fetch_add(1, Ordering::AcqRel);
+    assert_eq!(STORE.with_shared_state(bump), Some(7));
+    assert_eq!(access.with_shared_state(bump), Some(8));
+    assert_eq!(callback_ctx.with_shared_state(bump), Some(9));
+    assert_eq!(thread_ctx.with_shared_state(bump), Some(10));
+
+    // Confirm `with_shared_state` returns `None` once stop begins even while
+    // `callback_ctx` keeps `active >= 1`.
+    let stop_arg = info.0.arg.addr();
+    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
+    done.store(true, Ordering::Release);
+    holder.join().expect("holder thread finished");
+
+    let stop_thread = std::thread::spawn(move || {
+        let stop_ptr = core::ptr::with_exposed_provenance_mut::<c_void>(stop_arg);
+        // SAFETY: `stop_fun` and `stop_arg` were installed above.
+        unsafe { stop_fun(stop_ptr) };
+    });
+    while STORE.slot.lifecycle.load_phase() == LifecyclePhase::Running {
+        std::thread::yield_now();
+    }
+    let read = |s: &Shared| s.flag.load(Ordering::Relaxed);
+    assert!(callback_ctx.with_shared_state(read).is_none());
+    assert!(thread_ctx.with_shared_state(read).is_none());
+    assert!(STORE.with_shared_state(read).is_none());
+
+    // Dropping `callback_ctx` lets `drain_active()` finish so stop completes.
+    drop(callback_ctx);
+    stop_thread.join().expect("stop thread finished");
+    assert_eq!(STORE.slot.lifecycle.load_phase(), LifecyclePhase::Stopped);
+}
+
+#[test]
+fn shared_state_drops_both_state_and_shared_on_stop_drop_and_rollback() {
+    use crate::{
+        PackageRuntimeState, PackageStart, PackageStopDisposition, SharedPackageRuntimeState,
+    };
+
+    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct State;
+    struct Shared;
+    impl Drop for State {
+        fn drop(&mut self) {
+            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    static STORE: PackageStateStore<State> = PackageStateStore::new();
+    impl PackageRuntimeState for State {
+        fn runtime_store() -> &'static PackageStateStore<Self> {
+            &STORE
+        }
+        fn stop(&mut self) -> PackageStopDisposition {
+            PackageStopDisposition::Drop
+        }
+    }
+    impl SharedPackageRuntimeState for State {
+        type Shared = Shared;
+    }
+
+    // 1. Normal stop with Drop disposition.
+    let mut info = test_lib_info();
+    let started = PackageStart::from_lib_info(&mut info.0)
+        .install_runtime_state_with_shared(State, Shared)
+        .expect("install with shared");
+    assert!(started.finish_start(true));
+    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 0);
+    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 0);
+
+    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
+    // SAFETY: installed above.
+    unsafe { stop_fun(info.0.arg) };
+    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
+    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 1);
+    drop(info);
+
+    // 2. Rollback via `finish_start(false)`.
+    let mut info2 = test_lib_info();
+    let started2 = PackageStart::from_lib_info(&mut info2.0)
+        .install_runtime_state_with_shared(State, Shared)
+        .expect("install with shared for rollback");
+    assert!(!started2.finish_start(false));
+    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 2);
+    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn shared_state_retains_both_state_and_shared_on_stop_retain_disposition() {
+    use crate::{
+        PackageRuntimeState, PackageStart, PackageStopDisposition, SharedPackageRuntimeState,
+    };
+
+    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct State;
+    struct Shared;
+    impl Drop for State {
+        fn drop(&mut self) {
+            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    static STORE: PackageStateStore<State> = PackageStateStore::new();
+    impl PackageRuntimeState for State {
+        fn runtime_store() -> &'static PackageStateStore<Self> {
+            &STORE
+        }
+        fn stop(&mut self) -> PackageStopDisposition {
+            PackageStopDisposition::Retain
+        }
+    }
+    impl SharedPackageRuntimeState for State {
+        type Shared = Shared;
+    }
+
+    let mut info = test_lib_info();
+    let started = PackageStart::from_lib_info(&mut info.0)
+        .install_runtime_state_with_shared(State, Shared)
+        .expect("install with shared");
+    assert!(started.finish_start(true));
+    assert!(STORE.with_shared_state(|_| ()).is_some());
+
+    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
+    // SAFETY: installed above.
+    unsafe { stop_fun(info.0.arg) };
+
+    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 0);
+    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 0);
+    assert!(STORE.with_shared_state(|_| ()).is_none());
+}
+
+#[test]
+fn shared_state_returns_none_when_installed_without_shared_slot() {
+    use crate::{PackageRuntimeState, PackageStart, SharedPackageRuntimeState};
+
+    struct State;
+    struct Shared;
+    static STORE: PackageStateStore<State> = PackageStateStore::new();
+    impl PackageRuntimeState for State {
+        fn runtime_store() -> &'static PackageStateStore<Self> {
+            &STORE
+        }
+    }
+    impl SharedPackageRuntimeState for State {
+        type Shared = Shared;
+    }
+
+    let mut info = test_lib_info();
+    let started = PackageStart::from_lib_info(&mut info.0)
+        .install_runtime_state(State)
+        .expect("install without shared");
+    assert!(started.finish_start(true));
+    assert!(STORE.with_shared_state(|_| ()).is_none());
+
+    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
+    // SAFETY: installed above.
+    unsafe { stop_fun(info.0.arg) };
+}
+
+#[test]
+fn firmware_runtime_with_shared_layout_and_no_shared_returns_none() {
+    use crate::{PackageRuntimeState, SharedPackageRuntimeState};
+
+    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct SmallState(#[allow(dead_code)] u64);
+    #[repr(align(32))]
+    struct AlignedShared {
+        tag: core::sync::atomic::AtomicU32,
+    }
+    struct NarrowShared(#[allow(dead_code)] u8);
+    type CombinedSmall = super::FirmwareRuntimePayloadWithShared<SmallState, NarrowShared>;
+    type CombinedAligned = super::FirmwareRuntimePayloadWithShared<SmallState, AlignedShared>;
+    impl Drop for SmallState {
+        fn drop(&mut self) {
+            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    static SMALL_STORE: PackageStateStore<SmallState> = PackageStateStore::new();
+    impl PackageRuntimeState for SmallState {
+        fn runtime_store() -> &'static PackageStateStore<Self> {
+            &SMALL_STORE
+        }
+    }
+    impl SharedPackageRuntimeState for SmallState {
+        type Shared = AlignedShared;
+    }
+
+    assert!(
+        core::mem::offset_of!(CombinedSmall, shared)
+            >= core::mem::size_of::<FirmwareRuntimePayload<SmallState>>()
+    );
+    assert!(
+        core::mem::offset_of!(CombinedAligned, shared)
+            >= core::mem::size_of::<FirmwareRuntimePayload<SmallState>>()
+    );
+
+    let alloc = TrackingAllocatorGuard::new();
+    // SAFETY: tracking allocator is active.
+    let no_shared_hdr_ptr = unsafe {
+        allocate_and_install_firmware_runtime_with::<SmallState>(
+            tracking_malloc,
+            tracking_free,
+            |slot| {
+                slot.write(SmallState(1));
+            },
+        )
+    }
+    .expect("allocate without shared");
+    // SAFETY: header stays live until freed below.
+    let no_shared_hdr = unsafe { no_shared_hdr_ptr.as_ref() };
+    assert!(no_shared_hdr.lifecycle.finish_start(true));
+    let entry = no_shared_hdr.lifecycle.enter_running().expect("running");
+    let missing =
+        // SAFETY: `entry` keeps payload live and type matches `SmallState`.
+        unsafe { no_shared_hdr.with_shared_ref::<SmallState, _>(|s| s.tag.load(Ordering::Relaxed)) };
+    assert!(missing.is_none());
+    drop(entry);
+    assert!(no_shared_hdr.begin_stop());
+    let taken_no_shared = no_shared_hdr
+        .finish_stop_and_take_payload::<SmallState>()
+        .expect("take payload");
+    // SAFETY: exclusively owned after stop drained.
+    unsafe { drop_and_free_firmware_payload_with(taken_no_shared, tracking_free) };
+    // SAFETY: exclusively owned at cleanup.
+    unsafe { free_test_header(no_shared_hdr_ptr) };
+    assert_eq!(alloc.live_count(), 0);
+    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn firmware_runtime_with_shared_oom_and_lifecycle() {
+    use crate::{PackageRuntimeState, SharedPackageRuntimeState};
+
+    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct SmallState(#[allow(dead_code)] u64);
+    #[repr(align(32))]
+    struct AlignedShared {
+        tag: core::sync::atomic::AtomicU32,
+    }
+    impl Drop for SmallState {
+        fn drop(&mut self) {
+            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl Drop for AlignedShared {
+        fn drop(&mut self) {
+            SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    static SMALL_STORE: PackageStateStore<SmallState> = PackageStateStore::new();
+    impl PackageRuntimeState for SmallState {
+        fn runtime_store() -> &'static PackageStateStore<Self> {
+            &SMALL_STORE
+        }
+    }
+    impl SharedPackageRuntimeState for SmallState {
+        type Shared = AlignedShared;
+    }
+
+    // 1. Header allocation OOM drops both State and Shared and frees payload.
+    let alloc = TrackingAllocatorGuard::new();
+    alloc.fail_after(1);
+    // SAFETY: tracking allocator is active.
+    let oom = unsafe {
+        super::allocate_and_install_firmware_runtime_with_shared_with::<SmallState>(
+            tracking_malloc,
+            tracking_free,
+            |slot| {
+                slot.write(SmallState(2));
+            },
+            |slot| {
+                slot.write(AlignedShared {
+                    tag: core::sync::atomic::AtomicU32::new(99),
+                });
+            },
+        )
+    };
+    assert!(oom.is_none());
+    assert_eq!(alloc.live_count(), 0);
+    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
+    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 1);
+    drop(alloc);
+
+    // 2. Normal split runtime with shared: `with_shared_ref` ignores `state_lock`
+    //    and `finish_stop_and_take_payload_with_shared` drains and drops both.
+    let alloc = TrackingAllocatorGuard::new();
+    // SAFETY: tracking allocator is active.
+    let hdr_ptr = unsafe {
+        super::allocate_and_install_firmware_runtime_with_shared_with::<SmallState>(
+            tracking_malloc,
+            tracking_free,
+            |slot| {
+                slot.write(SmallState(3));
+            },
+            |slot| {
+                slot.write(AlignedShared {
+                    tag: core::sync::atomic::AtomicU32::new(55),
+                });
+            },
+        )
+    }
+    .expect("allocate with shared");
+    // SAFETY: header stays live until freed below.
+    let hdr = unsafe { hdr_ptr.as_ref() };
+    assert!(hdr.lifecycle.enter_running().is_none());
+    assert!(hdr.lifecycle.finish_start(true));
+
+    let entry = hdr.lifecycle.enter_running().expect("running");
+    // SAFETY: `entry` keeps payload live.
+    let base = unsafe { hdr.payload_ref::<SmallState>() }.expect("base payload");
+    let state_guard = base.meta.lock();
+    // SAFETY: `entry` keeps payload live and type matches `SmallState`.
+    let tag = unsafe { hdr.with_shared_ref::<SmallState, _>(|s| s.tag.load(Ordering::Relaxed)) };
+    assert_eq!(tag, Some(55));
+    drop(state_guard);
+    drop(entry);
+
+    assert!(hdr.begin_stop());
+    assert!(hdr.lifecycle.enter_running().is_none());
+    let taken = hdr
+        .finish_stop_and_take_payload_with_shared::<SmallState>()
+        .expect("take payload with shared");
+    // SAFETY: exclusively owned after stop drained.
+    unsafe { super::drop_and_free_aligned_with(taken, tracking_free) };
+    // SAFETY: exclusively owned at cleanup.
+    unsafe { free_test_header(hdr_ptr) };
+    assert_eq!(alloc.live_count(), 0);
+    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 2);
+    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 2);
+}
+
+#[cfg(feature = "in-place-init")]
+#[test]
+fn shared_state_in_place_init_installs_and_drops_cleanly() {
+    use crate::{PackageRuntimeState, PackageStart, SharedPackageRuntimeState, init_in_place};
+
+    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct State {
+        value: u32,
+    }
+    struct Shared {
+        counter: core::sync::atomic::AtomicU32,
+    }
+    impl Drop for State {
+        fn drop(&mut self) {
+            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    static STORE: PackageStateStore<State> = PackageStateStore::new();
+    impl PackageRuntimeState for State {
+        fn runtime_store() -> &'static PackageStateStore<Self> {
+            &STORE
+        }
+    }
+    impl SharedPackageRuntimeState for State {
+        type Shared = Shared;
+    }
+
+    let mut info = test_lib_info();
+    let started = PackageStart::from_lib_info(&mut info.0)
+        .install_runtime_state_with_shared_in_place(
+            init_in_place!(State { value: 12 }),
+            init_in_place!(Shared {
+                counter: core::sync::atomic::AtomicU32::new(77),
+            }),
+        )
+        .expect("in-place install with shared");
+    assert!(STORE.with_shared_state(|_| ()).is_none());
+    assert!(started.finish_start(true));
+    assert_eq!(
+        STORE.with_shared_state(|s| s.counter.load(Ordering::Relaxed)),
+        Some(77)
+    );
+    assert_eq!(
+        STORE.with_expected(ExpectedState::Any, |s| s.value),
+        Some(12)
+    );
+
+    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
+    // SAFETY: installed above.
+    unsafe { stop_fun(info.0.arg) };
+    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
+    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 1);
+}

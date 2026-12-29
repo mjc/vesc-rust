@@ -31,6 +31,69 @@ unsafe fn destroy_owned_package_state<T>(state: core::ptr::NonNull<T>) {
     drop(unsafe { crate::rust_alloc::boxed::Box::from_raw(state.as_ptr()) });
 }
 
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+struct HostSharedAllocationPtrs<S: crate::SharedPackageRuntimeState> {
+    alloc: core::ptr::NonNull<HostSharedAllocation<S, S::Shared>>,
+    state: core::ptr::NonNull<S>,
+    shared: core::ptr::NonNull<S::Shared>,
+}
+
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+fn init_host_shared_allocation<S: crate::SharedPackageRuntimeState>(
+    initialize_state: impl FnOnce(&mut core::mem::MaybeUninit<S>),
+    initialize_shared: impl FnOnce(&mut core::mem::MaybeUninit<S::Shared>),
+) -> HostSharedAllocationPtrs<S> {
+    let owned_alloc = {
+        // Leak during unwinding so any pinned field initialized by an in-place
+        // initializer cannot violate its drop guarantee.
+        let mut alloc = core::mem::ManuallyDrop::new(crate::rust_alloc::boxed::Box::<
+            HostSharedAllocation<S, S::Shared>,
+        >::new_uninit());
+        let base = alloc.as_mut_ptr();
+        // SAFETY: `base` points to exclusively owned uninitialized storage for
+        // `HostSharedAllocation<S, S::Shared>`.
+        let state_uninit = unsafe {
+            &mut *core::ptr::addr_of_mut!((*base).state).cast::<core::mem::MaybeUninit<S>>()
+        };
+        initialize_state(state_uninit);
+        // SAFETY: `base` points to exclusively owned uninitialized storage for
+        // `HostSharedAllocation<S, S::Shared>`.
+        let shared_uninit = unsafe {
+            &mut *core::ptr::addr_of_mut!((*base).shared)
+                .cast::<core::mem::MaybeUninit<S::Shared>>()
+        };
+        initialize_shared(shared_uninit);
+        // SAFETY: initialization completed for both fields.
+        let alloc = unsafe { core::mem::ManuallyDrop::take(&mut alloc) };
+        // SAFETY: both `state` and `shared` were initialized above.
+        unsafe { alloc.assume_init() }
+    };
+    let alloc_ptr = crate::rust_alloc::boxed::Box::into_raw(owned_alloc);
+    // SAFETY: `Box::into_raw` returns a non-null, aligned pointer retaining
+    // provenance over the entire `HostSharedAllocation`.
+    let alloc = unsafe { core::ptr::NonNull::new_unchecked(alloc_ptr) };
+    // SAFETY: `alloc_ptr` points to an initialized `HostSharedAllocation`.
+    let state = unsafe {
+        core::ptr::NonNull::new_unchecked(core::ptr::addr_of_mut!((*alloc_ptr).state).cast::<S>())
+    };
+    // SAFETY: `alloc_ptr` points to an initialized `HostSharedAllocation`.
+    let shared = unsafe {
+        core::ptr::NonNull::new_unchecked(core::ptr::addr_of!((*alloc_ptr).shared).cast_mut())
+    };
+    HostSharedAllocationPtrs {
+        alloc,
+        state,
+        shared,
+    }
+}
+
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+#[repr(C)]
+struct HostSharedAllocation<T, S> {
+    state: core::cell::UnsafeCell<T>,
+    shared: S,
+}
+
 #[cfg(target_arch = "arm")]
 unsafe fn quiesce_package_callbacks_and_threads<T: crate::PackageRuntimeState>(
     state: core::ptr::NonNull<T>,
@@ -139,6 +202,77 @@ unsafe extern "C" fn stop_owned_package_state<T: crate::PackageRuntimeState>(
                 // drop and free back to the VESC heap, leaving only the tiny
                 // `STOPPED` admission header as a reload tombstone.
                 unsafe { crate::runtime::drop_and_free_firmware_payload(payload) };
+            }
+            crate::PackageStopDisposition::Retain => {}
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+unsafe extern "C" fn stop_owned_package_state_with_shared<T: crate::SharedPackageRuntimeState>(
+    arg: *mut core::ffi::c_void,
+) {
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let Some(handle) = core::ptr::NonNull::new(arg) else {
+            return;
+        };
+        let Some((header, state)) = crate::runtime::host_header_and_state_for_stop::<T>(handle)
+        else {
+            return;
+        };
+        if !header.begin_stop() {
+            return;
+        }
+        let runtime = T::runtime_store();
+        let runtime_owned = runtime.begin_stop(state);
+        // SAFETY: `header.begin_stop()` exclusively owns this live host installation.
+        unsafe { quiesce_host_package_callbacks_and_threads(state, runtime_owned) };
+        if runtime_owned {
+            runtime.finish_stop(state);
+        }
+        let Some(taken) = crate::runtime::finish_stop_host_header::<T>(header) else {
+            return;
+        };
+        debug_assert_eq!(taken, state);
+        let mut alloc = taken.cast::<HostSharedAllocation<T, T::Shared>>();
+        // SAFETY: stop drained every active guard (including all `with_shared_state`
+        // borrows) and took exclusive ownership of `alloc`.
+        let disposition = unsafe { alloc.as_mut().state.get_mut() }.stop();
+        match disposition {
+            crate::PackageStopDisposition::Drop => {
+                // SAFETY: stop owns `alloc` exclusively and reported it safe to
+                // destroy, dropping both `T` and `T::Shared` and leaving only
+                // the `STOPPED` admission header as a reload tombstone.
+                unsafe { destroy_owned_package_state(alloc) };
+            }
+            crate::PackageStopDisposition::Retain => {}
+        }
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        let Some(handle) = core::ptr::NonNull::new(arg.cast::<T>()) else {
+            return;
+        };
+        if !crate::PackageStateStore::<T>::begin_stop(handle) {
+            return;
+        }
+        // SAFETY: begin-stop admission exclusively owns this live runtime handle.
+        unsafe { quiesce_package_callbacks_and_threads(handle) };
+        let Some(mut payload) =
+            crate::PackageStateStore::<T>::finish_stop_and_take_payload_with_shared(handle)
+        else {
+            return;
+        };
+        // SAFETY: stop drained every active guard (including all `with_shared_state`
+        // borrows) and took exclusive ownership of the heap-allocated payload.
+        let disposition = unsafe { payload.as_mut().state_mut() }.stop();
+        match disposition {
+            crate::PackageStopDisposition::Drop => {
+                // SAFETY: stop owns `payload` exclusively and reported it safe to
+                // drop and free back to the VESC heap (dropping both `T` and
+                // `T::Shared`), leaving only the tiny `STOPPED` admission header.
+                unsafe { crate::runtime::drop_and_free_firmware_payload_with_shared(payload) };
             }
             crate::PackageStopDisposition::Retain => {}
         }
@@ -674,6 +808,166 @@ impl<'info> PackageStart<'info> {
         let mut started = self.install_runtime_state(state_value)?;
         started.with_runtime_state_mut(initialize);
         Ok(started)
+    }
+
+    /// Allocate loader-owned package state alongside an opt-in lock-free
+    /// `S::Shared` domain in a single heap allocation.
+    ///
+    /// After [`StatefulPackageStart::finish_start`] commits `Running` and
+    /// before stop begins, callbacks and threads may borrow `&S::Shared` via
+    /// `with_shared_state` without acquiring `state_lock`. On stop, both `S`
+    /// and `S::Shared` are dropped when `S::stop` returns
+    /// [`crate::PackageStopDisposition::Drop`], or retained when it returns
+    /// [`crate::PackageStopDisposition::Retain`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageStartError`] when allocation fails, the slot is already
+    /// occupied, or [`PackageStartError::ReloadTombstoneLimitReached`] is hit.
+    pub fn install_runtime_state_with_shared<S: crate::SharedPackageRuntimeState>(
+        self,
+        state_value: S,
+        shared_value: S::Shared,
+    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError> {
+        self.install_runtime_state_with_shared_using(
+            |state| {
+                state.write(state_value);
+            },
+            |shared| {
+                shared.write(shared_value);
+            },
+        )
+    }
+
+    /// Allocate and initialize package state and its lock-free `S::Shared`
+    /// domain directly in final heap storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageStartError`] when loader validation, allocation, or
+    /// state installation fails.
+    #[cfg(feature = "in-place-init")]
+    pub fn install_runtime_state_with_shared_in_place<S, I, J>(
+        self,
+        init_state: I,
+        init_shared: J,
+    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError>
+    where
+        S: crate::SharedPackageRuntimeState + Unpin,
+        S::Shared: Unpin,
+        I: pin_init::Init<S, core::convert::Infallible>,
+        J: pin_init::Init<S::Shared, core::convert::Infallible>,
+    {
+        self.install_runtime_state_with_shared_using(
+            |state| {
+                // SAFETY: both allocation paths keep this slot stable until
+                // initialization completes, and `S: Unpin` ends the temporary
+                // pin before the state is exposed through the runtime store.
+                let state = unsafe { pin_init::PinUninit::new(state) };
+                let Ok(ready) = state.init(init_state) else {
+                    unreachable!("infallible initializer failed")
+                };
+                let _ = core::pin::Pin::into_inner(ready.into_inner());
+            },
+            |shared| {
+                // SAFETY: both allocation paths keep this slot stable until
+                // initialization completes, and `S::Shared: Unpin` ends the
+                // temporary pin before the shared domain is exposed.
+                let shared = unsafe { pin_init::PinUninit::new(shared) };
+                let Ok(ready) = shared.init(init_shared) else {
+                    unreachable!("infallible initializer failed")
+                };
+                let _ = core::pin::Pin::into_inner(ready.into_inner());
+            },
+        )
+    }
+
+    fn install_runtime_state_with_shared_using<S: crate::SharedPackageRuntimeState>(
+        mut self,
+        initialize_state: impl FnOnce(&mut core::mem::MaybeUninit<S>),
+        initialize_shared: impl FnOnce(&mut core::mem::MaybeUninit<S::Shared>),
+    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError> {
+        let info = self
+            .raw_info_mut()
+            .ok_or(PackageStartError::LoaderUnavailable)?;
+        if info.stop_fun.is_some() {
+            return Err(PackageStartError::StateAlreadyInstalled);
+        }
+
+        #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
+        {
+            let _ = (initialize_state, initialize_shared);
+            Err(PackageStartError::LoaderUnavailable)
+        }
+
+        #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+        {
+            #[cfg(target_arch = "arm")]
+            {
+                let handle =
+                    crate::runtime::allocate_and_install_firmware_runtime_with_shared::<S>(
+                        initialize_state,
+                        initialize_shared,
+                    )
+                    .ok_or(PackageStartError::AllocationFailed)?;
+                info.arg = handle.as_ptr().cast();
+                info.stop_fun = Some(crate::firmware::stop_handler_for_loader(
+                    info,
+                    stop_owned_package_state_with_shared::<S>,
+                ));
+                let callback_recorder = CallbackRecorder::new(handle);
+                let info_ptr = self.info;
+                let extension_image_pinned = self.extension_image_pinned;
+                self.finished = true;
+                Ok(StatefulPackageStart {
+                    info: info_ptr,
+                    state: handle,
+                    callback_recorder,
+                    extension_image_pinned,
+                    data_recorder_buffer_taken: false,
+                    finished: false,
+                    _info: core::marker::PhantomData,
+                })
+            }
+
+            #[cfg(not(target_arch = "arm"))]
+            {
+                crate::runtime::prepare_host_slot_install(info)?;
+                let HostSharedAllocationPtrs {
+                    alloc: alloc_nn,
+                    state: state_ptr,
+                    shared: shared_ptr,
+                } = init_host_shared_allocation::<S>(initialize_state, initialize_shared);
+                // SAFETY: `state_ptr` and `shared_ptr` remain live until stop.
+                if !unsafe { S::runtime_store().install_owned_with_shared(state_ptr, shared_ptr) } {
+                    // SAFETY: we still hold exclusive ownership of `alloc_nn`.
+                    drop(unsafe { crate::rust_alloc::boxed::Box::from_raw(alloc_nn.as_ptr()) });
+                    return Err(PackageStartError::StateAlreadyInstalled);
+                }
+                let header = crate::runtime::alloc_and_register_host_runtime_header::<S>(
+                    info,
+                    alloc_nn.cast(),
+                );
+                info.arg = header.as_ptr().cast();
+                info.stop_fun = Some(crate::firmware::stop_handler_for_loader(
+                    info,
+                    stop_owned_package_state_with_shared::<S>,
+                ));
+                let callback_recorder = CallbackRecorder::new(state_ptr, header);
+                let info_ptr = self.info;
+                let extension_image_pinned = self.extension_image_pinned;
+                self.finished = true;
+                Ok(StatefulPackageStart {
+                    info: info_ptr,
+                    state: state_ptr,
+                    callback_recorder,
+                    extension_image_pinned,
+                    data_recorder_buffer_taken: false,
+                    finished: false,
+                    _info: core::marker::PhantomData,
+                })
+            }
+        }
     }
 
     fn install_runtime_state_using<S: crate::PackageRuntimeState>(

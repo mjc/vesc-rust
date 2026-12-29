@@ -148,6 +148,8 @@ pub(super) struct RuntimePayloadMeta {
     pub(super) threads: UnsafeCell<Option<crate::thread::ThreadGroup>>,
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
     pub(super) callbacks: UnsafeCell<CallbackRegistrations>,
+    #[cfg(any(test, target_arch = "arm"))]
+    pub(super) shared_installed: bool,
     #[cfg(target_arch = "arm")]
     pub(super) probe: RuntimeProbeState,
 }
@@ -163,6 +165,8 @@ impl RuntimePayloadMeta {
             threads: UnsafeCell::new(None),
             #[cfg(any(test, feature = "test-support"))]
             callbacks: UnsafeCell::new(CallbackRegistrations::new()),
+            #[cfg(test)]
+            shared_installed: false,
         }
     }
 
@@ -171,12 +175,13 @@ impl RuntimePayloadMeta {
     ///
     /// # Safety
     /// `dst` must point to writable, aligned storage for `RuntimePayloadMeta`.
-    pub(super) unsafe fn init_in_place(dst: *mut Self) {
+    pub(super) unsafe fn init_in_place(dst: *mut Self, shared_installed: bool) {
         // SAFETY: caller provides writable aligned storage for `RuntimePayloadMeta`.
         unsafe {
             (&raw mut (*dst).state_lock).write(RuntimeMutex::new());
             (&raw mut (*dst).threads).write(UnsafeCell::new(None));
             (&raw mut (*dst).callbacks).write(UnsafeCell::new(CallbackRegistrations::new()));
+            (&raw mut (*dst).shared_installed).write(shared_installed);
             #[cfg(target_arch = "arm")]
             RuntimeProbeState::init_in_place(&raw mut (*dst).probe);
         }
