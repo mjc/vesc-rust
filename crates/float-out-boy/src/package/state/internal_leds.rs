@@ -285,8 +285,8 @@ impl FloatOutBoyPackageState {
             return operational;
         }
         self.serialized_config
-            .led_configs()
-            .is_some_and(|(hardware, _)| {
+            .led_hardware()
+            .is_some_and(|hardware| {
                 FloatOutBoyInternalLedDriver::required_pulse_count(hardware).is_some()
             })
     }
@@ -329,27 +329,24 @@ impl FloatOutBoyPackageState {
             .filter(|&timestamp| {
                 !ConfirmationCooldown::Active(timestamp).can_trigger(system_time_ticks)
             });
-        let pending = core::mem::take(&mut self.internal_leds.pending_update);
-        let internal = self
-            .serialized_config
-            .hardware_led_mode()
-            .uses_internal_leds();
-        let configuration = if pending != PendingLedUpdate::None && internal {
-            self.effective_led_config()
-        } else {
-            None
-        };
-        let command = match pending {
+        let command = match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
-                // Reserve B6 while the refresh snapshot is in flight in case config
-                // switches away before `finish_internal_led_step` publishes status.
-                self.internal_leds.driver_uses_b6 |= self.configured_for_b6();
+                let configuration = self
+                    .serialized_config
+                    .led_hardware()
+                    .filter(|hardware| hardware.mode.uses_internal_leds())
+                    .and_then(|hardware| Some((hardware, self.effective_led_effects()?)));
+                // Keep B6 reserved until the worker publishes the result, even if
+                // a newer request switches pins while the lock is released.
+                self.internal_leds.driver_uses_b6 |=
+                    configuration.as_ref().is_some_and(|(hardware, _)| {
+                        hardware.pin == crate::leds::FloatOutBoyLedPin::B6
+                    });
                 LedCommand::Replace { configuration }
             }
-            PendingLedUpdate::EffectsDirty => match configuration {
-                Some((_, config)) => LedCommand::UpdateConfig(config),
-                None => LedCommand::None,
-            },
+            PendingLedUpdate::EffectsDirty => self
+                .effective_led_effects()
+                .map_or(LedCommand::None, LedCommand::UpdateConfig),
             PendingLedUpdate::None => LedCommand::None,
         };
         let ride_state = self.all_data_payloads.ride_state();

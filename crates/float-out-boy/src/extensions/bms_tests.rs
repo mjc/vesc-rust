@@ -32,17 +32,24 @@ fn thresholds() -> BmsThresholds {
     .expect("test BMS thresholds are valid")
 }
 
+fn apply_config(
+    state: &mut FloatOutBoyPackageState,
+    config: &[u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN],
+) {
+    TestCallbackContext::new(state)
+        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
+            config,
+        )
+        .unwrap();
+}
+
 fn enabled_state() -> FloatOutBoyPackageState {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
     // The pinned cutoff order places `bms.enabled` after the final haptic
     // field and before the BMS thresholds.
     config[271] = 1;
-    assert!(TestCallbackContext::new(&mut state)
-        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
-            &config
-        )
-        .is_ok());
+    apply_config(&mut state, &config);
     state
 }
 
@@ -486,11 +493,7 @@ fn ext_bms_disable_and_reenable_apply_immediately() {
     let recorded = state.bms_sample_for_test();
 
     let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-    assert!(TestCallbackContext::new(&mut state)
-        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
-            &config
-        )
-        .is_ok());
+    apply_config(&mut state, &config);
     assert_eq!(
         ExtBms::call(&mut state, LispArgs::empty()),
         LispValue::nil()
@@ -498,11 +501,7 @@ fn ext_bms_disable_and_reenable_apply_immediately() {
     assert_ne!(state.bms_sample_for_test(), recorded);
 
     config[271] = 1;
-    assert!(TestCallbackContext::new(&mut state)
-        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
-            &config
-        )
-        .is_ok());
+    apply_config(&mut state, &config);
     assert_eq!(
         ExtBms::call(&mut state, LispArgs::empty()),
         LispValue::true_value()
@@ -520,24 +519,16 @@ fn ext_bms_reenable_before_next_tick_accepts_the_first_sample() {
     let mut state = enabled_state();
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(10_000));
 
-    let disabled_config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-    assert!(TestCallbackContext::new(&mut state)
-        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
-            &disabled_config
-        )
-        .is_ok());
+    apply_config(&mut state, &FLOAT_OUT_BOY_DEFAULT_CONFIG);
+    state.refresh_bms_runtime_state(SystemInstant::from_ticks(10_001));
     assert_eq!(
         ExtBms::call(&mut state, LispArgs::empty()),
         LispValue::nil()
     );
 
-    let mut enabled_config = disabled_config;
+    let mut enabled_config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
     enabled_config[271] = 1;
-    assert!(TestCallbackContext::new(&mut state)
-        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
-            &enabled_config
-        )
-        .is_ok());
+    apply_config(&mut state, &enabled_config);
 
     let first_sample = encoded_sample();
     assert_eq!(
@@ -566,11 +557,7 @@ fn bms_threshold_edits_keep_the_current_sample() {
     let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
     config[271] = 1;
     config[272..274].copy_from_slice(&3100_u16.to_be_bytes());
-    assert!(TestCallbackContext::new(&mut state)
-        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
-            &config
-        )
-        .is_ok());
+    apply_config(&mut state, &config);
 
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(60_002));
     assert!(
@@ -584,14 +571,7 @@ fn bms_threshold_edits_keep_the_current_sample() {
 #[test]
 fn runtime_bms_connection_fault_uses_float_out_boy_startup_timer_boundary() {
     let _firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
-    let mut config = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-    config[271] = 1;
-    assert!(TestCallbackContext::new(&mut state)
-        .set_custom_config::<FloatOutBoyCustomConfig, { crate::config::FLOAT_OUT_BOY_CONFIG_LEN }>(
-            &config
-        )
-        .is_ok());
+    let mut state = enabled_state();
 
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(10_000));
     assert_eq!(state.bms_faults_for_test(), BmsFaults::empty());

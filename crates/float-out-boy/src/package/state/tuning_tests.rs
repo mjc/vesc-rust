@@ -1084,7 +1084,7 @@ fn tune_tilt_clamps_duty_pushback_threshold_above_one_hundred_percent() {
 }
 
 #[test]
-fn all_tune_commands_preserve_reloadable_config_and_avoid_led_hardware_teardown() {
+fn all_tune_commands_preserve_reloadable_config_without_queuing_led_updates() {
     let firmware = FirmwareTest::new();
     let mut full_res_min_tc = vec![
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -1119,18 +1119,22 @@ fn all_tune_commands_preserve_reloadable_config_and_avoid_led_hardware_teardown(
         cases.push(other);
     }
 
+    let mut config = crate::config::FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    config[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
+    let config = crate::config::FloatOutBoyConfigImage::from_serialized(&config).unwrap();
     for packet in cases {
         let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-        assert!(!state.internal_led_refresh_pending_for_test());
+        state.replace_serialized_config_for_test(&config);
         assert!(state.dispatch_app_data_packet(
             &firmware.telemetry(),
             &mut || SystemInstant::from_ticks(42),
             &mut |_| true,
             &packet,
         ));
-        assert!(
-            !state.internal_led_refresh_pending_for_test(),
-            "tune packet cmd={} must not tear down LED hardware",
+        assert_eq!(
+            state.internal_leds,
+            super::internal_leds::InternalLedSharedState::default(),
+            "tune packet cmd={} queued an LED update",
             packet[1]
         );
         assert!(

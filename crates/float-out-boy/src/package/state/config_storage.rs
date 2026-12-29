@@ -652,7 +652,7 @@ impl FloatOutBoyPackageState {
         let previous = &self.serialized_config;
         let hardware_changed =
             previous.hardware_led_config_bytes() != config.hardware_led_config_bytes();
-        let effects_changed = previous.as_bytes().get(180..232) != config.as_bytes().get(180..232);
+        let effects_changed = previous.led_effects_bytes() != config.led_effects_bytes();
         let control_changed = !self.startup_configured
             || previous.as_bytes().get(4..180) != config.as_bytes().get(4..180);
         self.serialized_config = *config;
@@ -664,7 +664,8 @@ impl FloatOutBoyPackageState {
         } else if effects_changed {
             super::config_runtime::refresh_led_effects(self);
         }
-        super::config_runtime::apply_config(self, bms);
+        self.bms.configure(bms);
+        super::config_runtime::apply_beeper_and_disabled(self);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -752,6 +753,8 @@ impl FloatOutBoyPackageState {
     ) {
         if let Some(loaded) = fallback {
             self.serialized_config = *loaded.value();
+            self.bms
+                .configure(self.serialized_config.bms().monitoring_config());
             self.record_persisted_config(loaded);
         } else {
             #[cfg(test)]
@@ -764,7 +767,7 @@ impl FloatOutBoyPackageState {
         }
         self.initialize_time_epochs(now);
         self.reconfigure_active_config();
-        self.apply_config_runtime_state();
+        super::config_runtime::apply_beeper_and_disabled(self);
     }
 
     pub(in crate::package) fn finish_startup_configure(&mut self, migration: FirmwareImuMigration) {

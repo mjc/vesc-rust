@@ -977,9 +977,11 @@ impl FloatOutBoyPackageState {
         self.flywheel.latch_abort(flywheel_footpad_pressed);
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[cfg(test)]
     pub(super) fn apply_config_runtime_state(&mut self) {
-        config_runtime::apply_config(self, self.serialized_config.bms().monitoring_config());
+        self.bms
+            .configure(self.serialized_config.bms().monitoring_config());
+        config_runtime::apply_beeper_and_disabled(self);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -1002,22 +1004,14 @@ impl FloatOutBoyPackageState {
 
     // Keep the large configuration copy out of the per-frame ARM path.
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn effective_led_config(
-        &self,
-    ) -> Option<(
-        crate::leds::FloatOutBoyHardwareLedsConfig,
-        crate::leds::FloatOutBoyLedsConfig,
-    )> {
-        self.serialized_config
-            .led_configs()
-            .map(|(hardware, mut config)| {
-                config.on = self.led_runtime_overrides.enabled.unwrap_or(config.on);
-                config.headlights_on = self
-                    .led_runtime_overrides
-                    .headlights_enabled
-                    .unwrap_or(config.headlights_on);
-                (hardware, config)
-            })
+    fn effective_led_effects(&self) -> Option<crate::leds::FloatOutBoyLedsConfig> {
+        let mut config = self.serialized_config.led_effects()?;
+        config.on = self.led_runtime_overrides.enabled.unwrap_or(config.on);
+        config.headlights_on = self
+            .led_runtime_overrides
+            .headlights_enabled
+            .unwrap_or(config.headlights_on);
+        Some(config)
     }
 
     fn set_led_runtime_overrides(

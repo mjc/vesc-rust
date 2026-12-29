@@ -255,7 +255,7 @@ impl FloatOutBoyConfigImage {
                 .is_some_and(|deadband| (0.0..1.0).contains(&deadband.as_ratio()))
             && self.input_tilt_remote_type() <= 2
             && u8::from(self.motor_control().parking_brake_mode()) <= 2
-            && decode_led_config(self.as_bytes()).is_some()
+            && self.led_configs().is_some()
             && balance
                 .turn_tilt_erpm_boost_end()
                 .as_revolutions_per_minute()
@@ -293,7 +293,11 @@ impl FloatOutBoyConfigImage {
     pub(crate) fn led_configs(
         &self,
     ) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
-        decode_led_config(self.as_bytes())
+        Some((self.led_hardware()?, self.led_effects()?))
+    }
+
+    pub(crate) fn led_effects_bytes(&self) -> &[u8] {
+        self.as_bytes().get(180..232).unwrap_or_default()
     }
 
     pub(crate) fn hardware_led_config_bytes(&self) -> &[u8] {
@@ -363,48 +367,50 @@ pub(crate) struct FloatOutBoyHapticSchema {
     max_strength_speed: Speed,
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "discard unused decoded fields to fit the ARM app-data callback stack"
-)]
-#[inline(always)]
-fn decode_led_config(
-    bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
-) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
-    let mut cursor = CustomConfigCursor::new(bytes.get(180..247)?, 0);
-    let leds = FloatOutBoyLedsConfig {
-        on: led_flag(&mut cursor)?,
-        headlights_on: led_flag(&mut cursor)?,
-        headlights_transition: cursor.enum_value()?,
-        direction_transition: cursor.enum_value()?,
-        lifted: crate::leds::FloatOutBoyLiftedLedsConfig {
-            lights_off: led_flag(&mut cursor)?,
-            status_on_front: led_flag(&mut cursor)?,
-        },
-        front: decode_led_bar(&mut cursor)?,
-        rear: decode_led_bar(&mut cursor)?,
-        headlights: decode_led_bar(&mut cursor)?,
-        taillights: decode_led_bar(&mut cursor)?,
-        status: FloatOutBoyStatusBarConfig {
-            brightness_headlights_off: cursor.scaled_ratio(10_000.0)?,
-            brightness_headlights_on: cursor.scaled_ratio(10_000.0)?,
-            show_sensors_while_running: led_flag(&mut cursor)?,
-            duty_threshold: cursor.scaled_ratio(10_000.0)?,
-            red_bar_percentage: cursor.scaled_ratio(10_000.0)?,
-            idle_timeout: cursor.be_u16()?,
-        },
-        status_idle: decode_led_bar(&mut cursor)?,
-    };
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: cursor.enum_value()?,
-        pin: cursor.enum_value()?,
-        pin_config: cursor.enum_value()?,
-        status: decode_led_strip(&mut cursor)?,
-        front: decode_led_strip(&mut cursor)?,
-        rear: decode_led_strip(&mut cursor)?,
-    };
+impl FloatOutBoyConfigImage {
+    #[expect(
+        clippy::inline_always,
+        reason = "discard unused decoded fields to fit the ARM app-data callback stack"
+    )]
+    #[inline(always)]
+    pub(crate) fn led_effects(&self) -> Option<FloatOutBoyLedsConfig> {
+        let mut cursor = CustomConfigCursor::new(self.led_effects_bytes(), 0);
+        Some(FloatOutBoyLedsConfig {
+            on: led_flag(&mut cursor)?,
+            headlights_on: led_flag(&mut cursor)?,
+            headlights_transition: cursor.enum_value()?,
+            direction_transition: cursor.enum_value()?,
+            lifted: crate::leds::FloatOutBoyLiftedLedsConfig {
+                lights_off: led_flag(&mut cursor)?,
+                status_on_front: led_flag(&mut cursor)?,
+            },
+            front: decode_led_bar(&mut cursor)?,
+            rear: decode_led_bar(&mut cursor)?,
+            headlights: decode_led_bar(&mut cursor)?,
+            taillights: decode_led_bar(&mut cursor)?,
+            status: FloatOutBoyStatusBarConfig {
+                brightness_headlights_off: cursor.scaled_ratio(10_000.0)?,
+                brightness_headlights_on: cursor.scaled_ratio(10_000.0)?,
+                show_sensors_while_running: led_flag(&mut cursor)?,
+                duty_threshold: cursor.scaled_ratio(10_000.0)?,
+                red_bar_percentage: cursor.scaled_ratio(10_000.0)?,
+                idle_timeout: cursor.be_u16()?,
+            },
+            status_idle: decode_led_bar(&mut cursor)?,
+        })
+    }
 
-    Some((hardware, leds))
+    pub(crate) fn led_hardware(&self) -> Option<FloatOutBoyHardwareLedsConfig> {
+        let mut cursor = CustomConfigCursor::new(self.hardware_led_config_bytes(), 0);
+        Some(FloatOutBoyHardwareLedsConfig {
+            mode: cursor.enum_value()?,
+            pin: cursor.enum_value()?,
+            pin_config: cursor.enum_value()?,
+            status: decode_led_strip(&mut cursor)?,
+            front: decode_led_strip(&mut cursor)?,
+            rear: decode_led_strip(&mut cursor)?,
+        })
+    }
 }
 
 // Unlike the general SDK boolean, the LED wire format accepts only 0 and 1.

@@ -175,7 +175,7 @@ fn unlocked_led_step_preserves_live_status_and_applies_late_config_and_confirmat
     let mut owner = FloatOutBoyInternalLedOwner::new();
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.request_internal_led_refresh();
-    let (_, initial_config) = state.effective_led_config().expect("led config");
+    let initial_config = state.effective_led_effects().expect("led config");
     let mut updated_config = initial_config;
     updated_config.on = !initial_config.on;
     updated_config.headlights_on = !initial_config.headlights_on;
