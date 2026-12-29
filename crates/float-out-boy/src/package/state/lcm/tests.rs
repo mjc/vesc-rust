@@ -461,6 +461,51 @@ fn battery_response_uses_float32_auto_and_disabled_lcm_stays_minimal() {
 }
 
 #[test]
+fn poll_rounds_signed_fields_and_appends_opaque_relay_once() {
+    let mut state = FloatOutBoyPackageState::new(
+        crate::package::test_support::sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Running,
+            FloatOutBoyMode::Handtest,
+        ),
+    );
+    state.set_lcm_hardware_mode_for_test(FloatOutBoyLedMode::External);
+    state.apply_lcm_light_control(&[200, 0, 50, 36, 101, 24, 0]);
+    let firmware = |rpm, amps, volts| {
+        use vescpkg_rs::{
+            Current, ElectricalSpeed, FirmwareFault, FirmwareFaultId, InputCurrent, InputVoltage,
+            Rpm, SignedRatio, Speed, TotalMotorCurrent, VehicleSpeed, Voltage,
+        };
+        FirmwareTest::new()
+            .with_runtime_motor(
+                ElectricalSpeed::new(Rpm::from_revolutions_per_minute(rpm)),
+                VehicleSpeed::new(Speed::from_meters_per_second(0.0)),
+                TotalMotorCurrent::new(Current::ZERO),
+                InputCurrent::new(Current::ZERO),
+                DutyCycle::new(SignedRatio::from_ratio_const(0.0)),
+            )
+            .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet))
+            .with_battery_current_unfiltered(InputCurrent::new(Current::from_amps(amps)))
+            .with_input_voltage(InputVoltage::new(Voltage::from_volts(volts)))
+    };
+    assert_eq!(
+        dispatch(&mut state, &firmware(-1499.5, 9.5, 75.16), &[101, 24]),
+        [
+            101, 24, 0xb1, 5, 25, 0xfa, 0x24, 0, 10, 2, 0xf0, 100, 0, 50, 36, 101, 24, 0
+        ]
+    );
+    assert_eq!(
+        dispatch(
+            &mut state,
+            &firmware(-40_000.0, 40_000.0, -0.15),
+            &[101, 24]
+        ),
+        [
+            101, 24, 0xb1, 5, 25, 0x80, 0, 0x7f, 0xff, 0xff, 0xfe, 100, 0, 50
+        ]
+    );
+}
+
+#[test]
 fn lcm_poll_uses_filtered_duty_and_unfiltered_battery_current_like_refloat() {
     let firmware = FirmwareTest::new()
         .with_runtime_motor(

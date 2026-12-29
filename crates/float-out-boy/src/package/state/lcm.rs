@@ -11,12 +11,15 @@ use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyFootpadState,
     FloatOutBoyMode, FloatOutBoyPacket, FloatOutBoyRideState, FloatOutBoyRunState, degrees,
 };
-use vescpkg_rs::{
-    Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext, VescMessage,
-};
+use vescpkg_rs::{Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext};
 
-use refloat_protocol::{MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH};
-const POLL_RESPONSE_CAPACITY: usize = LcmPollHeader::WIRE_LEN + MAX_LCM_PAYLOAD_LENGTH;
+use refloat_protocol::{
+    LCM_POLL_APP_HEADER, LcmPollTelemetry, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH,
+};
+use vesc_protocol::buffer::saturating_round_f32_to_i16;
+
+const POLL_RESPONSE_CAPACITY: usize =
+    LcmPollTelemetry::WITH_BRIGHTNESS_LEN + MAX_LCM_PAYLOAD_LENGTH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) struct Brightness(u8);
@@ -62,24 +65,6 @@ impl LcmPayload {
     fn as_slice(&self) -> &[u8] {
         self.bytes.get(..self.size).unwrap_or(&[])
     }
-}
-
-#[derive(VescMessage)]
-#[vesc_message(prefix = [
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-    FloatOutBoyAppDataCommand::LcmPoll.id()
-])]
-struct LcmPollHeader {
-    state: u8,
-    firmware_fault: u8,
-    duty_or_pitch: u8,
-    #[vesc_message(scale = 1.0, wire = i16)]
-    electrical_speed_rpm: f32,
-    #[vesc_message(scale = 1.0, wire = i16)]
-    battery_current_amps: f32,
-    #[vesc_message(scale = 10.0, wire = i16)]
-    input_voltage_volts: f32,
-    brightness: [u8; 3],
 }
 
 fn nul_terminated_prefix(bytes: &[u8]) -> &[u8] {
@@ -193,6 +178,7 @@ impl LcmPollSnapshot {
         self,
         telemetry: &impl MotorTelemetry,
     ) -> FloatOutBoyPacket<POLL_RESPONSE_CAPACITY> {
+        let mut packet = FloatOutBoyPacket::new();
         let Self::Enabled {
             lights_off_when_lifted,
             brightness,
@@ -203,7 +189,8 @@ impl LcmPollSnapshot {
             pitch,
         } = self
         else {
-            return lcm_packet(FloatOutBoyAppDataCommand::LcmPoll);
+            packet.extend(&LCM_POLL_APP_HEADER);
+            return packet;
         };
 
         let mut state = ride_state.float_state_compat() & 0x0f;
@@ -222,26 +209,25 @@ impl LcmPollSnapshot {
             0
         };
 
-        let mut packet = FloatOutBoyPacket::new();
-        packet.extend(
-            &LcmPollHeader {
-                state,
-                firmware_fault: telemetry
-                    .firmware_fault()
-                    .active_and_wire_code()
-                    .1
-                    .wire_code(),
-                duty_or_pitch,
-                electrical_speed_rpm: telemetry
+        let (_, fault) = telemetry.firmware_fault().active_and_wire_code();
+        let header = LcmPollTelemetry {
+            flags: state,
+            fault: fault.wire_code(),
+            level: duty_or_pitch,
+            erpm: saturating_round_f32_to_i16(
+                telemetry
                     .electrical_speed()
                     .rpm()
                     .as_revolutions_per_minute(),
-                battery_current_amps: telemetry.battery_current_unfiltered().current().as_amps(),
-                input_voltage_volts: telemetry.input_voltage().voltage().as_volts(),
-                brightness: brightness.map(Brightness::as_percent),
-            }
-            .to_wire_bytes(),
-        );
+            ),
+            input_amps: saturating_round_f32_to_i16(
+                telemetry.battery_current_unfiltered().current().as_amps(),
+            ),
+            decivolts: saturating_round_f32_to_i16(
+                telemetry.input_voltage().voltage().as_volts() * 10.0,
+            ),
+        };
+        packet.extend(&header.with_brightness(brightness.map(Brightness::as_percent)));
         packet.extend(payload.as_slice());
         packet
     }
