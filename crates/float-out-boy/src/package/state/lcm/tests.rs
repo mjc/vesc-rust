@@ -271,14 +271,12 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
     config[232] = crate::leds::FloatOutBoyLedMode::Both.id();
     assert!(state.store_serialized_config(&config));
     let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
-    let snapshot = crate::package::threads::prepare_float_out_boy_aux_thread_tick(
-        &mut state,
-        vescpkg_rs::SystemInstant::from_ticks(0),
-    );
+    let now = vescpkg_rs::SystemInstant::from_ticks(10_000);
+    state.start_internal_led_confirmation(now);
+    let snapshot = state.take_internal_led_step(now);
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0, |_| {});
     state.finish_internal_led_step(outcome);
-    assert!(!state.aux_backup_due(vescpkg_rs::OdometerMeters::from_meters(0)));
-    let before = owner.renderer_for_test().unwrap();
+    let headlights = owner.config_for_test().unwrap().headlights_on;
 
     dispatch(
         &mut state,
@@ -290,11 +288,15 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
             0,
             0,
             2,
-            0,
+            u8::from(!headlights),
         ],
     );
 
-    assert_eq!(owner.renderer_for_test(), Some(before));
+    let snapshot = state.take_internal_led_step(vescpkg_rs::SystemInstant::from_ticks(10_333));
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0333, |_| {});
+    state.finish_internal_led_step(outcome);
+    assert_ne!(owner.config_for_test().unwrap().headlights_on, headlights);
+    assert_eq!(owner.confirmation_start_for_test(), Some(1.0));
 }
 
 #[test]

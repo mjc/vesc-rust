@@ -1715,26 +1715,6 @@ fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
 }
 
 #[test]
-fn failed_internal_led_teardown_retains_runtime_for_retry() {
-    let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut owner = super::FloatOutBoyInternalLedOwner::new();
-    let mut bytes = default_float_out_boy_config_bytes();
-    bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
-    assert!(state.store_serialized_config(&bytes));
-    let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
-    state.finish_internal_led_step(outcome);
-
-    assert!(!owner.close_with(|_| false));
-    assert!(owner.has_runtime_for_test());
-    assert!(!owner.is_operational());
-
-    assert!(owner.close_with(|_| true));
-    assert!(!owner.has_runtime_for_test());
-}
-
-#[test]
 fn storing_internal_led_config_while_both_footpads_are_pressed_still_sets_up() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(

@@ -2,7 +2,7 @@ use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedTravelDirection,
     FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
 };
-use vescpkg_rs::{MotorTelemetry, SystemInstant, TickDuration};
+use vescpkg_rs::{FallibleBox, MotorTelemetry, SystemInstant, TickDuration};
 
 use super::FloatOutBoyPackageState;
 
@@ -13,31 +13,6 @@ mod hardware;
 use driver::FloatOutBoyInternalLedDriver;
 
 const CONFIRMATION_COOLDOWN: TickDuration = TickDuration::saturating_from_millis(800);
-
-#[cfg(not(target_arch = "arm"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InlineAllocation<T>(T);
-
-#[cfg(not(target_arch = "arm"))]
-impl<T> core::ops::Deref for InlineAllocation<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-#[cfg(not(target_arch = "arm"))]
-impl<T> core::ops::DerefMut for InlineAllocation<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-#[cfg(target_arch = "arm")]
-type RuntimeAllocation = vescpkg_rs::FallibleBox<FloatOutBoyInternalLedRuntime>;
-#[cfg(not(target_arch = "arm"))]
-type RuntimeAllocation = InlineAllocation<FloatOutBoyInternalLedRuntime>;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum ConfirmationCooldown {
@@ -63,19 +38,11 @@ impl ConfirmationCooldown {
     }
 }
 
-#[derive(Debug, PartialEq)]
-#[cfg_attr(not(target_arch = "arm"), derive(Clone, Copy))]
+#[derive(Debug)]
 struct FloatOutBoyInternalLedRuntime {
     renderer: FloatOutBoyLedRenderer,
     config: FloatOutBoyLedsConfig,
     driver: FloatOutBoyInternalLedDriver,
-}
-
-impl FloatOutBoyInternalLedRuntime {
-    fn apply_confirmation(&mut self, timestamp: SystemInstant) {
-        self.renderer
-            .force_confirmation(timestamp.since_wrap().as_vesc_seconds().as_seconds());
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +89,7 @@ pub(in crate::package) struct InternalLedStepSnapshot {
 /// Status and retry metadata published back after an unlocked LED step.
 #[derive(Clone, Copy)]
 pub(in crate::package) struct InternalLedStepOutcome {
-    retry_confirmation: Option<SystemInstant>,
+    confirmation: Option<SystemInstant>,
     retry_refresh: bool,
     operational: bool,
     driver_uses_b6: bool,
@@ -135,9 +102,8 @@ pub(in crate::package) struct InternalLedStepOutcome {
 /// DMA storage and the peripheral lease on success or retaining both safely if
 /// hardware stop fails.
 #[derive(Debug, Default)]
-#[cfg_attr(test, derive(PartialEq))]
 pub(in crate::package) struct FloatOutBoyInternalLedOwner {
-    runtime: Option<RuntimeAllocation>,
+    runtime: Option<FallibleBox<FloatOutBoyInternalLedRuntime>>,
 }
 
 impl FloatOutBoyInternalLedOwner {
@@ -155,12 +121,6 @@ impl FloatOutBoyInternalLedOwner {
         self.runtime
             .as_deref()
             .is_some_and(|runtime| runtime.driver.uses_b6())
-    }
-
-    fn apply_confirmation(&mut self, timestamp: SystemInstant) {
-        if let Some(runtime) = self.runtime.as_deref_mut() {
-            runtime.apply_confirmation(timestamp);
-        }
     }
 
     /// Apply a snapshot outside the package state lock and return status for publication.
@@ -189,39 +149,29 @@ impl FloatOutBoyInternalLedOwner {
         teardown: impl FnOnce(&mut FloatOutBoyInternalLedRuntime) -> bool,
         paint: impl FnOnce(&FloatOutBoyLedRenderer),
     ) -> InternalLedStepOutcome {
-        let mut retry_refresh = false;
-        let mut retry_confirmation = None;
-        match snapshot.command {
+        let retry_refresh = match snapshot.command {
             LedCommand::Replace { configuration } => {
-                if self.runtime.as_deref_mut().is_none_or(teardown) {
+                let closed = self.runtime.as_deref_mut().is_none_or(teardown);
+                if closed {
                     self.runtime = None;
                     if let Some((hardware, config)) = configuration {
                         self.runtime = configure_runtime(hardware, config);
                     }
-                    if let Some(timestamp) = snapshot.confirmation {
-                        self.apply_confirmation(timestamp);
-                    }
-                } else {
-                    retry_refresh = true;
-                    retry_confirmation = snapshot.confirmation;
                 }
+                !closed
             }
-            LedCommand::UpdateConfig(config) => {
-                if let Some(runtime) = self.runtime.as_deref_mut() {
-                    runtime.config = config;
-                }
-                if let Some(timestamp) = snapshot.confirmation {
-                    self.apply_confirmation(timestamp);
-                }
-            }
-            LedCommand::None => {
-                if let Some(timestamp) = snapshot.confirmation {
-                    self.apply_confirmation(timestamp);
-                }
-            }
-        }
+            LedCommand::UpdateConfig(_) | LedCommand::None => false,
+        };
 
         if !retry_refresh && let Some(runtime) = self.runtime.as_deref_mut() {
+            if let LedCommand::UpdateConfig(config) = snapshot.command {
+                runtime.config = config;
+            }
+            if let Some(timestamp) = snapshot.confirmation {
+                runtime
+                    .renderer
+                    .force_confirmation(timestamp.since_wrap().as_vesc_seconds().as_seconds());
+            }
             let ride_state = snapshot.ride_state;
             let frame = FloatOutBoyLedUpdate {
                 run_state: ride_state.run_state(),
@@ -255,7 +205,7 @@ impl FloatOutBoyInternalLedOwner {
         }
 
         InternalLedStepOutcome {
-            retry_confirmation,
+            confirmation: snapshot.confirmation,
             retry_refresh,
             operational: self.is_operational(),
             driver_uses_b6: self.uses_b6(),
@@ -272,21 +222,6 @@ impl FloatOutBoyInternalLedOwner {
     }
 
     #[cfg(test)]
-    pub(crate) fn close_with(
-        &mut self,
-        teardown: impl FnOnce(crate::leds::FloatOutBoyLedPin) -> bool,
-    ) -> bool {
-        let closed = self
-            .runtime
-            .as_deref_mut()
-            .is_none_or(|runtime| runtime.driver.destroy(teardown));
-        if closed {
-            self.runtime = None;
-        }
-        closed
-    }
-
-    #[cfg(test)]
     pub(crate) fn has_runtime_for_test(&self) -> bool {
         self.runtime.is_some()
     }
@@ -297,15 +232,10 @@ impl FloatOutBoyInternalLedOwner {
     }
 
     #[cfg(test)]
-    pub(crate) fn renderer_for_test(&self) -> Option<FloatOutBoyLedRenderer> {
-        self.runtime.as_deref().map(|runtime| runtime.renderer)
-    }
-
-    #[cfg(test)]
     pub(crate) fn confirmation_start_for_test(&self) -> Option<f32> {
         self.runtime
             .as_deref()
-            .map(|runtime| runtime.renderer.confirmation_start)
+            .map(|runtime| runtime.renderer.confirmation_start_for_test())
     }
 }
 
@@ -411,10 +341,9 @@ impl FloatOutBoyPackageState {
         self.internal_leds.operational = outcome.operational;
         self.internal_leds.driver_uses_b6 = outcome.driver_uses_b6;
         if outcome.retry_refresh {
-            self.internal_leds.pending_update = PendingLedUpdate::Refresh;
-            self.internal_leds.setup_complete = false;
+            self.request_internal_led_refresh();
             if self.internal_leds.pending_confirmation.is_none() {
-                self.internal_leds.pending_confirmation = outcome.retry_confirmation;
+                self.internal_leds.pending_confirmation = outcome.confirmation;
             }
         } else if self.internal_leds.pending_update != PendingLedUpdate::Refresh {
             self.internal_leds.setup_complete = true;
@@ -451,7 +380,7 @@ mod tests;
 fn configure_runtime(
     hardware: FloatOutBoyHardwareLedsConfig,
     config: FloatOutBoyLedsConfig,
-) -> Option<RuntimeAllocation> {
+) -> Option<FallibleBox<FloatOutBoyInternalLedRuntime>> {
     if !hardware.mode.uses_internal_leds() {
         return None;
     }
@@ -460,14 +389,6 @@ fn configure_runtime(
         config,
         driver: FloatOutBoyInternalLedDriver::new(hardware),
     };
-    #[cfg(target_arch = "arm")]
-    let Ok(mut runtime) = vescpkg_rs::FallibleBox::try_new(runtime) else {
-        return None;
-    };
-    #[cfg(not(target_arch = "arm"))]
-    let mut runtime = InlineAllocation(runtime);
-    if !runtime.driver.open() {
-        return None;
-    }
-    Some(runtime)
+    let mut runtime = FallibleBox::try_new(runtime).ok()?;
+    runtime.driver.open().then_some(runtime)
 }

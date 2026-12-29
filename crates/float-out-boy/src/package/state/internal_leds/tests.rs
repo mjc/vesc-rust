@@ -16,14 +16,22 @@ use crate::{
 use vescpkg_rs::SystemInstant;
 use vescpkg_rs::test_support::FirmwareTest;
 
-fn internal_led_config_bytes(
-    mode: FloatOutBoyLedMode,
-    pin: FloatOutBoyLedPin,
-) -> [u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN] {
+fn internal_config(pin: FloatOutBoyLedPin) -> FloatOutBoyConfigImage {
     let mut bytes = default_float_out_boy_config_bytes();
-    bytes[232] = mode.id();
+    bytes[232] = FloatOutBoyLedMode::Internal.id();
     bytes[233] = pin.id();
-    bytes
+    FloatOutBoyConfigImage::from_serialized(&bytes).unwrap()
+}
+
+fn active_owner() -> FloatOutBoyInternalLedOwner {
+    let mut owner = FloatOutBoyInternalLedOwner::new();
+    let hardware = FloatOutBoyHardwareLedsConfig {
+        mode: FloatOutBoyLedMode::Internal,
+        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
+        ..Default::default()
+    };
+    owner.configure(hardware, FloatOutBoyLedsConfig::default());
+    owner
 }
 
 fn step_owner(
@@ -43,22 +51,13 @@ fn unlocked_led_step_preserves_live_status_and_applies_late_config_and_confirmat
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
     let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    let initial_bytes =
-        internal_led_config_bytes(FloatOutBoyLedMode::Internal, FloatOutBoyLedPin::C9);
-    let mut serialized = FloatOutBoyConfigImage::defaults();
-    serialized.copy_from_bytes(&initial_bytes);
-    state.replace_serialized_config_for_test(&serialized);
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
+    state.request_internal_led_refresh();
     let (_, initial_config) = state.effective_led_config().expect("led config");
     let mut updated_config = initial_config;
     updated_config.on = !initial_config.on;
     updated_config.headlights_on = !initial_config.headlights_on;
 
-    owner.configure(hardware, initial_config);
     step_owner(&mut state, &mut owner, &firmware, 3_000, 0.3);
     assert!(state.internal_leds_operational());
 
@@ -85,47 +84,7 @@ fn queued_confirmation_is_applied_before_the_first_frame_after_led_refresh() {
         FloatOutBoyMode::Normal,
     ));
     let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(
-        hardware,
-        FloatOutBoyLedsConfig {
-            on: true,
-            headlights: crate::leds::FloatOutBoyLedBarConfig {
-                primary_color: crate::leds::FloatOutBoyLedColor::Blue,
-                ..Default::default()
-            },
-            taillights: crate::leds::FloatOutBoyLedBarConfig {
-                primary_color: crate::leds::FloatOutBoyLedColor::Blue,
-                ..Default::default()
-            },
-            front: crate::leds::FloatOutBoyLedBarConfig {
-                primary_color: crate::leds::FloatOutBoyLedColor::Blue,
-                ..Default::default()
-            },
-            rear: crate::leds::FloatOutBoyLedBarConfig {
-                primary_color: crate::leds::FloatOutBoyLedColor::Blue,
-                ..Default::default()
-            },
-            status: crate::leds::FloatOutBoyStatusBarConfig {
-                brightness_headlights_off: vescpkg_rs::Ratio::FULL,
-                ..Default::default()
-            },
-            status_idle: crate::leds::FloatOutBoyLedBarConfig {
-                primary_color: crate::leds::FloatOutBoyLedColor::Blue,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
-    let mut serialized_config = FloatOutBoyConfigImage::defaults();
-    let mut serialized_bytes = *serialized_config.as_bytes();
-    serialized_bytes[232] = FloatOutBoyLedMode::Internal.id();
-    serialized_config.copy_from_bytes(&serialized_bytes);
-    state.replace_serialized_config_for_test(&serialized_config);
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
@@ -143,13 +102,7 @@ fn queued_confirmation_is_applied_before_the_first_frame_after_led_refresh() {
 fn later_confirmation_during_unlocked_step_replaces_an_expired_queued_request() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(hardware, FloatOutBoyLedsConfig::default());
+    let mut owner = active_owner();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(1_500));
 
     let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(1_500));
@@ -166,18 +119,8 @@ fn later_confirmation_during_unlocked_step_replaces_an_expired_queued_request() 
 fn refresh_step_uses_queued_confirmation_as_its_cooldown_reference() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(hardware, FloatOutBoyLedsConfig::default());
-    let mut serialized_config = FloatOutBoyConfigImage::defaults();
-    let mut serialized_bytes = *serialized_config.as_bytes();
-    serialized_bytes[232] = FloatOutBoyLedMode::Internal.id();
-    serialized_config.copy_from_bytes(&serialized_bytes);
-    state.replace_serialized_config_for_test(&serialized_config);
+    let mut owner = active_owner();
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(1_500));
 
@@ -196,18 +139,8 @@ fn refresh_step_uses_queued_confirmation_as_its_cooldown_reference() {
 fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(hardware, FloatOutBoyLedsConfig::default());
-    let mut serialized_config = FloatOutBoyConfigImage::defaults();
-    let mut serialized_bytes = *serialized_config.as_bytes();
-    serialized_bytes[232] = FloatOutBoyLedMode::Internal.id();
-    serialized_config.copy_from_bytes(&serialized_bytes);
-    state.replace_serialized_config_for_test(&serialized_config);
+    let mut owner = active_owner();
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(1_500));
 
     let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(1_500));
@@ -229,13 +162,7 @@ fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
 fn failed_refresh_teardown_retains_confirmation_for_retry() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(hardware, FloatOutBoyLedsConfig::default());
+    let mut owner = active_owner();
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
@@ -258,13 +185,7 @@ fn failed_refresh_teardown_retains_confirmation_for_retry() {
 fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(hardware, FloatOutBoyLedsConfig::default());
+    let mut owner = active_owner();
     state.request_internal_led_refresh();
     let original = SystemInstant::from_ticks(3_000);
     state.start_internal_led_confirmation(original);
@@ -289,10 +210,7 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
     let mut owner = FloatOutBoyInternalLedOwner::new();
-    let b6_bytes = internal_led_config_bytes(FloatOutBoyLedMode::Internal, FloatOutBoyLedPin::B6);
-    let mut serialized = FloatOutBoyConfigImage::defaults();
-    serialized.copy_from_bytes(&b6_bytes);
-    state.replace_serialized_config_for_test(&serialized);
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::B6));
     state.request_internal_led_refresh();
 
     step_owner(&mut state, &mut owner, &firmware, 0, 0.0);
@@ -300,9 +218,11 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     assert!(owner.uses_b6());
     assert!(state.leds_reserve_ppm());
 
-    let off_bytes = internal_led_config_bytes(FloatOutBoyLedMode::Off, FloatOutBoyLedPin::B6);
-    serialized.copy_from_bytes(&off_bytes);
-    state.replace_serialized_config_for_test(&serialized);
+    let mut off = default_float_out_boy_config_bytes();
+    off[232] = FloatOutBoyLedMode::Off.id();
+    state.replace_serialized_config_for_test(
+        &FloatOutBoyConfigImage::from_serialized(&off).unwrap(),
+    );
     state.request_internal_led_refresh();
 
     let snapshot = state.take_internal_led_step(SystemInstant::from_ticks(100));
@@ -317,6 +237,7 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
 
     assert!(owner.has_runtime_for_test());
     assert!(!owner.is_operational());
+    assert!(owner.uses_b6());
     assert!(!state.internal_leds_operational());
     assert!(state.leds_reserve_ppm());
     assert!(state.internal_led_refresh_pending_for_test());
@@ -324,6 +245,7 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     step_owner(&mut state, &mut owner, &firmware, 200, 0.02);
 
     assert!(!owner.has_runtime_for_test());
+    assert!(!owner.uses_b6());
     assert!(!state.internal_leds_operational());
     assert!(!state.leds_reserve_ppm());
     assert!(!state.internal_led_refresh_pending_for_test());
@@ -334,19 +256,14 @@ fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
     let mut owner = FloatOutBoyInternalLedOwner::new();
-    let b6_bytes = internal_led_config_bytes(FloatOutBoyLedMode::Internal, FloatOutBoyLedPin::B6);
-    let mut serialized = FloatOutBoyConfigImage::defaults();
-    serialized.copy_from_bytes(&b6_bytes);
-    state.replace_serialized_config_for_test(&serialized);
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::B6));
     state.request_internal_led_refresh();
     assert!(state.leds_reserve_ppm());
 
     let b6_snapshot = state.take_internal_led_step(SystemInstant::from_ticks(0));
 
     // Config switches from B6 to C9 while the B6 refresh snapshot is unlocked.
-    let c9_bytes = internal_led_config_bytes(FloatOutBoyLedMode::Internal, FloatOutBoyLedPin::C9);
-    serialized.copy_from_bytes(&c9_bytes);
-    state.replace_serialized_config_for_test(&serialized);
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.request_internal_led_refresh();
     assert!(state.leds_reserve_ppm());
 
@@ -367,40 +284,10 @@ fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish
 }
 
 #[test]
-fn owner_close_with_retains_runtime_when_teardown_fails_and_retries() {
-    let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        pin: FloatOutBoyLedPin::B6,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(hardware, FloatOutBoyLedsConfig::default());
-    assert!(owner.is_operational());
-    assert!(owner.uses_b6());
-
-    assert!(!owner.close_with(|_| false));
-    assert!(owner.has_runtime_for_test());
-    assert!(!owner.is_operational());
-    assert!(owner.uses_b6());
-
-    assert!(owner.close_with(|_| true));
-    assert!(!owner.has_runtime_for_test());
-    assert!(!owner.is_operational());
-    assert!(!owner.uses_b6());
-}
-
-#[test]
 fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_rollover() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(hardware, FloatOutBoyLedsConfig::default());
+    let mut owner = active_owner();
 
     // Exact 0.8 s boundary (8_000 ticks) stays blocked; 8_001 ticks triggers.
     state.start_internal_led_confirmation(SystemInstant::from_ticks(4_000));
@@ -479,13 +366,7 @@ fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_ro
 fn failed_refresh_retry_expires_stale_confirmation_cooldown_across_long_gaps() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    let mut owner = FloatOutBoyInternalLedOwner::new();
-    let hardware = FloatOutBoyHardwareLedsConfig {
-        mode: FloatOutBoyLedMode::Internal,
-        front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        ..Default::default()
-    };
-    owner.configure(hardware, FloatOutBoyLedsConfig::default());
+    let mut owner = active_owner();
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 

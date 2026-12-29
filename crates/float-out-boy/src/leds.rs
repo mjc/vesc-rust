@@ -1017,9 +1017,6 @@ pub struct FloatOutBoyLedRenderer {
     rear_bar: FloatOutBoyLedBarConfig,
     animation_start: RenderTimeSeconds,
     confirmation: Option<RenderTimeSeconds>,
-    // Mirror for `package::state::internal_leds::internal_led_confirmation_start_for_test`.
-    #[cfg(test)]
-    pub(crate) confirmation_start: f32,
     front_brightness: Ratio,
     rear_brightness: Ratio,
     status_on_front_blend: Ratio,
@@ -1045,8 +1042,6 @@ impl FloatOutBoyLedRenderer {
             rear_bar: config.rear,
             animation_start: RenderTimeSeconds::default(),
             confirmation: None,
-            #[cfg(test)]
-            confirmation_start: -1.0,
             front_brightness: config.front.brightness,
             rear_brightness: config.rear.brightness,
             status_on_front_blend: Ratio::ZERO,
@@ -1295,20 +1290,12 @@ impl FloatOutBoyLedRenderer {
         };
         if cooldown_elapsed {
             self.confirmation = Some(now);
-            #[cfg(test)]
-            {
-                self.confirmation_start = now.as_seconds();
-            }
         }
     }
 
     pub(crate) fn force_confirmation(&mut self, current_time: f32) {
         let now = RenderTimeSeconds::finite_or_zero(current_time);
         self.confirmation = Some(now);
-        #[cfg(test)]
-        {
-            self.confirmation_start = now.as_seconds();
-        }
     }
 
     #[cfg(test)]

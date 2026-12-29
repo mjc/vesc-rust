@@ -1,8 +1,6 @@
 use super::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
-use super::{FloatOutBoyPackageState, start, stop};
-use crate::{
-    package::test_support::default_float_out_boy_config_bytes, protocol::FloatOutBoyAllDataPayloads,
-};
+use super::{FloatOutBoyPackageState, start};
+use crate::package::test_support::default_float_out_boy_config_bytes;
 use vescpkg_rs::SystemInstant;
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::test_support::{FirmwareTest, is_package_state_installed};
@@ -89,7 +87,7 @@ fn firmware_test_starts_and_steps_float_out_boy_workers_and_callbacks() {
 }
 
 #[test]
-fn stop_drops_state_because_aux_worker_owns_internal_led_runtime() {
+fn package_stops_after_aux_worker_with_active_leds_exits() {
     let fw = FirmwareTest::new();
     fw.set_imu_ready(true);
     let pkg = fw
@@ -111,8 +109,5 @@ fn stop_drops_state_because_aux_worker_owns_internal_led_runtime() {
             .expect("package state");
     }
 
-    let mut state = FloatOutBoyPackageState::new(FloatOutBoyAllDataPayloads::default());
-    assert!(state.store_serialized_config(&config));
-    assert_eq!(stop(&mut state), vescpkg_rs::PackageStopDisposition::Drop);
     assert!(pkg.stop());
 }
