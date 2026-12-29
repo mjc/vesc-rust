@@ -121,13 +121,10 @@ pub fn start_float_out_boy_runtime_threads(
     let odometer = telemetry.odometer();
     let settings = firmware.settings();
     let orientation = firmware.imu().orientation();
-    let startup_signal = vescpkg_rs::FirmwareSemaphore::new()
-        .and_then(|semaphore| vescpkg_rs::FallibleArc::try_new(semaphore).ok());
+    let startup_signal = super::state::StartupSignal::try_new();
     start.with_runtime_state_mut(|state| {
         initialize_float_out_boy_runtime_state(state, &telemetry, settings, orientation, odometer);
-        if let Some(signal) = startup_signal {
-            state.install_startup_signal(signal);
-        }
+        state.install_startup_signal(startup_signal);
     });
     start.spawn_threads(float_out_boy_runtime_threads())
 }
@@ -274,15 +271,13 @@ fn run_main_thread_startup(
     let imu_frequency = ctx.firmware().settings().imu_sample_rate();
     let frequency_epoch = ctx.firmware().clock().now();
     // Publish startup config immediately so the aux thread initializes LEDs.
-    let startup_signal = ctx
-        .with_state_mut(|state| {
-            state.finish_startup_configure();
-            state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
-            state.take_startup_signal()
-        })
-        .flatten();
+    let startup_signal = ctx.with_state_mut(|state| {
+        state.finish_startup_configure();
+        state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
+        state.take_startup_signal()
+    });
     if let Some(signal) = startup_signal {
-        signal.signal();
+        signal.notify();
     }
 }
 
@@ -383,27 +378,6 @@ impl vescpkg_rs::Worker for FloatOutBoyMainWorker {
     }
 }
 
-fn wait_for_startup_configured(
-    threads: &impl FirmwareThreads,
-    startup_signal: Option<&vescpkg_rs::FirmwareSemaphore>,
-    mut is_configured: impl FnMut() -> Option<bool>,
-) -> Option<bool> {
-    while !threads.should_terminate() {
-        if let Some(signal) = startup_signal {
-            let _ = signal.wait_timeout(AUX_STARTUP_WAIT_TIMEOUT);
-        } else {
-            threads.sleep_for(Duration::from_millis(1));
-        }
-        if threads.should_terminate() {
-            return Some(false);
-        }
-        if is_configured()? {
-            return Some(true);
-        }
-    }
-    Some(false)
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn run_aux_thread_startup(
     ctx: &mut vescpkg_rs::ThreadContext<FloatOutBoyPackageState>,
@@ -412,19 +386,20 @@ fn run_aux_thread_startup(
     let threads = firmware.threads();
     let (configured, startup_signal) = ctx.with_state(|state| {
         let configured = state.startup_configured();
-        let signal = (!configured)
-            .then(|| state.clone_startup_signal())
-            .flatten();
+        let signal = if configured {
+            super::state::StartupSignal::default()
+        } else {
+            state.clone_startup_signal()
+        };
         (configured, signal)
     })?;
     let ready = if configured {
         !threads.should_terminate()
     } else {
-        wait_for_startup_configured(&threads, startup_signal.as_deref(), || {
+        startup_signal.wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
             ctx.with_state(FloatOutBoyPackageState::startup_configured)
         })?
     };
-    drop(startup_signal);
     if !ready {
         return None;
     }
