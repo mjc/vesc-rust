@@ -91,13 +91,17 @@ jobs:
           install_smoke_dir="$(mktemp -d "${RUNNER_TEMP}/vesc-install.XXXXXX")"
           echo "INSTALL_SMOKE_DIR=${install_smoke_dir}" >> "$GITHUB_ENV"
       - name: Install both CLI binaries from this revision
-        run: cargo install --git "file://${GITHUB_WORKSPACE}" --rev "$GITHUB_SHA" --locked cargo-vescpkg --bins
+        run: |
+          cargo install --git "file://${GITHUB_WORKSPACE}" --rev "$GITHUB_SHA" \
+            --target-dir "$INSTALL_SMOKE_DIR/cli-target" --locked cargo-vescpkg --bins
       - name: Run installed CLIs outside the checkout
         working-directory: ${{ env.INSTALL_SMOKE_DIR }}
         run: |
           cargo vescpkg --version
           cargo vesc --version
           cargo vesc new installed-monitor --template monitor
+          cmp "$GITHUB_WORKSPACE/crates/cargo-vescpkg/src/cli/monitor.qml" installed-monitor/package/ui.qml
+          cmp "$GITHUB_WORKSPACE/crates/cargo-vescpkg/src/cli/vscode/launch.json" installed-monitor/.vscode/launch.json
       - name: Build the standalone monitor with the installed commands
         working-directory: ${{ env.INSTALL_SMOKE_DIR }}/installed-monitor
         run: |
