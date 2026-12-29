@@ -69,7 +69,7 @@ target.
 | `package/code.lisp` | Becomes the package loader and supplies top-level Lisp import declarations | A loader that imports `src/package_lib.bin` and calls `load-native-lib` is generated |
 | `package/ui.qml` | Is embedded as the package AppUI source | No QML AppUI is embedded |
 | `package/pkgdesc.qml` | Supplies a custom package descriptor after validation | A descriptor matching the staged files and Cargo metadata is generated |
-| Other regular files | Are available while staging and can be included by a top-level `code.lisp` import | Nothing is added |
+| Other regular files | Can be included by a top-level `code.lisp` import or referenced as package icons | Nothing is added |
 
 `src/package_lib.bin` is reserved for the linked Rust payload. A static or
 generated asset at that path fails the build instead of replacing the native
@@ -117,6 +117,12 @@ matching `qml-fullscreen`. The descriptor can contain additional properties
 and functions; Float Out Boy's
 [`pkgdesc.qml`](../crates/float-out-boy/package/pkgdesc.qml) uses this for a
 compatibility check.
+
+For a Package Store icon, set `property string icon: "resources/icon.svg"`
+in the descriptor. VESC Tool uses `icon` for dark mode and `iconLight` for
+light mode. Both properties are optional. The packer resolves each nonempty
+path relative to the descriptor directory and embeds the file bytes in the
+archive. The file must be inside the package directory.
 
 To remove the UI, delete `package/ui.qml` and either delete the custom
 descriptor or change its `pkgQml` property to the empty string. The clean asset

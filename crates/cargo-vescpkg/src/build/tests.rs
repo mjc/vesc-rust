@@ -355,6 +355,8 @@ fn builds_and_decodes_a_fullscreen_qml_package() {
 fn archive_embeds_a_descriptor_matching_its_staged_files() {
     let temp = tempfile::tempdir().expect("tempdir");
     for (name, contents) in [
+        ("dark.svg", "<svg>dark</svg>"),
+        ("light.svg", "<svg>light</svg>"),
         ("README.md", "# Test Package\n"),
         (
             "code.lisp",
@@ -370,6 +372,8 @@ fn archive_embeds_a_descriptor_matching_its_staged_files() {
                      property string pkgLisp: \"code.lisp\"\n\
                      property string pkgQml: \"ui.qml\"\n\
                      property bool pkgQmlIsFullscreen: false\n\
+                     property string icon: \"dark.svg\"\n\
+                     property string iconLight: \"light.svg\"\n\
                      property string pkgOutput: \"Fixture-Pkg-0.1.0.vescpkg\"\n\
                      function isCompatible(fwRxParams) { return true; }\n\
                  }\n",
@@ -403,8 +407,21 @@ fn archive_embeds_a_descriptor_matching_its_staged_files() {
         PackageCompression::Fast,
     )
     .expect("build package");
-    let descriptor = parse_vescpkg(&bytes)
-        .expect("decode package")
+    let fields = parse_vescpkg(&bytes).expect("decode package");
+    for (key, expected) in [
+        ("icon", "<svg>dark</svg>"),
+        ("iconLight", "<svg>light</svg>"),
+    ] {
+        assert_eq!(
+            fields
+                .iter()
+                .find(|field| field.key == key)
+                .map(|field| field.value.as_slice()),
+            Some(expected.as_bytes()),
+            "{key}",
+        );
+    }
+    let descriptor = fields
         .into_iter()
         .find(|field| field.key == "pkgDescQml")
         .map(|field| String::from_utf8(field.value).expect("UTF-8 descriptor"))
