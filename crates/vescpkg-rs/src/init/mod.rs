@@ -1256,7 +1256,7 @@ impl<'info> PackageStart<'info> {
 
 impl<S: crate::PackageRuntimeState> StatefulPackageStart<'_, S> {
     #[cfg(target_arch = "arm")]
-    fn runtime_gpio_leases(&self) -> Option<&'static core::sync::atomic::AtomicU32> {
+    fn runtime_gpio_leases(&self) -> Option<&'static crate::sync::AtomicBitmask> {
         self.callback_recorder.gpio_leases()
     }
 

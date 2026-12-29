@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 use core::ptr::NonNull;
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, Ordering};
 
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 use super::RuntimeLifecycle;
@@ -125,7 +125,7 @@ pub(crate) struct FirmwareRuntimeHeader {
     pub(super) state_type: TypeId,
     pub(super) lifecycle: RuntimeLifecycle,
     pub(super) payload: AtomicPtr<core::ffi::c_void>,
-    pub(super) gpio_leases: AtomicU32,
+    pub(super) gpio_leases: crate::sync::AtomicBitmask,
     #[cfg_attr(
         not(all(not(test), target_arch = "arm", feature = "alloc")),
         allow(
@@ -134,7 +134,7 @@ pub(crate) struct FirmwareRuntimeHeader {
         )
     )]
     pub(super) ws2812_leases: AtomicU8,
-    pub(super) data_recorder_claimed: AtomicBool,
+    pub(super) data_recorder_claimed: crate::sync::AtomicFlag,
     pub(super) callback_flags: CallbackFlags,
 }
 
@@ -324,9 +324,9 @@ unsafe fn alloc_firmware_header<T: 'static>(
             state_type: TypeId::of::<T>(),
             lifecycle: RuntimeLifecycle::new_installing(),
             payload: AtomicPtr::new(payload),
-            gpio_leases: AtomicU32::new(0),
+            gpio_leases: crate::sync::AtomicBitmask::new(0),
             ws2812_leases: AtomicU8::new(0),
-            data_recorder_claimed: AtomicBool::new(false),
+            data_recorder_claimed: crate::sync::AtomicFlag::new(false),
             callback_flags: CallbackFlags::new(),
         });
     }
@@ -752,7 +752,7 @@ impl FirmwareRuntimeHeader {
 #[cfg(target_arch = "arm")]
 pub(crate) unsafe fn firmware_runtime_gpio_leases<T: 'static>(
     handle: NonNull<T>,
-) -> Option<&'static AtomicU32> {
+) -> Option<&'static crate::sync::AtomicBitmask> {
     // SAFETY: `handle` is the live `FirmwareRuntimeHeader` pointer from thread entry.
     unsafe { firmware_runtime_header_from_handle(handle) }.map(|header| &header.gpio_leases)
 }
@@ -760,7 +760,7 @@ pub(crate) unsafe fn firmware_runtime_gpio_leases<T: 'static>(
 #[cfg(target_arch = "arm")]
 pub(crate) unsafe fn firmware_runtime_untyped_gpio_leases(
     handle: NonNull<core::ffi::c_void>,
-) -> Option<&'static AtomicU32> {
+) -> Option<&'static crate::sync::AtomicBitmask> {
     // SAFETY: `handle` is the live `FirmwareRuntimeHeader` pointer.
     unsafe { firmware_runtime_header_from_untyped(handle) }.map(|header| &header.gpio_leases)
 }
@@ -768,7 +768,7 @@ pub(crate) unsafe fn firmware_runtime_untyped_gpio_leases(
 #[cfg(target_arch = "arm")]
 pub(crate) unsafe fn firmware_runtime_untyped_data_recorder_claimed(
     handle: NonNull<core::ffi::c_void>,
-) -> Option<&'static AtomicBool> {
+) -> Option<&'static crate::sync::AtomicFlag> {
     // SAFETY: `handle` is the live `FirmwareRuntimeHeader` pointer.
     unsafe { firmware_runtime_header_from_untyped(handle) }
         .map(|header| &header.data_recorder_claimed)
@@ -778,7 +778,7 @@ pub(crate) unsafe fn firmware_runtime_untyped_data_recorder_claimed(
 pub(crate) unsafe fn reset_firmware_runtime_gpio_leases<T: 'static>(handle: NonNull<T>) {
     // SAFETY: `handle` is the live `FirmwareRuntimeHeader` pointer.
     if let Some(leases) = unsafe { firmware_runtime_gpio_leases(handle) } {
-        leases.store(0, Ordering::Release);
+        leases.clear();
     }
 }
 
@@ -889,7 +889,7 @@ pub(crate) fn enter_runtime_probe() -> Option<&'static super::callbacks::Runtime
 }
 
 #[cfg(all(not(test), target_arch = "arm"))]
-pub(crate) fn current_gpio_leases() -> Option<&'static AtomicU32> {
+pub(crate) fn current_gpio_leases() -> Option<&'static crate::sync::AtomicBitmask> {
     let header = current_firmware_header()?;
     header
         .lifecycle

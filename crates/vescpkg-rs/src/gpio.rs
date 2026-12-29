@@ -5,7 +5,8 @@
 )]
 
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::sync::AtomicBitmask;
 
 use vescpkg_rs_sys::VescPin;
 #[cfg(not(test))]
@@ -19,7 +20,7 @@ fn adc_voltage_from_firmware(raw: f32) -> Option<AdcVoltage> {
 }
 
 #[cfg(not(target_arch = "arm"))]
-static GPIO_LEASES: AtomicU32 = AtomicU32::new(0);
+static GPIO_LEASES: AtomicBitmask = AtomicBitmask::new(0);
 #[cfg(all(not(target_arch = "arm"), test))]
 static GPIO_LEASE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -263,7 +264,7 @@ impl DigitalOutputLevel {
 #[cfg_attr(not(test), derive(Clone, Copy))]
 pub struct Gpio {
     #[cfg(target_arch = "arm")]
-    leases: Option<&'static AtomicU32>,
+    leases: Option<&'static AtomicBitmask>,
     #[cfg(test)]
     test: TestGpio,
 }
@@ -282,7 +283,7 @@ impl Gpio {
     }
 
     #[cfg(target_arch = "arm")]
-    pub(crate) fn from_runtime_leases(leases: Option<&'static AtomicU32>) -> Self {
+    pub(crate) fn from_runtime_leases(leases: Option<&'static AtomicBitmask>) -> Self {
         Self { leases }
     }
 
@@ -356,7 +357,7 @@ impl Gpio {
             reason = "Gpio holds non-Copy test state under #[cfg(test)]"
         )
     )]
-    fn lease_state(&self) -> Result<&'static AtomicU32, GpioError> {
+    fn lease_state(&self) -> Result<&'static AtomicBitmask, GpioError> {
         #[cfg(target_arch = "arm")]
         {
             #[cfg(not(test))]
@@ -422,7 +423,7 @@ pub struct DigitalGpioLease<'a, Mode = Unconfigured> {
     gpio: &'a Gpio,
     pin: DigitalPin,
     token: u32,
-    leases: &'a AtomicU32,
+    leases: &'a AtomicBitmask,
     _mode: PhantomData<Mode>,
 }
 
@@ -538,9 +539,7 @@ impl embedded_hal::digital::OutputPin for DigitalGpioLease<'_, Output> {
 
 impl<Mode> Drop for DigitalGpioLease<'_, Mode> {
     fn drop(&mut self) {
-        if self.token != 0 {
-            self.leases.fetch_and(!self.token, Ordering::Release);
-        }
+        self.leases.release(self.token);
     }
 }
 
@@ -550,7 +549,7 @@ pub struct AnalogGpioLease<'a> {
     gpio: &'a Gpio,
     pin: AnalogPin,
     token: u32,
-    leases: &'a AtomicU32,
+    leases: &'a AtomicBitmask,
 }
 
 impl AnalogGpioLease<'_> {
@@ -565,24 +564,18 @@ impl AnalogGpioLease<'_> {
 
 impl Drop for AnalogGpioLease<'_> {
     fn drop(&mut self) {
-        self.leases.fetch_and(!self.token, Ordering::Release);
+        self.leases.release(self.token);
     }
 }
 
-fn claim(leases: &AtomicU32, pin: u32) -> Result<u32, GpioError> {
+fn claim(leases: &AtomicBitmask, pin: u32) -> Result<u32, GpioError> {
     let Some(token) = 1_u32.checked_shl(pin) else {
         return Err(GpioError::FirmwareRejected);
     };
-    let mut used = leases.load(Ordering::Acquire);
-    loop {
-        if used & token != 0 {
-            return Err(GpioError::Busy);
-        }
-        match leases.compare_exchange_weak(used, used | token, Ordering::Acquire, Ordering::Relaxed)
-        {
-            Ok(_) => return Ok(token),
-            Err(actual) => used = actual,
-        }
+    if leases.try_claim(token) {
+        Ok(token)
+    } else {
+        Err(GpioError::Busy)
     }
 }
 
@@ -592,7 +585,7 @@ pub(crate) fn reset_leases() {
     let _lock = GPIO_LEASE_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    GPIO_LEASES.store(0, Ordering::Release);
+    GPIO_LEASES.clear();
 }
 
 #[cfg(target_arch = "arm")]
