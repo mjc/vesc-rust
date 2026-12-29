@@ -209,20 +209,37 @@ impl MotorKinematicsConfig {
     }
 }
 
-impl<const N: usize> Default for MotorKinematics<N> {
-    fn default() -> Self {
+impl<const N: usize> MotorKinematics<N> {
+    /// Initialize `ptr` to the default state without staging `[RpmPerSecond; N]` on the stack.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be valid for writes of `Self` and properly aligned.
+    unsafe fn write_default(ptr: *mut Self) {
         const {
             assert!(N > 0, "MotorKinematics capacity must be greater than zero");
         }
-        Self {
-            last_erpm: Rpm::ZERO,
-            smoothed_abs_erpm: Rpm::ZERO,
-            absolute_speed_smoothing: Ratio::from_ratio_const(0.0),
-            average: RpmPerSecond::ZERO,
-            history: [RpmPerSecond::ZERO; N],
-            next: 0,
-            window: 1,
-            window_schedule: WindowSchedule::Unconfigured,
+        // SAFETY: Caller guarantees `ptr` is valid for writes and aligned.
+        // Every field in `MotorKinematics` (`Rpm`, `Ratio`, `RpmPerSecond`,
+        // `[RpmPerSecond; N]`, `u16`) has a valid all-zero representation matching
+        // `Default::default()` except `window` and `window_schedule`, which are
+        // explicitly initialized immediately after zeroing.
+        unsafe {
+            ptr.write_bytes(0, 1);
+            core::ptr::addr_of_mut!((*ptr).window).write(1);
+            core::ptr::addr_of_mut!((*ptr).window_schedule).write(WindowSchedule::Unconfigured);
+        }
+    }
+}
+
+impl<const N: usize> Default for MotorKinematics<N> {
+    fn default() -> Self {
+        let mut slot = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `slot.as_mut_ptr()` is valid for writes and properly aligned,
+        // and `write_default` initializes every field of `Self`.
+        unsafe {
+            Self::write_default(slot.as_mut_ptr());
+            slot.assume_init()
         }
     }
 }
@@ -234,14 +251,10 @@ impl<const N: usize> MotorKinematics<N> {
     pub fn default_in_place() -> impl pin_init::Init<Self, core::convert::Infallible> {
         pin_init::init_from_closure(|mut slot: pin_init::PinUninit<'_, Self>| {
             let ptr = slot.get_mut().as_mut_ptr();
-            // SAFETY: Every field in `MotorKinematics` (`Rpm`, `Ratio`, `RpmPerSecond`,
-            // `[RpmPerSecond; N]`, `u16`) has a valid all-zero representation matching
-            // `Default::default()` except `window` and `window_schedule`, which are
-            // explicitly initialized immediately after zeroing.
+            // SAFETY: `PinUninit` guarantees `ptr` is valid for writes and properly aligned,
+            // and `write_default` initializes every field of `Self`.
             unsafe {
-                ptr.write_bytes(0, 1);
-                core::ptr::addr_of_mut!((*ptr).window).write(1);
-                core::ptr::addr_of_mut!((*ptr).window_schedule).write(WindowSchedule::Unconfigured);
+                Self::write_default(ptr);
                 Ok(slot.init_ok())
             }
         })
@@ -964,12 +977,25 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
-    fn motor_kinematics_default_in_place_matches_default() {
-        pin_init::init_stack!(tracker = MotorKinematics::<16>::default_in_place());
-        let Ok(tracker) = tracker;
-        assert_eq!(*tracker, MotorKinematics::<16>::default());
+    fn motor_kinematics_default_initializes_all_fields() {
+        let expected = MotorKinematics {
+            last_erpm: Rpm::ZERO,
+            smoothed_abs_erpm: Rpm::ZERO,
+            absolute_speed_smoothing: Ratio::from_ratio_const(0.0),
+            average: RpmPerSecond::ZERO,
+            history: [RpmPerSecond::ZERO; 16],
+            next: 0,
+            window: 1,
+            window_schedule: super::WindowSchedule::Unconfigured,
+        };
+        assert_eq!(MotorKinematics::<16>::default(), expected);
+        #[cfg(feature = "in-place-init")]
+        {
+            pin_init::init_stack!(tracker = MotorKinematics::<16>::default_in_place());
+            let Ok(tracker) = tracker;
+            assert_eq!(*tracker, expected);
+        }
     }
 
     #[test]

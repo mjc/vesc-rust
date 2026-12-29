@@ -1,10 +1,12 @@
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
+use core::sync::atomic::AtomicBool;
 #[cfg(any(test, feature = "runtime-probe"))]
 use core::sync::atomic::AtomicU8;
 #[cfg(any(test, feature = "runtime-probe", target_arch = "arm"))]
 use core::sync::atomic::AtomicU32;
-use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, feature = "runtime-probe", not(target_arch = "arm")))]
+use core::sync::atomic::Ordering;
 
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 use super::FirmwareRuntimeHeader;
