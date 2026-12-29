@@ -1,7 +1,7 @@
 use core::any::TypeId;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
 use super::firmware::{CallbackFlags, FirmwareRuntimeHeader, RUNTIME_MAGIC};
 use super::mutex::RuntimeMutex;
@@ -88,9 +88,9 @@ pub(crate) fn alloc_and_register_host_runtime_header<T: 'static>(
         state_type: TypeId::of::<T>(),
         lifecycle: RuntimeLifecycle::new_installing(),
         payload: AtomicPtr::new(state.as_ptr().cast()),
-        gpio_leases: AtomicU32::new(0),
+        gpio_leases: crate::sync::AtomicBitmask::new(0),
         ws2812_leases: AtomicU8::new(0),
-        data_recorder_claimed: AtomicBool::new(false),
+        data_recorder_claimed: crate::sync::AtomicFlag::new(false),
         callback_flags: CallbackFlags::new(),
     });
     // SAFETY: `Box::into_raw` returns a non-null aligned pointer retained in

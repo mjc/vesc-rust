@@ -73,7 +73,7 @@ pub(crate) fn stop_handler_for_loader(info: &LibInfo, stop_handler: StopHandler)
 /// contexts lend it only for an explicit effect phase.
 pub struct FirmwareEffects {
     #[cfg(all(not(test), target_arch = "arm"))]
-    gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
     _private: (),
 }
 
@@ -89,7 +89,7 @@ impl FirmwareEffects {
 
     #[cfg(all(not(test), target_arch = "arm"))]
     pub(crate) fn with_gpio_leases<R>(
-        gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
         operation: impl for<'effects> FnOnce(&'effects Self) -> R,
     ) -> R {
         operation(&Self {

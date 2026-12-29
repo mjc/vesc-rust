@@ -59,7 +59,7 @@ impl embedded_hal::delay::DelayNs for FirmwareThreadControl {
 #[derive(Clone, Copy)]
 pub struct Firmware {
     #[cfg(target_arch = "arm")]
-    gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
 }
 
 impl Firmware {
@@ -157,7 +157,7 @@ impl Firmware {
 
     #[cfg(target_arch = "arm")]
     pub(crate) fn from_gpio_leases(
-        gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
     ) -> Self {
         Self { gpio_leases }
     }
@@ -167,7 +167,7 @@ impl Firmware {
 pub struct StatelessThreadContext {
     threads: FirmwareThreadControl,
     #[cfg(target_arch = "arm")]
-    gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
 }
 
 impl StatelessThreadContext {
@@ -206,7 +206,7 @@ impl StatelessThreadContext {
     }
 
     pub(super) fn with_gpio_leases(
-        gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
     ) -> Self {
         #[cfg(not(target_arch = "arm"))]
         let _ = gpio_leases;
@@ -222,7 +222,7 @@ impl StatelessThreadContext {
 pub struct ThreadContext<S: PackageRuntimeState> {
     state: NonNull<S>,
     #[cfg(all(not(test), target_arch = "arm"))]
-    gpio_leases: Option<&'static core::sync::atomic::AtomicU32>,
+    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
 }
 
 impl<S: PackageRuntimeState> ThreadContext<S> {
@@ -445,7 +445,7 @@ pub(crate) unsafe extern "C" fn stateless_firmware_thread_entry<T: StatelessFirm
     #[cfg(not(test))]
     {
         #[cfg(target_arch = "arm")]
-        let leases = NonNull::new(arg.cast::<core::sync::atomic::AtomicU32>())
+        let leases = NonNull::new(arg.cast::<crate::sync::AtomicBitmask>())
             // SAFETY: `ThreadSpec::stateless` supplies either null or the
             // runtime's `'static` `gpio_leases` pointer.
             .map(|ptr| unsafe { &*ptr.as_ptr().cast_const() });

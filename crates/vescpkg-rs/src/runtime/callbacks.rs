@@ -1,6 +1,8 @@
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+#[cfg(not(target_arch = "arm"))]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 use super::FirmwareRuntimeHeader;
@@ -454,12 +456,12 @@ impl CallbackRecorder {
         Self(handle.cast())
     }
 
-    pub(crate) fn gpio_leases(self) -> Option<&'static AtomicU32> {
+    pub(crate) fn gpio_leases(self) -> Option<&'static crate::sync::AtomicBitmask> {
         // SAFETY: `CallbackRecorder::new` receives the live `FirmwareRuntimeHeader` pointer.
         unsafe { firmware_runtime_untyped_gpio_leases(self.0) }
     }
 
-    pub(crate) fn data_recorder_claimed(self) -> Option<&'static AtomicBool> {
+    pub(crate) fn data_recorder_claimed(self) -> Option<&'static crate::sync::AtomicFlag> {
         // SAFETY: `CallbackRecorder::new` receives the live `FirmwareRuntimeHeader` pointer.
         unsafe { firmware_runtime_untyped_data_recorder_claimed(self.0) }
     }

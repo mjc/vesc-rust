@@ -5,8 +5,6 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 #[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::AtomicPtr;
-#[cfg(target_arch = "arm")]
-use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Maximum number of package runtime generations retained as `STOPPED`
@@ -524,7 +522,7 @@ impl<'a, T: Send + 'static> PackageStateSession<'a, T> {
 
 impl<T: Send + 'static> PackageStateSession<'_, T> {
     #[cfg(target_arch = "arm")]
-    pub(crate) fn gpio_leases(&self) -> &'static AtomicU32 {
+    pub(crate) fn gpio_leases(&self) -> &'static crate::sync::AtomicBitmask {
         &self.entry.header.gpio_leases
     }
 
