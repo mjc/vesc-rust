@@ -48,7 +48,7 @@
 //! `getFloat16` treats exponent `0x1f` as finite (`±131008.0`).
 
 use bitflags::bitflags;
-use vesc_protocol::{BeReader, BeWriter, SHORT_FRAME_OVERHEAD};
+use vesc_protocol::{BeReader, BeWriter, SHORT_FRAME_OVERHEAD, seal_short_frame};
 
 use crate::state::StateFlags;
 use crate::{
@@ -61,6 +61,47 @@ pub const REALTIME_REQUEST_LEN: usize = 11;
 
 /// Exact byte length of a sealed short VESC frame carrying a [`RealtimeRequest`].
 pub const REALTIME_REQUEST_FRAME_LEN: usize = 1 + REALTIME_REQUEST_LEN + SHORT_FRAME_OVERHEAD;
+
+/// Pre-sealed short VESC frame requesting only [`RtMask1::BATTERY_SOC`] as `float16_auto`.
+pub const REALTIME_BATTERY_SOC_F16_REQUEST_FRAME: [u8; REALTIME_REQUEST_FRAME_LEN] =
+    seal_request_frame(RealtimeRequest {
+        control_flags: RtControlFlags::empty(),
+        mask1: RtMask1::BATTERY_SOC,
+        mask2: RtMask2::empty(),
+    });
+
+/// Pre-sealed short VESC frame requesting only [`RtMask1::BATTERY_SOC`] as `float32_auto`.
+pub const REALTIME_BATTERY_SOC_F32_REQUEST_FRAME: [u8; REALTIME_REQUEST_FRAME_LEN] =
+    seal_request_frame(RealtimeRequest {
+        control_flags: RtControlFlags::USE_FLOAT32,
+        mask1: RtMask1::BATTERY_SOC,
+        mask2: RtMask2::empty(),
+    });
+
+const fn seal_request_frame(req: RealtimeRequest) -> [u8; REALTIME_REQUEST_FRAME_LEN] {
+    let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10] = req.encode_app_data();
+    let mut frame = [
+        0,
+        0,
+        COMM_CUSTOM_APP_DATA,
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        0,
+        0,
+        0,
+    ];
+    let _ = seal_short_frame(&mut frame);
+    frame
+}
 
 /// Mask of verified scalar `RtMask1` bits (`6..=30`).
 const MASK1_SCALAR_BITS: u32 = 0x7fff_ffc0;
@@ -473,6 +514,183 @@ impl RealtimeHeader<'_> {
         }
         Ok(out)
     }
+
+    /// Decode [`RtMask1::BATTERY_SOC`] directly to rounded permille (`0..=1_000`)
+    /// without floating-point arithmetic or decoding unrelated scalar fields.
+    ///
+    /// Returns `Ok(None)` when [`RtMask1::BATTERY_SOC`] is not set in `mask1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::InvalidFlags`] when [`Self::has_unknown_bits`] is `true`
+    /// or the wire `SoC` value is negative, nonfinite, or above `1.0`.
+    /// Returns [`DecodeError::Length`] when [`Self::fields`] is truncated.
+    pub fn decode_battery_soc_permille(&self) -> Result<Option<u16>, DecodeError> {
+        self.decode_battery_soc_scaled(
+            unit_fraction_f16_bits_to_permille,
+            unit_fraction_f32_bits_to_permille,
+        )
+    }
+
+    /// Decode [`RtMask1::BATTERY_SOC`] directly to rounded whole percent (`0..=100`)
+    /// without floating-point arithmetic or decoding unrelated scalar fields.
+    ///
+    /// Returns `Ok(None)` when [`RtMask1::BATTERY_SOC`] is not set in `mask1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::InvalidFlags`] when [`Self::has_unknown_bits`] is `true`
+    /// or the wire `SoC` value is negative, nonfinite, or above `1.0`.
+    /// Returns [`DecodeError::Length`] when [`Self::fields`] is truncated.
+    pub fn decode_battery_soc_percent(&self) -> Result<Option<u8>, DecodeError> {
+        self.decode_battery_soc_scaled(
+            unit_fraction_f16_bits_to_percent,
+            unit_fraction_f32_bits_to_percent,
+        )
+    }
+
+    fn decode_battery_soc_scaled<T>(
+        &self,
+        f16_decode: fn(u16) -> Option<T>,
+        f32_decode: fn(u32) -> Option<T>,
+    ) -> Result<Option<T>, DecodeError> {
+        if self.has_unknown_bits() {
+            return Err(DecodeError::InvalidFlags);
+        }
+        if !self.mask1.contains(RtMask1::BATTERY_SOC) {
+            return Ok(None);
+        }
+        let use_float32 = self.control_flags.contains(RtControlFlags::USE_FLOAT32);
+        let width = if use_float32 { 4_usize } else { 2_usize };
+        let before_soc_mask = MASK1_SCALAR_BITS & (RtMask1::BATTERY_SOC.bits().wrapping_sub(1));
+        let preceding = usize::try_from((self.mask1.bits() & before_soc_mask).count_ones())
+            .map_err(|_| DecodeError::Length)?;
+        let offset = preceding.checked_mul(width).ok_or(DecodeError::Length)?;
+        let slice = self.fields.get(offset..).ok_or(DecodeError::Length)?;
+        let mut r = BeReader::new(slice);
+        let value = if use_float32 {
+            f32_decode(r.read_u32()?)
+        } else {
+            f16_decode(r.read_u16()?)
+        };
+        value.map(Some).ok_or(DecodeError::InvalidFlags)
+    }
+}
+
+/// Convert IEEE binary16 bits in `0.0..=1.0` to rounded permille (`0..=1_000`) using integers only.
+///
+/// Treats `+0.0`, `-0.0`, and subnormals as `Some(0)`. Rejects negative nonzero values,
+/// values above `1.0`, infinities, and `NaN` (including `float16_auto`'s saturated `0x7fff`/`0xffff`).
+#[inline]
+#[must_use]
+pub const fn unit_fraction_f16_bits_to_permille(bits: u16) -> Option<u16> {
+    let Some(scaled) = scale_unit_fraction_f16(bits, 1_000) else {
+        return None;
+    };
+    let [lo, hi, _, _] = scaled.to_le_bytes();
+    Some(u16::from_le_bytes([lo, hi]))
+}
+
+/// Convert IEEE binary16 bits in `0.0..=1.0` to rounded whole percent (`0..=100`) using integers only.
+///
+/// Treats `+0.0`, `-0.0`, and subnormals as `Some(0)`. Rejects negative nonzero values,
+/// values above `1.0`, infinities, and `NaN` (including `float16_auto`'s saturated `0x7fff`/`0xffff`).
+#[inline]
+#[must_use]
+pub const fn unit_fraction_f16_bits_to_percent(bits: u16) -> Option<u8> {
+    let Some(scaled) = scale_unit_fraction_f16(bits, 100) else {
+        return None;
+    };
+    let [pct, _, _, _] = scaled.to_le_bytes();
+    Some(pct)
+}
+
+#[inline]
+const fn scale_unit_fraction_f16(bits: u16, scale: u32) -> Option<u32> {
+    if bits == 0 || bits == 0x8000 {
+        return Some(0);
+    }
+    if (bits >> 15) != 0 {
+        return None;
+    }
+    let exp = (bits >> 10) & 0x1f;
+    if exp == 0x1f || bits > 0x3c00 {
+        return None;
+    }
+    if bits == 0x3c00 {
+        return Some(scale);
+    }
+    if exp == 0 {
+        // Largest binary16 subnormal is ~6.1e-5; rounds to 0 for scale <= 1_000.
+        return Some(0);
+    }
+    let [f_lo, f_hi] = ((bits & 0x03ff) | 0x0400).to_le_bytes();
+    let mantissa = u32::from_le_bytes([f_lo, f_hi, 0, 0]);
+    let [e_lo, _] = exp.to_le_bytes();
+    let shift = 25_u32.wrapping_sub(u32::from_le_bytes([e_lo, 0, 0, 0]));
+    Some(
+        mantissa
+            .wrapping_mul(scale)
+            .wrapping_add(1_u32 << shift.wrapping_sub(1))
+            >> shift,
+    )
+}
+
+/// Convert IEEE binary32 bits in `0.0..=1.0` to rounded permille (`0..=1_000`) using integers only.
+///
+/// Treats `+0.0`, `-0.0`, and values below `2^-11` as `Some(0)`. Rejects negative nonzero
+/// values, values above `1.0`, infinities, and `NaN`. Uses pure 32-bit Thumb-1 arithmetic.
+#[inline]
+#[must_use]
+pub const fn unit_fraction_f32_bits_to_permille(bits: u32) -> Option<u16> {
+    let Some(scaled) = scale_unit_fraction_f32(bits, 1_000) else {
+        return None;
+    };
+    let [lo, hi, _, _] = scaled.to_le_bytes();
+    Some(u16::from_le_bytes([lo, hi]))
+}
+
+/// Convert IEEE binary32 bits in `0.0..=1.0` to rounded whole percent (`0..=100`) using integers only.
+///
+/// Treats `+0.0`, `-0.0`, and values below `2^-11` as `Some(0)`. Rejects negative nonzero
+/// values, values above `1.0`, infinities, and `NaN`. Uses pure 32-bit Thumb-1 arithmetic.
+#[inline]
+#[must_use]
+pub const fn unit_fraction_f32_bits_to_percent(bits: u32) -> Option<u8> {
+    let Some(scaled) = scale_unit_fraction_f32(bits, 100) else {
+        return None;
+    };
+    let [pct, _, _, _] = scaled.to_le_bytes();
+    Some(pct)
+}
+
+#[inline]
+const fn scale_unit_fraction_f32(bits: u32, scale: u32) -> Option<u32> {
+    if bits == 0 || bits == 0x8000_0000 {
+        return Some(0);
+    }
+    if (bits >> 31) != 0 {
+        return None;
+    }
+    let exp = (bits >> 23) & 0xff;
+    if exp == 0xff || bits > 0x3f80_0000 {
+        return None;
+    }
+    if bits == 0x3f80_0000 {
+        return Some(scale);
+    }
+    if exp < 116 {
+        return Some(0);
+    }
+    // Keep 21 significant bits: max `mantissa * 1_000 + (1 << 30) = 3_170_892_824 < 2^32`.
+    let mantissa = ((bits & 0x007f_ffff) | 0x0080_0000) >> 3;
+    let shift = 147_u32.wrapping_sub(exp);
+    Some(
+        mantissa
+            .wrapping_mul(scale)
+            .wrapping_add(1_u32 << shift.wrapping_sub(1))
+            >> shift,
+    )
 }
 
 fn decode_mask1_fields(

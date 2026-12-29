@@ -1616,6 +1616,70 @@ impl LcmGetBattery {
     pub fn decode_vesc_payload(payload: &[u8]) -> Result<Self, DecodeError> {
         Self::decode_body(decode_vesc_payload_header(payload, Command::LcmGetBattery)?)
     }
+
+    /// Decode the body following `[101, 29]` directly to rounded permille (`0..=1_000`)
+    /// without floating-point arithmetic.
+    ///
+    /// Returns `Ok(None)` when disabled (`[]`), `Ok(Some(permille))` when active and in `0.0..=1.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Length`] for invalid length, or [`DecodeError::InvalidFlags`]
+    /// when the wire float is negative, nonfinite, or above `1.0`.
+    pub fn decode_body_permille(after_cmd: &[u8]) -> Result<Option<u16>, DecodeError> {
+        match after_cmd {
+            [] => Ok(None),
+            &[b0, b1, b2, b3] => {
+                let bits = u32::from_be_bytes([b0, b1, b2, b3]);
+                crate::realtime::unit_fraction_f32_bits_to_permille(bits)
+                    .map(Some)
+                    .ok_or(DecodeError::InvalidFlags)
+            }
+            _ => Err(DecodeError::Length),
+        }
+    }
+
+    /// Decode the body following `[101, 29]` directly to rounded whole percent (`0..=100`)
+    /// without floating-point arithmetic.
+    ///
+    /// Returns `Ok(None)` when disabled (`[]`), `Ok(Some(percent))` when active and in `0.0..=1.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Length`] for invalid length, or [`DecodeError::InvalidFlags`]
+    /// when the wire float is negative, nonfinite, or above `1.0`.
+    pub fn decode_body_percent(after_cmd: &[u8]) -> Result<Option<u8>, DecodeError> {
+        match after_cmd {
+            [] => Ok(None),
+            &[b0, b1, b2, b3] => {
+                let bits = u32::from_be_bytes([b0, b1, b2, b3]);
+                crate::realtime::unit_fraction_f32_bits_to_percent(bits)
+                    .map(Some)
+                    .ok_or(DecodeError::InvalidFlags)
+            }
+            _ => Err(DecodeError::Length),
+        }
+    }
+
+    /// Decode a `COMM_CUSTOM_APP_DATA` payload (`[101, 29, ...]`) directly to rounded permille.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Header`], [`DecodeError::Length`], or [`DecodeError::InvalidFlags`].
+    #[inline]
+    pub fn decode_app_data_permille(payload: &[u8]) -> Result<Option<u16>, DecodeError> {
+        Self::decode_body_permille(decode_app_data_header(payload, Command::LcmGetBattery)?)
+    }
+
+    /// Decode a `COMM_CUSTOM_APP_DATA` payload (`[101, 29, ...]`) directly to rounded whole percent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Header`], [`DecodeError::Length`], or [`DecodeError::InvalidFlags`].
+    #[inline]
+    pub fn decode_app_data_percent(payload: &[u8]) -> Result<Option<u8>, DecodeError> {
+        Self::decode_body_percent(decode_app_data_header(payload, Command::LcmGetBattery)?)
+    }
 }
 
 /// Write ESC callback bytes starting with `[101, 29]`. The firmware supplies
