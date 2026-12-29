@@ -227,11 +227,12 @@ Rectangle {
             spacing: 10
             Repeater {
                 model: [
-                    { title: "MOTOR", value: root.motorTemp, accent: "#79b8ff" },
-                    { title: "MOSFET", value: root.mosfetTemp, accent: "#ffad70" }
+                    { title: "MOTOR", accent: "#79b8ff" },
+                    { title: "MOSFET", accent: "#ffad70" }
                 ]
                 delegate: Rectangle {
                     required property var modelData
+                    required property int index
                     Layout.fillWidth: true
                     Layout.preferredHeight: 104
                     radius: 10
@@ -254,7 +255,9 @@ Rectangle {
                             Layout.fillWidth: true
                             spacing: 3
                             Text {
-                                text: root.hasSample ? Number(modelData.value).toFixed(1) : "—"
+                                text: root.hasSample
+                                    ? Number(index === 0 ? root.motorTemp : root.mosfetTemp).toFixed(1)
+                                    : "—"
                                 color: root.fresh ? modelData.accent : root.muted
                                 font.pixelSize: 30
                                 font.bold: true

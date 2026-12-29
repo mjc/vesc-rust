@@ -85,10 +85,16 @@ fn monitor_new_scaffolds_readme_gitignore_and_ui_in_spaced_path() {
         );
     }
     let debug = config("launch.json");
+    assert_eq!(debug["configurations"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        debug["configurations"][0]["name"],
+        "VESC: Debug starter binary tests"
+    );
     assert_eq!(
         debug["configurations"][0]["cargo"]["args"],
-        serde_json::json!(["test", "--no-run"])
+        serde_json::json!(["test", "--bin", "${input:vescpkgBinary}", "--no-run"])
     );
+    assert_eq!(debug["inputs"][0]["id"], "vescpkgBinary");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
