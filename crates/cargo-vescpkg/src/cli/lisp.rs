@@ -1,3 +1,4 @@
+use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ const COMM_LISP_PRINT: u8 = 135;
 const COMM_LISP_REPL_CMD: u8 = 138;
 const MAX_LISP_EXPRESSION_BYTES: usize = 500;
 const DEFAULT_TIMEOUT_MS: u16 = 10_000;
+const PRINT_QUIET_PERIOD: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub(super) struct LispArgs {
@@ -117,18 +119,31 @@ where
         if expression.is_empty() {
             continue;
         }
+        if expression.len() > MAX_LISP_EXPRESSION_BYTES {
+            writeln!(
+                output,
+                "Expression is {} bytes. The limit is {MAX_LISP_EXPRESSION_BYTES} bytes.",
+                expression.len()
+            )
+            .map_err(io_error)?;
+            continue;
+        }
+        let Ok(expression) = CString::new(expression) else {
+            writeln!(output, "LispBM input contains an embedded NUL.").map_err(io_error)?;
+            continue;
+        };
         // Firmware drops new expressions for 500 ms after accepting one.
         if let Some(previous) = last_result {
             std::thread::sleep(Duration::from_millis(510).saturating_sub(previous.elapsed()));
         }
-        evaluate_once(transport, expression.as_bytes(), timeout, &mut output)?;
+        evaluate_once(transport, &expression, timeout, &mut output)?;
         last_result = Some(Instant::now());
     }
 }
 
 fn evaluate_once<T, W>(
     transport: &mut T,
-    expression: &[u8],
+    expression: &CStr,
     timeout: Duration,
     output: &mut W,
 ) -> Result<(), String>
@@ -136,17 +151,7 @@ where
     T: LispTransport,
     W: Write,
 {
-    if expression.len() > MAX_LISP_EXPRESSION_BYTES {
-        return Err(format!(
-            "expression is {} bytes; LispBM REPL commands are limited to {MAX_LISP_EXPRESSION_BYTES} bytes",
-            expression.len()
-        ));
-    }
-
-    // The firmware reads a C string and copies exactly the supplied length.
-    let line = std::ffi::CString::new(expression)
-        .map_err(|_| "LispBM input contains an embedded NUL".to_owned())?;
-    transport.send_expression(line.as_bytes_with_nul())?;
+    transport.send_expression(expression.to_bytes_with_nul())?;
     let start = Instant::now();
     let mut special_output = false;
     loop {
@@ -155,13 +160,14 @@ where
             break;
         }
         // Firmware commands like :info print multiple lines without a result marker.
-        let wait = if special_output {
-            remaining.min(Duration::from_millis(500))
+        let can_finish_quietly = special_output && remaining >= PRINT_QUIET_PERIOD;
+        let wait = if can_finish_quietly {
+            PRINT_QUIET_PERIOD
         } else {
             remaining
         };
         let Some(print) = transport.receive_print(wait)? else {
-            if special_output {
+            if can_finish_quietly {
                 return Ok(());
             }
             break;
@@ -169,7 +175,7 @@ where
         output.write_all(&print).map_err(io_error)?;
         output.write_all(b"\n").map_err(io_error)?;
         output.flush().map_err(io_error)?;
-        special_output = expression.starts_with(b":");
+        special_output = expression.to_bytes().starts_with(b":");
         if !special_output && is_result_print(&print) {
             return Ok(());
         }
@@ -223,7 +229,7 @@ mod tests {
         let mut output = Vec::new();
         evaluate_once(
             &mut transport,
-            b"(+ 40 2)",
+            c"(+ 40 2)",
             Duration::from_secs(1),
             &mut output,
         )
@@ -241,7 +247,7 @@ mod tests {
         let mut output = Vec::new();
         evaluate_once(
             &mut transport,
-            b"(+ 40 2)",
+            c"(+ 40 2)",
             Duration::from_secs(1),
             &mut output,
         )
@@ -258,7 +264,7 @@ mod tests {
         };
         let error = evaluate_once(
             &mut transport,
-            b"(dangerous-operation)",
+            c"(dangerous-operation)",
             Duration::from_secs(1),
             &mut Vec::new(),
         )
@@ -275,7 +281,7 @@ mod tests {
         let mut output = Vec::new();
         evaluate_once(
             &mut transport,
-            b":info",
+            c":info",
             Duration::from_secs(2),
             &mut output,
         )
@@ -285,20 +291,40 @@ mod tests {
     }
 
     #[test]
-    fn nul_and_oversized_input_never_reach_the_controller() {
+    fn invalid_lines_are_reported_locally_and_the_next_expression_runs() {
         let mut transport = FakeTransport::default();
-        for input in [&b"1\0(+ 1 1)"[..], &[b'x'; 501]] {
-            assert!(
-                evaluate_once(
-                    &mut transport,
-                    input,
-                    Duration::from_secs(1),
-                    &mut Vec::new()
-                )
-                .is_err()
-            );
-        }
-        assert!(transport.sent.is_empty());
+        transport.prints.push_back(Some(b"> 42".to_vec()));
+        let input = format!("{}\n1\0(+ 1 1)\n(+ 40 2)\n", "x".repeat(501));
+        let mut output = Vec::new();
+        run_interactive(
+            &mut transport,
+            input.as_bytes(),
+            &mut output,
+            Duration::from_secs(1),
+        )
+        .expect("invalid lines should leave the prompt open");
+        assert_eq!(transport.sent, [b"(+ 40 2)\0".to_vec()]);
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("501 bytes"));
+        assert!(output.contains("embedded NUL"));
+        assert!(output.contains("> 42"));
+    }
+
+    #[test]
+    fn partial_special_command_output_times_out_before_a_full_quiet_period() {
+        let mut transport = FakeTransport::default();
+        transport.prints.push_back(Some(b"Free memory".to_vec()));
+        let mut output = Vec::new();
+        let error = run_interactive(
+            &mut transport,
+            &b":info\n(+ 40 2)\n"[..],
+            &mut output,
+            Duration::from_millis(20),
+        )
+        .expect_err("20 ms cannot establish 500 ms of silence");
+        assert!(error.contains("timed out"));
+        assert_eq!(transport.sent, [b":info\0".to_vec()]);
+        assert_eq!(output, b"lisp> Free memory\n");
     }
 
     #[test]

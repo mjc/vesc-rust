@@ -101,12 +101,17 @@ fn help_and_cargo_subcommand_normalization_work_outside_checkout() {
         );
     }
 
-    let test_help = run_at(&["help", "test"], outside.path());
-    assert!(test_help.status.success(), "{:?}", test_help);
-    assert!(String::from_utf8_lossy(&test_help.stdout).contains("Usage: cargo test"));
-    let test_flag_help = run_at(&["test", "--help"], outside.path());
-    assert!(test_flag_help.status.success(), "{:?}", test_flag_help);
-    assert!(String::from_utf8_lossy(&test_flag_help.stdout).contains("Usage: cargo test"));
+    let cargo_help = Command::new(env!("CARGO"))
+        .current_dir(outside.path())
+        .args(["test", "--help"])
+        .output()
+        .expect("run cargo test --help");
+    assert!(cargo_help.status.success() && !cargo_help.stdout.is_empty());
+    for args in [["help", "test"], ["test", "--help"]] {
+        let forwarded = run_at(&args, outside.path());
+        assert!(forwarded.status.success(), "{forwarded:?}");
+        assert_eq!(forwarded.stdout, cargo_help.stdout, "{args:?}");
+    }
 
     let short_version = run_at(&["-V"], outside.path());
     assert!(short_version.status.success(), "{:?}", short_version);

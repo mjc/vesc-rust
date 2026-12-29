@@ -52,8 +52,6 @@ Rectangle {
         var nextMosfet = view.getInt16(3, false) / 10.0
         var nextMotor = view.getInt16(5, false) / 10.0
         var nextCount = view.getUint32(7, false)
-        if (!isFinite(nextVoltage) || !isFinite(nextMosfet) || !isFinite(nextMotor) || nextVoltage <= 0)
-            return
         // The query counter saturates in the package. Ignore duplicate snapshots.
         if (hasSample && (nextCount === queryCount || (fresh && nextCount < queryCount)))
             return
