@@ -187,8 +187,9 @@ const TWO_OVER_PI_WORDS: [u32; 6] = [
     0x3c43_9041,
 ];
 
-const MASK_62: u64 = (1_u64 << 62) - 1;
+const TOP_30_MASK: u32 = 0x3fff_ffff; // high 30 bits of a 62-bit Q2.60 word pair
 
+#[inline]
 fn reduce_pi_2(angle: f32) -> (u32, f32) {
     if angle.abs() > TRIG_FAST_LIMIT {
         return reduce_pi_2_payne_hanek(angle);
@@ -199,39 +200,81 @@ fn reduce_pi_2(angle: f32) -> (u32, f32) {
     (shifted.to_bits() & 3, reduced)
 }
 
+#[inline]
+const fn split_u64(value: u64) -> (u32, u32) {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
+    (
+        u32::from_le_bytes([b0, b1, b2, b3]),
+        u32::from_le_bytes([b4, b5, b6, b7]),
+    )
+}
+
+#[inline]
+const fn shift_pair_left(lo: u32, hi: u32, shift: u32) -> (u32, u32) {
+    if shift == 0 {
+        (lo, hi)
+    } else if shift < 32 {
+        (lo << shift, (hi << shift) | (lo >> (32 - shift)))
+    } else {
+        (0, lo << (shift - 32))
+    }
+}
+
+#[inline]
+const fn shift_pair_right(lo: u32, hi: u32, shift: u32) -> (u32, u32) {
+    if shift < 32 {
+        ((lo >> shift) | (hi << (32 - shift)), hi >> shift)
+    } else {
+        (hi >> (shift - 32), 0)
+    }
+}
+
+#[inline(never)]
 fn reduce_pi_2_payne_hanek(angle: f32) -> (u32, f32) {
     let bits = angle.to_bits();
     let negative = (bits >> 31) != 0;
-    let biased_exp = u32::cast_signed((bits >> 23) & 0xff);
+    let biased_exp = i32::from((bits >> 23).to_le_bytes()[0]);
     let mantissa = (bits & 0x007f_ffff) | 0x0080_0000;
     let exp2 = biased_exp - 150; // unbiased_exp - 23
 
-    let mut acc = 0_u64;
-    for (idx, &word) in TWO_OVER_PI_WORDS.iter().enumerate() {
-        let word_shift = i32::try_from(idx.saturating_add(1).saturating_mul(32)).unwrap_or(192);
+    // Only words where `-55 <= exp2 - 32*(i+1) + 60 <= 61` overlap the 62-bit window.
+    // `word_shift` starts at 32 for word 0 and increments by 32 per word (at most 3 active).
+    let mut acc_lo = 0_u32;
+    let mut acc_hi = 0_u32;
+    let mut word_shift = 32_i32;
+    for &word in &TWO_OVER_PI_WORDS {
         let shift = exp2 - word_shift + 60;
-        let product = u64::from(mantissa) * u64::from(word);
+        word_shift += 32;
         if shift >= 62 {
             continue;
         }
-        if shift >= 0 {
-            let shifted = (product << i32::cast_unsigned(shift)) & MASK_62;
-            acc = acc.wrapping_add(shifted) & MASK_62;
-        } else if shift > -56 {
-            acc = acc.wrapping_add(product >> i32::cast_unsigned(-shift)) & MASK_62;
+        if shift <= -56 {
+            break;
         }
+        let (prod_lo, prod_hi) = split_u64(u64::from(mantissa) * u64::from(word));
+        let (add_lo, add_hi) = if shift >= 0 {
+            shift_pair_left(prod_lo, prod_hi, i32::cast_unsigned(shift))
+        } else {
+            shift_pair_right(prod_lo, prod_hi, i32::cast_unsigned(-shift))
+        };
+        let (next_lo, carry) = acc_lo.overflowing_add(add_lo);
+        acc_lo = next_lo;
+        acc_hi = acc_hi.wrapping_add(add_hi).wrapping_add(u32::from(carry)) & TOP_30_MASK;
     }
 
-    let rounded_q = acc.wrapping_add(1_u64 << 59) >> 60;
-    let frac = acc.wrapping_sub(rounded_q << 60) & MASK_62;
-    let frac_neg = (frac >> 61) != 0;
-    let mag = if frac_neg {
-        0_u64.wrapping_sub(frac) & MASK_62
+    let rounded_q = acc_hi.wrapping_add(0x0800_0000) >> 28;
+    let frac_lo = acc_lo;
+    let frac_hi = acc_hi.wrapping_sub(rounded_q << 28) & TOP_30_MASK;
+    let frac_neg = (frac_hi & 0x2000_0000) != 0;
+    let (mag_lo, mag_hi) = if frac_neg {
+        let (neg_lo, borrow) = 0_u32.overflowing_sub(frac_lo);
+        let neg_hi = 0_u32.wrapping_sub(frac_hi).wrapping_sub(u32::from(borrow)) & TOP_30_MASK;
+        (neg_lo, neg_hi)
     } else {
-        frac
+        (frac_lo, frac_hi)
     };
-    let reduced = q60_to_radians(mag, frac_neg);
-    let quadrant = u32::try_from(rounded_q & 3).unwrap_or(0);
+    let reduced = q60_to_radians(mag_lo, mag_hi, frac_neg);
+    let quadrant = rounded_q & 3;
     if negative {
         ((0_u32.wrapping_sub(quadrant)) & 3, -reduced)
     } else {
@@ -239,35 +282,45 @@ fn reduce_pi_2_payne_hanek(angle: f32) -> (u32, f32) {
     }
 }
 
-fn q60_to_radians(mag: u64, frac_neg: bool) -> f32 {
-    if mag == 0 {
+fn q60_to_radians(mag_lo: u32, mag_hi: u32, frac_neg: bool) -> f32 {
+    if (mag_lo | mag_hi) == 0 {
         return 0.0;
     }
-    let lz = mag.leading_zeros();
+    let lz = if mag_hi != 0 {
+        mag_hi.leading_zeros()
+    } else {
+        32 + mag_lo.leading_zeros()
+    };
     let rshift = 40_i32 - u32::cast_signed(lz);
     let mut unbiased_exp = 3_i32 - u32::cast_signed(lz);
     let mut mant = if rshift > 0 {
         let rs = i32::cast_unsigned(rshift);
-        let half = 1_u64 << (rs - 1);
-        let round_bit = (mag & half) != 0;
-        let sticky = (mag & (half - 1)) != 0;
-        let mut shifted = mag >> rs;
+        let (half_lo, half_hi) = shift_pair_left(1, 0, rs - 1);
+        let round_bit = ((mag_lo & half_lo) | (mag_hi & half_hi)) != 0;
+        let sticky_lo = mag_lo & half_lo.wrapping_sub(1);
+        let sticky_hi = if half_lo == 0 {
+            mag_hi & half_hi.wrapping_sub(1)
+        } else {
+            0
+        };
+        let sticky = (sticky_lo | sticky_hi) != 0;
+        let (mut shifted, _) = shift_pair_right(mag_lo, mag_hi, rs);
         if round_bit && (sticky || (shifted & 1) != 0) {
             shifted = shifted.wrapping_add(1);
         }
-        if shifted >= (1_u64 << 24) {
+        if shifted >= (1_u32 << 24) {
             shifted >>= 1;
             unbiased_exp += 1;
         }
         shifted
     } else {
-        mag << i32::cast_unsigned(-rshift)
+        let (shifted, _) = shift_pair_left(mag_lo, mag_hi, i32::cast_unsigned(-rshift));
+        shifted
     };
     mant &= 0x007f_ffff;
     let exp_bits = i32::cast_unsigned(unbiased_exp + 127) << 23;
-    let mant_bits = u32::try_from(mant).unwrap_or(0);
     let sign_bit = if frac_neg { 0x8000_0000_u32 } else { 0 };
-    f32::from_bits(sign_bit | exp_bits | mant_bits) * core::f32::consts::FRAC_PI_2
+    f32::from_bits(sign_bit | exp_bits | mant) * core::f32::consts::FRAC_PI_2
 }
 
 fn sin_core(r: f32) -> f32 {
