@@ -345,7 +345,7 @@ readonly property int formatVersionMajor:1
 readonly property int formatVersionMinor:0
 readonly property string formatVersion:"%1.%2".arg(formatVersionMajor).arg(formatVersionMinor)
 readonly property string packageName:"Float Out Boy"
-readonly property string packageVersion:"1.3.0"
+readonly property string packageVersion:"1.3.2"
 readonly property int maxTunes:6
 signal idBackupFinished(var backup)
 signal autoBackupFinished(var backup)
