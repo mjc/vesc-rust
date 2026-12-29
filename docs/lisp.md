@@ -13,7 +13,12 @@ also work here. Check which controller you selected before typing. Expressions
 run **on the controller** and can change its state. Firmware can start the
 LispBM runtime when it receives a command.
 
-Enter one expression per line. For example, try this arithmetic expression.
+The controller firmware must accept LispBM REPL commands
+(`COMM_LISP_REPL_CMD`, 138) and return printed output through
+`COMM_LISP_PRINT` (135). The prompt uses the firmware's result marker to
+tell a return value from other printed output.
+
+Enter one expression per line. Try this arithmetic expression.
 
 ```text
 lisp> (+ 40 2)
