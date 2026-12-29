@@ -7,7 +7,7 @@ use core::ops::RangeInclusive;
 
 use crate::ride::KT;
 use horizon::{Model, optimize};
-use vescpkg_rs_units::{Angle, AngularVelocity, Current, Speed, Torque, VescSeconds};
+use vesc_units::{Angle, AngularVelocity, Current, Speed, Torque, VescSeconds};
 
 const MAX_AUTHORITY: Current = Current::from_amps(60.0);
 const DT_RANGE: RangeInclusive<VescSeconds> =

@@ -1,8 +1,8 @@
-//! Property-based tests for `vescpkg-rs-units`.
+//! Property-based tests for `vesc-units`.
 #![cfg(not(target_arch = "arm"))]
 
 use proptest::prelude::*;
-use vescpkg_rs_units::{
+use vesc_units::{
     Angle, Current, Energy, Latitude, Longitude, Power, Ratio, SignedRatio, Speed, SystemInstant,
     Temperature, TickDuration, Torque, Voltage,
 };

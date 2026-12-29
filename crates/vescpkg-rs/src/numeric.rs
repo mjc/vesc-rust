@@ -2,7 +2,7 @@
 use crate::{Frequency, SampleRate};
 use crate::{Ratio, Rpm, RpmPerSecond, VescSeconds};
 #[cfg(feature = "math")]
-use vescpkg_rs_units::numeric::ema_alpha;
+use vesc_units::numeric::ema_alpha;
 
 mod smooth_setpoint;
 pub use smooth_setpoint::{FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier};
@@ -353,7 +353,7 @@ mod tests {
         Angle, AngularVelocity, Frequency, Ratio, Rpm, RpmPerSecond, SampleRate, VescSeconds,
     };
     use vesc_math::FixedRingIndex;
-    use vescpkg_rs_units::numeric::{
+    use vesc_units::numeric::{
         SmoothedAngleSlew, WrappedAngleMotion, angle_step, ema_alpha, ema_alpha_elapsed,
         slew_toward,
     };

@@ -17,14 +17,14 @@ vesc-math = { path = "../vesc-math", default-features = false }
 vesc-protocol = { path = "../vesc-protocol" }
 vescpkg-derive = { path = "../vescpkg-derive", optional = true }
 vescpkg-rs-sys = { path = "../vescpkg-rs-sys" }
-vescpkg-rs-units = { path = "../vescpkg-rs-units", default-features = false }
+vesc-units = { path = "../vesc-units", default-features = false }
 
 [features]
 default = ["panic-halt", "runtime-probe"]
 alloc = []
 embedded-hal = ["dep:embedded-hal"]
 embedded-io = ["dep:embedded-io"]
-fmt = ["vesc-protocol/fmt", "vescpkg-rs-units/fmt"]
+fmt = ["vesc-protocol/fmt", "vesc-units/fmt"]
 global-allocator = ["alloc"]
 in-place-init = ["dep:pin-init"]
 macros = ["dep:vescpkg-derive"]

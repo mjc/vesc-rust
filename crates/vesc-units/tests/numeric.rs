@@ -1,10 +1,10 @@
 //! Boundary and wrapping checks for portable numeric helpers.
 
-use vescpkg_rs_units::numeric::{
+use vesc_units::numeric::{
     SmoothedAngleSlew, WrappedAngleMotion, angle_step, ema_alpha, ema_alpha_elapsed, ema_alpha_tau,
     slew_toward,
 };
-use vescpkg_rs_units::{Angle, AngularVelocity, Frequency, Ratio, SampleRate, VescSeconds};
+use vesc_units::{Angle, AngularVelocity, Frequency, Ratio, SampleRate, VescSeconds};
 
 #[test]
 fn slew_toward_clamps_overshoot_and_preserves_typed_units() {

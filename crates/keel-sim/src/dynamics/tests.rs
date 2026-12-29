@@ -3,7 +3,7 @@ use crate::state::{ENVELOPE_ANGLE_LIMIT, EnvelopeExit, FrictionLimit, TimeStep};
 use crate::terrain::{
     GradeAngle, GradeEntry, GradeExit, GradeProfile, SurfaceFeature, TerrainProfile,
 };
-use vescpkg_rs_units::mechanics::{
+use vesc_units::mechanics::{
     Distance, Force, Mass, MomentOfInertia, RotationalDamping, RotationalStiffness, Seconds, Torque,
 };
 

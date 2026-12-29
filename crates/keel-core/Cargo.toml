@@ -11,7 +11,7 @@ host-replay = []
 
 [dependencies]
 vesc-math = { path = "../vesc-math", default-features = false }
-vescpkg-rs-units = { path = "../vescpkg-rs-units", default-features = false }
+vesc-units = { path = "../vesc-units", default-features = false }
 keel-protocol = { path = "../keel-protocol" }
 
 [lints]

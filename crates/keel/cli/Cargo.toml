@@ -15,7 +15,7 @@ keel-protocol = { path = "../../keel-protocol" }
 keel-trace = { path = "../../keel-trace" }
 serde_json = "1"
 vescpkg-client = { path = "../../vescpkg-client", features = ["cli"] }
-vescpkg-rs-units = { path = "../../vescpkg-rs-units" }
+vesc-units = { path = "../../vesc-units" }
 
 [dev-dependencies]
 cargo-vescpkg = { path = "../../cargo-vescpkg", features = ["cli"] }

@@ -586,8 +586,7 @@ fn darkride_balance_fixture(
 #[test]
 fn imu_control_sample_darkride_ema_and_traction_control_match_motor_boundary() {
     let elapsed = VescSeconds::from_seconds(0.01);
-    let alpha_25hz =
-        vescpkg_rs_units::numeric::ema_alpha_elapsed(Frequency::from_hertz(25.0), elapsed);
+    let alpha_25hz = vesc_units::numeric::ema_alpha_elapsed(Frequency::from_hertz(25.0), elapsed);
     let sample = imu_sample_with_rates(AngularVelocity::ZERO, AngularVelocity::ZERO, elapsed);
     let make_state = |traction_control| {
         let mut state = darkride_balance_fixture(10.0, 1.0, 0.0, (100.0, 100.0), 10.0);
@@ -640,8 +639,7 @@ fn imu_control_sample_multitick_darkride_flips_preserve_asymmetric_limits_gyro_m
     use FloatOutBoyDarkRideState::{Active, Upright};
 
     let elapsed = VescSeconds::from_seconds(0.01);
-    let alpha_25hz =
-        vescpkg_rs_units::numeric::ema_alpha_elapsed(Frequency::from_hertz(25.0), elapsed);
+    let alpha_25hz = vesc_units::numeric::ema_alpha_elapsed(Frequency::from_hertz(25.0), elapsed);
     let telemetry = FirmwareTest::new().with_zero_motor();
     telemetry.set_imu_ready(true);
     let mut state = darkride_balance_fixture(6.0, 4.0, 0.5, (15.0, 8.0), 5.0);

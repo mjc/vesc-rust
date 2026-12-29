@@ -555,9 +555,9 @@ dependencies = [
  "refloat-protocol",
  "vesc-math",
  "vesc-protocol",
+ "vesc-units",
  "vescpkg-build-support",
  "vescpkg-rs",
- "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -840,7 +840,7 @@ dependencies = [
  "keel-protocol",
  "proptest",
  "vesc-math",
- "vescpkg-rs-units",
+ "vesc-units",
 ]
 
 [[package]]
@@ -858,7 +858,7 @@ dependencies = [
  "keel-core",
  "keel-trace",
  "proptest",
- "vescpkg-rs-units",
+ "vesc-units",
 ]
 
 [[package]]
@@ -1729,8 +1729,8 @@ dependencies = [
  "no-panic",
  "proptest",
  "vesc-math",
+ "vesc-units",
  "vescpkg-derive",
- "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1764,6 +1764,15 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "vesc-units"
+version = "0.1.0"
+dependencies = [
+ "fugit",
+ "proptest",
+ "vesc-math",
 ]
 
 [[package]]
@@ -1818,8 +1827,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "vesc-protocol",
+ "vesc-units",
  "vescpkg-client",
- "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1834,9 +1843,9 @@ dependencies = [
  "rstest",
  "vesc-math",
  "vesc-protocol",
+ "vesc-units",
  "vescpkg-derive",
  "vescpkg-rs-sys",
- "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1848,15 +1857,6 @@ dependencies = [
  "proptest",
  "quote",
  "syn 3.0.12",
-]
-
-[[package]]
-name = "vescpkg-rs-units"
-version = "0.1.0"
-dependencies = [
- "fugit",
- "proptest",
- "vesc-math",
 ]
 
 [[package]]

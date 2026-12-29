@@ -18,7 +18,7 @@ const THUMBV6M_PORTABLE_PACKAGES: &[&str] = &[
     "vesc-math",
     "vesc-protocol",
     "refloat-protocol",
-    "vescpkg-rs-units",
+    "vesc-units",
 ];
 const THUMBV6M_FORBIDDEN_SYMBOLS: &[&str] = &[
     "__aeabi_f",

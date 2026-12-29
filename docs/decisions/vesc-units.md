@@ -1,8 +1,8 @@
-# vescpkg-rs-units decision
+# vesc-units decision
 
 ## Decision
 
-Keep `vescpkg-rs-units` as the generic embedded units layer for the current
+Keep `vesc-units` as the generic embedded units layer for the current
 package-author API work.
 
 The crate owns reusable physical-ish quantities such as voltage, current,
@@ -18,7 +18,7 @@ conversion belongs in `vesc-protocol`.
 
 | Option | When |
 |--------|------|
-| `vescpkg-rs-units` | Generic reusable no_std unit newtypes and obvious dimensional arithmetic |
+| `vesc-units` | Generic reusable no_std unit newtypes and obvious dimensional arithmetic |
 | `vescpkg-rs` domain types | VESC-specific semantic wrappers over units and raw typed tokens |
 | Project-specific crate (e.g. `cutout-units`) | Product semantics tied to one firmware/product line |
 

@@ -17,7 +17,6 @@ use keel_sim::{
     timing::{Drive, Sensor},
     units::{Angle, Current, Distance, Mass, Seconds, Torque},
 };
-use vescpkg_rs_units as vesc_units;
 
 mod effort;
 

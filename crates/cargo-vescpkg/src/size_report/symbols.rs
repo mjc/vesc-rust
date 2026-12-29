@@ -194,7 +194,7 @@ pub(super) fn classify_symbol(symbol: &ElfLoadedSymbol) -> SymbolCategory {
     let path = demangled.trim_start_matches('<');
     if path.starts_with("vescpkg_rs::")
         || path.starts_with("vescpkg_rs_sys::")
-        || path.starts_with("vescpkg_rs_units::")
+        || path.starts_with("vesc_units::")
         || path.starts_with("vesc_protocol::")
         || path.starts_with("core::")
         || path.starts_with("alloc::")

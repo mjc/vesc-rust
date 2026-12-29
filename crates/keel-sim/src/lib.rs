@@ -29,4 +29,4 @@ pub use timing::{
     CurrentAuthority, Delivered, Drive, FiniteCurrent, MotorLag, Reading, Sensor, TimingError,
 };
 pub use vehicle::{BoardMechanics, GRAVITY, Plant, RiderMechanics, VehicleError};
-pub use vescpkg_rs_units::mechanics as units;
+pub use vesc_units::mechanics as units;

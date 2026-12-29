@@ -1,4 +1,4 @@
-use vescpkg_rs_units::mechanics::{Angle, Distance};
+use vesc_units::mechanics::{Angle, Distance};
 
 use super::{
     GradeAngle, GradeEntry, GradeExit, GradeProfile, GradeTransition, SurfaceFeature, TerrainError,

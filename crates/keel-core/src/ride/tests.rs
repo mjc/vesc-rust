@@ -1,7 +1,7 @@
 use super::board_params::KT;
 use super::observer::{SampleError, SlipState, ValidatedSample};
 use super::*;
-use vescpkg_rs_units::{Acceleration, Angle, AngularVelocity, Current, Speed, VescSeconds};
+use vesc_units::{Acceleration, Angle, AngularVelocity, Current, Speed, VescSeconds};
 
 const WEIGHT: f32 = 177. * 0.453_592_37 * 9.81;
 const EFFECTIVE_MASS: f32 = 177. * 0.453_592_37 + 0.06 / (0.1325 * 0.1325);
@@ -1347,11 +1347,11 @@ fn assistance_from_factor_rejects_nonfinite_and_clamps_positive() {
     }
     assert_eq!(
         Assistance::from_factor(0.5),
-        Assistance::Active(vescpkg_rs_units::Ratio::clamped(0.5))
+        Assistance::Active(vesc_units::Ratio::clamped(0.5))
     );
     assert_eq!(
         Assistance::from_factor(2.0),
-        Assistance::Active(vescpkg_rs_units::Ratio::FULL)
+        Assistance::Active(vesc_units::Ratio::FULL)
     );
 }
 
@@ -1465,7 +1465,7 @@ fn vehicle_profiles_convert_signed_wheel_speed_and_torque() {
 #[test]
 fn vehicle_phase_ceiling_limits_both_directions() {
     use crate::lifecycle::{Envelope, EnvelopeError, RawEnvelope};
-    use vescpkg_rs_units::{Temperature, Voltage};
+    use vesc_units::{Temperature, Voltage};
 
     let raw = RawEnvelope {
         drive: Current::from_amps(60.0),

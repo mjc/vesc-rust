@@ -132,12 +132,12 @@ impl From<TickDuration> for Duration {
 /// cannot be distinguished from a reversed pair.
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::SystemInstant;
+/// use vesc_units::SystemInstant;
 /// let _ = SystemInstant::from_ticks(1) > SystemInstant::from_ticks(u32::MAX);
 /// ```
 ///
 /// ```compile_fail
-/// use vescpkg_rs_units::SystemInstant;
+/// use vesc_units::SystemInstant;
 /// let now = SystemInstant::from_ticks(10);
 /// let _ = now.wrapping_add(now);
 /// ```

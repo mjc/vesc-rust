@@ -1,6 +1,6 @@
 //! Ride controller thresholds and physical constants.
 
-use vescpkg_rs_units::{Acceleration, Angle, Current, Frequency, Speed, VescSeconds};
+use vesc_units::{Acceleration, Angle, Current, Frequency, Speed, VescSeconds};
 
 pub(super) mod sample_envelope {
     use super::{Acceleration, Current, Speed};

@@ -21,7 +21,7 @@
 //! Use these local newtypes as the normal public API for physical measurements:
 //!
 //! ```
-//! use vescpkg_rs_units::prelude::*;
+//! use vesc_units::prelude::*;
 //!
 //! let pack_voltage = Voltage::from_volts(50.4);
 //! let speed = Speed::from_kilometers_per_hour(36.0);
@@ -38,7 +38,7 @@
 //! to pass measurements around:
 //!
 //! ```
-//! use vescpkg_rs_units::Voltage;
+//! use vesc_units::Voltage;
 //!
 //! let voltage = Voltage::from_volts(57.0);
 //! let abi_value: f32 = voltage.as_volts();
@@ -49,13 +49,13 @@
 //! Implicit primitive erasure is intentionally not available:
 //!
 //! ```compile_fail
-//! use vescpkg_rs_units::Voltage;
+//! use vesc_units::Voltage;
 //!
 //! let _: f32 = Voltage::from_volts(57.0).into();
 //! ```
 //!
 //! ```compile_fail
-//! use vescpkg_rs_units::Ratio;
+//! use vesc_units::Ratio;
 //!
 //! let ratio = Ratio::from_ratio(0.75).expect("valid");
 //! let _: f32 = ratio.into();

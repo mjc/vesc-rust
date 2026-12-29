@@ -3,7 +3,7 @@ members = [
     "crates/refloat-protocol",
     "crates/vesc-math",
     "crates/vescpkg-rs-sys",
-    "crates/vescpkg-rs-units",
+    "crates/vesc-units",
     "crates/vescpkg-build-support",
     "crates/vescpkg-derive",
     "crates/vescpkg-rs",

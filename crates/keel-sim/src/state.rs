@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use vescpkg_rs_units::mechanics::{
+use vesc_units::mechanics::{
     Acceleration, Angle, AngularAcceleration, AngularVelocity, Distance, Force, Seconds, Speed,
     Torque,
 };

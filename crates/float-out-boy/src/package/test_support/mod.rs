@@ -207,7 +207,7 @@ pub(super) fn run_stationary_imu_tick(state: &mut FloatOutBoyPackageState, pitch
 }
 
 pub(super) fn output_alpha() -> f32 {
-    vescpkg_rs_units::numeric::ema_alpha(
+    vesc_units::numeric::ema_alpha(
         vescpkg_rs::Frequency::from_hertz(25.0),
         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
     )

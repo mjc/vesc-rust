@@ -1,7 +1,7 @@
 //! Boundary and saturation checks for fixed-point electrical integer units.
 
 use vesc_math::BoundedU32;
-use vescpkg_rs_units::{
+use vesc_units::{
     BoundedCentiampCurrent, CentiampCurrent, DeciampCurrent, DecivoltVoltage, MilliohmResistance,
 };
 

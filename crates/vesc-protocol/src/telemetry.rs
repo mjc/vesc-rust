@@ -2,7 +2,7 @@
 
 use crate::comm::{COMM_GET_IMU_DATA, COMM_GET_VALUES};
 use crate::{parse_short_frame, seal_short_frame};
-use vescpkg_rs_units::{CentiampCurrent, DecivoltVoltage};
+use vesc_units::{CentiampCurrent, DecivoltVoltage};
 /// IMU channel mask bit for roll (radians).
 pub const IMU_MASK_ROLL: u16 = 0x0001;
 /// IMU channel mask bit for pitch (radians).

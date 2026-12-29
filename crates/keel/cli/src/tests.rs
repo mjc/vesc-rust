@@ -10,10 +10,10 @@ use keel_protocol::{
     StatusReply, TimingReply, TraceRow, TraceSummaryReply, TraceTargetsReply,
 };
 use tempfile::tempdir;
+use vesc_units::SystemInstant;
 use vescpkg_client::{
     BleSelector, DeviceTarget, PacketDecoder, VescClientFailure, VescSession, encode_packet,
 };
-use vescpkg_rs_units::SystemInstant;
 
 use crate::cli::{CliEquilibriumMode, Command, ConfigArgs, parse_args};
 use crate::commands::{KeelCliError, KeelExchange, execute_command};
