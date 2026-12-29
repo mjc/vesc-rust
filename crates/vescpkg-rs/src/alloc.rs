@@ -255,6 +255,25 @@ impl<T> FallibleArc<T> {
         Ok(Self { pointer })
     }
 
+    /// Allocate and initialize one shared value by copying from `value` directly
+    /// into heap storage, avoiding a large by-value return slot on embedded stacks.
+    #[must_use]
+    pub fn try_new_copy(value: &T) -> Option<Self>
+    where
+        T: Copy,
+    {
+        let layout = Layout::new::<ArcInner<T>>();
+        // ArcInner is non-zero-sized because it contains AtomicUsize.
+        // SAFETY: `layout` is valid for one ArcInner<T> allocation.
+        let pointer = NonNull::new(unsafe { alloc(layout) }.cast::<ArcInner<T>>())?;
+        // SAFETY: `pointer` is a fresh, properly aligned allocation for `ArcInner<T>`.
+        unsafe {
+            ptr::addr_of_mut!((*pointer.as_ptr()).strong).write(AtomicUsize::new(1));
+            ptr::addr_of_mut!((*pointer.as_ptr()).value).write(*value);
+        }
+        Some(Self { pointer })
+    }
+
     /// Try to create another shared owner, returning `None` if the count is saturated.
     #[must_use]
     pub fn try_clone(&self) -> Option<Self> {
@@ -287,6 +306,28 @@ impl<T> FallibleArc<T> {
     pub fn strong_count(&self) -> usize {
         // SAFETY: `self` owns a live strong reference to this allocation.
         unsafe { self.pointer.as_ref().strong.load(Ordering::Acquire) }
+    }
+
+    /// Return whether two handles point to the same allocation.
+    #[must_use]
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+        this.pointer == other.pointer
+    }
+
+    /// Return a mutable reference to the inner value if this is the sole strong owner.
+    #[must_use]
+    pub fn get_mut(this: &mut Self) -> Option<&mut T> {
+        // SAFETY: `this` owns a live strong reference to this allocation.
+        if unsafe { this.pointer.as_ref() }
+            .strong
+            .load(Ordering::Acquire)
+            != 1
+        {
+            return None;
+        }
+        // SAFETY: `strong == 1` with Acquire synchronization guarantees all prior
+        // drops happened-before this check, and `&mut Self` prevents new clones.
+        Some(unsafe { &mut this.pointer.as_mut().value })
     }
 }
 
@@ -849,5 +890,27 @@ mod tests {
         // SAFETY: `()` is zero-sized and has no uninitialized bytes.
         let _ = unsafe { zst_zeroed.assume_init() };
         let _ = FallibleBox::try_init_with(|| ()).expect("zst init_with");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn fallible_arc_ptr_eq_and_get_mut_track_unique_ownership() {
+        use super::FallibleArc;
+
+        let mut first = FallibleArc::try_new(10_u32).expect("first arc");
+        let second = FallibleArc::try_new(10_u32).expect("second arc");
+        assert!(!FallibleArc::ptr_eq(&first, &second));
+        assert_eq!(FallibleArc::get_mut(&mut first), Some(&mut 10));
+        *FallibleArc::get_mut(&mut first).expect("unique owner") = 42;
+        assert_eq!(*first, 42);
+
+        let shared = first.try_clone().expect("clone arc");
+        assert!(FallibleArc::ptr_eq(&first, &shared));
+        assert_eq!(FallibleArc::get_mut(&mut first), None);
+        drop(shared);
+        assert_eq!(FallibleArc::get_mut(&mut first), Some(&mut 42));
+
+        let copied = FallibleArc::try_new_copy(&99_u32).expect("copy arc");
+        assert_eq!(*copied, 99);
     }
 }
