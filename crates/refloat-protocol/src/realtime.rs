@@ -48,6 +48,10 @@
 //! `getFloat16` treats exponent `0x1f` as finite (`±131008.0`).
 
 use bitflags::bitflags;
+use vesc_protocol::buffer::{
+    unit_fraction_f16_bits_to_percent, unit_fraction_f16_bits_to_permille,
+    unit_fraction_f32_bits_to_percent, unit_fraction_f32_bits_to_permille,
+};
 use vesc_protocol::{BeReader, BeWriter, SHORT_FRAME_OVERHEAD, seal_short_frame};
 
 use crate::state::StateFlags;
@@ -575,122 +579,6 @@ impl RealtimeHeader<'_> {
         };
         value.map(Some).ok_or(DecodeError::InvalidFlags)
     }
-}
-
-/// Convert IEEE binary16 bits in `0.0..=1.0` to rounded permille (`0..=1_000`) using integers only.
-///
-/// Treats `+0.0`, `-0.0`, and subnormals as `Some(0)`. Rejects negative nonzero values,
-/// values above `1.0`, infinities, and `NaN` (including `float16_auto`'s saturated `0x7fff`/`0xffff`).
-#[inline]
-#[must_use]
-pub const fn unit_fraction_f16_bits_to_permille(bits: u16) -> Option<u16> {
-    let Some(scaled) = scale_unit_fraction_f16(bits, 1_000) else {
-        return None;
-    };
-    let [lo, hi, _, _] = scaled.to_le_bytes();
-    Some(u16::from_le_bytes([lo, hi]))
-}
-
-/// Convert IEEE binary16 bits in `0.0..=1.0` to rounded whole percent (`0..=100`) using integers only.
-///
-/// Treats `+0.0`, `-0.0`, and subnormals as `Some(0)`. Rejects negative nonzero values,
-/// values above `1.0`, infinities, and `NaN` (including `float16_auto`'s saturated `0x7fff`/`0xffff`).
-#[inline]
-#[must_use]
-pub const fn unit_fraction_f16_bits_to_percent(bits: u16) -> Option<u8> {
-    let Some(scaled) = scale_unit_fraction_f16(bits, 100) else {
-        return None;
-    };
-    let [pct, _, _, _] = scaled.to_le_bytes();
-    Some(pct)
-}
-
-#[inline]
-const fn scale_unit_fraction_f16(bits: u16, scale: u32) -> Option<u32> {
-    if bits == 0 || bits == 0x8000 {
-        return Some(0);
-    }
-    if (bits >> 15) != 0 {
-        return None;
-    }
-    let exp = (bits >> 10) & 0x1f;
-    if exp == 0x1f || bits > 0x3c00 {
-        return None;
-    }
-    if bits == 0x3c00 {
-        return Some(scale);
-    }
-    if exp == 0 {
-        // Largest binary16 subnormal is ~6.1e-5; rounds to 0 for scale <= 1_000.
-        return Some(0);
-    }
-    let [f_lo, f_hi] = ((bits & 0x03ff) | 0x0400).to_le_bytes();
-    let mantissa = u32::from_le_bytes([f_lo, f_hi, 0, 0]);
-    let [e_lo, _] = exp.to_le_bytes();
-    let shift = 25_u32.wrapping_sub(u32::from_le_bytes([e_lo, 0, 0, 0]));
-    Some(
-        mantissa
-            .wrapping_mul(scale)
-            .wrapping_add(1_u32 << shift.wrapping_sub(1))
-            >> shift,
-    )
-}
-
-/// Convert IEEE binary32 bits in `0.0..=1.0` to rounded permille (`0..=1_000`) using integers only.
-///
-/// Treats `+0.0`, `-0.0`, and values below `2^-11` as `Some(0)`. Rejects negative nonzero
-/// values, values above `1.0`, infinities, and `NaN`. Uses pure 32-bit Thumb-1 arithmetic.
-#[inline]
-#[must_use]
-pub const fn unit_fraction_f32_bits_to_permille(bits: u32) -> Option<u16> {
-    let Some(scaled) = scale_unit_fraction_f32(bits, 1_000) else {
-        return None;
-    };
-    let [lo, hi, _, _] = scaled.to_le_bytes();
-    Some(u16::from_le_bytes([lo, hi]))
-}
-
-/// Convert IEEE binary32 bits in `0.0..=1.0` to rounded whole percent (`0..=100`) using integers only.
-///
-/// Treats `+0.0`, `-0.0`, and values below `2^-11` as `Some(0)`. Rejects negative nonzero
-/// values, values above `1.0`, infinities, and `NaN`. Uses pure 32-bit Thumb-1 arithmetic.
-#[inline]
-#[must_use]
-pub const fn unit_fraction_f32_bits_to_percent(bits: u32) -> Option<u8> {
-    let Some(scaled) = scale_unit_fraction_f32(bits, 100) else {
-        return None;
-    };
-    let [pct, _, _, _] = scaled.to_le_bytes();
-    Some(pct)
-}
-
-#[inline]
-const fn scale_unit_fraction_f32(bits: u32, scale: u32) -> Option<u32> {
-    if bits == 0 || bits == 0x8000_0000 {
-        return Some(0);
-    }
-    if (bits >> 31) != 0 {
-        return None;
-    }
-    let exp = (bits >> 23) & 0xff;
-    if exp == 0xff || bits > 0x3f80_0000 {
-        return None;
-    }
-    if bits == 0x3f80_0000 {
-        return Some(scale);
-    }
-    if exp < 116 {
-        return Some(0);
-    }
-    // Keep 21 significant bits: max `mantissa * 1_000 + (1 << 30) = 3_170_892_824 < 2^32`.
-    let mantissa = ((bits & 0x007f_ffff) | 0x0080_0000) >> 3;
-    let shift = 147_u32.wrapping_sub(exp);
-    Some(
-        mantissa
-            .wrapping_mul(scale)
-            .wrapping_add(1_u32 << shift.wrapping_sub(1))
-            >> shift,
-    )
 }
 
 fn decode_mask1_fields(

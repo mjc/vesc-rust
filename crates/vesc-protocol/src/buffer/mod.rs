@@ -10,8 +10,10 @@ pub use cursor::{
 };
 pub use fixed::{FixedBuffer, Overflow};
 pub use numeric::{
-    float16_auto_bits, float32_auto_bits, saturating_round_f32_to_i16, saturating_trunc_f32_to_i16,
-    saturating_trunc_f32_to_u8, saturating_trunc_f32_to_u32, truncating_u64_to_u32,
+    UnitFractionBits, float16_auto_bits, float32_auto_bits, saturating_round_f32_to_i16,
+    saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, saturating_trunc_f32_to_u32,
+    truncating_u64_to_u32, unit_fraction_f16_bits_to_percent, unit_fraction_f16_bits_to_permille,
+    unit_fraction_f32_bits_to_percent, unit_fraction_f32_bits_to_permille,
 };
 
 /// Error returned when a checked slice cursor lacks enough bytes for an operation.

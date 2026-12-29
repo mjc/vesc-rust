@@ -101,9 +101,7 @@ pub use realtime::{
     REALTIME_BATTERY_SOC_F16_REQUEST_FRAME, REALTIME_BATTERY_SOC_F32_REQUEST_FRAME,
     REALTIME_REQUEST_FRAME_LEN, REALTIME_REQUEST_LEN, RealtimeFields, RealtimeHeader,
     RealtimeRequest, RtControlFlags, RtExtraFlags, RtMask1, RtMask2, decode_realtime_app_data,
-    decode_realtime_header, decode_realtime_vesc_payload, unit_fraction_f16_bits_to_percent,
-    unit_fraction_f16_bits_to_permille, unit_fraction_f32_bits_to_percent,
-    unit_fraction_f32_bits_to_permille,
+    decode_realtime_header, decode_realtime_vesc_payload,
 };
 pub use state::{
     AlertId, AlertType, BeepReason, BmsFaultCode, FootpadState, HapticFeedbackType, Mode,

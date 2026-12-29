@@ -3,11 +3,13 @@
 use refloat_protocol::{
     DecodeError, LcmGetBattery, PACKAGE_ID, REALTIME_BATTERY_SOC_F16_REQUEST_FRAME,
     REALTIME_BATTERY_SOC_F32_REQUEST_FRAME, RealtimeRequest, RtControlFlags, RtMask1, RtMask2,
-    decode_realtime_app_data, unit_fraction_f16_bits_to_percent,
+    decode_realtime_app_data,
+};
+use vesc_protocol::buffer::{
+    UnitFractionBits, float16_auto_bits, unit_fraction_f16_bits_to_percent,
     unit_fraction_f16_bits_to_permille, unit_fraction_f32_bits_to_percent,
     unit_fraction_f32_bits_to_permille,
 };
-use vesc_protocol::buffer::float16_auto_bits;
 use vesc_protocol::parse_short_frame;
 
 fn f16_to_f32(bits: u16) -> f32 {
@@ -60,6 +62,8 @@ fn binary16_unit_fraction_matches_all_65536_bit_patterns() {
                 "permille bits={bits:#06x} f={f}"
             );
             assert_eq!(pc, Some(expected_percent), "percent bits={bits:#06x} f={f}");
+            assert_eq!(bits.to_permille(), pm);
+            assert_eq!(bits.to_percent(), pc);
         }
     }
 }
@@ -69,10 +73,12 @@ fn binary32_unit_fraction_exact_steps_and_rejections() {
     for k in 0..=1000_u16 {
         let f = f32::from(k) / 1000.0;
         assert_eq!(unit_fraction_f32_bits_to_permille(f.to_bits()), Some(k));
+        assert_eq!(f.to_bits().to_permille(), Some(k));
     }
     for k in 0..=100_u8 {
         let f = f32::from(k) / 100.0;
         assert_eq!(unit_fraction_f32_bits_to_percent(f.to_bits()), Some(k));
+        assert_eq!(f.to_bits().to_percent(), Some(k));
     }
     // +0.0 and -0.0
     assert_eq!(unit_fraction_f32_bits_to_permille(0x0000_0000), Some(0));

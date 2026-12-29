@@ -1631,7 +1631,7 @@ impl LcmGetBattery {
             [] => Ok(None),
             &[b0, b1, b2, b3] => {
                 let bits = u32::from_be_bytes([b0, b1, b2, b3]);
-                crate::realtime::unit_fraction_f32_bits_to_permille(bits)
+                vesc_protocol::buffer::unit_fraction_f32_bits_to_permille(bits)
                     .map(Some)
                     .ok_or(DecodeError::InvalidFlags)
             }
@@ -1653,7 +1653,7 @@ impl LcmGetBattery {
             [] => Ok(None),
             &[b0, b1, b2, b3] => {
                 let bits = u32::from_be_bytes([b0, b1, b2, b3]);
-                crate::realtime::unit_fraction_f32_bits_to_percent(bits)
+                vesc_protocol::buffer::unit_fraction_f32_bits_to_percent(bits)
                     .map(Some)
                     .ok_or(DecodeError::InvalidFlags)
             }
