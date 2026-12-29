@@ -11,17 +11,25 @@ const MAX_COMMAND_PACKET: usize = 512;
 #[cfg(feature = "provisional-bulk-eeprom")]
 const COMM_FW_VERSION_PACKET_ID: u8 = 0;
 const COMM_TERMINAL_CMD_PACKET_ID: u8 = 20;
+#[cfg(any(test, feature = "runtime-probe"))]
 const COMM_PRINT_PACKET_ID: u8 = 21;
 const MAX_TERMINAL_PROBE_PACKET: usize = 64;
+#[cfg(any(test, feature = "runtime-probe"))]
 const TERMINAL_PROBE_IDLE: u32 = 0;
+#[cfg(any(test, feature = "runtime-probe"))]
 const TERMINAL_PROBE_PENDING: u32 = 1;
+#[cfg(any(test, feature = "runtime-probe"))]
 const TERMINAL_PROBE_PRIMARY: u32 = 2;
+#[cfg(any(test, feature = "runtime-probe"))]
 const TERMINAL_PROBE_UNMATCHED: u32 = 3;
+#[cfg(any(test, feature = "runtime-probe"))]
 const TERMINAL_PROBE_SECONDARY: u32 = 4;
+#[cfg(any(test, feature = "runtime-probe"))]
 const TERMINAL_PROBE_REJECTED: u32 = 5;
 const REPLY_ACTIVE_BIT: u16 = 1;
 const REPLY_OWNED_BIT: u16 = 2;
 const REPLY_STATUS_MASK: u32 = 3;
+#[cfg(any(test, feature = "runtime-probe"))]
 const PROBE_STATUS_MASK: u32 = 7;
 #[cfg(feature = "provisional-bulk-eeprom")]
 const FW_VERSION_VALID_BIT: u32 = 1 << 16;
@@ -57,6 +65,7 @@ fn validate_packet_len(packet: &[u8]) -> Result<u32, CommandError> {
     u32::try_from(packet.len()).map_err(|_| CommandError::PacketTooLong)
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn probe_timer_now() -> u32 {
     #[cfg(not(test))]
     {
@@ -68,6 +77,7 @@ fn probe_timer_now() -> u32 {
     }
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn probe_timer_elapsed_secs(started: u32) -> f32 {
     #[cfg(not(test))]
     {
@@ -81,6 +91,7 @@ fn probe_timer_elapsed_secs(started: u32) -> f32 {
     }
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 #[allow(
     clippy::cast_precision_loss,
     reason = "probe deadline budgets are at most 655_350 ms and fit within f32"
@@ -89,10 +100,12 @@ fn deadline_budget_secs(budget_ms: u32) -> f32 {
     (budget_ms as f32) / 1_000.0
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn deadline_expired(elapsed_secs: f32, budget_ms: u32) -> bool {
     elapsed_secs.is_finite() && elapsed_secs > deadline_budget_secs(budget_ms)
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn store_required_pattern(
     slot: &crate::runtime::ProbePatternSlot,
     pattern: &[u8],
@@ -111,6 +124,7 @@ fn store_required_pattern(
     Ok(())
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn validate_pattern(slot_capacity: usize, pattern: &[u8]) -> Result<(), CommandError> {
     if pattern.is_empty() {
         return Err(CommandError::EmptyPacket);
@@ -121,6 +135,7 @@ fn validate_pattern(slot_capacity: usize, pattern: &[u8]) -> Result<(), CommandE
     Ok(())
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn store_optional_pattern(
     slot: &crate::runtime::ProbePatternSlot,
     pattern: Option<&[u8]>,
@@ -133,6 +148,7 @@ fn store_optional_pattern(
     }
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn slot_matches_prefix(slot: &crate::runtime::ProbePatternSlot, line: &[u8]) -> bool {
     let len = slot.active_len();
     if len == 0 {
@@ -149,6 +165,7 @@ fn slot_matches_prefix(slot: &crate::runtime::ProbePatternSlot, line: &[u8]) -> 
     })
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn slot_contains_in(slot: &crate::runtime::ProbePatternSlot, line: &[u8]) -> bool {
     let len = slot.active_len();
     if len == 0 {
@@ -180,6 +197,7 @@ fn slot_contains_in(slot: &crate::runtime::ProbePatternSlot, line: &[u8]) -> boo
     false
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 fn classify_probe_reply(
     probe: &crate::runtime::RuntimeProbeState,
     body: &[u8],
@@ -212,8 +230,10 @@ fn classify_probe_reply(
     }
 }
 
+#[cfg(any(test, feature = "runtime-probe"))]
 struct ProbeCommandReply;
 
+#[cfg(any(test, feature = "runtime-probe"))]
 impl ProbeCommandReply {
     fn handle(gen_tag: u32, data: &[u8]) {
         let Some(&packet_id) = data.first() else {
@@ -348,6 +368,7 @@ impl_error!(CommandError {
 });
 
 /// Result of waiting for a `COMM_PRINT` reply to a `COMM_TERMINAL_CMD` probe.
+#[cfg(any(test, feature = "runtime-probe"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalProbeOutcome {
     /// A non-echo `COMM_PRINT` reply started with the expected prefix.
@@ -359,6 +380,7 @@ pub enum TerminalProbeOutcome {
 }
 
 /// Patterns matched against non-echo `COMM_PRINT` replies during a branched terminal probe.
+#[cfg(any(test, feature = "runtime-probe"))]
 #[derive(Debug, Clone, Copy)]
 pub struct TerminalProbePatterns<'a> {
     /// Required line prefix (`starts_with`) for a primary match.
@@ -372,6 +394,7 @@ pub struct TerminalProbePatterns<'a> {
 }
 
 /// Result of waiting for a `COMM_PRINT` reply against branched probe patterns.
+#[cfg(any(test, feature = "runtime-probe"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalProbeBranchOutcome {
     /// A non-echo `COMM_PRINT` line matched `primary_prefix` (and `primary_contains`, if set).
@@ -608,7 +631,7 @@ impl Commands {
     /// Firmware's `commands_process_packet` discards a new `COMM_TERMINAL_CMD`
     /// when its command worker is busy; `Ok(())` only means the packet was
     /// passed to the firmware command processor. Callers needing confirmation
-    /// must use [`Commands::probe_terminal_prefix`].
+    /// can enable `runtime-probe` and use `Commands::probe_terminal_prefix`.
     pub fn try_submit_terminal_command(self, command: &[u8]) -> Result<(), CommandError> {
         let (mut packet, packet_len) = Self::build_terminal_packet(command)?;
         let packet_slice = packet
@@ -633,6 +656,7 @@ impl Commands {
     ///
     /// Firmware command echoes (`"-> ..."`) are ignored and do not count toward
     /// `Matched`, `Unmatched`, or `NoReply`.
+    #[cfg(any(test, feature = "runtime-probe"))]
     pub fn probe_terminal_prefix(
         self,
         threads: crate::FirmwareThreadControl,
@@ -662,6 +686,7 @@ impl Commands {
     ///
     /// Firmware command echoes (`"-> ..."`) are ignored and do not count toward
     /// `Primary`, `Secondary`, `Rejected`, `Unmatched`, or `NoReply`.
+    #[cfg(any(test, feature = "runtime-probe"))]
     pub fn probe_terminal_branch(
         self,
         threads: crate::FirmwareThreadControl,
@@ -713,6 +738,7 @@ impl Commands {
         )
     }
 
+    #[cfg(any(test, feature = "runtime-probe"))]
     #[allow(
         clippy::too_many_arguments,
         reason = "internal helper injects timer, send, sleep, and unregister hooks for unit tests"
@@ -985,6 +1011,11 @@ unsafe extern "C" fn reply<H: CommandReplyHandler>(data: *mut u8, len: u32) {
     H::reply(unsafe { core::slice::from_raw_parts(data, len) });
 }
 
+// Fire-and-forget terminal commands still need a registered reply function.
+#[cfg(not(any(test, feature = "runtime-probe")))]
+unsafe extern "C" fn probe_reply(_data: *mut u8, _len: u32) {}
+
+#[cfg(any(test, feature = "runtime-probe"))]
 #[inline(never)]
 unsafe extern "C" fn probe_reply(data: *mut u8, len: u32) {
     let token = current_reply_state();

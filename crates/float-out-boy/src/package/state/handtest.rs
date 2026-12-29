@@ -44,7 +44,8 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn commit_handtest_restore(
         &mut self,
-        loaded: &super::FloatOutBoyPersistedConfig,
+        config: &crate::config::FloatOutBoyConfigImage,
+        outcome: super::FloatOutBoyConfigLoadOutcome,
         now: vescpkg_rs::SystemInstant,
     ) -> bool {
         let ride_state = self.all_data_payloads.ride_state();
@@ -53,7 +54,7 @@ impl FloatOutBoyPackageState {
         {
             return false;
         }
-        self.begin_restore_persisted_config(loaded, now);
+        self.begin_restore_persisted_config(config, outcome, now);
         true
     }
 }

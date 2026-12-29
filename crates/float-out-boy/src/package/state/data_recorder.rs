@@ -156,7 +156,7 @@ impl FloatOutBoyPackageState {
                 &self.frequency_trackers.imu,
                 self.latency_tracker,
                 &self.remote_control,
-                &self.ride_modifiers,
+                self.atr,
             );
             let mut sample = [0_u8; SAMPLE_SIZE];
             sample[4] = flags;

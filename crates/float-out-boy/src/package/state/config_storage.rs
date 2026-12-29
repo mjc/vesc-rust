@@ -12,7 +12,10 @@ const DEFERRED_CONFIG_PERSISTENCE_DELAY: TickDuration = TickDuration::saturating
 
 #[derive(Debug, Default)]
 pub(super) struct DeferredConfigPersistence {
-    persistence: vescpkg_rs::DeferredPersistence<FloatOutBoyConfigImage>,
+    // Volatile tuning may change the live image before a save or retry.
+    // A newer request replaces this snapshot while the writer owns its copy.
+    requested: FloatOutBoyConfigImage,
+    persistence: vescpkg_rs::DeferredPersistence<()>,
 }
 
 impl DeferredConfigPersistence {
@@ -20,9 +23,26 @@ impl DeferredConfigPersistence {
         self.persistence.retry_failed();
     }
 
+    fn supersede(&mut self, image: &FloatOutBoyConfigImage) {
+        if self.persistence.is_writing() {
+            self.requested = *image;
+        }
+        self.persistence.supersede(());
+    }
+
+    fn begin_pending_into(&mut self, dst: &mut FloatOutBoyConfigImage) -> Option<WriteToken> {
+        match self.persistence.begin_pending() {
+            BeginWrite::Started { token, .. } => {
+                *dst = self.requested;
+                Some(token)
+            }
+            BeginWrite::Blocked(_) => None,
+        }
+    }
+
     fn begin_pending(&mut self) -> Option<(FloatOutBoyConfigImage, WriteToken)> {
         match self.persistence.begin_pending() {
-            BeginWrite::Started { value, token } => Some((value, token)),
+            BeginWrite::Started { token, .. } => Some((self.requested, token)),
             BeginWrite::Blocked(_) => None,
         }
     }
@@ -121,24 +141,46 @@ pub(super) fn float_out_boy_config_from_eeprom(
     FloatOutBoyConfigImage::from_serialized(&image[..FLOAT_OUT_BOY_CONFIG_LEN])
 }
 
-pub(in crate::package) type FloatOutBoyPersistedConfig =
-    vescpkg_rs::PersistedValue<FloatOutBoyConfigImage>;
-
 pub(in crate::package) enum PreparedConfigRestore {
     AcceptedWithoutRead,
     Read(ReadToken),
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn load_persisted_config_into(
+    effects: &FirmwareEffects,
+    slot: &mut FloatOutBoyConfigImage,
+) -> FloatOutBoyConfigLoadOutcome {
+    let mut image = [0_u8; FLOAT_OUT_BOY_EEPROM_LEN];
+    let outcome = if effects
+        .eeprom()
+        .read_bytes_at(vescpkg_rs::EepromWordOffset::from_index(0), &mut image)
+        .is_ok()
+    {
+        if slot
+            .parse_into_staging(&image[..FLOAT_OUT_BOY_CONFIG_LEN])
+            .is_some()
+        {
+            FloatOutBoyConfigLoadOutcome::Persisted
+        } else {
+            slot.reset_to_defaults_in_place();
+            FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage
+        }
+    } else {
+        slot.reset_to_defaults_in_place();
+        FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure
+    };
+    log_config_load_fallback(effects, outcome);
+    outcome
+}
+
+#[cfg(test)]
 pub(in crate::package) fn load_persisted_config(
     effects: &FirmwareEffects,
-) -> FloatOutBoyPersistedConfig {
-    let loaded = effects
-        .eeprom()
-        .read_validated_or_default::<FloatOutBoyConfigImage, FLOAT_OUT_BOY_EEPROM_LEN>(|image| {
-            FloatOutBoyConfigImage::from_serialized(&image[..FLOAT_OUT_BOY_CONFIG_LEN])
-        });
-    log_config_load_fallback(effects, loaded.outcome());
-    loaded
+) -> (FloatOutBoyConfigImage, FloatOutBoyConfigLoadOutcome) {
+    let mut slot = FloatOutBoyConfigImage::default();
+    let outcome = load_persisted_config_into(effects, &mut slot);
+    (slot, outcome)
 }
 
 pub(in crate::package) fn store_persisted_config(
@@ -165,9 +207,8 @@ impl FloatOutBoyPackageState {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn request_active_config_persistence(&mut self) {
-        self.deferred_config_persistence
-            .persistence
-            .request(self.active_config_image());
+        self.deferred_config_persistence.requested = self.active_config_image();
+        self.deferred_config_persistence.persistence.request(());
     }
 
     fn config_can_persist_now(&self, now: SystemInstant) -> bool {
@@ -197,16 +238,32 @@ impl FloatOutBoyPackageState {
         self.deferred_config_persistence.begin_pending()
     }
 
+    pub(in crate::package) fn can_begin_deferred_config_persistence(
+        &self,
+        now: SystemInstant,
+    ) -> bool {
+        self.deferred_config_persistence.persistence.has_pending()
+            && !self.deferred_config_persistence.persistence.is_busy()
+            && self.config_can_persist_now(now)
+    }
+
+    pub(in crate::package) fn begin_deferred_config_persistence_into(
+        &mut self,
+        now: SystemInstant,
+        dst: &mut FloatOutBoyConfigImage,
+    ) -> Option<WriteToken> {
+        if self.can_begin_deferred_config_persistence(now) {
+            self.deferred_config_persistence.begin_pending_into(dst)
+        } else {
+            None
+        }
+    }
+
     pub(in crate::package) fn begin_deferred_config_persistence(
         &mut self,
         now: SystemInstant,
     ) -> Option<(FloatOutBoyConfigImage, WriteToken)> {
-        if !self.deferred_config_persistence.persistence.has_pending()
-            || self.deferred_config_persistence.persistence.is_busy()
-        {
-            return None;
-        }
-        if self.config_can_persist_now(now) {
+        if self.can_begin_deferred_config_persistence(now) {
             self.deferred_config_persistence.begin_pending()
         } else {
             None
@@ -294,23 +351,28 @@ impl FloatOutBoyPackageState {
         self.reconfigure_main_loop_filters(self.frequency_trackers.main.filter_frequency());
     }
 
-    fn record_persisted_config(&mut self, loaded: &FloatOutBoyPersistedConfig) {
+    fn record_persisted_config(
+        &mut self,
+        config: &FloatOutBoyConfigImage,
+        outcome: FloatOutBoyConfigLoadOutcome,
+    ) {
         #[cfg(test)]
         {
-            self.diagnostics.config_load_outcome = loaded.outcome();
+            self.diagnostics.config_load_outcome = outcome;
         }
-        self.deferred_config_persistence
-            .persistence
-            .supersede(*loaded.value());
+        #[cfg(not(test))]
+        let _ = outcome;
+        self.deferred_config_persistence.supersede(config);
     }
 
     pub(in crate::package) fn begin_restore_persisted_config(
         &mut self,
-        loaded: &FloatOutBoyPersistedConfig,
+        config: &FloatOutBoyConfigImage,
+        outcome: FloatOutBoyConfigLoadOutcome,
         now: SystemInstant,
     ) {
-        self.apply_settings(loaded.value(), loaded.value().bms().monitoring_config());
-        self.record_persisted_config(loaded);
+        self.apply_settings(config, config.bms().monitoring_config());
+        self.record_persisted_config(config, outcome);
         self.refresh_idle_epoch(now);
     }
 
@@ -342,42 +404,38 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn apply_lock_from_persisted(
         &mut self,
-        loaded: &mut FloatOutBoyPersistedConfig,
+        config: &mut FloatOutBoyConfigImage,
+        outcome: FloatOutBoyConfigLoadOutcome,
         disabled: bool,
         now: SystemInstant,
     ) -> bool {
         if self.is_running() {
             return false;
         }
-        loaded
-            .value_mut()
-            .editor()
-            .set(Metadata::DISABLED_FIELD, disabled);
-        self.begin_restore_persisted_config(loaded, now);
+        config.editor().set(Metadata::DISABLED_FIELD, disabled);
+        self.begin_restore_persisted_config(config, outcome, now);
         true
     }
 
     pub(in crate::package) fn begin_startup_configure(
         &mut self,
-        local: &mut super::MainLoopLocalState,
-        fallback: Option<&FloatOutBoyPersistedConfig>,
+        fallback: Option<(&FloatOutBoyConfigImage, FloatOutBoyConfigLoadOutcome)>,
         now: SystemInstant,
     ) {
-        if let Some(loaded) = fallback {
-            self.serialized_config = *loaded.value();
+        if let Some((config, outcome)) = fallback {
+            self.serialized_config = *config;
             self.bms
                 .configure(self.serialized_config.bms().monitoring_config());
-            self.record_persisted_config(loaded);
+            self.record_persisted_config(config, outcome);
         } else {
             #[cfg(test)]
             {
                 self.diagnostics.config_load_outcome = FloatOutBoyConfigLoadOutcome::Persisted;
             }
             self.deferred_config_persistence
-                .persistence
-                .supersede(self.serialized_config);
+                .supersede(&self.serialized_config);
         }
-        self.initialize_time_epochs(local, now);
+        self.initialize_shared_time_epochs(now);
         self.reconfigure_active_config();
         super::config_runtime::apply_beeper_and_disabled(self);
     }
@@ -393,9 +451,10 @@ impl FloatOutBoyPackageState {
         local: &mut super::MainLoopLocalState,
         now: SystemInstant,
     ) {
-        let loaded = vescpkg_rs::test_support::with_firmware_effects(load_persisted_config);
-        self.serialized_config = *loaded.value();
-        self.record_persisted_config(&loaded);
+        let (config, outcome) =
+            vescpkg_rs::test_support::with_firmware_effects(load_persisted_config);
+        self.serialized_config = config;
+        self.record_persisted_config(&config, outcome);
         self.initialize_time_epochs(local, now);
     }
 

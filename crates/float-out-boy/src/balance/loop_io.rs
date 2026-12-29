@@ -85,14 +85,6 @@ pub(crate) struct LoopState {
     pub(crate) softstart_pid_limit: MotorCurrent,
 }
 
-impl LoopState {
-    /// Reset transient PID, booster, softstart, and filtered balance-current
-    /// state like upstream `reset_runtime_vars`.
-    pub(crate) fn reset_runtime(&mut self) {
-        *self = Self::default();
-    }
-}
-
 /// Result of one Float Out Boy RUNNING balance-current step before motor-frame
 /// sign selection and output EMA filtering.
 ///

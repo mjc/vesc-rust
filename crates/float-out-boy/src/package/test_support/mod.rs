@@ -73,11 +73,8 @@ pub(super) fn sample_all_data_payloads_with_ride_state(
     );
 
     RideData::new(
-        crate::balance::LoopState {
-            balance_current: MotorCurrent::new(Current::from_amps(9.0)),
-            booster_torque: crate::motor_torque::MotorTorque::from_newton_meters(4.0),
-            ..crate::balance::LoopState::default()
-        },
+        MotorCurrent::new(Current::from_amps(9.0)),
+        crate::motor_torque::MotorTorque::from_newton_meters(4.0),
         Angle::from_radians(1.2),
         Angle::from_radians(-0.5),
         Angle::from_radians(2.3),

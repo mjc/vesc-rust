@@ -87,8 +87,8 @@ fn refresh_imu_and_finish_flywheel_restore(
     let restore =
         state.refresh_imu_runtime_state(local, &firmware.telemetry(), &firmware.imu(), now);
     if restore {
-        let loaded = firmware.with_effects(load_persisted_config);
-        state.begin_restore_persisted_config(&loaded, now);
+        let (loaded, outcome) = firmware.with_effects(load_persisted_config);
+        state.begin_restore_persisted_config(&loaded, outcome, now);
         firmware.with_effects(migrate_legacy_firmware_imu_settings);
         state.alert_after_configure();
     }
@@ -546,7 +546,8 @@ fn flywheel_applies_duty_pushback_without_exposing_pushback_status() {
     firmware.set_imu_attitude(Angle::ZERO, Angle::from_degrees(80.0), Angle::ZERO);
     let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     let ready_payloads = state.all_data_payloads;
-    state.refresh_motor_runtime_state(&firmware.telemetry());
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
     state.all_data_payloads = ready_payloads;
     assert!(send_flywheel(
         &mut state,

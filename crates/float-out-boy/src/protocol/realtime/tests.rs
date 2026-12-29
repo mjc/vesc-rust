@@ -642,11 +642,8 @@ mod proptests {
                         .unwrap_or(FloatOutBoyBeepReason::None);
                     (
                         RideData::new(
-                            crate::balance::LoopState {
-                                balance_current: MotorCurrent::new(Current::from_amps(f[14])),
-                                booster_torque: MotorTorque::from_newton_meters(f[18]),
-                                ..crate::balance::LoopState::default()
-                            },
+                            MotorCurrent::new(Current::from_amps(f[14])),
+                            MotorTorque::from_newton_meters(f[18]),
                             Angle::from_radians(f[15]),
                             Angle::from_radians(f[16]),
                             Angle::from_radians(f[17]),

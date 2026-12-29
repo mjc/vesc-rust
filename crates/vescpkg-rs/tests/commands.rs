@@ -97,6 +97,17 @@ fn package_stop_releases_command_reply_state_before_next_registration() {
 }
 
 #[test]
+fn terminal_submission_releases_the_reply_slot_without_waiting() {
+    let firmware = FirmwareTest::new();
+    firmware.set_terminal_reply(b"ok\n");
+    let commands = firmware.commands();
+    commands.try_submit_terminal_command(b"status").unwrap();
+    let mut packet = [1_u8];
+    let _lease = commands.process::<Handler>(&mut packet).unwrap();
+}
+
+#[cfg(feature = "runtime-probe")]
+#[test]
 fn terminal_probe_uses_firmware_timer_budget_across_advance_us() {
     let firmware = FirmwareTest::new();
     firmware.set_terminal_reply(b"Coverage   : 42.0 % (10 updates, 0 aborts, rest qualified)\n");

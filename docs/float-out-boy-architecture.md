@@ -55,11 +55,11 @@ and returns the payload to the SDK for disposal.
 ```mermaid
 flowchart TD
     inputs["Footpads · controller · motor readings"] --> main["Main worker · 500 Hz target"]
-    main -->|engagement, faults, target angles| state["Shared package state"]
+    main -->|engagement, faults, target angles, ATR| state["Shared package state"]
     state -->|mode, targets, limits| imu["IMU callback"]
     sample["Acceleration · angular rate · period"] --> imu
     imu -->|attitude and balance current| state
-    state -->|filter and ride history| main
+    state -->|filter reconfigure flag| main
     imu --> motor["Motor output policy"]
     main -.->|IMU timeout| motor
     imu --> recorder["Recorder if due"]
@@ -74,10 +74,12 @@ IMU callbacks. Each takes the state lock independently. On ARM, read-only and
 mutable access both use the [same state lock](../crates/vescpkg-rs/src/runtime/mod.rs).
 The SDK protects the reply buffer separately.
 
-- [Main](../crates/float-out-boy/src/package/threads.rs) samples footpads and
+- [Main](../crates/float-out-boy/src/package/threads.rs) owns motor kinematics
+  and ride-modifier history in its worker state and samples footpads and
   motor telemetry before locking. Signed trip distance feeds reverse stop.
   Motor and MOSFET temperatures feed thermal protection. Those three readings
-  live for one tick. With physical input disabled, one acquisition
+  live for one tick. Main publishes smoothed motor speed, ATR outputs and
+  setpoints to shared state. With physical input disabled, one acquisition
   covers an ordinary tick. With UART or PPM selected, main releases the lock
   to sample that input. It checks the source and sample age again under the
   lock. Both paths honor recent app commands, read attitude and update ride
@@ -154,8 +156,10 @@ before engagement checks can pass. Ready can also accept a remote move.
 4. Traction control can zero the request. Otherwise the callback applies the
    orientation sign and smooths current. It passes the result directly to
    the [motor policy](../crates/float-out-boy/src/package/motor_control.rs).
-   Telemetry reads current and booster torque from the same balance loop
-   in [RideData](../crates/float-out-boy/src/package/state.rs).
+   Telemetry reads the published current and booster torque from
+   [RideData](../crates/float-out-boy/src/package/state.rs); private PID and
+   soft-start state stay in `FloatOutBoyPackageState` so app-data replies do
+   not copy them.
    A zero request commands zero current. With no request, the policy can
    still play a tone or apply the idle brake.
 
@@ -190,10 +194,12 @@ queuing a lighting update. Command 4 requests a save and command 5
 reloads stored settings.
 
 The [persistence code](../crates/float-out-boy/src/package/state/config_storage.rs)
-defers writes while Running. In Ready, more than a second must have passed
-since disengagement. Startup and Disabled allow immediate writes. A callback or main
-takes the pending image and a token, releases the lock for EEPROM I/O, then
-reports the result with the token so it cannot overwrite a newer request.
+keeps one requested image in shared state while the active writer owns its
+in-flight copy. It defers writes while Running. In Ready, more than a second
+must have passed since disengagement. Startup and Disabled allow immediate
+writes. A callback or main takes the pending image and a token, releases the
+lock for EEPROM I/O, then reports the result with the token so it cannot
+overwrite a newer request.
 
 ## Telemetry and recording
 

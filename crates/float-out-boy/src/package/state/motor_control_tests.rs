@@ -159,7 +159,8 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
         FloatOutBoyMode::Normal,
     ));
 
-    state.refresh_motor_runtime_state(&firmware.telemetry());
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
     assert!(state.apply_motor_control(
         &firmware.motor(),
         FloatOutBoyRunState::Ready,
@@ -168,7 +169,7 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
     ));
 
     let firmware = firmware.with_motor_erpm(50.0);
-    state.refresh_motor_runtime_state(&firmware.telemetry());
+    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
     assert!(state.apply_motor_control(
         &firmware.motor(),
         FloatOutBoyRunState::Ready,
@@ -185,7 +186,7 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
 
     // 200 ERPM telemetry smooths above 10 ERPM and refreshes the timer to hold parking duty.
     let firmware = firmware.with_motor_erpm(200.0);
-    state.refresh_motor_runtime_state(&firmware.telemetry());
+    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
     assert!(state.apply_motor_control(
         &firmware.motor(),
         FloatOutBoyRunState::Ready,

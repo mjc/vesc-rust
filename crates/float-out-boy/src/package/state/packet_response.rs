@@ -146,7 +146,7 @@ pub(in crate::package) fn legacy_realtime(
         (
             state.all_data_payloads,
             state.remote_control.input(),
-            state.ride_modifiers.atr_accel_diff(),
+            state.atr.accel_diff,
         )
     });
     reply
@@ -186,7 +186,7 @@ pub(in crate::package) fn realtime_data(
                 &state.frequency_trackers.imu,
                 state.latency_tracker,
                 &state.remote_control,
-                &state.ride_modifiers,
+                state.atr,
             ),
         )
     });

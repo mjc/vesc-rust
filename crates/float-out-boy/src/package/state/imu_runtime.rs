@@ -377,7 +377,7 @@ fn prepare_tick(
 
     let (imu_pitch, imu_roll, balance_pitch) =
         state.control_attitude(ride_state.mode(), imu.pitch, imu.roll);
-    state.ride_modifiers.aggregate_yaw(imu.yaw, elapsed);
+    local.ride_modifiers.aggregate_yaw(imu.yaw, elapsed);
     let (ride_state, darkride_alert) = local.darkride.refresh_state(
         ride_state,
         state.serialized_config.faults().darkride_enabled(),
@@ -788,7 +788,7 @@ fn advance_running_control(
     phase: &mut ControlTick,
     elapsed: VescSeconds,
 ) {
-    let acceleration = state.motor_kinematics.motion.average();
+    let acceleration = local.motor_kinematics.motion.average();
     let mut signals = protection_signals(state, local);
     if signals.battery_voltage < signals.high_voltage_threshold
         && !signals.bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE)
@@ -846,11 +846,11 @@ fn advance_running_control(
         elapsed,
     );
     let setpoints = if darkride.is_active() {
-        state
+        local
             .ride_modifiers
             .frozen_setpoints(board_setpoint, remote_setpoint)
     } else {
-        state.ride_modifiers.advance_elapsed(
+        local.ride_modifiers.advance_elapsed(
             &state.serialized_config,
             RideModifierInput {
                 base_setpoint: board_setpoint,
@@ -867,6 +867,7 @@ fn advance_running_control(
             elapsed,
         )
     };
+    state.atr = local.ride_modifiers.results();
     state.all_data_payloads.setpoints = setpoints;
 }
 
@@ -923,15 +924,16 @@ pub(super) fn refresh(
     if reset_runtime {
         // Upstream `reset_runtime_vars` clears control-loop history and seeds only
         // the board setpoint from the current balance pitch.
-        state.all_data_payloads.balance_loop.reset_runtime();
+        state.set_balance_loop(super::LoopState::default());
         local
             .reverse_stop
             .reset(telemetry.signed_trip_distance.distance());
-        state.motor_kinematics.motion.reset_acceleration();
+        local.motor_kinematics.motion.reset_acceleration();
         state.motor_current_filter.reset();
         state.traction_control = false;
         state.remote_control.reset_runtime_vars();
-        state.ride_modifiers.reset();
+        local.ride_modifiers.reset();
+        state.atr = local.ride_modifiers.results();
         let balance_pitch = phase.balance_pitch;
         local.runtime_board_setpoint = balance_pitch;
         state.all_data_payloads.setpoints =

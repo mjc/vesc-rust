@@ -190,13 +190,14 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
     );
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(1.2)));
-    state.all_data_payloads.balance_loop.pid.integral_torque = state
+    state.pid.integral_torque = state
         .motor_torque_constant()
         .torque_from_motor_current(MotorCurrent::new(Current::from_amps(8.0)));
-    state.all_data_payloads.balance_loop.pid.kp_brake_scale = PidScale::new(0.2);
-    state.all_data_payloads.balance_loop.pid.kp2_brake_scale = PidScale::new(0.3);
-    state.all_data_payloads.balance_loop.pid.kp_accel_scale = PidScale::new(0.4);
-    state.all_data_payloads.balance_loop.pid.kp2_accel_scale = PidScale::new(0.5);
+    state.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
+    state.pid.kp_brake_scale = PidScale::new(0.2);
+    state.pid.kp2_brake_scale = PidScale::new(0.3);
+    state.pid.kp_accel_scale = PidScale::new(0.4);
+    state.pid.kp2_accel_scale = PidScale::new(0.5);
 
     tick(&mut state, &telemetry, app_data.as_ticks());
 
@@ -213,29 +214,7 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
     // `third_party/float-out-boy/src/main.c:249-252`.
     assert_f32_eq!(payloads.balance_current().current().as_amps(), 0.0);
     assert_f32_eq!(payloads.booster_torque().as_newton_meters(), 0.0);
-    assert_eq!(
-        state
-            .motor_torque_constant()
-            .motor_current_from_torque(state.all_data_payloads.balance_loop.pid.integral_torque)
-            .current(),
-        Current::ZERO
-    );
-    assert_eq!(
-        state.all_data_payloads.balance_loop.pid.kp_brake_scale,
-        PidScale::new(1.0)
-    );
-    assert_eq!(
-        state.all_data_payloads.balance_loop.pid.kp2_brake_scale,
-        PidScale::new(1.0)
-    );
-    assert_eq!(
-        state.all_data_payloads.balance_loop.pid.kp_accel_scale,
-        PidScale::new(1.0)
-    );
-    assert_eq!(
-        state.all_data_payloads.balance_loop.pid.kp2_accel_scale,
-        PidScale::new(1.0)
-    );
+    assert_eq!(state.balance_loop(), crate::balance::LoopState::default());
     let expected_startup_setpoint = Angle::from_radians(1.2).as_degrees();
     assert!((payloads.setpoints().board().as_degrees() - expected_startup_setpoint).abs() < 0.0001);
     for setpoint in [
@@ -341,15 +320,17 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     let mut state =
         FloatOutBoyPackageState::new(payloads.with_balance_pitch(Angle::from_radians(0.05)));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
-    state.all_data_payloads.balance_loop.pid.integral_torque = state
+    state.pid.integral_torque = state
         .motor_torque_constant()
         .torque_from_motor_current(MotorCurrent::new(Current::from_amps(8.0)));
-    state.all_data_payloads.balance_loop.pid.kp_brake_scale = PidScale::new(0.2);
-    state.all_data_payloads.balance_loop.pid.kp2_brake_scale = PidScale::new(0.3);
-    state.all_data_payloads.balance_loop.pid.kp_accel_scale = PidScale::new(0.4);
-    state.all_data_payloads.balance_loop.pid.kp2_accel_scale = PidScale::new(0.5);
+    state.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
+    state.pid.kp_brake_scale = PidScale::new(0.2);
+    state.pid.kp2_brake_scale = PidScale::new(0.3);
+    state.pid.kp_accel_scale = PidScale::new(0.4);
+    state.pid.kp2_accel_scale = PidScale::new(0.5);
 
-    tick(&mut state, &telemetry, app_data.as_ticks());
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     let ride_state = payloads.ride_state();
@@ -374,31 +355,9 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     ] {
         assert_f32_eq!(setpoint.as_degrees(), 0.0);
     }
+    assert_eq!(state.balance_loop(), crate::balance::LoopState::default());
     assert_eq!(
-        state
-            .motor_torque_constant()
-            .motor_current_from_torque(state.all_data_payloads.balance_loop.pid.integral_torque)
-            .current(),
-        Current::ZERO
-    );
-    assert_eq!(
-        state.all_data_payloads.balance_loop.pid.kp_brake_scale,
-        PidScale::new(1.0)
-    );
-    assert_eq!(
-        state.all_data_payloads.balance_loop.pid.kp2_brake_scale,
-        PidScale::new(1.0)
-    );
-    assert_eq!(
-        state.all_data_payloads.balance_loop.pid.kp_accel_scale,
-        PidScale::new(1.0)
-    );
-    assert_eq!(
-        state.all_data_payloads.balance_loop.pid.kp2_accel_scale,
-        PidScale::new(1.0)
-    );
-    assert_eq!(
-        state.motor_kinematics.motion.average(),
+        local.motor_kinematics.motion.average(),
         vescpkg_rs::RpmPerSecond::ZERO
     );
     assert_eq!(
@@ -1311,9 +1270,9 @@ fn set_protective_ride_state(
     };
 }
 
-fn settle_motor_acceleration(state: &mut FloatOutBoyPackageState, motor_erpm: Rpm) {
+fn settle_motor_acceleration(local: &mut super::MainLoopLocalState, motor_erpm: Rpm) {
     for _ in 0..255 {
-        state
+        local
             .motor_kinematics
             .motion
             .record(motor_erpm, VescSeconds::from_seconds(1.0 / 720.0));
@@ -1810,9 +1769,9 @@ fn running_wheelslip_refreshes_timer_and_zeros_target_above_max_duty_like_float_
         FloatOutBoySetpointAdjustment::PushbackDuty,
         FloatOutBoyWheelSlipState::Detected,
     );
-    settle_motor_acceleration(&mut state, Rpm::from_revolutions_per_minute(1_000.0));
     state.traction_control = true;
     let mut local = super::MainLoopLocalState::for_state(&state);
+    settle_motor_acceleration(&mut local, Rpm::from_revolutions_per_minute(1_000.0));
     local.wheelslip_ticks = SystemInstant::from_ticks(1);
     let now = SystemInstant::from_ticks(5_000);
 
@@ -1845,8 +1804,8 @@ fn running_wheelslip_exit_uses_strict_timer_and_raw_duty_thresholds_like_float_o
         FloatOutBoySetpointAdjustment::None,
         FloatOutBoyWheelSlipState::Detected,
     );
-    settle_motor_acceleration(&mut state, Rpm::from_revolutions_per_minute(1_000.0));
     let mut local = super::MainLoopLocalState::for_state(&state);
+    settle_motor_acceleration(&mut local, Rpm::from_revolutions_per_minute(1_000.0));
     local.wheelslip_ticks = SystemInstant::from_ticks(0);
 
     tick_running_protective_pushback_with(
@@ -1884,8 +1843,8 @@ fn running_wheelslip_exit_uses_strict_timer_and_raw_duty_thresholds_like_float_o
         FloatOutBoySetpointAdjustment::None,
         FloatOutBoyWheelSlipState::Detected,
     );
-    settle_motor_acceleration(&mut state, Rpm::from_revolutions_per_minute(1_000.0));
     let mut local = super::MainLoopLocalState::for_state(&state);
+    settle_motor_acceleration(&mut local, Rpm::from_revolutions_per_minute(1_000.0));
     local.wheelslip_ticks = SystemInstant::from_ticks(0);
 
     tick_running_protective_pushback_with(
@@ -2085,16 +2044,17 @@ fn running_traction_loss_clears_pushback_and_enables_wheelslip() {
         FloatOutBoySetpointAdjustment::PushbackDuty,
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
-    state.motor_kinematics.motion.reset_acceleration();
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    local.motor_kinematics.motion.reset_acceleration();
     // Single step from 0 to 3000 ERPM at 500 Hz yields > 10_000 ERPM/s average acceleration.
     for _ in 0..40 {
-        state.motor_kinematics.motion.record(
+        local.motor_kinematics.motion.record(
             Rpm::from_revolutions_per_minute(0.0),
             VescSeconds::from_seconds(0.002),
         );
     }
 
-    tick_running_protective_pushback(&mut state, &telemetry, now);
+    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.wheelslip(), FloatOutBoyWheelSlipState::Detected);
@@ -2792,18 +2752,21 @@ fn engage_reset_preserves_configured_ride_modifier_filters() {
 #[test]
 fn running_config_write_preserves_motor_kinematics_acceleration_history() {
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    state.motor_kinematics.motion.record(
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    local.configure_if_needed(&mut state);
+    local.motor_kinematics.motion.record(
         Rpm::from_revolutions_per_minute(1_500.0),
         VescSeconds::from_seconds(0.002),
     );
-    let before = state.motor_kinematics.motion.average();
+    let before = local.motor_kinematics.motion.average();
     assert_ne!(before, vescpkg_rs::RpmPerSecond::ZERO);
 
     edit_config(&mut state, |config| {
         assert!(config.set(crate::config::FloatOutBoyConfigImage::LEDS_ON_FIELD, false));
     });
+    local.configure_if_needed(&mut state);
 
-    assert_eq!(state.motor_kinematics.motion.average(), before);
+    assert_eq!(local.motor_kinematics.motion.average(), before);
 }
 
 #[test]

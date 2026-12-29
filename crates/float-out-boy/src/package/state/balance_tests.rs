@@ -14,7 +14,7 @@ use vescpkg_rs::*;
 
 fn integral_current_amps(state: &FloatOutBoyPackageState) -> f32 {
     REFLOAT_COMPAT_TORQUE_CONSTANT
-        .current_from_torque(state.all_data_payloads.balance_loop.pid.integral_torque)
+        .current_from_torque(state.pid.integral_torque)
         .as_amps()
 }
 
@@ -52,8 +52,8 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
     assert!(firmware.with_effects(|effects| {
         crate::package::state::store_persisted_config(effects, &seeded)
     }));
-    let loaded = firmware.with_effects(crate::package::state::load_persisted_config);
-    state.begin_restore_persisted_config(&loaded, SystemInstant::from_ticks(1));
+    let (loaded, outcome) = firmware.with_effects(crate::package::state::load_persisted_config);
+    state.begin_restore_persisted_config(&loaded, outcome, SystemInstant::from_ticks(1));
     assert_eq!(
         state.active_balance_loop_config,
         seeded.balance_loop_config()
@@ -575,11 +575,11 @@ fn darkride_balance_fixture(
         MotorCurrentLimit::new(Current::from_amps(limits.0)),
         MotorCurrentLimit::new(Current::from_amps(limits.1)),
     );
-    state.all_data_payloads.balance_loop = crate::balance::LoopState {
+    state.set_balance_loop(crate::balance::LoopState {
         balance_current: MotorCurrent::new(Current::from_amps(seeded_balance_amps)),
         softstart_pid_limit: MotorCurrent::new(Current::from_amps(100.0)),
         ..crate::balance::LoopState::default()
-    };
+    });
     state
 }
 

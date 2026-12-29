@@ -190,6 +190,20 @@ pub(super) struct RideModifierState {
     turn: TurnTiltState,
 }
 
+/// Only these ATR outputs leave the main worker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AtrReadings {
+    pub(super) accel_diff: f32,
+    pub(super) speed_boost: f32,
+    pub(super) transition_boost: crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost,
+}
+
+impl Default for AtrReadings {
+    fn default() -> Self {
+        RideModifierState::default().results()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RideModifierInput {
     pub(super) base_setpoint: Angle,
@@ -209,6 +223,13 @@ impl RideModifierInput {
 }
 
 impl RideModifierState {
+    pub(super) const fn results(&self) -> AtrReadings {
+        AtrReadings {
+            accel_diff: self.atr_accel_diff(),
+            speed_boost: self.atr_speed_boost(),
+            transition_boost: self.atr_transition_boost(),
+        }
+    }
     pub(super) const fn atr_transition_boost(
         &self,
     ) -> crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost {
@@ -535,11 +556,11 @@ impl RideModifierState {
             .configure(filter.with_off_speed(off_speed), frequency);
     }
 
-    pub(super) const fn atr_accel_diff(self) -> f32 {
+    pub(super) const fn atr_accel_diff(&self) -> f32 {
         self.atr.accel_diff
     }
 
-    pub(super) const fn atr_speed_boost(self) -> f32 {
+    pub(super) const fn atr_speed_boost(&self) -> f32 {
         self.atr.speed_boost
     }
 }
