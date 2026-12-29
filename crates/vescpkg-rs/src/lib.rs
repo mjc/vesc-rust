@@ -150,6 +150,9 @@ pub mod nvm;
 pub mod packet;
 pub mod plot;
 pub mod pwm;
+/// Allocation-free overwriting FIFO byte ring buffer.
+pub mod ring;
+pub use ring::ByteRingBuffer;
 pub mod runtime;
 pub mod sample_rate_tracker;
 pub mod settings;
