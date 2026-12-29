@@ -1,7 +1,8 @@
 //! Exhaustive domain verification for division-free fixed-point helpers.
 
 use vescpkg_rs_units::{
-    div_rem_u16_by_10, div_u16_by_10, percent_floor_from_permille, scale_u8_by_tenths,
+    div_rem_permille_by_10, div_rem_u16_by_10, div_u16_by_10, div_u32_by_10_000,
+    percent_floor_from_permille, percent_to_u8, scale_u8_by_tenths,
 };
 
 #[test]
@@ -66,4 +67,55 @@ fn helpers_evaluate_in_const_context() {
     assert_eq!(PCT_MAX, 100);
     assert_eq!(PCT_SAT, 100);
     assert_eq!(SCALED, 178);
+}
+
+#[test]
+fn div_rem_permille_by_10_is_exact_and_clamps_for_all_u16() {
+    for permille in u16::MIN..=u16::MAX {
+        let clamped = permille.min(1_000);
+        let (pct, rem) = div_rem_permille_by_10(permille);
+        assert_eq!(u16::from(pct), clamped / 10, "permille={permille}");
+        assert_eq!(u16::from(rem), clamped % 10, "permille={permille}");
+        assert!(rem < 10);
+    }
+}
+
+#[test]
+fn percent_to_u8_is_exact_and_clamps_for_all_u8() {
+    for percent in u8::MIN..=u8::MAX {
+        let expected = (u16::from(percent.min(100)) * 255) / 100;
+        assert_eq!(
+            u16::from(percent_to_u8(percent)),
+            expected,
+            "percent={percent}"
+        );
+    }
+}
+
+#[test]
+fn div_u32_by_10_000_matches_reference_across_boundaries() {
+    for value in (0_u32..=200_000).chain([
+        999_999,
+        1_000_000,
+        1_000_001,
+        9_999_999,
+        10_000_000,
+        10_000_001,
+        99_999_999,
+        100_000_000,
+        1_000_000_000,
+        i32::MAX as u32,
+        u32::MAX - 10_000,
+        u32::MAX - 9_999,
+        u32::MAX - 1,
+        u32::MAX,
+    ]) {
+        assert_eq!(div_u32_by_10_000(value), value / 10_000, "value={value}");
+    }
+    for q in (1_u32..=429_496).step_by(97) {
+        let base = q * 10_000;
+        assert_eq!(div_u32_by_10_000(base - 1), q - 1);
+        assert_eq!(div_u32_by_10_000(base), q);
+        assert_eq!(div_u32_by_10_000(base + 9_999), q);
+    }
 }

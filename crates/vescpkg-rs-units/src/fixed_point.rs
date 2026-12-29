@@ -34,6 +34,22 @@ const TENTH_Q16: u32 = 6_554;
 const Q16_SHIFT: u32 = 16;
 const TENTHS_FULL: u8 = 10;
 
+/// Magic multiplier for exact `floor(percent * 255 / 100)` on `0..=100`.
+///
+/// Verified exhaustively over all `percent` in `0..=100` (`0 -> 0`, `1 -> 2`,
+/// `50 -> 127`, `99 -> 252`, `100 -> 255`).
+const PERCENT_TO_U8_MUL: u32 = 5_223;
+const PERCENT_TO_U8_SHIFT: u32 = 11;
+const PERCENT_FULL: u8 = 100;
+
+/// Magic multiplier for exact `floor(value / 10_000)` on all `u32` inputs.
+///
+/// Since `10_000 * 3_518_437_209 = 2^45 + 1_168`, for any `v = 10_000q + r` with
+/// `q <= 429_496` and `r <= 9_999`, the error satisfies
+/// `q * 1_168 + r * 3_518_437_209 = 35_181_355_320_331 < 2^45`.
+const DIV_BY_10_000_U32_MUL: u64 = 3_518_437_209;
+const DIV_BY_10_000_U32_SHIFT: u32 = 45;
+
 /// Compute exact `floor(value / 10)` for every `value` in `0..=u16::MAX`.
 ///
 /// # Examples
@@ -137,4 +153,88 @@ pub const fn scale_u8_by_tenths(value: u8, tenths: u8) -> u8 {
     let scaled = wide_value.wrapping_mul(wide_tenths).wrapping_mul(TENTH_Q16) >> Q16_SHIFT;
     let [result, _, _, _] = scaled.to_le_bytes();
     result
+}
+
+/// Split a clamped permille value (`0..=1_000`) into `(percent, remainder)` using
+/// the compact 8-bit `* 205 >> 11` multiplier (no Thumb-1 literal-pool load).
+///
+/// Inputs above `1_000` clamp to `1_000`, returning `(100, 0)`.
+///
+/// # Examples
+///
+/// ```
+/// use vescpkg_rs_units::div_rem_permille_by_10;
+///
+/// assert_eq!(div_rem_permille_by_10(0), (0, 0));
+/// assert_eq!(div_rem_permille_by_10(759), (75, 9));
+/// assert_eq!(div_rem_permille_by_10(1_000), (100, 0));
+/// assert_eq!(div_rem_permille_by_10(1_500), (100, 0));
+/// ```
+#[inline]
+#[must_use]
+pub const fn div_rem_permille_by_10(permille: u16) -> (u8, u8) {
+    let clamped = if permille > PERMILLE_FULL {
+        PERMILLE_FULL
+    } else {
+        permille
+    };
+    let percent = percent_floor_from_permille(clamped);
+    let [p_lo, p_hi] = clamped
+        .wrapping_sub(u16::from_le_bytes([percent, 0]).wrapping_mul(10))
+        .to_le_bytes();
+    let _ = p_hi;
+    (percent, p_lo)
+}
+
+/// Map a whole percentage (`0..=100`) to `0..=255`, rounded down and clamped.
+///
+/// Exact `floor(min(percent, 100) * 255 / 100)` via `* 5_223 >> 11`.
+/// Inputs above `100` saturate to `255`.
+///
+/// # Examples
+///
+/// ```
+/// use vescpkg_rs_units::percent_to_u8;
+///
+/// assert_eq!(percent_to_u8(0), 0);
+/// assert_eq!(percent_to_u8(50), 127);
+/// assert_eq!(percent_to_u8(100), 255);
+/// assert_eq!(percent_to_u8(150), 255);
+/// ```
+#[inline]
+#[must_use]
+pub const fn percent_to_u8(percent: u8) -> u8 {
+    let clamped = if percent > PERCENT_FULL {
+        PERCENT_FULL
+    } else {
+        percent
+    };
+    let wide = u32::from_le_bytes([clamped, 0, 0, 0]);
+    let [result, _, _, _] =
+        (wide.wrapping_mul(PERCENT_TO_U8_MUL) >> PERCENT_TO_U8_SHIFT).to_le_bytes();
+    result
+}
+
+/// Compute exact `floor(value / 10_000)` for every `value` in `0..=u32::MAX`.
+///
+/// Avoids hardware/software division routines via a proven 45-bit multiply-shift.
+///
+/// # Examples
+///
+/// ```
+/// use vescpkg_rs_units::div_u32_by_10_000;
+///
+/// assert_eq!(div_u32_by_10_000(0), 0);
+/// assert_eq!(div_u32_by_10_000(9_999), 0);
+/// assert_eq!(div_u32_by_10_000(10_000), 1);
+/// assert_eq!(div_u32_by_10_000(u32::MAX), 429_496);
+/// ```
+#[inline]
+#[must_use]
+pub const fn div_u32_by_10_000(value: u32) -> u32 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    let wide = u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0]);
+    let [q0, q1, q2, q3, _, _, _, _] =
+        (wide.wrapping_mul(DIV_BY_10_000_U32_MUL) >> DIV_BY_10_000_U32_SHIFT).to_le_bytes();
+    u32::from_le_bytes([q0, q1, q2, q3])
 }

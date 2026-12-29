@@ -115,7 +115,8 @@ pub use electrical::{
     Voltage,
 };
 pub use fixed_point::{
-    div_rem_u16_by_10, div_u16_by_10, percent_floor_from_permille, scale_u8_by_tenths,
+    div_rem_permille_by_10, div_rem_u16_by_10, div_u16_by_10, div_u32_by_10_000,
+    percent_floor_from_permille, percent_to_u8, scale_u8_by_tenths,
 };
 pub use gnss::{GnssCoordinateError, Height, Latitude, Longitude};
 pub use motion::{
