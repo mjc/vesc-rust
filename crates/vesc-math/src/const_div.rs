@@ -55,7 +55,8 @@ impl<const MAX: u32> BoundedU32<MAX> {
     }
 
     /// Compute exact `floor(self * NUM / DEN)` with a compile-time-proven single `u32` multiply-shift
-    /// when available, or an exact wider fallback otherwise.
+    /// when available, falling back to `u64` on non-M0 targets or pure-32-bit `div_const_u32` on
+    /// Cortex-M0 (compile error on M0 if `MAX * NUM` exceeds `u32::MAX`).
     #[inline]
     #[must_use]
     pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32>(self) -> u32 {
@@ -63,7 +64,9 @@ impl<const MAX: u32> BoundedU32<MAX> {
     }
 
     /// Compute exact half-up `floor((self * NUM + DEN / 2) / DEN)` with a compile-time-proven
-    /// single `u32` multiply-shift when available, or an exact wider fallback otherwise.
+    /// single `u32` multiply-shift when available, falling back to `u64` on non-M0 targets or
+    /// pure-32-bit `div_const_u32` on Cortex-M0 (compile error on M0 if `MAX * NUM + DEN / 2`
+    /// exceeds `u32::MAX`).
     #[inline]
     #[must_use]
     pub const fn scale_ratio_round<const NUM: u32, const DEN: u32>(self) -> u32 {
@@ -892,7 +895,9 @@ const fn scale_ratio_round_inner<const NUM: u32, const DEN: u32, const MAX_IN: u
 }
 
 /// Compute exact `floor(min(value, MAX_IN) * NUM / DEN)` using a compile-time-proven
-/// single `u32` multiply-shift when available, or an exact wider fallback otherwise.
+/// single `u32` multiply-shift when available, falling back to `u64` on non-M0 targets
+/// or pure-32-bit `div_const_u32` on Cortex-M0 (compile error on M0 if `MAX_IN * NUM`
+/// exceeds `u32::MAX`).
 ///
 /// Zero denominators are rejected at compile time:
 ///
@@ -920,8 +925,9 @@ pub const fn scale_ratio_floor<const NUM: u32, const DEN: u32, const MAX_IN: u32
 }
 
 /// Compute exact half-up `floor((min(value, MAX_IN) * NUM + DEN / 2) / DEN)` using a
-/// compile-time-proven single `u32` multiply-shift when available, or an exact wider
-/// fallback otherwise.
+/// compile-time-proven single `u32` multiply-shift when available, falling back to `u64`
+/// on non-M0 targets or pure-32-bit `div_const_u32` on Cortex-M0 (compile error on M0 if
+/// `MAX_IN * NUM + DEN / 2` exceeds `u32::MAX`).
 ///
 /// Zero denominators are rejected at compile time:
 ///
