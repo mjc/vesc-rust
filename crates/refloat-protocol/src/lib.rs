@@ -3,11 +3,11 @@
 //! Covers Refloat's canonical command IDs, state enums, packed 32-bit state
 //! flags, package info (`COMMAND_INFO = 0`), lights/alerts control
 //! (`COMMAND_LIGHTS_CONTROL = 20`, `COMMAND_ALERTS_CONTROL = 36`), external
-//! Light Control Module (`COMMAND_LCM_* = 24..=28`; `COMMAND_LCM_GET_BATTERY = 29`
-//! has an ID only until its wire layout is verified), charging notification
-//! (`COMMAND_CHARGING_STATE = 28`), and bitmask realtime telemetry headers
-//! (`COMMAND_REALTIME_DATA = 33`, keeping scalar field payloads opaque until
-//! verified), matching `lukash/refloat`.
+//! Light Control Module (`COMMAND_LCM_* = 24..=29`), charging notification
+//! (`COMMAND_CHARGING_STATE = 28`), and bitmask realtime telemetry
+//! (`COMMAND_REALTIME_DATA = 33`, decoding verified scalar, energy, and GNSS
+//! bits while failing closed on unverified reserved bits), matching
+//! `lukash/refloat`.
 //!
 //! All modules are `#![no_std]`, `#![forbid(unsafe_code)]`, and zero-allocation,
 //! so the same crate runs identically on 16 KiB Cortex-M0 LCM firmware,
@@ -85,13 +85,17 @@ pub use info::{
 };
 pub use lcm::{
     CHARGING_STATE_FRAME_LEN, CHARGING_STATE_HEADER, CHARGING_STATE_MAGIC, ChargingState,
-    Decivolts, LCM_POLL_APP_HEADER, LCM_POLL_HEADER, LcmBrightness, LcmDeviceInfo, LcmExtension,
-    LcmFlags, LcmLightCtrl, LcmLightInfo, LcmMotion, LcmPollReply, LcmPollTelemetry, LcmSample,
+    Decivolts, LCM_DEVICE_INFO_APP_HEADER, LCM_DEVICE_INFO_HEADER, LCM_GET_BATTERY_APP_HEADER,
+    LCM_GET_BATTERY_HEADER, LCM_LIGHT_INFO_APP_HEADER, LCM_LIGHT_INFO_HEADER, LCM_POLL_APP_HEADER,
+    LCM_POLL_HEADER, LcmBrightness, LcmDeviceInfo, LcmExtension, LcmFlags, LcmGetBattery,
+    LcmLightCtrl, LcmLightInfo, LcmMotion, LcmPollReply, LcmPollTelemetry, LcmSample,
     MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, MAX_LCM_POLL_FRAME, POLL_FRAME_OVERHEAD, Percent,
     PitchDegrees, Relay, decode_charging_state_body, decode_lcm_poll_app_data,
     decode_lcm_poll_body, decode_lcm_poll_payload, encode_charging_state_frame,
-    encode_lcm_poll_app_data, encode_lcm_poll_frame, encode_lcm_poll_reply,
-    encode_lcm_poll_reply_frame_into, encode_lcm_poll_request_frame_into, write_lcm_poll_frame,
+    encode_lcm_device_info_app_data, encode_lcm_get_battery_app_data,
+    encode_lcm_light_info_app_data, encode_lcm_poll_app_data, encode_lcm_poll_frame,
+    encode_lcm_poll_reply, encode_lcm_poll_reply_frame_into, encode_lcm_poll_request_frame_into,
+    write_lcm_poll_frame,
 };
 pub use realtime::{
     REALTIME_REQUEST_LEN, RealtimeHeader, RealtimeRequest, RtControlFlags, RtExtraFlags, RtMask1,
@@ -239,13 +243,13 @@ vesc_protocol::wire_enum! {
         LcmDeviceInfo = 27,
         /// External LCM charger status notification (`COMMAND_CHARGING_STATE = 28`).
         ChargingState = 28,
-        /// External LCM battery query (`COMMAND_LCM_GET_BATTERY = 29`; codec incomplete until payload layout is verified).
+        /// External LCM battery query (`COMMAND_LCM_GET_BATTERY = 29`).
         LcmGetBattery = 29,
         /// Internal dynamic realtime telemetry (`COMMAND_REALTIME_DATA_INTERNAL = 31`).
         RealtimeDataInternal = 31,
         /// Internal dynamic realtime field ID discovery (`COMMAND_REALTIME_DATA_INTERNAL_IDS = 32`).
         RealtimeDataInternalIds = 32,
-        /// Public bitmask realtime telemetry (`COMMAND_REALTIME_DATA = 33`; header codec only until scalar layouts are verified).
+        /// Public bitmask realtime telemetry (`COMMAND_REALTIME_DATA = 33`).
         RealtimeData = 33,
         /// Active alert list (`COMMAND_ALERTS_LIST = 35`).
         AlertsList = 35,
