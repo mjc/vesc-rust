@@ -11,7 +11,6 @@ use crate::const_div::{
 
 const PERMILLE_FULL: u16 = 1_000;
 const TENTHS_FULL: u8 = 10;
-const PERCENT_FULL: u8 = 100;
 
 /// Compute exact `floor(value / 10)` for every `value` in `0..=u16::MAX`.
 ///
@@ -63,12 +62,7 @@ pub const fn div_rem_u16_by_10(value: u16) -> (u16, u8) {
 #[inline]
 #[must_use]
 pub const fn percent_floor_from_permille(permille: u16) -> u8 {
-    let clamped = if permille > PERMILLE_FULL {
-        PERMILLE_FULL
-    } else {
-        permille
-    };
-    let [lo, hi] = clamped.to_le_bytes();
+    let [lo, hi] = permille.to_le_bytes();
     let pct = scale_ratio_floor::<1, 10, 1_000>(u32::from_le_bytes([lo, hi, 0, 0]));
     pct.to_le_bytes()[0]
 }
@@ -137,12 +131,7 @@ pub const fn div_rem_permille_by_10(permille: u16) -> (u8, u8) {
 #[inline]
 #[must_use]
 pub const fn percent_to_u8(percent: u8) -> u8 {
-    let clamped = if percent > PERCENT_FULL {
-        PERCENT_FULL
-    } else {
-        percent
-    };
-    let result = scale_ratio_floor::<255, 100, 100>(u32::from_le_bytes([clamped, 0, 0, 0]));
+    let result = scale_ratio_floor::<255, 100, 100>(u32::from_le_bytes([percent, 0, 0, 0]));
     result.to_le_bytes()[0]
 }
 

@@ -96,7 +96,8 @@ extern crate std;
 
 mod macros;
 pub(crate) use macros::{
-    bounded_unit, scalar_int_unit, scalar_unit, scalar_unit_f64, scalar_unit_f64_ops,
+    bounded_unit, scalar_int_unit, scalar_signed_int_unit, scalar_unit, scalar_unit_f64,
+    scalar_unit_f64_ops,
 };
 
 pub mod battery;
@@ -114,12 +115,14 @@ pub mod time;
 
 pub use battery::{Charge, DistancePerEnergy, Energy, EnergyPerDistance};
 pub use const_div::{
-    BoundedU32, By, DivConst, div_const_u8, div_const_u16, div_const_u32, div_rem_const_u16,
-    scale_ratio_floor, scale_ratio_round,
+    BoundedU32, By, DivConst, div_ceil_const_u8, div_ceil_const_u16, div_ceil_const_u32,
+    div_const_u8, div_const_u16, div_const_u32, div_rem_const_u8, div_rem_const_u16,
+    div_rem_const_u32, rem_const_u8, rem_const_u16, rem_const_u32, scale_ratio_floor,
+    scale_ratio_round,
 };
 pub use electrical::{
-    CentiampCurrent, Current, DeciampCurrent, DecivoltVoltage, FluxLinkage, Inductance,
-    MagneticFluxDensity, MilliohmResistance, Power, Resistance, Voltage,
+    BoundedCentiampCurrent, CentiampCurrent, Current, DeciampCurrent, DecivoltVoltage, FluxLinkage,
+    Inductance, MagneticFluxDensity, MilliohmResistance, Power, Resistance, Voltage,
 };
 pub use fixed_point::{
     div_rem_permille_by_10, div_rem_u16_by_10, div_u8_by_3, div_u16_by_10, div_u32_by_10_000,
@@ -138,13 +141,14 @@ pub use time::{
 /// Common package-author imports for typed unit calculations.
 pub mod prelude {
     pub use crate::{
-        Acceleration, AccelerationG, Angle, AngularVelocity, BoundedUnitError, Charge, Current,
-        DeciampCurrent, Distance, DistancePerEnergy, Energy, EnergyPerDistance, Finite,
+        Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent, BoundedU32,
+        BoundedUnitError, By, CentiampCurrent, Charge, Current, DeciampCurrent, DecivoltVoltage,
+        Distance, DistancePerEnergy, DivConst, Energy, EnergyPerDistance, Finite,
         FiniteScalarValue, FluxLinkage, Frequency, Height, Inductance, Latitude, Longitude,
-        MagneticFluxDensity, NonFiniteValueError, Percent, Power, PropulsionGain,
-        PropulsionGainError, Ratio, Resistance, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2,
-        SYSTEM_TICK_RATE_HZ, SampleRate, SignedRatio, Speed, SystemInstant, TachometerSteps,
-        Temperature, TickDuration, Torque, VescSeconds, Voltage,
+        MagneticFluxDensity, MilliohmResistance, NonFiniteValueError, Percent, Power,
+        PropulsionGain, PropulsionGainError, Ratio, Resistance, Rpm, RpmPerSecond,
+        STANDARD_GRAVITY_MPS2, SYSTEM_TICK_RATE_HZ, SampleRate, SignedRatio, Speed, SystemInstant,
+        TachometerSteps, Temperature, TickDuration, Torque, VescSeconds, Voltage,
     };
 }
 
