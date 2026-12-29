@@ -351,8 +351,7 @@ fn builds_and_decodes_a_fullscreen_qml_package() {
     assert!(decoded.qml_app_ui.expect("QML app UI").mode.is_fullscreen());
 }
 
-#[test]
-fn archive_embeds_a_descriptor_matching_its_staged_files() {
+fn icon_fixture() -> (tempfile::TempDir, PackageMetadata) {
     let temp = tempfile::tempdir().expect("tempdir");
     for (name, contents) in [
         ("dark.svg", "<svg>dark</svg>"),
@@ -400,6 +399,36 @@ fn archive_embeds_a_descriptor_matching_its_staged_files() {
         declared_capabilities: BTreeSet::new(),
     };
 
+    (temp, package)
+}
+
+#[test]
+fn rejects_icons_that_would_be_overwritten_by_cargo_outputs() {
+    for output in ["Fixture-Pkg-0.1.0.vescpkg", super::BUILD_STAMP_FILENAME] {
+        let (temp, package) = icon_fixture();
+        let descriptor = temp.path().join("pkgdesc.qml");
+        let source = fs::read_to_string(&descriptor)
+            .unwrap()
+            .replace("dark.svg", output);
+        fs::write(descriptor, source).unwrap();
+        let icon = temp.path().join(output);
+        fs::rename(temp.path().join("dark.svg"), &icon).unwrap();
+
+        let error = build_package_bytes(
+            &package,
+            "Fixture-Pkg-0.1.0",
+            temp.path(),
+            PackageCompression::Fast,
+        )
+        .expect_err("reserved output used as icon");
+        assert!(error.to_string().contains(output), "{error}");
+        assert_eq!(fs::read_to_string(icon).unwrap(), "<svg>dark</svg>");
+    }
+}
+
+#[test]
+fn archive_embeds_a_descriptor_matching_its_staged_files() {
+    let (temp, package) = icon_fixture();
     let bytes = build_package_bytes(
         &package,
         "Fixture-Pkg-0.1.0",

@@ -418,6 +418,16 @@ fn build_package_bytes(
     output_dir: &Path,
     compression: PackageCompression,
 ) -> Result<Vec<u8>, BuildError> {
+    // The fresh staging directory contains only inputs so far. Both files are
+    // written after packing, and must never replace assets used by the descriptor.
+    let archive = format!("{artifact_name}.vescpkg");
+    for output in [archive.as_str(), BUILD_STAMP_FILENAME] {
+        if output_dir.join(output).try_exists()? {
+            return Err(BuildError(format!(
+                "staged asset `{output}` conflicts with a generated package output"
+            )));
+        }
+    }
     let read = |name: &str| {
         let path = output_dir.join(name);
         path.is_file()
