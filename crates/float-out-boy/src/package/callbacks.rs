@@ -3,8 +3,8 @@
 //! C map: package init stores loader ARG/stop handlers and registers app-data
 //! callbacks at `third_party/float-out-boy/src/main.c:2419-2461`.
 
-use super::state::packet_response;
 use super::state::{DATA_RESPONSE_CAPACITY, DATA_RESPONSE_HEADER_LEN, FloatOutBoyPackageState};
+use super::state::{PreparedConfigRestore, packet_response};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 pub(crate) struct FloatOutBoyAppData;
 
@@ -91,15 +91,12 @@ fn handle_config_save_packet(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let config = context.with_state_mut(|state| state.begin_active_config_persistence(now()));
-    if let Some((stored, token)) = config.map(|(config, token)| {
+    if let Some((config, token)) =
+        context.with_state_mut(|state| state.begin_active_config_persistence(now()))
+    {
         let stored =
             context.with_effects(|effects| super::state::store_persisted_config(effects, &config));
-        (stored, token)
-    }) {
-        context.with_state_mut(|state| {
-            state.finish_config_persistence(token, stored, now());
-        });
+        context.with_state_mut(|state| state.finish_config_persistence(token, stored, now()));
     }
     true
 }
@@ -180,52 +177,8 @@ fn handle_lock_packet(
             (applied, write_token)
         });
         if applied {
-            let write_outcome = write_token.map(|(config, token)| {
-                let stored = context
-                    .with_effects(|effects| super::state::store_persisted_config(effects, &config));
-                (token, stored)
-            });
-            let migration =
-                context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-            context.with_state_mut(|state| {
-                if let Some((token, stored)) = write_outcome {
-                    state.finish_config_persistence(token, stored, now());
-                }
-                state.finish_configure_active(migration);
-            });
+            super::custom_config::finish_config_change(context, write_token, now);
         }
-    }
-    true
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn handle_handtest_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    payload: &[u8],
-    now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
-) -> bool {
-    let Some(action) = context.with_state_mut(|state| state.prepare_handtest_command(payload))
-    else {
-        return false;
-    };
-    if let super::state::PreparedConfigRestore::Read(token) = action {
-        restore_persisted_config_in_context(context, token, now, RestoreMode::HandTest);
-    }
-    true
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn handle_flywheel_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    payload: &[u8],
-    now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
-) -> bool {
-    let Some(action) = context.with_state_mut(|state| state.prepare_flywheel_command(payload))
-    else {
-        return false;
-    };
-    if let super::state::PreparedConfigRestore::Read(token) = action {
-        restore_persisted_config_in_context(context, token, now, RestoreMode::Active);
     }
     true
 }
@@ -314,8 +267,27 @@ pub(super) fn dispatch_app_data(
         Command::CfgSave => handle_config_save_packet(context, now),
         Command::CfgRestore => handle_config_restore_packet(context, now),
         Command::Lock => handle_lock_packet(context, payload, now),
-        Command::Handtest => handle_handtest_packet(context, payload, now),
-        Command::Flywheel => handle_flywheel_packet(context, payload, now),
+        Command::Handtest | Command::Flywheel => {
+            let (action, mode) = if command == Command::Handtest {
+                (
+                    context.with_state_mut(|state| state.prepare_handtest_command(payload)),
+                    RestoreMode::HandTest,
+                )
+            } else {
+                (
+                    context.with_state_mut(|state| state.prepare_flywheel_command(payload)),
+                    RestoreMode::Active,
+                )
+            };
+            match action {
+                None => return false,
+                Some(PreparedConfigRestore::AcceptedWithoutRead) => {}
+                Some(PreparedConfigRestore::Read(token)) => {
+                    restore_persisted_config_in_context(context, token, now, mode);
+                }
+            }
+            true
+        }
         Command::TuneDefaults => {
             handle_phased_tune_packet(context, TuneCommand::Defaults, payload, now)
         }

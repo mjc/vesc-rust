@@ -36,7 +36,10 @@ fn handtest_request_selects_mode_only_while_ready_like_float_out_boy() {
     ] {
         let mut state =
             FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(run_state, mode));
-        assert!(!state.apply_handtest_request(true));
+        assert!(matches!(
+            state.prepare_handtest_command(&[1]),
+            Some(PreparedConfigRestore::AcceptedWithoutRead)
+        ));
         assert_eq!(state.all_data_payloads().ride_state().mode(), expected);
     }
 }

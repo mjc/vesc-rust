@@ -1,6 +1,7 @@
 use super::FloatOutBoyPackageState;
 use crate::config::{
     FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_XML, FLOAT_OUT_BOY_DEFAULT_CONFIG,
+    FloatOutBoyConfigImage,
 };
 use vescpkg_rs::StatefulPackageStart;
 use vescpkg_rs::{ConfigBytes, ConfigXml};
@@ -37,32 +38,21 @@ impl vescpkg_rs::StatefulCustomConfigCallback<FLOAT_OUT_BOY_CONFIG_LEN>
     ) -> Result<(), Self::Error> {
         // VESC 6.06+ releases motor control during flash. Apply in RAM first and
         // defer persistence until the package has remained safely stopped.
+        let mut candidate = FloatOutBoyConfigImage::from_serialized(config.as_bytes()).ok_or(())?;
         let firmware = context.firmware();
-        let Some(config) = context.with_state_mut(|state| {
+        let pending = context.with_state_mut(|state| {
+            state.prepare_custom_config(&mut candidate)?;
             let now = firmware.clock().now();
-            if !state.apply_custom_config(config.as_bytes(), now) {
-                return None;
-            }
-            let config = state.begin_active_config_persistence(now);
-            if config.is_none() {
+            state.commit_custom_config(&candidate, now);
+            let pending = state.begin_active_config_persistence(now);
+            if pending.is_none() {
                 state.alert_after_configure();
             }
-            Some(config)
-        }) else {
-            return Err(());
-        };
-        let Some((stored, token)) = config.map(|(config, token)| {
-            let stored = context
-                .with_effects(|effects| super::state::store_persisted_config(effects, &config));
-            (stored, token)
-        }) else {
-            return Ok(());
-        };
-        let migration = context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-        context.with_state_mut(|state| {
-            state.finish_config_persistence(token, stored, firmware.clock().now());
-            state.finish_configure_active(migration);
-        });
+            Ok(pending)
+        })?;
+        if pending.is_some() {
+            finish_config_change(context, pending, || firmware.clock().now());
+        }
         Ok(())
     }
 
@@ -70,6 +60,27 @@ impl vescpkg_rs::StatefulCustomConfigCallback<FLOAT_OUT_BOY_CONFIG_LEN>
     fn config_xml() -> ConfigXml<'static> {
         runtime_float_out_boy_config_xml()
     }
+}
+
+/// Complete an applied change outside the original state phase. A lock command
+/// can require migration and an alert even when the image needs no write.
+pub(super) fn finish_config_change(
+    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    pending: Option<(FloatOutBoyConfigImage, vescpkg_rs::WriteToken)>,
+    now: impl FnOnce() -> vescpkg_rs::SystemInstant,
+) {
+    let written = pending.map(|(config, token)| {
+        let stored =
+            context.with_effects(|effects| super::state::store_persisted_config(effects, &config));
+        (token, stored)
+    });
+    let migration = context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+    context.with_state_mut(|state| {
+        if let Some((token, stored)) = written {
+            state.finish_config_persistence(token, stored, now());
+        }
+        state.finish_configure_active(migration);
+    });
 }
 
 vescpkg_rs::firmware_stateful_custom_config_callbacks!(

@@ -1,5 +1,5 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyRunState};
-use super::{FloatOutBoyMode, FloatOutBoyPackageState};
+use super::{FloatOutBoyMode, FloatOutBoyPackageState, PreparedConfigRestore};
 use crate::config::FloatOutBoyFlywheelConfig;
 use vescpkg_rs::{Angle, Ratio, VescSeconds};
 
@@ -115,28 +115,13 @@ impl FloatOutBoyFlywheelRuntime {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlywheelRestoreAction {
-    None,
-    RestorePersistedConfig,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlywheelCalibrationOutcome {
-    Proceed,
-    Rejected(FlywheelRestoreAction),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct FloatOutBoyFlywheelStart {
-    recalibrate: bool,
-    config: FloatOutBoyFlywheelConfig,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FloatOutBoyFlywheelRequest {
     Stop,
-    Start(FloatOutBoyFlywheelStart),
+    Start {
+        recalibrate: bool,
+        config: FloatOutBoyFlywheelConfig,
+    },
 }
 
 impl FloatOutBoyFlywheelRequest {
@@ -167,7 +152,7 @@ impl FloatOutBoyFlywheelRequest {
             .copied()
             .filter(|speed| (2..100).contains(speed))
             .unwrap_or(10);
-        Some(Self::Start(FloatOutBoyFlywheelStart {
+        Some(Self::Start {
             recalibrate: command == FLYWHEEL_RECALIBRATE,
             config: FloatOutBoyFlywheelConfig {
                 kp_raw: *kp,
@@ -177,27 +162,7 @@ impl FloatOutBoyFlywheelRequest {
                 duty_speed_half_deg_s,
                 relaxed_roll: command & FLYWHEEL_RELAX_ROLL != 0,
             },
-        }))
-    }
-
-    fn apply_to(self, state: &mut FloatOutBoyPackageState) -> FlywheelRestoreAction {
-        let ride_state = state.all_data_payloads.ride_state();
-        let request_allowed = match ride_state.mode() {
-            FloatOutBoyMode::Normal => ride_state.run_state() == FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::Flywheel => true,
-            FloatOutBoyMode::Handtest => false,
-        };
-        if !request_allowed {
-            return FlywheelRestoreAction::None;
-        }
-
-        match self {
-            Self::Stop => {
-                state.prepare_flywheel_restore();
-                FlywheelRestoreAction::RestorePersistedConfig
-            }
-            Self::Start(start) => state.start_flywheel(start),
-        }
+        })
     }
 }
 
@@ -205,29 +170,33 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn prepare_flywheel_command(
         &mut self,
         payload: &[u8],
-    ) -> Option<super::PreparedConfigRestore> {
+    ) -> Option<PreparedConfigRestore> {
         let request = FloatOutBoyFlywheelRequest::from_payload(payload)?;
         if self.config_eeprom_operation_in_progress() {
             return None;
         }
-        match request.apply_to(self) {
-            FlywheelRestoreAction::RestorePersistedConfig => {
-                let token = self.begin_config_eeprom_read()?;
-                Some(super::PreparedConfigRestore::Read(token))
-            }
-            FlywheelRestoreAction::None => Some(super::PreparedConfigRestore::AcceptedWithoutRead),
+        let ride_state = self.all_data_payloads.ride_state();
+        let request_allowed = match ride_state.mode() {
+            FloatOutBoyMode::Normal => ride_state.run_state() == FloatOutBoyRunState::Ready,
+            FloatOutBoyMode::Flywheel => true,
+            FloatOutBoyMode::Handtest => false,
+        };
+        if !request_allowed {
+            return Some(PreparedConfigRestore::AcceptedWithoutRead);
         }
-    }
-
-    fn accept_flywheel_calibration(&mut self, recalibrate: bool) -> FlywheelCalibrationOutcome {
+        let FloatOutBoyFlywheelRequest::Start {
+            recalibrate,
+            config,
+        } = request
+        else {
+            return self.stop_flywheel_command();
+        };
+        self.set_ride_mode(FloatOutBoyMode::Flywheel);
         if !self.flywheel.offsets.is_calibrated() || recalibrate {
             let pitch = self.all_data_payloads.pitch();
             if pitch.abs() < Angle::from_degrees(70.0) {
                 if self.flywheel.config().is_some() {
-                    self.prepare_flywheel_restore();
-                    return FlywheelCalibrationOutcome::Rejected(
-                        FlywheelRestoreAction::RestorePersistedConfig,
-                    );
+                    return self.stop_flywheel_command();
                 }
                 let ride_state = self
                     .all_data_payloads
@@ -236,7 +205,7 @@ impl FloatOutBoyPackageState {
                     .with_run_state(FloatOutBoyRunState::Ready)
                     .with_wheelslip(crate::protocol::FloatOutBoyWheelSlipState::None);
                 self.all_data_payloads.set_ride_state(ride_state);
-                return FlywheelCalibrationOutcome::Rejected(FlywheelRestoreAction::None);
+                return Some(PreparedConfigRestore::AcceptedWithoutRead);
             }
             self.flywheel.offsets =
                 FloatOutBoyFlywheelOffsets::calibrated(pitch, self.all_data_payloads.roll());
@@ -244,21 +213,19 @@ impl FloatOutBoyPackageState {
         } else {
             self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
         }
-        FlywheelCalibrationOutcome::Proceed
-    }
 
-    fn start_flywheel(&mut self, start: FloatOutBoyFlywheelStart) -> FlywheelRestoreAction {
-        self.set_ride_mode(FloatOutBoyMode::Flywheel);
-        match self.accept_flywheel_calibration(start.recalibrate) {
-            FlywheelCalibrationOutcome::Proceed => {}
-            FlywheelCalibrationOutcome::Rejected(restore) => return restore,
-        }
         self.serialized_config
             .editor()
-            .apply_flywheel_overrides(start.config);
-        self.flywheel.activate(start.config);
+            .apply_flywheel_overrides(config);
+        self.flywheel.activate(config);
         self.reconfigure_active_config();
-        FlywheelRestoreAction::None
+        Some(PreparedConfigRestore::AcceptedWithoutRead)
+    }
+
+    fn stop_flywheel_command(&mut self) -> Option<PreparedConfigRestore> {
+        self.prepare_flywheel_restore();
+        self.begin_config_eeprom_read()
+            .map(PreparedConfigRestore::Read)
     }
 
     pub(super) fn prepare_flywheel_restore(&mut self) {

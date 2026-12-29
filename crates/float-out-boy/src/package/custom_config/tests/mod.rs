@@ -200,7 +200,15 @@ fn custom_config_set_callback_rejects_bad_signature_like_float_out_boy() {
     let mut incoming = default_float_out_boy_config_bytes();
     incoming[0] ^= 0xff;
 
-    assert!(!set_config_direct(&mut state, &incoming));
+    {
+        let mut context = TestCallbackContext::new(&mut state);
+        assert!(
+            context
+                .set_custom_config::<FloatOutBoyCustomConfig, FLOAT_OUT_BOY_CONFIG_LEN>(&incoming)
+                .is_err()
+        );
+        assert_eq!(context.state_phase_count(), 0);
+    }
     let current = FloatOutBoyCustomConfig::current_config(&state);
 
     // C map: `third_party/float-out-boy/src/conf/confparser.c:187-190` rejects bad signatures before

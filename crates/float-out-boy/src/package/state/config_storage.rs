@@ -657,7 +657,6 @@ impl FloatOutBoyPackageState {
         self.diagnostics.firmware_imu_migration = migration;
     }
 
-    #[cfg(test)]
     pub(super) fn replace_active_config(&mut self, config: &FloatOutBoyConfigImage) {
         let mode = ReconfigureMode::for_config_change(&self.serialized_config, config);
         self.serialized_config = *config;
@@ -712,60 +711,29 @@ impl FloatOutBoyPackageState {
         self.alert_after_configure();
     }
 
-    #[cfg(test)]
     pub(in crate::package) fn commit_custom_config(
         &mut self,
         config: &FloatOutBoyConfigImage,
         now: SystemInstant,
     ) {
-        let mode = ReconfigureMode::for_config_change(&self.serialized_config, config);
-        self.serialized_config = *config;
-        self.reconfigure_with_mode(mode);
+        self.replace_active_config(config);
         self.refresh_idle_epoch(now);
     }
 
-    fn parse_custom_config_into(
+    pub(in crate::package) fn prepare_custom_config(
         &self,
-        bytes: &[u8],
         candidate: &mut FloatOutBoyConfigImage,
-    ) -> bool {
-        let ride_state = self.all_data_payloads.ride_state();
-        match ride_state.mode() {
-            FloatOutBoyMode::Normal => {}
-            FloatOutBoyMode::Handtest | FloatOutBoyMode::Flywheel => return false,
+    ) -> Result<(), ()> {
+        let ride = self.all_data_payloads.ride_state();
+        if ride.mode() != FloatOutBoyMode::Normal {
+            return Err(());
         }
-        if !candidate.parse_into_staging(bytes) {
-            return false;
+        let mut editor = candidate.editor();
+        if ride.run_state() == FloatOutBoyRunState::Running {
+            editor.keep_enabled_while_running();
         }
-        if ride_state.run_state() == FloatOutBoyRunState::Running {
-            candidate.editor().keep_enabled_while_running();
-        }
-        candidate.editor().clear_meta_is_default();
-        true
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn stage_custom_config_bytes(&mut self, bytes: &[u8]) -> Option<ReconfigureMode> {
-        let mut candidate = FloatOutBoyConfigImage::from_raw_bytes([0; FLOAT_OUT_BOY_CONFIG_LEN]);
-        if !self.parse_custom_config_into(bytes, &mut candidate) {
-            return None;
-        }
-        let mode = ReconfigureMode::for_config_change(&self.serialized_config, &candidate);
-        self.serialized_config = candidate;
-        Some(mode)
-    }
-
-    pub(in crate::package) fn apply_custom_config(
-        &mut self,
-        bytes: &[u8],
-        now: SystemInstant,
-    ) -> bool {
-        let Some(mode) = self.stage_custom_config_bytes(bytes) else {
-            return false;
-        };
-        self.reconfigure_with_mode(mode);
-        self.refresh_idle_epoch(now);
-        true
+        editor.clear_meta_is_default();
+        Ok(())
     }
 
     pub(in crate::package) fn apply_lock_from_persisted(
@@ -806,11 +774,7 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn finish_startup_configure(&mut self, migration: FirmwareImuMigration) {
-        #[cfg(test)]
-        self.record_firmware_imu_migration(migration);
-        #[cfg(not(test))]
-        let _ = migration;
-        self.alert_after_configure();
+        self.finish_configure_active(migration);
         self.startup_configured = true;
     }
 
@@ -886,8 +850,10 @@ impl FloatOutBoyPackageState {
 
     #[cfg(test)]
     pub(in crate::package) fn store_serialized_config(&mut self, config: &[u8]) -> bool {
-        let mut candidate = FloatOutBoyConfigImage::defaults();
-        if !self.parse_custom_config_into(config, &mut candidate) {
+        let Some(mut candidate) = FloatOutBoyConfigImage::from_serialized(config) else {
+            return false;
+        };
+        if self.prepare_custom_config(&mut candidate).is_err() {
             return false;
         }
         let stored = vescpkg_rs::test_support::with_firmware_effects(|effects| {
