@@ -241,7 +241,7 @@ impl<S: PackageRuntimeState> ThreadContext<S> {
     }
 
     #[cfg(test)]
-    pub(super) fn test(state: NonNull<S>) -> Self {
+    pub(crate) fn test(state: NonNull<S>) -> Self {
         Self { state }
     }
 
@@ -285,6 +285,30 @@ impl<S: PackageRuntimeState> ThreadContext<S> {
         #[cfg(target_arch = "arm")]
         {
             crate::PackageStateStore::<S>::with_expected_mut(expected, operation)
+        }
+    }
+
+    /// Run a closure with lock-free shared access to `S::Shared` without
+    /// acquiring `state_lock`.
+    ///
+    /// Returns `None` before startup finishes (`finish_start(true)`), after stop
+    /// begins, or when state was installed without a shared slot.
+    #[must_use]
+    pub fn with_shared_state<R>(
+        &self,
+        operation: impl for<'shared> FnOnce(&'shared S::Shared) -> R,
+    ) -> Option<R>
+    where
+        S: crate::SharedPackageRuntimeState,
+    {
+        let expected = crate::runtime::ExpectedState::Exact(self.state);
+        #[cfg(not(target_arch = "arm"))]
+        {
+            S::runtime_store().with_expected_shared(expected, operation)
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            crate::PackageStateStore::<S>::with_expected_shared(expected, operation)
         }
     }
 

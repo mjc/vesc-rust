@@ -233,6 +233,23 @@ impl<'a, T: crate::PackageRuntimeState> StatefulCallbackContext<'a, T> {
         self.state.with_state_mut(operation)
     }
 
+    /// Run a lock-free read-only closure against `T::Shared` without acquiring
+    /// `state_lock`.
+    ///
+    /// Returns `None` before startup finishes (`finish_start(true)`), after stop
+    /// begins, or when state was installed without a shared slot (including
+    /// direct `TestCallbackContext` fixtures).
+    #[must_use]
+    pub fn with_shared_state<R>(
+        &self,
+        operation: impl for<'shared> FnOnce(&'shared T::Shared) -> R,
+    ) -> Option<R>
+    where
+        T: crate::SharedPackageRuntimeState,
+    {
+        self.state.with_shared_state(operation)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn state_phase_count(&self) -> usize {
         self.state_phase_count
