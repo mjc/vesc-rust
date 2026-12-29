@@ -358,9 +358,10 @@ for(var slot=1;slot<=maxTunes;slot++){var tune=loadTune(slot);if(tune){tunes[slo
 return tunes;}
 function replaceProperty(tune,oldName,newName){if(tune.settings.hasOwnProperty(oldName)){tune.settings[newName]=tune.settings[oldName];delete tune.settings[oldName];}}
 function updatePackageDataInTune(tune){tune.package={"name":packageName,"version":packageVersion};}
-function canConvertFrom12(tune){if(!tune){return false;}
+function canConvertFrom12(tune){if(!tune||!tune.package||![packageName,"Refloat"].includes(tune.package.name)){return false;}
 if(tune.torqueConversionPending){return true;}
-if(!tune.package||typeof tune.package.version!=="string"){return false;}
+if(!tune.package.version){return true;}
+if(typeof tune.package.version!=="string"){return false;}
 var[major,minor]=versionMajorMinor(tune.package.version);return major===1&&minor<3;}
 property var migrations:{"1.1":function(tune){var[fwMajor,fwMinor]=board.getFwVersion();if((fwMajor>6||(fwMajor==6&&fwMinor>=5))&&motorConfig.batteryCells>0){if(tune.settings["tiltback_hv"]>10){tune.settings["tiltback_hv"]=roundParam("tiltback_hv",tune.settings["tiltback_hv"]/motorConfig.batteryCells);}
 if(tune.settings["tiltback_lv"]>10){tune.settings["tiltback_lv"]=roundParam("tiltback_lv",tune.settings["tiltback_lv"]/motorConfig.batteryCells);}}
@@ -422,13 +423,19 @@ function loadTune(slot){return loadConfig(tuneId(slot));}
 function eraseTune(slot){tuneStorage.setValue(tuneId(slot),"");tunes[slot]=null;tunes=Object.assign({},tunes);}
 function slotEmpty(slot){return!tuneStorage.value(tuneId(slot),null);}
 function saveTuneArchive(tuneArchive){tuneStorage.tuneArchive=JSON.stringify(tuneArchive);tuneStorage.tuneArchiveDownloadDate=new Date();}
-function normalizeArchiveTune(tune){var normalized=convertFromOldFormat(tune);if(normalized.package&&[packageName,"Refloat"].includes(normalized.package.name)){normalized=migrateTune(normalized);normalized.package={"name":packageName,"version":packageVersion};return normalized;}else if(!normalized.package){normalized.package={"name":packageName,"version":packageVersion};}
-return migrateTune(normalized);}
+function normalizeArchiveTune(tune){var normalized=convertFromOldFormat(tune);
+if(!normalized.package){normalized.package={"name":packageName};}
+if(![packageName,"Refloat"].includes(normalized.package.name)){return normalized;}
+if(canConvertFrom12(normalized)){normalized.torqueConversionPending=true;}
+normalized=migrateTune(normalized);updatePackageDataInTune(normalized);return normalized;}
 function loadTuneArchive(){if(!tuneStorage.tuneArchive){return null;}
-var archive=parseStored(tuneStorage.tuneArchive);for(let i=0;i<archive.length;i++){archive[i]=normalizeArchiveTune(archive[i]);}
+var archive=parseStored(tuneStorage.tuneArchive);for(let i=0;i<archive.length;i++){
+// This cache holds raw CSV downloads. Older parsers added the local package version.
+var tune=archive[i];if(tune.package&&tune.package.name===packageName&&!tune.date&&!tune.board){tune.torqueConversionPending=true;}
+archive[i]=normalizeArchiveTune(tune);}
 return archive;}
 function getTuneArchiveDate(){return Qt.formatDateTime(tuneStorage.tuneArchiveDownloadDate);}
-function parseCsv(csv){var lines=csv.split(/\r?\n/);var tuneCount=lines[0].split(",").length-1;var result=[];for(var i=0;i<tuneCount;i++){result.push({"version":formatVersion,"package":{"name":packageName,"version":packageVersion},"settings":{}});}
+function parseCsv(csv){var lines=csv.split(/\r?\n/);var tuneCount=lines[0].split(",").length-1;var result=[];for(var i=0;i<tuneCount;i++){result.push({"version":formatVersion,"settings":{}});}
 for(var i in lines){var currentLine=lines[i].split(",");for(var j=0;j<tuneCount;j++){var value=currentLine[j+1];if(value){var key=currentLine[0];var name;if(key==="_name"){result[j].name=value;continue;}else if(key.startsWith("double_")){name=key.substring(7);value=parseFloat(value);}else if(key.startsWith("int_")){name=key.substring(4);value=parseInt(value);}else if(key.startsWith("bool_")){name=key.substring(5);value=!!parseInt(value);}else if(key.startsWith("enum_")){name=key.substring(5);value=parseInt(value);}
 if(Number.isNaN(value)){continue;}
 result[j].settings[name]=value;}}}
