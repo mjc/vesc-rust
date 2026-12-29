@@ -249,16 +249,7 @@ impl FloatOutBoyConfigImage {
             && haptic.duty_frequency().as_hertz() > 0.0
             && haptic.error_frequency().as_hertz() > 0.0
             && haptic.vibrate_frequency().as_hertz() > 0.0
-            && (!bms.enabled()
-                || BmsThresholds::try_new(
-                    bms.cell_low_voltage(),
-                    bms.cell_high_voltage(),
-                    bms.cell_balance_voltage(),
-                    bms.cell_low_temperature(),
-                    bms.cell_high_temperature(),
-                    bms.bms_high_temperature(),
-                )
-                .is_ok())
+            && (!bms.enabled() || bms.checked_thresholds().is_some())
     }
 
     pub(crate) fn copy_from_bytes(&mut self, bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
@@ -604,15 +595,27 @@ impl FloatOutBoyBmsConfig<'_> {
     }
 
     pub(crate) fn thresholds(self) -> BmsThresholds {
+        self.checked_thresholds().unwrap_or(BmsThresholds::DEFAULT)
+    }
+
+    fn checked_thresholds(self) -> Option<BmsThresholds> {
+        // Refloat disables both cell temperature checks at zero. Keep the saved
+        // low limit intact for re-enabling them, but omit it from range validation.
+        let high = self.cell_high_temperature();
+        let low = if high == BmsTemperature::default() {
+            high
+        } else {
+            self.cell_low_temperature()
+        };
         BmsThresholds::try_new(
             self.cell_low_voltage(),
             self.cell_high_voltage(),
             self.cell_balance_voltage(),
-            self.cell_low_temperature(),
-            self.cell_high_temperature(),
+            low,
+            high,
             self.bms_high_temperature(),
         )
-        .unwrap_or(BmsThresholds::DEFAULT)
+        .ok()
     }
 }
 
