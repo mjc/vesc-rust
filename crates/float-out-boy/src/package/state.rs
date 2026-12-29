@@ -48,7 +48,7 @@ mod haptic_feedback;
 mod imu_runtime;
 mod internal_leds;
 mod konami;
-mod lcm;
+pub(in crate::package) mod lcm;
 mod limits;
 mod motor_kinematics;
 mod motor_runtime;
@@ -88,7 +88,7 @@ use imu_runtime::ImuRuntimeSnapshot;
 pub(in crate::package) use internal_leds::{FloatOutBoyInternalLedOwner, InternalLedStepSnapshot};
 use konami::FloatOutBoyKonami;
 use lcm::LcmState;
-pub(in crate::package) use lcm::{encode_lcm_battery_response, encode_lights_control_response};
+pub(in crate::package) use lcm::encode_lights_control_response;
 use motor_kinematics::MotorKinematicsTracker;
 pub(in crate::package) use motor_runtime::{
     MotorConfigSnapshot, MotorRuntimeSnapshot, snapshot_motor_config, snapshot_motor_runtime,

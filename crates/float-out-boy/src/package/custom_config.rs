@@ -38,7 +38,10 @@ impl vescpkg_rs::StatefulCustomConfigCallback<FLOAT_OUT_BOY_CONFIG_LEN>
     ) -> Result<(), Self::Error> {
         // VESC 6.06+ releases motor control during flash. Apply in RAM first and
         // defer persistence until the package has remained safely stopped.
-        let mut candidate = FloatOutBoyConfigImage::from_serialized(config.as_bytes()).ok_or(())?;
+        let mut candidate = FloatOutBoyConfigImage::from_raw_bytes([0; FLOAT_OUT_BOY_CONFIG_LEN]);
+        if !candidate.parse_into_staging(config.as_bytes()) {
+            return Err(());
+        }
         let firmware = context.firmware();
         let pending = context.with_state_mut(|state| {
             state.prepare_custom_config(&mut candidate)?;

@@ -4,7 +4,7 @@
 //! callbacks at `third_party/float-out-boy/src/main.c:2419-2461`.
 
 use super::state::{DATA_RESPONSE_CAPACITY, DATA_RESPONSE_HEADER_LEN, FloatOutBoyPackageState};
-use super::state::{PreparedConfigRestore, packet_response};
+use super::state::{PreparedConfigRestore, lcm, packet_response};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 pub(crate) struct FloatOutBoyAppData;
 
@@ -101,50 +101,48 @@ fn handle_config_save_packet(
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RestoreMode {
-    Active,
-    HandTest,
+#[derive(Clone, Copy)]
+enum RestoreRequest<'a> {
+    Settings,
+    Handtest(&'a [u8]),
+    Flywheel(&'a [u8]),
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn restore_persisted_config_in_context(
+fn handle_restore_packet(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    token: vescpkg_rs::ReadToken,
+    request: RestoreRequest<'_>,
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
-    mode: RestoreMode,
-) {
+) -> bool {
+    let action = context.with_state_mut(|state| match request {
+        RestoreRequest::Settings => Some(state.begin_config_eeprom_read().map_or(
+            PreparedConfigRestore::AcceptedWithoutRead,
+            PreparedConfigRestore::Read,
+        )),
+        RestoreRequest::Handtest(payload) => state.prepare_handtest_command(payload),
+        RestoreRequest::Flywheel(payload) => state.prepare_flywheel_command(payload),
+    });
+    let token = match action {
+        None => return false,
+        Some(PreparedConfigRestore::AcceptedWithoutRead) => return true,
+        Some(PreparedConfigRestore::Read(token)) => token,
+    };
     let loaded = context.with_effects(super::state::load_persisted_config);
     let committed = context.with_state_mut(|state| {
-        let restored_at = now();
-        let committed = match mode {
-            RestoreMode::HandTest => state.commit_handtest_restore(&loaded, restored_at),
-            RestoreMode::Active => {
-                state.begin_restore_persisted_config(&loaded, restored_at);
+        let committed = match request {
+            RestoreRequest::Handtest(_) => state.commit_handtest_restore(&loaded, now()),
+            RestoreRequest::Settings | RestoreRequest::Flywheel(_) => {
+                state.begin_restore_persisted_config(&loaded, now());
                 true
             }
         };
         state.finish_config_eeprom_read(token);
         committed
     });
-    if !committed {
-        return;
+    if committed {
+        let migration = context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
+        context.with_state_mut(|state| state.finish_configure_active(migration));
     }
-    let migration = context.with_effects(super::state::migrate_legacy_firmware_imu_settings);
-    context.with_state_mut(|state| state.finish_configure_active(migration));
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn handle_config_restore_packet(
-    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
-) -> bool {
-    let Some(token) =
-        context.with_state_mut(super::state::FloatOutBoyPackageState::begin_config_eeprom_read)
-    else {
-        return true;
-    };
-    restore_persisted_config_in_context(context, token, now, RestoreMode::Active);
     true
 }
 
@@ -265,29 +263,10 @@ pub(super) fn dispatch_app_data(
     };
     match command {
         Command::CfgSave => handle_config_save_packet(context, now),
-        Command::CfgRestore => handle_config_restore_packet(context, now),
+        Command::CfgRestore => handle_restore_packet(context, RestoreRequest::Settings, now),
         Command::Lock => handle_lock_packet(context, payload, now),
-        Command::Handtest | Command::Flywheel => {
-            let (action, mode) = if command == Command::Handtest {
-                (
-                    context.with_state_mut(|state| state.prepare_handtest_command(payload)),
-                    RestoreMode::HandTest,
-                )
-            } else {
-                (
-                    context.with_state_mut(|state| state.prepare_flywheel_command(payload)),
-                    RestoreMode::Active,
-                )
-            };
-            match action {
-                None => return false,
-                Some(PreparedConfigRestore::AcceptedWithoutRead) => {}
-                Some(PreparedConfigRestore::Read(token)) => {
-                    restore_persisted_config_in_context(context, token, now, mode);
-                }
-            }
-            true
-        }
+        Command::Handtest => handle_restore_packet(context, RestoreRequest::Handtest(payload), now),
+        Command::Flywheel => handle_restore_packet(context, RestoreRequest::Flywheel(payload), now),
         Command::TuneDefaults => {
             handle_phased_tune_packet(context, TuneCommand::Defaults, payload, now)
         }
@@ -308,26 +287,13 @@ pub(super) fn dispatch_app_data(
         Command::GetAllData => packet_response::all_data(context, telemetry, reply, payload),
         Command::AlertsList => handle_phased_alerts_list_packet(context, telemetry, reply, payload),
         Command::LcmPoll => handle_phased_lcm_poll_packet(context, telemetry, reply, payload),
-        Command::LcmLightInfo => {
-            let snapshot = context.with_state(FloatOutBoyPackageState::lcm_light_info_snapshot);
-            reply.write(snapshot.encode().as_bytes()).is_ok()
-        }
+        Command::LcmLightInfo => lcm::light_info(context, reply),
         Command::LcmLightCtrl => {
             context.with_state_mut(|state| state.apply_lcm_light_control(payload));
             true
         }
-        Command::LcmDeviceInfo => {
-            let snapshot = context.with_state(FloatOutBoyPackageState::lcm_device_info_snapshot);
-            reply.write(snapshot.encode().as_bytes()).is_ok()
-        }
-        Command::LcmGetBattery => {
-            let level = context
-                .with_state(FloatOutBoyPackageState::lcm_enabled)
-                .then(|| telemetry.battery_level());
-            reply
-                .write(super::state::encode_lcm_battery_response(level).as_bytes())
-                .is_ok()
-        }
+        Command::LcmDeviceInfo => lcm::device_info(context, reply),
+        Command::LcmGetBattery => lcm::battery(context, telemetry, reply),
         Command::LightsControl => handle_lights_control_packet(context, reply, payload),
         Command::DataRecord => handle_phased_data_recorder_packet(context, reply, payload),
         Command::ChargingState => {

@@ -10,7 +10,9 @@ use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyFootpadState,
     FloatOutBoyMode, FloatOutBoyPacket, FloatOutBoyRideState, FloatOutBoyRunState, degrees,
 };
-use vescpkg_rs::{Angle, DutyCycle, MotorTelemetry, VescMessage};
+use vescpkg_rs::{
+    Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext, VescMessage,
+};
 
 use refloat_protocol::{MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH};
 const POLL_RESPONSE_CAPACITY: usize = LcmPollHeader::WIRE_LEN + MAX_LCM_PAYLOAD_LENGTH;
@@ -87,11 +89,11 @@ fn nul_terminated_prefix(bytes: &[u8]) -> &[u8] {
 }
 
 fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
-    let copied = dst.len().min(src.len());
-    if let (Some(dst), Some(src)) = (dst.get_mut(..copied), src.get(..copied)) {
-        dst.copy_from_slice(src);
+    // The ARM build retains a panic path for variable-length copy_from_slice.
+    for (slot, &byte) in dst.iter_mut().zip(src) {
+        *slot = byte;
     }
-    copied
+    dst.len().min(src.len())
 }
 
 fn configured_brightness(
@@ -211,18 +213,6 @@ pub(in crate::package) enum LcmPollSnapshot {
     },
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::package) enum LcmLightInfoSnapshot {
-    Disabled,
-    Enabled { brightness: [Brightness; 3] },
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::package) enum LcmDeviceInfoSnapshot {
-    Disabled,
-    Enabled { name: [u8; MAX_LCM_NAME_LENGTH] },
-}
-
 impl LcmPollSnapshot {
     pub(in crate::package) fn encode(
         self,
@@ -282,42 +272,49 @@ impl LcmPollSnapshot {
     }
 }
 
-impl LcmLightInfoSnapshot {
-    pub(in crate::package) fn encode(self) -> FloatOutBoyPacket<12> {
-        let mut packet = lcm_packet(FloatOutBoyAppDataCommand::LcmLightInfo);
-        // Refloat `lcm_light_info_response` always appends 3 when enabled or 0 when disabled.
-        // Refloat's Float-specific LED fields are intentionally not sent through this LCM interface.
-        match self {
-            Self::Disabled => packet.push(0),
-            Self::Enabled { brightness } => {
-                packet.push(3);
-                packet.extend(&brightness.map(Brightness::as_percent));
-                packet.extend(&[0; 6]);
-            }
-        }
-        packet
+// Keep response buffers off the common app-data dispatch frame.
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn light_info(
+    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    reply: &mut AppDataReply<'_>,
+) -> bool {
+    let brightness =
+        context.with_state(|state| state.lcm.enabled().then_some(state.lcm.brightness));
+    let mut packet = lcm_packet::<12>(FloatOutBoyAppDataCommand::LcmLightInfo);
+    if let Some(channels) = brightness {
+        packet.push(3);
+        packet.extend(&channels.map(Brightness::as_percent));
+        packet.extend(&[0; 6]);
+    } else {
+        packet.push(0);
     }
+    reply.write(packet.as_bytes()).is_ok()
 }
 
-impl LcmDeviceInfoSnapshot {
-    pub(in crate::package) fn encode(self) -> FloatOutBoyPacket<22> {
-        let mut packet = lcm_packet(FloatOutBoyAppDataCommand::LcmDeviceInfo);
-        match self {
-            Self::Disabled => {}
-            Self::Enabled { name } => packet.extend(nul_terminated_prefix(&name)),
-        }
-        packet
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn device_info(
+    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    reply: &mut AppDataReply<'_>,
+) -> bool {
+    let name = context.with_state(|state| state.lcm.enabled().then_some(state.lcm.name));
+    let mut packet = lcm_packet::<22>(FloatOutBoyAppDataCommand::LcmDeviceInfo);
+    if let Some(name) = name {
+        packet.extend(nul_terminated_prefix(&name));
     }
+    reply.write(packet.as_bytes()).is_ok()
 }
 
-pub(in crate::package) fn encode_lcm_battery_response(
-    battery_level: Option<vescpkg_rs::BatteryLevel>,
-) -> FloatOutBoyPacket<6> {
-    let mut packet = lcm_packet(FloatOutBoyAppDataCommand::LcmGetBattery);
-    if let Some(level) = battery_level {
-        packet.push_float32_auto(level.as_fraction());
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn battery(
+    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    telemetry: &impl MotorTelemetry,
+    reply: &mut AppDataReply<'_>,
+) -> bool {
+    let mut packet = lcm_packet::<6>(FloatOutBoyAppDataCommand::LcmGetBattery);
+    if context.with_state(|state| state.lcm.enabled()) {
+        packet.push_float32_auto(telemetry.battery_level().as_fraction());
     }
-    packet
+    reply.write(packet.as_bytes()).is_ok()
 }
 
 pub(in crate::package) fn encode_lights_control_response(
@@ -357,32 +354,8 @@ impl FloatOutBoyPackageState {
         snapshot
     }
 
-    pub(in crate::package) const fn lcm_light_info_snapshot(&self) -> LcmLightInfoSnapshot {
-        if self.lcm.enabled() {
-            LcmLightInfoSnapshot::Enabled {
-                brightness: self.lcm.brightness,
-            }
-        } else {
-            LcmLightInfoSnapshot::Disabled
-        }
-    }
-
     pub(in crate::package) fn apply_lcm_light_control(&mut self, payload: &[u8]) {
         self.lcm.light_control(payload);
-    }
-
-    pub(in crate::package) const fn lcm_device_info_snapshot(&self) -> LcmDeviceInfoSnapshot {
-        if self.lcm.enabled() {
-            LcmDeviceInfoSnapshot::Enabled {
-                name: self.lcm.name,
-            }
-        } else {
-            LcmDeviceInfoSnapshot::Disabled
-        }
-    }
-
-    pub(in crate::package) const fn lcm_enabled(&self) -> bool {
-        self.lcm.enabled()
     }
 
     pub(in crate::package) fn apply_lights_control_command(

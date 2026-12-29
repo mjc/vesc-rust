@@ -453,22 +453,25 @@ fn lcm_name_stops_at_nul_and_reserves_a_terminator_at_refloats_twenty_byte_limit
 
 #[test]
 fn battery_response_uses_float32_auto_and_disabled_lcm_stays_minimal() {
-    let firmware = FirmwareTest::new();
+    let values = crate::package::test_support::sample_all_data_payloads();
+    let firmware = FirmwareTest::new().with_ride_totals(
+        values.odometer(),
+        values.discharged_charge(),
+        values.charged_charge(),
+        values.discharged_energy(),
+        values.charged_energy(),
+        vescpkg_rs::BatteryLevel::from_fraction(0.5),
+    );
     let mut state = external_state();
-    assert_eq!(dispatch(&mut state, &firmware, &[101, 29]).len(), 6);
-
-    state.set_lcm_hardware_mode_for_test(FloatOutBoyLedMode::Off);
-    assert_eq!(dispatch(&mut state, &firmware, &[101, 25]), [101, 25, 0]);
-    assert_eq!(dispatch(&mut state, &firmware, &[101, 24]), [101, 24]);
-}
-
-#[test]
-fn battery_response_encodes_the_enabled_level_directly_and_keeps_disabled_reply_short() {
     assert_eq!(
-        encode_lcm_battery_response(Some(vescpkg_rs::BatteryLevel::from_fraction(0.5))).as_bytes(),
+        dispatch(&mut state, &firmware, &[101, 29]),
         [101, 29, 0x3f, 0, 0, 0]
     );
-    assert_eq!(encode_lcm_battery_response(None).as_bytes(), [101, 29]);
+
+    state.set_lcm_hardware_mode_for_test(FloatOutBoyLedMode::Off);
+    assert_eq!(dispatch(&mut state, &firmware, &[101, 29]), [101, 29]);
+    assert_eq!(dispatch(&mut state, &firmware, &[101, 25]), [101, 25, 0]);
+    assert_eq!(dispatch(&mut state, &firmware, &[101, 24]), [101, 24]);
 }
 
 #[test]
