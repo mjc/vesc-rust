@@ -101,6 +101,7 @@ pub(crate) use macros::{
 
 pub mod battery;
 pub mod electrical;
+pub mod fixed_point;
 pub mod gnss;
 pub mod mechanics;
 pub mod motion;
@@ -112,6 +113,9 @@ pub use battery::{Charge, DistancePerEnergy, Energy, EnergyPerDistance};
 pub use electrical::{
     Current, DeciampCurrent, FluxLinkage, Inductance, MagneticFluxDensity, Power, Resistance,
     Voltage,
+};
+pub use fixed_point::{
+    div_rem_u16_by_10, div_u16_by_10, percent_floor_from_permille, scale_u8_by_tenths,
 };
 pub use gnss::{GnssCoordinateError, Height, Latitude, Longitude};
 pub use motion::{
