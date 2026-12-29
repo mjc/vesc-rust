@@ -378,6 +378,8 @@ fn atan_reduction_boundaries_are_monotone_and_accurate() {
 
 #[test]
 fn fmodf_matches_libm_bit_for_bit_at_ieee_boundaries() {
+    const CONST_FMOD_BITS: u32 = fmod(7.5, 2.0).to_bits();
+    assert_eq!(CONST_FMOD_BITS, 1.5_f32.to_bits());
     let values = [
         0.0,
         -0.0,
@@ -401,6 +403,11 @@ fn fmodf_matches_libm_bit_for_bit_at_ieee_boundaries() {
         -3.0,
         f32::MIN_POSITIVE,
         f32::from_bits(1),
+        f32::from_bits(3),
+        -f32::from_bits(3),
+        f32::from_bits(7),
+        f32::from_bits(0x0012_3456),
+        f32::from_bits(0x007f_ffff),
         f32::INFINITY,
         f32::NAN,
     ];

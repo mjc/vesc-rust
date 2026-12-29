@@ -56,7 +56,7 @@ pub fn sqrt(x: f32) -> f32 {
     if round_bit && (sticky || ((sig & 1) != 0)) {
         sig = sig.wrapping_add(1);
     }
-    let mut out_exp = exp / 2;
+    let mut out_exp = exp >> 1;
     if sig >= (1_u64 << 24) {
         sig >>= 1;
         out_exp = out_exp.wrapping_add(1);

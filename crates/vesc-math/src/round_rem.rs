@@ -55,7 +55,7 @@ pub const fn round(x: f32) -> f32 {
 /// This matches C `fmodf` / `libm::fmodf` (quotient truncated toward zero; result
 /// carries the sign of `x`), not IEEE 754 `remainderf` (round-to-nearest quotient).
 #[must_use]
-pub fn fmod(x: f32, modulus: f32) -> f32 {
+pub const fn fmod(x: f32, modulus: f32) -> f32 {
     let sx = x.to_bits() & 0x8000_0000;
     let ax = x.to_bits() & 0x7fff_ffff;
     let ay = modulus.to_bits() & 0x7fff_ffff;
@@ -74,23 +74,43 @@ pub fn fmod(x: f32, modulus: f32) -> f32 {
     if rem == 0 {
         return f32::from_bits(sx);
     }
-    let shift = ey.min(23_u32.wrapping_sub(rem.ilog2()));
+    let lead = 23_u32.wrapping_sub(rem.ilog2());
+    let shift = if ey < lead { ey } else { lead };
     let bits = (rem << shift).wrapping_add(ey.wrapping_sub(shift) << 23);
     f32::from_bits(sx.wrapping_add(bits))
 }
 
-fn significand_exponent(bits: u32) -> (u32, u32) {
+const fn significand_exponent(bits: u32) -> (u32, u32) {
     let adjusted = bits.saturating_sub(0x0080_0000);
     (bits.wrapping_sub(adjusted & 0x7f80_0000), adjusted >> 23)
 }
 
-fn reduce_significand(mut value: u32, exponent: u32, divisor: u32) -> u32 {
-    if value >= divisor.saturating_mul(2) {
-        value = value.checked_rem(divisor).unwrap_or_default();
+const fn reduce_significand(mut value: u32, exponent: u32, divisor: u32) -> u32 {
+    if divisor == 0 {
+        return 0;
     }
-    for _ in 0..exponent {
-        value = value.checked_sub(divisor).unwrap_or(value);
+    // Initial reduction `value % divisor` via shift-subtract (handles subnormal
+    // divisors where `value >= 2 * divisor` without emitting runtime integer division).
+    let mut shift = divisor
+        .leading_zeros()
+        .saturating_sub(value.leading_zeros());
+    loop {
+        let shifted = divisor << shift;
+        if value >= shifted {
+            value = value.wrapping_sub(shifted);
+        }
+        if shift == 0 {
+            break;
+        }
+        shift = shift.wrapping_sub(1);
+    }
+    let mut remaining = exponent;
+    while remaining > 0 {
         value <<= 1;
+        if value >= divisor {
+            value = value.wrapping_sub(divisor);
+        }
+        remaining = remaining.wrapping_sub(1);
     }
-    value.checked_sub(divisor).unwrap_or(value)
+    value
 }

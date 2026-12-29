@@ -16,8 +16,8 @@ use refloat_protocol::lcm::{
     ChargingState, LcmPollReply, decode_lcm_poll_body, encode_lcm_poll_reply,
 };
 use vesc_math::{
-    By, DivConst, FixedRingIndex, percent_floor_from_permille, scale_ratio_floor,
-    scale_ratio_round, scale_u8, slew_toward_i8,
+    By, DivConst, FixedRingIndex, floor, fmod, percent_floor_from_permille, round,
+    scale_ratio_floor, scale_ratio_round, scale_u8, slew_toward_i8, sqrt,
 };
 use vesc_protocol::crc::{crc16, crc32_ieee};
 use vesc_protocol::short_frame::{parse_short_frame, seal_short_frame};
@@ -60,7 +60,14 @@ fn exercise_math_and_units(seed: u32) -> u32 {
 
     let mut ring = FixedRingIndex::<4>::default();
     let mut slots = [0_u8; 4];
-    acc = acc.wrapping_add(u32::from(ring.replace_and_advance(&mut slots, b)));
+    let f = f32::from_bits(seed);
+    let m = f32::from_bits(seed.rotate_left(13) | 1);
+    acc = acc
+        .wrapping_add(u32::from(ring.replace_and_advance(&mut slots, b)))
+        .wrapping_add(floor(f).to_bits())
+        .wrapping_add(round(f).to_bits())
+        .wrapping_add(fmod(f, m).to_bits())
+        .wrapping_add(sqrt(f).to_bits());
 
     // vesc-units: integer electrical units + TickDuration
     let current = CentiampCurrent::from_centiamps(signed);
