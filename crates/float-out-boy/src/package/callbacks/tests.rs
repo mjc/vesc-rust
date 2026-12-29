@@ -40,7 +40,7 @@ fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
 }
 
 #[test]
-fn app_data_callback_logs_exact_truncated_header_lengths_before_dispatch() {
+fn app_data_callback_logs_malformed_commands_before_state_access() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let mut context = TestCallbackContext::new(&mut state);
@@ -55,8 +55,24 @@ fn app_data_callback_logs_exact_truncated_header_lengths_before_dispatch() {
             b"Received command data too short: 1 byte.".as_slice(),
         ),
         (
+            [
+                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+                FloatOutBoyAppDataCommand::Lock.id(),
+            ]
+            .as_slice(),
+            b"Command data length incorrect: 2".as_slice(),
+        ),
+        (
             [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID - 1, 0].as_slice(),
             b"Invalid Package ID: 100".as_slice(),
+        ),
+        (
+            [
+                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+                FloatOutBoyAppDataCommand::Handtest.id(),
+            ]
+            .as_slice(),
+            b"Command data length incorrect: 2".as_slice(),
         ),
     ] {
         let outcome = context.app_data::<FloatOutBoyAppData>(packet);
@@ -306,7 +322,7 @@ fn assert_real_handtest_restore_context() {
     ));
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
     assert!(matches!(
-        state.prepare_handtest_command(&[1]),
+        state.prepare_handtest_command(true),
         Some(super::super::state::PreparedConfigRestore::AcceptedWithoutRead)
     ));
 

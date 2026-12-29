@@ -2,9 +2,9 @@
 
 This is the wire reference for clients talking to the Float Out Boy package.
 The implementation source of truth is
-[`FloatOutBoyAppDataCommand`](../crates/float-out-boy/src/domain/app_data.rs)
+[`FloatOutBoyAppDataCommand`](../crates/float-out-boy/src/protocol/app_data.rs)
 and the package dispatch in
-[`state.rs`](../crates/float-out-boy/src/package/state.rs).
+[`callbacks.rs`](../crates/float-out-boy/src/package/callbacks.rs).
 
 Every request begins with package ID `101`, followed by a command byte and its
 payload:
@@ -18,6 +18,11 @@ Float16 codec unless a command 33 request selects Float32. A packet with the
 wrong package ID, an unknown command, or a truncated required block is ignored.
 Trailing bytes are accepted where the command parser explicitly treats a
 payload as extensible.
+
+`Lock` and `HandTest` read the first payload byte and ignore trailing bytes.
+A nonzero byte locks the board or enables hand-test mode. Zero unlocks it or
+leaves hand-test mode. If the byte is missing, the package logs the packet
+length and returns without accessing board state or EEPROM.
 
 ## Command IDs
 

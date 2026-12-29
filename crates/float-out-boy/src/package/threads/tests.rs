@@ -526,6 +526,11 @@ fn refloat_main_loop_timing_uses_system_ticks_and_compensates_work() {
         timing.sleep_after_work(VescSeconds::from_seconds(0.000_31)),
         Duration::from_micros(900),
     );
+    // Refloat rounds 2.5 ticks of work up to 3, even when the lower tick is even.
+    assert_eq!(
+        timing.sleep_after_work(VescSeconds::from_seconds(0.000_25)),
+        Duration::from_micros(900),
+    );
 }
 
 #[test]

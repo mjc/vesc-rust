@@ -57,7 +57,7 @@ fn atr_transition_multiplier(
 
 fn motor_direction(erpm: Rpm, torque: MotorTorque) -> SmoothSetpointDirection {
     if erpm.abs().as_revolutions_per_minute() > 250.0
-        || torque < MotorTorque::from_newton_meters(18.0)
+        || torque.abs() < MotorTorque::from_newton_meters(18.0)
     {
         SmoothSetpointDirection::from_erpm(erpm)
     } else {

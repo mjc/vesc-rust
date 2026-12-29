@@ -144,13 +144,29 @@ fn handle_config_restore_packet(
     true
 }
 
+fn command_flag(
+    context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    payload: &[u8],
+) -> Option<bool> {
+    let [flag, ..] = payload else {
+        // Only the two-byte package and command header was received.
+        context.with_effects(|effects| {
+            let mut log = vescpkg_rs::FirmwareLog::<64>::new();
+            log.write_bytes(b"Command data length incorrect: 2");
+            let _ = log.flush(effects);
+        });
+        return None;
+    };
+    Some(*flag != 0)
+}
+
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_lock_packet(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let Some(disabled) = payload.first() else {
+    let Some(disabled) = command_flag(context, payload) else {
         return false;
     };
     let token = context.with_state_mut(|state| {
@@ -163,7 +179,7 @@ fn handle_lock_packet(
     if let Some(read_token) = token {
         let mut loaded = context.with_effects(super::state::load_persisted_config);
         let (applied, write_token) = context.with_state_mut(|state| {
-            let applied = state.apply_lock_from_persisted(&mut loaded, *disabled != 0, now());
+            let applied = state.apply_lock_from_persisted(&mut loaded, disabled, now());
             state.finish_config_eeprom_read(read_token);
             let write_token = if applied {
                 state.begin_pending_config_write()
@@ -197,7 +213,10 @@ fn handle_handtest_packet(
     payload: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
 ) -> bool {
-    let Some(action) = context.with_state_mut(|state| state.prepare_handtest_command(payload))
+    let Some(enable) = command_flag(context, payload) else {
+        return false;
+    };
+    let Some(action) = context.with_state_mut(|state| state.prepare_handtest_command(enable))
     else {
         return false;
     };
