@@ -810,6 +810,33 @@ impl VescSession {
         }
     }
 
+    /// Sends a `COMM_CUSTOM_APP_DATA` request and returns the first reply starting with `prefix`.
+    ///
+    /// Non-matching `COMM_CUSTOM_APP_DATA` frames (and non-app-data frames) are
+    /// queued into the bounded unsolicited packet queue without extending `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VescClientError`] if writing fails or no matching reply arrives before `timeout`.
+    pub fn app_data_exchange_prefixed(
+        &mut self,
+        prefix: &[u8],
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, VescClientError> {
+        match self.app_data_exchange_with(payload, timeout, |reply| {
+            if reply.starts_with(prefix) {
+                AppDataReply::<Vec<u8>, std::convert::Infallible>::Match(reply.to_vec())
+            } else {
+                AppDataReply::Ignore
+            }
+        }) {
+            Ok(bytes) => Ok(bytes),
+            Err(AppDataExchangeError::Client(error)) => Err(error),
+            Err(AppDataExchangeError::Rejected(never)) => match never {},
+        }
+    }
+
     /// Sends a `COMM_CUSTOM_APP_DATA` request and waits up to `timeout` using `classifier`.
     ///
     /// The single transport reader continues reading until `Instant::now() + timeout`:

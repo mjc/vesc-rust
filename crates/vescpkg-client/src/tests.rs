@@ -914,6 +914,51 @@ fn app_data_classifier_matches_expected_frame_and_queues_ignored_and_non_app_dat
 }
 
 #[test]
+fn app_data_exchange_prefixed_ignores_other_prefixes() {
+    let (host_to_dev_tx, host_to_dev_rx) = mpsc::channel::<Vec<u8>>();
+    let (dev_to_host_tx, dev_to_host_rx) = mpsc::channel::<Vec<u8>>();
+
+    let device = thread::spawn(move || {
+        let mut decoder = PacketDecoder::default();
+        while let Ok(bytes) = host_to_dev_rx.recv() {
+            for packet in decoder.push(&bytes).expect("host wire packet") {
+                if packet.first().copied() == Some(COMM_CUSTOM_APP_DATA) {
+                    let mut combined =
+                        encode_packet(&[COMM_CUSTOM_APP_DATA, b'N', b'O', 0x00]).expect("enc");
+                    combined.extend_from_slice(
+                        &encode_packet(&[COMM_CUSTOM_APP_DATA, b'L', b'C', b'M', 0x01, 0x55])
+                            .expect("enc"),
+                    );
+                    let _ = dev_to_host_tx.send(combined);
+                }
+            }
+        }
+    });
+
+    let mut session = VescSession::from_stream(
+        Box::new(ChannelReader::new(
+            dev_to_host_rx,
+            Duration::from_millis(10),
+        )),
+        Box::new(ChannelWriter { tx: host_to_dev_tx }),
+    );
+
+    let reply = session
+        .app_data_exchange_prefixed(b"LCM", b"LCM\x01", Duration::from_secs(1))
+        .expect("prefixed reply");
+    assert_eq!(reply, b"LCM\x01\x55");
+    assert_eq!(
+        session
+            .receive_unsolicited_packet(Duration::ZERO)
+            .expect("ignored prefix"),
+        Some(vec![COMM_CUSTOM_APP_DATA, b'N', b'O', 0x00])
+    );
+
+    session.disconnect().expect("close");
+    device.join().expect("device thread");
+}
+
+#[test]
 fn app_data_classifier_reject_stops_immediately_without_queuing_rejected_frame() {
     let (host_to_dev_tx, host_to_dev_rx) = mpsc::channel::<Vec<u8>>();
     let (dev_to_host_tx, dev_to_host_rx) = mpsc::channel::<Vec<u8>>();
