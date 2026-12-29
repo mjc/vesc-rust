@@ -1,232 +1,174 @@
 # Float Out Boy architecture
 
-Float Out Boy is a package-specific control application built on reusable
-`vescpkg-rs` lifecycle, callback, firmware-capability, storage, unit, and
-threading mechanics. This document follows the production path from a firmware
-sample to a motor command and names the boundaries where state is reset,
-reloaded, or persisted.
+The main worker decides **whether to balance and what angle to target**.
+The IMU callback decides **how much current to request** from the latest target
+and sensor sample. The auxiliary worker owns the LED strip and maintenance
+timers. They share one SDK-managed
+[`FloatOutBoyPackageState`](../crates/float-out-boy/src/package/state.rs).
 
-## Lifecycle and ownership
+## What runs where
 
-[`startup.rs`](../crates/float-out-boy/src/package/startup.rs) installs one
-typed `FloatOutBoyPackageState` in loader-owned package state. Startup then:
-
-1. allocates the optional firmware recorder buffer;
-2. starts the main and auxiliary threads;
-3. registers the IMU, app-data, and custom-config callbacks; and
-4. registers the package extensions.
-
-The main thread reads and validates EEPROM after it starts. That keeps the
-larger persistence path off the firmware evaluator stack. A package stop
-terminates the threads, disables callback gates, releases package-owned
-resources, stops the recorder, and tears down the installed state through the
-shared SDK lifecycle.
-
-The package has three execution paths:
-
-- The **IMU callback** owns the latency-sensitive balance-filter, state-machine,
-  PID/booster, motor-command, and recorder-sample path.
-- The **main thread** targets 500 Hz and refreshes controller inputs, footpads,
-  configuration-derived state, motor telemetry, alerts, charging/BMS state,
-  beeper state, and mode transitions. It performs no second motor-control step
-  in the ARM artifact.
-- The **auxiliary thread** runs at 30 Hz for LED rendering, frequency-settle
-  checks, motor-configuration refresh, and non-running odometer backup.
-
-All three recover the same typed package state through SDK callback/thread
-contexts. Package-specific policy never owns or rebases a raw firmware state
-pointer directly.
-
-## Timing
-
-The main thread's target is fixed at 500 Hz. The legacy stored `hertz` field is
-layout compatibility, not a runtime rate selector. Each iteration measures the
-actual elapsed time with the firmware timer. After the work is complete,
-[`FloatOutBoyMainLoopTiming`](../crates/float-out-boy/src/package/threads.rs)
-subtracts rounded work ticks from the nominal period and sleeps for at least one
-system tick. Invalid elapsed samples fall back to the nominal sleep.
-
-The control path uses measured elapsed seconds, not `1 / 500`, for filters,
-integrators, setpoint motion, kinematics, Reverse Stop, and telemetry. The
-[`FrequencyTracker`](../crates/float-out-boy/src/package/state/frequency_tracker.rs)
-low-pass filters the observed frequency. After a strict one-second settle
-period, a change greater than three percent updates the filter frequency used
-by dependent runtime filters. Firmware which reports a zero IMU rate starts
-from the Refloat-compatible 620 Hz estimate until measurement settles.
-
-The system clock returns a `SystemInstant` every time it is read. Subtracting
-two readings gives a `TickDuration` in 100 µs ticks, including across rollover.
-The separate high-resolution counter returns a `HighResInstant`. Firmware
-reports elapsed time on that counter in `VescSeconds`. The main thread uses
-its `SampleRate` in hertz to schedule a `core::time::Duration` sleep rounded
-to whole system ticks.
-
-## Sensor-to-motor data flow
-
-The production path is:
-
-```text
-firmware IMU sample
-  -> package balance filter and measured elapsed time
-  -> typed attitude, motor, footpad, input, and ride state
-  -> smooth setpoint modifiers
-  -> torque-domain PID and booster
-  -> motor-torque saturation and current conversion
-  -> darkride/traction/output policy
-  -> firmware motor-current command
-  -> realtime and recorder telemetry
+```mermaid
+flowchart TD
+    build["ARM binary + Lisp + QML + store assets"] --> pkg[".vescpkg"]
+    pkg -.-> ui["VESC Tool · AppUI"]
+    pkg -.-> loader["Controller · LispBM"]
+    loader -->|load native library| rust["Float Out Boy · Rust"]
+    loader -->|optional polling| bms["BMS worker"]
+    bms -->|ext-bms| rust
+    ui <-->|app data and custom config| rust
+    cli["vescpkg-fob log"] <-->|command 31| rust
+    lcm["External light controller"] <-->|commands 24–29| rust
+    rust <-->|vescpkg-rs| fw["VESC firmware and hardware"]
 ```
 
-[`FloatOutBoyImuRead`](../crates/float-out-boy/src/package/imu_callback.rs)
-receives acceleration, angular velocity, and sample period in the firmware
-callback. It refreshes the balance filter, advances the ride-state/control path,
-and applies the motor command before returning. The main thread consumes the
-resulting state for slower inputs and transitions; it does not race a parallel
-balance step.
+The [build script](../crates/float-out-boy/build.rs) compresses the settings
+XML and records the source revision. The [package description](../crates/float-out-boy/package/pkgdesc.qml)
+names the loader, interface, description and icons. The
+[CLI](../crates/float-out-boy/cli/src/realtime.rs) runs separately and writes
+realtime responses to CSV.
 
-Invalid or unavailable inputs fail closed:
+The [Lisp loader](../crates/float-out-boy/package/code.lisp) loads the native
+library. [Package startup](../crates/float-out-boy/src/package.rs) installs
+state, takes the optional recorder buffer and reads settings in place before
+starting the workers and registering callbacks and Lisp extensions. Lisp can
+then query `ext-bms` even if main has yet to finish startup. With monitoring
+enabled and firmware 6.05 or later, the [BMS loop](../crates/float-out-boy/package/bms.lisp)
+sends cell voltages, temperatures and sample age every 200 ms when available.
 
-- startup remains outside `Running` until configuration, IMU, and state gates
-  allow engagement;
-- unknown firmware fault values remain faulted rather than becoming "no fault";
-- unavailable optional capabilities do not fabricate telemetry;
-- a stopped, disabled, faulted, or package-stop path releases or suppresses the
-  motor command according to the typed run state.
+Main reuses a successful early read. If it failed, main retries the EEPROM
+load with default fallback. Main initializes timing and publishes readiness
+before aux initializes the strip. On unload, the [SDK](../crates/vescpkg-rs/src/init/mod.rs)
+blocks new callbacks and drains the workers. The package stops the recorder
+and returns the payload to the SDK for disposal.
 
-## Setpoint composition
+## One running ride
 
-[`SmoothSetpoint`](../crates/float-out-boy/src/package/state/smooth_setpoint.rs)
-is the common state machine for turn tilt, remote tilt, ATR, torque tilt, and
-brake tilt. Each modifier owns its current value and direction. A configuration
-supplies:
+```mermaid
+flowchart TD
+    inputs["Footpads · controller · motor readings"] --> main["Main worker · 500 Hz target"]
+    main -->|engagement, faults, target angles| state["Shared package state"]
+    state -->|mode, targets, limits| imu["IMU callback"]
+    sample["Acceleration · angular rate · period"] --> imu
+    imu -->|attitude and balance current| state
+    state -->|filter and ride history| main
+    imu --> motor["Motor output policy"]
+    main -.->|IMU timeout| motor
+    imu --> recorder["Recorder if due"]
+    state -->|frame inputs and settings| aux["Aux worker · about 30 Hz"]
+    aux -->|motor settings and pin status| state
+    aux --> strip["LED rendering and DMA"]
+    aux -->|when stopped and due| backup["Firmware backup"]
+```
 
-- a base time constant;
-- separate on/off time constants;
-- separate on/off angular-speed limits; and
-- a multiplier used by the modifier's transition policy.
+The arrows show data dependencies. A main tick can see the results of several
+IMU callbacks. Each takes the state lock independently.
 
-Each update derives an exponential step from measured elapsed time, limits the
-maximum signed angle change, and moves toward the requested target without
-overshoot. Turning a modifier off therefore follows its configured off-rate
-instead of snapping to zero. Reset paths clear both the accumulated setpoint
-and transition direction.
+- [Main](../crates/float-out-boy/src/package/threads.rs) samples footpads,
+  motor telemetry and controller input outside the lock. After reacquiring
+  state it reads the clock, checks input age and remote priority, and reads
+  attitude. It updates ride state, alerts, charging and BMS faults. GPIO and
+  haptic audio commands run after the lock is released.
+- The [IMU callback](../crates/float-out-boy/src/package/imu_callback.rs)
+  samples firmware attitude before taking the lock. It accepts samples less
+  than 100 ms old, updates the balance filter, applies motor output and offers
+  the recorder a sample while holding the lock.
+- Aux takes a [frame snapshot](../crates/float-out-boy/src/package/state/internal_leds.rs),
+  renders outside the lock and publishes strip status. It then checks ride
+  state. A backup requires more than 200 m since the baseline and a board
+  outside Running. Failed writes leave the baseline intact and block retries
+  for five seconds. The motor configuration refresh has its own 500 ms timer.
 
-The ride-modifier layer composes the individual angles into the final balance
-setpoint. Sign is always explicit:
+The [fixed-rate scheduler](../crates/vescpkg-rs/src/timer.rs) subtracts work
+time from the 2 ms main period and sleeps for at least one system tick.
+Control uses measured elapsed time. The [frequency trackers](../crates/float-out-boy/src/package/state/frequency_tracker.rs)
+start with the configured IMU rate or a 620 Hz estimate if firmware reports
+zero. Aux checks when the measured rates have settled.
 
-- pitch/setpoint angles are degrees at the policy boundary and radians in the
-  IMU filter;
-- forward/reverse direction is derived from typed electrical speed and torque;
-- darkride inversion happens after the balance request is formed;
-- runtime telemetry exposes each modifier separately so clients need not
-  reverse the sum.
+## Engagement and motor output
 
-## Torque and current domains
+```mermaid
+stateDiagram-v2
+    Disabled --> Startup : Enable
+    Startup --> Disabled : Disable
+    Startup --> Ready : IMU ready
+    Ready --> Disabled : Disable
+    Ready --> Running : Engagement checks pass
+    Running --> Ready : Stop condition or IMU timeout
+```
 
-The control loop keeps proportional, rate, integral, and booster state in a
-motor-torque domain. [`MotorTorqueConstant`](../crates/float-out-boy/src/motor_torque.rs)
-derives newton-metres per amp from firmware FOC flux linkage and pole count.
-When those settings are unavailable or invalid, the explicit Refloat-compatible
-constant is used.
+[Main evaluates transitions](../crates/float-out-boy/src/package/state/imu_runtime.rs).
+Startup and engagement reset control history and seed the board target from
+pitch. A disable flag takes effect outside Running. Normal, Handtest and
+Flywheel are modes. Inverted riding, wheelslip and target adjustment are
+separate parts of [ride state](../crates/float-out-boy/src/protocol/ride_state.rs).
 
-The sequence in
-[`balance/step.rs`](../crates/float-out-boy/src/balance/step.rs) is:
+If more than 100 ms pass without an accepted IMU sample, main can move a
+running board to Ready and apply the [motor policy](../crates/float-out-boy/src/package/motor_control.rs)
+itself. Recovery needs fresh data and more than 200 ms since the last timeout
+before engagement checks can pass. Ready can also accept a remote move.
 
-1. update proportional/rate/integral torque from pitch and pitch-rate error;
-2. filter booster torque using measured elapsed time;
-3. apply soft-start and pitch-based current limits;
-4. combine PID and booster torque;
-5. convert configured motor-current limits into torque and clamp the request;
-6. apply darkride sign and traction-control filtering; and
-7. convert the final torque to `MotorCurrent` with the current firmware-derived
-   constant.
+### From a target angle to current
 
-This preserves physical torque when the motor constant changes. It also keeps
-the conversion boundary visible: PID gains and booster state do not silently
-become raw amps. Final saturation uses typed positive/negative motor and battery
-limits. Telemetry distinguishes requested balance current, measured motor
-current, directional current, filtered current, battery current, and booster
-torque.
-
-## Reverse Stop
-
-[`ReverseStop`](../crates/float-out-boy/src/package/state/reverse_stop.rs)
-uses absolute motor travel in metres, not a tick counter. Reverse travel beyond
-the entry threshold starts a smooth setpoint transition toward 17 degrees over
-0.25 m. Direction changes can reverse the target. A one-hertz elapsed-time
-filter smooths progress, and the stop timer shortens as distance progress
-increases.
-
-The state resets its distance origin and setpoint progress when the ride-state
-reset path runs. While disabled and inactive it continues tracking the current
-distance origin without creating a stop request. Completion, return travel,
-loss of the required footpad/state conditions, and reconfiguration all pass
-through explicit reset or stop-condition transitions rather than leaving the
-previous distance accumulator live.
+1. Main selects centering, reverse stop or protective pushback.
+   [Reverse Stop](../crates/float-out-boy/src/package/state/reverse_stop.rs)
+   scales a full 13° change over 0.18 m of travel and filters progress at 3 Hz.
+   Reversing direction can bring the target back toward zero.
+2. [Ride modifiers](../crates/float-out-boy/src/package/state/ride_modifiers.rs)
+   combine the base target with remote, terrain, torque, brake and turn tilt.
+   Each [smooth setpoint](../crates/vescpkg-rs/src/numeric/smooth_setpoint_compat.rs)
+   tracks its value and direction. Inverted riding freezes some modifiers.
+3. While Running, the IMU callback reads the targets and advances the
+   [balance loop](../crates/float-out-boy/src/balance/step.rs). It computes PID
+   and booster torque. The [motor constant](../crates/float-out-boy/src/motor_torque.rs)
+   converts rate and booster torque to current for soft start. The loop adds
+   the current from the angle and integral terms and clamps the result.
+4. Traction control can zero the request. Otherwise the callback applies the
+   orientation sign and smooths current before the output policy runs.
 
 ## Configuration and persistence
 
-[`config.rs`](../crates/float-out-boy/src/config.rs) owns the generated
-custom-config layout:
+```mermaid
+flowchart LR
+    full["Custom config"] -->|parse| candidate["Staged image"]
+    candidate -->|accepted| active["Active settings in RAM"]
+    tune["Tune commands"] -->|edit fields| active
+    active -->|custom write or save| pending["Pending image"]
+    pending -->|eligible to write| storage["EEPROM"]
+    storage -->|startup or restore| active
+```
 
-- serialized config length: **201 bytes**;
-- signature: `0x3d45f17b`;
-- default image: generated from `conf/settings.xml`;
-- access: typed field views and `FloatOutBoyConfigEditor`, not open-coded
-  offsets in control code.
+The [serialized image](../crates/float-out-boy/src/config.rs) occupies the first
+282 bytes of a 320-byte EEPROM slot, including the four signature bytes
+`19 1a 6c 1b`. The [writer](../crates/vescpkg-rs/src/eeprom.rs) zero-fills the
+tail, invalidates the signature, writes the payload and commits the signature
+last. [Defaults](../crates/float-out-boy/src/conf/default_config.dat) are
+embedded in the native image.
 
-[`config_storage.rs`](../crates/float-out-boy/src/package/state/config_storage.rs)
-wraps that config in a deterministic **320-byte EEPROM image**. The first word
-is the signature; the 201-byte config follows, with `FOB1` at `[316..320]` and zero padding between.
-Writes invalidate the signature first, write the payload, then write the valid
-signature last, so an interrupted write cannot look valid.
+The [custom configuration callback](../crates/float-out-boy/src/package/custom_config.rs)
+rejects malformed images and writes in Handtest or Flywheel. It preserves the
+enabled state while running. It applies accepted settings in RAM and requests
+persistence. A [tune packet](../crates/float-out-boy/src/package/state/tuning.rs)
+changes active fields in place. Command 4 requests a save and command 5
+reloads stored settings.
 
-Load behavior is explicit:
+The [persistence code](../crates/float-out-boy/src/package/state/config_storage.rs)
+defers writes while Running. In Ready, more than a second must have passed
+since disengagement. Startup and Disabled allow immediate writes. A callback or main
+takes the pending image and a token, releases the lock for EEPROM I/O, then
+reports the result with the token so it cannot overwrite a newer request.
 
-- a valid image becomes the active configuration;
-- an invalid signature/image loads generated defaults;
-- an EEPROM read failure also loads generated defaults but retains a distinct
-  diagnostic outcome;
-- startup and restore refresh every derived runtime slice after installing the
-  chosen image.
+## Telemetry and recording
 
-There are two mutation boundaries:
+The [dispatcher](../crates/float-out-boy/src/package/callbacks.rs) routes
+package ID 101. The [AppUI](../crates/float-out-boy/package/ui.qml) looks up
+field IDs with command 32 and requests realtime values with 31. Command 33
+lets a client select fields. A pitch-only request skips battery, temperature,
+trip and GNSS reads. The callback copies the package snapshot under the lock
+and encodes the reply after releasing it.
 
-- **Command 4** persists the current active image; **command 5** discards
-  unsaved changes and reloads EEPROM.
-- **The firmware custom-config callback** validates an exact 201-byte image,
-  rejects special-mode writes, preserves the enabled state while running,
-  persists the image, and then reconfigures.
-
-Legacy firmware IMU gains are migrated through typed firmware settings during
-startup/reload when the old value indicates migration is needed. This is a
-firmware-configuration write and is separate from the package's EEPROM image.
-
-Reconfiguration refreshes the balance filter, LED effects, beeper and disabled
-state, motor/config limits, setpoint filters, and other derived values. Mode
-shutdown paths such as hand-test and flywheel restore the persisted image
-before resuming normal control.
-
-## Shared SDK versus package policy
-
-Reusable `vescpkg-rs` mechanics include:
-
-- loader-owned state and package start/stop;
-- typed callback and thread contexts;
-- firmware capability discovery and optional-slot handling;
-- physical-unit newtypes and motor/config setting access;
-- EEPROM word/image operations;
-- recorder descriptor validation and bounded buffer access; and
-- app-data/custom-config callback registration.
-
-Float Out Boy owns:
-
-- command IDs and wire layouts;
-- ride states, fault policy, setpoint modifiers, and transition timing;
-- PID, torque normalization, saturation, and motor-command policy;
-- its 201-byte config schema and 320-byte persistence policy;
-- recorder field selection and pagination; and
-- board/package-specific footpad, LED, LCM, remote, and safety behavior.
-
-Keeping that boundary explicit prevents a single package's compatibility rules
-from becoming an SDK promise.
+The [recorder](../crates/float-out-boy/src/package/state/data_recorder.rs)
+uses a separate ring buffer. The SDK checks whether a sample is due before
+Float Out Boy encodes its fields. Command 41 controls recording and requests
+data. Commands 42 and 43 carry header and sample replies. See the
+[app-data protocol](float-out-boy-protocol.md) for packet layouts.
