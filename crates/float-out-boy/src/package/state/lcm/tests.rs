@@ -84,21 +84,15 @@ fn lcm_dispatch_recognizes_exactly_its_six_refloat_commands() {
 
 #[test]
 fn every_lcm_response_starts_with_the_refloat_package_and_command_ids() {
-    let state = LcmState::new(FloatOutBoyLedMode::External, false);
-    assert_eq!(
-        &state.light_info_response().as_bytes()[..2],
-        [
-            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::LcmLightInfo.id(),
-        ]
-    );
-    assert_eq!(
-        &state.device_info_response().as_bytes()[..2],
-        [
-            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::LcmDeviceInfo.id(),
-        ]
-    );
+    let mut state = external_state();
+    let firmware = FirmwareTest::new();
+    for command in [
+        FloatOutBoyAppDataCommand::LcmLightInfo,
+        FloatOutBoyAppDataCommand::LcmDeviceInfo,
+    ] {
+        let header = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command.id()];
+        assert!(dispatch(&mut state, &firmware, &header).starts_with(&header));
+    }
 }
 
 #[test]
@@ -466,6 +460,15 @@ fn battery_response_uses_float32_auto_and_disabled_lcm_stays_minimal() {
     state.set_lcm_hardware_mode_for_test(FloatOutBoyLedMode::Off);
     assert_eq!(dispatch(&mut state, &firmware, &[101, 25]), [101, 25, 0]);
     assert_eq!(dispatch(&mut state, &firmware, &[101, 24]), [101, 24]);
+}
+
+#[test]
+fn battery_response_encodes_the_enabled_level_directly_and_keeps_disabled_reply_short() {
+    assert_eq!(
+        encode_lcm_battery_response(Some(vescpkg_rs::BatteryLevel::from_fraction(0.5))).as_bytes(),
+        [101, 29, 0x3f, 0, 0, 0]
+    );
+    assert_eq!(encode_lcm_battery_response(None).as_bytes(), [101, 29]);
 }
 
 #[test]

@@ -88,8 +88,7 @@ fn selected_telemetry_samples_only_requested_fields() {
     let sample = |mask1: RtMask1, mask2: RtMask2| {
         let packet = selected_packet(0, mask1.bits(), &mask2.bits().to_be_bytes());
         let request = FloatOutBoyRealtimeSelectedRequest::parse(&packet[2..]).unwrap();
-        let values =
-            RuntimeAllDataTelemetrySnapshot::sample_selected(&firmware.telemetry(), request);
+        let values = TelemetrySample::sample_selected(&firmware.telemetry(), request);
         [
             values.motor_battery_voltage.is_some(),
             values.battery_level.is_some(),
@@ -133,7 +132,7 @@ fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
     let selected = |mask: RtMask1| {
         let packet = selected_packet(0, mask.bits(), &[]);
         let request = FloatOutBoyRealtimeSelectedRequest::parse(&packet[2..]).unwrap();
-        state.realtime_selected_snapshot(request).live_values
+        state.selected_live_values(request)
     };
     assert_eq!(
         selected(RtMask1::empty()),

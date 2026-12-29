@@ -611,41 +611,38 @@ fn evaluate_transition_phase(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MotorTemperatureWarning {
+enum TemperatureWarning {
     WarningOnly(FloatOutBoyBeepReason),
     Tiltback(FloatOutBoyBeepReason),
 }
 
 struct ProtectionSignals {
     high_voltage_threshold: Voltage,
-    low_voltage_threshold: Voltage,
     battery_voltage: Voltage,
     bms_faults: BmsFaults,
-    bms_temperature_reason: Option<FloatOutBoyBeepReason>,
-    motor_temperature_warning: Option<MotorTemperatureWarning>,
-}
-
-impl ProtectionSignals {
-    const fn has_bms_fault(&self, fault: BmsFaults) -> bool {
-        self.bms_faults.contains(fault)
-    }
 }
 
 fn protection_signals(state: &FloatOutBoyPackageState) -> ProtectionSignals {
+    ProtectionSignals {
+        high_voltage_threshold: pack_voltage_threshold(
+            state.serialized_config.high_voltage_threshold(),
+            state.motor_config.battery_cell_count,
+        ),
+        battery_voltage: state.all_data_payloads.motor_battery_voltage().voltage(),
+        bms_faults: state.bms.faults(),
+    }
+}
+
+fn temperature_warning(
+    state: &FloatOutBoyPackageState,
+    bms_faults: BmsFaults,
+) -> Option<TemperatureWarning> {
     use FloatOutBoyBeepReason as Reason;
 
-    let bms_faults = state.bms.faults();
-    let bms_temperature_reason = [
-        (BmsFaults::CELL_OVER_TEMPERATURE, Reason::TempCellOver),
-        (BmsFaults::CELL_UNDER_TEMPERATURE, Reason::TempCellUnder),
-        (BmsFaults::BMS_OVER_TEMPERATURE, Reason::BmsTempOver),
-    ]
-    .into_iter()
-    .find_map(|(fault, reason)| bms_faults.contains(fault).then_some(reason));
     let warning_margin = Temperature::from_degrees_celsius(3.0);
     let tiltback_margin = Temperature::from_degrees_celsius(1.0);
-    let motor_config = state.motor_config;
-    let motor_temperature_warning = [
+    let motor_config = &state.motor_config;
+    [
         (
             state.mosfet_temperature.temperature(),
             motor_config.mosfet_temperature_limit_start.temperature() - warning_margin,
@@ -660,27 +657,26 @@ fn protection_signals(state: &FloatOutBoyPackageState) -> ProtectionSignals {
     .into_iter()
     .find_map(|(temperature, threshold, reason)| {
         if temperature > threshold + tiltback_margin {
-            Some(MotorTemperatureWarning::Tiltback(reason))
+            Some(TemperatureWarning::Tiltback(reason))
         } else if temperature > threshold {
-            Some(MotorTemperatureWarning::WarningOnly(reason))
+            Some(TemperatureWarning::WarningOnly(reason))
         } else {
             None
         }
-    });
-    ProtectionSignals {
-        high_voltage_threshold: pack_voltage_threshold(
-            state.serialized_config.high_voltage_threshold(),
-            motor_config.battery_cell_count,
-        ),
-        low_voltage_threshold: pack_voltage_threshold(
-            state.serialized_config.low_voltage_threshold(),
-            motor_config.battery_cell_count,
-        ),
-        battery_voltage: state.all_data_payloads.motor_battery_voltage().voltage(),
-        bms_faults,
-        bms_temperature_reason,
-        motor_temperature_warning,
-    }
+    })
+    .or_else(|| {
+        [
+            (BmsFaults::CELL_OVER_TEMPERATURE, Reason::TempCellOver),
+            (BmsFaults::CELL_UNDER_TEMPERATURE, Reason::TempCellUnder),
+            (BmsFaults::BMS_OVER_TEMPERATURE, Reason::BmsTempOver),
+        ]
+        .into_iter()
+        .find_map(|(fault, reason)| {
+            bms_faults
+                .contains(fault)
+                .then_some(TemperatureWarning::Tiltback(reason))
+        })
+    })
 }
 
 fn directional_angle(angle: Angle, motor_erpm: Rpm) -> Angle {
@@ -736,11 +732,11 @@ fn select_high_voltage_decision(
 ) -> Option<ProtectiveDecision> {
     if !(duty > 0.05
         && (signals.battery_voltage > signals.high_voltage_threshold
-            || signals.has_bms_fault(BmsFaults::CELL_OVER_VOLTAGE)))
+            || signals.bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE)))
     {
         return None;
     }
-    let beep_reason = if signals.has_bms_fault(BmsFaults::CELL_OVER_VOLTAGE) {
+    let beep_reason = if signals.bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE) {
         FloatOutBoyBeepReason::CellHighVoltage
     } else {
         FloatOutBoyBeepReason::HighVoltage
@@ -748,7 +744,7 @@ fn select_high_voltage_decision(
     let tiltback = system_time_ticks.wrapping_duration_since(state.high_voltage_ticks)
         > TickDuration::saturating_from_millis(500)
         || signals.battery_voltage > signals.high_voltage_threshold + Voltage::from_volts(1.0)
-        || signals.has_bms_fault(BmsFaults::CELL_OVER_VOLTAGE);
+        || signals.bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE);
     let action = if tiltback {
         ProtectiveAlertAction::Tiltback {
             adjustment: FloatOutBoySetpointAdjustment::PushbackHighVoltage,
@@ -779,7 +775,7 @@ fn select_voltage_or_temp_decision(
     {
         return Some(decision);
     }
-    if signals.has_bms_fault(BmsFaults::CONNECTION) {
+    if signals.bms_faults.contains(BmsFaults::CONNECTION) {
         return Some(ProtectiveDecision::Alert {
             action: ProtectiveAlertAction::Tiltback {
                 adjustment: FloatOutBoySetpointAdjustment::PushbackError,
@@ -792,12 +788,10 @@ fn select_voltage_or_temp_decision(
             beeper_alert: FloatOutBoyBeeperAlert::Long(3),
         });
     }
-    if let Some(warning) = signals.motor_temperature_warning {
+    if let Some(warning) = temperature_warning(state, signals.bms_faults) {
         let (beep_reason, action) = match warning {
-            MotorTemperatureWarning::WarningOnly(reason) => {
-                (reason, ProtectiveAlertAction::HoldCurrent)
-            }
-            MotorTemperatureWarning::Tiltback(reason) => (
+            TemperatureWarning::WarningOnly(reason) => (reason, ProtectiveAlertAction::HoldCurrent),
+            TemperatureWarning::Tiltback(reason) => (
                 reason,
                 ProtectiveAlertAction::Tiltback {
                     adjustment: FloatOutBoySetpointAdjustment::PushbackTemperature,
@@ -814,29 +808,18 @@ fn select_voltage_or_temp_decision(
             beeper_alert: FloatOutBoyBeeperAlert::Long(3),
         });
     }
-    if let Some(reason) = signals.bms_temperature_reason {
-        return Some(ProtectiveDecision::Alert {
-            action: ProtectiveAlertAction::Tiltback {
-                adjustment: FloatOutBoySetpointAdjustment::PushbackTemperature,
-                target: directional_angle(
-                    state.serialized_config.low_voltage_pushback_angle(),
-                    phase.motor_erpm,
-                ),
-            },
-            beep_reason: reason,
-            beeper_alert: FloatOutBoyBeeperAlert::Long(3),
-        });
-    }
-    if duty > 0.05
-        && (signals.has_bms_fault(BmsFaults::CELL_UNDER_VOLTAGE)
-            || signals.battery_voltage < signals.low_voltage_threshold)
-    {
-        let beep_reason = if signals.has_bms_fault(BmsFaults::CELL_UNDER_VOLTAGE) {
+    let low_voltage_threshold = pack_voltage_threshold(
+        state.serialized_config.low_voltage_threshold(),
+        state.motor_config.battery_cell_count,
+    );
+    let cell_low = signals.bms_faults.contains(BmsFaults::CELL_UNDER_VOLTAGE);
+    if duty > 0.05 && (cell_low || signals.battery_voltage < low_voltage_threshold) {
+        let beep_reason = if cell_low {
             FloatOutBoyBeepReason::CellLowVoltage
         } else {
             FloatOutBoyBeepReason::LowVoltage
         };
-        let voltage_delta = signals.low_voltage_threshold - signals.battery_voltage;
+        let voltage_delta = low_voltage_threshold - signals.battery_voltage;
         let motor_current = state
             .all_data_payloads
             .directional_motor_current()
@@ -845,7 +828,7 @@ fn select_voltage_or_temp_decision(
         let tiltback = voltage_delta > Voltage::from_volts(2.0)
             || motor_current < Current::from_amps(5.0)
             || exceeds_low_voltage_sag_ratio(voltage_delta, motor_current)
-            || signals.has_bms_fault(BmsFaults::CELL_UNDER_VOLTAGE);
+            || cell_low;
         let action = if tiltback {
             ProtectiveAlertAction::Tiltback {
                 adjustment: FloatOutBoySetpointAdjustment::PushbackLowVoltage,
@@ -1063,7 +1046,7 @@ fn advance_running_control(
 ) {
     let signals = protection_signals(state);
     if signals.battery_voltage < signals.high_voltage_threshold
-        && !signals.has_bms_fault(BmsFaults::CELL_OVER_VOLTAGE)
+        && !signals.bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE)
     {
         state.high_voltage_ticks = system_time_ticks;
     }

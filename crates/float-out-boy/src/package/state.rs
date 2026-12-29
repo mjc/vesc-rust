@@ -54,7 +54,7 @@ mod motor_kinematics;
 mod motor_runtime;
 #[cfg(test)]
 mod motor_telemetry_tests;
-mod packet_response;
+pub(in crate::package) mod packet_response;
 mod remote_control;
 mod reverse_stop;
 #[cfg(test)]
@@ -88,17 +88,10 @@ use imu_runtime::ImuRuntimeSnapshot;
 pub(in crate::package) use internal_leds::{FloatOutBoyInternalLedOwner, InternalLedStepSnapshot};
 use konami::FloatOutBoyKonami;
 use lcm::LcmState;
-pub(in crate::package) use lcm::{
-    LcmPollTelemetrySnapshot, encode_lcm_battery_response, encode_lights_control_response,
-};
+pub(in crate::package) use lcm::{encode_lcm_battery_response, encode_lights_control_response};
 use motor_kinematics::MotorKinematicsTracker;
 pub(in crate::package) use motor_runtime::{
     MotorConfigSnapshot, MotorRuntimeSnapshot, snapshot_motor_config, snapshot_motor_runtime,
-};
-pub(in crate::package) use packet_response::{
-    AllDataQueryPlan, RuntimeAllDataTelemetrySnapshot, prepare_all_data_query, reply_all_data,
-    reply_info_snapshot, reply_legacy_realtime_data, reply_realtime_data, reply_realtime_data_ids,
-    reply_realtime_selected,
 };
 use remote_control::RemoteControlState;
 pub(in crate::package) use remote_control::{ControllerInputSnapshot, ControllerInputSource};
@@ -1123,10 +1116,6 @@ impl FloatOutBoyPackageState {
             None
         };
         (config_read, foc_audio)
-    }
-
-    pub(in crate::package) const fn motor_duty_raw(&self) -> Ratio {
-        self.motor_duty_raw
     }
 
     fn refresh_konami_runtime_state(

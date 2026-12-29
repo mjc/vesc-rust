@@ -3,73 +3,20 @@ use crate::protocol::{
     FloatOutBoyAllDataPayloads, FloatOutBoyAllDataRequest, FloatOutBoyRealtimeDataHeader,
     FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeMotorTemperatures,
     FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
+    encode_float_out_boy_all_data_fault_response,
     encode_float_out_boy_get_realtime_data_response_with_remote,
-    encode_float_out_boy_info_response, encode_float_out_boy_realtime_data_ids_response,
-    encode_float_out_boy_realtime_data_response_with_runtime,
+    encode_float_out_boy_info_response, encode_float_out_boy_realtime_data_response_with_runtime,
     encode_float_out_boy_realtime_selected_response,
 };
 use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::{
     AmpHoursCharged, AmpHoursDischarged, BatteryLevel, BatteryVoltage, FirmwareFault,
-    FirmwareFaultWireCode, OdometerMeters, SignedRatio, SystemInstant, TripDistance,
-    WattHoursCharged, WattHoursDischarged,
+    OdometerMeters, SignedRatio, SystemInstant, TripDistance, WattHoursCharged,
+    WattHoursDischarged,
 };
-use vescpkg_rs::{DataRecorderFlags, MotorTelemetry};
+use vescpkg_rs::{AppDataReply, MotorTelemetry, StatefulCallbackContext};
 
-#[derive(Clone, Copy)]
-pub(in crate::package) struct InfoSnapshot {
-    hardware_led_mode_id: u8,
-    internal_leds_capable: bool,
-    data_recorder_capable: bool,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::package) struct LegacyRealtimeSnapshot {
-    all_data_payloads: FloatOutBoyAllDataPayloads,
-    remote_input: SignedRatio,
-    atr_accel_diff: f32,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::package) struct RealtimeHeaderSnapshot {
-    fatal_error: bool,
-    data_recorder: DataRecorderFlags,
-}
-
-impl RealtimeHeaderSnapshot {
-    fn into_header(
-        self,
-        payloads: &FloatOutBoyAllDataPayloads,
-        timestamp: SystemInstant,
-    ) -> FloatOutBoyRealtimeDataHeader {
-        FloatOutBoyRealtimeDataHeader::new(
-            timestamp,
-            payloads.ride_state(),
-            payloads.footpad().state(),
-            payloads.beep_reason(),
-        )
-        .with_fatal_error(self.fatal_error)
-        .with_data_recorder(self.data_recorder)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::package) struct RealtimeDataSnapshot {
-    all_data_payloads: FloatOutBoyAllDataPayloads,
-    header: RealtimeHeaderSnapshot,
-    tail: FloatOutBoyRealtimeTail,
-    live_values: FloatOutBoyRealtimeLiveValues,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::package) struct RealtimeSelectedSnapshot {
-    all_data_payloads: FloatOutBoyAllDataPayloads,
-    header: RealtimeHeaderSnapshot,
-    live_values: FloatOutBoyRealtimeLiveValues,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::package) struct RuntimeAllDataTelemetrySnapshot {
+struct TelemetrySample {
     motor_battery_voltage: Option<BatteryVoltage>,
     distance_abs: Option<TripDistance>,
     mosfet_temperature: Option<vescpkg_rs::MosfetTemperature>,
@@ -82,8 +29,8 @@ pub(in crate::package) struct RuntimeAllDataTelemetrySnapshot {
     battery_level: Option<BatteryLevel>,
 }
 
-impl RuntimeAllDataTelemetrySnapshot {
-    pub(in crate::package) fn sample_realtime(telemetry: &impl MotorTelemetry) -> Self {
+impl TelemetrySample {
+    fn sample_realtime(telemetry: &impl MotorTelemetry) -> Self {
         Self::sample(
             telemetry,
             RtMask1::BATTERY_VOLTAGE | RtMask1::MOSFET_TEMP | RtMask1::MOTOR_TEMP,
@@ -91,7 +38,7 @@ impl RuntimeAllDataTelemetrySnapshot {
         )
     }
 
-    pub(in crate::package) fn sample_selected(
+    fn sample_selected(
         telemetry: &impl MotorTelemetry,
         request: FloatOutBoyRealtimeSelectedRequest,
     ) -> Self {
@@ -179,200 +126,188 @@ impl RuntimeAllDataTelemetrySnapshot {
     }
 }
 
-pub(in crate::package) enum AllDataQueryPlan {
-    Invalid,
-    Fault(FirmwareFaultWireCode),
-    State(FloatOutBoyAllDataRequest, RuntimeAllDataTelemetrySnapshot),
-}
-
-pub(in crate::package) fn prepare_all_data_query(
+// Sample firmware before taking the state lock. Each query copies its inputs
+// in one read and does the encoding and reply after releasing the lock.
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn all_data(
+    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
     telemetry: &impl MotorTelemetry,
+    reply: &mut AppDataReply<'_>,
     payload: &[u8],
-) -> AllDataQueryPlan {
-    // C map: `on_command_received` only calls `cmd_send_all_data` for
-    // three-byte COMMAND_GET_ALLDATA packets at `third_party/float-out-boy/src/main.c:2212-2218`.
-    let request = FloatOutBoyAllDataRequest::parse_payload(payload);
-    match (request, telemetry.firmware_fault()) {
-        (None, _) | (Some(_), FirmwareFault::Unknown) => AllDataQueryPlan::Invalid,
-        (Some(_), FirmwareFault::Active(fault)) => AllDataQueryPlan::Fault(fault.wire_code()),
-        // Preserve the fail-closed behavior for an ABI value this SDK
-        // cannot safely represent in Float Out Boy's wire format.
-        (Some(request), _) => {
-            let mode = request.mode();
-            let mut mask1 = RtMask1::BATTERY_VOLTAGE;
-            let mut mask2 = RtMask2::empty();
-            if mode.includes_mode2() {
-                mask1 |= RtMask1::MOSFET_TEMP | RtMask1::MOTOR_TEMP;
-                mask2 |= RtMask2::DISTANCE_ABS;
-            }
-            if mode.includes_mode3() {
-                mask1 |= RtMask1::BATTERY_SOC;
-                mask2 |= RtMask2::ODOMETER
-                    | RtMask2::AMP_HOURS
-                    | RtMask2::AMP_HOURS_CHARGED
-                    | RtMask2::WATT_HOURS
-                    | RtMask2::WATT_HOURS_CHARGED;
-            }
-            AllDataQueryPlan::State(
-                request,
-                RuntimeAllDataTelemetrySnapshot::sample(telemetry, mask1, mask2),
-            )
+) -> bool {
+    let Some(request) = FloatOutBoyAllDataRequest::parse_payload(payload) else {
+        return false;
+    };
+    match telemetry.firmware_fault() {
+        FirmwareFault::Unknown => return false,
+        FirmwareFault::Active(fault) => {
+            return reply
+                .write(encode_float_out_boy_all_data_fault_response(fault.wire_code()).as_bytes())
+                .is_ok();
         }
+        FirmwareFault::None => {}
     }
-}
-
-pub(in crate::package) fn reply_info_snapshot(
-    snapshot: InfoSnapshot,
-    gnss_capable: bool,
-    payload: &[u8],
-    reply: &mut impl FnMut(&[u8]) -> bool,
-) -> bool {
-    // C map: `on_command_received` dispatches COMMAND_INFO at
-    // `third_party/float-out-boy/src/main.c:2158-2160`; `cmd_info` writes
-    // the requested v1 or v2 metadata shape at
-    // `third_party/float-out-boy/src/main.c:2070-2139`.
-    let response = encode_float_out_boy_info_response(
-        payload,
-        snapshot.hardware_led_mode_id,
-        snapshot.internal_leds_capable,
-        snapshot.data_recorder_capable,
-        gnss_capable,
-    );
-    reply(response.as_bytes())
-}
-
-pub(in crate::package) fn reply_realtime_data_ids(reply: &mut impl FnMut(&[u8]) -> bool) -> bool {
-    // C map: `on_command_received` dispatches realtime-data IDs at
-    // `third_party/float-out-boy/src/main.c:2275-2277`; `cmd_realtime_data_ids`
-    // sends the counted ID table at `third_party/float-out-boy/src/main.c:1876-1901`.
-    // Keep the response as callback-local bytes like upstream's stack buffer.
-    reply(&encode_float_out_boy_realtime_data_ids_response())
-}
-
-pub(in crate::package) fn reply_legacy_realtime_data(
-    snapshot: LegacyRealtimeSnapshot,
-    reply: &mut impl FnMut(&[u8]) -> bool,
-) -> bool {
-    // C map: `on_command_received` dispatches legacy `COMMAND_GET_RTDATA` at
-    // `third_party/float-out-boy/src/main.c:2162-2164`.
-    reply(
-        &encode_float_out_boy_get_realtime_data_response_with_remote(
-            &snapshot.all_data_payloads,
-            snapshot.remote_input,
-            snapshot.atr_accel_diff,
-        ),
-    )
-}
-
-pub(in crate::package) fn reply_realtime_data(
-    mut snapshot: RealtimeDataSnapshot,
-    telemetry: RuntimeAllDataTelemetrySnapshot,
-    timestamp: SystemInstant,
-    reply: &mut impl FnMut(&[u8]) -> bool,
-) -> bool {
-    telemetry.apply_in_place(&mut snapshot.all_data_payloads);
-    // Float Out Boy's main loop updates `d->time.now` before app-data reads it
-    // in `cmd_realtime_data` at `third_party/float-out-boy/src/main.c:1931`.
-    let header = snapshot
-        .header
-        .into_header(&snapshot.all_data_payloads, timestamp);
-    reply(
-        encode_float_out_boy_realtime_data_response_with_runtime(
-            &snapshot.all_data_payloads,
-            header,
-            snapshot.tail,
-            snapshot.live_values,
-        )
-        .as_bytes(),
-    )
-}
-
-pub(in crate::package) fn reply_realtime_selected(
-    request: FloatOutBoyRealtimeSelectedRequest,
-    mut snapshot: RealtimeSelectedSnapshot,
-    telemetry: RuntimeAllDataTelemetrySnapshot,
-    gnss: Option<vescpkg_rs::GnssSnapshot>,
-    timestamp: SystemInstant,
-    reply: &mut impl FnMut(&[u8]) -> bool,
-) -> bool {
-    telemetry.apply_in_place(&mut snapshot.all_data_payloads);
-    let header = snapshot
-        .header
-        .into_header(&snapshot.all_data_payloads, timestamp);
-    reply(
-        encode_float_out_boy_realtime_selected_response(
-            request,
-            &snapshot.all_data_payloads,
-            header,
-            snapshot.live_values,
-            gnss,
-        )
-        .as_bytes(),
-    )
-}
-
-pub(in crate::package) fn reply_all_data(
-    request: FloatOutBoyAllDataRequest,
-    mut all_data_payloads: FloatOutBoyAllDataPayloads,
-    motor_duty_raw: vescpkg_rs::Ratio,
-    telemetry: RuntimeAllDataTelemetrySnapshot,
-    reply: &mut impl FnMut(&[u8]) -> bool,
-) -> bool {
-    telemetry.apply_in_place(&mut all_data_payloads);
-    // Refloat `cmd_send_all_data` encodes unfiltered `d->motor.duty_raw * 100 + 128`.
-    all_data_payloads.set_duty_cycle(vescpkg_rs::DutyCycle::new(SignedRatio::clamped(
-        motor_duty_raw.as_ratio(),
+    let mode = request.mode();
+    let mut mask1 = RtMask1::BATTERY_VOLTAGE;
+    let mut mask2 = RtMask2::empty();
+    if mode.includes_mode2() {
+        mask1 |= RtMask1::MOSFET_TEMP | RtMask1::MOTOR_TEMP;
+        mask2 |= RtMask2::DISTANCE_ABS;
+    }
+    if mode.includes_mode3() {
+        mask1 |= RtMask1::BATTERY_SOC;
+        mask2 |= RtMask2::ODOMETER
+            | RtMask2::AMP_HOURS
+            | RtMask2::AMP_HOURS_CHARGED
+            | RtMask2::WATT_HOURS
+            | RtMask2::WATT_HOURS_CHARGED;
+    }
+    let sampled = TelemetrySample::sample(telemetry, mask1, mask2);
+    let (mut payloads, duty) =
+        context.with_state(|state| (state.all_data_payloads, state.motor_duty_raw));
+    sampled.apply_in_place(&mut payloads);
+    // Command 7 reports raw duty and leaves the last beep reason intact.
+    payloads.set_duty_cycle(vescpkg_rs::DutyCycle::new(SignedRatio::clamped(
+        duty.as_ratio(),
     )));
-    // Refloat commit 98bfe765 keeps the last reason available to
-    // later command-7 readers after its active condition ends.
-    reply(all_data_payloads.encode_response(request).as_bytes())
+    reply
+        .write(payloads.encode_response(request).as_bytes())
+        .is_ok()
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn info(
+    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    reply: &mut AppDataReply<'_>,
+    payload: &[u8],
+) -> bool {
+    let gnss = context
+        .firmware()
+        .gnss()
+        .snapshot()
+        .is_ok_and(|sample| sample.sample_time() != vescpkg_rs::SampleTime::Unavailable);
+    let (mode, internal, recorder) = context.with_state(|state| {
+        (
+            state.serialized_config.hardware_led_mode().id(),
+            state.internal_leds_capable(),
+            state.data_recorder.has_capability(),
+        )
+    });
+    let response = encode_float_out_boy_info_response(payload, mode, internal, recorder, gnss);
+    reply.write(response.as_bytes()).is_ok()
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn legacy_realtime(
+    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    reply: &mut AppDataReply<'_>,
+) -> bool {
+    let (payloads, remote, accel_diff) = context.with_state(|state| {
+        (
+            state.all_data_payloads,
+            state.remote_control.input(),
+            state.ride_modifiers.atr_accel_diff(),
+        )
+    });
+    reply
+        .write(
+            &encode_float_out_boy_get_realtime_data_response_with_remote(
+                &payloads, remote, accel_diff,
+            ),
+        )
+        .is_ok()
+}
+
+// Keep the ID table on this command's stack frame.
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn realtime_ids(reply: &mut AppDataReply<'_>) -> bool {
+    reply
+        .write(&crate::protocol::encode_float_out_boy_realtime_data_ids_response())
+        .is_ok()
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn realtime_data(
+    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    telemetry: &impl MotorTelemetry,
+    reply: &mut AppDataReply<'_>,
+    now: &mut impl FnMut() -> SystemInstant,
+) -> bool {
+    let sampled = TelemetrySample::sample_realtime(telemetry);
+    let timestamp = now();
+    let (mut payloads, header, tail, live) = context.with_state(|state| {
+        (
+            state.all_data_payloads,
+            state.realtime_header(timestamp),
+            FloatOutBoyRealtimeTail::new(
+                state.alert_tracker.active_alert_mask(),
+                state.alert_tracker.firmware_fault_code(),
+            ),
+            FloatOutBoyPackageState::realtime_live_values(
+                &state.frequency_trackers.imu,
+                state.latency_tracker,
+                &state.remote_control,
+                &state.ride_modifiers,
+            ),
+        )
+    });
+    sampled.apply_in_place(&mut payloads);
+    let packet =
+        encode_float_out_boy_realtime_data_response_with_runtime(&payloads, header, tail, live);
+    reply.write(packet.as_bytes()).is_ok()
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(in crate::package) fn realtime_selected(
+    context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
+    telemetry: &impl MotorTelemetry,
+    reply: &mut AppDataReply<'_>,
+    payload: &[u8],
+    now: &mut impl FnMut() -> SystemInstant,
+) -> bool {
+    let Some(request) = FloatOutBoyRealtimeSelectedRequest::parse(payload) else {
+        return false;
+    };
+    let gnss = if request.selects_gnss() {
+        let Ok(snapshot) = context.firmware().gnss().snapshot() else {
+            return false;
+        };
+        Some(snapshot)
+    } else {
+        None
+    };
+    let sampled = TelemetrySample::sample_selected(telemetry, request);
+    let timestamp = now();
+    let (mut payloads, header, live) = context.with_state(|state| {
+        (
+            state.all_data_payloads,
+            state.realtime_header(timestamp),
+            state.selected_live_values(request),
+        )
+    });
+    sampled.apply_in_place(&mut payloads);
+    let packet =
+        encode_float_out_boy_realtime_selected_response(request, &payloads, header, live, gnss);
+    reply.write(packet.as_bytes()).is_ok()
 }
 
 impl FloatOutBoyPackageState {
-    fn realtime_header_snapshot(&self) -> RealtimeHeaderSnapshot {
-        RealtimeHeaderSnapshot {
-            fatal_error: self.alert_tracker.fatal_error(),
-            data_recorder: self.data_recorder.available_flags(),
-        }
+    fn realtime_header(&self, timestamp: SystemInstant) -> FloatOutBoyRealtimeDataHeader {
+        let payloads = &self.all_data_payloads;
+        FloatOutBoyRealtimeDataHeader::new(
+            timestamp,
+            payloads.ride_state(),
+            payloads.footpad().state(),
+            payloads.beep_reason(),
+        )
+        .with_fatal_error(self.alert_tracker.fatal_error())
+        .with_data_recorder(self.data_recorder.available_flags())
     }
 
-    pub(in crate::package) fn info_snapshot(&self) -> InfoSnapshot {
-        InfoSnapshot {
-            hardware_led_mode_id: self.serialized_config.hardware_led_mode().id(),
-            internal_leds_capable: self.internal_leds_capable(),
-            data_recorder_capable: self.data_recorder.has_capability(),
-        }
-    }
-
-    pub(in crate::package) fn legacy_realtime_snapshot(&self) -> LegacyRealtimeSnapshot {
-        LegacyRealtimeSnapshot {
-            all_data_payloads: self.all_data_payloads,
-            remote_input: self.remote_control.input(),
-            atr_accel_diff: self.ride_modifiers.atr_accel_diff(),
-        }
-    }
-
-    pub(in crate::package) fn realtime_data_snapshot(&self) -> RealtimeDataSnapshot {
-        RealtimeDataSnapshot {
-            all_data_payloads: self.all_data_payloads,
-            header: self.realtime_header_snapshot(),
-            tail: FloatOutBoyRealtimeTail::new(
-                self.alert_tracker.active_alert_mask(),
-                self.alert_tracker.firmware_fault_code(),
-            ),
-            live_values: Self::realtime_live_values(
-                &self.frequency_trackers.imu,
-                self.latency_tracker,
-                &self.remote_control,
-                &self.ride_modifiers,
-            ),
-        }
-    }
-
-    pub(in crate::package) fn realtime_selected_snapshot(
+    fn selected_live_values(
         &self,
         request: FloatOutBoyRealtimeSelectedRequest,
-    ) -> RealtimeSelectedSnapshot {
+    ) -> FloatOutBoyRealtimeLiveValues {
         let mask = RtMask1::from_bits_retain(request.mask1());
         let mut live_values = FloatOutBoyRealtimeLiveValues::default();
         if mask.contains(RtMask1::LOOP_FREQUENCY) {
@@ -382,11 +317,7 @@ impl FloatOutBoyPackageState {
         if mask.contains(RtMask1::REMOTE_INPUT) {
             live_values = live_values.with_remote_input(self.remote_control.input());
         }
-        RealtimeSelectedSnapshot {
-            all_data_payloads: self.all_data_payloads,
-            header: self.realtime_header_snapshot(),
-            live_values,
-        }
+        live_values
     }
 }
 

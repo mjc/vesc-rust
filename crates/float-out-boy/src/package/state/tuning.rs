@@ -72,8 +72,8 @@ struct LinearRule {
     field: CustomConfigRawField<2>,
     payload_idx: u8,
     extract: Extract,
-    mul_tens: u8,
-    add_tens: u8,
+    mul: i16,
+    add: i16,
 }
 
 impl LinearRule {
@@ -81,19 +81,15 @@ impl LinearRule {
         field: CustomConfigRawField<2>,
         payload_idx: u8,
         extract: Extract,
-        mul: u16,
-        add: u16,
+        mul: i16,
+        add: i16,
     ) -> Self {
-        assert!(mul.is_multiple_of(10) && mul / 10 <= 255);
-        assert!(add.is_multiple_of(10) && add / 10 <= 255);
-        let [mul_tens, ..] = (mul / 10).to_le_bytes();
-        let [add_tens, ..] = (add / 10).to_le_bytes();
         Self {
             field,
             payload_idx,
             extract,
-            mul_tens,
-            add_tens,
+            mul,
+            add,
         }
     }
 }
@@ -638,10 +634,7 @@ fn apply_linear_rules(
             let raw = if zero_passthrough && value == 0 {
                 0
             } else {
-                value
-                    .saturating_mul(i16::from(rule.mul_tens))
-                    .saturating_add(i16::from(rule.add_tens))
-                    .saturating_mul(10)
+                value.saturating_mul(rule.mul).saturating_add(rule.add)
             };
             let _ = config.set_raw_i16(rule.field, raw);
         }
