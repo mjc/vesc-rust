@@ -21,7 +21,7 @@ provisional-bulk-eeprom = ["vescpkg-rs/provisional-bulk-eeprom"]
 test-support = ["vescpkg-rs/test-support"]
 
 [dependencies]
-bitflags = { version = "2.13.2", default-features = false }
+bitflags = { version = "2.13.3", default-features = false }
 pin-init = "0.2.0"
 refloat-protocol = { path = "../refloat-protocol" }
 vesc-protocol = { path = "../vesc-protocol" }

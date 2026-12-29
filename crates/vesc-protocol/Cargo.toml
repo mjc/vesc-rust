@@ -20,7 +20,7 @@ control-loop = []
 vescpkg-derive = { path = "../vescpkg-derive", optional = true }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
-no-panic = { version = "0.1.37", optional = true }
+no-panic = { version = "0.1.38", optional = true }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true
