@@ -17,11 +17,11 @@ fn bms_sample_from_lisp_args(args: &LispArgs<'_>) -> Option<BmsSample> {
 }
 
 impl vescpkg_rs::LbmExtension<KeelShared> for ExtKeelBms {
-    fn call(shared: &KeelShared, args: LispArgs<'_>, lock: &mut NoSlowIo) -> LispValue {
+    fn call(shared: &KeelShared, args: LispArgs<'_>, _lock: &mut NoSlowIo) -> LispValue {
         let Some(sample) = bms_sample_from_lisp_args(&args) else {
             return LispValue::boolean(false);
         };
-        shared.with_session(lock, |session| session.record_bms_sample(sample));
+        shared.record_bms_sample(sample);
         LispValue::boolean(true)
     }
 }

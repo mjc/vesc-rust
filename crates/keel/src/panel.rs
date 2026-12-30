@@ -141,7 +141,10 @@ impl Session {
                 true
             }
             PanelRequest::Timing => {
-                return Some(self.timing.encode(self.sample_count(), self.is_armed()));
+                return Some(
+                    self.timing
+                        .encode(self.sample_count(), self.control.mode().is_some()),
+                );
             }
             PanelRequest::Trace(request) => {
                 return match self.control.panel_access() {
@@ -302,8 +305,14 @@ impl AppDataHandler<KeelShared> for Panel {
     ) {
         let bytes = packet.as_bytes();
         if let Some(request) = lcm::Request::parse(bytes) {
-            let response =
-                shared.with_session(io, |session| lcm::handle_request(session, &request));
+            let telemetry = shared.telemetry_snapshot.read();
+            let reading = shared.latest_reading.read();
+            let response = lcm::handle_request(
+                &mut self.lcm_name,
+                telemetry.as_ref(),
+                reading.as_ref(),
+                &request,
+            );
             match response {
                 lcm::Response::Poll(snapshot) => match snapshot {
                     Some(snapshot) => {
@@ -325,7 +334,10 @@ impl AppDataHandler<KeelShared> for Panel {
             return;
         }
         if let Some(bytes) = shared.with_session(io, |session| {
-            session.packet(packet.as_bytes(), fw.clock().now(), &fw.motor())
+            shared.sync_from_imu(session);
+            let reply_bytes = session.packet(packet.as_bytes(), fw.clock().now(), &fw.motor());
+            shared.sync_mirrors(session);
+            reply_bytes
         }) {
             let _ = reply.write_bytes(&bytes);
         }

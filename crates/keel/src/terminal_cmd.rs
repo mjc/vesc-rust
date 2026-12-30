@@ -82,20 +82,36 @@ impl StatefulTerminalHandler<super::KeelShared> for KeelTerminal {
         let mut log = FirmwareLog::<320>::new();
         match parse_command(arg, subarg, third) {
             Command::Status => {
-                let snapshot = shared.with_session(io, |s| Status {
-                    control: s.control,
-                    count: s.sample_count(),
-                    observed_hz: s.observed_hz,
-                    active_fault_code: s.active_fault_code,
-                    fault_events: s.fault_events,
-                    persistence: s.config_persistence_status(),
-                    config_revision: s.config_revision,
-                    saved_config_revision: s.saved_config_revision,
-                    max_work: s.max_work,
-                    max_callback: s.timing.max_callback,
-                    last_limit: s.last_limit,
-                    assist_limit: s.reading().and_then(|reading| reading.assistance_limit()),
-                });
+                let Some(tel) = shared.telemetry_snapshot.read() else {
+                    log.write_bytes(b"busy");
+                    let _ = log.flush(io);
+                    return;
+                };
+                let reading_env = shared.latest_reading.read();
+                let reading = reading_env.map(crate::channels::ReadingEnvelope::to_reading);
+                let max_callback = shared
+                    .imu_timing
+                    .read()
+                    .map_or(VescSeconds::ZERO, |timing| timing.max_callback);
+                let snapshot = Status {
+                    control: tel.effective_control(),
+                    count: reading_env.as_ref().map_or(tel.count, |env| env.seq),
+                    observed_hz: tel.observed_hz,
+                    active_fault_code: reading.as_ref().map_or(tel.active_fault_code, |r| {
+                        r.firmware_fault.active_and_wire_code().1
+                    }),
+                    fault_events: tel.fault_events,
+                    persistence: tel.effective_persistence(),
+                    config_revision: tel.config_revision,
+                    saved_config_revision: tel.effective_saved_revision(),
+                    max_work: tel.max_work,
+                    max_callback,
+                    last_limit: tel.effective_last_limit(),
+                    assist_limit: reading
+                        .as_ref()
+                        .and_then(super::session::Reading::assistance_limit)
+                        .or_else(|| tel.effective_assist_limit()),
+                };
                 let telemetry = fw.telemetry();
                 let fault_desc =
                     telemetry.firmware_fault_description_for(snapshot.active_fault_code);
@@ -107,31 +123,36 @@ impl StatefulTerminalHandler<super::KeelShared> for KeelTerminal {
                 format_status_line(&mut log, snapshot, fault_desc, abi_rev);
             }
             Command::Config => {
-                let snapshot = shared.with_session(io, |s| ConfigSnapshot {
-                    board: s.settings.board(),
-                    resistance: s.settings.resistance(),
-                    drive: s.settings.drive_current(),
-                    brake: s.settings.brake_current(),
-                    discharge: s.settings.discharge_current(),
-                    charge: s.settings.charge_current(),
-                    min_voltage: s.settings.min_voltage(),
-                    max_voltage: s.settings.max_voltage(),
-                });
+                let Some(snapshot) = shared.config_snapshot.read() else {
+                    log.write_bytes(b"busy");
+                    let _ = log.flush(io);
+                    return;
+                };
+                let mut settings = crate::settings::KeelSettings::DEFAULT;
+                snapshot.copy_effective_settings(&mut settings);
+                let snapshot = ConfigSnapshot {
+                    board: settings.board(),
+                    resistance: settings.resistance(),
+                    drive: settings.drive_current(),
+                    brake: settings.brake_current(),
+                    discharge: settings.discharge_current(),
+                    charge: settings.charge_current(),
+                    min_voltage: settings.min_voltage(),
+                    max_voltage: settings.max_voltage(),
+                };
                 format_config_line(&mut log, snapshot);
             }
             Command::Plot(action) => {
                 let enabled = match action {
                     PlotAction::Enable => {
-                        let enabled = true;
-                        shared.with_session(io, |s| s.plot_enabled = enabled);
-                        enabled
+                        shared.plot_enabled.set();
+                        true
                     }
                     PlotAction::Disable => {
-                        let enabled = false;
-                        shared.with_session(io, |s| s.plot_enabled = enabled);
-                        enabled
+                        shared.plot_enabled.clear();
+                        false
                     }
-                    PlotAction::Query => shared.with_session(io, |s| s.plot_enabled),
+                    PlotAction::Query => shared.plot_enabled.is_set(),
                 };
                 format_plot_line(&mut log, enabled);
             }

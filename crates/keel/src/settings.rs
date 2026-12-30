@@ -475,6 +475,38 @@ impl KeelSettings {
         })
     }
 
+    /// Reconstruct settings from a session-published [`crate::channels::SettingsSnapshot`]
+    /// directly into `self` without re-running full electrical limit parsing on
+    /// the 500 Hz IMU callback stack.
+    pub(crate) fn copy_from_snapshot(&mut self, snap: &crate::channels::SettingsSnapshot) {
+        let Ok(mode) = Self::parse_equilibrium_mode(snap.equilibrium_mode) else {
+            *self = Self::DEFAULT;
+            return;
+        };
+        let Ok(board) = BoardParams::parse(RawBoardParams {
+            radius_m: snap.radius_m,
+            kt_nm_per_a: snap.kt_nm_per_a,
+            mass_kg: snap.mass_kg,
+            wheel_inertia_kg_m2: snap.wheel_inertia_kg_m2,
+            posture_gain_deg_per_grade: snap.posture_gain_deg_per_grade,
+            pole_pairs: snap.pole_pairs,
+            mode,
+        }) else {
+            *self = Self::DEFAULT;
+            return;
+        };
+        self.board = board;
+        self.electrical = ElectricalLimits {
+            drive: Current::from_amps(snap.drive_a),
+            brake: Current::from_amps(snap.brake_a),
+            discharge: Current::from_amps(snap.discharge_a),
+            charge: Current::from_amps(snap.charge_a),
+            min_voltage: Voltage::from_volts(snap.min_v),
+            max_voltage: Voltage::from_volts(snap.max_v),
+        };
+        self.resistance = MotorResistance(Resistance::from_ohms(snap.resistance_ohm));
+    }
+
     /// Parse a `KEEL\x02` app-data `0x0b` configuration write against the active settings.
     pub(crate) fn parse_app_data_edit(
         mode: keel_protocol::EquilibriumMode,

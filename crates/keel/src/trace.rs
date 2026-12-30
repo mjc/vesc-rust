@@ -15,7 +15,7 @@ const RUNDOWN_DENSE_SAMPLES: usize = 12;
 const RUNDOWN_INTERVAL_TICKS: u32 = 200;
 
 #[inline(never)]
-fn encode_row(
+pub(crate) fn encode_row(
     packed: &mut [u8; ROW_BYTES],
     reading: &Reading,
     previous: Option<(SystemInstant, Current)>,
@@ -143,7 +143,7 @@ fn encode_summary(
     Some(reply.to_wire_bytes())
 }
 
-const ROW_BYTES: usize = 26;
+pub(crate) const ROW_BYTES: usize = 26;
 const LEGACY_ROW_BYTES: usize = 24;
 
 pub(crate) const fn limit_reason(reason: RollingLimit) -> keel_protocol::StopReason {
@@ -332,6 +332,7 @@ impl Trace {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn record_with_reference(
         &mut self,
         reading: &Reading,
@@ -341,20 +342,35 @@ impl Trace {
         if self.records.is_none() {
             return;
         }
-        let time = reading.frame.acquired;
-        let rundown_target = target.rundown_target();
         let mut packed_row = [0; ROW_BYTES];
         encode_row(&mut packed_row, reading, previous, target);
+        self.record_encoded_row(
+            &packed_row,
+            reading.frame.acquired,
+            target.rundown_target().code(),
+        );
+    }
+
+    pub(crate) fn record_encoded_row(
+        &mut self,
+        packed_row: &[u8; ROW_BYTES],
+        time: SystemInstant,
+        rundown_target_code: u8,
+    ) {
+        if self.records.is_none() {
+            return;
+        }
+        let rundown_target = RundownTarget::from_code(rundown_target_code);
         match &mut self.state {
             CaptureState::Capturing => {
                 if let Some(records) = self.records.as_mut() {
-                    let _ = records.push(&packed_row);
+                    let _ = records.push(packed_row);
                 }
             }
             CaptureState::Frozen { terminal, .. } => {
                 if *terminal == TerminalSlot::InFlight {
                     if let Some(records) = self.records.as_mut() {
-                        let _ = records.push(&packed_row);
+                        let _ = records.push(packed_row);
                     }
                     self.pending_terminal = None;
                     *terminal = TerminalSlot::Closed;
@@ -376,14 +392,14 @@ impl Trace {
                     || (due && *rows < limit.saturating_sub(3))
                 {
                     if let Some(records) = self.records.as_mut() {
-                        let _ = records.push(&packed_row);
+                        let _ = records.push(packed_row);
                     }
                     *rows = rows.saturating_add(1);
                     *last_time = Some(time);
                     *last_target = Some(rundown_target);
                     self.pending_terminal = None;
                 } else if *rows < limit.saturating_sub(1) {
-                    self.pending_terminal = Some(packed_row);
+                    self.pending_terminal = Some(*packed_row);
                 }
             }
         }
@@ -471,6 +487,24 @@ enum RundownTarget {
     Park,
 }
 
+impl RundownTarget {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Motion => 0,
+            Self::Brake => 1,
+            Self::Park => 2,
+        }
+    }
+
+    const fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Brake,
+            2 => Self::Park,
+            _ => Self::Motion,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum TraceTarget {
     Absent,
@@ -486,6 +520,10 @@ impl TraceTarget {
             Self::Park => RundownTarget::Park,
             Self::Absent | Self::Pitch(_) => RundownTarget::Motion,
         }
+    }
+
+    pub(crate) const fn rundown_code(self) -> u8 {
+        self.rundown_target().code()
     }
 }
 

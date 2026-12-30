@@ -383,10 +383,8 @@ fn spurious_sample_wakeup_rechecks_the_slot_before_processing() {
     let mut worker = package
         .spawn_worker_harness::<Worker>(())
         .expect("start Keel worker");
-    let signaled = package.with_state(|session| {
-        let signal = session.imu_signal.as_ref()?;
+    let signaled = package.shared().imu_signal.as_ref().map(|signal| {
         signal.signal();
-        Some(())
     });
     assert!(signaled.is_some());
 
@@ -502,7 +500,7 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
             .expect("start worker");
         let sample =
             BmsSample::try_from_telemetry(3.2, 4.35, 20, 25, 30, 0.0).expect("valid BMS sample");
-        package.with_state_mut(|session| session.record_bms_sample(sample));
+        package.shared().record_bms_sample(sample);
 
         assert!(worker.step().is_some());
         let bms = worker
@@ -523,7 +521,7 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
         .expect("start worker");
     let stale_sample =
         BmsSample::try_from_telemetry(3.5, 4.0, 20, 20, 20, 6.0).expect("valid BMS sample");
-    package.with_state_mut(|session| session.record_bms_sample(stale_sample));
+    package.shared().record_bms_sample(stale_sample);
 
     assert!(worker.step().is_some());
     assert!(!worker.inner().bms.status().connection_lost());
@@ -609,8 +607,8 @@ fn worker_enables_and_emits_real_plot_sample() {
     fw.set_clock_ticks(20);
     let package = fw.start_package::<Keel>().expect("start package");
     assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+    package.shared().plot_enabled.set();
     package.with_state_mut(|session| {
-        session.plot_enabled = true;
         let reading = session.reading_mut().unwrap();
         reading.frame.sample.pitch = Angle::from_radians(0.1);
         session.diagnostics.equilibrium = Current::from_amps(12.0);

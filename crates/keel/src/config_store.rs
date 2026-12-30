@@ -321,15 +321,21 @@ impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
         shared: &super::KeelShared,
         out: &mut [u8],
         _fw: &Firmware,
-        lock: &mut NoSlowIo,
+        _lock: &mut NoSlowIo,
     ) -> usize {
-        shared.with_session(lock, |state| {
-            out.get_mut(..VESC_TOOL_CONFIG_LEN)
-                .map_or(0, |destination| {
-                    destination.copy_from_slice(state.vesc_tool_config.as_bytes());
-                    VESC_TOOL_CONFIG_LEN
-                })
-        })
+        shared
+            .config_snapshot
+            .read_with(|snapshot| {
+                let bytes = snapshot.effective_vesc_tool_config();
+                out.get_mut(..VESC_TOOL_CONFIG_LEN)
+                    .map_or(0, |destination| {
+                        for (dst, &src) in destination.iter_mut().zip(bytes) {
+                            *dst = src;
+                        }
+                        VESC_TOOL_CONFIG_LEN
+                    })
+            })
+            .unwrap_or(0)
     }
 
     fn set_config(
@@ -340,7 +346,11 @@ impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
     ) -> Result<(), Self::Error> {
         let config: &[u8; VESC_TOOL_CONFIG_LEN] = bytes.try_into().map_err(|_| ())?;
         let settings = decode_vesc_tool_config(config).map_err(|_| ())?;
-        shared.with_session(io, |state| state.apply_settings(settings).map_err(|_| ()))
+        shared.with_session(io, |state| {
+            state.apply_settings(settings).map_err(|_| ())?;
+            shared.sync_mirrors(state);
+            Ok(())
+        })
     }
 
     fn config_xml() -> ConfigXml<'static> {

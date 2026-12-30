@@ -25,7 +25,11 @@ fn attach_startup_recorder(
 ) -> Result<(), PackageStartError> {
     let shared = ctx.shared();
     let recorder = ctx.take_data_recorder_buffer();
-    shared.with_session(ctx.effects(), |session| session.attach_recorder(recorder))
+    shared.with_session(ctx.effects(), |session| {
+        session.attach_recorder(recorder)?;
+        shared.sync_mirrors(session);
+        Ok(())
+    })
 }
 
 pub(crate) fn start_package(

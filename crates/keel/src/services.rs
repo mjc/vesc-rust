@@ -54,14 +54,18 @@ impl Worker {
         fw: Firmware,
         io: &mut FirmwareEffects,
     ) {
-        let (plot_enabled, sample) = shared.with_session(io, |session| {
-            (session.plot_enabled, session.bms_sample.take())
-        });
-        self.plot.set_enabled(plot_enabled);
-        if let Some(sample) = sample {
-            self.bms.record_sample(sample, fw.clock().now());
-        }
-        let warning_active = self.service_output(shared, fw, io);
+        self.plot.set_enabled(shared.plot_enabled.is_set());
+        let bms_env = shared.latest_bms_sample();
+        let consumed_bms_seq = if let Some(env) = bms_env
+            && env.seq != self.last_bms_seq
+        {
+            self.last_bms_seq = env.seq;
+            self.bms.record_sample(env.sample, fw.clock().now());
+            Some(env.seq)
+        } else {
+            None
+        };
+        let warning_active = self.service_output(shared, fw, io, consumed_bms_seq.is_some());
         self.update_indicators(shared, fw, io, warning_active);
     }
 
@@ -70,18 +74,24 @@ impl Worker {
         shared: &KeelShared,
         fw: Firmware,
         io: &mut FirmwareEffects,
+        clear_bms_pending: bool,
     ) -> bool {
-        let work = shared.with_session(io, |state| match state.control {
-            ControlState::Driving { .. } => {
-                ServiceWork::Driving(state.reading().map(|reading| DrivingReading {
-                    reading,
-                    min_voltage: state.settings.min_voltage(),
-                    max_voltage: state.settings.max_voltage(),
-                }))
+        let work = shared.with_session(io, |state| {
+            if clear_bms_pending {
+                state.bms_sample = None;
             }
-            ControlState::Braking { .. } => ServiceWork::Driving(None),
-            ControlState::Disarmed { .. } | ControlState::ArmedIdle { .. } => {
-                ServiceWork::Idle(state.begin_config_save())
+            match state.control {
+                ControlState::Driving { .. } => {
+                    ServiceWork::Driving(state.reading().map(|reading| DrivingReading {
+                        reading,
+                        min_voltage: state.settings.min_voltage(),
+                        max_voltage: state.settings.max_voltage(),
+                    }))
+                }
+                ControlState::Braking { .. } => ServiceWork::Driving(None),
+                ControlState::Disarmed { .. } | ControlState::ArmedIdle { .. } => {
+                    ServiceWork::Idle(state.begin_config_save())
+                }
             }
         });
 
@@ -213,5 +223,8 @@ fn save_config(
     } else {
         WriteOutcome::Failed
     };
-    shared.with_session(io, |state| state.finish_config_save(write, outcome));
+    shared.with_session(io, |state| {
+        state.finish_config_save(write, outcome);
+        shared.sync_telemetry(state);
+    });
 }

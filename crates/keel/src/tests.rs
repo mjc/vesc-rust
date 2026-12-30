@@ -41,12 +41,21 @@ trait SessionAccess {
 
 impl SessionAccess for TestPackage<Keel> {
     fn with_state<R>(&self, read: impl FnOnce(&Session) -> R) -> R {
-        self.with_state_mut(|session| read(session))
+        let mut token = NoSlowIo::new_for_test();
+        self.shared().with_session(&mut token, |session| {
+            self.shared().sync_from_imu(session);
+            read(session)
+        })
     }
 
     fn with_state_mut<R>(&self, edit: impl FnOnce(&mut Session) -> R) -> R {
         let mut token = NoSlowIo::new_for_test();
-        self.shared().with_session(&mut token, edit)
+        self.shared().with_session(&mut token, |session| {
+            self.shared().sync_from_imu(session);
+            let result = edit(session);
+            self.shared().sync_mirrors(session);
+            result
+        })
     }
 }
 

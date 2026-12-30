@@ -318,7 +318,7 @@ impl Reading {
     }
     fn capture(
         fw: Firmware,
-        imu: ImuReadSample,
+        imu: &ImuReadSample,
         acquired: super::SystemInstant,
     ) -> CapturedReading {
         let imu_state = fw.imu();
@@ -382,7 +382,7 @@ impl Reading {
     }
 }
 
-struct CapturedReading {
+pub(crate) struct CapturedReading {
     acquired: vescpkg_rs::SystemInstant,
     inertial: InertialSample,
     readiness: ImuReadiness,
@@ -402,7 +402,7 @@ struct CapturedReading {
 
 impl CapturedReading {
     fn assess(
-        self,
+        &self,
         settings: &super::settings::KeelSettings,
         mode: Option<super::ArmedMode>,
         generation: u32,
@@ -538,34 +538,252 @@ const fn check_protection(protection: Protection, contact: super::Motion) -> Res
     }
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn watchdog_trip(
+    ctrl: &crate::channels::ImuControlView,
+    last_acquired: Option<super::SystemInstant>,
+    now: super::SystemInstant,
+) -> Option<crate::timing::Cause> {
+    let (limit, command) = match ctrl.effective_control_kind() {
+        1 => {
+            if ctrl.effective_idle_stage() == crate::control::IdleStage::Waiting.code()
+                && last_acquired.is_none()
+            {
+                return None;
+            }
+            (vescpkg_rs::TickDuration::from_ticks(30), None)
+        }
+        2 => (
+            vescpkg_rs::TickDuration::from_ticks(100),
+            Some(super::SystemInstant::from_ticks(ctrl.command_time)),
+        ),
+        3 => (
+            vescpkg_rs::TickDuration::from_ticks(30),
+            Some(super::SystemInstant::from_ticks(ctrl.brake_refreshed)),
+        ),
+        _ => return None,
+    };
+    if last_acquired.is_none_or(|last| now.wrapping_duration_since(last) > limit) {
+        Some(crate::timing::Cause::Acquisition)
+    } else if command.is_some_and(|cmd| now.wrapping_duration_since(cmd) > limit) {
+        Some(crate::timing::Cause::Command)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn publish_reading(
+    shared: &KeelShared,
+    perm: &mut vescpkg_rs::WriterPerm<crate::channels::ImuReadingTag>,
+    seq: u32,
+    reading: &Reading,
+) {
+    let env = crate::channels::ReadingEnvelope::from_reading(seq, reading);
+    shared.latest_reading.write_ref(perm, &env);
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn push_trace_event(
+    queue: &vescpkg_rs::SpscQueue<
+        crate::channels::TraceEvent,
+        { crate::channels::TRACE_QUEUE_CAPACITY },
+        crate::channels::TraceProdTag,
+        crate::channels::TraceConsTag,
+    >,
+    tx: &mut vescpkg_rs::ProducerPerm<crate::channels::TraceProdTag>,
+    reading: &Reading,
+    previous: Option<(super::SystemInstant, Current)>,
+    target: crate::trace::TraceTarget,
+    recording: bool,
+    trip: Option<(Stop, crate::timing::Cause)>,
+) {
+    let mut row = [0; crate::trace::ROW_BYTES];
+    if recording {
+        crate::trace::encode_row(&mut row, reading, previous, target);
+    }
+    let (stop_kind, stop_limit) = crate::channels::encode_stop(trip.map(|(stop, _)| stop));
+    let cause = trip.map_or(0, |(_, cause)| crate::channels::encode_timing_cause(cause));
+    let event = crate::channels::TraceEvent {
+        row,
+        acquired_ticks: reading.frame.acquired.as_ticks(),
+        config_generation: reading.config_generation,
+        rundown_target: target.rundown_code(),
+        recording,
+        stop_kind,
+        stop_limit,
+        cause,
+    };
+    let _ = queue.push(tx, event);
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn refresh_control_view(sample_state: &mut Sample, shared: &KeelShared) {
+    if shared
+        .imu_control_view
+        .try_read_into(&mut sample_state.ctrl_cache)
+    {
+        sample_state
+            .ctrl_cache
+            .copy_effective_settings(&mut sample_state.settings_cache);
+    }
+    let generation = sample_state.ctrl_cache.effective_generation();
+    if let Some(tripped_gen) = sample_state.tripped_generation
+        && tripped_gen != generation
+    {
+        sample_state.tripped_generation = None;
+    }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn capture_into(
+    sample_state: &mut Sample,
+    fw: Firmware,
+    sample: &ImuReadSample,
+    acquired: super::SystemInstant,
+) {
+    sample_state.captured_cache = Some(Reading::capture(fw, sample, acquired));
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn assess_into(sample_state: &mut Sample) {
+    let Some(captured) = sample_state.captured_cache.as_ref() else {
+        return;
+    };
+    let mode = sample_state.ctrl_cache.effective_mode();
+    let generation = sample_state.ctrl_cache.effective_generation();
+    sample_state.reading_cache = Some(captured.assess(
+        &sample_state.settings_cache,
+        mode,
+        generation,
+        &mut sample_state.attitude,
+    ));
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn publish_trip_if_needed(
+    sample_state: &mut Sample,
+    shared: &KeelShared,
+    fw: Firmware,
+    now: super::SystemInstant,
+) -> Option<(Stop, crate::timing::Cause)> {
+    let reading = sample_state.reading_cache.as_ref()?;
+    let generation = sample_state.ctrl_cache.effective_generation();
+    let mut trip: Option<(Stop, crate::timing::Cause)> = None;
+    if sample_state.tripped_generation.is_none()
+        && let Some(cause) =
+            watchdog_trip(&sample_state.ctrl_cache, sample_state.last_acquired, now)
+    {
+        trip = Some((Stop::Timing, cause));
+    }
+
+    if let Some(last) = sample_state.last_acquired {
+        sample_state.timing.acquire(last, &reading.frame);
+    }
+    sample_state.last_acquired = Some(reading.frame.acquired);
+
+    sample_state.seq = sample_state.seq.wrapping_add(1);
+    publish_reading(
+        shared,
+        &mut sample_state.reading_tx,
+        sample_state.seq,
+        reading,
+    );
+
+    if trip.is_none() && sample_state.tripped_generation.is_none() {
+        let control_kind = sample_state.ctrl_cache.effective_control_kind();
+        let brake = sample_state.ctrl_cache.brake_rundown();
+        let rejection = match control_kind {
+            1 => reading.reject(super::Motion::Idle),
+            2 => reading.reject(super::Motion::Driving),
+            3 => reading.reject(super::Motion::Idle).or_else(|| {
+                brake.and_then(|rundown| {
+                    rundown
+                        .authorize(reading, &sample_state.settings_cache, now)
+                        .err()
+                })
+            }),
+            _ => None,
+        };
+        if let Some(reason) = rejection {
+            trip = Some((reason, crate::timing::Cause::None));
+        }
+    }
+
+    if let Some((reason, cause)) = trip {
+        if sample_state.ctrl_cache.has_live_output() {
+            fw.motor().release_motor();
+        }
+        sample_state.tripped_generation = Some(generation);
+        sample_state.trip_seq = sample_state.trip_seq.wrapping_add(1);
+        let (stop_kind, stop_limit) = crate::channels::encode_stop(Some(reason));
+        let trip_event = crate::channels::ImuTrip {
+            seq: sample_state.trip_seq,
+            config_generation: generation,
+            stop_kind,
+            stop_limit,
+            cause: crate::channels::encode_timing_cause(cause),
+        };
+        shared
+            .imu_trip
+            .write_ref(&mut sample_state.trip_tx, &trip_event);
+    }
+    trip
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn record_trace_if_needed(
+    sample_state: &mut Sample,
+    shared: &KeelShared,
+    trip: Option<(Stop, crate::timing::Cause)>,
+) {
+    let recording = !sample_state.ctrl_cache.effective_trace_frozen();
+    if !(recording || trip.is_some()) {
+        return;
+    }
+    let Some(reading) = sample_state.reading_cache.as_ref() else {
+        return;
+    };
+    let snapshot = sample_state.ctrl_cache.command_snapshot();
+    let previous = snapshot.map(|cmd| (cmd.time, cmd.issued));
+    let target = snapshot.map_or(crate::trace::TraceTarget::Absent, |cmd| cmd.pitch_target);
+    push_trace_event(
+        &shared.trace_events,
+        &mut sample_state.trace_tx,
+        reading,
+        previous,
+        target,
+        recording,
+        trip,
+    );
+}
+
 impl ImuReadHandler<KeelShared> for Sample {
     fn read(
         &mut self,
         shared: &KeelShared,
         sample: ImuReadSample,
         fw: &Firmware,
-        lock: &mut NoSlowIo,
+        _lock: &mut NoSlowIo,
     ) {
         let start = fw.clock().high_res_now();
-        let (generation, acquired, snapshot) = shared.with_session(lock, |session| {
-            let acquired = fw.clock().now();
-            (session.generation, acquired, session.command_snapshot())
-        });
-        let captured = Reading::capture(*fw, sample, acquired);
-        shared.with_session(lock, |session| {
-            if session.generation == generation {
-                let reading = captured.assess(
-                    &session.settings,
-                    session.control.mode(),
-                    generation,
-                    &mut session.attitude,
-                );
-                session.publish_imu_sample(reading, fw.clock().now(), &fw.motor(), snapshot);
-            }
-            session
-                .timing
-                .record_callback(fw.clock().high_res_elapsed_since(start));
-        });
+        let acquired = fw.clock().now();
+        refresh_control_view(self, shared);
+        capture_into(self, *fw, &sample, acquired);
+        assess_into(self);
+        let now = fw.clock().now();
+        let trip = publish_trip_if_needed(self, shared, *fw, now);
+        record_trace_if_needed(self, shared, trip);
+
+        self.timing
+            .record_callback(fw.clock().high_res_elapsed_since(start));
+        shared
+            .imu_timing
+            .write_ref(&mut self.timing_tx, &self.timing);
+
+        if let Some(sem) = &shared.imu_signal {
+            sem.signal();
+        }
     }
 }
 

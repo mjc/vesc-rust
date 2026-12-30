@@ -23,6 +23,7 @@ struct Solution<'a> {
 pub(crate) struct Worker {
     pub(crate) generation: u32,
     pub(crate) last: u32,
+    pub(crate) last_bms_seq: u32,
     pub(crate) rolling: Option<Rolling>,
     pub(crate) haptic: feedback::HapticFeedback,
     pub(crate) monitors: Option<feedback::RuntimeMonitors>,
@@ -44,6 +45,7 @@ impl Default for Worker {
         Self {
             generation: 0,
             last: 0,
+            last_bms_seq: 0,
             rolling: None,
             haptic: feedback::HapticFeedback::new(),
             monitors: None,
@@ -163,7 +165,25 @@ impl Worker {
     }
 
     fn process_job(&mut self, shared: &KeelShared, fw: Firmware, io: &mut FirmwareEffects) {
-        let sample = shared.with_session(io, |session| self.acquire(session, fw));
+        let bms_before = shared.latest_bms_sample();
+        let sample = shared.with_session(io, |session| {
+            shared.sync_from_imu(session);
+            let mut bms_seq_seen = None;
+            if let Some(env) = bms_before
+                && env.seq != self.last_bms_seq
+            {
+                session.bms_sample = Some(env.sample);
+                bms_seq_seen = Some(env.seq);
+            }
+            let acquired = self.acquire(session, fw);
+            if let Some(seq) = bms_seq_seen
+                && session.bms_sample.is_none()
+            {
+                self.last_bms_seq = seq;
+            }
+            shared.sync_mirrors(session);
+            acquired
+        });
         let Some(sample) = sample else {
             return;
         };
@@ -179,7 +199,15 @@ impl Worker {
         let events = u32::try_from(monitors.fault_record_count()).unwrap_or(u32::MAX);
 
         let solution = sample.job.as_ref().map(|job| self.decide(job, fw));
+        let bms_after = shared.latest_bms_sample();
         self.live_output = shared.with_session(io, |session| {
+            // Consume any IMU trip published during `decide` before issuing output.
+            shared.sync_from_imu(session);
+            if let Some(env) = bms_after
+                && env.seq != self.last_bms_seq
+            {
+                session.bms_sample = Some(env.sample);
+            }
             if let Some(solution) = solution {
                 session.finish(
                     solution.job,
@@ -191,6 +219,7 @@ impl Worker {
                 );
             }
             session.record_worker_metrics(observed_hz, active_fault, events);
+            shared.sync_mirrors(session);
             session.control.has_live_output().then(|| fw.motor())
         });
     }
@@ -227,18 +256,19 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
     ) -> Option<Self> {
         let mut self_ = Self::default();
         let loaded = config_store::load_or_calibrate(*fw, io);
-        shared.with_session(io, |session| session.apply_loaded_settings(loaded));
+        shared.with_session(io, |session| {
+            session.apply_loaded_settings(loaded);
+            shared.sync_mirrors(session);
+        });
         self_.firmware = Some(*fw);
         self_.monitors = Some(feedback::RuntimeMonitors::new(
             fw.clock().now(),
             fw.settings().imu_sample_rate(),
         ));
-        self_.imu_signal = shared.with_session(io, |session| {
-            session
-                .imu_signal
-                .as_ref()
-                .and_then(vescpkg_rs::FallibleArc::try_clone)
-        });
+        self_.imu_signal = shared
+            .imu_signal
+            .as_ref()
+            .and_then(vescpkg_rs::FallibleArc::try_clone);
         let _ = self_
             .leds
             .open(*fw, vescpkg_rs::stm32::ws2812::OutputPin::B6);
@@ -265,7 +295,7 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
             return None;
         }
         if let Some(sem) = &self.imu_signal
-            && !shared.with_session(io, |session| session.has_pending_sample(self.last))
+            && !shared.has_pending_sample(self.last)
         {
             let _ = sem.wait_timeout(vescpkg_rs::TickDuration::from_ticks(15));
             if fw.threads().should_terminate() {
