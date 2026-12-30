@@ -657,6 +657,12 @@ pub struct OwnedDigitalOutputPin {
 }
 
 impl OwnedDigitalOutputPin {
+    /// Return the underlying [`DigitalPin`] owned by this handle.
+    #[must_use]
+    pub const fn pin(&self) -> DigitalPin {
+        self.pin
+    }
+
     /// Drive the owned digital output without re-claiming the lease or
     /// reconfiguring its pin mode.
     pub fn write(&mut self, level: DigitalOutputLevel) -> Result<(), GpioError> {
@@ -690,6 +696,85 @@ impl Drop for OwnedDigitalOutputPin {
     }
 }
 
+/// Exclusive claim on every firmware pin that resolves to one STM32 pad.
+///
+/// Peripheral drivers name pads such as `PB6`, while the GPIO API names board
+/// pins such as [`DigitalPin::PPM`]. Holding this lease keeps the GPIO API off
+/// the pad under any of its names. Dropping it releases the claim.
+#[must_use = "dropping PadLease immediately releases the pad"]
+pub(crate) struct PadLease {
+    /// `None` when no firmware pin resolves to the pad.
+    claim: Option<(&'static AtomicBitmask, u32)>,
+}
+
+impl PadLease {
+    /// Claim the pad at `gpio_base` and `pad`, or return [`GpioError::Busy`] if
+    /// any firmware pin that resolves to it is already leased.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn try_claim(gpio_base: usize, pad: u32) -> Result<Self, GpioError> {
+        let token = firmware_pins_on_pad(gpio_base, pad);
+        if token == 0 {
+            return Ok(Self { claim: None });
+        }
+        #[cfg(target_arch = "arm")]
+        let leases = crate::runtime::current_gpio_leases().ok_or(GpioError::Unavailable)?;
+        #[cfg(not(target_arch = "arm"))]
+        let leases = &GPIO_LEASES;
+        if leases.try_claim(token) {
+            Ok(Self {
+                claim: Some((leases, token)),
+            })
+        } else {
+            Err(GpioError::Busy)
+        }
+    }
+}
+
+impl Drop for PadLease {
+    fn drop(&mut self) {
+        if let Some((leases, token)) = self.claim.take() {
+            leases.release(token);
+        }
+    }
+}
+
+/// Return the lease bits of every firmware pin, digital or analog, that
+/// resolves to the pad at `gpio_base` and `pad`.
+fn firmware_pins_on_pad(gpio_base: usize, pad: u32) -> u32 {
+    #[cfg(all(not(test), any(target_arch = "arm", feature = "test-support")))]
+    {
+        let mut token = 0;
+        for pin in 0..=VescPin::HW_2.raw() {
+            let mut gpio = core::ptr::null_mut();
+            let mut resolved_pad = 0;
+            // SAFETY: both output pointers are valid and aligned for this call,
+            // which only looks up the board's pin table.
+            let resolved = unsafe {
+                crate::ffi::io_get_st_pin(VescPin(pin), &raw mut gpio, &raw mut resolved_pad)
+            };
+            if resolved && gpio.addr() == gpio_base && resolved_pad == pad {
+                token |= 1 << pin;
+            }
+        }
+        token
+    }
+    // Unit tests have no firmware table, so use the fake firmware's mapping.
+    #[cfg(test)]
+    {
+        if (gpio_base, pad) == (0x4002_0400, 6) {
+            1 << VescPin::PPM.raw()
+        } else {
+            0
+        }
+    }
+    // Other host builds have no board pin table to consult.
+    #[cfg(not(any(test, target_arch = "arm", feature = "test-support")))]
+    {
+        let _ = (gpio_base, pad);
+        0
+    }
+}
+
 fn claim(leases: &AtomicBitmask, pin: u32) -> Result<u32, GpioError> {
     let Some(token) = 1_u32.checked_shl(pin) else {
         return Err(GpioError::FirmwareRejected);
@@ -699,6 +784,22 @@ fn claim(leases: &AtomicBitmask, pin: u32) -> Result<u32, GpioError> {
     } else {
         Err(GpioError::Busy)
     }
+}
+
+/// Serialize tests that touch the process-wide host lease bitmap, starting empty.
+#[cfg(all(test, not(target_arch = "arm")))]
+pub(crate) fn lock_and_reset_leases() -> std::sync::MutexGuard<'static, ()> {
+    let guard = GPIO_LEASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    GPIO_LEASES.clear();
+    guard
+}
+
+/// Clear leases a test retained on purpose. The caller holds the test lock.
+#[cfg(all(test, not(target_arch = "arm")))]
+pub(crate) fn clear_leases_for_test() {
+    GPIO_LEASES.clear();
 }
 
 #[cfg(not(target_arch = "arm"))]

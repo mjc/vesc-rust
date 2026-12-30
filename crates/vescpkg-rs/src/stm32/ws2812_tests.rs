@@ -1,12 +1,13 @@
 use core::cell::Cell;
 
 use super::{
-    CustomOutputPin, DMA1_BASE, GpioPort, ONE_PULSE, OutputDrive, OutputPin,
-    PAL_MODE_ALTERNATE_2_MID_SPEED, PAL_OPEN_DRAIN, PinHardware, RESET_PULSE, TIM_CCR1, TIM_CCR2,
-    TIM_CCR4, TimerChannel, Ws2812DmaBuffer, Ws2812Error, Ws2812Strip, ZERO_PULSE, encode_byte,
-    host_last_setup, host_quiesce_count, host_restart_count, host_retained_buffer_count,
-    host_setup_count, host_teardown_count, output_mode, reset_host_state, set_host_fail_quiesce,
-    set_host_fail_restart, set_host_fail_setup, set_host_fail_teardown,
+    CustomOutputPin, DMA1_BASE, GpioPort, Grb, Grbw, ONE_PULSE, OutputDrive, OutputPin,
+    PAL_MODE_ALTERNATE_2_MID_SPEED, PAL_OPEN_DRAIN, Pixel, RESET_PULSE, Rgb, Rgbw, TIM_CCR1,
+    TIM_CCR2, TIM_CCR4, TimerChannel, Ws2812DmaBuffer, Ws2812Error, Ws2812Strip, ZERO_PULSE,
+    encode_byte, host_last_setup, host_quiesce_count, host_restart_count,
+    host_retained_buffer_count, host_setup_count, host_teardown_count, output_mode,
+    pulses_for_leds, reset_host_state, set_host_fail_quiesce, set_host_fail_restart,
+    set_host_fail_setup, set_host_fail_teardown, stream_for,
 };
 
 #[test]
@@ -25,19 +26,19 @@ fn every_byte_maps_to_the_vesc_ws2812_pulses() {
 
 #[test]
 fn source_and_additional_stm32_pin_maps_keep_their_timer_dma_tuples() {
-    let b6 = PinHardware::for_pin(OutputPin::B6);
+    let b6 = stream_for(OutputPin::B6).config();
     assert_eq!(
         (b6.gpio, b6.gpio_pin, b6.timer, b6.timer_ccr, b6.dma_stream),
         (0x4002_0400, 6, 0x4000_0800, TIM_CCR1, DMA1_BASE + 0x10)
     );
 
-    let b7 = PinHardware::for_pin(OutputPin::B7);
+    let b7 = stream_for(OutputPin::B7).config();
     assert_eq!(
         (b7.gpio, b7.gpio_pin, b7.timer, b7.timer_ccr, b7.dma_stream),
         (0x4002_0400, 7, 0x4000_0800, TIM_CCR2, DMA1_BASE + 0x58)
     );
 
-    let c6 = PinHardware::for_pin(OutputPin::C6);
+    let c6 = stream_for(OutputPin::C6).config();
     assert_eq!(
         (c6.gpio, c6.gpio_pin, c6.timer, c6.timer_ccr, c6.dma_stream),
         (0x4002_0800, 6, 0x4000_0400, TIM_CCR1, DMA1_BASE + 0x70)
@@ -46,7 +47,7 @@ fn source_and_additional_stm32_pin_maps_keep_their_timer_dma_tuples() {
     assert_eq!(c6.dma_channel, 0x0a00_0000);
     assert_eq!(c6.dma_flag_shift, 0);
 
-    let c7 = PinHardware::for_pin(OutputPin::C7);
+    let c7 = stream_for(OutputPin::C7).config();
     assert_eq!(
         (c7.gpio, c7.gpio_pin, c7.timer, c7.timer_ccr, c7.dma_stream),
         (0x4002_0800, 7, 0x4000_0400, TIM_CCR2, DMA1_BASE + 0x88)
@@ -219,7 +220,7 @@ fn custom_af2_extension_keeps_its_timer_dma_tuple_and_validates_routes() {
     {
         let custom = CustomOutputPin::for_stm32f4_af2(port, pin, channel)
             .expect("valid STM32F405 AF2 route");
-        let hw = PinHardware::for_pin(OutputPin::Custom(custom));
+        let hw = stream_for(OutputPin::Custom(custom)).config();
         assert_eq!(
             (
                 hw.gpio,
@@ -272,7 +273,7 @@ fn every_output_pin_selects_matching_dma1_isr_ifcr_and_flag_shift() {
     ];
 
     for (pin, isr, ifcr, flag_shift) in expected {
-        let stream = PinHardware::stream_for(pin);
+        let stream = stream_for(pin);
         assert_eq!(
             stream.dma_interrupt_registers(),
             Some((isr, ifcr)),
@@ -355,13 +356,9 @@ fn dma_buffer_rolls_back_failed_setup_and_retains_storage_until_safe_teardown() 
     assert!(buffer.teardown(|| true));
 }
 
-static WS2812_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[test]
 fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
-    let _lock = WS2812_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
     // Rejects invalid pulse counts without consuming a lease.
@@ -428,9 +425,7 @@ fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
 
 #[test]
 fn ws2812_strip_paint_quiesce_and_restart_manage_pulse_buffer_safely() {
-    let _lock = WS2812_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
     let custom_c9 = OutputPin::Custom(
@@ -511,9 +506,7 @@ fn ws2812_strip_paint_quiesce_and_restart_manage_pulse_buffer_safely() {
 
 #[test]
 fn ws2812_strip_failed_setup_rolls_back_and_failed_close_allows_retry() {
-    let _lock = WS2812_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
     set_host_fail_setup(true);
@@ -553,9 +546,7 @@ fn ws2812_strip_failed_setup_rolls_back_and_failed_close_allows_retry() {
 
 #[test]
 fn ws2812_strip_drop_retains_buffer_and_lease_when_teardown_fails() {
-    let _lock = WS2812_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
     let custom_c9 = OutputPin::Custom(
@@ -588,4 +579,133 @@ fn ws2812_strip_drop_retains_buffer_and_lease_when_teardown_fails() {
     assert!(!strip.is_operational());
     drop(strip);
     assert_eq!(host_retained_buffer_count(), 0);
+}
+
+#[test]
+fn ws2812_strip_and_gpio_exclude_each_other_on_one_pad() {
+    use crate::{DigitalOutputMode, DigitalPin, FirmwareEffects, GpioError};
+
+    let _lock = crate::gpio::lock_and_reset_leases();
+    reset_host_state();
+    let effects = FirmwareEffects::new_for_test();
+    let claim_ppm = || {
+        effects
+            .firmware()
+            .gpio()
+            .into_digital_output(DigitalPin::PPM, DigitalOutputMode::Output)
+    };
+    let open_b6 = || Ws2812Strip::<16>::try_open(OutputPin::B6, OutputDrive::PushPull, 9);
+
+    // The host firmware routes PPM to PB6. A GPIO owner blocks DMA there.
+    let ppm = claim_ppm().expect("claim PPM");
+    assert_eq!(open_b6(), Err(Ws2812Error::PeripheralBusy));
+    assert_eq!(host_setup_count(), 0);
+
+    // The rejected open released TIM4, so its other pad still works.
+    let b7 = Ws2812Strip::<16>::try_open(OutputPin::B7, OutputDrive::PushPull, 9)
+        .expect("PB7 is a different pad");
+    drop(b7);
+
+    // The same holds for a bitbang strip, which owns its GPIO pin.
+    let bitbang = super::Ws2812Bitbang::try_open(ppm, &effects).expect("bitbang PPM");
+    assert_eq!(open_b6(), Err(Ws2812Error::PeripheralBusy));
+    drop(bitbang);
+
+    // DMA blocks GPIO until it closes.
+    let b6 = open_b6().expect("PB6 is free");
+    assert_eq!(claim_ppm().err(), Some(GpioError::Busy));
+    b6.close().expect("close PB6");
+    drop(claim_ppm().expect("close released PPM"));
+
+    // Failed setup releases the pad after a successful rollback.
+    set_host_fail_setup(true);
+    assert_eq!(open_b6(), Err(Ws2812Error::HardwareSetupFailed));
+    set_host_fail_setup(false);
+    drop(claim_ppm().expect("rollback released PPM"));
+
+    // If DMA may still be running, the pad stays claimed.
+    let b6 = open_b6().expect("reopen PB6");
+    set_host_fail_teardown(true);
+    drop(b6);
+    assert_eq!(claim_ppm().err(), Some(GpioError::Busy));
+    set_host_fail_teardown(false);
+    crate::gpio::clear_leases_for_test();
+}
+
+#[test]
+fn pixels_are_laid_out_in_wire_order_whatever_the_argument_order() {
+    let bytes = |pixels: &[Grb]| super::pixel::as_wire_bytes(pixels).to_vec();
+    assert_eq!(bytes(&[Grb::new(1, 2, 3), Grb::RED]), [2, 1, 3, 0, 255, 0]);
+    assert_eq!(super::pixel::as_wire_bytes(&[Rgb::new(1, 2, 3)]), [1, 2, 3]);
+    assert_eq!(
+        super::pixel::as_wire_bytes(&[Grbw::new(1, 2, 3, 4)]),
+        [2, 1, 3, 4]
+    );
+    assert_eq!(
+        super::pixel::as_wire_bytes(&[Rgbw::new(1, 2, 3, 4)]),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(super::pixel::as_wire_bytes::<Grb>(&[]), []);
+}
+
+#[test]
+fn pixel_scaling_and_pulse_counts() {
+    const SATURATED: usize = pulses_for_leds::<Grb>(usize::MAX);
+
+    let color = Grbw::new(200, 100, 50, 255);
+    assert_eq!(color.scaled(0), Grbw::OFF);
+    assert_eq!(color.scaled(255), color);
+    assert_eq!(color.scaled(51), Grbw::new(40, 20, 10, 51));
+    assert_eq!(Grb::default(), Grb::OFF);
+
+    assert_eq!((Grb::CHANNELS, Grbw::CHANNELS), (3, 4));
+    assert_eq!(pulses_for_leds::<Grb>(0), 1);
+    assert_eq!(pulses_for_leds::<Grb>(10), 241);
+    assert_eq!(pulses_for_leds::<Rgbw>(4), 129);
+    assert_eq!(SATURATED, usize::MAX);
+}
+
+#[test]
+fn ws2812_strip_write_encodes_pixels_clears_the_rest_and_rejects_overflow() {
+    let _lock = crate::gpio::lock_and_reset_leases();
+    reset_host_state();
+
+    // Three RGB LEDs, plus four spare pulses that belong to no whole byte.
+    let mut strip =
+        Ws2812Strip::<77>::try_open_full(OutputPin::B6, OutputDrive::PushPull).expect("open strip");
+    let frame = |bytes: &[u8]| {
+        let mut pulses = [ZERO_PULSE; 77];
+        for (slot, &byte) in pulses.as_chunks_mut::<8>().0.iter_mut().zip(bytes) {
+            *slot = encode_byte(byte);
+        }
+        pulses[76] = RESET_PULSE;
+        pulses
+    };
+
+    strip
+        .paint(|pulses| {
+            pulses.fill(ONE_PULSE);
+            true
+        })
+        .expect("light everything");
+    strip
+        .write(&[Grb::new(0x11, 0x22, 0x33), Grb::RED, Grb::BLUE])
+        .expect("write every LED");
+    let full = frame(&[0x22, 0x11, 0x33, 0, 255, 0, 0, 0, 255]);
+    assert_eq!(strip.pulses_for_test(), full);
+
+    let calls = (host_quiesce_count(), host_restart_count());
+    assert_eq!(strip.write(&[Grb::RED; 4]), Err(Ws2812Error::TooManyPixels));
+    assert_eq!((host_quiesce_count(), host_restart_count()), calls);
+    assert!(strip.is_operational());
+    assert_eq!(strip.pulses_for_test(), full);
+
+    strip
+        .write(&[Rgbw::new(1, 2, 3, 4)])
+        .expect("write one LED");
+    assert_eq!(strip.pulses_for_test(), frame(&[1, 2, 3, 4]));
+    strip.write::<Grb>(&[]).expect("clear the strip");
+    assert_eq!(strip.pulses_for_test(), frame(&[]));
+
+    strip.close().expect("close strip");
 }
