@@ -707,11 +707,16 @@ fn decode_led_config_into(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn read_led_frame(shared: &FloatOutBoyShared, mail: AuxLedState) -> Option<FloatOutBoyLedUpdate> {
+fn read_led_frame(
+    shared: &FloatOutBoyShared,
+    mail: AuxLedState,
+    firmware: Firmware,
+) -> Option<FloatOutBoyLedUpdate> {
     let mut frame = None;
     let _ = shared.ride_telemetry.read_with(|ride| {
         let ride_state = ride.ride_data.ride_state();
         if ride_state.run_state() != FloatOutBoyRunState::Startup {
+            let telemetry = firmware.telemetry();
             frame = Some(FloatOutBoyLedUpdate {
                 run_state: ride_state.run_state(),
                 mode: ride_state.mode(),
@@ -722,12 +727,17 @@ fn read_led_frame(shared: &FloatOutBoyShared, mail: AuxLedState) -> Option<Float
                 },
                 footpad: ride.ride_data.footpad().state(),
                 pitch_degrees: ride.ride_data.pitch().as_degrees(),
-                distance: 0.0,
-                battery_level: 0.0,
+                distance: telemetry.signed_trip_distance().distance().as_meters(),
+                battery_level: telemetry.battery_level().as_fraction(),
                 duty_cycle: ride.ride_data.duty_cycle().ratio().as_ratio(),
                 motor_current_saturation: mail.motor_saturation,
                 battery_current_saturation: mail.battery_saturation,
-                moving: false,
+                moving: telemetry
+                    .electrical_speed()
+                    .rpm()
+                    .as_revolutions_per_minute()
+                    .abs()
+                    > 10.0,
             });
         }
     });
@@ -804,28 +814,30 @@ impl FloatOutBoyAuxWorker {
         let Some(Some((needs_publication, outcome))) =
             shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
                 let (retry_refresh, just_opened, replaced) = match action {
-                    LedAction::ReplaceOpen => {
+                    LedAction::ReplaceOpen | LedAction::UpdateEffects => {
+                        let replace = matches!(action, LedAction::ReplaceOpen);
                         let mut hardware = FloatOutBoyHardwareLedsConfig::default();
-                        if !decode_led_config_into(shared, Some(&mut hardware), leds.config_mut()) {
+                        if !decode_led_config_into(
+                            shared,
+                            replace.then_some(&mut hardware),
+                            leds.config_mut(),
+                        ) {
                             return None;
                         }
-                        next_replace_seq = mail.replace_seq;
                         next_effects_seq = mail.effects_seq;
-                        let closed = leds.close_driver();
-                        let opened = closed && leds.open_with_hardware(&hardware);
-                        (!closed, opened, true)
+                        if replace {
+                            next_replace_seq = mail.replace_seq;
+                            let closed = leds.close_driver();
+                            let opened = closed && leds.open_with_hardware(&hardware);
+                            (!closed, opened, true)
+                        } else {
+                            (false, false, false)
+                        }
                     }
                     LedAction::Close => {
                         next_replace_seq = mail.replace_seq;
                         next_effects_seq = mail.effects_seq;
                         (!leds.close_driver(), false, true)
-                    }
-                    LedAction::UpdateEffects => {
-                        if !decode_led_config_into(shared, None, leds.config_mut()) {
-                            return None;
-                        }
-                        next_effects_seq = mail.effects_seq;
-                        (false, false, false)
                     }
                     LedAction::None => (false, false, false),
                 };
@@ -833,20 +845,14 @@ impl FloatOutBoyAuxWorker {
                 if !retry_refresh {
                     let frame = leds
                         .needs_frame()
-                        .then(|| read_led_frame(shared, mail))
+                        .then(|| read_led_frame(shared, mail, firmware))
                         .flatten();
                     let current_time = if frame.is_some() {
                         firmware.clock().uptime().as_seconds()
                     } else {
                         0.0
                     };
-                    leds.render_step(
-                        confirmation,
-                        frame,
-                        firmware.telemetry(),
-                        current_time,
-                        just_opened,
-                    );
+                    leds.render_step(confirmation, frame, current_time, just_opened);
                 }
 
                 let outcome = leds.step_outcome(confirmation, retry_refresh);
