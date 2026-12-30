@@ -66,14 +66,7 @@ impl HardwareType {
     /// Returns whether this hardware family is a standard VESC controller.
     #[must_use]
     pub const fn is_vesc(self) -> bool {
-        matches_hardware_vesc(self)
-    }
-}
-
-const fn matches_hardware_vesc(kind: HardwareType) -> bool {
-    match kind {
-        HardwareType::Vesc => true,
-        HardwareType::VescBms | HardwareType::CustomModule | HardwareType::Other(_) => false,
+        matches!(self, Self::Vesc)
     }
 }
 
@@ -676,17 +669,13 @@ impl VescSession {
     /// Returns [`VescClientError`] with [`VescClientFailure::FirmwareHandshake`] when all retry
     /// attempts fail or a fatal disconnect/write error occurs.
     pub fn confirm_fw_version(&mut self) -> Result<FirmwareVersionInfo, VescClientError> {
-        self.query_fw_info_with_retries(
-            FW_VERSION_OPEN_ATTEMPTS,
-            FW_VERSION_OPEN_RETRY_DELAY,
-            |_, _| {},
-        )
-        .map_err(|error| {
-            VescClientError::new(
-                VescClientFailure::FirmwareHandshake,
-                error.detail().to_owned(),
-            )
-        })
+        self.query_fw_info_with_retries(FW_VERSION_OPEN_ATTEMPTS, FW_VERSION_OPEN_RETRY_DELAY)
+            .map_err(|error| {
+                VescClientError::new(
+                    VescClientFailure::FirmwareHandshake,
+                    error.detail().to_owned(),
+                )
+            })
     }
 
     /// Queries Lisp runtime statistics (`COMM_LISP_GET_STATS`, 134).
@@ -929,14 +918,8 @@ impl VescSession {
         &mut self,
         attempts: NonZeroUsize,
         retry_delay: Duration,
-        mut on_retry: impl FnMut(usize, usize),
     ) -> Result<FirmwareVersionInfo, VescClientError> {
-        let mut attempt = 0_usize;
         retry_unless_fatal(attempts, retry_delay, || {
-            attempt += 1;
-            if attempt > 1 {
-                on_retry(attempt, attempts.get());
-            }
             self.clear_packet_state();
             self.query_fw_info().map_err(|error| {
                 if self.session_unusable {
@@ -1116,39 +1099,28 @@ fn receive_unsolicited_packet_until(
     dropped_unsolicited_packets: &mut u64,
     deadline: Option<Instant>,
 ) -> Result<Option<Vec<u8>>, RetryOutcome<VescClientError>> {
-    loop {
-        if let Some(packet) = unsolicited_packets.pop_front() {
-            return Ok(Some(packet));
-        }
-        let recv_result = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Ok(None);
-                }
-                responses.recv_timeout(remaining)
-            }
-            None => responses.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        let bytes = match recv_result {
-            Ok(bytes) => bytes,
-            Err(RecvTimeoutError::Timeout) => return Ok(None),
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(RetryOutcome::Fatal(VescClientError::new(
-                    VescClientFailure::Disconnect,
-                    "VESC device disconnected or response stream closed while waiting for a frame",
-                )));
-            }
-        };
-        let packets = decoder.push(&bytes).map_err(|_| {
-            RetryOutcome::Retryable(VescClientError::new(
-                VescClientFailure::ProtocolDecode,
-                "failed to decode a VESC frame",
-            ))
-        })?;
-        for packet in packets {
-            queue_unsolicited_packet(unsolicited_packets, dropped_unsolicited_packets, packet);
-        }
+    if let Some(packet) = unsolicited_packets.pop_front() {
+        return Ok(Some(packet));
+    }
+    match recv_matching_until::<Vec<u8>, std::convert::Infallible>(
+        responses,
+        decoder,
+        unsolicited_packets,
+        dropped_unsolicited_packets,
+        deadline,
+        |packet| FrameDecision::Match(packet.to_vec()),
+    ) {
+        Ok(packet) => Ok(Some(packet)),
+        Err(RecvError::Timeout) => Ok(None),
+        Err(RecvError::Disconnected(detail)) => Err(RetryOutcome::Fatal(VescClientError::new(
+            VescClientFailure::Disconnect,
+            detail,
+        ))),
+        Err(RecvError::Decode(detail)) => Err(RetryOutcome::Retryable(VescClientError::new(
+            VescClientFailure::ProtocolDecode,
+            detail,
+        ))),
+        Err(RecvError::Rejected(never)) => match never {},
     }
 }
 

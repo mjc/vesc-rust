@@ -77,14 +77,15 @@ fn write_linker_script_if_changed(linker_script: &Path) {
 fn arm_linker_directives(out_dir: &Path) -> Vec<String> {
     let linker_script = out_dir.join("vescpkg-link.ld");
     write_linker_script_if_changed(&linker_script);
-    let mut directives = Vec::with_capacity(ARM_LINKER_ARGS.len() + 2);
+    let mut directives = Vec::with_capacity(ARM_COMPILER_FLAGS.len() + ARM_LD_FLAGS.len() + 2);
     directives.push(format!(
         "cargo::rustc-link-search=native={}",
         out_dir.display()
     ));
     directives.extend(
-        ARM_LINKER_ARGS
+        ARM_COMPILER_FLAGS
             .iter()
+            .chain(ARM_LD_FLAGS)
             .map(|arg| format!("cargo::rustc-link-arg-bins={arg}")),
     );
     directives.push("cargo::rustc-link-arg-bins=-Tvescpkg-link.ld".to_owned());

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use vescpkg_client::{CanNodeId, DeviceArgs, DeviceTarget, VescClientError};
+use vescpkg_client::{CanNodeId, DeviceArgs, DeviceTarget, VescClientError, VescSession};
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub(super) struct DeviceCanArgs {
@@ -28,12 +28,7 @@ pub(super) struct CanScanArgs {
 pub(super) fn run_device_can(args: DeviceCanArgs) -> ExitCode {
     let DeviceCanCommand::Scan(scan) = args.command;
     match execute_can_scan_with(scan, |target| {
-        let mut session = vescpkg_client::open_vesc_session(target)?;
-        let nodes = session.ping_can();
-        let disconnected = session.disconnect();
-        let nodes = nodes?;
-        disconnected?;
-        Ok(nodes)
+        crate::deploy::with_session(target, VescSession::ping_can)
     }) {
         Ok(output) => {
             print!("{output}");

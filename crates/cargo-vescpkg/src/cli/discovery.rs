@@ -5,7 +5,7 @@ use clap::{Args, ValueEnum};
 
 use crate::package_transport::{
     DiscoveredDevice, DiscoveryTransport, FirmwareVersionInfo, VescClientError, VescClientFailure,
-    discover_devices, open_vesc_session,
+    VescSession, discover_devices,
 };
 use vescpkg_client::{BleSelector, DeviceTarget};
 
@@ -108,7 +108,7 @@ fn device_json(device: &DiscoveredDevice, probe: Option<&FirmwareProbe>) -> serd
                 "hw_name": info.hw_name(),
                 "major": info.major(),
                 "minor": info.minor(),
-                "uuid": info.uuid().iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "uuid": vescpkg_client::format_controller_uuid(info.uuid_bytes()),
                 "qmlui_crc": info.qmlui_crc(),
             }),
             FirmwareProbe::Failed { stage, detail } => serde_json::json!({
@@ -134,15 +134,9 @@ fn probe_firmware(device: &DiscoveredDevice) -> FirmwareProbe {
             DeviceTarget::SerialPort(device.address_or_path().to_owned())
         }
     };
-    let mut session = match open_vesc_session(&target) {
-        Ok(session) => session,
-        Err(error) => return failed_probe(error),
-    };
-    let identity = session.firmware_version();
-    let disconnect = session.disconnect();
-    match (identity, disconnect) {
-        (Ok(info), Ok(())) => FirmwareProbe::Identified(info),
-        (Err(error), _) | (Ok(_), Err(error)) => failed_probe(error),
+    match crate::deploy::with_session(&target, VescSession::firmware_version) {
+        Ok(info) => FirmwareProbe::Identified(info),
+        Err(error) => failed_probe(error),
     }
 }
 

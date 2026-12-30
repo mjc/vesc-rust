@@ -773,7 +773,7 @@ fn run_clippy(root: &Path) -> Result<(), String> {
     args.extend_from_slice(CLIPPY_FLAGS);
     cargo_status(root, &args)?;
     run_vescpkg_rs_host_noalloc_clippy(root)?;
-    run_vescpkg_rs_sys_target_check(root)?;
+    check_vescpkg_rs_sys_no_normal_deps(root)?;
     run_arm_clippy(root)
 }
 
@@ -806,7 +806,7 @@ fn run_vescpkg_rs_host_noalloc_clippy(root: &Path) -> Result<(), String> {
     cargo_status(root, &host_args)
 }
 
-fn run_vescpkg_rs_sys_target_check(root: &Path) -> Result<(), String> {
+fn check_vescpkg_rs_sys_no_normal_deps(root: &Path) -> Result<(), String> {
     let tree = cargo_output(
         root,
         &[
@@ -826,6 +826,11 @@ fn run_vescpkg_rs_sys_target_check(root: &Path) -> Result<(), String> {
             "vescpkg-rs-sys must have no normal dependencies, found {line_count} dependency lines:\n{tree}"
         ));
     }
+    Ok(())
+}
+
+fn run_vescpkg_rs_sys_target_check(root: &Path) -> Result<(), String> {
+    check_vescpkg_rs_sys_no_normal_deps(root)?;
 
     cargo_status(
         root,

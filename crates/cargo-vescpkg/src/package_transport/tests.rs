@@ -3,8 +3,7 @@ use super::{
     FirmwareImuSettings, FirmwareSetupValues, FirmwareVersion, HardwareType, PlainUploadProgress,
     ProgressMode, RetryOutcome, WRITE_RETRIES, app_config_imu_ahrs_offset,
     build_lisp_upload_payload, parse_firmware_imu_settings, parse_firmware_setup_values,
-    parse_lisp_stats, parse_simple_ack, parse_write_ack, patch_firmware_imu_settings,
-    retry_unless_fatal,
+    parse_simple_ack, parse_write_ack, patch_firmware_imu_settings, retry_unless_fatal,
 };
 use crate::package_install::PackageInstallTransport;
 use std::num::NonZeroUsize;
@@ -13,8 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use vesc_protocol::comm::{
     COMM_FW_VERSION, COMM_GET_APPCONF, COMM_GET_QML_UI_APP, COMM_LISP_ERASE_CODE,
-    COMM_LISP_GET_STATS, COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE,
-    COMM_QMLUI_WRITE,
+    COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE, COMM_QMLUI_WRITE,
 };
 use vescpkg_client::{PacketDecoder, VescClientFailure, VescSession};
 
@@ -45,7 +43,7 @@ fn parses_qml_app_chunks_and_rejects_mismatched_offsets() {
 
     // Session opened without preflight must not return default zeros as firmware metadata.
     let (_tx, rx) = mpsc::channel();
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     let unpreflighted = VescSession::from_stream(
         Box::new(ChannelReader::new(rx, Duration::from_millis(10))),
         Box::new(FailingWriter {
@@ -102,36 +100,13 @@ fn parses_qml_app_chunks_and_rejects_mismatched_offsets() {
             requests: std::sync::Arc::clone(&requests),
         }),
     );
-    let qml_transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let qml_transport = super::BtlePackageInstallTransport::new();
     *qml_transport.session.borrow_mut() = Some(qml_session);
     let read_back = qml_transport
         .read_qml_app()
         .expect("8-byte slot should read after zero-length probe");
     assert_eq!(read_back, slot);
     assert_eq!(*requests.lock().unwrap(), vec![(0, 0), (8, 0)]);
-}
-
-#[test]
-fn parses_lisp_stats_reply_from_vesc_layout() {
-    let stats = parse_lisp_stats(&[
-        COMM_LISP_GET_STATS,
-        0x03,
-        0xe8,
-        0x07,
-        0xd0,
-        0x0b,
-        0xb8,
-        0x0f,
-        0xa0,
-        0,
-    ])
-    .expect("Lisp stats");
-
-    assert!((stats.cpu_usage() - 10.0).abs() < f32::EPSILON);
-    assert!((stats.heap_usage() - 20.0).abs() < f32::EPSILON);
-    assert!((stats.memory_usage() - 30.0).abs() < f32::EPSILON);
-    assert!((stats.stack_usage() - 40.0).abs() < f32::EPSILON);
-    assert_eq!(stats.result(), 0);
 }
 
 #[test]
@@ -372,7 +347,7 @@ fn erase_lisp_and_qml_send_length_payloads_and_handle_acks_and_rejections() {
         observed
     });
 
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     transport
         .open_serial_stream_for_test(
             Box::new(ChannelReader::new(
@@ -663,7 +638,7 @@ fn set_running_sends_flag_without_waiting_and_checked_variant_validates_ack() {
         flags
     });
 
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     transport
         .open_serial_stream_for_test(
             Box::new(ChannelReader::new(
@@ -720,7 +695,7 @@ fn expect_erase_ok_retries_timed_out_erase_up_to_budget_and_stops_on_nack() {
         attempts_for_tag
     });
 
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     transport
         .open_serial_stream_for_test(
             Box::new(ChannelReader::new(dev_to_host_rx, Duration::from_millis(5))),
@@ -783,7 +758,7 @@ fn expect_write_ok_retries_timeouts_across_write_retry_budget_and_aborts_on_nack
         attempts_for_offset
     });
 
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     transport
         .open_serial_stream_for_test(
             Box::new(ChannelReader::new(dev_to_host_rx, Duration::from_millis(5))),
@@ -857,7 +832,7 @@ fn reload_firmware_waits_settle_delay_before_confirming_fw_version() {
         seen_times
     });
 
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     transport
         .open_serial_stream_for_test(
             Box::new(ChannelReader::new(
@@ -1042,7 +1017,7 @@ fn serial_transport_preflight_and_chunked_install_work_over_in_memory_stream() {
         (qml_written, lisp_written, running_states)
     });
 
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     transport
         .open_serial_stream_for_test(
             Box::new(ChannelReader::new(
@@ -1104,7 +1079,7 @@ fn serial_disconnect_and_write_failure_abort_retries_without_retrying() {
     let (dev_to_host_tx, dev_to_host_rx) = mpsc::channel();
     drop(dev_to_host_tx);
 
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     transport
         .open_serial_stream_for_test(
             Box::new(ChannelReader::new(
@@ -1151,7 +1126,7 @@ fn serial_disconnect_and_write_failure_abort_retries_without_retrying() {
     session.disconnect().expect("close serial session");
 
     let (io_err_tx, _io_err_rx) = mpsc::channel();
-    let io_err_transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let io_err_transport = super::BtlePackageInstallTransport::new();
     io_err_transport
         .open_serial_stream_for_test(
             Box::new(BrokenPipeReader),
@@ -1457,7 +1432,7 @@ fn resumable_upload_does_not_reconnect_on_non_ble_or_device_rejection() {
     // session_unusable becomes true, and never reconnects on device-rejection errors.
     let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (_tx, rx) = mpsc::channel();
-    let transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let transport = super::BtlePackageInstallTransport::new();
     let serial_session = VescSession::from_stream(
         Box::new(ChannelReader::new(rx, Duration::from_millis(10))),
         Box::new(FailingWriter {
@@ -1496,7 +1471,7 @@ fn resumable_upload_does_not_reconnect_on_non_ble_or_device_rejection() {
         super::PackageInstallError::Device("device rejected the package write".to_owned());
     assert!(!transport.can_reconnect_after_upload_failure(&rejection_err));
 
-    let preflight_transport = super::BtlePackageInstallTransport::new().expect("create transport");
+    let preflight_transport = super::BtlePackageInstallTransport::new();
     let (_bad_tx, bad_rx) = mpsc::channel();
     let preflight_err = preflight_transport
         .open_serial_stream_for_test(

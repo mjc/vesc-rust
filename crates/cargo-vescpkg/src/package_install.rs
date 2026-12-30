@@ -580,7 +580,7 @@ fn with_open_transport<R>(
     plain_progress: bool,
     run: impl FnOnce(&BtlePackageInstallTransport) -> Result<R, PackageInstallError>,
 ) -> Result<R, PackageInstallError> {
-    let transport = BtlePackageInstallTransport::new_with_progress_mode(plain_progress)?;
+    let transport = BtlePackageInstallTransport::new_with_progress_mode(plain_progress);
     match open_mode {
         OpenMode::Preflight => transport.open(target)?,
         OpenMode::NoPreflightRecovery => transport.open_without_preflight(target)?,

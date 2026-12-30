@@ -1,8 +1,10 @@
+use std::io::{self, Write as _};
 use std::num::NonZeroU16;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use tempfile::NamedTempFile;
 use vescpkg_client::DeviceArgs;
 #[cfg(test)]
 use vescpkg_client::{BleSelector, DeviceTarget};
@@ -26,6 +28,18 @@ pub(crate) mod unsupported;
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut output = NamedTempFile::new_in(parent)?;
+    output.write_all(contents)?;
+    output.flush()?;
+    output.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
 
 #[derive(Debug, Parser)]
 #[command(

@@ -132,7 +132,7 @@ fn serial_peer_observes_only_version_and_motion_queries() {
         }
         assert_eq!(device.read(&mut [0]).unwrap(), 0);
     });
-    let link = BtlePackageInstallTransport::new().unwrap();
+    let link = BtlePackageInstallTransport::new();
     link.open_serial_stream_for_test(Box::new(host.try_clone().unwrap()), Box::new(host), true)
         .unwrap();
     let mut out = Vec::new();
@@ -238,7 +238,7 @@ fn device_monitor_serial_peer_observes_only_version_and_selective_setup_reads() 
         }
         assert_eq!(device.read(&mut [0]).unwrap(), 0);
     });
-    let link = BtlePackageInstallTransport::new().unwrap();
+    let link = BtlePackageInstallTransport::new();
     link.open_serial_stream_for_test(Box::new(host.try_clone().unwrap()), Box::new(host), true)
         .unwrap();
     let mut out = Vec::new();

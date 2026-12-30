@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use super::DeployError;
+use super::{DeployError, with_session};
 use crate::package_install::PackageInstallError;
 use crate::package_transport::{
     BtlePackageInstallTransport, FirmwareImuSettings, FirmwareSetupValues, FirmwareVersion,
-    FirmwareVersionInfo, LispStats, VescClientError, open_vesc_session,
+    FirmwareVersionInfo, LispStats, VescClientError, VescSession,
 };
 use vescpkg_client::DeviceTarget;
 
@@ -83,7 +83,7 @@ pub fn run_custom_app_data_probe(
     target: DeviceTarget,
     payload: &[u8],
 ) -> Result<CustomAppDataProbeReport, DeployError> {
-    let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
+    let transport = BtlePackageInstallTransport::new();
     transport.open(target).map_err(DeployError::Transport)?;
     let result = (|| {
         let firmware_version = transport
@@ -110,14 +110,7 @@ pub fn run_custom_config_probe(
     target: DeviceTarget,
     index: u8,
 ) -> Result<Vec<u8>, VescClientError> {
-    let mut session = open_vesc_session(&target)?;
-    let result = session.custom_config_bytes(index);
-    let disconnect = session.disconnect();
-    match (result, disconnect) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(bytes), Ok(())) => Ok(bytes),
-    }
+    with_session(&target, |session| session.custom_config_bytes(index))
 }
 
 /// Sends one explicit raw firmware command over a shared typed device session.
@@ -131,14 +124,9 @@ pub fn run_raw_message_probe(
     expected_reply_command: u8,
     timeout: Duration,
 ) -> Result<Vec<u8>, VescClientError> {
-    let mut session = open_vesc_session(&target)?;
-    let result = session.raw_command_exchange(command, payload, expected_reply_command, timeout);
-    let disconnect = session.disconnect();
-    match (result, disconnect) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(reply), Ok(())) => Ok(reply),
-    }
+    with_session(&target, |session| {
+        session.raw_command_exchange(command, payload, expected_reply_command, timeout)
+    })
 }
 
 /// Opens a shared BLE or USB session and reads firmware identity.
@@ -149,14 +137,7 @@ pub fn run_raw_message_probe(
 pub fn run_firmware_identity_probe(
     target: DeviceTarget,
 ) -> Result<FirmwareVersionInfo, VescClientError> {
-    let mut session = open_vesc_session(&target)?;
-    let result = session.confirm_fw_version();
-    let disconnect = session.disconnect();
-    match (result, disconnect) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(info), Ok(())) => Ok(info),
-    }
+    with_session(&target, VescSession::confirm_fw_version)
 }
 
 /// Firmware identity and setup values captured by one read-only BLE probe.
@@ -188,7 +169,7 @@ impl FirmwareValuesProbeReport {
 pub fn run_firmware_values_probe(
     target: DeviceTarget,
 ) -> Result<FirmwareValuesProbeReport, DeployError> {
-    let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
+    let transport = BtlePackageInstallTransport::new();
     transport.open(target).map_err(DeployError::Transport)?;
     let result = (|| {
         let firmware_version = transport
@@ -212,7 +193,7 @@ pub fn run_firmware_values_probe(
 ///
 /// Returns an error when BLE, firmware preflight, transport, or the Lisp response fails.
 pub fn run_lisp_stats_probe(target: DeviceTarget) -> Result<LispStats, DeployError> {
-    let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
+    let transport = BtlePackageInstallTransport::new();
     transport.open(target).map_err(DeployError::Transport)?;
     let result = transport
         .lisp_stats(LISP_STATS_RESPONSE_TIMEOUT)
@@ -241,7 +222,7 @@ pub fn run_firmware_imu_probe(
     target: DeviceTarget,
     action: ImuAction,
 ) -> Result<FirmwareImuSettings, FirmwareImuProbeError> {
-    let transport = BtlePackageInstallTransport::new().map_err(FirmwareImuProbeError::Connect)?;
+    let transport = BtlePackageInstallTransport::new();
     transport
         .open(target)
         .map_err(FirmwareImuProbeError::Connect)?;
@@ -249,20 +230,13 @@ pub fn run_firmware_imu_probe(
         ImuAction::Read => transport
             .firmware_imu_settings(FIRMWARE_IMU_RESPONSE_TIMEOUT)
             .map_err(FirmwareImuProbeError::Read),
-        ImuAction::SetLive(requested) => {
-            transport
-                .set_firmware_imu_settings_live(requested, FIRMWARE_IMU_RESPONSE_TIMEOUT)
-                .map_err(FirmwareImuProbeError::Update)?;
-            let actual = transport
-                .firmware_imu_settings(FIRMWARE_IMU_RESPONSE_TIMEOUT)
-                .map_err(FirmwareImuProbeError::PostUpdateReadback)?;
-            verify_firmware_imu_readback(requested, actual)?;
-            Ok(actual)
-        }
-        ImuAction::Store(requested) => {
-            transport
-                .store_firmware_imu_settings(requested, FIRMWARE_IMU_RESPONSE_TIMEOUT)
-                .map_err(FirmwareImuProbeError::Update)?;
+        ImuAction::SetLive(requested) | ImuAction::Store(requested) => {
+            let update = if matches!(action, ImuAction::Store(_)) {
+                transport.store_firmware_imu_settings(requested, FIRMWARE_IMU_RESPONSE_TIMEOUT)
+            } else {
+                transport.set_firmware_imu_settings_live(requested, FIRMWARE_IMU_RESPONSE_TIMEOUT)
+            };
+            update.map_err(FirmwareImuProbeError::Update)?;
             let actual = transport
                 .firmware_imu_settings(FIRMWARE_IMU_RESPONSE_TIMEOUT)
                 .map_err(FirmwareImuProbeError::PostUpdateReadback)?;

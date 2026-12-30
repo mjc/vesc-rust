@@ -302,7 +302,7 @@ pub(crate) fn monitor(
         .as_deref()
         .map(File::create_new)
         .transpose()?;
-    let link = BtlePackageInstallTransport::new()?;
+    let link = BtlePackageInstallTransport::new();
     if let Err(error) = link.open(target) {
         if let Some(path) = options.output.as_deref() {
             let _ = std::fs::remove_file(path);
@@ -337,7 +337,7 @@ pub(crate) fn log(
     samples: NonZeroU16,
 ) -> Result<(), Box<dyn Error>> {
     let file = File::create_new(path)?;
-    let link = BtlePackageInstallTransport::new()?;
+    let link = BtlePackageInstallTransport::new();
     if let Err(error) = link.open(target) {
         let _ = std::fs::remove_file(path);
         return Err(error.into());

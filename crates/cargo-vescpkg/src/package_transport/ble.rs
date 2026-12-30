@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use indicatif::ProgressBar;
 use vesc_protocol::comm::{
-    COMM_GET_APPCONF, COMM_GET_CUSTOM_CONFIG, COMM_GET_QML_UI_APP, COMM_GET_VALUES_SETUP_SELECTIVE,
-    COMM_LISP_ERASE_CODE, COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE,
-    COMM_QMLUI_WRITE, COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
+    COMM_GET_APPCONF, COMM_GET_QML_UI_APP, COMM_GET_VALUES_SETUP_SELECTIVE, COMM_LISP_ERASE_CODE,
+    COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE, COMM_QMLUI_WRITE,
+    COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
 };
 use vescpkg_client::{
     FirmwareVersionInfo, VescClientError, VescClientFailure, VescSession,
@@ -71,20 +71,21 @@ pub struct BtlePackageInstallTransport {
     progress: ProgressMode,
 }
 
+impl Default for BtlePackageInstallTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BtlePackageInstallTransport {
     /// Creates a package install transport with hidden progress output.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if transport initialization fails.
-    pub fn new() -> Result<Self, PackageInstallError> {
-        Ok(Self::create(false, false))
+    #[must_use]
+    pub fn new() -> Self {
+        Self::create(false, false)
     }
 
-    pub(crate) fn new_with_progress_mode(
-        plain_progress: bool,
-    ) -> Result<Self, PackageInstallError> {
-        Ok(Self::create(true, plain_progress))
+    pub(crate) fn new_with_progress_mode(plain_progress: bool) -> Self {
+        Self::create(true, plain_progress)
     }
 
     fn create(show_progress: bool, plain_progress: bool) -> Self {
@@ -242,25 +243,6 @@ impl BtlePackageInstallTransport {
         })
     }
 
-    /// Reads one active package custom configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the BLE write or firmware response fails.
-    pub fn custom_config(
-        &self,
-        index: u8,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, PackageInstallError> {
-        let response = self.write_command(COMM_GET_CUSTOM_CONFIG, &[index], timeout)?;
-        match response.as_slice() {
-            [COMM_GET_CUSTOM_CONFIG, response_index, config @ ..] if *response_index == index => {
-                Ok(config.to_vec())
-            }
-            _ => Err(malformed_reply("unexpected custom-config reply")),
-        }
-    }
-
     /// Reads the firmware odometer and uptime without changing controller state.
     ///
     /// # Errors
@@ -359,16 +341,9 @@ impl BtlePackageInstallTransport {
     /// Returns an error when the BLE write, firmware response, or stats payload fails.
     pub fn lisp_stats(&self, timeout: Duration) -> Result<LispStats, PackageInstallError> {
         self.with_session(|session| {
-            let report = session
+            session
                 .lisp_stats_with_timeout(timeout)
-                .map_err(map_client_error)?;
-            Ok(LispStats {
-                cpu_usage: report.cpu_usage(),
-                heap_usage: report.heap_usage(),
-                memory_usage: report.memory_usage(),
-                stack_usage: report.stack_usage(),
-                result: report.result(),
-            })
+                .map_err(map_client_error)
         })
     }
 
