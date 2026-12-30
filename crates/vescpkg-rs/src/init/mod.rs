@@ -324,7 +324,6 @@ impl<P: VescPackage> PayloadInit<'_, P> {
     }
 
     /// Initialize `P::Shared` directly in final heap storage via [`pin_init::Init`].
-    #[cfg(feature = "in-place-init")]
     pub fn init_shared_in_place<I>(&mut self, init: I)
     where
         P::Shared: Unpin,
@@ -359,7 +358,6 @@ impl<P: VescPackage> PayloadInit<'_, P> {
     }
 
     /// Initialize `P::Imu` directly in final heap storage via [`pin_init::Init`].
-    #[cfg(feature = "in-place-init")]
     pub fn init_imu_in_place<I>(&mut self, init: I)
     where
         P::Imu: Unpin,
@@ -394,7 +392,6 @@ impl<P: VescPackage> PayloadInit<'_, P> {
     }
 
     /// Initialize `P::AppData` directly in final heap storage via [`pin_init::Init`].
-    #[cfg(feature = "in-place-init")]
     pub fn init_app_data_in_place<I>(&mut self, init: I)
     where
         P::AppData: Unpin,

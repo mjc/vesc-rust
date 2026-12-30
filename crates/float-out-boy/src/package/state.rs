@@ -308,18 +308,11 @@ enum StartupConfig {
 /// Falls back to a 1 ms sleep when firmware semaphore allocation is unavailable.
 /// Equality ignores this transient synchronization handle in tests.
 #[derive(Default)]
-pub(crate) struct StartupSignal(Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>);
+pub(crate) struct StartupSignal(Option<vescpkg_rs::FirmwareSemaphore>);
 
 impl StartupSignal {
     pub(crate) fn try_new() -> Self {
-        Self(
-            vescpkg_rs::FirmwareSemaphore::new()
-                .and_then(|semaphore| vescpkg_rs::FallibleArc::try_new(semaphore).ok()),
-        )
-    }
-
-    pub(crate) fn clone_handle(&self) -> Self {
-        Self(self.0.as_ref().and_then(vescpkg_rs::FallibleArc::try_clone))
+        Self(vescpkg_rs::FirmwareSemaphore::new())
     }
 
     #[cfg(test)]
@@ -334,7 +327,7 @@ impl StartupSignal {
     }
 
     pub(crate) fn wait_until(
-        self,
+        &self,
         threads: &impl vescpkg_rs::FirmwareThreads,
         timeout: vescpkg_rs::TickDuration,
         mut is_ready: impl FnMut() -> Option<bool>,
@@ -361,13 +354,6 @@ impl core::fmt::Debug for StartupSignal {
         f.debug_tuple("StartupSignal")
             .field(&self.0.is_some())
             .finish()
-    }
-}
-
-#[cfg(test)]
-impl Clone for StartupSignal {
-    fn clone(&self) -> Self {
-        Self(self.0.as_ref().and_then(vescpkg_rs::FallibleArc::try_clone))
     }
 }
 
@@ -651,9 +637,14 @@ pub struct MainWorkerSeed {
 
 const _: () = assert!(core::mem::size_of::<MainWorkerSeed>() == 0);
 
+/// Zero-sized capability tag for the `Aux`-owned `FloatOutBoyInternalLedOwner` cell
+/// (`OwnerCell<FloatOutBoyInternalLedOwner, AuxLedsTag>` + `OwnerPerm<AuxLedsTag>`).
+pub(in crate::package) struct AuxLedsTag;
+
 /// Zero-sized capability bundle handed exclusively to `FloatOutBoyAuxWorker`.
 pub struct AuxWorkerSeed {
     pub(in crate::package) aux_event_tx: vescpkg_rs::ProducerPerm<super::threads::AuxEventProdTag>,
+    pub(in crate::package) leds_perm: vescpkg_rs::OwnerPerm<AuxLedsTag>,
 }
 
 const _: () = assert!(core::mem::size_of::<AuxWorkerSeed>() == 0);
@@ -682,6 +673,7 @@ const _: () = assert!(core::mem::size_of::<AppDataChannelPerms>() == 0);
 /// cold `data_recorder` keeps a `PackageMutex`.
 pub struct FloatOutBoyShared {
     pub(super) main_state: vescpkg_rs::OwnerCell<FloatOutBoyPackageState, MainStateTag>,
+    pub(super) aux_leds: vescpkg_rs::OwnerCell<FloatOutBoyInternalLedOwner, AuxLedsTag>,
     startup_signal: StartupSignal,
     data_recorder: vescpkg_rs::PackageMutex<DataRecorderDomain>,
     pub(super) main_to_imu: vescpkg_rs::Seqlock<super::imu_callback::MainToImuFast, MainWriterTag>,
@@ -810,6 +802,8 @@ impl FloatOutBoyShared {
         let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::init_in_place();
         let (main_state, main_state_perm) =
             vescpkg_rs::OwnerCell::init_in_place(FloatOutBoyPackageState::default_in_place());
+        let (aux_leds, leds_perm) =
+            vescpkg_rs::OwnerCell::init_in_place(FloatOutBoyInternalLedOwner::default_in_place());
 
         let init = vescpkg_rs::init_in_place!(FloatOutBoyShared {
             main_to_imu: main_to_imu,
@@ -828,6 +822,7 @@ impl FloatOutBoyShared {
             main_cmd_queue: main_cmd_queue,
             recorder_queue: recorder_queue,
             main_state: main_state,
+            aux_leds: aux_leds,
             startup_signal: StartupSignal::try_new(),
             data_recorder: vescpkg_rs::PackageMutex::new(
                 data_recorder::default_data_recorder_domain(recorder_rx),
@@ -845,7 +840,10 @@ impl FloatOutBoyShared {
                     rx: main_rx,
                 },
             },
-            aux_seed: AuxWorkerSeed { aux_event_tx },
+            aux_seed: AuxWorkerSeed {
+                aux_event_tx,
+                leds_perm,
+            },
         };
         let imu_perms = super::imu_callback::ImuChannelPerms {
             imu_tx,
@@ -913,8 +911,11 @@ impl FloatOutBoyShared {
         let lcm_sync = lcm::LcmSyncWord::from_snapshot(state.lcm_sync_snapshot());
         active_config.write_ref(&mut main_tx, &cfg_words);
         let (main_state, main_state_perm) = vescpkg_rs::OwnerCell::new_pair(state);
+        let (aux_leds, leds_perm) =
+            vescpkg_rs::OwnerCell::new_pair(FloatOutBoyInternalLedOwner::new());
         let shared = Self {
             main_state,
+            aux_leds,
             startup_signal: StartupSignal::try_new(),
             data_recorder: vescpkg_rs::PackageMutex::new(
                 data_recorder::default_data_recorder_domain(recorder_rx),
@@ -947,7 +948,10 @@ impl FloatOutBoyShared {
                     rx: main_cmd_rx,
                 },
             },
-            aux_seed: AuxWorkerSeed { aux_event_tx },
+            aux_seed: AuxWorkerSeed {
+                aux_event_tx,
+                leds_perm,
+            },
         };
         (
             shared,
@@ -1164,11 +1168,6 @@ impl FloatOutBoyShared {
 
     pub(crate) fn signal_startup(&self) {
         self.startup_signal.signal();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clone_startup_signal(&self) -> StartupSignal {
-        self.startup_signal.clone_handle()
     }
 
     #[cfg(test)]

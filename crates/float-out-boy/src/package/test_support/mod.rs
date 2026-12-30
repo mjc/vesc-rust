@@ -351,6 +351,7 @@ pub(in crate::package) fn dummy_start_tokens() -> super::state::FloatOutBoyStart
                 super::state::MainConsumerTag,
             >::new_parts()
             .1,
+            leds_perm: vescpkg_rs::OwnerCell::<(), super::state::AuxLedsTag>::new_pair(()).1,
         },
     }
 }

@@ -1,9 +1,10 @@
 //! Allocation-free single-writer, multi-reader sequence lock.
 
 use core::marker::PhantomData;
-#[cfg(feature = "in-place-init")]
-use core::sync::atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicU16, AtomicUsize};
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering, fence};
+use core::sync::atomic::{
+    AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicUsize,
+    Ordering, fence,
+};
 
 use super::AtomicFlag;
 
@@ -31,7 +32,6 @@ pub trait SeqlockField: Copy {
 
 /// Optional extension of [`SeqlockField`] for zero-stack-staging in-place
 /// default initialization via `pin_init::Init`.
-#[cfg(feature = "in-place-init")]
 pub trait SeqlockDefaultInit: SeqlockField {
     /// Return an infallible initializer that populates `Self::Storage` directly
     /// in destination memory without staging `Self` on the stack.
@@ -45,56 +45,43 @@ pub trait SeqlockDefaultInit: SeqlockField {
 ///
 /// An all-zero byte pattern of length `core::mem::size_of::<Self>()` must be a
 /// valid, initialized instance of `Self`.
-#[cfg(feature = "in-place-init")]
 pub unsafe trait ZeroableSeqlockStorage: Send + Sync {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: The unit type has size 0 and is validly initialized by zero bytes.
 unsafe impl ZeroableSeqlockStorage for () {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: An all-zero bit pattern is a valid `AtomicU8` with value `0`.
 unsafe impl ZeroableSeqlockStorage for AtomicU8 {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: An all-zero bit pattern is a valid `AtomicU16` with value `0`.
 unsafe impl ZeroableSeqlockStorage for AtomicU16 {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: An all-zero bit pattern is a valid `AtomicU32` with value `0`.
 unsafe impl ZeroableSeqlockStorage for AtomicU32 {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: An all-zero bit pattern is a valid `AtomicI8` with value `0`.
 unsafe impl ZeroableSeqlockStorage for AtomicI8 {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: An all-zero bit pattern is a valid `AtomicI16` with value `0`.
 unsafe impl ZeroableSeqlockStorage for AtomicI16 {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: An all-zero bit pattern is a valid `AtomicI32` with value `0`.
 unsafe impl ZeroableSeqlockStorage for AtomicI32 {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: An all-zero bit pattern is a valid `AtomicUsize` with value `0`.
 unsafe impl ZeroableSeqlockStorage for AtomicUsize {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: An all-zero bit pattern is a valid `AtomicIsize` with value `0`.
 unsafe impl ZeroableSeqlockStorage for AtomicIsize {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: Every element of `[S; N]` is `ZeroableSeqlockStorage`, so an all-zero
 // bit pattern validly initializes every element.
 unsafe impl<S: ZeroableSeqlockStorage, const N: usize> ZeroableSeqlockStorage for [S; N] {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: `AtomicU8(0)` represents `None` and `S: ZeroableSeqlockStorage` is
 // valid when zero-initialized.
 unsafe impl<S: ZeroableSeqlockStorage> ZeroableSeqlockStorage for OptionSeqlockStorage<S> {}
 
-#[cfg(feature = "in-place-init")]
 // SAFETY: Both `first` and `second` are `ZeroableSeqlockStorage`, so an
 // all-zero bit pattern validly initializes `SeqlockPair<A, B>`.
 unsafe impl<A: ZeroableSeqlockStorage, B: ZeroableSeqlockStorage> ZeroableSeqlockStorage
@@ -120,7 +107,6 @@ pub struct SeqlockPair<A, B> {
 
 /// Initialize a [`SeqlockPair`] directly in place without staging either child
 /// on the stack.
-#[cfg(feature = "in-place-init")]
 #[doc(hidden)]
 #[must_use]
 pub fn init_seqlock_pair<A, B>(
@@ -162,7 +148,7 @@ pub struct SharedWriter;
 
 /// Zero-sized write capability paired with a [`Seqlock`].
 ///
-/// Only constructible via [`Seqlock::new_pair`] (or the `in-place-init`
+/// Only constructible via [`Seqlock::new_pair`] (or the `init_in_place*`
 /// constructors). It is neither `Copy` nor `Clone`, ensuring a single writer
 /// handle is handed out per lock at the type level.
 pub struct WriterPerm<Tag = ()>(PhantomData<fn(Tag) -> Tag>);
@@ -172,6 +158,90 @@ struct WriteGuard<'a>(&'a AtomicFlag);
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         self.0.clear();
+    }
+}
+
+struct SeqlockCore {
+    seq: AtomicU32,
+    writing: AtomicFlag,
+}
+
+impl SeqlockCore {
+    const fn new_with_seq(initial_seq: u32) -> Self {
+        Self {
+            seq: AtomicU32::new(initial_seq),
+            writing: AtomicFlag::new(false),
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn sequence(&self) -> u32 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn begin_publish(&self) -> u32 {
+        let seq = self.seq.load(Ordering::Relaxed);
+        // If a custom `SeqlockField::store_relaxed` ever unwinds leaving `seq`
+        // odd, advancing by `(seq & 1) + 1` ensures the next write still enters
+        // on an odd sequence number and restores even parity on completion.
+        let odd = seq.wrapping_add(seq & 1).wrapping_add(1);
+        self.seq.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
+        odd
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn end_publish(&self, odd: u32) {
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    #[cfg(target_arch = "arm")]
+    #[inline(never)]
+    fn begin_single_write(&self) -> Option<(WriteGuard<'_>, u32)> {
+        // Single-writer locks must never yield or spin on ARM so real-time
+        // contexts such as `imu_read` remain structurally wait-free. If a
+        // duplicate-tag token unexpectedly overlaps this write on ARM, fail
+        // closed without touching sequence parity.
+        if !self.writing.try_claim() {
+            return None;
+        }
+        let guard = WriteGuard(&self.writing);
+        let odd = self.begin_publish();
+        Some((guard, odd))
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    fn begin_single_write(&self) -> (WriteGuard<'_>, u32) {
+        // On host tests, spin so concurrent crossed-token tests preserve every write.
+        while !self.writing.try_claim() {
+            core::hint::spin_loop();
+        }
+        let guard = WriteGuard(&self.writing);
+        let odd = self.begin_publish();
+        (guard, odd)
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn claim_shared_write(&self) -> WriteGuard<'_> {
+        // Shared writers may preempt each other on single-core Cortex-M4
+        // ChibiOS; yielding prevents a busy-wait spinlock deadlock.
+        while !self.writing.try_claim() {
+            crate::runtime::yield_wait();
+        }
+        WriteGuard(&self.writing)
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn begin_read(&self) -> Option<u32> {
+        let seq1 = self.seq.load(Ordering::Acquire);
+        (seq1 & 1 == 0).then_some(seq1)
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn commit_read(&self, seq1: u32) -> bool {
+        fence(Ordering::Acquire);
+        self.seq.load(Ordering::Relaxed) == seq1
     }
 }
 
@@ -204,8 +274,7 @@ impl<T: SeqlockField> SharedSeqlockWriter<'_, T> {
 /// remains sound even if safe code swaps [`WriterPerm`] tokens between two
 /// distinct `Seqlock<T, Tag>` instances sharing the same `Tag`.
 pub struct Seqlock<T: SeqlockField, Tag = ()> {
-    seq: AtomicU32,
-    writing: AtomicFlag,
+    core: SeqlockCore,
     storage: T::Storage,
     _tag: PhantomData<fn(Tag) -> Tag>,
 }
@@ -217,8 +286,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     pub fn new_pair(initial: T) -> (Self, WriterPerm<Tag>) {
         (
             Self {
-                seq: AtomicU32::new(0),
-                writing: AtomicFlag::new(false),
+                core: SeqlockCore::new_with_seq(0),
                 storage: T::new_storage(&initial),
                 _tag: PhantomData,
             },
@@ -228,17 +296,9 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
 
     #[inline]
     fn publish_snapshot(&self, value: &T) {
-        let seq = self.seq.load(Ordering::Relaxed);
-        // If a custom `SeqlockField::store_relaxed` ever unwinds leaving `seq`
-        // odd, advancing by `(seq & 1) + 1` ensures the next write still enters
-        // on an odd sequence number and restores even parity on completion.
-        let odd = seq.wrapping_add(seq & 1).wrapping_add(1);
-        self.seq.store(odd, Ordering::Relaxed);
-        fence(Ordering::Release);
-
+        let odd = self.core.begin_publish();
         T::store_relaxed(&self.storage, value);
-
-        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+        self.core.end_publish(odd);
     }
 
     /// Publish a new snapshot by reference without staging an extra value copy
@@ -250,21 +310,14 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// `imu_read` cannot block.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub fn write_ref(&self, _perm: &mut WriterPerm<Tag>, value: &T) {
-        // Single-writer locks must never yield or spin on ARM so real-time
-        // contexts such as `imu_read` remain structurally wait-free. If a
-        // duplicate-tag token unexpectedly overlaps this write on ARM, fail
-        // closed without touching sequence parity; on host tests, spin so
-        // concurrent crossed-token tests preserve every write.
         #[cfg(target_arch = "arm")]
-        if !self.writing.try_claim() {
+        let Some((_guard, odd)) = self.core.begin_single_write() else {
             return;
-        }
+        };
         #[cfg(not(target_arch = "arm"))]
-        while !self.writing.try_claim() {
-            core::hint::spin_loop();
-        }
-        let _guard = WriteGuard(&self.writing);
-        self.publish_snapshot(value);
+        let (_guard, odd) = self.core.begin_single_write();
+        T::store_relaxed(&self.storage, value);
+        self.core.end_publish(odd);
     }
 
     /// Publish a new snapshot, synchronizing with concurrent readers.
@@ -278,15 +331,11 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// Returns `true` when `dst` was updated with a consistent snapshot.
     #[must_use]
     pub fn try_read_into(&self, dst: &mut T) -> bool {
-        let seq1 = self.seq.load(Ordering::Acquire);
-        if seq1 & 1 != 0 {
+        let Some(seq1) = self.core.begin_read() else {
             return false;
-        }
-
+        };
         let value = T::load_relaxed(&self.storage);
-        fence(Ordering::Acquire);
-        let seq2 = self.seq.load(Ordering::Relaxed);
-        if seq1 == seq2 {
+        if self.core.commit_read(seq1) {
             *dst = value;
             true
         } else {
@@ -301,12 +350,9 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     #[must_use]
     pub fn read_into(&self, dst: &mut T) -> bool {
         for _ in 0..MAX_READ_ATTEMPTS {
-            let seq1 = self.seq.load(Ordering::Acquire);
-            if seq1 & 1 == 0 {
+            if let Some(seq1) = self.core.begin_read() {
                 let value = T::load_relaxed(&self.storage);
-                fence(Ordering::Acquire);
-                let seq2 = self.seq.load(Ordering::Relaxed);
-                if seq1 == seq2 {
+                if self.core.commit_read(seq1) {
                     *dst = value;
                     return true;
                 }
@@ -321,15 +367,9 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// Returns `None` if a write is in progress or overlapped this read.
     #[must_use]
     pub fn try_read(&self) -> Option<T> {
-        let seq1 = self.seq.load(Ordering::Acquire);
-        if seq1 & 1 != 0 {
-            return None;
-        }
-
+        let seq1 = self.core.begin_read()?;
         let value = T::load_relaxed(&self.storage);
-        fence(Ordering::Acquire);
-        let seq2 = self.seq.load(Ordering::Relaxed);
-        (seq1 == seq2).then_some(value)
+        self.core.commit_read(seq1).then_some(value)
     }
 
     /// Read the current snapshot, retrying up to 8 times on overlapping writes.
@@ -339,12 +379,9 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     #[must_use]
     pub fn read(&self) -> Option<T> {
         for _ in 0..MAX_READ_ATTEMPTS {
-            let seq1 = self.seq.load(Ordering::Acquire);
-            if seq1 & 1 == 0 {
+            if let Some(seq1) = self.core.begin_read() {
                 let value = T::load_relaxed(&self.storage);
-                fence(Ordering::Acquire);
-                let seq2 = self.seq.load(Ordering::Relaxed);
-                if seq1 == seq2 {
+                if self.core.commit_read(seq1) {
                     return Some(value);
                 }
             }
@@ -360,15 +397,13 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// overlapped this read.
     #[must_use]
     pub fn try_read_with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        let seq1 = self.seq.load(Ordering::Acquire);
-        if seq1 & 1 != 0 {
-            return None;
-        }
-
+        let seq1 = self.core.begin_read()?;
         let value = T::load_relaxed(&self.storage);
-        fence(Ordering::Acquire);
-        let seq2 = self.seq.load(Ordering::Relaxed);
-        if seq1 == seq2 { Some(f(&value)) } else { None }
+        if self.core.commit_read(seq1) {
+            Some(f(&value))
+        } else {
+            None
+        }
     }
 
     /// Read the current snapshot by reference, retrying up to 8 times on
@@ -379,12 +414,9 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     #[must_use]
     pub fn read_with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         for _ in 0..MAX_READ_ATTEMPTS {
-            let seq1 = self.seq.load(Ordering::Acquire);
-            if seq1 & 1 == 0 {
+            if let Some(seq1) = self.core.begin_read() {
                 let value = T::load_relaxed(&self.storage);
-                fence(Ordering::Acquire);
-                let seq2 = self.seq.load(Ordering::Relaxed);
-                if seq1 == seq2 {
+                if self.core.commit_read(seq1) {
                     return Some(f(&value));
                 }
             }
@@ -412,7 +444,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// write.
     #[must_use]
     pub fn sequence(&self) -> u32 {
-        self.seq.load(Ordering::Acquire)
+        self.core.sequence()
     }
 }
 
@@ -427,16 +459,6 @@ impl<T: SeqlockField> Seqlock<T, SharedWriter> {
         Self::new_pair(initial).0
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn acquire_shared_guard(&self) -> WriteGuard<'_> {
-        // Shared writers may preempt each other on single-core Cortex-M4
-        // ChibiOS; yielding prevents a busy-wait spinlock deadlock.
-        while !self.writing.try_claim() {
-            crate::runtime::yield_wait();
-        }
-        WriteGuard(&self.writing)
-    }
-
     /// Acquire the shared write guard (yielding on contention) and pass an
     /// exclusive [`SharedSeqlockWriter`] to `f`.
     ///
@@ -445,7 +467,7 @@ impl<T: SeqlockField> Seqlock<T, SharedWriter> {
     /// concurrent shared writers cannot publish generations out of order.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub fn with_shared_writer<R>(&self, f: impl FnOnce(&mut SharedSeqlockWriter<'_, T>) -> R) -> R {
-        let guard = self.acquire_shared_guard();
+        let guard = self.core.claim_shared_write();
         let mut writer = SharedSeqlockWriter {
             lock: self,
             _guard: guard,
@@ -458,7 +480,7 @@ impl<T: SeqlockField> Seqlock<T, SharedWriter> {
     /// yielding on contention.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub fn write_ref_shared(&self, value: &T) {
-        let _guard = self.acquire_shared_guard();
+        let _guard = self.core.claim_shared_write();
         self.publish_snapshot(value);
     }
 
@@ -469,7 +491,6 @@ impl<T: SeqlockField> Seqlock<T, SharedWriter> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// Initialize a `Seqlock` directly in place using a [`pin_init::Init`]
     /// initializer for `T::Storage`, returning its paired [`WriterPerm`].
@@ -493,8 +514,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
                     &mut *(&raw mut (*ptr).storage).cast::<core::mem::MaybeUninit<T::Storage>>(),
                 );
                 let _ = storage_init.__init(storage_slot);
-                (&raw mut (*ptr).seq).write(AtomicU32::new(0));
-                (&raw mut (*ptr).writing).write(AtomicFlag::new(false));
+                (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(0));
                 (&raw mut (*ptr)._tag).write(PhantomData);
                 Ok(slot.init_ok())
             }
@@ -503,7 +523,6 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T: SeqlockField, Tag> Seqlock<T, Tag>
 where
     T::Storage: ZeroableSeqlockStorage,
@@ -522,8 +541,7 @@ where
             // remaining field is initialized exactly once via `&raw mut`.
             unsafe {
                 (&raw mut (*ptr).storage).write_bytes(0, 1);
-                (&raw mut (*ptr).seq).write(AtomicU32::new(initial_seq));
-                (&raw mut (*ptr).writing).write(AtomicFlag::new(false));
+                (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(initial_seq));
                 (&raw mut (*ptr)._tag).write(PhantomData);
                 Ok(slot.init_ok())
             }
@@ -560,7 +578,6 @@ where
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T: SeqlockField> Seqlock<T, SharedWriter>
 where
     T::Storage: ZeroableSeqlockStorage,
@@ -587,7 +604,6 @@ where
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T: SeqlockDefaultInit, Tag> Seqlock<T, Tag> {
     /// Initialize a `Seqlock` directly in place from `T`'s field-wise default
     /// initializer without staging `T` on the stack, returning its paired
@@ -601,7 +617,6 @@ impl<T: SeqlockDefaultInit, Tag> Seqlock<T, Tag> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T: SeqlockDefaultInit> Seqlock<T, SharedWriter> {
     /// Initialize a shared-writer `Seqlock` directly in place from `T`'s
     /// field-wise default initializer without staging `T` on the stack.
@@ -611,7 +626,6 @@ impl<T: SeqlockDefaultInit> Seqlock<T, SharedWriter> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<const N: usize, Tag> Seqlock<[u32; N], Tag> {
     /// Initialize a word-array `Seqlock` directly in place without staging
     /// `[u32; N]` on the stack, zeroing the payload before invoking `fill`,
@@ -638,8 +652,7 @@ impl<const N: usize, Tag> Seqlock<[u32; N], Tag> {
                 let storage_ptr = &raw mut (*ptr).storage;
                 storage_ptr.write_bytes(0, 1);
                 fill(&mut *storage_ptr.cast::<[u32; N]>());
-                (&raw mut (*ptr).seq).write(AtomicU32::new(0));
-                (&raw mut (*ptr).writing).write(AtomicFlag::new(false));
+                (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(0));
                 (&raw mut (*ptr)._tag).write(PhantomData);
                 Ok(slot.init_ok())
             }
@@ -648,7 +661,6 @@ impl<const N: usize, Tag> Seqlock<[u32; N], Tag> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<const N: usize> Seqlock<[u32; N], SharedWriter> {
     /// Initialize a word-array shared-writer `Seqlock` directly in place
     /// without staging `[u32; N]` on the stack, zeroing the payload before
@@ -930,7 +942,7 @@ mod tests {
     #[test]
     fn write_after_odd_sequence_restores_even_parity() {
         let (lock, mut perm) = Seqlock::<u32, ()>::new_pair(10);
-        lock.seq.store(1, Ordering::Release);
+        lock.core.seq.store(1, Ordering::Release);
         assert_eq!(lock.try_read(), None);
 
         lock.write(&mut perm, 99);
@@ -938,7 +950,7 @@ mod tests {
         assert_eq!(lock.sequence() & 1, 0);
         assert_eq!(lock.read(), Some(99));
 
-        lock.seq.store(u32::MAX, Ordering::Release);
+        lock.core.seq.store(u32::MAX, Ordering::Release);
         lock.write(&mut perm, 123);
         assert_eq!(lock.sequence(), 2);
         assert_eq!(lock.read(), Some(123));
@@ -947,13 +959,13 @@ mod tests {
     #[test]
     fn odd_sequence_returns_none_without_spinning_forever() {
         let (lock, _perm) = Seqlock::<u32, ()>::new_pair(77);
-        lock.seq.store(1, Ordering::Release);
+        lock.core.seq.store(1, Ordering::Release);
         assert_eq!(lock.try_read(), None);
         assert_eq!(lock.read(), None);
         assert_eq!(lock.try_read_with(|&v| v), None);
         assert_eq!(lock.read_with(|&v| v), None);
 
-        lock.seq.store(2, Ordering::Release);
+        lock.core.seq.store(2, Ordering::Release);
         assert_eq!(lock.try_read(), Some(77));
         assert_eq!(lock.read(), Some(77));
         assert_eq!(lock.try_read_with(|&v| v), Some(77));
@@ -1132,7 +1144,8 @@ mod tests {
 
         // Simulate an in-progress write (odd sequence): destination must remain untouched
         // and read_with closures must not be invoked.
-        lock.seq
+        lock.core
+            .seq
             .store(lock.sequence().wrapping_add(1), Ordering::Release);
         assert!(!lock.try_read_into(&mut dst));
         assert!(!lock.read_into(&mut dst));
@@ -1141,7 +1154,6 @@ mod tests {
         assert_eq!(dst, next);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_initializes_words_and_delivers_writer_perm() {
         use pin_init::Init as _;
@@ -1163,7 +1175,6 @@ mod tests {
         assert_eq!(lock.read(), Some([44, 55, 66]));
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_default_and_shared_work() {
         use pin_init::Init as _;
@@ -1287,7 +1298,6 @@ mod tests {
         Snapshot::unpack(lock.read().expect("final snapshot readable")).check_invariants();
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_shared_initializes_words() {
         use pin_init::Init as _;
@@ -1310,7 +1320,6 @@ mod tests {
         assert_eq!(lock.read(), Some([10, 20, 30]));
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_zeroed_and_unwritten_work() {
         use pin_init::Init as _;

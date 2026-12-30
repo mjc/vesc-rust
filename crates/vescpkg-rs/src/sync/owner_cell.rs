@@ -78,7 +78,6 @@ impl<T, Tag> OwnerCell<T, Tag> {
     ///
     /// let _ = OwnerCell::<NotUnpin>::init_in_place(NotUnpin(PhantomPinned));
     /// ```
-    #[cfg(feature = "in-place-init")]
     #[must_use]
     pub fn init_in_place<I>(
         init: I,
@@ -286,7 +285,6 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_initializes_without_stack_staging() {
         use pin_init::Init as _;
@@ -316,7 +314,6 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_unwind_does_not_drop_uninitialized_value() {
         use super::AtomicFlag;

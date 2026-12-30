@@ -203,7 +203,6 @@ impl<const N: usize> Default for MotorKinematics<N> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<const N: usize> MotorKinematics<N> {
     /// Construct a default tracker directly in place without staging `[Rpm; N]` on the stack.
     #[must_use]
@@ -586,12 +585,9 @@ mod tests {
             window_schedule: super::WindowSchedule::Unconfigured,
         };
         assert_eq!(MotorKinematics::<16>::default(), expected);
-        #[cfg(feature = "in-place-init")]
-        {
-            pin_init::init_stack!(tracker = MotorKinematics::<16>::default_in_place());
-            let Ok(tracker) = tracker;
-            assert_eq!(*tracker, expected);
-        }
+        pin_init::init_stack!(tracker = MotorKinematics::<16>::default_in_place());
+        let Ok(tracker) = tracker;
+        assert_eq!(*tracker, expected);
     }
 
     #[test]

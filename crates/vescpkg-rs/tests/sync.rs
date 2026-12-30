@@ -753,7 +753,6 @@ mod derived_seqlock_tests {
         }
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn derive_seqlock_default_init_works_without_unsafe() {
         #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SeqlockField)]
@@ -794,7 +793,7 @@ mod derived_seqlock_tests {
     }
 }
 
-#[cfg(all(feature = "macros", feature = "in-place-init"))]
+#[cfg(feature = "macros")]
 #[test]
 fn derive_seqlock_default_init_executes_in_place_for_large_arrays_and_enums() {
     use vescpkg_rs::pin_init::Init as _;
@@ -1083,7 +1082,6 @@ fn spsc_queue_crossed_tag_contention_never_loses_or_duplicates_items() {
     assert!(queue.is_empty());
 }
 
-#[cfg(feature = "in-place-init")]
 #[test]
 fn in_place_init_sync_primitives_execute_via_pin_with() {
     use pin_init::PtrPinWith;

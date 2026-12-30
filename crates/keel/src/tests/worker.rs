@@ -359,7 +359,7 @@ fn worker_shutdown_after_timed_wait_does_not_take_pending_control_work() {
     let mut worker = package
         .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start Keel worker");
-    assert!(worker.inner().imu_signal.is_some());
+    assert!(package.shared().imu_signal.is_some());
 
     fw.fail_semaphore_timeout();
     fw.terminate_threads_after_checks(2);

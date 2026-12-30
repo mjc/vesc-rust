@@ -25,6 +25,113 @@ impl_error!(LogError {
     Unsupported => "firmware logging is unavailable",
 });
 
+struct LogWriter<'a> {
+    bytes: &'a mut [u8],
+    len: &'a mut usize,
+    truncated: &'a mut bool,
+    interior_nul: &'a mut bool,
+}
+
+impl LogWriter<'_> {
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let limit = self.bytes.len().saturating_sub(1);
+        for &byte in bytes {
+            if byte == 0 {
+                *self.interior_nul = true;
+                continue;
+            }
+            if *self.len < limit
+                && let Some(slot) = self.bytes.get_mut(*self.len)
+            {
+                *slot = byte;
+                *self.len += 1;
+            } else {
+                *self.truncated = true;
+            }
+        }
+        if let Some(terminator) = self.bytes.get_mut((*self.len).min(limit)) {
+            *terminator = 0;
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn write_u8_decimal(&mut self, value: u8) {
+        let (tens_and_hundreds, ones) = value.div_rem_const::<10>();
+        let (hundreds, tens) = tens_and_hundreds.div_rem_const::<10>();
+        let digits = [b'0' + hundreds, b'0' + tens, b'0' + ones];
+        let first = usize::from(value < 100) + usize::from(value < 10);
+        if let Some(slice) = digits.get(first..) {
+            self.write_bytes(slice);
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn write_u32(&mut self, mut value: u32) {
+        let mut buf = [0_u8; 10];
+        let mut pos = buf.len();
+        loop {
+            pos = pos.saturating_sub(1);
+            let (next, digit) = value.div_rem_const::<10>();
+            if let Some(slot) = buf.get_mut(pos) {
+                *slot = b'0' + u8::try_from(digit).unwrap_or(0);
+            }
+            value = next;
+            if value == 0 {
+                break;
+            }
+        }
+        if let Some(slice) = buf.get(pos..) {
+            self.write_bytes(slice);
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn write_i32(&mut self, value: i32) {
+        if value < 0 {
+            self.write_bytes(b"-");
+        }
+        self.write_u32(value.unsigned_abs());
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn write_hex(&mut self, value: u32) {
+        let mut buf = [0_u8; 10];
+        buf[0] = b'0';
+        buf[1] = b'x';
+        for (index, slot) in buf[2..].iter_mut().enumerate() {
+            let shift = 28 - (index * 4);
+            let nibble = u8::try_from((value >> shift) & 0x0f).unwrap_or(0);
+            *slot = if nibble < 10 {
+                b'0' + nibble
+            } else {
+                b'a' + (nibble - 10)
+            };
+        }
+        self.write_bytes(&buf);
+    }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn flush_log(
+    bytes: &[u8],
+    len: usize,
+    truncated: bool,
+    interior_nul: bool,
+) -> Result<usize, LogError> {
+    if truncated {
+        return Err(LogError::Truncated);
+    }
+    if interior_nul {
+        return Err(LogError::InteriorNul);
+    }
+    // SAFETY: `FirmwareLog::new` enforces `CAPACITY > 0` at compile time,
+    // and `bytes` is zero-initialized with `bytes[len]` kept as `0` after
+    // every write, so `bytes` is always NUL-terminated.
+    let sent = unsafe { crate::ffi::printf_data(bytes.as_ptr().cast()) };
+    sent.map(|()| len).ok_or(LogError::Unsupported)
+}
+
 /// A fixed-capacity log message that never allocates.
 pub struct FirmwareLog<const CAPACITY: usize> {
     bytes: [u8; CAPACITY],
@@ -66,97 +173,43 @@ impl<const CAPACITY: usize> FirmwareLog<CAPACITY> {
         self.truncated
     }
 
+    fn writer(&mut self) -> LogWriter<'_> {
+        LogWriter {
+            bytes: &mut self.bytes,
+            len: &mut self.len,
+            truncated: &mut self.truncated,
+            interior_nul: &mut self.interior_nul,
+        }
+    }
+
     /// Append bytes, retaining the prefix that fits in the fixed buffer.
     pub fn write_bytes(&mut self, bytes: &[u8]) {
-        let limit = CAPACITY.saturating_sub(1);
-        for &byte in bytes {
-            if byte == 0 {
-                self.interior_nul = true;
-                continue;
-            }
-            if self.len < limit
-                && let Some(slot) = self.bytes.get_mut(self.len)
-            {
-                *slot = byte;
-                self.len += 1;
-            } else {
-                self.truncated = true;
-            }
-        }
-        if let Some(terminator) = self.bytes.get_mut(self.len.min(limit)) {
-            *terminator = 0;
-        }
+        self.writer().write_bytes(bytes);
     }
 
     /// Append one byte value as allocation-free base-10 ASCII.
     pub fn write_u8_decimal(&mut self, value: u8) {
-        let (tens_and_hundreds, ones) = value.div_rem_const::<10>();
-        let (hundreds, tens) = tens_and_hundreds.div_rem_const::<10>();
-        let digits = [b'0' + hundreds, b'0' + tens, b'0' + ones];
-        let first = usize::from(value < 100) + usize::from(value < 10);
-        if let Some(slice) = digits.get(first..) {
-            self.write_bytes(slice);
-        }
+        self.writer().write_u8_decimal(value);
     }
 
     /// Append one unsigned 32-bit integer as allocation-free base-10 ASCII.
-    pub fn write_u32(&mut self, mut value: u32) {
-        let mut buf = [0_u8; 10];
-        let mut pos = buf.len();
-        loop {
-            pos = pos.saturating_sub(1);
-            let (next, digit) = value.div_rem_const::<10>();
-            if let Some(slot) = buf.get_mut(pos) {
-                *slot = b'0' + u8::try_from(digit).unwrap_or(0);
-            }
-            value = next;
-            if value == 0 {
-                break;
-            }
-        }
-        if let Some(slice) = buf.get(pos..) {
-            self.write_bytes(slice);
-        }
+    pub fn write_u32(&mut self, value: u32) {
+        self.writer().write_u32(value);
     }
 
     /// Append one signed 32-bit integer as allocation-free base-10 ASCII.
     pub fn write_i32(&mut self, value: i32) {
-        if value < 0 {
-            self.write_bytes(b"-");
-        }
-        self.write_u32(value.unsigned_abs());
+        self.writer().write_i32(value);
     }
 
     /// Append one unsigned 32-bit integer as allocation-free lowercase `0x`-prefixed hexadecimal.
     pub fn write_hex(&mut self, value: u32) {
-        let mut buf = [0_u8; 10];
-        buf[0] = b'0';
-        buf[1] = b'x';
-        for (index, slot) in buf[2..].iter_mut().enumerate() {
-            let shift = 28 - (index * 4);
-            let nibble = u8::try_from((value >> shift) & 0x0f).unwrap_or(0);
-            *slot = if nibble < 10 {
-                b'0' + nibble
-            } else {
-                b'a' + (nibble - 10)
-            };
-        }
-        self.write_bytes(&buf);
+        self.writer().write_hex(value);
     }
 
     /// Send the complete message through firmware's constant `%s` path.
     pub fn flush(&self, _effects: &crate::FirmwareEffects) -> Result<usize, LogError> {
-        if self.truncated {
-            return Err(LogError::Truncated);
-        }
-        if self.interior_nul {
-            return Err(LogError::InteriorNul);
-        }
-        // SAFETY: `FirmwareLog::new` enforces `CAPACITY > 0` at compile time,
-        // and `bytes` is zero-initialized with `bytes[len]` kept as `0` after
-        // every write, so `self.bytes` is always NUL-terminated.
-        let sent = unsafe { crate::ffi::printf_data(self.bytes.as_ptr().cast()) };
-        sent.map(|()| self.len).ok_or(LogError::Unsupported)
+        flush_log(&self.bytes, self.len, self.truncated, self.interior_nul)
     }
 }
 

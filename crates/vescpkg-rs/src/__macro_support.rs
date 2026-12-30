@@ -144,14 +144,12 @@ pub use crate::types::loader::{LoaderInfo, PackageProgramAddress};
 
 /// Drop guard that drops an already-initialized struct field if a later field
 /// fails or unwinds during [`crate::init_in_place!`].
-#[cfg(feature = "in-place-init")]
 #[doc(hidden)]
 pub struct FieldInitGuard<'a, T> {
     ptr: *mut T,
     committed: &'a core::cell::Cell<bool>,
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T> Drop for FieldInitGuard<'_, T> {
     fn drop(&mut self) {
         if !self.committed.get() {
@@ -171,7 +169,6 @@ impl<T> Drop for FieldInitGuard<'_, T> {
 ///
 /// `dst` must point to valid, properly aligned, exclusively owned uninitialized
 /// storage for `F`.
-#[cfg(feature = "in-place-init")]
 #[doc(hidden)]
 #[inline]
 pub unsafe fn init_field_in_place<F, I, E>(
@@ -200,7 +197,6 @@ where
 ///
 /// If `res` is `Ok(())`, every field of `T` inside `slot` must have been
 /// fully initialized and all field drop guards must have been disarmed.
-#[cfg(feature = "in-place-init")]
 #[doc(hidden)]
 #[inline]
 pub unsafe fn finish_init_in_place<T, E>(

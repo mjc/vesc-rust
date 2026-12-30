@@ -542,6 +542,7 @@ impl Default for FloatOutBoyLedRenderer {
 
 impl FloatOutBoyLedRenderer {
     /// Build cleared frames and source-default front/rear bar roles.
+    #[cfg(test)]
     #[must_use]
     pub fn new(
         hardware: FloatOutBoyHardwareLedsConfig,
@@ -559,6 +560,86 @@ impl FloatOutBoyLedRenderer {
             rear_brightness: config.rear.brightness,
             ..Self::default()
         }
+    }
+
+    /// Initialize a default renderer directly in place without staging it on the stack.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn default_in_place()
+    -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
+        vescpkg_rs::init_in_place!(FloatOutBoyLedRenderer {
+            run_state: crate::FloatOutBoyRunState::Startup,
+            board_is_upright: false,
+            on_off_fade: Ratio::ZERO,
+            left_sensor: Ratio::ZERO,
+            right_sensor: Ratio::ZERO,
+            headlights_on: false,
+            headlights_time: None,
+            headlights_split: 1.0,
+            direction_forward: true,
+            direction_split: 1.0,
+            split_distance: 0.0,
+            status_brightness: Ratio::ZERO,
+            utilization_blend: Ratio::ZERO,
+            idle_blend: Ratio::ZERO,
+            idle_time: 0.0,
+            status_anim_start: 0.0,
+            status: FloatOutBoyLedStripFrame::default_in_place(),
+            front: FloatOutBoyLedStripFrame::default_in_place(),
+            rear: FloatOutBoyLedStripFrame::default_in_place(),
+            front_bar: FloatOutBoyLedBarConfig::default(),
+            rear_bar: FloatOutBoyLedBarConfig::default(),
+            anim_start: 0.0,
+            confirm_start: None,
+            front_brightness: Ratio::FULL,
+            rear_brightness: Ratio::FULL,
+            status_on_front_blend: Ratio::ZERO,
+            status_on_front_idle_blend: Ratio::ZERO,
+            status_on_front_idle_time: 0.0,
+            front_cipher_map: vescpkg_rs::init_zeroed_bytes::<MAX_LED_STRIP_PIXELS>(),
+            rear_cipher_map: vescpkg_rs::init_zeroed_bytes::<MAX_LED_STRIP_PIXELS>(),
+            cipher_seed: None,
+        })
+    }
+
+    /// Reset animation state and frames in place without staging a temporary renderer.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn reset(
+        &mut self,
+        hardware: FloatOutBoyHardwareLedsConfig,
+        config: FloatOutBoyLedsConfig,
+        distance: f32,
+    ) {
+        self.run_state = crate::FloatOutBoyRunState::Startup;
+        self.board_is_upright = false;
+        self.on_off_fade = Ratio::ZERO;
+        self.left_sensor = Ratio::ZERO;
+        self.right_sensor = Ratio::ZERO;
+        self.headlights_on = false;
+        self.headlights_time = None;
+        self.headlights_split = 1.0;
+        self.direction_forward = true;
+        self.direction_split = 1.0;
+        self.split_distance = finite_or_zero(distance);
+        self.status_brightness = Ratio::ZERO;
+        self.utilization_blend = Ratio::ZERO;
+        self.idle_blend = Ratio::ZERO;
+        self.idle_time = 0.0;
+        self.status_anim_start = 0.0;
+        self.status.reset(hardware.status.count);
+        self.front.reset(hardware.front.count);
+        self.rear.reset(hardware.rear.count);
+        self.front_bar = config.front;
+        self.rear_bar = config.rear;
+        self.anim_start = 0.0;
+        self.confirm_start = None;
+        self.front_brightness = config.front.brightness;
+        self.rear_brightness = config.rear.brightness;
+        self.status_on_front_blend = Ratio::ZERO;
+        self.status_on_front_idle_blend = Ratio::ZERO;
+        self.status_on_front_idle_time = 0.0;
+        self.front_cipher_map.fill(0);
+        self.rear_cipher_map.fill(0);
+        self.cipher_seed = None;
     }
 
     /// Return the current status-strip frame.
@@ -1135,6 +1216,21 @@ impl FloatOutBoyLedStripFrame {
             count,
             pixels: [0; MAX_LED_STRIP_PIXELS],
         }
+    }
+
+    /// Initialize an empty cleared frame directly in place.
+    pub(crate) fn default_in_place()
+    -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
+        vescpkg_rs::init_in_place!(FloatOutBoyLedStripFrame {
+            count: 0,
+            pixels: [0; MAX_LED_STRIP_PIXELS],
+        })
+    }
+
+    /// Reset pixel count and clear the entire frame in place.
+    pub(crate) fn reset(&mut self, count: u8) {
+        self.count = count.min(MAX_LED_STRIP_PIXELS_U8);
+        self.pixels.fill(0);
     }
 
     /// Return the active pixel count (at most [`MAX_LED_STRIP_PIXELS`]).

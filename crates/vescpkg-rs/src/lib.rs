@@ -276,12 +276,10 @@ pub(crate) mod ffi {
     use vescpkg_rs_sys::raw as selected_ffi;
 }
 
-#[cfg(feature = "in-place-init")]
 pub use pin_init;
 
 /// Initialize a fixed-size byte array to all zeroes directly in place without
 /// staging `[u8; N]` on the stack.
-#[cfg(feature = "in-place-init")]
 #[must_use]
 pub fn init_zeroed_bytes<const N: usize>() -> impl pin_init::Init<[u8; N], core::convert::Infallible>
 {
@@ -464,7 +462,6 @@ pub use runtime::{MAX_RETAINED_TOMBSTONE_GENERATIONS, PackageStopDisposition};
 pub use sample_rate_tracker::{
     SampleRateTracker, SampleRateTrackingPolicy, SampleRateTrackingPolicyError,
 };
-#[cfg(feature = "in-place-init")]
 pub use sync::{__seqlock_init_pair, SeqlockDefaultInit};
 pub use sync::{
     AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,

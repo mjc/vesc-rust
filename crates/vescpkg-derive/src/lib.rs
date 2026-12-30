@@ -112,7 +112,7 @@ pub fn derive_vesc_config(input: TokenStream) -> TokenStream {
 /// # Container attributes (`#[seqlock(...)]`)
 /// - `crate = path`: override the `vescpkg_rs` crate path (defaults to `::vescpkg_rs`).
 /// - `default_init`: also emit `impl SeqlockDefaultInit` for zero-stack
-///   in-place initialization (requires `vescpkg-rs`'s `in-place-init` feature).
+///   in-place initialization.
 ///   For structs, initializes every field via `<FieldTy as SeqlockDefaultInit>::init_storage_default()`
 ///   (matching `#[derive(Default)]`). For unit-only enums, initializes the tag
 ///   from `<Self as Default>::default()`.

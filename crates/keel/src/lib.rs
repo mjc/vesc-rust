@@ -143,7 +143,7 @@ pub struct KeelShared {
     pub(crate) applied_pending_config_seq: core::sync::atomic::AtomicU32,
     pub(crate) bms_latest: vescpkg_rs::Seqlock<channels::BmsEnvelope, vescpkg_rs::SharedWriter>,
     pub(crate) plot_enabled: vescpkg_rs::AtomicFlag,
-    pub(crate) imu_signal: Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>,
+    pub(crate) imu_signal: Option<vescpkg_rs::FirmwareSemaphore>,
 }
 
 impl KeelShared {
@@ -190,8 +190,7 @@ impl KeelShared {
             applied_pending_config_seq: core::sync::atomic::AtomicU32::new(0),
             bms_latest: bms_latest,
             plot_enabled: vescpkg_rs::AtomicFlag::new(false),
-            imu_signal: vescpkg_rs::FirmwareSemaphore::new()
-                .and_then(|semaphore| vescpkg_rs::FallibleArc::try_new(semaphore).ok()),
+            imu_signal: vescpkg_rs::FirmwareSemaphore::new(),
         });
         let sample_channels = channels::SampleChannels {
             reading: reading_tx,

@@ -402,7 +402,7 @@ fn partial_service_startup_releases_resources_before_restart() {
     fw.fail_semaphore_creation();
     let package = fw.start_package::<Keel>().unwrap();
     let mut replay = Replay::start(&fw, &package, Plot::Unavailable);
-    assert!(replay.worker.inner().imu_signal.is_none());
+    assert!(package.shared().imu_signal.is_none());
     replay.mount();
     drop(replay);
     assert_eq!(fw.motor_release_count(), 1);

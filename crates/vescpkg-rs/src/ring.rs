@@ -42,7 +42,6 @@ impl<const N: usize> ByteRingBuffer<N> {
     }
 
     /// Construct an empty ring buffer directly in place without staging `[u8; N]` on the stack.
-    #[cfg(feature = "in-place-init")]
     #[must_use]
     pub fn init_in_place() -> impl pin_init::Init<Self, core::convert::Infallible> {
         pin_init::init_from_closure(|mut slot: pin_init::PinUninit<'_, Self>| {

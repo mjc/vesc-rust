@@ -36,7 +36,6 @@ pub(crate) struct Worker {
         Option<vescpkg_rs::StatefulTerminalRegistration<crate::Keel, terminal_cmd::KeelTerminal>>,
     pub(crate) live_output: Option<vescpkg_rs::FirmwareMotorOutput>,
     pub(crate) firmware: Option<Firmware>,
-    pub(crate) imu_signal: Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>,
     pub(crate) session_perm: Option<vescpkg_rs::OwnerPerm<crate::channels::WorkerSessionTag>>,
     pub(crate) mirrors: Option<crate::channels::MirrorWriters>,
 }
@@ -59,7 +58,6 @@ impl Default for Worker {
             terminal: None,
             live_output: None,
             firmware: None,
-            imu_signal: None,
             session_perm: None,
             mirrors: None,
         }
@@ -297,10 +295,6 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
             fw.clock().now(),
             fw.settings().imu_sample_rate(),
         ));
-        self_.imu_signal = shared
-            .imu_signal
-            .as_ref()
-            .and_then(vescpkg_rs::FallibleArc::try_clone);
         let _ = self_
             .leds
             .open(*fw, vescpkg_rs::stm32::ws2812::OutputPin::B6);
@@ -326,7 +320,7 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
         if fw.threads().should_terminate() {
             return None;
         }
-        if let Some(sem) = &self.imu_signal
+        if let Some(sem) = shared.imu_signal.as_ref()
             && !shared.has_pending_sample(self.last)
         {
             let _ = sem.wait_timeout(vescpkg_rs::TickDuration::from_ticks(15));
@@ -336,7 +330,7 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
         }
         self.process_job(shared, *fw, io);
         self.run_services(shared, *fw, io);
-        if self.imu_signal.is_some() {
+        if shared.imu_signal.is_some() {
             Some(core::time::Duration::from_micros(100))
         } else {
             Some(feedback::next_worker_sleep(&self.loop_timing))

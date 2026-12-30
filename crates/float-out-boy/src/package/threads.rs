@@ -663,10 +663,13 @@ fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> boo
     let ready = if configured {
         !threads.should_terminate()
     } else {
-        let startup_signal = shared.startup_signal().clone_handle();
-        let Some(ready) = startup_signal.wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
-            Some(shared.runtime_flags().startup_configured())
-        }) else {
+        let Some(ready) =
+            shared
+                .startup_signal()
+                .wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
+                    Some(shared.runtime_flags().startup_configured())
+                })
+        else {
             return false;
         };
         ready
@@ -721,7 +724,6 @@ fn read_ride_telemetry_for_led(
 
 pub(crate) struct FloatOutBoyAuxWorker {
     seed: AuxWorkerSeed,
-    internal_leds: super::state::FloatOutBoyInternalLedOwner,
     last_motor_config_refresh: SystemInstant,
     last_replace_seq: u32,
     last_effects_seq: u32,
@@ -805,55 +807,62 @@ impl FloatOutBoyAuxWorker {
             Some(SystemInstant::from_ticks(mail.confirmation_ticks))
         };
 
-        let drawing = self.internal_leds.needs_frame_for(&command);
-        let ride = if drawing {
-            read_ride_telemetry_for_led(shared)
-        } else {
-            None
+        let Some((needs_publication, outcome)) =
+            shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
+                let drawing = leds.needs_frame_for(&command);
+                let ride = if drawing {
+                    read_ride_telemetry_for_led(shared)
+                } else {
+                    None
+                };
+                let run_state = ride.as_ref().map_or(FloatOutBoyRunState::Startup, |r| {
+                    r.ride_data.ride_state().run_state()
+                });
+                let frame = ride
+                    .filter(|r| {
+                        r.ride_data.ride_state().run_state() != FloatOutBoyRunState::Startup
+                    })
+                    .map(|r| {
+                        let ride_state = r.ride_data.ride_state();
+                        InternalLedFrameSnapshot {
+                            mode: ride_state.mode(),
+                            travel_direction: if ride_state.darkride().is_active() {
+                                FloatOutBoyLedTravelDirection::Reversed
+                            } else {
+                                FloatOutBoyLedTravelDirection::Normal
+                            },
+                            footpad: r.ride_data.footpad().state(),
+                            pitch: r.ride_data.pitch(),
+                            duty_cycle: r.ride_data.duty_cycle().ratio().as_ratio(),
+                            motor_saturation: mail.motor_saturation,
+                            battery_saturation: mail.battery_saturation,
+                        }
+                    });
+                let operational = if matches!(command, LedCommand::Replace { .. }) {
+                    None
+                } else {
+                    self.last_operational
+                };
+                let snapshot = InternalLedStepSnapshot {
+                    command,
+                    operational,
+                    confirmation,
+                    run_state,
+                    frame,
+                };
+                let current_time = if snapshot.needs_clock() {
+                    firmware.clock().uptime().as_seconds()
+                } else {
+                    0.0
+                };
+                let telemetry = firmware.telemetry();
+                let outcome = leds.run_step(&snapshot, telemetry, current_time, |_| {});
+                (snapshot.needs_publication(&outcome), outcome)
+            })
+        else {
+            return;
         };
-        let run_state = ride.as_ref().map_or(FloatOutBoyRunState::Startup, |r| {
-            r.ride_data.ride_state().run_state()
-        });
-        let frame = ride
-            .filter(|r| r.ride_data.ride_state().run_state() != FloatOutBoyRunState::Startup)
-            .map(|r| {
-                let ride_state = r.ride_data.ride_state();
-                InternalLedFrameSnapshot {
-                    mode: ride_state.mode(),
-                    travel_direction: if ride_state.darkride().is_active() {
-                        FloatOutBoyLedTravelDirection::Reversed
-                    } else {
-                        FloatOutBoyLedTravelDirection::Normal
-                    },
-                    footpad: r.ride_data.footpad().state(),
-                    pitch: r.ride_data.pitch(),
-                    duty_cycle: r.ride_data.duty_cycle().ratio().as_ratio(),
-                    motor_saturation: mail.motor_saturation,
-                    battery_saturation: mail.battery_saturation,
-                }
-            });
-        let operational = if matches!(command, LedCommand::Replace { .. }) {
-            None
-        } else {
-            self.last_operational
-        };
-        let snapshot = InternalLedStepSnapshot {
-            command,
-            operational,
-            confirmation,
-            run_state,
-            frame,
-        };
-        let current_time = if snapshot.needs_clock() {
-            firmware.clock().uptime().as_seconds()
-        } else {
-            0.0
-        };
-        let telemetry = firmware.telemetry();
-        let outcome = self
-            .internal_leds
-            .run_step(&snapshot, telemetry, current_time, |_| {});
-        if snapshot.needs_publication(&outcome)
+        if needs_publication
             && self.push_event(
                 shared,
                 AuxEvent::LedHardware {
@@ -895,7 +904,6 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
         }
         Some(Self {
             seed,
-            internal_leds: super::state::FloatOutBoyInternalLedOwner::new(),
             last_motor_config_refresh: SystemInstant::default(),
             last_replace_seq: 0,
             last_effects_seq: 0,
@@ -915,6 +923,12 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
         let system_time_ticks = fw.clock().now();
         self.run_led_step(shared, *fw, system_time_ticks);
         self.housekeeping(shared, *fw, system_time_ticks);
+        if fw.threads().should_terminate() {
+            let _ = shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
+                let _ = leds.close_driver();
+            });
+            return None;
+        }
         Some(Duration::from_micros(u64::from(
             FLOAT_OUT_BOY_AUX_LOOP_TIME_US,
         )))

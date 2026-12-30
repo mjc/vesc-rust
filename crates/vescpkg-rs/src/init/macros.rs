@@ -288,7 +288,6 @@ macro_rules! vesc_package {
 /// Each field expression may be either a plain field value `T` or any nested
 /// [`crate::pin_init::Init<T, E>`] initializer. Missing, duplicate, or packed
 /// fields are rejected at compile time.
-#[cfg(feature = "in-place-init")]
 #[macro_export]
 macro_rules! init_in_place {
     ($($seg:ident)::+ ( $init:expr $(,)? )) => {

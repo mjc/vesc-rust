@@ -1079,7 +1079,7 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
     assert!(!pkg.with_state(FloatOutBoyPackageState::startup_configured));
-    let signal = pkg.shared().clone_startup_signal();
+    let signal = pkg.shared().startup_signal();
     assert!(
         signal.is_present(),
         "startup semaphore installed before threads spawn"
@@ -1141,7 +1141,7 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
-    assert!(!pkg.shared().clone_startup_signal().is_present());
+    assert!(!pkg.shared().startup_signal().is_present());
 
     fw.terminate_threads_after_checks(2);
     assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());

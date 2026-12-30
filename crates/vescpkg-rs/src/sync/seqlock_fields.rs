@@ -6,7 +6,6 @@ use core::sync::atomic::{
     AtomicI8, AtomicI16, AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering,
 };
 
-#[cfg(feature = "in-place-init")]
 use super::seqlock::SeqlockDefaultInit;
 use super::seqlock::{OptionSeqlockStorage, SeqlockField, SeqlockPair};
 
@@ -65,7 +64,6 @@ const fn join_u128(w0: u32, w1: u32, w2: u32, w3: u32) -> u128 {
     ])
 }
 
-#[cfg(feature = "in-place-init")]
 #[inline]
 fn init_atomic_zeroed<A: Default>() -> impl pin_init::Init<A, core::convert::Infallible> {
     pin_init::init_from_closure(|slot: pin_init::PinUninit<'_, A>| {
@@ -73,7 +71,6 @@ fn init_atomic_zeroed<A: Default>() -> impl pin_init::Init<A, core::convert::Inf
     })
 }
 
-#[cfg(feature = "in-place-init")]
 #[inline]
 fn init_atomic_f32(value: f32) -> impl pin_init::Init<AtomicU32, core::convert::Infallible> {
     pin_init::init_from_closure(move |slot: pin_init::PinUninit<'_, AtomicU32>| {
@@ -117,7 +114,6 @@ impl SeqlockField for () {
     fn load_relaxed(_storage: &Self::Storage) -> Self {}
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for () {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         pin_init::init_from_closure(
@@ -145,7 +141,6 @@ impl SeqlockField for bool {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for bool {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         init_atomic_zeroed()
@@ -174,7 +169,6 @@ macro_rules! impl_atomic_int_seqlock {
                 }
             }
 
-            #[cfg(feature = "in-place-init")]
             impl SeqlockDefaultInit for $ty {
                 fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
                     init_atomic_zeroed()
@@ -247,7 +241,6 @@ impl SeqlockField for f32 {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for f32 {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         init_atomic_zeroed()
@@ -283,7 +276,6 @@ impl SeqlockField for u64 {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for u64 {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <[u32; 2] as SeqlockDefaultInit>::init_storage_default()
@@ -309,7 +301,6 @@ impl SeqlockField for i64 {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for i64 {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <[u32; 2] as SeqlockDefaultInit>::init_storage_default()
@@ -335,7 +326,6 @@ impl SeqlockField for f64 {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for f64 {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <[u32; 2] as SeqlockDefaultInit>::init_storage_default()
@@ -378,7 +368,6 @@ impl SeqlockField for u128 {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for u128 {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <[u32; 4] as SeqlockDefaultInit>::init_storage_default()
@@ -404,7 +393,6 @@ impl SeqlockField for i128 {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for i128 {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <[u32; 4] as SeqlockDefaultInit>::init_storage_default()
@@ -451,7 +439,6 @@ impl SeqlockField for usize {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for usize {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         #[cfg(target_pointer_width = "32")]
@@ -505,7 +492,6 @@ impl SeqlockField for isize {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for isize {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         #[cfg(target_pointer_width = "32")]
@@ -553,7 +539,6 @@ fn unreachable_index() -> ! {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T: SeqlockDefaultInit, const N: usize> SeqlockDefaultInit for [T; N] {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         use pin_init::Init as _;
@@ -619,7 +604,6 @@ impl<T: SeqlockField + Default> SeqlockField for Option<T> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T: SeqlockDefaultInit + Default> SeqlockDefaultInit for Option<T> {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         use pin_init::Init as _;
@@ -670,7 +654,6 @@ impl<A: SeqlockField, B: SeqlockField> SeqlockField for (A, B) {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<A: SeqlockDefaultInit, B: SeqlockDefaultInit> SeqlockDefaultInit for (A, B) {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         super::seqlock::init_seqlock_pair(A::init_storage_default(), B::init_storage_default())
@@ -711,7 +694,6 @@ macro_rules! impl_delegated_default_seqlock {
     ($($ty:ty => $inner:ty, |$val:ident| $to:expr, |$raw:ident| $from:expr);+ $(;)?) => {
         impl_delegated_seqlock!($($ty => $inner, |$val| $to, |$raw| $from);+);
         $(
-            #[cfg(feature = "in-place-init")]
             impl SeqlockDefaultInit for $ty {
                 fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
                     <$inner as SeqlockDefaultInit>::init_storage_default()
@@ -847,7 +829,6 @@ impl SeqlockField for crate::Ratio {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for crate::Ratio {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <f32 as SeqlockDefaultInit>::init_storage_default()
@@ -873,7 +854,6 @@ impl SeqlockField for crate::SignedRatio {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for crate::SignedRatio {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <f32 as SeqlockDefaultInit>::init_storage_default()
@@ -899,7 +879,6 @@ impl SeqlockField for crate::Percent {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for crate::Percent {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <f32 as SeqlockDefaultInit>::init_storage_default()
@@ -987,7 +966,6 @@ impl SeqlockField for crate::AngleCurrentGain {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for crate::AngleCurrentGain {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         super::seqlock::init_seqlock_pair(
@@ -1034,7 +1012,6 @@ impl SeqlockField for crate::ImuQuaternion {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for crate::ImuQuaternion {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         // Initialize to the unit identity quaternion `(1, 0, 0, 0)`, matching
@@ -1251,7 +1228,6 @@ impl<Frame, Unit> SeqlockField for crate::Vec3<Frame, Unit> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<Frame, Unit> SeqlockDefaultInit for crate::Vec3<Frame, Unit> {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         <[f32; 3] as SeqlockDefaultInit>::init_storage_default()
@@ -1315,7 +1291,6 @@ impl<T: SeqlockField> SeqlockField for crate::DirectionalCurrentLimits<T> {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T: SeqlockDefaultInit> SeqlockDefaultInit for crate::DirectionalCurrentLimits<T> {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         super::seqlock::init_seqlock_pair(T::init_storage_default(), T::init_storage_default())
@@ -1403,7 +1378,6 @@ impl SeqlockField for crate::BmsSample {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for crate::BmsSample {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         super::seqlock::init_seqlock_pair(
@@ -1461,7 +1435,6 @@ impl SeqlockField for crate::FirmwareFaultRecord {
     }
 }
 
-#[cfg(feature = "in-place-init")]
 impl SeqlockDefaultInit for crate::FirmwareFaultRecord {
     fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible> {
         super::seqlock::init_seqlock_pair(
@@ -1539,7 +1512,6 @@ impl<const N: usize> SeqlockField for crate::FirmwareFaultHistory<N> {
 #[cfg(test)]
 mod tests {
     use super::super::seqlock::Seqlock;
-    #[cfg(feature = "in-place-init")]
     use super::super::seqlock::SeqlockDefaultInit;
     use crate::{
         AngleCurrentGain, ImuOrientation, ImuQuaternion, ImuQuaternionW, ImuQuaternionX,
@@ -1557,7 +1529,6 @@ mod tests {
         assert_eq!(lock.read(), Some(next));
     }
 
-    #[cfg(feature = "in-place-init")]
     fn assert_default_init_equals<T: SeqlockDefaultInit + PartialEq + core::fmt::Debug>(
         expected: T,
     ) {
@@ -1635,7 +1606,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn control_and_imu_init_in_place_default_matches_expected() {
         assert_default_init_equals(AngleCurrentGain::default());
@@ -1676,7 +1646,6 @@ mod tests {
         assert_eq!(lock.read(), Some(initial));
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn firmware_fault_history_init_in_place_zeroed_works() {
         use pin_init::Init as _;

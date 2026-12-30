@@ -102,7 +102,6 @@ impl<T> PackageMutex<T> {
     ///
     /// let _ = PackageMutex::<NotUnpin>::init_in_place(NotUnpin(PhantomPinned));
     /// ```
-    #[cfg(feature = "in-place-init")]
     #[must_use]
     pub fn init_in_place<I>(init: I) -> impl pin_init::Init<Self, core::convert::Infallible>
     where

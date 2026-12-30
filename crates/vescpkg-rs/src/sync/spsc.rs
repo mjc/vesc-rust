@@ -120,7 +120,6 @@ impl<T, const N: usize, P, C> SpscQueue<T, N, P, C> {
     /// uninitialized without staging `[MaybeUninit<T>; N]` on the caller's stack.
     ///
     /// Fails to compile if `N` is not a power of two or exceeds `usize::MAX / 2`.
-    #[cfg(feature = "in-place-init")]
     #[must_use]
     pub fn init_in_place() -> (
         impl pin_init::Init<Self, core::convert::Infallible>,
@@ -566,7 +565,6 @@ mod tests {
         assert_eq!(queue.len(), 0);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_large_element_push_pop_round_trip() {
         use pin_init::Init as _;
@@ -603,7 +601,6 @@ mod tests {
         assert_eq!(queue.pop(&mut rx), None);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_empty_drop_never_drops_uninit_slots() {
         use pin_init::Init as _;
@@ -628,7 +625,6 @@ mod tests {
         assert_eq!(dropped_mask.load(Ordering::Relaxed), 0);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_partial_drop_drops_only_queued_items() {
         use pin_init::Init as _;
