@@ -1,0 +1,24 @@
+[package]
+name = "vesc-example-alloc"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Layer 4 example: opt-in firmware-backed alloc via VescAllocator."
+publish = false
+
+[package.metadata.vescpkg]
+name = "VESC example 04: alloc"
+# Intentionally exercises `alloc::vec::Vec` against `VescAllocator`, which links `core::panicking::panic_nounwind_fmt`.
+audit-builtins = false
+
+[lints]
+workspace = true
+
+[dependencies]
+vescpkg-rs = { path = "../../crates/vescpkg-rs", features = ["global-allocator"] }
+
+[dev-dependencies]
+vescpkg-rs = { path = "../../crates/vescpkg-rs", features = ["test-support"] }
+
+[build-dependencies]
+vescpkg-build-support = { path = "../../crates/vescpkg-build-support" }

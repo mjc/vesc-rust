@@ -1,0 +1,22 @@
+[package]
+name = "vesc-example-echo"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Layer 1 example: stateless VESC package with an app-data handler."
+publish = false
+
+[package.metadata.vescpkg]
+name = "VESC example 01: echo"
+
+[lints]
+workspace = true
+
+[dependencies]
+vescpkg-rs = { path = "../../crates/vescpkg-rs" }
+
+[dev-dependencies]
+vescpkg-rs = { path = "../../crates/vescpkg-rs", features = ["test-support"] }
+
+[build-dependencies]
+vescpkg-build-support = { path = "../../crates/vescpkg-build-support" }

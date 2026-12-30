@@ -1663,13 +1663,45 @@ dependencies = [
 ]
 
 [[package]]
-name = "vesc-example-thumbv6m-smoke"
+name = "vesc-example-alloc"
+version = "0.1.0"
+dependencies = [
+ "vescpkg-build-support",
+ "vescpkg-rs",
+]
+
+[[package]]
+name = "vesc-example-cortex-m0"
 version = "0.1.0"
 dependencies = [
  "refloat-protocol",
  "vesc-math",
  "vesc-protocol",
  "vesc-units",
+]
+
+[[package]]
+name = "vesc-example-echo"
+version = "0.1.0"
+dependencies = [
+ "vescpkg-build-support",
+ "vescpkg-rs",
+]
+
+[[package]]
+name = "vesc-example-hardware"
+version = "0.1.0"
+dependencies = [
+ "vescpkg-build-support",
+ "vescpkg-rs",
+]
+
+[[package]]
+name = "vesc-example-worker"
+version = "0.1.0"
+dependencies = [
+ "vescpkg-build-support",
+ "vescpkg-rs",
 ]
 
 [[package]]

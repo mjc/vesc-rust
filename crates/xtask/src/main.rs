@@ -20,14 +20,35 @@ const THUMBV6M_PORTABLE_PACKAGES: &[&str] = &[
     "refloat-protocol",
     "vesc-units",
 ];
-const THUMBV6M_SMOKE_PACKAGE: &str = "vesc-example-thumbv6m-smoke";
+const THUMBV6M_SMOKE_PACKAGE: &str = "vesc-example-cortex-m0";
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
 // Keep in sync with crates that intentionally opt out of `[workspace.lints]`
 // until their `clippy::pedantic` warnings are cleared.
 const NON_PEDANTIC_PACKAGES: &[&str] = &["cargo-vescpkg", "xtask"];
-const ARM_CLIPPY_PACKAGES: &[&str] = &["keel", "float-out-boy"];
-const SAFE_EXAMPLES: &[&str] = &["crates/keel", "crates/float-out-boy"];
-const PACKAGING_EXAMPLES: &[&str] = &["float-out-boy", "keel"];
+const ARM_CLIPPY_PACKAGES: &[&str] = &[
+    "vesc-example-echo",
+    "vesc-example-worker",
+    "vesc-example-hardware",
+    "vesc-example-alloc",
+    "keel",
+    "float-out-boy",
+];
+const SAFE_EXAMPLES: &[&str] = &[
+    "examples/01-echo",
+    "examples/02-worker",
+    "examples/03-hardware",
+    "examples/04-alloc",
+    "crates/keel",
+    "crates/float-out-boy",
+];
+const PACKAGING_EXAMPLES: &[&str] = &[
+    "float-out-boy",
+    "vesc-example-echo",
+    "vesc-example-worker",
+    "vesc-example-hardware",
+    "vesc-example-alloc",
+    "keel",
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -62,7 +83,7 @@ Tasks:
   clippy-pedantic              clippy::pedantic across workspace crates (excluding cargo-vescpkg, xtask)
   vescpkg-rs-sys-target-check  verify zero normal deps and thumbv7em check
   thumb-dispatch-smoke         lower thumbv7em bitcode and verify VescIf dispatch offsets
-  thumbv6m-check               check portable crates and link thumbv6m-smoke on thumbv6m-none-eabi
+  thumbv6m-check               check portable crates and link 05-cortex-m0 on thumbv6m-none-eabi
   arm-gates                    all ARM target checks, thumb smoke, and representative package builds
   arm-noalloc-check            check vescpkg-rs without default features on thumbv7em
   arm-clippy                   pedantic clippy for vescpkg-rs-sys and release ARM examples
@@ -1273,8 +1294,8 @@ fn run_thumbv6m_check(root: &Path) -> Result<(), String> {
     }
     cargo_status(root, &check_args)?;
 
-    // Link the Cortex-M0 smoke binary under release LTO; its linker script
-    // (`examples/thumbv6m-smoke/link.ld`) enforces the 16 KiB flash ceiling and
+    // Link the Cortex-M0 example binary under release LTO; its linker script
+    // (`examples/05-cortex-m0/link.ld`) enforces the 16 KiB flash ceiling and
     // rejects forbidden `__aeabi_*` division, 64-bit multiply, and soft-float
     // libcalls at link time.
     cargo_status(
@@ -1869,14 +1890,14 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         let parsed = parse_args(&[
             "deploy".to_owned(),
             "-p".to_owned(),
-            "keel".to_owned(),
+            "vesc-example-echo".to_owned(),
             "--device".to_owned(),
             "VESC BLE UART".to_owned(),
         ])
         .expect("valid deploy invocation");
         match parsed {
             Task::Deploy(invocation) => {
-                assert_eq!(invocation.package.as_deref(), Some("keel"));
+                assert_eq!(invocation.package.as_deref(), Some("vesc-example-echo"));
                 assert_eq!(
                     invocation.target,
                     DeployTarget::Device("VESC BLE UART".to_owned())
@@ -1990,7 +2011,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         );
 
         let explicit_package =
-            parse_args(&["deploy".to_owned(), "-pkeel".to_owned()]).expect("deploy");
+            parse_args(&["deploy".to_owned(), "-pvesc-example-echo".to_owned()]).expect("deploy");
         let Task::Deploy(explicit_package) = explicit_package else {
             panic!("expected deploy")
         };
@@ -2006,14 +2027,14 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "deploy",
                 "--device",
                 "VESC BLE UART",
-                "-pkeel",
+                "-pvesc-example-echo",
             ]
         );
 
         let explicit_target = parse_args(&[
             "deploy".to_owned(),
             "-p".to_owned(),
-            "keel".to_owned(),
+            "vesc-example-echo".to_owned(),
             "--usb".to_owned(),
         ])
         .expect("deploy");
@@ -2035,7 +2056,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--",
                 "deploy",
                 "-p",
-                "keel",
+                "vesc-example-echo",
                 "--usb",
             ]
         );

@@ -154,8 +154,8 @@ For command-specific flags, use the local CLI help, for example
 ## Host-only build
 
 ```console
-cargo vesc check -p keel
-archive=$(cargo vesc build -p keel)
+cargo vesc check -p vesc-example-echo
+archive=$(cargo vesc build -p vesc-example-echo)
 cargo vesc inspect "$archive"
 cargo vesc inspect "$archive" --json
 cargo vesc completions bash
@@ -466,7 +466,7 @@ uploaded QML `qCompress` payload (and the built `.vescpkg` on deploy).
 Build and install in one command:
 
 ```console
-cargo vescpkg deploy -p keel --device "VESC BLE UART"
+cargo vescpkg deploy -p vesc-example-echo --device "VESC BLE UART"
 ```
 
 > **Warning:** `deploy` performs the same controller mutation as
@@ -484,7 +484,7 @@ Both actions require a positive `COMM_LISP_SET_RUNNING` acknowledgement.
 Build whenever package inputs change:
 
 ```console
-cargo vescpkg watch -p keel
+cargo vescpkg watch -p vesc-example-echo
 ```
 
 `watch` builds and validates once at startup, then after the selected package's

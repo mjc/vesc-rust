@@ -68,7 +68,7 @@ update recovery remain package-owned policy.
 ## Next Migration Ladder
 
 1. Keep artifact, size, symbol, and ABI guards green under `cargo xtask package` and `cargo xtask fob-elf-audit`.
-2. When running manual hardware validation after native boundary changes, target `keel` or `float-out-boy`.
+2. When running manual hardware validation after native boundary changes, target `examples/02-worker` or `float-out-boy`.
 3. Grow `vescpkg-rs` only where tests prove the ABI boundary is stable.
 4. Keep `cargo vescpkg build` driven by Cargo metadata and compiler artifacts.
 5. Replace generic VESC references only after tests prove byte/layout equivalence.

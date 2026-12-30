@@ -143,9 +143,14 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         vescpkg_client::DeviceTarget::SerialPort("/dev/cu.usbmodem303".to_owned())
     );
 
-    let Command::Deploy(deploy_usb) =
-        parse_args(["cargo-vescpkg", "deploy", "-p", "keel", "--usb"]).expect("deploy with --usb")
-    else {
+    let Command::Deploy(deploy_usb) = parse_args([
+        "cargo-vescpkg",
+        "deploy",
+        "-p",
+        "vesc-example-echo",
+        "--usb",
+    ])
+    .expect("deploy with --usb") else {
         panic!("expected Deploy");
     };
     assert_eq!(
