@@ -781,97 +781,6 @@ pub(in crate::package) struct AppDataChannelPerms {
 
 const _: () = assert!(core::mem::size_of::<AppDataChannelPerms>() == 0);
 
-/// Compact stack staging slot collecting zero-sized channel permissions during
-/// in-place `FloatOutBoyShared` initialization.
-#[derive(Default)]
-pub(in crate::package) struct InitPermStaging {
-    main_state: core::cell::Cell<Option<vescpkg_rs::OwnerPerm<MainStateTag>>>,
-    main_tx: core::cell::Cell<Option<vescpkg_rs::WriterPerm<MainWriterTag>>>,
-    main_rx: core::cell::Cell<Option<vescpkg_rs::ConsumerPerm<MainConsumerTag>>>,
-    imu_tx: core::cell::Cell<Option<vescpkg_rs::WriterPerm<super::imu_callback::ImuToMainTag>>>,
-    aux_event_tx:
-        core::cell::Cell<Option<vescpkg_rs::ProducerPerm<super::threads::AuxEventProdTag>>>,
-    rt_tune_full_tx:
-        core::cell::Cell<Option<vescpkg_rs::WriterPerm<super::callbacks::RtTuneFullTag>>>,
-    main_cmd_tx:
-        core::cell::Cell<Option<vescpkg_rs::ProducerPerm<super::callbacks::MainCmdProdTag>>>,
-    recorder_tx: core::cell::Cell<Option<vescpkg_rs::ProducerPerm<RecorderProdTag>>>,
-    recorder_rx: core::cell::Cell<Option<vescpkg_rs::ConsumerPerm<RecorderConsTag>>>,
-}
-
-impl InitPermStaging {
-    pub(in crate::package) fn take_all(
-        self,
-    ) -> (
-        FloatOutBoyStartTokens,
-        super::imu_callback::ImuChannelPerms,
-        AppDataChannelPerms,
-    ) {
-        let tokens = FloatOutBoyStartTokens {
-            main_seed: MainWorkerSeed {
-                main_state: self
-                    .main_state
-                    .take()
-                    .unwrap_or_else(|| vescpkg_rs::OwnerCell::<(), MainStateTag>::new_pair(()).1),
-                tx: MainPublishPerms {
-                    tx: self.main_tx.take().unwrap_or_else(|| {
-                        vescpkg_rs::Seqlock::<u32, MainWriterTag>::new_pair(0).1
-                    }),
-                    rx: self.main_rx.take().unwrap_or_else(|| {
-                        vescpkg_rs::SpscQueue::<
-                            u8,
-                            1,
-                            super::callbacks::MainCmdProdTag,
-                            MainConsumerTag,
-                        >::new_parts()
-                        .2
-                    }),
-                },
-            },
-            aux_seed: AuxWorkerSeed {
-                aux_event_tx: self.aux_event_tx.take().unwrap_or_else(|| {
-                    vescpkg_rs::SpscQueue::<
-                        u8,
-                        1,
-                        super::threads::AuxEventProdTag,
-                        MainConsumerTag,
-                    >::new_parts()
-                    .1
-                }),
-            },
-        };
-        let imu_perms = super::imu_callback::ImuChannelPerms {
-            imu_tx: self.imu_tx.take().unwrap_or_else(|| {
-                vescpkg_rs::Seqlock::<u32, super::imu_callback::ImuToMainTag>::new_pair(0).1
-            }),
-            recorder_tx: self.recorder_tx.take().unwrap_or_else(|| {
-                vescpkg_rs::SpscQueue::<u8, 1, RecorderProdTag, RecorderConsTag>::new_parts().1
-            }),
-        };
-        let app_perms = AppDataChannelPerms {
-            main_cmd_tx: self.main_cmd_tx.take().unwrap_or_else(|| {
-                vescpkg_rs::SpscQueue::<
-                    u8,
-                    1,
-                    super::callbacks::MainCmdProdTag,
-                    MainConsumerTag,
-                >::new_parts()
-                .1
-            }),
-            rt_tune_full_tx: self.rt_tune_full_tx.take().unwrap_or_else(|| {
-                vescpkg_rs::Seqlock::<u32, super::callbacks::RtTuneFullTag>::new_pair(0).1
-            }),
-        };
-        (tokens, imu_perms, app_perms)
-    }
-}
-
-#[cold]
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn fallback_recorder_rx() -> vescpkg_rs::ConsumerPerm<RecorderConsTag> {
-    vescpkg_rs::SpscQueue::<u8, 1, RecorderProdTag, RecorderConsTag>::new_parts().2
-}
-
 #[cfg(test)]
 struct TestStaging {
     main_seed: std::sync::Mutex<Option<MainWorkerSeed>>,
@@ -955,68 +864,6 @@ pub struct FloatOutBoyShared {
     test_staging: TestStaging,
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn init_main_state_cell(
-    staging: &InitPermStaging,
-) -> impl vescpkg_rs::pin_init::Init<
-    vescpkg_rs::OwnerCell<FloatOutBoyPackageState, MainStateTag>,
-    core::convert::Infallible,
-> {
-    let (init, perm) =
-        vescpkg_rs::OwnerCell::init_in_place(FloatOutBoyPackageState::default_in_place());
-    staging.main_state.set(Some(perm));
-    init
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn init_main_cmd_queue(
-    staging: &InitPermStaging,
-) -> impl vescpkg_rs::pin_init::Init<
-    vescpkg_rs::SpscQueue<
-        super::callbacks::MainCommand,
-        16,
-        super::callbacks::MainCmdProdTag,
-        MainConsumerTag,
-    >,
-    core::convert::Infallible,
-> {
-    let (init, tx, rx) = vescpkg_rs::SpscQueue::init_in_place();
-    staging.main_cmd_tx.set(Some(tx));
-    staging.main_rx.set(Some(rx));
-    init
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn init_aux_events_queue(
-    staging: &InitPermStaging,
-) -> impl vescpkg_rs::pin_init::Init<
-    vescpkg_rs::SpscQueue<
-        super::threads::AuxEvent,
-        8,
-        super::threads::AuxEventProdTag,
-        MainConsumerTag,
-    >,
-    core::convert::Infallible,
-> {
-    let (init, tx, rx) = vescpkg_rs::SpscQueue::init_in_place();
-    staging.aux_event_tx.set(Some(tx));
-    staging.main_rx.set(Some(rx));
-    init
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn init_recorder_queue(
-    staging: &InitPermStaging,
-) -> impl vescpkg_rs::pin_init::Init<
-    vescpkg_rs::SpscQueue<RecorderSampleFrame, 16, RecorderProdTag, RecorderConsTag>,
-    core::convert::Infallible,
-> {
-    let (init, tx, rx) = vescpkg_rs::SpscQueue::init_in_place();
-    staging.recorder_tx.set(Some(tx));
-    staging.recorder_rx.set(Some(rx));
-    init
-}
-
 #[cfg(test)]
 type TestMainToImuChannels = (
     vescpkg_rs::Seqlock<super::imu_callback::MainToImuFast, MainWriterTag>,
@@ -1075,50 +922,75 @@ type TestImuPublishCache = (u32, u32, u8);
 impl FloatOutBoyShared {
     /// Initialize shared package state directly in heap payload storage without
     /// staging `FloatOutBoyPackageState` or all channels simultaneously on the
-    /// startup call stack.
-    pub(in crate::package) fn init_in_place(
-        staging: &InitPermStaging,
-    ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
-        vescpkg_rs::init_in_place!(FloatOutBoyShared {
-            main_to_imu: vescpkg_rs::Seqlock::init_in_place_unwritten_on_perm(|perm| {
-                staging.main_tx.set(Some(perm));
-            }),
-            main_to_imu_cfg: vescpkg_rs::Seqlock::init_in_place_unwritten_on_perm(|_| ()),
-            main_to_imu_events: vescpkg_rs::Seqlock::init_in_place_unwritten_on_perm(|_| ()),
-            imu_to_main: vescpkg_rs::Seqlock::init_in_place_zeroed_on_perm(|perm| {
-                staging.imu_tx.set(Some(perm));
-            }),
-            ride_telemetry: vescpkg_rs::Seqlock::init_in_place_unwritten_on_perm(|_| ()),
-            active_config: vescpkg_rs::Seqlock::init_in_place(
-                super::custom_config::pack_default_config_words,
-                |_| (),
-            ),
+    /// startup call stack, returning the zero-sized channel capability bundles.
+    pub(in crate::package) fn init_in_place() -> (
+        impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>,
+        FloatOutBoyStartTokens,
+        super::imu_callback::ImuChannelPerms,
+        AppDataChannelPerms,
+    ) {
+        let (main_to_imu, main_tx) = vescpkg_rs::Seqlock::init_in_place_unwritten();
+        let (main_to_imu_cfg, _) = vescpkg_rs::Seqlock::init_in_place_unwritten();
+        let (main_to_imu_events, _) = vescpkg_rs::Seqlock::init_in_place_unwritten();
+        let (imu_to_main, imu_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
+        let (ride_telemetry, _) = vescpkg_rs::Seqlock::init_in_place_unwritten();
+        let (active_config, _) =
+            vescpkg_rs::Seqlock::init_in_place(super::custom_config::pack_default_config_words);
+        let (alerts_history, _) = vescpkg_rs::Seqlock::init_in_place_zeroed();
+        let (main_to_aux, _) = vescpkg_rs::Seqlock::init_in_place_zeroed();
+        let (rt_tune_full, rt_tune_full_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
+        let (aux_events, aux_event_tx, main_rx) = vescpkg_rs::SpscQueue::init_in_place();
+        let (main_cmd_queue, main_cmd_tx, _) = vescpkg_rs::SpscQueue::init_in_place();
+        let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::init_in_place();
+        let (main_state, main_state_perm) =
+            vescpkg_rs::OwnerCell::init_in_place(FloatOutBoyPackageState::default_in_place());
+
+        let init = vescpkg_rs::init_in_place!(FloatOutBoyShared {
+            main_to_imu: main_to_imu,
+            main_to_imu_cfg: main_to_imu_cfg,
+            main_to_imu_events: main_to_imu_events,
+            imu_to_main: imu_to_main,
+            ride_telemetry: ride_telemetry,
+            active_config: active_config,
             pending_config: vescpkg_rs::Seqlock::init_in_place_zeroed_shared(),
             pending_config_gen: core::sync::atomic::AtomicU32::new(0),
-            alerts_history: vescpkg_rs::Seqlock::init_in_place_zeroed_on_perm(|_| ()),
+            alerts_history: alerts_history,
             bms_sample: vescpkg_rs::Seqlock::init_in_place_zeroed_shared(),
-            aux_events: init_aux_events_queue(staging),
-            main_to_aux: vescpkg_rs::Seqlock::init_in_place_zeroed_on_perm(|_| ()),
-            rt_tune_full: vescpkg_rs::Seqlock::init_in_place_zeroed_on_perm(|perm| {
-                staging.rt_tune_full_tx.set(Some(perm));
-            }),
-            main_cmd_queue: init_main_cmd_queue(staging),
-            recorder_queue: init_recorder_queue(staging),
-            main_state: init_main_state_cell(staging),
+            aux_events: aux_events,
+            main_to_aux: main_to_aux,
+            rt_tune_full: rt_tune_full,
+            main_cmd_queue: main_cmd_queue,
+            recorder_queue: recorder_queue,
+            main_state: main_state,
             startup_signal: StartupSignal::try_new(),
-            data_recorder: {
-                let rx = staging
-                    .recorder_rx
-                    .take()
-                    .unwrap_or_else(fallback_recorder_rx);
-                vescpkg_rs::PackageMutex::new(data_recorder::default_data_recorder_domain(rx))
-            },
+            data_recorder: vescpkg_rs::PackageMutex::new(
+                data_recorder::default_data_recorder_domain(recorder_rx),
+            ),
             runtime_flags: core::sync::atomic::AtomicU32::new(0),
             lcm_sync: lcm::LcmSyncWord::new(),
             recorder_capable: vescpkg_rs::AtomicFlag::new(false),
             recorder_active: vescpkg_rs::AtomicFlag::new(false),
             test_staging: TestStaging::new(),
-        })
+        });
+        let tokens = FloatOutBoyStartTokens {
+            main_seed: MainWorkerSeed {
+                main_state: main_state_perm,
+                tx: MainPublishPerms {
+                    tx: main_tx,
+                    rx: main_rx,
+                },
+            },
+            aux_seed: AuxWorkerSeed { aux_event_tx },
+        };
+        let imu_perms = super::imu_callback::ImuChannelPerms {
+            imu_tx,
+            recorder_tx,
+        };
+        let app_perms = AppDataChannelPerms {
+            main_cmd_tx,
+            rt_tune_full_tx,
+        };
+        (init, tokens, imu_perms, app_perms)
     }
 
     #[cfg(test)]

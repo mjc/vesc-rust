@@ -1119,15 +1119,14 @@ fn in_place_init_sync_primitives_execute_via_pin_with() {
     shared_unwritten.with_shared_writer(|w| w.write_ref(&88));
     assert_eq!(shared_unwritten.read(), Some(88));
 
-    let mut captured_perm = None;
-    let on_perm_init = Seqlock::<u32, SnapshotTag>::init_in_place_unwritten_on_perm(|perm| {
-        captured_perm = Some(perm);
+    let (words_init, mut words_perm) = Seqlock::<[u32; 2], SnapshotTag>::init_in_place(|words| {
+        words[0] = 4;
+        words[1] = 5;
     });
-    let on_perm = Box::pin_with(on_perm_init).expect("infallible on-perm seqlock init");
-    assert_eq!(on_perm.try_read(), None);
-    let mut perm = captured_perm.expect("perm captured");
-    on_perm.write(&mut perm, 55);
-    assert_eq!(on_perm.read(), Some(55));
+    let words = Box::pin_with(words_init).expect("infallible words seqlock init");
+    assert_eq!(words.read(), Some([4, 5]));
+    words.write(&mut words_perm, [6, 7]);
+    assert_eq!(words.read(), Some([6, 7]));
 
     let (queue_init, mut tx, mut rx) =
         SpscQueue::<u32, 4, ProducerTag, ConsumerTag>::init_in_place();

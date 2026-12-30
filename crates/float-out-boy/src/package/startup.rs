@@ -1,4 +1,4 @@
-use super::state::{FloatOutBoyStartTokens, InitPermStaging, MainWorkerSeed};
+use super::state::{AppDataChannelPerms, FloatOutBoyStartTokens, MainWorkerSeed};
 use super::{FloatOutBoyAppData, FloatOutBoyImuRead, FloatOutBoyShared};
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES};
 use vescpkg_rs::{EepromWordOffset, FirmwareEffects, PackageStartContext, PayloadInit};
@@ -6,9 +6,14 @@ use vescpkg_rs::{EepromWordOffset, FirmwareEffects, PackageStartContext, Payload
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn init_shared_slot(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
-    staging: &InitPermStaging,
+) -> (
+    FloatOutBoyStartTokens,
+    super::imu_callback::ImuChannelPerms,
+    AppDataChannelPerms,
 ) {
-    payload.init_shared_in_place(FloatOutBoyShared::init_in_place(staging));
+    let (init, tokens, imu_perms, app_perms) = FloatOutBoyShared::init_in_place();
+    payload.init_shared_in_place(init);
+    (tokens, imu_perms, app_perms)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -22,7 +27,7 @@ fn init_imu_slot(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn init_app_data_slot(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
-    perms: super::state::AppDataChannelPerms,
+    perms: AppDataChannelPerms,
 ) {
     payload.init_app_data_in_place(FloatOutBoyAppData::init_in_place(perms));
 }
@@ -38,9 +43,7 @@ pub fn init_float_out_boy_payload(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
     _io: &mut FirmwareEffects,
 ) -> FloatOutBoyStartTokens {
-    let staging = InitPermStaging::default();
-    init_shared_slot(payload, &staging);
-    let (tokens, imu_perms, app_perms) = staging.take_all();
+    let (tokens, imu_perms, app_perms) = init_shared_slot(payload);
     init_imu_slot(payload, imu_perms);
     init_app_data_slot(payload, app_perms);
     tokens

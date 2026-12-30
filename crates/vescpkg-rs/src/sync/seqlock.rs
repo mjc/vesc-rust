@@ -558,30 +558,6 @@ where
     ) {
         Self::init_in_place_zeroed_with_seq(1)
     }
-
-    /// Initialize a `Seqlock` directly in place with all-zero atomic storage
-    /// and sequence number `0`, delivering its paired [`WriterPerm`] through
-    /// `on_perm` before returning the initializer.
-    #[must_use]
-    pub fn init_in_place_zeroed_on_perm(
-        on_perm: impl FnOnce(WriterPerm<Tag>),
-    ) -> impl pin_init::Init<Self, core::convert::Infallible> {
-        let (init, perm) = Self::init_in_place_zeroed();
-        on_perm(perm);
-        init
-    }
-
-    /// Initialize a `Seqlock` directly in place with all-zero atomic storage
-    /// and an odd initial sequence number (`1`), delivering its paired
-    /// [`WriterPerm`] through `on_perm` before returning the initializer.
-    #[must_use]
-    pub fn init_in_place_unwritten_on_perm(
-        on_perm: impl FnOnce(WriterPerm<Tag>),
-    ) -> impl pin_init::Init<Self, core::convert::Infallible> {
-        let (init, perm) = Self::init_in_place_unwritten();
-        on_perm(perm);
-        init
-    }
 }
 
 #[cfg(feature = "in-place-init")]
@@ -638,18 +614,20 @@ impl<T: SeqlockDefaultInit> Seqlock<T, SharedWriter> {
 #[cfg(feature = "in-place-init")]
 impl<const N: usize, Tag> Seqlock<[u32; N], Tag> {
     /// Initialize a word-array `Seqlock` directly in place without staging
-    /// `[u32; N]` on the stack, zeroing the payload before invoking `fill` and
-    /// delivering its paired [`WriterPerm`] through `on_perm`.
+    /// `[u32; N]` on the stack, zeroing the payload before invoking `fill`,
+    /// and returning its paired [`WriterPerm`].
     #[must_use]
     pub fn init_in_place(
         fill: impl FnOnce(&mut [u32; N]),
-        on_perm: impl FnOnce(WriterPerm<Tag>),
-    ) -> impl pin_init::Init<Self, core::convert::Infallible> {
+    ) -> (
+        impl pin_init::Init<Self, core::convert::Infallible>,
+        WriterPerm<Tag>,
+    ) {
         const {
             assert!(core::mem::size_of::<AtomicU32>() == core::mem::size_of::<u32>());
             assert!(core::mem::align_of::<AtomicU32>() == core::mem::align_of::<u32>());
         }
-        pin_init::init_from_closure(move |mut slot: pin_init::PinUninit<'_, Self>| {
+        let init = pin_init::init_from_closure(move |mut slot: pin_init::PinUninit<'_, Self>| {
             let ptr = slot.get_mut().as_mut_ptr();
             // SAFETY: `ptr` points to exclusively owned, uninitialized
             // `Seqlock<[u32; N], Tag>` storage. `AtomicU32` has the exact same
@@ -663,10 +641,10 @@ impl<const N: usize, Tag> Seqlock<[u32; N], Tag> {
                 (&raw mut (*ptr).seq).write(AtomicU32::new(0));
                 (&raw mut (*ptr).writing).write(AtomicFlag::new(false));
                 (&raw mut (*ptr)._tag).write(PhantomData);
-                on_perm(WriterPerm(PhantomData));
                 Ok(slot.init_ok())
             }
-        })
+        });
+        (init, WriterPerm(PhantomData))
     }
 }
 
@@ -679,7 +657,7 @@ impl<const N: usize> Seqlock<[u32; N], SharedWriter> {
     pub fn init_in_place_shared(
         fill: impl FnOnce(&mut [u32; N]),
     ) -> impl pin_init::Init<Self, core::convert::Infallible> {
-        Self::init_in_place(fill, |_| ())
+        Self::init_in_place(fill).0
     }
 }
 
@@ -1166,18 +1144,13 @@ mod tests {
     #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_initializes_words_and_delivers_writer_perm() {
-        use core::cell::Cell;
         use pin_init::Init as _;
 
-        let perm_slot = Cell::new(None);
-        let init = Seqlock::<[u32; 3], ()>::init_in_place(
-            |words| {
-                assert_eq!(*words, [0, 0, 0]);
-                words[0] = 11;
-                words[2] = 33;
-            },
-            |perm| perm_slot.set(Some(perm)),
-        );
+        let (init, mut perm) = Seqlock::<[u32; 3], ()>::init_in_place(|words| {
+            assert_eq!(*words, [0, 0, 0]);
+            words[0] = 11;
+            words[2] = 33;
+        });
         let mut storage = core::mem::MaybeUninit::uninit();
         // SAFETY: `storage` is exclusively owned, valid for `Seqlock<[u32; 3], ()>`,
         // and `__init` is infallible so `storage` is initialized on return.
@@ -1186,7 +1159,6 @@ mod tests {
             storage.assume_init_ref()
         };
         assert_eq!(lock.read(), Some([11, 0, 33]));
-        let mut perm = perm_slot.take().expect("writer perm delivered");
         lock.write(&mut perm, [44, 55, 66]);
         assert_eq!(lock.read(), Some([44, 55, 66]));
     }
@@ -1396,41 +1368,5 @@ mod tests {
         unwritten_shared.write_shared([3, 4]);
         assert_eq!(unwritten_shared.read(), Some([3, 4]));
         assert_eq!(unwritten_shared.sequence(), 4);
-
-        let zero_perm_slot = core::cell::Cell::new(None);
-        let zero_on_perm_init = Seqlock::<u32, ()>::init_in_place_zeroed_on_perm(|perm| {
-            zero_perm_slot.set(Some(perm));
-        });
-        let mut zero_on_perm_storage = core::mem::MaybeUninit::uninit();
-        // SAFETY: `zero_on_perm_storage` is exclusively owned and `__init` is infallible.
-        let zero_on_perm_lock = unsafe {
-            let _ok = zero_on_perm_init.__init(pin_init::PinUninit::new(&mut zero_on_perm_storage));
-            zero_on_perm_storage.assume_init_ref()
-        };
-        assert_eq!(zero_on_perm_lock.sequence(), 0);
-        assert_eq!(zero_on_perm_lock.read(), Some(0));
-        let mut zero_on_perm = zero_perm_slot.take().expect("zeroed writer perm delivered");
-        zero_on_perm_lock.write(&mut zero_on_perm, 9);
-        assert_eq!(zero_on_perm_lock.read(), Some(9));
-
-        let unwritten_perm_slot = core::cell::Cell::new(None);
-        let unwritten_on_perm_init = Seqlock::<u32, ()>::init_in_place_unwritten_on_perm(|perm| {
-            unwritten_perm_slot.set(Some(perm));
-        });
-        let mut unwritten_on_perm_storage = core::mem::MaybeUninit::uninit();
-        // SAFETY: `unwritten_on_perm_storage` is exclusively owned and `__init` is infallible.
-        let unwritten_on_perm_lock = unsafe {
-            let _ok = unwritten_on_perm_init
-                .__init(pin_init::PinUninit::new(&mut unwritten_on_perm_storage));
-            unwritten_on_perm_storage.assume_init_ref()
-        };
-        assert_eq!(unwritten_on_perm_lock.sequence(), 1);
-        assert_eq!(unwritten_on_perm_lock.try_read(), None);
-        let mut unwritten_on_perm = unwritten_perm_slot
-            .take()
-            .expect("unwritten writer perm delivered");
-        unwritten_on_perm_lock.write(&mut unwritten_on_perm, 12);
-        assert_eq!(unwritten_on_perm_lock.read(), Some(12));
-        assert_eq!(unwritten_on_perm_lock.sequence(), 4);
     }
 }
