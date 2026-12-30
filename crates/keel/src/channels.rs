@@ -7,6 +7,7 @@ use crate::control::{ArmedMode, Command, ControlState, IdleStage};
 use crate::session::{CommandSnapshot, Reading};
 use crate::settings::KeelSettings;
 use crate::{braking, trace};
+use core::sync::atomic::AtomicU32;
 use keel_core::balance::{Bounds, Observation};
 use keel_core::lifecycle::{BrakeMargin, Frame, Pads, Protection, RollingLimit, Stop};
 use vescpkg_rs::{
@@ -14,6 +15,82 @@ use vescpkg_rs::{
     FirmwareFaultWireCode, ProducerPerm, Ratio, Rpm, SignedRatio, Speed, SystemInstant,
     Temperature, TickDuration, VescSeconds, Voltage, WriterPerm,
 };
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PanelCmdSeq(u32);
+
+impl PanelCmdSeq {
+    pub(crate) const ZERO: Self = Self(0);
+
+    pub(crate) const fn next(self) -> Self {
+        let next = self.0.wrapping_add(1);
+        Self(if next == 0 { 1 } else { next })
+    }
+}
+
+impl vescpkg_rs::PackU32 for PanelCmdSeq {
+    fn pack_u32(self) -> u32 {
+        self.0
+    }
+
+    fn unpack_u32(bits: u32) -> Self {
+        Self(bits)
+    }
+}
+
+impl vescpkg_rs::SeqlockField for PanelCmdSeq {
+    type Storage = AtomicU32;
+
+    fn new_storage(initial: &Self) -> Self::Storage {
+        vescpkg_rs::sync::new_packed_storage(initial)
+    }
+
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        vescpkg_rs::sync::store_packed_relaxed(storage, value);
+    }
+
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        vescpkg_rs::sync::load_packed_relaxed(storage)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PanelStopSeq(u32);
+
+impl PanelStopSeq {
+    pub(crate) const ZERO: Self = Self(0);
+
+    pub(crate) const fn next(self) -> Self {
+        let next = self.0.wrapping_add(1);
+        Self(if next == 0 { 1 } else { next })
+    }
+}
+
+impl vescpkg_rs::PackU32 for PanelStopSeq {
+    fn pack_u32(self) -> u32 {
+        self.0
+    }
+
+    fn unpack_u32(bits: u32) -> Self {
+        Self(bits)
+    }
+}
+
+impl vescpkg_rs::SeqlockField for PanelStopSeq {
+    type Storage = AtomicU32;
+
+    fn new_storage(initial: &Self) -> Self::Storage {
+        vescpkg_rs::sync::new_packed_storage(initial)
+    }
+
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        vescpkg_rs::sync::store_packed_relaxed(storage, value);
+    }
+
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        vescpkg_rs::sync::load_packed_relaxed(storage)
+    }
+}
 
 pub(crate) struct ImuCtrlTag;
 pub(crate) struct ImuReadingTag;
@@ -104,8 +181,8 @@ pub(crate) const PANEL_CMD_ARM_RIDE: u8 = 3;
 /// Wait-free panel command published by `Panel` and consumed by `Worker`.
 #[derive(Clone, Copy, Default, vescpkg_rs::SeqlockField)]
 pub(crate) struct PanelCommandSnapshot {
-    pub(crate) seq: u32,
-    pub(crate) stop_seq: u32,
+    pub(crate) seq: PanelCmdSeq,
+    pub(crate) stop_seq: PanelStopSeq,
     pub(crate) kind: u8,
     pub(crate) released_motor: bool,
     pub(crate) time_ticks: u32,
@@ -166,8 +243,8 @@ pub(crate) struct PendingConfigSnapshot {
 /// Sequence numbers committed with `Ordering::Release` after `sync_mirrors`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PendingAcks {
-    pub(crate) panel_cmd: Option<u32>,
-    pub(crate) panel_stop: Option<u32>,
+    pub(crate) panel_cmd: Option<PanelCmdSeq>,
+    pub(crate) panel_stop: Option<PanelStopSeq>,
     pub(crate) pending_config: Option<u32>,
 }
 

@@ -5,7 +5,6 @@
 
 use super::FloatOutBoyShared;
 use super::callbacks::{MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand, unpack_rt_tune_full};
-use super::custom_config::unpack_bytes_le;
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedFrameSnapshot,
@@ -170,7 +169,7 @@ fn take_pending_config_bytes(
             if pending_ack == Some(seq) {
                 None
             } else {
-                unpack_bytes_le(words, raw);
+                words.unpack_into(raw);
                 Some(seq)
             }
         })
@@ -260,10 +259,9 @@ fn drain_main_cmd_queue(
                     state.queue_config_restore(kind);
                 }
             }
-            MainCommand::Flywheel { .. } => {
-                if let Some(payload) = cmd.payload_slice()
-                    && let super::state::ModeCommandOutcome::Restore(kind) =
-                        state.prepare_flywheel_command(payload)
+            MainCommand::Flywheel(payload) => {
+                if let super::state::ModeCommandOutcome::Restore(kind) =
+                    state.prepare_flywheel_command(payload.as_slice())
                 {
                     state.queue_config_restore(kind);
                 }
@@ -272,28 +270,20 @@ fn drain_main_cmd_queue(
                 let _ = state.apply_tune_config(TuneCommand::Defaults, &[], now);
             }
             MainCommand::RtTuneFull => apply_rt_tune_full_mailbox(shared, state, now),
-            MainCommand::TuneTilt { .. } => {
-                if let Some(payload) = cmd.payload_slice() {
-                    let _ = state.apply_tune_config(TuneCommand::Tilt, payload, now);
-                }
+            MainCommand::TuneTilt(payload) => {
+                let _ = state.apply_tune_config(TuneCommand::Tilt, payload.as_slice(), now);
             }
-            MainCommand::TuneOther { .. } => {
-                if let Some(payload) = cmd.payload_slice() {
-                    let _ = state.apply_tune_config(TuneCommand::Other, payload, now);
-                }
+            MainCommand::TuneOther(payload) => {
+                let _ = state.apply_tune_config(TuneCommand::Other, payload.as_slice(), now);
             }
             MainCommand::Booster { payload } => {
                 let _ = state.apply_tune_config(TuneCommand::Booster, &payload, now);
             }
-            MainCommand::ChargingState { .. } => {
-                if let Some(payload) = cmd.payload_slice() {
-                    let _ = state.handle_charging_state_command(now, payload);
-                }
+            MainCommand::ChargingState(payload) => {
+                let _ = state.handle_charging_state_command(now, payload.as_slice());
             }
-            MainCommand::Remote { .. } => {
-                if let Some(payload) = cmd.payload_slice() {
-                    let _ = state.handle_remote_command(now, payload);
-                }
+            MainCommand::Remote(payload) => {
+                let _ = state.handle_remote_command(now, payload.as_slice());
             }
             MainCommand::AlertsClearFatal => {
                 state.handle_alerts_control(&[1]);
@@ -706,7 +696,7 @@ fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> boo
 fn read_active_config_image(shared: &FloatOutBoyShared) -> Option<FloatOutBoyConfigImage> {
     let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
     shared.active_config.read_with(|words| {
-        unpack_bytes_le(words, &mut raw);
+        words.unpack_into(&mut raw);
     })?;
     Some(FloatOutBoyConfigImage::from_raw_bytes(raw))
 }

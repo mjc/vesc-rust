@@ -3,7 +3,8 @@ use super::state::validate_custom_config_candidate;
 use crate::config::{
     FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_XML, FLOAT_OUT_BOY_DEFAULT_CONFIG,
 };
-use vescpkg_rs::ConfigXml;
+pub(crate) use vescpkg_rs::unpack_bytes_le;
+use vescpkg_rs::{ConfigXml, PackedWords};
 
 // Wire offsets pinned by `FloatOutBoyMetadataSchema` (`disabled` = 249, `is_default` = 281).
 const METADATA_DISABLED_OFFSET: usize = 249;
@@ -14,34 +15,10 @@ pub(crate) const CONFIG_SEQLOCK_WORDS: usize = 71;
 
 const _: () = assert!(CONFIG_SEQLOCK_WORDS == FLOAT_OUT_BOY_CONFIG_LEN.div_ceil(4));
 
-/// Pack `bytes` into `dst` as little-endian `u32` words, zero-padding any trailing bytes.
-pub(in crate::package) fn pack_bytes_le(bytes: &[u8], dst: &mut [u32]) {
-    let mut iter = bytes.iter().copied();
-    for word in dst {
-        let b0 = iter.next().unwrap_or(0);
-        let b1 = iter.next().unwrap_or(0);
-        let b2 = iter.next().unwrap_or(0);
-        let b3 = iter.next().unwrap_or(0);
-        *word = u32::from_le_bytes([b0, b1, b2, b3]);
-    }
-}
-
-/// Unpack little-endian `u32` words from `src` into `dst`.
-pub(crate) fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
-    let mut out = dst.iter_mut();
-    for &word in src {
-        for byte in word.to_le_bytes() {
-            if let Some(slot) = out.next() {
-                *slot = byte;
-            }
-        }
-    }
-}
-
 /// Fill a default active config buffer with default config bytes.
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub(in crate::package) fn pack_default_config_words(dst: &mut [u32; CONFIG_SEQLOCK_WORDS]) {
-    pack_bytes_le(&FLOAT_OUT_BOY_DEFAULT_CONFIG, dst);
+pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG_SEQLOCK_WORDS>) {
+    dst.pack_from(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
 }
 
 /// Float Out Boy's typed custom-config callback set.
@@ -55,7 +32,7 @@ fn validate_pending_config_bytes(bytes: &[u8], mode: crate::protocol::FloatOutBo
     validate_custom_config_candidate(bytes, mode).is_some()
 }
 
-fn clear_packed_byte(words: &mut [u32; CONFIG_SEQLOCK_WORDS], offset: usize) {
+fn clear_packed_byte(words: &mut [u32], offset: usize) {
     if let Some(word) = words.get_mut(offset / 4) {
         let mut bytes = word.to_le_bytes();
         if let Some(slot) = bytes.get_mut(offset % 4) {
@@ -70,16 +47,16 @@ fn stage_pending_config(
     bytes: &[u8],
     mode: crate::protocol::FloatOutBoyMode,
     is_running: bool,
-    dst: &mut [u32; CONFIG_SEQLOCK_WORDS],
+    dst: &mut PackedWords<CONFIG_SEQLOCK_WORDS>,
 ) -> Result<(), ()> {
     if !validate_pending_config_bytes(bytes, mode) {
         return Err(());
     }
-    pack_bytes_le(bytes, dst);
+    dst.pack_from(bytes);
     if is_running {
-        clear_packed_byte(dst, METADATA_DISABLED_OFFSET);
+        clear_packed_byte(dst.as_words_mut(), METADATA_DISABLED_OFFSET);
     }
-    clear_packed_byte(dst, METADATA_IS_DEFAULT_OFFSET);
+    clear_packed_byte(dst.as_words_mut(), METADATA_IS_DEFAULT_OFFSET);
     Ok(())
 }
 
@@ -108,14 +85,14 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         };
         if shared
             .pending_config
-            .with_unapplied(|_seq, words| unpack_bytes_le(words, dst))
+            .with_unapplied(|_seq, words| words.unpack_into(dst))
             .is_some()
         {
             return FLOAT_OUT_BOY_CONFIG_LEN;
         }
         if shared
             .active_config
-            .read_with(|words| unpack_bytes_le(words, dst))
+            .read_with(|words| words.unpack_into(dst))
             .is_some()
         {
             FLOAT_OUT_BOY_CONFIG_LEN
@@ -133,7 +110,7 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         _lock: &mut vescpkg_rs::NoSlowIo,
     ) -> Result<(), Self::Error> {
         let flags = shared.runtime_flags();
-        let mut words = [0_u32; CONFIG_SEQLOCK_WORDS];
+        let mut words = PackedWords::ZERO;
         stage_pending_config(bytes, flags.mode(), flags.is_running(), &mut words)?;
         let _ = shared.pending_config.stage_ref(&words);
         Ok(())

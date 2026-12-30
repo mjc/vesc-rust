@@ -5,7 +5,7 @@
 //! `third_party/float-out-boy/src/main.c:1333-1341`; realtime data packs the typed
 //! state directly at `third_party/float-out-boy/src/main.c:1934-1939`.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::AtomicU32;
 
 use super::{
     FloatOutBoyChargingState, FloatOutBoyDarkRideState, FloatOutBoyMode, FloatOutBoyRunState,
@@ -91,17 +91,29 @@ impl vescpkg_rs::SeqlockField for FloatOutBoyRideState {
 
     #[inline]
     fn new_storage(initial: &Self) -> Self::Storage {
-        AtomicU32::new(initial.pack())
+        vescpkg_rs::sync::new_packed_storage(initial)
     }
 
     #[inline]
     fn store_relaxed(storage: &Self::Storage, value: &Self) {
-        storage.store(value.pack(), Ordering::Relaxed);
+        vescpkg_rs::sync::store_packed_relaxed(storage, value);
     }
 
     #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        Self::unpack(storage.load(Ordering::Relaxed))
+        vescpkg_rs::sync::load_packed_relaxed(storage)
+    }
+}
+
+impl vescpkg_rs::PackU32 for FloatOutBoyRideState {
+    #[inline]
+    fn pack_u32(self) -> u32 {
+        self.pack()
+    }
+
+    #[inline]
+    fn unpack_u32(bits: u32) -> Self {
+        Self::unpack(bits)
     }
 }
 

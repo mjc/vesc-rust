@@ -36,7 +36,7 @@ fn lcm_sync_word_round_trips_all_fields_and_wraps_generation() {
     ];
 
     for expected in cases {
-        let word = LcmSyncWord::from_snapshot(expected);
+        let word = vescpkg_rs::AtomicPacked::new(expected);
         assert_eq!(word.load(), expected);
         assert_eq!(LcmSyncSnapshot::unpack(word.raw()), expected);
     }
@@ -50,7 +50,7 @@ fn lcm_sync_word_round_trips_all_fields_and_wraps_generation() {
     assert_eq!(LcmSyncSnapshot::next_config_generation(63), 0);
     assert_eq!(LcmSyncSnapshot::next_config_generation(0), 1);
 
-    let word = LcmSyncWord::new();
+    let word = vescpkg_rs::AtomicPacked::<LcmSyncSnapshot>::default();
     word.store(cases[1]);
     assert_eq!(word.load(), cases[1]);
 }

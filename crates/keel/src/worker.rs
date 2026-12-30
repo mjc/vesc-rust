@@ -22,6 +22,7 @@ struct Solution<'a> {
 pub(crate) struct Worker {
     pub(crate) generation: u32,
     pub(crate) last: u32,
+    pub(crate) last_reading_ver: vescpkg_rs::SeqlockVersion<crate::channels::ImuReadingTag>,
     pub(crate) rolling: Option<Rolling>,
     pub(crate) haptic: feedback::HapticFeedback,
     pub(crate) monitors: Option<feedback::RuntimeMonitors>,
@@ -44,6 +45,7 @@ impl Default for Worker {
         Self {
             generation: 0,
             last: 0,
+            last_reading_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             rolling: None,
             haptic: feedback::HapticFeedback::new(),
             monitors: None,
@@ -176,7 +178,7 @@ impl Worker {
             .session
             .with_mut(&mut perm, |session| {
                 let acks = shared.ingest_panel_updates(session, &fw.motor());
-                shared.sync_from_imu(session, io);
+                shared.sync_from_imu(session, &mut self.last_reading_ver, io);
                 let mut bms_seq_seen = None;
                 if let Some((seq, sample)) = bms_before {
                     session.bms_sample = Some(sample);
@@ -218,7 +220,7 @@ impl Worker {
             .with_mut(&mut perm, |session| {
                 // Consume any panel update or IMU trip published during `decide` before issuing output.
                 let acks = shared.ingest_panel_updates(session, &fw.motor());
-                shared.sync_from_imu(session, io);
+                shared.sync_from_imu(session, &mut self.last_reading_ver, io);
                 if let Some((_, sample)) = bms_after {
                     session.bms_sample = Some(sample);
                 }
@@ -315,7 +317,7 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
             return None;
         }
         if let Some(sem) = shared.imu_signal.as_ref()
-            && !shared.has_pending_sample(self.last)
+            && !shared.has_pending_sample(self.last_reading_ver)
         {
             let _ = sem.wait_timeout(vescpkg_rs::TickDuration::from_ticks(15));
             if fw.threads().should_terminate() {

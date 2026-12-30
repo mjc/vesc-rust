@@ -58,11 +58,14 @@ impl SessionAccess for TestPackage<Keel> {
     fn with_state<R>(&self, read: impl FnOnce(&Session) -> R) -> R {
         let mut seed = channels::WorkerSeed::for_test();
         let mut token = NoSlowIo::new_for_test();
+        let mut last_reading_ver =
+            vescpkg_rs::SeqlockVersion::<channels::ImuReadingTag>::UNINITIALIZED;
         self.shared()
             .session
             .with_mut(&mut seed.session, |session| {
                 let acks = self.shared().ingest_panel_updates(session, &NoopOutput);
-                self.shared().sync_from_imu(session, &mut token);
+                self.shared()
+                    .sync_from_imu(session, &mut last_reading_ver, &mut token);
                 self.shared().sync_mirrors(session, &mut seed.mirrors, acks);
                 read(session)
             })
@@ -72,11 +75,14 @@ impl SessionAccess for TestPackage<Keel> {
     fn with_state_mut<R>(&self, edit: impl FnOnce(&mut Session) -> R) -> R {
         let mut seed = channels::WorkerSeed::for_test();
         let mut token = NoSlowIo::new_for_test();
+        let mut last_reading_ver =
+            vescpkg_rs::SeqlockVersion::<channels::ImuReadingTag>::UNINITIALIZED;
         self.shared()
             .session
             .with_mut(&mut seed.session, |session| {
                 let acks = self.shared().ingest_panel_updates(session, &NoopOutput);
-                self.shared().sync_from_imu(session, &mut token);
+                self.shared()
+                    .sync_from_imu(session, &mut last_reading_ver, &mut token);
                 let result = edit(session);
                 if !session.trace_actions.is_empty() {
                     self.shared().try_drain_trace_events(session, &mut token);

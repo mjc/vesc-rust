@@ -14,7 +14,6 @@ use crate::protocol::{
 };
 use vescpkg_rs::{AppDataReply, FirmwareMotorTelemetry};
 
-use core::sync::atomic::{AtomicU32, Ordering};
 use refloat_protocol::{
     LCM_POLL_APP_HEADER, LcmDeviceInfo, LcmGetBattery, LcmPollTelemetry, LightsStatus,
     MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH,
@@ -91,46 +90,13 @@ impl LcmSyncSnapshot {
     }
 }
 
-/// Wait-free atomic cell holding a packed [`LcmSyncSnapshot`].
-#[derive(Default)]
-#[repr(transparent)]
-pub(in crate::package) struct LcmSyncWord(AtomicU32);
-
-impl LcmSyncWord {
-    /// Create a zero-initialized LCM sync word.
-    #[inline]
-    #[must_use]
-    pub(in crate::package) const fn new() -> Self {
-        Self(AtomicU32::new(0))
+impl vescpkg_rs::PackU32 for LcmSyncSnapshot {
+    fn pack_u32(self) -> u32 {
+        self.pack()
     }
 
-    /// Create an LCM sync word initialized with `snapshot`.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(in crate::package) const fn from_snapshot(snapshot: LcmSyncSnapshot) -> Self {
-        Self(AtomicU32::new(snapshot.pack()))
-    }
-
-    /// Publish a new snapshot with release ordering.
-    #[inline]
-    pub(in crate::package) fn store(&self, snapshot: LcmSyncSnapshot) {
-        self.0.store(snapshot.pack(), Ordering::Release);
-    }
-
-    /// Read the latest snapshot with acquire ordering.
-    #[inline]
-    #[must_use]
-    pub(in crate::package) fn load(&self) -> LcmSyncSnapshot {
-        LcmSyncSnapshot::unpack(self.0.load(Ordering::Acquire))
-    }
-
-    /// Read the raw packed `u32` with acquire ordering.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(in crate::package) fn raw(&self) -> u32 {
-        self.0.load(Ordering::Acquire)
+    fn unpack_u32(bits: u32) -> Self {
+        Self::unpack(bits)
     }
 }
 
@@ -138,7 +104,7 @@ fn brightness_from_ratio_clamped(ratio: f32) -> u8 {
     crate::protocol::saturating_trunc_f32_to_u8((ratio * 100.0).clamp(0.0, 100.0)).min(100)
 }
 
-pub(in crate::package) fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
+fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
     // The ARM build retains a panic path for variable-length copy_from_slice.
     for (slot, &byte) in dst.iter_mut().zip(src) {
         *slot = byte;
@@ -170,8 +136,7 @@ pub(super) fn configured_brightness(
 pub(in crate::package) struct LcmState {
     brightness: [u8; 3],
     name: [u8; MAX_LCM_NAME_LENGTH],
-    payload: [u8; MAX_LCM_PAYLOAD_LENGTH],
-    payload_len: u8,
+    payload: vescpkg_rs::InlineBytes<MAX_LCM_PAYLOAD_LENGTH>,
 }
 
 impl Default for LcmState {
@@ -188,8 +153,7 @@ impl LcmState {
         Self {
             brightness: [0; 3],
             name: [0; MAX_LCM_NAME_LENGTH],
-            payload: [0; MAX_LCM_PAYLOAD_LENGTH],
-            payload_len: 0,
+            payload: vescpkg_rs::InlineBytes::EMPTY,
         }
     }
 
@@ -270,8 +234,7 @@ impl LcmState {
             ),
         }
         .with_brightness(self.brightness);
-        let payload_len = usize::from(self.payload_len).min(MAX_LCM_PAYLOAD_LENGTH);
-        let relay = self.payload.get(..payload_len).unwrap_or(&[]);
+        let relay = self.payload.as_slice();
         let total_len = header.len().saturating_add(relay.len());
         let written = reply
             .write_with_scratch(|scratch| {
@@ -286,7 +249,7 @@ impl LcmState {
                 Ok(total_len)
             })
             .is_ok();
-        self.payload_len = 0;
+        self.payload.clear();
         written
     }
 
@@ -302,7 +265,7 @@ impl LcmState {
             return;
         };
         self.brightness = [*b0, *b1, *b2].map(|value| value.min(100));
-        self.payload_len = u8::try_from(copy_prefix(&mut self.payload, extra)).unwrap_or(0);
+        self.payload.set_prefix(extra);
     }
 }
 

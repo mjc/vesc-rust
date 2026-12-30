@@ -87,8 +87,8 @@ pub struct Keel;
 pub struct Panel {
     pub(crate) lcm_name: [u8; 20],
     pub(crate) challenge: Option<SystemInstant>,
-    pub(crate) cmd_seq: u32,
-    pub(crate) stop_seq: u32,
+    pub(crate) cmd_seq: channels::PanelCmdSeq,
+    pub(crate) stop_seq: channels::PanelStopSeq,
     pub(crate) cmd_tx: vescpkg_rs::WriterPerm<channels::PanelCmdTag>,
 }
 
@@ -97,8 +97,8 @@ impl Panel {
         Self {
             lcm_name: [0; 20],
             challenge: None,
-            cmd_seq: 0,
-            stop_seq: 0,
+            cmd_seq: channels::PanelCmdSeq::ZERO,
+            stop_seq: channels::PanelStopSeq::ZERO,
             cmd_tx,
         }
     }
@@ -133,8 +133,8 @@ pub struct KeelShared {
         vescpkg_rs::Seqlock<channels::DiagnosticsSnapshot, channels::DiagnosticsTag>,
     pub(crate) panel_cmd:
         vescpkg_rs::Seqlock<channels::PanelCommandSnapshot, channels::PanelCmdTag>,
-    pub(crate) applied_panel_cmd_seq: core::sync::atomic::AtomicU32,
-    pub(crate) applied_panel_stop_seq: core::sync::atomic::AtomicU32,
+    pub(crate) applied_panel_cmd_seq: vescpkg_rs::AtomicPacked<channels::PanelCmdSeq>,
+    pub(crate) applied_panel_stop_seq: vescpkg_rs::AtomicPacked<channels::PanelStopSeq>,
     pub(crate) panel_access_busy: vescpkg_rs::AtomicFlag,
     pub(crate) pending_config: vescpkg_rs::ConfigMailbox<channels::PendingConfigSnapshot>,
     pub(crate) bms_latest: vescpkg_rs::ConfigMailbox<vescpkg_rs::BmsSample>,
@@ -208,10 +208,12 @@ impl KeelShared {
         (init, sample_channels, panel_cmd_tx, worker_seed)
     }
 
-    pub(crate) fn has_pending_sample(&self, consumed: u32) -> bool {
-        self.latest_reading
-            .read()
-            .is_some_and(|env| env.seq != consumed)
+    pub(crate) fn has_pending_sample(
+        &self,
+        last_ver: vescpkg_rs::SeqlockVersion<channels::ImuReadingTag>,
+    ) -> bool {
+        let version = self.latest_reading.version();
+        version.is_committed() && version != last_ver
     }
 
     pub(crate) fn record_bms_sample(&self, sample: vescpkg_rs::BmsSample) {
@@ -275,12 +277,10 @@ impl KeelShared {
             self.pending_config.mark_applied(seq);
         }
         if let Some(seq) = acks.panel_stop {
-            self.applied_panel_stop_seq
-                .store(seq, core::sync::atomic::Ordering::Release);
+            self.applied_panel_stop_seq.store(seq);
         }
         if let Some(seq) = acks.panel_cmd {
-            self.applied_panel_cmd_seq
-                .store(seq, core::sync::atomic::Ordering::Release);
+            self.applied_panel_cmd_seq.store(seq);
         }
     }
 
@@ -298,18 +298,14 @@ impl KeelShared {
         motor: &impl Output,
     ) -> channels::PendingAcks {
         let mut acks = channels::PendingAcks::default();
-        let applied_stop = self
-            .applied_panel_stop_seq
-            .load(core::sync::atomic::Ordering::Acquire);
-        let applied_cmd = self
-            .applied_panel_cmd_seq
-            .load(core::sync::atomic::Ordering::Acquire);
+        let applied_stop = self.applied_panel_stop_seq.load();
+        let applied_cmd = self.applied_panel_cmd_seq.load();
         if let Some(cmd) = self.panel_cmd.read() {
-            if cmd.stop_seq != 0 && cmd.stop_seq != applied_stop {
+            if cmd.stop_seq != channels::PanelStopSeq::ZERO && cmd.stop_seq != applied_stop {
                 session.stop_from_panel(motor, cmd.released_motor);
                 acks.panel_stop = Some(cmd.stop_seq);
             }
-            if cmd.seq != 0 && cmd.seq != applied_cmd {
+            if cmd.seq != channels::PanelCmdSeq::ZERO && cmd.seq != applied_cmd {
                 let arm_mode = match cmd.kind {
                     channels::PANEL_CMD_ARM_HANDTEST => Some(ArmedMode::Handtest),
                     channels::PANEL_CMD_ARM_RIDE => Some(ArmedMode::Ride),
@@ -386,6 +382,7 @@ impl KeelShared {
     pub(crate) fn sync_from_imu(
         &self,
         session: &mut Session,
+        last_reading_ver: &mut vescpkg_rs::SeqlockVersion<channels::ImuReadingTag>,
         token: &mut impl vescpkg_rs::LockToken,
     ) {
         // Read wait-free trip first so safety stops never wait on shared.trace.
@@ -406,7 +403,7 @@ impl KeelShared {
         {
             session.timing.merge_callback(&cb_timing);
         }
-        if let Some(env) = self.latest_reading.read()
+        if let Some(env) = self.latest_reading.read_if_updated(last_reading_ver)
             && env.seq != session.sample_count()
         {
             let reading = env.to_reading();

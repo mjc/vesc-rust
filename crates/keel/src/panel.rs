@@ -7,7 +7,6 @@ use super::{
 };
 #[cfg(test)]
 use super::{Output, Session};
-use core::sync::atomic::Ordering;
 use keel_protocol::ConfigOpcode;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,11 +86,6 @@ pub(super) fn check_arm_safety(reading: &Reading, now: SystemInstant) -> bool {
         && reading.frame.sample.iq.abs() <= Current::from_amps(0.5)
 }
 
-fn next_nonzero_seq(seq: u32) -> u32 {
-    let next = seq.wrapping_add(1);
-    if next == 0 { 1 } else { next }
-}
-
 fn encode_config_reply(
     op: ConfigOpcode,
     accepted: bool,
@@ -150,8 +144,8 @@ impl Panel {
         shared: &KeelShared,
         tel: Option<&channels::TelemetrySnapshot>,
     ) -> EffectiveOverlay {
-        let applied_cmd = shared.applied_panel_cmd_seq.load(Ordering::Acquire);
-        if self.cmd_seq != 0
+        let applied_cmd = shared.applied_panel_cmd_seq.load();
+        if self.cmd_seq != channels::PanelCmdSeq::ZERO
             && self.cmd_seq != applied_cmd
             && let Some(cmd) = shared.panel_cmd.read()
         {
@@ -281,8 +275,9 @@ impl Panel {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn handle_stop(&mut self, shared: &KeelShared, fw: Firmware, now: SystemInstant) -> [u8; 64] {
         let tel = shared.telemetry_snapshot.read();
-        let applied_stop = shared.applied_panel_stop_seq.load(Ordering::Acquire);
-        let already_pending_stop = self.stop_seq != 0 && self.stop_seq != applied_stop;
+        let applied_stop = shared.applied_panel_stop_seq.load();
+        let already_pending_stop =
+            self.stop_seq != channels::PanelStopSeq::ZERO && self.stop_seq != applied_stop;
         let prev_released_motor = already_pending_stop
             && shared
                 .panel_cmd
@@ -298,8 +293,8 @@ impl Panel {
         }
         shared.panel_access_busy.clear();
         self.challenge = Some(now);
-        self.cmd_seq = next_nonzero_seq(self.cmd_seq);
-        self.stop_seq = next_nonzero_seq(self.stop_seq);
+        self.cmd_seq = self.cmd_seq.next();
+        self.stop_seq = self.stop_seq.next();
         let cmd = channels::PanelCommandSnapshot {
             seq: self.cmd_seq,
             stop_seq: self.stop_seq,
@@ -346,7 +341,7 @@ impl Panel {
                 .as_ref()
                 .is_some_and(|reading| check_arm_safety(reading, now));
         if valid {
-            self.cmd_seq = next_nonzero_seq(self.cmd_seq);
+            self.cmd_seq = self.cmd_seq.next();
             let kind = match mode {
                 ArmedMode::Handtest => channels::PANEL_CMD_ARM_HANDTEST,
                 ArmedMode::Ride => channels::PANEL_CMD_ARM_RIDE,

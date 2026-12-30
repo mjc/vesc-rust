@@ -334,6 +334,11 @@ pub(in crate::package) fn dummy_start_tokens() -> super::state::FloatOutBoyStart
             main_state: vescpkg_rs::OwnerCell::<(), super::state::MainStateTag>::new_pair(()).1,
             tx: super::state::MainPublishPerms {
                 tx: vescpkg_rs::Seqlock::<u32, super::state::MainWriterTag>::new_pair(0).1,
+                cfg_tx: vescpkg_rs::Seqlock::<u32, super::imu_callback::ImuCfgTag>::new_pair(0).1,
+                events_tx: vescpkg_rs::Seqlock::<u32, super::imu_callback::ImuEventsTag>::new_pair(
+                    0,
+                )
+                .1,
                 rx: vescpkg_rs::SpscQueue::<
                     u8,
                     1,

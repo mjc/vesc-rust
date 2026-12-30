@@ -20,6 +20,12 @@ use vescpkg_rs::{
     SystemInstant, VescSeconds, WireByte, WriterPerm,
 };
 
+/// Distinct causality domain for Main-published IMU configuration snapshots.
+pub(in crate::package) struct ImuCfgTag;
+
+/// Distinct causality domain for Main-published IMU event snapshots.
+pub(in crate::package) struct ImuEventsTag;
+
 /// Zero-sized capability tag for the IMU -> Main telemetry seqlock.
 pub(in crate::package) struct ImuToMainTag;
 
@@ -106,8 +112,8 @@ pub(in crate::package) enum ImuCheckState {
 /// Fast per-tick control snapshot published from Main to IMU.
 #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct MainToImuFast {
-    pub(in crate::package) cfg_gen: u32,
-    pub(in crate::package) events_gen: u32,
+    pub(in crate::package) cfg_ver: vescpkg_rs::SeqlockVersion<ImuCfgTag>,
+    pub(in crate::package) events_ver: vescpkg_rs::SeqlockVersion<ImuEventsTag>,
     pub(in crate::package) brake_current: MotorCurrent,
     pub(in crate::package) setpoint_board: Angle,
     pub(in crate::package) setpoint_brake_tilt: Angle,
@@ -126,8 +132,8 @@ pub(in crate::package) struct MainToImuFast {
 impl MainToImuFast {
     fn empty_staging() -> Self {
         Self {
-            cfg_gen: 0,
-            events_gen: 0,
+            cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             brake_current: MotorCurrent::ZERO,
             setpoint_board: Angle::ZERO,
             setpoint_brake_tilt: Angle::ZERO,
@@ -148,8 +154,8 @@ impl MainToImuFast {
 impl Default for MainToImuFast {
     fn default() -> Self {
         Self {
-            cfg_gen: 0,
-            events_gen: 0,
+            cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             brake_current: DEFAULT_BRAKE_CURRENT,
             setpoint_board: Angle::ZERO,
             setpoint_brake_tilt: Angle::ZERO,
@@ -187,13 +193,6 @@ impl Default for MainToImuConfigPayload {
     }
 }
 
-/// Slow config snapshot published from Main to IMU with its generation tag.
-#[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
-pub(in crate::package) struct MainToImuConfig {
-    pub(in crate::package) cfg_gen: u32,
-    pub(in crate::package) payload: MainToImuConfigPayload,
-}
-
 /// Epoch, tone, and orientation events payload compared across Main ticks.
 #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct MainToImuEventsPayload {
@@ -228,13 +227,6 @@ impl Default for MainToImuEventsPayload {
             imu_check_now: SystemInstant::from_ticks(0),
         }
     }
-}
-
-/// Slow events snapshot published from Main to IMU with its generation tag.
-#[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
-pub(in crate::package) struct MainToImuEvents {
-    pub(in crate::package) events_gen: u32,
-    pub(in crate::package) payload: MainToImuEventsPayload,
 }
 
 /// Complete telemetry snapshot published from the 1 kHz IMU callback to Main/AppData.
@@ -583,10 +575,10 @@ impl ImuCore {
 pub struct FloatOutBoyImuRead {
     core: ImuCore,
     staging_fast: MainToImuFast,
-    staging_events: MainToImuEvents,
+    staging_events: MainToImuEventsPayload,
     last_control_seq: u32,
-    last_cfg_gen: u32,
-    last_events_gen: u32,
+    last_cfg_ver: vescpkg_rs::SeqlockVersion<ImuCfgTag>,
+    last_events_ver: vescpkg_rs::SeqlockVersion<ImuEventsTag>,
     imu_tx: WriterPerm<ImuToMainTag>,
     recorder_tx: ProducerPerm<RecorderProdTag>,
 }
@@ -598,10 +590,10 @@ impl FloatOutBoyImuRead {
         vescpkg_rs::init_in_place!(FloatOutBoyImuRead {
             core: ImuCore::default_in_place(),
             staging_fast: MainToImuFast::empty_staging(),
-            staging_events: MainToImuEvents::default(),
+            staging_events: MainToImuEventsPayload::default(),
             last_control_seq: u32::MAX,
-            last_cfg_gen: u32::MAX,
-            last_events_gen: u32::MAX,
+            last_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            last_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
             recorder_tx: perms.recorder_tx,
         })
@@ -612,10 +604,10 @@ impl FloatOutBoyImuRead {
         Self {
             core: ImuCore::new(),
             staging_fast: MainToImuFast::empty_staging(),
-            staging_events: MainToImuEvents::default(),
+            staging_events: MainToImuEventsPayload::default(),
             last_control_seq: u32::MAX,
-            last_cfg_gen: u32::MAX,
-            last_events_gen: u32::MAX,
+            last_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            last_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
             recorder_tx: perms.recorder_tx,
         }
@@ -640,27 +632,22 @@ impl FloatOutBoyImuRead {
     fn read_matching_events_into_staging(
         &mut self,
         shared: &FloatOutBoyShared,
-        expected_gen: u32,
+        expected_ver: vescpkg_rs::SeqlockVersion<ImuEventsTag>,
     ) -> bool {
         shared
             .main_to_imu_events
-            .try_read_into(&mut self.staging_events)
-            && self.staging_events.events_gen == expected_gen
+            .try_read_into_at_version(expected_ver, &mut self.staging_events)
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn try_apply_matching_cfg(&mut self, shared: &FloatOutBoyShared, expected_gen: u32) -> bool {
+    fn try_apply_matching_cfg(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        expected_ver: vescpkg_rs::SeqlockVersion<ImuCfgTag>,
+    ) -> bool {
         shared
             .main_to_imu_cfg
-            .try_read_with(|cfg| {
-                if cfg.cfg_gen == expected_gen {
-                    self.core.last_control.cfg = cfg.payload;
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
+            .try_read_into_at_version(expected_ver, &mut self.core.last_control.cfg)
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -672,21 +659,21 @@ impl FloatOutBoyImuRead {
         if !self.read_fast_into_staging(shared) {
             return false;
         }
-        let cfg_gen = self.staging_fast.cfg_gen;
-        let events_gen = self.staging_fast.events_gen;
-        let events_changed = events_gen != self.last_events_gen;
-        if events_changed && !self.read_matching_events_into_staging(shared, events_gen) {
+        let cfg_ver = self.staging_fast.cfg_ver;
+        let events_ver = self.staging_fast.events_ver;
+        let events_changed = events_ver != self.last_events_ver;
+        if events_changed && !self.read_matching_events_into_staging(shared, events_ver) {
             return false;
         }
-        if cfg_gen != self.last_cfg_gen && !self.try_apply_matching_cfg(shared, cfg_gen) {
+        if cfg_ver != self.last_cfg_ver && !self.try_apply_matching_cfg(shared, cfg_ver) {
             return false;
         }
         if events_changed {
-            self.core.last_control.events = self.staging_events.payload;
+            self.core.last_control.events = self.staging_events;
         }
         self.core.last_control.fast = self.staging_fast;
-        self.last_cfg_gen = cfg_gen;
-        self.last_events_gen = events_gen;
+        self.last_cfg_ver = cfg_ver;
+        self.last_events_ver = events_ver;
         self.last_control_seq = seq;
         true
     }
