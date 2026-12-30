@@ -462,11 +462,14 @@ pub unsafe fn dispatch_app_data_for_package<P: crate::VescPackage>(
     };
     let _ = crate::runtime::with_package_app_data::<P, _>(
         header,
-        |shared, app_data, storage, _header| {
+        |shared, app_data, storage, header| {
             #[cfg(target_arch = "arm")]
-            let leases = Some(&_header.gpio_leases);
+            let leases = Some(&header.gpio_leases);
             #[cfg(not(target_arch = "arm"))]
-            let leases = None;
+            let leases = {
+                let _ = header;
+                None
+            };
             let fw = crate::Firmware::from_gpio_leases(leases);
             let mut io = crate::FirmwareEffects::new_with_gpio_leases(leases);
             let staged = {

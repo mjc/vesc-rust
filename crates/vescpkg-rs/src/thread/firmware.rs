@@ -283,9 +283,7 @@ unsafe fn free_worker_launch<S>(pointer: NonNull<WorkerLaunchBox<S>>) {
 
 #[cfg(all(not(test), target_arch = "arm"))]
 const fn worker_working_area_u32(bytes: usize) -> u32 {
-    assert!(bytes <= 4_294_967_295);
-    let bytes = bytes.to_le_bytes();
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    u32::from_le_bytes(bytes.to_le_bytes())
 }
 
 /// Firmware ABI trampoline for a package worker.

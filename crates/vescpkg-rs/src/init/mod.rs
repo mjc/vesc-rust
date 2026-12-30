@@ -476,8 +476,8 @@ impl<P: VescPackage> Drop for PayloadInit<'_, P> {
 /// Startup context passed to [`VescPackage::start`].
 ///
 /// Holds an immutable borrow of `P::Shared`, firmware capabilities and effects,
-/// the spawned [`crate::thread::ThreadGroup`], and stack-local startup flags
-/// that consume zero bytes in the retained runtime tombstone header.
+/// the spawned worker thread group, and stack-local startup flags that consume
+/// zero bytes in the retained runtime tombstone header.
 pub struct PackageStartContext<'a, P: VescPackage> {
     info: *mut crate::LoaderInfo,
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
@@ -1281,8 +1281,10 @@ pub unsafe fn run_package_init<P: VescPackage>(
         };
 
         #[cfg(target_arch = "arm")]
-        let Some(header_nn) = (unsafe {
-            crate::runtime::alloc_firmware_header_with(ffi::malloc, payload_ptr.cast())
+        let Some(header_nn) = ({
+            // SAFETY: `ffi::malloc` is the firmware allocator slot and
+            // `payload_ptr` is the fully initialized, unpublished runtime payload.
+            unsafe { crate::runtime::alloc_firmware_header_with(ffi::malloc, payload_ptr.cast()) }
         }) else {
             // SAFETY: all fields of `payload_uninit_ptr` are initialized and unpublished.
             unsafe { crate::runtime::drop_and_free_payload::<P>(payload_uninit_ptr) };

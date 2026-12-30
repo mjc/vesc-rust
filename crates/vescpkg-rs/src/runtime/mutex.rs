@@ -10,9 +10,9 @@ use super::yield_wait;
 ///
 /// All callers execute in `ChibiOS` thread context (`init`/`stop` on the
 /// `LispBM` loader thread, spawned `FirmwareThread`s, `AppDataHandler` and
-/// `StatefulCustomConfigCallback` on VESC comm threads, `ImuReadHandler` on
-/// VESC's `imu_read` thread, and `StatefulLbmExtension` on the `LispBM`
-/// evaluator thread) and release locks in strict closure-scoped LIFO order.
+/// `CustomConfigHandler` on VESC comm threads, `ImuReadHandler` on VESC's
+/// `imu_read` thread, and `LbmExtension` on the `LispBM` evaluator thread) and
+/// release locks in strict closure-scoped LIFO order.
 /// ISR-context callbacks such as `PwmCallbackHandler` are stateless and only
 /// read lock-free atomics in `CallbackFlags`.
 ///

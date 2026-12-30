@@ -100,7 +100,7 @@ pub fn derive_vesc_config(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Derive a safe, zero-`unsafe`, field-atomic [`SeqlockField`](::vescpkg_rs::SeqlockField)
+/// Derive a safe, zero-`unsafe`, field-atomic `vescpkg_rs::SeqlockField`
 /// implementation for structs and unit-only enums.
 ///
 /// Each leaf field is stored in its own real atomic (`AtomicU8`, `AtomicU16`,

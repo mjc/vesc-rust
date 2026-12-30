@@ -165,11 +165,14 @@ pub unsafe fn dispatch_custom_config_get_for_package<P: crate::VescPackage>(
     let Some(header) = crate::runtime::header_from_program_address_for::<P>(program) else {
         return 0;
     };
-    crate::runtime::with_package_shared::<P, _>(header, |shared, _header| {
+    crate::runtime::with_package_shared::<P, _>(header, |shared, header| {
         #[cfg(target_arch = "arm")]
-        let leases = Some(&_header.gpio_leases);
+        let leases = Some(&header.gpio_leases);
         #[cfg(not(target_arch = "arm"))]
-        let leases = None;
+        let leases = {
+            let _ = header;
+            None
+        };
         let fw = crate::Firmware::from_gpio_leases(leases);
         let mut lock = crate::sync::NoSlowIo::new();
         let written = <P::CustomConfig as CustomConfigHandler<P::Shared>>::write_current_config(
@@ -203,11 +206,14 @@ pub unsafe fn dispatch_custom_config_set_for_package<P: crate::VescPackage>(
     let Some(header) = crate::runtime::header_from_program_address_for::<P>(program) else {
         return false;
     };
-    crate::runtime::with_package_shared::<P, _>(header, |shared, _header| {
+    crate::runtime::with_package_shared::<P, _>(header, |shared, header| {
         #[cfg(target_arch = "arm")]
-        let leases = Some(&_header.gpio_leases);
+        let leases = Some(&header.gpio_leases);
         #[cfg(not(target_arch = "arm"))]
-        let leases = None;
+        let leases = {
+            let _ = header;
+            None
+        };
         let fw = crate::Firmware::from_gpio_leases(leases);
         let mut io = crate::FirmwareEffects::new_with_gpio_leases(leases);
         <P::CustomConfig as CustomConfigHandler<P::Shared>>::set_config(shared, bytes, &fw, &mut io)
