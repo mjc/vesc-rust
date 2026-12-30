@@ -2504,4 +2504,50 @@ mod tests {
             ..LcmStationaryThresholds::DEFAULT
         }));
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    proptest::proptest! {
+        #[test]
+        fn motor_sample_round_trips_and_enforces_stationary_state(
+            input_current_amps in -200.0_f32..=200.0_f32,
+            duty_ratio in -1.0_f32..=1.0_f32,
+            erpm in -50_000.0_f32..=50_000.0_f32,
+            input_volts in 0.1_f32..=150.0_f32,
+            fault_active in proptest::prelude::any::<bool>(),
+            fault_wire_code in proptest::prelude::any::<u8>(),
+            pad_id in 0_u8..=3_u8,
+        ) {
+            let footpad = FootpadState::from_wire_id(pad_id).expect("valid pad id");
+            let sample = LcmMotorSample {
+                input_current_amps,
+                duty_ratio,
+                erpm,
+                input_volts,
+                fault_active,
+                fault_wire_code,
+            };
+            let reply = sample
+                .try_to_poll_reply(footpad, LcmStationaryThresholds::DEFAULT)
+                .expect("finite in-range voltage produces reply");
+            let mut frame = [0_u8; MAX_LCM_POLL_FRAME];
+            let len = encode_lcm_poll_reply_frame_into(&reply, &mut frame).expect("encode frame");
+            let payload = vesc_protocol::parse_short_frame(&frame[..len]).expect("parse short frame");
+            let decoded = decode_lcm_poll_payload(payload).expect("decode poll payload");
+            proptest::prop_assert_eq!(decoded, reply);
+
+            if let LcmPollReply::Active(inner) = decoded {
+                let expected_state = if sample.is_stationary(LcmStationaryThresholds::DEFAULT) {
+                    RefloatState::FaultStartup
+                } else {
+                    RefloatState::Startup
+                };
+                proptest::prop_assert_eq!(inner.flags().state, expected_state);
+                proptest::prop_assert_eq!(inner.flags().footpad, footpad);
+                proptest::prop_assert!(!inner.flags().handtest);
+                proptest::prop_assert_eq!(inner.fault(), sample.normalized_fault());
+            } else {
+                proptest::prop_assert!(false, "expected active poll reply");
+            }
+        }
+    }
 }

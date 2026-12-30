@@ -160,11 +160,11 @@ fn send_pulse(
     previous: Option<&Pulse>,
 ) -> Result<Pulse, FrameAborted> {
     let _masked = InterruptsMasked::new();
-    let rise = cycle_count();
     // An interrupt may have run after the gap check but before masking.
-    if previous.is_some_and(|pulse| rise.wrapping_sub(pulse.fall) > timing.max_low) {
+    if previous.is_some_and(|pulse| cycle_count().wrapping_sub(pulse.fall) > timing.max_low) {
         return Err(FrameAborted);
     }
+    let rise = cycle_count();
     line.high();
     while cycle_count().wrapping_sub(rise) < high_cycles {}
     line.low();

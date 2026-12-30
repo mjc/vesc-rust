@@ -27,6 +27,18 @@ pub const VALUES_SETUP_LCM_MASK: u32 = VALUES_SETUP_MASK_CURR_IN
 pub const VALUES_SETUP_LCM_PAYLOAD_LEN: usize = 20;
 /// Short UART frame length of a `COMM_GET_VALUES_SETUP_SELECTIVE` reply for [`VALUES_SETUP_LCM_MASK`] (`25` bytes).
 pub const VALUES_SETUP_LCM_FRAME_LEN: usize = VALUES_SETUP_LCM_PAYLOAD_LEN + SHORT_FRAME_OVERHEAD;
+/// `COMM_GET_VALUES_SETUP_SELECTIVE` request payload for [`VALUES_SETUP_LCM_MASK`] (`[51, 0, 1, 1, 0xb8]`).
+pub const VALUES_SETUP_LCM_REQUEST: [u8; 5] = {
+    let [m0, m1, m2, m3] = VALUES_SETUP_LCM_MASK.to_be_bytes();
+    [COMM_GET_VALUES_SETUP_SELECTIVE, m0, m1, m2, m3]
+};
+/// Pre-sealed short UART frame requesting [`VALUES_SETUP_LCM_MASK`] (`10` bytes).
+pub const VALUES_SETUP_LCM_REQUEST_FRAME: [u8; 10] = {
+    let [cmd, m0, m1, m2, m3] = VALUES_SETUP_LCM_REQUEST;
+    let mut frame = [0, 0, cmd, m0, m1, m2, m3, 0, 0, 0];
+    let _ = seal_short_frame(&mut frame);
+    frame
+};
 
 /// Normalize a firmware fault flag and wire code into a non-zero wire byte when active.
 #[inline]
@@ -855,5 +867,77 @@ mod tests {
         assert_eq!(normalize_fault_code(false, 3), 3);
         assert_eq!(normalize_fault_code(true, 0), 1);
         assert_eq!(normalize_fault_code(true, 5), 5);
+        assert_eq!(
+            parse_short_frame(&VALUES_SETUP_LCM_REQUEST_FRAME),
+            Some(VALUES_SETUP_LCM_REQUEST.as_slice())
+        );
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    proptest::proptest! {
+        #[test]
+        fn selective_values_lcm_round_trips_arbitrary_wire_fields(
+            input_centiamps in proptest::prelude::any::<i32>(),
+            duty_permille in proptest::prelude::any::<i16>(),
+            erpm in proptest::prelude::any::<i32>(),
+            decivolts in proptest::prelude::any::<u16>(),
+            battery_permille in proptest::prelude::any::<u16>(),
+            fault in proptest::prelude::any::<u8>(),
+        ) {
+            let reply = SelectiveValuesLcm {
+                input_centiamps,
+                duty_permille,
+                erpm,
+                decivolts,
+                battery_permille,
+                fault,
+            };
+            let payload = reply.encode();
+            let frame = reply.encode_frame();
+            proptest::prop_assert_eq!(
+                parse_short_frame(&frame),
+                Some(payload.as_slice())
+            );
+            proptest::prop_assert_eq!(payload[0], COMM_GET_VALUES_SETUP_SELECTIVE);
+            proptest::prop_assert_eq!(&payload[1..5], &VALUES_SETUP_LCM_MASK.to_be_bytes());
+            proptest::prop_assert_eq!(&payload[5..9], &input_centiamps.to_be_bytes());
+            proptest::prop_assert_eq!(&payload[9..11], &duty_permille.to_be_bytes());
+            proptest::prop_assert_eq!(&payload[11..15], &erpm.to_be_bytes());
+            proptest::prop_assert_eq!(&payload[15..17], &decivolts.to_be_bytes());
+            proptest::prop_assert_eq!(&payload[17..19], &battery_permille.to_be_bytes());
+            proptest::prop_assert_eq!(payload[19], fault);
+        }
+
+        #[test]
+        fn selective_values_lcm_normalizes_fault_and_battery_fraction(
+            input_current_amps in -500.0_f32..=500.0_f32,
+            duty_ratio in -2.0_f32..=2.0_f32,
+            erpm in -200_000.0_f32..=200_000.0_f32,
+            input_volts in 0.0_f32..=200.0_f32,
+            battery_fraction in -2.0_f32..=2.0_f32,
+            fault_active in proptest::prelude::any::<bool>(),
+            fault_wire_code in proptest::prelude::any::<u8>(),
+        ) {
+            let reply = SelectiveValuesLcm::try_from_telemetry_f32(
+                input_current_amps,
+                duty_ratio,
+                erpm,
+                input_volts,
+                battery_fraction,
+                fault_active,
+                fault_wire_code,
+            )
+            .expect("finite inputs succeed");
+            if (0.0_f32..=1.0_f32).contains(&battery_fraction) {
+                proptest::prop_assert!(reply.battery_permille <= 1_000);
+            } else {
+                proptest::prop_assert_eq!(reply.battery_permille, u16::MAX);
+            }
+            if fault_active {
+                proptest::prop_assert_ne!(reply.fault, 0);
+            } else {
+                proptest::prop_assert_eq!(reply.fault, fault_wire_code);
+            }
+        }
     }
 }

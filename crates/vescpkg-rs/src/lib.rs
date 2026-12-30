@@ -452,7 +452,8 @@ pub use init::{PackageStartContext, PackageStartError, PayloadInit, ServiceStatu
 pub use inline_bytes::InlineBytes;
 pub use motor::{
     DirectionalCurrentLimits, FirmwareMotorOutput, FirmwareMotorTelemetry, MotorCommandError,
-    MotorCommandSession, MotorReleaseOutcome, MotorSessionError, current_limit_saturation,
+    MotorCommandSession, MotorPollSnapshot, MotorReleaseOutcome, MotorSessionError,
+    current_limit_saturation,
 };
 pub use nvm::{Nvm, NvmCapacity, NvmEffects, NvmError, NvmOffset};
 #[cfg(feature = "alloc")]

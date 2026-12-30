@@ -218,6 +218,25 @@ fn battery_cell_count_from_firmware(raw_count: i32) -> Option<BatteryCellCount> 
         .and_then(|count| BatteryCellCount::try_new(count).ok())
 }
 
+/// Scalar snapshot of the live motor fields polled by VESC/LCM bridges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotorPollSnapshot {
+    /// Filtered battery/input current in amperes.
+    pub input_current_amps: f32,
+    /// Signed duty cycle ratio (`-1.0..=1.0`).
+    pub duty_ratio: f32,
+    /// Signed electrical speed in ERPM.
+    pub erpm: f32,
+    /// Filtered controller input voltage in volts.
+    pub input_volts: f32,
+    /// Estimated battery fraction (`0.0..=1.0`).
+    pub battery_fraction: f32,
+    /// Whether firmware reports an active motor fault.
+    pub fault_active: bool,
+    /// Raw firmware fault wire code (`0` when healthy or unspecified).
+    pub fault_wire_code: u8,
+}
+
 /// Concrete `Copy` handle for live firmware motor telemetry.
 #[derive(Debug, Clone, Copy)]
 pub struct FirmwareMotorTelemetry {
@@ -665,6 +684,21 @@ impl FirmwareMotorTelemetry {
         InputVoltage::new(Voltage::from_volts(unsafe {
             crate::ffi::mc_get_input_voltage_filtered()
         }))
+    }
+
+    /// Capture the scalar motor telemetry fields commonly encoded into VESC/LCM poll replies.
+    #[must_use]
+    pub fn poll_snapshot(&self) -> MotorPollSnapshot {
+        let (fault_active, fault_code) = self.firmware_fault().active_and_wire_code();
+        MotorPollSnapshot {
+            input_current_amps: self.battery_current().as_amps(),
+            duty_ratio: self.duty_cycle().as_ratio(),
+            erpm: self.electrical_speed().as_revolutions_per_minute(),
+            input_volts: self.input_voltage().as_volts(),
+            battery_fraction: self.battery_level().as_fraction(),
+            fault_active,
+            fault_wire_code: fault_code.wire_code(),
+        }
     }
 
     /// Return the relative motor tachometer with an explicit read/reset policy.

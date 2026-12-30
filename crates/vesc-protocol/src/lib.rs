@@ -143,3 +143,77 @@ impl core::fmt::Display for UnknownWireId {
 
 #[cfg(any(test, feature = "fmt"))]
 impl core::error::Error for UnknownWireId {}
+
+/// Non-zero wire image version (`1..=u32::MAX`).
+///
+/// Absent prior installed versions are represented as `Option<ImageVersion>` and
+/// encoded as `0` on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct ImageVersion(core::num::NonZeroU32);
+
+impl ImageVersion {
+    /// Wrap a validated [`core::num::NonZeroU32`].
+    #[inline]
+    #[must_use]
+    pub const fn new(version: core::num::NonZeroU32) -> Self {
+        Self(version)
+    }
+
+    /// Construct a version from a raw wire word, rejecting `0`.
+    #[inline]
+    #[must_use]
+    pub const fn try_new(raw: u32) -> Option<Self> {
+        match core::num::NonZeroU32::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Return the underlying non-zero `u32` version.
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// Return the little-endian wire encoding of this version.
+    #[inline]
+    #[must_use]
+    pub const fn to_le_bytes(self) -> [u8; 4] {
+        self.0.get().to_le_bytes()
+    }
+
+    /// Return the big-endian wire encoding of this version.
+    #[inline]
+    #[must_use]
+    pub const fn to_be_bytes(self) -> [u8; 4] {
+        self.0.get().to_be_bytes()
+    }
+
+    /// Serialize an optional version (`None` encodes as `0`).
+    #[inline]
+    #[must_use]
+    pub const fn option_to_raw(version: Option<Self>) -> u32 {
+        match version {
+            Some(v) => v.get(),
+            None => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImageVersion;
+
+    #[test]
+    fn image_version_rejects_zero_and_round_trips_bytes() {
+        assert_eq!(ImageVersion::try_new(0), None);
+        assert_eq!(ImageVersion::option_to_raw(None), 0);
+        let version = ImageVersion::try_new(0x0102_0304).expect("non-zero version");
+        assert_eq!(version.get(), 0x0102_0304);
+        assert_eq!(ImageVersion::option_to_raw(Some(version)), 0x0102_0304);
+        assert_eq!(version.to_le_bytes(), [0x04, 0x03, 0x02, 0x01]);
+        assert_eq!(version.to_be_bytes(), [0x01, 0x02, 0x03, 0x04]);
+    }
+}

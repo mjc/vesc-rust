@@ -704,4 +704,34 @@ mod tests {
             })
         );
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    proptest::proptest! {
+        #[test]
+        fn footpad_from_adc_matches_threshold_or_fails_closed(
+            adc1 in proptest::option::of(-10.0_f32..=10.0_f32),
+            adc2 in proptest::option::of(-10.0_f32..=10.0_f32),
+            threshold in -2.0_f32..=5.0_f32,
+        ) {
+            let expected = match (adc1, adc2) {
+                (Some(left), Some(right))
+                    if left.is_finite()
+                        && right.is_finite()
+                        && threshold.is_finite()
+                        && left >= 0.0
+                        && right >= 0.0
+                        && threshold >= 0.0 =>
+                {
+                    match (left >= threshold, right >= threshold) {
+                        (false, false) => FootpadState::None,
+                        (true, false) => FootpadState::Left,
+                        (false, true) => FootpadState::Right,
+                        (true, true) => FootpadState::Both,
+                    }
+                }
+                _ => FootpadState::Both,
+            };
+            proptest::prop_assert_eq!(FootpadState::from_adc(adc1, adc2, threshold), expected);
+        }
+    }
 }
