@@ -26,7 +26,7 @@ enum Command {
 struct LogArgs {
     /// Number of responses to capture.
     #[arg(long, default_value = "100")]
-    samples: u16,
+    samples: NonZeroU16,
     /// Delay between requests in milliseconds.
     #[arg(long, default_value = "100")]
     interval_ms: u16,
@@ -46,14 +46,12 @@ struct LogRequest {
 
 impl LogArgs {
     fn try_into_request(self) -> Result<LogRequest, FobError> {
-        let samples = NonZeroU16::new(self.samples)
-            .ok_or_else(|| FobError::invalid_input("--samples must be greater than zero"))?;
         let target = self
             .device
             .try_into_target()
             .map_err(FobError::DeviceTarget)?;
         Ok(LogRequest {
-            samples,
+            samples: self.samples,
             interval: Duration::from_millis(u64::from(self.interval_ms)),
             output: self.output,
             target,

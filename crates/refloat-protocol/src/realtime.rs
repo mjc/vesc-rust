@@ -52,12 +52,12 @@ use vesc_protocol::buffer::{
     decode_float16_bits, unit_fraction_f16_bits_to_percent, unit_fraction_f16_bits_to_permille,
     unit_fraction_f32_bits_to_percent, unit_fraction_f32_bits_to_permille,
 };
-use vesc_protocol::{BeReader, BeWriter, SHORT_FRAME_OVERHEAD, seal_short_frame};
+use vesc_protocol::{BeReader, SHORT_FRAME_OVERHEAD, seal_short_frame};
 
 use crate::state::StateFlags;
 use crate::{
-    COMM_CUSTOM_APP_DATA, Command, DecodeError, EncodeError, PACKAGE_ID, check_capacity,
-    decode_app_data_header, decode_vesc_payload_header, seal_frame_with_app_data,
+    COMM_CUSTOM_APP_DATA, Command, DecodeError, EncodeError, PACKAGE_ID, decode_app_data_header,
+    decode_vesc_payload_header, encode_fixed_app_data_into, encode_fixed_frame_into,
 };
 
 /// Exact byte length of a `COMMAND_REALTIME_DATA` app-data request (`[101, 33, ctrl, mask1(4), mask2(4)]`).
@@ -271,10 +271,7 @@ impl RealtimeRequest {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 11` without modifying `out`.
     pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        check_capacity(REALTIME_REQUEST_LEN, out.len())?;
-        let mut w = BeWriter::new(out);
-        let _ = w.write_bytes(&self.encode_app_data());
-        Ok(w.written())
+        encode_fixed_app_data_into(&self.encode_app_data(), out)
     }
 
     /// Encode as a sealed short VESC frame.
@@ -283,19 +280,7 @@ impl RealtimeRequest {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 17` without modifying `out`.
     pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let app_data_len = 1 + REALTIME_REQUEST_LEN;
-        let required = app_data_len + SHORT_FRAME_OVERHEAD;
-        check_capacity(required, out.len())?;
-        let Some(payload) = out.get_mut(2..2 + app_data_len) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let mut w = BeWriter::new(payload);
-        let _ = w.write_u8(COMM_CUSTOM_APP_DATA);
-        let _ = w.write_bytes(&self.encode_app_data());
-        seal_frame_with_app_data(out, app_data_len)
+        encode_fixed_frame_into(&self.encode_app_data(), out)
     }
 
     /// Decode the canonical 9-byte request body following `[101, 33]`, retaining unknown bits.

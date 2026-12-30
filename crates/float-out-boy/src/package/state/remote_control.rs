@@ -256,7 +256,9 @@ impl RemoteControlState {
         if normalized == 0.0 {
             self.move_target = match self.ownership {
                 RemoteInputOwnership::PhysicalMove { idle_epoch }
-                    if now.wrapping_duration_since(idle_epoch) <= REMOTE_MOVE_IDLE_TIMEOUT =>
+                    if now
+                        .checked_duration_since(idle_epoch)
+                        .is_none_or(|age| age <= REMOTE_MOVE_IDLE_TIMEOUT) =>
                 {
                     Some(Speed::ZERO)
                 }
@@ -268,7 +270,9 @@ impl RemoteControlState {
                 }
             };
         } else if maximum_move_speed > Speed::ZERO
-            && now.wrapping_duration_since(disengage_epoch) > move_grace.saturating_to_ticks()
+            && now
+                .checked_duration_since(disengage_epoch)
+                .is_some_and(|age| age > move_grace.saturating_to_ticks())
         {
             self.move_target = Some(remote_move_target(move_input, maximum_move_speed));
             self.ownership = RemoteInputOwnership::PhysicalMove { idle_epoch: now };

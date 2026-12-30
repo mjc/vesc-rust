@@ -313,6 +313,39 @@ pub(crate) const fn check_capacity(required: usize, out_len: usize) -> Result<()
     Ok(())
 }
 
+/// Copy a fixed-size `COMM_CUSTOM_APP_DATA` payload into `out`.
+#[inline]
+pub(crate) fn encode_fixed_app_data_into<const N: usize>(
+    app_data: &[u8; N],
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    check_capacity(N, out.len())?;
+    let mut w = vesc_protocol::BeWriter::new(out);
+    let _ = w.write_bytes(app_data);
+    Ok(w.written())
+}
+
+/// Write a fixed-size `COMM_CUSTOM_APP_DATA` payload into a sealed short VESC frame.
+#[inline]
+pub(crate) fn encode_fixed_frame_into<const N: usize>(
+    app_data: &[u8; N],
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    let app_data_len = 1_usize.saturating_add(N);
+    let required = app_data_len.saturating_add(vesc_protocol::SHORT_FRAME_OVERHEAD);
+    check_capacity(required, out.len())?;
+    let Some(payload) = out.get_mut(2..2_usize.saturating_add(app_data_len)) else {
+        return Err(EncodeError::BufferTooSmall {
+            required,
+            available: out.len(),
+        });
+    };
+    let mut w = vesc_protocol::BeWriter::new(payload);
+    let _ = w.write_u8(COMM_CUSTOM_APP_DATA);
+    let _ = w.write_bytes(app_data);
+    seal_frame_with_app_data(out, app_data_len)
+}
+
 /// Seal `app_data_len` bytes starting at `out[2..2 + app_data_len]` into a short VESC frame.
 #[inline]
 pub(crate) fn seal_frame_with_app_data(

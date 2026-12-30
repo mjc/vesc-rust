@@ -413,6 +413,38 @@ fn physical_move_uses_the_configured_strict_disengage_grace_boundary() {
 }
 
 #[test]
+fn physical_move_preceding_disengage_epoch_keeps_move_grace_across_rollover() {
+    for (now, disengage_epoch) in [(100, 105), (u32::MAX - 2, 5)] {
+        let mut remote_control = RemoteControlState::default();
+        remote_control.refresh_physical_input(PhysicalRemoteInput {
+            raw: Some(physical_input(1.0)),
+            now: SystemInstant::from_ticks(now),
+            disengage_epoch: SystemInstant::from_ticks(disengage_epoch),
+            deadband: Ratio::from_ratio_const(0.0),
+            inverted: false,
+            maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
+            move_grace: VescSeconds::from_seconds(2.0),
+        });
+        assert_eq!(remote_control.move_target, None);
+    }
+
+    let mut post_rollover = RemoteControlState::default();
+    post_rollover.refresh_physical_input(PhysicalRemoteInput {
+        raw: Some(physical_input(1.0)),
+        now: SystemInstant::from_ticks(25_000),
+        disengage_epoch: SystemInstant::from_ticks(u32::MAX - 2),
+        deadband: Ratio::from_ratio_const(0.0),
+        inverted: false,
+        maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
+        move_grace: VescSeconds::from_seconds(2.0),
+    });
+    assert_eq!(
+        post_rollover.move_target,
+        Some(Speed::from_kilometers_per_hour(5.0))
+    );
+}
+
+#[test]
 fn command_priority_timeout_uses_wrapping_system_ticks() {
     let mut remote_control = RemoteControlState::default();
     let command_time = SystemInstant::from_ticks(u32::MAX - 1_000);

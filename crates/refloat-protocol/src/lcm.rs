@@ -31,6 +31,7 @@ pub const LCM_LIGHT_INFO_APP_HEADER: [u8; 2] = [PACKAGE_ID, Command::LcmLightInf
 /// Three-byte VESC custom app-data prefix for `COMMAND_LCM_LIGHT_INFO` (`[36, 101, 25]`).
 pub const LCM_LIGHT_INFO_HEADER: [u8; 3] =
     [COMM_CUSTOM_APP_DATA, PACKAGE_ID, Command::LcmLightInfo.id()];
+const LCM_LIGHT_CTRL_APP_HEADER: [u8; 2] = [PACKAGE_ID, Command::LcmLightCtrl.id()];
 /// ESC callback header and complete disabled device-info reply (`[101, 27]`).
 pub const LCM_DEVICE_INFO_APP_HEADER: [u8; 2] = [PACKAGE_ID, Command::LcmDeviceInfo.id()];
 /// Three-byte VESC custom app-data prefix for `COMMAND_LCM_DEVICE_INFO` (`[36, 101, 27]`).
@@ -1234,19 +1235,12 @@ impl<'a> LcmLightCtrl<'a> {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
     pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let required = self.encoded_body_len().saturating_add(2);
-        check_capacity(required, out.len())?;
-        let mut w = BeWriter::new(out);
-        let _ = w.write_u8(PACKAGE_ID);
-        let _ = w.write_u8(Command::LcmLightCtrl.id());
-        let Some(rest) = out.get_mut(2..required) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let written = self.encode_body_into(rest)?;
-        Ok(written.saturating_add(2))
+        encode_app_data_from_body(
+            LCM_LIGHT_CTRL_APP_HEADER,
+            self.encoded_body_len(),
+            out,
+            |body| self.encode_body_into(body),
+        )
     }
 
     /// Encode as a sealed short VESC frame into `out`.
@@ -1255,26 +1249,15 @@ impl<'a> LcmLightCtrl<'a> {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] without modifying `out`.
     pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let app_data_len = self.encoded_body_len().saturating_add(3);
-        let required = SHORT_FRAME_OVERHEAD.saturating_add(app_data_len);
-        check_capacity(required, out.len())?;
-        let Some(payload) = out.get_mut(2..required.saturating_sub(3)) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        if let Some(first) = payload.first_mut() {
-            *first = COMM_CUSTOM_APP_DATA;
-        }
-        let Some(app_data) = payload.get_mut(1..) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let _ = self.encode_app_data_into(app_data)?;
-        seal_frame_with_app_data(out, app_data_len)
+        let app_data_len = LCM_LIGHT_CTRL_APP_HEADER
+            .len()
+            .saturating_add(self.encoded_body_len());
+        let vesc_len = app_data_len.saturating_add(1);
+        encode_frame_from_vesc_payload(vesc_len, out, |payload| {
+            encode_vesc_payload_from_app_data(app_data_len, payload, |app_data| {
+                self.encode_app_data_into(app_data)
+            })
+        })
     }
 
     /// Decode the bytes following `[101, 26]` (`lcm_light_ctrl_request`).

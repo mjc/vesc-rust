@@ -23,32 +23,17 @@ use vesc_protocol::buffer::saturating_round_f32_to_i16;
 const POLL_RESPONSE_CAPACITY: usize =
     LcmPollTelemetry::WITH_BRIGHTNESS_LEN + MAX_LCM_PAYLOAD_LENGTH;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) struct Brightness(Percent);
-
-impl Brightness {
-    const ZERO: Self = Self(Percent::MIN);
-
-    const fn from_percent_clamped(percent: u8) -> Self {
-        match Percent::try_new(percent) {
-            Some(value) => Self(value),
-            None => Self(Percent::MAX),
-        }
+const fn percent_from_u8_clamped(percent: u8) -> Percent {
+    match Percent::try_new(percent) {
+        Some(value) => value,
+        None => Percent::MAX,
     }
+}
 
-    fn from_ratio_clamped(ratio: f32) -> Self {
-        Self::from_percent_clamped(crate::protocol::saturating_trunc_f32_to_u8(
-            (ratio * 100.0).clamp(0.0, 100.0),
-        ))
-    }
-
-    const fn as_percent(self) -> u8 {
-        self.0.get()
-    }
-
-    const fn into_percent(self) -> Percent {
-        self.0
-    }
+fn percent_from_ratio_clamped(ratio: f32) -> Percent {
+    percent_from_u8_clamped(crate::protocol::saturating_trunc_f32_to_u8(
+        (ratio * 100.0).clamp(0.0, 100.0),
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,13 +61,6 @@ impl LcmPayload {
     }
 }
 
-fn nul_terminated_prefix(bytes: &[u8]) -> &[u8] {
-    bytes
-        .split_inclusive(|byte| *byte == 0)
-        .next()
-        .unwrap_or_default()
-}
-
 fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
     // The ARM build retains a panic path for variable-length copy_from_slice.
     for (slot, &byte) in dst.iter_mut().zip(src) {
@@ -94,9 +72,9 @@ fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
 fn configured_brightness(
     config: &crate::config::FloatOutBoyConfigImage,
     status: crate::leds::FloatOutBoyLedRuntimeStatus,
-) -> [Brightness; 3] {
+) -> [Percent; 3] {
     if !status.enabled {
-        return [Brightness::ZERO; 3];
+        return [Percent::MIN; 3];
     }
 
     let front = config.front_brightness();
@@ -108,12 +86,12 @@ fn configured_brightness(
     } else {
         (front, config.status_brightness_off())
     };
-    [active, front, status].map(|ratio| Brightness::from_ratio_clamped(ratio.as_ratio()))
+    [active, front, status].map(|ratio| percent_from_ratio_clamped(ratio.as_ratio()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LcmState {
-    brightness: [Brightness; 3],
+    brightness: [Percent; 3],
     name: [u8; MAX_LCM_NAME_LENGTH],
     payload: LcmPayload,
 }
@@ -130,7 +108,7 @@ impl LcmState {
     #[inline(never)]
     pub(super) fn new() -> Self {
         Self {
-            brightness: [Brightness::ZERO; 3],
+            brightness: [Percent::MIN; 3],
             name: [0; MAX_LCM_NAME_LENGTH],
             payload: LcmPayload::EMPTY,
         }
@@ -152,7 +130,7 @@ impl LcmState {
         }
 
         self.name.fill(0);
-        let payload = nul_terminated_prefix(payload);
+        let payload = LcmDeviceInfo::decode(payload).name_bytes;
         if let Some(dst) = self.name.get_mut(..MAX_LCM_NAME_LENGTH - 1) {
             let _ = copy_prefix(dst, payload);
         }
@@ -163,7 +141,7 @@ impl LcmState {
             return;
         };
 
-        self.brightness = [*b0, *b1, *b2].map(Brightness::from_percent_clamped);
+        self.brightness = [*b0, *b1, *b2].map(percent_from_u8_clamped);
         self.payload.replace(extra);
     }
 }
@@ -173,7 +151,7 @@ pub(in crate::package) enum LcmPollSnapshot {
     Disabled,
     Enabled {
         lights_off_when_lifted: bool,
-        brightness: [Brightness; 3],
+        brightness: [Percent; 3],
         payload: LcmPayload,
         ride_state: FloatOutBoyRideState,
         footpad_state: FloatOutBoyFootpadState,
@@ -236,7 +214,7 @@ impl LcmPollSnapshot {
                 telemetry.input_voltage().voltage().as_volts() * 10.0,
             ),
         };
-        packet.extend(&header.with_brightness(brightness.map(Brightness::as_percent)));
+        packet.extend(&header.with_brightness(brightness.map(Percent::get)));
         packet.extend(payload.as_slice());
         packet
     }
@@ -252,11 +230,7 @@ pub(in crate::package) fn light_info(
         if state.external_leds_enabled() {
             let [riding, idle, status] = state.lcm.brightness;
             LcmLightInfo::External {
-                brightness: LcmBrightness::new(
-                    riding.into_percent(),
-                    idle.into_percent(),
-                    status.into_percent(),
-                ),
+                brightness: LcmBrightness::new(riding, idle, status),
             }
         } else {
             LcmLightInfo::Disabled
