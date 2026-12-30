@@ -1,20 +1,24 @@
 #![cfg(feature = "test-support")]
-//! End-to-end package testing support for registered firmware callbacks and workers.
+//! End-to-end package testing for declarative packages, callbacks and workers.
 
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use core::time::Duration;
 
-use vescpkg_rs::test_support::FirmwareTest;
+use vescpkg_rs::sync::{NoSlowIo, PackageMutex};
+use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
 use vescpkg_rs::{
-    AngularVelocity, AppDataHandler, AppDataPacket, AppDataReply, ConfigBytes, ConfigXml,
-    DigitalOutputLevel, DigitalPin, ExtensionDescriptor, FirmwareDataRecorderBuffer,
-    FirmwareSemaphore, FocAudio, ImuAcceleration, ImuAccelerationX, ImuAccelerationY,
-    ImuAccelerationZ, ImuAngularRate, ImuAngularRatePitch, ImuAngularRateRoll, ImuAngularRateYaw,
-    ImuMagneticField, ImuMagneticFieldX, ImuMagneticFieldY, ImuMagneticFieldZ, ImuReadHandler,
-    ImuReadSample, InitializedPlot, LispArgs, LispValue, PackageStart, PackageStartError,
-    PlotError, ServiceStatus, ShutdownInhibit, StatefulCallbackContext,
-    StatefulCustomConfigCallback, StatefulLbmExtension, StatefulPackageStart, ThreadContext,
-    VescIfPresence, VescPackage, VescSeconds, Worker,
+    AngularVelocity, AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyBuffer, ConfigXml,
+    CustomConfigHandler, DigitalOutputLevel, DigitalPin, Firmware, FirmwareEffects,
+    ImuAcceleration, ImuAccelerationX, ImuAccelerationY, ImuAccelerationZ, ImuAngularRate,
+    ImuAngularRatePitch, ImuAngularRateRoll, ImuAngularRateYaw, ImuMagneticField,
+    ImuMagneticFieldX, ImuMagneticFieldY, ImuMagneticFieldZ, ImuReadHandler, ImuReadSample,
+    LbmExtension, LispArgs, LispValue, NoAppDataReply, PackageStartContext, PackageStartError,
+    PackageStopDisposition, PayloadInit, VescIfPresence, VescPackage, VescSeconds, Worker,
 };
+
+fn locked<T: Copy>(mutex: &PackageMutex<T>) -> T {
+    mutex.with_lock(&mut NoSlowIo::new_for_test(), |value| *value)
+}
 
 #[test]
 fn advance_us_accumulates_fractional_ticks_and_wraps_both_clocks() {
@@ -71,53 +75,98 @@ fn firmware_test_observes_and_clears_digital_gpio_writes() {
     assert_eq!(fw.last_digital_write(), None);
 }
 
-struct QuietState;
-struct QuietPackage;
-impl VescPackage for QuietPackage {
-    type State = QuietState;
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        start.install_runtime_state(QuietState)
-    }
-}
-vescpkg_rs::vesc_package!(QuietPackage, state = QuietState, library);
+mod quiet {
+    use super::*;
 
-struct UnspawnedWorker;
-impl Worker for UnspawnedWorker {
-    type State = QuietState;
-    fn start(_ctx: &mut ThreadContext<Self::State>) -> Option<Self> {
+    pub struct QuietShared;
+
+    pub struct QuietPackage;
+
+    impl VescPackage for QuietPackage {
+        type Shared = QuietShared;
+        type Imu = ();
+        type AppData = ();
+        type AppDataReply = NoAppDataReply;
+        type CustomConfig = ();
+        type StartTokens = ();
+
+        fn init_payload(
+            payload: &mut PayloadInit<'_, Self>,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Result<(), PackageStartError> {
+            payload.write_shared(QuietShared);
+            Ok(())
+        }
+
+        fn start(
+            _ctx: &mut PackageStartContext<'_, Self>,
+            (): (),
+        ) -> Result<(), PackageStartError> {
+            Ok(())
+        }
+    }
+
+    vescpkg_rs::vesc_package!(QuietPackage, library);
+}
+
+struct ZeroDelayWorker;
+impl Worker<quiet::QuietShared> for ZeroDelayWorker {
+    type Seed = ();
+
+    fn start(
+        _shared: &quiet::QuietShared,
+        (): (),
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Self> {
         Some(Self)
     }
-    fn step(&mut self, _ctx: &mut ThreadContext<Self::State>) -> Option<Duration> {
+
+    fn step(
+        &mut self,
+        _shared: &quiet::QuietShared,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Duration> {
         Some(Duration::ZERO)
     }
 }
 
-struct ZeroDelayWorkerPackage;
-impl VescPackage for ZeroDelayWorkerPackage {
-    type State = QuietState;
+struct NeverStartsWorker;
+impl Worker<quiet::QuietShared> for NeverStartsWorker {
+    type Seed = ();
 
     fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        let mut start = start.install_runtime_state(QuietState)?;
-        start.spawn_threads(vescpkg_rs::ThreadSpec::worker::<UnspawnedWorker, 1_024>(
-            vescpkg_rs::thread_name!("zero-delay"),
-        ))?;
-        Ok(start)
+        _shared: &quiet::QuietShared,
+        (): (),
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Self> {
+        None
+    }
+
+    fn step(
+        &mut self,
+        _shared: &quiet::QuietShared,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Option<Duration> {
+        None
     }
 }
 
 #[test]
 fn test_worker_clamps_zero_delay_to_minimum_firmware_tick() {
     let fw = FirmwareTest::new();
-    let pkg = fw
-        .start_package::<ZeroDelayWorkerPackage>()
-        .expect("package start");
-    let mut worker = pkg.worker::<UnspawnedWorker>().expect("spawned worker");
-    assert_eq!(worker.step(), Some(Duration::from_micros(100)));
-    assert!(pkg.stop());
+    let pkg = TestPackage::<quiet::QuietPackage>::start(&fw).expect("package start");
+    {
+        let mut worker = pkg
+            .spawn_worker_harness::<ZeroDelayWorker>(())
+            .expect("spawned worker");
+        assert_eq!(worker.step(), Some(Duration::from_micros(100)));
+    }
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -151,187 +200,250 @@ fn custom_config_codec_fields_round_trip_big_endian_values() {
     );
 }
 
+fn assert_clean_teardown(fw: &FirmwareTest) {
+    let probe = TestPackage::<quiet::QuietPackage>::start(fw).expect("quiet probe starts cleanly");
+    assert!(probe.dispatch_app_data(&[1]).is_none());
+    assert!(!probe.dispatch_imu_read(sample()));
+    assert!(
+        probe
+            .dispatch_custom_config_get(false, &mut [0; 2])
+            .is_none()
+    );
+    assert!(probe.dispatch_custom_config_set(&[1, 2]).is_none());
+    assert_eq!(probe.stop(), PackageStopDisposition::Drop);
+}
+
 #[test]
 fn unregistered_callbacks_and_worker_are_absent() {
     let fw = FirmwareTest::new();
-    let pkg = fw.start_package::<QuietPackage>().expect("package start");
+    let pkg = TestPackage::<quiet::QuietPackage>::start(&fw).expect("package start");
     assert!(pkg.dispatch_app_data(&[1]).is_none());
     assert!(!pkg.dispatch_imu_read(sample()));
     assert!(pkg.dispatch_custom_config_get(false, &mut [0; 2]).is_none());
-    assert!(pkg.worker::<UnspawnedWorker>().is_none());
-    assert!(pkg.stop());
+    assert!(pkg.spawn_worker_harness::<NeverStartsWorker>(()).is_none());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 }
 
-#[derive(Default)]
-struct CallbackState {
-    calls: u32,
-    config: [u8; 2],
-    config_set_calls: u32,
-    gyro: [f32; 3],
-}
-struct CallbackPackage;
-struct App;
-struct Imu;
-struct Config;
+mod callbacks {
+    use super::*;
 
-impl VescPackage for CallbackPackage {
-    type State = CallbackState;
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        let mut started = start.install_runtime_state(CallbackState::default())?;
-        started.register_callbacks::<Config, App, 2>()?;
-        started.register_imu_read_callback::<Imu>()?;
-        Ok(started)
+    #[derive(Default)]
+    pub struct CallbackShared {
+        pub app_data_calls: AtomicU32,
+        pub imu_calls: AtomicU32,
+        pub gyro: PackageMutex<[f32; 3]>,
+        pub config: PackageMutex<[u8; 2]>,
+        pub config_set_calls: AtomicU32,
     }
-}
-vescpkg_rs::vesc_package!(
-    CallbackPackage,
-    state = CallbackState,
-    app_data = App,
-    imu_read = Imu,
-    custom_config = (Config, 2),
-    library
-);
 
-impl AppDataHandler for App {
-    type State = CallbackState;
-    fn handle(
-        ctx: &mut StatefulCallbackContext<'_, Self::State>,
-        packet: AppDataPacket<'_>,
-        reply: &mut AppDataReply<'_>,
-    ) {
-        ctx.with_state_mut(|state| state.calls = state.calls.wrapping_add(1));
-        let _ = reply.write(packet.as_bytes());
+    pub struct App;
+
+    impl AppDataHandler<CallbackShared> for App {
+        fn handle(
+            &mut self,
+            shared: &CallbackShared,
+            packet: AppDataPacket<'_>,
+            reply: &mut AppDataReply<'_>,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) {
+            shared.app_data_calls.fetch_add(1, Ordering::AcqRel);
+            let _ = reply.write_bytes(packet.as_bytes());
+        }
     }
-}
-impl ImuReadHandler for Imu {
-    type State = CallbackState;
-    fn read(ctx: &mut StatefulCallbackContext<'_, Self::State>, sample: ImuReadSample) {
-        let rate = sample.angular_rate();
-        ctx.with_state_mut(|state| {
-            state.calls = state.calls.wrapping_add(1);
-            state.gyro = [
-                rate.roll().as_radians_per_second(),
-                rate.pitch().as_radians_per_second(),
-                rate.yaw().as_radians_per_second(),
-            ];
-        });
+
+    pub struct Imu;
+
+    impl ImuReadHandler<CallbackShared> for Imu {
+        fn read(
+            &mut self,
+            shared: &CallbackShared,
+            sample: ImuReadSample,
+            _fw: &Firmware,
+            lock: &mut NoSlowIo,
+        ) {
+            let rate = sample.angular_rate();
+            shared.imu_calls.fetch_add(1, Ordering::AcqRel);
+            shared.gyro.with_lock(lock, |gyro| {
+                *gyro = [
+                    rate.roll().as_radians_per_second(),
+                    rate.pitch().as_radians_per_second(),
+                    rate.yaw().as_radians_per_second(),
+                ];
+            });
+        }
     }
-}
-impl StatefulCustomConfigCallback<2> for Config {
-    type State = CallbackState;
-    type Error = ();
-    fn default_config() -> ConfigBytes<'static, 2> {
-        ConfigBytes::new(&[1, 2])
+
+    pub struct Config;
+
+    impl CustomConfigHandler<CallbackShared> for Config {
+        const LEN: usize = 2;
+        type Error = ();
+
+        fn default_config() -> &'static [u8] {
+            &[1, 2]
+        }
+
+        fn write_current_config(
+            shared: &CallbackShared,
+            out: &mut [u8],
+            _fw: &Firmware,
+            lock: &mut NoSlowIo,
+        ) -> usize {
+            let config = shared.config.with_lock(lock, |config| *config);
+            out[..2].copy_from_slice(&config);
+            2
+        }
+
+        fn set_config(
+            shared: &CallbackShared,
+            bytes: &[u8],
+            _fw: &Firmware,
+            io: &mut FirmwareEffects,
+        ) -> Result<(), Self::Error> {
+            let bytes = <[u8; 2]>::try_from(bytes).map_err(|_| ())?;
+            shared.config.with_lock(io, |config| *config = bytes);
+            shared.config_set_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn config_xml() -> ConfigXml<'static> {
+            ConfigXml::new(b"<Config/>")
+        }
     }
-    fn current_config(state: &Self::State) -> ConfigBytes<'_, 2> {
-        ConfigBytes::new(&state.config)
+
+    pub struct CallbackPackage;
+
+    impl VescPackage for CallbackPackage {
+        type Shared = CallbackShared;
+        type Imu = Imu;
+        type AppData = App;
+        type AppDataReply = AppDataReplyBuffer<16>;
+        type CustomConfig = Config;
+        type StartTokens = ();
+
+        fn init_payload(
+            payload: &mut PayloadInit<'_, Self>,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Result<(), PackageStartError> {
+            payload.write_shared(CallbackShared {
+                config: PackageMutex::new([1, 2]),
+                ..CallbackShared::default()
+            });
+            payload.write_imu(Imu);
+            payload.write_app_data(App);
+            Ok(())
+        }
+
+        fn start(
+            _ctx: &mut PackageStartContext<'_, Self>,
+            (): (),
+        ) -> Result<(), PackageStartError> {
+            Ok(())
+        }
     }
-    fn set_config(
-        ctx: &mut StatefulCallbackContext<'_, Self::State>,
-        config: ConfigBytes<'_, 2>,
-    ) -> Result<(), Self::Error> {
-        let bytes = *config.as_bytes();
-        ctx.with_state_mut(|state| {
-            state.config = bytes;
-            state.config_set_calls = state.config_set_calls.wrapping_add(1);
-        });
-        Ok(())
-    }
-    fn config_xml() -> ConfigXml<'static> {
-        ConfigXml::new(b"<Config/>")
-    }
+
+    vescpkg_rs::vesc_package!(CallbackPackage, library);
 }
 
 #[test]
 fn registered_callbacks_run_through_c_abi_and_stop_clears_registration() {
     let fw = FirmwareTest::new();
-    let pkg = fw
-        .start_package::<CallbackPackage>()
-        .expect("package start");
+    let pkg = TestPackage::<callbacks::CallbackPackage>::start(&fw).expect("package start");
     let reply = pkg
         .dispatch_app_data(&[9, 8])
         .expect("app-data registration");
     assert_eq!(reply.as_bytes(), Some(&[9, 8][..]));
     assert!(pkg.dispatch_imu_read(sample()));
     let rate = sample().angular_rate();
-    let received = pkg
-        .with_state(|state| state.gyro)
-        .expect("IMU handler state");
     let expected = [
         rate.roll().as_radians_per_second(),
         rate.pitch().as_radians_per_second(),
         rate.yaw().as_radians_per_second(),
     ];
-    for (actual, expected) in received.into_iter().zip(expected) {
+    for (actual, expected) in locked(&pkg.shared().gyro).into_iter().zip(expected) {
         assert!((actual - expected).abs() < f32::EPSILON);
     }
     assert_eq!(pkg.dispatch_custom_config_get(false, &mut [0; 2]), Some(2));
     assert_eq!(pkg.dispatch_custom_config_set(&[3, 4]), Some(true));
-    let before = pkg.with_state(|state| (state.config, state.config_set_calls));
+    assert_eq!(pkg.get_custom_config(false), vec![3, 4]);
+    assert_eq!(pkg.get_custom_config(true), vec![1, 2]);
+
+    let before = (
+        locked(&pkg.shared().config),
+        pkg.shared().config_set_calls.load(Ordering::Acquire),
+    );
     assert_eq!(pkg.dispatch_custom_config_set(&[3]), None);
     assert_eq!(pkg.dispatch_custom_config_set(&[3, 4, 5]), None);
     assert_eq!(
-        pkg.with_state(|state| (state.config, state.config_set_calls)),
+        (
+            locked(&pkg.shared().config),
+            pkg.shared().config_set_calls.load(Ordering::Acquire),
+        ),
         before
     );
-    assert_eq!(pkg.with_state(|state| state.calls), Some(2));
-    assert!(pkg.stop());
+    assert_eq!(pkg.shared().app_data_calls.load(Ordering::Acquire), 1);
+    assert_eq!(pkg.shared().imu_calls.load(Ordering::Acquire), 1);
+    assert_eq!(pkg.send_app_data(&[7]), Some(vec![7]));
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 
-    let quiet = fw
-        .start_package::<QuietPackage>()
-        .expect("quiet package start");
-    assert!(quiet.dispatch_app_data(&[1]).is_none());
-    assert!(!quiet.dispatch_imu_read(sample()));
-    assert!(
-        quiet
-            .dispatch_custom_config_get(false, &mut [0; 2])
-            .is_none()
-    );
-    assert!(quiet.dispatch_custom_config_set(&[1, 2]).is_none());
-    assert!(quiet.stop());
+    assert_clean_teardown(&fw);
 }
 
-#[derive(Default)]
-struct ExtensionState {
-    total: i32,
-}
-struct AddExtension;
-impl StatefulLbmExtension for AddExtension {
-    type State = ExtensionState;
+mod extension {
+    use super::*;
 
-    fn call(state: &mut Self::State, args: LispArgs<'_>) -> LispValue {
-        let Some((left, right)) = args.extract::<(i32, i32)>() else {
-            return LispValue::nil();
-        };
-        state.total = left + right;
-        LispValue::from_i32(state.total)
+    pub struct ExtensionShared {
+        pub total: AtomicI32,
     }
-}
 
-struct ExtensionPackage;
-impl VescPackage for ExtensionPackage {
-    type State = ExtensionState;
+    pub struct AddExtension;
 
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        let mut started = start.install_runtime_state(ExtensionState::default())?;
-        started.register_extensions([ExtensionDescriptor::stateful::<AddExtension>(
-            vescpkg_rs::extension_name!("ext-test-add"),
-        )])?;
-        Ok(started)
+    impl LbmExtension<ExtensionShared> for AddExtension {
+        fn call(shared: &ExtensionShared, args: LispArgs<'_>, _lock: &mut NoSlowIo) -> LispValue {
+            let Some((left, right)) = args.extract::<(i32, i32)>() else {
+                return LispValue::nil();
+            };
+            let total = left + right;
+            shared.total.store(total, Ordering::Release);
+            LispValue::from_i32(total)
+        }
     }
+
+    pub struct ExtensionPackage;
+
+    impl VescPackage for ExtensionPackage {
+        type Shared = ExtensionShared;
+        type Imu = ();
+        type AppData = ();
+        type AppDataReply = NoAppDataReply;
+        type CustomConfig = ();
+        type StartTokens = ();
+
+        fn init_payload(
+            payload: &mut PayloadInit<'_, Self>,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Result<(), PackageStartError> {
+            payload.write_shared(ExtensionShared {
+                total: AtomicI32::new(0),
+            });
+            Ok(())
+        }
+
+        fn start(ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+            ctx.register_extension::<AddExtension>(vescpkg_rs::extension_name!("ext-test-add"))
+        }
+    }
+
+    vescpkg_rs::vesc_package!(ExtensionPackage, library);
 }
-vescpkg_rs::vesc_package!(ExtensionPackage, state = ExtensionState, library);
 
 #[test]
 fn registered_stateful_extension_dispatches_through_test_package() {
     let fw = FirmwareTest::new();
-    let pkg = fw
-        .start_package::<ExtensionPackage>()
-        .expect("package start");
+    let pkg = TestPackage::<extension::ExtensionPackage>::start(&fw).expect("package start");
     assert_eq!(fw.registered_extension_count(), 1);
 
     let result = pkg
@@ -341,575 +453,349 @@ fn registered_stateful_extension_dispatches_through_test_package() {
         )
         .expect("registered extension");
     assert_eq!(result.decode_i32_exact(), Some(5));
-    assert_eq!(pkg.with_state(|state| state.total), Some(5));
+    assert_eq!(pkg.shared().total.load(Ordering::Acquire), 5);
     assert_eq!(pkg.dispatch_extension("ext-missing", &[]), None);
-    assert!(pkg.stop());
+    assert_eq!(
+        pkg.call_extension::<extension::AddExtension>(&[
+            LispValue::from_i32(4),
+            LispValue::from_i32(4),
+        ])
+        .decode_i32_exact(),
+        Some(8)
+    );
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 
-    let quiet = fw
-        .start_package::<QuietPackage>()
-        .expect("quiet package start");
-    let after_stop = quiet
+    let probe = TestPackage::<quiet::QuietPackage>::start(&fw).expect("quiet package start");
+    let after_stop = probe
         .dispatch_extension(
             "ext-test-add",
             &[LispValue::from_i32(8), LispValue::from_i32(9)],
         )
         .expect("firmware keeps the handler until Lisp restart");
     assert_eq!(after_stop.decode_i32_exact(), None);
-    assert!(quiet.stop());
+    assert_eq!(probe.stop(), PackageStopDisposition::Drop);
 }
 
-struct RollbackState {
-    _inhibit: Option<ShutdownInhibit>,
-    calls: u32,
-    config: [u8; 2],
-}
+mod rollback {
+    use super::*;
 
-struct RollbackApp;
-struct RollbackImu;
-struct RollbackConfig;
-struct RollbackOversizedConfig;
+    pub const OK: u8 = 0;
+    pub const INIT_FAILS: u8 = 1;
+    pub const PAYLOAD_INCOMPLETE: u8 = 2;
+    pub const SPAWN_FAILS: u8 = 3;
+    pub const START_FAILS: u8 = 4;
+    pub const FILL_EXTENSIONS: u8 = 5;
+    pub const EXTENSION_OVERFLOW: u8 = 6;
 
-struct RollbackPackage;
-impl VescPackage for RollbackPackage {
-    type State = RollbackState;
+    static MODE: AtomicU8 = AtomicU8::new(OK);
 
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        start.install_runtime_state(RollbackState {
-            _inhibit: None,
-            calls: 0,
-            config: [1, 2],
-        })
-    }
-}
-vescpkg_rs::vesc_package!(
-    RollbackPackage,
-    state = RollbackState,
-    app_data = RollbackApp,
-    imu_read = RollbackImu,
-    custom_config = (RollbackConfig, 2),
-    library
-);
-vescpkg_rs::firmware_stateful_custom_config_callbacks!(RollbackOversizedConfig, 511);
-
-impl AppDataHandler for RollbackApp {
-    type State = RollbackState;
-
-    fn handle(
-        ctx: &mut StatefulCallbackContext<'_, Self::State>,
-        packet: AppDataPacket<'_>,
-        reply: &mut AppDataReply<'_>,
-    ) {
-        ctx.with_state_mut(|state| state.calls = state.calls.wrapping_add(1));
-        let _ = reply.write(packet.as_bytes());
-    }
-}
-
-impl ImuReadHandler for RollbackImu {
-    type State = RollbackState;
-
-    fn read(ctx: &mut StatefulCallbackContext<'_, Self::State>, _sample: ImuReadSample) {
-        ctx.with_state_mut(|state| state.calls = state.calls.wrapping_add(1));
-    }
-}
-
-impl StatefulCustomConfigCallback<2> for RollbackConfig {
-    type State = RollbackState;
-    type Error = ();
-
-    fn default_config() -> ConfigBytes<'static, 2> {
-        ConfigBytes::new(&[1, 2])
+    pub fn set_mode(mode: u8) {
+        MODE.store(mode, Ordering::Release);
     }
 
-    fn current_config(state: &Self::State) -> ConfigBytes<'_, 2> {
-        ConfigBytes::new(&state.config)
+    fn mode() -> u8 {
+        MODE.load(Ordering::Acquire)
     }
 
-    fn set_config(
-        ctx: &mut StatefulCallbackContext<'_, Self::State>,
-        config: ConfigBytes<'_, 2>,
-    ) -> Result<(), Self::Error> {
-        let bytes = *config.as_bytes();
-        ctx.with_state_mut(|state| state.config = bytes);
-        Ok(())
+    #[derive(Default)]
+    pub struct RollbackShared {
+        pub calls: AtomicU32,
     }
 
-    fn config_xml() -> ConfigXml<'static> {
-        ConfigXml::new(b"<Rollback/>")
-    }
-}
+    pub struct RollbackApp;
 
-impl StatefulCustomConfigCallback<511> for RollbackOversizedConfig {
-    type State = RollbackState;
-    type Error = ();
-
-    fn default_config() -> ConfigBytes<'static, 511> {
-        ConfigBytes::new(&[0; 511])
-    }
-
-    fn current_config(_state: &Self::State) -> ConfigBytes<'_, 511> {
-        ConfigBytes::new(&[0; 511])
-    }
-
-    fn set_config(
-        _ctx: &mut StatefulCallbackContext<'_, Self::State>,
-        _config: ConfigBytes<'_, 511>,
-    ) -> Result<(), Self::Error> {
-        Ok(())
+    impl AppDataHandler<RollbackShared> for RollbackApp {
+        fn handle(
+            &mut self,
+            shared: &RollbackShared,
+            packet: AppDataPacket<'_>,
+            reply: &mut AppDataReply<'_>,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) {
+            shared.calls.fetch_add(1, Ordering::AcqRel);
+            let _ = reply.write_bytes(packet.as_bytes());
+        }
     }
 
-    fn config_xml() -> ConfigXml<'static> {
-        ConfigXml::new(b"<Oversized/>")
-    }
-}
+    pub struct RollbackImu;
 
-struct RollbackWorkerA;
-impl Worker for RollbackWorkerA {
-    type State = RollbackState;
-
-    fn start(_ctx: &mut ThreadContext<Self::State>) -> Option<Self> {
-        Some(Self)
-    }
-
-    fn step(&mut self, _ctx: &mut ThreadContext<Self::State>) -> Option<Duration> {
-        Some(Duration::from_millis(10))
-    }
-}
-
-struct RollbackWorkerB;
-impl Worker for RollbackWorkerB {
-    type State = RollbackState;
-
-    fn start(_ctx: &mut ThreadContext<Self::State>) -> Option<Self> {
-        Some(Self)
+    impl ImuReadHandler<RollbackShared> for RollbackImu {
+        fn read(
+            &mut self,
+            shared: &RollbackShared,
+            _sample: ImuReadSample,
+            _fw: &Firmware,
+            _lock: &mut NoSlowIo,
+        ) {
+            shared.calls.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
-    fn step(&mut self, _ctx: &mut ThreadContext<Self::State>) -> Option<Duration> {
-        Some(Duration::from_millis(10))
-    }
-}
+    pub struct RollbackWorker;
 
-fn new_rollback_state(fw: &FirmwareTest) -> RollbackState {
-    let inhibit = fw.inputs().inhibit_shutdown().expect("shutdown inhibit");
-    RollbackState {
-        _inhibit: Some(inhibit),
-        calls: 0,
-        config: [7, 8],
-    }
-}
+    impl Worker<RollbackShared> for RollbackWorker {
+        type Seed = ();
 
-fn assert_clean_teardown(fw: &FirmwareTest) {
-    assert!(!fw.shutdown_disabled());
-    assert!(!vescpkg_rs::test_support::is_package_state_installed::<
-        RollbackState,
-    >());
-    let quiet = fw
-        .start_package::<QuietPackage>()
-        .expect("quiet probe starts cleanly");
-    assert!(quiet.dispatch_app_data(&[1]).is_none());
-    assert!(!quiet.dispatch_imu_read(sample()));
-    assert!(
-        quiet
-            .dispatch_custom_config_get(false, &mut [0; 2])
-            .is_none()
-    );
-    assert!(quiet.dispatch_custom_config_set(&[1, 2]).is_none());
-    assert!(quiet.stop());
+        fn start(
+            _shared: &RollbackShared,
+            (): (),
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Option<Self> {
+            Some(Self)
+        }
+
+        fn step(
+            &mut self,
+            _shared: &RollbackShared,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Option<Duration> {
+            Some(Duration::from_millis(10))
+        }
+    }
+
+    pub struct RollbackAdd;
+
+    impl LbmExtension<RollbackShared> for RollbackAdd {
+        fn call(_shared: &RollbackShared, _args: LispArgs<'_>, _lock: &mut NoSlowIo) -> LispValue {
+            LispValue::nil()
+        }
+    }
+
+    fn fill_extension_slots(
+        ctx: &mut PackageStartContext<'_, RollbackPackage>,
+    ) -> Result<(), PackageStartError> {
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-00"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-01"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-02"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-03"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-04"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-05"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-06"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-07"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-08"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-09"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-10"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-11"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-12"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-13"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-14"))?;
+        ctx.register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-fill-15"))
+    }
+
+    pub struct RollbackPackage;
+
+    impl VescPackage for RollbackPackage {
+        type Shared = RollbackShared;
+        type Imu = RollbackImu;
+        type AppData = RollbackApp;
+        type AppDataReply = AppDataReplyBuffer<16>;
+        type CustomConfig = ();
+        type StartTokens = ();
+
+        fn init_payload(
+            payload: &mut PayloadInit<'_, Self>,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Result<(), PackageStartError> {
+            match mode() {
+                INIT_FAILS => return Err(PackageStartError::AllocationFailed),
+                PAYLOAD_INCOMPLETE => return Ok(()),
+                _ => {}
+            }
+            payload.write_shared(RollbackShared::default());
+            payload.write_imu(RollbackImu);
+            payload.write_app_data(RollbackApp);
+            Ok(())
+        }
+
+        fn start(ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+            match mode() {
+                SPAWN_FAILS => {
+                    ctx.spawn_worker::<RollbackWorker, 1_024>(
+                        vescpkg_rs::thread_name!("rb-a"),
+                        (),
+                    )?;
+                    ctx.spawn_worker::<RollbackWorker, 1_024>(vescpkg_rs::thread_name!("rb-b"), ())
+                }
+                START_FAILS => {
+                    ctx.spawn_worker::<RollbackWorker, 1_024>(
+                        vescpkg_rs::thread_name!("rb-a"),
+                        (),
+                    )?;
+                    Err(PackageStartError::LoaderUnavailable)
+                }
+                FILL_EXTENSIONS => fill_extension_slots(ctx),
+                EXTENSION_OVERFLOW => ctx
+                    .register_extension::<RollbackAdd>(vescpkg_rs::extension_name!("ext-overflow")),
+                _ => {
+                    ctx.spawn_worker::<RollbackWorker, 1_024>(vescpkg_rs::thread_name!("rb-a"), ())
+                }
+            }
+        }
+    }
+
+    vescpkg_rs::vesc_package!(RollbackPackage, library);
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn required_registration_failures_roll_back_cleanly_at_every_boundary() {
-    let fw = FirmwareTest::new();
+    use rollback::{
+        EXTENSION_OVERFLOW, FILL_EXTENSIONS, INIT_FAILS, OK, PAYLOAD_INCOMPLETE, RollbackPackage,
+        SPAWN_FAILS, START_FAILS, set_mode,
+    };
 
-    // 1. install_runtime_state: duplicate installation fails cleanly without dropping live owner.
-    let live = fw
-        .start_package_with::<RollbackPackage>(|start| {
-            start.install_runtime_state(new_rollback_state(&fw))
-        })
-        .expect("first install");
-    assert!(fw.shutdown_disabled());
-    let mut dup_info = vescpkg_rs::test_support::LoaderInfo::new();
-    let dup = vescpkg_rs::test_support::package_start(&mut dup_info).install_runtime_state(
-        RollbackState {
-            _inhibit: None,
-            calls: 1,
-            config: [0, 0],
-        },
-    );
-    assert_eq!(dup.err(), Some(PackageStartError::StateAlreadyInstalled));
-    assert!(fw.shutdown_disabled());
-    assert!(live.stop());
-    assert_clean_teardown(&fw);
-
-    // 2. spawn_threads: failing second thread terminates first thread and rolls back callbacks & inhibit.
-    fw.fail_second_thread_spawn();
-    let failed_spawn = fw.start_package_with::<RollbackPackage>(|start| {
-        let mut started = start.install_runtime_state(new_rollback_state(&fw))?;
-        started.register_callbacks::<RollbackConfig, RollbackApp, 2>()?;
-        started.register_imu_read_callback::<RollbackImu>()?;
-        started.spawn_threads((
-            vescpkg_rs::ThreadSpec::worker::<RollbackWorkerA, 1_024>(vescpkg_rs::thread_name!(
-                "rb-a"
-            )),
-            vescpkg_rs::ThreadSpec::worker::<RollbackWorkerB, 1_024>(vescpkg_rs::thread_name!(
-                "rb-b"
-            )),
-        ))?;
-        Ok(started)
-    });
-    assert_eq!(
-        failed_spawn.err(),
-        Some(PackageStartError::ThreadSpawnFailed)
-    );
-    assert!(fw.thread_termination_count() >= 1);
-    assert_clean_teardown(&fw);
-    drop(fw);
-
-    let fw = FirmwareTest::new();
-    // 3. register_app_data: duplicate app-data registration rolls back IMU, threads, and inhibit.
-    let failed_app_data = fw.start_package_with::<RollbackPackage>(|start| {
-        let mut started = start.install_runtime_state(new_rollback_state(&fw))?;
-        started.register_imu_read_callback::<RollbackImu>()?;
-        started.spawn_threads(vescpkg_rs::ThreadSpec::worker::<RollbackWorkerA, 1_024>(
-            vescpkg_rs::thread_name!("rb-app"),
-        ))?;
-        started.register_app_data::<RollbackApp>()?;
-        started.register_app_data::<RollbackApp>()?;
-        Ok(started)
-    });
-    assert_eq!(
-        failed_app_data.err(),
-        Some(PackageStartError::AppDataHandlerAlreadyRegistered)
-    );
-    assert_clean_teardown(&fw);
-
-    // 4. register_imu_read_callback: succeeds independently and rolls back on later failure.
-    let failed_after_imu = fw.start_package_with::<RollbackPackage>(|start| {
-        let mut started = start.install_runtime_state(new_rollback_state(&fw))?;
-        started.register_imu_read_callback::<RollbackImu>()?;
-        Err(PackageStartError::LoaderUnavailable)
-    });
-    assert_eq!(
-        failed_after_imu.err(),
-        Some(PackageStartError::LoaderUnavailable)
-    );
-    assert_clean_teardown(&fw);
-
-    // 5a. register_callbacks: oversized custom config rolls back prior IMU + inhibit.
-    let failed_oversized = fw.start_package_with::<RollbackPackage>(|start| {
-        let mut started = start.install_runtime_state(new_rollback_state(&fw))?;
-        started.register_imu_read_callback::<RollbackImu>()?;
-        started.register_callbacks::<RollbackOversizedConfig, RollbackApp, 511>()?;
-        Ok(started)
-    });
-    assert_eq!(
-        failed_oversized.err(),
-        Some(PackageStartError::CustomConfigTooLarge)
-    );
-    assert_clean_teardown(&fw);
-
-    // 5b. register_callbacks: app-data collision after custom-config registration clears custom config slot too.
-    let failed_callbacks = fw.start_package_with::<RollbackPackage>(|start| {
-        let mut started = start.install_runtime_state(new_rollback_state(&fw))?;
-        started.register_app_data::<RollbackApp>()?;
-        started.register_callbacks::<RollbackConfig, RollbackApp, 2>()?;
-        Ok(started)
-    });
-    assert_eq!(
-        failed_callbacks.err(),
-        Some(PackageStartError::AppDataHandlerAlreadyRegistered)
-    );
-    assert_clean_teardown(&fw);
-
-    // Confirm all callback slots remain reclaimable after every rollback.
-    let recovered = fw
-        .start_package_with::<RollbackPackage>(|start| {
-            let mut started = start.install_runtime_state(new_rollback_state(&fw))?;
-            started.register_callbacks::<RollbackConfig, RollbackApp, 2>()?;
-            started.register_imu_read_callback::<RollbackImu>()?;
-            Ok(started)
-        })
-        .expect("clean recovery after boundary rollbacks");
-    assert!(recovered.dispatch_app_data(&[4, 5]).is_some());
-    assert!(recovered.dispatch_imu_read(sample()));
-    assert_eq!(
-        recovered.dispatch_custom_config_get(false, &mut [0; 2]),
-        Some(2)
-    );
-    assert!(recovered.stop());
-    assert_clean_teardown(&fw);
-}
-
-#[test]
-fn required_extension_failure_rolls_back_when_no_extensions_accepted() {
-    let fw = FirmwareTest::new();
-    let pkg = fw
-        .start_package_with::<RollbackPackage>(|start| {
-            let mut started = start.install_runtime_state(new_rollback_state(&fw))?;
-            started.register_callbacks::<RollbackConfig, RollbackApp, 2>()?;
-            started.register_imu_read_callback::<RollbackImu>()?;
-            // Fill the 16-slot fake extension table from a separate start probe?
-            // Instead test the unretained PackageStart boundary first, then fill slots below.
-            Ok(started)
-        })
-        .expect("start");
-    assert!(pkg.stop());
-    assert_clean_teardown(&fw);
-
-    // Unretained PackageStart rejects required extensions cleanly.
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let mut raw_start = vescpkg_rs::test_support::package_start(&mut info);
-    let desc =
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-unretained"), |_| {
-            LispValue::nil()
-        });
-    assert_eq!(
-        raw_start.register_extensions([desc]),
-        Err(PackageStartError::PackageNotRetained)
-    );
-    assert!(!raw_start.finish_start(false));
-
-    // Fill all 16 host extension slots using a stateless probe, then verify required
-    // register_extensions fails with 0 accepted and rolls back callbacks + inhibit.
-    let mut filler_info = vescpkg_rs::test_support::LoaderInfo::new();
-    let mut filler = vescpkg_rs::test_support::package_start(&mut filler_info);
-    filler.install_stop_hook().expect("stop hook");
-    let descriptors = [
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-00"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-01"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-02"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-03"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-04"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-05"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-06"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-07"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-08"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-09"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-10"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-11"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-12"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-13"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-14"), |_| {
-            LispValue::nil()
-        }),
-        ExtensionDescriptor::stateless(vescpkg_rs::extension_name!("ext-fill-15"), |_| {
-            LispValue::nil()
-        }),
-    ];
-    filler
-        .register_extensions(descriptors)
-        .expect("fill 16 extension slots");
-    assert!(filler.finish_start(true));
-
-    let failed_ext = fw.start_package_with::<RollbackPackage>(|start| {
-        let mut started = start.install_runtime_state(new_rollback_state(&fw))?;
-        started.register_callbacks::<RollbackConfig, RollbackApp, 2>()?;
-        started.register_imu_read_callback::<RollbackImu>()?;
-        started.register_extensions([ExtensionDescriptor::stateless(
-            vescpkg_rs::extension_name!("ext-overflow"),
-            |_| LispValue::nil(),
-        )])?;
-        Ok(started)
-    });
-    assert_eq!(
-        failed_ext.err(),
-        Some(PackageStartError::ExtensionRegistrationIncomplete)
-    );
-    assert_clean_teardown(&fw);
-    assert!(vescpkg_rs::test_support::stop_package(&mut filler_info));
-}
-
-#[derive(Default)]
-struct OptionalStartupState {
-    semaphore: Option<FirmwareSemaphore>,
-    semaphore_status: Option<ServiceStatus<(), PackageStartError>>,
-    recorder: Option<FirmwareDataRecorderBuffer>,
-    recorder_status: Option<ServiceStatus<(), PackageStartError>>,
-    audio: Option<FocAudio>,
-    audio_status: Option<ServiceStatus<(), core::convert::Infallible>>,
-    audio_beep_status: Option<ServiceStatus<(), vescpkg_rs::FocAudioError>>,
-    plot: Option<InitializedPlot>,
-    plot_status: Option<ServiceStatus<(), PlotError>>,
-    ext_status: Option<ServiceStatus<vescpkg_rs::ExtensionRegistration, PackageStartError>>,
-    worker_ticks: u32,
-}
-
-struct OptionalStartupWorker;
-impl Worker for OptionalStartupWorker {
-    type State = OptionalStartupState;
-
-    fn start(_ctx: &mut ThreadContext<Self::State>) -> Option<Self> {
-        Some(Self)
+    {
+        let fw = FirmwareTest::new();
+        set_mode(INIT_FAILS);
+        assert_eq!(
+            TestPackage::<RollbackPackage>::start(&fw).err(),
+            Some(PackageStartError::AllocationFailed)
+        );
+        assert_eq!(fw.thread_spawn_count(), 0);
+        assert_clean_teardown(&fw);
     }
 
-    fn step(&mut self, ctx: &mut ThreadContext<Self::State>) -> Option<Duration> {
-        ctx.with_state_mut(|state| {
-            state.worker_ticks = state.worker_ticks.saturating_add(1);
-        })?;
-        Some(Duration::from_millis(5))
+    {
+        let fw = FirmwareTest::new();
+        set_mode(PAYLOAD_INCOMPLETE);
+        assert_eq!(
+            TestPackage::<RollbackPackage>::start(&fw).err(),
+            Some(PackageStartError::PayloadIncomplete)
+        );
+        assert_clean_teardown(&fw);
+    }
+
+    {
+        let fw = FirmwareTest::new();
+        fw.fail_second_thread_spawn();
+        set_mode(SPAWN_FAILS);
+        assert_eq!(
+            TestPackage::<RollbackPackage>::start(&fw).err(),
+            Some(PackageStartError::ThreadSpawnFailed)
+        );
+        assert!(fw.thread_termination_count() >= 1);
+        assert_clean_teardown(&fw);
+    }
+
+    {
+        let fw = FirmwareTest::new();
+        set_mode(START_FAILS);
+        assert_eq!(
+            TestPackage::<RollbackPackage>::start(&fw).err(),
+            Some(PackageStartError::LoaderUnavailable)
+        );
+        assert!(fw.thread_termination_count() >= 1);
+        assert_clean_teardown(&fw);
+    }
+
+    {
+        let fw = FirmwareTest::new();
+        set_mode(OK);
+        let first = TestPackage::<RollbackPackage>::start(&fw).expect("first package start");
+        assert_eq!(
+            TestPackage::<RollbackPackage>::start(&fw).err(),
+            Some(PackageStartError::AppDataHandlerAlreadyRegistered)
+        );
+        assert!(first.dispatch_app_data(&[4, 5]).is_some());
+        assert!(first.dispatch_imu_read(sample()));
+        assert_eq!(first.stop(), PackageStopDisposition::Drop);
+        assert_clean_teardown(&fw);
+    }
+
+    {
+        let fw = FirmwareTest::new();
+        set_mode(FILL_EXTENSIONS);
+        let filler = TestPackage::<RollbackPackage>::start(&fw).expect("fill 16 extension slots");
+        assert_eq!(fw.registered_extension_count(), 16);
+        set_mode(EXTENSION_OVERFLOW);
+        assert_eq!(
+            TestPackage::<RollbackPackage>::start(&fw).err(),
+            Some(PackageStartError::ExtensionRegistrationIncomplete)
+        );
+        assert_eq!(fw.registered_extension_count(), 16);
+        assert!(filler.dispatch_app_data(&[6]).is_some());
+        assert_eq!(filler.stop(), PackageStopDisposition::Drop);
+        assert_clean_teardown(&fw);
+    }
+
+    {
+        let fw = FirmwareTest::new();
+        set_mode(OK);
+        let pkg = TestPackage::<RollbackPackage>::start(&fw).expect("recovery start");
+        assert!(pkg.dispatch_app_data(&[4, 5]).is_some());
+        assert!(pkg.dispatch_imu_read(sample()));
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+        assert_clean_teardown(&fw);
     }
 }
 
-struct OptionalStartupPackage;
-impl VescPackage for OptionalStartupPackage {
-    type State = OptionalStartupState;
+mod minimal {
+    use super::*;
 
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        let mut started = start.install_runtime_state(OptionalStartupState::default())?;
-        let sem = started.try_optional_semaphore();
-        let rec = started.try_optional_data_recorder_buffer();
-        let aud = started.try_optional_audio();
-        let beep =
-            started.try_optional_service(vescpkg_rs::FirmwareCapabilities::audio, |_, audio| {
-                audio.beep(
-                    vescpkg_rs::Frequency::from_hertz(440.0),
-                    VescSeconds::from_seconds(0.05),
-                    vescpkg_rs::Voltage::from_volts(0.2),
-                )
-            });
-        let plt = started.try_optional_plot(c"Minimal", c"ch");
-        let ext = started.register_optional_extensions([ExtensionDescriptor::stateful_fn(
-            vescpkg_rs::extension_name!("ext-optional-probe"),
-            |_state: &mut OptionalStartupState, _args| LispValue::from_i32(42),
-        )]);
-        started.with_runtime_state_mut(|state| {
-            state.semaphore_status = Some(sem.as_ref().map(|_| ()).map_err(|e| *e));
-            state.semaphore = sem.active();
-            state.recorder_status = Some(rec.as_ref().map(|_| ()).map_err(|e| *e));
-            state.recorder = rec.active();
-            state.audio_status = Some(aud.as_ref().map(|_| ()).map_err(|e| *e));
-            state.audio = aud.active();
-            state.audio_beep_status = Some(beep);
-            state.plot_status = Some(plt.as_ref().map(|_| ()).map_err(|e| *e));
-            state.plot = plt.active();
-            state.ext_status = Some(ext);
-        });
-        started.spawn_threads(
-            vescpkg_rs::ThreadSpec::worker::<OptionalStartupWorker, 1_024>(
-                vescpkg_rs::thread_name!("opt-worker"),
-            ),
-        )?;
-        Ok(started)
+    #[derive(Default)]
+    pub struct MinimalShared {
+        pub ticks: AtomicU32,
+        pub recorder_absent: AtomicBool,
     }
-}
-vescpkg_rs::vesc_package!(
-    OptionalStartupPackage,
-    state = OptionalStartupState,
-    library
-);
 
-#[test]
-fn optional_startup_services_report_typed_active_unavailable_and_failed_outcomes() {
-    // Active optional services when available.
-    let fw = FirmwareTest::new();
-    let pkg = fw
-        .start_package::<OptionalStartupPackage>()
-        .expect("active optional startup");
-    pkg.with_state(|state| {
-        assert_eq!(state.semaphore_status, Some(ServiceStatus::Active(())));
-        assert!(state.semaphore.is_some());
-        assert_eq!(state.recorder_status, Some(ServiceStatus::Active(())));
-        assert!(state.recorder.is_some());
-        assert_eq!(state.audio_status, Some(ServiceStatus::Active(())));
-        assert!(state.audio.is_some());
-        assert_eq!(state.audio_beep_status, Some(ServiceStatus::Active(())));
-        assert_eq!(state.plot_status, Some(ServiceStatus::Active(())));
-        assert!(state.plot.is_some());
-        assert!(matches!(state.ext_status, Some(ServiceStatus::Active(reg)) if reg.is_complete()));
-    })
-    .expect("state");
-    assert_eq!(
-        pkg.dispatch_extension("ext-optional-probe", &[])
-            .and_then(vescpkg_rs::LispValue::decode_i32_exact),
-        Some(42)
-    );
-    assert!(pkg.stop());
-    drop(fw);
+    pub struct MinimalPackage;
 
-    // Failed optional services remain visible in typed ServiceStatus without aborting startup.
-    let fw = FirmwareTest::new();
-    fw.fail_semaphore_creation();
-    let pkg = fw
-        .start_package_with::<OptionalStartupPackage>(|start| {
-            let mut started = start.install_runtime_state(OptionalStartupState::default())?;
-            let sem = started.try_optional_semaphore();
-            let rec_first = started.try_optional_data_recorder_buffer();
-            let rec_dup = started.try_optional_data_recorder_buffer();
-            let invalid_beep = started.try_optional_service(
-                vescpkg_rs::FirmwareCapabilities::audio,
-                |_, audio| {
-                    audio.beep(
-                        vescpkg_rs::Frequency::from_hertz(0.0),
-                        VescSeconds::from_seconds(0.05),
-                        vescpkg_rs::Voltage::from_volts(0.2),
-                    )
-                },
-            );
-            let invalid_resource: ServiceStatus<(), &'static str> =
-                started.try_optional_resource(|_| ServiceStatus::Failed("probe-failed"));
-            assert!(invalid_resource.is_failed());
-            started.with_runtime_state_mut(|state| {
-                assert!(rec_first.is_active());
-                state.recorder = rec_first.active();
-                state.semaphore_status = Some(sem.as_ref().map(|_| ()).map_err(|e| *e));
-                state.recorder_status = Some(rec_dup.as_ref().map(|_| ()).map_err(|e| *e));
-                state.audio_beep_status = Some(invalid_beep);
-            });
-            Ok(started)
-        })
-        .expect("startup succeeds even when optional services fail");
-    pkg.with_state(|state| {
-        assert_eq!(
-            state.semaphore_status,
-            Some(ServiceStatus::Failed(PackageStartError::AllocationFailed))
-        );
-        assert_eq!(
-            state.recorder_status,
-            Some(ServiceStatus::Failed(
-                PackageStartError::StateAlreadyInstalled
-            ))
-        );
-        assert_eq!(
-            state.audio_beep_status,
-            Some(ServiceStatus::Failed(
-                vescpkg_rs::FocAudioError::InvalidParameter
-            ))
-        );
-    })
-    .expect("state");
-    assert!(pkg.stop());
+    impl VescPackage for MinimalPackage {
+        type Shared = MinimalShared;
+        type Imu = ();
+        type AppData = ();
+        type AppDataReply = NoAppDataReply;
+        type CustomConfig = ();
+        type StartTokens = ();
+
+        fn init_payload(
+            payload: &mut PayloadInit<'_, Self>,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Result<(), PackageStartError> {
+            payload.write_shared(MinimalShared::default());
+            Ok(())
+        }
+
+        fn start(ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+            let absent = ctx.take_data_recorder_buffer().is_none();
+            ctx.shared()
+                .recorder_absent
+                .store(absent, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    pub struct TickWorker;
+
+    impl Worker<MinimalShared> for TickWorker {
+        type Seed = ();
+
+        fn start(
+            _shared: &MinimalShared,
+            (): (),
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Option<Self> {
+            Some(Self)
+        }
+
+        fn step(
+            &mut self,
+            shared: &MinimalShared,
+            _fw: &Firmware,
+            _io: &mut FirmwareEffects,
+        ) -> Option<Duration> {
+            shared.ticks.fetch_add(1, Ordering::AcqRel);
+            Some(Duration::from_millis(5))
+        }
+    }
+
+    vescpkg_rs::vesc_package!(MinimalPackage, library);
 }
 
 #[test]
@@ -931,24 +817,9 @@ fn minimal_package_starts_executes_and_unloads_with_all_optional_services_disabl
     fw.set_pwm_available(false);
     fw.set_presence(VescIfPresence::empty());
 
-    let pkg = fw
-        .start_package::<OptionalStartupPackage>()
+    let pkg = TestPackage::<minimal::MinimalPackage>::start(&fw)
         .expect("minimal package starts with all optional services disabled");
-
-    pkg.with_state(|state| {
-        assert_eq!(state.semaphore_status, Some(ServiceStatus::Unavailable));
-        assert!(state.semaphore.is_none());
-        assert_eq!(state.recorder_status, Some(ServiceStatus::Unavailable));
-        assert!(state.recorder.is_none());
-        assert_eq!(state.audio_status, Some(ServiceStatus::Unavailable));
-        assert!(state.audio.is_none());
-        assert_eq!(state.audio_beep_status, Some(ServiceStatus::Unavailable));
-        assert_eq!(state.plot_status, Some(ServiceStatus::Unavailable));
-        assert!(state.plot.is_none());
-        assert_eq!(state.ext_status, Some(ServiceStatus::Unavailable));
-    })
-    .expect("minimal package state");
-
+    assert!(pkg.shared().recorder_absent.load(Ordering::Acquire));
     assert_eq!(fw.registered_extension_count(), 0);
     assert!(pkg.dispatch_app_data(&[1]).is_none());
     assert!(!pkg.dispatch_imu_read(sample()));
@@ -956,17 +827,14 @@ fn minimal_package_starts_executes_and_unloads_with_all_optional_services_disabl
 
     {
         let mut worker = pkg
-            .worker::<OptionalStartupWorker>()
+            .spawn_worker_harness::<minimal::TickWorker>(())
             .expect("minimal core worker");
         assert_eq!(worker.step(), Some(Duration::from_millis(5)));
     }
-    assert_eq!(pkg.with_state(|state| state.worker_ticks), Some(1));
+    assert_eq!(pkg.shared().ticks.load(Ordering::Acquire), 1);
 
-    assert!(pkg.stop());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     assert!(!fw.shutdown_disabled());
-    assert!(!vescpkg_rs::test_support::is_package_state_installed::<
-        OptionalStartupState,
-    >());
 }
 
 fn sample() -> ImuReadSample {

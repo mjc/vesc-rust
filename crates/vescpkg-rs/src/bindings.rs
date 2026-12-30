@@ -330,12 +330,9 @@ impl AppDataBindings for RealBindings {
     fn system_time_ticks(&self) -> u32 {
         // SAFETY: `system_time_ticks` takes no pointers and reads the
         // firmware's monotonic tick counter through `VESC_IF`, falling back to
-        // `system_time()` on pre-6.06 tables where `system_time_ticks` is absent.
-        unsafe { crate::ffi::system_time_ticks() }.unwrap_or_else(|| {
-            crate::VescSeconds::from_seconds(self.system_time_seconds())
-                .saturating_to_ticks()
-                .as_ticks()
-        })
+        // wrapping `system_time()` on pre-6.06 tables where `system_time_ticks` is absent.
+        unsafe { crate::ffi::system_time_ticks() }
+            .unwrap_or_else(|| wrapped_ticks_from_seconds(self.system_time_seconds()))
     }
 
     fn system_time_seconds(&self) -> f32 {
@@ -390,5 +387,44 @@ impl ImuReadCallbackBindings for RealBindings {
         // SAFETY: the caller guarantees a live `VESC_IF` table when clearing
         // this package's IMU read callback.
         unsafe { crate::ffi::imu_set_read_callback(None) };
+    }
+}
+
+/// Convert pre-6.06 `system_time()` seconds to 10 kHz ticks modulo `2^32`
+/// without `f64`, 64-bit division, or libm helpers on `thumbv7em`.
+fn wrapped_ticks_from_seconds(seconds: f32) -> u32 {
+    let ticks_f = seconds * 10_000.0_f32;
+    if !ticks_f.is_finite() || ticks_f < 1.0_f32 {
+        return 0;
+    }
+    let bits = ticks_f.to_bits();
+    let exponent = (bits >> 23) & 0xff;
+    let mantissa = (bits & 0x007f_ffff) | 0x0080_0000;
+    // IEEE-754 `f32` represents `mantissa * 2^(exponent - 150)`.
+    if exponent <= 150 {
+        mantissa >> (150 - exponent)
+    } else if exponent < 182 {
+        mantissa << (exponent - 150)
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrapped_ticks_from_seconds;
+
+    #[test]
+    fn pre_606_seconds_wrap_mod_u32_instead_of_saturating() {
+        assert_eq!(wrapped_ticks_from_seconds(0.0), 0);
+        assert_eq!(wrapped_ticks_from_seconds(-10.0), 0);
+        assert_eq!(wrapped_ticks_from_seconds(f32::NAN), 0);
+        assert_eq!(wrapped_ticks_from_seconds(f32::INFINITY), 0);
+        assert_eq!(wrapped_ticks_from_seconds(1.0e36), 0);
+        assert_eq!(wrapped_ticks_from_seconds(1.5), 15_000);
+        assert_eq!(wrapped_ticks_from_seconds(400_000.0), 4_000_000_000);
+        assert_eq!(wrapped_ticks_from_seconds(429_496.72), 0);
+        assert_eq!(wrapped_ticks_from_seconds(429_497.0), 2_560);
+        assert_eq!(wrapped_ticks_from_seconds(1_000_000.0), 1_410_065_408);
     }
 }

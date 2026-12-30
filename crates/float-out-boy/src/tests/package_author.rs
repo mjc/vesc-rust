@@ -1,35 +1,48 @@
 use crate::package::RideData;
 use crate::protocol::{
     FLOAT_OUT_BOY_REALTIME_DATA_ITEMS, FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS,
-    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataMode, FloatOutBoyAllDataRequest,
-    FloatOutBoyBeepReason, FloatOutBoyChargingState, FloatOutBoyDarkRideState,
-    FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadState, FloatOutBoyMode,
-    FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem, FloatOutBoyRideState,
-    FloatOutBoyRunState, FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
-    FloatOutBoyWheelSlipState, encode_float_out_boy_all_data_fault_response,
+    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyBeepReason, FloatOutBoyChargingState,
+    FloatOutBoyDarkRideState, FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadState,
+    FloatOutBoyMode, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem,
+    FloatOutBoyRideState, FloatOutBoyRunState, FloatOutBoySetpointAdjustment,
+    FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
+    encode_float_out_boy_all_data_fault_response, parse_all_data_mode,
 };
 use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
 use vescpkg_rs::*;
 
+fn encode_all_data(
+    payloads: &RideData,
+    live: crate::protocol::FloatOutBoyAllDataLiveValues,
+    mode: u8,
+) -> std::vec::Vec<u8> {
+    let mut buf = [0_u8; 64];
+    let len = payloads
+        .encode_response_into(live, mode, &mut buf)
+        .expect("all-data response fits in 64 bytes");
+    buf[..len].to_vec()
+}
+
 #[test]
 fn test_package_lib_init_installs_state_and_runs_startup() {
-    let _firmware = FirmwareTest::new();
-    let package = TestPackage::<crate::FloatOutBoyPackage>::start()
+    let firmware = FirmwareTest::new();
+    let package = TestPackage::<crate::FloatOutBoyPackage>::start(&firmware)
         .expect("start Float Out Boy package in host tests");
     // Upstream Float Out Boy v1.2.1 installs `stop`/`Data *` at
     // `third_party/float-out-boy/src/main.c:2431-2432` before the registration tail at
     // `third_party/float-out-boy/src/main.c:2456-2459`; host test builds run
     // the full startup sequence against the `test-support` firmware shims.
-    assert!(package.is_state_installed());
-    assert!(package.stop());
+    assert!(!package.shared().runtime_flags().startup_configured());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
 fn package_author_builds_source_startup_all_data_payload() {
     let payloads = RideData::default();
-    let response = payloads.encode_response(
+    let response = encode_all_data(
+        &payloads,
         crate::protocol::FloatOutBoyAllDataLiveValues::default(),
-        FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(4)),
+        4,
     );
 
     assert_eq!(
@@ -46,7 +59,7 @@ fn package_author_builds_source_startup_all_data_payload() {
     );
     assert_eq!(payloads.footpad().state(), FloatOutBoyFootpadState::None);
     assert_eq!(
-        response.as_bytes(),
+        response.as_slice(),
         &[
             101, 10, 4, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 128, 128, 128, 128, 128, 128, 0, 0, 128, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 222, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -163,21 +176,13 @@ fn package_author_reads_every_float_out_boy_state_wire_id() {
 
 #[test]
 fn package_author_parses_all_data_requests_without_raw_packet_checks() {
-    let request = FloatOutBoyAllDataRequest::parse_payload(&[4])
-        .expect("all-data mode 4 payload should parse");
+    let mode = parse_all_data_mode(&[4]).expect("all-data mode 4 payload should parse");
 
-    assert_eq!(request.mode(), FloatOutBoyAllDataMode::from_source_id(4));
-    assert_eq!(request.mode().source_id(), 4);
-    assert!(request.mode().includes_mode2());
-    assert!(request.mode().includes_mode3());
-    assert!(request.mode().includes_mode4());
-    assert!(FloatOutBoyAllDataRequest::parse_payload(&[]).is_none());
-    assert!(FloatOutBoyAllDataRequest::parse_payload(&[4, 1]).is_none());
+    assert_eq!(mode, 4);
+    assert!(parse_all_data_mode(&[]).is_none());
+    assert!(parse_all_data_mode(&[4, 1]).is_none());
     assert_eq!(
-        FloatOutBoyAllDataRequest::parse_payload(&[9])
-            .expect("Float Out Boy source accepts high all-data modes")
-            .mode()
-            .source_id(),
+        parse_all_data_mode(&[9]).expect("Float Out Boy source accepts high all-data modes"),
         9
     );
 }
@@ -288,9 +293,8 @@ fn package_author_encodes_all_data_base_response_like_float_out_boy_v1_2_1() {
 #[test]
 fn package_author_encodes_all_data_fault_response_like_float_out_boy_v1_2_1() {
     assert_eq!(
-        encode_float_out_boy_all_data_fault_response(FirmwareFaultWireCode::from_wire_code(5))
-            .as_bytes(),
-        &[101, 10, 69, 5]
+        encode_float_out_boy_all_data_fault_response(FirmwareFaultWireCode::from_wire_code(5)),
+        [101, 10, 69, 5]
     );
 }
 
@@ -299,36 +303,36 @@ fn package_author_dispatches_all_data_responses_from_typed_request_mode() {
     let payloads = crate::package::test_support::sample_all_data_payloads();
 
     assert_eq!(
-        payloads
-            .encode_response(
-                crate::package::test_support::sample_reply_telemetry(),
-                FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(1))
-            )
-            .as_bytes(),
+        encode_all_data(
+            &payloads,
+            crate::package::test_support::sample_reply_telemetry(),
+            1,
+        )
+        .as_slice(),
         &[
             101, 10, 1, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
             38, 132, 2, 208, 4, 176, 0, 30, 0, 50, 255, 236, 103, 6,
         ]
     );
     assert_eq!(
-        payloads
-            .encode_response(
-                crate::package::test_support::sample_reply_telemetry(),
-                FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(2))
-            )
-            .as_bytes(),
+        encode_all_data(
+            &payloads,
+            crate::package::test_support::sample_reply_telemetry(),
+            2,
+        )
+        .as_slice(),
         &[
             101, 10, 2, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
             38, 132, 2, 208, 4, 176, 0, 30, 0, 50, 255, 236, 103, 6, 66, 128, 0, 0, 88, 103, 0,
         ]
     );
     assert_eq!(
-        payloads
-            .encode_response(
-                crate::package::test_support::sample_reply_telemetry(),
-                FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(3))
-            )
-            .as_bytes(),
+        encode_all_data(
+            &payloads,
+            crate::package::test_support::sample_reply_telemetry(),
+            3,
+        )
+        .as_slice(),
         &[
             101, 10, 3, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
             38, 132, 2, 208, 4, 176, 0, 30, 0, 50, 255, 236, 103, 6, 66, 128, 0, 0, 88, 103, 0, 0,
@@ -336,12 +340,12 @@ fn package_author_dispatches_all_data_responses_from_typed_request_mode() {
         ]
     );
     assert_eq!(
-        payloads
-            .encode_response(
-                crate::package::test_support::sample_reply_telemetry(),
-                FloatOutBoyAllDataRequest::new(FloatOutBoyAllDataMode::from_source_id(9))
-            )
-            .as_bytes(),
+        encode_all_data(
+            &payloads,
+            crate::package::test_support::sample_reply_telemetry(),
+            9,
+        )
+        .as_slice(),
         &[
             101, 10, 9, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
             38, 132, 2, 208, 4, 176, 0, 30, 0, 50, 255, 236, 103, 6, 66, 128, 0, 0, 88, 103, 0, 0,

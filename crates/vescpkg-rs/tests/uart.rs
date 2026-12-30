@@ -2,19 +2,43 @@
 //! Integration coverage for the exclusive UART capability.
 
 use vescpkg_rs::{
-    BaudRate, PackageRuntimeState, PackageStateStore, UartDuplexMode, UartSession,
-    test_support::FirmwareTest,
+    BaudRate, Firmware, FirmwareEffects, NoAppDataReply, PackageMutex, PackageStartContext,
+    PackageStartError, PackageStopDisposition, PayloadInit, UartDuplexMode, UartSession,
+    VescPackage, test_support::FirmwareTest,
 };
 
 struct PackageState {
-    _session: Option<UartSession>,
+    _session: PackageMutex<Option<UartSession>>,
 }
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct UartPackage;
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+impl VescPackage for UartPackage {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let baud = BaudRate::try_new(115_200).expect("valid baud");
+        let session = fw
+            .uart()
+            .take_over(baud, UartDuplexMode::FullDuplex)
+            .expect("UART session");
+        payload.write_shared(PackageState {
+            _session: PackageMutex::new(Some(session)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -65,18 +89,10 @@ fn uart_reports_absent_optional_slots() {
 fn package_stop_releases_uart_state_before_next_takeover() {
     let firmware = FirmwareTest::new();
     let baud = BaudRate::try_new(115_200).unwrap();
-    let session = firmware
-        .uart()
-        .take_over(baud, UartDuplexMode::FullDuplex)
-        .expect("UART session");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _session: Some(session),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let package = firmware
+        .start_package::<UartPackage>()
+        .expect("start package with UART session");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let _reacquired = firmware
         .uart()

@@ -32,8 +32,8 @@
 
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::{
-    CustomConfigImage, DigitalOutputLevel, DigitalPin, Eeprom, EepromWordOffset, FocAudio,
-    FocAudioError, Gpio, GpioError, GpioMode,
+    AppDataReplyBuffer, CustomConfigImage, DigitalOutputLevel, DigitalPin, Eeprom,
+    EepromWordOffset, FocAudio, FocAudioError, Gpio, GpioError, GpioMode,
 };
 
 const CMD_CLOCK: u8 = 1;
@@ -119,13 +119,6 @@ fn ext_hw_diag(_args: LispArgs<'_>) -> LispValue {
     LispValue::from(42_i16)
 }
 
-const fn package_extensions() -> [ExtensionDescriptor; 2] {
-    [
-        ExtensionDescriptor::stateless(EXT_TRIPLE, ext_triple),
-        ExtensionDescriptor::stateless(EXT_HW_DIAG, ext_hw_diag),
-    ]
-}
-
 fn play_restrained_beep(audio: FocAudio) -> u8 {
     match audio.beep(
         Frequency::from_hertz(440.0),
@@ -154,43 +147,55 @@ struct HardwarePackage;
 struct HardwareAppData;
 
 impl VescPackage for HardwarePackage {
-    type State = ();
+    type Shared = ();
+    type Imu = ();
+    type AppData = HardwareAppData;
+    type AppDataReply = AppDataReplyBuffer<16>;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(start: PackageStart<'_>) -> Result<StatefulPackageStart<'_, ()>, PackageStartError> {
-        let mut started = start.install_stateless()?;
-        started.register_app_data::<HardwareAppData>()?;
-        started.register_extensions(package_extensions())?;
-        Ok(started)
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(());
+        payload.write_app_data(HardwareAppData);
+        Ok(())
+    }
+
+    fn start(ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        ctx.register_extension_fn(EXT_TRIPLE, |(): &(), args, _| ext_triple(args))?;
+        ctx.register_extension_fn(EXT_HW_DIAG, |(): &(), args, _| ext_hw_diag(args))?;
+        Ok(())
     }
 }
 
-vescpkg_rs::vesc_package!(HardwarePackage, app_data = HardwareAppData);
+vescpkg_rs::vesc_package!(HardwarePackage);
 
-impl AppDataHandler for HardwareAppData {
-    type State = ();
-
+impl AppDataHandler<()> for HardwareAppData {
     fn handle(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        _shared: &(),
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
     ) {
         let bytes = packet.as_bytes();
-        let firmware = context.firmware();
         match bytes {
             [CMD_CLOCK] => {
-                let clock = firmware.clock();
+                let clock = fw.clock();
                 let payload = ClockReply {
                     system_ticks: clock.now().as_ticks(),
                     uptime_ms: clock.now().since_wrap().as_millis(),
                     high_res_ticks: clock.high_res_now().as_ticks(),
                 }
                 .to_wire_bytes();
-                let _ = reply.write(&payload);
+                let _ = reply.write_bytes(&payload);
             }
             [CMD_READ_CONFIG] => {
-                let saved = context.with_effects(|effects| {
-                    HardwareConfig::read_from(effects.eeprom()).map(HardwareConfig::value)
-                });
+                let saved = HardwareConfig::read_from(io.eeprom()).map(HardwareConfig::value);
                 let payload = match saved {
                     Some(value) => ConfigReply { present: 1, value },
                     None => ConfigReply {
@@ -199,24 +204,22 @@ impl AppDataHandler for HardwareAppData {
                     },
                 }
                 .to_wire_bytes();
-                let _ = reply.write(&payload);
+                let _ = reply.write_bytes(&payload);
             }
             [CMD_WRITE_CONFIG, ..] => {
                 let Some(request) = WriteConfigRequest::decode(bytes) else {
                     return;
                 };
-                let ok = context.with_effects(|effects| {
-                    HardwareConfig::new(request.value).write_to(effects.eeprom())
-                });
-                let _ = reply.write(&[CMD_WRITE_CONFIG, u8::from(ok)]);
+                let ok = HardwareConfig::new(request.value).write_to(io.eeprom());
+                let _ = reply.write_bytes(&[CMD_WRITE_CONFIG, u8::from(ok)]);
             }
             [CMD_BEEP] => {
-                let status = play_restrained_beep(firmware.audio());
-                let _ = reply.write(&[CMD_BEEP, status]);
+                let status = play_restrained_beep(fw.audio());
+                let _ = reply.write_bytes(&[CMD_BEEP, status]);
             }
             [CMD_PULSE_GPIO] => {
-                let ok = pulse_display_pins(firmware.gpio()).is_ok();
-                let _ = reply.write(&[CMD_PULSE_GPIO, u8::from(ok)]);
+                let ok = pulse_display_pins(fw.gpio()).is_ok();
+                let _ = reply.write_bytes(&[CMD_PULSE_GPIO, u8::from(ok)]);
             }
             _ => {}
         }
@@ -249,7 +252,7 @@ mod tests {
                 high_res_ticks: 77,
             })
         );
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]
@@ -288,7 +291,7 @@ mod tests {
                 .as_bytes(),
             Some(&[CMD_WRITE_CONFIG, 0][..])
         );
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]
@@ -315,7 +318,7 @@ mod tests {
                 Some(&[CMD_PULSE_GPIO, 1][..])
             );
         }
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 
     #[test]

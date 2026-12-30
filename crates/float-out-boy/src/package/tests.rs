@@ -1,9 +1,10 @@
+use super::FloatOutBoyPackageState;
 use super::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
-use super::{FloatOutBoyPackageState, start};
-use crate::package::test_support::default_float_out_boy_config_bytes;
-use vescpkg_rs::SystemInstant;
-use vescpkg_rs::TickDuration;
-use vescpkg_rs::test_support::{FirmwareTest, is_package_state_installed};
+use crate::package::test_support::{
+    FloatOutBoyPackageTestExt, default_float_out_boy_config_bytes, stationary_imu_sample,
+};
+use vescpkg_rs::test_support::FirmwareTest;
+use vescpkg_rs::{Angle, PackageStopDisposition, SystemInstant, TickDuration};
 
 #[test]
 fn deadline_expires_only_after_the_last_allowed_tick() {
@@ -34,12 +35,17 @@ fn deadline_preserves_the_strict_boundary_across_wrap() {
 }
 
 #[test]
-fn start_rejects_missing_loader_before_spawning_or_registering() {
-    let _firmware = FirmwareTest::new();
-    let missing_loader = vescpkg_rs::test_support::package_start_without_loader();
+fn start_rejects_failed_aux_spawn_before_registering_extensions() {
+    let firmware = FirmwareTest::new();
+    firmware.fail_second_thread_spawn();
 
-    assert!(start(missing_loader).is_err());
-    assert!(!is_package_state_installed::<FloatOutBoyPackageState>());
+    assert!(
+        firmware
+            .start_package::<crate::FloatOutBoyPackage>()
+            .is_err()
+    );
+    assert_eq!(firmware.thread_spawn_count(), 2);
+    assert_eq!(firmware.registered_extension_count(), 0);
 }
 
 #[test]
@@ -49,9 +55,11 @@ fn start_installs_state_and_returns_ok_with_loader() {
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start float-out-boy");
 
-    assert!(package.is_state_installed());
-    assert!(package.stop());
-    assert!(!is_package_state_installed::<FloatOutBoyPackageState>());
+    assert_eq!(
+        package.get_custom_config(false),
+        default_float_out_boy_config_bytes().to_vec()
+    );
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -69,11 +77,7 @@ fn firmware_test_starts_and_steps_float_out_boy_workers_and_callbacks() {
         .expect("FOB aux worker");
 
     fw.advance_us(2_000);
-    assert!(
-        pkg.dispatch_imu_read(crate::package::test_support::stationary_imu_sample(
-            vescpkg_rs::Angle::ZERO
-        ))
-    );
+    assert!(pkg.dispatch_imu_read(stationary_imu_sample(Angle::ZERO)));
     assert!(main.step().is_some());
     assert!(aux.step().is_some());
 
@@ -83,7 +87,7 @@ fn firmware_test_starts_and_steps_float_out_boy_workers_and_callbacks() {
     let bytes = reply.as_bytes().expect("realtime response");
     assert_eq!(&bytes[..2], &[101, 31]);
     assert!(bytes.len() > 2, "realtime response has a payload");
-    assert!(pkg.stop());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -95,19 +99,289 @@ fn package_stops_after_aux_worker_with_active_leds_exits() {
         .expect("start FOB");
     let mut config = default_float_out_boy_config_bytes();
     config[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
-    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
-        .expect("package state");
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     {
-        let _main = pkg
+        let mut main = pkg
             .worker::<FloatOutBoyMainWorker>()
             .expect("FOB main worker");
         let mut aux = pkg
             .worker::<FloatOutBoyAuxWorker>()
             .expect("FOB aux worker");
         assert!(aux.step().is_some());
-        pkg.with_state(|state| assert!(state.internal_leds_operational()))
-            .expect("package state");
+        assert!(main.step().is_some());
+        assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
     }
 
-    assert!(pkg.stop());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[test]
+fn start_tokens_and_channel_perms_are_zero_sized() {
+    assert_eq!(core::mem::size_of::<super::state::MainWorkerSeed>(), 0);
+    assert_eq!(core::mem::size_of::<super::state::AuxWorkerSeed>(), 0);
+    assert_eq!(core::mem::size_of::<super::FloatOutBoyStartTokens>(), 0);
+    assert_eq!(core::mem::size_of::<super::state::AppDataChannelPerms>(), 0);
+}
+
+#[test]
+fn set_cfg_immediate_get_cfg_returns_pending_config_before_main_ticks() {
+    let fw = FirmwareTest::new();
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    let mut incoming = default_float_out_boy_config_bytes();
+    incoming[4..6].copy_from_slice(&0x0123_u16.to_be_bytes());
+    incoming[incoming.len() - 1] = 0; // is_default = false
+
+    assert_eq!(pkg.set_custom_config(&incoming), Ok(()));
+    assert_eq!(pkg.get_custom_config(false), incoming.to_vec());
+
+    // Even before Main runs, active_config still holds defaults while pending_config is newer.
+    assert_eq!(
+        pkg.with_state(|s| s.serialized_config()[4..6].to_vec()),
+        default_float_out_boy_config_bytes()[4..6].to_vec()
+    );
+
+    // Once Main ticks, Main applies pending_config and get_cfg stays consistent.
+    let mut main = pkg
+        .worker::<FloatOutBoyMainWorker>()
+        .expect("FOB main worker");
+    assert!(main.step().is_some());
+    assert!(main.step().is_some());
+    assert_eq!(
+        pkg.with_state(|s| s.serialized_config()[4..6].to_vec()),
+        incoming[4..6].to_vec()
+    );
+    assert_eq!(pkg.get_custom_config(false), incoming.to_vec());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[test]
+fn full_res_94_byte_rt_tune_round_trips_losslessly_through_rt_tune_full_mailbox() {
+    let fw = FirmwareTest::new();
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    let mut main = pkg
+        .worker::<FloatOutBoyMainWorker>()
+        .expect("FOB main worker");
+
+    let mut packet = std::vec![
+        crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+        crate::protocol::FloatOutBoyAppDataCommand::RtTune.id(),
+    ];
+    let mut payload = [0_u8; super::callbacks::RT_TUNE_FULL_MAX_LEN];
+    // Set kp (full-res slot 0, bytes 26..28) = 345, kp2 (slot 1, bytes 28..30) = 123,
+    // brake_tilt_lingering (last slot 33, bytes 92..94) = 4321.
+    payload[26..28].copy_from_slice(&345_i16.to_be_bytes());
+    payload[28..30].copy_from_slice(&123_i16.to_be_bytes());
+    payload[92..94].copy_from_slice(&4321_i16.to_be_bytes());
+    packet.extend_from_slice(&payload);
+
+    assert_eq!(
+        pkg.dispatch_app_data(&packet)
+            .and_then(|reply| reply.as_bytes().map(<[u8]>::to_vec)),
+        None
+    );
+    assert!(main.step().is_some());
+    assert!(main.step().is_some());
+
+    pkg.with_state(|state| {
+        let cfg = state.serialized_config();
+        assert_eq!(&cfg[4..6], &345_i16.to_be_bytes());
+        assert_eq!(&cfg[6..8], &123_i16.to_be_bytes());
+        assert_eq!(&cfg[178..180], &4321_i16.to_be_bytes());
+    });
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[test]
+fn non_recorder_paths_complete_while_data_recorder_mutex_is_held() {
+    use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
+    use std::sync::{Arc, Barrier};
+    let fw = FirmwareTest::new();
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    let mut main = pkg
+        .worker::<FloatOutBoyMainWorker>()
+        .expect("FOB main worker");
+    let mut aux = pkg
+        .worker::<FloatOutBoyAuxWorker>()
+        .expect("FOB aux worker");
+
+    let held = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let outcome = std::thread::scope(|scope| {
+        let shared = pkg.shared();
+        let held_tx = Arc::clone(&held);
+        let release_rx = Arc::clone(&release);
+        let holder = scope.spawn(move || {
+            let mut lock = vescpkg_rs::NoSlowIo::new_for_test();
+            shared.with_data_recorder_locked_for_test(&mut lock, || {
+                held_tx.wait();
+                release_rx.wait();
+            });
+        });
+
+        held.wait();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let p = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
+            let mut cfg = default_float_out_boy_config_bytes();
+            cfg[cfg.len() - 1] = 0; // set_config clears meta.is_default
+            assert_eq!(pkg.set_custom_config(&cfg), Ok(()));
+            assert_eq!(pkg.get_custom_config(false), cfg.to_vec());
+            let _ = pkg.dispatch_extension("ext-bms", &[]);
+            assert!(pkg.dispatch_imu_read(stationary_imu_sample(Angle::ZERO)));
+            assert!(
+                pkg.dispatch_app_data(&[p, FloatOutBoyAppDataCommand::GetAllData.id(), 1])
+                    .is_some()
+            );
+            assert!(
+                pkg.dispatch_app_data(&[p, FloatOutBoyAppDataCommand::LcmLightInfo.id()])
+                    .is_some()
+            );
+            assert!(
+                pkg.dispatch_app_data(&[p, FloatOutBoyAppDataCommand::LcmDeviceInfo.id()])
+                    .is_some()
+            );
+            assert!(
+                pkg.dispatch_app_data(&[p, FloatOutBoyAppDataCommand::LcmPoll.id()])
+                    .is_some()
+            );
+            assert!(
+                pkg.dispatch_app_data(&[p, FloatOutBoyAppDataCommand::AlertsList.id()])
+                    .is_some()
+            );
+            assert!(aux.step().is_some());
+            assert!(main.step().is_some());
+        }));
+        release.wait();
+        holder.join().expect("holder thread exited cleanly");
+        result
+    });
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[test]
+fn lcm_runs_lock_free_in_app_data_and_syncs_brightness_via_lcm_sync_word() {
+    let fw = FirmwareTest::new();
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    let mut main = pkg
+        .worker::<FloatOutBoyMainWorker>()
+        .expect("FOB main worker");
+
+    let mut cfg = default_float_out_boy_config_bytes();
+    cfg[232] = crate::leds::FloatOutBoyLedMode::External.id();
+    cfg[187..189].copy_from_slice(&4100_u16.to_be_bytes()); // front = 41%
+    cfg[201..203].copy_from_slice(&8200_u16.to_be_bytes()); // headlights = 82%
+    cfg[214..216].copy_from_slice(&1500_u16.to_be_bytes()); // status off = 15%
+    cfg[216..218].copy_from_slice(&6300_u16.to_be_bytes()); // status on = 63%
+    assert_eq!(pkg.set_custom_config(&cfg), Ok(()));
+    assert!(main.step().is_some());
+    assert!(main.step().is_some());
+
+    // Synced configured brightness appears on LcmLightInfo without touching main_state.
+    let info = pkg
+        .dispatch_app_data(&[101, 25])
+        .expect("LcmLightInfo reply");
+    assert_eq!(
+        info.as_bytes(),
+        Some(&[101, 25, 3, 82, 41, 63, 0, 0, 0, 0, 0, 0][..])
+    );
+
+    // Local AppData LcmLightCtrl override sticks across subsequent LcmPoll/LcmLightInfo.
+    assert_eq!(
+        pkg.dispatch_app_data(&[101, 26, 11, 22, 33, 0xde, 0xad])
+            .and_then(|reply| reply.as_bytes().map(<[u8]>::to_vec)),
+        None
+    );
+    let poll = pkg
+        .dispatch_app_data(&[101, 24, b'F', b'O', b'B', 0])
+        .expect("LcmPoll reply");
+    let poll_bytes = poll.as_bytes().expect("poll bytes");
+    assert_eq!(&poll_bytes[11..], &[11, 22, 33, 0xde, 0xad]);
+
+    let dev = pkg
+        .dispatch_app_data(&[101, 27])
+        .expect("LcmDeviceInfo reply");
+    assert_eq!(dev.as_bytes(), Some(&[101, 27, b'F', b'O', b'B', 0][..]));
+
+    // A fresh config push from Main bumps LcmSyncWord generation and overwrites local brightness.
+    cfg[201..203].copy_from_slice(&5500_u16.to_be_bytes());
+    assert_eq!(pkg.set_custom_config(&cfg), Ok(()));
+    assert!(main.step().is_some());
+    let updated_info = pkg
+        .dispatch_app_data(&[101, 25])
+        .expect("updated LcmLightInfo reply");
+    assert_eq!(
+        updated_info.as_bytes(),
+        Some(&[101, 25, 3, 55, 41, 63, 0, 0, 0, 0, 0, 0][..])
+    );
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[test]
+fn runtime_flags_pack_and_unpack_every_field() {
+    use super::state::{ControllerInputSource, RuntimeFlagsSnapshot};
+    use crate::protocol::FloatOutBoyMode;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    for source in [
+        ControllerInputSource::Disabled,
+        ControllerInputSource::Remote,
+        ControllerInputSource::Ppm,
+    ] {
+        for mode in [0_u8, 1, 5, 15] {
+            for ride_mode in [
+                FloatOutBoyMode::Normal,
+                FloatOutBoyMode::Handtest,
+                FloatOutBoyMode::Flywheel,
+            ] {
+                for ack in [0_u8, 1, 31, 63] {
+                    for bits in 0_u8..128 {
+                        let internal = bits & 1 != 0;
+                        let external = bits & 2 != 0;
+                        let running = bits & 4 != 0;
+                        let configured = bits & 8 != 0;
+                        let bms = bits & 16 != 0;
+                        let enabled = bits & 32 != 0;
+                        let headlights = bits & 64 != 0;
+                        let flags = AtomicU32::new(0);
+                        let packed = RuntimeFlagsSnapshot::new()
+                            .with_controller_input_source(source)
+                            .with_hardware_led_mode_id(mode)
+                            .with_internal_leds_capable(internal)
+                            .with_external_leds_enabled(external)
+                            .with_lights_enabled(enabled)
+                            .with_headlights_enabled(headlights)
+                            .with_lights_cmd_ack(ack)
+                            .with_running(running)
+                            .with_startup_configured(configured)
+                            .with_bms_enabled(bms)
+                            .with_mode(ride_mode);
+                        flags.store(packed.bits(), Ordering::Release);
+                        let loaded = RuntimeFlagsSnapshot::from_bits(flags.load(Ordering::Acquire));
+                        assert_eq!(loaded.controller_input_source(), source);
+                        assert_eq!(loaded.hardware_led_mode_id(), mode);
+                        assert_eq!(loaded.internal_leds_capable(), internal);
+                        assert_eq!(loaded.external_leds_enabled(), external);
+                        assert_eq!(loaded.lights_enabled(), enabled);
+                        assert_eq!(loaded.headlights_enabled(), headlights);
+                        assert_eq!(loaded.lights_cmd_ack(), ack);
+                        assert_eq!(loaded.is_running(), running);
+                        assert_eq!(loaded.startup_configured(), configured);
+                        assert_eq!(loaded.bms_enabled(), bms);
+                        assert_eq!(loaded.mode(), ride_mode);
+                    }
+                }
+            }
+        }
+    }
 }

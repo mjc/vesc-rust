@@ -14,6 +14,12 @@ impl BmsTemperature {
         Self(degrees_celsius)
     }
 
+    /// Return the temperature in whole degrees Celsius.
+    #[must_use]
+    pub const fn as_degrees_celsius(self) -> i32 {
+        self.0
+    }
+
     /// Decode VESC's signed one-byte BMS temperature configuration.
     #[must_use]
     pub fn from_config_byte(encoded: u8) -> Self {
@@ -107,33 +113,15 @@ impl BmsPolicy {
         temperature_policy: BmsTemperaturePolicy::AlwaysCheck,
     };
 
-    fn parse_startup_sample_age(value: VescSeconds) -> Result<VescSeconds, BmsPolicyError> {
-        match (
-            value.as_seconds().is_finite(),
-            value.as_seconds().partial_cmp(&0.0),
-        ) {
-            (true, Some(core::cmp::Ordering::Equal | core::cmp::Ordering::Greater)) => Ok(value),
-            _ => Err(BmsPolicyError::InvalidStartupSampleAge),
-        }
-    }
-
-    fn parse_stale_timeout(value: VescSeconds) -> Result<VescSeconds, BmsPolicyError> {
-        match (
-            value.as_seconds().is_finite(),
-            value.as_seconds().partial_cmp(&0.0),
-        ) {
-            (true, Some(core::cmp::Ordering::Equal | core::cmp::Ordering::Greater)) => Ok(value),
-            _ => Err(BmsPolicyError::InvalidStaleTimeout),
-        }
-    }
-
-    fn parse_startup_grace_window(value: VescSeconds) -> Result<VescSeconds, BmsPolicyError> {
-        match (
-            value.as_seconds().is_finite(),
-            value.as_seconds().partial_cmp(&0.0),
-        ) {
-            (true, Some(core::cmp::Ordering::Equal | core::cmp::Ordering::Greater)) => Ok(value),
-            _ => Err(BmsPolicyError::InvalidStartupGraceWindow),
+    const fn parse_duration(
+        value: VescSeconds,
+        error: BmsPolicyError,
+    ) -> Result<VescSeconds, BmsPolicyError> {
+        let seconds = value.as_seconds();
+        if seconds.is_finite() && seconds >= 0.0 {
+            Ok(value)
+        } else {
+            Err(error)
         }
     }
 
@@ -142,16 +130,34 @@ impl BmsPolicy {
     /// # Errors
     ///
     /// Returns [`BmsPolicyError`] when any duration is non-finite or negative.
-    pub fn try_new(
+    pub const fn try_new(
         startup_sample_age: VescSeconds,
         stale_timeout: VescSeconds,
         startup_grace_window: VescSeconds,
         temperature_policy: BmsTemperaturePolicy,
     ) -> Result<Self, BmsPolicyError> {
+        let startup_sample_age =
+            match Self::parse_duration(startup_sample_age, BmsPolicyError::InvalidStartupSampleAge)
+            {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+        let stale_timeout =
+            match Self::parse_duration(stale_timeout, BmsPolicyError::InvalidStaleTimeout) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+        let startup_grace_window = match Self::parse_duration(
+            startup_grace_window,
+            BmsPolicyError::InvalidStartupGraceWindow,
+        ) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
         Ok(Self {
-            startup_sample_age: Self::parse_startup_sample_age(startup_sample_age)?,
-            stale_timeout: Self::parse_stale_timeout(stale_timeout)?,
-            startup_grace_window: Self::parse_startup_grace_window(startup_grace_window)?,
+            startup_sample_age,
+            stale_timeout,
+            startup_grace_window,
             temperature_policy,
         })
     }
@@ -464,13 +470,20 @@ impl BmsFaults {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupGrace {
+    Unset,
+    Pending { started_at: SystemInstant },
+    Elapsed,
+}
+
 /// Shared latest-sample, fault-mask, and startup-grace BMS monitor state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BmsMonitor {
     policy: BmsPolicy,
     sample: BmsSample,
     faults: BmsFaults,
-    start_ticks: Option<SystemInstant>,
+    startup_grace: StartupGrace,
     last_push_ticks: Option<SystemInstant>,
     sample_stale: bool,
 }
@@ -483,7 +496,7 @@ impl BmsMonitor {
             policy,
             sample: BmsSample::with_startup_age(policy.startup_sample_age()),
             faults: BmsFaults::empty(),
-            start_ticks: None,
+            startup_grace: StartupGrace::Unset,
             last_push_ticks: None,
             sample_stale: false,
         }
@@ -499,25 +512,44 @@ impl BmsMonitor {
     pub fn record_sample(&mut self, sample: BmsSample) {
         self.sample = sample;
         self.last_push_ticks = None;
+        self.sample_stale = false;
     }
 
     /// Set the package startup epoch used for connection-fault grace.
     pub fn initialize_start_epoch(&mut self, now: SystemInstant) {
-        self.start_ticks = Some(now);
+        self.startup_grace = StartupGrace::Pending { started_at: now };
     }
 
     /// Refresh the fault mask from the latest sample and thresholds.
     pub fn refresh(&mut self, thresholds: BmsThresholds, now: SystemInstant) {
-        let last_push_ticks = *self.last_push_ticks.get_or_insert(now);
-        let message_age = self.sample.message_age()
-            + now
-                .wrapping_duration_since(last_push_ticks)
-                .as_vesc_seconds();
-        let sample = self.sample.with_message_age(message_age);
-        self.sample_stale = is_age_stale(sample.message_age(), self.policy.stale_timeout());
-        let start_ticks = *self.start_ticks.get_or_insert(now);
-        let startup_timeout_elapsed = now.wrapping_duration_since(start_ticks)
-            > self.policy.startup_grace_window().saturating_to_ticks();
+        let sample = if self.sample_stale {
+            self.sample
+                .with_message_age(VescSeconds::from_seconds(f32::INFINITY))
+        } else {
+            let last_push_ticks = *self.last_push_ticks.get_or_insert(now);
+            let message_age = self.sample.message_age()
+                + now
+                    .wrapping_duration_since(last_push_ticks)
+                    .as_vesc_seconds();
+            let sample = self.sample.with_message_age(message_age);
+            self.sample_stale = is_age_stale(sample.message_age(), self.policy.stale_timeout());
+            sample
+        };
+        let startup_timeout_elapsed = match self.startup_grace {
+            StartupGrace::Unset => {
+                self.startup_grace = StartupGrace::Pending { started_at: now };
+                false
+            }
+            StartupGrace::Pending { started_at } => {
+                let elapsed = now.wrapping_duration_since(started_at)
+                    > self.policy.startup_grace_window().saturating_to_ticks();
+                if elapsed {
+                    self.startup_grace = StartupGrace::Elapsed;
+                }
+                elapsed
+            }
+            StartupGrace::Elapsed => true,
+        };
         self.faults = BmsFaults::evaluate(
             sample,
             thresholds,
@@ -794,6 +826,11 @@ mod tests {
         monitor.refresh(thresholds, SystemInstant::from_ticks(70_101));
         assert_eq!(monitor.faults(), BmsFaults::CONNECTION);
 
+        // After crossing the startup grace window, a full 32-bit tick wrap
+        // (~4.97 days) must never re-arm startup grace.
+        monitor.refresh(thresholds, SystemInstant::from_ticks(100));
+        assert_eq!(monitor.faults(), BmsFaults::CONNECTION);
+
         let sample =
             BmsSample::try_from_telemetry(3.9, 4.0, 20, 30, 35, 0.0).expect("finite BMS sample");
         monitor.record_sample(sample);
@@ -977,5 +1014,11 @@ mod tests {
             BmsTemperature::from_degrees_celsius(-10).try_to_config_byte(),
             Some((-10_i8) as u8)
         );
+        for degrees in [i32::MIN, -10, 0, 25, i32::MAX] {
+            assert_eq!(
+                BmsTemperature::from_degrees_celsius(degrees).as_degrees_celsius(),
+                degrees
+            );
+        }
     }
 }

@@ -27,7 +27,6 @@ pub struct FloatOutBoyHardwareLedsConfig {
     pub rear: FloatOutBoyLedStripConfig,
 }
 
-#[cfg(test)]
 impl Default for FloatOutBoyHardwareLedsConfig {
     fn default() -> Self {
         Self {

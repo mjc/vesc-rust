@@ -14,15 +14,15 @@ const DEFAULT_CURRENT_FILTER_FREQUENCY: Frequency = Frequency::from_hertz(20.0);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(in crate::package) struct MotorConfigSnapshot {
-    pub(super) duty_max_with_margin: DutyCycleLimit,
-    pub(super) motor_current_limits: DirectionalCurrentLimits<MotorCurrentLimit>,
-    pub(super) battery_current_limits: DirectionalCurrentLimits<InputCurrent>,
-    pub(super) mosfet_temperature_limit_start: TemperatureLimitStart,
-    pub(super) motor_temperature_limit_start: TemperatureLimitStart,
-    pub(super) battery_cell_count: Option<BatteryCellCount>,
-    pub(super) motor_torque_constant: Option<crate::motor_torque::MotorTorqueConstant>,
+    pub(in crate::package) duty_max_with_margin: DutyCycleLimit,
+    pub(in crate::package) motor_current_limits: DirectionalCurrentLimits<MotorCurrentLimit>,
+    pub(in crate::package) battery_current_limits: DirectionalCurrentLimits<InputCurrent>,
+    pub(in crate::package) mosfet_temperature_limit_start: TemperatureLimitStart,
+    pub(in crate::package) motor_temperature_limit_start: TemperatureLimitStart,
+    pub(in crate::package) battery_cell_count: Option<BatteryCellCount>,
+    pub(in crate::package) motor_torque_constant: Option<crate::motor_torque::MotorTorqueConstant>,
     #[cfg(test)]
-    pub(super) initialized: bool,
+    pub(in crate::package) initialized: bool,
 }
 
 pub(super) fn current_filter_frequency(configured: Frequency) -> Frequency {
@@ -107,7 +107,6 @@ pub(super) fn refresh_config(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh(
     state: &mut FloatOutBoyPackageState,
-    kinematics: &mut super::MotorKinematicsTracker,
     telemetry: &MotorRuntimeSnapshot,
     elapsed: vescpkg_rs::VescSeconds,
 ) {
@@ -119,7 +118,7 @@ pub(super) fn refresh(
     let next_battery_current = telemetry.battery_current.current();
     let previous_duty_cycle = state.all_data_payloads.duty_cycle().ratio().as_ratio();
     let motor_duty = telemetry.duty_cycle.magnitude();
-    let smoothing = kinematics.smoothing;
+    let smoothing = state.motor_kinematics.smoothing;
     state.motor_duty_raw = motor_duty;
     let directional_current = telemetry.directional_motor_current;
     let filtered_current = DirectionalMotorCurrent::new(Current::from_amps(
@@ -131,8 +130,8 @@ pub(super) fn refresh(
     let motor_erpm = electrical_speed.rpm();
     // Upstream averages acceleration over `ACCEL_ARRAY_SIZE == 40` samples
     // in `third_party/float-out-boy/src/motor_data.c:128-133`.
-    kinematics.motion.record(motor_erpm, elapsed);
-    state.smoothed_motor_erpm = kinematics.motion.smoothed_abs_erpm();
+    state.motor_kinematics.motion.record(motor_erpm, elapsed);
+    state.smoothed_motor_erpm = state.motor_kinematics.motion.smoothed_abs_erpm();
     let ride = &mut state.all_data_payloads;
     ride.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage.voltage());
     ride.electrical_speed = electrical_speed;

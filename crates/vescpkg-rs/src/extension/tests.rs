@@ -1,9 +1,9 @@
-use super::{LispArgs, LispValue, StatefulLbmExtension, stateful_lbm_extension_handler};
-use crate::{PackageRuntimeState, PackageStateStore};
+use super::{LispArgs, LispValue};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-#[derive(Debug, PartialEq, Eq)]
-struct State {
-    calls: u32,
+#[derive(Debug, Default)]
+struct Shared {
+    calls: AtomicU32,
 }
 
 struct TestExtension;
@@ -12,33 +12,22 @@ struct IntegerExtension;
 
 struct EchoIntegerExtension;
 
-static SLOT: PackageStateStore<State> = PackageStateStore::new();
-static SLOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-impl PackageRuntimeState for State {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &SLOT
-    }
-}
-
-impl StatefulLbmExtension for TestExtension {
-    type State = State;
-
-    fn call(state: &mut Self::State, args: LispArgs<'_>) -> LispValue {
-        state.calls += 1;
-        let _ = args;
+impl super::LbmExtension<Shared> for TestExtension {
+    fn call(shared: &Shared, args: LispArgs<'_>, lock: &mut crate::NoSlowIo) -> LispValue {
+        let _ = (args, lock);
+        shared.calls.fetch_add(1, Ordering::Relaxed);
         LispValue::true_value()
     }
 }
 
 impl super::LbmExtension for IntegerExtension {
-    fn call(_args: LispArgs<'_>) -> LispValue {
+    fn call(_shared: &(), _args: LispArgs<'_>, _lock: &mut crate::NoSlowIo) -> LispValue {
         LispValue::try_from(42).unwrap()
     }
 }
 
 impl super::LbmExtension for EchoIntegerExtension {
-    fn call(args: LispArgs<'_>) -> LispValue {
+    fn call(_shared: &(), args: LispArgs<'_>, _lock: &mut crate::NoSlowIo) -> LispValue {
         args.get(0)
             .and_then(LispValue::decode_i32_exact)
             .and_then(|value| LispValue::try_from(value).ok())
@@ -47,27 +36,19 @@ impl super::LbmExtension for EchoIntegerExtension {
 }
 
 #[test]
-fn stateful_lbm_extension_handler_passes_package_state() {
-    let _lock = SLOT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert_eq!(
-        // SAFETY: `arg_count == 0` so the handler does not dereference null `args`.
-        unsafe { stateful_lbm_extension_handler::<TestExtension>(core::ptr::null_mut(), 0) },
-        0
-    );
-
-    let mut state = State { calls: 0 };
-    let state_guard =
-        crate::test_support::install_state(&SLOT, &mut state).expect("install extension state");
+fn lock_free_lbm_extension_reads_shared_state_by_reference() {
+    let shared = Shared::default();
+    let mut lock = crate::NoSlowIo::new();
 
     assert_eq!(
-        // SAFETY: `arg_count == 0` so the handler does not dereference null `args`.
-        unsafe { stateful_lbm_extension_handler::<TestExtension>(core::ptr::null_mut(), 0) },
-        super::LBM_TRUE
+        <TestExtension as super::LbmExtension<Shared>>::call(&shared, LispArgs::empty(), &mut lock),
+        LispValue::true_value()
     );
-    drop(state_guard);
-    assert_eq!(state, State { calls: 1 });
+    assert_eq!(
+        <TestExtension as super::LbmExtension<Shared>>::call(&shared, LispArgs::empty(), &mut lock),
+        LispValue::true_value()
+    );
+    assert_eq!(shared.calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -128,19 +109,11 @@ fn typed_lisp_args_iterate_without_exposing_firmware_storage() {
 
 #[test]
 fn extension_handlers_return_canonical_nil_for_invalid_arguments() {
-    let _lock = SLOT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let nil = LispValue::nil().raw().0;
 
     assert_eq!(
         // SAFETY: `lbm_extension_handler` rejects null non-empty `args` without dereferencing.
         unsafe { super::lbm_extension_handler::<EchoIntegerExtension>(core::ptr::null_mut(), 1) },
-        nil
-    );
-    assert_eq!(
-        // SAFETY: `stateful_lbm_extension_handler` rejects null non-empty `args` without dereferencing.
-        unsafe { super::stateful_lbm_extension_handler::<TestExtension>(core::ptr::null_mut(), 1) },
         nil
     );
 }
@@ -241,50 +214,22 @@ fn infallible_conversions_and_tuple_codecs_round_trip() {
 }
 
 #[test]
-fn stateful_fn_extension_descriptor_invokes_function_and_closure() {
-    fn bump(state: &mut State, args: LispArgs<'_>) -> LispValue {
+fn lock_free_shared_closure_reads_shared_state_without_locking() {
+    fn bump(shared: &Shared, args: LispArgs<'_>, lock: &mut crate::NoSlowIo) -> LispValue {
+        let _ = lock;
         let delta = args
             .extract::<(LispValue,)>()
             .and_then(|(value,)| value.decode_u32_exact())
             .unwrap_or(1);
-        state.calls += delta;
-        LispValue::from(u16::try_from(state.calls).unwrap_or(u16::MAX))
+        let calls = shared.calls.fetch_add(delta, Ordering::Relaxed) + delta;
+        LispValue::from(u16::try_from(calls).unwrap_or(u16::MAX))
     }
 
-    let _lock = SLOT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut state = State { calls: 0 };
-    let state_guard =
-        crate::test_support::install_state(&SLOT, &mut state).expect("install extension state");
-
-    let fn_desc =
-        super::ExtensionDescriptor::<State>::stateful_fn(crate::extension_name!("ext-bump"), bump);
-    let closure_desc = super::ExtensionDescriptor::<State>::stateful_fn(
-        crate::extension_name!("ext-reset"),
-        |state, _args| {
-            state.calls = 0;
-            LispValue::from(true)
-        },
-    );
-    assert!(fn_desc.is_stateful());
-    assert!(closure_desc.is_stateful());
-
+    let shared = Shared::default();
+    let mut lock = crate::NoSlowIo::new();
     let mut arg = [super::encode_integer(4)];
-    assert_eq!(
-        // SAFETY: `arg` points to 1 live `u32` value for this call.
-        unsafe { (fn_desc.handler())(arg.as_mut_ptr(), 1) },
-        super::encode_integer(4)
-    );
-    assert_eq!(
-        crate::test_support::with_installed_state(&SLOT, |state| state.calls),
-        Some(4)
-    );
-    assert_eq!(
-        // SAFETY: `arg_count == 0` so the handler does not dereference null `args`.
-        unsafe { (closure_desc.handler())(core::ptr::null_mut(), 0) },
-        super::LBM_TRUE
-    );
-    drop(state_guard);
-    assert_eq!(state, State { calls: 0 });
+    let args = LispArgs::from_raw(arg.as_mut_ptr(), 1).expect("valid arguments");
+
+    assert_eq!(bump(&shared, args, &mut lock), LispValue::from(4_u16));
+    assert_eq!(shared.calls.load(Ordering::Relaxed), 4);
 }

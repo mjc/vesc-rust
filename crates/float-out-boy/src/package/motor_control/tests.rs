@@ -1,9 +1,9 @@
 //! Coverage for Float Out Boy package motor-control state.
 
-use super::{MotorControl, ParkingBrakeMode};
+use super::{IdleBrakeState, MotorControl, ParkingBrakeMode};
 use crate::protocol::FloatOutBoyRunState;
-use vescpkg_rs::MotorCurrent;
 use vescpkg_rs::test_support::FirmwareTest;
+use vescpkg_rs::{BrakeCurrent, MotorCurrent};
 use vescpkg_rs::{Current, Frequency, Rpm, SampleRate, SystemInstant, VescSeconds, WireByte};
 
 const IDLE_BRAKE: (ParkingBrakeMode, MotorCurrent) = (
@@ -277,4 +277,73 @@ fn shared_motor_control_stops_tone_on_invalid_frequency_rate_or_intensity() {
         ));
         assert_f32_eq!(firmware.commanded_current().current().as_amps(), 5.0);
     }
+}
+
+#[test]
+fn non_finite_requested_current_while_running_never_falls_through_to_idle_brake() {
+    for mode in [
+        ParkingBrakeMode::ALWAYS,
+        ParkingBrakeMode::IDLE,
+        ParkingBrakeMode::NEVER,
+    ] {
+        for amps in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let firmware = FirmwareTest::new();
+            let mut control = MotorControl::default();
+
+            assert!(!control.apply(
+                firmware.motor(),
+                FloatOutBoyRunState::Running,
+                Rpm::ZERO,
+                SystemInstant::from_ticks(0),
+                (mode, MotorCurrent::new(Current::from_amps(50.0))),
+                Some(MotorCurrent::new(Current::from_amps(amps))),
+            ));
+            assert_eq!(firmware.reset_timeout_count(), 1);
+            assert_eq!(firmware.current_command_count(), 1);
+            assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
+            assert_eq!(firmware.duty_command_count(), 0);
+            assert_eq!(firmware.brake_current_command_count(), 0);
+        }
+    }
+}
+
+#[test]
+fn idle_brake_state_sync_and_apply_share_parking_brake_policy() {
+    let firmware = FirmwareTest::new();
+    let mut idle_brake = IdleBrakeState::default();
+    assert_eq!(idle_brake.brake_timer_ticks(), SystemInstant::from_ticks(0));
+    assert!(!idle_brake.parking_brake_active());
+
+    idle_brake.sync_from_imu(SystemInstant::from_ticks(5_000), true);
+    assert_eq!(
+        idle_brake.brake_timer_ticks(),
+        SystemInstant::from_ticks(5_000)
+    );
+    assert!(idle_brake.parking_brake_active());
+
+    assert!(idle_brake.apply(
+        firmware.motor(),
+        Rpm::ZERO,
+        FloatOutBoyRunState::Ready,
+        ParkingBrakeMode::IDLE,
+        BrakeCurrent::new(Current::from_amps(50.0)),
+        SystemInstant::from_ticks(5_500),
+    ));
+    assert_eq!(firmware.duty_command_count(), 1);
+    assert_eq!(firmware.brake_current_command_count(), 0);
+
+    // Moving past 2000 ERPM switches from duty-0 hold to configured brake current.
+    assert!(idle_brake.apply(
+        firmware.motor(),
+        Rpm::from_revolutions_per_minute(2_500.0),
+        FloatOutBoyRunState::Ready,
+        ParkingBrakeMode::IDLE,
+        BrakeCurrent::new(Current::from_amps(50.0)),
+        SystemInstant::from_ticks(5_600),
+    ));
+    assert_eq!(firmware.brake_current_command_count(), 1);
+    assert_eq!(
+        idle_brake.brake_timer_ticks(),
+        SystemInstant::from_ticks(5_600)
+    );
 }

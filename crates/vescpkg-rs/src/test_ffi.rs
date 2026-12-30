@@ -503,7 +503,6 @@ static LAST_APP_DATA_REPLY: [AtomicU8; crate::MAX_APP_DATA_PAYLOAD_LEN] =
     [const { AtomicU8::new(0) }; crate::MAX_APP_DATA_PAYLOAD_LEN];
 static LAST_APP_DATA_REPLY_LEN: AtomicUsize = AtomicUsize::new(0);
 static HAS_APP_DATA_REPLY: AtomicBool = AtomicBool::new(false);
-static MUTEX_TOKEN: u8 = 0;
 static MUTEX_LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static MUTEX_UNLOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static MUTEX_FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1363,28 +1362,6 @@ fn with_spawned_types<R>(
     f(unsafe { &mut *SPAWNED_TYPES.0.get() })
 }
 
-pub(crate) fn record_spawned_thread_type(id: core::any::TypeId) {
-    with_spawned_types(|entries| {
-        if let Some(slot) = entries.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some((id, false));
-        }
-    });
-}
-
-pub(crate) fn claim_spawned_thread_type(id: core::any::TypeId) -> bool {
-    with_spawned_types(|entries| {
-        let Some((_, claimed)) = entries
-            .iter_mut()
-            .flatten()
-            .find(|(entry_id, claimed)| *entry_id == id && !*claimed)
-        else {
-            return false;
-        };
-        *claimed = true;
-        true
-    })
-}
-
 pub(crate) fn clear_spawned_threads() {
     with_spawned_types(|entries| entries.fill(None));
 }
@@ -1486,21 +1463,6 @@ pub(crate) fn take_captured_app_data_reply()
 pub(crate) fn set_analog_voltages(adc1: f32, adc2: f32) {
     ADC1_VOLTAGE.store(adc1.to_bits(), Ordering::Relaxed);
     ADC2_VOLTAGE.store(adc2.to_bits(), Ordering::Relaxed);
-}
-
-pub unsafe fn mutex_create() -> Option<*mut c_void> {
-    if MUTEX_CREATE_FAILURE.load(Ordering::Relaxed) {
-        return Some(core::ptr::null_mut());
-    }
-    Some(core::ptr::addr_of!(MUTEX_TOKEN).cast::<c_void>().cast_mut())
-}
-
-pub unsafe fn mutex_lock(_mutex: *mut c_void) {
-    MUTEX_LOCK_COUNT.fetch_add(1, Ordering::Relaxed);
-}
-
-pub unsafe fn mutex_unlock(_mutex: *mut c_void) {
-    MUTEX_UNLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 pub unsafe fn sem_create() -> Option<*mut c_void> {

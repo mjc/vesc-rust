@@ -1,12 +1,23 @@
 use crate::bindings::LbmBindings;
 use crate::extension::{ExtensionDescriptor, ExtensionRegistrationError};
+use crate::init::{PackageTrampolines, run_package_init};
 use crate::lifecycle_core::{LbmApi, PackageLifecycle};
+use crate::runtime::{enter_header, header_from_raw_arg, with_package_shared};
 use crate::test_support::{FakeBindings, stubs};
-use crate::thread::ThreadApi;
-use crate::thread::test_support::FakeThreadBindings;
 use crate::types::{FirmwareFault, FirmwareFaultId};
+use crate::{
+    Firmware, FirmwareEffects, NoAppDataReply, PackageStartContext, PackageStartError, PayloadInit,
+    VescPackage,
+};
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rstest::rstest;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 use vescpkg_rs_sys::{ExtensionHandler, LbmValue, LibInfo, NativeImage};
+
+static LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+static LIFECYCLE_SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn stub_handler(_args: *mut u32, _count: u32) -> u32 {
     0
@@ -224,85 +235,6 @@ fn firmware_fault_maps_known_none_and_unknown_raw_values() {
     assert_eq!(FirmwareFault::from_raw_code(256), FirmwareFault::Unknown);
 }
 
-#[derive(Default)]
-struct GroupTestThread;
-#[derive(Default)]
-struct GroupTestStatelessThread;
-struct GroupTestState(u32);
-static GROUP_TEST_STATE: crate::PackageStateStore<GroupTestState> = crate::PackageStateStore::new();
-
-impl crate::PackageRuntimeState for GroupTestState {
-    fn runtime_store() -> &'static crate::PackageStateStore<Self> {
-        &GROUP_TEST_STATE
-    }
-}
-
-impl crate::FirmwareThread for GroupTestThread {
-    type State = GroupTestState;
-
-    fn run(self, _ctx: &mut crate::ThreadContext<Self::State>) {}
-}
-
-impl crate::StatelessFirmwareThread for GroupTestStatelessThread {
-    fn run(self, _ctx: &mut crate::StatelessThreadContext) {}
-}
-
-#[test]
-fn thread_api_spawns_and_terminates_typed_thread_group() {
-    let bindings = FakeThreadBindings::with_spawn_results([0x10, 0x20, 0]);
-    let api = ThreadApi::new(&bindings);
-    let mut state = GroupTestState(42);
-
-    let threads = api
-        .spawn_threads(
-            (
-                crate::ThreadSpec::<GroupTestState>::stateful::<GroupTestThread, 1_536>(
-                    crate::thread_name!("first"),
-                ),
-                crate::ThreadSpec::<GroupTestState>::stateless::<GroupTestStatelessThread, 1_024>(
-                    crate::thread_name!("second"),
-                ),
-            ),
-            core::ptr::NonNull::from(&mut state),
-        )
-        .expect("thread group");
-
-    assert_eq!(bindings.spawn_calls.get(), 2);
-    assert_eq!(bindings.spawn_stacks.get(), [1_536, 1_024, 0]);
-    let state_arg = core::ptr::from_mut(&mut state).cast::<core::ffi::c_void>() as usize;
-    assert_eq!(bindings.spawn_args.get(), [state_arg, 0, 0]);
-    assert_eq!(state.0, 42);
-
-    threads.terminate_reverse(&api);
-
-    assert_eq!(bindings.terminate_calls.get(), 2);
-    assert_eq!(bindings.terminated_threads.get(), [0x20, 0x10, 0]);
-}
-
-#[test]
-fn thread_api_terminates_first_thread_when_second_spawn_fails() {
-    let bindings = FakeThreadBindings::with_spawn_results([0x10, 0, 0]);
-    let api = ThreadApi::new(&bindings);
-    let mut state = GroupTestState(42);
-
-    let threads = api.spawn_threads(
-        (
-            crate::ThreadSpec::<GroupTestState>::stateful::<GroupTestThread, 1_536>(
-                crate::thread_name!("first"),
-            ),
-            crate::ThreadSpec::<GroupTestState>::stateless::<GroupTestStatelessThread, 1_024>(
-                crate::thread_name!("second"),
-            ),
-        ),
-        core::ptr::NonNull::from(&mut state),
-    );
-
-    assert_eq!(threads, None);
-    assert_eq!(bindings.spawn_calls.get(), 2);
-    assert_eq!(bindings.terminate_calls.get(), 1);
-    assert_eq!(bindings.terminated_threads.get()[0], 0x10);
-}
-
 #[test]
 fn register_extensions_from_image_registers_each_descriptor() {
     let bindings = FakeBindings::new();
@@ -361,4 +293,165 @@ fn registers_an_extension_through_the_lifecycle_helper() {
         EXT_HOST_TEST_PROBE_NAME.as_cstr().to_bytes_with_nul(),
         b"ext-c-probe-v12\0"
     );
+}
+
+struct LifecycleShared {
+    value: u32,
+}
+
+impl Drop for LifecycleShared {
+    fn drop(&mut self) {
+        LIFECYCLE_SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+struct LifecyclePackage;
+
+impl VescPackage for LifecyclePackage {
+    type Shared = LifecycleShared;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(LifecycleShared { value: 42 });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
+    }
+}
+
+struct FailingStartPackage;
+
+impl VescPackage for FailingStartPackage {
+    type Shared = LifecycleShared;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(LifecycleShared { value: 7 });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Err(PackageStartError::LoaderUnavailable)
+    }
+}
+
+fn empty_loader() -> LibInfo {
+    LibInfo {
+        stop_fun: None,
+        arg: core::ptr::null_mut(),
+        base_addr: 0,
+    }
+}
+
+fn start_lifecycle_package<P: VescPackage>(info: &mut LibInfo) -> bool {
+    // SAFETY: `info` is live, exclusively borrowed loader metadata for this startup.
+    unsafe {
+        run_package_init::<P>(
+            core::ptr::from_mut(info).cast(),
+            PackageTrampolines {
+                imu_read: None,
+                app_data: None,
+                custom_config_get: None,
+                custom_config_set: None,
+                custom_config_xml: None,
+            },
+        )
+    }
+}
+
+#[test]
+fn stop_waits_for_admitted_callers_and_rejects_new_ones_while_draining() {
+    let _lock = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    crate::runtime::reset_host_slot_registry_for_test();
+    LIFECYCLE_SHARED_DROPS.store(0, Ordering::SeqCst);
+    let mut info = empty_loader();
+    assert!(start_lifecycle_package::<LifecyclePackage>(&mut info));
+
+    let header = header_from_raw_arg(info.arg).expect("running header is retained");
+    assert_eq!(
+        with_package_shared::<LifecyclePackage, _>(header, |shared, _| shared.value),
+        Some(42)
+    );
+
+    let entry = enter_header(header).expect("running package admits callers");
+    let stop = info.stop_fun.expect("stop hook installed");
+    let arg = info.arg.expose_provenance();
+    let stopper = std::thread::spawn(move || {
+        // SAFETY: `stop` and `arg` were published by `run_package_init` for this package.
+        unsafe { stop(core::ptr::with_exposed_provenance_mut::<c_void>(arg)) };
+    });
+
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        !stopper.is_finished(),
+        "stop must drain the admitted caller before taking the payload"
+    );
+    assert!(enter_header(header).is_none());
+    assert!(with_package_shared::<LifecyclePackage, _>(header, |_, _| ()).is_none());
+    assert_eq!(LIFECYCLE_SHARED_DROPS.load(Ordering::SeqCst), 0);
+
+    drop(entry);
+    stopper
+        .join()
+        .expect("stop completes after the admitted caller leaves");
+    assert_eq!(LIFECYCLE_SHARED_DROPS.load(Ordering::SeqCst), 1);
+    assert!(enter_header(header).is_none());
+}
+
+#[test]
+fn repeated_stop_after_the_first_completes_is_a_no_op() {
+    let _lock = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    crate::runtime::reset_host_slot_registry_for_test();
+    LIFECYCLE_SHARED_DROPS.store(0, Ordering::SeqCst);
+    let mut info = empty_loader();
+    assert!(start_lifecycle_package::<LifecyclePackage>(&mut info));
+
+    let stop = info.stop_fun.expect("stop hook installed");
+    // SAFETY: `stop` and `arg` were published by `run_package_init` for this package.
+    unsafe {
+        stop(info.arg);
+        stop(info.arg);
+    }
+
+    assert_eq!(LIFECYCLE_SHARED_DROPS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn failed_start_leaves_a_stopped_tombstone_and_no_stop_hook() {
+    let _lock = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    crate::runtime::reset_host_slot_registry_for_test();
+    LIFECYCLE_SHARED_DROPS.store(0, Ordering::SeqCst);
+    let mut info = empty_loader();
+
+    assert!(!start_lifecycle_package::<FailingStartPackage>(&mut info));
+
+    assert!(info.stop_fun.is_none());
+    assert_eq!(LIFECYCLE_SHARED_DROPS.load(Ordering::SeqCst), 1);
+    let header = header_from_raw_arg(info.arg).expect("failed start keeps a stopped tombstone");
+    assert!(enter_header(header).is_none());
+    assert!(with_package_shared::<FailingStartPackage, _>(header, |_, _| ()).is_none());
 }

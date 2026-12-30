@@ -1,10 +1,12 @@
 use core::ffi::CStr;
 
+#[cfg(test)]
 use vescpkg_rs_sys::ExtensionHandler;
 
 use super::{LispArgs, LispValue};
 
 /// Errors returned when extension registration fails.
+#[cfg(all(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExtensionRegistrationError {
     /// Firmware rejected the registration request.
@@ -23,6 +25,7 @@ pub struct ExtensionRegistration {
 }
 
 impl ExtensionRegistration {
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) const fn new(requested: usize, registered: usize) -> Self {
         Self {
             requested,
@@ -107,9 +110,9 @@ macro_rules! extension_name {
 /// A validated extension registration request.
 pub struct ExtensionDescriptor<S = ()> {
     name: ExtensionName,
+    #[cfg(test)]
     handler: ExtensionHandler,
-    is_stateful: bool,
-    _state: core::marker::PhantomData<fn(&mut S)>,
+    _state: core::marker::PhantomData<fn(&S)>,
 }
 
 impl<S> Copy for ExtensionDescriptor<S> {}
@@ -120,13 +123,12 @@ impl<S> Clone for ExtensionDescriptor<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 impl ExtensionDescriptor<()> {
     pub(crate) const fn from_handler(name: ExtensionName, handler: ExtensionHandler) -> Self {
         Self {
             name,
             handler,
-            is_stateful: false,
             _state: core::marker::PhantomData,
         }
     }
@@ -168,86 +170,8 @@ impl<S> ExtensionDescriptor<S> {
         let _ = func;
         Self {
             name,
+            #[cfg(test)]
             handler: stateless_lbm_extension_handler::<F>,
-            is_stateful: false,
-            _state: core::marker::PhantomData,
-        }
-    }
-
-    /// Build a descriptor for a runtime-state-backed extension function without a trait wrapper.
-    ///
-    /// Pass a zero-sized `Send + Sync` function item or non-capturing closure
-    /// directly; capturing closures, non-thread-safe ZST tokens, and coerced
-    /// function pointers are rejected at compile time.
-    ///
-    /// ```compile_fail
-    /// use core::marker::PhantomData;
-    /// use vescpkg_rs::{
-    ///     ExtensionDescriptor, LispArgs, LispValue, PackageRuntimeState, PackageStateStore,
-    ///     extension_name,
-    /// };
-    ///
-    /// struct State;
-    /// static STATE: PackageStateStore<State> = PackageStateStore::new();
-    /// impl PackageRuntimeState for State {
-    ///     fn runtime_store() -> &'static PackageStateStore<Self> {
-    ///         &STATE
-    ///     }
-    /// }
-    ///
-    /// #[derive(Clone, Copy)]
-    /// struct NotSend(PhantomData<*mut ()>);
-    ///
-    /// fn touch(_: NotSend) {}
-    ///
-    /// let token = NotSend(PhantomData);
-    /// let _ = ExtensionDescriptor::<State>::stateful_fn(
-    ///     extension_name!("ext-not-send"),
-    ///     move |_state: &mut State, _args: LispArgs<'_>| {
-    ///         touch(token);
-    ///         LispValue::nil()
-    ///     },
-    /// );
-    /// ```
-    #[must_use]
-    pub const fn stateful_fn<F>(name: ExtensionName, func: F) -> Self
-    where
-        S: crate::PackageRuntimeState,
-        F: Fn(&mut S, LispArgs<'_>) -> LispValue + Copy + Send + Sync + 'static,
-    {
-        const {
-            assert!(
-                core::mem::size_of::<F>() == 0,
-                "stateful extension callback must be a zero-sized function item or non-capturing closure"
-            );
-        }
-        let _ = func;
-        Self {
-            name,
-            handler: stateful_fn_lbm_extension_handler::<S, F>,
-            is_stateful: true,
-            _state: core::marker::PhantomData,
-        }
-    }
-
-    /// Build a descriptor for a stateless typed extension callback.
-    #[must_use]
-    pub fn typed<T: LbmExtension>(name: ExtensionName) -> Self {
-        Self {
-            name,
-            handler: super::lbm_extension_handler::<T>,
-            is_stateful: false,
-            _state: core::marker::PhantomData,
-        }
-    }
-
-    /// Build a descriptor for a runtime-state-backed typed extension callback.
-    #[must_use]
-    pub fn stateful<T: StatefulLbmExtension<State = S>>(name: ExtensionName) -> Self {
-        Self {
-            name,
-            handler: super::stateful_lbm_extension_handler::<T>,
-            is_stateful: true,
             _state: core::marker::PhantomData,
         }
     }
@@ -258,13 +182,66 @@ impl<S> ExtensionDescriptor<S> {
         self.name
     }
 
-    /// Return the descriptor handler.
+    #[cfg(test)]
     pub(crate) const fn handler(self) -> ExtensionHandler {
         self.handler
     }
+}
 
-    pub(crate) const fn is_stateful(self) -> bool {
-        self.is_stateful
+impl ExtensionDescriptor<()> {
+    /// Build a descriptor for a stateless typed extension callback.
+    #[must_use]
+    pub fn typed<T: LbmExtension>(name: ExtensionName) -> Self {
+        Self {
+            name,
+            #[cfg(test)]
+            handler: lbm_extension_handler::<T>,
+            _state: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: Send + Sync + 'static> ExtensionDescriptor<S> {
+    /// Build a descriptor for a typed extension callback that reads package-shared state `S`.
+    ///
+    /// `P` supplies the package whose shared state is passed to `T::call`; `P::Shared` must equal `S`.
+    #[must_use]
+    pub fn stateful<P, T>(name: ExtensionName) -> Self
+    where
+        P: crate::VescPackage<Shared = S>,
+        T: LbmExtension<S>,
+    {
+        Self {
+            name,
+            #[cfg(test)]
+            handler: package_lbm_extension_trampoline::<P, T>,
+            _state: core::marker::PhantomData,
+        }
+    }
+
+    /// Build a descriptor for a closure that reads package-shared state `S`.
+    ///
+    /// Pass a zero-sized `Send + Sync` function item or non-capturing closure
+    /// directly; capturing closures are rejected at compile time.
+    #[must_use]
+    pub const fn stateful_fn<P, F>(name: ExtensionName, func: F) -> Self
+    where
+        P: crate::VescPackage<Shared = S>,
+        F: Fn(&S, LispArgs<'_>, &mut crate::NoSlowIo) -> LispValue + Copy + Send + Sync + 'static,
+    {
+        const {
+            assert!(
+                core::mem::size_of::<F>() == 0,
+                "stateful extension callback must be a zero-sized function item or non-capturing closure"
+            );
+        }
+        let _ = func;
+        Self {
+            name,
+            #[cfg(test)]
+            handler: package_fn_lbm_extension_trampoline::<P, F>,
+            _state: core::marker::PhantomData,
+        }
     }
 }
 
@@ -273,33 +250,32 @@ fn canonical_nil_raw() -> u32 {
 }
 
 /// Rust implementation for a `LispBM` extension callback.
-pub trait LbmExtension {
+///
+/// `S` is the package-shared state the callback reads. Shared state is reached
+/// without any lock; `lock` is the token for the slow I/O paths that must
+/// not run from the evaluator thread.
+pub trait LbmExtension<S: Send + Sync + 'static = ()> {
     /// Handle one extension call.
-    fn call(args: LispArgs<'_>) -> LispValue;
+    fn call(shared: &S, args: LispArgs<'_>, lock: &mut crate::NoSlowIo) -> LispValue;
 }
 
-/// State-backed `LispBM` extension behavior for package authors.
-pub trait StatefulLbmExtension {
-    /// Package state installed by startup.
-    type State: crate::PackageRuntimeState;
-
-    /// Handle one extension call with the current package state.
-    fn call(state: &mut Self::State, args: LispArgs<'_>) -> LispValue;
-}
-
-/// Firmware ABI trampoline for a typed `LispBM` extension callback.
+/// Firmware ABI trampoline for a stateless typed `LispBM` extension callback.
 ///
 /// # Safety
 ///
 /// `args` must be null with `arg_count == 0` or point to `arg_count` `LispBM` values that stay valid for
 /// this call.
-pub unsafe extern "C" fn lbm_extension_handler<T: LbmExtension>(
+pub unsafe extern "C" fn lbm_extension_handler<E: LbmExtension>(
     args: *mut u32,
     arg_count: u32,
 ) -> u32 {
-    LispArgs::from_raw(args, arg_count).map_or_else(canonical_nil_raw, |args| T::call(args).raw().0)
+    LispArgs::from_raw(args, arg_count).map_or_else(canonical_nil_raw, |args| {
+        let mut lock = crate::NoSlowIo::new();
+        E::call(&(), args, &mut lock).raw().0
+    })
 }
 
+#[cfg(test)]
 unsafe extern "C" fn stateless_lbm_extension_handler<F>(args: *mut u32, arg_count: u32) -> u32
 where
     F: Fn(LispArgs<'_>) -> LispValue + Copy + Send + Sync + 'static,
@@ -317,50 +293,66 @@ where
     LispArgs::from_raw(args, arg_count).map_or_else(canonical_nil_raw, |args| func(args).raw().0)
 }
 
-#[cfg(all(not(test), target_arch = "arm"))]
-fn dispatch_stateful_lbm_extension<S: crate::PackageRuntimeState>(
+#[cfg(test)]
+fn dispatch_package_lbm_extension<P: crate::VescPackage>(
     args: *mut u32,
     arg_count: u32,
     program: crate::PackageProgramAddress,
-    call: impl FnOnce(&mut S, LispArgs<'_>) -> LispValue,
+    call: impl FnOnce(&P::Shared, LispArgs<'_>, &mut crate::NoSlowIo) -> LispValue,
 ) -> u32 {
     let Some(args) = LispArgs::from_raw(args, arg_count) else {
         return canonical_nil_raw();
     };
-    let nil = LispValue::nil();
-    // SAFETY: `program` is derived from this registered package handler, so
-    // VESC returns the live `S` installed in this package's ARG slot.
-    let result =
-        unsafe { crate::firmware::__firmware_package_state_ptr::<S>(program) }.and_then(|state| {
-            crate::PackageStateStore::<S>::with_expected_mut(
-                crate::runtime::ExpectedState::Exact(state),
-                |state| call(state, args),
-            )
-        });
-    result.unwrap_or(nil).raw().0
+    let result = crate::runtime::header_from_program_address_for::<P>(program).and_then(|header| {
+        crate::runtime::with_package_shared::<P, _>(header, |shared, _| {
+            let mut lock = crate::NoSlowIo::new();
+            call(shared, args, &mut lock)
+        })
+    });
+    result.unwrap_or_else(LispValue::nil).raw().0
 }
 
-#[cfg(any(test, not(target_arch = "arm")))]
-fn dispatch_stateful_lbm_extension<S: crate::PackageRuntimeState>(
+/// Firmware ABI trampoline for a package-state-backed `LispBM` extension callback.
+///
+/// # Safety
+///
+/// `args` must be null with `arg_count == 0` or point to `arg_count` `LispBM` values that stay valid for
+/// this call.
+#[cfg(test)]
+pub(crate) unsafe extern "C" fn package_lbm_extension_trampoline<P, E>(
     args: *mut u32,
     arg_count: u32,
-    call: impl FnOnce(&mut S, LispArgs<'_>) -> LispValue,
-) -> u32 {
-    let Some(args) = LispArgs::from_raw(args, arg_count) else {
-        return canonical_nil_raw();
-    };
-    let nil = LispValue::nil();
-    let result = <S as crate::PackageRuntimeState>::runtime_store()
-        .with_expected_mut(crate::runtime::ExpectedState::Any, |state| {
-            call(state, args)
-        });
-    result.unwrap_or(nil).raw().0
+) -> u32
+where
+    P: crate::VescPackage,
+    E: LbmExtension<P::Shared>,
+{
+    #[cfg(all(not(test), target_arch = "arm"))]
+    let program =
+        crate::firmware_package_program_address!(package_lbm_extension_trampoline::<P, E>);
+    #[cfg(not(all(not(test), target_arch = "arm")))]
+    let program = crate::PackageProgramAddress::new(0);
+    dispatch_package_lbm_extension::<P>(args, arg_count, program, E::call)
 }
 
-unsafe extern "C" fn stateful_fn_lbm_extension_handler<S, F>(args: *mut u32, arg_count: u32) -> u32
+/// Firmware ABI trampoline for a package-state-backed closure extension callback.
+///
+/// # Safety
+///
+/// `args` must be null with `arg_count == 0` or point to `arg_count` `LispBM` values that stay valid for
+/// this call.
+#[cfg(test)]
+pub(crate) unsafe extern "C" fn package_fn_lbm_extension_trampoline<P, F>(
+    args: *mut u32,
+    arg_count: u32,
+) -> u32
 where
-    S: crate::PackageRuntimeState,
-    F: Fn(&mut S, LispArgs<'_>) -> LispValue + Copy + Send + Sync + 'static,
+    P: crate::VescPackage,
+    F: Fn(&P::Shared, LispArgs<'_>, &mut crate::NoSlowIo) -> LispValue
+        + Copy
+        + Send
+        + Sync
+        + 'static,
 {
     const {
         assert!(core::mem::size_of::<F>() == 0);
@@ -373,36 +365,11 @@ where
     // `F`, and the const assertion above guarantees `F` is zero-sized.
     let func: F = unsafe { core::mem::MaybeUninit::uninit().assume_init() };
     #[cfg(all(not(test), target_arch = "arm"))]
-    {
-        let program =
-            crate::firmware_package_program_address!(stateful_fn_lbm_extension_handler::<S, F>);
-        dispatch_stateful_lbm_extension::<S>(args, arg_count, program, |state, args| {
-            func(state, args)
-        })
-    }
-    #[cfg(any(test, not(target_arch = "arm")))]
-    {
-        dispatch_stateful_lbm_extension::<S>(args, arg_count, |state, args| func(state, args))
-    }
-}
-
-/// Firmware ABI trampoline for a state-backed `LispBM` extension callback.
-///
-/// # Safety
-///
-/// `args` must be null with `arg_count == 0` or point to `arg_count` `LispBM` values that stay valid for
-/// this call.
-pub unsafe extern "C" fn stateful_lbm_extension_handler<T: StatefulLbmExtension>(
-    args: *mut u32,
-    arg_count: u32,
-) -> u32 {
-    #[cfg(all(not(test), target_arch = "arm"))]
-    {
-        let program = crate::firmware_package_program_address!(stateful_lbm_extension_handler::<T>);
-        dispatch_stateful_lbm_extension::<T::State>(args, arg_count, program, T::call)
-    }
-    #[cfg(any(test, not(target_arch = "arm")))]
-    {
-        dispatch_stateful_lbm_extension::<T::State>(args, arg_count, T::call)
-    }
+    let program =
+        crate::firmware_package_program_address!(package_fn_lbm_extension_trampoline::<P, F>);
+    #[cfg(not(all(not(test), target_arch = "arm")))]
+    let program = crate::PackageProgramAddress::new(0);
+    dispatch_package_lbm_extension::<P>(args, arg_count, program, |shared, call_args, lock| {
+        func(shared, call_args, lock)
+    })
 }

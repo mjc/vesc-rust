@@ -17,23 +17,31 @@ mod startup;
 mod state;
 mod threads;
 
-#[cfg(test)]
+pub use self::callbacks::FloatOutBoyAppData;
 pub use self::custom_config::FloatOutBoyCustomConfig;
+pub use self::imu_callback::FloatOutBoyImuRead;
 pub(crate) use self::state::RideData;
 #[cfg(test)]
 pub(crate) use self::state::bms_runtime::REFLOAT_BMS_POLICY;
-pub use self::state::{FloatOutBoyPackageState, FloatOutBoySharedState};
+pub use self::state::{FloatOutBoyPackageState, FloatOutBoyShared, FloatOutBoyStartTokens};
+
 pub(crate) fn stop(_state: &mut FloatOutBoyPackageState) -> vescpkg_rs::PackageStopDisposition {
     vescpkg_rs::PackageStopDisposition::Drop
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
+pub(crate) fn init_payload(
+    payload: &mut vescpkg_rs::PayloadInit<'_, crate::FloatOutBoyPackage>,
+    io: &mut vescpkg_rs::FirmwareEffects,
+) -> FloatOutBoyStartTokens {
+    startup::init_float_out_boy_payload(payload, io)
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn start(
-    start: vescpkg_rs::PackageStart<'_>,
-) -> Result<
-    vescpkg_rs::StatefulPackageStart<'_, FloatOutBoyPackageState>,
-    vescpkg_rs::PackageStartError,
-> {
+    ctx: &mut vescpkg_rs::PackageStartContext<'_, crate::FloatOutBoyPackage>,
+    mut tokens: FloatOutBoyStartTokens,
+) -> Result<(), vescpkg_rs::PackageStartError> {
     // C map: package init allocates Data, refreshes motor config, installs stop
     // state, spawns main/aux threads, registers callbacks, and adds loader
     // extensions at `third_party/float-out-boy/src/main.c:2419-2461`.
@@ -42,12 +50,12 @@ pub(crate) fn start(
     // a function-pointer table would contain image-relative addresses.
     // Best-effort tail: upstream registers IMU, config/app-data, and extensions
     // at `third_party/float-out-boy/src/main.c:2454-2459` without failing init.
-    let mut started = startup::install_float_out_boy_package_state(start)?;
-    threads::start_float_out_boy_runtime_threads(&mut started)?;
-    let _ = imu_callback::register_float_out_boy_imu_callback(&mut started);
-    let _ = custom_config::register_float_out_boy_callbacks(&mut started);
-    let _ = crate::extensions::register_float_out_boy_loader_extensions(&mut started);
-    Ok(started)
+    // Callbacks (`CustomConfig`, `AppData`, `Imu`) are registered automatically
+    // by `vescpkg-rs` after `start` returns `Ok(())`.
+    startup::seed_float_out_boy_startup(ctx, &mut tokens.main_seed);
+    threads::spawn_float_out_boy_threads(ctx, tokens)?;
+    let _ = crate::extensions::register_float_out_boy_extensions(ctx);
+    Ok(())
 }
 
 #[cfg(test)]

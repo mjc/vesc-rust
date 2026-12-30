@@ -9,7 +9,6 @@ use crate::{
 };
 use keel_core::lifecycle::{BrakeMargin, Decision, Frame, Protection, RollingLimit, Stop};
 use vescpkg_rs::MotorCurrent;
-#[cfg(test)]
 use vescpkg_rs::PackageStartError;
 
 /// One complete callback observation shared by control, warnings and recording.
@@ -33,7 +32,6 @@ pub(crate) struct Reading {
 /// The worker owns the footpad engagement sequence.
 #[derive(Default)]
 pub struct Session {
-    pub(crate) attitude: vescpkg_rs::CentripetalAttitude,
     pub(crate) trace: trace::Trace,
     pub(crate) timing: timing::Timing,
     pub(crate) sample_handoff: SampleHandoff<Reading>,
@@ -53,13 +51,13 @@ pub struct Session {
     pub(crate) observed_hz: u32,
     pub(crate) active_fault_code: vescpkg_rs::FirmwareFaultWireCode,
     pub(crate) fault_events: u32,
-    pub(crate) plot_enabled: bool,
-    pub(crate) lcm_name: [u8; 20],
     pub(crate) bms_sample: Option<vescpkg_rs::BmsSample>,
     pub(crate) bms_brake_inhibited: bool,
     pub(crate) last_limit: Option<RollingLimit>,
     pub(crate) last_motion: Option<SystemInstant>,
-    pub(crate) imu_signal: Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>,
+    pub(crate) last_imu_trip_seq: u32,
+    pub(crate) mirror_writers: crate::channels::MirrorWriters,
+    pub(crate) trace_rx: crate::channels::TraceConsumer,
 }
 
 pub(crate) type ConfigPersistenceStatus = keel_protocol::PersistenceState;
@@ -134,6 +132,58 @@ impl Output for vescpkg_rs::FirmwareMotorOutput {
 }
 
 impl Session {
+    /// Initialize the session directly in heap payload storage without staging it on the stack.
+    #[cfg(test)]
+    pub(crate) fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>
+    {
+        Self::init_in_place_with_perms(crate::channels::MirrorWriters::default(), None)
+    }
+
+    /// Initialize the session directly in heap payload storage, transferring
+    /// mirror writer and trace consumer capability tokens under the cold mutex.
+    pub(crate) fn init_in_place_with_perms(
+        mirror_writers: crate::channels::MirrorWriters,
+        trace_rx: crate::channels::TraceConsumer,
+    ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
+        vescpkg_rs::init_in_place!(Session {
+            trace: trace::Trace::default(),
+            timing: timing::Timing::default(),
+            sample_handoff: SampleHandoff::default(),
+            generation: 0,
+            config_revision: 0,
+            saved_config_revision: None,
+            control: ControlState::waiting(ArmedMode::Ride),
+            settings: settings::KeelSettings::DEFAULT,
+            vesc_tool_config: config_store::VescToolConfigBytes(
+                config_store::encode_vesc_tool_config(settings::KeelSettings::DEFAULT),
+            ),
+            max_work: VescSeconds::default(),
+            predicted: Current::default(),
+            processed: 0,
+            diagnostics: Diagnostics::default(),
+            transient_timing_faults: 0,
+            late_timing_faults: 0,
+            eeprom_persist: vescpkg_rs::DeferredPersistence::default(),
+            observed_hz: 0,
+            active_fault_code: vescpkg_rs::FirmwareFaultWireCode::default(),
+            fault_events: 0,
+            bms_sample: None,
+            bms_brake_inhibited: false,
+            last_limit: None,
+            last_motion: None,
+            last_imu_trip_seq: 0,
+            mirror_writers: mirror_writers,
+            trace_rx: trace_rx,
+        })
+    }
+
+    pub(crate) fn attach_recorder(
+        &mut self,
+        recorder: Option<vescpkg_rs::FirmwareDataRecorderBuffer>,
+    ) -> Result<(), PackageStartError> {
+        self.trace.attach_recorder(recorder)
+    }
+
     pub(crate) const fn reading(&self) -> Option<Reading> {
         self.sample_handoff.latest()
     }
@@ -156,10 +206,7 @@ impl Session {
         self.sample_handoff.latest_after(consumed)
     }
 
-    pub(crate) const fn has_pending_sample(&self, consumed: u32) -> bool {
-        self.sample_handoff.has_pending(consumed)
-    }
-
+    #[cfg(test)]
     pub(crate) const fn is_armed(&self) -> bool {
         self.control.mode().is_some()
     }
@@ -255,26 +302,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn publish_imu_sample(
-        &mut self,
-        reading: Reading,
-        now: SystemInstant,
-        motor: &impl Output,
-        snapshot: Option<CommandSnapshot>,
-    ) {
-        if self.generation != reading.config_generation {
-            return;
-        }
-        self.publish_at_with_snapshot(reading, now, motor, snapshot);
-    }
-
-    pub(crate) fn install_imu_signal(
-        &mut self,
-        signal: vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>,
-    ) {
-        self.imu_signal = Some(signal);
-    }
-
+    #[cfg(test)]
     pub(crate) fn record_bms_sample(&mut self, sample: vescpkg_rs::BmsSample) {
         self.bms_sample = Some(sample);
     }
@@ -296,41 +324,6 @@ impl Session {
             vescpkg_rs::DeferredPersistenceStatus::Failed => ConfigPersistenceStatus::Failed,
         }
     }
-    pub(crate) fn boot_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>
-    {
-        vescpkg_rs::init_in_place!(Session {
-            attitude: vescpkg_rs::CentripetalAttitude::default(),
-            trace: trace::Trace::default(),
-            timing: timing::Timing::default(),
-            sample_handoff: SampleHandoff::default(),
-            generation: 0,
-            config_revision: 0,
-            saved_config_revision: None,
-            control: ControlState::waiting(ArmedMode::Ride),
-            settings: settings::KeelSettings::DEFAULT,
-            vesc_tool_config: config_store::VescToolConfigBytes(
-                config_store::encode_vesc_tool_config(settings::KeelSettings::DEFAULT),
-            ),
-            max_work: VescSeconds::ZERO,
-            predicted: Current::ZERO,
-            processed: 0,
-            diagnostics: Diagnostics::default(),
-            transient_timing_faults: 0,
-            late_timing_faults: 0,
-            eeprom_persist: vescpkg_rs::DeferredPersistence::default(),
-            observed_hz: 0,
-            active_fault_code: vescpkg_rs::FirmwareFaultWireCode::from_wire_code(0),
-            fault_events: 0,
-            plot_enabled: false,
-            lcm_name: [0; 20],
-            bms_sample: None,
-            bms_brake_inhibited: false,
-            last_limit: None,
-            last_motion: None,
-            imu_signal: None,
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn new() -> Result<Self, PackageStartError> {
         Self::new_with(settings::KeelSettings::DEFAULT, None)
@@ -344,7 +337,6 @@ impl Session {
         let vesc_tool_config =
             config_store::VescToolConfigBytes(config_store::encode_vesc_tool_config(settings));
         Ok(Self {
-            attitude: vescpkg_rs::CentripetalAttitude::default(),
             trace: trace::Trace::new_with_recorder(recorder)?,
             settings,
             vesc_tool_config,
@@ -356,6 +348,35 @@ impl Session {
     pub(crate) fn sync_config_image(&mut self) {
         self.vesc_tool_config =
             config_store::VescToolConfigBytes(config_store::encode_vesc_tool_config(self.settings));
+    }
+
+    pub(crate) fn apply_imu_trip(
+        &mut self,
+        config_generation: u32,
+        reason: Stop,
+        cause: keel_protocol::TimingStopCause,
+    ) {
+        if self.generation != config_generation {
+            return;
+        }
+        if reason == Stop::Timing {
+            self.timing.stop = cause;
+        }
+        if let Stop::Limit(limit) = reason
+            && self.control.has_live_output()
+        {
+            self.last_limit = Some(limit);
+        }
+        let stage = IdleStage::Stopped(reason);
+        let mode = match self.control {
+            ControlState::Disarmed { .. } => return,
+            ControlState::ArmedIdle { mode, .. }
+            | ControlState::Driving { mode, .. }
+            | ControlState::Braking { mode, .. } => mode,
+        };
+        // The IMU callback already released the motor synchronously if output was live.
+        self.trace.freeze(Some(stop_reason_code(reason)));
+        self.reset_active_state(ControlState::ArmedIdle { mode, stage });
     }
 
     pub(crate) fn lifecycle_stop(&mut self, reason: Stop, motor: &impl Output) {
@@ -373,14 +394,7 @@ impl Session {
                 mode
             }
         };
-        self.trace.freeze(Some(match reason {
-            Stop::Limit(limit) => crate::trace::limit_reason(limit),
-            Stop::Timing => keel_protocol::StopReason::Timing,
-            Stop::Sensor => keel_protocol::StopReason::Sensor,
-            Stop::Contact => keel_protocol::StopReason::Contact,
-            Stop::Attitude => keel_protocol::StopReason::Attitude,
-            Stop::Speed => keel_protocol::StopReason::Speed,
-        }));
+        self.trace.freeze(Some(stop_reason_code(reason)));
         self.reset_active_state(ControlState::ArmedIdle { mode, stage });
     }
 
@@ -487,6 +501,7 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_at_with_snapshot(
         &mut self,
         reading: Reading,
@@ -526,9 +541,6 @@ impl Session {
         }
         if recording {
             self.trace.record_with_reference(&reading, previous, target);
-        }
-        if let Some(sem) = &self.imu_signal {
-            sem.signal();
         }
     }
 
@@ -694,6 +706,17 @@ impl DecisionPreview for Decision {
             Self::Request(current) => current,
             Self::Waiting | Self::Ready | Self::Settling | Self::Stopped(_) => Current::ZERO,
         }
+    }
+}
+
+const fn stop_reason_code(reason: Stop) -> keel_protocol::StopReason {
+    match reason {
+        Stop::Limit(limit) => crate::trace::limit_reason(limit),
+        Stop::Timing => keel_protocol::StopReason::Timing,
+        Stop::Sensor => keel_protocol::StopReason::Sensor,
+        Stop::Contact => keel_protocol::StopReason::Contact,
+        Stop::Attitude => keel_protocol::StopReason::Attitude,
+        Stop::Speed => keel_protocol::StopReason::Speed,
     }
 }
 

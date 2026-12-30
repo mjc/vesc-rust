@@ -1,6 +1,6 @@
 use core::num::NonZeroU32;
 
-use super::{FloatOutBoyPackageState, MainLoopLocalState};
+use super::FloatOutBoyPackageState;
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState, FloatOutBoySetpointAdjustment};
 use vescpkg_rs::{AudioChannel, Frequency, Ratio, SystemInstant, Voltage};
 use vescpkg_rs::{
@@ -60,17 +60,16 @@ impl FloatOutBoyPackageState {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn refresh_haptic_runtime_state(
         &mut self,
-        local: &mut MainLoopLocalState,
         now: SystemInstant,
     ) -> Option<HapticAudioCommand> {
         let requested = self.feedback_type();
-        match local
+        match self
             .haptic_feedback
             .update(requested, now, HapticFeedbackType::pattern)
         {
             HapticPlayback::Silent => None,
             HapticPlayback::Stop => {
-                self.motor_control.stop_tone();
+                self.enqueue_tone_command(super::super::imu_callback::ImuToneCommand::stop());
                 Some(HapticAudioCommand {
                     frequency: Frequency::from_hertz(1.0),
                     voltage: Voltage::ZERO,
@@ -103,10 +102,11 @@ impl FloatOutBoyPackageState {
                 });
                 let vibrate_strength = config.vibrate_strength();
                 if vibrate_strength.is_positive() {
-                    self.motor_control.play_tone(
-                        config.vibrate_frequency(),
-                        vibrate_strength * strength,
-                        self.frequency_trackers.imu.filter_frequency(),
+                    self.enqueue_tone_command(
+                        super::super::imu_callback::ImuToneCommand::play_tone(
+                            config.vibrate_frequency(),
+                            vibrate_strength * strength,
+                        ),
                     );
                 }
                 foc_audio

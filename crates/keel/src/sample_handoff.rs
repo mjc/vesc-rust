@@ -8,6 +8,49 @@
 //! cancellation abandons the worker iteration, while Session generation checks
 //! reject stale samples and results.
 
+/// Keel IMU read callback handler owning callback-local attitude, timing,
+/// sequence counters, cached control view, and wait-free producer capabilities.
+pub struct Sample {
+    pub(crate) attitude: vescpkg_rs::CentripetalAttitude,
+    pub(crate) seq: u32,
+    pub(crate) last_acquired: Option<vescpkg_rs::SystemInstant>,
+    pub(crate) timing: crate::channels::ImuTimingSnapshot,
+    pub(crate) ctrl_cache: crate::channels::ImuControlView,
+    pub(crate) settings_cache: crate::settings::KeelSettings,
+    pub(crate) captured_cache: Option<crate::inputs::CapturedReading>,
+    pub(crate) reading_cache: Option<crate::Reading>,
+    pub(crate) tripped_generation: Option<u32>,
+    pub(crate) trip_seq: u32,
+    pub(crate) reading_tx: vescpkg_rs::WriterPerm<crate::channels::ImuReadingTag>,
+    pub(crate) timing_tx: vescpkg_rs::WriterPerm<crate::channels::ImuTimingTag>,
+    pub(crate) trip_tx: vescpkg_rs::WriterPerm<crate::channels::ImuTripTag>,
+    pub(crate) trace_tx: vescpkg_rs::ProducerPerm<crate::channels::TraceProdTag>,
+}
+
+impl Sample {
+    /// Initialize the IMU callback handler directly in payload storage.
+    pub(crate) fn init_in_place(
+        channels: crate::channels::SampleChannels,
+    ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
+        vescpkg_rs::init_in_place!(Sample {
+            attitude: vescpkg_rs::CentripetalAttitude::default(),
+            seq: 0,
+            last_acquired: None,
+            timing: crate::channels::ImuTimingSnapshot::default(),
+            ctrl_cache: crate::channels::ImuControlView::default(),
+            settings_cache: crate::settings::KeelSettings::DEFAULT,
+            captured_cache: None,
+            reading_cache: None,
+            tripped_generation: None,
+            trip_seq: 0,
+            reading_tx: channels.reading,
+            timing_tx: channels.timing,
+            trip_tx: channels.trip,
+            trace_tx: channels.trace,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SampleHandoff<T> {
     latest: Option<T>,
@@ -32,8 +75,15 @@ pub(crate) struct SampleDelivery<T> {
 
 impl<T: Copy> SampleHandoff<T> {
     /// Replace the one pending value and advance its wrapping sequence.
+    #[cfg(test)]
     pub(crate) fn publish(&mut self, value: T) {
         self.sequence = self.sequence.wrapping_add(1);
+        self.latest = Some(value);
+    }
+
+    /// Replace the one pending value with the producer-assigned sequence.
+    pub(crate) fn publish_at_sequence(&mut self, sequence: u32, value: T) {
+        self.sequence = sequence;
         self.latest = Some(value);
     }
 
@@ -175,16 +225,16 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let handoff = Arc::new(
-            vescpkg_rs::FirmwareMutex::try_new(SampleHandoff::<CoherentSample>::default())
-                .expect("host mutex"),
-        );
+        let handoff = Arc::new(vescpkg_rs::PackageMutex::new(
+            SampleHandoff::<CoherentSample>::default(),
+        ));
         let finished = Arc::new(AtomicBool::new(false));
         let producer_handoff = Arc::clone(&handoff);
         let producer_finished = Arc::clone(&finished);
         let producer = std::thread::spawn(move || {
+            let mut lock = vescpkg_rs::NoSlowIo::new_for_test();
             for sequence in 1..=10_000 {
-                producer_handoff.with_lock(|slot| {
+                producer_handoff.with_lock(&mut lock, |slot| {
                     slot.publish(CoherentSample {
                         sequence,
                         acquired: sequence.wrapping_mul(10),
@@ -195,8 +245,10 @@ mod tests {
             producer_finished.store(true, Ordering::Release);
         });
 
+        let mut lock = vescpkg_rs::NoSlowIo::new_for_test();
         while !finished.load(Ordering::Acquire) {
-            if let Some(sample) = handoff.with_lock(|slot| SampleHandoff::latest(&*slot)) {
+            if let Some(sample) = handoff.with_lock(&mut lock, |slot| SampleHandoff::latest(&*slot))
+            {
                 assert_eq!(sample.acquired, sample.sequence.wrapping_mul(10));
                 assert_eq!(sample.fields, [sample.sequence; 4]);
             }

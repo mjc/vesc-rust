@@ -1,9 +1,10 @@
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 use core::ffi::c_void;
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 use core::ptr::NonNull;
 use core::time::Duration;
 
 use super::{FirmwareThreads, RealThreadBindings, ThreadApi, ThreadError, private};
-use crate::PackageRuntimeState;
 use crate::clock::FirmwareClock;
 use crate::types::ThreadPriority;
 
@@ -63,6 +64,11 @@ pub struct Firmware {
 }
 
 impl Firmware {
+    #[cfg(not(target_arch = "arm"))]
+    pub(crate) const fn new() -> Self {
+        Self {}
+    }
+
     /// Return the firmware CAN transport and status capability.
     #[must_use]
     pub fn can(&self) -> crate::CanBus {
@@ -143,314 +149,239 @@ impl Firmware {
     }
 
     /// Construct firmware capabilities backed by the live VESC package ABI.
-    #[cfg(not(target_arch = "arm"))]
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self {}
-    }
-
-    #[cfg(target_arch = "arm")]
     pub(crate) fn from_gpio_leases(
-        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
+        #[cfg(target_arch = "arm")] gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
+        #[cfg(not(target_arch = "arm"))] _gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
     ) -> Self {
-        Self { gpio_leases }
-    }
-}
-
-/// Runtime context passed to firmware package threads that do not need package state.
-pub struct StatelessThreadContext {
-    threads: FirmwareThreadControl,
-    #[cfg(target_arch = "arm")]
-    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
-}
-
-impl StatelessThreadContext {
-    /// Access firmware capabilities during a stateless thread.
-    #[must_use]
-    pub fn firmware(&self) -> Firmware {
-        #[cfg(target_arch = "arm")]
-        {
-            Firmware::from_gpio_leases(self.gpio_leases)
-        }
-        #[cfg(not(target_arch = "arm"))]
-        {
-            Firmware::new()
-        }
-    }
-
-    /// Return the firmware thread control capability.
-    #[must_use]
-    pub fn threads(&self) -> FirmwareThreadControl {
-        self.threads
-    }
-
-    /// Run one slow or potentially re-entrant firmware-effect phase.
-    pub fn with_effects<R>(
-        &mut self,
-        operation: impl for<'effects> FnOnce(&'effects crate::FirmwareEffects) -> R,
-    ) -> R {
-        #[cfg(all(not(test), target_arch = "arm"))]
-        {
-            crate::FirmwareEffects::with_gpio_leases(self.gpio_leases, operation)
-        }
-        #[cfg(not(all(not(test), target_arch = "arm")))]
-        {
-            crate::FirmwareEffects::with(operation)
-        }
-    }
-
-    pub(super) fn with_gpio_leases(
-        gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
-    ) -> Self {
-        #[cfg(not(target_arch = "arm"))]
-        let _ = gpio_leases;
         Self {
-            threads: FirmwareThreadControl::new(),
             #[cfg(target_arch = "arm")]
             gpio_leases,
         }
     }
 }
 
-/// Runtime context passed to a typed firmware package thread.
-pub struct ThreadContext<S: PackageRuntimeState> {
-    state: NonNull<S>,
-    #[cfg(all(not(test), target_arch = "arm"))]
-    gpio_leases: Option<&'static crate::sync::AtomicBitmask>,
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+struct WorkerLaunchBox<S> {
+    header: NonNull<crate::runtime::FirmwareRuntimeHeader>,
+    seed: S,
 }
 
-impl<S: PackageRuntimeState> ThreadContext<S> {
-    /// Build a thread context backed by the live VESC package ABI.
-    #[cfg(all(not(test), target_arch = "arm"))]
-    fn from_entry(state: NonNull<S>) -> Self {
-        // SAFETY: `state` is the live package state allocated with a
-        // `FirmwareRuntime` header immediately preceding `S`.
-        let gpio_leases = unsafe { crate::runtime::firmware_runtime_gpio_leases(state) };
-        Self { state, gpio_leases }
-    }
+#[cfg(target_arch = "arm")]
+const fn worker_launch_alignment<S>() -> usize {
+    let value = core::mem::align_of::<WorkerLaunchBox<S>>();
+    let pointer = core::mem::align_of::<*mut c_void>();
+    if value > pointer { value } else { pointer }
+}
 
-    #[cfg(all(not(test), not(target_arch = "arm")))]
-    fn from_entry(state: NonNull<S>) -> Self {
-        Self { state }
-    }
+#[cfg(target_arch = "arm")]
+fn worker_launch_allocation_size<S>() -> Option<usize> {
+    core::mem::size_of::<*mut c_void>()
+        .checked_add(worker_launch_alignment::<S>().saturating_sub(1))?
+        .checked_add(core::mem::size_of::<WorkerLaunchBox<S>>().max(1))
+}
 
-    #[cfg(test)]
-    pub(crate) fn test(state: NonNull<S>) -> Self {
-        Self { state }
-    }
+#[cfg(target_arch = "arm")]
+unsafe fn worker_launch_ptr<S>(raw: NonNull<c_void>) -> NonNull<WorkerLaunchBox<S>> {
+    let after_backlink = raw
+        .as_ptr()
+        .cast::<u8>()
+        .wrapping_add(core::mem::size_of::<*mut c_void>());
+    let alignment = worker_launch_alignment::<S>();
+    let mask = alignment.saturating_sub(1);
+    let aligned = after_backlink
+        .map_addr(|address| address.saturating_add(mask) & !mask)
+        .cast::<WorkerLaunchBox<S>>();
+    let backlink = aligned.cast::<*mut c_void>().wrapping_sub(1);
+    // SAFETY: worker_launch_allocation_size reserves the backlink slot.
+    unsafe { backlink.write(raw.as_ptr()) };
+    // SAFETY: the aligned pointer remains within the non-null allocation.
+    unsafe { NonNull::new_unchecked(aligned) }
+}
 
-    #[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
-    pub(crate) fn from_installed_state() -> Option<Self> {
-        let state = S::runtime_store()
-            .with_expected(crate::runtime::ExpectedState::Any, |state| {
-                NonNull::from(state)
-            })?;
-        Some(Self { state })
-    }
+#[cfg(target_arch = "arm")]
+unsafe fn worker_launch_raw<S>(launch: NonNull<WorkerLaunchBox<S>>) -> *mut c_void {
+    let backlink = launch.as_ptr().cast::<*mut c_void>().wrapping_sub(1);
+    // SAFETY: launch was produced by worker_launch_ptr and retains its backlink.
+    unsafe { backlink.read() }
+}
 
-    /// Run a closure with shared read-only package-state access.
-    #[must_use]
-    pub fn with_state<R>(
-        &mut self,
-        operation: impl for<'state> FnOnce(&'state S) -> R,
-    ) -> Option<R> {
-        let expected = crate::runtime::ExpectedState::Exact(self.state);
-        #[cfg(not(target_arch = "arm"))]
-        {
-            S::runtime_store().with_expected(expected, operation)
-        }
-        #[cfg(target_arch = "arm")]
-        {
-            crate::PackageStateStore::<S>::with_expected(expected, operation)
-        }
-    }
-
-    /// Run a closure with exclusive package-state access.
-    #[must_use]
-    pub fn with_state_mut<R>(
-        &mut self,
-        operation: impl for<'state> FnOnce(&'state mut S) -> R,
-    ) -> Option<R> {
-        let expected = crate::runtime::ExpectedState::Exact(self.state);
-        #[cfg(not(target_arch = "arm"))]
-        {
-            S::runtime_store().with_expected_mut(expected, operation)
-        }
-        #[cfg(target_arch = "arm")]
-        {
-            crate::PackageStateStore::<S>::with_expected_mut(expected, operation)
-        }
-    }
-
-    /// Run a closure with lock-free shared access to `S::Shared` without
-    /// acquiring `state_lock`.
-    ///
-    /// Returns `None` before startup finishes (`finish_start(true)`), after stop
-    /// begins, or when state was installed without a shared slot.
-    #[must_use]
-    pub fn with_shared_state<R>(
-        &self,
-        operation: impl for<'shared> FnOnce(&'shared S::Shared) -> R,
-    ) -> Option<R>
-    where
-        S: crate::SharedPackageRuntimeState,
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+#[cfg_attr(
+    not(target_arch = "arm"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "host allocation through Box cannot fail; ARM allocation can"
+    )
+)]
+fn allocate_worker_launch<S>(
+    header: NonNull<crate::runtime::FirmwareRuntimeHeader>,
+    seed: S,
+) -> Option<NonNull<WorkerLaunchBox<S>>> {
+    let launch = WorkerLaunchBox { header, seed };
+    #[cfg(target_arch = "arm")]
     {
-        let expected = crate::runtime::ExpectedState::Exact(self.state);
-        #[cfg(not(target_arch = "arm"))]
-        {
-            S::runtime_store().with_expected_shared(expected, operation)
-        }
-        #[cfg(target_arch = "arm")]
-        {
-            crate::PackageStateStore::<S>::with_expected_shared(expected, operation)
-        }
+        let bytes = worker_launch_allocation_size::<S>()?;
+        // SAFETY: package startup runs while the VESC allocator is available.
+        let raw = NonNull::new(unsafe { crate::ffi::malloc(bytes) })?;
+        // SAFETY: the allocation includes alignment slack and the backlink.
+        let pointer = unsafe { worker_launch_ptr::<S>(raw) };
+        // SAFETY: pointer is aligned storage for one launch box.
+        unsafe { pointer.as_ptr().write(launch) };
+        Some(pointer)
     }
-
-    /// Run one slow or potentially re-entrant firmware-effect phase.
-    ///
-    /// The exclusive context borrow prevents safe code from nesting this
-    /// permission inside [`Self::with_state_mut`] or vice versa.
-    pub fn with_effects<R>(
-        &mut self,
-        operation: impl for<'effects> FnOnce(&'effects crate::FirmwareEffects) -> R,
-    ) -> R {
-        #[cfg(all(not(test), target_arch = "arm"))]
-        {
-            crate::FirmwareEffects::with_gpio_leases(self.gpio_leases, operation)
-        }
-        #[cfg(not(all(not(test), target_arch = "arm")))]
-        {
-            crate::FirmwareEffects::with(operation)
-        }
-    }
-
-    /// Return firmware capabilities for this package thread.
-    #[must_use]
-    pub fn firmware(&self) -> Firmware {
-        #[cfg(target_arch = "arm")]
-        {
-            Firmware::from_gpio_leases(self.gpio_leases)
-        }
-        #[cfg(not(target_arch = "arm"))]
-        {
-            Firmware::new()
-        }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let raw =
+            crate::rust_alloc::boxed::Box::into_raw(crate::rust_alloc::boxed::Box::new(launch));
+        // SAFETY: Box::into_raw returns a non-null aligned pointer.
+        Some(unsafe { NonNull::new_unchecked(raw) })
     }
 }
 
-/// Rust implementation for a firmware package thread.
-///
-/// Implementors may hold owned thread-local state in `Self` (initialized via
-/// [`Self::init`], which defaults to [`Default::default`]) and access shared
-/// package state through [`ThreadContext`].
-pub trait FirmwareThread: Default {
-    /// Package state type passed as the thread argument.
-    type State: PackageRuntimeState;
-
-    /// Construct thread-local state before entering [`Self::run`].
-    #[must_use]
-    fn init() -> Self {
-        Self::default()
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+unsafe fn take_worker_launch<S>(pointer: NonNull<WorkerLaunchBox<S>>) -> WorkerLaunchBox<S> {
+    #[cfg(target_arch = "arm")]
+    {
+        // SAFETY: the worker uniquely owns the launch box.
+        let raw = unsafe { worker_launch_raw(pointer) };
+        // SAFETY: the launch box was initialized by allocate_worker_launch.
+        let launch = unsafe { pointer.as_ptr().read() };
+        // SAFETY: raw is the pointer returned by VESC_IF->malloc.
+        unsafe { crate::ffi::free(raw) };
+        launch
     }
-
-    /// Run the thread body.
-    fn run(self, ctx: &mut ThreadContext<Self::State>);
-}
-
-/// Rust implementation for a firmware package thread that does not need package state.
-pub trait StatelessFirmwareThread: Default {
-    /// Construct thread-local state before entering [`Self::run`].
-    #[must_use]
-    fn init() -> Self {
-        Self::default()
-    }
-
-    /// Run the thread body.
-    fn run(self, ctx: &mut StatelessThreadContext);
-}
-
-const RETURNED_THREAD_POLL_INTERVAL: Duration = Duration::from_millis(1);
-// `US2ST` in VESC's ChibiOS uses 32-bit arithmetic at 10 kHz.
-const VESC_CHIBIOS_TICK_HZ: u32 = crate::SYSTEM_TICK_RATE_HZ;
-#[cfg(feature = "embedded-hal")]
-pub(super) const VESC_SLEEP_TICK_MICROS: u32 = crate::TickDuration::RESOLUTION.subsec_micros();
-pub(super) const VESC_MAX_SAFE_SLEEP_MICROS: u32 = (u32::MAX - 999_999) / VESC_CHIBIOS_TICK_HZ;
-#[cfg(feature = "embedded-hal")]
-pub(super) const VESC_MAX_GUARANTEED_SLEEP_CHUNK_MICROS: u32 =
-    VESC_MAX_SAFE_SLEEP_MICROS - VESC_SLEEP_TICK_MICROS;
-
-fn wait_for_firmware_termination(threads: &impl FirmwareThreads) {
-    while !threads.should_terminate() {
-        threads.sleep_for(RETURNED_THREAD_POLL_INTERVAL);
+    #[cfg(not(target_arch = "arm"))]
+    {
+        // SAFETY: host startup allocated this with Box::into_raw.
+        *unsafe { crate::rust_alloc::boxed::Box::from_raw(pointer.as_ptr()) }
     }
 }
 
-pub(super) fn run_firmware_thread_until_terminated<T: FirmwareThread>(
-    mut context: ThreadContext<T::State>,
-    threads: &impl FirmwareThreads,
-) {
-    T::init().run(&mut context);
-    wait_for_firmware_termination(threads);
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+unsafe fn free_worker_launch<S>(pointer: NonNull<WorkerLaunchBox<S>>) {
+    #[cfg(target_arch = "arm")]
+    {
+        // SAFETY: the caller uniquely owns the launch box after spawn failure.
+        let raw = unsafe { worker_launch_raw(pointer) };
+        // SAFETY: the launch box was initialized by allocate_worker_launch.
+        unsafe { pointer.as_ptr().drop_in_place() };
+        // SAFETY: raw is the pointer returned by VESC_IF->malloc.
+        unsafe { crate::ffi::free(raw) };
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        // SAFETY: host startup allocated this with Box::into_raw.
+        drop(unsafe { crate::rust_alloc::boxed::Box::from_raw(pointer.as_ptr()) });
+    }
 }
 
-pub(super) fn run_stateless_firmware_thread_until_terminated<T: StatelessFirmwareThread>(
-    mut context: StatelessThreadContext,
-    threads: &impl FirmwareThreads,
-) {
-    T::init().run(&mut context);
-    wait_for_firmware_termination(threads);
+#[cfg(all(not(test), target_arch = "arm"))]
+const fn worker_working_area_u32(bytes: usize) -> u32 {
+    u32::from_le_bytes(bytes.to_le_bytes())
 }
 
-/// Firmware ABI trampoline for a typed package thread.
+/// Firmware ABI trampoline for a package worker.
 ///
 /// # Safety
 ///
-/// `arg` must point to the live package state installed in `T::State::runtime_store()`.
-pub(crate) unsafe extern "C" fn firmware_thread_entry<T: FirmwareThread>(arg: *mut c_void) {
-    let Some(state) = NonNull::new(arg.cast::<T::State>()) else {
-        return;
-    };
-    #[cfg(test)]
-    {
-        let mut ctx = ThreadContext::test(state);
-        T::init().run(&mut ctx);
-    }
-    #[cfg(not(test))]
-    run_firmware_thread_until_terminated::<T>(
-        ThreadContext::from_entry(state),
-        &ThreadApi::new(RealThreadBindings),
-    );
-}
-
-/// Firmware ABI trampoline for a typed package thread without package state.
-///
-/// # Safety
-///
-/// `arg` must be null or point to the package runtime's shared `'static` GPIO lease bitmap.
-pub(crate) unsafe extern "C" fn stateless_firmware_thread_entry<T: StatelessFirmwareThread>(
+/// `arg` must be the live package runtime header for a zero-sized seed, or a
+/// pointer to the launch box allocated by `spawn_package_worker` otherwise.
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+pub(crate) unsafe extern "C" fn worker_thread_entry<
+    P: crate::VescPackage,
+    W: super::Worker<P::Shared>,
+>(
     arg: *mut c_void,
 ) {
-    #[cfg(test)]
-    {
-        let _ = arg;
-        let mut ctx = StatelessThreadContext::with_gpio_leases(None);
-        T::init().run(&mut ctx);
-    }
-    #[cfg(not(test))]
-    {
-        #[cfg(target_arch = "arm")]
-        let leases = NonNull::new(arg.cast::<crate::sync::AtomicBitmask>())
-            // SAFETY: `ThreadSpec::stateless` supplies either null or the
-            // runtime's `'static` `gpio_leases` pointer.
-            .map(|ptr| unsafe { &*ptr.as_ptr().cast_const() });
-        #[cfg(not(target_arch = "arm"))]
-        let leases = {
-            let _ = arg;
-            None
+    let (header, seed) = if core::mem::size_of::<W::Seed>() == 0 {
+        let Some(header) = NonNull::new(arg.cast::<crate::runtime::FirmwareRuntimeHeader>()) else {
+            return;
         };
-        run_stateless_firmware_thread_until_terminated::<T>(
-            StatelessThreadContext::with_gpio_leases(leases),
-            &ThreadApi::new(RealThreadBindings),
-        );
-    }
+        #[expect(
+            clippy::uninit_assumed_init,
+            reason = "the branch is taken only for zero-sized seeds, which have no bytes to initialize"
+        )]
+        // SAFETY: zero-sized seed values have no initialized bytes, and spawn
+        // transfers the seed's ownership to this entry after successful spawn.
+        let seed = unsafe { core::mem::MaybeUninit::uninit().assume_init() };
+        (header, seed)
+    } else {
+        let Some(launch) = NonNull::new(arg.cast::<WorkerLaunchBox<W::Seed>>()) else {
+            return;
+        };
+        // SAFETY: spawn_package_worker transfers the unique launch pointer once.
+        let launch = unsafe { take_worker_launch(launch) };
+        let header = launch.header;
+        let seed = launch.seed;
+        (header, seed)
+    };
+    // SAFETY: `header` is a retained `'static` runtime header installed by startup.
+    let Some(entry) = crate::runtime::enter_header(unsafe { header.as_ref() }) else {
+        return;
+    };
+    // SAFETY: this trampoline is monomorphized for the exact package type
+    // installed in the retained header.
+    let Some(payload) = (unsafe { entry.payload::<P>() }) else {
+        return;
+    };
+    let leases = Some(entry.gpio_leases());
+    let fw = Firmware::from_gpio_leases(leases);
+    let mut io = crate::FirmwareEffects::new_with_gpio_leases(leases);
+    super::worker::run_worker::<P::Shared, W>(&payload.shared, seed, fw, &mut io);
+}
+
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+pub(crate) fn spawn_package_worker<
+    P: crate::VescPackage,
+    W: super::Worker<P::Shared>,
+    const WORKING_AREA_BYTES: usize,
+>(
+    header: &'static crate::runtime::FirmwareRuntimeHeader,
+    name: super::ThreadName,
+    seed: W::Seed,
+    bindings: &impl super::ThreadBindings,
+) -> Result<super::ThreadHandle, crate::PackageStartError> {
+    let stack_size = super::ThreadWorkingAreaSize::try_from_bytes(WORKING_AREA_BYTES)
+        .map_err(|_| crate::PackageStartError::ThreadSpawnFailed)?;
+    #[cfg(all(not(test), target_arch = "arm"))]
+    crate::__vescpkg_sym_image_offset!(worker_thread_entry::<P, W>);
+    crate::__vescpkg_stack_audit_record!(
+        crate::__macro_support::__STACK_AUDIT_THREAD_SPAWN,
+        worker_working_area_u32(WORKING_AREA_BYTES),
+        worker_thread_entry::<P, W>
+    );
+
+    let header = NonNull::from(header);
+    let mut seed = Some(core::mem::ManuallyDrop::new(seed));
+    let (arg, launch) = if core::mem::size_of::<W::Seed>() == 0 {
+        (header.as_ptr().cast::<c_void>(), None)
+    } else {
+        let Some(seed) = seed.take() else {
+            return Err(crate::PackageStartError::ThreadSpawnFailed);
+        };
+        let Some(launch) =
+            allocate_worker_launch(header, core::mem::ManuallyDrop::into_inner(seed))
+        else {
+            return Err(crate::PackageStartError::AllocationFailed);
+        };
+        (launch.as_ptr().cast::<c_void>(), Some(launch))
+    };
+    // SAFETY: `worker_thread_entry` owns the seed launch value when non-ZST;
+    // the runtime header is retained for the package runtime's lifetime.
+    let Some(handle) = super::ThreadApi::new(bindings).spawn(
+        worker_thread_entry::<P, W>,
+        stack_size.bytes(),
+        name,
+        arg,
+    ) else {
+        if let Some(launch) = launch {
+            // SAFETY: spawn failed, so the caller still uniquely owns launch.
+            unsafe { free_worker_launch(launch) };
+        }
+        if let Some(seed) = seed.take() {
+            drop(core::mem::ManuallyDrop::into_inner(seed));
+        }
+        return Err(crate::PackageStartError::ThreadSpawnFailed);
+    };
+    Ok(handle)
 }

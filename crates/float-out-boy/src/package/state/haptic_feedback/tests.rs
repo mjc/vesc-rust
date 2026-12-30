@@ -20,15 +20,8 @@ fn duty_state() -> FloatOutBoyPackageState {
     state
 }
 
-fn tick(
-    state: &mut FloatOutBoyPackageState,
-    local: &mut MainLoopLocalState,
-    firmware: &FirmwareTest,
-    ticks: u32,
-) {
-    if let Some(command) =
-        state.refresh_haptic_runtime_state(local, SystemInstant::from_ticks(ticks))
-    {
+fn tick(state: &mut FloatOutBoyPackageState, firmware: &FirmwareTest, ticks: u32) {
+    if let Some(command) = state.refresh_haptic_runtime_state(SystemInstant::from_ticks(ticks)) {
         command.apply(firmware.audio());
     }
 }
@@ -36,12 +29,7 @@ fn tick(
 #[test]
 fn duty_pushback_starts_the_scaled_warning_tone_like_float_out_boy() {
     let firmware = FirmwareTest::new();
-    tick(
-        &mut duty_state(),
-        &mut MainLoopLocalState::default(),
-        &firmware,
-        0,
-    );
+    tick(&mut duty_state(), &firmware, 0);
 
     assert_eq!(firmware.foc_tone_command_count(), 1);
     assert_f32_eq!(firmware.commanded_foc_tone_frequency().as_hertz(), 495.0);
@@ -86,9 +74,8 @@ fn haptic_strength_scaling_uses_speed_magnitude_in_reverse() {
 fn warning_pattern_stops_on_the_odd_beat_and_restarts_on_the_next_even_beat() {
     let firmware = FirmwareTest::new();
     let mut state = duty_state();
-    let mut local = MainLoopLocalState::default();
     for time in [0, TONE_LENGTH_TICKS, TONE_LENGTH_TICKS * 2] {
-        tick(&mut state, &mut local, &firmware, time);
+        tick(&mut state, &firmware, time);
     }
 
     assert_eq!(firmware.foc_tone_command_count(), 3);
@@ -123,7 +110,7 @@ fn fatal_alert_uses_the_error_tone_before_pushback_selection() {
         SystemInstant::default(),
         true,
     );
-    tick(&mut state, &mut MainLoopLocalState::default(), &firmware, 0);
+    tick(&mut state, &firmware, 0);
     assert_f32_eq!(firmware.commanded_foc_tone_frequency().as_hertz(), 550.0);
 }
 
@@ -135,8 +122,7 @@ fn leaving_running_or_entering_handtest_stops_an_active_tone_once() {
     ] {
         let firmware = FirmwareTest::new();
         let mut state = duty_state();
-        let mut local = MainLoopLocalState::default();
-        tick(&mut state, &mut local, &firmware, 0);
+        tick(&mut state, &firmware, 0);
         state.all_data_payloads.set_ride_state(
             state
                 .all_data_payloads
@@ -144,8 +130,8 @@ fn leaving_running_or_entering_handtest_stops_an_active_tone_once() {
                 .with_run_state(run)
                 .with_mode(mode),
         );
-        tick(&mut state, &mut local, &firmware, 1);
-        tick(&mut state, &mut local, &firmware, 2);
+        tick(&mut state, &firmware, 1);
+        tick(&mut state, &firmware, 2);
         assert_eq!(firmware.foc_tone_command_count(), 2);
         assert_f32_eq!(firmware.commanded_foc_tone_voltage().as_volts(), 0.0);
     }
@@ -183,10 +169,9 @@ fn current_warning_uses_unclamped_saturation_only_when_enabled() {
             state.feedback_type(),
             warning.then_some(HapticFeedbackType::DutyContinuous)
         );
-        let mut local = MainLoopLocalState::default();
         assert_eq!(
             state
-                .refresh_haptic_runtime_state(&mut local, SystemInstant::default())
+                .refresh_haptic_runtime_state(SystemInstant::default())
                 .is_some(),
             warning
         );

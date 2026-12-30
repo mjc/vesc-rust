@@ -1,21 +1,16 @@
 use super::FloatOutBoyPackageState;
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vesc_protocol::BeWriter;
-use vescpkg_rs::FirmwareMotorTelemetry;
-use vescpkg_rs::{FirmwareFaultWireCode, SystemInstant};
+use vescpkg_rs::{FirmwareFaultWireCode, FirmwareMotorTelemetry, SystemInstant};
 
-pub(in crate::package) const ALERTS_RESPONSE_CAPACITY: usize = 511;
 pub(super) const IMU_TIMEOUT_ALERT_ID: u8 = 2;
+/// Retained alert transition record capacity matching `FirmwareFaultHistory<20>`.
+#[cfg(test)]
+pub(in crate::package) const ALERTS_HISTORY_CAPACITY: usize = 20;
 const FAULT_NAME_MAX_BYTES: usize = 50;
 const FAULT_NAME_PREFIX_BYTES: usize = 11;
 
 impl FloatOutBoyPackageState {
-    pub(in crate::package) const fn alert_tracker_snapshot(
-        &self,
-    ) -> vescpkg_rs::FirmwareFaultHistory<20> {
-        self.alert_tracker
-    }
-
     pub(in crate::package) fn handle_alerts_control(&mut self, payload: &[u8]) {
         if payload.first() == Some(&1) {
             self.alert_tracker.clear_fatal();
@@ -27,7 +22,7 @@ pub(in crate::package) fn encode_alerts_list<const N: usize>(
     history: &vescpkg_rs::FirmwareFaultHistory<N>,
     telemetry: FirmwareMotorTelemetry,
     payload: &[u8],
-    buf: &mut [u8; ALERTS_RESPONSE_CAPACITY],
+    buf: &mut [u8],
 ) -> usize {
     let since = match payload {
         [a, b, c, d, ..] => SystemInstant::from_ticks(u32::from_be_bytes([*a, *b, *c, *d])),

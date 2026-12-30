@@ -235,7 +235,7 @@ impl FloatOutBoyConfigImage {
         self.parse_runtime_settings()
     }
 
-    fn parse_runtime_settings(&self) -> Option<BmsConfig> {
+    pub(crate) fn parse_runtime_settings(&self) -> Option<BmsConfig> {
         let balance = self.balance();
         let haptic = self.haptic();
         ((0.01..=4.0).contains(&balance.atr_filter_time_constant().as_seconds())
@@ -250,6 +250,8 @@ impl FloatOutBoyConfigImage {
                 .as_revolutions_per_minute()
                 > 0.0
             && balance.turn_tilt_yaw_aggregate().as_degrees() > 0.0
+            && balance.atr_amps_accel_ratio().value() > 0.0
+            && balance.atr_amps_decel_ratio().value() > 0.0
             && haptic.duty_frequency().as_hertz() > 0.0
             && haptic.error_frequency().as_hertz() > 0.0
             && haptic.vibrate_frequency().as_hertz() > 0.0)
@@ -357,11 +359,7 @@ pub(crate) struct FloatOutBoyHapticSchema {
 }
 
 impl FloatOutBoyConfigImage {
-    #[expect(
-        clippy::inline_always,
-        reason = "discard unused decoded fields to fit the ARM app-data callback stack"
-    )]
-    #[inline(always)]
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn led_effects(&self) -> Option<FloatOutBoyLedsConfig> {
         let mut cursor = CustomConfigCursor::new(self.led_effects_bytes(), 0);
         Some(FloatOutBoyLedsConfig {
@@ -387,6 +385,10 @@ impl FloatOutBoyConfigImage {
             },
             status_idle: decode_led_bar(&mut cursor)?,
         })
+    }
+
+    pub(crate) fn has_valid_led_effects(&self) -> bool {
+        self.led_effects().is_some()
     }
 
     pub(crate) fn led_hardware(&self) -> Option<FloatOutBoyHardwareLedsConfig> {

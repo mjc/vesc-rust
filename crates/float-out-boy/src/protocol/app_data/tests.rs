@@ -1,6 +1,8 @@
 //! Behavioral tests for Float Out Boy's app-data command wire protocol.
 
-use super::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand as Command};
+use super::{
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand as Command, parse_all_data_mode,
+};
 use crate::protocol::FloatOutBoyRealtimeSelectedRequest;
 
 const COMMANDS: [(Command, u8); 32] = [
@@ -79,4 +81,12 @@ fn selected_realtime_parser_rejects_truncated_payloads() {
         assert_eq!(FloatOutBoyRealtimeSelectedRequest::parse(payload), None);
     }
     assert!(FloatOutBoyRealtimeSelectedRequest::parse(&[0, 0, 0, 0, 1]).is_some());
+}
+
+#[test]
+fn all_data_mode_parser_accepts_only_single_byte_payloads() {
+    assert_eq!(parse_all_data_mode(&[]), None);
+    assert_eq!(parse_all_data_mode(&[4, 1]), None);
+    assert_eq!(parse_all_data_mode(&[4]), Some(4));
+    assert_eq!(parse_all_data_mode(&[9]), Some(9));
 }

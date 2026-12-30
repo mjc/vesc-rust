@@ -96,6 +96,64 @@ pub(super) struct Rundown {
 }
 
 impl Rundown {
+    pub(crate) const fn snapshot(self) -> (u8, u8, u32, u32) {
+        let (kind, direction, stamp) = match self.state {
+            RundownState::Handtest {
+                started, direction, ..
+            } => (1, direction, started.as_ticks()),
+            RundownState::RideMoving {
+                direction,
+                last_motion,
+                ..
+            } => (2, direction, last_motion.as_ticks()),
+            RundownState::RideParking {
+                direction,
+                last_motion,
+                ..
+            } => (3, direction, last_motion.as_ticks()),
+        };
+        let direction_code = match direction {
+            TravelDirection::Forward => 0,
+            TravelDirection::Reverse => 1,
+        };
+        (kind, direction_code, stamp, self.refreshed.as_ticks())
+    }
+
+    pub(crate) const fn from_snapshot(
+        kind: u8,
+        direction_code: u8,
+        stamp: u32,
+        refreshed: u32,
+    ) -> Option<Self> {
+        let direction = match direction_code {
+            0 => TravelDirection::Forward,
+            1 => TravelDirection::Reverse,
+            _ => return None,
+        };
+        let state = match kind {
+            1 => RundownState::Handtest {
+                started: SystemInstant::from_ticks(stamp),
+                direction,
+                output: MovingOutput::None,
+            },
+            2 => RundownState::RideMoving {
+                direction,
+                last_motion: SystemInstant::from_ticks(stamp),
+                output: MovingOutput::None,
+            },
+            3 => RundownState::RideParking {
+                direction,
+                last_motion: SystemInstant::from_ticks(stamp),
+                output: ParkingOutput::None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            refreshed: SystemInstant::from_ticks(refreshed),
+            state,
+        })
+    }
+
     pub(super) const fn output(self) -> RundownOutput {
         match self.state {
             RundownState::Handtest { output, .. } | RundownState::RideMoving { output, .. } => {

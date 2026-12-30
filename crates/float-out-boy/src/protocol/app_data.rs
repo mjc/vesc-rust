@@ -4,42 +4,11 @@ pub use refloat_protocol::{
     Command as FloatOutBoyAppDataCommand, PACKAGE_ID as FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
 };
 
-vescpkg_rs::typed_newtypes! {
-    attributes { #[derive(Debug, Clone, Copy, PartialEq, Eq)] }
-    /// Float Out Boy all-data request mode byte.
-    #[derive(PartialOrd, Ord, Hash)]
-    pub struct FloatOutBoyAllDataMode(u8) => from_source_id(source_id), source_id;
-    /// Float Out Boy all-data request.
-    pub struct FloatOutBoyAllDataRequest(FloatOutBoyAllDataMode) => new(mode), mode;
-}
-
-impl FloatOutBoyAllDataMode {
-    /// Return whether the mode includes mode 2 extension fields.
-    #[must_use]
-    pub const fn includes_mode2(self) -> bool {
-        self.source_id() >= 2
-    }
-
-    /// Return whether the mode includes mode 3 extension fields.
-    #[must_use]
-    pub const fn includes_mode3(self) -> bool {
-        self.source_id() >= 3
-    }
-
-    /// Return whether the mode includes mode 4 extension fields.
-    #[must_use]
-    pub const fn includes_mode4(self) -> bool {
-        self.source_id() >= 4
-    }
-}
-
-impl FloatOutBoyAllDataRequest {
-    /// Parse the payload after a validated package and command header.
-    #[must_use]
-    pub fn parse_payload(payload: &[u8]) -> Option<Self> {
-        let &[mode] = payload else { return None };
-        Some(Self::new(FloatOutBoyAllDataMode::from_source_id(mode)))
-    }
+/// Parse the single-byte all-data mode payload after a validated package and command header.
+#[must_use]
+pub(crate) fn parse_all_data_mode(payload: &[u8]) -> Option<u8> {
+    let &[mode] = payload else { return None };
+    Some(mode)
 }
 
 #[cfg(test)]

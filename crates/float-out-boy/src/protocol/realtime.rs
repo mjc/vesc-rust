@@ -5,11 +5,10 @@
 
 use super::{
     FloatOutBoyBeepReason, FloatOutBoyChargingState as ChargingState, FloatOutBoyDataRecorderFlags,
-    FloatOutBoyFootpadState, FloatOutBoyPacket, FloatOutBoyRideState,
-    FloatOutBoyRunState as RunState,
+    FloatOutBoyFootpadState, FloatOutBoyRideState, FloatOutBoyRunState as RunState,
 };
 use crate::package::RideData;
-use vesc_protocol::buffer::flag_if;
+use vesc_protocol::buffer::{BeWriter, CursorError, flag_if};
 use vescpkg_rs::{
     Angle, BatteryCurrent, DirectionalMotorCurrent, FirmwareFaultWireCode, MosfetTemperature,
     MotorCurrent, MotorTemperature, SampleRate, SignedRatio, SystemInstant, VescSeconds,
@@ -25,10 +24,10 @@ pub enum FloatOutBoyRealtimePrecision {
 }
 
 impl FloatOutBoyRealtimePrecision {
-    pub(crate) fn push<const N: usize>(self, packet: &mut FloatOutBoyPacket<N>, value: f32) {
+    pub(crate) fn write(self, writer: &mut BeWriter<'_>, value: f32) -> Result<(), CursorError> {
         match self {
-            Self::Float16 => packet.push_float16_auto(value),
-            Self::Float32 => packet.push_float32_auto(value),
+            Self::Float16 => writer.write_float16_auto(value),
+            Self::Float32 => writer.write_float32_auto(value),
         }
     }
 }
@@ -200,7 +199,7 @@ realtime_data_items! {
     always {
         ControlDt => "control.dt" => live.control_period().as_seconds() * 1000.0,
         ControlFrequency => "control.freq" => live.control_frequency().as_hertz(),
-        ControlLatency => "control.latency" => live.control_latency().milliseconds(),
+        ControlLatency => "control.latency" => live.control_latency(),
         MotorSpeed => "speed" => payloads.vehicle_speed().speed().as_kilometers_per_hour(),
         MotorErpm => "erpm" => payloads.electrical_speed().rpm().as_revolutions_per_minute(),
         MotorCurrent => "current" => payloads.motor_current().current().as_amps(),
@@ -211,9 +210,9 @@ realtime_data_items! {
         MotorBatteryCurrent => "batt_current" => payloads.battery_current().current().as_amps(),
         MotorMosfetTemperature => "mosfet_temp" => live.temperatures().mosfet().temperature().as_degrees_celsius(),
         MotorTemperature => "motor_temp" => live.temperatures().motor().temperature().as_degrees_celsius(),
-        ImuPitch => "pitch" => super::degrees(payloads.pitch()),
-        ImuBalancePitch => "balance_pitch" => super::degrees(payloads.balance_pitch()),
-        ImuRoll => "roll" => super::degrees(payloads.roll()),
+        ImuPitch => "pitch" => payloads.pitch().as_degrees(),
+        ImuBalancePitch => "balance_pitch" => payloads.balance_pitch().as_degrees(),
+        ImuRoll => "roll" => payloads.roll().as_degrees(),
         FootpadAdc1 => "adc_left" => payloads.footpad().left_voltage().as_volts(),
         FootpadAdc2 => "adc_right" => payloads.footpad().right_voltage().as_volts(),
         RemoteInput => "remote.input" => live.remote_input().as_ratio(),
@@ -226,9 +225,9 @@ realtime_data_items! {
         TurnTiltSetpoint => "turn_tilt.setpoint" => payloads.setpoints().turn_tilt().as_degrees(),
         RemoteSetpoint => "remote.setpoint" => payloads.setpoints().remote().as_degrees(),
         BalanceCurrent => "balance_current" => payloads.balance_current().current().as_amps(),
-        AtrAccelDiff => "atr.accel_diff" => live.atr_accel_diff().as_erpm_delta(),
-        AtrSpeedBoost => "atr.speed_boost" => live.atr_speed_boost().as_units(),
-        AtrTransitionBoost => "atr.transition_boost" => live.atr_transition_boost().factor(),
+        AtrAccelDiff => "atr.accel_diff" => live.atr_accel_diff(),
+        AtrSpeedBoost => "atr.speed_boost" => live.atr_speed_boost(),
+        AtrTransitionBoost => "atr.transition_boost" => live.atr_transition_boost(),
         BoosterTorque => "booster.torque" => payloads.booster_torque().as_newton_meters(),
     }
     recorded {
@@ -249,25 +248,11 @@ realtime_data_items! {
     }
 }
 
-vescpkg_rs::typed_newtypes! {
-    attributes {
-        #[derive(Debug, Default, Clone, Copy, PartialEq)]
-        #[repr(transparent)]
-    }
-    /// Live cutoff ATR acceleration-difference value in ERPM delta units.
-    pub struct FloatOutBoyRealtimeAtrAccelerationDiff(f32) => from_erpm_delta(value), as_erpm_delta;
-    /// Live cutoff ATR speed-boost value.
-    pub struct FloatOutBoyRealtimeAtrSpeedBoost(f32) => from_units(value), as_units;
-    /// Measured control-loop delivery latency in milliseconds.
-    pub struct FloatOutBoyRealtimeControlLatency(f32) => from_milliseconds(milliseconds), milliseconds;
-    /// Live cutoff ATR transition multiplier.
-    pub struct FloatOutBoyRealtimeAtrTransitionBoost(f32) => from_factor(factor), factor;
-}
-
 vescpkg_rs::typed_field_groups! {
-    attributes { #[derive(Debug, Clone, Copy, PartialEq)] }
+    attributes { #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)] }
     /// Float Out Boy realtime motor-current values that are always sent.
     #[derive(Default)]
+    #[seqlock(default_init)]
     pub struct FloatOutBoyRealtimeMotorCurrents {
         motor: MotorCurrent => motor,
         directional: DirectionalMotorCurrent => directional,
@@ -276,12 +261,14 @@ vescpkg_rs::typed_field_groups! {
     }
     /// Float Out Boy realtime motor-temperature values that are always sent.
     #[derive(Default)]
+    #[seqlock(default_init)]
     pub struct FloatOutBoyRealtimeMotorTemperatures {
         mosfet: MosfetTemperature => mosfet => with_mosfet,
         motor: MotorTemperature => motor => with_motor,
     }
     /// Float Out Boy runtime setpoint values sent only while running.
     #[derive(Default)]
+    #[seqlock(default_init)]
     pub struct FloatOutBoyRealtimeRuntimeSetpoints {
         board: Angle => board => with_board,
         atr: Angle => atr,
@@ -292,14 +279,15 @@ vescpkg_rs::typed_field_groups! {
     }
     /// Live values outside the cached all-data payload.
     #[derive(Default)]
+    #[seqlock(default_init)]
     pub struct FloatOutBoyRealtimeLiveValues {
         control_period: VescSeconds => control_period,
         control_frequency: SampleRate => control_frequency => with_control_frequency,
-        control_latency: FloatOutBoyRealtimeControlLatency => control_latency,
+        control_latency: f32 => control_latency,
         remote_input: SignedRatio => remote_input => with_remote_input,
-        atr_accel_diff: FloatOutBoyRealtimeAtrAccelerationDiff => atr_accel_diff,
-        atr_speed_boost: FloatOutBoyRealtimeAtrSpeedBoost => atr_speed_boost,
-        atr_transition_boost: FloatOutBoyRealtimeAtrTransitionBoost => atr_transition_boost,
+        atr_accel_diff: f32 => atr_accel_diff,
+        atr_speed_boost: f32 => atr_speed_boost,
+        atr_transition_boost: f32 => atr_transition_boost,
         temperatures: FloatOutBoyRealtimeMotorTemperatures => temperatures => with_temperatures,
     }
     /// Float Out Boy realtime tail fields appended after conditional payload values.

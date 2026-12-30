@@ -1,11 +1,32 @@
-use super::{
-    ControllerInputSnapshot, ControllerInputSource, PhysicalRemoteInput, RemoteControlState,
-};
+use super::{ControllerInputSnapshot, ControllerInputSource, RemoteControlState};
+use crate::config::{FloatOutBoyConfigImage, FloatOutBoyRemoteConfig};
 use crate::motor_torque::REFLOAT_COMPAT_TORQUE_CONSTANT;
 use crate::package::RideData;
 use crate::package::state::FloatOutBoyPackageState;
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
-use vescpkg_rs::{Angle, Ratio, SampleRate, SignedRatio, Speed, SystemInstant, VescSeconds};
+use vescpkg_rs::{
+    Angle, Ratio, SampleRate, SignedRatio, Speed, SystemInstant, VescSeconds, WireByte,
+};
+
+fn remote_config(
+    deadband: Ratio,
+    inverted: bool,
+    maximum_move_speed: Speed,
+    move_grace: VescSeconds,
+) -> FloatOutBoyConfigImage {
+    let mut config = FloatOutBoyConfigImage::defaults();
+    let mut edit = config.editor();
+    assert!(edit.set(FloatOutBoyConfigImage::INPUT_TILT_DEADBAND_FIELD, deadband));
+    assert!(edit.set(FloatOutBoyConfigImage::INPUT_TILT_INVERT_FIELD, inverted));
+    assert!(edit.set(
+        FloatOutBoyRemoteConfig::MAX_MOVE_SPEED_FIELD,
+        WireByte::new(crate::protocol::saturating_trunc_f32_to_u8(
+            maximum_move_speed.as_kilometers_per_hour(),
+        )),
+    ));
+    assert!(edit.set(FloatOutBoyRemoteConfig::GRACE_PERIOD_FIELD, move_grace));
+    config
+}
 
 fn remote_packet(value: i8) -> [u8; 3] {
     [
@@ -269,15 +290,18 @@ fn unified_remote_command_normalizes_signed_endpoints_and_ignores_minus_128() {
         &remote_packet(i8::MIN),
     ));
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(-1.0));
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(1.0)),
-        now: SystemInstant::from_ticks(35_002),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::ZERO,
-        move_grace: VescSeconds::from_seconds(0.0),
-    });
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::ZERO,
+        VescSeconds::from_seconds(0.0),
+    );
+    remote_control.refresh_physical_input(
+        Some(physical_input(1.0)),
+        SystemInstant::from_ticks(35_002),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(1.0));
 }
 
@@ -335,40 +359,43 @@ fn command_input_owns_remote_through_the_exact_half_second_boundary() {
         &remote_packet(127),
     ));
 
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(-1.0)),
-        now: SystemInstant::from_ticks(35_001),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::ZERO,
-        move_grace: VescSeconds::from_seconds(0.0),
-    });
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::ZERO,
+        VescSeconds::from_seconds(0.0),
+    );
+    remote_control.refresh_physical_input(
+        Some(physical_input(-1.0)),
+        SystemInstant::from_ticks(35_001),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(1.0));
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(-1.0)),
-        now: SystemInstant::from_ticks(35_002),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::ZERO,
-        move_grace: VescSeconds::from_seconds(0.0),
-    });
+    remote_control.refresh_physical_input(
+        Some(physical_input(-1.0)),
+        SystemInstant::from_ticks(35_002),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(-1.0));
 }
 
 #[test]
 fn physical_remote_applies_deadband_and_tilt_inversion_but_not_move_inversion() {
     let mut remote_control = RemoteControlState::default();
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(0.6)),
-        now: SystemInstant::from_ticks(30_001),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.2),
-        inverted: true,
-        maximum_move_speed: Speed::from_kilometers_per_hour(8.0),
-        move_grace: VescSeconds::from_seconds(2.0),
-    });
+    let config = remote_config(
+        Ratio::from_ratio_const(0.2),
+        true,
+        Speed::from_kilometers_per_hour(8.0),
+        VescSeconds::from_seconds(2.0),
+    );
+    remote_control.refresh_physical_input(
+        Some(physical_input(0.6)),
+        SystemInstant::from_ticks(30_001),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
 
     assert!((remote_control.input().as_ratio() + 0.5).abs() < 0.000_001);
     assert!(
@@ -386,26 +413,26 @@ fn physical_remote_applies_deadband_and_tilt_inversion_but_not_move_inversion() 
 fn physical_move_uses_the_configured_strict_disengage_grace_boundary() {
     let mut remote_control = RemoteControlState::default();
     let disengage = SystemInstant::from_ticks(1_000);
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(1.0)),
-        now: SystemInstant::from_ticks(101_000),
-        disengage_epoch: disengage,
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::from_kilometers_per_hour(7.0),
-        move_grace: VescSeconds::from_seconds(10.0),
-    });
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::from_kilometers_per_hour(7.0),
+        VescSeconds::from_seconds(10.0),
+    );
+    remote_control.refresh_physical_input(
+        Some(physical_input(1.0)),
+        SystemInstant::from_ticks(101_000),
+        disengage,
+        &config,
+    );
     assert_eq!(remote_control.move_target, None);
 
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(1.0)),
-        now: SystemInstant::from_ticks(101_001),
-        disengage_epoch: disengage,
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::from_kilometers_per_hour(7.0),
-        move_grace: VescSeconds::from_seconds(10.0),
-    });
+    remote_control.refresh_physical_input(
+        Some(physical_input(1.0)),
+        SystemInstant::from_ticks(101_001),
+        disengage,
+        &config,
+    );
     assert_eq!(
         remote_control.move_target,
         Some(Speed::from_kilometers_per_hour(7.0))
@@ -414,30 +441,30 @@ fn physical_move_uses_the_configured_strict_disengage_grace_boundary() {
 
 #[test]
 fn physical_move_preceding_disengage_epoch_keeps_move_grace_across_rollover() {
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::from_kilometers_per_hour(5.0),
+        VescSeconds::from_seconds(2.0),
+    );
     for (now, disengage_epoch) in [(100, 105), (u32::MAX - 2, 5)] {
         let mut remote_control = RemoteControlState::default();
-        remote_control.refresh_physical_input(PhysicalRemoteInput {
-            raw: Some(physical_input(1.0)),
-            now: SystemInstant::from_ticks(now),
-            disengage_epoch: SystemInstant::from_ticks(disengage_epoch),
-            deadband: Ratio::from_ratio_const(0.0),
-            inverted: false,
-            maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
-            move_grace: VescSeconds::from_seconds(2.0),
-        });
+        remote_control.refresh_physical_input(
+            Some(physical_input(1.0)),
+            SystemInstant::from_ticks(now),
+            SystemInstant::from_ticks(disengage_epoch),
+            &config,
+        );
         assert_eq!(remote_control.move_target, None);
     }
 
     let mut post_rollover = RemoteControlState::default();
-    post_rollover.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(1.0)),
-        now: SystemInstant::from_ticks(25_000),
-        disengage_epoch: SystemInstant::from_ticks(u32::MAX - 2),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
-        move_grace: VescSeconds::from_seconds(2.0),
-    });
+    post_rollover.refresh_physical_input(
+        Some(physical_input(1.0)),
+        SystemInstant::from_ticks(25_000),
+        SystemInstant::from_ticks(u32::MAX - 2),
+        &config,
+    );
     assert_eq!(
         post_rollover.move_target,
         Some(Speed::from_kilometers_per_hour(5.0))
@@ -455,83 +482,80 @@ fn command_priority_timeout_uses_wrapping_system_ticks() {
         Speed::ZERO,
         &remote_packet(127),
     ));
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(-1.0)),
-        now: SystemInstant::from_ticks(3_999),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::ZERO,
-        move_grace: VescSeconds::from_seconds(0.0),
-    });
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::ZERO,
+        VescSeconds::from_seconds(0.0),
+    );
+    remote_control.refresh_physical_input(
+        Some(physical_input(-1.0)),
+        SystemInstant::from_ticks(3_999),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(1.0));
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(-1.0)),
-        now: SystemInstant::from_ticks(4_000),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::ZERO,
-        move_grace: VescSeconds::from_seconds(0.0),
-    });
+    remote_control.refresh_physical_input(
+        Some(physical_input(-1.0)),
+        SystemInstant::from_ticks(4_000),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(-1.0));
 }
 
 #[test]
 fn physical_remote_neutral_holds_zero_speed_through_one_second_then_releases() {
     let mut remote_control = RemoteControlState::default();
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(1.0)),
-        now: SystemInstant::from_ticks(30_001),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
-        move_grace: VescSeconds::from_seconds(2.0),
-    });
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(0.0)),
-        now: SystemInstant::from_ticks(40_001),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
-        move_grace: VescSeconds::from_seconds(2.0),
-    });
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::from_kilometers_per_hour(5.0),
+        VescSeconds::from_seconds(2.0),
+    );
+    remote_control.refresh_physical_input(
+        Some(physical_input(1.0)),
+        SystemInstant::from_ticks(30_001),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
+    remote_control.refresh_physical_input(
+        Some(physical_input(0.0)),
+        SystemInstant::from_ticks(40_001),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
     assert_eq!(remote_control.move_target, Some(Speed::ZERO));
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(0.0)),
-        now: SystemInstant::from_ticks(40_002),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
-        move_grace: VescSeconds::from_seconds(2.0),
-    });
+    remote_control.refresh_physical_input(
+        Some(physical_input(0.0)),
+        SystemInstant::from_ticks(40_002),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
     assert_eq!(remote_control.move_target, None);
 }
 
 #[test]
 fn stale_physical_remote_clears_tilt_and_move_immediately() {
     let mut remote_control = RemoteControlState::default();
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: Some(physical_input(1.0)),
-        now: SystemInstant::from_ticks(30_001),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
-        move_grace: VescSeconds::from_seconds(2.0),
-    });
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: None,
-        now: SystemInstant::from_ticks(30_002),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::from_kilometers_per_hour(5.0),
-        move_grace: VescSeconds::from_seconds(2.0),
-    });
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::from_kilometers_per_hour(5.0),
+        VescSeconds::from_seconds(2.0),
+    );
+    remote_control.refresh_physical_input(
+        Some(physical_input(1.0)),
+        SystemInstant::from_ticks(30_001),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
+    remote_control.refresh_physical_input(
+        None,
+        SystemInstant::from_ticks(30_002),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(0.0));
     assert_eq!(remote_control.move_target, None);
 }
@@ -547,15 +571,18 @@ fn physical_refresh_keeps_remote_command_when_its_tick_is_stale() {
         &[127],
     ));
 
-    remote_control.refresh_physical_input(PhysicalRemoteInput {
-        raw: None,
-        now: SystemInstant::from_ticks(35_000),
-        disengage_epoch: SystemInstant::from_ticks(0),
-        deadband: Ratio::from_ratio_const(0.0),
-        inverted: false,
-        maximum_move_speed: Speed::ZERO,
-        move_grace: VescSeconds::from_seconds(2.0),
-    });
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::ZERO,
+        VescSeconds::from_seconds(2.0),
+    );
+    remote_control.refresh_physical_input(
+        None,
+        SystemInstant::from_ticks(35_000),
+        SystemInstant::from_ticks(0),
+        &config,
+    );
 
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(1.0));
 }

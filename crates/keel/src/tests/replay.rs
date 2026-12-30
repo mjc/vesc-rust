@@ -26,14 +26,16 @@ struct Event {
 struct Replay<'a> {
     fw: &'a FirmwareTest,
     package: &'a TestPackage<Keel>,
-    worker: TestWorker<'a, Worker>,
+    worker: TestWorker<'a, Keel, Worker>,
 }
 
 impl<'a> Replay<'a> {
     fn start(fw: &'a FirmwareTest, package: &'a TestPackage<Keel>, plot: Plot) -> Self {
         fw.set_imu_ready(true);
         fw.set_plot_available(!matches!(plot, Plot::Unavailable));
-        let worker = package.worker::<Worker>().expect("registered worker");
+        let worker = package
+            .spawn_worker_harness::<Worker>(())
+            .expect("registered worker");
         if !matches!(plot, Plot::Off) {
             assert!(package.dispatch_terminal(&[c"plot", c"on"]));
         }
@@ -47,8 +49,7 @@ impl<'a> Replay<'a> {
     fn select_controller(&mut self, decide: Option<fn(Observation) -> Current>) {
         let (generation, params) = self
             .package
-            .with_state(|s| (s.generation, s.settings.board()))
-            .unwrap();
+            .with_state(|s| (s.generation, s.settings.board()));
         let worker = self.worker.inner_mut();
         worker.generation = generation;
         let mut ride = keel_core::ride::Ride::with_params(params);
@@ -76,7 +77,7 @@ impl<'a> Replay<'a> {
     fn step(&mut self) -> Event {
         self.worker.step().expect("worker running");
         Event {
-            stage: self.package.with_state(|s| s.control.stage()).unwrap(),
+            stage: self.package.with_state(|s| s.control.stage()),
             current_count: self.fw.current_command_count(),
             current_bits: self.fw.commanded_current().current().as_amps().to_bits(),
             releases: self.fw.motor_release_count(),
@@ -87,7 +88,7 @@ impl<'a> Replay<'a> {
 
     fn mount(&mut self) -> Vec<Event> {
         let events = self.play_mount();
-        assert_eq!(self.package.with_state(Session::is_driving), Some(true));
+        assert!(self.package.with_state(Session::is_driving));
         events
     }
 
@@ -101,7 +102,7 @@ impl<'a> Replay<'a> {
                 self.step()
             })
             .collect();
-        assert_eq!(self.package.with_state(Session::is_driving), Some(true));
+        assert!(self.package.with_state(Session::is_driving));
         events
     }
 
@@ -145,11 +146,11 @@ fn trace(plot: Plot) -> Vec<Event> {
     assert_eq!(stopped.releases, 1);
     assert_eq!(
         package.with_state(|s| s.timing.stop.id()),
-        Some(keel_protocol::TimingStopCause::Skipped.id())
+        keel_protocol::TimingStopCause::Skipped.id()
     );
     events.push(stopped);
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.motor_release_count(), 1);
     events
 }
@@ -159,7 +160,7 @@ fn registered_worker_matches_standalone_rolling_through_current_reversal() {
     let fw = firmware();
     let package = fw.start_package::<Keel>().unwrap();
     let mut replay = Replay::start(&fw, &package, Plot::Off);
-    let board = package.with_state(|s| s.settings.board()).unwrap();
+    let board = package.with_state(|s| s.settings.board());
     let mut reference = keel_core::lifecycle::Rolling::with_params(board);
     let mut positive = false;
     let mut negative = false;
@@ -174,7 +175,7 @@ fn registered_worker_matches_standalone_rolling_through_current_reversal() {
             _ => -6.0,
         };
         assert!(package.dispatch_imu_read(imu_sample_at_pitch_rate(rate)));
-        let reading = package.with_state(|s| s.reading().unwrap()).unwrap();
+        let reading = package.with_state(|s| s.reading().unwrap());
         let mut frame = reading.frame;
         // The fake rotor is stationary relative to the deck. The standalone
         // controller expects ground speed including the deck's rotation.
@@ -207,7 +208,7 @@ fn registered_worker_matches_standalone_rolling_through_current_reversal() {
     assert!(positive && negative);
     assert_eq!(fw.reset_timeout_count(), requests);
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.motor_release_count(), 1);
 }
 
@@ -235,14 +236,14 @@ fn registered_footpads_require_more_than_two_volts_to_mount() {
             replay.sample_pads(voltage, voltage);
             replay.step();
         }
-        assert_eq!(package.with_state(Session::is_driving), Some(false));
+        assert!(!package.with_state(Session::is_driving));
         assert_eq!(fw.current_command_count(), 0, "{voltage} V");
         assert_eq!(
             package.with_state(|s| s.reading().unwrap().frame.pads),
-            Some(Pads::Indeterminate)
+            Pads::Indeterminate
         );
         drop(replay);
-        assert!(package.stop());
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 
     let fw = firmware();
@@ -256,10 +257,10 @@ fn registered_footpads_require_more_than_two_volts_to_mount() {
         replay.sample_pads(2.001, 2.001);
         replay.step();
     }
-    assert_eq!(package.with_state(Session::is_driving), Some(true));
+    assert!(package.with_state(Session::is_driving));
     assert!(fw.current_command_count() > 0);
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -285,12 +286,10 @@ fn live_limit_trip_releases_before_worker_and_requires_a_fresh_mount() {
         assert_eq!(fw.motor_release_count(), 1);
         assert_eq!(
             package.with_state(|s| s.control.stage()),
-            Some(
-                IdleStage::Stopped(Stop::Limit(
-                    keel_core::lifecycle::RollingLimit::UnderVoltage
-                ))
-                .code()
-            )
+            IdleStage::Stopped(Stop::Limit(
+                keel_core::lifecycle::RollingLimit::UnderVoltage
+            ))
+            .code()
         );
         replay.step();
         set_inputs(59.8, 25., 25.);
@@ -303,7 +302,7 @@ fn live_limit_trip_releases_before_worker_and_requires_a_fresh_mount() {
         replay.mount();
         assert!(fw.current_command_count() > commands);
         drop(replay);
-        assert!(package.stop());
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
         assert_eq!(fw.motor_release_count(), 2);
     }
 }
@@ -322,9 +321,9 @@ fn missing_imu_wakeup_releases_once_and_never_replays_current() {
         assert_eq!(event.current_count, commands);
         assert_eq!(event.releases, 1);
     }
-    assert_eq!(package.with_state(Session::is_driving), Some(false));
+    assert!(!package.with_state(Session::is_driving));
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.motor_release_count(), 1);
 }
 
@@ -339,7 +338,7 @@ fn delayed_speed_read_counts_against_callback_time_and_driving_deadline() {
     fw.delay_next_speed_read_us(11_000);
     replay.sample(true);
     assert_eq!(fw.motor_release_count(), 1);
-    assert_eq!(package.with_state(Session::is_driving), Some(false));
+    assert!(!package.with_state(Session::is_driving));
     assert_eq!(replay.step().current_count, issued);
     replay.sample(false);
     assert!(package.dispatch_terminal(&[c"status"]));
@@ -351,7 +350,7 @@ fn delayed_speed_read_counts_against_callback_time_and_driving_deadline() {
         "{status}"
     );
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 fn replay_controller(decide: Option<fn(Observation) -> Current>) -> Vec<Event> {
@@ -368,7 +367,7 @@ fn replay_controller(decide: Option<fn(Observation) -> Current>) -> Vec<Event> {
     assert_eq!(fw.motor_release_count(), 1);
     events.push(replay.step());
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.motor_release_count(), 1);
     events
 }
@@ -407,14 +406,14 @@ fn partial_service_startup_releases_resources_before_restart() {
     replay.mount();
     drop(replay);
     assert_eq!(fw.motor_release_count(), 1);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.ws2812_retained_buffer_count(), 0);
     fw.set_ws2812_fail_setup(false);
     let restarted = fw.start_package::<Keel>().unwrap();
-    let worker = restarted.worker::<Worker>().unwrap();
+    let worker = restarted.spawn_worker_harness::<Worker>(()).unwrap();
     assert!(restarted.dispatch_terminal(&[c"status"]));
     drop(worker);
-    assert!(restarted.stop());
+    assert_eq!(restarted.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.ws2812_retained_buffer_count(), 0);
     assert_eq!(fw.motor_release_count(), 1);
 }
@@ -436,7 +435,7 @@ fn unavailable_plot_retries_only_on_the_next_frame() {
     replay.step();
     assert_eq!(fw.plot_points().len(), 5);
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -449,7 +448,7 @@ fn alternate_controller_cannot_exceed_output_authority() {
     assert!(events.iter().all(|event| event.current_count == 0));
     assert!(events.iter().any(|event| event.stage == 7));
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -483,7 +482,7 @@ fn measure_host_handler_work() {
         worker / SAMPLES
     );
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -546,7 +545,7 @@ fn firmware_braking_thermal_trip_releases_and_does_not_retry_after_clear_pads() 
         replay.sample(false);
         replay.step();
     }
-    assert_eq!(package.with_state(|s| s.control.stage()), Some(13));
+    assert_eq!(package.with_state(|s| s.control.stage()), 13);
     assert_eq!(fw.brake_current_command_count(), 1);
     assert_eq!(
         fw.commanded_brake_current().current(),
@@ -561,7 +560,7 @@ fn firmware_braking_thermal_trip_releases_and_does_not_retry_after_clear_pads() 
     replay.sample(false);
     assert_eq!(fw.motor_release_count(), 1);
     assert_eq!(fw.brake_current_command_count(), 1);
-    assert_eq!(package.with_state(|s| s.control.stage()), Some(7));
+    assert_eq!(package.with_state(|s| s.control.stage()), 7);
 
     fw.set_input_voltage_and_temperatures(
         InputVoltage::new(Voltage::from_volts(59.8)),
@@ -575,7 +574,7 @@ fn firmware_braking_thermal_trip_releases_and_does_not_retry_after_clear_pads() 
         assert_eq!(fw.brake_current_command_count(), 1);
     }
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 fn pintv_motion_at(fw: &FirmwareTest, speed: f32, duty: f32) {
@@ -683,15 +682,12 @@ fn reduced_voltage_or_thermal_margin_vetoes_braking_without_a_retry() {
             replay.sample(false);
             assert_eq!(replay.step().stage, 4);
         }
-        assert_eq!(
-            package.with_state(|session| {
-                let reading = session.reading().unwrap();
-                reading.frame.pads == Pads::Released
-                    && matches!(reading.frame.protection, Protection::Available(_))
-                    && matches!(reading.brake_margin, BrakeMargin::Inhibited(_))
-            }),
-            Some(true)
-        );
+        assert!(package.with_state(|session| {
+            let reading = session.reading().unwrap();
+            reading.frame.pads == Pads::Released
+                && matches!(reading.frame.protection, Protection::Available(_))
+                && matches!(reading.brake_margin, BrakeMargin::Inhibited(_))
+        }));
         let commands = fw.current_command_count();
         replay.sample(false);
         let stopped = replay.step();
@@ -866,10 +862,7 @@ fn simulated_free_spin_braking_slows_the_wheel_without_a_release_gap() {
             let event = replay.step();
             assert_eq!(event.releases, 0);
         }
-        assert_eq!(
-            package.with_state(|session| session.control.stage()),
-            Some(8)
-        );
+        assert_eq!(package.with_state(|session| session.control.stage()), 8);
     }
 }
 
@@ -884,7 +877,7 @@ fn registered_worker_applies_transient_support_on_rolling_loads() {
         .with_directional_motor_current(DirectionalMotorCurrent::new(Current::from_amps(20.0)));
     let package = fw.start_package::<Keel>().unwrap();
     let mut replay = Replay::start(&fw, &package, Plot::Off);
-    let board = package.with_state(|s| s.settings.board()).unwrap();
+    let board = package.with_state(|s| s.settings.board());
     let mut reference = keel_core::lifecycle::Rolling::with_params(board);
     let mut baseline =
         keel_core::lifecycle::Rolling::with_ride(keel_core::ride::Ride::with_params(board));
@@ -924,7 +917,7 @@ fn registered_worker_applies_transient_support_on_rolling_loads() {
         };
         publish(speed, 20.0);
         replay.sample_pads_with_imu(pad, pad, imu);
-        let reading = package.with_state(|s| s.reading().unwrap()).unwrap();
+        let reading = package.with_state(|s| s.reading().unwrap());
         let mut frame = reading.frame;
         frame.sample.speed = Speed::from_meters_per_second(
             frame.sample.speed.as_meters_per_second()
@@ -948,5 +941,5 @@ fn registered_worker_applies_transient_support_on_rolling_loads() {
         "rolling worker should apply transient load support distinct from unassisted Ride"
     );
     drop(replay);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }

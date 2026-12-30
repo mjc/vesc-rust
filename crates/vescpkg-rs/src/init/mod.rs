@@ -1,303 +1,14 @@
-//! Native VESC package loader helpers shared across package payloads.
+//! Declarative VESC native package lifecycle helpers.
+
+use core::ffi::c_void;
+use core::mem::MaybeUninit;
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+use core::ptr::NonNull;
 
 use crate::ffi;
-use crate::runtime::CallbackRecorder;
 
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 const MAX_CUSTOM_CONFIG_LEN: usize = 510;
-
-#[cfg(test)]
-fn state_allocation_size<T>() -> Option<usize> {
-    core::mem::size_of::<T>()
-        .max(1)
-        .checked_add(core::mem::align_of::<T>() - 1)
-}
-
-#[cfg(test)]
-fn align_state_pointer<T>(
-    allocation: core::ptr::NonNull<core::ffi::c_void>,
-) -> core::ptr::NonNull<T> {
-    let align = core::mem::align_of::<T>();
-    let aligned = allocation
-        .as_ptr()
-        .map_addr(|address| (address + align - 1) & !(align - 1))
-        .cast::<T>();
-    // SAFETY: `allocation` is non-null and rounding up to `align` stays non-null.
-    unsafe { core::ptr::NonNull::new_unchecked(aligned) }
-}
-
-#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-unsafe fn destroy_owned_package_state<T>(state: core::ptr::NonNull<T>) {
-    // SAFETY: host startup allocated this state with `Box::into_raw`.
-    drop(unsafe { crate::rust_alloc::boxed::Box::from_raw(state.as_ptr()) });
-}
-
-#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-struct HostSharedAllocationPtrs<S: crate::SharedPackageRuntimeState> {
-    alloc: core::ptr::NonNull<HostSharedAllocation<S, S::Shared>>,
-    state: core::ptr::NonNull<S>,
-    shared: core::ptr::NonNull<S::Shared>,
-}
-
-#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-fn init_host_shared_allocation<S: crate::SharedPackageRuntimeState>(
-    initialize_state: impl FnOnce(&mut core::mem::MaybeUninit<S>),
-    initialize_shared: impl FnOnce(&mut core::mem::MaybeUninit<S::Shared>),
-) -> HostSharedAllocationPtrs<S> {
-    let owned_alloc = {
-        // Leak during unwinding so any pinned field initialized by an in-place
-        // initializer cannot violate its drop guarantee.
-        let mut alloc = core::mem::ManuallyDrop::new(crate::rust_alloc::boxed::Box::<
-            HostSharedAllocation<S, S::Shared>,
-        >::new_uninit());
-        let base = alloc.as_mut_ptr();
-        // SAFETY: `base` points to exclusively owned uninitialized storage for
-        // `HostSharedAllocation<S, S::Shared>`.
-        let state_uninit = unsafe {
-            &mut *core::ptr::addr_of_mut!((*base).state).cast::<core::mem::MaybeUninit<S>>()
-        };
-        initialize_state(state_uninit);
-        // SAFETY: `base` points to exclusively owned uninitialized storage for
-        // `HostSharedAllocation<S, S::Shared>`.
-        let shared_uninit = unsafe {
-            &mut *core::ptr::addr_of_mut!((*base).shared)
-                .cast::<core::mem::MaybeUninit<S::Shared>>()
-        };
-        initialize_shared(shared_uninit);
-        // SAFETY: initialization completed for both fields.
-        let alloc = unsafe { core::mem::ManuallyDrop::take(&mut alloc) };
-        // SAFETY: both `state` and `shared` were initialized above.
-        unsafe { alloc.assume_init() }
-    };
-    let alloc_ptr = crate::rust_alloc::boxed::Box::into_raw(owned_alloc);
-    // SAFETY: `Box::into_raw` returns a non-null, aligned pointer retaining
-    // provenance over the entire `HostSharedAllocation`.
-    let alloc = unsafe { core::ptr::NonNull::new_unchecked(alloc_ptr) };
-    // SAFETY: `alloc_ptr` points to an initialized `HostSharedAllocation`.
-    let state = unsafe {
-        core::ptr::NonNull::new_unchecked(core::ptr::addr_of_mut!((*alloc_ptr).state).cast::<S>())
-    };
-    // SAFETY: `alloc_ptr` points to an initialized `HostSharedAllocation`.
-    let shared = unsafe {
-        core::ptr::NonNull::new_unchecked(core::ptr::addr_of!((*alloc_ptr).shared).cast_mut())
-    };
-    HostSharedAllocationPtrs {
-        alloc,
-        state,
-        shared,
-    }
-}
-
-#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-#[repr(C)]
-struct HostSharedAllocation<T, S> {
-    state: core::cell::UnsafeCell<T>,
-    shared: S,
-}
-
-#[cfg(target_arch = "arm")]
-unsafe fn quiesce_package_callbacks_and_threads<T: crate::PackageRuntimeState>(
-    state: core::ptr::NonNull<T>,
-) {
-    crate::gpio::reset_leases();
-    // SAFETY: the caller supplies the live package state pointer allocated with
-    // a `FirmwareRuntime` header immediately preceding `T`.
-    unsafe {
-        crate::runtime::reset_firmware_runtime_gpio_leases(state);
-        crate::runtime::disable_firmware_runtime_callback_dispatch(state);
-    };
-    #[cfg(not(test))]
-    {
-        crate::PackageStateStore::<T>::take_callbacks(state)
-            .clear_registered(&crate::bindings::RealBindings);
-        if let Some(threads) = crate::PackageStateStore::<T>::take_threads(state) {
-            threads.terminate_reverse(&crate::thread::ThreadApi::new(
-                crate::thread::RealThreadBindings,
-            ));
-        }
-    }
-}
-
-#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-unsafe fn quiesce_host_package_callbacks_and_threads<T: crate::PackageRuntimeState>(
-    state: core::ptr::NonNull<T>,
-    runtime_owned: bool,
-) {
-    let runtime = T::runtime_store();
-    if runtime_owned || !runtime.is_installed() {
-        let callbacks = runtime.take_callbacks_for_stop(state);
-        callbacks.release_host_slots();
-        crate::gpio::reset_leases();
-        #[cfg(all(feature = "test-support", not(test)))]
-        crate::runtime::disable_callback_dispatch();
-        #[cfg(not(test))]
-        callbacks.clear_registered(&crate::bindings::RealBindings);
-    }
-    #[cfg(not(test))]
-    if runtime_owned && let Some(threads) = runtime.take_threads(state) {
-        threads.terminate_reverse(&crate::thread::ThreadApi::new(
-            crate::thread::RealThreadBindings,
-        ));
-    }
-}
-
-#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-unsafe extern "C" fn stop_owned_package_state<T: crate::PackageRuntimeState>(
-    arg: *mut core::ffi::c_void,
-) {
-    #[cfg(not(target_arch = "arm"))]
-    {
-        let Some(handle) = core::ptr::NonNull::new(arg) else {
-            return;
-        };
-        let Some((header, mut state)) = crate::runtime::host_header_and_state_for_stop::<T>(handle)
-        else {
-            return;
-        };
-        if !header.begin_stop() {
-            return;
-        }
-        let runtime = T::runtime_store();
-        let runtime_owned = runtime.begin_stop(state);
-        // SAFETY: `header.begin_stop()` exclusively owns this live host installation.
-        unsafe { quiesce_host_package_callbacks_and_threads(state, runtime_owned) };
-        if runtime_owned {
-            runtime.finish_stop(state);
-        }
-        let Some(taken) = crate::runtime::finish_stop_host_header::<T>(header) else {
-            return;
-        };
-        debug_assert_eq!(taken, state);
-        // SAFETY: stop owns the live state exclusively after callback and thread draining.
-        let disposition = unsafe { state.as_mut() }.stop();
-        match disposition {
-            crate::PackageStopDisposition::Drop => {
-                // SAFETY: stop owns the state exclusively and reported it safe to destroy,
-                // leaving only the `STOPPED` admission header as a reload tombstone.
-                unsafe { destroy_owned_package_state(state) };
-            }
-            crate::PackageStopDisposition::Retain => {}
-        }
-    }
-    #[cfg(target_arch = "arm")]
-    {
-        let Some(handle) = core::ptr::NonNull::new(arg.cast::<T>()) else {
-            return;
-        };
-        if !crate::PackageStateStore::<T>::begin_stop(handle) {
-            return;
-        }
-        // SAFETY: begin-stop admission exclusively owns this live runtime handle.
-        unsafe { quiesce_package_callbacks_and_threads(handle) };
-        let Some(mut payload) = crate::PackageStateStore::<T>::finish_stop_and_take_payload(handle)
-        else {
-            return;
-        };
-        // SAFETY: stop drained every active guard and took exclusive ownership
-        // of the heap-allocated payload (`T`, reply buffer, thread group, locks).
-        let disposition = unsafe { payload.as_mut().state_mut() }.stop();
-        match disposition {
-            crate::PackageStopDisposition::Drop => {
-                // SAFETY: stop owns `payload` exclusively and reported it safe to
-                // drop and free back to the VESC heap, leaving only the tiny
-                // `STOPPED` admission header as a reload tombstone.
-                unsafe { crate::runtime::drop_and_free_firmware_payload(payload) };
-            }
-            crate::PackageStopDisposition::Retain => {}
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-unsafe extern "C" fn stop_owned_package_state_with_shared<T: crate::SharedPackageRuntimeState>(
-    arg: *mut core::ffi::c_void,
-) {
-    #[cfg(not(target_arch = "arm"))]
-    {
-        let Some(handle) = core::ptr::NonNull::new(arg) else {
-            return;
-        };
-        let Some((header, state)) = crate::runtime::host_header_and_state_for_stop::<T>(handle)
-        else {
-            return;
-        };
-        if !header.begin_stop() {
-            return;
-        }
-        let runtime = T::runtime_store();
-        let runtime_owned = runtime.begin_stop(state);
-        // SAFETY: `header.begin_stop()` exclusively owns this live host installation.
-        unsafe { quiesce_host_package_callbacks_and_threads(state, runtime_owned) };
-        if runtime_owned {
-            runtime.finish_stop(state);
-        }
-        let Some(taken) = crate::runtime::finish_stop_host_header::<T>(header) else {
-            return;
-        };
-        debug_assert_eq!(taken, state);
-        let mut alloc = taken.cast::<HostSharedAllocation<T, T::Shared>>();
-        // SAFETY: stop drained every active guard (including all `with_shared_state`
-        // borrows) and took exclusive ownership of `alloc`.
-        let disposition = unsafe { alloc.as_mut().state.get_mut() }.stop();
-        match disposition {
-            crate::PackageStopDisposition::Drop => {
-                // SAFETY: stop owns `alloc` exclusively and reported it safe to
-                // destroy, dropping both `T` and `T::Shared` and leaving only
-                // the `STOPPED` admission header as a reload tombstone.
-                unsafe { destroy_owned_package_state(alloc) };
-            }
-            crate::PackageStopDisposition::Retain => {}
-        }
-    }
-    #[cfg(target_arch = "arm")]
-    {
-        let Some(handle) = core::ptr::NonNull::new(arg.cast::<T>()) else {
-            return;
-        };
-        if !crate::PackageStateStore::<T>::begin_stop(handle) {
-            return;
-        }
-        // SAFETY: begin-stop admission exclusively owns this live runtime handle.
-        unsafe { quiesce_package_callbacks_and_threads(handle) };
-        let Some(mut payload) =
-            crate::PackageStateStore::<T>::finish_stop_and_take_payload_with_shared(handle)
-        else {
-            return;
-        };
-        // SAFETY: stop drained every active guard (including all `with_shared_state`
-        // borrows) and took exclusive ownership of the heap-allocated payload.
-        let disposition = unsafe { payload.as_mut().state_mut() }.stop();
-        match disposition {
-            crate::PackageStopDisposition::Drop => {
-                // SAFETY: stop owns `payload` exclusively and reported it safe to
-                // drop and free back to the VESC heap (dropping both `T` and
-                // `T::Shared`), leaving only the tiny `STOPPED` admission header.
-                unsafe { crate::runtime::drop_and_free_firmware_payload_with_shared(payload) };
-            }
-            crate::PackageStopDisposition::Retain => {}
-        }
-    }
-}
-
-unsafe extern "C" fn stop_package(_arg: *mut core::ffi::c_void) {
-    #[cfg(test)]
-    {
-        record_stop_call_for_tests();
-    }
-}
-
-/// Install the package stop hook into loader metadata.
-fn install_stop_hook(info: *mut ffi::LibInfo) -> Result<(), PackageStartError> {
-    // SAFETY: startup receives exclusive loader metadata for this operation.
-    let Some(info) = (unsafe { crate::loader_info_mut(info) }) else {
-        return Err(PackageStartError::LoaderUnavailable);
-    };
-    if info.stop_fun.is_some() {
-        return Err(PackageStartError::StateAlreadyInstalled);
-    }
-    info.arg = core::ptr::null_mut();
-    info.stop_fun = Some(crate::firmware::stop_handler_for_loader(info, stop_package));
-    Ok(())
-}
 
 /// Failure while preparing package startup against firmware loader metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +20,8 @@ pub enum PackageStartError {
     AllocationFailed,
     /// Package startup already installed runtime state.
     StateAlreadyInstalled,
+    /// [`VescPackage::init_payload`] returned `Ok` without initializing every required domain.
+    PayloadIncomplete,
     /// Firmware could not start every requested package thread.
     ThreadSpawnFailed,
     /// Package startup already installed its firmware thread group.
@@ -341,6 +54,9 @@ impl core::fmt::Display for PackageStartError {
             Self::LoaderUnavailable => "package loader metadata is unavailable",
             Self::AllocationFailed => "firmware could not allocate package state",
             Self::StateAlreadyInstalled => "package state is already installed",
+            Self::PayloadIncomplete => {
+                "package payload initialization did not initialize every required domain"
+            }
             Self::ThreadSpawnFailed => "firmware could not spawn a package thread",
             Self::ThreadsAlreadyInstalled => "package threads are already installed",
             Self::AppDataHandlerRejected => "firmware rejected the app-data handler",
@@ -506,149 +222,288 @@ impl<T, E> ServiceStatus<T, E> {
     }
 }
 
-fn try_optional_service_with<Ctx, C, T, E>(
-    ctx: &mut Ctx,
-    capabilities: crate::FirmwareCapabilities,
-    probe: impl FnOnce(crate::FirmwareCapabilities) -> Result<C, crate::AbiError>,
-    init: impl FnOnce(&mut Ctx, C) -> Result<T, E>,
-) -> ServiceStatus<T, E> {
-    match probe(capabilities) {
-        Ok(capability) => ServiceStatus::from_result(init(ctx, capability)),
-        Err(_) => ServiceStatus::Unavailable,
+/// Declarative lifecycle entrypoint implemented by a VESC native package type.
+pub trait VescPackage: Sized + 'static {
+    /// Immutable lock-free shared domain owned for the package lifetime.
+    type Shared: Send + Sync + 'static;
+    /// Optional IMU read-callback handler domain (use `()` to disable).
+    type Imu: crate::ImuReadHandler<Self::Shared>;
+    /// Optional app-data callback handler domain (use `()` to disable).
+    type AppData: crate::AppDataHandler<Self::Shared>;
+    /// Storage for app-data replies (use `()` when no reply buffer is needed).
+    type AppDataReply: crate::AppDataReplyStorage;
+    /// Optional custom-config callback handler domain (use `()` to disable).
+    type CustomConfig: crate::CustomConfigHandler<Self::Shared>;
+    /// Startup tokens passed from [`Self::init_payload`] to [`Self::start`].
+    type StartTokens: Send + 'static;
+
+    /// Initialize package-owned payload domains directly in final heap storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageStartError`] when payload initialization fails.
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &crate::Firmware,
+        io: &mut crate::FirmwareEffects,
+    ) -> Result<Self::StartTokens, PackageStartError>;
+
+    /// Spawn workers and register extensions using the initialized shared domain.
+    ///
+    /// Enabled callbacks (`CustomConfig`, `AppData`, and `Imu`) are registered
+    /// automatically in deterministic order strictly after this function returns
+    /// `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageStartError`] to roll back threads, callbacks, and payload.
+    fn start(
+        ctx: &mut PackageStartContext<'_, Self>,
+        tokens: Self::StartTokens,
+    ) -> Result<(), PackageStartError>;
+
+    /// Stop package-owned resources after callbacks and threads have stopped.
+    ///
+    /// Return [`crate::PackageStopDisposition::Retain`] if external hardware may
+    /// still reference memory owned by the payload.
+    fn stop(
+        shared: &mut Self::Shared,
+        imu: &mut Self::Imu,
+        app_data: &mut Self::AppData,
+    ) -> crate::PackageStopDisposition {
+        let _ = (shared, imu, app_data);
+        crate::PackageStopDisposition::Drop
     }
 }
 
-fn try_optional_semaphore_with(
-    capabilities: crate::FirmwareCapabilities,
-) -> ServiceStatus<crate::FirmwareSemaphore, PackageStartError> {
-    if !capabilities
-        .presence()
-        .contains(vescpkg_rs_sys::VescIfAbi::SEM_CREATE)
+/// Scoped initializer for a package's heap-allocated payload domains.
+///
+/// `Shared` must always be initialized. `Imu` and `AppData` must be initialized
+/// when their `ENABLED` constant is `true`; disabled zero-sized handlers (such
+/// as `()`) are zero-initialized automatically if omitted.
+///
+/// Dropping `PayloadInit` before it is committed drops every field that has
+/// already been initialized so partial initialization failures never leak.
+pub struct PayloadInit<'a, P: VescPackage> {
+    shared: &'a mut MaybeUninit<P::Shared>,
+    imu: &'a mut MaybeUninit<P::Imu>,
+    app_data: &'a mut MaybeUninit<P::AppData>,
+    shared_init: bool,
+    imu_init: bool,
+    app_data_init: bool,
+}
+
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+impl<'a, P: VescPackage> PayloadInit<'a, P> {
+    pub(crate) fn new(
+        shared: &'a mut MaybeUninit<P::Shared>,
+        imu: &'a mut MaybeUninit<P::Imu>,
+        app_data: &'a mut MaybeUninit<P::AppData>,
+    ) -> Self {
+        Self {
+            shared,
+            imu,
+            app_data,
+            shared_init: false,
+            imu_init: false,
+            app_data_init: false,
+        }
+    }
+}
+
+impl<P: VescPackage> PayloadInit<'_, P> {
+    /// Write the initialized `P::Shared` value into payload storage.
+    pub fn write_shared(&mut self, value: P::Shared) {
+        if self.shared_init {
+            self.shared_init = false;
+            // SAFETY: `self.shared_init` was true, so `self.shared` holds an initialized value.
+            unsafe { self.shared.assume_init_drop() };
+        }
+        self.shared.write(value);
+        self.shared_init = true;
+    }
+
+    /// Initialize `P::Shared` directly in final heap storage via [`pin_init::Init`].
+    #[cfg(feature = "in-place-init")]
+    pub fn init_shared_in_place<I>(&mut self, init: I)
+    where
+        P::Shared: Unpin,
+        I: pin_init::Init<P::Shared, core::convert::Infallible>,
     {
-        return ServiceStatus::Unavailable;
+        if self.shared_init {
+            self.shared_init = false;
+            // SAFETY: `self.shared_init` was true, so `self.shared` holds an initialized value.
+            unsafe { self.shared.assume_init_drop() };
+        }
+        // SAFETY: `PayloadInit` keeps this heap slot stable until dropped
+        // or committed, and `P::Shared: Unpin` ends the temporary pin.
+        let slot = unsafe { pin_init::PinUninit::new(&mut *self.shared) };
+        match slot.init(init) {
+            Ok(ready) => {
+                let _ = core::pin::Pin::into_inner(ready.into_inner());
+                self.shared_init = true;
+            }
+            Err(err) => match err.into_inner() {},
+        }
     }
-    match crate::FirmwareSemaphore::new() {
-        Some(semaphore) => ServiceStatus::Active(semaphore),
-        None => ServiceStatus::Failed(PackageStartError::AllocationFailed),
+
+    /// Write the initialized `P::Imu` handler into payload storage.
+    pub fn write_imu(&mut self, value: P::Imu) {
+        if self.imu_init {
+            self.imu_init = false;
+            // SAFETY: `self.imu_init` was true, so `self.imu` holds an initialized value.
+            unsafe { self.imu.assume_init_drop() };
+        }
+        self.imu.write(value);
+        self.imu_init = true;
+    }
+
+    /// Initialize `P::Imu` directly in final heap storage via [`pin_init::Init`].
+    #[cfg(feature = "in-place-init")]
+    pub fn init_imu_in_place<I>(&mut self, init: I)
+    where
+        P::Imu: Unpin,
+        I: pin_init::Init<P::Imu, core::convert::Infallible>,
+    {
+        if self.imu_init {
+            self.imu_init = false;
+            // SAFETY: `self.imu_init` was true, so `self.imu` holds an initialized value.
+            unsafe { self.imu.assume_init_drop() };
+        }
+        // SAFETY: `PayloadInit` keeps this heap slot stable until dropped
+        // or committed, and `P::Imu: Unpin` ends the temporary pin.
+        let slot = unsafe { pin_init::PinUninit::new(&mut *self.imu) };
+        match slot.init(init) {
+            Ok(ready) => {
+                let _ = core::pin::Pin::into_inner(ready.into_inner());
+                self.imu_init = true;
+            }
+            Err(err) => match err.into_inner() {},
+        }
+    }
+
+    /// Write the initialized `P::AppData` handler into payload storage.
+    pub fn write_app_data(&mut self, value: P::AppData) {
+        if self.app_data_init {
+            self.app_data_init = false;
+            // SAFETY: `self.app_data_init` was true, so `self.app_data` holds an initialized value.
+            unsafe { self.app_data.assume_init_drop() };
+        }
+        self.app_data.write(value);
+        self.app_data_init = true;
+    }
+
+    /// Initialize `P::AppData` directly in final heap storage via [`pin_init::Init`].
+    #[cfg(feature = "in-place-init")]
+    pub fn init_app_data_in_place<I>(&mut self, init: I)
+    where
+        P::AppData: Unpin,
+        I: pin_init::Init<P::AppData, core::convert::Infallible>,
+    {
+        if self.app_data_init {
+            self.app_data_init = false;
+            // SAFETY: `self.app_data_init` was true, so `self.app_data` holds an initialized value.
+            unsafe { self.app_data.assume_init_drop() };
+        }
+        // SAFETY: `PayloadInit` keeps this heap slot stable until dropped
+        // or committed, and `P::AppData: Unpin` ends the temporary pin.
+        let slot = unsafe { pin_init::PinUninit::new(&mut *self.app_data) };
+        match slot.init(init) {
+            Ok(ready) => {
+                let _ = core::pin::Pin::into_inner(ready.into_inner());
+                self.app_data_init = true;
+            }
+            Err(err) => match err.into_inner() {},
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    fn finalize_and_disarm(&mut self) -> Result<(), PackageStartError> {
+        if !self.shared_init {
+            return Err(PackageStartError::PayloadIncomplete);
+        }
+        if !self.imu_init {
+            if !<P::Imu as crate::ImuReadHandler<P::Shared>>::ENABLED
+                && let Some(value) =
+                    <P::Imu as crate::ImuReadHandler<P::Shared>>::disabled_instance()
+            {
+                self.imu.write(value);
+                self.imu_init = true;
+            } else {
+                return Err(PackageStartError::PayloadIncomplete);
+            }
+        }
+        if !self.app_data_init {
+            if !<P::AppData as crate::AppDataHandler<P::Shared>>::ENABLED
+                && let Some(value) =
+                    <P::AppData as crate::AppDataHandler<P::Shared>>::disabled_instance()
+            {
+                self.app_data.write(value);
+                self.app_data_init = true;
+            } else {
+                return Err(PackageStartError::PayloadIncomplete);
+            }
+        }
+        self.disarm();
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    fn disarm(&mut self) {
+        self.shared_init = false;
+        self.imu_init = false;
+        self.app_data_init = false;
     }
 }
 
-fn try_optional_audio_with(
-    capabilities: crate::FirmwareCapabilities,
-) -> ServiceStatus<crate::FocAudio, core::convert::Infallible> {
-    match capabilities.audio() {
-        Ok(audio) => ServiceStatus::Active(audio),
-        Err(_) => ServiceStatus::Unavailable,
+impl<P: VescPackage> Drop for PayloadInit<'_, P> {
+    fn drop(&mut self) {
+        if self.app_data_init {
+            // SAFETY: `app_data_init` is true only while `self.app_data` owns an initialized value.
+            unsafe { self.app_data.assume_init_drop() };
+        }
+        if self.imu_init {
+            // SAFETY: `imu_init` is true only while `self.imu` owns an initialized value.
+            unsafe { self.imu.assume_init_drop() };
+        }
+        if self.shared_init {
+            // SAFETY: `shared_init` is true only while `self.shared` owns an initialized value.
+            unsafe { self.shared.assume_init_drop() };
+        }
     }
 }
 
-fn try_optional_plot_with(
-    firmware: crate::Firmware,
-    title: &core::ffi::CStr,
-    channel: &core::ffi::CStr,
-) -> ServiceStatus<crate::InitializedPlot, crate::PlotError> {
-    match firmware.plot().init(title, channel) {
-        Ok(plot) => ServiceStatus::Active(plot),
-        Err(crate::PlotError::Unavailable) => ServiceStatus::Unavailable,
-        Err(error) => ServiceStatus::Failed(error),
-    }
-}
-
-fn optional_extensions_outcome(
-    result: Result<crate::ExtensionRegistration, PackageStartError>,
-) -> ServiceStatus<crate::ExtensionRegistration, PackageStartError> {
-    match result {
-        Ok(registration) if registration.is_complete() => ServiceStatus::Active(registration),
-        Ok(_) => ServiceStatus::Failed(PackageStartError::ExtensionRegistrationIncomplete),
-        Err(error) => ServiceStatus::Failed(error),
-    }
-}
-
-/// Safe startup context for package authors before runtime state is installed.
+/// Startup context passed to [`VescPackage::start`].
 ///
-/// Transition into [`StatefulPackageStart`] with [`Self::install_runtime_state`],
-/// `install_runtime_state_in_place` (with `in-place-init`), or [`Self::install_stateless`] to
-/// spawn threads or register state-backed callbacks and extensions.
-///
-/// Dropping this context without calling [`Self::finish_start`] rolls back any
-/// non-pinned stop hook installed during startup.
-///
-/// VESC can load up to ten native libraries in one Lisp package, but its IMU,
-/// app-data, and custom-config callbacks are package-global singleton slots.
-/// One coordinator library must own those registrations for the package;
-/// secondary libraries must communicate through that owner instead of replacing
-/// the global handlers.
-pub struct PackageStart<'info> {
+/// Holds an immutable borrow of `P::Shared`, firmware capabilities and effects,
+/// the spawned worker thread group, and stack-local startup flags that consume
+/// zero bytes in the retained runtime tombstone header.
+pub struct PackageStartContext<'a, P: VescPackage> {
     info: *mut crate::LoaderInfo,
-    stop_hook_installed: bool,
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    header: &'static crate::runtime::FirmwareRuntimeHeader,
+    shared: &'a P::Shared,
+    io: &'a mut crate::FirmwareEffects,
+    threads: Option<crate::thread::ThreadGroup>,
+    data_recorder_taken: bool,
     extension_image_pinned: bool,
-    finished: bool,
-    _info: core::marker::PhantomData<&'info mut crate::LoaderInfo>,
-}
-
-/// Safe startup context with runtime state `S` installed and statically typed.
-///
-/// All state-backed operations know `S` at compile time without turbofish or
-/// runtime type checks. Dropping without calling [`Self::finish_start`] rolls
-/// back startup, releases the `active = 1` lifecycle startup hold, runs the
-/// package stop hook, and frees installed state so shutdown never hangs.
-pub struct StatefulPackageStart<'info, S: crate::PackageRuntimeState> {
-    info: *mut crate::LoaderInfo,
-    state: core::ptr::NonNull<S>,
-    callback_recorder: CallbackRecorder,
-    extension_image_pinned: bool,
-    data_recorder_buffer_taken: bool,
-    finished: bool,
-    #[cfg(all(not(test), not(feature = "test-support"), not(target_arch = "arm")))]
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
     unreachable: core::convert::Infallible,
-    _info: core::marker::PhantomData<&'info mut crate::LoaderInfo>,
 }
 
-fn register_resolved_app_data<B: crate::bindings::AppDataBindings>(
-    handler: ffi::AppDataHandler,
-    recorder: CallbackRecorder,
-    bindings: &B,
-) -> Result<(), PackageStartError> {
-    if !crate::runtime::claim_app_data_registration() {
-        return Err(PackageStartError::AppDataHandlerAlreadyRegistered);
+impl<'a, P: VescPackage> PackageStartContext<'a, P> {
+    /// Borrow the package's immutable lock-free shared domain.
+    #[must_use]
+    pub fn shared(&self) -> &'a P::Shared {
+        self.shared
     }
-    if !recorder.record_app_data() {
-        crate::runtime::release_app_data_registration();
-        return Err(PackageStartError::AppDataHandlerRejected);
-    }
-    // SAFETY: the handler is a static package function and remains registered
-    // until package cleanup clears it.
-    if unsafe { bindings.set_app_data_handler(handler) } {
-        return Ok(());
-    }
-    let _ = recorder.clear_app_data();
-    crate::runtime::release_app_data_registration();
-    Err(PackageStartError::AppDataHandlerRejected)
-}
 
-impl Drop for PackageStart<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.finish_inner(false);
-        }
-    }
-}
-
-impl<S: crate::PackageRuntimeState> Drop for StatefulPackageStart<'_, S> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.finish_inner(false);
-        }
-    }
-}
-
-impl<'info> PackageStart<'info> {
-    /// Access firmware capabilities during startup.
+    /// Access firmware capabilities during package startup.
     #[must_use]
     pub fn firmware(&self) -> crate::Firmware {
         #[cfg(target_arch = "arm")]
         {
-            crate::Firmware::from_gpio_leases(None)
+            crate::Firmware::from_gpio_leases(Some(&self.header.gpio_leases))
         }
         #[cfg(not(target_arch = "arm"))]
         {
@@ -656,712 +511,157 @@ impl<'info> PackageStart<'info> {
         }
     }
 
-    /// Build a startup context tied to borrowed loader metadata.
-    #[doc(hidden)]
-    pub fn from_info(info: &'info mut crate::LoaderInfo) -> Self {
-        Self {
-            info,
-            stop_hook_installed: false,
-            extension_image_pinned: false,
-            finished: false,
-            _info: core::marker::PhantomData,
-        }
+    /// Access slow or potentially re-entrant firmware effects during startup.
+    pub fn effects(&mut self) -> &mut crate::FirmwareEffects {
+        self.io
     }
 
-    /// Build a startup context from the firmware ABI pointer.
-    pub(crate) unsafe fn from_raw(info: *mut crate::LoaderInfo) -> Self {
-        Self {
-            info,
-            stop_hook_installed: false,
-            extension_image_pinned: false,
-            finished: false,
-            _info: core::marker::PhantomData,
-        }
-    }
-
-    /// Run one startup firmware-effect phase.
+    /// Spawn a bounded worker bound to `P::Shared` and retain it for stop/rollback.
     ///
-    /// The effect permission cannot escape this closure.
-    pub fn with_effects<R>(
+    /// Emits a `.vescpkg.stack_audit` record on ARM. Zero-sized `W::Seed`
+    /// types take a zero-allocation fast path; non-ZST seeds are boxed for
+    /// transfer to the worker thread and freed immediately upon thread entry
+    /// (or on spawn failure).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageStartError::AllocationFailed`] when boxing a non-ZST
+    /// seed fails, or [`PackageStartError::ThreadSpawnFailed`] when firmware
+    /// rejects the thread spawn or the package thread table is full.
+    pub fn spawn_worker<W, const WORKING_AREA_BYTES: usize>(
         &mut self,
-        operation: impl for<'effects> FnOnce(&'effects crate::FirmwareEffects) -> R,
-    ) -> R {
-        #[cfg(all(not(test), target_arch = "arm"))]
-        {
-            crate::FirmwareEffects::with_gpio_leases(None, operation)
-        }
-        #[cfg(not(all(not(test), target_arch = "arm")))]
-        {
-            crate::FirmwareEffects::with(operation)
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_lib_info(info: &'info mut ffi::LibInfo) -> Self {
-        Self {
-            info: core::ptr::from_mut(info).cast(),
-            stop_hook_installed: false,
-            extension_image_pinned: false,
-            finished: false,
-            _info: core::marker::PhantomData,
-        }
-    }
-
-    fn raw_info_mut(&mut self) -> Option<&mut ffi::LibInfo> {
-        // SAFETY: `PackageStart` owns the exclusive loader borrow for `'info`.
-        unsafe { crate::loader_info_mut(self.info.cast()) }
-    }
-
-    /// Borrow the loader-backed native image identity for this package.
-    #[cfg(test)]
-    pub(crate) fn native_image(&mut self) -> Option<ffi::NativeImage> {
-        self.raw_info_mut()
-            .map(|info| ffi::NativeImage::from_info(&*info))
-    }
-
-    /// Install the default package stop hook into loader metadata.
-    ///
-    /// C map: the loader stores this callback in `LibInfo.stop_fun` at
-    /// `third_party/float-out-boy/vesc_pkg_lib/vesc_c_if.h:675-677`; the matching
-    /// package state is later exposed through `ARG` at `:698-699`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when loader metadata is unavailable.
-    pub fn install_stop_hook(&mut self) -> Result<(), PackageStartError> {
-        install_stop_hook(self.info.cast())?;
-        self.stop_hook_installed = true;
-        Ok(())
-    }
-
-    /// Transition into a stateless [`StatefulPackageStart`] backed by `()`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when allocation or state installation fails.
-    pub fn install_stateless(self) -> Result<StatefulPackageStart<'info, ()>, PackageStartError> {
-        self.install_runtime_state(())
-    }
-
-    /// Allocate loader-owned package state and publish it for callbacks.
-    ///
-    /// On stop, `T`, the 511-byte reply buffer, spawned thread handles, and
-    /// `RuntimeMutex` OS handles are dropped and freed, leaving only a tiny
-    /// `STOPPED` admission tombstone so late callbacks fail closed. On host
-    /// test fixtures, trusted host-owned slot metadata enforces
-    /// [`crate::MAX_RETAINED_TOMBSTONE_GENERATIONS`] per loader slot.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when allocation fails, the slot is already
-    /// occupied, or [`PackageStartError::ReloadTombstoneLimitReached`] is hit.
-    pub fn install_runtime_state<S: crate::PackageRuntimeState>(
-        self,
-        state_value: S,
-    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError> {
-        self.install_runtime_state_using(|state| {
-            state.write(state_value);
-        })
-    }
-
-    /// Allocate and initialize package state directly in its final storage.
-    ///
-    /// Use this for state too large to materialize on the loader's stack. The
-    /// initializer writes one field at a time into the firmware allocation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when loader validation, allocation, or
-    /// state installation fails.
-    #[cfg(feature = "in-place-init")]
-    pub fn install_runtime_state_in_place<S, I>(
-        self,
-        init: I,
-    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError>
+        name: crate::ThreadName,
+        seed: W::Seed,
+    ) -> Result<(), PackageStartError>
     where
-        S: crate::PackageRuntimeState + Unpin,
-        I: pin_init::Init<S, core::convert::Infallible>,
+        W: crate::Worker<P::Shared>,
     {
-        self.install_runtime_state_using(|state| {
-            // SAFETY: both allocation paths keep this slot stable until
-            // initialization completes, and `S: Unpin` ends the temporary
-            // pin before the state is exposed through the runtime store.
-            let state = unsafe { pin_init::PinUninit::new(state) };
-            let Ok(ready) = state.init(init) else {
-                unreachable!("infallible initializer failed")
-            };
-            let _ = core::pin::Pin::into_inner(ready.into_inner());
-        })
-    }
-
-    /// Allocate loader-owned package state, publish it, then initialize it in place.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when state installation fails.
-    pub fn install_runtime_state_with<S: crate::PackageRuntimeState>(
-        self,
-        state_value: S,
-        initialize: impl FnOnce(&mut S),
-    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError> {
-        let mut started = self.install_runtime_state(state_value)?;
-        started.with_runtime_state_mut(initialize);
-        Ok(started)
-    }
-
-    /// Allocate loader-owned package state alongside an opt-in lock-free
-    /// `S::Shared` domain in a single heap allocation.
-    ///
-    /// After [`StatefulPackageStart::finish_start`] commits `Running` and
-    /// before stop begins, callbacks and threads may borrow `&S::Shared` via
-    /// `with_shared_state` without acquiring `state_lock`. On stop, both `S`
-    /// and `S::Shared` are dropped when `S::stop` returns
-    /// [`crate::PackageStopDisposition::Drop`], or retained when it returns
-    /// [`crate::PackageStopDisposition::Retain`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when allocation fails, the slot is already
-    /// occupied, or [`PackageStartError::ReloadTombstoneLimitReached`] is hit.
-    pub fn install_runtime_state_with_shared<S: crate::SharedPackageRuntimeState>(
-        self,
-        state_value: S,
-        shared_value: S::Shared,
-    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError> {
-        self.install_runtime_state_with_shared_using(
-            |state| {
-                state.write(state_value);
-            },
-            |shared| {
-                shared.write(shared_value);
-            },
-        )
-    }
-
-    /// Allocate and initialize package state and its lock-free `S::Shared`
-    /// domain directly in final heap storage.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when loader validation, allocation, or
-    /// state installation fails.
-    #[cfg(feature = "in-place-init")]
-    pub fn install_runtime_state_with_shared_in_place<S, I, J>(
-        self,
-        init_state: I,
-        init_shared: J,
-    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError>
-    where
-        S: crate::SharedPackageRuntimeState + Unpin,
-        S::Shared: Unpin,
-        I: pin_init::Init<S, core::convert::Infallible>,
-        J: pin_init::Init<S::Shared, core::convert::Infallible>,
-    {
-        self.install_runtime_state_with_shared_using(
-            |state| {
-                // SAFETY: both allocation paths keep this slot stable until
-                // initialization completes, and `S: Unpin` ends the temporary
-                // pin before the state is exposed through the runtime store.
-                let state = unsafe { pin_init::PinUninit::new(state) };
-                let Ok(ready) = state.init(init_state) else {
-                    unreachable!("infallible initializer failed")
-                };
-                let _ = core::pin::Pin::into_inner(ready.into_inner());
-            },
-            |shared| {
-                // SAFETY: both allocation paths keep this slot stable until
-                // initialization completes, and `S::Shared: Unpin` ends the
-                // temporary pin before the shared domain is exposed.
-                let shared = unsafe { pin_init::PinUninit::new(shared) };
-                let Ok(ready) = shared.init(init_shared) else {
-                    unreachable!("infallible initializer failed")
-                };
-                let _ = core::pin::Pin::into_inner(ready.into_inner());
-            },
-        )
-    }
-
-    fn install_runtime_state_with_shared_using<S: crate::SharedPackageRuntimeState>(
-        mut self,
-        initialize_state: impl FnOnce(&mut core::mem::MaybeUninit<S>),
-        initialize_shared: impl FnOnce(&mut core::mem::MaybeUninit<S::Shared>),
-    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError> {
-        let info = self
-            .raw_info_mut()
-            .ok_or(PackageStartError::LoaderUnavailable)?;
-        if info.stop_fun.is_some() {
-            return Err(PackageStartError::StateAlreadyInstalled);
-        }
-
         #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
         {
-            let _ = (initialize_state, initialize_shared);
-            Err(PackageStartError::LoaderUnavailable)
+            let _ = (name, seed);
+            match self.unreachable {}
         }
 
         #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
         {
-            #[cfg(target_arch = "arm")]
-            {
-                let handle =
-                    crate::runtime::allocate_and_install_firmware_runtime_with_shared::<S>(
-                        initialize_state,
-                        initialize_shared,
-                    )
-                    .ok_or(PackageStartError::AllocationFailed)?;
-                info.arg = handle.as_ptr().cast();
-                info.stop_fun = Some(crate::firmware::stop_handler_for_loader(
-                    info,
-                    stop_owned_package_state_with_shared::<S>,
-                ));
-                let callback_recorder = CallbackRecorder::new(handle);
-                let info_ptr = self.info;
-                let extension_image_pinned = self.extension_image_pinned;
-                self.finished = true;
-                Ok(StatefulPackageStart {
-                    info: info_ptr,
-                    state: handle,
-                    callback_recorder,
-                    extension_image_pinned,
-                    data_recorder_buffer_taken: false,
-                    finished: false,
-                    _info: core::marker::PhantomData,
-                })
+            let group = self
+                .threads
+                .get_or_insert_with(crate::thread::ThreadGroup::new);
+            if group.is_full() {
+                return Err(PackageStartError::ThreadSpawnFailed);
             }
-
-            #[cfg(not(target_arch = "arm"))]
-            {
-                crate::runtime::prepare_host_slot_install(info)?;
-                let HostSharedAllocationPtrs {
-                    alloc: alloc_nn,
-                    state: state_ptr,
-                    shared: shared_ptr,
-                } = init_host_shared_allocation::<S>(initialize_state, initialize_shared);
-                // SAFETY: `state_ptr` and `shared_ptr` remain live until stop.
-                if !unsafe { S::runtime_store().install_owned_with_shared(state_ptr, shared_ptr) } {
-                    // SAFETY: we still hold exclusive ownership of `alloc_nn`.
-                    drop(unsafe { crate::rust_alloc::boxed::Box::from_raw(alloc_nn.as_ptr()) });
-                    return Err(PackageStartError::StateAlreadyInstalled);
-                }
-                let header = crate::runtime::alloc_and_register_host_runtime_header::<S>(
-                    info,
-                    alloc_nn.cast(),
-                );
-                info.arg = header.as_ptr().cast();
-                info.stop_fun = Some(crate::firmware::stop_handler_for_loader(
-                    info,
-                    stop_owned_package_state_with_shared::<S>,
-                ));
-                let callback_recorder = CallbackRecorder::new(state_ptr, header);
-                let info_ptr = self.info;
-                let extension_image_pinned = self.extension_image_pinned;
-                self.finished = true;
-                Ok(StatefulPackageStart {
-                    info: info_ptr,
-                    state: state_ptr,
-                    callback_recorder,
-                    extension_image_pinned,
-                    data_recorder_buffer_taken: false,
-                    finished: false,
-                    _info: core::marker::PhantomData,
-                })
+            let handle = crate::thread::spawn_package_worker::<P, W, WORKING_AREA_BYTES>(
+                self.header,
+                name,
+                seed,
+                &crate::thread::RealThreadBindings,
+            )?;
+            if !group.push(handle) {
+                return Err(PackageStartError::ThreadSpawnFailed);
             }
+            Ok(())
         }
     }
 
-    fn install_runtime_state_using<S: crate::PackageRuntimeState>(
-        mut self,
-        initialize: impl FnOnce(&mut core::mem::MaybeUninit<S>),
-    ) -> Result<StatefulPackageStart<'info, S>, PackageStartError> {
-        let info = self
-            .raw_info_mut()
-            .ok_or(PackageStartError::LoaderUnavailable)?;
-        // VESC marks loader slots free by clearing `stop_fun`; it intentionally
-        // leaves the previous package's `arg` behind when reusing the slot.
-        if info.stop_fun.is_some() {
-            return Err(PackageStartError::StateAlreadyInstalled);
-        }
-
-        #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
-        {
-            let _ = initialize;
-            Err(PackageStartError::LoaderUnavailable)
-        }
-
-        #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-        {
-            #[cfg(target_arch = "arm")]
-            {
-                let handle = crate::runtime::allocate_and_install_firmware_runtime::<S>(initialize)
-                    .ok_or(PackageStartError::AllocationFailed)?;
-                info.arg = handle.as_ptr().cast();
-                info.stop_fun = Some(crate::firmware::stop_handler_for_loader(
-                    info,
-                    stop_owned_package_state::<S>,
-                ));
-                let callback_recorder = CallbackRecorder::new(handle);
-                let info_ptr = self.info;
-                let extension_image_pinned = self.extension_image_pinned;
-                self.finished = true;
-                Ok(StatefulPackageStart {
-                    info: info_ptr,
-                    state: handle,
-                    callback_recorder,
-                    extension_image_pinned,
-                    data_recorder_buffer_taken: false,
-                    finished: false,
-                    _info: core::marker::PhantomData,
-                })
-            }
-
-            #[cfg(not(target_arch = "arm"))]
-            {
-                crate::runtime::prepare_host_slot_install(info)?;
-                let mut owned_state = {
-                    // A user-provided in-place initializer may panic after initializing
-                    // pinned fields. Leak the allocation during unwinding so their drop
-                    // guarantee is not violated; device panics already do not unwind.
-                    let mut state = core::mem::ManuallyDrop::new(
-                        crate::rust_alloc::boxed::Box::<S>::new_uninit(),
-                    );
-                    initialize(&mut state);
-                    // SAFETY: initialization completed, so ownership can leave the
-                    // unwind guard and become a normal initialized box.
-                    let state = unsafe { core::mem::ManuallyDrop::take(&mut state) };
-                    // SAFETY: every internal initializer writes one complete `S`.
-                    unsafe { state.assume_init() }
-                };
-                let state = owned_state.as_mut();
-                // SAFETY: this allocation owns `state` until package stop.
-                if !unsafe { S::runtime_store().install_owned(state) } {
-                    return Err(PackageStartError::StateAlreadyInstalled);
-                }
-                let handle = core::ptr::NonNull::from(&mut *state);
-                let header =
-                    crate::runtime::alloc_and_register_host_runtime_header::<S>(info, handle);
-                info.arg = header.as_ptr().cast();
-                info.stop_fun = Some(crate::firmware::stop_handler_for_loader(
-                    info,
-                    stop_owned_package_state::<S>,
-                ));
-                let callback_recorder = CallbackRecorder::new(handle, header);
-                let _ = crate::rust_alloc::boxed::Box::into_raw(owned_state);
-                let info_ptr = self.info;
-                let extension_image_pinned = self.extension_image_pinned;
-                self.finished = true;
-                Ok(StatefulPackageStart {
-                    info: info_ptr,
-                    state: handle,
-                    callback_recorder,
-                    extension_image_pinned,
-                    data_recorder_buffer_taken: false,
-                    finished: false,
-                    _info: core::marker::PhantomData,
-                })
-            }
-        }
-    }
-
-    /// Register stateless extension descriptors using loader metadata for this package image.
-    fn register_extensions_with_lifecycle<B, const N: usize>(
+    /// Register a `LispBM` extension type bound to `P::Shared`.
+    ///
+    /// Once accepted by firmware, this native image remains pinned until the
+    /// package-wide Lisp restart because `VESC_IF` cannot remove extensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageStartError`] when loader metadata is unavailable, the
+    /// package image is not retained, or firmware rejects the extension.
+    pub fn register_extension<E: crate::LbmExtension<P::Shared>>(
         &mut self,
-        lifecycle: &crate::lifecycle_core::PackageLifecycle<B>,
-        descriptors: [crate::ExtensionDescriptor; N],
-    ) -> Result<crate::ExtensionRegistration, PackageStartError>
+        name: crate::ExtensionName,
+    ) -> Result<(), PackageStartError> {
+        self.register_extension_raw(name, extension_entry::<P, E>)
+    }
+
+    /// Register a zero-sized `LispBM` extension function bound to `P::Shared`.
+    ///
+    /// Pass a zero-sized `Send + Sync` function item or non-capturing closure;
+    /// capturing closures and non-thread-safe tokens are rejected at compile time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageStartError`] when loader metadata is unavailable, the
+    /// package image is not retained, or firmware rejects the extension.
+    pub fn register_extension_fn<F>(
+        &mut self,
+        name: crate::ExtensionName,
+        func: F,
+    ) -> Result<(), PackageStartError>
     where
-        B: crate::bindings::LbmBindings,
+        F: Fn(&P::Shared, crate::LispArgs<'_>, &mut crate::NoSlowIo) -> crate::LispValue
+            + Copy
+            + Send
+            + Sync
+            + 'static,
     {
-        if descriptors
-            .iter()
-            .any(|descriptor| descriptor.is_stateful())
-        {
-            return Err(PackageStartError::PackageNotRetained);
+        const {
+            assert!(
+                core::mem::size_of::<F>() == 0,
+                "extension callback must be a zero-sized function item or non-capturing closure"
+            );
         }
-        let info = self
-            .raw_info_mut()
+        let _ = func;
+        self.register_extension_raw(name, extension_fn_entry::<P, F>)
+    }
+
+    fn register_extension_raw(
+        &mut self,
+        name: crate::ExtensionName,
+        handler: vescpkg_rs_sys::ExtensionHandler,
+    ) -> Result<(), PackageStartError> {
+        // SAFETY: `PackageStartContext` owns the loader borrow for this startup call.
+        let info = unsafe { crate::loader_info_mut(self.info.cast()) }
             .ok_or(PackageStartError::LoaderUnavailable)?;
         if info.stop_fun.is_none() {
             return Err(PackageStartError::PackageNotRetained);
         }
-        // SAFETY: `info` is the loader metadata just installed for this package
-        // image, so extension descriptor pointers are resolved against the image
-        // that owns them.
-        let registration = unsafe {
-            lifecycle.register_extensions_from_image(ffi::NativeImage::from_info(info), descriptors)
+        let image = ffi::NativeImage::from_info(info);
+        #[expect(
+            clippy::as_conversions,
+            reason = "Rust provides no non-cast conversion from a function pointer to its code address"
+        )]
+        let handler_addr = handler as usize;
+        // SAFETY: `handler` is a package-local C ABI extension trampoline with
+        // the `ExtensionHandler` signature, resolved against this image.
+        let resolved = unsafe {
+            core::mem::transmute::<usize, vescpkg_rs_sys::ExtensionHandler>(
+                image.resolve_addr(handler_addr),
+            )
         };
-        self.extension_image_pinned |= registration.registered() != 0;
-        Ok(registration)
+        // SAFETY: `name` is a static NUL-terminated string and `resolved` is a
+        // valid executable callback for this loaded package image.
+        let accepted = unsafe {
+            crate::bindings::LbmBindings::add_extension(
+                &crate::bindings::RealBindings,
+                name.as_cstr().as_ptr(),
+                resolved,
+            )
+        };
+        if accepted {
+            self.extension_image_pinned = true;
+            Ok(())
+        } else {
+            Err(PackageStartError::ExtensionRegistrationIncomplete)
+        }
     }
 
-    /// Register stateless extension descriptors through a lifecycle binding seam, returning partial progress.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn register_extensions_partial_with<B, const N: usize>(
-        &mut self,
-        lifecycle: &crate::lifecycle_core::PackageLifecycle<B>,
-        descriptors: [crate::ExtensionDescriptor; N],
-    ) -> Result<crate::ExtensionRegistration, PackageStartError>
-    where
-        B: crate::bindings::LbmBindings,
-    {
-        self.register_extensions_with_lifecycle(lifecycle, descriptors)
-    }
-
-    /// Register stateless extension descriptors through a lifecycle binding seam, failing unless all succeed.
-    #[cfg(test)]
-    pub(crate) fn register_extensions_with<B, const N: usize>(
-        &mut self,
-        lifecycle: &crate::lifecycle_core::PackageLifecycle<B>,
-        descriptors: [crate::ExtensionDescriptor; N],
-    ) -> Result<(), PackageStartError>
-    where
-        B: crate::bindings::LbmBindings,
-    {
-        let registration = self.register_extensions_with_lifecycle(lifecycle, descriptors)?;
-        registration
-            .is_complete()
-            .then_some(())
-            .ok_or(PackageStartError::ExtensionRegistrationIncomplete)
-    }
-
-    /// Register stateless extension descriptors with the live firmware bindings and report partial acceptance.
+    /// Take this lifecycle's data-recorder buffer at most once during startup.
     ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when the package image is unavailable or
-    /// not retained.
-    pub fn register_extensions_partial<const N: usize>(
-        &mut self,
-        descriptors: [crate::ExtensionDescriptor; N],
-    ) -> Result<crate::ExtensionRegistration, PackageStartError> {
-        let lifecycle = crate::lifecycle_core::PackageLifecycle::new(crate::bindings::RealBindings);
-        self.register_extensions_with_lifecycle(&lifecycle, descriptors)
-    }
-
-    /// Register every stateless extension descriptor with the live firmware bindings.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError::ExtensionRegistrationIncomplete`] when
-    /// firmware does not accept every requested descriptor, or another
-    /// [`PackageStartError`] when the package image is unavailable or not retained.
-    pub fn register_extensions<const N: usize>(
-        &mut self,
-        descriptors: [crate::ExtensionDescriptor; N],
-    ) -> Result<(), PackageStartError> {
-        let registration = self.register_extensions_partial(descriptors)?;
-        registration
-            .is_complete()
-            .then_some(())
-            .ok_or(PackageStartError::ExtensionRegistrationIncomplete)
-    }
-
-    /// Run an optional startup probe without aborting package initialization on failure.
-    pub fn try_optional_resource<T, E>(
-        &mut self,
-        init: impl FnOnce(&mut Self) -> ServiceStatus<T, E>,
-    ) -> ServiceStatus<T, E> {
-        init(self)
-    }
-
-    /// Probe an optional firmware capability and run its startup initializer when present.
-    pub fn try_optional_service<C, T, E>(
-        &mut self,
-        probe: impl FnOnce(crate::FirmwareCapabilities) -> Result<C, crate::AbiError>,
-        init: impl FnOnce(&mut Self, C) -> Result<T, E>,
-    ) -> ServiceStatus<T, E> {
-        let capabilities = self.firmware().capabilities();
-        try_optional_service_with(self, capabilities, probe, init)
-    }
-
-    /// Acquire an optional [`crate::FirmwareSemaphore`], distinguishing absence from allocation failure.
-    #[must_use]
-    pub fn try_optional_semaphore(
-        &mut self,
-    ) -> ServiceStatus<crate::FirmwareSemaphore, PackageStartError> {
-        try_optional_semaphore_with(self.firmware().capabilities())
-    }
-
-    /// Probe the optional FOC audio subsystem without failing startup when absent.
-    #[must_use]
-    pub fn try_optional_audio(
-        &mut self,
-    ) -> ServiceStatus<crate::FocAudio, core::convert::Infallible> {
-        try_optional_audio_with(self.firmware().capabilities())
-    }
-
-    /// Initialize an optional firmware plot channel without failing startup when absent.
-    #[must_use]
-    pub fn try_optional_plot(
-        &mut self,
-        title: &core::ffi::CStr,
-        channel: &core::ffi::CStr,
-    ) -> ServiceStatus<crate::InitializedPlot, crate::PlotError> {
-        try_optional_plot_with(self.firmware(), title, channel)
-    }
-
-    /// Register optional stateless `LispBM` extensions and report a typed status instead of failing startup.
-    #[must_use]
-    pub fn register_optional_extensions<const N: usize>(
-        &mut self,
-        descriptors: [crate::ExtensionDescriptor; N],
-    ) -> ServiceStatus<crate::ExtensionRegistration, PackageStartError> {
-        if !self
-            .firmware()
-            .capabilities()
-            .presence()
-            .contains(vescpkg_rs_sys::VescIfAbi::LBM_ADD_EXTENSION)
-        {
-            return ServiceStatus::Unavailable;
-        }
-        optional_extensions_outcome(self.register_extensions_partial(descriptors))
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(dead_code, reason = "used by init lifecycle unit tests")]
-    pub(crate) fn register_optional_extensions_with<B, const N: usize>(
-        &mut self,
-        lifecycle: &crate::lifecycle_core::PackageLifecycle<B>,
-        descriptors: [crate::ExtensionDescriptor; N],
-    ) -> ServiceStatus<crate::ExtensionRegistration, PackageStartError>
-    where
-        B: crate::bindings::LbmBindings,
-    {
-        optional_extensions_outcome(self.register_extensions_partial_with(lifecycle, descriptors))
-    }
-
-    fn finish_inner(&mut self, started: bool) -> bool {
-        self.finished = true;
-        let running = started || self.extension_image_pinned;
-        if !running
-            && self.stop_hook_installed
-            && let Some(info) = self.raw_info_mut()
-        {
-            let arg = info.arg;
-            if let Some(stop) = info.stop_fun.take() {
-                // SAFETY: `stop` and `arg` were installed by this startup context.
-                unsafe { stop(arg) };
-            }
-        }
-        running
-    }
-
-    /// Commit a successful package start, or stop and roll back a failed start.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn finish_start(mut self, started: bool) -> bool {
-        self.finish_inner(started)
-    }
-}
-
-impl<S: crate::PackageRuntimeState> StatefulPackageStart<'_, S> {
-    #[cfg(target_arch = "arm")]
-    fn runtime_gpio_leases(&self) -> Option<&'static crate::sync::AtomicBitmask> {
-        self.callback_recorder.gpio_leases()
-    }
-
-    /// Access firmware capabilities during startup.
-    #[must_use]
-    pub fn firmware(&self) -> crate::Firmware {
-        #[cfg(target_arch = "arm")]
-        {
-            crate::Firmware::from_gpio_leases(self.runtime_gpio_leases())
-        }
-        #[cfg(not(target_arch = "arm"))]
-        {
-            crate::Firmware::new()
-        }
-    }
-
-    /// Run one startup firmware-effect phase.
-    ///
-    /// The effect permission cannot escape this closure or overlap a runtime-state
-    /// phase through this startup context.
-    pub fn with_effects<R>(
-        &mut self,
-        operation: impl for<'effects> FnOnce(&'effects crate::FirmwareEffects) -> R,
-    ) -> R {
-        #[cfg(all(not(test), target_arch = "arm"))]
-        {
-            crate::FirmwareEffects::with_gpio_leases(self.runtime_gpio_leases(), operation)
-        }
-        #[cfg(not(all(not(test), target_arch = "arm")))]
-        {
-            crate::FirmwareEffects::with(operation)
-        }
-    }
-
-    fn raw_info_mut(&mut self) -> Option<&mut ffi::LibInfo> {
-        // SAFETY: `StatefulPackageStart` owns the exclusive loader borrow for `'info`.
-        unsafe { crate::loader_info_mut(self.info.cast()) }
-    }
-
-    /// Take this lifecycle's recorder buffer and distinguish unavailable hardware from duplicate claims.
-    #[must_use]
-    pub fn try_optional_data_recorder_buffer(
-        &mut self,
-    ) -> ServiceStatus<crate::FirmwareDataRecorderBuffer, PackageStartError> {
-        if self.data_recorder_buffer_taken {
-            return ServiceStatus::Failed(PackageStartError::StateAlreadyInstalled);
-        }
-        ServiceStatus::from_option(self.take_data_recorder_buffer())
-    }
-
-    /// Run an optional startup probe without aborting package initialization on failure.
-    pub fn try_optional_resource<T, E>(
-        &mut self,
-        init: impl FnOnce(&mut Self) -> ServiceStatus<T, E>,
-    ) -> ServiceStatus<T, E> {
-        init(self)
-    }
-
-    /// Probe an optional firmware capability and run its startup initializer when present.
-    pub fn try_optional_service<C, T, E>(
-        &mut self,
-        probe: impl FnOnce(crate::FirmwareCapabilities) -> Result<C, crate::AbiError>,
-        init: impl FnOnce(&mut Self, C) -> Result<T, E>,
-    ) -> ServiceStatus<T, E> {
-        let capabilities = self.firmware().capabilities();
-        try_optional_service_with(self, capabilities, probe, init)
-    }
-
-    /// Acquire an optional [`crate::FirmwareSemaphore`], distinguishing absence from allocation failure.
-    #[must_use]
-    pub fn try_optional_semaphore(
-        &mut self,
-    ) -> ServiceStatus<crate::FirmwareSemaphore, PackageStartError> {
-        try_optional_semaphore_with(self.firmware().capabilities())
-    }
-
-    /// Probe the optional FOC audio subsystem without failing startup when absent.
-    #[must_use]
-    pub fn try_optional_audio(
-        &mut self,
-    ) -> ServiceStatus<crate::FocAudio, core::convert::Infallible> {
-        try_optional_audio_with(self.firmware().capabilities())
-    }
-
-    /// Initialize an optional firmware plot channel without failing startup when absent.
-    #[must_use]
-    pub fn try_optional_plot(
-        &mut self,
-        title: &core::ffi::CStr,
-        channel: &core::ffi::CStr,
-    ) -> ServiceStatus<crate::InitializedPlot, crate::PlotError> {
-        try_optional_plot_with(self.firmware(), title, channel)
-    }
-
-    /// Take this lifecycle's recorder buffer on compatible special firmware or host tests.
-    ///
-    /// The linked firmware exposes one global buffer without a claim service.
-    /// Only one native recorder package may be loaded at a time.
+    /// Tracked with a stack-local flag on [`PackageStartContext`] so it occupies
+    /// zero bytes in the retained runtime tombstone header.
     pub fn take_data_recorder_buffer(&mut self) -> Option<crate::FirmwareDataRecorderBuffer> {
-        if core::mem::replace(&mut self.data_recorder_buffer_taken, true) {
+        if core::mem::replace(&mut self.data_recorder_taken, true) {
             return None;
         }
         #[cfg(target_arch = "arm")]
         {
-            let claimed = self.callback_recorder.data_recorder_claimed()?;
-            crate::FirmwareDataRecorderBuffer::discover(claimed)
+            crate::FirmwareDataRecorderBuffer::discover_with_flags(&self.header.flags)
         }
         #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
         {
@@ -1372,580 +672,927 @@ impl<S: crate::PackageRuntimeState> StatefulPackageStart<'_, S> {
             None
         }
     }
+}
 
-    /// Read loader-owned shared package state during startup without acquiring `state_lock`.
-    ///
-    /// Returns `None` if package state was installed without a shared slot.
-    pub fn with_runtime_shared_state<R>(
-        &mut self,
-        operation: impl for<'shared> FnOnce(&'shared S::Shared) -> R,
-    ) -> Option<R>
-    where
-        S: crate::SharedPackageRuntimeState,
+/// Static package-local C ABI callback addresses supplied by [`crate::vesc_package!`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackageTrampolines {
+    /// Package-local `ImuReadCallback` address when `P::Imu::ENABLED`.
+    pub imu_read: Option<usize>,
+    /// Package-local `AppDataHandler` address when `P::AppData::ENABLED`.
+    pub app_data: Option<usize>,
+    /// Package-local `CustomConfigGet` address when `P::CustomConfig::ENABLED`.
+    pub custom_config_get: Option<usize>,
+    /// Package-local `CustomConfigSet` address when `P::CustomConfig::ENABLED`.
+    pub custom_config_set: Option<usize>,
+    /// Package-local `CustomConfigXml` address when `P::CustomConfig::ENABLED`.
+    pub custom_config_xml: Option<usize>,
+}
+
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+fn active_header_program() -> crate::PackageProgramAddress {
+    #[cfg(all(not(test), target_arch = "arm"))]
     {
-        #[cfg(all(not(test), not(feature = "test-support"), not(target_arch = "arm")))]
-        {
-            let _ = operation;
-            match self.unreachable {}
+        unsafe extern "C" {
+            fn __vescpkg_program_address() -> u32;
         }
-        #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-        {
-            // SAFETY: `StatefulPackageStart` holds the `active = 1` startup hold
-            // for `self.state`, keeping it live until `finish_start` or `Drop`.
-            unsafe { S::runtime_store().with_startup_shared_state(self.state, operation) }
-        }
-        #[cfg(target_arch = "arm")]
-        {
-            // SAFETY: `StatefulPackageStart` holds the `active = 1` startup hold
-            // for `self.state`, keeping its payload live until `finish_start` or `Drop`.
+        // SAFETY: `vesc_package!` emits `__vescpkg_program_address` in every ARM image.
+        crate::PackageProgramAddress::new(unsafe { __vescpkg_program_address() })
+    }
+    #[cfg(not(all(not(test), target_arch = "arm")))]
+    {
+        crate::PackageProgramAddress::new(0)
+    }
+}
+
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+#[derive(Default)]
+struct RegisteredCallbacks {
+    custom_config: bool,
+    app_data: bool,
+    imu: bool,
+}
+
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+impl RegisteredCallbacks {
+    fn clear_registered(&self) {
+        let bindings = crate::bindings::RealBindings;
+        if self.imu {
+            // SAFETY: clears the IMU callback registered during startup.
             unsafe {
-                crate::PackageStateStore::<S>::with_startup_shared_state(self.state, operation)
+                crate::bindings::ImuReadCallbackBindings::clear_imu_read_callback(&bindings);
+            }
+        }
+        if self.app_data {
+            // SAFETY: clears the app-data callback registered during startup.
+            let _ = unsafe { crate::bindings::AppDataBindings::clear_app_data_handler(&bindings) };
+            #[cfg(not(target_arch = "arm"))]
+            crate::runtime::release_host_app_data();
+        }
+        if self.custom_config {
+            // SAFETY: clears the custom-config callbacks registered during startup.
+            unsafe {
+                crate::bindings::CustomConfigBindings::clear_custom_configs(&bindings);
             }
         }
     }
+}
 
-    /// Read loader-owned package state during startup.
-    pub fn with_runtime_state<R>(
-        &mut self,
-        operation: impl for<'state> FnOnce(&'state S) -> R,
-    ) -> R {
-        #[cfg(all(not(test), not(feature = "test-support"), not(target_arch = "arm")))]
-        {
-            let _ = operation;
-            match self.unreachable {}
-        }
-        #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-        {
-            // SAFETY: `StatefulPackageStart` holds the `active = 1` startup hold
-            // for `self.state`, keeping it live and installed until `finish_start` or `Drop`.
-            unsafe { S::runtime_store().with_startup_state(self.state, operation) }
-        }
-        #[cfg(target_arch = "arm")]
-        {
-            // SAFETY: `StatefulPackageStart` holds the `active = 1` startup hold
-            // for `self.state`, keeping its payload live until `finish_start` or `Drop`.
-            unsafe { crate::PackageStateStore::<S>::with_startup_state(self.state, operation) }
-        }
-    }
-
-    /// Mutate loader-owned package state during startup.
-    pub fn with_runtime_state_mut<R>(
-        &mut self,
-        operation: impl for<'state> FnOnce(&'state mut S) -> R,
-    ) -> R {
-        #[cfg(all(not(test), not(feature = "test-support"), not(target_arch = "arm")))]
-        {
-            let _ = operation;
-            match self.unreachable {}
-        }
-        #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-        {
-            // SAFETY: `StatefulPackageStart` holds the `active = 1` startup hold
-            // for `self.state`, keeping it live and installed until `finish_start` or `Drop`.
-            unsafe { S::runtime_store().with_startup_state_mut(self.state, operation) }
-        }
-        #[cfg(target_arch = "arm")]
-        {
-            // SAFETY: `StatefulPackageStart` holds the `active = 1` startup hold
-            // for `self.state`, keeping its payload live until `finish_start` or `Drop`.
-            unsafe { crate::PackageStateStore::<S>::with_startup_state_mut(self.state, operation) }
-        }
-    }
-
-    /// Start and retain package-owned firmware threads.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when a thread cannot be spawned or retained.
-    pub fn spawn_threads<G>(&mut self, specs: G) -> Result<(), PackageStartError>
-    where
-        G: crate::thread::ThreadSpecGroup<S>,
+unsafe extern "C" fn extension_entry<P: VescPackage, E: crate::LbmExtension<P::Shared>>(
+    args: *mut u32,
+    arg_count: u32,
+) -> u32 {
+    let nil = crate::LispValue::nil().raw().0;
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
     {
-        self.spawn_threads_with_bindings(specs, crate::thread::RealThreadBindings)
+        let _ = (args, arg_count, core::marker::PhantomData::<(P, E)>);
+        nil
     }
-
-    pub(crate) fn spawn_threads_with_bindings<B, G>(
-        &mut self,
-        specs: G,
-        bindings: B,
-    ) -> Result<(), PackageStartError>
-    where
-        B: crate::thread::ThreadBindings,
-        G: crate::thread::ThreadSpecGroup<S>,
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
     {
-        let state = self.state;
-        let expected = crate::runtime::ExpectedState::Exact(state);
-        #[cfg(not(target_arch = "arm"))]
-        S::runtime_store()
-            .with_expected(expected, |_| ())
-            .ok_or(PackageStartError::LoaderUnavailable)?;
-        #[cfg(target_arch = "arm")]
-        crate::PackageStateStore::<S>::with_expected(expected, |_| ())
-            .ok_or(PackageStartError::LoaderUnavailable)?;
-        let threads = crate::thread::ThreadApi::new(&bindings)
-            .spawn_threads(specs, state)
-            .ok_or(PackageStartError::ThreadSpawnFailed)?;
-        let mut threads = Some(threads);
-        #[cfg(not(target_arch = "arm"))]
-        let installed = S::runtime_store().install_threads(state, &mut threads);
-        #[cfg(target_arch = "arm")]
-        let installed = crate::PackageStateStore::<S>::install_threads(state, &mut threads);
-        if installed {
-            Ok(())
-        } else {
-            if let Some(threads) = threads {
-                threads.terminate_reverse(&crate::thread::ThreadApi::new(bindings));
+        let Some(args) = crate::LispArgs::from_raw(args, arg_count) else {
+            return nil;
+        };
+        let Some(header) =
+            crate::runtime::header_from_program_address_for::<P>(active_header_program())
+        else {
+            return nil;
+        };
+        crate::runtime::with_package_shared::<P, _>(header, |shared, _| {
+            let mut no_slow_io = crate::NoSlowIo::new();
+            E::call(shared, args, &mut no_slow_io).raw().0
+        })
+        .unwrap_or(nil)
+    }
+}
+
+unsafe extern "C" fn extension_fn_entry<P: VescPackage, F>(args: *mut u32, arg_count: u32) -> u32
+where
+    F: Fn(&P::Shared, crate::LispArgs<'_>, &mut crate::NoSlowIo) -> crate::LispValue
+        + Copy
+        + Send
+        + Sync
+        + 'static,
+{
+    const {
+        assert!(core::mem::size_of::<F>() == 0);
+    }
+    let nil = crate::LispValue::nil().raw().0;
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
+    {
+        let _ = (args, arg_count, core::marker::PhantomData::<(P, F)>);
+        nil
+    }
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    {
+        let Some(args) = crate::LispArgs::from_raw(args, arg_count) else {
+            return nil;
+        };
+        let Some(header) =
+            crate::runtime::header_from_program_address_for::<P>(active_header_program())
+        else {
+            return nil;
+        };
+        #[expect(
+            clippy::uninit_assumed_init,
+            reason = "const assertion above guarantees F is an inhabited zero-sized type"
+        )]
+        // SAFETY: `register_extension_fn` requires an inhabited value of `F`,
+        // and the const assertion above guarantees `F` is zero-sized.
+        let func: F = unsafe { MaybeUninit::uninit().assume_init() };
+        crate::runtime::with_package_shared::<P, _>(header, |shared, _| {
+            let mut no_slow_io = crate::NoSlowIo::new();
+            func(shared, args, &mut no_slow_io).raw().0
+        })
+        .unwrap_or(nil)
+    }
+}
+
+#[cfg(all(not(test), target_arch = "arm"))]
+fn has_required_lifecycle_slots<P: VescPackage>() -> bool {
+    use vescpkg_rs_sys::{VescIfAbi, VescIfPresence};
+
+    // Use `const` slot indices instead of `VescIfSlot` values so no `&'static str`
+    // slot-name pointers are promoted into `.data`/`.rodata` on VESC flat ARM images.
+    const fn mask_of<const N: usize>(slots: [usize; N]) -> [u64; VescIfPresence::WORD_COUNT] {
+        let mut mask = [0_u64; VescIfPresence::WORD_COUNT];
+        let mut cursor: &mut [u64] = &mut mask;
+        let mut word_idx = 0;
+        while let Some((word, tail)) = cursor.split_first_mut() {
+            let lo = word_idx * 64;
+            let hi = lo + 64;
+            let mut rest: &[usize] = &slots;
+            while let Some((&idx, next)) = rest.split_first() {
+                if idx >= lo && idx < hi && idx < VescIfAbi::FIELD_COUNT {
+                    *word |= 1_u64 << (idx - lo);
+                }
+                rest = next;
             }
-            Err(PackageStartError::ThreadsAlreadyInstalled)
+            cursor = tail;
+            word_idx += 1;
         }
+        mask
     }
 
-    /// Borrow the loader-backed native image identity for this package.
-    pub(crate) fn native_image(&mut self) -> Option<ffi::NativeImage> {
-        self.raw_info_mut()
-            .map(|info| ffi::NativeImage::from_info(&*info))
-    }
+    const REQUIRED_BASE_MASK: [u64; VescIfPresence::WORD_COUNT] = mask_of([
+        VescIfAbi::MALLOC.slot_index(),
+        VescIfAbi::FREE.slot_index(),
+        VescIfAbi::GET_ARG.slot_index(),
+        VescIfAbi::SLEEP_US.slot_index(),
+        VescIfAbi::SYSTEM_TIME.slot_index(),
+        VescIfAbi::SPAWN.slot_index(),
+        VescIfAbi::REQUEST_TERMINATE.slot_index(),
+        VescIfAbi::SHOULD_TERMINATE.slot_index(),
+    ]);
 
-    /// Register typed state-backed custom-config callbacks for this package.
-    ///
-    /// The callback macro supplies concrete package-local symbols. VESC validates and
-    /// stores those resolved addresses at `third_party/vesc/conf_custom.c:34-42`.
-    pub(crate) fn register_stateful_custom_config_with_bindings<B, T, const LEN: usize>(
-        &mut self,
-        bindings: &B,
-    ) -> Result<(), PackageStartError>
-    where
-        B: crate::bindings::CustomConfigBindings,
-        T: crate::__macro_support::PackageCustomConfigCallback<LEN, State = S>,
+    // SAFETY: on VESC ARM targets, `VescIfAbi::BASE_ADDR` points to the live
+    // firmware function table covering `VescIfAbi::FIELD_COUNT` 32-bit slots.
+    let presence = unsafe { ffi::vesc_if_presence() };
+    if !presence
+        .into_bits()
+        .into_iter()
+        .zip(REQUIRED_BASE_MASK)
+        .all(|(word, required)| (word & required) == required)
     {
-        if LEN > MAX_CUSTOM_CONFIG_LEN {
+        return false;
+    }
+    if presence.contains_index(const { VescIfAbi::MUTEX_CREATE.slot_index() })
+        && !(presence.contains_index(const { VescIfAbi::MUTEX_LOCK.slot_index() })
+            && presence.contains_index(const { VescIfAbi::MUTEX_UNLOCK.slot_index() }))
+    {
+        return false;
+    }
+    if <P::Imu as crate::ImuReadHandler<P::Shared>>::ENABLED
+        && !presence.contains_index(const { VescIfAbi::IMU_SET_READ_CALLBACK.slot_index() })
+    {
+        return false;
+    }
+    if <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED
+        && !(presence.contains_index(const { VescIfAbi::CONF_CUSTOM_ADD_CONFIG.slot_index() })
+            && presence.contains_index(const { VescIfAbi::CONF_CUSTOM_CLEAR_CONFIGS.slot_index() }))
+    {
+        return false;
+    }
+    if <P::AppData as crate::AppDataHandler<P::Shared>>::ENABLED
+        && !presence.contains_index(const { VescIfAbi::SET_APP_DATA_HANDLER.slot_index() })
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+fn register_package_callbacks<P: VescPackage>(
+    info: &ffi::LibInfo,
+    trampolines: PackageTrampolines,
+    registered: &mut RegisteredCallbacks,
+) -> Result<(), PackageStartError> {
+    let image = ffi::NativeImage::from_info(info);
+    let bindings = crate::bindings::RealBindings;
+
+    if <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED {
+        let len = <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::LEN;
+        if len > MAX_CUSTOM_CONFIG_LEN {
             return Err(PackageStartError::CustomConfigTooLarge);
         }
-        let image = self
-            .native_image()
-            .ok_or(PackageStartError::LoaderUnavailable)?;
-        let recorder = self.callback_recorder;
-        if !crate::runtime::claim_custom_config_registration() {
-            return Err(PackageStartError::CustomConfigHandlerAlreadyRegistered);
-        }
-        let (get, set, xml) = T::image_addresses();
-        // SAFETY: the callback trait supplies package-local addresses for the
-        // matching C ABI function types, and `image` resolves that package.
-        let get =
-            unsafe { core::mem::transmute::<usize, ffi::CustomConfigGet>(image.resolve_addr(get)) };
-        // SAFETY: the same trait contract identifies the set callback address.
-        let set =
-            unsafe { core::mem::transmute::<usize, ffi::CustomConfigSet>(image.resolve_addr(set)) };
-        // SAFETY: the same trait contract identifies the XML callback address.
-        let xml =
-            unsafe { core::mem::transmute::<usize, ffi::CustomConfigXml>(image.resolve_addr(xml)) };
-        let callbacks = (get, set, xml);
-        // SAFETY: `VESC_IF` is live during package startup, and all three
-        // callbacks are resolved package-local C ABI functions kept live until
-        // package stop clears them.
+        let (Some(get_addr), Some(set_addr), Some(xml_addr)) = (
+            trampolines.custom_config_get,
+            trampolines.custom_config_set,
+            trampolines.custom_config_xml,
+        ) else {
+            return Err(PackageStartError::LoaderUnavailable);
+        };
+        // SAFETY: `vesc_package!` emits package-local custom-config trampolines
+        // matching VESC's exact C ABI, resolved against `image`.
+        let get = unsafe {
+            core::mem::transmute::<usize, ffi::CustomConfigGet>(image.resolve_addr(get_addr))
+        };
+        // SAFETY: same trampoline contract for `set_cfg`.
+        let set = unsafe {
+            core::mem::transmute::<usize, ffi::CustomConfigSet>(image.resolve_addr(set_addr))
+        };
+        // SAFETY: same trampoline contract for `get_cfg_xml`.
+        let xml = unsafe {
+            core::mem::transmute::<usize, ffi::CustomConfigXml>(image.resolve_addr(xml_addr))
+        };
+        // SAFETY: `VESC_IF` is live during startup and callbacks remain valid until stop.
         unsafe {
-            bindings.register_custom_config(callbacks.0, callbacks.1, callbacks.2);
+            crate::bindings::CustomConfigBindings::register_custom_config(&bindings, get, set, xml);
         }
         #[cfg(all(feature = "test-support", not(test)))]
-        crate::test_ffi::register_custom_config_len(LEN);
-        if recorder.record_custom_config() {
-            Ok(())
-        } else {
-            // SAFETY: this clears the callbacks registered immediately above.
-            unsafe { bindings.clear_custom_configs() };
-            crate::runtime::release_custom_config_registration();
-            Err(PackageStartError::LoaderUnavailable)
-        }
+        crate::test_ffi::register_custom_config_len(len);
+        registered.custom_config = true;
     }
 
-    /// Register this package's typed app-data callback directly with live firmware.
-    ///
-    /// This claims the package-global app-data callback slot. Call it only from
-    /// the package's designated coordinator native library.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when loader metadata is unavailable, or
-    /// firmware rejects or already owns the slot.
-    pub fn register_app_data<T>(&mut self) -> Result<(), PackageStartError>
-    where
-        T: crate::__macro_support::PackageAppDataCallback<State = S>,
-    {
-        self.register_app_data_with_bindings::<T, _>(&crate::bindings::RealBindings)
-    }
-
-    fn resolve_app_data_callback<T>(
-        &mut self,
-    ) -> Result<(ffi::AppDataHandler, CallbackRecorder), PackageStartError>
-    where
-        T: crate::__macro_support::PackageAppDataCallback<State = S>,
-    {
-        let image = self
-            .native_image()
-            .ok_or(PackageStartError::LoaderUnavailable)?;
-        let recorder = self.callback_recorder;
-        let address = image.resolve_addr(T::image_address());
-        // SAFETY: the callback trait supplies an address with the app-data C ABI.
-        let handler = unsafe { core::mem::transmute::<usize, ffi::AppDataHandler>(address) };
-        Ok((handler, recorder))
-    }
-
-    pub(crate) fn register_app_data_with_bindings<T, B>(
-        &mut self,
-        bindings: &B,
-    ) -> Result<(), PackageStartError>
-    where
-        T: crate::__macro_support::PackageAppDataCallback<State = S>,
-        B: crate::bindings::AppDataBindings,
-    {
-        let (handler, recorder) = self.resolve_app_data_callback::<T>()?;
-        register_resolved_app_data(handler, recorder, bindings)
-    }
-
-    /// Register a concrete package-local typed IMU callback.
-    ///
-    /// This claims the package-global IMU callback slot. Call it only from the
-    /// package's designated coordinator native library.
-    ///
-    /// C map: Float Out Boy registers `imu_ref_callback` at
-    /// `third_party/float-out-boy/src/main.c:2454`; VESC stores and invokes it through
-    /// `third_party/vesc/imu/imu.c:581-582` and `:704-727`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when the image or callback slot is invalid.
-    pub fn register_imu_read_callback<T>(&mut self) -> Result<(), PackageStartError>
-    where
-        T: crate::__macro_support::PackageImuReadCallback<State = S>,
-    {
-        self.register_imu_read_callback_with_bindings::<T, _>(&crate::bindings::RealBindings)
-    }
-
-    fn register_imu_read_callback_with_bindings<T, B>(
-        &mut self,
-        bindings: &B,
-    ) -> Result<(), PackageStartError>
-    where
-        T: crate::__macro_support::PackageImuReadCallback<State = S>,
-        B: crate::bindings::ImuReadCallbackBindings,
-    {
-        let image = self
-            .native_image()
-            .ok_or(PackageStartError::LoaderUnavailable)?;
-        let recorder = self.callback_recorder;
-        let address = image.resolve_addr(T::image_address());
-        // SAFETY: the callback trait supplies an address with the IMU callback C ABI.
-        let callback = unsafe { core::mem::transmute::<usize, ffi::ImuReadCallback>(address) };
-        // SAFETY: `VESC_IF` is live during package startup, and `callback` is
-        // a resolved package-local C ABI function kept live until package stop
-        // clears it.
-        unsafe { bindings.set_imu_read_callback(callback) };
-        if recorder.record_imu() {
-            Ok(())
-        } else {
-            // SAFETY: this clears the callback registered immediately above.
-            unsafe { bindings.clear_imu_read_callback() };
-            Err(PackageStartError::LoaderUnavailable)
-        }
-    }
-
-    /// Register this package's typed custom config and app-data callback.
-    ///
-    /// This claims package-global callback slots. Call it only from the
-    /// package's designated coordinator native library.
-    ///
-    /// The app-data callback is resolved before either firmware call, while
-    /// firmware receives custom config before app data.
-    ///
-    /// C map: Float Out Boy registers custom config and then `on_command_received` at
-    /// `third_party/float-out-boy/src/main.c:2455-2456`. VESC stores the app-data
-    /// callback at `third_party/vesc/comm/commands.c:1820-1828`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when callback resolution or registration fails.
-    pub fn register_callbacks<C, A, const LEN: usize>(&mut self) -> Result<(), PackageStartError>
-    where
-        C: crate::__macro_support::PackageCustomConfigCallback<LEN, State = S>,
-        A: crate::__macro_support::PackageAppDataCallback<State = S>,
-    {
-        self.register_callbacks_with_bindings::<C, A, LEN, _>(&crate::bindings::RealBindings)
-    }
-
-    fn register_callbacks_with_bindings<C, A, const LEN: usize, B>(
-        &mut self,
-        bindings: &B,
-    ) -> Result<(), PackageStartError>
-    where
-        C: crate::__macro_support::PackageCustomConfigCallback<LEN, State = S>,
-        A: crate::__macro_support::PackageAppDataCallback<State = S>,
-        B: crate::bindings::AppDataBindings + crate::bindings::CustomConfigBindings,
-    {
-        let (handler, recorder) = self.resolve_app_data_callback::<A>()?;
-        self.register_stateful_custom_config_with_bindings::<B, C, LEN>(bindings)?;
-        if let Err(error) = register_resolved_app_data(handler, recorder, bindings) {
-            // SAFETY: this clears the callbacks registered by the preceding call.
-            unsafe { bindings.clear_custom_configs() };
-            crate::runtime::release_custom_config_registration();
-            let _ = recorder.clear_custom_config();
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Register extension descriptors using loader metadata for this package image.
-    fn register_extensions_with_lifecycle<B, const N: usize>(
-        &mut self,
-        lifecycle: &crate::lifecycle_core::PackageLifecycle<B>,
-        descriptors: [crate::ExtensionDescriptor<S>; N],
-    ) -> Result<crate::ExtensionRegistration, PackageStartError>
-    where
-        B: crate::bindings::LbmBindings,
-    {
-        let info = self
-            .raw_info_mut()
-            .ok_or(PackageStartError::LoaderUnavailable)?;
-        if info.stop_fun.is_none() {
-            return Err(PackageStartError::PackageNotRetained);
-        }
-        // SAFETY: `info` is the loader metadata just installed for this package
-        // image, so extension descriptor pointers are resolved against the image
-        // that owns them.
-        let registration = unsafe {
-            lifecycle.register_extensions_from_image(ffi::NativeImage::from_info(info), descriptors)
+    if <P::AppData as crate::AppDataHandler<P::Shared>>::ENABLED {
+        let Some(addr) = trampolines.app_data else {
+            return Err(PackageStartError::LoaderUnavailable);
         };
-        self.extension_image_pinned |= registration.registered() != 0;
-        Ok(registration)
+        #[cfg(not(target_arch = "arm"))]
+        if !crate::runtime::try_claim_host_app_data() {
+            return Err(PackageStartError::AppDataHandlerAlreadyRegistered);
+        }
+        // SAFETY: `vesc_package!` emits a package-local app-data trampoline
+        // matching VESC's exact C ABI, resolved against `image`.
+        let handler =
+            unsafe { core::mem::transmute::<usize, ffi::AppDataHandler>(image.resolve_addr(addr)) };
+        // SAFETY: handler is a static package trampoline valid until stop.
+        if !unsafe { crate::bindings::AppDataBindings::set_app_data_handler(&bindings, handler) } {
+            #[cfg(not(target_arch = "arm"))]
+            crate::runtime::release_host_app_data();
+            return Err(PackageStartError::AppDataHandlerRejected);
+        }
+        registered.app_data = true;
     }
 
-    /// Register extension descriptors through a lifecycle binding seam, returning partial progress.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn register_extensions_partial_with<B, const N: usize>(
-        &mut self,
-        lifecycle: &crate::lifecycle_core::PackageLifecycle<B>,
-        descriptors: [crate::ExtensionDescriptor<S>; N],
-    ) -> Result<crate::ExtensionRegistration, PackageStartError>
-    where
-        B: crate::bindings::LbmBindings,
-    {
-        self.register_extensions_with_lifecycle(lifecycle, descriptors)
+    if <P::Imu as crate::ImuReadHandler<P::Shared>>::ENABLED {
+        let Some(addr) = trampolines.imu_read else {
+            return Err(PackageStartError::LoaderUnavailable);
+        };
+        // SAFETY: `vesc_package!` emits a package-local IMU trampoline
+        // matching VESC's exact C ABI, resolved against `image`.
+        let callback = unsafe {
+            core::mem::transmute::<usize, ffi::ImuReadCallback>(image.resolve_addr(addr))
+        };
+        // SAFETY: `VESC_IF` is live during startup and callback remains valid until stop.
+        unsafe {
+            crate::bindings::ImuReadCallbackBindings::set_imu_read_callback(&bindings, callback);
+        }
+        registered.imu = true;
     }
 
-    /// Register extension descriptors with the live firmware bindings and report partial acceptance.
-    ///
-    /// Firmware may accept only part of the table. The returned report exposes
-    /// that outcome, and any accepted handler pins this native image until the
-    /// package-wide Lisp restart.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when the package image is unavailable or
-    /// not retained. Firmware rejection is reported in the returned
-    /// [`crate::ExtensionRegistration`], including when it accepts no descriptors.
-    pub fn register_extensions_partial<const N: usize>(
-        &mut self,
-        descriptors: [crate::ExtensionDescriptor<S>; N],
-    ) -> Result<crate::ExtensionRegistration, PackageStartError> {
-        let lifecycle = crate::lifecycle_core::PackageLifecycle::new(crate::bindings::RealBindings);
-        self.register_extensions_with_lifecycle(&lifecycle, descriptors)
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+fn clear_enabled_callbacks<P: VescPackage>() {
+    let bindings = crate::bindings::RealBindings;
+    if <P::Imu as crate::ImuReadHandler<P::Shared>>::ENABLED {
+        // SAFETY: clears the IMU callback registered for `P`.
+        unsafe { crate::bindings::ImuReadCallbackBindings::clear_imu_read_callback(&bindings) };
+    }
+    if <P::AppData as crate::AppDataHandler<P::Shared>>::ENABLED {
+        // SAFETY: clears the app-data callback registered for `P`.
+        let _ = unsafe { crate::bindings::AppDataBindings::clear_app_data_handler(&bindings) };
+        #[cfg(not(target_arch = "arm"))]
+        crate::runtime::release_host_app_data();
+    }
+    if <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED {
+        // SAFETY: clears the custom-config callbacks registered for `P`.
+        unsafe { crate::bindings::CustomConfigBindings::clear_custom_configs(&bindings) };
+    }
+}
+
+/// Live host-test package installation owning both the retained header and payload.
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+pub(crate) struct HostStartedPackage<P: VescPackage> {
+    header: NonNull<crate::runtime::FirmwareRuntimeHeader>,
+    payload: NonNull<crate::runtime::FirmwareRuntimePayload<P>>,
+    _info: crate::rust_alloc::boxed::Box<ffi::LibInfo>,
+}
+
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+impl<P: VescPackage> HostStartedPackage<P> {
+    pub(crate) fn payload(&self) -> &crate::runtime::FirmwareRuntimePayload<P> {
+        // SAFETY: `self` keeps the host payload live until `stop()` runs.
+        unsafe { self.payload.as_ref() }
     }
 
-    /// Register every extension descriptor with the live firmware bindings.
-    ///
-    /// Any accepted handler still pins this native image until the package-wide
-    /// Lisp restart, even if a later descriptor is rejected.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError::ExtensionRegistrationIncomplete`] when
-    /// firmware does not accept every requested descriptor, or another
-    /// [`PackageStartError`] when the package image is unavailable or not retained.
-    pub fn register_extensions<const N: usize>(
-        &mut self,
-        descriptors: [crate::ExtensionDescriptor<S>; N],
-    ) -> Result<(), PackageStartError> {
-        let registration = self.register_extensions_partial(descriptors)?;
-        registration
-            .is_complete()
-            .then_some(())
-            .ok_or(PackageStartError::ExtensionRegistrationIncomplete)
-    }
-
-    /// Register optional `LispBM` extensions and report a typed status instead of failing startup.
-    #[must_use]
-    pub fn register_optional_extensions<const N: usize>(
-        &mut self,
-        descriptors: [crate::ExtensionDescriptor<S>; N],
-    ) -> ServiceStatus<crate::ExtensionRegistration, PackageStartError> {
-        if !self
-            .firmware()
-            .capabilities()
-            .presence()
-            .contains(vescpkg_rs_sys::VescIfAbi::LBM_ADD_EXTENSION)
+    pub(crate) fn stop(self) -> crate::PackageStopDisposition {
+        // SAFETY: `self.header` was registered by `start_host_payload` for `P`.
+        let header = unsafe { self.header.as_ref() };
+        if !header.lifecycle.begin_stop() {
+            return crate::PackageStopDisposition::Drop;
+        }
+        header.flags.disable_all();
+        #[cfg(all(feature = "test-support", not(test)))]
+        crate::runtime::disable_callback_dispatch();
+        clear_enabled_callbacks::<P>();
+        // SAFETY: exclusive `Stopping` ownership precedes drain.
+        if let Some(payload) = (unsafe { header.payload_ref::<P>() })
+            // SAFETY: the same exclusive `Stopping` ownership grants thread-group access.
+            && let Some(threads) = (unsafe { payload.meta.take_threads() })
         {
-            return ServiceStatus::Unavailable;
+            threads.terminate_reverse(&crate::thread::ThreadApi::new(
+                crate::thread::RealThreadBindings,
+            ));
         }
-        optional_extensions_outcome(self.register_extensions_partial(descriptors))
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(dead_code, reason = "used by init lifecycle unit tests")]
-    pub(crate) fn register_optional_extensions_with<B, const N: usize>(
-        &mut self,
-        lifecycle: &crate::lifecycle_core::PackageLifecycle<B>,
-        descriptors: [crate::ExtensionDescriptor<S>; N],
-    ) -> ServiceStatus<crate::ExtensionRegistration, PackageStartError>
-    where
-        B: crate::bindings::LbmBindings,
-    {
-        optional_extensions_outcome(self.register_extensions_partial_with(lifecycle, descriptors))
-    }
-
-    fn finish_inner(&mut self, started: bool) -> bool {
-        self.finished = true;
-        // VESC_IF can add LispBM extensions but cannot remove them. Once a
-        // handler is published, keep its native image and runtime alive until
-        // the package-wide Lisp restart resets the extension table.
-        let started = started || self.extension_image_pinned;
-        #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-        let running = self.callback_recorder.finish_start(started);
-        #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
-        let running = started;
-        if !running && let Some(info) = self.raw_info_mut() {
-            let arg = info.arg;
-            if let Some(stop) = info.stop_fun.take() {
-                // SAFETY: `stop` and `arg` were installed by `install_runtime_state`.
-                unsafe { stop(arg) };
+        crate::runtime::clear_active_host_header(self.header);
+        let payload = header.finish_stop_and_take_payload::<P>();
+        header.gpio_leases.clear();
+        crate::gpio::reset_leases();
+        let Some(mut payload) = payload else {
+            return crate::PackageStopDisposition::Drop;
+        };
+        // SAFETY: all active guards drained; `payload` is exclusively owned.
+        let payload_mut = unsafe { payload.as_mut() };
+        let disposition = P::stop(
+            &mut payload_mut.shared,
+            payload_mut.imu.get_mut(),
+            payload_mut.app_data.handler_mut(),
+        );
+        match disposition {
+            crate::PackageStopDisposition::Drop => {
+                // SAFETY: stop owns `payload` exclusively and reported it safe to free.
+                unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
             }
+            crate::PackageStopDisposition::Retain => {}
         }
-        running
-    }
-
-    /// Commit a successful package start, or stop and roll back a failed start.
-    ///
-    /// An image that has already published a LispBM extension cannot be rolled
-    /// back because VESC does not expose extension removal through `VESC_IF`.
-    /// Such an image remains loaded until the package-wide Lisp restart.
-    ///
-    /// C map: VESC uses the init result as the Lisp load result, but selects a
-    /// reusable loader slot by `stop_fun == NULL` and only clears that field on
-    /// unload/stop (`lispBM/lispif_c_lib.c:1087-1155`). Float Out Boy returns false
-    /// for allocation and thread-spawn failures (`src/main.c:2664-2702`), so a
-    /// failed Rust start must both run its stop hook and release the loader slot.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn finish_start(mut self, started: bool) -> bool {
-        self.finish_inner(started)
+        disposition
     }
 }
 
-/// Package lifecycle entrypoint implemented by a VESC native package type.
-pub trait VescPackage {
-    /// Runtime state owned by this package until unload.
-    ///
-    /// Use `()` for stateless packages.
-    type State: crate::PackageRuntimeState;
+/// Initialize, start, and register callbacks for a host-owned `FirmwareRuntimePayload<P>`.
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+pub(crate) fn start_host_payload<P: VescPackage>(
+    fw: &crate::Firmware,
+) -> Result<HostStartedPackage<P>, PackageStartError> {
+    let payload_nn =
+        crate::runtime::alloc_payload_uninit::<P>().ok_or(PackageStartError::AllocationFailed)?;
+    let payload_ptr = payload_nn.as_ptr();
+    // SAFETY: `payload_ptr` is uniquely owned uninitialized `Box` storage.
+    unsafe { crate::runtime::init_payload_meta_and_reply::<P>(payload_ptr) };
 
-    /// Install runtime state, spawn threads, and register callbacks and extensions.
-    ///
-    /// Dropping a [`StatefulPackageStart`] on error automatically rolls back
-    /// any installed state, threads, and callbacks.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackageStartError`] when startup fails and should roll back.
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError>;
+    let tokens = {
+        let mut io = crate::FirmwareEffects::new_for_test();
+        // SAFETY: `payload_ptr` is exclusively owned and domain slots are uninitialized.
+        let (shared_uninit, imu_uninit, app_data_uninit) =
+            unsafe { crate::runtime::payload_domain_slots_mut::<P>(payload_ptr) };
+        let mut init = PayloadInit::<P>::new(shared_uninit, imu_uninit, app_data_uninit);
+        let tokens = match P::init_payload(&mut init, fw, &mut io) {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                drop(init);
+                // SAFETY: domain slots were dropped by `init`; free partial payload.
+                unsafe { crate::runtime::drop_and_free_partial_payload::<P>(payload_nn) };
+                return Err(err);
+            }
+        };
+        if let Err(err) = init.finalize_and_disarm() {
+            drop(init);
+            // SAFETY: domain slots were dropped by `init`; free partial payload.
+            unsafe { crate::runtime::drop_and_free_partial_payload::<P>(payload_nn) };
+            return Err(err);
+        }
+        tokens
+    };
 
-    /// Stop package-owned resources on unload and report whether state can be dropped.
-    fn stop(_state: &mut Self::State) -> crate::PackageStopDisposition {
-        crate::PackageStopDisposition::Drop
+    let mut info_box = crate::rust_alloc::boxed::Box::new(ffi::LibInfo {
+        stop_fun: Some(package_stop::<P>),
+        arg: core::ptr::null_mut(),
+        base_addr: 0,
+    });
+    let header_box = crate::rust_alloc::boxed::Box::new(
+        crate::runtime::FirmwareRuntimeHeader::new_installing(payload_ptr.cast()),
+    );
+    // SAFETY: retained in `HOST_SLOTS` as the slot's `'static` host header.
+    let header_nn =
+        unsafe { NonNull::new_unchecked(crate::rust_alloc::boxed::Box::into_raw(header_box)) };
+    crate::runtime::register_host_runtime_header::<P>(&info_box, header_nn);
+    info_box.arg = header_nn.as_ptr().cast();
+    // SAFETY: `header_nn` stays retained for `'static`.
+    let header: &'static crate::runtime::FirmwareRuntimeHeader = unsafe { header_nn.as_ref() };
+
+    let start_res = {
+        // SAFETY: `payload_ptr` is fully initialized and owned here.
+        let payload_ref = unsafe { &*payload_ptr };
+        let mut io = crate::FirmwareEffects::new_for_test();
+        let mut ctx = PackageStartContext::<P> {
+            info: core::ptr::from_mut(&mut *info_box).cast(),
+            header,
+            shared: &payload_ref.shared,
+            io: &mut io,
+            threads: None,
+            data_recorder_taken: false,
+            extension_image_pinned: false,
+        };
+        let res = P::start(&mut ctx, tokens);
+        if let Some(threads) = ctx.threads.take() {
+            // SAFETY: exclusive ownership during `start_host_payload`.
+            unsafe { (*payload_ptr).meta.install_threads(threads) };
+        }
+        res
+    };
+
+    #[expect(
+        clippy::as_conversions,
+        reason = "host trampoline table needs function pointer addresses"
+    )]
+    let trampolines = PackageTrampolines {
+        imu_read: <P::Imu as crate::ImuReadHandler<P::Shared>>::ENABLED
+            .then_some(host_imu_trampoline::<P> as *const () as usize),
+        app_data: <P::AppData as crate::AppDataHandler<P::Shared>>::ENABLED
+            .then_some(host_app_data_trampoline::<P> as *const () as usize),
+        custom_config_get: <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED
+            .then_some(host_custom_config_get_trampoline::<P> as *const () as usize),
+        custom_config_set: <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED
+            .then_some(host_custom_config_set_trampoline::<P> as *const () as usize),
+        custom_config_xml: <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED
+            .then_some(host_custom_config_xml_trampoline::<P> as *const () as usize),
+    };
+
+    let mut registered = RegisteredCallbacks::default();
+    let outcome = start_res
+        .and_then(|()| register_package_callbacks::<P>(&info_box, trampolines, &mut registered));
+
+    if let Err(err) = outcome {
+        registered.clear_registered();
+        let _ = header.lifecycle.begin_stop();
+        header.flags.disable_all();
+        header.gpio_leases.clear();
+        crate::runtime::clear_active_host_header(header_nn);
+        // SAFETY: exclusive ownership after failed start.
+        if let Some(threads) = unsafe { (*payload_ptr).meta.take_threads() } {
+            threads.terminate_reverse(&crate::thread::ThreadApi::new(
+                crate::thread::RealThreadBindings,
+            ));
+        }
+        let _ = header.lifecycle.finish_start(false);
+        if let Some(payload) = header.finish_stop_and_take_payload::<P>() {
+            // SAFETY: `payload` is fully initialized and uniquely owned here.
+            unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
+        }
+        return Err(err);
     }
+
+    let _ = header.lifecycle.finish_start(true);
+    Ok(HostStartedPackage {
+        header: header_nn,
+        payload: payload_nn,
+        _info: info_box,
+    })
 }
 
-/// Construct the startup context for the exported package entry trampoline.
-#[doc(hidden)]
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+unsafe extern "C" fn host_imu_trampoline<P: VescPackage>(
+    acc: *mut f32,
+    gyro: *mut f32,
+    mag: *mut f32,
+    dt: f32,
+) {
+    // SAFETY: host mock passes valid 3-float buffers.
+    unsafe { dispatch_imu_read::<P>(acc, gyro, mag, dt) };
+}
+
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+unsafe extern "C" fn host_app_data_trampoline<P: VescPackage>(data: *mut u8, len: u32) {
+    // SAFETY: host mock passes a valid `len`-byte buffer.
+    unsafe { dispatch_app_data::<P>(data, len) };
+}
+
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+unsafe extern "C" fn host_custom_config_get_trampoline<P: VescPackage>(
+    buffer: *mut u8,
+    is_default: bool,
+) -> core::ffi::c_int {
+    // SAFETY: host mock passes a writable `LEN`-byte buffer.
+    unsafe { dispatch_custom_config_get::<P>(buffer, is_default) }
+}
+
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+unsafe extern "C" fn host_custom_config_set_trampoline<P: VescPackage>(buffer: *mut u8) -> bool {
+    // SAFETY: host mock passes a readable `LEN`-byte buffer.
+    unsafe { dispatch_custom_config_set::<P>(buffer) }
+}
+
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+unsafe extern "C" fn host_custom_config_xml_trampoline<P: VescPackage>(
+    buffer: *mut *mut u8,
+) -> core::ffi::c_int {
+    // SAFETY: host mock passes a writable XML output pointer slot.
+    unsafe { dispatch_custom_config_xml::<P>(buffer) }
+}
+
+/// Run the unified declarative package startup sequence for ARM and host.
 ///
 /// # Safety
 ///
-/// `info` must be null or point to loader metadata that remains valid for package startup.
-pub unsafe fn __package_start_from_raw<'info>(info: *mut crate::LoaderInfo) -> PackageStart<'info> {
-    // SAFETY: this entrypoint forwards the loader metadata contract unchanged.
-    unsafe { PackageStart::from_raw(info) }
+/// `info` must be null or point to live, exclusively borrowed loader metadata
+/// valid for the duration of package initialization. `trampolines` must supply
+/// package-local C ABI addresses for every callback domain where `ENABLED` is
+/// `true`.
+#[doc(hidden)]
+pub unsafe fn run_package_init<P: VescPackage>(
+    info: *mut crate::LoaderInfo,
+    trampolines: PackageTrampolines,
+) -> bool {
+    // SAFETY: caller upholds the loader metadata contract for startup.
+    let Some(info_ref) = (unsafe { crate::loader_info_mut(info.cast()) }) else {
+        return false;
+    };
+    if info_ref.stop_fun.is_some() {
+        return false;
+    }
+
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
+    {
+        let _ = trampolines;
+        false
+    }
+
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    {
+        #[cfg(all(not(test), target_arch = "arm"))]
+        if !has_required_lifecycle_slots::<P>() {
+            return false;
+        }
+
+        #[cfg(not(target_arch = "arm"))]
+        if crate::runtime::prepare_host_slot_install(info_ref).is_err() {
+            return false;
+        }
+
+        let Some(payload_uninit_ptr) = crate::runtime::alloc_payload_uninit::<P>() else {
+            return false;
+        };
+        let payload_ptr = payload_uninit_ptr.as_ptr();
+        // SAFETY: `payload_ptr` points to aligned, exclusively owned uninitialized storage.
+        unsafe {
+            crate::runtime::init_payload_meta_and_reply::<P>(payload_ptr);
+        }
+
+        let fw = crate::Firmware::from_gpio_leases(None);
+        let tokens = {
+            let mut io = crate::FirmwareEffects::new_with_gpio_leases(None);
+            // SAFETY: `payload_ptr` is exclusively owned and the three domain
+            // slots have identical layout to `MaybeUninit<T>`.
+            let (shared_uninit, imu_uninit, app_data_uninit) =
+                unsafe { crate::runtime::payload_domain_slots_mut::<P>(payload_ptr) };
+            let mut init = PayloadInit::<P>::new(shared_uninit, imu_uninit, app_data_uninit);
+            let Ok(tokens) = P::init_payload(&mut init, &fw, &mut io) else {
+                drop(init);
+                // SAFETY: `meta` and `app_data.reply` were initialized above;
+                // domain slots were dropped by `init`.
+                unsafe { crate::runtime::drop_and_free_partial_payload::<P>(payload_uninit_ptr) };
+                return false;
+            };
+            if init.finalize_and_disarm().is_err() {
+                drop(init);
+                // SAFETY: same partial-cleanup contract as above.
+                unsafe { crate::runtime::drop_and_free_partial_payload::<P>(payload_uninit_ptr) };
+                return false;
+            }
+            tokens
+        };
+
+        #[cfg(target_arch = "arm")]
+        let Some(header_nn) = ({
+            // SAFETY: `ffi::malloc` is the firmware allocator slot and
+            // `payload_ptr` is the fully initialized, unpublished runtime payload.
+            unsafe { crate::runtime::alloc_firmware_header_with(ffi::malloc, payload_ptr.cast()) }
+        }) else {
+            // SAFETY: all fields of `payload_uninit_ptr` are initialized and unpublished.
+            unsafe { crate::runtime::drop_and_free_payload::<P>(payload_uninit_ptr) };
+            return false;
+        };
+        #[cfg(not(target_arch = "arm"))]
+        let header_nn = {
+            let boxed = crate::rust_alloc::boxed::Box::new(
+                crate::runtime::FirmwareRuntimeHeader::new_installing(payload_ptr.cast()),
+            );
+            // SAFETY: `Box::into_raw` returns a non-null aligned pointer retained in `HOST_SLOTS`.
+            let header_nn =
+                unsafe { NonNull::new_unchecked(crate::rust_alloc::boxed::Box::into_raw(boxed)) };
+            crate::runtime::register_host_runtime_header::<P>(info_ref, header_nn);
+            header_nn
+        };
+
+        // SAFETY: `header_nn` stays retained as the `'static` tombstone header.
+        let header: &'static crate::runtime::FirmwareRuntimeHeader = unsafe { header_nn.as_ref() };
+
+        info_ref.arg = header_nn.as_ptr().cast();
+        info_ref.stop_fun = Some(crate::firmware::stop_handler_for_loader(
+            info_ref,
+            package_stop::<P>,
+        ));
+
+        let (start_res, spawned_threads, extension_image_pinned) = {
+            // SAFETY: `header` holds the `Installing` `active = 1` hold keeping payload live.
+            let payload_ref = unsafe { &*payload_ptr };
+            #[cfg(target_arch = "arm")]
+            let leases = Some(&header.gpio_leases);
+            #[cfg(not(target_arch = "arm"))]
+            let leases = None;
+            let mut io = crate::FirmwareEffects::new_with_gpio_leases(leases);
+
+            let mut ctx = PackageStartContext::<P> {
+                info,
+                header,
+                shared: &payload_ref.shared,
+                io: &mut io,
+                threads: None,
+                data_recorder_taken: false,
+                extension_image_pinned: false,
+            };
+            let res = P::start(&mut ctx, tokens);
+            (res, ctx.threads.take(), ctx.extension_image_pinned)
+        };
+
+        if let Some(threads) = spawned_threads {
+            // SAFETY: startup holds exclusive `Installing` ownership.
+            unsafe { (*payload_ptr).meta.install_threads(threads) };
+        }
+
+        let mut registered = RegisteredCallbacks::default();
+        let outcome = start_res
+            .and_then(|()| register_package_callbacks::<P>(info_ref, trampolines, &mut registered));
+
+        if outcome.is_ok() {
+            return header.lifecycle.finish_start(true);
+        }
+
+        // SAFETY: the `Installing` hold keeps `header_nn` and `payload_ptr` live here.
+        unsafe { roll_back_failed_start::<P>(info_ref, header_nn, payload_ptr, &mut registered) };
+        // `VESC_IF` cannot unregister LispBM extensions once accepted during
+        // `P::start`. After `roll_back_failed_start` has cleared callbacks,
+        // flags, threads, payload, GPIO leases, and `info.stop_fun`, return
+        // `true` solely so VESC's loader keeps the ELF code image mapped for
+        // those pinned, now-inert extension trampolines (which observe the
+        // stopped tombstone header and return `nil`). No half-initialized
+        // threads or callbacks remain running.
+        extension_image_pinned
+    }
+}
+
+/// Undo a package start whose payload was installed but whose start or callback registration failed.
+///
+/// # Safety
+///
+/// `header_nn` and `payload_ptr` must be the header and payload installed by
+/// [`run_package_init`] for `P`, and the caller must still hold the `Installing` hold.
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+unsafe fn roll_back_failed_start<P: VescPackage>(
+    info: &mut ffi::LibInfo,
+    header_nn: NonNull<crate::runtime::FirmwareRuntimeHeader>,
+    payload_ptr: *mut crate::runtime::FirmwareRuntimePayload<P>,
+    registered: &mut RegisteredCallbacks,
+) {
+    // SAFETY: the caller's `Installing` hold keeps the header live until drain.
+    let header = unsafe { header_nn.as_ref() };
+    info.stop_fun = None;
+    registered.clear_registered();
+    let _ = header.lifecycle.begin_stop();
+    header.flags.disable_all();
+    #[cfg(not(target_arch = "arm"))]
+    crate::runtime::clear_active_host_header(header_nn);
+    // SAFETY: `Installing` hold still keeps payload live until drain.
+    if let Some(threads) = unsafe { (*payload_ptr).meta.take_threads() } {
+        threads.terminate_reverse(&crate::thread::ThreadApi::new(
+            crate::thread::RealThreadBindings,
+        ));
+    }
+    let _ = header.lifecycle.finish_start(false);
+    if let Some(payload) = header.finish_stop_and_take_payload::<P>() {
+        // SAFETY: stop drained all active guards and uniquely owns `payload`.
+        unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
+    }
+    header.gpio_leases.clear();
+}
+
+/// Firmware loader stop trampoline for a [`VescPackage`].
+///
+/// # Safety
+///
+/// `arg` must be null or the `LibInfo.arg` handle installed by
+/// [`run_package_init`] for package type `P`.
+pub unsafe extern "C" fn package_stop<P: VescPackage>(arg: *mut c_void) {
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
+    {
+        let _ = (arg, core::marker::PhantomData::<P>);
+    }
+
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    {
+        let Some(header) = crate::runtime::header_from_raw_arg(arg) else {
+            return;
+        };
+        if !header.lifecycle.begin_stop() {
+            return;
+        }
+        header.flags.disable_all();
+        #[cfg(all(not(target_arch = "arm"), feature = "test-support", not(test)))]
+        crate::runtime::disable_callback_dispatch();
+        clear_enabled_callbacks::<P>();
+
+        // SAFETY: exclusive `Stopping` ownership precedes drain, so `payload` is live.
+        if let Some(payload) = (unsafe { header.payload_ref::<P>() })
+            // SAFETY: the same exclusive `Stopping` ownership grants thread-group access.
+            && let Some(threads) = (unsafe { payload.meta.take_threads() })
+        {
+            threads.terminate_reverse(&crate::thread::ThreadApi::new(
+                crate::thread::RealThreadBindings,
+            ));
+        }
+
+        #[cfg(not(target_arch = "arm"))]
+        crate::runtime::clear_active_host_header(NonNull::from(header));
+
+        let payload = header.finish_stop_and_take_payload::<P>();
+        header.gpio_leases.clear();
+        crate::gpio::reset_leases();
+
+        let Some(mut payload) = payload else {
+            return;
+        };
+
+        // SAFETY: all active lifecycle guards drained to zero and `payload` is
+        // now exclusively owned by stop.
+        let payload_mut = unsafe { payload.as_mut() };
+        let disposition = P::stop(
+            &mut payload_mut.shared,
+            payload_mut.imu.get_mut(),
+            payload_mut.app_data.handler_mut(),
+        );
+        match disposition {
+            crate::PackageStopDisposition::Drop => {
+                // SAFETY: stop owns `payload` exclusively and reported it safe to free.
+                unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
+            }
+            crate::PackageStopDisposition::Retain => {}
+        }
+    }
+}
+
+/// Dispatch a firmware IMU read callback directly to `P::Imu`.
+///
+/// # Safety
+///
+/// `acc`, `gyro`, and `mag` must be valid 3-float buffers for the duration of
+/// the callback, as guaranteed by VESC's IMU read callback C ABI.
+#[doc(hidden)]
+pub unsafe fn dispatch_imu_read<P: VescPackage>(
+    acc: *mut f32,
+    gyro: *mut f32,
+    mag: *mut f32,
+    dt: f32,
+) {
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
+    {
+        let _ = (acc, gyro, mag, dt);
+    }
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    {
+        if !<P::Imu as crate::ImuReadHandler<P::Shared>>::ENABLED {
+            return;
+        }
+        // SAFETY: firmware upholds the 3-float IMU buffer contract.
+        unsafe {
+            crate::imu::dispatch_imu_read_for_package::<P>(
+                active_header_program(),
+                acc,
+                gyro,
+                mag,
+                dt,
+            );
+        }
+    }
+}
+
+/// Dispatch a firmware app-data callback directly to `P::AppData`.
+///
+/// # Safety
+///
+/// `data` must be null with `len == 0` or point to `len` readable bytes for the
+/// duration of this callback.
+#[doc(hidden)]
+pub unsafe fn dispatch_app_data<P: VescPackage>(data: *mut u8, len: u32) {
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
+    {
+        let _ = (data, len);
+    }
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    {
+        if !<P::AppData as crate::AppDataHandler<P::Shared>>::ENABLED {
+            return;
+        }
+        // SAFETY: firmware upholds the readable `len`-byte app-data buffer contract.
+        unsafe {
+            crate::firmware::dispatch_app_data_for_package::<P>(active_header_program(), data, len);
+        }
+    }
+}
+
+/// Dispatch a firmware custom-config `get_cfg` callback directly to `P::CustomConfig`.
+///
+/// # Safety
+///
+/// `buffer` must point to `LEN` writable bytes when firmware expects a config copy.
+#[doc(hidden)]
+pub unsafe fn dispatch_custom_config_get<P: VescPackage>(
+    buffer: *mut u8,
+    is_default: bool,
+) -> core::ffi::c_int {
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
+    {
+        let _ = (buffer, is_default);
+        0
+    }
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    {
+        if !<P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED {
+            return 0;
+        }
+        // SAFETY: firmware supplies a writable `LEN`-byte config buffer.
+        unsafe {
+            crate::firmware::dispatch_custom_config_get_for_package::<P>(
+                active_header_program(),
+                buffer,
+                is_default,
+            )
+        }
+    }
+}
+
+/// Dispatch a firmware custom-config `set_cfg` callback directly to `P::CustomConfig`.
+///
+/// # Safety
+///
+/// `buffer` must point to `LEN` readable config bytes for the duration of this call.
+#[doc(hidden)]
+pub unsafe fn dispatch_custom_config_set<P: VescPackage>(buffer: *mut u8) -> bool {
+    #[cfg(not(any(test, feature = "test-support", target_arch = "arm")))]
+    {
+        let _ = buffer;
+        false
+    }
+    #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+    {
+        if !<P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED {
+            return false;
+        }
+        // SAFETY: firmware supplies a readable `LEN`-byte config buffer.
+        unsafe {
+            crate::firmware::dispatch_custom_config_set_for_package::<P>(
+                active_header_program(),
+                buffer,
+            )
+        }
+    }
+}
+
+/// Dispatch a firmware custom-config `get_cfg_xml` callback directly to `P::CustomConfig`.
+///
+/// # Safety
+///
+/// `buffer` must point to one writable output pointer slot.
+#[doc(hidden)]
+pub unsafe fn dispatch_custom_config_xml<P: VescPackage>(buffer: *mut *mut u8) -> core::ffi::c_int {
+    if !<P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED {
+        return 0;
+    }
+    // SAFETY: firmware supplies one writable output pointer slot.
+    unsafe { crate::firmware::dispatch_custom_config_xml_for_package::<P>(buffer) }
 }
 
 mod macros;
-#[cfg(test)]
-mod test_state {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    static INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static STOP_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    pub fn record_init_call() {
-        INIT_CALLS.fetch_add(1, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub fn record_stop_call() {
-        STOP_CALLS.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn reset() {
-        INIT_CALLS.store(0, Ordering::SeqCst);
-        STOP_CALLS.store(0, Ordering::SeqCst);
-    }
-
-    pub fn init_calls() -> usize {
-        INIT_CALLS.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub fn stop_calls() -> usize {
-        STOP_CALLS.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(test)]
-fn record_stop_call_for_tests() {
-    test_state::record_stop_call();
-}
-
-/// Test helper that mirrors the device `package_lib_init` stop-hook path.
-#[cfg(test)]
-pub fn init_for_tests(info: *mut ffi::LibInfo) -> Result<(), PackageStartError> {
-    let result = install_stop_hook(info);
-    test_state::record_init_call();
-    result
-}
-
-/// Resets the package init call counter used by tests.
-#[cfg(test)]
-pub fn reset_init_call_count_for_tests() {
-    test_state::reset();
-}
-
-/// Returns how many times the package init entrypoint has been called in tests.
-#[cfg(test)]
-pub fn init_call_count_for_tests() -> usize {
-    test_state::init_calls()
-}
-
-/// Returns how many times the package stop hook has been called in tests.
-#[cfg(test)]
-pub fn stop_call_count_for_tests() -> usize {
-    test_state::stop_calls()
-}
 
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod optional_service_tests {
-    use super::{PackageStartError, ServiceStatus};
-    use crate::ffi;
-    use crate::test_support::{FakeBindings, stubs};
+    use super::ServiceStatus;
 
     #[test]
     fn service_status_combinators_preserve_active_unavailable_and_failed_states() {
@@ -1981,39 +1628,5 @@ mod optional_service_tests {
             ServiceStatus::<u32, u8>::from_result(Ok(3)),
             ServiceStatus::Active(3)
         );
-    }
-
-    #[test]
-    fn register_optional_extensions_with_reports_complete_and_incomplete_statuses() {
-        let mut info = ffi::LibInfo {
-            stop_fun: None,
-            arg: core::ptr::null_mut(),
-            base_addr: 0x2000,
-        };
-        let accepting = FakeBindings::new();
-        let lifecycle = crate::lifecycle_core::PackageLifecycle::new(&accepting);
-        let mut start = super::PackageStart::from_lib_info(&mut info);
-        start.install_stop_hook().unwrap();
-        let first = crate::ExtensionDescriptor::from_handler(
-            crate::extension_name!("ext-opt-a"),
-            stubs::extension_handler,
-        );
-        let second = crate::ExtensionDescriptor::from_handler(
-            crate::extension_name!("ext-opt-b"),
-            stubs::extension_handler,
-        );
-
-        assert_eq!(
-            start.register_optional_extensions_with(&lifecycle, [first]),
-            ServiceStatus::Active(crate::ExtensionRegistration::new(1, 1))
-        );
-
-        let partial = FakeBindings::with_add_results([true, false]);
-        let partial_lifecycle = crate::lifecycle_core::PackageLifecycle::new(&partial);
-        assert_eq!(
-            start.register_optional_extensions_with(&partial_lifecycle, [first, second]),
-            ServiceStatus::Failed(PackageStartError::ExtensionRegistrationIncomplete)
-        );
-        assert!(start.finish_start(false));
     }
 }

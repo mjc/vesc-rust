@@ -11,8 +11,8 @@ use alloc::{format, vec::Vec};
 use keel_core::ride::BoardParams;
 use std::io::Read as _;
 use vescpkg_rs::{
-    BatteryCellCount, Current, InputCurrentLimit, InputVoltage, MotorCurrentLimit,
-    StatefulCustomConfigCallback, Voltage, test_support::FirmwareTest,
+    BatteryCellCount, Current, CustomConfigHandler, InputCurrentLimit, InputVoltage,
+    MotorCurrentLimit, Voltage, test_support::FirmwareTest,
 };
 
 fn default_raw_limits() -> RawElectricalLimits {
@@ -218,8 +218,9 @@ fn charge_limits_reject_corrupt_nan_and_negative_values_in_both_images() {
 
 #[test]
 fn default_image_is_a_valid_keel_configuration() {
-    let bytes = KeelCustomConfig::default_config().as_bytes();
+    let bytes = KeelCustomConfig::default_config();
     assert_eq!(&bytes[..4], &VESC_TOOL_DEFAULT_CONFIG[..4]);
+    let bytes: &[u8; VESC_TOOL_CONFIG_LEN] = bytes.try_into().expect("config length");
     let config = super::decode_vesc_tool_config(bytes).expect("valid defaults");
     assert_eq!(config.drive_a().to_bits(), 55.0_f32.to_bits());
     assert_eq!(config.resistance_ohm().to_bits(), 0.05_f32.to_bits());
@@ -228,7 +229,7 @@ fn default_image_is_a_valid_keel_configuration() {
 #[test]
 fn vesc_tool_default_bytes_match_encoder_and_round_trip() {
     assert_eq!(
-        KeelCustomConfig::default_config().as_bytes(),
+        KeelCustomConfig::default_config(),
         &encode_vesc_tool_config(KeelSettings::DEFAULT)
     );
 

@@ -55,8 +55,7 @@ fn running_simple_start_heel_lifts_after_its_one_second_grace_like_refloat_time_
         let telemetry = FirmwareTest::new().with_motor_erpm(erpm);
         telemetry.set_imu_ready(true);
         let mut state = FloatOutBoyPackageState::new(running_payloads(FloatOutBoyMode::Normal));
-        let mut local = super::MainLoopLocalState::for_state(&state);
-        state.initialize_time_epochs(&mut local, SystemInstant::from_ticks(0));
+        state.initialize_time_epochs(SystemInstant::from_ticks(0));
         edit_config(&mut state, |config| {
             assert!(config.set(
                 crate::config::FloatOutBoyStartupConfig::SIMPLESTART_FIELD,
@@ -68,7 +67,7 @@ fn running_simple_start_heel_lifts_after_its_one_second_grace_like_refloat_time_
             ));
         });
 
-        super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 30_000);
+        super::super::test_support::tick(&mut state, &telemetry, 30_000);
         state.refresh_footpad_runtime_state(
             AdcVoltage::new(Voltage::from_volts(adc1)),
             AdcVoltage::new(Voltage::from_volts(adc2)),
@@ -82,7 +81,7 @@ fn running_simple_start_heel_lifts_after_its_one_second_grace_like_refloat_time_
             (32_500, FloatOutBoyRunState::Running),
             (32_501, expected_final_state),
         ] {
-            super::super::test_support::tick_with(&mut state, &mut local, &telemetry, ticks);
+            super::super::test_support::tick(&mut state, &telemetry, ticks);
             assert_eq!(
                 state.all_data_payloads().ride_state().run_state(),
                 expected_run_state,
@@ -106,10 +105,9 @@ fn running_both_footpads_at_zero_erpm_keep_balancing_past_refloat_switch_delays(
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
     let mut state = FloatOutBoyPackageState::new(running_payloads(FloatOutBoyMode::Normal));
-    let mut local = super::MainLoopLocalState::for_state(&state);
 
     for ticks in [0, 2_501, 10_001] {
-        super::super::test_support::tick_with(&mut state, &mut local, &telemetry, ticks);
+        super::super::test_support::tick(&mut state, &telemetry, ticks);
         let ride_state = state.all_data_payloads().ride_state();
         assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Running);
         assert_eq!(ride_state.stop_condition(), FloatOutBoyStopCondition::None);
@@ -133,7 +131,6 @@ fn running_darkride_activates_and_clears_with_float_out_boy_roll_hysteresis() {
         assert!(config.set(crate::config::FloatOutBoyFaultConfig::DARKRIDE_FIELD, true));
     });
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
     for (ticks, roll, expected) in [
         (0, 0.0, FloatOutBoyDarkRideState::Upright),
         (1, 150.0, FloatOutBoyDarkRideState::Upright),
@@ -142,7 +139,7 @@ fn running_darkride_activates_and_clears_with_float_out_boy_roll_hysteresis() {
         (4, 119.0, FloatOutBoyDarkRideState::Upright),
     ] {
         telemetry.set_imu_attitude(Angle::from_degrees(roll), Angle::ZERO, Angle::ZERO);
-        super::super::test_support::tick_with(&mut state, &mut local, &telemetry, ticks);
+        super::super::test_support::tick(&mut state, &telemetry, ticks);
         assert_eq!(
             state.all_data_payloads().ride_state().darkride(),
             expected,
@@ -156,11 +153,10 @@ fn running_darkride_stays_upright_when_feature_is_disabled() {
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     let mut state = FloatOutBoyPackageState::new(upright_no_footpads_payloads());
-    let mut local = super::MainLoopLocalState::for_state(&state);
 
     for (ticks, roll) in [(0, 0.0), (1, 151.0)] {
         telemetry.set_imu_attitude(Angle::from_degrees(roll), Angle::ZERO, Angle::ZERO);
-        super::super::test_support::tick_with(&mut state, &mut local, &telemetry, ticks);
+        super::super::test_support::tick(&mut state, &telemetry, ticks);
     }
 
     assert_eq!(
@@ -178,13 +174,12 @@ fn running_darkride_wheelslip_uses_float_out_boy_thirty_millisecond_runaway_stop
         .ride_state()
         .with_wheelslip(FloatOutBoyWheelSlipState::Detected);
     let mut state = FloatOutBoyPackageState::new(payloads.with_ride_state(ride_state));
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    local
+    state
         .darkride
         .start_fault_timer_for_test(SystemInstant::from_ticks(0));
-    local.faults.switch = SystemInstant::from_ticks(10_000);
+    state.faults.switch = SystemInstant::from_ticks(10_000);
 
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 10_301);
+    super::super::test_support::tick(&mut state, &telemetry, 10_301);
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
@@ -203,13 +198,12 @@ fn running_upright_wheelslip_does_not_use_darkride_runaway_timer() {
         .ride_state()
         .with_wheelslip(FloatOutBoyWheelSlipState::Detected);
     let mut state = FloatOutBoyPackageState::new(payloads.with_ride_state(ride_state));
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    local
+    state
         .darkride
         .start_fault_timer_for_test(SystemInstant::from_ticks(0));
-    local.faults.switch = SystemInstant::from_ticks(10_000);
+    state.faults.switch = SystemInstant::from_ticks(10_000);
 
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 10_301);
+    super::super::test_support::tick(&mut state, &telemetry, 10_301);
 
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
@@ -354,24 +348,14 @@ fn app_data_running_darkride_no_footpads_does_not_use_normal_full_switch_fault()
 
 fn full_switch_stopped_state(
     dirty_landings_enabled: bool,
-) -> (
-    FloatOutBoyPackageState,
-    super::MainLoopLocalState,
-    FirmwareTest,
-    SystemInstant,
-) {
+) -> (FloatOutBoyPackageState, FirmwareTest, SystemInstant) {
     full_switch_stopped_state_with_pitch(dirty_landings_enabled, Angle::ZERO)
 }
 
 fn full_switch_stopped_state_with_pitch(
     dirty_landings_enabled: bool,
     pitch: Angle,
-) -> (
-    FloatOutBoyPackageState,
-    super::MainLoopLocalState,
-    FirmwareTest,
-    SystemInstant,
-) {
+) -> (FloatOutBoyPackageState, FirmwareTest, SystemInstant) {
     let stop_ticks = SystemInstant::from_ticks(100_000);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
@@ -388,18 +372,12 @@ fn full_switch_stopped_state_with_pitch(
         ));
     });
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    super::super::test_support::tick_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        stop_ticks.as_ticks(),
-    );
+    super::super::test_support::tick(&mut state, &telemetry, stop_ticks.as_ticks());
     assert_eq!(
         state.all_data_payloads().ride_state().stop_condition(),
         FloatOutBoyStopCondition::SwitchFull
     );
-    (state, local, telemetry, stop_ticks)
+    (state, telemetry, stop_ticks)
 }
 
 fn prepare_ready_engagement(state: &mut FloatOutBoyPackageState, pitch: Angle) {
@@ -416,23 +394,21 @@ fn prepare_ready_engagement(state: &mut FloatOutBoyPackageState, pitch: Angle) {
 
 fn tick_ready_engagement(
     state: &mut FloatOutBoyPackageState,
-    local: &mut super::MainLoopLocalState,
     telemetry: &FirmwareTest,
     ticks: SystemInstant,
 ) -> FloatOutBoyRunState {
-    super::super::test_support::tick_with(state, local, telemetry, ticks.as_ticks());
+    super::super::test_support::tick(state, telemetry, ticks.as_ticks());
     state.all_data_payloads().ride_state().run_state()
 }
 
 #[test]
 fn full_switch_stop_temporarily_adds_dirty_landing_pitch_margin_like_refloat() {
-    let (mut state, mut local, telemetry, stop_ticks) = full_switch_stopped_state(true);
+    let (mut state, telemetry, stop_ticks) = full_switch_stopped_state(true);
     prepare_ready_engagement(&mut state, Angle::from_degrees(8.0));
 
     assert_eq!(
         tick_ready_engagement(
             &mut state,
-            &mut local,
             &telemetry,
             SystemInstant::from_ticks(stop_ticks.as_ticks() + 1),
         ),
@@ -442,13 +418,12 @@ fn full_switch_stop_temporarily_adds_dirty_landing_pitch_margin_like_refloat() {
 
 #[test]
 fn dirty_landing_margin_requires_the_config_flag() {
-    let (mut state, mut local, telemetry, stop_ticks) = full_switch_stopped_state(false);
+    let (mut state, telemetry, stop_ticks) = full_switch_stopped_state(false);
     prepare_ready_engagement(&mut state, Angle::from_degrees(8.0));
 
     assert_eq!(
         tick_ready_engagement(
             &mut state,
-            &mut local,
             &telemetry,
             SystemInstant::from_ticks(stop_ticks.as_ticks() + 1),
         ),
@@ -462,13 +437,12 @@ fn dirty_landing_margin_expires_strictly_after_one_second_like_refloat() {
         (10_000, FloatOutBoyRunState::Running),
         (10_001, FloatOutBoyRunState::Ready),
     ] {
-        let (mut state, mut local, telemetry, stop_ticks) = full_switch_stopped_state(true);
+        let (mut state, telemetry, stop_ticks) = full_switch_stopped_state(true);
         prepare_ready_engagement(&mut state, Angle::from_degrees(8.0));
 
         assert_eq!(
             tick_ready_engagement(
                 &mut state,
-                &mut local,
                 &telemetry,
                 SystemInstant::from_ticks(stop_ticks.as_ticks() + elapsed_ticks),
             ),
@@ -479,7 +453,7 @@ fn dirty_landing_margin_expires_strictly_after_one_second_like_refloat() {
 
 #[test]
 fn full_switch_stop_refreshes_dirty_landing_window_while_pitch_fault_is_pending() {
-    let (mut state, mut local, telemetry, stop_ticks) =
+    let (mut state, telemetry, stop_ticks) =
         full_switch_stopped_state_with_pitch(true, Angle::from_degrees(70.0));
     telemetry.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
     prepare_ready_engagement(&mut state, Angle::from_degrees(8.0));
@@ -487,7 +461,6 @@ fn full_switch_stop_refreshes_dirty_landing_window_while_pitch_fault_is_pending(
     assert_eq!(
         tick_ready_engagement(
             &mut state,
-            &mut local,
             &telemetry,
             SystemInstant::from_ticks(stop_ticks.as_ticks() + 1),
         ),
@@ -497,7 +470,7 @@ fn full_switch_stop_refreshes_dirty_landing_window_while_pitch_fault_is_pending(
 
 #[test]
 fn dirty_landing_window_uses_current_config_instead_of_refloat_stale_cache() {
-    let (mut state, mut local, telemetry, stop_ticks) = full_switch_stopped_state(true);
+    let (mut state, telemetry, stop_ticks) = full_switch_stopped_state(true);
     prepare_ready_engagement(&mut state, Angle::from_degrees(8.0));
     edit_config(&mut state, |config| {
         assert!(config.set(
@@ -509,7 +482,6 @@ fn dirty_landing_window_uses_current_config_instead_of_refloat_stale_cache() {
     assert_eq!(
         tick_ready_engagement(
             &mut state,
-            &mut local,
             &telemetry,
             SystemInstant::from_ticks(stop_ticks.as_ticks() + 1),
         ),
@@ -571,8 +543,7 @@ fn app_data_running_pitch_stopped_after_delay_like_float_out_boy_fault_check() {
         ));
     });
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, lifecycle.as_ticks());
+    super::super::test_support::tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
@@ -585,7 +556,6 @@ fn app_data_running_pitch_stopped_after_delay_like_float_out_boy_fault_check() {
     assert_eq!(
         tick_ready_engagement(
             &mut state,
-            &mut local,
             &telemetry,
             SystemInstant::from_ticks(lifecycle.as_ticks() + 1),
         ),
@@ -670,22 +640,21 @@ fn engage_refreshes_switch_fault_timers() {
     );
     let engage_at = SystemInstant::from_ticks(50_000);
     let initial = SystemInstant::from_ticks(0);
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    local.faults.switch = initial;
-    local.faults.switch_half = initial;
-    local.faults.angle_roll = initial;
-    local.faults.angle_pitch = initial;
+    state.faults.switch = initial;
+    state.faults.switch_half = initial;
+    state.faults.angle_roll = initial;
+    state.faults.angle_pitch = initial;
 
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, engage_at.as_ticks());
+    super::super::test_support::tick(&mut state, &telemetry, engage_at.as_ticks());
 
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Running
     );
-    assert_eq!(local.faults.switch, engage_at);
-    assert_eq!(local.faults.switch_half, engage_at);
-    assert_eq!(local.faults.angle_roll, engage_at);
-    assert_eq!(local.faults.angle_pitch, engage_at);
+    assert_eq!(state.faults.switch, engage_at);
+    assert_eq!(state.faults.switch_half, engage_at);
+    assert_eq!(state.faults.angle_roll, engage_at);
+    assert_eq!(state.faults.angle_pitch, engage_at);
 }
 
 #[test]
@@ -699,14 +668,12 @@ fn imu_timeout_stops_running_and_requires_recovery_grace_before_engaging() {
         FloatOutBoyMode::Normal,
     );
     let mut state = FloatOutBoyPackageState::new(payloads);
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.initialize_imu_timeout(SystemInstant::from_ticks(0));
 
     // > 0.1s (1,000 ticks at 10 kHz) without IMU samples triggers timeout.
     let timeout_tick = SystemInstant::from_ticks(1_001);
     let _ = state.refresh_main_loop_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         motor,
@@ -733,7 +700,6 @@ fn imu_timeout_stops_running_and_requires_recovery_grace_before_engaging() {
         .imu_timeout
         .record_sample(SystemInstant::from_ticks(2_000));
     let _ = state.refresh_main_loop_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         motor,
@@ -753,7 +719,6 @@ fn imu_timeout_stops_running_and_requires_recovery_grace_before_engaging() {
         .imu_timeout
         .record_sample(SystemInstant::from_ticks(3_000));
     let _ = state.refresh_main_loop_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         motor,
@@ -775,12 +740,10 @@ fn imu_timeout_keeps_darkride_ready_until_settled_and_preserves_fw_fault_beep_pr
     let imu = telemetry.imu();
     let motor = telemetry.motor();
     let mut state = FloatOutBoyPackageState::new(darkride_payloads(FloatOutBoyMode::Normal));
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.initialize_imu_timeout(SystemInstant::from_ticks(0));
 
     let _ = state.refresh_main_loop_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         motor,
@@ -808,13 +771,11 @@ fn ready_idle_alert_does_not_overwrite_imu_timeout_or_fw_fault_beep_reason() {
     let imu = telemetry.imu();
     let motor = telemetry.motor();
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.initialize_imu_timeout(SystemInstant::from_ticks(18_600_000));
 
     // > 30 min idle + > 60s nag triggers READY idle alert while IMU timeout is active.
     let _ = state.refresh_main_loop_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         motor,
@@ -823,7 +784,6 @@ fn ready_idle_alert_does_not_overwrite_imu_timeout_or_fw_fault_beep_reason() {
         SystemInstant::from_ticks(18_610_000),
     );
     let _ = state.refresh_main_loop_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         motor,
@@ -840,7 +800,6 @@ fn ready_idle_alert_does_not_overwrite_imu_timeout_or_fw_fault_beep_reason() {
     let telemetry =
         telemetry.with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     let _ = state.refresh_main_loop_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &telemetry.imu(),
         telemetry.motor(),
@@ -925,16 +884,10 @@ fn reverse_stop_no_footpads_refreshes_dirty_landing_window_and_ready_ticks_do_no
     });
     // Pitch fault is pending (started 100 ms before stop, below pitch delay), while
     // switch timers were refreshed so ReverseStopNoFootpads owns the SwitchFull stop.
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    local.faults.switch = SystemInstant::from_ticks(99_900);
-    local.faults.angle_pitch = SystemInstant::from_ticks(99_000);
+    state.faults.switch = SystemInstant::from_ticks(99_900);
+    state.faults.angle_pitch = SystemInstant::from_ticks(99_000);
 
-    super::super::test_support::tick_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        stop_ticks.as_ticks(),
-    );
+    super::super::test_support::tick(&mut state, &telemetry, stop_ticks.as_ticks());
     assert_eq!(
         state.all_data_payloads().ride_state().stop_condition(),
         FloatOutBoyStopCondition::SwitchFull
@@ -943,24 +896,13 @@ fn reverse_stop_no_footpads_refreshes_dirty_landing_window_and_ready_ticks_do_no
     // An intermediate Ready tick with no footpads must not extend the 1 s dirty-landing window.
     telemetry.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
     let mut expiring_state = state.clone();
-    let mut expiring_local = local.clone();
     assert_eq!(
-        tick_ready_engagement(
-            &mut state,
-            &mut local,
-            &telemetry,
-            SystemInstant::from_ticks(105_000),
-        ),
+        tick_ready_engagement(&mut state, &telemetry, SystemInstant::from_ticks(105_000),),
         FloatOutBoyRunState::Ready
     );
     prepare_ready_engagement(&mut state, Angle::from_degrees(8.0));
     assert_eq!(
-        tick_ready_engagement(
-            &mut state,
-            &mut local,
-            &telemetry,
-            SystemInstant::from_ticks(109_500),
-        ),
+        tick_ready_engagement(&mut state, &telemetry, SystemInstant::from_ticks(109_500),),
         FloatOutBoyRunState::Running
     );
 
@@ -968,7 +910,6 @@ fn reverse_stop_no_footpads_refreshes_dirty_landing_window_and_ready_ticks_do_no
     assert_eq!(
         tick_ready_engagement(
             &mut expiring_state,
-            &mut expiring_local,
             &telemetry,
             SystemInstant::from_ticks(105_000),
         ),
@@ -978,7 +919,6 @@ fn reverse_stop_no_footpads_refreshes_dirty_landing_window_and_ready_ticks_do_no
     assert_eq!(
         tick_ready_engagement(
             &mut expiring_state,
-            &mut expiring_local,
             &telemetry,
             SystemInstant::from_ticks(110_001),
         ),
@@ -993,14 +933,13 @@ fn darkride_low_erpm_timer_survives_brief_high_erpm_excursion_like_refloat() {
     telemetry.set_imu_attitude(Angle::from_degrees(170.0), Angle::ZERO, Angle::ZERO);
     let mut state =
         FloatOutBoyPackageState::new(darkride_no_footpads_payloads(FloatOutBoyMode::Normal));
-    let mut local = super::MainLoopLocalState::for_state(&state);
     edit_config(&mut state, |config| {
         assert!(config.set(crate::config::FloatOutBoyFaultConfig::DARKRIDE_FIELD, true));
     });
 
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 0);
+    super::super::test_support::tick(&mut state, &telemetry, 0);
     let telemetry = telemetry.with_motor_erpm(500.0);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 4_000);
+    super::super::test_support::tick(&mut state, &telemetry, 4_000);
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Running
@@ -1008,14 +947,14 @@ fn darkride_low_erpm_timer_survives_brief_high_erpm_excursion_like_refloat() {
 
     // Brief excursion above 1000 ERPM (< 100 ms) must not reset the 300..1000 ERPM timer.
     let telemetry = telemetry.with_motor_erpm(1_200.0);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 4_500);
+    super::super::test_support::tick(&mut state, &telemetry, 4_500);
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Running
     );
 
     let telemetry = telemetry.with_motor_erpm(500.0);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 5_001);
+    super::super::test_support::tick(&mut state, &telemetry, 5_001);
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(
@@ -1062,9 +1001,8 @@ fn production_upright_fault_collisions_preserve_refloat_priority() {
     edit_config(&mut quickstop_vs_pitch, |config| {
         assert!(config.set(crate::config::FloatOutBoyFaultConfig::QUICKSTOP_FIELD, true));
     });
-    let mut local = super::MainLoopLocalState::for_state(&quickstop_vs_pitch);
-    local.faults.switch = SystemInstant::from_ticks(10_000);
-    super::super::test_support::tick_with(&mut quickstop_vs_pitch, &mut local, &telemetry, 10_000);
+    quickstop_vs_pitch.faults.switch = SystemInstant::from_ticks(10_000);
+    super::super::test_support::tick(&mut quickstop_vs_pitch, &telemetry, 10_000);
     assert_eq!(
         quickstop_vs_pitch
             .all_data_payloads()
@@ -1120,12 +1058,11 @@ fn flip_upright_to_darkride_preserves_shared_switch_timer_continuity() {
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
     let mut flip_state = FloatOutBoyPackageState::new(upright_no_footpads_payloads());
-    let mut flip_local = super::MainLoopLocalState::for_state(&flip_state);
     edit_config(&mut flip_state, |config| {
         assert!(config.set(crate::config::FloatOutBoyFaultConfig::DARKRIDE_FIELD, true));
     });
 
-    super::super::test_support::tick_with(&mut flip_state, &mut flip_local, &telemetry, 0);
+    super::super::test_support::tick(&mut flip_state, &telemetry, 0);
     assert_eq!(
         flip_state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Running
@@ -1133,7 +1070,7 @@ fn flip_upright_to_darkride_preserves_shared_switch_timer_continuity() {
 
     // At 120 ms (below upright switch delay, above darkride 100 ms high-ERPM delay), flip > 150 deg.
     telemetry.set_imu_attitude(Angle::from_degrees(160.0), Angle::ZERO, Angle::ZERO);
-    super::super::test_support::tick_with(&mut flip_state, &mut flip_local, &telemetry, 1_200);
+    super::super::test_support::tick(&mut flip_state, &telemetry, 1_200);
     let ride_state = flip_state.all_data_payloads().ride_state();
     assert_eq!(ride_state.darkride(), FloatOutBoyDarkRideState::Active);
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
@@ -1158,10 +1095,9 @@ fn upright_reversestop_footpad_release_beats_quickstop() {
     edit_config(&mut state, |config| {
         assert!(config.set(crate::config::FloatOutBoyFaultConfig::QUICKSTOP_FIELD, true));
     });
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    local.faults.switch = SystemInstant::from_ticks(10_000);
+    state.faults.switch = SystemInstant::from_ticks(10_000);
 
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 10_000);
+    super::super::test_support::tick(&mut state, &telemetry, 10_000);
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
@@ -1188,8 +1124,7 @@ fn flywheel_footpad_press_latches_abort_even_when_roll_fault_expires() {
             relaxed_roll: false,
         });
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 5_000);
+    super::super::test_support::tick(&mut state, &telemetry, 5_000);
     let stopped = state.all_data_payloads().ride_state();
     assert_eq!(stopped.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(stopped.stop_condition(), FloatOutBoyStopCondition::None);
@@ -1203,7 +1138,7 @@ fn flywheel_footpad_press_latches_abort_even_when_roll_fault_expires() {
                 Voltage::ZERO,
                 FloatOutBoyFootpadState::None,
             ));
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 5_010);
+    super::super::test_support::tick(&mut state, &telemetry, 5_010);
     assert_eq!(
         state.all_data_payloads().ride_state().mode(),
         FloatOutBoyMode::Normal
@@ -1243,8 +1178,7 @@ fn engage_restarts_angle_fault_timers_for_first_running_ticks() {
     });
 
     // Waited 0.6 s in READY (stale angle timers from tick 0); engage resets them.
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 6_000);
+    super::super::test_support::tick(&mut state, &telemetry, 6_000);
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Running
@@ -1267,7 +1201,7 @@ fn engage_restarts_angle_fault_timers_for_first_running_ticks() {
                 Voltage::ZERO,
                 FloatOutBoyFootpadState::None,
             ));
-    super::super::test_support::tick_with(&mut state, &mut local, &running_telemetry, 6_050);
+    super::super::test_support::tick(&mut state, &running_telemetry, 6_050);
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Running

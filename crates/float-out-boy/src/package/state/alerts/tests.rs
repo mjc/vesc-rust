@@ -55,3 +55,57 @@ fn fault_names_drop_refloats_firmware_prefix() {
         b"OVER_VOLTAGE",
     );
 }
+
+#[test]
+fn alerts_history_seqlock_round_trips_empty_and_evicted_history() {
+    use super::ALERTS_HISTORY_CAPACITY;
+    use vescpkg_rs::Seqlock;
+
+    let empty = FirmwareFaultHistory::<ALERTS_HISTORY_CAPACITY>::default();
+    let (seqlock, mut tx) = Seqlock::<_, ()>::new_pair(empty);
+    let decoded = seqlock.read().expect("empty history read");
+    assert_eq!(decoded.active_alert_mask(), 0);
+    assert_eq!(decoded.firmware_fault_code().wire_code(), 0);
+    assert!(!decoded.fatal_error());
+
+    let mut history = FirmwareFaultHistory::<ALERTS_HISTORY_CAPACITY>::default();
+    history.update(
+        FirmwareFault::Active(FirmwareFaultId::AbsoluteOverCurrent),
+        SystemInstant::from_ticks(1),
+        true,
+    );
+    history.update(FirmwareFault::None, SystemInstant::from_ticks(2), true);
+    for tick in 3_u32..28 {
+        history.record_alert(2, tick % 2 == 1, SystemInstant::from_ticks(tick));
+    }
+
+    seqlock.write_ref(&mut tx, &history);
+    let decoded = seqlock.read().expect("populated history read");
+    assert_eq!(decoded.active_alert_mask(), history.active_alert_mask());
+    assert_eq!(decoded.firmware_fault_code(), history.firmware_fault_code());
+    assert!(decoded.fatal_error());
+    assert!(decoded.is_alert_active(2));
+    assert!(!decoded.firmware_fault_active());
+
+    let mut expected_records = Vec::new();
+    history.for_each_record(|record| {
+        expected_records.push(record);
+        true
+    });
+    let mut actual_records = Vec::new();
+    decoded.for_each_record(|record| {
+        actual_records.push(record);
+        true
+    });
+    assert_eq!(actual_records, expected_records);
+
+    let mut since_records = Vec::new();
+    decoded.for_each_record_since(SystemInstant::from_ticks(25), |record| {
+        since_records.push(record.timestamp);
+        true
+    });
+    assert_eq!(
+        since_records,
+        [SystemInstant::from_ticks(26), SystemInstant::from_ticks(27)]
+    );
+}

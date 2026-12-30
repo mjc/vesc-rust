@@ -11,7 +11,7 @@ pub use ccm_buffer::{
     FirmwareDataRecorderBuffer, FirmwareDataRecorderDescriptor,
     FirmwareDataRecorderDescriptorError, FirmwareDataRecorderVersion,
 };
-#[cfg(all(not(target_arch = "arm"), feature = "test-support", not(test)))]
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 pub(crate) use ccm_buffer::{reset_host_buffer, set_host_buffer_len};
 
 /// Invalid duration or derived limit in a recorder window configuration.

@@ -8,7 +8,6 @@
 mod loop_io;
 
 mod booster;
-mod current;
 mod pid;
 mod step;
 
@@ -17,21 +16,9 @@ pub(crate) use pid::pitch_rate;
 /// Reusable axis-weighted Mahony state; Float Out Boy owns its gains and confidence policy.
 pub(crate) use vescpkg_rs::AxisMahony as BalanceFilter;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct EmaAlpha(vescpkg_rs::Ratio);
-
-impl EmaAlpha {
-    #[inline]
-    pub(super) const fn as_ratio(self) -> f32 {
-        self.0.as_ratio()
-    }
-}
-
-fn ema_alpha(cutoff_hertz: f32, elapsed: vescpkg_rs::VescSeconds) -> EmaAlpha {
-    EmaAlpha(vescpkg_rs::Ratio::clamped(
-        vesc_units::numeric::ema_alpha_elapsed(
-            vescpkg_rs::Frequency::from_hertz(cutoff_hertz),
-            elapsed,
-        ),
+fn ema_alpha(cutoff_hertz: f32, elapsed: vescpkg_rs::VescSeconds) -> vescpkg_rs::Ratio {
+    vescpkg_rs::Ratio::clamped(vesc_units::numeric::ema_alpha_elapsed(
+        vescpkg_rs::Frequency::from_hertz(cutoff_hertz),
+        elapsed,
     ))
 }

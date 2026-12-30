@@ -30,6 +30,7 @@
     )
 )]
 
+use vescpkg_rs::AppDataReplyBuffer;
 use vescpkg_rs::prelude::*;
 
 const CMD_PING: u8 = 0;
@@ -40,37 +41,51 @@ struct EchoPackage;
 struct EchoAppData;
 
 impl VescPackage for EchoPackage {
-    type State = ();
+    type Shared = ();
+    type Imu = ();
+    type AppData = EchoAppData;
+    type AppDataReply = AppDataReplyBuffer;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(start: PackageStart<'_>) -> Result<StatefulPackageStart<'_, ()>, PackageStartError> {
-        let mut started = start.install_stateless()?;
-        started.register_app_data::<EchoAppData>()?;
-        Ok(started)
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(());
+        payload.write_app_data(EchoAppData);
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
-vescpkg_rs::vesc_package!(EchoPackage, app_data = EchoAppData);
+vescpkg_rs::vesc_package!(EchoPackage);
 
-impl AppDataHandler for EchoAppData {
-    type State = ();
-
+impl AppDataHandler<()> for EchoAppData {
     fn handle(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        _shared: &(),
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
     ) {
         let bytes = packet.as_bytes();
         match bytes {
             [CMD_PING] => {
-                let _ = reply.write(&[CMD_PING]);
+                let _ = reply.write_bytes(&[CMD_PING]);
             }
             [CMD_ECHO, ..] => {
-                let _ = reply.write(bytes);
+                let _ = reply.write_bytes(bytes);
             }
             [CMD_UPTIME_MS] => {
-                let uptime_ms = context.firmware().clock().now().since_wrap().as_millis();
+                let uptime_ms = fw.clock().now().since_wrap().as_millis();
                 let [b0, b1, b2, b3] = uptime_ms.to_le_bytes();
-                let _ = reply.write(&[CMD_UPTIME_MS, b0, b1, b2, b3]);
+                let _ = reply.write_bytes(&[CMD_UPTIME_MS, b0, b1, b2, b3]);
             }
             _ => {}
         }
@@ -80,6 +95,7 @@ impl AppDataHandler for EchoAppData {
 #[cfg(test)]
 mod tests {
     use super::{CMD_ECHO, CMD_PING, CMD_UPTIME_MS, EchoPackage};
+    use vescpkg_rs::PackageStopDisposition;
     use vescpkg_rs::testing::FirmwareTest;
 
     #[test]
@@ -88,7 +104,6 @@ mod tests {
         fw.set_clock_ticks(12_340);
         let pkg = fw.start_package::<EchoPackage>().expect("start echo");
 
-        assert!(pkg.is_state_installed());
         assert_eq!(
             pkg.dispatch_app_data(&[CMD_PING]).expect("ping").as_bytes(),
             Some(&[CMD_PING][..])
@@ -119,6 +134,6 @@ mod tests {
             pkg.dispatch_app_data(&[99]).expect("unknown").as_bytes(),
             None
         );
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 }

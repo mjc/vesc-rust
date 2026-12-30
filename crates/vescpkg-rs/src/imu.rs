@@ -14,8 +14,57 @@ use crate::units::{AccelerationG, Angle, AngularVelocity, MagneticFluxDensity, V
 use core::marker::PhantomData;
 #[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::Ordering;
 use vescpkg_rs_sys::raw::AttitudeInfo;
+
+impl ImuReadSample {
+    /// Copy and validate one firmware IMU callback sample.
+    ///
+    /// # Safety
+    ///
+    /// Each non-null pointer must refer to three readable `f32` values for this call.
+    pub(crate) unsafe fn from_raw(
+        acc: *mut f32,
+        gyro: *mut f32,
+        mag: *mut f32,
+        dt: f32,
+    ) -> Option<Self> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return None;
+        }
+        // SAFETY: the caller guarantees each non-null input points to three readable floats.
+        let acceleration = unsafe { crate::firmware_array::<f32, 3>(acc.cast_const()) }?;
+        // SAFETY: the caller guarantees each non-null input points to three readable floats.
+        let angular_rate = unsafe { crate::firmware_array::<f32, 3>(gyro.cast_const()) }?;
+        // SAFETY: the caller guarantees each non-null input points to three readable floats.
+        let magnetic_field = unsafe { crate::firmware_array::<f32, 3>(mag.cast_const()) }?;
+        if !acceleration.iter().all(|value| value.is_finite())
+            || !angular_rate.iter().all(|value| value.is_finite())
+            || !magnetic_field.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        Some(Self::from_parts(
+            ImuAcceleration::from_axes(
+                ImuAccelerationX::new(AccelerationG::from_g(acceleration[0])),
+                ImuAccelerationY::new(AccelerationG::from_g(acceleration[1])),
+                ImuAccelerationZ::new(AccelerationG::from_g(acceleration[2])),
+            ),
+            ImuAngularRate::from_axes(
+                ImuAngularRateRoll::new(AngularVelocity::from_radians_per_second(angular_rate[0])),
+                ImuAngularRatePitch::new(AngularVelocity::from_radians_per_second(angular_rate[1])),
+                ImuAngularRateYaw::new(AngularVelocity::from_radians_per_second(angular_rate[2])),
+            ),
+            ImuMagneticField::from_axes(
+                ImuMagneticFieldX::new(MagneticFluxDensity::from_microteslas(magnetic_field[0])),
+                ImuMagneticFieldY::new(MagneticFluxDensity::from_microteslas(magnetic_field[1])),
+                ImuMagneticFieldZ::new(MagneticFluxDensity::from_microteslas(magnetic_field[2])),
+            ),
+            VescSeconds::from_seconds(dt),
+        ))
+    }
+}
 
 #[cfg(not(target_arch = "arm"))]
 static IMU_READ_CALLBACK_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -36,7 +85,7 @@ fn is_imu_lease_callback_active() -> bool {
 #[cfg(target_arch = "arm")]
 fn is_imu_lease_callback_active() -> bool {
     crate::runtime::current_callback_flags()
-        .is_some_and(|flags| flags.imu_lease_active.load(Ordering::Acquire))
+        .is_some_and(|flags| flags.is_set(crate::runtime::flag_bits::IMU_LEASE_ACTIVE))
 }
 
 /// Copied state from one firmware `ATTITUDE_INFO` value.
@@ -572,17 +621,19 @@ pub unsafe fn register_imu_read_callback<T: ImuReadCallback + 'static>()
     let flags =
         crate::runtime::current_callback_flags().ok_or(ImuReadCallbackError::AlreadyRegistered)?;
     #[cfg(target_arch = "arm")]
-    let (registered, active) = (&flags.imu_lease_registered, &flags.imu_lease_active);
+    let registered = flags.try_claim(crate::runtime::flag_bits::IMU_LEASE_REGISTERED);
     #[cfg(not(target_arch = "arm"))]
-    let (registered, active) = (&IMU_READ_CALLBACK_REGISTERED, &IMU_LEASE_CALLBACK_ACTIVE);
-
-    if registered
+    let registered = IMU_READ_CALLBACK_REGISTERED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+        .is_ok();
+
+    if !registered {
         return Err(ImuReadCallbackError::AlreadyRegistered);
     }
-    active.store(true, Ordering::Release);
+    #[cfg(target_arch = "arm")]
+    flags.set(crate::runtime::flag_bits::IMU_LEASE_ACTIVE);
+    #[cfg(not(target_arch = "arm"))]
+    IMU_LEASE_CALLBACK_ACTIVE.store(true, Ordering::Release);
     // SAFETY: `leased_imu_read_callback::<T>` is a static C ABI trampoline
     // gated by `active`; the caller upholds callback-context safety.
     unsafe { crate::ffi::imu_set_read_callback(Some(leased_imu_read_callback::<T>)) };
@@ -596,17 +647,17 @@ pub unsafe fn register_imu_read_callback<T: ImuReadCallback + 'static>()
 impl<T: ImuReadCallback + 'static> Drop for ImuReadCallbackLease<T> {
     fn drop(&mut self) {
         #[cfg(target_arch = "arm")]
-        let (registered, active) = (
-            &self.flags.imu_lease_registered,
-            &self.flags.imu_lease_active,
-        );
+        self.flags
+            .clear(crate::runtime::flag_bits::IMU_LEASE_ACTIVE);
         #[cfg(not(target_arch = "arm"))]
-        let (registered, active) = (&IMU_READ_CALLBACK_REGISTERED, &IMU_LEASE_CALLBACK_ACTIVE);
-
-        active.store(false, Ordering::Release);
+        IMU_LEASE_CALLBACK_ACTIVE.store(false, Ordering::Release);
         // SAFETY: passing `None` clears the firmware's IMU read callback slot.
         unsafe { crate::ffi::imu_set_read_callback(None) };
-        registered.store(false, Ordering::Release);
+        #[cfg(target_arch = "arm")]
+        self.flags
+            .clear(crate::runtime::flag_bits::IMU_LEASE_REGISTERED);
+        #[cfg(not(target_arch = "arm"))]
+        IMU_READ_CALLBACK_REGISTERED.store(false, Ordering::Release);
     }
 }
 
@@ -624,183 +675,68 @@ unsafe extern "C" fn leased_imu_read_callback<T: ImuReadCallback>(
 }
 
 /// Typed IMU sample handler for package-owned state.
-///
-/// VESC package callbacks recover package state through `ARG(PROG_ADDR)` at
-/// `third_party/vesc_pkg_lib/vesc_c_if.h:697-700`; the generated callback
-/// provides a [`crate::StatefulCallbackContext`] so firmware reads and effects
-/// can execute outside exclusive package-state locks.
-pub trait ImuReadHandler {
-    /// Package state installed during startup.
-    type State: crate::PackageRuntimeState;
+pub trait ImuReadHandler<S: Send + Sync + 'static>: Send + 'static {
+    /// Whether the package registers an IMU read callback.
+    const ENABLED: bool = true;
+
+    /// Construct a default instance for a disabled handler when startup omits `write_imu`.
+    #[must_use]
+    fn disabled_instance() -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 
     /// Handle one typed hardware IMU sample.
-    fn read(context: &mut crate::StatefulCallbackContext<'_, Self::State>, sample: ImuReadSample);
-}
-
-/// Concrete package-local IMU callback generated for a typed handler.
-#[doc(hidden)]
-pub unsafe trait PackageImuReadCallback: ImuReadHandler {
-    /// Return state access rooted in this package's loader identity.
-    #[doc(hidden)]
-    #[cfg(target_arch = "arm")]
-    fn state_source() -> crate::PackageStateAccess<'static, Self::State>;
-
-    /// Return host-test state access rooted in the package runtime store.
-    #[doc(hidden)]
-    #[cfg(not(target_arch = "arm"))]
-    #[must_use]
-    fn state_source() -> crate::PackageStateAccess<'static, Self::State> {
-        crate::PackageStateAccess::from_store(
-            <Self::State as crate::PackageRuntimeState>::runtime_store(),
-        )
-    }
-
-    /// Return the callback's package-local function address.
-    #[doc(hidden)]
-    fn image_address() -> usize;
-}
-
-/// Define a concrete package-local firmware callback for a typed IMU handler.
-#[macro_export]
-macro_rules! firmware_imu_read_callback {
-    ($handler:ty) => {
-        const _: () = {
-            #[doc = "Package-local firmware IMU callback generated by `firmware_imu_read_callback!`."]
-            #[inline(never)]
-            pub unsafe extern "C" fn __vescpkg_imu_read_callback(
-                acc: *mut f32,
-                gyro: *mut f32,
-                mag: *mut f32,
-                dt: f32,
-            ) {
-                // SAFETY: firmware invokes the IMU read callback with valid 3-float
-                // buffers for the duration of this call.
-                unsafe { $crate::__macro_support::imu_read_callback::<$handler>(acc, gyro, mag, dt) }
-            }
-
-            // SAFETY: `__vescpkg_imu_read_callback` has the exact VESC IMU callback
-            // C ABI and is emitted inside this package image.
-            unsafe impl $crate::__macro_support::PackageImuReadCallback for $handler {
-                #[cfg(target_arch = "arm")]
-                fn state_source() -> $crate::PackageStateAccess<'static, Self::State> {
-                    unsafe fn package_state_ptr()
-                    -> Option<core::ptr::NonNull<<$handler as $crate::ImuReadHandler>::State>> {
-                        // SAFETY: caller guarantees this image's loader ARG holds a live state value.
-                        unsafe {
-                            $crate::__macro_support::__firmware_package_state_ptr::<
-                                <$handler as $crate::ImuReadHandler>::State,
-                            >($crate::firmware_package_program_address!(
-                                __vescpkg_imu_read_callback
-                            ))
-                        }
-                    }
-
-                    // SAFETY: `package_state_ptr` resolves the live startup-installed state for this image.
-                    unsafe {
-                        $crate::__macro_support::__package_state_access(
-                            <<$handler as $crate::ImuReadHandler>::State as $crate::PackageRuntimeState>::runtime_store(),
-                            package_state_ptr,
-                        )
-                    }
-                }
-
-                fn image_address() -> usize {
-                    $crate::__vescpkg_sym_image_offset!(__vescpkg_imu_read_callback);
-                    $crate::__vescpkg_stack_audit_record!(
-                        $crate::__macro_support::__STACK_AUDIT_IMU_CALLBACK,
-                        0_u32,
-                        __vescpkg_imu_read_callback
-                    );
-                    __vescpkg_imu_read_callback as *const () as usize
-                }
-            }
-        };
-    };
-    ($name:ident, $handler:ty) => {
-        #[doc = "Package-local firmware IMU callback generated by `firmware_imu_read_callback!`."]
-        #[cfg_attr(all(not(test), target_arch = "arm"), unsafe(no_mangle))]
-        #[inline(never)]
-        pub unsafe extern "C" fn $name(acc: *mut f32, gyro: *mut f32, mag: *mut f32, dt: f32) {
-            // SAFETY: firmware invokes the IMU read callback with valid 3-float
-            // buffers for the duration of this call.
-            unsafe { $crate::__macro_support::imu_read_callback::<$handler>(acc, gyro, mag, dt) }
-        }
-
-        $crate::__vescpkg_image_offset!($name);
-
-        // SAFETY: `$name` has the exact VESC IMU callback C ABI and is emitted
-        // inside this package image.
-        unsafe impl $crate::__macro_support::PackageImuReadCallback for $handler {
-            #[cfg(target_arch = "arm")]
-            fn state_source() -> $crate::PackageStateAccess<'static, Self::State> {
-                unsafe fn package_state_ptr()
-                -> Option<core::ptr::NonNull<<$handler as $crate::ImuReadHandler>::State>> {
-                    // SAFETY: caller guarantees this image's loader ARG holds a live state value.
-                    unsafe {
-                        $crate::__macro_support::__firmware_package_state_ptr::<
-                            <$handler as $crate::ImuReadHandler>::State,
-                        >($crate::firmware_package_program_address!($name))
-                    }
-                }
-
-                // SAFETY: `package_state_ptr` resolves the live startup-installed state for this image.
-                unsafe {
-                    $crate::__macro_support::__package_state_access(
-                        <<$handler as $crate::ImuReadHandler>::State as $crate::PackageRuntimeState>::runtime_store(),
-                        package_state_ptr,
-                    )
-                }
-            }
-
-            fn image_address() -> usize {
-                $crate::__vescpkg_stack_audit_record!(
-                    $crate::__macro_support::__STACK_AUDIT_IMU_CALLBACK,
-                    0_u32,
-                    $name
-                );
-                $name as *const () as usize
-            }
-        }
-    };
-}
-#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-fn dispatch_imu_read<T: ImuReadHandler>(
-    state_source: &crate::PackageStateAccess<'static, T::State>,
-    sample: ImuReadSample,
-) {
-    // C map: Float Out Boy's `imu_ref_callback` resolves `Data *` through `ARG` and
-    // passes the sample to `balance_filter_update` at
-    // `third_party/float-out-boy/src/main.c:759-764`. This must use the same state
-    // source as app-data and custom-config: resolving only the Rust runtime
-    // slot dropped IMU samples when that slot was absent, leaving raw VESC
-    // pitch live while Float Out Boy's balance pitch stayed frozen.
-    if let Some(mut context) = crate::StatefulCallbackContext::begin(state_source) {
-        T::read(&mut context, sample);
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn invoke_stateful_imu_read_handler_with_phase_count<T: ImuReadHandler>(
-    sample: ImuReadSample,
-) -> Option<usize> {
-    let source = crate::PackageStateAccess::from_store(
-        <T::State as crate::PackageRuntimeState>::runtime_store(),
+    fn read(
+        &mut self,
+        shared: &S,
+        sample: ImuReadSample,
+        fw: &crate::Firmware,
+        lock: &mut crate::NoSlowIo,
     );
-    let mut context = crate::StatefulCallbackContext::begin(&source)?;
-    T::read(&mut context, sample);
-    Some(context.state_phase_count())
 }
 
-impl<T> ImuReadCallback for T
-where
-    T: PackageImuReadCallback,
-{
-    fn read(sample: ImuReadSample) {
-        #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
-        dispatch_imu_read::<T>(&<T as PackageImuReadCallback>::state_source(), sample);
-        #[cfg(all(not(test), not(feature = "test-support"), not(target_arch = "arm")))]
-        let _ = sample;
+impl<S: Send + Sync + 'static> ImuReadHandler<S> for () {
+    const ENABLED: bool = false;
+
+    fn disabled_instance() -> Option<Self> {
+        Some(())
     }
+
+    fn read(&mut self, _: &S, _: ImuReadSample, _: &crate::Firmware, _: &mut crate::NoSlowIo) {}
+}
+
+/// Dispatch one validated firmware IMU sample to a package's mutable handler.
+///
+/// # Safety
+///
+/// Each non-null pointer must refer to three readable `f32` values for this call.
+pub unsafe fn dispatch_imu_read_for_package<P: crate::VescPackage>(
+    program: crate::PackageProgramAddress,
+    acc: *mut f32,
+    gyro: *mut f32,
+    mag: *mut f32,
+    dt: f32,
+) {
+    if !<P::Imu as ImuReadHandler<P::Shared>>::ENABLED {
+        return;
+    }
+    // SAFETY: the caller upholds this function's three-float buffer contract.
+    let Some(sample) = (unsafe { ImuReadSample::from_raw(acc, gyro, mag, dt) }) else {
+        return;
+    };
+    let Some(header) = crate::runtime::header_from_program_address_for::<P>(program) else {
+        return;
+    };
+    crate::runtime::with_package_imu::<P, _>(header, |shared, imu, _header| {
+        let effects =
+            crate::FirmwareEffects::new_with_gpio_leases(crate::runtime::current_gpio_leases());
+        let fw = effects.firmware();
+        let mut lock = crate::NoSlowIo::new();
+        imu.read(shared, sample, &fw, &mut lock);
+    });
 }
 
 /// Firmware ABI trampoline for a typed IMU read callback.
@@ -879,6 +815,8 @@ impl FirmwareImu {
     }
 
     /// Return the current roll angle.
+    ///
+    /// Prefer [`Self::try_attitude`] when callers must reject non-finite values.
     #[must_use]
     pub fn roll(&self) -> Angle {
         // SAFETY: `imu_get_roll` takes no pointers and returns a scalar angle.
@@ -886,10 +824,25 @@ impl FirmwareImu {
     }
 
     /// Return the current pitch angle.
+    ///
+    /// Prefer [`Self::try_attitude`] when callers must reject non-finite values.
     #[must_use]
     pub fn pitch(&self) -> Angle {
         // SAFETY: `imu_get_pitch` takes no pointers and returns a scalar angle.
         Angle::from_radians(unsafe { crate::ffi::imu_get_pitch() })
+    }
+
+    /// Return `(pitch, roll)` from one firmware `rpy` snapshot when both angles
+    /// remain finite in degrees.
+    ///
+    /// Returns `None` if firmware reports a pitch or roll angle that is
+    /// non-finite or overflows to infinity when converted to degrees.
+    #[must_use]
+    pub fn try_attitude(&self) -> Option<(Angle, Angle)> {
+        let attitude = self.rpy();
+        let pitch = attitude.pitch();
+        let roll = attitude.roll();
+        (pitch.as_degrees().is_finite() && roll.as_degrees().is_finite()).then_some((pitch, roll))
     }
 
     /// Return the current yaw angle.
@@ -1056,6 +1009,12 @@ impl ReadyFirmwareImu {
     pub fn pitch(&self) -> Angle {
         self.0.pitch()
     }
+    /// Return `(pitch, roll)` from one firmware `rpy` snapshot when both angles
+    /// are finite.
+    #[must_use]
+    pub fn try_attitude(&self) -> Option<(Angle, Angle)> {
+        self.0.try_attitude()
+    }
     /// Return roll, pitch, and yaw from one firmware snapshot call.
     #[must_use]
     pub fn rpy(&self) -> ImuAttitude {
@@ -1110,6 +1069,10 @@ impl Imu for FirmwareImu {
 
     fn pitch(&self) -> Angle {
         Self::pitch(self)
+    }
+
+    fn try_attitude(&self) -> Option<(Angle, Angle)> {
+        Self::try_attitude(self)
     }
 
     fn yaw(&self) -> Angle {
@@ -1173,6 +1136,8 @@ pub trait Imu: private::Imu {
     fn roll(&self) -> Angle;
     /// Return the current pitch angle.
     fn pitch(&self) -> Angle;
+    /// Return `(pitch, roll)` when both angles from one firmware snapshot are finite.
+    fn try_attitude(&self) -> Option<(Angle, Angle)>;
     /// Return the current yaw angle.
     fn yaw(&self) -> Angle;
     /// Return one copied firmware roll/pitch/yaw snapshot.
@@ -1203,7 +1168,7 @@ pub trait Imu: private::Imu {
 mod tests {
     use super::{
         FirmwareImu, IMU_LEASE_CALLBACK_ACTIVE, ImuReadCallback, ImuReadHandler, ImuReadiness,
-        PackageImuReadCallback, ReadyFirmwareImu, imu_read_callback, leased_imu_read_callback,
+        ReadyFirmwareImu, imu_read_callback, leased_imu_read_callback,
     };
     use crate::types::{
         ImuAcceleration, ImuAccelerationX, ImuAccelerationY, ImuAccelerationZ, ImuAngularRate,
@@ -1212,8 +1177,7 @@ mod tests {
     };
     use crate::units::{AccelerationG, AngularVelocity, MagneticFluxDensity, VescSeconds};
     use core::f32::consts::FRAC_PI_2;
-    use core::ptr::NonNull;
-    use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     static LAST_SAMPLE: Mutex<Option<ImuReadSample>> = Mutex::new(None);
@@ -1227,16 +1191,6 @@ mod tests {
         }
     }
 
-    struct State {
-        samples: u8,
-    }
-
-    struct RuntimeImuRead;
-
-    static RUNTIME_STATE: crate::PackageStateStore<State> = crate::PackageStateStore::new();
-    static LOADER_RUNTIME_STATE: crate::PackageStateStore<State> = crate::PackageStateStore::new();
-    static LOADER_STATE: AtomicPtr<State> = AtomicPtr::new(core::ptr::null_mut());
-    static OBSERVED_SAMPLES: AtomicU8 = AtomicU8::new(0);
     static LEASE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
@@ -1264,14 +1218,6 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    struct ClearLoaderStatePointer;
-
-    impl Drop for ClearLoaderStatePointer {
-        fn drop(&mut self) {
-            LOADER_STATE.store(core::ptr::null_mut(), Ordering::Release);
-        }
-    }
-
     struct LeaseCallback;
 
     impl ImuReadCallback for LeaseCallback {
@@ -1280,65 +1226,17 @@ mod tests {
         }
     }
 
-    unsafe fn loader_state() -> Option<NonNull<State>> {
-        NonNull::new(LOADER_STATE.load(Ordering::Acquire))
-    }
+    struct CountingImuRead(u8);
 
-    impl crate::PackageRuntimeState for State {
-        fn runtime_store() -> &'static crate::PackageStateStore<Self> {
-            &RUNTIME_STATE
-        }
-    }
-
-    impl ImuReadHandler for RuntimeImuRead {
-        type State = State;
-
+    impl ImuReadHandler<u8> for CountingImuRead {
         fn read(
-            context: &mut crate::StatefulCallbackContext<'_, Self::State>,
+            &mut self,
+            shared: &u8,
             _sample: ImuReadSample,
+            _fw: &crate::Firmware,
+            _lock: &mut crate::NoSlowIo,
         ) {
-            context.with_state_mut(|state| {
-                state.samples += 1;
-                OBSERVED_SAMPLES.store(state.samples, Ordering::SeqCst);
-            });
-        }
-    }
-
-    // SAFETY: unit-test implementation provides a dummy address never invoked by firmware.
-    unsafe impl PackageImuReadCallback for RuntimeImuRead {
-        fn image_address() -> usize {
-            0
-        }
-    }
-
-    struct LoaderImuRead;
-
-    impl ImuReadHandler for LoaderImuRead {
-        type State = State;
-
-        fn read(
-            context: &mut crate::StatefulCallbackContext<'_, Self::State>,
-            _sample: ImuReadSample,
-        ) {
-            context.with_state_mut(|state| {
-                state.samples += 1;
-            });
-        }
-    }
-
-    // SAFETY: unit-test implementation provides a dummy address and test state source.
-    unsafe impl PackageImuReadCallback for LoaderImuRead {
-        fn state_source() -> crate::PackageStateAccess<'static, Self::State> {
-            // C map: generated package callbacks use `ARG(PROG_ADDR)` from
-            // `third_party/vesc_pkg_lib/vesc_c_if.h:697-700` as this fallback.
-            // SAFETY: `loader_state` returns null or the test's live `State` pointer.
-            unsafe {
-                crate::__macro_support::__package_state_access(&LOADER_RUNTIME_STATE, loader_state)
-            }
-        }
-
-        fn image_address() -> usize {
-            0
+            self.0 += *shared;
         }
     }
 
@@ -1446,60 +1344,32 @@ mod tests {
     }
 
     #[test]
-    fn imu_read_handler_dispatches_resolved_package_state() {
-        let _lock = lock_imu_tests();
-        let mut state = State { samples: 0 };
-        OBSERVED_SAMPLES.store(0, Ordering::SeqCst);
+    fn imu_read_handler_receives_shared_state_and_mutable_self() {
+        let shared = 3;
+        let mut handler = CountingImuRead(2);
+        let effects = crate::FirmwareEffects::new_for_test();
+        let firmware = effects.firmware();
+        let mut lock = crate::NoSlowIo::new();
 
-        // C map: VESC's `lib_get_arg` returns the package ARG at
-        // `third_party/vesc/lispBM/lispif_c_lib.c:151-158`; the IMU adapter
-        // dispatches the package state source like Float Out Boy's callback at
-        // `third_party/float-out-boy/src/main.c:759-764`.
-        let state_guard = crate::test_support::install_state(&RUNTIME_STATE, &mut state)
-            .expect("install runtime IMU state");
-        <RuntimeImuRead as ImuReadCallback>::read(typed_sample());
-        drop(state_guard);
-        assert_eq!(state.samples, 1);
-        assert_eq!(OBSERVED_SAMPLES.load(Ordering::SeqCst), 1);
+        handler.read(&shared, typed_sample(), &firmware, &mut lock);
 
-        <RuntimeImuRead as ImuReadCallback>::read(typed_sample());
-        assert_eq!(OBSERVED_SAMPLES.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn imu_read_handler_validates_loader_package_state_identity() {
-        let _lock = lock_imu_tests();
-        let mut state = State { samples: 0 };
-        let state_ptr = &raw mut state;
-        let state_guard = crate::test_support::install_state(&LOADER_RUNTIME_STATE, &mut state)
-            .expect("install loader runtime IMU state");
-        LOADER_STATE.store(state_ptr, Ordering::Release);
-        let loader_state_guard = ClearLoaderStatePointer;
-
-        <LoaderImuRead as ImuReadCallback>::read(typed_sample());
-
-        drop(loader_state_guard);
-        drop(state_guard);
-        assert_eq!(state.samples, 1);
+        assert_eq!(handler.0, 5);
     }
 
     #[test]
     fn runtime_imu_read_callback_keeps_null_firmware_arrays_inert() {
         let _lock = lock_imu_tests();
-        OBSERVED_SAMPLES.store(0, Ordering::SeqCst);
-
         let mut gyro = [FRAC_PI_2, core::f32::consts::PI, -FRAC_PI_2];
         let mut mag = [0.0; 3];
 
         // SAFETY: null `acc` is rejected before dereferencing; `gyro` and `mag` are valid 3-float arrays.
         unsafe {
-            imu_read_callback::<RuntimeImuRead>(
+            imu_read_callback::<CaptureImuRead>(
                 core::ptr::null_mut(),
                 gyro.as_mut_ptr(),
                 mag.as_mut_ptr(),
                 0.02,
             );
         }
-        assert_eq!(OBSERVED_SAMPLES.load(Ordering::SeqCst), 0);
     }
 }

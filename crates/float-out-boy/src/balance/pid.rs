@@ -44,6 +44,29 @@ impl PidState {
     }
 }
 
+#[inline]
+fn finite_or_previous_torque(next: MotorTorque, previous: MotorTorque) -> MotorTorque {
+    if next.is_finite() {
+        next
+    } else if previous.is_finite() {
+        previous
+    } else {
+        MotorTorque::ZERO
+    }
+}
+
+#[inline]
+fn smooth_finite_scale(prev: PidScale, target: PidScale, alpha: f32) -> PidScale {
+    let next = prev.lerp(target, alpha);
+    if next.value().is_finite() {
+        next
+    } else if prev.value().is_finite() {
+        prev
+    } else {
+        PidScale::UNITY
+    }
+}
+
 impl LoopState {
     /// Update Float Out Boy's P/I/rate-P currents and scale state for one tick.
     #[inline]
@@ -52,7 +75,7 @@ impl LoopState {
         config: &LoopConfig,
         input: &LoopInput,
         elapsed: vescpkg_rs::VescSeconds,
-        alpha_1hz: super::EmaAlpha,
+        alpha_1hz: vescpkg_rs::Ratio,
     ) -> (Torques, Self) {
         let error = input.setpoint - input.balance_pitch;
         let increment = (error * config.ki).scaled_by(PidScale::new(720.0 * elapsed.as_seconds()));
@@ -67,6 +90,7 @@ impl LoopState {
         } else {
             integral
         };
+        let integral = finite_or_previous_torque(integral, self.pid.integral_torque);
         // pid.c applies this sample's smoothed scales to this sample's torque.
         let updated = self.with_updated_pid_state(config, input.motor_erpm, integral, alpha_1hz);
         let angle_scale = updated.pid.angle_scale(error);
@@ -94,7 +118,7 @@ impl LoopState {
         config: &LoopConfig,
         motor_erpm: ElectricalSpeed,
         integral: MotorTorque,
-        alpha: super::EmaAlpha,
+        alpha: vescpkg_rs::Ratio,
     ) -> Self {
         let unity = PidScale::new(1.0);
         let erpm = motor_erpm.rpm();
@@ -110,10 +134,26 @@ impl LoopState {
         Self {
             pid: PidState {
                 integral_torque: integral,
-                kp_brake_scale: self.pid.kp_brake_scale.lerp(brake_angle_target, alpha),
-                kp2_brake_scale: self.pid.kp2_brake_scale.lerp(brake_rate_target, alpha),
-                kp_accel_scale: self.pid.kp_accel_scale.lerp(accel_angle_target, alpha),
-                kp2_accel_scale: self.pid.kp2_accel_scale.lerp(accel_rate_target, alpha),
+                kp_brake_scale: smooth_finite_scale(
+                    self.pid.kp_brake_scale,
+                    brake_angle_target,
+                    alpha,
+                ),
+                kp2_brake_scale: smooth_finite_scale(
+                    self.pid.kp2_brake_scale,
+                    brake_rate_target,
+                    alpha,
+                ),
+                kp_accel_scale: smooth_finite_scale(
+                    self.pid.kp_accel_scale,
+                    accel_angle_target,
+                    alpha,
+                ),
+                kp2_accel_scale: smooth_finite_scale(
+                    self.pid.kp2_accel_scale,
+                    accel_rate_target,
+                    alpha,
+                ),
             },
             ..self
         }

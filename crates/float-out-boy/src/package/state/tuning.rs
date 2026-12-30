@@ -5,12 +5,78 @@ use crate::config::{
     FloatOutBoyStartupConfig as S,
 };
 use crate::package::callbacks::TuneCommand;
+use crate::protocol::FloatOutBoyMode;
 use vescpkg_rs::{CustomConfigRawField, SystemInstant};
+
+#[derive(Clone, Copy)]
+enum ScaleKind {
+    Set,
+    NzOffset,
+    SkipZero,
+}
+
+#[derive(Clone, Copy)]
+struct ScaledSpec {
+    field: CustomConfigRawField<2>,
+    idx: u8,
+    shift: u8,
+    mask: u8,
+    scale: i16,
+    offset: i16,
+    kind: ScaleKind,
+}
+
+macro_rules! scaled_specs {
+    ($($kind:ident($field:expr, $idx:expr, $shift:expr, $mask:expr, $scale:expr, $offset:expr)),* $(,)?) => {
+        [$(ScaledSpec {
+            field: $field.raw_field(),
+            idx: $idx,
+            shift: $shift,
+            mask: $mask,
+            scale: $scale,
+            offset: $offset,
+            kind: ScaleKind::$kind,
+        }),*]
+    };
+}
+
+macro_rules! full_res_rules {
+    ($($kind:ident($field:expr, $min:expr, $max:expr)),* $(,)?) => {
+        [$(FullResRule::$kind($field.raw_field(), $min, $max)),*]
+    };
+}
 
 impl FloatOutBoyConfigEditor<'_> {
     fn set_scaled(&mut self, field: CustomConfigRawField<2>, byte: u8, scale: i16, offset: i16) {
         let raw = i16::from(byte).saturating_mul(scale).saturating_add(offset);
         let _ = self.set_raw_i16(field, raw);
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn apply_scaled(&mut self, payload: &[u8], specs: &[ScaledSpec]) {
+        for &spec in specs {
+            let Some(&byte) = payload.get(usize::from(spec.idx)) else {
+                continue;
+            };
+            let value = (byte >> spec.shift) & spec.mask;
+            let offset = match spec.kind {
+                ScaleKind::Set => spec.offset,
+                ScaleKind::NzOffset => {
+                    if value == 0 {
+                        0
+                    } else {
+                        spec.offset
+                    }
+                }
+                ScaleKind::SkipZero => {
+                    if value == 0 {
+                        continue;
+                    }
+                    spec.offset
+                }
+            };
+            self.set_scaled(spec.field, value, spec.scale, offset);
+        }
     }
 
     fn set_booster(&mut self, angles: u8, current: u8, brake: bool) {
@@ -34,6 +100,92 @@ impl FloatOutBoyConfigEditor<'_> {
     }
 }
 
+const PRIMARY_RUNTIME_SPECS: [ScaledSpec; 15] = scaled_specs![
+    // mode(field, idx, shift, mask, scale, offset)
+    Set(B::KP_FIELD, 0, 0, 0x0f, 10, 150),
+    Set(B::KP2_FIELD, 0, 4, 0x0f, 10, 0),
+    NzOffset(B::KI_LIMIT_FIELD, 1, 4, 0x0f, 10, 190),
+    Set(B::TURN_TILT_STRENGTH_FIELD, 3, 4, 0x0f, 100, 0),
+    Set(B::TURN_TILT_ANGLE_LIMIT_FIELD, 4, 0, 0x03, 100, 200),
+    Set(B::TURN_TILT_START_ERPM_FIELD, 4, 2, 0x03, 500, 1_000),
+    Set(H::MAHONY_KP_FIELD, 4, 4, 0x0f, 1_000, 15_000),
+    NzOffset(B::ATR_STRENGTH_UP_FIELD, 5, 0, 0x0f, 100, 500),
+    NzOffset(B::ATR_STRENGTH_DOWN_FIELD, 5, 4, 0x0f, 100, 500),
+    Set(B::ATR_ANGLE_LIMIT_FIELD, 7, 0, 0x0f, 100, 500),
+    Set(B::ATR_TRANSITION_BOOST_FIELD, 8, 4, 0x0f, 200, 1_000),
+    Set(B::ATR_AMPS_ACCEL_RATIO_FIELD, 9, 0, 0x0f, 100, 500),
+    Set(B::ATR_AMPS_DECEL_RATIO_FIELD, 9, 4, 0x0f, 100, 500),
+    Set(B::BRAKE_TILT_STRENGTH_FIELD, 10, 0, 0x0f, 100, 0),
+    Set(B::BRAKE_TILT_LINGERING_FIELD, 10, 4, 0x0f, 1_000, 0),
+];
+
+const ATR_FILTER_LIMIT_SPECS: [ScaledSpec; 2] = scaled_specs![
+    Set(B::ATR_FILTER_ON_SPEED_LIMIT_FIELD, 7, 4, 0x03, 100, 300),
+    Set(B::ATR_FILTER_OFF_SPEED_LIMIT_FIELD, 7, 6, 0x03, 100, 200),
+];
+
+const TORQUE_RUNTIME_SPECS: [ScaledSpec; 7] = scaled_specs![
+    Set(B::ATR_THRESHOLD_UP_FIELD, 12, 0, 0x0f, 50, 0),
+    Set(B::ATR_THRESHOLD_DOWN_FIELD, 12, 4, 0x0f, 50, 0),
+    Set(B::TORQUE_TILT_STRENGTH_FIELD, 13, 0, 0x0f, 30, 0),
+    Set(B::TORQUE_TILT_REGEN_STRENGTH_FIELD, 13, 4, 0x0f, 30, 0),
+    Set(B::TORQUE_TILT_ANGLE_LIMIT_FIELD, 14, 0, 0x0f, 50, 0),
+    Set(B::TORQUE_TILT_START_CURRENT_FIELD, 14, 4, 0x0f, 100, 1_500),
+    Set(
+        B::TORQUE_TILT_FILTER_OFF_SPEED_LIMIT_FIELD,
+        15,
+        4,
+        0x0f,
+        100,
+        300
+    ),
+];
+
+const BRAKE_RUNTIME_SPECS: [ScaledSpec; 2] = scaled_specs![
+    Set(B::KP_BRAKE_FIELD, 16, 0, 0x0f, 10, 10),
+    Set(B::KP2_BRAKE_FIELD, 16, 4, 0x0f, 10, 0),
+];
+
+const EXTENDED_RUNTIME_SPECS: [ScaledSpec; 2] = scaled_specs![
+    SkipZero(H::MAHONY_KP_ROLL_FIELD, 17, 0, 0x0f, 1_000, 10_000),
+    SkipZero(B::TURN_TILT_START_ANGLE_FIELD, 17, 4, 0x0f, 100, 0),
+];
+
+const ATR_SPEED_OVERRIDE_SPECS: [ScaledSpec; 2] = scaled_specs![
+    Set(B::ATR_FILTER_ON_SPEED_LIMIT_FIELD, 18, 0, 0x0f, 200, 0),
+    Set(B::ATR_FILTER_OFF_SPEED_LIMIT_FIELD, 18, 4, 0x0f, 200, 0),
+];
+
+const TILT_SPECS: [ScaledSpec; 3] = scaled_specs![
+    Set(C::DUTY_PUSHBACK_ANGLE_FIELD, 3, 0, 0xff, 10, 0),
+    Set(C::DUTY_PUSHBACK_SPEED_FIELD, 4, 0, 0xff, 10, 0),
+    SkipZero(C::TILTBACK_RETURN_SPEED_FIELD, 1, 0, 0xff, 10, 0),
+];
+
+const OTHER_FLAG_FIELDS: [(CustomConfigRawField<1>, u8); 7] = [
+    (C::BEEPER_ENABLED_FIELD.raw_field(), 0x02),
+    (F::REVERSESTOP_FIELD.raw_field(), 0x04),
+    (F::DUAL_SWITCH_FIELD.raw_field(), 0x08),
+    (F::DARKRIDE_FIELD.raw_field(), 0x10),
+    (S::DIRTY_LANDINGS_FIELD.raw_field(), 0x20),
+    (S::SIMPLESTART_FIELD.raw_field(), 0x40),
+    (S::PUSHSTART_FIELD.raw_field(), 0x80),
+];
+
+const OTHER_SPECS: [ScaledSpec; 4] = scaled_specs![
+    Set(S::SPEED_FIELD, 1, 0, 0xff, 100, 0),
+    Set(S::PITCH_TOLERANCE_FIELD, 2, 0, 0xff, 10, 0),
+    Set(S::ROLL_TOLERANCE_FIELD, 3, 0, 0xff, 100, 0),
+    Set(M::BRAKE_CURRENT_FIELD, 4, 0, 0xff, 50, 0),
+];
+
+const OTHER_TILTBACK_SPECS: [ScaledSpec; 4] = scaled_specs![
+    Set(C::TILTBACK_CONSTANT_ERPM_FIELD, 8, 0, 0xff, 100, 0),
+    Set(C::TILTBACK_VARIABLE_RATE_FIELD, 9, 0, 0xff, 10, 0),
+    Set(C::TILTBACK_VARIABLE_ERPM_FIELD, 11, 0, 0xff, 100, 0),
+    SkipZero(C::NOSE_ANGLING_SPEED_FIELD, 7, 0, 0xff, 10, 0),
+];
+
 const SMOOTHING_FIELDS: [CustomConfigRawField<2>; 7] = [
     B::ATR_FILTER_TIME_CONSTANT_FIELD.raw_field(),
     B::ATR_FILTER_ON_SPEED_TIME_CONSTANT_FIELD.raw_field(),
@@ -51,49 +203,37 @@ const FULL_RES_RUNTIME_TUNE_LEN: usize =
 
 #[derive(Clone, Copy)]
 enum FullResRule {
-    I16 {
-        field: CustomConfigRawField<2>,
-        min: i16,
-        max: i16,
-    },
-    U16 {
-        field: CustomConfigRawField<2>,
-        min: u16,
-        max: u16,
-    },
-    U8FromU16 {
-        field: CustomConfigRawField<1>,
-        min: u8,
-        max: u8,
-    },
+    I16(CustomConfigRawField<2>, i16, i16),
+    U16(CustomConfigRawField<2>, u16, u16),
+    U8(CustomConfigRawField<1>, u8, u8),
 }
 
 impl FullResRule {
     const fn i16(field: CustomConfigRawField<2>, min: i16, max: i16) -> Self {
         assert!(min <= max);
-        Self::I16 { field, min, max }
+        Self::I16(field, min, max)
     }
 
     const fn u16(field: CustomConfigRawField<2>, min: u16, max: u16) -> Self {
         assert!(min <= max);
-        Self::U16 { field, min, max }
+        Self::U16(field, min, max)
     }
 
-    const fn u8_from_u16(field: CustomConfigRawField<1>, min: u8, max: u8) -> Self {
+    const fn u8(field: CustomConfigRawField<1>, min: u8, max: u8) -> Self {
         assert!(min <= max);
-        Self::U8FromU16 { field, min, max }
+        Self::U8(field, min, max)
     }
 
     fn apply(self, config: &mut FloatOutBoyConfigEditor<'_>, raw: [u8; 2]) {
         // Bounds are checked in the constant table. Ord::clamp adds a panic path on ARM.
         match self {
-            Self::I16 { field, min, max } => {
+            Self::I16(field, min, max) => {
                 let _ = config.set_raw_i16(field, i16::from_be_bytes(raw).max(min).min(max));
             }
-            Self::U16 { field, min, max } => {
+            Self::U16(field, min, max) => {
                 let _ = config.set_raw_u16(field, u16::from_be_bytes(raw).max(min).min(max));
             }
-            Self::U8FromU16 { field, min, max } => {
+            Self::U8(field, min, max) => {
                 let byte = u16::from_be_bytes(raw)
                     .max(u16::from(min))
                     .min(u16::from(max))
@@ -104,281 +244,99 @@ impl FullResRule {
     }
 }
 
-const FULL_RES_RUNTIME_RULES: [FullResRule; FULL_RES_RUNTIME_TUNE_FIELD_COUNT] = [
-    FullResRule::i16(B::KP_FIELD.raw_field(), 0, 600),
-    FullResRule::i16(B::KP2_FIELD.raw_field(), 0, 300),
-    FullResRule::i16(B::KI_FIELD.raw_field(), 0, 30_000),
-    FullResRule::i16(B::KI_LIMIT_FIELD.raw_field(), 0, 5_000),
-    FullResRule::i16(H::MAHONY_KP_FIELD.raw_field(), 2_000, 30_000),
-    FullResRule::i16(H::MAHONY_KP_ROLL_FIELD.raw_field(), 0, 30_000),
-    FullResRule::i16(B::KP_BRAKE_FIELD.raw_field(), 20, 300),
-    FullResRule::i16(B::KP2_BRAKE_FIELD.raw_field(), 0, 300),
-    FullResRule::i16(B::TORQUE_TILT_STRENGTH_FIELD.raw_field(), 0, 1_000),
-    FullResRule::i16(B::TORQUE_TILT_REGEN_STRENGTH_FIELD.raw_field(), 0, 1_000),
-    FullResRule::i16(B::TORQUE_TILT_START_CURRENT_FIELD.raw_field(), 0, 10_000),
-    FullResRule::i16(B::TORQUE_TILT_ANGLE_LIMIT_FIELD.raw_field(), 0, 3_000),
-    FullResRule::i16(
-        B::TORQUE_TILT_FILTER_ON_SPEED_LIMIT_FIELD.raw_field(),
-        0,
-        10_000,
-    ),
-    FullResRule::i16(
-        B::TORQUE_TILT_FILTER_OFF_SPEED_LIMIT_FIELD.raw_field(),
-        0,
-        10_000,
-    ),
-    FullResRule::i16(B::TURN_TILT_STRENGTH_FIELD.raw_field(), -3_000, 3_000),
-    FullResRule::i16(B::TURN_TILT_ANGLE_LIMIT_FIELD.raw_field(), 0, 3_000),
-    FullResRule::u16(B::TURN_TILT_START_ERPM_FIELD.raw_field(), 100, 10_000),
-    FullResRule::u16(B::TURN_TILT_ERPM_BOOST_RAW_FIELD.raw_field(), 0, 10_000),
-    FullResRule::u16(
-        B::TURN_TILT_START_ERPM_BOOST_END_FIELD.raw_field(),
-        100,
-        50_000,
-    ),
-    FullResRule::u8_from_u16(B::TURN_TILT_YAW_AGGREGATE_FIELD.raw_field(), 50, 180),
-    FullResRule::i16(B::TURN_TILT_START_ANGLE_FIELD.raw_field(), 0, 4_500),
-    FullResRule::i16(B::ATR_STRENGTH_UP_FIELD.raw_field(), 0, 3_500),
-    FullResRule::i16(B::ATR_STRENGTH_DOWN_FIELD.raw_field(), 0, 3_500),
-    FullResRule::i16(B::ATR_THRESHOLD_UP_FIELD.raw_field(), 0, 500),
-    FullResRule::i16(B::ATR_THRESHOLD_DOWN_FIELD.raw_field(), 0, 500),
-    FullResRule::i16(B::ATR_SPEED_BOOST_FIELD.raw_field(), -10_000, 10_000),
-    FullResRule::i16(B::ATR_ANGLE_LIMIT_FIELD.raw_field(), 0, 3_000),
-    FullResRule::i16(B::ATR_FILTER_ON_SPEED_LIMIT_FIELD.raw_field(), 0, 10_000),
-    FullResRule::i16(B::ATR_FILTER_OFF_SPEED_LIMIT_FIELD.raw_field(), 0, 10_000),
-    FullResRule::i16(B::ATR_TRANSITION_BOOST_FIELD.raw_field(), 1_000, 4_000),
-    FullResRule::i16(B::ATR_AMPS_ACCEL_RATIO_FIELD.raw_field(), 500, 3_000),
-    FullResRule::i16(B::ATR_AMPS_DECEL_RATIO_FIELD.raw_field(), 400, 3_000),
-    FullResRule::i16(B::BRAKE_TILT_STRENGTH_FIELD.raw_field(), 0, 2_000),
-    FullResRule::i16(B::BRAKE_TILT_LINGERING_FIELD.raw_field(), 1_000, 5_000),
+const FULL_RES_RUNTIME_RULES: [FullResRule; FULL_RES_RUNTIME_TUNE_FIELD_COUNT] = full_res_rules![
+    i16(B::KP_FIELD, 0, 600),
+    i16(B::KP2_FIELD, 0, 300),
+    i16(B::KI_FIELD, 0, 30_000),
+    i16(B::KI_LIMIT_FIELD, 0, 5_000),
+    i16(H::MAHONY_KP_FIELD, 2_000, 30_000),
+    i16(H::MAHONY_KP_ROLL_FIELD, 0, 30_000),
+    i16(B::KP_BRAKE_FIELD, 20, 300),
+    i16(B::KP2_BRAKE_FIELD, 0, 300),
+    i16(B::TORQUE_TILT_STRENGTH_FIELD, 0, 1_000),
+    i16(B::TORQUE_TILT_REGEN_STRENGTH_FIELD, 0, 1_000),
+    i16(B::TORQUE_TILT_START_CURRENT_FIELD, 0, 10_000),
+    i16(B::TORQUE_TILT_ANGLE_LIMIT_FIELD, 0, 3_000),
+    i16(B::TORQUE_TILT_FILTER_ON_SPEED_LIMIT_FIELD, 0, 10_000),
+    i16(B::TORQUE_TILT_FILTER_OFF_SPEED_LIMIT_FIELD, 0, 10_000),
+    i16(B::TURN_TILT_STRENGTH_FIELD, -3_000, 3_000),
+    i16(B::TURN_TILT_ANGLE_LIMIT_FIELD, 0, 3_000),
+    u16(B::TURN_TILT_START_ERPM_FIELD, 100, 10_000),
+    u16(B::TURN_TILT_ERPM_BOOST_RAW_FIELD, 0, 10_000),
+    u16(B::TURN_TILT_START_ERPM_BOOST_END_FIELD, 100, 50_000),
+    u8(B::TURN_TILT_YAW_AGGREGATE_FIELD, 50, 180),
+    i16(B::TURN_TILT_START_ANGLE_FIELD, 0, 4_500),
+    i16(B::ATR_STRENGTH_UP_FIELD, 0, 3_500),
+    i16(B::ATR_STRENGTH_DOWN_FIELD, 0, 3_500),
+    i16(B::ATR_THRESHOLD_UP_FIELD, 0, 500),
+    i16(B::ATR_THRESHOLD_DOWN_FIELD, 0, 500),
+    i16(B::ATR_SPEED_BOOST_FIELD, -10_000, 10_000),
+    i16(B::ATR_ANGLE_LIMIT_FIELD, 0, 3_000),
+    i16(B::ATR_FILTER_ON_SPEED_LIMIT_FIELD, 0, 10_000),
+    i16(B::ATR_FILTER_OFF_SPEED_LIMIT_FIELD, 0, 10_000),
+    i16(B::ATR_TRANSITION_BOOST_FIELD, 1_000, 4_000),
+    i16(B::ATR_AMPS_ACCEL_RATIO_FIELD, 500, 3_000),
+    i16(B::ATR_AMPS_DECEL_RATIO_FIELD, 400, 3_000),
+    i16(B::BRAKE_TILT_STRENGTH_FIELD, 0, 2_000),
+    i16(B::BRAKE_TILT_LINGERING_FIELD, 1_000, 5_000),
 ];
 
-fn edit_primary_runtime_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) {
-    let Some((&[gains, integral, angles, current, turn], rest)) = payload.split_first_chunk::<5>()
-    else {
-        return;
-    };
-    let Some(&atr) = rest.first_chunk::<7>() else {
-        return;
-    };
-    config.set_scaled(B::KP_FIELD.raw_field(), gains & 0x0f, 10, 150);
-    config.set_scaled(B::KP2_FIELD.raw_field(), gains >> 4, 10, 0);
-    let limit = integral >> 4;
-    config.set_scaled(
-        B::KI_LIMIT_FIELD.raw_field(),
-        limit,
-        10,
-        if limit == 0 { 0 } else { 190 },
-    );
-    let ki = integral & 0x0f;
-    config.set_scaled(
-        B::KI_FIELD.raw_field(),
-        ki.saturating_sub(1),
-        1_000,
-        if ki == 1 { 500 } else { 0 },
-    );
-    config.set_booster(angles, current, false);
-    config.set_scaled(
-        B::TURN_TILT_STRENGTH_FIELD.raw_field(),
-        current >> 4,
-        100,
-        0,
-    );
-    config.set_scaled(
-        B::TURN_TILT_ANGLE_LIMIT_FIELD.raw_field(),
-        turn & 0x03,
-        100,
-        200,
-    );
-    config.set_scaled(
-        B::TURN_TILT_START_ERPM_FIELD.raw_field(),
-        (turn & 0x0f) >> 2,
-        500,
-        1_000,
-    );
-    config.set_scaled(H::MAHONY_KP_FIELD.raw_field(), turn >> 4, 1_000, 15_000);
-    edit_atr_tune(config, atr);
-}
-
-#[expect(
-    clippy::verbose_bit_mask,
-    reason = "Keep the protocol's low-nibble sign test explicit."
-)]
-fn edit_atr_tune(
-    config: &mut FloatOutBoyConfigEditor<'_>,
-    [atr, boost, filters, transition, ratios, brake, _]: [u8; 7],
-) {
-    for (field, value) in [
-        (B::ATR_STRENGTH_UP_FIELD.raw_field(), atr & 0x0f),
-        (B::ATR_STRENGTH_DOWN_FIELD.raw_field(), atr >> 4),
-    ] {
-        config.set_scaled(field, value, 100, if value == 0 { 0 } else { 500 });
-    }
-    let scale = if boost & 0x0f == 0 { 500 } else { -500 };
-    config.set_scaled(B::ATR_SPEED_BOOST_FIELD.raw_field(), boost >> 4, scale, 0);
-    config.set_scaled(
-        B::ATR_ANGLE_LIMIT_FIELD.raw_field(),
-        filters & 0x0f,
-        100,
-        500,
-    );
-    if filters >> 4 != 0 {
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn edit_runtime_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) {
+    if let Some(head) = payload.first_chunk::<12>() {
+        config.apply_scaled(head, &PRIMARY_RUNTIME_SPECS);
+        config.set_booster(head[2], head[3], false);
+        let ki = head[1] & 0x0f;
         config.set_scaled(
-            B::ATR_FILTER_ON_SPEED_LIMIT_FIELD.raw_field(),
-            (filters >> 4) & 0x03,
-            100,
-            300,
-        );
-        config.set_scaled(
-            B::ATR_FILTER_OFF_SPEED_LIMIT_FIELD.raw_field(),
-            filters >> 6,
-            100,
-            200,
-        );
-    }
-    config.set_scaled(
-        B::ATR_TRANSITION_BOOST_FIELD.raw_field(),
-        transition >> 4,
-        200,
-        1_000,
-    );
-    config.set_scaled(
-        B::ATR_AMPS_ACCEL_RATIO_FIELD.raw_field(),
-        ratios & 0x0f,
-        100,
-        500,
-    );
-    config.set_scaled(
-        B::ATR_AMPS_DECEL_RATIO_FIELD.raw_field(),
-        ratios >> 4,
-        100,
-        500,
-    );
-    config.set_scaled(
-        B::BRAKE_TILT_STRENGTH_FIELD.raw_field(),
-        brake & 0x0f,
-        100,
-        0,
-    );
-    config.set_scaled(
-        B::BRAKE_TILT_LINGERING_FIELD.raw_field(),
-        brake >> 4,
-        1_000,
-        0,
-    );
-}
-
-fn edit_torque_runtime_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) {
-    let Some([thresholds, strengths, limits, on_off]) = payload.get(12..16) else {
-        return;
-    };
-    config.set_scaled(
-        B::ATR_THRESHOLD_UP_FIELD.raw_field(),
-        thresholds & 0x0f,
-        50,
-        0,
-    );
-    config.set_scaled(
-        B::ATR_THRESHOLD_DOWN_FIELD.raw_field(),
-        thresholds >> 4,
-        50,
-        0,
-    );
-    config.set_scaled(
-        B::TORQUE_TILT_STRENGTH_FIELD.raw_field(),
-        strengths & 0x0f,
-        30,
-        0,
-    );
-    config.set_scaled(
-        B::TORQUE_TILT_REGEN_STRENGTH_FIELD.raw_field(),
-        strengths >> 4,
-        30,
-        0,
-    );
-    config.set_scaled(
-        B::TORQUE_TILT_ANGLE_LIMIT_FIELD.raw_field(),
-        limits & 0x0f,
-        50,
-        0,
-    );
-    config.set_scaled(
-        B::TORQUE_TILT_START_CURRENT_FIELD.raw_field(),
-        limits >> 4,
-        100,
-        1_500,
-    );
-    config.set_scaled(
-        B::TORQUE_TILT_FILTER_OFF_SPEED_LIMIT_FIELD.raw_field(),
-        on_off >> 4,
-        100,
-        300,
-    );
-    let (mul, add) = if payload.len() >= 19 {
-        (100, 300)
-    } else {
-        (50, 0)
-    };
-    config.set_scaled(
-        B::TORQUE_TILT_FILTER_ON_SPEED_LIMIT_FIELD.raw_field(),
-        on_off & 0x0f,
-        mul,
-        add,
-    );
-}
-
-fn edit_extended_runtime_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) {
-    let Some([orientation, atr_speeds]) = payload.get(17..19) else {
-        return;
-    };
-    let roll_gain = orientation & 0x0f;
-    if roll_gain > 0 {
-        config.set_scaled(
-            H::MAHONY_KP_ROLL_FIELD.raw_field(),
-            roll_gain,
+            B::KI_FIELD.raw_field(),
+            ki.saturating_sub(1),
             1_000,
-            10_000,
+            if ki == 1 { 500 } else { 0 },
         );
-    }
-    let turn_start_angle = orientation >> 4;
-    if turn_start_angle > 0 {
-        config.set_scaled(
-            B::TURN_TILT_START_ANGLE_FIELD.raw_field(),
-            turn_start_angle,
-            100,
-            0,
-        );
-    }
-    let atr_on = atr_speeds & 0x0f;
-    let atr_off = atr_speeds >> 4;
-    if atr_on > 0 && atr_off > 0 {
-        config.set_scaled(
-            B::ATR_FILTER_ON_SPEED_LIMIT_FIELD.raw_field(),
-            atr_on,
-            200,
-            0,
-        );
-        config.set_scaled(
-            B::ATR_FILTER_OFF_SPEED_LIMIT_FIELD.raw_field(),
-            atr_off,
-            200,
-            0,
-        );
-    }
-    if let Some(smoothing) = payload.get(19..26) {
-        for (raw, field) in smoothing.iter().zip(SMOOTHING_FIELDS) {
-            config.set_scaled(field, (*raw).max(1), 10, 0);
+        let boost = head[6];
+        // Low nibble == 0 selects a positive boost scale.
+        let scale = if boost.trailing_zeros() >= 4 {
+            500
+        } else {
+            -500
+        };
+        config.set_scaled(B::ATR_SPEED_BOOST_FIELD.raw_field(), boost >> 4, scale, 0);
+        if head[7] >> 4 != 0 {
+            config.apply_scaled(head, &ATR_FILTER_LIMIT_SPECS);
         }
     }
-}
-
-fn edit_brake_runtime_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) {
-    if let Some(&byte) = payload.get(16) {
-        config.set_scaled(B::KP_BRAKE_FIELD.raw_field(), byte & 0x0f, 10, 10);
-        config.set_scaled(B::KP2_BRAKE_FIELD.raw_field(), byte >> 4, 10, 0);
+    if let Some(on_off) = payload.get(15).copied() {
+        config.apply_scaled(payload, &TORQUE_RUNTIME_SPECS);
+        let (mul, add) = if payload.len() >= 19 {
+            (100, 300)
+        } else {
+            (50, 0)
+        };
+        config.set_scaled(
+            B::TORQUE_TILT_FILTER_ON_SPEED_LIMIT_FIELD.raw_field(),
+            on_off & 0x0f,
+            mul,
+            add,
+        );
     }
+    if payload.get(16).is_some() {
+        config.apply_scaled(payload, &BRAKE_RUNTIME_SPECS);
+    }
+    if let Some(&[_, atr_speeds]) = payload.get(17..19) {
+        config.apply_scaled(payload, &EXTENDED_RUNTIME_SPECS);
+        if atr_speeds & 0x0f > 0 && atr_speeds >> 4 > 0 {
+            config.apply_scaled(payload, &ATR_SPEED_OVERRIDE_SPECS);
+        }
+        if let Some(smoothing) = payload.get(19..26) {
+            for (&raw, field) in smoothing.iter().zip(SMOOTHING_FIELDS) {
+                config.set_scaled(field, raw.max(1), 10, 0);
+            }
+        }
+    }
+    edit_full_res_runtime_tune(config, payload);
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn edit_full_res_runtime_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) {
     let Some(full_res) = payload.get(FULL_RES_RUNTIME_TUNE_OFFSET..FULL_RES_RUNTIME_TUNE_LEN)
     else {
@@ -393,115 +351,46 @@ fn edit_full_res_runtime_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload:
 }
 
 fn edit_tilt_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) -> bool {
-    let [
-        flags,
-        return_speed,
-        duty_threshold,
-        duty_angle,
-        duty_speed,
-        optional @ ..,
-    ] = payload
-    else {
+    let Some((&core, optional)) = payload.split_first_chunk::<5>() else {
         return false;
     };
-
     let _ = config.set_raw_u8(
         C::DUTY_BEEP_ENABLED_FIELD.raw_field(),
-        u8::from(flags & 0x01 != 0),
+        u8::from(core[0] & 0x01 != 0),
     );
     config.set_scaled(
         C::DUTY_PUSHBACK_THRESHOLD_FIELD.raw_field(),
-        (*duty_threshold).min(100),
+        core[2].min(100),
         10,
         0,
     );
-    config.set_scaled(C::DUTY_PUSHBACK_ANGLE_FIELD.raw_field(), *duty_angle, 10, 0);
-    config.set_scaled(C::DUTY_PUSHBACK_SPEED_FIELD.raw_field(), *duty_speed, 10, 0);
-    if *return_speed != 0 {
-        config.set_scaled(
-            C::TILTBACK_RETURN_SPEED_FIELD.raw_field(),
-            *return_speed,
-            10,
-            0,
-        );
-    }
-    if let Some(speed_pushback) = optional.first() {
+    config.apply_scaled(&core, &TILT_SPECS);
+    if let Some(&speed_pushback) = optional.first() {
         let _ = config.set_raw_u8(
             C::SPEED_PUSHBACK_THRESHOLD_FIELD.raw_field(),
-            *speed_pushback,
+            speed_pushback,
         );
     }
     true
 }
 
 fn edit_other_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) -> bool {
-    let [
-        flags,
-        speed,
-        pitch_tolerance,
-        roll_tolerance,
-        brake_current,
-        click_current,
-        tilt_constant,
-        nose_speed,
-        tiltback_erpm,
-        variable_rate,
-        variable_max,
-        variable_erpm,
-        optional_input @ ..,
-    ] = payload
-    else {
+    let Some((&core, optional_input)) = payload.split_first_chunk::<12>() else {
         return false;
     };
-
-    for (field, mask) in [
-        (C::BEEPER_ENABLED_FIELD.raw_field(), 0x02),
-        (F::REVERSESTOP_FIELD.raw_field(), 0x04),
-        (F::DUAL_SWITCH_FIELD.raw_field(), 0x08),
-        (F::DARKRIDE_FIELD.raw_field(), 0x10),
-        (S::DIRTY_LANDINGS_FIELD.raw_field(), 0x20),
-        (S::SIMPLESTART_FIELD.raw_field(), 0x40),
-        (S::PUSHSTART_FIELD.raw_field(), 0x80),
-    ] {
-        let _ = config.set_raw_u8(field, u8::from(*flags & mask != 0));
+    for (field, mask) in OTHER_FLAG_FIELDS {
+        let _ = config.set_raw_u8(field, u8::from(core[0] & mask != 0));
     }
-    config.set_scaled(S::SPEED_FIELD.raw_field(), *speed, 100, 0);
-    config.set_scaled(
-        S::PITCH_TOLERANCE_FIELD.raw_field(),
-        *pitch_tolerance,
-        10,
-        0,
-    );
-    config.set_scaled(S::ROLL_TOLERANCE_FIELD.raw_field(), *roll_tolerance, 100, 0);
-    config.set_scaled(M::BRAKE_CURRENT_FIELD.raw_field(), *brake_current, 50, 0);
-    let _ = config.set_raw_u8(S::CLICK_CURRENT_FIELD.raw_field(), *click_current);
+    config.apply_scaled(&core, &OTHER_SPECS);
+    let _ = config.set_raw_u8(S::CLICK_CURRENT_FIELD.raw_field(), core[5]);
 
-    if (80..=120).contains(tilt_constant) {
+    if (80..=120).contains(&core[6]) {
         let _ = config.set_raw_i16(
             C::TILTBACK_CONSTANT_ANGLE_FIELD.raw_field(),
-            i16::from(*tilt_constant)
-                .saturating_sub(100)
-                .saturating_mul(500),
+            i16::from(core[6]).saturating_sub(100).saturating_mul(500),
         );
-        config.set_scaled(
-            C::TILTBACK_CONSTANT_ERPM_FIELD.raw_field(),
-            *tiltback_erpm,
-            100,
-            0,
-        );
-        config.set_scaled(
-            C::TILTBACK_VARIABLE_RATE_FIELD.raw_field(),
-            *variable_rate,
-            10,
-            0,
-        );
-        config.set_scaled(
-            C::TILTBACK_VARIABLE_ERPM_FIELD.raw_field(),
-            *variable_erpm,
-            100,
-            0,
-        );
-        let maximum = (*variable_max).min(200);
+        config.apply_scaled(&core, &OTHER_TILTBACK_SPECS);
+        let maximum = core[10].min(200);
         let (max_value, max_mul) = if maximum > 100 {
             (maximum.saturating_sub(100), -10)
         } else {
@@ -513,9 +402,6 @@ fn edit_other_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) -> 
             max_mul,
             0,
         );
-        if *nose_speed != 0 {
-            config.set_scaled(C::NOSE_ANGLING_SPEED_FIELD.raw_field(), *nose_speed, 10, 0);
-        }
     }
 
     edit_input_tune(config, optional_input);
@@ -562,6 +448,17 @@ fn edit_booster_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) -
     true
 }
 
+fn runtime_tune_zeroes_kp(payload: &[u8]) -> bool {
+    if let Some(full_res) = payload.get(FULL_RES_RUNTIME_TUNE_OFFSET..FULL_RES_RUNTIME_TUNE_LEN)
+        && let Some(&[kp, kp2]) = full_res.as_chunks::<2>().0.first_chunk::<2>()
+    {
+        return i16::from_be_bytes(kp) <= 0 || i16::from_be_bytes(kp2) <= 0;
+    }
+    payload
+        .first_chunk::<12>()
+        .is_some_and(|chunk| chunk[0] >> 4 == 0)
+}
+
 impl FloatOutBoyPackageState {
     pub(in crate::package) fn apply_tune_config(
         &mut self,
@@ -569,18 +466,24 @@ impl FloatOutBoyPackageState {
         payload: &[u8],
         now: SystemInstant,
     ) -> bool {
+        if self.all_data_payloads.ride_state().mode() != FloatOutBoyMode::Normal {
+            return false;
+        }
+        let running = self.is_running();
         let brake_tune = match command {
             TuneCommand::Defaults => {
+                if running {
+                    return false;
+                }
                 self.serialized_config.reset_tune_defaults_in_place();
                 true
             }
             TuneCommand::Runtime => {
+                if running && runtime_tune_zeroes_kp(payload) {
+                    return false;
+                }
                 let mut editor = self.serialized_config.editor();
-                edit_primary_runtime_tune(&mut editor, payload);
-                edit_torque_runtime_tune(&mut editor, payload);
-                edit_brake_runtime_tune(&mut editor, payload);
-                edit_extended_runtime_tune(&mut editor, payload);
-                edit_full_res_runtime_tune(&mut editor, payload);
+                edit_runtime_tune(&mut editor, payload);
                 payload.get(16).is_some()
             }
             TuneCommand::Tilt => {
@@ -589,6 +492,7 @@ impl FloatOutBoyPackageState {
                     return false;
                 }
                 self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
+                self.active_config_dirty = true;
                 return true;
             }
             TuneCommand::Other => {
@@ -599,6 +503,7 @@ impl FloatOutBoyPackageState {
                 self.beeper
                     .set_enabled(self.serialized_config.beeper_enabled());
                 self.refresh_idle_epoch(now);
+                self.active_config_dirty = true;
                 return true;
             }
             TuneCommand::Booster => {
@@ -608,6 +513,7 @@ impl FloatOutBoyPackageState {
                 }
                 self.refresh_runtime_balance_loop_config();
                 self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
+                self.active_config_dirty = true;
                 return true;
             }
         };

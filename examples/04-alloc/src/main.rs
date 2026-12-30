@@ -30,37 +30,52 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use vescpkg_rs::AppDataReplyBuffer;
 use vescpkg_rs::prelude::*;
 
 struct AllocPackage;
 struct AllocAppData;
 
 impl VescPackage for AllocPackage {
-    type State = ();
+    type Shared = ();
+    type Imu = ();
+    type AppData = AllocAppData;
+    type AppDataReply = AppDataReplyBuffer;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(start: PackageStart<'_>) -> Result<StatefulPackageStart<'_, ()>, PackageStartError> {
-        let mut started = start.install_stateless()?;
-        started.register_app_data::<AllocAppData>()?;
-        Ok(started)
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(());
+        payload.write_app_data(AllocAppData);
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
-vescpkg_rs::vesc_package!(AllocPackage, app_data = AllocAppData);
+vescpkg_rs::vesc_package!(AllocPackage);
 
-impl AppDataHandler for AllocAppData {
-    type State = ();
-
+impl AppDataHandler<()> for AllocAppData {
     fn handle(
-        _context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        _shared: &(),
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
     ) {
         let bytes = packet.as_bytes();
         if bytes.is_empty() {
             return;
         }
         let reversed = reverse_on_heap(bytes);
-        let _ = reply.write(&reversed);
+        let _ = reply.write_bytes(&reversed);
     }
 }
 
@@ -73,6 +88,7 @@ fn reverse_on_heap(bytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::AllocPackage;
+    use vescpkg_rs::PackageStopDisposition;
     use vescpkg_rs::testing::FirmwareTest;
 
     #[test]
@@ -85,6 +101,6 @@ mod tests {
             .expect("dispatch app data");
         assert_eq!(reply.as_bytes(), Some(&[4, 3, 2, 1][..]));
         assert_eq!(pkg.dispatch_app_data(&[]).expect("empty").as_bytes(), None);
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 }

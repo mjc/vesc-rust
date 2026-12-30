@@ -1,15 +1,17 @@
 //! Host-side fake firmware bindings for unit tests in dependent crates.
 
 #![allow(clippy::cast_precision_loss)]
+#[cfg(test)]
 use core::cell::Cell;
-use core::ffi::{CStr, c_char};
+#[cfg(test)]
+use core::ffi::c_char;
 
+#[cfg(test)]
 use crate::bindings::LbmBindings;
 #[cfg(test)]
 use crate::bindings::{AppDataBindings, CustomConfigBindings, ImuReadCallbackBindings};
 #[cfg(test)]
 use crate::ffi::{CustomConfigGet, CustomConfigSet, CustomConfigXml, ImuReadCallback};
-use crate::lifecycle_core::PackageLifecycle;
 pub use crate::types::loader::LoaderInfo;
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(test)]
@@ -21,47 +23,8 @@ use vescpkg_rs_sys::AppDataHandler;
 pub fn with_firmware_effects<R>(
     operation: impl for<'effects> FnOnce(&'effects crate::FirmwareEffects) -> R,
 ) -> R {
-    crate::FirmwareEffects::with(operation)
-}
-
-/// Invoke a stateful app-data handler through its real phased callback context.
-#[must_use]
-pub fn invoke_stateful_app_data_handler<T: crate::AppDataHandler>(packet: &[u8]) -> bool {
-    crate::firmware::invoke_stateful_app_data_handler::<T>(packet)
-}
-
-/// Invoke a stateful app-data handler and count its exclusive state phases.
-#[must_use]
-pub fn invoke_stateful_app_data_handler_with_phase_count<T: crate::AppDataHandler>(
-    packet: &[u8],
-) -> Option<usize> {
-    crate::firmware::invoke_stateful_app_data_handler_with_phase_count::<T>(packet)
-}
-
-/// Invoke a stateful app-data handler, returning its state phase count and staged reply length.
-#[must_use]
-pub fn invoke_stateful_app_data_handler_with_reply<T: crate::AppDataHandler>(
-    packet: &[u8],
-    reply_out: &mut [u8],
-) -> Option<(usize, Option<usize>)> {
-    crate::firmware::invoke_stateful_app_data_handler_with_reply::<T>(packet, reply_out)
-}
-
-/// Invoke a stateful custom-config handler through its real phased callback context.
-#[must_use]
-pub fn invoke_stateful_custom_config_handler<T, const LEN: usize>(config: &[u8; LEN]) -> bool
-where
-    T: crate::StatefulCustomConfigCallback<LEN>,
-{
-    crate::firmware::invoke_stateful_custom_config_handler::<T, LEN>(config)
-}
-
-/// Invoke a stateful IMU read handler and count its exclusive state phases.
-#[must_use]
-pub fn invoke_stateful_imu_read_handler_with_phase_count<T: crate::ImuReadHandler>(
-    sample: crate::ImuReadSample,
-) -> Option<usize> {
-    crate::imu::invoke_stateful_imu_read_handler_with_phase_count::<T>(sample)
+    let effects = crate::FirmwareEffects::new_for_test();
+    operation(&effects)
 }
 
 /// Construct [`crate::FirmwareCapabilities`] from a synthetic presence mask in host tests.
@@ -70,55 +33,6 @@ pub const fn firmware_capabilities(
     presence: vescpkg_rs_sys::VescIfPresence,
 ) -> crate::FirmwareCapabilities {
     crate::FirmwareCapabilities::new(presence)
-}
-
-/// Inspect installed package state in a host test without taking `&mut PackageStateStore`.
-#[must_use]
-#[cfg(not(target_arch = "arm"))]
-pub fn with_installed_state<T: Send + 'static, R>(
-    store: &crate::PackageStateStore<T>,
-    f: impl for<'state> FnOnce(&'state T) -> R,
-) -> Option<R> {
-    store.with_expected(crate::runtime::ExpectedState::Any, f)
-}
-
-/// Return whether runtime state for `S` is currently installed in this process.
-#[must_use]
-#[cfg(not(target_arch = "arm"))]
-pub fn is_package_state_installed<S: crate::PackageRuntimeState>() -> bool {
-    S::runtime_store().is_installed()
-}
-
-#[cfg(not(target_arch = "arm"))]
-static PACKAGE_SLOT_LOCK: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-#[cfg(not(target_arch = "arm"))]
-struct PackageSlotGuard;
-
-#[cfg(not(target_arch = "arm"))]
-impl PackageSlotGuard {
-    fn acquire() -> Self {
-        while PACKAGE_SLOT_LOCK
-            .compare_exchange_weak(
-                false,
-                true,
-                core::sync::atomic::Ordering::Acquire,
-                core::sync::atomic::Ordering::Relaxed,
-            )
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        Self
-    }
-}
-
-#[cfg(not(target_arch = "arm"))]
-impl Drop for PackageSlotGuard {
-    fn drop(&mut self) {
-        PACKAGE_SLOT_LOCK.store(false, core::sync::atomic::Ordering::Release);
-    }
 }
 
 /// Fixed-capacity app-data reply captured from a host callback test.
@@ -146,29 +60,6 @@ impl TestAppDataReply {
             },
         }
     }
-    fn from_buffer(buffer: &crate::firmware::AppDataReplyBuffer) -> Self {
-        let mut bytes = [0_u8; crate::MAX_APP_DATA_PAYLOAD_LEN];
-        let len = buffer.as_bytes().map(|slice| {
-            let len = slice.len().min(crate::MAX_APP_DATA_PAYLOAD_LEN);
-            if let (Some(dst), Some(src)) = (bytes.get_mut(..len), slice.get(..len)) {
-                dst.copy_from_slice(src);
-            }
-            len
-        });
-        Self { bytes, len }
-    }
-
-    fn from_slice(slice: Option<&[u8]>) -> Self {
-        let mut bytes = [0_u8; crate::MAX_APP_DATA_PAYLOAD_LEN];
-        let len = slice.map(|slice| {
-            let len = slice.len().min(crate::MAX_APP_DATA_PAYLOAD_LEN);
-            if let (Some(dst), Some(src)) = (bytes.get_mut(..len), slice.get(..len)) {
-                dst.copy_from_slice(src);
-            }
-            len
-        });
-        Self { bytes, len }
-    }
 
     /// Borrow the staged reply bytes if the handler wrote a reply.
     #[must_use]
@@ -178,164 +69,192 @@ impl TestAppDataReply {
     }
 }
 
-/// Outcome of invoking an app-data handler in host tests.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TestAppDataOutcome {
-    state_phase_count: usize,
-    reply: TestAppDataReply,
-}
-
-impl TestAppDataOutcome {
-    /// Return how many state phases the handler entered during this invocation.
-    #[must_use]
-    pub const fn state_phase_count(&self) -> usize {
-        self.state_phase_count
-    }
-
-    /// Borrow the staged reply bytes if the handler wrote a reply.
-    #[must_use]
-    pub fn reply(&self) -> Option<&[u8]> {
-        self.reply.as_bytes()
-    }
-}
-
-/// RAII host harness for a started [`crate::VescPackage`].
+/// Host harness that owns one started [`crate::VescPackage`] payload.
 ///
-/// Serializes package-slot access across tests, exposes typed state access and
-/// callback dispatch without touching package-private statics, and runs the
-/// package stop hook automatically on drop.
-#[cfg(not(target_arch = "arm"))]
+/// The payload uses the same `FirmwareRuntimePayload<P>` layout that startup
+/// installs on hardware. Call [`Self::stop`] to run the package's real
+/// `VescPackage::stop` and free or retain that payload.
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
 pub struct TestPackage<P: crate::VescPackage> {
-    info: crate::LoaderInfo,
-    _package: core::marker::PhantomData<P>,
-    _lock: PackageSlotGuard,
+    payload: core::ptr::NonNull<crate::runtime::FirmwareRuntimePayload<P>>,
+    started: Option<crate::init::HostStartedPackage<P>>,
 }
 
-#[cfg(not(target_arch = "arm"))]
-impl<P: crate::VescPackage> TestPackage<P> {
-    /// Start `P` through its production [`crate::VescPackage::start`] entrypoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::PackageStartError`] if startup fails.
-    pub fn start() -> Result<Self, crate::PackageStartError> {
-        Self::start_with(P::start)
-    }
-
-    /// Start `P` through a custom startup closure with full RAII slot cleanup.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::PackageStartError`] if startup fails.
-    pub fn start_with(
-        start: impl FnOnce(
-            crate::PackageStart<'_>,
-        ) -> Result<
-            crate::StatefulPackageStart<'_, P::State>,
-            crate::PackageStartError,
-        >,
-    ) -> Result<Self, crate::PackageStartError> {
-        let lock = PackageSlotGuard::acquire();
-        #[cfg(all(feature = "test-support", not(test)))]
-        crate::test_ffi::clear_spawned_threads();
-        let mut info = crate::LoaderInfo::new();
-        let started = start(crate::PackageStart::from_info(&mut info))?;
-        if !started.finish_start(true) {
-            return Err(crate::PackageStartError::LoaderUnavailable);
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+impl<P: crate::VescPackage> Drop for TestPackage<P> {
+    fn drop(&mut self) {
+        if let Some(started) = self.started.take() {
+            let _ = started.stop();
         }
+    }
+}
+
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+impl<P: crate::VescPackage> TestPackage<P> {
+    /// Start `P` through its production [`crate::VescPackage`] lifecycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::PackageStartError`] if `VescPackage::init_payload` or
+    /// `VescPackage::start` rejects startup.
+    pub fn start(firmware: &FirmwareTest) -> Result<Self, crate::PackageStartError> {
+        let started = crate::init::start_host_payload::<P>(firmware.firmware())?;
         Ok(Self {
-            info,
-            _package: core::marker::PhantomData,
-            _lock: lock,
+            payload: core::ptr::NonNull::from(started.payload()),
+            started: Some(started),
         })
     }
 
-    /// Return whether `P::State` is currently installed in the runtime store.
+    fn payload(&self) -> &crate::runtime::FirmwareRuntimePayload<P> {
+        // SAFETY: `started` is taken only by `stop` or `Drop`, which end this
+        // value's lifetime, so the host payload stays live while `&self` exists.
+        unsafe { self.payload.as_ref() }
+    }
+
+    /// Borrow the package's lock-free shared state.
     #[must_use]
-    pub fn is_state_installed(&self) -> bool {
-        <P::State as crate::PackageRuntimeState>::runtime_store().is_installed()
+    pub fn shared(&self) -> &P::Shared {
+        &self.payload().shared
     }
 
-    /// Run a read-only closure against the installed package state.
-    pub fn with_state<R>(&self, f: impl for<'state> FnOnce(&'state P::State) -> R) -> Option<R> {
-        <P::State as crate::PackageRuntimeState>::runtime_store()
-            .with_expected(crate::runtime::ExpectedState::Any, f)
+    /// Deliver one IMU sample through the package's [`crate::ImuReadHandler`].
+    pub fn send_imu_sample(&self, sample: crate::ImuReadSample) {
+        let fw = crate::Firmware::new();
+        let mut lock = crate::NoSlowIo::new_for_test();
+        let payload = self.payload();
+        let _ = payload.imu.with_mut(|imu| {
+            <P::Imu as crate::ImuReadHandler<P::Shared>>::read(
+                imu,
+                &payload.shared,
+                sample,
+                &fw,
+                &mut lock,
+            );
+        });
     }
 
-    /// Run a mutable closure against the installed package state.
-    pub fn with_state_mut<R>(
-        &self,
-        f: impl for<'state> FnOnce(&'state mut P::State) -> R,
-    ) -> Option<R> {
-        <P::State as crate::PackageRuntimeState>::runtime_store()
-            .with_expected_mut(crate::runtime::ExpectedState::Any, f)
-    }
-
-    /// Run a read-only lock-free closure against the installed shared package
-    /// state while the runtime is in `Running`.
-    pub fn with_shared_state<R>(
-        &self,
-        f: impl for<'shared> FnOnce(
-            &'shared <P::State as crate::SharedPackageRuntimeState>::Shared,
-        ) -> R,
-    ) -> Option<R>
-    where
-        P::State: crate::SharedPackageRuntimeState,
-    {
-        <P::State as crate::PackageRuntimeState>::runtime_store().with_shared_state(f)
-    }
-
-    /// Invoke a production [`crate::AppDataHandler`] against the installed package state.
+    /// Deliver one app-data packet through the package's [`crate::AppDataHandler`].
+    ///
+    /// Returns the reply bytes the handler staged, if it wrote a reply.
     #[must_use]
-    pub fn app_data<H>(&self, packet: &[u8]) -> Option<TestAppDataOutcome>
-    where
-        H: crate::AppDataHandler<State = P::State>,
-    {
-        let mut reply_buf = [0_u8; crate::MAX_APP_DATA_PAYLOAD_LEN];
-        let (state_phase_count, reply_len) =
-            invoke_stateful_app_data_handler_with_reply::<H>(packet, &mut reply_buf)?;
-        let reply = TestAppDataReply::from_slice(reply_len.and_then(|len| reply_buf.get(..len)));
-        Some(TestAppDataOutcome {
-            state_phase_count,
-            reply,
-        })
+    pub fn send_app_data(&self, bytes: &[u8]) -> Option<crate::rust_alloc::vec::Vec<u8>> {
+        let fw = crate::Firmware::new();
+        let mut effects = crate::FirmwareEffects::new_for_test();
+        let payload = self.payload();
+        payload
+            .app_data
+            .with_mut(|handler, storage| {
+                let mut reply = crate::AppDataReply::new(
+                    <P::AppDataReply as crate::AppDataReplyStorage>::as_mut_slice(storage),
+                );
+                <P::AppData as crate::AppDataHandler<P::Shared>>::handle(
+                    handler,
+                    &payload.shared,
+                    crate::AppDataPacket::from_bytes(bytes),
+                    &mut reply,
+                    &fw,
+                    &mut effects,
+                );
+                reply.staged_bytes().map(<[u8]>::to_vec)
+            })
+            .flatten()
     }
 
-    /// Invoke a production [`crate::ImuReadHandler`] against the installed package state.
+    /// Read the package's custom-config bytes through its [`crate::CustomConfigHandler`].
     #[must_use]
-    pub fn imu_read<H>(&self, sample: crate::ImuReadSample) -> Option<usize>
-    where
-        H: crate::ImuReadHandler<State = P::State>,
-    {
-        invoke_stateful_imu_read_handler_with_phase_count::<H>(sample)
-    }
-
-    /// Invoke a production [`crate::StatefulCustomConfigCallback::set_config`]
-    /// against the installed package state.
-    #[must_use]
-    pub fn set_custom_config<C, const LEN: usize>(
-        &self,
-        config: &[u8; LEN],
-    ) -> Option<Result<(), C::Error>>
-    where
-        C: crate::StatefulCustomConfigCallback<LEN, State = P::State>,
-    {
-        let source = crate::PackageStateAccess::from_store(
-            <P::State as crate::PackageRuntimeState>::runtime_store(),
+    pub fn get_custom_config(&self, default: bool) -> crate::rust_alloc::vec::Vec<u8> {
+        if default {
+            return <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::default_config()
+                .to_vec();
+        }
+        let fw = crate::Firmware::new();
+        let mut lock = crate::NoSlowIo::new_for_test();
+        let mut out = crate::rust_alloc::vec![
+            0_u8;
+            <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::LEN
+        ];
+        let len = <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::write_current_config(
+            &self.payload().shared,
+            &mut out,
+            &fw,
+            &mut lock,
         );
-        let mut context = crate::StatefulCallbackContext::begin(&source)?;
-        Some(C::set_config(&mut context, crate::ConfigBytes::new(config)))
+        out.truncate(len);
+        out
     }
 
-    /// Read current custom-config bytes through [`crate::StatefulCustomConfigCallback::current_config`].
+    /// Apply custom-config bytes through the package's [`crate::CustomConfigHandler`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the handler's typed error when it rejects `bytes`.
+    pub fn set_custom_config(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(), <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::Error> {
+        let fw = crate::Firmware::new();
+        let mut effects = crate::FirmwareEffects::new_for_test();
+        <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::set_config(
+            &self.payload().shared,
+            bytes,
+            &fw,
+            &mut effects,
+        )
+    }
+
+    /// Return the package's custom-config XML description.
     #[must_use]
-    pub fn current_custom_config<C, const LEN: usize>(&self) -> Option<[u8; LEN]>
-    where
-        C: crate::StatefulCustomConfigCallback<LEN, State = P::State>,
-    {
-        self.with_state(|state| *C::current_config(state).as_bytes())
+    pub fn custom_config_xml(&self) -> crate::ConfigXml<'static> {
+        <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::config_xml()
     }
 
+    /// Call a [`crate::LbmExtension`] implementation with the package's shared state.
+    #[must_use]
+    pub fn call_extension<E: crate::LbmExtension<P::Shared>>(
+        &self,
+        args: &[crate::LispValue],
+    ) -> crate::LispValue {
+        let mut lock = crate::NoSlowIo::new_for_test();
+        <E as crate::LbmExtension<P::Shared>>::call(
+            &self.payload().shared,
+            crate::LispArgs::from_values(args),
+            &mut lock,
+        )
+    }
+
+    /// Start a seeded [`crate::Worker`] against this package's shared state.
+    ///
+    /// The harness advances one [`TestWorker::step`] at a time, so host tests
+    /// drive the same worker code firmware runs without spawning a thread.
+    #[must_use]
+    pub fn spawn_worker_harness<W: crate::Worker<P::Shared>>(
+        &self,
+        seed: W::Seed,
+    ) -> Option<TestWorker<'_, P, W>> {
+        let mut effects = crate::FirmwareEffects::new_for_test();
+        let fw = effects.firmware();
+        let shared = &self.payload().shared;
+        let worker = <W as crate::Worker<P::Shared>>::start(shared, seed, &fw, &mut effects)?;
+        Some(TestWorker {
+            worker,
+            shared,
+            fw,
+            effects,
+        })
+    }
+
+    /// Run the package's real `VescPackage::stop` and free or retain its payload.
+    #[must_use]
+    pub fn stop(mut self) -> crate::PackageStopDisposition {
+        self.started.take().map_or(
+            crate::PackageStopDisposition::Drop,
+            crate::init::HostStartedPackage::stop,
+        )
+    }
+}
+
+#[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
+impl<P: crate::VescPackage> TestPackage<P> {
     /// Dispatch through the app-data callback registered by this package.
     #[cfg(all(feature = "test-support", not(test)))]
     #[must_use]
@@ -450,59 +369,34 @@ impl<P: crate::VescPackage> TestPackage<P> {
         let result = unsafe { handler(raw_args.as_mut_ptr().cast(), arg_count) };
         Some(crate::LispValue::from_raw(vescpkg_rs_sys::LbmValue(result)))
     }
-
-    /// Construct a typed host worker only when this package spawned its adapter.
-    #[cfg(all(feature = "test-support", not(test)))]
-    #[must_use]
-    pub fn worker<W>(&self) -> Option<TestWorker<'_, W>>
-    where
-        W: crate::Worker<State = P::State> + 'static,
-    {
-        if !crate::test_ffi::claim_spawned_thread_type(core::any::TypeId::of::<
-            crate::WorkerThread<W>,
-        >()) {
-            return None;
-        }
-        let mut ctx = crate::ThreadContext::from_installed_state()?;
-        let worker = W::start(&mut ctx)?;
-        Some(TestWorker {
-            worker,
-            ctx,
-            _package: core::marker::PhantomData,
-        })
-    }
-
-    /// Explicitly stop the package and return whether its stop hook ran.
-    #[must_use]
-    pub fn stop(mut self) -> bool {
-        let stopped = self.info.stop_for_test();
-        #[cfg(all(feature = "test-support", not(test)))]
-        crate::test_ffi::clear_spawned_threads();
-        stopped
-    }
 }
 
-/// Host handle that advances one iteration of the same production worker used by firmware.
+/// Host handle that advances one iteration of a seeded [`crate::Worker`].
 #[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
-pub struct TestWorker<'a, W: crate::Worker> {
+pub struct TestWorker<'a, P: crate::VescPackage, W: crate::Worker<P::Shared>> {
     worker: W,
-    ctx: crate::ThreadContext<W::State>,
-    _package: core::marker::PhantomData<&'a ()>,
+    shared: &'a P::Shared,
+    fw: crate::Firmware,
+    effects: crate::FirmwareEffects,
 }
 
 #[cfg(all(feature = "test-support", not(test), not(target_arch = "arm")))]
-impl<W: crate::Worker> TestWorker<'_, W> {
+impl<P: crate::VescPackage, W: crate::Worker<P::Shared>> TestWorker<'_, P, W> {
     /// Return the worker's initial firmware delay.
     #[must_use]
     pub fn initial_sleep(&self) -> core::time::Duration {
-        self.worker.initial_sleep()
+        <W as crate::Worker<P::Shared>>::initial_sleep(&self.worker)
     }
 
     /// Run one bounded worker iteration.
     pub fn step(&mut self) -> Option<core::time::Duration> {
-        self.worker
-            .step(&mut self.ctx)
-            .map(|delay| delay.max(crate::thread::MIN_WORKER_SLEEP))
+        <W as crate::Worker<P::Shared>>::step(
+            &mut self.worker,
+            self.shared,
+            &self.fw,
+            &mut self.effects,
+        )
+        .map(|delay| delay.max(crate::thread::MIN_WORKER_SLEEP))
     }
 
     /// Borrow the worker-local state.
@@ -514,112 +408,6 @@ impl<W: crate::Worker> TestWorker<'_, W> {
     /// Mutably borrow the worker-local state.
     pub fn inner_mut(&mut self) -> &mut W {
         &mut self.worker
-    }
-}
-
-#[cfg(not(target_arch = "arm"))]
-impl<P: crate::VescPackage> Drop for TestPackage<P> {
-    fn drop(&mut self) {
-        let _ = self.info.stop_for_test();
-        #[cfg(all(feature = "test-support", not(test)))]
-        crate::test_ffi::clear_spawned_threads();
-    }
-}
-
-/// Host callback test harness that invokes production stateful callback
-/// handlers directly against a local `&mut S` without installing global state.
-#[cfg(not(target_arch = "arm"))]
-pub struct TestCallbackContext<'a, S: crate::PackageRuntimeState> {
-    context: crate::StatefulCallbackContext<'a, S>,
-}
-
-#[cfg(not(target_arch = "arm"))]
-impl<'a, S: crate::PackageRuntimeState> TestCallbackContext<'a, S> {
-    /// Wrap a borrowed package state for direct callback invocation.
-    #[must_use]
-    pub fn new(state: &'a mut S) -> Self {
-        Self {
-            context: crate::StatefulCallbackContext::for_test(state),
-        }
-    }
-
-    /// Wrap borrowed package state and lock-free shared state for direct callback invocation.
-    #[must_use]
-    pub fn new_with_shared(state: &'a mut S, shared: &'a S::Shared) -> Self
-    where
-        S: crate::SharedPackageRuntimeState,
-    {
-        Self {
-            context: crate::StatefulCallbackContext::for_test_with_shared(state, shared),
-        }
-    }
-
-    /// Borrow the underlying production [`crate::StatefulCallbackContext`].
-    #[must_use]
-    pub fn context_mut(&mut self) -> &mut crate::StatefulCallbackContext<'a, S> {
-        &mut self.context
-    }
-
-    /// Return how many state phases this callback context has entered.
-    #[must_use]
-    pub const fn state_phase_count(&self) -> usize {
-        self.context.state_phase_count()
-    }
-
-    /// Invoke a closure with the production callback context and a fresh reply buffer.
-    pub fn with_reply<R>(
-        &mut self,
-        operation: impl FnOnce(
-            &mut crate::StatefulCallbackContext<'a, S>,
-            &mut crate::AppDataReply<'_>,
-        ) -> R,
-    ) -> (R, TestAppDataReply) {
-        let mut buffer = crate::firmware::AppDataReplyBuffer::new();
-        let result = {
-            let mut reply = crate::AppDataReply::new(&mut buffer);
-            operation(&mut self.context, &mut reply)
-        };
-        (result, TestAppDataReply::from_buffer(&buffer))
-    }
-
-    /// Invoke a production [`crate::AppDataHandler`] directly against this state.
-    pub fn app_data<H>(&mut self, packet: &[u8]) -> TestAppDataOutcome
-    where
-        H: crate::AppDataHandler<State = S>,
-    {
-        let before = self.context.state_phase_count();
-        let ((), reply) = self.with_reply(|context, reply| {
-            H::handle(context, crate::AppDataPacket::from_bytes(packet), reply);
-        });
-        TestAppDataOutcome {
-            state_phase_count: self.context.state_phase_count().saturating_sub(before),
-            reply,
-        }
-    }
-
-    /// Invoke a production [`crate::ImuReadHandler`] directly against this state.
-    pub fn imu_read<H>(&mut self, sample: crate::ImuReadSample) -> usize
-    where
-        H: crate::ImuReadHandler<State = S>,
-    {
-        let before = self.context.state_phase_count();
-        H::read(&mut self.context, sample);
-        self.context.state_phase_count().saturating_sub(before)
-    }
-
-    /// Invoke a production [`crate::StatefulCustomConfigCallback::set_config`] directly.
-    ///
-    /// # Errors
-    ///
-    /// Returns the callback's typed error.
-    pub fn set_custom_config<C, const LEN: usize>(
-        &mut self,
-        config: &[u8; LEN],
-    ) -> Result<(), C::Error>
-    where
-        C: crate::StatefulCustomConfigCallback<LEN, State = S>,
-    {
-        C::set_config(&mut self.context, crate::ConfigBytes::new(config))
     }
 }
 
@@ -644,9 +432,10 @@ impl FirmwareTest {
         crate::audio::reset_sample_table_lease();
         crate::terminal::reset_registration();
         crate::data_recorder::reset_host_buffer();
+        crate::runtime::reset_host_slot_registry_for_test();
         Self {
             firmware: crate::Firmware::new(),
-            effects: crate::FirmwareEffects::new(),
+            effects: crate::FirmwareEffects::new_for_test(),
             _lock: lock,
         }
     }
@@ -659,32 +448,14 @@ impl FirmwareTest {
 
     /// Start a [`crate::VescPackage`] under this host firmware fixture.
     ///
-    /// The returned [`TestPackage`] stops the package automatically on drop.
-    ///
     /// # Errors
     ///
     /// Returns [`crate::PackageStartError`] if startup fails.
+    #[cfg(not(target_arch = "arm"))]
     pub fn start_package<P: crate::VescPackage>(
         &self,
     ) -> Result<TestPackage<P>, crate::PackageStartError> {
-        TestPackage::start()
-    }
-
-    /// Start a [`crate::VescPackage`] using a custom startup closure under this fixture.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::PackageStartError`] if startup fails.
-    pub fn start_package_with<P: crate::VescPackage>(
-        &self,
-        start: impl FnOnce(
-            crate::PackageStart<'_>,
-        ) -> Result<
-            crate::StatefulPackageStart<'_, P::State>,
-            crate::PackageStartError,
-        >,
-    ) -> Result<TestPackage<P>, crate::PackageStartError> {
-        TestPackage::start_with(start)
+        TestPackage::start(self)
     }
 
     /// Configure the host-backed data-recorder buffer size discovered during startup.
@@ -1647,119 +1418,18 @@ impl Default for FirmwareTest {
     }
 }
 
+#[cfg(test)]
 use vescpkg_rs_sys::ExtensionHandler;
+#[cfg(test)]
 use vescpkg_rs_sys::LbmValue;
-
-/// Install borrowed state for callback-focused host tests.
-///
-/// Returns `None` when the store already contains state.
-pub fn install_state<'a, T: Send + 'static>(
-    store: &'a crate::PackageStateStore<T>,
-    state: &'a mut T,
-) -> Option<impl Drop + 'a> {
-    struct ClearOnDrop<'a, T: Send + 'static>(&'a crate::PackageStateStore<T>);
-    impl<T: Send + 'static> Drop for ClearOnDrop<'_, T> {
-        fn drop(&mut self) {
-            self.0.clear();
-        }
-    }
-    // SAFETY: the returned guard clears the store before the borrowed state can expire.
-    unsafe { store.install(state) }.then(|| ClearOnDrop(store))
-}
-
-/// Clear package state left behind by a callback-focused host test.
-pub fn clear_state<T: Send + 'static>(store: &crate::PackageStateStore<T>) {
-    store.clear();
-}
-
-/// Build a startup context for a typed loader fixture.
-pub fn package_start(info: &mut crate::LoaderInfo) -> crate::PackageStart<'_> {
-    crate::PackageStart::from_info(info)
-}
 
 /// Run and clear the loader-owned package stop hook.
 pub fn stop_package(info: &mut crate::LoaderInfo) -> bool {
     info.stop_for_test()
 }
 
-/// Build a startup context with no loader metadata for rejection-path tests.
-#[must_use]
-pub fn package_start_without_loader() -> crate::PackageStart<'static> {
-    // SAFETY: this fixture deliberately models an absent loader with a null pointer.
-    unsafe { crate::PackageStart::from_raw(core::ptr::null_mut()) }
-}
-
-/// Semantic extension registry for downstream package tests.
-pub struct TestExtensionRegistry {
-    bindings: FakeBindings,
-}
-
-impl TestExtensionRegistry {
-    /// Create a registry that accepts extension registration.
-    #[must_use]
-    pub fn accepting() -> Self {
-        Self {
-            bindings: FakeBindings::new(),
-        }
-    }
-
-    /// Create a registry that rejects extension registration.
-    #[must_use]
-    pub fn rejecting() -> Self {
-        Self {
-            bindings: FakeBindings::rejecting(),
-        }
-    }
-
-    /// Register stateless extension descriptors through the package loader test seam.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::PackageStartError`] when registration fails.
-    pub fn register<const N: usize>(
-        &self,
-        start: &mut crate::PackageStart<'_>,
-        descriptors: [crate::ExtensionDescriptor; N],
-    ) -> Result<crate::ExtensionRegistration, crate::PackageStartError> {
-        let lifecycle = PackageLifecycle::new(&self.bindings);
-        start.register_extensions_partial_with(&lifecycle, descriptors)
-    }
-
-    /// Register stateful extension descriptors through the package loader test seam.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::PackageStartError`] when registration fails.
-    pub fn register_stateful<S: crate::PackageRuntimeState, const N: usize>(
-        &self,
-        start: &mut crate::StatefulPackageStart<'_, S>,
-        descriptors: [crate::ExtensionDescriptor<S>; N],
-    ) -> Result<crate::ExtensionRegistration, crate::PackageStartError> {
-        let lifecycle = PackageLifecycle::new(&self.bindings);
-        start.register_extensions_partial_with(&lifecycle, descriptors)
-    }
-
-    /// Number of registration calls observed.
-    #[must_use]
-    pub fn registration_count(&self) -> usize {
-        self.bindings.add_calls.get()
-    }
-
-    /// Most recently registered extension name.
-    #[must_use]
-    pub fn last_registered_name(&self) -> Option<&'static str> {
-        let pointer = self.bindings.last_name.get();
-        if pointer == 0 {
-            return None;
-        }
-
-        let pointer = core::ptr::with_exposed_provenance(pointer);
-        // SAFETY: `add_extension` stores the pointer to a static, NUL-terminated name.
-        unsafe { CStr::from_ptr(pointer) }.to_str().ok()
-    }
-}
-
-/// Private extension registration bindings used by `TestExtensionRegistry`.
+/// Private extension registration bindings for crate-internal lifecycle tests.
+#[cfg(test)]
 pub(crate) struct FakeBindings {
     /// Number of extension add calls observed.
     pub(crate) add_calls: Cell<usize>,
@@ -1770,12 +1440,14 @@ pub(crate) struct FakeBindings {
     add_results: Cell<[bool; 2]>,
 }
 
+#[cfg(test)]
 impl Default for FakeBindings {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl FakeBindings {
     /// Creates fake bindings that accept both extension registrations.
     pub fn new() -> Self {
@@ -1798,6 +1470,7 @@ impl FakeBindings {
     }
 }
 
+#[cfg(test)]
 impl LbmBindings for FakeBindings {
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
     unsafe fn add_extension(&self, name: *const c_char, handler: ExtensionHandler) -> bool {
@@ -1856,44 +1529,6 @@ pub(crate) struct FakeAppDataBindings {
     set_handler_result: Cell<bool>,
 }
 
-#[derive(Clone, Copy)]
-#[cfg(any(test, feature = "test-support"))]
-#[cfg(test)]
-enum FirmwareCallResult {
-    Accept,
-    Reject,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[cfg(test)]
-impl FirmwareCallResult {
-    const fn from_bool(value: bool) -> Self {
-        if value { Self::Accept } else { Self::Reject }
-    }
-
-    const fn accepted(self) -> bool {
-        match self {
-            Self::Accept => true,
-            Self::Reject => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-#[cfg(any(test, feature = "test-support"))]
-#[cfg(test)]
-struct FakeAppDataResults {
-    set_handler: FirmwareCallResult,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[cfg(test)]
-impl FakeAppDataResults {
-    const ACCEPT_ALL: Self = Self {
-        set_handler: FirmwareCallResult::Accept,
-    };
-}
-
 #[cfg(test)]
 impl Default for FakeAppDataBindings {
     fn default() -> Self {
@@ -1910,21 +1545,6 @@ impl FakeAppDataBindings {
 
     /// Creates fake app-data bindings returning `ticks` from the timer.
     pub fn with_ticks(ticks: u32) -> Self {
-        Self::with_ticks_and_results(ticks, FakeAppDataResults::ACCEPT_ALL)
-    }
-
-    /// Creates fake app-data bindings with an explicit handler registration result.
-    #[cfg(test)]
-    pub fn with_set_handler_result(set_handler_result: bool) -> Self {
-        Self::with_ticks_and_results(
-            0,
-            FakeAppDataResults {
-                set_handler: FirmwareCallResult::from_bool(set_handler_result),
-            },
-        )
-    }
-
-    fn with_ticks_and_results(ticks: u32, results: FakeAppDataResults) -> Self {
         Self {
             handler_calls: Cell::new(0),
             ticks: Cell::new(ticks),
@@ -1940,7 +1560,7 @@ impl FakeAppDataBindings {
             imu_read_callback_calls: Cell::new(0),
             last_imu_read_callback: Cell::new(0),
             app_data_arg: Cell::new(0),
-            set_handler_result: Cell::new(results.set_handler.accepted()),
+            set_handler_result: Cell::new(true),
         }
     }
 }
@@ -2078,167 +1698,12 @@ pub(crate) mod stubs {
 
 #[cfg(test)]
 mod tests {
-    use super::{FakeAppDataBindings, FakeBindings, install_state, stubs};
+    use super::{FakeAppDataBindings, FakeBindings, stubs};
     use crate::bindings::{
         AppDataBindings, CustomConfigBindings, ImuReadCallbackBindings, LbmBindings,
     };
     use crate::ffi::ImuReadCallback;
     use vescpkg_rs_sys::ExtensionHandler;
-
-    struct OwnedTestState;
-
-    static OWNED_TEST_STATE: crate::PackageStateStore<OwnedTestState> =
-        crate::PackageStateStore::new();
-
-    impl crate::PackageRuntimeState for OwnedTestState {
-        fn runtime_store() -> &'static crate::PackageStateStore<Self> {
-            &OWNED_TEST_STATE
-        }
-    }
-
-    #[test]
-    fn failed_borrowed_state_install_preserves_the_existing_state() {
-        let mut store = crate::PackageStateStore::new();
-        let mut first = 1_u8;
-        let first_guard = install_state(&store, &mut first);
-        assert!(first_guard.is_some());
-
-        let mut second = 2_u8;
-        assert!(install_state(&store, &mut second).is_none());
-        assert_eq!(super::with_installed_state(&store, |state| *state), Some(1));
-
-        drop(first_guard);
-        assert_eq!(store.with(|state| *state), None);
-    }
-
-    #[test]
-    fn stop_package_runs_the_owned_state_stop_hook_once() {
-        let mut info = crate::LoaderInfo::new();
-        let started = super::package_start(&mut info)
-            .install_runtime_state(OwnedTestState)
-            .unwrap();
-        assert!(started.finish_start(true));
-
-        assert!(super::stop_package(&mut info));
-        assert!(!OWNED_TEST_STATE.is_installed());
-        assert!(!super::stop_package(&mut info));
-    }
-
-    #[test]
-    fn test_package_and_test_callback_context_drive_production_handlers() {
-        struct HarnessState {
-            counter: u32,
-            last_byte: u8,
-            config: [u8; 2],
-        }
-
-        struct HarnessPackage;
-        struct HarnessAppData;
-        struct HarnessConfig;
-
-        impl crate::VescPackage for HarnessPackage {
-            type State = HarnessState;
-
-            fn start(
-                start: crate::PackageStart<'_>,
-            ) -> Result<crate::StatefulPackageStart<'_, Self::State>, crate::PackageStartError>
-            {
-                start.install_runtime_state(HarnessState {
-                    counter: 1,
-                    last_byte: 0,
-                    config: [10, 20],
-                })
-            }
-        }
-
-        crate::vesc_package!(HarnessPackage, state = HarnessState, library);
-
-        impl crate::AppDataHandler for HarnessAppData {
-            type State = HarnessState;
-
-            fn handle(
-                context: &mut crate::StatefulCallbackContext<'_, Self::State>,
-                packet: crate::AppDataPacket<'_>,
-                reply: &mut crate::AppDataReply<'_>,
-            ) {
-                let first = packet.as_bytes().first().copied().unwrap_or(0);
-                context.with_state_mut(|state| {
-                    state.counter += 1;
-                    state.last_byte = first;
-                });
-                let count = context.with_state(|state| state.counter);
-                let _ = reply.write(&[first, count as u8]);
-            }
-        }
-
-        impl crate::StatefulCustomConfigCallback<2> for HarnessConfig {
-            type State = HarnessState;
-            type Error = u8;
-
-            fn default_config() -> crate::ConfigBytes<'static, 2> {
-                crate::ConfigBytes::new(&[0, 0])
-            }
-
-            fn current_config(state: &Self::State) -> crate::ConfigBytes<'_, 2> {
-                crate::ConfigBytes::new(&state.config)
-            }
-
-            fn set_config(
-                context: &mut crate::StatefulCallbackContext<'_, Self::State>,
-                config: crate::ConfigBytes<'_, 2>,
-            ) -> Result<(), Self::Error> {
-                let bytes = *config.as_bytes();
-                if bytes[0] == 0 {
-                    return Err(1);
-                }
-                context.with_state_mut(|state| state.config = bytes);
-                Ok(())
-            }
-
-            fn config_xml() -> crate::ConfigXml<'static> {
-                crate::ConfigXml::new(b"<Harness/>")
-            }
-        }
-
-        // Direct local-state callback testing without global install.
-        let mut local = HarnessState {
-            counter: 10,
-            last_byte: 0,
-            config: [1, 2],
-        };
-        {
-            let mut ctx = super::TestCallbackContext::new(&mut local);
-            let outcome = ctx.app_data::<HarnessAppData>(&[7]);
-            assert_eq!(outcome.state_phase_count(), 2);
-            assert_eq!(outcome.reply(), Some(&[7, 11][..]));
-            assert_eq!(ctx.set_custom_config::<HarnessConfig, 2>(&[0, 9]), Err(1));
-            assert_eq!(ctx.set_custom_config::<HarnessConfig, 2>(&[3, 4]), Ok(()));
-        }
-        assert_eq!(local.counter, 11);
-        assert_eq!(local.last_byte, 7);
-        assert_eq!(local.config, [3, 4]);
-
-        // Full RAII TestPackage lifecycle + Drop cleanup.
-        {
-            let package = super::TestPackage::<HarnessPackage>::start().expect("start package");
-            assert!(package.is_state_installed());
-            let outcome = package
-                .app_data::<HarnessAppData>(&[9])
-                .expect("dispatch app data");
-            assert_eq!(outcome.state_phase_count(), 2);
-            assert_eq!(outcome.reply(), Some(&[9, 2][..]));
-            assert_eq!(
-                package.set_custom_config::<HarnessConfig, 2>(&[5, 6]),
-                Some(Ok(()))
-            );
-            assert_eq!(
-                package.current_custom_config::<HarnessConfig, 2>(),
-                Some([5, 6])
-            );
-            assert_eq!(package.with_state(|state| state.last_byte), Some(9));
-        }
-        assert!(!super::is_package_state_installed::<HarnessState>());
-    }
 
     #[test]
     fn fake_bindings_default_and_rejecting_paths() {

@@ -1,8 +1,8 @@
 use super::wire::{ConfigReply, DiagnosticsReply, PersistenceReply, StatusReply};
 mod lcm;
 use super::{
-    AppDataHandler, AppDataPacket, AppDataReply, Current, Output, Pads, Panel, Session, Speed,
-    StatefulCallbackContext, SystemInstant, TickDuration,
+    AppDataHandler, AppDataPacket, AppDataReply, Current, Firmware, FirmwareEffects, KeelShared,
+    Output, Pads, Panel, Session, Speed, SystemInstant, TickDuration,
 };
 use keel_protocol::ConfigOpcode;
 
@@ -127,7 +127,10 @@ impl Session {
                 true
             }
             PanelRequest::Timing => {
-                return Some(self.timing.encode(self.sample_count(), self.is_armed()));
+                return Some(
+                    self.timing
+                        .encode(self.sample_count(), self.control.mode().is_some()),
+                );
             }
             PanelRequest::Trace(request) => {
                 return match self.control.panel_access() {
@@ -277,41 +280,52 @@ impl Session {
     }
 }
 
-impl AppDataHandler for Panel {
-    type State = Session;
+impl AppDataHandler<KeelShared> for Panel {
     fn handle(
-        ctx: &mut StatefulCallbackContext<'_, Session>,
+        &mut self,
+        shared: &KeelShared,
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
     ) {
-        let fw = ctx.firmware();
         let bytes = packet.as_bytes();
         if let Some(request) = lcm::Request::parse(bytes) {
-            let response = ctx.with_state_mut(|session| lcm::handle_request(session, &request));
+            let telemetry = shared.telemetry_snapshot.read();
+            let reading = shared.latest_reading.read();
+            let response = lcm::handle_request(
+                &mut self.lcm_name,
+                telemetry.as_ref(),
+                reading.as_ref(),
+                &request,
+            );
             match response {
                 lcm::Response::Poll(snapshot) => match snapshot {
                     Some(snapshot) => {
                         let telemetry = lcm::Telemetry::sample(fw.telemetry());
                         let bytes = snapshot.encode(telemetry);
-                        let _ = reply.write(&bytes);
+                        let _ = reply.write_bytes(&bytes);
                     }
                     None => {
-                        let _ = reply.write(&refloat_protocol::LCM_POLL_APP_HEADER);
+                        let _ = reply.write_bytes(&refloat_protocol::LCM_POLL_APP_HEADER);
                     }
                 },
                 lcm::Response::DeviceInfo(info) => {
-                    let _ = reply.write(info.as_slice());
+                    let _ = reply.write_bytes(info.as_slice());
                 }
                 lcm::Response::LightInfo(bytes) => {
-                    let _ = reply.write(&bytes);
+                    let _ = reply.write_bytes(&bytes);
                 }
             }
             return;
         }
-        if let Some(bytes) = ctx.with_state_mut(|session| {
-            session.packet(packet.as_bytes(), fw.clock().now(), &fw.motor())
+        if let Some(bytes) = shared.with_session(io, |session| {
+            shared.sync_from_imu(session);
+            let reply_bytes = session.packet(packet.as_bytes(), fw.clock().now(), &fw.motor());
+            shared.sync_mirrors(session);
+            reply_bytes
         }) {
-            let _ = reply.write(&bytes);
+            let _ = reply.write_bytes(&bytes);
         }
     }
 }

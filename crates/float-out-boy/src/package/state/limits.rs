@@ -1,48 +1,8 @@
-use vescpkg_rs::{Angle, Rpm, SignedRatio, TickDuration};
-
-// These are named modules rather than one-instance structs: each value remains
-// domain typed, while the namespace preserves which FOB behavior owns it.
-pub(super) mod quick_stop {
-    use super::{Angle, Rpm};
-
-    // C map: parking-brake quickstop thresholds at `third_party/float-out-boy/src/main.c:419-421`.
-    pub(in crate::package::state) const STOPPED_ERPM: Rpm = Rpm::from_revolutions_per_minute(200.0);
-    pub(in crate::package::state) const PITCH: Angle = Angle::from_degrees(14.0);
-}
-
-// C map: pitch/quickstop remote-setpoint suppression at
-// `third_party/float-out-boy/src/main.c:419-421,499-506`.
-pub(super) const REMOTE_SETPOINT_FAULT_ANGLE: Angle = Angle::from_degrees(30.0);
-
-// C map: moving switch-fault suppression roll limit at `third_party/float-out-boy/src/main.c:393-397`.
-pub(super) const MOVING_FAULT_ROLL: Angle = Angle::from_degrees(40.0);
-
-pub(super) mod push_start {
-    use super::{Angle, Rpm};
-
-    // C map: push-start speed and angle thresholds at `third_party/float-out-boy/src/main.c:1055-1067`.
-    pub(in crate::package::state) const ERPM_MIN: Rpm = Rpm::from_revolutions_per_minute(1000.0);
-    pub(in crate::package::state) const ANGLE: Angle = Angle::from_degrees(45.0);
-}
+use vescpkg_rs::Ratio;
 
 pub(super) mod traction_loss {
-    use super::{Rpm, SignedRatio, TickDuration};
-    use vescpkg_rs::Ratio;
-    use vescpkg_rs::RpmPerSecond;
+    use super::Ratio;
 
-    // C map: wheelslip detection and traction-control clear thresholds at
-    // `third_party/float-out-boy/src/main.c:551-575`.
-    pub(in crate::package::state) const ACCELERATION_DETECT: RpmPerSecond =
-        RpmPerSecond::from_rpm_per_second(10_000.0);
-    pub(in crate::package::state) const ACCELERATION_CLEAR: RpmPerSecond =
-        RpmPerSecond::from_rpm_per_second(7_000.0);
-    pub(in crate::package::state) const DUTY: SignedRatio = SignedRatio::from_ratio_const(0.3);
+    // Retained solely for `motor_runtime.rs` until `state.rs` removes `mod limits;`.
     pub(in crate::package::state) const DUTY_MARGIN: Ratio = Ratio::from_ratio_const(0.05);
-    pub(in crate::package::state) const CLEAR_DELAY: TickDuration =
-        TickDuration::saturating_from_millis(200);
-    pub(in crate::package::state) const RAW_DUTY_CLEAR: Ratio = Ratio::from_ratio_const(0.85);
-    pub(in crate::package::state) const ERPM: Rpm = Rpm::from_revolutions_per_minute(2000.0);
 }
-
-#[cfg(test)]
-mod tests;

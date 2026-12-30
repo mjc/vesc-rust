@@ -6,30 +6,15 @@
 
 use core::cell::Cell;
 use core::marker::PhantomData;
+#[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::BaudRate;
+#[cfg(target_arch = "arm")]
+use crate::runtime::flag_bits;
 
 #[cfg(not(target_arch = "arm"))]
 static UART_OWNED: AtomicBool = AtomicBool::new(false);
-
-#[cfg_attr(
-    not(target_arch = "arm"),
-    allow(
-        clippy::unnecessary_wraps,
-        reason = "ARM builds return None when no runtime callback flags header is active"
-    )
-)]
-fn uart_owned_flag() -> Option<&'static AtomicBool> {
-    #[cfg(not(target_arch = "arm"))]
-    {
-        Some(&UART_OWNED)
-    }
-    #[cfg(target_arch = "arm")]
-    {
-        crate::runtime::current_uart_owned()
-    }
-}
 
 /// Failure returned by a UART operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,29 +90,31 @@ impl Uart {
         baud: BaudRate,
         mode: UartDuplexMode,
     ) -> Result<UartSession, UartError> {
-        let Some(owned) = uart_owned_flag() else {
-            return Err(UartError::Unavailable);
-        };
-        if owned
+        #[cfg(target_arch = "arm")]
+        let flags = crate::runtime::current_callback_flags().ok_or(UartError::Unavailable)?;
+        #[cfg(target_arch = "arm")]
+        let claimed = flags.try_claim(flag_bits::UART_OWNED);
+        #[cfg(not(target_arch = "arm"))]
+        let claimed = UART_OWNED
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+            .is_ok();
+        if !claimed {
             return Err(UartError::Busy);
         }
         // SAFETY: `uart_start` takes scalar baud and duplex parameters with no pointers.
         let started = unsafe { crate::ffi::uart_start(baud.as_u32(), mode.is_half_duplex()) };
+        if started != Some(true) {
+            #[cfg(target_arch = "arm")]
+            flags.clear(flag_bits::UART_OWNED);
+            #[cfg(not(target_arch = "arm"))]
+            UART_OWNED.store(false, Ordering::Release);
+        }
         match started {
             Some(true) => Ok(UartSession {
                 _not_sync: PhantomData,
             }),
-            Some(false) => {
-                owned.store(false, Ordering::Release);
-                Err(UartError::Rejected)
-            }
-            None => {
-                owned.store(false, Ordering::Release);
-                Err(UartError::Unavailable)
-            }
+            Some(false) => Err(UartError::Rejected),
+            None => Err(UartError::Unavailable),
         }
     }
 }
@@ -271,9 +258,14 @@ impl embedded_io::Write for UartSession {
 
 impl Drop for UartSession {
     fn drop(&mut self) {
-        if let Some(owned) = uart_owned_flag() {
-            owned.store(false, Ordering::Release);
+        #[cfg(target_arch = "arm")]
+        {
+            if let Some(flags) = crate::runtime::current_callback_flags() {
+                flags.clear(flag_bits::UART_OWNED);
+            }
         }
+        #[cfg(not(target_arch = "arm"))]
+        UART_OWNED.store(false, Ordering::Release);
     }
 }
 

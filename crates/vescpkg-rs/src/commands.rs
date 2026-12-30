@@ -5,7 +5,9 @@
 )]
 
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU16, Ordering};
+#[cfg(not(target_arch = "arm"))]
+use core::sync::atomic::AtomicU16;
+use core::sync::atomic::Ordering;
 
 #[cfg(feature = "provisional-bulk-eeprom")]
 use vesc_protocol::comm::COMM_FW_VERSION;
@@ -300,15 +302,8 @@ pub(crate) fn disable_callback_dispatch() {
     COMMAND_REPLY_STATE.fetch_and(!REPLY_ACTIVE_BIT, Ordering::Release);
 }
 
-#[cfg(not(target_arch = "arm"))]
 fn current_reply_state() -> u16 {
-    COMMAND_REPLY_STATE.load(Ordering::Acquire)
-}
-
-#[cfg(target_arch = "arm")]
-fn current_reply_state() -> u16 {
-    crate::runtime::current_callback_flags()
-        .map_or(0, |flags| flags.command_reply_state.load(Ordering::Acquire))
+    ReplyStateSlot::current().map_or(0, ReplyStateSlot::load)
 }
 
 fn is_reply_active() -> bool {
@@ -429,65 +424,101 @@ pub struct CommandReplyLease<H: CommandReplyHandler> {
     _handler: PhantomData<H>,
 }
 
-struct CommandReplyOwner {
-    #[cfg(target_arch = "arm")]
-    flags: &'static crate::runtime::CallbackFlags,
-}
+#[cfg(target_arch = "arm")]
+#[derive(Clone, Copy)]
+struct ReplyStateSlot(&'static crate::runtime::CallbackFlags);
 
-impl CommandReplyOwner {
-    #[cfg_attr(
-        not(target_arch = "arm"),
-        allow(
-            clippy::unused_self,
-            reason = "ARM leases read CallbackFlags from self"
-        )
+#[cfg(not(target_arch = "arm"))]
+#[derive(Clone, Copy)]
+struct ReplyStateSlot;
+
+#[cfg_attr(
+    not(target_arch = "arm"),
+    allow(
+        clippy::unused_self,
+        reason = "host builds keep the reply state in a process static"
+    )
+)]
+impl ReplyStateSlot {
+    #[cfg(target_arch = "arm")]
+    fn current() -> Option<Self> {
+        crate::runtime::current_callback_flags().map(Self)
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "ARM returns None when no runtime callback flags header is active"
     )]
-    fn reply_state(&self) -> &'static AtomicU16 {
+    fn current() -> Option<Self> {
+        Some(Self)
+    }
+
+    fn load(self) -> u16 {
         #[cfg(target_arch = "arm")]
         {
-            &self.flags.command_reply_state
+            self.0.command_reply_state()
         }
         #[cfg(not(target_arch = "arm"))]
         {
-            &COMMAND_REPLY_STATE
+            COMMAND_REPLY_STATE.load(Ordering::Acquire)
         }
     }
 
-    fn claim() -> Result<Self, CommandError> {
+    fn store(self, value: u16) {
         #[cfg(target_arch = "arm")]
-        let flags = crate::runtime::current_callback_flags().ok_or(CommandError::Unavailable)?;
-        #[cfg(target_arch = "arm")]
-        let state = &flags.command_reply_state;
+        self.0.store_command_reply_state(value, Ordering::Release);
         #[cfg(not(target_arch = "arm"))]
-        let state = &COMMAND_REPLY_STATE;
+        COMMAND_REPLY_STATE.store(value, Ordering::Release);
+    }
 
-        let mut cur = state.load(Ordering::Acquire);
+    fn compare_exchange(self, current: u16, new: u16) -> Result<u16, u16> {
+        #[cfg(target_arch = "arm")]
+        {
+            self.0.compare_exchange_command_reply_state(
+                current,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            COMMAND_REPLY_STATE.compare_exchange_weak(
+                current,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+        }
+    }
+}
+
+struct CommandReplyOwner {
+    slot: ReplyStateSlot,
+}
+
+impl CommandReplyOwner {
+    fn claim() -> Result<Self, CommandError> {
+        let slot = ReplyStateSlot::current().ok_or(CommandError::Unavailable)?;
+        let mut cur = slot.load();
         loop {
             if (cur & REPLY_OWNED_BIT) != 0 {
                 return Err(CommandError::Busy);
             }
-            match state.compare_exchange_weak(
-                cur,
-                cur | REPLY_OWNED_BIT,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match slot.compare_exchange(cur, cur | REPLY_OWNED_BIT) {
                 Ok(_) => break,
                 Err(next) => cur = next,
             }
         }
-        Ok(Self {
-            #[cfg(target_arch = "arm")]
-            flags,
-        })
+        Ok(Self { slot })
     }
 }
 
 impl Drop for CommandReplyOwner {
     fn drop(&mut self) {
-        let reply_state = self.reply_state();
-        let next_disarmed = next_gen_tag(reply_state.load(Ordering::Acquire));
-        reply_state.store(next_disarmed, Ordering::Release);
+        let next_disarmed = next_gen_tag(self.slot.load());
+        self.slot.store(next_disarmed);
     }
 }
 
@@ -916,18 +947,15 @@ impl Commands {
             Err(err) => return Err((err, owner)),
         };
 
-        let reply_state = owner.reply_state();
-        let gen_tag = next_gen_tag(reply_state.load(Ordering::Acquire));
+        let slot = owner.slot;
+        let gen_tag = next_gen_tag(slot.load());
         before_arm(u32::from(gen_tag));
         // Arm before invoking firmware because `commands_process_packet` may
         // call the reply callback synchronously before returning.
-        reply_state.store(
-            gen_tag | REPLY_OWNED_BIT | REPLY_ACTIVE_BIT,
-            Ordering::Release,
-        );
+        slot.store(gen_tag | REPLY_OWNED_BIT | REPLY_ACTIVE_BIT);
         let registered = process_packet(packet.as_mut_ptr(), length, reply_fn);
         if !registered {
-            reply_state.store(next_gen_tag(gen_tag) | REPLY_OWNED_BIT, Ordering::Release);
+            slot.store(next_gen_tag(gen_tag) | REPLY_OWNED_BIT);
             return Err((CommandError::Unavailable, owner));
         }
         Ok(RawCommandReplyLease {
@@ -956,9 +984,9 @@ impl RawCommandReplyLease {
         unregister: impl FnOnce(unsafe extern "C" fn(*mut u8, u32)) -> bool,
         before_unregister: &mut dyn FnMut(),
     ) {
-        let reply_state = self.owner.reply_state();
-        let next_disarmed = next_gen_tag(reply_state.load(Ordering::Acquire));
-        reply_state.store(next_disarmed | REPLY_OWNED_BIT, Ordering::Release);
+        let slot = self.owner.slot;
+        let next_disarmed = next_gen_tag(slot.load());
+        slot.store(next_disarmed | REPLY_OWNED_BIT);
         // Close probe state while `reply_state` is disarmed and still owned,
         // before unregistering the firmware callback pointer.
         before_unregister();

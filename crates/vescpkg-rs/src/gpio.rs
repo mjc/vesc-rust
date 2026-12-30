@@ -315,18 +315,40 @@ impl Gpio {
 
     /// Acquire exclusive ownership of an analog pin and configure analog mode.
     pub fn acquire_analog(&self, pin: AnalogPin) -> Result<AnalogGpioLease<'_>, GpioError> {
-        let leases = self.lease_state()?;
-        let token = claim(leases, pin.0)?;
-        let lease = AnalogGpioLease {
+        let (gpio, token, leases) = self.claim_analog(pin)?;
+        Ok(AnalogGpioLease {
+            gpio,
+            pin,
+            token,
+            leases,
+        })
+    }
+
+    /// Consume this capability handle to acquire persistent exclusive ownership
+    /// of an analog pin, configuring [`GpioMode::Analog`] once.
+    ///
+    /// Dropping the returned [`OwnedAnalogPin`] releases the pin lease.
+    pub fn into_analog(self, pin: AnalogPin) -> Result<OwnedAnalogPin, GpioError> {
+        let (_, token, leases) = self.claim_analog(pin)?;
+        Ok(OwnedAnalogPin {
             gpio: self,
             pin,
             token,
             leases,
-        };
+        })
+    }
+
+    fn claim_analog(
+        &self,
+        pin: AnalogPin,
+    ) -> Result<(&Self, u32, &'static AtomicBitmask), GpioError> {
+        let leases = self.lease_state()?;
+        let token = claim(leases, pin.0)?;
         if !set_mode(self, pin.firmware_pin(), GpioMode::Analog) {
+            leases.release(token);
             return Err(GpioError::FirmwareRejected);
         }
-        Ok(lease)
+        Ok((self, token, leases))
     }
 
     /// Configure, sample, and release one analog pin.
@@ -568,6 +590,36 @@ impl Drop for AnalogGpioLease<'_> {
     }
 }
 
+/// An owned, non-cloneable analog GPIO handle configured once for analog sampling.
+///
+/// Unlike [`AnalogGpioLease`], this type owns its [`Gpio`] capability handle
+/// and `'static` lease bitmap reference, so it can be stored directly inside
+/// long-lived package or handler state without borrowing a temporary handle.
+#[must_use = "dropping OwnedAnalogPin immediately releases exclusive ownership of the analog pin"]
+pub struct OwnedAnalogPin {
+    gpio: Gpio,
+    pin: AnalogPin,
+    token: u32,
+    leases: &'static AtomicBitmask,
+}
+
+impl OwnedAnalogPin {
+    /// Read the typed analog voltage from the owned analog pin without
+    /// reconfiguring its pin mode.
+    ///
+    /// Returns `None` when firmware reports that the selected input is unavailable.
+    #[must_use]
+    pub fn read(&self) -> Option<AdcVoltage> {
+        self.gpio.read_analog(self.pin)
+    }
+}
+
+impl Drop for OwnedAnalogPin {
+    fn drop(&mut self) {
+        self.leases.release(self.token);
+    }
+}
+
 fn claim(leases: &AtomicBitmask, pin: u32) -> Result<u32, GpioError> {
     let Some(token) = 1_u32.checked_shl(pin) else {
         return Err(GpioError::FirmwareRejected);
@@ -602,7 +654,11 @@ pub(crate) fn reset_leases() {}
 fn set_mode(_gpio: &Gpio, pin: VescPin, mode: GpioMode) -> bool {
     #[cfg(test)]
     {
-        let _ = (_gpio, pin, mode);
+        _gpio
+            .test
+            .set_mode_calls
+            .set(_gpio.test.set_mode_calls.get() + 1);
+        let _ = (pin, mode);
         true
     }
     #[cfg(not(test))]
@@ -659,6 +715,7 @@ fn write(_gpio: &Gpio, pin: VescPin, level: DigitalOutputLevel) -> bool {
 #[derive(Default)]
 struct TestGpio {
     analog_pair_calls: core::cell::Cell<usize>,
+    set_mode_calls: core::cell::Cell<usize>,
     last_pin: core::cell::Cell<u32>,
     analog_pair: core::cell::Cell<(f32, f32)>,
 }
@@ -695,6 +752,36 @@ mod tests {
         assert_eq!(DigitalPin::from_raw(7), None);
         assert_eq!(AnalogPin::from_raw(8), Some(AnalogPin::ADC2));
         assert_eq!(AnalogPin::from_raw(12), None);
+    }
+
+    #[test]
+    fn owned_analog_pin_configures_mode_once_and_releases_on_drop() {
+        let _lock = GPIO_LEASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gpio = Gpio::test((1.65, 2.5));
+        let owned = gpio.into_analog(AnalogPin::ADC1).unwrap();
+        assert_eq!(owned.gpio.test.set_mode_calls.get(), 1);
+        assert_f32_eq!(
+            owned.read().expect("ADC1 present").voltage().as_volts(),
+            1.65
+        );
+        assert_f32_eq!(
+            owned.read().expect("ADC1 present").voltage().as_volts(),
+            1.65
+        );
+        assert_eq!(owned.gpio.test.set_mode_calls.get(), 1);
+        assert_eq!(owned.gpio.test.analog_pair_calls.get(), 2);
+
+        let contender = Gpio::test((0.0, 0.0));
+        assert_eq!(
+            contender.acquire_analog(AnalogPin::ADC1).err(),
+            Some(super::GpioError::Busy)
+        );
+        drop(owned);
+
+        let reacquired = contender.into_analog(AnalogPin::ADC1).unwrap();
+        assert_eq!(reacquired.gpio.test.set_mode_calls.get(), 1);
     }
 
     #[test]

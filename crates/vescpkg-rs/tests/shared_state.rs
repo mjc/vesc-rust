@@ -1,35 +1,22 @@
 #![cfg(feature = "test-support")]
 
-//! Integration tests for opt-in lock-free `SharedPackageRuntimeState` access
-//! with an independent `FirmwareMutex<u32>` domain.
+//! Integration tests for package `Shared` domains that contain a `PackageMutex`.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use vescpkg_rs::sync::{NoSlowIo, PackageMutex};
 use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
 use vescpkg_rs::{
-    FirmwareMutex, PackageRuntimeState, PackageStart, PackageStateStore, PackageStopDisposition,
-    SharedPackageRuntimeState, VescPackage,
+    Firmware, FirmwareEffects, NoAppDataReply, PackageStartContext, PackageStartError,
+    PackageStopDisposition, PayloadInit, VescPackage,
 };
 
-struct SplitState {
-    value: u32,
-}
-
 struct SplitShared {
-    mutex: FirmwareMutex<u32>,
+    count: PackageMutex<u32>,
 }
 
-static SPLIT_STORE: PackageStateStore<SplitState> = PackageStateStore::new();
-static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
 static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
-
-impl Drop for SplitState {
-    fn drop(&mut self) {
-        STATE_DROPS.fetch_add(1, Ordering::AcqRel);
-    }
-}
 
 impl Drop for SplitShared {
     fn drop(&mut self) {
@@ -37,77 +24,50 @@ impl Drop for SplitShared {
     }
 }
 
-impl PackageRuntimeState for SplitState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &SPLIT_STORE
-    }
-
-    fn stop(&mut self) -> PackageStopDisposition {
-        PackageStopDisposition::Drop
-    }
-}
-
-impl SharedPackageRuntimeState for SplitState {
-    type Shared = SplitShared;
-}
-
 struct SplitPackage;
 
 impl VescPackage for SplitPackage {
-    type State = SplitState;
+    type Shared = SplitShared;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
 
-    fn start(
-        start: PackageStart<'_>,
-    ) -> Result<vescpkg_rs::StatefulPackageStart<'_, Self::State>, vescpkg_rs::PackageStartError>
-    {
-        let mutex = FirmwareMutex::try_new(10_u32)
-            .ok_or(vescpkg_rs::PackageStartError::AllocationFailed)?;
-        start.install_runtime_state_with_shared(SplitState { value: 1 }, SplitShared { mutex })
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        payload.write_shared(SplitShared {
+            count: PackageMutex::new(10),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
+vescpkg_rs::vesc_package!(SplitPackage, library);
+
 #[test]
-fn firmware_mutex_inside_shared_state_locks_while_state_lock_is_held() {
-    let firmware = FirmwareTest::new();
-    let package = TestPackage::<SplitPackage>::start().expect("start split package");
+fn package_mutex_inside_shared_domain_serializes_concurrent_callers() {
+    let fw = FirmwareTest::new();
+    let pkg = TestPackage::<SplitPackage>::start(&fw).expect("start split package");
+    let shared = pkg.shared();
+    let mut effects = FirmwareEffects::new_for_test();
 
-    let locked = Arc::new(AtomicBool::new(false));
-    let worker_done = Arc::new(AtomicBool::new(false));
-    let locked_bg = Arc::clone(&locked);
-    let worker_done_bg = Arc::clone(&worker_done);
-
-    let worker = thread::spawn(move || {
-        while !locked_bg.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
-        let updated = SPLIT_STORE.with_shared_state(|shared| {
-            shared.mutex.with_lock(|count| {
-                *count += 32;
-                *count
-            })
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut token = NoSlowIo::new_for_test();
+            shared.count.with_lock(&mut token, |count| *count += 32);
         });
-        worker_done_bg.store(true, Ordering::Release);
-        updated
+        shared.count.with_lock(&mut effects, |count| *count += 1);
     });
 
-    // Hold `state_lock` on the main thread until the worker has borrowed
-    // `Shared` and locked/unlocked the independent `FirmwareMutex<u32>`.
-    let new_state = package.with_state_mut(|state| {
-        state.value += 1;
-        locked.store(true, Ordering::Release);
-        while !worker_done.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
-        state.value
-    });
-    assert_eq!(new_state, Some(2));
-    assert_eq!(worker.join().expect("worker exited"), Some(42));
-    assert_eq!(firmware.mutex_lock_count(), 1);
-    assert_eq!(firmware.mutex_unlock_count(), 1);
-
-    assert!(package.stop());
-    assert!(SPLIT_STORE.with_shared_state(|_| ()).is_none());
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
+    assert_eq!(shared.count.with_lock(&mut effects, |count| *count), 43);
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 1);
-    assert_eq!(firmware.mutex_free_count(), 1);
 }

@@ -3,7 +3,7 @@ use super::prepare_float_out_boy_aux_thread_tick;
 use crate::beeper::FloatOutBoyBeeperAlert;
 use crate::package::RideData;
 use crate::package::test_support::{
-    FloatOutBoyFirmwareTestExt, balance_filter_with_pitch, board,
+    FloatOutBoyFirmwareTestExt, FloatOutBoyPackageTestExt, balance_filter_with_pitch, board,
     default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
 };
 use crate::protocol::{
@@ -16,8 +16,8 @@ use vescpkg_rs::*;
 
 #[test]
 fn float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas() {
-    let main = ThreadWorkingAreaSize::new_const(super::MAIN_WORKING_AREA_BYTES);
-    let aux = ThreadWorkingAreaSize::new_const(super::AUX_WORKING_AREA_BYTES);
+    let main = ThreadWorkingAreaSize::new_const(super::MAIN_WORKER_WORKING_AREA_BYTES);
+    let aux = ThreadWorkingAreaSize::new_const(super::AUX_WORKER_WORKING_AREA_BYTES);
     assert_eq!(main.usable_stack_bytes(), 3_168);
     assert_eq!(aux.usable_stack_bytes(), 2_656);
 }
@@ -46,14 +46,10 @@ fn main_worker_follows_input_changes_without_reusing_the_last_sample() {
             WireByte::new(source)
         ));
         assert!(editor.set(FloatOutBoyConfigImage::INPUT_TILT_INVERT_FIELD, false));
-        package
-            .with_state_mut(|state| state.replace_serialized_config_for_test(&config))
-            .unwrap();
+        package.with_state_mut(|state| state.replace_serialized_config_for_test(&config));
         firmware.advance_us(2_000);
         assert!(worker.step().is_some());
-        let input = package
-            .with_state(FloatOutBoyPackageState::remote_input_for_test)
-            .unwrap();
+        let input = package.with_state(FloatOutBoyPackageState::remote_input_for_test);
         assert_f32_eq!(input.as_ratio(), expected);
     }
 }
@@ -74,10 +70,8 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     state.initialize_imu_timeout(committed_at);
 
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
-    let mut local = super::MainLoopLocalState::for_state(&state);
     super::prepare_main_thread_state_tick(
         &mut state,
-        &mut local,
         *firmware.firmware(),
         input,
         &crate::package::state::MainSample {
@@ -88,7 +82,6 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(
@@ -102,12 +95,12 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
 }
 
 #[test]
-fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check() {
+fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
     use crate::config::{FloatOutBoyConfigImage, FloatOutBoyStartupConfig};
 
     let firmware = FirmwareTest::new();
     let started = SystemInstant::from_ticks(0);
-    let eligible_at = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ + 1);
+    let eligible_at = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 10 + 1);
     firmware.set_clock_ticks(eligible_at.as_ticks());
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let mut config = FloatOutBoyConfigImage::defaults();
@@ -116,14 +109,11 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
         Angle::from_degrees(7.0)
     ));
     state.commit_custom_config(&config, started);
-    assert!(state.begin_active_config_persistence(started).is_none());
+    assert!(!state.park_persistence_for_test(started));
 
     let telemetry = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    let mut write = super::ConfigSlot::empty();
-    let (outcome, _, _) = super::prepare_main_thread_state_tick(
+    let _ = super::prepare_main_thread_state_tick(
         &mut state,
-        &mut local,
         *firmware.firmware(),
         super::ControllerInputSnapshot::DISABLED,
         &crate::package::state::MainSample {
@@ -134,39 +124,26 @@ fn main_thread_tick_reserves_an_eligible_deferred_config_without_a_second_check(
             ),
             elapsed: VescSeconds::ZERO,
         },
-        &mut write,
     );
 
-    let super::MainThreadTickOutcome::Pending {
-        config_read_token: None,
-        ..
-    } = outcome
-    else {
-        panic!("eligible deferred config should be reserved during the state tick");
-    };
-    let (snapshot, token) = write
-        .into_write()
-        .expect("write reserved under the main tick lock");
+    let snapshot = state
+        .take_ready_config_persistence(eligible_at)
+        .expect("eligible deferred config should be ready after the delay");
     assert_eq!(snapshot, config);
-    assert!(
-        state
-            .begin_deferred_config_persistence(eligible_at)
-            .is_none()
-    );
+    assert!(state.take_ready_config_persistence(eligible_at).is_none());
 
-    let mut edited_during_write = config;
-    assert!(edited_during_write.editor().set(
+    let mut edited_after_take = config;
+    assert!(edited_after_take.editor().set(
         FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(8.0)
     ));
-    state.commit_custom_config(&edited_during_write, eligible_at);
-    assert!(state.begin_active_config_persistence(eligible_at).is_none());
-    state.finish_config_persistence(token, true, eligible_at);
-    let Some((latest, latest_token)) = state.begin_deferred_config_persistence(eligible_at) else {
-        panic!("a concurrent config edit must stay pending after the reserved snapshot finishes");
+    state.commit_custom_config(&edited_after_take, eligible_at);
+    state.finish_parked_config_persistence(&snapshot, true, eligible_at);
+    let Some(latest) = state.take_ready_config_persistence(eligible_at) else {
+        panic!("a newer config edit must stay pending after the earlier snapshot finishes");
     };
-    assert_eq!(latest, edited_during_write);
-    state.finish_config_persistence(latest_token, true, eligible_at);
+    assert_eq!(latest, edited_after_take);
+    state.finish_parked_config_persistence(&latest, true, eligible_at);
 }
 
 #[test]
@@ -205,8 +182,7 @@ fn float_out_boy_main_thread_tick_refreshes_runtime_state_and_sleeps_like_float_
         );
         assert!((payloads.roll().as_radians() - 0.9).abs() < 1.0e-6);
         assert!((payloads.pitch().as_radians() - 14.0).abs() < 1.0e-5);
-    })
-    .expect("package state");
+    });
 }
 #[test]
 fn float_out_boy_main_thread_tick_applies_motor_control_like_float_out_boy_loop() {
@@ -232,8 +208,7 @@ fn float_out_boy_main_thread_tick_applies_motor_control_like_float_out_boy_loop(
             state.all_data_payloads().footpad().state(),
             FloatOutBoyFootpadState::Left
         );
-    })
-    .expect("package state");
+    });
 }
 #[test]
 fn float_out_boy_main_thread_tick_drives_duty_haptic_through_typed_motor_audio() {
@@ -261,8 +236,7 @@ fn float_out_boy_main_thread_tick_drives_duty_haptic_through_typed_motor_audio()
     let mut worker = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    pkg.with_state_mut(|state| *state = FloatOutBoyPackageState::new(payloads))
-        .expect("package state");
+    pkg.with_state_mut(|state| *state = FloatOutBoyPackageState::new(payloads));
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert_eq!(fw.foc_tone_command_count(), 1);
@@ -292,11 +266,9 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
     let input = super::ControllerInputSnapshot::DISABLED;
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
-    let mut local = super::MainLoopLocalState::for_state(&state);
 
-    let (outcome, command, _) = super::prepare_main_thread_state_tick(
+    let (_alert, command, _, _) = super::prepare_main_thread_state_tick(
         &mut state,
-        &mut local,
         *firmware.firmware(),
         input,
         &crate::package::state::MainSample {
@@ -307,12 +279,11 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(firmware.foc_tone_command_count(), 0);
-    let (super::MainThreadTickOutcome::Finished(_), Some(command)) = (outcome, command) else {
-        panic!("expected finished tick with deferred haptic audio command");
+    let Some(command) = command else {
+        panic!("expected deferred haptic audio command");
     };
     command.apply(firmware.audio());
     assert_eq!(firmware.foc_tone_command_count(), 1);
@@ -332,11 +303,9 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
 
     // Simulate an intervening roll beyond startup tolerance before the tick enters the lock.
     firmware.set_imu_attitude(Angle::from_degrees(80.0), Angle::ZERO, Angle::ZERO);
-    let mut local = super::MainLoopLocalState::for_state(&state);
 
     super::prepare_main_thread_state_tick(
         &mut state,
-        &mut local,
         *firmware.firmware(),
         input,
         &crate::package::state::MainSample {
@@ -347,7 +316,6 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
             ),
             elapsed: VescSeconds::from_seconds(0.002),
         },
-        &mut super::ConfigSlot::empty(),
     );
 
     assert_eq!(
@@ -370,18 +338,15 @@ fn float_out_boy_main_thread_drives_typed_ppm_beeper_levels_like_float_out_boy_l
         .expect("main worker");
     let mut config = default_float_out_boy_config_bytes();
     config[248] = 1;
-    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
-        .expect("package state");
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     // Consume the configure beep queued by the config update before testing
     // the explicitly requested three short beeps.
     for _ in 0..64 {
         pkg.with_state_mut(|state| {
             let _ = state.tick_beeper();
-        })
-        .expect("package state");
+        });
     }
-    pkg.with_state_mut(|state| state.alert_beeper(FloatOutBoyBeeperAlert::Short(3)))
-        .expect("package state");
+    pkg.with_state_mut(|state| state.alert_beeper(FloatOutBoyBeeperAlert::Short(3)));
     let mut changes = std::vec::Vec::new();
     for tick in 1..=182 {
         fw.clear_digital_writes();
@@ -407,8 +372,7 @@ fn float_out_boy_main_thread_drives_typed_ppm_beeper_levels_like_float_out_boy_l
             (157, DigitalOutputLevel::Low),
         ]
     );
-    pkg.with_state(|state| assert!(state.startup_configured()))
-        .expect("package state");
+    assert!(pkg.with_state(FloatOutBoyPackageState::startup_configured));
 }
 #[test]
 fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
@@ -420,33 +384,33 @@ fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
     let mut worker = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    pkg.with_state_mut(FloatOutBoyPackageState::force_beeper_on)
-        .expect("package state");
+    pkg.with_state_mut(FloatOutBoyPackageState::force_beeper_on);
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
-    assert!(worker.inner().local.beeper_pin_configured());
+    assert!(worker.inner().beeper_pin_configured);
     pkg.with_state_mut(|state| {
-        assert!(!state.take_beeper_configuration_request(&mut worker.inner_mut().local));
-    })
-    .expect("package state");
+        assert!(
+            !state.take_beeper_configuration_request(&mut worker.inner_mut().beeper_pin_configured)
+        );
+    });
 }
 #[test]
 fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
     let _firmware = FirmwareTest::new();
     for (remote_type, expected) in [(0, true), (1, true), (2, false)] {
         let mut state = FloatOutBoyPackageState::new(RideData::default());
-        let mut local = super::MainLoopLocalState::default();
+        let mut beeper_pin_configured = false;
         let mut config = default_float_out_boy_config_bytes();
         config[99] = remote_type;
         config[248] = 0;
         assert!(state.store_serialized_config(&config));
 
         assert_eq!(
-            state.take_beeper_configuration_request(&mut local),
+            state.take_beeper_configuration_request(&mut beeper_pin_configured),
             expected,
             "remote_type={remote_type}"
         );
-        assert!(!state.take_beeper_configuration_request(&mut local));
+        assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
     }
 }
 
@@ -454,18 +418,18 @@ fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
 fn enabling_the_beeper_after_startup_acquires_ppm_instead_of_reproducing_refloats_bug() {
     let _firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut local = super::MainLoopLocalState::default();
+    let mut beeper_pin_configured = false;
     let mut config = default_float_out_boy_config_bytes();
     config[99] = 2;
     config[248] = 0;
     assert!(state.store_serialized_config(&config));
-    assert!(!state.take_beeper_configuration_request(&mut local));
+    assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
 
     config[248] = 1;
     assert!(state.store_serialized_config(&config));
 
-    assert!(state.take_beeper_configuration_request(&mut local));
-    assert!(!state.take_beeper_configuration_request(&mut local));
+    assert!(state.take_beeper_configuration_request(&mut beeper_pin_configured));
+    assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
 }
 
 #[test]
@@ -489,8 +453,7 @@ fn float_out_boy_main_thread_forces_footpad_warning_on_and_off_like_float_out_bo
         for _ in 0..=240 {
             let _ = state.tick_beeper();
         }
-    })
-    .expect("package state");
+    });
     fw.set_analog_voltages(0.0, 0.0);
     let high_written = (0..8).any(|_| {
         fw.clear_digital_writes();
@@ -542,8 +505,7 @@ fn float_out_boy_main_thread_holds_duty_warning_for_duty_pushback_like_float_out
         for _ in 0..=240 {
             let _ = state.tick_beeper();
         }
-    })
-    .expect("package state");
+    });
     fw.set_analog_voltages(3.0, 3.0);
     let warning_tick = (0..400).find(|_| {
         fw.clear_digital_writes();
@@ -567,8 +529,7 @@ fn float_out_boy_main_thread_holds_duty_warning_for_duty_pushback_like_float_out
             state.all_data_payloads().beep_reason(),
             FloatOutBoyBeepReason::Duty
         );
-    })
-    .expect("package state");
+    });
 
     fw = fw.with_motor_erpm(1_200.0);
     let release_tick = (0..400).find(|_| {
@@ -646,30 +607,27 @@ fn float_out_boy_aux_thread_lowers_priority_and_sleeps_like_float_out_boy_aux_lo
     assert_eq!(fw.thread_priorities()[0], ThreadPriority::try_new(-1).ok());
 }
 #[test]
-fn startup_seeds_aux_backup_threshold_from_required_firmware_odometer() {
-    let firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-        FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Normal,
-    ));
-
-    super::initialize_float_out_boy_runtime_state(
-        &mut state,
-        firmware.telemetry(),
-        firmware.settings(),
-        firmware.imu().orientation(),
+fn main_worker_seeds_backup_odometer_from_firmware_odometer() {
+    let fw = FirmwareTest::new().with_ride_totals(
         OdometerMeters::from_meters(42_000),
+        AmpHoursDischarged::ZERO,
+        AmpHoursCharged::ZERO,
+        WattHoursDischarged::ZERO,
+        WattHoursCharged::ZERO,
+        BatteryLevel::from_fraction(0.0),
     );
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
 
     assert_eq!(
-        state.take_aux_initial_odometer(),
-        Some(OdometerMeters::from_meters(42_000))
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(42_000)
     );
-    assert_eq!(state.take_aux_initial_odometer(), None);
+    assert_eq!(main.inner().backup_failed_at, None);
 }
 
 #[test]
-fn aux_backs_up_only_after_more_than_200_meters_outside_running() {
+fn main_backs_up_only_when_parked_and_after_200_meters() {
     let fw = FirmwareTest::new().with_ride_totals(
         OdometerMeters::from_meters(1_201),
         AmpHoursDischarged::ZERO,
@@ -678,42 +636,245 @@ fn aux_backs_up_only_after_more_than_200_meters_outside_running() {
         WattHoursCharged::ZERO,
         BatteryLevel::from_fraction(0.0),
     );
+    fw.set_imu_ready(true);
+    fw.set_backup_available(true);
+    fw.set_analog_voltages(0.0, 0.0);
     let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
-    let _main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
-    let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
-    let set_ride = |run_state| {
+    let mut main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let set_parked_ready = |now: SystemInstant| {
         pkg.with_state_mut(|state| {
             *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
-                run_state,
+                FloatOutBoyRunState::Ready,
                 FloatOutBoyMode::Normal,
             ));
-        })
-        .unwrap();
+            state.make_parked_for_test(now);
+        });
     };
-    fw.set_backup_available(true);
-    set_ride(FloatOutBoyRunState::Ready);
-    aux.inner_mut().backup_odometer = OdometerMeters::from_meters(1_001);
-    aux.step().unwrap();
+
+    // Exactly 200 m delta does not trigger backup.
+    let parked_now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    fw.set_clock_ticks(parked_now.as_ticks());
+    set_parked_ready(parked_now);
+    main.inner_mut().backup_odometer = OdometerMeters::from_meters(1_001);
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_001)
     );
 
-    set_ride(FloatOutBoyRunState::Running);
-    aux.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
-    aux.step().unwrap();
+    // Running blocks backup even above 200 m.
+    main.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
+    pkg.with_state_mut(|state| {
+        *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Running,
+            FloatOutBoyMode::Normal,
+        ));
+    });
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_000)
     );
 
-    set_ride(FloatOutBoyRunState::Ready);
-    aux.step().unwrap();
+    // Post-disengage (1.0 s) and brake cooldown (1.1 s) block backup in Ready.
+    let started = SystemInstant::from_ticks(0);
+    for blocked_ticks in [
+        SYSTEM_TICK_RATE_HZ,
+        SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 10,
+    ] {
+        fw.set_clock_ticks(blocked_ticks);
+        set_parked_ready(SystemInstant::from_ticks(blocked_ticks));
+        pkg.with_state_mut(|state| state.set_disengage_and_brake_ticks_for_test(started, started));
+        main.step().unwrap();
+        assert_eq!(
+            main.inner().backup_odometer,
+            OdometerMeters::from_meters(1_000)
+        );
+    }
+
+    // Spinning motor (> 100 ERPM) blocks backup.
+    let eligible_ticks = SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 10 + 1;
+    fw.set_clock_ticks(eligible_ticks);
+    set_parked_ready(SystemInstant::from_ticks(eligible_ticks));
+    fw.set_runtime_motor(
+        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(150.0)),
+        VehicleSpeed::new(Speed::ZERO),
+        TotalMotorCurrent::new(Current::ZERO),
+        InputCurrent::new(Current::ZERO),
+        DutyCycle::new(SignedRatio::from_ratio_const(0.0)),
+    );
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
+
+    // Active footpad sensor blocks backup when configured.
+    fw.set_runtime_motor(
+        ElectricalSpeed::new(Rpm::ZERO),
+        VehicleSpeed::new(Speed::ZERO),
+        TotalMotorCurrent::new(Current::ZERO),
+        InputCurrent::new(Current::ZERO),
+        DutyCycle::new(SignedRatio::from_ratio_const(0.0)),
+    );
+    fw.set_analog_voltages(3.0, 3.0);
+    set_parked_ready(SystemInstant::from_ticks(eligible_ticks));
+    main.step().unwrap();
+    assert_eq!(
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
+
+    // Fully parked Ready stores backup and advances backup_odometer.
+    fw.set_analog_voltages(0.0, 0.0);
+    set_parked_ready(SystemInstant::from_ticks(eligible_ticks));
+    main.step().unwrap();
+    assert_eq!(
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_201)
     );
-    assert_eq!(aux.inner().backup_failed_at, None);
+    assert_eq!(main.inner().backup_failed_at, None);
+}
+
+#[test]
+fn main_backup_helper_blocks_unparked_states_and_resyncs_odometer_reset() {
+    let fw = FirmwareTest::new().with_ride_totals(
+        OdometerMeters::from_meters(1_201),
+        AmpHoursDischarged::ZERO,
+        AmpHoursCharged::ZERO,
+        WattHoursDischarged::ZERO,
+        WattHoursCharged::ZERO,
+        BatteryLevel::from_fraction(0.0),
+    );
+    let mut io = FirmwareEffects::new_for_test();
+    let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+
+    // Odometer reset resyncs backup_odometer without calling store_backup.
+    fw.set_backup_available(false);
+    let mut parked = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    parked.make_parked_for_test(now);
+    let mut backup_odometer = OdometerMeters::from_meters(5_000);
+    let mut backup_failed_at = None;
+    super::maybe_store_odometer_backup(
+        &parked,
+        &mut io,
+        *fw.firmware(),
+        now,
+        false,
+        &mut backup_odometer,
+        &mut backup_failed_at,
+    );
+    assert_eq!(backup_odometer, OdometerMeters::from_meters(1_201));
+    assert_eq!(backup_failed_at, None);
+
+    // Startup, Handtest, Flywheel, darkride, remote move, and should_terminate all block backup.
+    fw.set_backup_available(true);
+    let darkride_ride = sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Ready,
+        FloatOutBoyMode::Normal,
+    )
+    .ride_state()
+    .with_darkride(crate::protocol::FloatOutBoyDarkRideState::Active);
+    let mut darkride = FloatOutBoyPackageState::new(
+        sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Ready,
+            FloatOutBoyMode::Normal,
+        )
+        .with_ride_state(darkride_ride),
+    );
+    darkride.make_parked_for_test(now);
+
+    let mut remote_move = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    remote_move.make_parked_for_test(now);
+    assert!(remote_move.handle_remote_command(now, &[64]));
+
+    let mut startup = board(FloatOutBoyRunState::Startup, FloatOutBoyMode::Normal);
+    startup.make_parked_for_test(now);
+    let mut handtest = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Handtest);
+    handtest.make_parked_for_test(now);
+    let mut flywheel = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Flywheel);
+    flywheel.make_parked_for_test(now);
+
+    for (state, should_terminate) in [
+        (&startup, false),
+        (&handtest, false),
+        (&flywheel, false),
+        (&darkride, false),
+        (&remote_move, false),
+        (&parked, true),
+    ] {
+        let mut odo = OdometerMeters::from_meters(1_000);
+        let mut failed_at = None;
+        super::maybe_store_odometer_backup(
+            state,
+            &mut io,
+            *fw.firmware(),
+            now,
+            should_terminate,
+            &mut odo,
+            &mut failed_at,
+        );
+        assert_eq!(odo, OdometerMeters::from_meters(1_000));
+        assert_eq!(failed_at, None);
+    }
+
+    // Parked Ready with should_terminate == false succeeds.
+    let mut odo = OdometerMeters::from_meters(1_000);
+    let mut failed_at = None;
+    super::maybe_store_odometer_backup(
+        &parked,
+        &mut io,
+        *fw.firmware(),
+        now,
+        false,
+        &mut odo,
+        &mut failed_at,
+    );
+    assert_eq!(odo, OdometerMeters::from_meters(1_201));
+    assert_eq!(failed_at, None);
+}
+
+#[test]
+fn main_backup_does_not_run_in_same_tick_as_config_save() {
+    let fw = FirmwareTest::new().with_ride_totals(
+        OdometerMeters::from_meters(1_201),
+        AmpHoursDischarged::ZERO,
+        AmpHoursCharged::ZERO,
+        WattHoursDischarged::ZERO,
+        WattHoursCharged::ZERO,
+        BatteryLevel::from_fraction(0.0),
+    );
+    fw.set_imu_ready(true);
+    fw.set_backup_available(true);
+    fw.set_analog_voltages(0.0, 0.0);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    fw.set_clock_ticks(now.as_ticks());
+    main.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
+    let writes_before = fw.eeprom_write_count();
+    pkg.with_state_mut(|state| {
+        *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Ready,
+            FloatOutBoyMode::Normal,
+        ));
+        state.make_parked_for_test(now);
+        state.request_active_config_persistence();
+    });
+
+    main.step().unwrap();
+    assert!(fw.eeprom_write_count() > writes_before);
+    assert_eq!(
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(1_000)
+    );
+
+    fw.advance_us(2_000);
+    main.step().unwrap();
+    assert_eq!(
+        main.inner().backup_odometer,
+        OdometerMeters::from_meters(1_201)
+    );
 }
 
 #[test]
@@ -770,11 +931,8 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
         prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0 / 30.0, |renderer| {
         paints += 1;
-        painted = renderer
-            .front
-            .physical_pixel(0)
-            .map(|pixel| pixel.channels)
-            .unwrap_or_default();
+        let [w, r, g, b] = renderer.front.physical_pixel(0, false).to_be_bytes();
+        painted = [r, g, b, w];
     });
     state.finish_internal_led_step(outcome);
     assert_eq!(paints, 1);
@@ -782,7 +940,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
 }
 
 #[test]
-fn failed_aux_backup_cools_down_and_retries_after_expiry() {
+fn failed_main_backup_cools_down_and_retries_after_expiry() {
     let fw = FirmwareTest::new().with_ride_totals(
         OdometerMeters::from_meters(1_201),
         AmpHoursDischarged::ZERO,
@@ -793,53 +951,57 @@ fn failed_aux_backup_cools_down_and_retries_after_expiry() {
     );
     fw.set_imu_ready(true);
     fw.set_backup_available(false);
+    fw.set_analog_voltages(0.0, 0.0);
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
     let mut main = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    pkg.with_state_mut(|state| {
-        state.initialize_aux_odometer(OdometerMeters::from_meters(1_000));
-    })
-    .expect("package state");
-    let mut aux = pkg
-        .worker::<super::FloatOutBoyAuxWorker>()
-        .expect("aux worker");
-    fw.advance_us(2_000);
-    assert!(main.step().is_some());
+    main.inner_mut().backup_odometer = OdometerMeters::from_meters(1_000);
 
+    let first_attempt = SystemInstant::from_ticks(100);
+    pkg.with_state_mut(|state| {
+        *state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
+            FloatOutBoyRunState::Ready,
+            FloatOutBoyMode::Normal,
+        ));
+        state.make_parked_for_test(first_attempt);
+    });
     fw.set_clock_ticks(100);
-    aux.step().unwrap();
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_failed_at,
+        main.inner().backup_failed_at,
         Some(SystemInstant::from_ticks(100))
     );
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_000)
     );
+    let mut log = [0; 32];
+    let len = fw.copy_last_log(&mut log);
+    assert_eq!(&log[..len], b"backup fail");
 
     fw.set_clock_ticks(50_100);
-    aux.step().unwrap();
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_failed_at,
+        main.inner().backup_failed_at,
         Some(SystemInstant::from_ticks(100))
     );
 
     fw.set_clock_ticks(50_101);
-    aux.step().unwrap();
+    main.step().unwrap();
     assert_eq!(
-        aux.inner().backup_failed_at,
+        main.inner().backup_failed_at,
         Some(SystemInstant::from_ticks(50_101))
     );
 
     fw.set_backup_available(true);
     fw.set_clock_ticks(100_102);
-    aux.step().unwrap();
-    assert_eq!(aux.inner().backup_failed_at, None);
+    main.step().unwrap();
+    assert_eq!(main.inner().backup_failed_at, None);
     assert_eq!(
-        aux.inner().backup_odometer,
+        main.inner().backup_odometer,
         OdometerMeters::from_meters(1_201)
     );
 }
@@ -881,30 +1043,25 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     config[232] = FloatOutBoyLedMode::Internal.id();
     config[233] = FloatOutBoyLedPin::B6.id();
     config[248] = 1;
-    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
-        .unwrap();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     fw.clear_digital_writes();
     let mut worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
     let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
     assert!(aux.step().is_some());
-    pkg.with_state(|state| {
-        assert!(state.internal_leds_operational());
-    })
-    .unwrap();
+    assert!(worker.step().is_some());
+    assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
     for enabled in [1, 0, 1] {
         config[248] = enabled;
         pkg.with_state_mut(|state| {
             assert!(state.store_serialized_config(&config));
             state.force_beeper_on();
-        })
-        .unwrap();
+        });
         fw.advance_us(2_000);
         assert!(worker.step().is_some());
         assert_eq!(fw.last_digital_write(), None);
     }
     config[232] = FloatOutBoyLedMode::Off.id();
-    pkg.with_state_mut(|state| assert!(state.store_serialized_config(&config)))
-        .unwrap();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert_eq!(fw.last_digital_write(), None);
@@ -921,13 +1078,8 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
-    assert_eq!(
-        pkg.with_state(FloatOutBoyPackageState::startup_configured),
-        Some(false)
-    );
-    let signal = pkg
-        .with_shared_state(crate::package::FloatOutBoySharedState::clone_startup_signal)
-        .expect("shared state");
+    assert!(!pkg.with_state(FloatOutBoyPackageState::startup_configured));
+    let signal = pkg.shared().clone_startup_signal();
     assert!(
         signal.is_present(),
         "startup semaphore installed before threads spawn"
@@ -943,7 +1095,7 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
                     .expect("main worker"),
             );
         }
-        pkg.with_state(FloatOutBoyPackageState::startup_configured)
+        Some(pkg.with_state(FloatOutBoyPackageState::startup_configured))
     });
     assert_eq!(ready, Some(true));
     assert_eq!(
@@ -958,7 +1110,7 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
     assert_eq!(fw.thread_sleep_count(), 0);
     assert_eq!(fw.thread_priority_change_count(), 1);
     assert_eq!(fw.semaphore_free_count(), 0);
-    assert!(pkg.stop());
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.semaphore_free_count(), 1);
 }
 
@@ -989,11 +1141,7 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
-    assert!(
-        !pkg.with_shared_state(crate::package::FloatOutBoySharedState::clone_startup_signal)
-            .expect("shared state")
-            .is_present()
-    );
+    assert!(!pkg.shared().clone_startup_signal().is_present());
 
     fw.terminate_threads_after_checks(2);
     assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());

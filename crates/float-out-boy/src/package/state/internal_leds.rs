@@ -2,13 +2,11 @@ use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedTravelDirection,
     FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
 };
-use vescpkg_rs::{FallibleBox, FirmwareMotorTelemetry, SystemInstant, TickDuration};
+use vescpkg_rs::{FallibleBox, FirmwareMotorTelemetry, SystemInstant, TickDuration, VescSeconds};
 
 use super::FloatOutBoyPackageState;
 
 mod driver;
-#[cfg(not(target_arch = "arm"))]
-mod hardware;
 
 use driver::FloatOutBoyInternalLedDriver;
 
@@ -66,18 +64,24 @@ pub(super) struct InternalLedSharedState {
 }
 
 #[derive(Clone, Copy)]
-struct InternalLedFrameSnapshot {
-    mode: crate::protocol::FloatOutBoyMode,
-    travel_direction: FloatOutBoyLedTravelDirection,
-    footpad: crate::protocol::FloatOutBoyFootpadState,
-    pitch: vescpkg_rs::Angle,
-    duty_cycle: f32,
-    motor_saturation: f32,
-    battery_saturation: f32,
+pub(in crate::package) struct InternalLedFrameSnapshot {
+    pub(in crate::package) mode: crate::protocol::FloatOutBoyMode,
+    pub(in crate::package) travel_direction: FloatOutBoyLedTravelDirection,
+    pub(in crate::package) footpad: crate::protocol::FloatOutBoyFootpadState,
+    pub(in crate::package) pitch: vescpkg_rs::Angle,
+    pub(in crate::package) duty_cycle: f32,
+    pub(in crate::package) motor_saturation: f32,
+    pub(in crate::package) battery_saturation: f32,
+}
+
+impl InternalLedSharedState {
+    pub(super) const fn operational_is_some(&self) -> bool {
+        self.operational.is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
-enum LedCommand {
+pub(in crate::package) enum LedCommand {
     None,
     UpdateConfig(FloatOutBoyLedsConfig),
     Replace {
@@ -87,11 +91,11 @@ enum LedCommand {
 
 /// Snapshot taken under the state lock and rendered outside it by `FloatOutBoyAuxWorker`.
 pub(in crate::package) struct InternalLedStepSnapshot {
-    command: LedCommand,
-    operational: Option<bool>,
-    confirmation: Option<SystemInstant>,
-    run_state: crate::protocol::FloatOutBoyRunState,
-    frame: Option<InternalLedFrameSnapshot>,
+    pub(in crate::package) command: LedCommand,
+    pub(in crate::package) operational: Option<bool>,
+    pub(in crate::package) confirmation: Option<SystemInstant>,
+    pub(in crate::package) run_state: crate::protocol::FloatOutBoyRunState,
+    pub(in crate::package) frame: Option<InternalLedFrameSnapshot>,
 }
 
 impl InternalLedStepSnapshot {
@@ -100,19 +104,18 @@ impl InternalLedStepSnapshot {
     }
 
     pub(in crate::package) fn needs_publication(&self, outcome: &InternalLedStepOutcome) -> bool {
-        // Only a hardware refresh can change pins or need a retry. It always
-        // clears the published status, even when replacing a working strip.
-        self.operational != Some(outcome.operational)
+        // Publish retry requests directly instead of relying on callers clearing `operational`.
+        outcome.retry_refresh || self.operational != Some(outcome.operational)
     }
 }
 
 /// Status and retry metadata published back after an unlocked LED step.
 #[derive(Clone, Copy)]
 pub(in crate::package) struct InternalLedStepOutcome {
-    confirmation: Option<SystemInstant>,
-    retry_refresh: bool,
-    operational: bool,
-    driver_uses_b6: bool,
+    pub(in crate::package) confirmation: Option<SystemInstant>,
+    pub(in crate::package) retry_refresh: bool,
+    pub(in crate::package) operational: bool,
+    pub(in crate::package) driver_uses_b6: bool,
 }
 
 /// Worker-owned internal LED renderer and DMA driver.
@@ -143,7 +146,24 @@ impl FloatOutBoyInternalLedOwner {
             .is_some_and(|runtime| runtime.driver.uses_b6())
     }
 
+    pub(in crate::package) fn needs_frame_for(&self, command: &LedCommand) -> bool {
+        match command {
+            LedCommand::Replace { configuration } => {
+                configuration.as_ref().is_some_and(|(_, c)| c.on)
+            }
+            LedCommand::UpdateConfig(next) => self
+                .runtime
+                .as_deref()
+                .is_some_and(|r| r.renderer.needs_frame(next)),
+            LedCommand::None => self
+                .runtime
+                .as_deref()
+                .is_some_and(|r| r.renderer.needs_frame(&r.config)),
+        }
+    }
+
     /// Apply a snapshot outside the package state lock and return status for publication.
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn run_step(
         &mut self,
         snapshot: &InternalLedStepSnapshot,
@@ -151,27 +171,12 @@ impl FloatOutBoyInternalLedOwner {
         current_time: f32,
         paint: impl FnOnce(&FloatOutBoyLedRenderer),
     ) -> InternalLedStepOutcome {
-        self.run_step_with_teardown(
-            snapshot,
-            telemetry,
-            current_time,
-            |runtime| runtime.driver.close(),
-            paint,
-        )
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn run_step_with_teardown(
-        &mut self,
-        snapshot: &InternalLedStepSnapshot,
-        telemetry: FirmwareMotorTelemetry,
-        current_time: f32,
-        teardown: impl FnOnce(&mut FloatOutBoyInternalLedRuntime) -> bool,
-        paint: impl FnOnce(&FloatOutBoyLedRenderer),
-    ) -> InternalLedStepOutcome {
         let retry_refresh = match snapshot.command {
             LedCommand::Replace { configuration } => {
-                let closed = self.runtime.as_deref_mut().is_none_or(teardown);
+                let closed = self
+                    .runtime
+                    .as_deref_mut()
+                    .is_none_or(|runtime| runtime.driver.close());
                 if closed {
                     self.runtime = None;
                     if let Some((hardware, config)) = configuration {
@@ -190,33 +195,30 @@ impl FloatOutBoyInternalLedOwner {
             if let Some(timestamp) = snapshot.confirmation {
                 runtime
                     .renderer
-                    .force_confirmation(timestamp.since_wrap().as_vesc_seconds().as_seconds());
+                    .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
             }
-            if runtime.renderer.update_with(
+            let input = snapshot.frame.map(|frame| FloatOutBoyLedUpdate {
+                run_state: snapshot.run_state,
+                mode: frame.mode,
+                travel_direction: frame.travel_direction,
+                footpad: frame.footpad,
+                pitch_degrees: frame.pitch.as_degrees(),
+                distance: telemetry.signed_trip_distance().distance().as_meters(),
+                battery_level: telemetry.battery_level().as_fraction(),
+                duty_cycle: frame.duty_cycle,
+                motor_current_saturation: frame.motor_saturation,
+                battery_current_saturation: frame.battery_saturation,
+                moving: telemetry
+                    .electrical_speed()
+                    .rpm()
+                    .as_revolutions_per_minute()
+                    .abs()
+                    > 10.0,
+            });
+            if runtime.renderer.update(
                 &runtime.config,
-                snapshot.run_state,
-                current_time,
-                || {
-                    let frame = snapshot.frame?;
-                    Some(FloatOutBoyLedUpdate {
-                        run_state: snapshot.run_state,
-                        mode: frame.mode,
-                        travel_direction: frame.travel_direction,
-                        footpad: frame.footpad,
-                        pitch_degrees: crate::protocol::degrees(frame.pitch),
-                        distance: telemetry.signed_trip_distance().distance().as_meters(),
-                        battery_level: telemetry.battery_level().as_fraction(),
-                        duty_cycle: frame.duty_cycle,
-                        motor_current_saturation: frame.motor_saturation,
-                        battery_current_saturation: frame.battery_saturation,
-                        moving: telemetry
-                            .electrical_speed()
-                            .rpm()
-                            .as_revolutions_per_minute()
-                            .abs()
-                            > 10.0,
-                    })
-                },
+                input,
+                VescSeconds::from_seconds(current_time),
             ) && runtime.driver.render(&runtime.renderer)
             {
                 paint(&runtime.renderer);
@@ -228,6 +230,13 @@ impl FloatOutBoyInternalLedOwner {
             retry_refresh,
             operational: self.is_operational(),
             driver_uses_b6: self.uses_b6(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_close_for_test(&mut self) {
+        if let Some(runtime) = self.runtime.as_deref_mut() {
+            runtime.driver.fail_next_close();
         }
     }
 
@@ -314,6 +323,7 @@ impl FloatOutBoyPackageState {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn take_internal_led_step(
         &mut self,
         owner: &FloatOutBoyInternalLedOwner,
@@ -350,19 +360,7 @@ impl FloatOutBoyPackageState {
             PendingLedUpdate::None => LedCommand::None,
         };
         let ride_state = self.all_data_payloads.ride_state();
-        let drawing = match &command {
-            LedCommand::Replace { configuration } => {
-                configuration.as_ref().is_some_and(|(_, c)| c.on)
-            }
-            LedCommand::UpdateConfig(next) => owner
-                .runtime
-                .as_deref()
-                .is_some_and(|r| r.renderer.needs_frame(next)),
-            LedCommand::None => owner
-                .runtime
-                .as_deref()
-                .is_some_and(|r| r.renderer.needs_frame(&r.config)),
-        };
+        let drawing = owner.needs_frame_for(&command);
         let frame = (drawing
             && ride_state.run_state() != crate::protocol::FloatOutBoyRunState::Startup)
             .then(|| {
@@ -402,6 +400,65 @@ impl FloatOutBoyPackageState {
         }
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn prepare_aux_led_state(
+        &mut self,
+        system_time_ticks: Option<SystemInstant>,
+    ) -> crate::package::threads::AuxLedState {
+        if let Some(now) = system_time_ticks {
+            self.internal_leds.confirmation_cooldown.expire(now);
+            if let Some(timestamp) = self
+                .internal_leds
+                .pending_confirmation
+                .take()
+                .filter(|&timestamp| !ConfirmationCooldown::Active(timestamp).can_trigger(now))
+            {
+                self.main_to_aux_confirm_seq = self.main_to_aux_confirm_seq.wrapping_add(1);
+                self.main_to_aux_confirm_ticks = timestamp.as_ticks();
+            }
+        }
+        match core::mem::take(&mut self.internal_leds.pending_update) {
+            PendingLedUpdate::Refresh => {
+                let hw_opt = self
+                    .serialized_config
+                    .led_hardware()
+                    .filter(|hw| hw.mode.uses_internal_leds());
+                if let Some(hardware) =
+                    hw_opt.filter(|_| self.serialized_config.has_valid_led_effects())
+                {
+                    self.internal_leds.driver_uses_b6 |=
+                        hardware.pin == crate::leds::FloatOutBoyLedPin::B6;
+                    self.main_to_aux_replace_open = true;
+                } else {
+                    self.main_to_aux_replace_open = false;
+                }
+                self.main_to_aux_replace_seq = self.main_to_aux_replace_seq.wrapping_add(1);
+            }
+            PendingLedUpdate::EffectsDirty => {
+                if self.serialized_config.has_valid_led_effects() {
+                    self.main_to_aux_effects_seq = self.main_to_aux_effects_seq.wrapping_add(1);
+                }
+            }
+            PendingLedUpdate::None => {}
+        }
+
+        let (motor_saturation, battery_saturation) = self.current_saturations();
+        crate::package::threads::AuxLedState {
+            replace_seq: self.main_to_aux_replace_seq,
+            replace_open: self.main_to_aux_replace_open,
+            effects_seq: self.main_to_aux_effects_seq,
+            confirmation_seq: self.main_to_aux_confirm_seq,
+            confirmation_ticks: self.main_to_aux_confirm_ticks,
+            motor_saturation,
+            battery_saturation,
+        }
+    }
+
+    pub(in crate::package) fn has_pending_main_to_aux_command(&self) -> bool {
+        self.internal_leds.pending_update != PendingLedUpdate::None
+            || self.internal_leds.pending_confirmation.is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn internal_leds_operational(&self) -> bool {
         self.internal_leds.operational == Some(true)
@@ -421,6 +478,10 @@ impl FloatOutBoyPackageState {
     pub(crate) fn internal_led_confirmation_start_for_test(&self) -> Option<f32> {
         self.internal_leds
             .pending_confirmation
+            .or_else(|| {
+                (self.main_to_aux_confirm_seq != 0)
+                    .then(|| SystemInstant::from_ticks(self.main_to_aux_confirm_ticks))
+            })
             .map(|timestamp| timestamp.since_wrap().as_vesc_seconds().as_seconds())
     }
 }
@@ -436,11 +497,10 @@ fn configure_runtime(
     if !hardware.mode.uses_internal_leds() {
         return None;
     }
-    let runtime = FloatOutBoyInternalLedRuntime {
+    let mut runtime = FallibleBox::try_init_with(|| FloatOutBoyInternalLedRuntime {
         renderer: FloatOutBoyLedRenderer::new(hardware, config, 0.0),
         config,
         driver: FloatOutBoyInternalLedDriver::new(hardware),
-    };
-    let mut runtime = FallibleBox::try_new(runtime).ok()?;
+    })?;
     runtime.driver.open().then_some(runtime)
 }

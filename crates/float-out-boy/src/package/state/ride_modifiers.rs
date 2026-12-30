@@ -66,6 +66,7 @@ fn motor_direction(erpm: Rpm, torque: MotorTorque) -> SmoothSetpointDirection {
 }
 
 fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
+    let value = if value.is_finite() { value } else { 0.0 };
     if value < min {
         min
     } else if value > max {
@@ -194,7 +195,7 @@ pub(super) struct RideModifierState {
 pub(super) struct AtrReadings {
     pub(super) accel_diff: f32,
     pub(super) speed_boost: f32,
-    pub(super) transition_boost: crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost,
+    pub(super) transition_boost: f32,
 }
 
 impl Default for AtrReadings {
@@ -229,12 +230,8 @@ impl RideModifierState {
             transition_boost: self.atr_transition_boost(),
         }
     }
-    pub(super) const fn atr_transition_boost(
-        &self,
-    ) -> crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost {
-        crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost::from_factor(
-            self.atr.transition_boost.factor(),
-        )
+    pub(super) const fn atr_transition_boost(&self) -> f32 {
+        self.atr.transition_boost.factor()
     }
 
     pub(super) fn reset(&mut self) {
@@ -512,6 +509,11 @@ impl RideModifierState {
     ) {
         let strength = config.turn_tilt_strength().value();
         if strength == 0.0 {
+            // Unlike Refloat C (`turn_tilt.c:89-91`), which returns early and leaves
+            // an existing offset frozen, decay smoothly back to zero mid-ride.
+            self.turn
+                .angle
+                .update(Angle::ZERO, direction, FilteredSlewMultiplier::ONE, elapsed);
             return;
         }
         // C map: turn target gates, boosts, direction, and ramp mirror

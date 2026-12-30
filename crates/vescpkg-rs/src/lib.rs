@@ -257,19 +257,21 @@ pub(crate) mod ffi {
         mc_stat_current_max, mc_stat_power_avg, mc_stat_power_max, mc_stat_reset,
         mc_stat_speed_avg, mc_stat_speed_max, mc_stat_temp_mosfet_avg, mc_stat_temp_mosfet_max,
         mc_stat_temp_motor_avg, mc_stat_temp_motor_max, mc_temp_fet_filtered,
-        mc_temp_motor_filtered, mc_update_pid_pos_offset, mc_wait_for_motor_release, mutex_create,
-        mutex_lock, mutex_unlock, packet_init, packet_process_byte, packet_reset,
-        packet_send_packet, plot_add_graph, plot_init, plot_send_points, plot_set_graph,
-        read_eeprom_var, read_nvm, request_terminate, sem_create, sem_reset, sem_signal, sem_wait,
-        sem_wait_to, send_app_data, set_app_data_handler, set_cfg_float, set_cfg_int,
-        should_terminate, shutdown_disable, sleep_us, spawn, store_cfg, store_eeprom_var,
-        system_time, system_time_ticks, terminal_register_command_callback,
+        mc_temp_motor_filtered, mc_update_pid_pos_offset, mc_wait_for_motor_release, packet_init,
+        packet_process_byte, packet_reset, packet_send_packet, plot_add_graph, plot_init,
+        plot_send_points, plot_set_graph, read_eeprom_var, read_nvm, request_terminate, sem_create,
+        sem_reset, sem_signal, sem_wait, sem_wait_to, send_app_data, set_app_data_handler,
+        set_cfg_float, set_cfg_int, should_terminate, shutdown_disable, sleep_us, spawn, store_cfg,
+        store_eeprom_var, system_time, system_time_ticks, terminal_register_command_callback,
         terminal_unregister_callback, thread_set_priority, timer_seconds_elapsed_since,
         timer_time_now, ts_to_age_s, uart_read, uart_read_available, uart_start, uart_write,
         uart_write_available, wipe_nvm, write_nvm,
     };
     #[cfg(test)]
     pub use selected_ffi::{clear_pad, io_get_st_pin, set_pad, set_pad_mode};
+    #[cfg(not(all(feature = "test-support", not(test))))]
+    #[allow(unused_imports)]
+    pub use selected_ffi::{mutex_create, mutex_lock, mutex_unlock};
     #[cfg(any(test, not(feature = "test-support")))]
     use vescpkg_rs_sys::raw as selected_ffi;
 }
@@ -294,7 +296,7 @@ pub fn init_zeroed_bytes<const N: usize>() -> impl pin_init::Init<[u8; N], core:
     })
 }
 #[cfg(feature = "macros")]
-pub use vescpkg_derive::{VescConfig, VescMessage};
+pub use vescpkg_derive::{SeqlockField, VescConfig, VescMessage};
 
 /// Hidden runtime helpers called by `#[derive(VescMessage)]` and `#[derive(VescConfig)]`.
 #[cfg(feature = "macros")]
@@ -400,7 +402,7 @@ pub use extension::{ExtensionDescriptor, ExtensionName, ExtensionRegistration};
 pub use extension::{
     FromLispArgs, FromLispValue, IntoLispValue, LbmExtension, LispArgs, LispContextId, LispCtx,
     LispFlatValue, LispFlatValueBuilder, LispFlatValueError, LispIntegerError, LispList,
-    LispListError, LispMessageError, LispProcess, LispSymbol, LispValue, StatefulLbmExtension,
+    LispListError, LispMessageError, LispProcess, LispSymbol, LispValue,
 };
 pub use fault_history::{FIRMWARE_FAULT_ALERT_ID, FirmwareFaultHistory, FirmwareFaultRecord};
 pub use inputs::{
@@ -432,9 +434,9 @@ pub use bms::{
     BmsTemperature, BmsTemperaturePolicy, BmsThresholds, BmsThresholdsError,
 };
 pub use firmware::{
-    AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyError, AppDataReplyOutcome,
-    ConfigBytes, ConfigXml, FirmwareEffects, MAX_APP_DATA_PAYLOAD_LEN, StatefulCallbackContext,
-    StatefulCustomConfigCallback,
+    AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyBuffer, AppDataReplyError,
+    AppDataReplyOutcome, AppDataReplyStorage, ConfigBytes, ConfigXml, CustomConfigHandler,
+    FirmwareEffects, MAX_APP_DATA_PAYLOAD_LEN, NoAppDataReply, SlowIo,
 };
 pub(crate) use firmware::{firmware_array, loader_info_mut};
 pub use gnss::{Gnss, GnssError, GnssSnapshot};
@@ -448,7 +450,7 @@ pub use imu::{
     ImuReadCallbackLease, ImuReadHandler, ImuReadiness, ReadyFirmwareImu,
     register_imu_read_callback,
 };
-pub use init::{PackageStart, PackageStartError, ServiceStatus, StatefulPackageStart, VescPackage};
+pub use init::{PackageStartContext, PackageStartError, PayloadInit, ServiceStatus, VescPackage};
 pub use motor::{
     DirectionalCurrentLimits, FirmwareMotorOutput, FirmwareMotorTelemetry, MotorCommandError,
     MotorCommandSession, MotorReleaseOutcome, MotorSessionError, current_limit_saturation,
@@ -458,23 +460,25 @@ pub use nvm::{Nvm, NvmCapacity, NvmEffects, NvmError, NvmOffset};
 pub use packet::OwnedPacketRegistration;
 pub use packet::{PacketCodec, PacketError, PacketHandler, PacketRegistration};
 pub use plot::{FinitePlotPoint, GraphHandle, InitializedPlot, Plot, PlotError, SelectedGraph};
-pub use runtime::{
-    MAX_RETAINED_TOMBSTONE_GENERATIONS, PackageRuntimeState, PackageStateAccess, PackageStateStore,
-    PackageStopDisposition, SharedPackageRuntimeState,
-};
+pub use runtime::{MAX_RETAINED_TOMBSTONE_GENERATIONS, PackageStopDisposition};
 pub use sample_rate_tracker::{
     SampleRateTracker, SampleRateTrackingPolicy, SampleRateTrackingPolicyError,
 };
-pub use sync::{AtomicBitmask, AtomicFlag, FirmwareMutex, FirmwareSemaphore, SemaphoreWaitOutcome};
+#[cfg(feature = "in-place-init")]
+pub use sync::{__seqlock_init_pair, SeqlockDefaultInit};
+pub use sync::{
+    AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,
+    OptionSeqlockStorage, OwnerCell, OwnerPerm, PackageMutex, ProducerPerm, SemaphoreWaitOutcome,
+    Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter, SpscPushError,
+    SpscQueue, WriterPerm,
+};
 pub use terminal::{
     StatefulTerminalHandler, StatefulTerminalRegistration, Terminal, TerminalArgs, TerminalError,
     TerminalHandler, TerminalRegistration,
 };
 pub use thread::{
-    Firmware, FirmwareThread, FirmwareThreadControl, FirmwareThreads, SpawnThreadSpec,
-    StatefulThread, StatelessFirmwareThread, StatelessThread, StatelessThreadContext,
-    ThreadContext, ThreadError, ThreadName, ThreadSpec, ThreadSpecGroup, ThreadWorkingAreaSize,
-    ThreadWorkingAreaSizeError, TypedThreadSpec, Worker, WorkerThread,
+    Firmware, FirmwareThreadControl, FirmwareThreads, ThreadError, ThreadName,
+    ThreadWorkingAreaSize, ThreadWorkingAreaSizeError, Worker,
 };
 pub use uart::{Uart, UartError, UartSession};
 
@@ -505,7 +509,8 @@ pub use commands::{CommandError, CommandReplyHandler, CommandReplyLease, Command
 pub use commands::{TerminalProbeBranchOutcome, TerminalProbeOutcome, TerminalProbePatterns};
 pub use gpio::{
     AnalogGpioLease, AnalogPin, DigitalGpioLease, DigitalInputMode, DigitalOutputLevel,
-    DigitalOutputMode, DigitalPin, Gpio, GpioError, GpioMode, Input, Output, Unconfigured,
+    DigitalOutputMode, DigitalPin, Gpio, GpioError, GpioMode, Input, Output, OwnedAnalogPin,
+    Unconfigured,
 };
 pub use pwm::{
     PwmCallback, PwmCallbackError, PwmCallbackHandler, PwmCallbackLease, TypedPwmCallbackLease,
@@ -527,20 +532,18 @@ pub mod prelude {
         SystemInstant, Temperature, TickDuration, Torque, VescSeconds, Voltage,
     };
     pub use crate::{
-        AppDataHandler, AppDataPacket, AppDataReply, ExtensionDescriptor, ExtensionName,
-        ExtensionRegistration, Firmware, FirmwareClock, FirmwareEffects, FirmwareMutex,
-        FirmwareSemaphore, FirmwareThread, FirmwareThreadControl, FirmwareThreads, FromLispArgs,
-        FromLispValue, HighResInstant, IntoLispValue, LbmExtension, LispArgs, LispCtx, LispValue,
-        PackageStart, PackageStartError, PackageStopDisposition, SampleTime, SemaphoreWaitOutcome,
-        ServiceStatus, SpawnThreadSpec, StatefulCallbackContext, StatefulCustomConfigCallback,
-        StatefulLbmExtension, StatefulPackageStart, StatefulThread, StatelessFirmwareThread,
-        StatelessThread, StatelessThreadContext, ThreadContext, ThreadName, ThreadSpec,
-        ThreadWorkingAreaSize, TimedSnapshot, TypedThreadSpec, VescPackage, Worker, WorkerThread,
+        AppDataHandler, AppDataPacket, AppDataReply, CustomConfigHandler, ExtensionDescriptor,
+        ExtensionName, ExtensionRegistration, Firmware, FirmwareClock, FirmwareEffects,
+        FirmwareSemaphore, FirmwareThreadControl, FirmwareThreads, FromLispArgs, FromLispValue,
+        HighResInstant, IntoLispValue, LbmExtension, LispArgs, LispCtx, LispValue, PackageMutex,
+        PackageStartContext, PackageStartError, PackageStopDisposition, PayloadInit, SampleTime,
+        SemaphoreWaitOutcome, ServiceStatus, ThreadName, ThreadWorkingAreaSize, TimedSnapshot,
+        VescPackage, Worker,
     };
     #[cfg(feature = "alloc")]
     pub use crate::{FallibleArc, FallibleBox, VescAllocator};
     #[cfg(feature = "macros")]
-    pub use crate::{VescConfig, VescMessage};
+    pub use crate::{SeqlockField, VescConfig, VescMessage};
 }
 
 /// VESC-domain semantic wrappers over generic embedded units.
@@ -611,18 +614,10 @@ mod tests {
             FocAudioSampleTable, GpioError, GpioMode, InputError, InputsEffects, LispContextId,
             LispFlatValue, LispMessageError, LispProcess, LispSymbol, MotorCommandError,
             MotorCommandSession, MotorCurrentLimit, MotorReleaseOutcome, MotorSessionError,
-            NvmEffects, PackageRuntimeState, PackageStateStore, PacketHandler, PacketRegistration,
-            PpmSnapshot, RemoteInputSnapshot, SampleRateTracker, SettingsMut, ShutdownInhibit,
-            TimeoutSnapshot, UartDuplexMode,
+            NvmEffects, PacketHandler, PacketRegistration, PpmSnapshot, RemoteInputSnapshot,
+            SampleRateTracker, SettingsMut, ShutdownInhibit, TimeoutSnapshot, UartDuplexMode,
         };
 
-        struct DummyState;
-        static DUMMY_STATE: PackageStateStore<DummyState> = PackageStateStore::new();
-        impl PackageRuntimeState for DummyState {
-            fn runtime_store() -> &'static PackageStateStore<Self> {
-                &DUMMY_STATE
-            }
-        }
         struct DummyPacketHandler;
         impl PacketHandler for DummyPacketHandler {
             fn send(_data: &[u8]) {}
@@ -654,9 +649,7 @@ mod tests {
         let _: Option<FirmwareEffects> = None;
         let _: Option<AppDataPacket<'_>> = None;
         let _: Option<AppDataReply<'_>> = None;
-        let _: Option<fn(&mut StatefulCallbackContext<'_, DummyState>)> = None;
-        let _: Option<PackageStart<'_>> = None;
-        let _: Option<StatefulPackageStart<'_, DummyState>> = None;
+        let _: Option<PackageMutex<u8>> = None;
         let _: Option<Eeprom<'_>> = None;
         let _: Option<SettingsMut<'_>> = None;
         let _: Option<NvmEffects<'_>> = None;

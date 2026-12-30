@@ -6,8 +6,11 @@
 
 use core::ffi::c_int;
 use core::ptr::NonNull;
+#[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_arch = "arm")]
+use crate::runtime::flag_bits;
 use crate::{AudioChannel, Frequency, SampleRate, VescSeconds, Voltage};
 
 #[cfg(not(target_arch = "arm"))]
@@ -167,32 +170,32 @@ impl FocAudio {
         #[cfg(target_arch = "arm")]
         let flags = crate::runtime::current_callback_flags().ok_or(FocAudioError::Unavailable)?;
         #[cfg(target_arch = "arm")]
-        let lease = &flags.audio_sample_table_lease;
+        let claimed = flags.try_claim(flag_bits::AUDIO_SAMPLE_TABLE_LEASE);
         #[cfg(not(target_arch = "arm"))]
-        let lease = &AUDIO_SAMPLE_TABLE_LEASE;
-        if lease
+        let claimed = AUDIO_SAMPLE_TABLE_LEASE
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+            .is_ok();
+        if !claimed {
             return Err(FocAudioError::Busy);
         }
         // SAFETY: `samples` is a non-empty `'static` slice of `length` finite
         // `f32` values, and `AUDIO_SAMPLE_TABLE_LEASE` serializes table ownership.
-        match unsafe {
+        let installed = unsafe {
             crate::ffi::foc_set_audio_sample_table(
                 c_int::from(channel.as_u8()),
                 samples.as_ptr(),
                 length,
             )
-        } {
-            None => {
-                release_sample_table(lease);
-                Err(FocAudioError::Unavailable)
-            }
-            Some(false) => {
-                release_sample_table(lease);
-                Err(FocAudioError::Rejected)
-            }
+        };
+        if installed != Some(true) {
+            #[cfg(target_arch = "arm")]
+            flags.clear(flag_bits::AUDIO_SAMPLE_TABLE_LEASE);
+            #[cfg(not(target_arch = "arm"))]
+            AUDIO_SAMPLE_TABLE_LEASE.store(false, Ordering::Release);
+        }
+        match installed {
+            None => Err(FocAudioError::Unavailable),
+            Some(false) => Err(FocAudioError::Rejected),
             Some(true) => Ok(FocAudioSampleTable {
                 audio: *self,
                 #[cfg(target_arch = "arm")]
@@ -224,9 +227,9 @@ impl Drop for FocAudioSampleTable {
         // Keep the lease bit set if firmware cannot stop and clear the active table.
         if self.audio.stop(FocAudioStopMode::Reset).is_ok() {
             #[cfg(target_arch = "arm")]
-            release_sample_table(&self.flags.audio_sample_table_lease);
+            self.flags.clear(flag_bits::AUDIO_SAMPLE_TABLE_LEASE);
             #[cfg(not(target_arch = "arm"))]
-            release_sample_table(&AUDIO_SAMPLE_TABLE_LEASE);
+            AUDIO_SAMPLE_TABLE_LEASE.store(false, Ordering::Release);
         }
     }
 }
@@ -268,10 +271,6 @@ fn nonnegative(value: f32) -> Result<f32, FocAudioError> {
 
 fn c_int_length(length: usize) -> Result<c_int, FocAudioError> {
     c_int::try_from(length).map_err(|_| FocAudioError::BufferTooLong)
-}
-
-fn release_sample_table(lease: &AtomicBool) {
-    lease.store(false, Ordering::Release);
 }
 
 fn command_result(result: Option<bool>) -> Result<(), FocAudioError> {

@@ -3,19 +3,39 @@
 //! Integration coverage for typed controller input and safety state.
 
 use vescpkg_rs::{
-    InputError, PackageRuntimeState, PackageStateStore, PpmInput, RemoteInputSnapshot,
-    ShutdownInhibit,
+    Firmware, FirmwareEffects, InputError, NoAppDataReply, PackageMutex, PackageStartContext,
+    PackageStartError, PackageStopDisposition, PayloadInit, PpmInput, RemoteInputSnapshot,
+    ShutdownInhibit, VescPackage,
 };
 
 struct PackageState {
-    _inhibit: Option<ShutdownInhibit>,
+    _inhibit: PackageMutex<Option<ShutdownInhibit>>,
 }
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct InhibitPackage;
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+impl VescPackage for InhibitPackage {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let inhibit = fw.inputs().inhibit_shutdown().expect("shutdown slot");
+        payload.write_shared(PackageState {
+            _inhibit: PackageMutex::new(Some(inhibit)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -137,16 +157,11 @@ fn shutdown_inhibition_is_exclusive_and_restored_on_drop() {
 #[test]
 fn package_stop_restores_shutdown_inhibition_before_next_guard() {
     let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let inhibit = firmware.inputs().inhibit_shutdown().expect("shutdown slot");
+    let package = firmware
+        .start_package::<InhibitPackage>()
+        .expect("start package with shutdown inhibition");
     assert!(firmware.shutdown_disabled());
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _inhibit: Some(inhibit),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
     assert!(!firmware.shutdown_disabled());
 
     let _reacquired = firmware

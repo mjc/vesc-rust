@@ -25,11 +25,10 @@ use std::cell::Cell;
 fn startup_expires_disengage_epoch_one_minute_like_fixed_refloat() {
     let now = SystemInstant::from_ticks(1_000_000);
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut local = super::MainLoopLocalState::default();
 
-    state.initialize_time_epochs(&mut local, now);
+    state.initialize_time_epochs(now);
 
-    assert_eq!(local.engage_ticks, now);
+    assert_eq!(state.engage_ticks, now);
     assert_eq!(
         state.disengage_ticks,
         SystemInstant::from_ticks(now.as_ticks().wrapping_sub(600_000))
@@ -40,9 +39,8 @@ fn startup_expires_disengage_epoch_one_minute_like_fixed_refloat() {
 #[test]
 fn startup_epoch_also_controls_bms_connection_grace_like_refloat() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut local = super::MainLoopLocalState::default();
     enable_bms(&mut state);
-    state.initialize_time_epochs(&mut local, SystemInstant::from_ticks(10_000));
+    state.initialize_time_epochs(SystemInstant::from_ticks(10_000));
 
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(60_001));
 
@@ -157,7 +155,7 @@ fn startup_balance_filter_uses_firmware_orientation_like_float_out_boy_data_init
         ),
     ));
 
-    assert!((state.balance_filter.pitch().as_radians() - 0.2).abs() < 1.0e-5);
+    assert!((state.test_imu.balance_filter.pitch().as_radians() - 0.2).abs() < 1.0e-5);
 }
 
 #[test]
@@ -190,14 +188,14 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
     );
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(1.2)));
-    state.pid.integral_torque = state
+    state.test_imu.pid.integral_torque = state
         .motor_torque_constant()
         .torque_from_motor_current(MotorCurrent::new(Current::from_amps(8.0)));
-    state.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
-    state.pid.kp_brake_scale = PidScale::new(0.2);
-    state.pid.kp2_brake_scale = PidScale::new(0.3);
-    state.pid.kp_accel_scale = PidScale::new(0.4);
-    state.pid.kp2_accel_scale = PidScale::new(0.5);
+    state.test_imu.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
+    state.test_imu.pid.kp_brake_scale = PidScale::new(0.2);
+    state.test_imu.pid.kp2_brake_scale = PidScale::new(0.3);
+    state.test_imu.pid.kp_accel_scale = PidScale::new(0.4);
+    state.test_imu.pid.kp2_accel_scale = PidScale::new(0.5);
 
     tick(&mut state, &telemetry, app_data.as_ticks());
 
@@ -274,9 +272,7 @@ fn disabled_config_applies_when_imu_timeout_stops_running() {
     );
     state.initialize_imu_timeout(SystemInstant::from_ticks(0));
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
     let _ = state.refresh_main_loop_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         motor,
@@ -295,6 +291,63 @@ fn disabled_config_applies_when_imu_timeout_stops_running() {
         state.all_data_payloads().beep_reason(),
         crate::protocol::FloatOutBoyBeepReason::Error,
     );
+}
+
+#[test]
+fn imu_timeout_while_running_commands_motor_stop_and_idle_brake() {
+    {
+        let stationary = FirmwareTest::new();
+        stationary.set_imu_ready(true);
+        let imu = stationary.imu();
+        let motor = stationary.motor();
+        let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+        state.initialize_shared_time_epochs(SystemInstant::from_ticks(0));
+        state.initialize_imu_timeout(SystemInstant::from_ticks(0));
+
+        let _ = state.refresh_main_loop_runtime_state(
+            stationary.telemetry(),
+            &imu,
+            motor,
+            AdcVoltage::new(Voltage::from_volts(3.0)),
+            AdcVoltage::new(Voltage::from_volts(3.0)),
+            SystemInstant::from_ticks(1_001),
+        );
+        assert_eq!(
+            state.all_data_payloads().ride_state().run_state(),
+            FloatOutBoyRunState::Ready
+        );
+        assert!(stationary.reset_timeout_count() >= 1);
+        assert_eq!(stationary.current_command_count(), 1);
+        assert_f32_eq!(stationary.commanded_current().current().as_amps(), 0.0);
+    }
+
+    let moving = FirmwareTest::new().with_runtime_motor(
+        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(5_000.0)),
+        VehicleSpeed::new(Speed::from_meters_per_second(5.0)),
+        TotalMotorCurrent::new(Current::ZERO),
+        InputCurrent::new(Current::ZERO),
+        DutyCycle::new(SignedRatio::from_ratio_const(0.2)),
+    );
+    moving.set_imu_ready(true);
+    let imu = moving.imu();
+    let motor = moving.motor();
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    state.initialize_shared_time_epochs(SystemInstant::from_ticks(0));
+    state.initialize_imu_timeout(SystemInstant::from_ticks(0));
+    let _ = state.refresh_main_loop_runtime_state(
+        moving.telemetry(),
+        &imu,
+        motor,
+        AdcVoltage::new(Voltage::from_volts(3.0)),
+        AdcVoltage::new(Voltage::from_volts(3.0)),
+        SystemInstant::from_ticks(1_001),
+    );
+    assert_eq!(
+        state.all_data_payloads().ride_state().run_state(),
+        FloatOutBoyRunState::Ready
+    );
+    assert!(moving.reset_timeout_count() >= 1);
+    assert_eq!(moving.brake_current_command_count(), 1);
 }
 
 #[test]
@@ -320,17 +373,16 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     let mut state =
         FloatOutBoyPackageState::new(payloads.with_balance_pitch(Angle::from_radians(0.05)));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
-    state.pid.integral_torque = state
+    state.test_imu.pid.integral_torque = state
         .motor_torque_constant()
         .torque_from_motor_current(MotorCurrent::new(Current::from_amps(8.0)));
-    state.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
-    state.pid.kp_brake_scale = PidScale::new(0.2);
-    state.pid.kp2_brake_scale = PidScale::new(0.3);
-    state.pid.kp_accel_scale = PidScale::new(0.4);
-    state.pid.kp2_accel_scale = PidScale::new(0.5);
+    state.test_imu.softstart_pid_limit = MotorCurrent::new(Current::from_amps(10.0));
+    state.test_imu.pid.kp_brake_scale = PidScale::new(0.2);
+    state.test_imu.pid.kp2_brake_scale = PidScale::new(0.3);
+    state.test_imu.pid.kp_accel_scale = PidScale::new(0.4);
+    state.test_imu.pid.kp2_accel_scale = PidScale::new(0.5);
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, app_data.as_ticks());
+    super::super::test_support::tick(&mut state, &telemetry, app_data.as_ticks());
 
     let payloads = state.all_data_payloads();
     let ride_state = payloads.ride_state();
@@ -357,7 +409,7 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     }
     assert_eq!(state.balance_loop(), crate::balance::LoopState::default());
     assert_eq!(
-        local.motor_kinematics.motion.average(),
+        state.motor_kinematics.motion.average(),
         vescpkg_rs::RpmPerSecond::ZERO
     );
     assert_eq!(
@@ -446,8 +498,7 @@ fn foc_id_current_refreshes_like_float_out_boy_all_data() {
         FirmwareTest::new().with_d_axis_current(Some(DCurrent::new(Current::from_amps(-4.0))));
     let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut local = super::MainLoopLocalState::default();
-    state.refresh_runtime_state(&mut local, telemetry.telemetry(), &imu, now);
+    state.refresh_runtime_state(telemetry.telemetry(), &imu, now);
 
     let (handled, packet) = send_app_data_reply(
         &mut state,
@@ -650,8 +701,7 @@ fn stale_duty_warning_does_not_cancel_current_footpad_warning() {
         crate::config::FloatOutBoyConfigImage::DUTY_BEEP_ENABLED_FIELD,
         true,
     ));
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, now.as_ticks());
+    super::super::test_support::tick(&mut state, &telemetry, now.as_ticks());
     assert_eq!(
         state.all_data_payloads().beep_reason(),
         FloatOutBoyBeepReason::Duty
@@ -672,12 +722,7 @@ fn stale_duty_warning_does_not_cancel_current_footpad_warning() {
             FloatOutBoyFootpadState::None,
         ));
     let telemetry = telemetry.with_motor_erpm(3_000.0);
-    super::super::test_support::tick_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        now.as_ticks().wrapping_add(1),
-    );
+    super::super::test_support::tick(&mut state, &telemetry, now.as_ticks().wrapping_add(1));
 
     assert_eq!(
         state.all_data_payloads().beep_reason(),
@@ -1271,9 +1316,9 @@ fn set_protective_ride_state(
     };
 }
 
-fn settle_motor_acceleration(local: &mut super::MainLoopLocalState, motor_erpm: Rpm) {
+fn settle_motor_acceleration(state: &mut FloatOutBoyPackageState, motor_erpm: Rpm) {
     for _ in 0..255 {
-        local
+        state
             .motor_kinematics
             .motion
             .record(motor_erpm, VescSeconds::from_seconds(1.0 / 720.0));
@@ -1290,11 +1335,10 @@ fn tick_running_protective_pushback(
 
 fn tick_running_protective_pushback_with(
     state: &mut FloatOutBoyPackageState,
-    local: &mut super::MainLoopLocalState,
     telemetry: &FirmwareTest,
     now: SystemInstant,
 ) {
-    super::super::test_support::tick_with(state, local, telemetry, now.as_ticks());
+    super::super::test_support::tick(state, telemetry, now.as_ticks());
 }
 
 fn enable_bms(state: &mut FloatOutBoyPackageState) {
@@ -1690,11 +1734,9 @@ fn darkride_with_wheelslip_freezes_ride_modifiers_until_upright_resume() {
     state.reconfigure_main_loop_filters(crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE);
 
     // Build non-zero torque tilt while upright so the modifier state is seeded.
-    let mut local = super::MainLoopLocalState::for_state(&state);
     for tick in 1..=20 {
         tick_running_protective_pushback_with(
             &mut state,
-            &mut local,
             &telemetry,
             SystemInstant::from_ticks(tick),
         );
@@ -1717,12 +1759,7 @@ fn darkride_with_wheelslip_freezes_ride_modifiers_until_upright_resume() {
             FloatOutBoyFootpadState::None,
         ))
         .with_ride_state(darkride_wheelslip);
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(21),
-    );
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(21));
     let during_darkride = state.all_data_payloads().setpoints();
     assert_eq!(
         state.all_data_payloads().ride_state().darkride(),
@@ -1741,12 +1778,7 @@ fn darkride_with_wheelslip_freezes_ride_modifiers_until_upright_resume() {
                 Voltage::from_volts(3.0),
                 FloatOutBoyFootpadState::Both,
             ));
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(22),
-    );
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(22));
     let resumed = state.all_data_payloads().setpoints();
     assert_eq!(
         state.all_data_payloads().ride_state().darkride(),
@@ -1771,15 +1803,14 @@ fn running_wheelslip_refreshes_timer_and_zeros_target_above_max_duty_like_float_
         FloatOutBoyWheelSlipState::Detected,
     );
     state.traction_control = true;
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    settle_motor_acceleration(&mut local, Rpm::from_revolutions_per_minute(1_000.0));
-    local.wheelslip_ticks = SystemInstant::from_ticks(1);
+    settle_motor_acceleration(&mut state, Rpm::from_revolutions_per_minute(1_000.0));
+    state.wheelslip_ticks = SystemInstant::from_ticks(1);
     let now = SystemInstant::from_ticks(5_000);
 
-    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+    tick_running_protective_pushback_with(&mut state, &telemetry, now);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 
-    assert_eq!(local.wheelslip_ticks, now);
+    assert_eq!(state.wheelslip_ticks, now);
     assert!(!state.traction_control);
     assert_eq!(
         state.all_data_payloads().ride_state().wheelslip(),
@@ -1805,27 +1836,16 @@ fn running_wheelslip_exit_uses_strict_timer_and_raw_duty_thresholds_like_float_o
         FloatOutBoySetpointAdjustment::None,
         FloatOutBoyWheelSlipState::Detected,
     );
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    settle_motor_acceleration(&mut local, Rpm::from_revolutions_per_minute(1_000.0));
-    local.wheelslip_ticks = SystemInstant::from_ticks(0);
+    settle_motor_acceleration(&mut state, Rpm::from_revolutions_per_minute(1_000.0));
+    state.wheelslip_ticks = SystemInstant::from_ticks(0);
 
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(2_000),
-    );
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(2_000));
     assert_eq!(
         state.all_data_payloads().ride_state().wheelslip(),
         FloatOutBoyWheelSlipState::Detected
     );
 
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(2_001),
-    );
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(2_001));
     assert_eq!(
         state.all_data_payloads().ride_state().wheelslip(),
         FloatOutBoyWheelSlipState::None
@@ -1844,16 +1864,10 @@ fn running_wheelslip_exit_uses_strict_timer_and_raw_duty_thresholds_like_float_o
         FloatOutBoySetpointAdjustment::None,
         FloatOutBoyWheelSlipState::Detected,
     );
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    settle_motor_acceleration(&mut local, Rpm::from_revolutions_per_minute(1_000.0));
-    local.wheelslip_ticks = SystemInstant::from_ticks(0);
+    settle_motor_acceleration(&mut state, Rpm::from_revolutions_per_minute(1_000.0));
+    state.wheelslip_ticks = SystemInstant::from_ticks(0);
 
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(2_001),
-    );
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(2_001));
     assert_eq!(
         state.all_data_payloads().ride_state().wheelslip(),
         FloatOutBoyWheelSlipState::Detected
@@ -1926,10 +1940,9 @@ fn running_centering_exit_with_clear_wheelslip_skips_same_tick_pushback_like_ref
         FloatOutBoySetpointAdjustment::Centering,
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    local.runtime_board_setpoint = Angle::ZERO;
+    state.runtime_board_setpoint = Angle::ZERO;
 
-    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+    tick_running_protective_pushback_with(&mut state, &telemetry, now);
 
     let payloads = state.all_data_payloads();
     assert_eq!(
@@ -2002,14 +2015,8 @@ fn reverse_stop_tracks_distance_across_active_darkride_and_enters_on_upright_ret
     });
 
     // While darkride is active, reverse_stop.update tracks reverse travel without entering.
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(1),
-    );
-    assert!(local.reverse_stop.active());
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(1));
+    assert!(state.reverse_stop.active());
     assert_eq!(
         state.all_data_payloads().ride_state().setpoint_adjustment(),
         FloatOutBoySetpointAdjustment::None
@@ -2025,12 +2032,7 @@ fn reverse_stop_tracks_distance_across_active_darkride_and_enters_on_upright_ret
                 Voltage::from_volts(3.0),
                 FloatOutBoyFootpadState::Both,
             ));
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(2),
-    );
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(2));
     assert_eq!(
         state.all_data_payloads().ride_state().setpoint_adjustment(),
         FloatOutBoySetpointAdjustment::ReverseStop
@@ -2045,17 +2047,16 @@ fn running_traction_loss_clears_pushback_and_enables_wheelslip() {
         FloatOutBoySetpointAdjustment::PushbackDuty,
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    local.motor_kinematics.motion.reset_acceleration();
+    state.motor_kinematics.motion.reset_acceleration();
     // Single step from 0 to 3000 ERPM at 500 Hz yields > 10_000 ERPM/s average acceleration.
     for _ in 0..40 {
-        local.motor_kinematics.motion.record(
+        state.motor_kinematics.motion.record(
             Rpm::from_revolutions_per_minute(0.0),
             VescSeconds::from_seconds(0.002),
         );
     }
 
-    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+    tick_running_protective_pushback_with(&mut state, &telemetry, now);
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.wheelslip(), FloatOutBoyWheelSlipState::Detected);
@@ -2165,8 +2166,7 @@ fn bms_cell_over_voltage_enters_immediate_high_voltage_pushback_like_float_out_b
     );
     state.refresh_bms_runtime_state(now);
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+    tick_running_protective_pushback_with(&mut state, &telemetry, now);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 
     let payloads = state.all_data_payloads();
@@ -2179,7 +2179,7 @@ fn bms_cell_over_voltage_enters_immediate_high_voltage_pushback_like_float_out_b
         payloads.beep_reason(),
         FloatOutBoyBeepReason::CellHighVoltage
     );
-    assert_eq!(local.high_voltage_ticks, SystemInstant::from_ticks(0));
+    assert_eq!(state.high_voltage_ticks, SystemInstant::from_ticks(0));
     assert_eq!(first_beeper_high_tick(&mut state, 12), Some(12));
 }
 
@@ -2210,8 +2210,7 @@ fn bms_connection_fault_uses_high_voltage_angle_and_error_pushback_like_float_ou
     let now = SystemInstant::from_ticks(50_001);
     state.refresh_bms_runtime_state(now);
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+    tick_running_protective_pushback_with(&mut state, &telemetry, now);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
 
     let payloads = state.all_data_payloads();
@@ -2223,9 +2222,9 @@ fn bms_connection_fault_uses_high_voltage_angle_and_error_pushback_like_float_ou
     assert_eq!(payloads.beep_reason(), FloatOutBoyBeepReason::BmsConnection);
     assert_eq!(first_beeper_high_tick(&mut state, 52), Some(52));
     let limit = Angle::from_degrees(8.0);
-    local.runtime_board_setpoint = limit - Angle::from_degrees(0.001);
-    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
-    assert_eq!(local.runtime_board_setpoint, limit);
+    state.runtime_board_setpoint = limit - Angle::from_degrees(0.001);
+    tick_running_protective_pushback_with(&mut state, &telemetry, now);
+    assert_eq!(state.runtime_board_setpoint, limit);
 }
 
 #[test]
@@ -2276,8 +2275,7 @@ fn bms_temperature_faults_use_low_voltage_angle_and_source_reason_order() {
         let now = SystemInstant::from_ticks(0);
         state.refresh_bms_runtime_state(now);
 
-        let mut local = super::MainLoopLocalState::for_state(&state);
-        tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+        tick_running_protective_pushback_with(&mut state, &telemetry, now);
         run_stationary_imu_tick(&mut state, Angle::ZERO);
 
         let payloads = state.all_data_payloads();
@@ -2289,9 +2287,9 @@ fn bms_temperature_faults_use_low_voltage_angle_and_source_reason_order() {
         assert_eq!(payloads.beep_reason(), expected_reason);
         assert_eq!(first_beeper_high_tick(&mut state, 52), Some(52));
         let limit = Angle::from_degrees(10.0);
-        local.runtime_board_setpoint = limit - Angle::from_degrees(0.001);
-        tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
-        assert_eq!(local.runtime_board_setpoint, limit);
+        state.runtime_board_setpoint = limit - Angle::from_degrees(0.001);
+        tick_running_protective_pushback_with(&mut state, &telemetry, now);
+        assert_eq!(state.runtime_board_setpoint, limit);
     }
 }
 
@@ -2349,9 +2347,7 @@ fn ready_bms_connection_alert_uses_strict_fifteen_second_timer_like_float_out_bo
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(0));
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(50_001));
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_000),
@@ -2362,7 +2358,6 @@ fn ready_bms_connection_alert_uses_strict_fifteen_second_timer_like_float_out_bo
     );
 
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
@@ -2393,9 +2388,7 @@ fn ready_bms_connection_alert_schedules_four_short_beeps_like_float_out_boy() {
     );
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(0));
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(50_001));
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
@@ -2427,9 +2420,7 @@ fn ready_bms_cell_balance_alert_requires_disengage_and_alert_delays_like_float_o
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(0));
     state.disengage_ticks = SystemInstant::from_ticks(100_000);
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_000),
@@ -2440,7 +2431,6 @@ fn ready_bms_cell_balance_alert_requires_disengage_and_alert_delays_like_float_o
     );
 
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
@@ -2457,9 +2447,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     enable_beeper(&mut state);
     let imu = telemetry.imu();
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_000_000),
@@ -2470,7 +2458,6 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     );
 
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_600_000),
@@ -2481,7 +2468,6 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     );
 
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_600_001),
@@ -2492,7 +2478,6 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     );
 
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(19_200_001),
@@ -2503,7 +2488,6 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     );
 
     state.refresh_imu_runtime_state(
-        &mut local,
         telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(19_200_002),
@@ -2524,13 +2508,7 @@ fn running_high_voltage_pushback_uses_strict_half_second_delay_like_float_out_bo
         InputVoltage::new(Voltage::from_volts(78.0)),
     );
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(5_000),
-    );
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(5_000));
     assert_eq!(
         state.all_data_payloads().ride_state().setpoint_adjustment(),
         FloatOutBoySetpointAdjustment::None,
@@ -2540,12 +2518,7 @@ fn running_high_voltage_pushback_uses_strict_half_second_delay_like_float_out_bo
         FloatOutBoyBeepReason::HighVoltage,
     );
 
-    tick_running_protective_pushback_with(
-        &mut state,
-        &mut local,
-        &telemetry,
-        SystemInstant::from_ticks(5_001),
-    );
+    tick_running_protective_pushback_with(&mut state, &telemetry, SystemInstant::from_ticks(5_001));
     assert_eq!(
         state.all_data_payloads().ride_state().setpoint_adjustment(),
         FloatOutBoySetpointAdjustment::PushbackHighVoltage,
@@ -2587,14 +2560,13 @@ fn running_low_voltage_refreshes_high_voltage_timer_before_every_selection_branc
             InputVoltage::new(Voltage::from_volts(72.0)),
         );
         set_protective_ride_state(&mut state, mode, adjustment, wheelslip);
-        let mut local = super::MainLoopLocalState::for_state(&state);
-        tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+        tick_running_protective_pushback_with(&mut state, &telemetry, now);
         run_stationary_imu_tick(&mut state, Angle::ZERO);
 
         // Float Out Boy refreshes this timer before every setpoint-adjustment branch
         // at `third_party/float-out-boy/src/main.c:512-518`.
         assert_eq!(
-            local.high_voltage_ticks, now,
+            state.high_voltage_ticks, now,
             "mode={mode:?}, adjustment={adjustment:?}, wheelslip={wheelslip:?}",
         );
     }
@@ -2697,6 +2669,7 @@ fn engage_reset_preserves_configured_ride_modifier_filters() {
             FloatOutBoyFootpadState::Both,
         )),
     );
+    state.set_balance_filter_for_test(crate::balance::BalanceFilter::default());
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_START_CURRENT_FIELD,
@@ -2720,10 +2693,8 @@ fn engage_reset_preserves_configured_ride_modifier_filters() {
         ));
     });
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
     for tick in 0..20 {
         state.refresh_main_loop_runtime_state(
-            &mut local,
             firmware.telemetry(),
             &firmware.imu(),
             firmware.motor(),
@@ -2753,21 +2724,20 @@ fn engage_reset_preserves_configured_ride_modifier_filters() {
 #[test]
 fn running_config_write_preserves_motor_kinematics_acceleration_history() {
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    local.configure_if_needed(&mut state);
-    local.motor_kinematics.motion.record(
+    state.configure_main_filters_if_needed();
+    state.motor_kinematics.motion.record(
         Rpm::from_revolutions_per_minute(1_500.0),
         VescSeconds::from_seconds(0.002),
     );
-    let before = local.motor_kinematics.motion.average();
+    let before = state.motor_kinematics.motion.average();
     assert_ne!(before, vescpkg_rs::RpmPerSecond::ZERO);
 
     edit_config(&mut state, |config| {
         assert!(config.set(crate::config::FloatOutBoyConfigImage::LEDS_ON_FIELD, false));
     });
-    local.configure_if_needed(&mut state);
+    state.configure_main_filters_if_needed();
 
-    assert_eq!(local.motor_kinematics.motion.average(), before);
+    assert_eq!(state.motor_kinematics.motion.average(), before);
 }
 
 #[test]
@@ -2798,9 +2768,8 @@ fn refloat_voltage_pushback_follows_configured_rate_and_stops_at_target() {
                 bytes[offset..offset + 2].copy_from_slice(&hundredths.to_be_bytes());
                 assert!(state.store_serialized_config(&bytes));
                 let step = f32::from(hundredths) / 100.0 / 500.0;
-                let mut local = super::MainLoopLocalState::for_state(&state);
                 for tick in 1_u16..=4 {
-                    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+                    tick_running_protective_pushback_with(&mut state, &telemetry, now);
                     let data = state.all_data_payloads();
                     assert_eq!(data.ride_state().setpoint_adjustment(), adjustment);
                     let actual = data.setpoints().board().as_degrees();
@@ -2811,11 +2780,11 @@ fn refloat_voltage_pushback_follows_configured_rate_and_stops_at_target() {
                     );
                 }
                 if step > 0.0 {
-                    local.runtime_board_setpoint =
+                    state.runtime_board_setpoint =
                         Angle::from_degrees(direction * (limit - step / 2.0));
-                    tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+                    tick_running_protective_pushback_with(&mut state, &telemetry, now);
                     assert_eq!(
-                        local.runtime_board_setpoint,
+                        state.runtime_board_setpoint,
                         Angle::from_degrees(direction * limit)
                     );
                 }
@@ -2834,9 +2803,8 @@ fn voltage_warning_holds_applied_angle_without_continuing_an_old_duty_ramp() {
             InputVoltage::new(Voltage::from_volts(78.0)),
         );
         let applied = Angle::from_degrees(0.5 * direction);
-        let mut local = super::MainLoopLocalState::for_state(&state);
-        local.runtime_board_setpoint = applied;
-        tick_running_protective_pushback_with(&mut state, &mut local, &telemetry, now);
+        state.runtime_board_setpoint = applied;
+        tick_running_protective_pushback_with(&mut state, &telemetry, now);
         assert_eq!(
             state.all_data_payloads().beep_reason(),
             FloatOutBoyBeepReason::HighVoltage
@@ -2845,7 +2813,7 @@ fn voltage_warning_holds_applied_angle_without_continuing_an_old_duty_ramp() {
             state.all_data_payloads().ride_state().setpoint_adjustment(),
             FloatOutBoySetpointAdjustment::None
         );
-        assert_eq!(local.runtime_board_setpoint, applied);
+        assert_eq!(state.runtime_board_setpoint, applied);
     }
 }
 

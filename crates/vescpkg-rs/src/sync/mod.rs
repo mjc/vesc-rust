@@ -1,11 +1,26 @@
-//! RAII wrappers for firmware-owned synchronization primitives.
+//! RAII wrappers and lock-free primitives for VESC package synchronization.
 
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::units::TickDuration;
+
+mod mutex;
+mod owner_cell;
+mod seqlock;
+mod seqlock_fields;
+mod spsc;
+
+pub use mutex::{LockToken, NoSlowIo, PackageMutex};
+pub use owner_cell::{OwnerCell, OwnerPerm};
+pub use seqlock::{
+    OptionSeqlockStorage, Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter,
+    WriterPerm,
+};
+#[cfg(feature = "in-place-init")]
+pub use seqlock::{SeqlockDefaultInit, init_seqlock_pair as __seqlock_init_pair};
+pub use spsc::{ConsumerPerm, ProducerPerm, SpscPushError, SpscQueue};
 
 /// A zero-cost atomic boolean flag with fixed acquire/release orderings.
 ///
@@ -197,129 +212,6 @@ impl SemaphoreWaitOutcome {
             Self::Signaled => false,
             Self::TimedOut => true,
         }
-    }
-}
-
-/// Owned `ChibiOS` mutex handle freed on drop.
-struct RawFirmwareMutex(NonNull<c_void>);
-
-impl Drop for RawFirmwareMutex {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was allocated by `mutex_create`, is no longer
-        // locked (every `with_lock` scope exits before `FirmwareMutex` can
-        // drop or consumed), and is freed exactly once here.
-        unsafe { crate::ffi::free(self.0.as_ptr()) };
-    }
-}
-
-/// An owned, closure-scoped firmware mutex protecting a value `T`.
-///
-/// The underlying `ChibiOS` mutex handle is allocated from the VESC package heap
-/// and freed automatically on drop. Locking is strictly closure-scoped via
-/// [`Self::with_lock`] so safe code cannot `mem::forget` a lock guard (leaving
-/// a freed mutex linked on `ChibiOS`'s `mtxlist`) or unlock two mutexes out of
-/// `ChibiOS`'s required LIFO order.
-///
-/// Re-entering [`Self::with_lock`] on the same `FirmwareMutex` from the thread
-/// that already holds it is unsupported and deadlocks (`ChibiOS` mutexes are
-/// non-recursive).
-///
-/// ```
-/// use vescpkg_rs::FirmwareMutex;
-/// fn requires_send_sync<T: Send + Sync>() {}
-/// requires_send_sync::<FirmwareMutex<u32>>();
-/// ```
-pub struct FirmwareMutex<T> {
-    data: UnsafeCell<T>,
-    locked: AtomicFlag,
-    handle: RawFirmwareMutex,
-}
-
-// SAFETY: moving `FirmwareMutex<T>` to another thread transfers exclusive
-// ownership of `T` (which requires `T: Send`) and the unlocked ChibiOS
-// heap-allocated `mutex_t*` handle (no `with_lock` borrow can exist while
-// moving `self`).
-unsafe impl<T: Send> Send for FirmwareMutex<T> {}
-
-// SAFETY: `&FirmwareMutex<T>` only grants `&mut T` to one thread at a time
-// inside `with_lock`, serialized by `vesc_mutex_lock`/`vesc_mutex_unlock` on
-// firmware and by the atomic `locked` guard on host mocks. Transferring
-// exclusive access to `T` across threads requires `T: Send`.
-unsafe impl<T: Send> Sync for FirmwareMutex<T> {}
-
-impl<T> FirmwareMutex<T> {
-    /// Create a firmware mutex wrapping `value`, returning `None` when firmware
-    /// mutex support is unavailable or heap allocation fails.
-    #[must_use]
-    pub fn try_new(value: T) -> Option<Self> {
-        // SAFETY: `mutex_create` takes no pointers and allocates a fresh
-        // firmware mutex handle (or returns null on failure).
-        let handle = NonNull::new(unsafe { crate::ffi::mutex_create() }?)?;
-        Some(Self {
-            data: UnsafeCell::new(value),
-            locked: AtomicFlag::new(false),
-            handle: RawFirmwareMutex(handle),
-        })
-    }
-
-    /// Lock this mutex for the duration of `f` and provide exclusive access to
-    /// the protected value.
-    ///
-    /// Unlocks reliably on scope exit (including unwind on host) so `ChibiOS`
-    /// mutexes are always released in strict LIFO order before the mutex can
-    /// be dropped.
-    ///
-    /// # Non-reentrancy
-    ///
-    /// `ChibiOS` mutexes are non-recursive. Calling `with_lock` again on the same
-    /// `FirmwareMutex` from inside `f` on the same thread will deadlock.
-    pub fn with_lock<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        struct UnlockGuard<'a> {
-            handle: &'a RawFirmwareMutex,
-            locked: &'a AtomicFlag,
-        }
-
-        impl Drop for UnlockGuard<'_> {
-            fn drop(&mut self) {
-                self.locked.clear();
-                // SAFETY: `self.handle.0` is a live firmware mutex locked when
-                // this guard was created.
-                unsafe { crate::ffi::mutex_unlock(self.handle.0.as_ptr()) };
-            }
-        }
-
-        // SAFETY: `self.handle.0` is a live firmware mutex owned by `self`.
-        unsafe { crate::ffi::mutex_lock(self.handle.0.as_ptr()) };
-        while !self.locked.try_claim() {
-            core::hint::spin_loop();
-        }
-        let guard = UnlockGuard {
-            handle: &self.handle,
-            locked: &self.locked,
-        };
-        // SAFETY: `self.handle` (ChibiOS mutex) and `self.locked` (atomic
-        // mutual-exclusion guard) ensure exclusive access to `self.data`, and
-        // the `&mut T` borrow ends when `f` returns before `guard` unlocks.
-        let result = f(unsafe { &mut *self.data.get() });
-        drop(guard);
-        result
-    }
-
-    /// Return a mutable reference to the protected value without locking.
-    ///
-    /// Because this requires `&mut self`, Rust's borrow checker statically
-    /// guarantees no other thread holds a reference to the mutex.
-    #[must_use]
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
-    /// Consume this mutex, freeing its firmware mutex handle and returning the
-    /// protected value.
-    #[must_use]
-    pub fn into_inner(self) -> T {
-        // `self.handle` drops at scope exit, freeing the firmware mutex handle.
-        self.data.into_inner()
     }
 }
 
@@ -522,7 +414,6 @@ mod tests {
         assert!(seeded.try_claim(0b0010));
         assert_eq!(seeded.bits(), 0b0111);
 
-        // Overlapping claim must fail atomically without setting bit 3.
         assert!(!seeded.try_claim(0b1100));
         assert_eq!(seeded.bits(), 0b0111);
 
@@ -570,7 +461,6 @@ mod tests {
                 let own_bit = 1_u32 << id;
                 thread::spawn(move || {
                     for _ in 0..ROUNDS {
-                        // Phase 1: all threads contend on the same bit.
                         start.wait();
                         let won_shared = mask.try_claim(1);
                         if won_shared {
@@ -583,7 +473,6 @@ mod tests {
                         end.wait();
                         assert_eq!(mask.bits(), 0);
 
-                        // Phase 2: all threads claim disjoint bits concurrently.
                         start.wait();
                         assert!(mask.try_claim(own_bit));
                         disjoint_winners.fetch_add(1, Ordering::Relaxed);

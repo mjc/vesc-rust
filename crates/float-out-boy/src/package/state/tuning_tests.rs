@@ -312,14 +312,14 @@ fn runtime_tune_applies_all_three_float_out_boy_blocks_and_long_acknowledgement(
         true
     ));
     state.apply_config_runtime_state();
-    let balance_filter_before_tune = state.balance_filter;
+    let balance_filter_before_tune = state.test_imu.balance_filter;
 
     assert!(send(&mut state, &firmware, 0, RUNTIME_TUNE_PACKET,));
 
     let mut expected_balance_filter = balance_filter_before_tune;
     let filter = state.serialized_config.filter();
     expected_balance_filter.configure(filter.mahony_kp(), filter.mahony_kp_roll());
-    assert_eq!(state.balance_filter, expected_balance_filter);
+    assert_eq!(state.test_imu.balance_filter, expected_balance_filter);
 
     let bytes = state.serialized_config.as_bytes();
     for (offset, expected) in [

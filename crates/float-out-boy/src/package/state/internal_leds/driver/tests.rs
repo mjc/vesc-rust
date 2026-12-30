@@ -10,10 +10,10 @@ use crate::{
         FloatOutBoyStatusBarConfig,
     },
 };
-use vescpkg_rs::Ratio;
 use vescpkg_rs::stm32::ws2812::{ONE_PULSE, RESET_PULSE, ZERO_PULSE};
+use vescpkg_rs::{Ratio, VescSeconds};
 
-use super::{FloatOutBoyInternalLedDriver, FloatOutBoyLedStripRole, for_each_ordered_strip};
+use super::{FloatOutBoyInternalLedDriver, FloatOutBoyLedStripRole, OrderedStrip, order_strips};
 
 fn solid_bar(color: FloatOutBoyLedColor) -> FloatOutBoyLedBarConfig {
     FloatOutBoyLedBarConfig {
@@ -91,11 +91,11 @@ fn ordered_strips_matches_refloat_priority_for_every_order_assignment() {
                 })
                 .map(|(role, _, count)| (role, count))
                 .collect();
-                let mut actual = std::vec::Vec::new();
-                assert!(for_each_ordered_strip(hardware, |role, strip| {
-                    actual.push((role, strip.count));
-                    true
-                }));
+                let actual: std::vec::Vec<_> = order_strips(hardware)
+                    .into_iter()
+                    .filter(|strip| strip.count > 0)
+                    .map(|strip| (strip.role, strip.count))
+                    .collect();
 
                 assert_eq!(actual, expected);
             }
@@ -121,16 +121,18 @@ fn ordered_strips_ignores_disabled_counts_and_duplicate_orders() {
         ..Default::default()
     };
 
+    let ordered: std::vec::Vec<_> = order_strips(hardware)
+        .into_iter()
+        .filter(|strip| strip.count > 0)
+        .collect();
     assert_eq!(
-        {
-            let mut ordered = std::vec::Vec::new();
-            assert!(for_each_ordered_strip(hardware, |role, strip| {
-                ordered.push((role, strip));
-                true
-            }));
-            ordered
-        },
-        [(FloatOutBoyLedStripRole::Status, first)]
+        ordered,
+        [OrderedStrip {
+            role: FloatOutBoyLedStripRole::Status,
+            count: first.count,
+            color_order: first.color_order,
+            reversed: first.reverse,
+        }]
     );
 }
 
@@ -205,7 +207,7 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
         ..Default::default()
     };
     for _ in 0..10 {
-        renderer.update(config, frame, 0.0);
+        renderer.update(&config, Some(frame), VescSeconds::from_seconds(0.0));
     }
     let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
     assert!(driver.setup(|_, _, _| true, |_| panic!("successful setup rolled back")));
@@ -363,8 +365,9 @@ mod proptests {
             prop_assert!(required.is_some(), "valid strip configuration must fit the pulse buffer");
             let required = required.expect("checked above");
             let mut pulses = vec![0_u16; required];
+            let strips = super::order_strips(hardware);
             prop_assert!(super::super::encode(
-                hardware,
+                &strips,
                 &renderer,
                 &mut pulses[..required - 1]
             ));

@@ -1,36 +1,14 @@
-use vescpkg_rs::{Frequency, Ratio, SampleRate, SystemInstant};
+use vescpkg_rs::{Frequency, Ratio, SampleRate};
 
-pub(super) type FrequencyTracker = vescpkg_rs::SampleRateTracker;
+pub(in crate::package) type FrequencyTracker = vescpkg_rs::SampleRateTracker;
 
-pub(super) const TRACKING_POLICY: vescpkg_rs::SampleRateTrackingPolicy =
+pub(in crate::package) const TRACKING_POLICY: vescpkg_rs::SampleRateTrackingPolicy =
     vescpkg_rs::SampleRateTrackingPolicy::DEFAULT;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct FrequencyTrackers {
-    pub(super) main: FrequencyTracker,
-    pub(super) imu: FrequencyTracker,
-    pub(super) configured_imu_sample_rate: SampleRate,
-}
-
-impl Default for FrequencyTrackers {
-    fn default() -> Self {
-        let epoch = SystemInstant::from_ticks(0);
-        Self {
-            main: FrequencyTracker::new(
-                crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
-                epoch,
-                TRACKING_POLICY,
-            ),
-            imu: FrequencyTracker::new(SampleRate::from_hertz(620.0), epoch, TRACKING_POLICY),
-            configured_imu_sample_rate: SampleRate::from_hertz(0.0),
-        }
-    }
-}
 
 const TIMER_HZ: f32 = 14_000_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct LatencyTracker {
+pub(in crate::package) struct LatencyTracker {
     latency: f32,
     latency_min: f32,
     excess_ms: f32,
@@ -44,7 +22,7 @@ impl Default for LatencyTracker {
 }
 
 impl LatencyTracker {
-    pub(super) const fn new() -> Self {
+    pub(in crate::package) const fn new() -> Self {
         Self {
             latency: 0.0,
             latency_min: f32::INFINITY,
@@ -57,7 +35,7 @@ impl LatencyTracker {
         *self = Self::new();
     }
 
-    pub(super) fn update(
+    pub(in crate::package) fn update(
         &mut self,
         imu_ready: bool,
         timer_now: vescpkg_rs::HighResInstant,
@@ -85,16 +63,16 @@ impl LatencyTracker {
         self.excess_ms = (self.latency - self.latency_min) * 1_000.0;
     }
 
-    pub(super) const fn excess_ms(self) -> f32 {
+    pub(in crate::package) const fn excess_ms(self) -> f32 {
         self.excess_ms
     }
 }
 
-pub(super) fn default_balance_filter_accel_smoothing() -> Ratio {
+pub(in crate::package) fn default_balance_filter_accel_smoothing() -> Ratio {
     balance_filter_accel_smoothing(SampleRate::from_hertz(620.0))
 }
 
-pub(super) fn balance_filter_accel_smoothing(imu_frequency: SampleRate) -> Ratio {
+pub(in crate::package) fn balance_filter_accel_smoothing(imu_frequency: SampleRate) -> Ratio {
     Ratio::from_ratio(vesc_units::numeric::ema_alpha(
         Frequency::from_hertz(8.0),
         imu_frequency,
@@ -102,7 +80,7 @@ pub(super) fn balance_filter_accel_smoothing(imu_frequency: SampleRate) -> Ratio
     .unwrap_or(Ratio::FULL)
 }
 
-pub(super) fn imu_start_frequency(configured: SampleRate) -> SampleRate {
+pub(in crate::package) fn imu_start_frequency(configured: SampleRate) -> SampleRate {
     if configured.as_hertz() == 0.0 {
         // Refloat uses 620 Hz as an intentionally approximate seed on VESC
         // firmware 6.02, whose IMU sample-rate setting slot returns zero.

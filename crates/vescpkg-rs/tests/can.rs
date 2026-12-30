@@ -5,8 +5,10 @@
 use vescpkg_rs::{
     Angle, CanBus, CanControllerId, CanError, CanExtendedId, CanExtendedIdError, CanHardwareType,
     CanReceiverGuard, CanReceiverHandler, CanReceiverId, CanStandardId, CanStandardIdError,
-    CanStatusStore, Current, CurrentRelative, DutyCycle, ElectricalSpeed, MotorCurrent,
-    PackageRuntimeState, PackageStateStore, PidPosition, Rpm, SignedRatio,
+    CanStatusStore, Current, CurrentRelative, DutyCycle, ElectricalSpeed, Firmware,
+    FirmwareEffects, MotorCurrent, NoAppDataReply, PackageMutex, PackageStartContext,
+    PackageStartError, PackageStopDisposition, PayloadInit, PidPosition, Rpm, SignedRatio,
+    VescPackage,
 };
 
 struct ReceiverHandler;
@@ -18,14 +20,38 @@ impl CanReceiverHandler for ReceiverHandler {
 }
 
 struct PackageState {
-    _guard: Option<CanReceiverGuard>,
+    _guard: PackageMutex<Option<CanReceiverGuard>>,
 }
 
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct ReceiverPackage<const EXTENDED: bool>;
 
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+impl<const EXTENDED: bool> VescPackage for ReceiverPackage<EXTENDED> {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let registration = if EXTENDED {
+            fw.can().register_extended_receiver::<ReceiverHandler>()
+        } else {
+            fw.can().register_standard_receiver::<ReceiverHandler>()
+        };
+        let guard = registration.expect("CAN receiver registration");
+        payload.write_shared(PackageState {
+            _guard: PackageMutex::new(Some(guard)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -252,18 +278,10 @@ fn can_status_store_copies_available_messages_and_can_ping() {
 #[test]
 fn package_stop_releases_standard_can_receiver_before_next_registration() {
     let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let guard = firmware
-        .can()
-        .register_standard_receiver::<ReceiverHandler>()
-        .expect("standard CAN receiver");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _guard: Some(guard),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let package = firmware
+        .start_package::<ReceiverPackage<false>>()
+        .expect("start package with standard CAN receiver");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let _reacquired = firmware
         .can()
@@ -274,18 +292,10 @@ fn package_stop_releases_standard_can_receiver_before_next_registration() {
 #[test]
 fn package_stop_releases_extended_can_receiver_before_next_registration() {
     let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let guard = firmware
-        .can()
-        .register_extended_receiver::<ReceiverHandler>()
-        .expect("extended CAN receiver");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _guard: Some(guard),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let package = firmware
+        .start_package::<ReceiverPackage<true>>()
+        .expect("start package with extended CAN receiver");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let _reacquired = firmware
         .can()

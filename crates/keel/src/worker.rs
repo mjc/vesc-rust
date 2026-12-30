@@ -1,8 +1,10 @@
 use crate::control::ControlState;
 use crate::session::{Diagnostics, Job, Output, Session};
-use crate::{SystemInstant, bms_guard, config_store, feedback, leds, rt_plot, terminal_cmd};
+use crate::{
+    KeelShared, SystemInstant, bms_guard, config_store, feedback, leds, rt_plot, terminal_cmd,
+};
 use keel_core::lifecycle::{Decision, Rolling, Stop};
-use vescpkg_rs::{Firmware, FirmwareThreads, Ratio, Speed};
+use vescpkg_rs::{Firmware, FirmwareEffects, FirmwareThreads, Ratio, Speed};
 
 struct Acquisition {
     job: Option<Job>,
@@ -20,6 +22,7 @@ struct Solution<'a> {
 pub(crate) struct Worker {
     pub(crate) generation: u32,
     pub(crate) last: u32,
+    pub(crate) last_bms_seq: u32,
     pub(crate) rolling: Option<Rolling>,
     pub(crate) haptic: feedback::HapticFeedback,
     pub(crate) monitors: Option<feedback::RuntimeMonitors>,
@@ -30,7 +33,7 @@ pub(crate) struct Worker {
     pub(crate) leds: leds::StatusLeds,
     pub(crate) battery_fraction: Ratio,
     pub(crate) terminal:
-        Option<vescpkg_rs::StatefulTerminalRegistration<terminal_cmd::KeelTerminal>>,
+        Option<vescpkg_rs::StatefulTerminalRegistration<crate::Keel, terminal_cmd::KeelTerminal>>,
     pub(crate) live_output: Option<vescpkg_rs::FirmwareMotorOutput>,
     pub(crate) firmware: Option<Firmware>,
     pub(crate) imu_signal: Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>,
@@ -41,6 +44,7 @@ impl Default for Worker {
         Self {
             generation: 0,
             last: 0,
+            last_bms_seq: 0,
             rolling: None,
             haptic: feedback::HapticFeedback::new(),
             monitors: None,
@@ -159,13 +163,28 @@ impl Worker {
         }
     }
 
-    fn process_job(
-        &mut self,
-        ctx: &mut vescpkg_rs::ThreadContext<Session>,
-        fw: Firmware,
-    ) -> Option<()> {
-        let Some(sample) = ctx.with_state_mut(|session| self.acquire(session, fw))? else {
-            return Some(());
+    fn process_job(&mut self, shared: &KeelShared, fw: Firmware, io: &mut FirmwareEffects) {
+        let bms_before = shared.latest_bms_sample();
+        let sample = shared.with_session(io, |session| {
+            shared.sync_from_imu(session);
+            let mut bms_seq_seen = None;
+            if let Some(env) = bms_before
+                && env.seq != self.last_bms_seq
+            {
+                session.bms_sample = Some(env.sample);
+                bms_seq_seen = Some(env.seq);
+            }
+            let acquired = self.acquire(session, fw);
+            if let Some(seq) = bms_seq_seen
+                && session.bms_sample.is_none()
+            {
+                self.last_bms_seq = seq;
+            }
+            shared.sync_mirrors(session);
+            acquired
+        });
+        let Some(sample) = sample else {
+            return;
         };
         let stamp = fw.clock().now();
         let monitors = self.monitors.get_or_insert_with(|| {
@@ -179,7 +198,15 @@ impl Worker {
         let events = u32::try_from(monitors.fault_record_count()).unwrap_or(u32::MAX);
 
         let solution = sample.job.as_ref().map(|job| self.decide(job, fw));
-        self.live_output = ctx.with_state_mut(|session| {
+        let bms_after = shared.latest_bms_sample();
+        self.live_output = shared.with_session(io, |session| {
+            // Consume any IMU trip published during `decide` before issuing output.
+            shared.sync_from_imu(session);
+            if let Some(env) = bms_after
+                && env.seq != self.last_bms_seq
+            {
+                session.bms_sample = Some(env.sample);
+            }
             if let Some(solution) = solution {
                 session.finish(
                     solution.job,
@@ -191,9 +218,9 @@ impl Worker {
                 );
             }
             session.record_worker_metrics(observed_hz, active_fault, events);
+            shared.sync_mirrors(session);
             session.control.has_live_output().then(|| fw.motor())
-        })?;
-        Some(())
+        });
     }
 
     pub(crate) fn diagnostics(&self, job: &Job) -> Diagnostics {
@@ -216,34 +243,38 @@ impl Worker {
     }
 }
 
-impl vescpkg_rs::Worker for Worker {
-    type State = Session;
+impl vescpkg_rs::Worker<KeelShared> for Worker {
+    type Seed = ();
+
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn start(ctx: &mut vescpkg_rs::ThreadContext<Session>) -> Option<Self> {
+    fn start(
+        shared: &KeelShared,
+        _seed: Self::Seed,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) -> Option<Self> {
         let mut self_ = Self::default();
-        let fw = ctx.firmware();
-        let loaded = ctx.with_effects(|effects| config_store::load_or_calibrate(fw, effects));
-        ctx.with_state_mut(|session| session.apply_loaded_settings(loaded))?;
-        self_.firmware = Some(fw);
+        let loaded = config_store::load_or_calibrate(*fw, io);
+        shared.with_session(io, |session| {
+            session.apply_loaded_settings(loaded);
+            shared.sync_mirrors(session);
+        });
+        self_.firmware = Some(*fw);
         self_.monitors = Some(feedback::RuntimeMonitors::new(
             fw.clock().now(),
             fw.settings().imu_sample_rate(),
         ));
-        self_.imu_signal = ctx
-            .with_state(|session| {
-                session
-                    .imu_signal
-                    .as_ref()
-                    .and_then(vescpkg_rs::FallibleArc::try_clone)
-            })
-            .flatten();
+        self_.imu_signal = shared
+            .imu_signal
+            .as_ref()
+            .and_then(vescpkg_rs::FallibleArc::try_clone);
         let _ = self_
             .leds
-            .open(fw, vescpkg_rs::stm32::ws2812::OutputPin::B6);
+            .open(*fw, vescpkg_rs::stm32::ws2812::OutputPin::B6);
         self_.plot.set_enabled(false);
         self_.terminal = fw
             .terminal()
-            .register_stateful::<terminal_cmd::KeelTerminal>(
+            .register_stateful::<crate::Keel, terminal_cmd::KeelTerminal>(
                 c"keel",
                 c"Keel Balance status, config, and plot",
                 c"[status|config|plot on|plot off]",
@@ -255,22 +286,23 @@ impl vescpkg_rs::Worker for Worker {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn step(
         &mut self,
-        ctx: &mut vescpkg_rs::ThreadContext<Session>,
+        shared: &KeelShared,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
     ) -> Option<core::time::Duration> {
-        let fw = ctx.firmware();
         if fw.threads().should_terminate() {
             return None;
         }
         if let Some(sem) = &self.imu_signal
-            && ctx.with_state(|session| !session.has_pending_sample(self.last))?
+            && !shared.has_pending_sample(self.last)
         {
             let _ = sem.wait_timeout(vescpkg_rs::TickDuration::from_ticks(15));
             if fw.threads().should_terminate() {
                 return None;
             }
         }
-        self.process_job(ctx, fw)?;
-        self.run_services(ctx, fw)?;
+        self.process_job(shared, *fw, io);
+        self.run_services(shared, *fw, io);
         if self.imu_signal.is_some() {
             Some(core::time::Duration::from_micros(100))
         } else {

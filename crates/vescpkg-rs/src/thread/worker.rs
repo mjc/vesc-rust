@@ -1,63 +1,60 @@
-#![forbid(unsafe_code)]
-
-use core::marker::PhantomData;
 use core::time::Duration;
 
-use super::{FirmwareThread, FirmwareThreads, ThreadContext};
+use super::Firmware;
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+use super::FirmwareThreads;
 
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 pub(crate) const MIN_WORKER_SLEEP: Duration = crate::TickDuration::RESOLUTION;
 
-/// A stateful firmware worker whose one-time initialization and bounded
-/// iteration are separated from the firmware sleep/termination loop so both
-/// STM32 firmware and host `FirmwareTest` execute the exact same code.
-pub trait Worker: Sized {
-    /// Package runtime state owned by this package.
-    type State: crate::PackageRuntimeState;
+/// A firmware worker with a package-specific shared view and startup seed.
+pub trait Worker<S: Send + Sync + 'static>: Sized + 'static {
+    /// Value transferred to the firmware thread when it starts.
+    type Seed: Send + 'static;
 
-    /// Initialize worker-local state once when the thread starts.
-    /// Return `None` to exit before running any iterations.
-    fn start(ctx: &mut ThreadContext<Self::State>) -> Option<Self>;
+    /// Construct the worker, or return `None` to exit before its first step.
+    fn start(
+        shared: &S,
+        seed: Self::Seed,
+        fw: &Firmware,
+        io: &mut crate::FirmwareEffects,
+    ) -> Option<Self>;
 
-    /// Optional delay before the first iteration (defaults to `Duration::ZERO`).
+    /// Return the delay before the first step.
     fn initial_sleep(&self) -> Duration {
         Duration::ZERO
     }
 
-    /// Execute one bounded worker iteration and return the delay before the
-    /// next iteration, or `None` to terminate the worker loop. A non-`None`
-    /// delay sleeps for at least one firmware tick (100 µs).
-    fn step(&mut self, ctx: &mut ThreadContext<Self::State>) -> Option<Duration>;
+    /// Perform one bounded step and return the delay before the next one.
+    fn step(
+        &mut self,
+        shared: &S,
+        fw: &Firmware,
+        io: &mut crate::FirmwareEffects,
+    ) -> Option<Duration>;
 }
 
-/// Firmware thread adapter for a bounded [`Worker`].
-pub struct WorkerThread<W>(PhantomData<W>);
-
-impl<W> Default for WorkerThread<W> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<W: Worker> FirmwareThread for WorkerThread<W> {
-    type State = W::State;
-
-    #[inline]
-    fn run(self, ctx: &mut ThreadContext<Self::State>) {
-        let Some(mut worker) = W::start(ctx) else {
-            return;
-        };
-        let mut next_sleep = worker.initial_sleep();
-        while !ctx.firmware().threads().should_terminate() {
-            if !next_sleep.is_zero() {
-                ctx.firmware().threads().sleep_for(next_sleep);
-                if ctx.firmware().threads().should_terminate() {
-                    break;
-                }
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+pub(crate) fn run_worker<S: Send + Sync + 'static, W: Worker<S>>(
+    shared: &S,
+    seed: W::Seed,
+    fw: Firmware,
+    io: &mut crate::FirmwareEffects,
+) {
+    let Some(mut worker) = W::start(shared, seed, &fw, io) else {
+        return;
+    };
+    let mut next_sleep = worker.initial_sleep();
+    while !fw.threads().should_terminate() {
+        if !next_sleep.is_zero() {
+            fw.threads().sleep_for(next_sleep);
+            if fw.threads().should_terminate() {
+                break;
             }
-            match worker.step(ctx) {
-                Some(sleep) => next_sleep = sleep.max(MIN_WORKER_SLEEP),
-                None => break,
-            }
+        }
+        match worker.step(shared, &fw, io) {
+            Some(sleep) => next_sleep = sleep.max(MIN_WORKER_SLEEP),
+            None => break,
         }
     }
 }

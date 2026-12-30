@@ -1,6 +1,6 @@
 //! Validated descriptor and exclusive handle for Refloat's optional CCM recorder buffer.
 
-#[cfg(any(target_arch = "arm", test, not(feature = "test-support")))]
+#[cfg(all(not(target_arch = "arm"), any(test, not(feature = "test-support"))))]
 use crate::sync::AtomicFlag;
 #[cfg(any(target_arch = "arm", test, not(feature = "test-support")))]
 use core::ptr::NonNull;
@@ -173,7 +173,9 @@ pub struct FirmwareDataRecorderBuffer {
     address: NonNull<u8>,
     #[cfg(not(all(not(target_arch = "arm"), any(test, feature = "test-support"))))]
     len: usize,
-    #[cfg(not(all(not(target_arch = "arm"), any(test, feature = "test-support"))))]
+    #[cfg(target_arch = "arm")]
+    flags: &'static crate::runtime::CallbackFlags,
+    #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "test-support"))))]
     claimed: &'static AtomicFlag,
     #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
     storage: HostRecorderBufferStorage,
@@ -192,7 +194,10 @@ enum HostRecorderBufferStorage {
 
 impl Drop for FirmwareDataRecorderBuffer {
     fn drop(&mut self) {
-        #[cfg(not(all(not(target_arch = "arm"), any(test, feature = "test-support"))))]
+        #[cfg(target_arch = "arm")]
+        self.flags
+            .clear(crate::runtime::flag_bits::DATA_RECORDER_CLAIMED);
+        #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "test-support"))))]
         self.claimed.clear();
         #[cfg(all(not(target_arch = "arm"), test))]
         if let HostRecorderBufferStorage::Raw { claimed, .. } = &self.storage {
@@ -263,7 +268,7 @@ impl FirmwareDataRecorderBuffer {
     /// `address` must remain readable and writable for `descriptor.len()`
     /// bytes for the handle's lifetime, and no other code may access that
     /// region concurrently.
-    #[cfg(any(test, target_arch = "arm"))]
+    #[cfg(all(not(target_arch = "arm"), test))]
     unsafe fn from_descriptor_and_address(
         descriptor: FirmwareDataRecorderDescriptor,
         address: *mut u8,
@@ -274,28 +279,19 @@ impl FirmwareDataRecorderBuffer {
         if !claimed.try_claim() {
             return None;
         }
-        #[cfg(target_arch = "arm")]
-        {
-            Some(Self {
+        Some(Self {
+            storage: HostRecorderBufferStorage::Raw {
                 address,
                 len,
                 claimed,
-            })
-        }
-        #[cfg(not(target_arch = "arm"))]
-        {
-            Some(Self {
-                storage: HostRecorderBufferStorage::Raw {
-                    address,
-                    len,
-                    claimed,
-                },
-            })
-        }
+            },
+        })
     }
 
     #[cfg(target_arch = "arm")]
-    pub(crate) fn discover(claimed: &'static AtomicFlag) -> Option<Self> {
+    pub(crate) fn discover_with_flags(
+        flags: &'static crate::runtime::CallbackFlags,
+    ) -> Option<Self> {
         let words = core::array::from_fn(|index| {
             // SAFETY: native ARM VESC packages use the fixed F407 VESC_IF
             // region. The special firmware places three aligned words at
@@ -308,13 +304,18 @@ impl FirmwareDataRecorderBuffer {
             }
         });
         let descriptor = FirmwareDataRecorderDescriptor::try_from_words(words).ok()?;
-        let address = core::ptr::without_provenance_mut::<u8>(
+        let address = NonNull::new(core::ptr::without_provenance_mut::<u8>(
             usize::try_from(descriptor.start_address()).ok()?,
-        );
-        // SAFETY: descriptor validation proves a non-null, aligned range wholly
-        // inside the special firmware's reserved CCM region. `claimed` ensures
-        // at most one live handle exists at a time.
-        unsafe { Self::from_descriptor_and_address(descriptor, address, claimed) }
+        ))?;
+        let len = usize::try_from(descriptor.len()).ok()?;
+        if !flags.try_claim(crate::runtime::flag_bits::DATA_RECORDER_CLAIMED) {
+            return None;
+        }
+        Some(Self {
+            address,
+            len,
+            flags,
+        })
     }
 
     /// Return the firmware-reserved byte length.

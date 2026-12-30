@@ -2,7 +2,10 @@
 //! Integration coverage for owned packet framing state.
 
 #[cfg(feature = "alloc")]
-use vescpkg_rs::{OwnedPacketRegistration, PackageRuntimeState, PackageStateStore};
+use vescpkg_rs::{
+    Firmware, FirmwareEffects, NoAppDataReply, OwnedPacketRegistration, PackageMutex,
+    PackageStartContext, PackageStartError, PackageStopDisposition, PayloadInit, VescPackage,
+};
 use vescpkg_rs::{PacketCodec, PacketHandler, test_support::FirmwareTest};
 
 struct Handler;
@@ -15,16 +18,37 @@ impl PacketHandler for Handler {
 
 #[cfg(feature = "alloc")]
 struct PackageState {
-    _registration: Option<OwnedPacketRegistration<Handler>>,
+    _registration: PackageMutex<Option<OwnedPacketRegistration<Handler>>>,
 }
 
 #[cfg(feature = "alloc")]
-static PACKAGE_STATE: PackageStateStore<PackageState> = PackageStateStore::new();
+struct OwnedPacketPackage;
 
 #[cfg(feature = "alloc")]
-impl PackageRuntimeState for PackageState {
-    fn runtime_store() -> &'static PackageStateStore<Self> {
-        &PACKAGE_STATE
+impl VescPackage for OwnedPacketPackage {
+    type Shared = PackageState;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        let registration = PacketCodec::<Handler>::new()
+            .register_owned()
+            .expect("owned packet registration");
+        payload.write_shared(PackageState {
+            _registration: PackageMutex::new(Some(registration)),
+        });
+        Ok(())
+    }
+
+    fn start(_ctx: &mut PackageStartContext<'_, Self>, (): ()) -> Result<(), PackageStartError> {
+        Ok(())
     }
 }
 
@@ -85,18 +109,11 @@ fn packet_codec_reports_absent_optional_slots() {
 #[test]
 #[cfg(feature = "alloc")]
 fn owned_packet_registration_survives_into_package_state_and_stops_cleanly() {
-    let _firmware = FirmwareTest::new();
-    let registration = PacketCodec::<Handler>::new()
-        .register_owned()
-        .expect("owned packet registration");
-    let mut info = vescpkg_rs::test_support::LoaderInfo::new();
-    let started = vescpkg_rs::test_support::package_start(&mut info)
-        .install_runtime_state(PackageState {
-            _registration: Some(registration),
-        })
-        .expect("package state");
-    assert!(started.finish_start(true));
-    assert!(vescpkg_rs::test_support::stop_package(&mut info));
+    let firmware = FirmwareTest::new();
+    let package = firmware
+        .start_package::<OwnedPacketPackage>()
+        .expect("start package with owned packet registration");
+    assert!(matches!(package.stop(), PackageStopDisposition::Drop));
 
     let _reacquired = PacketCodec::<Handler>::new()
         .register_owned()

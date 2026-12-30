@@ -1,4 +1,4 @@
-use super::{FloatOutBoyPackageState, PreparedConfigRestore};
+use super::{FloatOutBoyPackageState, ModeCommandOutcome, RestoreKind};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 
 impl FloatOutBoyPackageState {
@@ -6,19 +6,19 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn prepare_handtest_command(
         &mut self,
         payload: &[u8],
-    ) -> Option<PreparedConfigRestore> {
+    ) -> ModeCommandOutcome {
         // QML sends `[101, COMMAND_HANDTEST, on]` from `ui.qml.in:764-768`;
         // Float Out Boy C dispatches it at `third_party/float-out-boy/src/main.c:2226-2228`
         // and applies READY/NORMAL/HANDTEST gates at `third_party/float-out-boy/src/main.c:1421-1430`.
-        let on = *payload.first()? != 0;
-        if self.config_eeprom_operation_in_progress() {
-            return None;
-        }
+        let Some(&first) = payload.first() else {
+            return ModeCommandOutcome::InvalidPayload;
+        };
+        let on = first != 0;
         let ride = self.all_data_payloads.ride_state();
         if ride.run_state() != FloatOutBoyRunState::Ready
             || ride.mode() == FloatOutBoyMode::Flywheel
         {
-            return Some(PreparedConfigRestore::AcceptedWithoutRead);
+            return ModeCommandOutcome::Applied;
         }
         if on {
             self.set_ride_mode(FloatOutBoyMode::Handtest);
@@ -26,11 +26,11 @@ impl FloatOutBoyPackageState {
                 .editor()
                 .apply_handtest_safety_overrides();
             self.refresh_runtime_balance_loop_config();
-            Some(PreparedConfigRestore::AcceptedWithoutRead)
+            self.active_config_dirty = true;
+            ModeCommandOutcome::Applied
         } else {
             self.set_ride_mode(FloatOutBoyMode::Normal);
-            self.begin_config_eeprom_read()
-                .map(PreparedConfigRestore::Read)
+            ModeCommandOutcome::Restore(RestoreKind::Handtest)
         }
     }
 

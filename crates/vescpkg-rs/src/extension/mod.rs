@@ -16,10 +16,10 @@ mod tests;
 
 pub use args::{FromLispArgs, LispArgs};
 pub use ops::{LispCtx, LispFlatValue, LispFlatValueBuilder, LispProcess};
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) use register::ExtensionRegistrationError;
 pub use register::{
-    ExtensionDescriptor, ExtensionName, ExtensionRegistration, LbmExtension, StatefulLbmExtension,
-    lbm_extension_handler, stateful_lbm_extension_handler,
+    ExtensionDescriptor, ExtensionName, ExtensionRegistration, LbmExtension, lbm_extension_handler,
 };
 pub use value::{FromLispValue, IntoLispValue};
 

@@ -3,11 +3,11 @@ use crate::FloatOutBoyRunState;
 use crate::protocol::FloatOutBoyRideState;
 
 #[test]
-fn fault_response_reports_its_wire_length() {
+fn fault_response_encodes_exact_wire_bytes() {
     let response =
         encode_float_out_boy_all_data_fault_response(FirmwareFaultWireCode::from_wire_code(5));
 
-    assert_eq!(response.len(), 4);
+    assert_eq!(response, [101, 10, 69, 5]);
 }
 
 #[test]

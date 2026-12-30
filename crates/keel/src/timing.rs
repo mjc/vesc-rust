@@ -31,13 +31,60 @@ pub(super) struct Timing {
     last_take: Option<SystemInstant>,
 }
 
+impl crate::channels::ImuTimingSnapshot {
+    pub(crate) fn record_callback(&mut self, elapsed: vescpkg_rs::VescSeconds) {
+        if elapsed > self.max_callback {
+            self.max_callback = elapsed;
+        }
+    }
+
+    pub(crate) fn acquire(&mut self, last: SystemInstant, frame: &Frame) {
+        let gap = frame.acquired.wrapping_duration_since(last);
+        let period_us = frame.sample.dt.as_seconds() * 1e6;
+        let gap_us = gap.as_micros();
+        let error = (period_us - f32::from(u16::try_from(gap_us).unwrap_or(u16::MAX))).abs();
+        self.max_callback_gap = self.max_callback_gap.max(gap);
+        let min_gap = if self.has_min_callback_gap {
+            self.min_callback_gap.min(gap)
+        } else {
+            gap
+        };
+        self.min_callback_gap = min_gap;
+        self.has_min_callback_gap = true;
+        self.max_sensor_period_us = self
+            .max_sensor_period_us
+            .max(saturating_trunc_f32_to_u32(period_us));
+        self.max_period_error_us = self
+            .max_period_error_us
+            .max(saturating_trunc_f32_to_u32(error));
+        self.period_errors = self
+            .period_errors
+            .saturating_add(u32::from(error > PERIOD_ERROR_THRESHOLD_US));
+        self.callback_gaps = self
+            .callback_gaps
+            .saturating_add(u32::from(gap > MAX_CALLBACK_GAP));
+    }
+}
+
 impl Timing {
+    #[cfg(test)]
     pub fn record_callback(&mut self, elapsed: vescpkg_rs::VescSeconds) {
         if elapsed > self.max_callback {
             self.max_callback = elapsed;
         }
     }
 
+    pub fn merge_callback(&mut self, cb: &crate::channels::ImuTimingSnapshot) {
+        self.max_callback = cb.max_callback;
+        self.max_callback_gap = cb.max_callback_gap;
+        self.max_period_error_us = cb.max_period_error_us;
+        self.period_errors = cb.period_errors;
+        self.callback_gaps = cb.callback_gaps;
+        self.min_callback_gap = cb.has_min_callback_gap.then_some(cb.min_callback_gap);
+        self.max_sensor_period_us = cb.max_sensor_period_us;
+    }
+
+    #[cfg(test)]
     pub fn acquire(&mut self, last: SystemInstant, frame: &Frame) {
         let gap = frame.acquired.wrapping_duration_since(last);
         let period_us = frame.sample.dt.as_seconds() * 1e6;

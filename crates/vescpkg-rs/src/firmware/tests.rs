@@ -1,54 +1,12 @@
 use core::ffi::c_void;
 use core::ptr;
 use core::ptr::NonNull;
-use std::boxed::Box;
 
-use vescpkg_rs_sys::{LibInfo, NativeImage};
+use vescpkg_rs_sys::LibInfo;
 
 use super::app_data::*;
 use super::custom_config::*;
 use super::*;
-
-struct AppDataDispatchState {
-    handled: bool,
-    effect_reentered: bool,
-    committed_after_effect: bool,
-}
-
-static APP_DATA_DISPATCH_STATE: crate::PackageStateStore<AppDataDispatchState> =
-    crate::PackageStateStore::new();
-static APP_DATA_DISPATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-impl crate::PackageRuntimeState for AppDataDispatchState {
-    fn runtime_store() -> &'static crate::PackageStateStore<Self> {
-        &APP_DATA_DISPATCH_STATE
-    }
-}
-
-struct AppDataDispatchHandler;
-
-impl AppDataHandler for AppDataDispatchHandler {
-    type State = AppDataDispatchState;
-
-    fn handle(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
-        packet: AppDataPacket<'_>,
-        reply: &mut AppDataReply<'_>,
-    ) {
-        context.with_state_mut(|state| state.handled = true);
-        let effect_reentered = context.with_effects(|_| {
-            APP_DATA_DISPATCH_STATE
-                .with_expected_mut(crate::runtime::ExpectedState::Any, |state| {
-                    state.effect_reentered = true;
-                })
-                .is_some()
-        });
-        context.with_state_mut(|state| state.committed_after_effect = effect_reentered);
-        if !packet.as_bytes().is_empty() {
-            let _ = reply.write(packet.as_bytes());
-        }
-    }
-}
 
 #[test]
 fn native_handler_resolution_accepts_offsets_and_loaded_addresses() {
@@ -204,7 +162,7 @@ fn custom_config_get_buffer_writes_payload_bytes() {
     let mut output = unsafe { CustomConfigGetBuffer::new(buffer.as_mut_ptr(), buffer.len()) }
         .expect("config output");
 
-    assert_eq!(output.write(ConfigBytes::new(b"abc")), 3);
+    assert_eq!(output.write(b"abc"), 3);
     assert_eq!(&buffer, b"abc");
     // SAFETY: null pointer is explicitly rejected without dereferencing.
     assert!(unsafe { CustomConfigGetBuffer::new(ptr::null_mut(), 3) }.is_none());
@@ -256,115 +214,324 @@ fn app_data_packet_rejects_null_nonempty_packet() {
     assert!(unsafe { app_data_packet(ptr::null_mut(), 3) }.is_none());
 }
 
+fn initialized_buffer<const CAP: usize>() -> AppDataReplyBuffer<CAP> {
+    let mut slot = core::mem::MaybeUninit::<AppDataReplyBuffer<CAP>>::uninit();
+    // SAFETY: `slot` is valid, aligned, writable storage for one `AppDataReplyBuffer<CAP>`.
+    unsafe { AppDataReplyBuffer::<CAP>::init_in_place(slot.as_mut_ptr()) };
+    // SAFETY: `init_in_place` initialized every field of `slot`.
+    unsafe { slot.assume_init() }
+}
+
 #[test]
-fn app_data_reply_owns_callback_local_bytes() {
-    let mut buffer = AppDataReplyBuffer::new();
+fn no_app_data_reply_is_zero_sized_and_never_stages() {
+    let mut storage = NoAppDataReply;
+
+    assert_eq!(core::mem::size_of::<NoAppDataReply>(), 0);
+    assert_eq!(NoAppDataReply::CAPACITY, 0);
+    assert_eq!(storage.as_mut_slice(), []);
+    storage.set_staged_len(0);
+    assert_eq!(storage.staged_len(), None);
+    assert!(storage.staged_bytes().is_none());
+    assert_eq!(run_app_data(&mut EchoHandler, &(), &[1], &mut []), None);
+}
+
+#[test]
+fn app_data_reply_buffer_starts_zeroed_and_stages_within_capacity() {
+    let mut storage = initialized_buffer::<64>();
+
+    assert_eq!(AppDataReplyBuffer::<64>::CAPACITY, 64);
+    assert!(storage.as_mut_slice().iter().all(|byte| *byte == 0));
+    assert!(storage.staged_bytes().is_none());
+    {
+        let mut reply = AppDataReply::new(storage.as_mut_slice());
+        assert_eq!(reply.capacity(), 64);
+        assert_eq!(reply.write_bytes(&[101, 31, 4, 2]), Ok(()));
+        assert_eq!(reply.staged_bytes(), Some(&[101, 31, 4, 2][..]));
+        assert_eq!(
+            reply.write_bytes(&[0; 65]),
+            Err(AppDataReplyError::PayloadTooLarge)
+        );
+        assert_eq!(reply.staged_bytes(), None);
+    }
+    storage.set_staged_len(4);
+    assert_eq!(storage.staged_len(), Some(4));
+    assert_eq!(storage.staged_bytes(), Some(&[101, 31, 4, 2][..]));
+    storage.clear();
+    assert!(storage.staged_bytes().is_none());
+}
+
+#[test]
+fn app_data_reply_buffer_accepts_the_full_vesc_payload() {
+    let mut storage = initialized_buffer::<MAX_APP_DATA_PAYLOAD_LEN>();
+    assert_eq!(
+        AppDataReplyBuffer::<MAX_APP_DATA_PAYLOAD_LEN>::CAPACITY,
+        MAX_APP_DATA_PAYLOAD_LEN
+    );
+
+    let mut reply = AppDataReply::new(storage.as_mut_slice());
+    assert_eq!(reply.write_bytes(&[7; MAX_APP_DATA_PAYLOAD_LEN]), Ok(()));
+    assert_eq!(reply.staged_bytes().map(<[u8]>::len), Some(511));
+    assert_eq!(
+        reply.write_bytes(&[0; 512]),
+        Err(AppDataReplyError::PayloadTooLarge)
+    );
+}
+
+#[test]
+fn app_data_reply_copies_callback_local_bytes() {
+    let mut out = [0_u8; 8];
     let mut callback_local = [101, 31, 4, 2];
 
     {
-        let mut reply = AppDataReply::new(&mut buffer);
-        assert_eq!(reply.write(&callback_local), Ok(()));
+        let mut reply = AppDataReply::new(&mut out);
+        assert_eq!(reply.write_bytes(&callback_local), Ok(()));
     }
     callback_local.fill(0);
 
-    assert_eq!(buffer.as_bytes(), Some(&[101, 31, 4, 2][..]));
+    assert_eq!(&out[..4], &[101, 31, 4, 2]);
 }
 
 #[test]
-fn app_data_reply_enforces_the_vesc_payload_limit() {
-    let mut buffer = AppDataReplyBuffer::new();
-    let mut reply = AppDataReply::new(&mut buffer);
+fn app_data_reply_enforces_its_capacity() {
+    let mut out = [0_u8; 4];
+    let mut reply = AppDataReply::new(&mut out);
 
-    assert_eq!(reply.write(&[0; 511]), Ok(()));
+    assert_eq!(reply.capacity(), 4);
+    assert_eq!(reply.write_bytes(&[1, 2, 3, 4]), Ok(()));
     assert_eq!(
-        reply.write(&[0; 512]),
+        reply.write_bytes(&[0; 5]),
         Err(AppDataReplyError::PayloadTooLarge)
     );
-    assert_eq!(reply.write_prefix(&[1, 2, 3], 2), Ok(()));
+    assert_eq!(reply.staged_bytes(), None);
+}
+
+#[test]
+fn app_data_reply_write_with_scratch_stages_bounded_lengths() {
+    let mut out = [0_u8; 4];
+    let mut reply = AppDataReply::new(&mut out);
+
+    assert_eq!(reply.write_with_scratch(|_| Ok(0)), Ok(()));
+    assert_eq!(reply.staged_bytes(), Some(&[][..]));
     assert_eq!(
-        reply.write_prefix(&[1, 2, 3], 4),
+        reply.write_with_scratch(|_| Err(AppDataReplyError::PayloadTooLarge)),
+        Err(AppDataReplyError::PayloadTooLarge)
+    );
+    assert_eq!(reply.staged_bytes(), None);
+    assert_eq!(
+        reply.write_with_scratch(|_| Ok(5)),
         Err(AppDataReplyError::SliceOutOfBounds)
     );
-    assert_eq!(buffer.as_bytes(), Some(&[1, 2][..]));
+    assert_eq!(
+        reply.write_with_scratch(|scratch| {
+            scratch[..3].copy_from_slice(&[7, 8, 9]);
+            Ok(3)
+        }),
+        Ok(())
+    );
+    assert_eq!(reply.staged_bytes(), Some(&[7, 8, 9][..]));
+}
+
+struct EchoHandler;
+
+impl<S: Send + Sync + 'static> AppDataHandler<S> for EchoHandler {
+    fn handle(
+        &mut self,
+        _shared: &S,
+        packet: AppDataPacket<'_>,
+        reply: &mut AppDataReply<'_>,
+        _fw: &crate::Firmware,
+        _io: &mut crate::FirmwareEffects,
+    ) {
+        let _ = reply.write_bytes(packet.as_bytes());
+    }
+}
+
+struct PrefixHandler;
+
+impl AppDataHandler<[u8; 2]> for PrefixHandler {
+    fn handle(
+        &mut self,
+        shared: &[u8; 2],
+        packet: AppDataPacket<'_>,
+        reply: &mut AppDataReply<'_>,
+        _fw: &crate::Firmware,
+        _io: &mut crate::FirmwareEffects,
+    ) {
+        let _ = reply.write_with_scratch(|scratch| {
+            let payload = packet.as_bytes();
+            let total = shared
+                .len()
+                .checked_add(payload.len())
+                .ok_or(AppDataReplyError::PayloadTooLarge)?;
+            let destination = scratch
+                .get_mut(..total)
+                .ok_or(AppDataReplyError::PayloadTooLarge)?;
+            let (head, tail) = destination.split_at_mut(shared.len());
+            head.copy_from_slice(shared);
+            tail.copy_from_slice(payload);
+            Ok(total)
+        });
+    }
+}
+
+fn run_app_data<S, H>(handler: &mut H, shared: &S, packet: &[u8], out: &mut [u8]) -> Option<usize>
+where
+    S: Send + Sync + 'static,
+    H: AppDataHandler<S>,
+{
+    let fw = crate::Firmware::from_gpio_leases(None);
+    let mut io = crate::FirmwareEffects::new();
+    let mut reply = AppDataReply::new(out);
+    handler.handle(
+        shared,
+        AppDataPacket::from_bytes(packet),
+        &mut reply,
+        &fw,
+        &mut io,
+    );
+    reply.staged_bytes().map(<[u8]>::len)
 }
 
 #[test]
-fn prepared_app_data_reply_sends_after_package_state_is_released() {
-    let _lock = APP_DATA_DISPATCH_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut state = AppDataDispatchState {
-        handled: false,
-        effect_reentered: false,
-        committed_after_effect: false,
-    };
-    let _state_guard = crate::test_support::install_state(&APP_DATA_DISPATCH_STATE, &mut state)
-        .expect("install dispatch state");
-    let source = crate::PackageStateAccess::from_store(&APP_DATA_DISPATCH_STATE);
-    let packet = AppDataPacket::from_bytes(&[101, 31]);
-    let mut buffer = AppDataReplyBuffer::new();
-    let bindings = crate::test_support::FakeAppDataBindings::new();
-
-    let reply = prepare_app_data_reply::<AppDataDispatchHandler>(&source, packet, &mut buffer)
-        .expect("prepared reply");
-    reply.send_with(|bytes| {
-        assert_eq!(bytes, &[101, 31]);
-        assert_eq!(
-            APP_DATA_DISPATCH_STATE.with_expected(crate::runtime::ExpectedState::Any, |state| {
-                (
-                    state.handled,
-                    state.effect_reentered,
-                    state.committed_after_effect,
-                )
-            }),
-            Some((true, true, true))
-        );
-        assert!(crate::bindings::AppDataBindings::send_app_data_bytes(
-            &bindings, bytes,
-        ));
-    });
-
-    assert_eq!(bindings.send_calls.get(), 1);
-    assert_eq!(bindings.last_len.get(), 2);
+fn unit_app_data_handler_is_disabled_and_stages_nothing() {
+    const { assert!(!<() as AppDataHandler<()>>::ENABLED) };
+    assert_eq!(run_app_data(&mut (), &(), &[1, 2], &mut [0_u8; 8]), None);
 }
 
 #[test]
-fn callback_without_a_reply_clears_the_reused_runtime_buffer() {
-    let _lock = APP_DATA_DISPATCH_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut state = AppDataDispatchState {
-        handled: false,
-        effect_reentered: false,
-        committed_after_effect: false,
-    };
-    let _state_guard = crate::test_support::install_state(&APP_DATA_DISPATCH_STATE, &mut state)
-        .expect("install dispatch state");
-    let source = crate::PackageStateAccess::from_store(&APP_DATA_DISPATCH_STATE);
-    let mut buffer = AppDataReplyBuffer::new();
-    AppDataReply::new(&mut buffer)
-        .write(&[101, 31])
-        .expect("seed stale reply");
+fn app_data_handler_stages_packet_bytes_within_capacity() {
+    let mut out = [0_u8; 8];
 
-    assert!(
-        prepare_app_data_reply::<AppDataDispatchHandler>(
-            &source,
-            AppDataPacket::from_bytes(&[]),
-            &mut buffer,
-        )
-        .is_none()
+    assert_eq!(
+        run_app_data(&mut EchoHandler, &(), &[1, 2, 3], &mut out),
+        Some(3)
+    );
+    assert_eq!(&out[..3], &[1, 2, 3]);
+    assert_eq!(run_app_data(&mut EchoHandler, &(), &[9; 9], &mut out), None);
+}
+
+#[test]
+fn app_data_handler_reads_lock_free_shared_state() {
+    let mut out = [0_u8; 8];
+
+    assert_eq!(
+        run_app_data(&mut PrefixHandler, &[7, 8], &[1], &mut out),
+        Some(3)
+    );
+    assert_eq!(&out[..3], &[7, 8, 1]);
+}
+
+struct TestConfig;
+
+impl CustomConfigHandler<[u8; 5]> for TestConfig {
+    const LEN: usize = 5;
+    type Error = ();
+
+    fn default_config() -> &'static [u8] {
+        &[1, 2, 3, 4, 0]
+    }
+
+    fn write_current_config(
+        shared: &[u8; 5],
+        out: &mut [u8],
+        _fw: &crate::Firmware,
+        _lock: &mut crate::sync::NoSlowIo,
+    ) -> usize {
+        out.get_mut(..shared.len()).map_or(0, |dst| {
+            dst.copy_from_slice(shared);
+            shared.len()
+        })
+    }
+
+    fn set_config(
+        _shared: &[u8; 5],
+        bytes: &[u8],
+        _fw: &crate::Firmware,
+        _io: &mut crate::FirmwareEffects,
+    ) -> Result<(), Self::Error> {
+        match bytes.first() {
+            Some(0) | None => Err(()),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn config_xml() -> ConfigXml<'static> {
+        ConfigXml::new(b"<test/>")
+    }
+}
+
+#[test]
+fn custom_config_handler_writes_defaults_and_current_config() {
+    let shared = [1_u8, 2, 3, 4, 9];
+    let fw = crate::Firmware::from_gpio_leases(None);
+    let mut lock = crate::sync::NoSlowIo::new_for_test();
+    let mut out = [0_u8; 5];
+
+    assert_eq!(
+        <TestConfig as CustomConfigHandler<[u8; 5]>>::default_config(),
+        &[1, 2, 3, 4, 0]
     );
     assert_eq!(
-        APP_DATA_DISPATCH_STATE.with_expected(crate::runtime::ExpectedState::Any, |state| {
-            (
-                state.handled,
-                state.effect_reentered,
-                state.committed_after_effect,
-            )
-        }),
-        Some((true, true, true))
+        <TestConfig as CustomConfigHandler<[u8; 5]>>::write_current_config(
+            &shared, &mut out, &fw, &mut lock,
+        ),
+        5
     );
-    assert!(buffer.as_bytes().is_none());
+    assert_eq!(out, [1, 2, 3, 4, 9]);
+    assert_eq!(
+        <TestConfig as CustomConfigHandler<[u8; 5]>>::config_xml().as_bytes(),
+        b"<test/>"
+    );
+}
+
+#[test]
+fn custom_config_handler_validates_incoming_bytes_against_shared_state() {
+    let shared = [1_u8, 2, 3, 4, 9];
+    let fw = crate::Firmware::from_gpio_leases(None);
+    let mut io = crate::FirmwareEffects::new();
+
+    assert_eq!(
+        <TestConfig as CustomConfigHandler<[u8; 5]>>::set_config(
+            &shared,
+            &[1, 2, 3, 4, 7],
+            &fw,
+            &mut io,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        <TestConfig as CustomConfigHandler<[u8; 5]>>::set_config(
+            &shared,
+            &[0, 2, 3, 4, 7],
+            &fw,
+            &mut io,
+        ),
+        Err(())
+    );
+    assert_eq!(
+        <TestConfig as CustomConfigHandler<[u8; 5]>>::set_config(&shared, &[], &fw, &mut io),
+        Err(())
+    );
+}
+
+#[test]
+fn unit_custom_config_handler_is_disabled_and_empty() {
+    let fw = crate::Firmware::from_gpio_leases(None);
+    let mut lock = crate::sync::NoSlowIo::new_for_test();
+    let mut io = crate::FirmwareEffects::new();
+
+    const { assert!(!<() as CustomConfigHandler<()>>::ENABLED) };
+    assert_eq!(<() as CustomConfigHandler<()>>::LEN, 0);
+    assert_eq!(<() as CustomConfigHandler<()>>::default_config(), []);
+    assert_eq!(
+        <() as CustomConfigHandler<()>>::write_current_config(&(), &mut [], &fw, &mut lock),
+        0
+    );
+    assert_eq!(
+        <() as CustomConfigHandler<()>>::set_config(&(), &[], &fw, &mut io),
+        Ok(())
+    );
+    assert_eq!(<() as CustomConfigHandler<()>>::config_xml().as_bytes(), []);
 }
 
 #[test]
@@ -386,341 +553,4 @@ fn custom_config_xml_out_writes_pointer_and_len() {
     assert_eq!(output.return_xml(ConfigXml::new(xml)), 6);
     assert_eq!(out, xml.as_ptr().cast_mut());
     assert!(CustomConfigXmlOut::new(ptr::null_mut()).is_none());
-}
-
-#[test]
-fn register_custom_config_callbacks_from_image_resolves_explicit_symbols() {
-    use crate::PackageStateStore;
-    use crate::test_support::FakeAppDataBindings;
-
-    struct State;
-    struct TestCustomConfig;
-
-    static RUNTIME: PackageStateStore<State> = PackageStateStore::new();
-
-    impl crate::PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &RUNTIME
-        }
-    }
-
-    impl StatefulCustomConfigCallback<3> for TestCustomConfig {
-        type State = State;
-        type Error = ();
-
-        fn default_config() -> ConfigBytes<'static, 3> {
-            ConfigBytes::new(b"abc")
-        }
-
-        fn current_config(_state: &Self::State) -> ConfigBytes<'_, 3> {
-            ConfigBytes::new(b"abc")
-        }
-
-        fn set_config(
-            _context: &mut StatefulCallbackContext<'_, Self::State>,
-            _config: ConfigBytes<'_, 3>,
-        ) -> Result<(), Self::Error> {
-            Ok(())
-        }
-
-        fn config_xml() -> ConfigXml<'static> {
-            ConfigXml::new(b"<x/>")
-        }
-    }
-
-    // SAFETY: unit-test implementation provides dummy addresses never invoked by firmware.
-    unsafe impl PackageCustomConfigCallback<3> for TestCustomConfig {
-        fn image_addresses() -> (usize, usize, usize) {
-            (0, 0, 0)
-        }
-    }
-
-    let bindings = FakeAppDataBindings::new();
-    let image = NativeImage::new(0x2000);
-    let get_cfg = stateful_custom_config_get::<TestCustomConfig, 3>;
-    let set_cfg = stateful_custom_config_set::<TestCustomConfig, 3>;
-    let get_cfg_xml = stateful_custom_config_xml::<TestCustomConfig, 3>;
-
-    // SAFETY: `FakeAppDataBindings` records the resolved pointers without invoking them.
-    unsafe {
-        register_custom_config_callbacks_from_image(
-            &bindings,
-            image,
-            get_cfg,
-            set_cfg,
-            get_cfg_xml,
-        );
-    };
-    assert_eq!(bindings.custom_config_register_calls.get(), 1);
-    assert_eq!(
-        bindings.last_custom_config_get.get(),
-        image.resolve_addr(get_cfg as *const () as usize)
-    );
-    assert_eq!(
-        bindings.last_custom_config_set.get(),
-        image.resolve_addr(set_cfg as *const () as usize)
-    );
-    assert_eq!(
-        bindings.last_custom_config_xml.get(),
-        image.resolve_addr(get_cfg_xml as *const () as usize)
-    );
-}
-
-#[test]
-fn stateful_custom_config_trampolines_validate_and_update_state() {
-    use crate::PackageStateStore;
-    use crate::types::CustomConfigImage;
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct State {
-        config: CustomConfigImage<5>,
-        effect_reentered: bool,
-        committed_after_effect: bool,
-    }
-
-    struct TestCustomConfig;
-
-    static SLOT: PackageStateStore<State> = PackageStateStore::new();
-
-    impl crate::PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &SLOT
-        }
-    }
-
-    impl StatefulCustomConfigCallback<5> for TestCustomConfig {
-        type State = State;
-        type Error = ();
-
-        fn default_config() -> ConfigBytes<'static, 5> {
-            ConfigBytes::new(&[1, 2, 3, 4, 0])
-        }
-
-        fn current_config(state: &Self::State) -> ConfigBytes<'_, 5> {
-            ConfigBytes::new(state.config.as_bytes())
-        }
-
-        fn set_config(
-            context: &mut StatefulCallbackContext<'_, Self::State>,
-            config: ConfigBytes<'_, 5>,
-        ) -> Result<(), Self::Error> {
-            let config =
-                CustomConfigImage::from_serialized(config.as_bytes(), [1, 2, 3, 4]).ok_or(())?;
-            context.with_state_mut(|state| state.config = config);
-            let effect_reentered = context.with_effects(|_| {
-                SLOT.with_expected_mut(crate::runtime::ExpectedState::Any, |state| {
-                    state.effect_reentered = true;
-                })
-                .is_some()
-            });
-            context.with_state_mut(|state| state.committed_after_effect = effect_reentered);
-            Ok(())
-        }
-
-        fn config_xml() -> ConfigXml<'static> {
-            ConfigXml::new(b"<typed/>")
-        }
-    }
-
-    // SAFETY: unit-test implementation provides dummy addresses never invoked by firmware.
-    unsafe impl PackageCustomConfigCallback<5> for TestCustomConfig {
-        fn image_addresses() -> (usize, usize, usize) {
-            (0, 0, 0)
-        }
-    }
-
-    let state = Box::leak(Box::new(State {
-        config: CustomConfigImage::from_raw_bytes([1, 2, 3, 4, 9]),
-        effect_reentered: false,
-        committed_after_effect: false,
-    }));
-    // SAFETY: `state` is leaked and stays live until `SLOT.clear()` below.
-    assert!(unsafe { SLOT.install(state) });
-
-    let mut out = [0_u8; 5];
-    assert_eq!(
-        // SAFETY: `out` points to 5 writable bytes for this trampoline call.
-        unsafe { stateful_custom_config_get::<TestCustomConfig, 5>(out.as_mut_ptr(), true) },
-        5
-    );
-    assert_eq!(out, [1, 2, 3, 4, 0]);
-
-    assert_eq!(
-        // SAFETY: `out` points to 5 writable bytes for this trampoline call.
-        unsafe { stateful_custom_config_get::<TestCustomConfig, 5>(out.as_mut_ptr(), false) },
-        5
-    );
-    assert_eq!(out, [1, 2, 3, 4, 9]);
-    assert_eq!(
-        // SAFETY: null buffer is rejected by `stateful_custom_config_get` without dereferencing.
-        unsafe { stateful_custom_config_get::<TestCustomConfig, 5>(ptr::null_mut(), false) },
-        0
-    );
-
-    let mut incoming = [1_u8, 2, 3, 4, 7];
-    // SAFETY: `incoming` points to 5 readable bytes for this trampoline call.
-    assert!(unsafe { stateful_custom_config_set::<TestCustomConfig, 5>(incoming.as_mut_ptr()) });
-    assert_eq!(state.config.as_bytes(), &[1, 2, 3, 4, 7]);
-    assert!(state.effect_reentered);
-    assert!(state.committed_after_effect);
-    // SAFETY: null buffer is rejected by `stateful_custom_config_set` without dereferencing.
-    assert!(!unsafe { stateful_custom_config_set::<TestCustomConfig, 5>(ptr::null_mut()) });
-    assert_eq!(state.config.as_bytes(), &[1, 2, 3, 4, 7]);
-
-    incoming[0] = 9;
-    // SAFETY: `incoming` points to 5 readable bytes for this trampoline call.
-    assert!(!unsafe { stateful_custom_config_set::<TestCustomConfig, 5>(incoming.as_mut_ptr()) });
-    assert_eq!(state.config.as_bytes(), &[1, 2, 3, 4, 7]);
-
-    SLOT.clear();
-}
-
-#[test]
-fn stateful_custom_config_callback_validates_loader_state_identity() {
-    use crate::types::CustomConfigImage;
-    use crate::{PackageStateAccess, PackageStateStore};
-    use core::ptr::NonNull;
-    use core::sync::atomic::{AtomicPtr, Ordering};
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct State {
-        config: CustomConfigImage<5>,
-    }
-
-    struct TestCustomConfig;
-
-    static RUNTIME: PackageStateStore<State> = PackageStateStore::new();
-    static FALLBACK: AtomicPtr<State> = AtomicPtr::new(ptr::null_mut());
-
-    unsafe fn fallback_state() -> Option<NonNull<State>> {
-        NonNull::new(FALLBACK.load(Ordering::Acquire))
-    }
-
-    impl crate::PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &RUNTIME
-        }
-    }
-
-    impl StatefulCustomConfigCallback<5> for TestCustomConfig {
-        type State = State;
-        type Error = ();
-
-        fn default_config() -> ConfigBytes<'static, 5> {
-            ConfigBytes::new(&[1, 2, 3, 4, 0])
-        }
-
-        fn current_config(state: &Self::State) -> ConfigBytes<'_, 5> {
-            ConfigBytes::new(state.config.as_bytes())
-        }
-
-        fn set_config(
-            context: &mut StatefulCallbackContext<'_, Self::State>,
-            config: ConfigBytes<'_, 5>,
-        ) -> Result<(), Self::Error> {
-            let config =
-                CustomConfigImage::from_serialized(config.as_bytes(), [1, 2, 3, 4]).ok_or(())?;
-            context.with_state_mut(|state| state.config = config);
-            Ok(())
-        }
-
-        fn config_xml() -> ConfigXml<'static> {
-            ConfigXml::new(b"<source/>")
-        }
-    }
-
-    // SAFETY: unit-test implementation returns the test `FALLBACK` state pointer.
-    unsafe impl PackageCustomConfigCallback<5> for TestCustomConfig {
-        fn state_source() -> PackageStateAccess<'static, Self::State> {
-            // SAFETY: `fallback_state` returns null or the leaked `runtime_state` below.
-            unsafe { crate::__macro_support::__package_state_access(&RUNTIME, fallback_state) }
-        }
-
-        fn image_addresses() -> (usize, usize, usize) {
-            (0, 0, 0)
-        }
-    }
-
-    // C map: package callbacks recover loader-owned state through
-    // `ARG(PROG_ADDR)` at `third_party/vesc_pkg_lib/vesc_c_if.h:697-700`;
-    // VESC resolves that package argument at
-    // `third_party/vesc/lispBM/lispif_c_lib.c:151-158`. The Rust runtime
-    // slot and loader ARG must identify the same firmware-owned state.
-    let runtime_state = Box::leak(Box::new(State {
-        config: CustomConfigImage::from_raw_bytes([1, 2, 3, 4, 9]),
-    }));
-    // SAFETY: `runtime_state` is leaked and remains live until `RUNTIME.clear()` below.
-    assert!(unsafe { RUNTIME.install(runtime_state) });
-    FALLBACK.store(core::ptr::from_mut(runtime_state), Ordering::Release);
-
-    let mut out = [0_u8; 5];
-    assert_eq!(
-        // SAFETY: `out` points to 5 writable bytes for this trampoline call.
-        unsafe { stateful_custom_config_get::<TestCustomConfig, 5>(out.as_mut_ptr(), false) },
-        5
-    );
-    assert_eq!(out, [1, 2, 3, 4, 9]);
-
-    let mut incoming = [1_u8, 2, 3, 4, 7];
-    // SAFETY: `incoming` points to 5 readable bytes for this trampoline call.
-    assert!(unsafe { stateful_custom_config_set::<TestCustomConfig, 5>(incoming.as_mut_ptr()) });
-    assert_eq!(runtime_state.config.as_bytes(), &[1, 2, 3, 4, 7]);
-
-    RUNTIME.clear();
-    assert_eq!(
-        // SAFETY: `out` points to 5 writable bytes; runtime is cleared so this returns 0.
-        unsafe { stateful_custom_config_get::<TestCustomConfig, 5>(out.as_mut_ptr(), false) },
-        0
-    );
-    // SAFETY: null buffer is rejected without dereferencing.
-    assert!(!unsafe { stateful_custom_config_set::<TestCustomConfig, 5>(ptr::null_mut()) });
-
-    FALLBACK.store(ptr::null_mut(), Ordering::Release);
-}
-
-#[test]
-fn app_data_reply_write_with_scratch_stages_bounded_lengths() {
-    let mut buffer = AppDataReplyBuffer::new();
-    {
-        let mut reply = AppDataReply::new(&mut buffer);
-        assert_eq!(
-            reply.write_with_scratch::<4>(|_| None),
-            Ok(AppDataReplyOutcome::NoReply)
-        );
-        assert_eq!(
-            reply.write_with_scratch::<4>(|_| Some(5)),
-            Err(AppDataReplyError::SliceOutOfBounds)
-        );
-        assert_eq!(
-            reply.write_with_scratch::<{ MAX_APP_DATA_PAYLOAD_LEN + 1 }>(|_| Some(1)),
-            Err(AppDataReplyError::SliceOutOfBounds)
-        );
-        assert_eq!(
-            reply.write_with_scratch::<4>(|scratch| {
-                scratch[..3].copy_from_slice(&[7, 8, 9]);
-                Some(3)
-            }),
-            Ok(AppDataReplyOutcome::Staged)
-        );
-        assert_eq!(
-            reply.write_with_scratch::<4>(|scratch| {
-                scratch[0] = 0;
-                None
-            }),
-            Ok(AppDataReplyOutcome::NoReply)
-        );
-    }
-    assert_eq!(buffer.as_bytes(), None);
-
-    {
-        let mut reply = AppDataReply::new(&mut buffer);
-        assert_eq!(
-            reply.write_with_scratch::<4>(|scratch| {
-                scratch[..3].copy_from_slice(&[7, 8, 9]);
-                Some(3)
-            }),
-            Ok(AppDataReplyOutcome::Staged)
-        );
-    }
-    assert_eq!(buffer.as_bytes(), Some(&[7, 8, 9][..]));
 }

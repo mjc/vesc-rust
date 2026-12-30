@@ -1,12 +1,32 @@
 use super::{
-    FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN, FloatOutBoyInfoResponse, SYSTEM_TICK_RATE_HZ,
-    encode_float_out_boy_info_response, encode_float_out_boy_realtime_data_ids_response,
+    FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN, FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN,
+    SYSTEM_TICK_RATE_HZ, encode_float_out_boy_info_response_into,
+    write_float_out_boy_realtime_data_ids_response,
 };
+
+fn encode_info(
+    request_payload: &[u8],
+    hardware_led_mode: u8,
+    internal_leds_capable: bool,
+    data_recorder_capable: bool,
+    gnss_capable: bool,
+) -> std::vec::Vec<u8> {
+    let mut buf = [0_u8; FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN];
+    let len = encode_float_out_boy_info_response_into(
+        request_payload,
+        hardware_led_mode,
+        internal_leds_capable,
+        data_recorder_capable,
+        gnss_capable,
+        &mut buf,
+    )
+    .expect("info response fits");
+    buf[..len].to_vec()
+}
 
 #[test]
 fn info_v2_response_matches_float_out_boy_qml_metadata() {
-    let response = encode_float_out_boy_info_response(&[2, 0], 0, false, false, false);
-    let bytes = response.as_bytes();
+    let bytes = encode_info(&[2, 0], 0, false, false, false);
 
     // QML sends COMMAND_INFO version 2 at `ui.qml.in:693-697`; upstream
     // `cmd_info` replies with the v2 metadata layout at `third_party/float-out-boy/src/main.c:2108-2135`.
@@ -27,73 +47,63 @@ fn info_v2_response_matches_float_out_boy_qml_metadata() {
         0
     );
     assert_eq!(bytes[59], 0);
-    let external_response = encode_float_out_boy_info_response(&[2, 0], 2, false, false, false);
-    let external = external_response.as_bytes();
+    let external = encode_info(&[2, 0], 2, false, false, false);
     assert_eq!(
         u32::from_be_bytes([external[55], external[56], external[57], external[58]]),
         3
     );
-    let internal_response = encode_float_out_boy_info_response(&[2, 0], 1, false, false, false);
-    let internal = internal_response.as_bytes();
+    let internal = encode_info(&[2, 0], 1, false, false, false);
     assert_eq!(
         u32::from_be_bytes([internal[55], internal[56], internal[57], internal[58]]),
         0
     );
-    let operational_internal = encode_float_out_boy_info_response(&[2, 0], 1, true, false, false);
+    let operational_internal = encode_info(&[2, 0], 1, true, false, false);
     assert_eq!(
         u32::from_be_bytes([
-            operational_internal.as_bytes()[55],
-            operational_internal.as_bytes()[56],
-            operational_internal.as_bytes()[57],
-            operational_internal.as_bytes()[58],
+            operational_internal[55],
+            operational_internal[56],
+            operational_internal[57],
+            operational_internal[58],
         ]),
         1
     );
     assert_eq!(
-        &encode_float_out_boy_info_response(&[2, 0xa5], 0, false, false, false).as_bytes()[..4],
+        &encode_info(&[2, 0xa5], 0, false, false, false)[..4],
         &[101, 0, 2, 0xa5]
     );
 }
 
 #[test]
 fn info_v1_response_matches_float_out_boy_legacy_shape_and_led_mapping() {
+    assert_eq!(encode_info(&[], 1, false, false, false), &[101, 0, 1, 0, 1]);
     assert_eq!(
-        encode_float_out_boy_info_response(&[], 1, false, false, false).as_bytes(),
-        &[101, 0, 1, 0, 1]
-    );
-    assert_eq!(
-        encode_float_out_boy_info_response(&[1], 2, false, false, false).as_bytes(),
+        encode_info(&[1], 2, false, false, false),
         &[101, 0, 1, 0, 3]
     );
     assert_eq!(
-        encode_float_out_boy_info_response(&[1], 3, false, false, false).as_bytes(),
+        encode_info(&[1], 3, false, false, false),
         &[101, 0, 1, 0, 3]
     );
 }
 
 #[test]
 fn unknown_info_version_uses_v2_without_echoing_flags() {
-    let response = encode_float_out_boy_info_response(&[99, 0xff], 0, false, false, false);
+    let bytes = encode_info(&[99, 0xff], 0, false, false, false);
 
-    assert_eq!(&response.as_bytes()[..4], &[101, 0, 2, 0]);
-    assert_eq!(
-        response.as_bytes().len(),
-        FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN
-    );
+    assert_eq!(&bytes[..4], &[101, 0, 2, 0]);
+    assert_eq!(bytes.len(), FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN);
 }
 
 #[test]
 fn info_v2_advertises_only_an_operational_recorder() {
-    let response = encode_float_out_boy_info_response(&[2, 0], 0, false, true, false);
-    let bytes = response.as_bytes();
+    let bytes = encode_info(&[2, 0], 0, false, true, false);
 
     assert_eq!(
         u32::from_be_bytes([bytes[55], bytes[56], bytes[57], bytes[58]]),
         1 << 31
     );
 
-    let gnss_response = encode_float_out_boy_info_response(&[2, 0], 0, false, false, true);
-    let gnss_bytes = gnss_response.as_bytes();
+    let gnss_bytes = encode_info(&[2, 0], 0, false, false, true);
     assert_eq!(
         u32::from_be_bytes([
             gnss_bytes[55],
@@ -106,15 +116,14 @@ fn info_v2_advertises_only_an_operational_recorder() {
 }
 
 #[test]
-fn oversized_info_length_preserves_the_complete_buffer() {
-    let mut response = FloatOutBoyInfoResponse::new();
-    response.extend(&[0x5a; FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN]);
-    response.push(0xff);
-
-    assert_eq!(
-        response.as_bytes(),
-        &[0x5a; FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN]
+fn metadata_encoders_reject_short_output_buffers() {
+    let mut short_info = [0_u8; FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN - 1];
+    assert!(
+        encode_float_out_boy_info_response_into(&[2, 0], 0, false, false, false, &mut short_info)
+            .is_err()
     );
+    let mut short_ids = [0_u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN - 1];
+    assert!(write_float_out_boy_realtime_data_ids_response(&mut short_ids).is_err());
 }
 
 #[test]
@@ -143,7 +152,9 @@ fn realtime_data_ids_response_matches_float_out_boy_qml_metadata() {
             .collect()
     }
 
-    let bytes = encode_float_out_boy_realtime_data_ids_response();
+    let mut bytes = [0_u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN];
+    let len = write_float_out_boy_realtime_data_ids_response(&mut bytes).expect("ID list fits");
+    assert_eq!(len, bytes.len());
 
     // QML asks for IDs at `ui.qml.in:704-705`;
     // upstream `cmd_realtime_data_ids` writes the counted string sets at

@@ -1,6 +1,7 @@
 //! Refloat external light module polling compatibility.
 
-use super::super::{ArmedMode, ControlState, Reading, Session};
+use super::super::{ArmedMode, ControlState, Reading};
+use crate::channels::{ReadingEnvelope, TelemetrySnapshot};
 use crate::control::IdleStage;
 use refloat_protocol::{
     Command, LcmBrightness, LcmDeviceInfo, LcmLightInfo, LcmPollTelemetry,
@@ -76,30 +77,47 @@ impl Telemetry {
     }
 }
 
-pub(super) fn handle_request(session: &mut Session, request: &Request<'_>) -> Response {
+pub(super) fn handle_request(
+    lcm_name: &mut [u8; NAME_CAPACITY],
+    telemetry: Option<&TelemetrySnapshot>,
+    reading_env: Option<&ReadingEnvelope>,
+    request: &Request<'_>,
+) -> Response {
     match request {
         Request::Poll(name) => {
             if !name.is_empty() {
-                session.lcm_name.fill(0);
+                lcm_name.fill(0);
                 let name = nul_prefix(name);
                 let count = name.len().min(NAME_CAPACITY - 1);
-                if let Some(destination) = session.lcm_name.get_mut(..count) {
+                if let Some(destination) = lcm_name.get_mut(..count) {
                     for (slot, byte) in destination.iter_mut().zip(name.iter()).take(count) {
                         *slot = *byte;
                     }
                 }
             }
-            Response::Poll(session.reading().map(|reading| {
-                let driving = match session.control {
-                    ControlState::Driving { .. } => true,
-                    ControlState::Disarmed { .. }
-                    | ControlState::ArmedIdle { .. }
-                    | ControlState::Braking { .. } => false,
-                };
+            Response::Poll(reading_env.map(|env| {
+                let reading = env.to_reading();
+                let control = telemetry.map_or_else(
+                    || ControlState::waiting(ArmedMode::Ride),
+                    TelemetrySnapshot::effective_control,
+                );
+                let is_braking = telemetry.is_some_and(TelemetrySnapshot::is_braking);
+                let driving = telemetry.is_some_and(TelemetrySnapshot::is_driving);
+                let mode =
+                    telemetry.map_or(Some(ArmedMode::Ride), TelemetrySnapshot::effective_mode);
                 let footpad = crate::leds::FootpadState::from_adc(reading.adc);
-                let mut state = compatibility_state(session.control, reading, footpad) & 0x0f;
+                let raw_state = if is_braking {
+                    if reading.frame.pads == keel_core::lifecycle::Pads::One {
+                        8
+                    } else {
+                        9
+                    }
+                } else {
+                    compatibility_state(control, reading, footpad)
+                };
+                let mut state = raw_state & 0x0f;
                 state |= footpad.bits() << 4;
-                if session.control.mode() == Some(ArmedMode::Handtest) {
+                if mode == Some(ArmedMode::Handtest) {
                     state |= 0x80;
                 }
                 let duty_or_pitch = if driving {
@@ -122,7 +140,7 @@ pub(super) fn handle_request(session: &mut Session, request: &Request<'_>) -> Re
             if let Some(header) = bytes.get_mut(..2) {
                 header.copy_from_slice(&[PACKAGE_ID, DEVICE_INFO]);
             }
-            let name = LcmDeviceInfo::decode(&session.lcm_name).name_bytes;
+            let name = LcmDeviceInfo::decode(lcm_name).name_bytes;
             let name_len = name.len().min(NAME_CAPACITY - 1);
             if let Some(destination) = bytes.get_mut(2..2_usize.saturating_add(name_len)) {
                 for (slot, byte) in destination.iter_mut().zip(name.iter()).take(name_len) {
@@ -247,7 +265,6 @@ mod tests {
         DEVICE_INFO, LIGHT_INFO, PACKAGE_ID, POLL, Request, Response, Telemetry, encode_poll,
         handle_request,
     };
-    use crate::session::Session;
     use vescpkg_rs::FirmwareFaultWireCode;
 
     fn telemetry() -> Telemetry {
@@ -307,19 +324,20 @@ mod tests {
 
     #[test]
     fn lcm_name_is_bounded_and_device_info_has_one_nul_terminator() {
-        let mut session = Session::default();
+        let mut lcm_name = [0; super::NAME_CAPACITY];
         let request = [PACKAGE_ID, POLL, b'R', b'e', b'f', 0, b'x'];
         let Some(parsed) = Request::parse(&request) else {
             panic!("poll request must parse");
         };
         assert!(matches!(
-            handle_request(&mut session, &parsed),
+            handle_request(&mut lcm_name, None, None, &parsed),
             Response::Poll(None)
         ));
         let Some(info_request) = Request::parse(&[PACKAGE_ID, DEVICE_INFO]) else {
             panic!("device info request must parse");
         };
-        let Response::DeviceInfo(info) = handle_request(&mut session, &info_request) else {
+        let Response::DeviceInfo(info) = handle_request(&mut lcm_name, None, None, &info_request)
+        else {
             panic!("device info request must respond");
         };
         assert_eq!(
@@ -330,11 +348,12 @@ mod tests {
         let Some(without_name) = Request::parse(&[PACKAGE_ID, POLL]) else {
             panic!("poll without firmware id must parse");
         };
-        let _ = handle_request(&mut session, &without_name);
+        let _ = handle_request(&mut lcm_name, None, None, &without_name);
         let Some(info_request) = Request::parse(&[PACKAGE_ID, DEVICE_INFO]) else {
             panic!("device info request must parse");
         };
-        let Response::DeviceInfo(info) = handle_request(&mut session, &info_request) else {
+        let Response::DeviceInfo(info) = handle_request(&mut lcm_name, None, None, &info_request)
+        else {
             panic!("device info request must respond");
         };
         assert_eq!(
@@ -345,7 +364,8 @@ mod tests {
         let Some(light_request) = Request::parse(&[PACKAGE_ID, LIGHT_INFO]) else {
             panic!("light info request must parse");
         };
-        let Response::LightInfo(bytes) = handle_request(&mut session, &light_request) else {
+        let Response::LightInfo(bytes) = handle_request(&mut lcm_name, None, None, &light_request)
+        else {
             panic!("light info request must respond");
         };
         assert_eq!(
@@ -356,7 +376,7 @@ mod tests {
             panic!("empty poll request must parse");
         };
         assert!(matches!(
-            handle_request(&mut session, &poll_request),
+            handle_request(&mut lcm_name, None, None, &poll_request),
             Response::Poll(None)
         ));
         assert_eq!(POLL, 24);
@@ -366,11 +386,12 @@ mod tests {
 
     #[test]
     fn device_info_empty_and_max_length_names_preserve_single_nul_terminator() {
-        let mut session = Session::default();
+        let mut lcm_name = [0; super::NAME_CAPACITY];
         let Some(info_request) = Request::parse(&[PACKAGE_ID, DEVICE_INFO]) else {
             panic!("device info request must parse");
         };
-        let Response::DeviceInfo(empty) = handle_request(&mut session, &info_request) else {
+        let Response::DeviceInfo(empty) = handle_request(&mut lcm_name, None, None, &info_request)
+        else {
             panic!("device info request must respond");
         };
         assert_eq!(empty.as_slice(), &[PACKAGE_ID, DEVICE_INFO, 0]);
@@ -385,8 +406,10 @@ mod tests {
             let Some(parsed) = Request::parse(&poll[..2 + usize::from(extra_len)]) else {
                 panic!("poll request must parse");
             };
-            let _ = handle_request(&mut session, &parsed);
-            let Response::DeviceInfo(info) = handle_request(&mut session, &info_request) else {
+            let _ = handle_request(&mut lcm_name, None, None, &parsed);
+            let Response::DeviceInfo(info) =
+                handle_request(&mut lcm_name, None, None, &info_request)
+            else {
                 panic!("device info request must respond");
             };
             let mut expected = [0_u8; super::NAME_CAPACITY + 2];
@@ -403,8 +426,9 @@ mod tests {
         }
 
         // Defensive boundary: even if storage lacks a NUL byte, output still terminates once.
-        session.lcm_name.fill(b'Z');
-        let Response::DeviceInfo(info) = handle_request(&mut session, &info_request) else {
+        lcm_name.fill(b'Z');
+        let Response::DeviceInfo(info) = handle_request(&mut lcm_name, None, None, &info_request)
+        else {
             panic!("device info request must respond");
         };
         let mut expected = [b'Z'; super::NAME_CAPACITY + 2];
@@ -416,11 +440,12 @@ mod tests {
 
     #[test]
     fn light_info_wire_bytes_match_golden_and_round_trip_refloat_protocol() {
-        let mut session = Session::default();
+        let mut lcm_name = [0; super::NAME_CAPACITY];
         let Some(light_request) = Request::parse(&[PACKAGE_ID, LIGHT_INFO]) else {
             panic!("light info request must parse");
         };
-        let Response::LightInfo(bytes) = handle_request(&mut session, &light_request) else {
+        let Response::LightInfo(bytes) = handle_request(&mut lcm_name, None, None, &light_request)
+        else {
             panic!("light info request must respond");
         };
         assert_eq!(bytes, [101, 25, 3, 50, 50, 20, 0, 0, 0, 0, 0, 0]);

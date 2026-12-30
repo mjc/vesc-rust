@@ -1,18 +1,19 @@
 use crate::package::RideData;
 use crate::package::test_support::sample_all_data_payloads;
 use crate::protocol::{
-    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyRealtimeAtrAccelerationDiff,
-    FloatOutBoyRealtimeAtrSpeedBoost, FloatOutBoyRealtimeAtrTransitionBoost,
-    FloatOutBoyRealtimeControlLatency, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem,
-    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
-    encode_float_out_boy_get_realtime_data_response_with_remote,
-    encode_float_out_boy_realtime_data_response_with_runtime,
-    encode_float_out_boy_realtime_selected_response, realtime_value,
+    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyAllDataLiveValues,
+    FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues,
+    FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
+    encode_float_out_boy_get_realtime_data_response_into,
+    encode_float_out_boy_realtime_data_response_into,
+    encode_float_out_boy_realtime_selected_response_into, realtime_value,
 };
 use vescpkg_rs::{
-    Angle, FirmwareFaultWireCode, SampleRate, SignedRatio, Speed, SystemInstant, VehicleSpeed,
-    VescSeconds,
+    Angle, FirmwareFaultWireCode, GnssSnapshot, SampleRate, SignedRatio, Speed, SystemInstant,
+    VehicleSpeed, VescSeconds,
 };
+
+const REALTIME_DATA_CAPACITY: usize = 85;
 
 fn live_values(
     remote: SignedRatio,
@@ -23,13 +24,42 @@ fn live_values(
     FloatOutBoyRealtimeLiveValues::new(
         VescSeconds::from_seconds(period),
         SampleRate::from_hertz(frequency),
-        FloatOutBoyRealtimeControlLatency::from_milliseconds(0.0),
+        0.0,
         remote,
-        FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(0.0),
-        FloatOutBoyRealtimeAtrSpeedBoost::from_units(0.0),
-        FloatOutBoyRealtimeAtrTransitionBoost::from_factor(transition_boost),
+        0.0,
+        0.0,
+        transition_boost,
         crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
     )
+}
+
+fn encode_selected(
+    request: FloatOutBoyRealtimeSelectedRequest,
+    payloads: &RideData,
+    telemetry: FloatOutBoyAllDataLiveValues,
+    header: FloatOutBoyRealtimeDataHeader,
+    live: FloatOutBoyRealtimeLiveValues,
+    gnss: Option<GnssSnapshot>,
+) -> std::vec::Vec<u8> {
+    let mut buf = [0_u8; FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY];
+    let len = encode_float_out_boy_realtime_selected_response_into(
+        request, payloads, telemetry, header, live, gnss, &mut buf,
+    )
+    .expect("selected realtime fits");
+    buf[..len].to_vec()
+}
+
+fn encode_realtime_data_with_runtime(
+    payloads: &RideData,
+    header: FloatOutBoyRealtimeDataHeader,
+    tail: FloatOutBoyRealtimeTail,
+    live: FloatOutBoyRealtimeLiveValues,
+) -> std::vec::Vec<u8> {
+    let mut buf = [0_u8; REALTIME_DATA_CAPACITY];
+    let len =
+        encode_float_out_boy_realtime_data_response_into(payloads, header, tail, live, &mut buf)
+            .expect("realtime data fits");
+    buf[..len].to_vec()
 }
 
 fn selected_request(flags: u8, mask1: u32, mask2: u32) -> FloatOutBoyRealtimeSelectedRequest {
@@ -55,18 +85,23 @@ fn selected_live_values() -> FloatOutBoyRealtimeLiveValues {
 }
 
 fn encode_float_out_boy_get_realtime_data_response(payloads: &RideData) -> [u8; 72] {
-    encode_float_out_boy_get_realtime_data_response_with_remote(
+    let mut buf = [0_u8; 72];
+    let len = encode_float_out_boy_get_realtime_data_response_into(
         payloads,
         SignedRatio::from_ratio_const(0.0),
         0.0,
+        &mut buf,
     )
+    .expect("legacy realtime fits");
+    assert_eq!(len, 72);
+    buf
 }
 
 fn encode_float_out_boy_realtime_data_response(
     payloads: &RideData,
     timestamp: SystemInstant,
-) -> crate::protocol::FloatOutBoyRealtimeDataResponse {
-    encode_float_out_boy_realtime_data_response_with_runtime(
+) -> std::vec::Vec<u8> {
+    encode_realtime_data_with_runtime(
         payloads,
         FloatOutBoyRealtimeDataHeader::new(
             timestamp,
@@ -135,8 +170,11 @@ fn booster_telemetry_reports_newton_meters_separately_from_motor_current() {
 fn realtime_encoders_use_live_remote_input_like_float_out_boy() {
     let payloads = sample_all_data_payloads();
     let input = vescpkg_rs::SignedRatio::from_ratio_const(0.5);
-    let legacy =
-        encode_float_out_boy_get_realtime_data_response_with_remote(&payloads, input, 0.25);
+    let mut legacy = [0_u8; 72];
+    let len =
+        encode_float_out_boy_get_realtime_data_response_into(&payloads, input, 0.25, &mut legacy)
+            .expect("legacy realtime fits");
+    assert_eq!(len, 72);
 
     assert_f32_be(&legacy, 56, 0.25);
     assert_f32_be(&legacy, 68, 0.5);
@@ -166,9 +204,8 @@ fn legacy_and_internal_realtime_encode_every_live_modifier_with_source_signs() {
         assert_f32_be(&legacy, offset, expected);
     }
 
-    let command_31 =
+    let bytes =
         encode_float_out_boy_realtime_data_response(&payloads, SystemInstant::from_ticks(0));
-    let bytes = command_31.as_bytes();
     assert!((decode_normal_float16([bytes[50], bytes[51]]) - 1.0).abs() < 0.001);
     assert_eq!(&bytes[52..54], &[0, 0]);
     assert!((decode_normal_float16([bytes[54], bytes[55]]) + 1.0).abs() < 0.001);
@@ -180,20 +217,22 @@ fn legacy_and_internal_realtime_encode_every_live_modifier_with_source_signs() {
 #[test]
 fn float32_auto_zeros_small_normal_like_float_out_boy() {
     let value = 1.25e-38_f32;
-    let mut packet = crate::protocol::FloatOutBoyPacket::<4>::new();
+    let mut bytes = [0_u8; 4];
+    let mut writer = vesc_protocol::buffer::BeWriter::new(&mut bytes);
 
-    packet.push_float32_auto(value);
+    writer
+        .write_float32_auto(value)
+        .expect("4 bytes fit float32_auto");
 
-    assert_eq!((value.is_normal(), packet.into_bytes()), (true, [0; 4]));
+    assert_eq!((value.is_normal(), bytes), (true, [0; 4]));
 }
 
 #[test]
 fn app_data_processes_non_running_realtime_data_like_float_out_boy_qml() {
-    let response = encode_float_out_boy_realtime_data_response(
+    let bytes = encode_float_out_boy_realtime_data_response(
         &RideData::default(),
         SystemInstant::from_ticks(0),
     );
-    let bytes = response.as_bytes();
 
     // QML reads `c_REALTIME_DATA` at `ui.qml.in:853-925`; upstream
     // `cmd_realtime_data` writes this non-running packet shape at
@@ -215,7 +254,7 @@ fn app_data_processes_non_running_realtime_data_like_float_out_boy_qml() {
 #[test]
 fn internal_realtime_encodes_typed_control_timing_and_atr_transition_boost() {
     let payloads = sample_all_data_payloads();
-    let response = encode_float_out_boy_realtime_data_response_with_runtime(
+    let bytes = encode_realtime_data_with_runtime(
         &payloads,
         FloatOutBoyRealtimeDataHeader::new(
             SystemInstant::from_ticks(7),
@@ -226,7 +265,6 @@ fn internal_realtime_encodes_typed_control_timing_and_atr_transition_boost() {
         FloatOutBoyRealtimeTail::new(0, FirmwareFaultWireCode::from_wire_code(0)),
         live_values(SignedRatio::from_ratio_const(0.0), 0.004, 250.0, 1.75),
     );
-    let bytes = response.as_bytes();
 
     assert!((decode_normal_float16([bytes[12], bytes[13]]) - 4.0).abs() < 0.01);
     assert!((decode_normal_float16([bytes[14], bytes[15]]) - 250.0).abs() < 0.1);
@@ -236,7 +274,7 @@ fn internal_realtime_encodes_typed_control_timing_and_atr_transition_boost() {
 #[test]
 fn selected_realtime_echoes_unknown_bits_with_an_exact_empty_response() {
     let payloads = sample_all_data_payloads();
-    let response = encode_float_out_boy_realtime_selected_response(
+    let bytes = encode_selected(
         selected_request(0xfe, 1 << 2, 1 << 31),
         &payloads,
         crate::package::test_support::sample_reply_telemetry(),
@@ -246,7 +284,7 @@ fn selected_realtime_echoes_unknown_bits_with_an_exact_empty_response() {
     );
 
     assert_eq!(
-        response.as_bytes(),
+        bytes.as_slice(),
         &[101, 33, 0xfe, 0, 0, 0, 4, 0x80, 0, 0, 0, 1, 2, 3, 4]
     );
 }
@@ -255,7 +293,7 @@ fn selected_realtime_echoes_unknown_bits_with_an_exact_empty_response() {
 fn selected_realtime_float16_fields_follow_mask1_wire_order() {
     let payloads = sample_all_data_payloads();
     let header = selected_header(&payloads);
-    let response = encode_float_out_boy_realtime_selected_response(
+    let bytes = encode_selected(
         selected_request(0, (1 << 0) | (1 << 1) | (1 << 6) | (1 << 14) | (1 << 30), 0),
         &payloads,
         crate::package::test_support::sample_reply_telemetry(),
@@ -263,7 +301,6 @@ fn selected_realtime_float16_fields_follow_mask1_wire_order() {
         selected_live_values(),
         None,
     );
-    let bytes = response.as_bytes();
 
     assert_eq!(bytes.len(), 26);
     assert_eq!(bytes[15], header.extra_flags_compat());
@@ -276,7 +313,7 @@ fn selected_realtime_float16_fields_follow_mask1_wire_order() {
 #[test]
 fn selected_realtime_float32_fields_keep_mask1_width_and_order() {
     let payloads = sample_all_data_payloads();
-    let response = encode_float_out_boy_realtime_selected_response(
+    let bytes = encode_selected(
         selected_request(1, (1 << 6) | (1 << 8) | (1 << 14), 0),
         &payloads,
         crate::package::test_support::sample_reply_telemetry(),
@@ -284,12 +321,11 @@ fn selected_realtime_float32_fields_keep_mask1_width_and_order() {
         selected_live_values(),
         None,
     );
-    let bytes = response.as_bytes();
 
     assert_eq!(bytes.len(), 27);
     assert_eq!(&bytes[15..19], &0x412c_cccc_u32.to_be_bytes());
-    assert_f32_auto_be(bytes, 19, 5.0);
-    assert_f32_auto_be(bytes, 23, 0.72);
+    assert_f32_auto_be(&bytes, 19, 5.0);
+    assert_f32_auto_be(&bytes, 23, 0.72);
 }
 
 #[test]
@@ -326,7 +362,7 @@ fn selected_realtime_mask1_bits_project_the_typed_realtime_inventory() {
 
     for (offset, item) in items.into_iter().enumerate() {
         let bit = if offset < 8 { offset + 6 } else { offset + 7 };
-        let response = encode_float_out_boy_realtime_selected_response(
+        let bytes = encode_selected(
             selected_request(1, 1 << bit, 0),
             &payloads,
             crate::package::test_support::sample_reply_telemetry(),
@@ -335,19 +371,15 @@ fn selected_realtime_mask1_bits_project_the_typed_realtime_inventory() {
             None,
         );
 
-        assert_eq!(response.as_bytes().len(), 19, "mask1 bit {bit}");
-        assert_f32_auto_be(
-            response.as_bytes(),
-            15,
-            realtime_value(&payloads, item, live),
-        );
+        assert_eq!(bytes.len(), 19, "mask1 bit {bit}");
+        assert_f32_auto_be(&bytes, 15, realtime_value(&payloads, item, live));
     }
 }
 
 #[test]
 fn selected_realtime_mask2_keeps_odometer_integer_and_numeric_order() {
     let payloads = sample_all_data_payloads();
-    let response = encode_float_out_boy_realtime_selected_response(
+    let bytes = encode_selected(
         selected_request(1, 0, 0x01ff),
         &payloads,
         crate::package::test_support::sample_reply_telemetry(),
@@ -355,7 +387,6 @@ fn selected_realtime_mask2_keeps_odometer_integer_and_numeric_order() {
         selected_live_values(),
         None,
     );
-    let bytes = response.as_bytes();
 
     assert_eq!(bytes.len(), 51);
     assert_eq!(&bytes[15..19], &123_456_u32.to_be_bytes());
@@ -369,7 +400,7 @@ fn selected_realtime_mask2_keeps_odometer_integer_and_numeric_order() {
         (43, 18.5),
         (47, 2.0),
     ] {
-        assert_f32_auto_be(bytes, offset, expected);
+        assert_f32_auto_be(&bytes, offset, expected);
     }
 }
 
@@ -381,7 +412,7 @@ fn selected_realtime_gnss_keeps_float64_coordinates_and_converts_speed() {
     let mask = 0x0000_7e00;
 
     for (flags, expected_len, scalar_width) in [(0, 41, 2), (1, 47, 4)] {
-        let response = encode_float_out_boy_realtime_selected_response(
+        let bytes = encode_selected(
             selected_request(flags, 0, mask),
             &payloads,
             crate::package::test_support::sample_reply_telemetry(),
@@ -389,7 +420,6 @@ fn selected_realtime_gnss_keeps_float64_coordinates_and_converts_speed() {
             selected_live_values(),
             Some(gnss),
         );
-        let bytes = response.as_bytes();
 
         assert_eq!(bytes.len(), expected_len);
         assert_eq!(&bytes[15..23], &40.0_f64.to_be_bytes());
@@ -407,7 +437,7 @@ fn selected_realtime_gnss_keeps_float64_coordinates_and_converts_speed() {
 fn selected_realtime_all_current_float32_fields_fit_the_exact_capacity() {
     let firmware = vescpkg_rs::test_support::FirmwareTest::new();
     let payloads = sample_all_data_payloads();
-    let response = encode_float_out_boy_realtime_selected_response(
+    let bytes = encode_selected(
         selected_request(1, 0x7fff_ffc3, 0x0000_7fff),
         &payloads,
         crate::package::test_support::sample_reply_telemetry(),
@@ -417,7 +447,7 @@ fn selected_realtime_all_current_float32_fields_fit_the_exact_capacity() {
     );
 
     assert_eq!(
-        response.as_bytes().len(),
+        bytes.len(),
         FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY
     );
 }
@@ -436,29 +466,27 @@ fn command_31_motor_speed_encodes_kilometres_per_hour_like_float_out_boy() {
         (0.5, [0x3f, 0x33]),
         (65_504.0 / 3.6, [0x7b, 0xff]),
     ] {
-        let response = encode_float_out_boy_realtime_data_response(
+        let bytes = encode_float_out_boy_realtime_data_response(
             &sample_payloads_with_speed(meters_per_second),
             SystemInstant::from_ticks(0),
         );
-        let bytes = response.as_bytes();
 
         // C map: Float Out Boy converts m/s to km/h at
         // `third_party/float-out-boy/src/motor_data.c:119`; VESC Tool reads the
         // first command-31 data item at `ui.qml.in:853-925` as speed.
-        assert_eq!(bytes.len(), baseline.as_bytes().len());
-        assert_eq!(&bytes[..12], &baseline.as_bytes()[..12]);
+        assert_eq!(bytes.len(), baseline.len());
+        assert_eq!(&bytes[..12], &baseline[..12]);
         assert_eq!(&bytes[18..20], &expected);
-        assert_eq!(&bytes[20..], &baseline.as_bytes()[20..]);
+        assert_eq!(&bytes[20..], &baseline[20..]);
     }
 }
 
 #[test]
 fn command_31_qml_visible_motor_speed_is_kilometres_per_hour() {
-    let response = encode_float_out_boy_realtime_data_response(
+    let bytes = encode_float_out_boy_realtime_data_response(
         &sample_payloads_with_speed(1.0),
         SystemInstant::from_ticks(0),
     );
-    let bytes = response.as_bytes();
     let qml_value = decode_normal_float16([bytes[18], bytes[19]]);
 
     assert!((qml_value - 3.6).abs() < 0.001);
@@ -501,8 +529,7 @@ fn assert_f32_auto_be(bytes: &[u8], offset: usize, expected: f32) {
 #[cfg(not(target_arch = "arm"))]
 mod proptests {
     use proptest::prelude::{
-        BoxedStrategy, Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq,
-        prop_oneof, proptest,
+        Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
     };
     use vescpkg_rs::{
         AmpHoursCharged, AmpHoursDischarged, Angle, BatteryCurrent, BatteryLevel, BatteryVoltage,
@@ -519,33 +546,47 @@ mod proptests {
         FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY,
         FloatOutBoyAppDataCommand, FloatOutBoyBeepReason, FloatOutBoyChargingState,
         FloatOutBoyDarkRideState, FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadSample,
-        FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeAtrAccelerationDiff,
-        FloatOutBoyRealtimeAtrSpeedBoost, FloatOutBoyRealtimeAtrTransitionBoost,
-        FloatOutBoyRealtimeControlLatency, FloatOutBoyRealtimeDataHeader,
+        FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeDataHeader,
         FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeMotorCurrents,
         FloatOutBoyRealtimeMotorTemperatures, FloatOutBoyRealtimePrecision,
         FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRealtimeSelectedRequest,
         FloatOutBoyRealtimeTail, FloatOutBoyRideState, FloatOutBoyRunState,
         FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
-        encode_float_out_boy_get_realtime_data_response_with_remote,
-        encode_float_out_boy_realtime_data_response_with_runtime,
-        encode_float_out_boy_realtime_selected_response,
+        encode_float_out_boy_get_realtime_data_response_into,
+        encode_float_out_boy_realtime_data_response_into,
+        encode_float_out_boy_realtime_selected_response_into,
     };
 
     const REALTIME_DATA_CAPACITY: usize = 85;
 
+    fn map_telemetry_f32(raw: u32, kind: u8) -> f32 {
+        match kind {
+            4 => f32::NAN,
+            5 => f32::INFINITY,
+            6 => f32::NEG_INFINITY,
+            7 => f32::MAX,
+            8 => f32::MIN,
+            9 => 1.25e-38_f32,
+            10 => 0.0_f32,
+            11 => -0.0_f32,
+            _ => f32::from_bits(raw),
+        }
+    }
+
     fn arb_telemetry_f32() -> impl Strategy<Value = f32> {
-        prop_oneof![
-            4 => any::<f32>(),
-            1 => Just(f32::NAN),
-            1 => Just(f32::INFINITY),
-            1 => Just(f32::NEG_INFINITY),
-            1 => Just(f32::MAX),
-            1 => Just(f32::MIN),
-            1 => Just(1.25e-38_f32),
-            1 => Just(0.0_f32),
-            1 => Just(-0.0_f32),
-        ]
+        (any::<u32>(), 0_u8..12).prop_map(|(raw, kind)| map_telemetry_f32(raw, kind))
+    }
+
+    fn arb_telemetry_f32_32() -> impl Strategy<Value = [f32; 32]> {
+        (any::<[u32; 32]>(), any::<[u8; 32]>()).prop_map(|(raws, kinds)| {
+            core::array::from_fn(|i| map_telemetry_f32(raws[i], kinds[i] % 12))
+        })
+    }
+
+    fn arb_telemetry_f32_7() -> impl Strategy<Value = [f32; 7]> {
+        (any::<[u32; 7]>(), any::<[u8; 7]>()).prop_map(|(raws, kinds)| {
+            core::array::from_fn(|i| map_telemetry_f32(raws[i], kinds[i] % 12))
+        })
     }
 
     fn arb_ride_state() -> impl Strategy<Value = FloatOutBoyRideState> {
@@ -598,13 +639,12 @@ mod proptests {
                         .with_darkride(darkride)
                 },
             )
-            .boxed()
     }
 
     fn arb_all_data_payloads()
-    -> BoxedStrategy<(RideData, crate::protocol::FloatOutBoyAllDataLiveValues)> {
+    -> impl Strategy<Value = (RideData, crate::protocol::FloatOutBoyAllDataLiveValues)> {
         (
-            proptest::collection::vec(arb_telemetry_f32(), 32),
+            arb_telemetry_f32_32(),
             arb_ride_state(),
             0_u8..=19,
             0_u8..=3,
@@ -674,39 +714,29 @@ mod proptests {
                     )
                 },
             )
-            .boxed()
     }
 
-    fn arb_live_values() -> BoxedStrategy<FloatOutBoyRealtimeLiveValues> {
-        proptest::collection::vec(arb_telemetry_f32(), 7)
-            .prop_map(|f| {
-                FloatOutBoyRealtimeLiveValues::new(
-                    VescSeconds::from_seconds(f[0]),
-                    SampleRate::from_hertz(f[1]),
-                    FloatOutBoyRealtimeControlLatency::from_milliseconds(f[2]),
-                    SignedRatio::clamped(f[3]),
-                    FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(f[4]),
-                    FloatOutBoyRealtimeAtrSpeedBoost::from_units(f[5]),
-                    FloatOutBoyRealtimeAtrTransitionBoost::from_factor(f[6]),
-                    crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
-                )
-            })
-            .boxed()
+    fn arb_live_values() -> impl Strategy<Value = FloatOutBoyRealtimeLiveValues> {
+        arb_telemetry_f32_7().prop_map(|f| {
+            FloatOutBoyRealtimeLiveValues::new(
+                VescSeconds::from_seconds(f[0]),
+                SampleRate::from_hertz(f[1]),
+                f[2],
+                SignedRatio::clamped(f[3]),
+                f[4],
+                f[5],
+                f[6],
+                crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
+            )
+        })
     }
 
     #[inline(never)]
     fn sample_gnss_snapshot() -> vescpkg_rs::GnssSnapshot {
         static SNAPSHOT: std::sync::OnceLock<vescpkg_rs::GnssSnapshot> = std::sync::OnceLock::new();
         *SNAPSHOT.get_or_init(|| {
-            std::thread::Builder::new()
-                .stack_size(8 * 1024 * 1024)
-                .spawn(|| {
-                    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-                    firmware.gnss().snapshot().expect("GNSS snapshot")
-                })
-                .expect("spawn gnss fixture thread")
-                .join()
-                .expect("join gnss fixture thread")
+            let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+            firmware.gnss().snapshot().expect("GNSS snapshot")
         })
     }
 
@@ -729,11 +759,15 @@ mod proptests {
             remote_raw in arb_telemetry_f32(),
             atr_diff in arb_telemetry_f32(),
         ) {
-            let legacy = encode_float_out_boy_get_realtime_data_response_with_remote(
+            let mut legacy_buf = [0_u8; 72];
+            let legacy_len = encode_float_out_boy_get_realtime_data_response_into(
                 &payloads,
                 SignedRatio::clamped(remote_raw),
                 atr_diff,
-            );
+                &mut legacy_buf,
+            )
+            .expect("legacy realtime fits");
+            let legacy = &legacy_buf[..legacy_len];
             prop_assert_eq!(
                 &legacy[..2],
                 &[
@@ -766,13 +800,16 @@ mod proptests {
                 FirmwareFaultWireCode::from_wire_code(fault_code),
             );
 
-            let response = encode_float_out_boy_realtime_data_response_with_runtime(
+            let mut response_buf = [0_u8; REALTIME_DATA_CAPACITY];
+            let response_len = encode_float_out_boy_realtime_data_response_into(
                 &payloads,
                 header,
                 tail,
                 live_values,
-            );
-            let bytes = response.as_bytes();
+                &mut response_buf,
+            )
+            .expect("command-31 realtime fits");
+            let bytes = &response_buf[..response_len];
 
             let running = payloads.ride_state().run_state() == FloatOutBoyRunState::Running;
             let charging = payloads.ride_state().charging() == FloatOutBoyChargingState::Charging;
@@ -835,15 +872,18 @@ mod proptests {
             );
             let gnss = include_gnss.then(sample_gnss_snapshot);
 
-            let response = encode_float_out_boy_realtime_selected_response(
+            let mut response_buf = [0_u8; FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY];
+            let response_len = encode_float_out_boy_realtime_selected_response_into(
                 request,
                 &payloads,
                 sampled,
                 header,
                 live_values,
                 gnss,
-            );
-            let bytes = response.as_bytes();
+                &mut response_buf,
+            )
+            .expect("command-33 realtime fits");
+            let bytes = &response_buf[..response_len];
 
             let scalar_width = match request.precision() {
                 FloatOutBoyRealtimePrecision::Float16 => 2_usize,

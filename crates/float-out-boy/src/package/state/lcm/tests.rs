@@ -1,19 +1,58 @@
 use super::*;
 use crate::package::RideData;
 use crate::package::test_support::send_app_data_reply;
-use crate::package::test_support::{dispatch as capture, send};
+use crate::package::test_support::{dispatch_with_telemetry as capture, send};
 use crate::protocol::FloatOutBoyRunState;
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
 
 #[test]
-fn brightness_stays_within_percent_bounds_for_wire_and_ratio_inputs() {
-    assert_eq!(percent_from_u8_clamped(0).get(), 0);
-    assert_eq!(percent_from_u8_clamped(100).get(), 100);
-    assert_eq!(percent_from_u8_clamped(u8::MAX).get(), 100);
-    assert_eq!(percent_from_ratio_clamped(-0.5).get(), 0);
-    assert_eq!(percent_from_ratio_clamped(0.375).get(), 37);
-    assert_eq!(percent_from_ratio_clamped(1.5).get(), 100);
+fn brightness_stays_within_percent_bounds_for_ratio_inputs() {
+    assert_eq!(brightness_from_ratio_clamped(-0.5), 0);
+    assert_eq!(brightness_from_ratio_clamped(0.375), 37);
+    assert_eq!(brightness_from_ratio_clamped(1.5), 100);
+}
+
+#[test]
+fn lcm_sync_word_round_trips_all_fields_and_wraps_generation() {
+    let cases = [
+        LcmSyncSnapshot::default(),
+        LcmSyncSnapshot {
+            riding_brightness: 100,
+            idle_brightness: 42,
+            status_brightness: 77,
+            external_leds_enabled: true,
+            lights_off_when_lifted: false,
+            config_generation: 19,
+        },
+        LcmSyncSnapshot {
+            riding_brightness: u8::MAX,
+            idle_brightness: 128,
+            status_brightness: 1,
+            external_leds_enabled: false,
+            lights_off_when_lifted: true,
+            config_generation: 63,
+        },
+    ];
+
+    for expected in cases {
+        let word = LcmSyncWord::from_snapshot(expected);
+        assert_eq!(word.load(), expected);
+        assert_eq!(LcmSyncSnapshot::unpack(word.raw()), expected);
+    }
+
+    let masked = LcmSyncSnapshot {
+        config_generation: 0xff,
+        ..LcmSyncSnapshot::default()
+    };
+    assert_eq!(LcmSyncSnapshot::unpack(masked.pack()).config_generation, 63);
+    assert_eq!(LcmSyncSnapshot::next_config_generation(62), 63);
+    assert_eq!(LcmSyncSnapshot::next_config_generation(63), 0);
+    assert_eq!(LcmSyncSnapshot::next_config_generation(0), 1);
+
+    let word = LcmSyncWord::new();
+    word.store(cases[1]);
+    assert_eq!(word.load(), cases[1]);
 }
 
 fn external_state() -> FloatOutBoyPackageState {
@@ -35,6 +74,68 @@ fn dispatch(
     );
     assert!(handled);
     response
+}
+
+struct LcmSession {
+    shared: FloatOutBoyShared,
+    app_data: crate::package::FloatOutBoyAppData,
+    tokens: crate::package::FloatOutBoyStartTokens,
+}
+
+impl LcmSession {
+    fn new(state: FloatOutBoyPackageState) -> Self {
+        let (shared, _imu_perms, app_perms, tokens) =
+            FloatOutBoyShared::from_state_with_perms_for_test(state);
+        Self {
+            shared,
+            app_data: crate::package::FloatOutBoyAppData::from_perms_for_test(app_perms),
+            tokens,
+        }
+    }
+
+    fn send(&mut self, firmware: &FirmwareTest, packet: &[u8]) -> (bool, Vec<u8>) {
+        let mut effects = vescpkg_rs::FirmwareEffects::new_for_test();
+        let mut response = [0; vescpkg_rs::MAX_APP_DATA_PAYLOAD_LEN];
+        let mut reply = AppDataReply::new_for_test(&mut response);
+        let telemetry = firmware.telemetry();
+        let mut now = || vescpkg_rs::SystemInstant::from_ticks(0);
+        let handled = crate::package::callbacks::dispatch_app_data(
+            &mut self.app_data,
+            &self.shared,
+            &mut crate::package::callbacks::AppDataDispatch {
+                fw: *firmware.firmware(),
+                io: &mut effects,
+                telemetry: &telemetry,
+                now: &mut now,
+            },
+            &mut reply,
+            packet,
+        );
+        crate::package::threads::flush_main_inputs_for_test(
+            &self.shared,
+            &mut self.tokens.main_seed,
+            &effects,
+            vescpkg_rs::SystemInstant::from_ticks(0),
+        );
+        (
+            handled,
+            reply.staged_bytes().map(<[u8]>::to_vec).unwrap_or_default(),
+        )
+    }
+
+    fn dispatch(&mut self, firmware: &FirmwareTest, packet: &[u8]) -> Vec<u8> {
+        let (handled, response) = self.send(firmware, packet);
+        assert!(handled);
+        response
+    }
+
+    fn with_state_mut<R>(&mut self, f: impl FnOnce(&mut FloatOutBoyPackageState) -> R) -> R {
+        self.shared.with_state_mut(f)
+    }
+
+    fn with_state<R>(&self, f: impl FnOnce(&FloatOutBoyPackageState) -> R) -> R {
+        self.shared.with_state(f)
+    }
 }
 
 #[test]
@@ -64,7 +165,7 @@ fn lcm_dispatch_recognizes_exactly_its_six_refloat_commands() {
         );
         assert!(handled, "command {command_id}");
         assert_eq!(
-            reply.as_bytes().is_some(),
+            reply.is_some(),
             command != Ok(FloatOutBoyAppDataCommand::LcmLightCtrl),
             "command {command_id}"
         );
@@ -164,10 +265,21 @@ fn external_lights_follow_the_active_brightness_channels() {
         config[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
     }
     assert!(state.store_serialized_config(&config));
+    let mut session = LcmSession::new(state);
     for (flags, expected) in [(3, [76, 33, 62]), (1, [33, 33, 12]), (0, [0; 3])] {
-        state.apply_lights_control_command(&[0, 0, 0, 3, flags]);
-        let reply = dispatch(
-            &mut state,
+        session.dispatch(
+            &firmware,
+            &[
+                101,
+                FloatOutBoyAppDataCommand::LightsControl.id(),
+                0,
+                0,
+                0,
+                3,
+                flags,
+            ],
+        );
+        let reply = session.dispatch(
             &firmware,
             &[101, FloatOutBoyAppDataCommand::LcmLightInfo.id()],
         );
@@ -198,10 +310,10 @@ fn lights_control_is_temporary_across_later_config_writes() {
     let mut config = state.serialized_config.as_bytes().to_vec();
     config[232] = crate::leds::FloatOutBoyLedMode::External.id();
     assert!(state.store_serialized_config(&config));
+    let mut session = LcmSession::new(state);
 
     assert_eq!(
-        dispatch(
-            &mut state,
+        session.dispatch(
             &firmware,
             &[
                 101,
@@ -215,22 +327,20 @@ fn lights_control_is_temporary_across_later_config_writes() {
         ),
         [101, 20, 0]
     );
-    assert!(state.serialized_config.leds_enabled());
-    assert!(state.serialized_config.headlights_enabled());
+    assert!(session.with_state(|s| s.serialized_config.leds_enabled()));
+    assert!(session.with_state(|s| s.serialized_config.headlights_enabled()));
 
     config[137] = 40;
-    assert!(state.store_serialized_config(&config));
+    session.with_state_mut(|s| assert!(s.store_serialized_config(&config)));
     assert_eq!(
-        dispatch(
-            &mut state,
+        session.dispatch(
             &firmware,
             &[101, FloatOutBoyAppDataCommand::LightsControl.id()]
         ),
         [101, 20, 0]
     );
     assert_eq!(
-        dispatch(
-            &mut state,
+        session.dispatch(
             &firmware,
             &[101, FloatOutBoyAppDataCommand::LcmLightInfo.id()]
         ),
@@ -245,10 +355,10 @@ fn lights_control_partial_mask_tracks_unoverridden_config_field() {
     let mut config = state.serialized_config.as_bytes().to_vec();
     config[232] = crate::leds::FloatOutBoyLedMode::External.id();
     assert!(state.store_serialized_config(&config));
+    let mut session = LcmSession::new(state);
 
     assert_eq!(
-        dispatch(
-            &mut state,
+        session.dispatch(
             &firmware,
             &[
                 101,
@@ -264,10 +374,9 @@ fn lights_control_partial_mask_tracks_unoverridden_config_field() {
     );
 
     config[181] = 0;
-    assert!(state.store_serialized_config(&config));
+    session.with_state_mut(|s| assert!(s.store_serialized_config(&config)));
     assert_eq!(
-        dispatch(
-            &mut state,
+        session.dispatch(
             &firmware,
             &[101, FloatOutBoyAppDataCommand::LightsControl.id()]
         ),
@@ -328,23 +437,22 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
 #[test]
 fn light_control_payload_is_forwarded_once_by_poll_and_device_info_echoes_name() {
     let firmware = FirmwareTest::new();
-    let mut state = external_state();
+    let mut session = LcmSession::new(external_state());
 
-    assert!(send(
-        &mut state,
-        &firmware,
-        0,
-        &[101, 26, 10, 20, 30, 0xaa, 0x55]
-    ));
+    assert!(
+        session
+            .send(&firmware, &[101, 26, 10, 20, 30, 0xaa, 0x55])
+            .0
+    );
 
-    let first = dispatch(&mut state, &firmware, &[101, 24, b'L', b'C', b'M', 0]);
+    let first = session.dispatch(&firmware, &[101, 24, b'L', b'C', b'M', 0]);
     assert_eq!(&first[..2], &[101, 24]);
     assert_eq!(&first[11..], &[10, 20, 30, 0xaa, 0x55]);
 
-    let second = dispatch(&mut state, &firmware, &[101, 24]);
+    let second = session.dispatch(&firmware, &[101, 24]);
     assert_eq!(second.len(), 14);
     assert_eq!(
-        dispatch(&mut state, &firmware, &[101, 27]),
+        session.dispatch(&firmware, &[101, 27]),
         [101, 27, b'L', b'C', b'M', 0]
     );
 }
@@ -352,13 +460,13 @@ fn light_control_payload_is_forwarded_once_by_poll_and_device_info_echoes_name()
 #[test]
 fn lcm_name_reserves_its_final_storage_byte_for_a_terminator() {
     let firmware = FirmwareTest::new();
-    let mut state = external_state();
+    let mut session = LcmSession::new(external_state());
     let mut poll = vec![101, 24];
     poll.extend(b'A'..=b'T');
 
-    dispatch(&mut state, &firmware, &poll);
+    session.dispatch(&firmware, &poll);
 
-    let response = dispatch(&mut state, &firmware, &[101, 27]);
+    let response = session.dispatch(&firmware, &[101, 27]);
     assert_eq!(&response[..2], &[101, 27]);
     assert_eq!(&response[2..21], &(b'A'..=b'S').collect::<Vec<_>>());
     assert_eq!(response[21], 0);
@@ -367,12 +475,12 @@ fn lcm_name_reserves_its_final_storage_byte_for_a_terminator() {
 #[test]
 fn lcm_light_control_clamps_all_brightness_channels_to_percent() {
     let firmware = FirmwareTest::new();
-    let mut state = external_state();
+    let mut session = LcmSession::new(external_state());
 
-    dispatch(&mut state, &firmware, &[101, 26, 101, 200, u8::MAX]);
+    session.dispatch(&firmware, &[101, 26, 101, 200, u8::MAX]);
 
     assert_eq!(
-        dispatch(&mut state, &firmware, &[101, 25]),
+        session.dispatch(&firmware, &[101, 25]),
         [101, 25, 3, 100, 100, 100, 0, 0, 0, 0, 0, 0]
     );
 }
@@ -380,12 +488,12 @@ fn lcm_light_control_clamps_all_brightness_channels_to_percent() {
 #[test]
 fn valid_lcm_light_control_without_extra_bytes_clears_pending_payload() {
     let firmware = FirmwareTest::new();
-    let mut state = external_state();
+    let mut session = LcmSession::new(external_state());
 
-    dispatch(&mut state, &firmware, &[101, 26, 10, 20, 30, 0xaa, 0x55]);
-    dispatch(&mut state, &firmware, &[101, 26, 40, 50, 60]);
+    session.dispatch(&firmware, &[101, 26, 10, 20, 30, 0xaa, 0x55]);
+    session.dispatch(&firmware, &[101, 26, 40, 50, 60]);
 
-    let response = dispatch(&mut state, &firmware, &[101, 24]);
+    let response = session.dispatch(&firmware, &[101, 24]);
     assert_eq!(response.len(), 14);
     assert_eq!(&response[11..14], &[40, 50, 60]);
 }
@@ -393,13 +501,13 @@ fn valid_lcm_light_control_without_extra_bytes_clears_pending_payload() {
 #[test]
 fn light_control_relay_is_safely_capped_at_refloats_64_byte_storage() {
     let firmware = FirmwareTest::new();
-    let mut state = external_state();
+    let mut session = LcmSession::new(external_state());
     let mut command = vec![101, 26, 10, 20, 30];
     command.extend(0_u8..70);
 
-    assert!(send(&mut state, &firmware, 0, &command));
+    assert!(session.send(&firmware, &command).0);
 
-    let response = dispatch(&mut state, &firmware, &[101, 24]);
+    let response = session.dispatch(&firmware, &[101, 24]);
     assert_eq!(response.len(), 14 + MAX_LCM_PAYLOAD_LENGTH);
     assert_eq!(&response[14..], &(0_u8..64).collect::<Vec<_>>());
 }
@@ -415,42 +523,36 @@ fn refloat_reserved_lcm_debug_command_remains_undispatched() {
         &[101, FloatOutBoyAppDataCommand::LcmDebug.id()],
     );
     assert!(!handled);
-    assert!(reply.as_bytes().is_none());
+    assert!(reply.is_none());
 }
 
 #[test]
 fn shorter_lcm_name_replaces_the_previous_name_without_a_stale_suffix() {
     let firmware = FirmwareTest::new();
-    let mut state = external_state();
+    let mut session = LcmSession::new(external_state());
 
-    dispatch(&mut state, &firmware, &[101, 24, b'L', b'O', b'N', b'G', 0]);
-    dispatch(&mut state, &firmware, &[101, 24, b'N']);
+    session.dispatch(&firmware, &[101, 24, b'L', b'O', b'N', b'G', 0]);
+    session.dispatch(&firmware, &[101, 24, b'N']);
 
-    assert_eq!(
-        dispatch(&mut state, &firmware, &[101, 27]),
-        [101, 27, b'N', 0]
-    );
+    assert_eq!(session.dispatch(&firmware, &[101, 27]), [101, 27, b'N', 0]);
 }
 
 #[test]
 fn lcm_name_stops_at_nul_and_reserves_a_terminator_at_refloats_twenty_byte_limit() {
     let firmware = FirmwareTest::new();
-    let mut state = external_state();
+    let mut session = LcmSession::new(external_state());
 
-    dispatch(&mut state, &firmware, &[101, 24, b'A', 0, b'B']);
-    assert_eq!(
-        dispatch(&mut state, &firmware, &[101, 27]),
-        [101, 27, b'A', 0]
-    );
+    session.dispatch(&firmware, &[101, 24, b'A', 0, b'B']);
+    assert_eq!(session.dispatch(&firmware, &[101, 27]), [101, 27, b'A', 0]);
 
     let max_len = u8::try_from(MAX_LCM_NAME_LENGTH).expect("max LCM name length fits in u8");
     let mut poll = vec![101, 24];
     poll.extend(1_u8..=max_len + 1);
-    dispatch(&mut state, &firmware, &poll);
+    session.dispatch(&firmware, &poll);
     let mut expected = vec![101, 27];
     expected.extend(1_u8..max_len);
     expected.push(0);
-    assert_eq!(dispatch(&mut state, &firmware, &[101, 27]), expected);
+    assert_eq!(session.dispatch(&firmware, &[101, 27]), expected);
 }
 
 #[test]
@@ -478,17 +580,40 @@ fn battery_response_uses_float32_auto_and_disabled_lcm_stays_minimal() {
 }
 
 #[test]
+fn battery_reads_published_led_mode_while_state_is_locked() {
+    use crate::package::FloatOutBoyShared;
+    use vescpkg_rs::{AppDataReply, MAX_APP_DATA_PAYLOAD_LEN};
+
+    let firmware = FirmwareTest::new();
+    let shared = FloatOutBoyShared::from_state_for_test(external_state());
+    let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
+    let mut reply = AppDataReply::new_for_test(&mut response);
+
+    let handled = shared.with_state(|_| super::battery(&shared, firmware.telemetry(), &mut reply));
+
+    assert!(handled);
+    let bytes = reply.staged_bytes().unwrap_or_default();
+    assert_eq!(bytes.get(..2), Some(&[101, 29][..]));
+    assert_eq!(bytes.len(), 6);
+}
+
+#[test]
 fn device_info_empty_and_unterminated_storage_emit_single_nul() {
     let firmware = FirmwareTest::new();
-    let mut state = external_state();
+    let mut session = LcmSession::new(external_state());
 
-    assert_eq!(dispatch(&mut state, &firmware, &[101, 27]), [101, 27, 0]);
+    assert_eq!(session.dispatch(&firmware, &[101, 27]), [101, 27, 0]);
 
-    state.lcm.name.fill(b'Z');
+    let mut response = [0; vescpkg_rs::MAX_APP_DATA_PAYLOAD_LEN];
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(encode_device_info_reply(
+        Some([b'Z'; MAX_LCM_NAME_LENGTH]),
+        &mut reply
+    ));
     let mut expected = vec![101, 27];
     expected.extend(core::iter::repeat_n(b'Z', MAX_LCM_NAME_LENGTH - 1));
     expected.push(0);
-    assert_eq!(dispatch(&mut state, &firmware, &[101, 27]), expected);
+    assert_eq!(reply.staged_bytes(), Some(expected.as_slice()));
 }
 
 #[test]
@@ -508,11 +633,11 @@ fn poll_rounds_signed_fields_and_appends_opaque_relay_once() {
         ),
     );
     state.set_lcm_hardware_mode_for_test(FloatOutBoyLedMode::External);
-    state.apply_lcm_light_control(&[200, 0, 50, 36, 101, 24, 0]);
+    let mut session = LcmSession::new(state);
     let firmware = |rpm, amps, volts| {
         use vescpkg_rs::{
-            Current, ElectricalSpeed, FirmwareFault, FirmwareFaultId, InputCurrent, InputVoltage,
-            Rpm, SignedRatio, Speed, TotalMotorCurrent, VehicleSpeed, Voltage,
+            Current, DutyCycle, ElectricalSpeed, FirmwareFault, FirmwareFaultId, InputCurrent,
+            InputVoltage, Rpm, SignedRatio, Speed, TotalMotorCurrent, VehicleSpeed, Voltage,
         };
         FirmwareTest::new()
             .with_runtime_motor(
@@ -526,18 +651,18 @@ fn poll_rounds_signed_fields_and_appends_opaque_relay_once() {
             .with_battery_current_unfiltered(InputCurrent::new(Current::from_amps(amps)))
             .with_input_voltage(InputVoltage::new(Voltage::from_volts(volts)))
     };
+    session.dispatch(
+        &firmware(0.0, 0.0, 0.0),
+        &[101, 26, 200, 0, 50, 36, 101, 24, 0],
+    );
     assert_eq!(
-        dispatch(&mut state, &firmware(-1499.5, 9.5, 75.16), &[101, 24]),
+        session.dispatch(&firmware(-1499.5, 9.5, 75.16), &[101, 24]),
         [
             101, 24, 0xb1, 5, 25, 0xfa, 0x24, 0, 10, 2, 0xf0, 100, 0, 50, 36, 101, 24, 0
         ]
     );
     assert_eq!(
-        dispatch(
-            &mut state,
-            &firmware(-40_000.0, 40_000.0, -0.15),
-            &[101, 24]
-        ),
+        session.dispatch(&firmware(-40_000.0, 40_000.0, -0.15), &[101, 24]),
         [
             101, 24, 0xb1, 5, 25, 0x80, 0, 0x7f, 0xff, 0xff, 0xfe, 100, 0, 50
         ]
@@ -573,4 +698,80 @@ fn lcm_poll_uses_filtered_duty_and_unfiltered_battery_current_like_refloat() {
     assert_eq!(poll[4], 31);
     // Bytes 7..9 are unfiltered battery current (19 A), not filtered battery current (5 A).
     assert_eq!(i16::from_be_bytes([poll[7], poll[8]]), 19);
+}
+
+#[test]
+fn standalone_lcm_state_handles_direct_config_control_and_replies() {
+    use vescpkg_rs::{AppDataReply, MAX_APP_DATA_PAYLOAD_LEN};
+
+    let firmware = FirmwareTest::new();
+    let ride = RideData::default();
+    let mut lcm = LcmState::new();
+
+    let configured = [15, 25, 35];
+    lcm.set_configured_brightness(false, configured);
+    assert_eq!(lcm.brightness(), [0; 3]);
+    lcm.set_configured_brightness(true, [15, 25, 150]);
+    assert_eq!(lcm.brightness(), [15, 25, 100]);
+    lcm.set_configured_brightness(true, configured);
+    assert_eq!(lcm.brightness(), configured);
+
+    let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(encode_light_info_reply(false, lcm.brightness(), &mut reply));
+    assert_eq!(reply.staged_bytes(), Some(&[101, 25, 0][..]));
+
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(encode_light_info_reply(true, lcm.brightness(), &mut reply));
+    assert_eq!(
+        reply.staged_bytes(),
+        Some(&[101, 25, 3, 15, 25, 35, 0, 0, 0, 0, 0, 0][..])
+    );
+
+    lcm.apply_light_control(false, &[90, 80, 70, 0xde, 0xad]);
+    assert_eq!(lcm.brightness(), configured);
+
+    lcm.apply_light_control(true, &[90, 80, 150, 0xde, 0xad]);
+    assert_eq!(lcm.brightness(), [90, 80, 100]);
+
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(lcm.encode_poll_reply(
+        false,
+        false,
+        &ride,
+        b"SKIP\0",
+        firmware.telemetry(),
+        &mut reply
+    ));
+    assert_eq!(reply.staged_bytes(), Some(&[101, 24][..]));
+    assert_eq!(lcm.name(), [0; MAX_LCM_NAME_LENGTH]);
+
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(lcm.encode_poll_reply(
+        true,
+        false,
+        &ride,
+        b"LCM\0EXTRA",
+        firmware.telemetry(),
+        &mut reply,
+    ));
+    let first = reply.staged_bytes().expect("first poll reply");
+    assert_eq!(&first[..2], &[101, 24]);
+    assert_eq!(&first[11..], &[90, 80, 100, 0xde, 0xad]);
+
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(lcm.encode_poll_reply(true, false, &ride, &[], firmware.telemetry(), &mut reply));
+    let second = reply.staged_bytes().expect("second poll reply");
+    assert_eq!(&second[11..], &[90, 80, 100]);
+
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(encode_device_info_reply(None, &mut reply));
+    assert_eq!(reply.staged_bytes(), Some(&[101, 27][..]));
+
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(encode_device_info_reply(Some(lcm.name()), &mut reply));
+    assert_eq!(
+        reply.staged_bytes(),
+        Some(&[101, 27, b'L', b'C', b'M', 0][..])
+    );
 }

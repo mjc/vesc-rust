@@ -96,19 +96,17 @@ fn firmware_test_starts_real_package_and_worker_callbacks() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
-    let mut worker = package.worker::<Worker>().expect("start Keel worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start Keel worker");
 
-    let default_image = package
-        .current_custom_config::<config_store::KeelCustomConfig, { config_store::VESC_TOOL_CONFIG_LEN }>()
-        .expect("installed custom config");
-    assert_eq!(default_image.len(), config_store::VESC_TOOL_CONFIG_LEN);
+    let default_image: [u8; config_store::VESC_TOOL_CONFIG_LEN] = package
+        .get_custom_config(false)
+        .try_into()
+        .expect("installed custom config length");
 
     fw.set_clock_ticks(20);
-    assert!(
-        package
-            .imu_read::<Sample>(pitch_rate_imu_sample())
-            .is_some()
-    );
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     assert!(worker.step().is_some());
 
     let status = package
@@ -132,18 +130,11 @@ fn firmware_test_starts_real_package_and_worker_callbacks() {
     )
     .expect("valid VESC Tool edit");
     let updated = config_store::encode_vesc_tool_config(settings);
-    assert!(
-        package
-            .set_custom_config::<config_store::KeelCustomConfig, { config_store::VESC_TOOL_CONFIG_LEN }>(&updated)
-            .is_some_and(|result| result.is_ok())
-    );
-    assert_eq!(
-        package.current_custom_config::<config_store::KeelCustomConfig, { config_store::VESC_TOOL_CONFIG_LEN }>(),
-        Some(updated)
-    );
+    assert_eq!(package.dispatch_custom_config_set(&updated), Some(true));
+    assert_eq!(package.get_custom_config(false), updated);
     assert_eq!(
         package.with_state(|state| state.settings.charge_a().to_bits()),
-        Some(0.0_f32.to_bits())
+        0.0_f32.to_bits()
     );
     package.with_state_mut(|state| {
         state.control = ControlState::Driving {
@@ -154,21 +145,13 @@ fn firmware_test_starts_real_package_and_worker_callbacks() {
             },
         };
     });
-    assert!(
-        package
-            .set_custom_config::<config_store::KeelCustomConfig, { config_store::VESC_TOOL_CONFIG_LEN }>(&updated)
-            .is_some_and(|result| result.is_err())
-    );
+    assert_eq!(package.dispatch_custom_config_set(&updated), Some(false));
     package.with_state_mut(|state| state.control = ControlState::waiting(ArmedMode::Ride));
     let mut foreign = updated;
     foreign[..4].copy_from_slice(b"FOB1");
-    assert!(
-        package
-            .set_custom_config::<config_store::KeelCustomConfig, { config_store::VESC_TOOL_CONFIG_LEN }>(&foreign)
-            .is_some_and(|result| result.is_err())
-    );
+    assert_eq!(package.dispatch_custom_config_set(&foreign), Some(false));
 
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -180,7 +163,7 @@ fn ride_boot_waits_for_the_first_sample_then_enforces_acquisition_age() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().unwrap();
-    let mut worker = package.worker::<Worker>().unwrap();
+    let mut worker = package.spawn_worker_harness::<Worker>(()).unwrap();
     let timing = || {
         let reply = package.dispatch_app_data(b"KEEL\x02\x05").unwrap();
         let bytes = reply.as_bytes().unwrap();
@@ -191,7 +174,7 @@ fn ride_boot_waits_for_the_first_sample_then_enforces_acquisition_age() {
     assert!(worker.step().is_some());
     assert_eq!(timing(), (1, 0));
     fw.set_clock_ticks(10_020);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     let job = package
         .with_state_mut(|session| {
             assert!(!session.trace.frozen());
@@ -199,7 +182,6 @@ fn ride_boot_waits_for_the_first_sample_then_enforces_acquisition_age() {
                 .inner_mut()
                 .take(session, fw.clock().now(), &fw.motor())
         })
-        .flatten()
         .expect("the first valid sample reaches the worker");
     assert_eq!(job.count, 1);
     assert_eq!(job.mode, Some(ArmedMode::Ride));
@@ -208,7 +190,7 @@ fn ride_boot_waits_for_the_first_sample_then_enforces_acquisition_age() {
     fw.set_clock_ticks(10_051);
     assert_eq!(timing(), (1, 1));
     assert_eq!(fw.current_command_count(), 0);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -220,22 +202,17 @@ fn callback_overrun_hands_the_latest_complete_reading_to_the_worker() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
-    let mut worker = package.worker::<Worker>().expect("start Keel worker");
-    package
-        .with_state_mut(|session| session.control = ControlState::Disarmed { challenge: None })
-        .unwrap();
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start Keel worker");
+    package.with_state_mut(|session| session.control = ControlState::Disarmed { challenge: None });
 
     for ticks in [20, 40, 60] {
         fw.set_clock_ticks(ticks);
-        assert!(
-            package
-                .imu_read::<Sample>(pitch_rate_imu_sample())
-                .is_some()
-        );
+        assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     }
-    let (latest, sequence) = package
-        .with_state(|session| (session.reading().unwrap(), session.sample_count()))
-        .unwrap();
+    let (latest, sequence) =
+        package.with_state(|session| (session.reading().unwrap(), session.sample_count()));
     assert_eq!(latest.frame.acquired.as_ticks(), 60);
     assert_eq!(sequence, 3);
 
@@ -245,19 +222,14 @@ fn callback_overrun_hands_the_latest_complete_reading_to_the_worker() {
                 .inner_mut()
                 .take(session, fw.clock().now(), &fw.motor())
         })
-        .flatten()
         .expect("latest overrun sample becomes a worker job");
     assert_eq!(job.frame.acquired.as_ticks(), 60);
     assert_eq!(job.count, sequence);
     assert_eq!(worker.inner().last, sequence);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the callback snapshot regression covers the complete observation contract"
-)]
 fn callback_observation_keeps_control_warning_and_fault_inputs_together() {
     use vescpkg_rs::{
         Current, DutyCycle, ElectricalSpeed, FirmwareFault, InputCurrent, InputVoltage,
@@ -291,12 +263,8 @@ fn callback_observation_keeps_control_warning_and_fault_inputs_together() {
     let package = fw.start_package::<Keel>().expect("start Keel package");
 
     fw.set_clock_ticks(20);
-    package
-        .imu_read::<Sample>(pitch_rate_imu_sample())
-        .expect("first callback");
-    let first = package
-        .with_state(|session| session.reading().expect("first observation"))
-        .expect("live package state");
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+    let first = package.with_state(|session| session.reading().expect("first observation"));
     assert_eq!(
         first.frame.sample.speed.as_meters_per_second().to_bits(),
         3.25_f32.to_bits()
@@ -312,43 +280,37 @@ fn callback_observation_keeps_control_warning_and_fault_inputs_together() {
     );
     assert_eq!(first.firmware_fault, FirmwareFault::None);
 
-    package
-        .with_state_mut(|session| {
-            let current = session.settings;
-            let updated = settings::KeelSettings::parse_stored(
-                current.board().to_raw(),
-                settings::RawElectricalLimits {
-                    drive_a: 50.0,
-                    brake_a: current.brake_a(),
-                    discharge_a: current.discharge_a(),
-                    charge_a: current.charge_a(),
-                    min_v: current.min_v(),
-                    max_v: current.max_v(),
-                },
-                current.resistance_ohm(),
-            )
-            .expect("valid settings observation update");
-            session
-                .apply_settings(updated)
-                .expect("apply settings between observations");
-        })
-        .expect("live package state");
+    package.with_state_mut(|session| {
+        let current = session.settings;
+        let updated = settings::KeelSettings::parse_stored(
+            current.board().to_raw(),
+            settings::RawElectricalLimits {
+                drive_a: 50.0,
+                brake_a: current.brake_a(),
+                discharge_a: current.discharge_a(),
+                charge_a: current.charge_a(),
+                min_v: current.min_v(),
+                max_v: current.max_v(),
+            },
+            current.resistance_ohm(),
+        )
+        .expect("valid settings observation update");
+        session
+            .apply_settings(updated)
+            .expect("apply settings between observations");
+    });
 
     fw.set_clock_ticks(40);
-    package
-        .imu_read::<Sample>(imu_sample_with_pitch_rate(4.0))
-        .expect("second callback with a distinct IMU sample");
-    let latest = package
-        .with_state(|session| {
-            let reading = session.reading().expect("latest observation");
-            (
-                reading,
-                session.settings.drive_a(),
-                session.sample_count(),
-                session.generation,
-            )
-        })
-        .expect("live package state");
+    assert!(package.dispatch_imu_read(imu_sample_with_pitch_rate(4.0)));
+    let latest = package.with_state(|session| {
+        let reading = session.reading().expect("latest observation");
+        (
+            reading,
+            session.settings.drive_a(),
+            session.sample_count(),
+            session.generation,
+        )
+    });
     assert_eq!(latest.0.config_generation, latest.3);
     assert_ne!(latest.0.config_generation, first.config_generation);
     assert_eq!(latest.0.frame.acquired, SystemInstant::from_ticks(40));
@@ -363,7 +325,7 @@ fn callback_observation_keeps_control_warning_and_fault_inputs_together() {
     assert_eq!(latest.0.firmware_fault, first.firmware_fault);
     assert_eq!(latest.1.to_bits(), 50.0_f32.to_bits());
     assert_eq!(latest.2, 2);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 fn imu_sample_with_pitch_rate(rate_degrees_per_second: f32) -> vescpkg_rs::ImuReadSample {
@@ -392,15 +354,17 @@ fn worker_shutdown_after_timed_wait_does_not_take_pending_control_work() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
-    let mut worker = package.worker::<Worker>().expect("start Keel worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start Keel worker");
     assert!(worker.inner().imu_signal.is_some());
 
     fw.fail_semaphore_timeout();
     fw.terminate_threads_after_checks(2);
     assert_eq!(worker.step(), None);
     assert_eq!(worker.inner().last, 0);
-    assert_eq!(package.with_state(Session::sample_count), Some(0));
-    assert!(package.stop());
+    assert_eq!(package.with_state(Session::sample_count), 0);
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -411,20 +375,18 @@ fn spurious_sample_wakeup_rechecks_the_slot_before_processing() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
-    let mut worker = package.worker::<Worker>().expect("start Keel worker");
-    let signaled = package
-        .with_state(|session| {
-            let signal = session.imu_signal.as_ref()?;
-            signal.signal();
-            Some(())
-        })
-        .flatten();
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start Keel worker");
+    let signaled = package.shared().imu_signal.as_ref().map(|signal| {
+        signal.signal();
+    });
     assert!(signaled.is_some());
 
     assert!(worker.step().is_some());
     assert_eq!(worker.inner().last, 0);
-    assert_eq!(package.with_state(Session::sample_count), Some(0));
-    assert!(package.stop());
+    assert_eq!(package.with_state(Session::sample_count), 0);
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -435,13 +397,15 @@ fn timeout_without_a_sample_leaves_the_worker_slot_empty() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
-    let mut worker = package.worker::<Worker>().expect("start Keel worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start Keel worker");
     fw.fail_semaphore_timeout();
 
     assert!(worker.step().is_some());
     assert_eq!(worker.inner().last, 0);
-    assert_eq!(package.with_state(Session::sample_count), Some(0));
-    assert!(package.stop());
+    assert_eq!(package.with_state(Session::sample_count), 0);
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -506,15 +470,15 @@ fn worker_starts_and_steps_when_terminal_slot_is_already_owned() {
     fw.set_imu_ready(true);
     let terminal = fw
         .terminal()
-        .register_stateful::<terminal_cmd::KeelTerminal>(c"other", c"occupied", c"")
+        .register_stateful::<Keel, terminal_cmd::KeelTerminal>(c"other", c"occupied", c"")
         .expect("claim terminal slot");
     let package = fw.start_package::<Keel>().expect("start package");
     let mut worker = package
-        .worker::<Worker>()
+        .spawn_worker_harness::<Worker>(())
         .expect("start worker despite busy terminal");
     assert!(worker.step().is_some());
     drop(terminal);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -526,10 +490,12 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
         fw.set_imu_ready(true);
         fw.set_clock_ticks(1234);
         let package = fw.start_package::<Keel>().expect("start package");
-        let mut worker = package.worker::<Worker>().expect("start worker");
+        let mut worker = package
+            .spawn_worker_harness::<Worker>(())
+            .expect("start worker");
         let sample =
             BmsSample::try_from_telemetry(3.2, 4.35, 20, 25, 30, 0.0).expect("valid BMS sample");
-        package.with_state_mut(|session| session.record_bms_sample(sample));
+        package.shared().record_bms_sample(sample);
 
         assert!(worker.step().is_some());
         let bms = worker
@@ -538,17 +504,19 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
             .refresh(SystemInstant::from_ticks(1234));
         assert!(bms.hv_alert());
         assert!(bms.warning_active());
-        assert!(package.stop());
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 
     let fw = FirmwareTest::new();
     fw.set_imu_ready(true);
     fw.set_clock_ticks(35_000);
     let package = fw.start_package::<Keel>().expect("start package");
-    let mut worker = package.worker::<Worker>().expect("start worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
     let stale_sample =
         BmsSample::try_from_telemetry(3.5, 4.0, 20, 20, 20, 6.0).expect("valid BMS sample");
-    package.with_state_mut(|session| session.record_bms_sample(stale_sample));
+    package.shared().record_bms_sample(stale_sample);
 
     assert!(worker.step().is_some());
     assert!(!worker.inner().bms.status().connection_lost());
@@ -556,7 +524,7 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
     fw.set_clock_ticks(65_001);
     assert!(worker.step().is_some());
     assert!(worker.inner().bms.status().connection_lost());
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -575,56 +543,54 @@ fn worker_led_inputs_use_live_reading_and_firmware_battery_level() {
     fw.set_analog_voltages(2.1, 0.2);
     let package = fw.start_package::<Keel>().expect("start package");
     fw.set_clock_ticks(20);
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     package.with_state_mut(|session| {
         assert!(session.is_armed());
         session.reading_mut().unwrap().volts = Voltage::from_volts(55.5);
     });
-    let mut worker = package.worker::<Worker>().expect("start worker");
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
     assert!(worker.step().is_some());
     assert!((worker.inner().battery_fraction.as_ratio() - 0.05).abs() < 1e-6);
 
     let mut pixels = [[0; 3]; leds::LED_COUNT];
-    let snapshot = package
-        .with_state(|s| {
-            crate::services::status_led_snapshot(
-                s.control,
-                s.reading(),
-                false,
-                false,
-                worker.inner().battery_fraction,
-            )
-        })
-        .unwrap();
+    let snapshot = package.with_state(|s| {
+        crate::services::status_led_snapshot(
+            s.control,
+            s.reading(),
+            false,
+            false,
+            worker.inner().battery_fraction,
+        )
+    });
     leds::encode_status_bar(snapshot, &mut pixels);
     assert_eq!(pixels[0], [0, 38, 51]);
     assert_eq!(pixels[5], [0, 0, 0]);
 
-    let riding_snapshot = package
-        .with_state_mut(|session| {
-            session.control = ControlState::Driving {
-                mode: ArmedMode::Ride,
-                command: crate::control::Command {
-                    time: SystemInstant::from_ticks(20),
-                    issued: Current::ZERO,
-                },
-            };
-            let reading = session.reading_mut().unwrap();
-            reading.adc = [Voltage::from_volts(2.1), Voltage::from_volts(0.2)];
-            crate::services::status_led_snapshot(
-                session.control,
-                session.reading(),
-                false,
-                false,
-                worker.inner().battery_fraction,
-            )
-        })
-        .unwrap();
+    let riding_snapshot = package.with_state_mut(|session| {
+        session.control = ControlState::Driving {
+            mode: ArmedMode::Ride,
+            command: crate::control::Command {
+                time: SystemInstant::from_ticks(20),
+                issued: Current::ZERO,
+            },
+        };
+        let reading = session.reading_mut().unwrap();
+        reading.adc = [Voltage::from_volts(2.1), Voltage::from_volts(0.2)];
+        crate::services::status_led_snapshot(
+            session.control,
+            session.reading(),
+            false,
+            false,
+            worker.inner().battery_fraction,
+        )
+    });
     leds::encode_status_bar(riding_snapshot, &mut pixels);
     assert_eq!(pixels[..4], [[0, 38, 51]; 4]);
     assert_eq!(pixels[4], [0, 23, 31]);
     assert_eq!(pixels[5..], [[0, 0, 0]; 5]);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -635,9 +601,9 @@ fn worker_enables_and_emits_real_plot_sample() {
     fw.set_imu_ready(true);
     fw.set_clock_ticks(20);
     let package = fw.start_package::<Keel>().expect("start package");
-    package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
+    assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+    package.shared().plot_enabled.set();
     package.with_state_mut(|session| {
-        session.plot_enabled = true;
         let reading = session.reading_mut().unwrap();
         reading.frame.sample.pitch = Angle::from_radians(0.1);
         session.diagnostics.equilibrium = Current::from_amps(12.0);
@@ -645,10 +611,10 @@ fn worker_enables_and_emits_real_plot_sample() {
         session.diagnostics.margin = Ratio::from_ratio_const(0.4);
         session.diagnostics.pushback = Angle::from_degrees(1.5);
     });
-    let mut worker = package.worker::<Worker>().expect("start worker");
-    worker.inner_mut().last = package
-        .with_state_mut(|session| session.sample_count())
-        .unwrap();
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(())
+        .expect("start worker");
+    worker.inner_mut().last = package.with_state_mut(|session| session.sample_count());
     assert!(worker.step().is_some());
     assert!(worker.inner().plot.is_enabled());
     let points = fw.plot_points();
@@ -667,7 +633,7 @@ fn worker_enables_and_emits_real_plot_sample() {
         assert_eq!(actual_x.to_bits(), expected_x.to_bits());
         assert_eq!(actual_y.to_bits(), expected_y.to_bits());
     }
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]
@@ -690,22 +656,25 @@ fn feedback_and_panel_use_current_in_command_direction() {
         fw.set_analog_voltages(0., 0.);
         let package = fw.start_package::<Keel>().unwrap();
         fw.set_clock_ticks(20);
-        package.imu_read::<Sample>(pitch_rate_imu_sample()).unwrap();
-        let reading = package.with_state_mut(|s| s.reading().unwrap()).unwrap();
+        assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
+        let reading = package.with_state_mut(|s| s.reading().unwrap());
         assert_eq!(
             reading.frame.sample.iq.as_amps().to_bits(),
             directional.to_bits()
         );
         if directional.is_finite() && directional.abs() <= 150. {
-            let status = package.app_data::<Panel>(b"KEEL\x02\x00").unwrap();
-            assert_eq!(&status.reply().unwrap()[40..44], &directional.to_le_bytes());
+            let status = package.dispatch_app_data(b"KEEL\x02\x00").unwrap();
+            assert_eq!(
+                &status.as_bytes().unwrap()[40..44],
+                &directional.to_le_bytes()
+            );
         } else {
             assert_eq!(
                 reading.reject(Motion::Idle),
                 Some(keel_core::lifecycle::Stop::Sensor)
             );
         }
-        assert!(package.stop());
+        assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 }
 
@@ -932,9 +901,7 @@ fn idle_footpad_lcm_poll_reports_pressure_without_balancing() {
     for (tick, (adc, state)) in (20..24).zip(cases) {
         fw.set_analog_voltages(adc[0], adc[1]);
         fw.set_clock_ticks(tick);
-        package
-            .imu_read::<Sample>(pitch_rate_imu_sample())
-            .expect("valid idle reading");
+        assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
         package.with_state_mut(|session| {
             session.control = ControlState::ArmedIdle {
                 mode: ArmedMode::Ride,
@@ -968,5 +935,5 @@ fn idle_footpad_lcm_poll_reports_pressure_without_balancing() {
         .expect("existing KEEL status callback");
     assert_eq!(status.as_bytes().unwrap().len(), 64);
     assert_eq!(fw.current_command_count(), 0);
-    assert!(package.stop());
+    assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }

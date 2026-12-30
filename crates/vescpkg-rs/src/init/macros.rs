@@ -1,109 +1,22 @@
-/// Define VESC firmware entrypoints, optional state storage, host `main`, and
-/// PIC callback trampolines for a [`crate::VescPackage`] implementation.
+/// Define VESC firmware entrypoints, host `main`, and monomorphized PIC
+/// callback trampolines for a declarative [`crate::VescPackage`] implementation.
 ///
-/// Options (comma-separated, in any order):
-/// - `state = StateType`: declares private runtime state storage and implements
-///   [`crate::PackageRuntimeState`] for `StateType` (omit for stateless `State = ()` packages).
-/// - `app_data = HandlerType`: emits the PIC app-data callback trampoline.
-/// - `imu_read = HandlerType`: emits the PIC IMU read callback trampoline.
-/// - `custom_config = (HandlerType, LEN)`: emits the PIC custom-config callback trampolines.
-/// - `library`: suppresses the host `fn main() {}` stub (use in `lib.rs` crates).
+/// Forms:
+/// - `vesc_package!(MyPkg);` — package crate (emits host `fn main() {}` stub).
+/// - `vesc_package!(MyPkg, library);` — library crate (suppresses host `fn main() {}`).
+///
+/// Static `extern "C"` trampolines for `P::Imu`, `P::AppData`, and
+/// `P::CustomConfig` are emitted automatically whenever the corresponding
+/// handler's `ENABLED` constant is `true`.
 #[macro_export]
 macro_rules! vesc_package {
-    ($package:path $(, $($rest:tt)*)?) => {
-        $crate::vesc_package!(@parse
-            package = $package,
-            has_main = true,
-            options = [$($($rest)*)?],
-        );
-    };
-    (@parse
-        package = $package:path,
-        has_main = $has_main:tt,
-        options = [],
-    ) => {
-        $crate::vesc_package!(@emit_main $has_main);
+    ($package:path $(,)?) => {
+        $crate::vesc_package!(@emit_main true);
         $crate::vesc_package!(@emit_entry $package);
     };
-    (@parse
-        package = $package:path,
-        has_main = $has_main:tt,
-        options = [,],
-    ) => {
-        $crate::vesc_package!(@emit_main $has_main);
+    ($package:path, library $(,)?) => {
+        $crate::vesc_package!(@emit_main false);
         $crate::vesc_package!(@emit_entry $package);
-    };
-    (@parse
-        package = $package:path,
-        has_main = $has_main:tt,
-        options = [state = $state:ty $(, $($rest:tt)*)?],
-    ) => {
-        const _: () = {
-            static __VESCPKG_PACKAGE_STATE: $crate::PackageStateStore<$state> =
-                $crate::PackageStateStore::new();
-
-            impl $crate::PackageRuntimeState for $state {
-                fn runtime_store() -> &'static $crate::PackageStateStore<Self> {
-                    &__VESCPKG_PACKAGE_STATE
-                }
-
-                fn stop(&mut self) -> $crate::PackageStopDisposition {
-                    <$package as $crate::VescPackage>::stop(self)
-                }
-            }
-        };
-        $crate::vesc_package!(@parse
-            package = $package,
-            has_main = $has_main,
-            options = [$($($rest)*)?],
-        );
-    };
-    (@parse
-        package = $package:path,
-        has_main = $has_main:tt,
-        options = [app_data = $handler:ty $(, $($rest:tt)*)?],
-    ) => {
-        $crate::firmware_stateful_app_data_callback!($handler);
-        $crate::vesc_package!(@parse
-            package = $package,
-            has_main = $has_main,
-            options = [$($($rest)*)?],
-        );
-    };
-    (@parse
-        package = $package:path,
-        has_main = $has_main:tt,
-        options = [imu_read = $handler:ty $(, $($rest:tt)*)?],
-    ) => {
-        $crate::firmware_imu_read_callback!($handler);
-        $crate::vesc_package!(@parse
-            package = $package,
-            has_main = $has_main,
-            options = [$($($rest)*)?],
-        );
-    };
-    (@parse
-        package = $package:path,
-        has_main = $has_main:tt,
-        options = [custom_config = ($handler:ty, $len:expr) $(, $($rest:tt)*)?],
-    ) => {
-        $crate::firmware_stateful_custom_config_callbacks!($handler, $len);
-        $crate::vesc_package!(@parse
-            package = $package,
-            has_main = $has_main,
-            options = [$($($rest)*)?],
-        );
-    };
-    (@parse
-        package = $package:path,
-        has_main = $_has_main:tt,
-        options = [library $(, $($rest:tt)*)?],
-    ) => {
-        $crate::vesc_package!(@parse
-            package = $package,
-            has_main = false,
-            options = [$($($rest)*)?],
-        );
     };
     (@emit_main true) => {
         #[cfg(all(not(target_arch = "arm"), not(test)))]
@@ -117,7 +30,7 @@ macro_rules! vesc_package {
         #[unsafe(link_section = ".program_ptr")]
         pub(crate) static prog_ptr: u32 = 0;
 
-        /// Return this package's loaded image base for stateful callbacks.
+        /// Return this package's loaded image base for runtime header lookup.
         #[cfg(all(not(test), target_arch = "arm"))]
         #[doc(hidden)]
         #[inline(never)]
@@ -126,8 +39,8 @@ macro_rules! vesc_package {
         pub extern "C" fn __vescpkg_program_address() -> u32 {
             let address: u32;
             // SAFETY: `prog_ptr` is the first word in the package image and
-            // this helper is linked into the adjacent program-address section, within the
-            // range of Thumb's PC-relative `adr` instruction.
+            // this helper is linked into the adjacent program-address section,
+            // within the range of Thumb's PC-relative `adr` instruction.
             unsafe {
                 core::arch::asm!(
                     "adr {address}, prog_ptr",
@@ -138,19 +51,225 @@ macro_rules! vesc_package {
             address
         }
 
-        /// Firmware loader entrypoint that runs the package start function.
+        /// Firmware loader entrypoint that runs the declarative package startup.
         #[cfg(not(test))]
         #[doc(hidden)]
         #[inline(never)]
         #[unsafe(no_mangle)]
         extern "C" fn package_lib_init(info: *mut $crate::__macro_support::LoaderInfo) -> bool {
-            // SAFETY: firmware invokes `init` with null or an exclusively
-            // borrowed `LoaderInfo` valid for the package startup call.
-            let start = unsafe { $crate::__macro_support::__package_start_from_raw(info) };
-            match <$package as $crate::VescPackage>::start(start) {
-                Ok(started) => started.finish_start(true),
-                Err(_) => false,
+            trait __VescpkgImuSlot {
+                fn addr() -> ::core::option::Option<usize>;
             }
+            trait __VescpkgAppDataSlot {
+                fn addr() -> ::core::option::Option<usize>;
+            }
+            trait __VescpkgCustomConfigSlot {
+                fn addrs() -> (
+                    ::core::option::Option<usize>,
+                    ::core::option::Option<usize>,
+                    ::core::option::Option<usize>,
+                );
+            }
+
+            struct __VescpkgImuTable<const ENABLED: bool>;
+            struct __VescpkgAppDataTable<const ENABLED: bool>;
+            struct __VescpkgCustomConfigTable<const ENABLED: bool>;
+
+            impl __VescpkgImuSlot for __VescpkgImuTable<false> {
+                #[inline(always)]
+                fn addr() -> ::core::option::Option<usize> {
+                    ::core::option::Option::None
+                }
+            }
+
+            impl __VescpkgImuSlot for __VescpkgImuTable<true> {
+                #[inline(always)]
+                fn addr() -> ::core::option::Option<usize> {
+                    #[inline(never)]
+                    unsafe extern "C" fn __vescpkg_imu_read(
+                        acc: *mut f32,
+                        gyro: *mut f32,
+                        mag: *mut f32,
+                        dt: f32,
+                    ) {
+                        // SAFETY: firmware invokes the IMU read callback with
+                        // valid 3-float buffers for the duration of this call.
+                        unsafe {
+                            $crate::__macro_support::dispatch_imu_read::<$package>(
+                                acc, gyro, mag, dt,
+                            );
+                        }
+                    }
+
+                    $crate::__vescpkg_sym_image_offset!(__vescpkg_imu_read);
+                    $crate::__vescpkg_stack_audit_record!(
+                        $crate::__macro_support::__STACK_AUDIT_IMU_CALLBACK,
+                        0_u32,
+                        __vescpkg_imu_read
+                    );
+                    ::core::option::Option::Some($crate::__macro_support::__imu_read_addr(
+                        __vescpkg_imu_read,
+                    ))
+                }
+            }
+
+            impl __VescpkgAppDataSlot for __VescpkgAppDataTable<false> {
+                #[inline(always)]
+                fn addr() -> ::core::option::Option<usize> {
+                    ::core::option::Option::None
+                }
+            }
+
+            impl __VescpkgAppDataSlot for __VescpkgAppDataTable<true> {
+                #[inline(always)]
+                fn addr() -> ::core::option::Option<usize> {
+                    #[inline(never)]
+                    unsafe extern "C" fn __vescpkg_app_data(data: *mut u8, len: u32) {
+                        // SAFETY: firmware invokes the app-data callback with
+                        // `data` pointing to `len` readable bytes for this call.
+                        unsafe {
+                            $crate::__macro_support::dispatch_app_data::<$package>(data, len);
+                        }
+                    }
+
+                    $crate::__vescpkg_sym_image_offset!(__vescpkg_app_data);
+                    $crate::__vescpkg_stack_audit_record!(
+                        $crate::__macro_support::__STACK_AUDIT_PACKET_CALLBACK,
+                        0_u32,
+                        __vescpkg_app_data
+                    );
+                    ::core::option::Option::Some($crate::__macro_support::__app_data_addr(
+                        __vescpkg_app_data,
+                    ))
+                }
+            }
+
+            impl __VescpkgCustomConfigSlot for __VescpkgCustomConfigTable<false> {
+                #[inline(always)]
+                fn addrs() -> (
+                    ::core::option::Option<usize>,
+                    ::core::option::Option<usize>,
+                    ::core::option::Option<usize>,
+                ) {
+                    (
+                        ::core::option::Option::None,
+                        ::core::option::Option::None,
+                        ::core::option::Option::None,
+                    )
+                }
+            }
+
+            impl __VescpkgCustomConfigSlot for __VescpkgCustomConfigTable<true> {
+                #[inline(always)]
+                fn addrs() -> (
+                    ::core::option::Option<usize>,
+                    ::core::option::Option<usize>,
+                    ::core::option::Option<usize>,
+                ) {
+                    #[inline(never)]
+                    unsafe extern "C" fn __vescpkg_custom_config_get(
+                        buffer: *mut u8,
+                        is_default: bool,
+                    ) -> ::core::ffi::c_int {
+                        // SAFETY: firmware invokes `get_cfg` with a writable `LEN`-byte buffer.
+                        unsafe {
+                            $crate::__macro_support::dispatch_custom_config_get::<$package>(
+                                buffer, is_default,
+                            )
+                        }
+                    }
+
+                    #[inline(never)]
+                    unsafe extern "C" fn __vescpkg_custom_config_set(buffer: *mut u8) -> bool {
+                        // SAFETY: firmware invokes `set_cfg` with a readable `LEN`-byte buffer.
+                        unsafe {
+                            $crate::__macro_support::dispatch_custom_config_set::<$package>(buffer)
+                        }
+                    }
+
+                    #[inline(never)]
+                    unsafe extern "C" fn __vescpkg_custom_config_xml(
+                        buffer: *mut *mut u8,
+                    ) -> ::core::ffi::c_int {
+                        // SAFETY: firmware invokes `get_cfg_xml` with one writable pointer slot.
+                        unsafe {
+                            $crate::__macro_support::dispatch_custom_config_xml::<$package>(buffer)
+                        }
+                    }
+
+                    $crate::__vescpkg_sym_image_offset!(__vescpkg_custom_config_get);
+                    $crate::__vescpkg_sym_image_offset!(__vescpkg_custom_config_set);
+                    $crate::__vescpkg_sym_image_offset!(__vescpkg_custom_config_xml);
+                    $crate::__vescpkg_stack_audit_record!(
+                        $crate::__macro_support::__STACK_AUDIT_PACKET_CALLBACK,
+                        0_u32,
+                        __vescpkg_custom_config_get
+                    );
+                    $crate::__vescpkg_stack_audit_record!(
+                        $crate::__macro_support::__STACK_AUDIT_PACKET_CALLBACK,
+                        0_u32,
+                        __vescpkg_custom_config_set
+                    );
+                    $crate::__vescpkg_stack_audit_record!(
+                        $crate::__macro_support::__STACK_AUDIT_PACKET_CALLBACK,
+                        0_u32,
+                        __vescpkg_custom_config_xml
+                    );
+                    (
+                        ::core::option::Option::Some(
+                            $crate::__macro_support::__custom_config_get_addr(
+                                __vescpkg_custom_config_get,
+                            ),
+                        ),
+                        ::core::option::Option::Some(
+                            $crate::__macro_support::__custom_config_set_addr(
+                                __vescpkg_custom_config_set,
+                            ),
+                        ),
+                        ::core::option::Option::Some(
+                            $crate::__macro_support::__custom_config_xml_addr(
+                                __vescpkg_custom_config_xml,
+                            ),
+                        ),
+                    )
+                }
+            }
+
+            let imu_read = <__VescpkgImuTable<
+                {
+                    <<$package as $crate::VescPackage>::Imu as $crate::ImuReadHandler<
+                        <$package as $crate::VescPackage>::Shared,
+                    >>::ENABLED
+                },
+            > as __VescpkgImuSlot>::addr();
+            let app_data = <__VescpkgAppDataTable<
+                {
+                    <<$package as $crate::VescPackage>::AppData as $crate::AppDataHandler<
+                        <$package as $crate::VescPackage>::Shared,
+                    >>::ENABLED
+                },
+            > as __VescpkgAppDataSlot>::addr();
+            let (custom_config_get, custom_config_set, custom_config_xml) =
+                <__VescpkgCustomConfigTable<
+                    {
+                        <<$package as $crate::VescPackage>::CustomConfig as $crate::CustomConfigHandler<
+                            <$package as $crate::VescPackage>::Shared,
+                        >>::ENABLED
+                    },
+                > as __VescpkgCustomConfigSlot>::addrs();
+
+            let trampolines = $crate::__macro_support::PackageTrampolines {
+                imu_read,
+                app_data,
+                custom_config_get,
+                custom_config_set,
+                custom_config_xml,
+            };
+
+            // SAFETY: firmware invokes `init` with null or an exclusively
+            // borrowed `LoaderInfo` valid for the package startup call, and
+            // `trampolines` carries every enabled package-local callback address.
+            unsafe { $crate::__macro_support::run_package_init::<$package>(info, trampolines) }
         }
 
         /// ARM package initializer placed in the firmware init section.

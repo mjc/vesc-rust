@@ -1,29 +1,133 @@
-use super::{
-    ExpectedState, FirmwareRuntimeHeader, FirmwareRuntimePayload, LifecyclePhase,
-    PackageStateAccess, PackageStateStore, aligned_block_raw, aligned_block_size,
-    allocate_and_install_firmware_runtime_with, drop_and_free_firmware_payload_with,
-    firmware_runtime_header_from_handle,
+use super::firmware::{
+    AppDataSlot, CallbackFlags, ExclusiveSlot, FirmwareRuntimeHeader, FirmwareRuntimePayload,
+    RUNTIME_MAGIC, aligned_block_size, alloc_firmware_header_with, alloc_uninit_aligned_with,
+    drop_and_free_aligned_with, flag_bits, free_uninit_aligned_with,
 };
-use core::alloc::Layout;
-use core::cell::RefCell;
+use super::{
+    LifecyclePhase, MAX_RETAINED_TOMBSTONE_GENERATIONS, RuntimeLifecycle, RuntimePayloadMeta,
+    active_host_header, clear_active_host_header, enter_header, host_header_for_stop,
+    prepare_host_slot_install, register_host_runtime_header, reset_host_slot_registry_for_test,
+    with_package_shared,
+};
+use crate::{AppDataReplyBuffer, AppDataReplyStorage, NoAppDataReply, PackageStartError};
+use core::cell::{RefCell, UnsafeCell};
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::alloc::Layout;
 use std::boxed::Box;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+use vescpkg_rs_sys::LibInfo;
 
-#[derive(Debug, PartialEq, Eq)]
-struct State {
+static HOST_REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+
+struct TrackedShared {
     value: u32,
+    drops: &'static AtomicUsize,
 }
 
-#[repr(transparent)]
-struct WrongState(u32);
+impl Drop for TrackedShared {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
-static FALLBACK: AtomicPtr<State> = AtomicPtr::new(core::ptr::null_mut());
+struct FixturePackage;
 
-unsafe fn fallback() -> Option<NonNull<State>> {
-    NonNull::new(FALLBACK.load(Ordering::Acquire))
+impl crate::VescPackage for FixturePackage {
+    type Shared = TrackedShared;
+    type Imu = ();
+    type AppData = ();
+    type AppDataReply = NoAppDataReply;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        _payload: &mut crate::PayloadInit<'_, Self>,
+        _fw: &crate::Firmware,
+        _io: &mut crate::FirmwareEffects,
+    ) -> Result<(), PackageStartError> {
+        Ok(())
+    }
+
+    fn start(
+        _ctx: &mut crate::PackageStartContext<'_, Self>,
+        (): (),
+    ) -> Result<(), PackageStartError> {
+        Ok(())
+    }
+}
+
+/// # Safety
+/// `dst` must point to writable, aligned, uninitialized payload storage.
+unsafe fn init_fixture_payload(
+    dst: *mut FirmwareRuntimePayload<FixturePackage>,
+    shared: TrackedShared,
+) {
+    // SAFETY: the caller provides exclusive, aligned, uninitialized payload storage.
+    unsafe {
+        RuntimePayloadMeta::init_in_place(&raw mut (*dst).meta);
+        (&raw mut (*dst).shared).write(shared);
+        ExclusiveSlot::init_in_place(&raw mut (*dst).imu, |slot| {
+            slot.write(());
+        });
+        AppDataSlot::init_in_place(&raw mut (*dst).app_data, |slot| {
+            slot.write(());
+        });
+    }
+}
+
+fn boxed_fixture_payload(
+    drops: &'static AtomicUsize,
+) -> *mut FirmwareRuntimePayload<FixturePackage> {
+    let storage = Box::into_raw(Box::new(MaybeUninit::<
+        FirmwareRuntimePayload<FixturePackage>,
+    >::uninit()));
+    let payload = storage.cast::<FirmwareRuntimePayload<FixturePackage>>();
+    // SAFETY: `storage` is freshly boxed, aligned, writable, and uninitialized.
+    unsafe { init_fixture_payload(payload, TrackedShared { value: 42, drops }) };
+    payload
+}
+
+fn leaked_header(payload: *mut c_void) -> &'static FirmwareRuntimeHeader {
+    Box::leak(Box::new(FirmwareRuntimeHeader::new_installing(payload)))
+}
+
+fn exclusive_slot<T>(value: T) -> ExclusiveSlot<T> {
+    let mut storage = MaybeUninit::<ExclusiveSlot<T>>::uninit();
+    // SAFETY: `storage` is aligned, writable, and uninitialized.
+    unsafe {
+        ExclusiveSlot::init_in_place(storage.as_mut_ptr(), |slot| {
+            slot.write(value);
+        });
+        storage.assume_init()
+    }
+}
+
+fn app_data_slot(handler: u32) -> AppDataSlot<u32, AppDataReplyBuffer<16>> {
+    let mut storage = MaybeUninit::<AppDataSlot<u32, AppDataReplyBuffer<16>>>::uninit();
+    // SAFETY: `storage` is aligned, writable, and uninitialized.
+    unsafe {
+        AppDataSlot::init_in_place(storage.as_mut_ptr(), |slot| {
+            slot.write(handler);
+        });
+        storage.assume_init()
+    }
+}
+
+fn register_stopped_generation(info: &LibInfo) {
+    let header = NonNull::from(leaked_header(core::ptr::null_mut()));
+    register_host_runtime_header::<FixturePackage>(info, header);
+    // SAFETY: the host registry retains every registered header as a tombstone.
+    let header = unsafe { header.as_ref() };
+    let _ = header.lifecycle.finish_start(false);
+    assert!(
+        header
+            .finish_stop_and_take_payload::<FixturePackage>()
+            .is_none()
+    );
 }
 
 struct TrackingAllocatorState {
@@ -131,7 +235,7 @@ unsafe fn tracking_malloc(bytes: usize) -> *mut c_void {
         }
         state.alloc_count += 1;
         let layout = Layout::from_size_align(bytes.max(1), 1).expect("valid layout");
-        // SAFETY: non-zero layout.
+        // SAFETY: the layout is non-zero sized.
         let ptr = unsafe { std::alloc::alloc(layout) };
         if ptr.is_null() {
             return core::ptr::null_mut();
@@ -153,1634 +257,411 @@ unsafe fn tracking_free(ptr: *mut c_void) {
             .live
             .remove(&ptr.addr())
             .expect("free called on unknown or already-freed pointer");
-        // SAFETY: `ptr` matches `layout` recorded on allocation.
+        // SAFETY: `ptr` matches the layout recorded when it was allocated.
         unsafe { std::alloc::dealloc(ptr.cast::<u8>(), layout) };
     });
 }
 
-unsafe fn free_test_header(header: NonNull<FirmwareRuntimeHeader>) {
-    // SAFETY: `header` was produced by `allocate_and_install_firmware_runtime_with`.
-    let raw = unsafe { aligned_block_raw(header) };
-    // SAFETY: test owns `header` exclusively at cleanup time.
-    unsafe { header.as_ptr().drop_in_place() };
-    // SAFETY: `raw` came from `tracking_malloc`.
-    unsafe { tracking_free(raw) };
+#[test]
+fn installing_header_starts_with_runtime_magic_payload_and_clear_callback_state() {
+    let marker = NonNull::<u8>::dangling().as_ptr().cast::<c_void>();
+    let header = FirmwareRuntimeHeader::new_installing(marker);
+
+    assert_eq!(header.magic, RUNTIME_MAGIC);
+    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Installing);
+    assert_eq!(header.payload.load(Ordering::Acquire), marker);
+    assert_eq!(header.gpio_leases.bits(), 0);
+    assert_eq!(header.flags.command_reply_state(), 0);
+    assert!(!header.flags.is_set(flag_bits::CAN_SID_ACTIVE));
 }
 
 #[test]
-fn firmware_runtime_owns_independent_state_and_app_data_reply_buffer_locks() {
+fn callback_flags_are_a_single_four_byte_atomic_word() {
+    assert_eq!(
+        core::mem::size_of::<CallbackFlags>(),
+        core::mem::size_of::<AtomicU32>()
+    );
+    assert_eq!(
+        core::mem::align_of::<CallbackFlags>(),
+        core::mem::align_of::<AtomicU32>()
+    );
+}
+
+#[test]
+fn callback_flags_claim_set_and_clear_individual_bits() {
+    let flags = CallbackFlags::new();
+
+    assert!(!flags.is_set(flag_bits::CAN_SID_ACTIVE));
+    assert!(flags.try_claim(flag_bits::CAN_SID_REGISTERED));
+    assert!(!flags.try_claim(flag_bits::CAN_SID_REGISTERED));
+    assert!(flags.is_set(flag_bits::CAN_SID_REGISTERED));
+
+    flags.set(flag_bits::CAN_SID_ACTIVE);
+    assert!(!flags.is_set(flag_bits::CAN_EID_ACTIVE));
+
+    flags.clear(flag_bits::CAN_SID_REGISTERED);
+    assert!(!flags.is_set(flag_bits::CAN_SID_REGISTERED));
+    assert!(flags.is_set(flag_bits::CAN_SID_ACTIVE));
+    assert!(flags.try_claim(flag_bits::CAN_SID_REGISTERED));
+}
+
+#[test]
+fn callback_flags_disable_all_clears_active_bits_without_dropping_ownership() {
+    let flags = CallbackFlags::new();
+    flags.set(flag_bits::CAN_SID_REGISTERED | flag_bits::CAN_SID_ACTIVE);
+    flags.set(flag_bits::TERMINAL_OWNED | flag_bits::TERMINAL_ACTIVE);
+    flags.set(flag_bits::UART_OWNED | flag_bits::SHUTDOWN_INHIBIT_LIVE);
+
+    flags.disable_all();
+
+    assert!(!flags.is_set(flag_bits::CAN_SID_ACTIVE));
+    assert!(!flags.is_set(flag_bits::TERMINAL_ACTIVE));
+    assert!(flags.is_set(flag_bits::CAN_SID_REGISTERED));
+    assert!(flags.is_set(flag_bits::TERMINAL_OWNED));
+    assert!(flags.is_set(flag_bits::UART_OWNED));
+    assert!(flags.is_set(flag_bits::SHUTDOWN_INHIBIT_LIVE));
+}
+
+#[test]
+fn ws2812_leases_are_per_channel_and_survive_callback_disable() {
+    let flags = CallbackFlags::new();
+
+    assert!(flags.try_claim_ws2812(0b0001));
+    assert!(!flags.try_claim_ws2812(0b0001));
+    assert!(flags.try_claim_ws2812(0b0010));
+    assert!(!flags.try_claim_ws2812(0));
+    assert!(!flags.try_claim_ws2812(0b1_0000));
+
+    flags.release_ws2812(0b0001);
+    assert!(flags.try_claim_ws2812(0b0001));
+
+    flags.set(flag_bits::CAN_SID_ACTIVE);
+    flags.disable_all();
+    assert!(!flags.try_claim_ws2812(0b0010));
+}
+
+#[test]
+fn command_reply_state_round_trips_generation_and_status() {
+    let flags = CallbackFlags::new();
+    assert_eq!(flags.command_reply_state(), 0);
+
+    flags.store_command_reply_state((5_u16 << 2) | 3, Ordering::Release);
+    assert_eq!(flags.command_reply_state(), 23);
+
+    flags.store_command_reply_state((255_u16 << 2) | 1, Ordering::Release);
+    assert_eq!(flags.command_reply_state(), 1021);
+}
+
+#[test]
+fn command_reply_state_compare_exchange_only_swaps_matching_state() {
+    let flags = CallbackFlags::new();
+    flags.set(flag_bits::CAN_SID_ACTIVE);
+    flags.store_command_reply_state(4, Ordering::Release);
+
+    assert_eq!(
+        flags.compare_exchange_command_reply_state(0, 5, Ordering::AcqRel, Ordering::Acquire),
+        Err(4)
+    );
+    assert_eq!(
+        flags.compare_exchange_command_reply_state(4, 5, Ordering::AcqRel, Ordering::Acquire),
+        Ok(4)
+    );
+    assert_eq!(flags.command_reply_state(), 5);
+    assert!(flags.is_set(flag_bits::CAN_SID_ACTIVE));
+}
+
+#[test]
+fn exclusive_slot_grants_one_borrow_at_a_time_and_returns_none_on_reentry() {
+    let mut slot = exclusive_slot(7_u32);
+    assert_eq!(slot.with_mut(|value| *value), Some(7));
+
+    let nested = slot.with_mut(|value| {
+        *value += 1;
+        slot.with_mut(|_| ()).is_none()
+    });
+    assert_eq!(nested, Some(true));
+    assert_eq!(slot.with_mut(|value| *value), Some(8));
+
+    *slot.get_mut() = 9;
+    assert_eq!(slot.with_mut(|value| *value), Some(9));
+}
+
+#[test]
+fn app_data_slot_stages_reply_and_rejects_reentry() {
+    let slot = app_data_slot(7);
+
+    let handled = slot.with_mut(|handler, reply| {
+        *handler += 1;
+        reply.as_mut_slice()[..3].copy_from_slice(b"abc");
+        reply.set_staged_len(3);
+        *handler
+    });
+    assert_eq!(handled, Some(8));
+    assert_eq!(
+        slot.with_mut(|_, reply| reply.staged_bytes().map(|bytes| bytes == b"abc")),
+        Some(Some(true))
+    );
+    assert_eq!(
+        slot.with_mut(|_, _| slot.with_mut(|_, _| ()).is_none()),
+        Some(true)
+    );
+}
+
+#[test]
+fn runtime_payload_meta_has_no_mutex_and_moves_thread_group_once() {
+    assert_eq!(
+        core::mem::size_of::<RuntimePayloadMeta>(),
+        core::mem::size_of::<UnsafeCell<Option<crate::thread::ThreadGroup>>>()
+    );
+
+    let mut storage = MaybeUninit::<RuntimePayloadMeta>::uninit();
+    // SAFETY: `storage` is aligned, writable, and uninitialized.
+    unsafe { RuntimePayloadMeta::init_in_place(storage.as_mut_ptr()) };
+    // SAFETY: `init_in_place` initialized the metadata above.
+    let meta = unsafe { storage.assume_init_ref() };
+
+    // SAFETY: this single-threaded test holds exclusive lifecycle ownership.
+    assert!(unsafe { meta.take_threads() }.is_none());
+    // SAFETY: this single-threaded test holds exclusive lifecycle ownership.
+    unsafe { meta.install_threads(crate::thread::ThreadGroup::new()) };
+    // SAFETY: this single-threaded test holds exclusive lifecycle ownership.
+    let group = unsafe { meta.take_threads() }.expect("installed thread group");
+    assert!(group.is_empty());
+    // SAFETY: this single-threaded test holds exclusive lifecycle ownership.
+    assert!(unsafe { meta.take_threads() }.is_none());
+}
+
+#[test]
+fn unified_payload_places_meta_first_and_header_exposes_it() {
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    let payload = boxed_fixture_payload(&DROPS);
+
+    assert_eq!(
+        core::mem::offset_of!(FirmwareRuntimePayload<FixturePackage>, meta),
+        0
+    );
+
+    let header = FirmwareRuntimeHeader::new_installing(payload.cast());
+    // SAFETY: the header points at the live fixture payload created above.
+    let meta = unsafe { header.payload_meta() }.expect("installed metadata");
+    assert_eq!(core::ptr::from_ref(meta).addr(), payload.addr());
+
+    // SAFETY: the payload is exclusively owned here and was boxed by the fixture.
+    drop(unsafe { Box::from_raw(payload) });
+    assert_eq!(DROPS.load(Ordering::Acquire), 1);
+}
+
+#[repr(align(64))]
+struct OverAligned([u8; 64]);
+
+#[test]
+fn aligned_block_allocation_honors_alignment_and_frees_its_backlink() {
+    assert_eq!(OverAligned([0; 64]).0.len(), 64);
+
     let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: `tracking_malloc`/`tracking_free` are active for this test.
-    let header_ptr = unsafe {
-        allocate_and_install_firmware_runtime_with::<State>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(State { value: 7 });
-            },
-        )
-    }
-    .expect("allocated split runtime");
-    // SAFETY: `header_ptr` stays live until cleaned up below.
-    let header = unsafe { header_ptr.as_ref() };
-    assert!(header.lifecycle.finish_start(true));
-    let entry = header.lifecycle.enter().expect("admitted");
-    // SAFETY: `entry` keeps payload live.
-    let payload = unsafe { header.payload_ref::<State>() }.expect("payload");
+    // SAFETY: the tracking allocator is active for this test.
+    let value = unsafe { alloc_uninit_aligned_with::<OverAligned>(tracking_malloc) }
+        .expect("aligned block");
 
-    let borrow = payload.meta.lock();
-    assert!(
-        payload
-            .meta
-            .state_lock
-            .fallback_lock
-            .load(Ordering::Acquire)
-    );
-    assert!(
-        !payload
-            .app_data_reply_buffer_lock
-            .fallback_lock
-            .load(Ordering::Acquire)
+    assert_eq!(value.as_ptr().addr() % 64, 0);
+    assert_eq!(
+        alloc.live_bytes(),
+        aligned_block_size::<OverAligned>().expect("block size")
     );
 
-    let reply_buffer_borrow = payload.app_data_reply_buffer_lock.lock();
-    assert!(
-        payload
-            .meta
-            .state_lock
-            .fallback_lock
-            .load(Ordering::Acquire)
-    );
-    assert!(
-        payload
-            .app_data_reply_buffer_lock
-            .fallback_lock
-            .load(Ordering::Acquire)
-    );
-
-    drop(reply_buffer_borrow);
-    assert!(
-        payload
-            .meta
-            .state_lock
-            .fallback_lock
-            .load(Ordering::Acquire)
-    );
-    assert!(
-        !payload
-            .app_data_reply_buffer_lock
-            .fallback_lock
-            .load(Ordering::Acquire)
-    );
-
-    drop(borrow);
-    assert!(
-        !payload
-            .meta
-            .state_lock
-            .fallback_lock
-            .load(Ordering::Acquire)
-    );
-    drop(entry);
-
-    assert!(header.lifecycle.begin_stop());
-    let taken = header
-        .finish_stop_and_take_payload::<State>()
-        .expect("payload taken");
-    // SAFETY: `taken` is exclusively owned after stop drained.
-    unsafe { drop_and_free_firmware_payload_with(taken, tracking_free) };
-    // SAFETY: test cleanup frees tombstone header.
-    unsafe { free_test_header(header_ptr) };
+    // SAFETY: `value` came from the matching allocator and remains uninitialized.
+    unsafe { free_uninit_aligned_with(value, tracking_free) };
     assert_eq!(alloc.live_count(), 0);
 }
 
 #[test]
-fn split_firmware_runtime_drops_and_frees_payload_on_stop_leaving_only_tiny_header() {
-    struct LargeTrackedState {
-        _pad: [u8; 2048],
-        drops: &'static AtomicUsize,
-    }
-
-    impl Drop for LargeTrackedState {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    static DROPS: AtomicUsize = AtomicUsize::new(0);
-    DROPS.store(0, Ordering::Release);
-
-    // Admission header must stay tiny and independent of `T` or the 511-byte reply buffer.
-    assert!(core::mem::size_of::<FirmwareRuntimeHeader>() < 128);
-    assert!(
-        core::mem::size_of::<FirmwareRuntimePayload<LargeTrackedState>>()
-            > 2048 + crate::MAX_APP_DATA_PAYLOAD_LEN
-    );
-
+fn header_block_is_reclaimed_through_the_matching_allocator() {
     let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: `tracking_malloc`/`tracking_free` are active for this test.
-    let header_ptr = unsafe {
-        allocate_and_install_firmware_runtime_with::<LargeTrackedState>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(LargeTrackedState {
-                    _pad: [0x5a; 2048],
-                    drops: &DROPS,
-                });
-            },
-        )
-    }
-    .expect("allocated split runtime");
-    let handle = header_ptr.cast::<LargeTrackedState>();
+    // SAFETY: the tracking allocator is active for this test.
+    let header = unsafe { alloc_firmware_header_with(tracking_malloc, core::ptr::null_mut()) }
+        .expect("header block");
 
-    assert_eq!(alloc.alloc_count(), 2);
-    assert_eq!(alloc.live_count(), 2);
-
-    // SAFETY: `header_ptr` stays live for the test.
-    let header = unsafe { header_ptr.as_ref() };
-    assert!(header.lifecycle.finish_start(true));
-    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Running);
-
-    // Verify reply buffer access works through the split payload while running.
-    assert_eq!(
-        PackageStateStore::<LargeTrackedState>::with_app_data_reply_buffer(
-            ExpectedState::Exact(handle),
-            |_| 123_u32
-        ),
-        Some(123)
-    );
-
-    // Stop and free payload (simulating PackageStopDisposition::Drop).
-    assert!(header.lifecycle.begin_stop());
-    let payload = header
-        .finish_stop_and_take_payload::<LargeTrackedState>()
-        .expect("payload reclaimed on stop");
-    assert_eq!(DROPS.load(Ordering::Acquire), 0);
-    // SAFETY: stop drained active guards and transferred exclusive ownership.
-    unsafe { drop_and_free_firmware_payload_with(payload, tracking_free) };
-
-    // Entire payload (`T` + 511-byte reply buffer + ThreadGroup + locks) is dropped and freed.
-    assert_eq!(DROPS.load(Ordering::Acquire), 1);
-    assert_eq!(alloc.free_count(), 1);
-    assert_eq!(alloc.live_count(), 1);
+    assert_eq!(alloc.alloc_count(), 1);
     assert_eq!(
         alloc.live_bytes(),
         aligned_block_size::<FirmwareRuntimeHeader>().expect("header size")
     );
 
-    // Tiny tombstone header stays valid and fails closed for late callbacks.
-    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Stopped);
-    assert!(header.payload.load(Ordering::Acquire).is_null());
-    assert!(
-        PackageStateStore::<LargeTrackedState>::running_firmware_header(ExpectedState::Exact(
-            handle
-        ))
-        .is_none()
-    );
-    assert!(
-        PackageStateStore::<LargeTrackedState>::with_app_data_reply_buffer(
-            ExpectedState::Exact(handle),
-            |_| ()
-        )
-        .is_none()
-    );
-
-    // SAFETY: test cleanup frees tombstone header.
-    unsafe { free_test_header(header_ptr) };
-    assert_eq!(alloc.live_count(), 0);
-}
-
-#[test]
-fn split_firmware_runtime_retains_payload_without_dropping_when_stop_retains() {
-    struct RetainTrackedState {
-        drops: &'static AtomicUsize,
-    }
-
-    impl Drop for RetainTrackedState {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    static DROPS: AtomicUsize = AtomicUsize::new(0);
-    DROPS.store(0, Ordering::Release);
-
-    let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: `tracking_malloc`/`tracking_free` are active for this test.
-    let header_ptr = unsafe {
-        allocate_and_install_firmware_runtime_with::<RetainTrackedState>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(RetainTrackedState { drops: &DROPS });
-            },
-        )
-    }
-    .expect("allocated split runtime");
-    // SAFETY: `header_ptr` stays live for the test.
-    let header = unsafe { header_ptr.as_ref() };
-    assert!(header.lifecycle.finish_start(true));
-    assert!(header.lifecycle.begin_stop());
-
-    // Take payload on stop, then intentionally retain it (PackageStopDisposition::Retain).
-    let _retained_payload = header
-        .finish_stop_and_take_payload::<RetainTrackedState>()
-        .expect("payload taken");
-    assert_eq!(DROPS.load(Ordering::Acquire), 0);
-    assert_eq!(alloc.free_count(), 0);
-    assert_eq!(alloc.live_count(), 2);
-    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Stopped);
-    assert!(header.payload.load(Ordering::Acquire).is_null());
-    // `TrackingAllocatorGuard::drop` reclaims raw bytes at test exit without running `Drop` on `T`.
-}
-
-#[test]
-fn split_firmware_runtime_rolls_back_payload_when_header_allocation_fails() {
-    struct RollbackState {
-        drops: &'static AtomicUsize,
-    }
-
-    impl Drop for RollbackState {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    static DROPS: AtomicUsize = AtomicUsize::new(0);
-    DROPS.store(0, Ordering::Release);
-
-    let alloc = TrackingAllocatorGuard::new();
-    // Allow payload allocation (1st call), fail header allocation (2nd call).
-    alloc.fail_after(1);
-    // SAFETY: `tracking_malloc`/`tracking_free` are active for this test.
-    let result = unsafe {
-        allocate_and_install_firmware_runtime_with::<RollbackState>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(RollbackState { drops: &DROPS });
-            },
-        )
-    };
-    assert!(result.is_none());
-    assert_eq!(DROPS.load(Ordering::Acquire), 1);
-    assert_eq!(alloc.live_count(), 0);
+    // SAFETY: `header` is initialized and exclusively owned by this test.
+    unsafe { drop_and_free_aligned_with(header, tracking_free) };
     assert_eq!(alloc.free_count(), 1);
-}
-
-#[test]
-fn split_firmware_runtime_preserves_high_alignment_for_payload_state() {
-    #[repr(align(64))]
-    struct AlignedState([u8; 64]);
-
-    let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: `tracking_malloc`/`tracking_free` are active for this test.
-    let header_ptr = unsafe {
-        allocate_and_install_firmware_runtime_with::<AlignedState>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(AlignedState([0xab; 64]));
-            },
-        )
-    }
-    .expect("allocated aligned split runtime");
-    // SAFETY: `header_ptr` stays live until cleanup below.
-    let header = unsafe { header_ptr.as_ref() };
-    assert!(header.lifecycle.finish_start(true));
-    let entry = header.lifecycle.enter().expect("admitted");
-    // SAFETY: `entry` keeps payload live.
-    let payload = unsafe { header.payload_ref::<AlignedState>() }.expect("payload");
-    assert_eq!(payload.state.get().addr() % 64, 0);
-    // SAFETY: exclusively accessed in this test.
-    assert_eq!(unsafe { &*payload.state.get() }.0, [0xab; 64]);
-    drop(entry);
-
-    assert!(header.lifecycle.begin_stop());
-    let taken = header
-        .finish_stop_and_take_payload::<AlignedState>()
-        .expect("payload taken");
-    // SAFETY: stop drained active guards.
-    unsafe { drop_and_free_firmware_payload_with(taken, tracking_free) };
-    // SAFETY: test cleanup frees tombstone header.
-    unsafe { free_test_header(header_ptr) };
     assert_eq!(alloc.live_count(), 0);
 }
 
 #[test]
-fn callback_flags_disable_all_clears_every_active_flag_without_dropping_ownership() {
-    let flags = super::CallbackFlags::new();
-    for flag in [
-        &flags.can_sid_registered,
-        &flags.can_eid_registered,
-        &flags.can_sid_active,
-        &flags.can_eid_active,
-        &flags.encoder_owned,
-        &flags.encoder_active,
-        &flags.imu_lease_registered,
-        &flags.imu_lease_active,
-        &flags.packet_codec_registered,
-        &flags.packet_codec_active,
-        &flags.pwm_callback_registered,
-        &flags.pwm_callback_active,
-        &flags.terminal_owned,
-        &flags.terminal_active,
-    ] {
-        flag.store(true, Ordering::Release);
-    }
-    flags.command_reply_state.store(7, Ordering::Release);
-
-    flags.disable_all();
-
-    assert_eq!(flags.command_reply_state.load(Ordering::Acquire) & 3, 2);
-    for active in [
-        &flags.can_sid_active,
-        &flags.can_eid_active,
-        &flags.encoder_active,
-        &flags.imu_lease_active,
-        &flags.packet_codec_active,
-        &flags.pwm_callback_active,
-        &flags.terminal_active,
-    ] {
-        assert!(!active.load(Ordering::Acquire));
-    }
-    for owned in [
-        &flags.can_sid_registered,
-        &flags.can_eid_registered,
-        &flags.encoder_owned,
-        &flags.imu_lease_registered,
-        &flags.packet_codec_registered,
-        &flags.pwm_callback_registered,
-        &flags.terminal_owned,
-    ] {
-        assert!(owned.load(Ordering::Acquire));
-    }
-}
-
-#[test]
-fn firmware_runtime_rejects_a_caller_claiming_the_wrong_state_type() {
+fn header_allocation_rolls_back_when_the_allocator_fails() {
     let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: `tracking_malloc`/`tracking_free` are active for this test.
-    let header_ptr = unsafe {
-        allocate_and_install_firmware_runtime_with::<State>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(State { value: 1 });
-            },
-        )
-    }
-    .expect("allocated split runtime");
+    alloc.fail_after(0);
 
-    // SAFETY: `header_ptr` is a live `FirmwareRuntimeHeader` for `State`, not `WrongState`.
-    let mismatched =
-        unsafe { firmware_runtime_header_from_handle(header_ptr.cast::<WrongState>()) };
-    assert!(mismatched.is_none());
+    // SAFETY: the tracking allocator is active and rejects every allocation.
+    let header = unsafe { alloc_firmware_header_with(tracking_malloc, core::ptr::null_mut()) };
 
-    // Clean up.
-    // SAFETY: `header_ptr` stays live until cleaned up below.
-    let header = unsafe { header_ptr.as_ref() };
-    assert!(header.lifecycle.finish_start(true));
-    assert!(header.lifecycle.begin_stop());
-    let taken = header
-        .finish_stop_and_take_payload::<State>()
-        .expect("payload taken");
-    // SAFETY: stop drained active guards.
-    unsafe { drop_and_free_firmware_payload_with(taken, tracking_free) };
-    // SAFETY: test cleanup frees tombstone header.
-    unsafe { free_test_header(header_ptr) };
+    assert!(header.is_none());
     assert_eq!(alloc.live_count(), 0);
 }
 
 #[test]
-fn stopped_firmware_runtime_remains_a_tombstone_for_late_callbacks() {
-    let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: `tracking_malloc`/`tracking_free` are active for this test.
-    let header_ptr = unsafe {
-        allocate_and_install_firmware_runtime_with::<State>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(State { value: 5 });
-            },
-        )
-    }
-    .expect("allocated split runtime");
-    // SAFETY: `header_ptr` stays live until cleaned up below.
-    let header = unsafe { header_ptr.as_ref() };
-    assert!(header.lifecycle.finish_start(true));
-    assert!(header.lifecycle.begin_stop());
-    let taken = header
-        .finish_stop_and_take_payload::<State>()
-        .expect("payload taken");
-    // SAFETY: stop drained active guards.
-    unsafe { drop_and_free_firmware_payload_with(taken, tracking_free) };
-
-    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Stopped);
-    // SAFETY: `header_ptr` remains a live tombstone header.
-    let tombstone = unsafe { firmware_runtime_header_from_handle(header_ptr.cast::<State>()) };
-    assert!(tombstone.is_some());
-    assert!(
-        PackageStateStore::<State>::running_firmware_header(ExpectedState::Exact(
-            header_ptr.cast()
-        ))
-        .is_none()
-    );
-
-    // SAFETY: test cleanup frees tombstone header.
-    unsafe { free_test_header(header_ptr) };
-    assert_eq!(alloc.live_count(), 0);
-}
-
-#[test]
-fn callback_resolving_state_before_stop_cannot_enter_after_stop() {
-    let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: `tracking_malloc`/`tracking_free` are active for this test.
-    let header_ptr = unsafe {
-        allocate_and_install_firmware_runtime_with::<State>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(State { value: 9 });
-            },
-        )
-    }
-    .expect("allocated split runtime");
-    // SAFETY: `header_ptr` outlives the joined thread.
-    let header = unsafe { header_ptr.as_ref() };
-    assert!(header.lifecycle.finish_start(true));
-
-    let header_address = header_ptr.as_ptr() as usize;
-    let (resolved_tx, resolved_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-    let callback = std::thread::spawn(move || {
-        let handle = NonNull::new(header_address as *mut State).expect("handle");
-        // SAFETY: `header_ptr` stays live on the parent thread until `callback.join()`.
-        let header = unsafe { firmware_runtime_header_from_handle(handle) }.expect("header");
-        resolved_tx.send(()).expect("resolved");
-        resume_rx.recv().expect("resume");
-        header.lifecycle.enter().is_some()
-    });
-
-    resolved_rx.recv().expect("callback resolved header");
-    assert!(header.lifecycle.begin_stop());
-    let taken = header
-        .finish_stop_and_take_payload::<State>()
-        .expect("payload taken");
-    // SAFETY: stop drained active guards before callback tried to enter.
-    unsafe { drop_and_free_firmware_payload_with(taken, tracking_free) };
-    resume_tx.send(()).expect("resume callback");
-
-    assert!(!callback.join().expect("callback"));
-    assert_eq!(header.lifecycle.active.load(Ordering::Acquire), 0);
-
-    // SAFETY: test cleanup frees tombstone header.
-    unsafe { free_test_header(header_ptr) };
-    assert_eq!(alloc.live_count(), 0);
-}
-
-#[test]
-fn runtime_slot_scopes_state_access() {
-    let mut slot = PackageStateStore::new();
-    let state = Box::leak(Box::new(State { value: 1 }));
-
-    assert!(!slot.is_installed());
-    // SAFETY: test `state` is leaked and remains live for the slot lifetime.
-    assert!(unsafe { slot.install(state) });
-    assert_eq!(slot.with(|state| state.value), Some(1));
-    assert_eq!(slot.with_mut(|state| state.value += 10), Some(()));
-    assert_eq!(slot.with(|state| state.value), Some(11));
-
-    slot.clear();
-    assert!(!slot.is_installed());
-}
-
-#[test]
-fn duplicate_install_does_not_replace_running_state() {
-    let mut slot = PackageStateStore::new();
-    let first = Box::leak(Box::new(State { value: 1 }));
-    let second = Box::leak(Box::new(State { value: 2 }));
-
-    // SAFETY: `first` is leaked and remains live until `slot.clear()`.
-    assert!(unsafe { slot.install(first) });
-    // SAFETY: `second` is leaked; duplicate install returns `false`.
-    assert!(!unsafe { slot.install(second) });
-    assert_eq!(slot.with(|state| state.value), Some(1));
-
-    slot.clear();
-}
-
-#[test]
-fn contended_state_access_waits_without_dropping_mutation() {
-    let slot: &'static PackageStateStore<State> = Box::leak(Box::new(PackageStateStore::new()));
-    let state = Box::leak(Box::new(State { value: 1 }));
-    // SAFETY: test `state` is leaked and remains live for the slot lifetime.
-    assert!(unsafe { slot.install(state) });
-    let (first_entered_tx, first_entered_rx) = std::sync::mpsc::channel();
-    let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
-    let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
-
-    let first = std::thread::spawn(move || {
-        slot.with_expected_mut(ExpectedState::Any, |state| {
-            first_entered_tx.send(()).unwrap();
-            release_first_rx.recv().unwrap();
-            state.value += 1;
-        })
-    });
-    first_entered_rx.recv().unwrap();
-
-    let second = std::thread::spawn(move || {
-        second_done_tx
-            .send(slot.with_expected_mut(ExpectedState::Any, |state| state.value += 1))
-            .unwrap();
-    });
-
-    assert!(
-        second_done_rx
-            .recv_timeout(std::time::Duration::from_millis(20))
-            .is_err()
-    );
-    release_first_tx.send(()).unwrap();
-    assert_eq!(first.join().unwrap(), Some(()));
-    assert_eq!(second_done_rx.recv().unwrap(), Some(()));
-    second.join().unwrap();
-    assert_eq!(
-        slot.with_expected(ExpectedState::Any, |state| state.value),
-        Some(3)
-    );
-}
-
-#[test]
-fn clear_waits_for_every_admitted_state_access() {
-    let slot: &'static PackageStateStore<State> = Box::leak(Box::new(PackageStateStore::new()));
-    let state = Box::leak(Box::new(State { value: 0 }));
-    // SAFETY: test `state` is leaked and remains live for the slot lifetime.
-    assert!(unsafe { slot.install(state) });
-    let admitted = slot.slot.lifecycle.enter().unwrap();
-    let (clear_done_tx, clear_done_rx) = std::sync::mpsc::channel();
-
-    let clear = std::thread::spawn(move || {
-        slot.clear();
-        clear_done_tx.send(()).unwrap();
-    });
-    assert!(
-        clear_done_rx
-            .recv_timeout(std::time::Duration::from_millis(20))
-            .is_err()
-    );
-
-    drop(admitted);
-    assert_eq!(clear_done_rx.recv().unwrap(), ());
-    clear.join().unwrap();
-    assert_eq!(
-        slot.with_expected(ExpectedState::Any, |state| state.value),
-        None
-    );
-}
-
-#[test]
-fn callback_session_releases_state_between_phases_but_holds_lifecycle_admission() {
-    let slot: &'static PackageStateStore<State> = Box::leak(Box::new(PackageStateStore::new()));
-    let state = Box::leak(Box::new(State { value: 0 }));
-    let state_ptr = NonNull::from(&mut *state);
-    // SAFETY: test `state` is leaked and remains live for the slot lifetime.
-    assert!(unsafe { slot.install(state) });
-    let mut callback = PackageStateAccess::from_store(slot)
-        .begin_callback()
-        .unwrap();
-
-    callback.with_state_mut(|state| state.value += 1);
-    assert_eq!(
-        slot.with_expected(ExpectedState::Any, |state| state.value),
-        Some(1)
-    );
-
-    assert!(slot.begin_stop(state_ptr));
-    let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel();
-    let state_address = state_ptr.as_ptr() as usize;
-    let stop = std::thread::spawn(move || {
-        let state_ptr = NonNull::new(state_address as *mut State).unwrap();
-        slot.finish_stop(state_ptr);
-        stop_done_tx.send(()).unwrap();
-    });
-    assert!(
-        stop_done_rx
-            .recv_timeout(std::time::Duration::from_millis(20))
-            .is_err()
-    );
-
-    callback.with_state_mut(|state| state.value += 1);
-    drop(callback);
-
-    assert_eq!(stop_done_rx.recv().unwrap(), ());
-    stop.join().unwrap();
-    assert_eq!(state.value, 2);
-    assert_eq!(
-        slot.with_expected(ExpectedState::Any, |state| state.value),
-        None
-    );
-}
-
-#[test]
-fn stop_during_install_waits_for_start_to_finish() {
-    let slot: &'static PackageStateStore<State> = Box::leak(Box::new(PackageStateStore::new()));
-    let state = Box::leak(Box::new(State { value: 0 }));
-    let state_ptr = NonNull::from(&mut *state);
-    // SAFETY: `state` is leaked and outlives the `stop` thread.
-    assert!(unsafe { slot.install_owned(state) });
-    assert!(slot.begin_stop(state_ptr));
-    let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel();
-    let state_address = state_ptr.as_ptr() as usize;
-
-    let stop = std::thread::spawn(move || {
-        let state_ptr = NonNull::new(state_address as *mut State).unwrap();
-        slot.finish_stop(state_ptr);
-        stop_done_tx.send(()).unwrap();
-    });
-    assert!(
-        stop_done_rx
-            .recv_timeout(std::time::Duration::from_millis(20))
-            .is_err()
-    );
-
-    assert!(!slot.finish_start(state_ptr, true));
-    assert_eq!(stop_done_rx.recv().unwrap(), ());
-    stop.join().unwrap();
-}
-
-#[test]
-fn stop_takes_threads_before_termination_without_holding_the_state_gate() {
-    let slot = PackageStateStore::new();
-    let state = Box::leak(Box::new(State { value: 0 }));
-    let state_ptr = NonNull::from(&mut *state);
-    // SAFETY: test `state` is leaked and remains live for the slot lifetime.
-    assert!(unsafe { slot.install(state) });
-    let mut first_token = 0_u8;
-    let mut second_token = 0_u8;
-    // SAFETY: non-null synthetic thread handle token used only for test bookkeeping.
-    let first = unsafe {
-        crate::thread::ThreadHandle::from_firmware(core::ptr::from_mut(&mut first_token).cast())
-    }
-    .unwrap();
-    // SAFETY: non-null synthetic thread handle token used only for test bookkeeping.
-    let second = unsafe {
-        crate::thread::ThreadHandle::from_firmware(core::ptr::from_mut(&mut second_token).cast())
-    }
-    .unwrap();
-    let mut threads = Some(crate::thread::ThreadGroup::from_handles([first, second]));
-    assert!(slot.install_threads(state_ptr, &mut threads));
-    assert!(threads.is_none());
-
-    assert!(slot.begin_stop(state_ptr));
-    let _threads = slot
-        .take_threads(state_ptr)
-        .expect("installed thread group");
-
-    assert!(
-        !slot
-            .slot
-            .meta
-            .state_lock
-            .fallback_lock
-            .load(Ordering::Acquire)
-    );
-    slot.finish_stop(state_ptr);
-}
-
-#[test]
-fn firmware_state_source_requires_installed_pointer_identity() {
-    let runtime = PackageStateStore::new();
-    // SAFETY: `fallback` returns null or a leaked `State` pointer in this test.
-    let mut source = unsafe { PackageStateAccess::with_firmware_fallback(&runtime, fallback) };
-    let runtime_state = Box::leak(Box::new(State { value: 11 }));
-    let other_state = Box::leak(Box::new(State { value: 22 }));
-
-    FALLBACK.store(other_state, Ordering::Release);
-    assert_eq!(source.with(|state| state.value), None);
-    // SAFETY: `runtime_state` is leaked and remains live until `runtime.clear()`.
-    assert!(unsafe { runtime.install(runtime_state) });
-    assert_eq!(source.with(|state| state.value), None);
-    FALLBACK.store(runtime_state, Ordering::Release);
-    assert_eq!(source.with_mut(|state| state.value = 33), Some(()));
-    assert_eq!(source.with(|state| state.value), Some(33));
-    assert_eq!(other_state.value, 22);
-
-    runtime.clear();
-    assert_eq!(source.with(|state| state.value), None);
-    FALLBACK.store(core::ptr::null_mut(), Ordering::Release);
-}
-
-#[test]
-fn concurrent_enter_never_observes_uninitialized_install_or_clobbered_active_count() {
-    let slot: &'static PackageStateStore<State> = Box::leak(Box::new(PackageStateStore::new()));
-    let done: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-
-    let reader = std::thread::spawn(move || {
-        let mut observed = 0usize;
-        while !done.load(Ordering::Acquire) {
-            if let Some(value) = slot.with_expected(ExpectedState::Any, |state| state.value) {
-                assert_eq!(value, 42);
-                observed += 1;
-            }
-        }
-        observed
-    });
-
-    for _ in 0..2_000 {
-        let mut state = State { value: 42 };
-        let ptr = NonNull::from(&mut state);
-        // SAFETY: `state` stays live on the stack until `slot.clear()` drains readers.
-        assert!(unsafe { slot.install_owned(&mut state) });
-        assert!(slot.finish_start(ptr, true));
-        slot.clear();
-    }
-
-    done.store(true, Ordering::Release);
-    let _ = reader.join().expect("reader thread");
-    assert_eq!(slot.slot.lifecycle.active.load(Ordering::Acquire), 0);
-}
-
-#[test]
-fn stop_clears_only_callbacks_registered_by_the_package() {
-    let runtime = PackageStateStore::new();
-    let state = Box::leak(Box::new(State { value: 0 }));
-    let state_ptr = NonNull::from(&mut *state);
-    // SAFETY: `state` is leaked and remains live until `runtime.clear()`.
-    assert!(unsafe { runtime.install(state) });
-    assert!(runtime.record_app_data_callback(state_ptr));
-    assert!(runtime.record_imu_callback(state_ptr));
-
-    let bindings = crate::test_support::FakeAppDataBindings::new();
-    runtime
-        .take_callbacks(state_ptr)
-        .clear_registered(&bindings);
-    assert_eq!(bindings.handler_calls.get(), 1);
-    assert_eq!(bindings.custom_config_clear_calls.get(), 0);
-    assert_eq!(bindings.imu_read_callback_calls.get(), 1);
-
-    super::CallbackRegistrations::default().clear_registered(&bindings);
-    assert_eq!(bindings.handler_calls.get(), 1);
-    assert_eq!(bindings.custom_config_clear_calls.get(), 0);
-    assert_eq!(bindings.imu_read_callback_calls.get(), 1);
-    runtime.clear();
-}
-
-#[test]
-fn stale_state_cannot_stop_or_update_the_current_installation() {
-    let runtime = PackageStateStore::new();
-    let installed = Box::leak(Box::new(State { value: 0 }));
-    let foreign = Box::leak(Box::new(State { value: 0 }));
-    let installed_id = NonNull::from(&mut *installed);
-    let foreign_id = NonNull::from(&mut *foreign);
-    // SAFETY: `installed` is leaked and remains live until `runtime.clear()`.
-    assert!(unsafe { runtime.install(installed) });
-
-    assert!(!runtime.begin_stop(foreign_id));
-    assert!(!runtime.record_app_data_callback(foreign_id));
-    runtime.take_callbacks(foreign_id);
-    assert!(runtime.record_app_data_callback(installed_id));
-
-    runtime.clear();
-}
-
-unsafe fn tracking_mutex_create() -> *mut c_void {
-    // Synthetic 24-byte ChibiOS `mutex_t` allocation backed by `tracking_malloc`.
-    // SAFETY: `tracking_malloc` and `tracking_free` are paired under `TrackingAllocatorGuard`.
-    unsafe { tracking_malloc(24) }
-}
-
-struct LargeReloadState {
-    _pad: [u8; 2048],
-    generation: u16,
-    drops: &'static AtomicUsize,
-}
-
-impl Drop for LargeReloadState {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-fn run_reload_generation(
-    alloc: &TrackingAllocatorGuard,
-    info: &mut vescpkg_rs_sys::LibInfo,
-    expected_gen: usize,
-    header_block: usize,
-    drops: &'static AtomicUsize,
-) -> NonNull<FirmwareRuntimeHeader> {
-    super::prepare_host_slot_install(info).expect("generation within in-session bound");
-
-    let allocs_before = alloc.alloc_count();
-    // SAFETY: `tracking_malloc`/`tracking_free`/`tracking_mutex_create` share `TrackingAllocatorGuard`.
-    let header_ptr = unsafe {
-        super::allocate_and_install_firmware_runtime_with_hooks::<LargeReloadState>(
-            tracking_malloc,
-            tracking_free,
-            tracking_mutex_create,
-            |slot| {
-                slot.write(LargeReloadState {
-                    _pad: [0x3c; 2048],
-                    generation: expected_gen as u16,
-                    drops,
-                });
-            },
-        )
-    }
-    .expect("allocated split runtime");
-    // 1 payload + 2 ChibiOS mutex handles + 1 tombstone header = 4 allocations.
-    assert_eq!(alloc.alloc_count() - allocs_before, 4);
-    assert_eq!(alloc.live_count(), expected_gen + 3);
-
-    // Register in trusted host slot metadata using a fake state ptr for slot accounting.
-    let host_header = super::alloc_and_register_host_runtime_header(info, header_ptr.cast::<u8>());
-    // SAFETY: `host_header` stays retained in `HOST_SLOTS.headers`.
-    assert!(unsafe { host_header.as_ref() }.lifecycle.finish_start(true));
-    info.arg = header_ptr.as_ptr().cast();
-    // SAFETY: `header_ptr` stays live until test cleanup.
-    let header = unsafe { header_ptr.as_ref() };
-    assert!(header.lifecycle.finish_start(true));
-
-    let handle = header_ptr.cast::<LargeReloadState>();
-    assert_eq!(
-        PackageStateStore::<LargeReloadState>::with_app_data_reply_buffer(
-            ExpectedState::Exact(handle),
-            |_| expected_gen as u32
-        ),
-        Some(expected_gen as u32)
-    );
-    {
-        let entry = header.lifecycle.enter().expect("admitted while running");
-        // SAFETY: `entry` keeps payload live.
-        let payload = unsafe { header.payload_ref::<LargeReloadState>() }.expect("payload live");
-        // SAFETY: exclusively checked inside test while holding payload.
-        let state_ref = unsafe { &*payload.state.get() };
-        assert_eq!(state_ref.generation, expected_gen as u16);
-        drop(entry);
-    }
-
-    // Simulate VESC unload: stop drains and frees payload + reply buffer + 2 mutexes,
-    // leaving only the `STOPPED` tombstone header while VESC clears `stop_fun = NULL`.
-    assert!(header.lifecycle.begin_stop());
-    let taken = header
-        .finish_stop_and_take_payload::<LargeReloadState>()
-        .expect("payload reclaimed on stop");
-    // SAFETY: stop drained active guards and transferred exclusive ownership.
-    unsafe { drop_and_free_firmware_payload_with(taken, tracking_free) };
-    // SAFETY: `host_header` stays retained in `HOST_SLOTS.headers`.
-    let _ = super::finish_stop_host_header::<u8>(unsafe { host_header.as_ref() });
-    info.stop_fun = None;
-
-    assert_eq!(drops.load(Ordering::Acquire), expected_gen);
-    assert_eq!(alloc.live_count(), expected_gen);
-    assert_eq!(alloc.live_bytes(), expected_gen * header_block);
-    header_ptr
-}
-
-fn assert_tombstone_inert(header_ptr: NonNull<FirmwareRuntimeHeader>) {
-    // SAFETY: every tombstone stays live until cleanup.
-    let header = unsafe { header_ptr.as_ref() };
-    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Stopped);
-    assert!(header.payload.load(Ordering::Acquire).is_null());
-    assert!(header.lifecycle.enter().is_none());
-    let handle = header_ptr.cast::<LargeReloadState>();
-    assert!(
-        PackageStateStore::<LargeReloadState>::running_firmware_header(ExpectedState::Exact(
-            handle
-        ))
-        .is_none()
-    );
-    assert!(
-        PackageStateStore::<LargeReloadState>::with_app_data_reply_buffer(
-            ExpectedState::Exact(handle),
-            |_| ()
-        )
-        .is_none()
-    );
-}
-
-struct HostSlotGuard(vescpkg_rs_sys::LibInfo);
-impl Drop for HostSlotGuard {
-    fn drop(&mut self) {
-        super::unregister_host_loader_slot(&self.0);
-    }
-}
-
-#[test]
-fn repeated_reload_cycles_free_payload_and_mutexes_and_bound_tombstone_bytes() {
+fn running_payload_is_admitted_until_stop_then_taken_exactly_once() {
     static DROPS: AtomicUsize = AtomicUsize::new(0);
     DROPS.store(0, Ordering::Release);
+    let payload = boxed_fixture_payload(&DROPS);
+    let header = leaked_header(payload.cast());
 
-    let header_size = core::mem::size_of::<FirmwareRuntimeHeader>();
-    let header_block =
-        aligned_block_size::<FirmwareRuntimeHeader>().expect("aligned header block size");
-    assert!(
-        header_size <= 72,
-        "unexpectedly large header: {header_size}"
-    );
-    assert!(
-        header_block < 128,
-        "unexpectedly large header block: {header_block}"
-    );
-
-    let alloc = TrackingAllocatorGuard::new();
-    let mut info = HostSlotGuard(vescpkg_rs_sys::LibInfo {
-        stop_fun: None,
-        arg: core::ptr::null_mut(),
-        base_addr: 0x2000,
-    });
-    let mut retained_tombstones = std::vec::Vec::new();
-
-    for expected_gen in 1..=super::MAX_RETAINED_TOMBSTONE_GENERATIONS {
-        retained_tombstones.push(run_reload_generation(
-            &alloc,
-            &mut info.0,
-            expected_gen,
-            header_block,
-            &DROPS,
-        ));
-    }
-
-    // Next in-session load into the same slot hits the bound and fails closed with zero allocs.
-    let allocs_at_bound = alloc.alloc_count();
-    assert_eq!(
-        super::prepare_host_slot_install(&info.0),
-        Err(crate::PackageStartError::ReloadTombstoneLimitReached)
-    );
-    assert_eq!(alloc.alloc_count(), allocs_at_bound);
-    assert_eq!(
-        alloc.live_count(),
-        super::MAX_RETAINED_TOMBSTONE_GENERATIONS
-    );
-    assert_eq!(
-        alloc.live_bytes(),
-        super::MAX_RETAINED_TOMBSTONE_GENERATIONS * header_block
-    );
-
-    for header_ptr in &retained_tombstones {
-        assert_tombstone_inert(*header_ptr);
-    }
-
-    super::unregister_host_loader_slot(&info.0);
-    for header_ptr in retained_tombstones {
-        // SAFETY: test cleanup frees every retained tombstone header.
-        unsafe { free_test_header(header_ptr) };
-    }
-    assert_eq!(alloc.live_count(), 0);
-}
-
-#[test]
-fn host_slot_budget_tracks_slot_metadata_without_dereferencing_untrusted_arg() {
-    let mut info = HostSlotGuard(vescpkg_rs_sys::LibInfo {
-        stop_fun: None,
-        arg: core::ptr::null_mut(),
-        base_addr: 0x2000,
-    });
-    assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
-
-    // Unaligned, 4-byte, and 64-byte foreign `arg` pointers left by a prior C occupant
-    // must never be dereferenced during init or stop lookup.
-    let unaligned = NonNull::new(core::ptr::without_provenance_mut::<c_void>(1)).unwrap();
-    assert!(super::host_header_and_state_for_stop::<State>(unaligned).is_none());
-    info.0.arg = unaligned.as_ptr();
-    assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
-
-    let mut foreign_u32 = 0xdead_beef_u32;
-    let foreign_u32_ptr = NonNull::from(&mut foreign_u32).cast::<c_void>();
-    assert!(super::host_header_and_state_for_stop::<State>(foreign_u32_ptr).is_none());
-    info.0.arg = foreign_u32_ptr.as_ptr();
-    assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
-
-    let mut foreign_words = [0x1234_5678_u64; 8];
-    let foreign_words_ptr = NonNull::from(&mut foreign_words).cast::<c_void>();
-    assert!(super::host_header_and_state_for_stop::<State>(foreign_words_ptr).is_none());
-    info.0.arg = foreign_words_ptr.as_ptr();
-    assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
-
-    // Install an active host header; overwriting `stop_fun = None` without stopping it
-    // still fails closed with `StateAlreadyInstalled`.
-    let state = Box::into_raw(Box::new(State { value: 1 }));
-    let state_ptr = NonNull::new(state).unwrap();
-    let header_ptr = super::alloc_and_register_host_runtime_header(&info.0, state_ptr);
-    info.0.arg = header_ptr.as_ptr().cast();
-    // SAFETY: `header_ptr` stays retained in `HOST_SLOTS.headers`.
-    let header = unsafe { header_ptr.as_ref() };
-    assert_eq!(
-        super::prepare_host_slot_install(&info.0),
-        Err(crate::PackageStartError::StateAlreadyInstalled)
-    );
     assert!(header.lifecycle.finish_start(true));
+    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Running);
     assert_eq!(
-        super::prepare_host_slot_install(&info.0),
-        Err(crate::PackageStartError::StateAlreadyInstalled)
+        with_package_shared::<FixturePackage, _>(header, |shared, _| shared.value),
+        Some(42)
     );
 
-    // Stop the header and reclaim the state box.
-    assert!(header.begin_stop());
-    let taken = super::finish_stop_host_header::<State>(header).expect("stopped state");
-    assert_eq!(taken, state_ptr);
-    // SAFETY: `taken` was allocated via `Box::into_raw` above.
+    let entry = enter_header(header).expect("running header admits callers");
+    // SAFETY: the fixture stored a `FixturePackage` payload in this header.
+    let shared_value =
+        unsafe { entry.payload::<FixturePackage>() }.map(|payload| payload.shared.value);
+    assert_eq!(shared_value, Some(42));
+    drop(entry);
+
+    assert!(header.lifecycle.begin_stop());
+    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Stopping);
+    assert!(enter_header(header).is_none());
+    assert!(with_package_shared::<FixturePackage, _>(header, |_, _| ()).is_none());
+
+    let taken = header
+        .finish_stop_and_take_payload::<FixturePackage>()
+        .expect("stopped payload");
+    assert_eq!(taken.as_ptr(), payload);
+    assert_eq!(DROPS.load(Ordering::Acquire), 0);
+    // SAFETY: stop drained every admitted caller and transferred exclusive ownership.
     drop(unsafe { Box::from_raw(taken.as_ptr()) });
+    assert_eq!(DROPS.load(Ordering::Acquire), 1);
 
-    // Simulate a replacement C package that sets `info.arg = NULL` or a 4-byte ptr
-    // and clears `info.stop_fun = None`: the host slot budget MUST NOT reset.
-    info.0.arg = core::ptr::null_mut();
-    assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
-    info.0.arg = foreign_u32_ptr.as_ptr();
-    assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
-
-    for _ in 2..=super::MAX_RETAINED_TOMBSTONE_GENERATIONS {
-        assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
-        let s = NonNull::new(Box::into_raw(Box::new(State { value: 2 }))).unwrap();
-        let h = super::alloc_and_register_host_runtime_header(&info.0, s);
-        // SAFETY: `h` stays retained in `HOST_SLOTS.headers`.
-        let h_ref = unsafe { h.as_ref() };
-        assert!(h_ref.lifecycle.finish_start(true));
-        assert!(h_ref.begin_stop());
-        let taken = super::finish_stop_host_header::<State>(h_ref).expect("stopped state");
-        // SAFETY: `taken` was allocated via `Box::into_raw` above.
-        drop(unsafe { Box::from_raw(taken.as_ptr()) });
-        // Replacement C package clears `arg = NULL`.
-        info.0.arg = core::ptr::null_mut();
-    }
-
-    assert_eq!(
-        super::prepare_host_slot_install(&info.0),
-        Err(crate::PackageStartError::ReloadTombstoneLimitReached)
+    assert_eq!(header.lifecycle.load_phase(), LifecyclePhase::Stopped);
+    // SAFETY: the stopped tombstone no longer owns a payload.
+    assert!(unsafe { header.payload_ref::<FixturePackage>() }.is_none());
+    assert!(
+        header
+            .finish_stop_and_take_payload::<FixturePackage>()
+            .is_none()
     );
-    super::unregister_host_loader_slot(&info.0);
-    assert_eq!(super::prepare_host_slot_install(&info.0), Ok(()));
-    super::unregister_host_loader_slot(&info.0);
 }
 
-fn test_lib_info() -> HostSlotGuard {
-    HostSlotGuard(vescpkg_rs_sys::LibInfo {
+#[test]
+fn runtime_lifecycle_moves_installing_running_stopping_stopped() {
+    let lifecycle = RuntimeLifecycle::new_installing();
+    assert_eq!(lifecycle.load_phase(), LifecyclePhase::Installing);
+    assert!(lifecycle.enter().is_some());
+    assert!(lifecycle.enter_running().is_none());
+
+    assert!(lifecycle.finish_start(true));
+    assert_eq!(lifecycle.load_phase(), LifecyclePhase::Running);
+    assert!(lifecycle.enter_running().is_some());
+
+    assert!(lifecycle.begin_stop());
+    assert_eq!(lifecycle.load_phase(), LifecyclePhase::Stopping);
+    assert!(lifecycle.enter().is_none());
+    assert!(!lifecycle.begin_stop());
+
+    lifecycle.drain_active();
+    lifecycle.mark_stopped();
+    assert_eq!(lifecycle.load_phase(), LifecyclePhase::Stopped);
+    assert!(lifecycle.enter().is_none());
+}
+
+#[test]
+fn failed_start_never_reaches_running_and_still_stops() {
+    let lifecycle = RuntimeLifecycle::new_installing();
+
+    assert!(!lifecycle.finish_start(false));
+    assert_eq!(lifecycle.load_phase(), LifecyclePhase::Installing);
+    assert!(lifecycle.enter_running().is_none());
+
+    assert!(lifecycle.begin_stop());
+    assert_eq!(lifecycle.load_phase(), LifecyclePhase::Stopping);
+}
+
+#[test]
+fn empty_lifecycle_rejects_admission_and_stop() {
+    let lifecycle = RuntimeLifecycle::new_empty();
+
+    assert_eq!(lifecycle.load_phase(), LifecyclePhase::Empty);
+    assert!(lifecycle.enter().is_none());
+    assert!(lifecycle.enter_running().is_none());
+    assert!(!lifecycle.begin_stop());
+}
+
+#[test]
+fn host_slot_reload_budget_fails_closed_at_the_tombstone_generation_limit() {
+    let _lock = HOST_REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reset_host_slot_registry_for_test();
+    let info = LibInfo {
         stop_fun: None,
         arg: core::ptr::null_mut(),
-        base_addr: 0x2000,
-    })
-}
-
-#[test]
-fn shared_state_returns_none_before_start_and_after_stop_begins() {
-    use crate::{PackageRuntimeState, PackageStart, SharedPackageRuntimeState};
-
-    struct State {
-        _value: u32,
-    }
-    struct Shared {
-        counter: core::sync::atomic::AtomicU32,
-    }
-    static STORE: PackageStateStore<State> = PackageStateStore::new();
-    impl PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &STORE
-        }
-    }
-    impl SharedPackageRuntimeState for State {
-        type Shared = Shared;
-    }
-
-    // Empty phase -> None
-    assert!(
-        STORE
-            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
-            .is_none()
-    );
-
-    let mut info = test_lib_info();
-    let start = PackageStart::from_lib_info(&mut info.0);
-    let started = start
-        .install_runtime_state_with_shared(
-            State { _value: 1 },
-            Shared {
-                counter: core::sync::atomic::AtomicU32::new(42),
-            },
-        )
-        .expect("install with shared");
-
-    // Installing phase (before finish_start(true)) -> None
-    assert!(
-        STORE
-            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
-            .is_none()
-    );
-    let access = PackageStateAccess::from_store(&STORE);
-    assert!(
-        access
-            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
-            .is_none()
-    );
-
-    // After finish_start(true) -> Some
-    assert!(started.finish_start(true));
-    assert_eq!(
-        STORE.with_shared_state(|s| s.counter.load(Ordering::Relaxed)),
-        Some(42)
-    );
-    assert_eq!(
-        access.with_shared_state(|s| s.counter.load(Ordering::Relaxed)),
-        Some(42)
-    );
-
-    // Begin stop (Stopping phase, before drain finishes) -> None
-    let state_ptr = NonNull::new(STORE.slot.state.load(Ordering::Acquire)).expect("state ptr");
-    let hold_entry = STORE.slot.lifecycle.enter().expect("active guard");
-    assert!(STORE.begin_stop(state_ptr));
-    assert!(
-        STORE
-            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
-            .is_none()
-    );
-    assert!(
-        access
-            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
-            .is_none()
-    );
-    drop(hold_entry);
-    STORE.finish_stop(state_ptr);
-
-    // Complete stop through the installed stop_fun (Stopped phase) -> None
-    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
-    // SAFETY: `stop_fun` and `info.0.arg` were installed by `install_runtime_state_with_shared`.
-    unsafe { stop_fun(info.0.arg) };
-    assert!(
-        STORE
-            .with_shared_state(|s| s.counter.load(Ordering::Relaxed))
-            .is_none()
-    );
-    assert_eq!(STORE.slot.lifecycle.load_phase(), LifecyclePhase::Stopped);
-}
-
-#[test]
-fn shared_state_borrows_without_acquiring_state_lock_across_threads() {
-    use crate::{
-        PackageRuntimeState, PackageStart, SharedPackageRuntimeState, StatefulCallbackContext,
-        ThreadContext,
+        base_addr: 0,
     };
 
-    struct State {
-        value: u32,
-    }
-    struct Shared {
-        flag: core::sync::atomic::AtomicU32,
-    }
-    static STORE: PackageStateStore<State> = PackageStateStore::new();
-    impl PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &STORE
-        }
-    }
-    impl SharedPackageRuntimeState for State {
-        type Shared = Shared;
+    for _ in 0..MAX_RETAINED_TOMBSTONE_GENERATIONS {
+        assert_eq!(prepare_host_slot_install(&info), Ok(()));
+        register_stopped_generation(&info);
     }
 
-    let mut info = test_lib_info();
-    let start = PackageStart::from_lib_info(&mut info.0);
-    let started = start
-        .install_runtime_state_with_shared(
-            State { value: 1 },
-            Shared {
-                flag: core::sync::atomic::AtomicU32::new(7),
-            },
-        )
-        .expect("install with shared");
-    assert!(started.finish_start(true));
-
-    let state_ptr = NonNull::new(STORE.slot.state.load(Ordering::Acquire)).expect("state ptr");
-    let access = PackageStateAccess::from_store(&STORE);
-    let callback_ctx = StatefulCallbackContext::begin(&access).expect("callback context");
-    let thread_ctx = ThreadContext::test(state_ptr);
-
-    let locked = std::sync::Arc::new(AtomicBool::new(false));
-    let done = std::sync::Arc::new(AtomicBool::new(false));
-    let locked_bg = std::sync::Arc::clone(&locked);
-    let done_bg = std::sync::Arc::clone(&done);
-
-    // Hold `state_lock` via `with_expected_mut` on a separate thread until the
-    // main thread finishes calling `with_shared_state` through every surface.
-    let holder = std::thread::spawn(move || {
-        let updated = STORE.with_expected_mut(ExpectedState::Any, |state| {
-            state.value += 1;
-            locked_bg.store(true, Ordering::Release);
-            while !done_bg.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            state.value
-        });
-        assert_eq!(updated, Some(2));
-    });
-
-    while !locked.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
-
-    // Confirm `state_lock` really is held right now.
-    let lock_held = &STORE.slot.meta.state_lock.fallback_lock;
-    assert!(lock_held.load(Ordering::Acquire));
-
-    // All four entrypoints succeed without touching `state_lock`.
-    let bump = |s: &Shared| s.flag.fetch_add(1, Ordering::AcqRel);
-    assert_eq!(STORE.with_shared_state(bump), Some(7));
-    assert_eq!(access.with_shared_state(bump), Some(8));
-    assert_eq!(callback_ctx.with_shared_state(bump), Some(9));
-    assert_eq!(thread_ctx.with_shared_state(bump), Some(10));
-
-    // Confirm `with_shared_state` returns `None` once stop begins even while
-    // `callback_ctx` keeps `active >= 1`.
-    let stop_arg = info.0.arg.addr();
-    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
-    done.store(true, Ordering::Release);
-    holder.join().expect("holder thread finished");
-
-    let stop_thread = std::thread::spawn(move || {
-        let stop_ptr = core::ptr::with_exposed_provenance_mut::<c_void>(stop_arg);
-        // SAFETY: `stop_fun` and `stop_arg` were installed above.
-        unsafe { stop_fun(stop_ptr) };
-    });
-    while STORE.slot.lifecycle.load_phase() == LifecyclePhase::Running {
-        std::thread::yield_now();
-    }
-    let read = |s: &Shared| s.flag.load(Ordering::Relaxed);
-    assert!(callback_ctx.with_shared_state(read).is_none());
-    assert!(thread_ctx.with_shared_state(read).is_none());
-    assert!(STORE.with_shared_state(read).is_none());
-
-    // Dropping `callback_ctx` lets `drain_active()` finish so stop completes.
-    drop(callback_ctx);
-    stop_thread.join().expect("stop thread finished");
-    assert_eq!(STORE.slot.lifecycle.load_phase(), LifecyclePhase::Stopped);
-}
-
-#[test]
-fn shared_state_drops_both_state_and_shared_on_stop_drop_and_rollback() {
-    use crate::{
-        PackageRuntimeState, PackageStart, PackageStopDisposition, SharedPackageRuntimeState,
-    };
-
-    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
-    static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
-
-    struct State;
-    struct Shared;
-    impl Drop for State {
-        fn drop(&mut self) {
-            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    impl Drop for Shared {
-        fn drop(&mut self) {
-            SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    static STORE: PackageStateStore<State> = PackageStateStore::new();
-    impl PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &STORE
-        }
-        fn stop(&mut self) -> PackageStopDisposition {
-            PackageStopDisposition::Drop
-        }
-    }
-    impl SharedPackageRuntimeState for State {
-        type Shared = Shared;
-    }
-
-    // 1. Normal stop with Drop disposition.
-    let mut info = test_lib_info();
-    let started = PackageStart::from_lib_info(&mut info.0)
-        .install_runtime_state_with_shared(State, Shared)
-        .expect("install with shared");
-    assert!(started.finish_start(true));
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 0);
-    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 0);
-
-    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
-    // SAFETY: installed above.
-    unsafe { stop_fun(info.0.arg) };
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
-    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 1);
-    drop(info);
-
-    // 2. Rollback via `finish_start(false)`.
-    let mut info2 = test_lib_info();
-    let started2 = PackageStart::from_lib_info(&mut info2.0)
-        .install_runtime_state_with_shared(State, Shared)
-        .expect("install with shared for rollback");
-    assert!(!started2.finish_start(false));
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 2);
-    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 2);
-}
-
-#[test]
-fn shared_state_retains_both_state_and_shared_on_stop_retain_disposition() {
-    use crate::{
-        PackageRuntimeState, PackageStart, PackageStopDisposition, SharedPackageRuntimeState,
-    };
-
-    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
-    static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
-
-    struct State;
-    struct Shared;
-    impl Drop for State {
-        fn drop(&mut self) {
-            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    impl Drop for Shared {
-        fn drop(&mut self) {
-            SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    static STORE: PackageStateStore<State> = PackageStateStore::new();
-    impl PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &STORE
-        }
-        fn stop(&mut self) -> PackageStopDisposition {
-            PackageStopDisposition::Retain
-        }
-    }
-    impl SharedPackageRuntimeState for State {
-        type Shared = Shared;
-    }
-
-    let mut info = test_lib_info();
-    let started = PackageStart::from_lib_info(&mut info.0)
-        .install_runtime_state_with_shared(State, Shared)
-        .expect("install with shared");
-    assert!(started.finish_start(true));
-    assert!(STORE.with_shared_state(|_| ()).is_some());
-
-    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
-    // SAFETY: installed above.
-    unsafe { stop_fun(info.0.arg) };
-
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 0);
-    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 0);
-    assert!(STORE.with_shared_state(|_| ()).is_none());
-}
-
-#[test]
-fn shared_state_returns_none_when_installed_without_shared_slot() {
-    use crate::{PackageRuntimeState, PackageStart, SharedPackageRuntimeState};
-
-    struct State;
-    struct Shared;
-    static STORE: PackageStateStore<State> = PackageStateStore::new();
-    impl PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &STORE
-        }
-    }
-    impl SharedPackageRuntimeState for State {
-        type Shared = Shared;
-    }
-
-    let mut info = test_lib_info();
-    let started = PackageStart::from_lib_info(&mut info.0)
-        .install_runtime_state(State)
-        .expect("install without shared");
-    assert!(started.finish_start(true));
-    assert!(STORE.with_shared_state(|_| ()).is_none());
-
-    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
-    // SAFETY: installed above.
-    unsafe { stop_fun(info.0.arg) };
-}
-
-#[test]
-fn firmware_runtime_with_shared_layout_and_no_shared_returns_none() {
-    use crate::{PackageRuntimeState, SharedPackageRuntimeState};
-
-    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
-    struct SmallState(#[allow(dead_code)] u64);
-    #[repr(align(32))]
-    struct AlignedShared {
-        tag: core::sync::atomic::AtomicU32,
-    }
-    struct NarrowShared(#[allow(dead_code)] u8);
-    type CombinedSmall = super::FirmwareRuntimePayloadWithShared<SmallState, NarrowShared>;
-    type CombinedAligned = super::FirmwareRuntimePayloadWithShared<SmallState, AlignedShared>;
-    impl Drop for SmallState {
-        fn drop(&mut self) {
-            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    static SMALL_STORE: PackageStateStore<SmallState> = PackageStateStore::new();
-    impl PackageRuntimeState for SmallState {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &SMALL_STORE
-        }
-    }
-    impl SharedPackageRuntimeState for SmallState {
-        type Shared = AlignedShared;
-    }
-
-    assert!(
-        core::mem::offset_of!(CombinedSmall, shared)
-            >= core::mem::size_of::<FirmwareRuntimePayload<SmallState>>()
-    );
-    assert!(
-        core::mem::offset_of!(CombinedAligned, shared)
-            >= core::mem::size_of::<FirmwareRuntimePayload<SmallState>>()
-    );
-
-    let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: tracking allocator is active.
-    let no_shared_hdr_ptr = unsafe {
-        allocate_and_install_firmware_runtime_with::<SmallState>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(SmallState(1));
-            },
-        )
-    }
-    .expect("allocate without shared");
-    // SAFETY: header stays live until freed below.
-    let no_shared_hdr = unsafe { no_shared_hdr_ptr.as_ref() };
-    assert!(no_shared_hdr.lifecycle.finish_start(true));
-    let entry = no_shared_hdr.lifecycle.enter_running().expect("running");
-    let missing =
-        // SAFETY: `entry` keeps payload live and type matches `SmallState`.
-        unsafe { no_shared_hdr.with_shared_ref::<SmallState, _>(|s| s.tag.load(Ordering::Relaxed)) };
-    assert!(missing.is_none());
-    drop(entry);
-    assert!(no_shared_hdr.begin_stop());
-    let taken_no_shared = no_shared_hdr
-        .finish_stop_and_take_payload::<SmallState>()
-        .expect("take payload");
-    // SAFETY: exclusively owned after stop drained.
-    unsafe { drop_and_free_firmware_payload_with(taken_no_shared, tracking_free) };
-    // SAFETY: exclusively owned at cleanup.
-    unsafe { free_test_header(no_shared_hdr_ptr) };
-    assert_eq!(alloc.live_count(), 0);
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
-}
-
-#[test]
-fn firmware_runtime_with_shared_oom_and_lifecycle() {
-    use crate::{PackageRuntimeState, SharedPackageRuntimeState};
-
-    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
-    static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
-
-    struct SmallState(#[allow(dead_code)] u64);
-    #[repr(align(32))]
-    struct AlignedShared {
-        tag: core::sync::atomic::AtomicU32,
-    }
-    impl Drop for SmallState {
-        fn drop(&mut self) {
-            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    impl Drop for AlignedShared {
-        fn drop(&mut self) {
-            SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    static SMALL_STORE: PackageStateStore<SmallState> = PackageStateStore::new();
-    impl PackageRuntimeState for SmallState {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &SMALL_STORE
-        }
-    }
-    impl SharedPackageRuntimeState for SmallState {
-        type Shared = AlignedShared;
-    }
-
-    // 1. Header allocation OOM drops both State and Shared and frees payload.
-    let alloc = TrackingAllocatorGuard::new();
-    alloc.fail_after(1);
-    // SAFETY: tracking allocator is active.
-    let oom = unsafe {
-        super::allocate_and_install_firmware_runtime_with_shared_with::<SmallState>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(SmallState(2));
-            },
-            |slot| {
-                slot.write(AlignedShared {
-                    tag: core::sync::atomic::AtomicU32::new(99),
-                });
-            },
-        )
-    };
-    assert!(oom.is_none());
-    assert_eq!(alloc.live_count(), 0);
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
-    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 1);
-    drop(alloc);
-
-    // 2. Normal split runtime with shared: `with_shared_ref` ignores `state_lock`
-    //    and `finish_stop_and_take_payload_with_shared` drains and drops both.
-    let alloc = TrackingAllocatorGuard::new();
-    // SAFETY: tracking allocator is active.
-    let hdr_ptr = unsafe {
-        super::allocate_and_install_firmware_runtime_with_shared_with::<SmallState>(
-            tracking_malloc,
-            tracking_free,
-            |slot| {
-                slot.write(SmallState(3));
-            },
-            |slot| {
-                slot.write(AlignedShared {
-                    tag: core::sync::atomic::AtomicU32::new(55),
-                });
-            },
-        )
-    }
-    .expect("allocate with shared");
-    // SAFETY: header stays live until freed below.
-    let hdr = unsafe { hdr_ptr.as_ref() };
-    assert!(hdr.lifecycle.enter_running().is_none());
-    assert!(hdr.lifecycle.finish_start(true));
-
-    let entry = hdr.lifecycle.enter_running().expect("running");
-    // SAFETY: `entry` keeps payload live.
-    let base = unsafe { hdr.payload_ref::<SmallState>() }.expect("base payload");
-    let state_guard = base.meta.lock();
-    // SAFETY: `entry` keeps payload live and type matches `SmallState`.
-    let tag = unsafe { hdr.with_shared_ref::<SmallState, _>(|s| s.tag.load(Ordering::Relaxed)) };
-    assert_eq!(tag, Some(55));
-    drop(state_guard);
-    drop(entry);
-
-    assert!(hdr.begin_stop());
-    assert!(hdr.lifecycle.enter_running().is_none());
-    let taken = hdr
-        .finish_stop_and_take_payload_with_shared::<SmallState>()
-        .expect("take payload with shared");
-    // SAFETY: exclusively owned after stop drained.
-    unsafe { super::drop_and_free_aligned_with(taken, tracking_free) };
-    // SAFETY: exclusively owned at cleanup.
-    unsafe { free_test_header(hdr_ptr) };
-    assert_eq!(alloc.live_count(), 0);
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 2);
-    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 2);
-}
-
-#[cfg(feature = "in-place-init")]
-#[test]
-fn shared_state_in_place_init_installs_and_drops_cleanly() {
-    use crate::{PackageRuntimeState, PackageStart, SharedPackageRuntimeState, init_in_place};
-
-    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
-    static SHARED_DROPS: AtomicUsize = AtomicUsize::new(0);
-
-    struct State {
-        value: u32,
-    }
-    struct Shared {
-        counter: core::sync::atomic::AtomicU32,
-    }
-    impl Drop for State {
-        fn drop(&mut self) {
-            STATE_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    impl Drop for Shared {
-        fn drop(&mut self) {
-            SHARED_DROPS.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    static STORE: PackageStateStore<State> = PackageStateStore::new();
-    impl PackageRuntimeState for State {
-        fn runtime_store() -> &'static PackageStateStore<Self> {
-            &STORE
-        }
-    }
-    impl SharedPackageRuntimeState for State {
-        type Shared = Shared;
-    }
-
-    let mut info = test_lib_info();
-    let started = PackageStart::from_lib_info(&mut info.0)
-        .install_runtime_state_with_shared_in_place(
-            init_in_place!(State { value: 12 }),
-            init_in_place!(Shared {
-                counter: core::sync::atomic::AtomicU32::new(77),
-            }),
-        )
-        .expect("in-place install with shared");
-    assert!(STORE.with_shared_state(|_| ()).is_none());
-    assert!(started.finish_start(true));
     assert_eq!(
-        STORE.with_shared_state(|s| s.counter.load(Ordering::Relaxed)),
-        Some(77)
+        prepare_host_slot_install(&info),
+        Err(PackageStartError::ReloadTombstoneLimitReached)
     );
-    assert_eq!(
-        STORE.with_expected(ExpectedState::Any, |s| s.value),
-        Some(12)
+    reset_host_slot_registry_for_test();
+}
+
+#[test]
+fn host_slot_rejects_reinstall_while_the_active_header_is_live() {
+    let _lock = HOST_REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reset_host_slot_registry_for_test();
+    let info = LibInfo {
+        stop_fun: None,
+        arg: core::ptr::null_mut(),
+        base_addr: 0,
+    };
+
+    register_host_runtime_header::<FixturePackage>(
+        &info,
+        NonNull::from(leaked_header(core::ptr::null_mut())),
     );
 
-    let stop_fun = info.0.stop_fun.take().expect("stop_fun");
-    // SAFETY: installed above.
-    unsafe { stop_fun(info.0.arg) };
-    assert_eq!(STATE_DROPS.load(Ordering::Acquire), 1);
-    assert_eq!(SHARED_DROPS.load(Ordering::Acquire), 1);
+    assert_eq!(
+        prepare_host_slot_install(&info),
+        Err(PackageStartError::StateAlreadyInstalled)
+    );
+    reset_host_slot_registry_for_test();
+}
+
+#[test]
+fn host_header_lookup_resolves_only_registered_tombstones_and_active_pointer() {
+    let _lock = HOST_REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reset_host_slot_registry_for_test();
+    let info = LibInfo {
+        stop_fun: None,
+        arg: core::ptr::null_mut(),
+        base_addr: 0,
+    };
+    let header = NonNull::from(leaked_header(core::ptr::null_mut()));
+    register_host_runtime_header::<FixturePackage>(&info, header);
+
+    let foreign = 0_u32;
+    assert!(host_header_for_stop(NonNull::from(&foreign).cast::<c_void>()).is_none());
+    assert!(host_header_for_stop(header.cast::<c_void>()).is_some());
+    assert!(active_host_header().is_some());
+
+    clear_active_host_header(header);
+    assert!(active_host_header().is_none());
+    reset_host_slot_registry_for_test();
 }

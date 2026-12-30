@@ -12,15 +12,51 @@ use super::{
 use refloat_protocol::{BeepReason, FootpadState, StateFlags, StateStatusBits};
 
 /// Float Out Boy ride state as typed package-domain values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
 pub struct FloatOutBoyRideState {
+    #[seqlock(
+        via = u8,
+        encode = FloatOutBoyRunState::id,
+        decode = decode_run_state,
+    )]
     run_state: FloatOutBoyRunState,
+    #[seqlock(
+        via = u8,
+        encode = FloatOutBoyMode::id,
+        decode = decode_mode,
+    )]
     mode: FloatOutBoyMode,
     charging: FloatOutBoyChargingState,
+    #[seqlock(
+        via = u8,
+        encode = FloatOutBoySetpointAdjustment::id,
+        decode = decode_setpoint_adjustment,
+    )]
     setpoint_adjustment: FloatOutBoySetpointAdjustment,
+    #[seqlock(
+        via = u8,
+        encode = FloatOutBoyStopCondition::id,
+        decode = decode_stop_condition,
+    )]
     stop_condition: FloatOutBoyStopCondition,
     wheelslip: FloatOutBoyWheelSlipState,
     darkride: FloatOutBoyDarkRideState,
+}
+
+fn decode_run_state(raw: u8) -> FloatOutBoyRunState {
+    FloatOutBoyRunState::from_wire_id(raw).unwrap_or(FloatOutBoyRunState::Disabled)
+}
+
+fn decode_mode(raw: u8) -> FloatOutBoyMode {
+    FloatOutBoyMode::from_wire_id(raw).unwrap_or(FloatOutBoyMode::Normal)
+}
+
+fn decode_setpoint_adjustment(raw: u8) -> FloatOutBoySetpointAdjustment {
+    FloatOutBoySetpointAdjustment::from_wire_id(raw).unwrap_or(FloatOutBoySetpointAdjustment::None)
+}
+
+fn decode_stop_condition(raw: u8) -> FloatOutBoyStopCondition {
+    FloatOutBoyStopCondition::from_wire_id(raw).unwrap_or(FloatOutBoyStopCondition::None)
 }
 
 impl Default for FloatOutBoyRideState {
