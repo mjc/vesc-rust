@@ -60,6 +60,18 @@ impl Default for FloatOutBoyBeeper {
 }
 
 impl FloatOutBoyBeeper {
+    pub(crate) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(FloatOutBoyBeeper {
+            zeroed { now: vescpkg_rs::pin_init::zeroed() },
+            state: if crate::config::FLOAT_OUT_BOY_DEFAULT_CONFIG[248] != 0 {
+                BeeperState::Idle
+            } else {
+                BeeperState::Disabled
+            },
+            pending_level: None,
+        })
+    }
+
     pub(crate) const fn new(enabled: bool) -> Self {
         Self {
             state: if enabled {

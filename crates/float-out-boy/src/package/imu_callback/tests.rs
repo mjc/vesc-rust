@@ -281,12 +281,12 @@ fn publish_outputs_skips_rejected_samples() {
         parking_brake_active: true,
         ..ImuToMainTelemetry::default()
     };
-    imu.publish_outputs(&shared, false, SystemInstant::from_ticks(10), rejected);
+    imu.telemetry_buf = rejected;
     let after_reject = shared.imu_to_main.try_read().unwrap();
     assert_eq!(after_reject.sample_seq, 0);
     assert!(!after_reject.parking_brake_active);
 
-    imu.publish_outputs(&shared, true, SystemInstant::from_ticks(11), rejected);
+    imu.publish_outputs(&shared, SystemInstant::from_ticks(11));
     let after_accept = shared.imu_to_main.try_read().unwrap();
     assert_eq!(after_accept.sample_seq, 7);
     assert_f32_eq!(after_accept.pitch.as_degrees(), 88.0);

@@ -84,14 +84,3 @@ pub(crate) struct LoopState {
     pub(crate) pid: PidState,
     pub(crate) softstart_pid_limit: MotorCurrent,
 }
-
-/// Result of one Float Out Boy RUNNING balance-current step before motor-frame
-/// sign selection and output EMA filtering.
-///
-/// Source map: `target_current` corresponds to the clamped `new_current` at
-/// `third_party/float-out-boy/src/main.c:941-942`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct LoopOutput {
-    pub(crate) state: LoopState,
-    pub(crate) target_current: MotorCurrent,
-}

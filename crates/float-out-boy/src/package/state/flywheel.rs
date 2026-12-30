@@ -54,6 +54,16 @@ pub(super) struct FloatOutBoyFlywheelRuntime {
 }
 
 impl FloatOutBoyFlywheelRuntime {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(FloatOutBoyFlywheelRuntime {
+            zeroed {
+                abort: vescpkg_rs::pin_init::zeroed(),
+            },
+            offsets: FloatOutBoyFlywheelOffsets::default(),
+            active: None,
+        })
+    }
+
     pub(super) const fn offsets(self) -> FloatOutBoyFlywheelOffsets {
         self.offsets
     }

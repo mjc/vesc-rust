@@ -16,7 +16,6 @@ pub(crate) const CONFIG_SEQLOCK_WORDS: usize = 71;
 const _: () = assert!(CONFIG_SEQLOCK_WORDS == FLOAT_OUT_BOY_CONFIG_LEN.div_ceil(4));
 
 /// Fill a default active config buffer with default config bytes.
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG_SEQLOCK_WORDS>) {
     dst.pack_from(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
 }
@@ -27,7 +26,6 @@ pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG
 /// `third_party/float-out-boy/src/main.c:2334-2396` and registered at `:2455`.
 pub struct FloatOutBoyCustomConfig;
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn validate_pending_config_bytes(bytes: &[u8], mode: crate::protocol::FloatOutBoyMode) -> bool {
     validate_custom_config_candidate(bytes, mode).is_some()
 }
@@ -42,7 +40,6 @@ fn clear_packed_byte(words: &mut [u32], offset: usize) {
     }
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn stage_pending_config(
     bytes: &[u8],
     mode: crate::protocol::FloatOutBoyMode,

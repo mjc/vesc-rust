@@ -21,11 +21,12 @@ pub(super) struct MotorKinematicsTracker {
 const _: [(); 916] = [(); core::mem::size_of::<MotorKinematicsTracker>()];
 
 impl MotorKinematicsTracker {
-    pub(super) fn default_in_place()
-    -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
-        vescpkg_rs::init_in_place!(MotorKinematicsTracker {
-            motion: vescpkg_rs::MotorKinematics::default_in_place(),
-            smoothing: 0.0,
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(MotorKinematicsTracker {
+            zeroed {
+                motion: vescpkg_rs::MotorKinematics::default_in_place(),
+                smoothing: vescpkg_rs::pin_init::zeroed(),
+            }
         })
     }
 

@@ -130,6 +130,29 @@ pub(in crate::package) struct MainToImuFast {
 }
 
 impl MainToImuFast {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(MainToImuFast {
+            zeroed {
+                setpoint_board: vescpkg_rs::pin_init::zeroed(),
+                setpoint_brake_tilt: vescpkg_rs::pin_init::zeroed(),
+                motor_current: vescpkg_rs::pin_init::zeroed(),
+                vehicle_speed: vescpkg_rs::pin_init::zeroed(),
+                smoothed_motor_erpm: vescpkg_rs::pin_init::zeroed(),
+                traction_control: vescpkg_rs::pin_init::zeroed(),
+            },
+            cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            brake_current: DEFAULT_BRAKE_CURRENT,
+            electrical_speed: ElectricalSpeed::default(),
+            motor_current_limits: DirectionalCurrentLimits::default(),
+            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
+            move_target: None,
+            ride_state: FloatOutBoyRideState::default(),
+            parking_brake_mode: DEFAULT_PARKING_BRAKE_MODE,
+        })
+    }
+
+    #[cfg(test)]
     fn empty_staging() -> Self {
         Self {
             cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
@@ -148,6 +171,28 @@ impl MainToImuFast {
             parking_brake_mode: ParkingBrakeMode::default(),
             traction_control: false,
         }
+    }
+
+    fn empty_staging_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(MainToImuFast {
+            zeroed {
+                brake_current: vescpkg_rs::pin_init::zeroed(),
+                setpoint_board: vescpkg_rs::pin_init::zeroed(),
+                setpoint_brake_tilt: vescpkg_rs::pin_init::zeroed(),
+                electrical_speed: vescpkg_rs::pin_init::zeroed(),
+                motor_current: vescpkg_rs::pin_init::zeroed(),
+                vehicle_speed: vescpkg_rs::pin_init::zeroed(),
+                smoothed_motor_erpm: vescpkg_rs::pin_init::zeroed(),
+                traction_control: vescpkg_rs::pin_init::zeroed(),
+            },
+            cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            motor_current_limits: DirectionalCurrentLimits::default(),
+            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
+            move_target: None,
+            ride_state: FloatOutBoyRideState::default(),
+            parking_brake_mode: ParkingBrakeMode::default(),
+        })
     }
 }
 
@@ -229,6 +274,28 @@ impl Default for MainToImuEventsPayload {
     }
 }
 
+impl MainToImuEventsPayload {
+    pub(in crate::package) fn default_in_place()
+    -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(MainToImuEventsPayload {
+            zeroed {
+                balance_reset_epoch: vescpkg_rs::pin_init::zeroed(),
+                filter_init_epoch: vescpkg_rs::pin_init::zeroed(),
+                tone_seq: vescpkg_rs::pin_init::zeroed(),
+                imu_rate_epoch: vescpkg_rs::pin_init::zeroed(),
+                imu_check_epoch: vescpkg_rs::pin_init::zeroed(),
+            },
+            filter_init_orientation: BalanceFilter::default().orientation(),
+            tone_cmd: ImuToneCommand::none(),
+            imu_rate_update: ImuRateUpdate::Recalibrate,
+            configured_imu_rate: SampleRate::from_hertz(0.0),
+            imu_rate_now: SystemInstant::from_ticks(0),
+            imu_check_state: ImuCheckState::Stopped,
+            imu_check_now: SystemInstant::from_ticks(0),
+        })
+    }
+}
+
 /// Complete telemetry snapshot published from the 1 kHz IMU callback to Main/AppData.
 #[derive(Debug, Clone, Copy, Default, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct ImuToMainTelemetry {
@@ -246,6 +313,29 @@ pub(in crate::package) struct ImuToMainTelemetry {
     pub(in crate::package) parking_brake_active: bool,
     pub(in crate::package) sample_seq: u32,
     pub(in crate::package) applied_balance_reset_epoch: u32,
+}
+
+impl ImuToMainTelemetry {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(ImuToMainTelemetry {
+            zeroed {
+                balance_current: vescpkg_rs::pin_init::zeroed(),
+                booster_torque: vescpkg_rs::pin_init::zeroed(),
+                balance_pitch: vescpkg_rs::pin_init::zeroed(),
+                roll: vescpkg_rs::pin_init::zeroed(),
+                pitch: vescpkg_rs::pin_init::zeroed(),
+                imu_elapsed: vescpkg_rs::pin_init::zeroed(),
+                imu_frequency: vescpkg_rs::pin_init::zeroed(),
+                imu_filter_frequency: vescpkg_rs::pin_init::zeroed(),
+                latency_excess_ms: vescpkg_rs::pin_init::zeroed(),
+                last_sample_ticks: vescpkg_rs::pin_init::zeroed(),
+                brake_timer_ticks: vescpkg_rs::pin_init::zeroed(),
+                parking_brake_active: vescpkg_rs::pin_init::zeroed(),
+                sample_seq: vescpkg_rs::pin_init::zeroed(),
+                applied_balance_reset_epoch: vescpkg_rs::pin_init::zeroed(),
+            }
+        })
+    }
 }
 
 /// Complete control snapshot cached inside [`ImuCore`].
@@ -298,13 +388,23 @@ fn default_balance_filter() -> BalanceFilter {
 
 impl ImuCore {
     pub(in crate::package) fn default_in_place()
-    -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
-        vescpkg_rs::init_in_place!(ImuCore {
+    -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(ImuCore {
+            zeroed {
+                softstart_pid_limit: vescpkg_rs::pin_init::zeroed(),
+                balance_current: vescpkg_rs::pin_init::zeroed(),
+                booster_torque: vescpkg_rs::pin_init::zeroed(),
+                move_integral: vescpkg_rs::pin_init::zeroed(),
+                last_balance_reset_epoch: vescpkg_rs::pin_init::zeroed(),
+                last_filter_init_epoch: vescpkg_rs::pin_init::zeroed(),
+                last_tone_seq: vescpkg_rs::pin_init::zeroed(),
+                last_imu_rate_epoch: vescpkg_rs::pin_init::zeroed(),
+                last_imu_check_epoch: vescpkg_rs::pin_init::zeroed(),
+                sample_seq: vescpkg_rs::pin_init::zeroed(),
+                last_sample_ticks: vescpkg_rs::pin_init::zeroed(),
+            },
             balance_filter: default_balance_filter(),
             pid: PidState::default(),
-            softstart_pid_limit: MotorCurrent::ZERO,
-            balance_current: MotorCurrent::ZERO,
-            booster_torque: MotorTorque::ZERO,
             motor_control: MotorControl::default(),
             latency_tracker: LatencyTracker::new(),
             imu_frequency: FrequencyTracker::new(
@@ -313,19 +413,11 @@ impl ImuCore {
                 TRACKING_POLICY,
             ),
             balance_filter_accel_smoothing: default_balance_filter_accel_smoothing(),
-            move_integral: MotorTorque::ZERO,
             last_control: vescpkg_rs::init_in_place!(MainToImuControl {
-                fast: MainToImuFast::default(),
+                fast: MainToImuFast::default_in_place(),
                 cfg: MainToImuConfigPayload::default(),
-                events: MainToImuEventsPayload::default(),
+                events: MainToImuEventsPayload::default_in_place(),
             }),
-            last_balance_reset_epoch: 0,
-            last_filter_init_epoch: 0,
-            last_tone_seq: 0,
-            last_imu_rate_epoch: 0,
-            last_imu_check_epoch: 0,
-            sample_seq: 0,
-            last_sample_ticks: SystemInstant::from_ticks(0),
         })
     }
 
@@ -453,27 +545,49 @@ impl ImuCore {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn handle_callback_sample(
+    pub(in crate::package) fn handle_callback_sample_into(
         &mut self,
         sample: ImuReadSample,
         imu_ready: bool,
         (pitch, roll): (Angle, Angle),
         sampled_at: HighResInstant,
-        clock: FirmwareClock,
-        motor: FirmwareMotorOutput,
-    ) -> (bool, SystemInstant, ImuToMainTelemetry) {
+        (clock, motor): (FirmwareClock, FirmwareMotorOutput),
+        out: &mut ImuToMainTelemetry,
+    ) -> Option<SystemInstant> {
         let entered_at = clock.high_res_now();
         let now = clock.now();
         let age = clock.high_res_elapsed_since(sampled_at);
         self.latency_tracker
             .update(imu_ready, entered_at, sample.period());
         if super::state::FloatOutBoyPackageState::accept_imu_callback_sample(age) {
-            let frame = self.run_control_sample_cached(sample, pitch, roll, motor, now);
-            (true, now, frame)
+            self.run_control_sample_cached(sample, pitch, roll, motor, now, out);
+            Some(now)
         } else {
-            let frame = self.telemetry_snapshot(self.balance_filter.pitch(), roll, pitch);
-            (false, now, frame)
+            *out = self.telemetry_snapshot(self.balance_filter.pitch(), roll, pitch);
+            None
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::package) fn handle_callback_sample(
+        &mut self,
+        sample: ImuReadSample,
+        imu_ready: bool,
+        attitude: (Angle, Angle),
+        sampled_at: HighResInstant,
+        clock: FirmwareClock,
+        motor: FirmwareMotorOutput,
+    ) -> (bool, SystemInstant, ImuToMainTelemetry) {
+        let mut frame = ImuToMainTelemetry::default();
+        let now = self.handle_callback_sample_into(
+            sample,
+            imu_ready,
+            attitude,
+            sampled_at,
+            (clock, motor),
+            &mut frame,
+        );
+        (now.is_some(), now.unwrap_or_else(|| clock.now()), frame)
     }
 
     pub(in crate::package) fn run_control_sample_cached(
@@ -483,7 +597,8 @@ impl ImuCore {
         imu_roll: Angle,
         motor: FirmwareMotorOutput,
         now: SystemInstant,
-    ) -> ImuToMainTelemetry {
+        out: &mut ImuToMainTelemetry,
+    ) {
         let fast = &self.last_control.fast;
         let cfg = &self.last_control.cfg;
         self.last_sample_ticks = now;
@@ -506,15 +621,15 @@ impl ImuCore {
             let angular_rate = sample.angular_rate();
             let darkride = ride_state.darkride();
             let elapsed = sample.period();
-            let balance_loop = LoopState {
+            let mut balance_loop = LoopState {
                 balance_current: self.balance_current,
                 booster_torque: self.booster_torque,
                 pid: self.pid,
                 softstart_pid_limit: self.softstart_pid_limit,
             };
-            let output = balance_loop.advance_balance_loop_elapsed(
-                cfg.active_balance_loop_config,
-                LoopInput {
+            let target_current = balance_loop.advance_balance_loop_elapsed(
+                &cfg.active_balance_loop_config,
+                &LoopInput {
                     setpoint: fast.setpoint_board,
                     brake_tilt_setpoint: fast.setpoint_brake_tilt,
                     balance_pitch,
@@ -532,17 +647,16 @@ impl ImuCore {
                 },
                 elapsed,
             );
-            let mut balance = output.state;
             if fast.traction_control {
-                balance.balance_current = MotorCurrent::ZERO;
+                balance_loop.balance_current = MotorCurrent::ZERO;
             } else {
-                balance.smooth_current(darkride.apply_sign(output.target_current), elapsed);
+                balance_loop.smooth_current(darkride.apply_sign(target_current), elapsed);
             }
-            self.balance_current = balance.balance_current;
-            self.booster_torque = balance.booster_torque;
-            self.pid = balance.pid;
-            self.softstart_pid_limit = balance.softstart_pid_limit;
-            Some(balance.balance_current)
+            self.balance_current = balance_loop.balance_current;
+            self.booster_torque = balance_loop.booster_torque;
+            self.pid = balance_loop.pid;
+            self.softstart_pid_limit = balance_loop.softstart_pid_limit;
+            Some(balance_loop.balance_current)
         } else if ride_state.run_state() == FloatOutBoyRunState::Ready {
             request_ready_current(
                 fast.move_target,
@@ -568,7 +682,7 @@ impl ImuCore {
             now,
         );
 
-        self.telemetry_snapshot(balance_pitch, roll, pitch)
+        *out = self.telemetry_snapshot(balance_pitch, roll, pitch);
     }
 }
 
@@ -576,6 +690,7 @@ pub struct FloatOutBoyImuRead {
     core: ImuCore,
     staging_fast: MainToImuFast,
     staging_events: MainToImuEventsPayload,
+    telemetry_buf: ImuToMainTelemetry,
     last_control_seq: u32,
     last_cfg_ver: vescpkg_rs::SeqlockVersion<ImuCfgTag>,
     last_events_ver: vescpkg_rs::SeqlockVersion<ImuEventsTag>,
@@ -586,11 +701,14 @@ pub struct FloatOutBoyImuRead {
 impl FloatOutBoyImuRead {
     pub(in crate::package) fn init_in_place(
         perms: ImuChannelPerms,
-    ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
-        vescpkg_rs::init_in_place!(FloatOutBoyImuRead {
-            core: ImuCore::default_in_place(),
-            staging_fast: MainToImuFast::empty_staging(),
-            staging_events: MainToImuEventsPayload::default(),
+    ) -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(FloatOutBoyImuRead {
+            zeroed {
+                core: ImuCore::default_in_place(),
+                staging_fast: MainToImuFast::empty_staging_in_place(),
+                staging_events: MainToImuEventsPayload::default_in_place(),
+                telemetry_buf: ImuToMainTelemetry::default_in_place(),
+            },
             last_control_seq: u32::MAX,
             last_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             last_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
@@ -605,6 +723,7 @@ impl FloatOutBoyImuRead {
             core: ImuCore::new(),
             staging_fast: MainToImuFast::empty_staging(),
             staging_events: MainToImuEventsPayload::default(),
+            telemetry_buf: ImuToMainTelemetry::default(),
             last_control_seq: u32::MAX,
             last_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             last_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
@@ -679,21 +798,14 @@ impl FloatOutBoyImuRead {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn publish_outputs(
-        &mut self,
-        shared: &FloatOutBoyShared,
-        accepted: bool,
-        now: SystemInstant,
-        frame: ImuToMainTelemetry,
-    ) {
-        if !accepted {
-            return;
-        }
-        shared.imu_to_main.write_ref(&mut self.imu_tx, &frame);
+    fn publish_outputs(&mut self, shared: &FloatOutBoyShared, now: SystemInstant) {
+        shared
+            .imu_to_main
+            .write_ref(&mut self.imu_tx, &self.telemetry_buf);
         if shared.recorder_active.is_set() {
             let _ = shared.recorder_queue.push(
                 &mut self.recorder_tx,
-                RecorderSampleFrame::from_imu(now, frame),
+                RecorderSampleFrame::from_imu(now, self.telemetry_buf),
             );
         }
     }
@@ -725,11 +837,18 @@ impl vescpkg_rs::ImuReadHandler<FloatOutBoyShared> for FloatOutBoyImuRead {
             return;
         };
 
-        let (accepted, now, frame) = self
-            .core
-            .handle_callback_sample(sample, imu_ready, attitude, sampled_at, clock, motor);
+        let now = self.core.handle_callback_sample_into(
+            sample,
+            imu_ready,
+            attitude,
+            sampled_at,
+            (clock, motor),
+            &mut self.telemetry_buf,
+        );
 
-        self.publish_outputs(shared, accepted, now, frame);
+        if let Some(now) = now {
+            self.publish_outputs(shared, now);
+        }
     }
 }
 

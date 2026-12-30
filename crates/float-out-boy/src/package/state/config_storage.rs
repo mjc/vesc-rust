@@ -44,24 +44,38 @@ pub(in crate::package) enum ModeCommandOutcome {
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub(super) struct ParkedConfigPersistence {
-    save: Option<FloatOutBoyConfigImage>,
+    save: FloatOutBoyConfigImage,
+    has_save: bool,
     retry_after: Option<SystemInstant>,
     restore: Option<RestoreKind>,
     lock: Option<bool>,
 }
 
 impl ParkedConfigPersistence {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(ParkedConfigPersistence {
+            zeroed {},
+            save: FloatOutBoyConfigImage::defaults(),
+            has_save: false,
+            retry_after: None,
+            restore: None,
+            lock: None,
+        })
+    }
+
     pub(super) fn retry_failed(&mut self) {
         self.retry_after = None;
     }
 
     pub(super) fn request_save(&mut self, image: &FloatOutBoyConfigImage) {
-        self.save = Some(*image);
+        self.save = *image;
+        self.has_save = true;
         self.retry_after = None;
     }
 
     pub(super) fn supersede(&mut self) {
-        self.save = None;
+        self.save = FloatOutBoyConfigImage::defaults();
+        self.has_save = false;
         self.retry_after = None;
     }
 
@@ -82,12 +96,15 @@ impl ParkedConfigPersistence {
     }
 
     pub(super) const fn can_flush(&self, parked: bool) -> bool {
-        parked && self.save.is_some() && self.retry_after.is_none()
+        parked && self.has_save && self.retry_after.is_none()
     }
 
     pub(super) fn take_ready_save(&mut self, parked: bool) -> Option<FloatOutBoyConfigImage> {
         if self.can_flush(parked) {
-            self.save.take()
+            self.has_save = false;
+            let image = self.save;
+            self.save = FloatOutBoyConfigImage::defaults();
+            Some(image)
         } else {
             None
         }
@@ -98,8 +115,9 @@ impl ParkedConfigPersistence {
         image: &FloatOutBoyConfigImage,
         now: SystemInstant,
     ) {
-        if self.save.is_none() {
-            self.save = Some(*image);
+        if !self.has_save {
+            self.save = *image;
+            self.has_save = true;
         }
         self.retry_after = Some(now);
     }
@@ -543,7 +561,6 @@ impl FloatOutBoyPackageState {
         self.alert_after_configure();
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn execute_queued_config_restore(
         &mut self,
         io: &FirmwareEffects,

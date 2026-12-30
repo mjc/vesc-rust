@@ -29,7 +29,6 @@ struct RealtimeDataTailWire {
     firmware_fault_code: u8,
 }
 
-#[inline(never)]
 /// Encode FOB's legacy 72-byte realtime response directly into `out`.
 ///
 /// # Errors
@@ -94,17 +93,28 @@ pub fn encode_float_out_boy_get_realtime_data_response_into(
     Ok(writer.written())
 }
 
-#[inline(never)]
 /// Encode FOB's command-31 realtime response directly into `out`.
 ///
 /// # Errors
 ///
 /// Returns [`CursorError`] when `out` cannot hold the encoded response.
+#[cfg(test)]
+#[inline]
 pub fn encode_float_out_boy_realtime_data_response_into(
     payloads: &RideData,
     header: FloatOutBoyRealtimeDataHeader,
     tail: FloatOutBoyRealtimeTail,
     live: FloatOutBoyRealtimeLiveValues,
+    out: &mut [u8],
+) -> Result<usize, CursorError> {
+    encode_float_out_boy_realtime_data_response_ref_into(payloads, header, tail, &live, out)
+}
+
+pub(crate) fn encode_float_out_boy_realtime_data_response_ref_into(
+    payloads: &RideData,
+    header: FloatOutBoyRealtimeDataHeader,
+    tail: FloatOutBoyRealtimeTail,
+    live: &FloatOutBoyRealtimeLiveValues,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
     let mut writer = BeWriter::new(out);
@@ -130,11 +140,11 @@ pub fn encode_float_out_boy_realtime_data_response_into(
     )?;
 
     for item in FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
-        writer.write_float16_auto(realtime_value(payloads, item, live))?;
+        writer.write_float16_auto(realtime_value(payloads, item, *live))?;
     }
     if running {
         for item in FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS {
-            writer.write_float16_auto(realtime_value(payloads, item, live))?;
+            writer.write_float16_auto(realtime_value(payloads, item, *live))?;
         }
     }
     if charging {

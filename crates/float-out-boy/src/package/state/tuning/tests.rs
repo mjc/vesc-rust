@@ -2,14 +2,14 @@ use super::{
     FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET,
     edit_booster_tune, edit_full_res_runtime_tune,
 };
-use crate::config::FloatOutBoyConfigImage;
+use crate::config::FloatOutBoyConfig;
 use vescpkg_rs::{Angle, Current, MotorCurrent};
 
 #[test]
 fn booster_tune_decodes_both_nibble_endpoints() {
-    let mut config = FloatOutBoyConfigImage::defaults();
+    let mut config = FloatOutBoyConfig::defaults();
     for (byte, degrees, amps) in [(0, 5.0, 0.0), (255, 20.0, 38.0)] {
-        assert!(edit_booster_tune(&mut config.editor(), &[byte; 4]));
+        assert!(edit_booster_tune(&mut config, &[byte; 4]));
         let balance = config.balance();
         assert_eq!(balance.booster_angle(), Angle::from_degrees(degrees));
         assert_eq!(
@@ -39,8 +39,8 @@ fn full_res_runtime_tune_applies_and_clamps_values() {
     words[18] = 0; // Turn tilt boost end: min 100.
     words[19] = 0; // Yaw aggregate: min 50.
     let payload = full_res_payload(words);
-    let mut config = FloatOutBoyConfigImage::defaults();
-    edit_full_res_runtime_tune(&mut config.editor(), &payload);
+    let mut config = FloatOutBoyConfig::defaults();
+    edit_full_res_runtime_tune(&mut config, &payload);
     let balance = config.balance();
     assert_f32_eq!(balance.kp().effective_amps_per_degree(), 60.0);
     assert_f32_eq!(
@@ -71,8 +71,8 @@ fn full_res_tune_decodes_signed_big_endian_turn_tilt_before_clamping() {
     ] {
         let mut words = [0; 34];
         words[14] = u16::from_be_bytes(raw.to_be_bytes());
-        let mut config = FloatOutBoyConfigImage::defaults();
-        edit_full_res_runtime_tune(&mut config.editor(), &full_res_payload(words));
+        let mut config = FloatOutBoyConfig::defaults();
+        edit_full_res_runtime_tune(&mut config, &full_res_payload(words));
         assert_f32_eq!(config.balance().turn_tilt_strength().value(), expected);
     }
 }
@@ -81,9 +81,9 @@ fn full_res_tune_decodes_signed_big_endian_turn_tilt_before_clamping() {
 fn full_res_runtime_tune_ignores_incomplete_override_block() {
     let mut payload = vec![0; FULL_RES_RUNTIME_TUNE_LEN - 1];
     payload[FULL_RES_RUNTIME_TUNE_OFFSET..].fill(0xff);
-    let mut config = FloatOutBoyConfigImage::defaults();
-    edit_full_res_runtime_tune(&mut config.editor(), &payload);
-    assert_eq!(config, FloatOutBoyConfigImage::defaults());
+    let mut config = FloatOutBoyConfig::defaults();
+    edit_full_res_runtime_tune(&mut config, &payload);
+    assert_eq!(config.to_image(), FloatOutBoyConfig::defaults().to_image());
 }
 
 #[test]

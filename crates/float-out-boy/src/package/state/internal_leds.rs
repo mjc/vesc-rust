@@ -68,6 +68,18 @@ pub(in crate::package) struct InternalLedFrameSnapshot {
 }
 
 impl InternalLedSharedState {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(InternalLedSharedState {
+            zeroed {
+                driver_uses_b6: vescpkg_rs::pin_init::zeroed(),
+            },
+            pending_confirmation: None,
+            confirmation_cooldown: ConfirmationCooldown::Ready,
+            pending_update: PendingLedUpdate::None,
+            operational: None,
+        })
+    }
+
     pub(super) const fn operational_is_some(&self) -> bool {
         self.operational.is_some()
     }
@@ -132,11 +144,12 @@ impl FloatOutBoyInternalLedOwner {
         Self::default()
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn default_in_place()
-    -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
-        vescpkg_rs::init_in_place!(FloatOutBoyInternalLedOwner {
-            renderer: FloatOutBoyLedRenderer::default_in_place(),
+    -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(FloatOutBoyInternalLedOwner {
+            zeroed {
+                renderer: FloatOutBoyLedRenderer::default_in_place(),
+            },
             config: FloatOutBoyLedsConfig::default(),
             driver: None,
         })
@@ -168,8 +181,8 @@ impl FloatOutBoyInternalLedOwner {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn configure_in_place(
         &mut self,
-        hardware: FloatOutBoyHardwareLedsConfig,
-        config: FloatOutBoyLedsConfig,
+        hardware: &FloatOutBoyHardwareLedsConfig,
+        config: &FloatOutBoyLedsConfig,
     ) {
         if !hardware.mode.uses_internal_leds() {
             self.driver = None;
@@ -177,13 +190,13 @@ impl FloatOutBoyInternalLedOwner {
         }
         let driver = self
             .driver
-            .insert(FloatOutBoyInternalLedDriver::new(hardware));
+            .insert(FloatOutBoyInternalLedDriver::new(*hardware));
         if !driver.open() {
             self.driver = None;
             return;
         }
-        self.renderer.reset(hardware, config, 0.0);
-        self.config = config;
+        self.renderer.reset(*hardware, *config, 0.0);
+        self.config = *config;
     }
 
     pub(in crate::package) fn needs_frame_for(&self, command: &LedCommand) -> bool {
@@ -207,7 +220,7 @@ impl FloatOutBoyInternalLedOwner {
         current_time: f32,
         paint: impl FnOnce(&FloatOutBoyLedRenderer),
     ) -> InternalLedStepOutcome {
-        let retry_refresh = match snapshot.command {
+        let retry_refresh = match &snapshot.command {
             LedCommand::Replace { configuration } => {
                 let closed = self.close_driver();
                 if closed && let Some((hardware, config)) = configuration {
@@ -219,8 +232,8 @@ impl FloatOutBoyInternalLedOwner {
         };
 
         if !retry_refresh && let Some(driver) = self.driver.as_mut() {
-            if let LedCommand::UpdateConfig(config) = snapshot.command {
-                self.config = config;
+            if let LedCommand::UpdateConfig(config) = &snapshot.command {
+                self.config = *config;
             }
             if let Some(timestamp) = snapshot.confirmation {
                 self.renderer
@@ -274,7 +287,7 @@ impl FloatOutBoyInternalLedOwner {
         hardware: FloatOutBoyHardwareLedsConfig,
         config: FloatOutBoyLedsConfig,
     ) {
-        self.configure_in_place(hardware, config);
+        self.configure_in_place(&hardware, &config);
     }
 
     #[cfg(test)]
@@ -420,7 +433,6 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn prepare_aux_led_state(
         &mut self,
         system_time_ticks: Option<SystemInstant>,

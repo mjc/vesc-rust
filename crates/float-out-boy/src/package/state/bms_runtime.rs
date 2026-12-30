@@ -39,6 +39,17 @@ impl Default for BmsRuntimeState {
 }
 
 impl BmsRuntimeState {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(BmsRuntimeState {
+            zeroed {
+                alert_ticks: vescpkg_rs::pin_init::zeroed(),
+                needs_start_epoch_reset: vescpkg_rs::pin_init::zeroed(),
+            },
+            monitor: BmsMonitor::new(REFLOAT_BMS_POLICY()),
+            config: BmsConfig::Disabled,
+        })
+    }
+
     pub(super) fn record_sample(&mut self, sample: BmsSample) {
         if self.enabled() {
             self.monitor.record_sample(sample);

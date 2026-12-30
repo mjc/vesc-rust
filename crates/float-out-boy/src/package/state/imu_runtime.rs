@@ -140,6 +140,20 @@ impl ControlTick {
     }
 }
 
+fn debounce_fault(
+    active: bool,
+    timer: &mut SystemInstant,
+    delay: TickDuration,
+    now: SystemInstant,
+) -> bool {
+    if active {
+        now.wrapping_duration_since(*timer) > delay
+    } else {
+        *timer = now;
+        false
+    }
+}
+
 fn evaluate_can_engage(
     state: &FloatOutBoyPackageState,
     phase: &ControlTick,
@@ -167,7 +181,6 @@ fn evaluate_can_engage(
     }
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn evaluate_upright_faults(
     state: &mut FloatOutBoyPackageState,
     system_time_ticks: SystemInstant,
@@ -185,23 +198,27 @@ fn evaluate_upright_faults(
     let half_erpm = faults.adc_half_erpm().rpm();
 
     let switch_open = phase.footpad.is_clear() && !flywheel;
-    if switch_open {
-        let switch_faults_disabled = faults.moving_faults_disabled()
-            && motor_erpm > half_erpm * 2.0
-            && roll_abs < MOVING_FAULT_ROLL;
-        if !switch_faults_disabled
-            && (system_time_ticks.wrapping_duration_since(state.faults.switch)
-                > faults.switch_full_delay().saturating_to_ticks()
-                || (motor_erpm.abs() < half_erpm * 6.0
-                    && system_time_ticks.wrapping_duration_since(state.faults.switch)
-                        > faults.switch_half_delay().saturating_to_ticks()))
-        {
-            return Some(FloatOutBoyStateTransition::Stop(
-                FloatOutBoyStopCondition::SwitchFull,
-            ));
-        }
-    } else {
-        state.faults.switch = system_time_ticks;
+    let switch_faults_disabled = faults.moving_faults_disabled()
+        && motor_erpm > half_erpm * 2.0
+        && roll_abs < MOVING_FAULT_ROLL;
+    let switch_full_fault = debounce_fault(
+        switch_open,
+        &mut state.faults.switch,
+        faults.switch_full_delay().saturating_to_ticks(),
+        system_time_ticks,
+    );
+    let switch_half_fault = switch_open
+        && motor_erpm.abs() < half_erpm * 6.0
+        && debounce_fault(
+            true,
+            &mut state.faults.switch,
+            faults.switch_half_delay().saturating_to_ticks(),
+            system_time_ticks,
+        );
+    if !switch_faults_disabled && (switch_full_fault || switch_half_fault) {
+        return Some(FloatOutBoyStateTransition::Stop(
+            FloatOutBoyStopCondition::SwitchFull,
+        ));
     }
 
     if switch_open
@@ -224,16 +241,16 @@ fn evaluate_upright_faults(
         return Some(FloatOutBoyStateTransition::Stop(stop_condition));
     }
 
-    if !faults.dual_switch() && !can_engage && motor_erpm.abs() < half_erpm {
-        if system_time_ticks.wrapping_duration_since(state.faults.switch_half)
-            > faults.switch_half_delay().saturating_to_ticks()
-        {
-            return Some(FloatOutBoyStateTransition::Stop(
-                FloatOutBoyStopCondition::SwitchHalf,
-            ));
-        }
-    } else {
-        state.faults.switch_half = system_time_ticks;
+    let switch_half_fault = debounce_fault(
+        !faults.dual_switch() && !can_engage && motor_erpm.abs() < half_erpm,
+        &mut state.faults.switch_half,
+        faults.switch_half_delay().saturating_to_ticks(),
+        system_time_ticks,
+    );
+    if switch_half_fault {
+        return Some(FloatOutBoyStateTransition::Stop(
+            FloatOutBoyStopCondition::SwitchHalf,
+        ));
     }
 
     // Check flywheel footpad abort ahead of roll faults so releasing the pad
@@ -242,16 +259,15 @@ fn evaluate_upright_faults(
         return Some(FloatOutBoyStateTransition::FlywheelFootpadStop);
     }
 
-    if roll_abs > faults.roll_angle() {
-        if system_time_ticks.wrapping_duration_since(state.faults.angle_roll)
-            > faults.roll_delay().saturating_to_ticks()
-        {
-            return Some(FloatOutBoyStateTransition::Stop(
-                FloatOutBoyStopCondition::Roll,
-            ));
-        }
-    } else {
-        state.faults.angle_roll = system_time_ticks;
+    if debounce_fault(
+        roll_abs > faults.roll_angle(),
+        &mut state.faults.angle_roll,
+        faults.roll_delay().saturating_to_ticks(),
+        system_time_ticks,
+    ) {
+        return Some(FloatOutBoyStateTransition::Stop(
+            FloatOutBoyStopCondition::Roll,
+        ));
     }
     // Preserve Float Out Boy's immediate 100..135 deg upright roll stop even when
     // `roll_angle` is configured below 100 deg; C Refloat (`src/main.c:434-443`)
@@ -265,7 +281,6 @@ fn evaluate_upright_faults(
     None
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn evaluate_running_faults(
     state: &mut FloatOutBoyPackageState,
     system_time_ticks: SystemInstant,
@@ -302,14 +317,13 @@ fn evaluate_running_faults(
     }
 
     let faults = state.config.faults();
-    if pitch_abs > faults.pitch_angle() && remote_setpoint_abs < REMOTE_SETPOINT_FAULT_ANGLE {
-        if system_time_ticks.wrapping_duration_since(state.faults.angle_pitch)
-            > faults.pitch_delay().saturating_to_ticks()
-        {
-            return FloatOutBoyStateTransition::Stop(FloatOutBoyStopCondition::Pitch);
-        }
-    } else {
-        state.faults.angle_pitch = system_time_ticks;
+    if debounce_fault(
+        pitch_abs > faults.pitch_angle() && remote_setpoint_abs < REMOTE_SETPOINT_FAULT_ANGLE,
+        &mut state.faults.angle_pitch,
+        faults.pitch_delay().saturating_to_ticks(),
+        system_time_ticks,
+    ) {
+        return FloatOutBoyStateTransition::Stop(FloatOutBoyStopCondition::Pitch);
     }
 
     FloatOutBoyStateTransition::None
@@ -556,7 +570,6 @@ fn apply_temperature_protection(
     true
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn apply_protective_setpoint(
     state: &FloatOutBoyPackageState,
     telemetry: &MotorRuntimeSnapshot,
@@ -809,7 +822,7 @@ fn advance_running_control(
             .torque_from_current(state.all_data_payloads.filtered_motor_current().current());
         state.ride_modifiers.advance_elapsed(
             &state.config,
-            RideModifierInput {
+            &RideModifierInput {
                 base_setpoint: board_setpoint,
                 remote_setpoint,
                 balance_pitch: phase.balance_pitch,

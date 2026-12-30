@@ -269,8 +269,6 @@ impl LcmState {
     }
 }
 
-// Keep response buffers off the common app-data dispatch frame.
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn encode_light_info_reply(
     enabled: bool,
     brightness: [u8; 3],
@@ -301,7 +299,6 @@ pub(in crate::package) fn encode_light_info_reply(
         .is_ok()
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn encode_device_info_reply(
     name: Option<[u8; MAX_LCM_NAME_LENGTH]>,
     reply: &mut AppDataReply<'_>,
@@ -337,7 +334,6 @@ pub(in crate::package) fn encode_device_info_reply(
         .is_ok()
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn battery(
     shared: &FloatOutBoyShared,
     telemetry: FirmwareMotorTelemetry,

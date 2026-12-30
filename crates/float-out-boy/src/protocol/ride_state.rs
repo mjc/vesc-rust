@@ -69,15 +69,23 @@ const _: () = {
 };
 
 /// Float Out Boy ride state as typed package-domain values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloatOutBoyRideState {
-    run_state: FloatOutBoyRunState,
-    mode: FloatOutBoyMode,
-    charging: FloatOutBoyChargingState,
-    setpoint_adjustment: FloatOutBoySetpointAdjustment,
-    stop_condition: FloatOutBoyStopCondition,
-    wheelslip: FloatOutBoyWheelSlipState,
-    darkride: FloatOutBoyDarkRideState,
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FloatOutBoyRideState(u32);
+
+impl core::fmt::Debug for FloatOutBoyRideState {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("FloatOutBoyRideState")
+            .field("run_state", &self.run_state())
+            .field("mode", &self.mode())
+            .field("charging", &self.charging())
+            .field("setpoint_adjustment", &self.setpoint_adjustment())
+            .field("stop_condition", &self.stop_condition())
+            .field("wheelslip", &self.wheelslip())
+            .field("darkride", &self.darkride())
+            .finish()
+    }
 }
 
 #[inline]
@@ -91,46 +99,74 @@ impl vescpkg_rs::SeqlockField for FloatOutBoyRideState {
 
     #[inline]
     fn new_storage(initial: &Self) -> Self::Storage {
-        vescpkg_rs::sync::new_packed_storage(initial)
+        AtomicU32::new(initial.0)
     }
 
     #[inline]
     fn store_relaxed(storage: &Self::Storage, value: &Self) {
-        vescpkg_rs::sync::store_packed_relaxed(storage, value);
+        storage.store(value.0, core::sync::atomic::Ordering::Relaxed);
     }
 
     #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        vescpkg_rs::sync::load_packed_relaxed(storage)
+        Self(storage.load(core::sync::atomic::Ordering::Relaxed))
     }
 }
 
 impl vescpkg_rs::PackU32 for FloatOutBoyRideState {
     #[inline]
     fn pack_u32(self) -> u32 {
-        self.pack()
+        self.0
     }
 
     #[inline]
     fn unpack_u32(bits: u32) -> Self {
-        Self::unpack(bits)
+        Self::from_packed_sanitized(bits)
     }
 }
 
-fn decode_run_state(raw: u8) -> FloatOutBoyRunState {
-    FloatOutBoyRunState::from_wire_id(raw).unwrap_or(FloatOutBoyRunState::Disabled)
+const fn decode_run_state(raw: u8) -> FloatOutBoyRunState {
+    match raw {
+        1 => FloatOutBoyRunState::Startup,
+        2 => FloatOutBoyRunState::Ready,
+        3 => FloatOutBoyRunState::Running,
+        _ => FloatOutBoyRunState::Disabled,
+    }
 }
 
-fn decode_mode(raw: u8) -> FloatOutBoyMode {
-    FloatOutBoyMode::from_wire_id(raw).unwrap_or(FloatOutBoyMode::Normal)
+const fn decode_mode(raw: u8) -> FloatOutBoyMode {
+    match raw {
+        1 => FloatOutBoyMode::Handtest,
+        2 => FloatOutBoyMode::Flywheel,
+        _ => FloatOutBoyMode::Normal,
+    }
 }
 
-fn decode_setpoint_adjustment(raw: u8) -> FloatOutBoySetpointAdjustment {
-    FloatOutBoySetpointAdjustment::from_wire_id(raw).unwrap_or(FloatOutBoySetpointAdjustment::None)
+const fn decode_setpoint_adjustment(raw: u8) -> FloatOutBoySetpointAdjustment {
+    match raw {
+        1 => FloatOutBoySetpointAdjustment::Centering,
+        2 => FloatOutBoySetpointAdjustment::ReverseStop,
+        5 => FloatOutBoySetpointAdjustment::PushbackSpeed,
+        6 => FloatOutBoySetpointAdjustment::PushbackDuty,
+        7 => FloatOutBoySetpointAdjustment::PushbackError,
+        10 => FloatOutBoySetpointAdjustment::PushbackHighVoltage,
+        11 => FloatOutBoySetpointAdjustment::PushbackLowVoltage,
+        12 => FloatOutBoySetpointAdjustment::PushbackTemperature,
+        _ => FloatOutBoySetpointAdjustment::None,
+    }
 }
 
-fn decode_stop_condition(raw: u8) -> FloatOutBoyStopCondition {
-    FloatOutBoyStopCondition::from_wire_id(raw).unwrap_or(FloatOutBoyStopCondition::None)
+const fn decode_stop_condition(raw: u8) -> FloatOutBoyStopCondition {
+    match raw {
+        1 => FloatOutBoyStopCondition::Pitch,
+        2 => FloatOutBoyStopCondition::Roll,
+        3 => FloatOutBoyStopCondition::SwitchHalf,
+        4 => FloatOutBoyStopCondition::SwitchFull,
+        5 => FloatOutBoyStopCondition::ReverseStop,
+        6 => FloatOutBoyStopCondition::Quickstop,
+        7 => FloatOutBoyStopCondition::ImuTimeout,
+        _ => FloatOutBoyStopCondition::None,
+    }
 }
 
 impl Default for FloatOutBoyRideState {
@@ -145,6 +181,58 @@ impl Default for FloatOutBoyRideState {
 }
 
 impl FloatOutBoyRideState {
+    const fn widen_id(value: u8) -> u32 {
+        u32::from_le_bytes([value, 0, 0, 0])
+    }
+
+    const fn replace_field(bits: u32, shift: u32, mask: u8, value: u8) -> u32 {
+        (bits & !(Self::widen_id(mask) << shift)) | (Self::widen_id(value & mask) << shift)
+    }
+
+    const fn run_state_id(value: FloatOutBoyRunState) -> u8 {
+        match value {
+            FloatOutBoyRunState::Disabled => 0,
+            FloatOutBoyRunState::Startup => 1,
+            FloatOutBoyRunState::Ready => 2,
+            FloatOutBoyRunState::Running => 3,
+        }
+    }
+
+    const fn mode_id(value: FloatOutBoyMode) -> u8 {
+        match value {
+            FloatOutBoyMode::Normal => 0,
+            FloatOutBoyMode::Handtest => 1,
+            FloatOutBoyMode::Flywheel => 2,
+        }
+    }
+
+    const fn adjustment_id(value: FloatOutBoySetpointAdjustment) -> u8 {
+        match value {
+            FloatOutBoySetpointAdjustment::None => 0,
+            FloatOutBoySetpointAdjustment::Centering => 1,
+            FloatOutBoySetpointAdjustment::ReverseStop => 2,
+            FloatOutBoySetpointAdjustment::PushbackSpeed => 5,
+            FloatOutBoySetpointAdjustment::PushbackDuty => 6,
+            FloatOutBoySetpointAdjustment::PushbackError => 7,
+            FloatOutBoySetpointAdjustment::PushbackHighVoltage => 10,
+            FloatOutBoySetpointAdjustment::PushbackLowVoltage => 11,
+            FloatOutBoySetpointAdjustment::PushbackTemperature => 12,
+        }
+    }
+
+    const fn stop_condition_id(value: FloatOutBoyStopCondition) -> u8 {
+        match value {
+            FloatOutBoyStopCondition::None => 0,
+            FloatOutBoyStopCondition::Pitch => 1,
+            FloatOutBoyStopCondition::Roll => 2,
+            FloatOutBoyStopCondition::SwitchHalf => 3,
+            FloatOutBoyStopCondition::SwitchFull => 4,
+            FloatOutBoyStopCondition::ReverseStop => 5,
+            FloatOutBoyStopCondition::Quickstop => 6,
+            FloatOutBoyStopCondition::ImuTimeout => 7,
+        }
+    }
+
     /// Build a Float Out Boy ride state from required enum-shaped state.
     #[must_use]
     pub const fn new(
@@ -153,85 +241,175 @@ impl FloatOutBoyRideState {
         setpoint_adjustment: FloatOutBoySetpointAdjustment,
         stop_condition: FloatOutBoyStopCondition,
     ) -> Self {
-        Self {
-            run_state,
-            mode,
-            charging: FloatOutBoyChargingState::NotCharging,
-            setpoint_adjustment,
-            stop_condition,
-            wheelslip: FloatOutBoyWheelSlipState::None,
-            darkride: FloatOutBoyDarkRideState::Upright,
+        Self(
+            (Self::widen_id(Self::run_state_id(run_state)) << RUN_STATE_SHIFT)
+                | (Self::widen_id(Self::mode_id(mode)) << MODE_SHIFT)
+                | (Self::widen_id(Self::adjustment_id(setpoint_adjustment))
+                    << SETPOINT_ADJUSTMENT_SHIFT)
+                | (Self::widen_id(Self::stop_condition_id(stop_condition)) << STOP_CONDITION_SHIFT),
+        )
+    }
+
+    /// Return this state with the requested top-level run state.
+    #[must_use]
+    pub const fn with_run_state(self, value: FloatOutBoyRunState) -> Self {
+        Self(Self::replace_field(
+            self.0,
+            RUN_STATE_SHIFT,
+            RUN_STATE_MASK,
+            Self::run_state_id(value),
+        ))
+    }
+
+    /// Return this state with the requested wheel-slip state.
+    #[must_use]
+    pub const fn with_wheelslip(self, value: FloatOutBoyWheelSlipState) -> Self {
+        let id = match value {
+            FloatOutBoyWheelSlipState::None => 0,
+            FloatOutBoyWheelSlipState::Detected => 1,
+        };
+        Self(Self::replace_field(
+            self.0,
+            WHEELSLIP_SHIFT,
+            WHEELSLIP_MASK,
+            id,
+        ))
+    }
+
+    /// Return this state with the requested darkride/upside-down state.
+    #[must_use]
+    pub const fn with_darkride(self, value: FloatOutBoyDarkRideState) -> Self {
+        let id = match value {
+            FloatOutBoyDarkRideState::Upright => 0,
+            FloatOutBoyDarkRideState::Active => 1,
+        };
+        Self(Self::replace_field(
+            self.0,
+            DARKRIDE_SHIFT,
+            DARKRIDE_MASK,
+            id,
+        ))
+    }
+
+    /// Return this state with the requested setpoint adjustment.
+    #[must_use]
+    pub const fn with_setpoint_adjustment(self, value: FloatOutBoySetpointAdjustment) -> Self {
+        Self(Self::replace_field(
+            self.0,
+            SETPOINT_ADJUSTMENT_SHIFT,
+            SETPOINT_ADJUSTMENT_MASK,
+            Self::adjustment_id(value),
+        ))
+    }
+
+    /// Return this state with the requested stop condition.
+    #[must_use]
+    pub const fn with_stop_condition(self, value: FloatOutBoyStopCondition) -> Self {
+        Self(Self::replace_field(
+            self.0,
+            STOP_CONDITION_SHIFT,
+            STOP_CONDITION_MASK,
+            Self::stop_condition_id(value),
+        ))
+    }
+
+    /// Return the top-level run state.
+    #[must_use]
+    pub const fn run_state(self) -> FloatOutBoyRunState {
+        decode_run_state(field_u8(self.0, RUN_STATE_SHIFT, RUN_STATE_MASK))
+    }
+
+    /// Return the setpoint adjustment/pushback state.
+    #[must_use]
+    pub const fn setpoint_adjustment(self) -> FloatOutBoySetpointAdjustment {
+        decode_setpoint_adjustment(field_u8(
+            self.0,
+            SETPOINT_ADJUSTMENT_SHIFT,
+            SETPOINT_ADJUSTMENT_MASK,
+        ))
+    }
+
+    /// Return the stop condition.
+    #[must_use]
+    pub const fn stop_condition(self) -> FloatOutBoyStopCondition {
+        decode_stop_condition(field_u8(self.0, STOP_CONDITION_SHIFT, STOP_CONDITION_MASK))
+    }
+
+    /// Return the wheel-slip state.
+    #[must_use]
+    pub const fn wheelslip(self) -> FloatOutBoyWheelSlipState {
+        if field_u8(self.0, WHEELSLIP_SHIFT, WHEELSLIP_MASK) == 1 {
+            FloatOutBoyWheelSlipState::Detected
+        } else {
+            FloatOutBoyWheelSlipState::None
         }
     }
 
-    vescpkg_rs::const_field_builders! {
-        /// Return this state with the requested top-level run state.
-        pub fn with_run_state(run_state: FloatOutBoyRunState) => run_state;
-        /// Return this state with the requested wheel-slip state.
-        pub fn with_wheelslip(wheelslip: FloatOutBoyWheelSlipState) => wheelslip;
-        /// Return this state with the requested darkride/upside-down state.
-        pub fn with_darkride(darkride: FloatOutBoyDarkRideState) => darkride;
-        /// Return this state with the requested setpoint adjustment.
-        pub fn with_setpoint_adjustment(setpoint_adjustment: FloatOutBoySetpointAdjustment) => setpoint_adjustment;
-        /// Return this state with the requested stop condition.
-        pub fn with_stop_condition(stop_condition: FloatOutBoyStopCondition) => stop_condition;
-    }
-
-    vescpkg_rs::const_field_getters! {
-        /// Return the top-level run state.
-        ///
-        /// Mirrors upstream `d->state.state`, read by `set_cfg` at
-        /// `third_party/float-out-boy/src/main.c:2369-2372`.
-        pub fn run_state -> FloatOutBoyRunState = run_state;
-        /// Return the setpoint adjustment/pushback state.
-        pub fn setpoint_adjustment -> FloatOutBoySetpointAdjustment = setpoint_adjustment;
-        /// Return the stop condition.
-        pub fn stop_condition -> FloatOutBoyStopCondition = stop_condition;
-        /// Return the wheel-slip state.
-        pub fn wheelslip -> FloatOutBoyWheelSlipState = wheelslip;
-        /// Return the darkride/upside-down state.
-        pub fn darkride -> FloatOutBoyDarkRideState = darkride;
+    /// Return the darkride/upside-down state.
+    #[must_use]
+    pub const fn darkride(self) -> FloatOutBoyDarkRideState {
+        if field_u8(self.0, DARKRIDE_SHIFT, DARKRIDE_MASK) == 1 {
+            FloatOutBoyDarkRideState::Active
+        } else {
+            FloatOutBoyDarkRideState::Upright
+        }
     }
 
     /// Return this state with the requested runtime mode.
     #[must_use]
-    pub const fn with_mode(mut self, mode: FloatOutBoyMode) -> Self {
-        self.mode = mode;
-        self
+    pub const fn with_mode(self, mode: FloatOutBoyMode) -> Self {
+        Self(Self::replace_field(
+            self.0,
+            MODE_SHIFT,
+            MODE_MASK,
+            Self::mode_id(mode),
+        ))
     }
 
     /// Return this state with the requested charging state.
     #[must_use]
-    pub const fn with_charging(mut self, charging: FloatOutBoyChargingState) -> Self {
-        self.charging = charging;
-        self
+    pub const fn with_charging(self, charging: FloatOutBoyChargingState) -> Self {
+        let id = match charging {
+            FloatOutBoyChargingState::NotCharging => 0,
+            FloatOutBoyChargingState::Charging => 1,
+        };
+        Self(Self::replace_field(
+            self.0,
+            CHARGING_SHIFT,
+            CHARGING_MASK,
+            id,
+        ))
     }
 
     /// Return the runtime mode.
     #[must_use]
     pub const fn mode(self) -> FloatOutBoyMode {
-        self.mode
+        decode_mode(field_u8(self.0, MODE_SHIFT, MODE_MASK))
     }
 
     /// Return the charging state.
     #[must_use]
     pub const fn charging(self) -> FloatOutBoyChargingState {
-        self.charging
+        if field_u8(self.0, CHARGING_SHIFT, CHARGING_MASK) == 1 {
+            FloatOutBoyChargingState::Charging
+        } else {
+            FloatOutBoyChargingState::NotCharging
+        }
     }
 
     /// Return the Refloat packed status bits for this ride state.
     pub(super) const fn state_status_bits(self, fatal_error: bool) -> StateStatusBits {
         let mut status = StateStatusBits::empty();
-        if matches!(self.charging, FloatOutBoyChargingState::Charging) {
+        if matches!(self.charging(), FloatOutBoyChargingState::Charging) {
             status = status.union(StateStatusBits::CHARGING);
         }
         if fatal_error {
             status = status.union(StateStatusBits::FATAL_ERROR);
         }
-        if matches!(self.darkride, FloatOutBoyDarkRideState::Active) {
+        if matches!(self.darkride(), FloatOutBoyDarkRideState::Active) {
             status = status.union(StateStatusBits::DARKRIDE);
         }
-        if matches!(self.wheelslip, FloatOutBoyWheelSlipState::Detected) {
+        if matches!(self.wheelslip(), FloatOutBoyWheelSlipState::Detected) {
             status = status.union(StateStatusBits::WHEELSLIP);
         }
         status
@@ -242,11 +420,11 @@ impl FloatOutBoyRideState {
     pub const fn float_state_compat(self) -> u8 {
         StateFlags {
             mode: self.mode(),
-            run_state: self.run_state,
+            run_state: self.run_state(),
             footpad: FootpadState::None,
             status: self.state_status_bits(false),
-            sat: self.setpoint_adjustment,
-            stop_condition: self.stop_condition,
+            sat: self.setpoint_adjustment(),
+            stop_condition: self.stop_condition(),
             beep_reason: BeepReason::None,
         }
         .to_compat_state()
@@ -256,36 +434,17 @@ impl FloatOutBoyRideState {
     /// Return the Float Out Boy app-data setpoint-adjustment compatibility value.
     #[must_use]
     pub const fn setpoint_adjustment_compat(self) -> u8 {
-        self.setpoint_adjustment.to_compat()
+        self.setpoint_adjustment().to_compat()
     }
 
+    #[cfg(test)]
     #[inline]
     fn pack(self) -> u32 {
-        let charging = match self.charging {
-            FloatOutBoyChargingState::NotCharging => 0_u32,
-            FloatOutBoyChargingState::Charging => 1_u32,
-        };
-        let wheelslip = match self.wheelslip {
-            FloatOutBoyWheelSlipState::None => 0_u32,
-            FloatOutBoyWheelSlipState::Detected => 1_u32,
-        };
-        let darkride = match self.darkride {
-            FloatOutBoyDarkRideState::Upright => 0_u32,
-            FloatOutBoyDarkRideState::Active => 1_u32,
-        };
-        ((u32::from(self.run_state.id()) & u32::from(RUN_STATE_MASK)) << RUN_STATE_SHIFT)
-            | ((u32::from(self.mode.id()) & u32::from(MODE_MASK)) << MODE_SHIFT)
-            | (charging << CHARGING_SHIFT)
-            | ((u32::from(self.setpoint_adjustment.id()) & u32::from(SETPOINT_ADJUSTMENT_MASK))
-                << SETPOINT_ADJUSTMENT_SHIFT)
-            | ((u32::from(self.stop_condition.id()) & u32::from(STOP_CONDITION_MASK))
-                << STOP_CONDITION_SHIFT)
-            | (wheelslip << WHEELSLIP_SHIFT)
-            | (darkride << DARKRIDE_SHIFT)
+        self.0
     }
 
     #[inline]
-    fn unpack(raw: u32) -> Self {
+    const fn from_packed_sanitized(raw: u32) -> Self {
         let charging = match field_u8(raw, CHARGING_SHIFT, CHARGING_MASK) {
             1 => FloatOutBoyChargingState::Charging,
             _ => FloatOutBoyChargingState::NotCharging,
@@ -298,23 +457,25 @@ impl FloatOutBoyRideState {
             1 => FloatOutBoyDarkRideState::Active,
             _ => FloatOutBoyDarkRideState::Upright,
         };
-        Self {
-            run_state: decode_run_state(field_u8(raw, RUN_STATE_SHIFT, RUN_STATE_MASK)),
-            mode: decode_mode(field_u8(raw, MODE_SHIFT, MODE_MASK)),
-            charging,
-            setpoint_adjustment: decode_setpoint_adjustment(field_u8(
+        Self::new(
+            decode_run_state(field_u8(raw, RUN_STATE_SHIFT, RUN_STATE_MASK)),
+            decode_mode(field_u8(raw, MODE_SHIFT, MODE_MASK)),
+            decode_setpoint_adjustment(field_u8(
                 raw,
                 SETPOINT_ADJUSTMENT_SHIFT,
                 SETPOINT_ADJUSTMENT_MASK,
             )),
-            stop_condition: decode_stop_condition(field_u8(
-                raw,
-                STOP_CONDITION_SHIFT,
-                STOP_CONDITION_MASK,
-            )),
-            wheelslip,
-            darkride,
-        }
+            decode_stop_condition(field_u8(raw, STOP_CONDITION_SHIFT, STOP_CONDITION_MASK)),
+        )
+        .with_charging(charging)
+        .with_wheelslip(wheelslip)
+        .with_darkride(darkride)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn unpack(raw: u32) -> Self {
+        Self::from_packed_sanitized(raw)
     }
 }
 

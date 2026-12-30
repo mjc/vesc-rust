@@ -122,6 +122,50 @@ struct LedRuntimeOverrides {
     headlights_enabled: Option<bool>,
 }
 
+impl LedRuntimeOverrides {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(LedRuntimeOverrides {
+            zeroed {},
+            enabled: None,
+            headlights_enabled: None,
+        })
+    }
+}
+
+#[cfg(not(test))]
+impl motor_runtime::MotorConfigSnapshot {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(motor_runtime::MotorConfigSnapshot {
+            zeroed {},
+            duty_max_with_margin: vescpkg_rs::DutyCycleLimit::default(),
+            motor_current_limits: vescpkg_rs::DirectionalCurrentLimits::default(),
+            battery_current_limits: vescpkg_rs::DirectionalCurrentLimits::default(),
+            mosfet_temperature_limit_start: vescpkg_rs::TemperatureLimitStart::default(),
+            motor_temperature_limit_start: vescpkg_rs::TemperatureLimitStart::default(),
+            battery_cell_count: None,
+            motor_torque_constant: None,
+        })
+    }
+}
+
+#[cfg(test)]
+impl motor_runtime::MotorConfigSnapshot {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(motor_runtime::MotorConfigSnapshot {
+            zeroed {
+                initialized: vescpkg_rs::pin_init::zeroed(),
+            },
+            duty_max_with_margin: vescpkg_rs::DutyCycleLimit::default(),
+            motor_current_limits: vescpkg_rs::DirectionalCurrentLimits::default(),
+            battery_current_limits: vescpkg_rs::DirectionalCurrentLimits::default(),
+            mosfet_temperature_limit_start: vescpkg_rs::TemperatureLimitStart::default(),
+            motor_temperature_limit_start: vescpkg_rs::TemperatureLimitStart::default(),
+            battery_cell_count: None,
+            motor_torque_constant: None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KonamiRuntime {
     flywheel: FloatOutBoyKonami,
@@ -139,6 +183,17 @@ impl Default for KonamiRuntime {
     }
 }
 
+impl KonamiRuntime {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(KonamiRuntime {
+            zeroed {},
+            flywheel: FloatOutBoyKonami::flywheel(),
+            headlights_on: FloatOutBoyKonami::headlights_on(),
+            headlights_off: FloatOutBoyKonami::headlights_off(),
+        })
+    }
+}
+
 /// Delay timers gating RUNNING stop conditions and post-stop dirty landings.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FaultTimers {
@@ -149,6 +204,17 @@ pub(super) struct FaultTimers {
 }
 
 impl FaultTimers {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(FaultTimers {
+            zeroed {
+                switch: vescpkg_rs::pin_init::zeroed(),
+                switch_half: vescpkg_rs::pin_init::zeroed(),
+                angle_pitch: vescpkg_rs::pin_init::zeroed(),
+                angle_roll: vescpkg_rs::pin_init::zeroed(),
+            }
+        })
+    }
+
     /// Restart all fault delay timers together when engaging RUNNING.
     pub(super) fn reset_on_engage(&mut self, now: SystemInstant) {
         self.switch = now;
@@ -400,6 +466,31 @@ vescpkg_rs::typed_field_groups! {
         duty_cycle: DutyCycle => duty_cycle => with_duty_cycle,
         charging_current: BatteryCurrent => charging_current => with_charging_current,
         charging_voltage: BatteryVoltage => charging_voltage => with_charging_voltage,
+    }
+}
+
+impl RideData {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(RideData {
+            zeroed {
+                balance_current: vescpkg_rs::pin_init::zeroed(),
+                booster_torque: vescpkg_rs::pin_init::zeroed(),
+                balance_pitch: vescpkg_rs::pin_init::zeroed(),
+                roll: vescpkg_rs::pin_init::zeroed(),
+                pitch: vescpkg_rs::pin_init::zeroed(),
+                motor_battery_voltage: vescpkg_rs::pin_init::zeroed(),
+                electrical_speed: vescpkg_rs::pin_init::zeroed(),
+                vehicle_speed: vescpkg_rs::pin_init::zeroed(),
+                duty_cycle: vescpkg_rs::pin_init::zeroed(),
+                charging_current: vescpkg_rs::pin_init::zeroed(),
+                charging_voltage: vescpkg_rs::pin_init::zeroed(),
+            },
+            ride_state: FloatOutBoyRideState::default(),
+            beep_reason: FloatOutBoyBeepReason::default(),
+            footpad: FloatOutBoyFootpadSample::default(),
+            setpoints: FloatOutBoyRealtimeRuntimeSetpoints::default(),
+            currents: FloatOutBoyRealtimeMotorCurrents::default(),
+        })
     }
 }
 
@@ -818,7 +909,7 @@ impl FloatOutBoyShared {
     /// staging `FloatOutBoyPackageState` or all channels simultaneously on the
     /// startup call stack, returning the zero-sized channel capability bundles.
     pub(in crate::package) fn init_in_place() -> (
-        impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>,
+        impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self>,
         FloatOutBoyStartTokens,
         super::imu_callback::ImuChannelPerms,
         AppDataChannelPerms,
@@ -840,13 +931,17 @@ impl FloatOutBoyShared {
         let (aux_events, aux_event_tx, main_rx) = vescpkg_rs::SpscQueue::init_in_place();
         let (main_cmd_queue, main_cmd_tx, _) = vescpkg_rs::SpscQueue::init_in_place();
         let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::init_in_place();
-        let (main_state, main_state_perm) =
-            vescpkg_rs::OwnerCell::init_in_place(FloatOutBoyPackageState::default_in_place());
-        let (aux_leds, leds_perm) =
-            vescpkg_rs::OwnerCell::init_in_place(FloatOutBoyInternalLedOwner::default_in_place());
+        let (main_state, main_state_perm) = vescpkg_rs::OwnerCell::init_in_place_zeroed(
+            FloatOutBoyPackageState::default_in_place(),
+        );
+        let (aux_leds, leds_perm) = vescpkg_rs::OwnerCell::init_in_place_zeroed(
+            FloatOutBoyInternalLedOwner::default_in_place(),
+        );
 
         let init = vescpkg_rs::init_zeroed_in_place!(FloatOutBoyShared {
             zeroed {
+                main_state: main_state,
+                aux_leds: aux_leds,
                 main_to_imu: main_to_imu,
                 main_to_imu_cfg: main_to_imu_cfg,
                 main_to_imu_events: main_to_imu_events,
@@ -866,8 +961,6 @@ impl FloatOutBoyShared {
                 recorder_capable: vescpkg_rs::pin_init::zeroed(),
                 recorder_active: vescpkg_rs::pin_init::zeroed(),
             },
-            main_state: main_state,
-            aux_leds: aux_leds,
             startup_signal: StartupSignal::try_new(),
             data_recorder: vescpkg_rs::PackageMutex::new(
                 data_recorder::default_data_recorder_domain(recorder_rx),
@@ -1037,7 +1130,6 @@ impl FloatOutBoyShared {
     }
 
     /// Publish all lock-free snapshots owned by `Main`.
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn publish_all_main_snapshots(
         &self,
         state: &mut FloatOutBoyPackageState,
@@ -1054,7 +1146,6 @@ impl FloatOutBoyShared {
     }
 
     /// Publish only snapshots relevant on steady-state 500 Hz `Main` ticks.
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn publish_main_tick_snapshots(
         &self,
         state: &mut FloatOutBoyPackageState,
@@ -1363,12 +1454,12 @@ impl FloatOutBoyPackageState {
         )
     }
 
-    pub(crate) fn default_in_place()
-    -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
+    pub(crate) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         macro_rules! build_init {
             ($($extra:ident : $extra_init:expr),* $(,)?) => {
                 vescpkg_rs::init_zeroed_in_place!(FloatOutBoyPackageState {
                     zeroed {
+                        all_data_payloads: RideData::default_in_place(),
                         lcm_config_gen: vescpkg_rs::pin_init::zeroed(),
                         lcm_external_brightness: vescpkg_rs::pin_init::zeroed(),
                         lights_cmd_ack: vescpkg_rs::pin_init::zeroed(),
@@ -1393,18 +1484,28 @@ impl FloatOutBoyPackageState {
                         wheelslip_ticks: vescpkg_rs::pin_init::zeroed(),
                         idle_voltage: vescpkg_rs::pin_init::zeroed(),
                         last_idle_ticks: vescpkg_rs::pin_init::zeroed(),
+                        alert_tracker: vescpkg_rs::pin_init::zeroed(),
+                        parked_persistence: ParkedConfigPersistence::default_in_place(),
+                        beeper: FloatOutBoyBeeper::default_in_place(),
+                        motor_current_filter: vescpkg_rs::pin_init::zeroed(),
+                        faults: FaultTimers::default_in_place(),
+                        motor_kinematics: MotorKinematicsTracker::default_in_place(),
+                        config: FloatOutBoyConfig::init_defaults_in_place(),
+                        bms: bms_runtime::BmsRuntimeState::default_in_place(),
+                        flywheel: FloatOutBoyFlywheelRuntime::default_in_place(),
+                        led_runtime_overrides: LedRuntimeOverrides::default_in_place(),
+                        motor_config: motor_runtime::MotorConfigSnapshot::default_in_place(),
+                        remote_control: RemoteControlState::default_in_place(),
+                        atr: AtrReadings::default_in_place(),
+                        ride_modifiers: RideModifierState::default_in_place(),
+                        idle_brake: super::motor_control::IdleBrakeState::default_in_place(),
+                        internal_leds: internal_leds::InternalLedSharedState::default_in_place(),
+                        reverse_stop: ReverseStop::default_in_place(),
+                        imu_events: super::imu_callback::MainToImuEventsPayload::default_in_place(),
+                        konami: KonamiRuntime::default_in_place(),
+                        haptic_feedback: HapticFeedbackState::default_in_place(),
                     },
-                    all_data_payloads: RideData::default(),
-                    imu_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-                    imu_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-                    config: FloatOutBoyConfig::init_defaults_in_place(),
-                    parked_persistence: ParkedConfigPersistence::default(),
                     startup: StartupConfig::Unloaded,
-                    alert_tracker: vescpkg_rs::FirmwareFaultHistory::default(),
-                    led_runtime_overrides: LedRuntimeOverrides::default(),
-                    beeper: FloatOutBoyBeeper::default(),
-                    bms: bms_runtime::BmsRuntimeState::default(),
-                    flywheel: FloatOutBoyFlywheelRuntime::default(),
                     active_balance_loop_config:
                         FloatOutBoyConfig::default_balance_loop_config(),
                     imu_timeout: ImuTimeoutTracker::default(),
@@ -1416,26 +1517,15 @@ impl FloatOutBoyPackageState {
                     imu_frequency: vescpkg_rs::SampleRate::from_hertz(620.0),
                     imu_filter_frequency: vescpkg_rs::SampleRate::from_hertz(620.0),
                     last_imu_filter_frequency: vescpkg_rs::SampleRate::from_hertz(620.0),
-                    imu_events: super::imu_callback::MainToImuEventsPayload::default(),
-                    motor_config: MotorConfigSnapshot::default(),
-                    remote_control: RemoteControlState::default(),
-                    atr: AtrReadings::default(),
                     main_filters_state: MainFiltersState::Dirty,
-                    idle_brake: super::motor_control::IdleBrakeState::default(),
-                    internal_leds: internal_leds::InternalLedSharedState::default(),
                     main_to_aux_publish: AuxPublishState::Pending,
                     pending_config_ack: None,
                     active_config_dirty: true,
                     alerts_publish: AlertsPublishState::Dirty,
+                    imu_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+                    imu_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
                     imu_sync_dirty: IMU_SYNC_ALL_DIRTY,
-                    konami: KonamiRuntime::default(),
-                    haptic_feedback: HapticFeedbackState::default(),
-                    reverse_stop: ReverseStop::default(),
-                    faults: FaultTimers::default(),
                     darkride: DarkRide::default(),
-                    motor_kinematics: MotorKinematicsTracker::default_in_place(),
-                    motor_current_filter: vescpkg_rs::BiquadLowPass::default(),
-                    ride_modifiers: RideModifierState::default(),
                     test_imu: default_test_imu_slot(),
                     $($extra: $extra_init,)*
                 })
@@ -1468,7 +1558,6 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn main_to_imu_fast(&self) -> super::imu_callback::MainToImuFast {
         let motor_control = self.config.motor_control();
         let setpoints = self.all_data_payloads.setpoints();
@@ -1491,7 +1580,6 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn main_to_imu_cfg_payload(
         &self,
     ) -> super::imu_callback::MainToImuConfigPayload {
@@ -1513,7 +1601,6 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn ride_telemetry_snapshot(
         &self,
     ) -> packet_response::RideTelemetrySnapshot {
@@ -1992,9 +2079,9 @@ impl FloatOutBoyPackageState {
     ) {
         let control = self.main_to_imu_control();
         self.test_imu.apply_control(&control);
-        let frame = self
-            .test_imu
-            .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now);
+        let mut frame = super::imu_callback::ImuToMainTelemetry::default();
+        self.test_imu
+            .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now, &mut frame);
         self.ingest_imu_telemetry(frame);
     }
 

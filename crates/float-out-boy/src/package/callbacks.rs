@@ -285,7 +285,6 @@ fn float_out_boy_command(
     Ok(Some((command, payload)))
 }
 
-#[inline(never)]
 fn log_float_out_boy_command_header_error(
     effects: &vescpkg_rs::FirmwareEffects,
     error: FloatOutBoyCommandHeaderError,
@@ -359,27 +358,24 @@ fn handle_lcm_poll_packet(
     payload: &[u8],
 ) -> bool {
     let sync = app_data.sync_lcm(shared);
-    let Some(mut ride_data) = shared.ride_telemetry.read_with(|ride| ride.ride_data) else {
+    let mut snapshot = super::state::packet_response::RideTelemetrySnapshot::default();
+    if !shared.ride_telemetry.read_into(&mut snapshot) {
         return false;
-    };
-    if let Some(pitch) = shared
-        .imu_to_main
-        .read_with(|imu| (imu.sample_seq != 0).then_some(imu.pitch))
-        .flatten()
-    {
-        ride_data = ride_data.with_pitch(pitch);
+    }
+    let mut imu = super::imu_callback::ImuToMainTelemetry::default();
+    if shared.imu_to_main.read_into(&mut imu) && imu.sample_seq != 0 {
+        snapshot.ride_data = snapshot.ride_data.with_pitch(imu.pitch);
     }
     app_data.lcm.encode_poll_reply(
         sync.external_leds_enabled,
         sync.lights_off_when_lifted,
-        &ride_data,
+        &snapshot.ride_data,
         payload,
         telemetry,
         reply,
     )
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_lcm_light_info_packet(
     app_data: &mut FloatOutBoyAppData,
     shared: &FloatOutBoyShared,
@@ -389,7 +385,6 @@ fn handle_lcm_light_info_packet(
     lcm::encode_light_info_reply(sync.external_leds_enabled, app_data.lcm.brightness(), reply)
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_lcm_device_info_packet(
     app_data: &mut FloatOutBoyAppData,
     shared: &FloatOutBoyShared,

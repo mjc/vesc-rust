@@ -12,7 +12,9 @@ use super::state::{
     snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, FloatOutBoyConfigImage};
+use crate::config::{
+    FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, LED_EFFECTS_WIRE_RANGE, LED_HARDWARE_WIRE_RANGE,
+};
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedsConfig,
 };
@@ -199,7 +201,6 @@ fn drain_bms_sample_mailbox(shared: &FloatOutBoyShared, state: &mut FloatOutBoyP
     state.record_bms_sample(sample);
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_aux_events_queue(
     shared: &FloatOutBoyShared,
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
@@ -297,7 +298,6 @@ fn drain_main_cmd_queue(
     wrote_flash
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn drain_main_inputs(
     shared: &FloatOutBoyShared,
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
@@ -312,7 +312,6 @@ pub(in crate::package) fn drain_main_inputs(
     drain_main_cmd_queue(shared, main_rx, state, io, now, should_terminate)
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn execute_pending_persistence(
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
@@ -327,7 +326,6 @@ fn execute_pending_persistence(
     state.flush_parked_config_persistence(io, now, true, should_terminate)
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn log_backup_store_failed(effects: &FirmwareEffects) {
     let mut log = vescpkg_rs::FirmwareLog::<16>::new();
     log.write_bytes(b"backup fail");
@@ -403,7 +401,6 @@ pub(super) fn prepare_main_thread_state_tick(
     (alert_level, audio, recorder_trigger, recorder_sample_rate)
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn run_main_thread_startup_config(
     shared: &FloatOutBoyShared,
     seed: &mut MainWorkerSeed,
@@ -665,7 +662,6 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
     }
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> bool {
     let threads = firmware.threads();
     let configured = shared.runtime_flags().startup_configured();
@@ -692,43 +688,49 @@ fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> boo
     true
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn read_active_config_image(shared: &FloatOutBoyShared) -> Option<FloatOutBoyConfigImage> {
-    let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-    shared.active_config.read_with(|words| {
-        words.unpack_into(&mut raw);
-    })?;
-    Some(FloatOutBoyConfigImage::from_raw_bytes(raw))
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn read_led_effects_from_active(shared: &FloatOutBoyShared) -> Option<FloatOutBoyLedsConfig> {
-    let image = read_active_config_image(shared)?;
-    let mut effects = image.led_effects()?;
+    let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+    shared
+        .active_config
+        .read_with(|words| words.unpack_into(&mut raw))?;
+    let mut effects = FloatOutBoyLedsConfig::default();
+    if !crate::config::decode_led_effects_into(
+        raw.get(LED_EFFECTS_WIRE_RANGE).unwrap_or_default(),
+        &mut effects,
+    ) {
+        return None;
+    }
     let flags = shared.runtime_flags();
     effects.on = flags.lights_enabled();
     effects.headlights_on = flags.headlights_enabled();
     Some(effects)
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn read_led_configs_from_active(
     shared: &FloatOutBoyShared,
 ) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
-    let image = read_active_config_image(shared)?;
-    let hardware = image.led_hardware()?;
-    let mut effects = image.led_effects()?;
+    let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+    shared
+        .active_config
+        .read_with(|words| words.unpack_into(&mut raw))?;
+    let mut hardware = FloatOutBoyHardwareLedsConfig::default();
+    if !crate::config::decode_led_hardware_into(
+        raw.get(LED_HARDWARE_WIRE_RANGE).unwrap_or_default(),
+        &mut hardware,
+    ) {
+        return None;
+    }
+    let mut effects = FloatOutBoyLedsConfig::default();
+    if !crate::config::decode_led_effects_into(
+        raw.get(LED_EFFECTS_WIRE_RANGE).unwrap_or_default(),
+        &mut effects,
+    ) {
+        return None;
+    }
     let flags = shared.runtime_flags();
     effects.on = flags.lights_enabled();
     effects.headlights_on = flags.headlights_enabled();
     Some((hardware, effects))
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn read_ride_telemetry_for_led(
-    shared: &FloatOutBoyShared,
-) -> Option<super::state::packet_response::RideTelemetrySnapshot> {
-    shared.ride_telemetry.read()
 }
 
 pub(crate) struct FloatOutBoyAuxWorker {
@@ -819,34 +821,29 @@ impl FloatOutBoyAuxWorker {
         let Some((needs_publication, outcome)) =
             shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
                 let drawing = leds.needs_frame_for(&command);
-                let ride = if drawing {
-                    read_ride_telemetry_for_led(shared)
-                } else {
-                    None
-                };
-                let run_state = ride.as_ref().map_or(FloatOutBoyRunState::Startup, |r| {
-                    r.ride_data.ride_state().run_state()
-                });
-                let frame = ride
-                    .filter(|r| {
-                        r.ride_data.ride_state().run_state() != FloatOutBoyRunState::Startup
-                    })
-                    .map(|r| {
-                        let ride_state = r.ride_data.ride_state();
-                        InternalLedFrameSnapshot {
-                            mode: ride_state.mode(),
-                            travel_direction: if ride_state.darkride().is_active() {
-                                FloatOutBoyLedTravelDirection::Reversed
-                            } else {
-                                FloatOutBoyLedTravelDirection::Normal
-                            },
-                            footpad: r.ride_data.footpad().state(),
-                            pitch: r.ride_data.pitch(),
-                            duty_cycle: r.ride_data.duty_cycle().ratio().as_ratio(),
-                            motor_saturation: mail.motor_saturation,
-                            battery_saturation: mail.battery_saturation,
+                let mut run_state = FloatOutBoyRunState::Startup;
+                let mut frame = None;
+                if drawing {
+                    let _ = shared.ride_telemetry.read_with(|ride| {
+                        let ride_state = ride.ride_data.ride_state();
+                        run_state = ride_state.run_state();
+                        if run_state != FloatOutBoyRunState::Startup {
+                            frame = Some(InternalLedFrameSnapshot {
+                                mode: ride_state.mode(),
+                                travel_direction: if ride_state.darkride().is_active() {
+                                    FloatOutBoyLedTravelDirection::Reversed
+                                } else {
+                                    FloatOutBoyLedTravelDirection::Normal
+                                },
+                                footpad: ride.ride_data.footpad().state(),
+                                pitch: ride.ride_data.pitch(),
+                                duty_cycle: ride.ride_data.duty_cycle().ratio().as_ratio(),
+                                motor_saturation: mail.motor_saturation,
+                                battery_saturation: mail.battery_saturation,
+                            });
                         }
                     });
+                }
                 let operational = if matches!(command, LedCommand::Replace { .. }) {
                     None
                 } else {
@@ -886,7 +883,6 @@ impl FloatOutBoyAuxWorker {
         }
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     fn housekeeping(&mut self, shared: &FloatOutBoyShared, firmware: Firmware, now: SystemInstant) {
         if aux_motor_config_refresh_due(self.last_motor_config_refresh, now) {
             let config = snapshot_motor_config(firmware.telemetry(), firmware.settings());

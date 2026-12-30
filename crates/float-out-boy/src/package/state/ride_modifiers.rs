@@ -25,11 +25,37 @@ struct AtrState {
     transition_boost: FilteredSlewMultiplier,
 }
 
+impl AtrState {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(AtrState {
+            zeroed {
+                angle: SmoothSetpoint::default_in_place(),
+                accel_diff: vescpkg_rs::pin_init::zeroed(),
+                speed_boost: vescpkg_rs::pin_init::zeroed(),
+                transition_target: vescpkg_rs::pin_init::zeroed(),
+            },
+            transition_boost: FilteredSlewMultiplier::ONE,
+        })
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct TurnTiltState {
     angle: SmoothSetpoint,
     yaw: WrappedAngleMotion,
     yaw_filter_alpha: vescpkg_rs::Ratio,
+}
+
+impl TurnTiltState {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(TurnTiltState {
+            zeroed {
+                angle: SmoothSetpoint::default_in_place(),
+                yaw_filter_alpha: vescpkg_rs::pin_init::zeroed(),
+            },
+            yaw: WrappedAngleMotion::default(),
+        })
+    }
 }
 
 fn combine_torque_offsets(ab: Angle, torque: Angle) -> Angle {
@@ -65,6 +91,7 @@ fn motor_direction(erpm: Rpm, torque: MotorTorque) -> SmoothSetpointDirection {
     }
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
     let value = if value.is_finite() { value } else { 0.0 };
     if value < min {
@@ -186,6 +213,20 @@ pub(super) struct RideModifierState {
     turn: TurnTiltState,
 }
 
+impl RideModifierState {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(RideModifierState {
+            zeroed {
+                nose: vescpkg_rs::pin_init::zeroed(),
+                torque: SmoothSetpoint::default_in_place(),
+                atr: AtrState::default_in_place(),
+                brake: SmoothSetpoint::default_in_place(),
+                turn: TurnTiltState::default_in_place(),
+            },
+        })
+    }
+}
+
 /// Only these ATR outputs leave the main worker.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct AtrReadings {
@@ -197,6 +238,18 @@ pub(super) struct AtrReadings {
 impl Default for AtrReadings {
     fn default() -> Self {
         RideModifierState::default().results()
+    }
+}
+
+impl AtrReadings {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(AtrReadings {
+            zeroed {
+                accel_diff: vescpkg_rs::pin_init::zeroed(),
+                speed_boost: vescpkg_rs::pin_init::zeroed(),
+            },
+            transition_boost: FilteredSlewMultiplier::ONE.factor(),
+        })
     }
 }
 
@@ -213,7 +266,7 @@ pub(super) struct RideModifierInput {
 }
 
 impl RideModifierInput {
-    fn direction(self) -> SmoothSetpointDirection {
+    fn direction(&self) -> SmoothSetpointDirection {
         motor_direction(self.motor_erpm, self.filtered_torque)
     }
 }
@@ -264,7 +317,7 @@ impl RideModifierState {
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
         self.advance_elapsed(
             config,
-            input,
+            &input,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         )
     }
@@ -273,7 +326,7 @@ impl RideModifierState {
     pub(super) fn advance_elapsed(
         &mut self,
         config: &FloatOutBoyConfig,
-        input: RideModifierInput,
+        input: &RideModifierInput,
         elapsed: VescSeconds,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
         self.advance_modifiers(config, input, elapsed);
@@ -283,7 +336,7 @@ impl RideModifierState {
     fn advance_modifiers(
         &mut self,
         config: &FloatOutBoyConfig,
-        input: RideModifierInput,
+        input: &RideModifierInput,
         elapsed: VescSeconds,
     ) {
         if input.wheelslip == FloatOutBoyWheelSlipState::Detected {
@@ -363,7 +416,7 @@ impl RideModifierState {
     fn update_torque(
         &mut self,
         config: FloatOutBoyBalanceView<'_>,
-        input: RideModifierInput,
+        input: &RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
@@ -382,7 +435,7 @@ impl RideModifierState {
     fn update_atr(
         &mut self,
         config: FloatOutBoyBalanceView<'_>,
-        input: RideModifierInput,
+        input: &RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
         update_rate: SampleRate,
@@ -463,7 +516,7 @@ impl RideModifierState {
     fn update_brake(
         &mut self,
         config: FloatOutBoyBalanceView<'_>,
-        input: RideModifierInput,
+        input: &RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
@@ -504,23 +557,20 @@ impl RideModifierState {
         elapsed: VescSeconds,
     ) {
         let strength = config.turn_tilt_strength().value();
-        if strength == 0.0 {
-            // Unlike Refloat C (`turn_tilt.c:89-91`), which returns early and leaves
-            // an existing offset frozen, decay smoothly back to zero mid-ride.
-            self.turn
-                .angle
-                .update(Angle::ZERO, direction, FilteredSlewMultiplier::ONE, elapsed);
-            return;
-        }
         // C map: turn target gates, boosts, direction, and ramp mirror
         // `src/turn_tilt.c` at the pinned Refloat cutoff.
-        let target = turn_target(&self.turn, config, strength, erpm);
+        // Unlike Refloat C (`turn_tilt.c:89-91`), zero strength smoothly decays
+        // an existing offset back to zero mid-ride.
+        let target = if strength == 0.0 {
+            Angle::ZERO
+        } else {
+            turn_target(&self.turn, config, strength, erpm)
+        };
         self.turn
             .angle
             .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn configure_smooth_setpoints(
         &mut self,
         config: FloatOutBoyBalanceView<'_>,

@@ -2,7 +2,6 @@ use super::{FloatOutBoyPackageState, ModeCommandOutcome, RestoreKind};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 
 impl FloatOutBoyPackageState {
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn prepare_handtest_command(
         &mut self,
         payload: &[u8],

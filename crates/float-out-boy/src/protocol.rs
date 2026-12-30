@@ -43,14 +43,17 @@ pub use self::realtime::{
     FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail, counted_item_ids_len,
     realtime_value, write_counted_item_ids,
 };
-pub use self::realtime_encoder::{
-    encode_float_out_boy_get_realtime_data_response_into,
-    encode_float_out_boy_realtime_data_response_into,
-};
-pub use self::ride_state::FloatOutBoyRideState;
+pub use self::realtime_encoder::encode_float_out_boy_get_realtime_data_response_into;
 #[cfg(test)]
-pub use self::selected_realtime::FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY;
-pub use self::selected_realtime::encode_float_out_boy_realtime_selected_response_into;
+pub use self::realtime_encoder::encode_float_out_boy_realtime_data_response_into;
+pub(crate) use self::realtime_encoder::encode_float_out_boy_realtime_data_response_ref_into;
+pub use self::ride_state::FloatOutBoyRideState;
+pub(crate) use self::selected_realtime::encode_float_out_boy_realtime_selected_response_ref_into;
+#[cfg(test)]
+pub use self::selected_realtime::{
+    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY,
+    encode_float_out_boy_realtime_selected_response_into,
+};
 pub use self::state::{
     FloatOutBoyBeepReason, FloatOutBoyChargingState, FloatOutBoyDarkRideState,
     FloatOutBoyDataRecorderFlags, FloatOutBoyMode, FloatOutBoyRunState,

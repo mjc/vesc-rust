@@ -75,6 +75,16 @@ pub(in crate::package) struct IdleBrakeState {
 }
 
 impl IdleBrakeState {
+    pub(in crate::package) fn default_in_place()
+    -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(IdleBrakeState {
+            zeroed {
+                brake_timer_ticks: vescpkg_rs::pin_init::zeroed(),
+                parking_brake_active: vescpkg_rs::pin_init::zeroed(),
+            }
+        })
+    }
+
     pub(in crate::package) const fn sync_from_imu(
         &mut self,
         brake_timer_ticks: SystemInstant,

@@ -42,7 +42,36 @@ impl HapticFeedbackType {
     }
 }
 
-pub(super) type HapticFeedbackState = HapticPulsePlayer<HapticFeedbackType>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HapticFeedbackState {
+    player: HapticPulsePlayer<HapticFeedbackType>,
+}
+
+impl Default for HapticFeedbackState {
+    fn default() -> Self {
+        Self {
+            player: HapticPulsePlayer::new(),
+        }
+    }
+}
+
+impl HapticFeedbackState {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(HapticFeedbackState {
+            zeroed {},
+            player: HapticPulsePlayer::new(),
+        })
+    }
+
+    pub(super) fn update(
+        &mut self,
+        requested: Option<HapticFeedbackType>,
+        now: SystemInstant,
+        pattern_for: impl FnOnce(HapticFeedbackType) -> HapticPulsePattern,
+    ) -> HapticPlayback<HapticFeedbackType> {
+        self.player.update(requested, now, pattern_for)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) struct HapticAudioCommand {

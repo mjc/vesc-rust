@@ -237,20 +237,30 @@ impl RideData {
     /// # Errors
     ///
     /// Returns [`CursorError`] when `out` cannot hold the encoded response.
-    #[inline(never)]
+    #[cfg(test)]
+    #[inline]
     pub fn encode_response_into(
         &self,
         live: FloatOutBoyAllDataLiveValues,
         mode: u8,
         out: &mut [u8],
     ) -> Result<usize, CursorError> {
+        self.encode_response_ref_into(&live, mode, out)
+    }
+
+    pub(crate) fn encode_response_ref_into(
+        &self,
+        live: &FloatOutBoyAllDataLiveValues,
+        mode: u8,
+        out: &mut [u8],
+    ) -> Result<usize, CursorError> {
         let mut writer = BeWriter::new(out);
-        writer.write_bytes(&self.encode_base_response(mode, &live))?;
+        writer.write_bytes(&self.encode_base_response(mode, live))?;
         if mode >= 2 {
-            writer.write_bytes(&Self::mode2_wire_block(&live).to_wire_bytes())?;
+            writer.write_bytes(&Self::mode2_wire_block(live).to_wire_bytes())?;
         }
         if mode >= 3 {
-            writer.write_bytes(&Self::mode3_wire_block(&live).to_wire_bytes())?;
+            writer.write_bytes(&Self::mode3_wire_block(live).to_wire_bytes())?;
         }
         if mode >= 4 {
             writer.write_bytes(&self.mode4_wire_block().to_wire_bytes())?;

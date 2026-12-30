@@ -86,10 +86,10 @@ fn nose_angling_uses_measured_elapsed_time_after_a_delayed_iteration() {
     let mut delayed = RideModifierState::default();
 
     let nominal = nominal
-        .advance_elapsed(&config, input, VescSeconds::from_seconds(0.002))
+        .advance_elapsed(&config, &input, VescSeconds::from_seconds(0.002))
         .board();
     let delayed = delayed
-        .advance_elapsed(&config, input, VescSeconds::from_seconds(0.004))
+        .advance_elapsed(&config, &input, VescSeconds::from_seconds(0.004))
         .board();
 
     assert_eq!(delayed, nominal * 2.0);
@@ -320,7 +320,7 @@ fn wheelslip_winds_down_even_when_elapsed_time_is_invalid() {
     let before = state.applied_setpoints(Angle::ZERO, Angle::ZERO);
     let after = state.advance_elapsed(
         &config,
-        RideModifierInput {
+        &RideModifierInput {
             wheelslip: FloatOutBoyWheelSlipState::Detected,
             ..input()
         },
@@ -571,7 +571,7 @@ fn torque_tilt_covers_source_threshold_regen_limit_and_return() {
     };
     state.update_torque(
         balance,
-        driving,
+        &driving,
         driving.direction(),
         VescSeconds::from_seconds(0.01),
     );
@@ -580,7 +580,7 @@ fn torque_tilt_covers_source_threshold_regen_limit_and_return() {
     for _ in 0..100 {
         state.update_torque(
             balance,
-            input(),
+            &input(),
             input().direction(),
             VescSeconds::from_seconds(0.01),
         );
@@ -679,7 +679,7 @@ fn atr_zero_cutoff_clears_tracking_without_skipping_setpoint_recovery() {
 
     state.update_atr(
         balance,
-        low_speed,
+        &low_speed,
         low_speed.direction(),
         elapsed,
         nominal_rate(),
@@ -750,7 +750,7 @@ fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
     for _ in 0..200 {
         state.update_atr(
             balance,
-            accelerating,
+            &accelerating,
             accelerating.direction(),
             elapsed,
             update_rate,
@@ -767,7 +767,7 @@ fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
         ..accelerating
     };
     for _ in 0..400 {
-        state.update_atr(balance, braking, braking.direction(), elapsed, update_rate);
+        state.update_atr(balance, &braking, braking.direction(), elapsed, update_rate);
     }
     assert!(state.atr.angle.value().is_negative());
     assert!(state.atr.angle.value() >= Angle::from_degrees(-3.0));
@@ -782,7 +782,7 @@ fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
         };
         state.update_atr(
             balance,
-            recovery,
+            &recovery,
             recovery.direction(),
             elapsed,
             update_rate,
@@ -857,7 +857,7 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
     for _ in 0..100 {
         state.update_brake(
             balance,
-            braking,
+            &braking,
             braking.direction(),
             VescSeconds::from_seconds(0.01),
         );
@@ -871,7 +871,7 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
         };
         state.update_brake(
             balance,
-            coasting,
+            &coasting,
             coasting.direction(),
             VescSeconds::from_seconds(0.01),
         );
@@ -1019,7 +1019,7 @@ fn refloat_ride_modifier_traces() {
         for _ in 0..p.ticks {
             yaw += 60.0 * dt.as_seconds();
             state.aggregate_yaw(Angle::from_degrees(yaw), dt);
-            state.advance_elapsed(&config, input, dt);
+            state.advance_elapsed(&config, &input, dt);
         }
         p.check(
             [
@@ -1055,7 +1055,7 @@ fn refloat_atr_acceleration_is_measured_in_720_hz_steps_before_saturation() {
                 state.configure_smooth_setpoints(config.balance(), rate);
                 state.advance_elapsed(
                     &config,
-                    RideModifierInput {
+                    &RideModifierInput {
                         filtered_torque: compat_torque(8.0),
                         motor_erpm: Rpm::from_revolutions_per_minute(rpm),
                         acceleration: vescpkg_rs::RpmPerSecond::from_rpm_per_second(accel),
@@ -1094,15 +1094,15 @@ fn brake_tilt_releases_after_pitch_crosses_neutral_even_under_regen() {
             let smoothing = sample.direction();
             assert!(sample.motor_current.is_negative());
             for _ in 0..1000 {
-                state.update_brake(config.balance(), sample, smoothing, dt);
+                state.update_brake(config.balance(), &sample, smoothing, dt);
             }
             let sustained = state.brake.value().as_degrees() * direction;
             assert!(sustained > 0.5);
             sample.balance_pitch = -sample.balance_pitch;
-            state.update_brake(config.balance(), sample, smoothing, dt);
+            state.update_brake(config.balance(), &sample, smoothing, dt);
             assert!(state.brake.value().as_degrees() * direction > sustained * 0.9);
             for _ in 0..3000 {
-                state.update_brake(config.balance(), sample, smoothing, dt);
+                state.update_brake(config.balance(), &sample, smoothing, dt);
             }
             assert!(state.brake.value().as_degrees().abs() < 0.001);
         }
