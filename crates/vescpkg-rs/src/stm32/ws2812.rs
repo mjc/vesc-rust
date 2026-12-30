@@ -14,14 +14,18 @@
 //! Light the first two LEDs of a ten-LED strip on STM32 pad `PB6`:
 //!
 //! ```
+//! use core::time::Duration;
 //! use vescpkg_rs::stm32::ws2812::{
 //!     Grb, OutputDrive, OutputPin, Ws2812Error, Ws2812Strip, pulses_for_leds,
 //! };
+//! use vescpkg_rs::{Firmware, FirmwareThreads};
 //!
 //! type StatusBar = Ws2812Strip<{ pulses_for_leds::<Grb>(10) }>;
 //!
-//! fn light_status_bar() -> Result<StatusBar, Ws2812Error> {
+//! fn light_status_bar(fw: &Firmware) -> Result<StatusBar, Ws2812Error> {
 //!     let mut bar = StatusBar::try_open_full(OutputPin::B6, OutputDrive::PushPull)?;
+//!     // Wait for the initial off frame and reset to finish.
+//!     fw.threads().sleep_for(Duration::from_millis(1));
 //!     bar.write(&[Grb::RED, Grb::GREEN.scaled(64)])?;
 //!     Ok(bar)
 //! }
@@ -85,10 +89,11 @@
 //! the latch or reset time. Early WS2812s need only a few microseconds. Newer
 //! WS2812Bs need up to about 300 µs.
 //!
-//! [`Ws2812Strip::write`] returns while the frame is still being sent, and
-//! writing again too early cuts that frame short. Leave at least 30 µs per RGB
-//! LED plus 300 µs between writes. For 50 LEDs that is 1.8 ms, so any ordinary
-//! animation rate is fine.
+//! Opening a strip starts sending an off frame, and [`Ws2812Strip::write`]
+//! returns while the frame is still being sent. Writing again too early cuts
+//! that frame short. Leave at least 30 µs per RGB LED plus 300 µs after opening
+//! and between writes. For 50 LEDs that is 1.8 ms, so any ordinary animation
+//! rate is fine.
 //!
 //! # Troubleshooting
 //!
@@ -690,6 +695,11 @@ enum StripState {
 ///         Some(Self { strip, lit: 0 })
 ///     }
 ///
+///     fn initial_sleep(&self) -> Duration {
+///         // Wait for the initial off frame and reset to finish.
+///         Duration::from_millis(1)
+///     }
+///
 ///     fn step(&mut self, _: &(), _: &Firmware, _: &mut FirmwareEffects) -> Option<Duration> {
 ///         let mut pixels = [Grb::OFF; LEDS];
 ///         if let Some(pixel) = pixels.get_mut(self.lit) {
@@ -734,12 +744,16 @@ impl<const MAX_PULSES: usize> PartialEq for Ws2812Strip<MAX_PULSES> {
 }
 
 impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
-    /// Open a strip that uses only `pulse_count` of its `MAX_PULSES`, and turn
-    /// its LEDs off.
+    /// Open a strip that uses only `pulse_count` of its `MAX_PULSES`, and start
+    /// sending an off frame to clear its LEDs.
     ///
     /// Use this when the number of LEDs is only known at run time, such as from a
     /// setting. Get `pulse_count` from [`pulses_for_leds`]. When the number is
     /// fixed, [`try_open_full`](Self::try_open_full) is simpler.
+    ///
+    /// Wait for the off frame and reset interval to finish before calling
+    /// [`write`](Self::write) or [`paint`](Self::paint). See
+    /// [When to write](self#when-to-write) for how long to leave.
     ///
     /// # Errors
     ///
