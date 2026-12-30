@@ -7,7 +7,7 @@ use super::FloatOutBoyShared;
 use super::callbacks::{
     MainCmdConsTag, MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand, unpack_rt_tune_full,
 };
-use super::custom_config::{config_words_generation, unpack_config_words};
+use super::custom_config::{config_words_generation, is_newer_generation, unpack_config_words};
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedFrameSnapshot,
@@ -251,6 +251,11 @@ fn drain_pending_config_mailbox(
     else {
         return;
     };
+    if !is_newer_generation(generation, state.last_applied_pending_config_gen()) {
+        state.pending_config_scratch_mut().fill(0);
+        state.record_pending_config_seq(seq);
+        return;
+    }
     state.record_pending_config_seen(seq, generation);
     state.apply_pending_config_scratch(now);
 }
@@ -286,12 +291,16 @@ fn apply_rt_tune_full_mailbox(
     now: SystemInstant,
 ) {
     let mut payload = [0_u8; RT_TUNE_FULL_MAX_LEN];
-    let Some((_gen, len)) = shared
+    let Some((generation, len)) = shared
         .rt_tune_full
         .read_with(|words| unpack_rt_tune_full(words, &mut payload))
     else {
         return;
     };
+    if !is_newer_generation(generation, state.last_rt_tune_full_gen()) {
+        return;
+    }
+    state.record_rt_tune_full_gen(generation);
     if let Some(slice) = payload.get(..len) {
         let _ = state.apply_tune_config(TuneCommand::Runtime, slice, now);
     }
@@ -488,27 +497,25 @@ fn run_main_thread_startup_config(
     seed: &mut MainWorkerSeed,
     io: &mut FirmwareEffects,
     startup_time: SystemInstant,
-) -> bool {
+) -> Option<bool> {
     let configure = |state: &mut FloatOutBoyPackageState, fallback| {
         state.begin_startup_configure(fallback, startup_time);
         state.initialize_imu_timeout(startup_time);
         state.should_configure_beeper_on_startup()
     };
-    if let Some(Some(result)) = shared.main_state.with_mut(&mut seed.main_state, |state| {
+    let seeded_result = shared.main_state.with_mut(&mut seed.main_state, |state| {
         state
             .startup_config_seeded()
             .then(|| configure(state, None))
-    }) {
-        return result;
+    })?;
+    if let Some(result) = seeded_result {
+        return Some(result);
     }
     let mut config = FloatOutBoyConfigImage::default();
     let outcome = super::state::load_persisted_config_into(io, &mut config);
-    shared
-        .main_state
-        .with_mut(&mut seed.main_state, |state| {
-            configure(state, Some((&config, outcome)))
-        })
-        .unwrap_or(false)
+    shared.main_state.with_mut(&mut seed.main_state, |state| {
+        configure(state, Some((&config, outcome)))
+    })
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -517,9 +524,9 @@ fn run_main_thread_startup(
     seed: &mut MainWorkerSeed,
     firmware: Firmware,
     io: &mut FirmwareEffects,
-) -> (SystemInstant, bool) {
+) -> Option<(SystemInstant, bool)> {
     let startup_time = firmware.clock().now();
-    let configure_beeper = run_main_thread_startup_config(shared, seed, io, startup_time);
+    let configure_beeper = run_main_thread_startup_config(shared, seed, io, startup_time)?;
     if configure_beeper {
         let _ = firmware
             .gpio()
@@ -529,19 +536,16 @@ fn run_main_thread_startup(
     let imu_frequency = firmware.settings().imu_sample_rate();
     let frequency_epoch = firmware.clock().now();
     // Publish startup config immediately so the aux thread initializes LEDs.
-    let imu_filter_frequency = shared
-        .main_state
-        .with_mut(&mut seed.main_state, |state| {
-            state.finish_startup_configure();
-            drain_bms_sample_mailbox(shared, state);
-            let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
-            shared.publish_all_main_snapshots(state, &mut seed.tx, frequency_epoch);
-            rate
-        })
-        .unwrap_or_else(|| vescpkg_rs::SampleRate::from_hertz(620.0));
+    let imu_filter_frequency = shared.main_state.with_mut(&mut seed.main_state, |state| {
+        state.finish_startup_configure();
+        drain_bms_sample_mailbox(shared, state);
+        let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
+        shared.publish_all_main_snapshots(state, &mut seed.tx, frequency_epoch);
+        rate
+    })?;
     shared.configure_data_recorder_sample_rate(imu_filter_frequency, io);
     shared.signal_startup();
-    (startup_time, configure_beeper)
+    Some((startup_time, configure_beeper))
 }
 
 pub(crate) struct FloatOutBoyMainWorker {
@@ -551,6 +555,7 @@ pub(crate) struct FloatOutBoyMainWorker {
     loop_timer: vescpkg_rs::HighResInstant,
     backup_odometer: OdometerMeters,
     backup_failed_at: Option<SystemInstant>,
+    footpad_adcs: Option<(vescpkg_rs::OwnedAnalogPin, vescpkg_rs::OwnedAnalogPin)>,
     freq_check_counter: u8,
 }
 
@@ -562,9 +567,15 @@ impl FloatOutBoyMainWorker {
         io: &mut FirmwareEffects,
         elapsed: VescSeconds,
     ) -> Option<FloatOutBoyBeeperLevel> {
-        let imu_telemetry = shared.read_imu_telemetry();
+        let footpads = match &self.footpad_adcs {
+            Some((adc1, adc2)) => {
+                let zero = AdcVoltage::new(vescpkg_rs::Voltage::ZERO);
+                (adc1.read().unwrap_or(zero), adc2.read().unwrap_or(zero))
+            }
+            None => read_float_out_boy_footpads(firmware.gpio()),
+        };
         let sample = super::state::MainSample {
-            footpads: read_float_out_boy_footpads(firmware.gpio()),
+            footpads,
             telemetry: snapshot_motor_runtime(&firmware.telemetry()),
             elapsed,
         };
@@ -580,7 +591,7 @@ impl FloatOutBoyMainWorker {
         };
         // Drain any IMU recorder samples from the preceding 2 ms window against
         // the ride snapshot that was live when they fired, before Main updates it.
-        shared.drain_recorder_queue(io);
+        shared.try_drain_recorder_queue(io);
 
         let check_freq = self.freq_check_counter == 0;
         self.freq_check_counter = self
@@ -602,6 +613,7 @@ impl FloatOutBoyMainWorker {
                     now,
                     should_terminate,
                 );
+                let imu_telemetry = shared.read_imu_telemetry();
                 if let Some(tel) = imu_telemetry {
                     state.ingest_imu_telemetry(tel);
                 }
@@ -669,7 +681,17 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
         #[cfg(not(test))]
         let mut seed = seed;
         let (startup_time, beeper_pin_configured) =
-            run_main_thread_startup(shared, &mut seed, *fw, io);
+            run_main_thread_startup(shared, &mut seed, *fw, io)?;
+        let footpad_adcs = fw
+            .gpio()
+            .into_analog(AnalogPin::ADC1)
+            .ok()
+            .and_then(|adc1| {
+                fw.gpio()
+                    .into_analog(AnalogPin::ADC2)
+                    .ok()
+                    .map(|adc2| (adc1, adc2))
+            });
         let backup_odometer = fw.telemetry().odometer();
         Some(Self {
             seed,
@@ -680,6 +702,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
             loop_timer: fw.clock().high_res_now(),
             backup_odometer,
             backup_failed_at: None,
+            footpad_adcs,
             freq_check_counter: 0,
         })
     }

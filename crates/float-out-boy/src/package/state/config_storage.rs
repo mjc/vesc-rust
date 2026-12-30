@@ -52,6 +52,7 @@ pub(super) struct ParkedConfigPersistence {
     save: Option<FloatOutBoyConfigImage>,
     retry_after: Option<SystemInstant>,
     restore: Option<RestoreKind>,
+    lock: Option<bool>,
 }
 
 impl ParkedConfigPersistence {
@@ -70,11 +71,19 @@ impl ParkedConfigPersistence {
     }
 
     pub(super) fn queue_restore(&mut self, kind: RestoreKind) {
-        self.restore = Some(kind);
+        match kind {
+            RestoreKind::Lock(disabled) => self.lock = Some(disabled),
+            other => self.restore = Some(other),
+        }
     }
 
+    // Lock takes precedence over other queued restores and saves, matching
+    // Refloat parity (`main.c:1529-1536`, `config_tests.rs:1150-1195`).
     pub(super) fn take_restore(&mut self) -> Option<RestoreKind> {
-        self.restore.take()
+        self.lock
+            .take()
+            .map(RestoreKind::Lock)
+            .or_else(|| self.restore.take())
     }
 
     pub(super) const fn can_flush(&self, parked: bool) -> bool {
@@ -309,7 +318,7 @@ impl FloatOutBoyPackageState {
                 .as_revolutions_per_minute(),
             abs_erpm_smooth: self.smoothed_motor_erpm.abs().as_revolutions_per_minute(),
             disengage_ticks: self.disengage_ticks,
-            brake_timer_ticks: self.brake_timer_ticks,
+            brake_timer_ticks: self.idle_brake.brake_timer_ticks(),
             should_terminate,
         }
     }
@@ -376,7 +385,7 @@ impl FloatOutBoyPackageState {
         brake: SystemInstant,
     ) {
         self.disengage_ticks = disengage;
-        self.brake_timer_ticks = brake;
+        self.idle_brake.set_brake_timer_ticks(brake);
     }
 
     #[cfg(test)]
@@ -430,6 +439,10 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         should_terminate: bool,
     ) -> bool {
+        if matches!(kind, RestoreKind::Settings | RestoreKind::Flywheel) && self.is_running() {
+            self.parked_persistence.queue_restore(kind);
+            return false;
+        }
         if matches!(kind, RestoreKind::Lock(_))
             && !self.config_can_persist_now(now, should_terminate)
         {
@@ -438,6 +451,19 @@ impl FloatOutBoyPackageState {
         }
         let mut config = FloatOutBoyConfigImage::default();
         let outcome = load_persisted_config_into(io, &mut config);
+        // `Settings` and `Lock` must never clobber live config or EEPROM with
+        // defaults on read failure or blank/invalid EEPROM. `Handtest` and
+        // `Flywheel` exit must still restore defaults on a virgin/unwritten
+        // board so temporary safety/flywheel overrides never remain stuck in
+        // `Normal` mode.
+        if matches!(
+            outcome,
+            FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure
+                | FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage
+        ) && matches!(kind, RestoreKind::Settings | RestoreKind::Lock(_))
+        {
+            return false;
+        }
         match kind {
             RestoreKind::Settings | RestoreKind::Flywheel => {
                 self.begin_restore_persisted_config(&config, outcome, now);
@@ -453,9 +479,6 @@ impl FloatOutBoyPackageState {
                 false
             }
             RestoreKind::Lock(disabled) => {
-                if outcome == FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure {
-                    return false;
-                }
                 if self.apply_lock_from_persisted(
                     &mut config,
                     outcome,

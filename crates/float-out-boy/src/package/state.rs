@@ -187,9 +187,12 @@ const IMU_RECOVERY_GRACE: TickDuration = TickDuration::saturating_from_millis(20
 pub(super) enum ImuTimeoutTracker {
     #[default]
     Disabled,
-    Monitoring {
+    Grace {
         last_sample: SystemInstant,
         grace_start: SystemInstant,
+    },
+    Settled {
+        last_sample: SystemInstant,
     },
     TimedOut {
         last_sample: SystemInstant,
@@ -199,7 +202,7 @@ pub(super) enum ImuTimeoutTracker {
 
 impl ImuTimeoutTracker {
     pub(super) fn init(&mut self, now: SystemInstant) {
-        *self = Self::Monitoring {
+        *self = Self::Grace {
             last_sample: now,
             grace_start: now,
         };
@@ -208,29 +211,32 @@ impl ImuTimeoutTracker {
     pub(super) fn record_sample(&mut self, now: SystemInstant) {
         match self {
             Self::Disabled => {
-                *self = Self::Monitoring {
+                *self = Self::Grace {
                     last_sample: now,
-                    grace_start: SystemInstant::from_ticks(0),
+                    grace_start: now,
                 };
             }
             // Only the main loop can clear a timeout after checking sample age.
-            Self::Monitoring { last_sample, .. } | Self::TimedOut { last_sample, .. } => {
+            Self::Grace { last_sample, .. }
+            | Self::Settled { last_sample }
+            | Self::TimedOut { last_sample, .. } => {
                 *last_sample = now;
             }
         }
     }
 
     pub(super) fn check(&mut self, now: SystemInstant) -> bool {
-        let (last_sample, grace_start) = match *self {
+        let (last_sample, next_grace) = match *self {
             Self::Disabled => return false,
-            Self::Monitoring {
+            Self::Grace {
                 last_sample,
                 grace_start,
-            } => (last_sample, grace_start),
+            } => (last_sample, Some(grace_start)),
+            Self::Settled { last_sample } => (last_sample, None),
             Self::TimedOut {
                 last_sample,
                 last_timeout,
-            } => (last_sample, last_timeout),
+            } => (last_sample, Some(last_timeout)),
         };
         if now.wrapping_duration_since(last_sample) > IMU_TIMEOUT.saturating_to_ticks() {
             *self = Self::TimedOut {
@@ -239,9 +245,16 @@ impl ImuTimeoutTracker {
             };
             true
         } else {
-            *self = Self::Monitoring {
-                last_sample,
-                grace_start,
+            *self = match next_grace {
+                Some(grace_start)
+                    if now.wrapping_duration_since(grace_start) <= IMU_RECOVERY_GRACE =>
+                {
+                    Self::Grace {
+                        last_sample,
+                        grace_start,
+                    }
+                }
+                _ => Self::Settled { last_sample },
             };
             false
         }
@@ -249,8 +262,8 @@ impl ImuTimeoutTracker {
 
     pub(super) fn data_settled(self, now: SystemInstant) -> bool {
         match self {
-            Self::Disabled => true,
-            Self::Monitoring { grace_start, .. } => {
+            Self::Disabled | Self::Settled { .. } => true,
+            Self::Grace { grace_start, .. } => {
                 now.wrapping_duration_since(grace_start) > IMU_RECOVERY_GRACE
             }
             Self::TimedOut { .. } => false,
@@ -276,7 +289,21 @@ fn imu_recovery_requires_a_fresh_check_and_grace_after_the_last_timeout() {
     tracker.record_sample(at(7_002));
     assert!(!tracker.data_settled(at(7_002)));
     assert!(!tracker.check(at(7_002)));
+    assert!(matches!(tracker, ImuTimeoutTracker::Settled { .. }));
     assert!(tracker.data_settled(at(7_002)));
+    // Once settled, wrapping the 32-bit tick counter cannot reopen grace.
+    assert!(tracker.data_settled(at(7_002_u32.wrapping_add(u32::MAX / 2 + 1))));
+
+    let mut from_disabled = ImuTimeoutTracker::default();
+    from_disabled.record_sample(at(5_000));
+    assert!(matches!(
+        from_disabled,
+        ImuTimeoutTracker::Grace {
+            last_sample,
+            grace_start,
+        } if last_sample == at(5_000) && grace_start == at(5_000)
+    ));
+    assert!(!from_disabled.data_settled(at(5_000)));
 }
 
 #[cfg(test)]
@@ -1835,7 +1862,7 @@ pub struct FloatOutBoyPackageState {
     main_filters_state: MainFiltersState,
     charging_ticks: SystemInstant,
     disengage_ticks: SystemInstant,
-    brake_timer_ticks: SystemInstant,
+    idle_brake: super::motor_control::IdleBrakeState,
     pub(in crate::package) idle_ticks: SystemInstant,
     motor_duty_raw: Ratio,
     internal_leds: internal_leds::InternalLedSharedState,
@@ -1847,6 +1874,7 @@ pub struct FloatOutBoyPackageState {
     main_to_aux_publish: AuxPublishState,
     last_pending_config_seq: u32,
     last_applied_pending_config_gen: u32,
+    last_rt_tune_full_gen: u32,
     last_bms_sample_seq: u32,
     active_config_dirty: bool,
     last_alerts_summary: (u32, u8, bool, usize, u32),
@@ -1932,7 +1960,7 @@ impl FloatOutBoyPackageState {
             main_filters_state: MainFiltersState::Dirty,
             charging_ticks: SystemInstant::default(),
             disengage_ticks: SystemInstant::default(),
-            brake_timer_ticks: SystemInstant::default(),
+            idle_brake: super::motor_control::IdleBrakeState::default(),
             idle_ticks: SystemInstant::default(),
             motor_duty_raw: Ratio::default(),
             internal_leds: internal_leds::InternalLedSharedState::default(),
@@ -1944,6 +1972,7 @@ impl FloatOutBoyPackageState {
             main_to_aux_publish: AuxPublishState::Pending,
             last_pending_config_seq: 0,
             last_applied_pending_config_gen: 0,
+            last_rt_tune_full_gen: 0,
             last_bms_sample_seq: 0,
             active_config_dirty: true,
             last_alerts_summary: (0, 0, false, 0, 0),
@@ -2156,6 +2185,7 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn reset_mailbox_cursors_for_test(&mut self) {
         self.last_pending_config_seq = 0;
         self.last_applied_pending_config_gen = 0;
+        self.last_rt_tune_full_gen = 0;
         self.last_bms_sample_seq = 0;
         self.main_to_aux_publish = AuxPublishState::Pending;
     }
@@ -2164,10 +2194,26 @@ impl FloatOutBoyPackageState {
         self.last_pending_config_seq
     }
 
+    pub(in crate::package) fn last_applied_pending_config_gen(&self) -> u32 {
+        self.last_applied_pending_config_gen
+    }
+
+    pub(in crate::package) fn record_pending_config_seq(&mut self, seq: u32) {
+        self.last_pending_config_seq = seq;
+    }
+
     pub(in crate::package) fn record_pending_config_seen(&mut self, seq: u32, generation: u32) {
         self.last_pending_config_seq = seq;
         self.last_applied_pending_config_gen = generation;
         self.active_config_dirty = true;
+    }
+
+    pub(in crate::package) fn last_rt_tune_full_gen(&self) -> u32 {
+        self.last_rt_tune_full_gen
+    }
+
+    pub(in crate::package) fn record_rt_tune_full_gen(&mut self, generation: u32) {
+        self.last_rt_tune_full_gen = generation;
     }
 
     pub(in crate::package) fn pending_config_scratch_mut(
@@ -2218,7 +2264,8 @@ impl FloatOutBoyPackageState {
             self.all_data_payloads.balance_current = tel.balance_current;
             self.all_data_payloads.booster_torque = tel.booster_torque;
         }
-        self.brake_timer_ticks = tel.brake_timer_ticks;
+        self.idle_brake
+            .sync_from_imu(tel.brake_timer_ticks, tel.parking_brake_active);
         self.imu_elapsed = tel.imu_elapsed;
         self.imu_frequency = tel.imu_frequency;
         self.imu_filter_frequency = tel.imu_filter_frequency;
@@ -2492,7 +2539,8 @@ impl FloatOutBoyPackageState {
             (config.parking_brake_mode(), config.brake_current()),
             requested_current,
         );
-        self.brake_timer_ticks = self.test_imu.motor_control.brake_timer_ticks();
+        self.idle_brake
+            .set_brake_timer_ticks(self.test_imu.motor_control.brake_timer_ticks());
         applied
     }
 
@@ -2725,7 +2773,18 @@ impl FloatOutBoyPackageState {
                 recorder_trigger = Some(DataRecorderTrigger::Stop);
                 config_runtime::refresh_disabled_state(self);
             }
-            let _ = motor;
+            let updated_ride_state = self.all_data_payloads.ride_state();
+            if updated_ride_state.run_state() != FloatOutBoyRunState::Disabled {
+                let motor_cfg = self.serialized_config.motor_control();
+                let _ = self.idle_brake.apply(
+                    motor,
+                    self.smoothed_motor_erpm.abs(),
+                    updated_ride_state.run_state(),
+                    motor_cfg.parking_brake_mode(),
+                    vescpkg_rs::BrakeCurrent::new(motor_cfg.brake_current().current()),
+                    now,
+                );
+            }
         }
         self.alert_tracker
             .record_alert(alerts::IMU_TIMEOUT_ALERT_ID, timed_out, now);
@@ -2803,8 +2862,9 @@ impl FloatOutBoyPackageState {
     pub(super) fn initialize_shared_time_epochs(&mut self, now: SystemInstant) {
         // Refloat fixed its 1.2.1 tick/second mismatch in `f727e1d` so the
         // startup disengage epoch is actually one minute old.
-        self.disengage_ticks = now.wrapping_sub(TickDuration::saturating_from_secs(60));
-        self.brake_timer_ticks = now.wrapping_sub(TickDuration::saturating_from_secs(60));
+        let one_minute_ago = now.wrapping_sub(TickDuration::saturating_from_secs(60));
+        self.disengage_ticks = one_minute_ago;
+        self.idle_brake.sync_from_imu(one_minute_ago, false);
         self.refresh_idle_epoch(now);
         self.bms.initialize_start_epoch(now);
         self.beeper.sync_clock(now);

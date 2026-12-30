@@ -256,8 +256,7 @@ fn deferred_config_waits_until_stopped_and_persists_the_latest_appui_snapshot() 
         FloatOutBoyMode::Normal,
     );
     state.make_parked_for_test(started);
-    state.disengage_ticks = started;
-    state.brake_timer_ticks = started;
+    state.set_disengage_and_brake_ticks_for_test(started, started);
     let brake_delay = SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 10;
 
     assert!(!persist_deferred_config_for_test(
@@ -434,8 +433,7 @@ fn failed_deferred_config_waits_for_another_ride_before_retrying() {
         FloatOutBoyMode::Normal,
     );
     state.make_parked_for_test(started);
-    state.disengage_ticks = started;
-    state.brake_timer_ticks = started;
+    state.set_disengage_and_brake_ticks_for_test(started, started);
     firmware.fail_eeprom_write_after(0);
 
     assert!(persist_deferred_config_for_test(
@@ -462,8 +460,7 @@ fn failed_deferred_config_waits_for_another_ride_before_retrying() {
         FloatOutBoyMode::Normal,
     );
     state.make_parked_for_test(rode_at);
-    state.disengage_ticks = rode_at;
-    state.brake_timer_ticks = rode_at;
+    state.set_disengage_and_brake_ticks_for_test(rode_at, rode_at);
     assert!(persist_deferred_config_for_test(
         &mut state,
         &firmware,
@@ -1086,6 +1083,8 @@ fn tune_defaults_resets_only_the_fields_named_by_float_out_boy() {
     for range in [4..18, 24..28, 87..95, 97..99, 108..118, 119..135, 143..180] {
         changed[range].fill(0xAA);
     }
+    // Keep ATR accel/decel ratios strictly positive (valid runtime config) while distinct from defaults.
+    changed[172..176].copy_from_slice(&[0x05, 0xAA, 0x05, 0xAA]);
     changed[248] = 1;
     changed[48] = 0x55;
     changed[95] = 0x66;
@@ -1237,8 +1236,7 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
     let started = SystemInstant::from_ticks(0);
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.make_parked_for_test(started);
-    state.disengage_ticks = started;
-    state.brake_timer_ticks = started;
+    state.set_disengage_and_brake_ticks_for_test(started, started);
 
     // Immediate post-disengage keeps Lock queued without writing flash.
     let too_soon = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ);
@@ -1289,6 +1287,131 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
     assert!(firmware.eeprom_write_count() > writes_before);
     assert!(state.take_queued_config_restore().is_none());
     assert!(state.serialized_config.metadata().disabled());
+}
+
+#[test]
+fn cfg_restore_while_running_is_deferred_until_disengaged() {
+    let firmware = FirmwareTest::new();
+    let now = SystemInstant::from_ticks(0);
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    let mut saved = state.active_config_image();
+    assert!(saved.editor().set(
+        crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
+        Angle::from_degrees(6.0)
+    ));
+    assert!(firmware.with_effects(|effects| super::store_persisted_config(effects, &saved)));
+
+    let mut active = saved;
+    assert!(active.editor().set(
+        crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
+        Angle::from_degrees(9.0)
+    ));
+    state.replace_active_config(&active);
+
+    state.queue_config_restore(super::RestoreKind::Settings);
+    let kind = state.take_queued_config_restore().expect("queued restore");
+    let wrote = firmware
+        .with_effects(|effects| state.execute_queued_config_restore(effects, kind, now, false));
+    assert!(!wrote);
+    assert_eq!(state.active_config_image(), active);
+    assert_eq!(
+        state.take_queued_config_restore(),
+        Some(super::RestoreKind::Settings)
+    );
+
+    state.all_data_payloads = sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Ready,
+        FloatOutBoyMode::Normal,
+    );
+    let wrote = firmware.with_effects(|effects| {
+        state.execute_queued_config_restore(effects, super::RestoreKind::Settings, now, false)
+    });
+    assert!(!wrote);
+    assert_eq!(state.active_config_image(), saved);
+    assert!(state.take_queued_config_restore().is_none());
+}
+
+#[test]
+fn runtime_restore_and_lock_abort_on_read_failure_or_invalid_image() {
+    for failure in [
+        FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure,
+        FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage,
+    ] {
+        let firmware = FirmwareTest::new();
+        match failure {
+            FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure => {
+                firmware.fail_eeprom_read(vescpkg_rs::EepromWordOffset::from_index(2));
+            }
+            FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage => {
+                assert!(
+                    firmware
+                        .with_effects(|effects| {
+                            effects.eeprom().write_bytes(&[0; FLOAT_OUT_BOY_EEPROM_LEN])
+                        })
+                        .is_ok()
+                );
+            }
+            FloatOutBoyConfigLoadOutcome::NotAttempted
+            | FloatOutBoyConfigLoadOutcome::Persisted => unreachable!(),
+        }
+        let writes_before = firmware.eeprom_write_count();
+        let started = SystemInstant::from_ticks(0);
+        let parked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+        let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+        state.make_parked_for_test(started);
+        state.set_disengage_and_brake_ticks_for_test(started, started);
+        let mut active = state.active_config_image();
+        assert!(active.editor().set(
+            crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
+            Angle::from_degrees(8.5)
+        ));
+        state.replace_active_config(&active);
+
+        for kind in [super::RestoreKind::Settings, super::RestoreKind::Lock(true)] {
+            let wrote = firmware.with_effects(|effects| {
+                state.execute_queued_config_restore(effects, kind, parked, false)
+            });
+            assert!(!wrote, "failure={failure:?} kind={kind:?}");
+            assert_eq!(
+                state.active_config_image(),
+                active,
+                "failure={failure:?} kind={kind:?}"
+            );
+            assert_eq!(
+                firmware.eeprom_write_count(),
+                writes_before,
+                "failure={failure:?} kind={kind:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn queued_lock_is_not_overwritten_by_other_restores() {
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.queue_config_restore(super::RestoreKind::Lock(true));
+    state.queue_config_restore(super::RestoreKind::Settings);
+    assert_eq!(
+        state.take_queued_config_restore(),
+        Some(super::RestoreKind::Lock(true))
+    );
+    assert_eq!(
+        state.take_queued_config_restore(),
+        Some(super::RestoreKind::Settings)
+    );
+    assert!(state.take_queued_config_restore().is_none());
+
+    state.queue_config_restore(super::RestoreKind::Flywheel);
+    state.queue_config_restore(super::RestoreKind::Lock(false));
+    assert_eq!(
+        state.take_queued_config_restore(),
+        Some(super::RestoreKind::Lock(false))
+    );
+    assert_eq!(
+        state.take_queued_config_restore(),
+        Some(super::RestoreKind::Flywheel)
+    );
+    assert!(state.take_queued_config_restore().is_none());
 }
 
 #[test]

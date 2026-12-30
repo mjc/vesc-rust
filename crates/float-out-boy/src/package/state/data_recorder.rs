@@ -273,27 +273,58 @@ impl FloatOutBoyShared {
         }
     }
 
+    fn read_ride_for_pending_recorder_frames(
+        &self,
+    ) -> Option<super::packet_response::RideTelemetrySnapshot> {
+        if self.recorder_queue.is_empty() {
+            return None;
+        }
+        let mut ride = super::packet_response::RideTelemetrySnapshot::default();
+        self.ride_telemetry.read_into(&mut ride).then_some(ride)
+    }
+
+    fn drain_recorder_queue_locked(
+        &self,
+        domain: &mut DataRecorderDomain,
+        ride: super::packet_response::RideTelemetrySnapshot,
+    ) {
+        for _ in 0..self.recorder_queue.capacity() {
+            let Some(frame) = self.recorder_queue.pop(&mut domain.rx) else {
+                break;
+            };
+            let snapshot = recorder_snapshot_from_channels(ride, frame);
+            let _ = domain
+                .recorder
+                .sample_with(frame.timestamp, || encode_sample(snapshot));
+        }
+        self.sync_recorder_flags(&domain.recorder);
+    }
+
     /// Drain all lock-free IMU frames queued for the data recorder.
     ///
     /// Fast-paths immediately without locking `data_recorder` when empty, and
     /// reads `ride_telemetry` wait-free so no state lock is ever acquired.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn drain_recorder_queue(&self, token: &mut impl LockToken) {
-        if self.recorder_queue.is_empty() {
+        let Some(ride) = self.read_ride_for_pending_recorder_frames() else {
             return;
-        }
-        let mut ride = super::packet_response::RideTelemetrySnapshot::default();
-        if !self.ride_telemetry.read_into(&mut ride) {
-            return;
-        }
+        };
         self.data_recorder.with_lock(token, |domain| {
-            while let Some(frame) = self.recorder_queue.pop(&mut domain.rx) {
-                let snapshot = recorder_snapshot_from_channels(ride, frame);
-                let _ = domain
-                    .recorder
-                    .sample_with(frame.timestamp, || encode_sample(snapshot));
-            }
-            self.sync_recorder_flags(&domain.recorder);
+            self.drain_recorder_queue_locked(domain, ride);
+        });
+    }
+
+    /// Try to drain up to one full queue of lock-free IMU frames without blocking.
+    ///
+    /// Returns immediately if `recorder_queue` is empty, `ride_telemetry` is
+    /// unavailable, or `data_recorder` is currently locked by another thread.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn try_drain_recorder_queue(&self, token: &mut impl LockToken) {
+        let Some(ride) = self.read_ride_for_pending_recorder_frames() else {
+            return;
+        };
+        let _ = self.data_recorder.try_with_lock(token, |domain| {
+            self.drain_recorder_queue_locked(domain, ride);
         });
     }
 
@@ -411,8 +442,11 @@ impl FloatOutBoyShared {
         data_buffer: &mut [u8],
         token: &mut impl LockToken,
     ) -> DataRecorderReplySnapshot {
-        self.drain_recorder_queue(token);
+        let pending_ride = self.read_ride_for_pending_recorder_frames();
         self.data_recorder.with_lock(token, |domain| {
+            if let Some(ride) = pending_ride {
+                self.drain_recorder_queue_locked(domain, ride);
+            }
             let recorder = &mut domain.recorder;
             if !recorder.has_capability() {
                 self.sync_recorder_flags(recorder);

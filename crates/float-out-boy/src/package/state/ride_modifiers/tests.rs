@@ -170,7 +170,7 @@ fn turn_tilt_yaw_rate_matches_over_equal_time_at_different_cadences() {
 }
 
 #[test]
-fn disabling_turn_tilt_preserves_an_existing_setpoint_like_refloat() {
+fn disabling_turn_tilt_ramps_existing_setpoint_back_to_zero() {
     let mut config = FloatOutBoyConfigImage::defaults();
     let mut editor = config.editor();
     assert!(editor.set(
@@ -208,9 +208,20 @@ fn disabling_turn_tilt_preserves_an_existing_setpoint_like_refloat() {
         crate::config::FloatOutBoyBalanceConfig::TURN_TILT_STRENGTH_FIELD,
         PidScale::new(0.0)
     ));
-    let disabled = state.advance(&config, input()).turn_tilt();
+    let mut disabled = active;
+    for _ in 0..2_000 {
+        disabled = state.advance(&config, input()).turn_tilt();
+    }
 
-    assert_eq!(disabled, active);
+    assert!(disabled < active);
+    assert!(disabled.abs() < Angle::from_degrees(0.05));
+}
+
+#[test]
+fn clamp_f32_replaces_nan_with_clamped_zero() {
+    assert_f32_eq!(clamp_f32(f32::NAN, -5.0, 5.0), 0.0);
+    assert_f32_eq!(clamp_f32(f32::NAN, 1.0, 5.0), 1.0);
+    assert_f32_eq!(clamp_f32(f32::NAN, -5.0, -1.0), -1.0);
 }
 
 #[test]

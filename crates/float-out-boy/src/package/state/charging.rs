@@ -1,5 +1,5 @@
 use crate::package::RideData;
-use crate::protocol::FloatOutBoyChargingState;
+use crate::protocol::{FloatOutBoyChargingState, FloatOutBoyRunState};
 use vescpkg_rs::SystemInstant;
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::VescMessage;
@@ -23,6 +23,10 @@ pub(super) fn handle_command(payloads: &mut RideData, payload: &[u8]) -> bool {
     let Some(command) = ChargingStateCommand::decode(payload) else {
         return false;
     };
+
+    if command.charging != 0 && payloads.ride_state().run_state() == FloatOutBoyRunState::Running {
+        return false;
+    }
 
     let (voltage, current) = match command.charging {
         0 => (
@@ -58,6 +62,8 @@ pub(super) fn timeout(payloads: &mut RideData, now: SystemInstant, last_update: 
     }
 
     payloads.set_ride_state(ride_state.with_charging(FloatOutBoyChargingState::NotCharging));
+    payloads.charging_voltage = BatteryVoltage::new(Voltage::ZERO);
+    payloads.charging_current = BatteryCurrent::new(Current::ZERO);
 }
 
 #[cfg(test)]

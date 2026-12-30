@@ -144,3 +144,27 @@ fn reverse_stop_should_enter_and_check_fault_cover_active_and_footpad_states() {
         Some(crate::protocol::FloatOutBoyStopCondition::ReverseStop)
     );
 }
+
+#[test]
+fn activating_reverse_stop_above_threshold_refreshes_stale_timer() {
+    let mut reverse = ReverseStop::new();
+    let elapsed = VescSeconds::from_seconds(1.0 / 832.0);
+    reverse.reset(Distance::from_meters(1.0));
+
+    let activated_at = SystemInstant::from_ticks(100_000);
+    reverse.update(
+        Distance::from_meters(0.97),
+        Rpm::from_revolutions_per_minute(-500.0),
+        Angle::from_degrees(8.0),
+        activated_at,
+        true,
+        elapsed,
+    );
+
+    assert!(reverse.active());
+    assert_eq!(reverse.check_fault(true, activated_at), None);
+    assert_eq!(
+        reverse.check_fault(true, SystemInstant::from_ticks(130_001)),
+        Some(crate::protocol::FloatOutBoyStopCondition::ReverseStop)
+    );
+}

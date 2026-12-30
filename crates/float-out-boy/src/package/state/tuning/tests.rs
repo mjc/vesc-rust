@@ -85,3 +85,115 @@ fn full_res_runtime_tune_ignores_incomplete_override_block() {
     edit_full_res_runtime_tune(&mut config.editor(), &payload);
     assert_eq!(config, FloatOutBoyConfigImage::defaults());
 }
+
+#[test]
+fn tune_commands_are_rejected_in_flywheel_and_handtest_modes() {
+    use crate::package::callbacks::TuneCommand;
+    use crate::package::test_support::board;
+    use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+    use vescpkg_rs::SystemInstant;
+
+    let commands: &[(TuneCommand, &[u8])] = &[
+        (TuneCommand::Defaults, &[]),
+        (TuneCommand::Runtime, &[0x12; 16]),
+        (TuneCommand::Tilt, &[1, 15, 85, 25, 30]),
+        (
+            TuneCommand::Other,
+            &[0xFE, 25, 20, 15, 25, 7, 110, 30, 20, 25, 35, 40],
+        ),
+        (TuneCommand::Booster, &[0xA3, 0x04, 0x21, 0xF2]),
+    ];
+
+    for mode in [FloatOutBoyMode::Flywheel, FloatOutBoyMode::Handtest] {
+        for &(command, payload) in commands {
+            let mut state = board(FloatOutBoyRunState::Ready, mode);
+            let before = state.serialized_config;
+            assert!(
+                !state.apply_tune_config(command, payload, SystemInstant::from_ticks(1)),
+                "command {command:?} must be rejected in mode {mode:?}"
+            );
+            assert_eq!(state.serialized_config, before);
+        }
+    }
+}
+
+#[test]
+fn tune_defaults_is_rejected_while_running() {
+    use crate::config::FloatOutBoyBalanceConfig;
+    use crate::package::callbacks::TuneCommand;
+    use crate::package::test_support::board;
+    use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+    use vescpkg_rs::{AngleCurrentGain, SystemInstant};
+
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    assert!(state.serialized_config.editor().set(
+        FloatOutBoyBalanceConfig::KP_FIELD,
+        AngleCurrentGain::new(12.0)
+    ));
+    let before = state.serialized_config;
+
+    assert!(!state.apply_tune_config(TuneCommand::Defaults, &[], SystemInstant::from_ticks(1)));
+    assert_eq!(state.serialized_config, before);
+}
+
+#[test]
+fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
+    use crate::package::callbacks::TuneCommand;
+    use crate::package::test_support::board;
+    use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+    use vescpkg_rs::SystemInstant;
+
+    // Coarse RtTune with kp2 nibble == 0.
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    let before = state.serialized_config;
+    let mut coarse = [0_u8; 16];
+    coarse[0] = 0x02;
+    assert!(!state.apply_tune_config(TuneCommand::Runtime, &coarse, SystemInstant::from_ticks(1)));
+    assert_eq!(state.serialized_config, before);
+
+    // Full-res RtTune with kp == 0.
+    let mut words = [100_u16; 34];
+    words[0] = 0;
+    assert!(!state.apply_tune_config(
+        TuneCommand::Runtime,
+        &full_res_payload(words),
+        SystemInstant::from_ticks(1),
+    ));
+    assert_eq!(state.serialized_config, before);
+
+    // Full-res RtTune with kp2 == 0.
+    let mut words = [100_u16; 34];
+    words[1] = 0;
+    assert!(!state.apply_tune_config(
+        TuneCommand::Runtime,
+        &full_res_payload(words),
+        SystemInstant::from_ticks(1),
+    ));
+    assert_eq!(state.serialized_config, before);
+
+    // Full-res RtTune with valid non-zero kp and kp2 succeeds even with zero coarse prefix.
+    let mut words = [100_u16; 34];
+    words[0] = 200;
+    words[1] = 50;
+    assert!(state.apply_tune_config(
+        TuneCommand::Runtime,
+        &full_res_payload(words),
+        SystemInstant::from_ticks(1),
+    ));
+    assert_f32_eq!(
+        state
+            .serialized_config
+            .balance()
+            .kp()
+            .effective_amps_per_degree(),
+        20.0
+    );
+    assert_f32_eq!(
+        state
+            .serialized_config
+            .balance()
+            .kp2()
+            .as_amps_per_degree_per_second(),
+        0.5
+    );
+}

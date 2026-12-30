@@ -5,6 +5,7 @@ use crate::config::{
     FloatOutBoyStartupConfig as S,
 };
 use crate::package::callbacks::TuneCommand;
+use crate::protocol::FloatOutBoyMode;
 use vescpkg_rs::{CustomConfigRawField, SystemInstant};
 
 impl FloatOutBoyConfigEditor<'_> {
@@ -562,6 +563,17 @@ fn edit_booster_tune(config: &mut FloatOutBoyConfigEditor<'_>, payload: &[u8]) -
     true
 }
 
+fn runtime_tune_zeroes_kp(payload: &[u8]) -> bool {
+    if let Some(full_res) = payload.get(FULL_RES_RUNTIME_TUNE_OFFSET..FULL_RES_RUNTIME_TUNE_LEN)
+        && let Some(&[kp, kp2]) = full_res.as_chunks::<2>().0.first_chunk::<2>()
+    {
+        return i16::from_be_bytes(kp) <= 0 || i16::from_be_bytes(kp2) <= 0;
+    }
+    payload
+        .first_chunk::<12>()
+        .is_some_and(|chunk| chunk[0] >> 4 == 0)
+}
+
 impl FloatOutBoyPackageState {
     pub(in crate::package) fn apply_tune_config(
         &mut self,
@@ -569,12 +581,22 @@ impl FloatOutBoyPackageState {
         payload: &[u8],
         now: SystemInstant,
     ) -> bool {
+        if self.all_data_payloads.ride_state().mode() != FloatOutBoyMode::Normal {
+            return false;
+        }
+        let running = self.is_running();
         let brake_tune = match command {
             TuneCommand::Defaults => {
+                if running {
+                    return false;
+                }
                 self.serialized_config.reset_tune_defaults_in_place();
                 true
             }
             TuneCommand::Runtime => {
+                if running && runtime_tune_zeroes_kp(payload) {
+                    return false;
+                }
                 let mut editor = self.serialized_config.editor();
                 edit_primary_runtime_tune(&mut editor, payload);
                 edit_torque_runtime_tune(&mut editor, payload);

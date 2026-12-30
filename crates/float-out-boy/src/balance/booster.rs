@@ -53,7 +53,7 @@ impl Branch {
         // C map: `booster.c:63-72` applies a deadband, linear ramp, then
         // saturated current in the proportional angle's direction.
         let offset = proportional.abs() - angle;
-        if offset <= Angle::ZERO {
+        if !offset.is_finite() || offset <= Angle::ZERO {
             MotorTorque::ZERO
         } else if offset < ramp {
             torque.scaled_by((offset * proportional.signum()) / ramp)
@@ -76,6 +76,13 @@ impl LoopInput {
         let proportional = self.setpoint - self.brake_tilt_setpoint - self.raw_pitch;
         // C map: Refloat configures booster current as a 1 Hz EMA.
         let target = branch.target_torque(config, self.motor_erpm, proportional);
-        previous.lerp(target, alpha_1hz.as_ratio())
+        let next = previous.lerp(target, alpha_1hz.as_ratio());
+        if next.is_finite() {
+            next
+        } else if previous.is_finite() {
+            previous
+        } else {
+            MotorTorque::ZERO
+        }
     }
 }

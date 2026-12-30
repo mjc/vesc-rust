@@ -189,6 +189,121 @@ fn imu_callback_sample_age_boundary_accepts_sub_100ms_and_handles_timer_wrap() {
 }
 
 #[test]
+fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
+    use super::{
+        FloatOutBoyImuRead, MainToImuConfig, MainToImuConfigPayload, MainToImuEvents,
+        MainToImuEventsPayload, MainToImuFast,
+    };
+    use crate::package::FloatOutBoyShared;
+
+    let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    let (shared, imu_perms, _app_perms, mut tokens) =
+        FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut imu = FloatOutBoyImuRead::from_perms_for_test(imu_perms);
+
+    assert!(imu.refresh_control(&shared));
+    let baseline = imu.core.last_control;
+    let baseline_seq = imu.last_control_seq;
+    let baseline_cfg_gen = imu.last_cfg_gen;
+    let baseline_events_gen = imu.last_events_gen;
+    let next_cfg_gen = baseline_cfg_gen.wrapping_add(1);
+    let next_events_gen = baseline_events_gen.wrapping_add(1);
+
+    // Mismatched events_gen: fast must not mutate last_control or tracked seq/gens.
+    let stale_events_fast = MainToImuFast {
+        cfg_gen: baseline_cfg_gen,
+        events_gen: next_events_gen,
+        brake_current: MotorCurrent::new(Current::from_amps(12.25)),
+        ..MainToImuFast::default()
+    };
+    shared
+        .main_to_imu
+        .write_ref(&mut tokens.main_seed.tx.main_to_imu_tx, &stale_events_fast);
+    assert!(!imu.refresh_control(&shared));
+    assert_eq!(imu.core.last_control, baseline);
+    assert_eq!(imu.last_control_seq, baseline_seq);
+    assert_eq!(imu.last_cfg_gen, baseline_cfg_gen);
+    assert_eq!(imu.last_events_gen, baseline_events_gen);
+
+    // Matching events_gen but mismatched cfg_gen: neither events nor fast may commit.
+    let matching_events = MainToImuEvents {
+        events_gen: next_events_gen,
+        payload: MainToImuEventsPayload {
+            balance_reset_epoch: 42,
+            ..MainToImuEventsPayload::default()
+        },
+    };
+    shared.main_to_imu_events.write_ref(
+        &mut tokens.main_seed.tx.main_to_imu_events_tx,
+        &matching_events,
+    );
+    let stale_cfg_fast = MainToImuFast {
+        cfg_gen: next_cfg_gen,
+        events_gen: next_events_gen,
+        brake_current: MotorCurrent::new(Current::from_amps(34.5)),
+        ..MainToImuFast::default()
+    };
+    shared
+        .main_to_imu
+        .write_ref(&mut tokens.main_seed.tx.main_to_imu_tx, &stale_cfg_fast);
+    assert!(!imu.refresh_control(&shared));
+    assert_eq!(imu.core.last_control, baseline);
+    assert_eq!(imu.last_control_seq, baseline_seq);
+    assert_eq!(imu.last_cfg_gen, baseline_cfg_gen);
+    assert_eq!(imu.last_events_gen, baseline_events_gen);
+
+    // Publishing matching cfg commits cfg, events, and fast atomically.
+    let matching_cfg = MainToImuConfig {
+        cfg_gen: next_cfg_gen,
+        payload: MainToImuConfigPayload {
+            mahony_kp: MahonyPitchGain::new(1.75),
+            ..MainToImuConfigPayload::default()
+        },
+    };
+    shared
+        .main_to_imu_cfg
+        .write_ref(&mut tokens.main_seed.tx.main_to_imu_cfg_tx, &matching_cfg);
+    assert!(imu.refresh_control(&shared));
+    assert_f32_eq!(
+        imu.core.last_control.brake_current.current().as_amps(),
+        34.5
+    );
+    assert_eq!(imu.core.last_control.balance_reset_epoch, 42);
+    assert_f32_eq!(imu.core.last_control.mahony_kp.value(), 1.75);
+    assert_eq!(imu.last_cfg_gen, next_cfg_gen);
+    assert_eq!(imu.last_events_gen, next_events_gen);
+    assert_ne!(imu.last_control_seq, baseline_seq);
+}
+
+#[test]
+fn publish_outputs_skips_rejected_samples() {
+    use super::{FloatOutBoyImuRead, ImuToMainTelemetry};
+    use crate::package::FloatOutBoyShared;
+
+    let state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Flywheel);
+    let (shared, imu_perms, _app_perms, _tokens) =
+        FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut imu = FloatOutBoyImuRead::from_perms_for_test(imu_perms);
+
+    let rejected = ImuToMainTelemetry {
+        pitch: Angle::from_degrees(88.0),
+        sample_seq: 7,
+        parking_brake_active: true,
+        ..ImuToMainTelemetry::default()
+    };
+    imu.publish_outputs(&shared, false, SystemInstant::from_ticks(10), rejected);
+    let after_reject = shared.imu_to_main.try_read().unwrap();
+    assert_eq!(after_reject.sample_seq, 0);
+    assert!(!after_reject.parking_brake_active);
+
+    imu.publish_outputs(&shared, true, SystemInstant::from_ticks(11), rejected);
+    let after_accept = shared.imu_to_main.try_read().unwrap();
+    assert_eq!(after_accept.sample_seq, 7);
+    assert_f32_eq!(after_accept.pitch.as_degrees(), 88.0);
+    assert!(after_accept.parking_brake_active);
+}
+
+#[test]
 fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     use super::ImuToMainTelemetry;
     use crate::package::RideData;

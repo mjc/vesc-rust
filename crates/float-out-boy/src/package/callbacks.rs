@@ -347,8 +347,11 @@ impl FloatOutBoyAppData {
     }
 
     #[inline]
-    fn push_main_cmd(&mut self, shared: &FloatOutBoyShared, cmd: MainCommand) {
-        let _ = shared.main_cmd_queue.push(&mut self.main_cmd_tx, cmd);
+    fn push_main_cmd(&mut self, shared: &FloatOutBoyShared, cmd: MainCommand) -> bool {
+        shared
+            .main_cmd_queue
+            .push(&mut self.main_cmd_tx, cmd)
+            .is_ok()
     }
 }
 
@@ -433,11 +436,10 @@ fn handle_rt_tune_packet(
         shared
             .rt_tune_full
             .write_ref(&mut app_data.rt_tune_full_tx, &words);
-        app_data.push_main_cmd(shared, MainCommand::RtTuneFull);
+        app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
     } else {
-        app_data.push_main_cmd(shared, MainCommand::rt_tune(payload));
+        app_data.push_main_cmd(shared, MainCommand::rt_tune(payload))
     }
-    true
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -542,7 +544,7 @@ fn handle_lights_control_packet(
             value: *value,
             seq: app_data.lights_cmd_seq,
         };
-        app_data.push_main_cmd(shared, cmd);
+        let _ = app_data.push_main_cmd(shared, cmd);
     }
     let enabled = if app_data.lights_override_mask & 1 != 0 {
         app_data.lights_override_value & 1 != 0
@@ -623,14 +625,13 @@ fn dispatch_main_write_command(
         Command::Remote => MainCommand::remote(payload),
         Command::AlertsControl => {
             if payload.first() == Some(&1) {
-                app_data.push_main_cmd(shared, MainCommand::AlertsClearFatal);
+                return Some(app_data.push_main_cmd(shared, MainCommand::AlertsClearFatal));
             }
             return Some(true);
         }
         _ => return None,
     };
-    app_data.push_main_cmd(shared, cmd);
-    Some(true)
+    Some(app_data.push_main_cmd(shared, cmd))
 }
 
 pub(super) fn dispatch_app_data<T, N>(

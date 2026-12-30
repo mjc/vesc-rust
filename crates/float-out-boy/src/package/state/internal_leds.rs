@@ -106,9 +106,8 @@ impl InternalLedStepSnapshot {
     }
 
     pub(in crate::package) fn needs_publication(&self, outcome: &InternalLedStepOutcome) -> bool {
-        // Only a hardware refresh can change pins or need a retry. It always
-        // clears the published status, even when replacing a working strip.
-        self.operational != Some(outcome.operational)
+        // Publish retry requests directly instead of relying on callers clearing `operational`.
+        outcome.retry_refresh || self.operational != Some(outcome.operational)
     }
 }
 

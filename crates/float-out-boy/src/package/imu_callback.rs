@@ -129,6 +129,28 @@ pub(in crate::package) struct MainToImuFast {
     pub(in crate::package) traction_control: bool,
 }
 
+impl MainToImuFast {
+    fn empty_staging() -> Self {
+        Self {
+            cfg_gen: 0,
+            events_gen: 0,
+            brake_current: MotorCurrent::ZERO,
+            setpoint_board: Angle::ZERO,
+            setpoint_brake_tilt: Angle::ZERO,
+            electrical_speed: ElectricalSpeed::default(),
+            motor_current: MotorCurrent::ZERO,
+            vehicle_speed: Speed::ZERO,
+            smoothed_motor_erpm: Rpm::ZERO,
+            motor_current_limits: DirectionalCurrentLimits::default(),
+            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
+            move_target: None,
+            ride_state: FloatOutBoyRideState::default(),
+            parking_brake_mode: ParkingBrakeMode::default(),
+            traction_control: false,
+        }
+    }
+}
+
 impl Default for MainToImuFast {
     fn default() -> Self {
         let default_config = FloatOutBoyConfigImage::default();
@@ -239,6 +261,7 @@ pub(in crate::package) struct ImuToMainTelemetry {
     pub(in crate::package) latency_excess_ms: f32,
     pub(in crate::package) last_sample_ticks: SystemInstant,
     pub(in crate::package) brake_timer_ticks: SystemInstant,
+    pub(in crate::package) parking_brake_active: bool,
     pub(in crate::package) sample_seq: u32,
     pub(in crate::package) applied_balance_reset_epoch: u32,
 }
@@ -318,7 +341,7 @@ impl Default for MainToImuControl {
 
 impl MainToImuControl {
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_fast(&mut self, fast: &MainToImuFast) -> (u32, u32) {
+    pub(in crate::package) fn apply_fast(&mut self, fast: &MainToImuFast) {
         self.brake_current = fast.brake_current;
         self.setpoint_board = fast.setpoint_board;
         self.setpoint_brake_tilt = fast.setpoint_brake_tilt;
@@ -332,21 +355,18 @@ impl MainToImuControl {
         self.ride_state = fast.ride_state;
         self.parking_brake_mode = fast.parking_brake_mode;
         self.traction_control = fast.traction_control;
-        (fast.cfg_gen, fast.events_gen)
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_cfg(&mut self, cfg: &MainToImuConfig) -> u32 {
+    pub(in crate::package) fn apply_cfg(&mut self, cfg: &MainToImuConfig) {
         self.active_balance_loop_config = cfg.payload.active_balance_loop_config;
         self.mahony_kp = cfg.payload.mahony_kp;
         self.mahony_kp_roll = cfg.payload.mahony_kp_roll;
         self.flywheel_offsets = cfg.payload.flywheel_offsets;
-        cfg.cfg_gen
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_events(&mut self, events: &MainToImuEvents) -> u32 {
-        let p = &events.payload;
+    pub(in crate::package) fn apply_events_payload(&mut self, p: &MainToImuEventsPayload) {
         self.balance_reset_epoch = p.balance_reset_epoch;
         self.filter_init_epoch = p.filter_init_epoch;
         self.filter_init_orientation = p.filter_init_orientation;
@@ -359,7 +379,6 @@ impl MainToImuControl {
         self.imu_check_epoch = p.imu_check_epoch;
         self.imu_check_state = p.imu_check_state;
         self.imu_check_now = p.imu_check_now;
-        events.events_gen
     }
 }
 
@@ -568,6 +587,7 @@ impl ImuCore {
             latency_excess_ms: self.latency_tracker.excess_ms(),
             last_sample_ticks: self.last_sample_ticks,
             brake_timer_ticks: self.motor_control.brake_timer_ticks(),
+            parking_brake_active: self.motor_control.parking_brake_active(),
             sample_seq: self.sample_seq,
             applied_balance_reset_epoch: self.last_balance_reset_epoch,
         }
@@ -692,6 +712,8 @@ impl ImuCore {
 
 pub struct FloatOutBoyImuRead {
     core: ImuCore,
+    staging_fast: MainToImuFast,
+    staging_events: MainToImuEvents,
     last_control_seq: u32,
     last_cfg_gen: u32,
     last_events_gen: u32,
@@ -705,6 +727,8 @@ impl FloatOutBoyImuRead {
     ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(FloatOutBoyImuRead {
             core: ImuCore::default_in_place(),
+            staging_fast: MainToImuFast::empty_staging(),
+            staging_events: MainToImuEvents::default(),
             last_control_seq: u32::MAX,
             last_cfg_gen: u32::MAX,
             last_events_gen: u32::MAX,
@@ -717,6 +741,8 @@ impl FloatOutBoyImuRead {
     pub(in crate::package) fn from_perms_for_test(perms: ImuChannelPerms) -> Self {
         Self {
             core: ImuCore::new(),
+            staging_fast: MainToImuFast::empty_staging(),
+            staging_events: MainToImuEvents::default(),
             last_control_seq: u32::MAX,
             last_cfg_gen: u32::MAX,
             last_events_gen: u32::MAX,
@@ -736,40 +762,35 @@ impl FloatOutBoyImuRead {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn refresh_fast(&mut self, shared: &FloatOutBoyShared) -> Option<(u32, u32)> {
+    fn read_fast_into_staging(&mut self, shared: &FloatOutBoyShared) -> bool {
+        shared.main_to_imu.try_read_into(&mut self.staging_fast)
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn read_matching_events_into_staging(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        expected_gen: u32,
+    ) -> bool {
         shared
-            .main_to_imu
-            .try_read_with(|fast| self.core.last_control.apply_fast(fast))
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn refresh_cfg(&mut self, shared: &FloatOutBoyShared, expected_gen: u32) -> bool {
-        let Some(cfg_gen) = shared
-            .main_to_imu_cfg
-            .try_read_with(|cfg| self.core.last_control.apply_cfg(cfg))
-        else {
-            return false;
-        };
-        if cfg_gen != expected_gen {
-            return false;
-        }
-        self.last_cfg_gen = cfg_gen;
-        true
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn refresh_events(&mut self, shared: &FloatOutBoyShared, expected_gen: u32) -> bool {
-        let Some(events_gen) = shared
             .main_to_imu_events
-            .try_read_with(|events| self.core.last_control.apply_events(events))
-        else {
-            return false;
-        };
-        if events_gen != expected_gen {
-            return false;
-        }
-        self.last_events_gen = events_gen;
-        true
+            .try_read_into(&mut self.staging_events)
+            && self.staging_events.events_gen == expected_gen
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn try_apply_matching_cfg(&mut self, shared: &FloatOutBoyShared, expected_gen: u32) -> bool {
+        shared
+            .main_to_imu_cfg
+            .try_read_with(|cfg| {
+                if cfg.cfg_gen == expected_gen {
+                    self.core.last_control.apply_cfg(cfg);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -778,19 +799,27 @@ impl FloatOutBoyImuRead {
         if seq & 1 != 0 || seq == self.last_control_seq {
             return false;
         }
-        let Some((cfg_gen, events_gen)) = self.refresh_fast(shared) else {
+        if !self.read_fast_into_staging(shared) {
             return false;
-        };
-        let mut ready = true;
-        if cfg_gen != self.last_cfg_gen {
-            ready &= self.refresh_cfg(shared, cfg_gen);
         }
-        if events_gen != self.last_events_gen {
-            ready &= self.refresh_events(shared, events_gen);
+        let cfg_gen = self.staging_fast.cfg_gen;
+        let events_gen = self.staging_fast.events_gen;
+        let events_changed = events_gen != self.last_events_gen;
+        if events_changed && !self.read_matching_events_into_staging(shared, events_gen) {
+            return false;
         }
-        if ready {
-            self.last_control_seq = seq;
+        if cfg_gen != self.last_cfg_gen && !self.try_apply_matching_cfg(shared, cfg_gen) {
+            return false;
         }
+        if events_changed {
+            self.core
+                .last_control
+                .apply_events_payload(&self.staging_events.payload);
+        }
+        self.core.last_control.apply_fast(&self.staging_fast);
+        self.last_cfg_gen = cfg_gen;
+        self.last_events_gen = events_gen;
+        self.last_control_seq = seq;
         true
     }
 
@@ -802,8 +831,11 @@ impl FloatOutBoyImuRead {
         now: SystemInstant,
         frame: ImuToMainTelemetry,
     ) {
+        if !accepted {
+            return;
+        }
         shared.imu_to_main.write_ref(&mut self.imu_tx, &frame);
-        if accepted && shared.recorder_active.is_set() {
+        if shared.recorder_active.is_set() {
             let _ = shared.recorder_queue.push(
                 &mut self.recorder_tx,
                 RecorderSampleFrame::from_imu(now, frame),
@@ -825,7 +857,7 @@ impl vescpkg_rs::ImuReadHandler<FloatOutBoyShared> for FloatOutBoyImuRead {
         let imu = fw.imu();
         let sampled_at = clock.high_res_now();
         let imu_ready = imu.is_ready();
-        let attitude = (imu.pitch(), imu.roll());
+        let attitude = imu.try_attitude();
         let motor = fw.motor();
 
         // 100% lock-free: fast-path skips copying MainToImuControl when unchanged;
@@ -833,6 +865,10 @@ impl vescpkg_rs::ImuReadHandler<FloatOutBoyShared> for FloatOutBoyImuRead {
         if self.refresh_control(shared) {
             self.core.apply_cached_control();
         }
+
+        let Some(attitude) = attitude else {
+            return;
+        };
 
         let (accepted, now, frame) = self
             .core

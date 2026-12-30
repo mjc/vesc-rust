@@ -252,6 +252,8 @@ impl FloatOutBoyConfigImage {
                 .as_revolutions_per_minute()
                 > 0.0
             && balance.turn_tilt_yaw_aggregate().as_degrees() > 0.0
+            && balance.atr_amps_accel_ratio().value() > 0.0
+            && balance.atr_amps_decel_ratio().value() > 0.0
             && haptic.duty_frequency().as_hertz() > 0.0
             && haptic.error_frequency().as_hertz() > 0.0
             && haptic.vibrate_frequency().as_hertz() > 0.0)

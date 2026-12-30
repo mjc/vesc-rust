@@ -24,6 +24,7 @@ pub(super) struct BmsRuntimeState {
     monitor: BmsMonitor,
     config: BmsConfig,
     alert_ticks: SystemInstant,
+    needs_start_epoch_reset: bool,
 }
 
 impl Default for BmsRuntimeState {
@@ -32,6 +33,7 @@ impl Default for BmsRuntimeState {
             monitor: BmsMonitor::new(REFLOAT_BMS_POLICY()),
             config: BmsConfig::Disabled,
             alert_ticks: SystemInstant::default(),
+            needs_start_epoch_reset: false,
         }
     }
 }
@@ -45,17 +47,28 @@ impl BmsRuntimeState {
 
     pub(super) fn initialize_start_epoch(&mut self, now: SystemInstant) {
         self.monitor.initialize_start_epoch(now);
+        self.needs_start_epoch_reset = false;
     }
 
     pub(super) fn configure(&mut self, config: BmsConfig) {
-        if self.enabled() && config == BmsConfig::Disabled {
+        let was_enabled = self.enabled();
+        let is_enabled = matches!(config, BmsConfig::Enabled(_));
+        if was_enabled && !is_enabled {
             self.monitor = BmsMonitor::new(REFLOAT_BMS_POLICY());
+            self.needs_start_epoch_reset = false;
+        } else if !was_enabled && is_enabled {
+            self.needs_start_epoch_reset = true;
         }
         self.config = config;
     }
 
     pub(super) fn refresh(&mut self, now: SystemInstant) {
         if let BmsConfig::Enabled(thresholds) = self.config {
+            if self.needs_start_epoch_reset {
+                // Keep any sample that arrived between enable and the first refresh.
+                self.monitor.initialize_start_epoch(now);
+                self.needs_start_epoch_reset = false;
+            }
             self.monitor.refresh(thresholds, now);
         }
     }
@@ -155,5 +168,22 @@ mod tests {
         runtime.refresh(restarted_at);
         assert_eq!(runtime.sample(), sample());
         assert_eq!(runtime.faults(), BmsFaults::empty());
+    }
+
+    #[test]
+    fn enabling_bms_after_boot_resets_connection_grace_window() {
+        let mut runtime = BmsRuntimeState::default();
+        runtime.initialize_start_epoch(SystemInstant::from_ticks(0));
+
+        let enabled_at = SystemInstant::from_ticks(100_000);
+        runtime.configure(BmsConfig::Enabled(thresholds()));
+        runtime.refresh(enabled_at);
+        assert_eq!(runtime.faults(), BmsFaults::empty());
+
+        runtime.refresh(SystemInstant::from_ticks(150_000));
+        assert_eq!(runtime.faults(), BmsFaults::empty());
+
+        runtime.refresh(SystemInstant::from_ticks(150_001));
+        assert_eq!(runtime.faults(), BmsFaults::CONNECTION);
     }
 }

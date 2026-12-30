@@ -298,6 +298,67 @@ fn disabled_config_applies_when_imu_timeout_stops_running() {
 }
 
 #[test]
+fn imu_timeout_while_running_commands_motor_stop_and_idle_brake() {
+    {
+        let stationary = FirmwareTest::new();
+        stationary.set_imu_ready(true);
+        let imu = stationary.imu();
+        let motor = stationary.motor();
+        let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+        state.initialize_shared_time_epochs(SystemInstant::from_ticks(0));
+        state.initialize_imu_timeout(SystemInstant::from_ticks(0));
+
+        let mut local = super::MainLoopLocalState::for_state(&state);
+        let _ = state.refresh_main_loop_runtime_state(
+            &mut local,
+            &stationary.telemetry(),
+            &imu,
+            &motor,
+            AdcVoltage::new(Voltage::from_volts(3.0)),
+            AdcVoltage::new(Voltage::from_volts(3.0)),
+            SystemInstant::from_ticks(1_001),
+        );
+        assert_eq!(
+            state.all_data_payloads().ride_state().run_state(),
+            FloatOutBoyRunState::Ready
+        );
+        assert!(stationary.reset_timeout_count() >= 1);
+        assert_eq!(stationary.current_command_count(), 1);
+        assert_f32_eq!(stationary.commanded_current().current().as_amps(), 0.0);
+    }
+
+    let moving = FirmwareTest::new().with_runtime_motor(
+        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(5_000.0)),
+        VehicleSpeed::new(Speed::from_meters_per_second(5.0)),
+        TotalMotorCurrent::new(Current::ZERO),
+        InputCurrent::new(Current::ZERO),
+        DutyCycle::new(SignedRatio::from_ratio_const(0.2)),
+    );
+    moving.set_imu_ready(true);
+    let imu = moving.imu();
+    let motor = moving.motor();
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    state.initialize_shared_time_epochs(SystemInstant::from_ticks(0));
+    state.initialize_imu_timeout(SystemInstant::from_ticks(0));
+    let mut local = super::MainLoopLocalState::for_state(&state);
+    let _ = state.refresh_main_loop_runtime_state(
+        &mut local,
+        &moving.telemetry(),
+        &imu,
+        &motor,
+        AdcVoltage::new(Voltage::from_volts(3.0)),
+        AdcVoltage::new(Voltage::from_volts(3.0)),
+        SystemInstant::from_ticks(1_001),
+    );
+    assert_eq!(
+        state.all_data_payloads().ride_state().run_state(),
+        FloatOutBoyRunState::Ready
+    );
+    assert!(moving.reset_timeout_count() >= 1);
+    assert_eq!(moving.brake_current_command_count(), 1);
+}
+
+#[test]
 fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     let app_data = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new().with_runtime_motor(

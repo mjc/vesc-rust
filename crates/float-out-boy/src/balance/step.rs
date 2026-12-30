@@ -48,9 +48,14 @@ impl LoopState {
         target: MotorCurrent,
         elapsed: VescSeconds,
     ) -> MotorCurrent {
-        self.balance_current = self
+        let next = self
             .balance_current
             .lerp(target, super::ema_alpha(25.0, elapsed).as_ratio());
+        if next.is_finite() {
+            self.balance_current = next;
+        } else if !self.balance_current.is_finite() {
+            self.balance_current = MotorCurrent::ZERO;
+        }
         self.balance_current
     }
 }

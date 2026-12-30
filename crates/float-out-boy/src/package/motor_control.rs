@@ -41,12 +41,91 @@ impl From<ParkingBrakeMode> for u8 {
     }
 }
 
+/// Shared idle-brake and parking-brake state machine used by both the IMU loop
+/// and the dead-IMU main-loop timeout fallback.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) struct IdleBrakeState {
+    brake_timer_ticks: SystemInstant,
+    parking_brake_active: bool,
+}
+
+impl IdleBrakeState {
+    pub(in crate::package) const fn sync_from_imu(
+        &mut self,
+        brake_timer_ticks: SystemInstant,
+        parking_brake_active: bool,
+    ) {
+        self.brake_timer_ticks = brake_timer_ticks;
+        self.parking_brake_active = parking_brake_active;
+    }
+
+    #[cfg(test)]
+    pub(in crate::package) const fn set_brake_timer_ticks(&mut self, ticks: SystemInstant) {
+        self.brake_timer_ticks = ticks;
+    }
+
+    #[must_use]
+    pub(in crate::package) const fn brake_timer_ticks(self) -> SystemInstant {
+        self.brake_timer_ticks
+    }
+
+    #[must_use]
+    pub(in crate::package) const fn parking_brake_active(self) -> bool {
+        self.parking_brake_active
+    }
+
+    fn update_parking_brake(
+        &mut self,
+        run_state: FloatOutBoyRunState,
+        abs_erpm: Rpm,
+        parking_brake_mode: ParkingBrakeMode,
+    ) {
+        if parking_brake_mode == ParkingBrakeMode::ALWAYS
+            || parking_brake_mode == ParkingBrakeMode::IDLE
+                && run_state != FloatOutBoyRunState::Running
+                && abs_erpm < Rpm::from_revolutions_per_minute(50.0)
+        {
+            self.parking_brake_active = true;
+        } else if parking_brake_mode == ParkingBrakeMode::NEVER
+            || run_state == FloatOutBoyRunState::Running
+        {
+            self.parking_brake_active = false;
+        }
+    }
+
+    #[must_use]
+    pub(in crate::package) fn apply(
+        &mut self,
+        motor: &impl MotorOutput,
+        abs_erpm: Rpm,
+        run_state: FloatOutBoyRunState,
+        parking_brake_mode: ParkingBrakeMode,
+        brake_current: BrakeCurrent,
+        system_time_ticks: SystemInstant,
+    ) -> bool {
+        self.update_parking_brake(run_state, abs_erpm, parking_brake_mode);
+        motor.reset_timeout();
+        if abs_erpm > ERPM_MOVING_THRESHOLD {
+            self.brake_timer_ticks = system_time_ticks;
+        }
+        if system_time_ticks.wrapping_duration_since(self.brake_timer_ticks)
+            > TickDuration::saturating_from_secs(1)
+        {
+            motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok()
+        } else if self.parking_brake_active && abs_erpm < Rpm::from_revolutions_per_minute(2000.0) {
+            motor.set_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.0)));
+            true
+        } else {
+            motor.set_brake_current(brake_current).is_ok()
+        }
+    }
+}
+
 /// Allocation-free Float Out Boy motor-control state.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct MotorControl {
     disabled: bool,
-    parking_brake_active: bool,
-    brake_timer_ticks: SystemInstant,
+    idle_brake: IdleBrakeState,
     tone: ToneState,
 }
 
@@ -114,7 +193,13 @@ impl MotorControl {
     /// Return the tick timestamp of the last moving sample that refreshed the idle brake timer.
     #[must_use]
     pub const fn brake_timer_ticks(&self) -> SystemInstant {
-        self.brake_timer_ticks
+        self.idle_brake.brake_timer_ticks()
+    }
+
+    /// Return whether the idle parking brake is currently latched active.
+    #[must_use]
+    pub const fn parking_brake_active(&self) -> bool {
+        self.idle_brake.parking_brake_active()
     }
 
     /// Start or update current-modulated motor tone output.
@@ -216,47 +301,32 @@ impl MotorControl {
         }
 
         self.disabled = false;
-        if parking_brake_mode == ParkingBrakeMode::ALWAYS
-            || parking_brake_mode == ParkingBrakeMode::IDLE
-                && run_state != FloatOutBoyRunState::Running
-                && abs_erpm < Rpm::from_revolutions_per_minute(50.0)
-        {
-            self.parking_brake_active = true;
-        } else if parking_brake_mode == ParkingBrakeMode::NEVER
-            || run_state == FloatOutBoyRunState::Running
-        {
-            self.parking_brake_active = false;
-        }
 
         let requested_current = self
             .tone
             .next_current(requested_current)
             .or(requested_current);
         if let Some(command) = requested_current {
+            self.idle_brake
+                .update_parking_brake(run_state, abs_erpm, parking_brake_mode);
             motor.reset_timeout();
-            if motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok()
-                && motor.set_current(command).is_ok()
-            {
-                return true;
+            if command.current().as_amps().is_finite() {
+                motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok()
+                    && motor.set_current(command).is_ok()
+            } else {
+                let _ = motor.set_current(MotorCurrent::new(Current::ZERO));
+                false
             }
-        }
-
-        motor.reset_timeout();
-        if abs_erpm > ERPM_MOVING_THRESHOLD {
-            self.brake_timer_ticks = system_time_ticks;
-        }
-        if system_time_ticks.wrapping_duration_since(self.brake_timer_ticks)
-            > TickDuration::saturating_from_secs(1)
-        {
-            return motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok();
-        } else if self.parking_brake_active && abs_erpm < Rpm::from_revolutions_per_minute(2000.0) {
-            motor.set_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.0)));
         } else {
-            return motor
-                .set_brake_current(BrakeCurrent::new(brake_current.current()))
-                .is_ok();
+            self.idle_brake.apply(
+                motor,
+                abs_erpm,
+                run_state,
+                parking_brake_mode,
+                BrakeCurrent::new(brake_current.current()),
+                system_time_ticks,
+            )
         }
-        true
     }
 }
 

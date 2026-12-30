@@ -67,6 +67,7 @@ fn motor_direction(erpm: Rpm, torque: MotorTorque) -> SmoothSetpointDirection {
 }
 
 fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
+    let value = if value.is_finite() { value } else { 0.0 };
     if value < min {
         min
     } else if value > max {
@@ -513,6 +514,14 @@ impl RideModifierState {
     ) {
         let strength = config.turn_tilt_strength().value();
         if strength == 0.0 {
+            // Unlike Refloat C (`turn_tilt.c:89-91`), which returns early and leaves
+            // an existing offset frozen, decay smoothly back to zero mid-ride.
+            self.turn.angle.update(
+                Angle::ZERO,
+                direction,
+                SmoothSetpointMultiplier::ONE,
+                elapsed,
+            );
             return;
         }
         // C map: turn target gates, boosts, direction, and ramp mirror

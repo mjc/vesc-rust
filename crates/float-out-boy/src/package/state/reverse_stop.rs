@@ -40,6 +40,7 @@ impl ReverseStop {
         self.target_distance_meters = 0.0;
         self.current_distance_meters = 0.0;
         self.progress = 1.0;
+        self.timer = SystemInstant::from_ticks(0);
     }
 
     pub(super) fn update(
@@ -83,6 +84,7 @@ impl ReverseStop {
             } else {
                 0.0
             };
+            self.timer = now;
             return;
         }
 

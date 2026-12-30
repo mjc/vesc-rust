@@ -55,6 +55,14 @@ pub(in crate::package) fn unpack_config_words(
     generation
 }
 
+/// Return whether `candidate` is strictly ahead of `current` in wrapping `u32` sequence order.
+#[inline]
+#[must_use]
+pub(in crate::package) const fn is_newer_generation(candidate: u32, current: u32) -> bool {
+    let delta = candidate.wrapping_sub(current);
+    delta != 0 && delta < 0x8000_0000
+}
+
 /// Read only the generation word from a packed config buffer.
 #[inline]
 #[must_use]
@@ -134,8 +142,7 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         if shared.pending_config.sequence() != 0 {
             let _ = shared.pending_config.read_with(|words| {
                 let pending_gen = config_words_generation(words);
-                let delta = pending_gen.wrapping_sub(active_gen);
-                if delta != 0 && delta < 0x8000_0000 {
+                if is_newer_generation(pending_gen, active_gen) {
                     let _ = unpack_config_words(words, dst_arr);
                 }
             });
@@ -154,14 +161,16 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         let flags = shared.runtime_flags();
         let mut words = [0_u32; CONFIG_SEQLOCK_WORDS];
         stage_pending_config(bytes, flags.mode(), flags.is_running(), 0, &mut words)?;
-        let next_gen = shared
-            .pending_config_gen
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        if let Some(gen_word) = words.first_mut() {
-            *gen_word = next_gen;
-        }
-        shared.pending_config.write_ref_shared(&words);
+        shared.pending_config.with_shared_writer(|writer| {
+            let next_gen = shared
+                .pending_config_gen
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if let Some(gen_word) = words.first_mut() {
+                *gen_word = next_gen;
+            }
+            writer.write_ref(&words);
+        });
         Ok(())
     }
 
