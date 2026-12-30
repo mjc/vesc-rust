@@ -296,7 +296,8 @@ fn failed_refresh_teardown_retains_confirmation_for_retry() {
     state.start_internal_led_confirmation(SystemInstant::from_ticks(11_100));
     assert_eq!(
         state
-            .pending_internal_led_confirmation_for_test()
+            .internal_leds
+            .pending_confirmation
             .map(|timestamp| timestamp.since_wrap().as_vesc_seconds().as_seconds()),
         Some(1.11)
     );
@@ -320,10 +321,7 @@ fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
 
     assert!(owner.has_runtime_for_test());
     assert!(state.internal_led_refresh_pending_for_test());
-    assert_eq!(
-        state.pending_internal_led_confirmation_for_test(),
-        Some(newer)
-    );
+    assert_eq!(state.internal_leds.pending_confirmation, Some(newer));
 }
 
 #[test]
@@ -476,10 +474,10 @@ fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_ro
     state.start_internal_led_confirmation(pre_wrap);
     let snapshot = state.take_internal_led_step(&owner, pre_wrap);
     state.start_internal_led_confirmation(SystemInstant::from_ticks(5_999));
-    assert!(state.pending_internal_led_confirmation_for_test().is_none());
+    assert!(state.internal_leds.pending_confirmation.is_none());
     state.start_internal_led_confirmation(SystemInstant::from_ticks(6_000));
     assert_eq!(
-        state.pending_internal_led_confirmation_for_test(),
+        state.internal_leds.pending_confirmation,
         Some(SystemInstant::from_ticks(6_000))
     );
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.6, |_| {});
@@ -487,7 +485,7 @@ fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_ro
     step_owner(&mut state, &mut owner, &firmware, 6_000, 0.6);
     assert_eq!(owner.confirmation_start_for_test(), Some(0.6));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(u32::MAX - 10));
-    assert!(state.pending_internal_led_confirmation_for_test().is_none());
+    assert!(state.internal_leds.pending_confirmation.is_none());
 
     // Periodic ticks expire the active cooldown so a 60 h gap without confirmations still triggers.
     step_owner(&mut state, &mut owner, &firmware, 14_001, 1.400_1);
@@ -516,7 +514,7 @@ fn failed_refresh_retry_expires_stale_confirmation_cooldown_across_long_gaps() {
     owner.fail_next_close_for_test();
     let outcome = owner.run_step(&expired_retry, firmware.telemetry(), 1.100_1, |_| {});
     state.finish_internal_led_step(outcome);
-    assert!(state.pending_internal_led_confirmation_for_test().is_none());
+    assert!(state.internal_leds.pending_confirmation.is_none());
 
     let late_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(2_160_002_800));
     owner.fail_next_close_for_test();
@@ -525,8 +523,5 @@ fn failed_refresh_retry_expires_stale_confirmation_cooldown_across_long_gaps() {
 
     let sixty_hours = SystemInstant::from_ticks(2_160_003_000);
     state.start_internal_led_confirmation(sixty_hours);
-    assert_eq!(
-        state.pending_internal_led_confirmation_for_test(),
-        Some(sixty_hours)
-    );
+    assert_eq!(state.internal_leds.pending_confirmation, Some(sixty_hours));
 }

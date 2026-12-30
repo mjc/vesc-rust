@@ -5,10 +5,8 @@
 //! package/config boundaries.
 
 mod hardware;
-mod mode;
 
 pub use self::hardware::FloatOutBoyHardwareLedsConfig;
-pub use self::mode::FloatOutBoyLedMode;
 
 use vesc_math::DivConst;
 use vescpkg_rs::{Ratio, VescSeconds};
@@ -97,6 +95,36 @@ impl From<FloatOutBoyLedPinConfig> for vescpkg_rs::stm32::ws2812::OutputDrive {
 }
 
 vescpkg_rs::wire_enum! {
+/// Float Out Boy hardware LED mode.
+///
+/// C map: `third_party/float-out-boy/src/conf/datatypes.h:36-60`.
+pub enum FloatOutBoyLedMode {
+    /// LEDs are disabled.
+    Off = 0,
+    /// Internal/status LEDs are enabled.
+    Internal = 1,
+    /// External LCM LEDs are enabled.
+    External = 2,
+    /// Internal/status and external LCM LEDs are enabled.
+    Both = 3,
+}
+}
+
+impl FloatOutBoyLedMode {
+    /// Return whether internal/status LEDs are enabled in this mode.
+    #[must_use]
+    pub const fn uses_internal_leds(self) -> bool {
+        matches!(self, Self::Internal | Self::Both)
+    }
+
+    /// Return whether external LCM LEDs are enabled in this mode.
+    #[must_use]
+    pub const fn uses_external_leds(self) -> bool {
+        matches!(self, Self::External | Self::Both)
+    }
+}
+
+vescpkg_rs::wire_enum! {
 /// Float Out Boy LED color channel order.
 pub enum FloatOutBoyLedColorOrder {
     /// Green, red, blue.
@@ -108,6 +136,17 @@ pub enum FloatOutBoyLedColorOrder {
     /// White, red, green, blue.
     Wrgb = 3,
 }
+}
+
+impl FloatOutBoyLedColorOrder {
+    /// Return the number of physical byte channels per pixel (`3` for RGB/GRB, `4` for RGBW).
+    #[must_use]
+    pub(crate) const fn channel_count(self) -> usize {
+        match self {
+            Self::Grb | Self::Rgb => 3,
+            Self::Grbw | Self::Wrgb => 4,
+        }
+    }
 }
 
 macro_rules! named_led_colors {

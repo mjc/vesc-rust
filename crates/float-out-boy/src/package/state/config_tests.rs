@@ -1,13 +1,12 @@
 use super::{
     FloatOutBoyPackageState,
     config_storage::{
-        FLOAT_OUT_BOY_EEPROM_LEN, FloatOutBoyConfigLoadOutcome, float_out_boy_config_from_eeprom,
-        float_out_boy_eeprom_image, sanitize_custom_config_candidate,
+        FLOAT_OUT_BOY_EEPROM_LEN, FloatOutBoyConfigLoadOutcome, sanitize_custom_config_candidate,
         validate_custom_config_candidate,
     },
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::config::{FloatOutBoyConfig, FloatOutBoyConfigImage};
+use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, FloatOutBoyConfigImage};
 use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyConfigTestBytes, board, collect_beeper_ticks, default_float_out_boy_config_bytes,
@@ -24,6 +23,20 @@ use vescpkg_rs::{
     Angle, Current, FirmwareFloatSetting, ImuMahonyIntegralGain, ImuMahonyProportionalGain,
     MahonyPitchGain, MahonyRollGain, MotorCurrent, Ratio, SYSTEM_TICK_RATE_HZ, SystemInstant,
 };
+
+fn float_out_boy_eeprom_image(config: &FloatOutBoyConfigImage) -> [u8; FLOAT_OUT_BOY_EEPROM_LEN] {
+    let mut bytes = [0; FLOAT_OUT_BOY_EEPROM_LEN];
+    for (dst, src) in bytes.iter_mut().zip(config.as_bytes()) {
+        *dst = *src;
+    }
+    bytes
+}
+
+fn float_out_boy_config_from_eeprom(
+    image: &[u8; FLOAT_OUT_BOY_EEPROM_LEN],
+) -> Option<FloatOutBoyConfigImage> {
+    FloatOutBoyConfigImage::from_serialized(&image[..FLOAT_OUT_BOY_CONFIG_LEN])
+}
 
 fn persist_deferred_config_for_test(
     state: &mut FloatOutBoyPackageState,
@@ -687,7 +700,7 @@ fn refloat_1_2_1_config_signature_resets_to_cutoff_defaults() {
     let state = FloatOutBoyPackageState::from_persisted_config(RideData::default());
 
     assert_eq!(
-        state.config_load_outcome_for_test(),
+        state.config_load_outcome,
         FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage
     );
     assert_eq!(state.config, FloatOutBoyConfig::defaults());
@@ -1057,7 +1070,7 @@ fn startup_distinguishes_eeprom_read_failure_from_an_invalid_image() {
 
     let read_failed = FloatOutBoyPackageState::from_persisted_config(RideData::default());
     assert_eq!(
-        read_failed.config_load_outcome_for_test(),
+        read_failed.config_load_outcome,
         FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure,
     );
     assert_eq!(read_failed.config, FloatOutBoyConfig::defaults(),);
@@ -1074,7 +1087,7 @@ fn startup_distinguishes_eeprom_read_failure_from_an_invalid_image() {
     );
     let invalid = FloatOutBoyPackageState::from_persisted_config(RideData::default());
     assert_eq!(
-        invalid.config_load_outcome_for_test(),
+        invalid.config_load_outcome,
         FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage,
     );
     assert_eq!(invalid.config, FloatOutBoyConfig::defaults(),);
@@ -2075,10 +2088,11 @@ fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_bot
 
     assert!(!owner.has_runtime_for_test());
 
-    state.setup_loaded_led_hardware_after_threads(
+    state.refresh_footpad_runtime_state(
         vescpkg_rs::AdcVoltage::new(vescpkg_rs::Voltage::from_volts(3.0)),
         vescpkg_rs::AdcVoltage::new(vescpkg_rs::Voltage::from_volts(3.0)),
     );
+    state.refresh_led_config_runtime_state();
 
     assert_eq!(
         state.all_data_payloads().footpad().state(),
@@ -2098,7 +2112,6 @@ fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_bot
 #[cfg(not(target_arch = "arm"))]
 mod proptests {
     use super::*;
-    use crate::config::FLOAT_OUT_BOY_CONFIG_LEN;
     use proptest::prelude::*;
     use vescpkg_rs::EepromWord;
 

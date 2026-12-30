@@ -1,24 +1,132 @@
 use crate::config::{FloatOutBoyBalanceView, FloatOutBoyConfig};
 use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyWheelSlipState};
-use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
 use vesc_units::numeric::WrappedAngleMotion;
 #[cfg(test)]
 use vescpkg_rs::Current;
 use vescpkg_rs::{
-    Angle, AngularVelocity, FilteredSlewMultiplier, Frequency, MotorCurrent, PidScale, Rpm,
-    SampleRate, VescSeconds,
+    Angle, AngularVelocity, FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier, Frequency,
+    MotorCurrent, PidScale, Rpm, SampleRate, VescSeconds,
 };
 
 const LOOP_HERTZ_COMPAT: f32 = 720.0;
+const TURN_TILT_MAX_SPEED: AngularVelocity = AngularVelocity::from_degrees_per_second(20.0);
 const TURN_TILT_YAW_CUTOFF: Frequency = Frequency::from_hertz(25.0);
 const TURN_TILT_YAW_RATE_LIMIT: AngularVelocity = AngularVelocity::from_degrees_per_second(72.0);
 const TURN_TILT_YAW_RATE_THRESHOLD: AngularVelocity =
     AngularVelocity::from_degrees_per_second(30.0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModifierDirection {
+    Forward,
+    Reverse,
+}
+
+impl ModifierDirection {
+    const fn from_forward(forward: bool) -> Self {
+        if forward {
+            Self::Forward
+        } else {
+            Self::Reverse
+        }
+    }
+
+    fn from_erpm(erpm: Rpm) -> Self {
+        Self::from_forward(!erpm.is_negative())
+    }
+
+    const fn is_forward(self) -> bool {
+        matches!(self, Self::Forward)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct DirectionalSlew {
+    slew: FilteredSlew,
+    on_speed_up: AngularVelocity,
+    off_speed_up: AngularVelocity,
+    on_speed_down: AngularVelocity,
+    off_speed_down: AngularVelocity,
+}
+
+impl DirectionalSlew {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(DirectionalSlew {
+            zeroed {
+                slew: vescpkg_rs::pin_init::zeroed(),
+                on_speed_up: vescpkg_rs::pin_init::zeroed(),
+                off_speed_up: vescpkg_rs::pin_init::zeroed(),
+                on_speed_down: vescpkg_rs::pin_init::zeroed(),
+                off_speed_down: vescpkg_rs::pin_init::zeroed(),
+            },
+        })
+    }
+
+    fn configure(
+        &mut self,
+        config: FilteredSlewConfig,
+        on_speed: AngularVelocity,
+        off_speed: AngularVelocity,
+        frequency: SampleRate,
+    ) {
+        self.on_speed_up = on_speed;
+        self.off_speed_up = off_speed;
+        self.on_speed_down = on_speed;
+        self.off_speed_down = off_speed;
+        self.slew.configure(config, frequency);
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn reset(&mut self) {
+        self.slew.reset();
+    }
+
+    fn speed_limit(&self, direction: ModifierDirection, target: Angle) -> AngularVelocity {
+        let value = self.slew.value();
+        let (on_speed, off_speed) = if value.is_negative() == direction.is_forward() {
+            (self.on_speed_down, self.off_speed_down)
+        } else {
+            (self.on_speed_up, self.off_speed_up)
+        };
+        if value.as_degrees() * target.as_degrees() < 0.0 {
+            on_speed.max(off_speed)
+        } else if value.abs() > target.abs() {
+            off_speed
+        } else {
+            on_speed
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn update(
+        &mut self,
+        target: Angle,
+        direction: ModifierDirection,
+        multiplier: FilteredSlewMultiplier,
+        elapsed: VescSeconds,
+    ) {
+        let max_speed = self.speed_limit(direction, target);
+        self.slew.update(target, max_speed, multiplier, elapsed);
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn wind_down(&mut self) {
+        self.slew.wind_down(FilteredSlewMultiplier::ONE);
+    }
+
+    const fn value(self) -> Angle {
+        self.slew.value()
+    }
+
+    #[cfg(test)]
+    fn set_value_for_test(&mut self, value: Angle) {
+        self.slew.set_value_for_test(value);
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct AtrState {
-    angle: SmoothSetpoint,
+    angle: DirectionalSlew,
     accel_diff: f32,
     speed_boost: f32,
     transition_target: Angle,
@@ -29,7 +137,7 @@ impl AtrState {
     fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(AtrState {
             zeroed {
-                angle: SmoothSetpoint::default_in_place(),
+                angle: DirectionalSlew::default_in_place(),
                 accel_diff: vescpkg_rs::pin_init::zeroed(),
                 speed_boost: vescpkg_rs::pin_init::zeroed(),
                 transition_target: vescpkg_rs::pin_init::zeroed(),
@@ -41,7 +149,7 @@ impl AtrState {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct TurnTiltState {
-    angle: SmoothSetpoint,
+    angle: FilteredSlew,
     yaw: WrappedAngleMotion,
     yaw_filter_alpha: vescpkg_rs::Ratio,
 }
@@ -50,7 +158,7 @@ impl TurnTiltState {
     fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(TurnTiltState {
             zeroed {
-                angle: SmoothSetpoint::default_in_place(),
+                angle: vescpkg_rs::pin_init::zeroed(),
                 yaw_filter_alpha: vescpkg_rs::pin_init::zeroed(),
             },
             yaw: WrappedAngleMotion::default(),
@@ -81,26 +189,21 @@ fn atr_transition_multiplier(
     FilteredSlewMultiplier::from_factor(factor).unwrap_or(FilteredSlewMultiplier::ONE)
 }
 
-fn motor_direction(erpm: Rpm, torque: MotorTorque) -> SmoothSetpointDirection {
+fn motor_direction(erpm: Rpm, torque: MotorTorque) -> ModifierDirection {
     if erpm.abs().as_revolutions_per_minute() > 250.0
         || torque.abs() < MotorTorque::from_newton_meters(18.0)
     {
-        SmoothSetpointDirection::from_erpm(erpm)
+        ModifierDirection::from_erpm(erpm)
     } else {
-        SmoothSetpointDirection::from_forward(!torque.is_negative())
+        ModifierDirection::from_forward(!torque.is_negative())
     }
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
-    let value = if value.is_finite() { value } else { 0.0 };
-    if value < min {
-        min
-    } else if value > max {
-        max
-    } else {
-        value
-    }
+    (if value.is_finite() { value } else { 0.0 })
+        .max(min)
+        .min(max)
 }
 
 fn nose_target(config: &FloatOutBoyConfig, erpm: Rpm) -> Angle {
@@ -207,9 +310,9 @@ fn turn_target(
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) struct RideModifierState {
     nose: Angle,
-    torque: SmoothSetpoint,
+    torque: DirectionalSlew,
     atr: AtrState,
-    brake: SmoothSetpoint,
+    brake: DirectionalSlew,
     turn: TurnTiltState,
 }
 
@@ -218,9 +321,9 @@ impl RideModifierState {
         vescpkg_rs::init_zeroed_in_place!(RideModifierState {
             zeroed {
                 nose: vescpkg_rs::pin_init::zeroed(),
-                torque: SmoothSetpoint::default_in_place(),
+                torque: DirectionalSlew::default_in_place(),
                 atr: AtrState::default_in_place(),
-                brake: SmoothSetpoint::default_in_place(),
+                brake: DirectionalSlew::default_in_place(),
                 turn: TurnTiltState::default_in_place(),
             },
         })
@@ -237,7 +340,11 @@ pub(super) struct AtrReadings {
 
 impl Default for AtrReadings {
     fn default() -> Self {
-        RideModifierState::default().results()
+        Self {
+            accel_diff: 0.0,
+            speed_boost: 0.0,
+            transition_boost: 1.0,
+        }
     }
 }
 
@@ -266,7 +373,8 @@ pub(super) struct RideModifierInput {
 }
 
 impl RideModifierInput {
-    fn direction(&self) -> SmoothSetpointDirection {
+    #[cfg(test)]
+    fn direction(&self) -> ModifierDirection {
         motor_direction(self.motor_erpm, self.filtered_torque)
     }
 }
@@ -274,13 +382,10 @@ impl RideModifierInput {
 impl RideModifierState {
     pub(super) const fn results(&self) -> AtrReadings {
         AtrReadings {
-            accel_diff: self.atr_accel_diff(),
-            speed_boost: self.atr_speed_boost(),
-            transition_boost: self.atr_transition_boost(),
+            accel_diff: self.atr.accel_diff,
+            speed_boost: self.atr.speed_boost,
+            transition_boost: self.atr.transition_boost.factor(),
         }
-    }
-    pub(super) const fn atr_transition_boost(&self) -> f32 {
-        self.atr.transition_boost.factor()
     }
 
     pub(super) fn reset(&mut self) {
@@ -330,7 +435,13 @@ impl RideModifierState {
         elapsed: VescSeconds,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
         self.advance_modifiers(config, input, elapsed);
-        self.applied_setpoints(input.base_setpoint, input.remote_setpoint)
+        let ab = self.atr.angle.value() + self.brake.value();
+        let modifier =
+            self.nose + self.turn.angle.value() + combine_torque_offsets(ab, self.torque.value());
+        self.setpoints(
+            input.base_setpoint + input.remote_setpoint + modifier,
+            input.remote_setpoint,
+        )
     }
 
     fn advance_modifiers(
@@ -348,34 +459,22 @@ impl RideModifierState {
         };
         let balance = config.balance();
 
-        let direction = input.direction();
+        let direction = motor_direction(input.motor_erpm, input.filtered_torque);
         self.update_nose(config, input.motor_erpm, elapsed);
-        self.update_turn(balance, input.motor_erpm, direction, elapsed);
+        self.update_turn(balance, input.motor_erpm, elapsed);
         self.update_torque(balance, input, direction, elapsed);
         self.update_atr(balance, input, direction, elapsed, frequency);
         self.update_brake(balance, input, direction, elapsed);
     }
 
     fn wind_down_for_wheelslip(&mut self) {
-        // C map: each cutoff modifier delegates wheelslip decay to SmoothSetpoint.
-        self.turn.angle.wind_down();
+        // C map: each cutoff modifier delegates wheelslip decay to FilteredSlew.
+        self.turn.angle.wind_down(FilteredSlewMultiplier::ONE);
         self.torque.wind_down();
         self.atr.angle.wind_down();
         self.atr.transition_target = self.atr.angle.value();
         self.atr.transition_boost = FilteredSlewMultiplier::ONE;
         self.brake.wind_down();
-    }
-
-    /// Package the active modifier offsets into the board setpoint and telemetry channels.
-    fn applied_setpoints(
-        &self,
-        base_setpoint: Angle,
-        remote_setpoint: Angle,
-    ) -> FloatOutBoyRealtimeRuntimeSetpoints {
-        let ab = self.atr.angle.value() + self.brake.value();
-        let combined_torque = combine_torque_offsets(ab, self.torque.value());
-        let modifier = self.nose + self.turn.angle.value() + combined_torque;
-        self.package_setpoints(base_setpoint + remote_setpoint + modifier, remote_setpoint)
     }
 
     /// Package frozen telemetry channels (including `brake_tilt`) without adding
@@ -385,10 +484,10 @@ impl RideModifierState {
         base_setpoint: Angle,
         remote_setpoint: Angle,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
-        self.package_setpoints(base_setpoint + remote_setpoint, remote_setpoint)
+        self.setpoints(base_setpoint + remote_setpoint, remote_setpoint)
     }
 
-    fn package_setpoints(
+    fn setpoints(
         &self,
         board: Angle,
         remote_setpoint: Angle,
@@ -415,9 +514,9 @@ impl RideModifierState {
 
     fn update_torque(
         &mut self,
-        config: FloatOutBoyBalanceView<'_>,
+        config: crate::config::FloatOutBoyBalanceView<'_>,
         input: &RideModifierInput,
-        direction: SmoothSetpointDirection,
+        direction: ModifierDirection,
         elapsed: VescSeconds,
     ) {
         self.torque.update(
@@ -434,9 +533,9 @@ impl RideModifierState {
 
     fn update_atr(
         &mut self,
-        config: FloatOutBoyBalanceView<'_>,
+        config: crate::config::FloatOutBoyBalanceView<'_>,
         input: &RideModifierInput,
-        direction: SmoothSetpointDirection,
+        direction: ModifierDirection,
         elapsed: VescSeconds,
         update_rate: SampleRate,
     ) {
@@ -515,9 +614,9 @@ impl RideModifierState {
 
     fn update_brake(
         &mut self,
-        config: FloatOutBoyBalanceView<'_>,
+        config: crate::config::FloatOutBoyBalanceView<'_>,
         input: &RideModifierInput,
-        direction: SmoothSetpointDirection,
+        direction: ModifierDirection,
         elapsed: VescSeconds,
     ) {
         let strength = config.brake_tilt_strength().value();
@@ -549,31 +648,35 @@ impl RideModifierState {
             .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn update_turn(
         &mut self,
-        config: FloatOutBoyBalanceView<'_>,
+        config: crate::config::FloatOutBoyBalanceView<'_>,
         erpm: Rpm,
-        direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
         let strength = config.turn_tilt_strength().value();
-        // C map: turn target gates, boosts, direction, and ramp mirror
-        // `src/turn_tilt.c` at the pinned Refloat cutoff.
-        // Unlike Refloat C (`turn_tilt.c:89-91`), zero strength smoothly decays
-        // an existing offset back to zero mid-ride.
         let target = if strength == 0.0 {
+            // Unlike Refloat C (`turn_tilt.c:89-91`), which returns early and leaves
+            // an existing offset frozen, decay smoothly back to zero mid-ride.
             Angle::ZERO
         } else {
+            // C map: turn target gates, boosts, direction, and ramp mirror
+            // `src/turn_tilt.c` at the pinned Refloat cutoff.
             turn_target(&self.turn, config, strength, erpm)
         };
-        self.turn
-            .angle
-            .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
+        self.turn.angle.update(
+            target,
+            TURN_TILT_MAX_SPEED,
+            FilteredSlewMultiplier::ONE,
+            elapsed,
+        );
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn configure_smooth_setpoints(
         &mut self,
-        config: FloatOutBoyBalanceView<'_>,
+        config: crate::config::FloatOutBoyBalanceView<'_>,
         frequency: SampleRate,
     ) {
         self.turn.yaw_filter_alpha = vescpkg_rs::Ratio::clamped(vesc_units::numeric::ema_alpha(
@@ -581,38 +684,44 @@ impl RideModifierState {
             frequency,
         ));
         let winddown_time_constant = VescSeconds::from_seconds(0.2);
-        let time_constant = config.turn_tilt_filter_time_constant();
-        let speed_time_constant = VescSeconds::from_seconds(time_constant.as_seconds() * 0.5);
-        let turn_speed = AngularVelocity::from_degrees_per_second(20.0);
+        let turn_tc = config.turn_tilt_filter_time_constant();
+        let turn_speed_tc = VescSeconds::from_seconds(turn_tc.as_seconds() * 0.5);
         self.turn.angle.configure(
-            SmoothSetpointConfig::symmetric(
-                time_constant,
-                speed_time_constant,
-                speed_time_constant,
+            FilteredSlewConfig {
+                time_constant: turn_tc,
+                engaging_time_constant: turn_speed_tc,
+                disengaging_time_constant: turn_speed_tc,
                 winddown_time_constant,
-                turn_speed,
-                turn_speed,
-            ),
+            },
             frequency,
         );
-        self.torque
-            .configure(config.torque_tilt_filter(winddown_time_constant), frequency);
-        let filter = config.atr_filter(winddown_time_constant);
-        self.atr.angle.configure(filter, frequency);
-        let off_speed = AngularVelocity::from_degrees_per_second(
-            filter.off_speed_up.as_degrees_per_second()
-                / config.brake_tilt_lingering().value().max(1.0),
+        self.torque.configure(
+            FilteredSlewConfig {
+                time_constant: config.torque_tilt_filter_time_constant(),
+                engaging_time_constant: config.torque_tilt_filter_on_speed_time_constant(),
+                disengaging_time_constant: config.torque_tilt_filter_off_speed_time_constant(),
+                winddown_time_constant,
+            },
+            config.torque_tilt_filter_on_speed_limit(),
+            config.torque_tilt_filter_off_speed_limit(),
+            frequency,
+        );
+        let atr_config = FilteredSlewConfig {
+            time_constant: config.atr_filter_time_constant(),
+            engaging_time_constant: config.atr_filter_on_speed_time_constant(),
+            disengaging_time_constant: config.atr_filter_off_speed_time_constant(),
+            winddown_time_constant,
+        };
+        let atr_on_speed = config.atr_filter_on_speed_limit();
+        let atr_off_speed = config.atr_filter_off_speed_limit();
+        self.atr
+            .angle
+            .configure(atr_config, atr_on_speed, atr_off_speed, frequency);
+        let brake_off_speed = AngularVelocity::from_degrees_per_second(
+            atr_off_speed.as_degrees_per_second() / config.brake_tilt_lingering().value().max(1.0),
         );
         self.brake
-            .configure(filter.with_off_speed(off_speed), frequency);
-    }
-
-    pub(super) const fn atr_accel_diff(&self) -> f32 {
-        self.atr.accel_diff
-    }
-
-    pub(super) const fn atr_speed_boost(&self) -> f32 {
-        self.atr.speed_boost
+            .configure(atr_config, atr_on_speed, brake_off_speed, frequency);
     }
 }
 

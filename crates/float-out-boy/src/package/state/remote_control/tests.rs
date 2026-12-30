@@ -41,6 +41,35 @@ fn physical_input(value: f32) -> SignedRatio {
     SignedRatio::clamped(value)
 }
 
+fn update_input_tilt(
+    remote_control: &mut RemoteControlState,
+    signed_angle_limit: Angle,
+    filter_time_constant: VescSeconds,
+    sample_rate: SampleRate,
+) -> Angle {
+    remote_control.configure_input_tilt(filter_time_constant, sample_rate);
+    sample_rate
+        .sample_period()
+        .map_or(remote_control.tilt_setpoint.value(), |period| {
+            remote_control.update_input_tilt_elapsed(signed_angle_limit, period)
+        })
+}
+
+fn request_ready_current(
+    remote_control: &mut RemoteControlState,
+    vehicle_speed: Speed,
+    elapsed: VescSeconds,
+    torque_constant: crate::motor_torque::MotorTorqueConstant,
+) -> Option<vescpkg_rs::MotorCurrent> {
+    super::request_ready_current(
+        remote_control.move_target,
+        &mut remote_control.move_integral,
+        vehicle_speed,
+        elapsed,
+        torque_constant,
+    )
+}
+
 #[test]
 fn disconnected_controller_snapshot_carries_no_active_values() {
     let sampled_at = vescpkg_rs::HighResInstant::from_ticks(42);
@@ -74,7 +103,8 @@ fn input_tilt_first_update_matches_refloat_smooth_setpoint() {
     let mut remote_control = RemoteControlState::default();
     remote_control.set_input(SignedRatio::from_ratio_const(1.0));
 
-    let setpoint = remote_control.update_input_tilt(
+    let setpoint = update_input_tilt(
+        &mut remote_control,
         Angle::from_degrees(10.0),
         VescSeconds::from_seconds(0.2),
         SampleRate::from_hertz(500.0),
@@ -91,12 +121,14 @@ fn input_tilt_uses_serialized_filter_time_constant() {
     faster.set_input(input);
     slower.set_input(input);
 
-    let faster_setpoint = faster.update_input_tilt(
+    let faster_setpoint = update_input_tilt(
+        &mut faster,
         Angle::from_degrees(10.0),
         VescSeconds::from_seconds(0.1),
         SampleRate::from_hertz(500.0),
     );
-    let slower_setpoint = slower.update_input_tilt(
+    let slower_setpoint = update_input_tilt(
+        &mut slower,
         Angle::from_degrees(10.0),
         VescSeconds::from_seconds(0.4),
         SampleRate::from_hertz(500.0),
@@ -113,12 +145,22 @@ fn input_tilt_reversal_eventually_crosses_zero() {
     let angle_limit = Angle::from_degrees(10.0);
     let sample_rate = SampleRate::from_hertz(500.0);
     for _ in 0..100 {
-        remote_control.update_input_tilt(angle_limit, VescSeconds::from_seconds(0.2), sample_rate);
+        update_input_tilt(
+            &mut remote_control,
+            angle_limit,
+            VescSeconds::from_seconds(0.2),
+            sample_rate,
+        );
     }
     let rising = remote_control.tilt_setpoint.value();
     remote_control.set_input(SignedRatio::from_ratio_const(-1.0));
     for _ in 0..500 {
-        remote_control.update_input_tilt(angle_limit, VescSeconds::from_seconds(0.2), sample_rate);
+        update_input_tilt(
+            &mut remote_control,
+            angle_limit,
+            VescSeconds::from_seconds(0.2),
+            sample_rate,
+        );
     }
     let reversed = remote_control.tilt_setpoint.value();
 
@@ -215,7 +257,8 @@ fn flipping_signed_angle_limit_reverses_a_seeded_smoother() {
 fn runtime_reset_clears_remote_tilt_motion() {
     let mut remote_control = RemoteControlState::default();
     remote_control.set_input(SignedRatio::from_ratio_const(1.0));
-    remote_control.update_input_tilt(
+    update_input_tilt(
+        &mut remote_control,
         Angle::from_degrees(10.0),
         VescSeconds::from_seconds(0.2),
         SampleRate::from_hertz(500.0),
@@ -591,25 +634,25 @@ fn ready_move_pi_uses_elapsed_time_and_clamps_to_ten_newton_metres() {
         move_target: Some(Speed::from_kilometers_per_hour(5.0)),
         ..RemoteControlState::default()
     };
-    let current = remote_control
-        .request_ready_current(
-            Speed::ZERO,
-            VescSeconds::from_seconds(0.1),
-            REFLOAT_COMPAT_TORQUE_CONSTANT,
-        )
-        .expect("active move target");
+    let current = request_ready_current(
+        &mut remote_control,
+        Speed::ZERO,
+        VescSeconds::from_seconds(0.1),
+        REFLOAT_COMPAT_TORQUE_CONSTANT,
+    )
+    .expect("active move target");
     assert!(
         (current.current().as_amps() - 6.5 / 0.6075).abs() < 0.0001,
         "{current:?}"
     );
 
-    let clamped = remote_control
-        .request_ready_current(
-            Speed::from_kilometers_per_hour(-100.0),
-            VescSeconds::from_seconds(1.0),
-            REFLOAT_COMPAT_TORQUE_CONSTANT,
-        )
-        .expect("active move target");
+    let clamped = request_ready_current(
+        &mut remote_control,
+        Speed::from_kilometers_per_hour(-100.0),
+        VescSeconds::from_seconds(1.0),
+        REFLOAT_COMPAT_TORQUE_CONSTANT,
+    )
+    .expect("active move target");
     assert!((clamped.current().as_amps() - 10.0 / 0.6075).abs() < 0.0001);
 }
 
@@ -621,7 +664,8 @@ fn inactive_move_resets_integral_and_requests_no_current() {
         ..RemoteControlState::default()
     };
     assert_eq!(
-        remote_control.request_ready_current(
+        request_ready_current(
+            &mut remote_control,
             Speed::ZERO,
             VescSeconds::from_seconds(0.1),
             REFLOAT_COMPAT_TORQUE_CONSTANT,

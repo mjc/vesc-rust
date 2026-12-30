@@ -34,13 +34,9 @@ impl FloatOutBoyRealtimePrecision {
 
 const GNSS_FIELDS_MASK2: u32 = 0x0000_7e00;
 
-/// Parsed command 33 payload.
+/// Parsed command 33 payload backed by [`refloat_protocol::RealtimeRequest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloatOutBoyRealtimeSelectedRequest {
-    control_flags: u8,
-    mask1: u32,
-    mask2: u32,
-}
+pub struct FloatOutBoyRealtimeSelectedRequest(refloat_protocol::RealtimeRequest);
 
 impl FloatOutBoyRealtimeSelectedRequest {
     /// Parse the cutoff command 33 request shape.
@@ -48,43 +44,57 @@ impl FloatOutBoyRealtimeSelectedRequest {
     /// A partial second mask is ignored; all four bytes must be present.
     #[must_use]
     pub fn parse(payload: &[u8]) -> Option<Self> {
-        let [flags, a, b, c, d, ..] = payload else {
+        let [flags, a, b, c, d, rest @ ..] = payload else {
             return None;
         };
-        let mask2 = payload
-            .get(5..9)
-            .and_then(|bytes| <&[u8; 4]>::try_from(bytes).ok())
+        let mask2 = rest
+            .first_chunk::<4>()
             .map_or(0, |bytes| u32::from_be_bytes(*bytes));
-        Some(Self {
-            control_flags: *flags,
-            mask1: u32::from_be_bytes([*a, *b, *c, *d]),
-            mask2,
-        })
+        Some(Self(refloat_protocol::RealtimeRequest {
+            control_flags: refloat_protocol::RtControlFlags::from_bits_retain(*flags),
+            mask1: refloat_protocol::RtMask1::from_bits_retain(u32::from_be_bytes([
+                *a, *b, *c, *d,
+            ])),
+            mask2: refloat_protocol::RtMask2::from_bits_retain(mask2),
+        }))
     }
 
-    vescpkg_rs::const_field_getters! {
-        /// Return the opaque control byte.
-        pub fn control_flags -> u8 = control_flags;
-        /// Return selection mask one.
-        pub fn mask1 -> u32 = mask1;
-        /// Return selection mask two.
-        pub fn mask2 -> u32 = mask2;
+    /// Return the opaque control byte.
+    #[must_use]
+    pub const fn control_flags(self) -> u8 {
+        self.0.control_flags.bits()
+    }
+
+    /// Return selection mask one.
+    #[must_use]
+    pub const fn mask1(self) -> u32 {
+        self.0.mask1.bits()
+    }
+
+    /// Return selection mask two.
+    #[must_use]
+    pub const fn mask2(self) -> u32 {
+        self.0.mask2.bits()
     }
 
     /// Return the selected numeric precision.
     #[must_use]
     pub const fn precision(self) -> FloatOutBoyRealtimePrecision {
-        if self.control_flags & refloat_protocol::RtControlFlags::USE_FLOAT32.bits() == 0 {
-            FloatOutBoyRealtimePrecision::Float16
-        } else {
+        if self
+            .0
+            .control_flags
+            .contains(refloat_protocol::RtControlFlags::USE_FLOAT32)
+        {
             FloatOutBoyRealtimePrecision::Float32
+        } else {
+            FloatOutBoyRealtimePrecision::Float16
         }
     }
 
     /// Return whether any selected field needs a GNSS snapshot.
     #[must_use]
     pub const fn selects_gnss(self) -> bool {
-        self.mask2 & GNSS_FIELDS_MASK2 != 0
+        self.0.mask2.bits() & GNSS_FIELDS_MASK2 != 0
     }
 }
 
@@ -346,16 +356,10 @@ impl FloatOutBoyRealtimeDataHeader {
     #[must_use]
     pub const fn data_mask_compat(self) -> u8 {
         flag_if(
-            match self.ride_state.run_state() {
-                RunState::Running => true,
-                RunState::Disabled | RunState::Startup | RunState::Ready => false,
-            },
+            matches!(self.ride_state.run_state(), RunState::Running),
             0x1,
         ) | flag_if(
-            match self.ride_state.charging() {
-                ChargingState::Charging => true,
-                ChargingState::NotCharging => false,
-            },
+            matches!(self.ride_state.charging(), ChargingState::Charging),
             0x2,
         ) | 0x4
     }
@@ -363,14 +367,11 @@ impl FloatOutBoyRealtimeDataHeader {
     /// Return the cutoff internal-realtime extra-flags byte.
     #[must_use]
     pub fn extra_flags_compat(self) -> u8 {
-        if self
-            .data_recorder
-            .contains(FloatOutBoyDataRecorderFlags::RECORDING)
-        {
-            refloat_protocol::RtExtraFlags::RECORDING.bits()
-        } else {
-            0
-        }
+        flag_if(
+            self.data_recorder
+                .contains(FloatOutBoyDataRecorderFlags::RECORDING),
+            refloat_protocol::RtExtraFlags::RECORDING.bits(),
+        )
     }
 
     /// Return the cutoff internal-realtime packed state flags.

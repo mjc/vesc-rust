@@ -461,7 +461,8 @@ pub(crate) fn strip_of(
     crate::leds::FloatOutBoyLedStripConfig {
         order,
         count,
-        ..Default::default()
+        color_order: crate::leds::FloatOutBoyLedColorOrder::Grb,
+        reverse: false,
     }
 }
 

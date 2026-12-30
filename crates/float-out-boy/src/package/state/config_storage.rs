@@ -137,26 +137,6 @@ fn log_config_message(effects: &FirmwareEffects, message: &[u8]) {
     let _ = log.flush(effects);
 }
 
-fn log_config_load_fallback(effects: &FirmwareEffects, outcome: FloatOutBoyConfigLoadOutcome) {
-    let message = match outcome {
-        FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure => b"read fail".as_slice(),
-        FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage => b"invalid".as_slice(),
-        FloatOutBoyConfigLoadOutcome::NotAttempted | FloatOutBoyConfigLoadOutcome::Persisted => {
-            return;
-        }
-    };
-    log_config_message(effects, message);
-}
-
-fn log_config_store_result(effects: &FirmwareEffects, stored: bool) {
-    let message = if stored {
-        b"saved".as_slice()
-    } else {
-        b"save fail".as_slice()
-    };
-    log_config_message(effects, message);
-}
-
 pub(in crate::package) fn migrate_legacy_firmware_imu_settings(effects: &FirmwareEffects) {
     let settings = effects.settings();
     let Ok(gain) = settings.imu_mahony_proportional_gain() else {
@@ -177,31 +157,13 @@ pub(in crate::package) fn migrate_legacy_firmware_imu_settings(effects: &Firmwar
         settings.set_imu_acceleration_confidence_decay(vescpkg_rs::Ratio::from_ratio_const(0.1));
 }
 
-#[cfg(test)]
-pub(super) fn float_out_boy_eeprom_image(
-    config: &FloatOutBoyConfigImage,
-) -> [u8; FLOAT_OUT_BOY_EEPROM_LEN] {
-    let mut bytes = [0; FLOAT_OUT_BOY_EEPROM_LEN];
-    for (dst, src) in bytes.iter_mut().zip(config.as_bytes()) {
-        *dst = *src;
-    }
-    bytes
-}
-
-#[cfg(test)]
-pub(super) fn float_out_boy_config_from_eeprom(
-    image: &[u8; FLOAT_OUT_BOY_EEPROM_LEN],
-) -> Option<FloatOutBoyConfigImage> {
-    FloatOutBoyConfigImage::from_serialized(&image[..FLOAT_OUT_BOY_CONFIG_LEN])
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn load_persisted_config_into(
     effects: &FirmwareEffects,
     slot: &mut FloatOutBoyConfig,
 ) -> FloatOutBoyConfigLoadOutcome {
     let mut image = [0_u8; FLOAT_OUT_BOY_EEPROM_LEN];
-    let outcome = if effects
+    let (outcome, message): (_, Option<&[u8]>) = if effects
         .eeprom()
         .read_bytes_at(vescpkg_rs::EepromWordOffset::from_index(0), &mut image)
         .is_ok()
@@ -210,16 +172,24 @@ pub(in crate::package) fn load_persisted_config_into(
             .parse_into_staging(&image[..FLOAT_OUT_BOY_CONFIG_LEN])
             .is_some()
         {
-            FloatOutBoyConfigLoadOutcome::Persisted
+            (FloatOutBoyConfigLoadOutcome::Persisted, None)
         } else {
             slot.reset_to_defaults_in_place();
-            FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage
+            (
+                FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage,
+                Some(b"invalid".as_slice()),
+            )
         }
     } else {
         slot.reset_to_defaults_in_place();
-        FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure
+        (
+            FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure,
+            Some(b"read fail".as_slice()),
+        )
     };
-    log_config_load_fallback(effects, outcome);
+    if let Some(message) = message {
+        log_config_message(effects, message);
+    }
     outcome
 }
 
@@ -241,7 +211,14 @@ pub(in crate::package) fn store_persisted_config(
         .eeprom()
         .write_signature_committed_prefix::<FLOAT_OUT_BOY_EEPROM_LEN>(config.as_bytes())
         .is_ok();
-    log_config_store_result(effects, stored);
+    log_config_message(
+        effects,
+        if stored {
+            b"saved".as_slice()
+        } else {
+            b"save fail".as_slice()
+        },
+    );
     stored
 }
 
@@ -368,11 +345,6 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    pub(in crate::package) fn acknowledge_command_config_write(&mut self, now: SystemInstant) {
-        self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
-        self.start_internal_led_confirmation(now);
-    }
-
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn active_config_image(&self) -> FloatOutBoyConfigImage {
         let mut image = FloatOutBoyConfigImage::defaults();
@@ -475,7 +447,8 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
     ) {
         if stored {
-            self.acknowledge_command_config_write(now);
+            self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
+            self.start_internal_led_confirmation(now);
         } else {
             self.parked_persistence.record_write_failed(image, now);
         }
@@ -740,16 +713,6 @@ impl FloatOutBoyPackageState {
         self.startup == super::StartupConfig::Configured
     }
 
-    #[cfg(test)]
-    pub(in crate::package) fn setup_loaded_led_hardware_after_threads(
-        &mut self,
-        adc1: vescpkg_rs::AdcVoltage,
-        adc2: vescpkg_rs::AdcVoltage,
-    ) {
-        self.refresh_footpad_runtime_state(adc1, adc2);
-        self.refresh_led_config_runtime_state();
-    }
-
     pub(in crate::package) fn alert_after_configure(&mut self) {
         let run_state = self.all_data_payloads.ride_state().run_state();
         let alert = match run_state {
@@ -819,10 +782,5 @@ impl FloatOutBoyPackageState {
         // Refloat 7c72c6d3 hardcodes the main thread to 500 Hz; legacy `hertz`
         // bytes are retained only as storage-layout padding.
         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_LOOP_TIME_US
-    }
-
-    #[cfg(test)]
-    pub(super) const fn config_load_outcome_for_test(&self) -> FloatOutBoyConfigLoadOutcome {
-        self.config_load_outcome
     }
 }

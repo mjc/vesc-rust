@@ -44,12 +44,16 @@ fn enabled_config() -> FloatOutBoyLedsConfig {
 
 use crate::package::test_support::strip_of;
 
+fn disabled_strip() -> FloatOutBoyLedStripConfig {
+    strip_of(FloatOutBoyLedStripOrder::None, 0)
+}
+
 fn first_strip_hardware() -> FloatOutBoyHardwareLedsConfig {
     FloatOutBoyHardwareLedsConfig {
         mode: FloatOutBoyLedMode::Internal,
-        status: FloatOutBoyLedStripConfig::default(),
+        status: disabled_strip(),
         front: strip_of(FloatOutBoyLedStripOrder::First, 1),
-        rear: FloatOutBoyLedStripConfig::default(),
+        rear: disabled_strip(),
         ..Default::default()
     }
 }
@@ -142,14 +146,14 @@ fn setup_builds_source_sized_zero_pulse_buffer() {
         mode: FloatOutBoyLedMode::Internal,
         pin: FloatOutBoyLedPin::C9,
         pin_config: FloatOutBoyLedPinConfig::NoPullup,
-        status: FloatOutBoyLedStripConfig::default(),
+        status: disabled_strip(),
         front: FloatOutBoyLedStripConfig {
             order: FloatOutBoyLedStripOrder::First,
             count: 2,
             color_order: FloatOutBoyLedColorOrder::Grbw,
             reverse: false,
         },
-        rear: FloatOutBoyLedStripConfig::default(),
+        rear: disabled_strip(),
     };
     let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
     let mut setup = None;
@@ -175,9 +179,9 @@ fn setup_builds_source_sized_zero_pulse_buffer() {
 fn setup_rejects_zero_and_out_of_range_strip_counts_without_touching_hardware() {
     let zero = FloatOutBoyHardwareLedsConfig {
         mode: FloatOutBoyLedMode::Internal,
-        status: FloatOutBoyLedStripConfig::default(),
-        front: FloatOutBoyLedStripConfig::default(),
-        rear: FloatOutBoyLedStripConfig::default(),
+        status: disabled_strip(),
+        front: disabled_strip(),
+        rear: disabled_strip(),
         ..Default::default()
     };
     let too_many = FloatOutBoyHardwareLedsConfig {

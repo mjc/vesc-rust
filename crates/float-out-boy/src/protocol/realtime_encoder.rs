@@ -8,26 +8,6 @@ use super::{
 use crate::package::RideData;
 use vesc_protocol::buffer::{BeWriter, CursorError};
 use vescpkg_rs::SignedRatio;
-use vescpkg_rs::VescMessage;
-
-#[derive(VescMessage)]
-#[vesc_message(prefix = [
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-    FloatOutBoyAppDataCommand::RealtimeDataInternal.id()
-])]
-struct RealtimeDataHeaderWire {
-    data_mask: u8,
-    extra_flags: u8,
-    timestamp: u32,
-    state_flags: u32,
-}
-
-#[derive(VescMessage)]
-struct RealtimeDataTailWire {
-    active_alert_mask: u32,
-    reserved: u32,
-    firmware_fault_code: u8,
-}
 
 /// Encode FOB's legacy 72-byte realtime response directly into `out`.
 ///
@@ -120,24 +100,20 @@ pub(crate) fn encode_float_out_boy_realtime_data_response_ref_into(
     let mut writer = BeWriter::new(out);
     let ride_state = payloads.ride_state();
     let running = ride_state.run_state() == FloatOutBoyRunState::Running;
-    let charging = match ride_state.charging() {
-        FloatOutBoyChargingState::Charging => true,
-        FloatOutBoyChargingState::NotCharging => false,
-    };
+    let charging = ride_state.charging() == FloatOutBoyChargingState::Charging;
 
     // Upstream `cmd_realtime_data` writes the realtime packet in
     // `third_party/float-out-boy/src/main.c:1904-1960`; QML consumes it at `ui.qml.in:853-925`.
     // Upstream writes `d->time.now` at `third_party/float-out-boy/src/main.c:1931`; VESC timestamps are
     // represented as 100 us system ticks.
-    writer.write_bytes(
-        &RealtimeDataHeaderWire {
-            data_mask: header.data_mask_compat(),
-            extra_flags: header.extra_flags_compat(),
-            timestamp: header.timestamp().as_ticks(),
-            state_flags: header.state_flags_compat(),
-        }
-        .to_wire_bytes(),
-    )?;
+    writer.write_bytes(&[
+        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+        FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
+        header.data_mask_compat(),
+        header.extra_flags_compat(),
+    ])?;
+    writer.write_u32(header.timestamp().as_ticks())?;
+    writer.write_u32(header.state_flags_compat())?;
 
     for item in FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
         writer.write_float16_auto(realtime_value(payloads, item, *live))?;
@@ -152,14 +128,9 @@ pub(crate) fn encode_float_out_boy_realtime_data_response_ref_into(
         writer.write_float16_auto(payloads.charging_voltage().voltage().as_volts())?;
     }
 
-    writer.write_bytes(
-        &RealtimeDataTailWire {
-            active_alert_mask: tail.active_alert_mask(),
-            reserved: 0,
-            firmware_fault_code: tail.firmware_fault_code().wire_code(),
-        }
-        .to_wire_bytes(),
-    )?;
+    writer.write_u32(tail.active_alert_mask())?;
+    writer.write_u32(0)?;
+    writer.write_u8(tail.firmware_fault_code().wire_code())?;
 
     Ok(writer.written())
 }

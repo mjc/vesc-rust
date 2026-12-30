@@ -41,24 +41,15 @@ impl FloatOutBoyFootpadSample {
         }
     }
 
-    /// Return the logical left footpad voltage after ADC mapping.
-    #[must_use]
-    pub const fn left_voltage(self) -> Voltage {
-        self.left_voltage
-    }
-
-    /// Return the logical right footpad voltage after ADC mapping.
-    #[must_use]
-    pub const fn right_voltage(self) -> Voltage {
-        self.right_voltage
-    }
-
-    /// Return the decoded footpad sensor state.
-    ///
-    /// C map: `third_party/float-out-boy/src/footpad_sensor.h:29-32`.
-    #[must_use]
-    pub const fn state(self) -> FloatOutBoyFootpadState {
-        self.state
+    vescpkg_rs::const_field_getters! {
+        /// Return the logical left footpad voltage after ADC mapping.
+        pub fn left_voltage -> Voltage = left_voltage;
+        /// Return the logical right footpad voltage after ADC mapping.
+        pub fn right_voltage -> Voltage = right_voltage;
+        /// Return the decoded footpad sensor state.
+        ///
+        /// C map: `third_party/float-out-boy/src/footpad_sensor.h:29-32`.
+        pub fn state -> FloatOutBoyFootpadState = state;
     }
 }
 

@@ -12,27 +12,16 @@ use driver::FloatOutBoyInternalLedDriver;
 
 const CONFIRMATION_COOLDOWN: TickDuration = TickDuration::saturating_from_millis(800);
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum ConfirmationCooldown {
-    #[default]
-    Ready,
-    Active(SystemInstant),
+fn cooldown_ready(cooldown: Option<SystemInstant>, now: SystemInstant) -> bool {
+    cooldown.is_none_or(|timer| {
+        now.checked_duration_since(timer)
+            .is_some_and(|elapsed| elapsed > CONFIRMATION_COOLDOWN)
+    })
 }
 
-impl ConfirmationCooldown {
-    fn can_trigger(self, now: SystemInstant) -> bool {
-        match self {
-            Self::Ready => true,
-            Self::Active(timer) => now
-                .checked_duration_since(timer)
-                .is_some_and(|elapsed| elapsed > CONFIRMATION_COOLDOWN),
-        }
-    }
-
-    fn expire(&mut self, now: SystemInstant) {
-        if self.can_trigger(now) {
-            *self = Self::Ready;
-        }
+fn expire_cooldown(cooldown: &mut Option<SystemInstant>, now: SystemInstant) {
+    if cooldown_ready(*cooldown, now) {
+        *cooldown = None;
     }
 }
 
@@ -49,11 +38,24 @@ enum PendingLedUpdate {
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub(super) struct InternalLedSharedState {
     pending_confirmation: Option<SystemInstant>,
-    confirmation_cooldown: ConfirmationCooldown,
+    confirmation_cooldown: Option<SystemInstant>,
     pending_update: PendingLedUpdate,
     // Unknown until the worker has completed the latest hardware request.
     operational: Option<bool>,
     driver_uses_b6: bool,
+}
+
+impl InternalLedSharedState {
+    pub(super) const fn operational_is_some(&self) -> bool {
+        self.operational.is_some()
+    }
+
+    fn take_confirmation(&mut self, now: SystemInstant) -> Option<SystemInstant> {
+        expire_cooldown(&mut self.confirmation_cooldown, now);
+        self.pending_confirmation
+            .take()
+            .filter(|&timestamp| !cooldown_ready(Some(timestamp), now))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -74,14 +76,10 @@ impl InternalLedSharedState {
                 driver_uses_b6: vescpkg_rs::pin_init::zeroed(),
             },
             pending_confirmation: None,
-            confirmation_cooldown: ConfirmationCooldown::Ready,
+            confirmation_cooldown: None,
             pending_update: PendingLedUpdate::None,
             operational: None,
         })
-    }
-
-    pub(super) const fn operational_is_some(&self) -> bool {
-        self.operational.is_some()
     }
 }
 
@@ -131,7 +129,8 @@ pub(in crate::package) struct InternalLedStepOutcome {
 /// `PackageStopDisposition::Drop` drops the inner `Ws2812Strip` via RAII,
 /// releasing DMA storage and the peripheral lease on success or retaining both
 /// safely if hardware stop fails.
-#[derive(Debug, Default)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
 pub(in crate::package) struct FloatOutBoyInternalLedOwner {
     renderer: FloatOutBoyLedRenderer,
     config: FloatOutBoyLedsConfig,
@@ -345,13 +344,8 @@ impl FloatOutBoyPackageState {
     }
 
     pub(crate) fn start_internal_led_confirmation(&mut self, system_time_ticks: SystemInstant) {
-        if self
-            .internal_leds
-            .confirmation_cooldown
-            .can_trigger(system_time_ticks)
-        {
-            self.internal_leds.confirmation_cooldown =
-                ConfirmationCooldown::Active(system_time_ticks);
+        if cooldown_ready(self.internal_leds.confirmation_cooldown, system_time_ticks) {
+            self.internal_leds.confirmation_cooldown = Some(system_time_ticks);
             self.internal_leds.pending_confirmation = Some(system_time_ticks);
         }
     }
@@ -362,16 +356,7 @@ impl FloatOutBoyPackageState {
         owner: &FloatOutBoyInternalLedOwner,
         system_time_ticks: SystemInstant,
     ) -> InternalLedStepSnapshot {
-        self.internal_leds
-            .confirmation_cooldown
-            .expire(system_time_ticks);
-        let confirmation = self
-            .internal_leds
-            .pending_confirmation
-            .take()
-            .filter(|&timestamp| {
-                !ConfirmationCooldown::Active(timestamp).can_trigger(system_time_ticks)
-            });
+        let confirmation = self.internal_leds.take_confirmation(system_time_ticks);
         let command = match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
                 let configuration = self
@@ -437,17 +422,11 @@ impl FloatOutBoyPackageState {
         &mut self,
         system_time_ticks: Option<SystemInstant>,
     ) -> crate::package::threads::AuxLedState {
-        if let Some(now) = system_time_ticks {
-            self.internal_leds.confirmation_cooldown.expire(now);
-            if let Some(timestamp) = self
-                .internal_leds
-                .pending_confirmation
-                .take()
-                .filter(|&timestamp| !ConfirmationCooldown::Active(timestamp).can_trigger(now))
-            {
-                self.main_to_aux_confirm_seq = self.main_to_aux_confirm_seq.wrapping_add(1);
-                self.main_to_aux_confirm_ticks = timestamp.as_ticks();
-            }
+        if let Some(timestamp) =
+            system_time_ticks.and_then(|now| self.internal_leds.take_confirmation(now))
+        {
+            self.main_to_aux_confirm_seq = self.main_to_aux_confirm_seq.wrapping_add(1);
+            self.main_to_aux_confirm_ticks = timestamp.as_ticks();
         }
         match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
@@ -455,13 +434,15 @@ impl FloatOutBoyPackageState {
                     .config
                     .led_hardware()
                     .filter(|hw| hw.mode.uses_internal_leds());
-                if let Some(hardware) = hw_opt.filter(|_| self.config.has_valid_led_effects()) {
+                self.main_to_aux_replace_open = if let Some(hardware) =
+                    hw_opt.filter(|_| self.config.has_valid_led_effects())
+                {
                     self.internal_leds.driver_uses_b6 |=
                         hardware.pin == crate::leds::FloatOutBoyLedPin::B6;
-                    self.main_to_aux_replace_open = true;
+                    true
                 } else {
-                    self.main_to_aux_replace_open = false;
-                }
+                    false
+                };
                 self.main_to_aux_replace_seq = self.main_to_aux_replace_seq.wrapping_add(1);
             }
             PendingLedUpdate::EffectsDirty => {
@@ -497,11 +478,6 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(super) fn internal_led_refresh_pending_for_test(&self) -> bool {
         self.internal_leds.pending_update == PendingLedUpdate::Refresh
-    }
-
-    #[cfg(test)]
-    fn pending_internal_led_confirmation_for_test(&self) -> Option<SystemInstant> {
-        self.internal_leds.pending_confirmation
     }
 
     #[cfg(test)]
