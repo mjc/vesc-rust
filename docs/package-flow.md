@@ -56,7 +56,10 @@ git diff -- Cargo.toml Cargo.lock
 Review the pinned revision in both files and keep the lockfile with the
 project. Check [SDK compatibility](sdk-compatibility.md) before installing.
 
-Back in the SDK checkout, use `-p keel` or `-p float-out-boy` to select a package.
+Back in the SDK checkout, use `-p keel` to switch products. For smaller
+progressive examples, see [`examples/README.md`](../examples/README.md)
+(`-p vesc-example-echo`, `-p vesc-example-worker`, `-p vesc-example-hardware`,
+or `-p vesc-example-alloc`).
 
 ## How selection works
 

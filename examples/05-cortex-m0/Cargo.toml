@@ -1,10 +1,10 @@
 [package]
-name = "vesc-example-thumbv6m-smoke"
+name = "vesc-example-cortex-m0"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
 publish = false
-description = "Cortex-M0 link smoke binary proving portable VESC crates link under 16 KiB without soft-float, integer division, or 64-bit multiply libcalls."
+description = "Layer 5 example: bare-metal Cortex-M0 binary proving portable crates link under 16 KiB without soft-float, integer division, or 64-bit multiply libcalls."
 
 [lints]
 workspace = true

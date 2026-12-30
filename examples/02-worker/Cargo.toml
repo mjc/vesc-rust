@@ -1,0 +1,34 @@
+[package]
+name = "vesc-example-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Layer 2 example: shared state, periodic Worker thread, and VescMessage wire codecs."
+publish = false
+
+[package.metadata.vescpkg]
+name = "VESC example 02: worker"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "vesc-example-worker"
+path = "src/main.rs"
+
+[dependencies]
+vescpkg-rs = { path = "../../crates/vescpkg-rs", features = ["macros"] }
+
+[dev-dependencies]
+vescpkg-rs = { path = "../../crates/vescpkg-rs", features = ["macros", "test-support"] }
+
+[build-dependencies]
+vescpkg-build-support = { path = "../../crates/vescpkg-build-support" }
+
+[features]
+test-support = ["vescpkg-rs/test-support"]
+multi-worker = []
+log-output = []

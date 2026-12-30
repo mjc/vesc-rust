@@ -38,7 +38,7 @@ SECTIONS
     }
 }
 
-ASSERT(DEFINED(_start),            "thumbv6m-smoke entry point _start missing")
+ASSERT(DEFINED(_start),            "05-cortex-m0 entry point _start missing")
 ASSERT(!DEFINED(__aeabi_uidiv),    "forbidden Cortex-M0 libcall: __aeabi_uidiv")
 ASSERT(!DEFINED(__aeabi_uidivmod), "forbidden Cortex-M0 libcall: __aeabi_uidivmod")
 ASSERT(!DEFINED(__aeabi_idiv),     "forbidden Cortex-M0 libcall: __aeabi_idiv")

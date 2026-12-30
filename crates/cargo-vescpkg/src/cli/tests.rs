@@ -980,14 +980,14 @@ fn parse_args_maps_deploy_package_and_device_flags() {
             "cargo-vescpkg",
             "deploy",
             "-p",
-            "keel",
+            "vesc-example-echo",
             "--device",
             "VESC BLE UART",
         ])
         .expect("deploy package"),
         Command::Deploy(DeployArgs {
             build: BuildArgs {
-                package: Some("keel".to_owned()),
+                package: Some("vesc-example-echo".to_owned()),
                 manifest_path: None,
                 bin: None,
                 lib: false,
@@ -1013,7 +1013,7 @@ fn parse_args_maps_deploy_package_and_device_flags() {
             "cargo-vescpkg",
             "deploy",
             "-p",
-            "keel",
+            "vesc-example-echo",
             "--skip-qml",
             "--compression",
             "fast",
@@ -1022,7 +1022,7 @@ fn parse_args_maps_deploy_package_and_device_flags() {
         .expect("deploy skip-qml"),
         Command::Deploy(DeployArgs {
             build: BuildArgs {
-                package: Some("keel".to_owned()),
+                package: Some("vesc-example-echo".to_owned()),
                 manifest_path: None,
                 bin: None,
                 lib: false,
@@ -1397,7 +1397,7 @@ fn device_profile_cli_lifecycle_and_deploy_coexistence() {
         "cargo-vescpkg",
         "deploy",
         "-p",
-        "keel",
+        "vesc-example-echo",
         "--profile",
         "release",
         "--device-profile",
@@ -1416,7 +1416,7 @@ fn device_profile_cli_lifecycle_and_deploy_coexistence() {
             "cargo-vescpkg",
             "deploy",
             "-p",
-            "keel",
+            "vesc-example-echo",
             "--device-profile",
             "pintv",
             "--usb",
