@@ -114,12 +114,11 @@ fn ready_remote_move_never_interleaves_braking_at_asymmetric_imu_and_main_rates(
         FloatOutBoyFootpadState::None,
     ));
     let mut state = FloatOutBoyPackageState::new(payloads);
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
-    state.initialize_time_epochs(&mut local, SystemInstant::from_ticks(1));
+    state.initialize_time_epochs(SystemInstant::from_ticks(1));
 
     // Send a READY remote move command at 30_001 ticks (past 2 s disengage grace).
-    super::super::test_support::tick_with(&mut state, &mut local, &firmware, 30_001);
+    super::super::test_support::tick(&mut state, &firmware, 30_001);
     assert!(send(
         &mut state,
         &firmware,
@@ -159,8 +158,7 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
         FloatOutBoyMode::Normal,
     ));
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
+    state.refresh_motor_runtime_state(&firmware.telemetry());
     assert!(state.apply_motor_control(
         &firmware.motor(),
         FloatOutBoyRunState::Ready,
@@ -169,7 +167,7 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
     ));
 
     let firmware = firmware.with_motor_erpm(50.0);
-    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
+    state.refresh_motor_runtime_state(&firmware.telemetry());
     assert!(state.apply_motor_control(
         &firmware.motor(),
         FloatOutBoyRunState::Ready,
@@ -186,7 +184,7 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
 
     // 200 ERPM telemetry smooths above 10 ERPM and refreshes the timer to hold parking duty.
     let firmware = firmware.with_motor_erpm(200.0);
-    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
+    state.refresh_motor_runtime_state(&firmware.telemetry());
     assert!(state.apply_motor_control(
         &firmware.motor(),
         FloatOutBoyRunState::Ready,

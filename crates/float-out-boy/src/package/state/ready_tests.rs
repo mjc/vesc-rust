@@ -162,11 +162,10 @@ fn pending_deferred_save_does_not_block_ready_engagement() {
         Angle::from_degrees(0.05),
     ));
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_radians(0.05)));
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    state.initialize_time_epochs(&mut local, lifecycle);
+    state.initialize_time_epochs(lifecycle);
     state.request_active_config_persistence();
 
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, lifecycle.as_ticks());
+    super::super::test_support::tick(&mut state, &telemetry, lifecycle.as_ticks());
 
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),

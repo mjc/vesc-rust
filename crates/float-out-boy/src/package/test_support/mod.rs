@@ -12,22 +12,7 @@ pub(crate) fn board(run: FloatOutBoyRunState, mode: FloatOutBoyMode) -> FloatOut
 }
 
 pub(super) fn tick(state: &mut FloatOutBoyPackageState, fw: &FirmwareTest, at: u32) {
-    let mut local = super::state::MainLoopLocalState::for_state(state);
-    tick_with(state, &mut local, fw, at);
-}
-
-pub(super) fn tick_with(
-    state: &mut FloatOutBoyPackageState,
-    local: &mut super::state::MainLoopLocalState,
-    fw: &FirmwareTest,
-    at: u32,
-) {
-    state.refresh_runtime_state(
-        local,
-        &fw.telemetry(),
-        &fw.imu(),
-        SystemInstant::from_ticks(at),
-    );
+    state.refresh_runtime_state(&fw.telemetry(), &fw.imu(), SystemInstant::from_ticks(at));
 }
 
 pub(crate) fn sample_all_data_payloads() -> RideData {

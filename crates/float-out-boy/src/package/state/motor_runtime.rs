@@ -107,8 +107,6 @@ pub(super) fn refresh_config(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh(
     state: &mut FloatOutBoyPackageState,
-    kinematics: &mut super::MotorKinematicsTracker,
-    motor_current_filter: &mut vescpkg_rs::BiquadLowPass,
     telemetry: &MotorRuntimeSnapshot,
     elapsed: vescpkg_rs::VescSeconds,
 ) {
@@ -120,18 +118,20 @@ pub(super) fn refresh(
     let next_battery_current = telemetry.battery_current.current();
     let previous_duty_cycle = state.all_data_payloads.duty_cycle().ratio().as_ratio();
     let motor_duty = telemetry.duty_cycle.magnitude();
-    let smoothing = kinematics.smoothing;
+    let smoothing = state.motor_kinematics.smoothing;
     state.motor_duty_raw = motor_duty;
     let directional_current = telemetry.directional_motor_current;
     let filtered_current = DirectionalMotorCurrent::new(Current::from_amps(
-        motor_current_filter.process(directional_current.current().as_amps()),
+        state
+            .motor_current_filter
+            .process(directional_current.current().as_amps()),
     ));
     let electrical_speed = telemetry.electrical_speed;
     let motor_erpm = electrical_speed.rpm();
     // Upstream averages acceleration over `ACCEL_ARRAY_SIZE == 40` samples
     // in `third_party/float-out-boy/src/motor_data.c:128-133`.
-    kinematics.motion.record(motor_erpm, elapsed);
-    state.smoothed_motor_erpm = kinematics.motion.smoothed_abs_erpm();
+    state.motor_kinematics.motion.record(motor_erpm, elapsed);
+    state.smoothed_motor_erpm = state.motor_kinematics.motion.smoothed_abs_erpm();
     let ride = &mut state.all_data_payloads;
     ride.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage.voltage());
     ride.electrical_speed = electrical_speed;
@@ -148,12 +148,8 @@ pub(super) fn refresh(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub(super) fn reconfigure_filters(
-    state: &FloatOutBoyPackageState,
-    motor_current_filter: &mut vescpkg_rs::BiquadLowPass,
-    frequency: SampleRate,
-) {
-    motor_current_filter.configure(
+pub(super) fn reconfigure_filters(state: &mut FloatOutBoyPackageState, frequency: SampleRate) {
+    state.motor_current_filter.configure(
         current_filter_frequency(state.serialized_config.motor_current_filter_frequency()),
         frequency,
         CURRENT_FILTER_Q,

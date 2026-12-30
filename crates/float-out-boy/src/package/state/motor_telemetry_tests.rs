@@ -193,8 +193,7 @@ fn motor_runtime_tracks_typed_float_out_boy_wheelslip_duty_inputs() {
         .with_duty_cycle_limit(DutyCycleLimit::new(Ratio::from_ratio_const(0.95)));
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
+    state.refresh_motor_runtime_state(&firmware.telemetry());
 
     assert_eq!(state.motor_duty_raw, Ratio::from_ratio_const(0.84));
     assert_eq!(
@@ -389,8 +388,7 @@ fn darkride_traction_loss_refreshes_like_float_out_boy_loop() {
             .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.5))),
     );
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    state.refresh_runtime_state(&mut local, &telemetry, &imu, now);
+    state.refresh_runtime_state(&telemetry, &imu, now);
     let expected_wheelslip_ticks = now;
     assert!(send(
         &mut state,
@@ -412,7 +410,7 @@ fn darkride_traction_loss_refreshes_like_float_out_boy_loop() {
         ride_state.setpoint_adjustment(),
         crate::protocol::FloatOutBoySetpointAdjustment::None
     );
-    assert_eq!(local.wheelslip_ticks, expected_wheelslip_ticks);
+    assert_eq!(state.wheelslip_ticks, expected_wheelslip_ticks);
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
 }
 
@@ -423,26 +421,19 @@ fn main_frequency_drift_reconfigures_filters_through_frequency_tracking() {
     let telemetry = super::motor_runtime::snapshot_motor_runtime(&firmware.telemetry());
     let mut state_500hz = FloatOutBoyPackageState::new(RideData::default());
     state_500hz.reconfigure_active_config();
-    let mut local_500hz = super::MainLoopLocalState::for_state(&state_500hz);
     state_500hz.refresh_motor_runtime_state_elapsed(
-        &mut local_500hz,
         &telemetry,
         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
     );
 
     let mut state_250hz = FloatOutBoyPackageState::new(RideData::default());
     state_250hz.reconfigure_active_config();
-    let mut local_250hz = super::MainLoopLocalState::for_state(&state_250hz);
     state_250hz
         .main_frequency_tracker
         .recalibrate(SampleRate::from_hertz(250.0), SystemInstant::from_ticks(0));
     state_250hz.check_frequency_tracking(false, SystemInstant::from_ticks(10_001));
     state_250hz.check_frequency_tracking(false, SystemInstant::from_ticks(20_002));
-    state_250hz.refresh_motor_runtime_state_elapsed(
-        &mut local_250hz,
-        &telemetry,
-        VescSeconds::from_seconds(0.004),
-    );
+    state_250hz.refresh_motor_runtime_state_elapsed(&telemetry, VescSeconds::from_seconds(0.004));
 
     assert!(
         state_250hz

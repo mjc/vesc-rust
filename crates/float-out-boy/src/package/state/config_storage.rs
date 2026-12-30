@@ -587,7 +587,7 @@ impl FloatOutBoyPackageState {
     fn record_persisted_config(&mut self, outcome: FloatOutBoyConfigLoadOutcome) {
         #[cfg(test)]
         {
-            self.diagnostics.config_load_outcome = outcome;
+            self.config_load_outcome = outcome;
         }
         #[cfg(not(test))]
         let _ = outcome;
@@ -646,7 +646,7 @@ impl FloatOutBoyPackageState {
         } else {
             #[cfg(test)]
             {
-                self.diagnostics.config_load_outcome = FloatOutBoyConfigLoadOutcome::Persisted;
+                self.config_load_outcome = FloatOutBoyConfigLoadOutcome::Persisted;
             }
             self.parked_persistence.supersede();
         }
@@ -661,16 +661,12 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg(test)]
-    pub(in crate::package) fn load_persisted_config_on_main_thread(
-        &mut self,
-        local: &mut super::MainLoopLocalState,
-        now: SystemInstant,
-    ) {
+    pub(in crate::package) fn load_persisted_config_on_main_thread(&mut self, now: SystemInstant) {
         let (config, outcome) =
             vescpkg_rs::test_support::with_firmware_effects(load_persisted_config);
         self.serialized_config = config;
         self.record_persisted_config(outcome);
-        self.initialize_time_epochs(local, now);
+        self.initialize_time_epochs(now);
     }
 
     #[cfg(test)]
@@ -764,6 +760,6 @@ impl FloatOutBoyPackageState {
 
     #[cfg(test)]
     pub(super) const fn config_load_outcome_for_test(&self) -> FloatOutBoyConfigLoadOutcome {
-        self.diagnostics.config_load_outcome
+        self.config_load_outcome
     }
 }

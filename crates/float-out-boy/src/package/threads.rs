@@ -9,8 +9,8 @@ use super::custom_config::{config_words_generation, is_newer_generation, unpack_
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedFrameSnapshot,
-    InternalLedStepSnapshot, LedCommand, MainConsumerTag, MainLoopLocalState, MainWorkerSeed,
-    MotorConfigSnapshot, snapshot_motor_config, snapshot_motor_runtime,
+    InternalLedStepSnapshot, LedCommand, MainConsumerTag, MainWorkerSeed, MotorConfigSnapshot,
+    snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfigImage};
@@ -85,12 +85,12 @@ pub(in crate::package) fn aux_motor_config_refresh_due(
 
 fn take_beeper_output(
     state: &mut FloatOutBoyPackageState,
-    local: &mut MainLoopLocalState,
+    beeper_pin_configured: &mut bool,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 ) -> Option<FloatOutBoyBeeperLevel> {
     let level = state.take_beeper_level().or(alert_level);
-    let configure = state.take_beeper_configuration_request(local);
-    if !local.beeper_pin_configured() {
+    let configure = state.take_beeper_configuration_request(beeper_pin_configured);
+    if !*beeper_pin_configured {
         return None;
     }
     level.or(configure.then_some(FloatOutBoyBeeperLevel::Low))
@@ -154,21 +154,13 @@ pub(crate) fn spawn_float_out_boy_threads(
             initialize_float_out_boy_runtime_state(state, &telemetry, settings, orientation);
             shared.publish_pre_worker_snapshots(state, &mut tokens.main_seed.tx);
         });
-    #[cfg(test)]
-    let (main_seed, aux_seed) = {
-        shared.stage_test_seeds(tokens);
-        let dummy = super::test_support::dummy_start_tokens();
-        (dummy.main_seed, dummy.aux_seed)
-    };
-    #[cfg(not(test))]
-    let (main_seed, aux_seed) = (tokens.main_seed, tokens.aux_seed);
     ctx.spawn_worker::<FloatOutBoyMainWorker, MAIN_WORKER_WORKING_AREA_BYTES>(
         vescpkg_rs::thread_name!("FOB main"),
-        main_seed,
+        tokens.main_seed,
     )?;
     ctx.spawn_worker::<FloatOutBoyAuxWorker, AUX_WORKER_WORKING_AREA_BYTES>(
         vescpkg_rs::thread_name!("FOB aux"),
-        aux_seed,
+        tokens.aux_seed,
     )
 }
 
@@ -406,7 +398,6 @@ fn maybe_store_odometer_backup(
 
 pub(super) fn prepare_main_thread_state_tick(
     state: &mut FloatOutBoyPackageState,
-    local: &mut MainLoopLocalState,
     firmware: Firmware,
     input: ControllerInputSnapshot,
     sample: &super::state::MainSample,
@@ -427,7 +418,6 @@ pub(super) fn prepare_main_thread_state_tick(
     state.refresh_controller_input(input, system_time_ticks, age);
     let alert_level = state.tick_beeper_at(system_time_ticks);
     let (restore_kind, audio, recorder_trigger) = state.refresh_main_loop_runtime_state_elapsed(
-        local,
         sample,
         &firmware.imu(),
         &firmware.motor(),
@@ -473,7 +463,7 @@ fn run_main_thread_startup(
     seed: &mut MainWorkerSeed,
     firmware: Firmware,
     io: &mut FirmwareEffects,
-) -> Option<(SystemInstant, bool)> {
+) -> Option<bool> {
     let startup_time = firmware.clock().now();
     let configure_beeper = run_main_thread_startup_config(shared, seed, io, startup_time)?;
     if configure_beeper {
@@ -486,6 +476,8 @@ fn run_main_thread_startup(
     let frequency_epoch = firmware.clock().now();
     // Publish startup config immediately so the aux thread initializes LEDs.
     let imu_filter_frequency = shared.main_state.with_mut(&mut seed.main_state, |state| {
+        state.engage_ticks = startup_time;
+        state.last_idle_ticks = startup_time;
         state.finish_startup_configure();
         drain_bms_sample_mailbox(shared, state);
         let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
@@ -494,12 +486,12 @@ fn run_main_thread_startup(
     })?;
     shared.configure_data_recorder_sample_rate(imu_filter_frequency, io);
     shared.signal_startup();
-    Some((startup_time, configure_beeper))
+    Some(configure_beeper)
 }
 
 pub(crate) struct FloatOutBoyMainWorker {
     seed: MainWorkerSeed,
-    local: MainLoopLocalState,
+    beeper_pin_configured: bool,
     timing: FixedRateLoopTiming,
     loop_timer: vescpkg_rs::HighResInstant,
     backup_odometer: OdometerMeters,
@@ -566,13 +558,7 @@ impl FloatOutBoyMainWorker {
                     state.ingest_imu_telemetry(tel);
                 }
                 let (alert_level, audio, recorder_trigger, mut recorder_sample_rate) =
-                    prepare_main_thread_state_tick(
-                        state,
-                        &mut self.local,
-                        firmware,
-                        input,
-                        &sample,
-                    );
+                    prepare_main_thread_state_tick(state, firmware, input, &sample);
                 let now = firmware.clock().now();
                 let should_terminate = firmware.threads().should_terminate();
                 let wrote_in_persistence =
@@ -593,7 +579,7 @@ impl FloatOutBoyMainWorker {
                 {
                     recorder_sample_rate = Some(rate);
                 }
-                let level = take_beeper_output(state, &mut self.local, alert_level);
+                let level = take_beeper_output(state, &mut self.beeper_pin_configured, alert_level);
                 shared.publish_main_tick_snapshots(state, &mut self.seed.tx, now);
                 (level, audio, recorder_trigger, recorder_sample_rate)
             })
@@ -617,19 +603,11 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
 
     fn start(
         shared: &FloatOutBoyShared,
-        seed: Self::Seed,
+        mut seed: Self::Seed,
         fw: &Firmware,
         io: &mut FirmwareEffects,
     ) -> Option<Self> {
-        #[cfg(test)]
-        let mut seed = {
-            let _ = seed;
-            shared.take_test_main_seed()
-        };
-        #[cfg(not(test))]
-        let mut seed = seed;
-        let (startup_time, beeper_pin_configured) =
-            run_main_thread_startup(shared, &mut seed, *fw, io)?;
+        let beeper_pin_configured = run_main_thread_startup(shared, &mut seed, *fw, io)?;
         let footpad_adcs = fw
             .gpio()
             .into_analog(AnalogPin::ADC1)
@@ -643,7 +621,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
         let backup_odometer = fw.telemetry().odometer();
         Some(Self {
             seed,
-            local: MainLoopLocalState::from_startup(startup_time, beeper_pin_configured),
+            beeper_pin_configured,
             timing: FixedRateLoopTiming::from_sample_rate(
                 crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
             ),
@@ -910,11 +888,6 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
         fw: &Firmware,
         _io: &mut FirmwareEffects,
     ) -> Option<Self> {
-        #[cfg(test)]
-        let seed = {
-            let _ = seed;
-            shared.take_test_aux_seed()
-        };
         // C map: Float Out Boy v1.2.1 `aux_thd` starts at
         // `third_party/float-out-boy/src/main.c:1130`.
         if !run_aux_thread_startup(shared, *fw) {

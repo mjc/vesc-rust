@@ -108,9 +108,7 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
     ];
     assert!(send(&mut state, &telemetry, 10_000, &packet));
 
-    let mut local = crate::package::state::MainLoopLocalState::for_state(&state);
     state.refresh_main_loop_runtime_state(
-        &mut local,
         &telemetry.telemetry(),
         &telemetry.imu(),
         &telemetry.motor(),
@@ -123,7 +121,6 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
 
     state.refresh_main_loop_runtime_state(
-        &mut local,
         &telemetry.telemetry(),
         &telemetry.imu(),
         &telemetry.motor(),

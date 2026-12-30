@@ -169,8 +169,7 @@ fn app_data_running_accumulates_angle_i_balance_current_like_float_out_boy_pid()
             IntegralCurrentGain::new(0.1)
         ));
     });
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 0);
+    super::super::test_support::tick(&mut state, &telemetry, 0);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
     let first_payloads = state.all_data_payloads();
     let first_error = first_payloads.setpoints().board().as_degrees()
@@ -189,7 +188,7 @@ fn app_data_running_accumulates_angle_i_balance_current_like_float_out_boy_pid()
         first_current,
         first_integral * torque_output_scale(&state) * output_alpha
     );
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 0);
+    super::super::test_support::tick(&mut state, &telemetry, 0);
     run_stationary_imu_tick(&mut state, Angle::ZERO);
     // Upstream `pid_update` accumulates `pid->i += pid->p * config->ki`
     // and clamps it at `third_party/float-out-boy/src/pid.c:40-46`; RUNNING adds P + I before
@@ -420,9 +419,7 @@ fn expected_smoothed_current(state: &FloatOutBoyPackageState, setpoint_error: f3
 #[test]
 fn app_data_normal_algorithm_trace_matches_float_out_boy_loop_order() {
     let (telemetry, mut state) = normal_algorithm_trace_fixture();
-    let mut local = super::MainLoopLocalState::for_state(&state);
-
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 0);
+    super::super::test_support::tick(&mut state, &telemetry, 0);
     let engaged_payloads = state.all_data_payloads();
     let engaged_ride_state = engaged_payloads.ride_state();
     // Upstream READY/NORMAL engages through `engage(d)` at
@@ -439,7 +436,7 @@ fn app_data_normal_algorithm_trace_matches_float_out_boy_loop_order() {
     assert!((engaged_payloads.setpoints().board().as_degrees() - 2.0).abs() < 0.0001);
     assert_f32_eq!(engaged_payloads.balance_current().current().as_amps(), 0.0);
 
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 1);
+    super::super::test_support::tick(&mut state, &telemetry, 1);
     telemetry.set_clock_ticks(1);
     run_stationary_imu_tick(&mut state, Angle::from_degrees(2.0));
     let running_payloads = state.all_data_payloads();
@@ -489,9 +486,8 @@ fn app_data_input_tilt_changes_final_motor_current_with_source_cadence() {
         ));
     });
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 0);
-    super::super::test_support::tick_with(&mut state, &mut local, &telemetry, 1);
+    super::super::test_support::tick(&mut state, &telemetry, 0);
+    super::super::test_support::tick(&mut state, &telemetry, 1);
     telemetry.set_clock_ticks(1);
     run_stationary_imu_tick(&mut state, Angle::from_degrees(2.0));
     let payloads = state.all_data_payloads();

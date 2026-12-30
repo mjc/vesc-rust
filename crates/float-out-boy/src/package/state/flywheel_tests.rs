@@ -80,12 +80,10 @@ fn set_footpad(state: &mut FloatOutBoyPackageState, footpad: FloatOutBoyFootpadS
 
 fn refresh_imu_and_finish_flywheel_restore(
     state: &mut FloatOutBoyPackageState,
-    local: &mut super::MainLoopLocalState,
     firmware: &FirmwareTest,
     now: SystemInstant,
 ) -> bool {
-    let restore =
-        state.refresh_imu_runtime_state(local, &firmware.telemetry(), &firmware.imu(), now);
+    let restore = state.refresh_imu_runtime_state(&firmware.telemetry(), &firmware.imu(), now);
     if restore {
         let (loaded, outcome) = firmware.with_effects(load_persisted_config);
         state.begin_restore_persisted_config(&loaded, outcome, now);
@@ -95,14 +93,8 @@ fn refresh_imu_and_finish_flywheel_restore(
     restore
 }
 
-fn refresh_konami_at(
-    state: &mut FloatOutBoyPackageState,
-    local: &mut super::MainLoopLocalState,
-    pitch: Angle,
-    ticks: u32,
-) {
+fn refresh_konami_at(state: &mut FloatOutBoyPackageState, pitch: Angle, ticks: u32) {
     state.refresh_konami_runtime_state(
-        local,
         pitch,
         state.all_data_payloads.roll(),
         SystemInstant::from_ticks(ticks),
@@ -111,12 +103,11 @@ fn refresh_konami_at(
 
 fn refresh_konami_attitude_at(
     state: &mut FloatOutBoyPackageState,
-    local: &mut super::MainLoopLocalState,
     pitch: Angle,
     roll: Angle,
     ticks: u32,
 ) {
-    state.refresh_konami_runtime_state(local, pitch, roll, SystemInstant::from_ticks(ticks));
+    state.refresh_konami_runtime_state(pitch, roll, SystemInstant::from_ticks(ticks));
 }
 
 fn set_duty_cycle(state: &mut FloatOutBoyPackageState, duty_cycle: DutyCycle) {
@@ -459,9 +450,7 @@ fn flywheel_runtime_applies_calibrated_pitch_and_roll_offsets() {
         Angle::ZERO,
     );
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
-        &mut local,
         &firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(1),
@@ -528,10 +517,8 @@ fn flywheel_pitch_rate_projection_uses_raw_roll_before_calibration_offset() {
         );
         shared.sync_imu_into_state();
         let state = shared.state_mut();
-        let mut local = super::MainLoopLocalState::for_state(state);
         assert!(!refresh_imu_and_finish_flywheel_restore(
             state,
-            &mut local,
             &firmware,
             SystemInstant::from_ticks(1),
         ));
@@ -557,8 +544,7 @@ fn flywheel_applies_duty_pushback_without_exposing_pushback_status() {
     firmware.set_imu_attitude(Angle::ZERO, Angle::from_degrees(80.0), Angle::ZERO);
     let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
     let ready_payloads = state.all_data_payloads;
-    let mut local = super::MainLoopLocalState::for_state(&state);
-    state.refresh_motor_runtime_state(&mut local, &firmware.telemetry());
+    state.refresh_motor_runtime_state(&firmware.telemetry());
     state.all_data_payloads = ready_payloads;
     assert!(send_flywheel(
         &mut state,
@@ -574,9 +560,7 @@ fn flywheel_applies_duty_pushback_without_exposing_pushback_status() {
     let initial_board_setpoint = state.all_data_payloads().setpoints().board();
     let duty_step = Angle::from_degrees(5.0 / 500.0);
 
-    let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
-        &mut local,
         &firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(1),
@@ -597,7 +581,6 @@ fn flywheel_applies_duty_pushback_without_exposing_pushback_status() {
         DutyCycle::new(SignedRatio::from_ratio_const(0.0)),
     );
     state.refresh_imu_runtime_state(
-        &mut local,
         &firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(2),
@@ -754,11 +737,10 @@ fn flywheel_rejection_matrix_never_mutates_package_state() {
 fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
     let firmware = FirmwareTest::new();
     let mut konami = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
-    let mut local = super::MainLoopLocalState::for_state(&konami);
     set_footpad(&mut konami, FloatOutBoyFootpadState::Left);
-    refresh_konami_at(&mut konami, &mut local, Angle::from_degrees(80.0), 1_501);
+    refresh_konami_at(&mut konami, Angle::from_degrees(80.0), 1_501);
     set_footpad(&mut konami, FloatOutBoyFootpadState::Right);
-    refresh_konami_at(&mut konami, &mut local, Angle::from_degrees(80.0), 3_002);
+    refresh_konami_at(&mut konami, Angle::from_degrees(80.0), 3_002);
     assert_eq!(
         konami.all_data_payloads().ride_state().mode(),
         FloatOutBoyMode::Normal,
@@ -780,7 +762,6 @@ fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
         set_footpad(&mut konami, footpad);
         refresh_konami_at(
             &mut konami,
-            &mut local,
             Angle::from_degrees(80.0),
             4_503 + u32::try_from(index).unwrap_or(u32::MAX) * 1_501,
         );
@@ -819,7 +800,6 @@ fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
 #[test]
 fn flywheel_konami_uses_the_current_imu_pitch_like_float_out_boy() {
     let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
-    let mut local = super::MainLoopLocalState::for_state(&state);
 
     for (index, footpad) in [
         FloatOutBoyFootpadState::Left,
@@ -837,7 +817,6 @@ fn flywheel_konami_uses_the_current_imu_pitch_like_float_out_boy() {
         set_footpad(&mut state, footpad);
         refresh_konami_at(
             &mut state,
-            &mut local,
             Angle::ZERO,
             u32::try_from(index + 1).unwrap_or(u32::MAX) * 1_501,
         );
@@ -855,7 +834,6 @@ fn flywheel_konami_uses_the_current_imu_pitch_like_float_out_boy() {
 #[test]
 fn flywheel_konami_calibrates_with_the_current_imu_pitch_and_roll() {
     let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
-    let mut local = super::MainLoopLocalState::for_state(&state);
     let current_pitch = Angle::from_degrees(82.0);
     let current_roll = Angle::from_degrees(37.0);
 
@@ -875,7 +853,6 @@ fn flywheel_konami_calibrates_with_the_current_imu_pitch_and_roll() {
         set_footpad(&mut state, footpad);
         refresh_konami_attitude_at(
             &mut state,
-            &mut local,
             current_pitch,
             current_roll,
             u32::try_from(index + 1).unwrap_or(u32::MAX) * 1_501,
@@ -897,7 +874,6 @@ fn headlight_konami_actions_are_temporary_and_start_confirmation() {
     config[232] = crate::leds::FloatOutBoyLedMode::Both.id();
     assert!(state.store_serialized_config(&config));
     assert!(state.serialized_config.headlights_enabled());
-    let mut local = super::MainLoopLocalState::for_state(&state);
 
     for (index, footpad) in [
         FloatOutBoyFootpadState::Right,
@@ -912,7 +888,6 @@ fn headlight_konami_actions_are_temporary_and_start_confirmation() {
         set_footpad(&mut state, footpad);
         refresh_konami_at(
             &mut state,
-            &mut local,
             Angle::ZERO,
             u32::try_from(index + 1).unwrap_or(u32::MAX) * 1_501,
         );
@@ -942,7 +917,6 @@ fn headlight_konami_actions_are_temporary_and_start_confirmation() {
         set_footpad(&mut state, footpad);
         refresh_konami_at(
             &mut state,
-            &mut local,
             Angle::ZERO,
             10_000 + u32::try_from(index + 1).unwrap_or(u32::MAX) * 1_501,
         );
@@ -1028,9 +1002,7 @@ fn either_single_footpad_aborts_flywheel_and_restores_config_without_current() {
 
         set_ride_state(&mut state, FloatOutBoyRunState::Running);
         set_footpad(&mut state, footpad);
-        let mut local = super::MainLoopLocalState::for_state(&state);
         state.refresh_imu_runtime_state(
-            &mut local,
             &firmware.telemetry(),
             &firmware.imu(),
             SystemInstant::from_ticks(1),
@@ -1055,7 +1027,6 @@ fn either_single_footpad_aborts_flywheel_and_restores_config_without_current() {
         set_footpad(&mut state, FloatOutBoyFootpadState::None);
         assert!(refresh_imu_and_finish_flywheel_restore(
             &mut state,
-            &mut local,
             &firmware,
             SystemInstant::from_ticks(2),
         ));
@@ -1169,11 +1140,10 @@ fn headlights_konami_only_toggles_in_ready_state() {
         FloatOutBoyFootpadState::None,
         FloatOutBoyFootpadState::Right,
     ];
-    let mut local = super::MainLoopLocalState::for_state(&state);
     let mut ticks = 2_000_u32;
     for fp in sequence {
         set_footpad(&mut state, fp);
-        refresh_konami_at(&mut state, &mut local, Angle::ZERO, ticks);
+        refresh_konami_at(&mut state, Angle::ZERO, ticks);
         ticks += 2_000;
     }
     assert!(
@@ -1189,7 +1159,7 @@ fn headlights_konami_only_toggles_in_ready_state() {
     );
     for fp in sequence {
         set_footpad(&mut state, fp);
-        refresh_konami_at(&mut state, &mut local, Angle::ZERO, ticks);
+        refresh_konami_at(&mut state, Angle::ZERO, ticks);
         ticks += 2_000;
     }
     assert!(

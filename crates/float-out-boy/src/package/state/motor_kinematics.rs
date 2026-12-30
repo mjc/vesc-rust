@@ -21,6 +21,14 @@ pub(super) struct MotorKinematicsTracker {
 const _: [(); 916] = [(); core::mem::size_of::<MotorKinematicsTracker>()];
 
 impl MotorKinematicsTracker {
+    pub(super) fn default_in_place()
+    -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
+        vescpkg_rs::init_in_place!(MotorKinematicsTracker {
+            motion: vescpkg_rs::MotorKinematics::default_in_place(),
+            smoothing: 0.0,
+        })
+    }
+
     pub(super) fn configure(&mut self, sample_rate: vescpkg_rs::SampleRate) {
         MOTOR_KINEMATICS_CONFIG.configure(&mut self.motion, sample_rate);
         self.smoothing = vescpkg_rs_units::numeric::ema_alpha(MOTOR_DATA_EMA_CUTOFF, sample_rate);

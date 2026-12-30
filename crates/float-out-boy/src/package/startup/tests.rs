@@ -1,7 +1,7 @@
 use crate::package::FloatOutBoyPackageState;
 use crate::package::test_support::{FloatOutBoyPackageTestExt, sample_all_data_payloads};
+use vescpkg_rs::PackageStopDisposition;
 use vescpkg_rs::test_support::FirmwareTest;
-use vescpkg_rs::{NoSlowIo, PackageStopDisposition};
 
 #[test]
 fn package_start_installs_typed_float_out_boy_state_for_handler_retrieval() {
@@ -29,11 +29,7 @@ fn package_start_installs_float_out_boy_state_before_callbacks_like_float_out_bo
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("install startup state");
 
-    assert!(
-        !package
-            .shared()
-            .data_recorder_capable(&mut NoSlowIo::new_for_test())
-    );
+    assert!(!package.shared().data_recorder_capable());
     // Upstream sets `info->stop_fun` and `info->arg` at `third_party/float-out-boy/src/main.c:2431-2432`,
     // before registering custom config/app-data/extensions at `third_party/float-out-boy/src/main.c:2455-2459`.
     assert_eq!(package.stop(), PackageStopDisposition::Drop);

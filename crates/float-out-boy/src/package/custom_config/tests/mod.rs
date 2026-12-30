@@ -111,8 +111,7 @@ fn safely_stopped_custom_config_set_persists_immediately() {
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
     ));
-    let mut local = crate::package::state::MainLoopLocalState::default();
-    state.initialize_time_epochs(&mut local, SystemInstant::from_ticks(0));
+    state.initialize_time_epochs(SystemInstant::from_ticks(0));
     state.make_parked_for_test(SystemInstant::from_ticks(0));
     let incoming = nondefault_float_out_boy_config();
 
@@ -248,8 +247,7 @@ fn malformed_config_leaves_active_and_persisted_settings_untouched() {
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
     ));
-    let mut local = crate::package::state::MainLoopLocalState::default();
-    state.initialize_time_epochs(&mut local, SystemInstant::from_ticks(0));
+    state.initialize_time_epochs(SystemInstant::from_ticks(0));
     state.make_parked_for_test(SystemInstant::from_ticks(0));
     let active = nondefault_float_out_boy_config();
     assert!(set_custom_config(&firmware, &mut state, &active));
