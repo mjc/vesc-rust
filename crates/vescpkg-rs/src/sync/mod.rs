@@ -9,6 +9,8 @@ use crate::units::TickDuration;
 mod config_mailbox;
 mod mutex;
 mod owner_cell;
+mod packed;
+mod packed_words;
 mod seqlock;
 mod seqlock_fields;
 mod spsc;
@@ -17,9 +19,13 @@ pub use config_mailbox::ConfigMailbox;
 
 pub use mutex::{LockToken, NoSlowIo, PackageMutex};
 pub use owner_cell::{OwnerCell, OwnerPerm};
+pub use packed::{
+    AtomicPacked, PackU32, load_packed_relaxed, new_packed_storage, store_packed_relaxed,
+};
+pub use packed_words::{PackedWords, pack_bytes_le, unpack_bytes_le};
 pub use seqlock::{
-    OptionSeqlockStorage, Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter,
-    WriterPerm,
+    OptionSeqlockStorage, Seqlock, SeqlockField, SeqlockPair, SeqlockVersion, SharedSeqlockWriter,
+    SharedWriter, WriterPerm,
 };
 pub use spsc::{ConsumerPerm, ProducerPerm, SpscPushError, SpscQueue};
 

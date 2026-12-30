@@ -449,6 +449,7 @@ pub use imu::{
     register_imu_read_callback,
 };
 pub use init::{PackageStartContext, PackageStartError, PayloadInit, ServiceStatus, VescPackage};
+pub use inline_bytes::InlineBytes;
 pub use motor::{
     DirectionalCurrentLimits, FirmwareMotorOutput, FirmwareMotorTelemetry, MotorCommandError,
     MotorCommandSession, MotorReleaseOutcome, MotorSessionError, current_limit_saturation,
@@ -463,10 +464,11 @@ pub use sample_rate_tracker::{
     SampleRateTracker, SampleRateTrackingPolicy, SampleRateTrackingPolicyError,
 };
 pub use sync::{
-    AtomicBitmask, AtomicFlag, ConfigMailbox, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,
-    OptionSeqlockStorage, OwnerCell, OwnerPerm, PackageMutex, ProducerPerm, SemaphoreWaitOutcome,
-    Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter, SpscPushError,
-    SpscQueue, WriterPerm,
+    AtomicBitmask, AtomicFlag, AtomicPacked, ConfigMailbox, ConsumerPerm, FirmwareSemaphore,
+    LockToken, NoSlowIo, OptionSeqlockStorage, OwnerCell, OwnerPerm, PackU32, PackageMutex,
+    PackedWords, ProducerPerm, SemaphoreWaitOutcome, Seqlock, SeqlockField, SeqlockPair,
+    SeqlockVersion, SharedSeqlockWriter, SharedWriter, SpscPushError, SpscQueue, WriterPerm,
+    pack_bytes_le, unpack_bytes_le,
 };
 pub use terminal::{
     StatefulTerminalHandler, StatefulTerminalRegistration, Terminal, TerminalArgs, TerminalError,
@@ -490,6 +492,8 @@ pub mod haptic;
 pub mod imu;
 /// Device package entrypoint and loader-hook helpers.
 mod init;
+/// Fixed-capacity bounded inline byte buffer.
+mod inline_bytes;
 /// Typed controller input and output-safety helpers for package code.
 pub mod inputs;
 /// Motor telemetry bindings and convenience wrappers for package code.

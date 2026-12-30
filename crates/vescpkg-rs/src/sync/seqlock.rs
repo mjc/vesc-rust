@@ -32,6 +32,82 @@ pub trait SeqlockField: Copy {
     fn load_relaxed(storage: &Self::Storage) -> Self;
 }
 
+/// Monotonic version token paired with a [`Seqlock<T, Tag>`].
+///
+/// Parameterized by the lock's zero-sized `Tag` so versions from one
+/// seqlock cannot be compared against or passed to a differently tagged
+/// seqlock at compile time.
+#[repr(transparent)]
+pub struct SeqlockVersion<Tag = ()>(u32, PhantomData<fn() -> Tag>);
+
+impl<Tag> Clone for SeqlockVersion<Tag> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Tag> Copy for SeqlockVersion<Tag> {}
+
+impl<Tag> PartialEq for SeqlockVersion<Tag> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<Tag> Eq for SeqlockVersion<Tag> {}
+
+impl<Tag> Default for SeqlockVersion<Tag> {
+    fn default() -> Self {
+        Self(0, PhantomData)
+    }
+}
+
+impl<Tag> core::fmt::Debug for SeqlockVersion<Tag> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("SeqlockVersion").field(&self.0).finish()
+    }
+}
+
+// SAFETY: `#[repr(transparent)]` over `u32`; all-zero bytes initialize
+// `SeqlockVersion(0, PhantomData)`.
+unsafe impl<Tag> pin_init::ZeroInit for SeqlockVersion<Tag> {}
+
+impl<Tag> SeqlockVersion<Tag> {
+    /// Version of a newly zero-initialized seqlock.
+    pub const INITIAL: Self = Self(0, PhantomData);
+
+    /// Odd sequence value that cannot match a committed snapshot.
+    pub const UNINITIALIZED: Self = Self(1, PhantomData);
+
+    /// Whether this token names a committed, even snapshot.
+    #[must_use]
+    pub const fn is_committed(self) -> bool {
+        self.0 & 1 == 0
+    }
+
+    /// Return the underlying sequence number.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl<Tag> SeqlockField for SeqlockVersion<Tag> {
+    type Storage = AtomicU32;
+
+    fn new_storage(initial: &Self) -> Self::Storage {
+        AtomicU32::new(initial.0)
+    }
+
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        storage.store(value.0, Ordering::Relaxed);
+    }
+
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        Self(storage.load(Ordering::Relaxed), PhantomData)
+    }
+}
+
 /// Marker trait for [`SeqlockField::Storage`] representations whose all-zero
 /// bit pattern is a valid initialized value.
 ///
@@ -223,17 +299,17 @@ impl SeqlockCore {
         storage: *const (),
         value: *const (),
         store: unsafe fn(*const (), *const ()),
-    ) {
+    ) -> u32 {
         #[cfg(target_arch = "arm")]
         let Some((_guard, odd)) = self.begin_single_write() else {
-            return;
+            return 1;
         };
         #[cfg(not(target_arch = "arm"))]
         let (_guard, odd) = self.begin_single_write();
         // SAFETY: Caller guarantees `store(storage, value)` is valid while the
         // write guard is held and `storage`/`value` remain live for this call.
         unsafe { store(storage, value) };
-        let _ = self.end_publish(odd);
+        self.end_publish(odd)
     }
 
     /// Write a snapshot under shared-writer serialization using a type-erased
@@ -429,21 +505,138 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// returns immediately without spinning so real-time contexts such as
     /// `imu_read` cannot block.
     #[inline]
-    pub fn write_ref(&self, _perm: &mut WriterPerm<Tag>, value: &T) {
+    pub fn write_ref(&self, perm: &mut WriterPerm<Tag>, value: &T) {
+        let _ = self.write_ref_version(perm, value);
+    }
+
+    /// Publish a snapshot and return the committed sequence version.
+    #[inline]
+    pub fn write_ref_version(&self, _perm: &mut WriterPerm<Tag>, value: &T) -> SeqlockVersion<Tag> {
         // SAFETY: Both pointers are derived from live shared references for
         // the duration of this call, and `store_raw::<T>` matches both types.
-        unsafe {
+        let seq = unsafe {
             self.core.write_single_raw(
                 core::ptr::from_ref(&self.storage).cast(),
                 core::ptr::from_ref(value).cast(),
                 store_raw::<T>,
-            );
-        }
+            )
+        };
+        SeqlockVersion(seq, PhantomData)
+    }
+
+    /// Publish a snapshot and return the committed sequence version.
+    #[inline]
+    pub fn write_version(&self, perm: &mut WriterPerm<Tag>, value: T) -> SeqlockVersion<Tag> {
+        self.write_ref_version(perm, &value)
+    }
+
+    /// Return the current sequence version.
+    #[must_use]
+    pub fn version(&self) -> SeqlockVersion<Tag> {
+        SeqlockVersion(self.core.sequence(), PhantomData)
     }
 
     /// Publish a new snapshot, synchronizing with concurrent readers.
     pub fn write(&self, perm: &mut WriterPerm<Tag>, value: T) {
-        self.write_ref(perm, &value);
+        let _ = self.write_ref_version(perm, &value);
+    }
+
+    /// Attempt a single wait-free read when the snapshot version changed.
+    #[must_use]
+    pub fn try_read_if_updated(&self, cursor: &mut SeqlockVersion<Tag>) -> Option<T> {
+        let seq1 = self.core.begin_read()?;
+        if seq1 == cursor.0 {
+            return None;
+        }
+        let value = T::load_relaxed(&self.storage);
+        if self.core.commit_read(seq1) {
+            cursor.0 = seq1;
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    /// Attempt a single wait-free read into `dst` when the snapshot changed.
+    #[must_use]
+    pub fn try_read_into_if_updated(&self, cursor: &mut SeqlockVersion<Tag>, dst: &mut T) -> bool {
+        let Some(seq1) = self.core.begin_read() else {
+            return false;
+        };
+        if seq1 == cursor.0 {
+            return false;
+        }
+        let value = T::load_relaxed(&self.storage);
+        if self.core.commit_read(seq1) {
+            *dst = value;
+            cursor.0 = seq1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Attempt a single wait-free read of the expected committed version.
+    #[must_use]
+    pub fn try_read_at_version(&self, expected: SeqlockVersion<Tag>) -> Option<T> {
+        let seq1 = self.core.begin_read()?;
+        if seq1 != expected.0 {
+            return None;
+        }
+        let value = T::load_relaxed(&self.storage);
+        self.core.commit_read(seq1).then_some(value)
+    }
+
+    /// Attempt a single wait-free read of the expected committed version into `dst`.
+    #[must_use]
+    pub fn try_read_into_at_version(&self, expected: SeqlockVersion<Tag>, dst: &mut T) -> bool {
+        let Some(seq1) = self.core.begin_read() else {
+            return false;
+        };
+        if seq1 != expected.0 {
+            return false;
+        }
+        let value = T::load_relaxed(&self.storage);
+        if self.core.commit_read(seq1) {
+            *dst = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read a changed snapshot, retrying up to 8 times on overlapping writes.
+    #[must_use]
+    pub fn read_if_updated(&self, cursor: &mut SeqlockVersion<Tag>) -> Option<T> {
+        let (seq, value) = self.read_if_seq_ne(cursor.0)?;
+        cursor.0 = seq;
+        Some(value)
+    }
+
+    /// Read a changed snapshot into `dst`, retrying up to 8 times.
+    #[must_use]
+    pub fn read_into_if_updated(&self, cursor: &mut SeqlockVersion<Tag>, dst: &mut T) -> bool {
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
+        // exclusively owned and aligned for `MaybeUninit<T>`, and
+        // `load_raw::<T>` matches both pointer types.
+        let seq = unsafe {
+            self.core.read_if_seq_ne_raw(
+                cursor.0,
+                core::ptr::from_ref(&self.storage).cast(),
+                out.as_mut_ptr().cast(),
+                load_raw::<T>,
+            )
+        };
+        if let Some(seq) = seq {
+            // SAFETY: `read_if_seq_ne_raw` returned `Some(_)`, so `out` was
+            // fully initialized by `load_raw::<T>`.
+            *dst = unsafe { out.assume_init() };
+            cursor.0 = seq;
+            true
+        } else {
+            false
+        }
     }
 
     /// Attempt a single wait-free read of the current snapshot into `dst`,
@@ -731,31 +924,51 @@ where
     }
 }
 
-struct WordArraySeqlockInit<const N: usize, Tag, F> {
+/// Sealed trait for `[u32; N]`-backed seqlock payloads that can be
+/// initialized in place via [`Seqlock::init_in_place`].
+///
+/// # Safety
+///
+/// `Self` and `Self::Storage` must have identical size and alignment, all-zero
+/// bytes must validly initialize both, and `Self` must be safe to mutate
+/// directly in `Self::Storage` before publication (i.e. `[u32; N]` or a
+/// `#[repr(transparent)]` wrapper over `[u32; N]` backed by `[AtomicU32; N]`).
+pub unsafe trait WordBackedSeqlock: SeqlockField {}
+
+// SAFETY: `[u32; N]` and `[AtomicU32; N]` have identical size and alignment
+// (checked by const assert in `Seqlock::init_in_place`) and all-zero bytes
+// validly initialize both.
+unsafe impl<const N: usize> WordBackedSeqlock for [u32; N] {}
+
+// SAFETY: `PackedWords<N>` is `#[repr(transparent)]` over `[u32; N]`, matching
+// its `[AtomicU32; N]` storage in size, alignment, and zero-validity.
+unsafe impl<const N: usize> WordBackedSeqlock for super::PackedWords<N> {}
+
+struct WordArraySeqlockInit<T, Tag, F> {
     fill: F,
-    _tag: PhantomData<fn(Tag) -> Tag>,
+    _marker: PhantomData<fn(Tag) -> (T, Tag)>,
 }
 
-impl<const N: usize, Tag, F> pin_init::Init<Seqlock<[u32; N], Tag>, core::convert::Infallible>
-    for WordArraySeqlockInit<N, Tag, F>
+impl<T, Tag, F> pin_init::Init<Seqlock<T, Tag>, core::convert::Infallible>
+    for WordArraySeqlockInit<T, Tag, F>
 where
-    F: FnOnce(&mut [u32; N]),
+    T: WordBackedSeqlock,
+    F: FnOnce(&mut T),
 {
     #[inline]
     fn __init(
         self,
-        mut slot: pin_init::PinUninit<'_, Seqlock<[u32; N], Tag>>,
-    ) -> pin_init::InitResult<'_, Seqlock<[u32; N], Tag>, core::convert::Infallible> {
+        mut slot: pin_init::PinUninit<'_, Seqlock<T, Tag>>,
+    ) -> pin_init::InitResult<'_, Seqlock<T, Tag>, core::convert::Infallible> {
         let ptr = slot.get_mut().as_mut_ptr();
         // SAFETY: `ptr` points to exclusively owned, uninitialized
-        // `Seqlock<[u32; N], Tag>` storage. `AtomicU32` has the exact same
-        // size and alignment as `u32`, all-zeros is a valid `[AtomicU32; N]`
-        // and `[u32; N]`, exclusive access holds before `slot.init_ok()`,
-        // and `Seqlock` has no `Drop` implementation.
+        // `Seqlock<T, Tag>` storage. `T: WordBackedSeqlock` guarantees `T` and
+        // `T::Storage` share identical size, alignment, and zero-validity;
+        // exclusive access holds before `slot.init_ok()`, and `Seqlock` has no `Drop`.
         unsafe {
             let storage_ptr = &raw mut (*ptr).storage;
             storage_ptr.write_bytes(0, 1);
-            (self.fill)(&mut *storage_ptr.cast::<[u32; N]>());
+            (self.fill)(&mut *storage_ptr.cast::<T>());
             (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(0));
             (&raw mut (*ptr)._tag).write(PhantomData);
             Ok(slot.init_ok())
@@ -764,29 +977,29 @@ where
 }
 
 // SAFETY: When `slot` has already been zero-filled, `storage` is a valid
-// all-zero `[AtomicU32; N]` / `[u32; N]`, `core` is validly initialized with
-// `seq = 0` and `writing = false`, and `_tag` is zero-sized `PhantomData`.
-// Running `self.fill` on `storage` produces the exact same state as
-// `Init::__init`.
-unsafe impl<const N: usize, Tag, F> pin_init::AlreadyZeroedInit<Seqlock<[u32; N], Tag>>
-    for WordArraySeqlockInit<N, Tag, F>
+// all-zero `T::Storage` / `T`, `core` is validly initialized with `seq = 0`
+// and `writing = false`, and `_tag` is zero-sized `PhantomData`. Running
+// `self.fill` on `storage` produces the exact same state as `Init::__init`.
+unsafe impl<T, Tag, F> pin_init::AlreadyZeroedInit<Seqlock<T, Tag>>
+    for WordArraySeqlockInit<T, Tag, F>
 where
-    F: FnOnce(&mut [u32; N]),
+    T: WordBackedSeqlock,
+    F: FnOnce(&mut T),
 {
     #[inline]
     unsafe fn __init_on_zeroed(
         self,
-        mut slot: pin_init::PinUninit<'_, Seqlock<[u32; N], Tag>>,
-    ) -> pin_init::InitOk<'_, Seqlock<[u32; N], Tag>> {
+        mut slot: pin_init::PinUninit<'_, Seqlock<T, Tag>>,
+    ) -> pin_init::InitOk<'_, Seqlock<T, Tag>> {
         let ptr = slot.get_mut().as_mut_ptr();
         // SAFETY: Caller guarantees `*ptr` contains all-zero bytes, so `core`
-        // (`seq = 0`, `writing = false`), `_tag` (ZST), and `storage`
-        // (`[0; N]`) are already validly initialized. `AtomicU32` has the exact
-        // same size and alignment as `u32`, exclusive access holds before
-        // `slot.init_ok()`, and `Seqlock` has no `Drop` implementation.
+        // (`seq = 0`, `writing = false`), `_tag` (ZST), and `storage` are
+        // already validly initialized. `T: WordBackedSeqlock` guarantees `T`
+        // and `T::Storage` share identical size and alignment, exclusive
+        // access holds before `slot.init_ok()`, and `Seqlock` has no `Drop`.
         unsafe {
             let storage_ptr = &raw mut (*ptr).storage;
-            (self.fill)(&mut *storage_ptr.cast::<[u32; N]>());
+            (self.fill)(&mut *storage_ptr.cast::<T>());
             slot.init_ok()
         }
     }
@@ -856,35 +1069,35 @@ where
     }
 }
 
-impl<const N: usize, Tag> Seqlock<[u32; N], Tag> {
-    /// Initialize a word-array `Seqlock` directly in place without staging
-    /// `[u32; N]` on the stack, zeroing the payload before invoking `fill`,
-    /// and returning its paired [`WriterPerm`].
+impl<T: WordBackedSeqlock, Tag> Seqlock<T, Tag> {
+    /// Initialize a word-backed `Seqlock` (`[u32; N]` or [`super::PackedWords<N>`])
+    /// directly in place without staging the array on the stack, zeroing the
+    /// payload before invoking `fill`, and returning its paired [`WriterPerm`].
     ///
     /// Implements [`pin_init::AlreadyZeroedInit`] so enclosing
     /// [`crate::init_zeroed_in_place!`] blocks skip re-zeroing `storage` and
     /// writing `core` and only invoke `fill`.
     #[must_use]
     pub fn init_in_place(
-        fill: impl FnOnce(&mut [u32; N]),
+        fill: impl FnOnce(&mut T),
     ) -> (impl pin_init::AlreadyZeroedInit<Self>, WriterPerm<Tag>) {
         const {
-            assert!(core::mem::size_of::<AtomicU32>() == core::mem::size_of::<u32>());
-            assert!(core::mem::align_of::<AtomicU32>() == core::mem::align_of::<u32>());
+            assert!(core::mem::size_of::<T>() == core::mem::size_of::<T::Storage>());
+            assert!(core::mem::align_of::<T>() == core::mem::align_of::<T::Storage>());
         }
         (
             WordArraySeqlockInit {
                 fill,
-                _tag: PhantomData,
+                _marker: PhantomData,
             },
             WriterPerm(PhantomData),
         )
     }
 }
 
-impl<const N: usize> Seqlock<[u32; N], SharedWriter> {
-    /// Initialize a word-array shared-writer `Seqlock` directly in place
-    /// without staging `[u32; N]` on the stack, zeroing the payload before
+impl<T: WordBackedSeqlock> Seqlock<T, SharedWriter> {
+    /// Initialize a word-backed shared-writer `Seqlock` directly in place
+    /// without staging the array on the stack, zeroing the payload before
     /// invoking `fill`.
     ///
     /// Implements [`pin_init::AlreadyZeroedInit`] so enclosing
@@ -892,7 +1105,7 @@ impl<const N: usize> Seqlock<[u32; N], SharedWriter> {
     /// writing `core` and only invoke `fill`.
     #[must_use]
     pub fn init_in_place_shared(
-        fill: impl FnOnce(&mut [u32; N]),
+        fill: impl FnOnce(&mut T),
     ) -> impl pin_init::AlreadyZeroedInit<Self> {
         Self::init_in_place(fill).0
     }
@@ -907,7 +1120,83 @@ mod tests {
     use std::thread;
     use std::vec::Vec;
 
-    use super::{AtomicFlag, Seqlock, SeqlockField, SeqlockPair, SharedWriter, WriterPerm};
+    use super::{
+        AtomicFlag, Seqlock, SeqlockField, SeqlockPair, SeqlockVersion, SharedWriter, WriterPerm,
+    };
+
+    struct VersionTag;
+    struct OtherTag;
+
+    #[test]
+    fn uninitialized_cursor_observes_initial_and_later_snapshots_once() {
+        let (lock, mut perm) = Seqlock::<u32, VersionTag>::new_pair(7);
+        let mut cursor = SeqlockVersion::UNINITIALIZED;
+        assert_eq!(lock.try_read_if_updated(&mut cursor), Some(7));
+        assert_eq!(cursor, SeqlockVersion::INITIAL);
+        assert_eq!(lock.try_read_if_updated(&mut cursor), None);
+        assert_eq!(lock.read_if_updated(&mut cursor), None);
+
+        let mut into_cursor = SeqlockVersion::UNINITIALIZED;
+        let mut dst = 88;
+        assert!(lock.try_read_into_if_updated(&mut into_cursor, &mut dst));
+        assert_eq!(dst, 7);
+        assert!(!lock.try_read_into_if_updated(&mut into_cursor, &mut dst));
+        assert_eq!(dst, 7);
+
+        let version = lock.write_ref_version(&mut perm, &9);
+        assert_eq!(version.raw(), 2);
+        assert_eq!(lock.try_read_if_updated(&mut cursor), Some(9));
+        assert_eq!(cursor, version);
+        assert_eq!(lock.try_read_if_updated(&mut cursor), None);
+        assert!(lock.try_read_into_if_updated(&mut into_cursor, &mut dst));
+        assert_eq!(dst, 9);
+        assert_eq!(into_cursor, version);
+        assert!(!lock.try_read_into_if_updated(&mut into_cursor, &mut dst));
+    }
+
+    #[test]
+    fn version_pinned_reads_require_matching_version_and_preserve_dst() {
+        let (lock, mut perm) = Seqlock::<u32, VersionTag>::new_pair(11);
+        let initial = lock.version();
+        let committed = lock.write_version(&mut perm, 22);
+        assert_eq!(lock.try_read_at_version(initial), None);
+        let mut dst = 99;
+        assert!(!lock.try_read_into_at_version(initial, &mut dst));
+        assert_eq!(dst, 99);
+        assert_eq!(lock.try_read_at_version(committed), Some(22));
+        assert!(lock.try_read_into_at_version(committed, &mut dst));
+        assert_eq!(dst, 22);
+    }
+
+    #[test]
+    fn version_round_trips_as_seqlock_field_and_is_zero_initialized() {
+        fn assert_zero_init<T: pin_init::ZeroInit>() {}
+        assert_zero_init::<SeqlockVersion<OtherTag>>();
+
+        let (lock, mut perm) =
+            Seqlock::<SeqlockVersion<OtherTag>>::new_pair(SeqlockVersion::<OtherTag>::INITIAL);
+        let next = SeqlockVersion::<OtherTag>::UNINITIALIZED;
+        lock.write(&mut perm, next);
+        assert_eq!(lock.read(), Some(next));
+    }
+
+    #[test]
+    fn retrying_change_detecting_reads_update_value_and_cursor_together() {
+        let (lock, mut perm) = Seqlock::<u32, VersionTag>::new_pair(3);
+        let mut cursor = SeqlockVersion::UNINITIALIZED;
+        assert_eq!(lock.read_if_updated(&mut cursor), Some(3));
+        assert_eq!(cursor, lock.version());
+        assert_eq!(lock.read_if_updated(&mut cursor), None);
+
+        let mut dst = 70;
+        assert!(!lock.read_into_if_updated(&mut cursor, &mut dst));
+        assert_eq!(dst, 70);
+        lock.write(&mut perm, 4);
+        assert!(lock.read_into_if_updated(&mut cursor, &mut dst));
+        assert_eq!(dst, 4);
+        assert_eq!(cursor, lock.version());
+        assert!(!lock.read_into_if_updated(&mut cursor, &mut dst));
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
