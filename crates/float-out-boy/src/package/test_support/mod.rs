@@ -23,7 +23,7 @@ pub(super) fn tick_with(
 ) {
     state.refresh_runtime_state(
         local,
-        &fw.telemetry(),
+        fw.telemetry(),
         &fw.imu(),
         SystemInstant::from_ticks(at),
     );
@@ -37,7 +37,7 @@ pub(crate) fn send(
 ) -> bool {
     dispatch(
         state,
-        &fw.telemetry(),
+        fw.telemetry(),
         &mut || SystemInstant::from_ticks(at),
         packet,
     )
@@ -225,7 +225,7 @@ pub(super) fn collect_beeper_ticks(
 
 pub(super) fn send_app_data_reply(
     state: &mut FloatOutBoyPackageState,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     now: SystemInstant,
     packet: &[u8],
 ) -> (bool, std::vec::Vec<u8>) {
@@ -235,7 +235,7 @@ pub(super) fn send_app_data_reply(
 
 pub(super) fn dispatch(
     state: &mut FloatOutBoyPackageState,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     now: &mut impl FnMut() -> SystemInstant,
     packet: &[u8],
 ) -> (bool, vescpkg_rs::test_support::TestAppDataReply) {

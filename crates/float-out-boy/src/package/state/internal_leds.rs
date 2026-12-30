@@ -2,7 +2,7 @@ use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedTravelDirection,
     FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
 };
-use vescpkg_rs::{FallibleBox, MotorTelemetry, SystemInstant, TickDuration};
+use vescpkg_rs::{FallibleBox, FirmwareMotorTelemetry, SystemInstant, TickDuration};
 
 use super::FloatOutBoyPackageState;
 
@@ -147,7 +147,7 @@ impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn run_step(
         &mut self,
         snapshot: &InternalLedStepSnapshot,
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
         current_time: f32,
         paint: impl FnOnce(&FloatOutBoyLedRenderer),
     ) -> InternalLedStepOutcome {
@@ -164,7 +164,7 @@ impl FloatOutBoyInternalLedOwner {
     fn run_step_with_teardown(
         &mut self,
         snapshot: &InternalLedStepSnapshot,
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
         current_time: f32,
         teardown: impl FnOnce(&mut FloatOutBoyInternalLedRuntime) -> bool,
         paint: impl FnOnce(&FloatOutBoyLedRenderer),

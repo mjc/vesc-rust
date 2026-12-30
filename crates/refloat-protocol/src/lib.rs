@@ -92,10 +92,8 @@ pub use lcm::{
     MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, MAX_LCM_POLL_FRAME, POLL_FRAME_OVERHEAD, Percent,
     PitchDegrees, Relay, decode_charging_state_body, decode_lcm_poll_app_data,
     decode_lcm_poll_body, decode_lcm_poll_payload, encode_charging_state_frame,
-    encode_lcm_device_info_app_data, encode_lcm_get_battery_app_data,
-    encode_lcm_light_info_app_data, encode_lcm_poll_app_data, encode_lcm_poll_frame,
-    encode_lcm_poll_reply, encode_lcm_poll_reply_frame_into, encode_lcm_poll_request_frame_into,
-    write_lcm_poll_frame,
+    encode_lcm_poll_app_data, encode_lcm_poll_frame, encode_lcm_poll_reply,
+    encode_lcm_poll_reply_frame_into, encode_lcm_poll_request_frame_into, write_lcm_poll_frame,
 };
 pub use realtime::{
     REALTIME_BATTERY_SOC_F16_REQUEST_FRAME, REALTIME_BATTERY_SOC_F32_REQUEST_FRAME,

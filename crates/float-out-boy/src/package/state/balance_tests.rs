@@ -605,7 +605,7 @@ fn imu_control_sample_darkride_ema_and_traction_control_match_motor_boundary() {
     darkride_state.handle_imu_control_sample(
         sample,
         &telemetry.imu(),
-        &telemetry.motor(),
+        telemetry.motor(),
         SystemInstant::from_ticks(1),
     );
     let expected_darkride = 10.0 - 20.0 * alpha_25hz;
@@ -624,7 +624,7 @@ fn imu_control_sample_darkride_ema_and_traction_control_match_motor_boundary() {
     traction_state.handle_imu_control_sample(
         sample,
         &traction_telemetry.imu(),
-        &traction_telemetry.motor(),
+        traction_telemetry.motor(),
         SystemInstant::from_ticks(1),
     );
     assert_eq!(traction_telemetry.commanded_current(), MotorCurrent::ZERO);
@@ -690,7 +690,7 @@ fn imu_control_sample_multitick_darkride_flips_preserve_asymmetric_limits_gyro_m
         state.handle_imu_control_sample(
             sample,
             &telemetry.imu(),
-            &telemetry.motor(),
+            telemetry.motor(),
             SystemInstant::from_ticks(u32::try_from(tick + 1).expect("small tick")),
         );
 

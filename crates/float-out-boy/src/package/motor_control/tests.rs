@@ -22,7 +22,7 @@ fn shared_motor_control_applies_supplied_current_and_idle_parking_brake() {
     let mut control = MotorControl::default();
 
     assert!(control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Ready,
         Rpm::ZERO,
         SystemInstant::from_ticks(5_000),
@@ -38,7 +38,7 @@ fn shared_motor_control_applies_supplied_current_and_idle_parking_brake() {
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 5.0);
 
     assert!(control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Ready,
         Rpm::ZERO,
         SystemInstant::from_ticks(5_000),
@@ -55,7 +55,7 @@ fn startup_and_ready_both_apply_idle_parking_brake_policy() {
         let mut control = MotorControl::default();
 
         assert!(control.apply(
-            &firmware.motor(),
+            firmware.motor(),
             run_state,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
@@ -72,7 +72,7 @@ fn shared_motor_control_sets_zero_once_while_disabled() {
     let mut control = MotorControl::default();
 
     assert!(control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Disabled,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
@@ -82,7 +82,7 @@ fn shared_motor_control_sets_zero_once_while_disabled() {
     assert_eq!(firmware.current_command_count(), 1);
     assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
     assert!(!control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Disabled,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
@@ -99,7 +99,7 @@ fn shared_motor_control_holds_above_10_erpm_and_does_not_reset_expired_timer_on_
 
     // Stationary > 1 s since default timer epoch: parking-brake entry must NOT reset the expired timer.
     assert!(control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Ready,
         Rpm::ZERO,
         SystemInstant::from_ticks(20_000),
@@ -113,7 +113,7 @@ fn shared_motor_control_holds_above_10_erpm_and_does_not_reset_expired_timer_on_
 
     // Moving at 15 ERPM (> 10 ERPM threshold) refreshes the brake timer and engages duty-0 hold.
     assert!(control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Ready,
         Rpm::from_revolutions_per_minute(15.0),
         SystemInstant::from_ticks(20_100),
@@ -135,7 +135,7 @@ fn shared_motor_control_modulates_requested_current_for_tones() {
 
     for _ in 0..4 {
         assert!(control.apply(
-            &firmware.motor(),
+            firmware.motor(),
             FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
@@ -146,7 +146,7 @@ fn shared_motor_control_modulates_requested_current_for_tones() {
     }
 
     assert!(control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
@@ -157,7 +157,7 @@ fn shared_motor_control_modulates_requested_current_for_tones() {
 
     control.stop_tone();
     assert!(control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
@@ -185,7 +185,7 @@ fn continuous_tone_replaces_a_click_without_inheriting_its_stop_count() {
             );
         }
         assert!(control.apply(
-            &firmware.motor(),
+            firmware.motor(),
             FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
@@ -207,7 +207,7 @@ fn shared_motor_control_keeps_high_frequency_tones_alive() {
     );
 
     assert!(control.apply(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Running,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
@@ -229,7 +229,7 @@ fn shared_motor_control_preserves_long_tone_half_periods_above_255_ticks() {
     let firmware = FirmwareTest::new();
     for tick in 1..=500 {
         assert!(control.apply(
-            &firmware.motor(),
+            firmware.motor(),
             FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(tick),
@@ -268,7 +268,7 @@ fn shared_motor_control_stops_tone_on_invalid_frequency_rate_or_intensity() {
             SampleRate::from_hertz(rate),
         );
         assert!(control.apply(
-            &firmware.motor(),
+            firmware.motor(),
             FloatOutBoyRunState::Running,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),

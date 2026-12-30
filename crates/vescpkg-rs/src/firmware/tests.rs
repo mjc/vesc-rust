@@ -724,34 +724,3 @@ fn app_data_reply_write_with_scratch_stages_bounded_lengths() {
     }
     assert_eq!(buffer.as_bytes(), Some(&[7, 8, 9][..]));
 }
-
-#[test]
-fn app_data_reply_write_with_packet_writer_stages_and_detects_overflow() {
-    let mut buffer = AppDataReplyBuffer::new();
-    {
-        let mut reply = AppDataReply::new(&mut buffer);
-        assert_eq!(
-            reply.write_with(|writer| {
-                assert!(writer.push_u8(101));
-                let count_idx = writer.len();
-                assert!(writer.push_u8(0));
-                assert!(writer.push_u32_be(0x0102_0304));
-                assert!(writer.set_u8(count_idx, 9));
-            }),
-            Ok(())
-        );
-    }
-    assert_eq!(buffer.as_bytes(), Some(&[101, 9, 1, 2, 3, 4][..]));
-
-    {
-        let mut reply = AppDataReply::new(&mut buffer);
-        assert_eq!(
-            reply.write_with(|writer| {
-                assert!(writer.extend_from_slice(&[1; MAX_APP_DATA_PAYLOAD_LEN]));
-                assert!(!writer.push_u8(2));
-            }),
-            Err(AppDataReplyError::PayloadTooLarge)
-        );
-    }
-    assert_eq!(buffer.as_bytes(), None);
-}

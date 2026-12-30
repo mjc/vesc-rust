@@ -10,13 +10,13 @@ use crate::protocol::{
 };
 use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::{
-    AppDataReply, BatteryVoltage, FirmwareFault, MotorTelemetry, SignedRatio,
+    AppDataReply, BatteryVoltage, FirmwareFault, FirmwareMotorTelemetry, SignedRatio,
     StatefulCallbackContext, SystemInstant,
 };
 
 fn sample_telemetry(
     mut payloads: RideData,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     mask1: RtMask1,
     mask2: RtMask2,
 ) -> (RideData, FloatOutBoyAllDataLiveValues) {
@@ -72,7 +72,7 @@ fn sample_telemetry(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn all_data(
     context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
@@ -171,7 +171,7 @@ pub(in crate::package) fn realtime_ids(reply: &mut AppDataReply<'_>) -> bool {
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn realtime_data(
     context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
     now: &mut impl FnMut() -> SystemInstant,
 ) -> bool {
@@ -213,7 +213,7 @@ pub(in crate::package) fn realtime_data(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn realtime_selected(
     context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
     now: &mut impl FnMut() -> SystemInstant,

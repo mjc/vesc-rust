@@ -1,7 +1,7 @@
 use super::FloatOutBoyPackageState;
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vesc_protocol::BeWriter;
-use vescpkg_rs::MotorTelemetry;
+use vescpkg_rs::FirmwareMotorTelemetry;
 use vescpkg_rs::{FirmwareFaultWireCode, SystemInstant};
 
 pub(in crate::package) const ALERTS_RESPONSE_CAPACITY: usize = 511;
@@ -25,7 +25,7 @@ impl FloatOutBoyPackageState {
 
 pub(in crate::package) fn encode_alerts_list<const N: usize>(
     history: &vescpkg_rs::FirmwareFaultHistory<N>,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     payload: &[u8],
     buf: &mut [u8; ALERTS_RESPONSE_CAPACITY],
 ) -> usize {
@@ -77,7 +77,7 @@ pub(in crate::package) fn encode_alerts_list<const N: usize>(
 
 fn push_fault_name(
     packet: &mut BeWriter<'_>,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     code: FirmwareFaultWireCode,
 ) {
     if code.wire_code() == 0 {

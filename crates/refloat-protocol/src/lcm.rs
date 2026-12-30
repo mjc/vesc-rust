@@ -5,7 +5,7 @@
 use core::num::NonZeroU16;
 use vesc_protocol::{
     BeReader, BeWriter, SHORT_FRAME_OVERHEAD,
-    buffer::{decode_wire_bool, float32_auto_bits, read_float32_auto},
+    buffer::{decode_float32_auto, decode_wire_bool, float32_auto_bits},
     seal_short_frame,
 };
 use vesc_units::{DeciampCurrent, DecivoltVoltage};
@@ -748,7 +748,7 @@ pub fn decode_lcm_poll_body(after_poll: &[u8]) -> Result<LcmPollReply<'_>, Decod
     let extension = if tail.is_empty() {
         LcmExtension::None
     } else {
-        let lights = LcmLightCtrl::decode(tail)?;
+        let lights = LcmLightCtrl::decode_body(tail)?;
         LcmExtension::Lighting {
             brightness: lights.brightness,
             relay: lights.relay,
@@ -1167,16 +1167,6 @@ impl LcmLightInfo {
         }
     }
 
-    /// Alias for [`Self::decode_body`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError::Length`], [`DecodeError::UnsupportedVersion`], or
-    /// [`DecodeError::InvalidBrightness`].
-    pub fn decode(after_cmd: &[u8]) -> Result<Self, DecodeError> {
-        Self::decode_body(after_cmd)
-    }
-
     /// Decode from a `COMM_CUSTOM_APP_DATA` payload (`[101, 25, ...]`).
     ///
     /// # Errors
@@ -1277,15 +1267,6 @@ impl<'a> LcmLightCtrl<'a> {
         })
     }
 
-    /// Alias for [`Self::decode_body`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError::Length`] or [`DecodeError::InvalidBrightness`].
-    pub fn decode(after_cmd: &'a [u8]) -> Result<Self, DecodeError> {
-        Self::decode_body(after_cmd)
-    }
-
     /// Decode from a `COMM_CUSTOM_APP_DATA` payload (`[101, 26, ...]`).
     ///
     /// # Errors
@@ -1305,19 +1286,6 @@ impl<'a> LcmLightCtrl<'a> {
     pub fn decode_vesc_payload(payload: &'a [u8]) -> Result<Self, DecodeError> {
         Self::decode_body(decode_vesc_payload_header(payload, Command::LcmLightCtrl)?)
     }
-}
-
-/// Write ESC callback bytes starting with `[101, 25]`. The firmware supplies
-/// `COMM_CUSTOM_APP_DATA` when it transmits the reply.
-///
-/// # Errors
-///
-/// Returns [`EncodeError::BufferTooSmall`] without modifying a short destination.
-pub fn encode_lcm_light_info_app_data(
-    info: LcmLightInfo,
-    out: &mut [u8],
-) -> Result<usize, EncodeError> {
-    info.encode_app_data_into(out)
 }
 
 /// Decoded `COMMAND_LCM_DEVICE_INFO` (`27`) reply body (after `[101, 27]`).
@@ -1437,13 +1405,6 @@ impl<'a> LcmDeviceInfo<'a> {
         }
     }
 
-    /// Alias for [`Self::decode`].
-    #[inline]
-    #[must_use]
-    pub fn decode_body(after_cmd: &'a [u8]) -> Self {
-        Self::decode(after_cmd)
-    }
-
     /// Decode from a `COMM_CUSTOM_APP_DATA` payload (`[101, 27, ...]`).
     ///
     /// # Errors
@@ -1451,7 +1412,7 @@ impl<'a> LcmDeviceInfo<'a> {
     /// Returns [`DecodeError::Header`] if `payload` does not start with `[101, 27]`.
     #[inline]
     pub fn decode_app_data(payload: &'a [u8]) -> Result<Self, DecodeError> {
-        Ok(Self::decode_body(decode_app_data_header(
+        Ok(Self::decode(decode_app_data_header(
             payload,
             Command::LcmDeviceInfo,
         )?))
@@ -1464,7 +1425,7 @@ impl<'a> LcmDeviceInfo<'a> {
     /// Returns [`DecodeError::Header`] if `payload` does not start with `[36, 101, 27]`.
     #[inline]
     pub fn decode_vesc_payload(payload: &'a [u8]) -> Result<Self, DecodeError> {
-        Ok(Self::decode_body(decode_vesc_payload_header(
+        Ok(Self::decode(decode_vesc_payload_header(
             payload,
             Command::LcmDeviceInfo,
         )?))
@@ -1475,20 +1436,6 @@ impl<'a> LcmDeviceInfo<'a> {
     pub fn as_str(&self) -> Option<&'a str> {
         core::str::from_utf8(self.name_bytes).ok()
     }
-}
-
-/// Write ESC callback bytes starting with `[101, 27]`. The firmware supplies
-/// `COMM_CUSTOM_APP_DATA` when it transmits the reply.
-///
-/// # Errors
-///
-/// Returns [`EncodeError::InvalidName`] when the trimmed name exceeds 19 bytes, or
-/// [`EncodeError::BufferTooSmall`] without modifying a short destination.
-pub fn encode_lcm_device_info_app_data(
-    info: LcmDeviceInfo<'_>,
-    out: &mut [u8],
-) -> Result<usize, EncodeError> {
-    info.encode_app_data_into(out)
 }
 
 /// Decoded `COMMAND_LCM_GET_BATTERY` (`29`) reply body (after `[101, 29]`).
@@ -1604,9 +1551,7 @@ impl LcmGetBattery {
     pub fn decode_body(after_cmd: &[u8]) -> Result<Self, DecodeError> {
         match after_cmd {
             [] => Ok(Self::Disabled),
-            &[b0, b1, b2, b3] => Ok(Self::Active(
-                read_float32_auto(&[b0, b1, b2, b3], &mut 0).unwrap_or(0.0),
-            )),
+            &[b0, b1, b2, b3] => Ok(Self::Active(decode_float32_auto([b0, b1, b2, b3]))),
             _ => Err(DecodeError::Length),
         }
     }
@@ -1694,19 +1639,6 @@ impl LcmGetBattery {
     pub fn decode_app_data_percent(payload: &[u8]) -> Result<Option<u8>, DecodeError> {
         Self::decode_body_percent(decode_app_data_header(payload, Command::LcmGetBattery)?)
     }
-}
-
-/// Write ESC callback bytes starting with `[101, 29]`. The firmware supplies
-/// `COMM_CUSTOM_APP_DATA` when it transmits the reply.
-///
-/// # Errors
-///
-/// Returns [`EncodeError::BufferTooSmall`] without modifying a short destination.
-pub fn encode_lcm_get_battery_app_data(
-    reply: LcmGetBattery,
-    out: &mut [u8],
-) -> Result<usize, EncodeError> {
-    reply.encode_app_data(out)
 }
 
 /// Decoded `COMMAND_CHARGING_STATE` (`28`) payload.
@@ -2185,7 +2117,7 @@ mod tests {
 
     #[test]
     fn light_info_ctrl_device_info_and_charging_codecs_round_trip() {
-        assert_eq!(LcmLightInfo::decode(&[0]), Ok(LcmLightInfo::Disabled));
+        assert_eq!(LcmLightInfo::decode_body(&[0]), Ok(LcmLightInfo::Disabled));
         let mut buf = [0u8; 96];
         let n = LcmLightInfo::Disabled
             .encode_frame_into(&mut buf)
@@ -2200,7 +2132,7 @@ mod tests {
         let brightness = LcmBrightness::parse([90, 25, 60]).expect("valid brightness");
         let ext = LcmLightInfo::External { brightness };
         assert_eq!(
-            LcmLightInfo::decode(&[3, 90, 25, 60, 0, 0, 0, 0, 0, 0]),
+            LcmLightInfo::decode_body(&[3, 90, 25, 60, 0, 0, 0, 0, 0, 0]),
             Ok(ext)
         );
         let n = ext.encode_frame_into(&mut buf).expect("encode external");
@@ -2211,7 +2143,7 @@ mod tests {
             Ok(ext)
         );
         assert_eq!(
-            LcmLightInfo::decode(&[2, 90, 25, 60]),
+            LcmLightInfo::decode_body(&[2, 90, 25, 60]),
             Err(DecodeError::UnsupportedVersion)
         );
 
@@ -2219,7 +2151,10 @@ mod tests {
             brightness: LcmBrightness::parse([80, 15, 50]).expect("valid brightness"),
             relay: Relay::try_new(&[0x01, 0x02]).expect("valid relay"),
         };
-        assert_eq!(LcmLightCtrl::decode(&[80, 15, 50, 0x01, 0x02]), Ok(ctrl));
+        assert_eq!(
+            LcmLightCtrl::decode_body(&[80, 15, 50, 0x01, 0x02]),
+            Ok(ctrl)
+        );
         let n = ctrl.encode_frame_into(&mut buf).expect("encode ctrl");
         assert_eq!(
             LcmLightCtrl::decode_vesc_payload(
@@ -2296,8 +2231,8 @@ mod tests {
             let _ = decode_lcm_poll_body(&bytes);
             let _ = decode_lcm_poll_payload(&bytes);
             let _ = decode_charging_state_body(&bytes);
-            let _ = LcmLightInfo::decode(&bytes);
-            let _ = LcmLightCtrl::decode(&bytes);
+            let _ = LcmLightInfo::decode_body(&bytes);
+            let _ = LcmLightCtrl::decode_body(&bytes);
             let _ = LcmDeviceInfo::decode(&bytes);
         }
     }

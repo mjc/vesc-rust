@@ -93,16 +93,6 @@ impl LightsStatus {
         })
     }
 
-    /// Alias for [`Self::decode_body`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError::Length`] or [`DecodeError::InvalidFlags`].
-    #[inline]
-    pub fn decode(after_cmd: &[u8]) -> Result<Self, DecodeError> {
-        Self::decode_body(after_cmd)
-    }
-
     /// Decode from a `COMM_CUSTOM_APP_DATA` payload (`[101, 20, value]`).
     ///
     /// # Errors
@@ -313,9 +303,9 @@ mod tests {
             headlights_enabled: true,
         };
         assert_eq!(status.encode(), 0b11);
-        assert_eq!(LightsStatus::decode(&[0b11]), Ok(status));
+        assert_eq!(LightsStatus::decode_body(&[0b11]), Ok(status));
         assert_eq!(
-            LightsStatus::decode(&[0b100]),
+            LightsStatus::decode_body(&[0b100]),
             Err(DecodeError::InvalidFlags)
         );
         let mut s_frame = [0u8; 9];

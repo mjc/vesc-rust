@@ -11,12 +11,11 @@ use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyFootpadState,
     FloatOutBoyMode, FloatOutBoyPacket, FloatOutBoyRideState, FloatOutBoyRunState, degrees,
 };
-use vescpkg_rs::{Angle, AppDataReply, DutyCycle, MotorTelemetry, StatefulCallbackContext};
+use vescpkg_rs::{Angle, AppDataReply, DutyCycle, FirmwareMotorTelemetry, StatefulCallbackContext};
 
 use refloat_protocol::{
     LCM_POLL_APP_HEADER, LcmBrightness, LcmDeviceInfo, LcmGetBattery, LcmLightInfo,
     LcmPollTelemetry, LightsStatus, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, Percent,
-    encode_lcm_get_battery_app_data,
 };
 use vesc_protocol::buffer::saturating_round_f32_to_i16;
 
@@ -163,7 +162,7 @@ pub(in crate::package) enum LcmPollSnapshot {
 impl LcmPollSnapshot {
     pub(in crate::package) fn encode(
         self,
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
     ) -> FloatOutBoyPacket<POLL_RESPONSE_CAPACITY> {
         let mut packet = FloatOutBoyPacket::new();
         let Self::Enabled {
@@ -267,7 +266,7 @@ pub(in crate::package) fn device_info(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn battery(
     context: &mut StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
     let message = if context.with_state(FloatOutBoyPackageState::external_leds_enabled) {
@@ -276,7 +275,7 @@ pub(in crate::package) fn battery(
         LcmGetBattery::Disabled
     };
     let mut bytes = [0u8; 6];
-    let Ok(len) = encode_lcm_get_battery_app_data(message, &mut bytes) else {
+    let Ok(len) = message.encode_app_data(&mut bytes) else {
         return false;
     };
     reply.write(bytes.get(..len).unwrap_or(&[])).is_ok()

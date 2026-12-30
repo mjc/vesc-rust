@@ -291,7 +291,7 @@ impl AppDataHandler for Panel {
             match response {
                 lcm::Response::Poll(snapshot) => match snapshot {
                     Some(snapshot) => {
-                        let telemetry = lcm::Telemetry::sample(&fw.telemetry());
+                        let telemetry = lcm::Telemetry::sample(fw.telemetry());
                         let bytes = snapshot.encode(telemetry);
                         let _ = reply.write(&bytes);
                     }

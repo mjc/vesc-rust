@@ -360,7 +360,6 @@ fn decodes_all_verified_fields_in_float32_and_float16_golden_vectors() {
         assert_eq!(header.extra_flags, Some(RtExtraFlags::RECORDING));
         assert_eq!(header.state_flags, Some(sample_state_flags()));
         assert_eq!(header.fields.len(), expected_fields_len);
-        assert_eq!(header.expected_fields_len(), Some(expected_fields_len));
 
         let fields = header.decode_fields().expect("valid all-fields scalars");
         let expected = RealtimeFields {
@@ -433,7 +432,6 @@ fn single_bit_fields_enforce_exact_lengths_for_both_precisions() {
             push_header(&mut body, ctrl, 1 << bit, 0, 1, None, None);
             push_scalar(&mut body, use_float32, 3.5);
             let h = decode_realtime_header(&body).expect("header");
-            assert_eq!(h.expected_fields_len(), Some(scalar_len));
             assert!(h.decode_fields().is_ok());
 
             let short = decode_realtime_header(&body[..body.len() - 1]).expect("short header");
@@ -465,7 +463,6 @@ fn single_bit_fields_enforce_exact_lengths_for_both_precisions() {
             push_header(&mut body, ctrl, 0, 1 << bit, 2, None, None);
             body.resize(body.len() + expected_len, 0);
             let h = decode_realtime_header(&body).expect("header");
-            assert_eq!(h.expected_fields_len(), Some(expected_len));
             assert!(h.decode_fields().is_ok());
 
             let short = decode_realtime_header(&body[..body.len() - 1]).expect("short header");
@@ -535,7 +532,6 @@ fn unknown_bits_block_scalar_decoding_and_length_prediction() {
         push_header(&mut body, ctrl, mask1, mask2, 0, extra, None);
         let h = decode_realtime_header(&body).expect("header retains unknown bits");
         assert!(h.has_unknown_bits());
-        assert_eq!(h.expected_fields_len(), None);
         assert_eq!(h.decode_fields(), Err(DecodeError::InvalidFlags));
     }
 }
@@ -553,6 +549,5 @@ fn missing_gnss_fields_fail_closed_with_length_error() {
         None,
     );
     let h = decode_realtime_header(&body).expect("header");
-    assert_eq!(h.expected_fields_len(), Some(20));
     assert_eq!(h.decode_fields(), Err(DecodeError::Length));
 }

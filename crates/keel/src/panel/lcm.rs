@@ -7,7 +7,7 @@ use refloat_protocol::{
     MAX_LCM_NAME_LENGTH as NAME_CAPACITY, PACKAGE_ID, Percent,
 };
 use vesc_protocol::buffer::saturating_trunc_f32_to_i16;
-use vescpkg_rs::{FirmwareFaultWireCode, MotorTelemetry};
+use vescpkg_rs::{FirmwareFaultWireCode, FirmwareMotorTelemetry};
 
 const POLL: u8 = Command::LcmPoll.id();
 const LIGHT_INFO: u8 = Command::LcmLightInfo.id();
@@ -62,7 +62,7 @@ pub(super) struct Telemetry {
 }
 
 impl Telemetry {
-    pub(super) fn sample(telemetry: &impl MotorTelemetry) -> Self {
+    pub(super) fn sample(telemetry: FirmwareMotorTelemetry) -> Self {
         let (_, fault) = telemetry.firmware_fault().active_and_wire_code();
         Self {
             fault,

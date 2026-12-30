@@ -104,9 +104,9 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
     let mut local = crate::package::state::MainLoopLocalState::for_state(&state);
     state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
-        &telemetry.motor(),
+        telemetry.motor(),
         AdcVoltage::new(Voltage::from_volts(2.5)),
         AdcVoltage::new(Voltage::from_volts(2.5)),
         SystemInstant::from_ticks(60_000),
@@ -117,9 +117,9 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
 
     state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
-        &telemetry.motor(),
+        telemetry.motor(),
         AdcVoltage::new(Voltage::from_volts(2.5)),
         AdcVoltage::new(Voltage::from_volts(2.5)),
         SystemInstant::from_ticks(60_001),

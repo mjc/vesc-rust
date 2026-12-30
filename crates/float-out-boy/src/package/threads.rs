@@ -12,8 +12,8 @@ use crate::config::FloatOutBoyConfigImage;
 use core::ops::ControlFlow;
 use core::time::Duration;
 use vescpkg_rs::{
-    AdcVoltage, AnalogPin, DigitalPin, Firmware, FirmwareThreads, FixedRateLoopTiming,
-    MotorTelemetry, OdometerMeters, ReadToken, ThreadPriority, WriteToken,
+    AdcVoltage, AnalogPin, DigitalPin, Firmware, FirmwareMotorTelemetry, FirmwareThreads,
+    FixedRateLoopTiming, OdometerMeters, ReadToken, ThreadPriority, WriteToken,
 };
 use vescpkg_rs::{SystemInstant, VescSeconds};
 
@@ -92,7 +92,7 @@ pub(crate) fn prepare_float_out_boy_aux_thread_tick(
 /// (third_party/float-out-boy/src/main.c:2455-2459).
 fn initialize_float_out_boy_runtime_state(
     state: &mut FloatOutBoyPackageState,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     settings: vescpkg_rs::FirmwareSettings,
     orientation: vescpkg_rs::ImuOrientation,
     odometer: OdometerMeters,
@@ -118,7 +118,7 @@ pub fn start_float_out_boy_runtime_threads(
     let settings = firmware.settings();
     let orientation = firmware.imu().orientation();
     start.with_runtime_state_mut(|state| {
-        initialize_float_out_boy_runtime_state(state, &telemetry, settings, orientation, odometer);
+        initialize_float_out_boy_runtime_state(state, telemetry, settings, orientation, odometer);
     });
     start.spawn_threads(float_out_boy_runtime_threads())
 }
@@ -191,7 +191,7 @@ fn prepare_main_thread_state_tick(
             local,
             sample,
             &firmware.imu(),
-            &firmware.motor(),
+            firmware.motor(),
             system_time_ticks,
         );
     // Assign only on success. Copying the entire slot also copies ~288 bytes
@@ -331,7 +331,7 @@ fn run_main_tick(
     let firmware = ctx.firmware();
     let sample = super::state::MainSample {
         footpads: read_float_out_boy_footpads(firmware.gpio()),
-        telemetry: snapshot_motor_runtime(&firmware.telemetry()),
+        telemetry: snapshot_motor_runtime(firmware.telemetry()),
         elapsed,
     };
     let mut config_slot = ConfigSlot::empty();
@@ -467,7 +467,7 @@ fn run_aux_led_step(
         0.0
     };
     let telemetry = ctx.firmware().telemetry();
-    let outcome = internal_leds.run_step(&snapshot, &telemetry, current_time, |_| {});
+    let outcome = internal_leds.run_step(&snapshot, telemetry, current_time, |_| {});
     if snapshot.needs_publication(&outcome) {
         let _ = ctx.with_state_mut(|state| state.finish_internal_led_step(outcome));
     }
@@ -511,7 +511,7 @@ impl FloatOutBoyAuxWorker {
 
         if aux_motor_config_refresh_due(self.last_motor_config_refresh, now) {
             let firmware = ctx.firmware();
-            let config = snapshot_motor_config(&firmware.telemetry(), firmware.settings());
+            let config = snapshot_motor_config(firmware.telemetry(), firmware.settings());
             let _ = ctx.with_state_mut(|state| state.refresh_aux_motor_config(config));
             self.last_motor_config_refresh = now;
         }

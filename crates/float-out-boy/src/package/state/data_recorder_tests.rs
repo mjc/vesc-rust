@@ -25,7 +25,7 @@ fn request(
         TestCallbackContext::new_with_shared(state, shared).with_reply(|context, reply| {
             crate::package::callbacks::dispatch_app_data(
                 context,
-                &firmware.telemetry(),
+                firmware.telemetry(),
                 reply,
                 &packet,
                 &mut || SystemInstant::from_ticks(123),

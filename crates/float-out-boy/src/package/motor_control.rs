@@ -6,7 +6,7 @@
 
 use crate::protocol::FloatOutBoyRunState;
 use core::num::{NonZeroU8, NonZeroU16};
-use vescpkg_rs::{BrakeCurrent, DutyCycle, MotorCurrent, MotorOutput, WireByte};
+use vescpkg_rs::{BrakeCurrent, DutyCycle, FirmwareMotorOutput, MotorCurrent, WireByte};
 use vescpkg_rs::{
     Current, Frequency, Rpm, SampleRate, SignedRatio, SystemInstant, TickDuration, VescSeconds,
 };
@@ -192,7 +192,7 @@ impl MotorControl {
     #[inline]
     pub fn apply(
         &mut self,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         run_state: FloatOutBoyRunState,
         abs_erpm: Rpm,
         system_time_ticks: SystemInstant,

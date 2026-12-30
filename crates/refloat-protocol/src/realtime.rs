@@ -38,9 +38,8 @@
 //!
 //! Unverified/reserved bits (`control_flags` `1..=7`, `extra_flags` `1..=7`,
 //! `mask1` `2..=5 | 31`, `mask2` `15..=31`) are retained on decode. When
-//! [`RealtimeHeader::has_unknown_bits`] is `true`, [`RealtimeHeader::expected_fields_len`]
-//! returns `None` and [`RealtimeHeader::decode_fields`] fails closed with
-//! [`DecodeError::InvalidFlags`].
+//! [`RealtimeHeader::has_unknown_bits`] is `true`, [`RealtimeHeader::decode_fields`]
+//! fails closed with [`DecodeError::InvalidFlags`].
 //!
 //! `float16_auto` decoding uses standard IEEE-754 binary16 bit conversion (mapping
 //! exponent `0x1f` to `Inf`/`NaN`). Note that `float16_auto_bits` saturates
@@ -109,8 +108,6 @@ const fn seal_request_frame(req: RealtimeRequest) -> [u8; REALTIME_REQUEST_FRAME
 
 /// Mask of verified scalar `RtMask1` bits (`6..=30`).
 const MASK1_SCALAR_BITS: u32 = 0x7fff_ffc0;
-/// Mask of verified variable-width float `RtMask2` bits (`1..=8 | 11..=13`).
-const MASK2_FLOAT_BITS: u32 = 0x0000_39fe;
 
 bitflags! {
     /// Control flags byte in `COMMAND_REALTIME_DATA` (`33`) requests and replies.
@@ -447,39 +444,6 @@ impl RealtimeHeader<'_> {
             || (self.mask1.bits() & !RtMask1::all().bits() != 0)
             || (self.mask2.bits() & !RtMask2::all().bits() != 0)
             || extra_unknown
-    }
-
-    /// Return the exact expected byte length of [`Self::fields`] for the selected
-    /// verified mask bits, or `None` if [`Self::has_unknown_bits`] is `true`.
-    #[must_use]
-    pub fn expected_fields_len(&self) -> Option<usize> {
-        if self.has_unknown_bits() {
-            return None;
-        }
-        let float_width = if self.control_flags.contains(RtControlFlags::USE_FLOAT32) {
-            4_usize
-        } else {
-            2_usize
-        };
-        let m1_floats =
-            usize::try_from((self.mask1.bits() & MASK1_SCALAR_BITS).count_ones()).ok()?;
-        let m2_floats =
-            usize::try_from((self.mask2.bits() & MASK2_FLOAT_BITS).count_ones()).ok()?;
-        let float_bytes = m1_floats.checked_add(m2_floats)?.checked_mul(float_width)?;
-        let mut total = float_bytes;
-        if self.mask2.contains(RtMask2::ODOMETER) {
-            total = total.checked_add(4)?;
-        }
-        if self.mask2.contains(RtMask2::GNSS_LAT) {
-            total = total.checked_add(8)?;
-        }
-        if self.mask2.contains(RtMask2::GNSS_LON) {
-            total = total.checked_add(8)?;
-        }
-        if self.mask2.contains(RtMask2::GNSS_LAST_UPDATE) {
-            total = total.checked_add(4)?;
-        }
-        Some(total)
     }
 
     /// Decode all selected verified scalar fields from [`Self::fields`] in ascending

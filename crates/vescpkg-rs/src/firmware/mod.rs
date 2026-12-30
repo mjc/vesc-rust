@@ -13,7 +13,7 @@ mod tests;
 pub(crate) use app_data::AppDataReplyBuffer;
 pub use app_data::{
     AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyError, AppDataReplyOutcome,
-    MAX_APP_DATA_PAYLOAD_LEN, PackageAppDataCallback, PacketWriter, app_data_handler,
+    MAX_APP_DATA_PAYLOAD_LEN, PackageAppDataCallback, app_data_handler,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use app_data::{
