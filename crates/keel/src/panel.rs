@@ -283,6 +283,11 @@ impl Panel {
         let tel = shared.telemetry_snapshot.read();
         let applied_stop = shared.applied_panel_stop_seq.load(Ordering::Acquire);
         let already_pending_stop = self.stop_seq != 0 && self.stop_seq != applied_stop;
+        let prev_released_motor = already_pending_stop
+            && shared
+                .panel_cmd
+                .read()
+                .is_some_and(|cmd| cmd.released_motor);
         let released_motor = !already_pending_stop
             && (shared.panel_access_busy.is_set()
                 || tel
@@ -299,7 +304,7 @@ impl Panel {
             seq: self.cmd_seq,
             stop_seq: self.stop_seq,
             kind: channels::PANEL_CMD_STOP,
-            released_motor,
+            released_motor: released_motor || prev_released_motor,
             time_ticks: now.as_ticks(),
         };
         shared.panel_cmd.write_ref(&mut self.cmd_tx, &cmd);
@@ -346,11 +351,16 @@ impl Panel {
                 ArmedMode::Handtest => channels::PANEL_CMD_ARM_HANDTEST,
                 ArmedMode::Ride => channels::PANEL_CMD_ARM_RIDE,
             };
+            let prev_released_motor = overlay.pending_stop
+                && shared
+                    .panel_cmd
+                    .read()
+                    .is_some_and(|cmd| cmd.released_motor);
             let cmd = channels::PanelCommandSnapshot {
                 seq: self.cmd_seq,
                 stop_seq: self.stop_seq,
                 kind,
-                released_motor: false,
+                released_motor: prev_released_motor,
                 time_ticks: now.as_ticks(),
             };
             shared.panel_cmd.write_ref(&mut self.cmd_tx, &cmd);

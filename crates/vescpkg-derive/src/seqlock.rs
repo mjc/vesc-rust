@@ -7,14 +7,12 @@ use crate::common::default_crate_path;
 
 struct SeqlockAttrs {
     crate_path: Path,
-    default_init: bool,
 }
 
 impl Default for SeqlockAttrs {
     fn default() -> Self {
         Self {
             crate_path: default_crate_path(),
-            default_init: false,
         }
     }
 }
@@ -22,7 +20,6 @@ impl Default for SeqlockAttrs {
 fn parse_container_attrs(input: &DeriveInput) -> Result<SeqlockAttrs> {
     let mut attrs = SeqlockAttrs::default();
     let mut seen_crate = false;
-    let mut seen_default_init = false;
 
     for attr in &input.attrs {
         if !attr.path().is_ident("seqlock") {
@@ -37,15 +34,8 @@ fn parse_container_attrs(input: &DeriveInput) -> Result<SeqlockAttrs> {
                 let value = meta.value()?;
                 attrs.crate_path = value.parse::<Path>()?;
                 Ok(())
-            } else if meta.path.is_ident("default_init") {
-                if seen_default_init {
-                    return Err(meta.error("duplicate `default_init` attribute"));
-                }
-                seen_default_init = true;
-                attrs.default_init = true;
-                Ok(())
             } else {
-                Err(meta.error("unsupported `#[seqlock(...)]` attribute; expected `crate = ...` or `default_init`"))
+                Err(meta.error("unsupported `#[seqlock(...)]` attribute; expected `crate = ...`"))
             }
         })?;
     }
@@ -289,27 +279,6 @@ fn load_fields_tree(
     }
 }
 
-fn default_init_tree(fields: &[FieldSpec], crate_path: &Path) -> TokenStream {
-    match fields {
-        [] => quote!(#crate_path::pin_init::init_from_closure(
-            |__vesc_slot: #crate_path::pin_init::PinUninit<'_, ()>| {
-                ::core::result::Result::Ok(__vesc_slot.init_with_value(()))
-            }
-        )),
-        [only] => {
-            let ty = only.storage_ty();
-            quote!(<#ty as #crate_path::SeqlockDefaultInit>::init_storage_default())
-        }
-        slice => {
-            let mid = slice.len() / 2;
-            let (left, right) = slice.split_at(mid);
-            let left_init = default_init_tree(left, crate_path);
-            let right_init = default_init_tree(right, crate_path);
-            quote!(#crate_path::__seqlock_init_pair(#left_init, #right_init))
-        }
-    }
-}
-
 fn add_trait_bounds(
     generics: &syn::Generics,
     crate_path: &Path,
@@ -391,25 +360,7 @@ fn expand_struct(
         }
     };
 
-    if !attrs.default_init {
-        return Ok(field_impl);
-    }
-
-    let init_generics = add_trait_bounds(&input.generics, crate_path, "SeqlockDefaultInit");
-    let (init_impl_generics, init_ty_generics, init_where_clause) = init_generics.split_for_impl();
-    let default_init_body = default_init_tree(&field_specs, crate_path);
-
-    Ok(quote! {
-        #field_impl
-
-        impl #init_impl_generics #crate_path::SeqlockDefaultInit for #name #init_ty_generics #init_where_clause {
-            fn init_storage_default()
-                -> impl #crate_path::pin_init::Init<Self::Storage, ::core::convert::Infallible>
-            {
-                #default_init_body
-            }
-        }
-    })
+    Ok(field_impl)
 }
 
 fn expand_enum(
@@ -501,31 +452,7 @@ fn expand_enum(
         }
     };
 
-    if !attrs.default_init {
-        return Ok(field_impl);
-    }
-
-    Ok(quote! {
-        #field_impl
-
-        impl #impl_generics #crate_path::SeqlockDefaultInit for #name #ty_generics #where_clause {
-            fn init_storage_default()
-                -> impl #crate_path::pin_init::Init<Self::Storage, ::core::convert::Infallible>
-            {
-                let __vesc_default = <Self as ::core::default::Default>::default();
-                let __vesc_tag = match __vesc_default {
-                    #(#encode_arms,)*
-                };
-                #crate_path::pin_init::init_from_closure(
-                    move |__vesc_slot: #crate_path::pin_init::PinUninit<'_, ::core::sync::atomic::AtomicU8>| {
-                        ::core::result::Result::Ok(
-                            __vesc_slot.init_with_value(::core::sync::atomic::AtomicU8::new(__vesc_tag)),
-                        )
-                    },
-                )
-            }
-        }
-    })
+    Ok(field_impl)
 }
 
 pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {

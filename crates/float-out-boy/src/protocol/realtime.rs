@@ -252,7 +252,6 @@ vescpkg_rs::typed_field_groups! {
     attributes { #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)] }
     /// Float Out Boy realtime motor-current values that are always sent.
     #[derive(Default)]
-    #[seqlock(default_init)]
     pub struct FloatOutBoyRealtimeMotorCurrents {
         motor: MotorCurrent => motor,
         directional: DirectionalMotorCurrent => directional,
@@ -261,14 +260,12 @@ vescpkg_rs::typed_field_groups! {
     }
     /// Float Out Boy realtime motor-temperature values that are always sent.
     #[derive(Default)]
-    #[seqlock(default_init)]
     pub struct FloatOutBoyRealtimeMotorTemperatures {
         mosfet: MosfetTemperature => mosfet => with_mosfet,
         motor: MotorTemperature => motor => with_motor,
     }
     /// Float Out Boy runtime setpoint values sent only while running.
     #[derive(Default)]
-    #[seqlock(default_init)]
     pub struct FloatOutBoyRealtimeRuntimeSetpoints {
         board: Angle => board => with_board,
         atr: Angle => atr,
@@ -279,7 +276,6 @@ vescpkg_rs::typed_field_groups! {
     }
     /// Live values outside the cached all-data payload.
     #[derive(Default)]
-    #[seqlock(default_init)]
     pub struct FloatOutBoyRealtimeLiveValues {
         control_period: VescSeconds => control_period,
         control_frequency: SampleRate => control_frequency => with_control_frequency,

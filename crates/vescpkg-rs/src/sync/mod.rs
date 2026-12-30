@@ -21,7 +21,6 @@ pub use seqlock::{
     OptionSeqlockStorage, Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter,
     WriterPerm,
 };
-pub use seqlock::{SeqlockDefaultInit, init_seqlock_pair as __seqlock_init_pair};
 pub use spsc::{ConsumerPerm, ProducerPerm, SpscPushError, SpscQueue};
 
 /// A zero-cost atomic boolean flag with fixed acquire/release orderings.

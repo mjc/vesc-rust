@@ -89,8 +89,7 @@ impl<'a, T> PinUninit<'a, T> {
     #[inline]
     #[must_use]
     pub fn init_with_value(self, value: T) -> InitOk<'a, T> {
-        let ptr = self.slot.as_mut_ptr();
-        self.slot.write(value);
+        let ptr = core::ptr::from_mut(self.slot.write(value));
         InitOk {
             ptr,
             _marker: PhantomData,

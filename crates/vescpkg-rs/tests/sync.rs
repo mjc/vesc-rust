@@ -752,95 +752,72 @@ mod derived_seqlock_tests {
             reader.join().expect("reader thread joined");
         }
     }
-
-    #[test]
-    fn derive_seqlock_default_init_works_without_unsafe() {
-        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SeqlockField)]
-        #[seqlock(default_init)]
-        enum DefaultMode {
-            Off,
-            #[default]
-            Standby,
-            Active,
-        }
-
-        #[derive(Debug, Default, Clone, Copy, PartialEq, SeqlockField)]
-        #[seqlock(default_init)]
-        struct DefaultConfig {
-            mode: DefaultMode,
-            enabled: bool,
-            counts: [u32; 4],
-            voltage: Voltage,
-            extra: Option<u64>,
-        }
-
-        let (init, mut perm) = Seqlock::<DefaultConfig>::init_in_place_default();
-        let _ = (init, &mut perm);
-
-        let (lock, mut lock_perm) = Seqlock::<DefaultConfig>::new_pair(DefaultConfig::default());
-        assert_eq!(lock.read().map(|c| c.mode), Some(DefaultMode::Standby));
-        lock.write(
-            &mut lock_perm,
-            DefaultConfig {
-                mode: DefaultMode::Active,
-                enabled: true,
-                counts: [1, 2, 3, 4],
-                voltage: Voltage::from_volts(48.0),
-                extra: Some(42),
-            },
-        );
-        assert_eq!(lock.read().map(|c| c.extra), Some(Some(42)));
-    }
 }
 
 #[cfg(feature = "macros")]
 #[test]
-fn derive_seqlock_default_init_executes_in_place_for_large_arrays_and_enums() {
+fn derive_seqlock_field_works_with_init_in_place_zeroed_and_unwritten() {
     use vescpkg_rs::pin_init::Init as _;
     use vescpkg_rs::{SeqlockField, Voltage};
 
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SeqlockField)]
-    #[seqlock(default_init)]
-    enum DefaultMode {
-        Off,
+    enum Mode {
         #[default]
         Standby,
         Active,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, SeqlockField)]
-    #[seqlock(default_init)]
     struct LargeConfig {
-        mode: DefaultMode,
+        mode: Mode,
         enabled: bool,
         words: [u32; 64],
         voltage: Voltage,
         extra: Option<u64>,
     }
 
-    let (init, mut perm) = Seqlock::<LargeConfig>::init_in_place_default();
-    let mut storage = core::mem::MaybeUninit::uninit();
-    // SAFETY: `storage` is exclusively owned, valid for `Seqlock<LargeConfig>`,
-    // and `__init` is infallible so `storage` is initialized on return.
-    let lock = unsafe {
-        let _ok = init.__init(vescpkg_rs::pin_init::PinUninit::new(&mut storage));
-        storage.assume_init_ref()
+    let (zero_init, mut zero_perm) = Seqlock::<LargeConfig>::init_in_place_zeroed();
+    let mut zero_storage = core::mem::MaybeUninit::uninit();
+    // SAFETY: `zero_storage` is exclusively owned, valid for `Seqlock<LargeConfig>`,
+    // and `__init` is infallible so `zero_storage` is initialized on return.
+    let zero_lock = unsafe {
+        let _ok = zero_init.__init(vescpkg_rs::pin_init::PinUninit::new(&mut zero_storage));
+        zero_storage.assume_init_ref()
     };
 
-    let initial = lock.read().expect("initial snapshot readable");
-    assert_eq!(initial.mode, DefaultMode::Standby);
+    assert_eq!(zero_lock.sequence(), 0);
+    let initial = zero_lock.read().expect("initial snapshot readable");
+    assert_eq!(initial.mode, Mode::Standby);
     assert!(!initial.enabled);
     assert_eq!(initial.words, [0; 64]);
     assert_eq!(initial.voltage, Voltage::ZERO);
     assert_eq!(initial.extra, None);
 
     let mut updated = initial;
-    updated.mode = DefaultMode::Active;
+    updated.mode = Mode::Active;
     updated.enabled = true;
     updated.words[63] = 0xdead_beef;
     updated.extra = Some(99);
-    lock.write(&mut perm, updated);
-    assert_eq!(lock.read(), Some(updated));
+    zero_lock.write(&mut zero_perm, updated);
+    assert_eq!(zero_lock.read(), Some(updated));
+
+    let (unwritten_init, mut unwritten_perm) = Seqlock::<LargeConfig>::init_in_place_unwritten();
+    let mut unwritten_storage = core::mem::MaybeUninit::uninit();
+    // SAFETY: `unwritten_storage` is exclusively owned, valid for `Seqlock<LargeConfig>`,
+    // and `__init` is infallible so `unwritten_storage` is initialized on return.
+    let unwritten_lock = unsafe {
+        let _ok =
+            unwritten_init.__init(vescpkg_rs::pin_init::PinUninit::new(&mut unwritten_storage));
+        unwritten_storage.assume_init_ref()
+    };
+
+    assert_eq!(unwritten_lock.sequence(), 1);
+    assert_eq!(unwritten_lock.try_read(), None);
+    assert_eq!(unwritten_lock.read(), None);
+
+    unwritten_lock.write(&mut unwritten_perm, updated);
+    assert_eq!(unwritten_lock.read(), Some(updated));
+    assert_eq!(unwritten_lock.sequence(), 4);
 }
 
 #[test]

@@ -14,13 +14,6 @@ pub(in crate::package) struct MainCmdProdTag;
 /// Max payload length carried by [`MainCommand::Flywheel`] (6 required + 1 optional speed byte).
 pub(in crate::package) const FLYWHEEL_CMD_MAX_LEN: usize = 7;
 
-/// Max legacy + extended payload length carried by [`MainCommand::RtTune`] (`0..26`).
-///
-/// Full-resolution runtime tune payloads (up to [`RT_TUNE_FULL_MAX_LEN`] = 94 bytes)
-/// travel out-of-band through the `rt_tune_full` `ConfigMailbox` via [`pack_rt_tune_full`]
-/// / [`unpack_rt_tune_full`], signaled by [`MainCommand::RtTuneFull`].
-pub(in crate::package) const RT_TUNE_CMD_MAX_LEN: usize = 26;
-
 /// Max payload length carried by [`MainCommand::TuneTilt`] (5 required + 1 optional speed byte).
 pub(in crate::package) const TUNE_TILT_CMD_MAX_LEN: usize = 6;
 
@@ -46,11 +39,8 @@ pub(in crate::package) const RT_TUNE_FULL_WORDS: usize = 25;
 const _: () =
     assert!(RT_TUNE_FULL_WORDS == 1_usize.saturating_add(RT_TUNE_FULL_MAX_LEN.div_ceil(4)));
 
-fn copy_prefix(dst: &mut [u8], src: &[u8]) -> u8 {
-    for (slot, &byte) in dst.iter_mut().zip(src) {
-        *slot = byte;
-    }
-    u8::try_from(dst.len().min(src.len())).unwrap_or(u8::MAX)
+fn copy_prefix_u8(dst: &mut [u8], src: &[u8]) -> u8 {
+    u8::try_from(lcm::copy_prefix(dst, src)).unwrap_or(u8::MAX)
 }
 
 fn prefix_slice(buf: &[u8], len: u8) -> &[u8] {
@@ -84,15 +74,8 @@ pub(in crate::package) enum MainCommand {
     },
     /// Reset tuning parameters to defaults.
     TuneDefaults,
-    /// Apply legacy/torque/brake/extended runtime tune bytes (`0..26`).
-    RtTune {
-        /// Prefix bytes of the runtime tune payload.
-        payload: [u8; RT_TUNE_CMD_MAX_LEN],
-        /// Valid byte count in `payload` (`0..=26`).
-        len: u8,
-    },
-    /// Apply the latest full-resolution runtime tune payload (`0..=94`) stored in
-    /// the `rt_tune_full` mailbox.
+    /// Apply the latest runtime tune payload (`0..=94`) stored in the
+    /// `rt_tune_full` mailbox.
     RtTuneFull,
     /// Apply tiltback/duty pushback tune bytes.
     TuneTilt {
@@ -140,30 +123,22 @@ pub(in crate::package) enum MainCommand {
     },
 }
 
-const _: () = assert!(core::mem::size_of::<MainCommand>() <= 28);
+const _: () = assert!(core::mem::size_of::<MainCommand>() <= 20);
 
 impl MainCommand {
     /// Build a [`MainCommand::Flywheel`] copying up to [`FLYWHEEL_CMD_MAX_LEN`] bytes.
     #[must_use]
     pub(in crate::package) fn flywheel(src: &[u8]) -> Self {
         let mut payload = [0_u8; FLYWHEEL_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
+        let len = copy_prefix_u8(&mut payload, src);
         Self::Flywheel { payload, len }
-    }
-
-    /// Build a [`MainCommand::RtTune`] copying up to [`RT_TUNE_CMD_MAX_LEN`] bytes.
-    #[must_use]
-    pub(in crate::package) fn rt_tune(src: &[u8]) -> Self {
-        let mut payload = [0_u8; RT_TUNE_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
-        Self::RtTune { payload, len }
     }
 
     /// Build a [`MainCommand::TuneTilt`] copying up to [`TUNE_TILT_CMD_MAX_LEN`] bytes.
     #[must_use]
     pub(in crate::package) fn tune_tilt(src: &[u8]) -> Self {
         let mut payload = [0_u8; TUNE_TILT_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
+        let len = copy_prefix_u8(&mut payload, src);
         Self::TuneTilt { payload, len }
     }
 
@@ -171,7 +146,7 @@ impl MainCommand {
     #[must_use]
     pub(in crate::package) fn tune_other(src: &[u8]) -> Self {
         let mut payload = [0_u8; TUNE_OTHER_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
+        let len = copy_prefix_u8(&mut payload, src);
         Self::TuneOther { payload, len }
     }
 
@@ -190,7 +165,7 @@ impl MainCommand {
     #[must_use]
     pub(in crate::package) fn charging_state(src: &[u8]) -> Self {
         let mut payload = [0_u8; CHARGING_STATE_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
+        let len = copy_prefix_u8(&mut payload, src);
         Self::ChargingState { payload, len }
     }
 
@@ -198,7 +173,7 @@ impl MainCommand {
     #[must_use]
     pub(in crate::package) fn remote(src: &[u8]) -> Self {
         let mut payload = [0_u8; REMOTE_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
+        let len = copy_prefix_u8(&mut payload, src);
         Self::Remote { payload, len }
     }
 
@@ -207,7 +182,6 @@ impl MainCommand {
     pub(in crate::package) fn payload_slice(&self) -> Option<&[u8]> {
         match self {
             Self::Flywheel { payload, len } => Some(prefix_slice(payload, *len)),
-            Self::RtTune { payload, len } => Some(prefix_slice(payload, *len)),
             Self::TuneTilt { payload, len } => Some(prefix_slice(payload, *len)),
             Self::TuneOther { payload, len } => Some(prefix_slice(payload, *len)),
             Self::Booster { payload } => Some(payload),
@@ -390,14 +364,10 @@ fn handle_rt_tune_packet(
     shared: &FloatOutBoyShared,
     payload: &[u8],
 ) -> bool {
-    if payload.len() > RT_TUNE_CMD_MAX_LEN {
-        let mut words = [0_u32; RT_TUNE_FULL_WORDS];
-        pack_rt_tune_full(payload, &mut words);
-        let _ = shared.rt_tune_full.stage_ref(&words);
-        app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
-    } else {
-        app_data.push_main_cmd(shared, MainCommand::rt_tune(payload))
-    }
+    let mut words = [0_u32; RT_TUNE_FULL_WORDS];
+    pack_rt_tune_full(payload, &mut words);
+    let _ = shared.rt_tune_full.stage_ref(&words);
+    app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]

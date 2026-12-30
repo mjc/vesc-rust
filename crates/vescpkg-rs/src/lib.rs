@@ -462,7 +462,6 @@ pub use runtime::{MAX_RETAINED_TOMBSTONE_GENERATIONS, PackageStopDisposition};
 pub use sample_rate_tracker::{
     SampleRateTracker, SampleRateTrackingPolicy, SampleRateTrackingPolicyError,
 };
-pub use sync::{__seqlock_init_pair, SeqlockDefaultInit};
 pub use sync::{
     AtomicBitmask, AtomicFlag, ConfigMailbox, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,
     OptionSeqlockStorage, OwnerCell, OwnerPerm, PackageMutex, ProducerPerm, SemaphoreWaitOutcome,

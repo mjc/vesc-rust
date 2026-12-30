@@ -31,14 +31,6 @@ pub trait SeqlockField: Copy {
     fn load_relaxed(storage: &Self::Storage) -> Self;
 }
 
-/// Optional extension of [`SeqlockField`] for zero-stack-staging in-place
-/// default initialization via `pin_init::Init`.
-pub trait SeqlockDefaultInit: SeqlockField {
-    /// Return an infallible initializer that populates `Self::Storage` directly
-    /// in destination memory without staging `Self` on the stack.
-    fn init_storage_default() -> impl pin_init::Init<Self::Storage, core::convert::Infallible>;
-}
-
 /// Marker trait for [`SeqlockField::Storage`] representations whose all-zero
 /// bit pattern is a valid initialized value.
 ///
@@ -104,35 +96,6 @@ pub struct SeqlockPair<A, B> {
     pub first: A,
     /// Right child storage.
     pub second: B,
-}
-
-/// Initialize a [`SeqlockPair`] directly in place without staging either child
-/// on the stack.
-#[doc(hidden)]
-#[must_use]
-pub fn init_seqlock_pair<A, B>(
-    first: impl pin_init::Init<A, core::convert::Infallible>,
-    second: impl pin_init::Init<B, core::convert::Infallible>,
-) -> impl pin_init::Init<SeqlockPair<A, B>, core::convert::Infallible> {
-    pin_init::init_from_closure(
-        move |mut slot: pin_init::PinUninit<'_, SeqlockPair<A, B>>| {
-            let ptr = slot.get_mut().as_mut_ptr();
-            // SAFETY: `ptr` points to exclusively owned, uninitialized
-            // `SeqlockPair<A, B>`. Each field is initialized exactly once and
-            // both initializers are infallible.
-            unsafe {
-                let first_slot = pin_init::PinUninit::new(
-                    &mut *(&raw mut (*ptr).first).cast::<core::mem::MaybeUninit<A>>(),
-                );
-                let _ = first.__init(first_slot);
-                let second_slot = pin_init::PinUninit::new(
-                    &mut *(&raw mut (*ptr).second).cast::<core::mem::MaybeUninit<B>>(),
-                );
-                let _ = second.__init(second_slot);
-                Ok(slot.init_ok())
-            }
-        },
-    )
 }
 
 /// Maximum number of attempts performed by [`Seqlock::read`].
@@ -534,38 +497,6 @@ impl<T: SeqlockField> Seqlock<T, SharedWriter> {
     }
 }
 
-impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
-    /// Initialize a `Seqlock` directly in place using a [`pin_init::Init`]
-    /// initializer for `T::Storage`, returning its paired [`WriterPerm`].
-    #[must_use]
-    pub fn init_in_place_with<I>(
-        storage_init: I,
-    ) -> (
-        impl pin_init::Init<Self, core::convert::Infallible>,
-        WriterPerm<Tag>,
-    )
-    where
-        I: pin_init::Init<T::Storage, core::convert::Infallible>,
-    {
-        let init = pin_init::init_from_closure(move |mut slot: pin_init::PinUninit<'_, Self>| {
-            let ptr = slot.get_mut().as_mut_ptr();
-            // SAFETY: `ptr` points to exclusively owned, uninitialized
-            // `Seqlock<T, Tag>` storage. Each field is initialized exactly once
-            // via `&raw mut`, and `storage_init` is infallible.
-            unsafe {
-                let storage_slot = pin_init::PinUninit::new(
-                    &mut *(&raw mut (*ptr).storage).cast::<core::mem::MaybeUninit<T::Storage>>(),
-                );
-                let _ = storage_init.__init(storage_slot);
-                (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(0));
-                (&raw mut (*ptr)._tag).write(PhantomData);
-                Ok(slot.init_ok())
-            }
-        });
-        (init, WriterPerm(PhantomData))
-    }
-}
-
 impl<T: SeqlockField, Tag> Seqlock<T, Tag>
 where
     T::Storage: ZeroableSeqlockStorage,
@@ -644,28 +575,6 @@ where
     pub fn init_in_place_unwritten_shared() -> impl pin_init::Init<Self, core::convert::Infallible>
     {
         Self::init_in_place_unwritten().0
-    }
-}
-
-impl<T: SeqlockDefaultInit, Tag> Seqlock<T, Tag> {
-    /// Initialize a `Seqlock` directly in place from `T`'s field-wise default
-    /// initializer without staging `T` on the stack, returning its paired
-    /// [`WriterPerm`].
-    #[must_use]
-    pub fn init_in_place_default() -> (
-        impl pin_init::Init<Self, core::convert::Infallible>,
-        WriterPerm<Tag>,
-    ) {
-        Self::init_in_place_with(T::init_storage_default())
-    }
-}
-
-impl<T: SeqlockDefaultInit> Seqlock<T, SharedWriter> {
-    /// Initialize a shared-writer `Seqlock` directly in place from `T`'s
-    /// field-wise default initializer without staging `T` on the stack.
-    #[must_use]
-    pub fn init_in_place_default_shared() -> impl pin_init::Init<Self, core::convert::Infallible> {
-        Self::init_in_place_default().0
     }
 }
 
@@ -1217,33 +1126,6 @@ mod tests {
         assert_eq!(lock.read(), Some([11, 0, 33]));
         lock.write(&mut perm, [44, 55, 66]);
         assert_eq!(lock.read(), Some([44, 55, 66]));
-    }
-
-    #[test]
-    fn init_in_place_default_and_shared_work() {
-        use pin_init::Init as _;
-
-        let (init, mut perm) = Seqlock::<Option<u64>, ()>::init_in_place_default();
-        let mut storage = core::mem::MaybeUninit::uninit();
-        // SAFETY: `storage` is exclusively owned and `__init` is infallible.
-        let lock = unsafe {
-            let _ok = init.__init(pin_init::PinUninit::new(&mut storage));
-            storage.assume_init_ref()
-        };
-        assert_eq!(lock.read(), Some(None));
-        lock.write(&mut perm, Some(77));
-        assert_eq!(lock.read(), Some(Some(77)));
-
-        let shared_init = Seqlock::<[u32; 4], SharedWriter>::init_in_place_default_shared();
-        let mut shared_storage = core::mem::MaybeUninit::uninit();
-        // SAFETY: `shared_storage` is exclusively owned and `__init` is infallible.
-        let shared = unsafe {
-            let _ok = shared_init.__init(pin_init::PinUninit::new(&mut shared_storage));
-            shared_storage.assume_init_ref()
-        };
-        assert_eq!(shared.read(), Some([0, 0, 0, 0]));
-        shared.write_shared([1, 2, 3, 4]);
-        assert_eq!(shared.read(), Some([1, 2, 3, 4]));
     }
 
     #[test]

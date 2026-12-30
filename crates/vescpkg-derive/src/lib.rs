@@ -109,13 +109,12 @@ pub fn derive_vesc_config(input: TokenStream) -> TokenStream {
 /// and unit-only enums safely decode any torn byte to their first variant
 /// (which `Seqlock` discards when the sequence number changes).
 ///
+/// For zero-stack-staging in-place initialization, use
+/// `Seqlock::init_in_place_zeroed` or `Seqlock::init_in_place_unwritten` when
+/// all leaf storages implement `ZeroableSeqlockStorage`.
+///
 /// # Container attributes (`#[seqlock(...)]`)
 /// - `crate = path`: override the `vescpkg_rs` crate path (defaults to `::vescpkg_rs`).
-/// - `default_init`: also emit `impl SeqlockDefaultInit` for zero-stack
-///   in-place initialization.
-///   For structs, initializes every field via `<FieldTy as SeqlockDefaultInit>::init_storage_default()`
-///   (matching `#[derive(Default)]`). For unit-only enums, initializes the tag
-///   from `<Self as Default>::default()`.
 ///
 /// # Field attributes (`#[seqlock(...)]`, structs only)
 /// - `via = Type, encode = expr, decode = expr`: store the field using
@@ -123,8 +122,6 @@ pub fn derive_vesc_config(input: TokenStream) -> TokenStream {
 ///   on write/init and `(decode)(raw)` on read. All three keys are required when
 ///   any one is present. Both function paths (e.g. `MyEnum::id`) and closures
 ///   (e.g. `|raw| MyEnum::from_id(raw).unwrap_or(MyEnum::Default)`) are accepted.
-///   With `#[seqlock(default_init)]`, default-init delegates to
-///   `<Type as SeqlockDefaultInit>::init_storage_default()`.
 ///   Not supported on enum variants.
 #[proc_macro_derive(SeqlockField, attributes(seqlock))]
 pub fn derive_seqlock_field(input: TokenStream) -> TokenStream {

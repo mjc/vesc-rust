@@ -138,7 +138,7 @@ fn brightness_from_ratio_clamped(ratio: f32) -> u8 {
     crate::protocol::saturating_trunc_f32_to_u8((ratio * 100.0).clamp(0.0, 100.0)).min(100)
 }
 
-fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
+pub(in crate::package) fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
     // The ARM build retains a panic path for variable-length copy_from_slice.
     for (slot, &byte) in dst.iter_mut().zip(src) {
         *slot = byte;

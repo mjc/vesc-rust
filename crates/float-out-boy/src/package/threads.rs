@@ -269,11 +269,6 @@ fn drain_main_cmd_queue(
             MainCommand::TuneDefaults => {
                 let _ = state.apply_tune_config(TuneCommand::Defaults, &[], now);
             }
-            MainCommand::RtTune { .. } => {
-                if let Some(payload) = cmd.payload_slice() {
-                    let _ = state.apply_tune_config(TuneCommand::Runtime, payload, now);
-                }
-            }
             MainCommand::RtTuneFull => apply_rt_tune_full_mailbox(shared, state, now),
             MainCommand::TuneTilt { .. } => {
                 if let Some(payload) = cmd.payload_slice() {
