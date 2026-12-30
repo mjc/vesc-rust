@@ -195,15 +195,6 @@ unsafe fn load_vesc_if_word_from<const OFFSET: usize>(vesc_if: usize) -> usize {
     word
 }
 
-#[cfg(all(target_arch = "arm", not(test)))]
-#[cold]
-#[inline(never)]
-fn halt_missing_required_slot() -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
-}
-
 #[expect(
     clippy::inline_always,
     reason = "startup extension loader inlines directly into the entry path"
@@ -211,8 +202,8 @@ fn halt_missing_required_slot() -> ! {
 #[inline(always)]
 unsafe fn resolve_lbm_add_extension_from(
     vesc_if_base: usize,
-) -> unsafe extern "C" fn(*mut c_char, crate::bindgen::extension_fptr) -> bool {
-    let resolved: crate::bindgen::load_extension_fptr = if vesc_if_base == VescIfAbi::BASE_ADDR.0 {
+) -> crate::bindgen::load_extension_fptr {
+    if vesc_if_base == VescIfAbi::BASE_ADDR.0 {
         // SAFETY: caller guarantees the firmware `VESC_IF` table is valid.
         unsafe { generated_slots::resolve_lbm_add_extension() }
     } else {
@@ -233,17 +224,33 @@ unsafe fn resolve_lbm_add_extension_from(
             // SAFETY: `table` points to an initialized `VescIf` table for this read.
             unsafe { (*table).lbm_add_extension }
         }
-    };
-
-    expect_required_slot(resolved)
+    }
 }
 
+#[cfg(all(target_arch = "arm", not(test)))]
 #[expect(
     clippy::inline_always,
     reason = "required-slot unwrap must inline cleanly on ARM Thumb-2"
 )]
+#[inline(always)]
+unsafe fn expect_required_slot<F>(resolved: Option<F>) -> F {
+    match resolved {
+        Some(func) => func,
+        // SAFETY: `vescpkg_rs::init::has_required_lifecycle_slots` verifies every
+        // unconditional `call_required!` slot (`VescIfAbi::REQUIRED_BASE_SLOTS_MASK`)
+        // plus the constructor-gated `mutex_*`/`sem_*` pairs once in `package_lib_init`
+        // before any package code executes.
+        None => unsafe { core::hint::unreachable_unchecked() },
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", not(test))))]
+#[expect(
+    clippy::inline_always,
+    reason = "required-slot unwrap must inline cleanly on host and test builds"
+)]
 #[cfg_attr(
-    all(not(test), not(target_arch = "arm")),
+    not(test),
     expect(
         clippy::expect_used,
         reason = "host and test builds trap missing required VESC_IF slots with expect"
@@ -251,19 +258,23 @@ unsafe fn resolve_lbm_add_extension_from(
 )]
 #[inline(always)]
 fn expect_required_slot<F>(resolved: Option<F>) -> F {
-    #[cfg(all(target_arch = "arm", not(test)))]
-    let Some(func) = resolved else {
-        halt_missing_required_slot();
-    };
-    #[cfg(not(all(target_arch = "arm", not(test))))]
-    let func = resolved.expect("required VESC_IF slot is unavailable");
-    func
+    resolved.expect("required VESC_IF slot is unavailable")
 }
 
 macro_rules! call_required {
     ($resolver:ident $(, $arg:expr)* $(,)?) => {{
         // SAFETY: caller guarantees the firmware `VESC_IF` table is valid.
-        let func = expect_required_slot(unsafe { generated_slots::$resolver() });
+        let resolved = unsafe { generated_slots::$resolver() };
+        #[cfg(all(target_arch = "arm", not(test)))]
+        let func = {
+            // SAFETY: `vescpkg_rs::init::has_required_lifecycle_slots` verifies every
+            // unconditional `call_required!` slot (`VescIfAbi::REQUIRED_BASE_SLOTS_MASK`)
+            // plus the constructor-gated `mutex_*`/`sem_*` pairs once in `package_lib_init`
+            // before any package code executes.
+            unsafe { expect_required_slot(resolved) }
+        };
+        #[cfg(not(all(target_arch = "arm", not(test))))]
+        let func = expect_required_slot(resolved);
         // SAFETY: `func` comes directly from bindgen's `vesc_c_if` slot signature
         // and the caller upholds all call preconditions.
         unsafe { func($($arg),*) }
@@ -361,7 +372,13 @@ pub unsafe fn lbm_add_extension_with_table_base(
 ) -> bool {
     let base = usize::try_from(vesc_if_base).unwrap_or(0);
     // SAFETY: caller guarantees `vesc_if_base` is the live firmware `VESC_IF` base address.
-    let add_extension = unsafe { resolve_lbm_add_extension_from(base) };
+    let resolved = unsafe { resolve_lbm_add_extension_from(base) };
+    #[cfg(all(target_arch = "arm", not(test)))]
+    let Some(add_extension) = resolved else {
+        return false;
+    };
+    #[cfg(not(all(target_arch = "arm", not(test))))]
+    let add_extension = expect_required_slot(resolved);
     // SAFETY: `name` is a valid NUL-terminated C string and `handler` matches the firmware ABI.
     unsafe { add_extension(name.cast_mut(), Some(handler)) }
 }
