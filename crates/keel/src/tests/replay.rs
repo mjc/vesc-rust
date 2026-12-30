@@ -145,8 +145,8 @@ fn trace(plot: Plot) -> Vec<Event> {
     assert_eq!(stopped.current_count, before);
     assert_eq!(stopped.releases, 1);
     assert_eq!(
-        package.with_state(|s| s.timing.stop.wire_code()),
-        crate::timing::Cause::Skipped.wire_code()
+        package.with_state(|s| s.timing.stop.id()),
+        keel_protocol::TimingStopCause::Skipped.id()
     );
     events.push(stopped);
     drop(replay);

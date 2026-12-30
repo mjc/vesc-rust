@@ -218,7 +218,7 @@ fn legacy_and_internal_realtime_encode_every_live_modifier_with_source_signs() {
 fn float32_auto_zeros_small_normal_like_float_out_boy() {
     let value = 1.25e-38_f32;
     let mut bytes = [0_u8; 4];
-    let mut writer = vescpkg_rs::protocol_buffer::BeWriter::new(&mut bytes);
+    let mut writer = vesc_protocol::buffer::BeWriter::new(&mut bytes);
 
     writer
         .write_float32_auto(value)
@@ -522,7 +522,7 @@ fn assert_f32_auto_be(bytes: &[u8], offset: usize, expected: f32) {
             bytes[offset + 2],
             bytes[offset + 3],
         ]),
-        vescpkg_rs::protocol_buffer::float32_auto_bits(expected),
+        vesc_protocol::buffer::float32_auto_bits(expected),
     );
 }
 

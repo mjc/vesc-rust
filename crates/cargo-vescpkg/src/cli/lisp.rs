@@ -70,7 +70,7 @@ pub(super) fn run(args: LispArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut session = match open_vesc_session(target) {
+    let mut session = match open_vesc_session(&target) {
         Ok(session) => session,
         Err(error) => {
             eprintln!("lisp failed to connect: {error}");

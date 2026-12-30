@@ -7,6 +7,7 @@ use keel_protocol::{ArmMode, ConfigReply, EquilibriumMode, Request};
 use proptest::prelude::*;
 use serde_json::Value;
 use tempfile::tempdir;
+use vesc_units::SystemInstant;
 use vescpkg_keel::cli::TraceRundownArgs;
 use vescpkg_keel::protocol::{
     CHALLENGE_MAX_AGE_TICKS, ChallengeToken, Config, ConfigOpcode, ProtocolDecodeError,
@@ -14,7 +15,6 @@ use vescpkg_keel::protocol::{
     decode_timing, encode_config_write,
 };
 use vescpkg_keel::rundown::write_report;
-use vescpkg_rs_units::SystemInstant;
 
 fn finite_f32() -> impl Strategy<Value = f32> {
     (-1.0e6_f32..=1.0e6_f32).prop_filter("finite f32", |value| value.is_finite())
@@ -108,9 +108,9 @@ proptest! {
             ConfigOpcode::Read
         };
         let reply = ConfigReply {
-            operation: opcode.wire_code(),
+            operation: opcode.id(),
             accepted,
-            mode: config.eq_mode.wire_code(),
+            mode: config.eq_mode.id(),
             radius_m: config.radius_m,
             kt_nm_per_a: config.kt,
             mass_kg: config.mass_kg,
@@ -140,7 +140,7 @@ proptest! {
             decode_config(&reply, wrong_opcode),
             Err(ProtocolDecodeError::UnexpectedConfigOpcode {
                 expected: wrong_opcode,
-                actual: opcode.wire_code(),
+                actual: opcode.id(),
             })
         );
 

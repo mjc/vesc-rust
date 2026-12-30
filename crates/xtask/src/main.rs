@@ -14,37 +14,39 @@ mod vesc;
 
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const THUMBV6M_TARGET: &str = "thumbv6m-none-eabi";
-const THUMBV6M_PORTABLE_PACKAGES: &[&str] =
-    &["vesc-protocol", "refloat-protocol", "vescpkg-rs-units"];
-const THUMBV6M_FORBIDDEN_SYMBOLS: &[&str] = &[
-    "__aeabi_f",
-    "__aeabi_d",
-    "__aeabi_uidiv",
-    "__aeabi_idiv",
-    "__aeabi_ldiv",
-    "__aeabi_uldiv",
-    "u32_div_rem",
+const THUMBV6M_PORTABLE_PACKAGES: &[&str] = &[
+    "vesc-math",
+    "vesc-protocol",
+    "refloat-protocol",
+    "vesc-units",
 ];
+const THUMBV6M_SMOKE_PACKAGE: &str = "vesc-example-cortex-m0";
 const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
 // Keep in sync with crates that intentionally opt out of `[workspace.lints]`
 // until their `clippy::pedantic` warnings are cleared.
 const NON_PEDANTIC_PACKAGES: &[&str] = &["cargo-vescpkg", "xtask"];
 const ARM_CLIPPY_PACKAGES: &[&str] = &[
-    "vesc-example-alloc-smoke",
-    "vesc-example-control-loop-smoke",
+    "vesc-example-echo",
+    "vesc-example-worker",
+    "vesc-example-hardware",
+    "vesc-example-alloc",
     "keel",
     "float-out-boy",
 ];
 const SAFE_EXAMPLES: &[&str] = &[
-    "examples/alloc-smoke",
-    "examples/control-loop-smoke",
+    "examples/01-echo",
+    "examples/02-worker",
+    "examples/03-hardware",
+    "examples/04-alloc",
     "crates/keel",
     "crates/float-out-boy",
 ];
 const PACKAGING_EXAMPLES: &[&str] = &[
     "float-out-boy",
-    "vesc-example-alloc-smoke",
-    "vesc-example-control-loop-smoke",
+    "vesc-example-echo",
+    "vesc-example-worker",
+    "vesc-example-hardware",
+    "vesc-example-alloc",
     "keel",
 ];
 
@@ -81,7 +83,7 @@ Tasks:
   clippy-pedantic              clippy::pedantic across workspace crates (excluding cargo-vescpkg, xtask)
   vescpkg-rs-sys-target-check  verify zero normal deps and thumbv7em check
   thumb-dispatch-smoke         lower thumbv7em bitcode and verify VescIf dispatch offsets
-  thumbv6m-check               check portable crates on thumbv6m-none-eabi and audit forbidden symbols
+  thumbv6m-check               check portable crates and link 05-cortex-m0 on thumbv6m-none-eabi
   arm-gates                    all ARM target checks, thumb smoke, and representative package builds
   arm-noalloc-check            check vescpkg-rs without default features on thumbv7em
   arm-clippy                   pedantic clippy for vescpkg-rs-sys and release ARM examples
@@ -771,7 +773,7 @@ fn run_clippy(root: &Path) -> Result<(), String> {
     args.extend_from_slice(CLIPPY_FLAGS);
     cargo_status(root, &args)?;
     run_vescpkg_rs_host_noalloc_clippy(root)?;
-    run_vescpkg_rs_sys_target_check(root)?;
+    check_vescpkg_rs_sys_no_normal_deps(root)?;
     run_arm_clippy(root)
 }
 
@@ -804,7 +806,7 @@ fn run_vescpkg_rs_host_noalloc_clippy(root: &Path) -> Result<(), String> {
     cargo_status(root, &host_args)
 }
 
-fn run_vescpkg_rs_sys_target_check(root: &Path) -> Result<(), String> {
+fn check_vescpkg_rs_sys_no_normal_deps(root: &Path) -> Result<(), String> {
     let tree = cargo_output(
         root,
         &[
@@ -824,6 +826,11 @@ fn run_vescpkg_rs_sys_target_check(root: &Path) -> Result<(), String> {
             "vescpkg-rs-sys must have no normal dependencies, found {line_count} dependency lines:\n{tree}"
         ));
     }
+    Ok(())
+}
+
+fn run_vescpkg_rs_sys_target_check(root: &Path) -> Result<(), String> {
+    check_vescpkg_rs_sys_no_normal_deps(root)?;
 
     cargo_status(
         root,
@@ -1292,92 +1299,21 @@ fn run_thumbv6m_check(root: &Path) -> Result<(), String> {
     }
     cargo_status(root, &check_args)?;
 
-    let temp = TempDir::new("thumbv6m-check")?;
-    let mut build_cmd = Command::new(cargo_program());
-    build_cmd
-        .current_dir(root)
-        .env("CARGO_TARGET_DIR", temp.path())
-        .args([
+    // Link the Cortex-M0 example binary under release LTO; its linker script
+    // (`examples/05-cortex-m0/link.ld`) enforces the 16 KiB flash ceiling and
+    // rejects forbidden `__aeabi_*` division, 64-bit multiply, and soft-float
+    // libcalls at link time.
+    cargo_status(
+        root,
+        &[
             "build",
-            "--lib",
             "--release",
             "--target",
             THUMBV6M_TARGET,
-            "--no-default-features",
-            "--message-format=json-render-diagnostics",
-        ]);
-    for package in THUMBV6M_PORTABLE_PACKAGES {
-        build_cmd.args(["-p", package]);
-    }
-    let build_stdout = command_stdout(&mut build_cmd)?;
-
-    let mut rlibs = Vec::new();
-    for message in cargo_metadata::Message::parse_stream(build_stdout.as_bytes()) {
-        let message = message.map_err(|error| format!("parse cargo build message: {error}"))?;
-        if let cargo_metadata::Message::CompilerArtifact(artifact) = message {
-            let pkg_name = artifact
-                .manifest_path
-                .parent()
-                .and_then(|dir| dir.file_name())
-                .map(str::to_owned);
-            let target_name = artifact.target.name.replace('_', "-");
-            let is_checked = THUMBV6M_PORTABLE_PACKAGES
-                .iter()
-                .any(|pkg| *pkg == target_name || pkg_name.as_deref() == Some(*pkg));
-            if is_checked {
-                for filename in artifact.filenames {
-                    if filename.extension() == Some("rlib") {
-                        rlibs.push((artifact.target.name.clone(), PathBuf::from(filename)));
-                    }
-                }
-            }
-        }
-    }
-
-    for package in THUMBV6M_PORTABLE_PACKAGES {
-        let expected_target = package.replace('-', "_");
-        if !rlibs.iter().any(|(name, _)| name == &expected_target) {
-            return Err(format!(
-                "failed to locate `{package}` rlib in cargo build output for {THUMBV6M_TARGET}"
-            ));
-        }
-    }
-
-    let llvm_nm = resolve_sysroot_llvm_dir(root)?.join("llvm-nm");
-    for (target_name, rlib) in rlibs {
-        let nm_output = command_stdout(Command::new(&llvm_nm).arg(&rlib))?;
-        check_forbidden_symbols(&nm_output, THUMBV6M_FORBIDDEN_SYMBOLS)
-            .map_err(|error| format!("{target_name} ({THUMBV6M_TARGET}): {error}"))?;
-    }
-    Ok(())
-}
-
-fn check_forbidden_symbols(nm_output: &str, forbidden: &[&str]) -> Result<(), String> {
-    let mut hits = Vec::new();
-    for line in nm_output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.ends_with(':') {
-            continue;
-        }
-        let Some(symbol) = trimmed.split_whitespace().last() else {
-            continue;
-        };
-        if let Some(pattern) = forbidden
-            .iter()
-            .copied()
-            .find(|pattern| symbol.contains(pattern))
-        {
-            hits.push(format!("{symbol} (matched `{pattern}`)"));
-        }
-    }
-    if hits.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "forbidden Cortex-M0 symbols found: {}",
-            hits.join(", ")
-        ))
-    }
+            "-p",
+            THUMBV6M_SMOKE_PACKAGE,
+        ],
+    )
 }
 
 fn run_thumb_dispatch_smoke(root: &Path) -> Result<(), String> {
@@ -1736,10 +1672,9 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeployTarget, SimpleTask, THUMBV6M_FORBIDDEN_SYMBOLS, Task, build_deploy_args,
-        check_forbidden_symbols, contains_bx_r1, contains_sys_crate_reference,
-        function_disassembly, has_forbid_or_deny_unsafe, manifest_slot_index, parse_args,
-        repo_root, run_safe_example_check, verify_thumb_dispatch,
+        DeployTarget, SimpleTask, Task, build_deploy_args, contains_bx_r1,
+        contains_sys_crate_reference, function_disassembly, has_forbid_or_deny_unsafe,
+        manifest_slot_index, parse_args, repo_root, run_safe_example_check, verify_thumb_dispatch,
     };
 
     #[test]
@@ -1862,31 +1797,6 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
     }
 
     #[test]
-    fn check_forbidden_symbols_rejects_soft_float_div_and_u32_div_rem() {
-        let clean = "\
-vesc_protocol-abc.vesc_protocol.o:
-00000000 T _RNvCs123_13vesc_protocol6encode
-         U _RNvCs456_4core9panicking5panic
-";
-        assert!(check_forbidden_symbols(clean, THUMBV6M_FORBIDDEN_SYMBOLS).is_ok());
-
-        for sym in [
-            "__aeabi_fadd",
-            "__aeabi_ddiv",
-            "__aeabi_uidiv",
-            "__aeabi_idivmod",
-            "__aeabi_ldivmod",
-            "__aeabi_uldivmod",
-            "_RNvCs123_13vesc_protocol11u32_div_rem",
-        ] {
-            let dirty = format!("foo.o:\n         U {sym}\n");
-            let err = check_forbidden_symbols(&dirty, THUMBV6M_FORBIDDEN_SYMBOLS)
-                .expect_err("forbidden symbol should fail");
-            assert!(err.contains(sym), "expected `{sym}` in error: {err}");
-        }
-    }
-
-    #[test]
     fn pre_commit_plan_maps_staged_files_to_longest_matching_crates() {
         use std::collections::BTreeSet;
 
@@ -1985,14 +1895,14 @@ vesc_protocol-abc.vesc_protocol.o:
         let parsed = parse_args(&[
             "deploy".to_owned(),
             "-p".to_owned(),
-            "vesc-example-loopback".to_owned(),
+            "vesc-example-echo".to_owned(),
             "--device".to_owned(),
             "VESC BLE UART".to_owned(),
         ])
         .expect("valid deploy invocation");
         match parsed {
             Task::Deploy(invocation) => {
-                assert_eq!(invocation.package.as_deref(), Some("vesc-example-loopback"));
+                assert_eq!(invocation.package.as_deref(), Some("vesc-example-echo"));
                 assert_eq!(
                     invocation.target,
                     DeployTarget::Device("VESC BLE UART".to_owned())
@@ -2106,8 +2016,7 @@ vesc_protocol-abc.vesc_protocol.o:
         );
 
         let explicit_package =
-            parse_args(&["deploy".to_owned(), "-pvesc-example-loopback".to_owned()])
-                .expect("deploy");
+            parse_args(&["deploy".to_owned(), "-pvesc-example-echo".to_owned()]).expect("deploy");
         let Task::Deploy(explicit_package) = explicit_package else {
             panic!("expected deploy")
         };
@@ -2123,14 +2032,14 @@ vesc_protocol-abc.vesc_protocol.o:
                 "deploy",
                 "--device",
                 "VESC BLE UART",
-                "-pvesc-example-loopback",
+                "-pvesc-example-echo",
             ]
         );
 
         let explicit_target = parse_args(&[
             "deploy".to_owned(),
             "-p".to_owned(),
-            "vesc-example-loopback".to_owned(),
+            "vesc-example-echo".to_owned(),
             "--usb".to_owned(),
         ])
         .expect("deploy");
@@ -2152,7 +2061,7 @@ vesc_protocol-abc.vesc_protocol.o:
                 "--",
                 "deploy",
                 "-p",
-                "vesc-example-loopback",
+                "vesc-example-echo",
                 "--usb",
             ]
         );

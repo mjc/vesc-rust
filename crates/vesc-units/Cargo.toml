@@ -1,0 +1,20 @@
+[package]
+name = "vesc-units"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Unofficial embedded unit newtypes for Rust VESC package experiments."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fmt = []
+std = []
+
+[dependencies]
+vesc-math = { path = "../vesc-math", default-features = false }
+
+[target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
+proptest.workspace = true

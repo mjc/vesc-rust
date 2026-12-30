@@ -1,7 +1,6 @@
 //! Host-side fake firmware bindings for unit tests in dependent crates.
 
 #![allow(clippy::cast_precision_loss)]
-#![allow(deprecated)]
 #[cfg(test)]
 use core::cell::Cell;
 #[cfg(test)]
@@ -486,12 +485,6 @@ impl FirmwareTest {
     #[must_use]
     pub fn imu(&self) -> crate::FirmwareImu {
         self.firmware.imu()
-    }
-
-    /// Return typed PPM and UART controller inputs.
-    #[must_use]
-    pub fn input(&self) -> crate::ControllerInput {
-        self.firmware.input()
     }
 
     /// Configure the latest PPM input sample.

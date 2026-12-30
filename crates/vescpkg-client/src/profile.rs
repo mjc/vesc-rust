@@ -21,6 +21,7 @@ use uuid::Uuid;
 use vesc_protocol::can::{CanNodeId, CanRoute};
 
 use crate::discovery::{DiscoveredDevice, DiscoveryTransport};
+use crate::json::{reject_unknown_keys, required_str};
 use crate::target::{BleSelector, DeviceTarget};
 
 /// Current on-disk JSON schema version for [`ProfileStore`].
@@ -134,26 +135,28 @@ impl ProfileName {
     /// Returns [`ProfileError::InvalidName`] if empty, longer than 64 bytes,
     /// starting with a non-alphanumeric character, or containing disallowed characters.
     pub fn parse(input: &str) -> Result<Self, ProfileError> {
-        if input.is_empty() || input.len() > MAX_PROFILE_NAME_LEN {
+        let &[first, ref rest @ ..] = input.as_bytes() else {
+            return Err(ProfileError::InvalidName {
+                value: input.to_owned(),
+                reason: format!("must be 1..={MAX_PROFILE_NAME_LEN} ASCII characters"),
+            });
+        };
+        if input.len() > MAX_PROFILE_NAME_LEN {
             return Err(ProfileError::InvalidName {
                 value: input.to_owned(),
                 reason: format!("must be 1..={MAX_PROFILE_NAME_LEN} ASCII characters"),
             });
         }
-        let mut bytes = input.bytes();
-        let Some(first) = bytes.next() else {
-            return Err(ProfileError::InvalidName {
-                value: input.to_owned(),
-                reason: "must not be empty".to_owned(),
-            });
-        };
         if !first.is_ascii_alphanumeric() {
             return Err(ProfileError::InvalidName {
                 value: input.to_owned(),
                 reason: "must start with an ASCII letter or digit".to_owned(),
             });
         }
-        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.') {
+        if !rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || *b == b'.')
+        {
             return Err(ProfileError::InvalidName {
                 value: input.to_owned(),
                 reason: "may contain only ASCII letters, digits, '-', '_', or '.'".to_owned(),
@@ -400,31 +403,51 @@ impl ProfileRoute {
         let obj = value
             .as_object()
             .ok_or_else(|| ProfileError::InvalidSchema("profile route must be an object".into()))?;
-        let kind = required_str(obj, "kind")?;
+        let kind = required_str(obj, "kind", ProfileError::InvalidSchema)?;
         let route = match kind {
             "usb" => {
-                reject_unknown_keys(obj, &["kind", "can_id"])?;
+                reject_unknown_keys(obj, &["kind", "can_id"], None, ProfileError::InvalidSchema)?;
                 Ok(Self::usb())
             }
             "serial_port" => {
-                reject_unknown_keys(obj, &["kind", "path", "can_id"])?;
-                let path = required_str(obj, "path")?;
+                reject_unknown_keys(
+                    obj,
+                    &["kind", "path", "can_id"],
+                    None,
+                    ProfileError::InvalidSchema,
+                )?;
+                let path = required_str(obj, "path", ProfileError::InvalidSchema)?;
                 Self::serial_port(path)
             }
             "ble_name" => {
-                reject_unknown_keys(obj, &["kind", "name", "can_id"])?;
-                let name = required_str(obj, "name")?;
+                reject_unknown_keys(
+                    obj,
+                    &["kind", "name", "can_id"],
+                    None,
+                    ProfileError::InvalidSchema,
+                )?;
+                let name = required_str(obj, "name", ProfileError::InvalidSchema)?;
                 Self::ble(BleSelector::Name(name.to_owned()))
             }
             "ble_address" => {
-                reject_unknown_keys(obj, &["kind", "address", "can_id"])?;
-                let address = required_str(obj, "address")?;
+                reject_unknown_keys(
+                    obj,
+                    &["kind", "address", "can_id"],
+                    None,
+                    ProfileError::InvalidSchema,
+                )?;
+                let address = required_str(obj, "address", ProfileError::InvalidSchema)?;
                 Self::ble(BleSelector::Address(address.to_owned()))
             }
             "ble_name_and_address" => {
-                reject_unknown_keys(obj, &["kind", "name", "address", "can_id"])?;
-                let name = required_str(obj, "name")?;
-                let address = required_str(obj, "address")?;
+                reject_unknown_keys(
+                    obj,
+                    &["kind", "name", "address", "can_id"],
+                    None,
+                    ProfileError::InvalidSchema,
+                )?;
+                let name = required_str(obj, "name", ProfileError::InvalidSchema)?;
+                let address = required_str(obj, "address", ProfileError::InvalidSchema)?;
                 Self::ble(BleSelector::NameAndAddress {
                     name: name.to_owned(),
                     address: address.to_owned(),
@@ -521,9 +544,14 @@ impl DeviceProfile {
         let obj = value
             .as_object()
             .ok_or_else(|| ProfileError::InvalidSchema("profile entry must be an object".into()))?;
-        reject_unknown_keys(obj, &["id", "name", "route", "controller_uuid", "hw_name"])?;
-        let id = ProfileId::parse(required_str(obj, "id")?)?;
-        let name = ProfileName::parse(required_str(obj, "name")?)?;
+        reject_unknown_keys(
+            obj,
+            &["id", "name", "route", "controller_uuid", "hw_name"],
+            None,
+            ProfileError::InvalidSchema,
+        )?;
+        let id = ProfileId::parse(required_str(obj, "id", ProfileError::InvalidSchema)?)?;
+        let name = ProfileName::parse(required_str(obj, "name", ProfileError::InvalidSchema)?)?;
         let route_val = obj
             .get("route")
             .ok_or_else(|| ProfileError::InvalidSchema("profile missing `route`".into()))?;
@@ -829,7 +857,12 @@ impl ProfileStore {
         let obj = value
             .as_object()
             .ok_or_else(|| ProfileError::InvalidSchema("store root must be an object".into()))?;
-        reject_unknown_keys(obj, &["schema_version", "default_profile", "profiles"])?;
+        reject_unknown_keys(
+            obj,
+            &["schema_version", "default_profile", "profiles"],
+            None,
+            ProfileError::InvalidSchema,
+        )?;
         let version = obj
             .get("schema_version")
             .and_then(Value::as_u64)
@@ -1261,32 +1294,10 @@ fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-fn required_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, ProfileError> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ProfileError::InvalidSchema(format!("missing string field `{key}`")))
-}
-
-fn reject_unknown_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Result<(), ProfileError> {
-    for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ProfileError::InvalidSchema(format!(
-                "unknown field `{key}`"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Formats a 12-byte VESC MCU UUID as 24 lowercase hex characters.
 #[must_use]
 pub fn format_controller_uuid(uuid: [u8; 12]) -> String {
-    let mut out = String::with_capacity(24);
-    for byte in uuid {
-        use fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    crate::hex::encode_lower_hex(&uuid)
 }
 
 /// Parses a 24-character hex string (optionally colon- or hyphen-separated) into a 12-byte VESC MCU UUID.

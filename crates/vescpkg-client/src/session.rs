@@ -31,7 +31,7 @@ use crate::serial::{
     SERIAL_WRITE_TIMEOUT, SerialLink, open_serial_port_session, open_serial_stream_session,
     write_serial_packet,
 };
-use crate::target::LoopbackTarget;
+use crate::target::DeviceTarget;
 use crate::uart::{PacketDecoder, encode_packet};
 
 const PING_CAN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -66,14 +66,7 @@ impl HardwareType {
     /// Returns whether this hardware family is a standard VESC controller.
     #[must_use]
     pub const fn is_vesc(self) -> bool {
-        matches_hardware_vesc(self)
-    }
-}
-
-const fn matches_hardware_vesc(kind: HardwareType) -> bool {
-    match kind {
-        HardwareType::Vesc => true,
-        HardwareType::VescBms | HardwareType::CustomModule | HardwareType::Other(_) => false,
+        matches!(self, Self::Vesc)
     }
 }
 
@@ -256,15 +249,12 @@ impl SessionLink {
     }
 }
 
-/// Opens a VESC session for a typed [`crate::target::DeviceTarget`] or legacy [`LoopbackTarget`].
+/// Opens a VESC session for a [`DeviceTarget`].
 ///
 /// # Errors
 ///
 /// Returns [`VescClientError`] when discovery, connection, or BLE service setup fails.
-pub fn open_vesc_session<T>(target: T) -> Result<VescSession, VescClientError>
-where
-    T: Into<LoopbackTarget>,
-{
+pub fn open_vesc_session(target: &DeviceTarget) -> Result<VescSession, VescClientError> {
     open_vesc_session_with_status(target, None, &mut |_| {})
 }
 
@@ -272,29 +262,22 @@ where
 ///
 /// # Errors
 ///
-/// `target` accepts either a typed [`crate::target::DeviceTarget`] or a legacy
-/// [`LoopbackTarget`].
-///
 /// Returns [`VescClientError`] when discovery, connection, or BLE service setup fails.
-pub fn open_vesc_session_with_status<T>(
-    target: T,
+pub fn open_vesc_session_with_status(
+    target: &DeviceTarget,
     expected_peripheral_id: Option<&PeripheralId>,
     on_stage: &mut dyn FnMut(&str),
-) -> Result<VescSession, VescClientError>
-where
-    T: Into<LoopbackTarget>,
-{
-    let target = target.into();
+) -> Result<VescSession, VescClientError> {
     let session = if target.is_serial() {
         on_stage(&format!(
             "Opening serial port ({})",
             target.progress_label()
         ));
-        open_serial_port_session(&target)?
+        open_serial_port_session(target)?
     } else {
         let runtime = shared_ble_runtime()?;
         runtime.block_on(open_ble_session(
-            &target,
+            target,
             expected_peripheral_id,
             runtime.handle().clone(),
             on_stage,
@@ -686,17 +669,13 @@ impl VescSession {
     /// Returns [`VescClientError`] with [`VescClientFailure::FirmwareHandshake`] when all retry
     /// attempts fail or a fatal disconnect/write error occurs.
     pub fn confirm_fw_version(&mut self) -> Result<FirmwareVersionInfo, VescClientError> {
-        self.query_fw_info_with_retries(
-            FW_VERSION_OPEN_ATTEMPTS,
-            FW_VERSION_OPEN_RETRY_DELAY,
-            |_, _| {},
-        )
-        .map_err(|error| {
-            VescClientError::new(
-                VescClientFailure::FirmwareHandshake,
-                error.detail().to_owned(),
-            )
-        })
+        self.query_fw_info_with_retries(FW_VERSION_OPEN_ATTEMPTS, FW_VERSION_OPEN_RETRY_DELAY)
+            .map_err(|error| {
+                VescClientError::new(
+                    VescClientFailure::FirmwareHandshake,
+                    error.detail().to_owned(),
+                )
+            })
     }
 
     /// Queries Lisp runtime statistics (`COMM_LISP_GET_STATS`, 134).
@@ -780,16 +759,6 @@ impl VescSession {
         }
     }
 
-    /// Exchanges application data (`COMM_CUSTOM_APP_DATA`, 36) with the default timeout.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VescClientError`] if writing fails or no `COMM_CUSTOM_APP_DATA` reply arrives
-    /// before the deadline.
-    pub fn app_data_exchange(&mut self, payload: &[u8]) -> Result<Vec<u8>, VescClientError> {
-        self.app_data_exchange_with_timeout(payload, FW_VERSION_TIMEOUT)
-    }
-
     /// Exchanges application data (`COMM_CUSTOM_APP_DATA`, 36) within `timeout`.
     ///
     /// # Errors
@@ -803,6 +772,33 @@ impl VescSession {
     ) -> Result<Vec<u8>, VescClientError> {
         match self.app_data_exchange_with(payload, timeout, |reply| {
             AppDataReply::<Vec<u8>, std::convert::Infallible>::Match(reply.to_vec())
+        }) {
+            Ok(bytes) => Ok(bytes),
+            Err(AppDataExchangeError::Client(error)) => Err(error),
+            Err(AppDataExchangeError::Rejected(never)) => match never {},
+        }
+    }
+
+    /// Sends a `COMM_CUSTOM_APP_DATA` request and returns the first reply starting with `prefix`.
+    ///
+    /// Non-matching `COMM_CUSTOM_APP_DATA` frames (and non-app-data frames) are
+    /// queued into the bounded unsolicited packet queue without extending `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VescClientError`] if writing fails or no matching reply arrives before `timeout`.
+    pub fn app_data_exchange_prefixed(
+        &mut self,
+        prefix: &[u8],
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, VescClientError> {
+        match self.app_data_exchange_with(payload, timeout, |reply| {
+            if reply.starts_with(prefix) {
+                AppDataReply::<Vec<u8>, std::convert::Infallible>::Match(reply.to_vec())
+            } else {
+                AppDataReply::Ignore
+            }
         }) {
             Ok(bytes) => Ok(bytes),
             Err(AppDataExchangeError::Client(error)) => Err(error),
@@ -922,14 +918,8 @@ impl VescSession {
         &mut self,
         attempts: NonZeroUsize,
         retry_delay: Duration,
-        mut on_retry: impl FnMut(usize, usize),
     ) -> Result<FirmwareVersionInfo, VescClientError> {
-        let mut attempt = 0_usize;
         retry_unless_fatal(attempts, retry_delay, || {
-            attempt += 1;
-            if attempt > 1 {
-                on_retry(attempt, attempts.get());
-            }
             self.clear_packet_state();
             self.query_fw_info().map_err(|error| {
                 if self.session_unusable {
@@ -1109,39 +1099,28 @@ fn receive_unsolicited_packet_until(
     dropped_unsolicited_packets: &mut u64,
     deadline: Option<Instant>,
 ) -> Result<Option<Vec<u8>>, RetryOutcome<VescClientError>> {
-    loop {
-        if let Some(packet) = unsolicited_packets.pop_front() {
-            return Ok(Some(packet));
-        }
-        let recv_result = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Ok(None);
-                }
-                responses.recv_timeout(remaining)
-            }
-            None => responses.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        let bytes = match recv_result {
-            Ok(bytes) => bytes,
-            Err(RecvTimeoutError::Timeout) => return Ok(None),
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(RetryOutcome::Fatal(VescClientError::new(
-                    VescClientFailure::Disconnect,
-                    "VESC device disconnected or response stream closed while waiting for a frame",
-                )));
-            }
-        };
-        let packets = decoder.push(&bytes).map_err(|_| {
-            RetryOutcome::Retryable(VescClientError::new(
-                VescClientFailure::ProtocolDecode,
-                "failed to decode a VESC frame",
-            ))
-        })?;
-        for packet in packets {
-            queue_unsolicited_packet(unsolicited_packets, dropped_unsolicited_packets, packet);
-        }
+    if let Some(packet) = unsolicited_packets.pop_front() {
+        return Ok(Some(packet));
+    }
+    match recv_matching_until::<Vec<u8>, std::convert::Infallible>(
+        responses,
+        decoder,
+        unsolicited_packets,
+        dropped_unsolicited_packets,
+        deadline,
+        |packet| FrameDecision::Match(packet.to_vec()),
+    ) {
+        Ok(packet) => Ok(Some(packet)),
+        Err(RecvError::Timeout) => Ok(None),
+        Err(RecvError::Disconnected(detail)) => Err(RetryOutcome::Fatal(VescClientError::new(
+            VescClientFailure::Disconnect,
+            detail,
+        ))),
+        Err(RecvError::Decode(detail)) => Err(RetryOutcome::Retryable(VescClientError::new(
+            VescClientFailure::ProtocolDecode,
+            detail,
+        ))),
+        Err(RecvError::Rejected(never)) => match never {},
     }
 }
 

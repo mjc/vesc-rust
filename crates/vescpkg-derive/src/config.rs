@@ -5,9 +5,9 @@ use syn::spanned::Spanned;
 use syn::{Attribute, Data, DeriveInput, Expr, Field, Fields, Ident, Path, Result, Token, Type};
 
 use crate::common::{
-    ParsedF32, WirePrim, default_crate_path, is_wire_byte_type, literal_usize,
-    parse_byte_array_expr, parse_byte_array_len, parse_f32_expr, parse_wire_prim_after_eq,
-    scale_const_assert, upper_field_const_ident,
+    ParsedF32, WirePrim, allow_dead_code_attr, default_crate_path, is_wire_byte_type,
+    literal_usize, parse_byte_array_expr, parse_byte_array_len, parse_f32_expr,
+    parse_wire_prim_after_eq, record_unique_meta_key, scale_const_assert, upper_field_const_ident,
 };
 
 struct ConfigContainerIr {
@@ -34,10 +34,7 @@ impl ConfigContainerIr {
                 continue;
             }
             attr.parse_nested_meta(|meta| {
-                let key = meta.path.get_ident().map(ToString::to_string).ok_or_else(|| syn::Error::new(meta.path.span(), "attribute name must be an identifier"))?;
-                if !seen.insert(key.clone()) {
-                    return Err(syn::Error::new(meta.path.span(), format!("duplicate `{key}` attribute")));
-                }
+                record_unique_meta_key(&meta, &mut seen)?;
                 if meta.path.is_ident("len") {
                     let value = meta.value()?;
                     len = Some(value.parse()?);
@@ -163,17 +160,7 @@ impl ConfigFieldAttrs {
         meta: &syn::meta::ParseNestedMeta<'_>,
         seen: &mut HashSet<String>,
     ) -> Result<()> {
-        let key = meta
-            .path
-            .get_ident()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        if !seen.insert(key.clone()) {
-            return Err(syn::Error::new(
-                meta.path.span(),
-                format!("duplicate `{key}` attribute"),
-            ));
-        }
+        record_unique_meta_key(meta, seen)?;
         let is_section = meta.path.is_ident("section");
         if (is_section && self.has_non_section_attrs()) || (!is_section && self.section) {
             return Err(syn::Error::new(
@@ -1448,14 +1435,7 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
         quote!(#start_offset)
     };
 
-    let allow_dead_code = {
-        let span = Span::mixed_site();
-        let allow_ident = Ident::new("allow", span);
-        let dead_ident = Ident::new("dead_code", span);
-        let reason_ident = Ident::new("reason", span);
-        let _eq = Token![=](span);
-        quote!(#[#allow_ident(#dead_ident, #reason_ident = "derived config items may only be partially used")])
-    };
+    let allow_dead_code = allow_dead_code_attr("derived config items may only be partially used");
     let allow_trivially_copy = {
         let span = Span::mixed_site();
         let allow_ident = Ident::new("allow", span);
@@ -1712,17 +1692,9 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
             #[must_use]
             pub fn encode(&self, out: &mut [u8]) -> ::core::option::Option<usize> {
                 let __vesc_slice = out.get_mut(..Self::CONFIG_LEN)?;
-                let __vesc_buf = <&mut [u8; Self::CONFIG_LEN]>::try_from(__vesc_slice).ok()?;
-                __vesc_buf.fill(0);
-                #write_signature_into_bytes
-                let mut __vesc_editor = Self::edit_bytes(__vesc_buf);
-                let mut __vesc_ok = true;
-                #(#encode_calls)*
-                if __vesc_ok {
-                    ::core::option::Option::Some(Self::CONFIG_LEN)
-                } else {
-                    ::core::option::Option::None
-                }
+                let __vesc_image = self.to_image()?;
+                __vesc_slice.copy_from_slice(__vesc_image.as_bytes());
+                ::core::option::Option::Some(Self::CONFIG_LEN)
             }
         }
     } else {

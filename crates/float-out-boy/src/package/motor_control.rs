@@ -6,7 +6,7 @@
 
 use crate::protocol::FloatOutBoyRunState;
 use core::num::{NonZeroU8, NonZeroU16};
-use vescpkg_rs::{BrakeCurrent, DutyCycle, MotorCurrent, MotorOutput, WireByte};
+use vescpkg_rs::{BrakeCurrent, DutyCycle, FirmwareMotorOutput, MotorCurrent, WireByte};
 use vescpkg_rs::{
     Current, Frequency, Rpm, SampleRate, SignedRatio, SystemInstant, TickDuration, VescSeconds,
 };
@@ -96,7 +96,7 @@ impl IdleBrakeState {
     #[must_use]
     pub(in crate::package) fn apply(
         &mut self,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         abs_erpm: Rpm,
         run_state: FloatOutBoyRunState,
         parking_brake_mode: ParkingBrakeMode,
@@ -226,7 +226,7 @@ impl MotorControl {
             return;
         }
         // Refloat's integer divider clamps a sub-tick half-period to one tick.
-        let ticks = u16::try_from(vescpkg_rs::protocol_buffer::saturating_trunc_f32_to_u32(
+        let ticks = u16::try_from(vesc_protocol::buffer::saturating_trunc_f32_to_u32(
             half_period,
         ))
         .unwrap_or(u16::MAX);
@@ -284,7 +284,7 @@ impl MotorControl {
     #[inline]
     pub fn apply(
         &mut self,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         run_state: FloatOutBoyRunState,
         abs_erpm: Rpm,
         system_time_ticks: SystemInstant,

@@ -58,7 +58,6 @@ fn zero_config() -> ConfigWritePayload {
 
 #[test]
 fn status_config_and_diagnostics_keep_golden_layouts() {
-    assert_eq!(StatusRequest.to_wire_bytes(), *b"KEEL\x02\x00");
     assert_eq!(StatusReply::WIRE_LEN, 64);
     assert_eq!(ConfigReply::WIRE_LEN, 64);
     assert_eq!(PersistenceReply::WIRE_LEN, 64);
@@ -235,17 +234,6 @@ fn timing_trace_and_requests_keep_golden_layouts() {
         }
         .to_wire_bytes(),
         arm
-    );
-
-    let mut request = [0; 55];
-    request[..6].copy_from_slice(b"KEEL\x02\x0b");
-    assert_eq!(
-        KeelRequest {
-            action: 11,
-            body: [0; 49]
-        }
-        .to_wire_bytes(),
-        request
     );
 }
 

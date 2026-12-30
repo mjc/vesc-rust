@@ -426,7 +426,7 @@ fn handle_rt_tune_packet(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_alerts_list_packet(
     shared: &FloatOutBoyShared,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
@@ -448,7 +448,7 @@ fn handle_alerts_list_packet(
 fn handle_lcm_poll_packet(
     app_data: &mut FloatOutBoyAppData,
     shared: &FloatOutBoyShared,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
@@ -560,10 +560,10 @@ fn handle_phased_data_recorder_packet(
         .is_ok()
 }
 
-pub(super) struct AppDataDispatch<'a, T, N> {
+pub(super) struct AppDataDispatch<'a, N> {
     pub(super) fw: Firmware,
     pub(super) io: &'a mut FirmwareEffects,
-    pub(super) telemetry: &'a T,
+    pub(super) telemetry: &'a vescpkg_rs::FirmwareMotorTelemetry,
     pub(super) now: &'a mut N,
 }
 
@@ -608,15 +608,14 @@ fn dispatch_main_write_command(
     Some(app_data.push_main_cmd(shared, cmd))
 }
 
-pub(super) fn dispatch_app_data<T, N>(
+pub(super) fn dispatch_app_data<N>(
     app_data: &mut FloatOutBoyAppData,
     shared: &FloatOutBoyShared,
-    ctx: &mut AppDataDispatch<'_, T, N>,
+    ctx: &mut AppDataDispatch<'_, N>,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     bytes: &[u8],
 ) -> bool
 where
-    T: vescpkg_rs::MotorTelemetry,
     N: FnMut() -> vescpkg_rs::SystemInstant,
 {
     use FloatOutBoyAppDataCommand as Command;
@@ -638,19 +637,21 @@ where
         Command::Info => packet_response::info(shared, ctx.fw, reply, payload),
         Command::GetRtData => packet_response::legacy_realtime(shared, reply),
         Command::RealtimeDataInternal => {
-            packet_response::realtime_data(shared, ctx.telemetry, reply, ctx.now)
+            packet_response::realtime_data(shared, *ctx.telemetry, reply, ctx.now)
         }
         Command::RealtimeData => packet_response::realtime_selected(
             shared,
             ctx.fw,
-            ctx.telemetry,
+            *ctx.telemetry,
             reply,
             payload,
             ctx.now,
         ),
-        Command::GetAllData => packet_response::all_data(shared, ctx.telemetry, reply, payload),
-        Command::AlertsList => handle_alerts_list_packet(shared, ctx.telemetry, reply, payload),
-        Command::LcmPoll => handle_lcm_poll_packet(app_data, shared, ctx.telemetry, reply, payload),
+        Command::GetAllData => packet_response::all_data(shared, *ctx.telemetry, reply, payload),
+        Command::AlertsList => handle_alerts_list_packet(shared, *ctx.telemetry, reply, payload),
+        Command::LcmPoll => {
+            handle_lcm_poll_packet(app_data, shared, *ctx.telemetry, reply, payload)
+        }
         Command::LcmLightInfo => handle_lcm_light_info_packet(app_data, shared, reply),
         Command::LcmLightCtrl => {
             let sync = app_data.sync_lcm(shared);
@@ -660,7 +661,7 @@ where
             true
         }
         Command::LcmDeviceInfo => handle_lcm_device_info_packet(app_data, shared, reply),
-        Command::LcmGetBattery => lcm::battery(shared, ctx.telemetry, reply),
+        Command::LcmGetBattery => lcm::battery(shared, *ctx.telemetry, reply),
         Command::LightsControl => handle_lights_control_packet(app_data, shared, reply, payload),
         Command::DataRecord => handle_phased_data_recorder_packet(shared, ctx.io, reply, payload),
         Command::CfgSave

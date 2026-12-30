@@ -2,12 +2,13 @@ use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use std::collections::HashSet;
 use syn::spanned::Spanned;
-use syn::{Attribute, Data, DeriveInput, Expr, Field, Fields, Ident, Path, Result, Token, Type};
+use syn::{Attribute, Data, DeriveInput, Expr, Field, Fields, Ident, Path, Result, Type};
 
 use crate::common::{
-    Endian, ParsedF32, WirePrim, default_crate_path, default_protocol_crate_path, literal_usize,
-    offset_const_assert, parse_byte_array_expr, parse_byte_array_len, parse_f32_expr,
-    parse_wire_prim_after_eq, scale_const_assert,
+    Endian, ParsedF32, WirePrim, allow_dead_code_attr, default_crate_path,
+    default_protocol_crate_path, literal_usize, offset_const_assert, parse_byte_array_expr,
+    parse_byte_array_len, parse_f32_expr, parse_wire_prim_after_eq, record_unique_meta_key,
+    scale_const_assert,
 };
 
 struct MessageContainerIr {
@@ -30,10 +31,7 @@ impl MessageContainerIr {
                 continue;
             }
             attr.parse_nested_meta(|meta| {
-                let key = meta.path.get_ident().map(ToString::to_string).ok_or_else(|| syn::Error::new(meta.path.span(), "attribute name must be an identifier"))?;
-                if !seen.insert(key.clone()) {
-                    return Err(syn::Error::new(meta.path.span(), format!("duplicate `{key}` attribute")));
-                }
+                record_unique_meta_key(&meta, &mut seen)?;
                 if meta.path.is_ident("prefix") {
                     if prefix.is_some() {
                         return Err(syn::Error::new(meta.path.span(), "`prefix` and `id` are mutually exclusive"));
@@ -107,17 +105,7 @@ impl FieldAttrs {
         seen: &mut HashSet<String>,
         offset_span: &mut Option<Span>,
     ) -> Result<()> {
-        let key = meta
-            .path
-            .get_ident()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        if !seen.insert(key.clone()) {
-            return Err(syn::Error::new(
-                meta.path.span(),
-                format!("duplicate `{key}` attribute"),
-            ));
-        }
+        record_unique_meta_key(meta, seen)?;
         if (self.float32_auto && !meta.path.is_ident("float32_auto"))
             || (self.nested && !meta.path.is_ident("nested"))
         {
@@ -276,17 +264,7 @@ fn expand_enum(
                 continue;
             }
             attr.parse_nested_meta(|meta| {
-                let key = meta
-                    .path
-                    .get_ident()
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
-                if !seen.insert(key.clone()) {
-                    return Err(syn::Error::new(
-                        meta.path.span(),
-                        format!("duplicate `{key}` attribute"),
-                    ));
-                }
+                record_unique_meta_key(&meta, &mut seen)?;
                 if meta.path.is_ident("prefix") {
                     if tag.is_some() {
                         return Err(syn::Error::new(
@@ -888,14 +866,8 @@ fn expand_with_default_crate(
         }
     };
 
-    let allow_dead_code_attr = {
-        let span = Span::mixed_site();
-        let attr_ident = Ident::new("allow", span);
-        let dead_ident = Ident::new("dead_code", span);
-        let reason_ident = Ident::new("reason", span);
-        let _eq = Token![=](span);
-        quote!(#[#attr_ident(#dead_ident, #reason_ident = "derived wire codec methods may only be partially used")])
-    };
+    let allow_dead_code_attr =
+        allow_dead_code_attr("derived wire codec methods may only be partially used");
 
     let (validate_const, validate_eval) = if const_asserts.is_empty() {
         (quote!(), quote!())

@@ -722,7 +722,7 @@ macro_rules! impl_delegated_default_seqlock {
 }
 
 impl_delegated_default_seqlock!(
-    // Physical units (`vescpkg_rs_units`)
+    // Physical units (`vesc_units`)
     crate::Angle => f32, |v| v.as_degrees(), |r| Self::from_degrees(r);
     crate::AngularVelocity => f32, |v| v.as_degrees_per_second(), |r| Self::from_degrees_per_second(r);
     crate::Voltage => f32, |v| v.as_volts(), |r| Self::from_volts(r);

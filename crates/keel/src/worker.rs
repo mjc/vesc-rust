@@ -2,7 +2,6 @@ use crate::control::ControlState;
 use crate::session::{Diagnostics, Job, Output, Session};
 use crate::{
     KeelShared, SystemInstant, bms_guard, config_store, feedback, leds, rt_plot, terminal_cmd,
-    timing,
 };
 use keel_core::lifecycle::{Decision, Rolling, Stop};
 use vescpkg_rs::{Firmware, FirmwareEffects, FirmwareThreads, Ratio, Speed};
@@ -94,7 +93,7 @@ impl Worker {
             ) => 3,
         };
         if state.transient_timing_faults > 2 {
-            state.timing.stop = timing::Cause::Skipped;
+            state.timing.stop = keel_protocol::TimingStopCause::Skipped;
             state.lifecycle_stop(Stop::Timing, motor);
             return None;
         }

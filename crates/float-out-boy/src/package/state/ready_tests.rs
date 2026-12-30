@@ -192,7 +192,7 @@ fn ready_engage_plays_the_configured_three_transition_motor_click_like_refloat()
 
     for expected in [6.0, -6.0, -6.0] {
         assert!(state.apply_motor_control(
-            &telemetry.motor(),
+            telemetry.motor(),
             FloatOutBoyRunState::Running,
             lifecycle,
             None,
@@ -202,7 +202,7 @@ fn ready_engage_plays_the_configured_three_transition_motor_click_like_refloat()
     assert_eq!(telemetry.current_command_count(), 3);
 
     assert!(state.apply_motor_control(
-        &telemetry.motor(),
+        telemetry.motor(),
         FloatOutBoyRunState::Running,
         lifecycle,
         None,

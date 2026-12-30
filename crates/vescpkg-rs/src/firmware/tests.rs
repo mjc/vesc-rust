@@ -331,33 +331,6 @@ fn app_data_reply_write_with_scratch_stages_bounded_lengths() {
     assert_eq!(reply.staged_bytes(), Some(&[7, 8, 9][..]));
 }
 
-#[test]
-fn app_data_reply_write_with_packet_writer_stages_and_detects_overflow() {
-    let mut out = [0_u8; 16];
-    let mut reply = AppDataReply::new(&mut out);
-
-    assert_eq!(
-        reply.write_with(|writer| {
-            assert!(writer.push_u8(101));
-            let count_idx = writer.len();
-            assert!(writer.push_u8(0));
-            assert!(writer.push_u32_be(0x0102_0304));
-            assert!(writer.set_u8(count_idx, 9));
-        }),
-        Ok(())
-    );
-    assert_eq!(reply.staged_bytes(), Some(&[101, 9, 1, 2, 3, 4][..]));
-
-    assert_eq!(
-        reply.write_with(|writer| {
-            assert!(writer.extend_from_slice(&[1; 16]));
-            assert!(!writer.push_u8(2));
-        }),
-        Err(AppDataReplyError::PayloadTooLarge)
-    );
-    assert_eq!(reply.staged_bytes(), None);
-}
-
 struct EchoHandler;
 
 impl<S: Send + Sync + 'static> AppDataHandler<S> for EchoHandler {
@@ -384,9 +357,19 @@ impl AppDataHandler<[u8; 2]> for PrefixHandler {
         _fw: &crate::Firmware,
         _io: &mut crate::FirmwareEffects,
     ) {
-        let _ = reply.write_with(|writer| {
-            writer.extend_from_slice(shared);
-            writer.extend_from_slice(packet.as_bytes());
+        let _ = reply.write_with_scratch(|scratch| {
+            let payload = packet.as_bytes();
+            let total = shared
+                .len()
+                .checked_add(payload.len())
+                .ok_or(AppDataReplyError::PayloadTooLarge)?;
+            let destination = scratch
+                .get_mut(..total)
+                .ok_or(AppDataReplyError::PayloadTooLarge)?;
+            let (head, tail) = destination.split_at_mut(shared.len());
+            head.copy_from_slice(shared);
+            tail.copy_from_slice(payload);
+            Ok(total)
         });
     }
 }

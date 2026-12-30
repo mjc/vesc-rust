@@ -331,7 +331,7 @@ pub(crate) fn current_gpio_leases() -> Option<&'static crate::sync::AtomicBitmas
 }
 
 #[cfg(all(not(test), target_arch = "arm"))]
-fn current_package_program_address() -> crate::PackageProgramAddress {
+pub(crate) fn current_package_program_address() -> crate::PackageProgramAddress {
     unsafe extern "C" {
         fn __vescpkg_program_address() -> u32;
     }
@@ -340,7 +340,7 @@ fn current_package_program_address() -> crate::PackageProgramAddress {
 }
 
 #[cfg(not(all(not(test), target_arch = "arm")))]
-fn current_package_program_address() -> crate::PackageProgramAddress {
+pub(crate) fn current_package_program_address() -> crate::PackageProgramAddress {
     crate::PackageProgramAddress::new(0)
 }
 

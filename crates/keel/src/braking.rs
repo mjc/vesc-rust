@@ -2,7 +2,7 @@
 //! never enters this state, and a released brake cannot restart itself.
 use crate::{
     ArmedMode, ControlState, Current, Output, Pads, Protection, Reading, Session, Speed,
-    SystemInstant, TickDuration, control::IdleStage, settings::KeelSettings, timing,
+    SystemInstant, TickDuration, control::IdleStage, settings::KeelSettings,
 };
 use keel_core::lifecycle::{BrakeMargin, RollingLimit, Stop};
 
@@ -255,7 +255,7 @@ impl Session {
             return self.lifecycle_stop(Stop::Timing, motor);
         };
         if time.wrapping_duration_since(reading.frame.acquired) > TickDuration::from_ticks(15) {
-            self.timing.stop = timing::Cause::Late;
+            self.timing.stop = keel_protocol::TimingStopCause::Late;
             return self.lifecycle_stop(Stop::Timing, motor);
         }
         let direction = if reading.wheel_speed() > Speed::ZERO {
@@ -315,7 +315,7 @@ impl Session {
         motor: &impl Output,
     ) {
         if time.wrapping_duration_since(reading.frame.acquired) > TickDuration::from_ticks(15) {
-            self.timing.stop = timing::Cause::Late;
+            self.timing.stop = keel_protocol::TimingStopCause::Late;
             return self.lifecycle_stop(Stop::Timing, motor);
         }
         if self.bms_brake_inhibited || self.bms_sample.is_some() {

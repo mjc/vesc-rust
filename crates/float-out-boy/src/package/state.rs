@@ -15,7 +15,7 @@ use vescpkg_rs::{
     DutyCycle, ElectricalSpeed, MotorCurrent, MotorTorque, Ratio, Rpm, SystemInstant, TickDuration,
     VehicleSpeed, VescSeconds,
 };
-use vescpkg_rs::{Imu, MotorOutput, MotorTelemetry};
+use vescpkg_rs::{FirmwareMotorOutput, FirmwareMotorTelemetry, Imu};
 #[cfg(test)]
 use vescpkg_rs::{ImuReadSample, SignedRatio};
 
@@ -1897,7 +1897,7 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub fn apply_motor_control(
         &mut self,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         run_state: FloatOutBoyRunState,
         system_time_ticks: SystemInstant,
         requested_current: Option<MotorCurrent>,
@@ -1939,7 +1939,7 @@ impl FloatOutBoyPackageState {
         attitude: (Angle, Angle),
         sampled_at: vescpkg_rs::HighResInstant,
         clock: vescpkg_rs::FirmwareClock,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
     ) -> Option<(SystemInstant, RecorderSampleFrame)> {
         let control = self.main_to_imu_control();
         self.test_imu.apply_control(&control);
@@ -1961,7 +1961,7 @@ impl FloatOutBoyPackageState {
         &mut self,
         sample: ImuReadSample,
         imu: &impl Imu,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         now: SystemInstant,
     ) {
         self.handle_imu_control_sample_with_inputs(sample, imu.pitch(), imu.roll(), motor, now);
@@ -1990,7 +1990,7 @@ impl FloatOutBoyPackageState {
         sample: ImuReadSample,
         imu_pitch: Angle,
         imu_roll: Angle,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         now: SystemInstant,
     ) {
         let control = self.main_to_imu_control();
@@ -2128,7 +2128,7 @@ impl FloatOutBoyPackageState {
 
     fn check_imu_timeout(
         &mut self,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         now: SystemInstant,
     ) -> Option<DataRecorderTrigger> {
         let mut recorder_trigger = None;
@@ -2358,7 +2358,7 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(in crate::package) fn refresh_runtime_state(
         &mut self,
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
         imu: &impl Imu,
         system_time_ticks: SystemInstant,
     ) {
@@ -2371,9 +2371,9 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(in crate::package) fn refresh_main_loop_runtime_state(
         &mut self,
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
         imu: &impl Imu,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         footpad_adc1: AdcVoltage,
         footpad_adc2: AdcVoltage,
         system_time_ticks: SystemInstant,
@@ -2406,7 +2406,7 @@ impl FloatOutBoyPackageState {
         &mut self,
         sample: &MainSample,
         imu: &impl Imu,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         system_time_ticks: SystemInstant,
     ) -> (
         Option<RestoreKind>,
@@ -2530,7 +2530,7 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(in crate::package) fn refresh_motor_runtime_state(
         &mut self,
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
     ) {
         if !self.motor_config.initialized {
             let settings = vescpkg_rs::test_support::with_firmware_effects(|effects| {
@@ -2557,7 +2557,7 @@ impl FloatOutBoyPackageState {
 
     pub(crate) fn refresh_motor_config_runtime_state(
         &mut self,
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
         settings: vescpkg_rs::FirmwareSettings,
     ) {
         motor_runtime::refresh_config(self, telemetry, settings);
@@ -2571,7 +2571,7 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     fn refresh_imu_runtime_state(
         &mut self,
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
         imu: &impl Imu,
         system_time_ticks: SystemInstant,
     ) -> bool {

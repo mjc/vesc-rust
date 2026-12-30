@@ -237,13 +237,13 @@ impl<'a> Bindings<'a> {
     fn new(protocol: &'a ProtocolSpec) -> Result<Self, E> {
         let mut fields = Self::default();
         if let Some(c) = &protocol.config {
-            if c.read_command_id == c.write_command_id
-                || protocol
-                    .realtime
-                    .as_ref()
-                    .is_some_and(|r| r.command_id == c.write_command_id)
-            {
+            if c.read_command_id == c.write_command_id {
                 return Err(E::CommandCollision(c.write_command_id));
+            }
+            if let Some(r) = &protocol.realtime
+                && (r.command_id == c.read_command_id || r.command_id == c.write_command_id)
+            {
+                return Err(E::CommandCollision(r.command_id));
             }
             let mut layout = Layout::default();
             for f in &c.fields {

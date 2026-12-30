@@ -273,9 +273,9 @@ fn disabled_config_applies_when_imu_timeout_stops_running() {
     state.initialize_imu_timeout(SystemInstant::from_ticks(0));
 
     let _ = state.refresh_main_loop_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
-        &motor,
+        motor,
         AdcVoltage::new(Voltage::from_volts(3.0)),
         AdcVoltage::new(Voltage::from_volts(3.0)),
         SystemInstant::from_ticks(1_001),
@@ -305,9 +305,9 @@ fn imu_timeout_while_running_commands_motor_stop_and_idle_brake() {
         state.initialize_imu_timeout(SystemInstant::from_ticks(0));
 
         let _ = state.refresh_main_loop_runtime_state(
-            &stationary.telemetry(),
+            stationary.telemetry(),
             &imu,
-            &motor,
+            motor,
             AdcVoltage::new(Voltage::from_volts(3.0)),
             AdcVoltage::new(Voltage::from_volts(3.0)),
             SystemInstant::from_ticks(1_001),
@@ -335,9 +335,9 @@ fn imu_timeout_while_running_commands_motor_stop_and_idle_brake() {
     state.initialize_shared_time_epochs(SystemInstant::from_ticks(0));
     state.initialize_imu_timeout(SystemInstant::from_ticks(0));
     let _ = state.refresh_main_loop_runtime_state(
-        &moving.telemetry(),
+        moving.telemetry(),
         &imu,
-        &motor,
+        motor,
         AdcVoltage::new(Voltage::from_volts(3.0)),
         AdcVoltage::new(Voltage::from_volts(3.0)),
         SystemInstant::from_ticks(1_001),
@@ -477,16 +477,14 @@ fn motor_payload_refreshes_like_float_out_boy_motor_data_update() {
         -6.75
     );
     let normalized_frequency = 5.0 / 500.0;
-    let k = vescpkg_rs_units::math::tan(core::f32::consts::PI * normalized_frequency);
+    let k = vesc_math::tan(core::f32::consts::PI * normalized_frequency);
     let first_filtered_sample = -6.75 * k * k / (1.0 + k / 0.707 + k * k);
     assert!(
         (payloads.filtered_motor_current().current().as_amps() - first_filtered_sample).abs()
             < 0.0001
     );
-    let alpha = vescpkg_rs_units::numeric::ema_alpha(
-        Frequency::from_hertz(1.0),
-        SampleRate::from_hertz(500.0),
-    );
+    let alpha =
+        vesc_units::numeric::ema_alpha(Frequency::from_hertz(1.0), SampleRate::from_hertz(500.0));
     assert_f32_eq!(payloads.battery_current().current().as_amps(), 4.0 * alpha);
     assert_f32_eq!(payloads.duty_cycle().ratio().as_ratio(), 0.375 * alpha);
 }
@@ -500,11 +498,11 @@ fn foc_id_current_refreshes_like_float_out_boy_all_data() {
         FirmwareTest::new().with_d_axis_current(Some(DCurrent::new(Current::from_amps(-4.0))));
     let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.refresh_runtime_state(&telemetry.telemetry(), &imu, now);
+    state.refresh_runtime_state(telemetry.telemetry(), &imu, now);
 
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -2350,7 +2348,7 @@ fn ready_bms_connection_alert_uses_strict_fifteen_second_timer_like_float_out_bo
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(50_001));
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_000),
     );
@@ -2360,7 +2358,7 @@ fn ready_bms_connection_alert_uses_strict_fifteen_second_timer_like_float_out_bo
     );
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
     );
@@ -2391,7 +2389,7 @@ fn ready_bms_connection_alert_schedules_four_short_beeps_like_float_out_boy() {
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(0));
     state.refresh_bms_runtime_state(SystemInstant::from_ticks(50_001));
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
     );
@@ -2423,7 +2421,7 @@ fn ready_bms_cell_balance_alert_requires_disengage_and_alert_delays_like_float_o
     state.disengage_ticks = SystemInstant::from_ticks(100_000);
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_000),
     );
@@ -2433,7 +2431,7 @@ fn ready_bms_cell_balance_alert_requires_disengage_and_alert_delays_like_float_o
     );
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
     );
@@ -2450,7 +2448,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     let imu = telemetry.imu();
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_000_000),
     );
@@ -2460,7 +2458,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     );
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_600_000),
     );
@@ -2470,7 +2468,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     );
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_600_001),
     );
@@ -2480,7 +2478,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     );
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(19_200_001),
     );
@@ -2490,7 +2488,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     );
 
     state.refresh_imu_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(19_200_002),
     );
@@ -2697,9 +2695,9 @@ fn engage_reset_preserves_configured_ride_modifier_filters() {
 
     for tick in 0..20 {
         state.refresh_main_loop_runtime_state(
-            &firmware.telemetry(),
+            firmware.telemetry(),
             &firmware.imu(),
-            &firmware.motor(),
+            firmware.motor(),
             AdcVoltage::new(Voltage::from_volts(3.0)),
             AdcVoltage::new(Voltage::from_volts(3.0)),
             SystemInstant::from_ticks(tick * 20),

@@ -1,6 +1,5 @@
 #![cfg(not(target_arch = "arm"))]
-//! Property-based tests for `vesc-protocol` wire cursors, numeric codecs, `FixedBuffer`,
-//! and opt-in protocol codecs.
+//! Property-based tests for `vesc-protocol` wire cursors, numeric codecs, and `FixedBuffer`.
 
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
@@ -8,24 +7,11 @@ use vesc_protocol::__wire_support::{
     decode_float32_auto, saturating_round_f32_to_i8, saturating_round_f32_to_i32,
     saturating_round_f32_to_u8, saturating_round_f32_to_u16, saturating_round_f32_to_u32,
 };
-#[cfg(feature = "ble-loopback")]
-use vesc_protocol::ble_loopback::{
-    BLE_LOOPBACK_PROTOCOL_VERSION, LoopbackError, LoopbackPacket, MAX_LOOPBACK_FRAME_BYTES,
-    MAX_LOOPBACK_PAYLOAD_BYTES, MIN_WIRE_FRAME_BYTES, handle_loopback_frame,
-};
 use vesc_protocol::buffer::{
     BeReader, BeWriter, CursorError, FixedBuffer, LeReader, LeWriter, Overflow, ReadBoolError,
-    append_float32_auto, float16_auto_bits, float32_auto_bits, read_float32_auto,
-    saturating_round_f32_to_i16, saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8,
-    saturating_trunc_f32_to_u32,
+    float16_auto_bits, float32_auto_bits, read_float32_auto, saturating_round_f32_to_i16,
+    saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, saturating_trunc_f32_to_u32,
 };
-#[cfg(feature = "control-loop")]
-use vesc_protocol::control_loop::{
-    CommandError, ControlLoopStatus, SETPOINT_COMMAND, STATUS_BYTES, STATUS_COMMAND,
-    encode_setpoint_command, encode_status_command,
-};
-#[cfg(feature = "ble-loopback")]
-use vesc_protocol::{Frame, WireCommand, WireVersion};
 
 fn ok_or_fail<T, E: core::fmt::Debug>(res: Result<T, E>) -> Result<T, TestCaseError> {
     res.map_err(|err| TestCaseError::fail(format!("{err:?}")))
@@ -460,9 +446,9 @@ proptest! {
         // float32_auto_bits + decoders
         let encoded32 = float32_auto_bits(value);
         let mut wire32 = [0_u8; 4];
-        let mut write_idx = 0;
-        prop_assert_eq!(append_float32_auto(&mut wire32, &mut write_idx, value), Some(()));
-        prop_assert_eq!(write_idx, 4);
+        let mut writer = BeWriter::new(&mut wire32);
+        ok_or_fail(writer.write_float32_auto(value))?;
+        prop_assert_eq!(writer.written(), 4);
         prop_assert_eq!(wire32, encoded32.to_be_bytes());
 
         let mut read_idx = 0;
@@ -601,159 +587,5 @@ proptest! {
         check_fixed_buffer_model::<8>(&ops)?;
         check_fixed_buffer_model::<32>(&ops)?;
         check_fixed_buffer_model::<64>(&ops)?;
-    }
-}
-
-#[cfg(feature = "ble-loopback")]
-fn arb_wire_command() -> impl Strategy<Value = WireCommand> {
-    prop_oneof![
-        Just(WireCommand::Ping),
-        Just(WireCommand::Echo),
-        Just(WireCommand::Status),
-        Just(WireCommand::Teardown),
-    ]
-}
-
-#[cfg(feature = "ble-loopback")]
-proptest! {
-    #![proptest_config(prop_config())]
-
-    #[test]
-    fn ble_loopback_packet_round_trips_and_rejects_trailing_bytes(
-        command in arb_wire_command(),
-        payload in proptest::collection::vec(any::<u8>(), 0..=MAX_LOOPBACK_PAYLOAD_BYTES),
-        trailing in proptest::collection::vec(any::<u8>(), 1..=16),
-    ) {
-        let packet = ok_or_fail(LoopbackPacket::new(command, &payload))?;
-        let (encoded, len) = packet.encode();
-        prop_assert_eq!(len, MIN_WIRE_FRAME_BYTES + payload.len());
-
-        let mut into_buf = [0_u8; MAX_LOOPBACK_FRAME_BYTES];
-        let into_len = ok_or_fail(packet.encode_into(&mut into_buf))?;
-        prop_assert_eq!(into_len, len);
-        prop_assert_eq!(&into_buf[..len], &encoded[..len]);
-
-        let decoded = ok_or_fail(LoopbackPacket::decode(&encoded[..len]))?;
-        prop_assert_eq!(decoded.frame().version(), BLE_LOOPBACK_PROTOCOL_VERSION);
-        prop_assert_eq!(decoded.command(), command);
-        prop_assert_eq!(decoded.payload(), payload.as_slice());
-
-        let mut with_trailing = encoded[..len].to_vec();
-        with_trailing.extend_from_slice(&trailing);
-        prop_assert_eq!(
-            LoopbackPacket::decode(&with_trailing),
-            Err(LoopbackError::TrailingBytes)
-        );
-    }
-
-    #[test]
-    fn ble_loopback_rejects_oversized_payload_short_buf_and_bad_version(
-        command in arb_wire_command(),
-        oversized in proptest::collection::vec(
-            any::<u8>(),
-            (MAX_LOOPBACK_PAYLOAD_BYTES + 1)..=(MAX_LOOPBACK_PAYLOAD_BYTES + 16),
-        ),
-        payload in proptest::collection::vec(any::<u8>(), 0..=MAX_LOOPBACK_PAYLOAD_BYTES),
-        bad_version in (2_u8..=u8::MAX).prop_map(WireVersion::new),
-    ) {
-        prop_assert_eq!(
-            LoopbackPacket::new(command, &oversized),
-            Err(LoopbackError::PayloadTooLong {
-                len: oversized.len(),
-                max: MAX_LOOPBACK_PAYLOAD_BYTES,
-            })
-        );
-
-        let packet = ok_or_fail(LoopbackPacket::new(command, &payload))?;
-        let required = MIN_WIRE_FRAME_BYTES + payload.len();
-        let mut short_buf = vec![0xaa_u8; required - 1];
-        prop_assert_eq!(
-            packet.encode_into(&mut short_buf),
-            Err(LoopbackError::BufferTooShort {
-                len: required - 1,
-                required,
-            })
-        );
-        prop_assert!(short_buf.iter().all(|&b| b == 0xaa));
-
-        let bad_frame = Frame::new(bad_version, command, &payload);
-        prop_assert_eq!(
-            LoopbackPacket::from_frame(bad_frame),
-            Err(LoopbackError::InvalidVersion {
-                expected: BLE_LOOPBACK_PROTOCOL_VERSION,
-                actual: bad_version,
-            })
-        );
-    }
-
-    #[test]
-    fn ble_loopback_arbitrary_bytes_never_panic(
-        bytes in proptest::collection::vec(any::<u8>(), 0..=64),
-        now_ms in any::<u64>(),
-    ) {
-        let _ = LoopbackPacket::decode(&bytes);
-        if let Ok((resp, resp_len)) = handle_loopback_frame(&bytes, now_ms) {
-            prop_assert!(resp_len >= MIN_WIRE_FRAME_BYTES);
-            prop_assert!(resp_len <= MAX_LOOPBACK_FRAME_BYTES);
-            prop_assert!(LoopbackPacket::decode(&resp[..resp_len]).is_ok());
-        }
-    }
-}
-
-#[cfg(feature = "control-loop")]
-proptest! {
-    #![proptest_config(prop_config())]
-
-    #[test]
-    fn control_loop_round_trips_and_never_partially_writes_short_buffers(
-        setpoint in any::<i16>(),
-        sampled_input in any::<i16>(),
-        output in any::<i16>(),
-        tick_count in any::<u32>(),
-        short_len in 0_usize..STATUS_BYTES,
-        fill in any::<u8>(),
-    ) {
-        let status = ControlLoopStatus::new(setpoint, sampled_input, output, tick_count);
-        let wire = status.encode();
-        prop_assert_eq!(wire[0], STATUS_COMMAND);
-
-        let decoded = ok_or_fail(ControlLoopStatus::decode(&wire))?;
-        prop_assert_eq!(decoded, status);
-        prop_assert_eq!(decoded.setpoint(), setpoint);
-        prop_assert_eq!(decoded.sampled_input(), sampled_input);
-        prop_assert_eq!(decoded.output(), output);
-        prop_assert_eq!(decoded.tick_count(), tick_count);
-
-        let mut exact_buf = [0_u8; STATUS_BYTES + 4];
-        exact_buf[STATUS_BYTES..].fill(fill);
-        prop_assert_eq!(status.encode_into(&mut exact_buf), Ok(STATUS_BYTES));
-        prop_assert_eq!(&exact_buf[..STATUS_BYTES], &wire);
-        prop_assert!(exact_buf[STATUS_BYTES..].iter().all(|&b| b == fill));
-
-        let mut short_buf = vec![fill; short_len];
-        prop_assert_eq!(
-            status.encode_into(&mut short_buf),
-            Err(CommandError::ResponseTooShort)
-        );
-        prop_assert!(short_buf.iter().all(|&b| b == fill));
-
-        let sp_cmd = encode_setpoint_command(setpoint);
-        prop_assert_eq!(sp_cmd[0], SETPOINT_COMMAND);
-        prop_assert_eq!(i16::from_le_bytes([sp_cmd[1], sp_cmd[2]]), setpoint);
-        prop_assert_eq!(encode_status_command(), [STATUS_COMMAND]);
-    }
-
-    #[test]
-    fn control_loop_arbitrary_decode_never_panics(
-        bytes in proptest::collection::vec(any::<u8>(), 0..=32),
-    ) {
-        let res = ControlLoopStatus::decode(&bytes);
-        if bytes.len() != STATUS_BYTES {
-            prop_assert_eq!(res, Err(CommandError::InvalidLength));
-        } else if bytes[0] != STATUS_COMMAND {
-            prop_assert_eq!(res, Err(CommandError::UnexpectedResponse));
-        } else {
-            prop_assert!(res.is_ok());
-        }
     }
 }

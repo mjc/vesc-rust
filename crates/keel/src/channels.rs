@@ -6,7 +6,7 @@ use crate::config_store::{VESC_TOOL_CONFIG_LEN, VESC_TOOL_DEFAULT_CONFIG};
 use crate::control::{ArmedMode, Command, ControlState, IdleStage};
 use crate::session::{CommandSnapshot, Reading};
 use crate::settings::KeelSettings;
-use crate::{braking, timing, trace};
+use crate::{braking, trace};
 use keel_core::balance::{Bounds, Observation};
 use keel_core::lifecycle::{BrakeMargin, Frame, Pads, Protection, RollingLimit, Stop};
 use vescpkg_rs::{
@@ -148,19 +148,19 @@ pub(crate) const fn decode_stop(kind: u8, limit: u8) -> Option<Stop> {
     }
 }
 
-pub(crate) const fn encode_timing_cause(cause: timing::Cause) -> u8 {
-    cause.wire_code()
+pub(crate) const fn encode_timing_cause(cause: keel_protocol::TimingStopCause) -> u8 {
+    cause.id()
 }
 
-pub(crate) const fn decode_timing_cause(code: u8) -> timing::Cause {
+pub(crate) const fn decode_timing_cause(code: u8) -> keel_protocol::TimingStopCause {
     match code {
-        1 => timing::Cause::Acquisition,
-        2 => timing::Cause::Command,
-        3 => timing::Cause::Skipped,
-        4 => timing::Cause::Superseded,
-        5 => timing::Cause::Late,
-        6 => timing::Cause::Lifecycle,
-        _ => timing::Cause::None,
+        1 => keel_protocol::TimingStopCause::Acquisition,
+        2 => keel_protocol::TimingStopCause::Command,
+        3 => keel_protocol::TimingStopCause::Skipped,
+        4 => keel_protocol::TimingStopCause::Superseded,
+        5 => keel_protocol::TimingStopCause::Late,
+        6 => keel_protocol::TimingStopCause::Lifecycle,
+        _ => keel_protocol::TimingStopCause::None,
     }
 }
 
@@ -312,7 +312,7 @@ impl SettingsSnapshot {
             max_v: settings.max_v(),
             resistance_ohm: settings.resistance_ohm(),
             pole_pairs: board.pole_pairs(),
-            equilibrium_mode: board.mode().wire_code(),
+            equilibrium_mode: board.mode().id(),
         }
     }
 }

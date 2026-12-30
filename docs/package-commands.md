@@ -27,9 +27,8 @@ Use `cargo vescpkg extensions` (or `cargo vescpkg extensions --json`) to inspect
 | --- | --- | --- |
 | `cargo vescpkg <ns> <args...>` | Searches `PATH` for `vescpkg-<ns>` | Spawns the active executable with `<args...>`, forwarding stdin, stdout, stderr, and exit status (Unix signals map to `128 + signal`) |
 | `cargo vescpkg --local <ns> <args...>` | Searches the current Cargo workspace via `cargo metadata` for a unique `[[bin]]` named `vescpkg-<ns>` | Builds that workspace binary target and runs it directly without falling back to `PATH`; errors if zero or multiple targets match |
-| `cargo vescpkg <ns>-<subcommand> <args...>` | Legacy dashed forwarding | Forwards legacy `<ns>-<subcommand>` names (for example `keel-status`, `keel-config`, `keel-trace`, `keel-timing`, or `fob-log`) to `vescpkg-<ns> <subcommand> <args...>` |
 
-Prefer the spaced `cargo vescpkg <ns> <subcommand>` form for new scripts and documentation. Both `cargo vescpkg <command>` and direct `cargo-vescpkg <command>` accept `--local` and companion dispatch.
+Both `cargo vescpkg <command>` and direct `cargo-vescpkg <command>` accept `--local` and companion dispatch.
 
 ## Writing a Rust companion with `vescpkg-client`
 
@@ -69,7 +68,7 @@ struct StatusArgs {
 }
 
 fn open(device: DeviceArgs) -> Result<vescpkg_client::VescSession, String> {
-    let target = device.try_into_loopback_target()?;
+    let target = device.try_into_target()?;
     open_vesc_session(&target).map_err(|err| err.to_string())
 }
 ```
@@ -87,6 +86,5 @@ Call `session.disconnect()` explicitly when finished so transport teardown error
 ## Isolation from firmware release builds
 
 - `cargo build --release -p keel` builds Keel without the companion or package builder.
-- `cargo vesc build -p keel` creates and audits the installable archive.
-- Scripts that rely on automatic packaging can run `cargo build --release -p keel --features legacy-release-build`. This enables the optional build dependency on `cargo-vescpkg` with CLI features disabled.
+- `cargo vescpkg build -p keel` (or `cargo vesc build -p keel`) creates and audits the installable archive.
 - `vescpkg-client` does not depend on `cargo-vescpkg` or any package-specific crate, and `cargo-vescpkg` does not depend on `keel-protocol` or `refloat-protocol`.

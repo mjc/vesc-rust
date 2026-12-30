@@ -8,8 +8,8 @@ use super::{
 };
 use crate::package::RideData;
 use refloat_protocol::{RtMask1, RtMask2};
+use vesc_protocol::buffer::{BeWriter, CursorError};
 use vescpkg_rs::GnssSnapshot;
-use vescpkg_rs::protocol_buffer::{BeWriter, CursorError};
 
 /// Exact maximum size of the cutoff's currently selectable response fields.
 #[cfg(test)]

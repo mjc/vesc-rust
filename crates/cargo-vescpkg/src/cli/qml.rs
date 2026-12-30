@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::QmlReadArgs;
+use super::{QmlReadArgs, write_file_atomically};
 use crate::package_format::PackageCompression;
 use crate::{deploy, package_install};
 
@@ -58,46 +58,6 @@ fn validate_qml_read_paths(output: Option<&Path>, package: Option<&Path>) -> Res
     Ok(())
 }
 
-fn write_file_atomically(output_path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let parent = output_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let pid = std::process::id();
-
-    let (temp_path, mut file) = loop {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".cargo-vescpkg-tmp-{pid}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-
-    let write_result = file.write_all(contents).and_then(|()| file.flush());
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&temp_path, output_path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
-    }
-    Ok(())
-}
-
 pub(super) fn run_qml_read(command: &QmlReadArgs) -> ExitCode {
     if let Err(error) =
         validate_qml_read_paths(command.output.as_deref(), command.vescpkg.as_deref())
@@ -105,7 +65,7 @@ pub(super) fn run_qml_read(command: &QmlReadArgs) -> ExitCode {
         eprintln!("{error}");
         return ExitCode::from(1);
     }
-    let target = match command.device.clone().try_into_loopback_target() {
+    let target = match command.device.clone().try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("qml-read failed: {error}");

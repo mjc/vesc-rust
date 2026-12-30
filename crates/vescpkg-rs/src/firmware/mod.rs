@@ -12,7 +12,7 @@ mod tests;
 pub use app_data::{
     AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyBuffer, AppDataReplyError,
     AppDataReplyOutcome, AppDataReplyStorage, MAX_APP_DATA_PAYLOAD_LEN, NoAppDataReply,
-    PacketWriter, dispatch_app_data_for_package,
+    dispatch_app_data_for_package,
 };
 pub use custom_config::{
     ConfigBytes, ConfigXml, CustomConfigHandler, dispatch_custom_config_get_for_package,
@@ -186,13 +186,10 @@ pub(crate) unsafe fn lbm_args<'a>(args: *mut u32, arg_count: u32) -> Option<&'a 
 #[macro_export]
 macro_rules! firmware_package_program_address {
     ($symbol:path) => {{
-        unsafe extern "C" {
-            fn __vescpkg_program_address() -> u32;
-        }
         let _ = $symbol;
-        // SAFETY: `vesc_package!` defines this package-local helper with the
-        // declared C ABI and return type.
-        $crate::__macro_support::PackageProgramAddress::new(unsafe { __vescpkg_program_address() })
+        $crate::__macro_support::PackageProgramAddress::new(
+            $crate::__macro_support::__vescpkg_current_program_address(),
+        )
     }};
 }
 

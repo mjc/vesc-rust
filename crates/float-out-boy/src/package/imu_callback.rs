@@ -11,9 +11,9 @@ use crate::config::FloatOutBoyConfigImage;
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRideState, FloatOutBoyRunState};
 use vescpkg_rs::{
-    Angle, DirectionalCurrentLimits, ElectricalSpeed, Firmware, FirmwareClock, Frequency,
-    HighResInstant, ImuOrientation, ImuReadSample, MahonyPitchGain, MahonyRollGain, MotorCurrent,
-    MotorCurrentLimit, MotorOutput, NoSlowIo, ProducerPerm, Ratio, Rpm, SampleRate, Speed,
+    Angle, DirectionalCurrentLimits, ElectricalSpeed, Firmware, FirmwareClock, FirmwareMotorOutput,
+    Frequency, HighResInstant, ImuOrientation, ImuReadSample, MahonyPitchGain, MahonyRollGain,
+    MotorCurrent, MotorCurrentLimit, NoSlowIo, ProducerPerm, Ratio, Rpm, SampleRate, Speed,
     SystemInstant, VescSeconds, WireByte, WriterPerm,
 };
 
@@ -471,7 +471,7 @@ impl ImuCore {
         (pitch, roll): (Angle, Angle),
         sampled_at: HighResInstant,
         clock: FirmwareClock,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
     ) -> (bool, SystemInstant, ImuToMainTelemetry) {
         let entered_at = clock.high_res_now();
         let now = clock.now();
@@ -492,7 +492,7 @@ impl ImuCore {
         sample: ImuReadSample,
         imu_pitch: Angle,
         imu_roll: Angle,
-        motor: &impl MotorOutput,
+        motor: FirmwareMotorOutput,
         now: SystemInstant,
     ) -> ImuToMainTelemetry {
         let fast = &self.last_control.fast;
@@ -740,7 +740,7 @@ impl vescpkg_rs::ImuReadHandler<FloatOutBoyShared> for FloatOutBoyImuRead {
 
         let (accepted, now, frame) = self
             .core
-            .handle_callback_sample(sample, imu_ready, attitude, sampled_at, clock, &motor);
+            .handle_callback_sample(sample, imu_ready, attitude, sampled_at, clock, motor);
 
         self.publish_outputs(shared, accepted, now, frame);
     }

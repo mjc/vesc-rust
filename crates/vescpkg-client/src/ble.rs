@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::discovery::{DiscoveryError, find_matching_peripheral, vesc_tool_scan_filter};
 use crate::error::{VescClientError, VescClientFailure};
 use crate::session::{SessionLink, VescSession};
-use crate::target::LoopbackTarget;
+use crate::target::DeviceTarget;
 
 const VESC_BLE_UART_RX_UUID: Uuid = Uuid::from_u128(0x6e40_0002_b5a3_f393_e0a9_e50e_24dc_ca9e);
 const VESC_BLE_UART_TX_UUID: Uuid = Uuid::from_u128(0x6e40_0003_b5a3_f393_e0a9_e50e_24dc_ca9e);
@@ -115,7 +115,7 @@ fn map_discovery_error(error: DiscoveryError) -> VescClientError {
 }
 
 pub(crate) async fn open_ble_session(
-    target: &LoopbackTarget,
+    target: &DeviceTarget,
     expected_peripheral_id: Option<&PeripheralId>,
     runtime: Handle,
     on_stage: &mut dyn FnMut(&str),
@@ -145,7 +145,7 @@ pub(crate) async fn open_ble_session(
 }
 
 async fn discover_ble_peripheral(
-    target: &LoopbackTarget,
+    target: &DeviceTarget,
     expected_peripheral_id: Option<&PeripheralId>,
     on_stage: &mut dyn FnMut(&str),
 ) -> Result<(btleplug::platform::Adapter, Peripheral), VescClientError> {
@@ -464,7 +464,7 @@ pub(crate) async fn write_ble_uart_packet(
 
     let mtu = peripheral.mtu();
     let chunk_size = ble_write_chunk_size(mtu);
-    let total_chunks = ble_write_chunk_count(packet.len(), chunk_size);
+    let total_chunks = packet.len().div_ceil(chunk_size.max(BLE_WRITE_CHUNK_SIZE));
     let apple_corebluetooth = cfg!(any(target_os = "macos", target_os = "ios"));
     let started = Instant::now();
     let mut chunk_idx = 0_usize;
@@ -534,14 +534,6 @@ pub(crate) async fn write_ble_uart_packet(
     ))
 }
 
-fn ble_write_chunk_count(packet_len: usize, chunk_size: usize) -> usize {
-    if packet_len == 0 {
-        0
-    } else {
-        packet_len.div_ceil(chunk_size.max(BLE_WRITE_CHUNK_SIZE))
-    }
-}
-
 pub(crate) fn ble_write_chunk_size(att_mtu: u16) -> usize {
     usize::from(att_mtu.saturating_sub(ATT_WRITE_HEADER_LEN))
         .clamp(BLE_WRITE_CHUNK_SIZE, MAX_BLE_WRITE_CHUNK_SIZE)
@@ -555,11 +547,6 @@ pub(crate) fn ble_write_chunks_for_size(
 }
 
 #[cfg(test)]
-pub(crate) fn ble_write_chunks(packet: &[u8]) -> impl Iterator<Item = &[u8]> {
-    ble_write_chunks_for_size(packet, BLE_WRITE_CHUNK_SIZE)
-}
-
-#[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -568,12 +555,16 @@ mod tests {
     use btleplug::api::{CharPropFlags, WriteType};
 
     use super::{
-        BLE_WITHOUT_RESPONSE_BARRIER_INTERVAL, BleChunkWriteStep, BleConnectionState,
-        BleWriteDiagnostics, BleWriteFailureKind, WRITE_CHUNK_TIMEOUT, WRITE_PACKET_TIMEOUT,
-        await_ble_step, ble_write_chunk_size, ble_write_chunks, ble_write_chunks_for_size,
+        BLE_WITHOUT_RESPONSE_BARRIER_INTERVAL, BLE_WRITE_CHUNK_SIZE, BleChunkWriteStep,
+        BleConnectionState, BleWriteDiagnostics, BleWriteFailureKind, WRITE_CHUNK_TIMEOUT,
+        WRITE_PACKET_TIMEOUT, await_ble_step, ble_write_chunk_size, ble_write_chunks_for_size,
         plan_ble_chunk_write, run_connect_with_cleanup,
     };
     use crate::error::{VescClientError, VescClientFailure};
+
+    fn ble_write_chunks(packet: &[u8]) -> impl Iterator<Item = &[u8]> {
+        ble_write_chunks_for_size(packet, BLE_WRITE_CHUNK_SIZE)
+    }
 
     #[test]
     fn ble_uart_writes_are_split_into_vesc_tool_sized_chunks() {

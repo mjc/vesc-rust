@@ -69,7 +69,11 @@ fn manifest_describes_all_non_manifest_bytes() {
     assert_eq!(json["package_id"], "display");
     assert_eq!(json["fullscreen"], false);
     assert_eq!(
-        super::manifest::sha256_hex(b"abc"),
+        cargo_vescpkg::package::sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        cargo_vescpkg::package::sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }

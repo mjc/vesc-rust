@@ -69,7 +69,7 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     firmware.set_clock_ticks(committed_at.as_ticks());
     state.initialize_imu_timeout(committed_at);
 
-    let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
+    let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
     super::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
@@ -111,7 +111,7 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
     state.commit_custom_config(&config, started);
     assert!(!state.park_persistence_for_test(started));
 
-    let telemetry = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
+    let telemetry = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
     let _ = super::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
@@ -263,9 +263,9 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
         FloatOutBoyStopCondition::None,
     ));
     let mut state = FloatOutBoyPackageState::new(payloads);
-    state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
+    state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
     let input = super::ControllerInputSnapshot::DISABLED;
-    let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
+    let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
 
     let (_alert, command, _, _) = super::prepare_main_thread_state_tick(
         &mut state,
@@ -297,8 +297,8 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
     firmware.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
-    state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
-    let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(&firmware.telemetry());
+    state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
+    let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
     let input = super::ControllerInputSnapshot::DISABLED;
 
     // Simulate an intervening roll beyond startup tolerance before the tick enters the lock.
@@ -929,7 +929,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
 
     let (snapshot, _) =
         prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0 / 30.0, |renderer| {
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0 / 30.0, |renderer| {
         paints += 1;
         let [w, r, g, b] = renderer.front.physical_pixel(0, false).to_be_bytes();
         painted = [r, g, b, w];

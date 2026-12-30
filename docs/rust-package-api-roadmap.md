@@ -21,13 +21,8 @@ principles rather than duplicating that changing inventory.
 ## Deferred
 
 Hardware-in-the-loop validation is intentionally out of the default CI path.
-The default gates cover symbol resolution and semantic instruction audits
-against device-proven fixtures. `cargo vescpkg` device commands provide the
-manual hardware path.
-
-The feature-gated, ignored sketch lives in
-`crates/cargo-vescpkg/tests/hil_loopback.rs` and is filtered by the `hil`
-nextest profile.
+The default gates cover symbol resolution and semantic instruction audits.
+`cargo vescpkg` device commands provide the manual hardware path.
 
 ## Current Rust-Owned Boundary
 
@@ -74,7 +69,7 @@ update recovery remain package-owned policy.
 ## Next Migration Ladder
 
 1. Keep artifact, size, symbol, and ABI guards green under `cargo xtask package` and `cargo xtask fob-elf-audit`.
-2. When running manual hardware validation after native boundary changes, target `examples/control-loop-smoke` or `float-out-boy` (`examples/loopback` remains an optional demo).
+2. When running manual hardware validation after native boundary changes, target `examples/02-worker` or `float-out-boy`.
 3. Grow `vescpkg-rs` only where tests prove the ABI boundary is stable.
 4. Keep `cargo vescpkg build` driven by Cargo metadata and compiler artifacts.
 5. Replace generic VESC references only after tests prove byte/layout equivalence.

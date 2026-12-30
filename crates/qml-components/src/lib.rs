@@ -162,16 +162,9 @@ pub const fn all_components() -> [ComponentSpec; 7] {
 /// Looks up a bundled component specification by its QML type name.
 #[must_use]
 pub fn component_by_name(qml_type: &str) -> Option<ComponentSpec> {
-    match qml_type {
-        "VescSectionCard" => Some(component_spec(ComponentKind::SectionCard)),
-        "VescSliderRow" => Some(component_spec(ComponentKind::SliderRow)),
-        "VescToggleRow" => Some(component_spec(ComponentKind::ToggleRow)),
-        "VescChoiceRow" => Some(component_spec(ComponentKind::ChoiceRow)),
-        "VescReadoutTile" => Some(component_spec(ComponentKind::ReadoutTile)),
-        "VescBarGauge" => Some(component_spec(ComponentKind::BarGauge)),
-        "VescStatusBanner" => Some(component_spec(ComponentKind::StatusBanner)),
-        _ => None,
-    }
+    all_components()
+        .into_iter()
+        .find(|spec| spec.qml_type == qml_type)
 }
 
 /// Specific structural violation detected while validating a QML component.
@@ -553,23 +546,25 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn contains_identifier(haystack: &str, ident: &str) -> bool {
+fn contains_token(
+    haystack: &str,
+    token: &str,
+    before_ok: impl Fn(char) -> bool,
+    after_ok: impl Fn(&str) -> bool,
+) -> bool {
     let mut search_from = 0;
     while let Some(rel_idx) = haystack
         .get(search_from..)
-        .and_then(|slice| slice.find(ident))
+        .and_then(|slice| slice.find(token))
     {
         let start = search_from + rel_idx;
-        let end = start + ident.len();
-        let before_ok = haystack
+        let end = start + token.len();
+        let prev_ok = haystack
             .get(..start)
             .and_then(|prefix| prefix.chars().next_back())
-            .is_none_or(|ch| !is_ident_char(ch));
-        let after_ok = haystack
-            .get(end..)
-            .and_then(|suffix| suffix.chars().next())
-            .is_none_or(|ch| !is_ident_char(ch));
-        if before_ok && after_ok {
+            .is_none_or(&before_ok);
+        let next_ok = haystack.get(end..).is_some_and(&after_ok);
+        if prev_ok && next_ok {
             return true;
         }
         search_from = end;
@@ -577,28 +572,22 @@ fn contains_identifier(haystack: &str, ident: &str) -> bool {
     false
 }
 
+fn contains_identifier(haystack: &str, ident: &str) -> bool {
+    contains_token(
+        haystack,
+        ident,
+        |ch| !is_ident_char(ch),
+        |suffix| suffix.chars().next().is_none_or(|ch| !is_ident_char(ch)),
+    )
+}
+
 fn contains_call(haystack: &str, fn_name: &str) -> bool {
-    let mut search_from = 0;
-    while let Some(rel_idx) = haystack
-        .get(search_from..)
-        .and_then(|slice| slice.find(fn_name))
-    {
-        let start = search_from + rel_idx;
-        let end = start + fn_name.len();
-        let before_ok = haystack
-            .get(..start)
-            .and_then(|prefix| prefix.chars().next_back())
-            .is_none_or(|ch| !is_ident_char(ch) && ch != '.');
-        let after_is_paren = haystack
-            .get(end..)
-            .and_then(|suffix| suffix.trim_start().chars().next())
-            == Some('(');
-        if before_ok && after_is_paren {
-            return true;
-        }
-        search_from = end;
-    }
-    false
+    contains_token(
+        haystack,
+        fn_name,
+        |ch| !is_ident_char(ch) && ch != '.',
+        |suffix| suffix.trim_start().starts_with('('),
+    )
 }
 
 #[cfg(test)]

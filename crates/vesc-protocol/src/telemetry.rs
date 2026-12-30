@@ -1,8 +1,8 @@
 //! Standard VESC telemetry payloads, including the command byte but excluding UART framing.
 
-use crate::{BeReader, parse_short_frame, seal_short_frame};
-
 use crate::comm::{COMM_GET_IMU_DATA, COMM_GET_VALUES};
+use crate::{parse_short_frame, seal_short_frame};
+use vesc_units::{CentiampCurrent, DecivoltVoltage};
 /// IMU channel mask bit for roll (radians).
 pub const IMU_MASK_ROLL: u16 = 0x0001;
 /// IMU channel mask bit for pitch (radians).
@@ -29,7 +29,7 @@ pub const IMU_ROLL_PITCH_REQUEST_FRAME: [u8; 8] = {
 };
 
 /// The first 54 bytes of a `COMM_GET_VALUES` reply, in integer wire units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Values {
     /// FET temperature in tenths of a degree Celsius.
     pub fet_decicelsius: i16,
@@ -65,6 +65,26 @@ pub struct Values {
 }
 
 impl Values {
+    /// All-zero `COMM_GET_VALUES` prefix (`duty_permille == 0`, `fault == 0`).
+    pub const ZERO: Self = Self {
+        fet_decicelsius: 0,
+        motor_decicelsius: 0,
+        motor_centiamps: 0,
+        input_centiamps: 0,
+        d_centiamps: 0,
+        q_centiamps: 0,
+        duty_permille: 0,
+        erpm: 0,
+        decivolts: 0,
+        amp_hours_1e4: 0,
+        amp_hours_charged_1e4: 0,
+        watt_hours_1e4: 0,
+        watt_hours_charged_1e4: 0,
+        tachometer: 0,
+        tachometer_abs: 0,
+        fault: 0,
+    };
+
     /// Signed duty in thousandths, in `-1000..=1000`.
     #[must_use]
     pub const fn duty_permille(&self) -> i16 {
@@ -86,8 +106,43 @@ impl Values {
     /// Absolute duty as a whole percentage, rounded down.
     #[inline]
     #[must_use]
-    pub fn duty_percent(&self) -> u8 {
+    pub const fn duty_percent(&self) -> u8 {
         duty_percent_from_permille(self.duty_permille)
+    }
+
+    /// Average motor current as a typed [`CentiampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn motor_current(&self) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(self.motor_centiamps)
+    }
+
+    /// Average input current as a typed [`CentiampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn input_current(&self) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(self.input_centiamps)
+    }
+
+    /// Average d-axis current as a typed [`CentiampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn d_current(&self) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(self.d_centiamps)
+    }
+
+    /// Average q-axis current as a typed [`CentiampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn q_current(&self) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(self.q_centiamps)
+    }
+
+    /// Input voltage as a typed [`DecivoltVoltage`].
+    #[inline]
+    #[must_use]
+    pub const fn voltage(&self) -> DecivoltVoltage {
+        DecivoltVoltage::from_decivolts(self.decivolts)
     }
 
     /// Return `true` when the raw controller fault code is zero.
@@ -176,11 +231,9 @@ impl Values {
 
 #[inline]
 const fn duty_percent_from_permille(duty_permille: i16) -> u8 {
-    // Exact division by ten on 0..=1000 without a Thumb-1 division helper.
     let [lo, hi] = duty_permille.unsigned_abs().to_le_bytes();
-    let magnitude = u32::from_le_bytes([lo, hi, 0, 0]);
-    let [percent, _, _, _] = (magnitude.wrapping_mul(205) >> 11).to_le_bytes();
-    percent
+    vesc_math::scale_ratio_floor::<1, 10, 1_000>(u32::from_le_bytes([lo, hi, 0, 0])).to_le_bytes()
+        [0]
 }
 
 /// Zero-copy view over a validated 54-byte `COMM_GET_VALUES` reply prefix.
@@ -267,6 +320,41 @@ impl<'a> ValuesView<'a> {
     #[must_use]
     pub const fn decivolts(&self) -> i16 {
         i16::from_be_bytes([self.0[27], self.0[28]])
+    }
+
+    /// Input voltage as a typed [`DecivoltVoltage`].
+    #[inline]
+    #[must_use]
+    pub const fn voltage(&self) -> DecivoltVoltage {
+        DecivoltVoltage::from_decivolts(self.decivolts())
+    }
+
+    /// Average motor current as a typed [`CentiampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn motor_current(&self) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(self.motor_centiamps())
+    }
+
+    /// Average input current as a typed [`CentiampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn input_current(&self) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(self.input_centiamps())
+    }
+
+    /// Average d-axis current as a typed [`CentiampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn d_current(&self) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(self.d_centiamps())
+    }
+
+    /// Average q-axis current as a typed [`CentiampCurrent`].
+    #[inline]
+    #[must_use]
+    pub const fn q_current(&self) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(self.q_centiamps())
     }
 
     /// Discharged amp-hours multiplied by 10,000.
@@ -408,18 +496,19 @@ pub struct ImuRollPitch {
 #[must_use]
 pub fn decode_imu_roll_pitch(payload: &[u8]) -> Option<ImuRollPitch> {
     let (reply, tail) = payload.split_first_chunk::<11>()?;
-    let (header, body) = reply.split_first_chunk::<3>()?;
+    let (header, rest) = reply.split_first_chunk::<3>()?;
     if *header != IMU_ROLL_PITCH_REQUEST {
         return None;
     }
-    let mut r = BeReader::new(body);
-    let roll_degrees = radians_bits_to_degrees(r.read_u32().ok()?)?;
-    let pitch_degrees = radians_bits_to_degrees(r.read_u32().ok()?)?;
     let controller_id = match tail {
         [] => None,
         [id] => Some(*id),
         _ => return None,
     };
+    let (roll_bytes, rest) = rest.split_first_chunk::<4>()?;
+    let pitch_bytes = rest.first_chunk::<4>()?;
+    let roll_degrees = radians_bits_to_degrees(u32::from_be_bytes(*roll_bytes))?;
+    let pitch_degrees = radians_bits_to_degrees(u32::from_be_bytes(*pitch_bytes))?;
     Some(ImuRollPitch {
         roll_degrees,
         pitch_degrees,
@@ -486,4 +575,76 @@ pub fn radians_bits_to_degrees(bits: u32) -> Option<i16> {
     } else {
         degrees
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_electrical_accessors_match_raw_fields_on_values_and_view() {
+        const CONST_VOLTAGE: DecivoltVoltage = Values {
+            decivolts: 840,
+            ..Values::ZERO
+        }
+        .voltage();
+
+        let values = Values {
+            fet_decicelsius: -10,
+            motor_decicelsius: 300,
+            motor_centiamps: 4_660,
+            input_centiamps: -1_234,
+            d_centiamps: 5,
+            q_centiamps: -6,
+            duty_permille: -751,
+            erpm: -1_500,
+            decivolts: 504,
+            amp_hours_1e4: 1,
+            amp_hours_charged_1e4: 2,
+            watt_hours_1e4: 3,
+            watt_hours_charged_1e4: 4,
+            tachometer: -1,
+            tachometer_abs: 9,
+            fault: 0,
+        };
+        let encoded = values.encode();
+        let view = decode_values_view(&encoded).expect("valid encoded values");
+
+        assert_eq!(values.voltage(), DecivoltVoltage::from_decivolts(504));
+        assert_eq!(
+            values.motor_current(),
+            CentiampCurrent::from_centiamps(4_660)
+        );
+        assert_eq!(
+            values.input_current(),
+            CentiampCurrent::from_centiamps(-1_234)
+        );
+        assert_eq!(values.d_current(), CentiampCurrent::from_centiamps(5));
+        assert_eq!(values.q_current(), CentiampCurrent::from_centiamps(-6));
+
+        assert_eq!(view.voltage(), values.voltage());
+        assert_eq!(view.motor_current(), values.motor_current());
+        assert_eq!(view.input_current(), values.input_current());
+        assert_eq!(view.d_current(), values.d_current());
+        assert_eq!(view.q_current(), values.q_current());
+        assert_eq!(CONST_VOLTAGE.as_decivolts(), 840);
+    }
+
+    #[test]
+    fn duty_percent_matches_floor_division_across_full_permille_range() {
+        for duty in -1_000_i16..=1_000_i16 {
+            let expected = (duty.unsigned_abs() / 10).to_le_bytes()[0];
+            let values = Values {
+                decivolts: 500,
+                ..Values::ZERO
+            }
+            .with_duty_permille(duty)
+            .expect("in-range duty");
+            let encoded = values.encode();
+            let view = decode_values_view(&encoded).expect("valid encoded values");
+
+            assert_eq!(values.duty_percent(), expected, "Values duty={duty}");
+            assert_eq!(view.duty_percent(), expected, "ValuesView duty={duty}");
+        }
+    }
 }

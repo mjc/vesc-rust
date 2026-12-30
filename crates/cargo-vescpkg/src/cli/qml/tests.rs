@@ -1,21 +1,27 @@
 use std::path::PathBuf;
 
-use crate::cli::{Command, parse_args};
+use crate::cli::{Command, DeviceCommand, DeviceQmlCommand, parse_args};
 use crate::deploy;
 
 #[test]
 fn qml_read_parses_flags_and_extracts_tab_title() {
-    let Command::QmlRead(args) = parse_args([
+    let Command::Device(device) = parse_args([
         "cargo-vescpkg",
-        "qml-read",
+        "device",
+        "qml",
+        "read",
         "--vescpkg",
         "Float-Out-Boy-0.1.0.vescpkg",
         "-o",
         "dump.qml",
     ])
-    .expect("qml-read flags parse") else {
-        panic!("expected QmlRead command");
+    .expect("device qml read flags parse") else {
+        panic!("expected Device command");
     };
+    let DeviceCommand::Qml(qml) = device.command else {
+        panic!("expected DeviceCommand::Qml");
+    };
+    let DeviceQmlCommand::Read(args) = qml.command;
     assert_eq!(
         args.vescpkg,
         Some(PathBuf::from("Float-Out-Boy-0.1.0.vescpkg"))

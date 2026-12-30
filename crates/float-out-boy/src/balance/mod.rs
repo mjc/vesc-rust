@@ -17,7 +17,7 @@ pub(crate) use pid::pitch_rate;
 pub(crate) use vescpkg_rs::AxisMahony as BalanceFilter;
 
 fn ema_alpha(cutoff_hertz: f32, elapsed: vescpkg_rs::VescSeconds) -> vescpkg_rs::Ratio {
-    vescpkg_rs::Ratio::clamped(vescpkg_rs_units::numeric::ema_alpha_elapsed(
+    vescpkg_rs::Ratio::clamped(vesc_units::numeric::ema_alpha_elapsed(
         vescpkg_rs::Frequency::from_hertz(cutoff_hertz),
         elapsed,
     ))

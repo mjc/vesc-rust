@@ -15,9 +15,8 @@ pub(crate) mod motion;
 mod tests;
 
 pub use ble::BtlePackageInstallTransport;
-#[cfg(test)]
-use vesc_protocol::comm::COMM_LISP_GET_STATS;
 use vesc_protocol::comm::{COMM_GET_APPCONF, COMM_GET_QML_UI_APP, COMM_GET_VALUES_SETUP_SELECTIVE};
+pub use vescpkg_client::LispStatsReport as LispStats;
 pub use vescpkg_client::{
     DiscoveredDevice, DiscoveryTransport, FirmwareVersion, FirmwareVersionInfo, HardwareType,
     LispStatsReport, RetryOutcome, VescClientError, VescClientFailure, VescSession,
@@ -78,16 +77,6 @@ const fn upload_chunk_size(route: CanRoute) -> usize {
     }
 }
 
-/// Runtime statistics returned by VESC's Lisp evaluator.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LispStats {
-    cpu_usage: f32,
-    heap_usage: f32,
-    memory_usage: f32,
-    stack_usage: f32,
-    result: u8,
-}
-
 /// Live firmware IMU AHRS settings returned by the app configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FirmwareImuSettings {
@@ -145,38 +134,6 @@ impl FirmwareImuSettings {
     #[must_use]
     pub const fn mahony_ki(self) -> f32 {
         self.mahony_ki
-    }
-}
-
-impl LispStats {
-    /// Return evaluator CPU usage as a percentage.
-    #[must_use]
-    pub const fn cpu_usage(self) -> f32 {
-        self.cpu_usage
-    }
-
-    /// Return evaluator heap usage as a percentage.
-    #[must_use]
-    pub const fn heap_usage(self) -> f32 {
-        self.heap_usage
-    }
-
-    /// Return evaluator memory usage as a percentage.
-    #[must_use]
-    pub const fn memory_usage(self) -> f32 {
-        self.memory_usage
-    }
-
-    /// Return evaluator stack usage as a percentage.
-    #[must_use]
-    pub const fn stack_usage(self) -> f32 {
-        self.stack_usage
-    }
-
-    /// Return VESC's evaluator result byte.
-    #[must_use]
-    pub const fn result(self) -> u8 {
-        self.result
     }
 }
 
@@ -434,7 +391,7 @@ fn build_lisp_upload_payload(
 
     let mut payload = Vec::with_capacity(4 + 2 + lisp.len());
     payload.extend_from_slice(&encoded_len.to_be_bytes());
-    payload.extend_from_slice(&crate::vesc_uart::crc16(lisp).to_be_bytes());
+    payload.extend_from_slice(&vescpkg_client::crc16(lisp).to_be_bytes());
     payload.extend_from_slice(lisp);
 
     Ok(payload)
@@ -458,22 +415,6 @@ fn parse_qml_app_chunk(
     }
 
     Ok((total_len, cursor.to_vec()))
-}
-
-#[cfg(test)]
-fn parse_lisp_stats(response: &[u8]) -> Result<LispStats, PackageInstallError> {
-    let mut cursor = response;
-    if read_u8(&mut cursor)? != COMM_LISP_GET_STATS {
-        return Err(malformed_reply("unexpected Lisp stats reply"));
-    }
-
-    Ok(LispStats {
-        cpu_usage: f32::from(read_i16_be(&mut cursor)?) / 100.0,
-        heap_usage: f32::from(read_i16_be(&mut cursor)?) / 100.0,
-        memory_usage: f32::from(read_i16_be(&mut cursor)?) / 100.0,
-        stack_usage: f32::from(read_i16_be(&mut cursor)?) / 100.0,
-        result: read_u8(&mut cursor)?,
-    })
 }
 
 fn parse_firmware_setup_values(
@@ -626,7 +567,7 @@ fn build_qml_upload_payload(qml: &[u8], fullscreen: bool) -> Result<Vec<u8>, Pac
 
     let mut payload = Vec::with_capacity(4 + 2 + crc_input.len());
     payload.extend_from_slice(&qml_len.to_be_bytes());
-    payload.extend_from_slice(&crate::vesc_uart::crc16(&crc_input).to_be_bytes());
+    payload.extend_from_slice(&vescpkg_client::crc16(&crc_input).to_be_bytes());
     payload.extend_from_slice(&crc_input);
 
     Ok(payload)

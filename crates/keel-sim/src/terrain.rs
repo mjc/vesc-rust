@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use vescpkg_rs_units::mechanics::{Angle, Curvature, Distance};
+use vesc_units::mechanics::{Angle, Curvature, Distance};
 
 #[cfg(test)]
 mod tests;

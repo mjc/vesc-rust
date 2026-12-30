@@ -553,10 +553,11 @@ dependencies = [
  "pin-init",
  "proptest",
  "refloat-protocol",
+ "vesc-math",
  "vesc-protocol",
+ "vesc-units",
  "vescpkg-build-support",
  "vescpkg-rs",
- "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -564,15 +565,6 @@ name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
-
-[[package]]
-name = "fugit"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60ee0e9ed8a394868ee05cde8705cbd8dbfc95f88e14a57134323e799bd3912a"
-dependencies = [
- "gcd",
-]
 
 [[package]]
 name = "futures"
@@ -667,12 +659,6 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
-
-[[package]]
-name = "gcd"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d758ba1b47b00caf47f24925c0074ecb20d6dfcffe7f6d53395c0465674841a"
 
 [[package]]
 name = "getrandom"
@@ -819,13 +805,13 @@ dependencies = [
 name = "keel"
 version = "0.1.0"
 dependencies = [
- "cargo-vescpkg",
  "flate2",
  "keel-core",
  "keel-protocol",
  "keel-sim",
  "proptest",
  "refloat-protocol",
+ "vesc-math",
  "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
@@ -837,7 +823,8 @@ version = "0.1.0"
 dependencies = [
  "keel-protocol",
  "proptest",
- "vescpkg-rs-units",
+ "vesc-math",
+ "vesc-units",
 ]
 
 [[package]]
@@ -855,7 +842,7 @@ dependencies = [
  "keel-core",
  "keel-trace",
  "proptest",
- "vescpkg-rs-units",
+ "vesc-units",
 ]
 
 [[package]]
@@ -959,17 +946,6 @@ dependencies = [
  "bitflags 1.3.2",
  "cfg-if",
  "libc",
-]
-
-[[package]]
-name = "no-panic"
-version = "0.1.38"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c47cd32132b920a84d97376dec83eb181c4f7893c7fbb426a6fd3fa0589e93d"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.12",
 ]
 
 [[package]]
@@ -1222,7 +1198,9 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.13.3",
  "proptest",
+ "vesc-math",
  "vesc-protocol",
+ "vesc-units",
 ]
 
 [[package]]
@@ -1685,38 +1663,61 @@ dependencies = [
 ]
 
 [[package]]
-name = "vesc-example-alloc-smoke"
+name = "vesc-example-alloc"
 version = "0.1.0"
 dependencies = [
- "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
 ]
 
 [[package]]
-name = "vesc-example-control-loop-smoke"
+name = "vesc-example-cortex-m0"
 version = "0.1.0"
 dependencies = [
+ "refloat-protocol",
+ "vesc-math",
  "vesc-protocol",
+ "vesc-units",
+]
+
+[[package]]
+name = "vesc-example-echo"
+version = "0.1.0"
+dependencies = [
  "vescpkg-build-support",
  "vescpkg-rs",
 ]
 
 [[package]]
-name = "vesc-example-loopback"
+name = "vesc-example-hardware"
 version = "0.1.0"
 dependencies = [
- "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
+]
+
+[[package]]
+name = "vesc-example-worker"
+version = "0.1.0"
+dependencies = [
+ "vescpkg-build-support",
+ "vescpkg-rs",
+]
+
+[[package]]
+name = "vesc-math"
+version = "0.1.0"
+dependencies = [
+ "libm",
 ]
 
 [[package]]
 name = "vesc-protocol"
 version = "0.1.0"
 dependencies = [
- "no-panic",
  "proptest",
+ "vesc-math",
+ "vesc-units",
  "vescpkg-derive",
 ]
 
@@ -1751,6 +1752,14 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "vesc-units"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "vesc-math",
 ]
 
 [[package]]
@@ -1805,8 +1814,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "vesc-protocol",
+ "vesc-units",
  "vescpkg-client",
- "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1819,10 +1828,11 @@ dependencies = [
  "pin-init",
  "proptest",
  "rstest",
+ "vesc-math",
  "vesc-protocol",
+ "vesc-units",
  "vescpkg-derive",
  "vescpkg-rs-sys",
- "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1834,15 +1844,6 @@ dependencies = [
  "proptest",
  "quote",
  "syn 3.0.12",
-]
-
-[[package]]
-name = "vescpkg-rs-units"
-version = "0.1.0"
-dependencies = [
- "fugit",
- "libm",
- "proptest",
 ]
 
 [[package]]

@@ -10,8 +10,10 @@ description = "Allocation-free no_std Refloat VESC package wire protocol types a
 workspace = true
 
 [dependencies]
-bitflags = { version = "2.13.2", default-features = false }
+bitflags = { version = "2.13.3", default-features = false }
+vesc-math = { path = "../vesc-math", default-features = false }
 vesc-protocol = { path = "../vesc-protocol", default-features = false }
+vesc-units = { path = "../vesc-units", default-features = false }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true

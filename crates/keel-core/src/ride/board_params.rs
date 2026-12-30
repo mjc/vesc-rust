@@ -1,7 +1,7 @@
 //! Board and rider physical parameters and equilibrium mode configuration.
 
 pub use keel_protocol::EquilibriumMode;
-use vescpkg_rs_units::{Current, Distance, Speed};
+use vesc_units::{Current, Distance, Speed};
 
 /// Assumed loaded radius in metres for the Pint fixture.
 pub const RADIUS: f32 = 0.1325;

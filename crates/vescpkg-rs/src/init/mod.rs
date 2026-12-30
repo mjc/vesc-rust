@@ -918,9 +918,7 @@ fn register_package_callbacks<P: VescPackage>(
         };
         // SAFETY: `VESC_IF` is live during startup and callbacks remain valid until stop.
         unsafe {
-            crate::bindings::CustomConfigBindings::register_custom_config_callbacks(
-                &bindings, get, set, xml,
-            );
+            crate::bindings::CustomConfigBindings::register_custom_config(&bindings, get, set, xml);
         }
         #[cfg(all(feature = "test-support", not(test)))]
         crate::test_ffi::register_custom_config_len(len);
@@ -959,9 +957,7 @@ fn register_package_callbacks<P: VescPackage>(
         };
         // SAFETY: `VESC_IF` is live during startup and callback remains valid until stop.
         unsafe {
-            crate::bindings::ImuReadCallbackBindings::set_imu_read_callback_handler(
-                &bindings, callback,
-            );
+            crate::bindings::ImuReadCallbackBindings::set_imu_read_callback(&bindings, callback);
         }
         registered.imu = true;
     }

@@ -12,12 +12,12 @@ use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyMode,
     FloatOutBoyRunState,
 };
-use vescpkg_rs::{AppDataReply, MotorTelemetry};
+use vescpkg_rs::{AppDataReply, FirmwareMotorTelemetry};
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use refloat_protocol::{
-    LCM_POLL_APP_HEADER, LcmGetBattery, LcmPollTelemetry, LightsStatus, MAX_LCM_NAME_LENGTH,
-    MAX_LCM_PAYLOAD_LENGTH, encode_lcm_get_battery_app_data,
+    LCM_POLL_APP_HEADER, LcmDeviceInfo, LcmGetBattery, LcmPollTelemetry, LightsStatus,
+    MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH,
 };
 use vesc_protocol::buffer::saturating_round_f32_to_i16;
 
@@ -138,13 +138,6 @@ fn brightness_from_ratio_clamped(ratio: f32) -> u8 {
     crate::protocol::saturating_trunc_f32_to_u8((ratio * 100.0).clamp(0.0, 100.0)).min(100)
 }
 
-fn nul_terminated_prefix(bytes: &[u8]) -> &[u8] {
-    bytes
-        .split_inclusive(|byte| *byte == 0)
-        .next()
-        .unwrap_or_default()
-}
-
 fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
     // The ARM build retains a panic path for variable-length copy_from_slice.
     for (slot, &byte) in dst.iter_mut().zip(src) {
@@ -224,7 +217,7 @@ impl LcmState {
         }
 
         self.name.fill(0);
-        let payload = nul_terminated_prefix(payload);
+        let payload = LcmDeviceInfo::decode(payload).name_bytes;
         if let Some(dst) = self.name.get_mut(..MAX_LCM_NAME_LENGTH - 1) {
             let _ = copy_prefix(dst, payload);
         }
@@ -236,7 +229,7 @@ impl LcmState {
         lights_off_when_lifted: bool,
         ride: &crate::package::RideData,
         payload: &[u8],
-        telemetry: &impl MotorTelemetry,
+        telemetry: FirmwareMotorTelemetry,
         reply: &mut AppDataReply<'_>,
     ) -> bool {
         if !external_leds_enabled {
@@ -308,7 +301,6 @@ impl LcmState {
         let [b0, b1, b2, extra @ ..] = payload else {
             return;
         };
-
         self.brightness = [*b0, *b1, *b2].map(|value| value.min(100));
         self.payload_len = u8::try_from(copy_prefix(&mut self.payload, extra)).unwrap_or(0);
     }
@@ -385,7 +377,7 @@ pub(in crate::package) fn encode_device_info_reply(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn battery(
     shared: &FloatOutBoyShared,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
     let message = if shared.runtime_flags().external_leds_enabled() {
@@ -394,7 +386,7 @@ pub(in crate::package) fn battery(
         LcmGetBattery::Disabled
     };
     let mut bytes = [0u8; 6];
-    let Ok(len) = encode_lcm_get_battery_app_data(message, &mut bytes) else {
+    let Ok(len) = message.encode_app_data(&mut bytes) else {
         return false;
     };
     reply.write_bytes(bytes.get(..len).unwrap_or(&[])).is_ok()

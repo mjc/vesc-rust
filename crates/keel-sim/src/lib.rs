@@ -29,4 +29,28 @@ pub use timing::{
     CurrentAuthority, Delivered, Drive, FiniteCurrent, MotorLag, Reading, Sensor, TimingError,
 };
 pub use vehicle::{BoardMechanics, GRAVITY, Plant, RiderMechanics, VehicleError};
-pub use vescpkg_rs_units::mechanics as units;
+pub use vesc_units::mechanics as units;
+
+pub(crate) fn require_positive<E>(value: f64, error: E) -> Result<(), E> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+pub(crate) fn require_non_negative<E>(value: f64, error: E) -> Result<(), E> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+pub(crate) fn require_finite<E>(value: f64, error: E) -> Result<(), E> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}

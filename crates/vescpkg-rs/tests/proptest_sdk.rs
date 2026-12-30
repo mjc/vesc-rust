@@ -4,17 +4,16 @@
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 use proptest::prelude::*;
 use std::collections::VecDeque;
+use vesc_units::numeric::{WrappedAngleMotion, ema_alpha, ema_alpha_elapsed};
 use vescpkg_rs::{
     Angle, AngularVelocity, BeginRead, BeginWrite, BmsSample, BmsTemperature, DataRecorder,
     DataRecorderFlags, DataRecorderProtocol, DataRecorderReply, DecimatedRecordRing,
     DeferredPersistence, FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier, FixedRecordRing,
     Frequency, HapticBeatDuration, HapticPlayback, HapticPulsePattern, HapticPulsePlayer,
     HapticStrengthCurve, HapticStrengthCurveError, Ratio, ReadToken, SampleRate, SampleRateTracker,
-    SampleRateTrackingPolicy, SampleRateTrackingPolicyError, SmoothSetpoint, SmoothSetpointConfig,
-    SmoothSetpointDirection, SmoothSetpointMultiplier, Speed, SystemInstant, VescSeconds,
+    SampleRateTrackingPolicy, SampleRateTrackingPolicyError, Speed, SystemInstant, VescSeconds,
     WriteOutcome, haptic_strength_scale,
 };
-use vescpkg_rs_units::numeric::{WrappedAngleMotion, ema_alpha, ema_alpha_elapsed};
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, .. ProptestConfig::default() })]
@@ -235,7 +234,7 @@ proptest! {
     }
 
     #[test]
-    fn ema_alpha_and_smooth_setpoint_stay_finite_and_bounded(
+    fn ema_alpha_and_filtered_slew_stay_finite_and_bounded(
         cutoff in maybe_bad_f32(),
         rate in maybe_bad_f32(),
         elapsed in maybe_bad_f32(),
@@ -261,31 +260,30 @@ proptest! {
             prop_assert_eq!(elapsed_alpha.to_bits(), 0.0_f32.to_bits());
         }
 
-        let mut setpoint = SmoothSetpoint::default();
-        let config = SmoothSetpointConfig::symmetric(
-            VescSeconds::from_seconds(tc_target),
-            VescSeconds::from_seconds(tc_on),
-            VescSeconds::from_seconds(tc_off),
-            VescSeconds::from_seconds(tc_winddown),
-            AngularVelocity::from_degrees_per_second(on_speed),
-            AngularVelocity::from_degrees_per_second(off_speed),
-        );
+        let mut setpoint = FilteredSlew::default();
+        let config = FilteredSlewConfig {
+            time_constant: VescSeconds::from_seconds(tc_target),
+            engaging_time_constant: VescSeconds::from_seconds(tc_on),
+            disengaging_time_constant: VescSeconds::from_seconds(tc_off),
+            winddown_time_constant: VescSeconds::from_seconds(tc_winddown),
+        };
         setpoint.configure(config, SampleRate::from_hertz(rate));
 
         let speed_cap = on_speed.max(off_speed);
-        for (target_deg, forward, mult_raw, dt_s, wind_down) in steps {
+        for (target_deg, use_on_speed, mult_raw, dt_s, wind_down) in steps {
             let before = setpoint.value().as_degrees();
+            let multiplier = FilteredSlewMultiplier::from_factor(mult_raw)
+                .unwrap_or(FilteredSlewMultiplier::ONE);
             if wind_down {
-                setpoint.wind_down();
+                setpoint.wind_down(multiplier);
                 let after = setpoint.value().as_degrees();
                 prop_assert!(after.is_finite());
                 prop_assert!(after.abs() <= before.abs() + 1.0e-5);
             } else {
-                let multiplier = SmoothSetpointMultiplier::from_factor(mult_raw)
-                    .unwrap_or(SmoothSetpointMultiplier::ONE);
+                let speed = if use_on_speed { on_speed } else { off_speed };
                 setpoint.update(
                     Angle::from_degrees(target_deg),
-                    SmoothSetpointDirection::from_forward(forward),
+                    AngularVelocity::from_degrees_per_second(speed),
                     multiplier,
                     VescSeconds::from_seconds(dt_s),
                 );

@@ -12,7 +12,7 @@ pub(crate) fn board(run: FloatOutBoyRunState, mode: FloatOutBoyMode) -> FloatOut
 }
 
 pub(super) fn tick(state: &mut FloatOutBoyPackageState, fw: &FirmwareTest, at: u32) {
-    state.refresh_runtime_state(&fw.telemetry(), &fw.imu(), SystemInstant::from_ticks(at));
+    state.refresh_runtime_state(fw.telemetry(), &fw.imu(), SystemInstant::from_ticks(at));
 }
 
 pub(crate) fn sample_all_data_payloads() -> RideData {
@@ -197,7 +197,7 @@ pub(super) fn run_stationary_imu_tick(state: &mut FloatOutBoyPackageState, pitch
 /// telemetry and clock closures, returning `(handled, staged_reply_bytes)`.
 pub(crate) fn dispatch_with_telemetry(
     state: &mut FloatOutBoyPackageState,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     now: &mut impl FnMut() -> SystemInstant,
     packet: &[u8],
 ) -> (bool, Option<std::vec::Vec<u8>>) {
@@ -215,7 +215,7 @@ pub(crate) fn dispatch_with_telemetry(
         &mut super::callbacks::AppDataDispatch {
             fw,
             io: &mut effects,
-            telemetry,
+            telemetry: &telemetry,
             now,
         },
         &mut reply,
@@ -244,7 +244,7 @@ pub(crate) fn send(
 ) -> bool {
     dispatch_with_telemetry(
         state,
-        &fw.telemetry(),
+        fw.telemetry(),
         &mut || SystemInstant::from_ticks(at),
         packet,
     )
@@ -253,7 +253,7 @@ pub(crate) fn send(
 
 pub(crate) fn send_app_data_reply(
     state: &mut FloatOutBoyPackageState,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     now: SystemInstant,
     packet: &[u8],
 ) -> (bool, std::vec::Vec<u8>) {
@@ -406,7 +406,7 @@ impl FloatOutBoyPackageTestExt for TestPackage<crate::FloatOutBoyPackage> {
 }
 
 pub(super) fn output_alpha() -> f32 {
-    vescpkg_rs_units::numeric::ema_alpha(
+    vesc_units::numeric::ema_alpha(
         vescpkg_rs::Frequency::from_hertz(25.0),
         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
     )
@@ -459,4 +459,4 @@ pub(crate) fn strip_of(
     }
 }
 
-use vescpkg_rs_units::math::{cos, sin};
+use vesc_math::{cos, sin};

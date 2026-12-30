@@ -139,29 +139,6 @@ fn json_value(discovery: &Discovery) -> serde_json::Value {
     })
 }
 
-/// Forward an unknown dashed command to its namespace companion.
-pub(super) fn run_legacy(command: &OsStr, args: &[OsString]) -> ExitCode {
-    let Some(command) = command.to_str() else {
-        eprintln!("cargo vescpkg: companion command must be valid UTF-8");
-        return ExitCode::FAILURE;
-    };
-    if valid_namespace(command) {
-        return run(OsStr::new(command), args);
-    }
-    let Some((namespace, subcommand)) = command.split_once('-') else {
-        eprintln!("cargo vescpkg: not a valid companion namespace or dashed command");
-        return ExitCode::FAILURE;
-    };
-    if !valid_namespace(namespace) || subcommand.is_empty() || subcommand.starts_with('-') {
-        eprintln!("cargo vescpkg: not a valid companion namespace or dashed command");
-        return ExitCode::FAILURE;
-    }
-    let mut forwarded = Vec::with_capacity(args.len() + 1);
-    forwarded.push(OsString::from(subcommand));
-    forwarded.extend_from_slice(args);
-    run(OsStr::new(namespace), &forwarded)
-}
-
 /// Try to run an external companion for a validated namespace.
 pub(super) fn run(name: &OsStr, args: &[OsString]) -> ExitCode {
     let Some(name) = name.to_str().filter(|name| valid_namespace(name)) else {

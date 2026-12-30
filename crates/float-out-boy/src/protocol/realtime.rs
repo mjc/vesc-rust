@@ -8,7 +8,7 @@ use super::{
     FloatOutBoyFootpadState, FloatOutBoyRideState, FloatOutBoyRunState as RunState,
 };
 use crate::package::RideData;
-use vescpkg_rs::protocol_buffer::{BeWriter, CursorError, flag_if};
+use vesc_protocol::buffer::{BeWriter, CursorError, flag_if};
 use vescpkg_rs::{
     Angle, BatteryCurrent, DirectionalMotorCurrent, FirmwareFaultWireCode, MosfetTemperature,
     MotorCurrent, MotorTemperature, SampleRate, SignedRatio, SystemInstant, VescSeconds,

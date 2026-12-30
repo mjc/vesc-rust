@@ -7,9 +7,9 @@ use crate::leds::FloatOutBoyLedMode;
 #[cfg(test)]
 use refloat_protocol::INFO_V2_BODY_LEN;
 use refloat_protocol::{Capabilities, info::INFO_STRING_LEN};
+use vesc_protocol::buffer::{BeWriter, CursorError};
 use vescpkg_rs::SYSTEM_TICK_RATE_HZ;
 use vescpkg_rs::VescMessage;
-use vescpkg_rs::protocol_buffer::{BeWriter, CursorError};
 
 #[derive(VescMessage)]
 #[vesc_message(prefix = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand::Info.id()])]

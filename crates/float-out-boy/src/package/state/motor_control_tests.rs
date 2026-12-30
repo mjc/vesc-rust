@@ -21,7 +21,7 @@ fn supplied_current_applies_directly_and_none_uses_idle_brake_fallback() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
 
     assert!(state.apply_motor_control(
-        &bindings,
+        bindings,
         FloatOutBoyRunState::Running,
         SystemInstant::from_ticks(0),
         Some(MotorCurrent::new(Current::from_amps(6.25))),
@@ -37,7 +37,7 @@ fn supplied_current_applies_directly_and_none_uses_idle_brake_fallback() {
     assert_f32_eq!(motor.commanded_current().current().as_amps(), 6.25);
     assert_eq!(motor.current_command_count(), 1);
     assert!(state.apply_motor_control(
-        &bindings,
+        bindings,
         FloatOutBoyRunState::Ready,
         SystemInstant::from_ticks(0),
         None,
@@ -79,7 +79,7 @@ fn unified_remote_move_drives_the_ready_motor_path_through_typed_torque() {
         imu_sample,
         Angle::ZERO,
         Angle::ZERO,
-        &firmware.motor(),
+        firmware.motor(),
         SystemInstant::from_ticks(30_021),
     );
     let expected_current = 6.01 / state.motor_torque_constant().as_newton_meters_per_amp();
@@ -114,7 +114,7 @@ fn ready_remote_move_never_interleaves_braking_at_asymmetric_imu_and_main_rates(
         FloatOutBoyFootpadState::None,
     ));
     let mut state = FloatOutBoyPackageState::new(payloads);
-    state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
+    state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
     state.initialize_time_epochs(SystemInstant::from_ticks(1));
 
     // Send a READY remote move command at 30_001 ticks (past 2 s disengage grace).
@@ -140,7 +140,7 @@ fn ready_remote_move_never_interleaves_braking_at_asymmetric_imu_and_main_rates(
             imu_sample,
             Angle::ZERO,
             Angle::ZERO,
-            &firmware.motor(),
+            firmware.motor(),
             now,
         );
         assert!(
@@ -158,18 +158,18 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
         FloatOutBoyMode::Normal,
     ));
 
-    state.refresh_motor_runtime_state(&firmware.telemetry());
+    state.refresh_motor_runtime_state(firmware.telemetry());
     assert!(state.apply_motor_control(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Ready,
         SystemInstant::from_ticks(0),
         None,
     ));
 
     let firmware = firmware.with_motor_erpm(50.0);
-    state.refresh_motor_runtime_state(&firmware.telemetry());
+    state.refresh_motor_runtime_state(firmware.telemetry());
     assert!(state.apply_motor_control(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Ready,
         SystemInstant::from_ticks(10_001),
         None,
@@ -184,9 +184,9 @@ fn idle_motor_control_uses_smoothed_erpm_for_one_sample_spike_like_refloat() {
 
     // 200 ERPM telemetry smooths above 10 ERPM and refreshes the timer to hold parking duty.
     let firmware = firmware.with_motor_erpm(200.0);
-    state.refresh_motor_runtime_state(&firmware.telemetry());
+    state.refresh_motor_runtime_state(firmware.telemetry());
     assert!(state.apply_motor_control(
-        &firmware.motor(),
+        firmware.motor(),
         FloatOutBoyRunState::Ready,
         SystemInstant::from_ticks(10_021),
         None,

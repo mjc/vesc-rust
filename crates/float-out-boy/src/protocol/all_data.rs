@@ -9,7 +9,7 @@ use super::{
     saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, truncating_u64_to_u32,
 };
 use crate::package::RideData;
-use vescpkg_rs::protocol_buffer::{BeWriter, CursorError};
+use vesc_protocol::buffer::{BeWriter, CursorError};
 use vescpkg_rs::{
     AmpHoursCharged, AmpHoursDischarged, BatteryLevel, FirmwareFaultWireCode, MotorCurrent,
     OdometerMeters, Temperature, TripDistance, VescMessage, WattHoursCharged, WattHoursDischarged,

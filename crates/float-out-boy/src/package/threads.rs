@@ -20,9 +20,9 @@ use crate::leds::{
 use crate::protocol::FloatOutBoyRunState;
 use core::time::Duration;
 use vescpkg_rs::{
-    AdcVoltage, AnalogPin, ConsumerPerm, DigitalPin, Firmware, FirmwareEffects, FirmwareThreads,
-    FixedRateLoopTiming, MotorTelemetry, OdometerMeters, SampleRate, SystemInstant, ThreadPriority,
-    VescSeconds,
+    AdcVoltage, AnalogPin, ConsumerPerm, DigitalPin, Firmware, FirmwareEffects,
+    FirmwareMotorTelemetry, FirmwareThreads, FixedRateLoopTiming, OdometerMeters, SampleRate,
+    SystemInstant, ThreadPriority, VescSeconds,
 };
 
 /// Zero-sized capability tag for the `Aux` -> `Main` event queue producer.
@@ -124,7 +124,7 @@ pub(crate) fn prepare_float_out_boy_aux_thread_tick(
 /// (third_party/float-out-boy/src/main.c:2455-2459).
 fn initialize_float_out_boy_runtime_state(
     state: &mut FloatOutBoyPackageState,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     settings: vescpkg_rs::FirmwareSettings,
     orientation: vescpkg_rs::ImuOrientation,
 ) {
@@ -151,7 +151,7 @@ pub(crate) fn spawn_float_out_boy_threads(
     let _ = shared
         .main_state
         .with_mut(&mut tokens.main_seed.main_state, |state| {
-            initialize_float_out_boy_runtime_state(state, &telemetry, settings, orientation);
+            initialize_float_out_boy_runtime_state(state, telemetry, settings, orientation);
             shared.publish_pre_worker_snapshots(state, &mut tokens.main_seed.tx);
         });
     ctx.spawn_worker::<FloatOutBoyMainWorker, MAIN_WORKER_WORKING_AREA_BYTES>(
@@ -420,7 +420,7 @@ pub(super) fn prepare_main_thread_state_tick(
     let (restore_kind, audio, recorder_trigger) = state.refresh_main_loop_runtime_state_elapsed(
         sample,
         &firmware.imu(),
-        &firmware.motor(),
+        firmware.motor(),
         system_time_ticks,
     );
     if let Some(kind) = restore_kind {
@@ -517,7 +517,7 @@ impl FloatOutBoyMainWorker {
         };
         let sample = super::state::MainSample {
             footpads,
-            telemetry: snapshot_motor_runtime(&firmware.telemetry()),
+            telemetry: snapshot_motor_runtime(firmware.telemetry()),
             elapsed,
         };
 
@@ -852,7 +852,7 @@ impl FloatOutBoyAuxWorker {
         let telemetry = firmware.telemetry();
         let outcome = self
             .internal_leds
-            .run_step(&snapshot, &telemetry, current_time, |_| {});
+            .run_step(&snapshot, telemetry, current_time, |_| {});
         if snapshot.needs_publication(&outcome)
             && self.push_event(
                 shared,
@@ -871,7 +871,7 @@ impl FloatOutBoyAuxWorker {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn housekeeping(&mut self, shared: &FloatOutBoyShared, firmware: Firmware, now: SystemInstant) {
         if aux_motor_config_refresh_due(self.last_motor_config_refresh, now) {
-            let config = snapshot_motor_config(&firmware.telemetry(), firmware.settings());
+            let config = snapshot_motor_config(firmware.telemetry(), firmware.settings());
             if self.push_event(shared, AuxEvent::MotorConfig(config)) {
                 self.last_motor_config_refresh = now;
             }

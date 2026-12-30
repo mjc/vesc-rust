@@ -496,7 +496,7 @@ fn refloat_recording_advertises_and_delivers_latency_at_every_page_offset() {
             assert_eq!(record[..4], u32::from(tick).to_be_bytes());
             assert_eq!(
                 record[9..11],
-                vescpkg_rs::protocol_buffer::float16_auto_bits(f32::from(tick)).to_be_bytes()
+                vesc_protocol::buffer::float16_auto_bits(f32::from(tick)).to_be_bytes()
             );
         }
     }

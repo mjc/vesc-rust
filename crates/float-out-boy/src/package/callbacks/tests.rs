@@ -421,7 +421,7 @@ fn app_data_callback_encodes_alerts_list() {
     ));
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     state.refresh_runtime_state(
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(42),
     );

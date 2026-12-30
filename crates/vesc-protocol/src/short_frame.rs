@@ -37,13 +37,7 @@ pub const fn seal_short_frame(frame: &mut [u8]) -> bool {
     if body.is_empty() || body.len() > 255 {
         return false;
     }
-    // `body.len()`` is checked in `1..=255` above.
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "body.len() is explicitly bounded to 1..=255"
-    )]
-    let body_len = body.len() as u8;
+    let body_len = body.len().to_le_bytes()[0];
     *start = SHORT_FRAME_START;
     *len_slot = body_len;
     let [hi, lo] = crc16(body).to_be_bytes();
@@ -51,6 +45,48 @@ pub const fn seal_short_frame(frame: &mut [u8]) -> bool {
     *crc_lo = lo;
     *end = SHORT_FRAME_END;
     true
+}
+
+/// Write a sealed short VESC frame for `payload` into the prefix of `out`.
+///
+/// Returns `Some(frame_len)` on success, or `None` when `payload.len()` is
+/// outside `1..=255` or `out` is shorter than `payload.len() + SHORT_FRAME_OVERHEAD`.
+#[must_use]
+pub const fn write_short_frame(payload: &[u8], out: &mut [u8]) -> Option<usize> {
+    if payload.is_empty() || payload.len() > 255 {
+        return None;
+    }
+    let Some(frame_len) = payload.len().checked_add(SHORT_FRAME_OVERHEAD) else {
+        return None;
+    };
+    let Some((frame, _)) = out.split_at_mut_checked(frame_len) else {
+        return None;
+    };
+    let Some((_, rest)) = frame.split_at_mut_checked(2) else {
+        return None;
+    };
+    let Some((body, _)) = rest.split_at_mut_checked(payload.len()) else {
+        return None;
+    };
+    body.copy_from_slice(payload);
+    if seal_short_frame(frame) {
+        Some(frame_len)
+    } else {
+        None
+    }
+}
+
+/// Encode `payload` into an exact-size sealed short VESC frame `[u8; N]`.
+///
+/// Returns `None` when `payload.len()` is outside `1..=255` or
+/// `N != payload.len() + SHORT_FRAME_OVERHEAD`.
+#[must_use]
+pub const fn encode_short_frame<const N: usize>(payload: &[u8]) -> Option<[u8; N]> {
+    let mut frame = [0_u8; N];
+    match write_short_frame(payload, &mut frame) {
+        Some(written) if written == N => Some(frame),
+        _ => None,
+    }
 }
 
 /// Validate a complete short VESC frame and borrow its payload slice.
@@ -256,5 +292,26 @@ mod tests {
             assert_eq!(dec.push(b), Ok(None));
         }
         assert_eq!(dec.push(corrupt[7]), Err(ShortFrameError::InvalidFrame));
+    }
+
+    #[test]
+    fn write_and_encode_short_frame_round_trip_and_reject_bad_sizes() {
+        const ENCODED: Option<[u8; 8]> = super::encode_short_frame::<8>(&[36, 101, 24]);
+        let frame = ENCODED.expect("exact size encodes in const context");
+        assert_eq!(frame[0], SHORT_FRAME_START);
+        assert_eq!(frame[1], 3);
+        assert_eq!(frame[7], SHORT_FRAME_END);
+        assert_eq!(parse_short_frame(&frame), Some(&[36, 101, 24][..]));
+
+        let mut buf = [0xaa_u8; 10];
+        assert_eq!(super::write_short_frame(&[36, 101, 24], &mut buf), Some(8));
+        assert_eq!(&buf[..8], &frame);
+        assert_eq!(&buf[8..], &[0xaa, 0xaa]);
+
+        assert_eq!(super::encode_short_frame::<7>(&[36, 101, 24]), None);
+        assert_eq!(super::encode_short_frame::<9>(&[36, 101, 24]), None);
+        assert_eq!(super::encode_short_frame::<5>(&[]), None);
+        assert_eq!(super::write_short_frame(&[], &mut buf), None);
+        assert_eq!(super::write_short_frame(&[0; 256], &mut [0; 261]), None);
     }
 }

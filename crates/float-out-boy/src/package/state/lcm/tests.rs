@@ -68,7 +68,7 @@ fn dispatch(
 ) -> Vec<u8> {
     let (handled, response) = send_app_data_reply(
         state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         vescpkg_rs::SystemInstant::from_ticks(0),
         packet,
     );
@@ -159,7 +159,7 @@ fn lcm_dispatch_recognizes_exactly_its_six_refloat_commands() {
         }
         let (handled, reply) = capture(
             &mut state,
-            &firmware.telemetry(),
+            firmware.telemetry(),
             &mut || vescpkg_rs::SystemInstant::from_ticks(0),
             &[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command_id],
         );
@@ -408,7 +408,7 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
     let now = vescpkg_rs::SystemInstant::from_ticks(10_000);
     state.start_internal_led_confirmation(now);
     let snapshot = state.take_internal_led_step(&owner, now);
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0, |_| {});
     state.finish_internal_led_step(outcome);
     let headlights = owner.config_for_test().unwrap().headlights_on;
 
@@ -428,7 +428,7 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
 
     let snapshot =
         state.take_internal_led_step(&owner, vescpkg_rs::SystemInstant::from_ticks(10_333));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0333, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0333, |_| {});
     state.finish_internal_led_step(outcome);
     assert_ne!(owner.config_for_test().unwrap().headlights_on, headlights);
     assert_eq!(owner.confirmation_start_for_test(), Some(1.0));
@@ -518,7 +518,7 @@ fn refloat_reserved_lcm_debug_command_remains_undispatched() {
     let mut state = external_state();
     let (handled, reply) = capture(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &mut || vescpkg_rs::SystemInstant::from_ticks(0),
         &[101, FloatOutBoyAppDataCommand::LcmDebug.id()],
     );
@@ -589,7 +589,7 @@ fn battery_reads_published_led_mode_while_state_is_locked() {
     let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
     let mut reply = AppDataReply::new_for_test(&mut response);
 
-    let handled = shared.with_state(|_| super::battery(&shared, &firmware.telemetry(), &mut reply));
+    let handled = shared.with_state(|_| super::battery(&shared, firmware.telemetry(), &mut reply));
 
     assert!(handled);
     let bytes = reply.staged_bytes().unwrap_or_default();
@@ -740,7 +740,7 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
         false,
         &ride,
         b"SKIP\0",
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &mut reply
     ));
     assert_eq!(reply.staged_bytes(), Some(&[101, 24][..]));
@@ -752,7 +752,7 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
         false,
         &ride,
         b"LCM\0EXTRA",
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &mut reply,
     ));
     let first = reply.staged_bytes().expect("first poll reply");
@@ -760,7 +760,7 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
     assert_eq!(&first[11..], &[90, 80, 100, 0xde, 0xad]);
 
     let mut reply = AppDataReply::new_for_test(&mut response);
-    assert!(lcm.encode_poll_reply(true, false, &ride, &[], &firmware.telemetry(), &mut reply));
+    assert!(lcm.encode_poll_reply(true, false, &ride, &[], firmware.telemetry(), &mut reply));
     let second = reply.staged_bytes().expect("second poll reply");
     assert_eq!(&second[11..], &[90, 80, 100]);
 

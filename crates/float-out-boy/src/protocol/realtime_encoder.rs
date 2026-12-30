@@ -6,9 +6,9 @@ use super::{
     FloatOutBoyRunState, realtime_value,
 };
 use crate::package::RideData;
+use vesc_protocol::buffer::{BeWriter, CursorError};
 use vescpkg_rs::SignedRatio;
 use vescpkg_rs::VescMessage;
-use vescpkg_rs::protocol_buffer::{BeWriter, CursorError};
 
 #[derive(VescMessage)]
 #[vesc_message(prefix = [

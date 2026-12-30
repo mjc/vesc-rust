@@ -19,10 +19,9 @@ fn selected_args() -> BuildArgs {
 }
 
 #[test]
-fn build_deploy_control_loop_deploy_and_size_report_share_the_build_selection() {
+fn build_deploy_and_size_report_share_the_build_selection() {
     let build = PackageBuildPlan::from_build_args(selected_args());
     let deploy = PackageBuildPlan::from_build_args(selected_args());
-    let control_loop_deploy = PackageBuildPlan::from_build_args(selected_args());
     let Command::SizeReport(args) = super::super::parse_args([
         "cargo-vescpkg",
         "size-report",
@@ -69,7 +68,6 @@ fn build_deploy_control_loop_deploy_and_size_report_share_the_build_selection() 
     );
 
     assert_eq!(build, deploy);
-    assert_eq!(build, control_loop_deploy);
     assert_eq!(build, size_report);
     assert_eq!(
         build.cargo_options().expect("Cargo build plan").compression,

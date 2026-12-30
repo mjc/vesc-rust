@@ -120,3 +120,28 @@ fn uart_session_implements_embedded_io_read_and_write() {
     assert_eq!(buf, [b'A'; 3]);
     assert_eq!(Read::read(&mut session, &mut []).unwrap(), 0);
 }
+
+#[test]
+fn uart_read_nonblocking_drains_available_bytes_and_probes_empty_buffer() {
+    let firmware = FirmwareTest::new();
+    let baud = BaudRate::try_new(115_200).unwrap();
+    let mut session = firmware
+        .uart()
+        .take_over(baud, UartDuplexMode::FullDuplex)
+        .expect("UART session");
+
+    let mut buf = [0_u8; 4];
+    assert_eq!(session.read_nonblocking(&mut buf).unwrap(), 4);
+    assert_eq!(buf, [b'A'; 4]);
+    assert_eq!(session.read_nonblocking(&mut []).unwrap(), 0);
+
+    firmware.set_uart_available(false);
+    assert!(matches!(
+        session.read_nonblocking(&mut []),
+        Err(vescpkg_rs::UartError::Unavailable)
+    ));
+    assert!(matches!(
+        session.read_nonblocking(&mut buf),
+        Err(vescpkg_rs::UartError::Unavailable)
+    ));
+}

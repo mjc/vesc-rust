@@ -14,7 +14,7 @@ fn ready_payloads() -> RideData {
 }
 
 fn handle_packet(mut payloads: RideData, bytes: &[u8]) -> Option<RideData> {
-    let (command, payload) = vescpkg_rs::protocol_app_data::parse_app_data_command::<
+    let (command, payload) = vesc_protocol::app_data::parse_app_data_command::<
         FloatOutBoyAppDataCommand,
     >(bytes, FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)?;
     (command == FloatOutBoyAppDataCommand::ChargingState && handle_command(&mut payloads, payload))
@@ -109,9 +109,9 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
     assert!(send(&mut state, &telemetry, 10_000, &packet));
 
     state.refresh_main_loop_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
-        &telemetry.motor(),
+        telemetry.motor(),
         AdcVoltage::new(Voltage::from_volts(2.5)),
         AdcVoltage::new(Voltage::from_volts(2.5)),
         SystemInstant::from_ticks(60_000),
@@ -121,9 +121,9 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
 
     state.refresh_main_loop_runtime_state(
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
-        &telemetry.motor(),
+        telemetry.motor(),
         AdcVoltage::new(Voltage::from_volts(2.5)),
         AdcVoltage::new(Voltage::from_volts(2.5)),
         SystemInstant::from_ticks(60_001),
@@ -152,7 +152,7 @@ fn charging_packet_is_ignored_while_running() {
         0,
         123,
     ];
-    let (command, payload) = vescpkg_rs::protocol_app_data::parse_app_data_command::<
+    let (command, payload) = vesc_protocol::app_data::parse_app_data_command::<
         FloatOutBoyAppDataCommand,
     >(&packet, FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)
     .expect("charging packet should parse");

@@ -1,5 +1,5 @@
 use super::*;
-use vescpkg_rs_units::{Ratio, Resistance, Temperature, Voltage};
+use vesc_units::{Ratio, Resistance, Temperature, Voltage};
 
 fn envelope(raw: RawEnvelope) -> Envelope {
     Envelope::parse(raw).unwrap()

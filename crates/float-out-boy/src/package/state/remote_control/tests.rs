@@ -58,7 +58,7 @@ fn handle_packet(
     maximum_move_speed: Speed,
     bytes: &[u8],
 ) -> bool {
-    vescpkg_rs::protocol_app_data::parse_app_data_command::<FloatOutBoyAppDataCommand>(
+    vesc_protocol::app_data::parse_app_data_command::<FloatOutBoyAppDataCommand>(
         bytes,
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
     )
@@ -436,6 +436,38 @@ fn physical_move_uses_the_configured_strict_disengage_grace_boundary() {
     assert_eq!(
         remote_control.move_target,
         Some(Speed::from_kilometers_per_hour(7.0))
+    );
+}
+
+#[test]
+fn physical_move_preceding_disengage_epoch_keeps_move_grace_across_rollover() {
+    let config = remote_config(
+        Ratio::from_ratio_const(0.0),
+        false,
+        Speed::from_kilometers_per_hour(5.0),
+        VescSeconds::from_seconds(2.0),
+    );
+    for (now, disengage_epoch) in [(100, 105), (u32::MAX - 2, 5)] {
+        let mut remote_control = RemoteControlState::default();
+        remote_control.refresh_physical_input(
+            Some(physical_input(1.0)),
+            SystemInstant::from_ticks(now),
+            SystemInstant::from_ticks(disengage_epoch),
+            &config,
+        );
+        assert_eq!(remote_control.move_target, None);
+    }
+
+    let mut post_rollover = RemoteControlState::default();
+    post_rollover.refresh_physical_input(
+        Some(physical_input(1.0)),
+        SystemInstant::from_ticks(25_000),
+        SystemInstant::from_ticks(u32::MAX - 2),
+        &config,
+    );
+    assert_eq!(
+        post_rollover.move_target,
+        Some(Speed::from_kilometers_per_hour(5.0))
     );
 }
 

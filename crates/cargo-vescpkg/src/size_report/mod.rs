@@ -42,7 +42,7 @@ pub enum SymbolCategory {
     LoaderAndRuntimeShims,
     /// Thread trampolines and firmware callback entrypoints.
     ThreadAndCallbackEntries,
-    /// Other `vescpkg-rs`, `vescpkg-rs-units`, and `vesc-protocol` helpers.
+    /// Other `vescpkg-rs`, `vesc-units`, and `vesc-protocol` helpers.
     VescpkgHelpers,
     /// Remaining package application code and data.
     PackageApplication,

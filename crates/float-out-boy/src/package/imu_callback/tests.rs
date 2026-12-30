@@ -52,7 +52,7 @@ fn imu_read_handler_updates_float_out_boy_balance_filter() {
         ));
     });
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(5.0)));
-    state.refresh_motor_config_runtime_state(&telemetry.telemetry(), telemetry.settings());
+    state.refresh_motor_config_runtime_state(telemetry.telemetry(), telemetry.settings());
 
     assert!(run_in_package(&telemetry, &mut state, |package| {
         package.dispatch_imu_read(pitch_rate_imu_sample())
@@ -75,7 +75,7 @@ fn imu_callback_state_update_feeds_normal_balance_pitch_like_float_out_boy_loop(
     assert!(run_in_package(&telemetry, &mut state, |package| {
         package.dispatch_imu_read(pitch_rate_imu_sample())
     }));
-    state.refresh_runtime_state(&telemetry.telemetry(), &imu, SystemInstant::from_ticks(0));
+    state.refresh_runtime_state(telemetry.telemetry(), &imu, SystemInstant::from_ticks(0));
 
     // Upstream `imu_ref_callback` updates the balance filter at
     // `third_party/float-out-boy/src/main.c:760-765`; the main loop copies that
@@ -108,7 +108,7 @@ fn delayed_callback(start: u32, end: u32, ticks: u32) -> (FirmwareTest, FloatOut
         ));
     });
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(5.0)));
-    state.refresh_motor_config_runtime_state(&firmware.telemetry(), firmware.settings());
+    state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
     state.initialize_imu_timeout(SystemInstant::from_ticks(0));
 
     let clock = firmware.clock();
@@ -124,7 +124,7 @@ fn delayed_callback(start: u32, end: u32, ticks: u32) -> (FirmwareTest, FloatOut
         attitude,
         sampled_at,
         clock,
-        &firmware.motor(),
+        firmware.motor(),
     );
     (firmware, state)
 }
@@ -138,9 +138,9 @@ fn imu_callback_rejects_expired_prelock_sample_without_refreshing_watchdog_or_ru
     let timed_out_at = SystemInstant::from_ticks(1_001);
     firmware.set_clock_ticks(timed_out_at.as_ticks());
     state.refresh_main_loop_runtime_state(
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &firmware.imu(),
-        &firmware.motor(),
+        firmware.motor(),
         AdcVoltage::new(Voltage::ZERO),
         AdcVoltage::new(Voltage::ZERO),
         timed_out_at,
@@ -326,7 +326,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     let firmware = FirmwareTest::new();
     firmware.set_imu_ready(true);
     state.refresh_runtime_state(
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(20),
     );

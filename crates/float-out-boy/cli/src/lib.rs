@@ -9,8 +9,8 @@ pub enum FobError {
     InvalidInput(String),
     /// An underlying I/O failure.
     Io {
-        /// Optional operation or path context.
-        context: Option<String>,
+        /// Operation or path context.
+        context: String,
         /// Underlying I/O error.
         source: std::io::Error,
     },
@@ -33,7 +33,7 @@ impl FobError {
     #[must_use]
     pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
         Self::Io {
-            context: Some(context.into()),
+            context: context.into(),
             source,
         }
     }
@@ -43,14 +43,7 @@ impl std::fmt::Display for FobError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidInput(message) | Self::DeviceTarget(message) => f.write_str(message),
-            Self::Io {
-                context: Some(context),
-                source,
-            } => write!(f, "{context}: {source}"),
-            Self::Io {
-                context: None,
-                source,
-            } => source.fmt(f),
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::Client(source) => source.fmt(f),
             Self::RealtimeReply(source) => source.fmt(f),
         }
@@ -64,15 +57,6 @@ impl std::error::Error for FobError {
             Self::Io { source, .. } => Some(source),
             Self::Client(source) => Some(source),
             Self::RealtimeReply(source) => Some(source),
-        }
-    }
-}
-
-impl From<std::io::Error> for FobError {
-    fn from(source: std::io::Error) -> Self {
-        Self::Io {
-            context: None,
-            source,
         }
     }
 }

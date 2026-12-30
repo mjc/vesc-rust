@@ -84,10 +84,6 @@ fn cap_temp(measured: Temperature, ceiling: Temperature) -> Temperature {
     }
 }
 
-fn project(q: [f32; 4], acc: [f32; 3], gy: f32, gz: f32) -> (f32, f32) {
-    vescpkg_rs::CentripetalAttitude::project_exact(q, acc, gy, gz)
-}
-
 fn ride_duty_limit(configured: Ratio) -> f32 {
     let value = configured.as_ratio();
     if value.is_finite() && value > 0.0 {
@@ -195,8 +191,12 @@ impl InertialSample {
     )]
     fn diagnostic(&self, imu: FirmwareImu, observer: &mut CentripetalAttitude) -> AttitudeEstimate {
         let _ = observer.sync(self.q, self.speed.as_meters_per_second());
-        let (vertical_mps2, pitch_rate_rad_s) =
-            project(self.q, self.accel_g, self.gyro[1], self.gyro[2]);
+        let (vertical_mps2, pitch_rate_rad_s) = vescpkg_rs::CentripetalAttitude::project_exact(
+            self.q,
+            self.accel_g,
+            self.gyro[1],
+            self.gyro[2],
+        );
         AttitudeEstimate {
             pitch_rad: -imu.pitch().as_radians(),
             roll_rad: imu.roll().as_radians(),
@@ -484,57 +484,33 @@ impl Reading {
     fn validate(&self, contact: super::Motion) -> Result<(), Stop> {
         let frame = self.frame;
         let sample = frame.sample;
-        check_pads(frame.pads)?;
-        check_finite(sample.pitch.as_radians())?;
-        check_finite(frame.vertical.as_meters_per_second_squared())?;
-        check_bounded_abs(sample.rate.as_radians_per_second(), MAX_RATE_RAD_S)?;
-        check_finite(frame.roll.as_radians())?;
-        check_bounded_abs(sample.iq.as_amps(), MAX_IQ_AMPS)?;
-        check_imu_period(sample.dt)?;
-        check_protection(frame.protection, contact)
+        if matches!(frame.pads, Pads::Invalid) {
+            return Err(Stop::Contact);
+        }
+        let rate = sample.rate.as_radians_per_second();
+        let iq = sample.iq.as_amps();
+        if !sample.pitch.as_radians().is_finite()
+            || !frame.vertical.as_meters_per_second_squared().is_finite()
+            || !rate.is_finite()
+            || rate.abs() > MAX_RATE_RAD_S
+            || !frame.roll.as_radians().is_finite()
+            || !iq.is_finite()
+            || iq.abs() > MAX_IQ_AMPS
+            || !IMU_PERIOD.contains(&sample.dt)
+        {
+            return Err(Stop::Sensor);
+        }
+        match (frame.protection, contact) {
+            (Protection::Available(_), _) | (Protection::Unloaded, super::Motion::Driving) => {
+                Ok(())
+            }
+            (Protection::Unloaded, super::Motion::Idle) => Err(Stop::Limit(RollingLimit::Unloaded)),
+            (Protection::Blocked(reason), _) => Err(Stop::Limit(reason)),
+        }
     }
 
     pub(super) fn reject(&self, contact: super::Motion) -> Option<Stop> {
         self.validate(contact).err()
-    }
-}
-
-const fn check_pads(pads: Pads) -> Result<(), Stop> {
-    match pads {
-        Pads::Invalid => Err(Stop::Contact),
-        Pads::Released | Pads::One | Pads::Both | Pads::Indeterminate => Ok(()),
-    }
-}
-
-fn check_finite(value: f32) -> Result<(), Stop> {
-    if value.is_finite() {
-        Ok(())
-    } else {
-        Err(Stop::Sensor)
-    }
-}
-
-fn check_bounded_abs(value: f32, max_abs: f32) -> Result<(), Stop> {
-    if value.is_finite() && value.abs() <= max_abs {
-        Ok(())
-    } else {
-        Err(Stop::Sensor)
-    }
-}
-
-fn check_imu_period(dt: VescSeconds) -> Result<(), Stop> {
-    if IMU_PERIOD.contains(&dt) {
-        Ok(())
-    } else {
-        Err(Stop::Sensor)
-    }
-}
-
-const fn check_protection(protection: Protection, contact: super::Motion) -> Result<(), Stop> {
-    match (protection, contact) {
-        (Protection::Available(_), _) | (Protection::Unloaded, super::Motion::Driving) => Ok(()),
-        (Protection::Unloaded, super::Motion::Idle) => Err(Stop::Limit(RollingLimit::Unloaded)),
-        (Protection::Blocked(reason), _) => Err(Stop::Limit(reason)),
     }
 }
 
@@ -543,7 +519,7 @@ fn watchdog_trip(
     ctrl: &crate::channels::ImuControlView,
     last_acquired: Option<super::SystemInstant>,
     now: super::SystemInstant,
-) -> Option<crate::timing::Cause> {
+) -> Option<keel_protocol::TimingStopCause> {
     let (limit, command) = match ctrl.effective_control_kind() {
         1 => {
             if ctrl.effective_idle_stage() == crate::control::IdleStage::Waiting.code()
@@ -564,9 +540,9 @@ fn watchdog_trip(
         _ => return None,
     };
     if last_acquired.is_none_or(|last| now.wrapping_duration_since(last) > limit) {
-        Some(crate::timing::Cause::Acquisition)
+        Some(keel_protocol::TimingStopCause::Acquisition)
     } else if command.is_some_and(|cmd| now.wrapping_duration_since(cmd) > limit) {
-        Some(crate::timing::Cause::Command)
+        Some(keel_protocol::TimingStopCause::Command)
     } else {
         None
     }
@@ -596,7 +572,7 @@ fn push_trace_event(
     previous: Option<(super::SystemInstant, Current)>,
     target: crate::trace::TraceTarget,
     recording: bool,
-    trip: Option<(Stop, crate::timing::Cause)>,
+    trip: Option<(Stop, keel_protocol::TimingStopCause)>,
 ) {
     let mut row = [0; crate::trace::ROW_BYTES];
     if recording {
@@ -666,10 +642,10 @@ fn publish_trip_if_needed(
     shared: &KeelShared,
     fw: Firmware,
     now: super::SystemInstant,
-) -> Option<(Stop, crate::timing::Cause)> {
+) -> Option<(Stop, keel_protocol::TimingStopCause)> {
     let reading = sample_state.reading_cache.as_ref()?;
     let generation = sample_state.ctrl_cache.effective_generation();
-    let mut trip: Option<(Stop, crate::timing::Cause)> = None;
+    let mut trip: Option<(Stop, keel_protocol::TimingStopCause)> = None;
     if sample_state.tripped_generation.is_none()
         && let Some(cause) =
             watchdog_trip(&sample_state.ctrl_cache, sample_state.last_acquired, now)
@@ -706,7 +682,7 @@ fn publish_trip_if_needed(
             _ => None,
         };
         if let Some(reason) = rejection {
-            trip = Some((reason, crate::timing::Cause::None));
+            trip = Some((reason, keel_protocol::TimingStopCause::None));
         }
     }
 
@@ -735,7 +711,7 @@ fn publish_trip_if_needed(
 fn record_trace_if_needed(
     sample_state: &mut Sample,
     shared: &KeelShared,
-    trip: Option<(Stop, crate::timing::Cause)>,
+    trip: Option<(Stop, keel_protocol::TimingStopCause)>,
 ) {
     let recording = !sample_state.ctrl_cache.effective_trace_frozen();
     if !(recording || trip.is_some()) {

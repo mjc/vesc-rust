@@ -14,7 +14,7 @@ fn motor_data_smoothing_matches_ema_alpha_at_initial_and_reconfigured_rates() {
 
     assert_f32_eq!(
         tracker.smoothing,
-        vescpkg_rs_units::numeric::ema_alpha(
+        vesc_units::numeric::ema_alpha(
             cutoff,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE
         ),
@@ -24,7 +24,7 @@ fn motor_data_smoothing_matches_ema_alpha_at_initial_and_reconfigured_rates() {
         tracker.configure(frequency);
         assert_f32_eq!(
             tracker.smoothing,
-            vescpkg_rs_units::numeric::ema_alpha(cutoff, frequency),
+            vesc_units::numeric::ema_alpha(cutoff, frequency),
         );
     }
 }

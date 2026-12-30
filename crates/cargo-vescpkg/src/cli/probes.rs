@@ -1,12 +1,10 @@
-use std::io;
-use std::io::Write;
-use std::path::Path;
 use std::process::ExitCode;
 
-use tempfile::NamedTempFile;
-
-use super::{CustomAppDataArgs, CustomConfigArgs, DeviceArgs, FirmwareImuArgs, RawMessageArgs};
-use crate::{deploy, loopback, package_transport};
+use super::{
+    CustomAppDataArgs, CustomConfigArgs, DeviceArgs, FirmwareImuArgs, RawMessageArgs,
+    write_file_atomically,
+};
+use crate::{deploy, package_transport};
 
 pub(super) fn run_custom_config(command: CustomConfigArgs) -> ExitCode {
     let target = match command.device.try_into_target() {
@@ -19,7 +17,7 @@ pub(super) fn run_custom_config(command: CustomConfigArgs) -> ExitCode {
     match deploy::run_custom_config_probe(target, command.index) {
         Ok(config) => {
             if let Some(path) = command.output {
-                match write_custom_config_export(&path, &config) {
+                match write_file_atomically(&path, &config) {
                     Ok(()) => {
                         println!(
                             "custom config index {}: wrote {} bytes to {}",
@@ -88,7 +86,14 @@ pub(super) fn run_raw_message(command: RawMessageArgs) -> ExitCode {
             eprintln!("raw message reply received, but disconnect failed: {error}");
             ExitCode::FAILURE
         }
-        Err(error) if matches_unknown_raw_outcome(error.step()) => {
+        Err(error)
+            if matches!(
+                error.step(),
+                package_transport::VescClientFailure::Write
+                    | package_transport::VescClientFailure::ReplyTimeout
+                    | package_transport::VescClientFailure::ProtocolDecode
+            ) =>
+        {
             eprintln!("raw message failed; device outcome is unknown: {error}");
             ExitCode::FAILURE
         }
@@ -99,32 +104,8 @@ pub(super) fn run_raw_message(command: RawMessageArgs) -> ExitCode {
     }
 }
 
-const fn matches_unknown_raw_outcome(step: package_transport::VescClientFailure) -> bool {
-    match step {
-        package_transport::VescClientFailure::Write
-        | package_transport::VescClientFailure::ReplyTimeout
-        | package_transport::VescClientFailure::ProtocolDecode => true,
-        package_transport::VescClientFailure::Discovery
-        | package_transport::VescClientFailure::Connect
-        | package_transport::VescClientFailure::MtuServiceSetup
-        | package_transport::VescClientFailure::FirmwareHandshake
-        | package_transport::VescClientFailure::Disconnect => false,
-    }
-}
-
-fn write_custom_config_export(path: &Path, config: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut output = NamedTempFile::new_in(parent)?;
-    output.write_all(config)?;
-    output.persist(path).map_err(|error| error.error)?;
-    Ok(())
-}
-
 pub(super) fn run_lisp_stats(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_loopback_target() {
+    let target = match command.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("lisp stats failed: {error}");
@@ -165,11 +146,7 @@ pub(super) fn run_firmware_identity(command: DeviceArgs) -> ExitCode {
                 .chars()
                 .flat_map(char::escape_debug)
                 .collect::<String>();
-            let uuid = info
-                .uuid()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+            let uuid = vescpkg_client::format_controller_uuid(info.uuid_bytes());
             println!(
                 "firmware identity: {hardware_name} {}.{} controller_uuid={uuid}",
                 info.major(),
@@ -185,7 +162,7 @@ pub(super) fn run_firmware_identity(command: DeviceArgs) -> ExitCode {
 }
 
 pub(super) fn run_firmware_values(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_loopback_target() {
+    let target = match command.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("firmware values failed: {error}");
@@ -226,7 +203,7 @@ pub(super) fn run_firmware_imu(command: FirmwareImuArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("firmware IMU target failed: {error}");
@@ -260,7 +237,7 @@ const fn firmware_imu_outcome(action: deploy::ImuAction) -> &'static str {
 }
 
 pub(super) fn run_custom_app_data(command: CustomAppDataArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("custom app-data failed: {error}");
@@ -280,126 +257,6 @@ pub(super) fn run_custom_app_data(command: CustomAppDataArgs) -> ExitCode {
         }
         Err(error) => {
             eprintln!("custom app-data failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-pub(super) fn run_audio_beep(command: DeviceArgs) -> ExitCode {
-    use vesc_protocol::audio_smoke::{BeepResponse, BeepStatus, encode_beep_command};
-
-    let target = match command.try_into_loopback_target() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("audio beep failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match deploy::run_custom_app_data_probe(target, &encode_beep_command()) {
-        Ok(report) => match BeepResponse::decode(report.response()).map(BeepResponse::status) {
-            Ok(BeepStatus::Played) => {
-                let version = report.firmware_version();
-                println!(
-                    "audio beep accepted on firmware={}.{}",
-                    version.major(),
-                    version.minor()
-                );
-                ExitCode::SUCCESS
-            }
-            Ok(status) => {
-                eprintln!("audio beep was not played: {status:?}");
-                ExitCode::from(1)
-            }
-            Err(error) => {
-                eprintln!("audio beep returned an invalid response: {error:?}");
-                ExitCode::from(1)
-            }
-        },
-        Err(error) => {
-            eprintln!("audio beep failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn format_target_summary(target: &loopback::LoopbackTarget) -> String {
-    if let Some(port) = target.serial_port_path() {
-        format!("port={port}")
-    } else if target.is_usb_auto() {
-        "transport=usb".to_owned()
-    } else if let (Some(name), Some(address)) = (target.ble_name(), target.address()) {
-        format!("device={name} address={address}")
-    } else if let Some(address) = target.address() {
-        format!("address={address}")
-    } else if let Some(name) = target.ble_name() {
-        format!("device={name}")
-    } else {
-        format!(
-            "device={} service={}",
-            target.device_name_hint(),
-            target.service_name_hint()
-        )
-    }
-}
-
-fn print_loopback_report(report: &loopback::LoopbackReport) {
-    println!(
-        "loopback ok on {}: {:?}",
-        format_target_summary(report.target()),
-        report.commands()
-    );
-}
-
-pub(super) fn run_probe(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_loopback_target() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("loopback failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match deploy::run_loopback_probe(target, |event| println!("loopback: {event}")) {
-        Ok(report) => {
-            print_loopback_report(&report);
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("loopback failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-pub(super) fn run_control_loop_probe(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_loopback_target() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("control-loop failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match deploy::run_control_loop_probe(target, |event| println!("control-loop: {event}")) {
-        Ok(report) => {
-            let first = report
-                .statuses()
-                .first()
-                .map_or(0, |status| status.tick_count());
-            let last = report
-                .statuses()
-                .last()
-                .map_or(0, |status| status.tick_count());
-            println!(
-                "control-loop ok on {}: ticks={first}->{last} elapsed={:?} tick-period={:?}..{:?} jitter={:?}",
-                format_target_summary(report.target()),
-                report.elapsed(),
-                report.timing().min_tick_period(),
-                report.timing().max_tick_period(),
-                report.timing().jitter(),
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("control-loop failed: {error}");
             ExitCode::from(1)
         }
     }

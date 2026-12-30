@@ -34,7 +34,7 @@ fn settings_with(electrical: RawElectricalLimits, resistance_ohm: f32) -> KeelSe
 fn patch_kl02_float(base: &[u8; IMAGE_LEN], offset: usize, value: f32) -> [u8; IMAGE_LEN] {
     let mut image = *base;
     image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    let checksum = crc32(&image[..60]);
+    let checksum = vesc_protocol::crc32_ieee(&image[..60]);
     image[60..64].copy_from_slice(&checksum.to_le_bytes());
     image
 }
@@ -461,18 +461,6 @@ fn interrupted_keel_saves_preserve_other_packages_and_firmware_settings() {
         assert_eq!(fw.float_setting_write_count(), 0);
         assert_eq!(fw.settings_store_count(), 0);
     }
-}
-
-#[test]
-fn image_reads_and_writes_are_zero_copy() {
-    let mut image = KeelConfigImage::from_raw_bytes([0; 64]);
-    let source = image.as_bytes().as_ptr();
-    {
-        let mut editor = KeelConfigSchema::edit(image.inner_mut());
-        editor.set_version(0x5a);
-    }
-    assert_eq!(image.as_bytes().as_ptr(), source);
-    assert_eq!(image.as_bytes()[4], 0x5a);
 }
 
 #[test]

@@ -4,13 +4,12 @@
 //! `vesc_pkg_lib/vesc_c_if.h:376` and `382-384` for startup, stop, sleep, and
 //! worker loops.
 
-#![allow(deprecated)]
-
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::NonNull;
 use core::time::Duration;
 
 use crate::types::ThreadPriority;
+use vesc_math::DivConst;
 
 mod firmware;
 mod worker;
@@ -419,7 +418,7 @@ impl<B: ThreadBindings> FirmwareThreads for ThreadApi<B> {
 #[cfg(feature = "embedded-hal")]
 impl<B: ThreadBindings> embedded_hal::delay::DelayNs for ThreadApi<B> {
     fn delay_ns(&mut self, ns: u32) {
-        self.delay_micros_at_least(u64::from(ns.div_ceil(1_000)));
+        self.delay_micros_at_least(u64::from(ns.div_ceil_const::<1_000>()));
     }
 
     fn delay_us(&mut self, us: u32) {
@@ -471,7 +470,7 @@ impl<B: ThreadBindings> ThreadApi<B> {
     /// `src/main.c:1080`.
     pub fn sleep_for(&self, duration: Duration) {
         let mut secs = duration.as_secs();
-        let mut rem_micros = duration.subsec_nanos().div_ceil(1_000);
+        let mut rem_micros = duration.subsec_nanos().div_ceil_const::<1_000>();
         while secs != 0 || rem_micros != 0 {
             if rem_micros < VESC_MAX_SAFE_SLEEP_MICROS && secs != 0 {
                 secs -= 1;

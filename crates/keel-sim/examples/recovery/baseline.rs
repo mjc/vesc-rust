@@ -9,7 +9,7 @@ use keel_core::{
     lifecycle::{Decision, Frame, Pads, Protection, Rolling},
     ride::{BoardParams, RawBoardParams, Ride},
 };
-use vescpkg_rs_units::{
+use vesc_units::{
     Acceleration, Angle, AngularVelocity, Current, Ratio, Speed, SystemInstant, TickDuration,
     VescSeconds,
 };

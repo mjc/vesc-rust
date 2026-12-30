@@ -1,6 +1,7 @@
 use super::FloatOutBoyPackageState;
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
-use vescpkg_rs::{FirmwareFaultWireCode, MotorTelemetry, SystemInstant};
+use vesc_protocol::BeWriter;
+use vescpkg_rs::{FirmwareFaultWireCode, FirmwareMotorTelemetry, SystemInstant};
 
 pub(super) const IMU_TIMEOUT_ALERT_ID: u8 = 2;
 /// Retained alert transition record capacity matching `FirmwareFaultHistory<20>`.
@@ -8,30 +9,6 @@ pub(super) const IMU_TIMEOUT_ALERT_ID: u8 = 2;
 pub(in crate::package) const ALERTS_HISTORY_CAPACITY: usize = 20;
 const FAULT_NAME_MAX_BYTES: usize = 50;
 const FAULT_NAME_PREFIX_BYTES: usize = 11;
-
-struct AlertsScratch<'a> {
-    bytes: &'a mut [u8],
-    len: usize,
-}
-
-impl AlertsScratch<'_> {
-    fn push(&mut self, value: u8) {
-        if let Some(slot) = self.bytes.get_mut(self.len) {
-            *slot = value;
-        }
-        self.len = self.len.saturating_add(1);
-    }
-
-    fn extend(&mut self, values: &[u8]) {
-        for &value in values {
-            self.push(value);
-        }
-    }
-
-    fn push_u32(&mut self, value: u32) {
-        self.extend(&value.to_be_bytes());
-    }
-}
 
 impl FloatOutBoyPackageState {
     pub(in crate::package) fn handle_alerts_control(&mut self, payload: &[u8]) {
@@ -43,7 +20,7 @@ impl FloatOutBoyPackageState {
 
 pub(in crate::package) fn encode_alerts_list<const N: usize>(
     history: &vescpkg_rs::FirmwareFaultHistory<N>,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     payload: &[u8],
     buf: &mut [u8],
 ) -> usize {
@@ -51,25 +28,25 @@ pub(in crate::package) fn encode_alerts_list<const N: usize>(
         [a, b, c, d, ..] => SystemInstant::from_ticks(u32::from_be_bytes([*a, *b, *c, *d])),
         _ => SystemInstant::from_ticks(0),
     };
-    let mut response = AlertsScratch { bytes: buf, len: 0 };
-    response.push(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID);
-    response.push(FloatOutBoyAppDataCommand::AlertsList.id());
-    response.push_u32(history.active_alert_mask());
-    response.push_u32(0);
+    let mut response = BeWriter::new(buf);
+    let _ = response.write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID);
+    let _ = response.write_u8(FloatOutBoyAppDataCommand::AlertsList.id());
+    let _ = response.write_u32(history.active_alert_mask());
+    let _ = response.write_u32(0);
     let fault = history.firmware_fault_code();
-    response.push(fault.wire_code());
+    let _ = response.write_u8(fault.wire_code());
     push_fault_name(&mut response, telemetry, fault);
-    let count_index = response.len;
-    response.push(0);
+    let count_index = response.written();
+    let _ = response.write_u8(0);
     let mut count = 0_u8;
     let mut append_record = |record: vescpkg_rs::FirmwareFaultRecord| {
-        if response.bytes.len().saturating_sub(response.len) < 58 {
+        if response.remaining() < 58 {
             return false;
         }
-        response.push_u32(record.timestamp.as_ticks());
-        response.push(record.id);
-        response.push(u8::from(record.active));
-        response.push(record.code.wire_code());
+        let _ = response.write_u32(record.timestamp.as_ticks());
+        let _ = response.write_u8(record.id);
+        let _ = response.write_u8(u8::from(record.active));
+        let _ = response.write_u8(record.code.wire_code());
         push_fault_name(&mut response, telemetry, record.code);
         count = count.saturating_add(1);
         true
@@ -86,15 +63,16 @@ pub(in crate::package) fn encode_alerts_list<const N: usize>(
     } else {
         history.for_each_record_since(since, append_record);
     }
-    if let Some(slot) = response.bytes.get_mut(count_index) {
+    let written = response.written();
+    if let Some(slot) = buf.get_mut(count_index) {
         *slot = count;
     }
-    response.len.min(response.bytes.len())
+    written
 }
 
 fn push_fault_name(
-    packet: &mut AlertsScratch<'_>,
-    telemetry: &impl MotorTelemetry,
+    packet: &mut BeWriter<'_>,
+    telemetry: FirmwareMotorTelemetry,
     code: FirmwareFaultWireCode,
 ) {
     if code.wire_code() == 0 {
@@ -107,8 +85,8 @@ fn push_fault_name(
             .unwrap_or_default()
             .as_bytes(),
     );
-    packet.push(u8::try_from(name.len()).unwrap_or(u8::MAX));
-    packet.extend(name);
+    let _ = packet.write_u8(u8::try_from(name.len()).unwrap_or(u8::MAX));
+    let _ = packet.write_bytes(name);
 }
 
 fn bounded_fault_name(name: &[u8]) -> &[u8] {

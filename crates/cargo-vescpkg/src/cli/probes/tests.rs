@@ -7,7 +7,7 @@ fn custom_config_export_preserves_response_bytes_exactly() {
     std::fs::write(&path, [0x11, 0x22, 0x33, 0x44, 0x55]).expect("seed existing export");
     let response = [0x00, 0x7f, 0x80, 0xff];
 
-    super::write_custom_config_export(&path, &response).expect("write raw config response");
+    super::write_file_atomically(&path, &response).expect("write raw config response");
 
     assert_eq!(
         std::fs::read(path).expect("read raw config export"),
@@ -20,7 +20,7 @@ fn custom_config_export_propagates_missing_parent_error() {
     let directory = tempfile::tempdir().expect("temporary export directory");
     let path = directory.path().join("missing").join("output.bin");
 
-    let error = super::write_custom_config_export(&path, &[9])
+    let error = super::write_file_atomically(&path, &[9])
         .expect_err("missing output parent must be reported");
 
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
@@ -35,7 +35,7 @@ fn custom_config_export_persist_failure_preserves_directory_and_cleans_temp_file
     let original = b"keep this file";
     std::fs::write(&sentinel, original).expect("seed destination sentinel");
 
-    let error = super::write_custom_config_export(&destination, &[0xaa, 0xbb])
+    let error = super::write_file_atomically(&destination, &[0xaa, 0xbb])
         .expect_err("persisting a file over a non-empty directory must fail");
 
     assert!(
@@ -69,7 +69,7 @@ fn custom_config_export_replaces_a_symlink_without_changing_its_target() {
     std::fs::write(&target, original).expect("seed symlink target");
     std::os::unix::fs::symlink(&target, &path).expect("create export symlink");
 
-    super::write_custom_config_export(&path, &response).expect("replace symlink path");
+    super::write_file_atomically(&path, &response).expect("replace symlink path");
 
     assert_eq!(std::fs::read(&path).expect("read exported bytes"), response);
     assert_eq!(
@@ -94,7 +94,7 @@ fn custom_config_export_replaces_a_hardlink_without_changing_its_sibling() {
     std::fs::write(&original_path, original).expect("seed hardlink target");
     std::fs::hard_link(&original_path, &export_path).expect("create export hardlink");
 
-    super::write_custom_config_export(&export_path, &response).expect("replace hardlink path");
+    super::write_file_atomically(&export_path, &response).expect("replace hardlink path");
 
     assert_eq!(
         std::fs::read(&export_path).expect("read exported bytes"),
@@ -139,16 +139,15 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         install_port
             .device
             .try_into_target()
-            .expect("valid install port")
-            .into_loopback_target(),
-        super::loopback::LoopbackTarget::serial_port("/dev/cu.usbmodem303")
+            .expect("valid install port"),
+        vescpkg_client::DeviceTarget::SerialPort("/dev/cu.usbmodem303".to_owned())
     );
 
     let Command::Deploy(deploy_usb) = parse_args([
         "cargo-vescpkg",
         "deploy",
         "-p",
-        "vesc-example-loopback",
+        "vesc-example-echo",
         "--usb",
     ])
     .expect("deploy with --usb") else {
@@ -158,22 +157,25 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         deploy_usb
             .device
             .try_into_target()
-            .expect("valid deploy USB")
-            .into_loopback_target(),
-        super::loopback::LoopbackTarget::usb()
+            .expect("valid deploy USB"),
+        vescpkg_client::DeviceTarget::Usb
     );
 
     for conflicting in [
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--usb",
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--device",
@@ -181,18 +183,46 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--address",
             "AA:BB",
         ],
-        vec!["cargo-vescpkg", "loopback", "--usb", "--device", "VESC"],
-        vec!["cargo-vescpkg", "loopback", "--usb", "--address", "AA:BB"],
-        vec!["cargo-vescpkg", "loopback", "--device", "VESC", "--usb"],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
+            "--usb",
+            "--device",
+            "VESC",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
+            "--usb",
+            "--address",
+            "AA:BB",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
+            "--device",
+            "VESC",
+            "--usb",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
             "--device",
             "VESC",
             "--port",
@@ -200,7 +230,9 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--address",
             "AA:BB",
             "--port",
@@ -215,30 +247,54 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         );
     }
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::serial_port(
-            "/dev/cu.usbmodem303"
+        format_target_summary(&vescpkg_client::DeviceTarget::SerialPort(
+            "/dev/cu.usbmodem303".to_owned()
         )),
         "port=/dev/cu.usbmodem303"
     );
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::usb()),
+        format_target_summary(&vescpkg_client::DeviceTarget::Usb),
         "transport=usb"
     );
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::named("Floatwheel PintV")),
+        format_target_summary(&vescpkg_client::DeviceTarget::Ble(
+            vescpkg_client::BleSelector::Name("Floatwheel PintV".to_owned())
+        )),
         "device=Floatwheel PintV"
     );
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::addressed(
-            "AA:BB:CC:DD:EE:FF"
+        format_target_summary(&vescpkg_client::DeviceTarget::Ble(
+            vescpkg_client::BleSelector::Address("AA:BB:CC:DD:EE:FF".to_owned())
         )),
         "address=AA:BB:CC:DD:EE:FF"
     );
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::named_and_addressed(
-            "Floatwheel PintV",
-            "AA:BB:CC:DD:EE:FF"
+        format_target_summary(&vescpkg_client::DeviceTarget::Ble(
+            vescpkg_client::BleSelector::NameAndAddress {
+                name: "Floatwheel PintV".to_owned(),
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+            }
         )),
         "device=Floatwheel PintV address=AA:BB:CC:DD:EE:FF"
     );
+}
+
+fn format_target_summary(target: &vescpkg_client::DeviceTarget) -> String {
+    if let Some(port) = target.serial_port_path() {
+        format!("port={port}")
+    } else if target.is_usb_auto() {
+        "transport=usb".to_owned()
+    } else if let (Some(name), Some(address)) = (target.ble_name(), target.address()) {
+        format!("device={name} address={address}")
+    } else if let Some(address) = target.address() {
+        format!("address={address}")
+    } else if let Some(name) = target.ble_name() {
+        format!("device={name}")
+    } else {
+        format!(
+            "device={} service={}",
+            target.device_name_hint(),
+            target.service_name_hint()
+        )
+    }
 }

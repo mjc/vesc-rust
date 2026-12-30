@@ -106,7 +106,7 @@ fn is_math_or_builtin_symbol(raw: &str, demangled: &str) -> bool {
     let path = demangled.trim_start_matches('<');
     path.starts_with("compiler_builtins::")
         || path.starts_with("libm::")
-        || path.starts_with("vescpkg_rs_units::math::")
+        || path.starts_with("vesc_math::")
         || path.starts_with("vescpkg_rs::numeric::")
         || demangled.contains("::libm::")
         || demangled.contains("::compiler_builtins::")
@@ -194,7 +194,7 @@ pub(super) fn classify_symbol(symbol: &ElfLoadedSymbol) -> SymbolCategory {
     let path = demangled.trim_start_matches('<');
     if path.starts_with("vescpkg_rs::")
         || path.starts_with("vescpkg_rs_sys::")
-        || path.starts_with("vescpkg_rs_units::")
+        || path.starts_with("vesc_units::")
         || path.starts_with("vesc_protocol::")
         || path.starts_with("core::")
         || path.starts_with("alloc::")

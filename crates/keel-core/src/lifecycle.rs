@@ -4,7 +4,7 @@ use crate::balance::{Bounds, Controller, Observation};
 use crate::ride::Ride;
 pub mod engagement;
 use crate::{SystemInstant, TickDuration};
-use vescpkg_rs_units::{Acceleration, Angle, AngularVelocity, Current, Speed, VescSeconds};
+use vesc_units::{Acceleration, Angle, AngularVelocity, Current, Speed, VescSeconds};
 
 /// Independent left and right zones after sensor validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

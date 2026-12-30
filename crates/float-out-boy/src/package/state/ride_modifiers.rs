@@ -1,15 +1,14 @@
 use crate::config::FloatOutBoyConfigImage;
 use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyWheelSlipState};
+use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
+use vesc_units::numeric::WrappedAngleMotion;
 #[cfg(test)]
 use vescpkg_rs::Current;
 use vescpkg_rs::{
-    Angle, AngularVelocity, Frequency, MotorCurrent, PidScale, Rpm, SampleRate, VescSeconds,
+    Angle, AngularVelocity, FilteredSlewMultiplier, Frequency, MotorCurrent, PidScale, Rpm,
+    SampleRate, VescSeconds,
 };
-use vescpkg_rs::{
-    SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection, SmoothSetpointMultiplier,
-};
-use vescpkg_rs_units::numeric::WrappedAngleMotion;
 
 const LOOP_HERTZ_COMPAT: f32 = 720.0;
 const TURN_TILT_YAW_CUTOFF: Frequency = Frequency::from_hertz(25.0);
@@ -23,7 +22,7 @@ struct AtrState {
     accel_diff: f32,
     speed_boost: f32,
     transition_target: Angle,
-    transition_boost: SmoothSetpointMultiplier,
+    transition_boost: FilteredSlewMultiplier,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -45,7 +44,7 @@ fn atr_transition_multiplier(
     setpoint: Angle,
     transition_target: Angle,
     configured: PidScale,
-) -> SmoothSetpointMultiplier {
+) -> FilteredSlewMultiplier {
     let degrees_diff = (setpoint - transition_target).abs().as_degrees() - 1.0;
     let factor =
         if setpoint.as_degrees() * transition_target.as_degrees() < 0.0 && degrees_diff > 0.0 {
@@ -53,7 +52,7 @@ fn atr_transition_multiplier(
         } else {
             1.0
         };
-    SmoothSetpointMultiplier::from_factor(factor).unwrap_or(SmoothSetpointMultiplier::ONE)
+    FilteredSlewMultiplier::from_factor(factor).unwrap_or(FilteredSlewMultiplier::ONE)
 }
 
 fn motor_direction(erpm: Rpm, torque: MotorTorque) -> SmoothSetpointDirection {
@@ -242,7 +241,7 @@ impl RideModifierState {
         self.atr.accel_diff = 0.0;
         self.atr.speed_boost = 0.0;
         self.atr.transition_target = Angle::ZERO;
-        self.atr.transition_boost = SmoothSetpointMultiplier::ONE;
+        self.atr.transition_boost = FilteredSlewMultiplier::ONE;
         self.brake.reset();
         self.turn.angle.reset();
         self.turn.yaw = WrappedAngleMotion::default();
@@ -314,7 +313,7 @@ impl RideModifierState {
         self.torque.wind_down();
         self.atr.angle.wind_down();
         self.atr.transition_target = self.atr.angle.value();
-        self.atr.transition_boost = SmoothSetpointMultiplier::ONE;
+        self.atr.transition_boost = FilteredSlewMultiplier::ONE;
         self.brake.wind_down();
     }
 
@@ -358,10 +357,10 @@ impl RideModifierState {
     fn update_nose(&mut self, config: &FloatOutBoyConfigImage, erpm: Rpm, elapsed: VescSeconds) {
         // C map: constant/variable nose target and rate limit mirror
         // `third_party/float-out-boy/src/main.c:746-758` and configuration at `:165-173`.
-        self.nose = vescpkg_rs_units::numeric::slew_toward(
+        self.nose = vesc_units::numeric::slew_toward(
             self.nose,
             nose_target(config, erpm),
-            vescpkg_rs_units::numeric::angle_step(config.nose_angling_speed(), elapsed),
+            vesc_units::numeric::angle_step(config.nose_angling_speed(), elapsed),
         );
     }
 
@@ -379,7 +378,7 @@ impl RideModifierState {
                 input.motor_current.is_negative(),
             ),
             direction,
-            SmoothSetpointMultiplier::ONE,
+            FilteredSlewMultiplier::ONE,
             elapsed,
         );
     }
@@ -405,7 +404,7 @@ impl RideModifierState {
             0.0
         };
         let accept =
-            vescpkg_rs_units::numeric::ema_alpha(Frequency::from_hertz(cutoff_hertz), update_rate);
+            vesc_units::numeric::ema_alpha(Frequency::from_hertz(cutoff_hertz), update_rate);
         self.atr.accel_diff = if accept == 0.0 {
             0.0
         } else {
@@ -453,7 +452,7 @@ impl RideModifierState {
         let limit = config.atr_angle_limit().as_degrees().abs();
         let target = Angle::from_degrees(clamp_f32(target, -limit, limit));
         let transition_alpha =
-            vescpkg_rs_units::numeric::ema_alpha(Frequency::from_hertz(6.0), update_rate);
+            vesc_units::numeric::ema_alpha(Frequency::from_hertz(6.0), update_rate);
         self.atr.transition_target = self.atr.transition_target.lerp(target, transition_alpha);
         self.atr.transition_boost = atr_transition_multiplier(
             self.atr.angle.value(),
@@ -498,7 +497,7 @@ impl RideModifierState {
             }
         }
         self.brake
-            .update(target, direction, SmoothSetpointMultiplier::ONE, elapsed);
+            .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
     }
 
     fn update_turn(
@@ -512,12 +511,9 @@ impl RideModifierState {
         if strength == 0.0 {
             // Unlike Refloat C (`turn_tilt.c:89-91`), which returns early and leaves
             // an existing offset frozen, decay smoothly back to zero mid-ride.
-            self.turn.angle.update(
-                Angle::ZERO,
-                direction,
-                SmoothSetpointMultiplier::ONE,
-                elapsed,
-            );
+            self.turn
+                .angle
+                .update(Angle::ZERO, direction, FilteredSlewMultiplier::ONE, elapsed);
             return;
         }
         // C map: turn target gates, boosts, direction, and ramp mirror
@@ -525,7 +521,7 @@ impl RideModifierState {
         let target = turn_target(&self.turn, config, strength, erpm);
         self.turn
             .angle
-            .update(target, direction, SmoothSetpointMultiplier::ONE, elapsed);
+            .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -534,9 +530,10 @@ impl RideModifierState {
         config: crate::config::FloatOutBoyBalanceConfig<'_>,
         frequency: SampleRate,
     ) {
-        self.turn.yaw_filter_alpha = vescpkg_rs::Ratio::clamped(
-            vescpkg_rs_units::numeric::ema_alpha(TURN_TILT_YAW_CUTOFF, frequency),
-        );
+        self.turn.yaw_filter_alpha = vescpkg_rs::Ratio::clamped(vesc_units::numeric::ema_alpha(
+            TURN_TILT_YAW_CUTOFF,
+            frequency,
+        ));
         let winddown_time_constant = VescSeconds::from_seconds(0.2);
         let time_constant = config.turn_tilt_filter_time_constant();
         let speed_time_constant = VescSeconds::from_seconds(time_constant.as_seconds() * 0.5);

@@ -7,8 +7,8 @@ use super::thresholds::{
 };
 use super::transient::{Feedback, TransientSupport};
 use crate::balance::{Bounds, Observation, relax};
-use vescpkg_rs_units::Ratio;
-use vescpkg_rs_units::{Acceleration, Angle, AngularVelocity, Current, Speed, VescSeconds};
+use vesc_units::Ratio;
+use vesc_units::{Acceleration, Angle, AngularVelocity, Current, Speed, VescSeconds};
 
 /// Rider-assistance authority for one active-contact ride tick.
 #[derive(Clone, Copy, Debug, PartialEq)]

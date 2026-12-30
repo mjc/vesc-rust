@@ -20,7 +20,6 @@ use keel_sim::{
     units::{Angle, Current, Force, Mass, Seconds, Speed, Torque},
 };
 use refloat::Refloat;
-use vescpkg_rs_units as vesc_units;
 
 type InertialReading = Reading<(f64, f64, f64)>;
 type MotorReading = Reading<(f64, f64)>;

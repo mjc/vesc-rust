@@ -189,26 +189,6 @@ fn assert_keel_companion_dispatch(cargo_vescpkg: &Path, keel_bin: &Path, path_di
             &["status", "--help"],
             "Usage: vescpkg-keel status",
         ),
-        (
-            &["vescpkg", "keel-status", "--help"],
-            &["status", "--help"],
-            "Usage: vescpkg-keel status",
-        ),
-        (
-            &["vescpkg", "keel-config", "--help"],
-            &["config", "--help"],
-            "Usage: vescpkg-keel config",
-        ),
-        (
-            &["vescpkg", "keel-trace", "--help"],
-            &["trace", "--help"],
-            "Usage: vescpkg-keel trace",
-        ),
-        (
-            &["vescpkg", "keel-timing", "--help"],
-            &["timing", "--help"],
-            "Usage: vescpkg-keel timing",
-        ),
     ];
     for &(cargo_args, direct_args, expected_usage) in cases {
         assert_help_matches_direct(
@@ -234,7 +214,7 @@ fn dispatches_keel_and_unrelated_thirdparty_companions_without_modifying_cargo_v
 
     let thirdparty_bin = compile_thirdparty_binary(bin_dir.path());
 
-    // 1. Dispatch `cargo vescpkg keel ...` and legacy dashed `cargo vescpkg keel-*`.
+    // 1. Dispatch `cargo vescpkg keel ...`.
     assert_keel_companion_dispatch(&cargo_vescpkg, &keel_bin, bin_dir.path());
 
     // 2. Dispatch an unrelated compiled third-party executable in PATH.

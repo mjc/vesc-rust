@@ -38,9 +38,8 @@
 //!
 //! Unverified/reserved bits (`control_flags` `1..=7`, `extra_flags` `1..=7`,
 //! `mask1` `2..=5 | 31`, `mask2` `15..=31`) are retained on decode. When
-//! [`RealtimeHeader::has_unknown_bits`] is `true`, [`RealtimeHeader::expected_fields_len`]
-//! returns `None` and [`RealtimeHeader::decode_fields`] fails closed with
-//! [`DecodeError::InvalidFlags`].
+//! [`RealtimeHeader::has_unknown_bits`] is `true`, [`RealtimeHeader::decode_fields`]
+//! fails closed with [`DecodeError::InvalidFlags`].
 //!
 //! `float16_auto` decoding uses standard IEEE-754 binary16 bit conversion (mapping
 //! exponent `0x1f` to `Inf`/`NaN`). Note that `float16_auto_bits` saturates
@@ -52,12 +51,12 @@ use vesc_protocol::buffer::{
     decode_float16_bits, unit_fraction_f16_bits_to_percent, unit_fraction_f16_bits_to_permille,
     unit_fraction_f32_bits_to_percent, unit_fraction_f32_bits_to_permille,
 };
-use vesc_protocol::{BeReader, BeWriter, SHORT_FRAME_OVERHEAD, seal_short_frame};
+use vesc_protocol::{BeReader, SHORT_FRAME_OVERHEAD, seal_short_frame};
 
 use crate::state::StateFlags;
 use crate::{
-    COMM_CUSTOM_APP_DATA, Command, DecodeError, EncodeError, PACKAGE_ID, check_capacity,
-    decode_app_data_header, decode_vesc_payload_header, seal_frame_with_app_data,
+    COMM_CUSTOM_APP_DATA, Command, DecodeError, EncodeError, PACKAGE_ID, decode_app_data_header,
+    decode_vesc_payload_header, encode_fixed_app_data_into, encode_fixed_frame_into,
 };
 
 /// Exact byte length of a `COMMAND_REALTIME_DATA` app-data request (`[101, 33, ctrl, mask1(4), mask2(4)]`).
@@ -109,8 +108,6 @@ const fn seal_request_frame(req: RealtimeRequest) -> [u8; REALTIME_REQUEST_FRAME
 
 /// Mask of verified scalar `RtMask1` bits (`6..=30`).
 const MASK1_SCALAR_BITS: u32 = 0x7fff_ffc0;
-/// Mask of verified variable-width float `RtMask2` bits (`1..=8 | 11..=13`).
-const MASK2_FLOAT_BITS: u32 = 0x0000_39fe;
 
 bitflags! {
     /// Control flags byte in `COMMAND_REALTIME_DATA` (`33`) requests and replies.
@@ -271,10 +268,7 @@ impl RealtimeRequest {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 11` without modifying `out`.
     pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        check_capacity(REALTIME_REQUEST_LEN, out.len())?;
-        let mut w = BeWriter::new(out);
-        let _ = w.write_bytes(&self.encode_app_data());
-        Ok(w.written())
+        encode_fixed_app_data_into(&self.encode_app_data(), out)
     }
 
     /// Encode as a sealed short VESC frame.
@@ -283,19 +277,7 @@ impl RealtimeRequest {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 17` without modifying `out`.
     pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let app_data_len = 1 + REALTIME_REQUEST_LEN;
-        let required = app_data_len + SHORT_FRAME_OVERHEAD;
-        check_capacity(required, out.len())?;
-        let Some(payload) = out.get_mut(2..2 + app_data_len) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let mut w = BeWriter::new(payload);
-        let _ = w.write_u8(COMM_CUSTOM_APP_DATA);
-        let _ = w.write_bytes(&self.encode_app_data());
-        seal_frame_with_app_data(out, app_data_len)
+        encode_fixed_frame_into(&self.encode_app_data(), out)
     }
 
     /// Decode the canonical 9-byte request body following `[101, 33]`, retaining unknown bits.
@@ -462,39 +444,6 @@ impl RealtimeHeader<'_> {
             || (self.mask1.bits() & !RtMask1::all().bits() != 0)
             || (self.mask2.bits() & !RtMask2::all().bits() != 0)
             || extra_unknown
-    }
-
-    /// Return the exact expected byte length of [`Self::fields`] for the selected
-    /// verified mask bits, or `None` if [`Self::has_unknown_bits`] is `true`.
-    #[must_use]
-    pub fn expected_fields_len(&self) -> Option<usize> {
-        if self.has_unknown_bits() {
-            return None;
-        }
-        let float_width = if self.control_flags.contains(RtControlFlags::USE_FLOAT32) {
-            4_usize
-        } else {
-            2_usize
-        };
-        let m1_floats =
-            usize::try_from((self.mask1.bits() & MASK1_SCALAR_BITS).count_ones()).ok()?;
-        let m2_floats =
-            usize::try_from((self.mask2.bits() & MASK2_FLOAT_BITS).count_ones()).ok()?;
-        let float_bytes = m1_floats.checked_add(m2_floats)?.checked_mul(float_width)?;
-        let mut total = float_bytes;
-        if self.mask2.contains(RtMask2::ODOMETER) {
-            total = total.checked_add(4)?;
-        }
-        if self.mask2.contains(RtMask2::GNSS_LAT) {
-            total = total.checked_add(8)?;
-        }
-        if self.mask2.contains(RtMask2::GNSS_LON) {
-            total = total.checked_add(8)?;
-        }
-        if self.mask2.contains(RtMask2::GNSS_LAST_UPDATE) {
-            total = total.checked_add(4)?;
-        }
-        Some(total)
     }
 
     /// Decode all selected verified scalar fields from [`Self::fields`] in ascending

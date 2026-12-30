@@ -1,6 +1,6 @@
 //! Direction-aware corrections for transient rolling loads.
 
-use vescpkg_rs_units::{Acceleration, Angle, Current, Speed, VescSeconds};
+use vesc_units::{Acceleration, Angle, Current, Speed, VescSeconds};
 
 use super::observer::{Assistance, ContactInput, ValidatedSample};
 use super::thresholds::{attitude, slip};

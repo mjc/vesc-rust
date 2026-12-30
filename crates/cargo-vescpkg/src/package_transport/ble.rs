@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use indicatif::ProgressBar;
 use vesc_protocol::comm::{
-    COMM_GET_APPCONF, COMM_GET_CUSTOM_CONFIG, COMM_GET_QML_UI_APP, COMM_GET_VALUES_SETUP_SELECTIVE,
-    COMM_LISP_ERASE_CODE, COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE,
-    COMM_QMLUI_WRITE, COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
+    COMM_GET_APPCONF, COMM_GET_QML_UI_APP, COMM_GET_VALUES_SETUP_SELECTIVE, COMM_LISP_ERASE_CODE,
+    COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE, COMM_QMLUI_WRITE,
+    COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
 };
 use vescpkg_client::{
     FirmwareVersionInfo, VescClientError, VescClientFailure, VescSession,
@@ -29,11 +29,12 @@ use super::{
     parse_simple_ack, parse_write_ack, patch_firmware_imu_settings, retry_unless_fatal,
     spinner_style, upload_chunk_size,
 };
-use crate::loopback::{LoopbackTarget, LoopbackTransportError};
+use vescpkg_client::DeviceTarget;
+
 use crate::package_install::{PackageInstallError, PackageInstallTransport};
 
 type ReconnectSessionFn =
-    dyn Fn(&LoopbackTarget, &mut dyn FnMut(&str)) -> Result<VescSession, VescClientError>;
+    dyn Fn(&DeviceTarget, &mut dyn FnMut(&str)) -> Result<VescSession, VescClientError>;
 
 #[derive(Clone)]
 struct PeripheralReconnect(Rc<ReconnectSessionFn>);
@@ -48,7 +49,7 @@ impl PeripheralReconnect {
 
     fn open(
         &self,
-        target: &LoopbackTarget,
+        target: &DeviceTarget,
         on_stage: &mut dyn FnMut(&str),
     ) -> Result<VescSession, VescClientError> {
         (self.0)(target, on_stage)
@@ -65,25 +66,26 @@ impl std::fmt::Debug for PeripheralReconnect {
 #[derive(Debug)]
 pub struct BtlePackageInstallTransport {
     pub(super) session: RefCell<Option<VescSession>>,
-    pub(super) target: RefCell<Option<LoopbackTarget>>,
+    pub(super) target: RefCell<Option<DeviceTarget>>,
     connected_peripheral: RefCell<Option<PeripheralReconnect>>,
     progress: ProgressMode,
 }
 
+impl Default for BtlePackageInstallTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BtlePackageInstallTransport {
     /// Creates a package install transport with hidden progress output.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if transport initialization fails.
-    pub fn new() -> Result<Self, PackageInstallError> {
-        Ok(Self::create(false, false))
+    #[must_use]
+    pub fn new() -> Self {
+        Self::create(false, false)
     }
 
-    pub(crate) fn new_with_progress_mode(
-        plain_progress: bool,
-    ) -> Result<Self, PackageInstallError> {
-        Ok(Self::create(true, plain_progress))
+    pub(crate) fn new_with_progress_mode(plain_progress: bool) -> Self {
+        Self::create(true, plain_progress)
     }
 
     fn create(show_progress: bool, plain_progress: bool) -> Self {
@@ -161,7 +163,7 @@ impl BtlePackageInstallTransport {
     /// # Errors
     ///
     /// Returns an error when BLE discovery, connection, or firmware preflight fails.
-    pub fn open(&self, target: LoopbackTarget) -> Result<(), PackageInstallError> {
+    pub fn open(&self, target: DeviceTarget) -> Result<(), PackageInstallError> {
         self.close();
         self.with_spinner_stages("Connecting to VESC", |reporter| {
             self.open_session_with_reporter(target, None, reporter)
@@ -173,10 +175,7 @@ impl BtlePackageInstallTransport {
     /// # Errors
     ///
     /// Returns an error when discovery or connection fails.
-    pub fn open_without_preflight(
-        &self,
-        target: LoopbackTarget,
-    ) -> Result<(), PackageInstallError> {
+    pub fn open_without_preflight(&self, target: DeviceTarget) -> Result<(), PackageInstallError> {
         self.close();
         self.with_spinner_stages("Connecting to VESC", |reporter| {
             let session = self.open_raw_session(&target, None, reporter)?;
@@ -242,25 +241,6 @@ impl BtlePackageInstallTransport {
                 .app_data_exchange_with_timeout(payload, timeout)
                 .map_err(map_client_error)
         })
-    }
-
-    /// Reads one active package custom configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the BLE write or firmware response fails.
-    pub fn custom_config(
-        &self,
-        index: u8,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, PackageInstallError> {
-        let response = self.write_command(COMM_GET_CUSTOM_CONFIG, &[index], timeout)?;
-        match response.as_slice() {
-            [COMM_GET_CUSTOM_CONFIG, response_index, config @ ..] if *response_index == index => {
-                Ok(config.to_vec())
-            }
-            _ => Err(malformed_reply("unexpected custom-config reply")),
-        }
     }
 
     /// Reads the firmware odometer and uptime without changing controller state.
@@ -361,16 +341,9 @@ impl BtlePackageInstallTransport {
     /// Returns an error when the BLE write, firmware response, or stats payload fails.
     pub fn lisp_stats(&self, timeout: Duration) -> Result<LispStats, PackageInstallError> {
         self.with_session(|session| {
-            let report = session
+            session
                 .lisp_stats_with_timeout(timeout)
-                .map_err(map_client_error)?;
-            Ok(LispStats {
-                cpu_usage: report.cpu_usage(),
-                heap_usage: report.heap_usage(),
-                memory_usage: report.memory_usage(),
-                stack_usage: report.stack_usage(),
-                result: report.result(),
-            })
+                .map_err(map_client_error)
         })
     }
 
@@ -464,16 +437,7 @@ impl BtlePackageInstallTransport {
         })
     }
 
-    pub(crate) fn with_loopback_session<R>(
-        &self,
-        f: impl FnOnce(&mut VescSession) -> Result<R, LoopbackTransportError>,
-    ) -> Result<R, LoopbackTransportError> {
-        self.with_runtime_session(
-            || LoopbackTransportError::Device("transport has not been opened".to_owned()),
-            f,
-        )
-    }
-
+    #[cfg(test)]
     pub(crate) fn with_runtime_session<R, E>(
         &self,
         missing: impl FnOnce() -> E,
@@ -486,7 +450,7 @@ impl BtlePackageInstallTransport {
 
     fn open_raw_session(
         &self,
-        target: &LoopbackTarget,
+        target: &DeviceTarget,
         reconnect: Option<&PeripheralReconnect>,
         reporter: &StageReporter<'_>,
     ) -> Result<VescSession, PackageInstallError> {
@@ -500,7 +464,7 @@ impl BtlePackageInstallTransport {
 
     fn open_session_with_reporter(
         &self,
-        target: LoopbackTarget,
+        target: DeviceTarget,
         reconnect: Option<&PeripheralReconnect>,
         reporter: &StageReporter<'_>,
     ) -> Result<(), PackageInstallError> {

@@ -1,0 +1,16 @@
+[package]
+name = "vesc-example-cortex-m0"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+description = "Layer 5 example: bare-metal Cortex-M0 binary proving portable crates link under 16 KiB without soft-float, integer division, or 64-bit multiply libcalls."
+
+[lints]
+workspace = true
+
+[dependencies]
+refloat-protocol = { path = "../../crates/refloat-protocol", default-features = false }
+vesc-math = { path = "../../crates/vesc-math", default-features = false }
+vesc-protocol = { path = "../../crates/vesc-protocol", default-features = false }
+vesc-units = { path = "../../crates/vesc-units", default-features = false }

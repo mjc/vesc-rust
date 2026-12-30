@@ -1,5 +1,5 @@
 use super::{Bounds, BoundsError, Controller, Observation};
-use vescpkg_rs_units::{Angle, AngularVelocity, Current, Speed, VescSeconds};
+use vesc_units::{Angle, AngularVelocity, Current, Speed, VescSeconds};
 
 #[test]
 fn bounds_parse_guarantees_ordered_ranges_and_symmetric_authority() {

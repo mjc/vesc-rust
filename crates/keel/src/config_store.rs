@@ -19,7 +19,6 @@ const _: () = assert!(
 use keel_core::ride::RawBoardParams;
 use vescpkg_rs::{
     ConfigXml, CustomConfigHandler, EepromWordOffset, Firmware, FirmwareEffects, NoSlowIo,
-    VescConfig,
 };
 
 const IMAGE_LEN: usize = 64;
@@ -50,7 +49,7 @@ pub(crate) const fn encode_vesc_tool_config(settings: KeelSettings) -> [u8; VESC
     write_byte(
         &mut bytes,
         VESC_TOOL_OFFSET_EQUILIBRIUM_MODE,
-        board.mode().wire_code(),
+        board.mode().id(),
     );
     write_u16_be(&mut bytes, VESC_TOOL_OFFSET_POLE_PAIRS, board.pole_pairs());
     let values = config_floats(settings);
@@ -160,42 +159,6 @@ pub(crate) fn decode_vesc_tool_config(
     )
 }
 
-/// Typed description of the Keel-owned `KL02` settings image.
-#[derive(Clone, Copy, VescConfig)]
-#[vesc_config(len = 64, signature = [b'K', b'L', b'0', b'2'], image = KeelConfigImage)]
-pub(crate) struct KeelConfigSchema {
-    #[vesc_config(offset = 4)]
-    pub version: u8,
-    #[vesc_config(offset = 5)]
-    pub equilibrium_mode: u8,
-    #[vesc_config(offset = 6)]
-    pub pole_pairs: u16,
-    #[vesc_config(offset = 8)]
-    pub radius_m: f32,
-    #[vesc_config(offset = 12)]
-    pub kt_nm_per_a: f32,
-    #[vesc_config(offset = 16)]
-    pub mass_kg: f32,
-    #[vesc_config(offset = 20)]
-    pub wheel_inertia_kg_m2: f32,
-    #[vesc_config(offset = 24)]
-    pub posture_gain_deg_per_grade: f32,
-    #[vesc_config(offset = 28)]
-    pub drive_a: f32,
-    #[vesc_config(offset = 32)]
-    pub brake_a: f32,
-    #[vesc_config(offset = 36)]
-    pub discharge_a: f32,
-    #[vesc_config(offset = 40)]
-    pub charge_a: f32,
-    #[vesc_config(offset = 44)]
-    pub min_v: f32,
-    #[vesc_config(offset = 48)]
-    pub max_v: f32,
-    #[vesc_config(offset = 52)]
-    pub resistance_ohm: f32,
-}
-
 pub(crate) const fn encode_image(settings: KeelSettings) -> [u8; IMAGE_LEN] {
     let board = settings.board();
     let mut image = [0; IMAGE_LEN];
@@ -204,7 +167,7 @@ pub(crate) const fn encode_image(settings: KeelSettings) -> [u8; IMAGE_LEN] {
     write_byte(&mut image, 2, b'0');
     write_byte(&mut image, 3, b'2');
     write_byte(&mut image, 4, 1);
-    write_byte(&mut image, 5, board.mode().wire_code());
+    write_byte(&mut image, 5, board.mode().id());
     write_u16_le(&mut image, 6, board.pole_pairs());
     let values = config_floats(settings);
     let mut offset = 8_usize;
@@ -234,7 +197,7 @@ pub(crate) fn decode_image(bytes: &[u8; IMAGE_LEN]) -> Result<KeelSettings, Conf
         .get(60..64)
         .and_then(|slice| slice.try_into().ok())
         .ok_or(ConfigParseError::InvalidLength)?;
-    if crc32(prefix) != u32::from_le_bytes(stored_crc_bytes) {
+    if vesc_protocol::crc32_ieee(prefix) != u32::from_le_bytes(stored_crc_bytes) {
         return Err(ConfigParseError::ChecksumMismatch);
     }
     let mode_byte = *bytes.get(5).ok_or(ConfigParseError::InvalidLength)?;
@@ -358,12 +321,6 @@ impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
     }
 }
 
-impl Default for KeelConfigImage {
-    fn default() -> Self {
-        Self::from_raw_bytes(encode_image(KeelSettings::DEFAULT))
-    }
-}
-
 const fn config_floats(settings: KeelSettings) -> [f32; 12] {
     let board = settings.board();
     [
@@ -380,30 +337,6 @@ const fn config_floats(settings: KeelSettings) -> [f32; 12] {
         settings.max_v(),
         settings.resistance_ohm(),
     ]
-}
-
-const fn crc32_with_poly(bytes: &[u8], poly: u32, limit: usize) -> u32 {
-    let mut crc = !0_u32;
-    let mut index = 0_usize;
-    let mut remaining = bytes;
-    while index < limit {
-        let Some((&byte, tail)) = remaining.split_first() else {
-            break;
-        };
-        crc ^= u32::from_le_bytes([byte, 0, 0, 0]);
-        let mut bit = 0_u8;
-        while bit < 8 {
-            crc = (crc >> 1) ^ (poly & 0_u32.wrapping_sub(crc & 1));
-            bit = bit.saturating_add(1);
-        }
-        index = index.saturating_add(1);
-        remaining = tail;
-    }
-    !crc
-}
-
-const fn crc32(bytes: &[u8]) -> u32 {
-    crc32_with_poly(bytes, 0xedb8_8320, bytes.len())
 }
 
 const fn write_bytes_at<const N: usize>(bytes: &mut [u8; N], index: usize, encoded: &[u8]) {
@@ -448,7 +381,10 @@ const fn write_u32_le<const N: usize>(bytes: &mut [u8; N], index: usize, value: 
 }
 
 const fn crc32_image_prefix(image: &[u8; IMAGE_LEN]) -> u32 {
-    crc32_with_poly(image, 0xedb8_8320, 60)
+    let Some((prefix, _)) = image.split_first_chunk::<60>() else {
+        return 0;
+    };
+    vesc_protocol::crc32_ieee(prefix)
 }
 
 #[cfg(test)]

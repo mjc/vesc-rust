@@ -14,7 +14,7 @@ use crate::protocol::{
 use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::{
     AppDataReply, AppDataReplyError, BatteryVoltage, Firmware, FirmwareFault,
-    FirmwareFaultWireCode, MotorTelemetry, Ratio, SignedRatio, SystemInstant,
+    FirmwareFaultWireCode, FirmwareMotorTelemetry, Ratio, SignedRatio, SystemInstant,
 };
 
 /// Wait-free snapshot published by Main/Config for `AppData` telemetry and data recorder draining.
@@ -85,7 +85,7 @@ fn realtime_live_values(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn sample_telemetry(
     payloads: &mut RideData,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     mask1: RtMask1,
     mask2: RtMask2,
 ) -> FloatOutBoyAllDataLiveValues {
@@ -141,7 +141,7 @@ fn sample_telemetry(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn all_data(
     shared: &FloatOutBoyShared,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
@@ -256,7 +256,7 @@ pub(in crate::package) fn realtime_ids(reply: &mut AppDataReply<'_>) -> bool {
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn realtime_data(
     shared: &FloatOutBoyShared,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
     now: &mut impl FnMut() -> SystemInstant,
 ) -> bool {
@@ -314,7 +314,7 @@ fn realtime_header_from_snapshot(
 pub(in crate::package) fn realtime_selected(
     shared: &FloatOutBoyShared,
     fw: Firmware,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
     now: &mut impl FnMut() -> SystemInstant,

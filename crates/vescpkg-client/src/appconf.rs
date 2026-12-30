@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use serde_json::{Map, Number, Value};
@@ -22,6 +21,8 @@ use vesc_protocol::appconf::{AppConfFieldSpec, AppConfWireType};
 use vesc_protocol::comm::{COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT};
 
 use crate::error::VescClientError;
+use crate::hex::encode_lower_hex;
+use crate::json::{reject_unknown_keys, required_str};
 use crate::profile::format_controller_uuid;
 use crate::session::{FirmwareVersionInfo, VescSession};
 
@@ -136,7 +137,8 @@ impl AppConfProvenance {
         reject_unknown_keys(
             obj,
             &["controller_uuid", "hw_name", "firmware_version", "can_node"],
-            "provenance",
+            Some("provenance"),
+            AppConfClientError::InvalidDocument,
         )?;
         let controller_uuid = optional_string_field(obj, "controller_uuid")?;
         let hw_name = optional_string_field(obj, "hw_name")?;
@@ -233,7 +235,8 @@ impl AppConfExportDocument {
                 "provenance",
                 "fields",
             ],
-            "root",
+            Some("root"),
+            AppConfClientError::InvalidDocument,
         )?;
 
         let version = obj
@@ -250,10 +253,12 @@ impl AppConfExportDocument {
             )));
         }
 
-        let schema_label = required_str(obj, "firmware_schema")?;
+        let schema_label =
+            required_str(obj, "firmware_schema", AppConfClientError::InvalidDocument)?;
         let firmware_schema = parse_schema_label(schema_label)?;
 
-        let signature_str = required_str(obj, "signature_hex")?;
+        let signature_str =
+            required_str(obj, "signature_hex", AppConfClientError::InvalidDocument)?;
         let parsed_signature = parse_signature_hex(signature_str)?;
         if parsed_signature != firmware_schema.signature() {
             return Err(AppConfClientError::InvalidDocument(format!(
@@ -262,8 +267,17 @@ impl AppConfExportDocument {
             )));
         }
 
-        let raw_hex_str = required_str(obj, "raw_hex")?;
-        let raw_bytes = decode_hex(raw_hex_str)?;
+        let raw_hex_str = required_str(obj, "raw_hex", AppConfClientError::InvalidDocument)?;
+        let raw_bytes = crate::hex::decode_hex(raw_hex_str).map_err(|err| match err {
+            crate::hex::HexDecodeError::NotAscii | crate::hex::HexDecodeError::OddLength => {
+                AppConfClientError::InvalidDocument(
+                    "`raw_hex` must be an even-length ASCII hex string".to_owned(),
+                )
+            }
+            crate::hex::HexDecodeError::InvalidByte(pair) => AppConfClientError::InvalidDocument(
+                format!("invalid hex byte `{pair}` in `raw_hex`"),
+            ),
+        })?;
         let image = AppConfImage::parse_for_schema(firmware_schema, &raw_bytes)?;
 
         let provenance = match obj.get("provenance") {
@@ -326,7 +340,16 @@ impl AppConfExportDocument {
                 expected_schema.signature()
             )));
         }
-        let raw_bytes = decode_hex(&self.raw_hex)?;
+        let raw_bytes = crate::hex::decode_hex(&self.raw_hex).map_err(|err| match err {
+            crate::hex::HexDecodeError::NotAscii | crate::hex::HexDecodeError::OddLength => {
+                AppConfClientError::InvalidDocument(
+                    "`raw_hex` must be an even-length ASCII hex string".to_owned(),
+                )
+            }
+            crate::hex::HexDecodeError::InvalidByte(pair) => AppConfClientError::InvalidDocument(
+                format!("invalid hex byte `{pair}` in `raw_hex`"),
+            ),
+        })?;
         AppConfImage::parse_for_schema(expected_schema, &raw_bytes)
             .map_err(AppConfClientError::Protocol)
     }
@@ -885,27 +908,6 @@ fn optional_u8_field(
     }
 }
 
-fn required_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, AppConfClientError> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppConfClientError::InvalidDocument(format!("missing string field `{key}`")))
-}
-
-fn reject_unknown_keys(
-    obj: &Map<String, Value>,
-    allowed: &[&str],
-    context: &str,
-) -> Result<(), AppConfClientError> {
-    for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(AppConfClientError::InvalidDocument(format!(
-                "unknown field `{key}` in {context}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn parse_schema_label(label: &str) -> Result<AppConfSchemaVersion, AppConfClientError> {
     match label {
         "6.06" => Ok(AppConfSchemaVersion::V6_06),
@@ -934,26 +936,5 @@ fn parse_signature_hex(input: &str) -> Result<u32, AppConfClientError> {
         AppConfClientError::InvalidDocument(format!(
             "invalid hexadecimal `signature_hex` `{input}`"
         ))
-    })
-}
-
-fn encode_lower_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-fn decode_hex(input: &str) -> Result<Vec<u8>, AppConfClientError> {
-    crate::hex::decode_hex(input).map_err(|err| match err {
-        crate::hex::HexDecodeError::NotAscii | crate::hex::HexDecodeError::OddLength => {
-            AppConfClientError::InvalidDocument(
-                "`raw_hex` must be an even-length ASCII hex string".to_owned(),
-            )
-        }
-        crate::hex::HexDecodeError::InvalidByte(pair) => {
-            AppConfClientError::InvalidDocument(format!("invalid hex byte `{pair}` in `raw_hex`"))
-        }
     })
 }

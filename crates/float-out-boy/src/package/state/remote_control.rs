@@ -1,13 +1,10 @@
 use crate::config::FloatOutBoyConfigImage;
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant};
+use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::{
-    Angle, AngularVelocity, MotorCurrent, SampleRate, SignedRatio, Speed, SystemInstant,
-    VescSeconds,
-};
-use vescpkg_rs::{
-    FirmwareInputs, HighResInstant, SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection,
-    SmoothSetpointMultiplier,
+    Angle, AngularVelocity, FilteredSlewMultiplier, FirmwareInputs, HighResInstant, MotorCurrent,
+    SampleRate, SignedRatio, Speed, SystemInstant, VescSeconds,
 };
 
 const REMOTE_INPUT_TIMEOUT: VescSeconds = VescSeconds::from_seconds(0.5);
@@ -274,7 +271,9 @@ impl RemoteControlState {
         if normalized == 0.0 {
             self.move_target = match self.ownership {
                 RemoteInputOwnership::PhysicalMove { idle_epoch }
-                    if now.wrapping_duration_since(idle_epoch) <= REMOTE_MOVE_IDLE_TIMEOUT =>
+                    if now
+                        .checked_duration_since(idle_epoch)
+                        .is_none_or(|age| age <= REMOTE_MOVE_IDLE_TIMEOUT) =>
                 {
                     Some(Speed::ZERO)
                 }
@@ -286,7 +285,9 @@ impl RemoteControlState {
                 }
             };
         } else if maximum_move_speed > Speed::ZERO
-            && now.wrapping_duration_since(disengage_epoch) > move_grace.saturating_to_ticks()
+            && now
+                .checked_duration_since(disengage_epoch)
+                .is_some_and(|age| age > move_grace.saturating_to_ticks())
         {
             self.move_target = Some(remote_move_target(move_input, maximum_move_speed));
             self.ownership = RemoteInputOwnership::PhysicalMove { idle_epoch: now };
@@ -342,7 +343,7 @@ impl RemoteControlState {
         self.tilt_setpoint.update(
             target,
             SmoothSetpointDirection::Forward,
-            SmoothSetpointMultiplier::ONE,
+            FilteredSlewMultiplier::ONE,
             elapsed,
         );
         self.tilt_setpoint.value()

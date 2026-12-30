@@ -10,6 +10,7 @@ mod mode;
 pub use self::hardware::FloatOutBoyHardwareLedsConfig;
 pub use self::mode::FloatOutBoyLedMode;
 
+use vesc_math::DivConst;
 use vescpkg_rs::{Ratio, VescSeconds};
 
 const LED_FADE_STEP: Ratio = Ratio::from_ratio_const(3.0 / 30.0);
@@ -170,11 +171,6 @@ fn color_pixel(color: FloatOutBoyLedColor) -> LedPixel {
         .unwrap_or(0)
 }
 
-fn refloat_led_gamma(channel: u8) -> u8 {
-    let channel = u16::from(channel);
-    u8::try_from(channel.saturating_mul(channel.saturating_add(1)) / 256).unwrap_or_default()
-}
-
 fn blend_pixel(original: LedPixel, target: LedPixel, brightness: f32, blend: f32) -> LedPixel {
     let blend = Ratio::clamped(blend).as_ratio();
     if blend <= 0.0 {
@@ -208,7 +204,6 @@ fn blend_colors(first: LedPixel, second: LedPixel, blend: f32) -> LedPixel {
 fn finite_or_zero(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
-
 vescpkg_rs::wire_enum! {
 /// Float Out Boy LED animation mode.
 pub enum FloatOutBoyLedAnimationMode {
@@ -1123,7 +1118,7 @@ const fn map_strip_index(index: usize, len: usize, reverse: bool) -> usize {
 
 fn red_bar_count(pixel_count: u8, red_percentage: Ratio) -> usize {
     usize::from(crate::protocol::saturating_trunc_f32_to_u8(
-        vescpkg_rs_units::math::round(f32::from(pixel_count) * red_percentage.as_ratio()),
+        vesc_math::round(f32::from(pixel_count) * red_percentage.as_ratio()),
     ))
 }
 
@@ -1168,13 +1163,13 @@ impl FloatOutBoyLedStripFrame {
             .unwrap_or(0)
     }
 
-    /// Gamma-correct and reorder one packed `0xWWRRGGBB` pixel for a physical strip.
+    /// Gamma-correct (`round(c^2 / 255)`) and reorder one packed `0xWWRRGGBB` pixel for a physical strip.
     #[must_use]
     pub(crate) fn color_channels(
         pixel: LedPixel,
         order: FloatOutBoyLedColorOrder,
     ) -> ([u8; 4], usize) {
-        let [white, red, green, blue] = pixel.to_be_bytes().map(refloat_led_gamma);
+        let [white, red, green, blue] = pixel.to_be_bytes().map(|c| vesc_math::scale_u8(c, c));
         match order {
             FloatOutBoyLedColorOrder::Grb => ([green, red, blue, 0], 3),
             FloatOutBoyLedColorOrder::Grbw => ([green, red, blue, white], 4),
@@ -1243,7 +1238,7 @@ impl FloatOutBoyLedStripFrame {
         let len = self.len();
         let progress = f32::from(self.count) * value.as_ratio();
         let offset = usize::from(crate::protocol::saturating_trunc_f32_to_u8(progress));
-        let remaining = (progress - vescpkg_rs_units::math::floor(progress)) * 0.7;
+        let remaining = (progress - vesc_math::floor(progress)) * 0.7;
         let red_offset = len.saturating_sub(red_end_count);
 
         for index in 0..len {
@@ -1277,7 +1272,7 @@ impl FloatOutBoyLedStripFrame {
     ) {
         let len_float = f32::from(self.count);
         let progress = len_float * battery.as_ratio();
-        let floor_progress = vescpkg_rs_units::math::floor(progress);
+        let floor_progress = vesc_math::floor(progress);
         let ceil_progress = if progress > floor_progress {
             floor_progress + 1.0
         } else {
@@ -1380,7 +1375,7 @@ impl FloatOutBoyLedStripFrame {
                 refloat_cosine_progress(time),
             ),
             FloatOutBoyLedAnimationMode::Strobe => {
-                let color = if vescpkg_rs_units::math::fmod(time, 2.0) >= 1.0 {
+                let color = if vesc_math::fmod(time, 2.0) >= 1.0 {
                     bar.secondary_color
                 } else {
                     bar.primary_color
@@ -1563,11 +1558,11 @@ impl FloatOutBoyLedStripFrame {
             return;
         }
         let len_float = f32::from(self.count);
-        let tail = f32::from((self.count / 3).saturating_add(1));
+        let tail = f32::from(self.count.div_const::<3>().saturating_add(1));
         let time = time * 0.7;
         let backlight = if time > 0.3 { 0.08 } else { 0.0 };
-        let first = len_float * vescpkg_rs_units::math::fmod(time, 2.0) - 0.5 * len_float - 1.0;
-        let second = 1.5 * len_float - len_float * vescpkg_rs_units::math::fmod(time - 1.0, 2.0);
+        let first = len_float * vesc_math::fmod(time, 2.0) - 0.5 * len_float - 1.0;
+        let second = 1.5 * len_float - len_float * vesc_math::fmod(time - 1.0, 2.0);
         let primary = color_pixel(bar.primary_color);
         let secondary = color_pixel(bar.secondary_color);
         let brightness = brightness.as_ratio();
@@ -1594,7 +1589,7 @@ impl FloatOutBoyLedStripFrame {
     }
 
     fn render_felony(&mut self, bar: &FloatOutBoyLedBarConfig, brightness: Ratio, time: f32) {
-        let phase = vescpkg_rs_units::math::fmod(time, 0.15);
+        let phase = vesc_math::fmod(time, 0.15);
         let len = self.len();
         let stop = len / 2;
         let start = stop.saturating_add(len & 1);
@@ -1620,16 +1615,17 @@ impl FloatOutBoyLedStripFrame {
     fn render_rainbow(&mut self, mode: FloatOutBoyLedAnimationMode, brightness: Ratio, time: f32) {
         let target = match mode {
             FloatOutBoyLedAnimationMode::RainbowCycle => {
-                let step = crate::protocol::saturating_trunc_f32_to_u8(
-                    vescpkg_rs_units::math::fmod(time.max(0.0) * 10.0, 10.0),
-                ) % 10;
+                let step = crate::protocol::saturating_trunc_f32_to_u8(vesc_math::fmod(
+                    time.max(0.0) * 10.0,
+                    10.0,
+                ))
+                .rem_const::<10>();
                 let hue = crate::protocol::saturating_trunc_f32_to_u8(f32::from(step) * 25.5);
                 refloat_hue_to_pixel(hue)
             }
             FloatOutBoyLedAnimationMode::RainbowFade => {
-                let hue = crate::protocol::saturating_trunc_f32_to_u8(
-                    vescpkg_rs_units::math::fmod(time, 1.0) * 255.0,
-                );
+                let hue =
+                    crate::protocol::saturating_trunc_f32_to_u8(vesc_math::fmod(time, 1.0) * 255.0);
                 refloat_hue_to_pixel(hue)
             }
             FloatOutBoyLedAnimationMode::RainbowRoll => {
@@ -1637,14 +1633,15 @@ impl FloatOutBoyLedStripFrame {
                     return;
                 }
                 let len_float = f32::from(self.count);
-                let offset = vescpkg_rs_units::math::fmod(time, 1.0) * 255.0;
+                let offset = vesc_math::fmod(time, 1.0) * 255.0;
                 let brightness = brightness.as_ratio();
                 for (index, pixel) in self.pixels_mut().iter_mut().enumerate() {
                     let index = u8::try_from(index).unwrap_or_default();
                     let raw_hue = 255.0 / len_float * f32::from(index) + offset;
-                    let hue = crate::protocol::saturating_trunc_f32_to_u8(
-                        vescpkg_rs_units::math::fmod(raw_hue.max(0.0), 256.0),
-                    );
+                    let hue = crate::protocol::saturating_trunc_f32_to_u8(vesc_math::fmod(
+                        raw_hue.max(0.0),
+                        256.0,
+                    ));
                     *pixel = blend_pixel(*pixel, refloat_hue_to_pixel(hue), brightness, 1.0);
                 }
                 return;
@@ -1732,7 +1729,7 @@ fn build_cipher_map(seed: u32, len: usize) -> [u8; MAX_LED_STRIP_PIXELS] {
 }
 
 fn refloat_cosine_progress(time: f32) -> f32 {
-    let rounded = vescpkg_rs_units::math::round(time);
+    let rounded = vesc_math::round(time);
     let mut x = (time - rounded) * core::f32::consts::PI;
     x *= x;
     let cosine = 2.5 * x / (x + core::f32::consts::PI * core::f32::consts::PI);

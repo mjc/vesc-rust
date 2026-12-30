@@ -139,17 +139,20 @@ mod firmware_str;
 pub mod gnss;
 mod lifecycle_core;
 pub mod logging;
-/// Hardware `vsqrt.f32` override on Cortex-M4F; falls back to `vescpkg_rs_units::math::sqrt`.
+/// Hardware `vsqrt.f32` override on Cortex-M4F; falls back to `vesc_math::sqrt`.
 #[cfg(feature = "math")]
 mod sqrt;
 #[cfg(feature = "math")]
 pub(crate) use sqrt::sqrt;
-/// Allocation-free filters, slews, kinematics, and ring-index math helpers.
+/// Allocation-free filters, slews, and kinematics helpers.
 pub mod numeric;
 pub mod nvm;
 pub mod packet;
 pub mod plot;
 pub mod pwm;
+/// Allocation-free overwriting FIFO byte ring buffer.
+pub mod ring;
+pub use ring::ByteRingBuffer;
 pub mod runtime;
 pub mod sample_rate_tracker;
 pub mod settings;
@@ -368,19 +371,18 @@ pub use settings::{
     FirmwareFloatSetting, FirmwareIntSetting, FirmwareSettings, SettingsError, SettingsMut,
 };
 pub use time::{FirmwareClock, FixedRateLoopTiming, HighResInstant, SampleTime, TimedSnapshot};
-pub use vesc_protocol::app_data as protocol_app_data;
-pub use vesc_protocol::buffer as protocol_buffer;
 pub use vesc_protocol::{UnknownWireId, wire_enum};
-pub use vescpkg_rs_sys::{AbiError, Stm32AbiRevision, VescIfPresence};
-use vescpkg_rs_units as units;
-pub use vescpkg_rs_units::{
-    Acceleration, AccelerationG, Angle, AngularVelocity, BoundedUnitError, Charge, Current,
-    DeciampCurrent, Distance, DistancePerEnergy, Energy, EnergyPerDistance, FluxLinkage, Frequency,
-    Height, Inductance, Latitude, Longitude, MagneticFluxDensity, Percent, Power, PropulsionGain,
+use vesc_units as units;
+pub use vesc_units::{
+    Acceleration, AccelerationG, Angle, AngularVelocity, BoundedCentiampCurrent, BoundedU32,
+    BoundedUnitError, CentiampCurrent, Charge, Current, DeciampCurrent, DecivoltVoltage, Distance,
+    DistancePerEnergy, Energy, EnergyPerDistance, FluxLinkage, Frequency, Height, Inductance,
+    Latitude, Longitude, MagneticFluxDensity, MilliohmResistance, Percent, Power, PropulsionGain,
     PropulsionGainError, Ratio, Resistance, Rpm, RpmPerSecond, STANDARD_GRAVITY_MPS2,
     SYSTEM_TICK_RATE_HZ, SampleRate, SignedRatio, Speed, SystemInstant, TachometerSteps,
     Temperature, TickDuration, Torque, VescSeconds, Voltage,
 };
+pub use vescpkg_rs_sys::{AbiError, Stm32AbiRevision, VescIfPresence};
 
 #[cfg(feature = "alloc")]
 pub use alloc::{FallibleArc, FallibleBox, VescAllocator};
@@ -403,8 +405,6 @@ pub use extension::{
     LispListError, LispMessageError, LispProcess, LispSymbol, LispValue,
 };
 pub use fault_history::{FIRMWARE_FAULT_ALERT_ID, FirmwareFaultHistory, FirmwareFaultRecord};
-#[allow(deprecated)]
-pub use input::{ControllerInput, RemoteInput};
 pub use inputs::{
     FirmwareInputs, InputError, InputsEffects, PpmSnapshot, RemoteInputSnapshot, ShutdownInhibit,
     TimeoutSnapshot,
@@ -414,10 +414,7 @@ pub use logging::{FirmwareLog, LogError};
 pub use numeric::BiquadLowPass;
 #[cfg(feature = "math")]
 pub use numeric::MotorKinematicsConfig;
-pub use numeric::{
-    FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier, MotorKinematics, SmoothSetpoint,
-    SmoothSetpointConfig, SmoothSetpointDirection, SmoothSetpointMultiplier,
-};
+pub use numeric::{FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier, MotorKinematics};
 
 // Exported macros need public implementation hooks after downstream expansion.
 // Keep those hooks in one hidden namespace instead of the package-author root.
@@ -439,7 +436,7 @@ pub use bms::{
 pub use firmware::{
     AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyBuffer, AppDataReplyError,
     AppDataReplyOutcome, AppDataReplyStorage, ConfigBytes, ConfigXml, CustomConfigHandler,
-    FirmwareEffects, MAX_APP_DATA_PAYLOAD_LEN, NoAppDataReply, PacketWriter, SlowIo,
+    FirmwareEffects, MAX_APP_DATA_PAYLOAD_LEN, NoAppDataReply, SlowIo,
 };
 pub(crate) use firmware::{firmware_array, loader_info_mut};
 pub use gnss::{Gnss, GnssError, GnssSnapshot};
@@ -456,8 +453,7 @@ pub use imu::{
 pub use init::{PackageStartContext, PackageStartError, PayloadInit, ServiceStatus, VescPackage};
 pub use motor::{
     DirectionalCurrentLimits, FirmwareMotorOutput, FirmwareMotorTelemetry, MotorCommandError,
-    MotorCommandSession, MotorOutput, MotorReleaseOutcome, MotorSessionError, MotorTelemetry,
-    current_limit_saturation,
+    MotorCommandSession, MotorReleaseOutcome, MotorSessionError, current_limit_saturation,
 };
 pub use nvm::{Nvm, NvmCapacity, NvmEffects, NvmError, NvmOffset};
 #[cfg(feature = "alloc")]
@@ -498,8 +494,6 @@ pub mod haptic;
 pub mod imu;
 /// Device package entrypoint and loader-hook helpers.
 mod init;
-/// Compatibility controller-input view used by older package ports.
-mod input;
 /// Typed controller input and output-safety helpers for package code.
 pub mod inputs;
 /// Motor telemetry bindings and convenience wrappers for package code.
@@ -542,9 +536,9 @@ pub mod prelude {
         ExtensionName, ExtensionRegistration, Firmware, FirmwareClock, FirmwareEffects,
         FirmwareSemaphore, FirmwareThreadControl, FirmwareThreads, FromLispArgs, FromLispValue,
         HighResInstant, IntoLispValue, LbmExtension, LispArgs, LispCtx, LispValue, PackageMutex,
-        PackageStartContext, PackageStartError, PackageStopDisposition, PacketWriter, PayloadInit,
-        SampleTime, SemaphoreWaitOutcome, ServiceStatus, ThreadName, ThreadWorkingAreaSize,
-        TimedSnapshot, VescPackage, Worker,
+        PackageStartContext, PackageStartError, PackageStopDisposition, PayloadInit, SampleTime,
+        SemaphoreWaitOutcome, ServiceStatus, ThreadName, ThreadWorkingAreaSize, TimedSnapshot,
+        VescPackage, Worker,
     };
     #[cfg(feature = "alloc")]
     pub use crate::{FallibleArc, FallibleBox, VescAllocator};
@@ -584,7 +578,7 @@ mod tests {
     };
     use vesc_protocol::app_data::parse_app_data_header;
     use vesc_protocol::buffer::{BeReader, BeWriter};
-    use vescpkg_rs_units::{
+    use vesc_units::{
         AccelerationG, Angle, AngularVelocity, Current, Distance, Energy, FluxLinkage, Frequency,
         Inductance, Latitude, Longitude, Power, Ratio, Resistance, Rpm, SampleRate, SignedRatio,
         Speed, SystemInstant, TickDuration, VescSeconds, Voltage,

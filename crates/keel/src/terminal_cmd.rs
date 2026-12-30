@@ -2,6 +2,7 @@
 //! Allocation-free terminal reporting for Keel Balance.
 
 use core::ffi::CStr;
+use vesc_math::DivConst;
 use vescpkg_rs::{
     Current, Firmware, FirmwareEffects, FirmwareFaultWireCode, FirmwareLog, Resistance,
     StatefulTerminalHandler, TerminalArgs, VescSeconds, Voltage,
@@ -180,7 +181,7 @@ fn write_fixed<const N: usize>(log: &mut FirmwareLog<N>, value: f32) {
     if value.is_sign_negative() {
         log.write_bytes(b"-");
     }
-    let (whole, fractional) = (scaled / 1000, scaled % 1000);
+    let (whole, fractional) = scaled.div_rem_const::<1_000>();
     log.write_u32(whole);
     log.write_bytes(b".");
     if fractional < 100 {

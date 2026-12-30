@@ -130,6 +130,12 @@ pub fn __custom_config_xml_addr(func: crate::ffi::CustomConfigXml) -> usize {
     func as usize
 }
 
+#[doc(hidden)]
+#[must_use]
+pub fn __vescpkg_current_program_address() -> u32 {
+    crate::runtime::current_package_program_address().get()
+}
+
 pub use crate::init::{
     PackageTrampolines, dispatch_app_data, dispatch_custom_config_get, dispatch_custom_config_set,
     dispatch_custom_config_xml, dispatch_imu_read, run_package_init,

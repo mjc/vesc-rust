@@ -1,7 +1,7 @@
 use super::DeployError;
-use crate::loopback::LoopbackTarget;
 use crate::package_install::{PackageInstallError, qml_uncompress};
 use crate::package_transport::{BtlePackageInstallTransport, QmlAppMetadata};
+use vescpkg_client::DeviceTarget;
 
 /// Decoded payload state from `COMM_GET_QML_UI_APP`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,8 +426,8 @@ pub fn extract_qml_tab_title(qml: &str) -> Option<String> {
 /// # Errors
 ///
 /// Returns an error when BLE, firmware preflight, or the `COMM_GET_QML_UI_APP` transfer fails.
-pub fn run_qml_read_probe(target: LoopbackTarget) -> Result<QmlReadProbeReport, DeployError> {
-    let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
+pub fn run_qml_read_probe(target: DeviceTarget) -> Result<QmlReadProbeReport, DeployError> {
+    let transport = BtlePackageInstallTransport::new();
     transport.open(target).map_err(DeployError::Transport)?;
     let result = (|| {
         let metadata = transport

@@ -10,58 +10,12 @@ use super::{
     PackageInstallArgs, PackagePackArgs, PackageRunArgs, ResolveArgs, SizeReportArgs,
     SizeReportInput, WatchArgs,
 };
-use crate::{build, deploy, elf_audit, package_format, package_install, size_report};
-
-pub(super) fn run_control_loop_deploy(command: DeployArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("control-loop-deploy failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let compression = command.build.compression;
-    let plan = PackageBuildPlan::from_build_args(command.build);
-    let package_path = match build_package(&plan) {
-        Ok(package_path) => package_path,
-        Err(error) => {
-            eprintln!("control-loop-deploy build failed: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    let options = package_install::PackageInstallOptions {
-        skip_qml: command.skip_qml,
-        compression,
-        plain_progress: command.plain_progress,
-    };
-    match package_install::install_over_ble_with_options(&package_path, target.clone(), options) {
-        Ok(report) => println!("Installed {}", report.package_name),
-        Err(error) => {
-            eprintln!("control-loop-deploy install failed: {error}");
-            return ExitCode::from(1);
-        }
-    }
-    match deploy::run_control_loop_probe(target, |event| println!("control-loop: {event}")) {
-        Ok(report) => {
-            println!(
-                "control-loop-deploy ok: samples={} elapsed={:?} jitter={:?}",
-                report.statuses().len(),
-                report.elapsed(),
-                report.timing().jitter(),
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("control-loop-deploy probe failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
+use crate::{build, elf_audit, package, package_format, package_install, size_report};
 
 pub(super) fn run_deploy(command: DeployArgs) -> ExitCode {
     let compression = command.build.compression;
     let plan = PackageBuildPlan::from_build_args(command.build);
-    let device_target = match command.device.try_into_loopback_target() {
+    let device_target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("deploy failed: {error}");
@@ -183,10 +137,7 @@ pub(super) fn run_inspect(args: InspectArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn package_inspection_text(
-    package: &package_install::VescPackage,
-    path: &std::path::Path,
-) -> String {
+fn package_inspection_text(package: &package::Package, path: &std::path::Path) -> String {
     let mut report = format!(
         "Package: {}\nDescription: {}\nPath: {}\nLisp data: {} bytes\n",
         package.name,
@@ -210,7 +161,7 @@ fn package_inspection_text(
 }
 
 fn package_inspection_json(
-    package: &package_install::VescPackage,
+    package: &package::Package,
     path: &std::path::Path,
 ) -> serde_json::Value {
     let qml = package.qml_app_ui.as_ref();
@@ -438,7 +389,7 @@ impl PackageBuildPlan {
         build::resolve_package_artifacts(root, self.cargo_options()?, build_first)
     }
 
-    fn inspect_archive(&self) -> Result<(PathBuf, package_install::VescPackage), String> {
+    fn inspect_archive(&self) -> Result<(PathBuf, package::Package), String> {
         let Self::InspectArchive(path) = self else {
             return Err("Cargo package plan does not contain an archive to inspect".to_owned());
         };
@@ -581,7 +532,7 @@ pub(super) fn run_package_pack(command: &PackagePackArgs) -> ExitCode {
 }
 
 pub(super) fn run_package_install(command: PackageInstallArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("package install failed: {error}");
@@ -599,7 +550,7 @@ pub(super) fn run_package_install(command: PackageInstallArgs) -> ExitCode {
 
 fn run_package_install_with_target(
     package_path: PathBuf,
-    target: crate::loopback::LoopbackTarget,
+    target: vescpkg_client::DeviceTarget,
     skip_qml: bool,
     compression: crate::package_format::PackageCompression,
     plain_progress: bool,
@@ -622,7 +573,7 @@ fn run_package_install_with_target(
 }
 
 pub(super) fn run_package_run(command: PackageRunArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("package run failed: {error}");
@@ -651,7 +602,7 @@ pub(super) fn run_package_run(command: PackageRunArgs) -> ExitCode {
 
 enum WatchInstallMode {
     BuildOnly,
-    AutoInstall(crate::loopback::LoopbackTarget),
+    AutoInstall(vescpkg_client::DeviceTarget),
 }
 
 pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
@@ -688,7 +639,7 @@ pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
         }
     };
     let install_mode = if auto_install {
-        match device.try_into_loopback_target() {
+        match device.try_into_target() {
             Ok(target) => WatchInstallMode::AutoInstall(target),
             Err(error) => {
                 eprintln!("watch --auto-install requires a valid device target: {error}");
@@ -875,7 +826,7 @@ fn collect_package_inputs(
 }
 
 pub(super) fn run_package_erase(command: PackageEraseArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("package erase failed: {error}");

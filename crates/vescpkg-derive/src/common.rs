@@ -1,5 +1,6 @@
 use proc_macro2::{Literal, Span, TokenStream};
 use quote::quote;
+use std::collections::HashSet;
 use syn::parse::ParseStream;
 use syn::spanned::Spanned;
 use syn::{Expr, ExprArray, ExprLit, Ident, Lit, Path, Result, Token, Type};
@@ -341,6 +342,32 @@ pub(crate) fn upper_field_const_ident(field: &Ident) -> Ident {
     let stripped = raw.strip_prefix("r#").unwrap_or(&raw);
     let upper = format!("{}_FIELD", stripped.to_ascii_uppercase());
     Ident::new(&upper, field.span())
+}
+
+pub(crate) fn allow_dead_code_attr(reason: &str) -> TokenStream {
+    let span = Span::mixed_site();
+    let allow_ident = Ident::new("allow", span);
+    let dead_ident = Ident::new("dead_code", span);
+    let reason_ident = Ident::new("reason", span);
+    quote!(#[#allow_ident(#dead_ident, #reason_ident = #reason)])
+}
+
+pub(crate) fn record_unique_meta_key(
+    meta: &syn::meta::ParseNestedMeta<'_>,
+    seen: &mut HashSet<String>,
+) -> Result<()> {
+    let key = meta
+        .path
+        .get_ident()
+        .map(ToString::to_string)
+        .ok_or_else(|| syn::Error::new(meta.path.span(), "attribute name must be an identifier"))?;
+    if !seen.insert(key.clone()) {
+        return Err(syn::Error::new(
+            meta.path.span(),
+            format!("duplicate `{key}` attribute"),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn literal_usize(expr: &Expr) -> Option<usize> {

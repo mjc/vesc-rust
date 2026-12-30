@@ -110,9 +110,10 @@ pub enum InfoReply<'a> {
 /// if a multi-byte response does not match v1 (`3 B`) or v2 (`version == 2`, `>= 58 B`).
 pub fn decode_info_body(after_cmd: &[u8]) -> Result<InfoReply<'_>, DecodeError> {
     if let [version, build, led_type] = *after_cmd {
+        let (major, minor) = vesc_math::div_rem_const_u8::<10>(version);
         return Ok(InfoReply::V1(InfoV1 {
-            major: version / 10,
-            minor: version % 10,
+            major,
+            minor,
             build,
             led_type,
         }));
@@ -220,6 +221,21 @@ mod tests {
             Capabilities::LEDS | Capabilities::EXTERNAL_LEDS | Capabilities::DATA_RECORDER
         );
         assert_eq!(info.raw_capabilities() & unknown_bit, unknown_bit);
+    }
+
+    #[test]
+    fn decodes_info_v1_version_across_all_bytes() {
+        for version in 0u8..=u8::MAX {
+            assert_eq!(
+                decode_info_body(&[version, 7, 3]),
+                Ok(InfoReply::V1(InfoV1 {
+                    major: version / 10,
+                    minor: version % 10,
+                    build: 7,
+                    led_type: 3,
+                }))
+            );
+        }
     }
 
     proptest! {

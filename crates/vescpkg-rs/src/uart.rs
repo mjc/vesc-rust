@@ -150,6 +150,40 @@ impl UartSession {
                 .map_err(|_| UartError::InvalidRead),
         }
     }
+
+    /// Drain currently available RX bytes into `buf` without sleeping or spinning.
+    ///
+    /// Returns `Ok(0)` when no byte is immediately ready (after probing slot
+    /// availability for an empty buffer). If an error occurs after at least one
+    /// byte has already been read, returns `Ok(count)` so callers do not lose data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UartError`] when reading the first byte (or probing an empty
+    /// buffer) fails.
+    pub fn read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, UartError> {
+        if buf.is_empty() {
+            // SAFETY: `uart_read_available` probes function-table slot presence with no pointers.
+            return if unsafe { crate::ffi::uart_read_available() } {
+                Ok(0)
+            } else {
+                Err(UartError::Unavailable)
+            };
+        }
+        let mut count = 0_usize;
+        for slot in buf.iter_mut() {
+            match Self::read(self) {
+                Ok(Some(byte)) => {
+                    *slot = byte;
+                    count = count.saturating_add(1);
+                }
+                Ok(None) => break,
+                Err(_) if count > 0 => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(count)
+    }
 }
 
 #[cfg(feature = "embedded-io")]
@@ -180,7 +214,7 @@ impl embedded_io::Read for UartSession {
                 Err(UartError::Unavailable)
             };
         }
-        let mut count = 0;
+        let mut count = 0_usize;
         for slot in buf.iter_mut() {
             loop {
                 match Self::read(self) {

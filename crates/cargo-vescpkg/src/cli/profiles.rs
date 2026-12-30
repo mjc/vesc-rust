@@ -255,7 +255,7 @@ fn handle_resolve(store: &ProfileStore, args: &ProfileResolveArgs) -> Result<Str
         store.resolve_target(&args.selector)
     };
     let target = target.map_err(|e| e.to_string())?;
-    let label = target.clone().into_loopback_target().progress_label();
+    let label = target.progress_label();
     if args.json {
         let mut encoded = serde_json::to_string_pretty(&serde_json::json!({
             "id": profile.id().to_string(),

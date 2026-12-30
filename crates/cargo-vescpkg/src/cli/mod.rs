@@ -1,8 +1,10 @@
+use std::io::{self, Write as _};
 use std::num::NonZeroU16;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use tempfile::NamedTempFile;
 use vescpkg_client::DeviceArgs;
 #[cfg(test)]
 use vescpkg_client::{BleSelector, DeviceTarget};
@@ -26,6 +28,18 @@ pub(crate) mod unsupported;
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut output = NamedTempFile::new_in(parent)?;
+    output.write_all(contents)?;
+    output.flush()?;
+    output.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -94,21 +108,6 @@ enum Command {
     /// Pack a `pkgdesc.qml` descriptor and assets into a `.vescpkg` archive (offline).
     #[command(name = "package-pack", display_order = 25)]
     PackagePack(PackagePackArgs),
-    /// Play one short FOC-audio beep via the installed loopback package (device).
-    #[command(display_order = 51)]
-    AudioBeep(DeviceArgs),
-    /// Probe the installed loopback package and check responses (device).
-    #[command(name = "loopback", display_order = 50)]
-    Probe(DeviceArgs),
-    /// Send package app-data bytes (alias: `device message app-data`).
-    #[command(display_order = 60)]
-    CustomAppData(CustomAppDataArgs),
-    /// Read raw custom-config bytes (alias: `device config custom read`).
-    #[command(display_order = 61)]
-    CustomConfig(CustomConfigArgs),
-    /// Read odometer and uptime (alias: `device firmware values`).
-    #[command(display_order = 62)]
-    FirmwareValues(DeviceArgs),
     /// Stream read-only IMU and setup samples to a new CSV (device).
     #[command(display_order = 42)]
     MotionLog {
@@ -119,21 +118,6 @@ enum Command {
         #[arg(long, default_value = "100")]
         samples: NonZeroU16,
     },
-    /// Read or update firmware IMU gains (alias: `device config imu`).
-    #[command(display_order = 63)]
-    FirmwareImu(FirmwareImuArgs),
-    /// Read LispBM runtime statistics (alias: `device firmware lisp-stats`).
-    #[command(display_order = 64)]
-    LispStats(DeviceArgs),
-    /// Read and verify QML App UI bytes (alias: `device qml read`).
-    #[command(name = "qml-read", display_order = 65)]
-    QmlRead(QmlReadArgs),
-    /// Probe the installed control-loop package for timing (device).
-    #[command(name = "control-loop", display_order = 52)]
-    ControlLoopProbe(DeviceArgs),
-    /// Build, install, and probe the control-loop package (device).
-    #[command(name = "control-loop-deploy", display_order = 53)]
-    ControlLoopDeploy(DeployArgs),
     /// Run CAN, config, firmware, message, monitor, profile, and QML commands.
     #[command(display_order = 41)]
     Device(DeviceCliArgs),
@@ -638,7 +622,7 @@ where
     match Cli::try_parse_from(args.iter()) {
         Ok(cli) => run_command(cli.command),
         Err(error) if error.kind() == clap::error::ErrorKind::InvalidSubcommand => {
-            let Some(name) = legacy_dispatch_name(&args) else {
+            let Some(name) = companion_dispatch_name(&args) else {
                 return print_clap_error(error);
             };
             let forwarded_args = args
@@ -647,7 +631,7 @@ where
                 .skip(1)
                 .cloned()
                 .collect::<Vec<_>>();
-            extensions::run_legacy(name, &forwarded_args)
+            extensions::run(name, &forwarded_args)
         }
         Err(error) => print_clap_error(error),
     }
@@ -706,16 +690,11 @@ fn run_command(command: Command) -> ExitCode {
         Command::New(args) => init::run_new(args),
         Command::Init(args) => init::run_init(args),
         Command::PackagePack(command) => packages::run_package_pack(&command),
-        Command::AudioBeep(command) => probes::run_audio_beep(command),
-        Command::Probe(command) => probes::run_probe(command),
-        Command::CustomAppData(command) => probes::run_custom_app_data(command),
-        Command::CustomConfig(command) => probes::run_custom_config(command),
-        Command::FirmwareValues(command) => probes::run_firmware_values(command),
         Command::MotionLog {
             device,
             output,
             samples,
-        } => match device.try_into_loopback_target() {
+        } => match device.try_into_target() {
             Err(error) => {
                 eprintln!("Motion capture failed: {error}");
                 ExitCode::FAILURE
@@ -731,11 +710,6 @@ fn run_command(command: Command) -> ExitCode {
                 }
             },
         },
-        Command::FirmwareImu(command) => probes::run_firmware_imu(command),
-        Command::LispStats(command) => probes::run_lisp_stats(command),
-        Command::QmlRead(command) => qml::run_qml_read(&command),
-        Command::ControlLoopProbe(command) => probes::run_control_loop_probe(command),
-        Command::ControlLoopDeploy(command) => packages::run_control_loop_deploy(command),
         Command::Device(command) => match command.command {
             DeviceCommand::Can(args) => can::run_device_can(args),
             DeviceCommand::Config(config) => match config.command {
@@ -754,7 +728,7 @@ fn run_command(command: Command) -> ExitCode {
                 DeviceMessageCommand::AppData(args) => probes::run_custom_app_data(args),
                 DeviceMessageCommand::Raw(args) => probes::run_raw_message(args),
             },
-            DeviceCommand::Monitor(args) => match args.device.try_into_loopback_target() {
+            DeviceCommand::Monitor(args) => match args.device.try_into_target() {
                 Err(error) => {
                     eprintln!("Device monitor failed: {error}");
                     ExitCode::FAILURE
@@ -829,7 +803,7 @@ fn first_subcommand_token(args: &[std::ffi::OsString]) -> Option<&std::ffi::OsSt
         .map(std::ffi::OsString::as_os_str)
 }
 
-fn legacy_dispatch_name(args: &[std::ffi::OsString]) -> Option<&std::ffi::OsStr> {
+fn companion_dispatch_name(args: &[std::ffi::OsString]) -> Option<&std::ffi::OsStr> {
     let name = first_subcommand_token(args)?;
     let mut command = <Cli as clap::CommandFactory>::command();
     command.build();

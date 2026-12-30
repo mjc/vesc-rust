@@ -20,7 +20,7 @@ impl FixedRateLoopTiming {
     /// Build loop timing from a requested sample rate.
     #[must_use]
     pub fn from_sample_rate(sample_rate: SampleRate) -> Self {
-        let ticks = crate::protocol_buffer::saturating_trunc_f32_to_u32(
+        let ticks = vesc_protocol::buffer::saturating_trunc_f32_to_u32(
             TICKS_PER_SECOND / sample_rate.as_hertz(),
         )
         .max(1);
@@ -43,7 +43,7 @@ impl FixedRateLoopTiming {
             return self.nominal_sleep();
         }
         let work_ticks =
-            crate::protocol_buffer::saturating_trunc_f32_to_u32(elapsed * TICKS_PER_SECOND + 0.5);
+            vesc_protocol::buffer::saturating_trunc_f32_to_u32(elapsed * TICKS_PER_SECOND + 0.5);
         Duration::from(TickDuration::from_ticks(
             self.period.as_ticks().saturating_sub(work_ticks).max(1),
         ))
