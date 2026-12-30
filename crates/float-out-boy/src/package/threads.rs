@@ -4,26 +4,27 @@
 //! spawns the main and aux threads after loader metadata setup and before the registration tail.
 
 use super::FloatOutBoyShared;
-use super::callbacks::{MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand, unpack_rt_tune_full};
+use super::callbacks::{MainBytesCmd, MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand};
+use super::custom_config::unpack_rt_tune_full;
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
-    FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedFrameSnapshot,
-    InternalLedStepSnapshot, LedCommand, MainConsumerTag, MainWorkerSeed, MotorConfigSnapshot,
-    snapshot_motor_config, snapshot_motor_runtime,
+    FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedStepSnapshot, LedCommand,
+    MainConsumerTag, MainWorkerSeed, MotorConfigSnapshot, snapshot_motor_config,
+    snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::{
     FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, LED_EFFECTS_WIRE_RANGE, LED_HARDWARE_WIRE_RANGE,
 };
 use crate::leds::{
-    FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedsConfig,
+    FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
+    FloatOutBoyLedsConfig,
 };
 use crate::protocol::FloatOutBoyRunState;
 use core::time::Duration;
 use vescpkg_rs::{
-    AdcVoltage, AnalogPin, ConsumerPerm, DigitalPin, Firmware, FirmwareEffects,
-    FirmwareMotorTelemetry, FirmwareThreads, FixedRateLoopTiming, OdometerMeters, SampleRate,
-    SystemInstant, ThreadPriority, VescSeconds,
+    AdcVoltage, AnalogPin, ConsumerPerm, DigitalPin, Firmware, FirmwareEffects, FirmwareThreads,
+    FixedRateLoopTiming, OdometerMeters, SampleRate, SystemInstant, ThreadPriority, VescSeconds,
 };
 
 /// Zero-sized capability tag for the `Aux` -> `Main` event queue producer.
@@ -89,7 +90,7 @@ fn take_beeper_output(
     beeper_pin_configured: &mut bool,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 ) -> Option<FloatOutBoyBeeperLevel> {
-    let level = state.take_beeper_level().or(alert_level);
+    let level = state.beeper.take_level().or(alert_level);
     let configure = state.take_beeper_configuration_request(beeper_pin_configured);
     if !*beeper_pin_configured {
         return None;
@@ -97,42 +98,11 @@ fn take_beeper_output(
     level.or(configure.then_some(FloatOutBoyBeeperLevel::Low))
 }
 
-/// Prepare the source-backed auxiliary LED snapshot for one worker iteration.
-///
-/// `aux_thd` renders LEDs, conditionally stores the backup, then refreshes motor
-/// configuration after a strict half-second interval at
-/// `third_party/float-out-boy/src/main.c:1131-1155`.
-#[cfg(test)]
-pub(crate) fn prepare_float_out_boy_aux_thread_tick(
-    state: &mut FloatOutBoyPackageState,
-    owner: &super::state::FloatOutBoyInternalLedOwner,
-    system_time_ticks: SystemInstant,
-) -> (
-    super::state::InternalLedStepSnapshot,
-    Option<vescpkg_rs::SampleRate>,
-) {
-    let sample_rate = state.check_frequency_tracking(state.is_running(), system_time_ticks);
-    (
-        state.take_internal_led_step(owner, system_time_ticks),
-        sample_rate,
-    )
-}
-
 /// Start Float Out Boy runtime threads from loader-owned package state.
 ///
 /// Upstream performs this between loader metadata setup
 /// (third_party/float-out-boy/src/main.c:2431-2432) and callback registration
 /// (third_party/float-out-boy/src/main.c:2455-2459).
-fn initialize_float_out_boy_runtime_state(
-    state: &mut FloatOutBoyPackageState,
-    telemetry: FirmwareMotorTelemetry,
-    settings: vescpkg_rs::FirmwareSettings,
-    orientation: vescpkg_rs::ImuOrientation,
-) {
-    state.refresh_motor_config_runtime_state(telemetry, settings);
-    state.initialize_balance_filter(orientation);
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn spawn_float_out_boy_threads(
     ctx: &mut vescpkg_rs::PackageStartContext<'_, crate::FloatOutBoyPackage>,
@@ -146,8 +116,9 @@ pub(crate) fn spawn_float_out_boy_threads(
     let _ = shared
         .main_state
         .with_mut(&mut tokens.main_seed.main_state, |state| {
-            initialize_float_out_boy_runtime_state(state, telemetry, settings, orientation);
-            shared.publish_pre_worker_snapshots(state, &mut tokens.main_seed.tx);
+            state.motor_config = snapshot_motor_config(telemetry, settings);
+            state.initialize_balance_filter(orientation);
+            shared.publish_snapshots(state, &mut tokens.main_seed.tx, None, true);
         });
     ctx.spawn_worker::<FloatOutBoyMainWorker, MAIN_WORKER_WORKING_AREA_BYTES>(
         vescpkg_rs::thread_name!("FOB main"),
@@ -185,10 +156,11 @@ fn drain_pending_config_mailbox(
     now: SystemInstant,
 ) {
     let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-    let Some(seq) = take_pending_config_bytes(shared, state.pending_config_ack(), &mut raw) else {
+    let Some(seq) = take_pending_config_bytes(shared, state.pending_config_ack, &mut raw) else {
         return;
     };
-    state.record_pending_config_ack(seq);
+    state.pending_config_ack = Some(seq);
+    state.active_config_dirty = true;
     state.apply_pending_config_bytes(&raw, now);
 }
 
@@ -260,35 +232,40 @@ fn drain_main_cmd_queue(
                     state.queue_config_restore(kind);
                 }
             }
-            MainCommand::Flywheel(payload) => {
-                if let super::state::ModeCommandOutcome::Restore(kind) =
-                    state.prepare_flywheel_command(payload.as_slice())
-                {
-                    state.queue_config_restore(kind);
-                }
-            }
             MainCommand::TuneDefaults => {
                 let _ = state.apply_tune_config(TuneCommand::Defaults, &[], now);
             }
             MainCommand::RtTuneFull => apply_rt_tune_full_mailbox(shared, state, now),
-            MainCommand::TuneTilt(payload) => {
-                let _ = state.apply_tune_config(TuneCommand::Tilt, payload.as_slice(), now);
-            }
-            MainCommand::TuneOther(payload) => {
-                let _ = state.apply_tune_config(TuneCommand::Other, payload.as_slice(), now);
-            }
-            MainCommand::Booster { payload } => {
-                let _ = state.apply_tune_config(TuneCommand::Booster, &payload, now);
-            }
-            MainCommand::ChargingState(payload) => {
-                let _ = state.handle_charging_state_command(now, payload.as_slice());
-            }
-            MainCommand::Remote(payload) => {
-                let _ = state.handle_remote_command(now, payload.as_slice());
+            MainCommand::Bytes { kind, payload } => {
+                let slice = payload.as_slice();
+                match kind {
+                    MainBytesCmd::Flywheel => {
+                        if let super::state::ModeCommandOutcome::Restore(kind) =
+                            state.prepare_flywheel_command(slice)
+                        {
+                            state.queue_config_restore(kind);
+                        }
+                    }
+                    MainBytesCmd::TuneTilt => {
+                        let _ = state.apply_tune_config(TuneCommand::Tilt, slice, now);
+                    }
+                    MainBytesCmd::TuneOther => {
+                        let _ = state.apply_tune_config(TuneCommand::Other, slice, now);
+                    }
+                    MainBytesCmd::Booster => {
+                        let _ = state.apply_tune_config(TuneCommand::Booster, slice, now);
+                    }
+                    MainBytesCmd::ChargingState => {
+                        let _ = state.handle_charging_state_command(now, slice);
+                    }
+                    MainBytesCmd::Remote => {
+                        let _ = state.handle_remote_command(now, slice);
+                    }
+                }
             }
             MainCommand::AlertsClearFatal => {
                 state.handle_alerts_control(&[1]);
-                state.mark_alerts_dirty();
+                state.alerts_dirty = true;
             }
             MainCommand::LightsControl { mask, value, seq } => {
                 let _ = state.apply_lights_control_command(mask, value, seq);
@@ -387,7 +364,7 @@ pub(super) fn prepare_main_thread_state_tick(
         _ => clock.high_res_elapsed_since(input.sampled_at()),
     };
     state.refresh_controller_input(input, system_time_ticks, age);
-    let alert_level = state.tick_beeper_at(system_time_ticks);
+    let alert_level = state.beeper.tick_at(system_time_ticks);
     let (restore_kind, audio, recorder_trigger) = state.refresh_main_loop_runtime_state_elapsed(
         sample,
         &firmware.imu(),
@@ -409,7 +386,7 @@ fn run_main_thread_startup_config(
 ) -> Option<bool> {
     let configure = |state: &mut FloatOutBoyPackageState, fallback| {
         state.begin_startup_configure(fallback, startup_time);
-        state.initialize_imu_timeout(startup_time);
+        state.imu_timeout.init(startup_time);
         state.should_configure_beeper_on_startup()
     };
     let seeded_result = shared.main_state.with_mut(&mut seed.main_state, |state| {
@@ -459,7 +436,7 @@ fn run_main_thread_startup(
         state.finish_startup_configure();
         drain_bms_sample_mailbox(shared, state);
         let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
-        shared.publish_all_main_snapshots(state, &mut seed.tx, frequency_epoch);
+        shared.publish_snapshots(state, &mut seed.tx, Some(frequency_epoch), true);
         rate
     })?;
     shared.configure_data_recorder_sample_rate(imu_filter_frequency, io);
@@ -587,7 +564,7 @@ impl FloatOutBoyMainWorker {
                     recorder_sample_rate = Some(rate);
                 }
                 let level = take_beeper_output(state, &mut beeper_configured, alert_level);
-                shared.publish_main_tick_snapshots(state, &mut self.seed.tx, now);
+                shared.publish_snapshots(state, &mut self.seed.tx, Some(now), false);
                 (level, audio, recorder_trigger, recorder_sample_rate)
             })
             .unwrap_or((None, None, None, None));
@@ -688,38 +665,27 @@ fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> boo
     true
 }
 
-fn read_led_effects_from_active(shared: &FloatOutBoyShared) -> Option<FloatOutBoyLedsConfig> {
-    let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-    shared
-        .active_config
-        .read_with(|words| words.unpack_into(&mut raw))?;
-    let mut effects = FloatOutBoyLedsConfig::default();
-    if !crate::config::decode_led_effects_into(
-        raw.get(LED_EFFECTS_WIRE_RANGE).unwrap_or_default(),
-        &mut effects,
-    ) {
-        return None;
-    }
-    let flags = shared.runtime_flags();
-    effects.on = flags.lights_enabled();
-    effects.headlights_on = flags.headlights_enabled();
-    Some(effects)
-}
-
-fn read_led_configs_from_active(
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn read_led_config_from_active(
     shared: &FloatOutBoyShared,
-) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
+    include_hardware: bool,
+) -> Option<(Option<FloatOutBoyHardwareLedsConfig>, FloatOutBoyLedsConfig)> {
     let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
     shared
         .active_config
         .read_with(|words| words.unpack_into(&mut raw))?;
-    let mut hardware = FloatOutBoyHardwareLedsConfig::default();
-    if !crate::config::decode_led_hardware_into(
-        raw.get(LED_HARDWARE_WIRE_RANGE).unwrap_or_default(),
-        &mut hardware,
-    ) {
-        return None;
-    }
+    let hardware = if include_hardware {
+        let mut hw = FloatOutBoyHardwareLedsConfig::default();
+        if !crate::config::decode_led_hardware_into(
+            raw.get(LED_HARDWARE_WIRE_RANGE).unwrap_or_default(),
+            &mut hw,
+        ) {
+            return None;
+        }
+        Some(hw)
+    } else {
+        None
+    };
     let mut effects = FloatOutBoyLedsConfig::default();
     if !crate::config::decode_led_effects_into(
         raw.get(LED_EFFECTS_WIRE_RANGE).unwrap_or_default(),
@@ -744,7 +710,6 @@ pub(crate) struct FloatOutBoyAuxWorker {
 }
 
 impl FloatOutBoyAuxWorker {
-    #[cfg_attr(target_arch = "arm", inline(never))]
     fn push_event(&mut self, shared: &FloatOutBoyShared, event: AuxEvent) -> bool {
         shared
             .aux_events
@@ -763,9 +728,9 @@ impl FloatOutBoyAuxWorker {
             next_replace_seq = mail.replace_seq;
             next_effects_seq = mail.effects_seq;
             if mail.replace_open {
-                let configuration = read_led_configs_from_active(shared)?;
+                let (hardware, effects) = read_led_config_from_active(shared, true)?;
                 LedCommand::Replace {
-                    configuration: Some(configuration),
+                    configuration: Some((hardware?, effects)),
                 }
             } else {
                 LedCommand::Replace {
@@ -774,7 +739,7 @@ impl FloatOutBoyAuxWorker {
             }
         } else if mail.effects_seq != self.last_effects_seq {
             next_effects_seq = mail.effects_seq;
-            let effects = read_led_effects_from_active(shared)?;
+            let (_, effects) = read_led_config_from_active(shared, false)?;
             LedCommand::UpdateConfig(effects)
         } else {
             LedCommand::None
@@ -821,14 +786,13 @@ impl FloatOutBoyAuxWorker {
         let Some((needs_publication, outcome)) =
             shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
                 let drawing = leds.needs_frame_for(&command);
-                let mut run_state = FloatOutBoyRunState::Startup;
                 let mut frame = None;
                 if drawing {
                     let _ = shared.ride_telemetry.read_with(|ride| {
                         let ride_state = ride.ride_data.ride_state();
-                        run_state = ride_state.run_state();
-                        if run_state != FloatOutBoyRunState::Startup {
-                            frame = Some(InternalLedFrameSnapshot {
+                        if ride_state.run_state() != FloatOutBoyRunState::Startup {
+                            frame = Some(FloatOutBoyLedUpdate {
+                                run_state: ride_state.run_state(),
                                 mode: ride_state.mode(),
                                 travel_direction: if ride_state.darkride().is_active() {
                                     FloatOutBoyLedTravelDirection::Reversed
@@ -836,10 +800,13 @@ impl FloatOutBoyAuxWorker {
                                     FloatOutBoyLedTravelDirection::Normal
                                 },
                                 footpad: ride.ride_data.footpad().state(),
-                                pitch: ride.ride_data.pitch(),
+                                pitch_degrees: ride.ride_data.pitch().as_degrees(),
+                                distance: 0.0,
+                                battery_level: 0.0,
                                 duty_cycle: ride.ride_data.duty_cycle().ratio().as_ratio(),
-                                motor_saturation: mail.motor_saturation,
-                                battery_saturation: mail.battery_saturation,
+                                motor_current_saturation: mail.motor_saturation,
+                                battery_current_saturation: mail.battery_saturation,
+                                moving: false,
                             });
                         }
                     });
@@ -853,7 +820,6 @@ impl FloatOutBoyAuxWorker {
                     command,
                     operational,
                     confirmation,
-                    run_state,
                     frame,
                 };
                 let current_time = if snapshot.needs_clock() {
@@ -862,7 +828,7 @@ impl FloatOutBoyAuxWorker {
                     0.0
                 };
                 let telemetry = firmware.telemetry();
-                let outcome = leds.run_step(&snapshot, telemetry, current_time, |_| {});
+                let outcome = leds.run_step(&snapshot, telemetry, current_time);
                 (snapshot.needs_publication(&outcome), outcome)
             })
         else {
@@ -941,39 +907,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
 }
 
 #[cfg(test)]
-pub(in crate::package) fn drain_main_inputs_only_for_test(
-    shared: &FloatOutBoyShared,
-    seed: &mut MainWorkerSeed,
-    io: &FirmwareEffects,
-    now: SystemInstant,
-) {
-    let should_terminate = io.firmware().threads().should_terminate();
-    let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        let _ = drain_main_inputs(shared, &mut seed.tx.rx, state, io, now, should_terminate);
-        let _ = execute_pending_persistence(state, io, now, should_terminate);
-    });
-}
-
-#[cfg(test)]
-pub(in crate::package) fn flush_main_inputs_for_test(
-    shared: &FloatOutBoyShared,
-    seed: &mut MainWorkerSeed,
-    io: &FirmwareEffects,
-    now: SystemInstant,
-) {
-    let should_terminate = io.firmware().threads().should_terminate();
-    let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        let _ = drain_main_inputs(shared, &mut seed.tx.rx, state, io, now, should_terminate);
-        let _ = execute_pending_persistence(state, io, now, should_terminate);
-        shared.publish_main_to_imu(state, &mut seed.tx);
-        shared.publish_ride_telemetry(state, &mut seed.tx.tx);
-        shared.publish_active_config(state, &mut seed.tx.tx);
-        shared.publish_alerts_history(state, &mut seed.tx.tx);
-        shared.store_runtime_flags(state.runtime_flags_snapshot());
-        shared.publish_main_to_aux(state, &mut seed.tx.tx, None);
-        shared.lcm_sync.store(state.lcm_sync_snapshot());
-    });
-}
+pub(in crate::package) use tests::{drain_main_inputs_only_for_test, flush_main_inputs_for_test};
 
 #[cfg(test)]
 mod tests;

@@ -424,7 +424,7 @@ impl FloatOutBoyPackageState {
                 if !edit_tilt_tune(&mut self.config, payload) {
                     return false;
                 }
-                self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
+                self.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
                 true
             }
             TuneCommand::Other => {
@@ -432,7 +432,7 @@ impl FloatOutBoyPackageState {
                     return false;
                 }
                 self.beeper.set_enabled(self.config.beeper_enabled());
-                self.refresh_idle_epoch(now);
+                self.idle_ticks = now;
                 true
             }
             TuneCommand::Booster => {
@@ -440,7 +440,7 @@ impl FloatOutBoyPackageState {
                     return false;
                 }
                 self.refresh_runtime_balance_loop_config();
-                self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
+                self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
                 true
             }
             TuneCommand::Defaults | TuneCommand::Runtime => false,
@@ -467,14 +467,14 @@ impl FloatOutBoyPackageState {
             TuneCommand::Tilt | TuneCommand::Other | TuneCommand::Booster => false,
         };
         if command == TuneCommand::Runtime && brake_tune {
-            self.alert_beeper(FloatOutBoyBeeperAlert::Long(1));
+            self.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
         }
         // Runtime packets can change modifier filter speeds and time constants.
         self.reconfigure_active_config();
         if command == TuneCommand::Defaults {
             self.beeper.set_enabled(self.config.beeper_enabled());
         }
-        self.refresh_idle_epoch(now);
+        self.idle_ticks = now;
         true
     }
 }

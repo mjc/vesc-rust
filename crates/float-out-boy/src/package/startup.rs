@@ -89,7 +89,7 @@ pub fn seed_float_out_boy_startup(
             .main_state
             .with_mut(&mut main_seed.main_state, |state| {
                 state.finalize_startup_config();
-                shared.publish_pre_worker_snapshots(state, &mut main_seed.tx);
+                shared.publish_snapshots(state, &mut main_seed.tx, None, true);
             });
     }
     let buffer = ctx.take_data_recorder_buffer();

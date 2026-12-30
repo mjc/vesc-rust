@@ -1,8 +1,11 @@
+use super::super::FloatOutBoyPackageState;
 use super::*;
 use crate::package::test_support::{
     dispatch_with_telemetry as dispatch, sample_all_data_payloads, send, send_app_data_reply,
 };
-use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
+use crate::protocol::{
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyRealtimePrecision,
+};
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{FirmwareFault, FirmwareFaultId};
@@ -16,6 +19,59 @@ fn selected_packet(flags: u8, mask1: u32, mask2: &[u8]) -> Vec<u8> {
     packet.extend_from_slice(&mask1.to_be_bytes());
     packet.extend_from_slice(mask2);
     packet
+}
+
+impl FloatOutBoyPackageState {
+    fn selected_live_values(
+        &self,
+        request: FloatOutBoyRealtimeSelectedRequest,
+    ) -> FloatOutBoyRealtimeLiveValues {
+        let mask = RtMask1::from_bits_retain(request.mask1());
+        let mut live_values = FloatOutBoyRealtimeLiveValues::default();
+        if mask.contains(RtMask1::LOOP_FREQUENCY) {
+            live_values = live_values.with_control_frequency(self.imu_frequency);
+        }
+        if mask.contains(RtMask1::REMOTE_INPUT) {
+            live_values = live_values.with_remote_input(self.remote_control.input());
+        }
+        live_values
+    }
+}
+
+#[test]
+fn rejects_truncated_required_header() {
+    for len in 0..5 {
+        assert!(FloatOutBoyRealtimeSelectedRequest::parse(&[0; 4][..len]).is_none());
+    }
+}
+
+#[test]
+fn reads_required_fields_and_ignores_partial_second_mask() {
+    let request =
+        FloatOutBoyRealtimeSelectedRequest::parse(&[0x80, 1, 2, 3, 4, 0xaa]).expect("request");
+    assert_eq!(request.control_flags(), 0x80);
+    assert_eq!(request.precision(), FloatOutBoyRealtimePrecision::Float16);
+    assert_eq!(request.mask1(), 0x0102_0304);
+    assert_eq!(request.mask2(), 0);
+}
+
+#[test]
+fn reads_complete_second_mask_and_ignores_trailing_bytes() {
+    let request =
+        FloatOutBoyRealtimeSelectedRequest::parse(&[1, 0, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee])
+            .expect("request");
+    assert_eq!(request.precision(), FloatOutBoyRealtimePrecision::Float32);
+    assert_eq!(request.mask2(), 0xaabb_ccdd);
+}
+
+#[test]
+fn detects_gnss_selection() {
+    let no_gnss =
+        FloatOutBoyRealtimeSelectedRequest::parse(&[0, 0, 0, 0, 0, 0, 0, 1, 0]).expect("request");
+    let gnss =
+        FloatOutBoyRealtimeSelectedRequest::parse(&[0, 0, 0, 0, 0, 0, 0, 2, 0]).expect("request");
+    assert!(!no_gnss.selects_gnss());
+    assert!(gnss.selects_gnss());
 }
 
 #[test]
@@ -699,7 +755,7 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
     let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(42));
     assert!(has_leds(&mut state));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0);
     state.finish_internal_led_step(outcome);
     assert!(has_leds(&mut state));
 

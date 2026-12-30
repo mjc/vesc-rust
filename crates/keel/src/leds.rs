@@ -2,7 +2,9 @@
 
 use crate::control::ArmedMode;
 use vescpkg_rs::Ratio;
-use vescpkg_rs::stm32::ws2812::{OutputDrive, OutputPin, Ws2812Strip, encode_byte};
+#[cfg(test)]
+use vescpkg_rs::stm32::ws2812::encode_byte;
+use vescpkg_rs::stm32::ws2812::{OutputDrive, OutputPin, Ws2812Strip, encode_bytes};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -400,13 +402,10 @@ fn encode_pulses_with_levels(
     let mut pixels = [[0; 3]; LED_COUNT];
     encode_status_bar_with_levels(snapshot, levels, &mut pixels);
     // WS2812 uses GRB channel order, most significant bit first.
-    let mut encoded = pixels
-        .into_iter()
-        .flat_map(|[red, green, blue]| [green, red, blue])
-        .flat_map(encode_byte)
-        .zip(pulses.iter_mut());
-    for (pulse, slot) in &mut encoded {
-        *slot = pulse;
+    for (dst, [red, green, blue]) in pulses.as_chunks_mut::<24>().0.iter_mut().zip(pixels) {
+        if encode_bytes(dst, &[green, red, blue]) != Some(24) {
+            return false;
+        }
     }
     true
 }

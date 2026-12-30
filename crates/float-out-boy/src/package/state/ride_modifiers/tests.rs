@@ -317,7 +317,7 @@ fn wheelslip_winds_down_even_when_elapsed_time_is_invalid() {
     state.atr.angle.set_value_for_test(Angle::from_degrees(4.0));
     state.brake.set_value_for_test(Angle::from_degrees(5.0));
 
-    let before = state.applied_setpoints(Angle::ZERO, Angle::ZERO);
+    let before = state.frozen_setpoints(Angle::ZERO, Angle::ZERO);
     let after = state.advance_elapsed(
         &config,
         &RideModifierInput {
@@ -363,8 +363,13 @@ fn frozen_setpoints_preserves_channels_without_applying_modifiers_and_resumes_cl
     assert_eq!(frozen.torque_tilt(), Angle::from_degrees(3.0));
     assert_eq!(frozen.turn_tilt(), Angle::from_degrees(2.0));
 
-    let resumed = state.applied_setpoints(Angle::from_degrees(4.0), Angle::from_degrees(-1.0));
-    assert_eq!(resumed.board(), Angle::from_degrees(9.0));
+    let ab = state.atr.angle.value() + state.brake.value();
+    let resumed_board = Angle::from_degrees(4.0)
+        + Angle::from_degrees(-1.0)
+        + state.nose
+        + state.turn.angle.value()
+        + combine_torque_offsets(ab, state.torque.value());
+    assert_eq!(resumed_board, Angle::from_degrees(9.0));
 
     let wound_down = state.advance(
         &config,
@@ -379,7 +384,7 @@ fn frozen_setpoints_preserves_channels_without_applying_modifiers_and_resumes_cl
     assert!(wound_down.torque_tilt() < frozen.torque_tilt());
     assert!(wound_down.atr() < frozen.atr());
     assert!(wound_down.brake_tilt() < frozen.brake_tilt());
-    assert!(wound_down.board() < resumed.board());
+    assert!(wound_down.board() < resumed_board);
 }
 
 #[test]
@@ -413,7 +418,7 @@ fn atr_transition_boost_scales_only_opposite_sign_transitions() {
 
 #[test]
 fn low_speed_high_torque_uses_torque_direction_like_refloat() {
-    use SmoothSetpointDirection::{Forward, Reverse};
+    use ModifierDirection::{Forward, Reverse};
 
     for (erpm, torque, expected) in [
         (-250.0, 18.0, Forward),
@@ -878,22 +883,12 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
     }
     assert!(state.brake.value() < sustained);
 
-    state.update_turn(
-        balance,
-        input().motor_erpm,
-        input().direction(),
-        VescSeconds::from_seconds(0.01),
-    );
+    state.update_turn(balance, input().motor_erpm, VescSeconds::from_seconds(0.01));
     let active_turn = state.turn.angle.value();
     assert!(active_turn.is_positive());
     state.turn.yaw.clear_motion();
     for _ in 0..100 {
-        state.update_turn(
-            balance,
-            input().motor_erpm,
-            input().direction(),
-            VescSeconds::from_seconds(0.01),
-        );
+        state.update_turn(balance, input().motor_erpm, VescSeconds::from_seconds(0.01));
     }
     assert!(state.turn.angle.value() < active_turn);
 }
@@ -1031,9 +1026,9 @@ fn refloat_ride_modifier_traces() {
                 "turn",
             ],
             [
-                state.atr_accel_diff(),
+                state.results().accel_diff,
                 state.atr.angle.value().as_degrees(),
-                state.atr_transition_boost(),
+                state.results().transition_boost,
                 state.brake.value().as_degrees(),
                 state.torque.value().as_degrees(),
                 state.turn.angle.value().as_degrees(),
@@ -1063,7 +1058,7 @@ fn refloat_atr_acceleration_is_measured_in_720_hz_steps_before_saturation() {
                     },
                     dt,
                 );
-                state.atr_accel_diff()
+                state.results().accel_diff
             };
             let unit = step(720.0);
             assert!(unit < 0.0);

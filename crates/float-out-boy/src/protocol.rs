@@ -5,7 +5,6 @@
 //! and does not own balance control, LEDs, package lifecycle, or allocation.
 
 mod all_data;
-mod app_data;
 mod footpad;
 mod metadata;
 mod realtime;
@@ -17,8 +16,15 @@ mod state;
 pub use self::all_data::{
     FloatOutBoyAllDataLiveValues, encode_float_out_boy_all_data_fault_response,
 };
-pub(crate) use self::app_data::parse_all_data_mode;
-pub use self::app_data::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
+pub use refloat_protocol::{
+    Command as FloatOutBoyAppDataCommand, PACKAGE_ID as FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+};
+
+#[must_use]
+pub(crate) fn parse_all_data_mode(payload: &[u8]) -> Option<u8> {
+    let &[mode] = payload else { return None };
+    Some(mode)
+}
 pub use self::footpad::{
     FloatOutBoyFootpadAdcMapping, FloatOutBoyFootpadSample, FloatOutBoyFootpadState,
 };

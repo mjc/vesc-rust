@@ -5,7 +5,6 @@
 use crate::balance::LoopConfig;
 pub(crate) use crate::package::motor_control::ParkingBrakeMode as FloatOutBoyParkingBrakeMode;
 use crate::protocol::FloatOutBoyFootpadAdcMapping;
-use crate::smooth_setpoint::SmoothSetpointConfig;
 use crate::{
     leds::{FloatOutBoyHardwareLedsConfig, FloatOutBoyLedMode},
     leds::{
@@ -2399,31 +2398,6 @@ impl FloatOutBoyBalanceView<'_> {
     #[inline]
     pub(crate) fn brake_tilt_lingering(self) -> PidScale {
         PidScale::new(self.0.float(F_BRAKE_TILT_LINGERING))
-    }
-
-    pub(crate) fn torque_tilt_filter(
-        self,
-        winddown_time_constant: VescSeconds,
-    ) -> SmoothSetpointConfig {
-        SmoothSetpointConfig::symmetric(
-            self.torque_tilt_filter_time_constant(),
-            self.torque_tilt_filter_on_speed_time_constant(),
-            self.torque_tilt_filter_off_speed_time_constant(),
-            winddown_time_constant,
-            self.torque_tilt_filter_on_speed_limit(),
-            self.torque_tilt_filter_off_speed_limit(),
-        )
-    }
-
-    pub(crate) fn atr_filter(self, winddown_time_constant: VescSeconds) -> SmoothSetpointConfig {
-        SmoothSetpointConfig::symmetric(
-            self.atr_filter_time_constant(),
-            self.atr_filter_on_speed_time_constant(),
-            self.atr_filter_off_speed_time_constant(),
-            winddown_time_constant,
-            self.atr_filter_on_speed_limit(),
-            self.atr_filter_off_speed_limit(),
-        )
     }
 }
 

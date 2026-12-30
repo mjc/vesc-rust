@@ -7,19 +7,10 @@ pub use refloat_protocol::{
 };
 
 /// Return whether any pushback condition owns the setpoint.
+#[inline]
 #[must_use]
 pub const fn is_pushback(adjustment: FloatOutBoySetpointAdjustment) -> bool {
-    match adjustment {
-        FloatOutBoySetpointAdjustment::PushbackSpeed
-        | FloatOutBoySetpointAdjustment::PushbackDuty
-        | FloatOutBoySetpointAdjustment::PushbackError
-        | FloatOutBoySetpointAdjustment::PushbackHighVoltage
-        | FloatOutBoySetpointAdjustment::PushbackLowVoltage
-        | FloatOutBoySetpointAdjustment::PushbackTemperature => true,
-        FloatOutBoySetpointAdjustment::None
-        | FloatOutBoySetpointAdjustment::Centering
-        | FloatOutBoySetpointAdjustment::ReverseStop => false,
-    }
+    adjustment.is_pushback()
 }
 
 /// Float Out Boy charging state.
