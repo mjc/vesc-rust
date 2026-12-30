@@ -1219,14 +1219,13 @@ let _ = vescpkg_rs::init_zeroed_in_place!(WithNonZero {
 ```
 
 ```compile_fail
-struct WithUnwritten {
+struct WithPlainSeqlock {
     lock: vescpkg_rs::sync::Seqlock<u32>,
 }
 
-let (lock, _perm) = vescpkg_rs::sync::Seqlock::<u32>::init_in_place_unwritten();
-let _ = vescpkg_rs::init_zeroed_in_place!(WithUnwritten {
+let _ = vescpkg_rs::init_zeroed_in_place!(WithPlainSeqlock {
     zeroed {
-        lock: lock,
+        lock: vescpkg_rs::sync::Seqlock::new_pair(0_u32).0,
     },
 });
 ```

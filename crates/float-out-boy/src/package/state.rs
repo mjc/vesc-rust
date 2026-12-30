@@ -808,7 +808,12 @@ impl FloatOutBoyShared {
 
         let init = vescpkg_rs::init_zeroed_in_place!(FloatOutBoyShared {
             zeroed {
+                main_to_imu: main_to_imu,
+                main_to_imu_cfg: main_to_imu_cfg,
+                main_to_imu_events: main_to_imu_events,
                 imu_to_main: imu_to_main,
+                ride_telemetry: ride_telemetry,
+                active_config: active_config,
                 pending_config: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
                 alerts_history: alerts_history,
                 bms_sample: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
@@ -821,11 +826,6 @@ impl FloatOutBoyShared {
                 recorder_capable: vescpkg_rs::pin_init::zeroed(),
                 recorder_active: vescpkg_rs::pin_init::zeroed(),
             },
-            main_to_imu: main_to_imu,
-            main_to_imu_cfg: main_to_imu_cfg,
-            main_to_imu_events: main_to_imu_events,
-            ride_telemetry: ride_telemetry,
-            active_config: active_config,
             main_state: main_state,
             aux_leds: aux_leds,
             startup_signal: StartupSignal::try_new(),

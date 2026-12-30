@@ -497,32 +497,123 @@ impl<T: SeqlockField> Seqlock<T, SharedWriter> {
     }
 }
 
+struct UnwrittenSeqlockInit<T, Tag>(PhantomData<fn(Tag) -> (T, Tag)>);
+
+impl<T: SeqlockField, Tag> pin_init::Init<Seqlock<T, Tag>, core::convert::Infallible>
+    for UnwrittenSeqlockInit<T, Tag>
+where
+    T::Storage: ZeroableSeqlockStorage,
+{
+    #[inline]
+    fn __init(
+        self,
+        mut slot: pin_init::PinUninit<'_, Seqlock<T, Tag>>,
+    ) -> pin_init::InitResult<'_, Seqlock<T, Tag>, core::convert::Infallible> {
+        let ptr = slot.get_mut().as_mut_ptr();
+        // SAFETY: `ptr` points to exclusively owned, uninitialized
+        // `Seqlock<T, Tag>` storage. `T::Storage: ZeroableSeqlockStorage`
+        // guarantees all-zero bytes are a valid `T::Storage`, and each
+        // remaining field is initialized exactly once via `&raw mut`.
+        unsafe {
+            (&raw mut (*ptr).storage).write_bytes(0, 1);
+            (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(1));
+            (&raw mut (*ptr)._tag).write(PhantomData);
+            Ok(slot.init_ok())
+        }
+    }
+}
+
+// SAFETY: When `slot` has already been zero-filled, `storage` is a valid
+// all-zero `T::Storage` (`ZeroableSeqlockStorage`), `core.writing` is `false`
+// (all-zero `AtomicFlag`), and `_tag` is zero-sized `PhantomData`. Writing
+// `core.seq = 1` produces the exact same state as `Init::__init`.
+unsafe impl<T: SeqlockField, Tag> pin_init::AlreadyZeroedInit<Seqlock<T, Tag>>
+    for UnwrittenSeqlockInit<T, Tag>
+where
+    T::Storage: ZeroableSeqlockStorage,
+{
+    #[inline]
+    unsafe fn __init_on_zeroed(
+        self,
+        mut slot: pin_init::PinUninit<'_, Seqlock<T, Tag>>,
+    ) -> pin_init::InitOk<'_, Seqlock<T, Tag>> {
+        let ptr = slot.get_mut().as_mut_ptr();
+        // SAFETY: Caller guarantees `*ptr` contains all-zero bytes, so
+        // `storage` (`ZeroableSeqlockStorage`), `core.writing` (`false`), and
+        // `_tag` (ZST) are already validly initialized. Only `core.seq` must be
+        // updated to `1`.
+        unsafe {
+            (&raw mut (*ptr).core.seq).write(AtomicU32::new(1));
+            slot.init_ok()
+        }
+    }
+}
+
+struct WordArraySeqlockInit<const N: usize, Tag, F> {
+    fill: F,
+    _tag: PhantomData<fn(Tag) -> Tag>,
+}
+
+impl<const N: usize, Tag, F> pin_init::Init<Seqlock<[u32; N], Tag>, core::convert::Infallible>
+    for WordArraySeqlockInit<N, Tag, F>
+where
+    F: FnOnce(&mut [u32; N]),
+{
+    #[inline]
+    fn __init(
+        self,
+        mut slot: pin_init::PinUninit<'_, Seqlock<[u32; N], Tag>>,
+    ) -> pin_init::InitResult<'_, Seqlock<[u32; N], Tag>, core::convert::Infallible> {
+        let ptr = slot.get_mut().as_mut_ptr();
+        // SAFETY: `ptr` points to exclusively owned, uninitialized
+        // `Seqlock<[u32; N], Tag>` storage. `AtomicU32` has the exact same
+        // size and alignment as `u32`, all-zeros is a valid `[AtomicU32; N]`
+        // and `[u32; N]`, exclusive access holds before `slot.init_ok()`,
+        // and `Seqlock` has no `Drop` implementation.
+        unsafe {
+            let storage_ptr = &raw mut (*ptr).storage;
+            storage_ptr.write_bytes(0, 1);
+            (self.fill)(&mut *storage_ptr.cast::<[u32; N]>());
+            (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(0));
+            (&raw mut (*ptr)._tag).write(PhantomData);
+            Ok(slot.init_ok())
+        }
+    }
+}
+
+// SAFETY: When `slot` has already been zero-filled, `storage` is a valid
+// all-zero `[AtomicU32; N]` / `[u32; N]`, `core` is validly initialized with
+// `seq = 0` and `writing = false`, and `_tag` is zero-sized `PhantomData`.
+// Running `self.fill` on `storage` produces the exact same state as
+// `Init::__init`.
+unsafe impl<const N: usize, Tag, F> pin_init::AlreadyZeroedInit<Seqlock<[u32; N], Tag>>
+    for WordArraySeqlockInit<N, Tag, F>
+where
+    F: FnOnce(&mut [u32; N]),
+{
+    #[inline]
+    unsafe fn __init_on_zeroed(
+        self,
+        mut slot: pin_init::PinUninit<'_, Seqlock<[u32; N], Tag>>,
+    ) -> pin_init::InitOk<'_, Seqlock<[u32; N], Tag>> {
+        let ptr = slot.get_mut().as_mut_ptr();
+        // SAFETY: Caller guarantees `*ptr` contains all-zero bytes, so `core`
+        // (`seq = 0`, `writing = false`), `_tag` (ZST), and `storage`
+        // (`[0; N]`) are already validly initialized. `AtomicU32` has the exact
+        // same size and alignment as `u32`, exclusive access holds before
+        // `slot.init_ok()`, and `Seqlock` has no `Drop` implementation.
+        unsafe {
+            let storage_ptr = &raw mut (*ptr).storage;
+            (self.fill)(&mut *storage_ptr.cast::<[u32; N]>());
+            slot.init_ok()
+        }
+    }
+}
+
 impl<T: SeqlockField, Tag> Seqlock<T, Tag>
 where
     T::Storage: ZeroableSeqlockStorage,
 {
-    fn init_in_place_zeroed_with_seq(
-        initial_seq: u32,
-    ) -> (
-        impl pin_init::Init<Self, core::convert::Infallible>,
-        WriterPerm<Tag>,
-    ) {
-        let init = pin_init::init_from_closure(move |mut slot: pin_init::PinUninit<'_, Self>| {
-            let ptr = slot.get_mut().as_mut_ptr();
-            // SAFETY: `ptr` points to exclusively owned, uninitialized
-            // `Seqlock<T, Tag>` storage. `T::Storage: ZeroableSeqlockStorage`
-            // guarantees all-zero bytes are a valid `T::Storage`, and each
-            // remaining field is initialized exactly once via `&raw mut`.
-            unsafe {
-                (&raw mut (*ptr).storage).write_bytes(0, 1);
-                (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(initial_seq));
-                (&raw mut (*ptr)._tag).write(PhantomData);
-                Ok(slot.init_ok())
-            }
-        });
-        (init, WriterPerm(PhantomData))
-    }
-
     /// Initialize a `Seqlock` directly in place with all-zero atomic storage
     /// and sequence number `0`, returning its paired [`WriterPerm`].
     ///
@@ -539,15 +630,16 @@ where
     /// and an odd initial sequence number (`1`), returning its paired
     /// [`WriterPerm`].
     ///
+    /// Implements [`pin_init::AlreadyZeroedInit`] so enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks skip re-zeroing `storage` and
+    /// only write `seq = 1`.
+    ///
     /// Readers return `None` until the first [`Self::write`] or
     /// [`Self::write_ref`] publishes a real snapshot, which advances `seq`
     /// from `1` to `3` to `4`.
     #[must_use]
-    pub fn init_in_place_unwritten() -> (
-        impl pin_init::Init<Self, core::convert::Infallible>,
-        WriterPerm<Tag>,
-    ) {
-        Self::init_in_place_zeroed_with_seq(1)
+    pub fn init_in_place_unwritten() -> (impl pin_init::AlreadyZeroedInit<Self>, WriterPerm<Tag>) {
+        (UnwrittenSeqlockInit(PhantomData), WriterPerm(PhantomData))
     }
 }
 
@@ -570,11 +662,14 @@ where
     /// Initialize a shared-writer `Seqlock` directly in place with all-zero
     /// atomic storage and an odd initial sequence number (`1`).
     ///
+    /// Implements [`pin_init::AlreadyZeroedInit`] so enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks skip re-zeroing `storage` and
+    /// only write `seq = 1`.
+    ///
     /// Readers return `None` until the first [`Self::write_shared`] or
     /// [`Self::write_ref_shared`] publishes a real snapshot.
     #[must_use]
-    pub fn init_in_place_unwritten_shared() -> impl pin_init::Init<Self, core::convert::Infallible>
-    {
+    pub fn init_in_place_unwritten_shared() -> impl pin_init::AlreadyZeroedInit<Self> {
         Self::init_in_place_unwritten().0
     }
 }
@@ -583,34 +678,25 @@ impl<const N: usize, Tag> Seqlock<[u32; N], Tag> {
     /// Initialize a word-array `Seqlock` directly in place without staging
     /// `[u32; N]` on the stack, zeroing the payload before invoking `fill`,
     /// and returning its paired [`WriterPerm`].
+    ///
+    /// Implements [`pin_init::AlreadyZeroedInit`] so enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks skip re-zeroing `storage` and
+    /// writing `core` and only invoke `fill`.
     #[must_use]
     pub fn init_in_place(
         fill: impl FnOnce(&mut [u32; N]),
-    ) -> (
-        impl pin_init::Init<Self, core::convert::Infallible>,
-        WriterPerm<Tag>,
-    ) {
+    ) -> (impl pin_init::AlreadyZeroedInit<Self>, WriterPerm<Tag>) {
         const {
             assert!(core::mem::size_of::<AtomicU32>() == core::mem::size_of::<u32>());
             assert!(core::mem::align_of::<AtomicU32>() == core::mem::align_of::<u32>());
         }
-        let init = pin_init::init_from_closure(move |mut slot: pin_init::PinUninit<'_, Self>| {
-            let ptr = slot.get_mut().as_mut_ptr();
-            // SAFETY: `ptr` points to exclusively owned, uninitialized
-            // `Seqlock<[u32; N], Tag>` storage. `AtomicU32` has the exact same
-            // size and alignment as `u32`, all-zeros is a valid `[AtomicU32; N]`
-            // and `[u32; N]`, exclusive access holds before `slot.init_ok()`,
-            // and `Seqlock` has no `Drop` implementation.
-            unsafe {
-                let storage_ptr = &raw mut (*ptr).storage;
-                storage_ptr.write_bytes(0, 1);
-                fill(&mut *storage_ptr.cast::<[u32; N]>());
-                (&raw mut (*ptr).core).write(SeqlockCore::new_with_seq(0));
-                (&raw mut (*ptr)._tag).write(PhantomData);
-                Ok(slot.init_ok())
-            }
-        });
-        (init, WriterPerm(PhantomData))
+        (
+            WordArraySeqlockInit {
+                fill,
+                _tag: PhantomData,
+            },
+            WriterPerm(PhantomData),
+        )
     }
 }
 
@@ -618,10 +704,14 @@ impl<const N: usize> Seqlock<[u32; N], SharedWriter> {
     /// Initialize a word-array shared-writer `Seqlock` directly in place
     /// without staging `[u32; N]` on the stack, zeroing the payload before
     /// invoking `fill`.
+    ///
+    /// Implements [`pin_init::AlreadyZeroedInit`] so enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks skip re-zeroing `storage` and
+    /// writing `core` and only invoke `fill`.
     #[must_use]
     pub fn init_in_place_shared(
         fill: impl FnOnce(&mut [u32; N]),
-    ) -> impl pin_init::Init<Self, core::convert::Infallible> {
+    ) -> impl pin_init::AlreadyZeroedInit<Self> {
         Self::init_in_place(fill).0
     }
 }
@@ -1304,5 +1394,74 @@ mod tests {
         unwritten_shared.write_shared([3, 4]);
         assert_eq!(unwritten_shared.read(), Some([3, 4]));
         assert_eq!(unwritten_shared.sequence(), 4);
+    }
+
+    #[test]
+    fn init_zeroed_in_place_patches_unwritten_and_word_array_seqlocks() {
+        use pin_init::PtrPinWith as _;
+
+        struct PatchedHolder {
+            unwritten: Seqlock<u32, ()>,
+            unwritten_shared: Seqlock<[u32; 2], SharedWriter>,
+            words: Seqlock<[u32; 3], ()>,
+            words_shared: Seqlock<[u32; 3], SharedWriter>,
+            zeroed_word: AtomicU32,
+        }
+
+        let (unwritten, mut unwritten_perm) = Seqlock::<u32, ()>::init_in_place_unwritten();
+        let unwritten_shared = Seqlock::<[u32; 2], SharedWriter>::init_in_place_unwritten_shared();
+        let (words, mut words_perm) = Seqlock::<[u32; 3], ()>::init_in_place(|buf| {
+            assert_eq!(*buf, [0, 0, 0]);
+            buf[0] = 11;
+            buf[2] = 33;
+        });
+        let words_shared = Seqlock::<[u32; 3], SharedWriter>::init_in_place_shared(|buf| {
+            assert_eq!(*buf, [0, 0, 0]);
+            buf[1] = 88;
+        });
+
+        let holder = match crate::rust_alloc::boxed::Box::pin_with::<_, core::convert::Infallible>(
+            crate::init_zeroed_in_place!(PatchedHolder {
+                    zeroed {
+                        unwritten: unwritten,
+                        unwritten_shared: unwritten_shared,
+                        words: words,
+                        words_shared: words_shared,
+                        zeroed_word: pin_init::zeroed(),
+                    },
+                }
+            ),
+        ) {
+            Ok(value) => value,
+            Err(never) => match never {},
+        };
+
+        assert_eq!(holder.zeroed_word.load(Ordering::Relaxed), 0);
+
+        assert_eq!(holder.unwritten.sequence(), 1);
+        assert_eq!(holder.unwritten.try_read(), None);
+        assert_eq!(holder.unwritten.read(), None);
+        holder.unwritten.write_ref(&mut unwritten_perm, &42);
+        assert_eq!(holder.unwritten.read(), Some(42));
+        assert_eq!(holder.unwritten.sequence(), 4);
+
+        assert_eq!(holder.unwritten_shared.sequence(), 1);
+        assert_eq!(holder.unwritten_shared.try_read(), None);
+        assert_eq!(holder.unwritten_shared.read(), None);
+        holder.unwritten_shared.write_ref_shared(&[3, 4]);
+        assert_eq!(holder.unwritten_shared.read(), Some([3, 4]));
+        assert_eq!(holder.unwritten_shared.sequence(), 4);
+
+        assert_eq!(holder.words.sequence(), 0);
+        assert_eq!(holder.words.read(), Some([11, 0, 33]));
+        holder.words.write_ref(&mut words_perm, &[44, 55, 66]);
+        assert_eq!(holder.words.read(), Some([44, 55, 66]));
+        assert_eq!(holder.words.sequence(), 2);
+
+        assert_eq!(holder.words_shared.sequence(), 0);
+        assert_eq!(holder.words_shared.read(), Some([0, 88, 0]));
+        holder.words_shared.write_ref_shared(&[7, 8, 9]);
+        assert_eq!(holder.words_shared.read(), Some([7, 8, 9]));
+        assert_eq!(holder.words_shared.sequence(), 2);
     }
 }

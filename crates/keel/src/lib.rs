@@ -167,6 +167,7 @@ impl KeelShared {
             zeroed {
                 trace_frozen: vescpkg_rs::pin_init::zeroed(),
                 imu_control_view: imu_control_view,
+                latest_reading: latest_reading,
                 imu_timing: imu_timing,
                 imu_trip: imu_trip,
                 trace_events: trace_events,
@@ -186,7 +187,6 @@ impl KeelShared {
             trace: vescpkg_rs::PackageMutex::init_in_place(channels::TraceDomain::init_in_place(
                 Some(trace_rx),
             )),
-            latest_reading: latest_reading,
             imu_signal: vescpkg_rs::FirmwareSemaphore::new(),
         });
         let sample_channels = channels::SampleChannels {

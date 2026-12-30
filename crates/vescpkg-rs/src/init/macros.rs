@@ -399,9 +399,12 @@ macro_rules! init_in_place {
 ///
 /// Fields listed under `zeroed { ... }` must supply an
 /// [`crate::pin_init::AlreadyZeroedInit<FieldType>`] initializer (such as
-/// [`crate::pin_init::zeroed`] or zero-valid sync constructors), so they emit
-/// zero per-field initialization writes while still registering drop guards for
-/// error/unwind safety. Remaining fields are initialized with
+/// [`crate::pin_init::zeroed`], zero-valid sync constructors, or patching
+/// constructors such as [`crate::sync::Seqlock::init_in_place_unwritten`] and
+/// [`crate::sync::Seqlock::init_in_place`]), skipping per-field zeroing while
+/// applying only any required non-zero patches via
+/// [`crate::pin_init::AlreadyZeroedInit::__init_on_zeroed`] and registering drop
+/// guards for error/unwind safety. Remaining fields are initialized with
 /// [`crate::pin_init::Init`] just like [`crate::init_in_place!`].
 #[macro_export]
 macro_rules! init_zeroed_in_place {
@@ -471,9 +474,10 @@ macro_rules! init_zeroed_in_place {
                             unsafe { ::core::ptr::addr_of_mut!((*__vescpkg_base).$zfield) }
                         };
                         // SAFETY: `__vescpkg_base` was zero-filled above and
-                        // `assume_zeroed_field` verifies
-                        // `$zinit: AlreadyZeroedInit<FieldType>`; `_vescpkg_zguard`
-                        // drops the field if any later field fails or unwinds.
+                        // `assume_zeroed_field` completes initialization via
+                        // `AlreadyZeroedInit::__init_on_zeroed` on the zeroed
+                        // slot; `_vescpkg_zguard` drops the field if any later
+                        // field fails or unwinds.
                         let _vescpkg_zguard = unsafe {
                             $crate::__macro_support::assume_zeroed_field(
                                 __vescpkg_zfield_ptr,

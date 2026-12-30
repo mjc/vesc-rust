@@ -261,16 +261,38 @@ unsafe impl ZeroInit for crate::MotorCurrent {}
 // no invariants or padding.
 unsafe impl ZeroInit for crate::BatteryVoltage {}
 
-/// Marker trait certifying that `T` is already validly initialized when its
-/// slot has been zero-filled, so [`crate::init_zeroed_in_place!`] can skip
-/// per-field initialization writes completely.
+/// Marker trait certifying that an initializer can complete on a slot whose
+/// bytes have already been zero-filled, so [`crate::init_zeroed_in_place!`] can
+/// skip redundant zeroing of the field.
+///
+/// Implementors relying on the default [`AlreadyZeroedInit::__init_on_zeroed`]
+/// emit zero per-field initialization writes because all-zero bytes already
+/// form a valid initialized `T` matching `Self::__init`. Patching initializers
+/// override [`AlreadyZeroedInit::__init_on_zeroed`] to apply only their
+/// non-zero writes on top of the zero-filled bytes.
 ///
 /// # Safety
 ///
-/// An all-zero byte pattern of length `core::mem::size_of::<T>()` must be a
-/// valid, initialized instance of `T` matching the exact state produced by
-/// `Self::__init` (no non-zero fields and no required side effects).
-pub unsafe trait AlreadyZeroedInit<T>: Init<T, Infallible> {}
+/// Calling [`AlreadyZeroedInit::__init_on_zeroed`] on a slot containing
+/// all-zero bytes must leave a valid, fully initialized `T` matching the state
+/// produced by `Self::__init`. Implementors relying on the default
+/// implementation must ensure an all-zero byte pattern of length
+/// `core::mem::size_of::<T>()` is already a valid, initialized instance of `T`
+/// matching `Self::__init` (no non-zero fields and no required side effects).
+pub unsafe trait AlreadyZeroedInit<T>: Init<T, Infallible> {
+    /// Complete initialization of `slot` whose bytes have already been
+    /// zero-filled (`write_bytes(0, 1)`) by the caller.
+    ///
+    /// # Safety
+    ///
+    /// `*slot.get_mut()` must already contain all-zero bytes.
+    #[inline]
+    unsafe fn __init_on_zeroed(self, slot: PinUninit<'_, T>) -> InitOk<'_, T> {
+        // SAFETY: implementors relying on this default certify that all-zero
+        // bytes already form a valid initialized `T`.
+        unsafe { slot.init_ok() }
+    }
+}
 
 /// Zero-sized in-place initializer that leaves `T` all-zero.
 ///
