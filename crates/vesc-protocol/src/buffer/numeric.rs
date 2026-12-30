@@ -214,47 +214,6 @@ pub fn saturating_round_f32_to_u32(value: f32) -> u32 {
     }
 }
 
-/// Convert raw IEEE float bits representing a unit fraction (`0.0..=1.0`) to integer
-/// permille or percent without floating-point arithmetic.
-///
-/// Implemented for `u16` (IEEE binary16 / `float16_auto`) and `u32` (IEEE binary32 /
-/// `float32_auto`). Treats `+0.0`, `-0.0`, and values that round to zero as `Some(0)`.
-/// Rejects negative nonzero values, values above `1.0`, infinities, and `NaN`
-/// (including `float16_auto`'s saturated `0x7fff`/`0xffff`).
-pub trait UnitFractionBits: Copy {
-    /// Convert raw wire bits in `0.0..=1.0` to rounded permille (`0..=1_000`).
-    #[must_use]
-    fn to_permille(self) -> Option<u16>;
-
-    /// Convert raw wire bits in `0.0..=1.0` to rounded whole percent (`0..=100`).
-    #[must_use]
-    fn to_percent(self) -> Option<u8>;
-}
-
-impl UnitFractionBits for u16 {
-    #[inline]
-    fn to_permille(self) -> Option<u16> {
-        unit_fraction_f16_bits_to_permille(self)
-    }
-
-    #[inline]
-    fn to_percent(self) -> Option<u8> {
-        unit_fraction_f16_bits_to_percent(self)
-    }
-}
-
-impl UnitFractionBits for u32 {
-    #[inline]
-    fn to_permille(self) -> Option<u16> {
-        unit_fraction_f32_bits_to_permille(self)
-    }
-
-    #[inline]
-    fn to_percent(self) -> Option<u8> {
-        unit_fraction_f32_bits_to_percent(self)
-    }
-}
-
 /// Convert IEEE binary16 bits in `0.0..=1.0` to rounded permille (`0..=1_000`) using integers only.
 #[inline]
 #[must_use]

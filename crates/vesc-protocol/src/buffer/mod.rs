@@ -4,19 +4,15 @@ mod cursor;
 mod fixed;
 mod numeric;
 
-pub use cursor::{
-    BeReader, BeWriter, LeReader, LeWriter, append_float32_auto, append_i16, append_i32, append_u8,
-    append_u16, append_u32, read_float32_auto, read_i32, read_u32,
-};
+pub use cursor::{BeReader, BeWriter, LeReader, LeWriter, read_float32_auto};
 pub use fixed::{FixedBuffer, Overflow};
 pub use numeric::{
-    UnitFractionBits, decode_float16_bits, decode_float32_auto, float16_auto_bits,
-    float32_auto_bits, saturating_round_f32_to_i8, saturating_round_f32_to_i16,
-    saturating_round_f32_to_i32, saturating_round_f32_to_u8, saturating_round_f32_to_u16,
-    saturating_round_f32_to_u32, saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8,
-    saturating_trunc_f32_to_u32, truncating_u64_to_u32, unit_fraction_f16_bits_to_percent,
-    unit_fraction_f16_bits_to_permille, unit_fraction_f32_bits_to_percent,
-    unit_fraction_f32_bits_to_permille,
+    decode_float16_bits, decode_float32_auto, float16_auto_bits, float32_auto_bits,
+    saturating_round_f32_to_i8, saturating_round_f32_to_i16, saturating_round_f32_to_i32,
+    saturating_round_f32_to_u8, saturating_round_f32_to_u16, saturating_round_f32_to_u32,
+    saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, saturating_trunc_f32_to_u32,
+    truncating_u64_to_u32, unit_fraction_f16_bits_to_percent, unit_fraction_f16_bits_to_permille,
+    unit_fraction_f32_bits_to_percent, unit_fraction_f32_bits_to_permille,
 };
 
 /// Error returned when a checked slice cursor lacks enough bytes for an operation.

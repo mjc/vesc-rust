@@ -1,7 +1,6 @@
 use super::{
     BeReader, BeWriter, CursorError, FixedBuffer, LeReader, LeWriter, Overflow, ReadBoolError,
-    append_float32_auto, append_i16, append_i32, append_u32, decode_wire_bool, flag_if,
-    float16_auto_bits, read_float32_auto, read_i32, read_u32, saturating_round_f32_to_i16,
+    decode_wire_bool, flag_if, float16_auto_bits, read_float32_auto, saturating_round_f32_to_i16,
     saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, saturating_trunc_f32_to_u32,
     truncating_u64_to_u32,
 };
@@ -217,70 +216,71 @@ fn fixed_buffer_encodes_vesc_float16_values() {
 #[test]
 fn fixed_width_encoder_rejects_partial_output() {
     let mut bytes = [0xff; 3];
-    let mut index = 1;
+    let mut writer = BeWriter::new(&mut bytes[1..]);
 
-    assert_eq!(append_u32(&mut bytes, &mut index, 0x1234_5678), None);
+    assert_eq!(writer.write_u32(0x1234_5678), Err(CursorError::new(2, 4)));
+    assert_eq!(writer.written(), 0);
     assert_eq!(bytes, [0xff; 3]);
-    assert_eq!(index, 1);
 }
 
 #[test]
 fn signed_integer_encoder_uses_vesc_big_endian_bytes() {
     let mut bytes = [0xff; 4];
-    let mut index = 1;
+    let mut writer = BeWriter::new(&mut bytes[1..]);
 
-    assert_eq!(append_i16(&mut bytes, &mut index, -123), Some(()));
-
+    assert_eq!(writer.write_i16(-123), Ok(()));
+    assert_eq!(writer.written(), 2);
     assert_eq!(bytes, [0xff, 0xff, 0x85, 0xff]);
-    assert_eq!(index, 3);
 }
 
 #[test]
 fn signed_i32_encoder_preserves_twos_complement_wire_bits() {
     let mut bytes = [0; 4];
-    let mut index = 0;
+    let mut writer = BeWriter::new(&mut bytes);
 
-    assert_eq!(append_i32(&mut bytes, &mut index, -42), Some(()));
+    assert_eq!(writer.write_i32(-42), Ok(()));
+    assert_eq!(writer.written(), 4);
     assert_eq!(bytes, (-42_i32).to_be_bytes());
-    assert_eq!(index, 4);
 }
 
 #[test]
 fn signed_i32_decoder_preserves_twos_complement_wire_bits() {
-    let mut index = 0;
-    assert_eq!(read_i32(&(-42_i32).to_be_bytes(), &mut index), Some(-42));
-    assert_eq!(index, 4);
+    let bytes = (-42_i32).to_be_bytes();
+    let mut reader = BeReader::new(&bytes);
+    assert_eq!(reader.read_i32(), Ok(-42));
+    assert!(reader.is_empty());
 }
 
 #[test]
 fn float32_auto_preserves_vesc_cutoff() {
     let mut bytes = [0xff; 8];
-    let mut index = 0;
+    let mut writer = BeWriter::new(&mut bytes);
 
-    assert_eq!(
-        append_float32_auto(&mut bytes, &mut index, 1.4e-38),
-        Some(()),
-    );
-    assert_eq!(
-        append_float32_auto(&mut bytes, &mut index, 1.6e-38),
-        Some(()),
-    );
+    assert_eq!(writer.write_float32_auto(1.4e-38), Ok(()));
+    assert_eq!(writer.write_float32_auto(1.6e-38), Ok(()));
 
     assert_eq!(bytes, [0, 0, 0, 0, 0x00, 0xae, 0x39, 0x7e]);
 }
 
 #[test]
 fn fixed_width_decoders_reject_partial_input_without_advancing() {
+    let mut reader = BeReader::new(&[0x01, 0x02, 0x03]);
+    assert_eq!(reader.read_u32(), Err(CursorError::new(3, 4)));
+    assert_eq!(reader.remaining(), 3);
+
     let mut index = 1;
-    assert_eq!(read_u32(&[0xff, 0x01, 0x02, 0x03], &mut index), None);
+    assert_eq!(
+        read_float32_auto(&[0xff, 0x01, 0x02, 0x03], &mut index),
+        None
+    );
     assert_eq!(index, 1);
 }
 
 #[test]
 fn float32_auto_round_trips_through_the_public_wire_boundary() {
     let mut bytes = [0; 4];
-    let mut write_index = 0;
-    append_float32_auto(&mut bytes, &mut write_index, -12.5).expect("four bytes");
+    let mut writer = BeWriter::new(&mut bytes);
+    writer.write_float32_auto(-12.5).expect("four bytes");
 
     let mut read_index = 0;
     assert_eq!(read_float32_auto(&bytes, &mut read_index), Some(-12.5));

@@ -9,9 +9,8 @@ use vesc_protocol::__wire_support::{
 };
 use vesc_protocol::buffer::{
     BeReader, BeWriter, CursorError, FixedBuffer, LeReader, LeWriter, Overflow, ReadBoolError,
-    append_float32_auto, float16_auto_bits, float32_auto_bits, read_float32_auto,
-    saturating_round_f32_to_i16, saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8,
-    saturating_trunc_f32_to_u32,
+    float16_auto_bits, float32_auto_bits, read_float32_auto, saturating_round_f32_to_i16,
+    saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, saturating_trunc_f32_to_u32,
 };
 
 fn ok_or_fail<T, E: core::fmt::Debug>(res: Result<T, E>) -> Result<T, TestCaseError> {
@@ -447,9 +446,9 @@ proptest! {
         // float32_auto_bits + decoders
         let encoded32 = float32_auto_bits(value);
         let mut wire32 = [0_u8; 4];
-        let mut write_idx = 0;
-        prop_assert_eq!(append_float32_auto(&mut wire32, &mut write_idx, value), Some(()));
-        prop_assert_eq!(write_idx, 4);
+        let mut writer = BeWriter::new(&mut wire32);
+        ok_or_fail(writer.write_float32_auto(value))?;
+        prop_assert_eq!(writer.written(), 4);
         prop_assert_eq!(wire32, encoded32.to_be_bytes());
 
         let mut read_idx = 0;
