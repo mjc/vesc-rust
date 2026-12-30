@@ -74,7 +74,7 @@ pub(crate) use host::{
 };
 
 #[inline]
-fn yield_wait() {
+pub(crate) fn yield_wait() {
     #[cfg(target_arch = "arm")]
     // SAFETY: lifecycle drain callers run in ChibiOS thread context.
     unsafe {

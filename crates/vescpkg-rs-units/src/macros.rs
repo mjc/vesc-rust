@@ -551,9 +551,13 @@ macro_rules! bounded_unit {
             }
 
             #[doc = concat!("Clamp a primitive value into the valid ", $unit, " range.")]
+            ///
+            /// `NaN` maps to `0.0` so signed units never snap to full negative scale.
             #[must_use]
             pub const fn clamped(value: f32) -> Self {
-                if value.is_nan() || value < Self::MIN {
+                if value.is_nan() {
+                    Self(0.0)
+                } else if value < Self::MIN {
                     Self(Self::MIN)
                 } else if value > Self::MAX {
                     Self(Self::MAX)

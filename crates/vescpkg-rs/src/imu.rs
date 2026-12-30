@@ -815,6 +815,8 @@ impl FirmwareImu {
     }
 
     /// Return the current roll angle.
+    ///
+    /// Prefer [`Self::try_attitude`] when callers must reject non-finite values.
     #[must_use]
     pub fn roll(&self) -> Angle {
         // SAFETY: `imu_get_roll` takes no pointers and returns a scalar angle.
@@ -822,10 +824,25 @@ impl FirmwareImu {
     }
 
     /// Return the current pitch angle.
+    ///
+    /// Prefer [`Self::try_attitude`] when callers must reject non-finite values.
     #[must_use]
     pub fn pitch(&self) -> Angle {
         // SAFETY: `imu_get_pitch` takes no pointers and returns a scalar angle.
         Angle::from_radians(unsafe { crate::ffi::imu_get_pitch() })
+    }
+
+    /// Return `(pitch, roll)` from one firmware `rpy` snapshot when both angles
+    /// remain finite in degrees.
+    ///
+    /// Returns `None` if firmware reports a pitch or roll angle that is
+    /// non-finite or overflows to infinity when converted to degrees.
+    #[must_use]
+    pub fn try_attitude(&self) -> Option<(Angle, Angle)> {
+        let attitude = self.rpy();
+        let pitch = attitude.pitch();
+        let roll = attitude.roll();
+        (pitch.as_degrees().is_finite() && roll.as_degrees().is_finite()).then_some((pitch, roll))
     }
 
     /// Return the current yaw angle.
@@ -992,6 +1009,12 @@ impl ReadyFirmwareImu {
     pub fn pitch(&self) -> Angle {
         self.0.pitch()
     }
+    /// Return `(pitch, roll)` from one firmware `rpy` snapshot when both angles
+    /// are finite.
+    #[must_use]
+    pub fn try_attitude(&self) -> Option<(Angle, Angle)> {
+        self.0.try_attitude()
+    }
     /// Return roll, pitch, and yaw from one firmware snapshot call.
     #[must_use]
     pub fn rpy(&self) -> ImuAttitude {
@@ -1046,6 +1069,10 @@ impl Imu for FirmwareImu {
 
     fn pitch(&self) -> Angle {
         Self::pitch(self)
+    }
+
+    fn try_attitude(&self) -> Option<(Angle, Angle)> {
+        Self::try_attitude(self)
     }
 
     fn yaw(&self) -> Angle {
@@ -1109,6 +1136,8 @@ pub trait Imu: private::Imu {
     fn roll(&self) -> Angle;
     /// Return the current pitch angle.
     fn pitch(&self) -> Angle;
+    /// Return `(pitch, roll)` when both angles from one firmware snapshot are finite.
+    fn try_attitude(&self) -> Option<(Angle, Angle)>;
     /// Return the current yaw angle.
     fn yaw(&self) -> Angle;
     /// Return one copied firmware roll/pitch/yaw snapshot.

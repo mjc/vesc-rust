@@ -15,7 +15,8 @@ mod spsc;
 pub use mutex::{LockToken, NoSlowIo, PackageMutex};
 pub use owner_cell::{OwnerCell, OwnerPerm};
 pub use seqlock::{
-    OptionSeqlockStorage, Seqlock, SeqlockField, SeqlockPair, SharedWriter, WriterPerm,
+    OptionSeqlockStorage, Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter,
+    WriterPerm,
 };
 #[cfg(feature = "in-place-init")]
 pub use seqlock::{SeqlockDefaultInit, init_seqlock_pair as __seqlock_init_pair};

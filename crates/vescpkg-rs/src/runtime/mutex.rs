@@ -27,6 +27,8 @@ pub(crate) struct RuntimeMutex {
     os_mutex: Option<NonNull<core::ffi::c_void>>,
     #[cfg(all(test, not(target_arch = "arm")))]
     os_mutex_free: Option<unsafe fn(*mut core::ffi::c_void)>,
+    #[cfg(target_arch = "arm")]
+    held: AtomicBool,
     pub(super) fallback_lock: AtomicBool,
 }
 
@@ -99,6 +101,8 @@ impl RuntimeMutex {
             os_mutex,
             #[cfg(all(test, not(target_arch = "arm")))]
             os_mutex_free,
+            #[cfg(target_arch = "arm")]
+            held: AtomicBool::new(false),
             fallback_lock: AtomicBool::new(false),
         }
     }
@@ -110,11 +114,12 @@ impl RuntimeMutex {
             // SAFETY: `handle` is a live ChibiOS mutex owned by `self` and
             // every caller executes in ChibiOS thread context.
             unsafe { crate::ffi::mutex_lock(handle.as_ptr()) };
+            self.held.store(true, Ordering::Release);
             return;
         }
         while self
             .fallback_lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             yield_wait();
@@ -130,6 +135,7 @@ impl RuntimeMutex {
     #[inline(never)]
     pub(super) unsafe fn unlock_raw(&self) {
         if let Some(handle) = self.os_mutex {
+            self.held.store(false, Ordering::Release);
             // SAFETY: `handle` was created by `mutex_create` and locked
             // by the caller; `os_mutex` is immutable for the lifetime of
             // `RuntimeMutex`, and unlocks occur in LIFO order.
@@ -150,13 +156,36 @@ impl RuntimeMutex {
         {
             while self
                 .fallback_lock
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
                 yield_wait();
             }
             RuntimeMutexGuard { mutex: self }
         }
+    }
+
+    /// Attempt to acquire the mutex without spinning on `fallback_lock`.
+    ///
+    /// On ARM with an active `ChibiOS` OS mutex, this fast-rejects with `None`
+    /// when `held` is observed `true`; mutual exclusion still rests 100% on
+    /// `os_mutex` if two threads race past the advisory load.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn try_lock(&self) -> Option<RuntimeMutexGuard<'_>> {
+        #[cfg(target_arch = "arm")]
+        {
+            if self.os_mutex.is_some() {
+                if self.held.load(Ordering::Acquire) {
+                    return None;
+                }
+                self.lock_raw();
+                return Some(RuntimeMutexGuard { mutex: self });
+            }
+        }
+        self.fallback_lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| RuntimeMutexGuard { mutex: self })
     }
 }
 

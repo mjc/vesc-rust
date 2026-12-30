@@ -175,6 +175,23 @@ impl Drop for WriteGuard<'_> {
     }
 }
 
+/// Exclusive write handle handed to [`Seqlock::with_shared_writer`].
+///
+/// Holds the lock's internal [`AtomicFlag`] for the duration of the closure so
+/// callers can allocate monotonic generation counters or derive dependent fields
+/// inside the serialized write critical section before publishing.
+pub struct SharedSeqlockWriter<'a, T: SeqlockField> {
+    lock: &'a Seqlock<T, SharedWriter>,
+    _guard: WriteGuard<'a>,
+}
+
+impl<T: SeqlockField> SharedSeqlockWriter<'_, T> {
+    /// Publish a new snapshot by reference while holding the shared write guard.
+    pub fn write_ref(&mut self, value: &T) {
+        self.lock.publish_snapshot(value);
+    }
+}
+
 /// An allocation-free sequence lock for publishing [`SeqlockField`] snapshots
 /// using only safe field-level atomics.
 ///
@@ -209,13 +226,8 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         )
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn write_ref_inner(&self, value: &T) {
-        while !self.writing.try_claim() {
-            core::hint::spin_loop();
-        }
-        let _guard = WriteGuard(&self.writing);
-
+    #[inline]
+    fn publish_snapshot(&self, value: &T) {
         let seq = self.seq.load(Ordering::Relaxed);
         // If a custom `SeqlockField::store_relaxed` ever unwinds leaving `seq`
         // odd, advancing by `(seq & 1) + 1` ensures the next write still enters
@@ -231,8 +243,28 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
 
     /// Publish a new snapshot by reference without staging an extra value copy
     /// on the caller's stack.
+    ///
+    /// On ARM this single-writer path never calls `yield_wait` or `sleep_us`:
+    /// if the internal [`AtomicFlag`] is unexpectedly already claimed, it
+    /// returns immediately without spinning so real-time contexts such as
+    /// `imu_read` cannot block.
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub fn write_ref(&self, _perm: &mut WriterPerm<Tag>, value: &T) {
-        self.write_ref_inner(value);
+        // Single-writer locks must never yield or spin on ARM so real-time
+        // contexts such as `imu_read` remain structurally wait-free. If a
+        // duplicate-tag token unexpectedly overlaps this write on ARM, fail
+        // closed without touching sequence parity; on host tests, spin so
+        // concurrent crossed-token tests preserve every write.
+        #[cfg(target_arch = "arm")]
+        if !self.writing.try_claim() {
+            return;
+        }
+        #[cfg(not(target_arch = "arm"))]
+        while !self.writing.try_claim() {
+            core::hint::spin_loop();
+        }
+        let _guard = WriteGuard(&self.writing);
+        self.publish_snapshot(value);
     }
 
     /// Publish a new snapshot, synchronizing with concurrent readers.
@@ -395,14 +427,43 @@ impl<T: SeqlockField> Seqlock<T, SharedWriter> {
         Self::new_pair(initial).0
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn acquire_shared_guard(&self) -> WriteGuard<'_> {
+        // Shared writers may preempt each other on single-core Cortex-M4
+        // ChibiOS; yielding prevents a busy-wait spinlock deadlock.
+        while !self.writing.try_claim() {
+            crate::runtime::yield_wait();
+        }
+        WriteGuard(&self.writing)
+    }
+
+    /// Acquire the shared write guard (yielding on contention) and pass an
+    /// exclusive [`SharedSeqlockWriter`] to `f`.
+    ///
+    /// Callers that need a monotonic generation counter or dependent metadata
+    /// synchronized with snapshot publication can compute it inside `f` so
+    /// concurrent shared writers cannot publish generations out of order.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub fn with_shared_writer<R>(&self, f: impl FnOnce(&mut SharedSeqlockWriter<'_, T>) -> R) -> R {
+        let guard = self.acquire_shared_guard();
+        let mut writer = SharedSeqlockWriter {
+            lock: self,
+            _guard: guard,
+        };
+        f(&mut writer)
+    }
+
     /// Publish a new snapshot by reference without a [`WriterPerm`],
-    /// serializing concurrent writers with the internal [`AtomicFlag`].
+    /// serializing concurrent writers with the internal [`AtomicFlag`] and
+    /// yielding on contention.
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub fn write_ref_shared(&self, value: &T) {
-        self.write_ref_inner(value);
+        let _guard = self.acquire_shared_guard();
+        self.publish_snapshot(value);
     }
 
     /// Publish a new snapshot without a [`WriterPerm`], serializing concurrent
-    /// writers with the internal [`AtomicFlag`].
+    /// writers with the internal [`AtomicFlag`] and yielding on contention.
     pub fn write_shared(&self, value: T) {
         self.write_ref_shared(&value);
     }
@@ -940,6 +1001,61 @@ mod tests {
             handle.join().expect("reader thread finished");
         }
         assert_eq!(lock.sequence(), WRITES * 2);
+    }
+
+    #[test]
+    fn with_shared_writer_serializes_monotonic_generation_allocation() {
+        const WRITERS: u32 = 4;
+        const WRITES_PER_WRITER: u32 = 2_000;
+
+        let lock = Arc::new(Seqlock::<[u32; 3], SharedWriter>::new_shared(
+            Snapshot::from_id(0).pack(),
+        ));
+        let next_gen = Arc::new(AtomicU32::new(1));
+        let done = Arc::new(AtomicFlag::new(false));
+
+        let reader_lock = Arc::clone(&lock);
+        let reader_done = Arc::clone(&done);
+        let reader = thread::spawn(move || {
+            let mut last_gen = 0_u32;
+            while !reader_done.is_set() {
+                if let Some(words) = reader_lock.try_read() {
+                    let snap = Snapshot::unpack(words);
+                    snap.check_invariants();
+                    assert!(snap.seq_id >= last_gen);
+                    last_gen = snap.seq_id;
+                }
+            }
+            let final_snap = Snapshot::unpack(reader_lock.read().expect("final snapshot readable"));
+            final_snap.check_invariants();
+            assert_eq!(final_snap.seq_id, WRITERS * WRITES_PER_WRITER);
+        });
+
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let lock = Arc::clone(&lock);
+                let next_gen = Arc::clone(&next_gen);
+                thread::spawn(move || {
+                    for _ in 0..WRITES_PER_WRITER {
+                        let published = lock.with_shared_writer(|writer| {
+                            let id = next_gen.fetch_add(1, Ordering::Relaxed);
+                            let packed = Snapshot::from_id(id).pack();
+                            writer.write_ref(&packed);
+                            id
+                        });
+                        assert!(published > 0);
+                    }
+                })
+            })
+            .collect();
+
+        for writer in writers {
+            writer.join().expect("shared writer thread finished");
+        }
+        done.set();
+        reader.join().expect("reader thread finished");
+
+        assert_eq!(lock.sequence(), WRITERS * WRITES_PER_WRITER * 2);
     }
 
     #[test]

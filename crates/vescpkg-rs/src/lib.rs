@@ -473,7 +473,8 @@ pub use sync::{__seqlock_init_pair, SeqlockDefaultInit};
 pub use sync::{
     AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,
     OptionSeqlockStorage, OwnerCell, OwnerPerm, PackageMutex, ProducerPerm, SemaphoreWaitOutcome,
-    Seqlock, SeqlockField, SeqlockPair, SharedWriter, SpscPushError, SpscQueue, WriterPerm,
+    Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter, SpscPushError,
+    SpscQueue, WriterPerm,
 };
 pub use terminal::{
     StatefulTerminalHandler, StatefulTerminalRegistration, Terminal, TerminalArgs, TerminalError,
@@ -514,7 +515,8 @@ pub use commands::{CommandError, CommandReplyHandler, CommandReplyLease, Command
 pub use commands::{TerminalProbeBranchOutcome, TerminalProbeOutcome, TerminalProbePatterns};
 pub use gpio::{
     AnalogGpioLease, AnalogPin, DigitalGpioLease, DigitalInputMode, DigitalOutputLevel,
-    DigitalOutputMode, DigitalPin, Gpio, GpioError, GpioMode, Input, Output, Unconfigured,
+    DigitalOutputMode, DigitalPin, Gpio, GpioError, GpioMode, Input, Output, OwnedAnalogPin,
+    Unconfigured,
 };
 pub use pwm::{
     PwmCallback, PwmCallbackError, PwmCallbackHandler, PwmCallbackLease, TypedPwmCallbackLease,

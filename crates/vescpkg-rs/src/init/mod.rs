@@ -809,6 +809,79 @@ where
     }
 }
 
+#[cfg(all(not(test), target_arch = "arm"))]
+fn has_required_lifecycle_slots<P: VescPackage>() -> bool {
+    use vescpkg_rs_sys::{VescIfAbi, VescIfPresence};
+
+    // Use `const` slot indices instead of `VescIfSlot` values so no `&'static str`
+    // slot-name pointers are promoted into `.data`/`.rodata` on VESC flat ARM images.
+    const fn mask_of<const N: usize>(slots: [usize; N]) -> [u64; VescIfPresence::WORD_COUNT] {
+        let mut mask = [0_u64; VescIfPresence::WORD_COUNT];
+        let mut cursor: &mut [u64] = &mut mask;
+        let mut word_idx = 0;
+        while let Some((word, tail)) = cursor.split_first_mut() {
+            let lo = word_idx * 64;
+            let hi = lo + 64;
+            let mut rest: &[usize] = &slots;
+            while let Some((&idx, next)) = rest.split_first() {
+                if idx >= lo && idx < hi && idx < VescIfAbi::FIELD_COUNT {
+                    *word |= 1_u64 << (idx - lo);
+                }
+                rest = next;
+            }
+            cursor = tail;
+            word_idx += 1;
+        }
+        mask
+    }
+
+    const REQUIRED_BASE_MASK: [u64; VescIfPresence::WORD_COUNT] = mask_of([
+        VescIfAbi::MALLOC.slot_index(),
+        VescIfAbi::FREE.slot_index(),
+        VescIfAbi::GET_ARG.slot_index(),
+        VescIfAbi::SLEEP_US.slot_index(),
+        VescIfAbi::SYSTEM_TIME.slot_index(),
+        VescIfAbi::SPAWN.slot_index(),
+        VescIfAbi::REQUEST_TERMINATE.slot_index(),
+        VescIfAbi::SHOULD_TERMINATE.slot_index(),
+    ]);
+
+    // SAFETY: on VESC ARM targets, `VescIfAbi::BASE_ADDR` points to the live
+    // firmware function table covering `VescIfAbi::FIELD_COUNT` 32-bit slots.
+    let presence = unsafe { ffi::vesc_if_presence() };
+    if !presence
+        .into_bits()
+        .into_iter()
+        .zip(REQUIRED_BASE_MASK)
+        .all(|(word, required)| (word & required) == required)
+    {
+        return false;
+    }
+    if presence.contains_index(const { VescIfAbi::MUTEX_CREATE.slot_index() })
+        && !(presence.contains_index(const { VescIfAbi::MUTEX_LOCK.slot_index() })
+            && presence.contains_index(const { VescIfAbi::MUTEX_UNLOCK.slot_index() }))
+    {
+        return false;
+    }
+    if <P::Imu as crate::ImuReadHandler<P::Shared>>::ENABLED
+        && !presence.contains_index(const { VescIfAbi::IMU_SET_READ_CALLBACK.slot_index() })
+    {
+        return false;
+    }
+    if <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::ENABLED
+        && !(presence.contains_index(const { VescIfAbi::CONF_CUSTOM_ADD_CONFIG.slot_index() })
+            && presence.contains_index(const { VescIfAbi::CONF_CUSTOM_CLEAR_CONFIGS.slot_index() }))
+    {
+        return false;
+    }
+    if <P::AppData as crate::AppDataHandler<P::Shared>>::ENABLED
+        && !presence.contains_index(const { VescIfAbi::SET_APP_DATA_HANDLER.slot_index() })
+    {
+        return false;
+    }
+    true
+}
+
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 fn register_package_callbacks<P: VescPackage>(
     info: &ffi::LibInfo,
@@ -937,8 +1010,6 @@ impl<P: VescPackage> HostStartedPackage<P> {
             return crate::PackageStopDisposition::Drop;
         }
         header.flags.disable_all();
-        header.gpio_leases.clear();
-        crate::gpio::reset_leases();
         #[cfg(all(feature = "test-support", not(test)))]
         crate::runtime::disable_callback_dispatch();
         clear_enabled_callbacks::<P>();
@@ -952,7 +1023,10 @@ impl<P: VescPackage> HostStartedPackage<P> {
             ));
         }
         crate::runtime::clear_active_host_header(self.header);
-        let Some(mut payload) = header.finish_stop_and_take_payload::<P>() else {
+        let payload = header.finish_stop_and_take_payload::<P>();
+        header.gpio_leases.clear();
+        crate::gpio::reset_leases();
+        let Some(mut payload) = payload else {
             return crate::PackageStopDisposition::Drop;
         };
         // SAFETY: all active guards drained; `payload` is exclusively owned.
@@ -1163,6 +1237,11 @@ pub unsafe fn run_package_init<P: VescPackage>(
 
     #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
     {
+        #[cfg(all(not(test), target_arch = "arm"))]
+        if !has_required_lifecycle_slots::<P>() {
+            return false;
+        }
+
         #[cfg(not(target_arch = "arm"))]
         if crate::runtime::prepare_host_slot_install(info_ref).is_err() {
             return false;
@@ -1261,13 +1340,20 @@ pub unsafe fn run_package_init<P: VescPackage>(
         let outcome = start_res
             .and_then(|()| register_package_callbacks::<P>(info_ref, trampolines, &mut registered));
 
-        if outcome.is_ok() || extension_image_pinned {
+        if outcome.is_ok() {
             return header.lifecycle.finish_start(true);
         }
 
         // SAFETY: the `Installing` hold keeps `header_nn` and `payload_ptr` live here.
         unsafe { roll_back_failed_start::<P>(info_ref, header_nn, payload_ptr, &mut registered) };
-        false
+        // `VESC_IF` cannot unregister LispBM extensions once accepted during
+        // `P::start`. After `roll_back_failed_start` has cleared callbacks,
+        // flags, threads, payload, GPIO leases, and `info.stop_fun`, return
+        // `true` solely so VESC's loader keeps the ELF code image mapped for
+        // those pinned, now-inert extension trampolines (which observe the
+        // stopped tombstone header and return `nil`). No half-initialized
+        // threads or callbacks remain running.
+        extension_image_pinned
     }
 }
 
@@ -1290,7 +1376,6 @@ unsafe fn roll_back_failed_start<P: VescPackage>(
     registered.clear_registered();
     let _ = header.lifecycle.begin_stop();
     header.flags.disable_all();
-    header.gpio_leases.clear();
     #[cfg(not(target_arch = "arm"))]
     crate::runtime::clear_active_host_header(header_nn);
     // SAFETY: `Installing` hold still keeps payload live until drain.
@@ -1304,6 +1389,7 @@ unsafe fn roll_back_failed_start<P: VescPackage>(
         // SAFETY: stop drained all active guards and uniquely owns `payload`.
         unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
     }
+    header.gpio_leases.clear();
 }
 
 /// Firmware loader stop trampoline for a [`VescPackage`].
@@ -1327,8 +1413,6 @@ pub unsafe extern "C" fn package_stop<P: VescPackage>(arg: *mut c_void) {
             return;
         }
         header.flags.disable_all();
-        header.gpio_leases.clear();
-        crate::gpio::reset_leases();
         #[cfg(all(not(target_arch = "arm"), feature = "test-support", not(test)))]
         crate::runtime::disable_callback_dispatch();
         clear_enabled_callbacks::<P>();
@@ -1346,7 +1430,11 @@ pub unsafe extern "C" fn package_stop<P: VescPackage>(arg: *mut c_void) {
         #[cfg(not(target_arch = "arm"))]
         crate::runtime::clear_active_host_header(NonNull::from(header));
 
-        let Some(mut payload) = header.finish_stop_and_take_payload::<P>() else {
+        let payload = header.finish_stop_and_take_payload::<P>();
+        header.gpio_leases.clear();
+        crate::gpio::reset_leases();
+
+        let Some(mut payload) = payload else {
             return;
         };
 

@@ -131,6 +131,24 @@ impl<T> PackageMutex<T> {
         f(unsafe { &mut *self.data.get() })
     }
 
+    /// Attempt to lock the mutex without spinning on the fallback flag, running
+    /// `f` with exclusive access when acquired.
+    ///
+    /// Returns `None` if the mutex is currently held. On ARM with an active
+    /// `ChibiOS` OS mutex, this fast-rejects when the mutex is observed as held
+    /// while mutual exclusion remains guaranteed by the underlying mutex.
+    pub fn try_with_lock<R>(
+        &self,
+        _token: &mut impl LockToken,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let _guard = self.lock.try_lock()?;
+        // SAFETY: `_guard` holds exclusive access via `self.lock`, and the
+        // exclusive `&mut impl LockToken` borrow prevents re-entering
+        // `with_lock` or `try_with_lock` on the same token inside `f`.
+        Some(f(unsafe { &mut *self.data.get() }))
+    }
+
     /// Return a mutable reference to the inner value without locking.
     ///
     /// Safe because exclusive ownership (`&mut self`) guarantees no other thread
@@ -204,6 +222,40 @@ mod tests {
         *mutex.get_mut() = 99;
         assert_eq!(mutex.with_lock(&mut token, |v| *v), 99);
         assert_eq!(mutex.into_inner(), 99);
+    }
+
+    #[test]
+    fn try_with_lock_returns_none_when_contended_and_runs_when_free() {
+        let mutex = Arc::new(PackageMutex::new(10_u32));
+        let mut token = NoSlowIo::new_for_test();
+        assert_eq!(
+            mutex.try_with_lock(&mut token, |v| {
+                *v += 5;
+                *v
+            }),
+            Some(15)
+        );
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let holder_mutex = Arc::clone(&mutex);
+        let holder_entered = Arc::clone(&entered);
+        let holder_release = Arc::clone(&release);
+        let holder = thread::spawn(move || {
+            let mut holder_token = NoSlowIo::new_for_test();
+            holder_mutex.with_lock(&mut holder_token, |v| {
+                *v += 1;
+                holder_entered.wait();
+                holder_release.wait();
+            });
+        });
+
+        entered.wait();
+        assert_eq!(mutex.try_with_lock(&mut token, |v| *v), None);
+        release.wait();
+        holder.join().expect("holder thread finished");
+
+        assert_eq!(mutex.try_with_lock(&mut token, |v| *v), Some(16));
     }
 
     #[test]
