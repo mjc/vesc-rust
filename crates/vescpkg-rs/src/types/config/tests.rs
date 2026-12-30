@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-
 use super::custom_config::{finite_i16, finite_rounded_i16, finite_rounded_u16, finite_u16};
 use super::{
     BatteryCellCount, CustomConfigCursor, CustomConfigDurationField,
@@ -12,80 +10,21 @@ use crate::{Angle, ElectricalSpeed, Frequency, SampleRate, VescSeconds, Voltage}
 
 const SIGNATURE: [u8; 4] = [0x90, 0xb7, 0xa9, 0xba];
 
-crate::generated_custom_config_view! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct TestConfigView<'a>(&'a CustomConfigImage<3>);
-    len: 3;
-    fields {
-        ENABLED_FIELD: CustomConfigFlagField => enabled -> bool, offset: 0;
-        ANGLE_FIELD: CustomConfigScaledField<Angle> => angle -> Angle,
-            offset: 1, scale: 10.0;
-    }
-}
-
-struct TestConfigImage(CustomConfigImage<3>);
-
-impl core::ops::Deref for TestConfigImage {
-    type Target = CustomConfigImage<3>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl TestConfigImage {
-    crate::generated_custom_config_image_fields! {
-        len: 3;
-        visibility: pub(super),
-        ENABLED_FIELD: CustomConfigFlagField => enabled -> bool, offset: 0;
-        ANGLE_FIELD: CustomConfigScaledField<Angle> => angle -> Angle,
-            offset: 1, scale: 10.0;
-        #[cfg(test)]
-        BYTE_FIELD: CustomConfigWireByteField => byte -> u8, offset: 2,
-            map: WireByte::as_u8;
-    }
-}
-
-#[test]
-fn generated_config_view_owns_typed_fields_and_default_fallbacks() {
-    let image = CustomConfigImage::from_raw_bytes([1, 0, 25]);
-    let view = TestConfigView(&image);
-
-    assert!(view.enabled());
-    assert_eq!(view.angle(), Angle::from_degrees(2.5));
-}
-
-#[test]
-fn generated_config_image_fields_read_through_typed_wrapper() {
-    let image = TestConfigImage(CustomConfigImage::from_raw_bytes([1, 0, 25]));
-
-    assert!(image.enabled());
-    assert_eq!(image.angle(), Angle::from_degrees(2.5));
-    assert_eq!(image.byte(), 25);
-}
-
 #[test]
 fn wire_u16_field_reads_writes_and_handles_out_of_range() {
-    crate::generated_custom_config_view! {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        struct WireU16View<'a>(&'a CustomConfigImage<4>);
-        len: 4;
-        fields {
-            BOOST_FIELD: CustomConfigWireU16Field => boost -> u16, offset: 1;
-            OOB_FIELD: CustomConfigWireU16Field => oob -> u16, offset: 3;
-        }
-    }
+    const BOOST_FIELD: CustomConfigWireU16Field =
+        CustomConfigWireU16Field::__from_generated::<4>(1);
+    const OOB_FIELD: CustomConfigWireU16Field = CustomConfigWireU16Field::__from_generated::<4>(3);
 
     let mut image = CustomConfigImage::from_raw_bytes([0, 0x01, 0x2C, 0]);
-    let view = WireU16View(&image);
-    assert_eq!(view.boost(), 300);
-    assert_eq!(view.oob(), 0);
-    assert_eq!(WireU16View::OOB_FIELD.read(&image), None);
+    assert_eq!(BOOST_FIELD.__read_or_default(&image), 300);
+    assert_eq!(OOB_FIELD.__read_or_default(&image), 0);
+    assert_eq!(OOB_FIELD.read(&image), None);
 
     let mut editor = image.editor();
-    assert!(editor.set(WireU16View::BOOST_FIELD, 10_000));
-    assert!(!editor.set(WireU16View::OOB_FIELD, 1));
-    assert_eq!(WireU16View(&image).boost(), 10_000);
+    assert!(editor.set(BOOST_FIELD, 10_000));
+    assert!(!editor.set(OOB_FIELD, 1));
+    assert_eq!(BOOST_FIELD.__read_or_default(&image), 10_000);
 }
 
 #[test]
@@ -156,12 +95,7 @@ fn custom_config_image_protects_signature_during_checked_copy_and_payload_writes
 
 #[test]
 fn scaled_angle_current_gain_encodes_effective_gain() {
-    let field = crate::generated_custom_config_field!(
-        CustomConfigScaledField<crate::AngleCurrentGain>,
-        len: 2,
-        offset: 0,
-        scale: 10.0
-    );
+    let field = CustomConfigScaledField::<crate::AngleCurrentGain>::__from_generated::<2>(0, 10.0);
     let mut image = CustomConfigImage::from_raw_bytes([0; 2]);
     let gain = crate::AngleCurrentGain::new(12.0).scaled_by(crate::PidScale::new(0.5));
 
@@ -172,11 +106,7 @@ fn scaled_angle_current_gain_encodes_effective_gain() {
 
 #[test]
 fn wire_byte_field_round_trips_without_erasing_its_type() {
-    let field = crate::generated_custom_config_field!(
-        CustomConfigWireByteField,
-        len: 1,
-        offset: 0
-    );
+    let field = CustomConfigWireByteField::__from_generated::<1>(0);
     let mut image = CustomConfigImage::from_raw_bytes([7]);
 
     assert_eq!(WireByte::from(7), WireByte::new(7));
@@ -201,11 +131,7 @@ fn custom_config_image_rejects_wrong_length_or_signature() {
 
 #[test]
 fn sample_rate_field_decodes_big_endian_hertz() {
-    let field = crate::generated_custom_config_field!(
-        CustomConfigSampleRateField,
-        len: 2,
-        offset: 0
-    );
+    let field = CustomConfigSampleRateField::__from_generated::<2>(0);
     let mut image = CustomConfigImage::from_raw_bytes([0x00, 0xc8]);
 
     assert_eq!(field.read(&image), Some(SampleRate::from_hertz(200.0)));
@@ -218,12 +144,7 @@ fn sample_rate_field_decodes_big_endian_hertz() {
 
 #[test]
 fn scaled_frequency_field_round_trips_hertz() {
-    let field = crate::generated_custom_config_field!(
-        CustomConfigScaledField<Frequency>,
-        len: 2,
-        offset: 0,
-        scale: 100.0
-    );
+    let field = CustomConfigScaledField::<Frequency>::__from_generated::<2>(0, 100.0);
     let mut image = CustomConfigImage::from_raw_bytes([0x01, 0xf4]);
 
     assert_eq!(field.read(&image), Some(Frequency::from_hertz(5.0)));
@@ -236,11 +157,7 @@ fn scaled_frequency_field_round_trips_hertz() {
 
 #[test]
 fn electrical_speed_field_decodes_big_endian_erpm() {
-    let field = crate::generated_custom_config_field!(
-        CustomConfigElectricalSpeedField,
-        len: 2,
-        offset: 0
-    );
+    let field = CustomConfigElectricalSpeedField::__from_generated::<2>(0);
     let mut image = CustomConfigImage::from_raw_bytes([0x30, 0x39]);
 
     assert_eq!(
@@ -254,11 +171,7 @@ fn electrical_speed_field_decodes_big_endian_erpm() {
 
 #[test]
 fn voltage_field_decodes_big_endian_millivolts() {
-    let field = crate::generated_custom_config_field!(
-        CustomConfigVoltageField,
-        len: 2,
-        offset: 0
-    );
+    let field = CustomConfigVoltageField::__from_generated::<2>(0);
     let mut image = CustomConfigImage::from_raw_bytes([0x0c, 0xe4]);
 
     assert_eq!(field.read(&image), Some(Voltage::from_volts(3.3)));
@@ -271,11 +184,7 @@ fn voltage_field_decodes_big_endian_millivolts() {
 
 #[test]
 fn duration_field_decodes_big_endian_milliseconds() {
-    let field = crate::generated_custom_config_field!(
-        CustomConfigDurationField,
-        len: 2,
-        offset: 0
-    );
+    let field = CustomConfigDurationField::__from_generated::<2>(0);
     let mut image = CustomConfigImage::from_raw_bytes([0x04, 0xe2]);
 
     assert_eq!(field.read(&image), Some(VescSeconds::from_seconds(1.25)));
@@ -289,11 +198,7 @@ fn duration_field_decodes_big_endian_milliseconds() {
 #[test]
 fn flag_field_reads_and_writes_boolean_values() {
     let mut image = CustomConfigImage::from_raw_bytes([0, 1]);
-    let flag = crate::generated_custom_config_field!(
-        CustomConfigFlagField,
-        len: 2,
-        offset: 1
-    );
+    let flag = CustomConfigFlagField::__from_generated::<2>(1);
 
     assert_eq!(flag.read(&image), Some(true));
     assert_eq!(flag.write(&mut image.editor(), false), Some(()));
@@ -302,16 +207,8 @@ fn flag_field_reads_and_writes_boolean_values() {
 
 #[test]
 fn config_editor_sets_heterogeneous_typed_fields() {
-    let flag = crate::generated_custom_config_field!(
-        CustomConfigFlagField,
-        len: 3,
-        offset: 0
-    );
-    let speed = crate::generated_custom_config_field!(
-        CustomConfigElectricalSpeedField,
-        len: 3,
-        offset: 1
-    );
+    let flag = CustomConfigFlagField::__from_generated::<3>(0);
+    let speed = CustomConfigElectricalSpeedField::__from_generated::<3>(1);
     let mut image = CustomConfigImage::from_raw_bytes([0; 3]);
     let mut editor = image.editor();
 
@@ -327,12 +224,7 @@ fn config_editor_sets_heterogeneous_typed_fields() {
 fn scaled_fields_decode_and_encode_semantic_values() {
     macro_rules! field {
         ($value:ty) => {
-            crate::generated_custom_config_field!(
-                CustomConfigScaledField<$value>,
-                len: 2,
-                offset: 0,
-                scale: 10.0
-            )
+            CustomConfigScaledField::<$value>::__from_generated::<2>(0, 10.0)
         };
     }
 
@@ -405,16 +297,12 @@ fn config_fields_reject_incomplete_or_unrepresentable_values() {
 
     let mut image = CustomConfigImage::from_raw_bytes([0_u8; 2]);
     assert!(
-        crate::generated_custom_config_field!(
-            CustomConfigDurationField,
-            len: 2,
-            offset: 0
-        )
-        .write(&mut image.editor(), crate::VescSeconds::from_seconds(-1.0))
-        .is_none()
+        CustomConfigDurationField::__from_generated::<2>(0)
+            .write(&mut image.editor(), crate::VescSeconds::from_seconds(-1.0))
+            .is_none()
     );
     assert!(
-        crate::generated_custom_config_field!(CustomConfigVoltageField, len: 2, offset: 0)
+        CustomConfigVoltageField::__from_generated::<2>(0)
             .write(
                 &mut image.editor(),
                 crate::units::Voltage::from_volts(f32::INFINITY)
@@ -422,55 +310,15 @@ fn config_fields_reject_incomplete_or_unrepresentable_values() {
             .is_none()
     );
     assert!(
-        crate::generated_custom_config_field!(
-            CustomConfigSampleRateField,
-            len: 2,
-            offset: 0
-        )
-        .write(&mut image.editor(), crate::SampleRate::from_hertz(f32::NAN))
-        .is_none()
+        CustomConfigSampleRateField::__from_generated::<2>(0)
+            .write(&mut image.editor(), crate::SampleRate::from_hertz(f32::NAN))
+            .is_none()
     );
     assert!(
-        crate::generated_custom_config_field!(
-            CustomConfigScaledField<Angle>,
-            len: 2,
-            offset: 0,
-            scale: 10.0
-        )
-        .write(&mut image.editor(), Angle::from_degrees(4_000.0))
-        .is_none()
+        CustomConfigScaledField::<Angle>::__from_generated::<2>(0, 10.0)
+            .write(&mut image.editor(), Angle::from_degrees(4_000.0))
+            .is_none()
     );
-}
-
-#[test]
-fn field_batch_reports_whether_every_generated_write_succeeded() {
-    let first = crate::generated_custom_config_field!(
-        CustomConfigFlagField,
-        len: 2,
-        offset: 0
-    );
-    let second = crate::generated_custom_config_field!(
-        CustomConfigFlagField,
-        len: 2,
-        offset: 1
-    );
-    let invalid = crate::generated_custom_config_field!(
-        CustomConfigFlagField,
-        len: 2,
-        offset: 2
-    );
-    let mut image = CustomConfigImage::from_raw_bytes([0; 2]);
-    let mut editor = image.editor();
-
-    assert!(crate::set_custom_config_fields!(editor;
-        first => true,
-        second => true,
-    ));
-    assert!(!crate::set_custom_config_fields!(editor;
-        first => false,
-        invalid => true,
-    ));
-    assert_eq!(image.as_bytes(), &[0, 1]);
 }
 
 #[test]
@@ -580,24 +428,15 @@ fn enum_and_reset_fields_hide_generated_storage() {
     }
 
     let mut image = CustomConfigImage::from_raw_bytes([7, 0x12, 0x34]);
-    crate::generated_custom_config_field!(
-        CustomConfigEnumField<Mode>,
-        len: 3,
-        offset: 0
-    )
-    .write(&mut image.editor(), Mode::Known)
-    .expect("valid generated field");
+    CustomConfigEnumField::<Mode>::__from_generated::<3>(0)
+        .write(&mut image.editor(), Mode::Known)
+        .expect("valid generated field");
     assert_eq!(
-        crate::generated_custom_config_field!(
-            CustomConfigEnumField<Mode>,
-            len: 3,
-            offset: 0
-        )
-        .read(&image),
+        CustomConfigEnumField::<Mode>::__from_generated::<3>(0).read(&image),
         Some(Mode::Known)
     );
 
-    crate::generated_custom_config_field!(CustomConfigResetField, len: 3, offset: 1)
+    CustomConfigResetField::__from_generated::<3>(1)
         .clear(&mut image.editor())
         .expect("valid generated field");
     assert_eq!(image.as_bytes(), &[1, 0, 0]);
@@ -679,32 +518,11 @@ fn large_offsets_fall_back_from_packed_pow10_reader() {
     bytes[8_191..8_193].copy_from_slice(&1_250_u16.to_be_bytes());
     let image = CustomConfigImage::from_raw_bytes(bytes);
 
-    let duration_8191 = crate::generated_custom_config_field!(
-        CustomConfigDurationField,
-        len: 8_194,
-        offset: 8_191
-    );
-    let voltage_8191 = crate::generated_custom_config_field!(
-        CustomConfigVoltageField,
-        len: 8_194,
-        offset: 8_191
-    );
-    let erpm_8191 = crate::generated_custom_config_field!(
-        CustomConfigElectricalSpeedField,
-        len: 8_194,
-        offset: 8_191
-    );
-    let rate_8191 = crate::generated_custom_config_field!(
-        CustomConfigSampleRateField,
-        len: 8_194,
-        offset: 8_191
-    );
-    let scaled_8191 = crate::generated_custom_config_field!(
-        CustomConfigScaledField<Angle>,
-        len: 8_194,
-        offset: 8_191,
-        scale: 100.0
-    );
+    let duration_8191 = CustomConfigDurationField::__from_generated::<8_194>(8_191);
+    let voltage_8191 = CustomConfigVoltageField::__from_generated::<8_194>(8_191);
+    let erpm_8191 = CustomConfigElectricalSpeedField::__from_generated::<8_194>(8_191);
+    let rate_8191 = CustomConfigSampleRateField::__from_generated::<8_194>(8_191);
+    let scaled_8191 = CustomConfigScaledField::<Angle>::__from_generated::<8_194>(8_191, 100.0);
 
     assert_eq!(
         duration_8191.__read_or_default(&image),
@@ -730,17 +548,8 @@ fn large_offsets_fall_back_from_packed_pow10_reader() {
     let mut bytes_8192 = [0_u8; 8_194];
     bytes_8192[8_192..8_194].copy_from_slice(&2_500_u16.to_be_bytes());
     let image_8192 = CustomConfigImage::from_raw_bytes(bytes_8192);
-    let duration_8192 = crate::generated_custom_config_field!(
-        CustomConfigDurationField,
-        len: 8_194,
-        offset: 8_192
-    );
-    let scaled_8192 = crate::generated_custom_config_field!(
-        CustomConfigScaledField<Angle>,
-        len: 8_194,
-        offset: 8_192,
-        scale: 100.0
-    );
+    let duration_8192 = CustomConfigDurationField::__from_generated::<8_194>(8_192);
+    let scaled_8192 = CustomConfigScaledField::<Angle>::__from_generated::<8_194>(8_192, 100.0);
     assert_eq!(
         duration_8192.__read_or_default(&image_8192),
         VescSeconds::from_seconds(2.5)
@@ -750,11 +559,7 @@ fn large_offsets_fall_back_from_packed_pow10_reader() {
         Angle::from_degrees(25.0)
     );
 
-    let out_of_bounds = crate::generated_custom_config_field!(
-        CustomConfigDurationField,
-        len: 8_194,
-        offset: 8_193
-    );
+    let out_of_bounds = CustomConfigDurationField::__from_generated::<8_194>(8_193);
     assert_eq!(out_of_bounds.read(&image_8192), None);
     assert_eq!(
         out_of_bounds.__read_or_default(&image_8192),
@@ -775,42 +580,13 @@ fn large_offsets_fall_back_from_packed_pow10_reader() {
 )]
 fn invalid_offset_sentinel_stays_inert_on_large_images() {
     let mut image = CustomConfigImage::from_raw_bytes([0xff_u8; 65_538]);
-    let sentinel_flag = crate::generated_custom_config_field!(
-        CustomConfigFlagField,
-        len: 4,
-        offset: 4
-    );
-    let high_flag = crate::generated_custom_config_field!(
-        CustomConfigFlagField,
-        len: 65_538,
-        offset: 65_535
-    );
-    let high_byte = crate::generated_custom_config_field!(
-        CustomConfigWireByteField,
-        len: 65_538,
-        offset: 65_535
-    );
-    let high_enum = crate::generated_custom_config_field!(
-        CustomConfigEnumField<u8>,
-        len: 65_538,
-        offset: 65_535
-    );
-    let high_reset = crate::generated_custom_config_field!(
-        CustomConfigResetField,
-        len: 65_538,
-        offset: 65_535
-    );
-    let high_duration = crate::generated_custom_config_field!(
-        CustomConfigDurationField,
-        len: 65_538,
-        offset: 65_535
-    );
-    let high_scaled = crate::generated_custom_config_field!(
-        CustomConfigScaledField<Angle>,
-        len: 65_538,
-        offset: 65_535,
-        scale: 100.0
-    );
+    let sentinel_flag = CustomConfigFlagField::__from_generated::<4>(4);
+    let high_flag = CustomConfigFlagField::__from_generated::<65_538>(65_535);
+    let high_byte = CustomConfigWireByteField::__from_generated::<65_538>(65_535);
+    let high_enum = CustomConfigEnumField::<u8>::__from_generated::<65_538>(65_535);
+    let high_reset = CustomConfigResetField::__from_generated::<65_538>(65_535);
+    let high_duration = CustomConfigDurationField::__from_generated::<65_538>(65_535);
+    let high_scaled = CustomConfigScaledField::<Angle>::__from_generated::<65_538>(65_535, 100.0);
 
     assert_eq!(sentinel_flag.read(&image), None);
     assert!(!sentinel_flag.__read_or_default(&image));

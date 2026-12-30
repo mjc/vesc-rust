@@ -369,7 +369,6 @@ pub use settings::{
     FirmwareFloatSetting, FirmwareIntSetting, FirmwareSettings, SettingsError, SettingsMut,
 };
 pub use time::{FirmwareClock, FixedRateLoopTiming, HighResInstant, SampleTime, TimedSnapshot};
-pub use vesc_protocol::app_data as protocol_app_data;
 pub use vesc_protocol::buffer as protocol_buffer;
 pub use vesc_protocol::{UnknownWireId, wire_enum};
 use vesc_units as units;
@@ -405,8 +404,6 @@ pub use extension::{
     LispListError, LispMessageError, LispProcess, LispSymbol, LispValue, StatefulLbmExtension,
 };
 pub use fault_history::{FIRMWARE_FAULT_ALERT_ID, FirmwareFaultHistory, FirmwareFaultRecord};
-#[allow(deprecated)]
-pub use input::{ControllerInput, RemoteInput};
 pub use inputs::{
     FirmwareInputs, InputError, InputsEffects, PpmSnapshot, RemoteInputSnapshot, ShutdownInhibit,
     TimeoutSnapshot,
@@ -416,10 +413,7 @@ pub use logging::{FirmwareLog, LogError};
 pub use numeric::BiquadLowPass;
 #[cfg(feature = "math")]
 pub use numeric::MotorKinematicsConfig;
-pub use numeric::{
-    FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier, MotorKinematics, SmoothSetpoint,
-    SmoothSetpointConfig, SmoothSetpointDirection, SmoothSetpointMultiplier,
-};
+pub use numeric::{FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier, MotorKinematics};
 
 // Exported macros need public implementation hooks after downstream expansion.
 // Keep those hooks in one hidden namespace instead of the package-author root.
@@ -498,8 +492,6 @@ pub mod haptic;
 pub mod imu;
 /// Device package entrypoint and loader-hook helpers.
 mod init;
-/// Compatibility controller-input view used by older package ports.
-mod input;
 /// Typed controller input and output-safety helpers for package code.
 pub mod inputs;
 /// Motor telemetry bindings and convenience wrappers for package code.

@@ -6,10 +6,6 @@ use vesc_units::numeric::ema_alpha;
 
 mod smooth_setpoint;
 pub use smooth_setpoint::{FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier};
-mod smooth_setpoint_compat;
-pub use smooth_setpoint_compat::{
-    SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection, SmoothSetpointMultiplier,
-};
 
 #[cfg(feature = "math")]
 #[derive(Debug, Default, Clone, Copy, PartialEq)]

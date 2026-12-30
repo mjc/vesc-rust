@@ -319,7 +319,7 @@ macro_rules! firmware_package_program_address {
             fn __vescpkg_program_address() -> u32;
         }
         let _ = $symbol;
-        // SAFETY: `package_start!` defines this package-local helper with the
+        // SAFETY: `vesc_package!` defines this package-local helper with the
         // declared C ABI and return type.
         $crate::__macro_support::PackageProgramAddress::new(unsafe { __vescpkg_program_address() })
     }};

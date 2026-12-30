@@ -795,7 +795,7 @@ pub(crate) fn current_native_image() -> vescpkg_rs_sys::NativeImage {
     unsafe extern "C" {
         fn __vescpkg_program_address() -> u32;
     }
-    // SAFETY: `package_start!` emits `__vescpkg_program_address` in every ARM
+    // SAFETY: `vesc_package!` emits `__vescpkg_program_address` in every ARM
     // native package image to return `&prog_ptr` without relocations.
     vescpkg_rs_sys::NativeImage::new(unsafe { __vescpkg_program_address() })
 }
@@ -805,7 +805,7 @@ fn current_firmware_header() -> Option<&'static FirmwareRuntimeHeader> {
     unsafe extern "C" {
         fn __vescpkg_program_address() -> u32;
     }
-    // SAFETY: `package_start!` emits `__vescpkg_program_address` in every ARM
+    // SAFETY: `vesc_package!` emits `__vescpkg_program_address` in every ARM
     // native package image.
     let prog_addr = unsafe { __vescpkg_program_address() };
     // SAFETY: `prog_addr` is this loaded package's base address; `get_arg`

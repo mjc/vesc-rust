@@ -52,9 +52,7 @@ re-exported at the crate root. Internal implementation modules (`bindings`, `ffi
 `units`) stay private.
 
 New packages should declare entrypoints with `vescpkg_rs::vesc_package!` and wire/config
-layouts with `#[derive(VescMessage)]` and `#[derive(VescConfig)]`. The older
-`package_start!` and `generated_custom_config_*!` macros are deprecated compatibility
-helpers.
+layouts with `#[derive(VescMessage)]` and `#[derive(VescConfig)]`.
 
 Raw ABI bools can remain in `vescpkg-rs-sys` and low-level binding traits.
 Package-author APIs should translate firmware success/failure into named

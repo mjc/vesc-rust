@@ -1,14 +1,13 @@
 use crate::config::FloatOutBoyConfigImage;
 use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyWheelSlipState};
+use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
 use vesc_units::numeric::WrappedAngleMotion;
 #[cfg(test)]
 use vescpkg_rs::Current;
 use vescpkg_rs::{
-    Angle, AngularVelocity, Frequency, MotorCurrent, PidScale, Rpm, SampleRate, VescSeconds,
-};
-use vescpkg_rs::{
-    SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection, SmoothSetpointMultiplier,
+    Angle, AngularVelocity, FilteredSlewMultiplier, Frequency, MotorCurrent, PidScale, Rpm,
+    SampleRate, VescSeconds,
 };
 
 const LOOP_HERTZ_COMPAT: f32 = 720.0;
@@ -23,7 +22,7 @@ struct AtrState {
     accel_diff: f32,
     speed_boost: f32,
     transition_target: Angle,
-    transition_boost: SmoothSetpointMultiplier,
+    transition_boost: FilteredSlewMultiplier,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -45,7 +44,7 @@ fn atr_transition_multiplier(
     setpoint: Angle,
     transition_target: Angle,
     configured: PidScale,
-) -> SmoothSetpointMultiplier {
+) -> FilteredSlewMultiplier {
     let degrees_diff = (setpoint - transition_target).abs().as_degrees() - 1.0;
     let factor =
         if setpoint.as_degrees() * transition_target.as_degrees() < 0.0 && degrees_diff > 0.0 {
@@ -53,7 +52,7 @@ fn atr_transition_multiplier(
         } else {
             1.0
         };
-    SmoothSetpointMultiplier::from_factor(factor).unwrap_or(SmoothSetpointMultiplier::ONE)
+    FilteredSlewMultiplier::from_factor(factor).unwrap_or(FilteredSlewMultiplier::ONE)
 }
 
 fn motor_direction(erpm: Rpm, torque: MotorTorque) -> SmoothSetpointDirection {
@@ -245,7 +244,7 @@ impl RideModifierState {
         self.atr.accel_diff = 0.0;
         self.atr.speed_boost = 0.0;
         self.atr.transition_target = Angle::ZERO;
-        self.atr.transition_boost = SmoothSetpointMultiplier::ONE;
+        self.atr.transition_boost = FilteredSlewMultiplier::ONE;
         self.brake.reset();
         self.turn.angle.reset();
         self.turn.yaw = WrappedAngleMotion::default();
@@ -317,7 +316,7 @@ impl RideModifierState {
         self.torque.wind_down();
         self.atr.angle.wind_down();
         self.atr.transition_target = self.atr.angle.value();
-        self.atr.transition_boost = SmoothSetpointMultiplier::ONE;
+        self.atr.transition_boost = FilteredSlewMultiplier::ONE;
         self.brake.wind_down();
     }
 
@@ -382,7 +381,7 @@ impl RideModifierState {
                 input.motor_current.is_negative(),
             ),
             direction,
-            SmoothSetpointMultiplier::ONE,
+            FilteredSlewMultiplier::ONE,
             elapsed,
         );
     }
@@ -501,7 +500,7 @@ impl RideModifierState {
             }
         }
         self.brake
-            .update(target, direction, SmoothSetpointMultiplier::ONE, elapsed);
+            .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
     }
 
     fn update_turn(
@@ -520,7 +519,7 @@ impl RideModifierState {
         let target = turn_target(&self.turn, config, strength, erpm);
         self.turn
             .angle
-            .update(target, direction, SmoothSetpointMultiplier::ONE, elapsed);
+            .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]

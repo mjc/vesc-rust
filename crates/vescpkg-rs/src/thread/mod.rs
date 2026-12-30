@@ -4,8 +4,6 @@
 //! `vesc_pkg_lib/vesc_c_if.h:376` and `382-384` for startup, stop, sleep, and
 //! worker loops.
 
-#![allow(deprecated)]
-
 use core::ffi::{CStr, c_char, c_void};
 use core::marker::PhantomData;
 use core::ptr::NonNull;

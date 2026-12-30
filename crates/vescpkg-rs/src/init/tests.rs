@@ -27,19 +27,6 @@ struct ReloadState;
 struct SpawnState;
 struct TestImuState;
 
-#[allow(deprecated)]
-mod failing_entrypoint {
-    fn start(_: &mut crate::PackageStart<'_>) -> Result<(), crate::PackageStartError> {
-        Err(crate::PackageStartError::LoaderUnavailable)
-    }
-
-    crate::package_start!(start);
-
-    pub(super) fn run(info: &mut crate::LoaderInfo) -> bool {
-        package_lib_init(info)
-    }
-}
-
 impl crate::PackageRuntimeState for TestImuState {
     fn runtime_store() -> &'static crate::PackageStateStore<Self> {
         &TEST_IMU_STATE
@@ -202,13 +189,6 @@ fn package_init_installs_a_stop_hook() {
         stop_fun(info.arg);
     }
     assert_eq!(super::stop_call_count_for_tests(), 1);
-}
-
-#[test]
-fn package_entrypoint_propagates_start_failure() {
-    let mut info = crate::LoaderInfo::new();
-
-    assert!(!failing_entrypoint::run(&mut info));
 }
 
 #[test]
@@ -1162,69 +1142,6 @@ fn symbol_free_callback_macros_support_multiple_handlers() {
     assert!(started_b.finish_start(true));
     // SAFETY: `stop_b` and `arg_b` were installed by `install_runtime_state` above.
     unsafe { stop_b(arg_b) };
-}
-
-#[test]
-fn package_start_macro_supports_auto_install_and_typestate_return() {
-    use crate::PackageRuntimeState;
-
-    #[allow(deprecated)]
-    mod auto_install {
-        #[derive(Debug, PartialEq, Eq)]
-        pub(super) struct AutoState(pub(super) u32);
-
-        #[allow(clippy::unnecessary_wraps)]
-        fn start(
-            start: &mut crate::StatefulPackageStart<'_, AutoState>,
-        ) -> Result<(), crate::PackageStartError> {
-            let value = start.with_runtime_state(|state| state.0);
-            assert_eq!(value, 77);
-            Ok(())
-        }
-
-        crate::package_start!(start, AutoState = AutoState(77));
-
-        pub(super) fn run(info: &mut crate::LoaderInfo) -> bool {
-            package_lib_init(info)
-        }
-    }
-
-    #[allow(deprecated)]
-    mod return_started {
-        #[derive(Debug, PartialEq, Eq)]
-        pub(super) struct ReturnedState(pub(super) u32);
-
-        fn start(
-            start: crate::PackageStart<'_>,
-        ) -> Result<crate::StatefulPackageStart<'_, ReturnedState>, crate::PackageStartError>
-        {
-            start.install_runtime_state(ReturnedState(88))
-        }
-
-        crate::package_start!(start, ReturnedState);
-
-        pub(super) fn run(info: &mut crate::LoaderInfo) -> bool {
-            package_lib_init(info)
-        }
-    }
-
-    let mut auto_info = crate::LoaderInfo::new();
-    assert!(auto_install::run(&mut auto_info));
-    assert_eq!(
-        auto_install::AutoState::runtime_store()
-            .with_expected(crate::runtime::ExpectedState::Any, |state| state.0),
-        Some(77)
-    );
-    assert!(auto_info.stop_for_test());
-
-    let mut return_info = crate::LoaderInfo::new();
-    assert!(return_started::run(&mut return_info));
-    assert_eq!(
-        return_started::ReturnedState::runtime_store()
-            .with_expected(crate::runtime::ExpectedState::Any, |state| state.0),
-        Some(88)
-    );
-    assert!(return_info.stop_for_test());
 }
 
 #[test]
