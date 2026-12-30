@@ -16,17 +16,27 @@ use crate::{
     protocol::{FloatOutBoyMode, FloatOutBoyRunState},
 };
 use vescpkg_rs::SystemInstant;
+use vescpkg_rs::stm32::ws2812::{reset_host_state, set_host_fail_teardown};
 use vescpkg_rs::test_support::FirmwareTest;
+
+struct Ws2812ResetGuard;
+
+impl Ws2812ResetGuard {
+    fn new() -> Self {
+        reset_host_state();
+        Self
+    }
+}
+
+impl Drop for Ws2812ResetGuard {
+    fn drop(&mut self) {
+        reset_host_state();
+    }
+}
 
 impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn fail_next_close_for_test(&mut self) {
-        if let Some(driver) = self.driver.as_mut() {
-            driver.fail_next_close();
-        }
     }
 
     pub(crate) fn configure(
@@ -162,6 +172,7 @@ fn active_owner() -> FloatOutBoyInternalLedOwner {
 
 #[test]
 fn led_snapshot_skips_current_saturations_without_an_active_strip_or_during_startup() {
+    let _firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
@@ -212,6 +223,7 @@ fn led_snapshot_does_not_collect_frame_inputs_without_a_renderer() {
 
 #[test]
 fn fully_faded_led_snapshot_skips_frame_and_clock_then_restarts_on_enable() {
+    let _firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
@@ -404,14 +416,16 @@ fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
 #[test]
 fn failed_refresh_teardown_retains_confirmation_for_retry() {
     let firmware = FirmwareTest::new();
+    let _ws2812 = Ws2812ResetGuard::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
-    owner.fail_next_close_for_test();
+    set_host_fail_teardown(true);
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3);
+    set_host_fail_teardown(false);
     state.finish_internal_led_step(outcome);
 
     assert!(state.internal_led_refresh_pending_for_test());
@@ -428,6 +442,7 @@ fn failed_refresh_teardown_retains_confirmation_for_retry() {
 #[test]
 fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
     let firmware = FirmwareTest::new();
+    let _ws2812 = Ws2812ResetGuard::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.request_internal_led_refresh();
@@ -437,8 +452,9 @@ fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
     let newer = SystemInstant::from_ticks(11_001);
     state.start_internal_led_confirmation(newer);
     state.request_internal_led_refresh();
-    owner.fail_next_close_for_test();
+    set_host_fail_teardown(true);
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.100_1);
+    set_host_fail_teardown(false);
     state.finish_internal_led_step(outcome);
 
     assert!(owner.has_runtime_for_test());
@@ -449,6 +465,7 @@ fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
 #[test]
 fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     let firmware = FirmwareTest::new();
+    let _ws2812 = Ws2812ResetGuard::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = FloatOutBoyInternalLedOwner::new();
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::B6));
@@ -467,8 +484,9 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     state.request_internal_led_refresh();
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(100));
-    owner.fail_next_close_for_test();
+    set_host_fail_teardown(true);
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.01);
+    set_host_fail_teardown(false);
     state.finish_internal_led_step(outcome);
 
     assert!(owner.has_runtime_for_test());
@@ -617,25 +635,29 @@ fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_ro
 #[test]
 fn failed_refresh_retry_expires_stale_confirmation_cooldown_across_long_gaps() {
     let firmware = FirmwareTest::new();
+    let _ws2812 = Ws2812ResetGuard::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut owner = active_owner();
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
     let initial_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
-    owner.fail_next_close_for_test();
+    set_host_fail_teardown(true);
     let outcome = owner.run_step(&initial_retry, firmware.telemetry(), 0.3);
+    set_host_fail_teardown(false);
     state.finish_internal_led_step(outcome);
 
     let expired_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(11_001));
-    owner.fail_next_close_for_test();
+    set_host_fail_teardown(true);
     let outcome = owner.run_step(&expired_retry, firmware.telemetry(), 1.100_1);
+    set_host_fail_teardown(false);
     state.finish_internal_led_step(outcome);
     assert!(state.internal_leds.pending_confirmation.is_none());
 
     let late_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(2_160_002_800));
-    owner.fail_next_close_for_test();
+    set_host_fail_teardown(true);
     let outcome = owner.run_step(&late_retry, firmware.telemetry(), 216_000.28);
+    set_host_fail_teardown(false);
     state.finish_internal_led_step(outcome);
 
     let sixty_hours = SystemInstant::from_ticks(2_160_003_000);

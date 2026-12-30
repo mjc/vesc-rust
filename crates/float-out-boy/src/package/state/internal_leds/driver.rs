@@ -3,8 +3,7 @@ use crate::leds::{
     FloatOutBoyLedPinConfig, FloatOutBoyLedRenderer, FloatOutBoyLedStripFrame,
     MAX_LED_STRIP_PIXELS,
 };
-#[cfg(target_arch = "arm")]
-use vescpkg_rs::stm32::ws2812::Ws2812Strip;
+use vescpkg_rs::stm32::ws2812::{Ws2812Strip, encode_bytes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyLedStripRole {
@@ -68,17 +67,11 @@ fn strips_pulse_count(strips: &[OrderedStrip]) -> Option<usize> {
 const MAX_PULSES: usize = MAX_LED_STRIP_PIXELS * 3 * 32 + 1;
 
 #[derive(Debug, PartialEq)]
-#[cfg_attr(not(target_arch = "arm"), derive(Clone, Copy))]
 pub(super) struct FloatOutBoyInternalLedDriver {
     pin: FloatOutBoyLedPin,
     pin_config: FloatOutBoyLedPinConfig,
     strips: [OrderedStrip; 3],
-    #[cfg(target_arch = "arm")]
     strip: Option<Ws2812Strip<MAX_PULSES>>,
-    #[cfg(not(target_arch = "arm"))]
-    buffer: vescpkg_rs::stm32::ws2812::Ws2812DmaBuffer<MAX_PULSES>,
-    #[cfg(test)]
-    fail_next_close: bool,
 }
 
 impl FloatOutBoyInternalLedDriver {
@@ -91,12 +84,7 @@ impl FloatOutBoyInternalLedDriver {
             } else {
                 [EMPTY_STRIP; 3]
             },
-            #[cfg(target_arch = "arm")]
             strip: None,
-            #[cfg(not(target_arch = "arm"))]
-            buffer: vescpkg_rs::stm32::ws2812::Ws2812DmaBuffer::new(),
-            #[cfg(test)]
-            fail_next_close: false,
         }
     }
 
@@ -111,14 +99,6 @@ impl FloatOutBoyInternalLedDriver {
         strips_pulse_count(&order_strips(hardware))
     }
 
-    #[cfg(test)]
-    pub(super) fn fail_next_close(&mut self) {
-        self.fail_next_close = true;
-    }
-}
-
-#[cfg(target_arch = "arm")]
-impl FloatOutBoyInternalLedDriver {
     pub(super) fn open(&mut self) -> bool {
         let Some(pin) = self.pin.ws2812_pin() else {
             return false;
@@ -155,67 +135,12 @@ impl FloatOutBoyInternalLedDriver {
         }
         true
     }
-}
 
-#[cfg(not(target_arch = "arm"))]
-impl FloatOutBoyInternalLedDriver {
-    pub(super) fn open(&mut self) -> bool {
-        self.setup(|_, _, _| true, |_| {})
-    }
-
-    pub(super) fn render(&mut self, renderer: &FloatOutBoyLedRenderer) -> bool {
-        self.paint(renderer, |_| true, |_, _| true)
-    }
-
-    pub(super) fn close(&mut self) -> bool {
-        #[cfg(test)]
-        if core::mem::take(&mut self.fail_next_close) {
-            return self.destroy(|_| false);
-        }
-        self.destroy(|_| true)
-    }
-
-    pub(super) fn setup(
-        &mut self,
-        setup: impl FnOnce(FloatOutBoyLedPin, FloatOutBoyLedPinConfig, &mut [u16]) -> bool,
-        rollback: impl FnOnce(FloatOutBoyLedPin),
-    ) -> bool {
-        let Some(pulse_count) = strips_pulse_count(&self.strips) else {
-            return false;
-        };
-        let (pin, pin_config) = (self.pin, self.pin_config);
-        self.buffer.setup(
-            pulse_count,
-            |pulses| setup(pin, pin_config, pulses),
-            || rollback(pin),
-        )
-    }
-
-    pub(super) const fn is_operational(&self) -> bool {
-        self.buffer.is_operational()
-    }
-
-    pub(super) fn paint(
-        &mut self,
-        renderer: &FloatOutBoyLedRenderer,
-        quiesce: impl FnOnce(FloatOutBoyLedPin) -> bool,
-        restart: impl FnOnce(FloatOutBoyLedPin, &[u16]) -> bool,
-    ) -> bool {
-        let (pin, strips) = (self.pin, self.strips);
-        self.buffer.update(
-            |pulses| encode(&strips, renderer, pulses),
-            || quiesce(pin),
-            |pulses| restart(pin, pulses),
-        )
-    }
-
-    pub(super) fn destroy(&mut self, teardown: impl FnOnce(FloatOutBoyLedPin) -> bool) -> bool {
-        self.buffer.teardown(|| teardown(self.pin))
-    }
-
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "arm")))]
     fn pulses(&self) -> &[u16] {
-        self.buffer.pulses_for_test()
+        self.strip
+            .as_ref()
+            .map_or(&[], Ws2812Strip::pulses_for_test)
     }
 }
 
@@ -236,21 +161,16 @@ fn encode(strips: &[OrderedStrip], renderer: &FloatOutBoyLedRenderer, pulses: &m
                 frame.physical_pixel(pixel_index, strip.reversed),
                 strip.color_order,
             );
-            for &channel in channels.get(..count).unwrap_or_default() {
-                let Some(end) = pulse_index.checked_add(8) else {
-                    return false;
-                };
-                let Some(dst) = pulses.get_mut(pulse_index..end) else {
-                    return false;
-                };
-                for (slot, bit) in dst
-                    .iter_mut()
-                    .zip(vescpkg_rs::stm32::ws2812::encode_byte(channel))
-                {
-                    *slot = bit;
-                }
-                pulse_index = end;
-            }
+            let Some(dst) = pulses.get_mut(pulse_index..) else {
+                return false;
+            };
+            let Some(written) = encode_bytes(dst, channels.get(..count).unwrap_or_default()) else {
+                return false;
+            };
+            let Some(next) = pulse_index.checked_add(written) else {
+                return false;
+            };
+            pulse_index = next;
         }
     }
     pulse_index == pulses.len()
