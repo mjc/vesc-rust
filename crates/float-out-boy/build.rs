@@ -2,8 +2,7 @@
 
 #![deny(warnings)]
 
-use flate2::{Compression, write::ZlibEncoder};
-use std::{env, fs, io::Write, path::Path, process::Command};
+use std::{env, fs, io::Write, num::NonZeroU64, path::Path, process::Command};
 
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git").args(args).output().ok()?;
@@ -68,11 +67,23 @@ fn main() -> std::io::Result<()> {
     fs::write(out.join("rainbow.rgb"), colors)?;
 
     // VESC Tool expects Qt's qCompress framing, a big-endian length and a zlib stream.
-    let xml = include_bytes!("src/conf/settings.xml");
+    let xml = vescpkg_build_support::minify_config_xml(include_str!("src/conf/settings.xml"));
     let size = u32::try_from(xml.len()).expect("settings XML fits the VESC length field");
-    let mut encoder = ZlibEncoder::new(size.to_be_bytes().to_vec(), Compression::best());
-    encoder.write_all(xml)?;
-    fs::write(out.join("settings.dat"), encoder.finish()?)?;
+    let mut compressed = Vec::with_capacity(4 + xml.len() / 4);
+    compressed.extend_from_slice(&size.to_be_bytes());
+    let options = zopfli::Options {
+        iteration_count: NonZeroU64::new(15).expect("non-zero iterations"),
+        iterations_without_improvement: NonZeroU64::new(u64::MAX).expect("non-zero limit"),
+        maximum_block_splits: 15,
+    };
+    zopfli::compress(
+        options,
+        zopfli::Format::Zlib,
+        xml.as_bytes(),
+        &mut compressed,
+    )?;
+    fs::write(out.join("settings.xml"), &xml)?;
+    fs::write(out.join("settings.dat"), compressed)?;
 
     let hash = revision().unwrap_or_default();
     fs::write(out.join("revision.bin"), hash.to_be_bytes())?;

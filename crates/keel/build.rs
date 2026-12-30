@@ -11,8 +11,7 @@ fn main() {
 }
 
 fn generate_settings_assets() {
-    use flate2::{Compression, write::ZlibEncoder};
-    use std::{env, fs, io::Write as _, path::PathBuf};
+    use std::{env, fs, num::NonZeroU64, path::PathBuf};
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("output dir"));
@@ -25,21 +24,25 @@ fn generate_settings_assets() {
             schema_path.display()
         );
     });
-    let mut compressed = Vec::new();
+    let xml = vescpkg_build_support::minify_config_xml(&xml);
+    let mut compressed = Vec::with_capacity(4 + xml.len() / 2);
     compressed.extend_from_slice(
         &u32::try_from(xml.len())
             .expect("XML length fits u32")
             .to_be_bytes(),
     );
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(xml.as_bytes())
-        .expect("compress Keel settings XML");
-    compressed.extend_from_slice(
-        &encoder
-            .finish()
-            .expect("finish Keel settings XML compression"),
-    );
+    let options = zopfli::Options {
+        iteration_count: NonZeroU64::new(15).expect("non-zero iterations"),
+        iterations_without_improvement: NonZeroU64::new(u64::MAX).expect("non-zero limit"),
+        maximum_block_splits: 15,
+    };
+    zopfli::compress(
+        options,
+        zopfli::Format::Zlib,
+        xml.as_bytes(),
+        &mut compressed,
+    )
+    .expect("compress Keel settings XML");
     fs::write(output.join("config_xml.xml"), xml).expect("write generated Keel XML");
     fs::write(output.join("config_xml.dat"), compressed).expect("write compressed Keel XML");
     fs::write(output.join("keel_settings.rs"), rust)

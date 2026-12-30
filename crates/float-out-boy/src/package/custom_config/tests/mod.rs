@@ -31,7 +31,7 @@ fn nondefault_float_out_boy_config() -> [u8; FLOAT_OUT_BOY_CONFIG_LEN] {
 fn custom_config_xml_callback_returns_float_out_boy_settings_blob() {
     use std::io::Read;
 
-    let expected = include_bytes!("../../../conf/settings.xml");
+    let expected = include_bytes!(concat!(env!("OUT_DIR"), "/settings.xml"));
     let bytes = <FloatOutBoyCustomConfig as CustomConfigHandler<
         crate::package::FloatOutBoyShared,
     >>::config_xml();
@@ -40,13 +40,33 @@ fn custom_config_xml_callback_returns_float_out_boy_settings_blob() {
         u32::from_be_bytes(size.try_into().unwrap()) as usize,
         expected.len()
     );
+    assert_eq!(compressed.first(), Some(&0x78));
     let mut decoded = Vec::new();
     flate2::read::ZlibDecoder::new(compressed)
         .read_to_end(&mut decoded)
         .unwrap();
     assert!(
         decoded.as_slice() == expected,
-        "served settings differ from settings.xml"
+        "served settings differ from minified settings.xml"
+    );
+
+    let raw = include_str!("../../../conf/settings.xml");
+    let xml = core::str::from_utf8(&decoded).expect("UTF-8 settings XML");
+    assert!(xml.starts_with("<?xml"));
+    assert!(xml.len() < raw.len() / 2);
+    assert!(!xml.contains("<cDefine>"));
+    assert!(!xml.contains("<!DOCTYPE HTML"));
+    assert_eq!(
+        xml.matches("<longName>").count(),
+        raw.matches("<longName>").count()
+    );
+    assert_eq!(xml.matches("<ser>").count(), raw.matches("<ser>").count());
+    assert_eq!(
+        xml.matches("<enumNames>").count(),
+        raw.matches("<enumNames>").count()
+    );
+    assert!(
+        xml.contains("<description>&lt;b&gt;&lt;u&gt;Angle P (Proportional)&lt;/u&gt;&lt;/b&gt;")
     );
 }
 

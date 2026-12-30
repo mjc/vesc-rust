@@ -1,5 +1,9 @@
 //! Shared Cargo build-script support for VESC package examples.
 
+mod config_xml;
+
+pub use config_xml::minify_config_xml;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

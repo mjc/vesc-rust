@@ -622,7 +622,11 @@ fn staticlib_build_uses_cargo_rustc_without_overriding_configured_flags() {
         "-C".to_owned(),
         "relocation-model=pic".to_owned(),
         "-C".to_owned(),
+        "target-cpu=cortex-m4".to_owned(),
+        "-C".to_owned(),
         "llvm-args=-enable-ipra".to_owned(),
+        "-C".to_owned(),
+        "llvm-args=-enable-gvn-hoist".to_owned(),
     ]));
     assert!(env.is_empty());
 }
@@ -671,7 +675,11 @@ fn binary_build_uses_pic_for_the_selected_cargo_target() {
         "-C".to_owned(),
         "relocation-model=pic".to_owned(),
         "-C".to_owned(),
+        "target-cpu=cortex-m4".to_owned(),
+        "-C".to_owned(),
         "llvm-args=-enable-ipra".to_owned(),
+        "-C".to_owned(),
+        "llvm-args=-enable-gvn-hoist".to_owned(),
     ]));
 }
 

@@ -557,6 +557,7 @@ dependencies = [
  "vesc-units",
  "vescpkg-build-support",
  "vescpkg-rs",
+ "zopfli",
 ]
 
 [[package]]
@@ -814,6 +815,7 @@ dependencies = [
  "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
+ "zopfli",
 ]
 
 [[package]]

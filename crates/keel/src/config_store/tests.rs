@@ -329,7 +329,7 @@ fn compressed_config_xml_matches_source_and_vesc_tool_schema() {
         );
     }
     assert!(
-        xml.contains("<charge_a><longName>Charge Current</longName><type>1</type><transmittable>1</transmittable><valDouble>6</valDouble><minDouble>0</minDouble>"),
+        xml.contains("<charge_a><longName>Charge Current</longName><type>1</type><valDouble>6</valDouble><minDouble>0</minDouble>"),
         "VESC Tool must allow disabling regenerative charge current"
     );
     assert_eq!(VESC_TOOL_DEFAULT_CONFIG.len(), VESC_TOOL_CONFIG_LEN);
@@ -358,23 +358,23 @@ fn compressed_config_xml_matches_source_and_vesc_tool_schema() {
             .expect("field appears in generated serialization order");
         cursor += start + token.len();
     }
-    assert!(xml.contains("<wheel_inertia_kg_m2><longName>Wheel Inertia</longName><type>1</type><transmittable>1</transmittable><valDouble>0.06</valDouble>"));
+    assert!(xml.contains("<wheel_inertia_kg_m2><longName>Wheel Inertia</longName><type>1</type><valDouble>0.06</valDouble>"));
     assert_eq!(VESC_TOOL_SIGNATURE_INPUT, b"equilibrium_mode40PhysicalIntegralpole_pairs23radius_m19kt_nm_per_a19mass_kg19wheel_inertia_kg_m219posture_gain_deg_per_grade19drive_a19brake_a19discharge_a19charge_a19min_v19max_v19resistance_ohm19");
     for expected_default in [
-        "<equilibrium_mode><longName>Equilibrium Mode</longName><type>4</type><transmittable>1</transmittable><valInt>0</valInt>",
-        "<pole_pairs><longName>Pole Pairs</longName><type>2</type><transmittable>1</transmittable><valInt>15</valInt>",
-        "<radius_m><longName>Wheel Radius</longName><type>1</type><transmittable>1</transmittable><valDouble>0.1325</valDouble>",
-        "<kt_nm_per_a><longName>Motor Torque Constant</longName><type>1</type><transmittable>1</transmittable><valDouble>0.62775</valDouble>",
-        "<mass_kg><longName>Board Mass</longName><type>1</type><transmittable>1</transmittable><valDouble>80.28585</valDouble>",
-        "<wheel_inertia_kg_m2><longName>Wheel Inertia</longName><type>1</type><transmittable>1</transmittable><valDouble>0.06</valDouble>",
-        "<posture_gain_deg_per_grade><longName>Posture Gain</longName><type>1</type><transmittable>1</transmittable><valDouble>0</valDouble>",
-        "<drive_a><longName>Drive Current</longName><type>1</type><transmittable>1</transmittable><valDouble>55</valDouble>",
-        "<brake_a><longName>Brake Current</longName><type>1</type><transmittable>1</transmittable><valDouble>35</valDouble>",
-        "<discharge_a><longName>Discharge Current</longName><type>1</type><transmittable>1</transmittable><valDouble>22</valDouble>",
-        "<charge_a><longName>Charge Current</longName><type>1</type><transmittable>1</transmittable><valDouble>6</valDouble>",
-        "<min_v><longName>Minimum Voltage</longName><type>1</type><transmittable>1</transmittable><valDouble>45</valDouble>",
-        "<max_v><longName>Maximum Voltage</longName><type>1</type><transmittable>1</transmittable><valDouble>66</valDouble>",
-        "<resistance_ohm><longName>Motor Resistance</longName><type>1</type><transmittable>1</transmittable><valDouble>0.05</valDouble>",
+        "<equilibrium_mode><longName>Equilibrium Mode</longName><type>4</type><valInt>0</valInt>",
+        "<pole_pairs><longName>Pole Pairs</longName><type>2</type><valInt>15</valInt>",
+        "<radius_m><longName>Wheel Radius</longName><type>1</type><valDouble>0.1325</valDouble>",
+        "<kt_nm_per_a><longName>Motor Torque Constant</longName><type>1</type><valDouble>0.62775</valDouble>",
+        "<mass_kg><longName>Board Mass</longName><type>1</type><valDouble>80.28585</valDouble>",
+        "<wheel_inertia_kg_m2><longName>Wheel Inertia</longName><type>1</type><valDouble>0.06</valDouble>",
+        "<posture_gain_deg_per_grade><longName>Posture Gain</longName><type>1</type><valDouble>0</valDouble>",
+        "<drive_a><longName>Drive Current</longName><type>1</type><valDouble>55</valDouble>",
+        "<brake_a><longName>Brake Current</longName><type>1</type><valDouble>35</valDouble>",
+        "<discharge_a><longName>Discharge Current</longName><type>1</type><valDouble>22</valDouble>",
+        "<charge_a><longName>Charge Current</longName><type>1</type><valDouble>6</valDouble>",
+        "<min_v><longName>Minimum Voltage</longName><type>1</type><valDouble>45</valDouble>",
+        "<max_v><longName>Maximum Voltage</longName><type>1</type><valDouble>66</valDouble>",
+        "<resistance_ohm><longName>Motor Resistance</longName><type>1</type><valDouble>0.05</valDouble>",
     ] {
         assert!(
             xml.contains(expected_default),

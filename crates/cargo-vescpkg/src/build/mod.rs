@@ -1328,7 +1328,11 @@ fn cargo_build_command_with_target_dir(
         "-C",
         "relocation-model=pic",
         "-C",
+        "target-cpu=cortex-m4",
+        "-C",
         "llvm-args=-enable-ipra",
+        "-C",
+        "llvm-args=-enable-gvn-hoist",
     ]);
     if let Some(target_dir) = nested_cargo_target_dir {
         command

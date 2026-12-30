@@ -30,8 +30,8 @@ vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["ma
 vesc-units = { path = "../vesc-units", default-features = false }
 
 [build-dependencies]
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 vescpkg-build-support = { path = "../vescpkg-build-support" }
+zopfli = { version = "0.8.4", default-features = false, features = ["std", "zlib"] }
 
 [dev-dependencies]
 vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["math", "macros", "panic-never", "test-support"] }

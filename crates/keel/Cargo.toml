@@ -28,9 +28,9 @@ vesc-protocol = { path = "../vesc-protocol" }
 vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["macros", "math", "panic-never"] }
 
 [build-dependencies]
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 vesc-protocol = { path = "../vesc-protocol", default-features = false }
 vescpkg-build-support = { path = "../vescpkg-build-support" }
+zopfli = { version = "0.8.4", default-features = false, features = ["std", "zlib"] }
 
 [dev-dependencies]
 keel-core = { path = "../keel-core", features = ["host-replay"] }
