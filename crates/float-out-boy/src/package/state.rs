@@ -660,7 +660,6 @@ const _: () = assert!(core::mem::size_of::<FloatOutBoyStartTokens>() == 0);
 /// Zero-sized write/producer permissions transferred to `FloatOutBoyAppData`.
 pub(in crate::package) struct AppDataChannelPerms {
     pub(in crate::package) main_cmd_tx: vescpkg_rs::ProducerPerm<super::callbacks::MainCmdProdTag>,
-    pub(in crate::package) rt_tune_full_tx: vescpkg_rs::WriterPerm<super::callbacks::RtTuneFullTag>,
 }
 
 const _: () = assert!(core::mem::size_of::<AppDataChannelPerms>() == 0);
@@ -701,10 +700,7 @@ pub struct FloatOutBoyShared {
         MainConsumerTag,
     >,
     pub(super) main_to_aux: vescpkg_rs::Seqlock<super::threads::AuxLedState, MainWriterTag>,
-    pub(super) rt_tune_full: vescpkg_rs::Seqlock<
-        [u32; super::callbacks::RT_TUNE_FULL_WORDS],
-        super::callbacks::RtTuneFullTag,
-    >,
+    pub(super) rt_tune_full: vescpkg_rs::ConfigMailbox<[u32; super::callbacks::RT_TUNE_FULL_WORDS]>,
     pub(super) main_cmd_queue: vescpkg_rs::SpscQueue<
         super::callbacks::MainCommand,
         16,
@@ -793,7 +789,6 @@ impl FloatOutBoyShared {
             vescpkg_rs::Seqlock::init_in_place(super::custom_config::pack_default_config_words);
         let (alerts_history, _) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (main_to_aux, _) = vescpkg_rs::Seqlock::init_in_place_zeroed();
-        let (rt_tune_full, rt_tune_full_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (aux_events, aux_event_tx, main_rx) = vescpkg_rs::SpscQueue::init_in_place();
         let (main_cmd_queue, main_cmd_tx, _) = vescpkg_rs::SpscQueue::init_in_place();
         let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::init_in_place();
@@ -814,7 +809,7 @@ impl FloatOutBoyShared {
             bms_sample: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
             aux_events: aux_events,
             main_to_aux: main_to_aux,
-            rt_tune_full: rt_tune_full,
+            rt_tune_full: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
             main_cmd_queue: main_cmd_queue,
             recorder_queue: recorder_queue,
             main_state: main_state,
@@ -845,10 +840,7 @@ impl FloatOutBoyShared {
             imu_tx,
             recorder_tx,
         };
-        let app_perms = AppDataChannelPerms {
-            main_cmd_tx,
-            rt_tune_full_tx,
-        };
+        let app_perms = AppDataChannelPerms { main_cmd_tx };
         (init, tokens, imu_perms, app_perms)
     }
 
@@ -894,8 +886,8 @@ impl FloatOutBoyShared {
         let (aux_events, aux_event_tx, _aux_event_rx) = vescpkg_rs::SpscQueue::new_parts();
         let (main_to_aux, _) =
             vescpkg_rs::Seqlock::new_pair(super::threads::AuxLedState::default());
-        let (rt_tune_full, rt_tune_full_tx) =
-            vescpkg_rs::Seqlock::new_pair([0_u32; super::callbacks::RT_TUNE_FULL_WORDS]);
+        let rt_tune_full =
+            vescpkg_rs::ConfigMailbox::new([0_u32; super::callbacks::RT_TUNE_FULL_WORDS]);
         let (main_cmd_queue, main_cmd_tx, main_cmd_rx) = vescpkg_rs::SpscQueue::new_parts();
         let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::new_parts();
         let runtime_flags =
@@ -950,10 +942,7 @@ impl FloatOutBoyShared {
                 imu_tx,
                 recorder_tx,
             },
-            AppDataChannelPerms {
-                main_cmd_tx,
-                rt_tune_full_tx,
-            },
+            AppDataChannelPerms { main_cmd_tx },
             tokens,
         )
     }
@@ -1257,7 +1246,6 @@ pub struct FloatOutBoyPackageState {
     main_to_aux_confirm_ticks: u32,
     main_to_aux_publish: AuxPublishState,
     pending_config_ack: Option<u32>,
-    last_rt_tune_full_gen: u32,
     active_config_dirty: bool,
     alerts_publish: AlertsPublishState,
     imu_cfg_gen: u32,
@@ -1380,7 +1368,6 @@ impl FloatOutBoyPackageState {
                     main_to_aux_confirm_ticks: 0,
                     main_to_aux_publish: AuxPublishState::Pending,
                     pending_config_ack: None,
-                    last_rt_tune_full_gen: 0,
                     active_config_dirty: true,
                     alerts_publish: AlertsPublishState::Dirty,
                     imu_cfg_gen: 0,
@@ -1566,7 +1553,6 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(in crate::package) fn reset_mailbox_cursors_for_test(&mut self) {
         self.pending_config_ack = None;
-        self.last_rt_tune_full_gen = 0;
         self.main_to_aux_publish = AuxPublishState::Pending;
     }
 
@@ -1581,14 +1567,6 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn take_pending_config_ack(&mut self) -> Option<u32> {
         self.pending_config_ack.take()
-    }
-
-    pub(in crate::package) fn last_rt_tune_full_gen(&self) -> u32 {
-        self.last_rt_tune_full_gen
-    }
-
-    pub(in crate::package) fn record_rt_tune_full_gen(&mut self, generation: u32) {
-        self.last_rt_tune_full_gen = generation;
     }
 
     pub(in crate::package) fn mark_alerts_dirty(&mut self) {

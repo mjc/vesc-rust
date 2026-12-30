@@ -35,14 +35,6 @@ pub(in crate::package) fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
     }
 }
 
-/// Return whether `candidate` is strictly ahead of `current` in wrapping `u32` sequence order.
-#[inline]
-#[must_use]
-pub(in crate::package) const fn is_newer_generation(candidate: u32, current: u32) -> bool {
-    let delta = candidate.wrapping_sub(current);
-    delta != 0 && delta < 0x8000_0000
-}
-
 /// Fill a default active config buffer with default config bytes.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn pack_default_config_words(dst: &mut [u32; CONFIG_SEQLOCK_WORDS]) {

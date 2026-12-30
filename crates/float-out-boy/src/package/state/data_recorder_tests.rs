@@ -31,8 +31,6 @@ fn request(
                 crate::package::state::MainConsumerTag,
             >::new_parts()
             .1,
-            rt_tune_full_tx:
-                vescpkg_rs::Seqlock::<u32, crate::package::callbacks::RtTuneFullTag>::new_pair(0).1,
         },
     );
     let telemetry = firmware.telemetry();

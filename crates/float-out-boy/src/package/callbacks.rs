@@ -11,16 +11,13 @@ use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects};
 /// Zero-sized capability tag for the `AppData` -> `Main` command queue producer.
 pub(in crate::package) struct MainCmdProdTag;
 
-/// Zero-sized capability tag for the `AppData` -> `Main` full-resolution `RtTune` seqlock.
-pub(in crate::package) struct RtTuneFullTag;
-
 /// Max payload length carried by [`MainCommand::Flywheel`] (6 required + 1 optional speed byte).
 pub(in crate::package) const FLYWHEEL_CMD_MAX_LEN: usize = 7;
 
 /// Max legacy + extended payload length carried by [`MainCommand::RtTune`] (`0..26`).
 ///
 /// Full-resolution runtime tune payloads (up to [`RT_TUNE_FULL_MAX_LEN`] = 94 bytes)
-/// travel out-of-band through the [`RtTuneFullTag`] seqlock via [`pack_rt_tune_full`]
+/// travel out-of-band through the `rt_tune_full` `ConfigMailbox` via [`pack_rt_tune_full`]
 /// / [`unpack_rt_tune_full`], signaled by [`MainCommand::RtTuneFull`].
 pub(in crate::package) const RT_TUNE_CMD_MAX_LEN: usize = 26;
 
@@ -43,11 +40,11 @@ pub(in crate::package) const REMOTE_CMD_MAX_LEN: usize = 8;
 pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
 
 /// Word count for a packed full-resolution `RtTune` payload:
-/// `generation` (1) + `len` (1) + 24 little-endian payload words (96 bytes, 2 bytes spare).
-pub(in crate::package) const RT_TUNE_FULL_WORDS: usize = 26;
+/// `len` (1) + 24 little-endian payload words (96 bytes, 2 bytes spare).
+pub(in crate::package) const RT_TUNE_FULL_WORDS: usize = 25;
 
 const _: () =
-    assert!(RT_TUNE_FULL_WORDS == 2_usize.saturating_add(RT_TUNE_FULL_MAX_LEN.div_ceil(4)));
+    assert!(RT_TUNE_FULL_WORDS == 1_usize.saturating_add(RT_TUNE_FULL_MAX_LEN.div_ceil(4)));
 
 fn copy_prefix(dst: &mut [u8], src: &[u8]) -> u8 {
     for (slot, &byte) in dst.iter_mut().zip(src) {
@@ -95,7 +92,7 @@ pub(in crate::package) enum MainCommand {
         len: u8,
     },
     /// Apply the latest full-resolution runtime tune payload (`0..=94`) stored in
-    /// the [`RtTuneFullTag`] seqlock mailbox.
+    /// the `rt_tune_full` mailbox.
     RtTuneFull,
     /// Apply tiltback/duty pushback tune bytes.
     TuneTilt {
@@ -229,52 +226,39 @@ impl MainCommand {
     }
 }
 
-/// Pack a `generation` and up to [`RT_TUNE_FULL_MAX_LEN`] bytes into `dst`
-/// (little-endian words, zero-padded tail).
-pub(in crate::package) fn pack_rt_tune_full(
-    generation: u32,
-    payload: &[u8],
-    dst: &mut [u32; RT_TUNE_FULL_WORDS],
-) {
-    let Some((header, data_words)) = dst.split_at_mut_checked(2) else {
+/// Pack up to [`RT_TUNE_FULL_MAX_LEN`] bytes into `dst`
+/// (`len` word + little-endian payload words, zero-padded tail).
+pub(in crate::package) fn pack_rt_tune_full(payload: &[u8], dst: &mut [u32; RT_TUNE_FULL_WORDS]) {
+    let Some((len_word, data_words)) = dst.split_first_mut() else {
         return;
     };
     let clamped_len = payload.len().min(RT_TUNE_FULL_MAX_LEN);
-    if let [gen_word, len_word] = header {
-        *gen_word = generation;
-        *len_word = u32::try_from(clamped_len).unwrap_or(0);
-    }
+    *len_word = u32::try_from(clamped_len).unwrap_or(0);
 
     let slice = payload.get(..clamped_len).unwrap_or(payload);
     super::custom_config::pack_bytes_le(slice, data_words);
 }
 
-/// Unpack `src` into `dst` and return `(generation, len)`.
+/// Unpack `src` into `dst` and return the byte length.
 pub(in crate::package) fn unpack_rt_tune_full(
     src: &[u32; RT_TUNE_FULL_WORDS],
     dst: &mut [u8; RT_TUNE_FULL_MAX_LEN],
-) -> (u32, usize) {
-    let Some((header, data_words)) = src.split_at_checked(2) else {
-        return (0, 0);
-    };
-    let (generation, raw_len) = match header {
-        [gen_word, len_word] => (*gen_word, *len_word),
-        _ => return (0, 0),
+) -> usize {
+    let Some((&raw_len, data_words)) = src.split_first() else {
+        return 0;
     };
     let len = usize::try_from(raw_len)
         .unwrap_or(RT_TUNE_FULL_MAX_LEN)
         .min(RT_TUNE_FULL_MAX_LEN);
 
     super::custom_config::unpack_bytes_le(data_words, dst);
-    (generation, len)
+    len
 }
 
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
     lcm_synced_gen: u8,
     main_cmd_tx: vescpkg_rs::ProducerPerm<MainCmdProdTag>,
-    rt_tune_full_tx: vescpkg_rs::WriterPerm<RtTuneFullTag>,
-    rt_tune_full_gen: u32,
     lights_override_mask: u8,
     lights_override_value: u8,
     lights_cmd_seq: u8,
@@ -288,8 +272,6 @@ impl FloatOutBoyAppData {
             lcm: lcm::LcmState::new(),
             lcm_synced_gen: 0,
             main_cmd_tx: perms.main_cmd_tx,
-            rt_tune_full_tx: perms.rt_tune_full_tx,
-            rt_tune_full_gen: 0,
             lights_override_mask: 0,
             lights_override_value: 0,
             lights_cmd_seq: 0,
@@ -302,8 +284,6 @@ impl FloatOutBoyAppData {
             lcm: lcm::LcmState::new(),
             lcm_synced_gen: 0,
             main_cmd_tx: perms.main_cmd_tx,
-            rt_tune_full_tx: perms.rt_tune_full_tx,
-            rt_tune_full_gen: 0,
             lights_override_mask: 0,
             lights_override_value: 0,
             lights_cmd_seq: 0,
@@ -411,12 +391,9 @@ fn handle_rt_tune_packet(
     payload: &[u8],
 ) -> bool {
     if payload.len() > RT_TUNE_CMD_MAX_LEN {
-        app_data.rt_tune_full_gen = app_data.rt_tune_full_gen.wrapping_add(1);
         let mut words = [0_u32; RT_TUNE_FULL_WORDS];
-        pack_rt_tune_full(app_data.rt_tune_full_gen, payload, &mut words);
-        shared
-            .rt_tune_full
-            .write_ref(&mut app_data.rt_tune_full_tx, &words);
+        pack_rt_tune_full(payload, &mut words);
+        let _ = shared.rt_tune_full.stage_ref(&words);
         app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
     } else {
         app_data.push_main_cmd(shared, MainCommand::rt_tune(payload))

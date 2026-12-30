@@ -5,7 +5,7 @@
 
 use super::FloatOutBoyShared;
 use super::callbacks::{MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand, unpack_rt_tune_full};
-use super::custom_config::{is_newer_generation, unpack_bytes_le};
+use super::custom_config::unpack_bytes_le;
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedFrameSnapshot,
@@ -216,16 +216,13 @@ fn apply_rt_tune_full_mailbox(
     now: SystemInstant,
 ) {
     let mut payload = [0_u8; RT_TUNE_FULL_MAX_LEN];
-    let Some((generation, len)) = shared
+    let Some((seq, len)) = shared
         .rt_tune_full
-        .read_with(|words| unpack_rt_tune_full(words, &mut payload))
+        .with_unapplied(|seq, words| (seq, unpack_rt_tune_full(words, &mut payload)))
     else {
         return;
     };
-    if !is_newer_generation(generation, state.last_rt_tune_full_gen()) {
-        return;
-    }
-    state.record_rt_tune_full_gen(generation);
+    shared.rt_tune_full.mark_applied(seq);
     if let Some(slice) = payload.get(..len) {
         let _ = state.apply_tune_config(TuneCommand::Runtime, slice, now);
     }
