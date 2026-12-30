@@ -294,9 +294,13 @@ fn battery_soc_pixels(battery_fraction: Ratio) -> (usize, [u8; 3]) {
     (lit, color)
 }
 
+const MIN_PAINT_INTERVAL: vescpkg_rs::TickDuration =
+    vescpkg_rs::TickDuration::saturating_from_millis(20);
+
 pub(crate) struct StatusLeds {
     strip: StripState,
     footpad_fade: FootpadFade,
+    last_paint: Option<vescpkg_rs::SystemInstant>,
 }
 
 enum StripState {
@@ -314,6 +318,7 @@ impl StatusLeds {
                 right: 0.0,
                 last_update: None,
             },
+            last_paint: None,
         }
     }
 
@@ -338,7 +343,8 @@ impl StatusLeds {
         }
         match Ws2812Strip::try_open(pin, OutputDrive::PushPull, MAX_PULSES) {
             Ok(strip) => {
-                let _ = fw;
+                // Keep the initial off frame and reset intact until MIN_PAINT_INTERVAL elapses.
+                self.last_paint = Some(fw.clock().now());
                 self.strip = StripState::Open(strip);
                 true
             }
@@ -355,9 +361,19 @@ impl StatusLeds {
         let StripState::Open(strip) = &mut self.strip else {
             return false;
         };
-        strip
+        if self
+            .last_paint
+            .is_some_and(|prev| now.wrapping_duration_since(prev) < MIN_PAINT_INTERVAL)
+        {
+            return true;
+        }
+        let ok = strip
             .paint(|pulses| encode_pulses_with_levels(snapshot, self.footpad_fade.levels(), pulses))
-            .is_ok()
+            .is_ok();
+        if ok {
+            self.last_paint = Some(now);
+        }
+        ok
     }
 
     pub(crate) fn close(&mut self) {
@@ -366,7 +382,10 @@ impl StatusLeds {
             StripState::Closed => {}
             StripState::Open(strip) | StripState::CloseFailed(strip) => {
                 self.strip = match strip.close() {
-                    Ok(()) => StripState::Closed,
+                    Ok(()) => {
+                        self.last_paint = None;
+                        StripState::Closed
+                    }
                     Err(strip) => StripState::CloseFailed(strip),
                 };
             }

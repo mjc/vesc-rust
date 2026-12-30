@@ -251,7 +251,7 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
 }
 
 #[test]
-fn failed_setup_and_successful_destroy_teardown_exactly_once() {
+fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
     let _guard = HostWs2812Guard::new();
     let hardware = first_strip_hardware();
     let mut failed = FloatOutBoyInternalLedDriver::new(hardware);
@@ -260,13 +260,13 @@ fn failed_setup_and_successful_destroy_teardown_exactly_once() {
     assert!(!failed.open());
     set_host_fail_setup(false);
     assert!(failed.close());
-    assert_eq!(host_teardown_count(), 1);
+    assert_eq!(host_teardown_count(), 0);
 
     let mut active = FloatOutBoyInternalLedDriver::new(hardware);
     assert!(active.open());
     assert!(active.close());
     assert!(active.close());
-    assert_eq!(host_teardown_count(), 2);
+    assert_eq!(host_teardown_count(), 1);
     assert!(!active.is_operational());
 }
 

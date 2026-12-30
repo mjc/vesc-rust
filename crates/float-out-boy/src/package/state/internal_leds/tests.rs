@@ -347,10 +347,13 @@ fn queued_confirmation_is_applied_before_the_first_frame_after_led_refresh() {
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3);
+    assert!(!owner.last_step_painted);
+    state.finish_internal_led_step(outcome);
+
+    step_owner(&mut state, &mut owner, &firmware, 3_333, 0.333_3);
     let painted_confirmation_start = owner
         .last_step_painted
         .then(|| owner.renderer_for_test().confirmation_start_for_test());
-    state.finish_internal_led_step(outcome);
 
     assert_eq!(painted_confirmation_start, Some(0.3));
 }

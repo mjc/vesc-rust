@@ -823,20 +823,17 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         // SAFETY: `lease` grants exclusive ownership of the pad, timer and DMA
         // stream. `storage` does not move its pulses, and `Drop` keeps them
         // allocated until teardown succeeds.
-        let started = unsafe { setup(pin, drive, pulses) };
-        // From here on, dropping the strip rolls everything back.
-        let strip = Self {
+        if !unsafe { setup(pin, drive, pulses) } {
+            storage.release();
+            return Err(Ws2812Error::HardwareSetupFailed);
+        }
+        Ok(Self {
             pin,
             drive,
             storage,
             state: StripState::Running,
             lease: Some(lease),
-        };
-        if started {
-            Ok(strip)
-        } else {
-            Err(Ws2812Error::HardwareSetupFailed)
-        }
+        })
     }
 
     /// Open a strip sized by its type, using all `MAX_PULSES` pulses.
@@ -1181,6 +1178,9 @@ impl<const N: usize> Ws2812DmaBuffer<N> {
         match self.state {
             DmaBufferState::Uninit => {}
             DmaBufferState::Stopped | DmaBufferState::Running => return false,
+        }
+        if pulse_count < 2 {
+            return false;
         }
         if !self.storage.prepare(pulse_count) {
             return false;

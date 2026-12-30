@@ -330,3 +330,22 @@ fn ride_pad_sensors_light_their_own_blue_half_without_hiding_warnings() {
     encode_status_bar(StatusLedSnapshot::Fault, &mut pixels);
     assert_eq!(pixels, [[255, 0, 0]; LED_COUNT]);
 }
+
+#[test]
+fn paint_waits_for_min_interval_after_open_and_previous_paint() {
+    let fw = vescpkg_rs::testing::FirmwareTest::new();
+    let mut leds = StatusLeds::new();
+    assert!(leds.open(*fw.firmware(), OutputPin::B6));
+    let opened_at = leds.last_paint.expect("open records initial paint time");
+
+    // Within 20 ms of open, paint skips DMA so the initial off frame finishes.
+    let too_soon = vescpkg_rs::SystemInstant::from_ticks(opened_at.as_ticks().wrapping_add(50));
+    assert!(leds.paint(StatusLedSnapshot::Fault, too_soon));
+    assert_eq!(leds.last_paint, Some(opened_at));
+
+    // At 20 ms (200 ticks @ 10 kHz), paint runs and advances last_paint.
+    let ready = vescpkg_rs::SystemInstant::from_ticks(opened_at.as_ticks().wrapping_add(200));
+    assert!(leds.paint(StatusLedSnapshot::Fault, ready));
+    assert_eq!(leds.last_paint, Some(ready));
+    leds.close();
+}

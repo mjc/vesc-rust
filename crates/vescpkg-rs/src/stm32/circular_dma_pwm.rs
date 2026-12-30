@@ -339,7 +339,7 @@ impl Stm32F4CircularDmaPwm {
     pub unsafe fn setup(
         &mut self,
         active_pad_mode: u32,
-        inactive_pad_mode: u32,
+        _inactive_pad_mode: u32,
         timer_period: u32,
         words: &mut [u16],
     ) -> bool {
@@ -371,14 +371,13 @@ impl Stm32F4CircularDmaPwm {
         // valid, aligned STM32F4 GPIO, timer, RCC, and DMA1 registers, and that
         // `words` stays live and immutable while DMA is enabled.
         unsafe {
-            set_pad_mode(&mut pad, active_pad_mode);
-            self.reset_timer();
             Self::enable_dma1_clock();
-            write_peripheral_bit(RCC_APB1ENR, rcc_apb1_bit, true);
             if !self.disable_dma_stream() {
-                set_pad_mode(&mut pad, inactive_pad_mode);
                 return false;
             }
+            self.reset_timer();
+            write_peripheral_bit(RCC_APB1ENR, rcc_apb1_bit, true);
+            let _ = read(RCC_APB1ENR);
             write(register(config.dma_stream, DMA_STREAM_M1AR), 0);
             self.clear_dma_flags(DMA_ALL_FLAGS);
             write(
@@ -398,6 +397,8 @@ impl Stm32F4CircularDmaPwm {
                 value | DMA_ENABLE
             });
             self.initialize_timer(timer_period);
+            // Connect the pad only after DMA is stopped and the timer is reset.
+            set_pad_mode(&mut pad, active_pad_mode);
             modify(register(config.timer, TIM_DIER), |value| {
                 value | config.timer_dma_source
             });
@@ -428,6 +429,8 @@ impl Stm32F4CircularDmaPwm {
             if !self.disable_dma_stream() {
                 return false;
             }
+            // Hold the output low while quiesced instead of repeating the last CCRx pulse.
+            write(register(config.timer, config.timer_ccr), 0);
             let flags = read(isr) >> config.dma_flag_shift;
             self.clear_dma_flags(DMA_ALL_FLAGS);
             flags & DMA_ERROR_FLAGS == 0
@@ -455,6 +458,7 @@ impl Stm32F4CircularDmaPwm {
         // exclusively owned DMA1/timer pair and a stable `words` buffer.
         unsafe {
             Self::enable_dma1_clock();
+            self.clear_dma_flags(DMA_ALL_FLAGS);
             write(register(config.dma_stream, DMA_STREAM_M0AR), buffer_address);
             write(register(config.dma_stream, DMA_STREAM_NDTR), word_count);
             // Publish updated CPU writes to `words` before re-enabling DMA.
@@ -567,6 +571,7 @@ impl Stm32F4CircularDmaPwm {
             // writes update only that bit without racing neighboring RCC bits.
             unsafe {
                 write_peripheral_bit(RCC_APB1RSTR, bit, true);
+                let _ = read(RCC_APB1RSTR);
                 write_peripheral_bit(RCC_APB1RSTR, bit, false);
             }
         }
@@ -659,16 +664,17 @@ const DMA_STREAM_M1AR: usize = 0x10;
 const DMA_STREAM_FCR: usize = 0x14;
 #[cfg(target_arch = "arm")]
 const DMA_ENABLE: u32 = 1;
-// Check DMEIF (bit 2) and TEIF (bit 3) only; STM32F4 sets FEIF (bit 0)
-// spuriously when disabling a FIFO-enabled DMA stream during normal quiesce.
+// Check DMEIF (bit 2) and TEIF (bit 3) only; STM32F4 can assert FEIF (bit 0)
+// spuriously when disabling a DMA stream during normal quiesce.
 #[cfg(target_arch = "arm")]
 const DMA_ERROR_FLAGS: u32 = 0x0c;
 #[cfg(target_arch = "arm")]
 const DMA_ALL_FLAGS: u32 = 0x3d;
 #[cfg(target_arch = "arm")]
 const DMA_STREAM_CONFIG: u32 = 0x0002_2c40;
+// Direct mode (`DMDIS = 0`).
 #[cfg(target_arch = "arm")]
-const DMA_FIFO_CONFIG: u32 = 0x23;
+const DMA_FIFO_CONFIG: u32 = 0x00;
 #[cfg(target_arch = "arm")]
 const TIM_CR1: usize = 0;
 #[cfg(target_arch = "arm")]

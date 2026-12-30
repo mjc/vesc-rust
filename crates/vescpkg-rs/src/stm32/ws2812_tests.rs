@@ -515,7 +515,7 @@ fn ws2812_strip_failed_setup_rolls_back_and_failed_close_allows_retry() {
         Err(Ws2812Error::HardwareSetupFailed)
     );
     assert_eq!(host_setup_count(), 1);
-    assert_eq!(host_teardown_count(), 1);
+    assert_eq!(host_teardown_count(), 0);
     assert_eq!(host_retained_buffer_count(), 0);
 
     // Lease was released by rollback, so opening succeeds once setup works again.
@@ -527,7 +527,7 @@ fn ws2812_strip_failed_setup_rolls_back_and_failed_close_allows_retry() {
     let strip = strip.close().expect_err("failed close returns Err(self)");
     assert!(!strip.is_operational());
     assert_eq!(strip.pulses_for_test().len(), 9);
-    assert_eq!(host_teardown_count(), 2);
+    assert_eq!(host_teardown_count(), 1);
     // Lease remains held while strip is retained.
     assert_eq!(
         Ws2812Strip::<16>::try_open(OutputPin::B6, OutputDrive::OpenDrain, 9),
@@ -537,7 +537,7 @@ fn ws2812_strip_failed_setup_rolls_back_and_failed_close_allows_retry() {
     // Subsequent retry succeeds and releases lease + buffer.
     set_host_fail_teardown(false);
     strip.close().expect("retry close succeeds");
-    assert_eq!(host_teardown_count(), 3);
+    assert_eq!(host_teardown_count(), 2);
     assert_eq!(host_retained_buffer_count(), 0);
     let reopened = Ws2812Strip::<16>::try_open(OutputPin::B6, OutputDrive::OpenDrain, 9)
         .expect("reopen after retry close");
@@ -708,4 +708,8 @@ fn ws2812_strip_write_encodes_pixels_clears_the_rest_and_rejects_overflow() {
     assert_eq!(strip.pulses_for_test(), frame(&[]));
 
     strip.close().expect("close strip");
+
+    let mut raw = Ws2812DmaBuffer::<4>::new();
+    assert!(!raw.setup(1, |_| true, || {}));
+    assert!(!raw.is_operational());
 }

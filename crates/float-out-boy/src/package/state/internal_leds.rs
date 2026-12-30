@@ -219,15 +219,17 @@ impl FloatOutBoyInternalLedOwner {
         telemetry: FirmwareMotorTelemetry,
         current_time: f32,
     ) -> InternalLedStepOutcome {
-        let retry_refresh = match &snapshot.command {
+        let (retry_refresh, just_opened) = match &snapshot.command {
             LedCommand::Replace { configuration } => {
                 let closed = self.close_driver();
+                let mut opened = false;
                 if closed && let Some((hardware, config)) = configuration {
                     self.configure_in_place(hardware, config);
+                    opened = self.driver.is_some();
                 }
-                !closed
+                (!closed, opened)
             }
-            LedCommand::UpdateConfig(_) | LedCommand::None => false,
+            LedCommand::UpdateConfig(_) | LedCommand::None => (false, false),
         };
 
         #[cfg(test)]
@@ -253,9 +255,11 @@ impl FloatOutBoyInternalLedOwner {
                     > 10.0;
                 frame
             });
+            // Wait one worker tick after opening so the initial off frame latches.
             if self
                 .renderer
                 .update(&self.config, input, VescSeconds::from_seconds(current_time))
+                && !just_opened
                 && driver.render(&self.renderer)
             {
                 #[cfg(test)]
