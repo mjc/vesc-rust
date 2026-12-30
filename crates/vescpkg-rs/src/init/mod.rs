@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 use core::ptr::NonNull;
 
-use crate::ffi;
+use crate::{ffi, pin_init};
 
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 const MAX_CUSTOM_CONFIG_LEN: usize = 510;
@@ -324,7 +324,6 @@ impl<P: VescPackage> PayloadInit<'_, P> {
     }
 
     /// Initialize `P::Shared` directly in final heap storage via [`pin_init::Init`].
-    #[cfg(feature = "in-place-init")]
     pub fn init_shared_in_place<I>(&mut self, init: I)
     where
         P::Shared: Unpin,
@@ -359,7 +358,6 @@ impl<P: VescPackage> PayloadInit<'_, P> {
     }
 
     /// Initialize `P::Imu` directly in final heap storage via [`pin_init::Init`].
-    #[cfg(feature = "in-place-init")]
     pub fn init_imu_in_place<I>(&mut self, init: I)
     where
         P::Imu: Unpin,
@@ -394,7 +392,6 @@ impl<P: VescPackage> PayloadInit<'_, P> {
     }
 
     /// Initialize `P::AppData` directly in final heap storage via [`pin_init::Init`].
-    #[cfg(feature = "in-place-init")]
     pub fn init_app_data_in_place<I>(&mut self, init: I)
     where
         P::AppData: Unpin,
@@ -811,40 +808,7 @@ where
 
 #[cfg(all(not(test), target_arch = "arm"))]
 fn has_required_lifecycle_slots<P: VescPackage>() -> bool {
-    use vescpkg_rs_sys::{VescIfAbi, VescIfPresence};
-
-    // Use `const` slot indices instead of `VescIfSlot` values so no `&'static str`
-    // slot-name pointers are promoted into `.data`/`.rodata` on VESC flat ARM images.
-    const fn mask_of<const N: usize>(slots: [usize; N]) -> [u64; VescIfPresence::WORD_COUNT] {
-        let mut mask = [0_u64; VescIfPresence::WORD_COUNT];
-        let mut cursor: &mut [u64] = &mut mask;
-        let mut word_idx = 0;
-        while let Some((word, tail)) = cursor.split_first_mut() {
-            let lo = word_idx * 64;
-            let hi = lo + 64;
-            let mut rest: &[usize] = &slots;
-            while let Some((&idx, next)) = rest.split_first() {
-                if idx >= lo && idx < hi && idx < VescIfAbi::FIELD_COUNT {
-                    *word |= 1_u64 << (idx - lo);
-                }
-                rest = next;
-            }
-            cursor = tail;
-            word_idx += 1;
-        }
-        mask
-    }
-
-    const REQUIRED_BASE_MASK: [u64; VescIfPresence::WORD_COUNT] = mask_of([
-        VescIfAbi::MALLOC.slot_index(),
-        VescIfAbi::FREE.slot_index(),
-        VescIfAbi::GET_ARG.slot_index(),
-        VescIfAbi::SLEEP_US.slot_index(),
-        VescIfAbi::SYSTEM_TIME.slot_index(),
-        VescIfAbi::SPAWN.slot_index(),
-        VescIfAbi::REQUEST_TERMINATE.slot_index(),
-        VescIfAbi::SHOULD_TERMINATE.slot_index(),
-    ]);
+    use vescpkg_rs_sys::VescIfAbi;
 
     // SAFETY: on VESC ARM targets, `VescIfAbi::BASE_ADDR` points to the live
     // firmware function table covering `VescIfAbi::FIELD_COUNT` 32-bit slots.
@@ -852,7 +816,7 @@ fn has_required_lifecycle_slots<P: VescPackage>() -> bool {
     if !presence
         .into_bits()
         .into_iter()
-        .zip(REQUIRED_BASE_MASK)
+        .zip(VescIfAbi::REQUIRED_BASE_SLOTS_MASK)
         .all(|(word, required)| (word & required) == required)
     {
         return false;
@@ -860,6 +824,14 @@ fn has_required_lifecycle_slots<P: VescPackage>() -> bool {
     if presence.contains_index(const { VescIfAbi::MUTEX_CREATE.slot_index() })
         && !(presence.contains_index(const { VescIfAbi::MUTEX_LOCK.slot_index() })
             && presence.contains_index(const { VescIfAbi::MUTEX_UNLOCK.slot_index() }))
+    {
+        return false;
+    }
+    if presence.contains_index(const { VescIfAbi::SEM_CREATE.slot_index() })
+        && !(presence.contains_index(const { VescIfAbi::SEM_WAIT.slot_index() })
+            && presence.contains_index(const { VescIfAbi::SEM_SIGNAL.slot_index() })
+            && presence.contains_index(const { VescIfAbi::SEM_WAIT_TO.slot_index() })
+            && presence.contains_index(const { VescIfAbi::SEM_RESET.slot_index() }))
     {
         return false;
     }

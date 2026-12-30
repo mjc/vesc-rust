@@ -193,12 +193,12 @@ impl<P: crate::VescPackage> TestPackage<P> {
         bytes: &[u8],
     ) -> Result<(), <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::Error> {
         let fw = crate::Firmware::new();
-        let mut effects = crate::FirmwareEffects::new_for_test();
+        let mut lock = crate::NoSlowIo::new_for_test();
         <P::CustomConfig as crate::CustomConfigHandler<P::Shared>>::set_config(
             &self.payload().shared,
             bytes,
             &fw,
-            &mut effects,
+            &mut lock,
         )
     }
 

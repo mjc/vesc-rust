@@ -219,6 +219,8 @@ fn selects_any_single_binary_package_from_cargo_metadata() {
     assert_eq!(package.payload_kind, PayloadKind::Binary);
     assert!(package.audit_builtins);
     assert!(!package.deny_panic);
+    assert!(package.deny_double_soft_float);
+    assert!(!package.deny_alloc);
 }
 
 #[test]
@@ -236,6 +238,56 @@ fn parses_explicit_audit_builtins_opt_out_and_deny_panic_metadata() {
     let package = select_package(&metadata, "minimal-package").expect("package metadata");
     assert!(!package.audit_builtins);
     assert!(package.deny_panic);
+    assert!(package.deny_double_soft_float);
+    assert!(!package.deny_alloc);
+}
+
+#[test]
+fn parses_deny_double_soft_float_and_deny_alloc_metadata() {
+    let default_metadata = json!({
+        "packages": [{
+            "name": "minimal-package",
+            "id": "path+file:///tmp/minimal-package#0.1.0",
+            "version": "0.1.0",
+            "targets": [{"name": "minimal-package", "kind": ["bin"]}],
+            "metadata": {"vescpkg": {}}
+        }]
+    });
+    let defaults = select_package(&default_metadata, "minimal-package").expect("default metadata");
+    assert!(defaults.deny_double_soft_float);
+    assert!(!defaults.deny_alloc);
+
+    let explicit_metadata = json!({
+        "packages": [{
+            "name": "minimal-package",
+            "id": "path+file:///tmp/minimal-package#0.1.0",
+            "version": "0.1.0",
+            "targets": [{"name": "minimal-package", "kind": ["bin"]}],
+            "metadata": {"vescpkg": {"deny-double-soft-float": false, "deny-alloc": true}}
+        }]
+    });
+    let explicit =
+        select_package(&explicit_metadata, "minimal-package").expect("explicit metadata");
+    assert!(!explicit.deny_double_soft_float);
+    assert!(explicit.deny_alloc);
+
+    for (key, value) in [
+        ("deny-double-soft-float", json!("false")),
+        ("deny-alloc", json!(1)),
+    ] {
+        let invalid = json!({
+            "packages": [{
+                "name": "minimal-package",
+                "id": "path+file:///tmp/minimal-package#0.1.0",
+                "version": "0.1.0",
+                "targets": [{"name": "minimal-package", "kind": ["bin"]}],
+                "metadata": {"vescpkg": {key: value}}
+            }]
+        });
+        let error = select_package(&invalid, "minimal-package")
+            .expect_err("wrong-typed gate metadata must fail");
+        assert!(error.to_string().contains("must be a boolean"), "{error}");
+    }
 }
 
 #[test]
@@ -253,6 +305,8 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
         qml_fullscreen: false,
         audit_builtins: true,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: true,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -263,6 +317,8 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
             audit_builtins: true,
             strict_writable_and_got: true,
             deny_panic: false,
+            deny_double_soft_float: true,
+            deny_alloc: true,
         }
     );
     assert_eq!(
@@ -271,6 +327,8 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
             audit_builtins: false,
             strict_writable_and_got: true,
             deny_panic: true,
+            deny_double_soft_float: true,
+            deny_alloc: true,
         }
     );
 }
@@ -335,6 +393,8 @@ fn builds_and_decodes_a_fullscreen_qml_package() {
         qml_fullscreen: true,
         audit_builtins: false,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -395,6 +455,8 @@ fn icon_fixture() -> (tempfile::TempDir, PackageMetadata) {
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -491,6 +553,8 @@ fn rejects_descriptor_paths_that_do_not_match_the_staged_artifact() {
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -525,6 +589,8 @@ fn staticlib_build_uses_cargo_rustc_without_overriding_configured_flags() {
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -555,6 +621,8 @@ fn staticlib_build_uses_cargo_rustc_without_overriding_configured_flags() {
         "--".to_owned(),
         "-C".to_owned(),
         "relocation-model=pic".to_owned(),
+        "-C".to_owned(),
+        "llvm-args=-enable-ipra".to_owned(),
     ]));
     assert!(env.is_empty());
 }
@@ -574,6 +642,8 @@ fn binary_build_uses_pic_for_the_selected_cargo_target() {
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -600,6 +670,8 @@ fn binary_build_uses_pic_for_the_selected_cargo_target() {
         "--".to_owned(),
         "-C".to_owned(),
         "relocation-model=pic".to_owned(),
+        "-C".to_owned(),
+        "llvm-args=-enable-ipra".to_owned(),
     ]));
 }
 
@@ -639,6 +711,8 @@ fn selects_only_matching_build_artifacts() {
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -689,6 +763,8 @@ fn selects_staticlib_archive_from_build_artifacts() {
         qml_fullscreen: false,
         audit_builtins: false,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -776,6 +852,8 @@ fn nested_build_script_command_isolates_target_dir_and_rustflags() {
         qml_fullscreen: false,
         audit_builtins: true,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };

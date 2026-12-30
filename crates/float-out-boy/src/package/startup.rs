@@ -24,7 +24,6 @@ fn init_imu_slot(
     payload.init_imu_in_place(FloatOutBoyImuRead::init_in_place(perms));
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn init_app_data_slot(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
     perms: AppDataChannelPerms,
@@ -38,7 +37,6 @@ fn init_app_data_slot(
 /// reads config in `data_init` at `third_party/float-out-boy/src/main.c:2424`, and stores the same
 /// pointer in `info->arg` at `third_party/float-out-boy/src/main.c:2432`. Initializing in place
 /// keeps `FloatOutBoyPackageState` off the startup call stack.
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub fn init_float_out_boy_payload(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
     _io: &mut FirmwareEffects,
@@ -70,7 +68,7 @@ fn seed_startup_config_from_eeprom(
     };
     if loaded {
         let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-            let _ = state.stage_startup_config_payload(payload);
+            state.stage_startup_config_bytes(&image);
         });
     }
     loaded

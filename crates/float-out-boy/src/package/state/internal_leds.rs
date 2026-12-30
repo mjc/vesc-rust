@@ -2,7 +2,7 @@ use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedTravelDirection,
     FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
 };
-use vescpkg_rs::{FallibleBox, FirmwareMotorTelemetry, SystemInstant, TickDuration, VescSeconds};
+use vescpkg_rs::{FirmwareMotorTelemetry, SystemInstant, TickDuration, VescSeconds};
 
 use super::FloatOutBoyPackageState;
 
@@ -34,13 +34,6 @@ impl ConfirmationCooldown {
             *self = Self::Ready;
         }
     }
-}
-
-#[derive(Debug)]
-struct FloatOutBoyInternalLedRuntime {
-    renderer: FloatOutBoyLedRenderer,
-    config: FloatOutBoyLedsConfig,
-    driver: FloatOutBoyInternalLedDriver,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +68,18 @@ pub(in crate::package) struct InternalLedFrameSnapshot {
 }
 
 impl InternalLedSharedState {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(InternalLedSharedState {
+            zeroed {
+                driver_uses_b6: vescpkg_rs::pin_init::zeroed(),
+            },
+            pending_confirmation: None,
+            confirmation_cooldown: ConfirmationCooldown::Ready,
+            pending_update: PendingLedUpdate::None,
+            operational: None,
+        })
+    }
+
     pub(super) const fn operational_is_some(&self) -> bool {
         self.operational.is_some()
     }
@@ -118,32 +123,80 @@ pub(in crate::package) struct InternalLedStepOutcome {
     pub(in crate::package) driver_uses_b6: bool,
 }
 
-/// Worker-owned internal LED renderer and DMA driver.
+/// Internal LED renderer, active config, and optional DMA driver stored inline
+/// in `FloatOutBoyShared::aux_leds` (`OwnerCell<_, AuxLedsTag>`).
 ///
-/// On ARM, `FloatOutBoyAuxWorker` holds this owner for its lifetime so
-/// `WorkerThread` teardown drops the inner `Ws2812Strip` via RAII, releasing
-/// DMA storage and the peripheral lease on success or retaining both safely if
-/// hardware stop fails.
+/// `FloatOutBoyAuxWorker` accesses this cell exclusively via its zero-sized
+/// `OwnerPerm<AuxLedsTag>`, closes the driver on termination in `step`, and
+/// `PackageStopDisposition::Drop` drops the inner `Ws2812Strip` via RAII,
+/// releasing DMA storage and the peripheral lease on success or retaining both
+/// safely if hardware stop fails.
 #[derive(Debug, Default)]
 pub(in crate::package) struct FloatOutBoyInternalLedOwner {
-    runtime: Option<FallibleBox<FloatOutBoyInternalLedRuntime>>,
+    renderer: FloatOutBoyLedRenderer,
+    config: FloatOutBoyLedsConfig,
+    driver: Option<FloatOutBoyInternalLedDriver>,
 }
 
 impl FloatOutBoyInternalLedOwner {
-    pub(in crate::package) const fn new() -> Self {
-        Self { runtime: None }
+    #[cfg(test)]
+    pub(in crate::package) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::package) fn default_in_place()
+    -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(FloatOutBoyInternalLedOwner {
+            zeroed {
+                renderer: FloatOutBoyLedRenderer::default_in_place(),
+            },
+            config: FloatOutBoyLedsConfig::default(),
+            driver: None,
+        })
     }
 
     pub(in crate::package) fn is_operational(&self) -> bool {
-        self.runtime
-            .as_deref()
-            .is_some_and(|runtime| runtime.driver.is_operational())
+        self.driver
+            .as_ref()
+            .is_some_and(FloatOutBoyInternalLedDriver::is_operational)
     }
 
     pub(in crate::package) fn uses_b6(&self) -> bool {
-        self.runtime
-            .as_deref()
-            .is_some_and(|runtime| runtime.driver.uses_b6())
+        self.driver
+            .as_ref()
+            .is_some_and(FloatOutBoyInternalLedDriver::uses_b6)
+    }
+
+    pub(in crate::package) fn close_driver(&mut self) -> bool {
+        let closed = self
+            .driver
+            .as_mut()
+            .is_none_or(FloatOutBoyInternalLedDriver::close);
+        if closed {
+            self.driver = None;
+        }
+        closed
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn configure_in_place(
+        &mut self,
+        hardware: &FloatOutBoyHardwareLedsConfig,
+        config: &FloatOutBoyLedsConfig,
+    ) {
+        if !hardware.mode.uses_internal_leds() {
+            self.driver = None;
+            return;
+        }
+        let driver = self
+            .driver
+            .insert(FloatOutBoyInternalLedDriver::new(*hardware));
+        if !driver.open() {
+            self.driver = None;
+            return;
+        }
+        self.renderer.reset(*hardware, *config, 0.0);
+        self.config = *config;
     }
 
     pub(in crate::package) fn needs_frame_for(&self, command: &LedCommand) -> bool {
@@ -151,14 +204,10 @@ impl FloatOutBoyInternalLedOwner {
             LedCommand::Replace { configuration } => {
                 configuration.as_ref().is_some_and(|(_, c)| c.on)
             }
-            LedCommand::UpdateConfig(next) => self
-                .runtime
-                .as_deref()
-                .is_some_and(|r| r.renderer.needs_frame(next)),
-            LedCommand::None => self
-                .runtime
-                .as_deref()
-                .is_some_and(|r| r.renderer.needs_frame(&r.config)),
+            LedCommand::UpdateConfig(next) => {
+                self.driver.is_some() && self.renderer.needs_frame(next)
+            }
+            LedCommand::None => self.driver.is_some() && self.renderer.needs_frame(&self.config),
         }
     }
 
@@ -171,30 +220,23 @@ impl FloatOutBoyInternalLedOwner {
         current_time: f32,
         paint: impl FnOnce(&FloatOutBoyLedRenderer),
     ) -> InternalLedStepOutcome {
-        let retry_refresh = match snapshot.command {
+        let retry_refresh = match &snapshot.command {
             LedCommand::Replace { configuration } => {
-                let closed = self
-                    .runtime
-                    .as_deref_mut()
-                    .is_none_or(|runtime| runtime.driver.close());
-                if closed {
-                    self.runtime = None;
-                    if let Some((hardware, config)) = configuration {
-                        self.runtime = configure_runtime(hardware, config);
-                    }
+                let closed = self.close_driver();
+                if closed && let Some((hardware, config)) = configuration {
+                    self.configure_in_place(hardware, config);
                 }
                 !closed
             }
             LedCommand::UpdateConfig(_) | LedCommand::None => false,
         };
 
-        if !retry_refresh && let Some(runtime) = self.runtime.as_deref_mut() {
-            if let LedCommand::UpdateConfig(config) = snapshot.command {
-                runtime.config = config;
+        if !retry_refresh && let Some(driver) = self.driver.as_mut() {
+            if let LedCommand::UpdateConfig(config) = &snapshot.command {
+                self.config = *config;
             }
             if let Some(timestamp) = snapshot.confirmation {
-                runtime
-                    .renderer
+                self.renderer
                     .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
             }
             let input = snapshot.frame.map(|frame| FloatOutBoyLedUpdate {
@@ -215,13 +257,12 @@ impl FloatOutBoyInternalLedOwner {
                     .abs()
                     > 10.0,
             });
-            if runtime.renderer.update(
-                &runtime.config,
-                input,
-                VescSeconds::from_seconds(current_time),
-            ) && runtime.driver.render(&runtime.renderer)
+            if self
+                .renderer
+                .update(&self.config, input, VescSeconds::from_seconds(current_time))
+                && driver.render(&self.renderer)
             {
-                paint(&runtime.renderer);
+                paint(&self.renderer);
             }
         }
 
@@ -235,8 +276,8 @@ impl FloatOutBoyInternalLedOwner {
 
     #[cfg(test)]
     pub(crate) fn fail_next_close_for_test(&mut self) {
-        if let Some(runtime) = self.runtime.as_deref_mut() {
-            runtime.driver.fail_next_close();
+        if let Some(driver) = self.driver.as_mut() {
+            driver.fail_next_close();
         }
     }
 
@@ -246,33 +287,31 @@ impl FloatOutBoyInternalLedOwner {
         hardware: FloatOutBoyHardwareLedsConfig,
         config: FloatOutBoyLedsConfig,
     ) {
-        self.runtime = configure_runtime(hardware, config);
+        self.configure_in_place(&hardware, &config);
     }
 
     #[cfg(test)]
     pub(crate) fn has_runtime_for_test(&self) -> bool {
-        self.runtime.is_some()
+        self.driver.is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn config_for_test(&self) -> Option<FloatOutBoyLedsConfig> {
-        self.runtime.as_deref().map(|runtime| runtime.config)
+        self.driver.is_some().then_some(self.config)
     }
 
     #[cfg(test)]
     pub(crate) fn confirmation_start_for_test(&self) -> Option<f32> {
-        self.runtime
-            .as_deref()
-            .map(|runtime| runtime.renderer.confirmation_start_for_test())
+        self.driver
+            .is_some()
+            .then(|| self.renderer.confirmation_start_for_test())
     }
 }
 
 impl FloatOutBoyPackageState {
     fn configured_for_b6(&self) -> bool {
-        self.serialized_config
-            .hardware_led_mode()
-            .uses_internal_leds()
-            && self.serialized_config.hardware_led_pin() == crate::leds::FloatOutBoyLedPin::B6
+        self.config.hardware_led_mode().uses_internal_leds()
+            && self.config.hardware_led_pin() == crate::leds::FloatOutBoyLedPin::B6
     }
 
     pub(super) fn leds_reserve_ppm(&self) -> bool {
@@ -281,11 +320,7 @@ impl FloatOutBoyPackageState {
     }
 
     pub(super) fn internal_leds_capable(&self) -> bool {
-        if !self
-            .serialized_config
-            .hardware_led_mode()
-            .uses_internal_leds()
-        {
+        if !self.config.hardware_led_mode().uses_internal_leds() {
             return false;
         }
         // The AppUI can query Info only once, before the first aux tick. Use
@@ -293,11 +328,9 @@ impl FloatOutBoyPackageState {
         if let Some(operational) = self.internal_leds.operational {
             return operational;
         }
-        self.serialized_config
-            .led_hardware()
-            .is_some_and(|hardware| {
-                FloatOutBoyInternalLedDriver::required_pulse_count(hardware).is_some()
-            })
+        self.config.led_hardware().is_some_and(|hardware| {
+            FloatOutBoyInternalLedDriver::required_pulse_count(hardware).is_some()
+        })
     }
 
     pub(super) fn request_internal_led_refresh(&mut self) {
@@ -342,7 +375,7 @@ impl FloatOutBoyPackageState {
         let command = match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
                 let configuration = self
-                    .serialized_config
+                    .config
                     .led_hardware()
                     .filter(|hardware| hardware.mode.uses_internal_leds())
                     .and_then(|hardware| Some((hardware, self.effective_led_effects()?)));
@@ -400,7 +433,6 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn prepare_aux_led_state(
         &mut self,
         system_time_ticks: Option<SystemInstant>,
@@ -420,12 +452,10 @@ impl FloatOutBoyPackageState {
         match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
                 let hw_opt = self
-                    .serialized_config
+                    .config
                     .led_hardware()
                     .filter(|hw| hw.mode.uses_internal_leds());
-                if let Some(hardware) =
-                    hw_opt.filter(|_| self.serialized_config.has_valid_led_effects())
-                {
+                if let Some(hardware) = hw_opt.filter(|_| self.config.has_valid_led_effects()) {
                     self.internal_leds.driver_uses_b6 |=
                         hardware.pin == crate::leds::FloatOutBoyLedPin::B6;
                     self.main_to_aux_replace_open = true;
@@ -435,7 +465,7 @@ impl FloatOutBoyPackageState {
                 self.main_to_aux_replace_seq = self.main_to_aux_replace_seq.wrapping_add(1);
             }
             PendingLedUpdate::EffectsDirty => {
-                if self.serialized_config.has_valid_led_effects() {
+                if self.config.has_valid_led_effects() {
                     self.main_to_aux_effects_seq = self.main_to_aux_effects_seq.wrapping_add(1);
                 }
             }
@@ -488,19 +518,3 @@ impl FloatOutBoyPackageState {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn configure_runtime(
-    hardware: FloatOutBoyHardwareLedsConfig,
-    config: FloatOutBoyLedsConfig,
-) -> Option<FallibleBox<FloatOutBoyInternalLedRuntime>> {
-    if !hardware.mode.uses_internal_leds() {
-        return None;
-    }
-    let mut runtime = FallibleBox::try_init_with(|| FloatOutBoyInternalLedRuntime {
-        renderer: FloatOutBoyLedRenderer::new(hardware, config, 0.0),
-        config,
-        driver: FloatOutBoyInternalLedDriver::new(hardware),
-    })?;
-    runtime.driver.open().then_some(runtime)
-}

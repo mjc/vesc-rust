@@ -94,10 +94,10 @@ fn ready_darkride_disables_and_alerts_after_ten_seconds_like_float_out_boy() {
         (100_001, FloatOutBoyDarkRideState::Upright, Some(52)),
     ] {
         let mut state = FloatOutBoyPackageState::new(ready_darkride_payloads());
-        assert!(state.serialized_config.editor().set(
+        assert!(state.config.edit_via_wire(|editor| editor.set(
             crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
             true
-        ));
+        )));
         state.apply_config_runtime_state();
 
         tick(&mut state, &telemetry, ticks);

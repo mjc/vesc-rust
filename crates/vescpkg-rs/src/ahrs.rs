@@ -668,17 +668,17 @@ fn initial_quaternion(
     }
     let roll = vesc_math::atan2(ay, az);
     let pitch = vesc_math::atan2(-ax, crate::sqrt(ay * ay + az * az));
-    let (sr, cr) = vesc_math::sin_cos(roll);
-    let (sp, cp) = vesc_math::sin_cos(pitch);
+    let (sr, cr) = vesc_math::sin_cos_bounded(roll);
+    let (sp, cp) = vesc_math::sin_cos_bounded(pitch);
     let horizontal_x = mx * cp + mz * sp;
     let horizontal_y = mx * sr * sp + my * cr - mz * sr * cp;
     if crate::sqrt(horizontal_x * horizontal_x + horizontal_y * horizontal_y) <= f32::EPSILON {
         return None;
     }
     let yaw = vesc_math::atan2(-horizontal_y, horizontal_x);
-    let (sr, cr) = vesc_math::sin_cos(roll * 0.5);
-    let (sp, cp) = vesc_math::sin_cos(pitch * 0.5);
-    let (sy, cy) = vesc_math::sin_cos(yaw * 0.5);
+    let (sr, cr) = vesc_math::sin_cos_bounded(roll * 0.5);
+    let (sp, cp) = vesc_math::sin_cos_bounded(pitch * 0.5);
+    let (sy, cy) = vesc_math::sin_cos_bounded(yaw * 0.5);
     Some([
         cr * cp * cy + sr * sp * sy,
         sr * cp * cy - cr * sp * sy,

@@ -181,10 +181,9 @@ fn imu_callback_sample_age_boundary_accepts_sub_100ms_and_handles_timer_wrap() {
 }
 
 #[test]
-fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
+fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     use super::{
-        FloatOutBoyImuRead, MainToImuConfig, MainToImuConfigPayload, MainToImuEvents,
-        MainToImuEventsPayload, MainToImuFast,
+        FloatOutBoyImuRead, MainToImuConfigPayload, MainToImuEventsPayload, MainToImuFast,
     };
     use crate::package::FloatOutBoyShared;
 
@@ -196,15 +195,24 @@ fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
     assert!(imu.refresh_control(&shared));
     let baseline = imu.core.last_control;
     let baseline_seq = imu.last_control_seq;
-    let baseline_cfg_gen = imu.last_cfg_gen;
-    let baseline_events_gen = imu.last_events_gen;
-    let next_cfg_gen = baseline_cfg_gen.wrapping_add(1);
-    let next_events_gen = baseline_events_gen.wrapping_add(1);
+    let baseline_cfg_ver = imu.last_cfg_ver;
+    let baseline_events_ver = imu.last_events_ver;
+    let next_events_payload = MainToImuEventsPayload {
+        balance_reset_epoch: 42,
+        ..MainToImuEventsPayload::default()
+    };
+    let next_events_ver = shared
+        .main_to_imu_events
+        .write_ref_version(&mut tokens.main_seed.tx.events_tx, &next_events_payload);
+    let next_cfg_payload = MainToImuConfigPayload {
+        mahony_kp: MahonyPitchGain::new(1.75),
+        ..MainToImuConfigPayload::default()
+    };
 
-    // Mismatched events_gen: fast must not mutate last_control or tracked seq/gens.
+    // Unpublished events version: fast must not mutate the accepted control.
     let stale_events_fast = MainToImuFast {
-        cfg_gen: baseline_cfg_gen,
-        events_gen: next_events_gen,
+        cfg_ver: baseline_cfg_ver,
+        events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
         brake_current: MotorCurrent::new(Current::from_amps(12.25)),
         ..MainToImuFast::default()
     };
@@ -214,23 +222,13 @@ fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
     assert!(!imu.refresh_control(&shared));
     assert_eq!(imu.core.last_control, baseline);
     assert_eq!(imu.last_control_seq, baseline_seq);
-    assert_eq!(imu.last_cfg_gen, baseline_cfg_gen);
-    assert_eq!(imu.last_events_gen, baseline_events_gen);
+    assert_eq!(imu.last_cfg_ver, baseline_cfg_ver);
+    assert_eq!(imu.last_events_ver, baseline_events_ver);
 
-    // Matching events_gen but mismatched cfg_gen: neither events nor fast may commit.
-    let matching_events = MainToImuEvents {
-        events_gen: next_events_gen,
-        payload: MainToImuEventsPayload {
-            balance_reset_epoch: 42,
-            ..MainToImuEventsPayload::default()
-        },
-    };
-    shared
-        .main_to_imu_events
-        .write_ref(&mut tokens.main_seed.tx.tx, &matching_events);
+    // Matching events but an unpublished cfg version remains transactional.
     let stale_cfg_fast = MainToImuFast {
-        cfg_gen: next_cfg_gen,
-        events_gen: next_events_gen,
+        cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+        events_ver: next_events_ver,
         brake_current: MotorCurrent::new(Current::from_amps(34.5)),
         ..MainToImuFast::default()
     };
@@ -240,20 +238,21 @@ fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
     assert!(!imu.refresh_control(&shared));
     assert_eq!(imu.core.last_control, baseline);
     assert_eq!(imu.last_control_seq, baseline_seq);
-    assert_eq!(imu.last_cfg_gen, baseline_cfg_gen);
-    assert_eq!(imu.last_events_gen, baseline_events_gen);
+    assert_eq!(imu.last_cfg_ver, baseline_cfg_ver);
+    assert_eq!(imu.last_events_ver, baseline_events_ver);
 
-    // Publishing matching cfg commits cfg, events, and fast atomically.
-    let matching_cfg = MainToImuConfig {
-        cfg_gen: next_cfg_gen,
-        payload: MainToImuConfigPayload {
-            mahony_kp: MahonyPitchGain::new(1.75),
-            ..MainToImuConfigPayload::default()
-        },
+    let next_cfg_ver = shared
+        .main_to_imu_cfg
+        .write_ref_version(&mut tokens.main_seed.tx.cfg_tx, &next_cfg_payload);
+    let matching_fast = MainToImuFast {
+        cfg_ver: next_cfg_ver,
+        events_ver: next_events_ver,
+        brake_current: stale_cfg_fast.brake_current,
+        ..MainToImuFast::default()
     };
     shared
-        .main_to_imu_cfg
-        .write_ref(&mut tokens.main_seed.tx.tx, &matching_cfg);
+        .main_to_imu
+        .write_ref(&mut tokens.main_seed.tx.tx, &matching_fast);
     assert!(imu.refresh_control(&shared));
     assert_f32_eq!(
         imu.core.last_control.fast.brake_current.current().as_amps(),
@@ -261,8 +260,8 @@ fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
     );
     assert_eq!(imu.core.last_control.events.balance_reset_epoch, 42);
     assert_f32_eq!(imu.core.last_control.cfg.mahony_kp.value(), 1.75);
-    assert_eq!(imu.last_cfg_gen, next_cfg_gen);
-    assert_eq!(imu.last_events_gen, next_events_gen);
+    assert_eq!(imu.last_cfg_ver, next_cfg_ver);
+    assert_eq!(imu.last_events_ver, next_events_ver);
     assert_ne!(imu.last_control_seq, baseline_seq);
 }
 
@@ -282,12 +281,12 @@ fn publish_outputs_skips_rejected_samples() {
         parking_brake_active: true,
         ..ImuToMainTelemetry::default()
     };
-    imu.publish_outputs(&shared, false, SystemInstant::from_ticks(10), rejected);
+    imu.telemetry_buf = rejected;
     let after_reject = shared.imu_to_main.try_read().unwrap();
     assert_eq!(after_reject.sample_seq, 0);
     assert!(!after_reject.parking_brake_active);
 
-    imu.publish_outputs(&shared, true, SystemInstant::from_ticks(11), rejected);
+    imu.publish_outputs(&shared, SystemInstant::from_ticks(11));
     let after_accept = shared.imu_to_main.try_read().unwrap();
     assert_eq!(after_accept.sample_seq, 7);
     assert_f32_eq!(after_accept.pitch.as_degrees(), 88.0);

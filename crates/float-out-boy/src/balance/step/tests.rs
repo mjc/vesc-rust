@@ -106,13 +106,11 @@ struct SmoothedLoopOutput {
     requested_current: MotorCurrent,
 }
 
-fn advance_loop(config: LoopConfig, input: LoopInput, state: LoopState) -> SmoothedLoopOutput {
-    let mut output = state.advance_balance_loop_elapsed(config, input, base_elapsed());
-    let requested_current = output
-        .state
-        .smooth_current(output.target_current, base_elapsed());
+fn advance_loop(config: LoopConfig, input: LoopInput, mut state: LoopState) -> SmoothedLoopOutput {
+    let target_current = state.advance_balance_loop_elapsed(&config, &input, base_elapsed());
+    let requested_current = state.smooth_current(target_current, base_elapsed());
     SmoothedLoopOutput {
-        state: output.state,
+        state,
         requested_current,
     }
 }
@@ -132,14 +130,15 @@ fn balance_loop_softstart_uses_measured_elapsed_time() {
         ..base_state()
     };
 
-    let output = state.advance_balance_loop_elapsed(
-        base_config(),
-        base_input(),
+    let mut state = state;
+    state.advance_balance_loop_elapsed(
+        &base_config(),
+        &base_input(),
         VescSeconds::from_seconds(0.004),
     );
 
     assert_current(
-        output.state.softstart_pid_limit,
+        state.softstart_pid_limit,
         motor_current(Current::from_amps(0.4)),
     );
 }
@@ -159,14 +158,10 @@ fn pid_integral_matches_over_equal_elapsed_time_at_different_cadences() {
     let mut slow = base_state();
 
     for _ in 0..100 {
-        fast = fast
-            .advance_balance_loop_elapsed(config, input, VescSeconds::from_seconds(0.01))
-            .state;
+        fast.advance_balance_loop_elapsed(&config, &input, VescSeconds::from_seconds(0.01));
     }
     for _ in 0..50 {
-        slow = slow
-            .advance_balance_loop_elapsed(config, input, VescSeconds::from_seconds(0.02))
-            .state;
+        slow.advance_balance_loop_elapsed(&config, &input, VescSeconds::from_seconds(0.02));
     }
 
     let integral_amps = |state: LoopState| {
@@ -190,19 +185,22 @@ fn balance_loop_unit_updates_pid_scales_by_erpm_direction_like_float_out_boy_pid
 
     let alpha_1hz = crate::balance::ema_alpha(1.0, elapsed);
 
-    let coasting = state.with_updated_pid_state(
+    let mut coasting = state;
+    coasting.update_pid_state(
         &config,
         electrical_speed(Rpm::from_revolutions_per_minute(0.0)),
         state.pid.integral_torque,
         alpha_1hz,
     );
-    let forward = state.with_updated_pid_state(
+    let mut forward = state;
+    forward.update_pid_state(
         &config,
         electrical_speed(Rpm::from_revolutions_per_minute(1000.0)),
         state.pid.integral_torque,
         alpha_1hz,
     );
-    let reverse = state.with_updated_pid_state(
+    let mut reverse = state;
+    reverse.update_pid_state(
         &config,
         electrical_speed(Rpm::from_revolutions_per_minute(-1000.0)),
         state.pid.integral_torque,
@@ -821,12 +819,13 @@ fn balance_loop_returns_clamped_pre_ema_target_and_preserves_nan() {
         balance_current: motor_current(Current::from_amps(10.0)),
         ..base_state()
     };
-    let clamped = seeded_state.advance_balance_loop_elapsed(
-        LoopConfig {
+    let mut clamped = seeded_state;
+    let clamped_target = clamped.advance_balance_loop_elapsed(
+        &LoopConfig {
             kp: AngleCurrentGain::new(10.0),
             ..base_config()
         },
-        LoopInput {
+        &LoopInput {
             setpoint: Angle::from_degrees(5.0),
             motor_current_limits: motor_current_limits(
                 Current::from_amps(12.0),
@@ -836,27 +835,25 @@ fn balance_loop_returns_clamped_pre_ema_target_and_preserves_nan() {
         },
         base_elapsed(),
     );
+    assert_current(clamped_target, motor_current(Current::from_amps(12.0)));
     assert_current(
-        clamped.target_current,
-        motor_current(Current::from_amps(12.0)),
-    );
-    assert_current(
-        clamped.state.balance_current,
+        clamped.balance_current,
         motor_current(Current::from_amps(10.0)),
     );
 
-    let nan_output = seeded_state.advance_balance_loop_elapsed(
-        LoopConfig {
+    let mut nan_output = seeded_state;
+    let nan_target = nan_output.advance_balance_loop_elapsed(
+        &LoopConfig {
             kp: AngleCurrentGain::new(1.0),
             ..base_config()
         },
-        LoopInput {
+        &LoopInput {
             setpoint: Angle::from_degrees(f32::NAN),
             ..base_input()
         },
         base_elapsed(),
     );
-    assert!(nan_output.target_current.current().as_amps().is_nan());
+    assert!(nan_target.current().as_amps().is_nan());
 }
 
 #[test]
@@ -892,8 +889,7 @@ fn refloat_pid_and_booster_traces() {
         let dt = VescSeconds::from_seconds(p.hz.recip());
         let alpha = crate::balance::ema_alpha(1.0, dt);
         for tick in 1..=p.ticks {
-            let (torques, next) = state.update_pid(&config, &input, dt, alpha);
-            state = next;
+            let torques = state.update_pid(&config, &input, dt, alpha);
             state.booster_torque =
                 input.filtered_booster_torque(&config, state.booster_torque, alpha);
             if tick == p.ticks {
@@ -931,9 +927,8 @@ fn refloat_brake_scaling_starts_outside_the_deadband_on_the_current_sample() {
                     pitch_rate: AngularVelocity::from_degrees_per_second(-direction),
                     ..base_input()
                 };
-                let target = base_state()
-                    .advance_balance_loop_elapsed(config, input, base_elapsed())
-                    .target_current;
+                let mut state = base_state();
+                let target = state.advance_balance_loop_elapsed(&config, &input, base_elapsed());
                 let scale = if f32::from(rpm) * direction < -500.0 {
                     1.0 + alpha(1.0) * (gain - 1.0)
                 } else {
@@ -1222,7 +1217,8 @@ mod proptests {
             };
 
             let erpm = ElectricalSpeed::new(Rpm::from_revolutions_per_minute(deadband_erpm));
-            let deadband_state = state.with_updated_pid_state(
+            let mut deadband_state = state;
+            deadband_state.update_pid_state(
                 &config,
                 erpm,
                 MotorTorque::ZERO,
@@ -1254,7 +1250,8 @@ mod proptests {
                 motor_erpm: erpm,
                 ..default_test_input()
             };
-            let (zero_torques, _) = state.update_pid(&config, &zero_input, elapsed, alpha_1hz);
+            let mut zero_state = state;
+            let zero_torques = zero_state.update_pid(&config, &zero_input, elapsed, alpha_1hz);
             prop_assert_eq!(
                 zero_torques
                     .angle_proportional
@@ -1290,9 +1287,12 @@ mod proptests {
                 ..default_test_input()
             };
 
-            let (torques_low, _) = state.update_pid(&config, &pos_low_input, elapsed, alpha_1hz);
-            let (torques_high, _) = state.update_pid(&config, &pos_high_input, elapsed, alpha_1hz);
-            let (torques_neg, _) = state.update_pid(&config, &neg_high_input, elapsed, alpha_1hz);
+            let mut low_state = state;
+            let torques_low = low_state.update_pid(&config, &pos_low_input, elapsed, alpha_1hz);
+            let mut high_state = state;
+            let torques_high = high_state.update_pid(&config, &pos_high_input, elapsed, alpha_1hz);
+            let mut neg_state = state;
+            let torques_neg = neg_state.update_pid(&config, &neg_high_input, elapsed, alpha_1hz);
 
             prop_assert!(
                 torques_low.angle_proportional.as_newton_meters()
@@ -1391,12 +1391,13 @@ mod proptests {
                 "mode current limit must match expected cap"
             );
 
-            let output = state.advance_balance_loop_elapsed(
-                config,
-                input,
+            let mut state = state;
+            let target = state.advance_balance_loop_elapsed(
+                &config,
+                &input,
                 VescSeconds::from_seconds(elapsed_secs),
             );
-            let target_amps = output.target_current.current().as_amps();
+            let target_amps = target.current().as_amps();
             prop_assert!(
                 target_amps.is_finite(),
                 "target current must stay finite for finite inputs: {target_amps}"

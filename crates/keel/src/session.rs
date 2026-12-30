@@ -9,7 +9,6 @@ use crate::{
 };
 use keel_core::lifecycle::{BrakeMargin, Decision, Frame, Protection, RollingLimit, Stop};
 use vescpkg_rs::MotorCurrent;
-use vescpkg_rs::PackageStartError;
 
 /// One complete callback observation shared by control, warnings and recording.
 #[derive(Clone, Copy)]
@@ -32,7 +31,9 @@ pub(crate) struct Reading {
 /// The worker owns the footpad engagement sequence.
 #[derive(Default)]
 pub struct Session {
-    pub(crate) trace: trace::Trace,
+    pub(crate) trace_frozen: bool,
+    pub(crate) trace_in_rundown: bool,
+    pub(crate) trace_actions: trace::TraceActionQueue,
     pub(crate) timing: timing::Timing,
     pub(crate) sample_handoff: SampleHandoff<Reading>,
     pub(crate) generation: u32,
@@ -56,8 +57,6 @@ pub struct Session {
     pub(crate) last_limit: Option<RollingLimit>,
     pub(crate) last_motion: Option<SystemInstant>,
     pub(crate) last_imu_trip_seq: u32,
-    pub(crate) mirror_writers: crate::channels::MirrorWriters,
-    pub(crate) trace_rx: crate::channels::TraceConsumer,
 }
 
 pub(crate) type ConfigPersistenceStatus = keel_protocol::PersistenceState;
@@ -133,20 +132,12 @@ impl Output for vescpkg_rs::FirmwareMotorOutput {
 
 impl Session {
     /// Initialize the session directly in heap payload storage without staging it on the stack.
-    #[cfg(test)]
     pub(crate) fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>
     {
-        Self::init_in_place_with_perms(crate::channels::MirrorWriters::default(), None)
-    }
-
-    /// Initialize the session directly in heap payload storage, transferring
-    /// mirror writer and trace consumer capability tokens under the cold mutex.
-    pub(crate) fn init_in_place_with_perms(
-        mirror_writers: crate::channels::MirrorWriters,
-        trace_rx: crate::channels::TraceConsumer,
-    ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(Session {
-            trace: trace::Trace::default(),
+            trace_frozen: false,
+            trace_in_rundown: false,
+            trace_actions: trace::TraceActionQueue::default(),
             timing: timing::Timing::default(),
             sample_handoff: SampleHandoff::default(),
             generation: 0,
@@ -172,16 +163,45 @@ impl Session {
             last_limit: None,
             last_motion: None,
             last_imu_trip_seq: 0,
-            mirror_writers: mirror_writers,
-            trace_rx: trace_rx,
         })
     }
 
-    pub(crate) fn attach_recorder(
-        &mut self,
-        recorder: Option<vescpkg_rs::FirmwareDataRecorderBuffer>,
-    ) -> Result<(), PackageStartError> {
-        self.trace.attach_recorder(recorder)
+    pub(crate) fn record_trace_reset(&mut self) {
+        self.trace_frozen = false;
+        self.trace_in_rundown = false;
+        self.trace_actions.push(trace::TraceAction::Reset);
+    }
+
+    pub(crate) fn record_trace_begin_rundown(&mut self, stop: keel_protocol::StopReason) {
+        if !self.trace_frozen && !self.trace_in_rundown {
+            self.trace_in_rundown = true;
+            self.trace_actions
+                .push(trace::TraceAction::BeginRundown(stop));
+        }
+    }
+
+    pub(crate) fn record_trace_close_rundown(&mut self) {
+        if self.trace_in_rundown {
+            self.trace_in_rundown = false;
+            self.trace_frozen = true;
+            self.trace_actions.push(trace::TraceAction::CloseRundown);
+        }
+    }
+
+    pub(crate) fn record_trace_freeze(&mut self, stop: Option<keel_protocol::StopReason>) {
+        if !self.trace_frozen {
+            self.trace_in_rundown = false;
+            self.trace_frozen = true;
+            self.trace_actions.push(trace::TraceAction::Freeze(stop));
+        }
+    }
+
+    pub(crate) fn arm_from_panel(&mut self, mode: ArmedMode) {
+        self.generation = self.generation.wrapping_add(1);
+        self.timing.stop = keel_protocol::TimingStopCause::None;
+        self.record_trace_reset();
+        self.control = ControlState::waiting(mode);
+        self.predicted = Current::ZERO;
     }
 
     pub(crate) const fn reading(&self) -> Option<Reading> {
@@ -216,6 +236,7 @@ impl Session {
         self.control.command().is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn mode_code(&self) -> u8 {
         self.control.mode().map_or(0, ArmedMode::mode_code)
     }
@@ -224,9 +245,26 @@ impl Session {
         self.control.mode()
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_settings(
         &mut self,
         next: settings::KeelSettings,
+    ) -> Result<(), settings::ConfigApplyError> {
+        self.apply_settings_with_revision(next, self.config_revision.wrapping_add(1))
+    }
+
+    pub(crate) fn apply_pending_settings(
+        &mut self,
+        next: settings::KeelSettings,
+        revision: u32,
+    ) -> Result<(), settings::ConfigApplyError> {
+        self.apply_settings_with_revision(next, revision)
+    }
+
+    fn apply_settings_with_revision(
+        &mut self,
+        next: settings::KeelSettings,
+        revision: u32,
     ) -> Result<(), settings::ConfigApplyError> {
         match &mut self.control {
             ControlState::Driving { .. } | ControlState::Braking { .. } => {
@@ -238,7 +276,7 @@ impl Session {
         self.settings = next;
         self.sync_config_image();
         self.generation = self.generation.wrapping_add(1);
-        self.config_revision = self.config_revision.wrapping_add(1);
+        self.config_revision = revision;
         self.eeprom_persist
             .request((self.settings, self.config_revision));
         Ok(())
@@ -325,24 +363,20 @@ impl Session {
         }
     }
     #[cfg(test)]
-    pub(crate) fn new() -> Result<Self, PackageStartError> {
-        Self::new_with(settings::KeelSettings::DEFAULT, None)
+    pub(crate) fn new() -> Self {
+        Self::new_with(settings::KeelSettings::DEFAULT)
     }
 
     #[cfg(test)]
-    fn new_with(
-        settings: settings::KeelSettings,
-        recorder: Option<vescpkg_rs::FirmwareDataRecorderBuffer>,
-    ) -> Result<Self, PackageStartError> {
+    fn new_with(settings: settings::KeelSettings) -> Self {
         let vesc_tool_config =
             config_store::VescToolConfigBytes(config_store::encode_vesc_tool_config(settings));
-        Ok(Self {
-            trace: trace::Trace::new_with_recorder(recorder)?,
+        Self {
             settings,
             vesc_tool_config,
             control: ControlState::waiting(ArmedMode::Ride),
             ..Self::default()
-        })
+        }
     }
 
     pub(crate) fn sync_config_image(&mut self) {
@@ -375,7 +409,7 @@ impl Session {
             | ControlState::Braking { mode, .. } => mode,
         };
         // The IMU callback already released the motor synchronously if output was live.
-        self.trace.freeze(Some(stop_reason_code(reason)));
+        self.record_trace_freeze(Some(stop_reason_code(reason)));
         self.reset_active_state(ControlState::ArmedIdle { mode, stage });
     }
 
@@ -394,12 +428,12 @@ impl Session {
                 mode
             }
         };
-        self.trace.freeze(Some(stop_reason_code(reason)));
+        self.record_trace_freeze(Some(stop_reason_code(reason)));
         self.reset_active_state(ControlState::ArmedIdle { mode, stage });
     }
 
     pub(super) fn reset_active_state(&mut self, next: ControlState) {
-        self.trace.close_rundown();
+        self.record_trace_close_rundown();
         self.generation = self.generation.wrapping_add(1);
         self.control = next;
         if let ControlState::ArmedIdle {
@@ -420,14 +454,21 @@ impl Session {
         self.diagnostics.margin = Ratio::ZERO;
     }
 
+    #[cfg(test)]
     pub(crate) fn stop(&mut self, motor: &impl Output) {
+        self.stop_from_panel(motor, false);
+    }
+
+    pub(crate) fn stop_from_panel(&mut self, motor: &impl Output, already_released: bool) {
         match self.control {
             ControlState::Driving { .. } | ControlState::Braking { .. } => {
-                motor.release();
-                self.trace.freeze(Some(keel_protocol::StopReason::None));
+                if !already_released {
+                    motor.release();
+                }
+                self.record_trace_freeze(Some(keel_protocol::StopReason::None));
             }
             ControlState::ArmedIdle { .. } => {
-                self.trace.freeze(Some(keel_protocol::StopReason::None));
+                self.record_trace_freeze(Some(keel_protocol::StopReason::None));
             }
             ControlState::Disarmed { .. } => {}
         }
@@ -465,8 +506,14 @@ impl Session {
     }
 
     #[cfg(test)]
-    pub(crate) fn publish(&mut self, reading: Reading, time: SystemInstant, motor: &impl Output) {
-        self.publish_at(reading, time, motor);
+    pub(crate) fn publish(
+        &mut self,
+        reading: Reading,
+        time: SystemInstant,
+        motor: &impl Output,
+        trace: &mut trace::Trace,
+    ) {
+        self.publish_at(reading, time, motor, trace);
     }
 
     #[cfg(test)]
@@ -475,8 +522,9 @@ impl Session {
         reading: Reading,
         time: SystemInstant,
         motor: &impl Output,
+        trace: &mut trace::Trace,
     ) {
-        self.publish_at_with_snapshot(reading, time, motor, self.command_snapshot());
+        self.publish_at_with_snapshot(reading, time, motor, self.command_snapshot(), trace);
     }
 
     pub(crate) fn command_snapshot(&self) -> Option<CommandSnapshot> {
@@ -508,13 +556,14 @@ impl Session {
         time: SystemInstant,
         motor: &impl Output,
         snapshot: Option<CommandSnapshot>,
+        trace: &mut trace::Trace,
     ) {
         if reading.config_generation != self.generation {
             return;
         }
         // Capture the command in force at acquisition. Release takes priority
         // over writing the terminal sample, including a one-zone contact loss.
-        let recording = !self.trace.frozen();
+        let recording = !trace.frozen();
         let previous = snapshot.map(|cmd| (cmd.time, cmd.issued));
         self.watchdog_at(time, motor);
         let target = snapshot.map_or(trace::TraceTarget::Absent, |cmd| cmd.pitch_target);
@@ -539,8 +588,10 @@ impl Session {
         if let Some(reason) = rejection {
             self.lifecycle_stop(reason, motor);
         }
+        self.trace_actions.apply_to(trace);
+        self.trace_frozen = trace.frozen();
         if recording {
-            self.trace.record_with_reference(&reading, previous, target);
+            trace.record_with_reference(&reading, previous, target);
         }
     }
 
@@ -660,8 +711,8 @@ impl Session {
                 return;
             }
             Decision::Request(current) => {
-                if active.motion == Motion::Idle && self.trace.frozen() {
-                    self.trace.reset();
+                if active.motion == Motion::Idle && self.trace_frozen {
+                    self.record_trace_reset();
                     self.last_limit = None;
                 }
                 let current = match active.authorize(current) {

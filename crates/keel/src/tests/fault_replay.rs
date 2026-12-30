@@ -8,7 +8,7 @@ fn invalid_imu_period_releases_output_through_the_registered_callback() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
 
     fw.set_clock_ticks(20);
@@ -52,7 +52,7 @@ fn motor_fault_releases_a_driving_session_through_the_registered_callback() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
 
     fw.set_clock_ticks(20);
@@ -100,7 +100,7 @@ fn eeprom_read_failure_during_real_worker_start_falls_back_without_output() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker with failed EEPROM read");
 
     fw.set_clock_ticks(20);
@@ -139,7 +139,7 @@ fn unchanged_motor_telemetry_is_replayed_by_later_imu_callbacks() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
 
     fw.set_clock_ticks(20);

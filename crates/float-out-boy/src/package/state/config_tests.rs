@@ -7,7 +7,7 @@ use super::{
     },
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::config::FloatOutBoyConfigImage;
+use crate::config::{FloatOutBoyConfig, FloatOutBoyConfigImage};
 use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyConfigTestBytes, board, collect_beeper_ticks, default_float_out_boy_config_bytes,
@@ -35,10 +35,10 @@ fn persist_deferred_config_for_test(
 }
 
 fn set_adc_thresholds_mv(state: &mut FloatOutBoyPackageState, adc1_mv: u16, adc2_mv: u16) {
-    let mut raw = *state.serialized_config.as_bytes();
+    let mut raw = state.serialized_config();
     raw[44..46].copy_from_slice(&adc1_mv.to_be_bytes());
     raw[46..48].copy_from_slice(&adc2_mv.to_be_bytes());
-    state.serialized_config.copy_from_bytes(&raw);
+    state.config.decode_from_bytes(&raw);
 }
 
 fn parked_state_for_test(
@@ -68,7 +68,7 @@ fn validate_custom_config_candidate_checks_mode_and_image_validity() {
     let expected = FloatOutBoyConfigImage::from_serialized(&valid).expect("valid default config");
     let (candidate, bms) = validate_custom_config_candidate(&valid, FloatOutBoyMode::Normal)
         .expect("normal mode accepts valid config");
-    assert_eq!(candidate, expected);
+    assert_eq!(candidate, FloatOutBoyConfig::from_image(&expected));
     assert_eq!(bms, expected.bms().monitoring_config());
 
     assert!(validate_custom_config_candidate(&valid, FloatOutBoyMode::Handtest).is_none());
@@ -88,15 +88,17 @@ fn sanitize_custom_config_candidate_clears_default_and_guards_running_disable() 
         (FloatOutBoyRunState::Disabled, true),
         (FloatOutBoyRunState::Startup, true),
     ] {
-        let mut candidate = FloatOutBoyConfigImage::defaults();
-        assert!(candidate.editor().set(
-            crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
-            true
-        ));
-        assert!(candidate.editor().set(
-            crate::config::FloatOutBoyMetadataConfig::IS_DEFAULT_FIELD,
-            true
-        ));
+        let mut candidate = FloatOutBoyConfig::defaults();
+        candidate.edit_via_wire(|editor| {
+            assert!(editor.set(
+                crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
+                true
+            ));
+            assert!(editor.set(
+                crate::config::FloatOutBoyMetadataConfig::IS_DEFAULT_FIELD,
+                true
+            ));
+        });
 
         sanitize_custom_config_candidate(&mut candidate, run_state);
 
@@ -243,6 +245,44 @@ fn parked_flash_predicate_matches_refloat_safety_gates() {
 }
 
 #[test]
+fn parked_flash_proof_is_zero_sized_and_requires_parked_idle() {
+    assert_eq!(core::mem::size_of::<super::ParkedFlashProof>(), 0);
+
+    let past = SystemInstant::from_ticks(0);
+    let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+
+    let running = parked_state_for_test(FloatOutBoyRunState::Running, past, past);
+    assert!(running.prove_parked_for_config(now, false).is_none());
+    assert!(running.prove_parked_for_backup(now, false).is_none());
+
+    let startup = parked_state_for_test(FloatOutBoyRunState::Startup, past, past);
+    assert!(startup.prove_parked_for_config(past, false).is_some());
+    assert!(startup.prove_parked_for_backup(now, false).is_none());
+
+    let ready = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+    let firmware = FirmwareTest::new();
+    firmware.set_backup_available(true);
+    let saved = ready.active_config_image();
+    let cfg_proof = ready
+        .prove_parked_for_config(now, false)
+        .expect("parked ready proves config write");
+    assert!(firmware.with_effects(|effects| {
+        super::config_storage::store_persisted_config(effects, &saved, cfg_proof)
+    }));
+    let backup_proof = ready
+        .prove_parked_for_backup(now, false)
+        .expect("parked ready proves backup write");
+    assert!(
+        firmware
+            .with_effects(|effects| super::config_storage::store_backup_when_parked(
+                effects,
+                backup_proof
+            ))
+            .is_ok()
+    );
+}
+
+#[test]
 fn deferred_config_waits_until_stopped_and_persists_the_latest_appui_snapshot() {
     let firmware = FirmwareTest::new();
     let started = SystemInstant::from_ticks(0);
@@ -265,13 +305,13 @@ fn deferred_config_waits_until_stopped_and_persists_the_latest_appui_snapshot() 
     ));
 
     for config in [first, second] {
-        state.commit_custom_config(&config, started);
+        state.commit_custom_config(&FloatOutBoyConfig::from_image(&config), started);
         assert!(!persist_deferred_config_for_test(
             &mut state, &firmware, started
         ));
         state.alert_after_configure();
     }
-    state.replace_active_config(&volatile);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&volatile));
     state.all_data_payloads = sample_all_data_payloads_with_ride_state(
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
@@ -318,7 +358,7 @@ fn running_config_save_defers_without_eeprom_writes() {
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(7.0)
     ));
-    state.replace_active_config(&config);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&config));
 
     assert!(handle_config_command(
         &firmware,
@@ -371,8 +411,8 @@ fn queued_save_survives_a_failed_write_and_a_later_volatile_edit() {
     assert_eq!(active, first);
 
     state.finish_parked_config_persistence(&active, false, now);
-    state.commit_custom_config(&latest, now);
-    state.replace_active_config(&first);
+    state.commit_custom_config(&FloatOutBoyConfig::from_image(&latest), now);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&first));
 
     let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 4);
     let queued = state
@@ -421,7 +461,7 @@ fn config_restore_supersedes_pending_deferred_save() {
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(9.0)
     ));
-    state.commit_custom_config(&dirty, now);
+    state.commit_custom_config(&FloatOutBoyConfig::from_image(&dirty), now);
 
     assert!(handle_config_command(
         &firmware,
@@ -444,7 +484,7 @@ fn failed_deferred_config_waits_for_another_ride_before_retrying() {
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(7.0)
     ));
-    state.commit_custom_config(&pending, started);
+    state.commit_custom_config(&FloatOutBoyConfig::from_image(&pending), started);
     assert!(!persist_deferred_config_for_test(
         &mut state, &firmware, started
     ));
@@ -506,7 +546,7 @@ fn restart_before_the_safe_flush_restores_the_previous_persisted_config() {
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(7.0)
     ));
-    running.commit_custom_config(&pending, started);
+    running.commit_custom_config(&FloatOutBoyConfig::from_image(&pending), started);
     assert!(!persist_deferred_config_for_test(
         &mut running,
         &firmware,
@@ -562,7 +602,7 @@ fn config_with_mahony_and_hardware_mode(
     mahony_kp: MahonyPitchGain,
     hardware_mode: u8,
 ) -> FloatOutBoyConfigImage {
-    let mut bytes = *state.serialized_config();
+    let mut bytes = state.serialized_config();
     bytes[232] = hardware_mode;
     let mut config = FloatOutBoyConfigImage::from_serialized(&bytes).expect("valid test config");
     assert!(config.editor().set(
@@ -650,12 +690,9 @@ fn refloat_1_2_1_config_signature_resets_to_cutoff_defaults() {
         state.config_load_outcome_for_test(),
         FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage
     );
-    assert_eq!(state.serialized_config, FloatOutBoyConfigImage::defaults());
+    assert_eq!(state.config, FloatOutBoyConfig::defaults());
     assert_eq!(FloatOutBoyPackageState::configured_loop_time_us(), 2_000);
-    assert_eq!(
-        &state.serialized_config.as_bytes()[..4],
-        &[0x19, 0x1a, 0x6c, 0x1b]
-    );
+    assert_eq!(&state.serialized_config()[..4], &[0x19, 0x1a, 0x6c, 0x1b]);
 }
 
 #[test]
@@ -679,7 +716,7 @@ fn main_thread_config_load_defers_configure_side_effects_like_refloat() {
 fn main_thread_configure_alerts_the_persisted_disabled_state_like_refloat() {
     let _firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut persisted = state.serialized_config;
+    let mut persisted = state.config.to_image();
     assert!(persisted.editor().set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
@@ -704,7 +741,7 @@ fn main_thread_configure_alerts_the_persisted_disabled_state_like_refloat() {
 fn main_thread_configure_leaves_normal_startup_beeper_free_for_ready_alert() {
     let _firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut persisted = state.serialized_config;
+    let mut persisted = state.config.to_image();
     assert!(persisted.editor().set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
@@ -794,12 +831,9 @@ fn firmware_imu_migration_does_not_change_package_mahony_gains() {
 
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
 
+    assert_eq!(state.config.filter().mahony_kp(), MahonyPitchGain::new(2.0));
     assert_eq!(
-        state.serialized_config.filter().mahony_kp(),
-        MahonyPitchGain::new(2.0)
-    );
-    assert_eq!(
-        state.serialized_config.filter().mahony_kp_roll(),
+        state.config.filter().mahony_kp_roll(),
         MahonyRollGain::new(1.4)
     );
     assert_firmware_imu_settings(&firmware, 0.2, 0.0, 0.1);
@@ -908,7 +942,7 @@ fn assert_restored_runtime_state(
     state: &FloatOutBoyPackageState,
     saved: &FloatOutBoyConfigImage,
 ) {
-    assert_eq!(&state.serialized_config, saved);
+    assert_eq!(state.config.to_image(), *saved);
     assert_eq!(state.idle_ticks, SystemInstant::from_ticks(0));
     assert_eq!(
         state.configured_mahony_gains_for_test().0,
@@ -932,24 +966,26 @@ fn config_save_restore_and_startup_round_trip_custom_eeprom() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.make_parked_for_test(SystemInstant::from_ticks(42));
     state.idle_ticks = SystemInstant::from_ticks(7);
-    assert!(state.serialized_config.editor().set(
-        crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
-        true
-    ));
-    assert!(state.serialized_config.editor().set(
-        crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
-        true
-    ));
-    assert!(state.serialized_config.editor().set(
-        crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
-        vescpkg_rs::AngleCurrentGain::new(15.0)
-    ));
+    state.config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
+            true
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
+            true
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
+            vescpkg_rs::AngleCurrentGain::new(15.0)
+        ));
+    });
     let saved = config_with_mahony_and_hardware_mode(
         &state,
         MahonyPitchGain::new(2.5),
         crate::leds::FloatOutBoyLedMode::External.id(),
     );
-    state.replace_active_config(&saved);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&saved));
 
     assert!(handle_config_command(
         &firmware,
@@ -982,7 +1018,7 @@ fn config_save_restore_and_startup_round_trip_custom_eeprom() {
         crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
         false
     ));
-    state.replace_active_config(&volatile);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&volatile));
     assert_eq!(
         state.configured_mahony_gains_for_test().0,
         MahonyPitchGain::new(3.0)
@@ -1006,7 +1042,7 @@ fn config_save_restore_and_startup_round_trip_custom_eeprom() {
 
     let restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
     assert_eq!(restarted.idle_ticks, SystemInstant::from_ticks(42));
-    assert_eq!(restarted.serialized_config, saved);
+    assert_eq!(restarted.config.to_image(), saved);
     assert_eq!(
         restarted.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Disabled,
@@ -1024,10 +1060,7 @@ fn startup_distinguishes_eeprom_read_failure_from_an_invalid_image() {
         read_failed.config_load_outcome_for_test(),
         FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure,
     );
-    assert_eq!(
-        read_failed.serialized_config,
-        FloatOutBoyConfigImage::defaults(),
-    );
+    assert_eq!(read_failed.config, FloatOutBoyConfig::defaults(),);
     let mut log = [0; 64];
     let len = firmware.copy_last_log(&mut log);
     assert_eq!(&log[..len], b"read fail");
@@ -1044,10 +1077,7 @@ fn startup_distinguishes_eeprom_read_failure_from_an_invalid_image() {
         invalid.config_load_outcome_for_test(),
         FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage,
     );
-    assert_eq!(
-        invalid.serialized_config,
-        FloatOutBoyConfigImage::defaults(),
-    );
+    assert_eq!(invalid.config, FloatOutBoyConfig::defaults(),);
     let mut log = [0; 64];
     let len = firmware.copy_last_log(&mut log);
     assert_eq!(&log[..len], b"invalid");
@@ -1123,7 +1153,7 @@ fn tune_defaults_resets_only_the_fields_named_by_float_out_boy() {
         FloatOutBoyAppDataCommand::TuneDefaults,
         &[],
     ));
-    let actual = state.serialized_config.as_bytes();
+    let actual = state.serialized_config();
     for range in [4..18, 24..28, 87..95, 97..99, 108..118, 119..135, 143..180] {
         assert_eq!(&actual[range.clone()], &defaults[range]);
     }
@@ -1141,21 +1171,21 @@ fn lock_restores_persisted_config_then_disables_and_saves() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     state.initialize_shared_time_epochs(SystemInstant::from_ticks(0));
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
         vescpkg_rs::AngleCurrentGain::new(15.0)
-    ));
+    )));
     let saved = config_with_mahony_and_hardware_mode(
         &state,
         MahonyPitchGain::new(2.5),
         crate::leds::FloatOutBoyLedMode::External.id(),
     );
-    state.replace_active_config(&saved);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&saved));
     assert!(handle_config_command(
         &firmware,
         &mut state,
@@ -1172,7 +1202,7 @@ fn lock_restores_persisted_config_then_disables_and_saves() {
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
         vescpkg_rs::AngleCurrentGain::new(5.0)
     ));
-    state.replace_active_config(&volatile);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&volatile));
     firmware.clear_settings_write_observations();
 
     assert!(handle_config_command(
@@ -1198,7 +1228,7 @@ fn lock_restores_persisted_config_then_disables_and_saves() {
     );
     assert!(state.take_queued_config_restore().is_none());
     assert_live_setting_write_counts(&firmware, 3);
-    assert!(state.serialized_config.metadata().disabled());
+    assert!(state.config.metadata().disabled());
     assert!(matches!(
         state.all_data_payloads.ride_state().run_state(),
         FloatOutBoyRunState::Disabled
@@ -1213,7 +1243,7 @@ fn lock_restores_persisted_config_then_disables_and_saves() {
     );
 
     let restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
-    assert!(restarted.serialized_config.metadata().disabled());
+    assert!(restarted.config.metadata().disabled());
 
     let writes_after_lock = firmware.eeprom_write_count();
     assert!(handle_config_command(
@@ -1223,10 +1253,10 @@ fn lock_restores_persisted_config_then_disables_and_saves() {
         &[0],
     ));
     assert!(firmware.eeprom_write_count() > writes_after_lock);
-    assert!(!state.serialized_config.metadata().disabled());
+    assert!(!state.config.metadata().disabled());
     assert!(state.take_queued_config_restore().is_none());
     let reloaded = FloatOutBoyPackageState::from_persisted_config(RideData::default());
-    assert!(!reloaded.serialized_config.metadata().disabled());
+    assert!(!reloaded.config.metadata().disabled());
 }
 
 #[test]
@@ -1306,7 +1336,7 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
     assert!(wrote);
     assert!(firmware.eeprom_write_count() > writes_before);
     assert!(state.take_queued_config_restore().is_none());
-    assert!(state.serialized_config.metadata().disabled());
+    assert!(state.config.metadata().disabled());
 }
 
 #[test]
@@ -1326,7 +1356,7 @@ fn cfg_restore_while_running_is_deferred_until_disengaged() {
         crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(9.0)
     ));
-    state.replace_active_config(&active);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&active));
 
     state.queue_config_restore(super::RestoreKind::Settings);
     let kind = state.take_queued_config_restore().expect("queued restore");
@@ -1385,7 +1415,7 @@ fn runtime_restore_and_lock_abort_on_read_failure_or_invalid_image() {
             crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
             Angle::from_degrees(8.5)
         ));
-        state.replace_active_config(&active);
+        state.replace_active_config(&FloatOutBoyConfig::from_image(&active));
 
         for kind in [super::RestoreKind::Settings, super::RestoreKind::Lock(true)] {
             let wrote = firmware.with_effects(|effects| {
@@ -1438,11 +1468,11 @@ fn queued_lock_is_not_overwritten_by_other_restores() {
 fn lock_is_ignored_while_running_like_float_out_boy() {
     let firmware = FirmwareTest::new();
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
         vescpkg_rs::AngleCurrentGain::new(15.0)
-    ));
-    let before = state.serialized_config;
+    )));
+    let before = state.config;
 
     assert!(handle_config_command(
         &firmware,
@@ -1451,21 +1481,21 @@ fn lock_is_ignored_while_running_like_float_out_boy() {
         &[1],
     ));
 
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
     assert_eq!(state.tick_beeper(), None);
     assert_eq!(
-        FloatOutBoyPackageState::new(RideData::default()).serialized_config,
-        FloatOutBoyConfigImage::defaults(),
+        FloatOutBoyPackageState::new(RideData::default()).config,
+        FloatOutBoyConfig::defaults(),
     );
 }
 
 #[test]
 fn disabled_config_keeps_running_until_the_ride_stops() {
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
         true
-    ));
+    )));
 
     state.apply_config_runtime_state();
     assert_eq!(
@@ -1489,7 +1519,7 @@ fn disabled_config_keeps_running_until_the_ride_stops() {
 fn lock_rejects_a_missing_disabled_flag() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let before = state.serialized_config;
+    let before = state.config;
 
     assert!(!handle_config_command(
         &firmware,
@@ -1498,7 +1528,7 @@ fn lock_rejects_a_missing_disabled_flag() {
         &[],
     ));
 
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 }
 
 #[test]
@@ -1737,7 +1767,7 @@ fn store_serialized_config_rejects_short_payload_like_float_out_boy() {
     // `third_party/float-out-boy/src/main.c:2360-2368`.
     assert_eq!(
         state.serialized_config(),
-        default_float_out_boy_config_bytes().as_ref()
+        default_float_out_boy_config_bytes()
     );
 }
 
@@ -1753,7 +1783,7 @@ fn store_serialized_config_rejects_bad_signature_like_float_out_boy() {
     // `third_party/float-out-boy/src/conf/confparser.c:187-190`.
     assert_eq!(
         state.serialized_config(),
-        default_float_out_boy_config_bytes().as_ref()
+        default_float_out_boy_config_bytes()
     );
 }
 
@@ -1768,7 +1798,7 @@ fn store_serialized_config_rejects_special_modes_like_float_out_boy() {
     // `third_party/float-out-boy/src/main.c:2362-2365`.
     assert_eq!(
         state.serialized_config(),
-        default_float_out_boy_config_bytes().as_ref()
+        default_float_out_boy_config_bytes()
     );
 }
 
@@ -1824,11 +1854,11 @@ fn config_write_acknowledgement_wins_over_the_following_configure_alert_like_ref
         ),
     ] {
         let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
-        let mut active_config = state.serialized_config;
-        assert!(active_config.editor().set(
+        let mut active_config = state.config;
+        assert!(active_config.edit_via_wire(|editor| editor.set(
             crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
             old_beeper_enabled
-        ),);
+        )));
         state.replace_active_config(&active_config);
         let mut bytes = default_float_out_boy_config_bytes();
         bytes.edit_float_out_boy_config(|config| {
@@ -1860,7 +1890,7 @@ fn failed_config_write_still_applies_valid_custom_config_like_refloat() {
     let address = vescpkg_rs::EepromWordOffset::from_index(0);
     firmware.fail_eeprom_write(address);
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
-    let original = state.serialized_config;
+    let original = state.config;
     let mut bytes = default_float_out_boy_config_bytes();
     bytes.edit_float_out_boy_config(|config| {
         assert!(config.set(
@@ -1875,8 +1905,8 @@ fn failed_config_write_still_applies_valid_custom_config_like_refloat() {
 
     assert!(state.store_serialized_config(&bytes));
 
-    assert_ne!(state.serialized_config, original);
-    assert!(state.serialized_config.metadata().disabled());
+    assert_ne!(state.config, original);
+    assert!(state.config.metadata().disabled());
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Disabled,
@@ -1912,10 +1942,7 @@ fn interrupted_config_write_cannot_boot_a_mixed_image() {
     assert!(state.store_serialized_config(&new));
 
     let restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
-    assert_eq!(
-        restarted.serialized_config,
-        FloatOutBoyConfigImage::defaults(),
-    );
+    assert_eq!(restarted.config, FloatOutBoyConfig::defaults(),);
 }
 
 fn assert_interrupted_config_write_fails_safe(successful_writes: usize) {
@@ -1929,7 +1956,7 @@ fn assert_interrupted_config_write_fails_safe(successful_writes: usize) {
         ));
     });
     assert!(state.store_serialized_config(&old));
-    let old = state.serialized_config;
+    let old = state.config;
 
     firmware.fail_eeprom_write_after(successful_writes);
     let mut new = default_float_out_boy_config_bytes();
@@ -1945,17 +1972,10 @@ fn assert_interrupted_config_write_fails_safe(successful_writes: usize) {
     let expected = if successful_writes == 0 {
         old
     } else {
-        FloatOutBoyConfigImage::defaults()
+        FloatOutBoyConfig::defaults()
     };
-    assert_eq!(restarted.serialized_config, expected);
-    assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
-        5.0
-    );
+    assert_eq!(restarted.config, expected);
+    assert_f32_eq!(state.config.balance().kp().effective_amps_per_degree(), 5.0);
 }
 
 #[test]
@@ -1984,23 +2004,17 @@ fn store_serialized_config_persists_for_restart_like_float_out_boy_set_cfg() {
             .with_effects(|effects| effects.eeprom().read_bytes(&mut persisted))
             .is_ok()
     );
-    assert_eq!(
-        &persisted[..state.serialized_config.as_bytes().len()],
-        state.serialized_config.as_bytes(),
-    );
+    let active_bytes = state.serialized_config();
+    assert_eq!(&persisted[..active_bytes.len()], &active_bytes,);
     assert!(
-        persisted[state.serialized_config.as_bytes().len()..]
+        persisted[active_bytes.len()..]
             .iter()
             .all(|byte| *byte == 0)
     );
 
     let restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
     assert_f32_eq!(
-        restarted
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
+        restarted.config.balance().kp().effective_amps_per_degree(),
         15.0,
     );
 }
@@ -2055,7 +2069,7 @@ fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_bot
     let mut owner = super::FloatOutBoyInternalLedOwner::new();
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
-    state.serialized_config = editable_config_from_bytes(&bytes);
+    state.config = FloatOutBoyConfig::from_image(&editable_config_from_bytes(&bytes));
 
     state.configure_loaded_config_on_main_thread();
 

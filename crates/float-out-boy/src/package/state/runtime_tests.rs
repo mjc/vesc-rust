@@ -261,10 +261,10 @@ fn disabled_config_applies_when_imu_timeout_stops_running() {
     let imu = telemetry.imu();
     let motor = telemetry.motor();
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
@@ -697,10 +697,10 @@ fn stale_duty_warning_does_not_cancel_current_footpad_warning() {
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
     enable_beeper(&mut state);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::DUTY_BEEP_ENABLED_FIELD,
         true,
-    ));
+    )));
     super::super::test_support::tick(&mut state, &telemetry, now.as_ticks());
     assert_eq!(
         state.all_data_payloads().beep_reason(),
@@ -1348,10 +1348,10 @@ fn enable_bms(state: &mut FloatOutBoyPackageState) {
 }
 
 fn enable_beeper(state: &mut FloatOutBoyPackageState) {
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
 }
 
@@ -2192,10 +2192,10 @@ fn bms_connection_fault_uses_high_voltage_angle_and_error_pushback_like_float_ou
         InputVoltage::new(Voltage::from_volts(72.0)),
     );
     enable_bms(&mut state);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::HIGH_VOLTAGE_PUSHBACK_SPEED_FIELD,
         AngularVelocity::from_degrees_per_second(2.0)
-    ));
+    )));
     enable_beeper(&mut state);
     record_bms_sample(
         &mut state,
@@ -2258,10 +2258,10 @@ fn bms_temperature_faults_use_low_voltage_angle_and_source_reason_order() {
             InputVoltage::new(Voltage::from_volts(72.0)),
         );
         enable_bms(&mut state);
-        assert!(state.serialized_config.editor().set(
+        assert!(state.config.edit_via_wire(|editor| editor.set(
             crate::config::FloatOutBoyConfigImage::HIGH_VOLTAGE_PUSHBACK_SPEED_FIELD,
             AngularVelocity::from_degrees_per_second(2.0)
-        ));
+        )));
         enable_beeper(&mut state);
         record_bms_sample(
             &mut state,
@@ -2372,10 +2372,10 @@ fn ready_bms_connection_alert_uses_strict_fifteen_second_timer_like_float_out_bo
 fn ready_bms_connection_alert_schedules_four_short_beeps_like_float_out_boy() {
     let (telemetry, mut state) = ready_bms_fixture();
     enable_bms(&mut state);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
     record_bms_sample(
         &mut state,
@@ -2764,7 +2764,7 @@ fn refloat_voltage_pushback_follows_configured_rate_and_stops_at_target() {
                     FloatOutBoySetpointAdjustment::None,
                     InputVoltage::new(Voltage::from_volts(volts)),
                 );
-                let mut bytes = *state.serialized_config();
+                let mut bytes = state.serialized_config();
                 bytes[offset..offset + 2].copy_from_slice(&hundredths.to_be_bytes());
                 assert!(state.store_serialized_config(&bytes));
                 let step = f32::from(hundredths) / 100.0 / 500.0;
@@ -2830,7 +2830,7 @@ fn disabled_cell_temperatures_preserve_bms_voltage_faults_across_restart() {
     config[281] = 0; // A user-written configuration clears the defaults flag.
     assert!(state.store_serialized_config(&config));
     let mut restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
-    assert_eq!(restarted.serialized_config(), &config);
+    assert_eq!(restarted.serialized_config(), config);
     record_bms_sample(
         &mut restarted,
         Voltage::from_volts(2.5),

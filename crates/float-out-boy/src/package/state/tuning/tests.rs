@@ -2,14 +2,14 @@ use super::{
     FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET,
     edit_booster_tune, edit_full_res_runtime_tune,
 };
-use crate::config::FloatOutBoyConfigImage;
+use crate::config::FloatOutBoyConfig;
 use vescpkg_rs::{Angle, Current, MotorCurrent};
 
 #[test]
 fn booster_tune_decodes_both_nibble_endpoints() {
-    let mut config = FloatOutBoyConfigImage::defaults();
+    let mut config = FloatOutBoyConfig::defaults();
     for (byte, degrees, amps) in [(0, 5.0, 0.0), (255, 20.0, 38.0)] {
-        assert!(edit_booster_tune(&mut config.editor(), &[byte; 4]));
+        assert!(edit_booster_tune(&mut config, &[byte; 4]));
         let balance = config.balance();
         assert_eq!(balance.booster_angle(), Angle::from_degrees(degrees));
         assert_eq!(
@@ -39,8 +39,8 @@ fn full_res_runtime_tune_applies_and_clamps_values() {
     words[18] = 0; // Turn tilt boost end: min 100.
     words[19] = 0; // Yaw aggregate: min 50.
     let payload = full_res_payload(words);
-    let mut config = FloatOutBoyConfigImage::defaults();
-    edit_full_res_runtime_tune(&mut config.editor(), &payload);
+    let mut config = FloatOutBoyConfig::defaults();
+    edit_full_res_runtime_tune(&mut config, &payload);
     let balance = config.balance();
     assert_f32_eq!(balance.kp().effective_amps_per_degree(), 60.0);
     assert_f32_eq!(
@@ -71,8 +71,8 @@ fn full_res_tune_decodes_signed_big_endian_turn_tilt_before_clamping() {
     ] {
         let mut words = [0; 34];
         words[14] = u16::from_be_bytes(raw.to_be_bytes());
-        let mut config = FloatOutBoyConfigImage::defaults();
-        edit_full_res_runtime_tune(&mut config.editor(), &full_res_payload(words));
+        let mut config = FloatOutBoyConfig::defaults();
+        edit_full_res_runtime_tune(&mut config, &full_res_payload(words));
         assert_f32_eq!(config.balance().turn_tilt_strength().value(), expected);
     }
 }
@@ -81,9 +81,9 @@ fn full_res_tune_decodes_signed_big_endian_turn_tilt_before_clamping() {
 fn full_res_runtime_tune_ignores_incomplete_override_block() {
     let mut payload = vec![0; FULL_RES_RUNTIME_TUNE_LEN - 1];
     payload[FULL_RES_RUNTIME_TUNE_OFFSET..].fill(0xff);
-    let mut config = FloatOutBoyConfigImage::defaults();
-    edit_full_res_runtime_tune(&mut config.editor(), &payload);
-    assert_eq!(config, FloatOutBoyConfigImage::defaults());
+    let mut config = FloatOutBoyConfig::defaults();
+    edit_full_res_runtime_tune(&mut config, &payload);
+    assert_eq!(config.to_image(), FloatOutBoyConfig::defaults().to_image());
 }
 
 #[test]
@@ -107,12 +107,12 @@ fn tune_commands_are_rejected_in_flywheel_and_handtest_modes() {
     for mode in [FloatOutBoyMode::Flywheel, FloatOutBoyMode::Handtest] {
         for &(command, payload) in commands {
             let mut state = board(FloatOutBoyRunState::Ready, mode);
-            let before = state.serialized_config;
+            let before = state.config;
             assert!(
                 !state.apply_tune_config(command, payload, SystemInstant::from_ticks(1)),
                 "command {command:?} must be rejected in mode {mode:?}"
             );
-            assert_eq!(state.serialized_config, before);
+            assert_eq!(state.config, before);
         }
     }
 }
@@ -126,14 +126,14 @@ fn tune_defaults_is_rejected_while_running() {
     use vescpkg_rs::{AngleCurrentGain, SystemInstant};
 
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         FloatOutBoyBalanceConfig::KP_FIELD,
         AngleCurrentGain::new(12.0)
-    ));
-    let before = state.serialized_config;
+    )));
+    let before = state.config;
 
     assert!(!state.apply_tune_config(TuneCommand::Defaults, &[], SystemInstant::from_ticks(1)));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 }
 
 #[test]
@@ -145,11 +145,11 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
 
     // Coarse RtTune with kp2 nibble == 0.
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    let before = state.serialized_config;
+    let before = state.config;
     let mut coarse = [0_u8; 16];
     coarse[0] = 0x02;
     assert!(!state.apply_tune_config(TuneCommand::Runtime, &coarse, SystemInstant::from_ticks(1)));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 
     // Full-res RtTune with kp == 0.
     let mut words = [100_u16; 34];
@@ -159,7 +159,7 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
         &full_res_payload(words),
         SystemInstant::from_ticks(1),
     ));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 
     // Full-res RtTune with kp2 == 0.
     let mut words = [100_u16; 34];
@@ -169,7 +169,7 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
         &full_res_payload(words),
         SystemInstant::from_ticks(1),
     ));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 
     // Full-res RtTune with valid non-zero kp and kp2 succeeds even with zero coarse prefix.
     let mut words = [100_u16; 34];
@@ -181,19 +181,11 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
         SystemInstant::from_ticks(1),
     ));
     assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
+        state.config.balance().kp().effective_amps_per_degree(),
         20.0
     );
     assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp2()
-            .as_amps_per_degree_per_second(),
+        state.config.balance().kp2().as_amps_per_degree_per_second(),
         0.5
     );
 }

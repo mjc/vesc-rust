@@ -97,6 +97,12 @@ pub trait CustomConfigHandler<S: Send + Sync + 'static>: 'static {
 
     /// Store the serialized config bytes firmware provided.
     ///
+    /// Custom-config writes run in the firmware comm callback, so handlers must
+    /// stage lock-free updates (for example, via [`crate::sync::ConfigMailbox`])
+    /// and cannot perform slow blocking flash/EEPROM/NVM I/O. The
+    /// [`crate::sync::NoSlowIo`] token enforces this statically while still
+    /// permitting non-blocking [`crate::sync::PackageMutex`] critical sections.
+    ///
     /// # Errors
     ///
     /// Returns the package-specific error when the configuration is rejected.
@@ -104,7 +110,7 @@ pub trait CustomConfigHandler<S: Send + Sync + 'static>: 'static {
         shared: &S,
         bytes: &[u8],
         fw: &crate::Firmware,
-        io: &mut crate::FirmwareEffects,
+        lock: &mut crate::sync::NoSlowIo,
     ) -> Result<(), Self::Error>;
 
     /// Return the config XML bytes.
@@ -133,7 +139,7 @@ impl<S: Send + Sync + 'static> CustomConfigHandler<S> for () {
         _: &S,
         _: &[u8],
         _: &crate::Firmware,
-        _: &mut crate::FirmwareEffects,
+        _: &mut crate::sync::NoSlowIo,
     ) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -215,9 +221,11 @@ pub unsafe fn dispatch_custom_config_set_for_package<P: crate::VescPackage>(
             None
         };
         let fw = crate::Firmware::from_gpio_leases(leases);
-        let mut io = crate::FirmwareEffects::new_with_gpio_leases(leases);
-        <P::CustomConfig as CustomConfigHandler<P::Shared>>::set_config(shared, bytes, &fw, &mut io)
-            .is_ok()
+        let mut lock = crate::sync::NoSlowIo::new();
+        <P::CustomConfig as CustomConfigHandler<P::Shared>>::set_config(
+            shared, bytes, &fw, &mut lock,
+        )
+        .is_ok()
     })
     .unwrap_or(false)
 }

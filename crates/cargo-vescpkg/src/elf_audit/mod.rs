@@ -90,6 +90,8 @@ pub(crate) struct AuditOptions {
     pub(crate) audit_builtins: bool,
     pub(crate) strict_writable_and_got: bool,
     pub(crate) deny_panic: bool,
+    pub(crate) deny_double_soft_float: bool,
+    pub(crate) deny_alloc: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,12 @@ pub(crate) fn audit_elf_bytes(bytes: &[u8], options: AuditOptions) -> Result<(),
     validate_loader_entrypoints(&image)?;
     if options.deny_panic {
         symbols::validate_no_panic_symbols(&image)?;
+    }
+    if options.deny_double_soft_float {
+        symbols::validate_no_double_soft_float_symbols(&image)?;
+    }
+    if options.deny_alloc {
+        symbols::validate_no_alloc_symbols(&image)?;
     }
     if options.audit_builtins {
         validate_builtin_symbols(&image)?;

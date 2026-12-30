@@ -34,6 +34,7 @@ pub(crate) enum ConfigParseError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigApplyError {
     Driving,
+    #[cfg(test)]
     Parse(ConfigParseError),
 }
 

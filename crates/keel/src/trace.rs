@@ -2,13 +2,14 @@
 //! on BLE. Only frozen, disarmed captures can be paged out, oldest row first.
 use super::wire::{TraceRow, TraceSummaryReply};
 use super::{Current, PackageStartError, Reading, SystemInstant};
-use alloc::vec::Vec;
 use keel_core::lifecycle::RollingLimit;
 use keel_protocol::{TraceResumeReply, TraceTargetsReply};
 use vesc_protocol::buffer::{
     saturating_round_f32_to_i16 as quantize_nearest, saturating_trunc_f32_to_i16 as quantize,
 };
-use vescpkg_rs::{Angle, FirmwareDataRecorderBuffer, FixedRecordRing, FixedRecordStorage};
+use vescpkg_rs::{
+    Angle, FirmwareByteBuffer, FirmwareDataRecorderBuffer, FixedRecordRing, FixedRecordStorage,
+};
 
 const CAPACITY: usize = (448 * 24) / ROW_BYTES;
 const RUNDOWN_DENSE_SAMPLES: usize = 12;
@@ -73,7 +74,7 @@ pub(crate) fn encode_row(
 }
 
 enum Storage {
-    Heap(Vec<u8>),
+    Heap(FirmwareByteBuffer),
     Recorder(FirmwareDataRecorderBuffer),
 }
 
@@ -91,9 +92,11 @@ impl FixedRecordStorage for Storage {
         match self {
             Self::Heap(bytes) => offset
                 .checked_add(row.len())
-                .and_then(|end| bytes.get_mut(offset..end))
+                .and_then(|end| bytes.as_mut_slice().get_mut(offset..end))
                 .is_some_and(|target| {
-                    target.copy_from_slice(row);
+                    for (dst, src) in target.iter_mut().zip(row) {
+                        *dst = *src;
+                    }
                     true
                 }),
             Self::Recorder(buffer) => buffer.write(offset, row),
@@ -104,9 +107,11 @@ impl FixedRecordStorage for Storage {
         match self {
             Self::Heap(bytes) => offset
                 .checked_add(row.len())
-                .and_then(|end| bytes.get(offset..end))
+                .and_then(|end| bytes.as_slice().get(offset..end))
                 .is_some_and(|source| {
-                    row.copy_from_slice(source);
+                    for (dst, src) in row.iter_mut().zip(source) {
+                        *dst = *src;
+                    }
                     true
                 }),
             Self::Recorder(buffer) => buffer.read(offset, row),
@@ -166,6 +171,80 @@ pub(crate) const fn limit_reason(reason: RollingLimit) -> keel_protocol::StopRea
         RollingLimit::HandtestCurrent => keel_protocol::StopReason::HandtestCurrent,
         RollingLimit::BrakeAuthority => keel_protocol::StopReason::BrakeAuthority,
         RollingLimit::Bms => keel_protocol::StopReason::Bms,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TraceAction {
+    Reset,
+    BeginRundown(keel_protocol::StopReason),
+    CloseRundown,
+    Freeze(Option<keel_protocol::StopReason>),
+}
+
+const TRACE_ACTION_QUEUE_CAPACITY: usize = 8;
+
+/// Fixed-capacity queue of trace state transitions emitted by `Session` and
+/// applied to the cold `PackageMutex<TraceDomain>` (or test `Trace`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TraceActionQueue {
+    actions: [Option<TraceAction>; TRACE_ACTION_QUEUE_CAPACITY],
+    len: usize,
+}
+
+impl Default for TraceActionQueue {
+    fn default() -> Self {
+        Self {
+            actions: [None; TRACE_ACTION_QUEUE_CAPACITY],
+            len: 0,
+        }
+    }
+}
+
+impl TraceActionQueue {
+    pub(crate) fn push(&mut self, action: TraceAction) {
+        if matches!(action, TraceAction::Reset) {
+            self.actions = [None; TRACE_ACTION_QUEUE_CAPACITY];
+            if let Some(slot) = self.actions.first_mut() {
+                *slot = Some(action);
+                self.len = 1;
+            }
+            return;
+        }
+        if let Some(slot) = self.actions.get_mut(self.len) {
+            *slot = Some(action);
+            self.len = self.len.saturating_add(1);
+        } else if let Some(last) = self.actions.last_mut() {
+            *last = Some(action);
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn take(&mut self) -> ([Option<TraceAction>; TRACE_ACTION_QUEUE_CAPACITY], usize) {
+        let out = (self.actions, self.len);
+        self.actions = [None; TRACE_ACTION_QUEUE_CAPACITY];
+        self.len = 0;
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_to(&mut self, trace: &mut Trace) {
+        let (actions, len) = self.take();
+        for action in actions.into_iter().take(len).flatten() {
+            apply_action(trace, action);
+        }
+    }
+}
+
+pub(crate) fn apply_action(trace: &mut Trace, action: TraceAction) {
+    match action {
+        TraceAction::Reset => trace.reset(),
+        TraceAction::BeginRundown(stop) => trace.begin_rundown(stop),
+        TraceAction::CloseRundown => trace.close_rundown(),
+        TraceAction::Freeze(stop) => trace.freeze(stop),
     }
 }
 
@@ -246,10 +325,8 @@ impl Trace {
             other => {
                 drop(other);
                 let storage_bytes = CAPACITY.saturating_mul(ROW_BYTES);
-                let mut rows = Vec::new();
-                rows.try_reserve_exact(storage_bytes)
-                    .map_err(|_| PackageStartError::AllocationFailed)?;
-                rows.resize(storage_bytes, 0);
+                let rows = FirmwareByteBuffer::try_new_zeroed(storage_bytes)
+                    .ok_or(PackageStartError::AllocationFailed)?;
                 self.records = Some(FixedRecordRing::new(Storage::Heap(rows)));
             }
         }

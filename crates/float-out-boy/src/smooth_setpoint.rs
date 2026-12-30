@@ -106,6 +106,18 @@ pub(crate) struct SmoothSetpoint {
 }
 
 impl SmoothSetpoint {
+    pub(crate) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(SmoothSetpoint {
+            zeroed {
+                on_speed_up: vescpkg_rs::pin_init::zeroed(),
+                off_speed_up: vescpkg_rs::pin_init::zeroed(),
+                on_speed_down: vescpkg_rs::pin_init::zeroed(),
+                off_speed_down: vescpkg_rs::pin_init::zeroed(),
+            },
+            slew: vescpkg_rs::pin_init::zeroed(),
+        })
+    }
+
     pub(crate) fn configure(&mut self, config: SmoothSetpointConfig, frequency: SampleRate) {
         self.on_speed_up = config.on_speed_up;
         self.off_speed_up = config.off_speed_up;
@@ -122,10 +134,12 @@ impl SmoothSetpoint {
         );
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn reset(&mut self) {
         self.slew.reset();
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn update(
         &mut self,
         target: Angle,
@@ -152,6 +166,7 @@ impl SmoothSetpoint {
         }
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn wind_down(&mut self) {
         self.slew.wind_down(FilteredSlewMultiplier::ONE);
     }

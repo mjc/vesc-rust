@@ -286,6 +286,18 @@ impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
         _fw: &Firmware,
         _lock: &mut NoSlowIo,
     ) -> usize {
+        let pending_written = shared.pending_config.with_unapplied(|_seq, pending| {
+            out.get_mut(..VESC_TOOL_CONFIG_LEN)
+                .map_or(0, |destination| {
+                    for (dst, &src) in destination.iter_mut().zip(&pending.vesc_tool_config) {
+                        *dst = src;
+                    }
+                    VESC_TOOL_CONFIG_LEN
+                })
+        });
+        if let Some(len) = pending_written {
+            return len;
+        }
         shared
             .config_snapshot
             .read_with(|snapshot| {
@@ -305,15 +317,36 @@ impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
         shared: &super::KeelShared,
         bytes: &[u8],
         _fw: &Firmware,
-        io: &mut FirmwareEffects,
+        _lock: &mut NoSlowIo,
     ) -> Result<(), Self::Error> {
         let config: &[u8; VESC_TOOL_CONFIG_LEN] = bytes.try_into().map_err(|_| ())?;
         let settings = decode_vesc_tool_config(config).map_err(|_| ())?;
-        shared.with_session(io, |state| {
-            state.apply_settings(settings).map_err(|_| ())?;
-            shared.sync_mirrors(state);
-            Ok(())
-        })
+        let result = shared.pending_config.stage_with(|slot| {
+            if shared.panel_access_busy.is_set() {
+                return (false, Err(()));
+            }
+            let base_revision = slot.as_ref().map_or_else(
+                || {
+                    shared
+                        .telemetry_snapshot
+                        .read()
+                        .map_or(0, |t| t.config_revision)
+                },
+                |pending| pending.revision,
+            );
+            *slot = Some(super::channels::PendingConfigSnapshot {
+                revision: base_revision.wrapping_add(1),
+                settings: super::channels::SettingsSnapshot::from_settings(settings),
+                vesc_tool_config: *config,
+            });
+            (true, Ok(()))
+        });
+        if result.is_ok()
+            && let Some(sem) = &shared.imu_signal
+        {
+            sem.signal();
+        }
+        result
     }
 
     fn config_xml() -> ConfigXml<'static> {

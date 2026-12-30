@@ -66,6 +66,31 @@ impl<const LEN: usize> CustomConfigImage<LEN> {
         Self(bytes)
     }
 
+    /// Borrow raw custom-config bytes as a [`CustomConfigImage`] without copying.
+    #[must_use]
+    pub const fn from_bytes_ref(bytes: &[u8; LEN]) -> &Self {
+        // SAFETY: `CustomConfigImage<LEN>` is `#[repr(transparent)]` over `[u8; LEN]`.
+        unsafe { &*core::ptr::from_ref(bytes).cast::<Self>() }
+    }
+
+    /// Initialize a [`CustomConfigImage`] directly in place from static bytes
+    /// without staging `[u8; LEN]` on the stack.
+    #[must_use]
+    pub fn init_from_bytes(
+        bytes: &'static [u8; LEN],
+    ) -> impl crate::pin_init::Init<Self, core::convert::Infallible> {
+        crate::pin_init::init_from_closure(move |mut slot: crate::pin_init::PinUninit<'_, Self>| {
+            let dst = slot.get_mut().as_mut_ptr().cast::<u8>();
+            // SAFETY: `dst` points to exclusively owned, uninitialized storage
+            // for `LEN` bytes (`#[repr(transparent)]` over `[u8; LEN]`), `bytes`
+            // is valid for `LEN` bytes, and the regions do not overlap.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, LEN);
+                Ok(slot.init_ok())
+            }
+        })
+    }
+
     /// Parse bytes with the generated 32-bit config signature.
     #[must_use]
     pub fn from_serialized(bytes: &[u8], signature: [u8; 4]) -> Option<Self> {

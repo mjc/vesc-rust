@@ -11,6 +11,7 @@ name = "Keel"
 version = "0.1.0"
 audit-builtins = true
 deny-panic = true
+deny-alloc = true
 
 [lints]
 workspace = true
@@ -24,7 +25,7 @@ keel-protocol = { path = "../keel-protocol" }
 refloat-protocol = { path = "../refloat-protocol" }
 vesc-math = { path = "../vesc-math", default-features = false }
 vesc-protocol = { path = "../vesc-protocol" }
-vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "in-place-init", "macros", "math", "panic-never"] }
+vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["macros", "math", "panic-never"] }
 
 [build-dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -35,7 +36,7 @@ vescpkg-build-support = { path = "../vescpkg-build-support" }
 keel-core = { path = "../keel-core", features = ["host-replay"] }
 keel-sim = { path = "../keel-sim" }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "in-place-init", "macros", "math", "panic-never", "test-support"] }
+vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["macros", "math", "panic-never", "test-support"] }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true

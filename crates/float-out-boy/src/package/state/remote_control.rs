@@ -1,4 +1,4 @@
-use crate::config::FloatOutBoyConfigImage;
+use crate::config::FloatOutBoyConfig;
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant};
 use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
 use vescpkg_rs::TickDuration;
@@ -189,6 +189,18 @@ pub(in crate::package) fn request_ready_current(
 }
 
 impl RemoteControlState {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(RemoteControlState {
+            zeroed {
+                input: vescpkg_rs::pin_init::zeroed(),
+                move_integral: vescpkg_rs::pin_init::zeroed(),
+            },
+            tilt_setpoint: SmoothSetpoint::default(),
+            ownership: RemoteInputOwnership::default(),
+            move_target: None,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn set_input(&mut self, input: SignedRatio) {
         self.input = input;
@@ -239,7 +251,7 @@ impl RemoteControlState {
         raw_input: Option<SignedRatio>,
         now: SystemInstant,
         disengage_epoch: SystemInstant,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
     ) {
         let deadband = config.input_tilt_deadband();
         let inverted = config.input_tilt_inverted();
@@ -295,7 +307,6 @@ impl RemoteControlState {
         self.input = SignedRatio::clamped(if inverted { -normalized } else { normalized });
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn configure_input_tilt(
         &mut self,
         filter_time_constant: VescSeconds,

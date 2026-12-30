@@ -320,6 +320,7 @@ impl Reading {
         fw: Firmware,
         imu: &ImuReadSample,
         acquired: super::SystemInstant,
+        footpad_pins: Option<&(vescpkg_rs::OwnedAnalogPin, vescpkg_rs::OwnedAnalogPin)>,
     ) -> CapturedReading {
         let imu_state = fw.imu();
         let readiness = imu_state.readiness();
@@ -335,9 +336,11 @@ impl Reading {
         let duty = telemetry.duty_cycle().ratio();
         let dc_calibration_ready = fw.motor().dc_calibration_done();
         let output_disabled = fw.inputs().output_disabled().unwrap_or(false);
-        let gpio = fw.gpio();
-        let adc_typed =
-            [AnalogPin::ADC1, AnalogPin::ADC2].map(|pin| gpio.sample_analog(pin).ok().flatten());
+        let adc_typed = if let Some((left, right)) = footpad_pins {
+            [left.read(), right.read()]
+        } else {
+            [None, None]
+        };
         let adc = adc_typed.map(|voltage| voltage.map_or(Voltage::ZERO, AdcVoltage::voltage));
         let q = imu_state.orientation().quaternion();
         let q = [
@@ -612,13 +615,32 @@ fn refresh_control_view(sample_state: &mut Sample, shared: &KeelShared) {
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
+fn acquire_footpad_adcs(
+    footpad_pins: &mut Option<(vescpkg_rs::OwnedAnalogPin, vescpkg_rs::OwnedAnalogPin)>,
+    gpio: vescpkg_rs::Gpio,
+) {
+    let Ok(left) = gpio.into_analog(AnalogPin::ADC1) else {
+        return;
+    };
+    let Ok(right) = gpio.into_analog(AnalogPin::ADC2) else {
+        return;
+    };
+    *footpad_pins = Some((left, right));
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn capture_into(
     sample_state: &mut Sample,
     fw: Firmware,
     sample: &ImuReadSample,
     acquired: super::SystemInstant,
 ) {
-    sample_state.captured_cache = Some(Reading::capture(fw, sample, acquired));
+    sample_state.captured_cache = Some(Reading::capture(
+        fw,
+        sample,
+        acquired,
+        sample_state.adcs.as_ref(),
+    ));
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -745,6 +767,9 @@ impl ImuReadHandler<KeelShared> for Sample {
         let start = fw.clock().high_res_now();
         let acquired = fw.clock().now();
         refresh_control_view(self, shared);
+        if self.adcs.is_none() {
+            acquire_footpad_adcs(&mut self.adcs, fw.gpio());
+        }
         capture_into(self, *fw, &sample, acquired);
         assess_into(self);
         let now = fw.clock().now();

@@ -185,6 +185,8 @@ pub(super) fn run_elf_audit(args: &ElfAuditArgs) -> ExitCode {
                 audit_builtins: !args.no_builtins,
                 strict_writable_and_got: true,
                 deny_panic: args.deny_panic,
+                deny_double_soft_float: true,
+                deny_alloc: false,
             },
         )
         .map(|()| path.clone())

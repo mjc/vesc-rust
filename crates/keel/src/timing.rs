@@ -126,28 +126,66 @@ impl Timing {
         self.superseded = self.superseded.saturating_add(u32::from(superseded));
     }
 
-    pub fn encode(&self, count: u32, armed: bool) -> [u8; 64] {
-        TimingReply {
-            armed,
+    pub fn snapshot(&self) -> crate::channels::WorkerTimingSnapshot {
+        crate::channels::WorkerTimingSnapshot {
             stop: self.stop.id(),
-            count,
-            max_callback_gap_ticks: self.max_callback_gap.as_ticks(),
-            max_period_error_us: self.max_period_error_us,
-            period_errors: self.period_errors,
-            max_wait_ticks: self.max_wait.as_ticks(),
-            max_age_ticks: self.max_age.as_ticks(),
+            max_wait: self.max_wait,
+            max_age: self.max_age,
             late: self.late,
             skipped: self.skipped,
             superseded: self.superseded,
-            max_worker_gap_ticks: self.max_worker_gap.as_ticks(),
+            max_worker_gap: self.max_worker_gap,
             worker_gaps: self.worker_gaps,
-            callback_gaps: self.callback_gaps,
-            min_callback_gap_ticks: self
-                .min_callback_gap
-                .unwrap_or(TickDuration::ZERO)
-                .as_ticks(),
-            max_sensor_period_us: self.max_sensor_period_us,
         }
-        .to_wire_bytes()
     }
+
+    #[cfg(test)]
+    pub fn encode(&self, count: u32, armed: bool) -> [u8; 64] {
+        encode_reply(
+            self.snapshot(),
+            crate::channels::ImuTimingSnapshot {
+                max_callback: self.max_callback,
+                max_callback_gap: self.max_callback_gap,
+                max_period_error_us: self.max_period_error_us,
+                period_errors: self.period_errors,
+                callback_gaps: self.callback_gaps,
+                has_min_callback_gap: self.min_callback_gap.is_some(),
+                min_callback_gap: self.min_callback_gap.unwrap_or(TickDuration::ZERO),
+                max_sensor_period_us: self.max_sensor_period_us,
+            },
+            count,
+            armed,
+        )
+    }
+}
+
+pub(crate) fn encode_reply(
+    worker: crate::channels::WorkerTimingSnapshot,
+    cb: crate::channels::ImuTimingSnapshot,
+    count: u32,
+    armed: bool,
+) -> [u8; 64] {
+    TimingReply {
+        armed,
+        stop: worker.stop,
+        count,
+        max_callback_gap_ticks: cb.max_callback_gap.as_ticks(),
+        max_period_error_us: cb.max_period_error_us,
+        period_errors: cb.period_errors,
+        max_wait_ticks: worker.max_wait.as_ticks(),
+        max_age_ticks: worker.max_age.as_ticks(),
+        late: worker.late,
+        skipped: worker.skipped,
+        superseded: worker.superseded,
+        max_worker_gap_ticks: worker.max_worker_gap.as_ticks(),
+        worker_gaps: worker.worker_gaps,
+        callback_gaps: cb.callback_gaps,
+        min_callback_gap_ticks: if cb.has_min_callback_gap {
+            cb.min_callback_gap.as_ticks()
+        } else {
+            0
+        },
+        max_sensor_period_us: cb.max_sensor_period_us,
+    }
+    .to_wire_bytes()
 }

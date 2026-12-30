@@ -22,7 +22,7 @@ struct Solution<'a> {
 pub(crate) struct Worker {
     pub(crate) generation: u32,
     pub(crate) last: u32,
-    pub(crate) last_bms_seq: u32,
+    pub(crate) last_reading_ver: vescpkg_rs::SeqlockVersion<crate::channels::ImuReadingTag>,
     pub(crate) rolling: Option<Rolling>,
     pub(crate) haptic: feedback::HapticFeedback,
     pub(crate) monitors: Option<feedback::RuntimeMonitors>,
@@ -36,7 +36,8 @@ pub(crate) struct Worker {
         Option<vescpkg_rs::StatefulTerminalRegistration<crate::Keel, terminal_cmd::KeelTerminal>>,
     pub(crate) live_output: Option<vescpkg_rs::FirmwareMotorOutput>,
     pub(crate) firmware: Option<Firmware>,
-    pub(crate) imu_signal: Option<vescpkg_rs::FallibleArc<vescpkg_rs::FirmwareSemaphore>>,
+    pub(crate) session_perm: Option<vescpkg_rs::OwnerPerm<crate::channels::WorkerSessionTag>>,
+    pub(crate) mirrors: Option<crate::channels::MirrorWriters>,
 }
 
 impl Default for Worker {
@@ -44,7 +45,7 @@ impl Default for Worker {
         Self {
             generation: 0,
             last: 0,
-            last_bms_seq: 0,
+            last_reading_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             rolling: None,
             haptic: feedback::HapticFeedback::new(),
             monitors: None,
@@ -57,7 +58,8 @@ impl Default for Worker {
             terminal: None,
             live_output: None,
             firmware: None,
-            imu_signal: None,
+            session_perm: None,
+            mirrors: None,
         }
     }
 }
@@ -164,26 +166,40 @@ impl Worker {
     }
 
     fn process_job(&mut self, shared: &KeelShared, fw: Firmware, io: &mut FirmwareEffects) {
-        let bms_before = shared.latest_bms_sample();
-        let sample = shared.with_session(io, |session| {
-            shared.sync_from_imu(session);
-            let mut bms_seq_seen = None;
-            if let Some(env) = bms_before
-                && env.seq != self.last_bms_seq
-            {
-                session.bms_sample = Some(env.sample);
-                bms_seq_seen = Some(env.seq);
-            }
-            let acquired = self.acquire(session, fw);
-            if let Some(seq) = bms_seq_seen
-                && session.bms_sample.is_none()
-            {
-                self.last_bms_seq = seq;
-            }
-            shared.sync_mirrors(session);
-            acquired
-        });
+        let Some(mut perm) = self.session_perm.take() else {
+            return;
+        };
+        let Some(mut mirrors) = self.mirrors.take() else {
+            self.session_perm = Some(perm);
+            return;
+        };
+        let bms_before = shared.unapplied_bms_sample();
+        let sample = shared
+            .session
+            .with_mut(&mut perm, |session| {
+                let acks = shared.ingest_panel_updates(session, &fw.motor());
+                shared.sync_from_imu(session, &mut self.last_reading_ver, io);
+                let mut bms_seq_seen = None;
+                if let Some((seq, sample)) = bms_before {
+                    session.bms_sample = Some(sample);
+                    bms_seq_seen = Some(seq);
+                }
+                let acquired = self.acquire(session, fw);
+                if let Some(seq) = bms_seq_seen
+                    && session.bms_sample.is_none()
+                {
+                    shared.bms_latest.mark_applied(seq);
+                }
+                if !session.trace_actions.is_empty() {
+                    shared.try_drain_trace_events(session, io);
+                }
+                shared.sync_mirrors(session, &mut mirrors, acks);
+                acquired
+            })
+            .flatten();
         let Some(sample) = sample else {
+            self.session_perm = Some(perm);
+            self.mirrors = Some(mirrors);
             return;
         };
         let stamp = fw.clock().now();
@@ -198,29 +214,36 @@ impl Worker {
         let events = u32::try_from(monitors.fault_record_count()).unwrap_or(u32::MAX);
 
         let solution = sample.job.as_ref().map(|job| self.decide(job, fw));
-        let bms_after = shared.latest_bms_sample();
-        self.live_output = shared.with_session(io, |session| {
-            // Consume any IMU trip published during `decide` before issuing output.
-            shared.sync_from_imu(session);
-            if let Some(env) = bms_after
-                && env.seq != self.last_bms_seq
-            {
-                session.bms_sample = Some(env.sample);
-            }
-            if let Some(solution) = solution {
-                session.finish(
-                    solution.job,
-                    solution.decision,
-                    fw.clock().now(),
-                    solution.elapsed,
-                    solution.diagnostics,
-                    &fw.motor(),
-                );
-            }
-            session.record_worker_metrics(observed_hz, active_fault, events);
-            shared.sync_mirrors(session);
-            session.control.has_live_output().then(|| fw.motor())
-        });
+        let bms_after = shared.unapplied_bms_sample();
+        self.live_output = shared
+            .session
+            .with_mut(&mut perm, |session| {
+                // Consume any panel update or IMU trip published during `decide` before issuing output.
+                let acks = shared.ingest_panel_updates(session, &fw.motor());
+                shared.sync_from_imu(session, &mut self.last_reading_ver, io);
+                if let Some((_, sample)) = bms_after {
+                    session.bms_sample = Some(sample);
+                }
+                if let Some(solution) = solution {
+                    session.finish(
+                        solution.job,
+                        solution.decision,
+                        fw.clock().now(),
+                        solution.elapsed,
+                        solution.diagnostics,
+                        &fw.motor(),
+                    );
+                }
+                if !session.trace_actions.is_empty() {
+                    shared.try_drain_trace_events(session, io);
+                }
+                session.record_worker_metrics(observed_hz, active_fault, events);
+                shared.sync_mirrors(session, &mut mirrors, acks);
+                session.control.has_live_output().then(|| fw.motor())
+            })
+            .flatten();
+        self.session_perm = Some(perm);
+        self.mirrors = Some(mirrors);
     }
 
     pub(crate) fn diagnostics(&self, job: &Job) -> Diagnostics {
@@ -244,30 +267,30 @@ impl Worker {
 }
 
 impl vescpkg_rs::Worker<KeelShared> for Worker {
-    type Seed = ();
+    type Seed = crate::channels::WorkerSeed;
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn start(
         shared: &KeelShared,
-        _seed: Self::Seed,
+        seed: Self::Seed,
         fw: &Firmware,
         io: &mut FirmwareEffects,
     ) -> Option<Self> {
         let mut self_ = Self::default();
+        self_.session_perm = Some(seed.session);
+        self_.mirrors = Some(seed.mirrors);
         let loaded = config_store::load_or_calibrate(*fw, io);
-        shared.with_session(io, |session| {
-            session.apply_loaded_settings(loaded);
-            shared.sync_mirrors(session);
-        });
+        if let (Some(perm), Some(mirrors)) = (self_.session_perm.as_mut(), self_.mirrors.as_mut()) {
+            let _ = shared.session.with_mut(perm, |session| {
+                session.apply_loaded_settings(loaded);
+                shared.sync_mirrors(session, mirrors, crate::channels::PendingAcks::default());
+            });
+        }
         self_.firmware = Some(*fw);
         self_.monitors = Some(feedback::RuntimeMonitors::new(
             fw.clock().now(),
             fw.settings().imu_sample_rate(),
         ));
-        self_.imu_signal = shared
-            .imu_signal
-            .as_ref()
-            .and_then(vescpkg_rs::FallibleArc::try_clone);
         let _ = self_
             .leds
             .open(*fw, vescpkg_rs::stm32::ws2812::OutputPin::B6);
@@ -293,8 +316,8 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
         if fw.threads().should_terminate() {
             return None;
         }
-        if let Some(sem) = &self.imu_signal
-            && !shared.has_pending_sample(self.last)
+        if let Some(sem) = shared.imu_signal.as_ref()
+            && !shared.has_pending_sample(self.last_reading_ver)
         {
             let _ = sem.wait_timeout(vescpkg_rs::TickDuration::from_ticks(15));
             if fw.threads().should_terminate() {
@@ -303,7 +326,7 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
         }
         self.process_job(shared, *fw, io);
         self.run_services(shared, *fw, io);
-        if self.imu_signal.is_some() {
+        if shared.imu_signal.is_some() {
             Some(core::time::Duration::from_micros(100))
         } else {
             Some(feedback::next_worker_sleep(&self.loop_timing))

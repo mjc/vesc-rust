@@ -19,6 +19,9 @@ mod threads;
 
 pub use self::callbacks::FloatOutBoyAppData;
 pub use self::custom_config::FloatOutBoyCustomConfig;
+pub(crate) use self::custom_config::{
+    CONFIG_SEQLOCK_WORDS, unpack_bytes_le as unpack_config_bytes_le,
+};
 pub use self::imu_callback::FloatOutBoyImuRead;
 pub(crate) use self::state::RideData;
 #[cfg(test)]
@@ -29,7 +32,6 @@ pub(crate) fn stop(_state: &mut FloatOutBoyPackageState) -> vescpkg_rs::PackageS
     vescpkg_rs::PackageStopDisposition::Drop
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn init_payload(
     payload: &mut vescpkg_rs::PayloadInit<'_, crate::FloatOutBoyPackage>,
     io: &mut vescpkg_rs::FirmwareEffects,
@@ -37,7 +39,6 @@ pub(crate) fn init_payload(
     startup::init_float_out_boy_payload(payload, io)
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn start(
     ctx: &mut vescpkg_rs::PackageStartContext<'_, crate::FloatOutBoyPackage>,
     mut tokens: FloatOutBoyStartTokens,

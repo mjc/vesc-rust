@@ -14,7 +14,6 @@ use crate::protocol::{
 };
 use vescpkg_rs::{AppDataReply, FirmwareMotorTelemetry};
 
-use core::sync::atomic::{AtomicU32, Ordering};
 use refloat_protocol::{
     LCM_POLL_APP_HEADER, LcmDeviceInfo, LcmGetBattery, LcmPollTelemetry, LightsStatus,
     MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH,
@@ -91,46 +90,13 @@ impl LcmSyncSnapshot {
     }
 }
 
-/// Wait-free atomic cell holding a packed [`LcmSyncSnapshot`].
-#[derive(Default)]
-#[repr(transparent)]
-pub(in crate::package) struct LcmSyncWord(AtomicU32);
-
-impl LcmSyncWord {
-    /// Create a zero-initialized LCM sync word.
-    #[inline]
-    #[must_use]
-    pub(in crate::package) const fn new() -> Self {
-        Self(AtomicU32::new(0))
+impl vescpkg_rs::PackU32 for LcmSyncSnapshot {
+    fn pack_u32(self) -> u32 {
+        self.pack()
     }
 
-    /// Create an LCM sync word initialized with `snapshot`.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(in crate::package) const fn from_snapshot(snapshot: LcmSyncSnapshot) -> Self {
-        Self(AtomicU32::new(snapshot.pack()))
-    }
-
-    /// Publish a new snapshot with release ordering.
-    #[inline]
-    pub(in crate::package) fn store(&self, snapshot: LcmSyncSnapshot) {
-        self.0.store(snapshot.pack(), Ordering::Release);
-    }
-
-    /// Read the latest snapshot with acquire ordering.
-    #[inline]
-    #[must_use]
-    pub(in crate::package) fn load(&self) -> LcmSyncSnapshot {
-        LcmSyncSnapshot::unpack(self.0.load(Ordering::Acquire))
-    }
-
-    /// Read the raw packed `u32` with acquire ordering.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(in crate::package) fn raw(&self) -> u32 {
-        self.0.load(Ordering::Acquire)
+    fn unpack_u32(bits: u32) -> Self {
+        Self::unpack(bits)
     }
 }
 
@@ -147,7 +113,7 @@ fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
 }
 
 pub(super) fn configured_brightness(
-    config: &crate::config::FloatOutBoyConfigImage,
+    config: &crate::config::FloatOutBoyConfig,
     status: crate::leds::FloatOutBoyLedRuntimeStatus,
 ) -> [u8; 3] {
     if !status.enabled {
@@ -170,8 +136,7 @@ pub(super) fn configured_brightness(
 pub(in crate::package) struct LcmState {
     brightness: [u8; 3],
     name: [u8; MAX_LCM_NAME_LENGTH],
-    payload: [u8; MAX_LCM_PAYLOAD_LENGTH],
-    payload_len: u8,
+    payload: vescpkg_rs::InlineBytes<MAX_LCM_PAYLOAD_LENGTH>,
 }
 
 impl Default for LcmState {
@@ -188,8 +153,7 @@ impl LcmState {
         Self {
             brightness: [0; 3],
             name: [0; MAX_LCM_NAME_LENGTH],
-            payload: [0; MAX_LCM_PAYLOAD_LENGTH],
-            payload_len: 0,
+            payload: vescpkg_rs::InlineBytes::EMPTY,
         }
     }
 
@@ -270,8 +234,7 @@ impl LcmState {
             ),
         }
         .with_brightness(self.brightness);
-        let payload_len = usize::from(self.payload_len).min(MAX_LCM_PAYLOAD_LENGTH);
-        let relay = self.payload.get(..payload_len).unwrap_or(&[]);
+        let relay = self.payload.as_slice();
         let total_len = header.len().saturating_add(relay.len());
         let written = reply
             .write_with_scratch(|scratch| {
@@ -286,7 +249,7 @@ impl LcmState {
                 Ok(total_len)
             })
             .is_ok();
-        self.payload_len = 0;
+        self.payload.clear();
         written
     }
 
@@ -302,12 +265,10 @@ impl LcmState {
             return;
         };
         self.brightness = [*b0, *b1, *b2].map(|value| value.min(100));
-        self.payload_len = u8::try_from(copy_prefix(&mut self.payload, extra)).unwrap_or(0);
+        self.payload.set_prefix(extra);
     }
 }
 
-// Keep response buffers off the common app-data dispatch frame.
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn encode_light_info_reply(
     enabled: bool,
     brightness: [u8; 3],
@@ -338,7 +299,6 @@ pub(in crate::package) fn encode_light_info_reply(
         .is_ok()
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn encode_device_info_reply(
     name: Option<[u8; MAX_LCM_NAME_LENGTH]>,
     reply: &mut AppDataReply<'_>,
@@ -374,7 +334,6 @@ pub(in crate::package) fn encode_device_info_reply(
         .is_ok()
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn battery(
     shared: &FloatOutBoyShared,
     telemetry: FirmwareMotorTelemetry,
@@ -405,9 +364,7 @@ pub(in crate::package) fn encode_lights_control_response(
 
 impl FloatOutBoyPackageState {
     pub(in crate::package) fn external_leds_enabled(&self) -> bool {
-        self.serialized_config
-            .hardware_led_mode()
-            .uses_external_leds()
+        self.config.hardware_led_mode().uses_external_leds()
     }
 
     pub(in crate::package) fn lcm_sync_snapshot(&self) -> LcmSyncSnapshot {
@@ -417,7 +374,7 @@ impl FloatOutBoyPackageState {
             idle_brightness,
             status_brightness,
             external_leds_enabled: self.external_leds_enabled(),
-            lights_off_when_lifted: self.serialized_config.lights_off_when_lifted(),
+            lights_off_when_lifted: self.config.lights_off_when_lifted(),
             config_generation: self.lcm_config_gen,
         }
     }
@@ -440,10 +397,12 @@ impl FloatOutBoyPackageState {
 
     #[cfg(test)]
     pub(in crate::package) fn set_lcm_hardware_mode_for_test(&mut self, mode: FloatOutBoyLedMode) {
-        let _ = self.serialized_config.editor().set(
-            crate::config::FloatOutBoyConfigImage::HARDWARE_LED_MODE_FIELD,
-            vescpkg_rs::WireByte::new(mode.id()),
-        );
+        self.config.edit_via_wire(|editor| {
+            let _ = editor.set(
+                crate::config::FloatOutBoyConfigImage::HARDWARE_LED_MODE_FIELD,
+                vescpkg_rs::WireByte::new(mode.id()),
+            );
+        });
     }
 }
 

@@ -1,7 +1,11 @@
 //! Coverage for Float Out Boy package motor-control state.
 
-use super::{IdleBrakeState, MotorControl, ParkingBrakeMode};
+use super::{
+    FiniteCurrent, IdleBrakeState, MotorCommand, MotorControl, ParkingBrakeMode, ToneState,
+    ToneWave,
+};
 use crate::protocol::FloatOutBoyRunState;
+use core::num::NonZeroU16;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{BrakeCurrent, MotorCurrent};
 use vescpkg_rs::{Current, Frequency, Rpm, SampleRate, SystemInstant, VescSeconds, WireByte};
@@ -346,4 +350,141 @@ fn idle_brake_state_sync_and_apply_share_parking_brake_policy() {
         idle_brake.brake_timer_ticks(),
         SystemInstant::from_ticks(5_600)
     );
+}
+
+#[test]
+fn apply_command_validates_finiteness_after_tone_mixing_and_disabled_ignores_tone() {
+    for mode in [
+        ParkingBrakeMode::ALWAYS,
+        ParkingBrakeMode::IDLE,
+        ParkingBrakeMode::NEVER,
+    ] {
+        let firmware = FirmwareTest::new();
+        let mut control = MotorControl {
+            tone: ToneState::Continuous {
+                wave: ToneWave {
+                    half_period: NonZeroU16::MIN,
+                    remaining: NonZeroU16::MIN,
+                    high: false,
+                    intensity: MotorCurrent::new(Current::from_amps(f32::NAN)),
+                },
+            },
+            ..MotorControl::default()
+        };
+
+        assert!(!control.apply_command(
+            firmware.motor(),
+            MotorCommand::Drive {
+                run_state: FloatOutBoyRunState::Running,
+                parking_brake_mode: mode,
+                current: MotorCurrent::new(Current::from_amps(5.0)),
+            },
+            Rpm::ZERO,
+            SystemInstant::from_ticks(0),
+        ));
+        assert_eq!(firmware.reset_timeout_count(), 1);
+        assert_eq!(firmware.current_command_count(), 1);
+        assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
+        assert_eq!(firmware.duty_command_count(), 0);
+        assert_eq!(firmware.brake_current_command_count(), 0);
+    }
+
+    {
+        let overflow_firmware = FirmwareTest::new();
+        let mut overflow_control = MotorControl::default();
+        overflow_control.play_tone(
+            Frequency::from_hertz(350.0),
+            MotorCurrent::new(Current::from_amps(f32::MAX)),
+            SampleRate::from_hertz(500.0),
+        );
+        assert!(!overflow_control.apply_command(
+            overflow_firmware.motor(),
+            MotorCommand::Drive {
+                run_state: FloatOutBoyRunState::Running,
+                parking_brake_mode: ParkingBrakeMode::ALWAYS,
+                current: MotorCurrent::new(Current::from_amps(f32::MAX)),
+            },
+            Rpm::ZERO,
+            SystemInstant::from_ticks(0),
+        ));
+        assert_eq!(overflow_firmware.reset_timeout_count(), 1);
+        assert_eq!(overflow_firmware.current_command_count(), 1);
+        assert_f32_eq!(
+            overflow_firmware.commanded_current().current().as_amps(),
+            0.0
+        );
+        assert_eq!(overflow_firmware.duty_command_count(), 0);
+        assert_eq!(overflow_firmware.brake_current_command_count(), 0);
+    }
+
+    {
+        let disabled_firmware = FirmwareTest::new();
+        let mut disabled_control = MotorControl::default();
+        disabled_control.play_tone(
+            Frequency::from_hertz(350.0),
+            MotorCurrent::new(Current::from_amps(2.0)),
+            SampleRate::from_hertz(500.0),
+        );
+        assert!(disabled_control.apply_command(
+            disabled_firmware.motor(),
+            MotorCommand::Disabled,
+            Rpm::ZERO,
+            SystemInstant::from_ticks(0),
+        ));
+        assert_eq!(disabled_firmware.reset_timeout_count(), 0);
+        assert_eq!(disabled_firmware.current_command_count(), 1);
+        assert_f32_eq!(
+            disabled_firmware.commanded_current().current().as_amps(),
+            0.0
+        );
+        assert!(!disabled_control.apply_command(
+            disabled_firmware.motor(),
+            MotorCommand::Disabled,
+            Rpm::ZERO,
+            SystemInstant::from_ticks(0),
+        ));
+        assert_eq!(disabled_firmware.current_command_count(), 1);
+    }
+}
+
+#[test]
+fn finite_current_try_new_rejects_non_finite_values() {
+    for amps in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let raw = MotorCurrent::new(Current::from_amps(amps));
+        assert!(FiniteCurrent::try_new(raw).is_none());
+    }
+
+    for amps in [0.0, 5.0, -5.0, f32::MAX, f32::MIN] {
+        let raw = MotorCurrent::new(Current::from_amps(amps));
+        let finite = FiniteCurrent::try_new(raw).expect("finite current");
+        assert_eq!(finite.get(), raw);
+    }
+
+    let firmware = FirmwareTest::new();
+    let mut idle_nan_tone = MotorControl {
+        tone: ToneState::Continuous {
+            wave: ToneWave {
+                half_period: NonZeroU16::MIN,
+                remaining: NonZeroU16::MIN,
+                high: false,
+                intensity: MotorCurrent::new(Current::from_amps(f32::NAN)),
+            },
+        },
+        ..MotorControl::default()
+    };
+    assert!(!idle_nan_tone.apply_command(
+        firmware.motor(),
+        MotorCommand::IdleBrake {
+            run_state: FloatOutBoyRunState::Ready,
+            parking_brake_mode: ParkingBrakeMode::ALWAYS,
+            brake_current: BrakeCurrent::new(Current::from_amps(50.0)),
+        },
+        Rpm::ZERO,
+        SystemInstant::from_ticks(0),
+    ));
+    assert_eq!(firmware.reset_timeout_count(), 1);
+    assert_eq!(firmware.current_command_count(), 1);
+    assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
+    assert_eq!(firmware.duty_command_count(), 0);
+    assert_eq!(firmware.brake_current_command_count(), 0);
 }

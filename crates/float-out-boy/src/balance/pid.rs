@@ -3,7 +3,7 @@ use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use vescpkg_rs::Rpm;
 use vescpkg_rs::{Angle, AngularVelocity, ElectricalSpeed, PidScale};
 
-use vesc_math::sin_cos;
+use vesc_math::sin_cos_bounded;
 
 /// Project pitch and yaw gyro rates onto the board pitch axis using roll.
 #[inline]
@@ -13,7 +13,13 @@ pub(crate) fn pitch_rate(
     gyro_yaw: AngularVelocity,
 ) -> AngularVelocity {
     // C map: `imu_update` projects yaw through roll at `imu.c:46-51`.
-    let (sin, cos) = sin_cos(roll.as_radians());
+    let radians = roll.as_radians();
+    let bounded = if radians.abs() > 16.0 * core::f32::consts::PI {
+        vesc_math::fmod(radians, core::f32::consts::TAU)
+    } else {
+        radians
+    };
+    let (sin, cos) = sin_cos_bounded(bounded);
     gyro_pitch * (cos * cos) + gyro_yaw * (sin * cos)
 }
 
@@ -71,12 +77,12 @@ impl LoopState {
     /// Update Float Out Boy's P/I/rate-P currents and scale state for one tick.
     #[inline]
     pub(super) fn update_pid(
-        self,
+        &mut self,
         config: &LoopConfig,
         input: &LoopInput,
         elapsed: vescpkg_rs::VescSeconds,
         alpha_1hz: vescpkg_rs::Ratio,
-    ) -> (Torques, Self) {
+    ) -> Torques {
         let error = input.setpoint - input.balance_pitch;
         let increment = (error * config.ki).scaled_by(PidScale::new(720.0 * elapsed.as_seconds()));
         let integral = self
@@ -92,34 +98,32 @@ impl LoopState {
         };
         let integral = finite_or_previous_torque(integral, self.pid.integral_torque);
         // pid.c applies this sample's smoothed scales to this sample's torque.
-        let updated = self.with_updated_pid_state(config, input.motor_erpm, integral, alpha_1hz);
-        let angle_scale = updated.pid.angle_scale(error);
+        self.update_pid_state(config, input.motor_erpm, integral, alpha_1hz);
+        let angle_scale = self.pid.angle_scale(error);
         let angle_proportional = REFLOAT_COMPAT_TORQUE_CONSTANT
             .torque_from_motor_current(error * config.kp.scaled_by(angle_scale));
 
         let rate_damping = REFLOAT_COMPAT_TORQUE_CONSTANT
             .torque_from_motor_current(input.pitch_rate * -config.kp2);
-        let rate_scale = updated.pid.rate_scale(rate_damping);
+        let rate_scale = self.pid.rate_scale(rate_damping);
         let rate_damping = rate_damping.scaled_by(rate_scale.value());
 
-        let torques = Torques {
+        Torques {
             angle_proportional,
             rate_damping,
             integral,
-        };
-
-        (torques, updated)
+        }
     }
 
     /// Store integral current and smooth PID scales like upstream `pid_update`.
     #[inline]
-    pub(super) fn with_updated_pid_state(
-        self,
+    pub(super) fn update_pid_state(
+        &mut self,
         config: &LoopConfig,
         motor_erpm: ElectricalSpeed,
         integral: MotorTorque,
         alpha: vescpkg_rs::Ratio,
-    ) -> Self {
+    ) {
         let unity = PidScale::new(1.0);
         let erpm = motor_erpm.rpm();
         let ((brake_angle_target, brake_rate_target), (accel_angle_target, accel_rate_target)) =
@@ -131,32 +135,21 @@ impl LoopState {
                 ((unity, unity), (config.kp_brake, config.kp2_brake))
             };
         let alpha = alpha.as_ratio();
-        Self {
-            pid: PidState {
-                integral_torque: integral,
-                kp_brake_scale: smooth_finite_scale(
-                    self.pid.kp_brake_scale,
-                    brake_angle_target,
-                    alpha,
-                ),
-                kp2_brake_scale: smooth_finite_scale(
-                    self.pid.kp2_brake_scale,
-                    brake_rate_target,
-                    alpha,
-                ),
-                kp_accel_scale: smooth_finite_scale(
-                    self.pid.kp_accel_scale,
-                    accel_angle_target,
-                    alpha,
-                ),
-                kp2_accel_scale: smooth_finite_scale(
-                    self.pid.kp2_accel_scale,
-                    accel_rate_target,
-                    alpha,
-                ),
-            },
-            ..self
-        }
+        self.pid = PidState {
+            integral_torque: integral,
+            kp_brake_scale: smooth_finite_scale(self.pid.kp_brake_scale, brake_angle_target, alpha),
+            kp2_brake_scale: smooth_finite_scale(
+                self.pid.kp2_brake_scale,
+                brake_rate_target,
+                alpha,
+            ),
+            kp_accel_scale: smooth_finite_scale(self.pid.kp_accel_scale, accel_angle_target, alpha),
+            kp2_accel_scale: smooth_finite_scale(
+                self.pid.kp2_accel_scale,
+                accel_rate_target,
+                alpha,
+            ),
+        };
     }
 }
 

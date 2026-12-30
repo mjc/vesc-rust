@@ -260,7 +260,7 @@ fn malformed_config_leaves_active_and_persisted_settings_untouched() {
             !set_custom_config(&firmware, &mut state, &incoming),
             "offset {offset}"
         );
-        assert_eq!(state.serialized_config(), &active);
+        assert_eq!(state.serialized_config(), active);
         assert_eq!(firmware.eeprom_write_count(), writes);
     }
 }

@@ -13,6 +13,8 @@ fn audit_elf_bytes(bytes: &[u8], audit_builtins: bool) -> Result<(), String> {
             audit_builtins,
             strict_writable_and_got: audit_builtins,
             deny_panic: false,
+            deny_double_soft_float: true,
+            deny_alloc: false,
         },
     )
 }
@@ -368,6 +370,8 @@ fn deny_panic_rejects_panic_symbols_and_accepts_clean_elf() {
                 audit_builtins: false,
                 strict_writable_and_got: false,
                 deny_panic: true,
+                deny_double_soft_float: true,
+                deny_alloc: false,
             },
         )
         .expect_err("panic symbol must be rejected");
@@ -387,9 +391,195 @@ fn deny_panic_rejects_panic_symbols_and_accepts_clean_elf() {
             audit_builtins: false,
             strict_writable_and_got: false,
             deny_panic: true,
+            deny_double_soft_float: true,
+            deny_alloc: false,
         },
     )
     .expect("clean ARM ELF without panic symbols should pass");
+}
+
+#[test]
+fn deny_double_soft_float_rejects_helpers_and_accepts_clean_elf() {
+    for (forbidden, shndx) in [
+        ("__aeabi_dadd", 3),
+        ("__aeabi_f2d", 3),
+        ("__aeabi_d2f", 3),
+        ("__aeabi_ddiv", 0),
+        (".L__aeabi_dadd", 3),
+        ("__aeabi_dmul.llvm.1234", 3),
+        ("compiler_builtins::float::add::addf64", 3),
+    ] {
+        let elf = build_arm_elf(
+            2,
+            40,
+            &valid_sections(),
+            &[
+                ("prog_ptr", 0, 1, 1),
+                ("init", 5, 2, 2),
+                (forbidden, 8, shndx, 2),
+            ],
+        );
+        let error = super::audit_elf_bytes(
+            &elf,
+            AuditOptions {
+                audit_builtins: false,
+                strict_writable_and_got: false,
+                deny_panic: false,
+                deny_double_soft_float: true,
+                deny_alloc: false,
+            },
+        )
+        .expect_err("double soft-float symbol must be rejected");
+        assert!(
+            error.contains("double soft-float symbols are forbidden"),
+            "{error}"
+        );
+        assert!(error.contains(forbidden), "{error}");
+    }
+
+    let opt_out = build_arm_elf(
+        2,
+        40,
+        &valid_sections(),
+        &[
+            ("prog_ptr", 0, 1, 1),
+            ("init", 5, 2, 2),
+            ("__aeabi_dadd", 8, 3, 2),
+        ],
+    );
+    super::audit_elf_bytes(
+        &opt_out,
+        AuditOptions {
+            audit_builtins: false,
+            strict_writable_and_got: false,
+            deny_panic: false,
+            deny_double_soft_float: false,
+            deny_alloc: false,
+        },
+    )
+    .expect("double soft-float symbol should pass when gate is disabled");
+
+    let clean = build_arm_elf(
+        2,
+        40,
+        &valid_sections(),
+        &[
+            ("prog_ptr", 0, 1, 1),
+            ("init", 5, 2, 2),
+            ("__aeabi_memcpy4", 8, 3, 2),
+            ("__aeabi_memclr8", 12, 3, 2),
+        ],
+    );
+    super::audit_elf_bytes(
+        &clean,
+        AuditOptions {
+            audit_builtins: false,
+            strict_writable_and_got: false,
+            deny_panic: false,
+            deny_double_soft_float: true,
+            deny_alloc: false,
+        },
+    )
+    .expect("clean ARM ELF without double soft-float symbols should pass");
+}
+
+#[test]
+fn deny_alloc_rejects_defined_allocator_symbols_and_accepts_clean_elf() {
+    for forbidden in [
+        "__rust_alloc",
+        "__rust_dealloc",
+        "__rust_realloc",
+        "__rust_alloc_zeroed",
+        "__rust_alloc_error_handler",
+        "alloc::alloc::handle_alloc_error",
+        "_RNvNtC5alloc5alloc18handle_alloc_error",
+        "vescpkg_rs::alloc::VescAllocator",
+        "VESC_GLOBAL_ALLOCATOR",
+        "__rust_alloc.llvm.1234",
+        ".L__rust_alloc",
+    ] {
+        let elf = build_arm_elf(
+            2,
+            40,
+            &valid_sections(),
+            &[
+                ("prog_ptr", 0, 1, 1),
+                ("init", 5, 2, 2),
+                (forbidden, 8, 3, 2),
+            ],
+        );
+        let error = super::audit_elf_bytes(
+            &elf,
+            AuditOptions {
+                audit_builtins: false,
+                strict_writable_and_got: false,
+                deny_panic: false,
+                deny_double_soft_float: true,
+                deny_alloc: true,
+            },
+        )
+        .expect_err("allocator symbol must be rejected");
+        assert!(error.contains("allocator symbols are forbidden"), "{error}");
+        assert!(error.contains(forbidden), "{error}");
+    }
+
+    let opt_out = build_arm_elf(
+        2,
+        40,
+        &valid_sections(),
+        &[
+            ("prog_ptr", 0, 1, 1),
+            ("init", 5, 2, 2),
+            ("__rust_alloc", 8, 3, 2),
+        ],
+    );
+    super::audit_elf_bytes(
+        &opt_out,
+        AuditOptions {
+            audit_builtins: false,
+            strict_writable_and_got: false,
+            deny_panic: false,
+            deny_double_soft_float: true,
+            deny_alloc: false,
+        },
+    )
+    .expect("allocator symbol should pass when deny_alloc is false");
+
+    let clean = build_arm_elf(
+        2,
+        40,
+        &valid_sections(),
+        &[
+            ("prog_ptr", 0, 1, 1),
+            ("init", 5, 2, 2),
+            (
+                "vescpkg_rs::runtime::firmware::alloc_payload_uninit",
+                8,
+                3,
+                2,
+            ),
+            (
+                "vescpkg_rs::stm32::circular_dma_pwm::DmaHalfWordBuffer::new",
+                12,
+                3,
+                2,
+            ),
+            ("malloc", 16, 0, 2),
+            ("free", 20, 0, 2),
+            ("__rust_alloc", 0, 0, 2),
+        ],
+    );
+    super::audit_elf_bytes(
+        &clean,
+        AuditOptions {
+            audit_builtins: false,
+            strict_writable_and_got: false,
+            deny_panic: false,
+            deny_double_soft_float: true,
+            deny_alloc: true,
+        },
+    )
+    .expect("clean no-alloc ARM ELF should pass");
 }
 
 #[test]
@@ -512,6 +702,8 @@ fn rejects_thumb_got_and_preserves_non_alloc_writable_metadata() {
             audit_builtins: false,
             strict_writable_and_got: false,
             deny_panic: false,
+            deny_double_soft_float: true,
+            deny_alloc: false,
         },
     )
     .expect("non-allocated writable metadata stays valid in ordinary mode");
@@ -522,6 +714,8 @@ fn rejects_thumb_got_and_preserves_non_alloc_writable_metadata() {
                 audit_builtins: false,
                 strict_writable_and_got: true,
                 deny_panic: false,
+                deny_double_soft_float: true,
+                deny_alloc: false,
             },
         )
         .is_err()
@@ -562,6 +756,8 @@ fn rejects_thumb_got_and_preserves_non_alloc_writable_metadata() {
             audit_builtins: false,
             strict_writable_and_got: false,
             deny_panic: false,
+            deny_double_soft_float: true,
+            deny_alloc: false,
         },
     )
     .expect_err("thumb GOT reloc");
@@ -631,6 +827,8 @@ fn validates_marked_got_via_section_and_alias_and_rejects_in_strict_mode() {
                 audit_builtins: false,
                 strict_writable_and_got: true,
                 deny_panic: false,
+                deny_double_soft_float: true,
+                deny_alloc: false,
             },
         )
         .is_err()
@@ -1481,6 +1679,8 @@ mod proptests {
                     audit_builtins: true,
                     strict_writable_and_got: true,
                     deny_panic: true,
+                    deny_double_soft_float: true,
+                    deny_alloc: true,
                 },
             );
             #[cfg(feature = "cli")]

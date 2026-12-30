@@ -683,3 +683,100 @@ fn vesc_if_presence_from_reads_bounded_32bit_words() {
     assert!(!full.contains(VescIfAbi::READ_NVM));
     assert!(full.contains(VescIfAbi::SYSTEM_TIME_TICKS));
 }
+
+#[test]
+fn required_base_slots_mask_matches_raw_call_required_slots() {
+    let required = crate::VescIfPresence::from_bits(VescIfAbi::REQUIRED_BASE_SLOTS_MASK);
+    let mut set_count = 0_usize;
+
+    for (index, entry) in VescIfAbi::ALL_ENTRIES.iter().enumerate() {
+        let word = crate::c_vesc_if::CALLABLE_MASK[index / 64];
+        let is_callable = (word & (1_u64 << (index % 64))) != 0;
+        if required.contains_index(index) {
+            set_count += 1;
+            assert!(
+                index < VescIfAbi::BASE_SLOT_COUNT,
+                "required base slot {} (index {index}) must be below BASE_SLOT_COUNT ({})",
+                entry.c_decl(),
+                VescIfAbi::BASE_SLOT_COUNT
+            );
+            assert!(
+                is_callable,
+                "required base slot {} (index {index}) must be callable",
+                entry.c_decl()
+            );
+        }
+    }
+
+    let constructor_gated = [
+        "mutex_lock",
+        "mutex_unlock",
+        "sem_wait",
+        "sem_signal",
+        "sem_wait_to",
+        "sem_reset",
+    ];
+    for name in constructor_gated {
+        let slot = VescIfAbi::ALL_SLOTS
+            .iter()
+            .find(|slot| slot.name() == name)
+            .expect("constructor-gated slot must exist in manifest");
+        assert!(
+            !required.contains(*slot),
+            "constructor-gated slot {name} must not be in REQUIRED_BASE_SLOTS_MASK"
+        );
+    }
+
+    let raw_src = include_str!("raw.rs");
+    let mut expected = crate::VescIfPresence::empty();
+    let mut remaining = raw_src;
+    let mut gated_seen = 0_usize;
+    let mut ungated_seen = 0_usize;
+    let mut seen_names = std::collections::BTreeSet::new();
+
+    while let Some(pos) = remaining.find("call_required!(") {
+        remaining = &remaining[pos + "call_required!(".len()..];
+        let trimmed = remaining.trim_start();
+        let Some(after_resolve) = trimmed.strip_prefix("resolve_") else {
+            panic!(
+                "expected `resolve_<slot>` after `call_required!(` near: {:?}",
+                &trimmed[..trimmed.len().min(32)]
+            );
+        };
+        let ident_len = after_resolve
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let name = &after_resolve[..ident_len];
+        remaining = &after_resolve[ident_len..];
+
+        assert!(
+            seen_names.insert(name),
+            "duplicate call_required! slot {name} in raw.rs"
+        );
+
+        let slot = VescIfAbi::ALL_SLOTS
+            .iter()
+            .find(|slot| slot.name() == name)
+            .unwrap_or_else(|| panic!("call_required! slot {name} not found in VescIfAbi"));
+
+        if constructor_gated.contains(&name) {
+            gated_seen += 1;
+        } else {
+            ungated_seen += 1;
+            expected.set(slot.slot_index());
+            assert!(
+                required.contains(*slot),
+                "unconditional call_required! slot {name} is missing from REQUIRED_BASE_SLOTS_MASK"
+            );
+        }
+    }
+
+    assert_eq!(gated_seen, constructor_gated.len());
+    assert_eq!(ungated_seen, set_count);
+    assert_eq!(
+        VescIfAbi::REQUIRED_BASE_SLOTS_MASK,
+        expected.into_bits(),
+        "REQUIRED_BASE_SLOTS_MASK must match unconditional call_required! slots exactly"
+    );
+}

@@ -108,7 +108,10 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
         FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(7.0)
     ));
-    state.commit_custom_config(&config, started);
+    state.commit_custom_config(
+        &crate::config::FloatOutBoyConfig::from_image(&config),
+        started,
+    );
     assert!(!state.park_persistence_for_test(started));
 
     let telemetry = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
@@ -137,7 +140,10 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
         FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(8.0)
     ));
-    state.commit_custom_config(&edited_after_take, eligible_at);
+    state.commit_custom_config(
+        &crate::config::FloatOutBoyConfig::from_image(&edited_after_take),
+        eligible_at,
+    );
     state.finish_parked_config_persistence(&snapshot, true, eligible_at);
     let Some(latest) = state.take_ready_config_persistence(eligible_at) else {
         panic!("a newer config edit must stay pending after the earlier snapshot finishes");
@@ -387,11 +393,11 @@ fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
     pkg.with_state_mut(FloatOutBoyPackageState::force_beeper_on);
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
-    assert!(worker.inner().beeper_pin_configured);
+    assert!(worker.inner().beeper_pin.is_some());
     pkg.with_state_mut(|state| {
-        assert!(
-            !state.take_beeper_configuration_request(&mut worker.inner_mut().beeper_pin_configured)
-        );
+        let mut configured = worker.inner().beeper_pin.is_some();
+        assert!(!state.take_beeper_configuration_request(&mut configured));
+        assert!(configured);
     });
 }
 #[test]
@@ -1050,6 +1056,8 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     assert!(aux.step().is_some());
     assert!(worker.step().is_some());
     assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+    assert!(worker.inner().beeper_pin.is_none());
+    assert!(fw.gpio().acquire_digital(DigitalPin::PPM).is_ok());
     for enabled in [1, 0, 1] {
         config[248] = enabled;
         pkg.with_state_mut(|state| {
@@ -1059,16 +1067,23 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
         fw.advance_us(2_000);
         assert!(worker.step().is_some());
         assert_eq!(fw.last_digital_write(), None);
+        assert!(worker.inner().beeper_pin.is_none());
     }
     config[232] = FloatOutBoyLedMode::Off.id();
     assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert_eq!(fw.last_digital_write(), None);
+    assert!(worker.inner().beeper_pin.is_none());
     assert!(aux.step().is_some());
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert!(fw.last_digital_write().is_some());
+    assert!(worker.inner().beeper_pin.is_some());
+    assert!(matches!(
+        fw.gpio().acquire_digital(DigitalPin::PPM),
+        Err(GpioError::Busy)
+    ));
 }
 
 #[test]
@@ -1079,7 +1094,7 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
     assert!(!pkg.with_state(FloatOutBoyPackageState::startup_configured));
-    let signal = pkg.shared().clone_startup_signal();
+    let signal = pkg.shared().startup_signal();
     assert!(
         signal.is_present(),
         "startup semaphore installed before threads spawn"
@@ -1141,7 +1156,7 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
-    assert!(!pkg.shared().clone_startup_signal().is_present());
+    assert!(!pkg.shared().startup_signal().is_present());
 
     fw.terminate_threads_after_checks(2);
     assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());

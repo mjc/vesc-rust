@@ -84,6 +84,97 @@ pub(super) fn validate_no_panic_symbols(image: &Elf32Image<'_>) -> Result<(), St
     Err(message)
 }
 
+pub(super) fn validate_no_double_soft_float_symbols(image: &Elf32Image<'_>) -> Result<(), String> {
+    let mut forbidden = Vec::new();
+    for (_, entries) in image.symtabs() {
+        for sym in entries {
+            if !sym.name.is_empty()
+                && sym.kind != SymbolKind::File
+                && is_double_soft_float_entry(sym.name)
+            {
+                forbidden.push(sym.name.to_owned());
+            }
+        }
+    }
+    forbidden.sort();
+    forbidden.dedup();
+    if forbidden.is_empty() {
+        return Ok(());
+    }
+    let mut message = String::from("double soft-float symbols are forbidden:");
+    for symbol in forbidden {
+        let _ = write!(message, " {symbol}");
+    }
+    Err(message)
+}
+
+fn is_double_soft_float_entry(symbol: &str) -> bool {
+    let raw = strip_compiler_suffixes(symbol);
+    let candidate = raw.strip_prefix(".L").unwrap_or(raw);
+    let demangled = demangle_rust_symbol(candidate);
+    let name = demangled.as_deref().unwrap_or(candidate);
+    crate::size_report::is_double_soft_float_symbol(candidate, name)
+}
+
+pub(super) fn validate_no_alloc_symbols(image: &Elf32Image<'_>) -> Result<(), String> {
+    let mut forbidden = Vec::new();
+    for (_, entries) in image.symtabs() {
+        for sym in entries {
+            if sym.section.is_undefined() || sym.kind == SymbolKind::File || sym.name.is_empty() {
+                continue;
+            }
+            if is_alloc_symbol(sym.name) {
+                forbidden.push(sym.name.to_owned());
+            }
+        }
+    }
+    forbidden.sort();
+    forbidden.dedup();
+    if forbidden.is_empty() {
+        return Ok(());
+    }
+    let mut message = String::from("allocator symbols are forbidden:");
+    for symbol in forbidden {
+        let _ = write!(message, " {symbol}");
+    }
+    Err(message)
+}
+
+fn is_alloc_symbol(symbol: &str) -> bool {
+    const RUST_ALLOC_SYMBOLS: &[&str] = &[
+        "__rust_alloc",
+        "__rust_dealloc",
+        "__rust_realloc",
+        "__rust_alloc_zeroed",
+        "__rust_alloc_error_handler",
+        "__rust_no_alloc_shim_is_unstable",
+        "__rg_alloc",
+        "__rg_dealloc",
+        "__rg_realloc",
+        "__rg_alloc_zeroed",
+        "__rg_oom",
+        "__rdl_alloc",
+        "__rdl_dealloc",
+        "__rdl_realloc",
+        "__rdl_alloc_zeroed",
+        "__rdl_oom",
+    ];
+    let raw = strip_compiler_suffixes(symbol);
+    let candidate = raw.strip_prefix(".L").unwrap_or(raw);
+    if RUST_ALLOC_SYMBOLS.contains(&candidate) {
+        return true;
+    }
+    let demangled = demangle_rust_symbol(candidate);
+    let name = demangled.as_deref().unwrap_or(candidate);
+    !crate_path_tails(name, "alloc::alloc::").is_empty()
+        || !crate_path_tails(name, "vescpkg_rs::alloc::").is_empty()
+        || name.contains("VescAllocator")
+        || name.contains("VESC_GLOBAL_ALLOCATOR")
+        || name.contains("__rust_alloc")
+        || name.contains("__rust_dealloc")
+        || name.contains("__rust_realloc")
+}
+
 fn is_panic_symbol(symbol: &str) -> bool {
     let raw = strip_compiler_suffixes(symbol);
     let demangled = demangle_rust_symbol(raw);

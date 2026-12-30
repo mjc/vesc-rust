@@ -1744,6 +1744,25 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
                     Self(#crate_path::CustomConfigImage::from_raw_bytes(bytes))
                 }
 
+                /// Initialize this typed config image directly in place from
+                /// static bytes without staging `[u8; CONFIG_LEN]` on the stack.
+                #allow_dead_code
+                #[must_use]
+                pub fn init_from_bytes(
+                    bytes: &'static [u8; Self::CONFIG_LEN],
+                ) -> impl #crate_path::pin_init::Init<Self, ::core::convert::Infallible> {
+                    #crate_path::init_in_place!(#image_name(
+                        #crate_path::CustomConfigImage::init_from_bytes(bytes),
+                    ))
+                }
+
+                /// Borrow a zero-copy typed view directly over raw bytes without copying.
+                #allow_dead_code
+                #[must_use]
+                pub const fn view_from_bytes(bytes: &[u8; Self::CONFIG_LEN]) -> #view_name<'_> {
+                    #view_name::new(#crate_path::CustomConfigImage::from_bytes_ref(bytes))
+                }
+
                 /// Wrap a [`CustomConfigImage`](vescpkg_rs::CustomConfigImage) in this typed config image.
                 #allow_dead_code
                 #[must_use]

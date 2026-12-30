@@ -1,5 +1,7 @@
 //! Hidden implementation hooks for exported package macros.
 
+use crate::pin_init;
+
 /// Mark a function symbol whose PIC reference may materialize through the GOT.
 #[doc(hidden)]
 #[macro_export]
@@ -142,16 +144,50 @@ pub use crate::init::{
 };
 pub use crate::types::loader::{LoaderInfo, PackageProgramAddress};
 
+/// Build an infallible in-place initializer that loads a
+/// [`crate::sync::SeqlockField`] directly into a struct field slot via
+/// [`crate::sync::SeqlockField::load_relaxed_into`].
+#[doc(hidden)]
+#[inline]
+pub fn seqlock_load_field_init<'a, T: crate::sync::SeqlockField + 'a>(
+    storage: &'a T::Storage,
+) -> impl crate::pin_init::Init<T, core::convert::Infallible> + 'a {
+    crate::pin_init::init_from_closure(move |dst| Ok(T::load_relaxed_into(storage, dst)))
+}
+
+/// Materialize a [`crate::sync::SeqlockField`] by delegating to
+/// [`crate::sync::SeqlockField::load_relaxed_into`].
+#[doc(hidden)]
+#[inline]
+pub fn seqlock_load_via_into<T: crate::sync::SeqlockField>(storage: &T::Storage) -> T {
+    let mut slot = core::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: `slot` is local uninitialized storage held exclusively for this
+    // call, and `T::load_relaxed_into` does not move or expose it after returning.
+    let dst = unsafe { crate::pin_init::PinUninit::new(&mut slot) };
+    let ok = T::load_relaxed_into(storage, dst);
+    let _ = ok;
+    // SAFETY: `T::load_relaxed_into` returned `InitOk<'_, T>`, proving `slot` is initialized.
+    unsafe { slot.assume_init() }
+}
+
+/// Run an infallible `Init<T, Infallible>` directly into `dst`, returning `InitOk<'_, T>`.
+#[doc(hidden)]
+#[inline]
+pub fn seqlock_run_init_into<T>(
+    init: impl crate::pin_init::Init<T, core::convert::Infallible>,
+    dst: crate::pin_init::PinUninit<'_, T>,
+) -> crate::pin_init::InitOk<'_, T> {
+    crate::pin_init::unwrap_infallible(init.__init(dst))
+}
+
 /// Drop guard that drops an already-initialized struct field if a later field
 /// fails or unwinds during [`crate::init_in_place!`].
-#[cfg(feature = "in-place-init")]
 #[doc(hidden)]
 pub struct FieldInitGuard<'a, T> {
     ptr: *mut T,
     committed: &'a core::cell::Cell<bool>,
 }
 
-#[cfg(feature = "in-place-init")]
 impl<T> Drop for FieldInitGuard<'_, T> {
     fn drop(&mut self) {
         if !self.committed.get() {
@@ -171,7 +207,6 @@ impl<T> Drop for FieldInitGuard<'_, T> {
 ///
 /// `dst` must point to valid, properly aligned, exclusively owned uninitialized
 /// storage for `F`.
-#[cfg(feature = "in-place-init")]
 #[doc(hidden)]
 #[inline]
 pub unsafe fn init_field_in_place<F, I, E>(
@@ -194,13 +229,43 @@ where
     }
 }
 
+/// Complete initialization on a zero-filled struct field via
+/// [`pin_init::AlreadyZeroedInit::__init_on_zeroed`] and register a drop guard
+/// for [`crate::init_zeroed_in_place!`].
+///
+/// # Safety
+///
+/// `dst` must point to valid, properly aligned, exclusively owned storage for
+/// `F` whose bytes have already been zero-filled.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn assume_zeroed_field<F, I>(
+    dst: *mut F,
+    init: I,
+    committed: &core::cell::Cell<bool>,
+) -> FieldInitGuard<'_, F>
+where
+    I: pin_init::AlreadyZeroedInit<F>,
+{
+    // SAFETY: Caller guarantees `dst` points to valid, aligned, exclusively
+    // owned zero-filled storage for `F`, which has identical layout to
+    // `MaybeUninit<F>`.
+    let slot = unsafe { pin_init::PinUninit::new(&mut *dst.cast::<core::mem::MaybeUninit<F>>()) };
+    // SAFETY: Caller guarantees `*dst` contains all-zero bytes, satisfying
+    // `AlreadyZeroedInit::__init_on_zeroed`.
+    let _ok = unsafe { init.__init_on_zeroed(slot) };
+    FieldInitGuard {
+        ptr: dst,
+        committed,
+    }
+}
+
 /// Complete an in-place initialization begun by [`crate::init_in_place!`].
 ///
 /// # Safety
 ///
 /// If `res` is `Ok(())`, every field of `T` inside `slot` must have been
 /// fully initialized and all field drop guards must have been disarmed.
-#[cfg(feature = "in-place-init")]
 #[doc(hidden)]
 #[inline]
 pub unsafe fn finish_init_in_place<T, E>(

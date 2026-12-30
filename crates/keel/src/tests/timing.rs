@@ -4,19 +4,13 @@ use super::*;
 fn passive_timing_separates_sensor_interval_from_worker_latency() {
     let mut rig = Rig::default();
     let target = rig.input.acquired;
-    let status = rig
-        .session
-        .packet(b"KEEL\x02\x00", target, &rig.motor)
-        .unwrap();
+    let status = rig.packet(b"KEEL\x02\x00", target).unwrap();
     // A late callback followed by an early one. Both sensor intervals are 2 ms.
     rig.input.acquired = target.wrapping_add(TickDuration::from_ticks(3));
     rig.run(1, Pads::Released);
     rig.input.acquired = rig.input.acquired.wrapping_sub(TickDuration::from_ticks(3));
     rig.run(1, Pads::Released);
-    let bytes = rig
-        .session
-        .packet(b"KEEL\x02\x05", rig.input.acquired, &rig.motor)
-        .unwrap();
+    let bytes = rig.packet(b"KEEL\x02\x05", rig.input.acquired).unwrap();
     let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
     assert_eq!(&bytes[..8], b"KEEL\x02\x05\0\0");
     assert_eq!(word(12), 23);
@@ -64,22 +58,15 @@ fn ready_timing_stop_survives_disarm_until_next_session() {
         assert!(rig.session.is_armed());
         assert_eq!(rig.session.mode_code(), 1);
         let time = rig.input.acquired;
-        rig.session
-            .packet(b"KEEL\x02\x03", time, &rig.motor)
-            .unwrap();
-        let report = rig
-            .session
-            .packet(b"KEEL\x02\x05", time, &rig.motor)
-            .unwrap();
+        rig.packet(b"KEEL\x02\x03", time).unwrap();
+        let report = rig.packet(b"KEEL\x02\x05", time).unwrap();
         assert_eq!(report[7], expected);
         rig.run(3, Pads::Released);
         rig.arm();
         let report = rig
-            .session
             .packet(
                 b"KEEL\x02\x05",
                 rig.input.acquired.wrapping_add(TickDuration::from_ticks(6)),
-                &rig.motor,
             )
             .unwrap();
         assert_eq!(&report[6..8], &[1, 0]);
@@ -106,11 +93,9 @@ fn callback_jitter_is_reported_without_interrupting_the_handtest() {
     rig.run(1, Pads::Both);
     assert_eq!(rig.motor.calls.get(), before + 1);
     let report = rig
-        .session
         .packet(
             b"KEEL\x02\x05",
             rig.input.acquired.wrapping_add(TickDuration::from_ticks(5)),
-            &rig.motor,
         )
         .unwrap();
     assert_eq!(&report[6..8], &[1, 0]);
@@ -131,10 +116,7 @@ fn status_pairs_both_angles_with_acquisition_across_clock_wrap() {
         rig.run(1, Pads::Released);
         let acquired = rig.input.acquired;
         let reply = acquired.wrapping_add(TickDuration::from_ticks(5));
-        let packet = rig
-            .session
-            .packet(b"KEEL\x02\x00", reply, &rig.motor)
-            .unwrap();
+        let packet = rig.packet(b"KEEL\x02\x00", reply).unwrap();
         let bytes = packet.as_slice();
         assert_eq!(bytes.len(), 64);
         let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
@@ -167,7 +149,8 @@ fn hard_stops_revoke_output_and_invalidate_in_flight_decisions() {
         match cause {
             0 => s.watchdog_at(t.wrapping_add(TickDuration::from_ticks(101)), &rig.motor),
             1 => {
-                s.packet(b"KEEL\x02\x03", t, &rig.motor).unwrap();
+                s.packet_with_trace(b"KEEL\x02\x03", t, &rig.motor, &mut rig.trace)
+                    .unwrap();
             }
             2 => {
                 rig.input.protection =
@@ -262,8 +245,7 @@ fn stale_or_superseded_solver_output_cannot_reach_the_motor() {
         assert_eq!(rig.session.mode_code(), 1);
         assert!(!rig.session.is_driving());
         let report = rig
-            .session
-            .packet(b"KEEL\x02\x05", now.wrapping_add(delay_ticks), &rig.motor)
+            .packet(b"KEEL\x02\x05", now.wrapping_add(delay_ticks))
             .unwrap();
         assert_eq!(report[7], if superseded { 4 } else { 5 });
     }
@@ -294,8 +276,8 @@ fn ride_tolerates_single_transient_timing_glitch_and_stops_on_sustained_loss() {
         firmware_fault: vescpkg_rs::FirmwareFault::None,
         config_generation: rig.session.generation,
     };
-    rig.session.publish(reading, t, &rig.motor);
-    rig.session.publish(reading, t, &rig.motor);
+    rig.session.publish(reading, t, &rig.motor, &mut rig.trace);
+    rig.session.publish(reading, t, &rig.motor, &mut rig.trace);
     let _job = rig.worker.take(&mut rig.session, t, &rig.motor).unwrap();
     assert_eq!(rig.session.transient_timing_faults, 1);
     assert!(rig.session.is_armed() && rig.session.is_driving());
@@ -311,6 +293,7 @@ fn ride_tolerates_single_transient_timing_glitch_and_stops_on_sustained_loss() {
             },
             time,
             &rig.motor,
+            &mut rig.trace,
         );
         rig.session.publish(
             Reading {
@@ -319,6 +302,7 @@ fn ride_tolerates_single_transient_timing_glitch_and_stops_on_sustained_loss() {
             },
             time,
             &rig.motor,
+            &mut rig.trace,
         );
         let job = rig.worker.take(&mut rig.session, time, &rig.motor);
         assert_eq!(job.is_some(), expected_faults == 2);
@@ -348,22 +332,20 @@ fn armed_idle_stop_freezes_trace_with_stop_code() {
         rig.run(10, Pads::Released);
         assert!(rig.session.is_armed() && !rig.session.is_driving());
         assert_eq!(rig.session.is_ride(), ride);
-        assert!(!rig.session.trace.frozen());
+        assert!(!rig.trace.frozen());
 
         rig.run(1, Pads::Invalid);
         assert!(rig.session.is_armed() && !rig.session.is_driving());
         assert_eq!(rig.session.is_ride(), ride);
         assert_eq!(rig.session.control.stage(), 8);
         assert_eq!(rig.motor.releases.get(), 0);
-        assert!(rig.session.trace.frozen());
+        assert!(rig.trace.frozen());
 
         rig.run(5, Pads::Released);
         let head = rig
-            .session
             .packet(
                 b"KEEL\x02\x06",
                 rig.input.acquired.wrapping_add(TickDuration::from_ticks(5)),
-                &rig.motor,
             )
             .unwrap();
         assert_eq!(&head[6..8], &[1, 8]);
@@ -412,10 +394,10 @@ fn superseded_job_while_driving_stops_immediately_with_superseded_cause() {
         assert!(rig.session.is_armed() && !rig.session.is_driving());
         assert_eq!(rig.session.control.stage(), 5);
         assert_eq!(rig.session.late_timing_faults, 0);
-        assert!(rig.session.trace.frozen());
+        rig.flush_trace();
+        assert!(rig.trace.frozen());
         let report = rig
-            .session
-            .packet(b"KEEL\x02\x05", now.wrapping_add(delay_ticks), &rig.motor)
+            .packet(b"KEEL\x02\x05", now.wrapping_add(delay_ticks))
             .unwrap();
         assert_eq!(report[7], 4);
     }
@@ -445,6 +427,7 @@ fn publish_and_take_step(rig: &mut Rig, protection: Protection) -> (Job, SystemI
         },
         time,
         &rig.motor,
+        &mut rig.trace,
     );
     let job = rig.worker.take(&mut rig.session, time, &rig.motor).unwrap();
     (job, time)
@@ -598,8 +581,7 @@ fn transiently_late_unloaded_completion_revokes_prior_nonzero_current() {
     assert!(!rig.session.is_driving());
     assert_eq!(rig.session.control.stage(), 5);
     let report = rig
-        .session
-        .packet(b"KEEL\x02\x05", third_time.wrapping_add(delay), &rig.motor)
+        .packet(b"KEEL\x02\x05", third_time.wrapping_add(delay))
         .unwrap();
     assert_eq!(report[7], 5);
 }

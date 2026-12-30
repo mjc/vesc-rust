@@ -48,7 +48,7 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
     );
     assert_eq!(
         state.active_balance_loop_config,
-        state.serialized_config.balance_loop_config()
+        state.config.balance_loop_config()
     );
 
     let firmware = FirmwareTest::new();

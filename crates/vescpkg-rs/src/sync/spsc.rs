@@ -7,6 +7,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::AtomicFlag;
+use crate::pin_init;
 
 /// Zero-sized capability token granting producer access to an [`SpscQueue`].
 ///
@@ -116,41 +117,26 @@ impl<T, const N: usize, P, C> SpscQueue<T, N, P, C> {
     }
 
     /// Construct an in-place initializer for an empty queue alongside its unique
-    /// producer and consumer permission tokens, leaving the ring buffer slots
-    /// uninitialized without staging `[MaybeUninit<T>; N]` on the caller's stack.
+    /// producer and consumer permission tokens without staging
+    /// `[MaybeUninit<T>; N]` on the caller's stack.
+    ///
+    /// Returns [`pin_init::ZeroedInit`] so enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks cover the queue in a single
+    /// zero-fill with zero per-field initialization writes; standalone callers
+    /// zero-fill the queue slot through `Init::__init`.
     ///
     /// Fails to compile if `N` is not a power of two or exceeds `usize::MAX / 2`.
-    #[cfg(feature = "in-place-init")]
     #[must_use]
     pub fn init_in_place() -> (
-        impl pin_init::Init<Self, core::convert::Infallible>,
+        impl pin_init::AlreadyZeroedInit<Self>,
         ProducerPerm<P>,
         ConsumerPerm<C>,
     ) {
         const {
             assert!(N.is_power_of_two() && N <= (usize::MAX / 2));
         }
-        let initializer = pin_init::init_from_closure(|mut slot: pin_init::PinUninit<'_, Self>| {
-            let ptr = slot.get_mut().as_mut_ptr();
-            // SAFETY: `ptr` points to exclusively owned, uninitialized
-            // `SpscQueue<T, N, P, C>` storage. Every element of `buf`
-            // (`UnsafeCell<[MaybeUninit<T>; N]>`) is a `MaybeUninit<T>`,
-            // which is already valid when uninitialized, so leaving `buf`
-            // untouched avoids staging or zeroing `[MaybeUninit<T>; N]`.
-            // `head` and `tail` are initialized to `0`, so `pop` and `Drop`
-            // treat no slot as initialized until `push` writes one and
-            // advances `tail`. All other fields are written exactly once.
-            unsafe {
-                (&raw mut (*ptr).head).write(AtomicUsize::new(0));
-                (&raw mut (*ptr).tail).write(AtomicUsize::new(0));
-                (&raw mut (*ptr).producing).write(AtomicFlag::new(false));
-                (&raw mut (*ptr).consuming).write(AtomicFlag::new(false));
-                (&raw mut (*ptr)._markers).write(PhantomData);
-                Ok(slot.init_ok())
-            }
-        });
         (
-            initializer,
+            pin_init::ZeroedInit::new(),
             ProducerPerm(PhantomData),
             ConsumerPerm(PhantomData),
         )
@@ -280,6 +266,7 @@ impl<T, const N: usize, P, C> Drop for SpscQueue<T, N, P, C> {
 
 #[cfg(test)]
 mod tests {
+    use crate::pin_init;
     use core::cell::Cell;
     use core::marker::PhantomData;
     use core::mem::size_of;
@@ -566,7 +553,6 @@ mod tests {
         assert_eq!(queue.len(), 0);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_large_element_push_pop_round_trip() {
         use pin_init::Init as _;
@@ -603,7 +589,6 @@ mod tests {
         assert_eq!(queue.pop(&mut rx), None);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_empty_drop_never_drops_uninit_slots() {
         use pin_init::Init as _;
@@ -628,7 +613,6 @@ mod tests {
         assert_eq!(dropped_mask.load(Ordering::Relaxed), 0);
     }
 
-    #[cfg(feature = "in-place-init")]
     #[test]
     fn init_in_place_partial_drop_drops_only_queued_items() {
         use pin_init::Init as _;

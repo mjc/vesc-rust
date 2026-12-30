@@ -102,7 +102,7 @@ fn faulted_sample_reaches_diagnostics_without_starting_control_or_warnings() {
     fw.set_analog_voltages(2.4, 2.4);
     let package = fw.start_package::<Keel>().expect("start package");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
     fw.set_clock_ticks(20);
     assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));

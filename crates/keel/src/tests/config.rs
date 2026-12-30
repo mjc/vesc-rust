@@ -1,13 +1,14 @@
+extern crate std;
 use super::*;
 
 fn terminal_status(
     fw: &vescpkg_rs::test_support::FirmwareTest,
     package: &vescpkg_rs::test_support::TestPackage<Keel>,
-) -> alloc::string::String {
+) -> std::string::String {
     assert!(package.dispatch_terminal(&[c"status"]));
     let mut buf = [0_u8; 256];
     let len = fw.copy_last_log(&mut buf);
-    alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned()
+    std::string::String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
 fn assert_persistence_and_terminal(
@@ -34,14 +35,14 @@ fn assert_persistence_and_terminal(
     );
     let term = terminal_status(fw, package);
     assert!(
-        term.contains(&alloc::format!(
+        term.contains(&std::format!(
             "persistence={expected_name} config_revision={expected_revision}"
         )),
         "{term}"
     );
     match expected_saved {
         Some(saved) => assert!(
-            term.contains(&alloc::format!("saved_revision={saved}")),
+            term.contains(&std::format!("saved_revision={saved}")),
             "{term}"
         ),
         None => assert!(term.contains("saved_revision=unknown"), "{term}"),
@@ -73,7 +74,7 @@ fn zero_charge_app_data_edit_persists_through_worker_and_package_restart() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
     fw.set_clock_ticks(20);
     assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
@@ -159,7 +160,7 @@ fn zero_charge_app_data_edit_persists_through_worker_and_package_restart() {
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
     let restarted = fw.start_package::<Keel>().expect("restart Keel");
     let mut restarted_worker = restarted
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("restart worker");
     assert_eq!(
         restarted.with_state(|state| state.settings.charge_a().to_bits()),
@@ -201,7 +202,7 @@ fn deferred_eeprom_persist_waits_until_stationary_and_retries_failures() {
 fn config_read_write_is_atomic_and_ram_only() {
     let mut rig = Rig::default();
     let t = rig.input.acquired.wrapping_add(TickDuration::from_ticks(5));
-    let before = rig.session.packet(b"KEEL\x02\x0a", t, &rig.motor).unwrap();
+    let before = rig.packet(b"KEEL\x02\x0a", t).unwrap();
     assert_eq!(&before[..7], b"KEEL\x02\x0a\x01");
     let mut req = [0; 56];
     req[..6].copy_from_slice(b"KEEL\x02\x0b");
@@ -223,17 +224,17 @@ fn config_read_write_is_atomic_and_ram_only() {
         req[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
     }
     req[52..54].copy_from_slice(&15_u16.to_le_bytes());
-    let accepted = rig.session.packet(&req, t, &rig.motor).unwrap();
+    let accepted = rig.packet(&req, t).unwrap();
     assert_eq!(accepted[6], 1);
     assert_eq!(&accepted[54..], &[0; 10]);
-    let persistence = rig.session.packet(b"KEEL\x02\x0d", t, &rig.motor).unwrap();
+    let persistence = rig.packet(b"KEEL\x02\x0d", t).unwrap();
     assert_eq!(persistence[7], 1);
     assert_eq!(
         u32::from_le_bytes(persistence[8..12].try_into().unwrap()),
         1
     );
     req[32..36].copy_from_slice(&0_f32.to_le_bytes());
-    let rejected = rig.session.packet(&req, t, &rig.motor).unwrap();
+    let rejected = rig.packet(&req, t).unwrap();
     assert_eq!(rejected[6], 0);
     assert_eq!(&rejected[8..54], &accepted[8..54]);
     rig.run(1, Pads::Released);
@@ -241,11 +242,11 @@ fn config_read_write_is_atomic_and_ram_only() {
     rig.run(55, Pads::Released);
     rig.run(85, Pads::Both);
     let t = rig.input.acquired.wrapping_add(TickDuration::from_ticks(5));
-    let armed = rig.session.packet(b"KEEL\x02\x0a", t, &rig.motor).unwrap();
+    let armed = rig.packet(b"KEEL\x02\x0a", t).unwrap();
     assert_eq!(&armed[54..], &[0; 10]);
     let mut write = req;
     write[32..36].copy_from_slice(&40_f32.to_le_bytes());
-    let rejected = rig.session.packet(&write, t, &rig.motor).unwrap();
+    let rejected = rig.packet(&write, t).unwrap();
     assert_eq!(rejected[6], 0);
     assert_eq!(&rejected[8..54], &armed[8..54]);
 }
@@ -279,10 +280,7 @@ fn app_data_config_edit_preserves_a_vesc_charge_limit_above_panel_range() {
     }
     request[52..54].copy_from_slice(&15_u16.to_le_bytes());
 
-    let reply = rig
-        .session
-        .packet(&request, rig.input.acquired, &rig.motor)
-        .unwrap();
+    let reply = rig.packet(&request, rig.input.acquired).unwrap();
 
     assert_eq!(reply[6], 1);
     assert_eq!(
@@ -298,9 +296,7 @@ fn app_data_config_edit_preserves_a_vesc_charge_limit_above_panel_range() {
 #[test]
 fn invalid_app_data_edit_is_atomic_while_arm_challenge_is_pending() {
     let mut rig = Rig::default();
-    rig.session
-        .packet(b"KEEL\x02\x00", rig.input.acquired, &rig.motor)
-        .unwrap();
+    rig.packet(b"KEEL\x02\x00", rig.input.acquired).unwrap();
     assert!(rig.session.challenge_token().is_some());
     let settings_before = rig.session.settings;
     let image_before = *rig.session.vesc_tool_config.as_bytes();
@@ -321,10 +317,7 @@ fn invalid_app_data_edit_is_atomic_while_arm_challenge_is_pending() {
         request[8 + i * 4..12 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
     request[52..54].copy_from_slice(&15_u16.to_le_bytes());
-    let reply = rig
-        .session
-        .packet(&request, rig.input.acquired, &rig.motor)
-        .unwrap();
+    let reply = rig.packet(&request, rig.input.acquired).unwrap();
 
     assert_eq!(reply[6], 0, "invalid edit must be rejected");
     assert_eq!(rig.session.settings, settings_before);
@@ -345,9 +338,7 @@ fn invalid_app_data_edit_is_atomic_while_arm_challenge_is_pending() {
 #[test]
 fn accepted_app_data_edit_updates_settings_image_revision_and_persistence_once() {
     let mut rig = Rig::default();
-    rig.session
-        .packet(b"KEEL\x02\x00", rig.input.acquired, &rig.motor)
-        .unwrap();
+    rig.packet(b"KEEL\x02\x00", rig.input.acquired).unwrap();
     let generation = rig.session.generation;
     let revision = rig.session.config_revision;
     let persistence_revision = rig.session.eeprom_persist.requested_revision();
@@ -362,10 +353,7 @@ fn accepted_app_data_edit_updates_settings_image_revision_and_persistence_once()
         request[8 + i * 4..12 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
     request[52..54].copy_from_slice(&15_u16.to_le_bytes());
-    let reply = rig
-        .session
-        .packet(&request, rig.input.acquired, &rig.motor)
-        .unwrap();
+    let reply = rig.packet(&request, rig.input.acquired).unwrap();
 
     assert_eq!(reply[6], 1);
     assert_eq!(rig.session.generation, generation.wrapping_add(1));
@@ -398,9 +386,7 @@ fn app_data_edit_while_driving_is_rejected_without_state_changes() {
     };
     assert!(rig.session.is_armed() && rig.session.is_driving() && rig.session.is_ride());
     assert!(!rig.session.can_edit_or_read_trace());
-    rig.session
-        .packet(b"KEEL\x02\x00", rig.input.acquired, &rig.motor)
-        .unwrap();
+    rig.packet(b"KEEL\x02\x00", rig.input.acquired).unwrap();
     let settings_before = rig.session.settings;
     let image_before = *rig.session.vesc_tool_config.as_bytes();
     let generation_before = rig.session.generation;
@@ -420,10 +406,7 @@ fn app_data_edit_while_driving_is_rejected_without_state_changes() {
     }
     request[52..54].copy_from_slice(&15_u16.to_le_bytes());
 
-    let reply = rig
-        .session
-        .packet(&request, rig.input.acquired, &rig.motor)
-        .unwrap();
+    let reply = rig.packet(&request, rig.input.acquired).unwrap();
     assert_eq!(reply[6], 0);
     assert_eq!(rig.session.settings, settings_before);
     assert_eq!(rig.session.vesc_tool_config.as_bytes(), &image_before);
@@ -473,10 +456,11 @@ fn configuration_persistence_distinguishes_unsaved_and_saved_revisions() {
         ConfigPersistenceStatus::Pending
     );
     let reply = session
-        .packet(
+        .packet_with_trace(
             b"KEEL\x02\x0d",
             SystemInstant::from_ticks(0),
             &Recorder::default(),
+            &mut crate::trace::Trace::new().unwrap(),
         )
         .expect("persistence status reply");
     assert_eq!(reply[7], ConfigPersistenceStatus::Pending as u8);
@@ -489,7 +473,7 @@ fn configuration_persistence_distinguishes_unsaved_and_saved_revisions() {
 fn config_write_invalidates_challenge_and_reload_resets_defaults() {
     let mut rig = Rig::default();
     let t = rig.input.acquired.wrapping_add(TickDuration::from_ticks(5));
-    let status = rig.session.packet(b"KEEL\x02\x00", t, &rig.motor).unwrap();
+    let status = rig.packet(b"KEEL\x02\x00", t).unwrap();
     let mut write = [0; 56];
     write[..6].copy_from_slice(b"KEEL\x02\x0b");
     for (i, v) in [
@@ -511,11 +495,11 @@ fn config_write_invalidates_challenge_and_reload_resets_defaults() {
         write[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
     }
     write[52..54].copy_from_slice(&15_u16.to_le_bytes());
-    assert_eq!(rig.session.packet(&write, t, &rig.motor).unwrap()[6], 1);
+    assert_eq!(rig.packet(&write, t).unwrap()[6], 1);
     let mut arm = *b"KEEL\x02\x09\0\0\0\0";
     arm[6..10].copy_from_slice(&status[8..12]);
-    assert_eq!(rig.session.packet(&arm, t, &rig.motor).unwrap()[5], 0);
-    let reloaded = Session::new().unwrap();
+    assert_eq!(rig.packet(&arm, t).unwrap()[5], 0);
+    let reloaded = Session::new();
     assert!(reloaded.is_armed() && reloaded.is_ride());
     assert_eq!(
         reloaded.settings.board().radius_m().to_bits(),
@@ -588,7 +572,7 @@ fn driving_rejects_app_data_and_custom_config_edits_and_defers_eeprom_write() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
 
     fw.set_clock_ticks(20);

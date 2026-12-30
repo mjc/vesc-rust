@@ -152,7 +152,6 @@ pub fn encode_float_out_boy_info_response_into(
     Ok(writer.written())
 }
 
-#[inline(never)]
 /// Write FOB's counted realtime-data identifier lists directly into `out`.
 ///
 /// # Errors

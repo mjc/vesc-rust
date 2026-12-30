@@ -145,6 +145,8 @@ pub(crate) struct PackageMetadata {
     qml_fullscreen: bool,
     audit_builtins: bool,
     deny_panic: bool,
+    deny_double_soft_float: bool,
+    deny_alloc: bool,
     #[cfg(any(feature = "cli", test))]
     capabilities: Vec<&'static str>,
     #[cfg(any(feature = "cli", test))]
@@ -161,6 +163,8 @@ impl PackageMetadata {
             audit_builtins: audit_builtins_override.unwrap_or(self.audit_builtins),
             strict_writable_and_got: self.audit_builtins,
             deny_panic: deny_panic_override || self.deny_panic,
+            deny_double_soft_float: self.deny_double_soft_float,
+            deny_alloc: self.deny_alloc,
         }
     }
 }
@@ -171,6 +175,8 @@ struct VescPackageMetadata {
     version: Option<String>,
     audit_builtins: bool,
     deny_panic: bool,
+    deny_double_soft_float: bool,
+    deny_alloc: bool,
     qml_fullscreen: bool,
     #[cfg(any(feature = "cli", test))]
     capabilities: BTreeSet<String>,
@@ -183,6 +189,8 @@ impl Default for VescPackageMetadata {
             version: None,
             audit_builtins: true,
             deny_panic: false,
+            deny_double_soft_float: true,
+            deny_alloc: false,
             qml_fullscreen: false,
             #[cfg(any(feature = "cli", test))]
             capabilities: BTreeSet::new(),
@@ -942,6 +950,8 @@ fn package_payload(
         qml_fullscreen: vescpkg.qml_fullscreen,
         audit_builtins: vescpkg.audit_builtins,
         deny_panic: vescpkg.deny_panic,
+        deny_double_soft_float: vescpkg.deny_double_soft_float,
+        deny_alloc: vescpkg.deny_alloc,
         #[cfg(any(feature = "cli", test))]
         capabilities,
         #[cfg(any(feature = "cli", test))]
@@ -972,6 +982,8 @@ fn parse_vescpkg_metadata(metadata: &Value) -> Result<VescPackageMetadata, Build
             && key != "version"
             && key != "audit-builtins"
             && key != "deny-panic"
+            && key != "deny-double-soft-float"
+            && key != "deny-alloc"
             && key != "qml"
             && key != "qml-fullscreen"
             && key != "readme"
@@ -1042,6 +1054,8 @@ fn parse_vescpkg_metadata(metadata: &Value) -> Result<VescPackageMetadata, Build
         version: optional_string("version")?,
         audit_builtins: optional_bool("audit-builtins", true)?,
         deny_panic: optional_bool("deny-panic", false)?,
+        deny_double_soft_float: optional_bool("deny-double-soft-float", true)?,
+        deny_alloc: optional_bool("deny-alloc", false)?,
         qml_fullscreen: optional_bool("qml-fullscreen", false)?,
         #[cfg(any(feature = "cli", test))]
         capabilities: _capabilities,
@@ -1309,7 +1323,13 @@ fn cargo_build_command_with_target_dir(
     if let Some(features) = &options.features {
         command.args(["--features", features]);
     }
-    command.args(["--", "-C", "relocation-model=pic"]);
+    command.args([
+        "--",
+        "-C",
+        "relocation-model=pic",
+        "-C",
+        "llvm-args=-enable-ipra",
+    ]);
     if let Some(target_dir) = nested_cargo_target_dir {
         command
             .env("CARGO_TARGET_DIR", target_dir)
@@ -1490,6 +1510,8 @@ mod strict_metadata_tests {
         assert!(!selected.qml_fullscreen);
         assert!(selected.audit_builtins);
         assert!(!selected.deny_panic);
+        assert!(selected.deny_double_soft_float);
+        assert!(!selected.deny_alloc);
     }
 
     #[test]

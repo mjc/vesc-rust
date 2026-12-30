@@ -316,8 +316,18 @@ fn resolve_table_dispatch_targets(
 
     let deltas: Vec<u64> = match kind {
         TableDispatchKind::Byte => {
+            // Before a 4-byte-aligned literal pool, LLVM's ConstantIslandPass may
+            // pad a `tbb` table with a 2-byte Thumb `nop` (`0xbf00` -> `[0x00, 0xbf]`).
+            let unpadded = if stopped_at_literal_pool {
+                match table_bytes.as_slice() {
+                    [prefix @ .., 0x00, 0xbf] => prefix,
+                    all => all,
+                }
+            } else {
+                table_bytes.as_slice()
+            };
             // Odd-length `tbb` tables are zero-padded to maintain 2-byte alignment.
-            let active = match table_bytes.as_slice() {
+            let active = match unpadded {
                 [prefix @ .., 0] => prefix,
                 all => all,
             };
@@ -330,10 +340,10 @@ fn resolve_table_dispatch_targets(
                 )));
             };
             // An odd-length `tbh` table before a 4-byte-aligned literal pool may end
-            // with a 2-byte zero alignment halfword.
+            // with a 2-byte zero or Thumb `nop` (`0xbf00`) alignment halfword.
             let active = if stopped_at_literal_pool {
                 match entries {
-                    [prefix @ .., [0, 0]] => prefix,
+                    [prefix @ .., [0, 0] | [0x00, 0xbf]] => prefix,
                     all => all,
                 }
             } else {

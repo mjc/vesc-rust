@@ -366,7 +366,6 @@ pub(crate) fn host_last_setup() -> Option<(OutputPin, OutputDrive, usize)> {
     host_mock::last_setup()
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 const fn peripheral_lease_mask(pin: OutputPin) -> u8 {
     // Setup and teardown pulse the timer's RCC reset bit.
     if CompactPinHardware::for_pin(pin).timer.is_tim4() {
@@ -376,7 +375,7 @@ const fn peripheral_lease_mask(pin: OutputPin) -> u8 {
     }
 }
 
-#[cfg(all(target_arch = "arm", feature = "alloc"))]
+#[cfg(target_arch = "arm")]
 #[derive(Clone, Copy)]
 struct PeripheralLeases(&'static crate::runtime::CallbackFlags);
 
@@ -384,7 +383,7 @@ struct PeripheralLeases(&'static crate::runtime::CallbackFlags);
 #[derive(Clone, Copy)]
 struct PeripheralLeases(&'static AtomicU8);
 
-#[cfg(all(target_arch = "arm", feature = "alloc"))]
+#[cfg(target_arch = "arm")]
 impl PeripheralLeases {
     fn try_claim(self, mask: u8) -> bool {
         self.0.try_claim_ws2812(mask)
@@ -420,7 +419,6 @@ impl PeripheralLeases {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 #[cfg_attr(
     not(all(not(test), target_arch = "arm")),
     allow(
@@ -441,7 +439,6 @@ fn peripheral_leases() -> Result<PeripheralLeases, Ws2812Error> {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 fn claim_peripheral_lease(leases: PeripheralLeases, pin: OutputPin) -> Result<u8, Ws2812Error> {
     let mask = peripheral_lease_mask(pin);
     if leases.try_claim(mask) {
@@ -451,12 +448,10 @@ fn claim_peripheral_lease(leases: PeripheralLeases, pin: OutputPin) -> Result<u8
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 fn release_peripheral_lease(leases: PeripheralLeases, mask: u8) {
     leases.release(mask);
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 unsafe fn hw_setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bool {
     #[cfg(target_arch = "arm")]
     {
@@ -475,7 +470,6 @@ unsafe fn hw_setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bo
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 unsafe fn hw_quiesce(pin: OutputPin) -> bool {
     #[cfg(target_arch = "arm")]
     {
@@ -495,7 +489,6 @@ unsafe fn hw_quiesce(pin: OutputPin) -> bool {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 unsafe fn hw_restart(pin: OutputPin, pulses: &[u16]) -> bool {
     #[cfg(target_arch = "arm")]
     {
@@ -515,7 +508,6 @@ unsafe fn hw_restart(pin: OutputPin, pulses: &[u16]) -> bool {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 unsafe fn hw_teardown(pin: OutputPin) -> bool {
     #[cfg(target_arch = "arm")]
     {
@@ -535,7 +527,6 @@ unsafe fn hw_teardown(pin: OutputPin) -> bool {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StripState {
     Running,
@@ -558,7 +549,6 @@ enum StripState {
 ///   hardware teardown, while [`Drop`] tears down automatically and internally
 ///   retains both the pinned DMA buffer and peripheral lease if hardware
 ///   refuses to stop DMA.
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 #[must_use = "dropping Ws2812Strip tears down DMA and releases its peripheral lease unless hardware stop fails; call close to retry"]
 pub struct Ws2812Strip<const MAX_PULSES: usize> {
     pin: OutputPin,
@@ -569,7 +559,6 @@ pub struct Ws2812Strip<const MAX_PULSES: usize> {
     leases: PeripheralLeases,
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const MAX_PULSES: usize> core::fmt::Debug for Ws2812Strip<MAX_PULSES> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Ws2812Strip")
@@ -581,7 +570,6 @@ impl<const MAX_PULSES: usize> core::fmt::Debug for Ws2812Strip<MAX_PULSES> {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const MAX_PULSES: usize> PartialEq for Ws2812Strip<MAX_PULSES> {
     fn eq(&self, other: &Self) -> bool {
         self.pin == other.pin
@@ -591,7 +579,6 @@ impl<const MAX_PULSES: usize> PartialEq for Ws2812Strip<MAX_PULSES> {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     /// Exclusively lease `pin`'s STM32 timer/DMA tuple, allocate a pinned pulse
     /// buffer of `pulse_count` half-words (pixel bits plus one trailing reset
@@ -810,7 +797,6 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const MAX_PULSES: usize> Drop for Ws2812Strip<MAX_PULSES> {
     fn drop(&mut self) {
         let needs_teardown = match self.state {
@@ -829,7 +815,6 @@ impl<const MAX_PULSES: usize> Drop for Ws2812Strip<MAX_PULSES> {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DmaBufferState {
     Uninit,
@@ -838,7 +823,6 @@ enum DmaBufferState {
 }
 
 /// DMA-backed WS2812 pulse buffer with explicit quiesce and teardown ownership.
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 #[derive(Debug, PartialEq)]
 #[cfg_attr(not(target_arch = "arm"), derive(Clone, Copy))]
 pub struct Ws2812DmaBuffer<const N: usize> {
@@ -846,7 +830,6 @@ pub struct Ws2812DmaBuffer<const N: usize> {
     state: DmaBufferState,
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const N: usize> Ws2812DmaBuffer<N> {
     /// Build an unallocated, inactive pulse buffer.
     #[must_use]
@@ -956,7 +939,6 @@ impl<const N: usize> Ws2812DmaBuffer<N> {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const N: usize> Default for Ws2812DmaBuffer<N> {
     fn default() -> Self {
         Self::new()
@@ -1115,7 +1097,6 @@ impl PinHardware {
 /// DMA stream. `pulses` must remain allocated at the same address and must not
 /// be mutated until [`quiesce`] or a successful [`teardown`] stops DMA.
 #[cfg(target_arch = "arm")]
-#[cfg_attr(target_arch = "arm", inline(never))]
 #[must_use]
 pub unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bool {
     // SAFETY: the caller owns the source-mapped tuple and buffer for
@@ -1133,7 +1114,6 @@ pub unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> b
 /// `pin`, and must keep its source buffer allocated even when this returns
 /// `false`.
 #[cfg(target_arch = "arm")]
-#[cfg_attr(target_arch = "arm", inline(never))]
 #[must_use]
 pub unsafe fn quiesce(pin: OutputPin) -> bool {
     // SAFETY: the caller retains exclusive ownership and the live source
@@ -1149,7 +1129,6 @@ pub unsafe fn quiesce(pin: OutputPin) -> bool {
 /// quiesced it, and must keep `pulses` live and immutable until the next
 /// successful [`quiesce`] or [`teardown`].
 #[cfg(target_arch = "arm")]
-#[cfg_attr(target_arch = "arm", inline(never))]
 #[must_use]
 pub unsafe fn restart(pin: OutputPin, pulses: &[u16]) -> bool {
     // SAFETY: the caller has quiesced this exclusively owned tuple and keeps

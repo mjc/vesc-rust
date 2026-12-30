@@ -112,7 +112,7 @@ pub(super) fn editable_config_from_bytes(bytes: &[u8]) -> FloatOutBoyConfigImage
 pub(super) fn editable_config_from_state(
     state: &FloatOutBoyPackageState,
 ) -> FloatOutBoyConfigImage {
-    editable_config_from_bytes(state.serialized_config())
+    editable_config_from_bytes(&state.serialized_config())
 }
 
 pub(super) fn store_config(state: &mut FloatOutBoyPackageState, config: &FloatOutBoyConfigImage) {
@@ -334,6 +334,11 @@ pub(in crate::package) fn dummy_start_tokens() -> super::state::FloatOutBoyStart
             main_state: vescpkg_rs::OwnerCell::<(), super::state::MainStateTag>::new_pair(()).1,
             tx: super::state::MainPublishPerms {
                 tx: vescpkg_rs::Seqlock::<u32, super::state::MainWriterTag>::new_pair(0).1,
+                cfg_tx: vescpkg_rs::Seqlock::<u32, super::imu_callback::ImuCfgTag>::new_pair(0).1,
+                events_tx: vescpkg_rs::Seqlock::<u32, super::imu_callback::ImuEventsTag>::new_pair(
+                    0,
+                )
+                .1,
                 rx: vescpkg_rs::SpscQueue::<
                     u8,
                     1,
@@ -351,6 +356,7 @@ pub(in crate::package) fn dummy_start_tokens() -> super::state::FloatOutBoyStart
                 super::state::MainConsumerTag,
             >::new_parts()
             .1,
+            leds_perm: vescpkg_rs::OwnerCell::<(), super::state::AuxLedsTag>::new_pair(()).1,
         },
     }
 }

@@ -1,10 +1,9 @@
 //! Explicitly unsafe STM32F4 circular timer/DMA PWM stream.
 
-#[cfg(all(feature = "alloc", any(target_arch = "arm", test)))]
-use core::{
-    alloc::{GlobalAlloc, Layout},
-    ptr::NonNull,
-};
+#[cfg(all(not(target_arch = "arm"), test, feature = "alloc"))]
+use core::alloc::{GlobalAlloc, Layout};
+#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
+use core::ptr::NonNull;
 #[cfg(target_arch = "arm")]
 use core::{
     ffi::c_void,
@@ -16,18 +15,16 @@ use core::{
 ///
 /// Host builds retain inline storage for deterministic tests. ARM builds
 /// acquire exactly the requested firmware allocation.
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 #[derive(Debug)]
 #[cfg_attr(not(target_arch = "arm"), derive(Clone, Copy))]
 pub struct DmaHalfWordStorage<const N: usize> {
     #[cfg(not(target_arch = "arm"))]
     words: [u16; N],
-    #[cfg(all(feature = "alloc", target_arch = "arm"))]
+    #[cfg(target_arch = "arm")]
     words: Option<DmaHalfWordBuffer>,
     len: usize,
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const N: usize> DmaHalfWordStorage<N> {
     /// Build empty storage without allocating firmware memory.
     #[must_use]
@@ -35,7 +32,7 @@ impl<const N: usize> DmaHalfWordStorage<N> {
         Self {
             #[cfg(not(target_arch = "arm"))]
             words: [0; N],
-            #[cfg(all(feature = "alloc", target_arch = "arm"))]
+            #[cfg(target_arch = "arm")]
             words: None,
             len: 0,
         }
@@ -106,7 +103,7 @@ impl<const N: usize> DmaHalfWordStorage<N> {
     pub fn release(&mut self) {
         #[cfg(not(target_arch = "arm"))]
         self.words.fill(0);
-        #[cfg(all(feature = "alloc", target_arch = "arm"))]
+        #[cfg(target_arch = "arm")]
         if let Some(words) = self.words.take() {
             words.release();
         }
@@ -115,7 +112,7 @@ impl<const N: usize> DmaHalfWordStorage<N> {
 
     /// Retain any prepared ARM allocation permanently without freeing it.
     pub fn retain(&mut self) {
-        #[cfg(all(feature = "alloc", target_arch = "arm"))]
+        #[cfg(target_arch = "arm")]
         if let Some(words) = self.words.take() {
             words.retain();
         }
@@ -123,14 +120,12 @@ impl<const N: usize> DmaHalfWordStorage<N> {
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const N: usize> PartialEq for DmaHalfWordStorage<N> {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 impl<const N: usize> Default for DmaHalfWordStorage<N> {
     fn default() -> Self {
         Self::new()
@@ -141,21 +136,22 @@ impl<const N: usize> Default for DmaHalfWordStorage<N> {
 ///
 /// Dropping this buffer frees the underlying VESC heap allocation automatically;
 /// call [`Self::retain`] when hardware teardown could not confirm DMA stopped.
-#[cfg(all(feature = "alloc", any(target_arch = "arm", test)))]
+#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
 #[must_use = "dropping DmaHalfWordBuffer frees the allocated DMA half-word buffer"]
 #[derive(Debug)]
 pub struct DmaHalfWordBuffer {
     pointer: NonNull<u16>,
+    #[cfg(not(target_arch = "arm"))]
     layout: Layout,
     capacity: usize,
 }
 
 // SAFETY: ownership moves with the allocation. Its external DMA owner must
 // serialize access and quiesce DMA before CPU mutation or release.
-#[cfg(all(feature = "alloc", any(target_arch = "arm", test)))]
+#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
 unsafe impl Send for DmaHalfWordBuffer {}
 
-#[cfg(all(feature = "alloc", any(target_arch = "arm", test)))]
+#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
 impl DmaHalfWordBuffer {
     /// Allocate and zero `count` DMA half-words.
     ///
@@ -166,20 +162,48 @@ impl DmaHalfWordBuffer {
         if count == 0 {
             return None;
         }
-        let layout = Layout::array::<u16>(count).ok()?;
-        if isize::try_from(layout.size()).is_err() {
-            return None;
+        #[cfg(target_arch = "arm")]
+        {
+            let bytes = count.checked_mul(core::mem::size_of::<u16>())?;
+            if isize::try_from(bytes).is_err() {
+                return None;
+            }
+            // SAFETY: `bytes > 0` and fits within `isize::MAX`; firmware `malloc`
+            // returns either null or a writable block of at least `bytes`.
+            let raw = NonNull::new(unsafe { crate::ffi::malloc(bytes) })?;
+            if !raw
+                .as_ptr()
+                .addr()
+                .is_multiple_of(core::mem::align_of::<u16>())
+            {
+                // SAFETY: `raw` was just returned by `crate::ffi::malloc`.
+                unsafe { crate::ffi::free(raw.as_ptr()) };
+                return None;
+            }
+            // SAFETY: `raw` is a fresh writable allocation of `bytes` bytes.
+            unsafe { raw.cast::<u8>().as_ptr().write_bytes(0, bytes) };
+            Some(Self {
+                pointer: raw.cast::<u16>(),
+                capacity: count,
+            })
         }
-        // SAFETY: `count != 0` so `layout.size() > 0` and fits within `isize::MAX`;
-        // null reports allocation failure.
-        let pointer = unsafe { crate::VescAllocator.alloc_zeroed(layout) };
-        let pointer = NonNull::new(pointer)?.cast::<u16>();
-        debug_assert!(pointer.as_ptr().is_aligned());
-        Some(Self {
-            pointer,
-            layout,
-            capacity: count,
-        })
+        #[cfg(not(target_arch = "arm"))]
+        {
+            let layout = Layout::array::<u16>(count).ok()?;
+            if isize::try_from(layout.size()).is_err() {
+                return None;
+            }
+            // SAFETY: `count != 0` so `layout.size() > 0` and fits within `isize::MAX`;
+            // null reports allocation failure.
+            let pointer = unsafe { crate::VescAllocator.alloc_zeroed(layout) };
+            let pointer = NonNull::new(pointer)?.cast::<u16>();
+            debug_assert!(pointer.as_ptr().is_aligned());
+            Some(Self {
+                pointer,
+                layout,
+                capacity: count,
+            })
+        }
     }
 
     /// Borrow at most `count` initialized half-words for CPU mutation.
@@ -223,12 +247,21 @@ impl DmaHalfWordBuffer {
     }
 }
 
-#[cfg(all(feature = "alloc", any(target_arch = "arm", test)))]
+#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
 impl Drop for DmaHalfWordBuffer {
     fn drop(&mut self) {
+        #[cfg(target_arch = "arm")]
+        // SAFETY: `pointer` came from `crate::ffi::malloc`; `Drop` runs at most
+        // once unless suppressed by `retain()`.
+        unsafe {
+            crate::ffi::free(self.pointer.cast::<c_void>().as_ptr());
+        }
+        #[cfg(not(target_arch = "arm"))]
         // SAFETY: `pointer` came from `VescAllocator` with `self.layout`;
         // `Drop` runs at most once unless suppressed by `retain()`.
-        unsafe { crate::VescAllocator.dealloc(self.pointer.cast::<u8>().as_ptr(), self.layout) };
+        unsafe {
+            crate::VescAllocator.dealloc(self.pointer.cast::<u8>().as_ptr(), self.layout);
+        }
     }
 }
 

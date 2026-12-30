@@ -104,7 +104,6 @@ pub(super) fn refresh_config(
     state.motor_config = snapshot_motor_config(telemetry, settings);
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh(
     state: &mut FloatOutBoyPackageState,
     telemetry: &MotorRuntimeSnapshot,
@@ -147,10 +146,9 @@ pub(super) fn refresh(
     ));
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn reconfigure_filters(state: &mut FloatOutBoyPackageState, frequency: SampleRate) {
     state.motor_current_filter.configure(
-        current_filter_frequency(state.serialized_config.motor_current_filter_frequency()),
+        current_filter_frequency(state.config.motor_current_filter_frequency()),
         frequency,
         CURRENT_FILTER_Q,
     );

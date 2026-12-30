@@ -10,9 +10,11 @@ use crate::{
     leds::{FloatOutBoyHardwareLedsConfig, FloatOutBoyLedMode},
     leds::{
         FloatOutBoyLedBarConfig, FloatOutBoyLedPin, FloatOutBoyLedStripConfig,
-        FloatOutBoyLedsConfig, FloatOutBoyStatusBarConfig,
+        FloatOutBoyLedsConfig,
     },
 };
+#[cfg(test)]
+use vescpkg_rs::CustomConfigEditor;
 #[cfg(test)]
 use vescpkg_rs::CustomConfigImage;
 #[cfg(test)]
@@ -23,7 +25,7 @@ use vescpkg_rs::{
     Ratio, Rpm, SampleRate, Speed, VescSeconds, Voltage,
 };
 use vescpkg_rs::{BmsTemperature, BmsThresholds, BmsThresholdsError};
-use vescpkg_rs::{CustomConfigCursor, CustomConfigEditor, VescConfig, WireByte};
+use vescpkg_rs::{CustomConfigCursor, VescConfig, WireByte};
 
 mod flywheel;
 mod handtest_safety;
@@ -228,6 +230,7 @@ impl FloatOutBoyConfigImage {
 
     /// Parse into scratch space to keep a second 282-byte image off the ARM stack.
     /// Discard the scratch image on failure.
+    #[cfg(test)]
     pub(crate) fn parse_into_staging(&mut self, bytes: &[u8]) -> Option<BmsConfig> {
         self.inner_mut()
             .copy_from_serialized(bytes, FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES)
@@ -235,6 +238,7 @@ impl FloatOutBoyConfigImage {
         self.parse_runtime_settings()
     }
 
+    #[cfg(test)]
     pub(crate) fn parse_runtime_settings(&self) -> Option<BmsConfig> {
         let balance = self.balance();
         let haptic = self.haptic();
@@ -244,7 +248,8 @@ impl FloatOutBoyConfigImage {
                 .is_some_and(|deadband| (0.0..1.0).contains(&deadband.as_ratio()))
             && self.input_tilt_remote_type() <= 2
             && u8::from(self.motor_control().parking_brake_mode()) <= 2
-            && self.led_configs().is_some()
+            && decode_led_effects_opt(self.led_effects_bytes(), None)
+            && self.led_hardware().is_some()
             && balance
                 .turn_tilt_erpm_boost_end()
                 .as_revolutions_per_minute()
@@ -268,11 +273,6 @@ impl FloatOutBoyConfigImage {
         self.inner_mut().write_payload_bytes(offset, bytes)
     }
 
-    pub(crate) fn reset_to_defaults_in_place(&mut self) {
-        self.inner_mut()
-            .copy_from_raw_bytes(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
-    }
-
     pub(crate) fn reset_tune_defaults_in_place(&mut self) {
         for range in TUNE_DEFAULT_BYTE_RANGES {
             if let Some(defaults) = FLOAT_OUT_BOY_DEFAULT_CONFIG.get(range.clone()) {
@@ -281,27 +281,36 @@ impl FloatOutBoyConfigImage {
         }
     }
 
+    #[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn led_configs(
         &self,
     ) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
         Some((self.led_hardware()?, self.led_effects()?))
     }
 
+    #[cfg(test)]
     pub(crate) fn led_effects_bytes(&self) -> &[u8] {
         self.as_bytes().get(180..232).unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub(crate) fn hardware_led_config_bytes(&self) -> &[u8] {
         // C map: `FloatOutBoyHardwareLedsConfig` occupies the trailing 15 bytes
         // (`mode`, `pin`, `pin_config`, and three 4-byte strips) of `bytes[180..247]`.
         self.as_bytes().get(232..247).unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub(crate) fn balance_loop_config(&self) -> LoopConfig {
+        Self::balance_loop_config_from_view(self.balance())
+    }
+
+    #[cfg(test)]
+    fn balance_loop_config_from_view(balance: FloatOutBoyBalanceConfig<'_>) -> LoopConfig {
         // C map: `configure(d)` consumes these generated `float_conf` fields to
         // drive the control loop and timing at `third_party/float-out-boy/src/main.c:161-199`;
         // the serialized field order is pinned in `third_party/float-out-boy/src/conf/settings.xml:3917-3981`.
-        let balance = self.balance();
         LoopConfig {
             kp: balance.kp(),
             kp2: balance.kp2(),
@@ -318,10 +327,12 @@ impl FloatOutBoyConfigImage {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn editor(&mut self) -> FloatOutBoyConfigEditor<'_> {
         FloatOutBoyConfigEditor(self.inner_mut().editor())
     }
 
+    #[cfg(test)]
     pub(crate) fn footpad_adc_mapping(&self) -> FloatOutBoyFootpadAdcMapping {
         FloatOutBoyFootpadAdcMapping::from_swapped(self.footpad_adc_swapped())
     }
@@ -358,49 +369,140 @@ pub(crate) struct FloatOutBoyHapticSchema {
     max_strength_speed: Speed,
 }
 
+pub(crate) const LED_EFFECTS_WIRE_RANGE: core::ops::Range<usize> = 180..232;
+pub(crate) const LED_HARDWARE_WIRE_RANGE: core::ops::Range<usize> = 232..247;
+
+#[cfg(test)]
+fn decode_led_effects(bytes: &[u8]) -> Option<FloatOutBoyLedsConfig> {
+    let mut out = FloatOutBoyLedsConfig::default();
+    decode_led_effects_into(bytes, &mut out).then_some(out)
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(crate) fn decode_led_effects_into(bytes: &[u8], out: &mut FloatOutBoyLedsConfig) -> bool {
+    decode_led_effects_opt(bytes, Some(out))
+}
+
+fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConfig>) -> bool {
+    let mut cursor = CustomConfigCursor::new(bytes, 0);
+    let Some(on) = led_flag(&mut cursor) else {
+        return false;
+    };
+    let Some(headlights_on) = led_flag(&mut cursor) else {
+        return false;
+    };
+    let Some(headlights_transition) = cursor.enum_value() else {
+        return false;
+    };
+    let Some(direction_transition) = cursor.enum_value() else {
+        return false;
+    };
+    let Some(lights_off) = led_flag(&mut cursor) else {
+        return false;
+    };
+    let Some(status_on_front) = led_flag(&mut cursor) else {
+        return false;
+    };
+    if let Some(config) = out.as_deref_mut() {
+        config.on = on;
+        config.headlights_on = headlights_on;
+        config.headlights_transition = headlights_transition;
+        config.direction_transition = direction_transition;
+        config.lifted.lights_off = lights_off;
+        config.lifted.status_on_front = status_on_front;
+    }
+    let valid_bars = if let Some(config) = out.as_deref_mut() {
+        decode_led_bar_into(&mut cursor, &mut config.front)
+            && decode_led_bar_into(&mut cursor, &mut config.rear)
+            && decode_led_bar_into(&mut cursor, &mut config.headlights)
+            && decode_led_bar_into(&mut cursor, &mut config.taillights)
+    } else {
+        decode_led_bar_opt(&mut cursor, None)
+            && decode_led_bar_opt(&mut cursor, None)
+            && decode_led_bar_opt(&mut cursor, None)
+            && decode_led_bar_opt(&mut cursor, None)
+    };
+    if !valid_bars {
+        return false;
+    }
+    let mut brightness_headlights_off = Ratio::ZERO;
+    if !read_led_ratio(&mut cursor, &mut brightness_headlights_off) {
+        return false;
+    }
+    let mut brightness_headlights_on = Ratio::ZERO;
+    if !read_led_ratio(&mut cursor, &mut brightness_headlights_on) {
+        return false;
+    }
+    let Some(show_sensors_while_running) = led_flag(&mut cursor) else {
+        return false;
+    };
+    let mut duty_threshold = Ratio::ZERO;
+    if !read_led_ratio(&mut cursor, &mut duty_threshold) {
+        return false;
+    }
+    let mut red_bar_percentage = Ratio::ZERO;
+    if !read_led_ratio(&mut cursor, &mut red_bar_percentage) {
+        return false;
+    }
+    let Some(idle_timeout) = cursor.be_u16() else {
+        return false;
+    };
+    if let Some(config) = out.as_deref_mut() {
+        config.status.brightness_headlights_off = brightness_headlights_off;
+        config.status.brightness_headlights_on = brightness_headlights_on;
+        config.status.show_sensors_while_running = show_sensors_while_running;
+        config.status.duty_threshold = duty_threshold;
+        config.status.red_bar_percentage = red_bar_percentage;
+        config.status.idle_timeout = idle_timeout;
+    }
+    if let Some(config) = out {
+        decode_led_bar_into(&mut cursor, &mut config.status_idle)
+    } else {
+        decode_led_bar_opt(&mut cursor, None)
+    }
+}
+
+fn decode_led_hardware(bytes: &[u8]) -> Option<FloatOutBoyHardwareLedsConfig> {
+    let mut out = FloatOutBoyHardwareLedsConfig::default();
+    decode_led_hardware_into(bytes, &mut out).then_some(out)
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(crate) fn decode_led_hardware_into(
+    bytes: &[u8],
+    out: &mut FloatOutBoyHardwareLedsConfig,
+) -> bool {
+    let mut cursor = CustomConfigCursor::new(bytes, 0);
+    let Some(mode) = cursor.enum_value() else {
+        return false;
+    };
+    let Some(pin) = cursor.enum_value() else {
+        return false;
+    };
+    let Some(pin_config) = cursor.enum_value() else {
+        return false;
+    };
+    out.mode = mode;
+    out.pin = pin;
+    out.pin_config = pin_config;
+    decode_led_strip_into(&mut cursor, &mut out.status)
+        && decode_led_strip_into(&mut cursor, &mut out.front)
+        && decode_led_strip_into(&mut cursor, &mut out.rear)
+}
+
+#[cfg(test)]
 impl FloatOutBoyConfigImage {
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[cfg(test)]
     pub(crate) fn led_effects(&self) -> Option<FloatOutBoyLedsConfig> {
-        let mut cursor = CustomConfigCursor::new(self.led_effects_bytes(), 0);
-        Some(FloatOutBoyLedsConfig {
-            on: led_flag(&mut cursor)?,
-            headlights_on: led_flag(&mut cursor)?,
-            headlights_transition: cursor.enum_value()?,
-            direction_transition: cursor.enum_value()?,
-            lifted: crate::leds::FloatOutBoyLiftedLedsConfig {
-                lights_off: led_flag(&mut cursor)?,
-                status_on_front: led_flag(&mut cursor)?,
-            },
-            front: decode_led_bar(&mut cursor)?,
-            rear: decode_led_bar(&mut cursor)?,
-            headlights: decode_led_bar(&mut cursor)?,
-            taillights: decode_led_bar(&mut cursor)?,
-            status: FloatOutBoyStatusBarConfig {
-                brightness_headlights_off: cursor.scaled_ratio(10_000.0)?,
-                brightness_headlights_on: cursor.scaled_ratio(10_000.0)?,
-                show_sensors_while_running: led_flag(&mut cursor)?,
-                duty_threshold: cursor.scaled_ratio(10_000.0)?,
-                red_bar_percentage: cursor.scaled_ratio(10_000.0)?,
-                idle_timeout: cursor.be_u16()?,
-            },
-            status_idle: decode_led_bar(&mut cursor)?,
-        })
+        decode_led_effects(self.led_effects_bytes())
     }
 
     pub(crate) fn has_valid_led_effects(&self) -> bool {
-        self.led_effects().is_some()
+        decode_led_effects_opt(self.led_effects_bytes(), None)
     }
 
     pub(crate) fn led_hardware(&self) -> Option<FloatOutBoyHardwareLedsConfig> {
-        let mut cursor = CustomConfigCursor::new(self.hardware_led_config_bytes(), 0);
-        Some(FloatOutBoyHardwareLedsConfig {
-            mode: cursor.enum_value()?,
-            pin: cursor.enum_value()?,
-            pin_config: cursor.enum_value()?,
-            status: decode_led_strip(&mut cursor)?,
-            front: decode_led_strip(&mut cursor)?,
-            rear: decode_led_strip(&mut cursor)?,
-        })
+        decode_led_hardware(self.hardware_led_config_bytes())
     }
 }
 
@@ -413,28 +515,84 @@ fn led_flag(cursor: &mut CustomConfigCursor<'_>) -> Option<bool> {
     }
 }
 
-fn decode_led_bar(cursor: &mut CustomConfigCursor<'_>) -> Option<FloatOutBoyLedBarConfig> {
-    let animation_mode = cursor.enum_value()?;
-    Some(FloatOutBoyLedBarConfig {
-        brightness: cursor.scaled_ratio(10_000.0)?,
-        primary_color: cursor.enum_value()?,
-        secondary_color: cursor.enum_value()?,
-        animation_mode,
-        animation_speed: f32::from(cursor.be_u16()?) / 1_000.0,
-    })
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn read_led_ratio(cursor: &mut CustomConfigCursor<'_>, out: &mut Ratio) -> bool {
+    let Some(raw) = cursor.be_u16() else {
+        return false;
+    };
+    let Ok(ratio) = Ratio::from_ratio(f32::from(raw) / 10_000.0) else {
+        return false;
+    };
+    *out = ratio;
+    true
 }
 
-fn decode_led_strip(cursor: &mut CustomConfigCursor<'_>) -> Option<FloatOutBoyLedStripConfig> {
-    Some(FloatOutBoyLedStripConfig {
-        order: cursor.enum_value()?,
-        count: cursor.byte()?,
-        color_order: cursor.enum_value()?,
-        reverse: led_flag(cursor)?,
-    })
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn decode_led_bar_into(
+    cursor: &mut CustomConfigCursor<'_>,
+    out: &mut FloatOutBoyLedBarConfig,
+) -> bool {
+    decode_led_bar_opt(cursor, Some(out))
 }
 
+fn decode_led_bar_opt(
+    cursor: &mut CustomConfigCursor<'_>,
+    out: Option<&mut FloatOutBoyLedBarConfig>,
+) -> bool {
+    let Some(animation_mode) = cursor.enum_value() else {
+        return false;
+    };
+    let mut brightness = Ratio::ZERO;
+    if !read_led_ratio(cursor, &mut brightness) {
+        return false;
+    }
+    let Some(primary_color) = cursor.enum_value() else {
+        return false;
+    };
+    let Some(secondary_color) = cursor.enum_value() else {
+        return false;
+    };
+    let Some(animation_speed) = cursor.be_u16() else {
+        return false;
+    };
+    if let Some(out) = out {
+        out.brightness = brightness;
+        out.primary_color = primary_color;
+        out.secondary_color = secondary_color;
+        out.animation_mode = animation_mode;
+        out.animation_speed = f32::from(animation_speed) / 1_000.0;
+    }
+    true
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn decode_led_strip_into(
+    cursor: &mut CustomConfigCursor<'_>,
+    out: &mut FloatOutBoyLedStripConfig,
+) -> bool {
+    let Some(order) = cursor.enum_value() else {
+        return false;
+    };
+    let Some(count) = cursor.byte() else {
+        return false;
+    };
+    let Some(color_order) = cursor.enum_value() else {
+        return false;
+    };
+    let Some(reverse) = led_flag(cursor) else {
+        return false;
+    };
+    out.order = order;
+    out.count = count;
+    out.color_order = color_order;
+    out.reverse = reverse;
+    true
+}
+
+#[cfg(test)]
 pub(crate) struct FloatOutBoyConfigEditor<'a>(CustomConfigEditor<'a, FLOAT_OUT_BOY_CONFIG_LEN>);
 
+#[cfg(test)]
 impl<'a> core::ops::Deref for FloatOutBoyConfigEditor<'a> {
     type Target = CustomConfigEditor<'a, FLOAT_OUT_BOY_CONFIG_LEN>;
 
@@ -443,19 +601,15 @@ impl<'a> core::ops::Deref for FloatOutBoyConfigEditor<'a> {
     }
 }
 
+#[cfg(test)]
 impl core::ops::DerefMut for FloatOutBoyConfigEditor<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
+#[cfg(test)]
 impl FloatOutBoyConfigEditor<'_> {
-    pub(crate) fn clear_meta_is_default(&mut self) {
-        // C map: `set_cfg` always clears `meta.is_default` after a write at
-        // `third_party/float-out-boy/src/main.c:2375-2377`.
-        let _ = self.set(FloatOutBoyMetadataConfig::IS_DEFAULT_FIELD, false);
-    }
-
     #[cfg(test)]
     pub(crate) fn set_fault_angle(
         &mut self,
@@ -468,12 +622,6 @@ impl FloatOutBoyConfigEditor<'_> {
                 angle.as_degrees(),
             )),
         )
-    }
-
-    pub(crate) fn keep_enabled_while_running(&mut self) {
-        // C map: `set_cfg` refuses to persist package disablement while
-        // RUNNING at `third_party/float-out-boy/src/main.c:2370-2373`.
-        let _ = self.set(FloatOutBoyMetadataConfig::DISABLED_FIELD, false);
     }
 }
 
@@ -517,12 +665,39 @@ pub(crate) enum BmsConfig {
     Enabled(BmsThresholds),
 }
 
+fn try_bms_thresholds(
+    cell_low_voltage: Voltage,
+    cell_high_voltage: Voltage,
+    cell_balance_voltage: Voltage,
+    cell_high_temperature: BmsTemperature,
+    cell_low_temperature: BmsTemperature,
+    bms_high_temperature: BmsTemperature,
+) -> Result<BmsThresholds, BmsThresholdsError> {
+    // Refloat disables both cell temperature checks at zero. Keep the saved
+    // low limit intact for re-enabling them, but omit it from range validation.
+    let low = if cell_high_temperature == BmsTemperature::from_degrees_celsius(0) {
+        cell_high_temperature
+    } else {
+        cell_low_temperature
+    };
+    BmsThresholds::try_new(
+        cell_low_voltage,
+        cell_high_voltage,
+        cell_balance_voltage,
+        low,
+        cell_high_temperature,
+        bms_high_temperature,
+    )
+}
+
 impl FloatOutBoyBmsConfig<'_> {
+    #[cfg(test)]
     pub(crate) fn monitoring_config(self) -> BmsConfig {
         self.validated_monitoring_config()
             .unwrap_or(BmsConfig::Enabled(BmsThresholds::DEFAULT))
     }
 
+    #[cfg(test)]
     fn validated_monitoring_config(self) -> Option<BmsConfig> {
         if !self.enabled() {
             return Some(BmsConfig::Disabled);
@@ -535,21 +710,14 @@ impl FloatOutBoyBmsConfig<'_> {
         self.try_thresholds().unwrap_or(BmsThresholds::DEFAULT)
     }
 
+    #[cfg(test)]
     fn try_thresholds(self) -> Result<BmsThresholds, BmsThresholdsError> {
-        // Refloat disables both cell temperature checks at zero. Keep the saved
-        // low limit intact for re-enabling them, but omit it from range validation.
-        let high = self.cell_high_temperature();
-        let low = if high == BmsTemperature::from_degrees_celsius(0) {
-            high
-        } else {
-            self.cell_low_temperature()
-        };
-        BmsThresholds::try_new(
+        try_bms_thresholds(
             self.cell_low_voltage(),
             self.cell_high_voltage(),
             self.cell_balance_voltage(),
-            low,
-            high,
+            self.cell_high_temperature(),
+            self.cell_low_temperature(),
             self.bms_high_temperature(),
         )
     }
@@ -747,10 +915,1490 @@ pub(crate) struct FloatOutBoyBalanceSchema {
 }
 
 impl FloatOutBoyBalanceConfig<'_> {
+    #[cfg(test)]
     pub(crate) fn turn_tilt_erpm_boost(self) -> u16 {
         CustomConfigCursor::new(self.as_bytes(), 151)
             .be_u16()
             .unwrap_or(0)
+    }
+}
+
+// The pinned cutoff serializes remote move fields immediately before startup
+// tolerances.
+#[expect(
+    dead_code,
+    reason = "schema fields drive generated VescConfig descriptors"
+)]
+#[derive(VescConfig)]
+#[vesc_config(len = FLOAT_OUT_BOY_CONFIG_LEN, view = FloatOutBoyRemoteConfig)]
+pub(crate) struct FloatOutBoyRemoteSchema {
+    #[vesc_config(offset = 105, wire_byte, map = wire_speed_kph)]
+    max_move_speed: Speed,
+    #[vesc_config(offset = 106, scale = 10.0)]
+    grace_period: VescSeconds,
+}
+
+// ============================================================================
+// Native decoded FloatOutBoyConfig and table-driven wire codec
+// ============================================================================
+
+const SIGNATURE_LEN: usize = 4;
+const HEAD_WIRE_LEN: usize = 176;
+const HEAD_OFFSET: usize = SIGNATURE_LEN;
+const HEAD_END: usize = HEAD_OFFSET.wrapping_add(HEAD_WIRE_LEN);
+const LED_BYTES_OFFSET: usize = HEAD_END;
+const LED_EFFECTS_LEN: usize = 52;
+const LED_BYTES_LEN: usize = 67;
+const TAIL_OFFSET: usize = LED_BYTES_OFFSET.wrapping_add(LED_BYTES_LEN);
+const TAIL_WIRE_LEN: usize = 35;
+const TAIL_END: usize = TAIL_OFFSET.wrapping_add(TAIL_WIRE_LEN);
+
+const HEAD_FLOAT_COUNT: usize = 83;
+const HEAD_BYTE_COUNT: usize = 15;
+const TAIL_FLOAT_COUNT: usize = 14;
+const TAIL_BYTE_COUNT: usize = 8;
+const N_CONFIG_FLOATS: usize = HEAD_FLOAT_COUNT.wrapping_add(TAIL_FLOAT_COUNT);
+const N_CONFIG_BYTES: usize = HEAD_BYTE_COUNT.wrapping_add(TAIL_BYTE_COUNT);
+
+const POW10: [f32; 6] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0];
+
+// Head region float indices (wire offsets 4..180).
+const F_KP: usize = 0;
+const F_KP2: usize = 1;
+const F_KI: usize = 2;
+const F_MAHONY_KP: usize = 3;
+const F_MAHONY_KP_ROLL: usize = 4;
+const F_KP_BRAKE: usize = 5;
+const F_KP2_BRAKE: usize = 6;
+const F_ATR_FILTER_TIME_CONSTANT: usize = 7;
+const F_ATR_FILTER_ON_SPEED_TIME_CONSTANT: usize = 8;
+const F_ATR_FILTER_OFF_SPEED_TIME_CONSTANT: usize = 9;
+const F_ATR_FILTER_ON_SPEED_LIMIT: usize = 10;
+const F_ATR_FILTER_OFF_SPEED_LIMIT: usize = 11;
+const F_TORQUE_TILT_FILTER_TIME_CONSTANT: usize = 12;
+const F_TORQUE_TILT_FILTER_ON_SPEED_TIME_CONSTANT: usize = 13;
+const F_TORQUE_TILT_FILTER_OFF_SPEED_TIME_CONSTANT: usize = 14;
+const F_TORQUE_TILT_FILTER_ON_SPEED_LIMIT: usize = 15;
+const F_TORQUE_TILT_FILTER_OFF_SPEED_LIMIT: usize = 16;
+const F_TURN_TILT_FILTER_TIME_CONSTANT: usize = 17;
+const F_REMOTE_FILTER_TIME_CONSTANT: usize = 18;
+const F_PITCH_ANGLE: usize = 19;
+const F_ROLL_ANGLE: usize = 20;
+const F_ADC1_VOLTAGE: usize = 21;
+const F_ADC2_VOLTAGE: usize = 22;
+const F_PITCH_DELAY: usize = 23;
+const F_ROLL_DELAY: usize = 24;
+const F_SWITCH_HALF_DELAY: usize = 25;
+const F_SWITCH_FULL_DELAY: usize = 26;
+const F_ADC_HALF_ERPM: usize = 27;
+const F_DUTY_PUSHBACK_ANGLE: usize = 28;
+const F_DUTY_PUSHBACK_SPEED: usize = 29;
+const F_DUTY_PUSHBACK_THRESHOLD: usize = 30;
+const F_HIGH_VOLTAGE_PUSHBACK_ANGLE: usize = 31;
+const F_HIGH_VOLTAGE_PUSHBACK_SPEED: usize = 32;
+const F_HIGH_VOLTAGE_THRESHOLD: usize = 33;
+const F_LOW_VOLTAGE_PUSHBACK_ANGLE: usize = 34;
+const F_LOW_VOLTAGE_PUSHBACK_SPEED: usize = 35;
+const F_LOW_VOLTAGE_THRESHOLD: usize = 36;
+const F_SPEED_PUSHBACK_THRESHOLD: usize = 37;
+const F_TILTBACK_RETURN_SPEED: usize = 38;
+const F_TILTBACK_CONSTANT: usize = 39;
+const F_TILTBACK_CONSTANT_ERPM: usize = 40;
+const F_TILTBACK_VARIABLE: usize = 41;
+const F_TILTBACK_VARIABLE_MAX: usize = 42;
+const F_TILTBACK_VARIABLE_ERPM: usize = 43;
+const F_NOSE_ANGLING_SPEED: usize = 44;
+const F_INPUT_TILT_ANGLE_LIMIT: usize = 45;
+const F_INPUT_TILT_DEADBAND: usize = 46;
+const F_MAX_MOVE_SPEED: usize = 47;
+const F_GRACE_PERIOD: usize = 48;
+const F_PITCH_TOLERANCE: usize = 49;
+const F_ROLL_TOLERANCE: usize = 50;
+const F_STARTUP_SPEED: usize = 51;
+const F_BRAKE_CURRENT: usize = 52;
+const F_KI_LIMIT: usize = 53;
+const F_BOOSTER_ANGLE: usize = 54;
+const F_BOOSTER_RAMP: usize = 55;
+const F_BOOSTER_CURRENT: usize = 56;
+const F_BRAKE_BOOSTER_ANGLE: usize = 57;
+const F_BRAKE_BOOSTER_RAMP: usize = 58;
+const F_BRAKE_BOOSTER_CURRENT: usize = 59;
+const F_TORQUE_TILT_START_CURRENT: usize = 60;
+const F_TORQUE_TILT_ANGLE_LIMIT: usize = 61;
+const F_TORQUE_TILT_STRENGTH: usize = 62;
+const F_TORQUE_TILT_REGEN_STRENGTH: usize = 63;
+const F_TURN_TILT_STRENGTH: usize = 64;
+const F_TURN_TILT_ANGLE_LIMIT: usize = 65;
+const F_TURN_TILT_START_ANGLE: usize = 66;
+const F_TURN_TILT_START_ERPM: usize = 67;
+const F_TURN_TILT_ERPM_BOOST_RAW: usize = 68;
+const F_TURN_TILT_ERPM_BOOST_END: usize = 69;
+const F_TURN_TILT_YAW_AGGREGATE: usize = 70;
+const F_ATR_STRENGTH_UP: usize = 71;
+const F_ATR_STRENGTH_DOWN: usize = 72;
+const F_ATR_THRESHOLD_UP: usize = 73;
+const F_ATR_THRESHOLD_DOWN: usize = 74;
+const F_ATR_SPEED_BOOST: usize = 75;
+const F_ATR_ANGLE_LIMIT: usize = 76;
+const F_ATR_TRANSITION_BOOST: usize = 77;
+const F_MOTOR_CURRENT_FILTER_FREQUENCY: usize = 78;
+const F_ATR_AMPS_ACCEL_RATIO: usize = 79;
+const F_ATR_AMPS_DECEL_RATIO: usize = 80;
+const F_BRAKE_TILT_STRENGTH: usize = 81;
+const F_BRAKE_TILT_LINGERING: usize = 82;
+
+// Tail region float indices (wire offsets 247..282).
+const F_DUTY_FREQUENCY: usize = 83;
+const F_DUTY_STRENGTH: usize = 84;
+const F_ERROR_FREQUENCY: usize = 85;
+const F_ERROR_STRENGTH: usize = 86;
+const F_VIBRATE_FREQUENCY: usize = 87;
+const F_VIBRATE_STRENGTH: usize = 88;
+const F_DUTY_SOLID_OFFSET: usize = 89;
+const F_CURRENT_THRESHOLD: usize = 90;
+const F_MIN_STRENGTH: usize = 91;
+const F_MAX_STRENGTH_SPEED: usize = 92;
+const F_STRENGTH_CURVATURE: usize = 93;
+const F_CELL_LOW_VOLTAGE: usize = 94;
+const F_CELL_HIGH_VOLTAGE: usize = 95;
+const F_CELL_BALANCE_VOLTAGE: usize = 96;
+
+// Head region byte indices (wire offsets 4..180).
+const B_FOOT_BEEP_ENABLED: usize = 0;
+const B_DUAL_SWITCH: usize = 1;
+const B_MOVING_FAULTS_DISABLED: usize = 2;
+const B_QUICKSTOP_ENABLED: usize = 3;
+const B_DARKRIDE_ENABLED: usize = 4;
+const B_REVERSESTOP_ENABLED: usize = 5;
+const B_DUTY_BEEP_ENABLED: usize = 6;
+const B_PERSISTENT_FATAL_ERROR: usize = 7;
+const B_INPUT_TILT_REMOTE_TYPE: usize = 8;
+const B_INPUT_TILT_INVERTED: usize = 9;
+const B_CLICK_CURRENT: usize = 10;
+const B_SIMPLESTART_ENABLED: usize = 11;
+const B_PUSHSTART_ENABLED: usize = 12;
+const B_DIRTY_LANDINGS_ENABLED: usize = 13;
+const B_PARKING_BRAKE_MODE: usize = 14;
+
+// Tail region byte indices (wire offsets 247..282).
+const B_FOOTPAD_ADC_SWAPPED: usize = 15;
+const B_BEEPER_ENABLED: usize = 16;
+const B_DISABLED: usize = 17;
+const B_BMS_ENABLED: usize = 18;
+const B_CELL_HIGH_TEMPERATURE: usize = 19;
+const B_CELL_LOW_TEMPERATURE: usize = 20;
+const B_BMS_HIGH_TEMPERATURE: usize = 21;
+const B_META_IS_DEFAULT: usize = 22;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum WireField {
+    I16Div1,
+    I16Div10,
+    I16Div100,
+    I16Div1000,
+    I16Div10000,
+    I16Div100000,
+    U16Div1,
+    U16Div1000,
+    U8Float,
+    RawByte,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ConfigWireSlot {
+    slot: u8,
+    field: WireField,
+}
+
+pub(crate) const fn config_wire_slot(offset: u16) -> ConfigWireSlot {
+    let mut wire_offset = 4_u16;
+    let mut float_slot = 0_u8;
+    let mut byte_slot = 0_u8;
+    let mut schema_index = 0_usize;
+    while schema_index < 2 {
+        let mut schema: &[WireField] = if schema_index == 0 {
+            &HEAD_SCHEMA
+        } else {
+            wire_offset = 247;
+            &TAIL_SCHEMA
+        };
+        while let Some((&field, rest)) = schema.split_first() {
+            if wire_offset == offset {
+                return ConfigWireSlot {
+                    slot: if field.is_byte() {
+                        byte_slot
+                    } else {
+                        float_slot
+                    },
+                    field,
+                };
+            }
+            if field.is_byte() {
+                byte_slot = byte_slot.wrapping_add(1);
+                wire_offset = wire_offset.wrapping_add(1);
+            } else {
+                float_slot = float_slot.wrapping_add(1);
+                wire_offset = wire_offset.wrapping_add(if matches!(field, WireField::U8Float) {
+                    1
+                } else {
+                    2
+                });
+            }
+            schema = rest;
+        }
+        schema_index = schema_index.wrapping_add(1);
+    }
+    assert!(schema_index < 2, "unknown config wire offset");
+    ConfigWireSlot {
+        slot: 0,
+        field: WireField::RawByte,
+    }
+}
+
+impl WireField {
+    const fn wire_len(self) -> usize {
+        match self {
+            Self::I16Div1
+            | Self::I16Div10
+            | Self::I16Div100
+            | Self::I16Div1000
+            | Self::I16Div10000
+            | Self::I16Div100000
+            | Self::U16Div1
+            | Self::U16Div1000 => 2,
+            Self::U8Float | Self::RawByte => 1,
+        }
+    }
+
+    const fn is_byte(self) -> bool {
+        matches!(self, Self::RawByte)
+    }
+
+    const fn pow10_index(self) -> usize {
+        match self {
+            Self::I16Div1 | Self::U16Div1 | Self::U8Float | Self::RawByte => 0,
+            Self::I16Div10 => 1,
+            Self::I16Div100 => 2,
+            Self::I16Div1000 | Self::U16Div1000 => 3,
+            Self::I16Div10000 => 4,
+            Self::I16Div100000 => 5,
+        }
+    }
+}
+
+const HEAD_SCHEMA: [WireField; 98] = [
+    WireField::I16Div10,     // 4: kp (F 0)
+    WireField::I16Div100,    // 6: kp2 (F 1)
+    WireField::I16Div100000, // 8: ki (F 2)
+    WireField::I16Div10000,  // 10: mahony_kp (F 3)
+    WireField::I16Div10000,  // 12: mahony_kp_roll (F 4)
+    WireField::I16Div100,    // 14: kp_brake (F 5)
+    WireField::I16Div100,    // 16: kp2_brake (F 6)
+    WireField::I16Div1000,   // 18: atr_filter_time_constant (F 7)
+    WireField::I16Div1000,   // 20: atr_filter_on_speed_time_constant (F 8)
+    WireField::I16Div1000,   // 22: atr_filter_off_speed_time_constant (F 9)
+    WireField::I16Div100,    // 24: atr_filter_on_speed_limit (F 10)
+    WireField::I16Div100,    // 26: atr_filter_off_speed_limit (F 11)
+    WireField::I16Div1000,   // 28: torque_tilt_filter_time_constant (F 12)
+    WireField::I16Div1000,   // 30: torque_tilt_filter_on_speed_time_constant (F 13)
+    WireField::I16Div1000,   // 32: torque_tilt_filter_off_speed_time_constant (F 14)
+    WireField::I16Div100,    // 34: torque_tilt_filter_on_speed_limit (F 15)
+    WireField::I16Div100,    // 36: torque_tilt_filter_off_speed_limit (F 16)
+    WireField::I16Div1000,   // 38: turn_tilt_filter_time_constant (F 17)
+    WireField::I16Div1000,   // 40: remote_filter_time_constant (F 18)
+    WireField::U8Float,      // 42: pitch_angle (F 19)
+    WireField::U8Float,      // 43: roll_angle (F 20)
+    WireField::U16Div1000,   // 44: adc1_voltage (F 21)
+    WireField::U16Div1000,   // 46: adc2_voltage (F 22)
+    WireField::RawByte,      // 48: foot_beep_enabled (B 0)
+    WireField::U16Div1000,   // 49: pitch_delay (F 23)
+    WireField::U16Div1000,   // 51: roll_delay (F 24)
+    WireField::U16Div1000,   // 53: switch_half_delay (F 25)
+    WireField::U16Div1000,   // 55: switch_full_delay (F 26)
+    WireField::U16Div1,      // 57: adc_half_erpm (F 27)
+    WireField::RawByte,      // 59: dual_switch (B 1)
+    WireField::RawByte,      // 60: moving_faults_disabled (B 2)
+    WireField::RawByte,      // 61: quickstop_enabled (B 3)
+    WireField::RawByte,      // 62: darkride_enabled (B 4)
+    WireField::RawByte,      // 63: reversestop_enabled (B 5)
+    WireField::I16Div100,    // 64: duty_pushback_angle (F 28)
+    WireField::I16Div100,    // 66: duty_pushback_speed (F 29)
+    WireField::I16Div1000,   // 68: duty_pushback_threshold (F 30)
+    WireField::RawByte,      // 70: duty_beep_enabled (B 6)
+    WireField::I16Div100,    // 71: high_voltage_pushback_angle (F 31)
+    WireField::I16Div100,    // 73: high_voltage_pushback_speed (F 32)
+    WireField::I16Div100,    // 75: high_voltage_threshold (F 33)
+    WireField::I16Div100,    // 77: low_voltage_pushback_angle (F 34)
+    WireField::I16Div100,    // 79: low_voltage_pushback_speed (F 35)
+    WireField::I16Div100,    // 81: low_voltage_threshold (F 36)
+    WireField::U8Float,      // 83: speed_pushback_threshold (F 37)
+    WireField::I16Div100,    // 84: tiltback_return_speed (F 38)
+    WireField::RawByte,      // 86: persistent_fatal_error (B 7)
+    WireField::I16Div1000,   // 87: tiltback_constant (F 39)
+    WireField::U16Div1,      // 89: tiltback_constant_erpm (F 40)
+    WireField::I16Div1000,   // 91: tiltback_variable (F 41)
+    WireField::I16Div100,    // 93: tiltback_variable_max (F 42)
+    WireField::U16Div1,      // 95: tiltback_variable_erpm (F 43)
+    WireField::I16Div100,    // 97: nose_angling_speed (F 44)
+    WireField::RawByte,      // 99: input_tilt_remote_type (B 8)
+    WireField::I16Div100,    // 100: input_tilt_angle_limit (F 45)
+    WireField::RawByte,      // 102: input_tilt_inverted (B 9)
+    WireField::I16Div10000,  // 103: input_tilt_deadband (F 46)
+    WireField::U8Float,      // 105: max_move_speed (F 47)
+    WireField::I16Div10,     // 106: grace_period (F 48)
+    WireField::I16Div100,    // 108: pitch_tolerance (F 49)
+    WireField::I16Div100,    // 110: roll_tolerance (F 50)
+    WireField::I16Div100,    // 112: startup_speed (F 51)
+    WireField::RawByte,      // 114: click_current (B 10)
+    WireField::RawByte,      // 115: simplestart_enabled (B 11)
+    WireField::RawByte,      // 116: pushstart_enabled (B 12)
+    WireField::RawByte,      // 117: dirty_landings_enabled (B 13)
+    WireField::RawByte,      // 118: parking_brake_mode (B 14)
+    WireField::I16Div100,    // 119: brake_current (F 52)
+    WireField::I16Div10,     // 121: ki_limit (F 53)
+    WireField::I16Div100,    // 123: booster_angle (F 54)
+    WireField::I16Div100,    // 125: booster_ramp (F 55)
+    WireField::I16Div100,    // 127: booster_current (F 56)
+    WireField::I16Div100,    // 129: brake_booster_angle (F 57)
+    WireField::I16Div100,    // 131: brake_booster_ramp (F 58)
+    WireField::I16Div100,    // 133: brake_booster_current (F 59)
+    WireField::I16Div100,    // 135: torque_tilt_start_current (F 60)
+    WireField::I16Div100,    // 137: torque_tilt_angle_limit (F 61)
+    WireField::I16Div1000,   // 139: torque_tilt_strength (F 62)
+    WireField::I16Div1000,   // 141: torque_tilt_regen_strength (F 63)
+    WireField::I16Div100,    // 143: turn_tilt_strength (F 64)
+    WireField::I16Div100,    // 145: turn_tilt_angle_limit (F 65)
+    WireField::I16Div100,    // 147: turn_tilt_start_angle (F 66)
+    WireField::U16Div1,      // 149: turn_tilt_start_erpm (F 67)
+    WireField::U16Div1,      // 151: turn_tilt_erpm_boost_raw (F 68)
+    WireField::U16Div1,      // 153: turn_tilt_erpm_boost_end (F 69)
+    WireField::U8Float,      // 155: turn_tilt_yaw_aggregate (F 70)
+    WireField::I16Div1000,   // 156: atr_strength_up (F 71)
+    WireField::I16Div1000,   // 158: atr_strength_down (F 72)
+    WireField::I16Div100,    // 160: atr_threshold_up (F 73)
+    WireField::I16Div100,    // 162: atr_threshold_down (F 74)
+    WireField::I16Div10000,  // 164: atr_speed_boost (F 75)
+    WireField::I16Div100,    // 166: atr_angle_limit (F 76)
+    WireField::I16Div1000,   // 168: atr_transition_boost (F 77)
+    WireField::I16Div100,    // 170: motor_current_filter_frequency (F 78)
+    WireField::I16Div100,    // 172: atr_amps_accel_ratio (F 79)
+    WireField::I16Div100,    // 174: atr_amps_decel_ratio (F 80)
+    WireField::I16Div100,    // 176: brake_tilt_strength (F 81)
+    WireField::I16Div1000,   // 178: brake_tilt_lingering (F 82)
+];
+
+const TAIL_SCHEMA: [WireField; 22] = [
+    WireField::RawByte,     // 247: footpad_adc_swapped (B 15)
+    WireField::RawByte,     // 248: beeper_enabled (B 16)
+    WireField::RawByte,     // 249: disabled (B 17)
+    WireField::I16Div1,     // 250: duty_frequency (F 83)
+    WireField::I16Div10,    // 252: duty_strength (F 84)
+    WireField::I16Div1,     // 254: error_frequency (F 85)
+    WireField::I16Div10,    // 256: error_strength (F 86)
+    WireField::I16Div1,     // 258: vibrate_frequency (F 87)
+    WireField::I16Div10,    // 260: vibrate_strength (F 88)
+    WireField::I16Div10000, // 262: duty_solid_offset (F 89)
+    WireField::I16Div10000, // 264: current_threshold (F 90)
+    WireField::I16Div10000, // 266: min_strength (F 91)
+    WireField::U8Float,     // 268: max_strength_speed (F 92)
+    WireField::I16Div1000,  // 269: strength_curvature (F 93)
+    WireField::RawByte,     // 271: bms.enabled (B 18)
+    WireField::I16Div1000,  // 272: cell_low_voltage (F 94)
+    WireField::I16Div1000,  // 274: cell_high_voltage (F 95)
+    WireField::I16Div1000,  // 276: cell_balance_voltage (F 96)
+    WireField::RawByte,     // 278: cell_high_temperature (B 19)
+    WireField::RawByte,     // 279: cell_low_temperature (B 20)
+    WireField::RawByte,     // 280: bms_high_temperature (B 21)
+    WireField::RawByte,     // 281: meta.is_default (B 22)
+];
+
+const fn schema_wire_len(mut schema: &[WireField]) -> usize {
+    let mut total = 0_usize;
+    while let [field, rest @ ..] = schema {
+        total = total.wrapping_add(field.wire_len());
+        schema = rest;
+    }
+    total
+}
+
+const fn schema_float_count(mut schema: &[WireField]) -> usize {
+    let mut count = 0_usize;
+    while let [field, rest @ ..] = schema {
+        if !field.is_byte() {
+            count = count.wrapping_add(1);
+        }
+        schema = rest;
+    }
+    count
+}
+
+const fn schema_byte_count(mut schema: &[WireField]) -> usize {
+    let mut count = 0_usize;
+    while let [field, rest @ ..] = schema {
+        if field.is_byte() {
+            count = count.wrapping_add(1);
+        }
+        schema = rest;
+    }
+    count
+}
+
+const _: () = {
+    assert!(schema_wire_len(&HEAD_SCHEMA) == HEAD_WIRE_LEN);
+    assert!(schema_wire_len(&TAIL_SCHEMA) == TAIL_WIRE_LEN);
+    assert!(schema_float_count(&HEAD_SCHEMA) == HEAD_FLOAT_COUNT);
+    assert!(schema_byte_count(&HEAD_SCHEMA) == HEAD_BYTE_COUNT);
+    assert!(schema_float_count(&TAIL_SCHEMA) == TAIL_FLOAT_COUNT);
+    assert!(schema_byte_count(&TAIL_SCHEMA) == TAIL_BYTE_COUNT);
+    assert!(
+        schema_float_count(&HEAD_SCHEMA).wrapping_add(schema_float_count(&TAIL_SCHEMA))
+            == N_CONFIG_FLOATS
+    );
+    assert!(
+        schema_byte_count(&HEAD_SCHEMA).wrapping_add(schema_byte_count(&TAIL_SCHEMA))
+            == N_CONFIG_BYTES
+    );
+    assert!(
+        SIGNATURE_LEN
+            .wrapping_add(HEAD_WIRE_LEN)
+            .wrapping_add(LED_BYTES_LEN)
+            .wrapping_add(TAIL_WIRE_LEN)
+            == FLOAT_OUT_BOY_CONFIG_LEN
+    );
+    assert!(TAIL_END == FLOAT_OUT_BOY_CONFIG_LEN);
+};
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn ratio_or_zero(value: f32) -> Ratio {
+    Ratio::from_ratio(value).unwrap_or(Ratio::ZERO)
+}
+
+fn decode_region(
+    schema: &[WireField],
+    src: &[u8],
+    floats: &mut [f32],
+    bytes: &mut [u8],
+    fi: &mut usize,
+    bi: &mut usize,
+) {
+    let mut iter = src.iter().copied();
+    for &field in schema {
+        let scale = POW10.get(field.pow10_index()).copied().unwrap_or(1.0);
+        match field {
+            WireField::RawByte => {
+                let Some(b) = iter.next() else {
+                    return;
+                };
+                if let Some(slot) = bytes.get_mut(*bi) {
+                    *slot = b;
+                }
+                *bi = bi.wrapping_add(1);
+            }
+            WireField::U8Float => {
+                let Some(b) = iter.next() else {
+                    return;
+                };
+                if let Some(slot) = floats.get_mut(*fi) {
+                    *slot = f32::from(b);
+                }
+                *fi = fi.wrapping_add(1);
+            }
+            WireField::U16Div1 | WireField::U16Div1000 => {
+                let (Some(b0), Some(b1)) = (iter.next(), iter.next()) else {
+                    return;
+                };
+                if let Some(slot) = floats.get_mut(*fi) {
+                    *slot = f32::from(u16::from_be_bytes([b0, b1])) / scale;
+                }
+                *fi = fi.wrapping_add(1);
+            }
+            WireField::I16Div1
+            | WireField::I16Div10
+            | WireField::I16Div100
+            | WireField::I16Div1000
+            | WireField::I16Div10000
+            | WireField::I16Div100000 => {
+                let (Some(b0), Some(b1)) = (iter.next(), iter.next()) else {
+                    return;
+                };
+                if let Some(slot) = floats.get_mut(*fi) {
+                    *slot = f32::from(i16::from_be_bytes([b0, b1])) / scale;
+                }
+                *fi = fi.wrapping_add(1);
+            }
+        }
+    }
+}
+
+struct WordPacker<'a> {
+    words: &'a mut [u32],
+    word_idx: usize,
+    buf: [u8; 4],
+    byte_idx: usize,
+}
+
+impl<'a> WordPacker<'a> {
+    fn new(words: &'a mut [u32]) -> Self {
+        Self {
+            words,
+            word_idx: 0,
+            buf: [0; 4],
+            byte_idx: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        if let Some(slot) = self.buf.get_mut(self.byte_idx) {
+            *slot = byte;
+        }
+        self.byte_idx = self.byte_idx.wrapping_add(1);
+        if self.byte_idx == 4 {
+            if let Some(word) = self.words.get_mut(self.word_idx) {
+                *word = u32::from_le_bytes(self.buf);
+            }
+            self.word_idx = self.word_idx.wrapping_add(1);
+            self.buf = [0; 4];
+            self.byte_idx = 0;
+        }
+    }
+
+    fn push_slice(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.push(byte);
+        }
+    }
+
+    fn finish(self) {
+        if self.byte_idx != 0
+            && let Some(word) = self.words.get_mut(self.word_idx)
+        {
+            *word = u32::from_le_bytes(self.buf);
+        }
+    }
+}
+
+fn encode_region_words(
+    schema: &[WireField],
+    floats: &[f32],
+    bytes: &[u8],
+    out: &mut WordPacker<'_>,
+    fi: &mut usize,
+    bi: &mut usize,
+) {
+    for &field in schema {
+        let scale = POW10.get(field.pow10_index()).copied().unwrap_or(1.0);
+        match field {
+            WireField::RawByte => {
+                out.push(bytes.get(*bi).copied().unwrap_or(0));
+                *bi = bi.wrapping_add(1);
+            }
+            WireField::U8Float => {
+                let value = floats.get(*fi).copied().unwrap_or(0.0);
+                out.push(vesc_protocol::buffer::saturating_round_f32_to_u8(value));
+                *fi = fi.wrapping_add(1);
+            }
+            WireField::U16Div1 | WireField::U16Div1000 => {
+                let value = floats.get(*fi).copied().unwrap_or(0.0);
+                out.push_slice(
+                    &vesc_protocol::buffer::saturating_round_f32_to_u16(value * scale)
+                        .to_be_bytes(),
+                );
+                *fi = fi.wrapping_add(1);
+            }
+            WireField::I16Div1
+            | WireField::I16Div10
+            | WireField::I16Div100
+            | WireField::I16Div1000
+            | WireField::I16Div10000
+            | WireField::I16Div100000 => {
+                let value = floats.get(*fi).copied().unwrap_or(0.0);
+                out.push_slice(
+                    &vesc_protocol::buffer::saturating_round_f32_to_i16(value * scale)
+                        .to_be_bytes(),
+                );
+                *fi = fi.wrapping_add(1);
+            }
+        }
+    }
+}
+
+pub(crate) const DEFAULT_BALANCE_LOOP_CONFIG: LoopConfig = LoopConfig {
+    kp: AngleCurrentGain::new(200.0 / 10.0),
+    kp2: RateCurrentGain::new(60.0 / 100.0),
+    ki: IntegralCurrentGain::new(500.0 / 100_000.0),
+    kp_brake: PidScale::new(1.0),
+    kp2_brake: PidScale::new(1.0),
+    ki_limit: MotorCurrentLimit::from_amps(300.0 / 10.0),
+    booster_angle: Angle::from_degrees(800.0 / 100.0),
+    booster_ramp: Angle::from_degrees(400.0 / 100.0),
+    booster_current: MotorCurrent::from_amps(0.0 / 100.0),
+    brkbooster_angle: Angle::from_degrees(800.0 / 100.0),
+    brkbooster_ramp: Angle::from_degrees(400.0 / 100.0),
+    brkbooster_current: MotorCurrent::from_amps(0.0 / 100.0),
+};
+pub(crate) const DEFAULT_BRAKE_CURRENT: MotorCurrent = MotorCurrent::from_amps(600.0 / 100.0);
+pub(crate) const DEFAULT_PARKING_BRAKE_MODE: FloatOutBoyParkingBrakeMode =
+    FloatOutBoyParkingBrakeMode::IDLE;
+pub(crate) const DEFAULT_MAHONY_KP: MahonyPitchGain = MahonyPitchGain::new(20_000.0 / 10_000.0);
+pub(crate) const DEFAULT_MAHONY_KP_ROLL: MahonyRollGain = MahonyRollGain::new(14_000.0 / 10_000.0);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FloatOutBoyConfig {
+    floats: [f32; N_CONFIG_FLOATS],
+    bytes: [u8; N_CONFIG_BYTES],
+    led_bytes: [u8; LED_BYTES_LEN],
+}
+
+impl Default for FloatOutBoyConfig {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl FloatOutBoyConfig {
+    pub(crate) const ZEROED: Self = Self {
+        floats: [0.0; N_CONFIG_FLOATS],
+        bytes: [0; N_CONFIG_BYTES],
+        led_bytes: [0; LED_BYTES_LEN],
+    };
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn set_slot_raw(&mut self, target: ConfigWireSlot, raw: u16) {
+        match target.field {
+            WireField::RawByte => {
+                if let Some(slot) = self.bytes.get_mut(usize::from(target.slot)) {
+                    *slot = raw.to_le_bytes()[0];
+                }
+            }
+            WireField::U8Float => {
+                if let Some(slot) = self.floats.get_mut(usize::from(target.slot)) {
+                    *slot = f32::from(raw.to_le_bytes()[0]);
+                }
+            }
+            WireField::I16Div1
+            | WireField::I16Div10
+            | WireField::I16Div100
+            | WireField::I16Div1000
+            | WireField::I16Div10000
+            | WireField::I16Div100000 => {
+                if let Some(slot) = self.floats.get_mut(usize::from(target.slot)) {
+                    *slot = f32::from(raw.cast_signed())
+                        / POW10
+                            .get(target.field.pow10_index())
+                            .copied()
+                            .unwrap_or(1.0);
+                }
+            }
+            WireField::U16Div1 | WireField::U16Div1000 => {
+                if let Some(slot) = self.floats.get_mut(usize::from(target.slot)) {
+                    *slot = f32::from(raw)
+                        / POW10
+                            .get(target.field.pow10_index())
+                            .copied()
+                            .unwrap_or(1.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_slot_i16(&mut self, target: ConfigWireSlot, raw: i16) {
+        self.set_slot_raw(target, raw.cast_unsigned());
+    }
+
+    #[inline]
+    pub(crate) fn set_slot_u16(&mut self, target: ConfigWireSlot, raw: u16) {
+        self.set_slot_raw(target, raw);
+    }
+
+    #[inline]
+    pub(crate) fn set_slot_u8(&mut self, target: ConfigWireSlot, raw: u8) {
+        self.set_slot_raw(target, u16::from(raw));
+    }
+
+    #[inline]
+    pub(crate) const fn default_balance_loop_config() -> LoopConfig {
+        DEFAULT_BALANCE_LOOP_CONFIG
+    }
+
+    #[inline]
+    pub(crate) fn parse_serialized(bytes: &[u8]) -> Option<(Self, BmsConfig)> {
+        let mut cfg = Self::ZEROED;
+        let bms = cfg.parse_into_staging(bytes)?;
+        Some((cfg, bms))
+    }
+
+    pub(crate) fn init_defaults_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        let zeroed = vescpkg_rs::init_zeroed_in_place!(FloatOutBoyConfig {
+            zeroed {
+                floats: vescpkg_rs::pin_init::zeroed(),
+                bytes: vescpkg_rs::pin_init::zeroed(),
+                led_bytes: vescpkg_rs::pin_init::zeroed(),
+            }
+        });
+        vescpkg_rs::pin_init::init_then_zeroed(zeroed, Self::reset_to_defaults_in_place)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_via_wire<R>(
+        &mut self,
+        f: impl FnOnce(&mut FloatOutBoyConfigEditor<'_>) -> R,
+    ) -> R {
+        let mut image = self.to_image();
+        let mut editor = image.editor();
+        let out = f(&mut editor);
+        self.decode_from_bytes(image.as_bytes());
+        out
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn defaults() -> Self {
+        let mut config = Self {
+            floats: [0.0; N_CONFIG_FLOATS],
+            bytes: [0; N_CONFIG_BYTES],
+            led_bytes: [0; LED_BYTES_LEN],
+        };
+        config.decode_from_bytes(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
+        config
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn decode_from_bytes(&mut self, raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
+        let mut fi = 0_usize;
+        let mut bi = 0_usize;
+        if let Some(src) = raw.get(HEAD_OFFSET..HEAD_END) {
+            decode_region(
+                &HEAD_SCHEMA,
+                src,
+                &mut self.floats,
+                &mut self.bytes,
+                &mut fi,
+                &mut bi,
+            );
+        }
+        if let Some(src) = raw.get(LED_BYTES_OFFSET..TAIL_OFFSET) {
+            for (dst, src) in self.led_bytes.iter_mut().zip(src) {
+                *dst = *src;
+            }
+        }
+        if let Some(src) = raw.get(TAIL_OFFSET..TAIL_END) {
+            decode_region(
+                &TAIL_SCHEMA,
+                src,
+                &mut self.floats,
+                &mut self.bytes,
+                &mut fi,
+                &mut bi,
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn encode_into_words(&self, out: &mut [u32; crate::package::CONFIG_SEQLOCK_WORDS]) {
+        let mut packer = WordPacker::new(out);
+        packer.push_slice(&FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES);
+        let mut fi = 0_usize;
+        let mut bi = 0_usize;
+        encode_region_words(
+            &HEAD_SCHEMA,
+            &self.floats,
+            &self.bytes,
+            &mut packer,
+            &mut fi,
+            &mut bi,
+        );
+        packer.push_slice(&self.led_bytes);
+        encode_region_words(
+            &TAIL_SCHEMA,
+            &self.floats,
+            &self.bytes,
+            &mut packer,
+            &mut fi,
+            &mut bi,
+        );
+        packer.finish();
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn encode_into_bytes(&self, out: &mut [u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
+        let mut words = [0_u32; crate::package::CONFIG_SEQLOCK_WORDS];
+        self.encode_into_words(&mut words);
+        crate::package::unpack_config_bytes_le(&words, out);
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn from_image(image: &FloatOutBoyConfigImage) -> Self {
+        let mut config = Self::ZEROED;
+        config.decode_from_bytes(image.as_bytes());
+        config
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn encode_to_image(&self, image: &mut FloatOutBoyConfigImage) {
+        let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+        self.encode_into_bytes(&mut raw);
+        let _ = image.write_payload_bytes(SIGNATURE_LEN, raw.get(SIGNATURE_LEN..).unwrap_or(&[]));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_image(self) -> FloatOutBoyConfigImage {
+        let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+        self.encode_into_bytes(&mut raw);
+        FloatOutBoyConfigImage::from_raw_bytes(raw)
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn parse_into_staging(&mut self, bytes: &[u8]) -> Option<BmsConfig> {
+        let raw = <&[u8; FLOAT_OUT_BOY_CONFIG_LEN]>::try_from(bytes).ok()?;
+        if !raw.starts_with(&FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES) {
+            return None;
+        }
+        self.decode_from_bytes(raw);
+        self.parse_runtime_settings()
+    }
+
+    pub(crate) fn parse_runtime_settings(&self) -> Option<BmsConfig> {
+        let balance = self.balance();
+        let haptic = self.haptic();
+        ((0.01..=4.0).contains(&balance.atr_filter_time_constant().as_seconds())
+            && (0.0..1.0).contains(&self.float(F_INPUT_TILT_DEADBAND))
+            && self.input_tilt_remote_type() <= 2
+            && u8::from(self.motor_control().parking_brake_mode()) <= 2
+            && decode_led_effects_opt(self.led_effects_bytes(), None)
+            && self.led_hardware().is_some()
+            && balance
+                .turn_tilt_erpm_boost_end()
+                .as_revolutions_per_minute()
+                > 0.0
+            && balance.turn_tilt_yaw_aggregate().as_degrees() > 0.0
+            && balance.atr_amps_accel_ratio().value() > 0.0
+            && balance.atr_amps_decel_ratio().value() > 0.0
+            && haptic.duty_frequency().as_hertz() > 0.0
+            && haptic.error_frequency().as_hertz() > 0.0
+            && haptic.vibrate_frequency().as_hertz() > 0.0)
+            .then_some(())?;
+        self.bms().validated_monitoring_config()
+    }
+
+    pub(crate) fn reset_to_defaults_in_place(&mut self) {
+        self.decode_from_bytes(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn reset_tune_defaults_in_place(&mut self) {
+        let mut image = FloatOutBoyConfigImage::defaults();
+        self.encode_to_image(&mut image);
+        image.reset_tune_defaults_in_place();
+        self.decode_from_bytes(image.as_bytes());
+    }
+
+    pub(crate) fn control_section_eq(&self, other: &Self) -> bool {
+        let floats_eq = self
+            .floats
+            .get(..HEAD_FLOAT_COUNT)
+            .zip(other.floats.get(..HEAD_FLOAT_COUNT))
+            .is_some_and(|(a, b)| {
+                a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            });
+        let bytes_eq = self
+            .bytes
+            .get(..HEAD_BYTE_COUNT)
+            .zip(other.bytes.get(..HEAD_BYTE_COUNT))
+            .is_some_and(|(a, b)| a == b);
+        floats_eq && bytes_eq
+    }
+
+    pub(crate) fn led_effects_bytes(&self) -> &[u8] {
+        self.led_bytes.get(..LED_EFFECTS_LEN).unwrap_or_default()
+    }
+
+    pub(crate) fn hardware_led_config_bytes(&self) -> &[u8] {
+        self.led_bytes.get(LED_EFFECTS_LEN..).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn led_effects(&self) -> Option<FloatOutBoyLedsConfig> {
+        decode_led_effects(self.led_effects_bytes())
+    }
+
+    pub(crate) fn led_hardware(&self) -> Option<FloatOutBoyHardwareLedsConfig> {
+        decode_led_hardware(self.hardware_led_config_bytes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn led_configs(
+        &self,
+    ) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
+        Some((self.led_hardware()?, self.led_effects()?))
+    }
+
+    pub(crate) fn has_valid_led_effects(&self) -> bool {
+        decode_led_effects_opt(self.led_effects_bytes(), None)
+    }
+
+    pub(crate) fn balance_loop_config(&self) -> LoopConfig {
+        let balance = self.balance();
+        LoopConfig {
+            kp: balance.kp(),
+            kp2: balance.kp2(),
+            ki: balance.ki(),
+            kp_brake: balance.kp_brake(),
+            kp2_brake: balance.kp2_brake(),
+            ki_limit: balance.ki_limit(),
+            booster_angle: balance.booster_angle(),
+            booster_ramp: balance.booster_ramp(),
+            booster_current: balance.booster_current(),
+            brkbooster_angle: balance.brake_booster_angle(),
+            brkbooster_ramp: balance.brake_booster_ramp(),
+            brkbooster_current: balance.brake_booster_current(),
+        }
+    }
+
+    pub(crate) fn footpad_adc_mapping(&self) -> FloatOutBoyFootpadAdcMapping {
+        FloatOutBoyFootpadAdcMapping::from_swapped(self.footpad_adc_swapped())
+    }
+
+    #[inline]
+    fn float(&self, index: usize) -> f32 {
+        self.floats.get(index).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    fn set_float(&mut self, index: usize, value: f32) {
+        if let Some(slot) = self.floats.get_mut(index) {
+            *slot = value;
+        }
+    }
+
+    #[inline]
+    fn byte(&self, index: usize) -> u8 {
+        self.bytes.get(index).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn set_byte(&mut self, index: usize, value: u8) {
+        if let Some(slot) = self.bytes.get_mut(index) {
+            *slot = value;
+        }
+    }
+
+    #[inline]
+    fn flag(&self, index: usize) -> bool {
+        self.byte(index) != 0
+    }
+
+    #[inline]
+    fn led_byte(&self, wire_offset: usize) -> u8 {
+        self.led_bytes
+            .get(wire_offset.wrapping_sub(LED_BYTES_OFFSET))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn led_ratio(&self, wire_offset: usize) -> Ratio {
+        let start = wire_offset.wrapping_sub(LED_BYTES_OFFSET);
+        let Some(end) = start.checked_add(2) else {
+            return Ratio::ZERO;
+        };
+        let Some(raw) = self
+            .led_bytes
+            .get(start..end)
+            .and_then(|s| <&[u8; 2]>::try_from(s).ok())
+        else {
+            return Ratio::ZERO;
+        };
+        ratio_or_zero(f32::from(i16::from_be_bytes(*raw)) / 10_000.0)
+    }
+
+    // Direct cold setters.
+    pub(crate) fn set_disabled(&mut self, disabled: bool) {
+        self.set_byte(B_DISABLED, u8::from(disabled));
+    }
+
+    pub(crate) fn clear_meta_is_default(&mut self) {
+        self.set_byte(B_META_IS_DEFAULT, 0);
+    }
+
+    pub(crate) fn keep_enabled_while_running(&mut self) {
+        self.set_byte(B_DISABLED, 0);
+    }
+
+    // Borrowed section views.
+    #[inline]
+    pub(crate) fn balance(&self) -> FloatOutBoyBalanceView<'_> {
+        FloatOutBoyBalanceView(self)
+    }
+
+    #[inline]
+    pub(crate) fn filter(&self) -> FloatOutBoyFilterView<'_> {
+        FloatOutBoyFilterView(self)
+    }
+
+    #[inline]
+    pub(crate) fn faults(&self) -> FloatOutBoyFaultView<'_> {
+        FloatOutBoyFaultView(self)
+    }
+
+    #[inline]
+    pub(crate) fn startup(&self) -> FloatOutBoyStartupView<'_> {
+        FloatOutBoyStartupView(self)
+    }
+
+    #[inline]
+    pub(crate) fn motor_control(&self) -> FloatOutBoyMotorControlView<'_> {
+        FloatOutBoyMotorControlView(self)
+    }
+
+    #[inline]
+    pub(crate) fn bms(&self) -> FloatOutBoyBmsView<'_> {
+        FloatOutBoyBmsView(self)
+    }
+
+    #[inline]
+    pub(crate) fn haptic(&self) -> FloatOutBoyHapticView<'_> {
+        FloatOutBoyHapticView(self)
+    }
+
+    #[inline]
+    pub(crate) fn metadata(&self) -> FloatOutBoyMetadataView<'_> {
+        FloatOutBoyMetadataView(self)
+    }
+
+    #[inline]
+    pub(crate) fn remote(&self) -> FloatOutBoyRemoteView<'_> {
+        FloatOutBoyRemoteView(self)
+    }
+
+    // Top-level getters matching FloatOutBoyCoreSchema.
+    #[inline]
+    pub(crate) fn motor_current_filter_frequency(&self) -> Frequency {
+        Frequency::from_hertz(self.float(F_MOTOR_CURRENT_FILTER_FREQUENCY))
+    }
+
+    #[inline]
+    pub(crate) fn duty_pushback_angle(&self) -> Angle {
+        Angle::from_degrees(self.float(F_DUTY_PUSHBACK_ANGLE))
+    }
+
+    #[inline]
+    pub(crate) fn duty_pushback_speed(&self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.float(F_DUTY_PUSHBACK_SPEED))
+    }
+
+    #[inline]
+    pub(crate) fn duty_pushback_threshold(&self) -> Ratio {
+        ratio_or_zero(self.float(F_DUTY_PUSHBACK_THRESHOLD))
+    }
+
+    #[inline]
+    pub(crate) fn duty_beep_enabled(&self) -> bool {
+        self.flag(B_DUTY_BEEP_ENABLED)
+    }
+
+    #[inline]
+    pub(crate) fn foot_beep_enabled(&self) -> bool {
+        self.flag(B_FOOT_BEEP_ENABLED)
+    }
+
+    #[inline]
+    pub(crate) fn tiltback_return_speed(&self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.float(F_TILTBACK_RETURN_SPEED))
+    }
+
+    #[inline]
+    pub(crate) fn persistent_fatal_error(&self) -> bool {
+        self.flag(B_PERSISTENT_FATAL_ERROR)
+    }
+
+    #[inline]
+    pub(crate) fn tiltback_constant(&self) -> Angle {
+        Angle::from_degrees(self.float(F_TILTBACK_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn tiltback_constant_erpm(&self) -> ElectricalSpeed {
+        ElectricalSpeed::from_revolutions_per_minute(self.float(F_TILTBACK_CONSTANT_ERPM))
+    }
+
+    #[inline]
+    pub(crate) fn tiltback_variable(&self) -> PidScale {
+        PidScale::new(self.float(F_TILTBACK_VARIABLE))
+    }
+
+    #[inline]
+    pub(crate) fn tiltback_variable_max(&self) -> Angle {
+        Angle::from_degrees(self.float(F_TILTBACK_VARIABLE_MAX))
+    }
+
+    #[inline]
+    pub(crate) fn tiltback_variable_erpm(&self) -> ElectricalSpeed {
+        ElectricalSpeed::from_revolutions_per_minute(self.float(F_TILTBACK_VARIABLE_ERPM))
+    }
+
+    #[inline]
+    pub(crate) fn nose_angling_speed(&self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.float(F_NOSE_ANGLING_SPEED))
+    }
+
+    #[inline]
+    pub(crate) fn input_tilt_angle_limit(&self) -> Angle {
+        Angle::from_degrees(self.float(F_INPUT_TILT_ANGLE_LIMIT))
+    }
+
+    #[inline]
+    pub(crate) fn high_voltage_pushback_angle(&self) -> Angle {
+        Angle::from_degrees(self.float(F_HIGH_VOLTAGE_PUSHBACK_ANGLE))
+    }
+
+    #[inline]
+    pub(crate) fn high_voltage_pushback_speed(&self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.float(F_HIGH_VOLTAGE_PUSHBACK_SPEED))
+    }
+
+    #[inline]
+    pub(crate) fn high_voltage_threshold(&self) -> Voltage {
+        Voltage::from_volts(self.float(F_HIGH_VOLTAGE_THRESHOLD))
+    }
+
+    #[inline]
+    pub(crate) fn low_voltage_pushback_angle(&self) -> Angle {
+        Angle::from_degrees(self.float(F_LOW_VOLTAGE_PUSHBACK_ANGLE))
+    }
+
+    #[inline]
+    pub(crate) fn low_voltage_pushback_speed(&self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.float(F_LOW_VOLTAGE_PUSHBACK_SPEED))
+    }
+
+    #[inline]
+    pub(crate) fn low_voltage_threshold(&self) -> Voltage {
+        Voltage::from_volts(self.float(F_LOW_VOLTAGE_THRESHOLD))
+    }
+
+    #[inline]
+    pub(crate) fn beeper_enabled(&self) -> bool {
+        self.flag(B_BEEPER_ENABLED)
+    }
+
+    #[inline]
+    pub(crate) fn leds_enabled(&self) -> bool {
+        self.led_byte(180) != 0
+    }
+
+    #[inline]
+    pub(crate) fn headlights_enabled(&self) -> bool {
+        self.led_byte(181) != 0
+    }
+
+    #[inline]
+    pub(crate) fn lights_off_when_lifted(&self) -> bool {
+        self.led_byte(184) != 0
+    }
+
+    #[inline]
+    pub(crate) fn front_brightness(&self) -> Ratio {
+        self.led_ratio(187)
+    }
+
+    #[inline]
+    pub(crate) fn headlights_brightness(&self) -> Ratio {
+        self.led_ratio(201)
+    }
+
+    #[inline]
+    pub(crate) fn status_brightness_off(&self) -> Ratio {
+        self.led_ratio(214)
+    }
+
+    #[inline]
+    pub(crate) fn status_brightness_on(&self) -> Ratio {
+        self.led_ratio(216)
+    }
+
+    #[inline]
+    pub(crate) fn input_tilt_remote_type(&self) -> u8 {
+        self.byte(B_INPUT_TILT_REMOTE_TYPE)
+    }
+
+    #[inline]
+    pub(crate) fn input_tilt_inverted(&self) -> bool {
+        self.flag(B_INPUT_TILT_INVERTED)
+    }
+
+    #[inline]
+    pub(crate) fn input_tilt_deadband(&self) -> Ratio {
+        ratio_or_zero(self.float(F_INPUT_TILT_DEADBAND))
+    }
+
+    #[inline]
+    pub(crate) fn footpad_adc_swapped(&self) -> bool {
+        self.flag(B_FOOTPAD_ADC_SWAPPED)
+    }
+
+    #[inline]
+    pub(crate) fn speed_pushback_threshold(&self) -> Speed {
+        Speed::from_kilometers_per_hour(self.float(F_SPEED_PUSHBACK_THRESHOLD))
+    }
+
+    #[inline]
+    pub(crate) fn hardware_led_mode(&self) -> FloatOutBoyLedMode {
+        wire_led_mode(WireByte::new(self.led_byte(232)))
+    }
+
+    #[inline]
+    pub(crate) fn hardware_led_pin(&self) -> FloatOutBoyLedPin {
+        wire_led_pin(WireByte::new(self.led_byte(233)))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyBalanceView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyBalanceView<'_> {
+    #[inline]
+    pub(crate) fn kp(self) -> AngleCurrentGain {
+        AngleCurrentGain::new(self.0.float(F_KP))
+    }
+
+    #[inline]
+    pub(crate) fn kp2(self) -> RateCurrentGain {
+        RateCurrentGain::new(self.0.float(F_KP2))
+    }
+
+    #[inline]
+    pub(crate) fn ki(self) -> IntegralCurrentGain {
+        IntegralCurrentGain::new(self.0.float(F_KI))
+    }
+
+    #[inline]
+    pub(crate) fn kp_brake(self) -> PidScale {
+        PidScale::new(self.0.float(F_KP_BRAKE))
+    }
+
+    #[inline]
+    pub(crate) fn kp2_brake(self) -> PidScale {
+        PidScale::new(self.0.float(F_KP2_BRAKE))
+    }
+
+    #[inline]
+    pub(crate) fn ki_limit(self) -> MotorCurrentLimit {
+        motor_current_limit(MotorCurrent::from_amps(self.0.float(F_KI_LIMIT)))
+    }
+
+    #[inline]
+    pub(crate) fn booster_angle(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_BOOSTER_ANGLE))
+    }
+
+    #[inline]
+    pub(crate) fn booster_ramp(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_BOOSTER_RAMP))
+    }
+
+    #[inline]
+    pub(crate) fn booster_current(self) -> MotorCurrent {
+        MotorCurrent::from_amps(self.0.float(F_BOOSTER_CURRENT))
+    }
+
+    #[inline]
+    pub(crate) fn brake_booster_angle(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_BRAKE_BOOSTER_ANGLE))
+    }
+
+    #[inline]
+    pub(crate) fn brake_booster_ramp(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_BRAKE_BOOSTER_RAMP))
+    }
+
+    #[inline]
+    pub(crate) fn brake_booster_current(self) -> MotorCurrent {
+        MotorCurrent::from_amps(self.0.float(F_BRAKE_BOOSTER_CURRENT))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_start_current(self) -> MotorCurrent {
+        MotorCurrent::from_amps(self.0.float(F_TORQUE_TILT_START_CURRENT))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_angle_limit(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_TORQUE_TILT_ANGLE_LIMIT))
+    }
+
+    #[inline]
+    pub(crate) fn atr_filter_time_constant(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_ATR_FILTER_TIME_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn atr_filter_on_speed_time_constant(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_ATR_FILTER_ON_SPEED_TIME_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn atr_filter_off_speed_time_constant(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_ATR_FILTER_OFF_SPEED_TIME_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn atr_filter_on_speed_limit(self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.0.float(F_ATR_FILTER_ON_SPEED_LIMIT))
+    }
+
+    #[inline]
+    pub(crate) fn atr_filter_off_speed_limit(self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.0.float(F_ATR_FILTER_OFF_SPEED_LIMIT))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_filter_time_constant(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_TORQUE_TILT_FILTER_TIME_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_filter_on_speed_time_constant(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_TORQUE_TILT_FILTER_ON_SPEED_TIME_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_filter_off_speed_time_constant(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_TORQUE_TILT_FILTER_OFF_SPEED_TIME_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_filter_on_speed_limit(self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.0.float(F_TORQUE_TILT_FILTER_ON_SPEED_LIMIT))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_filter_off_speed_limit(self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.0.float(F_TORQUE_TILT_FILTER_OFF_SPEED_LIMIT))
+    }
+
+    #[inline]
+    pub(crate) fn turn_tilt_filter_time_constant(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_TURN_TILT_FILTER_TIME_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn remote_filter_time_constant(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_REMOTE_FILTER_TIME_CONSTANT))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_strength(self) -> PidScale {
+        PidScale::new(self.0.float(F_TORQUE_TILT_STRENGTH))
+    }
+
+    #[inline]
+    pub(crate) fn torque_tilt_regen_strength(self) -> PidScale {
+        PidScale::new(self.0.float(F_TORQUE_TILT_REGEN_STRENGTH))
+    }
+
+    #[inline]
+    pub(crate) fn turn_tilt_strength(self) -> PidScale {
+        PidScale::new(self.0.float(F_TURN_TILT_STRENGTH))
+    }
+
+    #[inline]
+    pub(crate) fn turn_tilt_angle_limit(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_TURN_TILT_ANGLE_LIMIT))
+    }
+
+    #[inline]
+    pub(crate) fn turn_tilt_start_angle(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_TURN_TILT_START_ANGLE))
+    }
+
+    #[inline]
+    pub(crate) fn turn_tilt_start_erpm(self) -> ElectricalSpeed {
+        ElectricalSpeed::from_revolutions_per_minute(self.0.float(F_TURN_TILT_START_ERPM))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn turn_tilt_erpm_boost_raw(self) -> ElectricalSpeed {
+        ElectricalSpeed::from_revolutions_per_minute(self.0.float(F_TURN_TILT_ERPM_BOOST_RAW))
+    }
+
+    #[inline]
+    pub(crate) fn turn_tilt_erpm_boost_f32(self) -> f32 {
+        self.0.float(F_TURN_TILT_ERPM_BOOST_RAW)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn turn_tilt_erpm_boost(self) -> u16 {
+        vesc_protocol::buffer::saturating_round_f32_to_u16(self.0.float(F_TURN_TILT_ERPM_BOOST_RAW))
+    }
+
+    #[inline]
+    pub(crate) fn turn_tilt_erpm_boost_end(self) -> Rpm {
+        ElectricalSpeed::from_revolutions_per_minute(self.0.float(F_TURN_TILT_ERPM_BOOST_END)).rpm()
+    }
+
+    #[inline]
+    pub(crate) fn turn_tilt_yaw_aggregate(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_TURN_TILT_YAW_AGGREGATE))
+    }
+
+    #[inline]
+    pub(crate) fn atr_strength_up(self) -> PidScale {
+        PidScale::new(self.0.float(F_ATR_STRENGTH_UP))
+    }
+
+    #[inline]
+    pub(crate) fn atr_strength_down(self) -> PidScale {
+        PidScale::new(self.0.float(F_ATR_STRENGTH_DOWN))
+    }
+
+    #[inline]
+    pub(crate) fn atr_threshold_up(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_ATR_THRESHOLD_UP))
+    }
+
+    #[inline]
+    pub(crate) fn atr_threshold_down(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_ATR_THRESHOLD_DOWN))
+    }
+
+    #[inline]
+    pub(crate) fn atr_speed_boost(self) -> PidScale {
+        PidScale::new(self.0.float(F_ATR_SPEED_BOOST))
+    }
+
+    #[inline]
+    pub(crate) fn atr_angle_limit(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_ATR_ANGLE_LIMIT))
+    }
+
+    #[inline]
+    pub(crate) fn atr_transition_boost(self) -> PidScale {
+        PidScale::new(self.0.float(F_ATR_TRANSITION_BOOST))
+    }
+
+    #[inline]
+    pub(crate) fn atr_amps_accel_ratio(self) -> PidScale {
+        PidScale::new(self.0.float(F_ATR_AMPS_ACCEL_RATIO))
+    }
+
+    #[inline]
+    pub(crate) fn atr_amps_decel_ratio(self) -> PidScale {
+        PidScale::new(self.0.float(F_ATR_AMPS_DECEL_RATIO))
+    }
+
+    #[inline]
+    pub(crate) fn brake_tilt_strength(self) -> PidScale {
+        PidScale::new(self.0.float(F_BRAKE_TILT_STRENGTH))
+    }
+
+    #[inline]
+    pub(crate) fn brake_tilt_lingering(self) -> PidScale {
+        PidScale::new(self.0.float(F_BRAKE_TILT_LINGERING))
     }
 
     pub(crate) fn torque_tilt_filter(
@@ -779,17 +2427,1149 @@ impl FloatOutBoyBalanceConfig<'_> {
     }
 }
 
-// The pinned cutoff serializes remote move fields immediately before startup
-// tolerances.
-#[expect(
-    dead_code,
-    reason = "schema fields drive generated VescConfig descriptors"
-)]
-#[derive(VescConfig)]
-#[vesc_config(len = FLOAT_OUT_BOY_CONFIG_LEN, view = FloatOutBoyRemoteConfig)]
-pub(crate) struct FloatOutBoyRemoteSchema {
-    #[vesc_config(offset = 105, wire_byte, map = wire_speed_kph)]
-    max_move_speed: Speed,
-    #[vesc_config(offset = 106, scale = 10.0)]
-    grace_period: VescSeconds,
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyFilterView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyFilterView<'_> {
+    #[inline]
+    pub(crate) fn mahony_kp(self) -> MahonyPitchGain {
+        MahonyPitchGain::new(self.0.float(F_MAHONY_KP))
+    }
+
+    #[inline]
+    pub(crate) fn mahony_kp_roll(self) -> MahonyRollGain {
+        MahonyRollGain::new(self.0.float(F_MAHONY_KP_ROLL))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyFaultView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyFaultView<'_> {
+    #[inline]
+    pub(crate) fn pitch_angle(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_PITCH_ANGLE))
+    }
+
+    #[inline]
+    pub(crate) fn roll_angle(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_ROLL_ANGLE))
+    }
+
+    #[inline]
+    pub(crate) fn adc_half_erpm(self) -> ElectricalSpeed {
+        ElectricalSpeed::from_revolutions_per_minute(self.0.float(F_ADC_HALF_ERPM))
+    }
+
+    #[inline]
+    pub(crate) fn adc1_voltage(self) -> Voltage {
+        Voltage::from_volts(self.0.float(F_ADC1_VOLTAGE))
+    }
+
+    #[inline]
+    pub(crate) fn adc2_voltage(self) -> Voltage {
+        Voltage::from_volts(self.0.float(F_ADC2_VOLTAGE))
+    }
+
+    #[inline]
+    pub(crate) fn pitch_delay(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_PITCH_DELAY))
+    }
+
+    #[inline]
+    pub(crate) fn roll_delay(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_ROLL_DELAY))
+    }
+
+    #[inline]
+    pub(crate) fn switch_half_delay(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_SWITCH_HALF_DELAY))
+    }
+
+    #[inline]
+    pub(crate) fn switch_full_delay(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_SWITCH_FULL_DELAY))
+    }
+
+    #[inline]
+    pub(crate) fn dual_switch(self) -> bool {
+        self.0.flag(B_DUAL_SWITCH)
+    }
+
+    #[inline]
+    pub(crate) fn moving_faults_disabled(self) -> bool {
+        self.0.flag(B_MOVING_FAULTS_DISABLED)
+    }
+
+    #[inline]
+    pub(crate) fn quickstop_enabled(self) -> bool {
+        self.0.flag(B_QUICKSTOP_ENABLED)
+    }
+
+    #[inline]
+    pub(crate) fn darkride_enabled(self) -> bool {
+        self.0.flag(B_DARKRIDE_ENABLED)
+    }
+
+    #[inline]
+    pub(crate) fn reversestop_enabled(self) -> bool {
+        self.0.flag(B_REVERSESTOP_ENABLED)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyStartupView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyStartupView<'_> {
+    #[inline]
+    pub(crate) fn pitch_tolerance(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_PITCH_TOLERANCE))
+    }
+
+    #[inline]
+    pub(crate) fn roll_tolerance(self) -> Angle {
+        Angle::from_degrees(self.0.float(F_ROLL_TOLERANCE))
+    }
+
+    #[inline]
+    pub(crate) fn startup_speed(self) -> AngularVelocity {
+        AngularVelocity::from_degrees_per_second(self.0.float(F_STARTUP_SPEED))
+    }
+
+    #[inline]
+    pub(crate) fn simplestart_enabled(self) -> bool {
+        self.0.flag(B_SIMPLESTART_ENABLED)
+    }
+
+    #[inline]
+    pub(crate) fn pushstart_enabled(self) -> bool {
+        self.0.flag(B_PUSHSTART_ENABLED)
+    }
+
+    #[inline]
+    pub(crate) fn click_current(self) -> WireByte {
+        WireByte::new(self.0.byte(B_CLICK_CURRENT))
+    }
+
+    #[inline]
+    pub(crate) fn dirty_landings_enabled(self) -> bool {
+        self.0.flag(B_DIRTY_LANDINGS_ENABLED)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyMotorControlView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyMotorControlView<'_> {
+    #[inline]
+    pub(crate) fn parking_brake_mode(self) -> FloatOutBoyParkingBrakeMode {
+        FloatOutBoyParkingBrakeMode::from(self.0.byte(B_PARKING_BRAKE_MODE))
+    }
+
+    #[inline]
+    pub(crate) fn brake_current(self) -> MotorCurrent {
+        MotorCurrent::from_amps(self.0.float(F_BRAKE_CURRENT))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyBmsView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyBmsView<'_> {
+    #[inline]
+    pub(crate) fn enabled(self) -> bool {
+        self.0.flag(B_BMS_ENABLED)
+    }
+
+    #[inline]
+    pub(crate) fn cell_low_voltage(self) -> Voltage {
+        Voltage::from_volts(self.0.float(F_CELL_LOW_VOLTAGE))
+    }
+
+    #[inline]
+    pub(crate) fn cell_high_voltage(self) -> Voltage {
+        Voltage::from_volts(self.0.float(F_CELL_HIGH_VOLTAGE))
+    }
+
+    #[inline]
+    pub(crate) fn cell_balance_voltage(self) -> Voltage {
+        Voltage::from_volts(self.0.float(F_CELL_BALANCE_VOLTAGE))
+    }
+
+    #[inline]
+    pub(crate) fn cell_high_temperature(self) -> BmsTemperature {
+        BmsTemperature::from_config_byte(self.0.byte(B_CELL_HIGH_TEMPERATURE))
+    }
+
+    #[inline]
+    pub(crate) fn cell_low_temperature(self) -> BmsTemperature {
+        BmsTemperature::from_config_byte(self.0.byte(B_CELL_LOW_TEMPERATURE))
+    }
+
+    #[inline]
+    pub(crate) fn bms_high_temperature(self) -> BmsTemperature {
+        BmsTemperature::from_config_byte(self.0.byte(B_BMS_HIGH_TEMPERATURE))
+    }
+
+    pub(crate) fn monitoring_config(self) -> BmsConfig {
+        self.validated_monitoring_config()
+            .unwrap_or(BmsConfig::Enabled(BmsThresholds::DEFAULT))
+    }
+
+    fn validated_monitoring_config(self) -> Option<BmsConfig> {
+        if !self.enabled() {
+            return Some(BmsConfig::Disabled);
+        }
+        self.try_thresholds().ok().map(BmsConfig::Enabled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thresholds(self) -> BmsThresholds {
+        self.try_thresholds().unwrap_or(BmsThresholds::DEFAULT)
+    }
+
+    fn try_thresholds(self) -> Result<BmsThresholds, BmsThresholdsError> {
+        try_bms_thresholds(
+            self.cell_low_voltage(),
+            self.cell_high_voltage(),
+            self.cell_balance_voltage(),
+            self.cell_high_temperature(),
+            self.cell_low_temperature(),
+            self.bms_high_temperature(),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyHapticView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyHapticView<'_> {
+    #[inline]
+    pub(crate) fn duty_frequency(self) -> Frequency {
+        Frequency::from_hertz(self.0.float(F_DUTY_FREQUENCY))
+    }
+
+    #[inline]
+    pub(crate) fn duty_strength(self) -> Voltage {
+        Voltage::from_volts(self.0.float(F_DUTY_STRENGTH))
+    }
+
+    #[inline]
+    pub(crate) fn error_frequency(self) -> Frequency {
+        Frequency::from_hertz(self.0.float(F_ERROR_FREQUENCY))
+    }
+
+    #[inline]
+    pub(crate) fn error_strength(self) -> Voltage {
+        Voltage::from_volts(self.0.float(F_ERROR_STRENGTH))
+    }
+
+    #[inline]
+    pub(crate) fn vibrate_frequency(self) -> Frequency {
+        Frequency::from_hertz(self.0.float(F_VIBRATE_FREQUENCY))
+    }
+
+    #[inline]
+    pub(crate) fn vibrate_strength(self) -> MotorCurrent {
+        MotorCurrent::from_amps(self.0.float(F_VIBRATE_STRENGTH))
+    }
+
+    #[inline]
+    pub(crate) fn duty_solid_offset(self) -> Ratio {
+        ratio_or_zero(self.0.float(F_DUTY_SOLID_OFFSET))
+    }
+
+    #[inline]
+    pub(crate) fn current_threshold(self) -> Ratio {
+        ratio_or_zero(self.0.float(F_CURRENT_THRESHOLD))
+    }
+
+    #[inline]
+    pub(crate) fn min_strength(self) -> Ratio {
+        ratio_or_zero(self.0.float(F_MIN_STRENGTH))
+    }
+
+    #[inline]
+    pub(crate) fn strength_curvature(self) -> Ratio {
+        ratio_or_zero(self.0.float(F_STRENGTH_CURVATURE))
+    }
+
+    #[inline]
+    pub(crate) fn max_strength_speed(self) -> Speed {
+        Speed::from_kilometers_per_hour(self.0.float(F_MAX_STRENGTH_SPEED))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyMetadataView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyMetadataView<'_> {
+    #[inline]
+    pub(crate) fn disabled(self) -> bool {
+        self.0.flag(B_DISABLED)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_default(self) -> bool {
+        self.0.flag(B_META_IS_DEFAULT)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FloatOutBoyRemoteView<'a>(&'a FloatOutBoyConfig);
+
+impl FloatOutBoyRemoteView<'_> {
+    #[inline]
+    pub(crate) fn max_move_speed(self) -> Speed {
+        Speed::from_kilometers_per_hour(self.0.float(F_MAX_MOVE_SPEED))
+    }
+
+    #[inline]
+    pub(crate) fn grace_period(self) -> VescSeconds {
+        VescSeconds::from_seconds(self.0.float(F_GRACE_PERIOD))
+    }
+}
+
+#[cfg(test)]
+mod native_config_tests {
+    use super::*;
+
+    #[test]
+    fn direct_wire_setters_match_image_editor_encoding() {
+        let mut native = FloatOutBoyConfig::defaults();
+        native.set_slot_i16(config_wire_slot(4), -12_345);
+        native.set_slot_u16(config_wire_slot(149), 54_321);
+        native.set_slot_u8(config_wire_slot(248), 0xa5);
+
+        let mut image = FloatOutBoyConfigImage::defaults();
+        {
+            let mut editor = image.editor();
+            assert!(editor.set_raw_i16(FloatOutBoyBalanceConfig::KP_FIELD.raw_field(), -12_345));
+            assert!(editor.set_raw_u16(
+                FloatOutBoyBalanceConfig::TURN_TILT_START_ERPM_FIELD.raw_field(),
+                54_321,
+            ));
+            assert!(editor.set_raw_u8(
+                FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD.raw_field(),
+                0xa5
+            ));
+        }
+
+        let mut encoded = [0; FLOAT_OUT_BOY_CONFIG_LEN];
+        native.encode_into_bytes(&mut encoded);
+        assert_eq!(encoded.as_slice(), image.as_bytes());
+    }
+
+    fn assert_core_getters_match(native: &FloatOutBoyConfig, image: &FloatOutBoyConfigImage) {
+        assert_eq!(
+            native.motor_current_filter_frequency().as_hertz().to_bits(),
+            image.motor_current_filter_frequency().as_hertz().to_bits()
+        );
+        assert_eq!(
+            native.duty_pushback_angle().as_degrees().to_bits(),
+            image.duty_pushback_angle().as_degrees().to_bits()
+        );
+        assert_eq!(
+            native
+                .duty_pushback_speed()
+                .as_degrees_per_second()
+                .to_bits(),
+            image
+                .duty_pushback_speed()
+                .as_degrees_per_second()
+                .to_bits()
+        );
+        assert_eq!(
+            native.duty_pushback_threshold().as_ratio().to_bits(),
+            image.duty_pushback_threshold().as_ratio().to_bits()
+        );
+        assert_eq!(native.duty_beep_enabled(), image.duty_beep_enabled());
+        assert_eq!(native.foot_beep_enabled(), image.foot_beep_enabled());
+        assert_eq!(
+            native
+                .tiltback_return_speed()
+                .as_degrees_per_second()
+                .to_bits(),
+            image
+                .tiltback_return_speed()
+                .as_degrees_per_second()
+                .to_bits()
+        );
+        assert_eq!(
+            native.persistent_fatal_error(),
+            image.persistent_fatal_error()
+        );
+        assert_eq!(
+            native.tiltback_constant().as_degrees().to_bits(),
+            image.tiltback_constant().as_degrees().to_bits()
+        );
+        assert_eq!(
+            native
+                .tiltback_constant_erpm()
+                .as_revolutions_per_minute()
+                .to_bits(),
+            image
+                .tiltback_constant_erpm()
+                .as_revolutions_per_minute()
+                .to_bits()
+        );
+        assert_eq!(
+            native.tiltback_variable().value().to_bits(),
+            image.tiltback_variable().value().to_bits()
+        );
+        assert_eq!(
+            native.tiltback_variable_max().as_degrees().to_bits(),
+            image.tiltback_variable_max().as_degrees().to_bits()
+        );
+        assert_eq!(
+            native
+                .tiltback_variable_erpm()
+                .as_revolutions_per_minute()
+                .to_bits(),
+            image
+                .tiltback_variable_erpm()
+                .as_revolutions_per_minute()
+                .to_bits()
+        );
+        assert_eq!(
+            native
+                .nose_angling_speed()
+                .as_degrees_per_second()
+                .to_bits(),
+            image.nose_angling_speed().as_degrees_per_second().to_bits()
+        );
+        assert_eq!(
+            native.input_tilt_angle_limit().as_degrees().to_bits(),
+            image.input_tilt_angle_limit().as_degrees().to_bits()
+        );
+        assert_eq!(
+            native.high_voltage_pushback_angle().as_degrees().to_bits(),
+            image.high_voltage_pushback_angle().as_degrees().to_bits()
+        );
+        assert_eq!(
+            native
+                .high_voltage_pushback_speed()
+                .as_degrees_per_second()
+                .to_bits(),
+            image
+                .high_voltage_pushback_speed()
+                .as_degrees_per_second()
+                .to_bits()
+        );
+        assert_eq!(
+            native.high_voltage_threshold().as_volts().to_bits(),
+            image.high_voltage_threshold().as_volts().to_bits()
+        );
+    }
+
+    fn assert_core_led_remote_match(native: &FloatOutBoyConfig, image: &FloatOutBoyConfigImage) {
+        assert_eq!(
+            native.low_voltage_pushback_angle().as_degrees().to_bits(),
+            image.low_voltage_pushback_angle().as_degrees().to_bits()
+        );
+        assert_eq!(
+            native
+                .low_voltage_pushback_speed()
+                .as_degrees_per_second()
+                .to_bits(),
+            image
+                .low_voltage_pushback_speed()
+                .as_degrees_per_second()
+                .to_bits()
+        );
+        assert_eq!(
+            native.low_voltage_threshold().as_volts().to_bits(),
+            image.low_voltage_threshold().as_volts().to_bits()
+        );
+        assert_eq!(native.beeper_enabled(), image.beeper_enabled());
+        assert_eq!(native.leds_enabled(), image.leds_enabled());
+        assert_eq!(native.headlights_enabled(), image.headlights_enabled());
+        assert_eq!(
+            native.lights_off_when_lifted(),
+            image.lights_off_when_lifted()
+        );
+        assert_eq!(
+            native.front_brightness().as_ratio().to_bits(),
+            image.front_brightness().as_ratio().to_bits()
+        );
+        assert_eq!(
+            native.headlights_brightness().as_ratio().to_bits(),
+            image.headlights_brightness().as_ratio().to_bits()
+        );
+        assert_eq!(
+            native.status_brightness_off().as_ratio().to_bits(),
+            image.status_brightness_off().as_ratio().to_bits()
+        );
+        assert_eq!(
+            native.status_brightness_on().as_ratio().to_bits(),
+            image.status_brightness_on().as_ratio().to_bits()
+        );
+        assert_eq!(
+            native.input_tilt_remote_type(),
+            image.input_tilt_remote_type()
+        );
+        assert_eq!(native.input_tilt_inverted(), image.input_tilt_inverted());
+        assert_eq!(
+            native.input_tilt_deadband().as_ratio().to_bits(),
+            image.input_tilt_deadband().as_ratio().to_bits()
+        );
+        assert_eq!(native.footpad_adc_swapped(), image.footpad_adc_swapped());
+        assert_eq!(
+            native
+                .speed_pushback_threshold()
+                .as_kilometers_per_hour()
+                .to_bits(),
+            image
+                .speed_pushback_threshold()
+                .as_kilometers_per_hour()
+                .to_bits()
+        );
+        assert_eq!(native.hardware_led_mode(), image.hardware_led_mode());
+        assert_eq!(native.hardware_led_pin(), image.hardware_led_pin());
+        assert_eq!(native.footpad_adc_mapping(), image.footpad_adc_mapping());
+        assert_eq!(native.led_effects_bytes(), image.led_effects_bytes());
+        assert_eq!(
+            native.hardware_led_config_bytes(),
+            image.hardware_led_config_bytes()
+        );
+        assert_eq!(native.led_effects(), image.led_effects());
+        assert_eq!(native.led_hardware(), image.led_hardware());
+        assert_eq!(native.led_configs(), image.led_configs());
+        assert_eq!(
+            native.has_valid_led_effects(),
+            image.has_valid_led_effects()
+        );
+    }
+
+    fn assert_balance_getters_match(native: &FloatOutBoyConfig, image: &FloatOutBoyConfigImage) {
+        let nb = native.balance();
+        let ib = image.balance();
+        assert_eq!(
+            nb.kp().effective_amps_per_degree().to_bits(),
+            ib.kp().effective_amps_per_degree().to_bits()
+        );
+        assert_eq!(
+            nb.kp2().as_amps_per_degree_per_second().to_bits(),
+            ib.kp2().as_amps_per_degree_per_second().to_bits()
+        );
+        assert_eq!(
+            nb.ki().as_amps_per_degree_per_tick().to_bits(),
+            ib.ki().as_amps_per_degree_per_tick().to_bits()
+        );
+        assert_eq!(
+            nb.kp_brake().value().to_bits(),
+            ib.kp_brake().value().to_bits()
+        );
+        assert_eq!(
+            nb.kp2_brake().value().to_bits(),
+            ib.kp2_brake().value().to_bits()
+        );
+        assert_eq!(
+            nb.ki_limit().as_amps().to_bits(),
+            ib.ki_limit().as_amps().to_bits()
+        );
+        assert_eq!(
+            nb.booster_angle().as_degrees().to_bits(),
+            ib.booster_angle().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.booster_ramp().as_degrees().to_bits(),
+            ib.booster_ramp().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.booster_current().as_amps().to_bits(),
+            ib.booster_current().as_amps().to_bits()
+        );
+        assert_eq!(
+            nb.brake_booster_angle().as_degrees().to_bits(),
+            ib.brake_booster_angle().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.brake_booster_ramp().as_degrees().to_bits(),
+            ib.brake_booster_ramp().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.brake_booster_current().as_amps().to_bits(),
+            ib.brake_booster_current().as_amps().to_bits()
+        );
+        assert_eq!(
+            nb.torque_tilt_start_current().as_amps().to_bits(),
+            ib.torque_tilt_start_current().as_amps().to_bits()
+        );
+        assert_eq!(
+            nb.torque_tilt_angle_limit().as_degrees().to_bits(),
+            ib.torque_tilt_angle_limit().as_degrees().to_bits()
+        );
+    }
+
+    fn assert_balance_filters_match(native: &FloatOutBoyConfig, image: &FloatOutBoyConfigImage) {
+        let nb = native.balance();
+        let ib = image.balance();
+        assert_eq!(
+            nb.atr_filter_time_constant().as_seconds().to_bits(),
+            ib.atr_filter_time_constant().as_seconds().to_bits()
+        );
+        assert_eq!(
+            nb.atr_filter_on_speed_time_constant()
+                .as_seconds()
+                .to_bits(),
+            ib.atr_filter_on_speed_time_constant()
+                .as_seconds()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.atr_filter_off_speed_time_constant()
+                .as_seconds()
+                .to_bits(),
+            ib.atr_filter_off_speed_time_constant()
+                .as_seconds()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.atr_filter_on_speed_limit()
+                .as_degrees_per_second()
+                .to_bits(),
+            ib.atr_filter_on_speed_limit()
+                .as_degrees_per_second()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.atr_filter_off_speed_limit()
+                .as_degrees_per_second()
+                .to_bits(),
+            ib.atr_filter_off_speed_limit()
+                .as_degrees_per_second()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.torque_tilt_filter_time_constant().as_seconds().to_bits(),
+            ib.torque_tilt_filter_time_constant().as_seconds().to_bits()
+        );
+        assert_eq!(
+            nb.torque_tilt_filter_on_speed_time_constant()
+                .as_seconds()
+                .to_bits(),
+            ib.torque_tilt_filter_on_speed_time_constant()
+                .as_seconds()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.torque_tilt_filter_off_speed_time_constant()
+                .as_seconds()
+                .to_bits(),
+            ib.torque_tilt_filter_off_speed_time_constant()
+                .as_seconds()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.torque_tilt_filter_on_speed_limit()
+                .as_degrees_per_second()
+                .to_bits(),
+            ib.torque_tilt_filter_on_speed_limit()
+                .as_degrees_per_second()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.torque_tilt_filter_off_speed_limit()
+                .as_degrees_per_second()
+                .to_bits(),
+            ib.torque_tilt_filter_off_speed_limit()
+                .as_degrees_per_second()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.turn_tilt_filter_time_constant().as_seconds().to_bits(),
+            ib.turn_tilt_filter_time_constant().as_seconds().to_bits()
+        );
+        assert_eq!(
+            nb.remote_filter_time_constant().as_seconds().to_bits(),
+            ib.remote_filter_time_constant().as_seconds().to_bits()
+        );
+    }
+
+    fn assert_balance_modifiers_match(native: &FloatOutBoyConfig, image: &FloatOutBoyConfigImage) {
+        let nb = native.balance();
+        let ib = image.balance();
+        assert_eq!(
+            nb.torque_tilt_strength().value().to_bits(),
+            ib.torque_tilt_strength().value().to_bits()
+        );
+        assert_eq!(
+            nb.torque_tilt_regen_strength().value().to_bits(),
+            ib.torque_tilt_regen_strength().value().to_bits()
+        );
+        assert_eq!(
+            nb.turn_tilt_strength().value().to_bits(),
+            ib.turn_tilt_strength().value().to_bits()
+        );
+        assert_eq!(
+            nb.turn_tilt_angle_limit().as_degrees().to_bits(),
+            ib.turn_tilt_angle_limit().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.turn_tilt_start_angle().as_degrees().to_bits(),
+            ib.turn_tilt_start_angle().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.turn_tilt_start_erpm()
+                .as_revolutions_per_minute()
+                .to_bits(),
+            ib.turn_tilt_start_erpm()
+                .as_revolutions_per_minute()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.turn_tilt_erpm_boost_raw()
+                .as_revolutions_per_minute()
+                .to_bits(),
+            ib.turn_tilt_erpm_boost_raw()
+                .as_revolutions_per_minute()
+                .to_bits()
+        );
+        assert_eq!(nb.turn_tilt_erpm_boost(), ib.turn_tilt_erpm_boost());
+        assert_eq!(
+            nb.turn_tilt_erpm_boost_f32().to_bits(),
+            f32::from(ib.turn_tilt_erpm_boost()).to_bits()
+        );
+        assert_eq!(
+            nb.turn_tilt_erpm_boost_end()
+                .as_revolutions_per_minute()
+                .to_bits(),
+            ib.turn_tilt_erpm_boost_end()
+                .as_revolutions_per_minute()
+                .to_bits()
+        );
+        assert_eq!(
+            nb.turn_tilt_yaw_aggregate().as_degrees().to_bits(),
+            ib.turn_tilt_yaw_aggregate().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.atr_strength_up().value().to_bits(),
+            ib.atr_strength_up().value().to_bits()
+        );
+        assert_eq!(
+            nb.atr_strength_down().value().to_bits(),
+            ib.atr_strength_down().value().to_bits()
+        );
+        assert_eq!(
+            nb.atr_threshold_up().as_degrees().to_bits(),
+            ib.atr_threshold_up().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.atr_threshold_down().as_degrees().to_bits(),
+            ib.atr_threshold_down().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.atr_speed_boost().value().to_bits(),
+            ib.atr_speed_boost().value().to_bits()
+        );
+        assert_eq!(
+            nb.atr_angle_limit().as_degrees().to_bits(),
+            ib.atr_angle_limit().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nb.atr_transition_boost().value().to_bits(),
+            ib.atr_transition_boost().value().to_bits()
+        );
+        assert_eq!(
+            nb.atr_amps_accel_ratio().value().to_bits(),
+            ib.atr_amps_accel_ratio().value().to_bits()
+        );
+        assert_eq!(
+            nb.atr_amps_decel_ratio().value().to_bits(),
+            ib.atr_amps_decel_ratio().value().to_bits()
+        );
+        assert_eq!(
+            nb.brake_tilt_strength().value().to_bits(),
+            ib.brake_tilt_strength().value().to_bits()
+        );
+        assert_eq!(
+            nb.brake_tilt_lingering().value().to_bits(),
+            ib.brake_tilt_lingering().value().to_bits()
+        );
+        assert_eq!(native.balance_loop_config(), image.balance_loop_config());
+    }
+
+    fn assert_fault_startup_motor_match(
+        native: &FloatOutBoyConfig,
+        image: &FloatOutBoyConfigImage,
+    ) {
+        assert_eq!(
+            native.filter().mahony_kp().value().to_bits(),
+            image.filter().mahony_kp().value().to_bits()
+        );
+        assert_eq!(
+            native.filter().mahony_kp_roll().value().to_bits(),
+            image.filter().mahony_kp_roll().value().to_bits()
+        );
+
+        // Faults view.
+        let nf = native.faults();
+        let if_ = image.faults();
+        assert_eq!(
+            nf.pitch_angle().as_degrees().to_bits(),
+            if_.pitch_angle().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nf.roll_angle().as_degrees().to_bits(),
+            if_.roll_angle().as_degrees().to_bits()
+        );
+        assert_eq!(
+            nf.adc_half_erpm().as_revolutions_per_minute().to_bits(),
+            if_.adc_half_erpm().as_revolutions_per_minute().to_bits()
+        );
+        assert_eq!(
+            nf.adc1_voltage().as_volts().to_bits(),
+            if_.adc1_voltage().as_volts().to_bits()
+        );
+        assert_eq!(
+            nf.adc2_voltage().as_volts().to_bits(),
+            if_.adc2_voltage().as_volts().to_bits()
+        );
+        assert_eq!(
+            nf.pitch_delay().as_seconds().to_bits(),
+            if_.pitch_delay().as_seconds().to_bits()
+        );
+        assert_eq!(
+            nf.roll_delay().as_seconds().to_bits(),
+            if_.roll_delay().as_seconds().to_bits()
+        );
+        assert_eq!(
+            nf.switch_half_delay().as_seconds().to_bits(),
+            if_.switch_half_delay().as_seconds().to_bits()
+        );
+        assert_eq!(
+            nf.switch_full_delay().as_seconds().to_bits(),
+            if_.switch_full_delay().as_seconds().to_bits()
+        );
+        assert_eq!(nf.dual_switch(), if_.dual_switch());
+        assert_eq!(nf.moving_faults_disabled(), if_.moving_faults_disabled());
+        assert_eq!(nf.quickstop_enabled(), if_.quickstop_enabled());
+        assert_eq!(nf.darkride_enabled(), if_.darkride_enabled());
+        assert_eq!(nf.reversestop_enabled(), if_.reversestop_enabled());
+
+        // Startup view.
+        let ns = native.startup();
+        let is = image.startup();
+        assert_eq!(
+            ns.pitch_tolerance().as_degrees().to_bits(),
+            is.pitch_tolerance().as_degrees().to_bits()
+        );
+        assert_eq!(
+            ns.roll_tolerance().as_degrees().to_bits(),
+            is.roll_tolerance().as_degrees().to_bits()
+        );
+        assert_eq!(
+            ns.startup_speed().as_degrees_per_second().to_bits(),
+            is.startup_speed().as_degrees_per_second().to_bits()
+        );
+        assert_eq!(ns.simplestart_enabled(), is.simplestart_enabled());
+        assert_eq!(ns.pushstart_enabled(), is.pushstart_enabled());
+        assert_eq!(ns.click_current(), is.click_current());
+        assert_eq!(ns.dirty_landings_enabled(), is.dirty_landings_enabled());
+
+        // Motor control view.
+        assert_eq!(
+            native.motor_control().parking_brake_mode(),
+            image.motor_control().parking_brake_mode()
+        );
+        assert_eq!(
+            native.motor_control().brake_current().as_amps().to_bits(),
+            image.motor_control().brake_current().as_amps().to_bits()
+        );
+    }
+
+    fn assert_bms_haptic_meta_match(native: &FloatOutBoyConfig, image: &FloatOutBoyConfigImage) {
+        let nbms = native.bms();
+        let ibms = image.bms();
+        assert_eq!(nbms.enabled(), ibms.enabled());
+        assert_eq!(
+            nbms.cell_low_voltage().as_volts().to_bits(),
+            ibms.cell_low_voltage().as_volts().to_bits()
+        );
+        assert_eq!(
+            nbms.cell_high_voltage().as_volts().to_bits(),
+            ibms.cell_high_voltage().as_volts().to_bits()
+        );
+        assert_eq!(
+            nbms.cell_balance_voltage().as_volts().to_bits(),
+            ibms.cell_balance_voltage().as_volts().to_bits()
+        );
+        assert_eq!(nbms.cell_high_temperature(), ibms.cell_high_temperature());
+        assert_eq!(nbms.cell_low_temperature(), ibms.cell_low_temperature());
+        assert_eq!(nbms.bms_high_temperature(), ibms.bms_high_temperature());
+        assert_eq!(nbms.monitoring_config(), ibms.monitoring_config());
+        assert_eq!(
+            nbms.validated_monitoring_config(),
+            ibms.validated_monitoring_config()
+        );
+        assert_eq!(nbms.thresholds(), ibms.thresholds());
+
+        // Haptic view.
+        let nh = native.haptic();
+        let ih = image.haptic();
+        assert_eq!(
+            nh.duty_frequency().as_hertz().to_bits(),
+            ih.duty_frequency().as_hertz().to_bits()
+        );
+        assert_eq!(
+            nh.duty_strength().as_volts().to_bits(),
+            ih.duty_strength().as_volts().to_bits()
+        );
+        assert_eq!(
+            nh.error_frequency().as_hertz().to_bits(),
+            ih.error_frequency().as_hertz().to_bits()
+        );
+        assert_eq!(
+            nh.error_strength().as_volts().to_bits(),
+            ih.error_strength().as_volts().to_bits()
+        );
+        assert_eq!(
+            nh.vibrate_frequency().as_hertz().to_bits(),
+            ih.vibrate_frequency().as_hertz().to_bits()
+        );
+        assert_eq!(
+            nh.vibrate_strength().as_amps().to_bits(),
+            ih.vibrate_strength().as_amps().to_bits()
+        );
+        assert_eq!(
+            nh.duty_solid_offset().as_ratio().to_bits(),
+            ih.duty_solid_offset().as_ratio().to_bits()
+        );
+        assert_eq!(
+            nh.current_threshold().as_ratio().to_bits(),
+            ih.current_threshold().as_ratio().to_bits()
+        );
+        assert_eq!(
+            nh.min_strength().as_ratio().to_bits(),
+            ih.min_strength().as_ratio().to_bits()
+        );
+        assert_eq!(
+            nh.strength_curvature().as_ratio().to_bits(),
+            ih.strength_curvature().as_ratio().to_bits()
+        );
+        assert_eq!(
+            nh.max_strength_speed().as_kilometers_per_hour().to_bits(),
+            ih.max_strength_speed().as_kilometers_per_hour().to_bits()
+        );
+
+        // Metadata and remote views.
+        assert_eq!(native.metadata().disabled(), image.metadata().disabled());
+        assert_eq!(
+            native.metadata().is_default(),
+            image.metadata().is_default()
+        );
+        assert_eq!(
+            native
+                .remote()
+                .max_move_speed()
+                .as_kilometers_per_hour()
+                .to_bits(),
+            image
+                .remote()
+                .max_move_speed()
+                .as_kilometers_per_hour()
+                .to_bits()
+        );
+        assert_eq!(
+            native.remote().grace_period().as_seconds().to_bits(),
+            image.remote().grace_period().as_seconds().to_bits()
+        );
+    }
+
+    fn assert_all_getters_match(native: &FloatOutBoyConfig, image: &FloatOutBoyConfigImage) {
+        assert_core_getters_match(native, image);
+        assert_core_led_remote_match(native, image);
+        assert_balance_getters_match(native, image);
+        assert_balance_filters_match(native, image);
+        assert_balance_modifiers_match(native, image);
+        assert_fault_startup_motor_match(native, image);
+        assert_bms_haptic_meta_match(native, image);
+    }
+
+    #[test]
+    fn default_config_round_trips_bit_for_bit() {
+        let native = FloatOutBoyConfig::defaults();
+        let mut encoded = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+        native.encode_into_bytes(&mut encoded);
+        assert_eq!(encoded, FLOAT_OUT_BOY_DEFAULT_CONFIG);
+        assert_eq!(native.to_image().as_bytes(), &FLOAT_OUT_BOY_DEFAULT_CONFIG);
+        assert_eq!(
+            FloatOutBoyConfig::default_balance_loop_config(),
+            native.balance_loop_config()
+        );
+        assert_eq!(
+            DEFAULT_BRAKE_CURRENT.as_amps().to_bits(),
+            native.motor_control().brake_current().as_amps().to_bits()
+        );
+        assert_eq!(
+            DEFAULT_PARKING_BRAKE_MODE,
+            native.motor_control().parking_brake_mode()
+        );
+        assert_eq!(
+            DEFAULT_MAHONY_KP.value().to_bits(),
+            native.filter().mahony_kp().value().to_bits()
+        );
+        assert_eq!(
+            DEFAULT_MAHONY_KP_ROLL.value().to_bits(),
+            native.filter().mahony_kp_roll().value().to_bits()
+        );
+        assert_all_getters_match(&native, &FloatOutBoyConfigImage::defaults());
+    }
+
+    #[test]
+    fn mutated_negative_and_extreme_values_match_image_getters() {
+        let mut raw = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+        for (i, slot) in raw.iter_mut().enumerate().take(HEAD_END).skip(HEAD_OFFSET) {
+            *slot = u8::try_from((i * 73 + 0xa5) & 0xff).expect("masked byte");
+        }
+        for (i, slot) in raw.iter_mut().enumerate().take(TAIL_END).skip(TAIL_OFFSET) {
+            *slot = u8::try_from((i * 41 + 0x81) & 0xff).expect("masked byte");
+        }
+        // Force a mix of negative i16s, max u16s, and non-zero LED brightness values.
+        raw[4..6].copy_from_slice(&i16::MIN.to_be_bytes());
+        raw[6..8].copy_from_slice(&i16::MAX.to_be_bytes());
+        raw[44..46].copy_from_slice(&u16::MAX.to_be_bytes());
+        raw[49..51].copy_from_slice(&u16::MAX.to_be_bytes());
+        raw[57..59].copy_from_slice(&u16::MAX.to_be_bytes());
+        raw[106..108].copy_from_slice(&(-1234_i16).to_be_bytes());
+        raw[187..189].copy_from_slice(&7_500_u16.to_be_bytes());
+        raw[201..203].copy_from_slice(&2_500_u16.to_be_bytes());
+        raw[214..216].copy_from_slice(&1_234_u16.to_be_bytes());
+        raw[216..218].copy_from_slice(&9_876_u16.to_be_bytes());
+        raw[268] = 255;
+        raw[272..274].copy_from_slice(&(-3_456_i16).to_be_bytes());
+
+        let image = FloatOutBoyConfigImage::from_raw_bytes(raw);
+        let native = FloatOutBoyConfig::from_image(&image);
+        assert_all_getters_match(&native, &image);
+
+        let mut encoded = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+        native.encode_into_bytes(&mut encoded);
+        assert_eq!(encoded, raw);
+
+        // Also check parse_runtime_settings parity on both valid and invalid inputs.
+        assert_eq!(
+            FloatOutBoyConfig::defaults().parse_runtime_settings(),
+            FloatOutBoyConfigImage::defaults().parse_runtime_settings()
+        );
+        assert_eq!(
+            native.parse_runtime_settings(),
+            image.parse_runtime_settings()
+        );
+        let mut bad_deadband = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+        bad_deadband[103..105].copy_from_slice(&10_000_i16.to_be_bytes());
+        let mut staged = FloatOutBoyConfig::defaults();
+        assert_eq!(staged.parse_into_staging(&bad_deadband), None);
+    }
+
+    #[test]
+    fn handtest_and_flywheel_overrides_match_image_editor() {
+        let mut img_handtest = FloatOutBoyConfigImage::defaults();
+        img_handtest.editor().apply_handtest_safety_overrides();
+        let mut native_handtest = FloatOutBoyConfig::defaults();
+        native_handtest.apply_handtest_safety_overrides();
+        let mut encoded = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+        native_handtest.encode_into_bytes(&mut encoded);
+        assert_eq!(&encoded, img_handtest.as_bytes());
+
+        for relaxed_roll in [false, true] {
+            for cfg in [
+                FloatOutBoyFlywheelConfig {
+                    kp_raw: 0,
+                    kp2_raw: 0,
+                    duty_angle_raw: 0,
+                    duty_threshold_raw: 0,
+                    duty_speed_half_deg_s: 0,
+                    relaxed_roll,
+                },
+                FloatOutBoyFlywheelConfig {
+                    kp_raw: 120,
+                    kp2_raw: 45,
+                    duty_angle_raw: 35,
+                    duty_threshold_raw: 85,
+                    duty_speed_half_deg_s: 17,
+                    relaxed_roll,
+                },
+                FloatOutBoyFlywheelConfig {
+                    kp_raw: u8::MAX,
+                    kp2_raw: u8::MAX,
+                    duty_angle_raw: u8::MAX,
+                    duty_threshold_raw: u8::MAX,
+                    duty_speed_half_deg_s: u8::MAX,
+                    relaxed_roll,
+                },
+            ] {
+                let mut img = FloatOutBoyConfigImage::defaults();
+                img.editor().apply_flywheel_overrides(cfg);
+                let mut native = FloatOutBoyConfig::defaults();
+                native.apply_flywheel_overrides(cfg);
+                native.encode_into_bytes(&mut encoded);
+                assert_eq!(&encoded, img.as_bytes(), "cfg = {cfg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wire_field_codec_round_trips_all_values_bit_for_bit() {
+        let mut floats = [0.0_f32; 1];
+        let mut bytes = [0_u8; 1];
+        let mut encoded = [0_u8; 2];
+
+        let encode_one = |schema: &[WireField], floats: &[f32], bytes: &[u8], out: &mut [u8]| {
+            let mut words = [0_u32; 1];
+            let mut packer = WordPacker::new(&mut words);
+            let (mut fi, mut bi) = (0, 0);
+            encode_region_words(schema, floats, bytes, &mut packer, &mut fi, &mut bi);
+            packer.finish();
+            crate::package::unpack_config_bytes_le(&words, out);
+        };
+
+        for field in [
+            WireField::I16Div1,
+            WireField::I16Div10,
+            WireField::I16Div100,
+            WireField::I16Div1000,
+            WireField::I16Div10000,
+            WireField::I16Div100000,
+        ] {
+            let schema = [field];
+            for raw in i16::MIN..=i16::MAX {
+                let src = raw.to_be_bytes();
+                let (mut fi, mut bi) = (0, 0);
+                decode_region(&schema, &src, &mut floats, &mut bytes, &mut fi, &mut bi);
+                encode_one(&schema, &floats, &bytes, &mut encoded);
+                assert_eq!(encoded, src, "field {:?}, raw {raw}", field as u8);
+            }
+        }
+
+        for field in [WireField::U16Div1, WireField::U16Div1000] {
+            let schema = [field];
+            for raw in 0_u16..=u16::MAX {
+                let src = raw.to_be_bytes();
+                let (mut fi, mut bi) = (0, 0);
+                decode_region(&schema, &src, &mut floats, &mut bytes, &mut fi, &mut bi);
+                encode_one(&schema, &floats, &bytes, &mut encoded);
+                assert_eq!(encoded, src, "field {:?}, raw {raw}", field as u8);
+            }
+        }
+
+        let mut encoded_byte = [0_u8; 1];
+        for raw in 0_u8..=u8::MAX {
+            let src = [raw];
+            let (mut fi, mut bi) = (0, 0);
+            decode_region(
+                &[WireField::U8Float],
+                &src,
+                &mut floats,
+                &mut bytes,
+                &mut fi,
+                &mut bi,
+            );
+            assert_eq!(floats[0].to_bits(), f32::from(raw).to_bits());
+            encode_one(&[WireField::U8Float], &floats, &bytes, &mut encoded_byte);
+            assert_eq!(encoded_byte, src, "U8Float raw {raw}");
+        }
+    }
 }

@@ -1,0 +1,187 @@
+//! Little-endian packing for byte payloads stored as atomic 32-bit words.
+
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Pack bytes into little-endian words, zero-padding all unused destination bytes.
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub fn pack_bytes_le(bytes: &[u8], dst: &mut [u32]) {
+    let mut byte_index = 0_usize;
+    for word in dst.iter_mut() {
+        let mut acc = 0_u32;
+        let mut shift = 0_u32;
+        while shift < 32 {
+            if let Some(&byte) = bytes.get(byte_index) {
+                acc |= u32::from(byte) << shift;
+                byte_index += 1;
+            }
+            shift += 8;
+        }
+        *word = acc;
+    }
+}
+
+/// Unpack little-endian words into bytes, zero-filling any remaining destination.
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
+    for (index, dst_byte) in dst.iter_mut().enumerate() {
+        let word = src.get(index >> 2).copied().unwrap_or(0);
+        *dst_byte = (word >> ((index & 3) << 3)).to_le_bytes()[0];
+    }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn store_u32_words(storage: &[AtomicU32], value: &[u32]) {
+    for (dst, word) in storage.iter().zip(value) {
+        dst.store(*word, Ordering::Relaxed);
+    }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn load_u32_words_uninit(storage: &[AtomicU32], out: &mut [MaybeUninit<u32>]) {
+    for (dst, word) in out.iter_mut().zip(storage) {
+        dst.write(word.load(Ordering::Relaxed));
+    }
+}
+
+/// Fixed-size little-endian words that can be atomically stored in a seqlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct PackedWords<const WORDS: usize>(pub [u32; WORDS]);
+
+// SAFETY: `PackedWords` contains only `u32` values, whose all-zero bit pattern
+// is valid for every word in the array.
+unsafe impl<const WORDS: usize> crate::pin_init::ZeroInit for PackedWords<WORDS> {}
+
+impl<const WORDS: usize> Default for PackedWords<WORDS> {
+    #[inline]
+    fn default() -> Self {
+        Self([0; WORDS])
+    }
+}
+
+impl<const WORDS: usize> PackedWords<WORDS> {
+    /// All-zero packed words.
+    pub const ZERO: Self = Self([0; WORDS]);
+
+    /// Pack bytes into a fixed-size word array, truncating excess input.
+    #[inline]
+    #[must_use]
+    pub fn from_bytes_le(bytes: &[u8]) -> Self {
+        let mut packed = Self::ZERO;
+        pack_bytes_le(bytes, &mut packed.0);
+        packed
+    }
+
+    /// Replace all words with a packed byte prefix, zeroing stale trailing words.
+    #[inline]
+    pub fn pack_from(&mut self, bytes: &[u8]) {
+        pack_bytes_le(bytes, &mut self.0);
+    }
+
+    /// Unpack these words into `dst`, zero-filling beyond the stored words.
+    #[inline]
+    pub fn unpack_into(&self, dst: &mut [u8]) {
+        unpack_bytes_le(&self.0, dst);
+    }
+
+    /// Borrow the packed word array.
+    #[inline]
+    #[must_use]
+    pub const fn as_words(&self) -> &[u32; WORDS] {
+        &self.0
+    }
+
+    /// Mutably borrow the packed word array.
+    #[inline]
+    #[must_use]
+    pub fn as_words_mut(&mut self) -> &mut [u32; WORDS] {
+        &mut self.0
+    }
+}
+
+impl<const WORDS: usize> super::seqlock::SeqlockField for PackedWords<WORDS> {
+    type Storage = [AtomicU32; WORDS];
+
+    #[inline]
+    fn new_storage(initial: &Self) -> Self::Storage {
+        core::array::from_fn(|i| AtomicU32::new(initial.0.get(i).copied().unwrap_or(0)))
+    }
+
+    #[inline]
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        store_u32_words(storage, &value.0);
+    }
+
+    #[inline]
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        let mut out = MaybeUninit::<Self>::uninit();
+        // SAFETY: `Self: Copy` (`Unpin`), so pinning imposes no extra
+        // obligation, and `load_relaxed_into` returns `InitOk` proving `out`
+        // was fully initialized.
+        unsafe {
+            let slot = crate::pin_init::PinUninit::new(&mut out);
+            let _ = Self::load_relaxed_into(storage, slot);
+            out.assume_init()
+        }
+    }
+
+    #[inline]
+    fn load_relaxed_into<'a>(
+        storage: &Self::Storage,
+        mut slot: crate::pin_init::PinUninit<'a, Self>,
+    ) -> crate::pin_init::InitOk<'a, Self> {
+        // SAFETY: `PackedWords<WORDS>` is `#[repr(transparent)]` over
+        // `[u32; WORDS]`, so `MaybeUninit<Self>` and `[MaybeUninit<u32>; WORDS]`
+        // share identical layout. Both `storage` and `dst` have exact length
+        // `WORDS`, so `load_u32_words_uninit` initializes every element before
+        // `slot.init_ok()`.
+        unsafe {
+            let dst = &mut *slot
+                .get_mut()
+                .as_mut_ptr()
+                .cast::<[MaybeUninit<u32>; WORDS]>();
+            load_u32_words_uninit(storage, dst);
+            slot.init_ok()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PackedWords;
+    use crate::sync::{ConfigMailbox, Seqlock};
+
+    #[test]
+    fn non_multiple_of_four_byte_lengths_round_trip() {
+        let input: [u8; 282] = core::array::from_fn(|i| u8::try_from(i % 251).unwrap_or(0));
+        let packed = PackedWords::<71>::from_bytes_le(&input);
+        let mut output = [0_u8; 282];
+        packed.unpack_into(&mut output);
+        assert_eq!(output, input);
+
+        let short = PackedWords::<2>::from_bytes_le(&[1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(short.as_words(), &[0x0403_0201, 0x0007_0605]);
+    }
+
+    #[test]
+    fn pack_from_clears_stale_tail_words() {
+        let mut packed = PackedWords::<3>::from_bytes_le(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        packed.pack_from(&[42]);
+        assert_eq!(packed.as_words(), &[42, 0, 0]);
+    }
+
+    #[test]
+    fn seqlock_and_config_mailbox_round_trip() {
+        let initial = PackedWords::<71>::from_bytes_le(&[1, 2, 3]);
+        let lock = Seqlock::new_shared(initial);
+        let next = PackedWords::<71>::from_bytes_le(&[9; 282]);
+        lock.write_shared(next);
+        assert_eq!(lock.read(), Some(next));
+
+        let mailbox = ConfigMailbox::new(PackedWords::<25>::ZERO);
+        let staged = PackedWords::<25>::from_bytes_le(&[7; 99]);
+        let seq = mailbox.stage(staged);
+        assert_eq!(mailbox.read_unapplied(), Some((seq, staged)));
+    }
+}

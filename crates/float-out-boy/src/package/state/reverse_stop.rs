@@ -21,6 +21,20 @@ pub(super) struct ReverseStop {
 }
 
 impl ReverseStop {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(ReverseStop {
+            zeroed {
+                start_setpoint: vescpkg_rs::pin_init::zeroed(),
+                target_setpoint: vescpkg_rs::pin_init::zeroed(),
+                start_distance_meters: vescpkg_rs::pin_init::zeroed(),
+                target_distance_meters: vescpkg_rs::pin_init::zeroed(),
+                current_distance_meters: vescpkg_rs::pin_init::zeroed(),
+                timer: vescpkg_rs::pin_init::zeroed(),
+            },
+            progress: 1.0,
+        })
+    }
+
     pub(super) const fn new() -> Self {
         Self {
             start_setpoint: Angle::ZERO,

@@ -77,7 +77,6 @@ pub(super) struct DataRecorderDomain {
     pub(super) rx: vescpkg_rs::ConsumerPerm<RecorderConsTag>,
 }
 
-#[inline(never)]
 fn log_recorder_rejection(
     effects: &vescpkg_rs::FirmwareEffects,
     unsupported: bool,
@@ -178,18 +177,18 @@ impl FloatOutBoyShared {
 
     fn read_ride_for_pending_recorder_frames(
         &self,
-    ) -> Option<super::packet_response::RideTelemetrySnapshot> {
+        ride: &mut super::packet_response::RideTelemetrySnapshot,
+    ) -> bool {
         if self.recorder_queue.is_empty() {
-            return None;
+            return false;
         }
-        let mut ride = super::packet_response::RideTelemetrySnapshot::default();
-        self.ride_telemetry.read_into(&mut ride).then_some(ride)
+        self.ride_telemetry.read_into(ride)
     }
 
     fn drain_recorder_queue_locked(
         &self,
         domain: &mut DataRecorderDomain,
-        ride: super::packet_response::RideTelemetrySnapshot,
+        ride: &super::packet_response::RideTelemetrySnapshot,
     ) {
         for _ in 0..self.recorder_queue.capacity() {
             let Some(frame) = self.recorder_queue.pop(&mut domain.rx) else {
@@ -197,7 +196,7 @@ impl FloatOutBoyShared {
             };
             let _ = domain
                 .recorder
-                .sample_with(frame.timestamp, || encode_sample(&ride, frame));
+                .sample_with(frame.timestamp, || encode_sample(ride, frame));
         }
         self.sync_recorder_flags(&domain.recorder);
     }
@@ -208,11 +207,12 @@ impl FloatOutBoyShared {
     /// unavailable, or `data_recorder` is currently locked by another thread.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn try_drain_recorder_queue(&self, token: &mut impl LockToken) {
-        let Some(ride) = self.read_ride_for_pending_recorder_frames() else {
+        let mut ride = super::packet_response::RideTelemetrySnapshot::default();
+        if !self.read_ride_for_pending_recorder_frames(&mut ride) {
             return;
-        };
+        }
         let _ = self.data_recorder.try_with_lock(token, |domain| {
-            self.drain_recorder_queue_locked(domain, ride);
+            self.drain_recorder_queue_locked(domain, &ride);
         });
     }
 
@@ -301,12 +301,12 @@ impl FloatOutBoyShared {
         token: &mut impl LockToken,
     ) {
         let engage = matches!(trigger, DataRecorderTrigger::Start);
-        let pending_ride = (!engage)
-            .then(|| self.read_ride_for_pending_recorder_frames())
-            .flatten();
+        let mut pending_ride = super::packet_response::RideTelemetrySnapshot::default();
+        let has_pending_ride =
+            !engage && self.read_ride_for_pending_recorder_frames(&mut pending_ride);
         self.data_recorder.with_lock(token, |domain| {
-            if let Some(ride) = pending_ride {
-                self.drain_recorder_queue_locked(domain, ride);
+            if has_pending_ride {
+                self.drain_recorder_queue_locked(domain, &pending_ride);
             }
             domain.recorder.trigger(engage);
             self.sync_recorder_flags(&domain.recorder);
@@ -334,10 +334,11 @@ impl FloatOutBoyShared {
         response: &mut [u8],
         io: &mut vescpkg_rs::FirmwareEffects,
     ) -> Option<usize> {
-        let pending_ride = self.read_ride_for_pending_recorder_frames();
+        let mut pending_ride = super::packet_response::RideTelemetrySnapshot::default();
+        let has_pending_ride = self.read_ride_for_pending_recorder_frames(&mut pending_ride);
         let (unsupported, written) = self.data_recorder.with_lock(io, |domain| {
-            if let Some(ride) = pending_ride {
-                self.drain_recorder_queue_locked(domain, ride);
+            if has_pending_ride {
+                self.drain_recorder_queue_locked(domain, &pending_ride);
             }
             let recorder = &mut domain.recorder;
             if !recorder.has_capability() {

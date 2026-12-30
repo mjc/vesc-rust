@@ -1,4 +1,4 @@
-use crate::config::FloatOutBoyConfigImage;
+use crate::config::{FloatOutBoyBalanceView, FloatOutBoyConfig};
 use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyWheelSlipState};
 use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
@@ -25,11 +25,37 @@ struct AtrState {
     transition_boost: FilteredSlewMultiplier,
 }
 
+impl AtrState {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(AtrState {
+            zeroed {
+                angle: SmoothSetpoint::default_in_place(),
+                accel_diff: vescpkg_rs::pin_init::zeroed(),
+                speed_boost: vescpkg_rs::pin_init::zeroed(),
+                transition_target: vescpkg_rs::pin_init::zeroed(),
+            },
+            transition_boost: FilteredSlewMultiplier::ONE,
+        })
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct TurnTiltState {
     angle: SmoothSetpoint,
     yaw: WrappedAngleMotion,
     yaw_filter_alpha: vescpkg_rs::Ratio,
+}
+
+impl TurnTiltState {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(TurnTiltState {
+            zeroed {
+                angle: SmoothSetpoint::default_in_place(),
+                yaw_filter_alpha: vescpkg_rs::pin_init::zeroed(),
+            },
+            yaw: WrappedAngleMotion::default(),
+        })
+    }
 }
 
 fn combine_torque_offsets(ab: Angle, torque: Angle) -> Angle {
@@ -65,6 +91,7 @@ fn motor_direction(erpm: Rpm, torque: MotorTorque) -> SmoothSetpointDirection {
     }
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
     let value = if value.is_finite() { value } else { 0.0 };
     if value < min {
@@ -76,7 +103,7 @@ fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-fn nose_target(config: &FloatOutBoyConfigImage, erpm: Rpm) -> Angle {
+fn nose_target(config: &FloatOutBoyConfig, erpm: Rpm) -> Angle {
     let abs_erpm = erpm.abs().as_revolutions_per_minute();
     let variable_max = config.tiltback_variable_max();
     let variable_rate = config.tiltback_variable().value() / 1_000.0 * variable_max.signum();
@@ -106,11 +133,7 @@ fn nose_target(config: &FloatOutBoyConfigImage, erpm: Rpm) -> Angle {
     Angle::from_degrees(target)
 }
 
-fn torque_target(
-    config: crate::config::FloatOutBoyBalanceConfig<'_>,
-    torque: MotorTorque,
-    braking: bool,
-) -> Angle {
+fn torque_target(config: FloatOutBoyBalanceView<'_>, torque: MotorTorque, braking: bool) -> Angle {
     let configured_strength = if braking {
         config.torque_tilt_regen_strength().value()
     } else {
@@ -143,7 +166,7 @@ fn atr_expected_acceleration(torque: MotorTorque, erpm: Rpm, configured_ratio: P
 
 fn turn_target(
     state: &TurnTiltState,
-    config: crate::config::FloatOutBoyBalanceConfig<'_>,
+    config: FloatOutBoyBalanceView<'_>,
     strength: f32,
     erpm: Rpm,
 ) -> Angle {
@@ -160,7 +183,7 @@ fn turn_target(
     } else {
         let mut target =
             state.yaw.rate().abs().as_degrees_per_second() / LOOP_HERTZ_COMPAT * strength;
-        let boost_pct = f32::from(config.turn_tilt_erpm_boost()) / 100.0;
+        let boost_pct = config.turn_tilt_erpm_boost_f32() / 100.0;
         let boost_end = config
             .turn_tilt_erpm_boost_end()
             .as_revolutions_per_minute();
@@ -190,6 +213,20 @@ pub(super) struct RideModifierState {
     turn: TurnTiltState,
 }
 
+impl RideModifierState {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(RideModifierState {
+            zeroed {
+                nose: vescpkg_rs::pin_init::zeroed(),
+                torque: SmoothSetpoint::default_in_place(),
+                atr: AtrState::default_in_place(),
+                brake: SmoothSetpoint::default_in_place(),
+                turn: TurnTiltState::default_in_place(),
+            },
+        })
+    }
+}
+
 /// Only these ATR outputs leave the main worker.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct AtrReadings {
@@ -201,6 +238,18 @@ pub(super) struct AtrReadings {
 impl Default for AtrReadings {
     fn default() -> Self {
         RideModifierState::default().results()
+    }
+}
+
+impl AtrReadings {
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(AtrReadings {
+            zeroed {
+                accel_diff: vescpkg_rs::pin_init::zeroed(),
+                speed_boost: vescpkg_rs::pin_init::zeroed(),
+            },
+            transition_boost: FilteredSlewMultiplier::ONE.factor(),
+        })
     }
 }
 
@@ -217,7 +266,7 @@ pub(super) struct RideModifierInput {
 }
 
 impl RideModifierInput {
-    fn direction(self) -> SmoothSetpointDirection {
+    fn direction(&self) -> SmoothSetpointDirection {
         motor_direction(self.motor_erpm, self.filtered_torque)
     }
 }
@@ -263,12 +312,12 @@ impl RideModifierState {
     #[cfg(test)]
     pub(super) fn advance(
         &mut self,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
         input: RideModifierInput,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
         self.advance_elapsed(
             config,
-            input,
+            &input,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         )
     }
@@ -276,8 +325,8 @@ impl RideModifierState {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn advance_elapsed(
         &mut self,
-        config: &FloatOutBoyConfigImage,
-        input: RideModifierInput,
+        config: &FloatOutBoyConfig,
+        input: &RideModifierInput,
         elapsed: VescSeconds,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
         self.advance_modifiers(config, input, elapsed);
@@ -286,8 +335,8 @@ impl RideModifierState {
 
     fn advance_modifiers(
         &mut self,
-        config: &FloatOutBoyConfigImage,
-        input: RideModifierInput,
+        config: &FloatOutBoyConfig,
+        input: &RideModifierInput,
         elapsed: VescSeconds,
     ) {
         if input.wheelslip == FloatOutBoyWheelSlipState::Detected {
@@ -354,7 +403,7 @@ impl RideModifierState {
         )
     }
 
-    fn update_nose(&mut self, config: &FloatOutBoyConfigImage, erpm: Rpm, elapsed: VescSeconds) {
+    fn update_nose(&mut self, config: &FloatOutBoyConfig, erpm: Rpm, elapsed: VescSeconds) {
         // C map: constant/variable nose target and rate limit mirror
         // `third_party/float-out-boy/src/main.c:746-758` and configuration at `:165-173`.
         self.nose = vesc_units::numeric::slew_toward(
@@ -366,8 +415,8 @@ impl RideModifierState {
 
     fn update_torque(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
-        input: RideModifierInput,
+        config: FloatOutBoyBalanceView<'_>,
+        input: &RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
@@ -385,8 +434,8 @@ impl RideModifierState {
 
     fn update_atr(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
-        input: RideModifierInput,
+        config: FloatOutBoyBalanceView<'_>,
+        input: &RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
         update_rate: SampleRate,
@@ -466,8 +515,8 @@ impl RideModifierState {
 
     fn update_brake(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
-        input: RideModifierInput,
+        config: FloatOutBoyBalanceView<'_>,
+        input: &RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
@@ -502,32 +551,29 @@ impl RideModifierState {
 
     fn update_turn(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
+        config: FloatOutBoyBalanceView<'_>,
         erpm: Rpm,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
     ) {
         let strength = config.turn_tilt_strength().value();
-        if strength == 0.0 {
-            // Unlike Refloat C (`turn_tilt.c:89-91`), which returns early and leaves
-            // an existing offset frozen, decay smoothly back to zero mid-ride.
-            self.turn
-                .angle
-                .update(Angle::ZERO, direction, FilteredSlewMultiplier::ONE, elapsed);
-            return;
-        }
         // C map: turn target gates, boosts, direction, and ramp mirror
         // `src/turn_tilt.c` at the pinned Refloat cutoff.
-        let target = turn_target(&self.turn, config, strength, erpm);
+        // Unlike Refloat C (`turn_tilt.c:89-91`), zero strength smoothly decays
+        // an existing offset back to zero mid-ride.
+        let target = if strength == 0.0 {
+            Angle::ZERO
+        } else {
+            turn_target(&self.turn, config, strength, erpm)
+        };
         self.turn
             .angle
             .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn configure_smooth_setpoints(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
+        config: FloatOutBoyBalanceView<'_>,
         frequency: SampleRate,
     ) {
         self.turn.yaw_filter_alpha = vescpkg_rs::Ratio::clamped(vesc_units::numeric::ema_alpha(

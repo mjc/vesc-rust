@@ -91,6 +91,106 @@ fn firmware_test_starts_and_steps_float_out_boy_workers_and_callbacks() {
 }
 
 #[test]
+fn imu_timeout_replay_stops_propulsion_and_recovers_through_registered_callbacks() {
+    use crate::protocol::{FloatOutBoyRunState, FloatOutBoyStopCondition};
+
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    fw.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
+    fw.set_analog_voltages(0.0, 0.0);
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    let mut main = pkg
+        .worker::<FloatOutBoyMainWorker>()
+        .expect("FOB main worker");
+
+    // Settle through startup and IMU recovery grace (200 ms) while level with footpads released.
+    for _ in 0..120 {
+        fw.advance_us(2_000);
+        assert!(pkg.dispatch_imu_read(stationary_imu_sample(Angle::ZERO)));
+        assert!(main.step().is_some());
+    }
+    assert_eq!(
+        pkg.with_state(|s| s.all_data_payloads().ride_state().run_state()),
+        FloatOutBoyRunState::Ready
+    );
+
+    // Engage while level, then tilt forward so the real IMU callback drives propulsion
+    // current through `MotorCommand::Drive`.
+    fw.set_analog_voltages(3.0, 3.0);
+    for _ in 0..10 {
+        fw.advance_us(2_000);
+        assert!(pkg.dispatch_imu_read(stationary_imu_sample(Angle::ZERO)));
+        assert!(main.step().is_some());
+    }
+    assert_eq!(
+        pkg.with_state(|s| s.all_data_payloads().ride_state().run_state()),
+        FloatOutBoyRunState::Running
+    );
+    for _ in 0..20 {
+        fw.advance_us(2_000);
+        assert!(pkg.dispatch_imu_read(stationary_imu_sample(Angle::from_degrees(2.0))));
+        assert!(main.step().is_some());
+    }
+    let drive_current_before_dropout = fw.commanded_current().current().as_amps();
+    assert!(
+        drive_current_before_dropout.abs() > 0.1,
+        "expected active propulsion current before IMU dropout, got {drive_current_before_dropout}"
+    );
+    let current_cmds_before_dropout = fw.current_command_count();
+    let idle_cmds_before_dropout = fw.brake_current_command_count() + fw.duty_command_count();
+
+    // Drop IMU callbacks completely while Main continues ticking past the 100 ms IMU timeout window.
+    for _ in 0..60 {
+        fw.advance_us(2_000);
+        assert!(main.step().is_some());
+    }
+    let post_timeout = pkg.with_state(|s| s.all_data_payloads().ride_state());
+    assert_eq!(post_timeout.run_state(), FloatOutBoyRunState::Ready);
+    assert_eq!(
+        post_timeout.stop_condition(),
+        FloatOutBoyStopCondition::ImuTimeout
+    );
+    assert_eq!(
+        fw.current_command_count(),
+        current_cmds_before_dropout,
+        "no propulsion current commands may be issued after IMU dropout"
+    );
+    assert!(
+        fw.brake_current_command_count() + fw.duty_command_count() > idle_cmds_before_dropout,
+        "Main timeout handler must actively command idle brake / stop output on IMU dropout"
+    );
+
+    // Release footpads and resume IMU callbacks past recovery grace (200 ms); board stays Ready
+    // without issuing propulsion current, then cleanly re-engages when footpads are pressed level.
+    fw.set_analog_voltages(0.0, 0.0);
+    for _ in 0..120 {
+        fw.advance_us(2_000);
+        assert!(pkg.dispatch_imu_read(stationary_imu_sample(Angle::ZERO)));
+        assert!(main.step().is_some());
+    }
+    assert_eq!(
+        pkg.with_state(|s| s.all_data_payloads().ride_state().run_state()),
+        FloatOutBoyRunState::Ready
+    );
+    assert_eq!(fw.current_command_count(), current_cmds_before_dropout);
+
+    fw.set_analog_voltages(3.0, 3.0);
+    for _ in 0..10 {
+        fw.advance_us(2_000);
+        assert!(pkg.dispatch_imu_read(stationary_imu_sample(Angle::ZERO)));
+        assert!(main.step().is_some());
+    }
+    assert_eq!(
+        pkg.with_state(|s| s.all_data_payloads().ride_state().run_state()),
+        FloatOutBoyRunState::Running
+    );
+    assert!(fw.current_command_count() > current_cmds_before_dropout);
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[test]
 fn package_stops_after_aux_worker_with_active_leds_exits() {
     let fw = FirmwareTest::new();
     fw.set_imu_ready(true);
@@ -313,7 +413,7 @@ fn lcm_runs_lock_free_in_app_data_and_syncs_brightness_via_lcm_sync_word() {
         .expect("LcmDeviceInfo reply");
     assert_eq!(dev.as_bytes(), Some(&[101, 27, b'F', b'O', b'B', 0][..]));
 
-    // A fresh config push from Main bumps LcmSyncWord generation and overwrites local brightness.
+    // A fresh config push from Main bumps the packed LCM generation and overwrites local brightness.
     cfg[201..203].copy_from_slice(&5500_u16.to_be_bytes());
     assert_eq!(pkg.set_custom_config(&cfg), Ok(()));
     assert!(main.step().is_some());
@@ -331,7 +431,6 @@ fn lcm_runs_lock_free_in_app_data_and_syncs_brightness_via_lcm_sync_word() {
 fn runtime_flags_pack_and_unpack_every_field() {
     use super::state::{ControllerInputSource, RuntimeFlagsSnapshot};
     use crate::protocol::FloatOutBoyMode;
-    use core::sync::atomic::{AtomicU32, Ordering};
 
     for source in [
         ControllerInputSource::Disabled,
@@ -353,7 +452,7 @@ fn runtime_flags_pack_and_unpack_every_field() {
                         let bms = bits & 16 != 0;
                         let enabled = bits & 32 != 0;
                         let headlights = bits & 64 != 0;
-                        let flags = AtomicU32::new(0);
+                        let flags = vescpkg_rs::AtomicPacked::new(RuntimeFlagsSnapshot::new());
                         let packed = RuntimeFlagsSnapshot::new()
                             .with_controller_input_source(source)
                             .with_hardware_led_mode_id(mode)
@@ -366,8 +465,8 @@ fn runtime_flags_pack_and_unpack_every_field() {
                             .with_startup_configured(configured)
                             .with_bms_enabled(bms)
                             .with_mode(ride_mode);
-                        flags.store(packed.bits(), Ordering::Release);
-                        let loaded = RuntimeFlagsSnapshot::from_bits(flags.load(Ordering::Acquire));
+                        flags.store(packed);
+                        let loaded = flags.load();
                         assert_eq!(loaded.controller_input_source(), source);
                         assert_eq!(loaded.hardware_led_mode_id(), mode);
                         assert_eq!(loaded.internal_leds_capable(), internal);

@@ -11,18 +11,8 @@ use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects};
 /// Zero-sized capability tag for the `AppData` -> `Main` command queue producer.
 pub(in crate::package) struct MainCmdProdTag;
 
-/// Zero-sized capability tag for the `AppData` -> `Main` full-resolution `RtTune` seqlock.
-pub(in crate::package) struct RtTuneFullTag;
-
 /// Max payload length carried by [`MainCommand::Flywheel`] (6 required + 1 optional speed byte).
 pub(in crate::package) const FLYWHEEL_CMD_MAX_LEN: usize = 7;
-
-/// Max legacy + extended payload length carried by [`MainCommand::RtTune`] (`0..26`).
-///
-/// Full-resolution runtime tune payloads (up to [`RT_TUNE_FULL_MAX_LEN`] = 94 bytes)
-/// travel out-of-band through the [`RtTuneFullTag`] seqlock via [`pack_rt_tune_full`]
-/// / [`unpack_rt_tune_full`], signaled by [`MainCommand::RtTuneFull`].
-pub(in crate::package) const RT_TUNE_CMD_MAX_LEN: usize = 26;
 
 /// Max payload length carried by [`MainCommand::TuneTilt`] (5 required + 1 optional speed byte).
 pub(in crate::package) const TUNE_TILT_CMD_MAX_LEN: usize = 6;
@@ -43,22 +33,11 @@ pub(in crate::package) const REMOTE_CMD_MAX_LEN: usize = 8;
 pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
 
 /// Word count for a packed full-resolution `RtTune` payload:
-/// `generation` (1) + `len` (1) + 24 little-endian payload words (96 bytes, 2 bytes spare).
-pub(in crate::package) const RT_TUNE_FULL_WORDS: usize = 26;
+/// `len` (1) + 24 little-endian payload words (96 bytes, 2 bytes spare).
+pub(in crate::package) const RT_TUNE_FULL_WORDS: usize = 25;
 
 const _: () =
-    assert!(RT_TUNE_FULL_WORDS == 2_usize.saturating_add(RT_TUNE_FULL_MAX_LEN.div_ceil(4)));
-
-fn copy_prefix(dst: &mut [u8], src: &[u8]) -> u8 {
-    for (slot, &byte) in dst.iter_mut().zip(src) {
-        *slot = byte;
-    }
-    u8::try_from(dst.len().min(src.len())).unwrap_or(u8::MAX)
-}
-
-fn prefix_slice(buf: &[u8], len: u8) -> &[u8] {
-    buf.get(..usize::from(len)).unwrap_or(buf)
-}
+    assert!(RT_TUNE_FULL_WORDS == 1_usize.saturating_add(RT_TUNE_FULL_MAX_LEN.div_ceil(4)));
 
 /// Compact command sent from `FloatOutBoyAppData` to the `Main` owner thread
 /// through `SpscQueue<MainCommand, 16, MainCmdProdTag, MainConsumerTag>`.
@@ -79,57 +58,25 @@ pub(in crate::package) enum MainCommand {
         arg: u8,
     },
     /// Start, stop, or reconfigure flywheel mode.
-    Flywheel {
-        /// Prefix bytes of the flywheel command payload.
-        payload: [u8; FLYWHEEL_CMD_MAX_LEN],
-        /// Valid byte count in `payload` (`0..=7`).
-        len: u8,
-    },
+    Flywheel(vescpkg_rs::InlineBytes<FLYWHEEL_CMD_MAX_LEN>),
     /// Reset tuning parameters to defaults.
     TuneDefaults,
-    /// Apply legacy/torque/brake/extended runtime tune bytes (`0..26`).
-    RtTune {
-        /// Prefix bytes of the runtime tune payload.
-        payload: [u8; RT_TUNE_CMD_MAX_LEN],
-        /// Valid byte count in `payload` (`0..=26`).
-        len: u8,
-    },
-    /// Apply the latest full-resolution runtime tune payload (`0..=94`) stored in
-    /// the [`RtTuneFullTag`] seqlock mailbox.
+    /// Apply the latest runtime tune payload (`0..=94`) stored in the
+    /// `rt_tune_full` mailbox.
     RtTuneFull,
     /// Apply tiltback/duty pushback tune bytes.
-    TuneTilt {
-        /// Prefix bytes of the tilt tune payload.
-        payload: [u8; TUNE_TILT_CMD_MAX_LEN],
-        /// Valid byte count in `payload` (`0..=6`).
-        len: u8,
-    },
+    TuneTilt(vescpkg_rs::InlineBytes<TUNE_TILT_CMD_MAX_LEN>),
     /// Apply miscellaneous and optional input tune bytes.
-    TuneOther {
-        /// Prefix bytes of the other tune payload.
-        payload: [u8; TUNE_OTHER_CMD_MAX_LEN],
-        /// Valid byte count in `payload` (`0..=15`).
-        len: u8,
-    },
+    TuneOther(vescpkg_rs::InlineBytes<TUNE_OTHER_CMD_MAX_LEN>),
     /// Apply accel and brake booster nibble bytes.
     Booster {
         /// Exact 4-byte booster payload.
         payload: [u8; BOOSTER_CMD_LEN],
     },
     /// Update charging state, voltage, and current.
-    ChargingState {
-        /// Prefix bytes of the charging state payload.
-        payload: [u8; CHARGING_STATE_CMD_MAX_LEN],
-        /// Valid byte count in `payload` (`0..=8`).
-        len: u8,
-    },
+    ChargingState(vescpkg_rs::InlineBytes<CHARGING_STATE_CMD_MAX_LEN>),
     /// Apply a remote move/tilt command.
-    Remote {
-        /// Prefix bytes of the remote command payload.
-        payload: [u8; REMOTE_CMD_MAX_LEN],
-        /// Valid byte count in `payload` (`0..=8`).
-        len: u8,
-    },
+    Remote(vescpkg_rs::InlineBytes<REMOTE_CMD_MAX_LEN>),
     /// Clear the latched fatal error flag in alert history.
     AlertsClearFatal,
     /// Apply runtime LED enable/headlights override mask and value.
@@ -143,39 +90,25 @@ pub(in crate::package) enum MainCommand {
     },
 }
 
-const _: () = assert!(core::mem::size_of::<MainCommand>() <= 28);
+const _: () = assert!(core::mem::size_of::<MainCommand>() <= 20);
 
 impl MainCommand {
     /// Build a [`MainCommand::Flywheel`] copying up to [`FLYWHEEL_CMD_MAX_LEN`] bytes.
     #[must_use]
     pub(in crate::package) fn flywheel(src: &[u8]) -> Self {
-        let mut payload = [0_u8; FLYWHEEL_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
-        Self::Flywheel { payload, len }
-    }
-
-    /// Build a [`MainCommand::RtTune`] copying up to [`RT_TUNE_CMD_MAX_LEN`] bytes.
-    #[must_use]
-    pub(in crate::package) fn rt_tune(src: &[u8]) -> Self {
-        let mut payload = [0_u8; RT_TUNE_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
-        Self::RtTune { payload, len }
+        Self::Flywheel(vescpkg_rs::InlineBytes::from_prefix(src))
     }
 
     /// Build a [`MainCommand::TuneTilt`] copying up to [`TUNE_TILT_CMD_MAX_LEN`] bytes.
     #[must_use]
     pub(in crate::package) fn tune_tilt(src: &[u8]) -> Self {
-        let mut payload = [0_u8; TUNE_TILT_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
-        Self::TuneTilt { payload, len }
+        Self::TuneTilt(vescpkg_rs::InlineBytes::from_prefix(src))
     }
 
     /// Build a [`MainCommand::TuneOther`] copying up to [`TUNE_OTHER_CMD_MAX_LEN`] bytes.
     #[must_use]
     pub(in crate::package) fn tune_other(src: &[u8]) -> Self {
-        let mut payload = [0_u8; TUNE_OTHER_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
-        Self::TuneOther { payload, len }
+        Self::TuneOther(vescpkg_rs::InlineBytes::from_prefix(src))
     }
 
     /// Build a [`MainCommand::Booster`] when `src` has exact length [`BOOSTER_CMD_LEN`].
@@ -192,31 +125,25 @@ impl MainCommand {
     /// Build a [`MainCommand::ChargingState`] copying up to [`CHARGING_STATE_CMD_MAX_LEN`] bytes.
     #[must_use]
     pub(in crate::package) fn charging_state(src: &[u8]) -> Self {
-        let mut payload = [0_u8; CHARGING_STATE_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
-        Self::ChargingState { payload, len }
+        Self::ChargingState(vescpkg_rs::InlineBytes::from_prefix(src))
     }
 
     /// Build a [`MainCommand::Remote`] copying up to [`REMOTE_CMD_MAX_LEN`] bytes.
     #[must_use]
     pub(in crate::package) fn remote(src: &[u8]) -> Self {
-        let mut payload = [0_u8; REMOTE_CMD_MAX_LEN];
-        let len = copy_prefix(&mut payload, src);
-        Self::Remote { payload, len }
+        Self::Remote(vescpkg_rs::InlineBytes::from_prefix(src))
     }
 
     /// Return the valid payload byte slice for variable-payload variants.
     #[must_use]
+    #[cfg(test)]
     pub(in crate::package) fn payload_slice(&self) -> Option<&[u8]> {
         match self {
-            Self::Flywheel { payload, len } => Some(prefix_slice(payload, *len)),
-            Self::RtTune { payload, len } => Some(prefix_slice(payload, *len)),
-            Self::TuneTilt { payload, len } => Some(prefix_slice(payload, *len)),
-            Self::TuneOther { payload, len } => Some(prefix_slice(payload, *len)),
+            Self::Flywheel(payload) => Some(payload.as_slice()),
+            Self::TuneTilt(payload) => Some(payload.as_slice()),
+            Self::TuneOther(payload) => Some(payload.as_slice()),
             Self::Booster { payload } => Some(payload),
-            Self::ChargingState { payload, len } | Self::Remote { payload, len } => {
-                Some(prefix_slice(payload, *len))
-            }
+            Self::ChargingState(payload) | Self::Remote(payload) => Some(payload.as_slice()),
             Self::CfgSave
             | Self::CfgRestore
             | Self::Lock { .. }
@@ -229,52 +156,42 @@ impl MainCommand {
     }
 }
 
-/// Pack a `generation` and up to [`RT_TUNE_FULL_MAX_LEN`] bytes into `dst`
-/// (little-endian words, zero-padded tail).
+/// Pack up to [`RT_TUNE_FULL_MAX_LEN`] bytes into `dst`
+/// (`len` word + little-endian payload words, zero-padded tail).
 pub(in crate::package) fn pack_rt_tune_full(
-    generation: u32,
     payload: &[u8],
-    dst: &mut [u32; RT_TUNE_FULL_WORDS],
+    dst: &mut vescpkg_rs::PackedWords<RT_TUNE_FULL_WORDS>,
 ) {
-    let Some((header, data_words)) = dst.split_at_mut_checked(2) else {
+    let Some((len_word, data_words)) = dst.as_words_mut().split_first_mut() else {
         return;
     };
     let clamped_len = payload.len().min(RT_TUNE_FULL_MAX_LEN);
-    if let [gen_word, len_word] = header {
-        *gen_word = generation;
-        *len_word = u32::try_from(clamped_len).unwrap_or(0);
-    }
+    *len_word = u32::try_from(clamped_len).unwrap_or(0);
 
     let slice = payload.get(..clamped_len).unwrap_or(payload);
-    super::custom_config::pack_bytes_le(slice, data_words);
+    vescpkg_rs::pack_bytes_le(slice, data_words);
 }
 
-/// Unpack `src` into `dst` and return `(generation, len)`.
+/// Unpack `src` into `dst` and return the byte length.
 pub(in crate::package) fn unpack_rt_tune_full(
-    src: &[u32; RT_TUNE_FULL_WORDS],
+    src: &vescpkg_rs::PackedWords<RT_TUNE_FULL_WORDS>,
     dst: &mut [u8; RT_TUNE_FULL_MAX_LEN],
-) -> (u32, usize) {
-    let Some((header, data_words)) = src.split_at_checked(2) else {
-        return (0, 0);
-    };
-    let (generation, raw_len) = match header {
-        [gen_word, len_word] => (*gen_word, *len_word),
-        _ => return (0, 0),
+) -> usize {
+    let Some((&raw_len, data_words)) = src.as_words().split_first() else {
+        return 0;
     };
     let len = usize::try_from(raw_len)
         .unwrap_or(RT_TUNE_FULL_MAX_LEN)
         .min(RT_TUNE_FULL_MAX_LEN);
 
-    super::custom_config::unpack_bytes_le(data_words, dst);
-    (generation, len)
+    vescpkg_rs::unpack_bytes_le(data_words, dst);
+    len
 }
 
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
     lcm_synced_gen: u8,
     main_cmd_tx: vescpkg_rs::ProducerPerm<MainCmdProdTag>,
-    rt_tune_full_tx: vescpkg_rs::WriterPerm<RtTuneFullTag>,
-    rt_tune_full_gen: u32,
     lights_override_mask: u8,
     lights_override_value: u8,
     lights_cmd_seq: u8,
@@ -288,8 +205,6 @@ impl FloatOutBoyAppData {
             lcm: lcm::LcmState::new(),
             lcm_synced_gen: 0,
             main_cmd_tx: perms.main_cmd_tx,
-            rt_tune_full_tx: perms.rt_tune_full_tx,
-            rt_tune_full_gen: 0,
             lights_override_mask: 0,
             lights_override_value: 0,
             lights_cmd_seq: 0,
@@ -302,8 +217,6 @@ impl FloatOutBoyAppData {
             lcm: lcm::LcmState::new(),
             lcm_synced_gen: 0,
             main_cmd_tx: perms.main_cmd_tx,
-            rt_tune_full_tx: perms.rt_tune_full_tx,
-            rt_tune_full_gen: 0,
             lights_override_mask: 0,
             lights_override_value: 0,
             lights_cmd_seq: 0,
@@ -372,7 +285,6 @@ fn float_out_boy_command(
     Ok(Some((command, payload)))
 }
 
-#[inline(never)]
 fn log_float_out_boy_command_header_error(
     effects: &vescpkg_rs::FirmwareEffects,
     error: FloatOutBoyCommandHeaderError,
@@ -410,17 +322,10 @@ fn handle_rt_tune_packet(
     shared: &FloatOutBoyShared,
     payload: &[u8],
 ) -> bool {
-    if payload.len() > RT_TUNE_CMD_MAX_LEN {
-        app_data.rt_tune_full_gen = app_data.rt_tune_full_gen.wrapping_add(1);
-        let mut words = [0_u32; RT_TUNE_FULL_WORDS];
-        pack_rt_tune_full(app_data.rt_tune_full_gen, payload, &mut words);
-        shared
-            .rt_tune_full
-            .write_ref(&mut app_data.rt_tune_full_tx, &words);
-        app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
-    } else {
-        app_data.push_main_cmd(shared, MainCommand::rt_tune(payload))
-    }
+    let mut words = vescpkg_rs::PackedWords::ZERO;
+    pack_rt_tune_full(payload, &mut words);
+    let _ = shared.rt_tune_full.stage_ref(&words);
+    app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -453,27 +358,24 @@ fn handle_lcm_poll_packet(
     payload: &[u8],
 ) -> bool {
     let sync = app_data.sync_lcm(shared);
-    let Some(mut ride_data) = shared.ride_telemetry.read_with(|ride| ride.ride_data) else {
+    let mut snapshot = super::state::packet_response::RideTelemetrySnapshot::default();
+    if !shared.ride_telemetry.read_into(&mut snapshot) {
         return false;
-    };
-    if let Some(pitch) = shared
-        .imu_to_main
-        .read_with(|imu| (imu.sample_seq != 0).then_some(imu.pitch))
-        .flatten()
-    {
-        ride_data = ride_data.with_pitch(pitch);
+    }
+    let mut imu = super::imu_callback::ImuToMainTelemetry::default();
+    if shared.imu_to_main.read_into(&mut imu) && imu.sample_seq != 0 {
+        snapshot.ride_data = snapshot.ride_data.with_pitch(imu.pitch);
     }
     app_data.lcm.encode_poll_reply(
         sync.external_leds_enabled,
         sync.lights_off_when_lifted,
-        &ride_data,
+        &snapshot.ride_data,
         payload,
         telemetry,
         reply,
     )
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_lcm_light_info_packet(
     app_data: &mut FloatOutBoyAppData,
     shared: &FloatOutBoyShared,
@@ -483,7 +385,6 @@ fn handle_lcm_light_info_packet(
     lcm::encode_light_info_reply(sync.external_leds_enabled, app_data.lcm.brightness(), reply)
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_lcm_device_info_packet(
     app_data: &mut FloatOutBoyAppData,
     shared: &FloatOutBoyShared,

@@ -2,9 +2,10 @@
 
 The main worker decides **whether to balance and what angle to target**.
 The IMU callback decides **how much current to request** from the latest target
-and sensor sample. The auxiliary worker owns the LED strip and maintenance
-timers. They share one SDK-managed
-[`FloatOutBoyPackageState`](../crates/float-out-boy/src/package/state.rs).
+and sensor sample. The auxiliary worker owns the internal LED strip. State
+ownership is split across [`FloatOutBoyShared`](../crates/float-out-boy/src/package/state.rs)
+using single-owner `OwnerCell` slots and wait-free `Seqlock`, `ConfigMailbox`,
+`SpscQueue`, and atomic channels rather than a shared hot-path state mutex.
 
 Open the [interactive diagrams](float-out-boy-architecture.html) in a local
 browser to follow a ride, inspect lock boundaries or find the files that own
@@ -33,16 +34,16 @@ names the loader, interface, description and icons. The
 realtime responses to CSV.
 
 The [Lisp loader](../crates/float-out-boy/package/code.lisp) loads the native
-library. [Package startup](../crates/float-out-boy/src/package.rs) installs
-state and reads the 282-byte EEPROM image outside the state lock. One lock
-acquisition covers recorder setup and parsing the complete image into package
-storage. The SDK then starts workers and registers callbacks and extensions. Lisp can
-then query `ext-bms` even if main has yet to finish startup. With monitoring
-enabled and firmware 6.05 or later, the [BMS loop](../crates/float-out-boy/package/bms.lisp)
-sends cell voltages, temperatures and sample age every 200 ms when available.
-The monitor accepts samples as soon as monitoring is enabled, including
-before the first main tick. Main evaluates faults from the latest sample.
-Changing thresholds keeps the sample. Disabling monitoring clears it.
+library. [Package startup](../crates/float-out-boy/src/package.rs) initializes
+`FloatOutBoyShared` in place (`main_state` and `aux_leds` in `OwnerCell`, cold
+`data_recorder` in `PackageMutex`, and wait-free channels), reads the 282-byte
+EEPROM image, and seeds the recorder buffer. The SDK then starts workers and
+registers callbacks and extensions. Lisp can query `ext-bms` even before main
+finishes startup. With monitoring enabled and firmware 6.05 or later, the
+[BMS loop](../crates/float-out-boy/package/bms.lisp) pushes cell voltages,
+temperatures and sample age every 200 ms into `bms_sample` (`ConfigMailbox`).
+Main drains the mailbox and evaluates faults from the latest sample. Changing
+thresholds keeps the sample. Disabling monitoring clears it.
 
 Main reuses a successful early read. If it failed, main retries the EEPROM
 load with default fallback. Main initializes timing and publishes readiness
@@ -66,43 +67,38 @@ flowchart TD
     state -->|frame inputs and settings| aux["Aux worker · about 30 Hz"]
     aux -->|motor settings and pin status| state
     aux --> strip["LED rendering and DMA"]
-    aux -->|when stopped and due| backup["Firmware backup"]
+    main -->|when parked and due| backup["Firmware backup"]
 ```
 
-The arrows show data dependencies. A main tick can see the results of several
-IMU callbacks. Each takes the state lock independently. On ARM, read-only and
-mutable access both use the [same state lock](../crates/vescpkg-rs/src/runtime/mod.rs).
-The SDK protects the reply buffer separately.
+The arrows show data dependencies across wait-free channels. A main tick can
+see the results of several IMU callbacks without either side blocking the other.
+Only the cold data-recorder domain uses a `PackageMutex`, and the IMU callback
+never locks it — samples move through a bounded `SpscQueue` that main drains.
 
-- [Main](../crates/float-out-boy/src/package/threads.rs) owns motor kinematics
-  and ride-modifier history in its worker state and samples footpads and
-  motor telemetry before locking. Signed trip distance feeds reverse stop.
-  Motor and MOSFET temperatures feed thermal protection. Those three readings
-  live for one tick. Main publishes smoothed motor speed, ATR outputs and
-  setpoints to shared state. With physical input disabled, one acquisition
-  covers an ordinary tick. With UART or PPM selected, main releases the lock
-  to sample that input. It checks the source and sample age again under the
-  lock. Both paths honor recent app commands, read attitude and update ride
-  state, alerts, charging and BMS faults. GPIO and haptic audio run after
-  release. A pending settings read or write takes additional acquisitions.
+- [Main](../crates/float-out-boy/src/package/threads.rs) exclusively owns
+  `FloatOutBoyPackageState` through `OwnerCell<FloatOutBoyPackageState, MainStateTag>`
+  (including motor kinematics, ride-modifier history, config storage, and
+  odometer backup tracking). Each 500 Hz tick drains `pending_config`,
+  `bms_sample`, `aux_events`, `main_cmd_queue`, and `recorder_queue`, ingests
+  the latest `imu_to_main` seqlock snapshot, updates ride state, alerts,
+  charging, and BMS faults, gates EEPROM config saves and `store_backup_data`
+  on the parked-idle predicate, and publishes `main_to_imu*`, `ride_telemetry`,
+  `active_config`, `alerts_history`, `main_to_aux`, `runtime_flags`, and
+  `lcm_sync`.
 - The [IMU callback](../crates/float-out-boy/src/package/imu_callback.rs)
-  samples firmware attitude before taking the lock. It accepts samples less
-  than 100 ms old, updates the balance filter, applies motor output and offers
-  the recorder a sample while holding the lock. The recorder checks whether
-  the sample is due before the callback collects flags and live values.
-- Aux checks its renderer and any pending lighting command while taking a
-  [snapshot](../crates/float-out-boy/src/package/state/internal_leds.rs).
-  A change to effects leaves the wiring alone. Ordinary frames reuse the
-  settings in the renderer. With no strip, during startup or after the strip
-  fades to black, aux skips frame inputs, current ratios and the animation
-  clock. Rendering and device reads happen outside the lock. Only initial
-  setup, a hardware refresh or a change in driver health needs a second
-  acquisition for the strip.
-  B6 stays reserved until the old driver closes. Housekeeping is separate.
-  Aux checks distance and retry time locally before locking to check ride state. Backup
-  requires more than 200 m since the baseline and a board outside Running.
-  Failed writes leave the baseline intact and block retries for five seconds.
-  The motor configuration refresh has its own 500 ms timer.
+  owns `BalanceFilter`, `PidState`, and `MotorControl` inline in its exclusive
+  callback slot. On each sample it reads `main_to_imu*` via wait-free seqlock
+  reads, updates the balance filter, applies a 3-variant `MotorCommand`
+  (`Disabled`, `IdleBrake`, `Drive`), publishes `imu_to_main`, and pushes
+  recorder samples to `recorder_queue` when recording is active.
+- Aux exclusively owns `FloatOutBoyInternalLedOwner` through
+  `OwnerCell<FloatOutBoyInternalLedOwner, AuxLedsTag>`, reads `main_to_aux` and
+  `active_config` wait-free, renders LED frames, drives STM32 WS2812 DMA
+  without a global allocator, and sends motor-config and pin-status updates
+  back to main through `aux_events`.
+  B6 stays reserved until the old driver closes. Odometer backup persistence
+  lives on main alongside EEPROM config saves so flash writes are single-owner
+  and parked-idle gated.
 
 The [fixed-rate scheduler](../crates/vescpkg-rs/src/timer.rs) subtracts work
 time from the 2 ms main period and sleeps for at least one system tick.

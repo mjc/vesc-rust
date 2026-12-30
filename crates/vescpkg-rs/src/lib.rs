@@ -276,12 +276,10 @@ pub(crate) mod ffi {
     use vescpkg_rs_sys::raw as selected_ffi;
 }
 
-#[cfg(feature = "in-place-init")]
-pub use pin_init;
+pub mod pin_init;
 
 /// Initialize a fixed-size byte array to all zeroes directly in place without
 /// staging `[u8; N]` on the stack.
-#[cfg(feature = "in-place-init")]
 #[must_use]
 pub fn init_zeroed_bytes<const N: usize>() -> impl pin_init::Init<[u8; N], core::convert::Infallible>
 {
@@ -363,7 +361,7 @@ pub mod __wire_support {
 pub use capabilities::FirmwareCapabilities;
 pub use data_recorder::{
     DataRecorder, DataRecorderFlags, DataRecorderProtocol, DataRecorderReply, DecimatedRecordRing,
-    FirmwareDataRecorderBuffer, FirmwareDataRecorderDescriptor,
+    FirmwareByteBuffer, FirmwareDataRecorderBuffer, FirmwareDataRecorderDescriptor,
     FirmwareDataRecorderDescriptorError, FirmwareDataRecorderVersion, FixedRecordRing,
     FixedRecordStorage, RecordingWindow, RecordingWindowError, RingCursor,
 };
@@ -451,6 +449,7 @@ pub use imu::{
     register_imu_read_callback,
 };
 pub use init::{PackageStartContext, PackageStartError, PayloadInit, ServiceStatus, VescPackage};
+pub use inline_bytes::InlineBytes;
 pub use motor::{
     DirectionalCurrentLimits, FirmwareMotorOutput, FirmwareMotorTelemetry, MotorCommandError,
     MotorCommandSession, MotorReleaseOutcome, MotorSessionError, current_limit_saturation,
@@ -464,13 +463,12 @@ pub use runtime::{MAX_RETAINED_TOMBSTONE_GENERATIONS, PackageStopDisposition};
 pub use sample_rate_tracker::{
     SampleRateTracker, SampleRateTrackingPolicy, SampleRateTrackingPolicyError,
 };
-#[cfg(feature = "in-place-init")]
-pub use sync::{__seqlock_init_pair, SeqlockDefaultInit};
 pub use sync::{
-    AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,
-    OptionSeqlockStorage, OwnerCell, OwnerPerm, PackageMutex, ProducerPerm, SemaphoreWaitOutcome,
-    Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter, SpscPushError,
-    SpscQueue, WriterPerm,
+    AtomicBitmask, AtomicFlag, AtomicPacked, ConfigMailbox, ConsumerPerm, FirmwareSemaphore,
+    LockToken, NoSlowIo, OptionSeqlockStorage, OwnerCell, OwnerPerm, PackU32, PackageMutex,
+    PackedWords, ProducerPerm, SemaphoreWaitOutcome, Seqlock, SeqlockField, SeqlockPair,
+    SeqlockVersion, SharedSeqlockWriter, SharedWriter, SpscPushError, SpscQueue, WriterPerm,
+    pack_bytes_le, unpack_bytes_le,
 };
 pub use terminal::{
     StatefulTerminalHandler, StatefulTerminalRegistration, Terminal, TerminalArgs, TerminalError,
@@ -494,6 +492,8 @@ pub mod haptic;
 pub mod imu;
 /// Device package entrypoint and loader-hook helpers.
 mod init;
+/// Fixed-capacity bounded inline byte buffer.
+mod inline_bytes;
 /// Typed controller input and output-safety helpers for package code.
 pub mod inputs;
 /// Motor telemetry bindings and convenience wrappers for package code.
@@ -510,7 +510,7 @@ pub use commands::{TerminalProbeBranchOutcome, TerminalProbeOutcome, TerminalPro
 pub use gpio::{
     AnalogGpioLease, AnalogPin, DigitalGpioLease, DigitalInputMode, DigitalOutputLevel,
     DigitalOutputMode, DigitalPin, Gpio, GpioError, GpioMode, Input, Output, OwnedAnalogPin,
-    Unconfigured,
+    OwnedDigitalOutputPin, Unconfigured,
 };
 pub use pwm::{
     PwmCallback, PwmCallbackError, PwmCallbackHandler, PwmCallbackLease, TypedPwmCallbackLease,

@@ -6,20 +6,27 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::units::TickDuration;
 
+mod config_mailbox;
 mod mutex;
 mod owner_cell;
+mod packed;
+mod packed_words;
 mod seqlock;
 mod seqlock_fields;
 mod spsc;
 
+pub use config_mailbox::ConfigMailbox;
+
 pub use mutex::{LockToken, NoSlowIo, PackageMutex};
 pub use owner_cell::{OwnerCell, OwnerPerm};
-pub use seqlock::{
-    OptionSeqlockStorage, Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter,
-    WriterPerm,
+pub use packed::{
+    AtomicPacked, PackU32, load_packed_relaxed, new_packed_storage, store_packed_relaxed,
 };
-#[cfg(feature = "in-place-init")]
-pub use seqlock::{SeqlockDefaultInit, init_seqlock_pair as __seqlock_init_pair};
+pub use packed_words::{PackedWords, pack_bytes_le, unpack_bytes_le};
+pub use seqlock::{
+    OptionSeqlockStorage, Seqlock, SeqlockField, SeqlockPair, SeqlockVersion, SharedSeqlockWriter,
+    SharedWriter, WriterPerm,
+};
 pub use spsc::{ConsumerPerm, ProducerPerm, SpscPushError, SpscQueue};
 
 /// A zero-cost atomic boolean flag with fixed acquire/release orderings.
@@ -45,6 +52,10 @@ pub use spsc::{ConsumerPerm, ProducerPerm, SpscPushError, SpscQueue};
 #[derive(Default)]
 #[repr(transparent)]
 pub struct AtomicFlag(AtomicBool);
+
+// SAFETY: `AtomicFlag` is `#[repr(transparent)]` over `AtomicBool`, and
+// all-zero bytes represent `AtomicFlag(AtomicBool::new(false))`.
+unsafe impl crate::pin_init::ZeroInit for AtomicFlag {}
 
 impl AtomicFlag {
     /// Construct a new flag initialized to `value`.
@@ -121,6 +132,10 @@ impl core::fmt::Debug for AtomicFlag {
 #[derive(Default)]
 #[repr(transparent)]
 pub struct AtomicBitmask(AtomicU32);
+
+// SAFETY: `AtomicBitmask` is `#[repr(transparent)]` over `AtomicU32`, and
+// all-zero bytes represent `AtomicBitmask(AtomicU32::new(0))`.
+unsafe impl crate::pin_init::ZeroInit for AtomicBitmask {}
 
 impl AtomicBitmask {
     /// Construct a new bitmask initialized to `bits`.

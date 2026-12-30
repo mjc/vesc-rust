@@ -13,6 +13,8 @@ fn package(target_name: &str, multiple_payloads: bool) -> PackageMetadata {
         qml_fullscreen: false,
         audit_builtins: true,
         deny_panic: false,
+        deny_double_soft_float: true,
+        deny_alloc: false,
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
         multiple_payloads,

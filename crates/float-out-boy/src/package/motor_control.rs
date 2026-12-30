@@ -16,7 +16,6 @@ const ERPM_MOVING_THRESHOLD: Rpm = Rpm::from_revolutions_per_minute(10.0);
 
 /// Open byte value for package parking-brake policy.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
-#[seqlock(default_init)]
 #[repr(transparent)]
 pub struct ParkingBrakeMode(u8);
 
@@ -41,6 +40,32 @@ impl From<ParkingBrakeMode> for u8 {
     }
 }
 
+/// Validated finite motor current (neither `NaN` nor `±inf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::package) struct FiniteCurrent(MotorCurrent);
+
+impl FiniteCurrent {
+    pub(in crate::package) const ZERO: Self = Self(MotorCurrent::ZERO);
+
+    #[must_use]
+    pub(in crate::package) const fn try_new(current: MotorCurrent) -> Option<Self> {
+        if current.is_finite() {
+            Some(Self(current))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub(in crate::package) const fn get(self) -> MotorCurrent {
+        self.0
+    }
+}
+
+fn emit_current(motor: FirmwareMotorOutput, current: FiniteCurrent) -> bool {
+    motor.set_current(current.get()).is_ok()
+}
+
 /// Shared idle-brake and parking-brake state machine used by both the IMU loop
 /// and the dead-IMU main-loop timeout fallback.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +75,16 @@ pub(in crate::package) struct IdleBrakeState {
 }
 
 impl IdleBrakeState {
+    pub(in crate::package) fn default_in_place()
+    -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(IdleBrakeState {
+            zeroed {
+                brake_timer_ticks: vescpkg_rs::pin_init::zeroed(),
+                parking_brake_active: vescpkg_rs::pin_init::zeroed(),
+            }
+        })
+    }
+
     pub(in crate::package) const fn sync_from_imu(
         &mut self,
         brake_timer_ticks: SystemInstant,
@@ -111,12 +146,52 @@ impl IdleBrakeState {
         if system_time_ticks.wrapping_duration_since(self.brake_timer_ticks)
             > TickDuration::saturating_from_secs(1)
         {
-            motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok()
+            emit_current(motor, FiniteCurrent::ZERO)
         } else if self.parking_brake_active && abs_erpm < Rpm::from_revolutions_per_minute(2000.0) {
             motor.set_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.0)));
             true
         } else {
             motor.set_brake_current(brake_current).is_ok()
+        }
+    }
+}
+
+/// Explicit motor output authority for one IMU control tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::package) enum MotorCommand {
+    Disabled,
+    IdleBrake {
+        run_state: FloatOutBoyRunState,
+        parking_brake_mode: ParkingBrakeMode,
+        brake_current: BrakeCurrent,
+    },
+    Drive {
+        run_state: FloatOutBoyRunState,
+        parking_brake_mode: ParkingBrakeMode,
+        current: MotorCurrent,
+    },
+}
+
+impl MotorCommand {
+    #[must_use]
+    pub(in crate::package) const fn from_request(
+        run_state: FloatOutBoyRunState,
+        parking_brake_mode: ParkingBrakeMode,
+        brake_current: MotorCurrent,
+        requested_current: Option<MotorCurrent>,
+    ) -> Self {
+        match (run_state, requested_current) {
+            (FloatOutBoyRunState::Disabled, _) => Self::Disabled,
+            (_, Some(current)) => Self::Drive {
+                run_state,
+                parking_brake_mode,
+                current,
+            },
+            (_, None) => Self::IdleBrake {
+                run_state,
+                parking_brake_mode,
+                brake_current: BrakeCurrent::new(brake_current.current()),
+            },
         }
     }
 }
@@ -163,12 +238,12 @@ impl ToneWave {
 }
 
 impl ToneState {
-    fn next_current(&mut self, requested: Option<MotorCurrent>) -> Option<MotorCurrent> {
+    fn next_current(&mut self, base: Option<MotorCurrent>) -> Option<MotorCurrent> {
         let wave = match self {
             Self::Silent => return None,
             Self::Continuous { wave } | Self::Click { wave, .. } => wave,
         };
-        let requested = requested.map_or(Current::ZERO, MotorCurrent::current);
+        let requested = base.map_or(Current::ZERO, MotorCurrent::current);
         let intensity = wave.intensity.current();
         let transitioned = wave.advance();
         let mut high = wave.high;
@@ -279,7 +354,67 @@ impl MotorControl {
         }
     }
 
+    /// Apply one explicit motor-output command for a single IMU control tick.
+    #[must_use]
+    #[inline]
+    pub(in crate::package) fn apply_command(
+        &mut self,
+        motor: FirmwareMotorOutput,
+        command: MotorCommand,
+        abs_erpm: Rpm,
+        system_time_ticks: SystemInstant,
+    ) -> bool {
+        let (run_state, parking_brake_mode, final_current) = match command {
+            MotorCommand::Disabled => {
+                if !self.disabled {
+                    let applied = emit_current(motor, FiniteCurrent::ZERO);
+                    self.disabled = true;
+                    return applied;
+                }
+                return false;
+            }
+            MotorCommand::Drive {
+                run_state,
+                parking_brake_mode,
+                current,
+            } => {
+                self.disabled = false;
+                let final_current = self.tone.next_current(Some(current)).unwrap_or(current);
+                (run_state, parking_brake_mode, final_current)
+            }
+            MotorCommand::IdleBrake {
+                run_state,
+                parking_brake_mode,
+                brake_current,
+            } => {
+                self.disabled = false;
+                let Some(tone_current) = self.tone.next_current(None) else {
+                    return self.idle_brake.apply(
+                        motor,
+                        abs_erpm,
+                        run_state,
+                        parking_brake_mode,
+                        brake_current,
+                        system_time_ticks,
+                    );
+                };
+                (run_state, parking_brake_mode, tone_current)
+            }
+        };
+
+        self.idle_brake
+            .update_parking_brake(run_state, abs_erpm, parking_brake_mode);
+        motor.reset_timeout();
+        if let Some(current) = FiniteCurrent::try_new(final_current) {
+            motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok() && emit_current(motor, current)
+        } else {
+            let _ = emit_current(motor, FiniteCurrent::ZERO);
+            false
+        }
+    }
+
     /// Apply one motor-control pass.
+    #[cfg(test)]
     #[must_use]
     #[inline]
     pub fn apply(
@@ -291,42 +426,17 @@ impl MotorControl {
         (parking_brake_mode, brake_current): (ParkingBrakeMode, MotorCurrent),
         requested_current: Option<MotorCurrent>,
     ) -> bool {
-        if run_state == FloatOutBoyRunState::Disabled {
-            if !self.disabled {
-                let applied = motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok();
-                self.disabled = true;
-                return applied;
-            }
-            return false;
-        }
-
-        self.disabled = false;
-
-        let requested_current = self
-            .tone
-            .next_current(requested_current)
-            .or(requested_current);
-        if let Some(command) = requested_current {
-            self.idle_brake
-                .update_parking_brake(run_state, abs_erpm, parking_brake_mode);
-            motor.reset_timeout();
-            if command.current().as_amps().is_finite() {
-                motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok()
-                    && motor.set_current(command).is_ok()
-            } else {
-                let _ = motor.set_current(MotorCurrent::new(Current::ZERO));
-                false
-            }
-        } else {
-            self.idle_brake.apply(
-                motor,
-                abs_erpm,
+        self.apply_command(
+            motor,
+            MotorCommand::from_request(
                 run_state,
                 parking_brake_mode,
-                BrakeCurrent::new(brake_current.current()),
-                system_time_ticks,
-            )
-        }
+                brake_current,
+                requested_current,
+            ),
+            abs_erpm,
+            system_time_ticks,
+        )
     }
 }
 

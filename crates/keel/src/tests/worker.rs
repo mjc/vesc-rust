@@ -97,7 +97,7 @@ fn firmware_test_starts_real_package_and_worker_callbacks() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start Keel worker");
 
     let default_image: [u8; config_store::VESC_TOOL_CONFIG_LEN] = package
@@ -163,7 +163,9 @@ fn ride_boot_waits_for_the_first_sample_then_enforces_acquisition_age() {
     fw.set_imu_ready(true);
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().unwrap();
-    let mut worker = package.spawn_worker_harness::<Worker>(()).unwrap();
+    let mut worker = package
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
+        .unwrap();
     let timing = || {
         let reply = package.dispatch_app_data(b"KEEL\x02\x05").unwrap();
         let bytes = reply.as_bytes().unwrap();
@@ -177,7 +179,7 @@ fn ride_boot_waits_for_the_first_sample_then_enforces_acquisition_age() {
     assert!(package.dispatch_imu_read(pitch_rate_imu_sample()));
     let job = package
         .with_state_mut(|session| {
-            assert!(!session.trace.frozen());
+            assert!(!session.trace_frozen);
             worker
                 .inner_mut()
                 .take(session, fw.clock().now(), &fw.motor())
@@ -203,7 +205,7 @@ fn callback_overrun_hands_the_latest_complete_reading_to_the_worker() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start Keel worker");
     package.with_state_mut(|session| session.control = ControlState::Disarmed { challenge: None });
 
@@ -355,9 +357,9 @@ fn worker_shutdown_after_timed_wait_does_not_take_pending_control_work() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start Keel worker");
-    assert!(worker.inner().imu_signal.is_some());
+    assert!(package.shared().imu_signal.is_some());
 
     fw.fail_semaphore_timeout();
     fw.terminate_threads_after_checks(2);
@@ -376,7 +378,7 @@ fn spurious_sample_wakeup_rechecks_the_slot_before_processing() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start Keel worker");
     let signaled = package.shared().imu_signal.as_ref().map(|signal| {
         signal.signal();
@@ -398,7 +400,7 @@ fn timeout_without_a_sample_leaves_the_worker_slot_empty() {
     fw.set_analog_voltages(0.0, 0.0);
     let package = fw.start_package::<Keel>().expect("start Keel package");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start Keel worker");
     fw.fail_semaphore_timeout();
 
@@ -415,7 +417,8 @@ fn worker_handoff_accepts_sequence_wrap_without_replaying_old_sample() {
     rig.worker.last = u32::MAX;
     let reading = rig.session.reading().unwrap();
 
-    rig.session.publish(reading, rig.input.acquired, &rig.motor);
+    rig.session
+        .publish(reading, rig.input.acquired, &rig.motor, &mut rig.trace);
     let job = rig
         .worker
         .take(&mut rig.session, rig.input.acquired, &rig.motor)
@@ -431,7 +434,7 @@ fn configuration_change_invalidates_pending_samples_and_in_flight_jobs() {
     rig.arm();
     let now = rig.input.acquired;
     let stale = rig.session.reading().unwrap();
-    rig.session.publish(stale, now, &rig.motor);
+    rig.session.publish(stale, now, &rig.motor, &mut rig.trace);
     let first_generation = rig.session.generation;
 
     let settings = rig.session.settings;
@@ -441,7 +444,8 @@ fn configuration_change_invalidates_pending_samples_and_in_flight_jobs() {
 
     let mut current = stale;
     current.config_generation = rig.session.generation;
-    rig.session.publish(current, now, &rig.motor);
+    rig.session
+        .publish(current, now, &rig.motor, &mut rig.trace);
     let job = rig
         .worker
         .take(&mut rig.session, now, &rig.motor)
@@ -474,7 +478,7 @@ fn worker_starts_and_steps_when_terminal_slot_is_already_owned() {
         .expect("claim terminal slot");
     let package = fw.start_package::<Keel>().expect("start package");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker despite busy terminal");
     assert!(worker.step().is_some());
     drop(terminal);
@@ -491,7 +495,7 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
         fw.set_clock_ticks(1234);
         let package = fw.start_package::<Keel>().expect("start package");
         let mut worker = package
-            .spawn_worker_harness::<Worker>(())
+            .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
             .expect("start worker");
         let sample =
             BmsSample::try_from_telemetry(3.2, 4.35, 20, 25, 30, 0.0).expect("valid BMS sample");
@@ -512,7 +516,7 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
     fw.set_clock_ticks(35_000);
     let package = fw.start_package::<Keel>().expect("start package");
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
     let stale_sample =
         BmsSample::try_from_telemetry(3.5, 4.0, 20, 20, 20, 6.0).expect("valid BMS sample");
@@ -549,7 +553,7 @@ fn worker_led_inputs_use_live_reading_and_firmware_battery_level() {
         session.reading_mut().unwrap().volts = Voltage::from_volts(55.5);
     });
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
     assert!(worker.step().is_some());
     assert!((worker.inner().battery_fraction.as_ratio() - 0.05).abs() < 1e-6);
@@ -612,7 +616,7 @@ fn worker_enables_and_emits_real_plot_sample() {
         session.diagnostics.pushback = Angle::from_degrees(1.5);
     });
     let mut worker = package
-        .spawn_worker_harness::<Worker>(())
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
         .expect("start worker");
     worker.inner_mut().last = package.with_state_mut(|session| session.sample_count());
     assert!(worker.step().is_some());
@@ -683,7 +687,8 @@ fn worker_cannot_relabel_a_pending_preview_as_armed() {
     let mut rig = Rig::default();
     let reading = rig.session.reading().unwrap();
     let now = reading.frame.acquired;
-    rig.session.publish(reading, now, &rig.motor);
+    rig.session
+        .publish(reading, now, &rig.motor, &mut rig.trace);
     rig.arm();
     assert!(rig.session.is_armed());
     assert!(rig.worker.take(&mut rig.session, now, &rig.motor).is_none());
@@ -697,8 +702,12 @@ fn idle_decision_releases_the_live_command_once() {
     for decision in [Decision::Waiting, Decision::Ready, Decision::Settling] {
         let mut rig = Rig::engaged();
         let now = rig.input.acquired.wrapping_add(TickDuration::from_ticks(5));
-        rig.session
-            .publish(rig.session.reading().unwrap(), now, &rig.motor);
+        rig.session.publish(
+            rig.session.reading().unwrap(),
+            now,
+            &rig.motor,
+            &mut rig.trace,
+        );
         let job = rig.worker.take(&mut rig.session, now, &rig.motor).unwrap();
         rig.session.finish(
             &job,
@@ -724,7 +733,8 @@ fn stale_generation_reading_dropped_and_stop_clears_diagnostics() {
     let count = rig.session.sample_count();
     let mut stale = rig.session.reading().unwrap();
     stale.config_generation = rig.session.generation.wrapping_sub(1);
-    rig.session.publish(stale, rig.input.acquired, &rig.motor);
+    rig.session
+        .publish(stale, rig.input.acquired, &rig.motor, &mut rig.trace);
     assert_eq!(rig.session.sample_count(), count);
     rig.session.diagnostics = Diagnostics {
         equilibrium: Current::from_amps(1.),
@@ -830,17 +840,15 @@ fn publication_records_the_acquisition_snapshot_target_on_the_trace_page() {
         .wrapping_add(TickDuration::from_ticks(20));
     let acquired = reading.frame.acquired;
     rig.session
-        .publish_at_with_snapshot(reading, acquired, &rig.motor, snapshot);
+        .publish_at_with_snapshot(reading, acquired, &rig.motor, snapshot, &mut rig.trace);
     rig.session.diagnostics.pitch_target = Some(Angle::from_degrees(-8.0));
     let header = rig
-        .session
         .trace
         .packet(super::super::trace::TraceRequest::Summary)
         .unwrap();
     let count = u16::from_le_bytes([header[12], header[13]]);
     let id = u32::from_le_bytes(header[8..12].try_into().unwrap());
     let row = rig
-        .session
         .trace
         .packet(super::super::trace::TraceRequest::Page {
             id,
@@ -853,7 +861,6 @@ fn publication_records_the_acquisition_snapshot_target_on_the_trace_page() {
         acquired.as_ticks()
     );
     let targets = rig
-        .session
         .trace
         .packet(super::super::trace::TraceRequest::Targets {
             id,

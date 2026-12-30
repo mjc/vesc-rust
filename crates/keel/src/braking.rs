@@ -292,7 +292,7 @@ impl Session {
         if mode == ArmedMode::Ride {
             self.last_motion = Some(last_motion);
         }
-        self.trace.begin_rundown(keel_protocol::StopReason::Contact);
+        self.record_trace_begin_rundown(keel_protocol::StopReason::Contact);
         // A BMS update that raced the solve has not been evaluated yet.
         if self.bms_brake_inhibited || self.bms_sample.is_some() {
             return self.brake_limit_veto(RollingLimit::Bms, mode, motor);
@@ -440,7 +440,7 @@ impl Session {
         if self.control.has_live_output() {
             motor.release();
         }
-        self.trace.freeze(Some(keel_protocol::StopReason::Contact));
+        self.record_trace_freeze(Some(keel_protocol::StopReason::Contact));
         self.reset_active_state(ControlState::ArmedIdle {
             mode,
             stage: IdleStage::Stopped(Stop::Contact),

@@ -60,7 +60,7 @@ pub use inv_trig::{acos, acos_with, asin, asin_with, atan, atan2, fast_atan2};
 pub use ring::FixedRingIndex;
 pub use round_rem::{floor, fmod, round};
 pub use sqrt::sqrt;
-pub use trig::{cos, sin, sin_cos, tan};
+pub use trig::{cos, cos_bounded, sin, sin_cos, sin_cos_bounded, tan, tan_bounded};
 
 /// `1.5 * 2^23` — adding and subtracting this rounds `|x| <= 2^22` to nearest integer.
 pub(crate) const MAGIC_ROUND: f32 = 12_582_912.0;

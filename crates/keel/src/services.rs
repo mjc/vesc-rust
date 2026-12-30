@@ -55,17 +55,14 @@ impl Worker {
         io: &mut FirmwareEffects,
     ) {
         self.plot.set_enabled(shared.plot_enabled.is_set());
-        let bms_env = shared.latest_bms_sample();
-        let consumed_bms_seq = if let Some(env) = bms_env
-            && env.seq != self.last_bms_seq
-        {
-            self.last_bms_seq = env.seq;
-            self.bms.record_sample(env.sample, fw.clock().now());
-            Some(env.seq)
+        let consumed_bms = if let Some((seq, sample)) = shared.unapplied_bms_sample() {
+            shared.bms_latest.mark_applied(seq);
+            self.bms.record_sample(sample, fw.clock().now());
+            true
         } else {
-            None
+            false
         };
-        let warning_active = self.service_output(shared, fw, io, consumed_bms_seq.is_some());
+        let warning_active = self.service_output(shared, fw, io, consumed_bms);
         self.update_indicators(shared, fw, io, warning_active);
     }
 
@@ -76,7 +73,10 @@ impl Worker {
         io: &mut FirmwareEffects,
         clear_bms_pending: bool,
     ) -> bool {
-        let work = shared.with_session(io, |state| {
+        let Some(perm) = self.session_perm.as_mut() else {
+            return false;
+        };
+        let Some(work) = shared.session.with_mut(perm, |state| {
             if clear_bms_pending {
                 state.bms_sample = None;
             }
@@ -93,7 +93,9 @@ impl Worker {
                     ServiceWork::Idle(state.begin_config_save())
                 }
             }
-        });
+        }) else {
+            return false;
+        };
 
         match work {
             ServiceWork::Idle(pending) => {
@@ -101,7 +103,7 @@ impl Worker {
                 self.shutdown_guard = None;
                 self.haptic.silence(fw.audio());
                 if let Some(write) = pending {
-                    save_config(shared, fw, io, write);
+                    self.save_config(shared, fw, io, write);
                 }
                 false
             }
@@ -147,18 +149,23 @@ impl Worker {
         &mut self,
         shared: &KeelShared,
         fw: Firmware,
-        io: &mut FirmwareEffects,
+        _io: &mut FirmwareEffects,
         warning_active: bool,
     ) {
         let stamp = fw.clock().now();
         let status = self.bms.refresh(stamp);
-        let snapshot = shared.with_session(io, |session| IndicatorSnapshot {
+        let Some(perm) = self.session_perm.as_mut() else {
+            return;
+        };
+        let Some(snapshot) = shared.session.with_mut(perm, |session| IndicatorSnapshot {
             control: session.control,
             reading: session.reading(),
             diagnostics: session.diagnostics,
             min_voltage: session.settings.min_voltage(),
             max_voltage: session.settings.max_voltage(),
-        });
+        }) else {
+            return;
+        };
         let IndicatorSnapshot {
             control,
             reading,
@@ -211,20 +218,25 @@ struct IndicatorSnapshot {
     max_voltage: Voltage,
 }
 
-fn save_config(
-    shared: &KeelShared,
-    fw: Firmware,
-    io: &mut FirmwareEffects,
-    write: PendingConfigWrite,
-) {
-    let stored = config_store::persist(fw, io, write.settings());
-    let outcome = if stored {
-        WriteOutcome::Stored
-    } else {
-        WriteOutcome::Failed
-    };
-    shared.with_session(io, |state| {
-        state.finish_config_save(write, outcome);
-        shared.sync_telemetry(state);
-    });
+impl Worker {
+    fn save_config(
+        &mut self,
+        shared: &KeelShared,
+        fw: Firmware,
+        io: &mut FirmwareEffects,
+        write: PendingConfigWrite,
+    ) {
+        let stored = config_store::persist(fw, io, write.settings());
+        let outcome = if stored {
+            WriteOutcome::Stored
+        } else {
+            WriteOutcome::Failed
+        };
+        if let (Some(perm), Some(mirrors)) = (self.session_perm.as_mut(), self.mirrors.as_mut()) {
+            let _ = shared.session.with_mut(perm, |state| {
+                state.finish_config_save(write, outcome);
+                shared.sync_telemetry(state, mirrors);
+            });
+        }
+    }
 }

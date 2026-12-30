@@ -299,10 +299,10 @@ mod callbacks {
             shared: &CallbackShared,
             bytes: &[u8],
             _fw: &Firmware,
-            io: &mut FirmwareEffects,
+            lock: &mut NoSlowIo,
         ) -> Result<(), Self::Error> {
             let bytes = <[u8; 2]>::try_from(bytes).map_err(|_| ())?;
-            shared.config.with_lock(io, |config| *config = bytes);
+            shared.config.with_lock(lock, |config| *config = bytes);
             shared.config_set_calls.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }

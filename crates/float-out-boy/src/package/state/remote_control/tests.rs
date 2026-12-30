@@ -1,5 +1,5 @@
 use super::{ControllerInputSnapshot, ControllerInputSource, RemoteControlState};
-use crate::config::{FloatOutBoyConfigImage, FloatOutBoyRemoteConfig};
+use crate::config::{FloatOutBoyConfig, FloatOutBoyConfigImage, FloatOutBoyRemoteConfig};
 use crate::motor_torque::REFLOAT_COMPAT_TORQUE_CONSTANT;
 use crate::package::RideData;
 use crate::package::state::FloatOutBoyPackageState;
@@ -13,18 +13,19 @@ fn remote_config(
     inverted: bool,
     maximum_move_speed: Speed,
     move_grace: VescSeconds,
-) -> FloatOutBoyConfigImage {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut edit = config.editor();
-    assert!(edit.set(FloatOutBoyConfigImage::INPUT_TILT_DEADBAND_FIELD, deadband));
-    assert!(edit.set(FloatOutBoyConfigImage::INPUT_TILT_INVERT_FIELD, inverted));
-    assert!(edit.set(
-        FloatOutBoyRemoteConfig::MAX_MOVE_SPEED_FIELD,
-        WireByte::new(crate::protocol::saturating_trunc_f32_to_u8(
-            maximum_move_speed.as_kilometers_per_hour(),
-        )),
-    ));
-    assert!(edit.set(FloatOutBoyRemoteConfig::GRACE_PERIOD_FIELD, move_grace));
+) -> FloatOutBoyConfig {
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|edit| {
+        assert!(edit.set(FloatOutBoyConfigImage::INPUT_TILT_DEADBAND_FIELD, deadband));
+        assert!(edit.set(FloatOutBoyConfigImage::INPUT_TILT_INVERT_FIELD, inverted));
+        assert!(edit.set(
+            FloatOutBoyRemoteConfig::MAX_MOVE_SPEED_FIELD,
+            WireByte::new(crate::protocol::saturating_trunc_f32_to_u8(
+                maximum_move_speed.as_kilometers_per_hour(),
+            )),
+        ));
+        assert!(edit.set(FloatOutBoyRemoteConfig::GRACE_PERIOD_FIELD, move_grace));
+    });
     config
 }
 
@@ -229,12 +230,9 @@ fn runtime_reset_clears_remote_tilt_motion() {
 fn cutoff_remote_config_decodes_zero_move_limit_and_ten_second_grace() {
     let state = FloatOutBoyPackageState::new(RideData::default());
 
+    assert_eq!(state.config.remote().max_move_speed(), Speed::ZERO);
     assert_eq!(
-        state.serialized_config.remote().max_move_speed(),
-        Speed::ZERO
-    );
-    assert_eq!(
-        state.serialized_config.remote().grace_period(),
+        state.config.remote().grace_period(),
         VescSeconds::from_seconds(10.0)
     );
 }

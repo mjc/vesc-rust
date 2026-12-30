@@ -282,13 +282,12 @@ macro_rules! vesc_package {
     };
 }
 
-/// Initialize a struct in place as a [`crate::pin_init::Init`] value without
-/// requiring a direct `pin-init` dependency in downstream crates.
+/// Initialize a struct directly in place as a [`crate::pin_init::Init`] value
+/// without staging it on the stack.
 ///
 /// Each field expression may be either a plain field value `T` or any nested
 /// [`crate::pin_init::Init<T, E>`] initializer. Missing, duplicate, or packed
 /// fields are rejected at compile time.
-#[cfg(feature = "in-place-init")]
 #[macro_export]
 macro_rules! init_in_place {
     ($($seg:ident)::+ ( $init:expr $(,)? )) => {
@@ -392,5 +391,172 @@ macro_rules! init_in_place {
                 }
             },
         )
+    };
+}
+
+/// Initialize a struct directly in place with a single zero-fill (`write_bytes(0, 1)`)
+/// covering the whole struct.
+///
+/// Fields listed under `zeroed { ... }` must supply an
+/// [`crate::pin_init::AlreadyZeroedInit<FieldType>`] initializer (such as
+/// [`crate::pin_init::zeroed`], zero-valid sync constructors, or patching
+/// constructors such as [`crate::sync::Seqlock::init_in_place_unwritten`] and
+/// [`crate::sync::Seqlock::init_in_place`]), skipping per-field zeroing while
+/// applying only any required non-zero patches via
+/// [`crate::pin_init::AlreadyZeroedInit::__init_on_zeroed`] and registering drop
+/// guards for error/unwind safety. Remaining fields are initialized with
+/// [`crate::pin_init::Init`] just like [`crate::init_in_place!`].
+#[macro_export]
+macro_rules! init_zeroed_in_place {
+    (@chain $base:ident, $committed:ident, []) => {{
+        $committed.set(true);
+        ::core::result::Result::Ok(())
+    }};
+    (@chain $base:ident, $committed:ident, [ $field:ident : $init:expr $(, $rest_field:ident : $rest_init:expr )* ]) => {{
+        let __vescpkg_init = $init;
+        let __vescpkg_field_ptr = {
+            // SAFETY: `$base` points to valid, aligned, zero-filled storage for
+            // the target struct, and the compile-time closures above verify every
+            // field is unique, exhaustive, and not unaligned/packed.
+            unsafe { ::core::ptr::addr_of_mut!((*$base).$field) }
+        };
+        // SAFETY: `__vescpkg_field_ptr` points to the exclusively owned field
+        // slot; `_vescpkg_guard` drops the field if any later field fails or
+        // unwinds.
+        unsafe {
+            $crate::__macro_support::init_field_in_place(
+                __vescpkg_field_ptr,
+                __vescpkg_init,
+                &$committed,
+            )
+        }
+        .and_then(|_vescpkg_guard| {
+            $crate::init_zeroed_in_place!(
+                @chain $base, $committed, [ $( $rest_field : $rest_init ),* ]
+            )
+        })
+    }};
+    (@body $ty:path, $slot:ident,
+        zeroed { $($zfield:ident : $zinit:expr),* },
+        regular { $($field:ident : $init:expr),* }
+    ) => {{
+        let _ = || -> $ty {
+            fn __vescpkg_never<T>() -> T {
+                loop {}
+            }
+            $ty {
+                $( $zfield: __vescpkg_never(), )*
+                $( $field: __vescpkg_never(), )*
+            }
+        };
+        let _ = |__vescpkg_ref: &$ty| {
+            $( let _ = &__vescpkg_ref.$zfield; )*
+            $( let _ = &__vescpkg_ref.$field; )*
+        };
+        let __vescpkg_base: *mut $ty = $slot.get_mut().as_mut_ptr();
+        let __vescpkg_res = {
+            let __vescpkg_committed = ::core::cell::Cell::new(false);
+            $(
+                let __vescpkg_zinit = $zinit;
+                let __vescpkg_zfield_ptr = {
+                    // SAFETY: `__vescpkg_base` points to valid, aligned,
+                    // zero-filled storage for `$ty`, and the compile-time
+                    // closures above verify every field is unique,
+                    // exhaustive, and not unaligned/packed.
+                    unsafe { ::core::ptr::addr_of_mut!((*__vescpkg_base).$zfield) }
+                };
+                // SAFETY: `__vescpkg_base` was zero-filled by the wrapper and
+                // `assume_zeroed_field` completes initialization via
+                // `AlreadyZeroedInit::__init_on_zeroed` on the zeroed
+                // slot; `_vescpkg_zguard` drops the field if any later
+                // field fails or unwinds.
+                let _vescpkg_zguard = unsafe {
+                    $crate::__macro_support::assume_zeroed_field(
+                        __vescpkg_zfield_ptr,
+                        __vescpkg_zinit,
+                        &__vescpkg_committed,
+                    )
+                };
+            )*
+            $crate::init_zeroed_in_place!(
+                @chain __vescpkg_base, __vescpkg_committed, [ $( $field : $init ),* ]
+            )
+        };
+        // SAFETY: When `__vescpkg_res` is `Ok(())`, every zeroed field was
+        // validated by `AlreadyZeroedInit`, every regular field was
+        // initialized by `init_field_in_place`, and all drop guards were
+        // disarmed by setting `__vescpkg_committed` to `true`.
+        unsafe {
+            $crate::__macro_support::finish_init_in_place($slot, __vescpkg_res)
+        }
+    }};
+    (@expand $ty:path {
+        zeroed { $($zfield:ident : $zinit:expr),* },
+        regular { $($field:ident : $init:expr),* }
+    }) => {{
+        let __vescpkg_init_fn = $crate::pin_init::__constrain_zeroed_closure(
+            move |mut __vescpkg_slot: $crate::pin_init::PinUninit<'_, $ty>| {
+                $crate::init_zeroed_in_place!(
+                    @body $ty, __vescpkg_slot,
+                    zeroed { $($zfield : $zinit),* },
+                    regular { $($field : $init),* }
+                )
+            },
+        );
+        // SAFETY: `__vescpkg_init_fn` starts from a zero-filled `$ty` (or an
+        // outer zero-filled slot) and initializes every declared field while
+        // the existing guards clean up fields on unwind.
+        unsafe { $crate::pin_init::already_zeroed_from_closure(__vescpkg_init_fn) }
+    }};
+    (@expand_try $ty:path {
+        zeroed { $($zfield:ident : $zinit:expr),* },
+        regular { $($field:ident : $init:expr),* }
+    }) => {
+        $crate::pin_init::init_from_closure(
+            move |mut __vescpkg_slot: $crate::pin_init::PinUninit<'_, $ty>| {
+                // SAFETY: `__vescpkg_slot` points to valid, aligned,
+                // exclusively owned uninitialized storage for `$ty`.
+                unsafe { __vescpkg_slot.get_mut().as_mut_ptr().write_bytes(0, 1) };
+                $crate::init_zeroed_in_place!(
+                    @body $ty, __vescpkg_slot,
+                    zeroed { $($zfield : $zinit),* },
+                    regular { $($field : $init),* }
+                )
+            },
+        )
+    };
+    (try $ty:path {
+        zeroed { $($zfield:ident : $zinit:expr),* $(,)? } $(,)?
+    }) => {
+        $crate::init_zeroed_in_place!(@expand_try $ty {
+            zeroed { $($zfield : $zinit),* },
+            regular {}
+        })
+    };
+    (try $ty:path {
+        zeroed { $($zfield:ident : $zinit:expr),* $(,)? },
+        $($field:ident : $init:expr),+ $(,)?
+    }) => {
+        $crate::init_zeroed_in_place!(@expand_try $ty {
+            zeroed { $($zfield : $zinit),* },
+            regular { $($field : $init),+ }
+        })
+    };
+    ($ty:path {
+        zeroed { $($zfield:ident : $zinit:expr),* $(,)? } $(,)?
+    }) => {
+        $crate::init_zeroed_in_place!(@expand $ty {
+            zeroed { $($zfield : $zinit),* },
+            regular {}
+        })
+    };
+    ($ty:path {
+        zeroed { $($zfield:ident : $zinit:expr),* $(,)? },
+        $($field:ident : $init:expr),+ $(,)?
+    }) => {
+        $crate::init_zeroed_in_place!(@expand $ty {
+            zeroed { $($zfield : $zinit),* },
+            regular { $($field : $init),+ }
+        })
     };
 }

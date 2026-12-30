@@ -7,13 +7,90 @@ use crate::control::{ArmedMode, Command, ControlState, IdleStage};
 use crate::session::{CommandSnapshot, Reading};
 use crate::settings::KeelSettings;
 use crate::{braking, trace};
+use core::sync::atomic::AtomicU32;
 use keel_core::balance::{Bounds, Observation};
 use keel_core::lifecycle::{BrakeMargin, Frame, Pads, Protection, RollingLimit, Stop};
 use vescpkg_rs::{
-    Acceleration, Angle, AngularVelocity, BmsSample, ConsumerPerm, Current, FirmwareFault,
-    FirmwareFaultId, FirmwareFaultWireCode, ProducerPerm, Ratio, Rpm, SignedRatio, Speed,
-    SystemInstant, Temperature, TickDuration, VescSeconds, Voltage, WriterPerm,
+    Acceleration, Angle, AngularVelocity, ConsumerPerm, Current, FirmwareFault, FirmwareFaultId,
+    FirmwareFaultWireCode, ProducerPerm, Ratio, Rpm, SignedRatio, Speed, SystemInstant,
+    Temperature, TickDuration, VescSeconds, Voltage, WriterPerm,
 };
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PanelCmdSeq(u32);
+
+impl PanelCmdSeq {
+    pub(crate) const ZERO: Self = Self(0);
+
+    pub(crate) const fn next(self) -> Self {
+        let next = self.0.wrapping_add(1);
+        Self(if next == 0 { 1 } else { next })
+    }
+}
+
+impl vescpkg_rs::PackU32 for PanelCmdSeq {
+    fn pack_u32(self) -> u32 {
+        self.0
+    }
+
+    fn unpack_u32(bits: u32) -> Self {
+        Self(bits)
+    }
+}
+
+impl vescpkg_rs::SeqlockField for PanelCmdSeq {
+    type Storage = AtomicU32;
+
+    fn new_storage(initial: &Self) -> Self::Storage {
+        vescpkg_rs::sync::new_packed_storage(initial)
+    }
+
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        vescpkg_rs::sync::store_packed_relaxed(storage, value);
+    }
+
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        vescpkg_rs::sync::load_packed_relaxed(storage)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PanelStopSeq(u32);
+
+impl PanelStopSeq {
+    pub(crate) const ZERO: Self = Self(0);
+
+    pub(crate) const fn next(self) -> Self {
+        let next = self.0.wrapping_add(1);
+        Self(if next == 0 { 1 } else { next })
+    }
+}
+
+impl vescpkg_rs::PackU32 for PanelStopSeq {
+    fn pack_u32(self) -> u32 {
+        self.0
+    }
+
+    fn unpack_u32(bits: u32) -> Self {
+        Self(bits)
+    }
+}
+
+impl vescpkg_rs::SeqlockField for PanelStopSeq {
+    type Storage = AtomicU32;
+
+    fn new_storage(initial: &Self) -> Self::Storage {
+        vescpkg_rs::sync::new_packed_storage(initial)
+    }
+
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        vescpkg_rs::sync::store_packed_relaxed(storage, value);
+    }
+
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        vescpkg_rs::sync::load_packed_relaxed(storage)
+    }
+}
 
 pub(crate) struct ImuCtrlTag;
 pub(crate) struct ImuReadingTag;
@@ -21,17 +98,154 @@ pub(crate) struct ImuTimingTag;
 pub(crate) struct ImuTripTag;
 pub(crate) struct TelemetryTag;
 pub(crate) struct ConfigTag;
+pub(crate) struct WorkerTimingTag;
+pub(crate) struct DiagnosticsTag;
+pub(crate) struct PanelCmdTag;
+pub(crate) struct WorkerSessionTag;
 pub(crate) struct TraceProdTag;
 pub(crate) struct TraceConsTag;
 
-/// Zero-sized capability tokens held inside `Session` (protected by the cold
-/// `PackageMutex<Session>`) so mirror snapshots can only be published under
-/// exclusive session ownership.
-#[derive(Default)]
+/// Zero-sized capability tokens transferred exclusively to `Worker` so mirror
+/// snapshots can only be published under exclusive session ownership.
 pub(crate) struct MirrorWriters {
-    pub(crate) control: Option<WriterPerm<ImuCtrlTag>>,
-    pub(crate) telemetry: Option<WriterPerm<TelemetryTag>>,
-    pub(crate) config: Option<WriterPerm<ConfigTag>>,
+    pub(crate) control: WriterPerm<ImuCtrlTag>,
+    pub(crate) telemetry: WriterPerm<TelemetryTag>,
+    pub(crate) config: WriterPerm<ConfigTag>,
+    pub(crate) worker_timing: WriterPerm<WorkerTimingTag>,
+    pub(crate) diagnostics: WriterPerm<DiagnosticsTag>,
+}
+
+/// Zero-sized startup capability seed transferred to `Worker`.
+pub(crate) struct WorkerSeed {
+    pub(crate) session: vescpkg_rs::OwnerPerm<WorkerSessionTag>,
+    pub(crate) mirrors: MirrorWriters,
+}
+
+#[cfg(test)]
+impl WorkerSeed {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            session: vescpkg_rs::OwnerCell::<(), WorkerSessionTag>::new_pair(()).1,
+            mirrors: MirrorWriters {
+                control: vescpkg_rs::Seqlock::<ImuControlView, ImuCtrlTag>::new_pair(
+                    ImuControlView::default(),
+                )
+                .1,
+                telemetry: vescpkg_rs::Seqlock::<TelemetrySnapshot, TelemetryTag>::new_pair(
+                    TelemetrySnapshot::default(),
+                )
+                .1,
+                config: vescpkg_rs::Seqlock::<ConfigSnapshot, ConfigTag>::new_pair(
+                    ConfigSnapshot {
+                        initialized: false,
+                        settings: SettingsSnapshot::default(),
+                        vesc_tool_config: [0; VESC_TOOL_CONFIG_LEN],
+                    },
+                )
+                .1,
+                worker_timing:
+                    vescpkg_rs::Seqlock::<WorkerTimingSnapshot, WorkerTimingTag>::new_pair(
+                        WorkerTimingSnapshot::default(),
+                    )
+                    .1,
+                diagnostics: vescpkg_rs::Seqlock::<DiagnosticsSnapshot, DiagnosticsTag>::new_pair(
+                    DiagnosticsSnapshot::default(),
+                )
+                .1,
+            },
+        }
+    }
+}
+
+/// Cold trace domain guarded by `KeelShared.trace: PackageMutex<TraceDomain>`.
+pub(crate) struct TraceDomain {
+    pub(crate) trace: trace::Trace,
+    pub(crate) rx: TraceConsumer,
+}
+
+impl TraceDomain {
+    pub(crate) fn init_in_place(
+        rx: TraceConsumer,
+    ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
+        vescpkg_rs::init_in_place!(TraceDomain {
+            trace: trace::Trace::default(),
+            rx: rx,
+        })
+    }
+}
+
+pub(crate) const PANEL_CMD_STOP: u8 = 1;
+pub(crate) const PANEL_CMD_ARM_HANDTEST: u8 = 2;
+pub(crate) const PANEL_CMD_ARM_RIDE: u8 = 3;
+
+/// Wait-free panel command published by `Panel` and consumed by `Worker`.
+#[derive(Clone, Copy, Default, vescpkg_rs::SeqlockField)]
+pub(crate) struct PanelCommandSnapshot {
+    pub(crate) seq: PanelCmdSeq,
+    pub(crate) stop_seq: PanelStopSeq,
+    pub(crate) kind: u8,
+    pub(crate) released_motor: bool,
+    pub(crate) time_ticks: u32,
+}
+
+/// Worker-side timing metrics published wait-free for `PanelRequest::Timing`.
+#[derive(Clone, Copy, Default, vescpkg_rs::SeqlockField)]
+pub(crate) struct WorkerTimingSnapshot {
+    pub(crate) stop: u8,
+    pub(crate) max_wait: TickDuration,
+    pub(crate) max_age: TickDuration,
+    pub(crate) late: u32,
+    pub(crate) skipped: u32,
+    pub(crate) superseded: u32,
+    pub(crate) max_worker_gap: TickDuration,
+    pub(crate) worker_gaps: u32,
+}
+
+/// Diagnostics snapshot published wait-free for `PanelRequest::Diagnostics`.
+#[derive(Clone, Copy, Default, vescpkg_rs::SeqlockField)]
+pub(crate) struct DiagnosticsSnapshot {
+    pub(crate) speed: Speed,
+    pub(crate) equilibrium: Current,
+    pub(crate) attitude: Current,
+    pub(crate) pushback: Angle,
+    pub(crate) margin: Ratio,
+    pub(crate) duty: SignedRatio,
+    pub(crate) motor_temp: Temperature,
+    pub(crate) fet_temp: Temperature,
+    pub(crate) grade: f32,
+}
+
+impl DiagnosticsSnapshot {
+    pub(crate) fn from_session(diagnostics: crate::session::Diagnostics) -> Self {
+        Self {
+            speed: diagnostics.speed,
+            equilibrium: diagnostics.equilibrium,
+            attitude: diagnostics.attitude,
+            pushback: diagnostics.pushback,
+            margin: diagnostics.margin,
+            duty: diagnostics.duty,
+            motor_temp: diagnostics.motor_temp,
+            fet_temp: diagnostics.fet_temp,
+            grade: diagnostics.grade,
+        }
+    }
+}
+
+/// Pending configuration edit published wait-free by `PanelRequest::ConfigWrite`
+/// or `KeelCustomConfig::set_config` and applied by `Worker` when idle.
+#[derive(Clone, Copy, vescpkg_rs::SeqlockField)]
+pub(crate) struct PendingConfigSnapshot {
+    pub(crate) revision: u32,
+    pub(crate) settings: SettingsSnapshot,
+    pub(crate) vesc_tool_config: [u8; VESC_TOOL_CONFIG_LEN],
+}
+
+/// Sequence numbers committed with `Ordering::Release` after `sync_mirrors`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingAcks {
+    pub(crate) panel_cmd: Option<PanelCmdSeq>,
+    pub(crate) panel_stop: Option<PanelStopSeq>,
+    pub(crate) pending_config: Option<u32>,
 }
 
 /// Zero-sized capability tokens transferred to `Sample` at package init.
@@ -641,7 +855,7 @@ pub(crate) struct ImuTrip {
     pub(crate) cause: u8,
 }
 
-/// Encoded trace row queued wait-free from `Sample::read` to `Session.trace`.
+/// Encoded trace row queued wait-free from `Sample::read` to `TraceDomain`.
 #[derive(Clone, Copy)]
 pub(crate) struct TraceEvent {
     pub(crate) row: [u8; trace::ROW_BYTES],
@@ -665,6 +879,9 @@ pub(crate) struct TelemetrySnapshot {
     pub(crate) idle_stop_kind: u8,
     pub(crate) idle_stop_limit: u8,
     pub(crate) count: u32,
+    pub(crate) processed: u32,
+    pub(crate) predicted: Current,
+    pub(crate) issued: Current,
     pub(crate) observed_hz: u32,
     pub(crate) active_fault_code: FirmwareFaultWireCode,
     pub(crate) fault_events: u32,
@@ -711,6 +928,9 @@ impl TelemetrySnapshot {
             idle_stop_kind,
             idle_stop_limit,
             count: session.sample_count(),
+            processed: session.processed,
+            predicted: session.predicted,
+            issued: session.control.issued(),
             observed_hz: session.observed_hz,
             active_fault_code: session.active_fault_code,
             fault_events: session.fault_events,
@@ -767,6 +987,18 @@ impl TelemetrySnapshot {
             decode_armed_mode(self.armed_mode)
         } else {
             Some(ArmedMode::Ride)
+        }
+    }
+
+    pub(crate) const fn effective_stage(&self) -> u8 {
+        if !self.initialized {
+            return IdleStage::Waiting.code();
+        }
+        match self.control_kind {
+            1 => self.idle_stage,
+            2 => 4,
+            3 => 13,
+            _ => 0,
         }
     }
 
@@ -839,13 +1071,6 @@ impl ConfigSnapshot {
             &VESC_TOOL_DEFAULT_CONFIG
         }
     }
-}
-
-/// BMS sample published wait-free by `ExtKeelBms` via `SharedWriter`.
-#[derive(Clone, Copy, Default, vescpkg_rs::SeqlockField)]
-pub(crate) struct BmsEnvelope {
-    pub(crate) seq: u32,
-    pub(crate) sample: BmsSample,
 }
 
 /// Convenience alias for the session-owned trace queue consumer permission.

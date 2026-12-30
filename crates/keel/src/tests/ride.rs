@@ -1,12 +1,14 @@
+extern crate std;
 use super::*;
 
 #[test]
 fn boot_initializes_armed_ride_state() {
     use vescpkg_rs::pin_init::PtrPinWith;
-    let mut session = *core::pin::Pin::into_inner(
-        alloc::boxed::Box::pin_with(Session::init_in_place()).expect("infallible initializer"),
+    let session = *core::pin::Pin::into_inner(
+        std::boxed::Box::pin_with(Session::init_in_place()).expect("infallible initializer"),
     );
-    session.attach_recorder(None).expect("attach heap trace");
+    let mut trace = crate::trace::Trace::default();
+    trace.attach_recorder(None).expect("attach heap trace");
     assert!(session.is_armed());
     assert!(session.is_ride());
     assert_eq!(session.control.stage(), 1);
@@ -138,23 +140,23 @@ fn ride_stop_before_first_command_resets_rolling_proposals() {
 fn ride_arm_uses_fresh_challenge_and_reports_mode_two() {
     let mut rig = Rig::default();
     let t = rig.input.acquired.wrapping_add(TickDuration::from_ticks(5));
-    let status = rig.session.packet(b"KEEL\x02\x00", t, &rig.motor).unwrap();
+    let status = rig.packet(b"KEEL\x02\x00", t).unwrap();
     let mut req = *b"KEEL\x02\x09\0\0\0\0";
     req[6..10].copy_from_slice(&status[8..12]);
-    let reply = rig.session.packet(&req, t, &rig.motor).unwrap();
+    let reply = rig.packet(&req, t).unwrap();
     assert_eq!(&reply[..8], b"KEEL\x02\x01\x02\x01");
     assert!(rig.session.is_armed());
-    assert_eq!(rig.session.packet(&req, t, &rig.motor).unwrap()[5], 0);
+    assert_eq!(rig.packet(&req, t).unwrap()[5], 0);
 }
 
 #[test]
 fn rolling_mode_accepts_speed_above_handtest_cutoff_and_one_zone_carve() {
     let mut rig = Rig::default();
     let t = rig.input.acquired.wrapping_add(TickDuration::from_ticks(5));
-    let status = rig.session.packet(b"KEEL\x02\x00", t, &rig.motor).unwrap();
+    let status = rig.packet(b"KEEL\x02\x00", t).unwrap();
     let mut req = *b"KEEL\x02\x09\0\0\0\0";
     req[6..10].copy_from_slice(&status[8..12]);
-    rig.session.packet(&req, t, &rig.motor).unwrap();
+    rig.packet(&req, t).unwrap();
     rig.run(55, Pads::Released);
     rig.run(85, Pads::Both);
     assert!(rig.session.is_armed());
@@ -230,6 +232,7 @@ fn ride_warning_margin_pushes_back_and_diagnostics_remain_finite() {
             },
             now,
             &rig.motor,
+            &mut rig.trace,
         );
         let job = rig.worker.take(&mut rig.session, now, &rig.motor).unwrap();
         let result = rig.worker.solve(&job, now);
@@ -246,11 +249,9 @@ fn ride_warning_margin_pushes_back_and_diagnostics_remain_finite() {
     assert!(rig.session.is_armed());
     assert!(rig.session.diagnostics.pushback.as_degrees().abs() > f32::EPSILON);
     let reply = rig
-        .session
         .packet(
             b"KEEL\x02\x0c",
             rig.input.acquired.wrapping_add(TickDuration::from_ticks(5)),
-            &rig.motor,
         )
         .unwrap();
     assert_eq!(&reply[6..8], &[2, 4]);
@@ -323,6 +324,7 @@ fn ride_step(rig: &mut Rig, pads: Pads, protection: Protection) {
         },
         time,
         &rig.motor,
+        &mut rig.trace,
     );
     let Some(job) = rig.worker.take(&mut rig.session, time, &rig.motor) else {
         return;
@@ -393,7 +395,7 @@ fn ride_treats_indeterminate_pads_as_absent_at_speed() {
 #[test]
 fn ride_boots_armed_never_auto_disarms_and_remounts_after_dismount() {
     let mut rig = Rig {
-        session: Session::new().unwrap(),
+        session: Session::new(),
         ..Rig::default()
     };
     rig.worker = Worker::default();
@@ -415,7 +417,7 @@ fn ride_boots_armed_never_auto_disarms_and_remounts_after_dismount() {
     assert!(!rig.session.is_driving());
     assert_eq!(rig.motor.releases.get(), 1);
     assert!(rig.session.is_armed() && rig.session.is_ride());
-    assert!(rig.session.trace.frozen());
+    assert!(rig.trace.frozen());
     rig.run(55, Pads::Released);
     rig.run(85, Pads::Both);
     assert!(rig.session.is_driving());

@@ -1,3 +1,4 @@
+use super::{MainCommand, pack_rt_tune_full, unpack_rt_tune_full};
 use crate::package::FloatOutBoyPackageState;
 use crate::package::test_support::{
     FloatOutBoyPackageTestExt, board, default_float_out_boy_config_bytes, dispatch,
@@ -15,6 +16,32 @@ fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
     let mut bytes = [0; 128];
     let len = firmware.copy_last_log(&mut bytes);
     bytes[..len].to_vec()
+}
+
+#[test]
+fn main_commands_keep_only_the_inline_payload_prefix() {
+    assert_eq!(
+        MainCommand::flywheel(&[1, 2, 3, 4, 5, 6, 7, 8]).payload_slice(),
+        Some(&[1, 2, 3, 4, 5, 6, 7][..])
+    );
+    assert!(matches!(
+        MainCommand::tune_tilt(&[9, 8]),
+        MainCommand::TuneTilt(payload) if payload.as_slice() == [9, 8]
+    ));
+}
+
+#[test]
+fn rt_tune_full_uses_packed_words_and_caps_payload_length() {
+    let payload: Vec<u8> = (0_u8..100).collect();
+    let mut words = vescpkg_rs::PackedWords::<{ super::RT_TUNE_FULL_WORDS }>::ZERO;
+    pack_rt_tune_full(&payload, &mut words);
+
+    let mut unpacked = [0; super::RT_TUNE_FULL_MAX_LEN];
+    assert_eq!(
+        unpack_rt_tune_full(&words, &mut unpacked),
+        super::RT_TUNE_FULL_MAX_LEN
+    );
+    assert_eq!(unpacked.as_slice(), &payload[..super::RT_TUNE_FULL_MAX_LEN]);
 }
 
 fn package_reply(
@@ -231,14 +258,14 @@ fn assert_real_config_restore_context(firmware: &FirmwareTest) {
             FloatOutBoyAppDataCommand::CfgRestore.id(),
         ],
     );
-    assert_eq!(state.serialized_config(), persisted.as_bytes());
+    assert_eq!(&state.serialized_config(), persisted.as_bytes());
 }
 
 fn assert_real_config_save_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.make_parked_for_test(SystemInstant::from_ticks(0));
     state.initialize_time_epochs(SystemInstant::from_ticks(0));
-    let expected = *state.serialized_config();
+    let expected = state.serialized_config();
 
     let _ = dispatch(
         &mut state,

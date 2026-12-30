@@ -690,7 +690,7 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
         info.capabilities
             .contains(refloat_protocol::Capabilities::LEDS)
     };
-    let mut config = *state.serialized_config();
+    let mut config = state.serialized_config();
     config[232] = FloatOutBoyLedMode::Internal.id();
     assert!(state.store_serialized_config(&config));
     let mut restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());

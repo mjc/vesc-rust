@@ -11,9 +11,8 @@ use core::ptr::{self, NonNull};
 use crate::DigitalPin;
 
 mod circular_dma_pwm;
-#[cfg(all(feature = "alloc", target_arch = "arm"))]
+#[cfg(target_arch = "arm")]
 pub use circular_dma_pwm::DmaHalfWordBuffer;
-#[cfg(any(not(target_arch = "arm"), feature = "alloc"))]
 pub use circular_dma_pwm::DmaHalfWordStorage;
 pub use circular_dma_pwm::{Stm32F4CircularDmaPwm, Stm32F4CircularDmaPwmConfig};
 
