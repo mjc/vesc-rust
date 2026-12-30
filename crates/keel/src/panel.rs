@@ -4,21 +4,7 @@ use super::{
     AppDataHandler, AppDataPacket, AppDataReply, Current, Output, Pads, Panel, Session, Speed,
     StatefulCallbackContext, SystemInstant, TickDuration,
 };
-
-#[derive(Clone, Copy)]
-enum ConfigOperation {
-    Read,
-    Write,
-}
-
-impl ConfigOperation {
-    const fn wire_code(self) -> u8 {
-        match self {
-            Self::Read => 10,
-            Self::Write => 11,
-        }
-    }
-}
+use keel_protocol::ConfigOpcode;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum PanelRequest {
@@ -120,7 +106,7 @@ impl Session {
 
     fn arm(&mut self, request: &ValidatedArmRequest) {
         self.generation = self.generation.wrapping_add(1);
-        self.timing.stop = super::timing::Cause::None;
+        self.timing.stop = keel_protocol::TimingStopCause::None;
         self.trace.reset();
         self.control = super::ControlState::waiting(request.mode);
         self.predicted = Current::ZERO;
@@ -150,7 +136,7 @@ impl Session {
                 };
             }
             PanelRequest::ConfigRead => {
-                return Some(self.encode_config(ConfigOperation::Read, true));
+                return Some(self.encode_config(ConfigOpcode::Read, true));
             }
             PanelRequest::Persistence => return Some(self.encode_persistence(true)),
             PanelRequest::ConfigWrite { mode, payload } => {
@@ -160,7 +146,7 @@ impl Session {
                     }
                     super::PanelAccess::Busy => false,
                 };
-                return Some(self.encode_config(ConfigOperation::Write, accepted));
+                return Some(self.encode_config(ConfigOpcode::Write, accepted));
             }
             PanelRequest::Diagnostics => return Some(self.encode_diagnostics(now)),
             PanelRequest::Arm { mode, token } => {
@@ -223,13 +209,13 @@ impl Session {
         .to_wire_bytes()
     }
 
-    fn encode_config(&self, op: ConfigOperation, accepted: bool) -> [u8; 64] {
+    fn encode_config(&self, op: ConfigOpcode, accepted: bool) -> [u8; 64] {
         let settings = self.settings;
         let board = settings.board();
         ConfigReply {
-            operation: op.wire_code(),
+            operation: op.id(),
             accepted,
-            mode: board.mode().wire_code(),
+            mode: board.mode().id(),
             radius_m: board.radius_m(),
             kt_nm_per_a: board.kt_nm_per_a(),
             mass_kg: board.mass_kg(),
@@ -305,7 +291,7 @@ impl AppDataHandler for Panel {
             match response {
                 lcm::Response::Poll(snapshot) => match snapshot {
                     Some(snapshot) => {
-                        let telemetry = lcm::Telemetry::sample(&fw.telemetry());
+                        let telemetry = lcm::Telemetry::sample(fw.telemetry());
                         let bytes = snapshot.encode(telemetry);
                         let _ = reply.write(&bytes);
                     }

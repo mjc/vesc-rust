@@ -4,6 +4,8 @@ mod probes;
 mod qml;
 
 use crate::package_install::PackageInstallError;
+use crate::package_transport::{VescClientError, VescSession, open_vesc_session};
+use vescpkg_client::DeviceTarget;
 
 pub use probes::{
     CustomAppDataProbeReport, FirmwareImuProbeError, FirmwareValuesProbeReport, ImuAction,
@@ -11,6 +13,22 @@ pub use probes::{
     run_firmware_imu_probe, run_firmware_values_probe, run_lisp_stats_probe, run_raw_message_probe,
 };
 pub use qml::{QmlAppPayload, QmlReadProbeReport, extract_qml_tab_title, run_qml_read_probe};
+
+/// Opens a VESC session for `target`, runs `f`, and disconnects the session.
+///
+/// Preserves any error returned by `f` over a subsequent disconnect error.
+pub(crate) fn with_session<T>(
+    target: &DeviceTarget,
+    f: impl FnOnce(&mut VescSession) -> Result<T, VescClientError>,
+) -> Result<T, VescClientError> {
+    let mut session = open_vesc_session(target)?;
+    let result = f(&mut session);
+    let disconnect = session.disconnect();
+    match (result, disconnect) {
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
 
 /// Errors returned by device probes.
 #[derive(Debug, Clone, PartialEq, Eq)]

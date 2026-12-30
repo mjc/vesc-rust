@@ -450,70 +450,10 @@ impl BeWriter<'_> {
     }
 }
 
-/// Append one byte at `*index`, returning `None` without advancing `*index` on overflow.
-#[must_use]
-pub fn append_u8(buffer: &mut [u8], index: &mut usize, value: u8) -> Option<()> {
-    append_bytes(buffer, index, value.to_be_bytes())
-}
-
-/// Append a big-endian unsigned 16-bit integer.
-#[must_use]
-pub fn append_u16(buffer: &mut [u8], index: &mut usize, value: u16) -> Option<()> {
-    append_bytes(buffer, index, value.to_be_bytes())
-}
-
-/// Append a big-endian signed 16-bit integer.
-#[must_use]
-pub fn append_i16(buffer: &mut [u8], index: &mut usize, value: i16) -> Option<()> {
-    append_bytes(buffer, index, value.to_be_bytes())
-}
-
-/// Append a big-endian unsigned 32-bit integer.
-#[must_use]
-pub fn append_u32(buffer: &mut [u8], index: &mut usize, value: u32) -> Option<()> {
-    append_bytes(buffer, index, value.to_be_bytes())
-}
-
-/// Append one big-endian signed 32-bit integer.
-#[must_use]
-pub fn append_i32(buffer: &mut [u8], index: &mut usize, value: i32) -> Option<()> {
-    append_bytes(buffer, index, value.to_be_bytes())
-}
-
-/// Append VESC's automatic 32-bit float representation.
-#[must_use]
-pub fn append_float32_auto(buffer: &mut [u8], index: &mut usize, value: f32) -> Option<()> {
-    append_u32(buffer, index, float32_auto_bits(value))
-}
-
-/// Read one big-endian unsigned 32-bit integer.
-#[must_use]
-pub fn read_u32(buffer: &[u8], index: &mut usize) -> Option<u32> {
-    read_be(buffer, index).map(u32::from_be_bytes)
-}
-
-/// Read one big-endian signed 32-bit integer.
-#[must_use]
-pub fn read_i32(buffer: &[u8], index: &mut usize) -> Option<i32> {
-    read_be(buffer, index).map(i32::from_be_bytes)
-}
-
 /// Read VESC's automatic 32-bit float representation.
 #[must_use]
 pub fn read_float32_auto(buffer: &[u8], index: &mut usize) -> Option<f32> {
-    read_u32(buffer, index).map(f32::from_bits)
-}
-
-fn append_bytes<const N: usize>(
-    buffer: &mut [u8],
-    index: &mut usize,
-    bytes: [u8; N],
-) -> Option<()> {
-    let tail = buffer.get_mut(*index..)?;
-    let mut writer = BeWriter::new(tail);
-    writer.write_bytes(&bytes).ok()?;
-    *index = index.checked_add(N)?;
-    Some(())
+    read_be(buffer, index).map(f32::from_be_bytes)
 }
 
 fn read_be<const N: usize>(buffer: &[u8], index: &mut usize) -> Option<[u8; N]> {

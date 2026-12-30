@@ -427,7 +427,7 @@ pub fn extract_qml_tab_title(qml: &str) -> Option<String> {
 ///
 /// Returns an error when BLE, firmware preflight, or the `COMM_GET_QML_UI_APP` transfer fails.
 pub fn run_qml_read_probe(target: DeviceTarget) -> Result<QmlReadProbeReport, DeployError> {
-    let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
+    let transport = BtlePackageInstallTransport::new();
     transport.open(target).map_err(DeployError::Transport)?;
     let result = (|| {
         let metadata = transport

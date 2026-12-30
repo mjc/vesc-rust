@@ -1,8 +1,7 @@
 //! Boundary and wrapping checks for portable numeric helpers.
 
 use vesc_units::numeric::{
-    SmoothedAngleSlew, WrappedAngleMotion, angle_step, ema_alpha, ema_alpha_elapsed, ema_alpha_tau,
-    slew_toward,
+    WrappedAngleMotion, angle_step, ema_alpha, ema_alpha_elapsed, slew_toward,
 };
 use vesc_units::{Angle, AngularVelocity, Frequency, Ratio, SampleRate, VescSeconds};
 
@@ -186,103 +185,4 @@ fn ema_helpers_clamp_and_reject_invalid_inputs() {
         ema_alpha_elapsed(Frequency::from_hertz(2.0), VescSeconds::from_seconds(0.0)),
         0.0
     );
-}
-
-#[test]
-fn ema_alpha_tau_rejects_invalid_inputs_and_clamps_large_ratios() {
-    let valid = VescSeconds::from_seconds(1.0);
-    for invalid in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(
-            ema_alpha_tau(VescSeconds::from_seconds(invalid), valid),
-            0.0
-        );
-        assert_eq!(
-            ema_alpha_tau(valid, VescSeconds::from_seconds(invalid)),
-            0.0
-        );
-    }
-    // Overflowing elapsed / tau ratio returns 0.0.
-    assert_eq!(
-        ema_alpha_tau(
-            VescSeconds::from_seconds(f32::MAX),
-            VescSeconds::from_seconds(f32::MIN_POSITIVE)
-        ),
-        0.0
-    );
-    // Clamp matches mjc/bldc PR #33 for x >= 10.0.
-    for x in [10.0, 10.001, 100.0, 1.0e6] {
-        assert_eq!(ema_alpha_tau(VescSeconds::from_seconds(x), valid), 1.0);
-    }
-}
-
-#[test]
-fn ema_alpha_tau_matches_exact_exponential_and_is_continuous() {
-    let tau = VescSeconds::from_seconds(1.0);
-    let mut max_err_taylor = 0.0_f64;
-    let mut max_err_exp = 0.0_f64;
-
-    // Sweep [0.0002, 10.0) covering both Taylor and range-reduced exp paths.
-    for i in 1_u16..50_000 {
-        let x = f32::from(i) * 0.0002;
-        if x >= 10.0 {
-            continue;
-        }
-        let got = f64::from(ema_alpha_tau(VescSeconds::from_seconds(x), tau));
-        let want = 1.0 - (-f64::from(x)).exp();
-        let err = (got - want).abs();
-        if x < 0.1 {
-            max_err_taylor = max_err_taylor.max(err);
-        } else {
-            max_err_exp = max_err_exp.max(err);
-        }
-    }
-
-    // Tiny positive values where naive 1 - exp(-x) loses precision.
-    for x in [1.0e-7_f32, 1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3] {
-        let got = f64::from(ema_alpha_tau(VescSeconds::from_seconds(x), tau));
-        let want = 1.0 - (-f64::from(x)).exp();
-        assert!(
-            (got - want).abs() <= want * 1.0e-6,
-            "tiny x={x}: got={got}, want={want}"
-        );
-    }
-
-    assert!(
-        max_err_taylor < 1.0e-6,
-        "Taylor branch max error {max_err_taylor:e} exceeded 1e-6"
-    );
-    assert!(
-        max_err_exp < 1.0e-6,
-        "exp_neg branch max error {max_err_exp:e} exceeded 1e-6"
-    );
-
-    // Continuity across the x = 0.1 switch.
-    let below = ema_alpha_tau(VescSeconds::from_seconds(0.1_f32.next_down()), tau);
-    let at = ema_alpha_tau(VescSeconds::from_seconds(0.1), tau);
-    assert!(
-        (at - below).abs() < 1.0e-6,
-        "discontinuity at x=0.1: below={below}, at={at}"
-    );
-
-    // Non-unit tau uses elapsed / tau ratio.
-    let ratio_match = ema_alpha_tau(
-        VescSeconds::from_seconds(0.02),
-        VescSeconds::from_seconds(0.08),
-    );
-    let unit_match = ema_alpha_tau(VescSeconds::from_seconds(0.25), tau);
-    assert_eq!(ratio_match, unit_match);
-}
-
-#[test]
-fn smoothed_angle_slew_advances_and_exposes_its_setpoint() {
-    assert_eq!(core::mem::size_of::<SmoothedAngleSlew>(), 8);
-    let mut slew = SmoothedAngleSlew::default();
-    let output = slew.advance(
-        Angle::from_degrees(3.0),
-        Angle::from_degrees(0.3),
-        Ratio::from_ratio_const(0.04),
-        Angle::from_degrees(1.5),
-    );
-    assert_eq!(slew.setpoint(), output);
-    assert!((output.as_degrees() - 0.012).abs() <= f32::EPSILON);
 }

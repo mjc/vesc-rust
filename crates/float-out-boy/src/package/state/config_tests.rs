@@ -1615,7 +1615,7 @@ fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
     assert!(!owner.has_runtime_for_test());
     assert!(state.internal_led_refresh_pending_for_test());
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
     state.finish_internal_led_step(outcome);
     assert!(owner.has_runtime_for_test());
 
@@ -1624,7 +1624,7 @@ fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
     assert!(owner.has_runtime_for_test());
     assert!(state.internal_led_refresh_pending_for_test());
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(1));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.001, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.001, |_| {});
     state.finish_internal_led_step(outcome);
     assert!(!owner.has_runtime_for_test());
 }
@@ -1639,7 +1639,7 @@ fn storing_internal_led_config_while_both_footpads_are_pressed_still_sets_up() {
 
     assert!(state.store_serialized_config(&bytes));
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
     state.finish_internal_led_step(outcome);
     assert!(owner.has_runtime_for_test());
     assert!(state.internal_leds_operational());
@@ -1671,7 +1671,7 @@ fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_bot
     assert!(state.internal_led_refresh_pending_for_test());
 
     let snapshot = state.take_internal_led_step(&owner, vescpkg_rs::SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
     state.finish_internal_led_step(outcome);
 
     assert!(owner.has_runtime_for_test());

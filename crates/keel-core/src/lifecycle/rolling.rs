@@ -516,16 +516,12 @@ impl Rolling {
     ) -> Result<Decision, Stop> {
         let frame = self.parse_frame(f, bounds, now, margin)?;
         match self.phase {
-            Phase::Locked => self.advance_locked(frame),
+            Phase::Locked => self.advance_releasing(frame, frame.acquired),
             Phase::Releasing(since) => self.advance_releasing(frame, since),
-            Phase::Ready => self.advance_ready(frame),
+            Phase::Ready => self.advance_settling(frame, frame.acquired),
             Phase::Settling(since) => self.advance_settling(frame, since),
             Phase::Engaged(state) => self.advance_engaged(frame, state),
         }
-    }
-
-    fn advance_locked(&mut self, frame: ValidatedRollingFrame) -> Result<Decision, Stop> {
-        self.advance_releasing(frame, frame.acquired)
     }
 
     fn advance_releasing(
@@ -545,10 +541,6 @@ impl Rolling {
             return Ok(Decision::Waiting);
         }
         self.phase = Phase::Ready;
-        self.advance_ready(frame)
-    }
-
-    fn advance_ready(&mut self, frame: ValidatedRollingFrame) -> Result<Decision, Stop> {
         self.advance_settling(frame, frame.acquired)
     }
 

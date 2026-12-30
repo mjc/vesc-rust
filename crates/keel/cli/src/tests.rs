@@ -19,10 +19,9 @@ use crate::cli::{CliEquilibriumMode, Command, ConfigArgs, parse_args};
 use crate::commands::{KeelCliError, KeelExchange, execute_command};
 use crate::protocol::{
     CHALLENGE_MAX_AGE_TICKS, ChallengeToken, Config, ConfigOpcode, EmptyRequest,
-    PersistenceReadback, ProtocolDecodeError, ReplyKind, TimingStopCause, TransportError,
-    config_persistence_readback, decode_arm_reply, decode_config, decode_config_persistence,
-    decode_diagnostics, decode_status, decode_timing, empty_request, encode_arm_request,
-    encode_config_write,
+    ProtocolDecodeError, ReplyKind, TimingStopCause, TransportError, decode_arm_reply,
+    decode_config, decode_config_persistence, decode_diagnostics, decode_status, decode_timing,
+    empty_request, encode_arm_request, encode_config_write,
 };
 use crate::trace::{
     DecodedTraceRow, TraceSnapshot, TraceStopState, decode_trace_row,
@@ -112,7 +111,7 @@ fn sample_config_reply(op: u8, accepted: bool, config: Config) -> [u8; 64] {
     ConfigReply {
         operation: op,
         accepted,
-        mode: config.eq_mode.wire_code(),
+        mode: config.eq_mode.id(),
         radius_m: config.radius_m,
         kt_nm_per_a: config.kt,
         mass_kg: config.mass_kg,
@@ -841,18 +840,13 @@ fn command_status_and_config_execute_in_human_and_json_modes() {
     ]);
     let cmd_read = parse_args(["vescpkg-keel", "config"]).unwrap();
     assert!(execute_command(&cmd_read, &mut ex_bad_persist, &mut stdout, &mut stderr).is_err());
-
-    assert_eq!(
-        config_persistence_readback(Err(TransportError::Custom("unsupported".to_owned()))),
-        PersistenceReadback::Unavailable
-    );
 }
 
 #[test]
 fn command_timing_and_trace_execute_in_human_and_json_modes() {
     let timing_reply = TimingReply {
         armed: true,
-        stop: TimingStopCause::Superseded.wire_code(),
+        stop: TimingStopCause::Superseded.id(),
         count: 55,
         max_callback_gap_ticks: 24,
         max_period_error_us: 120,

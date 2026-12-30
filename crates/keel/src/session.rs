@@ -441,9 +441,9 @@ impl Session {
         self.timing.stop = if reading
             .is_none_or(|sample| time.wrapping_duration_since(sample.frame.acquired) > limit)
         {
-            timing::Cause::Acquisition
+            keel_protocol::TimingStopCause::Acquisition
         } else if command.is_some_and(|cmd| time.wrapping_duration_since(cmd) > limit) {
-            timing::Cause::Command
+            keel_protocol::TimingStopCause::Command
         } else {
             return;
         };
@@ -589,11 +589,11 @@ impl Session {
                 }
             },
             Completion::Superseded => {
-                self.timing.stop = timing::Cause::Superseded;
+                self.timing.stop = keel_protocol::TimingStopCause::Superseded;
                 self.lifecycle_stop(Stop::Timing, motor);
             }
             Completion::Late => {
-                self.timing.stop = timing::Cause::Late;
+                self.timing.stop = keel_protocol::TimingStopCause::Late;
                 self.lifecycle_stop(Stop::Timing, motor);
             }
         }
@@ -642,7 +642,7 @@ impl Session {
             Decision::Settling => IdleStage::Settling,
             Decision::Stopped(reason) => {
                 if reason == Stop::Timing {
-                    self.timing.stop = timing::Cause::Lifecycle;
+                    self.timing.stop = keel_protocol::TimingStopCause::Lifecycle;
                 }
                 self.lifecycle_stop(reason, motor);
                 return;

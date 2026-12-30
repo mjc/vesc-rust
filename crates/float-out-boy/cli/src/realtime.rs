@@ -79,11 +79,6 @@ pub fn capture(
     sample_count: usize,
     interval: Duration,
 ) -> Result<Report, crate::FobError> {
-    if sample_count == 0 {
-        return Err(crate::FobError::invalid_input(
-            "sample count must be greater than zero",
-        ));
-    }
     let mut session = open_vesc_session(target)?;
     let firmware = session.firmware_version()?;
     let started = Instant::now();

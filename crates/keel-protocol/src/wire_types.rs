@@ -334,11 +334,6 @@ pub struct TraceTargetsReply {
     pub rows: [u8; 48],
 }
 
-/// Standard action zero request.
-#[derive(Debug, Clone, Copy, PartialEq, vesc_protocol::VescMessage)]
-#[vesc_message(prefix = [b'K', b'E', b'E', b'L', 2, 0])]
-pub struct StatusRequest;
-
 /// Zero-argument `KEEL\x02` action request header.
 #[derive(Debug, Clone, Copy, PartialEq, vesc_protocol::VescMessage)]
 #[vesc_message(prefix = [b'K', b'E', b'E', b'L', 2], endian = "le")]
@@ -355,14 +350,4 @@ pub struct ArmCommand {
     pub action: u8,
     /// Challenge token.
     pub token: u32,
-}
-
-/// `KEEL\x02` control request envelope for actions with fixed scalar bodies.
-#[derive(Debug, Clone, Copy, PartialEq, vesc_protocol::VescMessage)]
-#[vesc_message(prefix = [b'K', b'E', b'E', b'L', 2], endian = "le")]
-pub struct KeelRequest {
-    /// Action identifier.
-    pub action: u8,
-    /// Opaque action body, including config and trace arguments.
-    pub body: [u8; 49],
 }

@@ -433,8 +433,8 @@ pub use bms::{
 };
 pub use firmware::{
     AppDataHandler, AppDataPacket, AppDataReply, AppDataReplyError, AppDataReplyOutcome,
-    ConfigBytes, ConfigXml, FirmwareEffects, MAX_APP_DATA_PAYLOAD_LEN, PacketWriter,
-    StatefulCallbackContext, StatefulCustomConfigCallback,
+    ConfigBytes, ConfigXml, FirmwareEffects, MAX_APP_DATA_PAYLOAD_LEN, StatefulCallbackContext,
+    StatefulCustomConfigCallback,
 };
 pub(crate) use firmware::{firmware_array, loader_info_mut};
 pub use gnss::{Gnss, GnssError, GnssSnapshot};
@@ -451,8 +451,7 @@ pub use imu::{
 pub use init::{PackageStart, PackageStartError, ServiceStatus, StatefulPackageStart, VescPackage};
 pub use motor::{
     DirectionalCurrentLimits, FirmwareMotorOutput, FirmwareMotorTelemetry, MotorCommandError,
-    MotorCommandSession, MotorOutput, MotorReleaseOutcome, MotorSessionError, MotorTelemetry,
-    current_limit_saturation,
+    MotorCommandSession, MotorReleaseOutcome, MotorSessionError, current_limit_saturation,
 };
 pub use nvm::{Nvm, NvmCapacity, NvmEffects, NvmError, NvmOffset};
 #[cfg(feature = "alloc")]
@@ -532,12 +531,11 @@ pub mod prelude {
         ExtensionRegistration, Firmware, FirmwareClock, FirmwareEffects, FirmwareMutex,
         FirmwareSemaphore, FirmwareThread, FirmwareThreadControl, FirmwareThreads, FromLispArgs,
         FromLispValue, HighResInstant, IntoLispValue, LbmExtension, LispArgs, LispCtx, LispValue,
-        PackageStart, PackageStartError, PackageStopDisposition, PacketWriter, SampleTime,
-        SemaphoreWaitOutcome, ServiceStatus, SpawnThreadSpec, StatefulCallbackContext,
-        StatefulCustomConfigCallback, StatefulLbmExtension, StatefulPackageStart, StatefulThread,
-        StatelessFirmwareThread, StatelessThread, StatelessThreadContext, ThreadContext,
-        ThreadName, ThreadSpec, ThreadWorkingAreaSize, TimedSnapshot, TypedThreadSpec, VescPackage,
-        Worker, WorkerThread,
+        PackageStart, PackageStartError, PackageStopDisposition, SampleTime, SemaphoreWaitOutcome,
+        ServiceStatus, SpawnThreadSpec, StatefulCallbackContext, StatefulCustomConfigCallback,
+        StatefulLbmExtension, StatefulPackageStart, StatefulThread, StatelessFirmwareThread,
+        StatelessThread, StatelessThreadContext, ThreadContext, ThreadName, ThreadSpec,
+        ThreadWorkingAreaSize, TimedSnapshot, TypedThreadSpec, VescPackage, Worker, WorkerThread,
     };
     #[cfg(feature = "alloc")]
     pub use crate::{FallibleArc, FallibleBox, VescAllocator};

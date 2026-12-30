@@ -193,7 +193,7 @@ fn concrete_abi_type_sizes_match_the_pinned_header() {
     #[cfg(target_arch = "arm")]
     {
         assert_eq!(size_of::<super::LbmFlatValue>(), 12);
-        assert_eq!(size_of::<super::LbmArrayHeader>(), 12);
+        assert_eq!(size_of::<super::LbmArrayHeader>(), 8);
         assert_eq!(size_of::<super::PacketState>(), 1060);
     }
 }

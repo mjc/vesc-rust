@@ -98,7 +98,6 @@ struct HostSharedAllocation<T, S> {
 unsafe fn quiesce_package_callbacks_and_threads<T: crate::PackageRuntimeState>(
     state: core::ptr::NonNull<T>,
 ) {
-    crate::runtime::release_callback_registrations();
     crate::gpio::reset_leases();
     // SAFETY: the caller supplies the live package state pointer allocated with
     // a `FirmwareRuntime` header immediately preceding `T`.
@@ -1545,7 +1544,7 @@ impl<S: crate::PackageRuntimeState> StatefulPackageStart<'_, S> {
         // callbacks are resolved package-local C ABI functions kept live until
         // package stop clears them.
         unsafe {
-            bindings.register_custom_config_callbacks(callbacks.0, callbacks.1, callbacks.2);
+            bindings.register_custom_config(callbacks.0, callbacks.1, callbacks.2);
         }
         #[cfg(all(feature = "test-support", not(test)))]
         crate::test_ffi::register_custom_config_len(LEN);
@@ -1640,7 +1639,7 @@ impl<S: crate::PackageRuntimeState> StatefulPackageStart<'_, S> {
         // SAFETY: `VESC_IF` is live during package startup, and `callback` is
         // a resolved package-local C ABI function kept live until package stop
         // clears it.
-        unsafe { bindings.set_imu_read_callback_handler(callback) };
+        unsafe { bindings.set_imu_read_callback(callback) };
         if recorder.record_imu() {
             Ok(())
         } else {

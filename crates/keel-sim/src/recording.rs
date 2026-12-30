@@ -1,6 +1,8 @@
 //! Typed host import for Keel trace recordings.
 
-use keel_trace::{TraceActionMarker, TraceError, TraceSnapshot, TraceStopState, read_trace_csv};
+use keel_trace::{
+    TraceActionMarker, TraceError, TraceSnapshot, TraceStopState, align_trace_clock, read_trace_csv,
+};
 use vesc_units::mechanics::{Angle, AngularVelocity, Current, Seconds, Speed};
 use vesc_units::{Rpm, Voltage};
 
@@ -96,35 +98,28 @@ impl TraceRecording {
         Self::from_snapshot(snapshot)
     }
 
-    fn from_snapshot(snapshot: TraceSnapshot) -> Result<Self, TraceImportError> {
-        let mut samples = Vec::with_capacity(snapshot.count());
-        let mut elapsed_seconds = 0.0_f64;
-        let mut previous_tick = None;
-
-        for (row_index, row) in snapshot.rows.into_iter().enumerate() {
-            if let Some(previous) = previous_tick {
-                let delta_ticks = row.time_ticks.wrapping_sub(previous);
-                if delta_ticks >= (1_u32 << 31) {
-                    return Err(TraceImportError::AmbiguousClockOrder {
-                        row_index,
-                        delta_ticks,
-                    });
+    fn from_snapshot(mut snapshot: TraceSnapshot) -> Result<Self, TraceImportError> {
+        align_trace_clock(&mut snapshot).map_err(|error| match error {
+            TraceError::ClockRollback { row, delta_ticks } => {
+                TraceImportError::AmbiguousClockOrder {
+                    row_index: row,
+                    delta_ticks,
                 }
-                elapsed_seconds += f64::from(delta_ticks) / 10_000.0;
             }
-            previous_tick = Some(row.time_ticks);
-
-            samples.push(TraceSample {
+            other => TraceImportError::Csv(other),
+        })?;
+        let samples = snapshot
+            .rows
+            .into_iter()
+            .enumerate()
+            .map(|(row_index, row)| TraceSample {
                 row_index,
-                time: Seconds::from_seconds(elapsed_seconds),
+                time: Seconds::from_seconds(row.elapsed_s.unwrap_or_default()),
                 sample_period: row
                     .dt_s
                     .map(|value| Seconds::from_seconds(f64::from(value))),
                 command_age_ticks: row.cmd_age_ticks,
-                command_time: row
-                    .cmd_age_ticks
-                    .filter(|age| *age != u16::MAX - 1)
-                    .map(|age| Seconds::from_seconds(elapsed_seconds - f64::from(age) / 10_000.0)),
+                command_time: row.cmd_time_s.map(Seconds::from_seconds),
                 pitch: Angle::from_radians(f64::from(row.pitch_rad)),
                 action: row.action,
                 pitch_rate: AngularVelocity::from_radians_per_second(f64::from(row.rate_rad_s)),
@@ -134,8 +129,8 @@ impl TraceRecording {
                 commanded_motor_current: Current::from_amps(f64::from(row.cmd_a)),
                 left_pad_voltage: row.adc0_v.map(Voltage::from_volts),
                 right_pad_voltage: row.adc1_v.map(Voltage::from_volts),
-            });
-        }
+            })
+            .collect();
 
         Ok(Self {
             snapshot_id: snapshot.id,

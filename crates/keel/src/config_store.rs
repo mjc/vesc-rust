@@ -19,7 +19,7 @@ const _: () = assert!(
 use keel_core::ride::RawBoardParams;
 use vescpkg_rs::{
     ConfigBytes, ConfigXml, EepromWordOffset, Firmware, FirmwareEffects, StatefulCallbackContext,
-    StatefulCustomConfigCallback, VescConfig,
+    StatefulCustomConfigCallback,
 };
 
 const IMAGE_LEN: usize = 64;
@@ -50,7 +50,7 @@ pub(crate) const fn encode_vesc_tool_config(settings: KeelSettings) -> [u8; VESC
     write_byte(
         &mut bytes,
         VESC_TOOL_OFFSET_EQUILIBRIUM_MODE,
-        board.mode().wire_code(),
+        board.mode().id(),
     );
     write_u16_be(&mut bytes, VESC_TOOL_OFFSET_POLE_PAIRS, board.pole_pairs());
     let values = config_floats(settings);
@@ -160,42 +160,6 @@ pub(crate) fn decode_vesc_tool_config(
     )
 }
 
-/// Typed description of the Keel-owned `KL02` settings image.
-#[derive(Clone, Copy, VescConfig)]
-#[vesc_config(len = 64, signature = [b'K', b'L', b'0', b'2'], image = KeelConfigImage)]
-pub(crate) struct KeelConfigSchema {
-    #[vesc_config(offset = 4)]
-    pub version: u8,
-    #[vesc_config(offset = 5)]
-    pub equilibrium_mode: u8,
-    #[vesc_config(offset = 6)]
-    pub pole_pairs: u16,
-    #[vesc_config(offset = 8)]
-    pub radius_m: f32,
-    #[vesc_config(offset = 12)]
-    pub kt_nm_per_a: f32,
-    #[vesc_config(offset = 16)]
-    pub mass_kg: f32,
-    #[vesc_config(offset = 20)]
-    pub wheel_inertia_kg_m2: f32,
-    #[vesc_config(offset = 24)]
-    pub posture_gain_deg_per_grade: f32,
-    #[vesc_config(offset = 28)]
-    pub drive_a: f32,
-    #[vesc_config(offset = 32)]
-    pub brake_a: f32,
-    #[vesc_config(offset = 36)]
-    pub discharge_a: f32,
-    #[vesc_config(offset = 40)]
-    pub charge_a: f32,
-    #[vesc_config(offset = 44)]
-    pub min_v: f32,
-    #[vesc_config(offset = 48)]
-    pub max_v: f32,
-    #[vesc_config(offset = 52)]
-    pub resistance_ohm: f32,
-}
-
 pub(crate) const fn encode_image(settings: KeelSettings) -> [u8; IMAGE_LEN] {
     let board = settings.board();
     let mut image = [0; IMAGE_LEN];
@@ -204,7 +168,7 @@ pub(crate) const fn encode_image(settings: KeelSettings) -> [u8; IMAGE_LEN] {
     write_byte(&mut image, 2, b'0');
     write_byte(&mut image, 3, b'2');
     write_byte(&mut image, 4, 1);
-    write_byte(&mut image, 5, board.mode().wire_code());
+    write_byte(&mut image, 5, board.mode().id());
     write_u16_le(&mut image, 6, board.pole_pairs());
     let values = config_floats(settings);
     let mut offset = 8_usize;
@@ -330,12 +294,6 @@ impl StatefulCustomConfigCallback<VESC_TOOL_CONFIG_LEN> for KeelCustomConfig {
 
     fn config_xml() -> ConfigXml<'static> {
         ConfigXml::new(include_bytes!(concat!(env!("OUT_DIR"), "/config_xml.dat")))
-    }
-}
-
-impl Default for KeelConfigImage {
-    fn default() -> Self {
-        Self::from_raw_bytes(encode_image(KeelSettings::DEFAULT))
     }
 }
 

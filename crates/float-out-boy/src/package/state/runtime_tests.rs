@@ -277,9 +277,9 @@ fn disabled_config_applies_when_imu_timeout_stops_running() {
     let mut local = super::MainLoopLocalState::for_state(&state);
     let _ = state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
-        &motor,
+        motor,
         AdcVoltage::new(Voltage::from_volts(3.0)),
         AdcVoltage::new(Voltage::from_volts(3.0)),
         SystemInstant::from_ticks(1_001),
@@ -447,11 +447,11 @@ fn foc_id_current_refreshes_like_float_out_boy_all_data() {
     let imu = telemetry.imu();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut local = super::MainLoopLocalState::default();
-    state.refresh_runtime_state(&mut local, &telemetry.telemetry(), &imu, now);
+    state.refresh_runtime_state(&mut local, telemetry.telemetry(), &imu, now);
 
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -2352,7 +2352,7 @@ fn ready_bms_connection_alert_uses_strict_fifteen_second_timer_like_float_out_bo
     let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_000),
     );
@@ -2363,7 +2363,7 @@ fn ready_bms_connection_alert_uses_strict_fifteen_second_timer_like_float_out_bo
 
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
     );
@@ -2396,7 +2396,7 @@ fn ready_bms_connection_alert_schedules_four_short_beeps_like_float_out_boy() {
     let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
     );
@@ -2430,7 +2430,7 @@ fn ready_bms_cell_balance_alert_requires_disengage_and_alert_delays_like_float_o
     let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_000),
     );
@@ -2441,7 +2441,7 @@ fn ready_bms_cell_balance_alert_requires_disengage_and_alert_delays_like_float_o
 
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
         SystemInstant::from_ticks(150_001),
     );
@@ -2460,7 +2460,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
     let mut local = super::MainLoopLocalState::for_state(&state);
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_000_000),
     );
@@ -2471,7 +2471,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
 
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_600_000),
     );
@@ -2482,7 +2482,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
 
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(18_600_001),
     );
@@ -2493,7 +2493,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
 
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(19_200_001),
     );
@@ -2504,7 +2504,7 @@ fn ready_idle_nag_waits_for_stable_voltage_and_beeps_every_minute_like_float_out
 
     state.refresh_imu_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
         SystemInstant::from_ticks(19_200_002),
     );
@@ -2724,9 +2724,9 @@ fn engage_reset_preserves_configured_ride_modifier_filters() {
     for tick in 0..20 {
         state.refresh_main_loop_runtime_state(
             &mut local,
-            &firmware.telemetry(),
+            firmware.telemetry(),
             &firmware.imu(),
-            &firmware.motor(),
+            firmware.motor(),
             AdcVoltage::new(Voltage::from_volts(3.0)),
             AdcVoltage::new(Voltage::from_volts(3.0)),
             SystemInstant::from_ticks(tick * 20),

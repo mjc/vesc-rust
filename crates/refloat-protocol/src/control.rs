@@ -2,13 +2,13 @@
 //! `COMMAND_ALERTS_CONTROL = 36` in `lukash/refloat` `src/main.c`).
 
 use bitflags::bitflags;
+use vesc_protocol::BeReader;
 use vesc_protocol::app_data::parse_fixed_app_data_request;
 use vesc_protocol::buffer::flag_if;
-use vesc_protocol::{BeReader, BeWriter, SHORT_FRAME_OVERHEAD};
 
 use crate::{
-    COMM_CUSTOM_APP_DATA, Command, DecodeError, EncodeError, PACKAGE_ID, check_capacity,
-    decode_app_data_header, decode_vesc_payload_header, seal_frame_with_app_data,
+    COMM_CUSTOM_APP_DATA, Command, DecodeError, EncodeError, PACKAGE_ID, decode_app_data_header,
+    decode_vesc_payload_header, encode_fixed_app_data_into, encode_fixed_frame_into,
 };
 
 /// `COMMAND_ALERTS_CONTROL` opcode clearing a persistent fatal error (`1`).
@@ -61,10 +61,7 @@ impl LightsStatus {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 3` without modifying `out`.
     pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        check_capacity(LIGHTS_STATUS_APP_DATA_LEN, out.len())?;
-        let mut w = BeWriter::new(out);
-        let _ = w.write_bytes(&self.encode_app_data());
-        Ok(w.written())
+        encode_fixed_app_data_into(&self.encode_app_data(), out)
     }
 
     /// Encode as a sealed short VESC frame (`[0x02, 4, 36, 101, 20, value, crc(2), 0x03]`).
@@ -73,19 +70,7 @@ impl LightsStatus {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 9` without modifying `out`.
     pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let app_data_len = 1 + LIGHTS_STATUS_APP_DATA_LEN;
-        let required = app_data_len + SHORT_FRAME_OVERHEAD;
-        check_capacity(required, out.len())?;
-        let Some(payload) = out.get_mut(2..2 + app_data_len) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let mut w = BeWriter::new(payload);
-        let _ = w.write_u8(COMM_CUSTOM_APP_DATA);
-        let _ = w.write_bytes(&self.encode_app_data());
-        seal_frame_with_app_data(out, app_data_len)
+        encode_fixed_frame_into(&self.encode_app_data(), out)
     }
 
     /// Decode the 1-byte body following `[101, 20]` (`lights_control_response`).
@@ -106,16 +91,6 @@ impl LightsStatus {
             enabled: raw & (1 << 0) != 0,
             headlights_enabled: raw & (1 << 1) != 0,
         })
-    }
-
-    /// Alias for [`Self::decode_body`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError::Length`] or [`DecodeError::InvalidFlags`].
-    #[inline]
-    pub fn decode(after_cmd: &[u8]) -> Result<Self, DecodeError> {
-        Self::decode_body(after_cmd)
     }
 
     /// Decode from a `COMM_CUSTOM_APP_DATA` payload (`[101, 20, value]`).
@@ -185,10 +160,7 @@ impl LightsControlRequest {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 7` without modifying `out`.
     pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        check_capacity(LIGHTS_CONTROL_APP_DATA_LEN, out.len())?;
-        let mut w = BeWriter::new(out);
-        let _ = w.write_bytes(&self.encode_app_data());
-        Ok(w.written())
+        encode_fixed_app_data_into(&self.encode_app_data(), out)
     }
 
     /// Encode as a sealed short VESC frame (`[0x02, 8, 36, 101, 20, mask(4 BE), value, crc(2), 0x03]`).
@@ -197,19 +169,7 @@ impl LightsControlRequest {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 13` without modifying `out`.
     pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let app_data_len = 1 + LIGHTS_CONTROL_APP_DATA_LEN;
-        let required = app_data_len + SHORT_FRAME_OVERHEAD;
-        check_capacity(required, out.len())?;
-        let Some(payload) = out.get_mut(2..2 + app_data_len) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let mut w = BeWriter::new(payload);
-        let _ = w.write_u8(COMM_CUSTOM_APP_DATA);
-        let _ = w.write_bytes(&self.encode_app_data());
-        seal_frame_with_app_data(out, app_data_len)
+        encode_fixed_frame_into(&self.encode_app_data(), out)
     }
 
     /// Decode the 5-byte body following `[101, 20]` (`[mask(4 BE), value]`).
@@ -278,10 +238,7 @@ impl AlertsControl {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 3` without modifying `out`.
     pub fn encode_app_data_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        check_capacity(ALERTS_CONTROL_APP_DATA_LEN, out.len())?;
-        let mut w = BeWriter::new(out);
-        let _ = w.write_bytes(&self.encode_app_data());
-        Ok(w.written())
+        encode_fixed_app_data_into(&self.encode_app_data(), out)
     }
 
     /// Encode as a sealed short VESC frame (`[0x02, 4, 36, 101, 36, opcode, crc(2), 0x03]`).
@@ -290,19 +247,7 @@ impl AlertsControl {
     ///
     /// Returns [`EncodeError::BufferTooSmall`] if `out.len() < 9` without modifying `out`.
     pub fn encode_frame_into(self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let app_data_len = 1 + ALERTS_CONTROL_APP_DATA_LEN;
-        let required = app_data_len + SHORT_FRAME_OVERHEAD;
-        check_capacity(required, out.len())?;
-        let Some(payload) = out.get_mut(2..2 + app_data_len) else {
-            return Err(EncodeError::BufferTooSmall {
-                required,
-                available: out.len(),
-            });
-        };
-        let mut w = BeWriter::new(payload);
-        let _ = w.write_u8(COMM_CUSTOM_APP_DATA);
-        let _ = w.write_bytes(&self.encode_app_data());
-        seal_frame_with_app_data(out, app_data_len)
+        encode_fixed_frame_into(&self.encode_app_data(), out)
     }
 
     /// Decode the 1-byte body following `[101, 36]` (`[opcode]`).
@@ -358,9 +303,9 @@ mod tests {
             headlights_enabled: true,
         };
         assert_eq!(status.encode(), 0b11);
-        assert_eq!(LightsStatus::decode(&[0b11]), Ok(status));
+        assert_eq!(LightsStatus::decode_body(&[0b11]), Ok(status));
         assert_eq!(
-            LightsStatus::decode(&[0b100]),
+            LightsStatus::decode_body(&[0b100]),
             Err(DecodeError::InvalidFlags)
         );
         let mut s_frame = [0u8; 9];

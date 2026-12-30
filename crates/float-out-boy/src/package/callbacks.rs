@@ -208,7 +208,7 @@ fn apply_lock_change(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_phased_alerts_list_packet(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
@@ -225,7 +225,7 @@ fn handle_phased_alerts_list_packet(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_phased_lcm_poll_packet(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
@@ -271,7 +271,7 @@ fn handle_phased_data_recorder_packet(
 
 pub(super) fn dispatch_app_data(
     context: &mut vescpkg_rs::StatefulCallbackContext<'_, FloatOutBoyPackageState>,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     bytes: &[u8],
     now: &mut impl FnMut() -> vescpkg_rs::SystemInstant,
@@ -346,7 +346,7 @@ impl vescpkg_rs::AppDataHandler for FloatOutBoyAppData {
         let firmware = context.firmware();
         let _ = dispatch_app_data(
             context,
-            &firmware.telemetry(),
+            firmware.telemetry(),
             reply,
             packet.as_bytes(),
             &mut || firmware.clock().now(),

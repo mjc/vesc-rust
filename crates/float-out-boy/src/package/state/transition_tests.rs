@@ -116,7 +116,7 @@ fn running_both_footpads_at_zero_erpm_keep_balancing_past_refloat_switch_delays(
     }
 
     assert!(state.apply_motor_control(
-        &telemetry.motor(),
+        telemetry.motor(),
         FloatOutBoyRunState::Running,
         SystemInstant::from_ticks(10_001),
         None,
@@ -577,7 +577,7 @@ fn app_data_running_pitch_stopped_after_delay_like_float_out_boy_fault_check() {
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(ride_state.stop_condition(), FloatOutBoyStopCondition::Pitch);
-    assert!(state.apply_motor_control(&telemetry.motor(), ride_state.run_state(), lifecycle, None));
+    assert!(state.apply_motor_control(telemetry.motor(), ride_state.run_state(), lifecycle, None));
     assert_f32_eq!(telemetry.commanded_current().current().as_amps(), 6.0);
 
     telemetry.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
@@ -707,9 +707,9 @@ fn imu_timeout_stops_running_and_requires_recovery_grace_before_engaging() {
     let timeout_tick = SystemInstant::from_ticks(1_001);
     let _ = state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
-        &motor,
+        motor,
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(3.0)),
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(3.0)),
         timeout_tick,
@@ -734,9 +734,9 @@ fn imu_timeout_stops_running_and_requires_recovery_grace_before_engaging() {
         .record_sample(SystemInstant::from_ticks(2_000));
     let _ = state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
-        &motor,
+        motor,
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(3.0)),
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(3.0)),
         SystemInstant::from_ticks(2_500),
@@ -754,9 +754,9 @@ fn imu_timeout_stops_running_and_requires_recovery_grace_before_engaging() {
         .record_sample(SystemInstant::from_ticks(3_000));
     let _ = state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
-        &motor,
+        motor,
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(3.0)),
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(3.0)),
         SystemInstant::from_ticks(3_002),
@@ -781,9 +781,9 @@ fn imu_timeout_keeps_darkride_ready_until_settled_and_preserves_fw_fault_beep_pr
 
     let _ = state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
-        &motor,
+        motor,
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(0.0)),
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(0.0)),
         SystemInstant::from_ticks(1_001),
@@ -815,18 +815,18 @@ fn ready_idle_alert_does_not_overwrite_imu_timeout_or_fw_fault_beep_reason() {
     // > 30 min idle + > 60s nag triggers READY idle alert while IMU timeout is active.
     let _ = state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
-        &motor,
+        motor,
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(0.0)),
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(0.0)),
         SystemInstant::from_ticks(18_610_000),
     );
     let _ = state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &imu,
-        &motor,
+        motor,
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(0.0)),
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(0.0)),
         SystemInstant::from_ticks(19_300_000),
@@ -841,9 +841,9 @@ fn ready_idle_alert_does_not_overwrite_imu_timeout_or_fw_fault_beep_reason() {
         telemetry.with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     let _ = state.refresh_main_loop_runtime_state(
         &mut local,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         &telemetry.imu(),
-        &telemetry.motor(),
+        telemetry.motor(),
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(0.0)),
         vescpkg_rs::AdcVoltage::new(Voltage::from_volts(0.0)),
         SystemInstant::from_ticks(19_910_000),

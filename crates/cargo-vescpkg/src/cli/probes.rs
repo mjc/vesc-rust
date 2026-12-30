@@ -1,11 +1,9 @@
-use std::io;
-use std::io::Write;
-use std::path::Path;
 use std::process::ExitCode;
 
-use tempfile::NamedTempFile;
-
-use super::{CustomAppDataArgs, CustomConfigArgs, DeviceArgs, FirmwareImuArgs, RawMessageArgs};
+use super::{
+    CustomAppDataArgs, CustomConfigArgs, DeviceArgs, FirmwareImuArgs, RawMessageArgs,
+    write_file_atomically,
+};
 use crate::{deploy, package_transport};
 
 pub(super) fn run_custom_config(command: CustomConfigArgs) -> ExitCode {
@@ -19,7 +17,7 @@ pub(super) fn run_custom_config(command: CustomConfigArgs) -> ExitCode {
     match deploy::run_custom_config_probe(target, command.index) {
         Ok(config) => {
             if let Some(path) = command.output {
-                match write_custom_config_export(&path, &config) {
+                match write_file_atomically(&path, &config) {
                     Ok(()) => {
                         println!(
                             "custom config index {}: wrote {} bytes to {}",
@@ -88,7 +86,14 @@ pub(super) fn run_raw_message(command: RawMessageArgs) -> ExitCode {
             eprintln!("raw message reply received, but disconnect failed: {error}");
             ExitCode::FAILURE
         }
-        Err(error) if matches_unknown_raw_outcome(error.step()) => {
+        Err(error)
+            if matches!(
+                error.step(),
+                package_transport::VescClientFailure::Write
+                    | package_transport::VescClientFailure::ReplyTimeout
+                    | package_transport::VescClientFailure::ProtocolDecode
+            ) =>
+        {
             eprintln!("raw message failed; device outcome is unknown: {error}");
             ExitCode::FAILURE
         }
@@ -97,30 +102,6 @@ pub(super) fn run_raw_message(command: RawMessageArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-const fn matches_unknown_raw_outcome(step: package_transport::VescClientFailure) -> bool {
-    match step {
-        package_transport::VescClientFailure::Write
-        | package_transport::VescClientFailure::ReplyTimeout
-        | package_transport::VescClientFailure::ProtocolDecode => true,
-        package_transport::VescClientFailure::Discovery
-        | package_transport::VescClientFailure::Connect
-        | package_transport::VescClientFailure::MtuServiceSetup
-        | package_transport::VescClientFailure::FirmwareHandshake
-        | package_transport::VescClientFailure::Disconnect => false,
-    }
-}
-
-fn write_custom_config_export(path: &Path, config: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut output = NamedTempFile::new_in(parent)?;
-    output.write_all(config)?;
-    output.persist(path).map_err(|error| error.error)?;
-    Ok(())
 }
 
 pub(super) fn run_lisp_stats(command: DeviceArgs) -> ExitCode {
@@ -165,11 +146,7 @@ pub(super) fn run_firmware_identity(command: DeviceArgs) -> ExitCode {
                 .chars()
                 .flat_map(char::escape_debug)
                 .collect::<String>();
-            let uuid = info
-                .uuid()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+            let uuid = vescpkg_client::format_controller_uuid(info.uuid_bytes());
             println!(
                 "firmware identity: {hardware_name} {}.{} controller_uuid={uuid}",
                 info.major(),
@@ -282,27 +259,6 @@ pub(super) fn run_custom_app_data(command: CustomAppDataArgs) -> ExitCode {
             eprintln!("custom app-data failed: {error}");
             ExitCode::from(1)
         }
-    }
-}
-
-#[cfg(test)]
-fn format_target_summary(target: &vescpkg_client::DeviceTarget) -> String {
-    if let Some(port) = target.serial_port_path() {
-        format!("port={port}")
-    } else if target.is_usb_auto() {
-        "transport=usb".to_owned()
-    } else if let (Some(name), Some(address)) = (target.ble_name(), target.address()) {
-        format!("device={name} address={address}")
-    } else if let Some(address) = target.address() {
-        format!("address={address}")
-    } else if let Some(name) = target.ble_name() {
-        format!("device={name}")
-    } else {
-        format!(
-            "device={} service={}",
-            target.device_name_hint(),
-            target.service_name_hint()
-        )
     }
 }
 

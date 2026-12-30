@@ -28,9 +28,9 @@ pub const TRACE_BRAKE_6A: i16 = i16::MIN + 1;
 pub const TRACE_PARK_ZERO_DUTY: i16 = i16::MIN + 2;
 
 pub use wire_types::{
-    ActionRequest, ArmCommand, ConfigReply, ConfigWritePayload, DiagnosticsReply, KeelRequest,
-    PersistenceReply, StatusReply, StatusRequest, TimingReply, TracePageHeader, TraceResumeReply,
-    TraceResumeRequest, TraceRow, TraceSummaryReply, TraceTargetsHeader, TraceTargetsReply,
+    ActionRequest, ArmCommand, ConfigReply, ConfigWritePayload, DiagnosticsReply, PersistenceReply,
+    StatusReply, TimingReply, TracePageHeader, TraceResumeReply, TraceResumeRequest, TraceRow,
+    TraceSummaryReply, TraceTargetsHeader, TraceTargetsReply,
 };
 
 vesc_protocol::wire_enum! {
@@ -137,13 +137,52 @@ vesc_protocol::wire_enum! {
     }
 }
 
-impl EquilibriumMode {
-    /// Stable wire identifier.
+vesc_protocol::wire_enum! {
+    /// Configuration operation opcodes (`10` = read, `11` = write).
+    pub enum ConfigOpcode {
+        /// Read active configuration (`10`).
+        Read = 10,
+        /// Write active configuration (`11`).
+        Write = 11,
+    }
+}
+
+vesc_protocol::wire_enum! {
+    /// Timing stop cause reported by [`TimingReply`] (`KEEL\x02\x05`).
+    #[derive(Default)]
+    pub enum TimingStopCause {
+        /// No timing stop has occurred.
+        #[default]
+        None = 0,
+        /// Sensor acquisition watchdog triggered.
+        Acquisition = 1,
+        /// Command watchdog triggered.
+        Command = 2,
+        /// Consecutive IMU samples were skipped while armed.
+        Skipped = 3,
+        /// Worker job was superseded by a newer sample.
+        Superseded = 4,
+        /// Worker completion exceeded latency deadline.
+        Late = 5,
+        /// Lifecycle controller requested a timing stop.
+        Lifecycle = 6,
+    }
+}
+
+// Bare-metal packages cannot relocate the string table in a flat image.
+#[cfg(not(target_os = "none"))]
+impl TimingStopCause {
+    /// Return the stable lowercase label used in host CLI output.
     #[must_use]
-    pub const fn wire_code(self) -> u8 {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Physical => 0,
-            Self::Integral => 1,
+            Self::None => "none",
+            Self::Acquisition => "acquisition",
+            Self::Command => "command",
+            Self::Skipped => "skipped",
+            Self::Superseded => "superseded",
+            Self::Late => "late",
+            Self::Lifecycle => "lifecycle",
         }
     }
 }

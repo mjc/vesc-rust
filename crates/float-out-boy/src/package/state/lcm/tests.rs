@@ -8,12 +8,12 @@ use vescpkg_rs::test_support::FirmwareTest;
 
 #[test]
 fn brightness_stays_within_percent_bounds_for_wire_and_ratio_inputs() {
-    assert_eq!(Brightness::from_percent_clamped(0).as_percent(), 0);
-    assert_eq!(Brightness::from_percent_clamped(100).as_percent(), 100);
-    assert_eq!(Brightness::from_percent_clamped(u8::MAX).as_percent(), 100);
-    assert_eq!(Brightness::from_ratio_clamped(-0.5).as_percent(), 0);
-    assert_eq!(Brightness::from_ratio_clamped(0.375).as_percent(), 37);
-    assert_eq!(Brightness::from_ratio_clamped(1.5).as_percent(), 100);
+    assert_eq!(percent_from_u8_clamped(0).get(), 0);
+    assert_eq!(percent_from_u8_clamped(100).get(), 100);
+    assert_eq!(percent_from_u8_clamped(u8::MAX).get(), 100);
+    assert_eq!(percent_from_ratio_clamped(-0.5).get(), 0);
+    assert_eq!(percent_from_ratio_clamped(0.375).get(), 37);
+    assert_eq!(percent_from_ratio_clamped(1.5).get(), 100);
 }
 
 fn external_state() -> FloatOutBoyPackageState {
@@ -29,7 +29,7 @@ fn dispatch(
 ) -> Vec<u8> {
     let (handled, response) = send_app_data_reply(
         state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         vescpkg_rs::SystemInstant::from_ticks(0),
         packet,
     );
@@ -58,7 +58,7 @@ fn lcm_dispatch_recognizes_exactly_its_six_refloat_commands() {
         }
         let (handled, reply) = capture(
             &mut state,
-            &firmware.telemetry(),
+            firmware.telemetry(),
             &mut || vescpkg_rs::SystemInstant::from_ticks(0),
             &[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command_id],
         );
@@ -299,7 +299,7 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
     let now = vescpkg_rs::SystemInstant::from_ticks(10_000);
     state.start_internal_led_confirmation(now);
     let snapshot = state.take_internal_led_step(&owner, now);
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0, |_| {});
     state.finish_internal_led_step(outcome);
     let headlights = owner.config_for_test().unwrap().headlights_on;
 
@@ -319,7 +319,7 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
 
     let snapshot =
         state.take_internal_led_step(&owner, vescpkg_rs::SystemInstant::from_ticks(10_333));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0333, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0333, |_| {});
     state.finish_internal_led_step(outcome);
     assert_ne!(owner.config_for_test().unwrap().headlights_on, headlights);
     assert_eq!(owner.confirmation_start_for_test(), Some(1.0));
@@ -410,7 +410,7 @@ fn refloat_reserved_lcm_debug_command_remains_undispatched() {
     let mut state = external_state();
     let (handled, reply) = capture(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &mut || vescpkg_rs::SystemInstant::from_ticks(0),
         &[101, FloatOutBoyAppDataCommand::LcmDebug.id()],
     );

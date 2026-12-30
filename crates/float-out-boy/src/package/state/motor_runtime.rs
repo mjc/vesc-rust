@@ -7,7 +7,7 @@ use vescpkg_rs::{
     MosfetTemperature, MotorCurrent, MotorCurrentLimit, MotorTemperature, SampleRate, SignedRatio,
     SignedTripDistance, TemperatureLimitStart, TotalMotorCurrent, VehicleSpeed,
 };
-use vescpkg_rs::{DirectionalCurrentLimits, MotorTelemetry};
+use vescpkg_rs::{DirectionalCurrentLimits, FirmwareMotorTelemetry};
 
 const CURRENT_FILTER_Q: f32 = 0.707;
 const DEFAULT_CURRENT_FILTER_FREQUENCY: Frequency = Frequency::from_hertz(20.0);
@@ -34,7 +34,7 @@ pub(super) fn current_filter_frequency(configured: Frequency) -> Frequency {
 }
 
 pub(in crate::package) fn snapshot_motor_config(
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     settings: vescpkg_rs::FirmwareSettings,
 ) -> MotorConfigSnapshot {
     MotorConfigSnapshot {
@@ -79,7 +79,7 @@ pub(in crate::package) struct MotorRuntimeSnapshot {
 }
 
 pub(in crate::package) fn snapshot_motor_runtime(
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
 ) -> MotorRuntimeSnapshot {
     MotorRuntimeSnapshot {
         battery_current: telemetry.battery_current(),
@@ -98,7 +98,7 @@ pub(in crate::package) fn snapshot_motor_runtime(
 
 pub(super) fn refresh_config(
     state: &mut FloatOutBoyPackageState,
-    telemetry: &impl MotorTelemetry,
+    telemetry: FirmwareMotorTelemetry,
     settings: vescpkg_rs::FirmwareSettings,
 ) {
     state.motor_config = snapshot_motor_config(telemetry, settings);

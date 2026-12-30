@@ -58,7 +58,6 @@ fn thresholds() -> BmsThresholds {
 pub(crate) enum BmsAvailability {
     #[default]
     Disabled,
-    Grace,
     Fresh(BmsAlerts),
     TimedOut,
 }
@@ -94,7 +93,7 @@ impl BmsStatus {
         match self.availability {
             BmsAvailability::Disabled => false,
             BmsAvailability::Fresh(alerts) => !alerts.is_empty(),
-            BmsAvailability::Grace | BmsAvailability::TimedOut => true,
+            BmsAvailability::TimedOut => true,
         }
     }
 
@@ -105,7 +104,7 @@ impl BmsStatus {
                 low_voltage: alerts.cell_under_voltage(),
                 over_temp: alerts.over_temp(),
             },
-            BmsAvailability::Disabled | BmsAvailability::Grace | BmsAvailability::TimedOut => {
+            BmsAvailability::Disabled | BmsAvailability::TimedOut => {
                 super::feedback::BmsWarningFlags {
                     high_voltage: false,
                     low_voltage: false,
@@ -118,7 +117,7 @@ impl BmsStatus {
         match self.availability {
             BmsAvailability::TimedOut => true,
             BmsAvailability::Fresh(alerts) => !alerts.is_empty(),
-            BmsAvailability::Disabled | BmsAvailability::Grace => false,
+            BmsAvailability::Disabled => false,
         }
     }
     #[cfg(test)]
@@ -170,7 +169,6 @@ pub(crate) struct BmsGuard {
 #[derive(Clone, Copy)]
 enum BmsGuardState {
     Disabled,
-    Grace(BmsMonitor),
     Active(BmsMonitor),
 }
 
@@ -181,14 +179,6 @@ impl BmsGuard {
         }
     }
 
-    /// Enable monitoring before a sample arrives, for systems requiring BMS presence.
-    #[cfg(test)]
-    pub(crate) fn enable(&mut self, now: SystemInstant) {
-        let mut monitor = BmsMonitor::new(policy());
-        monitor.initialize_start_epoch(now);
-        self.state = BmsGuardState::Grace(monitor);
-    }
-
     pub(crate) fn record_sample(&mut self, sample: BmsSample, now: SystemInstant) {
         let mut monitor = match self.state {
             BmsGuardState::Disabled => {
@@ -196,47 +186,31 @@ impl BmsGuard {
                 monitor.initialize_start_epoch(now);
                 monitor
             }
-            BmsGuardState::Grace(monitor) | BmsGuardState::Active(monitor) => monitor,
+            BmsGuardState::Active(monitor) => monitor,
         };
         monitor.record_sample(sample);
         self.state = BmsGuardState::Active(monitor);
     }
 
     pub(crate) fn refresh(&mut self, now: SystemInstant) -> BmsStatus {
-        let (monitor, has_sample) = match self.state {
-            BmsGuardState::Disabled => return BmsStatus::default(),
-            BmsGuardState::Grace(monitor) => (monitor, false),
-            BmsGuardState::Active(monitor) => (monitor, true),
+        let BmsGuardState::Active(mut monitor) = self.state else {
+            return BmsStatus::default();
         };
-        let mut monitor = monitor;
         monitor.refresh(thresholds(), now);
         let faults = monitor.faults();
-        self.state = if has_sample {
-            BmsGuardState::Active(monitor)
-        } else {
-            BmsGuardState::Grace(monitor)
-        };
-        Self::status_with_faults(monitor, has_sample, faults)
+        self.state = BmsGuardState::Active(monitor);
+        Self::status_with_faults(monitor, faults)
     }
 
     #[cfg(test)]
     pub(crate) fn status(&self) -> BmsStatus {
         match self.state {
             BmsGuardState::Disabled => BmsStatus::default(),
-            BmsGuardState::Grace(monitor) => {
-                Self::status_with_faults(monitor, false, monitor.faults())
-            }
-            BmsGuardState::Active(monitor) => {
-                Self::status_with_faults(monitor, true, monitor.faults())
-            }
+            BmsGuardState::Active(monitor) => Self::status_with_faults(monitor, monitor.faults()),
         }
     }
 
-    fn status_with_faults(
-        monitor: BmsMonitor,
-        has_sample: bool,
-        mut faults: BmsFaults,
-    ) -> BmsStatus {
+    fn status_with_faults(monitor: BmsMonitor, mut faults: BmsFaults) -> BmsStatus {
         let sample = monitor.sample();
         let limits = thresholds();
 
@@ -257,10 +231,10 @@ impl BmsGuard {
         faults.set(BmsFaults::CELL_OVER_TEMPERATURE, over_temp);
         faults.set(BmsFaults::BMS_OVER_TEMPERATURE, over_temp);
 
-        let availability = match (has_sample, faults.contains(BmsFaults::CONNECTION)) {
-            (false, false) => BmsAvailability::Grace,
-            (_, true) => BmsAvailability::TimedOut,
-            (true, false) => BmsAvailability::Fresh(BmsAlerts { faults }),
+        let availability = if faults.contains(BmsFaults::CONNECTION) {
+            BmsAvailability::TimedOut
+        } else {
+            BmsAvailability::Fresh(BmsAlerts { faults })
         };
         BmsStatus { availability }
     }

@@ -14,9 +14,9 @@ use vescpkg_client::{
     AppConfClientError, AppConfExportDocument, AppConfFieldValue, AppConfImage,
     AppConfNoWriteReason, AppConfProvenance, AppConfSchemaVersion, AppConfTransport,
     AppConfWriteOutcome, AppConfWritePolicy, AppConfWriteReport, CanRoute, DeviceArgs,
-    VescClientError, detect_appconf_schema, export_appconf, open_vesc_session,
-    patch_appconf_fields, read_appconf_default, verify_durable_persistence_after_reboot,
-    write_appconf_image,
+    DeviceTarget, VescClientError, VescSession, detect_appconf_schema, export_appconf,
+    open_vesc_session, patch_appconf_fields, read_appconf_default,
+    verify_durable_persistence_after_reboot, write_appconf_image,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -215,17 +215,28 @@ fn can_node_u8(route: CanRoute) -> Option<u8> {
     }
 }
 
+fn with_appconf_session<T>(
+    target: &DeviceTarget,
+    f: impl FnOnce(&mut VescSession) -> Result<T, AppConfCommandError>,
+) -> Result<T, AppConfCommandError> {
+    let mut session = open_vesc_session(target).map_err(AppConfCommandError::Session)?;
+    let result = f(&mut session);
+    let disconnect = session.disconnect();
+    let value = result?;
+    disconnect.map_err(AppConfCommandError::Session)?;
+    Ok(value)
+}
+
 fn run_export(args: AppConfExportArgs) -> Result<(), AppConfCommandError> {
     let target = args
         .device
         .try_into_target()
         .map_err(AppConfCommandError::Usage)?;
     let can_node = can_node_u8(target.can_route());
-    let mut session = open_vesc_session(&target).map_err(AppConfCommandError::Session)?;
-    let doc_result = execute_export_with(&mut session, args.default_config, can_node);
-    let disconnect_result = session.disconnect();
-    let document = doc_result.map_err(AppConfCommandError::Client)?;
-    disconnect_result.map_err(AppConfCommandError::Session)?;
+    let document = with_appconf_session(&target, |session| {
+        execute_export_with(session, args.default_config, can_node)
+            .map_err(AppConfCommandError::Client)
+    })?;
     let mut output = document
         .to_json_pretty()
         .map_err(AppConfCommandError::Client)?;
@@ -245,11 +256,9 @@ fn run_patch(args: AppConfPatchArgs) -> Result<(), AppConfCommandError> {
         .map_err(AppConfCommandError::Usage)?;
     let can_node = can_node_u8(target.can_route());
     let policy = args.mode.policy(args.dry_run);
-    let mut session = open_vesc_session(&target).map_err(AppConfCommandError::Session)?;
-    let patch_result = execute_patch_with(&mut session, &args.assignments, policy, can_node);
-    let disconnect_result = session.disconnect();
-    let (report, expected_doc) = patch_result?;
-    disconnect_result.map_err(AppConfCommandError::Session)?;
+    let (report, expected_doc) = with_appconf_session(&target, |session| {
+        execute_patch_with(session, &args.assignments, policy, can_node)
+    })?;
 
     if let Some(path) = args.save_expected {
         let mut encoded = expected_doc
@@ -270,11 +279,9 @@ fn run_import(args: AppConfImportArgs) -> Result<(), AppConfCommandError> {
         .try_into_target()
         .map_err(AppConfCommandError::Usage)?;
     let policy = args.mode.policy(args.dry_run);
-    let mut session = open_vesc_session(&target).map_err(AppConfCommandError::Session)?;
-    let import_result = execute_import_with(&mut session, &input, policy);
-    let disconnect_result = session.disconnect();
-    let report = import_result?;
-    disconnect_result.map_err(AppConfCommandError::Session)?;
+    let report = with_appconf_session(&target, |session| {
+        execute_import_with(session, &input, policy)
+    })?;
 
     let output = format_write_report(&report, args.json)?;
     print!("{output}");
@@ -305,11 +312,9 @@ fn run_verify_persistence(args: AppConfVerifyArgs) -> Result<(), AppConfCommandE
         std::thread::sleep(Duration::from_millis(args.reconnect_delay_ms));
     }
 
-    let mut session = open_vesc_session(&target).map_err(AppConfCommandError::Session)?;
-    let verify_result = execute_verify_persistence_with(&mut session, &expected, true);
-    let disconnect_result = session.disconnect();
-    let outcome = verify_result?;
-    disconnect_result.map_err(AppConfCommandError::Session)?;
+    let outcome = with_appconf_session(&target, |session| {
+        execute_verify_persistence_with(session, &expected, true)
+    })?;
 
     let output = format_verify_outcome(expected.schema(), &outcome, args.json)?;
     print!("{output}");

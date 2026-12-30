@@ -3,9 +3,8 @@
 
 use keel_protocol::{
     ArmCommand, ArmMode, ConfigReply, ConfigWritePayload, DecodeError, DiagnosticsReply,
-    EquilibriumMode, KeelRequest, PersistenceReply, Request, StatusReply, StatusRequest,
-    TimingReply, TracePageHeader, TraceRequest, TraceRow, TraceSummaryReply, TraceTargetsHeader,
-    TraceTargetsReply,
+    EquilibriumMode, PersistenceReply, Request, StatusReply, TimingReply, TracePageHeader,
+    TraceRequest, TraceRow, TraceSummaryReply, TraceTargetsHeader, TraceTargetsReply,
 };
 use proptest::prelude::*;
 
@@ -20,7 +19,7 @@ proptest! {
     #[test]
     fn equilibrium_wire_mapping_is_total_for_known_and_rejects_unknown(code in any::<u8>()) {
         for mode in [EquilibriumMode::Physical, EquilibriumMode::Integral] {
-            prop_assert_eq!(EquilibriumMode::from_wire_id(mode.wire_code()), Some(mode));
+            prop_assert_eq!(EquilibriumMode::from_wire_id(mode.id()), Some(mode));
         }
         if code > 1 { prop_assert_eq!(EquilibriumMode::from_wire_id(code), None); }
     }
@@ -449,7 +448,6 @@ proptest! {
         id in any::<u32>(),
         offset in any::<u16>(),
         action in any::<u8>(),
-        body in any::<[u8; 49]>(),
         extra in trailing_bytes(),
     ) {
         let page_header = TracePageHeader { id, offset };
@@ -474,33 +472,11 @@ proptest! {
             &extra,
         )?;
 
-        let status_req = StatusRequest;
-        check_wire_invariants(
-            status_req,
-            status_req.to_wire_bytes(),
-            StatusRequest::decode,
-            6,
-            &[],
-            2,
-            &extra,
-        )?;
-
         let arm = ArmCommand { action, token: id };
         check_wire_invariants(
             arm,
             arm.to_wire_bytes(),
             ArmCommand::decode,
-            5,
-            &[],
-            2,
-            &extra,
-        )?;
-
-        let keel_req = KeelRequest { action, body };
-        check_wire_invariants(
-            keel_req,
-            keel_req.to_wire_bytes(),
-            KeelRequest::decode,
             5,
             &[],
             2,

@@ -6,8 +6,7 @@ use refloat_protocol::{
     DecodeError, EncodeError, LCM_DEVICE_INFO_APP_HEADER, LCM_DEVICE_INFO_HEADER,
     LCM_GET_BATTERY_APP_HEADER, LCM_GET_BATTERY_HEADER, LCM_LIGHT_INFO_APP_HEADER,
     LCM_LIGHT_INFO_HEADER, LcmBrightness, LcmDeviceInfo, LcmGetBattery, LcmLightInfo,
-    MAX_LCM_NAME_LENGTH, encode_lcm_device_info_app_data, encode_lcm_get_battery_app_data,
-    encode_lcm_light_info_app_data,
+    MAX_LCM_NAME_LENGTH,
 };
 
 fn assert_short_buffers_unchanged<const N: usize>(
@@ -53,7 +52,7 @@ fn light_info_callback_payload_and_frame_have_single_header() {
         assert_eq!(info.encoded_frame_len(), expected_vesc.len() + 5);
 
         assert_short_buffers_unchanged::<16>(expected_app.len(), |out| {
-            encode_lcm_light_info_app_data(info, out)
+            info.encode_app_data_into(out)
         });
         assert_short_buffers_unchanged::<16>(expected_vesc.len(), |out| {
             info.encode_vesc_payload_into(out)
@@ -63,10 +62,7 @@ fn light_info_callback_payload_and_frame_have_single_header() {
         });
 
         let mut app = [0xaa; 16];
-        assert_eq!(
-            encode_lcm_light_info_app_data(info, &mut app),
-            Ok(expected_app.len())
-        );
+        assert_eq!(info.encode_app_data_into(&mut app), Ok(expected_app.len()));
         assert_eq!(&app[..expected_app.len()], expected_app);
         assert_eq!(app[expected_app.len()], 0xaa);
         assert_eq!(
@@ -187,7 +183,7 @@ fn device_info_callback_payload_and_frame_round_trip() {
 
     for (info, decoded_name, expected_app, expected_vesc) in cases {
         assert_short_buffers_unchanged::<32>(expected_app.len(), |out| {
-            encode_lcm_device_info_app_data(info, out)
+            info.encode_app_data_into(out)
         });
         assert_short_buffers_unchanged::<32>(expected_vesc.len(), |out| {
             info.encode_vesc_payload_into(out)
@@ -197,10 +193,7 @@ fn device_info_callback_payload_and_frame_round_trip() {
         });
 
         let mut app = [0xaa; 32];
-        assert_eq!(
-            encode_lcm_device_info_app_data(info, &mut app),
-            Ok(expected_app.len())
-        );
+        assert_eq!(info.encode_app_data_into(&mut app), Ok(expected_app.len()));
         assert_eq!(&app[..expected_app.len()], expected_app);
         assert_eq!(app[expected_app.len()], 0xaa);
         assert_eq!(
@@ -248,7 +241,7 @@ fn device_info_rejects_unterminatable_name_and_bad_headers() {
         Err(EncodeError::InvalidName)
     );
     assert_eq!(
-        encode_lcm_device_info_app_data(overlong, &mut buf),
+        overlong.encode_app_data_into(&mut buf),
         Err(EncodeError::InvalidName)
     );
     assert_eq!(
@@ -323,9 +316,7 @@ fn get_battery_golden_bytes_and_edges() {
         assert_eq!(reply.encoded_len(), expected_vesc.len());
         assert_eq!(reply.encoded_frame_len(), expected_vesc.len() + 5);
 
-        assert_short_buffers_unchanged::<16>(expected_app.len(), |out| {
-            encode_lcm_get_battery_app_data(reply, out)
-        });
+        assert_short_buffers_unchanged::<16>(expected_app.len(), |out| reply.encode_app_data(out));
         assert_short_buffers_unchanged::<16>(expected_vesc.len(), |out| {
             reply.encode_vesc_payload(out)
         });
@@ -334,10 +325,7 @@ fn get_battery_golden_bytes_and_edges() {
         });
 
         let mut app = [0xaa; 16];
-        assert_eq!(
-            encode_lcm_get_battery_app_data(reply, &mut app),
-            Ok(expected_app.len())
-        );
+        assert_eq!(reply.encode_app_data(&mut app), Ok(expected_app.len()));
         assert_eq!(&app[..expected_app.len()], expected_app);
         assert_eq!(app[expected_app.len()], 0xaa);
         assert_eq!(

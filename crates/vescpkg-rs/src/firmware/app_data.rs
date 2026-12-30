@@ -112,126 +112,6 @@ pub enum AppDataReplyOutcome {
     NoReply,
 }
 
-/// Bounded byte cursor for staging a variable-length packet into a mutable buffer.
-pub struct PacketWriter<'a> {
-    bytes: &'a mut [u8],
-    len: usize,
-    overflowed: bool,
-}
-
-impl<'a> PacketWriter<'a> {
-    /// Start writing at offset zero of `bytes`.
-    #[must_use]
-    pub fn new(bytes: &'a mut [u8]) -> Self {
-        Self {
-            bytes,
-            len: 0,
-            overflowed: false,
-        }
-    }
-
-    /// Return total capacity of the backing buffer in bytes.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Return the number of bytes written so far.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Return whether no bytes have been written yet.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Return how many bytes remain before reaching capacity.
-    #[must_use]
-    pub const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.len)
-    }
-
-    /// Return whether any write attempted to exceed the backing buffer capacity.
-    #[must_use]
-    pub const fn overflowed(&self) -> bool {
-        self.overflowed
-    }
-
-    /// Borrow the slice of bytes written so far.
-    #[must_use]
-    pub fn written(&self) -> &[u8] {
-        self.bytes.get(..self.len).unwrap_or(self.bytes)
-    }
-
-    /// Append one byte if space remains, returning `false` on overflow.
-    pub fn push_u8(&mut self, value: u8) -> bool {
-        if let Some(slot) = self.bytes.get_mut(self.len) {
-            *slot = value;
-            self.len = self.len.saturating_add(1);
-            true
-        } else {
-            self.overflowed = true;
-            false
-        }
-    }
-
-    /// Append as many bytes from `values` as fit, returning `false` on truncation.
-    pub fn extend_from_slice(&mut self, values: &[u8]) -> bool {
-        let Some(tail) = self.bytes.get_mut(self.len..) else {
-            self.overflowed = true;
-            return false;
-        };
-        let count = values.len().min(tail.len());
-        if let (Some(dst), Some(src)) = (tail.get_mut(..count), values.get(..count)) {
-            for (dst, src) in dst.iter_mut().zip(src) {
-                *dst = *src;
-            }
-        }
-        self.len = self.len.saturating_add(count);
-        if count < values.len() {
-            self.overflowed = true;
-            false
-        } else {
-            true
-        }
-    }
-
-    /// Append a big-endian `u16`.
-    pub fn push_u16_be(&mut self, value: u16) -> bool {
-        self.extend_from_slice(&value.to_be_bytes())
-    }
-
-    /// Append a little-endian `u16`.
-    pub fn push_u16_le(&mut self, value: u16) -> bool {
-        self.extend_from_slice(&value.to_le_bytes())
-    }
-
-    /// Append a big-endian `u32`.
-    pub fn push_u32_be(&mut self, value: u32) -> bool {
-        self.extend_from_slice(&value.to_be_bytes())
-    }
-
-    /// Append a little-endian `u32`.
-    pub fn push_u32_le(&mut self, value: u32) -> bool {
-        self.extend_from_slice(&value.to_le_bytes())
-    }
-
-    /// Overwrite an already-written byte at `index`, returning `false` if out of bounds.
-    pub fn set_u8(&mut self, index: usize, value: u8) -> bool {
-        if index < self.len
-            && let Some(slot) = self.bytes.get_mut(index)
-        {
-            *slot = value;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// Callback-scoped writer for one app-data reply.
 ///
 /// Package code can stage reply bytes through this capability but cannot
@@ -274,64 +154,6 @@ impl AppDataReply<'_> {
             .get(..len)
             .ok_or(AppDataReplyError::SliceOutOfBounds)?;
         self.write(prefix)
-    }
-
-    /// Borrow callback-owned scratch space without using the callback stack.
-    ///
-    /// The scratch bytes are discarded unless [`Self::write`] is called later.
-    /// Returns `None` when `LEN` exceeds the firmware app-data buffer.
-    pub fn with_scratch<const LEN: usize, R>(
-        &mut self,
-        operation: impl FnOnce(&mut [u8; LEN]) -> R,
-    ) -> Option<R> {
-        let scratch = <&mut [u8; LEN]>::try_from(self.buffer.bytes.get_mut(..LEN)?).ok()?;
-        Some(operation(scratch))
-    }
-
-    /// Stage a variable-length response directly into runtime-owned storage using [`PacketWriter`].
-    ///
-    /// Clears any previously staged reply before invoking `fill`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AppDataReplyError::PayloadTooLarge`] when writes overflow the 511-byte
-    /// app-data limit.
-    pub fn write_with(
-        &mut self,
-        fill: impl FnOnce(&mut PacketWriter<'_>),
-    ) -> Result<(), AppDataReplyError> {
-        self.write_with_outcome(|writer| {
-            fill(writer);
-            AppDataReplyOutcome::Staged
-        })
-        .map(|_| ())
-    }
-
-    /// Conditionally stage a variable-length response using [`PacketWriter`].
-    ///
-    /// Clears any previously staged reply before invoking `fill`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AppDataReplyError::PayloadTooLarge`] when staging is requested
-    /// after writes overflowed the 511-byte app-data limit.
-    pub fn write_with_outcome(
-        &mut self,
-        fill: impl FnOnce(&mut PacketWriter<'_>) -> AppDataReplyOutcome,
-    ) -> Result<AppDataReplyOutcome, AppDataReplyError> {
-        self.buffer.len = None;
-        let mut writer = PacketWriter::new(&mut self.buffer.bytes);
-        let outcome = fill(&mut writer);
-        match outcome {
-            AppDataReplyOutcome::NoReply => return Ok(AppDataReplyOutcome::NoReply),
-            AppDataReplyOutcome::Staged => {}
-        }
-        if writer.overflowed() {
-            return Err(AppDataReplyError::PayloadTooLarge);
-        }
-        let len = u16::try_from(writer.len()).map_err(|_| AppDataReplyError::PayloadTooLarge)?;
-        self.buffer.len = Some(len);
-        Ok(AppDataReplyOutcome::Staged)
     }
 
     /// Stage a variable-length response directly in a fixed-capacity app-data scratch array.
@@ -486,6 +308,24 @@ pub(crate) fn invoke_stateful_app_data_handler_with_phase_count<T: AppDataHandle
     invoke_stateful_app_data_handler_with_reply::<T>(packet, &mut []).map(|(phases, _)| phases)
 }
 
+fn prepare_and_send_app_data_reply<T: PackageAppDataCallback>(
+    source: &crate::PackageStateAccess<'_, T::State>,
+    packet: AppDataPacket<'_>,
+    buffer: &mut AppDataReplyBuffer,
+) {
+    if let Some(reply) = prepare_app_data_reply::<T>(source, packet, buffer) {
+        #[cfg(not(test))]
+        reply.send_with(|bytes| {
+            let _ = crate::bindings::AppDataBindings::send_app_data_bytes(
+                &crate::bindings::RealBindings,
+                bytes,
+            );
+        });
+        #[cfg(test)]
+        let _ = reply;
+    }
+}
+
 /// Firmware ABI trampoline for a state-backed app-data handler.
 ///
 /// # Safety
@@ -501,32 +341,12 @@ pub unsafe extern "C" fn app_data_handler<T: PackageAppDataCallback>(data: *mut 
     let source = T::state_source();
     #[cfg(target_arch = "arm")]
     let _ = source.with_app_data_reply_buffer(|buffer| {
-        if let Some(reply) = prepare_app_data_reply::<T>(&source, packet, buffer) {
-            #[cfg(not(test))]
-            reply.send_with(|bytes| {
-                let _ = crate::bindings::AppDataBindings::send_app_data_bytes(
-                    &crate::bindings::RealBindings,
-                    bytes,
-                );
-            });
-            #[cfg(test)]
-            let _ = reply;
-        }
+        prepare_and_send_app_data_reply::<T>(&source, packet, buffer);
     });
     #[cfg(not(target_arch = "arm"))]
     {
         let mut buffer = AppDataReplyBuffer::new();
-        if let Some(reply) = prepare_app_data_reply::<T>(&source, packet, &mut buffer) {
-            #[cfg(not(test))]
-            reply.send_with(|bytes| {
-                let _ = crate::bindings::AppDataBindings::send_app_data_bytes(
-                    &crate::bindings::RealBindings,
-                    bytes,
-                );
-            });
-            #[cfg(test)]
-            let _ = reply;
-        }
+        prepare_and_send_app_data_reply::<T>(&source, packet, &mut buffer);
     }
 }
 
@@ -538,58 +358,36 @@ pub unsafe extern "C" fn app_data_handler<T: PackageAppDataCallback>(data: *mut 
 macro_rules! firmware_stateful_app_data_callback {
     ($callback:ty) => {
         const _: () = {
-            #[doc = "Package-local firmware app-data callback."]
-            #[inline(never)]
-            pub unsafe extern "C" fn __vescpkg_app_data_callback(data: *mut u8, len: u32) {
-                // SAFETY: firmware invokes the registered app-data callback with
-                // `data` pointing to `len` readable bytes for this call.
-                unsafe { $crate::__macro_support::app_data_handler::<$callback>(data, len) };
-            }
-
-            // SAFETY: `__vescpkg_app_data_callback` has the exact VESC app-data C ABI
-            // and is emitted inside this package image.
-            unsafe impl $crate::__macro_support::PackageAppDataCallback for $callback {
-                fn image_address() -> usize {
-                    $crate::__vescpkg_sym_image_offset!(__vescpkg_app_data_callback);
-                    $crate::__vescpkg_stack_audit_record!(
-                        $crate::__macro_support::__STACK_AUDIT_PACKET_CALLBACK,
-                        0_u32,
-                        __vescpkg_app_data_callback
-                    );
-                    __vescpkg_app_data_callback as *const () as usize
-                }
-
-                fn state_type() -> Option<core::any::TypeId> {
-                    Some(core::any::TypeId::of::<
-                        <$callback as $crate::AppDataHandler>::State,
-                    >())
-                }
-
-                #[cfg(target_arch = "arm")]
-                fn state_source() -> $crate::PackageStateAccess<'static, Self::State> {
-                    // SAFETY: `__firmware_package_state_ptr` recovers the live `Self::State`
-                    // installed by package startup in this image's ARG slot.
-                    unsafe {
-                        $crate::__macro_support::__package_state_access(
-                            <Self::State as $crate::PackageRuntimeState>::runtime_store(),
-                            || {
-                                $crate::__macro_support::__firmware_package_state_ptr::<
-                                    Self::State,
-                                >(
-                                    $crate::firmware_package_program_address!(
-                                        __vescpkg_app_data_callback
-                                    ),
-                                )
-                            },
-                        )
-                    }
-                }
-            }
+            $crate::firmware_stateful_app_data_callback!(
+                @emit
+                __vescpkg_app_data_callback,
+                $callback,
+                [],
+                [],
+                [$crate::__vescpkg_sym_image_offset!(__vescpkg_app_data_callback);]
+            );
         };
     };
     ($name:ident, $callback:ty) => {
+        $crate::firmware_stateful_app_data_callback!(
+            @emit
+            $name,
+            $callback,
+            [#[cfg_attr(all(not(test), target_arch = "arm"), unsafe(no_mangle))]],
+            [$crate::__vescpkg_image_offset!($name);],
+            []
+        );
+    };
+    (
+        @emit
+        $name:ident,
+        $callback:ty,
+        [$($fn_attr:tt)*],
+        [$($item_offset:tt)*],
+        [$($addr_offset:tt)*]
+    ) => {
         #[doc = "Package-local firmware app-data callback."]
-        #[cfg_attr(all(not(test), target_arch = "arm"), unsafe(no_mangle))]
+        $($fn_attr)*
         #[inline(never)]
         pub unsafe extern "C" fn $name(data: *mut u8, len: u32) {
             // SAFETY: firmware invokes the registered app-data callback with
@@ -597,12 +395,13 @@ macro_rules! firmware_stateful_app_data_callback {
             unsafe { $crate::__macro_support::app_data_handler::<$callback>(data, len) };
         }
 
-        $crate::__vescpkg_image_offset!($name);
+        $($item_offset)*
 
         // SAFETY: `$name` has the exact VESC app-data C ABI and is emitted
         // inside this package image.
         unsafe impl $crate::__macro_support::PackageAppDataCallback for $callback {
             fn image_address() -> usize {
+                $($addr_offset)*
                 $crate::__vescpkg_stack_audit_record!(
                     $crate::__macro_support::__STACK_AUDIT_PACKET_CALLBACK,
                     0_u32,

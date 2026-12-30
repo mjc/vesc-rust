@@ -17,6 +17,7 @@ mod ble;
 pub mod discovery;
 pub mod error;
 mod hex;
+mod json;
 pub mod profile;
 mod serial;
 pub mod session;

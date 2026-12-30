@@ -41,11 +41,6 @@ fn pdv_control_state_and_indicator_paths_preserve_typed_activity() {
         guard.status().availability(),
         bms_guard::BmsAvailability::Disabled
     );
-    guard.enable(stamp);
-    assert_eq!(
-        guard.status().availability(),
-        bms_guard::BmsAvailability::Grace
-    );
     let sample = vescpkg_rs::BmsSample::try_from_telemetry(3.5, 4.30, 20, 20, 20, 0.0)
         .expect("valid BMS telemetry");
     guard.record_sample(sample, stamp);

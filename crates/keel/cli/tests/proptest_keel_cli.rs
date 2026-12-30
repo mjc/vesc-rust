@@ -108,9 +108,9 @@ proptest! {
             ConfigOpcode::Read
         };
         let reply = ConfigReply {
-            operation: opcode.wire_code(),
+            operation: opcode.id(),
             accepted,
-            mode: config.eq_mode.wire_code(),
+            mode: config.eq_mode.id(),
             radius_m: config.radius_m,
             kt_nm_per_a: config.kt,
             mass_kg: config.mass_kg,
@@ -140,7 +140,7 @@ proptest! {
             decode_config(&reply, wrong_opcode),
             Err(ProtocolDecodeError::UnexpectedConfigOpcode {
                 expected: wrong_opcode,
-                actual: opcode.wire_code(),
+                actual: opcode.id(),
             })
         );
 

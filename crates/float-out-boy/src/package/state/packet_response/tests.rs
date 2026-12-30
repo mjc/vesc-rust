@@ -39,7 +39,7 @@ fn selected_realtime_handler_treats_partial_mask2_as_zero() {
     for partial in [&[0xaa][..], &[0xaa, 0xbb][..], &[0xaa, 0xbb, 0xcc][..]] {
         let (handled, response) = send_app_data_reply(
             &mut state,
-            &firmware.telemetry(),
+            firmware.telemetry(),
             SystemInstant::from_ticks(7),
             &selected_packet(0, 0, partial),
         );
@@ -70,7 +70,7 @@ fn selected_telemetry_updates_only_requested_fields() {
         )));
     let telemetry = firmware.telemetry();
     let baseline = sample_all_data_payloads();
-    let sample = |mask1, mask2| sample_telemetry(baseline, &telemetry, mask1, mask2);
+    let sample = |mask1, mask2| sample_telemetry(baseline, telemetry, mask1, mask2);
     assert_eq!(
         sample(RtMask1::PITCH, RtMask2::empty()),
         (baseline, FloatOutBoyAllDataLiveValues::default())
@@ -164,7 +164,7 @@ fn selected_realtime_handler_refreshes_live_telemetry_before_encoding() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let (handled, response) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(9),
         &selected_packet(0, 0, &(1_u32 << 0).to_be_bytes()),
     );
@@ -184,7 +184,7 @@ fn selected_realtime_handler_fails_closed_without_requested_gnss() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let (handled, reply) = dispatch(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &mut || SystemInstant::from_ticks(0),
         &selected_packet(0, 0, &(1_u32 << 9).to_be_bytes()),
     );
@@ -199,7 +199,7 @@ fn realtime_packet_response_uses_system_ticks_like_float_out_boy() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         app_data,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -224,14 +224,14 @@ fn all_data_response_retains_last_beep_reason_like_upstream_fix() {
     ];
     let (handled_first, first) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(0),
         &request,
     );
     assert!(handled_first);
     let (handled_second, second) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(0),
         &request,
     );
@@ -258,7 +258,7 @@ fn all_data_fault_response_preserves_pending_beep_reason_like_refloat() {
     let healthy = FirmwareTest::new();
     let (handled, response) = send_app_data_reply(
         &mut state,
-        &healthy.telemetry(),
+        healthy.telemetry(),
         SystemInstant::from_ticks(0),
         &request,
     );
@@ -280,7 +280,7 @@ fn dropping_an_all_data_reply_retains_the_last_beep_reason() {
 
     let (handled, response) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(0),
         &request,
     );
@@ -305,7 +305,7 @@ fn malformed_all_data_request_preserves_pending_beep_reason_like_refloat() {
 
     let (handled, response) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(0),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -324,10 +324,10 @@ fn realtime_packet_reports_live_firmware_fault_alert_like_float_out_boy() {
         .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut local = super::super::MainLoopLocalState::default();
-    state.refresh_runtime_state(&mut local, &firmware.telemetry(), &firmware.imu(), now);
+    state.refresh_runtime_state(&mut local, firmware.telemetry(), &firmware.imu(), now);
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -350,7 +350,7 @@ fn alerts_list_command_returns_source_header_when_empty() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(0),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -369,10 +369,10 @@ fn alerts_list_command_returns_firmware_fault_name_and_record() {
         .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut local = super::super::MainLoopLocalState::default();
-    state.refresh_runtime_state(&mut local, &firmware.telemetry(), &firmware.imu(), now);
+    state.refresh_runtime_state(&mut local, firmware.telemetry(), &firmware.imu(), now);
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -397,7 +397,7 @@ fn alerts_list_uses_each_historical_fault_code_for_its_name() {
         .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverVoltage));
     state.refresh_runtime_state(
         &mut local,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(1),
     );
@@ -405,13 +405,13 @@ fn alerts_list_uses_each_historical_fault_code_for_its_name() {
         firmware.with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     state.refresh_runtime_state(
         &mut local,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(2),
     );
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(2),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -439,7 +439,7 @@ fn alerts_control_clears_the_persistent_fatal_without_hiding_the_live_fault() {
         .with_firmware_fault(FirmwareFault::Active(FirmwareFaultId::OverTemperatureFet));
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let mut local = super::super::MainLoopLocalState::default();
-    state.refresh_runtime_state(&mut local, &firmware.telemetry(), &firmware.imu(), now);
+    state.refresh_runtime_state(&mut local, firmware.telemetry(), &firmware.imu(), now);
 
     assert!(send(
         &mut state,
@@ -454,7 +454,7 @@ fn alerts_control_clears_the_persistent_fatal_without_hiding_the_live_fault() {
 
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         now,
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -474,7 +474,7 @@ fn metadata_packet_response_defaults_to_legacy_info_like_float_out_boy() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(0),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -492,7 +492,7 @@ fn metadata_packet_response_sends_realtime_ids_directly() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(0),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -524,7 +524,7 @@ fn alerts_list_command_encodes_imu_timeout_alert_without_fault_name() {
     );
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &FirmwareTest::new().telemetry(),
+        FirmwareTest::new().telemetry(),
         SystemInstant::from_ticks(75),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -550,7 +550,7 @@ fn alerts_list_since_zero_returns_records_past_signed_32bit_tick_halfway() {
     );
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &FirmwareTest::new().telemetry(),
+        FirmwareTest::new().telemetry(),
         SystemInstant::from_ticks(late_tick),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -577,7 +577,7 @@ fn realtime_data_internal_encodes_full_active_alert_mask_including_imu_timeout()
     );
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(10),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -612,14 +612,14 @@ fn all_data_encodes_unfiltered_motor_duty_raw() {
     let mut local = super::super::MainLoopLocalState::default();
     state.refresh_runtime_state(
         &mut local,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &imu,
         SystemInstant::from_ticks(10),
     );
 
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(10),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -638,7 +638,7 @@ fn info_v2_advertises_gnss_capability_when_gnss_has_updated() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let (handled, packet) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(42),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -654,7 +654,7 @@ fn info_v2_advertises_gnss_capability_when_gnss_has_updated() {
     firmware.set_gnss_available(false);
     let (handled_off, packet_off) = send_app_data_reply(
         &mut state,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         SystemInstant::from_ticks(42),
         &[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -681,7 +681,7 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
     let has_leds = |state: &mut FloatOutBoyPackageState| {
         let (handled, packet) = send_app_data_reply(
             state,
-            &firmware.telemetry(),
+            firmware.telemetry(),
             SystemInstant::from_ticks(42),
             &[
                 FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -708,7 +708,7 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
     let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(42));
     assert!(has_leds(&mut state));
-    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
     state.finish_internal_led_step(outcome);
     assert!(has_leds(&mut state));
 

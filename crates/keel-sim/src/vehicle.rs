@@ -7,6 +7,7 @@ use vesc_units::mechanics::{
 };
 
 use crate::terrain::TerrainProfile;
+use crate::{require_non_negative, require_positive};
 
 /// Standard gravitational acceleration (`m/s²`).
 pub const GRAVITY: Acceleration = Acceleration::from_meters_per_second_squared(9.81);
@@ -55,22 +56,6 @@ impl fmt::Display for VehicleError {
 }
 
 impl core::error::Error for VehicleError {}
-
-fn require_positive(value: f64, error: VehicleError) -> Result<(), VehicleError> {
-    if value.is_finite() && value > 0.0 {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
-
-fn require_non_negative(value: f64, error: VehicleError) -> Result<(), VehicleError> {
-    if value.is_finite() && value >= 0.0 {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
 
 /// Validated rigid-wheel and deck mechanical parameters.
 ///

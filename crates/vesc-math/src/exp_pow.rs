@@ -4,7 +4,6 @@ use super::{MAGIC_ROUND, floor};
 
 const LN2_HI: f32 = 0.693_115_23; // exact 12 mantissa bits
 const LN2_LO: f32 = 3.194_618_3e-5;
-const INV_LN2: f32 = core::f32::consts::LOG2_E;
 const EXP_LN2_HI: f32 = core::f32::consts::LN_2; // top 24 bits of ln(2)
 const EXP_LN2_LO: f32 = -1.904_654_2e-9;
 const INV_LN2_HI: f32 = core::f32::consts::LOG2_E; // top 24 bits of 1 / ln(2)
@@ -215,7 +214,7 @@ pub fn exp(x: f32) -> f32 {
     if x < -103.972_08 {
         return 0.0;
     }
-    let (kf, power) = magic_round_i32(x * INV_LN2);
+    let (kf, power) = magic_round_i32(x * INV_LN2_HI);
     let rem = (x - kf * LN2_HI) - kf * LN2_LO;
     scale_pow2(exp_taylor7(rem), power)
 }

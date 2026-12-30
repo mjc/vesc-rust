@@ -1,10 +1,20 @@
-//! Shared ASCII hexadecimal byte decoding for host client documents and profiles.
+//! Shared ASCII hexadecimal byte encoding and decoding for host client documents and profiles.
+
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HexDecodeError {
     NotAscii,
     OddLength,
     InvalidByte(String),
+}
+
+pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 pub(crate) fn decode_hex(input: &str) -> Result<Vec<u8>, HexDecodeError> {

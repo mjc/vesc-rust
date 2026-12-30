@@ -91,6 +91,12 @@ pub const unsafe fn __package_state_access<T: Send + 'static>(
 }
 
 pub use crate::firmware::__firmware_package_state_ptr;
+#[cfg(target_arch = "arm")]
+#[doc(hidden)]
+#[must_use]
+pub fn __vescpkg_current_program_address() -> u32 {
+    crate::runtime::current_program_address()
+}
 pub use crate::firmware::app_data_handler;
 pub use crate::firmware::{PackageAppDataCallback, PackageCustomConfigCallback};
 pub use crate::imu::{PackageImuReadCallback, imu_read_callback};

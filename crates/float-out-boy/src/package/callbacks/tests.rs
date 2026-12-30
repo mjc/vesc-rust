@@ -16,7 +16,7 @@ fn handle_packet(
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
     sent: &mut Vec<Vec<u8>>,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     packet: AppDataPacket<'_>,
 ) -> bool {
     let (handled, reply) =
@@ -101,7 +101,7 @@ fn recorder_responses_and_reserved_debug_are_rejected_without_state_access() {
     ] {
         let packet = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command.id()];
         let (handled, reply) = context.with_reply(|context, reply| {
-            super::dispatch_app_data(context, &firmware.telemetry(), reply, &packet, &mut || {
+            super::dispatch_app_data(context, firmware.telemetry(), reply, &packet, &mut || {
                 SystemInstant::from_ticks(0)
             })
         });
@@ -123,7 +123,7 @@ fn handler_rejects_empty_and_sends_valid_packets() {
         &mut state,
         app_data,
         &mut sent,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         empty_packet,
     ));
     assert!(sent.is_empty(), "unexpected packets: {sent:?}");
@@ -138,7 +138,7 @@ fn handler_rejects_empty_and_sends_valid_packets() {
         &mut state,
         app_data,
         &mut sent,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         packet,
     ));
     assert_eq!(sent.len(), 1);
@@ -166,7 +166,7 @@ fn app_data_callback_dispatches_legacy_realtime_data_like_float_out_boy() {
         &mut state,
         app_data,
         &mut sent,
-        &telemetry.telemetry(),
+        telemetry.telemetry(),
         AppDataPacket::from_bytes(&request),
     ));
     assert_eq!(sent.as_slice(), [expected.as_slice()]);
@@ -188,7 +188,7 @@ fn app_data_callback_rejects_malformed_legacy_realtime_data_requests() {
             &mut state,
             app_data,
             &mut sent,
-            &telemetry.telemetry(),
+            telemetry.telemetry(),
             AppDataPacket::from_bytes(request),
         ));
     }
@@ -413,7 +413,7 @@ fn tune_application_uses_one_state_phase() {
             &mut expected,
             SystemInstant::from_ticks(0),
             &mut sent,
-            &firmware.telemetry(),
+            firmware.telemetry(),
             AppDataPacket::from_bytes(packet),
         ));
     }
@@ -440,7 +440,7 @@ fn app_data_callback_encodes_alerts_list_in_single_state_phase() {
     let mut local = crate::package::state::MainLoopLocalState::for_state(&state);
     state.refresh_runtime_state(
         &mut local,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         &firmware.imu(),
         SystemInstant::from_ticks(42),
     );
@@ -454,7 +454,7 @@ fn app_data_callback_encodes_alerts_list_in_single_state_phase() {
         &mut expected_state,
         SystemInstant::from_ticks(0),
         &mut expected_sent,
-        &firmware.telemetry(),
+        firmware.telemetry(),
         AppDataPacket::from_bytes(&request),
     ));
     let expected = &expected_sent[0];
@@ -467,7 +467,7 @@ fn app_data_callback_encodes_alerts_list_in_single_state_phase() {
 fn assert_query_callback_cases(
     expected: &mut FloatOutBoyPackageState,
     actual: &mut FloatOutBoyPackageState,
-    telemetry: &impl vescpkg_rs::MotorTelemetry,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     cases: &[(&[u8], usize, bool)],
 ) {
     let mut context = TestCallbackContext::new(actual);
@@ -570,7 +570,7 @@ fn query_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
         ),
     ];
 
-    assert_query_callback_cases(&mut expected, &mut state, &firmware.telemetry(), &cases);
+    assert_query_callback_cases(&mut expected, &mut state, firmware.telemetry(), &cases);
     assert_eq!(state, expected);
 }
 
@@ -629,7 +629,7 @@ fn lcm_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
         ),
     ];
 
-    assert_query_callback_cases(&mut expected, &mut state, &firmware.telemetry(), &cases);
+    assert_query_callback_cases(&mut expected, &mut state, firmware.telemetry(), &cases);
     assert_eq!(state, expected);
 }
 
