@@ -1,6 +1,6 @@
 use super::{
-    acos, asin, atan, atan2, cos, exp, fast_atan2, floor, fmod, pow, round, sin, sin_cos, sqrt,
-    tan, tanh,
+    acos, asin, atan, atan2, cos, cos_bounded, exp, fast_atan2, floor, fmod, pow, round, sin,
+    sin_cos, sin_cos_bounded, sqrt, tan, tan_bounded, tanh,
 };
 use std::eprintln;
 
@@ -36,6 +36,69 @@ fn cosf_matches_host_libm_for_representative_angles() {
         1.75,
     ] {
         approx_eq(cos(value), libm::cosf(value));
+    }
+}
+
+#[test]
+fn bounded_trig_matches_full_trig_bit_for_bit_and_rejects_out_of_range() {
+    let limit = 16.0_f32 * core::f32::consts::PI;
+    for index in -16_000_i16..=16_000_i16 {
+        let x = (f32::from(index) / 16_000.0) * limit;
+        assert_eq!(cos_bounded(x).to_bits(), cos(x).to_bits(), "cos({x:?})");
+        let (sb, cb) = sin_cos_bounded(x);
+        let (s, c) = sin_cos(x);
+        assert_eq!(sb.to_bits(), s.to_bits(), "sin_cos.0({x:?})");
+        assert_eq!(cb.to_bits(), c.to_bits(), "sin_cos.1({x:?})");
+        assert_eq!(tan_bounded(x).to_bits(), tan(x).to_bits(), "tan({x:?})");
+    }
+    for boundary in [
+        -6_433.0_f32,
+        6_433.0,
+        -core::f32::consts::TAU,
+        -core::f32::consts::PI,
+        -core::f32::consts::FRAC_PI_2,
+        core::f32::consts::FRAC_PI_2,
+        core::f32::consts::PI,
+        core::f32::consts::TAU,
+    ] {
+        assert_eq!(
+            cos_bounded(boundary).to_bits(),
+            cos(boundary).to_bits(),
+            "cos({boundary:?})"
+        );
+        let (sb, cb) = sin_cos_bounded(boundary);
+        let (s, c) = sin_cos(boundary);
+        assert_eq!(sb.to_bits(), s.to_bits(), "sin_cos.0({boundary:?})");
+        assert_eq!(cb.to_bits(), c.to_bits(), "sin_cos.1({boundary:?})");
+        assert_eq!(
+            tan_bounded(boundary).to_bits(),
+            tan(boundary).to_bits(),
+            "tan({boundary:?})"
+        );
+    }
+    assert_eq!(cos_bounded(0.0).to_bits(), 1.0_f32.to_bits());
+    assert_eq!(cos_bounded(-0.0).to_bits(), 1.0_f32.to_bits());
+    assert_eq!(sin_cos_bounded(0.0).0.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(sin_cos_bounded(0.0).1.to_bits(), 1.0_f32.to_bits());
+    assert_eq!(sin_cos_bounded(-0.0).0.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(sin_cos_bounded(-0.0).1.to_bits(), 1.0_f32.to_bits());
+    assert_eq!(tan_bounded(0.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(tan_bounded(-0.0).to_bits(), (-0.0_f32).to_bits());
+    for invalid in [
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        6_433.5,
+        -6_433.5,
+        10_000.0,
+        -10_000.0,
+        f32::MAX,
+        -f32::MAX,
+    ] {
+        assert!(cos_bounded(invalid).is_nan(), "cos_bounded({invalid:?})");
+        let (s, c) = sin_cos_bounded(invalid);
+        assert!(s.is_nan() && c.is_nan(), "sin_cos_bounded({invalid:?})");
+        assert!(tan_bounded(invalid).is_nan(), "tan_bounded({invalid:?})");
     }
 }
 

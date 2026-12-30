@@ -3,7 +3,7 @@ use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use vescpkg_rs::Rpm;
 use vescpkg_rs::{Angle, AngularVelocity, ElectricalSpeed, PidScale};
 
-use vesc_math::sin_cos;
+use vesc_math::sin_cos_bounded;
 
 /// Project pitch and yaw gyro rates onto the board pitch axis using roll.
 #[inline]
@@ -13,7 +13,13 @@ pub(crate) fn pitch_rate(
     gyro_yaw: AngularVelocity,
 ) -> AngularVelocity {
     // C map: `imu_update` projects yaw through roll at `imu.c:46-51`.
-    let (sin, cos) = sin_cos(roll.as_radians());
+    let radians = roll.as_radians();
+    let bounded = if radians.abs() > 16.0 * core::f32::consts::PI {
+        vesc_math::fmod(radians, core::f32::consts::TAU)
+    } else {
+        radians
+    };
+    let (sin, cos) = sin_cos_bounded(bounded);
     gyro_pitch * (cos * cos) + gyro_yaw * (sin * cos)
 }
 

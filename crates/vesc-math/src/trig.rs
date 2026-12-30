@@ -23,14 +23,19 @@ const TWO_OVER_PI_WORDS: [u32; 6] = [
 const TOP_30_MASK: u32 = 0x3fff_ffff; // high 30 bits of a 62-bit Q2.60 word pair
 
 #[inline]
-fn reduce_pi_2(angle: f32) -> (u32, f32) {
-    if angle.abs() > TRIG_FAST_LIMIT {
-        return reduce_pi_2_payne_hanek(angle);
-    }
+fn reduce_pi_2_bounded(angle: f32) -> (u32, f32) {
     let shifted = angle * INV_PI_2 + MAGIC_ROUND;
     let qf = shifted - MAGIC_ROUND;
     let reduced = (((angle - qf * PI_2_1) - qf * PI_2_2) - qf * PI_2_3) - qf * PI_2_4;
     (shifted.to_bits() & 3, reduced)
+}
+
+#[inline]
+fn reduce_pi_2(angle: f32) -> (u32, f32) {
+    if angle.abs() > TRIG_FAST_LIMIT {
+        return reduce_pi_2_payne_hanek(angle);
+    }
+    reduce_pi_2_bounded(angle)
 }
 
 #[inline]
@@ -195,6 +200,39 @@ pub fn sin(x: f32) -> f32 {
     }
 }
 
+#[inline]
+fn cos_from_reduced(q: u32, r: f32) -> f32 {
+    match q {
+        0 => cos_core(r),
+        1 => -sin_core(r),
+        2 => -cos_core(r),
+        _ => sin_core(r),
+    }
+}
+
+#[inline]
+fn sin_cos_from_reduced(quadrant: u32, reduced: f32) -> (f32, f32) {
+    let sine = sin_core(reduced);
+    let cosine = cos_core(reduced);
+    match quadrant {
+        0 => (sine, cosine),
+        1 => (cosine, -sine),
+        2 => (-sine, -cosine),
+        _ => (-cosine, sine),
+    }
+}
+
+#[inline]
+fn tan_from_reduced(quadrant: u32, reduced: f32) -> f32 {
+    let sine = sin_core(reduced);
+    let cosine = cos_core(reduced);
+    if (quadrant & 1) == 0 {
+        sine / cosine
+    } else {
+        -cosine / sine
+    }
+}
+
 /// Computes cosine for a single-precision input without calling `libm`.
 #[must_use]
 pub fn cos(x: f32) -> f32 {
@@ -202,12 +240,19 @@ pub fn cos(x: f32) -> f32 {
         return f32::NAN;
     }
     let (q, r) = reduce_pi_2(x);
-    match q {
-        0 => cos_core(r),
-        1 => -sin_core(r),
-        2 => -cos_core(r),
-        _ => sin_core(r),
+    cos_from_reduced(q, r)
+}
+
+/// Computes cosine for `|x| <= 6_433.0` using only Cody-Waite reduction (no Payne-Hanek).
+///
+/// Returns `NaN` for non-finite inputs or `|x| > 6_433.0`.
+#[must_use]
+pub fn cos_bounded(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() > TRIG_FAST_LIMIT {
+        return f32::NAN;
     }
+    let (q, r) = reduce_pi_2_bounded(x);
+    cos_from_reduced(q, r)
 }
 
 /// Computes `(sin(x), cos(x))` with a single range reduction and without `libm`.
@@ -220,14 +265,22 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
         return (x, 1.0);
     }
     let (quadrant, reduced) = reduce_pi_2(x);
-    let sine = sin_core(reduced);
-    let cosine = cos_core(reduced);
-    match quadrant {
-        0 => (sine, cosine),
-        1 => (cosine, -sine),
-        2 => (-sine, -cosine),
-        _ => (-cosine, sine),
+    sin_cos_from_reduced(quadrant, reduced)
+}
+
+/// Computes `(sin(x), cos(x))` for `|x| <= 6_433.0` using only Cody-Waite reduction (no Payne-Hanek).
+///
+/// Returns `(NaN, NaN)` for non-finite inputs or `|x| > 6_433.0`.
+#[must_use]
+pub fn sin_cos_bounded(x: f32) -> (f32, f32) {
+    if !x.is_finite() || x.abs() > TRIG_FAST_LIMIT {
+        return (f32::NAN, f32::NAN);
     }
+    if x == 0.0 {
+        return (x, 1.0);
+    }
+    let (quadrant, reduced) = reduce_pi_2_bounded(x);
+    sin_cos_from_reduced(quadrant, reduced)
 }
 
 /// Computes tangent for a single-precision input without calling `libm`.
@@ -240,11 +293,20 @@ pub fn tan(x: f32) -> f32 {
         return x;
     }
     let (quadrant, reduced) = reduce_pi_2(x);
-    let sine = sin_core(reduced);
-    let cosine = cos_core(reduced);
-    if (quadrant & 1) == 0 {
-        sine / cosine
-    } else {
-        -cosine / sine
+    tan_from_reduced(quadrant, reduced)
+}
+
+/// Computes tangent for `|x| <= 6_433.0` using only Cody-Waite reduction (no Payne-Hanek).
+///
+/// Returns `NaN` for non-finite inputs or `|x| > 6_433.0`.
+#[must_use]
+pub fn tan_bounded(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() > TRIG_FAST_LIMIT {
+        return f32::NAN;
     }
+    if x == 0.0 {
+        return x;
+    }
+    let (quadrant, reduced) = reduce_pi_2_bounded(x);
+    tan_from_reduced(quadrant, reduced)
 }

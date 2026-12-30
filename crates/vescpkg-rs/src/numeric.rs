@@ -48,7 +48,7 @@ impl BiquadLowPass {
             self.0 = BiquadState::Bypassed;
             return;
         }
-        let k = vesc_math::tan(
+        let k = vesc_math::tan_bounded(
             (core::f32::consts::PI * ratio).min(core::f32::consts::FRAC_PI_2 - 1e-5),
         );
         let norm = 1.0 / (1.0 + k / quality + k * k);

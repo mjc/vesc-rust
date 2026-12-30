@@ -232,6 +232,35 @@ unsafe impl ZeroInit for AtomicI32 {}
 // SAFETY: All-zero bytes represent `0` for this atomic integer type.
 unsafe impl ZeroInit for AtomicIsize {}
 
+// SAFETY: `SystemInstant` is `#[repr(transparent)]` over `u32` and `Default`
+// returns `SystemInstant(0)` with no invariants or padding.
+unsafe impl ZeroInit for crate::SystemInstant {}
+// SAFETY: `VescSeconds` is `#[repr(transparent)]` over `f32` via
+// `scalar_unit!` and `Default` returns `VescSeconds(+0.0)` with no invariants
+// or padding.
+unsafe impl ZeroInit for crate::VescSeconds {}
+// SAFETY: `Rpm` is `#[repr(transparent)]` over `f32` via `scalar_unit!` and
+// `Default` returns `Rpm(+0.0)` with no invariants or padding.
+unsafe impl ZeroInit for crate::Rpm {}
+// SAFETY: `Angle` is `#[repr(transparent)]` over `f32` via `scalar_unit!` and
+// `Default` returns `Angle(+0.0)` with no invariants or padding.
+unsafe impl ZeroInit for crate::Angle {}
+// SAFETY: `Ratio` is `#[repr(transparent)]` over `f32` bounded to `0.0..=1.0`;
+// all-zero bytes represent `+0.0`, which is in bounds and equals
+// `Ratio::default()` with no padding.
+unsafe impl ZeroInit for crate::Ratio {}
+// SAFETY: `Current` is `#[repr(transparent)]` over `f32` via `scalar_unit!`
+// and `Default` returns `Current(+0.0)` with no invariants or padding.
+unsafe impl ZeroInit for crate::Current {}
+// SAFETY: `MotorCurrent` is `#[repr(transparent)]` over `Current` (`f32`) and
+// `Default` returns `MotorCurrent(Current(+0.0))` with no invariants or
+// padding.
+unsafe impl ZeroInit for crate::MotorCurrent {}
+// SAFETY: `BatteryVoltage` is `#[repr(transparent)]` over `Voltage` (`f32` via
+// `scalar_unit!`) and `Default` returns `BatteryVoltage(Voltage(+0.0))` with
+// no invariants or padding.
+unsafe impl ZeroInit for crate::BatteryVoltage {}
+
 /// Marker trait certifying that `T` is already validly initialized when its
 /// slot has been zero-filled, so [`crate::init_zeroed_in_place!`] can skip
 /// per-field initialization writes completely.
@@ -371,6 +400,62 @@ mod tests {
         );
         assert!(!pin_infallible(zeroed::<AtomicFlag>()).is_set());
         assert_eq!(pin_infallible(zeroed::<AtomicBitmask>()).bits(), 0);
+    }
+
+    #[test]
+    fn zeroed_unit_types_match_default() {
+        let instant = *pin_infallible(zeroed::<crate::SystemInstant>());
+        assert_eq!(instant, crate::SystemInstant::default());
+        assert_eq!(instant.as_ticks(), 0);
+
+        let seconds = *pin_infallible(zeroed::<crate::VescSeconds>());
+        assert_eq!(
+            seconds.as_seconds().to_bits(),
+            crate::VescSeconds::default().as_seconds().to_bits()
+        );
+        assert_eq!(seconds.as_seconds().to_bits(), 0);
+
+        let rpm = *pin_infallible(zeroed::<crate::Rpm>());
+        assert_eq!(
+            rpm.as_revolutions_per_minute().to_bits(),
+            crate::Rpm::default().as_revolutions_per_minute().to_bits()
+        );
+        assert_eq!(rpm.as_revolutions_per_minute().to_bits(), 0);
+
+        let angle = *pin_infallible(zeroed::<crate::Angle>());
+        assert_eq!(
+            angle.as_degrees().to_bits(),
+            crate::Angle::default().as_degrees().to_bits()
+        );
+        assert_eq!(angle.as_degrees().to_bits(), 0);
+
+        let ratio = *pin_infallible(zeroed::<crate::Ratio>());
+        assert_eq!(
+            ratio.as_ratio().to_bits(),
+            crate::Ratio::default().as_ratio().to_bits()
+        );
+        assert_eq!(ratio.as_ratio().to_bits(), 0);
+
+        let current = *pin_infallible(zeroed::<crate::Current>());
+        assert_eq!(
+            current.as_amps().to_bits(),
+            crate::Current::default().as_amps().to_bits()
+        );
+        assert_eq!(current.as_amps().to_bits(), 0);
+
+        let motor_current = *pin_infallible(zeroed::<crate::MotorCurrent>());
+        assert_eq!(
+            motor_current.as_amps().to_bits(),
+            crate::MotorCurrent::default().as_amps().to_bits()
+        );
+        assert_eq!(motor_current.as_amps().to_bits(), 0);
+
+        let battery_voltage = *pin_infallible(zeroed::<crate::BatteryVoltage>());
+        assert_eq!(
+            battery_voltage.as_volts().to_bits(),
+            crate::BatteryVoltage::default().as_volts().to_bits()
+        );
+        assert_eq!(battery_voltage.as_volts().to_bits(), 0);
     }
 
     std::thread_local! {
