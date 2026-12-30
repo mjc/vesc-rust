@@ -969,14 +969,6 @@ mod tests {
     use super::*;
     use crate::{DigitalOutputMode, DigitalPin};
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_test() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     #[test]
     fn timing_cycles_scale_accurately_across_cortex_m_clocks() {
         // STM32F405 @ 168 MHz
@@ -1031,8 +1023,7 @@ mod tests {
 
     #[test]
     fn bitbang_owns_pin_lease_writes_frames_and_releases_on_drop() {
-        let _guard = lock_test();
-        crate::gpio::reset_leases();
+        let _guard = crate::gpio::lock_and_reset_leases();
         reset_host_state();
         let effects = FirmwareEffects::new_for_test();
         let fw = effects.firmware();
@@ -1077,8 +1068,7 @@ mod tests {
 
     #[test]
     fn bitbang_retries_on_preemption_and_fails_when_exhausted() {
-        let _guard = lock_test();
-        crate::gpio::reset_leases();
+        let _guard = crate::gpio::lock_and_reset_leases();
         reset_host_state();
         let effects = FirmwareEffects::new_for_test();
         let fw = effects.firmware();
@@ -1126,8 +1116,7 @@ mod tests {
 
     #[test]
     fn bitbang_open_failure_releases_owned_pin_lease() {
-        let _guard = lock_test();
-        crate::gpio::reset_leases();
+        let _guard = crate::gpio::lock_and_reset_leases();
         reset_host_state();
         let effects = FirmwareEffects::new_for_test();
         let fw = effects.firmware();

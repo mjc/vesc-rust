@@ -144,6 +144,12 @@ pub unsafe fn io_get_st_pin(pin: VescPin, gpio: *mut *mut c_void, st_pin: *mut u
     let (Some(gpio), Some(st_pin)) = (unsafe { gpio.as_mut() }, unsafe { st_pin.as_mut() }) else {
         return false;
     };
+    if pin == VescPin::PPM {
+        // Many VESC boards route Servo/PPM to PB6, the default WS2812 DMA pad.
+        *gpio = core::ptr::without_provenance_mut(0x4002_0400);
+        *st_pin = 6;
+        return true;
+    }
     *gpio = core::ptr::addr_of!(STM32_GPIO).cast_mut().cast();
     *st_pin = pin.0;
     true

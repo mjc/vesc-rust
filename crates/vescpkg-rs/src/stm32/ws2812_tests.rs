@@ -355,13 +355,9 @@ fn dma_buffer_rolls_back_failed_setup_and_retains_storage_until_safe_teardown() 
     assert!(buffer.teardown(|| true));
 }
 
-static WS2812_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[test]
 fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
-    let _lock = WS2812_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
     // Rejects invalid pulse counts without consuming a lease.
@@ -428,9 +424,7 @@ fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
 
 #[test]
 fn ws2812_strip_paint_quiesce_and_restart_manage_pulse_buffer_safely() {
-    let _lock = WS2812_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
     let custom_c9 = OutputPin::Custom(
@@ -511,9 +505,7 @@ fn ws2812_strip_paint_quiesce_and_restart_manage_pulse_buffer_safely() {
 
 #[test]
 fn ws2812_strip_failed_setup_rolls_back_and_failed_close_allows_retry() {
-    let _lock = WS2812_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
     set_host_fail_setup(true);
@@ -553,9 +545,7 @@ fn ws2812_strip_failed_setup_rolls_back_and_failed_close_allows_retry() {
 
 #[test]
 fn ws2812_strip_drop_retains_buffer_and_lease_when_teardown_fails() {
-    let _lock = WS2812_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
     let custom_c9 = OutputPin::Custom(
@@ -588,4 +578,55 @@ fn ws2812_strip_drop_retains_buffer_and_lease_when_teardown_fails() {
     assert!(!strip.is_operational());
     drop(strip);
     assert_eq!(host_retained_buffer_count(), 0);
+}
+
+#[test]
+fn ws2812_strip_and_gpio_exclude_each_other_on_one_pad() {
+    use crate::{DigitalOutputMode, DigitalPin, FirmwareEffects, GpioError};
+
+    let _lock = crate::gpio::lock_and_reset_leases();
+    reset_host_state();
+    let effects = FirmwareEffects::new_for_test();
+    let claim_ppm = || {
+        effects
+            .firmware()
+            .gpio()
+            .into_digital_output(DigitalPin::PPM, DigitalOutputMode::Output)
+    };
+    let open_b6 = || Ws2812Strip::<16>::try_open(OutputPin::B6, OutputDrive::PushPull, 9);
+
+    // The host firmware routes PPM to PB6. A GPIO owner blocks DMA there.
+    let ppm = claim_ppm().expect("claim PPM");
+    assert_eq!(open_b6(), Err(Ws2812Error::PeripheralBusy));
+    assert_eq!(host_setup_count(), 0);
+
+    // The rejected open released TIM4, so its other pad still works.
+    let b7 = Ws2812Strip::<16>::try_open(OutputPin::B7, OutputDrive::PushPull, 9)
+        .expect("PB7 is a different pad");
+    drop(b7);
+
+    // The same holds for a bitbang strip, which owns its GPIO pin.
+    let bitbang = super::Ws2812Bitbang::try_open(ppm, &effects).expect("bitbang PPM");
+    assert_eq!(open_b6(), Err(Ws2812Error::PeripheralBusy));
+    drop(bitbang);
+
+    // DMA blocks GPIO until it closes.
+    let b6 = open_b6().expect("PB6 is free");
+    assert_eq!(claim_ppm().err(), Some(GpioError::Busy));
+    b6.close().expect("close PB6");
+    drop(claim_ppm().expect("close released PPM"));
+
+    // Failed setup releases the pad after a successful rollback.
+    set_host_fail_setup(true);
+    assert_eq!(open_b6(), Err(Ws2812Error::HardwareSetupFailed));
+    set_host_fail_setup(false);
+    drop(claim_ppm().expect("rollback released PPM"));
+
+    // If DMA may still be running, the pad stays claimed.
+    let b6 = open_b6().expect("reopen PB6");
+    set_host_fail_teardown(true);
+    drop(b6);
+    assert_eq!(claim_ppm().err(), Some(GpioError::Busy));
+    set_host_fail_teardown(false);
+    crate::gpio::clear_leases_for_test();
 }

@@ -16,6 +16,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 #[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::{AtomicU8, Ordering};
 
+use crate::GpioError;
+use crate::gpio::PadLease;
+
 #[path = "ws2812_bitbang.rs"]
 mod bitbang;
 pub use bitbang::{
@@ -130,7 +133,8 @@ pub enum Ws2812Error {
     /// Pulse count is below 2 (data + trailing reset), exceeds `MAX_PULSES`, or
     /// exceeds the STM32 DMA 16-bit transfer-count limit.
     InvalidPulseCount,
-    /// Another live or retained strip already owns this pin or its shared STM32 timer.
+    /// The pad or its STM32 timer is already in use: by another strip, or by a
+    /// GPIO handle for a board pin that is wired to the same pad.
     PeripheralBusy,
     /// No active firmware package runtime is installed to track peripheral leases.
     RuntimeUnavailable,
@@ -457,6 +461,14 @@ fn peripheral_leases() -> Result<PeripheralLeases, Ws2812Error> {
     }
 }
 
+fn claim_pad_lease(pin: OutputPin) -> Result<PadLease, Ws2812Error> {
+    let hardware = CompactPinHardware::for_pin(pin);
+    PadLease::try_claim(hardware.gpio_base(), hardware.pad()).map_err(|error| match error {
+        GpioError::Unavailable => Ws2812Error::RuntimeUnavailable,
+        _ => Ws2812Error::PeripheralBusy,
+    })
+}
+
 fn claim_peripheral_lease(leases: PeripheralLeases, pin: OutputPin) -> Result<u8, Ws2812Error> {
     let mask = peripheral_lease_mask(pin);
     if leases.try_claim(mask) {
@@ -575,6 +587,8 @@ pub struct Ws2812Strip<const MAX_PULSES: usize> {
     state: StripState,
     lease_mask: u8,
     leases: PeripheralLeases,
+    /// Present until teardown succeeds.
+    pad_lease: Option<PadLease>,
 }
 
 impl<const MAX_PULSES: usize> core::fmt::Debug for Ws2812Strip<MAX_PULSES> {
@@ -617,6 +631,14 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         }
         let leases = peripheral_leases()?;
         let lease_mask = claim_peripheral_lease(leases, pin)?;
+        // Returning early drops `pad_lease`, which frees the pad.
+        let pad_lease = match claim_pad_lease(pin) {
+            Ok(pad_lease) => pad_lease,
+            Err(error) => {
+                release_peripheral_lease(leases, lease_mask);
+                return Err(error);
+            }
+        };
         let mut storage = super::DmaHalfWordStorage::<MAX_PULSES>::new();
         if !storage.prepare(pulse_count) {
             release_peripheral_lease(leases, lease_mask);
@@ -643,6 +665,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
                 release_peripheral_lease(leases, lease_mask);
             } else {
                 storage.retain();
+                pad_lease.retain();
                 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
                 host_mock::record_retained_buffer();
             }
@@ -655,6 +678,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
             state: StripState::Running,
             lease_mask,
             leases,
+            pad_lease: Some(pad_lease),
         })
     }
 
@@ -803,6 +827,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         }
         self.state = StripState::Closed;
         self.storage.release();
+        self.pad_lease = None;
         release_peripheral_lease(self.leases, self.lease_mask);
         true
     }
@@ -827,6 +852,9 @@ impl<const MAX_PULSES: usize> Drop for Ws2812Strip<MAX_PULSES> {
             // `self.lease_mask` claimed so no subsequent strip can alias the
             // stuck peripheral.
             self.storage.retain();
+            if let Some(pad_lease) = self.pad_lease.take() {
+                pad_lease.retain();
+            }
             #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
             host_mock::record_retained_buffer();
         }
@@ -1008,6 +1036,16 @@ impl CompactPinHardware {
         }
     }
 
+    /// Return the GPIO port's register base address.
+    const fn gpio_base(self) -> usize {
+        0x4002_0000 + (self.gpio_pin >> 4) as usize * 0x400
+    }
+
+    /// Return the pad number within its GPIO port.
+    const fn pad(self) -> u32 {
+        (self.gpio_pin & 0x0f) as u32
+    }
+
     const fn for_pin(pin: OutputPin) -> Self {
         match pin {
             OutputPin::B6 => Self::new(GpioPort::B, 6, TimerDma::TIM4_CH1),
@@ -1071,8 +1109,8 @@ impl PinHardware {
         let channel = (compact.timer.and_channel & 0x03) as u32;
         let channel_usize = channel as usize;
         Self {
-            gpio: 0x4002_0000 + (compact.gpio_pin >> 4) as usize * 0x400,
-            gpio_pin: (compact.gpio_pin & 0x0f) as u32,
+            gpio: compact.gpio_base(),
+            gpio_pin: compact.pad(),
             timer: if is_tim4 { 0x4000_0800 } else { 0x4000_0400 },
             timer_ccr: TIM_CCR1 + channel_usize * 4,
             timer_ccmr: if channel >= 2 { TIM_CCMR2 } else { TIM_CCMR1 },
