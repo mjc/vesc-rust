@@ -1,12 +1,13 @@
 use core::cell::Cell;
 
 use super::{
-    CustomOutputPin, DMA1_BASE, GpioPort, ONE_PULSE, OutputDrive, OutputPin,
-    PAL_MODE_ALTERNATE_2_MID_SPEED, PAL_OPEN_DRAIN, PinHardware, RESET_PULSE, TIM_CCR1, TIM_CCR2,
-    TIM_CCR4, TimerChannel, Ws2812DmaBuffer, Ws2812Error, Ws2812Strip, ZERO_PULSE, encode_byte,
-    host_last_setup, host_quiesce_count, host_restart_count, host_retained_buffer_count,
-    host_setup_count, host_teardown_count, output_mode, reset_host_state, set_host_fail_quiesce,
-    set_host_fail_restart, set_host_fail_setup, set_host_fail_teardown,
+    ColorOrder, CustomOutputPin, DMA1_BASE, GpioPort, ONE_PULSE, OutputDrive, OutputPin,
+    PAL_MODE_ALTERNATE_2_MID_SPEED, PAL_OPEN_DRAIN, PinHardware, Pixel, RESET_PULSE, Rgb, Rgbw,
+    TIM_CCR1, TIM_CCR2, TIM_CCR4, TimerChannel, Ws2812DmaBuffer, Ws2812Error, Ws2812Strip,
+    ZERO_PULSE, encode_byte, host_last_setup, host_quiesce_count, host_restart_count,
+    host_retained_buffer_count, host_setup_count, host_teardown_count, output_mode,
+    pulses_for_leds, reset_host_state, set_host_fail_quiesce, set_host_fail_restart,
+    set_host_fail_setup, set_host_fail_teardown,
 };
 
 #[test]
@@ -629,4 +630,128 @@ fn ws2812_strip_and_gpio_exclude_each_other_on_one_pad() {
     assert_eq!(claim_ppm().err(), Some(GpioError::Busy));
     set_host_fail_teardown(false);
     crate::gpio::clear_leases_for_test();
+}
+
+#[test]
+fn pixel_types_encode_wire_bytes_scale_and_compute_const_pulse_counts() {
+    const RGB_10_PULSES: usize = pulses_for_leds::<Rgb>(10);
+    const RGBW_4_PULSES: usize = pulses_for_leds::<Rgbw>(4);
+    const SAT_RGB_PULSES: usize = pulses_for_leds::<Rgb>(usize::MAX);
+    const SAT_RGBW_PULSES: usize = pulses_for_leds::<Rgbw>(usize::MAX / 8);
+
+    assert_eq!(Rgb::CHANNELS, 3);
+    assert_eq!(Rgbw::CHANNELS, 4);
+    assert_eq!(RGB_10_PULSES, 241);
+    assert_eq!(RGBW_4_PULSES, 129);
+    assert_eq!(pulses_for_leds::<Rgb>(0), 1);
+    assert_eq!(SAT_RGB_PULSES, usize::MAX);
+    assert_eq!(SAT_RGBW_PULSES, usize::MAX);
+
+    assert_eq!(Rgb::default(), Rgb::OFF);
+    assert_eq!(Rgb::RED, Rgb::new(255, 0, 0));
+    assert_eq!(Rgb::GREEN, Rgb::new(0, 255, 0));
+    assert_eq!(Rgb::BLUE, Rgb::new(0, 0, 255));
+    assert_eq!(Rgb::WHITE, Rgb::new(255, 255, 255));
+    assert_eq!(Rgbw::default(), Rgbw::OFF);
+
+    let rgb = Rgb::new(0x12, 0x34, 0x56);
+    assert_eq!(ColorOrder::default(), ColorOrder::Grb);
+    assert_eq!(rgb.to_wire(ColorOrder::Grb), [0x34, 0x12, 0x56]);
+    assert_eq!(rgb.to_wire(ColorOrder::Rgb), [0x12, 0x34, 0x56]);
+
+    let rgbw = Rgbw::new(0x12, 0x34, 0x56, 0x78);
+    assert_eq!(rgbw.to_wire(ColorOrder::Grb), [0x34, 0x12, 0x56, 0x78]);
+    assert_eq!(rgbw.to_wire(ColorOrder::Rgb), [0x12, 0x34, 0x56, 0x78]);
+
+    let sample_rgb = Rgb::new(200, 100, 50);
+    assert_eq!(sample_rgb.scaled(0), Rgb::OFF);
+    assert_eq!(sample_rgb.scaled(255), sample_rgb);
+    assert_eq!(
+        sample_rgb.scaled(128),
+        Rgb::new(
+            vesc_math::scale_u8(200, 128),
+            vesc_math::scale_u8(100, 128),
+            vesc_math::scale_u8(50, 128),
+        )
+    );
+
+    let sample_rgbw = Rgbw::new(200, 100, 50, 255);
+    assert_eq!(sample_rgbw.scaled(0), Rgbw::OFF);
+    assert_eq!(sample_rgbw.scaled(255), sample_rgbw);
+    assert_eq!(
+        sample_rgbw.scaled(128),
+        Rgbw::new(
+            vesc_math::scale_u8(200, 128),
+            vesc_math::scale_u8(100, 128),
+            vesc_math::scale_u8(50, 128),
+            vesc_math::scale_u8(255, 128),
+        )
+    );
+}
+
+#[test]
+fn ws2812_strip_write_encodes_pixels_clears_tail_and_rejects_overflow_before_quiesce() {
+    type ThreeRgb = Ws2812Strip<{ pulses_for_leds::<Rgb>(3) }>;
+
+    let _lock = crate::gpio::lock_and_reset_leases();
+    reset_host_state();
+
+    let mut strip = ThreeRgb::try_open_full(OutputPin::B6, OutputDrive::PushPull)
+        .expect("open full 3-LED strip");
+    assert_eq!(strip.pulse_count(), pulses_for_leds::<Rgb>(3));
+    assert_eq!(strip.color_order(), ColorOrder::Grb);
+
+    let all_pixels = [
+        Rgb::new(0x11, 0x22, 0x33),
+        Rgb::RED,
+        Rgb::new(0x44, 0x55, 0x66),
+    ];
+    strip.write(&all_pixels).expect("write full frame");
+    let mut expected = [ZERO_PULSE; pulses_for_leds::<Rgb>(3)];
+    let mut idx = 0;
+    for byte in [0x22, 0x11, 0x33, 0x00, 0xff, 0x00, 0x55, 0x44, 0x66] {
+        expected[idx..idx + 8].copy_from_slice(&encode_byte(byte));
+        idx += 8;
+    }
+    expected[idx] = RESET_PULSE;
+    assert_eq!(strip.pulses_for_test(), &expected);
+
+    // Shorter write turns trailing LEDs off.
+    strip.write(&[Rgb::GREEN]).expect("write single pixel");
+    let mut shorter = [ZERO_PULSE; pulses_for_leds::<Rgb>(3)];
+    shorter[0..8].copy_from_slice(&encode_byte(0xff));
+    shorter[72] = RESET_PULSE;
+    assert_eq!(strip.pulses_for_test(), &shorter);
+
+    let quiesces = host_quiesce_count();
+    let restarts = host_restart_count();
+    assert_eq!(
+        strip.write(&[Rgb::RED, Rgb::GREEN, Rgb::BLUE, Rgb::WHITE]),
+        Err(Ws2812Error::TooManyPixels)
+    );
+    assert!(strip.is_operational());
+    assert_eq!(host_quiesce_count(), quiesces);
+    assert_eq!(host_restart_count(), restarts);
+    assert_eq!(strip.pulses_for_test(), &shorter);
+
+    // Non-default color order and RGBW (2 RGBW LEDs = 64 pulses <= 72 data pulses).
+    let mut strip = strip.with_color_order(ColorOrder::Rgb);
+    assert_eq!(strip.color_order(), ColorOrder::Rgb);
+    strip
+        .write(&[Rgbw::new(0x01, 0x02, 0x03, 0x04)])
+        .expect("write one RGBW pixel");
+    let mut rgbw_expected = [ZERO_PULSE; pulses_for_leds::<Rgb>(3)];
+    for (i, byte) in [0x01_u8, 0x02, 0x03, 0x04].into_iter().enumerate() {
+        rgbw_expected[i * 8..(i + 1) * 8].copy_from_slice(&encode_byte(byte));
+    }
+    rgbw_expected[72] = RESET_PULSE;
+    assert_eq!(strip.pulses_for_test(), &rgbw_expected);
+    assert_eq!(
+        strip.write(&[Rgbw::OFF; 3]),
+        Err(Ws2812Error::TooManyPixels)
+    );
+    assert!(strip.is_operational());
+    assert_eq!(strip.pulses_for_test(), &rgbw_expected);
+
+    strip.close().expect("close strip");
 }

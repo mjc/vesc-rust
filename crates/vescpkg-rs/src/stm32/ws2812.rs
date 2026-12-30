@@ -21,6 +21,8 @@ use crate::gpio::PadLease;
 
 #[path = "ws2812_bitbang.rs"]
 mod bitbang;
+#[path = "ws2812_pixel.rs"]
+mod pixel;
 pub use bitbang::{
     DEFAULT_MAX_RETRIES as BITBANG_DEFAULT_MAX_RETRIES, Ws2812Bitbang, Ws2812BitbangError,
     Ws2812BitbangTiming,
@@ -35,6 +37,7 @@ pub(crate) use bitbang::{
     set_host_fail_pin_resolve as set_host_bitbang_fail_pin_resolve,
     set_host_preempt_failures as set_host_bitbang_preempt_failures,
 };
+pub use pixel::{ColorOrder, Pixel, Rgb, Rgbw, pulses_for_leds};
 
 /// Supported STM32F4 WS2812 output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +153,8 @@ pub enum Ws2812Error {
     EncodeFailed,
     /// STM32 DMA restart failed after updating pulses.
     RestartFailed,
+    /// Pixel slice requires more pulses than the strip buffer holds.
+    TooManyPixels,
 }
 
 impl_error!(Ws2812Error {
@@ -162,6 +167,7 @@ impl_error!(Ws2812Error {
     QuiesceFailed => "STM32 WS2812 DMA quiesce failed",
     EncodeFailed => "WS2812 pulse encoder rejected the frame",
     RestartFailed => "STM32 WS2812 DMA restart failed",
+    TooManyPixels => "pixel slice exceeds the strip buffer capacity",
 });
 
 /// WS2812 timer compare value encoding a `0` bit at 84 MHz / 105-cycle PWM.
@@ -583,6 +589,7 @@ enum StripState {
 pub struct Ws2812Strip<const MAX_PULSES: usize> {
     pin: OutputPin,
     drive: OutputDrive,
+    color_order: ColorOrder,
     storage: super::DmaHalfWordStorage<MAX_PULSES>,
     state: StripState,
     lease_mask: u8,
@@ -596,6 +603,7 @@ impl<const MAX_PULSES: usize> core::fmt::Debug for Ws2812Strip<MAX_PULSES> {
         f.debug_struct("Ws2812Strip")
             .field("pin", &self.pin)
             .field("drive", &self.drive)
+            .field("color_order", &self.color_order)
             .field("state", &self.state)
             .field("pulse_count", &self.storage.len())
             .finish_non_exhaustive()
@@ -606,6 +614,7 @@ impl<const MAX_PULSES: usize> PartialEq for Ws2812Strip<MAX_PULSES> {
     fn eq(&self, other: &Self) -> bool {
         self.pin == other.pin
             && self.drive == other.drive
+            && self.color_order == other.color_order
             && self.state == other.state
             && self.storage == other.storage
     }
@@ -674,12 +683,34 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         Ok(Self {
             pin,
             drive,
+            color_order: ColorOrder::Grb,
             storage,
             state: StripState::Running,
             lease_mask,
             leases,
             pad_lease: Some(pad_lease),
         })
+    }
+
+    /// Open a strip using the full `MAX_PULSES` buffer capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ws2812Error`] under the same conditions as [`Self::try_open`].
+    pub fn try_open_full(pin: OutputPin, drive: OutputDrive) -> Result<Self, Ws2812Error> {
+        Self::try_open(pin, drive, MAX_PULSES)
+    }
+
+    /// Set the wire color order used by [`Self::write`].
+    pub fn with_color_order(mut self, order: ColorOrder) -> Self {
+        self.color_order = order;
+        self
+    }
+
+    /// Return the wire color order used by [`Self::write`].
+    #[must_use]
+    pub const fn color_order(&self) -> ColorOrder {
+        self.color_order
     }
 
     /// Return the leased STM32 output pin.
@@ -795,6 +826,45 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
             return Err(Ws2812Error::EncodeFailed);
         }
         self.restart()
+    }
+
+    /// Encode `pixels` from the start of the strip, turning any remaining LEDs off.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ws2812Error::TooManyPixels`] if `pixels` exceeds the strip buffer,
+    /// or any [`Ws2812Error`] returned by [`Self::paint`].
+    pub fn write<P: Pixel>(&mut self, pixels: &[P]) -> Result<(), Ws2812Error> {
+        match self.state {
+            StripState::Running | StripState::Quiesced => {}
+            StripState::Faulted | StripState::Closed => return Err(Ws2812Error::NotOperational),
+        }
+        let needed = pixels
+            .len()
+            .checked_mul(P::CHANNELS)
+            .and_then(|bytes| bytes.checked_mul(8));
+        let data_capacity = self.pulse_count().saturating_sub(1);
+        if needed.is_none_or(|count| count > data_capacity) {
+            return Err(Ws2812Error::TooManyPixels);
+        }
+        let order = self.color_order;
+        self.paint(|data| {
+            let mut out = data.iter_mut();
+            for &pixel in pixels {
+                for byte in pixel.to_wire(order) {
+                    for pulse in encode_byte(byte) {
+                        let Some(slot) = out.next() else {
+                            return false;
+                        };
+                        *slot = pulse;
+                    }
+                }
+            }
+            for slot in out {
+                *slot = ZERO_PULSE;
+            }
+            true
+        })
     }
 
     /// Tear down the WS2812 peripheral, releasing the DMA buffer and peripheral

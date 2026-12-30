@@ -41,7 +41,7 @@ use crate::{
     OwnedDigitalOutputPin,
 };
 
-use super::OutputDrive;
+use super::{ColorOrder, OutputDrive, Pixel};
 
 /// Default number of frame retries after a LOW-gap preemption abort.
 pub const DEFAULT_MAX_RETRIES: u8 = 3;
@@ -265,12 +265,16 @@ mod host_mock {
         RETRY_COUNT.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(super) fn record_frame(bytes: &[u8]) {
+    pub(super) fn record_frame(bytes: impl Iterator<Item = u8>) {
         FRAME_COUNT.fetch_add(1, Ordering::AcqRel);
-        LAST_FRAME_LEN.store(bytes.len(), Ordering::Release);
-        for (slot, byte) in LAST_FRAME_BYTES.iter().zip(bytes.iter().copied()) {
-            slot.store(byte, Ordering::Release);
+        let mut len = 0_usize;
+        for (index, byte) in bytes.enumerate() {
+            if let Some(slot) = LAST_FRAME_BYTES.get(index) {
+                slot.store(byte, Ordering::Release);
+            }
+            len = len.saturating_add(1);
         }
+        LAST_FRAME_LEN.store(len, Ordering::Release);
     }
 
     pub(super) fn copy_last_frame(dst: &mut [u8]) -> usize {
@@ -353,10 +357,50 @@ pub struct Ws2812Bitbang {
     set_mask: u32,
     #[cfg(target_arch = "arm")]
     reset_mask: u32,
+    color_order: ColorOrder,
     cycles_per_us: u32,
     timing: BitbangTimingCycles,
     max_retries: u8,
     last_frame_end: HighResInstant,
+}
+
+#[derive(Clone)]
+struct PixelBytes<'a, P: Pixel> {
+    pixels: core::slice::Iter<'a, P>,
+    order: ColorOrder,
+    current: Option<P::Wire>,
+    index: usize,
+}
+
+impl<'a, P: Pixel> PixelBytes<'a, P> {
+    fn new(pixels: &'a [P], order: ColorOrder) -> Self {
+        Self {
+            pixels: pixels.iter(),
+            order,
+            current: None,
+            index: 0,
+        }
+    }
+}
+
+impl<P: Pixel> Iterator for PixelBytes<'_, P> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        loop {
+            if let Some(&byte) = self
+                .current
+                .as_ref()
+                .and_then(|wire| wire.as_ref().get(self.index))
+            {
+                self.index = self.index.saturating_add(1);
+                return Some(byte);
+            }
+            let pixel = *self.pixels.next()?;
+            self.current = Some(pixel.to_wire(self.order));
+            self.index = 0;
+        }
+    }
 }
 
 // SAFETY: `Ws2812Bitbang` owns its underlying GPIO pin exclusively (`!Copy`,
@@ -367,6 +411,7 @@ unsafe impl Send for Ws2812Bitbang {}
 impl core::fmt::Debug for Ws2812Bitbang {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Ws2812Bitbang")
+            .field("color_order", &self.color_order)
             .field("cycles_per_us", &self.cycles_per_us)
             .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
@@ -446,6 +491,7 @@ impl Ws2812Bitbang {
             set_mask,
             #[cfg(target_arch = "arm")]
             reset_mask,
+            color_order: ColorOrder::Grb,
             cycles_per_us,
             timing: cycles,
             max_retries: DEFAULT_MAX_RETRIES,
@@ -517,11 +563,24 @@ impl Ws2812Bitbang {
             set_mask,
             #[cfg(target_arch = "arm")]
             reset_mask,
+            color_order: ColorOrder::Grb,
             cycles_per_us,
             timing: cycles,
             max_retries: DEFAULT_MAX_RETRIES,
             last_frame_end: current_high_res(clock),
         })
+    }
+
+    /// Set the wire color order used by [`Self::write`].
+    pub fn with_color_order(mut self, order: ColorOrder) -> Self {
+        self.color_order = order;
+        self
+    }
+
+    /// Return the wire color order used by [`Self::write`].
+    #[must_use]
+    pub const fn color_order(&self) -> ColorOrder {
+        self.color_order
     }
 
     /// Return the calibrated CPU clock rate in cycles per microsecond (MHz).
@@ -584,12 +643,35 @@ impl Ws2812Bitbang {
         if bytes.is_empty() {
             return Ok(());
         }
+        self.write_stream(&bytes.iter().copied(), io)
+    }
+
+    /// Stream `pixels` onto the pin using the configured color order without buffering the frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ws2812BitbangError::Preempted`] if every attempt was interrupted past `max_low_ns`.
+    pub fn write<P: Pixel>(
+        &mut self,
+        pixels: &[P],
+        io: &FirmwareEffects,
+    ) -> Result<(), Ws2812BitbangError> {
+        if pixels.is_empty() {
+            return Ok(());
+        }
+        self.write_stream(&PixelBytes::new(pixels, self.color_order), io)
+    }
+
+    fn write_stream<I>(&mut self, bytes: &I, io: &FirmwareEffects) -> Result<(), Ws2812BitbangError>
+    where
+        I: Iterator<Item = u8> + Clone,
+    {
         let clock = io.firmware().clock();
         self.wait_remaining_latch(clock);
 
         let attempts = usize::from(self.max_retries).saturating_add(1);
         for attempt in 0..attempts {
-            if self.transmit_frame_once(bytes) {
+            if self.transmit_frame_once(bytes.clone()) {
                 self.last_frame_end = current_high_res(clock);
                 return Ok(());
             }
@@ -666,7 +748,7 @@ impl Ws2812Bitbang {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn transmit_frame_once(&mut self, bytes: &[u8]) -> bool {
+    fn transmit_frame_once(&mut self, bytes: impl Iterator<Item = u8>) -> bool {
         #[cfg(target_arch = "arm")]
         {
             // SAFETY: `bsrr`, `set_mask`, and `reset_mask` belong to our
@@ -903,7 +985,7 @@ unsafe fn transmit_arm_per_bit(
     set_mask: u32,
     reset_mask: u32,
     timing: BitbangTimingCycles,
-    bytes: &[u8],
+    bytes: impl Iterator<Item = u8>,
 ) -> bool {
     // SAFETY: caller guarantees exclusive pin ownership on `bsrr`.
     unsafe { write_bsrr(bsrr, reset_mask) };
@@ -912,7 +994,7 @@ unsafe fn transmit_arm_per_bit(
     let mut prev_rise = 0_u32;
     let mut prev_fall = 0_u32;
 
-    for &byte in bytes {
+    for byte in bytes {
         let mut mask = 0x80_u8;
         while mask != 0 {
             let high_cycles = if byte & mask != 0 {
@@ -1147,5 +1229,70 @@ mod tests {
                 .into_digital_output(DigitalPin::PPM, DigitalOutputMode::Output)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn bitbang_write_streams_pixels_matches_write_bytes_and_retries_full_frame() {
+        use super::super::{Rgb, Rgbw};
+
+        let _guard = crate::gpio::lock_and_reset_leases();
+        reset_host_state();
+        let effects = FirmwareEffects::new_for_test();
+        let fw = effects.firmware();
+
+        let pin = fw
+            .gpio()
+            .into_digital_output(DigitalPin::HW_1, DigitalOutputMode::Output)
+            .expect("claim HW_1");
+        let mut strip = Ws2812Bitbang::try_open(pin, &effects).expect("open bitbang");
+        assert_eq!(strip.color_order(), ColorOrder::Grb);
+
+        // Empty slice is a no-op.
+        strip.write::<Rgb>(&[], &effects).expect("empty write");
+        assert_eq!(host_frame_count(), 0);
+
+        let pixels = [Rgb::new(0x11, 0x22, 0x33), Rgb::new(0x44, 0x55, 0x66)];
+        let grb_bytes = [0x22_u8, 0x11, 0x33, 0x55, 0x44, 0x66];
+        strip.write(&pixels, &effects).expect("write GRB pixels");
+        assert_eq!(host_frame_count(), 1);
+        let mut from_write = [0_u8; 6];
+        assert_eq!(host_copy_last_frame(&mut from_write), 6);
+        assert_eq!(from_write, grb_bytes);
+
+        strip
+            .write_bytes(&grb_bytes, &effects)
+            .expect("write raw GRB bytes");
+        let mut from_write_bytes = [0_u8; 6];
+        assert_eq!(host_copy_last_frame(&mut from_write_bytes), 6);
+        assert_eq!(from_write, from_write_bytes);
+
+        // Retry restarts from pixel 0 and sends the complete frame.
+        set_host_preempt_failures(1);
+        let retry_pixels = [Rgb::RED, Rgb::GREEN, Rgb::BLUE];
+        strip
+            .write(&retry_pixels, &effects)
+            .expect("retry sends full frame");
+        assert_eq!(host_retry_count(), 1);
+        let mut retried = [0_u8; 9];
+        assert_eq!(host_copy_last_frame(&mut retried), 9);
+        assert_eq!(retried, [0, 255, 0, 255, 0, 0, 0, 0, 255]);
+
+        // RGB order and RGBW (white byte always last).
+        let mut strip = strip.with_color_order(ColorOrder::Rgb);
+        assert_eq!(strip.color_order(), ColorOrder::Rgb);
+        let rgbw = [Rgbw::new(0x10, 0x20, 0x30, 0x40), Rgbw::OFF];
+        strip.write(&rgbw, &effects).expect("write RGBW pixels");
+        let mut captured_rgbw = [0_u8; 8];
+        assert_eq!(host_copy_last_frame(&mut captured_rgbw), 8);
+        assert_eq!(captured_rgbw, [0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0]);
+        assert_eq!(host_last_frame_len(), 8);
+
+        // Confirm iterator clones restart from byte 0 even after advancing.
+        let mut iter = PixelBytes::new(&pixels, ColorOrder::Grb);
+        assert_eq!(iter.next(), Some(0x22));
+        let fresh = PixelBytes::new(&pixels, ColorOrder::Grb);
+        let restarted = fresh.clone();
+        assert!(restarted.eq(grb_bytes));
+        assert_eq!(iter.next(), Some(0x11));
     }
 }
