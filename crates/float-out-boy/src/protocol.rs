@@ -32,7 +32,7 @@ pub use self::metadata::{
 pub use self::metadata::{
     encode_float_out_boy_info_response, encode_float_out_boy_realtime_data_ids_response,
 };
-pub use vescpkg_rs::protocol_buffer::{
+pub use vesc_protocol::buffer::{
     FixedBuffer as FloatOutBoyPacket, saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8,
     saturating_trunc_f32_to_u32, truncating_u64_to_u32,
 };

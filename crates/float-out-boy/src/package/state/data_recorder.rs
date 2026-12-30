@@ -131,7 +131,7 @@ fn encode_sample(snapshot: DataRecorderSampleSnapshot) -> [u8; SAMPLE_SIZE] {
         .iter_mut()
         .zip(FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS)
     {
-        *target = vescpkg_rs::protocol_buffer::float16_auto_bits(realtime_value(
+        *target = vesc_protocol::buffer::float16_auto_bits(realtime_value(
             &snapshot.all_data_payloads,
             item,
             snapshot.live_values,

@@ -85,6 +85,7 @@ mod package;
 mod protocol;
 #[cfg(test)]
 mod refloat;
+mod smooth_setpoint;
 
 /// VESC package entrypoint for Float Out Boy.
 pub struct FloatOutBoyPackage;

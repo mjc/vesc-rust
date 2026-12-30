@@ -37,7 +37,7 @@ fn handle_packet(
     maximum_move_speed: Speed,
     bytes: &[u8],
 ) -> bool {
-    vescpkg_rs::protocol_app_data::parse_app_data_command::<FloatOutBoyAppDataCommand>(
+    vesc_protocol::app_data::parse_app_data_command::<FloatOutBoyAppDataCommand>(
         bytes,
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
     )

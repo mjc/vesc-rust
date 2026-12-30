@@ -261,17 +261,6 @@ fn validate_voltage_defaults(fields: &[Field]) -> Result<(), String> {
     Ok(())
 }
 
-fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = !0_u32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0x82f6_3b78 & 0_u32.wrapping_sub(crc & 1));
-        }
-    }
-    !crc
-}
-
 fn xml(fields: &[Field]) -> String {
     let mut output = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ConfigParams>\n  <Params>\n    <config_name><longName>Configuration</longName><type>3</type><transmittable>0</transmittable><valString>KeelBalanceConfig</valString><maxLen>0</maxLen></config_name>\n    <hw_name><longName>Hardware</longName><type>3</type><transmittable>0</transmittable><valString>Keel Balance</valString></hw_name>\n",
@@ -388,7 +377,7 @@ fn rust_constants(fields: &[Field], input: &str) -> String {
     output.push_str(
         "#[expect(clippy::assert_is_empty, reason = \"assert_ne! is unavailable in const context\")]\nconst _: () = assert!(!VESC_TOOL_SIGNATURE_INPUT.is_empty());\n",
     );
-    let signature = format!("{:08x}", crc32c(input.as_bytes()));
+    let signature = format!("{:08x}", vesc_protocol::crc32c(input.as_bytes()));
     let (high, low) = signature.split_at(4);
     let _ = writeln!(
         output,

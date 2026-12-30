@@ -4,7 +4,6 @@ use super::{
     BtlePackageInstallTransport, PackageInstallError, malformed_reply, read_i16_be, read_i32_be,
     read_u8, read_u32_be, take_array,
 };
-use crate::loopback::LoopbackTarget;
 use std::{
     error::Error,
     fs::File,
@@ -14,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vesc_protocol::comm::{COMM_GET_IMU_DATA as IMU, COMM_GET_VALUES_SETUP_SELECTIVE};
+use vescpkg_client::DeviceTarget;
 
 // RPY, acceleration, gyro and quaternion. Exclude magnetometer.
 const IMU_MASK: u16 = 0xf1ff;
@@ -294,7 +294,7 @@ fn record_monitor(
 }
 
 pub(crate) fn monitor(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     options: &MonitorOptions,
 ) -> Result<u64, Box<dyn Error>> {
     let file = options
@@ -332,7 +332,7 @@ pub(crate) fn monitor(
 }
 
 pub(crate) fn log(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     path: &Path,
     samples: NonZeroU16,
 ) -> Result<(), Box<dyn Error>> {

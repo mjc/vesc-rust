@@ -29,11 +29,12 @@ use super::{
     parse_simple_ack, parse_write_ack, patch_firmware_imu_settings, retry_unless_fatal,
     spinner_style, upload_chunk_size,
 };
-use crate::loopback::{LoopbackTarget, LoopbackTransportError};
+use vescpkg_client::DeviceTarget;
+
 use crate::package_install::{PackageInstallError, PackageInstallTransport};
 
 type ReconnectSessionFn =
-    dyn Fn(&LoopbackTarget, &mut dyn FnMut(&str)) -> Result<VescSession, VescClientError>;
+    dyn Fn(&DeviceTarget, &mut dyn FnMut(&str)) -> Result<VescSession, VescClientError>;
 
 #[derive(Clone)]
 struct PeripheralReconnect(Rc<ReconnectSessionFn>);
@@ -48,7 +49,7 @@ impl PeripheralReconnect {
 
     fn open(
         &self,
-        target: &LoopbackTarget,
+        target: &DeviceTarget,
         on_stage: &mut dyn FnMut(&str),
     ) -> Result<VescSession, VescClientError> {
         (self.0)(target, on_stage)
@@ -65,7 +66,7 @@ impl std::fmt::Debug for PeripheralReconnect {
 #[derive(Debug)]
 pub struct BtlePackageInstallTransport {
     pub(super) session: RefCell<Option<VescSession>>,
-    pub(super) target: RefCell<Option<LoopbackTarget>>,
+    pub(super) target: RefCell<Option<DeviceTarget>>,
     connected_peripheral: RefCell<Option<PeripheralReconnect>>,
     progress: ProgressMode,
 }
@@ -161,7 +162,7 @@ impl BtlePackageInstallTransport {
     /// # Errors
     ///
     /// Returns an error when BLE discovery, connection, or firmware preflight fails.
-    pub fn open(&self, target: LoopbackTarget) -> Result<(), PackageInstallError> {
+    pub fn open(&self, target: DeviceTarget) -> Result<(), PackageInstallError> {
         self.close();
         self.with_spinner_stages("Connecting to VESC", |reporter| {
             self.open_session_with_reporter(target, None, reporter)
@@ -173,10 +174,7 @@ impl BtlePackageInstallTransport {
     /// # Errors
     ///
     /// Returns an error when discovery or connection fails.
-    pub fn open_without_preflight(
-        &self,
-        target: LoopbackTarget,
-    ) -> Result<(), PackageInstallError> {
+    pub fn open_without_preflight(&self, target: DeviceTarget) -> Result<(), PackageInstallError> {
         self.close();
         self.with_spinner_stages("Connecting to VESC", |reporter| {
             let session = self.open_raw_session(&target, None, reporter)?;
@@ -464,16 +462,7 @@ impl BtlePackageInstallTransport {
         })
     }
 
-    pub(crate) fn with_loopback_session<R>(
-        &self,
-        f: impl FnOnce(&mut VescSession) -> Result<R, LoopbackTransportError>,
-    ) -> Result<R, LoopbackTransportError> {
-        self.with_runtime_session(
-            || LoopbackTransportError::Device("transport has not been opened".to_owned()),
-            f,
-        )
-    }
-
+    #[cfg(test)]
     pub(crate) fn with_runtime_session<R, E>(
         &self,
         missing: impl FnOnce() -> E,
@@ -486,7 +475,7 @@ impl BtlePackageInstallTransport {
 
     fn open_raw_session(
         &self,
-        target: &LoopbackTarget,
+        target: &DeviceTarget,
         reconnect: Option<&PeripheralReconnect>,
         reporter: &StageReporter<'_>,
     ) -> Result<VescSession, PackageInstallError> {
@@ -500,7 +489,7 @@ impl BtlePackageInstallTransport {
 
     fn open_session_with_reporter(
         &self,
-        target: LoopbackTarget,
+        target: DeviceTarget,
         reconnect: Option<&PeripheralReconnect>,
         reporter: &StageReporter<'_>,
     ) -> Result<(), PackageInstallError> {

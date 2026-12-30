@@ -8,14 +8,14 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-use crate::loopback::LoopbackTarget;
+use crate::package::Package;
 use crate::package_transport::BtlePackageInstallTransport;
 use flate2::read::ZlibDecoder;
+use vescpkg_client::DeviceTarget;
 
 const PACKAGE_ERASE_BYTES: usize = 16;
 const MAX_DECOMPRESSED_QML_BYTES: usize = 2 * 1024 * 1024;
 
-pub use crate::package::Package as VescPackage;
 pub use crate::package_format::PackageCompression;
 
 /// Steps emitted while installing or erasing a package over the firmware transport.
@@ -330,29 +330,8 @@ impl<'a, T: PackageInstallTransport> PackageInstallAttempt<'a, T> {
 /// # Errors
 ///
 /// Returns an error when the file cannot be read or is not a valid package.
-pub fn read_package_from_path(path: impl AsRef<Path>) -> Result<VescPackage, PackageInstallError> {
-    VescPackage::read(path).map_err(Into::into)
-}
-
-/// Decodes raw package bytes into an installable VESC package model.
-///
-/// # Errors
-///
-/// Returns an error when the bytes do not contain a valid package.
-pub fn decode_package(data: &[u8]) -> Result<VescPackage, PackageInstallError> {
-    VescPackage::from_bytes(data).map_err(Into::into)
-}
-
-/// Opens BLE, installs a package from disk, and closes the transport.
-///
-/// # Errors
-///
-/// Returns an error when package decoding, BLE setup, or installation fails.
-pub fn install_over_ble(
-    package_path: impl AsRef<Path>,
-    target: LoopbackTarget,
-) -> Result<PackageInstallReport, PackageInstallError> {
-    install_over_ble_with_options(package_path, target, PackageInstallOptions::default())
+pub fn read_package_from_path(path: impl AsRef<Path>) -> Result<Package, PackageInstallError> {
+    Package::read(path).map_err(Into::into)
 }
 
 /// Opens BLE, installs a package from disk using `options`, and closes the transport.
@@ -362,7 +341,7 @@ pub fn install_over_ble(
 /// Returns an error when package decoding, BLE setup, or installation fails.
 pub fn install_over_ble_with_options(
     package_path: impl AsRef<Path>,
-    target: LoopbackTarget,
+    target: DeviceTarget,
     options: PackageInstallOptions,
 ) -> Result<PackageInstallReport, PackageInstallError> {
     let package = read_package_from_path(package_path)?;
@@ -376,7 +355,7 @@ pub fn install_over_ble_with_options(
 
 /// Opens a preflighted BLE session and starts or stops the installed Lisp package.
 pub fn set_lisp_running_over_ble_with_options(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     running: bool,
     plain_progress: bool,
 ) -> Result<(), PackageInstallError> {
@@ -385,25 +364,13 @@ pub fn set_lisp_running_over_ble_with_options(
     })
 }
 
-/// Opens BLE, erases the installed package, and closes the transport.
-///
-/// # Errors
-///
-/// Returns an error when BLE setup or package erasure fails.
-pub fn erase_over_ble(
-    target: LoopbackTarget,
-    no_preflight: bool,
-) -> Result<PackageInstallReport, PackageInstallError> {
-    erase_over_ble_with_options(target, no_preflight, false)
-}
-
 /// Opens BLE, erases the installed package with explicit progress options, and closes the transport.
 ///
 /// # Errors
 ///
 /// Returns an error when BLE setup or package erasure fails.
 pub fn erase_over_ble_with_options(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     no_preflight: bool,
     plain_progress: bool,
 ) -> Result<PackageInstallReport, PackageInstallError> {
@@ -425,18 +392,6 @@ pub fn erase_over_ble_with_options(
     })
 }
 
-/// Installs a validated package using the same operation order as VESC Tool.
-///
-/// # Errors
-///
-/// Returns an error when validation or any transport operation fails.
-pub fn install_package<T: PackageInstallTransport>(
-    package: &VescPackage,
-    transport: &T,
-) -> Result<PackageInstallReport, PackageInstallError> {
-    install_package_with_options(package, transport, PackageInstallOptions::default())
-}
-
 /// Installs a validated package with explicit transfer options.
 ///
 /// # Errors
@@ -444,7 +399,7 @@ pub fn install_package<T: PackageInstallTransport>(
 /// Returns an error when validation, `--skip-qml` preconditions, or any transport
 /// operation fails.
 pub fn install_package_with_options<T: PackageInstallTransport>(
-    package: &VescPackage,
+    package: &Package,
     transport: &T,
     options: PackageInstallOptions,
 ) -> Result<PackageInstallReport, PackageInstallError> {
@@ -553,7 +508,7 @@ pub fn erase_package<T: PackageInstallTransport>(
         .finish("installed package".to_owned())
 }
 
-fn checked_package(package: &VescPackage) -> Result<&VescPackage, PackageInstallError> {
+fn checked_package(package: &Package) -> Result<&Package, PackageInstallError> {
     package.validate_for_install()?;
     Ok(package)
 }
@@ -620,7 +575,7 @@ enum OpenMode {
 }
 
 fn with_open_transport<R>(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     open_mode: OpenMode,
     plain_progress: bool,
     run: impl FnOnce(&BtlePackageInstallTransport) -> Result<R, PackageInstallError>,
@@ -659,9 +614,9 @@ fn step_error(step: impl AsRef<str>, error: PackageInstallError) -> PackageInsta
 #[cfg(test)]
 mod tests {
     use super::{
-        PackageCompression, PackageInstallAction, PackageInstallAttempt, PackageInstallError,
-        PackageInstallOptions, PackageInstallStep, PackageInstallTransport, decode_package,
-        erase_package, install_package, install_package_with_options,
+        Package, PackageCompression, PackageInstallAction, PackageInstallAttempt,
+        PackageInstallError, PackageInstallOptions, PackageInstallStep, PackageInstallTransport,
+        erase_package, install_package_with_options,
     };
     use flate2::{Compression, write::ZlibEncoder};
     use std::cell::{Cell, RefCell};
@@ -847,7 +802,7 @@ mod tests {
 
     #[test]
     fn decodes_a_compressed_vesc_package() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let qml = package.qml_app_ui.as_ref().expect("QML App UI");
 
         assert_eq!(package.name, "A minimal package");
@@ -858,22 +813,25 @@ mod tests {
 
     #[test]
     fn installer_runs_install_and_erase() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
 
-        install_package(&package, &transport).expect("install");
+        install_package_with_options(&package, &transport, PackageInstallOptions::default())
+            .expect("install");
         erase_package(&transport).expect("erase");
         assert_eq!(transport.steps.borrow().len(), 9);
     }
 
     #[test]
     fn installs_package_in_vesc_tool_order() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
         let qml = package.qml_app_ui.as_ref().expect("QML App UI");
         let qml = super::qml_compress(&qml.source, PackageCompression::default()).expect("qml");
 
-        let report = install_package(&package, &transport).expect("report");
+        let report =
+            install_package_with_options(&package, &transport, PackageInstallOptions::default())
+                .expect("report");
 
         // Source: third_party/vesc_tool/codeloader.cpp:982-1024
         // installVescPackage() runs QML erase/upload, Lisp erase/upload,
@@ -902,11 +860,13 @@ mod tests {
 
     #[test]
     fn install_rejects_a_missing_qml_app_after_reload() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
         transport.hide_qml_app();
 
-        let error = install_package(&package, &transport).expect_err("missing QML App UI");
+        let error =
+            install_package_with_options(&package, &transport, PackageInstallOptions::default())
+                .expect_err("missing QML App UI");
 
         assert!(
             error
@@ -917,11 +877,13 @@ mod tests {
 
     #[test]
     fn install_ignores_set_running_rejection_like_vesc_tool() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
         transport.reject_set_running_true();
 
-        let report = install_package(&package, &transport).expect("report");
+        let report =
+            install_package_with_options(&package, &transport, PackageInstallOptions::default())
+                .expect("report");
 
         // Source: third_party/vesc_tool/codeloader.cpp:1014-1016 and
         // third_party/vesc_tool/commands.cpp:2234-2240. VESC Tool sends
@@ -939,11 +901,13 @@ mod tests {
 
     #[test]
     fn install_reports_set_running_host_io_failures() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
         transport.fail_set_running_true_io();
 
-        let error = install_package(&package, &transport).expect_err("install should fail");
+        let error =
+            install_package_with_options(&package, &transport, PackageInstallOptions::default())
+                .expect_err("install should fail");
 
         assert!(matches!(error, PackageInstallError::Io(_)));
         assert!(error.to_string().contains("set Lisp running true"));
@@ -952,13 +916,15 @@ mod tests {
 
     #[test]
     fn install_reloads_after_lisp_erase_failure_like_vesc_tool() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
         transport.reject_erase_lisp();
         let qml = package.qml_app_ui.as_ref().expect("QML App UI");
         let qml = super::qml_compress(&qml.source, PackageCompression::default()).expect("qml");
 
-        let error = install_package(&package, &transport).expect_err("install should fail");
+        let error =
+            install_package_with_options(&package, &transport, PackageInstallOptions::default())
+                .expect_err("install should fail");
 
         assert!(error.to_string().contains(&format!(
             "erase Lisp {} bytes",
@@ -1031,7 +997,7 @@ mod tests {
 
     #[test]
     fn skips_qml_erase_and_upload_when_target_already_has_qml_app() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
         transport.qml_app_present.set(true);
 
@@ -1063,7 +1029,7 @@ mod tests {
 
     #[test]
     fn rejects_skip_qml_before_erasing_lisp_when_target_lacks_qml_app() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
 
         let error = install_package_with_options(
@@ -1093,7 +1059,7 @@ mod tests {
             "lispData",
             b"(load-native-lib \"src/package_lib.bin\")\n",
         );
-        let package = decode_package(&q_compress(&data)).expect("lisp-only package");
+        let package = Package::from_bytes(&q_compress(&data)).expect("lisp-only package");
         let transport = FakePackageInstallTransport::default();
         transport.qml_app_present.set(true);
 
@@ -1132,7 +1098,7 @@ mod tests {
             "lispData",
             b"(load-native-lib \"src/package_lib.bin\")\n",
         );
-        let package = decode_package(&q_compress(&data)).expect("lisp-only package");
+        let package = Package::from_bytes(&q_compress(&data)).expect("lisp-only package");
         let transport = FakePackageInstallTransport::default();
 
         let error = install_package_with_options(
@@ -1154,7 +1120,7 @@ mod tests {
 
     #[test]
     fn skip_qml_propagates_has_qml_app_errors_before_erasing_lisp() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
         transport.fail_has_qml_app();
 
@@ -1180,7 +1146,7 @@ mod tests {
 
     #[test]
     fn skip_qml_rejects_when_existing_qml_disappears_after_reload() {
-        let package = decode_package(&build_package_bytes()).expect("package");
+        let package = Package::from_bytes(&build_package_bytes()).expect("package");
         let transport = FakePackageInstallTransport::default();
         transport.qml_app_present.set(true);
         transport.hide_qml_on_reload();

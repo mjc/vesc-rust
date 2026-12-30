@@ -31,7 +31,7 @@ use crate::serial::{
     SERIAL_WRITE_TIMEOUT, SerialLink, open_serial_port_session, open_serial_stream_session,
     write_serial_packet,
 };
-use crate::target::LoopbackTarget;
+use crate::target::DeviceTarget;
 use crate::uart::{PacketDecoder, encode_packet};
 
 const PING_CAN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -256,15 +256,12 @@ impl SessionLink {
     }
 }
 
-/// Opens a VESC session for a typed [`crate::target::DeviceTarget`] or legacy [`LoopbackTarget`].
+/// Opens a VESC session for a [`DeviceTarget`].
 ///
 /// # Errors
 ///
 /// Returns [`VescClientError`] when discovery, connection, or BLE service setup fails.
-pub fn open_vesc_session<T>(target: T) -> Result<VescSession, VescClientError>
-where
-    T: Into<LoopbackTarget>,
-{
+pub fn open_vesc_session(target: &DeviceTarget) -> Result<VescSession, VescClientError> {
     open_vesc_session_with_status(target, None, &mut |_| {})
 }
 
@@ -272,29 +269,22 @@ where
 ///
 /// # Errors
 ///
-/// `target` accepts either a typed [`crate::target::DeviceTarget`] or a legacy
-/// [`LoopbackTarget`].
-///
 /// Returns [`VescClientError`] when discovery, connection, or BLE service setup fails.
-pub fn open_vesc_session_with_status<T>(
-    target: T,
+pub fn open_vesc_session_with_status(
+    target: &DeviceTarget,
     expected_peripheral_id: Option<&PeripheralId>,
     on_stage: &mut dyn FnMut(&str),
-) -> Result<VescSession, VescClientError>
-where
-    T: Into<LoopbackTarget>,
-{
-    let target = target.into();
+) -> Result<VescSession, VescClientError> {
     let session = if target.is_serial() {
         on_stage(&format!(
             "Opening serial port ({})",
             target.progress_label()
         ));
-        open_serial_port_session(&target)?
+        open_serial_port_session(target)?
     } else {
         let runtime = shared_ble_runtime()?;
         runtime.block_on(open_ble_session(
-            &target,
+            target,
             expected_peripheral_id,
             runtime.handle().clone(),
             on_stage,
@@ -778,16 +768,6 @@ impl VescSession {
                 "unexpected custom-config reply",
             )),
         }
-    }
-
-    /// Exchanges application data (`COMM_CUSTOM_APP_DATA`, 36) with the default timeout.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VescClientError`] if writing fails or no `COMM_CUSTOM_APP_DATA` reply arrives
-    /// before the deadline.
-    pub fn app_data_exchange(&mut self, payload: &[u8]) -> Result<Vec<u8>, VescClientError> {
-        self.app_data_exchange_with_timeout(payload, FW_VERSION_TIMEOUT)
     }
 
     /// Exchanges application data (`COMM_CUSTOM_APP_DATA`, 36) within `timeout`.

@@ -494,7 +494,7 @@ fn assert_f32_auto_be(bytes: &[u8], offset: usize, expected: f32) {
             bytes[offset + 2],
             bytes[offset + 3],
         ]),
-        vescpkg_rs::protocol_buffer::float32_auto_bits(expected),
+        vesc_protocol::buffer::float32_auto_bits(expected),
     );
 }
 

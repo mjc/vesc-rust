@@ -134,7 +134,7 @@ impl MotorControl {
             return;
         }
         // Refloat's integer divider clamps a sub-tick half-period to one tick.
-        let ticks = u16::try_from(vescpkg_rs::protocol_buffer::saturating_trunc_f32_to_u32(
+        let ticks = u16::try_from(vesc_protocol::buffer::saturating_trunc_f32_to_u32(
             half_period,
         ))
         .unwrap_or(u16::MAX);

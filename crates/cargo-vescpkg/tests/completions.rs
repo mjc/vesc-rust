@@ -40,7 +40,7 @@ fn short_completions_only_include_short_command_surface() {
             "short test command missing for {shell}: {stdout}"
         );
         assert!(
-            !stdout.contains("control-loop-deploy"),
+            !stdout.contains("package-install"),
             "long command leaked into {shell}: {stdout}"
         );
     }

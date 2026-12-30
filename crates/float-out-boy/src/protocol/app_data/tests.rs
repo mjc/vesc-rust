@@ -45,7 +45,7 @@ fn command_wire_ids_round_trip_and_parse_with_payload() {
         assert_eq!(Command::try_from(id), Ok(command));
         let packet = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, id, 0xa5, 0x5a];
         assert_eq!(
-            vescpkg_rs::protocol_app_data::parse_app_data_command::<Command>(
+            vesc_protocol::app_data::parse_app_data_command::<Command>(
                 &packet,
                 FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             ),
@@ -64,7 +64,7 @@ fn unknown_commands_and_truncated_headers_are_rejected() {
         &[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, 255][..],
     ] {
         assert_eq!(
-            vescpkg_rs::protocol_app_data::parse_app_data_command::<Command>(
+            vesc_protocol::app_data::parse_app_data_command::<Command>(
                 packet,
                 FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
             ),

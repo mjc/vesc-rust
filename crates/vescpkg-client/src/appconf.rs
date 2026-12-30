@@ -263,7 +263,16 @@ impl AppConfExportDocument {
         }
 
         let raw_hex_str = required_str(obj, "raw_hex")?;
-        let raw_bytes = decode_hex(raw_hex_str)?;
+        let raw_bytes = crate::hex::decode_hex(raw_hex_str).map_err(|err| match err {
+            crate::hex::HexDecodeError::NotAscii | crate::hex::HexDecodeError::OddLength => {
+                AppConfClientError::InvalidDocument(
+                    "`raw_hex` must be an even-length ASCII hex string".to_owned(),
+                )
+            }
+            crate::hex::HexDecodeError::InvalidByte(pair) => AppConfClientError::InvalidDocument(
+                format!("invalid hex byte `{pair}` in `raw_hex`"),
+            ),
+        })?;
         let image = AppConfImage::parse_for_schema(firmware_schema, &raw_bytes)?;
 
         let provenance = match obj.get("provenance") {
@@ -326,7 +335,16 @@ impl AppConfExportDocument {
                 expected_schema.signature()
             )));
         }
-        let raw_bytes = decode_hex(&self.raw_hex)?;
+        let raw_bytes = crate::hex::decode_hex(&self.raw_hex).map_err(|err| match err {
+            crate::hex::HexDecodeError::NotAscii | crate::hex::HexDecodeError::OddLength => {
+                AppConfClientError::InvalidDocument(
+                    "`raw_hex` must be an even-length ASCII hex string".to_owned(),
+                )
+            }
+            crate::hex::HexDecodeError::InvalidByte(pair) => AppConfClientError::InvalidDocument(
+                format!("invalid hex byte `{pair}` in `raw_hex`"),
+            ),
+        })?;
         AppConfImage::parse_for_schema(expected_schema, &raw_bytes)
             .map_err(AppConfClientError::Protocol)
     }
@@ -943,17 +961,4 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
-}
-
-fn decode_hex(input: &str) -> Result<Vec<u8>, AppConfClientError> {
-    crate::hex::decode_hex(input).map_err(|err| match err {
-        crate::hex::HexDecodeError::NotAscii | crate::hex::HexDecodeError::OddLength => {
-            AppConfClientError::InvalidDocument(
-                "`raw_hex` must be an even-length ASCII hex string".to_owned(),
-            )
-        }
-        crate::hex::HexDecodeError::InvalidByte(pair) => {
-            AppConfClientError::InvalidDocument(format!("invalid hex byte `{pair}` in `raw_hex`"))
-        }
-    })
 }

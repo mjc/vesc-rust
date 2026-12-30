@@ -139,41 +139,38 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         install_port
             .device
             .try_into_target()
-            .expect("valid install port")
-            .into_loopback_target(),
-        super::loopback::LoopbackTarget::serial_port("/dev/cu.usbmodem303")
+            .expect("valid install port"),
+        vescpkg_client::DeviceTarget::SerialPort("/dev/cu.usbmodem303".to_owned())
     );
 
-    let Command::Deploy(deploy_usb) = parse_args([
-        "cargo-vescpkg",
-        "deploy",
-        "-p",
-        "vesc-example-loopback",
-        "--usb",
-    ])
-    .expect("deploy with --usb") else {
+    let Command::Deploy(deploy_usb) =
+        parse_args(["cargo-vescpkg", "deploy", "-p", "keel", "--usb"]).expect("deploy with --usb")
+    else {
         panic!("expected Deploy");
     };
     assert_eq!(
         deploy_usb
             .device
             .try_into_target()
-            .expect("valid deploy USB")
-            .into_loopback_target(),
-        super::loopback::LoopbackTarget::usb()
+            .expect("valid deploy USB"),
+        vescpkg_client::DeviceTarget::Usb
     );
 
     for conflicting in [
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--usb",
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--device",
@@ -181,18 +178,46 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--address",
             "AA:BB",
         ],
-        vec!["cargo-vescpkg", "loopback", "--usb", "--device", "VESC"],
-        vec!["cargo-vescpkg", "loopback", "--usb", "--address", "AA:BB"],
-        vec!["cargo-vescpkg", "loopback", "--device", "VESC", "--usb"],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
+            "--usb",
+            "--device",
+            "VESC",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
+            "--usb",
+            "--address",
+            "AA:BB",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
+            "--device",
+            "VESC",
+            "--usb",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
             "--device",
             "VESC",
             "--port",
@@ -200,7 +225,9 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--address",
             "AA:BB",
             "--port",
@@ -215,29 +242,33 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         );
     }
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::serial_port(
-            "/dev/cu.usbmodem303"
+        super::format_target_summary(&vescpkg_client::DeviceTarget::SerialPort(
+            "/dev/cu.usbmodem303".to_owned()
         )),
         "port=/dev/cu.usbmodem303"
     );
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::usb()),
+        super::format_target_summary(&vescpkg_client::DeviceTarget::Usb),
         "transport=usb"
     );
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::named("Floatwheel PintV")),
+        super::format_target_summary(&vescpkg_client::DeviceTarget::Ble(
+            vescpkg_client::BleSelector::Name("Floatwheel PintV".to_owned())
+        )),
         "device=Floatwheel PintV"
     );
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::addressed(
-            "AA:BB:CC:DD:EE:FF"
+        super::format_target_summary(&vescpkg_client::DeviceTarget::Ble(
+            vescpkg_client::BleSelector::Address("AA:BB:CC:DD:EE:FF".to_owned())
         )),
         "address=AA:BB:CC:DD:EE:FF"
     );
     assert_eq!(
-        super::format_target_summary(&super::loopback::LoopbackTarget::named_and_addressed(
-            "Floatwheel PintV",
-            "AA:BB:CC:DD:EE:FF"
+        super::format_target_summary(&vescpkg_client::DeviceTarget::Ble(
+            vescpkg_client::BleSelector::NameAndAddress {
+                name: "Floatwheel PintV".to_owned(),
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+            }
         )),
         "device=Floatwheel PintV address=AA:BB:CC:DD:EE:FF"
     );

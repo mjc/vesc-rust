@@ -91,7 +91,7 @@ impl RecordingWindow {
         if !rate.is_finite() || rate < 1.0 || rate > f32::from(u16::MAX) {
             return Err(RecordingWindowError::InvalidSampleRate);
         }
-        let rate = crate::protocol_buffer::saturating_trunc_f32_to_u32(rate);
+        let rate = vesc_protocol::buffer::saturating_trunc_f32_to_u32(rate);
         if rate == 0 || rate > u32::from(u16::MAX) {
             return Err(RecordingWindowError::InvalidSampleRate);
         }
@@ -478,7 +478,7 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DecimatedRecordRing<S, REC
         if !rate.is_finite() || rate < 1.0 || rate > f32::from(u16::MAX) {
             return Err(RecordingWindowError::InvalidSampleRate);
         }
-        let rate = crate::protocol_buffer::saturating_trunc_f32_to_u32(rate);
+        let rate = vesc_protocol::buffer::saturating_trunc_f32_to_u32(rate);
         let sample_rate_hz = NonZeroU16::new(
             u16::try_from(rate).map_err(|_| RecordingWindowError::InvalidSampleRate)?,
         )
@@ -903,7 +903,7 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
             }
             DataRecorderReply::Data(offset) => {
                 let mut response =
-                    crate::protocol_buffer::FixedBuffer::<DATA_RESPONSE_CAPACITY>::new();
+                    vesc_protocol::buffer::FixedBuffer::<DATA_RESPONSE_CAPACITY>::new();
                 response.push(protocol.package_id);
                 response.push(protocol.data_command);
                 response.push_u32(offset);

@@ -692,13 +692,6 @@ pub(crate) fn package_watch_roots(
         .collect())
 }
 
-pub(crate) fn cargo_metadata_with_deps(
-    root: &Path,
-    manifest_path: Option<&Path>,
-) -> Result<Metadata, BuildError> {
-    run_cargo_metadata(root, manifest_path, false, None)
-}
-
 fn run_cargo_metadata(
     root: &Path,
     manifest_path: Option<&Path>,

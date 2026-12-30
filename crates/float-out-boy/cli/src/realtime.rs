@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use refloat_protocol::{Command, PACKAGE_ID};
 use vescpkg_client::{
-    AppDataExchangeError, AppDataReply, FirmwareVersionInfo, LoopbackTarget, VescSession,
+    AppDataExchangeError, AppDataReply, DeviceTarget, FirmwareVersionInfo, VescSession,
     open_vesc_session,
 };
 
@@ -74,17 +74,11 @@ impl Report {
 /// # Errors
 ///
 /// Returns an error for connection, protocol response, or disconnect failures.
-///
-/// `target` accepts a typed [`vescpkg_client::DeviceTarget`] or a legacy
-/// [`LoopbackTarget`].
-pub fn capture<T>(
-    target: T,
+pub fn capture(
+    target: &DeviceTarget,
     sample_count: usize,
     interval: Duration,
-) -> Result<Report, crate::FobError>
-where
-    T: Into<LoopbackTarget>,
-{
+) -> Result<Report, crate::FobError> {
     if sample_count == 0 {
         return Err(crate::FobError::invalid_input(
             "sample count must be greater than zero",

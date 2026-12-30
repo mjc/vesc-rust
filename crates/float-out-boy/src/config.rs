@@ -5,6 +5,7 @@
 use crate::balance::LoopConfig;
 pub(crate) use crate::package::motor_control::ParkingBrakeMode as FloatOutBoyParkingBrakeMode;
 use crate::protocol::FloatOutBoyFootpadAdcMapping;
+use crate::smooth_setpoint::SmoothSetpointConfig;
 use crate::{
     leds::{FloatOutBoyHardwareLedsConfig, FloatOutBoyLedMode},
     leds::{
@@ -22,9 +23,7 @@ use vescpkg_rs::{
     Ratio, Rpm, SampleRate, Speed, VescSeconds, Voltage,
 };
 use vescpkg_rs::{BmsTemperature, BmsThresholds, BmsThresholdsError};
-use vescpkg_rs::{
-    CustomConfigCursor, CustomConfigEditor, SmoothSetpointConfig, VescConfig, WireByte,
-};
+use vescpkg_rs::{CustomConfigCursor, CustomConfigEditor, VescConfig, WireByte};
 
 mod flywheel;
 mod handtest_safety;

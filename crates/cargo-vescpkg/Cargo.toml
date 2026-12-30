@@ -17,28 +17,26 @@ path = "src/bin/cargo-vesc.rs"
 required-features = ["cli"]
 
 [[test]]
-name = "hil_loopback"
-required-features = ["hil"]
-
-[[test]]
 name = "relocation_contract"
-required-features = ["cli"]
-
-[[test]]
-name = "package_release_build"
 required-features = ["cli"]
 
 [features]
 default = ["cli"]
 cli = [
+    "dep:cargo_metadata",
     "dep:clap",
     "dep:clap_complete",
     "dep:indicatif",
+    "dep:pulldown-cmark",
     "dep:same-file",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tempfile",
     "dep:vesc-protocol",
+    "dep:vescpkg-build-support",
     "dep:vescpkg-client",
+    "dep:zopfli",
 ]
-hil = ["cli"]
 
 # Intentionally diverges from `[workspace.lints]` until existing
 # `clippy::pedantic` warnings are cleared; keep shared Rust lints aligned.
@@ -47,20 +45,20 @@ missing_docs = "warn"
 unused_extern_crates = "deny"
 
 [dependencies]
-cargo_metadata.workspace = true
-serde = { version = "1", features = ["derive"] }
+cargo_metadata = { workspace = true, optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 clap = { version = "4.6.10", features = ["derive"], optional = true }
 clap_complete = { version = "4.6.12", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 indicatif = { version = "0.18", optional = true }
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"], optional = true }
 same-file = { version = "1", optional = true }
-serde_json = "1"
-tempfile = "3"
-vesc-protocol = { path = "../vesc-protocol", features = ["fmt", "ble-loopback", "audio-smoke", "control-loop"], optional = true }
-vescpkg-build-support = { path = "../vescpkg-build-support" }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+vesc-protocol = { path = "../vesc-protocol", features = ["fmt"], optional = true }
+vescpkg-build-support = { path = "../vescpkg-build-support", optional = true }
 vescpkg-client = { path = "../vescpkg-client", features = ["cli"], optional = true }
-zopfli = { version = "0.8.4", default-features = false, features = ["std", "zlib"] }
+zopfli = { version = "0.8.4", default-features = false, features = ["std", "zlib"], optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

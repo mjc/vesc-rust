@@ -106,12 +106,6 @@ impl Firmware {
         }
     }
 
-    /// Return typed PPM and UART controller inputs.
-    #[must_use]
-    pub fn input(&self) -> crate::ControllerInput {
-        crate::ControllerInput::new()
-    }
-
     /// Return the firmware IMU capability handle.
     #[must_use]
     pub fn imu(&self) -> crate::FirmwareImu {

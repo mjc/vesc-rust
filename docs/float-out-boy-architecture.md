@@ -144,7 +144,7 @@ before engagement checks can pass. Ready can also accept a remote move.
    Reversing direction can bring the target back toward zero.
 2. [Ride modifiers](../crates/float-out-boy/src/package/state/ride_modifiers.rs)
    combine the base target with remote, terrain, torque, brake and turn tilt.
-   Each [smooth setpoint](../crates/vescpkg-rs/src/numeric/smooth_setpoint_compat.rs)
+   Each [smooth setpoint](../crates/float-out-boy/src/smooth_setpoint.rs)
    tracks its value and direction. Engagement clears motion history and
    keeps the filter coefficients. Inverted riding freezes some modifiers.
 3. While Running, the IMU callback reads the targets and advances the

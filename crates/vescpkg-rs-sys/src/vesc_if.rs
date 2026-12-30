@@ -828,13 +828,6 @@ macro_rules! define_vesc_if_abi {
             pub const SOURCE_COMMIT: &str = c_vesc_if::HEADER_COMMIT;
             /// Workspace-relative path to the pinned ABI header.
             pub const SOURCE_HEADER: &str = c_vesc_if::HEADER_PATH;
-            /// Number of entries in the complete generated manifest.
-            #[deprecated(
-                since = "0.1.0",
-                note = "use FIELD_COUNT; the manifest contains every ABI entry"
-            )]
-            pub const USED_SLOT_COUNT: usize = Self::FIELD_COUNT;
-
             $(
                 #[doc = concat!("Slot for `", $slot_name, "`.")]
                 pub const $const_name: VescIfSlot = VescIfSlot::with_header_line(
@@ -844,12 +837,6 @@ macro_rules! define_vesc_if_abi {
                 );
             )+
 
-            /// Complete slot projection retained under the compatibility name.
-            #[deprecated(
-                since = "0.1.0",
-                note = "use ALL_SLOTS; this compatibility alias is not a subset"
-            )]
-            pub const USED_SLOTS: [VescIfSlot; Self::FIELD_COUNT] = Self::ALL_SLOTS;
         }
     };
 }

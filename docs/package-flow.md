@@ -56,9 +56,7 @@ git diff -- Cargo.toml Cargo.lock
 Review the pinned revision in both files and keep the lockfile with the
 project. Check [SDK compatibility](sdk-compatibility.md) before installing.
 
-Back in the SDK checkout, use `-p keel` to switch products. For a smaller example,
-try `-p vesc-example-control-loop-smoke`, `-p vesc-example-alloc-smoke` or
-`-p vesc-example-loopback`.
+Back in the SDK checkout, use `-p keel` or `-p float-out-boy` to select a package.
 
 ## How selection works
 
@@ -71,7 +69,7 @@ An explicit `-p` wins. For `build`, `check`, `audit` and `size`, you can omit
 it inside a package that declares `[package.metadata.vescpkg]`, or point
 `--manifest-path` at that package. From a virtual workspace root the CLI
 uses the sole declared VESC package or lists the candidates. Commands that
-can install a build (`deploy`, `control-loop-deploy` and `watch`) require `-p`.
+can install a build (`deploy` and `watch`) require `-p`.
 
 Each archive contains one binary or static library. If the package has
 several of these targets, choose a binary with `--bin NAME` or the static
@@ -106,10 +104,9 @@ reported. The stamp records the selected target, profile, features and
 digests of the ELF, flat payload and archive. Source and QML edits take
 effect on the next build. Use `size --build` for a fresh measurement. See [size reports](package-size.md) for symbol and archive comparisons.
 
-Run `cargo vesc build -p keel` for the Keel archive. Ordinary
-`cargo build --release -p keel` builds the Rust targets. Older scripts
-can opt into [Keel's nested release build](../crates/keel/README.md)
-with `--features legacy-release-build`.
+Run `cargo vescpkg build -p keel` (or `cargo vesc build -p keel`) for the Keel
+archive. Ordinary `cargo build --release -p keel` builds the Rust targets
+without creating a `.vescpkg` archive.
 
 ## Package inputs
 

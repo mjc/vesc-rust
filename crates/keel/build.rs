@@ -8,8 +8,6 @@ mod build_support;
 fn main() {
     generate_settings_assets();
     vescpkg_build_support::build_current_package();
-    #[cfg(feature = "legacy-release-build")]
-    cargo_vescpkg::build_script::build_release_package();
 }
 
 fn generate_settings_assets() {

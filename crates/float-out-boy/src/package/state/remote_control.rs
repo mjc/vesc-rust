@@ -1,12 +1,9 @@
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant};
+use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::{
-    Angle, AngularVelocity, MotorCurrent, Ratio, SampleRate, SignedRatio, Speed, SystemInstant,
-    VescSeconds,
-};
-use vescpkg_rs::{
-    FirmwareInputs, HighResInstant, SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection,
-    SmoothSetpointMultiplier,
+    Angle, AngularVelocity, FilteredSlewMultiplier, FirmwareInputs, HighResInstant, MotorCurrent,
+    Ratio, SampleRate, SignedRatio, Speed, SystemInstant, VescSeconds,
 };
 
 const REMOTE_INPUT_TIMEOUT: VescSeconds = VescSeconds::from_seconds(0.5);
@@ -327,7 +324,7 @@ impl RemoteControlState {
         self.tilt_setpoint.update(
             target,
             SmoothSetpointDirection::Forward,
-            SmoothSetpointMultiplier::ONE,
+            FilteredSlewMultiplier::ONE,
             elapsed,
         );
         self.tilt_setpoint.value()

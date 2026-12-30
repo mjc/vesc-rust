@@ -1,4 +1,4 @@
-//! End-to-end checks for Keel's default and legacy release build paths.
+//! End-to-end checks for Keel's release build paths.
 
 #![deny(warnings)]
 
@@ -6,7 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -162,7 +161,7 @@ fn assert_elf_audit_and_size_report(root: &Path, target_dir: &Path, pkg_len: usi
 }
 
 #[test]
-fn default_release_build_is_plain_and_legacy_archive_matches_explicit_build() {
+fn default_release_build_is_plain_and_explicit_build_produces_archive() {
     let root = workspace_root();
     let keel_dir = root.join("crates/keel");
     assert!(
@@ -222,82 +221,4 @@ fn default_release_build_is_plain_and_legacy_archive_matches_explicit_build() {
     );
     let explicit_bytes = assert_decoded_vescpkg(&keel_dir, &explicit_pkg);
     assert_elf_audit_and_size_report(&root, &explicit_target, explicit_bytes.len());
-
-    // The opt-in helper remains compatible, including when all features are
-    // enabled. Its nested package build must not recursively invoke itself.
-    let legacy_target = target_root.join("test-cache/keel-release-legacy");
-    let legacy_pkg = legacy_target.join("vescpkg/Keel-0.1.0/Keel-0.1.0.vescpkg");
-    fs::create_dir_all(&legacy_target).expect("create legacy Keel release target cache");
-    let legacy = run_cargo(
-        &root,
-        &["build", "--release", "-p", "keel", "--all-features"],
-        &legacy_target,
-    );
-    assert!(
-        legacy.status.success(),
-        "legacy `cargo build --release -p keel --all-features` failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&legacy.stdout),
-        String::from_utf8_lossy(&legacy.stderr),
-    );
-    let stale = legacy_target.join("thumbv7em-none-eabihf/release/keel");
-    fs::create_dir_all(stale.parent().expect("stale parent dir")).expect("create stale parent");
-    fs::write(stale, b"stale direct build").expect("write stale direct build");
-    let legacy_bytes = assert_decoded_vescpkg(&keel_dir, &legacy_pkg);
-    assert_eq!(
-        legacy_bytes, explicit_bytes,
-        "legacy archive should match explicit build"
-    );
-
-    assert_elf_audit_and_size_report(&root, &legacy_target, legacy_bytes.len());
-
-    assert_legacy_incremental(&root, &legacy_target, &legacy_pkg, &explicit_bytes);
-}
-
-fn assert_legacy_incremental(
-    root: &Path,
-    legacy_target: &Path,
-    legacy_pkg: &Path,
-    explicit_bytes: &[u8],
-) {
-    // Deleting the watched archive must regenerate it; a steady-state build
-    // must leave the archive's modification time alone.
-    fs::remove_file(legacy_pkg).expect("delete legacy-generated .vescpkg");
-    let regenerated = run_cargo(
-        root,
-        &["build", "--release", "-p", "keel", "--all-features"],
-        legacy_target,
-    );
-    assert!(
-        regenerated.status.success(),
-        "legacy release build failed to regenerate deleted archive:\n{}",
-        String::from_utf8_lossy(&regenerated.stderr)
-    );
-    assert_eq!(
-        fs::read(legacy_pkg).expect("read regenerated legacy archive"),
-        explicit_bytes,
-        "regenerated legacy archive should match explicit build"
-    );
-    let mtime_before = fs::metadata(legacy_pkg)
-        .expect("archive metadata")
-        .modified()
-        .expect("archive mtime");
-    std::thread::sleep(Duration::from_millis(50));
-    let steady = run_cargo(
-        root,
-        &["build", "--release", "-p", "keel", "--all-features"],
-        legacy_target,
-    );
-    assert!(
-        steady.status.success(),
-        "steady-state legacy release build failed:\n{}",
-        String::from_utf8_lossy(&steady.stderr)
-    );
-    let mtime_after = fs::metadata(legacy_pkg)
-        .expect("archive metadata")
-        .modified()
-        .expect("archive mtime");
-    assert_eq!(
-        mtime_before, mtime_after,
-        "steady-state legacy build should not rewrite an up-to-date archive"
-    );
 }

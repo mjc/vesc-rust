@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::discovery::{DiscoveryError, find_matching_peripheral, vesc_tool_scan_filter};
 use crate::error::{VescClientError, VescClientFailure};
 use crate::session::{SessionLink, VescSession};
-use crate::target::LoopbackTarget;
+use crate::target::DeviceTarget;
 
 const VESC_BLE_UART_RX_UUID: Uuid = Uuid::from_u128(0x6e40_0002_b5a3_f393_e0a9_e50e_24dc_ca9e);
 const VESC_BLE_UART_TX_UUID: Uuid = Uuid::from_u128(0x6e40_0003_b5a3_f393_e0a9_e50e_24dc_ca9e);
@@ -115,7 +115,7 @@ fn map_discovery_error(error: DiscoveryError) -> VescClientError {
 }
 
 pub(crate) async fn open_ble_session(
-    target: &LoopbackTarget,
+    target: &DeviceTarget,
     expected_peripheral_id: Option<&PeripheralId>,
     runtime: Handle,
     on_stage: &mut dyn FnMut(&str),
@@ -145,7 +145,7 @@ pub(crate) async fn open_ble_session(
 }
 
 async fn discover_ble_peripheral(
-    target: &LoopbackTarget,
+    target: &DeviceTarget,
     expected_peripheral_id: Option<&PeripheralId>,
     on_stage: &mut dyn FnMut(&str),
 ) -> Result<(btleplug::platform::Adapter, Peripheral), VescClientError> {

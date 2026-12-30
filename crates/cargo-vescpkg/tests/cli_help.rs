@@ -66,7 +66,6 @@ fn representative_subcommand_help_is_clean() {
         &["deploy", "--help"],
         &["package-install", "--help"],
         &["run", "--help"],
-        &["loopback", "--help"],
         &["device", "--help"],
         &["device", "config", "--help"],
         &["device", "firmware", "identity", "--help"],

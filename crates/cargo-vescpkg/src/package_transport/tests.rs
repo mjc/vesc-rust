@@ -7,7 +7,6 @@ use super::{
     retry_unless_fatal,
 };
 use crate::package_install::PackageInstallTransport;
-use crate::vesc_uart::{PacketDecoder, encode_packet};
 use std::num::NonZeroUsize;
 use std::sync::mpsc;
 use std::thread;
@@ -17,7 +16,11 @@ use vesc_protocol::comm::{
     COMM_LISP_GET_STATS, COMM_LISP_SET_RUNNING, COMM_LISP_WRITE_CODE, COMM_QMLUI_ERASE,
     COMM_QMLUI_WRITE,
 };
-use vescpkg_client::{VescClientFailure, VescSession};
+use vescpkg_client::{PacketDecoder, VescClientFailure, VescSession};
+
+fn encode_packet(payload: &[u8]) -> Vec<u8> {
+    vescpkg_client::encode_packet(payload).expect("VESC UART payload must be valid")
+}
 
 #[test]
 fn parses_qml_app_chunks_and_rejects_mismatched_offsets() {
@@ -322,7 +325,7 @@ fn qml_upload_payload_matches_qmlui_header_contract() {
     assert_eq!(&payload[6..], &[0, 1, 0, 0, 0, 3, 0x78, 0xda]);
     assert_eq!(
         u16::from_be_bytes(payload[4..6].try_into().expect("CRC")),
-        crate::vesc_uart::crc16(&payload[6..])
+        vescpkg_client::crc16(&payload[6..])
     );
 }
 
@@ -343,7 +346,7 @@ fn lisp_upload_payload_matches_flash_helper_header_contract() {
     );
     assert_eq!(
         u16::from_be_bytes(payload[4..6].try_into().expect("crc header")),
-        crate::vesc_uart::crc16(&lisp_data)
+        vescpkg_client::crc16(&lisp_data)
     );
     assert_eq!(&payload[6..8], &0_u16.to_be_bytes());
     assert_eq!(&payload[8..], &lisp_data[2..]);
@@ -620,15 +623,18 @@ Uploading QML (reconnect): Connected (firmware 6.6, 244-byte BLE chunks)
     );
 
     assert_eq!(
-        crate::loopback::LoopbackTarget::named("VESC BLE UART").progress_label(),
+        vescpkg_client::DeviceTarget::Ble(vescpkg_client::BleSelector::Name(
+            "VESC BLE UART".to_owned()
+        ))
+        .progress_label(),
         "VESC BLE UART"
     );
     assert_eq!(
-        crate::loopback::LoopbackTarget::usb().progress_label(),
+        vescpkg_client::DeviceTarget::Usb.progress_label(),
         "USB VESC"
     );
     assert_eq!(
-        crate::loopback::LoopbackTarget::serial_port("/dev/cu.usbmodem303").progress_label(),
+        vescpkg_client::DeviceTarget::SerialPort("/dev/cu.usbmodem303".to_owned()).progress_label(),
         "/dev/cu.usbmodem303"
     );
 }
@@ -1074,8 +1080,12 @@ fn serial_transport_preflight_and_chunked_install_work_over_in_memory_stream() {
         }),
     };
 
-    let report = crate::package_install::install_package(&package, &transport)
-        .expect("install package over mock serial stream");
+    let report = crate::package_install::install_package_with_options(
+        &package,
+        &transport,
+        crate::package_install::PackageInstallOptions::default(),
+    )
+    .expect("install package over mock serial stream");
     assert!(!report.steps.is_empty());
     transport
         .set_lisp_running_checked(false)
@@ -1455,7 +1465,7 @@ fn resumable_upload_does_not_reconnect_on_non_ble_or_device_rejection() {
         }),
     );
     *transport.session.borrow_mut() = Some(serial_session);
-    *transport.target.borrow_mut() = Some(crate::loopback::LoopbackTarget::usb());
+    *transport.target.borrow_mut() = Some(vescpkg_client::DeviceTarget::Usb);
 
     let serial_err = transport
         .upload_code(COMM_LISP_WRITE_CODE, &payload, "Uploading Lisp")
@@ -1479,7 +1489,9 @@ fn resumable_upload_does_not_reconnect_on_non_ble_or_device_rejection() {
 
     // Even with a BLE target remembered, explicit device-rejection errors and missing
     // peripheral identities never reconnect.
-    *transport.target.borrow_mut() = Some(crate::loopback::LoopbackTarget::named("vesc"));
+    *transport.target.borrow_mut() = Some(vescpkg_client::DeviceTarget::Ble(
+        vescpkg_client::BleSelector::Name("vesc".to_owned()),
+    ));
     let rejection_err =
         super::PackageInstallError::Device("device rejected the package write".to_owned());
     assert!(!transport.can_reconnect_after_upload_failure(&rejection_err));

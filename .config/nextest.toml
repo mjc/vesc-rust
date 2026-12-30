@@ -16,7 +16,7 @@ max-threads = 2
 # Integration tests that invoke nested Cargo release/template builds take longer than unit tests.
 # Give them high priority so they start immediately instead of trailing at the end of the suite.
 [[profile.default.overrides]]
-filter = '(package(cargo-vescpkg) & (binary(package_release_build) | binary(template_smoke))) | (package(vescpkg-keel) & binary(keel_release_build))'
+filter = '(package(cargo-vescpkg) & binary(template_smoke)) | (package(vescpkg-keel) & binary(keel_release_build))'
 priority = 100
 test-group = "nested-cargo"
 slow-timeout = { period = "180s", terminate-after = 2 }
@@ -26,11 +26,3 @@ filter = 'package(vescpkg-keel) & (binary(replacement) | binary(independence))'
 priority = 100
 test-group = "workspace-cargo"
 slow-timeout = { period = "180s", terminate-after = 2 }
-
-# Hardware-in-the-loop only (`hil` feature + `#[ignore]`; run with
-# `--features hil --profile hil -- --ignored`).
-[profile.hil]
-default-filter = 'test(hil_loopback_sketch)'
-slow-timeout = { period = "5m", terminate-after = 1 }
-# HIL retries are disabled because retrying hardware interactions can mask transient device faults.
-retries = 0

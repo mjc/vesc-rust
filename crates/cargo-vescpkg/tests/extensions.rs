@@ -307,33 +307,6 @@ fn extensions_lists_active_shadowed_and_non_executable_files() {
 use std::os::unix::ffi::OsStringExt;
 
 #[test]
-fn forwards_dashed_legacy_subcommands_to_the_namespace_companion() {
-    let fixture = Fixture::new("sample", r#"printf '<%s>\n' "$@""#);
-    let output = cargo(&["sample-deploy", "--device", "board"], &fixture, b"");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"<deploy>\n<--device>\n<board>\n");
-}
-
-#[test]
-fn missing_dashed_companion_names_the_executable_and_install_path() {
-    let directory = tempfile::tempdir().expect("create empty PATH directory");
-    let output = Command::new(env!("CARGO_BIN_EXE_cargo-vescpkg"))
-        .arg("sample-deploy")
-        .env("PATH", directory.path())
-        .output()
-        .expect("run cargo-vescpkg");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("vescpkg-sample"));
-    assert!(stderr.contains("install it"));
-    assert!(stderr.contains("PATH"));
-}
-
-#[test]
 fn default_features_have_no_product_protocol_dependencies() {
     let output = Command::new(env!("CARGO"))
         .args(["tree", "--manifest-path"])
