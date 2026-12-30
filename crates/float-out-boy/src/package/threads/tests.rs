@@ -1107,7 +1107,11 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     assert!(worker.step().is_some());
     assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
     assert!(worker.inner().beeper_pin.is_none());
-    assert!(fw.gpio().acquire_digital(DigitalPin::PPM).is_ok());
+    // The B6 WS2812 strip owns the PB6/PPM pad lease while active.
+    assert!(matches!(
+        fw.gpio().acquire_digital(DigitalPin::PPM),
+        Err(GpioError::Busy)
+    ));
     for enabled in [1, 0, 1] {
         config[248] = enabled;
         pkg.with_state_mut(|state| {
