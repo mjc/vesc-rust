@@ -463,18 +463,6 @@ fn interrupted_keel_saves_preserve_other_packages_and_firmware_settings() {
 }
 
 #[test]
-fn image_reads_and_writes_are_zero_copy() {
-    let mut image = KeelConfigImage::from_raw_bytes([0; 64]);
-    let source = image.as_bytes().as_ptr();
-    {
-        let mut editor = KeelConfigSchema::edit(image.inner_mut());
-        editor.set_version(0x5a);
-    }
-    assert_eq!(image.as_bytes().as_ptr(), source);
-    assert_eq!(image.as_bytes()[4], 0x5a);
-}
-
-#[test]
 fn config_xml_describes_the_schema_and_is_well_formed() {
     let xml =
         core::str::from_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/config_xml.xml"))).unwrap();

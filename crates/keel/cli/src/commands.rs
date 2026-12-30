@@ -11,10 +11,9 @@ use crate::cli::{
     Command, ConfigArgs, StatusArgs, TimingArgs, TraceAlignArgs, TraceArgs, TraceRundownArgs,
 };
 use crate::protocol::{
-    Config, ConfigOpcode, EmptyRequest, PersistenceDurability, PersistenceReadback,
-    ProtocolDecodeError, TransportError, config_persistence_readback, decode_config,
-    decode_diagnostics, decode_status, decode_timing, empty_request, encode_config_write,
-    format_status, format_timing,
+    Config, ConfigOpcode, EmptyRequest, PersistenceDurability, ProtocolDecodeError, TransportError,
+    decode_config, decode_config_persistence, decode_diagnostics, decode_status, decode_timing,
+    empty_request, encode_config_write, format_status, format_timing,
 };
 use crate::rundown::RundownError;
 use crate::trace::{TraceDownloadError, download_and_save_aligned_trace, download_and_save_trace};
@@ -251,7 +250,7 @@ pub fn run_config(
             }),
         };
         let payload = json!({
-            "eq_mode": config.eq_mode.wire_code(),
+            "eq_mode": config.eq_mode.id(),
             "eq_mode_name": config.eq_mode_name(),
             "radius_m": config.radius_m,
             "kt_nm_per_a": config.kt,
@@ -273,7 +272,7 @@ pub fn run_config(
         writeln!(
             stdout,
             "Keel config: eq_mode={} values={:?} pole_pairs={} persistence={} generation={} saved_generation={}",
-            config.eq_mode.wire_code(),
+            config.eq_mode.id(),
             config.values(),
             config.pole_pairs,
             persistence_name,
@@ -372,7 +371,7 @@ pub fn run_timing(
     if args.json {
         let payload = json!({
             "armed": timing.armed,
-            "stop": timing.stop.wire_code(),
+            "stop": timing.stop.id(),
             "stop_name": timing.stop.as_str(),
             "count": timing.count,
             "max_callback_gap_ticks": timing.max_callback_gap_ticks,
@@ -427,11 +426,9 @@ fn read_persistence(
     exchange: &mut impl KeelExchange,
 ) -> Result<PersistenceDurability, KeelCliError> {
     match exchange.exchange_optional(&empty_request(EmptyRequest::Persistence))? {
-        Some(reply) => match config_persistence_readback::<TransportError>(Ok(reply)) {
-            PersistenceReadback::Known(status) => Ok(PersistenceDurability::Known(status)),
-            PersistenceReadback::Invalid(error) => Err(error.into()),
-            PersistenceReadback::Unavailable => Ok(PersistenceDurability::Unknown),
-        },
+        Some(reply) => Ok(PersistenceDurability::Known(decode_config_persistence(
+            &reply,
+        )?)),
         None => Ok(PersistenceDurability::Unknown),
     }
 }

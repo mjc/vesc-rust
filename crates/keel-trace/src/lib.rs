@@ -155,16 +155,6 @@ impl TraceSnapshot {
     }
 }
 
-/// Return the stable name for a trace stop-reason code, or `unknown` for an
-/// unrecognized legacy code.
-#[must_use]
-pub const fn stop_reason_name(code: u8) -> &'static str {
-    match keel_protocol::StopReason::from_wire_id(code) {
-        Some(reason) => reason.as_str(),
-        None => "unknown",
-    }
-}
-
 /// A trace payload or CSV was malformed, inconsistent, or unsupported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TraceError {

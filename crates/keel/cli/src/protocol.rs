@@ -11,7 +11,7 @@ use vescpkg_client::VescClientError;
 
 use crate::cli::ConfigArgs;
 
-pub use keel_protocol::CHALLENGE_MAX_AGE_TICKS;
+pub use keel_protocol::{CHALLENGE_MAX_AGE_TICKS, ConfigOpcode, TimingStopCause};
 
 /// Error returned by a [`KeelExchange`] or live transport operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,24 +156,6 @@ impl EmptyRequest {
     }
 }
 
-/// Configuration operation opcodes (`10` = read, `11` = write).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ConfigOpcode {
-    /// Read active configuration (`10`).
-    Read = 10,
-    /// Write active configuration (`11`).
-    Write = 11,
-}
-
-impl ConfigOpcode {
-    /// Wire operation byte for this configuration opcode.
-    #[must_use]
-    pub const fn wire_code(self) -> u8 {
-        self as u8
-    }
-}
-
 /// Error returned when a Keel v2 packet or argument fails boundary validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolDecodeError {
@@ -306,7 +288,7 @@ impl fmt::Display for ProtocolDecodeError {
             Self::UnexpectedConfigOpcode { expected, actual } => write!(
                 formatter,
                 "wrong Keel config operation byte {actual} (expected {})",
-                expected.wire_code()
+                expected.id()
             ),
             Self::InvalidEquilibriumMode(mode) => {
                 write!(formatter, "invalid Keel equilibrium mode ({mode})")
@@ -656,75 +638,6 @@ impl PersistenceDurability {
     }
 }
 
-/// Outcome of querying configuration persistence against firmware.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PersistenceReadback {
-    /// Firmware returned a valid persistence reply.
-    Known(PersistenceStatus),
-    /// Transport did not answer the additive query (older firmware).
-    Unavailable,
-    /// Firmware answered with malformed or invalid persistence bytes.
-    Invalid(ProtocolDecodeError),
-}
-
-/// Timing stop cause reported by `TimingReply` (`KEEL\x02\x05`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum TimingStopCause {
-    /// No timing stop has occurred.
-    #[default]
-    None = 0,
-    /// Sensor acquisition watchdog triggered.
-    Acquisition = 1,
-    /// Command watchdog triggered.
-    Command = 2,
-    /// Consecutive IMU samples were skipped while armed.
-    Skipped = 3,
-    /// Worker job was superseded by a newer sample.
-    Superseded = 4,
-    /// Worker completion exceeded latency deadline.
-    Late = 5,
-    /// Lifecycle controller requested a timing stop.
-    Lifecycle = 6,
-}
-
-impl TimingStopCause {
-    /// Decode a wire stop-cause byte (`0..=6`).
-    #[must_use]
-    pub const fn from_wire_id(id: u8) -> Option<Self> {
-        match id {
-            0 => Some(Self::None),
-            1 => Some(Self::Acquisition),
-            2 => Some(Self::Command),
-            3 => Some(Self::Skipped),
-            4 => Some(Self::Superseded),
-            5 => Some(Self::Late),
-            6 => Some(Self::Lifecycle),
-            _ => None,
-        }
-    }
-
-    /// Raw wire code.
-    #[must_use]
-    pub const fn wire_code(self) -> u8 {
-        self as u8
-    }
-
-    /// Human-readable stop cause label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Acquisition => "acquisition",
-            Self::Command => "command",
-            Self::Skipped => "skipped",
-            Self::Superseded => "superseded",
-            Self::Late => "late",
-            Self::Lifecycle => "lifecycle",
-        }
-    }
-}
-
 /// Validated Keel scheduler timing diagnostics (`KEEL\x02\x05`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
@@ -798,7 +711,7 @@ pub fn format_timing(timing: &Timing) -> String {
     format!(
         "Keel timing: armed={} stop={} ({}) count={}\ncallback_gap_ticks={}..{} callback_gaps={} max_sensor_period_us={} max_period_error_us={} period_errors={}\nmax_wait_ticks={} max_age_ticks={} late={} skipped={} superseded={} max_worker_gap_ticks={} worker_gaps={}",
         timing.armed,
-        timing.stop.wire_code(),
+        timing.stop.id(),
         timing.stop.as_str(),
         timing.count,
         timing.min_callback_gap_ticks,
@@ -868,8 +781,8 @@ pub fn encode_config_write(config: Config) -> Result<[u8; 56], ProtocolDecodeErr
     .to_wire_bytes();
     let mut bytes = [0; 56];
     bytes[..5].copy_from_slice(b"KEEL\x02");
-    bytes[5] = ConfigOpcode::Write.wire_code();
-    bytes[6] = config.eq_mode.wire_code();
+    bytes[5] = ConfigOpcode::Write.id();
+    bytes[6] = config.eq_mode.id();
     bytes[7..].copy_from_slice(&payload);
     Ok(bytes)
 }
@@ -1067,7 +980,7 @@ pub fn decode_config(
     let reply = ConfigReply::decode(bytes).ok_or(ProtocolDecodeError::InvalidReplyShape {
         kind: ReplyKind::Config,
     })?;
-    if reply.operation != expected_opcode.wire_code() {
+    if reply.operation != expected_opcode.id() {
         return Err(ProtocolDecodeError::UnexpectedConfigOpcode {
             expected: expected_opcode,
             actual: reply.operation,
@@ -1150,16 +1063,4 @@ pub fn decode_config_persistence(bytes: &[u8]) -> Result<PersistenceStatus, Prot
         generation: reply.generation,
         saved_generation: reply.has_saved_generation.then_some(reply.saved_generation),
     })
-}
-
-/// Classify a persistence query response into known, unavailable, or invalid.
-#[must_use]
-pub fn config_persistence_readback<E>(response: Result<Vec<u8>, E>) -> PersistenceReadback {
-    match response {
-        Ok(reply) => match decode_config_persistence(&reply) {
-            Ok(status) => PersistenceReadback::Known(status),
-            Err(error) => PersistenceReadback::Invalid(error),
-        },
-        Err(_) => PersistenceReadback::Unavailable,
-    }
 }

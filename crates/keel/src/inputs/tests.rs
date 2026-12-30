@@ -452,7 +452,7 @@ fn reading_exposes_typed_units_without_changing_values() {
 #[test]
 fn banked_yaw_is_neither_a_bump_nor_a_pitch_request() {
     // A 3-4-5 triangle describes world up in board coordinates.
-    let (vertical, rate) = project(
+    let (vertical, rate) = vescpkg_rs::CentripetalAttitude::project_exact(
         [3., 1., 0., 0.].map(|v| v / 10_f32.sqrt()),
         [0.2, 0.6, 0.8],
         1.2,
@@ -473,6 +473,6 @@ fn pitch_rate_projection_is_exact_with_pitch_roll_and_yaw() {
     let uy = 2. * (q[0] * q[1] + q[2] * q[3]);
     let uz = 1. - 2. * (q[1] * q[1] + q[2] * q[2]);
     let gy = (-rate * (uy * uy + uz * uz).sqrt() + yaw * uy) / uz;
-    let (_, projected) = project(q, [0., 0., 1.], gy, yaw);
+    let (_, projected) = vescpkg_rs::CentripetalAttitude::project_exact(q, [0., 0., 1.], gy, yaw);
     assert!((projected - rate).abs() < 1e-4, "{projected} != {rate}");
 }

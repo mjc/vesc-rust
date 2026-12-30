@@ -7,6 +7,8 @@ use vesc_units::mechanics::{
     Torque,
 };
 
+use crate::require_finite;
+
 /// Maximum rider lean or deck pitch magnitude inside the comparison envelope (`15°`).
 pub const ENVELOPE_ANGLE_LIMIT: Angle = Angle::from_degrees(15.0);
 
@@ -59,10 +61,6 @@ impl fmt::Display for StateError {
 
 impl core::error::Error for StateError {}
 
-fn require_finite(is_finite: bool, error: StateError) -> Result<(), StateError> {
-    if is_finite { Ok(()) } else { Err(error) }
-}
-
 /// Validated instantaneous mechanical state.
 ///
 /// World-referenced angles increase clockwise; a positive deck angle is nose down.
@@ -103,12 +101,18 @@ impl PlantState {
         rider: Angle,
         rider_rate: AngularVelocity,
     ) -> Result<Self, StateError> {
-        require_finite(position.is_finite(), StateError::NonFinitePosition)?;
-        require_finite(speed.is_finite(), StateError::NonFiniteSpeed)?;
-        require_finite(deck.is_finite(), StateError::NonFiniteDeckAngle)?;
-        require_finite(deck_rate.is_finite(), StateError::NonFiniteDeckRate)?;
-        require_finite(rider.is_finite(), StateError::NonFiniteRiderAngle)?;
-        require_finite(rider_rate.is_finite(), StateError::NonFiniteRiderRate)?;
+        require_finite(position.as_meters(), StateError::NonFinitePosition)?;
+        require_finite(speed.as_meters_per_second(), StateError::NonFiniteSpeed)?;
+        require_finite(deck.as_radians(), StateError::NonFiniteDeckAngle)?;
+        require_finite(
+            deck_rate.as_radians_per_second(),
+            StateError::NonFiniteDeckRate,
+        )?;
+        require_finite(rider.as_radians(), StateError::NonFiniteRiderAngle)?;
+        require_finite(
+            rider_rate.as_radians_per_second(),
+            StateError::NonFiniteRiderRate,
+        )?;
         Ok(Self {
             position,
             speed,
@@ -380,9 +384,9 @@ impl AppliedLoads {
     ///
     /// Returns [`StateError`] if any load component is non-finite.
     pub fn try_new(motor: Torque, ankle: Torque, force: Force) -> Result<Self, StateError> {
-        require_finite(motor.is_finite(), StateError::NonFiniteMotorTorque)?;
-        require_finite(ankle.is_finite(), StateError::NonFiniteAnkleTorque)?;
-        require_finite(force.is_finite(), StateError::NonFiniteExternalForce)?;
+        require_finite(motor.as_newton_meters(), StateError::NonFiniteMotorTorque)?;
+        require_finite(ankle.as_newton_meters(), StateError::NonFiniteAnkleTorque)?;
+        require_finite(force.as_newtons(), StateError::NonFiniteExternalForce)?;
         Ok(Self {
             motor,
             ankle,

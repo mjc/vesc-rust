@@ -17,6 +17,8 @@
 
 use core::fmt;
 
+use crate::{require_finite, require_non_negative, require_positive};
+
 /// Standard gravitational acceleration (`m/s²`).
 const GRAVITY_MPS2: f64 = 9.81;
 
@@ -136,30 +138,6 @@ impl fmt::Display for EucError {
 }
 
 impl core::error::Error for EucError {}
-
-fn require_positive(value: f64, error: EucError) -> Result<(), EucError> {
-    if value.is_finite() && value > 0.0 {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
-
-fn require_non_negative(value: f64, error: EucError) -> Result<(), EucError> {
-    if value.is_finite() && value >= 0.0 {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
-
-fn require_finite(value: f64, error: EucError) -> Result<(), EucError> {
-    if value.is_finite() {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
 
 /// Validated wheel, chassis, center-of-mass, and pedal-pivot geometry for the
 /// synthetic EUC model.

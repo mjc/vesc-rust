@@ -84,10 +84,9 @@ fn reports_inclusive_cell_voltage_limits_and_temperature_fault() {
 }
 
 #[test]
-fn reports_connection_timeout_after_startup_grace() {
+fn reports_connection_timeout_after_sample() {
     let mut guard = BmsGuard::new();
-    guard.enable(SystemInstant::from_ticks(0));
-    assert_eq!(guard.status().availability(), BmsAvailability::Grace);
+    assert_eq!(guard.status().availability(), BmsAvailability::Disabled);
     guard.record_sample(
         sample(3.5, 4.0, 20, 20).with_message_age(VescSeconds::from_seconds(6.0)),
         SystemInstant::from_ticks(0),
@@ -100,15 +99,4 @@ fn reports_connection_timeout_after_startup_grace() {
     assert!(timed_out.connection_lost());
     assert!(!timed_out.warning_active());
     assert!(!timed_out.hv_alert() && !timed_out.lv_alert() && !timed_out.over_temp());
-}
-
-#[test]
-fn grace_availability_does_not_create_battery_warnings() {
-    let mut guard = BmsGuard::new();
-    guard.enable(SystemInstant::from_ticks(0));
-    let grace = guard.refresh(SystemInstant::from_ticks(1));
-    assert_eq!(grace.availability(), BmsAvailability::Grace);
-    assert!(!grace.is_available());
-    assert!(!grace.warning_active());
-    assert!(!grace.hv_alert() && !grace.lv_alert() && !grace.over_temp());
 }

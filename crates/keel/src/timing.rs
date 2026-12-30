@@ -3,6 +3,7 @@
 use super::wire::TimingReply;
 use super::{SystemInstant, TickDuration};
 use keel_core::lifecycle::Frame;
+use keel_protocol::TimingStopCause;
 use vesc_protocol::buffer::saturating_trunc_f32_to_u32;
 
 const MAX_CALLBACK_GAP: TickDuration = TickDuration::from_ticks(30);
@@ -10,36 +11,9 @@ const MAX_WORKER_GAP: TickDuration = TickDuration::from_ticks(30);
 const MAX_CLEAN_AGE: TickDuration = TickDuration::from_ticks(15);
 const PERIOD_ERROR_THRESHOLD_US: f32 = 250.0;
 
-#[derive(Clone, Copy, Default)]
-#[repr(u8)]
-pub(super) enum Cause {
-    #[default]
-    None = 0,
-    Acquisition = 1,
-    Command = 2,
-    Skipped = 3,
-    Superseded = 4,
-    Late = 5,
-    Lifecycle = 6,
-}
-
-impl Cause {
-    pub(super) const fn wire_code(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Acquisition => 1,
-            Self::Command => 2,
-            Self::Skipped => 3,
-            Self::Superseded => 4,
-            Self::Late => 5,
-            Self::Lifecycle => 6,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Timing {
-    pub stop: Cause,
+    pub stop: TimingStopCause,
     pub max_callback: vescpkg_rs::VescSeconds,
     max_callback_gap: TickDuration,
     max_period_error_us: u32,
@@ -108,7 +82,7 @@ impl Timing {
     pub fn encode(&self, count: u32, armed: bool) -> [u8; 64] {
         TimingReply {
             armed,
-            stop: self.stop.wire_code(),
+            stop: self.stop.id(),
             count,
             max_callback_gap_ticks: self.max_callback_gap.as_ticks(),
             max_period_error_us: self.max_period_error_us,
