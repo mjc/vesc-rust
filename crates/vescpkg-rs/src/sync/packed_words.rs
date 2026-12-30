@@ -1,32 +1,32 @@
 //! Little-endian packing for byte payloads stored as atomic 32-bit words.
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Pack bytes into little-endian words, zero-padding all unused destination bytes.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub fn pack_bytes_le(bytes: &[u8], dst: &mut [u32]) {
+    let mut byte_index = 0_usize;
     for word in dst.iter_mut() {
-        *word = 0;
-    }
-    let mut bytes = bytes.iter().copied();
-    for word in dst.iter_mut() {
-        let b0 = bytes.next().unwrap_or(0);
-        let b1 = bytes.next().unwrap_or(0);
-        let b2 = bytes.next().unwrap_or(0);
-        let b3 = bytes.next().unwrap_or(0);
-        *word = u32::from_le_bytes([b0, b1, b2, b3]);
+        let mut acc = 0_u32;
+        let mut shift = 0_u32;
+        while shift < 32 {
+            if let Some(&byte) = bytes.get(byte_index) {
+                acc |= u32::from(byte) << shift;
+                byte_index += 1;
+            }
+            shift += 8;
+        }
+        *word = acc;
     }
 }
 
 /// Unpack little-endian words into bytes, zero-filling any remaining destination.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
-    dst.fill(0);
-    for (bytes, word) in dst.chunks_mut(4).zip(src.iter()) {
-        let encoded = word.to_le_bytes();
-        for (dst_byte, byte) in bytes.iter_mut().zip(encoded) {
-            *dst_byte = byte;
-        }
+    for (index, dst_byte) in dst.iter_mut().enumerate() {
+        let word = src.get(index >> 2).copied().unwrap_or(0);
+        *dst_byte = (word >> ((index & 3) << 3)).to_le_bytes()[0];
     }
 }
 
@@ -38,9 +38,9 @@ fn store_u32_words(storage: &[AtomicU32], value: &[u32]) {
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn load_u32_words(storage: &[AtomicU32], out: &mut [u32]) {
+fn load_u32_words_uninit(storage: &[AtomicU32], out: &mut [MaybeUninit<u32>]) {
     for (dst, word) in out.iter_mut().zip(storage) {
-        *dst = word.load(Ordering::Relaxed);
+        dst.write(word.load(Ordering::Relaxed));
     }
 }
 
@@ -54,6 +54,7 @@ pub struct PackedWords<const WORDS: usize>(pub [u32; WORDS]);
 unsafe impl<const WORDS: usize> crate::pin_init::ZeroInit for PackedWords<WORDS> {}
 
 impl<const WORDS: usize> Default for PackedWords<WORDS> {
+    #[inline]
     fn default() -> Self {
         Self([0; WORDS])
     }
@@ -64,6 +65,7 @@ impl<const WORDS: usize> PackedWords<WORDS> {
     pub const ZERO: Self = Self([0; WORDS]);
 
     /// Pack bytes into a fixed-size word array, truncating excess input.
+    #[inline]
     #[must_use]
     pub fn from_bytes_le(bytes: &[u8]) -> Self {
         let mut packed = Self::ZERO;
@@ -72,22 +74,26 @@ impl<const WORDS: usize> PackedWords<WORDS> {
     }
 
     /// Replace all words with a packed byte prefix, zeroing stale trailing words.
+    #[inline]
     pub fn pack_from(&mut self, bytes: &[u8]) {
         pack_bytes_le(bytes, &mut self.0);
     }
 
     /// Unpack these words into `dst`, zero-filling beyond the stored words.
+    #[inline]
     pub fn unpack_into(&self, dst: &mut [u8]) {
         unpack_bytes_le(&self.0, dst);
     }
 
     /// Borrow the packed word array.
+    #[inline]
     #[must_use]
     pub const fn as_words(&self) -> &[u32; WORDS] {
         &self.0
     }
 
     /// Mutably borrow the packed word array.
+    #[inline]
     #[must_use]
     pub fn as_words_mut(&mut self) -> &mut [u32; WORDS] {
         &mut self.0
@@ -97,18 +103,47 @@ impl<const WORDS: usize> PackedWords<WORDS> {
 impl<const WORDS: usize> super::seqlock::SeqlockField for PackedWords<WORDS> {
     type Storage = [AtomicU32; WORDS];
 
+    #[inline]
     fn new_storage(initial: &Self) -> Self::Storage {
         core::array::from_fn(|i| AtomicU32::new(initial.0.get(i).copied().unwrap_or(0)))
     }
 
+    #[inline]
     fn store_relaxed(storage: &Self::Storage, value: &Self) {
         store_u32_words(storage, &value.0);
     }
 
+    #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        let mut out = [0_u32; WORDS];
-        load_u32_words(storage, &mut out);
-        Self(out)
+        let mut out = MaybeUninit::<Self>::uninit();
+        // SAFETY: `Self: Copy` (`Unpin`), so pinning imposes no extra
+        // obligation, and `load_relaxed_into` returns `InitOk` proving `out`
+        // was fully initialized.
+        unsafe {
+            let slot = crate::pin_init::PinUninit::new(&mut out);
+            let _ = Self::load_relaxed_into(storage, slot);
+            out.assume_init()
+        }
+    }
+
+    #[inline]
+    fn load_relaxed_into<'a>(
+        storage: &Self::Storage,
+        mut slot: crate::pin_init::PinUninit<'a, Self>,
+    ) -> crate::pin_init::InitOk<'a, Self> {
+        // SAFETY: `PackedWords<WORDS>` is `#[repr(transparent)]` over
+        // `[u32; WORDS]`, so `MaybeUninit<Self>` and `[MaybeUninit<u32>; WORDS]`
+        // share identical layout. Both `storage` and `dst` have exact length
+        // `WORDS`, so `load_u32_words_uninit` initializes every element before
+        // `slot.init_ok()`.
+        unsafe {
+            let dst = &mut *slot
+                .get_mut()
+                .as_mut_ptr()
+                .cast::<[MaybeUninit<u32>; WORDS]>();
+            load_u32_words_uninit(storage, dst);
+            slot.init_ok()
+        }
     }
 }
 

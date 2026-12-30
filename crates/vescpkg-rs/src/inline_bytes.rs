@@ -30,18 +30,19 @@ impl<const N: usize> InlineBytes<N> {
     }
 
     /// Copy the first `N` bytes of `src` into a new buffer.
+    #[inline]
     #[must_use]
     pub fn from_prefix(src: &[u8]) -> Self {
         const {
             assert!(N <= u8::MAX as usize, "InlineBytes capacity must fit in u8");
         }
         let mut out = Self::EMPTY;
-        let copied = out.set_prefix(src);
-        out.len = u8::try_from(copied).unwrap_or(u8::MAX);
+        let _ = out.set_prefix(src);
         out
     }
 
     /// Copy `src` into a new buffer, returning `None` when it exceeds capacity.
+    #[inline]
     #[must_use]
     pub fn try_from_slice(src: &[u8]) -> Option<Self> {
         const {
@@ -51,6 +52,7 @@ impl<const N: usize> InlineBytes<N> {
     }
 
     /// Replace the active prefix with up to `N` bytes from `src`.
+    #[inline]
     pub fn set_prefix(&mut self, src: &[u8]) -> usize {
         let mut copied = 0;
         for (dst, &byte) in self.buf.iter_mut().zip(src) {
@@ -62,11 +64,13 @@ impl<const N: usize> InlineBytes<N> {
     }
 
     /// Mark the buffer empty without clearing its backing bytes.
+    #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
     }
 
     /// Borrow the active bytes.
+    #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         self.buf.get(..usize::from(self.len)).unwrap_or(&self.buf)

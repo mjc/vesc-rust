@@ -25,6 +25,7 @@ unsafe impl<T: PackU32> crate::pin_init::ZeroInit for AtomicPacked<T> {}
 
 impl<T: PackU32> AtomicPacked<T> {
     /// Construct atomic storage from raw packed bits.
+    #[inline]
     #[must_use]
     pub const fn from_raw(bits: u32) -> Self {
         Self {
@@ -34,29 +35,34 @@ impl<T: PackU32> AtomicPacked<T> {
     }
 
     /// Construct atomic storage initialized with `value`.
+    #[inline]
     #[must_use]
     pub fn new(value: T) -> Self {
         Self::from_raw(value.pack_u32())
     }
 
     /// Load and decode the current value (`Ordering::Acquire`).
+    #[inline]
     #[must_use]
     pub fn load(&self) -> T {
         T::unpack_u32(self.raw.load(Ordering::Acquire))
     }
 
     /// Encode and store `value` (`Ordering::Release`).
+    #[inline]
     pub fn store(&self, value: T) {
         self.raw.store(value.pack_u32(), Ordering::Release);
     }
 
     /// Replace the value and return the previous decoded value (`Ordering::AcqRel`).
+    #[inline]
     #[must_use]
     pub fn swap(&self, value: T) -> T {
         T::unpack_u32(self.raw.swap(value.pack_u32(), Ordering::AcqRel))
     }
 
     /// Load the raw packed bits (`Ordering::Acquire`).
+    #[inline]
     #[must_use]
     pub fn raw(&self) -> u32 {
         self.raw.load(Ordering::Acquire)

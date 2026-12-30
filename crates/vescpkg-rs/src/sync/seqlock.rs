@@ -30,6 +30,19 @@ pub trait SeqlockField: Copy {
 
     /// Load every leaf field from `storage` with `Ordering::Relaxed`.
     fn load_relaxed(storage: &Self::Storage) -> Self;
+
+    /// Load every leaf field from `storage` directly into `slot` with
+    /// `Ordering::Relaxed`.
+    ///
+    /// Large array-backed types can override this to avoid staging an
+    /// intermediate copy on the stack.
+    #[inline]
+    fn load_relaxed_into<'a>(
+        storage: &Self::Storage,
+        slot: pin_init::PinUninit<'a, Self>,
+    ) -> pin_init::InitOk<'a, Self> {
+        slot.init_with_value(Self::load_relaxed(storage))
+    }
 }
 
 /// Monotonic version token paired with a [`Seqlock<T, Tag>`].
@@ -95,14 +108,17 @@ impl<Tag> SeqlockVersion<Tag> {
 impl<Tag> SeqlockField for SeqlockVersion<Tag> {
     type Storage = AtomicU32;
 
+    #[inline]
     fn new_storage(initial: &Self) -> Self::Storage {
         AtomicU32::new(initial.0)
     }
 
+    #[inline]
     fn store_relaxed(storage: &Self::Storage, value: &Self) {
         storage.store(value.0, Ordering::Relaxed);
     }
 
+    #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
         Self(storage.load(Ordering::Relaxed), PhantomData)
     }
@@ -429,11 +445,13 @@ unsafe fn store_raw<T: SeqlockField>(storage: *const (), value: *const ()) {
 unsafe fn load_raw<T: SeqlockField>(storage: *const (), dst: *mut ()) {
     // SAFETY: Caller guarantees `storage` points to a live, shared
     // `T::Storage` and `dst` is properly aligned, exclusively writable storage
-    // for `MaybeUninit<T>`. `T: Copy`, so overwriting a previous attempt on
-    // retry cannot leak or drop anything.
+    // for `MaybeUninit<T>`. `T: Copy` (hence `Unpin`), so pinning imposes no
+    // extra obligation and overwriting a previous attempt on retry cannot leak
+    // or drop anything. `InitOk<'_, T>` proves `load_relaxed_into` initialized
+    // `*dst`.
     unsafe {
-        let value = T::load_relaxed(&*storage.cast::<T::Storage>());
-        dst.cast::<MaybeUninit<T>>().write(MaybeUninit::new(value));
+        let slot = pin_init::PinUninit::new(&mut *dst.cast::<MaybeUninit<T>>());
+        let _ = T::load_relaxed_into(&*storage.cast::<T::Storage>(), slot);
     }
 }
 
@@ -531,17 +549,20 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 
     /// Return the current sequence version.
+    #[inline]
     #[must_use]
     pub fn version(&self) -> SeqlockVersion<Tag> {
         SeqlockVersion(self.core.sequence(), PhantomData)
     }
 
     /// Publish a new snapshot, synchronizing with concurrent readers.
+    #[inline]
     pub fn write(&self, perm: &mut WriterPerm<Tag>, value: T) {
         let _ = self.write_ref_version(perm, &value);
     }
 
     /// Attempt a single wait-free read when the snapshot version changed.
+    #[inline]
     #[must_use]
     pub fn try_read_if_updated(&self, cursor: &mut SeqlockVersion<Tag>) -> Option<T> {
         let seq1 = self.core.begin_read()?;
@@ -558,6 +579,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 
     /// Attempt a single wait-free read into `dst` when the snapshot changed.
+    #[inline]
     #[must_use]
     pub fn try_read_into_if_updated(&self, cursor: &mut SeqlockVersion<Tag>, dst: &mut T) -> bool {
         let Some(seq1) = self.core.begin_read() else {
@@ -577,6 +599,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 
     /// Attempt a single wait-free read of the expected committed version.
+    #[inline]
     #[must_use]
     pub fn try_read_at_version(&self, expected: SeqlockVersion<Tag>) -> Option<T> {
         let seq1 = self.core.begin_read()?;
@@ -588,6 +611,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 
     /// Attempt a single wait-free read of the expected committed version into `dst`.
+    #[inline]
     #[must_use]
     pub fn try_read_into_at_version(&self, expected: SeqlockVersion<Tag>, dst: &mut T) -> bool {
         let Some(seq1) = self.core.begin_read() else {
@@ -606,14 +630,44 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 
     /// Read a changed snapshot, retrying up to 8 times on overlapping writes.
+    #[inline]
     #[must_use]
     pub fn read_if_updated(&self, cursor: &mut SeqlockVersion<Tag>) -> Option<T> {
-        let (seq, value) = self.read_if_seq_ne(cursor.0)?;
+        self.read_with_if_updated(cursor, |value| *value)
+    }
+
+    /// Read a changed snapshot by reference, retrying up to 8 times on
+    /// overlapping writes before calling `f`.
+    ///
+    /// Passing a closure avoids copying large snapshots through an
+    /// intermediate `Option<T>` return slot.
+    #[inline]
+    #[must_use]
+    pub fn read_with_if_updated<R>(
+        &self,
+        cursor: &mut SeqlockVersion<Tag>,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
+        // exclusively owned and aligned for `MaybeUninit<T>`, and
+        // `load_raw::<T>` matches both pointer types.
+        let seq = unsafe {
+            self.core.read_if_seq_ne_raw(
+                cursor.0,
+                core::ptr::from_ref(&self.storage).cast(),
+                out.as_mut_ptr().cast(),
+                load_raw::<T>,
+            )
+        }?;
         cursor.0 = seq;
-        Some(value)
+        // SAFETY: `read_if_seq_ne_raw` returned `Some(_)`, so `out` was fully
+        // initialized by `load_raw::<T>`.
+        Some(f(unsafe { out.assume_init_ref() }))
     }
 
     /// Read a changed snapshot into `dst`, retrying up to 8 times.
+    #[inline]
     #[must_use]
     pub fn read_into_if_updated(&self, cursor: &mut SeqlockVersion<Tag>, dst: &mut T) -> bool {
         let mut out = MaybeUninit::<T>::uninit();
@@ -1934,5 +1988,20 @@ mod tests {
         holder.words_shared.write_ref_shared(&[7, 8, 9]);
         assert_eq!(holder.words_shared.read(), Some([7, 8, 9]));
         assert_eq!(holder.words_shared.sequence(), 2);
+    }
+
+    #[test]
+    fn read_with_if_updated_advances_cursor_and_skips_unchanged() {
+        struct Tag;
+        let (lock, mut perm) = Seqlock::<u32, Tag>::new_pair(10);
+        let mut cursor = SeqlockVersion::<Tag>::UNINITIALIZED;
+        assert_eq!(lock.read_with_if_updated(&mut cursor, |v| *v + 1), Some(11));
+        assert_eq!(cursor, SeqlockVersion::<Tag>::INITIAL);
+        assert_eq!(lock.read_with_if_updated(&mut cursor, |v| *v + 1), None);
+
+        let v2 = lock.write_version(&mut perm, 25);
+        assert_eq!(lock.read_with_if_updated(&mut cursor, |v| *v * 2), Some(50));
+        assert_eq!(cursor, v2);
+        assert_eq!(lock.read_with_if_updated(&mut cursor, |v| *v * 2), None);
     }
 }

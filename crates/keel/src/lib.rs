@@ -403,19 +403,21 @@ impl KeelShared {
         {
             session.timing.merge_callback(&cb_timing);
         }
-        if let Some(env) = self.latest_reading.read_if_updated(last_reading_ver)
-            && env.seq != session.sample_count()
-        {
-            let reading = env.to_reading();
-            if session.control.has_live_output()
-                && session.control.mode() == Some(ArmedMode::Ride)
-                && reading.erpm.abs() > braking::MOVING_ERPM
-                && reading.config_generation == session.generation
-            {
-                session.last_motion = Some(reading.frame.acquired);
-            }
-            session.sample_handoff.publish_at_sequence(env.seq, reading);
-        }
+        let _ = self
+            .latest_reading
+            .read_with_if_updated(last_reading_ver, |env| {
+                if env.seq != session.sample_count() {
+                    let reading = env.to_reading();
+                    if session.control.has_live_output()
+                        && session.control.mode() == Some(ArmedMode::Ride)
+                        && reading.erpm.abs() > braking::MOVING_ERPM
+                        && reading.config_generation == session.generation
+                    {
+                        session.last_motion = Some(reading.frame.acquired);
+                    }
+                    session.sample_handoff.publish_at_sequence(env.seq, reading);
+                }
+            });
     }
 }
 
