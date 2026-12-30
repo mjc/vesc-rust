@@ -18,10 +18,10 @@ use crate::{
     OwnedDigitalOutputPin,
 };
 
-use super::{OutputDrive, Pixel, pixel};
+use super::{LedStrip, OutputDrive, Pixel};
 
 #[cfg(target_arch = "arm")]
-#[path = "ws2812_bitbang_arm.rs"]
+#[path = "bitbang_arm.rs"]
 mod arm;
 #[cfg(target_arch = "arm")]
 use arm as backend;
@@ -40,7 +40,7 @@ const CALIBRATED_CYCLES_PER_US: RangeInclusive<u32> = 48..=600;
 /// one value for an unusual strip, use struct update syntax:
 ///
 /// ```
-/// use vescpkg_rs::stm32::ws2812::Ws2812BitbangTiming;
+/// use vescpkg_rs::leds::Ws2812BitbangTiming;
 ///
 /// const LONG_RESET: Ws2812BitbangTiming = Ws2812BitbangTiming {
 ///     reset_us: 500,
@@ -110,7 +110,7 @@ impl Ws2812BitbangTiming {
     /// also check a custom timing at compile time:
     ///
     /// ```
-    /// use vescpkg_rs::stm32::ws2812::Ws2812BitbangTiming;
+    /// use vescpkg_rs::leds::Ws2812BitbangTiming;
     ///
     /// const _: () = assert!(Ws2812BitbangTiming::SK6812.is_valid());
     /// ```
@@ -361,7 +361,10 @@ impl OutputPad {
         // SAFETY: forwarded to the caller.
         unsafe {
             pad.clear();
-            pad.set_mode(super::PAL_MODE_OUTPUT_MID_SPEED | super::open_drain_bit(drive));
+            pad.set_mode(
+                crate::stm32::ws2812::PAL_MODE_OUTPUT_MID_SPEED
+                    | crate::stm32::ws2812::open_drain_bit(drive),
+            );
         }
         #[cfg(not(target_arch = "arm"))]
         let _ = (&mut pad, drive);
@@ -374,7 +377,7 @@ impl Drop for OutputPad {
         #[cfg(target_arch = "arm")]
         // SAFETY: `new` requires exclusive ownership of the pad.
         unsafe {
-            self.0.set_mode(super::PAL_MODE_INPUT);
+            self.0.set_mode(crate::stm32::ws2812::PAL_MODE_INPUT);
         }
     }
 }
@@ -435,7 +438,7 @@ fn bsrr_masks(pin: u32) -> Option<(u32, u32)> {
 /// # Examples
 ///
 /// ```
-/// use vescpkg_rs::stm32::ws2812::{Grb, Ws2812Bitbang};
+/// use vescpkg_rs::leds::{Grb, Ws2812Bitbang};
 /// use vescpkg_rs::{DigitalOutputMode, DigitalPin, Firmware, FirmwareEffects};
 ///
 /// fn open_strip(fw: &Firmware, io: &FirmwareEffects) -> Option<Ws2812Bitbang> {
@@ -626,7 +629,7 @@ impl Ws2812Bitbang {
     /// have a [`FirmwareEffects`]:
     ///
     /// ```compile_fail
-    /// use vescpkg_rs::stm32::ws2812::Ws2812Bitbang;
+    /// use vescpkg_rs::leds::Ws2812Bitbang;
     /// use vescpkg_rs::NoSlowIo;
     ///
     /// fn reject_in_imu_callback(strip: &mut Ws2812Bitbang, lock: &mut NoSlowIo) {
@@ -674,7 +677,6 @@ impl Ws2812Bitbang {
     /// LEDs past the end of `pixels` keep their color, because this driver does
     /// not know how long the strip is. To turn them off, include
     /// [`Grb::OFF`](super::Grb::OFF) pixels for them. An empty slice does nothing.
-    /// [`Ws2812Strip::write`](super::Ws2812Strip::write) differs on both points.
     ///
     /// # Errors
     ///
@@ -686,7 +688,7 @@ impl Ws2812Bitbang {
     ///
     /// ```
     /// use vescpkg_rs::FirmwareEffects;
-    /// use vescpkg_rs::stm32::ws2812::{Grb, Ws2812Bitbang, Ws2812BitbangError};
+    /// use vescpkg_rs::leds::{Grb, Ws2812Bitbang, Ws2812BitbangError};
     ///
     /// /// Light one LED of an eight-LED strip and turn the others off.
     /// fn show_position(
@@ -706,7 +708,18 @@ impl Ws2812Bitbang {
         pixels: &[P],
         io: &FirmwareEffects,
     ) -> Result<(), Ws2812BitbangError> {
-        self.write_bytes(pixel::as_wire_bytes(pixels), io)
+        self.write_bytes(P::slice_as_bytes(pixels), io)
+    }
+
+    /// Borrow this bitbang strip together with `io` as a universal [`LedStrip`].
+    ///
+    /// Generic display code written against [`LedStrip`] can then drive
+    /// bitbang, DMA ([`Ws2812Strip`](super::Ws2812Strip)), and Cortex-M0 LCM
+    /// strips identically, while still refusing to compile inside hot callbacks
+    /// that lack [`FirmwareEffects`].
+    #[must_use]
+    pub fn with_io<'a>(&'a mut self, io: &'a FirmwareEffects) -> Ws2812BitbangSession<'a> {
+        Ws2812BitbangSession { strip: self, io }
     }
 
     /// Close the strip and get its pin back, set low.
@@ -719,6 +732,21 @@ impl Ws2812Bitbang {
             PinOwner::Digital(pin) => Some(pin),
             PinOwner::Pad(_) => None,
         }
+    }
+}
+
+/// Zero-cost borrow pairing a [`Ws2812Bitbang`] strip with [`FirmwareEffects`]
+/// so it implements the universal [`LedStrip`] trait.
+pub struct Ws2812BitbangSession<'a> {
+    strip: &'a mut Ws2812Bitbang,
+    io: &'a FirmwareEffects,
+}
+
+impl LedStrip for Ws2812BitbangSession<'_> {
+    type Error = Ws2812BitbangError;
+
+    fn write_bytes(&mut self, wire_bytes: &[u8]) -> Result<(), Self::Error> {
+        self.strip.write_bytes(wire_bytes, self.io)
     }
 }
 

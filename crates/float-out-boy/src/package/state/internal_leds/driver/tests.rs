@@ -8,10 +8,11 @@ use crate::{
         FloatOutBoyStatusBarConfig,
     },
 };
+use vescpkg_rs::leds::OutputDrive;
+use vescpkg_rs::leds::dma::{ONE_PULSE, RESET_PULSE, ZERO_PULSE};
 use vescpkg_rs::stm32::ws2812::{
-    ONE_PULSE, OutputDrive, RESET_PULSE, ZERO_PULSE, host_last_setup, host_quiesce_count,
-    host_restart_count, host_setup_count, host_teardown_count, reset_host_state,
-    set_host_fail_quiesce, set_host_fail_setup, set_host_fail_teardown,
+    host_last_setup, host_quiesce_count, host_restart_count, host_setup_count, host_teardown_count,
+    reset_host_state, set_host_fail_quiesce, set_host_fail_setup, set_host_fail_teardown,
 };
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{Ratio, VescSeconds};
@@ -326,6 +327,16 @@ mod proptests {
         }
     }
 
+    struct CountingSink(usize);
+
+    impl vescpkg_rs::leds::PixelSink for CountingSink {
+        type Error = vescpkg_rs::leds::Ws2812Error;
+        fn write_wire_bytes(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(())
+        }
+    }
+
     proptest! {
         #![proptest_config(proptest_config())]
 
@@ -364,13 +375,9 @@ mod proptests {
             let required = FloatOutBoyInternalLedDriver::required_pulse_count(hardware);
             prop_assert!(required.is_some(), "valid strip configuration must fit the pulse buffer");
             let required = required.expect("checked above");
-            let mut pulses = vec![0_u16; required];
             let strips = super::order_strips(hardware);
-            prop_assert!(super::super::encode(
-                &strips,
-                &renderer,
-                &mut pulses[..required - 1]
-            ));
+            let mut sink = CountingSink(0);
+            prop_assert!(super::super::encode(&strips, &renderer, &mut sink).is_ok());
 
             let channel_count = match order {
                 FloatOutBoyLedColorOrder::Grb | FloatOutBoyLedColorOrder::Rgb => 3,
@@ -378,8 +385,7 @@ mod proptests {
             };
             let expected = usize::from(pixel_count) * channel_count * 8 + 1;
             prop_assert_eq!(required, expected);
-            prop_assert_eq!(pulses.len(), expected);
-            prop_assert_eq!(pulses[required - 1], 0);
+            prop_assert_eq!(sink.0 * 8 + 1, expected);
 
             let emitted_data_pulses: usize = colors.iter().take(usize::from(pixel_count))
                 .map(|rgba| rgba.iter().take(channel_count).map(|_| 8_usize).sum::<usize>())

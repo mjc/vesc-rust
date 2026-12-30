@@ -1,5 +1,5 @@
 use super::*;
-use vescpkg_rs::stm32::ws2812::{ONE_PULSE, ZERO_PULSE};
+use vescpkg_rs::leds::dma::{ONE_PULSE, RESET_PULSE, ZERO_PULSE, encode_byte};
 
 const fn snapshot() -> StatusLedSnapshot {
     StatusLedSnapshot::from_activity(
@@ -44,7 +44,10 @@ fn footpad_state_uses_refloat_strict_two_volt_threshold_and_bit_values() {
 #[test]
 fn pad_overlay_blends_by_the_stronger_sensor_and_uses_saved_lights_on_brightness() {
     assert_eq!(STATUS_BRIGHTNESS_PERCENT, 20);
-    assert_eq!(blend_color([100, 50, 0], [0, 100, 200], 0.5), [50, 75, 100]);
+    assert_eq!(
+        Color::rgb(100, 50, 0).blend(Color::rgb(0, 100, 200), 128),
+        Color::rgb(50, 75, 100)
+    );
 
     let mut pixels = [[0; 3]; LED_COUNT];
     encode_status_bar_with_levels(
@@ -60,8 +63,8 @@ fn pad_overlay_blends_by_the_stronger_sensor_and_uses_saved_lights_on_brightness
     );
     // The inactive side blends toward black; the active side blends toward its
     // 20%-brightness blue sensor color, with the inner pixel at 60% intensity.
-    assert_eq!(pixels[0], [0, 9, 13]);
-    assert_eq!(pixels[4], [0, 96, 7]);
+    assert_eq!(pixels[0], [0, 10, 13]);
+    assert_eq!(pixels[4], [0, 95, 8]);
     assert_eq!(pixels[9], [0, 0, 0]);
 }
 
@@ -248,29 +251,32 @@ fn status_colors_cover_priority_and_modes() {
 
 #[test]
 fn pulse_encoding_uses_expected_length_and_timings() {
-    let mut pulses = [0_u16; DATA_PULSES];
-    let snapshot = StatusLedSnapshot::Fault;
-    assert!(encode_pulses(snapshot, &mut pulses));
-    assert_eq!(pulses.len(), LED_COUNT * 24);
+    let fw = vescpkg_rs::testing::FirmwareTest::new();
+    let mut leds = StatusLeds::new();
+    assert!(leds.open(*fw.firmware(), OutputPin::B6));
+    let opened_at = leds.last_paint.expect("open records initial paint time");
+    let ready = vescpkg_rs::SystemInstant::from_ticks(opened_at.as_ticks().wrapping_add(200));
+    assert!(leds.paint(StatusLedSnapshot::Fault, ready));
+
+    let pulses = leds.strip.as_ref().expect("strip open").pulses_for_test();
+    assert_eq!(pulses.len(), LED_COUNT * 24 + 1);
     assert_eq!(ZERO_PULSE, 31);
     assert_eq!(ONE_PULSE, 72);
     const { assert!(ONE_PULSE > ZERO_PULSE * 2) };
     assert_eq!(&pulses[..8], &encode_byte(0)); // first GRB channel is green
-    assert_eq!(&pulses[8..16], &encode_byte(255));
-
-    let mut short_pulses = [0_u16; DATA_PULSES - 1];
-    assert!(!encode_pulses(snapshot, &mut short_pulses));
-    let mut oversized_pulses = [0_u16; MAX_PULSES];
-    assert!(!encode_pulses(snapshot, &mut oversized_pulses));
+    assert_eq!(&pulses[8..16], &encode_byte(255)); // red
+    assert_eq!(&pulses[16..24], &encode_byte(0)); // blue
+    assert_eq!(pulses[LED_COUNT * 24], RESET_PULSE);
+    leds.close();
 }
 
 #[test]
 fn starts_closed_and_paint_is_a_noop() {
     let mut leds = StatusLeds::new();
-    assert!(matches!(leds.strip, StripState::Closed));
+    assert!(leds.strip.is_none());
     assert!(!leds.paint(snapshot(), vescpkg_rs::SystemInstant::from_ticks(0)));
     leds.close();
-    assert!(matches!(leds.strip, StripState::Closed));
+    assert!(leds.strip.is_none());
 }
 
 #[test]

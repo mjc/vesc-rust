@@ -2,6 +2,7 @@
 members = [
     "crates/refloat-protocol",
     "crates/vesc-math",
+    "crates/vesc-leds",
     "crates/vescpkg-rs-sys",
     "crates/vesc-units",
     "crates/vescpkg-build-support",
@@ -30,6 +31,7 @@ members = [
     "crates/vesc-ui-codegen",
 ]
 default-members = [
+    "crates/vesc-leds",
     "crates/refloat-protocol",
     "crates/cargo-vescpkg",
     "crates/vescpkg-client",

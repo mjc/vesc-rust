@@ -137,6 +137,9 @@ pub mod fault_history;
 pub mod firmware;
 mod firmware_str;
 pub mod gnss;
+/// Portable LED pixel types, declarative patterns, and strip traits re-exported
+/// from [`vesc_leds`].
+pub mod leds;
 mod lifecycle_core;
 pub mod logging;
 /// Hardware `vsqrt.f32` override on Cortex-M4F; falls back to `vesc_math::sqrt`.

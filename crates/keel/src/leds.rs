@@ -2,9 +2,10 @@
 
 use crate::control::ArmedMode;
 use vescpkg_rs::Ratio;
-#[cfg(test)]
-use vescpkg_rs::stm32::ws2812::encode_byte;
-use vescpkg_rs::stm32::ws2812::{OutputDrive, OutputPin, Ws2812Strip, encode_bytes};
+use vescpkg_rs::leds::{
+    Color, Footpads, Gauge, Grb, OutputDrive, OutputPin, Pattern, PixelContext, Solid, SolidPixels,
+    Ws2812Strip, scale_pct_to_u8,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -39,9 +40,9 @@ impl FootpadState {
 }
 
 pub(crate) const LED_COUNT: usize = 10;
+const LED_COUNT_U8: u8 = 10;
 pub(crate) const STATUS_BRIGHTNESS_PERCENT: u8 = 20;
-const DATA_PULSES: usize = LED_COUNT.saturating_mul(24);
-const MAX_PULSES: usize = DATA_PULSES.saturating_add(1);
+const STATUS_BRIGHTNESS: u8 = scale_pct_to_u8(STATUS_BRIGHTNESS_PERCENT);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg(test)]
@@ -113,8 +114,9 @@ impl StatusLedSnapshot {
     }
 }
 
+#[cfg(test)]
 const OFF: [u8; 3] = [0, 0, 0];
-const FOOTPAD_COLOR: [u8; 3] = [0, 192, 255];
+const FOOTPAD_COLOR: Color = Color::rgb(0, 192, 255).scaled(STATUS_BRIGHTNESS);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct FootpadFade {
@@ -139,6 +141,10 @@ impl FootpadFade {
         let targets = footpad_targets(snapshot);
         self.left = rate_limit(self.left, if targets.0 { 1.0 } else { 0.0 }, dt);
         self.right = rate_limit(self.right, if targets.1 { 1.0 } else { 0.0 }, dt);
+    }
+
+    const fn levels(self) -> (f32, f32) {
+        (self.left, self.right)
     }
 }
 
@@ -175,6 +181,65 @@ fn rate_limit(current: f32, target: f32, elapsed_seconds: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BaseBar {
+    Solid(Solid),
+    Gauge(Gauge),
+}
+
+impl Pattern for BaseBar {
+    #[inline]
+    fn sample(&self, ctx: PixelContext) -> Color {
+        match self {
+            Self::Solid(solid) => solid.sample(ctx),
+            Self::Gauge(gauge) => gauge.sample(ctx),
+        }
+    }
+}
+
+fn level_to_u8(level: f32) -> u8 {
+    vesc_protocol::buffer::saturating_trunc_f32_to_u8(level * 255.0 + 0.5)
+}
+
+fn status_bar_pattern(snapshot: StatusLedSnapshot, sensor_levels: (f32, f32)) -> impl Pattern {
+    let (base, overlay_allowed) = match snapshot {
+        StatusLedSnapshot::Fault => (BaseBar::Solid(Solid(Color::RED)), false),
+        StatusLedSnapshot::Disarmed { battery, .. } => {
+            let (lit, soc_color) = battery_soc_gauge(battery);
+            let dim = Color::rgb(
+                soc_color.red() >> 2,
+                soc_color.green() >> 2,
+                soc_color.blue() >> 2,
+            );
+            (BaseBar::Gauge(Gauge::new(lit, dim)), true)
+        }
+        StatusLedSnapshot::ArmedIdle { battery, .. } => {
+            let (lit, soc_color) = battery_soc_gauge(battery);
+            (BaseBar::Gauge(Gauge::new(lit, soc_color).centered()), true)
+        }
+        StatusLedSnapshot::DrivingWarning => (BaseBar::Solid(Solid(Color::rgb(255, 72, 0))), false),
+        StatusLedSnapshot::DrivingNormal { mode, .. } => {
+            // Low-current mint indicator; ride mode slightly shifts the hue.
+            let color = if mode == ArmedMode::Ride {
+                Color::rgb(42, 89, 65)
+            } else {
+                Color::rgb(48, 80, 64)
+            };
+            (BaseBar::Solid(Solid(color)), true)
+        }
+    };
+
+    let (left, right) = if overlay_allowed {
+        (level_to_u8(sensor_levels.0), level_to_u8(sensor_levels.1))
+    } else {
+        (0, 0)
+    };
+    let blend = left.max(right);
+    Footpads::new(left, right, FOOTPAD_COLOR)
+        .with_inner_dim()
+        .over(base, blend)
+}
+
 #[cfg(test)]
 pub(crate) fn encode_status_bar(snapshot: StatusLedSnapshot, out: &mut [[u8; 3]; LED_COUNT]) {
     let (left, right) = if snapshot.is_fault() {
@@ -186,110 +251,41 @@ pub(crate) fn encode_status_bar(snapshot: StatusLedSnapshot, out: &mut [[u8; 3];
     encode_status_bar_with_levels(snapshot, levels, out);
 }
 
+#[cfg(test)]
 fn encode_status_bar_with_levels(
     snapshot: StatusLedSnapshot,
     sensor_levels: (f32, f32),
     out: &mut [[u8; 3]; LED_COUNT],
 ) {
-    out.fill(OFF);
-    match snapshot {
-        StatusLedSnapshot::Fault => {
-            out.fill([255, 0, 0]);
-            return;
-        }
-        StatusLedSnapshot::Disarmed { battery, .. } => {
-            let (lit, soc_color) = battery_soc_pixels(battery);
-            for pixel in out.iter_mut().take(lit) {
-                let [r, g, b] = soc_color;
-                *pixel = [r / 4, g / 4, b / 4];
-            }
-        }
-        StatusLedSnapshot::ArmedIdle { battery, .. } => {
-            let (lit, soc_color) = battery_soc_pixels(battery);
-            let half = LED_COUNT / 2;
-            for (index, pixel) in out.iter_mut().enumerate() {
-                if index >= half.saturating_sub(lit / 2)
-                    && index < half.saturating_add(lit.div_ceil(2))
-                {
-                    *pixel = soc_color;
-                }
-            }
-        }
-        StatusLedSnapshot::DrivingWarning => out.fill([255, 72, 0]),
-        StatusLedSnapshot::DrivingNormal { mode, .. } => {
-            // Low-current mint indicator; ride mode slightly shifts the hue.
-            out.fill(if mode == ArmedMode::Ride {
-                [42, 89, 65]
-            } else {
-                [48, 80, 64]
-            });
-        }
-    }
-    let overlay_allowed = match snapshot {
-        StatusLedSnapshot::Disarmed { .. }
-        | StatusLedSnapshot::ArmedIdle { .. }
-        | StatusLedSnapshot::DrivingNormal { .. } => true,
-        StatusLedSnapshot::Fault | StatusLedSnapshot::DrivingWarning => false,
-    };
-    if overlay_allowed && (sensor_levels.0 > 0.0 || sensor_levels.1 > 0.0) {
-        let blend = sensor_levels.0.max(sensor_levels.1);
-        for (index, pixel) in out.iter_mut().enumerate() {
-            let (level, inner) = if index < LED_COUNT / 2 {
-                (sensor_levels.0, index == LED_COUNT / 2 - 1)
-            } else {
-                (sensor_levels.1, index == LED_COUNT / 2)
-            };
-            let brightness = f32::from(STATUS_BRIGHTNESS_PERCENT) / 100.0
-                * level
-                * if inner { 0.6 } else { 1.0 };
-            let overlay = scale_color(FOOTPAD_COLOR, brightness);
-            *pixel = blend_color(*pixel, overlay, blend);
-        }
+    let pattern = status_bar_pattern(snapshot, sensor_levels);
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let pos = u8::try_from(idx).unwrap_or(u8::MAX);
+        let color = pattern.sample(PixelContext {
+            pos,
+            len: LED_COUNT_U8,
+            phase: 0,
+        });
+        *slot = [color.red(), color.green(), color.blue()];
     }
 }
 
-fn scale_color(color: [u8; 3], brightness: f32) -> [u8; 3] {
-    color.map(|channel| {
-        let scaled = f32::from(channel) * brightness + 0.5;
-        vesc_protocol::buffer::saturating_trunc_f32_to_u8(scaled)
-    })
-}
-
-fn blend_color(base: [u8; 3], overlay: [u8; 3], blend: f32) -> [u8; 3] {
-    let [base_red, base_green, base_blue] = base;
-    let [overlay_red, overlay_green, overlay_blue] = overlay;
-    let blend = blend.clamp(0.0, 1.0);
-    [
-        blend_channel(base_red, overlay_red, blend),
-        blend_channel(base_green, overlay_green, blend),
-        blend_channel(base_blue, overlay_blue, blend),
-    ]
-}
-
-fn blend_channel(base: u8, overlay: u8, blend: f32) -> u8 {
-    let blend = blend.clamp(0.0, 1.0);
-    let base = f32::from(base);
-    let overlay = f32::from(overlay);
-    vesc_protocol::buffer::saturating_trunc_f32_to_u8(overlay * blend + base * (1.0 - blend))
-}
-
-fn battery_soc_pixels(battery_fraction: Ratio) -> (usize, [u8; 3]) {
+fn battery_soc_gauge(battery_fraction: Ratio) -> (u8, Color) {
     let fraction = battery_fraction.as_ratio();
+    let max_leds = u8::try_from(LED_COUNT).unwrap_or(u8::MAX);
     let lit = if battery_fraction.is_zero() {
         0
     } else {
-        let scaled = fraction * f32::from(u8::try_from(LED_COUNT).unwrap_or(u8::MAX));
-        usize::try_from(vesc_protocol::buffer::saturating_trunc_f32_to_u32(scaled))
-            .unwrap_or(LED_COUNT)
+        let scaled = fraction * f32::from(max_leds);
+        vesc_protocol::buffer::saturating_trunc_f32_to_u8(scaled)
             .saturating_add(1)
-            .min(LED_COUNT)
+            .min(max_leds)
     };
     let color = if fraction >= 0.5 {
-        [0, 180, 0]
+        Color::rgb(0, 180, 0)
     } else if fraction >= 0.2 {
-        [220, 150, 0]
+        Color::rgb(220, 150, 0)
     } else {
-        [220, 0, 0]
+        Color::rgb(220, 0, 0)
     };
     (lit, color)
 }
@@ -298,21 +294,15 @@ const MIN_PAINT_INTERVAL: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_millis(20);
 
 pub(crate) struct StatusLeds {
-    strip: StripState,
+    strip: Option<Ws2812Strip>,
     footpad_fade: FootpadFade,
     last_paint: Option<vescpkg_rs::SystemInstant>,
-}
-
-enum StripState {
-    Closed,
-    Open(Ws2812Strip<MAX_PULSES>),
-    CloseFailed(Ws2812Strip<MAX_PULSES>),
 }
 
 impl StatusLeds {
     pub(crate) const fn new() -> Self {
         Self {
-            strip: StripState::Closed,
+            strip: None,
             footpad_fade: FootpadFade {
                 left: 0.0,
                 right: 0.0,
@@ -323,33 +313,28 @@ impl StatusLeds {
     }
 
     pub(crate) fn open(&mut self, fw: vescpkg_rs::Firmware, pin: OutputPin) -> bool {
-        match &self.strip {
-            StripState::Open(_) => return true,
-            StripState::CloseFailed(_) => {
-                let StripState::CloseFailed(strip) =
-                    core::mem::replace(&mut self.strip, StripState::Closed)
-                else {
-                    return false;
-                };
-                match strip.close() {
-                    Ok(()) => {}
-                    Err(strip) => {
-                        self.strip = StripState::CloseFailed(strip);
-                        return false;
-                    }
-                }
+        if let Some(strip) = self.strip.as_mut() {
+            if strip.is_operational() {
+                return true;
             }
-            StripState::Closed => {}
-        }
-        match Ws2812Strip::try_open(pin, OutputDrive::PushPull, MAX_PULSES) {
-            Ok(strip) => {
-                // Keep the initial off frame and reset intact until MIN_PAINT_INTERVAL elapses.
-                self.last_paint = Some(fw.clock().now());
-                self.strip = StripState::Open(strip);
-                true
+            if strip.try_stop().is_err() {
+                return false;
             }
-            Err(_) => false,
+            self.strip = None;
         }
+        let Ok(mut strip) = Ws2812Strip::open(pin, OutputDrive::PushPull) else {
+            return false;
+        };
+        if strip
+            .write_source(&SolidPixels::new(Grb::OFF, LED_COUNT))
+            .is_err()
+        {
+            return false;
+        }
+        // Keep the initial off frame and reset intact until MIN_PAINT_INTERVAL elapses.
+        self.last_paint = Some(fw.clock().now());
+        self.strip = Some(strip);
+        true
     }
 
     pub(crate) fn paint(
@@ -358,7 +343,7 @@ impl StatusLeds {
         now: vescpkg_rs::SystemInstant,
     ) -> bool {
         self.footpad_fade.update(snapshot, now);
-        let StripState::Open(strip) = &mut self.strip else {
+        let Some(strip) = self.strip.as_mut().filter(|strip| strip.is_operational()) else {
             return false;
         };
         if self
@@ -367,8 +352,9 @@ impl StatusLeds {
         {
             return true;
         }
+        let pattern = status_bar_pattern(snapshot, self.footpad_fade.levels());
         let ok = strip
-            .paint(|pulses| encode_pulses_with_levels(snapshot, self.footpad_fade.levels(), pulses))
+            .write_pattern::<Grb>(&pattern, LED_COUNT_U8, 0)
             .is_ok();
         if ok {
             self.last_paint = Some(now);
@@ -377,56 +363,13 @@ impl StatusLeds {
     }
 
     pub(crate) fn close(&mut self) {
-        let state = core::mem::replace(&mut self.strip, StripState::Closed);
-        match state {
-            StripState::Closed => {}
-            StripState::Open(strip) | StripState::CloseFailed(strip) => {
-                self.strip = match strip.close() {
-                    Ok(()) => {
-                        self.last_paint = None;
-                        StripState::Closed
-                    }
-                    Err(strip) => StripState::CloseFailed(strip),
-                };
-            }
+        if let Some(strip) = self.strip.as_mut()
+            && strip.try_stop().is_ok()
+        {
+            self.strip = None;
+            self.last_paint = None;
         }
     }
-}
-
-impl FootpadFade {
-    const fn levels(self) -> (f32, f32) {
-        (self.left, self.right)
-    }
-}
-
-#[cfg(test)]
-fn encode_pulses(snapshot: StatusLedSnapshot, pulses: &mut [u16]) -> bool {
-    let (left, right) = if snapshot.is_fault() {
-        (false, false)
-    } else {
-        footpad_targets(snapshot)
-    };
-    let levels = (if left { 1.0 } else { 0.0 }, if right { 1.0 } else { 0.0 });
-    encode_pulses_with_levels(snapshot, levels, pulses)
-}
-
-fn encode_pulses_with_levels(
-    snapshot: StatusLedSnapshot,
-    levels: (f32, f32),
-    pulses: &mut [u16],
-) -> bool {
-    if pulses.len() != DATA_PULSES {
-        return false;
-    }
-    let mut pixels = [[0; 3]; LED_COUNT];
-    encode_status_bar_with_levels(snapshot, levels, &mut pixels);
-    // WS2812 uses GRB channel order, most significant bit first.
-    for (dst, [red, green, blue]) in pulses.as_chunks_mut::<24>().0.iter_mut().zip(pixels) {
-        if encode_bytes(dst, &[green, red, blue]) != Some(24) {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
