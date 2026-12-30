@@ -215,4 +215,44 @@ fn digital_gpio_leases_implement_embedded_hal_input_and_output_pins() {
     let _: Result<bool, core::convert::Infallible> = input.is_high();
     let levels = sample_input(&mut input).expect("generic embedded-hal InputPin sample");
     assert_eq!(levels, (false, true));
+    drop(input);
+
+    let mut owned_out: vescpkg_rs::OwnedDigitalOutputPin = gpio
+        .into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
+        .expect("owned output pin");
+    drive_output(&mut owned_out).expect("generic embedded-hal OutputPin drive on owned pin");
+}
+
+#[test]
+fn owned_digital_output_pin_holds_exclusive_lease_until_dropped() {
+    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+    let gpio = firmware.gpio();
+    firmware.clear_digital_writes();
+
+    let mut owned: vescpkg_rs::OwnedDigitalOutputPin = gpio
+        .into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
+        .expect("owned digital output");
+
+    assert!(matches!(
+        gpio.acquire_digital(DigitalPin::PPM),
+        Err(GpioError::Busy)
+    ));
+    owned
+        .write(DigitalOutputLevel::High)
+        .expect("drive owned high");
+    assert_eq!(
+        firmware.last_digital_write(),
+        Some((DigitalPin::PPM, DigitalOutputLevel::High))
+    );
+    owned
+        .write(DigitalOutputLevel::Low)
+        .expect("drive owned low");
+    assert_eq!(
+        firmware.last_digital_write(),
+        Some((DigitalPin::PPM, DigitalOutputLevel::Low))
+    );
+    assert_eq!(firmware.digital_write_count(), 2);
+
+    drop(owned);
+    assert!(gpio.acquire_digital(DigitalPin::PPM).is_ok());
 }

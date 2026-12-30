@@ -387,11 +387,11 @@ fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
     pkg.with_state_mut(FloatOutBoyPackageState::force_beeper_on);
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
-    assert!(worker.inner().beeper_pin_configured);
+    assert!(worker.inner().beeper_pin.is_some());
     pkg.with_state_mut(|state| {
-        assert!(
-            !state.take_beeper_configuration_request(&mut worker.inner_mut().beeper_pin_configured)
-        );
+        let mut configured = worker.inner().beeper_pin.is_some();
+        assert!(!state.take_beeper_configuration_request(&mut configured));
+        assert!(configured);
     });
 }
 #[test]
@@ -1050,6 +1050,8 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     assert!(aux.step().is_some());
     assert!(worker.step().is_some());
     assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+    assert!(worker.inner().beeper_pin.is_none());
+    assert!(fw.gpio().acquire_digital(DigitalPin::PPM).is_ok());
     for enabled in [1, 0, 1] {
         config[248] = enabled;
         pkg.with_state_mut(|state| {
@@ -1059,16 +1061,23 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
         fw.advance_us(2_000);
         assert!(worker.step().is_some());
         assert_eq!(fw.last_digital_write(), None);
+        assert!(worker.inner().beeper_pin.is_none());
     }
     config[232] = FloatOutBoyLedMode::Off.id();
     assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert_eq!(fw.last_digital_write(), None);
+    assert!(worker.inner().beeper_pin.is_none());
     assert!(aux.step().is_some());
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert!(fw.last_digital_write().is_some());
+    assert!(worker.inner().beeper_pin.is_some());
+    assert!(matches!(
+        fw.gpio().acquire_digital(DigitalPin::PPM),
+        Err(GpioError::Busy)
+    ));
 }
 
 #[test]

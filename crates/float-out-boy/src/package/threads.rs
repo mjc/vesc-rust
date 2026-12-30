@@ -132,12 +132,6 @@ fn initialize_float_out_boy_runtime_state(
     state.initialize_balance_filter(orientation);
 }
 
-fn read_float_out_boy_footpads(gpio: vescpkg_rs::Gpio) -> (AdcVoltage, AdcVoltage) {
-    let zero = AdcVoltage::new(vescpkg_rs::Voltage::ZERO);
-    let sample = |pin| gpio.sample_analog(pin).ok().flatten().unwrap_or(zero);
-    (sample(AnalogPin::ADC1), sample(AnalogPin::ADC2))
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn spawn_float_out_boy_threads(
     ctx: &mut vescpkg_rs::PackageStartContext<'_, crate::FloatOutBoyPackage>,
@@ -438,19 +432,27 @@ fn run_main_thread_startup_config(
     })
 }
 
+struct MainStartupOutcome {
+    beeper_pin: Option<vescpkg_rs::OwnedDigitalOutputPin>,
+}
+
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn run_main_thread_startup(
     shared: &FloatOutBoyShared,
     seed: &mut MainWorkerSeed,
     firmware: Firmware,
     io: &mut FirmwareEffects,
-) -> Option<bool> {
+) -> Option<MainStartupOutcome> {
     let startup_time = firmware.clock().now();
     let configure_beeper = run_main_thread_startup_config(shared, seed, io, startup_time)?;
-    if configure_beeper {
-        let _ = firmware
+    let mut beeper_pin = None;
+    if configure_beeper
+        && let Ok(mut pin) = firmware
             .gpio()
-            .write_digital(DigitalPin::PPM, FloatOutBoyBeeperLevel::Low);
+            .into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
+    {
+        let _ = pin.write(FloatOutBoyBeeperLevel::Low);
+        beeper_pin = Some(pin);
     }
     super::state::migrate_legacy_firmware_imu_settings(io);
     let imu_frequency = firmware.settings().imu_sample_rate();
@@ -467,12 +469,12 @@ fn run_main_thread_startup(
     })?;
     shared.configure_data_recorder_sample_rate(imu_filter_frequency, io);
     shared.signal_startup();
-    Some(configure_beeper)
+    Some(MainStartupOutcome { beeper_pin })
 }
 
 pub(crate) struct FloatOutBoyMainWorker {
     seed: MainWorkerSeed,
-    beeper_pin_configured: bool,
+    beeper_pin: Option<vescpkg_rs::OwnedDigitalOutputPin>,
     timing: FixedRateLoopTiming,
     loop_timer: vescpkg_rs::HighResInstant,
     backup_odometer: OdometerMeters,
@@ -482,19 +484,47 @@ pub(crate) struct FloatOutBoyMainWorker {
 }
 
 impl FloatOutBoyMainWorker {
+    fn apply_beeper_output(
+        &mut self,
+        gpio: vescpkg_rs::Gpio,
+        configured: bool,
+        level: Option<FloatOutBoyBeeperLevel>,
+    ) {
+        if !configured {
+            self.beeper_pin = None;
+            return;
+        }
+        if self.beeper_pin.is_none()
+            && let Ok(pin) =
+                gpio.into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
+        {
+            self.beeper_pin = Some(pin);
+        }
+        if let Some(level) = level
+            && let Some(pin) = &mut self.beeper_pin
+        {
+            let _ = pin.write(level);
+        }
+    }
+
     fn run_tick(
         &mut self,
         shared: &FloatOutBoyShared,
         firmware: Firmware,
         io: &mut FirmwareEffects,
         elapsed: VescSeconds,
-    ) -> Option<FloatOutBoyBeeperLevel> {
-        let footpads = match &self.footpad_adcs {
-            Some((adc1, adc2)) => {
-                let zero = AdcVoltage::new(vescpkg_rs::Voltage::ZERO);
-                (adc1.read().unwrap_or(zero), adc2.read().unwrap_or(zero))
-            }
-            None => read_float_out_boy_footpads(firmware.gpio()),
+    ) {
+        let zero = AdcVoltage::new(vescpkg_rs::Voltage::ZERO);
+        if self.footpad_adcs.is_none()
+            && let Ok(adc1) = firmware.gpio().into_analog(AnalogPin::ADC1)
+            && let Ok(adc2) = firmware.gpio().into_analog(AnalogPin::ADC2)
+        {
+            self.footpad_adcs = Some((adc1, adc2));
+        }
+        let footpads = if let Some((adc1, adc2)) = &self.footpad_adcs {
+            (adc1.read().unwrap_or(zero), adc2.read().unwrap_or(zero))
+        } else {
+            (zero, zero)
         };
         let sample = super::state::MainSample {
             footpads,
@@ -521,6 +551,7 @@ impl FloatOutBoyMainWorker {
             .wrapping_add(1)
             .wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
 
+        let mut beeper_configured = self.beeper_pin.is_some();
         let (beeper_level, audio, recorder_trigger, recorder_sample_rate) = shared
             .main_state
             .with_mut(&mut self.seed.main_state, |state| {
@@ -560,7 +591,7 @@ impl FloatOutBoyMainWorker {
                 {
                     recorder_sample_rate = Some(rate);
                 }
-                let level = take_beeper_output(state, &mut self.beeper_pin_configured, alert_level);
+                let level = take_beeper_output(state, &mut beeper_configured, alert_level);
                 shared.publish_main_tick_snapshots(state, &mut self.seed.tx, now);
                 (level, audio, recorder_trigger, recorder_sample_rate)
             })
@@ -575,7 +606,7 @@ impl FloatOutBoyMainWorker {
         if let Some(command) = audio {
             command.apply(firmware.audio());
         }
-        beeper_level
+        self.apply_beeper_output(firmware.gpio(), beeper_configured, beeper_level);
     }
 }
 
@@ -588,7 +619,8 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
         fw: &Firmware,
         io: &mut FirmwareEffects,
     ) -> Option<Self> {
-        let beeper_pin_configured = run_main_thread_startup(shared, &mut seed, *fw, io)?;
+        let MainStartupOutcome { beeper_pin } =
+            run_main_thread_startup(shared, &mut seed, *fw, io)?;
         let footpad_adcs = fw
             .gpio()
             .into_analog(AnalogPin::ADC1)
@@ -602,7 +634,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
         let backup_odometer = fw.telemetry().odometer();
         Some(Self {
             seed,
-            beeper_pin_configured,
+            beeper_pin,
             timing: FixedRateLoopTiming::from_sample_rate(
                 crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
             ),
@@ -627,9 +659,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
     ) -> Option<Duration> {
         let elapsed = fw.clock().high_res_elapsed_since(self.loop_timer);
         self.loop_timer = fw.clock().high_res_now();
-        if let Some(level) = self.run_tick(shared, *fw, io, elapsed) {
-            let _ = fw.gpio().write_digital(DigitalPin::PPM, level);
-        }
+        self.run_tick(shared, *fw, io, elapsed);
         Some(
             self.timing
                 .sleep_after_work(fw.clock().high_res_elapsed_since(self.loop_timer)),

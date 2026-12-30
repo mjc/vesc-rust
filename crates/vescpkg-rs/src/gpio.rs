@@ -338,6 +338,29 @@ impl Gpio {
         })
     }
 
+    /// Consume this capability handle to acquire persistent exclusive ownership
+    /// of a digital output pin, configuring `mode` once.
+    ///
+    /// Dropping the returned [`OwnedDigitalOutputPin`] releases the pin lease.
+    pub fn into_digital_output(
+        self,
+        pin: DigitalPin,
+        mode: DigitalOutputMode,
+    ) -> Result<OwnedDigitalOutputPin, GpioError> {
+        let leases = self.lease_state()?;
+        let token = claim(leases, pin.0.0)?;
+        if !set_mode(&self, pin.raw(), mode.gpio_mode()) {
+            leases.release(token);
+            return Err(GpioError::FirmwareRejected);
+        }
+        Ok(OwnedDigitalOutputPin {
+            gpio: self,
+            pin,
+            token,
+            leases,
+        })
+    }
+
     fn claim_analog(
         &self,
         pin: AnalogPin,
@@ -620,6 +643,53 @@ impl Drop for OwnedAnalogPin {
     }
 }
 
+/// An owned, non-cloneable digital output GPIO handle configured once.
+///
+/// Unlike [`DigitalGpioLease`], this type owns its [`Gpio`] capability handle
+/// and `'static` lease bitmap reference, so it can be stored directly inside
+/// long-lived package or handler state without borrowing a temporary handle.
+#[must_use = "dropping OwnedDigitalOutputPin immediately releases exclusive ownership of the digital pin"]
+pub struct OwnedDigitalOutputPin {
+    gpio: Gpio,
+    pin: DigitalPin,
+    token: u32,
+    leases: &'static AtomicBitmask,
+}
+
+impl OwnedDigitalOutputPin {
+    /// Drive the owned digital output without re-claiming the lease or
+    /// reconfiguring its pin mode.
+    pub fn write(&mut self, level: DigitalOutputLevel) -> Result<(), GpioError> {
+        if write(&self.gpio, self.pin.0, level) {
+            Ok(())
+        } else {
+            Err(GpioError::FirmwareRejected)
+        }
+    }
+}
+
+#[cfg(feature = "embedded-hal")]
+impl embedded_hal::digital::ErrorType for OwnedDigitalOutputPin {
+    type Error = GpioError;
+}
+
+#[cfg(feature = "embedded-hal")]
+impl embedded_hal::digital::OutputPin for OwnedDigitalOutputPin {
+    fn set_low(&mut self) -> Result<(), Self::Error> {
+        self.write(DigitalOutputLevel::Low)
+    }
+
+    fn set_high(&mut self) -> Result<(), Self::Error> {
+        self.write(DigitalOutputLevel::High)
+    }
+}
+
+impl Drop for OwnedDigitalOutputPin {
+    fn drop(&mut self) {
+        self.leases.release(self.token);
+    }
+}
+
 fn claim(leases: &AtomicBitmask, pin: u32) -> Result<u32, GpioError> {
     let Some(token) = 1_u32.checked_shl(pin) else {
         return Err(GpioError::FirmwareRejected);
@@ -701,7 +771,8 @@ fn read(_gpio: &Gpio, pin: VescPin) -> bool {
 fn write(_gpio: &Gpio, pin: VescPin, level: DigitalOutputLevel) -> bool {
     #[cfg(test)]
     {
-        let _ = (_gpio, pin, level);
+        _gpio.test.write_calls.set(_gpio.test.write_calls.get() + 1);
+        let _ = (pin, level);
         true
     }
     #[cfg(not(test))]
@@ -716,6 +787,7 @@ fn write(_gpio: &Gpio, pin: VescPin, level: DigitalOutputLevel) -> bool {
 struct TestGpio {
     analog_pair_calls: core::cell::Cell<usize>,
     set_mode_calls: core::cell::Cell<usize>,
+    write_calls: core::cell::Cell<usize>,
     last_pin: core::cell::Cell<u32>,
     analog_pair: core::cell::Cell<(f32, f32)>,
 }
@@ -781,6 +853,34 @@ mod tests {
         drop(owned);
 
         let reacquired = contender.into_analog(AnalogPin::ADC1).unwrap();
+        assert_eq!(reacquired.gpio.test.set_mode_calls.get(), 1);
+    }
+
+    #[test]
+    fn owned_digital_output_pin_configures_mode_once_and_releases_on_drop() {
+        let _lock = GPIO_LEASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gpio = Gpio::test((0.0, 0.0));
+        let mut owned = gpio
+            .into_digital_output(DigitalPin::PPM, super::DigitalOutputMode::Output)
+            .unwrap();
+        assert_eq!(owned.gpio.test.set_mode_calls.get(), 1);
+        owned.write(DigitalOutputLevel::High).unwrap();
+        owned.write(DigitalOutputLevel::Low).unwrap();
+        assert_eq!(owned.gpio.test.set_mode_calls.get(), 1);
+        assert_eq!(owned.gpio.test.write_calls.get(), 2);
+
+        let contender = Gpio::test((0.0, 0.0));
+        assert_eq!(
+            contender.acquire_digital(DigitalPin::PPM).err(),
+            Some(super::GpioError::Busy)
+        );
+        drop(owned);
+
+        let reacquired = contender
+            .into_digital_output(DigitalPin::PPM, super::DigitalOutputMode::Output)
+            .unwrap();
         assert_eq!(reacquired.gpio.test.set_mode_calls.get(), 1);
     }
 

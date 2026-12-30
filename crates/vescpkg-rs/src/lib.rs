@@ -506,7 +506,7 @@ pub use commands::{TerminalProbeBranchOutcome, TerminalProbeOutcome, TerminalPro
 pub use gpio::{
     AnalogGpioLease, AnalogPin, DigitalGpioLease, DigitalInputMode, DigitalOutputLevel,
     DigitalOutputMode, DigitalPin, Gpio, GpioError, GpioMode, Input, Output, OwnedAnalogPin,
-    Unconfigured,
+    OwnedDigitalOutputPin, Unconfigured,
 };
 pub use pwm::{
     PwmCallback, PwmCallbackError, PwmCallbackHandler, PwmCallbackLease, TypedPwmCallbackLease,
