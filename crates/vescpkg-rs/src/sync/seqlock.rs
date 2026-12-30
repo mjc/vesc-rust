@@ -558,6 +558,30 @@ where
     ) {
         Self::init_in_place_zeroed_with_seq(1)
     }
+
+    /// Initialize a `Seqlock` directly in place with all-zero atomic storage
+    /// and sequence number `0`, delivering its paired [`WriterPerm`] through
+    /// `on_perm` before returning the initializer.
+    #[must_use]
+    pub fn init_in_place_zeroed_on_perm(
+        on_perm: impl FnOnce(WriterPerm<Tag>),
+    ) -> impl pin_init::Init<Self, core::convert::Infallible> {
+        let (init, perm) = Self::init_in_place_zeroed();
+        on_perm(perm);
+        init
+    }
+
+    /// Initialize a `Seqlock` directly in place with all-zero atomic storage
+    /// and an odd initial sequence number (`1`), delivering its paired
+    /// [`WriterPerm`] through `on_perm` before returning the initializer.
+    #[must_use]
+    pub fn init_in_place_unwritten_on_perm(
+        on_perm: impl FnOnce(WriterPerm<Tag>),
+    ) -> impl pin_init::Init<Self, core::convert::Infallible> {
+        let (init, perm) = Self::init_in_place_unwritten();
+        on_perm(perm);
+        init
+    }
 }
 
 #[cfg(feature = "in-place-init")]
@@ -1372,5 +1396,41 @@ mod tests {
         unwritten_shared.write_shared([3, 4]);
         assert_eq!(unwritten_shared.read(), Some([3, 4]));
         assert_eq!(unwritten_shared.sequence(), 4);
+
+        let zero_perm_slot = core::cell::Cell::new(None);
+        let zero_on_perm_init = Seqlock::<u32, ()>::init_in_place_zeroed_on_perm(|perm| {
+            zero_perm_slot.set(Some(perm));
+        });
+        let mut zero_on_perm_storage = core::mem::MaybeUninit::uninit();
+        // SAFETY: `zero_on_perm_storage` is exclusively owned and `__init` is infallible.
+        let zero_on_perm_lock = unsafe {
+            let _ok = zero_on_perm_init.__init(pin_init::PinUninit::new(&mut zero_on_perm_storage));
+            zero_on_perm_storage.assume_init_ref()
+        };
+        assert_eq!(zero_on_perm_lock.sequence(), 0);
+        assert_eq!(zero_on_perm_lock.read(), Some(0));
+        let mut zero_on_perm = zero_perm_slot.take().expect("zeroed writer perm delivered");
+        zero_on_perm_lock.write(&mut zero_on_perm, 9);
+        assert_eq!(zero_on_perm_lock.read(), Some(9));
+
+        let unwritten_perm_slot = core::cell::Cell::new(None);
+        let unwritten_on_perm_init = Seqlock::<u32, ()>::init_in_place_unwritten_on_perm(|perm| {
+            unwritten_perm_slot.set(Some(perm));
+        });
+        let mut unwritten_on_perm_storage = core::mem::MaybeUninit::uninit();
+        // SAFETY: `unwritten_on_perm_storage` is exclusively owned and `__init` is infallible.
+        let unwritten_on_perm_lock = unsafe {
+            let _ok = unwritten_on_perm_init
+                .__init(pin_init::PinUninit::new(&mut unwritten_on_perm_storage));
+            unwritten_on_perm_storage.assume_init_ref()
+        };
+        assert_eq!(unwritten_on_perm_lock.sequence(), 1);
+        assert_eq!(unwritten_on_perm_lock.try_read(), None);
+        let mut unwritten_on_perm = unwritten_perm_slot
+            .take()
+            .expect("unwritten writer perm delivered");
+        unwritten_on_perm_lock.write(&mut unwritten_on_perm, 12);
+        assert_eq!(unwritten_on_perm_lock.read(), Some(12));
+        assert_eq!(unwritten_on_perm_lock.sequence(), 4);
     }
 }

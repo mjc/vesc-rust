@@ -1477,6 +1477,65 @@ impl SeqlockDefaultInit for crate::FirmwareFaultRecord {
     }
 }
 
+impl<const N: usize> SeqlockField for crate::FirmwareFaultHistory<N> {
+    type Storage = SeqlockPair<
+        SeqlockPair<SeqlockPair<AtomicU32, AtomicU8>, AtomicU8>,
+        SeqlockPair<
+            <[Option<crate::FirmwareFaultRecord>; N] as SeqlockField>::Storage,
+            SeqlockPair<<usize as SeqlockField>::Storage, <usize as SeqlockField>::Storage>,
+        >,
+    >;
+
+    #[inline]
+    fn new_storage(initial: &Self) -> Self::Storage {
+        SeqlockPair {
+            first: SeqlockPair {
+                first: SeqlockPair {
+                    first: u32::new_storage(&initial.active_alert_mask),
+                    second: crate::FirmwareFaultWireCode::new_storage(&initial.code),
+                },
+                second: bool::new_storage(&initial.fatal),
+            },
+            second: SeqlockPair {
+                first: <[Option<crate::FirmwareFaultRecord>; N] as SeqlockField>::new_storage(
+                    &initial.records,
+                ),
+                second: SeqlockPair {
+                    first: usize::new_storage(&initial.ring_next),
+                    second: usize::new_storage(&initial.ring_len),
+                },
+            },
+        }
+    }
+
+    #[inline]
+    fn store_relaxed(storage: &Self::Storage, value: &Self) {
+        u32::store_relaxed(&storage.first.first.first, &value.active_alert_mask);
+        crate::FirmwareFaultWireCode::store_relaxed(&storage.first.first.second, &value.code);
+        bool::store_relaxed(&storage.first.second, &value.fatal);
+        <[Option<crate::FirmwareFaultRecord>; N] as SeqlockField>::store_relaxed(
+            &storage.second.first,
+            &value.records,
+        );
+        usize::store_relaxed(&storage.second.second.first, &value.ring_next);
+        usize::store_relaxed(&storage.second.second.second, &value.ring_len);
+    }
+
+    #[inline]
+    fn load_relaxed(storage: &Self::Storage) -> Self {
+        Self {
+            active_alert_mask: u32::load_relaxed(&storage.first.first.first),
+            code: crate::FirmwareFaultWireCode::load_relaxed(&storage.first.first.second),
+            fatal: bool::load_relaxed(&storage.first.second),
+            records: <[Option<crate::FirmwareFaultRecord>; N] as SeqlockField>::load_relaxed(
+                &storage.second.first,
+            ),
+            ring_next: usize::load_relaxed(&storage.second.second.first),
+            ring_len: usize::load_relaxed(&storage.second.second.second),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::seqlock::Seqlock;
@@ -1594,5 +1653,72 @@ mod tests {
             active: false,
             code: crate::FirmwareFaultWireCode::from_wire_code(0),
         });
+    }
+
+    #[test]
+    fn firmware_fault_history_round_trip() {
+        let initial = crate::FirmwareFaultHistory::<4>::default();
+        let mut next = initial;
+        next.update(
+            crate::FirmwareFault::Active(crate::FirmwareFaultId::AbsoluteOverCurrent),
+            crate::SystemInstant::from_ticks(10),
+            true,
+        );
+        next.record_alert(2, true, crate::SystemInstant::from_ticks(20));
+        next.record_alert(3, true, crate::SystemInstant::from_ticks(30));
+        next.record_alert(2, false, crate::SystemInstant::from_ticks(40));
+        next.record_alert(4, true, crate::SystemInstant::from_ticks(50));
+
+        assert_round_trip(initial, next);
+
+        let (lock, mut perm) = Seqlock::<crate::FirmwareFaultHistory<4>>::new_pair(next);
+        lock.write(&mut perm, initial);
+        assert_eq!(lock.read(), Some(initial));
+    }
+
+    #[cfg(feature = "in-place-init")]
+    #[test]
+    fn firmware_fault_history_init_in_place_zeroed_works() {
+        use pin_init::Init as _;
+
+        let (init, mut perm) =
+            Seqlock::<crate::FirmwareFaultHistory<4>, ()>::init_in_place_zeroed();
+        let mut storage = core::mem::MaybeUninit::uninit();
+        // SAFETY: `storage` is exclusively owned, valid for
+        // `Seqlock<FirmwareFaultHistory<4>, ()>`, and `__init` is infallible so
+        // `storage` is initialized on return.
+        let lock = unsafe {
+            let _ok = init.__init(pin_init::PinUninit::new(&mut storage));
+            storage.assume_init_ref()
+        };
+        assert_eq!(lock.sequence(), 0);
+        assert_eq!(
+            lock.read(),
+            Some(crate::FirmwareFaultHistory::<4>::default())
+        );
+
+        let mut updated = crate::FirmwareFaultHistory::<4>::default();
+        updated.update(
+            crate::FirmwareFault::Active(crate::FirmwareFaultId::OverTemperatureFet),
+            crate::SystemInstant::from_ticks(7),
+            true,
+        );
+        updated.record_alert(2, true, crate::SystemInstant::from_ticks(9));
+        lock.write(&mut perm, updated);
+        assert_eq!(lock.read(), Some(updated));
+
+        let (init_20, _perm_20) =
+            Seqlock::<crate::FirmwareFaultHistory<20>, ()>::init_in_place_zeroed();
+        let mut storage_20 = core::mem::MaybeUninit::uninit();
+        // SAFETY: `storage_20` is exclusively owned, valid for
+        // `Seqlock<FirmwareFaultHistory<20>, ()>`, and `__init` is infallible.
+        let lock_20 = unsafe {
+            let _ok = init_20.__init(pin_init::PinUninit::new(&mut storage_20));
+            storage_20.assume_init_ref()
+        };
+        assert_eq!(
+            lock_20.read(),
+            Some(crate::FirmwareFaultHistory::<20>::default())
+        );
     }
 }

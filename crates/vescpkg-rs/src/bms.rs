@@ -113,33 +113,15 @@ impl BmsPolicy {
         temperature_policy: BmsTemperaturePolicy::AlwaysCheck,
     };
 
-    fn parse_startup_sample_age(value: VescSeconds) -> Result<VescSeconds, BmsPolicyError> {
-        match (
-            value.as_seconds().is_finite(),
-            value.as_seconds().partial_cmp(&0.0),
-        ) {
-            (true, Some(core::cmp::Ordering::Equal | core::cmp::Ordering::Greater)) => Ok(value),
-            _ => Err(BmsPolicyError::InvalidStartupSampleAge),
-        }
-    }
-
-    fn parse_stale_timeout(value: VescSeconds) -> Result<VescSeconds, BmsPolicyError> {
-        match (
-            value.as_seconds().is_finite(),
-            value.as_seconds().partial_cmp(&0.0),
-        ) {
-            (true, Some(core::cmp::Ordering::Equal | core::cmp::Ordering::Greater)) => Ok(value),
-            _ => Err(BmsPolicyError::InvalidStaleTimeout),
-        }
-    }
-
-    fn parse_startup_grace_window(value: VescSeconds) -> Result<VescSeconds, BmsPolicyError> {
-        match (
-            value.as_seconds().is_finite(),
-            value.as_seconds().partial_cmp(&0.0),
-        ) {
-            (true, Some(core::cmp::Ordering::Equal | core::cmp::Ordering::Greater)) => Ok(value),
-            _ => Err(BmsPolicyError::InvalidStartupGraceWindow),
+    const fn parse_duration(
+        value: VescSeconds,
+        error: BmsPolicyError,
+    ) -> Result<VescSeconds, BmsPolicyError> {
+        let seconds = value.as_seconds();
+        if seconds.is_finite() && seconds >= 0.0 {
+            Ok(value)
+        } else {
+            Err(error)
         }
     }
 
@@ -148,16 +130,34 @@ impl BmsPolicy {
     /// # Errors
     ///
     /// Returns [`BmsPolicyError`] when any duration is non-finite or negative.
-    pub fn try_new(
+    pub const fn try_new(
         startup_sample_age: VescSeconds,
         stale_timeout: VescSeconds,
         startup_grace_window: VescSeconds,
         temperature_policy: BmsTemperaturePolicy,
     ) -> Result<Self, BmsPolicyError> {
+        let startup_sample_age =
+            match Self::parse_duration(startup_sample_age, BmsPolicyError::InvalidStartupSampleAge)
+            {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+        let stale_timeout =
+            match Self::parse_duration(stale_timeout, BmsPolicyError::InvalidStaleTimeout) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+        let startup_grace_window = match Self::parse_duration(
+            startup_grace_window,
+            BmsPolicyError::InvalidStartupGraceWindow,
+        ) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
         Ok(Self {
-            startup_sample_age: Self::parse_startup_sample_age(startup_sample_age)?,
-            stale_timeout: Self::parse_stale_timeout(stale_timeout)?,
-            startup_grace_window: Self::parse_startup_grace_window(startup_grace_window)?,
+            startup_sample_age,
+            stale_timeout,
+            startup_grace_window,
             temperature_policy,
         })
     }

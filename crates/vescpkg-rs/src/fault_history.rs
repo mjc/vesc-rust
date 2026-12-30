@@ -1,10 +1,10 @@
-use crate::{FirmwareFault, FirmwareFaultWireCode, RingCursor, SystemInstant};
+use crate::{FirmwareFault, FirmwareFaultWireCode, SystemInstant};
 
 /// Primary alert identifier used for firmware faults in [`FirmwareFaultHistory`].
 pub const FIRMWARE_FAULT_ALERT_ID: u8 = 1;
 
 /// One firmware-fault or named-alert transition retained in chronological history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FirmwareFaultRecord {
     /// Firmware timestamp at which the transition was observed.
     pub timestamp: SystemInstant,
@@ -19,11 +19,12 @@ pub struct FirmwareFaultRecord {
 /// Current firmware-fault / alert state plus a bounded transition history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirmwareFaultHistory<const N: usize> {
-    active_alert_mask: u32,
-    code: FirmwareFaultWireCode,
-    fatal: bool,
-    records: [Option<FirmwareFaultRecord>; N],
-    ring: RingCursor,
+    pub(crate) active_alert_mask: u32,
+    pub(crate) code: FirmwareFaultWireCode,
+    pub(crate) fatal: bool,
+    pub(crate) records: [Option<FirmwareFaultRecord>; N],
+    pub(crate) ring_next: usize,
+    pub(crate) ring_len: usize,
 }
 
 impl<const N: usize> Default for FirmwareFaultHistory<N> {
@@ -33,7 +34,8 @@ impl<const N: usize> Default for FirmwareFaultHistory<N> {
             code: FirmwareFaultWireCode::from_wire_code(0),
             fatal: false,
             records: [None; N],
-            ring: RingCursor::default(),
+            ring_next: 0,
+            ring_len: 0,
         }
     }
 }
@@ -145,10 +147,19 @@ impl<const N: usize> FirmwareFaultHistory<N> {
 
     /// Visit all retained records, oldest first.
     pub fn for_each_record(&self, mut visit: impl FnMut(FirmwareFaultRecord) -> bool) {
-        for logical_index in 0..self.ring.len(N) {
-            let Some(record) = self
-                .ring
-                .slot_at(logical_index, N)
+        let len = self.ring_len.min(N);
+        let Some(oldest) = self
+            .ring_next
+            .checked_add(N)
+            .and_then(|start| start.checked_sub(len))
+            .and_then(|start| start.checked_rem(N))
+        else {
+            return;
+        };
+        for logical_index in 0..len {
+            let Some(record) = oldest
+                .checked_add(logical_index)
+                .and_then(|pos| pos.checked_rem(N))
                 .and_then(|slot| self.records.get(slot))
                 .copied()
                 .flatten()
@@ -171,12 +182,14 @@ impl<const N: usize> FirmwareFaultHistory<N> {
     }
 
     fn push(&mut self, record: FirmwareFaultRecord) {
-        let Some(slot) = self.ring.write_slot(N) else {
+        if N == 0 {
             return;
-        };
+        }
+        let slot = self.ring_next;
         if let Some(target) = self.records.get_mut(slot) {
             *target = Some(record);
-            self.ring.commit_write(N);
+            self.ring_next = slot.checked_add(1).filter(|next| *next < N).unwrap_or(0);
+            self.ring_len = self.ring_len.saturating_add(1).min(N);
         }
     }
 }

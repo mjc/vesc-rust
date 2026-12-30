@@ -47,12 +47,18 @@ macro_rules! typed_fields {
     (
         $(#[$type_attribute:meta])*
         $visibility:vis struct $name:ident {
-            $( $field:ident: $field_type:ty => $getter:ident $(=> $with:ident)?, )+
+            $(
+                $(#[$field_attribute:meta])*
+                $field:ident: $field_type:ty => $getter:ident $(=> $with:ident)?,
+            )+
         }
     ) => {
         $(#[$type_attribute])*
         $visibility struct $name {
-            $( $field: $field_type, )+
+            $(
+                $(#[$field_attribute])*
+                $field: $field_type,
+            )+
         }
 
         impl $name {
@@ -99,7 +105,10 @@ macro_rules! typed_field_groups {
     (@emit [$($common_attribute:tt)*]
         $(#[$type_attribute:meta])*
         $visibility:vis struct $name:ident {
-            $( $field:ident: $field_type:ty => $getter:ident $(=> $with:ident)?, )+
+            $(
+                $(#[$field_attribute:meta])*
+                $field:ident: $field_type:ty => $getter:ident $(=> $with:ident)?,
+            )+
         }
         $($remaining:tt)*
     ) => {
@@ -107,7 +116,10 @@ macro_rules! typed_field_groups {
             $($common_attribute)*
             $(#[$type_attribute])*
             $visibility struct $name {
-                $( $field: $field_type => $getter $(=> $with)?, )+
+                $(
+                    $(#[$field_attribute])*
+                    $field: $field_type => $getter $(=> $with)?,
+                )+
             }
         }
         $crate::typed_field_groups!(@emit [$($common_attribute)*] $($remaining)*);
