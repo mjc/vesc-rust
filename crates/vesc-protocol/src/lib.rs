@@ -65,7 +65,7 @@ pub mod telemetry;
 mod wire_support;
 
 pub use buffer::{BeReader, BeWriter, CursorError, LeReader, LeWriter, ReadBoolError};
-pub use crc::{crc16, crc16_update, crc32_ieee, crc32_ieee_update};
+pub use crc::{crc16, crc16_update, crc32_ieee, crc32_ieee_update, crc32c, crc32c_update};
 pub use short_frame::{
     PACKET_START_16B, PACKET_START_24B, SHORT_FRAME_END, SHORT_FRAME_OVERHEAD, SHORT_FRAME_START,
     ShortFrameDecoder, ShortFrameError, encode_short_frame, parse_short_frame,

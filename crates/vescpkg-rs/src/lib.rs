@@ -369,7 +369,6 @@ pub use settings::{
     FirmwareFloatSetting, FirmwareIntSetting, FirmwareSettings, SettingsError, SettingsMut,
 };
 pub use time::{FirmwareClock, FixedRateLoopTiming, HighResInstant, SampleTime, TimedSnapshot};
-pub use vesc_protocol::buffer as protocol_buffer;
 pub use vesc_protocol::{UnknownWireId, wire_enum};
 use vesc_units as units;
 pub use vesc_units::{

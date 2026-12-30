@@ -9,18 +9,6 @@ use crate::comm::{
     COMM_SET_APPCONF_NO_STORE,
 };
 
-fn crc32c_castagnoli(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = if (crc & 1) != 0 { 0xFFFF_FFFF_u32 } else { 0 };
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    !crc
-}
-
 fn compute_schema_crc32c(fields: &[AppConfFieldSpec]) -> u32 {
     let mut payload = std::vec::Vec::new();
     for spec in fields {
@@ -44,7 +32,7 @@ fn compute_schema_crc32c(fields: &[AppConfFieldSpec]) -> u32 {
             payload.extend_from_slice(label.as_bytes());
         }
     }
-    crc32c_castagnoli(&payload)
+    crate::crc::crc32c(&payload)
 }
 
 fn blank_image(schema: AppConfSchemaVersion, fill: u8) -> AppConfImage {

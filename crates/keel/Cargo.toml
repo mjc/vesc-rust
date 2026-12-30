@@ -28,6 +28,7 @@ vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["gl
 
 [build-dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+vesc-protocol = { path = "../vesc-protocol", default-features = false }
 vescpkg-build-support = { path = "../vescpkg-build-support" }
 
 [dev-dependencies]

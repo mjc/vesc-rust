@@ -157,7 +157,7 @@ impl MotorKinematicsConfig {
         let smoothing = Ratio::clamped(ema_alpha(self.absolute_speed_cutoff, sample_rate));
         let normalized_cutoff = self.acceleration_cutoff / sample_rate;
         let window = if normalized_cutoff.is_finite() && normalized_cutoff > 0.0 {
-            usize::try_from(crate::protocol_buffer::saturating_trunc_f32_to_u32(
+            usize::try_from(vesc_protocol::buffer::saturating_trunc_f32_to_u32(
                 crate::sqrt(0.196_202 + normalized_cutoff * normalized_cutoff) / normalized_cutoff,
             ))
             .unwrap_or(N)
