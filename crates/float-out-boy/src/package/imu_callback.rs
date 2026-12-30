@@ -1,5 +1,5 @@
 use super::FloatOutBoyShared;
-use super::motor_control::{MotorControl, ParkingBrakeMode};
+use super::motor_control::{MotorCommand, MotorControl, ParkingBrakeMode};
 use super::state::frequency_tracker::{
     FrequencyTracker, LatencyTracker, TRACKING_POLICY, balance_filter_accel_smoothing,
     default_balance_filter_accel_smoothing, imu_start_frequency,
@@ -342,7 +342,7 @@ impl ImuCore {
 
     #[cfg(test)]
     pub(in crate::package) fn new() -> Self {
-        use pin_init::PtrPinWith;
+        use vescpkg_rs::pin_init::PtrPinWith;
         *core::pin::Pin::into_inner(
             Box::pin_with(Self::default_in_place()).expect("infallible initializer"),
         )
@@ -567,13 +567,16 @@ impl ImuCore {
             None
         };
 
-        let _ = self.motor_control.apply(
+        let _ = self.motor_control.apply_command(
             motor,
-            ride_state.run_state(),
+            MotorCommand::from_request(
+                ride_state.run_state(),
+                fast.parking_brake_mode,
+                fast.brake_current,
+                requested_current,
+            ),
             fast.smoothed_motor_erpm,
             now,
-            (fast.parking_brake_mode, fast.brake_current),
-            requested_current,
         );
 
         self.telemetry_snapshot(balance_pitch, roll, pitch)

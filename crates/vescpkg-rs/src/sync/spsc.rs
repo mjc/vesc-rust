@@ -7,6 +7,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::AtomicFlag;
+use crate::pin_init;
 
 /// Zero-sized capability token granting producer access to an [`SpscQueue`].
 ///
@@ -279,6 +280,7 @@ impl<T, const N: usize, P, C> Drop for SpscQueue<T, N, P, C> {
 
 #[cfg(test)]
 mod tests {
+    use crate::pin_init;
     use core::cell::Cell;
     use core::marker::PhantomData;
     use core::mem::size_of;

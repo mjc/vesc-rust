@@ -689,11 +689,8 @@ pub struct FloatOutBoyShared {
         vescpkg_rs::Seqlock<packet_response::RideTelemetrySnapshot, MainWriterTag>,
     pub(super) active_config:
         vescpkg_rs::Seqlock<[u32; super::custom_config::CONFIG_SEQLOCK_WORDS], MainWriterTag>,
-    pub(super) pending_config: vescpkg_rs::Seqlock<
-        [u32; super::custom_config::CONFIG_SEQLOCK_WORDS],
-        vescpkg_rs::SharedWriter,
-    >,
-    pub(super) pending_config_gen: core::sync::atomic::AtomicU32,
+    pub(super) pending_config:
+        vescpkg_rs::ConfigMailbox<[u32; super::custom_config::CONFIG_SEQLOCK_WORDS]>,
     pub(super) alerts_history:
         vescpkg_rs::Seqlock<vescpkg_rs::FirmwareFaultHistory<20>, MainWriterTag>,
     pub(crate) bms_sample: vescpkg_rs::Seqlock<vescpkg_rs::BmsSample, vescpkg_rs::SharedWriter>,
@@ -812,8 +809,7 @@ impl FloatOutBoyShared {
             imu_to_main: imu_to_main,
             ride_telemetry: ride_telemetry,
             active_config: active_config,
-            pending_config: vescpkg_rs::Seqlock::init_in_place_zeroed_shared(),
-            pending_config_gen: core::sync::atomic::AtomicU32::new(0),
+            pending_config: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
             alerts_history: alerts_history,
             bms_sample: vescpkg_rs::Seqlock::init_in_place_zeroed_shared(),
             aux_events: aux_events,
@@ -889,14 +885,10 @@ impl FloatOutBoyShared {
         let (imu_to_main, imu_tx, ride_telemetry) =
             init_test_telemetry_channels(&state, &mut main_tx);
         let mut cfg_words = [0_u32; super::custom_config::CONFIG_SEQLOCK_WORDS];
-        super::custom_config::pack_config_words(
-            state.last_applied_pending_config_gen,
-            state.serialized_config(),
-            &mut cfg_words,
-        );
+        super::custom_config::pack_bytes_le(state.serialized_config(), &mut cfg_words);
         let (active_config, _) = vescpkg_rs::Seqlock::new_pair(cfg_words);
         let pending_config =
-            vescpkg_rs::Seqlock::new_shared([0_u32; super::custom_config::CONFIG_SEQLOCK_WORDS]);
+            vescpkg_rs::ConfigMailbox::new([0_u32; super::custom_config::CONFIG_SEQLOCK_WORDS]);
         let (alerts_history, _) = vescpkg_rs::Seqlock::new_pair(state.alert_tracker);
         let bms_sample = vescpkg_rs::Seqlock::new_shared(vescpkg_rs::BmsSample::default());
         let (aux_events, aux_event_tx, _aux_event_rx) = vescpkg_rs::SpscQueue::new_parts();
@@ -927,7 +919,6 @@ impl FloatOutBoyShared {
             ride_telemetry,
             active_config,
             pending_config,
-            pending_config_gen: core::sync::atomic::AtomicU32::new(0),
             alerts_history,
             bms_sample,
             aux_events,
@@ -1035,6 +1026,8 @@ impl FloatOutBoyShared {
         self.publish_ride_telemetry(state, &mut tx.tx);
         if state.active_config_dirty {
             self.publish_active_config(state, &mut tx.tx);
+        } else if let Some(seq) = state.take_pending_config_ack() {
+            self.pending_config.mark_applied(seq);
         }
         if state.alerts_publish == AlertsPublishState::Dirty {
             self.publish_alerts_history(state, &mut tx.tx);
@@ -1091,12 +1084,11 @@ impl FloatOutBoyShared {
         perm: &mut vescpkg_rs::WriterPerm<MainWriterTag>,
     ) {
         let mut words = [0_u32; super::custom_config::CONFIG_SEQLOCK_WORDS];
-        super::custom_config::pack_config_words(
-            state.last_applied_pending_config_gen,
-            state.serialized_config(),
-            &mut words,
-        );
+        super::custom_config::pack_bytes_le(state.serialized_config(), &mut words);
         self.active_config.write_ref(perm, &words);
+        if let Some(seq) = state.take_pending_config_ack() {
+            self.pending_config.mark_applied(seq);
+        }
         state.active_config_dirty = false;
     }
 
@@ -1264,8 +1256,7 @@ pub struct FloatOutBoyPackageState {
     main_to_aux_confirm_seq: u32,
     main_to_aux_confirm_ticks: u32,
     main_to_aux_publish: AuxPublishState,
-    last_pending_config_seq: u32,
-    last_applied_pending_config_gen: u32,
+    pending_config_ack: Option<u32>,
     last_rt_tune_full_gen: u32,
     last_bms_sample_seq: u32,
     active_config_dirty: bool,
@@ -1331,7 +1322,7 @@ impl FloatOutBoyPackageState {
     }
     #[cfg(test)]
     fn default_test_value() -> Self {
-        use pin_init::PtrPinWith;
+        use vescpkg_rs::pin_init::PtrPinWith;
         *core::pin::Pin::into_inner(
             Box::pin_with(Self::default_in_place()).expect("infallible initializer"),
         )
@@ -1386,8 +1377,7 @@ impl FloatOutBoyPackageState {
                     main_to_aux_confirm_seq: 0,
                     main_to_aux_confirm_ticks: 0,
                     main_to_aux_publish: AuxPublishState::Pending,
-                    last_pending_config_seq: 0,
-                    last_applied_pending_config_gen: 0,
+                    pending_config_ack: None,
                     last_rt_tune_full_gen: 0,
                     last_bms_sample_seq: 0,
                     active_config_dirty: true,
@@ -1574,29 +1564,23 @@ impl FloatOutBoyPackageState {
 
     #[cfg(test)]
     pub(in crate::package) fn reset_mailbox_cursors_for_test(&mut self) {
-        self.last_pending_config_seq = 0;
-        self.last_applied_pending_config_gen = 0;
+        self.pending_config_ack = None;
         self.last_rt_tune_full_gen = 0;
         self.last_bms_sample_seq = 0;
         self.main_to_aux_publish = AuxPublishState::Pending;
     }
 
-    pub(in crate::package) fn last_pending_config_seq(&self) -> u32 {
-        self.last_pending_config_seq
+    pub(in crate::package) fn pending_config_ack(&self) -> Option<u32> {
+        self.pending_config_ack
     }
 
-    pub(in crate::package) fn last_applied_pending_config_gen(&self) -> u32 {
-        self.last_applied_pending_config_gen
-    }
-
-    pub(in crate::package) fn record_pending_config_seq(&mut self, seq: u32) {
-        self.last_pending_config_seq = seq;
-    }
-
-    pub(in crate::package) fn record_pending_config_seen(&mut self, seq: u32, generation: u32) {
-        self.last_pending_config_seq = seq;
-        self.last_applied_pending_config_gen = generation;
+    pub(in crate::package) fn record_pending_config_ack(&mut self, seq: u32) {
+        self.pending_config_ack = Some(seq);
         self.active_config_dirty = true;
+    }
+
+    pub(in crate::package) fn take_pending_config_ack(&mut self) -> Option<u32> {
+        self.pending_config_ack.take()
     }
 
     pub(in crate::package) fn last_rt_tune_full_gen(&self) -> u32 {

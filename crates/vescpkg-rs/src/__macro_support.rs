@@ -1,5 +1,7 @@
 //! Hidden implementation hooks for exported package macros.
 
+use crate::pin_init;
+
 /// Mark a function symbol whose PIC reference may materialize through the GOT.
 #[doc(hidden)]
 #[macro_export]

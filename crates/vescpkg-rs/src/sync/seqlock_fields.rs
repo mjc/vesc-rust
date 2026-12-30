@@ -8,6 +8,7 @@ use core::sync::atomic::{
 
 use super::seqlock::SeqlockDefaultInit;
 use super::seqlock::{OptionSeqlockStorage, SeqlockField, SeqlockPair};
+use crate::pin_init;
 
 #[inline]
 const fn split_u64(value: u64) -> [u32; 2] {
@@ -1513,6 +1514,7 @@ impl<const N: usize> SeqlockField for crate::FirmwareFaultHistory<N> {
 mod tests {
     use super::super::seqlock::Seqlock;
     use super::super::seqlock::SeqlockDefaultInit;
+    use crate::pin_init;
     use crate::{
         AngleCurrentGain, ImuOrientation, ImuQuaternion, ImuQuaternionW, ImuQuaternionX,
         ImuQuaternionY, ImuQuaternionZ, IntegralCurrentGain, MahonyPitchGain, MahonyRollGain,

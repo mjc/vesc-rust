@@ -1,3 +1,4 @@
+use crate::pin_init;
 #[cfg(feature = "math")]
 use crate::{Frequency, SampleRate};
 use crate::{Ratio, Rpm, RpmPerSecond, VescSeconds};
@@ -585,8 +586,11 @@ mod tests {
             window_schedule: super::WindowSchedule::Unconfigured,
         };
         assert_eq!(MotorKinematics::<16>::default(), expected);
-        pin_init::init_stack!(tracker = MotorKinematics::<16>::default_in_place());
-        let Ok(tracker) = tracker;
+        let tracker =
+            <crate::rust_alloc::boxed::Box<_> as crate::pin_init::PtrPinWith<_>>::pin_with(
+                MotorKinematics::<16>::default_in_place(),
+            )
+            .expect("infallible initializer");
         assert_eq!(*tracker, expected);
     }
 

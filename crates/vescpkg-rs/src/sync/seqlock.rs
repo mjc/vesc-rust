@@ -7,6 +7,7 @@ use core::sync::atomic::{
 };
 
 use super::AtomicFlag;
+use crate::pin_init;
 
 /// Safe field-atomic representation for values stored inside a [`Seqlock`].
 ///
@@ -192,8 +193,10 @@ impl SeqlockCore {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn end_publish(&self, odd: u32) {
-        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    fn end_publish(&self, odd: u32) -> u32 {
+        let next = odd.wrapping_add(1);
+        self.seq.store(next, Ordering::Release);
+        next
     }
 
     #[cfg(target_arch = "arm")]
@@ -258,7 +261,11 @@ pub struct SharedSeqlockWriter<'a, T: SeqlockField> {
 impl<T: SeqlockField> SharedSeqlockWriter<'_, T> {
     /// Publish a new snapshot by reference while holding the shared write guard.
     pub fn write_ref(&mut self, value: &T) {
-        self.lock.publish_snapshot(value);
+        let _ = self.lock.publish_snapshot(value);
+    }
+
+    pub(super) fn write_ref_seq(&mut self, value: &T) -> u32 {
+        self.lock.publish_snapshot(value)
     }
 }
 
@@ -295,10 +302,10 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 
     #[inline]
-    fn publish_snapshot(&self, value: &T) {
+    fn publish_snapshot(&self, value: &T) -> u32 {
         let odd = self.core.begin_publish();
         T::store_relaxed(&self.storage, value);
-        self.core.end_publish(odd);
+        self.core.end_publish(odd)
     }
 
     /// Publish a new snapshot by reference without staging an extra value copy
@@ -317,7 +324,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         #[cfg(not(target_arch = "arm"))]
         let (_guard, odd) = self.core.begin_single_write();
         T::store_relaxed(&self.storage, value);
-        self.core.end_publish(odd);
+        let _ = self.core.end_publish(odd);
     }
 
     /// Publish a new snapshot, synchronizing with concurrent readers.
@@ -418,6 +425,42 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
                 let value = T::load_relaxed(&self.storage);
                 if self.core.commit_read(seq1) {
                     return Some(f(&value));
+                }
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    pub(super) fn read_if_seq_ne(&self, known_seq: u32) -> Option<(u32, T)> {
+        for _ in 0..MAX_READ_ATTEMPTS {
+            if let Some(seq1) = self.core.begin_read() {
+                if seq1 == known_seq {
+                    return None;
+                }
+                let value = T::load_relaxed(&self.storage);
+                if self.core.commit_read(seq1) {
+                    return Some((seq1, value));
+                }
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    pub(super) fn read_with_if_seq_ne<R>(
+        &self,
+        known_seq: u32,
+        f: impl FnOnce(u32, &T) -> R,
+    ) -> Option<R> {
+        for _ in 0..MAX_READ_ATTEMPTS {
+            if let Some(seq1) = self.core.begin_read() {
+                if seq1 == known_seq {
+                    return None;
+                }
+                let value = T::load_relaxed(&self.storage);
+                if self.core.commit_read(seq1) {
+                    return Some(f(seq1, &value));
                 }
             }
             core::hint::spin_loop();
@@ -675,6 +718,7 @@ impl<const N: usize> Seqlock<[u32; N], SharedWriter> {
 
 #[cfg(test)]
 mod tests {
+    use crate::pin_init;
     use core::mem::{align_of, size_of};
     use core::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;

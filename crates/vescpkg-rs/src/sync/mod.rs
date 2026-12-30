@@ -6,11 +6,14 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::units::TickDuration;
 
+mod config_mailbox;
 mod mutex;
 mod owner_cell;
 mod seqlock;
 mod seqlock_fields;
 mod spsc;
+
+pub use config_mailbox::ConfigMailbox;
 
 pub use mutex::{LockToken, NoSlowIo, PackageMutex};
 pub use owner_cell::{OwnerCell, OwnerPerm};

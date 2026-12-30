@@ -286,25 +286,16 @@ impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
         _fw: &Firmware,
         _lock: &mut NoSlowIo,
     ) -> usize {
-        let applied = shared
-            .applied_pending_config_seq
-            .load(core::sync::atomic::Ordering::Acquire);
-        let pending_written = shared.pending_config.read_with(|pending| {
-            if pending.seq != 0 && pending.seq != applied {
-                out.get_mut(..VESC_TOOL_CONFIG_LEN)
-                    .map_or(0, |destination| {
-                        for (dst, &src) in destination.iter_mut().zip(&pending.vesc_tool_config) {
-                            *dst = src;
-                        }
-                        VESC_TOOL_CONFIG_LEN
-                    })
-            } else {
-                0
-            }
+        let pending_written = shared.pending_config.with_unapplied(|_seq, pending| {
+            out.get_mut(..VESC_TOOL_CONFIG_LEN)
+                .map_or(0, |destination| {
+                    for (dst, &src) in destination.iter_mut().zip(&pending.vesc_tool_config) {
+                        *dst = src;
+                    }
+                    VESC_TOOL_CONFIG_LEN
+                })
         });
-        if let Some(len) = pending_written
-            && len != 0
-        {
+        if let Some(len) = pending_written {
             return len;
         }
         shared
@@ -330,37 +321,25 @@ impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
     ) -> Result<(), Self::Error> {
         let config: &[u8; VESC_TOOL_CONFIG_LEN] = bytes.try_into().map_err(|_| ())?;
         let settings = decode_vesc_tool_config(config).map_err(|_| ())?;
-        let result = shared.pending_config.with_shared_writer(|writer| {
+        let result = shared.pending_config.stage_with(|slot| {
             if shared.panel_access_busy.is_set() {
-                return Err(());
+                return (false, Err(()));
             }
-            let applied = shared
-                .applied_pending_config_seq
-                .load(core::sync::atomic::Ordering::Acquire);
-            let current_pending = shared.pending_config.read();
-            let base_revision = if let Some(pending) = current_pending.as_ref()
-                && pending.seq != 0
-                && pending.seq != applied
-            {
-                pending.revision
-            } else {
-                shared
-                    .telemetry_snapshot
-                    .read()
-                    .map_or(0, |t| t.config_revision)
-            };
-            let last_seq = current_pending.map_or(0, |p| p.seq);
-            let next_seq = {
-                let incremented = last_seq.wrapping_add(1);
-                if incremented == 0 { 1 } else { incremented }
-            };
-            writer.write_ref(&super::channels::PendingConfigSnapshot {
-                seq: next_seq,
+            let base_revision = slot.as_ref().map_or_else(
+                || {
+                    shared
+                        .telemetry_snapshot
+                        .read()
+                        .map_or(0, |t| t.config_revision)
+                },
+                |pending| pending.revision,
+            );
+            *slot = Some(super::channels::PendingConfigSnapshot {
                 revision: base_revision.wrapping_add(1),
                 settings: super::channels::SettingsSnapshot::from_settings(settings),
                 vesc_tool_config: *config,
             });
-            Ok(())
+            (true, Ok(()))
         });
         if result.is_ok()
             && let Some(sem) = &shared.imu_signal

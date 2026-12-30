@@ -95,7 +95,7 @@ impl StatefulTerminalHandler<super::KeelShared> for KeelTerminal {
                     .read()
                     .map_or(VescSeconds::ZERO, |timing| timing.max_callback);
                 let (persistence, config_revision) =
-                    if let Some(pending) = shared.unapplied_pending_config() {
+                    if let Some((_, pending)) = shared.unapplied_pending_config() {
                         let status = match tel.effective_persistence() {
                             super::ConfigPersistenceStatus::Writing
                             | super::ConfigPersistenceStatus::WritingWithPending => {
@@ -138,7 +138,7 @@ impl StatefulTerminalHandler<super::KeelShared> for KeelTerminal {
             }
             Command::Config => {
                 let mut settings = crate::settings::KeelSettings::DEFAULT;
-                if let Some(pending) = shared.unapplied_pending_config() {
+                if let Some((_, pending)) = shared.unapplied_pending_config() {
                     settings.copy_from_snapshot(&pending.settings);
                 } else {
                     let Some(snapshot) = shared.config_snapshot.read() else {

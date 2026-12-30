@@ -22,7 +22,6 @@ test-support = ["vescpkg-rs/test-support"]
 
 [dependencies]
 bitflags = { version = "2.13.3", default-features = false }
-pin-init = "0.2.0"
 refloat-protocol = { path = "../refloat-protocol" }
 vesc-math = { path = "../vesc-math", default-features = false }
 vesc-protocol = { path = "../vesc-protocol" }

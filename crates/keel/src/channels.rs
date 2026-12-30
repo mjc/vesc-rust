@@ -158,7 +158,6 @@ impl DiagnosticsSnapshot {
 /// or `KeelCustomConfig::set_config` and applied by `Worker` when idle.
 #[derive(Clone, Copy, vescpkg_rs::SeqlockField)]
 pub(crate) struct PendingConfigSnapshot {
-    pub(crate) seq: u32,
     pub(crate) revision: u32,
     pub(crate) settings: SettingsSnapshot,
     pub(crate) vesc_tool_config: [u8; VESC_TOOL_CONFIG_LEN],

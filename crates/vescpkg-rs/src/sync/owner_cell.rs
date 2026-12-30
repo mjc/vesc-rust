@@ -5,6 +5,7 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 
 use super::AtomicFlag;
+use crate::pin_init;
 
 /// Zero-sized capability token paired with an [`OwnerCell`].
 ///
@@ -287,7 +288,7 @@ mod tests {
 
     #[test]
     fn init_in_place_initializes_without_stack_staging() {
-        use pin_init::Init as _;
+        use crate::pin_init::{self, Init as _};
 
         let drops = Arc::new(AtomicUsize::new(0));
         let drops_for_init = Arc::clone(&drops);
@@ -317,7 +318,7 @@ mod tests {
     #[test]
     fn init_in_place_unwind_does_not_drop_uninitialized_value() {
         use super::AtomicFlag;
-        use pin_init::Init as _;
+        use crate::pin_init::{self, Init as _};
 
         let drops = Arc::new(AtomicUsize::new(0));
         let drops_for_init = Arc::clone(&drops);

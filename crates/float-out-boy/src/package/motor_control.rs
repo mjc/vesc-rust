@@ -121,6 +121,46 @@ impl IdleBrakeState {
     }
 }
 
+/// Explicit motor output authority for one IMU control tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::package) enum MotorCommand {
+    Disabled,
+    IdleBrake {
+        run_state: FloatOutBoyRunState,
+        parking_brake_mode: ParkingBrakeMode,
+        brake_current: BrakeCurrent,
+    },
+    Drive {
+        run_state: FloatOutBoyRunState,
+        parking_brake_mode: ParkingBrakeMode,
+        current: MotorCurrent,
+    },
+}
+
+impl MotorCommand {
+    #[must_use]
+    pub(in crate::package) const fn from_request(
+        run_state: FloatOutBoyRunState,
+        parking_brake_mode: ParkingBrakeMode,
+        brake_current: MotorCurrent,
+        requested_current: Option<MotorCurrent>,
+    ) -> Self {
+        match (run_state, requested_current) {
+            (FloatOutBoyRunState::Disabled, _) => Self::Disabled,
+            (_, Some(current)) => Self::Drive {
+                run_state,
+                parking_brake_mode,
+                current,
+            },
+            (_, None) => Self::IdleBrake {
+                run_state,
+                parking_brake_mode,
+                brake_current: BrakeCurrent::new(brake_current.current()),
+            },
+        }
+    }
+}
+
 /// Allocation-free Float Out Boy motor-control state.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct MotorControl {
@@ -279,7 +319,69 @@ impl MotorControl {
         }
     }
 
+    /// Apply one explicit motor-output command for a single IMU control tick.
+    #[must_use]
+    #[inline]
+    pub(in crate::package) fn apply_command(
+        &mut self,
+        motor: FirmwareMotorOutput,
+        command: MotorCommand,
+        abs_erpm: Rpm,
+        system_time_ticks: SystemInstant,
+    ) -> bool {
+        let (run_state, parking_brake_mode, final_current) = match command {
+            MotorCommand::Disabled => {
+                if !self.disabled {
+                    let applied = motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok();
+                    self.disabled = true;
+                    return applied;
+                }
+                return false;
+            }
+            MotorCommand::Drive {
+                run_state,
+                parking_brake_mode,
+                current,
+            } => {
+                self.disabled = false;
+                let final_current = self.tone.next_current(Some(current)).unwrap_or(current);
+                (run_state, parking_brake_mode, final_current)
+            }
+            MotorCommand::IdleBrake {
+                run_state,
+                parking_brake_mode,
+                brake_current,
+            } => {
+                self.disabled = false;
+                if let Some(tone_current) = self.tone.next_current(None) {
+                    (run_state, parking_brake_mode, tone_current)
+                } else {
+                    return self.idle_brake.apply(
+                        motor,
+                        abs_erpm,
+                        run_state,
+                        parking_brake_mode,
+                        brake_current,
+                        system_time_ticks,
+                    );
+                }
+            }
+        };
+
+        self.idle_brake
+            .update_parking_brake(run_state, abs_erpm, parking_brake_mode);
+        motor.reset_timeout();
+        if final_current.current().as_amps().is_finite() {
+            motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok()
+                && motor.set_current(final_current).is_ok()
+        } else {
+            let _ = motor.set_current(MotorCurrent::new(Current::ZERO));
+            false
+        }
+    }
+
     /// Apply one motor-control pass.
+    #[cfg(test)]
     #[must_use]
     #[inline]
     pub fn apply(
@@ -291,42 +393,17 @@ impl MotorControl {
         (parking_brake_mode, brake_current): (ParkingBrakeMode, MotorCurrent),
         requested_current: Option<MotorCurrent>,
     ) -> bool {
-        if run_state == FloatOutBoyRunState::Disabled {
-            if !self.disabled {
-                let applied = motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok();
-                self.disabled = true;
-                return applied;
-            }
-            return false;
-        }
-
-        self.disabled = false;
-
-        let requested_current = self
-            .tone
-            .next_current(requested_current)
-            .or(requested_current);
-        if let Some(command) = requested_current {
-            self.idle_brake
-                .update_parking_brake(run_state, abs_erpm, parking_brake_mode);
-            motor.reset_timeout();
-            if command.current().as_amps().is_finite() {
-                motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok()
-                    && motor.set_current(command).is_ok()
-            } else {
-                let _ = motor.set_current(MotorCurrent::new(Current::ZERO));
-                false
-            }
-        } else {
-            self.idle_brake.apply(
-                motor,
-                abs_erpm,
+        self.apply_command(
+            motor,
+            MotorCommand::from_request(
                 run_state,
                 parking_brake_mode,
-                BrakeCurrent::new(brake_current.current()),
-                system_time_ticks,
-            )
-        }
+                brake_current,
+                requested_current,
+            ),
+            abs_erpm,
+            system_time_ticks,
+        )
     }
 }
 

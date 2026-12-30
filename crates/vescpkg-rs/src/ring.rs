@@ -1,5 +1,7 @@
 //! Allocation-free overwriting FIFO byte ring buffer.
 
+use crate::pin_init;
+
 /// Fixed-capacity overwriting FIFO byte ring buffer (`no_std`, zero-alloc).
 ///
 /// When full, [`push`](Self::push) and [`extend`](Self::extend) discard the

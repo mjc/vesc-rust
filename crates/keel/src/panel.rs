@@ -442,7 +442,7 @@ impl Panel {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn handle_config_read(shared: &KeelShared) -> [u8; 64] {
         let mut settings = settings::KeelSettings::DEFAULT;
-        if let Some(pending) = shared.unapplied_pending_config() {
+        if let Some((_, pending)) = shared.unapplied_pending_config() {
             settings.copy_from_snapshot(&pending.settings);
         } else if let Some(snapshot) = shared.config_snapshot.read() {
             snapshot.copy_effective_settings(&mut settings);
@@ -456,7 +456,7 @@ impl Panel {
         let saved = tel
             .as_ref()
             .and_then(channels::TelemetrySnapshot::effective_saved_revision);
-        if let Some(pending) = shared.unapplied_pending_config() {
+        if let Some((_, pending)) = shared.unapplied_pending_config() {
             let base_status = tel.as_ref().map_or(
                 keel_protocol::PersistenceState::Unsaved,
                 channels::TelemetrySnapshot::effective_persistence,
@@ -486,14 +486,9 @@ impl Panel {
         mode: keel_protocol::EquilibriumMode,
         payload: keel_protocol::ConfigWritePayload,
     ) -> [u8; 64] {
-        let (accepted, reply_settings) = shared.pending_config.with_shared_writer(|writer| {
-            let applied = shared.applied_pending_config_seq.load(Ordering::Acquire);
-            let current_pending = shared.pending_config.read();
-            let has_pending = current_pending
-                .as_ref()
-                .is_some_and(|p| p.seq != 0 && p.seq != applied);
+        let (accepted, reply_settings) = shared.pending_config.stage_with(|slot| {
             let mut base_settings = settings::KeelSettings::DEFAULT;
-            let base_revision = if has_pending && let Some(p) = current_pending.as_ref() {
+            let base_revision = if let Some(p) = slot.as_ref() {
                 base_settings.copy_from_snapshot(&p.settings);
                 p.revision
             } else {
@@ -506,23 +501,20 @@ impl Panel {
                     .map_or(0, |t| t.config_revision)
             };
             if shared.panel_access_busy.is_set() {
-                return (false, base_settings);
+                return (false, (false, base_settings));
             }
             let Ok(parsed) =
                 settings::KeelSettings::parse_app_data_edit(mode, payload, base_settings)
             else {
-                return (false, base_settings);
+                return (false, (false, base_settings));
             };
             let vesc_tool_config = config_store::encode_vesc_tool_config(parsed);
-            let last_seq = current_pending.map_or(0, |p| p.seq);
-            let next = channels::PendingConfigSnapshot {
-                seq: next_nonzero_seq(last_seq),
+            *slot = Some(channels::PendingConfigSnapshot {
                 revision: base_revision.wrapping_add(1),
                 settings: channels::SettingsSnapshot::from_settings(parsed),
                 vesc_tool_config,
-            };
-            writer.write_ref(&next);
-            (true, parsed)
+            });
+            (true, (true, parsed))
         });
         if accepted {
             let tel = shared.telemetry_snapshot.read();

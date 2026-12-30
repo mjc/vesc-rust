@@ -3,6 +3,7 @@
 use core::cell::UnsafeCell;
 
 use crate::firmware::FirmwareEffects;
+use crate::pin_init;
 use crate::runtime::mutex::RuntimeMutex;
 
 mod sealed {

@@ -5,7 +5,7 @@
 
 use super::FloatOutBoyShared;
 use super::callbacks::{MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand, unpack_rt_tune_full};
-use super::custom_config::{config_words_generation, is_newer_generation, unpack_config_words};
+use super::custom_config::{is_newer_generation, unpack_bytes_le};
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedFrameSnapshot,
@@ -165,37 +165,27 @@ pub(crate) fn spawn_float_out_boy_threads(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn read_pending_config_raw(
-    shared: &FloatOutBoyShared,
-    raw: &mut [u8; FLOAT_OUT_BOY_CONFIG_LEN],
-) -> Option<u32> {
-    let mut generation = 0_u32;
-    shared.pending_config.read_with(|words| {
-        generation = config_words_generation(words);
-        let _ = unpack_config_words(words, raw);
-    })?;
-    Some(generation)
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_pending_config_mailbox(
     shared: &FloatOutBoyShared,
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
 ) {
-    let seq = shared.pending_config.sequence();
-    if seq == 0 || seq & 1 != 0 || seq == state.last_pending_config_seq() {
-        return;
-    }
     let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-    let Some(generation) = read_pending_config_raw(shared, &mut raw) else {
+    let Some(seq) = shared
+        .pending_config
+        .with_unapplied(|seq, words| {
+            if state.pending_config_ack() == Some(seq) {
+                None
+            } else {
+                unpack_bytes_le(words, &mut raw);
+                Some(seq)
+            }
+        })
+        .flatten()
+    else {
         return;
     };
-    if !is_newer_generation(generation, state.last_applied_pending_config_gen()) {
-        state.record_pending_config_seq(seq);
-        return;
-    }
-    state.record_pending_config_seen(seq, generation);
+    state.record_pending_config_ack(seq);
     state.apply_pending_config_bytes(&raw, now);
 }
 
@@ -687,7 +677,7 @@ fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> boo
 fn read_active_config_image(shared: &FloatOutBoyShared) -> Option<FloatOutBoyConfigImage> {
     let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
     shared.active_config.read_with(|words| {
-        let _ = unpack_config_words(words, &mut raw);
+        unpack_bytes_le(words, &mut raw);
     })?;
     Some(FloatOutBoyConfigImage::from_raw_bytes(raw))
 }

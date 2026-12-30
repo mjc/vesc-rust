@@ -138,9 +138,7 @@ pub struct KeelShared {
     pub(crate) applied_panel_cmd_seq: core::sync::atomic::AtomicU32,
     pub(crate) applied_panel_stop_seq: core::sync::atomic::AtomicU32,
     pub(crate) panel_access_busy: vescpkg_rs::AtomicFlag,
-    pub(crate) pending_config:
-        vescpkg_rs::Seqlock<channels::PendingConfigSnapshot, vescpkg_rs::SharedWriter>,
-    pub(crate) applied_pending_config_seq: core::sync::atomic::AtomicU32,
+    pub(crate) pending_config: vescpkg_rs::ConfigMailbox<channels::PendingConfigSnapshot>,
     pub(crate) bms_latest: vescpkg_rs::Seqlock<channels::BmsEnvelope, vescpkg_rs::SharedWriter>,
     pub(crate) plot_enabled: vescpkg_rs::AtomicFlag,
     pub(crate) imu_signal: Option<vescpkg_rs::FirmwareSemaphore>,
@@ -165,7 +163,7 @@ impl KeelShared {
         let (worker_timing, worker_timing_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (diagnostics_snapshot, diagnostics_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (panel_cmd, panel_cmd_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
-        let pending_config = vescpkg_rs::Seqlock::init_in_place_zeroed_shared();
+        let pending_config = vescpkg_rs::ConfigMailbox::init_in_place_zeroed();
         let bms_latest = vescpkg_rs::Seqlock::init_in_place_unwritten_shared();
         let init = vescpkg_rs::init_in_place!(KeelShared {
             session: session,
@@ -187,7 +185,6 @@ impl KeelShared {
             applied_panel_stop_seq: core::sync::atomic::AtomicU32::new(0),
             panel_access_busy: vescpkg_rs::AtomicFlag::new(false),
             pending_config: pending_config,
-            applied_pending_config_seq: core::sync::atomic::AtomicU32::new(0),
             bms_latest: bms_latest,
             plot_enabled: vescpkg_rs::AtomicFlag::new(false),
             imu_signal: vescpkg_rs::FirmwareSemaphore::new(),
@@ -234,12 +231,10 @@ impl KeelShared {
         self.bms_latest.read()
     }
 
-    pub(crate) fn unapplied_pending_config(&self) -> Option<channels::PendingConfigSnapshot> {
-        let applied = self
-            .applied_pending_config_seq
-            .load(core::sync::atomic::Ordering::Acquire);
-        let pending = self.pending_config.read()?;
-        (pending.seq != 0 && pending.seq != applied).then_some(pending)
+    pub(crate) fn unapplied_pending_config(
+        &self,
+    ) -> Option<(u32, channels::PendingConfigSnapshot)> {
+        self.pending_config.read_unapplied()
     }
 
     pub(crate) fn sync_panel_access_busy(&self, control: ControlState) {
@@ -286,8 +281,7 @@ impl KeelShared {
         self.sync_panel_access_busy(session.control);
 
         if let Some(seq) = acks.pending_config {
-            self.applied_pending_config_seq
-                .store(seq, core::sync::atomic::Ordering::Release);
+            self.pending_config.mark_applied(seq);
         }
         if let Some(seq) = acks.panel_stop {
             self.applied_panel_stop_seq
@@ -339,7 +333,7 @@ impl KeelShared {
             }
         }
         if matches!(session.control.panel_access(), PanelAccess::Available)
-            && let Some(pending) = self.unapplied_pending_config()
+            && let Some((seq, pending)) = self.unapplied_pending_config()
         {
             let mut next = settings::KeelSettings::DEFAULT;
             next.copy_from_snapshot(&pending.settings);
@@ -347,7 +341,7 @@ impl KeelShared {
                 .apply_pending_settings(next, pending.revision)
                 .is_ok()
             {
-                acks.pending_config = Some(pending.seq);
+                acks.pending_config = Some(seq);
             }
         }
         acks

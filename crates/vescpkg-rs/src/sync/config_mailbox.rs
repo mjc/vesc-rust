@@ -1,0 +1,228 @@
+//! Allocation-free single-slot configuration mailbox backed by a shared-writer
+//! [`Seqlock`] and an applied sequence counter.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use super::seqlock::{Seqlock, SeqlockField, SharedWriter, ZeroableSeqlockStorage};
+use crate::pin_init;
+
+/// An allocation-free mailbox for staging configuration updates from shared
+/// contexts (such as app-data or custom-config callbacks) and applying them on
+/// a single consumer thread.
+///
+/// The underlying [`Seqlock`]'s own even sequence counter tracks staged
+/// generations (`0` initially, advancing by `2` on every write). Every read
+/// loads `applied_seq` with `Ordering::Acquire` before checking the seqlock
+/// sequence so a concurrent [`Self::mark_applied`] cannot cause a
+/// generation-inversion race, and idle polls return `None` without loading `T`.
+pub struct ConfigMailbox<T: SeqlockField> {
+    staged: Seqlock<T, SharedWriter>,
+    applied_seq: AtomicU32,
+}
+
+impl<T: SeqlockField> ConfigMailbox<T> {
+    /// Construct a new mailbox with `initial` stored as already applied
+    /// (`sequence == applied_seq == 0`).
+    #[must_use]
+    pub fn new(initial: T) -> Self {
+        Self {
+            staged: Seqlock::new_shared(initial),
+            applied_seq: AtomicU32::new(0),
+        }
+    }
+
+    /// Initialize a mailbox directly in place with all-zero atomic storage and
+    /// `applied_seq == 0` (no pending entry).
+    #[must_use]
+    pub fn init_in_place_zeroed() -> impl pin_init::Init<Self, core::convert::Infallible>
+    where
+        T::Storage: ZeroableSeqlockStorage,
+    {
+        crate::init_in_place!(Self {
+            staged: Seqlock::<T, SharedWriter>::init_in_place_zeroed_shared(),
+            applied_seq: AtomicU32::new(0),
+        })
+    }
+
+    /// Atomically inspect any currently unapplied entry and optionally stage a
+    /// replacement while holding the shared write guard.
+    ///
+    /// Loads `applied_seq` with `Ordering::Acquire` before reading `staged`,
+    /// populating `slot` with `Some(payload)` iff a staged entry distinct from
+    /// `applied_seq` is present. Reusing the single `slot` keeps stack usage to
+    /// one `Option<T>`. When `f` returns `(true, ret)` with `slot == Some(val)`,
+    /// `val` is published and advances the sequence counter; when `f` returns
+    /// `(false, ret)` (or leaves `slot == None`), nothing is written.
+    pub fn stage_with<R>(&self, f: impl FnOnce(&mut Option<T>) -> (bool, R)) -> R {
+        self.staged.with_shared_writer(|writer| {
+            let applied = self.applied_seq.load(Ordering::Acquire);
+            let mut slot = self.staged.read_if_seq_ne(applied).map(|(_, val)| val);
+            let (commit, ret) = f(&mut slot);
+            if commit && let Some(ref payload) = slot {
+                let _ = writer.write_ref_seq(payload);
+            }
+            ret
+        })
+    }
+
+    /// Unconditionally stage `value` by reference and return its assigned
+    /// sequence number without reading back the previous payload.
+    pub fn stage_ref(&self, value: &T) -> u32 {
+        self.staged
+            .with_shared_writer(|writer| writer.write_ref_seq(value))
+    }
+
+    /// Unconditionally stage `value` and return its assigned sequence number.
+    pub fn stage(&self, value: T) -> u32 {
+        self.stage_ref(&value)
+    }
+
+    /// Return the currently unapplied `(seq, payload)` snapshot, or `None` if
+    /// no update is pending or all read attempts contended.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[must_use]
+    pub fn read_unapplied(&self) -> Option<(u32, T)> {
+        let applied = self.applied_seq.load(Ordering::Acquire);
+        self.staged.read_if_seq_ne(applied)
+    }
+
+    /// Inspect the currently unapplied `(seq, &payload)` by reference without
+    /// returning a copy of `T` to the caller's stack.
+    ///
+    /// Returns `None` without calling `f` if no update is pending or all read
+    /// attempts contended.
+    #[must_use]
+    pub fn with_unapplied<R>(&self, f: impl FnOnce(u32, &T) -> R) -> Option<R> {
+        let applied = self.applied_seq.load(Ordering::Acquire);
+        self.staged.read_with_if_seq_ne(applied, f)
+    }
+
+    /// Record `seq` as applied (`Ordering::Release`).
+    ///
+    /// Call only from the single consumer with a sequence number previously
+    /// returned by [`Self::read_unapplied`] or [`Self::with_unapplied`].
+    pub fn mark_applied(&self, seq: u32) {
+        self.applied_seq.store(seq, Ordering::Release);
+    }
+
+    /// Return the last applied sequence number (`Ordering::Acquire`).
+    #[must_use]
+    pub fn applied_sequence(&self) -> u32 {
+        self.applied_seq.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigMailbox;
+
+    #[test]
+    fn send_sync_and_initial_empty_state() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ConfigMailbox<u32>>();
+        assert_send_sync::<ConfigMailbox<[u8; 8]>>();
+
+        let mailbox = ConfigMailbox::new(42_u32);
+        assert_eq!(mailbox.applied_sequence(), 0);
+        assert_eq!(mailbox.read_unapplied(), None);
+        assert_eq!(mailbox.with_unapplied(|seq, &val| (seq, val)), None);
+    }
+
+    #[test]
+    fn init_in_place_zeroed_starts_empty_and_accepts_stage() {
+        use crate::pin_init::{self, Init as _};
+
+        let init = ConfigMailbox::<[u32; 2]>::init_in_place_zeroed();
+        let mut storage = core::mem::MaybeUninit::uninit();
+        // SAFETY: `storage` is exclusively owned, valid for
+        // `ConfigMailbox<[u32; 2]>`, and `__init` is infallible so `storage`
+        // is initialized on return.
+        let mailbox = unsafe {
+            let _ok = init.__init(pin_init::PinUninit::new(&mut storage));
+            storage.assume_init_ref()
+        };
+
+        assert_eq!(mailbox.applied_sequence(), 0);
+        assert_eq!(mailbox.read_unapplied(), None);
+        assert_eq!(mailbox.with_unapplied(|seq, &val| (seq, val)), None);
+
+        let seq = mailbox.stage([7, 9]);
+        assert_ne!(seq, 0);
+        assert_eq!(mailbox.read_unapplied(), Some((seq, [7, 9])));
+        assert_eq!(
+            mailbox.with_unapplied(|s, &val| (s, val)),
+            Some((seq, [7, 9]))
+        );
+    }
+
+    #[test]
+    fn stage_with_sees_previous_unapplied_and_mark_applied_clears_it() {
+        let mailbox = ConfigMailbox::new(0_u32);
+
+        let first = mailbox.stage_with(|slot| {
+            assert_eq!(*slot, None);
+            *slot = Some(10);
+            (true, 100)
+        });
+        assert_eq!(first, 100);
+        let (seq1, val1) = mailbox.read_unapplied().expect("first staged entry");
+        assert_eq!(val1, 10);
+        assert_eq!(
+            mailbox.with_unapplied(|seq, &val| (seq, val)),
+            Some((seq1, 10))
+        );
+
+        let second = mailbox.stage_with(|slot| {
+            assert_eq!(*slot, Some(10));
+            *slot = Some(25);
+            (true, 200)
+        });
+        assert_eq!(second, 200);
+        let (seq2, val2) = mailbox.read_unapplied().expect("second staged entry");
+        assert_ne!(seq2, seq1);
+        assert_eq!(val2, 25);
+        assert_eq!(mailbox.applied_sequence(), 0);
+
+        mailbox.mark_applied(seq2);
+        assert_eq!(mailbox.applied_sequence(), seq2);
+        assert_eq!(mailbox.read_unapplied(), None);
+        assert_eq!(mailbox.with_unapplied(|seq, &val| (seq, val)), None);
+
+        let third = mailbox.stage_with(|slot| {
+            assert_eq!(*slot, None);
+            *slot = Some(99);
+            (true, 300)
+        });
+        assert_eq!(third, 300);
+        let (seq3, val3) = mailbox.read_unapplied().expect("third staged entry");
+        assert_ne!(seq3, seq2);
+        assert_eq!(val3, 99);
+    }
+
+    #[test]
+    fn stage_with_rejection_does_not_overwrite_or_advance_sequence() {
+        let mailbox = ConfigMailbox::new(0_u32);
+
+        let rejected_empty: Result<(), &'static str> = mailbox.stage_with(|slot| {
+            assert_eq!(*slot, None);
+            (false, Err("busy"))
+        });
+        assert_eq!(rejected_empty, Err("busy"));
+        assert_eq!(mailbox.read_unapplied(), None);
+
+        let seq1 = mailbox.stage_ref(&55);
+        assert_eq!(mailbox.read_unapplied(), Some((seq1, 55)));
+
+        let rejected_busy: Result<(), &'static str> = mailbox.stage_with(|slot| {
+            assert_eq!(*slot, Some(55));
+            *slot = Some(999);
+            (false, Err("still busy"))
+        });
+        assert_eq!(rejected_busy, Err("still busy"));
+        assert_eq!(mailbox.read_unapplied(), Some((seq1, 55)));
+
+        let seq2 = mailbox.stage(77);
+        assert_ne!(seq2, seq1);
+        assert_eq!(mailbox.read_unapplied(), Some((seq2, 77)));
+    }
+}

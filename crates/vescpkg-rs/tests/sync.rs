@@ -1084,7 +1084,7 @@ fn spsc_queue_crossed_tag_contention_never_loses_or_duplicates_items() {
 
 #[test]
 fn in_place_init_sync_primitives_execute_via_pin_with() {
-    use pin_init::PtrPinWith;
+    use vescpkg_rs::pin_init::PtrPinWith;
 
     let (cell_init, mut owner_perm) = OwnerCell::<[u32; 8], SnapshotTag>::init_in_place([3; 8]);
     let cell = Box::pin_with(cell_init).expect("infallible OwnerCell init");

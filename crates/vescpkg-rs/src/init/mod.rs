@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 use core::ptr::NonNull;
 
-use crate::ffi;
+use crate::{ffi, pin_init};
 
 #[cfg(any(test, feature = "test-support", target_arch = "arm"))]
 const MAX_CUSTOM_CONFIG_LEN: usize = 510;

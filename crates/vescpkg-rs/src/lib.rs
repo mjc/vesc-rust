@@ -276,7 +276,7 @@ pub(crate) mod ffi {
     use vescpkg_rs_sys::raw as selected_ffi;
 }
 
-pub use pin_init;
+pub mod pin_init;
 
 /// Initialize a fixed-size byte array to all zeroes directly in place without
 /// staging `[u8; N]` on the stack.
@@ -464,7 +464,7 @@ pub use sample_rate_tracker::{
 };
 pub use sync::{__seqlock_init_pair, SeqlockDefaultInit};
 pub use sync::{
-    AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,
+    AtomicBitmask, AtomicFlag, ConfigMailbox, ConsumerPerm, FirmwareSemaphore, LockToken, NoSlowIo,
     OptionSeqlockStorage, OwnerCell, OwnerPerm, PackageMutex, ProducerPerm, SemaphoreWaitOutcome,
     Seqlock, SeqlockField, SeqlockPair, SharedSeqlockWriter, SharedWriter, SpscPushError,
     SpscQueue, WriterPerm,
