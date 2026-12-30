@@ -361,7 +361,7 @@ pub mod __wire_support {
 pub use capabilities::FirmwareCapabilities;
 pub use data_recorder::{
     DataRecorder, DataRecorderFlags, DataRecorderProtocol, DataRecorderReply, DecimatedRecordRing,
-    FirmwareDataRecorderBuffer, FirmwareDataRecorderDescriptor,
+    FirmwareByteBuffer, FirmwareDataRecorderBuffer, FirmwareDataRecorderDescriptor,
     FirmwareDataRecorderDescriptorError, FirmwareDataRecorderVersion, FixedRecordRing,
     FixedRecordStorage, RecordingWindow, RecordingWindowError, RingCursor,
 };

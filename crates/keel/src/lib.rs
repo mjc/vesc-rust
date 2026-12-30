@@ -24,8 +24,6 @@
     )
 )]
 
-extern crate alloc;
-
 use keel_core::balance::Observation;
 #[cfg(test)]
 use keel_core::lifecycle::{Decision, Stop};
@@ -165,28 +163,30 @@ impl KeelShared {
         let (panel_cmd, panel_cmd_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let pending_config = vescpkg_rs::ConfigMailbox::init_in_place_zeroed();
         let bms_latest = vescpkg_rs::ConfigMailbox::init_in_place_zeroed();
-        let init = vescpkg_rs::init_in_place!(KeelShared {
+        let init = vescpkg_rs::init_zeroed_in_place!(KeelShared {
+            zeroed {
+                trace_frozen: vescpkg_rs::pin_init::zeroed(),
+                imu_control_view: imu_control_view,
+                imu_timing: imu_timing,
+                imu_trip: imu_trip,
+                trace_events: trace_events,
+                telemetry_snapshot: telemetry_snapshot,
+                config_snapshot: config_snapshot,
+                worker_timing: worker_timing,
+                diagnostics_snapshot: diagnostics_snapshot,
+                panel_cmd: panel_cmd,
+                applied_panel_cmd_seq: vescpkg_rs::pin_init::zeroed(),
+                applied_panel_stop_seq: vescpkg_rs::pin_init::zeroed(),
+                panel_access_busy: vescpkg_rs::pin_init::zeroed(),
+                pending_config: pending_config,
+                bms_latest: bms_latest,
+                plot_enabled: vescpkg_rs::pin_init::zeroed(),
+            },
             session: session,
             trace: vescpkg_rs::PackageMutex::init_in_place(channels::TraceDomain::init_in_place(
                 Some(trace_rx),
             )),
-            trace_frozen: vescpkg_rs::AtomicFlag::new(false),
-            imu_control_view: imu_control_view,
             latest_reading: latest_reading,
-            imu_timing: imu_timing,
-            imu_trip: imu_trip,
-            trace_events: trace_events,
-            telemetry_snapshot: telemetry_snapshot,
-            config_snapshot: config_snapshot,
-            worker_timing: worker_timing,
-            diagnostics_snapshot: diagnostics_snapshot,
-            panel_cmd: panel_cmd,
-            applied_panel_cmd_seq: core::sync::atomic::AtomicU32::new(0),
-            applied_panel_stop_seq: core::sync::atomic::AtomicU32::new(0),
-            panel_access_busy: vescpkg_rs::AtomicFlag::new(false),
-            pending_config: pending_config,
-            bms_latest: bms_latest,
-            plot_enabled: vescpkg_rs::AtomicFlag::new(false),
             imu_signal: vescpkg_rs::FirmwareSemaphore::new(),
         });
         let sample_channels = channels::SampleChannels {

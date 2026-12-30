@@ -5,8 +5,10 @@ use core::{error::Error, fmt};
 
 use crate::{SampleRate, SystemInstant, TickDuration, VescSeconds};
 
+mod byte_buffer;
 mod ccm_buffer;
 
+pub use byte_buffer::FirmwareByteBuffer;
 pub use ccm_buffer::{
     FirmwareDataRecorderBuffer, FirmwareDataRecorderDescriptor,
     FirmwareDataRecorderDescriptorError, FirmwareDataRecorderVersion,

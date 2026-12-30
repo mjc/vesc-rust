@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use alloc::vec::Vec;
+use std::vec::Vec;
 use vescpkg_rs::{
     DutyCycle, InputVoltage,
     test_support::{FirmwareTest, TestPackage, TestWorker},

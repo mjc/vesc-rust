@@ -806,31 +806,33 @@ impl FloatOutBoyShared {
         let (aux_leds, leds_perm) =
             vescpkg_rs::OwnerCell::init_in_place(FloatOutBoyInternalLedOwner::default_in_place());
 
-        let init = vescpkg_rs::init_in_place!(FloatOutBoyShared {
+        let init = vescpkg_rs::init_zeroed_in_place!(FloatOutBoyShared {
+            zeroed {
+                imu_to_main: imu_to_main,
+                pending_config: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
+                alerts_history: alerts_history,
+                bms_sample: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
+                aux_events: aux_events,
+                main_to_aux: main_to_aux,
+                rt_tune_full: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
+                main_cmd_queue: main_cmd_queue,
+                recorder_queue: recorder_queue,
+                runtime_flags: vescpkg_rs::pin_init::zeroed(),
+                recorder_capable: vescpkg_rs::pin_init::zeroed(),
+                recorder_active: vescpkg_rs::pin_init::zeroed(),
+            },
             main_to_imu: main_to_imu,
             main_to_imu_cfg: main_to_imu_cfg,
             main_to_imu_events: main_to_imu_events,
-            imu_to_main: imu_to_main,
             ride_telemetry: ride_telemetry,
             active_config: active_config,
-            pending_config: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
-            alerts_history: alerts_history,
-            bms_sample: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
-            aux_events: aux_events,
-            main_to_aux: main_to_aux,
-            rt_tune_full: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
-            main_cmd_queue: main_cmd_queue,
-            recorder_queue: recorder_queue,
             main_state: main_state,
             aux_leds: aux_leds,
             startup_signal: StartupSignal::try_new(),
             data_recorder: vescpkg_rs::PackageMutex::new(
                 data_recorder::default_data_recorder_domain(recorder_rx),
             ),
-            runtime_flags: core::sync::atomic::AtomicU32::new(0),
             lcm_sync: lcm::LcmSyncWord::new(),
-            recorder_capable: vescpkg_rs::AtomicFlag::new(false),
-            recorder_active: vescpkg_rs::AtomicFlag::new(false),
         });
         let tokens = FloatOutBoyStartTokens {
             main_seed: MainWorkerSeed {

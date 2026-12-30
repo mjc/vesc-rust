@@ -8,6 +8,10 @@
 use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{
+    AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicU8, AtomicU16, AtomicU32,
+    AtomicUsize,
+};
 
 /// Handle to an uninitialized, exclusively owned slot for `T`.
 pub struct PinUninit<'a, T> {
@@ -166,6 +170,121 @@ where
     ClosureInit(f, PhantomData)
 }
 
+/// Marker trait for types whose all-zero byte pattern is a valid initialized
+/// value.
+///
+/// # Safety
+///
+/// An all-zero byte pattern of length `core::mem::size_of::<Self>()` must be a
+/// valid, initialized instance of `Self`.
+pub unsafe trait ZeroInit {}
+
+// SAFETY: The unit type is zero-sized and trivially valid under zero bytes.
+unsafe impl ZeroInit for () {}
+
+// SAFETY: All-zero bytes represent `false`, which is a valid `bool`.
+unsafe impl ZeroInit for bool {}
+
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for u8 {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for u16 {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for u32 {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for u64 {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for usize {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for i8 {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for i16 {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for i32 {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for i64 {}
+// SAFETY: All-zero bytes represent `0`, which is a valid integer value.
+unsafe impl ZeroInit for isize {}
+
+// SAFETY: All-zero bytes represent `+0.0_f32`, which is a valid `f32`.
+unsafe impl ZeroInit for f32 {}
+
+// SAFETY: Every element of `[T; N]` is `ZeroInit`, and arrays have no padding,
+// so all-zero bytes validly initialize every element.
+unsafe impl<T: ZeroInit, const N: usize> ZeroInit for [T; N] {}
+
+// SAFETY: All-zero bytes represent `AtomicBool::new(false)`.
+unsafe impl ZeroInit for AtomicBool {}
+// SAFETY: All-zero bytes represent `0` for this atomic integer type.
+unsafe impl ZeroInit for AtomicU8 {}
+// SAFETY: All-zero bytes represent `0` for this atomic integer type.
+unsafe impl ZeroInit for AtomicU16 {}
+// SAFETY: All-zero bytes represent `0` for this atomic integer type.
+unsafe impl ZeroInit for AtomicU32 {}
+// SAFETY: All-zero bytes represent `0` for this atomic integer type.
+unsafe impl ZeroInit for AtomicUsize {}
+// SAFETY: All-zero bytes represent `0` for this atomic integer type.
+unsafe impl ZeroInit for AtomicI8 {}
+// SAFETY: All-zero bytes represent `0` for this atomic integer type.
+unsafe impl ZeroInit for AtomicI16 {}
+// SAFETY: All-zero bytes represent `0` for this atomic integer type.
+unsafe impl ZeroInit for AtomicI32 {}
+// SAFETY: All-zero bytes represent `0` for this atomic integer type.
+unsafe impl ZeroInit for AtomicIsize {}
+
+/// Marker trait certifying that `T` is already validly initialized when its
+/// slot has been zero-filled, so [`crate::init_zeroed_in_place!`] can skip
+/// per-field initialization writes completely.
+///
+/// # Safety
+///
+/// An all-zero byte pattern of length `core::mem::size_of::<T>()` must be a
+/// valid, initialized instance of `T` matching the exact state produced by
+/// `Self::__init` (no non-zero fields and no required side effects).
+pub unsafe trait AlreadyZeroedInit<T>: Init<T, Infallible> {}
+
+/// Zero-sized in-place initializer that leaves `T` all-zero.
+///
+/// When used standalone via [`Init::__init`], writes all-zero bytes to the
+/// slot. When used inside [`crate::init_zeroed_in_place!`] under `zeroed { }`,
+/// the enclosing struct's single `write_bytes(0, 1)` satisfies initialization
+/// with zero per-field instructions.
+pub struct ZeroedInit<T>(PhantomData<fn() -> T>);
+
+impl<T> ZeroedInit<T> {
+    /// Construct a `ZeroedInit<T>` for a crate-verified zero-valid type `T`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T> Init<T, Infallible> for ZeroedInit<T> {
+    #[inline]
+    fn __init(self, mut slot: PinUninit<'_, T>) -> InitResult<'_, T, Infallible> {
+        let ptr = slot.get_mut().as_mut_ptr();
+        // SAFETY: `ZeroedInit::new` is crate-private and only constructed for
+        // types whose all-zero byte pattern is a valid initialized `T`, and `ptr`
+        // points to exclusively owned, uninitialized `T` storage.
+        unsafe {
+            ptr.write_bytes(0, 1);
+            Ok(slot.init_ok())
+        }
+    }
+}
+
+// SAFETY: `ZeroedInit::new` is crate-private and only minted for types whose
+// all-zero byte pattern is a valid initialized `T` matching `Init::__init`.
+unsafe impl<T> AlreadyZeroedInit<T> for ZeroedInit<T> {}
+
+/// Return an [`AlreadyZeroedInit`] initializer for any [`ZeroInit`] field type.
+#[inline]
+#[must_use]
+pub fn zeroed<T: ZeroInit>() -> impl AlreadyZeroedInit<T> {
+    ZeroedInit::new()
+}
+
 /// Extension trait for constructing heap-allocated pinned values in place via
 /// [`Init`].
 #[cfg(any(
@@ -206,5 +325,182 @@ impl<T> PtrPinWith<T> for crate::rust_alloc::boxed::Box<T> {
             }
             Err(err) => Err(err.into_inner()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+    use core::convert::Infallible;
+    use core::mem::size_of;
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+
+    use super::{Init, PtrPinWith, ZeroInit, ZeroedInit, init_from_closure, zeroed};
+    use crate::rust_alloc::boxed::Box;
+    use crate::sync::{AtomicBitmask, AtomicFlag};
+
+    fn pin_infallible<T>(init: impl Init<T, Infallible>) -> Pin<Box<T>> {
+        match Box::pin_with(init) {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+
+    #[test]
+    fn zeroed_init_is_zero_sized_and_initializes_standalone() {
+        assert_eq!(size_of::<ZeroedInit<[u8; 4096]>>(), 0);
+        assert_eq!(size_of::<ZeroedInit<AtomicU32>>(), 0);
+
+        assert!(!*pin_infallible(zeroed::<bool>()));
+        assert_eq!(*pin_infallible(zeroed::<u32>()), 0);
+        assert_eq!(pin_infallible(zeroed::<f32>()).to_bits(), 0);
+        assert_eq!(*pin_infallible(zeroed::<[u32; 4]>()), [0; 4]);
+        assert!(!pin_infallible(zeroed::<AtomicBool>()).load(Ordering::Relaxed));
+        assert_eq!(
+            pin_infallible(zeroed::<AtomicU32>()).load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            pin_infallible(zeroed::<AtomicI32>()).load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            pin_infallible(zeroed::<AtomicUsize>()).load(Ordering::Relaxed),
+            0
+        );
+        assert!(!pin_infallible(zeroed::<AtomicFlag>()).is_set());
+        assert_eq!(pin_infallible(zeroed::<AtomicBitmask>()).bits(), 0);
+    }
+
+    std::thread_local! {
+        static DROP_EVENTS: Cell<[u8; 4]> = const { Cell::new([0; 4]) };
+        static DROP_LEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn reset_drops() {
+        DROP_EVENTS.set([0; 4]);
+        DROP_LEN.set(0);
+    }
+
+    fn record_drop(tag: u8) {
+        let idx = DROP_LEN.get();
+        let mut events = DROP_EVENTS.get();
+        if let Some(slot) = events.get_mut(idx) {
+            *slot = tag;
+        }
+        DROP_EVENTS.set(events);
+        DROP_LEN.set(idx + 1);
+    }
+
+    fn recorded_drops() -> ([u8; 4], usize) {
+        (DROP_EVENTS.get(), DROP_LEN.get())
+    }
+
+    struct ZeroDropTracker(u8);
+
+    // SAFETY: All-zero bytes represent `ZeroDropTracker(0)`, which is valid.
+    unsafe impl ZeroInit for ZeroDropTracker {}
+
+    impl Drop for ZeroDropTracker {
+        fn drop(&mut self) {
+            assert_eq!(self.0, 0);
+            record_drop(1);
+        }
+    }
+
+    struct RegularDropTracker(u32);
+
+    impl Drop for RegularDropTracker {
+        fn drop(&mut self) {
+            assert_eq!(self.0, 0x55aa);
+            record_drop(2);
+        }
+    }
+
+    struct Mixed {
+        z_tracker: ZeroDropTracker,
+        z_word: AtomicU32,
+        z_flag: AtomicFlag,
+        z_bytes: [u8; 3],
+        r_tracker: RegularDropTracker,
+        r_value: u32,
+    }
+
+    #[test]
+    fn init_zeroed_in_place_initializes_mixed_and_drops_once() {
+        reset_drops();
+        let val = pin_infallible(crate::init_zeroed_in_place!(Mixed {
+            zeroed {
+                z_tracker: zeroed(),
+                z_word: zeroed(),
+                z_flag: zeroed(),
+                z_bytes: zeroed(),
+            },
+            r_tracker: RegularDropTracker(0x55aa),
+            r_value: 42,
+        }));
+        assert_eq!(val.z_tracker.0, 0);
+        assert_eq!(val.z_word.load(Ordering::Relaxed), 0);
+        assert!(!val.z_flag.is_set());
+        assert_eq!(val.z_bytes, [0; 3]);
+        assert_eq!(val.r_tracker.0, 0x55aa);
+        assert_eq!(val.r_value, 42);
+        assert_eq!(recorded_drops().1, 0);
+
+        drop(val);
+        assert_eq!(recorded_drops(), ([1, 2, 0, 0], 2));
+    }
+
+    #[test]
+    fn init_zeroed_in_place_drops_zeroed_and_prior_regular_fields_on_error() {
+        reset_drops();
+        let failing = init_from_closure::<u32, &'static str, _>(|slot| Err(slot.init_err("boom")));
+        let res = Box::pin_with(crate::init_zeroed_in_place!(Mixed {
+            zeroed {
+                z_tracker: zeroed(),
+                z_word: zeroed(),
+                z_flag: zeroed(),
+                z_bytes: zeroed(),
+            },
+            r_tracker: RegularDropTracker(0x55aa),
+            r_value: failing,
+        }));
+        assert!(matches!(res, Err("boom")));
+        assert_eq!(recorded_drops(), ([2, 1, 0, 0], 2));
+    }
+
+    struct OnlyZeroed {
+        word: AtomicU32,
+        flag: AtomicFlag,
+    }
+
+    #[test]
+    fn init_zeroed_in_place_supports_only_zeroed_and_empty_zeroed() {
+        let a = pin_infallible(crate::init_zeroed_in_place!(OnlyZeroed {
+            zeroed {
+                word: zeroed(),
+                flag: zeroed(),
+            }
+        }));
+        assert_eq!(a.word.load(Ordering::Relaxed), 0);
+        assert!(!a.flag.is_set());
+
+        let b = pin_infallible(crate::init_zeroed_in_place!(OnlyZeroed {
+            zeroed {
+                word: zeroed(),
+                flag: zeroed(),
+            },
+        }));
+        assert_eq!(b.word.load(Ordering::Relaxed), 0);
+        assert!(!b.flag.is_set());
+
+        let c = pin_infallible(crate::init_zeroed_in_place!(OnlyZeroed {
+            zeroed {},
+            word: AtomicU32::new(7),
+            flag: AtomicFlag::new(true),
+        }));
+        assert_eq!(c.word.load(Ordering::Relaxed), 7);
+        assert!(c.flag.is_set());
     }
 }

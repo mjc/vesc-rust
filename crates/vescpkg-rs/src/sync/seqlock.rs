@@ -527,13 +527,12 @@ where
     /// and sequence number `0`, returning its paired [`WriterPerm`].
     ///
     /// Intended for types where all-zero atomic storage represents a valid
-    /// initial snapshot (such as zero-default structs).
+    /// initial snapshot (such as zero-default structs). Returns
+    /// [`pin_init::ZeroedInit`] so enclosing [`crate::init_zeroed_in_place!`]
+    /// blocks emit zero per-field initialization writes.
     #[must_use]
-    pub fn init_in_place_zeroed() -> (
-        impl pin_init::Init<Self, core::convert::Infallible>,
-        WriterPerm<Tag>,
-    ) {
-        Self::init_in_place_zeroed_with_seq(0)
+    pub fn init_in_place_zeroed() -> (impl pin_init::AlreadyZeroedInit<Self>, WriterPerm<Tag>) {
+        (pin_init::ZeroedInit::new(), WriterPerm(PhantomData))
     }
 
     /// Initialize a `Seqlock` directly in place with all-zero atomic storage
@@ -560,9 +559,11 @@ where
     /// atomic storage and sequence number `0`.
     ///
     /// Intended for types where all-zero atomic storage represents a valid
-    /// initial snapshot (such as zero-default structs).
+    /// initial snapshot (such as zero-default structs). Returns
+    /// [`pin_init::ZeroedInit`] so enclosing [`crate::init_zeroed_in_place!`]
+    /// blocks emit zero per-field initialization writes.
     #[must_use]
-    pub fn init_in_place_zeroed_shared() -> impl pin_init::Init<Self, core::convert::Infallible> {
+    pub fn init_in_place_zeroed_shared() -> impl pin_init::AlreadyZeroedInit<Self> {
         Self::init_in_place_zeroed().0
     }
 

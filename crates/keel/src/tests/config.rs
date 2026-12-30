@@ -1,13 +1,14 @@
+extern crate std;
 use super::*;
 
 fn terminal_status(
     fw: &vescpkg_rs::test_support::FirmwareTest,
     package: &vescpkg_rs::test_support::TestPackage<Keel>,
-) -> alloc::string::String {
+) -> std::string::String {
     assert!(package.dispatch_terminal(&[c"status"]));
     let mut buf = [0_u8; 256];
     let len = fw.copy_last_log(&mut buf);
-    alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned()
+    std::string::String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
 fn assert_persistence_and_terminal(
@@ -34,14 +35,14 @@ fn assert_persistence_and_terminal(
     );
     let term = terminal_status(fw, package);
     assert!(
-        term.contains(&alloc::format!(
+        term.contains(&std::format!(
             "persistence={expected_name} config_revision={expected_revision}"
         )),
         "{term}"
     );
     match expected_saved {
         Some(saved) => assert!(
-            term.contains(&alloc::format!("saved_revision={saved}")),
+            term.contains(&std::format!("saved_revision={saved}")),
             "{term}"
         ),
         None => assert!(term.contains("saved_revision=unknown"), "{term}"),

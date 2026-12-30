@@ -1191,3 +1191,46 @@ fn reset_timeout_after_end(mut session: MotorCommandSession) {
     let _ = session.reset_timeout();
 }
 ```
+
+`init_zeroed_in_place!` rejects non-`AlreadyZeroedInit` initializers in its `zeroed { ... }` block, and `pin_init::zeroed` rejects types that do not implement `ZeroInit`:
+
+```compile_fail
+struct WithMutex {
+    lock: vescpkg_rs::sync::PackageMutex<u32>,
+}
+
+let _ = vescpkg_rs::init_zeroed_in_place!(WithMutex {
+    zeroed {
+        lock: vescpkg_rs::sync::PackageMutex::new(0_u32),
+    },
+});
+```
+
+```compile_fail
+struct WithNonZero {
+    n: core::num::NonZeroU32,
+}
+
+let _ = vescpkg_rs::init_zeroed_in_place!(WithNonZero {
+    zeroed {
+        n: core::num::NonZeroU32::MIN,
+    },
+});
+```
+
+```compile_fail
+struct WithUnwritten {
+    lock: vescpkg_rs::sync::Seqlock<u32>,
+}
+
+let (lock, _perm) = vescpkg_rs::sync::Seqlock::<u32>::init_in_place_unwritten();
+let _ = vescpkg_rs::init_zeroed_in_place!(WithUnwritten {
+    zeroed {
+        lock: lock,
+    },
+});
+```
+
+```compile_fail
+let _ = vescpkg_rs::pin_init::zeroed::<core::num::NonZeroU32>();
+```

@@ -33,15 +33,16 @@ impl<T: SeqlockField> ConfigMailbox<T> {
 
     /// Initialize a mailbox directly in place with all-zero atomic storage and
     /// `applied_seq == 0` (no pending entry).
+    ///
+    /// Returns [`pin_init::ZeroedInit`] so enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks emit zero per-field
+    /// initialization writes.
     #[must_use]
-    pub fn init_in_place_zeroed() -> impl pin_init::Init<Self, core::convert::Infallible>
+    pub fn init_in_place_zeroed() -> impl pin_init::AlreadyZeroedInit<Self>
     where
         T::Storage: ZeroableSeqlockStorage,
     {
-        crate::init_in_place!(Self {
-            staged: Seqlock::<T, SharedWriter>::init_in_place_zeroed_shared(),
-            applied_seq: AtomicU32::new(0),
-        })
+        pin_init::ZeroedInit::new()
     }
 
     /// Atomically inspect any currently unapplied entry and optionally stage a

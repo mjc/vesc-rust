@@ -1,5 +1,6 @@
+extern crate std;
 use super::*;
-use alloc::vec::Vec;
+use std::vec::Vec;
 
 fn rolling(speed: f32) -> Rig {
     let mut rig = Rig::default();

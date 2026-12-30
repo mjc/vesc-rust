@@ -193,6 +193,29 @@ where
     }
 }
 
+/// Register a drop guard for a struct field already validly initialized by
+/// zero-filling the enclosing struct in [`crate::init_zeroed_in_place!`].
+///
+/// # Safety
+///
+/// `dst` must point to valid, properly aligned, exclusively owned storage for
+/// `F` whose bytes have already been zero-filled.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn assume_zeroed_field<F, I>(
+    dst: *mut F,
+    _init: I,
+    committed: &core::cell::Cell<bool>,
+) -> FieldInitGuard<'_, F>
+where
+    I: pin_init::AlreadyZeroedInit<F>,
+{
+    FieldInitGuard {
+        ptr: dst,
+        committed,
+    }
+}
+
 /// Complete an in-place initialization begun by [`crate::init_in_place!`].
 ///
 /// # Safety

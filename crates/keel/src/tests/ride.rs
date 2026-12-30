@@ -1,10 +1,11 @@
+extern crate std;
 use super::*;
 
 #[test]
 fn boot_initializes_armed_ride_state() {
     use vescpkg_rs::pin_init::PtrPinWith;
     let session = *core::pin::Pin::into_inner(
-        alloc::boxed::Box::pin_with(Session::init_in_place()).expect("infallible initializer"),
+        std::boxed::Box::pin_with(Session::init_in_place()).expect("infallible initializer"),
     );
     let mut trace = crate::trace::Trace::default();
     trace.attach_recorder(None).expect("attach heap trace");

@@ -47,6 +47,10 @@ pub use spsc::{ConsumerPerm, ProducerPerm, SpscPushError, SpscQueue};
 #[repr(transparent)]
 pub struct AtomicFlag(AtomicBool);
 
+// SAFETY: `AtomicFlag` is `#[repr(transparent)]` over `AtomicBool`, and
+// all-zero bytes represent `AtomicFlag(AtomicBool::new(false))`.
+unsafe impl crate::pin_init::ZeroInit for AtomicFlag {}
+
 impl AtomicFlag {
     /// Construct a new flag initialized to `value`.
     #[must_use]
@@ -122,6 +126,10 @@ impl core::fmt::Debug for AtomicFlag {
 #[derive(Default)]
 #[repr(transparent)]
 pub struct AtomicBitmask(AtomicU32);
+
+// SAFETY: `AtomicBitmask` is `#[repr(transparent)]` over `AtomicU32`, and
+// all-zero bytes represent `AtomicBitmask(AtomicU32::new(0))`.
+unsafe impl crate::pin_init::ZeroInit for AtomicBitmask {}
 
 impl AtomicBitmask {
     /// Construct a new bitmask initialized to `bits`.

@@ -117,40 +117,26 @@ impl<T, const N: usize, P, C> SpscQueue<T, N, P, C> {
     }
 
     /// Construct an in-place initializer for an empty queue alongside its unique
-    /// producer and consumer permission tokens, leaving the ring buffer slots
-    /// uninitialized without staging `[MaybeUninit<T>; N]` on the caller's stack.
+    /// producer and consumer permission tokens without staging
+    /// `[MaybeUninit<T>; N]` on the caller's stack.
+    ///
+    /// Returns [`pin_init::ZeroedInit`] so enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks cover the queue in a single
+    /// zero-fill with zero per-field initialization writes; standalone callers
+    /// zero-fill the queue slot through `Init::__init`.
     ///
     /// Fails to compile if `N` is not a power of two or exceeds `usize::MAX / 2`.
     #[must_use]
     pub fn init_in_place() -> (
-        impl pin_init::Init<Self, core::convert::Infallible>,
+        impl pin_init::AlreadyZeroedInit<Self>,
         ProducerPerm<P>,
         ConsumerPerm<C>,
     ) {
         const {
             assert!(N.is_power_of_two() && N <= (usize::MAX / 2));
         }
-        let initializer = pin_init::init_from_closure(|mut slot: pin_init::PinUninit<'_, Self>| {
-            let ptr = slot.get_mut().as_mut_ptr();
-            // SAFETY: `ptr` points to exclusively owned, uninitialized
-            // `SpscQueue<T, N, P, C>` storage. Every element of `buf`
-            // (`UnsafeCell<[MaybeUninit<T>; N]>`) is a `MaybeUninit<T>`,
-            // which is already valid when uninitialized, so leaving `buf`
-            // untouched avoids staging or zeroing `[MaybeUninit<T>; N]`.
-            // `head` and `tail` are initialized to `0`, so `pop` and `Drop`
-            // treat no slot as initialized until `push` writes one and
-            // advances `tail`. All other fields are written exactly once.
-            unsafe {
-                (&raw mut (*ptr).head).write(AtomicUsize::new(0));
-                (&raw mut (*ptr).tail).write(AtomicUsize::new(0));
-                (&raw mut (*ptr).producing).write(AtomicFlag::new(false));
-                (&raw mut (*ptr).consuming).write(AtomicFlag::new(false));
-                (&raw mut (*ptr)._markers).write(PhantomData);
-                Ok(slot.init_ok())
-            }
-        });
         (
-            initializer,
+            pin_init::ZeroedInit::new(),
             ProducerPerm(PhantomData),
             ConsumerPerm(PhantomData),
         )

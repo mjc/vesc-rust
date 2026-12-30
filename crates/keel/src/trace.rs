@@ -2,13 +2,14 @@
 //! on BLE. Only frozen, disarmed captures can be paged out, oldest row first.
 use super::wire::{TraceRow, TraceSummaryReply};
 use super::{Current, PackageStartError, Reading, SystemInstant};
-use alloc::vec::Vec;
 use keel_core::lifecycle::RollingLimit;
 use keel_protocol::{TraceResumeReply, TraceTargetsReply};
 use vesc_protocol::buffer::{
     saturating_round_f32_to_i16 as quantize_nearest, saturating_trunc_f32_to_i16 as quantize,
 };
-use vescpkg_rs::{Angle, FirmwareDataRecorderBuffer, FixedRecordRing, FixedRecordStorage};
+use vescpkg_rs::{
+    Angle, FirmwareByteBuffer, FirmwareDataRecorderBuffer, FixedRecordRing, FixedRecordStorage,
+};
 
 const CAPACITY: usize = (448 * 24) / ROW_BYTES;
 const RUNDOWN_DENSE_SAMPLES: usize = 12;
@@ -73,7 +74,7 @@ pub(crate) fn encode_row(
 }
 
 enum Storage {
-    Heap(Vec<u8>),
+    Heap(FirmwareByteBuffer),
     Recorder(FirmwareDataRecorderBuffer),
 }
 
@@ -91,9 +92,11 @@ impl FixedRecordStorage for Storage {
         match self {
             Self::Heap(bytes) => offset
                 .checked_add(row.len())
-                .and_then(|end| bytes.get_mut(offset..end))
+                .and_then(|end| bytes.as_mut_slice().get_mut(offset..end))
                 .is_some_and(|target| {
-                    target.copy_from_slice(row);
+                    for (dst, src) in target.iter_mut().zip(row) {
+                        *dst = *src;
+                    }
                     true
                 }),
             Self::Recorder(buffer) => buffer.write(offset, row),
@@ -104,9 +107,11 @@ impl FixedRecordStorage for Storage {
         match self {
             Self::Heap(bytes) => offset
                 .checked_add(row.len())
-                .and_then(|end| bytes.get(offset..end))
+                .and_then(|end| bytes.as_slice().get(offset..end))
                 .is_some_and(|source| {
-                    row.copy_from_slice(source);
+                    for (dst, src) in row.iter_mut().zip(source) {
+                        *dst = *src;
+                    }
                     true
                 }),
             Self::Recorder(buffer) => buffer.read(offset, row),
@@ -320,10 +325,8 @@ impl Trace {
             other => {
                 drop(other);
                 let storage_bytes = CAPACITY.saturating_mul(ROW_BYTES);
-                let mut rows = Vec::new();
-                rows.try_reserve_exact(storage_bytes)
-                    .map_err(|_| PackageStartError::AllocationFailed)?;
-                rows.resize(storage_bytes, 0);
+                let rows = FirmwareByteBuffer::try_new_zeroed(storage_bytes)
+                    .ok_or(PackageStartError::AllocationFailed)?;
                 self.records = Some(FixedRecordRing::new(Storage::Heap(rows)));
             }
         }
