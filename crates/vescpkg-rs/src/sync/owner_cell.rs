@@ -66,6 +66,18 @@ impl<T, Tag> OwnerCell<T, Tag> {
     ///
     /// `data` is initialized before `borrowed` and `_tag` are written so an
     /// unwinding initializer leaves the remaining fields untouched.
+    ///
+    /// Requires `T: Unpin` because [`Self::with_mut`] hands out unpinned
+    /// `&mut T`:
+    ///
+    /// ```compile_fail
+    /// use core::marker::PhantomPinned;
+    /// use vescpkg_rs::sync::OwnerCell;
+    ///
+    /// struct NotUnpin(PhantomPinned);
+    ///
+    /// let _ = OwnerCell::<NotUnpin>::init_in_place(NotUnpin(PhantomPinned));
+    /// ```
     #[cfg(feature = "in-place-init")]
     #[must_use]
     pub fn init_in_place<I>(

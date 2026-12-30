@@ -758,7 +758,7 @@ fn wrong_consumer(
 }
 ```
 
-A locked borrow cannot escape `PackageMutex::with_lock`:
+A locked borrow cannot escape `PackageMutex::with_lock` or `try_with_lock`, and `try_with_lock` enforces the same slow-I/O and non-nesting rules:
 
 ```compile_fail
 use vescpkg_rs::sync::{LockToken, PackageMutex};
@@ -769,6 +769,181 @@ fn escape_inner<'a>(
 ) -> &'a mut u32 {
     mutex.with_lock(token, |value| value)
 }
+```
+
+```compile_fail
+use vescpkg_rs::sync::{LockToken, PackageMutex};
+
+fn escape_try_inner<'a>(
+    mutex: &'a PackageMutex<u32>,
+    token: &mut impl LockToken,
+) -> Option<&'a mut u32> {
+    mutex.try_with_lock(token, |value| value)
+}
+```
+
+```compile_fail
+use vescpkg_rs::FirmwareEffects;
+use vescpkg_rs::sync::PackageMutex;
+
+fn eeprom_during_try_lock(mutex: &PackageMutex<u32>, io: &mut FirmwareEffects) {
+    let _ = mutex.try_with_lock(io, |_| {
+        let _ = io.eeprom();
+    });
+}
+```
+
+```compile_fail
+use vescpkg_rs::sync::{NoSlowIo, PackageMutex};
+
+fn nested_try_lock(
+    outer: &PackageMutex<u32>,
+    inner: &PackageMutex<u32>,
+    token: &mut NoSlowIo,
+) {
+    outer.with_lock(token, |_| {
+        let _ = inner.try_with_lock(token, |_| ());
+    });
+}
+```
+
+Single-writer `Seqlock<T, CustomTag>` does not expose shared-writer methods, `SharedSeqlockWriter` cannot escape `with_shared_writer`, and `WriterPerm<Tag>` is invariant in `Tag`:
+
+```compile_fail
+use vescpkg_rs::sync::Seqlock;
+
+struct CustomTag;
+
+fn shared_write_on_single_writer(lock: &Seqlock<u32, CustomTag>) {
+    lock.write_shared(1);
+}
+```
+
+```compile_fail
+use vescpkg_rs::sync::Seqlock;
+
+struct CustomTag;
+
+fn shared_writer_scope_on_single_writer(lock: &Seqlock<u32, CustomTag>) {
+    lock.with_shared_writer(|writer| writer.write_ref(&1));
+}
+```
+
+```compile_fail
+use vescpkg_rs::sync::{Seqlock, SharedSeqlockWriter, SharedWriter};
+
+fn escape_shared_writer<'a>(
+    lock: &'a Seqlock<u32, SharedWriter>,
+) -> &'a mut SharedSeqlockWriter<'a, u32> {
+    lock.with_shared_writer(|writer| writer)
+}
+```
+
+```compile_fail
+use vescpkg_rs::sync::WriterPerm;
+
+fn coerce_writer_perm<'a>(perm: WriterPerm<&'static str>) -> WriterPerm<&'a str> {
+    perm
+}
+```
+
+`OwnerCell` rejects `!Send` payloads, enforces tag invariance on `OwnerPerm`, and does not let `&mut T` escape `with_mut`:
+
+```compile_fail
+use std::rc::Rc;
+use vescpkg_rs::sync::OwnerCell;
+
+fn requires_send<T: Send>() {}
+
+requires_send::<OwnerCell<Rc<u32>>>();
+```
+
+```compile_fail
+use std::rc::Rc;
+use vescpkg_rs::sync::OwnerCell;
+
+fn requires_sync<T: Sync>() {}
+
+requires_sync::<OwnerCell<Rc<u32>>>();
+```
+
+```compile_fail
+use vescpkg_rs::sync::{OwnerCell, OwnerPerm};
+
+fn escape_owner_mut<'a>(
+    cell: &'a OwnerCell<u32>,
+    perm: &mut OwnerPerm,
+) -> Option<&'a mut u32> {
+    cell.with_mut(perm, |value| value)
+}
+```
+
+```compile_fail
+use vescpkg_rs::sync::OwnerPerm;
+
+fn coerce_owner_perm<'a>(perm: OwnerPerm<&'static str>) -> OwnerPerm<&'a str> {
+    perm
+}
+```
+
+`SpscQueue` rejects `!Send` items, non-power-of-two capacities, and tag variance:
+
+```compile_fail
+use std::rc::Rc;
+use vescpkg_rs::sync::SpscQueue;
+
+fn requires_send<T: Send>() {}
+
+requires_send::<SpscQueue<Rc<u32>, 4>>();
+```
+
+```compile_fail
+use std::rc::Rc;
+use vescpkg_rs::sync::SpscQueue;
+
+fn requires_sync<T: Sync>() {}
+
+requires_sync::<SpscQueue<Rc<u32>, 4>>();
+```
+
+```compile_fail
+use vescpkg_rs::sync::SpscQueue;
+
+let _ = SpscQueue::<u32, 0>::new_parts();
+```
+
+```compile_fail
+use vescpkg_rs::sync::SpscQueue;
+
+let _ = SpscQueue::<u32, 3>::new_parts();
+```
+
+```compile_fail
+use vescpkg_rs::sync::ProducerPerm;
+
+fn coerce_producer_perm<'a>(perm: ProducerPerm<&'static str>) -> ProducerPerm<&'a str> {
+    perm
+}
+```
+
+```compile_fail
+use vescpkg_rs::sync::ConsumerPerm;
+
+fn coerce_consumer_perm<'a>(perm: ConsumerPerm<&'static str>) -> ConsumerPerm<&'a str> {
+    perm
+}
+```
+
+`OwnedAnalogPin` is a single-owner capability (`!Copy`, `!Clone`):
+
+```compile_fail
+fn requires_copy<T: Copy>() {}
+requires_copy::<vescpkg_rs::OwnedAnalogPin>();
+```
+
+```compile_fail
+fn requires_clone<T: Clone>() {}
+requires_clone::<vescpkg_rs::OwnedAnalogPin>();
 ```
 
 `Firmware` subsystem accessors return concrete `Copy` handles:

@@ -8,8 +8,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use vescpkg_rs::sync::{
-    AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, NoSlowIo, PackageMutex,
-    ProducerPerm, SemaphoreWaitOutcome, Seqlock, SpscPushError, SpscQueue, WriterPerm,
+    AtomicBitmask, AtomicFlag, ConsumerPerm, FirmwareSemaphore, NoSlowIo, OwnerCell, OwnerPerm,
+    PackageMutex, ProducerPerm, SemaphoreWaitOutcome, Seqlock, SharedWriter, SpscPushError,
+    SpscQueue, WriterPerm,
 };
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{FirmwareEffects, TickDuration};
@@ -841,4 +842,296 @@ fn derive_seqlock_default_init_executes_in_place_for_large_arrays_and_enums() {
     updated.extra = Some(99);
     lock.write(&mut perm, updated);
     assert_eq!(lock.read(), Some(updated));
+}
+
+#[test]
+fn package_mutex_try_with_lock_handles_contention_and_unwind() {
+    const THREADS: usize = 4;
+    const TARGET_PER_THREAD: u32 = 200;
+
+    let mutex = Arc::new(PackageMutex::new(0_u32));
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::new();
+    for id in 0..THREADS {
+        let mutex = Arc::clone(&mutex);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut token = NoSlowIo::new_for_test();
+            barrier.wait();
+            let mut completed = 0_u32;
+            while completed < TARGET_PER_THREAD {
+                if id % 2 == 0 {
+                    if mutex
+                        .try_with_lock(&mut token, |counter| {
+                            *counter += 1;
+                        })
+                        .is_some()
+                    {
+                        completed += 1;
+                    } else {
+                        thread::yield_now();
+                    }
+                } else {
+                    mutex.with_lock(&mut token, |counter| {
+                        *counter += 1;
+                    });
+                    completed += 1;
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("mutex stress thread joined");
+    }
+
+    let mut token = NoSlowIo::new_for_test();
+    assert_eq!(
+        mutex.with_lock(&mut token, |counter| *counter),
+        u32::try_from(THREADS).expect("fits") * TARGET_PER_THREAD
+    );
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = mutex.try_with_lock(&mut token, |counter| {
+            *counter += 7;
+            panic!("intentional unwind in try_with_lock");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        mutex.try_with_lock(&mut token, |counter| *counter),
+        Some(u32::try_from(THREADS).expect("fits") * TARGET_PER_THREAD + 7)
+    );
+}
+
+#[test]
+fn owner_cell_enforces_exclusive_borrows_under_crossed_tag_contention_and_unwind() {
+    struct SharedTag;
+
+    let (cell, mut perm_a) = OwnerCell::<u32, SharedTag>::new_pair(0);
+    let (_other, mut perm_b) = OwnerCell::<u32, SharedTag>::new_pair(0);
+    assert_eq!(size_of::<OwnerPerm<SharedTag>>(), 0);
+
+    let cell = Arc::new(cell);
+    let start = Arc::new(Barrier::new(2));
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+
+    let holder_cell = Arc::clone(&cell);
+    let holder_start = Arc::clone(&start);
+    let holder_entered = Arc::clone(&entered);
+    let holder_release = Arc::clone(&release);
+    let holder = thread::spawn(move || {
+        holder_start.wait();
+        let outcome = holder_cell.with_mut(&mut perm_a, |value| {
+            *value += 1;
+            holder_entered.store(true, Ordering::Release);
+            while !holder_release.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            *value
+        });
+        assert_eq!(outcome, Some(1));
+    });
+
+    start.wait();
+    while !entered.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    assert_eq!(cell.with_mut(&mut perm_b, |value| *value), None);
+    release.store(true, Ordering::Release);
+    holder.join().expect("holder thread joined");
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = cell.with_mut(&mut perm_b, |value| {
+            *value += 10;
+            panic!("intentional owner_cell unwind");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(cell.with_mut(&mut perm_b, |value| *value), Some(11));
+}
+
+#[test]
+fn seqlock_shared_writer_serializes_monotonic_generation_under_concurrent_readers() {
+    use core::sync::atomic::AtomicU32;
+
+    const WRITERS: usize = 4;
+    const WRITES_PER_THREAD: u32 = 250;
+
+    let (lock, _) = Seqlock::<[u32; 2], SharedWriter>::new_pair([0, 0]);
+    let lock = Arc::new(lock);
+    let next_gen = Arc::new(AtomicU32::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(WRITERS + 2));
+
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let lock = Arc::clone(&lock);
+            let done = Arc::clone(&done);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                let mut prev = 0_u32;
+                while !done.load(Ordering::Acquire) {
+                    if let Some([generation, checksum]) = lock.try_read() {
+                        assert_eq!(checksum, generation.wrapping_mul(7));
+                        assert!(
+                            generation >= prev,
+                            "generation regressed: {generation} < {prev}"
+                        );
+                        prev = generation;
+                    }
+                }
+                let [final_gen, final_checksum] = lock.read().expect("final shared snapshot");
+                assert_eq!(final_checksum, final_gen.wrapping_mul(7));
+                assert_eq!(
+                    final_gen,
+                    u32::try_from(WRITERS).expect("fits") * WRITES_PER_THREAD
+                );
+            })
+        })
+        .collect();
+
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|_| {
+            let lock = Arc::clone(&lock);
+            let next_gen = Arc::clone(&next_gen);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..WRITES_PER_THREAD {
+                    lock.with_shared_writer(|writer| {
+                        let generation = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        writer.write_ref(&[generation, generation.wrapping_mul(7)]);
+                    });
+                }
+            })
+        })
+        .collect();
+
+    for writer in writers {
+        writer.join().expect("shared writer joined");
+    }
+    done.store(true, Ordering::Release);
+    for reader in readers {
+        reader.join().expect("reader joined");
+    }
+}
+
+#[test]
+fn spsc_queue_crossed_tag_contention_never_loses_or_duplicates_items() {
+    const PER_PRODUCER: u32 = 250;
+
+    let (queue, tx_a, rx_a) = SpscQueue::<u32, 16, ProducerTag, ConsumerTag>::new_parts();
+    let (_other, tx_b, rx_b) = SpscQueue::<u32, 16, ProducerTag, ConsumerTag>::new_parts();
+    let queue = Arc::new(queue);
+    let start = Arc::new(Barrier::new(4));
+
+    let spawn_producer = |base: u32, mut tx: ProducerPerm<ProducerTag>| {
+        let queue = Arc::clone(&queue);
+        let start = Arc::clone(&start);
+        thread::spawn(move || {
+            start.wait();
+            for offset in 0..PER_PRODUCER {
+                let mut item = base + offset;
+                loop {
+                    match queue.push(&mut tx, item) {
+                        Ok(()) => break,
+                        Err(SpscPushError::Full(v) | SpscPushError::Contended(v)) => {
+                            item = v;
+                            thread::yield_now();
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let total = usize::try_from(PER_PRODUCER * 2).expect("fits");
+    let popped = Arc::new(AtomicUsize::new(0));
+    let spawn_consumer = |mut rx: ConsumerPerm<ConsumerTag>| {
+        let queue = Arc::clone(&queue);
+        let start = Arc::clone(&start);
+        let popped = Arc::clone(&popped);
+        thread::spawn(move || {
+            start.wait();
+            let mut seen = Vec::new();
+            while popped.load(Ordering::Acquire) < total {
+                if let Some(value) = queue.pop(&mut rx) {
+                    seen.push(value);
+                    popped.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    thread::yield_now();
+                }
+            }
+            seen
+        })
+    };
+
+    let p1 = spawn_producer(0, tx_a);
+    let p2 = spawn_producer(PER_PRODUCER, tx_b);
+    let c1 = spawn_consumer(rx_a);
+    let c2 = spawn_consumer(rx_b);
+
+    p1.join().expect("producer 1 joined");
+    p2.join().expect("producer 2 joined");
+    let mut all = c1.join().expect("consumer 1 joined");
+    all.extend(c2.join().expect("consumer 2 joined"));
+    all.sort_unstable();
+    let expected: Vec<u32> = (0..(PER_PRODUCER * 2)).collect();
+    assert_eq!(all, expected);
+    assert!(queue.is_empty());
+}
+
+#[cfg(feature = "in-place-init")]
+#[test]
+fn in_place_init_sync_primitives_execute_via_pin_with() {
+    use pin_init::PtrPinWith;
+
+    let (cell_init, mut owner_perm) = OwnerCell::<[u32; 8], SnapshotTag>::init_in_place([3; 8]);
+    let cell = Box::pin_with(cell_init).expect("infallible OwnerCell init");
+    assert_eq!(
+        cell.as_ref().get_ref().with_mut(&mut owner_perm, |arr| {
+            arr[7] = 99;
+            arr[0] + arr[7]
+        }),
+        Some(102)
+    );
+
+    let (zeroed_init, mut zeroed_perm) = Seqlock::<[u32; 4], SnapshotTag>::init_in_place_zeroed();
+    let zeroed = Box::pin_with(zeroed_init).expect("infallible zeroed seqlock init");
+    assert_eq!(zeroed.read(), Some([0; 4]));
+    zeroed.write(&mut zeroed_perm, [1, 2, 3, 4]);
+    assert_eq!(zeroed.read(), Some([1, 2, 3, 4]));
+
+    let (unwritten_init, mut unwritten_perm) =
+        Seqlock::<u32, SnapshotTag>::init_in_place_unwritten();
+    let unwritten = Box::pin_with(unwritten_init).expect("infallible unwritten seqlock init");
+    assert_eq!(unwritten.sequence(), 1);
+    assert_eq!(unwritten.try_read(), None);
+    unwritten.write(&mut unwritten_perm, 77);
+    assert_eq!(unwritten.read(), Some(77));
+
+    let shared_unwritten =
+        Box::pin_with(Seqlock::<u32, SharedWriter>::init_in_place_unwritten_shared())
+            .expect("infallible shared unwritten seqlock init");
+    assert_eq!(shared_unwritten.try_read(), None);
+    shared_unwritten.with_shared_writer(|w| w.write_ref(&88));
+    assert_eq!(shared_unwritten.read(), Some(88));
+
+    let mut captured_perm = None;
+    let on_perm_init = Seqlock::<u32, SnapshotTag>::init_in_place_unwritten_on_perm(|perm| {
+        captured_perm = Some(perm);
+    });
+    let on_perm = Box::pin_with(on_perm_init).expect("infallible on-perm seqlock init");
+    assert_eq!(on_perm.try_read(), None);
+    let mut perm = captured_perm.expect("perm captured");
+    on_perm.write(&mut perm, 55);
+    assert_eq!(on_perm.read(), Some(55));
+
+    let (queue_init, mut tx, mut rx) =
+        SpscQueue::<u32, 4, ProducerTag, ConsumerTag>::init_in_place();
+    let queue = Box::pin_with(queue_init).expect("infallible SpscQueue init");
+    assert_eq!(queue.push(&mut tx, 11), Ok(()));
+    assert_eq!(queue.pop(&mut rx), Some(11));
 }

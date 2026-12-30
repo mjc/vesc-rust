@@ -90,6 +90,18 @@ impl<T> PackageMutex<T> {
     }
 
     /// Initialize a new unlocked mutex directly in place without staging `T` on the stack.
+    ///
+    /// Requires `T: Unpin` because [`Self::with_lock`] hands out unpinned
+    /// `&mut T`:
+    ///
+    /// ```compile_fail
+    /// use core::marker::PhantomPinned;
+    /// use vescpkg_rs::sync::PackageMutex;
+    ///
+    /// struct NotUnpin(PhantomPinned);
+    ///
+    /// let _ = PackageMutex::<NotUnpin>::init_in_place(NotUnpin(PhantomPinned));
+    /// ```
     #[cfg(feature = "in-place-init")]
     #[must_use]
     pub fn init_in_place<I>(init: I) -> impl pin_init::Init<Self, core::convert::Infallible>
