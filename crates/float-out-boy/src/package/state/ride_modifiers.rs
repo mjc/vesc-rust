@@ -196,7 +196,7 @@ pub(super) struct RideModifierState {
 pub(super) struct AtrReadings {
     pub(super) accel_diff: f32,
     pub(super) speed_boost: f32,
-    pub(super) transition_boost: crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost,
+    pub(super) transition_boost: f32,
 }
 
 impl Default for AtrReadings {
@@ -231,12 +231,8 @@ impl RideModifierState {
             transition_boost: self.atr_transition_boost(),
         }
     }
-    pub(super) const fn atr_transition_boost(
-        &self,
-    ) -> crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost {
-        crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost::from_factor(
-            self.atr.transition_boost.factor(),
-        )
+    pub(super) const fn atr_transition_boost(&self) -> f32 {
+        self.atr.transition_boost.factor()
     }
 
     pub(super) fn reset(&mut self) {

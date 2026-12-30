@@ -6,8 +6,8 @@ use crate::package::test_support::{
 };
 use crate::package::test_support::{send, send_app_data_reply};
 use crate::protocol::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataMode, FloatOutBoyAppDataCommand,
-    FloatOutBoyDarkRideState, FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode,
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyDarkRideState,
+    FloatOutBoyFootpadSample, FloatOutBoyFootpadState, FloatOutBoyMode,
     FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRunState, FloatOutBoyWheelSlipState,
 };
 use std::vec::Vec;
@@ -159,14 +159,9 @@ fn base_all_data_does_not_refresh_distance_or_temperatures() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
 
     assert_eq!(
-        handle_all_data_mode(
-            &mut state,
-            app_data,
-            &telemetry,
-            FloatOutBoyAllDataMode::from_source_id(1).source_id(),
-        )
-        .unwrap()
-        .len(),
+        handle_all_data_mode(&mut state, app_data, &telemetry, 1)
+            .unwrap()
+            .len(),
         34
     );
 }
@@ -180,13 +175,7 @@ fn base_battery_voltage_refreshes_from_motor_telemetry() {
     let telemetry = bindings.telemetry();
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
 
-    let packet = handle_all_data_mode(
-        &mut state,
-        app_data,
-        &telemetry,
-        FloatOutBoyAllDataMode::from_source_id(1).source_id(),
-    )
-    .unwrap();
+    let packet = handle_all_data_mode(&mut state, app_data, &telemetry, 1).unwrap();
     assert_eq!(packet.len(), 34);
     assert_eq!(&packet[22..24], &[3, 74]);
 }

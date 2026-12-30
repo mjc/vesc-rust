@@ -33,7 +33,7 @@ pub(crate) fn stop(_state: &mut FloatOutBoyPackageState) -> vescpkg_rs::PackageS
 pub(crate) fn init_payload(
     payload: &mut vescpkg_rs::PayloadInit<'_, crate::FloatOutBoyPackage>,
     io: &mut vescpkg_rs::FirmwareEffects,
-) -> Result<FloatOutBoyStartTokens, vescpkg_rs::PackageStartError> {
+) -> FloatOutBoyStartTokens {
     startup::init_float_out_boy_payload(payload, io)
 }
 

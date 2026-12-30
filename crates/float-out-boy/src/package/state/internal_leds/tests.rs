@@ -250,8 +250,7 @@ fn refresh_step_uses_queued_confirmation_as_its_cooldown_reference() {
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(1_500));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(9_400));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(9_600));
-    let outcome =
-        owner.run_step_with_teardown(&snapshot, &firmware.telemetry(), 0.96, |_| true, |_| {});
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.96, |_| {});
     state.finish_internal_led_step(outcome);
 
     step_owner(&mut state, &mut owner, &firmware, 9_600, 0.96);
@@ -274,8 +273,7 @@ fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
     state.finish_internal_led_step(outcome);
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(9_600));
-    let outcome =
-        owner.run_step_with_teardown(&snapshot, &firmware.telemetry(), 0.96, |_| true, |_| {});
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.96, |_| {});
     state.finish_internal_led_step(outcome);
 
     assert_eq!(owner.confirmation_start_for_test(), Some(0.96));
@@ -290,8 +288,8 @@ fn failed_refresh_teardown_retains_confirmation_for_retry() {
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
-    let outcome =
-        owner.run_step_with_teardown(&snapshot, &firmware.telemetry(), 0.3, |_| false, |_| {});
+    owner.fail_next_close_for_test();
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.3, |_| {});
     state.finish_internal_led_step(outcome);
 
     assert!(state.internal_led_refresh_pending_for_test());
@@ -316,8 +314,8 @@ fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
     let newer = SystemInstant::from_ticks(11_001);
     state.start_internal_led_confirmation(newer);
     state.request_internal_led_refresh();
-    let outcome =
-        owner.run_step_with_teardown(&snapshot, &firmware.telemetry(), 1.100_1, |_| false, |_| {});
+    owner.fail_next_close_for_test();
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.100_1, |_| {});
     state.finish_internal_led_step(outcome);
 
     assert!(owner.has_runtime_for_test());
@@ -349,13 +347,8 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     state.request_internal_led_refresh();
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(100));
-    let outcome = owner.run_step_with_teardown(
-        &snapshot,
-        &firmware.telemetry(),
-        0.01,
-        |runtime| runtime.driver.destroy(|_| false),
-        |_| {},
-    );
+    owner.fail_next_close_for_test();
+    let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 0.01, |_| {});
     state.finish_internal_led_step(outcome);
 
     assert!(owner.has_runtime_for_test());
@@ -515,34 +508,19 @@ fn failed_refresh_retry_expires_stale_confirmation_cooldown_across_long_gaps() {
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
     let initial_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
-    let outcome = owner.run_step_with_teardown(
-        &initial_retry,
-        &firmware.telemetry(),
-        0.3,
-        |_| false,
-        |_| {},
-    );
+    owner.fail_next_close_for_test();
+    let outcome = owner.run_step(&initial_retry, &firmware.telemetry(), 0.3, |_| {});
     state.finish_internal_led_step(outcome);
 
     let expired_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(11_001));
-    let outcome = owner.run_step_with_teardown(
-        &expired_retry,
-        &firmware.telemetry(),
-        1.100_1,
-        |_| false,
-        |_| {},
-    );
+    owner.fail_next_close_for_test();
+    let outcome = owner.run_step(&expired_retry, &firmware.telemetry(), 1.100_1, |_| {});
     state.finish_internal_led_step(outcome);
     assert!(state.pending_internal_led_confirmation_for_test().is_none());
 
     let late_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(2_160_002_800));
-    let outcome = owner.run_step_with_teardown(
-        &late_retry,
-        &firmware.telemetry(),
-        216_000.28,
-        |_| false,
-        |_| {},
-    );
+    owner.fail_next_close_for_test();
+    let outcome = owner.run_step(&late_retry, &firmware.telemetry(), 216_000.28, |_| {});
     state.finish_internal_led_step(outcome);
 
     let sixty_hours = SystemInstant::from_ticks(2_160_003_000);

@@ -102,7 +102,7 @@ impl vescpkg_rs::VescPackage for FloatOutBoyPackage {
         _fw: &vescpkg_rs::Firmware,
         io: &mut vescpkg_rs::FirmwareEffects,
     ) -> Result<Self::StartTokens, vescpkg_rs::PackageStartError> {
-        crate::package::init_payload(payload, io)
+        Ok(crate::package::init_payload(payload, io))
     }
 
     fn start(

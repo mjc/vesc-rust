@@ -5,11 +5,11 @@
 
 use super::realtime::FloatOutBoyRealtimeMotorTemperatures;
 use super::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataRequest, FloatOutBoyAppDataCommand,
-    FloatOutBoyMode, FloatOutBoyPacket, degrees, saturating_trunc_f32_to_i16,
-    saturating_trunc_f32_to_u8, truncating_u64_to_u32,
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyMode,
+    saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, truncating_u64_to_u32,
 };
 use crate::package::RideData;
+use vescpkg_rs::protocol_buffer::{BeWriter, CursorError};
 use vescpkg_rs::{
     AmpHoursCharged, AmpHoursDischarged, BatteryLevel, FirmwareFaultWireCode, MotorCurrent,
     OdometerMeters, Temperature, TripDistance, VescMessage, WattHoursCharged, WattHoursDischarged,
@@ -89,29 +89,13 @@ struct AllDataMode4Block {
     charging_voltage: f32,
 }
 
-/// Maximum-capacity Float Out Boy all-data response bytes.
-pub type FloatOutBoyAllDataResponse = FloatOutBoyPacket<
-    {
-        AllDataBaseResponse::WIRE_LEN
-            + AllDataMode2Block::WIRE_LEN
-            + AllDataMode3Block::WIRE_LEN
-            + AllDataMode4Block::WIRE_LEN
-    },
->;
-
 /// Encode a Float Out Boy all-data fault response.
 #[must_use]
-pub fn encode_float_out_boy_all_data_fault_response(
-    fault: FirmwareFaultWireCode,
-) -> FloatOutBoyAllDataResponse {
-    let mut response = FloatOutBoyAllDataResponse::new();
-    response.extend(
-        &AllDataFaultResponse {
-            fault: fault.wire_code(),
-        }
-        .to_wire_bytes(),
-    );
-    response
+pub fn encode_float_out_boy_all_data_fault_response(fault: FirmwareFaultWireCode) -> [u8; 4] {
+    AllDataFaultResponse {
+        fault: fault.wire_code(),
+    }
+    .to_wire_bytes()
 }
 
 vescpkg_rs::typed_field_groups! {
@@ -176,13 +160,13 @@ impl RideData {
         AllDataBaseResponse {
             mode,
             balance_current: self.balance_current().current().as_amps(),
-            balance_pitch: degrees(self.balance_pitch()),
-            roll: degrees(self.roll()),
+            balance_pitch: self.balance_pitch().as_degrees(),
+            roll: self.roll().as_degrees(),
             compat_state_and_switch: compat_state_and_switch_bytes(self),
             left_footpad: scaled_u8(self.footpad().left_voltage().as_volts(), 50.0),
             right_footpad: scaled_u8(self.footpad().right_voltage().as_volts(), 50.0),
             setpoints,
-            pitch: degrees(self.pitch()),
+            pitch: self.pitch().as_degrees(),
             booster_torque: offset_scaled_u8(self.booster_torque().as_newton_meters(), 1.0, 128.0),
             motor_battery_voltage: self.motor_battery_voltage().voltage().as_volts(),
             electrical_speed: saturating_trunc_f32_to_i16(
@@ -245,30 +229,33 @@ impl RideData {
         }
     }
 
-    /// Encode the source-compatible response for a parsed all-data request.
+    /// Encode the source-compatible response for an all-data mode directly into `out`.
     ///
     /// The byte order and mode gates mirror `cmd_send_all_data` in upstream
     /// `third_party/float-out-boy/src/main.c:1313-1399`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CursorError`] when `out` cannot hold the encoded response.
     #[inline(never)]
-    #[must_use]
-    pub fn encode_response(
+    pub fn encode_response_into(
         &self,
         live: FloatOutBoyAllDataLiveValues,
-        request: FloatOutBoyAllDataRequest,
-    ) -> FloatOutBoyAllDataResponse {
-        let mode = request.mode();
-        let mut response = FloatOutBoyAllDataResponse::new();
-        response.extend(&self.encode_base_response(mode.source_id(), &live));
-        if mode.includes_mode2() {
-            response.extend(&Self::mode2_wire_block(&live).to_wire_bytes());
+        mode: u8,
+        out: &mut [u8],
+    ) -> Result<usize, CursorError> {
+        let mut writer = BeWriter::new(out);
+        writer.write_bytes(&self.encode_base_response(mode, &live))?;
+        if mode >= 2 {
+            writer.write_bytes(&Self::mode2_wire_block(&live).to_wire_bytes())?;
         }
-        if mode.includes_mode3() {
-            response.extend(&Self::mode3_wire_block(&live).to_wire_bytes());
+        if mode >= 3 {
+            writer.write_bytes(&Self::mode3_wire_block(&live).to_wire_bytes())?;
         }
-        if mode.includes_mode4() {
-            response.extend(&self.mode4_wire_block().to_wire_bytes());
+        if mode >= 4 {
+            writer.write_bytes(&self.mode4_wire_block().to_wire_bytes())?;
         }
-        response
+        Ok(writer.written())
     }
 }
 

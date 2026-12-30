@@ -4,17 +4,12 @@
 //! callbacks at `third_party/float-out-boy/src/main.c:2419-2461`.
 
 use super::FloatOutBoyShared;
-use super::state::{
-    AppDataChannelPerms, DATA_RESPONSE_HEADER_LEN, lcm, lcm::LcmSyncSnapshot, packet_response,
-};
+use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot, packet_response};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects};
 
 /// Zero-sized capability tag for the `AppData` -> `Main` command queue producer.
 pub(in crate::package) struct MainCmdProdTag;
-
-/// Zero-sized capability tag for the `AppData` -> `Main` command queue consumer.
-pub(in crate::package) struct MainCmdConsTag;
 
 /// Zero-sized capability tag for the `AppData` -> `Main` full-resolution `RtTune` seqlock.
 pub(in crate::package) struct RtTuneFullTag;
@@ -66,7 +61,7 @@ fn prefix_slice(buf: &[u8], len: u8) -> &[u8] {
 }
 
 /// Compact command sent from `FloatOutBoyAppData` to the `Main` owner thread
-/// through `SpscQueue<MainCommand, 16, MainCmdProdTag, MainCmdConsTag>`.
+/// through `SpscQueue<MainCommand, 16, MainCmdProdTag, MainConsumerTag>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) enum MainCommand {
     /// Persist active configuration to EEPROM.
@@ -250,14 +245,8 @@ pub(in crate::package) fn pack_rt_tune_full(
         *len_word = u32::try_from(clamped_len).unwrap_or(0);
     }
 
-    let mut iter = payload.iter().take(clamped_len).copied();
-    for word in data_words {
-        let b0 = iter.next().unwrap_or(0);
-        let b1 = iter.next().unwrap_or(0);
-        let b2 = iter.next().unwrap_or(0);
-        let b3 = iter.next().unwrap_or(0);
-        *word = u32::from_le_bytes([b0, b1, b2, b3]);
-    }
+    let slice = payload.get(..clamped_len).unwrap_or(payload);
+    super::custom_config::pack_bytes_le(slice, data_words);
 }
 
 /// Unpack `src` into `dst` and return `(generation, len)`.
@@ -276,14 +265,7 @@ pub(in crate::package) fn unpack_rt_tune_full(
         .unwrap_or(RT_TUNE_FULL_MAX_LEN)
         .min(RT_TUNE_FULL_MAX_LEN);
 
-    let mut out = dst.iter_mut();
-    for &word in data_words {
-        for byte in word.to_le_bytes() {
-            if let Some(slot) = out.next() {
-                *slot = byte;
-            }
-        }
-    }
+    super::custom_config::unpack_bytes_le(data_words, dst);
     (generation, len)
 }
 
@@ -339,8 +321,7 @@ impl FloatOutBoyAppData {
                     sync.riding_brightness,
                     sync.idle_brightness,
                     sync.status_brightness,
-                ]
-                .map(lcm::Brightness::from_percent_clamped),
+                ],
             );
         }
         sync
@@ -454,7 +435,7 @@ fn handle_alerts_list_packet(
         .read_with(|history| {
             reply
                 .write_with_scratch(|scratch| {
-                    Ok(super::state::encode_alerts_list_view(
+                    Ok(super::state::alerts::encode_alerts_list(
                         history, telemetry, payload, scratch,
                     ))
                 })
@@ -482,15 +463,14 @@ fn handle_lcm_poll_packet(
     {
         ride_data = ride_data.with_pitch(pitch);
     }
-    let snapshot = app_data.lcm.take_poll_snapshot(
+    app_data.lcm.encode_poll_reply(
         sync.external_leds_enabled,
         sync.lights_off_when_lifted,
         &ride_data,
         payload,
-    );
-    reply
-        .write_bytes(snapshot.encode(telemetry).as_bytes())
-        .is_ok()
+        telemetry,
+        reply,
+    )
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -573,15 +553,9 @@ fn handle_phased_data_recorder_packet(
 ) -> bool {
     reply
         .write_with_scratch(|response| {
-            let Some(data) = response.get_mut(DATA_RESPONSE_HEADER_LEN..) else {
-                return Err(AppDataReplyError::SliceOutOfBounds);
-            };
-            let snapshot = shared.prepare_data_recorder_reply(payload, data, io);
-            let len = snapshot.write_to(response);
-            if len.is_none() {
-                snapshot.log_rejection(io, payload);
-            }
-            len.ok_or(AppDataReplyError::SliceOutOfBounds)
+            shared
+                .prepare_data_recorder_reply(payload, response, io)
+                .ok_or(AppDataReplyError::SliceOutOfBounds)
         })
         .is_ok()
 }

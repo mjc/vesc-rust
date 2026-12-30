@@ -2760,6 +2760,7 @@ fn engage_reset_preserves_configured_ride_modifier_filters() {
             FloatOutBoyFootpadState::Both,
         )),
     );
+    state.set_balance_filter_for_test(crate::balance::BalanceFilter::default());
     edit_config(&mut state, |config| {
         assert!(config.set(
             crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_START_CURRENT_FIELD,

@@ -4,15 +4,13 @@
 //! spawns the main and aux threads after loader metadata setup and before the registration tail.
 
 use super::FloatOutBoyShared;
-use super::callbacks::{
-    MainCmdConsTag, MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand, unpack_rt_tune_full,
-};
+use super::callbacks::{MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand, unpack_rt_tune_full};
 use super::custom_config::{config_words_generation, is_newer_generation, unpack_config_words};
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedFrameSnapshot,
-    InternalLedStepSnapshot, LedCommand, MainLoopLocalState, MainWorkerSeed, MotorConfigSnapshot,
-    snapshot_motor_config, snapshot_motor_runtime,
+    InternalLedStepSnapshot, LedCommand, MainConsumerTag, MainLoopLocalState, MainWorkerSeed,
+    MotorConfigSnapshot, snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfigImage};
@@ -29,12 +27,6 @@ use vescpkg_rs::{
 
 /// Zero-sized capability tag for the `Aux` -> `Main` event queue producer.
 pub(in crate::package) struct AuxEventProdTag;
-
-/// Zero-sized capability tag for the `Aux` -> `Main` event queue consumer.
-pub(in crate::package) struct AuxEventConsTag;
-
-/// Zero-sized capability tag for the `Main` -> `Aux` LED control seqlock.
-pub(in crate::package) struct MainToAuxTag;
 
 /// Discrete event pushed from `FloatOutBoyAuxWorker` to `FloatOutBoyMainWorker`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -146,50 +138,6 @@ fn read_float_out_boy_footpads(gpio: vescpkg_rs::Gpio) -> (AdcVoltage, AdcVoltag
     (sample(AnalogPin::ADC1), sample(AnalogPin::ADC2))
 }
 
-#[cfg(test)]
-fn dummy_start_tokens_for_host_spawn() -> FloatOutBoyStartTokens {
-    FloatOutBoyStartTokens {
-        main_seed: MainWorkerSeed {
-            main_state: vescpkg_rs::OwnerCell::<(), super::state::MainStateTag>::new_pair(()).1,
-            tx: super::state::MainPublishPerms {
-                main_to_imu_tx:
-                    vescpkg_rs::Seqlock::<u32, super::imu_callback::MainToImuTag>::new_pair(0).1,
-                main_to_imu_cfg_tx:
-                    vescpkg_rs::Seqlock::<u32, super::imu_callback::MainToImuCfgTag>::new_pair(0).1,
-                main_to_imu_events_tx: vescpkg_rs::Seqlock::<
-                    u32,
-                    super::imu_callback::MainToImuEventsTag,
-                >::new_pair(0)
-                .1,
-                ride_telemetry_tx: vescpkg_rs::Seqlock::<
-                    u32,
-                    super::state::packet_response::RideTelemetryTag,
-                >::new_pair(0)
-                .1,
-                active_config_tx:
-                    vescpkg_rs::Seqlock::<u32, super::custom_config::ActiveConfigTag>::new_pair(0).1,
-                alerts_history_tx:
-                    vescpkg_rs::Seqlock::<u32, super::state::alerts::AlertsHistoryTag>::new_pair(0)
-                        .1,
-                main_to_aux_tx: vescpkg_rs::Seqlock::<u32, MainToAuxTag>::new_pair(0).1,
-                main_cmd_rx: vescpkg_rs::SpscQueue::<
-                    u8,
-                    1,
-                    super::callbacks::MainCmdProdTag,
-                    super::callbacks::MainCmdConsTag,
-                >::new_parts()
-                .2,
-                aux_event_rx:
-                    vescpkg_rs::SpscQueue::<u8, 1, AuxEventProdTag, AuxEventConsTag>::new_parts().2,
-            },
-        },
-        aux_seed: AuxWorkerSeed {
-            aux_event_tx:
-                vescpkg_rs::SpscQueue::<u8, 1, AuxEventProdTag, AuxEventConsTag>::new_parts().1,
-        },
-    }
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn spawn_float_out_boy_threads(
     ctx: &mut vescpkg_rs::PackageStartContext<'_, crate::FloatOutBoyPackage>,
@@ -209,7 +157,7 @@ pub(crate) fn spawn_float_out_boy_threads(
     #[cfg(test)]
     let (main_seed, aux_seed) = {
         shared.stage_test_seeds(tokens);
-        let dummy = dummy_start_tokens_for_host_spawn();
+        let dummy = super::test_support::dummy_start_tokens();
         (dummy.main_seed, dummy.aux_seed)
     };
     #[cfg(not(test))]
@@ -247,17 +195,16 @@ fn drain_pending_config_mailbox(
     if seq == 0 || seq & 1 != 0 || seq == state.last_pending_config_seq() {
         return;
     }
-    let Some(generation) = read_pending_config_raw(shared, state.pending_config_scratch_mut())
-    else {
+    let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+    let Some(generation) = read_pending_config_raw(shared, &mut raw) else {
         return;
     };
     if !is_newer_generation(generation, state.last_applied_pending_config_gen()) {
-        state.pending_config_scratch_mut().fill(0);
         state.record_pending_config_seq(seq);
         return;
     }
     state.record_pending_config_seen(seq, generation);
-    state.apply_pending_config_scratch(now);
+    state.apply_pending_config_bytes(&raw, now);
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -266,20 +213,20 @@ fn drain_bms_sample_mailbox(shared: &FloatOutBoyShared, state: &mut FloatOutBoyP
     if seq == 0 || seq & 1 != 0 || seq == state.last_bms_sample_seq() {
         return;
     }
-    let Some(mailbox) = shared.bms_sample.read() else {
+    let Some(sample) = shared.bms_sample.read() else {
         return;
     };
     state.record_bms_sample_seq(seq);
-    state.record_bms_sample(mailbox.sample);
+    state.record_bms_sample(sample);
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_aux_events_queue(
     shared: &FloatOutBoyShared,
-    aux_event_rx: &mut ConsumerPerm<AuxEventConsTag>,
+    main_rx: &mut ConsumerPerm<MainConsumerTag>,
     state: &mut FloatOutBoyPackageState,
 ) {
-    while let Some(event) = shared.aux_events.pop(aux_event_rx) {
+    while let Some(event) = shared.aux_events.pop(main_rx) {
         state.ingest_aux_event(event);
     }
 }
@@ -309,14 +256,14 @@ fn apply_rt_tune_full_mailbox(
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_main_cmd_queue(
     shared: &FloatOutBoyShared,
-    main_cmd_rx: &mut ConsumerPerm<MainCmdConsTag>,
+    main_rx: &mut ConsumerPerm<MainConsumerTag>,
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
     should_terminate: bool,
 ) -> bool {
     let mut wrote_flash = false;
-    while let Some(cmd) = shared.main_cmd_queue.pop(main_cmd_rx) {
+    while let Some(cmd) = shared.main_cmd_queue.pop(main_rx) {
         match cmd {
             MainCommand::CfgSave => {
                 state.request_active_config_persistence();
@@ -376,7 +323,10 @@ fn drain_main_cmd_queue(
                     let _ = state.handle_remote_command(now, payload);
                 }
             }
-            MainCommand::AlertsClearFatal => state.handle_alerts_control(&[1]),
+            MainCommand::AlertsClearFatal => {
+                state.handle_alerts_control(&[1]);
+                state.mark_alerts_dirty();
+            }
             MainCommand::LightsControl { mask, value, seq } => {
                 let _ = state.apply_lights_control_command(mask, value, seq);
             }
@@ -388,8 +338,7 @@ fn drain_main_cmd_queue(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn drain_main_inputs(
     shared: &FloatOutBoyShared,
-    main_cmd_rx: &mut ConsumerPerm<MainCmdConsTag>,
-    aux_event_rx: &mut ConsumerPerm<AuxEventConsTag>,
+    main_rx: &mut ConsumerPerm<MainConsumerTag>,
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
@@ -397,8 +346,8 @@ pub(in crate::package) fn drain_main_inputs(
 ) -> bool {
     drain_pending_config_mailbox(shared, state, now);
     drain_bms_sample_mailbox(shared, state);
-    drain_aux_events_queue(shared, aux_event_rx, state);
-    drain_main_cmd_queue(shared, main_cmd_rx, state, io, now, should_terminate)
+    drain_aux_events_queue(shared, main_rx, state);
+    drain_main_cmd_queue(shared, main_rx, state, io, now, should_terminate)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -606,8 +555,7 @@ impl FloatOutBoyMainWorker {
                 let should_terminate = firmware.threads().should_terminate();
                 let wrote_in_drain = drain_main_inputs(
                     shared,
-                    &mut self.seed.tx.main_cmd_rx,
-                    &mut self.seed.tx.aux_event_rx,
+                    &mut self.seed.tx.rx,
                     state,
                     io,
                     now,
@@ -764,6 +712,16 @@ fn read_active_config_image(shared: &FloatOutBoyShared) -> Option<FloatOutBoyCon
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
+fn read_led_effects_from_active(shared: &FloatOutBoyShared) -> Option<FloatOutBoyLedsConfig> {
+    let image = read_active_config_image(shared)?;
+    let mut effects = image.led_effects()?;
+    let flags = shared.runtime_flags();
+    effects.on = flags.lights_enabled();
+    effects.headlights_on = flags.headlights_enabled();
+    Some(effects)
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn read_led_configs_from_active(
     shared: &FloatOutBoyShared,
 ) -> Option<(FloatOutBoyHardwareLedsConfig, FloatOutBoyLedsConfig)> {
@@ -825,7 +783,7 @@ impl FloatOutBoyAuxWorker {
             }
         } else if mail.effects_seq != self.last_effects_seq {
             next_effects_seq = mail.effects_seq;
-            let (_, effects) = read_led_configs_from_active(shared)?;
+            let effects = read_led_effects_from_active(shared)?;
             LedCommand::UpdateConfig(effects)
         } else {
             LedCommand::None
@@ -999,15 +957,7 @@ pub(in crate::package) fn drain_main_inputs_only_for_test(
 ) {
     let should_terminate = io.firmware().threads().should_terminate();
     let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        let _ = drain_main_inputs(
-            shared,
-            &mut seed.tx.main_cmd_rx,
-            &mut seed.tx.aux_event_rx,
-            state,
-            io,
-            now,
-            should_terminate,
-        );
+        let _ = drain_main_inputs(shared, &mut seed.tx.rx, state, io, now, should_terminate);
         let _ = execute_pending_persistence(state, io, now, should_terminate);
     });
 }
@@ -1021,22 +971,14 @@ pub(in crate::package) fn flush_main_inputs_for_test(
 ) {
     let should_terminate = io.firmware().threads().should_terminate();
     let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        let _ = drain_main_inputs(
-            shared,
-            &mut seed.tx.main_cmd_rx,
-            &mut seed.tx.aux_event_rx,
-            state,
-            io,
-            now,
-            should_terminate,
-        );
+        let _ = drain_main_inputs(shared, &mut seed.tx.rx, state, io, now, should_terminate);
         let _ = execute_pending_persistence(state, io, now, should_terminate);
         shared.publish_main_to_imu(state, &mut seed.tx);
-        shared.publish_ride_telemetry(state, &mut seed.tx.ride_telemetry_tx);
-        shared.publish_active_config(state, &mut seed.tx.active_config_tx);
-        shared.publish_alerts_history(state, &mut seed.tx.alerts_history_tx);
-        shared.runtime_flags.store(state.runtime_flags_snapshot());
-        shared.publish_main_to_aux(state, &mut seed.tx.main_to_aux_tx, None);
+        shared.publish_ride_telemetry(state, &mut seed.tx.tx);
+        shared.publish_active_config(state, &mut seed.tx.tx);
+        shared.publish_alerts_history(state, &mut seed.tx.tx);
+        shared.store_runtime_flags(state.runtime_flags_snapshot());
+        shared.publish_main_to_aux(state, &mut seed.tx.tx, None);
         shared.lcm_sync.store(state.lcm_sync_snapshot());
     });
 }

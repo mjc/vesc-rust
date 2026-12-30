@@ -6,7 +6,7 @@ use crate::config::{
 use crate::protocol::{
     FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN, FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN,
     FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyRealtimeSelectedRequest,
-    encode_float_out_boy_info_response, encode_float_out_boy_realtime_data_ids_response,
+    encode_float_out_boy_info_response_into, write_float_out_boy_realtime_data_ids_response,
 };
 use proptest::prelude::*;
 
@@ -83,22 +83,27 @@ proptest! {
         recorder in any::<bool>(),
         gnss in any::<bool>(),
     ) {
-        let response = encode_float_out_boy_info_response(
+        let mut info_buf = [0_u8; FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN];
+        let response_len = encode_float_out_boy_info_response_into(
             &request,
             mode,
             internal_leds,
             recorder,
             gnss,
-        );
+            &mut info_buf,
+        )
+        .expect("info response fits");
         let expected_info_len = if request.first().copied().unwrap_or(1) == 1 {
             5
         } else {
             FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN
         };
-        prop_assert_eq!(response.len(), expected_info_len);
-        prop_assert!(response.len() <= FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY);
+        prop_assert_eq!(response_len, expected_info_len);
+        prop_assert!(response_len <= FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY);
 
-        let ids = encode_float_out_boy_realtime_data_ids_response();
-        prop_assert_eq!(ids.len(), FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN);
+        let mut ids_buf = [0_u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN];
+        let ids_len = write_float_out_boy_realtime_data_ids_response(&mut ids_buf)
+            .expect("realtime IDs fit");
+        prop_assert_eq!(ids_len, FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN);
     }
 }

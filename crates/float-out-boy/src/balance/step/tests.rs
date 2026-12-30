@@ -1,5 +1,5 @@
 use super::super::{
-    booster::Branch,
+    booster::target_torque as booster_target_torque,
     loop_io::{LoopConfig, LoopInput, LoopState, PidState},
     pid::pitch_rate,
 };
@@ -726,7 +726,8 @@ fn booster_profile_deadbands_ramps_and_saturates_like_float_out_boy_booster() {
         ..base_config()
     };
     let target = |angle| {
-        Branch::Accel.target_torque(
+        booster_target_torque(
+            false,
             &config,
             electrical_speed(Rpm::ZERO),
             Angle::from_degrees(angle),
@@ -956,7 +957,7 @@ mod proptests {
     };
 
     use super::super::super::{
-        booster::Branch,
+        booster::target_torque as booster_target_torque,
         loop_io::{LoopConfig, LoopInput, LoopState, PidState},
         pid::pitch_rate,
     };
@@ -969,10 +970,6 @@ mod proptests {
             Just(FloatOutBoyMode::Handtest),
             Just(FloatOutBoyMode::Flywheel),
         ]
-    }
-
-    fn arb_branch() -> impl Strategy<Value = Branch> {
-        prop_oneof![Just(Branch::Accel), Just(Branch::Brake)]
     }
 
     fn arb_angle_radians() -> impl Strategy<Value = f32> {
@@ -1116,7 +1113,7 @@ mod proptests {
 
         #[test]
         fn booster_target_torque_respects_deadband_symmetry_monotonicity_and_saturation(
-            branch in arb_branch(),
+            is_brake in any::<bool>(),
             angle_deg in 0.0_f32..=20.0_f32,
             ramp_deg in 0.01_f32..=20.0_f32,
             max_amps in 0.0_f32..=150.0_f32,
@@ -1136,13 +1133,14 @@ mod proptests {
             };
             let speed = ElectricalSpeed::new(Rpm::from_revolutions_per_minute(erpm));
             let stiffness = ((erpm.abs() - 3_000.0) / 10_000.0).clamp(0.0, 1.0);
-            let effective_deadband = match branch {
-                Branch::Accel => angle_deg / (1.0 + stiffness),
-                Branch::Brake => angle_deg,
+            let effective_deadband = if is_brake {
+                angle_deg
+            } else {
+                angle_deg / (1.0 + stiffness)
             };
 
             let inside = Angle::from_degrees(effective_deadband * inside_fraction);
-            let deadband_torque = branch.target_torque(&config, speed, inside);
+            let deadband_torque = booster_target_torque(is_brake, &config, speed, inside);
             prop_assert_eq!(
                 deadband_torque.as_newton_meters().to_bits(),
                 0_u32,
@@ -1150,22 +1148,35 @@ mod proptests {
             );
 
             let probe_high = probe_low + probe_delta;
-            let low_torque = branch
-                .target_torque(&config, speed, Angle::from_degrees(probe_low))
-                .as_newton_meters();
-            let high_torque = branch
-                .target_torque(&config, speed, Angle::from_degrees(probe_high))
-                .as_newton_meters();
-            let flipped_torque = branch
-                .target_torque(&config, speed, Angle::from_degrees(-probe_high))
-                .as_newton_meters();
+            let low_torque = booster_target_torque(
+                is_brake,
+                &config,
+                speed,
+                Angle::from_degrees(probe_low),
+            )
+            .as_newton_meters();
+            let high_torque = booster_target_torque(
+                is_brake,
+                &config,
+                speed,
+                Angle::from_degrees(probe_high),
+            )
+            .as_newton_meters();
+            let flipped_torque = booster_target_torque(
+                is_brake,
+                &config,
+                speed,
+                Angle::from_degrees(-probe_high),
+            )
+            .as_newton_meters();
 
             let base_max_torque = REFLOAT_COMPAT_TORQUE_CONSTANT
                 .torque_from_motor_current(MotorCurrent::new(Current::from_amps(max_amps)))
                 .as_newton_meters();
-            let effective_max_torque = match branch {
-                Branch::Accel => base_max_torque,
-                Branch::Brake => base_max_torque * (1.0 + stiffness),
+            let effective_max_torque = if is_brake {
+                base_max_torque * (1.0 + stiffness)
+            } else {
+                base_max_torque
             };
 
             prop_assert!(

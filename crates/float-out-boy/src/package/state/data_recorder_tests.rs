@@ -28,7 +28,7 @@ fn request(
                 u8,
                 1,
                 crate::package::callbacks::MainCmdProdTag,
-                crate::package::callbacks::MainCmdConsTag,
+                crate::package::state::MainConsumerTag,
             >::new_parts()
             .1,
             rt_tune_full_tx:
@@ -60,8 +60,20 @@ fn reply(shared: &FloatOutBoyShared, command: Command, payload: &[u8]) -> Vec<u8
 
 fn sample(shared: &FloatOutBoyShared, timestamp: SystemInstant) {
     let mut lock = NoSlowIo::new_for_test();
-    let snapshot = shared.with_state(super::FloatOutBoyPackageState::data_recorder_sample_snapshot);
-    shared.sample_data_recorder(timestamp, snapshot, &mut lock);
+    let (ride, frame) = shared.with_state(|state| {
+        let ride = state.ride_telemetry_snapshot();
+        let frame = super::data_recorder::RecorderSampleFrame {
+            timestamp,
+            balance_current: state.all_data_payloads.balance_current(),
+            balance_pitch: state.all_data_payloads.balance_pitch(),
+            pitch: state.all_data_payloads.pitch(),
+            imu_elapsed: state.imu_elapsed,
+            imu_frequency: state.imu_frequency,
+            latency_excess_ms: state.latency_excess_ms,
+        };
+        (ride, frame)
+    });
+    shared.sample_data_recorder(timestamp, &ride, frame, &mut lock);
 }
 
 #[test]
@@ -392,14 +404,27 @@ fn data_response_paginates_at_the_refloat_send_buffer_boundary() {
 }
 
 #[test]
-fn data_reply_snapshot_rejects_a_sample_length_larger_than_the_wire_buffer() {
-    let mut response = [0; 511];
-    let snapshot = super::data_recorder::DataRecorderReplySnapshot::Data {
-        offset: 0,
-        sample_len: 506,
-    };
+fn prepare_data_recorder_reply_rejects_short_response_buffers() {
+    let shared = new_shared();
+    request(&shared, Command::DataRecord, &[1, 1, 1]);
+    sample(&shared, SystemInstant::from_ticks(1));
 
-    assert_eq!(snapshot.write_to(&mut response), None);
+    let mut effects = FirmwareEffects::new_for_test();
+    let mut short_status = [0; 6];
+    assert_eq!(
+        shared.prepare_data_recorder_reply(&[1, 0], &mut short_status, &mut effects),
+        None
+    );
+
+    let mut short_data_header = [0; super::data_recorder::DATA_RESPONSE_HEADER_LEN - 1];
+    assert_eq!(
+        shared.prepare_data_recorder_reply(
+            &[2, 2, 0, 0, 0, 0],
+            &mut short_data_header,
+            &mut effects,
+        ),
+        None
+    );
 }
 
 #[test]

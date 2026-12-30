@@ -7,14 +7,35 @@ use crate::protocol::FloatOutBoyRunState;
 use core::sync::atomic::Ordering;
 use vescpkg_rs::ConfigXml;
 
-/// Zero-sized capability tag for the active config snapshot seqlock.
-pub(in crate::package) struct ActiveConfigTag;
-
 /// Word count for a serialized config image plus its leading `u32` generation word.
 pub(in crate::package) const CONFIG_SEQLOCK_WORDS: usize = 72;
 
 const _: () =
     assert!(CONFIG_SEQLOCK_WORDS == 1_usize.saturating_add(FLOAT_OUT_BOY_CONFIG_LEN.div_ceil(4)));
+
+/// Pack `bytes` into `dst` as little-endian `u32` words, zero-padding any trailing bytes.
+pub(in crate::package) fn pack_bytes_le(bytes: &[u8], dst: &mut [u32]) {
+    let mut iter = bytes.iter().copied();
+    for word in dst {
+        let b0 = iter.next().unwrap_or(0);
+        let b1 = iter.next().unwrap_or(0);
+        let b2 = iter.next().unwrap_or(0);
+        let b3 = iter.next().unwrap_or(0);
+        *word = u32::from_le_bytes([b0, b1, b2, b3]);
+    }
+}
+
+/// Unpack little-endian `u32` words from `src` into `dst`.
+pub(in crate::package) fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
+    let mut out = dst.iter_mut();
+    for &word in src {
+        for byte in word.to_le_bytes() {
+            if let Some(slot) = out.next() {
+                *slot = byte;
+            }
+        }
+    }
+}
 
 /// Pack a `generation` and 282-byte config image into `dst` (little-endian words, zero-padded tail).
 pub(in crate::package) fn pack_config_words(
@@ -26,14 +47,7 @@ pub(in crate::package) fn pack_config_words(
         return;
     };
     *gen_word = generation;
-    let mut iter = bytes.iter().copied();
-    for word in data_words {
-        let b0 = iter.next().unwrap_or(0);
-        let b1 = iter.next().unwrap_or(0);
-        let b2 = iter.next().unwrap_or(0);
-        let b3 = iter.next().unwrap_or(0);
-        *word = u32::from_le_bytes([b0, b1, b2, b3]);
-    }
+    pack_bytes_le(bytes, data_words);
 }
 
 /// Unpack `src` into `dst` and return the leading generation word.
@@ -44,14 +58,7 @@ pub(in crate::package) fn unpack_config_words(
     let Some((&generation, data_words)) = src.split_first() else {
         return 0;
     };
-    let mut out = dst.iter_mut();
-    for &word in data_words {
-        for byte in word.to_le_bytes() {
-            if let Some(slot) = out.next() {
-                *slot = byte;
-            }
-        }
-    }
+    unpack_bytes_le(data_words, dst);
     generation
 }
 

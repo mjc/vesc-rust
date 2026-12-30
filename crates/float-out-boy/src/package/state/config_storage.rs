@@ -10,21 +10,6 @@ const DEFERRED_CONFIG_PERSISTENCE_DELAY: TickDuration = TickDuration::saturating
 const PARKED_BRAKE_COOLDOWN: TickDuration = TickDuration::saturating_from_millis(1_100);
 const PARKED_MAX_ABS_ERPM: f32 = 100.0;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::package) struct ParkedFlashInputs {
-    pub(in crate::package) mode: FloatOutBoyMode,
-    pub(in crate::package) run_state: FloatOutBoyRunState,
-    pub(in crate::package) darkride: crate::protocol::FloatOutBoyDarkRideState,
-    pub(in crate::package) has_footpad_sensor: bool,
-    pub(in crate::package) footpad_state: crate::protocol::FloatOutBoyFootpadState,
-    pub(in crate::package) remote_move_active: bool,
-    pub(in crate::package) abs_erpm: f32,
-    pub(in crate::package) abs_erpm_smooth: f32,
-    pub(in crate::package) disengage_ticks: SystemInstant,
-    pub(in crate::package) brake_timer_ticks: SystemInstant,
-    pub(in crate::package) should_terminate: bool,
-}
-
 /// Deferred EEPROM restore request drained exclusively by `FloatOutBoyMainWorker`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) enum RestoreKind {
@@ -254,72 +239,105 @@ pub(in crate::package) fn sanitize_custom_config_candidate(
     editor.clear_meta_is_default();
 }
 
-fn is_parked_flash_idle(
-    inputs: ParkedFlashInputs,
-    allow_startup: bool,
-    now: SystemInstant,
-) -> bool {
-    if inputs.should_terminate || inputs.mode != FloatOutBoyMode::Normal {
-        return false;
+pub(super) fn apply_beeper_and_disabled(state: &mut FloatOutBoyPackageState) {
+    state
+        .beeper
+        .set_enabled(state.serialized_config.beeper_enabled());
+    refresh_disabled_state(state);
+}
+
+pub(super) fn refresh_disabled_state(state: &mut FloatOutBoyPackageState) {
+    let ride_state = state.all_data_payloads.ride_state();
+    let disabled = state.serialized_config.metadata().disabled();
+    let run_state = match (ride_state.run_state(), disabled) {
+        // C map: Float Out Boy applies `float_conf.disabled` from `configure(d)` at
+        // `third_party/float-out-boy/src/main.c:184-190`; `state_set_disabled`
+        // keeps RUNNING alive and toggles DISABLED/STARTUP at
+        // `third_party/float-out-boy/src/state.c:41-47`.
+        (FloatOutBoyRunState::Running, true) => FloatOutBoyRunState::Running,
+        (FloatOutBoyRunState::Disabled, false) => FloatOutBoyRunState::Startup,
+        (_, true) => FloatOutBoyRunState::Disabled,
+        (run_state, false) => run_state,
+    };
+    if run_state == ride_state.run_state() {
+        return;
     }
-    if !(inputs.abs_erpm <= PARKED_MAX_ABS_ERPM && inputs.abs_erpm_smooth <= PARKED_MAX_ABS_ERPM) {
-        return false;
-    }
-    match inputs.run_state {
-        FloatOutBoyRunState::Running => false,
-        FloatOutBoyRunState::Startup => allow_startup,
-        FloatOutBoyRunState::Disabled => {
-            now.wrapping_duration_since(inputs.disengage_ticks) > DEFERRED_CONFIG_PERSISTENCE_DELAY
-        }
-        FloatOutBoyRunState::Ready => {
-            let footpad_clear = !inputs.has_footpad_sensor
-                || inputs.footpad_state == crate::protocol::FloatOutBoyFootpadState::None;
-            !inputs.darkride.is_active()
-                && footpad_clear
-                && !inputs.remote_move_active
-                && now.wrapping_duration_since(inputs.disengage_ticks)
-                    > DEFERRED_CONFIG_PERSISTENCE_DELAY
-                && now.wrapping_duration_since(inputs.brake_timer_ticks) > PARKED_BRAKE_COOLDOWN
-        }
+
+    state
+        .all_data_payloads
+        .set_ride_state(ride_state.with_run_state(run_state));
+}
+
+fn refresh_led_runtime_status(state: &mut FloatOutBoyPackageState) {
+    if state
+        .serialized_config
+        .hardware_led_mode()
+        .uses_external_leds()
+    {
+        state.lcm_external_brightness =
+            super::lcm::configured_brightness(&state.serialized_config, state.led_runtime_status());
+        state.lcm_config_gen =
+            super::lcm::LcmSyncSnapshot::next_config_generation(state.lcm_config_gen);
     }
 }
 
-pub(in crate::package) fn can_persist_when_parked(
-    inputs: ParkedFlashInputs,
-    now: SystemInstant,
-) -> bool {
-    is_parked_flash_idle(inputs, true, now)
+pub(super) fn refresh_leds(state: &mut FloatOutBoyPackageState) {
+    refresh_led_runtime_status(state);
+    state.request_internal_led_refresh();
 }
 
-pub(in crate::package) fn can_store_backup_when_parked(
-    inputs: ParkedFlashInputs,
-    now: SystemInstant,
-) -> bool {
-    is_parked_flash_idle(inputs, false, now)
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(super) fn refresh_led_effects(state: &mut FloatOutBoyPackageState) {
+    let mode = state.serialized_config.hardware_led_mode();
+    refresh_led_runtime_status(state);
+    if mode.uses_internal_leds() {
+        state.mark_internal_led_effects_dirty();
+    }
 }
 
 impl FloatOutBoyPackageState {
-    fn parked_flash_inputs(&self, should_terminate: bool) -> ParkedFlashInputs {
+    fn is_parked_for_flash(
+        &self,
+        allow_startup: bool,
+        now: SystemInstant,
+        should_terminate: bool,
+    ) -> bool {
         let ride_state = self.all_data_payloads.ride_state();
-        let faults = self.serialized_config.faults();
-        ParkedFlashInputs {
-            mode: ride_state.mode(),
-            run_state: ride_state.run_state(),
-            darkride: ride_state.darkride(),
-            has_footpad_sensor: faults.adc1_voltage().as_volts() > 0.0
-                || faults.adc2_voltage().as_volts() > 0.0,
-            footpad_state: self.all_data_payloads.footpad().state(),
-            remote_move_active: self.remote_control.move_target().is_some(),
-            abs_erpm: self
-                .all_data_payloads
-                .electrical_speed()
-                .rpm()
-                .abs()
-                .as_revolutions_per_minute(),
-            abs_erpm_smooth: self.smoothed_motor_erpm.abs().as_revolutions_per_minute(),
-            disengage_ticks: self.disengage_ticks,
-            brake_timer_ticks: self.idle_brake.brake_timer_ticks(),
-            should_terminate,
+        if should_terminate || ride_state.mode() != FloatOutBoyMode::Normal {
+            return false;
+        }
+        let abs_erpm = self
+            .all_data_payloads
+            .electrical_speed()
+            .rpm()
+            .abs()
+            .as_revolutions_per_minute();
+        let abs_erpm_smooth = self.smoothed_motor_erpm.abs().as_revolutions_per_minute();
+        if !(abs_erpm <= PARKED_MAX_ABS_ERPM && abs_erpm_smooth <= PARKED_MAX_ABS_ERPM) {
+            return false;
+        }
+        match ride_state.run_state() {
+            FloatOutBoyRunState::Running => false,
+            FloatOutBoyRunState::Startup => allow_startup,
+            FloatOutBoyRunState::Disabled => {
+                now.wrapping_duration_since(self.disengage_ticks)
+                    > DEFERRED_CONFIG_PERSISTENCE_DELAY
+            }
+            FloatOutBoyRunState::Ready => {
+                let faults = self.serialized_config.faults();
+                let has_footpad_sensor = faults.adc1_voltage().as_volts() > 0.0
+                    || faults.adc2_voltage().as_volts() > 0.0;
+                let footpad_clear = !has_footpad_sensor
+                    || self.all_data_payloads.footpad().state()
+                        == crate::protocol::FloatOutBoyFootpadState::None;
+                !ride_state.darkride().is_active()
+                    && footpad_clear
+                    && self.remote_control.move_target().is_none()
+                    && now.wrapping_duration_since(self.disengage_ticks)
+                        > DEFERRED_CONFIG_PERSISTENCE_DELAY
+                    && now.wrapping_duration_since(self.idle_brake.brake_timer_ticks())
+                        > PARKED_BRAKE_COOLDOWN
+            }
         }
     }
 
@@ -351,7 +369,7 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         should_terminate: bool,
     ) -> bool {
-        can_persist_when_parked(self.parked_flash_inputs(should_terminate), now)
+        self.is_parked_for_flash(true, now, should_terminate)
     }
 
     pub(in crate::package) fn can_store_backup_now(
@@ -359,7 +377,7 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         should_terminate: bool,
     ) -> bool {
-        can_store_backup_when_parked(self.parked_flash_inputs(should_terminate), now)
+        self.is_parked_for_flash(false, now, should_terminate)
     }
 
     #[cfg(test)]
@@ -546,10 +564,10 @@ impl FloatOutBoyPackageState {
         if hardware_changed {
             self.refresh_led_config_runtime_state();
         } else if effects_changed {
-            super::config_runtime::refresh_led_effects(self);
+            refresh_led_effects(self);
         }
         self.bms.configure(bms);
-        super::config_runtime::apply_beeper_and_disabled(self);
+        apply_beeper_and_disabled(self);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -634,7 +652,7 @@ impl FloatOutBoyPackageState {
         }
         self.initialize_shared_time_epochs(now);
         self.reconfigure_active_config();
-        super::config_runtime::apply_beeper_and_disabled(self);
+        apply_beeper_and_disabled(self);
     }
 
     pub(in crate::package) fn finish_startup_configure(&mut self) {

@@ -7,13 +7,10 @@ use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
 
 #[test]
-fn brightness_stays_within_percent_bounds_for_wire_and_ratio_inputs() {
-    assert_eq!(Brightness::from_percent_clamped(0).as_percent(), 0);
-    assert_eq!(Brightness::from_percent_clamped(100).as_percent(), 100);
-    assert_eq!(Brightness::from_percent_clamped(u8::MAX).as_percent(), 100);
-    assert_eq!(Brightness::from_ratio_clamped(-0.5).as_percent(), 0);
-    assert_eq!(Brightness::from_ratio_clamped(0.375).as_percent(), 37);
-    assert_eq!(Brightness::from_ratio_clamped(1.5).as_percent(), 100);
+fn brightness_stays_within_percent_bounds_for_ratio_inputs() {
+    assert_eq!(brightness_from_ratio_clamped(-0.5), 0);
+    assert_eq!(brightness_from_ratio_clamped(0.375), 37);
+    assert_eq!(brightness_from_ratio_clamped(1.5), 100);
 }
 
 #[test]
@@ -639,8 +636,8 @@ fn poll_rounds_signed_fields_and_appends_opaque_relay_once() {
     let mut session = LcmSession::new(state);
     let firmware = |rpm, amps, volts| {
         use vescpkg_rs::{
-            Current, ElectricalSpeed, FirmwareFault, FirmwareFaultId, InputCurrent, InputVoltage,
-            Rpm, SignedRatio, Speed, TotalMotorCurrent, VehicleSpeed, Voltage,
+            Current, DutyCycle, ElectricalSpeed, FirmwareFault, FirmwareFaultId, InputCurrent,
+            InputVoltage, Rpm, SignedRatio, Speed, TotalMotorCurrent, VehicleSpeed, Voltage,
         };
         FirmwareTest::new()
             .with_runtime_motor(
@@ -711,9 +708,11 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
     let ride = RideData::default();
     let mut lcm = LcmState::new();
 
-    let configured = [15, 25, 35].map(Brightness::from_percent_clamped);
+    let configured = [15, 25, 35];
     lcm.set_configured_brightness(false, configured);
-    assert_eq!(lcm.brightness(), [Brightness::ZERO; 3]);
+    assert_eq!(lcm.brightness(), [0; 3]);
+    lcm.set_configured_brightness(true, [15, 25, 150]);
+    assert_eq!(lcm.brightness(), [15, 25, 100]);
     lcm.set_configured_brightness(true, configured);
     assert_eq!(lcm.brightness(), configured);
 
@@ -733,23 +732,37 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
     assert_eq!(lcm.brightness(), configured);
 
     lcm.apply_light_control(true, &[90, 80, 150, 0xde, 0xad]);
-    assert_eq!(lcm.brightness().map(Brightness::as_percent), [90, 80, 100]);
+    assert_eq!(lcm.brightness(), [90, 80, 100]);
 
-    let disabled = lcm.take_poll_snapshot(false, false, &ride, b"SKIP\0");
-    assert_eq!(
-        disabled.encode(&firmware.telemetry()).as_bytes(),
-        &[101, 24]
-    );
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(lcm.encode_poll_reply(
+        false,
+        false,
+        &ride,
+        b"SKIP\0",
+        &firmware.telemetry(),
+        &mut reply
+    ));
+    assert_eq!(reply.staged_bytes(), Some(&[101, 24][..]));
     assert_eq!(lcm.name(), [0; MAX_LCM_NAME_LENGTH]);
 
-    let first = lcm.take_poll_snapshot(true, false, &ride, b"LCM\0EXTRA");
-    let first_packet = first.encode(&firmware.telemetry());
-    assert_eq!(&first_packet.as_bytes()[..2], &[101, 24]);
-    assert_eq!(&first_packet.as_bytes()[11..], &[90, 80, 100, 0xde, 0xad]);
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(lcm.encode_poll_reply(
+        true,
+        false,
+        &ride,
+        b"LCM\0EXTRA",
+        &firmware.telemetry(),
+        &mut reply,
+    ));
+    let first = reply.staged_bytes().expect("first poll reply");
+    assert_eq!(&first[..2], &[101, 24]);
+    assert_eq!(&first[11..], &[90, 80, 100, 0xde, 0xad]);
 
-    let second = lcm.take_poll_snapshot(true, false, &ride, &[]);
-    let second_packet = second.encode(&firmware.telemetry());
-    assert_eq!(&second_packet.as_bytes()[11..], &[90, 80, 100]);
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    assert!(lcm.encode_poll_reply(true, false, &ride, &[], &firmware.telemetry(), &mut reply));
+    let second = reply.staged_bytes().expect("second poll reply");
+    assert_eq!(&second[11..], &[90, 80, 100]);
 
     let mut reply = AppDataReply::new_for_test(&mut response);
     assert!(encode_device_info_reply(None, &mut reply));

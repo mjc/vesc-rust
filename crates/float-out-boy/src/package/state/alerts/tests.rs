@@ -57,15 +57,16 @@ fn fault_names_drop_refloats_firmware_prefix() {
 }
 
 #[test]
-fn alerts_history_snapshot_round_trips_empty_and_evicted_history() {
-    use super::{ALERTS_HISTORY_CAPACITY, AlertsHistorySnapshot};
+fn alerts_history_seqlock_round_trips_empty_and_evicted_history() {
+    use super::ALERTS_HISTORY_CAPACITY;
+    use vescpkg_rs::Seqlock;
 
     let empty = FirmwareFaultHistory::<ALERTS_HISTORY_CAPACITY>::default();
-    let decoded = AlertsHistorySnapshot::from_history(&empty);
+    let (seqlock, mut tx) = Seqlock::<_, ()>::new_pair(empty);
+    let decoded = seqlock.read().expect("empty history read");
     assert_eq!(decoded.active_alert_mask(), 0);
     assert_eq!(decoded.firmware_fault_code().wire_code(), 0);
     assert!(!decoded.fatal_error());
-    assert_eq!(decoded.record_count(), 0);
 
     let mut history = FirmwareFaultHistory::<ALERTS_HISTORY_CAPACITY>::default();
     history.update(
@@ -78,13 +79,13 @@ fn alerts_history_snapshot_round_trips_empty_and_evicted_history() {
         history.record_alert(2, tick % 2 == 1, SystemInstant::from_ticks(tick));
     }
 
-    let decoded = AlertsHistorySnapshot::from_history(&history);
+    seqlock.write_ref(&mut tx, &history);
+    let decoded = seqlock.read().expect("populated history read");
     assert_eq!(decoded.active_alert_mask(), history.active_alert_mask());
     assert_eq!(decoded.firmware_fault_code(), history.firmware_fault_code());
     assert!(decoded.fatal_error());
     assert!(decoded.is_alert_active(2));
     assert!(!decoded.firmware_fault_active());
-    assert_eq!(decoded.record_count(), ALERTS_HISTORY_CAPACITY);
 
     let mut expected_records = Vec::new();
     history.for_each_record(|record| {

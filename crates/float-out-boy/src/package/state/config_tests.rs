@@ -1,8 +1,7 @@
 use super::{
     FloatOutBoyPackageState,
     config_storage::{
-        FLOAT_OUT_BOY_EEPROM_LEN, FloatOutBoyConfigLoadOutcome, ParkedFlashInputs,
-        can_persist_when_parked, can_store_backup_when_parked, float_out_boy_config_from_eeprom,
+        FLOAT_OUT_BOY_EEPROM_LEN, FloatOutBoyConfigLoadOutcome, float_out_boy_config_from_eeprom,
         float_out_boy_eeprom_image, sanitize_custom_config_candidate,
         validate_custom_config_candidate,
     },
@@ -35,24 +34,32 @@ fn persist_deferred_config_for_test(
         .with_effects(|effects| state.flush_parked_config_persistence(effects, now, true, false))
 }
 
-fn parked_flash_inputs_for_test(
+fn set_adc_thresholds_mv(state: &mut FloatOutBoyPackageState, adc1_mv: u16, adc2_mv: u16) {
+    let mut raw = *state.serialized_config.as_bytes();
+    raw[44..46].copy_from_slice(&adc1_mv.to_be_bytes());
+    raw[46..48].copy_from_slice(&adc2_mv.to_be_bytes());
+    state.serialized_config.copy_from_bytes(&raw);
+}
+
+fn parked_state_for_test(
     run_state: FloatOutBoyRunState,
     disengage_ticks: SystemInstant,
     brake_timer_ticks: SystemInstant,
-) -> ParkedFlashInputs {
-    ParkedFlashInputs {
-        mode: FloatOutBoyMode::Normal,
-        run_state,
-        darkride: crate::protocol::FloatOutBoyDarkRideState::Upright,
-        has_footpad_sensor: true,
-        footpad_state: crate::protocol::FloatOutBoyFootpadState::None,
-        remote_move_active: false,
-        abs_erpm: 0.0,
-        abs_erpm_smooth: 0.0,
-        disengage_ticks,
-        brake_timer_ticks,
-        should_terminate: false,
-    }
+) -> FloatOutBoyPackageState {
+    let mut state = board(run_state, FloatOutBoyMode::Normal);
+    set_adc_thresholds_mv(&mut state, 1_500, 1_500);
+    state.all_data_payloads = state
+        .all_data_payloads
+        .with_electrical_speed(vescpkg_rs::ElectricalSpeed::new(vescpkg_rs::Rpm::ZERO))
+        .with_footpad(crate::protocol::FloatOutBoyFootpadSample::new(
+            vescpkg_rs::Voltage::ZERO,
+            vescpkg_rs::Voltage::ZERO,
+            crate::protocol::FloatOutBoyFootpadState::None,
+        ));
+    state.smoothed_motor_erpm = vescpkg_rs::Rpm::ZERO;
+    state.remote_control.set_move_target_for_test(None);
+    state.set_disengage_and_brake_ticks_for_test(disengage_ticks, brake_timer_ticks);
+    state
 }
 
 #[test]
@@ -111,114 +118,128 @@ fn can_persist_when_parked_enforces_state_and_wrapping_disengage_delay() {
     let past_brake_delay = SystemInstant::from_ticks(at_brake_delay.as_ticks().wrapping_add(1));
 
     // Running is always blocked for both config and backup.
-    let running =
-        parked_flash_inputs_for_test(FloatOutBoyRunState::Running, disengaged, disengaged);
-    assert!(!can_persist_when_parked(running, past_brake_delay));
-    assert!(!can_store_backup_when_parked(running, past_brake_delay));
+    let running = parked_state_for_test(FloatOutBoyRunState::Running, disengaged, disengaged);
+    assert!(!running.config_can_persist_now(past_brake_delay, false));
+    assert!(!running.can_store_backup_now(past_brake_delay, false));
 
     // Disabled requires disengage cooldown > 1.0 s for both, independent of brake timer.
-    let disabled =
-        parked_flash_inputs_for_test(FloatOutBoyRunState::Disabled, disengaged, disengaged);
-    assert!(!can_persist_when_parked(disabled, disengaged));
-    assert!(!can_store_backup_when_parked(disabled, disengaged));
-    assert!(!can_persist_when_parked(disabled, at_disengage_delay));
-    assert!(!can_store_backup_when_parked(disabled, at_disengage_delay));
-    assert!(can_persist_when_parked(disabled, past_disengage_delay));
-    assert!(can_store_backup_when_parked(disabled, past_disengage_delay));
-    let disabled_fresh_brake = parked_flash_inputs_for_test(
+    let disabled = parked_state_for_test(FloatOutBoyRunState::Disabled, disengaged, disengaged);
+    assert!(!disabled.config_can_persist_now(disengaged, false));
+    assert!(!disabled.can_store_backup_now(disengaged, false));
+    assert!(!disabled.config_can_persist_now(at_disengage_delay, false));
+    assert!(!disabled.can_store_backup_now(at_disengage_delay, false));
+    assert!(disabled.config_can_persist_now(past_disengage_delay, false));
+    assert!(disabled.can_store_backup_now(past_disengage_delay, false));
+    let disabled_fresh_brake = parked_state_for_test(
         FloatOutBoyRunState::Disabled,
         disengaged,
         past_disengage_delay,
     );
-    assert!(can_persist_when_parked(
-        disabled_fresh_brake,
-        past_disengage_delay
-    ));
-    assert!(can_store_backup_when_parked(
-        disabled_fresh_brake,
-        past_disengage_delay
-    ));
+    assert!(disabled_fresh_brake.config_can_persist_now(past_disengage_delay, false));
+    assert!(disabled_fresh_brake.can_store_backup_now(past_disengage_delay, false));
 
     // Startup is allowed only for explicit config saves, never for odometer backup.
-    let startup =
-        parked_flash_inputs_for_test(FloatOutBoyRunState::Startup, disengaged, disengaged);
-    assert!(can_persist_when_parked(startup, disengaged));
-    assert!(!can_store_backup_when_parked(startup, past_brake_delay));
+    let startup = parked_state_for_test(FloatOutBoyRunState::Startup, disengaged, disengaged);
+    assert!(startup.config_can_persist_now(disengaged, false));
+    assert!(!startup.can_store_backup_now(past_brake_delay, false));
 
     // Ready requires disengage > 1.0 s and brake cooldown > 1.1 s.
-    let ready = parked_flash_inputs_for_test(FloatOutBoyRunState::Ready, disengaged, disengaged);
-    assert!(!can_persist_when_parked(ready, disengaged));
-    assert!(!can_store_backup_when_parked(ready, disengaged));
-    assert!(!can_persist_when_parked(ready, at_disengage_delay));
-    assert!(!can_store_backup_when_parked(ready, at_disengage_delay));
-    assert!(!can_persist_when_parked(ready, past_disengage_delay));
-    assert!(!can_store_backup_when_parked(ready, past_disengage_delay));
-    assert!(!can_persist_when_parked(ready, at_brake_delay));
-    assert!(!can_store_backup_when_parked(ready, at_brake_delay));
-    assert!(can_persist_when_parked(ready, past_brake_delay));
-    assert!(can_store_backup_when_parked(ready, past_brake_delay));
+    let ready = parked_state_for_test(FloatOutBoyRunState::Ready, disengaged, disengaged);
+    assert!(!ready.config_can_persist_now(disengaged, false));
+    assert!(!ready.can_store_backup_now(disengaged, false));
+    assert!(!ready.config_can_persist_now(at_disengage_delay, false));
+    assert!(!ready.can_store_backup_now(at_disengage_delay, false));
+    assert!(!ready.config_can_persist_now(past_disengage_delay, false));
+    assert!(!ready.can_store_backup_now(past_disengage_delay, false));
+    assert!(!ready.config_can_persist_now(at_brake_delay, false));
+    assert!(!ready.can_store_backup_now(at_brake_delay, false));
+    assert!(ready.config_can_persist_now(past_brake_delay, false));
+    assert!(ready.can_store_backup_now(past_brake_delay, false));
 }
 
 #[test]
 fn parked_flash_predicate_matches_refloat_safety_gates() {
     let past = SystemInstant::from_ticks(0);
     let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
-    let base = parked_flash_inputs_for_test(FloatOutBoyRunState::Ready, past, past);
-    assert!(can_persist_when_parked(base, now));
-    assert!(can_store_backup_when_parked(base, now));
+    let base = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+    assert!(base.config_can_persist_now(now, false));
+    assert!(base.can_store_backup_now(now, false));
 
     // Non-normal modes block both.
     for mode in [FloatOutBoyMode::Handtest, FloatOutBoyMode::Flywheel] {
-        let mut inputs = base;
-        inputs.mode = mode;
-        assert!(!can_persist_when_parked(inputs, now));
-        assert!(!can_store_backup_when_parked(inputs, now));
+        let mut state = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+        state
+            .all_data_payloads
+            .set_ride_state(state.all_data_payloads.ride_state().with_mode(mode));
+        assert!(!state.config_can_persist_now(now, false));
+        assert!(!state.can_store_backup_now(now, false));
     }
 
     // Termination blocks both.
-    let mut terminating = base;
-    terminating.should_terminate = true;
-    assert!(!can_persist_when_parked(terminating, now));
-    assert!(!can_store_backup_when_parked(terminating, now));
+    assert!(!base.config_can_persist_now(now, true));
+    assert!(!base.can_store_backup_now(now, true));
 
     // Spinning wheel (raw or smoothed > 100 ERPM, or NaN) blocks both.
     for (abs_erpm, abs_erpm_smooth) in
         [(100.1, 0.0), (0.0, 100.1), (f32::NAN, 0.0), (0.0, f32::NAN)]
     {
-        let mut inputs = base;
-        inputs.abs_erpm = abs_erpm;
-        inputs.abs_erpm_smooth = abs_erpm_smooth;
-        assert!(!can_persist_when_parked(inputs, now));
-        assert!(!can_store_backup_when_parked(inputs, now));
+        let mut state = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+        state.all_data_payloads =
+            state
+                .all_data_payloads
+                .with_electrical_speed(vescpkg_rs::ElectricalSpeed::new(
+                    vescpkg_rs::Rpm::from_revolutions_per_minute(abs_erpm),
+                ));
+        state.smoothed_motor_erpm = vescpkg_rs::Rpm::from_revolutions_per_minute(abs_erpm_smooth);
+        assert!(!state.config_can_persist_now(now, false));
+        assert!(!state.can_store_backup_now(now, false));
     }
 
     // Boundary 100.0 ERPM is allowed.
-    let mut at_limit = base;
-    at_limit.abs_erpm = 100.0;
-    at_limit.abs_erpm_smooth = 100.0;
-    assert!(can_persist_when_parked(at_limit, now));
-    assert!(can_store_backup_when_parked(at_limit, now));
+    let mut at_limit = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+    at_limit.all_data_payloads =
+        at_limit
+            .all_data_payloads
+            .with_electrical_speed(vescpkg_rs::ElectricalSpeed::new(
+                vescpkg_rs::Rpm::from_revolutions_per_minute(100.0),
+            ));
+    at_limit.smoothed_motor_erpm = vescpkg_rs::Rpm::from_revolutions_per_minute(100.0);
+    assert!(at_limit.config_can_persist_now(now, false));
+    assert!(at_limit.can_store_backup_now(now, false));
 
     // Darkride blocks both in Ready.
-    let mut darkride = base;
-    darkride.darkride = crate::protocol::FloatOutBoyDarkRideState::Active;
-    assert!(!can_persist_when_parked(darkride, now));
-    assert!(!can_store_backup_when_parked(darkride, now));
+    let mut darkride = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+    darkride.all_data_payloads.set_ride_state(
+        darkride
+            .all_data_payloads
+            .ride_state()
+            .with_darkride(crate::protocol::FloatOutBoyDarkRideState::Active),
+    );
+    assert!(!darkride.config_can_persist_now(now, false));
+    assert!(!darkride.can_store_backup_now(now, false));
 
     // Active remote move blocks both in Ready.
-    let mut remote_move = base;
-    remote_move.remote_move_active = true;
-    assert!(!can_persist_when_parked(remote_move, now));
-    assert!(!can_store_backup_when_parked(remote_move, now));
+    let mut remote_move = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+    remote_move
+        .remote_control
+        .set_move_target_for_test(Some(vescpkg_rs::Speed::from_kilometers_per_hour(1.0)));
+    assert!(!remote_move.config_can_persist_now(now, false));
+    assert!(!remote_move.can_store_backup_now(now, false));
 
     // Active footpad sensor blocks when configured, ignored when unconfigured.
-    let mut footpad_on = base;
-    footpad_on.footpad_state = crate::protocol::FloatOutBoyFootpadState::Left;
-    assert!(!can_persist_when_parked(footpad_on, now));
-    assert!(!can_store_backup_when_parked(footpad_on, now));
-    footpad_on.has_footpad_sensor = false;
-    assert!(can_persist_when_parked(footpad_on, now));
-    assert!(can_store_backup_when_parked(footpad_on, now));
+    let mut footpad_on = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+    footpad_on
+        .all_data_payloads
+        .set_footpad(crate::protocol::FloatOutBoyFootpadSample::new(
+            vescpkg_rs::Voltage::ZERO,
+            vescpkg_rs::Voltage::ZERO,
+            crate::protocol::FloatOutBoyFootpadState::Left,
+        ));
+    assert!(!footpad_on.config_can_persist_now(now, false));
+    assert!(!footpad_on.can_store_backup_now(now, false));
+    set_adc_thresholds_mv(&mut footpad_on, 0, 0);
+    assert!(footpad_on.config_can_persist_now(now, false));
+    assert!(footpad_on.can_store_backup_now(now, false));
 }
 
 #[test]

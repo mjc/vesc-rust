@@ -1,7 +1,8 @@
+use crate::config::FloatOutBoyConfigImage;
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant};
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::{
-    Angle, AngularVelocity, MotorCurrent, Ratio, SampleRate, SignedRatio, Speed, SystemInstant,
+    Angle, AngularVelocity, MotorCurrent, SampleRate, SignedRatio, Speed, SystemInstant,
     VescSeconds,
 };
 use vescpkg_rs::{
@@ -139,17 +140,6 @@ fn advance_remote_move_integral(
     );
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct PhysicalRemoteInput {
-    pub(super) raw: Option<SignedRatio>,
-    pub(super) now: SystemInstant,
-    pub(super) disengage_epoch: SystemInstant,
-    pub(super) deadband: Ratio,
-    pub(super) inverted: bool,
-    pub(super) maximum_move_speed: Speed,
-    pub(super) move_grace: VescSeconds,
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum RemoteInputOwnership {
     #[default]
@@ -247,16 +237,17 @@ impl RemoteControlState {
         true
     }
 
-    pub(super) fn refresh_physical_input(&mut self, sample: PhysicalRemoteInput) {
-        let PhysicalRemoteInput {
-            raw: raw_input,
-            now,
-            disengage_epoch,
-            deadband,
-            inverted,
-            maximum_move_speed,
-            move_grace,
-        } = sample;
+    pub(super) fn refresh_physical_input(
+        &mut self,
+        raw_input: Option<SignedRatio>,
+        now: SystemInstant,
+        disengage_epoch: SystemInstant,
+        config: &FloatOutBoyConfigImage,
+    ) {
+        let deadband = config.input_tilt_deadband();
+        let inverted = config.input_tilt_inverted();
+        let maximum_move_speed = config.remote().max_move_speed();
+        let move_grace = config.remote().grace_period();
         match self.ownership {
             RemoteInputOwnership::Command { epoch } if remote_command_owns_input(now, epoch) => {
                 return;

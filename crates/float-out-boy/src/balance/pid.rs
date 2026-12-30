@@ -75,7 +75,7 @@ impl LoopState {
         config: &LoopConfig,
         input: &LoopInput,
         elapsed: vescpkg_rs::VescSeconds,
-        alpha_1hz: super::EmaAlpha,
+        alpha_1hz: vescpkg_rs::Ratio,
     ) -> (Torques, Self) {
         let error = input.setpoint - input.balance_pitch;
         let increment = (error * config.ki).scaled_by(PidScale::new(720.0 * elapsed.as_seconds()));
@@ -118,7 +118,7 @@ impl LoopState {
         config: &LoopConfig,
         motor_erpm: ElectricalSpeed,
         integral: MotorTorque,
-        alpha: super::EmaAlpha,
+        alpha: vescpkg_rs::Ratio,
     ) -> Self {
         let unity = PidScale::new(1.0);
         let erpm = motor_erpm.rpm();

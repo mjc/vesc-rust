@@ -46,10 +46,13 @@ fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() 
     });
     let measured = estimate();
     assert_ne!(measured, SampleRate::from_hertz(250.0));
-    let rate_epoch = package.with_state(|state| state.imu_rate_epoch);
+    let rate_epoch = package.with_state(|state| state.imu_events.imu_rate_epoch);
     assert!(aux.step().is_some());
     assert!(main.step().is_some());
-    assert_eq!(package.with_state(|state| state.imu_rate_epoch), rate_epoch);
+    assert_eq!(
+        package.with_state(|state| state.imu_events.imu_rate_epoch),
+        rate_epoch
+    );
     assert_eq!(estimate(), measured);
 }
 

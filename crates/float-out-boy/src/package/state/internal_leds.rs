@@ -2,13 +2,11 @@ use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedTravelDirection,
     FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
 };
-use vescpkg_rs::{FallibleBox, MotorTelemetry, SystemInstant, TickDuration};
+use vescpkg_rs::{FallibleBox, MotorTelemetry, SystemInstant, TickDuration, VescSeconds};
 
 use super::FloatOutBoyPackageState;
 
 mod driver;
-#[cfg(not(target_arch = "arm"))]
-mod hardware;
 
 use driver::FloatOutBoyInternalLedDriver;
 
@@ -165,6 +163,7 @@ impl FloatOutBoyInternalLedOwner {
     }
 
     /// Apply a snapshot outside the package state lock and return status for publication.
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn run_step(
         &mut self,
         snapshot: &InternalLedStepSnapshot,
@@ -172,27 +171,12 @@ impl FloatOutBoyInternalLedOwner {
         current_time: f32,
         paint: impl FnOnce(&FloatOutBoyLedRenderer),
     ) -> InternalLedStepOutcome {
-        self.run_step_with_teardown(
-            snapshot,
-            telemetry,
-            current_time,
-            |runtime| runtime.driver.close(),
-            paint,
-        )
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn run_step_with_teardown(
-        &mut self,
-        snapshot: &InternalLedStepSnapshot,
-        telemetry: &impl MotorTelemetry,
-        current_time: f32,
-        teardown: impl FnOnce(&mut FloatOutBoyInternalLedRuntime) -> bool,
-        paint: impl FnOnce(&FloatOutBoyLedRenderer),
-    ) -> InternalLedStepOutcome {
         let retry_refresh = match snapshot.command {
             LedCommand::Replace { configuration } => {
-                let closed = self.runtime.as_deref_mut().is_none_or(teardown);
+                let closed = self
+                    .runtime
+                    .as_deref_mut()
+                    .is_none_or(|runtime| runtime.driver.close());
                 if closed {
                     self.runtime = None;
                     if let Some((hardware, config)) = configuration {
@@ -211,33 +195,30 @@ impl FloatOutBoyInternalLedOwner {
             if let Some(timestamp) = snapshot.confirmation {
                 runtime
                     .renderer
-                    .force_confirmation(timestamp.since_wrap().as_vesc_seconds().as_seconds());
+                    .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
             }
-            if runtime.renderer.update_with(
+            let input = snapshot.frame.map(|frame| FloatOutBoyLedUpdate {
+                run_state: snapshot.run_state,
+                mode: frame.mode,
+                travel_direction: frame.travel_direction,
+                footpad: frame.footpad,
+                pitch_degrees: frame.pitch.as_degrees(),
+                distance: telemetry.signed_trip_distance().distance().as_meters(),
+                battery_level: telemetry.battery_level().as_fraction(),
+                duty_cycle: frame.duty_cycle,
+                motor_current_saturation: frame.motor_saturation,
+                battery_current_saturation: frame.battery_saturation,
+                moving: telemetry
+                    .electrical_speed()
+                    .rpm()
+                    .as_revolutions_per_minute()
+                    .abs()
+                    > 10.0,
+            });
+            if runtime.renderer.update(
                 &runtime.config,
-                snapshot.run_state,
-                current_time,
-                || {
-                    let frame = snapshot.frame?;
-                    Some(FloatOutBoyLedUpdate {
-                        run_state: snapshot.run_state,
-                        mode: frame.mode,
-                        travel_direction: frame.travel_direction,
-                        footpad: frame.footpad,
-                        pitch_degrees: crate::protocol::degrees(frame.pitch),
-                        distance: telemetry.signed_trip_distance().distance().as_meters(),
-                        battery_level: telemetry.battery_level().as_fraction(),
-                        duty_cycle: frame.duty_cycle,
-                        motor_current_saturation: frame.motor_saturation,
-                        battery_current_saturation: frame.battery_saturation,
-                        moving: telemetry
-                            .electrical_speed()
-                            .rpm()
-                            .as_revolutions_per_minute()
-                            .abs()
-                            > 10.0,
-                    })
-                },
+                input,
+                VescSeconds::from_seconds(current_time),
             ) && runtime.driver.render(&runtime.renderer)
             {
                 paint(&runtime.renderer);
@@ -249,6 +230,13 @@ impl FloatOutBoyInternalLedOwner {
             retry_refresh,
             operational: self.is_operational(),
             driver_uses_b6: self.uses_b6(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_close_for_test(&mut self) {
+        if let Some(runtime) = self.runtime.as_deref_mut() {
+            runtime.driver.fail_next_close();
         }
     }
 
@@ -372,19 +360,7 @@ impl FloatOutBoyPackageState {
             PendingLedUpdate::None => LedCommand::None,
         };
         let ride_state = self.all_data_payloads.ride_state();
-        let drawing = match &command {
-            LedCommand::Replace { configuration } => {
-                configuration.as_ref().is_some_and(|(_, c)| c.on)
-            }
-            LedCommand::UpdateConfig(next) => owner
-                .runtime
-                .as_deref()
-                .is_some_and(|r| r.renderer.needs_frame(next)),
-            LedCommand::None => owner
-                .runtime
-                .as_deref()
-                .is_some_and(|r| r.renderer.needs_frame(&r.config)),
-        };
+        let drawing = owner.needs_frame_for(&command);
         let frame = (drawing
             && ride_state.run_state() != crate::protocol::FloatOutBoyRunState::Startup)
             .then(|| {
@@ -521,11 +497,10 @@ fn configure_runtime(
     if !hardware.mode.uses_internal_leds() {
         return None;
     }
-    let runtime = FloatOutBoyInternalLedRuntime {
+    let mut runtime = FallibleBox::try_init_with(|| FloatOutBoyInternalLedRuntime {
         renderer: FloatOutBoyLedRenderer::new(hardware, config, 0.0),
         config,
         driver: FloatOutBoyInternalLedDriver::new(hardware),
-    };
-    let mut runtime = FallibleBox::try_new(runtime).ok()?;
+    })?;
     runtime.driver.open().then_some(runtime)
 }

@@ -4,8 +4,8 @@ use crate::package::test_support::{
     editable_config_from_state, sample_all_data_payloads,
 };
 use crate::protocol::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataMode, FloatOutBoyAppDataCommand,
-    FloatOutBoyMode, FloatOutBoyRunState,
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyMode,
+    FloatOutBoyRunState,
 };
 use std::vec::Vec;
 use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
@@ -124,7 +124,7 @@ fn handler_rejects_empty_and_sends_valid_packets() {
     let request = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::GetAllData.id(),
-        FloatOutBoyAllDataMode::from_source_id(1).source_id(),
+        1,
     ];
     let reply = dispatch(&mut state, &firmware, 0, &request).expect("GetAllData replies");
     assert_eq!(&reply[..3], &request);
@@ -134,11 +134,14 @@ fn handler_rejects_empty_and_sends_valid_packets() {
 fn app_data_callback_dispatches_legacy_realtime_data_like_float_out_boy() {
     let firmware = FirmwareTest::new();
     let payloads = sample_all_data_payloads();
-    let expected = crate::protocol::encode_float_out_boy_get_realtime_data_response_with_remote(
+    let mut expected = [0_u8; 72];
+    let expected_len = crate::protocol::encode_float_out_boy_get_realtime_data_response_into(
         &payloads,
         SignedRatio::from_ratio_const(0.0),
         0.0,
-    );
+        &mut expected,
+    )
+    .expect("legacy realtime data fits in 72 bytes");
     let mut state = FloatOutBoyPackageState::new(payloads);
     let request = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -147,7 +150,7 @@ fn app_data_callback_dispatches_legacy_realtime_data_like_float_out_boy() {
 
     assert_eq!(
         dispatch(&mut state, &firmware, 0, &request).as_deref(),
-        Some(expected.as_slice())
+        Some(&expected[..expected_len])
     );
 }
 
@@ -481,7 +484,6 @@ fn query_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
     selected_with_gnss.extend_from_slice(&(1_u32 << 9).to_be_bytes());
 
     let p = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
-    let m = FloatOutBoyAllDataMode::from_source_id;
     let cases: [(&[u8], bool); 11] = [
         (&[p, FloatOutBoyAppDataCommand::PrintInfo.id()], false),
         (&[p, FloatOutBoyAppDataCommand::Experiment.id()], false),
@@ -497,30 +499,9 @@ fn query_app_data_callbacks_preserve_wire_bytes_with_minimal_state_phases() {
             true,
         ),
         (selected_with_gnss.as_slice(), true),
-        (
-            &[
-                p,
-                FloatOutBoyAppDataCommand::GetAllData.id(),
-                m(1).source_id(),
-            ],
-            true,
-        ),
-        (
-            &[
-                p,
-                FloatOutBoyAppDataCommand::GetAllData.id(),
-                m(2).source_id(),
-            ],
-            true,
-        ),
-        (
-            &[
-                p,
-                FloatOutBoyAppDataCommand::GetAllData.id(),
-                m(3).source_id(),
-            ],
-            true,
-        ),
+        (&[p, FloatOutBoyAppDataCommand::GetAllData.id(), 1], true),
+        (&[p, FloatOutBoyAppDataCommand::GetAllData.id(), 2], true),
+        (&[p, FloatOutBoyAppDataCommand::GetAllData.id(), 3], true),
     ];
 
     assert_query_callback_cases(&firmware, &mut state, &cases);
@@ -640,11 +621,11 @@ fn query_app_data_early_rejections_and_fault_fast_path_skip_state() {
             &[
                 FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
                 FloatOutBoyAppDataCommand::GetAllData.id(),
-                FloatOutBoyAllDataMode::from_source_id(1).source_id(),
+                1,
             ],
         )
         .as_deref(),
-        Some(expected_fault.as_bytes())
+        Some(expected_fault.as_slice())
     );
 }
 
@@ -720,12 +701,16 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
     ];
     let _ = package_reply(&package, &enable);
     for timestamp in 1..=24 {
-        let snapshot = package.with_state(FloatOutBoyPackageState::data_recorder_sample_snapshot);
-        package.shared().sample_data_recorder(
-            SystemInstant::from_ticks(timestamp),
-            snapshot,
-            &mut NoSlowIo::new_for_test(),
-        );
+        let now = SystemInstant::from_ticks(timestamp);
+        let (ride, frame) = package.with_state(|state| {
+            (
+                state.ride_telemetry_snapshot(),
+                state.recorder_sample_frame_for_test(now),
+            )
+        });
+        package
+            .shared()
+            .sample_data_recorder(now, &ride, frame, &mut NoSlowIo::new_for_test());
     }
     enable[4] = 0;
     let _ = package_reply(&package, &enable);

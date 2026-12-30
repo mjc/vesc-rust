@@ -1,5 +1,38 @@
 use super::loop_io::{LoopConfig, LoopInput, LoopOutput, LoopState};
-use vescpkg_rs::{MotorCurrent, VescSeconds};
+use crate::protocol::FloatOutBoyMode;
+use vescpkg_rs::{Current, MotorCurrent, MotorCurrentLimit, VescSeconds};
+
+// C map: upstream chooses these scalar current limits and ramp values inside
+// `third_party/float-out-boy/src/main.c:924-954`.
+const HANDTEST_CURRENT_LIMIT_AMPS: f32 = 7.0;
+const FLYWHEEL_CURRENT_LIMIT_AMPS: f32 = 40.0;
+const SOFTSTART_CURRENT_RAMP_AMPS_PER_SECOND: f32 = 100.0;
+
+fn valid_elapsed_seconds(elapsed: VescSeconds) -> f32 {
+    let seconds = elapsed.as_seconds();
+    if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    }
+}
+
+impl LoopInput {
+    #[inline]
+    pub(super) fn current_limit(self) -> MotorCurrentLimit {
+        match self.mode {
+            FloatOutBoyMode::Handtest => {
+                MotorCurrentLimit::new(Current::from_amps(HANDTEST_CURRENT_LIMIT_AMPS))
+            }
+            FloatOutBoyMode::Flywheel => {
+                MotorCurrentLimit::new(Current::from_amps(FLYWHEEL_CURRENT_LIMIT_AMPS))
+            }
+            FloatOutBoyMode::Normal => self
+                .motor_current_limits
+                .for_current(self.motor_current.current()),
+        }
+    }
+}
 
 impl LoopState {
     #[inline]
@@ -13,25 +46,39 @@ impl LoopState {
         let (pid_torques, state) = self.update_pid(&config, &input, elapsed, alpha_1hz);
         let booster_torque =
             input.filtered_booster_torque(&config, state.booster_torque, alpha_1hz);
-        let pitch_based = super::current::PitchBasedCurrent::from_rate_and_booster(
-            pid_torques.rate_damping,
-            booster_torque,
-            input.motor_torque_constant,
-            state.softstart_pid_limit,
-            input.motor_current_limits.positive(),
-            elapsed,
-        );
+        // C map: `third_party/float-out-boy/src/main.c:926-930` adds the rate-P and
+        // booster terms before soft-start and current limiting.
+        let demand = input
+            .motor_torque_constant
+            .motor_current_from_torque(pid_torques.rate_damping.plus(booster_torque));
+        let (pitch_based_current, softstart_pid_limit) = if state.softstart_pid_limit.current()
+            < input.motor_current_limits.positive().current()
+        {
+            (
+                // C map: `third_party/float-out-boy/src/main.c:927-929` clamps only
+                // magnitude; sign remains the requested direction.
+                MotorCurrentLimit::new(state.softstart_pid_limit.current()).clamp(demand),
+                // C map: `third_party/float-out-boy/src/main.c:927-929` advances the
+                // soft-start current limit at 100 A/s.
+                state.softstart_pid_limit
+                    + MotorCurrent::new(Current::from_amps(
+                        SOFTSTART_CURRENT_RAMP_AMPS_PER_SECOND * valid_elapsed_seconds(elapsed),
+                    )),
+            )
+        } else {
+            (demand, state.softstart_pid_limit)
+        };
 
         // C map: `third_party/float-out-boy/src/main.c:941-942` clamps the requested
         // balance current to the selected magnitude while preserving sign and NaN.
         let target_current = input.current_limit().clamp(
             input.motor_torque_constant.motor_current_from_torque(
                 pid_torques.angle_proportional.plus(pid_torques.integral),
-            ) + pitch_based.current,
+            ) + pitch_based_current,
         );
         let state = LoopState {
             booster_torque,
-            softstart_pid_limit: pitch_based.softstart_pid_limit,
+            softstart_pid_limit,
             ..state
         };
 

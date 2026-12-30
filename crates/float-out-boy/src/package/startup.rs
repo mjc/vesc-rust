@@ -37,13 +37,13 @@ fn init_app_data_slot(
 pub fn init_float_out_boy_payload(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
     _io: &mut FirmwareEffects,
-) -> Result<FloatOutBoyStartTokens, vescpkg_rs::PackageStartError> {
+) -> FloatOutBoyStartTokens {
     let staging = InitPermStaging::default();
     init_shared_slot(payload, &staging);
-    let (tokens, imu_perms, app_perms) = staging.take_all()?;
+    let (tokens, imu_perms, app_perms) = staging.take_all();
     init_imu_slot(payload, imu_perms);
     init_app_data_slot(payload, app_perms);
-    Ok(tokens)
+    tokens
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -52,11 +52,13 @@ fn seed_startup_config_from_eeprom(
     seed: &mut MainWorkerSeed,
     io: &mut FirmwareEffects,
 ) -> bool {
-    // Read before storing so a missing tail word cannot publish a partial image.
+    // Read into a stack scratch buffer and stage the payload separately from
+    // `finalize_startup_config` so the 282 B buffer never overlaps with LED/BMS
+    // validation or snapshot packing on the 1 KiB init stack.
     let mut image = [0; FLOAT_OUT_BOY_CONFIG_LEN];
+    let (signature, payload) = image.split_at_mut(FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES.len());
     let loaded = {
         let eeprom = io.eeprom();
-        let (signature, payload) = image.split_at_mut(FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES.len());
         eeprom.read_bytes(signature).is_ok()
             && signature == FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES
             && eeprom
@@ -65,7 +67,7 @@ fn seed_startup_config_from_eeprom(
     };
     if loaded {
         let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-            state.seed_startup_config(&image);
+            let _ = state.stage_startup_config_payload(payload);
         });
     }
     loaded
@@ -79,12 +81,13 @@ pub fn seed_float_out_boy_startup(
 ) {
     let shared = ctx.shared();
     if seed_startup_config_from_eeprom(shared, main_seed, ctx.effects()) {
-        // Publish after `seed_startup_config_from_eeprom` returns so its 282 B
-        // EEPROM buffer does not overlap with snapshot packing on the 1 KiB init stack.
+        // Validate and publish after `seed_startup_config_from_eeprom` returns so
+        // its 282 B EEPROM buffer does not overlap with validation or snapshot packing.
         // `main_to_aux` is published by `FloatOutBoyMainWorker::start` before waking `Aux`.
         let _ = shared
             .main_state
             .with_mut(&mut main_seed.main_state, |state| {
+                state.finalize_startup_config();
                 shared.publish_pre_worker_snapshots(state, &mut main_seed.tx);
             });
     }

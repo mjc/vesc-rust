@@ -3,21 +3,19 @@ use super::FloatOutBoyPackageState;
 use super::FloatOutBoyShared;
 use crate::package::RideData;
 use crate::protocol::{
-    FloatOutBoyAllDataLiveValues, FloatOutBoyAllDataRequest, FloatOutBoyRealtimeDataHeader,
-    FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
+    FloatOutBoyAllDataLiveValues, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
+    FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
     encode_float_out_boy_all_data_fault_response,
-    encode_float_out_boy_get_realtime_data_response_with_remote,
-    encode_float_out_boy_info_response, encode_float_out_boy_realtime_data_response_with_runtime,
-    encode_float_out_boy_realtime_selected_response,
+    encode_float_out_boy_get_realtime_data_response_into, encode_float_out_boy_info_response_into,
+    encode_float_out_boy_realtime_data_response_into,
+    encode_float_out_boy_realtime_selected_response_into, parse_all_data_mode,
+    write_float_out_boy_realtime_data_ids_response,
 };
 use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::{
-    AppDataReply, BatteryVoltage, Firmware, FirmwareFault, FirmwareFaultWireCode, MotorTelemetry,
-    Ratio, SignedRatio, SystemInstant,
+    AppDataReply, AppDataReplyError, BatteryVoltage, Firmware, FirmwareFault,
+    FirmwareFaultWireCode, MotorTelemetry, Ratio, SignedRatio, SystemInstant,
 };
-
-/// Zero-sized capability tag for the `AppData` / Recorder ride telemetry seqlock.
-pub(in crate::package) struct RideTelemetryTag;
 
 /// Wait-free snapshot published by Main/Config for `AppData` telemetry and data recorder draining.
 #[derive(Debug, Clone, Copy, Default, PartialEq, vescpkg_rs::SeqlockField)]
@@ -27,8 +25,7 @@ pub(in crate::package) struct RideTelemetrySnapshot {
     pub(in crate::package) remote_input: SignedRatio,
     pub(in crate::package) atr_accel_diff: f32,
     pub(in crate::package) atr_speed_boost: f32,
-    pub(in crate::package) atr_transition_boost:
-        crate::protocol::FloatOutBoyRealtimeAtrTransitionBoost,
+    pub(in crate::package) atr_transition_boost: f32,
     pub(in crate::package) firmware_fault_code: FirmwareFaultWireCode,
     pub(in crate::package) fatal_error: bool,
     pub(in crate::package) active_alert_mask: u32,
@@ -76,19 +73,16 @@ fn realtime_live_values(
     FloatOutBoyRealtimeLiveValues::new(
         imu.imu_elapsed,
         imu.imu_frequency,
-        crate::protocol::FloatOutBoyRealtimeControlLatency::from_milliseconds(
-            imu.latency_excess_ms,
-        ),
+        imu.latency_excess_ms,
         ride.remote_input,
-        crate::protocol::FloatOutBoyRealtimeAtrAccelerationDiff::from_erpm_delta(
-            ride.atr_accel_diff,
-        ),
-        crate::protocol::FloatOutBoyRealtimeAtrSpeedBoost::from_units(ride.atr_speed_boost),
+        ride.atr_accel_diff,
+        ride.atr_speed_boost,
         ride.atr_transition_boost,
         crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
     )
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn sample_telemetry(
     payloads: &mut RideData,
     telemetry: &impl MotorTelemetry,
@@ -151,28 +145,27 @@ pub(in crate::package) fn all_data(
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
-    let Some(request) = FloatOutBoyAllDataRequest::parse_payload(payload) else {
+    let Some(mode) = parse_all_data_mode(payload) else {
         return false;
     };
     match telemetry.firmware_fault() {
         FirmwareFault::Unknown => return false,
         FirmwareFault::Active(fault) => {
             return reply
-                .write_bytes(
-                    encode_float_out_boy_all_data_fault_response(fault.wire_code()).as_bytes(),
-                )
+                .write_bytes(&encode_float_out_boy_all_data_fault_response(
+                    fault.wire_code(),
+                ))
                 .is_ok();
         }
         FirmwareFault::None => {}
     }
-    let mode = request.mode();
     let mut mask1 = RtMask1::BATTERY_VOLTAGE;
     let mut mask2 = RtMask2::MOTOR_ID;
-    if mode.includes_mode2() {
+    if mode >= 2 {
         mask1 |= RtMask1::MOSFET_TEMP | RtMask1::MOTOR_TEMP;
         mask2 |= RtMask2::DISTANCE_ABS;
     }
-    if mode.includes_mode3() {
+    if mode >= 3 {
         mask1 |= RtMask1::BATTERY_SOC;
         mask2 |= RtMask2::ODOMETER
             | RtMask2::AMP_HOURS
@@ -196,7 +189,12 @@ pub(in crate::package) fn all_data(
             duty.as_ratio(),
         )));
     reply
-        .write_bytes(snapshot.ride_data.encode_response(live, request).as_bytes())
+        .write_with_scratch(|buf| {
+            snapshot
+                .ride_data
+                .encode_response_into(live, mode, buf)
+                .map_err(|_| AppDataReplyError::PayloadTooLarge)
+        })
         .is_ok()
 }
 
@@ -214,8 +212,12 @@ pub(in crate::package) fn info(
     let recorder = shared.recorder_capable.is_set();
     let flags = shared.runtime_flags();
     let (mode, internal) = (flags.hardware_led_mode_id(), flags.internal_leds_capable());
-    let response = encode_float_out_boy_info_response(payload, mode, internal, recorder, gnss);
-    reply.write_bytes(response.as_bytes()).is_ok()
+    reply
+        .write_with_scratch(|buf| {
+            encode_float_out_boy_info_response_into(payload, mode, internal, recorder, gnss, buf)
+                .map_err(|_| AppDataReplyError::PayloadTooLarge)
+        })
+        .is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -228,21 +230,26 @@ pub(in crate::package) fn legacy_realtime(
         return false;
     }
     reply
-        .write_bytes(
-            &encode_float_out_boy_get_realtime_data_response_with_remote(
+        .write_with_scratch(|buf| {
+            encode_float_out_boy_get_realtime_data_response_into(
                 &snapshot.ride_data,
                 snapshot.remote_input,
                 snapshot.atr_accel_diff,
-            ),
-        )
+                buf,
+            )
+            .map_err(|_| AppDataReplyError::PayloadTooLarge)
+        })
         .is_ok()
 }
 
-// Keep the ID table on this command's stack frame.
+// Keep the ID table copy isolated to this command's frame.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn realtime_ids(reply: &mut AppDataReply<'_>) -> bool {
     reply
-        .write_bytes(&crate::protocol::encode_float_out_boy_realtime_data_ids_response())
+        .write_with_scratch(|buf| {
+            write_float_out_boy_realtime_data_ids_response(buf)
+                .map_err(|_| AppDataReplyError::PayloadTooLarge)
+        })
         .is_ok()
 }
 
@@ -272,13 +279,19 @@ pub(in crate::package) fn realtime_data(
         RtMask1::BATTERY_VOLTAGE | RtMask1::MOSFET_TEMP | RtMask1::MOTOR_TEMP,
         RtMask2::empty(),
     );
-    let packet = encode_float_out_boy_realtime_data_response_with_runtime(
-        &snapshot.ride_data,
-        header,
-        tail,
-        live.with_temperatures(sampled.temperatures()),
-    );
-    reply.write_bytes(packet.as_bytes()).is_ok()
+    let live = live.with_temperatures(sampled.temperatures());
+    reply
+        .write_with_scratch(|buf| {
+            encode_float_out_boy_realtime_data_response_into(
+                &snapshot.ride_data,
+                header,
+                tail,
+                live,
+                buf,
+            )
+            .map_err(|_| AppDataReplyError::PayloadTooLarge)
+        })
+        .is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -329,12 +342,11 @@ pub(in crate::package) fn realtime_selected(
     }
     merge_imu_telemetry(&mut snapshot, &imu);
     let header = realtime_header_from_snapshot(timestamp, recorder_flags, &snapshot);
-    let mask = RtMask1::from_bits_retain(request.mask1());
     let mut live = FloatOutBoyRealtimeLiveValues::default();
-    if mask.contains(RtMask1::LOOP_FREQUENCY) {
+    if mask1.contains(RtMask1::LOOP_FREQUENCY) {
         live = live.with_control_frequency(imu.imu_frequency);
     }
-    if mask.contains(RtMask1::REMOTE_INPUT) {
+    if mask1.contains(RtMask1::REMOTE_INPUT) {
         live = live.with_remote_input(snapshot.remote_input);
     }
     let sampled = sample_telemetry(&mut snapshot.ride_data, telemetry, mask1, mask2);
@@ -359,10 +371,14 @@ fn write_selected_realtime_reply(
     gnss: Option<vescpkg_rs::GnssSnapshot>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let packet = encode_float_out_boy_realtime_selected_response(
-        request, payloads, sampled, header, live, gnss,
-    );
-    reply.write_bytes(packet.as_bytes()).is_ok()
+    reply
+        .write_with_scratch(|buf| {
+            encode_float_out_boy_realtime_selected_response_into(
+                request, payloads, sampled, header, live, gnss, buf,
+            )
+            .map_err(|_| AppDataReplyError::PayloadTooLarge)
+        })
+        .is_ok()
 }
 
 #[cfg(test)]

@@ -1,5 +1,14 @@
-use super::{FloatOutBoyLedColor, FloatOutBoyLedColorOrder, FloatOutBoyLedPixel};
-use vescpkg_rs::Ratio;
+use super::{FloatOutBoyLedColor, FloatOutBoyLedColorOrder, FloatOutBoyLedStripFrame};
+use vescpkg_rs::{Ratio, VescSeconds};
+
+const fn rgba(pixel: u32) -> [u8; 4] {
+    let [w, r, g, b] = pixel.to_be_bytes();
+    [r, g, b, w]
+}
+
+const fn from_rgba(channels: [u8; 4]) -> u32 {
+    u32::from_be_bytes([channels[3], channels[0], channels[1], channels[2]])
+}
 
 fn bar_solid(color: FloatOutBoyLedColor) -> super::FloatOutBoyLedBarConfig {
     super::FloatOutBoyLedBarConfig {
@@ -12,12 +21,8 @@ fn strip_first(count: u8) -> super::FloatOutBoyLedStripConfig {
     crate::package::test_support::strip_of(super::FloatOutBoyLedStripOrder::First, count)
 }
 
-fn set_logical_pixel(
-    frame: &mut super::FloatOutBoyLedStripFrame,
-    index: usize,
-    pixel: FloatOutBoyLedPixel,
-) -> bool {
-    if index >= usize::from(frame.config.count) {
+fn set_logical_pixel(frame: &mut FloatOutBoyLedStripFrame, index: usize, pixel: u32) -> bool {
+    if index >= frame.len() {
         return false;
     }
     let Some(target) = frame.pixels.get_mut(index) else {
@@ -69,6 +74,19 @@ fn renderer_with_strip_count(
     super::FloatOutBoyLedRenderer::new(hardware, config, 0.0)
 }
 
+fn secs(seconds: f32) -> VescSeconds {
+    VescSeconds::from_seconds(seconds)
+}
+
+fn headlights_snapshot(renderer: &super::FloatOutBoyLedRenderer) -> (f32, bool, bool) {
+    let transitioning = renderer.headlights_time.is_some();
+    (
+        renderer.headlights_split,
+        renderer.headlights_on && !transitioning,
+        transitioning,
+    )
+}
+
 #[test]
 fn hue_pixels_match_the_libm_power_reference_for_every_byte() {
     for hue in 0_u8..=u8::MAX {
@@ -90,7 +108,7 @@ fn hue_pixels_match_the_libm_power_reference_for_every_byte() {
                 super::refloat_cosine_progress(value) * 255.0,
             )
         };
-        let expected = FloatOutBoyLedPixel::rgb(
+        let expected = super::pack_rgb(
             channel(tweak(red, 3.2)),
             channel(tweak(green, 2.4)),
             channel(tweak(blue, 2.2)),
@@ -137,7 +155,7 @@ fn named_led_colors_match_refloat_1_2_1_rgba_channels() {
     ];
 
     for (color, channels) in cases {
-        assert_eq!(FloatOutBoyLedPixel::from_named(color).channels, channels);
+        assert_eq!(rgba(super::color_pixel(color)), channels);
     }
 }
 
@@ -239,19 +257,14 @@ fn led_config_enum_ids_match_refloat_1_2_1_settings() {
     }
 }
 
-fn physical_channels(
-    pixel: FloatOutBoyLedPixel,
-    order: FloatOutBoyLedColorOrder,
-) -> std::vec::Vec<u8> {
-    let (channels, len) = pixel.physical_channels(order);
+fn physical_channels(pixel: u32, order: FloatOutBoyLedColorOrder) -> std::vec::Vec<u8> {
+    let (channels, len) = FloatOutBoyLedStripFrame::color_channels(pixel, order);
     channels[..len].to_vec()
 }
 
 #[test]
 fn physical_channels_apply_refloat_gamma_and_color_order() {
-    let pixel = FloatOutBoyLedPixel {
-        channels: [16, 64, 128, 255],
-    };
+    let pixel = from_rgba([16, 64, 128, 255]);
 
     assert_eq!(
         physical_channels(pixel, FloatOutBoyLedColorOrder::Grb),
@@ -274,9 +287,7 @@ fn physical_channels_apply_refloat_gamma_and_color_order() {
 #[test]
 fn physical_channels_match_refloat_gamma_for_every_input() {
     for channel in 0_u8..=u8::MAX {
-        let pixel = FloatOutBoyLedPixel {
-            channels: [channel; 4],
-        };
+        let pixel = from_rgba([channel; 4]);
         let widened = u16::from(channel);
         let expected = widened
             .checked_mul(widened)
@@ -308,20 +319,15 @@ fn pixel_blend_matches_refloat_channel_math_for_every_byte_pair() {
     // `(first, second, blend)` combination (256 * 256 * 8 = 524,288) is checked in 1/4 the calls.
     for blend in [f32::NAN, -1.0, 0.0, 0.1, 0.5, 0.999, 1.0, 2.0] {
         for first in 0_u8..=u8::MAX {
-            let first_px = FloatOutBoyLedPixel {
-                channels: [first; 4],
-            };
+            let first_px = from_rgba([first; 4]);
             for base in (0_u8..=u8::MAX).step_by(4) {
                 let second_channels = [base, base + 1, base + 2, base + 3];
                 let expected = second_channels.map(|second| expected_channel(first, second, blend));
-                let actual = FloatOutBoyLedPixel::blend(
+                let actual = rgba(super::blend_colors(
                     first_px,
-                    FloatOutBoyLedPixel {
-                        channels: second_channels,
-                    },
+                    from_rgba(second_channels),
                     blend,
-                )
-                .channels;
+                ));
                 if actual != expected {
                     assert_eq!(
                         actual, expected,
@@ -335,31 +341,26 @@ fn pixel_blend_matches_refloat_channel_math_for_every_byte_pair() {
 
 #[test]
 fn strip_frame_maps_logical_pixels_to_checked_physical_order() {
-    let config = super::FloatOutBoyLedStripConfig {
-        reverse: true,
-        ..strip_first(3)
-    };
-    let mut frame = super::FloatOutBoyLedStripFrame::new(config);
-    let red = FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Red);
-    let blue = FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Blue);
+    let mut frame = FloatOutBoyLedStripFrame::new(3);
+    let red = super::color_pixel(FloatOutBoyLedColor::Red);
+    let blue = super::color_pixel(FloatOutBoyLedColor::Blue);
 
     assert!(set_logical_pixel(&mut frame, 0, red));
     assert!(set_logical_pixel(&mut frame, 2, blue));
     assert!(!set_logical_pixel(&mut frame, 3, red));
-    assert_eq!(frame.physical_pixel(0), Some(blue));
-    assert_eq!(
-        frame.physical_pixel(1),
-        Some(FloatOutBoyLedPixel::default())
-    );
-    assert_eq!(frame.physical_pixel(2), Some(red));
-    assert_eq!(frame.physical_pixel(3), None);
+    assert_eq!(frame.physical_pixel(0, true), blue);
+    assert_eq!(frame.physical_pixel(1, true), 0);
+    assert_eq!(frame.physical_pixel(2, true), red);
+    assert_eq!(frame.physical_pixel(3, true), 0);
+    assert_eq!(frame.physical_pixel(0, false), red);
+    assert_eq!(frame.physical_pixel(2, false), blue);
+    assert_eq!(frame.pixels(), &[red, 0, blue]);
 }
 
 #[test]
 fn solid_bar_applies_brightness_on_off_fade_and_blend_like_refloat() {
-    let config = strip_first(2);
-    let mut frame = super::FloatOutBoyLedStripFrame::new(config);
-    let blue = FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Blue);
+    let mut frame = FloatOutBoyLedStripFrame::new(2);
+    let blue = super::color_pixel(FloatOutBoyLedColor::Blue);
     assert!(set_logical_pixel(&mut frame, 0, blue));
     assert!(set_logical_pixel(&mut frame, 1, blue));
     let bar = super::FloatOutBoyLedBarConfig {
@@ -369,21 +370,18 @@ fn solid_bar_applies_brightness_on_off_fade_and_blend_like_refloat() {
     };
 
     frame.render_target(
-        FloatOutBoyLedPixel::from_named(bar.primary_color),
+        super::color_pixel(bar.primary_color),
         Ratio::clamped(bar.brightness.as_ratio() * 0.5),
         Ratio::from_ratio_const(0.5),
     );
 
-    let expected = FloatOutBoyLedPixel {
-        channels: [32, 0, 127, 0],
-    };
-    assert_eq!(frame.physical_pixel(0), Some(expected));
-    assert_eq!(frame.physical_pixel(1), Some(expected));
+    let expected = from_rgba([32, 0, 127, 0]);
+    assert_eq!(frame.physical_pixel(0, false), expected);
+    assert_eq!(frame.physical_pixel(1, false), expected);
 }
 
 #[test]
 fn fade_and_strobe_match_refloat_time_boundaries() {
-    let config = strip_first(1);
     let fade = super::FloatOutBoyLedBarConfig {
         primary_color: FloatOutBoyLedColor::Red,
         secondary_color: FloatOutBoyLedColor::Blue,
@@ -395,132 +393,91 @@ fn fade_and_strobe_match_refloat_time_boundaries() {
         ..fade
     };
 
-    let mut frame = super::FloatOutBoyLedStripFrame::new(config);
-    frame.render_bar(fade, Ratio::from_ratio_const(1.0), 0.0);
+    let mut frame = FloatOutBoyLedStripFrame::new(1);
+    frame.render_bar(&fade, Ratio::FULL, 0.0);
     assert_eq!(
-        frame.physical_pixel(0),
-        Some(FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Blue))
+        frame.physical_pixel(0, false),
+        super::color_pixel(FloatOutBoyLedColor::Blue)
     );
-    frame.render_bar(fade, Ratio::from_ratio_const(1.0), 0.5);
+    frame.render_bar(&fade, Ratio::FULL, 0.5);
+    assert_eq!(frame.physical_pixel(0, false), from_rgba([127, 0, 127, 0]));
+    frame.render_bar(&fade, Ratio::FULL, 1.0);
     assert_eq!(
-        frame.physical_pixel(0),
-        Some(FloatOutBoyLedPixel {
-            channels: [127, 0, 127, 0]
-        })
-    );
-    frame.render_bar(fade, Ratio::from_ratio_const(1.0), 1.0);
-    assert_eq!(
-        frame.physical_pixel(0),
-        Some(FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Red))
+        frame.physical_pixel(0, false),
+        super::color_pixel(FloatOutBoyLedColor::Red)
     );
 
-    frame.render_bar(strobe, Ratio::from_ratio_const(1.0), 0.999);
+    frame.render_bar(&strobe, Ratio::FULL, 0.999);
     assert_eq!(
-        frame.physical_pixel(0),
-        Some(FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Red))
+        frame.physical_pixel(0, false),
+        super::color_pixel(FloatOutBoyLedColor::Red)
     );
-    frame.render_bar(strobe, Ratio::from_ratio_const(1.0), 1.0);
+    frame.render_bar(&strobe, Ratio::FULL, 1.0);
     assert_eq!(
-        frame.physical_pixel(0),
-        Some(FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Blue))
+        frame.physical_pixel(0, false),
+        super::color_pixel(FloatOutBoyLedColor::Blue)
     );
-    frame.render_bar(strobe, Ratio::from_ratio_const(1.0), 2.0);
+    frame.render_bar(&strobe, Ratio::FULL, 2.0);
     assert_eq!(
-        frame.physical_pixel(0),
-        Some(FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Red))
+        frame.physical_pixel(0, false),
+        super::color_pixel(FloatOutBoyLedColor::Red)
     );
 }
 
 #[test]
 fn felony_preserves_odd_center_blackout_across_all_three_phases() {
-    let config = strip_first(5);
     let bar = super::FloatOutBoyLedBarConfig {
         primary_color: FloatOutBoyLedColor::Red,
         secondary_color: FloatOutBoyLedColor::Blue,
         animation_mode: super::FloatOutBoyLedAnimationMode::Felony,
         ..Default::default()
     };
-    let red = FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Red);
-    let blue = FloatOutBoyLedPixel::from_named(FloatOutBoyLedColor::Blue);
-    let black = FloatOutBoyLedPixel::default();
-    let mut frame = super::FloatOutBoyLedStripFrame::new(config);
+    let red = super::color_pixel(FloatOutBoyLedColor::Red);
+    let blue = super::color_pixel(FloatOutBoyLedColor::Blue);
+    let mut frame = FloatOutBoyLedStripFrame::new(5);
 
-    frame.render_bar(bar, Ratio::from_ratio_const(1.0), 0.0);
-    assert_eq!(
-        core::array::from_fn(|index| frame.physical_pixel(index)),
-        [Some(red), Some(red), Some(black), Some(black), Some(black)]
-    );
-    frame.render_bar(bar, Ratio::from_ratio_const(1.0), 0.051);
-    assert_eq!(
-        core::array::from_fn(|index| frame.physical_pixel(index)),
-        [
-            Some(black),
-            Some(black),
-            Some(black),
-            Some(blue),
-            Some(blue)
-        ]
-    );
-    frame.render_bar(bar, Ratio::from_ratio_const(1.0), 0.101);
-    assert_eq!(
-        core::array::from_fn(|index| frame.physical_pixel(index)),
-        [Some(blue), Some(blue), Some(black), Some(red), Some(red)]
-    );
+    frame.render_bar(&bar, Ratio::FULL, 0.0);
+    assert_eq!(frame.pixels(), &[red, red, 0, 0, 0]);
+    frame.render_bar(&bar, Ratio::FULL, 0.051);
+    assert_eq!(frame.pixels(), &[0, 0, 0, blue, blue]);
+    frame.render_bar(&bar, Ratio::FULL, 0.101);
+    assert_eq!(frame.pixels(), &[blue, blue, 0, red, red]);
 }
 
 #[test]
 fn rainbow_modes_match_refloat_hue_steps_and_strip_offsets() {
-    let config = strip_first(4);
     let bar = |mode| super::FloatOutBoyLedBarConfig {
         animation_mode: mode,
         ..Default::default()
     };
-    let mut frame = super::FloatOutBoyLedStripFrame::new(config);
+    let mut frame = FloatOutBoyLedStripFrame::new(4);
 
     frame.render_bar(
-        bar(super::FloatOutBoyLedAnimationMode::RainbowCycle),
-        Ratio::from_ratio_const(1.0),
+        &bar(super::FloatOutBoyLedAnimationMode::RainbowCycle),
+        Ratio::FULL,
         0.9,
     );
-    assert_eq!(
-        frame.physical_pixel(0),
-        Some(FloatOutBoyLedPixel {
-            channels: [0x7e, 0x00, 0xfe, 0]
-        })
-    );
+    assert_eq!(rgba(frame.physical_pixel(0, false)), [0x7e, 0x00, 0xfe, 0]);
 
     frame.render_bar(
-        bar(super::FloatOutBoyLedAnimationMode::RainbowFade),
-        Ratio::from_ratio_const(1.0),
+        &bar(super::FloatOutBoyLedAnimationMode::RainbowFade),
+        Ratio::FULL,
         0.25,
     );
-    assert_eq!(
-        frame.physical_pixel(0),
-        Some(FloatOutBoyLedPixel {
-            channels: [0xfe, 0x79, 0x00, 0]
-        })
-    );
+    assert_eq!(rgba(frame.physical_pixel(0, false)), [0xfe, 0x79, 0x00, 0]);
 
     frame.render_bar(
-        bar(super::FloatOutBoyLedAnimationMode::RainbowRoll),
-        Ratio::from_ratio_const(1.0),
+        &bar(super::FloatOutBoyLedAnimationMode::RainbowRoll),
+        Ratio::FULL,
         0.0,
     );
     assert_eq!(
-        core::array::from_fn(|index| frame.physical_pixel(index)),
+        core::array::from_fn(|index| rgba(frame.physical_pixel(index, false))),
         [
-            Some(FloatOutBoyLedPixel {
-                channels: [0xf7, 0x00, 0xe2, 0]
-            }),
-            Some(FloatOutBoyLedPixel {
-                channels: [0xfe, 0x79, 0x00, 0]
-            }),
-            Some(FloatOutBoyLedPixel {
-                channels: [0x00, 0xff, 0x00, 0]
-            }),
-            Some(FloatOutBoyLedPixel {
-                channels: [0x00, 0x80, 0xfd, 0]
-            }),
+            [0xf7, 0x00, 0xe2, 0],
+            [0xfe, 0x79, 0x00, 0],
+            [0x00, 0xff, 0x00, 0],
+            [0x00, 0x80, 0xfd, 0],
         ]
     );
 }
@@ -534,42 +491,38 @@ fn pulse_and_knight_rider_match_refloat_spatial_frames() {
         ..Default::default()
     };
 
-    let mut pulse = super::FloatOutBoyLedStripFrame::new(strip_first(5));
+    let mut pulse = FloatOutBoyLedStripFrame::new(5);
     pulse.render_bar(
-        bar(super::FloatOutBoyLedAnimationMode::Pulse),
-        Ratio::from_ratio_const(1.0),
+        &bar(super::FloatOutBoyLedAnimationMode::Pulse),
+        Ratio::FULL,
         0.5,
     );
     assert_eq!(
-        core::array::from_fn(|index| { pulse.physical_pixel(index).map(|pixel| pixel.channels) }),
+        core::array::from_fn(|index| rgba(pulse.physical_pixel(index, false))),
         [
-            Some([0x26, 0, 0xd8, 0]),
-            Some([0xbf, 0, 0x3f, 0]),
-            Some([0xbf, 0, 0x3f, 0]),
-            Some([0xbf, 0, 0x3f, 0]),
-            Some([0x26, 0, 0xd8, 0]),
+            [0x26, 0, 0xd8, 0],
+            [0xbf, 0, 0x3f, 0],
+            [0xbf, 0, 0x3f, 0],
+            [0xbf, 0, 0x3f, 0],
+            [0x26, 0, 0xd8, 0],
         ]
     );
 
-    let mut knight_rider = super::FloatOutBoyLedStripFrame::new(strip_first(6));
+    let mut knight_rider = FloatOutBoyLedStripFrame::new(6);
     knight_rider.render_bar(
-        bar(super::FloatOutBoyLedAnimationMode::KnightRider),
-        Ratio::from_ratio_const(1.0),
+        &bar(super::FloatOutBoyLedAnimationMode::KnightRider),
+        Ratio::FULL,
         1.5,
     );
     assert_eq!(
-        core::array::from_fn(|index| {
-            knight_rider
-                .physical_pixel(index)
-                .map(|pixel| pixel.channels)
-        }),
+        core::array::from_fn(|index| rgba(knight_rider.physical_pixel(index, false))),
         [
-            Some([0x3b, 0, 0xc3, 0]),
-            Some([0x90, 0, 0x6e, 0]),
-            Some([0xe5, 0, 0x19, 0]),
-            Some([0x4c, 0, 0xb2, 0]),
-            Some([0x14, 0, 0xea, 0]),
-            Some([0x14, 0, 0xea, 0]),
+            [0x3b, 0, 0xc3, 0],
+            [0x90, 0, 0x6e, 0],
+            [0xe5, 0, 0x19, 0],
+            [0x4c, 0, 0xb2, 0],
+            [0x14, 0, 0xea, 0],
+            [0x14, 0, 0xea, 0],
         ]
     );
 }
@@ -595,7 +548,6 @@ fn all_transition_modes_match_refloat_frames() {
         FloatOutBoyLedColor::Yellow,
         super::FloatOutBoyLedAnimationMode::Fade,
     );
-    let config = strip_first(4);
 
     let cases = [
         (
@@ -635,23 +587,12 @@ fn all_transition_modes_match_refloat_frames() {
     ];
 
     for (transition, progress, seed, expected) in cases {
-        let mut frame = super::FloatOutBoyLedStripFrame::new(config);
-        frame.render_bar(from, Ratio::from_ratio_const(1.0), 0.0);
-        frame.render_transition(
-            transition,
-            progress,
-            seed,
-            from,
-            to,
-            Ratio::from_ratio_const(1.0),
-        );
+        let mut frame = FloatOutBoyLedStripFrame::new(4);
+        let cipher_map = super::build_cipher_map(seed, frame.len());
+        frame.render_bar(&from, from.brightness, 0.0);
+        frame.render_transition(transition, progress, &cipher_map, &from, &to, Ratio::FULL);
         assert_eq!(
-            core::array::from_fn(|index| {
-                frame
-                    .physical_pixel(index)
-                    .map(|pixel| pixel.channels)
-                    .unwrap_or_default()
-            }),
+            core::array::from_fn(|index| rgba(frame.physical_pixel(index, false))),
             expected,
             "{transition:?}"
         );
@@ -660,27 +601,12 @@ fn all_transition_modes_match_refloat_frames() {
 
 #[test]
 fn footpad_and_status_progress_pixels_match_refloat() {
-    let config = strip_first(5);
-    let channels = |frame: &super::FloatOutBoyLedStripFrame| {
-        core::array::from_fn(|index| {
-            frame
-                .physical_pixel(index)
-                .map(|pixel| pixel.channels)
-                .unwrap_or_default()
-        })
-    };
-    let overlay = super::FloatOutBoyLedOverlay {
-        brightness: Ratio::from_ratio_const(1.0),
-        blend: Ratio::from_ratio_const(1.0),
+    let channels = |frame: &FloatOutBoyLedStripFrame| {
+        core::array::from_fn(|index| rgba(frame.physical_pixel(index, false)))
     };
 
-    let mut footpads = super::FloatOutBoyLedStripFrame::new(config);
-    footpads.render_footpads(
-        Ratio::from_ratio_const(1.0),
-        Ratio::from_ratio_const(0.5),
-        false,
-        overlay,
-    );
+    let mut footpads = FloatOutBoyLedStripFrame::new(5);
+    footpads.render_footpads(Ratio::FULL, Ratio::from_ratio_const(0.5), false, 1.0, 1.0);
     assert_eq!(
         channels(&footpads),
         [
@@ -692,13 +618,14 @@ fn footpad_and_status_progress_pixels_match_refloat() {
         ]
     );
 
-    let mut battery = super::FloatOutBoyLedStripFrame::new(config);
+    let mut battery = FloatOutBoyLedStripFrame::new(5);
     battery.render_status_progress(
         Ratio::from_ratio_const(0.45),
-        super::FloatOutBoyStatusProgress::Battery,
-        Ratio::from_ratio_const(0.4),
+        super::COLOR_BATTERY,
+        0,
         false,
-        overlay,
+        1.0,
+        1.0,
     );
     assert_eq!(
         channels(&battery),
@@ -711,13 +638,14 @@ fn footpad_and_status_progress_pixels_match_refloat() {
         ]
     );
 
-    let mut low_battery = super::FloatOutBoyLedStripFrame::new(config);
+    let mut low_battery = FloatOutBoyLedStripFrame::new(5);
     low_battery.render_battery_status(
         Ratio::from_ratio_const(0.1),
         Ratio::ZERO,
         false,
-        super::RenderTimeSeconds::finite_or_zero(0.0),
-        overlay,
+        0.0,
+        1.0,
+        1.0,
     );
     assert_eq!(
         channels(&low_battery),
@@ -730,13 +658,15 @@ fn footpad_and_status_progress_pixels_match_refloat() {
         ]
     );
 
-    let mut duty_reversed = super::FloatOutBoyLedStripFrame::new(config);
+    let mut duty_reversed = FloatOutBoyLedStripFrame::new(5);
+    let red_end_count = super::red_bar_count(5, Ratio::from_ratio_const(0.4));
     duty_reversed.render_status_progress(
         Ratio::from_ratio_const(0.8),
-        super::FloatOutBoyStatusProgress::Duty,
-        Ratio::from_ratio_const(0.4),
+        super::COLOR_DUTY,
+        red_end_count,
         true,
-        overlay,
+        1.0,
+        1.0,
     );
     assert_eq!(
         channels(&duty_reversed),
@@ -752,56 +682,24 @@ fn footpad_and_status_progress_pixels_match_refloat() {
 
 #[test]
 fn current_saturation_progress_pixels_match_refloat() {
-    let config = strip_first(5);
-    let first = |frame: &super::FloatOutBoyLedStripFrame| {
-        frame
-            .physical_pixel(0)
-            .map(|pixel| pixel.channels)
-            .unwrap_or_default()
-    };
-    let overlay = super::FloatOutBoyLedOverlay {
-        brightness: Ratio::from_ratio_const(1.0),
-        blend: Ratio::from_ratio_const(1.0),
-    };
-
-    for (kind, value, expected) in [
-        (
-            super::FloatOutBoyStatusProgress::MotorCurrent,
-            0.4,
-            [0xff, 0x50, 0x90, 0],
-        ),
-        (
-            super::FloatOutBoyStatusProgress::BatteryCurrent,
-            0.2,
-            [0, 0xff, 0x80, 0],
-        ),
+    for (color, value, expected) in [
+        (super::COLOR_MOTOR_CURRENT, 0.4, [0xff, 0x50, 0x90, 0]),
+        (super::COLOR_BATTERY_CURRENT, 0.2, [0, 0xff, 0x80, 0]),
     ] {
-        let mut frame = super::FloatOutBoyLedStripFrame::new(config);
-        frame.render_status_progress(
-            Ratio::from_ratio_const(value),
-            kind,
-            Ratio::from_ratio_const(0.0),
-            false,
-            overlay,
-        );
-        assert_eq!(first(&frame), expected);
+        let mut frame = FloatOutBoyLedStripFrame::new(5);
+        frame.render_status_progress(Ratio::from_ratio_const(value), color, 0, false, 1.0, 1.0);
+        assert_eq!(rgba(frame.physical_pixel(0, false)), expected);
     }
 }
 
 #[test]
 fn disabled_and_confirmation_pixels_match_refloat() {
-    let config = strip_first(5);
-    let channels = |frame: &super::FloatOutBoyLedStripFrame| {
-        core::array::from_fn(|index| {
-            frame
-                .physical_pixel(index)
-                .map(|pixel| pixel.channels)
-                .unwrap_or_default()
-        })
+    let channels = |frame: &FloatOutBoyLedStripFrame| {
+        core::array::from_fn(|index| rgba(frame.physical_pixel(index, false)))
     };
 
-    let mut disabled = super::FloatOutBoyLedStripFrame::new(config);
-    disabled.render_disabled(Ratio::from_ratio_const(1.0), 1.0);
+    let mut disabled = FloatOutBoyLedStripFrame::new(5);
+    disabled.render_disabled(Ratio::FULL, 1.0);
     assert_eq!(
         channels(&disabled),
         [
@@ -813,8 +711,8 @@ fn disabled_and_confirmation_pixels_match_refloat() {
         ]
     );
 
-    let mut confirmation = super::FloatOutBoyLedStripFrame::new(config);
-    confirmation.render_confirmation(Ratio::from_ratio_const(1.0), 0.5);
+    let mut confirmation = FloatOutBoyLedStripFrame::new(5);
+    confirmation.render_confirmation(Ratio::FULL, 0.5);
     assert_eq!(
         channels(&confirmation),
         [
@@ -859,8 +757,8 @@ fn front_rear_bar_selection_matches_refloat_direction_roles() {
             (FloatOutBoyLedColor::Red, FloatOutBoyLedColor::WhiteRgb),
         ),
     ] {
-        let polarity = super::HeadlightPolarity::from_flags(headlights_on, direction_forward);
-        let (front, rear) = super::select_front_rear_bars_ref(&config, polarity);
+        let (front, rear) =
+            super::select_front_rear_bars(&config, headlights_on, direction_forward);
         assert_eq!(
             (front.primary_color, rear.primary_color),
             expected,
@@ -887,72 +785,118 @@ fn front_rear_renderer_composes_headlight_and_direction_transitions() {
         moving: true,
         ..Default::default()
     };
-    let first = |frame: &super::FloatOutBoyLedStripFrame| {
-        frame
-            .physical_pixel(0)
-            .map(|pixel| pixel.channels)
-            .unwrap_or_default()
-    };
+    let first = |frame: &FloatOutBoyLedStripFrame| rgba(frame.physical_pixel(0, false));
 
     let mut renderer = renderer_with_strip_count(config, 3, 3, 3);
     for tick in 1..=10 {
         renderer.update(
-            config,
-            input(crate::FloatOutBoyRunState::Ready, 0.0),
-            f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            &config,
+            Some(input(crate::FloatOutBoyRunState::Ready, 0.0)),
+            secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
-    assert_eq!(first(&renderer.front), [0, 0, 0xff, 0]);
-    assert_eq!(first(&renderer.rear), [0, 0xff, 0, 0]);
+    assert_eq!(first(renderer.front_frame()), [0, 0, 0xff, 0]);
+    assert_eq!(first(renderer.rear_frame()), [0, 0xff, 0, 0]);
 
     renderer.update(
-        config,
-        input(crate::FloatOutBoyRunState::Running, 0.0),
-        11.0 / 30.0,
+        &config,
+        Some(input(crate::FloatOutBoyRunState::Running, 0.0)),
+        secs(11.0 / 30.0),
     );
     for tick in 12..=42 {
         renderer.update(
-            config,
-            input(crate::FloatOutBoyRunState::Running, 0.0),
-            f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            &config,
+            Some(input(crate::FloatOutBoyRunState::Running, 0.0)),
+            secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
-    assert_eq!(first(&renderer.front), [0xff, 0xff, 0xff, 0]);
-    assert_eq!(first(&renderer.rear), [0xff, 0, 0, 0]);
+    assert_eq!(first(renderer.front_frame()), [0xff, 0xff, 0xff, 0]);
+    assert_eq!(first(renderer.rear_frame()), [0xff, 0, 0, 0]);
 
     renderer.update(
-        config,
-        input(crate::FloatOutBoyRunState::Running, -1.0),
-        43.0 / 30.0,
+        &config,
+        Some(input(crate::FloatOutBoyRunState::Running, -1.0)),
+        secs(43.0 / 30.0),
     );
-    assert_eq!(first(&renderer.front), [0xff, 0, 0, 0]);
-    assert_eq!(first(&renderer.rear), [0xff, 0xff, 0xff, 0]);
+    assert_eq!(first(renderer.front_frame()), [0xff, 0, 0, 0]);
+    assert_eq!(first(renderer.rear_frame()), [0xff, 0xff, 0xff, 0]);
 
     let mut cancelled = renderer_with_strip_count(config, 3, 3, 3);
     for tick in 1..=10 {
         cancelled.update(
-            config,
-            input(crate::FloatOutBoyRunState::Ready, 0.0),
-            f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            &config,
+            Some(input(crate::FloatOutBoyRunState::Ready, 0.0)),
+            secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     cancelled.update(
-        config,
-        input(crate::FloatOutBoyRunState::Running, 0.0),
-        11.0 / 30.0,
+        &config,
+        Some(input(crate::FloatOutBoyRunState::Running, 0.0)),
+        secs(11.0 / 30.0),
     );
     cancelled.update(
-        config,
-        input(crate::FloatOutBoyRunState::Running, 0.0),
-        12.0 / 30.0,
+        &config,
+        Some(input(crate::FloatOutBoyRunState::Running, 0.0)),
+        secs(12.0 / 30.0),
     );
     cancelled.update(
-        config,
-        input(crate::FloatOutBoyRunState::Ready, 0.0),
-        13.0 / 30.0,
+        &config,
+        Some(input(crate::FloatOutBoyRunState::Ready, 0.0)),
+        secs(13.0 / 30.0),
     );
-    assert_eq!(first(&cancelled.front), [0, 0, 0xff, 0]);
-    assert_eq!(first(&cancelled.rear), [0, 0xff, 0, 0]);
+    assert_eq!(first(cancelled.front_frame()), [0, 0, 0xff, 0]);
+    assert_eq!(first(cancelled.rear_frame()), [0, 0xff, 0, 0]);
+}
+
+#[test]
+fn cipher_map_is_cached_across_transition_frames_and_cleared_on_completion() {
+    let config = super::FloatOutBoyLedsConfig {
+        on: true,
+        headlights_on: true,
+        headlights_transition: super::FloatOutBoyLedTransition::Cipher,
+        headlights: bar_solid(FloatOutBoyLedColor::WhiteRgb),
+        taillights: bar_solid(FloatOutBoyLedColor::Red),
+        front: bar_solid(FloatOutBoyLedColor::Blue),
+        rear: bar_solid(FloatOutBoyLedColor::Green),
+        ..Default::default()
+    };
+    let input = |run_state| {
+        Some(super::FloatOutBoyLedUpdate {
+            run_state,
+            pitch_degrees: 1.0,
+            moving: true,
+            ..Default::default()
+        })
+    };
+    let mut renderer = renderer_with_strip_count(config, 0, 6, 4);
+    assert_eq!(renderer.cipher_seed, None);
+
+    renderer.update(&config, input(crate::FloatOutBoyRunState::Ready), secs(7.0));
+    renderer.update(
+        &config,
+        input(crate::FloatOutBoyRunState::Running),
+        secs(7.1),
+    );
+    assert_eq!(renderer.cipher_seed, Some(7));
+    let expected_front = super::build_cipher_map(7, 6);
+    let expected_rear = super::build_cipher_map(7, 4);
+    assert_eq!(renderer.front_cipher_map, expected_front);
+    assert_eq!(renderer.rear_cipher_map, expected_rear);
+
+    renderer.update(
+        &config,
+        input(crate::FloatOutBoyRunState::Running),
+        secs(7.4),
+    );
+    assert_eq!(renderer.cipher_seed, Some(7));
+    assert_eq!(renderer.front_cipher_map, expected_front);
+
+    renderer.update(
+        &config,
+        input(crate::FloatOutBoyRunState::Running),
+        secs(8.5),
+    );
+    assert_eq!(renderer.cipher_seed, None);
 }
 
 #[test]
@@ -974,7 +918,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
         ..Default::default()
     };
     let input = |footpad, duty_cycle, motor_current_saturation, battery_current_saturation| {
-        super::FloatOutBoyLedUpdate {
+        Some(super::FloatOutBoyLedUpdate {
             run_state: crate::FloatOutBoyRunState::Running,
             footpad,
             battery_level: 0.45,
@@ -983,24 +927,18 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
             battery_current_saturation,
             moving: true,
             ..Default::default()
-        }
+        })
     };
     let channels = |renderer: &super::FloatOutBoyLedRenderer| {
-        core::array::from_fn(|index| {
-            renderer
-                .status
-                .physical_pixel(index)
-                .map(|pixel| pixel.channels)
-                .unwrap_or_default()
-        })
+        core::array::from_fn(|index| rgba(renderer.status_frame().physical_pixel(index, false)))
     };
 
     let mut renderer = renderer_with_strip_count(config, 5, 0, 0);
     for tick in 1..=10 {
         renderer.update(
-            config,
+            &config,
             input(crate::FloatOutBoyFootpadState::None, 0.0, 0.0, 0.0),
-            f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     assert_eq!(
@@ -1016,9 +954,9 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
 
     for tick in 11..=17 {
         renderer.update(
-            config,
+            &config,
             input(crate::FloatOutBoyFootpadState::None, 0.9, 0.0, 0.0),
-            f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     assert_eq!(
@@ -1032,11 +970,11 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
         ]
     );
 
-    renderer.force_confirmation(17.0 / 30.0);
+    renderer.force_confirmation(secs(17.0 / 30.0));
     renderer.update(
-        config,
+        &config,
         input(crate::FloatOutBoyFootpadState::Both, 0.0, 0.0, 0.0),
-        17.0 / 30.0 + 0.4,
+        secs(17.0 / 30.0 + 0.4),
     );
     assert_eq!(
         channels(&renderer),
@@ -1052,9 +990,9 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
     let mut motor_current = renderer_with_strip_count(config, 5, 0, 0);
     for tick in 1..=10 {
         motor_current.update(
-            config,
+            &config,
             input(crate::FloatOutBoyFootpadState::None, 0.7, 1.0, 0.9),
-            1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     assert_eq!(
@@ -1071,9 +1009,9 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
     let mut battery_current = renderer_with_strip_count(config, 5, 0, 0);
     for tick in 1..=10 {
         battery_current.update(
-            config,
+            &config,
             input(crate::FloatOutBoyFootpadState::None, 0.7, 0.9, 1.0),
-            2.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(2.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     assert_eq!(
@@ -1111,37 +1049,33 @@ fn composed_status_idle_and_sensor_fade_follow_source_order() {
         ..Default::default()
     };
     let pixel = |renderer: &super::FloatOutBoyLedRenderer| {
-        renderer
-            .status
-            .physical_pixel(0)
-            .map(|pixel| pixel.channels)
-            .unwrap_or_default()
+        rgba(renderer.status_frame().physical_pixel(0, false))
     };
     let mut renderer = renderer_with_strip_count(config, 2, 0, 0);
 
-    renderer.update(config, frame, 1.0);
+    renderer.update(&config, Some(frame), secs(1.0));
     assert_eq!(pixel(&renderer), [1, 1, 1, 0]);
 
     for tick in 1..=40 {
         renderer.update(
-            config,
-            frame,
-            1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            &config,
+            Some(frame),
+            secs(1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     assert_eq!(pixel(&renderer), [0, 0, 0x80, 0]);
 
-    let with_footpad = |footpad| super::FloatOutBoyLedUpdate { footpad, ..frame };
+    let with_footpad = |footpad| Some(super::FloatOutBoyLedUpdate { footpad, ..frame });
     for tick in 41..=43 {
         renderer.update(
-            config,
+            &config,
             with_footpad(crate::FloatOutBoyFootpadState::Left),
-            1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     assert_eq!(pixel(&renderer), [0, 0x3a, 0x4d, 0]);
 
-    renderer.update(config, frame, 1.0 + 44.0 / 30.0);
+    renderer.update(&config, Some(frame), secs(1.0 + 44.0 / 30.0));
     assert_eq!(pixel(&renderer), [0x1c, 0x3b, 0x45, 0]);
 }
 
@@ -1160,51 +1094,48 @@ fn lifted_status_blends_onto_front_then_idles_and_restores_bars() {
         status_idle: bar_solid(FloatOutBoyLedColor::Green),
         ..Default::default()
     };
-    let frame = |pitch_degrees| super::FloatOutBoyLedUpdate {
-        run_state: crate::FloatOutBoyRunState::Ready,
-        pitch_degrees,
-        battery_level: 1.0,
-        ..Default::default()
+    let frame = |pitch_degrees| {
+        Some(super::FloatOutBoyLedUpdate {
+            run_state: crate::FloatOutBoyRunState::Ready,
+            pitch_degrees,
+            battery_level: 1.0,
+            ..Default::default()
+        })
     };
-    let pixel = |strip: &super::FloatOutBoyLedStripFrame| {
-        strip
-            .physical_pixel(0)
-            .map(|pixel| pixel.channels)
-            .unwrap_or_default()
-    };
+    let pixel = |strip: &FloatOutBoyLedStripFrame| rgba(strip.physical_pixel(0, false));
     let mut renderer = renderer_with_strip_count(config, 0, 2, 2);
 
     for tick in 1..=10 {
         renderer.update(
-            config,
+            &config,
             frame(61.0),
-            f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
-    assert_eq!(pixel(&renderer.front), [0x90, 0x90, 0x90, 0]);
-    assert_eq!(pixel(&renderer.rear), [0, 0, 0, 0]);
+    assert_eq!(pixel(renderer.front_frame()), [0x90, 0x90, 0x90, 0]);
+    assert_eq!(pixel(renderer.rear_frame()), [0, 0, 0, 0]);
 
     let idle_boundary = 1.0 / 30.0 + 3.0;
-    renderer.update(config, frame(61.0), idle_boundary);
-    assert_eq!(pixel(&renderer.front), [0x90, 0x90, 0x90, 0]);
+    renderer.update(&config, frame(61.0), secs(idle_boundary));
+    assert_eq!(pixel(renderer.front_frame()), [0x90, 0x90, 0x90, 0]);
     for tick in 1..=10 {
         renderer.update(
-            config,
+            &config,
             frame(61.0),
-            idle_boundary + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(idle_boundary + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
-    assert_eq!(pixel(&renderer.front), [0, 0, 0, 0]);
+    assert_eq!(pixel(renderer.front_frame()), [0, 0, 0, 0]);
 
     for tick in 11..=20 {
         renderer.update(
-            config,
+            &config,
             frame(49.0),
-            idle_boundary + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(idle_boundary + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
-    assert_eq!(pixel(&renderer.front), [0, 0, 0xff, 0]);
-    assert_eq!(pixel(&renderer.rear), [0xff, 0, 0, 0]);
+    assert_eq!(pixel(renderer.front_frame()), [0, 0, 0xff, 0]);
+    assert_eq!(pixel(renderer.rear_frame()), [0xff, 0, 0, 0]);
 }
 
 #[test]
@@ -1224,12 +1155,12 @@ fn headlight_transition_uses_elapsed_time_like_refloat() {
         battery_current_saturation: 0.0,
         moving: true,
     };
-    let mut dynamics = super::FloatOutBoyLedDynamics::new(0.0);
+    let mut renderer = renderer_with_strip_count(config, 0, 0, 0);
 
-    dynamics.update(config, running, 10.0);
-    dynamics.update(config, running, 10.25);
+    renderer.update(&config, Some(running), secs(10.0));
+    renderer.update(&config, Some(running), secs(10.25));
 
-    assert_eq!(dynamics.headlights(), (-0.5, false, true));
+    assert_eq!(headlights_snapshot(&renderer), (-0.5, false, true));
 }
 
 #[test]
@@ -1251,25 +1182,25 @@ fn fully_faded_leds_freeze_hidden_transitions_like_refloat() {
         battery_current_saturation: 0.0,
         moving: true,
     };
-    let mut dynamics = super::FloatOutBoyLedDynamics::new(0.0);
+    let mut renderer = renderer_with_strip_count(config, 0, 0, 0);
 
-    dynamics.update(config, running, 1.0);
-    dynamics.update(off, running, 1.01);
-    let faded_out = dynamics.headlights();
+    renderer.update(&config, Some(running), secs(1.0));
+    renderer.update(&off, Some(running), secs(1.01));
+    let faded_out = headlights_snapshot(&renderer);
     assert!(faded_out.0 > -1.0);
-    dynamics.update(off, running, 2.0);
+    renderer.update(&off, Some(running), secs(2.0));
 
-    assert_eq!(dynamics.headlights(), faded_out);
+    assert_eq!(headlights_snapshot(&renderer), faded_out);
 
-    let hardware = crate::leds::FloatOutBoyHardwareLedsConfig {
-        mode: crate::leds::FloatOutBoyLedMode::Internal,
-        ..Default::default()
-    };
-    let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, off, 0.0);
+    let mut hidden = renderer_with_strip_count(off, 0, 0, 0);
+    assert!(!hidden.needs_frame(&off));
+    assert!(!hidden.update(&off, None, secs(2.0)));
     for run_state in [crate::FloatOutBoyRunState::Startup, running.run_state] {
-        assert!(!renderer.update_with(&off, run_state, 2.0, || panic!(
-            "hidden frame sampled telemetry"
-        )));
+        let input = super::FloatOutBoyLedUpdate {
+            run_state,
+            ..running
+        };
+        assert!(!hidden.update(&off, Some(input), secs(2.0)));
     }
 }
 
@@ -1283,7 +1214,7 @@ fn disabled_front_stays_dark_while_lifted_like_refloat() {
         ..Default::default()
     };
     let frame = |run_state| {
-        ride_only(super::FloatOutBoyLedUpdate {
+        Some(ride_only(super::FloatOutBoyLedUpdate {
             run_state,
             mode: crate::FloatOutBoyMode::Normal,
             travel_direction: super::FloatOutBoyLedTravelDirection::Normal,
@@ -1295,30 +1226,30 @@ fn disabled_front_stays_dark_while_lifted_like_refloat() {
             motor_current_saturation: 0.0,
             battery_current_saturation: 0.0,
             moving: true,
-        })
+        }))
     };
     let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
     for tick in 1..=12 {
         renderer.update(
-            config,
+            &config,
             frame(crate::FloatOutBoyRunState::Ready),
-            f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0,
+            secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     renderer.update(
-        config,
+        &config,
         frame(crate::FloatOutBoyRunState::Disabled),
-        13.0 / 30.0,
+        secs(13.0 / 30.0),
     );
     renderer.update(
-        config,
+        &config,
         frame(crate::FloatOutBoyRunState::Disabled),
-        14.0 / 30.0,
+        secs(14.0 / 30.0),
     );
 
     assert_eq!(
-        renderer.front.physical_pixel(0).map(|pixel| pixel.channels),
-        Some([0; 4])
+        rgba(renderer.front_frame().physical_pixel(0, false)),
+        [0; 4]
     );
 }
 
@@ -1330,7 +1261,7 @@ fn first_ready_resets_animation_and_idle_epochs_like_refloat() {
         ..Default::default()
     };
     let frame = |run_state| {
-        ride_only(super::FloatOutBoyLedUpdate {
+        Some(ride_only(super::FloatOutBoyLedUpdate {
             run_state,
             mode: crate::FloatOutBoyMode::Normal,
             travel_direction: super::FloatOutBoyLedTravelDirection::Normal,
@@ -1342,18 +1273,26 @@ fn first_ready_resets_animation_and_idle_epochs_like_refloat() {
             motor_current_saturation: 0.0,
             battery_current_saturation: 0.0,
             moving: true,
-        })
+        }))
     };
     let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
 
-    renderer.update(config, frame(crate::FloatOutBoyRunState::Startup), 100.0);
-    renderer.update(config, frame(crate::FloatOutBoyRunState::Ready), 100.25);
+    renderer.update(
+        &config,
+        frame(crate::FloatOutBoyRunState::Startup),
+        secs(100.0),
+    );
+    renderer.update(
+        &config,
+        frame(crate::FloatOutBoyRunState::Ready),
+        secs(100.25),
+    );
 
     assert_eq!(
         (
-            renderer.animation_start.as_seconds(),
-            renderer.status_dynamics.idle_time.as_seconds(),
-            renderer.status_dynamics.idle_blend.as_ratio(),
+            renderer.anim_start,
+            renderer.idle_time,
+            renderer.idle_blend.as_ratio(),
         ),
         (100.25, 100.25, 0.0)
     );
@@ -1370,8 +1309,8 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         ($state:expr, $config:expr, $run:expr, $mode:expr, $travel:expr, $footpad:expr, $pitch:expr, $distance:expr $(,)?) => {{
             current_time += 1.0 / 30.0;
             $state.update(
-                $config,
-                super::FloatOutBoyLedUpdate {
+                &$config,
+                Some(super::FloatOutBoyLedUpdate {
                     run_state: $run,
                     mode: $mode,
                     travel_direction: $travel,
@@ -1383,8 +1322,8 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
                     motor_current_saturation: 0.0,
                     battery_current_saturation: 0.0,
                     moving: true,
-                },
-                current_time,
+                }),
+                secs(current_time),
             )
         }};
     }
@@ -1404,13 +1343,13 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         status_idle: bar,
         ..Default::default()
     };
-    let mut dynamics = super::FloatOutBoyLedDynamics::new(0.0);
+    let mut renderer = renderer_with_strip_count(config, 0, 0, 0);
 
     let normal = super::FloatOutBoyLedTravelDirection::Normal;
     let reversed = super::FloatOutBoyLedTravelDirection::Reversed;
 
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Startup,
         crate::FloatOutBoyMode::Normal,
@@ -1419,11 +1358,11 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         70.0,
         0.0,
     );
-    assert_f32_eq!(dynamics.on_off_fade().as_ratio(), 0.0);
-    assert!(!dynamics.is_board_upright());
+    assert_f32_eq!(renderer.on_off_fade.as_ratio(), 0.0);
+    assert!(!renderer.board_is_upright);
 
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Ready,
         crate::FloatOutBoyMode::Normal,
@@ -1432,12 +1371,12 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         61.0,
         0.0,
     );
-    assert_f32_eq!(dynamics.on_off_fade().as_ratio(), 0.1);
-    assert_f32_eq!(dynamics.sensor_fades().0.as_ratio(), 1.0 / 3.0);
-    assert!(dynamics.is_board_upright());
+    assert_f32_eq!(renderer.on_off_fade.as_ratio(), 0.1);
+    assert_f32_eq!(renderer.left_sensor.as_ratio(), 1.0 / 3.0);
+    assert!(renderer.board_is_upright);
 
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Ready,
         crate::FloatOutBoyMode::Normal,
@@ -1446,9 +1385,9 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         50.0,
         0.0,
     );
-    assert!(dynamics.is_board_upright());
+    assert!(renderer.board_is_upright);
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Ready,
         crate::FloatOutBoyMode::Normal,
@@ -1457,10 +1396,10 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         49.0,
         0.0,
     );
-    assert!(!dynamics.is_board_upright());
+    assert!(!renderer.board_is_upright);
 
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Running,
         crate::FloatOutBoyMode::Normal,
@@ -1469,12 +1408,15 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         -1.0,
         0.0,
     );
-    assert_eq!(dynamics.direction(), (-1.0, false));
-    assert_f32_eq!(dynamics.sensor_fades().0.as_ratio(), 0.0);
-    assert_eq!(dynamics.headlights(), (-1.0, false, true));
+    assert_eq!(
+        (renderer.direction_split, renderer.direction_forward),
+        (-1.0, false)
+    );
+    assert_f32_eq!(renderer.left_sensor.as_ratio(), 0.0);
+    assert_eq!(headlights_snapshot(&renderer), (-1.0, false, true));
 
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Running,
         crate::FloatOutBoyMode::Normal,
@@ -1483,9 +1425,9 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         -1.0,
         0.0,
     );
-    assert!(dynamics.headlights().0 > -1.0);
+    assert!(headlights_snapshot(&renderer).0 > -1.0);
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Ready,
         crate::FloatOutBoyMode::Normal,
@@ -1494,10 +1436,10 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         -1.0,
         0.0,
     );
-    assert_eq!(dynamics.headlights(), (-1.0, false, false));
+    assert_eq!(headlights_snapshot(&renderer), (-1.0, false, false));
 
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Running,
         crate::FloatOutBoyMode::Normal,
@@ -1508,7 +1450,7 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
     );
     for _ in 0..31 {
         update!(
-            dynamics,
+            renderer,
             config,
             crate::FloatOutBoyRunState::Running,
             crate::FloatOutBoyMode::Normal,
@@ -1518,10 +1460,10 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
             0.0,
         );
     }
-    assert_eq!(dynamics.headlights(), (1.0, true, false));
+    assert_eq!(headlights_snapshot(&renderer), (1.0, true, false));
 
     update!(
-        dynamics,
+        renderer,
         config,
         crate::FloatOutBoyRunState::Running,
         crate::FloatOutBoyMode::Normal,
@@ -1530,7 +1472,10 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         -1.0,
         1.0,
     );
-    assert_eq!(dynamics.direction(), (-1.0, false));
+    assert_eq!(
+        (renderer.direction_split, renderer.direction_forward),
+        (-1.0, false)
+    );
 
     let mut showing_config = super::FloatOutBoyLedsConfig {
         on: true,
@@ -1543,9 +1488,9 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         ..Default::default()
     };
     showing_config.status.show_sensors_while_running = true;
-    let mut showing_dynamics = super::FloatOutBoyLedDynamics::new(0.0);
+    let mut showing = renderer_with_strip_count(showing_config, 0, 0, 0);
     update!(
-        showing_dynamics,
+        showing,
         showing_config,
         crate::FloatOutBoyRunState::Running,
         crate::FloatOutBoyMode::Normal,
@@ -1555,8 +1500,8 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         0.0,
     );
     assert_eq!(
-        showing_dynamics.sensor_fades(),
-        (Ratio::from_ratio_const(0.0), Ratio::from_ratio_const(0.0))
+        (showing.left_sensor, showing.right_sensor),
+        (Ratio::ZERO, Ratio::ZERO)
     );
 }
 
@@ -1565,8 +1510,8 @@ fn ready_to_running_headlights_off_uses_accumulated_travel_and_reversed_polarity
     let mut config = white_led_config(0);
     config.headlights_on = false;
 
-    let frame =
-        |run_state, travel_direction, pitch_degrees, distance| super::FloatOutBoyLedUpdate {
+    let frame = |run_state, travel_direction, pitch_degrees, distance| {
+        Some(super::FloatOutBoyLedUpdate {
             run_state,
             mode: crate::FloatOutBoyMode::Normal,
             travel_direction,
@@ -1578,69 +1523,64 @@ fn ready_to_running_headlights_off_uses_accumulated_travel_and_reversed_polarity
             motor_current_saturation: 0.0,
             battery_current_saturation: 0.0,
             moving: true,
-        };
+        })
+    };
 
     // Distance accumulated while Ready stays relative to `split_distance` once Running starts
     // with headlights off (no headlight transition resets `split_distance`).
-    let mut upright = super::FloatOutBoyLedDynamics::new(0.0);
+    let mut upright = renderer_with_strip_count(config, 0, 0, 0);
     upright.update(
-        config,
+        &config,
         frame(
             crate::FloatOutBoyRunState::Ready,
             super::FloatOutBoyLedTravelDirection::Normal,
             -1.0,
             0.75,
         ),
-        1.0,
+        secs(1.0),
     );
     upright.update(
-        config,
+        &config,
         frame(
             crate::FloatOutBoyRunState::Running,
             super::FloatOutBoyLedTravelDirection::Normal,
             -1.0,
             0.75,
         ),
-        2.0,
+        secs(2.0),
     );
     // Initial pitch < 0 seeds direction_split = -1.0; +0.75 m delta adds +1.5 -> +0.5.
-    assert_f32_eq!(upright.direction().0, 0.5);
+    assert_f32_eq!(upright.direction_split, 0.5);
 
     // Flipping polarity while deferred in Ready negates the accumulated distance on entry.
-    let mut flipped = super::FloatOutBoyLedDynamics::new(0.0);
+    let mut flipped = renderer_with_strip_count(config, 0, 0, 0);
     flipped.update(
-        config,
+        &config,
         frame(
             crate::FloatOutBoyRunState::Ready,
             super::FloatOutBoyLedTravelDirection::Normal,
             1.0,
             0.75,
         ),
-        1.0,
+        secs(1.0),
     );
     flipped.update(
-        config,
+        &config,
         frame(
             crate::FloatOutBoyRunState::Running,
             super::FloatOutBoyLedTravelDirection::Reversed,
             1.0,
             0.75,
         ),
-        2.0,
+        secs(2.0),
     );
     // Initial pitch > 0 seeds direction_split = +1.0; reversed +0.75 m subtracts 1.5 -> -0.5.
-    assert_f32_eq!(flipped.direction().0, -0.5);
+    assert_f32_eq!(flipped.direction_split, -0.5);
 }
 
 #[test]
 fn knight_rider_keeps_pixels_behind_tail_at_backlight_across_strip_lengths() {
     for count in [6_u8, 10, 16, 24] {
-        let strip_config = super::FloatOutBoyLedStripConfig {
-            order: super::FloatOutBoyLedStripOrder::First,
-            count,
-            color_order: super::FloatOutBoyLedColorOrder::Rgb,
-            reverse: false,
-        };
         let bar = super::FloatOutBoyLedBarConfig {
             brightness: Ratio::FULL,
             primary_color: super::FloatOutBoyLedColor::Red,
@@ -1648,24 +1588,24 @@ fn knight_rider_keeps_pixels_behind_tail_at_backlight_across_strip_lengths() {
             animation_mode: super::FloatOutBoyLedAnimationMode::KnightRider,
             animation_speed: 1.0,
         };
-        let mut frame = super::FloatOutBoyLedStripFrame::new(strip_config);
+        let mut frame = FloatOutBoyLedStripFrame::new(count);
         // At t = 2.0 s, time * 0.7 = 1.4, x1 is near the far right and pixels at index 0 are behind the tail.
-        frame.render_bar(bar, Ratio::FULL, 2.0);
+        frame.render_bar(&bar, Ratio::FULL, 2.0);
         let tail = f32::from((count / 3).saturating_add(1));
         let len_f = f32::from(count);
         let t = 2.0 * 0.7;
         let x1 = len_f * vescpkg_rs_units::math::fmod(t, 2.0) - 0.5 * len_f - 1.0;
         let x2 = 1.5 * len_f - len_f * vescpkg_rs_units::math::fmod(t - 1.0, 2.0);
-        for (i, px) in frame.pixels[..usize::from(count)].iter().enumerate() {
+        for (i, &px) in frame.pixels().iter().enumerate() {
             let idx = f32::from(u8::try_from(i).unwrap_or_default());
             let d1 = x1 - idx;
             let d2 = idx - x2;
             if d1 > tail && d2 > tail {
+                let red = rgba(px)[0];
                 // Behind both tails: must be backlight (~0.08 * 255 = 20), never saturated 255.
                 assert!(
-                    px.channels[0] <= 25,
-                    "count={count} pixel={i} behind tail saturated to red={}",
-                    px.channels[0]
+                    red <= 25,
+                    "count={count} pixel={i} behind tail saturated to red={red}"
                 );
             }
         }
@@ -1674,12 +1614,6 @@ fn knight_rider_keeps_pixels_behind_tail_at_backlight_across_strip_lengths() {
 
 #[test]
 fn rainbow_cycle_keeps_advancing_past_25_5_seconds_and_rainbow_roll_wraps_hues() {
-    let strip_config = super::FloatOutBoyLedStripConfig {
-        order: super::FloatOutBoyLedStripOrder::First,
-        count: 8,
-        color_order: super::FloatOutBoyLedColorOrder::Rgb,
-        reverse: false,
-    };
     let cycle_bar = super::FloatOutBoyLedBarConfig {
         brightness: Ratio::FULL,
         primary_color: super::FloatOutBoyLedColor::Red,
@@ -1687,62 +1621,47 @@ fn rainbow_cycle_keeps_advancing_past_25_5_seconds_and_rainbow_roll_wraps_hues()
         animation_mode: super::FloatOutBoyLedAnimationMode::RainbowCycle,
         animation_speed: 1.0,
     };
-    let mut at_25_5 = super::FloatOutBoyLedStripFrame::new(strip_config);
-    at_25_5.render_bar(cycle_bar, Ratio::FULL, 25.55);
-    let mut at_25_8 = super::FloatOutBoyLedStripFrame::new(strip_config);
-    at_25_8.render_bar(cycle_bar, Ratio::FULL, 25.85);
-    assert_ne!(at_25_5.pixels[0], at_25_8.pixels[0]);
+    let mut at_25_5 = FloatOutBoyLedStripFrame::new(8);
+    at_25_5.render_bar(&cycle_bar, Ratio::FULL, 25.55);
+    let mut at_25_8 = FloatOutBoyLedStripFrame::new(8);
+    at_25_8.render_bar(&cycle_bar, Ratio::FULL, 25.85);
+    assert_ne!(at_25_5.pixels()[0], at_25_8.pixels()[0]);
 
     let roll_bar = super::FloatOutBoyLedBarConfig {
         animation_mode: super::FloatOutBoyLedAnimationMode::RainbowRoll,
         ..cycle_bar
     };
-    let mut rolled = super::FloatOutBoyLedStripFrame::new(strip_config);
-    rolled.render_bar(roll_bar, Ratio::FULL, 0.5);
+    let mut rolled = FloatOutBoyLedStripFrame::new(8);
+    rolled.render_bar(&roll_bar, Ratio::FULL, 0.5);
     // Pixels past halfway wrap modulo 256 instead of saturating to identical hue 255.
-    assert_ne!(rolled.pixels[5], rolled.pixels[7]);
+    assert_ne!(rolled.pixels()[5], rolled.pixels()[7]);
 }
 
 #[test]
 fn battery_status_colors_low_bar_red_up_to_configured_red_bar_percentage() {
-    let config = super::FloatOutBoyLedStripConfig {
-        order: super::FloatOutBoyLedStripOrder::First,
-        count: 10,
-        color_order: super::FloatOutBoyLedColorOrder::Rgb,
-        reverse: false,
-    };
-    let overlay = super::FloatOutBoyLedOverlay {
-        brightness: Ratio::FULL,
-        blend: Ratio::FULL,
-    };
-
-    let mut low = super::FloatOutBoyLedStripFrame::new(config);
-    // 20% battery on 10 LEDs -> ceil(2.0) = 2 <= red_count(2) -> RED_BAR_COLOR (0xff, 0x38, 0x28).
+    let mut low = FloatOutBoyLedStripFrame::new(10);
+    // 20% battery on 10 LEDs -> ceil(2.0) = 2 <= red_count(2) -> COLOR_RED_BAR (0xff, 0x38, 0x28).
     low.render_battery_status(
         Ratio::from_ratio_const(0.20),
         Ratio::from_ratio_const(0.20),
         false,
-        super::RenderTimeSeconds::finite_or_zero(0.0),
-        overlay,
+        0.0,
+        1.0,
+        1.0,
     );
-    assert_eq!(
-        low.pixels[0],
-        super::FloatOutBoyLedPixel::rgb(0xff, 0x38, 0x28)
-    );
+    assert_eq!(low.pixels()[0], super::COLOR_RED_BAR);
 
-    let mut normal = super::FloatOutBoyLedStripFrame::new(config);
+    let mut normal = FloatOutBoyLedStripFrame::new(10);
     // 30% battery on 10 LEDs -> ceil(3.0) = 3 > red_count(2) -> grey battery color (0x90, 0x90, 0x90).
     normal.render_battery_status(
         Ratio::from_ratio_const(0.30),
         Ratio::from_ratio_const(0.20),
         false,
-        super::RenderTimeSeconds::finite_or_zero(0.0),
-        overlay,
+        0.0,
+        1.0,
+        1.0,
     );
-    assert_eq!(
-        normal.pixels[0],
-        super::FloatOutBoyLedPixel::rgb(0x90, 0x90, 0x90)
-    );
+    assert_eq!(normal.pixels()[0], super::COLOR_BATTERY);
 }
 
 #[test]
@@ -1769,34 +1688,36 @@ fn headlights_midflight_cancel_and_paused_direction_transition_keep_blended_fram
     };
 
     let mut renderer = super::FloatOutBoyLedRenderer::new(hardware, config, 0.0);
-    let make_input = |run_state, distance| super::FloatOutBoyLedUpdate {
-        run_state,
-        pitch_degrees: 1.0,
-        distance,
-        battery_level: 0.8,
-        ..Default::default()
+    let make_input = |run_state, distance| {
+        Some(super::FloatOutBoyLedUpdate {
+            run_state,
+            pitch_degrees: 1.0,
+            distance,
+            battery_level: 0.8,
+            ..Default::default()
+        })
     };
 
     // Ramp on_off_fade to full in Ready.
     for tick in 1_u8..=25 {
         renderer.update(
-            config,
+            &config,
             make_input(crate::FloatOutBoyRunState::Ready, 0.0),
-            f32::from(tick) * 0.03,
+            secs(f32::from(tick) * 0.03),
         );
     }
     // Start headlights transition on in Running at t=1.0, advance halfway to t=1.5.
     renderer.update(
-        config,
+        &config,
         make_input(crate::FloatOutBoyRunState::Running, 0.0),
-        1.0,
+        secs(1.0),
     );
     renderer.update(
-        config,
+        &config,
         make_input(crate::FloatOutBoyRunState::Running, 0.0),
-        1.5,
+        secs(1.5),
     );
-    let halfway_red = renderer.front.pixels[0].channels[0];
+    let halfway_red = rgba(renderer.front_frame().pixels()[0])[0];
     assert!(
         halfway_red > 50,
         "expected blended white/blue, got {halfway_red}"
@@ -1804,11 +1725,11 @@ fn headlights_midflight_cancel_and_paused_direction_transition_keep_blended_fram
 
     // Cancel mid-flight (drop back to Ready at t=1.6): split retreats smoothly, still blended.
     renderer.update(
-        config,
+        &config,
         make_input(crate::FloatOutBoyRunState::Ready, 0.0),
-        1.6,
+        secs(1.6),
     );
-    let retreating_red = renderer.front.pixels[0].channels[0];
+    let retreating_red = rgba(renderer.front_frame().pixels()[0])[0];
     assert!(
         retreating_red > 20 && retreating_red < halfway_red,
         "mid-flight cancel should smoothly reverse (halfway={halfway_red}, retreating={retreating_red})"
@@ -1817,28 +1738,29 @@ fn headlights_midflight_cancel_and_paused_direction_transition_keep_blended_fram
     // Complete headlights transition on, then move backward 0.5 m to reach direction split 0.0,
     // then stop moving: paused frame must stay blended between white and red!
     renderer.update(
-        config,
+        &config,
         make_input(crate::FloatOutBoyRunState::Running, 0.0),
-        3.0,
+        secs(3.0),
     );
     renderer.update(
-        config,
+        &config,
         make_input(crate::FloatOutBoyRunState::Running, 0.0),
-        4.5,
+        secs(4.5),
     );
     renderer.update(
-        config,
+        &config,
         make_input(crate::FloatOutBoyRunState::Running, -0.5),
-        4.6,
+        secs(4.6),
     );
-    let mid_dir_pixel = renderer.front.pixels[0];
+    let mid_dir_pixel = renderer.front_frame().pixels()[0];
     renderer.update(
-        config,
+        &config,
         make_input(crate::FloatOutBoyRunState::Running, -0.5),
-        4.7,
+        secs(4.7),
     );
     assert_eq!(
-        renderer.front.pixels[0], mid_dir_pixel,
+        renderer.front_frame().pixels()[0],
+        mid_dir_pixel,
         "paused mid-split direction transition must stay blended instead of snapping"
     );
 }
@@ -1848,7 +1770,7 @@ mod proptests {
     use proptest::prelude::{
         Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
     };
-    use vescpkg_rs::Ratio;
+    use vescpkg_rs::{Ratio, VescSeconds};
 
     use super::super::{
         FloatOutBoyHardwareLedsConfig, FloatOutBoyLedAnimationMode, FloatOutBoyLedBarConfig,
@@ -1857,7 +1779,7 @@ mod proptests {
         FloatOutBoyLedStripFrame, FloatOutBoyLedStripOrder, FloatOutBoyLedTransition,
         FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
         FloatOutBoyLiftedLedsConfig, FloatOutBoyStatusBarConfig, MAX_LED_STRIP_PIXELS,
-        MAX_LED_STRIP_PIXELS_U8, map_strip_index,
+        MAX_LED_STRIP_PIXELS_U8, build_cipher_map, map_strip_index,
     };
 
     fn arb_led_mode() -> impl Strategy<Value = FloatOutBoyLedMode> {
@@ -2094,28 +2016,31 @@ mod proptests {
                 "map_strip_index must be an involution"
             );
 
-            let mut frame = FloatOutBoyLedStripFrame::new(strip_cfg);
+            let mut frame = FloatOutBoyLedStripFrame::new(strip_cfg.count);
             let clamped = usize::from(strip_cfg.count.min(MAX_LED_STRIP_PIXELS_U8));
             prop_assert_eq!(
-                usize::from(frame.pixel_count()),
+                frame.len(),
                 clamped,
-                "pixel_count must clamp raw strip count to MAX_LED_STRIP_PIXELS"
+                "len must clamp raw strip count to MAX_LED_STRIP_PIXELS"
             );
             prop_assert!(
-                usize::from(frame.pixel_count()) <= MAX_LED_STRIP_PIXELS,
+                frame.len() <= MAX_LED_STRIP_PIXELS,
                 "strip pixel count exceeded MAX_LED_STRIP_PIXELS"
             );
             prop_assert!(
                 frame.pixels_mut().len() <= MAX_LED_STRIP_PIXELS,
                 "mutable pixel slice exceeded MAX_LED_STRIP_PIXELS"
             );
-            prop_assert!(
-                frame.physical_pixel(clamped).is_none(),
-                "physical_pixel at effective end {clamped} must be None"
+            prop_assert_eq!(
+                frame.physical_pixel(clamped, reverse),
+                0,
+                "physical_pixel at effective end {} must be 0",
+                clamped
             );
-            prop_assert!(
-                frame.physical_pixel(MAX_LED_STRIP_PIXELS).is_none(),
-                "physical_pixel at MAX_LED_STRIP_PIXELS must be None"
+            prop_assert_eq!(
+                frame.physical_pixel(MAX_LED_STRIP_PIXELS, reverse),
+                0,
+                "physical_pixel at MAX_LED_STRIP_PIXELS must be 0"
             );
         }
 
@@ -2136,17 +2061,25 @@ mod proptests {
                 first_update.distance,
             );
             if trigger_confirm {
-                renderer.force_confirmation(confirm_time);
+                renderer.force_confirmation(VescSeconds::from_seconds(confirm_time));
             }
-            let _ = renderer.update(config, first_update, first_time);
-            let _ = renderer.update(config, second_update, second_time);
+            let _ = renderer.update(
+                &config,
+                Some(first_update),
+                VescSeconds::from_seconds(first_time),
+            );
+            let _ = renderer.update(
+                &config,
+                Some(second_update),
+                VescSeconds::from_seconds(second_time),
+            );
 
             for (name, frame, strip_cfg) in [
                 ("status", &mut renderer.status, hardware.status),
                 ("front", &mut renderer.front, hardware.front),
                 ("rear", &mut renderer.rear, hardware.rear),
             ] {
-                let len = usize::from(frame.pixel_count());
+                let len = frame.len();
                 prop_assert!(
                     len <= MAX_LED_STRIP_PIXELS,
                     "{name} strip emitted {len} > MAX_LED_STRIP_PIXELS"
@@ -2155,23 +2088,20 @@ mod proptests {
                     frame.pixels_mut().len() <= MAX_LED_STRIP_PIXELS,
                     "{name} pixel buffer exceeded MAX_LED_STRIP_PIXELS"
                 );
-                prop_assert!(
-                    frame.physical_pixel(MAX_LED_STRIP_PIXELS).is_none(),
-                    "{name} strip must not expose pixels beyond MAX_LED_STRIP_PIXELS"
+                prop_assert_eq!(
+                    frame.physical_pixel(MAX_LED_STRIP_PIXELS, strip_cfg.reverse),
+                    0,
+                    "{} strip must not expose pixels beyond MAX_LED_STRIP_PIXELS",
+                    name
                 );
                 for idx in 0..len {
-                    let pixel = frame.physical_pixel(idx);
+                    let pixel = frame.physical_pixel(idx, strip_cfg.reverse);
+                    let (_, channel_len) =
+                        FloatOutBoyLedStripFrame::color_channels(pixel, strip_cfg.color_order);
                     prop_assert!(
-                        pixel.is_some(),
-                        "{name} strip missing pixel {idx} within length {len}"
+                        (3..=4).contains(&channel_len),
+                        "physical channel width must be 3 or 4, got {channel_len}"
                     );
-                    if let Some(px) = pixel {
-                        let (_, channel_len) = px.physical_channels(strip_cfg.color_order);
-                        prop_assert!(
-                            (3..=4).contains(&channel_len),
-                            "physical channel width must be 3 or 4, got {channel_len}"
-                        );
-                    }
                 }
             }
         }
@@ -2187,15 +2117,16 @@ mod proptests {
             time in any::<f32>(),
             progress in any::<f32>(),
         ) {
-            let mut frame = FloatOutBoyLedStripFrame::new(strip_cfg);
+            let mut frame = FloatOutBoyLedStripFrame::new(strip_cfg.count);
             let fade = Ratio::clamped(fade_scalar);
+            let cipher_map = build_cipher_map(seed, frame.len());
 
-            frame.render_bar(from_bar, fade, time);
-            frame.render_transition(transition, progress, seed, from_bar, to_bar, fade);
+            frame.render_bar(&from_bar, fade, time);
+            frame.render_transition(transition, progress, &cipher_map, &from_bar, &to_bar, fade);
             frame.render_disabled(fade, time);
             frame.render_confirmation(fade, progress);
 
-            let len = usize::from(frame.pixel_count());
+            let len = frame.len();
             prop_assert!(
                 len <= MAX_LED_STRIP_PIXELS,
                 "direct strip render emitted {len} > MAX_LED_STRIP_PIXELS"
@@ -2204,9 +2135,10 @@ mod proptests {
                 frame.pixels_mut().len() <= MAX_LED_STRIP_PIXELS,
                 "direct strip buffer exceeded MAX_LED_STRIP_PIXELS"
             );
-            prop_assert!(
-                frame.physical_pixel(MAX_LED_STRIP_PIXELS).is_none(),
-                "direct strip render must return None at MAX_LED_STRIP_PIXELS"
+            prop_assert_eq!(
+                frame.physical_pixel(MAX_LED_STRIP_PIXELS, strip_cfg.reverse),
+                0,
+                "direct strip render must return 0 at MAX_LED_STRIP_PIXELS"
             );
         }
     }

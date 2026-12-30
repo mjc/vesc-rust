@@ -95,6 +95,7 @@ fn charging_times_out_after_five_seconds_and_allows_ready_to_engage() {
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.set_balance_filter_for_test(crate::balance::BalanceFilter::default());
     let packet = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::ChargingState.id(),

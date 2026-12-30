@@ -329,11 +329,9 @@ fn lcm_runs_lock_free_in_app_data_and_syncs_brightness_via_lcm_sync_word() {
 
 #[test]
 fn runtime_flags_pack_and_unpack_every_field() {
-    use super::state::{
-        ControllerInputSource, PublishedRuntimeFlags, RuntimeFlagsSnapshot, RuntimeLedBits,
-        RuntimeLedFlags, RuntimePackageFlags,
-    };
+    use super::state::{ControllerInputSource, RuntimeFlagsSnapshot};
     use crate::protocol::FloatOutBoyMode;
+    use core::sync::atomic::{AtomicU32, Ordering};
 
     for source in [
         ControllerInputSource::Disabled,
@@ -355,27 +353,21 @@ fn runtime_flags_pack_and_unpack_every_field() {
                         let bms = bits & 16 != 0;
                         let enabled = bits & 32 != 0;
                         let headlights = bits & 64 != 0;
-                        let flags = PublishedRuntimeFlags::new();
-                        let mut led_bits = RuntimeLedBits::empty();
-                        led_bits.set(RuntimeLedBits::INTERNAL_CAPABLE, internal);
-                        led_bits.set(RuntimeLedBits::EXTERNAL_ENABLED, external);
-                        led_bits.set(RuntimeLedBits::ENABLED, enabled);
-                        led_bits.set(RuntimeLedBits::HEADLIGHTS_ENABLED, headlights);
-                        flags.store(RuntimeFlagsSnapshot::pack(
-                            source,
-                            mode,
-                            RuntimeLedFlags {
-                                bits: led_bits,
-                                lights_cmd_ack: ack,
-                            },
-                            RuntimePackageFlags {
-                                is_running: running,
-                                startup_configured: configured,
-                                bms_enabled: bms,
-                                mode: ride_mode,
-                            },
-                        ));
-                        let loaded = flags.load();
+                        let flags = AtomicU32::new(0);
+                        let packed = RuntimeFlagsSnapshot::new()
+                            .with_controller_input_source(source)
+                            .with_hardware_led_mode_id(mode)
+                            .with_internal_leds_capable(internal)
+                            .with_external_leds_enabled(external)
+                            .with_lights_enabled(enabled)
+                            .with_headlights_enabled(headlights)
+                            .with_lights_cmd_ack(ack)
+                            .with_running(running)
+                            .with_startup_configured(configured)
+                            .with_bms_enabled(bms)
+                            .with_mode(ride_mode);
+                        flags.store(packed.bits(), Ordering::Release);
+                        let loaded = RuntimeFlagsSnapshot::from_bits(flags.load(Ordering::Acquire));
                         assert_eq!(loaded.controller_input_source(), source);
                         assert_eq!(loaded.hardware_led_mode_id(), mode);
                         assert_eq!(loaded.internal_leds_capable(), internal);

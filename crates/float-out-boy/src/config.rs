@@ -8,8 +8,7 @@ use crate::protocol::FloatOutBoyFootpadAdcMapping;
 use crate::{
     leds::{FloatOutBoyHardwareLedsConfig, FloatOutBoyLedMode},
     leds::{
-        FloatOutBoyLedAnimationMode, FloatOutBoyLedBarConfig, FloatOutBoyLedColor,
-        FloatOutBoyLedPin, FloatOutBoyLedStripConfig, FloatOutBoyLedTransition,
+        FloatOutBoyLedBarConfig, FloatOutBoyLedPin, FloatOutBoyLedStripConfig,
         FloatOutBoyLedsConfig, FloatOutBoyStatusBarConfig,
     },
 };
@@ -237,7 +236,7 @@ impl FloatOutBoyConfigImage {
         self.parse_runtime_settings()
     }
 
-    fn parse_runtime_settings(&self) -> Option<BmsConfig> {
+    pub(crate) fn parse_runtime_settings(&self) -> Option<BmsConfig> {
         let balance = self.balance();
         let haptic = self.haptic();
         ((0.01..=4.0).contains(&balance.atr_filter_time_constant().as_seconds())
@@ -361,11 +360,7 @@ pub(crate) struct FloatOutBoyHapticSchema {
 }
 
 impl FloatOutBoyConfigImage {
-    #[expect(
-        clippy::inline_always,
-        reason = "discard unused decoded fields to fit the ARM app-data callback stack"
-    )]
-    #[inline(always)]
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn led_effects(&self) -> Option<FloatOutBoyLedsConfig> {
         let mut cursor = CustomConfigCursor::new(self.led_effects_bytes(), 0);
         Some(FloatOutBoyLedsConfig {
@@ -394,8 +389,7 @@ impl FloatOutBoyConfigImage {
     }
 
     pub(crate) fn has_valid_led_effects(&self) -> bool {
-        let mut cursor = CustomConfigCursor::new(self.led_effects_bytes(), 0);
-        validate_led_effects_bytes(&mut cursor).is_some()
+        self.led_effects().is_some()
     }
 
     pub(crate) fn led_hardware(&self) -> Option<FloatOutBoyHardwareLedsConfig> {
@@ -438,42 +432,6 @@ fn decode_led_strip(cursor: &mut CustomConfigCursor<'_>) -> Option<FloatOutBoyLe
         color_order: cursor.enum_value()?,
         reverse: led_flag(cursor)?,
     })
-}
-
-fn validate_led_ratio(cursor: &mut CustomConfigCursor<'_>) -> Option<()> {
-    (cursor.be_u16()? <= 10_000).then_some(())
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn validate_led_bar(cursor: &mut CustomConfigCursor<'_>) -> Option<()> {
-    let _ = cursor.enum_value::<FloatOutBoyLedAnimationMode>()?;
-    validate_led_ratio(cursor)?;
-    let _ = cursor.enum_value::<FloatOutBoyLedColor>()?;
-    let _ = cursor.enum_value::<FloatOutBoyLedColor>()?;
-    let _ = cursor.be_u16()?;
-    Some(())
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn validate_led_effects_bytes(cursor: &mut CustomConfigCursor<'_>) -> Option<()> {
-    let _ = led_flag(cursor)?;
-    let _ = led_flag(cursor)?;
-    let _ = cursor.enum_value::<FloatOutBoyLedTransition>()?;
-    let _ = cursor.enum_value::<FloatOutBoyLedTransition>()?;
-    let _ = led_flag(cursor)?;
-    let _ = led_flag(cursor)?;
-    validate_led_bar(cursor)?;
-    validate_led_bar(cursor)?;
-    validate_led_bar(cursor)?;
-    validate_led_bar(cursor)?;
-    validate_led_ratio(cursor)?;
-    validate_led_ratio(cursor)?;
-    let _ = led_flag(cursor)?;
-    validate_led_ratio(cursor)?;
-    validate_led_ratio(cursor)?;
-    let _ = cursor.be_u16()?;
-    validate_led_bar(cursor)?;
-    Some(())
 }
 
 pub(crate) struct FloatOutBoyConfigEditor<'a>(CustomConfigEditor<'a, FLOAT_OUT_BOY_CONFIG_LEN>);

@@ -343,68 +343,46 @@ pub(crate) fn current_custom_config(
     run_in_package(firmware, state, |package| package.get_custom_config(false))
 }
 
+pub(in crate::package) fn dummy_start_tokens() -> super::state::FloatOutBoyStartTokens {
+    super::state::FloatOutBoyStartTokens {
+        main_seed: super::state::MainWorkerSeed {
+            main_state: vescpkg_rs::OwnerCell::<(), super::state::MainStateTag>::new_pair(()).1,
+            tx: super::state::MainPublishPerms {
+                tx: vescpkg_rs::Seqlock::<u32, super::state::MainWriterTag>::new_pair(0).1,
+                rx: vescpkg_rs::SpscQueue::<
+                    u8,
+                    1,
+                    super::callbacks::MainCmdProdTag,
+                    super::state::MainConsumerTag,
+                >::new_parts()
+                .2,
+            },
+        },
+        aux_seed: super::state::AuxWorkerSeed {
+            aux_event_tx: vescpkg_rs::SpscQueue::<
+                u8,
+                1,
+                super::threads::AuxEventProdTag,
+                super::state::MainConsumerTag,
+            >::new_parts()
+            .1,
+        },
+    }
+}
+
 pub(crate) trait TestWorkerSeed: Sized {
     fn dummy_for_test() -> Self;
 }
 
 impl TestWorkerSeed for super::state::MainWorkerSeed {
     fn dummy_for_test() -> Self {
-        Self {
-            main_state: vescpkg_rs::OwnerCell::<(), super::state::MainStateTag>::new_pair(()).1,
-            tx: super::state::MainPublishPerms {
-                main_to_imu_tx:
-                    vescpkg_rs::Seqlock::<u32, super::imu_callback::MainToImuTag>::new_pair(0).1,
-                main_to_imu_cfg_tx:
-                    vescpkg_rs::Seqlock::<u32, super::imu_callback::MainToImuCfgTag>::new_pair(0).1,
-                main_to_imu_events_tx: vescpkg_rs::Seqlock::<
-                    u32,
-                    super::imu_callback::MainToImuEventsTag,
-                >::new_pair(0)
-                .1,
-                ride_telemetry_tx: vescpkg_rs::Seqlock::<
-                    u32,
-                    super::state::packet_response::RideTelemetryTag,
-                >::new_pair(0)
-                .1,
-                active_config_tx:
-                    vescpkg_rs::Seqlock::<u32, super::custom_config::ActiveConfigTag>::new_pair(0).1,
-                alerts_history_tx:
-                    vescpkg_rs::Seqlock::<u32, super::state::alerts::AlertsHistoryTag>::new_pair(0)
-                        .1,
-                main_to_aux_tx: vescpkg_rs::Seqlock::<u32, super::threads::MainToAuxTag>::new_pair(
-                    0,
-                )
-                .1,
-                main_cmd_rx: vescpkg_rs::SpscQueue::<
-                    u8,
-                    1,
-                    super::callbacks::MainCmdProdTag,
-                    super::callbacks::MainCmdConsTag,
-                >::new_parts()
-                .2,
-                aux_event_rx: vescpkg_rs::SpscQueue::<
-                    u8,
-                    1,
-                    super::threads::AuxEventProdTag,
-                    super::threads::AuxEventConsTag,
-                >::new_parts()
-                .2,
-            },
-        }
+        dummy_start_tokens().main_seed
     }
 }
 
 impl TestWorkerSeed for super::state::AuxWorkerSeed {
     fn dummy_for_test() -> Self {
-        Self {
-            aux_event_tx: vescpkg_rs::SpscQueue::<
-                u8,
-                1,
-                super::threads::AuxEventProdTag,
-                super::threads::AuxEventConsTag,
-            >::new_parts()
-            .1,
-        }
+        dummy_start_tokens().aux_seed
     }
 }
 

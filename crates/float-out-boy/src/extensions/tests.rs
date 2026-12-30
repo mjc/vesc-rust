@@ -1,8 +1,4 @@
-use super::{
-    FirmwareVersion, package_extension_descriptors, record_float_out_boy_firmware_version,
-};
-use crate::package::FloatOutBoyPackageState;
-use crate::package::test_support::{FloatOutBoyPackageTestExt, sample_all_data_payloads};
+use super::package_extension_descriptors;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{LispValue, PackageStopDisposition};
 
@@ -45,23 +41,6 @@ fn package_lifecycle_registers_official_float_out_boy_loader_extensions() {
 }
 
 #[test]
-fn ext_set_fw_version_records_three_decoded_components() {
-    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
-
-    // Float Out Boy v1.2.1 stores firmware version only when `argn > 2` at
-    // `third_party/float-out-boy/src/main.c:2306-2310`; shorter calls still return true at
-    // `third_party/float-out-boy/src/main.c:2311`.
-    record_float_out_boy_firmware_version(&mut state, &[6, 5]);
-    assert_eq!(state.recorded_firmware_version(), None);
-
-    record_float_out_boy_firmware_version(&mut state, &[6, 2, 0]);
-    assert_eq!(
-        state.recorded_firmware_version(),
-        Some(FirmwareVersion::new(6, 2, 0))
-    );
-}
-
-#[test]
 fn registered_loader_extensions_dispatch_through_float_out_boy_package() {
     let firmware = FirmwareTest::new();
     let package = firmware
@@ -72,6 +51,13 @@ fn registered_loader_extensions_dispatch_through_float_out_boy_package() {
     assert_eq!(
         package.dispatch_extension(
             "ext-set-fw-version",
+            &[LispValue::from_i32(6), LispValue::from_i32(5)],
+        ),
+        Some(LispValue::true_value())
+    );
+    assert_eq!(
+        package.dispatch_extension(
+            "ext-set-fw-version",
             &[
                 LispValue::from_i32(6),
                 LispValue::from_i32(6),
@@ -79,10 +65,6 @@ fn registered_loader_extensions_dispatch_through_float_out_boy_package() {
             ],
         ),
         Some(LispValue::true_value())
-    );
-    assert_eq!(
-        package.with_state(FloatOutBoyPackageState::recorded_firmware_version),
-        Some(FirmwareVersion::new(6, 6, 0))
     );
     assert_eq!(package.dispatch_extension("ext-unknown", &[]), None);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);

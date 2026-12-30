@@ -973,7 +973,7 @@ fn refloat_ride_modifier_traces() {
             [
                 state.atr_accel_diff(),
                 state.atr.angle.value().as_degrees(),
-                state.atr_transition_boost().factor(),
+                state.atr_transition_boost(),
                 state.brake.value().as_degrees(),
                 state.torque.value().as_degrees(),
                 state.turn.angle.value().as_degrees(),

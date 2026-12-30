@@ -17,15 +17,6 @@ use vescpkg_rs::{
     SystemInstant, VescSeconds, WireByte, WriterPerm,
 };
 
-/// Zero-sized capability tag for the Main -> IMU fast control seqlock.
-pub(in crate::package) struct MainToImuTag;
-
-/// Zero-sized capability tag for the Main -> IMU slow config seqlock.
-pub(in crate::package) struct MainToImuCfgTag;
-
-/// Zero-sized capability tag for the Main -> IMU slow events seqlock.
-pub(in crate::package) struct MainToImuEventsTag;
-
 /// Zero-sized capability tag for the IMU -> Main telemetry seqlock.
 pub(in crate::package) struct ImuToMainTag;
 
@@ -267,119 +258,11 @@ pub(in crate::package) struct ImuToMainTelemetry {
 }
 
 /// Complete control snapshot cached inside [`ImuCore`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(in crate::package) struct MainToImuControl {
-    pub(in crate::package) active_balance_loop_config: LoopConfig,
-    pub(in crate::package) parking_brake_mode: ParkingBrakeMode,
-    pub(in crate::package) brake_current: MotorCurrent,
-    pub(in crate::package) ride_state: FloatOutBoyRideState,
-    pub(in crate::package) setpoint_board: Angle,
-    pub(in crate::package) setpoint_brake_tilt: Angle,
-    pub(in crate::package) electrical_speed: ElectricalSpeed,
-    pub(in crate::package) motor_current: MotorCurrent,
-    pub(in crate::package) vehicle_speed: Speed,
-    pub(in crate::package) smoothed_motor_erpm: Rpm,
-    pub(in crate::package) motor_current_limits: DirectionalCurrentLimits<MotorCurrentLimit>,
-    pub(in crate::package) motor_torque_constant: MotorTorqueConstant,
-    pub(in crate::package) move_target: Option<Speed>,
-    pub(in crate::package) mahony_kp: MahonyPitchGain,
-    pub(in crate::package) mahony_kp_roll: MahonyRollGain,
-    pub(in crate::package) flywheel_offsets: FloatOutBoyFlywheelOffsets,
-    pub(in crate::package) traction_control: bool,
-    pub(in crate::package) balance_reset_epoch: u32,
-    pub(in crate::package) filter_init_epoch: u32,
-    pub(in crate::package) filter_init_orientation: ImuOrientation,
-    pub(in crate::package) tone_seq: u32,
-    pub(in crate::package) tone_cmd: ImuToneCommand,
-    pub(in crate::package) imu_rate_epoch: u32,
-    pub(in crate::package) imu_rate_update: ImuRateUpdate,
-    pub(in crate::package) configured_imu_rate: SampleRate,
-    pub(in crate::package) imu_rate_now: SystemInstant,
-    pub(in crate::package) imu_check_epoch: u32,
-    pub(in crate::package) imu_check_state: ImuCheckState,
-    pub(in crate::package) imu_check_now: SystemInstant,
-}
-
-impl Default for MainToImuControl {
-    fn default() -> Self {
-        let fast = MainToImuFast::default();
-        let cfg = MainToImuConfigPayload::default();
-        let events = MainToImuEventsPayload::default();
-        Self {
-            active_balance_loop_config: cfg.active_balance_loop_config,
-            parking_brake_mode: fast.parking_brake_mode,
-            brake_current: fast.brake_current,
-            ride_state: fast.ride_state,
-            setpoint_board: fast.setpoint_board,
-            setpoint_brake_tilt: fast.setpoint_brake_tilt,
-            electrical_speed: fast.electrical_speed,
-            motor_current: fast.motor_current,
-            vehicle_speed: fast.vehicle_speed,
-            smoothed_motor_erpm: fast.smoothed_motor_erpm,
-            motor_current_limits: fast.motor_current_limits,
-            motor_torque_constant: fast.motor_torque_constant,
-            move_target: fast.move_target,
-            mahony_kp: cfg.mahony_kp,
-            mahony_kp_roll: cfg.mahony_kp_roll,
-            flywheel_offsets: cfg.flywheel_offsets,
-            traction_control: fast.traction_control,
-            balance_reset_epoch: events.balance_reset_epoch,
-            filter_init_epoch: events.filter_init_epoch,
-            filter_init_orientation: events.filter_init_orientation,
-            tone_seq: events.tone_seq,
-            tone_cmd: events.tone_cmd,
-            imu_rate_epoch: events.imu_rate_epoch,
-            imu_rate_update: events.imu_rate_update,
-            configured_imu_rate: events.configured_imu_rate,
-            imu_rate_now: events.imu_rate_now,
-            imu_check_epoch: events.imu_check_epoch,
-            imu_check_state: events.imu_check_state,
-            imu_check_now: events.imu_check_now,
-        }
-    }
-}
-
-impl MainToImuControl {
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_fast(&mut self, fast: &MainToImuFast) {
-        self.brake_current = fast.brake_current;
-        self.setpoint_board = fast.setpoint_board;
-        self.setpoint_brake_tilt = fast.setpoint_brake_tilt;
-        self.electrical_speed = fast.electrical_speed;
-        self.motor_current = fast.motor_current;
-        self.vehicle_speed = fast.vehicle_speed;
-        self.smoothed_motor_erpm = fast.smoothed_motor_erpm;
-        self.motor_current_limits = fast.motor_current_limits;
-        self.motor_torque_constant = fast.motor_torque_constant;
-        self.move_target = fast.move_target;
-        self.ride_state = fast.ride_state;
-        self.parking_brake_mode = fast.parking_brake_mode;
-        self.traction_control = fast.traction_control;
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_cfg(&mut self, cfg: &MainToImuConfig) {
-        self.active_balance_loop_config = cfg.payload.active_balance_loop_config;
-        self.mahony_kp = cfg.payload.mahony_kp;
-        self.mahony_kp_roll = cfg.payload.mahony_kp_roll;
-        self.flywheel_offsets = cfg.payload.flywheel_offsets;
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_events_payload(&mut self, p: &MainToImuEventsPayload) {
-        self.balance_reset_epoch = p.balance_reset_epoch;
-        self.filter_init_epoch = p.filter_init_epoch;
-        self.filter_init_orientation = p.filter_init_orientation;
-        self.tone_seq = p.tone_seq;
-        self.tone_cmd = p.tone_cmd;
-        self.imu_rate_epoch = p.imu_rate_epoch;
-        self.imu_rate_update = p.imu_rate_update;
-        self.configured_imu_rate = p.configured_imu_rate;
-        self.imu_rate_now = p.imu_rate_now;
-        self.imu_check_epoch = p.imu_check_epoch;
-        self.imu_check_state = p.imu_check_state;
-        self.imu_check_now = p.imu_check_now;
-    }
+    pub(in crate::package) fast: MainToImuFast,
+    pub(in crate::package) cfg: MainToImuConfigPayload,
+    pub(in crate::package) events: MainToImuEventsPayload,
 }
 
 /// Exclusive 1 kHz IMU control-loop state.
@@ -409,20 +292,26 @@ pub(in crate::package) struct ImuCore {
     last_sample_ticks: SystemInstant,
 }
 
+#[cfg(test)]
 impl Default for ImuCore {
     fn default() -> Self {
         Self::new()
     }
 }
 
+fn default_balance_filter() -> BalanceFilter {
+    let config = FloatOutBoyConfigImage::default();
+    let filter = config.filter();
+    let mut balance_filter = BalanceFilter::default();
+    balance_filter.configure(filter.mahony_kp(), filter.mahony_kp_roll());
+    balance_filter
+}
+
 impl ImuCore {
     pub(in crate::package) fn default_in_place()
     -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
-        let default_control = MainToImuControl::default();
-        let mut balance_filter = BalanceFilter::default();
-        balance_filter.configure(default_control.mahony_kp, default_control.mahony_kp_roll);
         vescpkg_rs::init_in_place!(ImuCore {
-            balance_filter: balance_filter,
+            balance_filter: default_balance_filter(),
             pid: PidState::default(),
             softstart_pid_limit: MotorCurrent::ZERO,
             balance_current: MotorCurrent::ZERO,
@@ -436,7 +325,11 @@ impl ImuCore {
             ),
             balance_filter_accel_smoothing: default_balance_filter_accel_smoothing(),
             move_integral: MotorTorque::ZERO,
-            last_control: default_control,
+            last_control: vescpkg_rs::init_in_place!(MainToImuControl {
+                fast: MainToImuFast::default(),
+                cfg: MainToImuConfigPayload::default(),
+                events: MainToImuEventsPayload::default(),
+            }),
             last_balance_reset_epoch: 0,
             last_filter_init_epoch: 0,
             last_tone_seq: 0,
@@ -447,34 +340,12 @@ impl ImuCore {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn new() -> Self {
-        let default_control = MainToImuControl::default();
-        let mut balance_filter = BalanceFilter::default();
-        balance_filter.configure(default_control.mahony_kp, default_control.mahony_kp_roll);
-        Self {
-            balance_filter,
-            pid: PidState::default(),
-            softstart_pid_limit: MotorCurrent::ZERO,
-            balance_current: MotorCurrent::ZERO,
-            booster_torque: MotorTorque::ZERO,
-            motor_control: MotorControl::default(),
-            latency_tracker: LatencyTracker::new(),
-            imu_frequency: FrequencyTracker::new(
-                SampleRate::from_hertz(620.0),
-                SystemInstant::from_ticks(0),
-                TRACKING_POLICY,
-            ),
-            balance_filter_accel_smoothing: default_balance_filter_accel_smoothing(),
-            move_integral: MotorTorque::ZERO,
-            last_control: default_control,
-            last_balance_reset_epoch: 0,
-            last_filter_init_epoch: 0,
-            last_tone_seq: 0,
-            last_imu_rate_epoch: 0,
-            last_imu_check_epoch: 0,
-            sample_seq: 0,
-            last_sample_ticks: SystemInstant::from_ticks(0),
-        }
+        use pin_init::PtrPinWith;
+        *core::pin::Pin::into_inner(
+            Box::pin_with(Self::default_in_place()).expect("infallible initializer"),
+        )
     }
 
     #[cfg(test)]
@@ -485,47 +356,46 @@ impl ImuCore {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn apply_cached_control(&mut self) {
-        let control = &self.last_control;
-        if control.filter_init_epoch != self.last_filter_init_epoch {
-            self.last_filter_init_epoch = control.filter_init_epoch;
-            self.balance_filter = BalanceFilter::from_orientation(control.filter_init_orientation);
+        let cfg = &self.last_control.cfg;
+        let events = &self.last_control.events;
+        if events.filter_init_epoch != self.last_filter_init_epoch {
+            self.last_filter_init_epoch = events.filter_init_epoch;
+            self.balance_filter = BalanceFilter::from_orientation(events.filter_init_orientation);
             self.balance_filter
-                .configure(control.mahony_kp, control.mahony_kp_roll);
+                .configure(cfg.mahony_kp, cfg.mahony_kp_roll);
             self.balance_filter_accel_smoothing =
                 balance_filter_accel_smoothing(self.imu_frequency.filter_frequency());
-        } else if (control.mahony_kp, control.mahony_kp_roll)
-            != self.balance_filter.configured_gains()
-        {
+        } else if (cfg.mahony_kp, cfg.mahony_kp_roll) != self.balance_filter.configured_gains() {
             self.balance_filter
-                .configure(control.mahony_kp, control.mahony_kp_roll);
+                .configure(cfg.mahony_kp, cfg.mahony_kp_roll);
         }
 
-        if control.imu_rate_epoch != self.last_imu_rate_epoch {
-            self.last_imu_rate_epoch = control.imu_rate_epoch;
-            let start = imu_start_frequency(control.configured_imu_rate);
-            if control.imu_rate_update == ImuRateUpdate::Initialize {
+        if events.imu_rate_epoch != self.last_imu_rate_epoch {
+            self.last_imu_rate_epoch = events.imu_rate_epoch;
+            let start = imu_start_frequency(events.configured_imu_rate);
+            if events.imu_rate_update == ImuRateUpdate::Initialize {
                 self.imu_frequency =
-                    FrequencyTracker::new(start, control.imu_rate_now, TRACKING_POLICY);
+                    FrequencyTracker::new(start, events.imu_rate_now, TRACKING_POLICY);
                 self.balance_filter_accel_smoothing =
                     balance_filter_accel_smoothing(self.imu_frequency.filter_frequency());
             } else {
-                self.imu_frequency.recalibrate(start, control.imu_rate_now);
+                self.imu_frequency.recalibrate(start, events.imu_rate_now);
             }
         }
 
-        if control.imu_check_epoch != self.last_imu_check_epoch {
-            self.last_imu_check_epoch = control.imu_check_epoch;
+        if events.imu_check_epoch != self.last_imu_check_epoch {
+            self.last_imu_check_epoch = events.imu_check_epoch;
             if let Some(frequency) = self.imu_frequency.check(
-                control.imu_check_state == ImuCheckState::Running,
-                control.imu_check_now,
+                events.imu_check_state == ImuCheckState::Running,
+                events.imu_check_now,
                 TRACKING_POLICY,
             ) {
                 self.balance_filter_accel_smoothing = balance_filter_accel_smoothing(frequency);
             }
         }
 
-        if control.balance_reset_epoch != self.last_balance_reset_epoch {
-            self.last_balance_reset_epoch = control.balance_reset_epoch;
+        if events.balance_reset_epoch != self.last_balance_reset_epoch {
+            self.last_balance_reset_epoch = events.balance_reset_epoch;
             self.balance_current = MotorCurrent::ZERO;
             self.booster_torque = MotorTorque::ZERO;
             self.pid = PidState::default();
@@ -533,18 +403,18 @@ impl ImuCore {
             self.move_integral = MotorTorque::ZERO;
         }
 
-        if control.tone_seq != self.last_tone_seq {
-            self.last_tone_seq = control.tone_seq;
-            match control.tone_cmd.kind {
+        if events.tone_seq != self.last_tone_seq {
+            self.last_tone_seq = events.tone_seq;
+            match events.tone_cmd.kind {
                 ImuToneKind::None => {}
                 ImuToneKind::Stop => self.motor_control.stop_tone(),
                 ImuToneKind::PlayTone => self.motor_control.play_tone(
-                    control.tone_cmd.frequency,
-                    control.tone_cmd.intensity,
+                    events.tone_cmd.frequency,
+                    events.tone_cmd.intensity,
                     self.imu_frequency.filter_frequency(),
                 ),
                 ImuToneKind::PlayClick => self.motor_control.play_click(
-                    control.tone_cmd.click_current,
+                    events.tone_cmd.click_current,
                     self.imu_frequency.filter_frequency(),
                 ),
             }
@@ -625,19 +495,19 @@ impl ImuCore {
         motor: &impl MotorOutput,
         now: SystemInstant,
     ) -> ImuToMainTelemetry {
-        let control = &self.last_control;
+        let fast = &self.last_control.fast;
+        let cfg = &self.last_control.cfg;
         self.last_sample_ticks = now;
         self.sample_seq = self.sample_seq.wrapping_add(1);
         self.imu_frequency.update(sample.period());
         self.balance_filter
             .update(sample, self.balance_filter_accel_smoothing, 0.02);
 
-        let ride_state = control.ride_state;
+        let ride_state = fast.ride_state;
         let (pitch, roll, balance_pitch) = if ride_state.mode() == FloatOutBoyMode::Flywheel {
-            let (pitch, roll) =
-                control
-                    .flywheel_offsets
-                    .apply(ride_state.mode(), imu_pitch, imu_roll);
+            let (pitch, roll) = cfg
+                .flywheel_offsets
+                .apply(ride_state.mode(), imu_pitch, imu_roll);
             (pitch, roll, pitch)
         } else {
             (imu_pitch, imu_roll, self.balance_filter.pitch())
@@ -654,10 +524,10 @@ impl ImuCore {
                 softstart_pid_limit: self.softstart_pid_limit,
             };
             let output = balance_loop.advance_balance_loop_elapsed(
-                control.active_balance_loop_config,
+                cfg.active_balance_loop_config,
                 LoopInput {
-                    setpoint: control.setpoint_board,
-                    brake_tilt_setpoint: control.setpoint_brake_tilt,
+                    setpoint: fast.setpoint_board,
+                    brake_tilt_setpoint: fast.setpoint_brake_tilt,
                     balance_pitch,
                     raw_pitch: pitch,
                     pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
@@ -665,16 +535,16 @@ impl ImuCore {
                         angular_rate.pitch(),
                         angular_rate.yaw(),
                     )),
-                    motor_erpm: control.electrical_speed,
-                    motor_current: control.motor_current,
-                    motor_current_limits: control.motor_current_limits,
+                    motor_erpm: fast.electrical_speed,
+                    motor_current: fast.motor_current,
+                    motor_current_limits: fast.motor_current_limits,
                     mode: ride_state.mode(),
-                    motor_torque_constant: control.motor_torque_constant,
+                    motor_torque_constant: fast.motor_torque_constant,
                 },
                 elapsed,
             );
             let mut balance = output.state;
-            if control.traction_control {
+            if fast.traction_control {
                 balance.balance_current = MotorCurrent::ZERO;
             } else {
                 balance.smooth_current(darkride.apply_sign(output.target_current), elapsed);
@@ -686,11 +556,11 @@ impl ImuCore {
             Some(balance.balance_current)
         } else if ride_state.run_state() == FloatOutBoyRunState::Ready {
             request_ready_current(
-                control.move_target,
+                fast.move_target,
                 &mut self.move_integral,
-                control.vehicle_speed,
+                fast.vehicle_speed,
                 sample.period(),
-                control.motor_torque_constant,
+                fast.motor_torque_constant,
             )
         } else {
             self.move_integral = MotorTorque::ZERO;
@@ -700,9 +570,9 @@ impl ImuCore {
         let _ = self.motor_control.apply(
             motor,
             ride_state.run_state(),
-            control.smoothed_motor_erpm,
+            fast.smoothed_motor_erpm,
             now,
-            (control.parking_brake_mode, control.brake_current),
+            (fast.parking_brake_mode, fast.brake_current),
             requested_current,
         );
 
@@ -784,7 +654,7 @@ impl FloatOutBoyImuRead {
             .main_to_imu_cfg
             .try_read_with(|cfg| {
                 if cfg.cfg_gen == expected_gen {
-                    self.core.last_control.apply_cfg(cfg);
+                    self.core.last_control.cfg = cfg.payload;
                     true
                 } else {
                     false
@@ -812,11 +682,9 @@ impl FloatOutBoyImuRead {
             return false;
         }
         if events_changed {
-            self.core
-                .last_control
-                .apply_events_payload(&self.staging_events.payload);
+            self.core.last_control.events = self.staging_events.payload;
         }
-        self.core.last_control.apply_fast(&self.staging_fast);
+        self.core.last_control.fast = self.staging_fast;
         self.last_cfg_gen = cfg_gen;
         self.last_events_gen = events_gen;
         self.last_control_seq = seq;

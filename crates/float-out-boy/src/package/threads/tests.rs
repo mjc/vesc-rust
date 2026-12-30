@@ -937,11 +937,8 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
         prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
     let outcome = owner.run_step(&snapshot, &firmware.telemetry(), 1.0 / 30.0, |renderer| {
         paints += 1;
-        painted = renderer
-            .front
-            .physical_pixel(0)
-            .map(|pixel| pixel.channels)
-            .unwrap_or_default();
+        let [w, r, g, b] = renderer.front.physical_pixel(0, false).to_be_bytes();
+        painted = [r, g, b, w];
     });
     state.finish_internal_led_step(outcome);
     assert_eq!(paints, 1);

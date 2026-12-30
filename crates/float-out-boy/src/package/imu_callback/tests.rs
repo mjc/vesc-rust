@@ -218,7 +218,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
     };
     shared
         .main_to_imu
-        .write_ref(&mut tokens.main_seed.tx.main_to_imu_tx, &stale_events_fast);
+        .write_ref(&mut tokens.main_seed.tx.tx, &stale_events_fast);
     assert!(!imu.refresh_control(&shared));
     assert_eq!(imu.core.last_control, baseline);
     assert_eq!(imu.last_control_seq, baseline_seq);
@@ -233,10 +233,9 @@ fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
             ..MainToImuEventsPayload::default()
         },
     };
-    shared.main_to_imu_events.write_ref(
-        &mut tokens.main_seed.tx.main_to_imu_events_tx,
-        &matching_events,
-    );
+    shared
+        .main_to_imu_events
+        .write_ref(&mut tokens.main_seed.tx.tx, &matching_events);
     let stale_cfg_fast = MainToImuFast {
         cfg_gen: next_cfg_gen,
         events_gen: next_events_gen,
@@ -245,7 +244,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
     };
     shared
         .main_to_imu
-        .write_ref(&mut tokens.main_seed.tx.main_to_imu_tx, &stale_cfg_fast);
+        .write_ref(&mut tokens.main_seed.tx.tx, &stale_cfg_fast);
     assert!(!imu.refresh_control(&shared));
     assert_eq!(imu.core.last_control, baseline);
     assert_eq!(imu.last_control_seq, baseline_seq);
@@ -262,14 +261,14 @@ fn refresh_control_is_transactional_on_events_or_cfg_gen_mismatch() {
     };
     shared
         .main_to_imu_cfg
-        .write_ref(&mut tokens.main_seed.tx.main_to_imu_cfg_tx, &matching_cfg);
+        .write_ref(&mut tokens.main_seed.tx.tx, &matching_cfg);
     assert!(imu.refresh_control(&shared));
     assert_f32_eq!(
-        imu.core.last_control.brake_current.current().as_amps(),
+        imu.core.last_control.fast.brake_current.current().as_amps(),
         34.5
     );
-    assert_eq!(imu.core.last_control.balance_reset_epoch, 42);
-    assert_f32_eq!(imu.core.last_control.mahony_kp.value(), 1.75);
+    assert_eq!(imu.core.last_control.events.balance_reset_epoch, 42);
+    assert_f32_eq!(imu.core.last_control.cfg.mahony_kp.value(), 1.75);
     assert_eq!(imu.last_cfg_gen, next_cfg_gen);
     assert_eq!(imu.last_events_gen, next_events_gen);
     assert_ne!(imu.last_control_seq, baseline_seq);
@@ -310,7 +309,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
 
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let initial = state.main_to_imu_control();
-    assert_eq!(initial.balance_reset_epoch, 0);
+    assert_eq!(initial.events.balance_reset_epoch, 0);
 
     // Simulate a reset epoch bump (like engage / startup->ready).
     state.initialize_balance_filter(crate::balance::BalanceFilter::default().orientation());
@@ -349,7 +348,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
             .as_amps(),
         0.0
     );
-    let new_epoch = state.main_to_imu_control().balance_reset_epoch;
+    let new_epoch = state.main_to_imu_control().events.balance_reset_epoch;
     assert_eq!(new_epoch, 1);
 
     // A stale IMU telemetry snapshot from epoch 0 must NOT restore 12.5 A.
