@@ -103,29 +103,10 @@ pub fn saturating_trunc_f32_to_i16(value: f32) -> i16 {
 /// (ties away from zero).
 #[must_use]
 #[cfg_attr(target_arch = "arm", inline(never))]
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "f32 as i32 lowers to hardware VCVT.S32.F32 on thumbv7em-eabihf"
-)]
 pub fn saturating_round_f32_to_i16(value: f32) -> i16 {
-    if value >= 32_767.5 {
-        return i16::MAX;
-    }
-    if value <= -32_767.5 {
-        return i16::MIN;
-    }
-    let truncated = value as i32;
-    let frac = value - (truncated as f32);
-    let rounded = if frac >= 0.5 {
-        truncated.saturating_add(1)
-    } else if frac <= -0.5 {
-        truncated.saturating_sub(1)
-    } else {
-        truncated
-    };
-    rounded as i16
+    let clamped =
+        saturating_round_f32_to_i32(value).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    i16::try_from(clamped).unwrap_or(0)
 }
 
 /// Keep the low 32 bits of a wrapping integer conversion.
@@ -169,84 +150,25 @@ pub fn decode_float16_bits(bits: u16) -> f32 {
 /// Convert `f32` to a saturating, nearest-integer `u16` (ties away from zero).
 #[must_use]
 #[inline]
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "bounded f32-to-u16 rounding saturates before narrowing"
-)]
 pub fn saturating_round_f32_to_u16(value: f32) -> u16 {
-    if value.is_nan() || value <= 0.0_f32 {
-        return 0;
-    }
-    if value >= 65_535.5_f32 {
-        return u16::MAX;
-    }
-    let truncated = value as u32;
-    let rounded = if value - (truncated as f32) >= 0.5_f32 {
-        truncated.saturating_add(1)
-    } else {
-        truncated
-    };
-    rounded.min(u32::from(u16::MAX)) as u16
+    let clamped = saturating_round_f32_to_u32(value).min(u32::from(u16::MAX));
+    u16::try_from(clamped).unwrap_or(0)
 }
 
 /// Convert `f32` to a saturating, nearest-integer `u8` (ties away from zero).
 #[must_use]
 #[inline]
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "bounded f32-to-u8 rounding saturates before narrowing"
-)]
 pub fn saturating_round_f32_to_u8(value: f32) -> u8 {
-    if value.is_nan() || value <= 0.0_f32 {
-        return 0;
-    }
-    if value >= 255.5_f32 {
-        return u8::MAX;
-    }
-    let truncated = value as u32;
-    let rounded = if value - (truncated as f32) >= 0.5_f32 {
-        truncated.saturating_add(1)
-    } else {
-        truncated
-    };
-    rounded.min(u32::from(u8::MAX)) as u8
+    let clamped = saturating_round_f32_to_u32(value).min(u32::from(u8::MAX));
+    u8::try_from(clamped).unwrap_or(0)
 }
 
 /// Convert `f32` to a saturating, nearest-integer `i8` (ties away from zero).
 #[must_use]
 #[inline]
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "bounded f32-to-i8 rounding saturates before narrowing"
-)]
 pub fn saturating_round_f32_to_i8(value: f32) -> i8 {
-    if value.is_nan() {
-        return 0;
-    }
-    if value >= 127.5_f32 {
-        return i8::MAX;
-    }
-    if value <= -127.5_f32 {
-        return i8::MIN;
-    }
-    let truncated = value as i32;
-    let frac = value - (truncated as f32);
-    let rounded = if frac >= 0.5_f32 {
-        truncated.saturating_add(1)
-    } else if frac <= -0.5_f32 {
-        truncated.saturating_sub(1)
-    } else {
-        truncated
-    };
-    rounded as i8
+    let clamped = saturating_round_f32_to_i32(value).clamp(i32::from(i8::MIN), i32::from(i8::MAX));
+    i8::try_from(clamped).unwrap_or(0)
 }
 
 /// Convert `f32` to a saturating, nearest-integer `i32` (ties away from zero).
@@ -280,26 +202,15 @@ pub fn saturating_round_f32_to_i32(value: f32) -> i32 {
 /// Convert `f32` to a saturating, nearest-integer `u32` (ties away from zero).
 #[must_use]
 #[inline]
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "f32-to-u32 conversion saturates before returning"
-)]
 pub fn saturating_round_f32_to_u32(value: f32) -> u32 {
     if value.is_nan() || value <= 0.0_f32 {
         return 0;
     }
     if value < 8_388_608.0_f32 {
-        let truncated = value as u32;
-        if value - (truncated as f32) >= 0.5_f32 {
-            truncated.saturating_add(1)
-        } else {
-            truncated
-        }
+        let rounded = saturating_round_f32_to_i32(value);
+        u32::try_from(rounded).unwrap_or(0)
     } else {
-        value as u32
+        saturating_trunc_f32_to_u32(value)
     }
 }
 

@@ -58,16 +58,23 @@ impl GeneratedUiBundle {
         Ok(bundle)
     }
 
-    fn assets(&self) -> Vec<GeneratedFile> {
-        let mut files = vec![GeneratedFile::new("README.md", &self.readme_md)];
-        files.extend(
+    fn asset_entries(&self) -> Vec<(String, &str)> {
+        let mut entries = vec![("README.md".to_owned(), self.readme_md.as_str())];
+        entries.extend(
             self.components
                 .iter()
-                .map(|(name, content)| GeneratedFile::new(&format!("components/{name}"), content)),
+                .map(|(name, content)| (format!("components/{name}"), content.as_str())),
         );
-        files.push(GeneratedFile::new("protocol.js", &self.protocol_js));
-        files.push(GeneratedFile::new("ui.qml", &self.ui_qml));
-        files
+        entries.push(("protocol.js".to_owned(), self.protocol_js.as_str()));
+        entries.push(("ui.qml".to_owned(), self.ui_qml.as_str()));
+        entries
+    }
+
+    fn assets(&self) -> Vec<GeneratedFile> {
+        self.asset_entries()
+            .into_iter()
+            .map(|(path, content)| GeneratedFile::new(&path, content))
+            .collect()
     }
 
     /// Enumerate all files, including the manifest, sorted by relative path.
@@ -106,21 +113,18 @@ pub fn stage_generated_bundle(
     bundle: &GeneratedUiBundle,
     assets_dir: &Path,
 ) -> Result<Vec<PathBuf>, CodegenError> {
-    for name in bundle.components.keys() {
-        if name.contains('/') || name.contains('\\') {
-            return Err(CodegenError::UnsafePath(name.into()));
-        }
-    }
-    let files = bundle.files();
-    let paths = files
+    let mut entries = bundle.asset_entries();
+    entries.push(("ui-manifest.json".to_owned(), bundle.manifest_json.as_str()));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let paths = entries
         .iter()
-        .map(|file| safe_path(assets_dir, &file.relative_path))
+        .map(|(relative, _)| safe_path(assets_dir, relative))
         .collect::<Result<Vec<_>, _>>()?;
-    for (path, file) in paths.iter().zip(files) {
+    for (path, (_, contents)) in paths.iter().zip(entries) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, file.contents)?;
+        fs::write(path, contents)?;
     }
     Ok(paths)
 }

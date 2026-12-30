@@ -321,14 +321,26 @@ fn wire_type(
             .get_ident()
             .map(ToString::to_string)
             .unwrap_or_default();
-        if type_name == "bool"
-            || type_name == "i8"
-            || type_name == "u16"
-            || type_name == "i16"
-            || type_name == "u32"
-            || type_name == "i32"
-            || type_name == "f32"
-        {
+        if matches!(
+            type_name.as_str(),
+            "bool"
+                | "i8"
+                | "u16"
+                | "i16"
+                | "u32"
+                | "i32"
+                | "u64"
+                | "i64"
+                | "u128"
+                | "i128"
+                | "usize"
+                | "isize"
+                | "f32"
+                | "f64"
+                | "char"
+                | "str"
+                | "String"
+        ) {
             return Err(syn::Error::new_spanned(
                 ty,
                 "enum_variants requires u8 or a single-byte enum type",
@@ -417,4 +429,29 @@ fn snake(value: &str) -> String {
         })
         .trim_matches('_')
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_variants_rejects_disallowed_primitives() {
+        let options = FieldOptions {
+            enum_variants: Some("Off,On".to_owned()),
+            ..FieldOptions::default()
+        };
+        for ty_src in [
+            "bool", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "u128", "i128", "usize",
+            "isize", "f32", "f64", "char", "str", "String",
+        ] {
+            let ty: Type = syn::parse_str(ty_src).unwrap();
+            assert!(
+                wire_type(&ty, &options, &ty).is_err(),
+                "expected enum_variants to reject `{ty_src}`"
+            );
+        }
+        let ok_ty: Type = syn::parse_str("u8").unwrap();
+        assert!(wire_type(&ok_ty, &options, &ok_ty).is_ok());
+    }
 }

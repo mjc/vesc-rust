@@ -63,52 +63,17 @@ impl WireType {
     /// Whether this field represents a number.
     #[must_use]
     pub const fn is_numeric(&self) -> bool {
-        match self {
-            Self::Bool | Self::Enum { .. } => false,
-            Self::U8
-            | Self::I8
-            | Self::U16
-            | Self::I16
-            | Self::U32
-            | Self::I32
-            | Self::F32
-            | Self::ScaledI16 { .. }
-            | Self::ScaledI32 { .. } => true,
-        }
+        !matches!(self, Self::Bool | Self::Enum { .. })
     }
     /// Whether this field represents a boolean.
     #[must_use]
     pub const fn is_bool(&self) -> bool {
-        match self {
-            Self::Bool => true,
-            Self::U8
-            | Self::I8
-            | Self::U16
-            | Self::I16
-            | Self::U32
-            | Self::I32
-            | Self::F32
-            | Self::ScaledI16 { .. }
-            | Self::ScaledI32 { .. }
-            | Self::Enum { .. } => false,
-        }
+        matches!(self, Self::Bool)
     }
     /// Whether this field represents a choice.
     #[must_use]
     pub const fn is_enum(&self) -> bool {
-        match self {
-            Self::Bool
-            | Self::U8
-            | Self::I8
-            | Self::U16
-            | Self::I16
-            | Self::U32
-            | Self::I32
-            | Self::F32
-            | Self::ScaledI16 { .. }
-            | Self::ScaledI32 { .. } => false,
-            Self::Enum { .. } => true,
-        }
+        matches!(self, Self::Enum { .. })
     }
 }
 

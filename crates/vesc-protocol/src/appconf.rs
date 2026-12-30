@@ -667,6 +667,14 @@ impl AppConfImage {
         self.bytes.get(..len).unwrap_or(&self.bytes)
     }
 
+    /// Borrow the exact serialized wire bytes for this image's schema mutably.
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        let len = self.schema.byte_len().min(self.bytes.len());
+        self.bytes
+            .split_at_mut_checked(len)
+            .map_or(&mut [], |(head, _)| head)
+    }
+
     /// Return `controller_id` (offset `4` in both `6.06` and `7.00`).
     #[must_use]
     pub fn controller_id(&self) -> u8 {
@@ -705,11 +713,7 @@ impl AppConfImage {
         let Some(spec) = self.schema.find_field(name) else {
             return Err(AppConfError::UnknownField);
         };
-        let len = self.schema.byte_len();
-        let active = match self.bytes.split_at_mut_checked(len) {
-            Some((head, _)) => head,
-            None => &mut self.bytes[..],
-        };
+        let active = self.as_bytes_mut();
         encode_field(active, spec, value)
     }
 
@@ -757,11 +761,7 @@ impl AppConfImage {
     pub fn set_imu_ahrs(&mut self, ahrs: AppConfImuAhrs) -> Result<(), AppConfError> {
         ahrs.validate_finite()?;
         let base = self.schema.imu_ahrs_offset();
-        let len = self.schema.byte_len();
-        let active = match self.bytes.split_at_mut_checked(len) {
-            Some((head, _)) => head,
-            None => &mut self.bytes[..],
-        };
+        let active = self.as_bytes_mut();
         write_array(
             active,
             base,
@@ -1111,28 +1111,9 @@ fn f64_to_f32_checked(value: f64, field: &'static str) -> Result<f32, AppConfErr
     Ok(narrow)
 }
 
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    reason = "scaled value is range-checked strictly inside (-32768.5, 32767.5) before truncation"
-)]
 fn round_f64_to_i16(scaled: f64, field: &'static str) -> Result<i16, AppConfError> {
-    if !scaled.is_finite() || scaled <= -32_768.5_f64 || scaled >= 32_767.5_f64 {
-        return Err(AppConfError::ScaledFloatOutOfRange { field });
-    }
-    let trunc = scaled as i32;
-    let frac = scaled - f64::from(trunc);
-    let rounded = if frac >= 0.5_f64 {
-        trunc.checked_add(1)
-    } else if frac <= -0.5_f64 {
-        trunc.checked_sub(1)
-    } else {
-        Some(trunc)
-    };
-    let Some(val) = rounded else {
-        return Err(AppConfError::ScaledFloatOutOfRange { field });
-    };
-    i16::try_from(val).map_err(|_| AppConfError::ScaledFloatOutOfRange { field })
+    let rounded = round_f64_to_i32(scaled, field)?;
+    i16::try_from(rounded).map_err(|_| AppConfError::ScaledFloatOutOfRange { field })
 }
 
 #[expect(

@@ -151,8 +151,8 @@ pub fn ema_alpha_elapsed(cutoff: Frequency, elapsed: VescSeconds) -> f32 {
 /// or `0.0` when either duration is non-finite or not strictly positive.
 ///
 /// Matches `mjc/bldc` PR #33 (`util/batt_esr.c`): returns `1.0` for
-/// `elapsed / tau >= 10.0`, uses a 4th-order Taylor series for `x < 0.1` to avoid
-/// cancellation, and uses `vesc_math::exp_neg` otherwise.
+/// `elapsed / tau >= 10.0`, and delegates to [`vesc_math::one_minus_exp_neg`]
+/// otherwise (4th-order Taylor series for `x < 0.1`, `1.0 - exp_neg(x)` for larger inputs).
 #[must_use]
 pub fn ema_alpha_tau(elapsed: VescSeconds, tau: VescSeconds) -> f32 {
     if !elapsed.is_finite() || !elapsed.is_positive() || !tau.is_finite() || !tau.is_positive() {

@@ -56,7 +56,7 @@ fn package() -> UiPackage {
         ],
     };
     let realtime = RealtimeProtocol {
-        command_id: 1,
+        command_id: 3,
         poll_interval_ms: 20,
         endianness: Endianness::Little,
         payload_len: 5,
@@ -233,6 +233,10 @@ fn commands_and_layouts() {
     assert_eq!(
         rejects(|p| config(p).read_command_id = 2),
         E::CommandCollision(2)
+    );
+    assert_eq!(
+        rejects(|p| realtime(p).command_id = 1),
+        E::CommandCollision(1)
     );
     assert_eq!(
         rejects(|p| realtime(p).command_id = 2),
