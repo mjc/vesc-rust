@@ -56,6 +56,15 @@ impl<T, E> InitErr<'_, T, E> {
     }
 }
 
+/// Unwrap an infallible [`InitResult`] without diverging sub-expression lints.
+#[inline]
+pub(crate) fn unwrap_infallible<T>(res: InitResult<'_, T, Infallible>) -> InitOk<'_, T> {
+    match res {
+        Ok(ok) => ok,
+        Err(InitErr { err, .. }) => match err {},
+    }
+}
+
 /// Result returned by [`Init::__init`].
 pub type InitResult<'a, T, E> = Result<InitOk<'a, T>, InitErr<'a, T, E>>;
 
@@ -235,6 +244,17 @@ unsafe impl ZeroInit for AtomicIsize {}
 // SAFETY: `SystemInstant` is `#[repr(transparent)]` over `u32` and `Default`
 // returns `SystemInstant(0)` with no invariants or padding.
 unsafe impl ZeroInit for crate::SystemInstant {}
+// SAFETY: `FirmwareFaultWireCode` is `#[repr(transparent)]` over `u8`, and
+// its default is the valid wire code zero with no padding or invariants.
+unsafe impl ZeroInit for crate::FirmwareFaultWireCode {}
+// SAFETY: Each field of `FirmwareFaultRecord` is valid at zero, its derived
+// default is all-zero, and the record has no padding between its four fields.
+unsafe impl ZeroInit for crate::FirmwareFaultRecord {}
+// SAFETY: Every field of `FirmwareFaultHistory<N>` is valid at zero after the
+// record array uses `FirmwareFaultRecord`; its derived defaults are all-zero.
+unsafe impl<const N: usize> ZeroInit for crate::FirmwareFaultHistory<N> {}
+// SAFETY: `AngularVelocity` is a transparent f32 unit whose default is +0.0.
+unsafe impl ZeroInit for crate::AngularVelocity {}
 // SAFETY: `VescSeconds` is `#[repr(transparent)]` over `f32` via
 // `scalar_unit!` and `Default` returns `VescSeconds(+0.0)` with no invariants
 // or padding.
@@ -260,6 +280,49 @@ unsafe impl ZeroInit for crate::MotorCurrent {}
 // `scalar_unit!`) and `Default` returns `BatteryVoltage(Voltage(+0.0))` with
 // no invariants or padding.
 unsafe impl ZeroInit for crate::BatteryVoltage {}
+// SAFETY: `MotorTorque` is `#[repr(transparent)]` over `Torque`, and both
+// default to `+0.0` with no padding or additional invariants.
+unsafe impl ZeroInit for crate::MotorTorque {}
+// SAFETY: `BatteryCurrent` is `#[repr(transparent)]` over `Current`, and both
+// default to `+0.0` with no padding or additional invariants.
+unsafe impl ZeroInit for crate::BatteryCurrent {}
+// SAFETY: `ElectricalSpeed` is `#[repr(transparent)]` over `Rpm`, and both
+// default to `+0.0` with no padding or additional invariants.
+unsafe impl ZeroInit for crate::ElectricalSpeed {}
+// SAFETY: `Speed` is `#[repr(transparent)]` over `f32` via `scalar_unit!`
+// and `Default` returns `Speed(+0.0)` with no invariants or padding.
+unsafe impl ZeroInit for crate::Speed {}
+// SAFETY: `VehicleSpeed` is `#[repr(transparent)]` over `Speed`, and both
+// default to `+0.0` with no padding or additional invariants.
+unsafe impl ZeroInit for crate::VehicleSpeed {}
+// SAFETY: `DutyCycle` is `#[repr(transparent)]` over `SignedRatio`; `+0.0` is
+// in range and is the derived default, with no padding.
+unsafe impl ZeroInit for crate::DutyCycle {}
+// SAFETY: `SignedRatio` is a transparent bounded `f32`; its default is `+0.0`,
+// which is within its permitted range and has no padding.
+unsafe impl ZeroInit for crate::SignedRatio {}
+// SAFETY: `Temperature` is `#[repr(transparent)]` over `f32` and defaults to
+// `+0.0` with no padding or additional invariants.
+unsafe impl ZeroInit for crate::Temperature {}
+// SAFETY: `Distance` is `#[repr(transparent)]` over `f32` and defaults to
+// `+0.0` with no padding or additional invariants.
+unsafe impl ZeroInit for crate::Distance {}
+// SAFETY: `Voltage` is `#[repr(transparent)]` over `f32` and defaults to
+// `+0.0` with no padding or additional invariants.
+unsafe impl ZeroInit for crate::Voltage {}
+// SAFETY: `SampleRate` is `#[repr(transparent)]` over `f32` and defaults to
+// `+0.0` with no padding or additional invariants.
+unsafe impl ZeroInit for crate::SampleRate {}
+// SAFETY: `RpmPerSecond` is `#[repr(transparent)]` over `f32` via
+// `scalar_unit!` and defaults to `+0.0` with no padding or invariants.
+unsafe impl ZeroInit for crate::RpmPerSecond {}
+// SAFETY: Every field of `FilteredSlew` is `ZeroInit`, so the all-zero bytes
+// represent a valid initialized value.
+unsafe impl ZeroInit for crate::FilteredSlew {}
+#[cfg(feature = "math")]
+// SAFETY: Every field of `BiquadLowPass` is valid at zero, so the all-zero
+// bytes represent a valid initialized value.
+unsafe impl ZeroInit for crate::BiquadLowPass {}
 
 /// Marker trait certifying that an initializer can complete on a slot whose
 /// bytes have already been zero-filled, so [`crate::init_zeroed_in_place!`] can
@@ -292,6 +355,65 @@ pub unsafe trait AlreadyZeroedInit<T>: Init<T, Infallible> {
         // bytes already form a valid initialized `T`.
         unsafe { slot.init_ok() }
     }
+}
+
+/// Identity helper that preserves higher-ranked closure lifetime inference
+/// before passing a closure into [`already_zeroed_from_closure`].
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn __constrain_zeroed_closure<T, F>(f: F) -> F
+where
+    F: for<'a> FnOnce(PinUninit<'a, T>) -> InitResult<'a, T, Infallible>,
+{
+    f
+}
+
+/// Create an [`AlreadyZeroedInit`] initializer from a closure that assumes the
+/// slot has already been zero-filled (`write_bytes(0, 1)`).
+///
+/// Standalone [`Init::__init`] calls zero-fill the slot once before invoking
+/// `f`; nested [`AlreadyZeroedInit::__init_on_zeroed`] calls invoke `f`
+/// directly on the caller's zeroed slot.
+///
+/// # Safety
+///
+/// `f` must fully initialize the slot when it starts with all-zero bytes,
+/// including leaving no partially initialized value on unwind.
+#[inline]
+#[must_use]
+pub unsafe fn already_zeroed_from_closure<T, F>(f: F) -> impl AlreadyZeroedInit<T>
+where
+    F: for<'a> FnOnce(PinUninit<'a, T>) -> InitResult<'a, T, Infallible>,
+{
+    struct ZeroedClosureInit<T, F>(F, PhantomData<fn() -> T>);
+
+    impl<T, F> Init<T, Infallible> for ZeroedClosureInit<T, F>
+    where
+        F: for<'a> FnOnce(PinUninit<'a, T>) -> InitResult<'a, T, Infallible>,
+    {
+        #[inline]
+        fn __init(self, mut slot: PinUninit<'_, T>) -> InitResult<'_, T, Infallible> {
+            // SAFETY: caller contract guarantees `self.0` initializes a
+            // zero-filled slot for `T`.
+            unsafe { slot.get_mut().as_mut_ptr().write_bytes(0, 1) };
+            (self.0)(slot)
+        }
+    }
+
+    // SAFETY: caller contract guarantees `self.0` fully initializes an
+    // already-zeroed slot for `T` with infallible completion.
+    unsafe impl<T, F> AlreadyZeroedInit<T> for ZeroedClosureInit<T, F>
+    where
+        F: for<'a> FnOnce(PinUninit<'a, T>) -> InitResult<'a, T, Infallible>,
+    {
+        #[inline]
+        unsafe fn __init_on_zeroed(self, slot: PinUninit<'_, T>) -> InitOk<'_, T> {
+            unwrap_infallible((self.0)(slot))
+        }
+    }
+
+    ZeroedClosureInit(f, PhantomData)
 }
 
 /// Zero-sized in-place initializer that leaves `T` all-zero.
@@ -345,24 +467,61 @@ where
     I: Init<T, E>,
     F: FnOnce(&mut T),
 {
-    struct InitThen<T, E, I, F>(I, F, PhantomData<fn(T) -> E>);
+    init_from_closure(move |slot: PinUninit<'_, T>| {
+        let ok = init.__init(slot)?;
+        // SAFETY: `ok` proves `*ok.ptr` is initialized and exclusively owned;
+        // `T: Unpin` permits mutable access after initialization.
+        post(unsafe { &mut *ok.ptr });
+        Ok(ok)
+    })
+}
 
-    impl<T: Unpin, E, I, F> Init<T, E> for InitThen<T, E, I, F>
+/// Initialize `slot` in place using an [`AlreadyZeroedInit`] initializer, then
+/// run `post` on the newly initialized value, preserving [`AlreadyZeroedInit`]
+/// for nested [`crate::init_zeroed_in_place!`] blocks.
+#[inline]
+#[must_use]
+pub fn init_then_zeroed<T: Unpin, I, F>(init: I, post: F) -> impl AlreadyZeroedInit<T>
+where
+    I: AlreadyZeroedInit<T>,
+    F: FnOnce(&mut T),
+{
+    struct InitThenZeroed<T, I, F>(I, F, PhantomData<fn() -> T>);
+
+    impl<T: Unpin, I, F> Init<T, Infallible> for InitThenZeroed<T, I, F>
     where
-        I: Init<T, E>,
+        I: AlreadyZeroedInit<T>,
         F: FnOnce(&mut T),
     {
         #[inline]
-        fn __init(self, slot: PinUninit<'_, T>) -> InitResult<'_, T, E> {
+        fn __init(self, slot: PinUninit<'_, T>) -> InitResult<'_, T, Infallible> {
             let ok = self.0.__init(slot)?;
-            // SAFETY: `ok` proves `*ok.ptr` is an exclusively owned, initialized
-            // `T` for the lifetime of `slot`, and `T: Unpin` allows mutable access.
+            // SAFETY: `ok` proves `*ok.ptr` is initialized and exclusively owned;
+            // `T: Unpin` permits mutable access after initialization.
             (self.1)(unsafe { &mut *ok.ptr });
             Ok(ok)
         }
     }
 
-    InitThen(init, post, PhantomData)
+    // SAFETY: `self.0.__init_on_zeroed` initializes `T` from the zeroed slot
+    // identically to `Init::__init`, and `self.1` runs on the initialized `&mut T`.
+    unsafe impl<T: Unpin, I, F> AlreadyZeroedInit<T> for InitThenZeroed<T, I, F>
+    where
+        I: AlreadyZeroedInit<T>,
+        F: FnOnce(&mut T),
+    {
+        #[inline]
+        unsafe fn __init_on_zeroed(self, slot: PinUninit<'_, T>) -> InitOk<'_, T> {
+            // SAFETY: caller guarantees `*slot.get_mut()` is zero-filled.
+            let ok = unsafe { self.0.__init_on_zeroed(slot) };
+            // SAFETY: `ok` proves `*ok.ptr` is initialized and exclusively owned;
+            // `T: Unpin` permits mutable access after initialization.
+            (self.1)(unsafe { &mut *ok.ptr });
+            ok
+        }
+    }
+
+    InitThenZeroed(init, post, PhantomData)
 }
 
 /// Extension trait for constructing heap-allocated pinned values in place via
@@ -416,15 +575,55 @@ mod tests {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-    use super::{Init, PtrPinWith, ZeroInit, ZeroedInit, init_from_closure, zeroed};
+    use super::{
+        Init, PtrPinWith, ZeroInit, ZeroedInit, init_from_closure, init_then_zeroed, zeroed,
+    };
     use crate::rust_alloc::boxed::Box;
-    use crate::sync::{AtomicBitmask, AtomicFlag};
+    use crate::sync::{AtomicBitmask, AtomicFlag, OwnerCell};
 
     fn pin_infallible<T>(init: impl Init<T, Infallible>) -> Pin<Box<T>> {
         match Box::pin_with(init) {
             Ok(value) => value,
             Err(never) => match never {},
         }
+    }
+
+    fn bytes<T>(value: &T) -> &[u8] {
+        // SAFETY: the returned slice is bounded to the live value and does not
+        // outlive it; callers use this only to compare transparent scalar types.
+        unsafe {
+            core::slice::from_raw_parts(
+                core::ptr::from_ref(value).cast::<u8>(),
+                core::mem::size_of::<T>(),
+            )
+        }
+    }
+
+    fn assert_zero_bytes_match_default<T: ZeroInit + Copy + Default>() {
+        let zero = pin_infallible(zeroed::<T>());
+        let default = T::default();
+        assert_eq!(bytes(zero.as_ref().get_ref()), bytes(&default));
+    }
+
+    #[test]
+    fn newly_zero_init_semantic_types_match_default_bit_for_bit() {
+        assert_zero_bytes_match_default::<crate::MotorTorque>();
+        assert_zero_bytes_match_default::<crate::BatteryCurrent>();
+        assert_zero_bytes_match_default::<crate::ElectricalSpeed>();
+        assert_zero_bytes_match_default::<crate::VehicleSpeed>();
+        assert_zero_bytes_match_default::<crate::DutyCycle>();
+        assert_zero_bytes_match_default::<crate::SignedRatio>();
+        assert_zero_bytes_match_default::<crate::Temperature>();
+        assert_zero_bytes_match_default::<crate::Distance>();
+        assert_zero_bytes_match_default::<crate::Voltage>();
+        assert_zero_bytes_match_default::<crate::SampleRate>();
+        assert_zero_bytes_match_default::<crate::FirmwareFaultWireCode>();
+        assert_zero_bytes_match_default::<crate::FirmwareFaultRecord>();
+        assert_zero_bytes_match_default::<crate::FirmwareFaultHistory<3>>();
+        assert_zero_bytes_match_default::<crate::AngularVelocity>();
+        assert_zero_bytes_match_default::<crate::FilteredSlew>();
+        #[cfg(feature = "math")]
+        assert_zero_bytes_match_default::<crate::BiquadLowPass>();
     }
 
     #[test]
@@ -592,7 +791,7 @@ mod tests {
     fn init_zeroed_in_place_drops_zeroed_and_prior_regular_fields_on_error() {
         reset_drops();
         let failing = init_from_closure::<u32, &'static str, _>(|slot| Err(slot.init_err("boom")));
-        let res = Box::pin_with(crate::init_zeroed_in_place!(Mixed {
+        let res = Box::pin_with(crate::init_zeroed_in_place!(try Mixed {
             zeroed {
                 z_tracker: zeroed(),
                 z_word: zeroed(),
@@ -638,5 +837,44 @@ mod tests {
         }));
         assert_eq!(c.word.load(Ordering::Relaxed), 7);
         assert!(c.flag.is_set());
+    }
+
+    #[test]
+    fn nested_zeroed_owner_cell_and_init_then_patch_fields() {
+        struct Inner {
+            baseline: u32,
+            patched: u32,
+        }
+
+        struct Tag;
+
+        struct Outer {
+            cell: OwnerCell<Inner, Tag>,
+            flag: bool,
+        }
+
+        let (cell_init, mut perm) =
+            OwnerCell::<Inner, Tag>::init_in_place_zeroed(init_then_zeroed(
+                crate::init_zeroed_in_place!(Inner {
+                    zeroed { baseline: zeroed() },
+                    patched: 19,
+                }),
+                |inner: &mut Inner| inner.patched += 23,
+            ));
+        let outer = pin_infallible(crate::init_zeroed_in_place!(Outer {
+            zeroed {
+                cell: cell_init,
+                flag: zeroed(),
+            }
+        }));
+        let (baseline, patched) = outer
+            .as_ref()
+            .get_ref()
+            .cell
+            .with_mut(&mut perm, |inner| (inner.baseline, inner.patched))
+            .unwrap();
+        assert_eq!(baseline, 0);
+        assert_eq!(patched, 42);
+        assert!(!outer.flag);
     }
 }

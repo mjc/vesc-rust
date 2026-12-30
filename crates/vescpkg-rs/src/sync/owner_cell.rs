@@ -90,24 +90,33 @@ impl<T, Tag> OwnerCell<T, Tag> {
         T: Unpin,
         I: pin_init::Init<T, core::convert::Infallible>,
     {
-        let initializer =
-            pin_init::init_from_closure(move |mut slot: pin_init::PinUninit<'_, Self>| {
-                let ptr = slot.get_mut().as_mut_ptr();
-                // SAFETY: `ptr` points to exclusively owned, uninitialized
-                // `OwnerCell<T, Tag>` storage. `init.__init` initializes `data`
-                // first so an unwinding initializer leaves `borrowed` and
-                // `_tag` unwritten, and every field is written exactly once.
-                unsafe {
-                    let data_slot = pin_init::PinUninit::new(
-                        &mut *(&raw mut (*ptr).data).cast::<core::mem::MaybeUninit<T>>(),
-                    );
-                    let _ = init.__init(data_slot);
-                    (&raw mut (*ptr).borrowed).write(AtomicFlag::new(false));
-                    (&raw mut (*ptr)._tag).write(PhantomData);
-                    Ok(slot.init_ok())
-                }
-            });
-        (initializer, OwnerPerm(PhantomData))
+        (
+            OwnerCellInit {
+                inner: init,
+                _marker: PhantomData,
+            },
+            OwnerPerm(PhantomData),
+        )
+    }
+
+    /// Initialize a new `OwnerCell` in place from an [`pin_init::AlreadyZeroedInit`]
+    /// initializer, preserving [`pin_init::AlreadyZeroedInit`] for enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks.
+    #[must_use]
+    pub fn init_in_place_zeroed<I>(
+        init: I,
+    ) -> (impl pin_init::AlreadyZeroedInit<Self>, OwnerPerm<Tag>)
+    where
+        T: Unpin,
+        I: pin_init::AlreadyZeroedInit<T>,
+    {
+        (
+            OwnerCellInit {
+                inner: init,
+                _marker: PhantomData,
+            },
+            OwnerPerm(PhantomData),
+        )
     }
 
     /// Run `f` with exclusive mutable access to the inner value if the cell is
@@ -142,6 +151,62 @@ impl<T, Tag> OwnerCell<T, Tag> {
     #[must_use]
     pub fn into_inner(self) -> T {
         self.data.into_inner()
+    }
+}
+
+/// In-place initializer for an [`OwnerCell`] and its inner value.
+struct OwnerCellInit<T, Tag, I> {
+    inner: I,
+    _marker: PhantomData<fn(Tag) -> (T, Tag)>,
+}
+
+impl<T: Unpin, Tag, I: pin_init::Init<T, core::convert::Infallible>>
+    pin_init::Init<OwnerCell<T, Tag>, core::convert::Infallible> for OwnerCellInit<T, Tag, I>
+{
+    #[inline]
+    fn __init(
+        self,
+        mut slot: pin_init::PinUninit<'_, OwnerCell<T, Tag>>,
+    ) -> pin_init::InitResult<'_, OwnerCell<T, Tag>, core::convert::Infallible> {
+        let ptr = slot.get_mut().as_mut_ptr();
+        // SAFETY: `ptr` points to exclusively owned, uninitialized
+        // `OwnerCell<T, Tag>` storage. Initializing `data` first ensures that
+        // unwinding leaves `borrowed` and `_tag` untouched.
+        unsafe {
+            let data_slot = pin_init::PinUninit::new(
+                &mut *(&raw mut (*ptr).data).cast::<core::mem::MaybeUninit<T>>(),
+            );
+            let _ = pin_init::unwrap_infallible(self.inner.__init(data_slot));
+            (&raw mut (*ptr).borrowed).write(AtomicFlag::new(false));
+            (&raw mut (*ptr)._tag).write(PhantomData);
+            Ok(slot.init_ok())
+        }
+    }
+}
+
+// SAFETY: zeroed `borrowed` is `AtomicFlag::new(false)`, `_tag` is a zero-sized
+// marker, and the inner initializer completes `data` from its zeroed bytes.
+unsafe impl<T: Unpin, Tag, I: pin_init::AlreadyZeroedInit<T>>
+    pin_init::AlreadyZeroedInit<OwnerCell<T, Tag>> for OwnerCellInit<T, Tag, I>
+{
+    #[inline]
+    unsafe fn __init_on_zeroed(
+        self,
+        mut slot: pin_init::PinUninit<'_, OwnerCell<T, Tag>>,
+    ) -> pin_init::InitOk<'_, OwnerCell<T, Tag>> {
+        let ptr = slot.get_mut().as_mut_ptr();
+        // SAFETY: the caller promises the complete OwnerCell slot is zeroed;
+        // the `data` field is therefore a zeroed slot for `T`.
+        let data_slot = unsafe {
+            pin_init::PinUninit::new(
+                &mut *(&raw mut (*ptr).data).cast::<core::mem::MaybeUninit<T>>(),
+            )
+        };
+        // SAFETY: forwarded from this implementation's caller contract.
+        let _ = unsafe { self.inner.__init_on_zeroed(data_slot) };
+        // SAFETY: zero represents a valid false AtomicFlag, `data` is initialized,
+        // and `_tag` is zero-sized.
+        unsafe { slot.init_ok() }
     }
 }
 

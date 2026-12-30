@@ -1097,7 +1097,6 @@ impl PinHardware {
 /// DMA stream. `pulses` must remain allocated at the same address and must not
 /// be mutated until [`quiesce`] or a successful [`teardown`] stops DMA.
 #[cfg(target_arch = "arm")]
-#[cfg_attr(target_arch = "arm", inline(never))]
 #[must_use]
 pub unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bool {
     // SAFETY: the caller owns the source-mapped tuple and buffer for
@@ -1115,7 +1114,6 @@ pub unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> b
 /// `pin`, and must keep its source buffer allocated even when this returns
 /// `false`.
 #[cfg(target_arch = "arm")]
-#[cfg_attr(target_arch = "arm", inline(never))]
 #[must_use]
 pub unsafe fn quiesce(pin: OutputPin) -> bool {
     // SAFETY: the caller retains exclusive ownership and the live source
@@ -1131,7 +1129,6 @@ pub unsafe fn quiesce(pin: OutputPin) -> bool {
 /// quiesced it, and must keep `pulses` live and immutable until the next
 /// successful [`quiesce`] or [`teardown`].
 #[cfg(target_arch = "arm")]
-#[cfg_attr(target_arch = "arm", inline(never))]
 #[must_use]
 pub unsafe fn restart(pin: OutputPin, pulses: &[u16]) -> bool {
     // SAFETY: the caller has quiesced this exclusively owned tuple and keeps

@@ -63,7 +63,6 @@ const fn join_u128(w0: u32, w1: u32, w2: u32, w3: u32) -> u128 {
     ])
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn load_ratio(storage: &AtomicU32) -> crate::Ratio {
     crate::Ratio::clamped(f32::from_bits(storage.load(Ordering::Relaxed)))
 }
@@ -78,7 +77,6 @@ fn load_percent(storage: &AtomicU32) -> crate::Percent {
     crate::Percent::clamped(f32::from_bits(storage.load(Ordering::Relaxed)))
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn load_motor_torque_constant(storage: &AtomicU32) -> crate::MotorTorqueConstant {
     crate::MotorTorqueConstant::try_from_newton_meters_per_amp(f32::from_bits(
         storage.load(Ordering::Relaxed),
@@ -1197,7 +1195,7 @@ impl<const N: usize> SeqlockField for crate::FirmwareFaultHistory<N> {
     type Storage = SeqlockPair<
         SeqlockPair<SeqlockPair<AtomicU32, AtomicU8>, AtomicU8>,
         SeqlockPair<
-            <[Option<crate::FirmwareFaultRecord>; N] as SeqlockField>::Storage,
+            <[crate::FirmwareFaultRecord; N] as SeqlockField>::Storage,
             SeqlockPair<<usize as SeqlockField>::Storage, <usize as SeqlockField>::Storage>,
         >,
     >;
@@ -1213,7 +1211,7 @@ impl<const N: usize> SeqlockField for crate::FirmwareFaultHistory<N> {
                 second: bool::new_storage(&initial.fatal),
             },
             second: SeqlockPair {
-                first: <[Option<crate::FirmwareFaultRecord>; N] as SeqlockField>::new_storage(
+                first: <[crate::FirmwareFaultRecord; N] as SeqlockField>::new_storage(
                     &initial.records,
                 ),
                 second: SeqlockPair {
@@ -1229,7 +1227,7 @@ impl<const N: usize> SeqlockField for crate::FirmwareFaultHistory<N> {
         u32::store_relaxed(&storage.first.first.first, &value.active_alert_mask);
         crate::FirmwareFaultWireCode::store_relaxed(&storage.first.first.second, &value.code);
         bool::store_relaxed(&storage.first.second, &value.fatal);
-        <[Option<crate::FirmwareFaultRecord>; N] as SeqlockField>::store_relaxed(
+        <[crate::FirmwareFaultRecord; N] as SeqlockField>::store_relaxed(
             &storage.second.first,
             &value.records,
         );
@@ -1243,7 +1241,7 @@ impl<const N: usize> SeqlockField for crate::FirmwareFaultHistory<N> {
             active_alert_mask: u32::load_relaxed(&storage.first.first.first),
             code: crate::FirmwareFaultWireCode::load_relaxed(&storage.first.first.second),
             fatal: bool::load_relaxed(&storage.first.second),
-            records: <[Option<crate::FirmwareFaultRecord>; N] as SeqlockField>::load_relaxed(
+            records: <[crate::FirmwareFaultRecord; N] as SeqlockField>::load_relaxed(
                 &storage.second.first,
             ),
             ring_next: usize::load_relaxed(&storage.second.second.first),

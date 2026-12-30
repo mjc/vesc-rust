@@ -183,31 +183,37 @@ impl<const CAPACITY: usize> FirmwareLog<CAPACITY> {
     }
 
     /// Append bytes, retaining the prefix that fits in the fixed buffer.
+    #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         self.writer().write_bytes(bytes);
     }
 
     /// Append one byte value as allocation-free base-10 ASCII.
+    #[inline]
     pub fn write_u8_decimal(&mut self, value: u8) {
         self.writer().write_u8_decimal(value);
     }
 
     /// Append one unsigned 32-bit integer as allocation-free base-10 ASCII.
+    #[inline]
     pub fn write_u32(&mut self, value: u32) {
         self.writer().write_u32(value);
     }
 
     /// Append one signed 32-bit integer as allocation-free base-10 ASCII.
+    #[inline]
     pub fn write_i32(&mut self, value: i32) {
         self.writer().write_i32(value);
     }
 
     /// Append one unsigned 32-bit integer as allocation-free lowercase `0x`-prefixed hexadecimal.
+    #[inline]
     pub fn write_hex(&mut self, value: u32) {
         self.writer().write_hex(value);
     }
 
     /// Send the complete message through firmware's constant `%s` path.
+    #[inline]
     pub fn flush(&self, _effects: &crate::FirmwareEffects) -> Result<usize, LogError> {
         flush_log(&self.bytes, self.len, self.truncated, self.interior_nul)
     }

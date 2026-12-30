@@ -9,28 +9,28 @@ mod smooth_setpoint;
 pub use smooth_setpoint::{FilteredSlew, FilteredSlewConfig, FilteredSlewMultiplier};
 
 #[cfg(feature = "math")]
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-enum BiquadState {
-    #[default]
-    Bypassed,
-    Active {
-        a0: f32,
-        a1: f32,
-        a2: f32,
-        b1: f32,
-        b2: f32,
-        z1: f32,
-        z2: f32,
-    },
-}
-
 /// Allocation-free direct-form biquad low-pass filter.
 #[cfg(feature = "math")]
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct BiquadLowPass(BiquadState);
+pub struct BiquadLowPass {
+    a0: f32,
+    a1: f32,
+    a2: f32,
+    b1: f32,
+    b2: f32,
+    z1: f32,
+    z2: f32,
+    active: bool,
+}
 
 #[cfg(feature = "math")]
 impl BiquadLowPass {
+    /// Build the bypassed filter without clearing its containing slot.
+    #[must_use]
+    pub fn default_in_place() -> impl crate::pin_init::AlreadyZeroedInit<Self> {
+        crate::pin_init::zeroed()
+    }
+
     /// Configure the cutoff, sample rate, and quality factor.
     pub fn configure(&mut self, frequency: Frequency, sample_rate: SampleRate, quality: f32) {
         let cutoff = frequency.as_hertz();
@@ -45,7 +45,7 @@ impl BiquadLowPass {
             && ratio.is_finite()
             && ratio > 0.0;
         if !valid {
-            self.0 = BiquadState::Bypassed;
+            *self = Self::default();
             return;
         }
         let k = vesc_math::tan_bounded(
@@ -53,7 +53,7 @@ impl BiquadLowPass {
         );
         let norm = 1.0 / (1.0 + k / quality + k * k);
         if !norm.is_finite() {
-            self.0 = BiquadState::Bypassed;
+            *self = Self::default();
             return;
         }
         let a0 = k * k * norm;
@@ -61,48 +61,29 @@ impl BiquadLowPass {
         let a2 = a0;
         let b1 = 2.0 * (k * k - 1.0) * norm;
         let b2 = (1.0 - k / quality + k * k) * norm;
-        let (z1, z2) = match self.0 {
-            BiquadState::Bypassed => (0.0, 0.0),
-            BiquadState::Active { z1, z2, .. } => (z1, z2),
-        };
-        self.0 = BiquadState::Active {
-            a0,
-            a1,
-            a2,
-            b1,
-            b2,
-            z1,
-            z2,
-        };
+        self.a0 = a0;
+        self.a1 = a1;
+        self.a2 = a2;
+        self.b1 = b1;
+        self.b2 = b2;
+        self.active = true;
     }
 
     /// Filter one sample, or return it unchanged while disabled.
     pub fn process(&mut self, input: f32) -> f32 {
-        match &mut self.0 {
-            BiquadState::Bypassed => input,
-            BiquadState::Active {
-                a0,
-                a1,
-                a2,
-                b1,
-                b2,
-                z1,
-                z2,
-            } => {
-                let output = input * *a0 + *z1;
-                *z1 = input * *a1 + *z2 - *b1 * output;
-                *z2 = input * *a2 - *b2 * output;
-                output
-            }
+        if !self.active {
+            return input;
         }
+        let output = input * self.a0 + self.z1;
+        self.z1 = input * self.a1 + self.z2 - self.b1 * output;
+        self.z2 = input * self.a2 - self.b2 * output;
+        output
     }
 
     /// Clear filter history without changing its configuration.
     pub fn reset(&mut self) {
-        if let BiquadState::Active { z1, z2, .. } = &mut self.0 {
-            *z1 = 0.0;
-            *z2 = 0.0;
-        }
+        self.z1 = 0.0;
+        self.z2 = 0.0;
     }
 }
 
@@ -170,24 +151,37 @@ impl MotorKinematicsConfig {
 }
 
 impl<const N: usize> MotorKinematics<N> {
+    /// Patch the non-zero default fields of an already zero-filled `Self`.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to valid, aligned, exclusively owned zero-filled
+    /// storage for `Self`.
+    unsafe fn patch_zeroed_default(ptr: *mut Self) {
+        const {
+            assert!(N > 0, "MotorKinematics capacity must be greater than zero");
+        }
+        // SAFETY: Caller guarantees `ptr` is valid, aligned, and zero-filled.
+        // Every field in `MotorKinematics` (`Rpm`, `Ratio`, `RpmPerSecond`,
+        // `[RpmPerSecond; N]`, `u16`) has a valid all-zero representation matching
+        // `Default::default()` except `window` and `window_schedule`, which are
+        // explicitly initialized below.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).window).write(1);
+            core::ptr::addr_of_mut!((*ptr).window_schedule).write(WindowSchedule::Unconfigured);
+        }
+    }
+
     /// Initialize `ptr` to the default state without staging `[RpmPerSecond; N]` on the stack.
     ///
     /// # Safety
     ///
     /// `ptr` must be valid for writes of `Self` and properly aligned.
     unsafe fn write_default(ptr: *mut Self) {
-        const {
-            assert!(N > 0, "MotorKinematics capacity must be greater than zero");
-        }
         // SAFETY: Caller guarantees `ptr` is valid for writes and aligned.
-        // Every field in `MotorKinematics` (`Rpm`, `Ratio`, `RpmPerSecond`,
-        // `[RpmPerSecond; N]`, `u16`) has a valid all-zero representation matching
-        // `Default::default()` except `window` and `window_schedule`, which are
-        // explicitly initialized immediately after zeroing.
         unsafe {
             ptr.write_bytes(0, 1);
-            core::ptr::addr_of_mut!((*ptr).window).write(1);
-            core::ptr::addr_of_mut!((*ptr).window_schedule).write(WindowSchedule::Unconfigured);
+            Self::patch_zeroed_default(ptr);
         }
     }
 }
@@ -206,17 +200,25 @@ impl<const N: usize> Default for MotorKinematics<N> {
 
 impl<const N: usize> MotorKinematics<N> {
     /// Construct a default tracker directly in place without staging `[Rpm; N]` on the stack.
+    ///
+    /// Implements [`pin_init::AlreadyZeroedInit`] so enclosing
+    /// [`crate::init_zeroed_in_place!`] blocks skip re-zeroing `history`.
     #[must_use]
-    pub fn default_in_place() -> impl pin_init::Init<Self, core::convert::Infallible> {
-        pin_init::init_from_closure(|mut slot: pin_init::PinUninit<'_, Self>| {
-            let ptr = slot.get_mut().as_mut_ptr();
-            // SAFETY: `PinUninit` guarantees `ptr` is valid for writes and properly aligned,
-            // and `write_default` initializes every field of `Self`.
-            unsafe {
-                Self::write_default(ptr);
-                Ok(slot.init_ok())
-            }
-        })
+    pub fn default_in_place() -> impl pin_init::AlreadyZeroedInit<Self> {
+        let init_fn =
+            pin_init::__constrain_zeroed_closure(|mut slot: pin_init::PinUninit<'_, Self>| {
+                let ptr = slot.get_mut().as_mut_ptr();
+                // SAFETY: `already_zeroed_from_closure` guarantees `*ptr` is
+                // zero-filled before invoking this closure, and
+                // `patch_zeroed_default` initializes the remaining non-zero fields.
+                unsafe {
+                    Self::patch_zeroed_default(ptr);
+                    Ok(slot.init_ok())
+                }
+            });
+        // SAFETY: `init_fn` completes initialization of an already zero-filled
+        // `MotorKinematics<N>` with infallible completion.
+        unsafe { pin_init::already_zeroed_from_closure(init_fn) }
     }
 }
 

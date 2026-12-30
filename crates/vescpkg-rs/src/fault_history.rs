@@ -22,7 +22,7 @@ pub struct FirmwareFaultHistory<const N: usize> {
     pub(crate) active_alert_mask: u32,
     pub(crate) code: FirmwareFaultWireCode,
     pub(crate) fatal: bool,
-    pub(crate) records: [Option<FirmwareFaultRecord>; N],
+    pub(crate) records: [FirmwareFaultRecord; N],
     pub(crate) ring_next: usize,
     pub(crate) ring_len: usize,
 }
@@ -33,7 +33,7 @@ impl<const N: usize> Default for FirmwareFaultHistory<N> {
             active_alert_mask: 0,
             code: FirmwareFaultWireCode::from_wire_code(0),
             fatal: false,
-            records: [None; N],
+            records: [FirmwareFaultRecord::default(); N],
             ring_next: 0,
             ring_len: 0,
         }
@@ -162,7 +162,6 @@ impl<const N: usize> FirmwareFaultHistory<N> {
                 .and_then(|pos| pos.checked_rem(N))
                 .and_then(|slot| self.records.get(slot))
                 .copied()
-                .flatten()
             else {
                 continue;
             };
@@ -187,7 +186,7 @@ impl<const N: usize> FirmwareFaultHistory<N> {
         }
         let slot = self.ring_next;
         if let Some(target) = self.records.get_mut(slot) {
-            *target = Some(record);
+            *target = record;
             self.ring_next = slot.checked_add(1).filter(|next| *next < N).unwrap_or(0);
             self.ring_len = self.ring_len.saturating_add(1).min(N);
         }

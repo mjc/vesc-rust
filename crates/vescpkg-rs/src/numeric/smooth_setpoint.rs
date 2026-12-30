@@ -36,6 +36,9 @@ impl FilteredSlewMultiplier {
 #[repr(transparent)]
 struct FilterAlpha(f32);
 
+// SAFETY: `FilterAlpha` is a transparent f32 and zero is its default value.
+unsafe impl crate::pin_init::ZeroInit for FilterAlpha {}
+
 impl FilterAlpha {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn from_time_constant(time_constant: VescSeconds, frequency: SampleRate) -> Self {
@@ -76,21 +79,6 @@ pub struct FilteredSlewConfig {
     pub winddown_time_constant: VescSeconds,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum SetpointMotion {
-    Tracking { filtered_target: Angle, step: Angle },
-    WindDown,
-}
-
-impl Default for SetpointMotion {
-    fn default() -> Self {
-        Self::Tracking {
-            filtered_target: Angle::ZERO,
-            step: Angle::ZERO,
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 /// Fixed-state, second-order filtered and rate-limited angle setpoint.
 pub struct FilteredSlew {
@@ -98,8 +86,10 @@ pub struct FilteredSlew {
     engaging_alpha: FilterAlpha,
     disengaging_alpha: FilterAlpha,
     winddown_alpha: FilterAlpha,
-    motion: SetpointMotion,
+    filtered_target: Angle,
+    step: Angle,
     value: Angle,
+    wind_down: bool,
 }
 
 fn same_source_sign(lhs: Angle, rhs: Angle) -> bool {
@@ -107,6 +97,12 @@ fn same_source_sign(lhs: Angle, rhs: Angle) -> bool {
 }
 
 impl FilteredSlew {
+    /// Build the default filter state without clearing its containing slot.
+    #[must_use]
+    pub fn default_in_place() -> impl crate::pin_init::AlreadyZeroedInit<Self> {
+        crate::pin_init::zeroed()
+    }
+
     /// Update filter coefficients without resetting live motion.
     pub fn configure(&mut self, config: FilteredSlewConfig, frequency: SampleRate) {
         // The second-order step response uses this scale for the target filter.
@@ -122,7 +118,9 @@ impl FilteredSlew {
 
     /// Clear live filter motion while retaining the current configuration.
     pub fn reset(&mut self) {
-        self.motion = SetpointMotion::default();
+        self.filtered_target = Angle::ZERO;
+        self.step = Angle::ZERO;
+        self.wind_down = false;
         self.value = Angle::ZERO;
     }
 
@@ -138,12 +136,10 @@ impl FilteredSlew {
         if !seconds.is_finite() || seconds <= 0.0 {
             return;
         }
-        let (mut filtered_target, mut step) = match self.motion {
-            SetpointMotion::Tracking {
-                filtered_target,
-                step,
-            } => (filtered_target, step),
-            SetpointMotion::WindDown => (self.value, Angle::ZERO),
+        let (mut filtered_target, mut step) = if self.wind_down {
+            (self.value, Angle::ZERO)
+        } else {
+            (self.filtered_target, self.step)
         };
 
         let target_factor = self.target_alpha.factor(multiplier);
@@ -159,10 +155,9 @@ impl FilteredSlew {
         } else {
             step = delta;
         }
-        self.motion = SetpointMotion::Tracking {
-            filtered_target,
-            step,
-        };
+        self.filtered_target = filtered_target;
+        self.step = step;
+        self.wind_down = false;
 
         let limited_step = step.abs().min(max_speed * elapsed * multiplier.factor());
         self.value += limited_step * step.signum();
@@ -170,7 +165,9 @@ impl FilteredSlew {
 
     /// Exponentially decay the current value using the scaled wind-down coefficient.
     pub fn wind_down(&mut self, multiplier: FilteredSlewMultiplier) {
-        self.motion = SetpointMotion::WindDown;
+        self.filtered_target = Angle::ZERO;
+        self.step = Angle::ZERO;
+        self.wind_down = true;
         let retention = (1.0 - self.winddown_alpha.factor(multiplier)).max(0.0);
         self.value *= retention;
     }
@@ -226,11 +223,7 @@ mod tests {
         );
 
         assert_angle_close(setpoint.value(), 0.000_112_55);
-        assert!(matches!(
-            setpoint.motion,
-            SetpointMotion::Tracking { filtered_target, .. }
-                if (filtered_target.as_degrees() - 0.213_527).abs() < EPSILON
-        ));
+        assert!((setpoint.filtered_target.as_degrees() - 0.213_527).abs() < EPSILON);
     }
 
     #[test]
@@ -247,10 +240,8 @@ mod tests {
     #[test]
     fn speed_limit_caps_a_large_internal_step() {
         let mut setpoint = configured();
-        setpoint.motion = SetpointMotion::Tracking {
-            filtered_target: Angle::from_degrees(100.0),
-            step: Angle::from_degrees(100.0),
-        };
+        setpoint.filtered_target = Angle::from_degrees(100.0);
+        setpoint.step = Angle::from_degrees(100.0);
 
         setpoint.update(
             Angle::from_degrees(100.0),
@@ -281,26 +272,13 @@ mod tests {
             elapsed,
         );
 
-        let (
-            SetpointMotion::Tracking {
-                filtered_target: boosted_target,
-                ..
-            },
-            SetpointMotion::Tracking {
-                filtered_target: normal_target,
-                ..
-            },
-        ) = (boosted_filter.motion, normal_filter.motion)
-        else {
-            panic!("expected tracking motion");
-        };
+        let boosted_target = boosted_filter.filtered_target;
+        let normal_target = normal_filter.filtered_target;
         assert!(boosted_target > normal_target);
 
         let mut normal_limit = configured();
-        normal_limit.motion = SetpointMotion::Tracking {
-            filtered_target: Angle::from_degrees(100.0),
-            step: Angle::from_degrees(100.0),
-        };
+        normal_limit.filtered_target = Angle::from_degrees(100.0);
+        normal_limit.step = Angle::from_degrees(100.0);
         let mut boosted_limit = normal_limit;
         normal_limit.update(
             Angle::from_degrees(100.0),
@@ -330,7 +308,9 @@ mod tests {
         setpoint.wind_down(FilteredSlewMultiplier::ONE);
 
         assert_angle_close(setpoint.value(), 10.0 * 0.990_05 * 0.990_05);
-        assert_eq!(setpoint.motion, SetpointMotion::WindDown);
+        assert!(setpoint.wind_down);
+        assert_eq!(setpoint.filtered_target, Angle::ZERO);
+        assert_eq!(setpoint.step, Angle::ZERO);
     }
 
     #[test]
@@ -358,10 +338,8 @@ mod tests {
     fn first_update_after_winddown_restarts_from_the_decayed_value() {
         let mut setpoint = configured();
         setpoint.value = Angle::from_degrees(10.0);
-        setpoint.motion = SetpointMotion::Tracking {
-            filtered_target: Angle::from_degrees(-20.0),
-            step: Angle::from_degrees(-5.0),
-        };
+        setpoint.filtered_target = Angle::from_degrees(-20.0);
+        setpoint.step = Angle::from_degrees(-5.0);
         setpoint.wind_down(FilteredSlewMultiplier::ONE);
         let decayed = setpoint.value;
 
@@ -373,13 +351,9 @@ mod tests {
         );
 
         assert_eq!(setpoint.value, decayed);
-        assert_eq!(
-            setpoint.motion,
-            SetpointMotion::Tracking {
-                filtered_target: decayed,
-                step: Angle::ZERO,
-            }
-        );
+        assert!(!setpoint.wind_down);
+        assert_eq!(setpoint.filtered_target, decayed);
+        assert_eq!(setpoint.step, Angle::ZERO);
     }
 
     #[test]
@@ -392,12 +366,14 @@ mod tests {
             setpoint.winddown_alpha,
         );
         setpoint.value = Angle::from_degrees(3.0);
-        setpoint.motion = SetpointMotion::WindDown;
+        setpoint.wind_down(FilteredSlewMultiplier::ONE);
 
         setpoint.reset();
 
         assert_eq!(setpoint.value, Angle::ZERO);
-        assert_eq!(setpoint.motion, SetpointMotion::default());
+        assert!(!setpoint.wind_down);
+        assert_eq!(setpoint.filtered_target, Angle::ZERO);
+        assert_eq!(setpoint.step, Angle::ZERO);
         assert_eq!(
             configured_alphas,
             (
@@ -412,17 +388,15 @@ mod tests {
     #[test]
     fn configure_does_not_reset_live_motion() {
         let mut setpoint = configured();
-        let motion = SetpointMotion::Tracking {
-            filtered_target: Angle::from_degrees(4.0),
-            step: Angle::from_degrees(0.5),
-        };
+        setpoint.filtered_target = Angle::from_degrees(4.0);
+        setpoint.step = Angle::from_degrees(0.5);
         setpoint.value = Angle::from_degrees(3.0);
-        setpoint.motion = motion;
 
         setpoint.configure(filter_config(), SampleRate::from_hertz(250.0));
 
         assert_eq!(setpoint.value, Angle::from_degrees(3.0));
-        assert_eq!(setpoint.motion, motion);
+        assert_eq!(setpoint.filtered_target, Angle::from_degrees(4.0));
+        assert_eq!(setpoint.step, Angle::from_degrees(0.5));
     }
 
     #[test]

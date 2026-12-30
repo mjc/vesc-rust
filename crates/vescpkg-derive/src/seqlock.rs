@@ -309,6 +309,37 @@ fn load_fields_tree(
     }
 }
 
+fn load_field_inits_tree(
+    fields: &[FieldSpec],
+    crate_path: &Path,
+    storage_expr: &TokenStream,
+    inits: &mut Vec<TokenStream>,
+) {
+    match fields {
+        [] => {}
+        [only] => {
+            let access = only.access.tokens();
+            let ty = &only.ty;
+            let expr = if let Some(spec) = &only.via {
+                let via_ty = &spec.via;
+                let decode_expr = &spec.decode;
+                quote!((#decode_expr)(<#via_ty as #crate_path::SeqlockField>::load_relaxed(#storage_expr)))
+            } else {
+                quote!(#crate_path::__macro_support::seqlock_load_field_init::<#ty>(#storage_expr))
+            };
+            inits.push(quote!(#access: #expr));
+        }
+        slice => {
+            let mid = slice.len() / 2;
+            let (left, right) = slice.split_at(mid);
+            let first_ref = quote!(&(#storage_expr).first);
+            let second_ref = quote!(&(#storage_expr).second);
+            load_field_inits_tree(left, crate_path, &first_ref, inits);
+            load_field_inits_tree(right, crate_path, &second_ref, inits);
+        }
+    }
+}
+
 fn add_trait_bounds(
     generics: &syn::Generics,
     crate_path: &Path,
@@ -382,6 +413,37 @@ fn expand_struct(
         quote!(#[inline])
     };
 
+    let load_methods = if matches!(fields, Fields::Named(_)) && !field_specs.is_empty() {
+        let mut field_inits = Vec::with_capacity(field_specs.len());
+        load_field_inits_tree(&field_specs, crate_path, &storage_ref, &mut field_inits);
+        quote! {
+            #[inline]
+            fn load_relaxed(#storage_ident: &Self::Storage) -> Self {
+                #crate_path::__macro_support::seqlock_load_via_into::<Self>(#storage_ident)
+            }
+
+            #inline_attr
+            fn load_relaxed_into<'__vesc_slot>(
+                #storage_ident: &Self::Storage,
+                __vesc_dst: #crate_path::pin_init::PinUninit<'__vesc_slot, Self>,
+            ) -> #crate_path::pin_init::InitOk<'__vesc_slot, Self> {
+                #crate_path::__macro_support::seqlock_run_init_into(
+                    #crate_path::init_in_place!(Self {
+                        #(#field_inits,)*
+                    }),
+                    __vesc_dst,
+                )
+            }
+        }
+    } else {
+        quote! {
+            #inline_attr
+            fn load_relaxed(#storage_ident: &Self::Storage) -> Self {
+                #load_relaxed_body
+            }
+        }
+    };
+
     let field_impl = quote! {
         impl #impl_generics #crate_path::SeqlockField for #name #ty_generics #where_clause {
             type Storage = #storage_ty;
@@ -396,10 +458,7 @@ fn expand_struct(
                 #store_relaxed_body
             }
 
-            #inline_attr
-            fn load_relaxed(#storage_ident: &Self::Storage) -> Self {
-                #load_relaxed_body
-            }
+            #load_methods
         }
     };
 
@@ -516,53 +575,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn load_relaxed_hoists_calling_and_via_fields_before_struct_literal() {
+    fn named_struct_generates_in_place_load_relaxed_into_without_unsafe() {
         let input: DeriveInput = syn::parse_quote! {
             struct Sample {
                 a: u32,
                 ratio: vescpkg_rs::Ratio,
-                b: f32,
-                signed: SignedRatio,
-                pct: Percent,
-                kt: MotorTorqueConstant,
-                opt: core::option::Option<u32>,
                 #[seqlock(via = u8, encode = encode_tag, decode = decode_tag)]
                 tag: Tag,
                 angle: Angle,
             }
         };
         let output = expand(&input).expect("expand succeeds").to_string();
+        assert!(output.contains("fn load_relaxed_into"));
+        assert!(output.contains("seqlock_run_init_into"));
+        assert!(output.contains("init_in_place ! (Self {"));
+        assert!(output.contains(
+            "a : :: vescpkg_rs :: __macro_support :: seqlock_load_field_init :: < u32 >"
+        ));
+        assert!(output.contains(
+            "ratio : :: vescpkg_rs :: __macro_support :: seqlock_load_field_init :: < vescpkg_rs :: Ratio >"
+        ));
+        assert!(output.contains(
+            "tag : (decode_tag) (< u8 as :: vescpkg_rs :: SeqlockField > :: load_relaxed"
+        ));
+        assert!(output.contains("seqlock_load_via_into :: < Self >"));
+        assert!(!output.contains("unsafe"));
+    }
+
+    #[test]
+    fn tuple_struct_hoists_calling_and_via_fields_before_struct_literal() {
+        let input: DeriveInput = syn::parse_quote! {
+            struct TupleSample(
+                u32,
+                vescpkg_rs::Ratio,
+                #[seqlock(via = u8, encode = encode_tag, decode = decode_tag)] Tag,
+            );
+        };
+        let output = expand(&input).expect("expand succeeds").to_string();
         let let_ratio = output
             .find("let __vesc_f_0 =")
             .expect("ratio hoisted to __vesc_f_0");
-        let let_signed = output
-            .find("let __vesc_f_1 =")
-            .expect("signed ratio hoisted to __vesc_f_1");
-        let let_pct = output
-            .find("let __vesc_f_2 =")
-            .expect("percent hoisted to __vesc_f_2");
-        let let_kt = output
-            .find("let __vesc_f_3 =")
-            .expect("torque constant hoisted to __vesc_f_3");
-        let let_opt = output
-            .find("let __vesc_f_4 =")
-            .expect("option hoisted to __vesc_f_4");
         let let_tag = output
-            .find("let __vesc_f_5 =")
-            .expect("via field hoisted to __vesc_f_5");
+            .find("let __vesc_f_1 =")
+            .expect("via field hoisted to __vesc_f_1");
         let self_lit = output.rfind("Self {").expect("struct literal emitted");
-        assert!(let_ratio < let_signed);
-        assert!(let_signed < let_pct);
-        assert!(let_pct < let_kt);
-        assert!(let_kt < let_opt);
-        assert!(let_opt < let_tag);
+        assert!(let_ratio < let_tag);
         assert!(let_tag < self_lit);
-        assert!(output.contains("ratio : __vesc_f_0"));
-        assert!(output.contains("tag : __vesc_f_5"));
-        assert!(!output.contains("__vesc_f_6"));
-        assert!(output.contains("a : < u32 as"));
-        assert!(output.contains("b : < f32 as"));
-        assert!(output.contains("angle : < Angle as"));
+        assert!(output.contains("1 : __vesc_f_0"));
+        assert!(output.contains("2 : __vesc_f_1"));
+        assert!(!output.contains("__vesc_f_2"));
         assert!(!output.contains("unsafe"));
     }
 

@@ -144,6 +144,42 @@ pub use crate::init::{
 };
 pub use crate::types::loader::{LoaderInfo, PackageProgramAddress};
 
+/// Build an infallible in-place initializer that loads a
+/// [`crate::sync::SeqlockField`] directly into a struct field slot via
+/// [`crate::sync::SeqlockField::load_relaxed_into`].
+#[doc(hidden)]
+#[inline]
+pub fn seqlock_load_field_init<'a, T: crate::sync::SeqlockField + 'a>(
+    storage: &'a T::Storage,
+) -> impl crate::pin_init::Init<T, core::convert::Infallible> + 'a {
+    crate::pin_init::init_from_closure(move |dst| Ok(T::load_relaxed_into(storage, dst)))
+}
+
+/// Materialize a [`crate::sync::SeqlockField`] by delegating to
+/// [`crate::sync::SeqlockField::load_relaxed_into`].
+#[doc(hidden)]
+#[inline]
+pub fn seqlock_load_via_into<T: crate::sync::SeqlockField>(storage: &T::Storage) -> T {
+    let mut slot = core::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: `slot` is local uninitialized storage held exclusively for this
+    // call, and `T::load_relaxed_into` does not move or expose it after returning.
+    let dst = unsafe { crate::pin_init::PinUninit::new(&mut slot) };
+    let ok = T::load_relaxed_into(storage, dst);
+    let _ = ok;
+    // SAFETY: `T::load_relaxed_into` returned `InitOk<'_, T>`, proving `slot` is initialized.
+    unsafe { slot.assume_init() }
+}
+
+/// Run an infallible `Init<T, Infallible>` directly into `dst`, returning `InitOk<'_, T>`.
+#[doc(hidden)]
+#[inline]
+pub fn seqlock_run_init_into<T>(
+    init: impl crate::pin_init::Init<T, core::convert::Infallible>,
+    dst: crate::pin_init::PinUninit<'_, T>,
+) -> crate::pin_init::InitOk<'_, T> {
+    crate::pin_init::unwrap_infallible(init.__init(dst))
+}
+
 /// Drop guard that drops an already-initialized struct field if a later field
 /// fails or unwinds during [`crate::init_in_place!`].
 #[doc(hidden)]
