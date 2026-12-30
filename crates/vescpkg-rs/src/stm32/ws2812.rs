@@ -1,15 +1,109 @@
-//! VESC STM32F4 WS2812 peripheral driver.
+//! Drive WS2812 addressable LED strips, also sold as NeoPixels.
 //!
-//! Each output resolves to a GPIO pad, timer channel, and DMA stream.
-//! Package authors can select a built-in output or validate a custom STM32F405
-//! AF2 mapping with
-//! [`CustomOutputPin::for_stm32f4_af2`](crate::stm32::ws2812::CustomOutputPin::for_stm32f4_af2).
+//! Each LED on a strip contains its own controller. You send one color per LED
+//! down a single data wire, and every LED takes the first color it receives and
+//! passes the rest along. This module offers two drivers for that wire. Both
+//! take a slice of [`Rgb`] or [`Rgbw`] pixels, so you rarely need to think about
+//! the signal itself.
 //!
-//! Package authors should use the safe, target-agnostic `Ws2812Strip` RAII
-//! wrapper, which enforces exclusive peripheral leasing (preventing pin or
-//! shared-timer aliasing), manages pinned DMA half-word storage, and retains
-//! the DMA buffer and peripheral lease if hardware teardown cannot stop DMA.
-//! The low-level `unsafe` functions remain available for custom adapters.
+//! # Quick start
+//!
+//! Light the first two LEDs of a ten-LED strip on STM32 pad `PB6`:
+//!
+//! ```
+//! use vescpkg_rs::stm32::ws2812::{
+//!     OutputDrive, OutputPin, Rgb, Ws2812Error, Ws2812Strip, pulses_for_leds,
+//! };
+//!
+//! type StatusBar = Ws2812Strip<{ pulses_for_leds::<Rgb>(10) }>;
+//!
+//! fn light_status_bar() -> Result<StatusBar, Ws2812Error> {
+//!     let mut bar = StatusBar::try_open_full(OutputPin::B6, OutputDrive::PushPull)?;
+//!     bar.write(&[Rgb::RED, Rgb::GREEN.scaled(64)])?;
+//!     Ok(bar)
+//! }
+//! ```
+//!
+//! Keep the returned strip for as long as you want to update the LEDs. Dropping
+//! it stops the driver and frees the pin.
+//!
+//! # Choosing a driver
+//!
+//! | | [`Ws2812Strip`] | [`Ws2812Bitbang`] |
+//! | --- | --- | --- |
+//! | Works on | `PB6`, `PB7`, `PC6`, `PC7` and the [`CustomOutputPin`] routes | Any [`DigitalPin`](crate::DigitalPin) |
+//! | CPU cost of a write | Fills a buffer, then returns | Busy for the whole frame, about 30 µs per RGB LED |
+//! | Heap memory | 48 bytes per RGB LED, 64 per RGBW LED | None |
+//! | Interrupted mid-frame | Unaffected | May retry, or glitch on some LEDs |
+//!
+//! **If your LEDs are on one of the listed pads, use [`Ws2812Strip`].** It hands
+//! the frame to two pieces of STM32 hardware: a timer that produces the pulses
+//! and a DMA controller that feeds the timer from memory without the CPU.
+//!
+//! Use [`Ws2812Bitbang`] when no such pad is free. "Bitbang" means the CPU
+//! switches the pin itself, in software.
+//!
+//! `PB6` is port B, pad 6, in STM32 terms. The same pad often has a second name
+//! printed on the board or used by the firmware. On many VESCs, for example,
+//! `PB6` is the servo/PPM pin, [`DigitalPin::PPM`](crate::DigitalPin::PPM).
+//!
+//! # One owner per pin
+//!
+//! Opening a strip takes exclusive ownership of its pad. While it is open, a
+//! second strip on the pad, or a GPIO handle for any board pin wired to it,
+//! fails with a "busy" error instead of fighting over the wire. The pad is
+//! freed when the strip is dropped.
+//!
+//! [`Ws2812Strip`] also owns its timer. `PB6` and `PB7` share TIM4, while `PC6`
+//! and `PC7` share TIM3, so only one strip per timer can be open.
+//!
+//! These claims cover code that uses this SDK. They cannot see the VESC firmware
+//! itself, so make sure the pin is not also assigned a job in VESC Tool.
+//!
+//! # Wiring
+//!
+//! - Connect the strip's ground to the VESC's ground, even when the strip has
+//!   its own power supply.
+//! - Connect the data pin to the end of the strip marked `DIN`. Data only
+//!   travels one way.
+//! - Budget up to about 60 mA per LED at full white. A small regulator on the
+//!   controller cannot power a long strip.
+//! - An STM32 pin outputs 3.3 V, and some 5 V strips do not reliably read that
+//!   as high. A level shifter fixes this, as does [`OutputDrive::OpenDrain`]
+//!   with an external pull-up resistor to 5 V on a 5 V-tolerant pad.
+//!
+//! # When to write
+//!
+//! Call the drivers from a [`Worker`](crate::Worker), not from a callback that
+//! has to return quickly. LEDs hold their last color on their own, so you only
+//! need to write when something changes.
+//!
+//! LEDs show a new frame once the wire has been low for a while, which is called
+//! the latch or reset time. Early WS2812s need only a few microseconds. Newer
+//! WS2812Bs need up to about 300 µs.
+//!
+//! [`Ws2812Strip::write`] returns while the frame is still being sent, and
+//! writing again too early cuts that frame short. Leave at least 30 µs per RGB
+//! LED plus 300 µs between writes. For 50 LEDs that is 1.8 ms, so any ordinary
+//! animation rate is fine.
+//!
+//! # Troubleshooting
+//!
+//! | Symptom | Likely cause |
+//! | --- | --- |
+//! | Red and green are swapped | The strip expects RGB order. Use [`ColorOrder::Rgb`]. |
+//! | Colors drift along the strip in a repeating pattern | [`Rgb`] sent to an RGBW strip, or the reverse. |
+//! | Nothing lights up | `DIN` and `DOUT` swapped, no common ground, or [`OutputDrive::OpenDrain`] without a pull-up. |
+//! | Random flicker or wrong first LED | 3.3 V data into a 5 V strip, or writes too close together. |
+//! | LEDs stay lit after the package stops | Expected. Write [`Rgb::OFF`] before dropping the strip. |
+//!
+//! # Lower-level access
+//!
+//! [`Ws2812Strip::paint`] lets you fill the timer pulses directly, and
+//! [`Ws2812Bitbang::write_bytes`] sends bytes exactly as given, which also
+//! covers LEDs with an unusual channel order. The `unsafe` functions `setup`,
+//! `quiesce`, `restart` and `teardown`, available on ARM targets, are for
+//! drivers that manage pins and buffers themselves.
 
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 use core::sync::atomic::{AtomicBool, AtomicUsize};
@@ -39,26 +133,36 @@ pub(crate) use bitbang::{
 };
 pub use pixel::{ColorOrder, Pixel, Rgb, Rgbw, pulses_for_leds};
 
-/// Supported STM32F4 WS2812 output.
+/// A pad that [`Ws2812Strip`] can drive.
+///
+/// The hardware driver needs a pad that is wired inside the chip to a suitable
+/// timer and DMA stream, which is why only certain pads work. For others, use
+/// [`Ws2812Bitbang`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputPin {
-    /// STM32 pin B6, TIM4 channel 1, DMA1 stream 0/channel 2.
+    /// Pad `PB6`, the servo/PPM pin on many VESCs.
+    ///
+    /// Uses TIM4 channel 1 and DMA1 stream 0, channel 2.
     B6,
-    /// STM32 pin B7, TIM4 channel 2, DMA1 stream 3/channel 2.
+    /// Pad `PB7`.
+    ///
+    /// Uses TIM4 channel 2 and DMA1 stream 3, channel 2.
     B7,
-    /// Additional STM32 pin C6, TIM3 channel 1, DMA1 stream 4/channel 5.
+    /// Pad `PC6`.
     ///
-    /// This mapping is not declared by the current VESC package source.
+    /// Uses TIM3 channel 1 and DMA1 stream 4, channel 5. The official VESC
+    /// package library does not define this mapping.
     C6,
-    /// Additional STM32 pin C7, TIM3 channel 2, DMA1 stream 5/channel 5.
+    /// Pad `PC7`.
     ///
-    /// This mapping is not declared by the current VESC package source.
+    /// Uses TIM3 channel 2 and DMA1 stream 5, channel 5. The official VESC
+    /// package library does not define this mapping.
     C7,
-    /// Package-selected STM32F405 AF2 output.
+    /// Another supported pad, checked by [`CustomOutputPin::for_stm32f4_af2`].
     Custom(CustomOutputPin),
 }
 
-/// GPIO port for an STM32F405 AF2 output.
+/// The port half of an STM32 pad name: the `B` in `PB6`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GpioPort {
@@ -72,7 +176,10 @@ pub enum GpioPort {
     D = 3,
 }
 
-/// Timer channel requested for an STM32F405 AF2 output.
+/// A timer output that can produce WS2812 pulses.
+///
+/// The STM32F405 datasheet lists which timer channels reach each pad, in the
+/// alternate function table under AF2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimerChannel {
     /// TIM3 channel 1.
@@ -91,17 +198,44 @@ pub enum TimerChannel {
     Tim4Ch3,
 }
 
-/// A validated STM32F405 AF2 pad, timer channel, and DMA route.
+/// A pad beyond the named [`OutputPin`] variants, checked to have a working
+/// timer and DMA route.
+///
+/// # Examples
+///
+/// The check is a `const fn`, so an unsupported pad can fail the build:
+///
+/// ```
+/// use vescpkg_rs::stm32::ws2812::{CustomOutputPin, GpioPort, OutputPin, TimerChannel};
+///
+/// const LED_PIN: OutputPin =
+///     match CustomOutputPin::for_stm32f4_af2(GpioPort::C, 9, TimerChannel::Tim3Ch4) {
+///         Some(pin) => OutputPin::Custom(pin),
+///         None => panic!("PC9 has no usable timer route"),
+///     };
+/// # let _ = LED_PIN;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustomOutputPin(CompactPinHardware);
 
 impl CustomOutputPin {
-    /// Resolve a supported AF2 output, returning `None` for unsupported routes.
+    /// Look up the route for a pad and timer channel, or return `None` if the
+    /// chip has none.
     ///
-    /// Assumes the target board and `ChibiOS` startup (`palInit`) enabled the
-    /// selected GPIO port's clock in `RCC_AHB1ENR` and that the pad is wired for
-    /// LED output on the package's physical MCU package.
-    /// TIM3 and TIM4 channel 3 both use DMA1 stream 7 and are unsupported.
+    /// | Pads | Timer channel |
+    /// | --- | --- |
+    /// | `PA6`, `PB4`, `PC6` | [`TimerChannel::Tim3Ch1`] |
+    /// | `PA7`, `PB5`, `PC7` | [`TimerChannel::Tim3Ch2`] |
+    /// | `PB1`, `PC9` | [`TimerChannel::Tim3Ch4`] |
+    /// | `PB6`, `PD12` | [`TimerChannel::Tim4Ch1`] |
+    /// | `PB7`, `PD13` | [`TimerChannel::Tim4Ch2`] |
+    ///
+    /// Channel 3 of either timer is not supported, because both need DMA1
+    /// stream 7.
+    ///
+    /// This only checks the chip. Whether your board connects the pad to the
+    /// LEDs, and leaves it free for them, is up to you to confirm. The pad's port
+    /// must also be clocked, which the VESC firmware does at startup.
     #[must_use]
     pub const fn for_stm32f4_af2(port: GpioPort, pin: u8, timer: TimerChannel) -> Option<Self> {
         use GpioPort::{A, B, C, D};
@@ -120,40 +254,50 @@ impl CustomOutputPin {
     }
 }
 
-/// WS2812 output-driver electrical mode.
+/// How the pad drives the data wire.
+///
+/// This depends on how the board is wired. Choose
+/// [`PushPull`](Self::PushPull) unless there is a pull-up resistor on the data
+/// line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputDrive {
-    /// Configure an open-drain output for an external pull-up.
+    /// The pad only pulls the wire low. An external resistor pulls it high.
+    ///
+    /// With a pull-up to 5 V this gives 5 V data from a 3.3 V chip, provided the
+    /// pad is 5 V-tolerant. Without a pull-up the LEDs receive nothing.
     OpenDrain,
-    /// Configure a push-pull alternate-function output.
+    /// The pad drives the wire both high, to 3.3 V, and low.
     PushPull,
 }
 
-/// Failure returned by safe `Ws2812Strip` operations.
+/// An error from [`Ws2812Strip`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Ws2812Error {
-    /// Pulse count is below 2 (data + trailing reset), exceeds `MAX_PULSES`, or
-    /// exceeds the STM32 DMA 16-bit transfer-count limit.
+    /// The pulse count is below 2, above `MAX_PULSES`, or above 65,535, the
+    /// most one DMA transfer can send.
     InvalidPulseCount,
     /// The pad or its STM32 timer is already in use: by another strip, or by a
     /// GPIO handle for a board pin that is wired to the same pad.
     PeripheralBusy,
-    /// No active firmware package runtime is installed to track peripheral leases.
+    /// The package is not running, so there is nowhere to record pin ownership.
     RuntimeUnavailable,
-    /// Firmware heap allocation for the pinned DMA pulse buffer failed.
+    /// The firmware heap has no room for the pulse buffer, which takes two bytes
+    /// per pulse.
     AllocationFailed,
-    /// STM32 timer/DMA setup failed during strip open.
+    /// The timer or DMA stream could not be started. The DMA stream may be in
+    /// use by the firmware.
     HardwareSetupFailed,
-    /// Strip is faulted or closed and cannot accept updates or restarts.
+    /// The strip stopped after an earlier error. Close it and open a new one.
     NotOperational,
-    /// STM32 DMA quiesce failed or reported a DMA error flag.
+    /// DMA did not stop, or reported an error in the previous frame.
     QuiesceFailed,
-    /// The caller's pulse encoder closure reported failure.
+    /// The closure passed to [`Ws2812Strip::paint`] returned `false`.
     EncodeFailed,
-    /// STM32 DMA restart failed after updating pulses.
+    /// DMA could not be started again with the new frame.
     RestartFailed,
-    /// Pixel slice requires more pulses than the strip buffer holds.
+    /// [`Ws2812Strip::write`] was given more pixels than the strip was opened for.
+    /// Nothing was sent, and the strip is still usable.
     TooManyPixels,
 }
 
@@ -170,14 +314,27 @@ impl_error!(Ws2812Error {
     TooManyPixels => "pixel slice exceeds the strip buffer capacity",
 });
 
-/// WS2812 timer compare value encoding a `0` bit at 84 MHz / 105-cycle PWM.
+/// Timer value for a `0` bit: high for 31 of 105 ticks at 84 MHz, about 370 ns.
 pub const ZERO_PULSE: u16 = 31;
-/// WS2812 timer compare value encoding a `1` bit at 84 MHz / 105-cycle PWM.
+/// Timer value for a `1` bit: high for 72 of 105 ticks at 84 MHz, about 860 ns.
 pub const ONE_PULSE: u16 = 72;
-/// WS2812 trailing reset compare value.
+/// Timer value that ends a frame by holding the wire low.
 pub const RESET_PULSE: u16 = 0;
 
-/// Encode one byte into its eight VESC WS2812 PWM duty pulses (MSB first).
+/// Convert one byte to its eight timer pulses, most significant bit first.
+///
+/// Only needed with [`Ws2812Strip::paint`].
+///
+/// # Examples
+///
+/// ```
+/// use vescpkg_rs::stm32::ws2812::{ONE_PULSE, ZERO_PULSE, encode_byte};
+///
+/// let pulses = encode_byte(0b1000_0001);
+/// assert_eq!(pulses[0], ONE_PULSE);
+/// assert_eq!(pulses[1], ZERO_PULSE);
+/// assert_eq!(pulses[7], ONE_PULSE);
+/// ```
 #[must_use]
 pub const fn encode_byte(byte: u8) -> [u16; 8] {
     const fn bit_pulse(byte: u8, bit: u8) -> u16 {
@@ -571,20 +728,72 @@ enum StripState {
     Closed,
 }
 
-/// Safe, target-agnostic RAII owner for one STM32F4 WS2812 circular-DMA strip.
+/// A WS2812 strip driven by a timer and DMA.
 ///
-/// `Ws2812Strip` encapsulates:
-/// - Exclusive leasing of the STM32 output pin and its shared timer/DMA tuple
-///   (`TIM4` for `B6`/`B7` and `Custom` TIM4 routes, `TIM3` for `C6`/`C7` and
-///   `Custom` TIM3 routes), stored in the live package runtime on ARM (zero `.bss`
-///   statics) and a process atomic on host.
-/// - Pinned DMA half-word buffer storage (`DmaHalfWordBuffer` on ARM so moving
-///   `Ws2812Strip` never relocates the DMA source address; inline storage with
-///   host test observability on non-ARM targets).
-/// - Fail-safe RAII teardown: [`Self::close`] lets callers retry a failed
-///   hardware teardown, while [`Drop`] tears down automatically and internally
-///   retains both the pinned DMA buffer and peripheral lease if hardware
-///   refuses to stop DMA.
+/// See the [module documentation](self) for wiring and for help choosing
+/// between this and [`Ws2812Bitbang`].
+///
+/// # Size
+///
+/// `MAX_PULSES` is the most pulses this type can hold: one per bit, plus one to
+/// end the frame. Work it out with [`pulses_for_leds`]. If you are new to Rust,
+/// this is a const generic, much like a non-type template parameter in C++. The
+/// size is part of the type, so a type alias keeps the rest of the code tidy.
+///
+/// On the controller the pulses live on the firmware heap, at two bytes each, so
+/// moving a `Ws2812Strip` is cheap and safe while a frame is being sent.
+///
+/// # Closing
+///
+/// Dropping the strip stops the hardware and frees the pin, like a C++
+/// destructor. The LEDs keep their last color, so write [`Rgb::OFF`] first if
+/// they should go dark, and give that frame time to finish.
+///
+/// If the hardware refuses to stop, dropping the strip leaks its memory and
+/// keeps the pin claimed until the package stops. That is deliberate, because
+/// DMA might still be reading the memory. Call [`close`](Self::close) if you
+/// want to find out and retry.
+///
+/// # Examples
+///
+/// Updating from a worker:
+///
+/// ```
+/// use core::time::Duration;
+/// use vescpkg_rs::stm32::ws2812::{
+///     OutputDrive, OutputPin, Rgb, Ws2812Strip, pulses_for_leds,
+/// };
+/// use vescpkg_rs::{Firmware, FirmwareEffects, Worker};
+///
+/// const LEDS: usize = 10;
+/// type Strip = Ws2812Strip<{ pulses_for_leds::<Rgb>(LEDS) }>;
+///
+/// struct Chaser {
+///     strip: Strip,
+///     lit: usize,
+/// }
+///
+/// impl Worker<()> for Chaser {
+///     type Seed = ();
+///
+///     fn start(_: &(), (): (), _: &Firmware, _: &mut FirmwareEffects) -> Option<Self> {
+///         let strip = Strip::try_open_full(OutputPin::B6, OutputDrive::PushPull).ok()?;
+///         Some(Self { strip, lit: 0 })
+///     }
+///
+///     fn step(&mut self, _: &(), _: &Firmware, _: &mut FirmwareEffects) -> Option<Duration> {
+///         let mut pixels = [Rgb::OFF; LEDS];
+///         if let Some(pixel) = pixels.get_mut(self.lit) {
+///             *pixel = Rgb::BLUE.scaled(32);
+///         }
+///         self.lit = (self.lit + 1) % LEDS;
+///
+///         // Returning `None` ends the worker if the strip has failed.
+///         self.strip.write(&pixels).ok()?;
+///         Some(Duration::from_millis(50))
+///     }
+/// }
+/// ```
 #[must_use = "dropping Ws2812Strip tears down DMA and releases its peripheral lease unless hardware stop fails; call close to retry"]
 pub struct Ws2812Strip<const MAX_PULSES: usize> {
     pin: OutputPin,
@@ -621,15 +830,26 @@ impl<const MAX_PULSES: usize> PartialEq for Ws2812Strip<MAX_PULSES> {
 }
 
 impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
-    /// Exclusively lease `pin`'s STM32 timer/DMA tuple, allocate a pinned pulse
-    /// buffer of `pulse_count` half-words (pixel bits plus one trailing reset
-    /// pulse), initialize all pixels to off (`ZERO_PULSE`), and start circular DMA.
+    /// Open a strip that uses only `pulse_count` of its `MAX_PULSES`, and turn
+    /// its LEDs off.
+    ///
+    /// Use this when the number of LEDs is only known at run time, such as from a
+    /// setting. Get `pulse_count` from [`pulses_for_leds`]. When the number is
+    /// fixed, [`try_open_full`](Self::try_open_full) is simpler.
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812Error`] when `pulse_count` is invalid, the pin or its
-    /// shared timer is already leased, the package runtime is unavailable on
-    /// ARM, buffer allocation fails, or STM32 hardware setup fails.
+    /// - [`InvalidPulseCount`](Ws2812Error::InvalidPulseCount) if `pulse_count`
+    ///   is out of range.
+    /// - [`PeripheralBusy`](Ws2812Error::PeripheralBusy) if the pad or its timer
+    ///   is in use.
+    /// - [`RuntimeUnavailable`](Ws2812Error::RuntimeUnavailable) if the package
+    ///   is not running.
+    /// - [`AllocationFailed`](Ws2812Error::AllocationFailed) if the heap is full.
+    /// - [`HardwareSetupFailed`](Ws2812Error::HardwareSetupFailed) if the timer
+    ///   or DMA does not start.
+    ///
+    /// After an error the pad is free again, unless DMA could not be stopped.
     pub fn try_open(
         pin: OutputPin,
         drive: OutputDrive,
@@ -692,46 +912,86 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         })
     }
 
-    /// Open a strip using the full `MAX_PULSES` buffer capacity.
+    /// Open a strip sized by its type, using all `MAX_PULSES` pulses.
+    ///
+    /// This is the usual way to open a strip. Let [`pulses_for_leds`] work out
+    /// `MAX_PULSES` from the number of LEDs. If the length is only known at run
+    /// time, use [`try_open`](Self::try_open).
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812Error`] under the same conditions as [`Self::try_open`].
+    /// Fails for the same reasons as [`try_open`](Self::try_open).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vescpkg_rs::stm32::ws2812::{
+    ///     OutputDrive, OutputPin, Rgbw, Ws2812Error, Ws2812Strip, pulses_for_leds,
+    /// };
+    ///
+    /// type Headlight = Ws2812Strip<{ pulses_for_leds::<Rgbw>(16) }>;
+    ///
+    /// fn open_headlight() -> Result<Headlight, Ws2812Error> {
+    ///     Headlight::try_open_full(OutputPin::C7, OutputDrive::PushPull)
+    /// }
+    /// ```
     pub fn try_open_full(pin: OutputPin, drive: OutputDrive) -> Result<Self, Ws2812Error> {
         Self::try_open(pin, drive, MAX_PULSES)
     }
 
-    /// Set the wire color order used by [`Self::write`].
+    /// Set the order in which the LEDs expect their colors.
+    ///
+    /// The default is [`ColorOrder::Grb`], which suits WS2812, WS2812B and SK6812
+    /// LEDs. Change it if red and green come out swapped. It takes effect on the
+    /// next [`write`](Self::write).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vescpkg_rs::stm32::ws2812::{
+    ///     ColorOrder, OutputDrive, OutputPin, Rgb, Ws2812Error, Ws2812Strip, pulses_for_leds,
+    /// };
+    ///
+    /// type Strip = Ws2812Strip<{ pulses_for_leds::<Rgb>(8) }>;
+    ///
+    /// fn open_rgb_ordered() -> Result<Strip, Ws2812Error> {
+    ///     let strip = Strip::try_open_full(OutputPin::B6, OutputDrive::PushPull)?;
+    ///     Ok(strip.with_color_order(ColorOrder::Rgb))
+    /// }
+    /// ```
     pub fn with_color_order(mut self, order: ColorOrder) -> Self {
         self.color_order = order;
         self
     }
 
-    /// Return the wire color order used by [`Self::write`].
+    /// Return the color order that [`write`](Self::write) uses.
     #[must_use]
     pub const fn color_order(&self) -> ColorOrder {
         self.color_order
     }
 
-    /// Return the leased STM32 output pin.
+    /// Return the pad this strip drives.
     #[must_use]
     pub const fn pin(&self) -> OutputPin {
         self.pin
     }
 
-    /// Return the configured output-driver electrical mode.
+    /// Return how the pad drives the data wire.
     #[must_use]
     pub const fn drive(&self) -> OutputDrive {
         self.drive
     }
 
-    /// Return the prepared pulse count including the trailing reset pulse.
+    /// Return the number of pulses in a frame, including the one that ends it.
     #[must_use]
     pub const fn pulse_count(&self) -> usize {
         self.storage.len()
     }
 
-    /// Return whether circular DMA is currently running and ready for updates.
+    /// Return whether the strip is started and has not failed.
+    ///
+    /// This stays `true` between frames. It does not mean that a frame is being
+    /// sent right now.
     #[must_use]
     pub const fn is_operational(&self) -> bool {
         match self.state {
@@ -740,7 +1000,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         }
     }
 
-    /// Return whether DMA is currently stopped in a clean quiesced state.
+    /// Return whether the strip was stopped cleanly and can be restarted.
     #[must_use]
     pub const fn is_quiesced(&self) -> bool {
         match self.state {
@@ -749,12 +1009,17 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         }
     }
 
-    /// Stop DMA cleanly without tearing down the peripheral or releasing storage.
+    /// Stop sending, but keep the pin, the timer and the pulses.
+    ///
+    /// If a frame is being sent, it is cut short. Does nothing if the strip is
+    /// already stopped. [`write`](Self::write) and [`paint`](Self::paint) do this
+    /// for you.
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812Error::NotOperational`] if the strip is faulted/closed,
-    /// or [`Ws2812Error::QuiesceFailed`] if hardware cannot stop DMA cleanly.
+    /// - [`NotOperational`](Ws2812Error::NotOperational) if the strip has failed.
+    /// - [`QuiesceFailed`](Ws2812Error::QuiesceFailed) if DMA does not stop
+    ///   cleanly. The strip then counts as failed.
     pub fn quiesce(&mut self) -> Result<(), Ws2812Error> {
         match self.state {
             StripState::Quiesced => return Ok(()),
@@ -772,12 +1037,14 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         }
     }
 
-    /// Restart circular DMA on a previously quiesced strip using its current buffer.
+    /// Send the current pulses again after [`quiesce`](Self::quiesce).
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812Error::NotOperational`] if the strip is not quiesced, or
-    /// [`Ws2812Error::RestartFailed`] if hardware restart fails.
+    /// - [`NotOperational`](Ws2812Error::NotOperational) if the strip is not
+    ///   stopped, or has failed.
+    /// - [`RestartFailed`](Ws2812Error::RestartFailed) if DMA does not start. The
+    ///   strip then counts as failed.
     pub fn restart(&mut self) -> Result<(), Ws2812Error> {
         match self.state {
             StripState::Quiesced => {}
@@ -800,13 +1067,44 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         }
     }
 
-    /// Quiesce DMA (if running), invoke `encode` on the pixel-data pulse slice
-    /// (excluding the trailing `RESET_PULSE`), and restart DMA.
+    /// Fill in the timer pulses yourself, then send them.
+    ///
+    /// Most code should call [`write`](Self::write). Use `paint` when pixels come
+    /// from somewhere other than a slice and you want to avoid a copy, or when
+    /// your LEDs need a layout that [`Pixel`] does not cover.
+    ///
+    /// `encode` receives every pulse except the final one that ends the frame.
+    /// There is one pulse per bit, in the order they are sent, each either
+    /// [`ZERO_PULSE`] or [`ONE_PULSE`]. The slice still holds the previous frame,
+    /// so fill in all of it. Return `true` to send the frame.
+    ///
+    /// Like `write`, this returns while the frame is still being sent, and cuts
+    /// short any earlier frame that has not finished.
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812Error`] if the strip is not operational, DMA quiesce fails,
-    /// `encode` returns `false`, or DMA restart fails.
+    /// - [`EncodeFailed`](Ws2812Error::EncodeFailed) if `encode` returns `false`.
+    ///   Nothing is sent, and the strip stays usable.
+    /// - [`NotOperational`](Ws2812Error::NotOperational),
+    ///   [`QuiesceFailed`](Ws2812Error::QuiesceFailed) or
+    ///   [`RestartFailed`](Ws2812Error::RestartFailed) if the strip has failed or
+    ///   the hardware does not respond.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vescpkg_rs::stm32::ws2812::{Ws2812Error, Ws2812Strip, encode_byte};
+    ///
+    /// /// Set every color byte on the strip to the same value.
+    /// fn fill<const N: usize>(strip: &mut Ws2812Strip<N>, level: u8) -> Result<(), Ws2812Error> {
+    ///     strip.paint(|pulses| {
+    ///         for byte in pulses.chunks_exact_mut(8) {
+    ///             byte.copy_from_slice(&encode_byte(level));
+    ///         }
+    ///         true
+    ///     })
+    /// }
+    /// ```
     pub fn paint(&mut self, encode: impl FnOnce(&mut [u16]) -> bool) -> Result<(), Ws2812Error> {
         match self.state {
             StripState::Running => self.quiesce()?,
@@ -828,12 +1126,42 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         self.restart()
     }
 
-    /// Encode `pixels` from the start of the strip, turning any remaining LEDs off.
+    /// Show `pixels` on the strip, starting with the LED nearest the controller.
+    ///
+    /// LEDs past the end of `pixels` turn off, so an empty slice clears the strip.
+    ///
+    /// Returns once the hardware has started sending, not when it has finished.
+    /// Writing again before the frame is out cuts it short. See
+    /// [When to write](self#when-to-write) for how long to leave.
+    ///
+    /// Use the same pixel type every time: [`Rgb`] for three-color LEDs and
+    /// [`Rgbw`] for LEDs with a white channel.
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812Error::TooManyPixels`] if `pixels` exceeds the strip buffer,
-    /// or any [`Ws2812Error`] returned by [`Self::paint`].
+    /// - [`TooManyPixels`](Ws2812Error::TooManyPixels) if `pixels` does not fit.
+    ///   The LEDs keep showing the previous frame.
+    /// - [`QuiesceFailed`](Ws2812Error::QuiesceFailed) or
+    ///   [`RestartFailed`](Ws2812Error::RestartFailed) if the hardware
+    ///   misbehaves. The strip then has to be closed and opened again.
+    /// - [`NotOperational`](Ws2812Error::NotOperational) if that already happened
+    ///   on an earlier call.
+    ///
+    /// # Examples
+    ///
+    /// Show a battery level from 0 to 10 as a bar of green LEDs:
+    ///
+    /// ```
+    /// use vescpkg_rs::stm32::ws2812::{Rgb, Ws2812Error, Ws2812Strip, pulses_for_leds};
+    ///
+    /// type StatusBar = Ws2812Strip<{ pulses_for_leds::<Rgb>(10) }>;
+    ///
+    /// fn show_level(bar: &mut StatusBar, level: usize) -> Result<(), Ws2812Error> {
+    ///     let lit = [Rgb::GREEN.scaled(64); 10];
+    ///     // The LEDs beyond `level` turn off.
+    ///     bar.write(&lit[..level.min(lit.len())])
+    /// }
+    /// ```
     pub fn write<P: Pixel>(&mut self, pixels: &[P]) -> Result<(), Ws2812Error> {
         match self.state {
             StripState::Running | StripState::Quiesced => {}
@@ -867,15 +1195,26 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         })
     }
 
-    /// Tear down the WS2812 peripheral, releasing the DMA buffer and peripheral
-    /// lease on success.
+    /// Stop the hardware and free the pin, reporting whether it worked.
+    ///
+    /// Dropping the strip does the same thing. Call `close` when you want the
+    /// chance to retry.
     ///
     /// # Errors
     ///
-    /// Returns `Err(self)` when hardware teardown cannot confirm that DMA stopped.
-    /// The strip transitions to a non-operational state while retaining its pinned
-    /// DMA buffer and peripheral lease so callers may retry [`Self::close`] later
-    /// or drop the strip (which retains the buffer safely).
+    /// Gives the strip back if DMA does not stop. It accepts no more frames, but
+    /// it still owns the pin and memory, so you can call `close` again later.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vescpkg_rs::stm32::ws2812::Ws2812Strip;
+    ///
+    /// /// Close the strip, trying once more if the hardware was slow to stop.
+    /// fn close_with_retry<const N: usize>(strip: Ws2812Strip<N>) -> Result<(), Ws2812Strip<N>> {
+    ///     strip.close().or_else(Ws2812Strip::close)
+    /// }
+    /// ```
     pub fn close(mut self) -> Result<(), Self> {
         if self.try_teardown_inner() {
             Ok(())
@@ -938,7 +1277,13 @@ enum DmaBufferState {
     Running,
 }
 
-/// DMA-backed WS2812 pulse buffer with explicit quiesce and teardown ownership.
+/// Pulse storage for code that drives the hardware through its own callbacks.
+///
+/// Most packages want [`Ws2812Strip`], which manages this for them.
+///
+/// The buffer tracks whether DMA may be reading it. It allows changes only while
+/// DMA is stopped, and frees its memory only after a successful
+/// [`teardown`](Self::teardown).
 #[derive(Debug, PartialEq)]
 #[cfg_attr(not(target_arch = "arm"), derive(Clone, Copy))]
 pub struct Ws2812DmaBuffer<const N: usize> {
@@ -947,7 +1292,7 @@ pub struct Ws2812DmaBuffer<const N: usize> {
 }
 
 impl<const N: usize> Ws2812DmaBuffer<N> {
-    /// Build an unallocated, inactive pulse buffer.
+    /// Create an empty buffer without allocating.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -956,7 +1301,12 @@ impl<const N: usize> Ws2812DmaBuffer<N> {
         }
     }
 
-    /// Prepare zero pixels plus the trailing reset pulse and start DMA.
+    /// Allocate `pulse_count` pulses, set every LED to off, and call `setup` to
+    /// start DMA.
+    ///
+    /// Returns `false` if the buffer is already in use, allocation fails, or
+    /// `setup` returns `false`. In that last case `rollback` runs before the
+    /// memory is freed, and it must leave DMA stopped.
     #[must_use]
     pub fn setup(
         &mut self,
@@ -988,7 +1338,11 @@ impl<const N: usize> Ws2812DmaBuffer<N> {
         }
     }
 
-    /// Quiesce DMA, replace pixel pulses, and restart the stable source buffer.
+    /// Call `quiesce` to stop DMA, `encode` to fill in the new pulses, and
+    /// `restart` to send them.
+    ///
+    /// Returns `false` as soon as one of them does. The buffer then accepts no
+    /// more updates until it is torn down and set up again.
     #[must_use]
     pub fn update(
         &mut self,
@@ -1022,7 +1376,10 @@ impl<const N: usize> Ws2812DmaBuffer<N> {
         }
     }
 
-    /// Stop DMA and release storage only after teardown succeeds.
+    /// Call `teardown` to stop DMA, then free the memory.
+    ///
+    /// If `teardown` returns `false`, DMA may still be reading the buffer, so the
+    /// memory is kept and you can try again.
     #[must_use]
     pub fn teardown(&mut self, teardown: impl FnOnce() -> bool) -> bool {
         match self.state {
@@ -1038,7 +1395,7 @@ impl<const N: usize> Ws2812DmaBuffer<N> {
         true
     }
 
-    /// Return whether the stream can currently accept an update.
+    /// Return whether the buffer is ready for [`update`](Self::update).
     #[must_use]
     pub const fn is_operational(&self) -> bool {
         match self.state {
@@ -1215,7 +1572,7 @@ impl PinHardware {
     }
 }
 
-/// Configure and start a circular WS2812 timer/DMA stream.
+/// Set up the timer and DMA for `pin` and send `pulses` once.
 ///
 /// # Safety
 ///

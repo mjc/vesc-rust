@@ -1,34 +1,12 @@
-//! FOC-safe STM32F4 WS2812 bitbang driver for arbitrary GPIO pins.
+//! WS2812 output from the CPU, for pins the timer driver cannot reach.
 //!
-//! Prefer [`super::Ws2812Strip`] (hardware TIM + DMA) whenever a supported
-//! timer channel is available. Use [`Ws2812Bitbang`] when driving a strip on a
-//! pin without a free timer/DMA mapping or when avoiding the DMA pulse buffer
-//! allocation.
+//! The public documentation is on [`Ws2812Bitbang`] and in the parent module.
 //!
-//! # Why this is safe alongside VESC FOC
-//!
-//! Naive WS2812 bitbanging masks interrupts for the entire frame (`300 us` for
-//! 10 LEDs, `1.5 ms` for 50 LEDs), which starves VESC's 20–40 kHz FOC ISR.
-//! [`Ws2812Bitbang`] instead:
-//!
-//! 1. **Masks interrupts only around each bit's HIGH pulse** (`<= 0.80 us` for
-//!    WS2812B) using saved/restored `PRIMASK`, then immediately unmasks during
-//!    the LOW gap so FOC ISRs run freely between bits.
-//! 2. **Auto-calibrates `DWT->CYCCNT`** once against [`crate::FirmwareClock`]
-//!    on [`Ws2812Bitbang::try_open`], eliminating hardcoded clock speeds and
-//!    compiler/flash wait-state `nop` loops.
-//! 3. **Detects preemption across every LOW gap**: if an ISR stretches a LOW
-//!    gap past `max_low_ns` (`35 us`, safely below WS2812's `50 us` latch
-//!    reset), the frame is immediately aborted, held LOW for a full latch
-//!    reset with interrupts enabled, and retried cleanly.
-//! 4. **Excludes hot callbacks at compile time**: transmitting requires
-//!    [`crate::FirmwareEffects`], so [`crate::ImuReadHandler`] and
-//!    [`crate::CustomConfigHandler`] (which only receive [`crate::NoSlowIo`])
-//!    cannot call [`Ws2812Bitbang::write_bytes`].
-//! 5. **Uses atomic `GPIOx_BSRR` writes and RAII ownership**: consumes an
-//!    exclusive [`crate::OwnedDigitalOutputPin`] (or an `unsafe`
-//!    [`crate::stm32::Stm32Pad`]), drives the line LOW on open and drop, and
-//!    never performs read-modify-write on sibling pins of the same GPIO port.
+//! Each bit is a high pulse whose length carries the value, followed by a low
+//! gap whose length barely matters. Interrupts are therefore masked only during
+//! the high pulse, and one that is already waiting runs in the next gap. The gap
+//! is measured, because if it lasts too long the LEDs take it as the end of the
+//! frame.
 
 #[cfg(target_arch = "arm")]
 use core::ptr;
@@ -43,7 +21,7 @@ use crate::{
 
 use super::{ColorOrder, OutputDrive, Pixel};
 
-/// Default number of frame retries after a LOW-gap preemption abort.
+/// How many times [`Ws2812Bitbang`] retries an interrupted frame by default.
 pub const DEFAULT_MAX_RETRIES: u8 = 3;
 
 const MIN_CALIBRATED_CYCLES_PER_US: u32 = 48;
@@ -63,39 +41,66 @@ const DWT_CYCCNT: usize = 0xE000_1004;
 #[cfg(target_arch = "arm")]
 const PAL_MODE_OUTPUT_MID_SPEED: u32 = 1 | (1 << 3);
 
-/// Wire timing parameters for [`Ws2812Bitbang`] in nanoseconds / microseconds.
+/// Signal timing for [`Ws2812Bitbang`].
+///
+/// Start from [`WS2812B`](Self::WS2812B) or [`SK6812`](Self::SK6812). To adjust
+/// one value for an unusual strip, use struct update syntax:
+///
+/// ```
+/// use vescpkg_rs::stm32::ws2812::Ws2812BitbangTiming;
+///
+/// const LONG_RESET: Ws2812BitbangTiming = Ws2812BitbangTiming {
+///     reset_us: 500,
+///     ..Ws2812BitbangTiming::WS2812B
+/// };
+/// assert!(LONG_RESET.is_valid());
+/// ```
+///
+/// Every bit starts with the wire high. A short high pulse is a `0`, a long one
+/// is a `1`, and the wire is low for the rest of the bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ws2812BitbangTiming {
-    /// HIGH pulse duration for a `0` bit in nanoseconds (nominal `350 ns`).
+    /// How long the wire is high for a `0` bit, in nanoseconds.
+    ///
+    /// This is the tightest limit in the protocol. Much above 500 ns, LEDs start
+    /// to read a `1`.
     pub t0h_ns: u32,
-    /// HIGH pulse duration for a `1` bit in nanoseconds (nominal `800 ns`).
+    /// How long the wire is high for a `1` bit, in nanoseconds.
+    ///
+    /// Interrupts are blocked for this long.
     pub t1h_ns: u32,
-    /// Minimum total bit period in nanoseconds (nominal `1250 ns`).
+    /// The shortest time from the start of one bit to the next, in nanoseconds.
     pub period_ns: u32,
-    /// Minimum LOW duration between consecutive rising edges in nanoseconds.
+    /// The shortest time the wire is low between bits, in nanoseconds.
     pub min_low_ns: u32,
-    /// Maximum LOW duration in nanoseconds before assuming an ISR preempted
-    /// long enough to risk early latching (must stay below the LED's reset
-    /// threshold, typically `50_000 ns`).
+    /// The longest the wire may be low between bits before the driver restarts
+    /// the frame, in nanoseconds.
+    ///
+    /// Keep this below the time your LEDs take to reset. Otherwise they may show
+    /// a partial frame before the driver notices.
     pub max_low_ns: u32,
-    /// Inter-frame and post-abort latch reset hold time in microseconds.
+    /// How long to hold the wire low between frames so the LEDs reset, in
+    /// microseconds.
+    ///
+    /// If this is too short, the LEDs treat the next frame as more of the last.
     pub reset_us: u32,
 }
 
 impl Ws2812BitbangTiming {
-    /// Conservative WS2812 / WS2812B timing (800 kHz, 35 us preemption cutoff,
-    /// 80 us latch reset).
+    /// Timing for WS2812 and WS2812B LEDs.
+    ///
+    /// The 300 µs reset covers newer WS2812Bs, which need at least 250 µs. Older
+    /// ones need much less, and the extra wait does them no harm.
     pub const WS2812B: Self = Self {
         t0h_ns: 350,
         t1h_ns: 800,
         period_ns: 1_250,
         min_low_ns: 450,
         max_low_ns: 35_000,
-        reset_us: 80,
+        reset_us: 300,
     };
 
-    /// SK6812 / SK6812-RGBW timing (833 kHz, 50 us preemption cutoff,
-    /// 80 us latch reset).
+    /// Timing for SK6812 LEDs, including the RGBW version.
     pub const SK6812: Self = Self {
         t0h_ns: 300,
         t1h_ns: 600,
@@ -105,7 +110,17 @@ impl Ws2812BitbangTiming {
         reset_us: 80,
     };
 
-    /// Return whether every timing field satisfies basic protocol invariants.
+    /// Return whether the values are consistent and within the range the driver
+    /// supports.
+    ///
+    /// Opening a strip checks this for you. The function is `const`, so you can
+    /// also check a custom timing at compile time:
+    ///
+    /// ```
+    /// use vescpkg_rs::stm32::ws2812::Ws2812BitbangTiming;
+    ///
+    /// const _: () = assert!(Ws2812BitbangTiming::SK6812.is_valid());
+    /// ```
     #[must_use]
     pub const fn is_valid(self) -> bool {
         self.t0h_ns >= 150
@@ -191,20 +206,23 @@ impl BitbangTimingCycles {
     }
 }
 
-/// Failure returned by [`Ws2812Bitbang`] operations.
+/// An error from [`Ws2812Bitbang`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Ws2812BitbangError {
-    /// Firmware did not resolve the pin to a valid STM32F4 GPIO pad (`0..16`).
+    /// This board does not connect the pin to a usable STM32 pad.
     PinUnavailable,
-    /// Could not drive the initial idle-low level on the pin.
+    /// The firmware refused to set the pin low.
     OutputFailed,
-    /// Cortex-M `DWT->CYCCNT` did not advance or failed clock calibration.
+    /// The CPU's cycle counter, which times the pulses, is not running or gave an
+    /// implausible clock speed.
     CycleCounterUnavailable,
-    /// Requested [`Ws2812BitbangTiming`] failed protocol range validation.
+    /// The [`Ws2812BitbangTiming`] failed [`is_valid`](Ws2812BitbangTiming::is_valid).
     InvalidTiming,
-    /// An interrupt or thread switch stretched a LOW gap past `max_low_ns` on
-    /// every attempt; the line was left idle-LOW cleanly.
+    /// Every attempt was interrupted for too long.
+    ///
+    /// The strip is still usable, and may show part of the frame until the next
+    /// successful write.
     Preempted,
 }
 
@@ -343,11 +361,70 @@ pub(crate) const fn bsrr_masks(pin: u32) -> Option<(u32, u32)> {
     Some((1_u32 << pin, 1_u32 << (pin + 16)))
 }
 
-/// FOC-safe, zero-allocation WS2812 bitbang driver for any STM32F4 GPIO pin.
+/// A WS2812 strip driven directly by the CPU, on any digital pin.
 ///
-/// Construct via [`Self::try_open`] from an exclusive [`OwnedDigitalOutputPin`]
-/// (zero `unsafe` in package code), or via [`Self::try_open_pad`] for raw
-/// board-specific STM32F4 pads.
+/// Prefer [`Ws2812Strip`](super::Ws2812Strip) if your LEDs are on a pad it
+/// supports. The [module documentation](super) compares the two.
+///
+/// <div class="warning">
+///
+/// This driver has not been tested on a controller yet. Check it with the wheel
+/// off the ground before you rely on it.
+///
+/// </div>
+///
+/// # Effect on motor control
+///
+/// The VESC firmware controls the motor from an interrupt that runs thousands of
+/// times per second, and delaying it disturbs the motor. Many WS2812 drivers
+/// block interrupts for a whole frame, which is 1.5 ms for 50 LEDs.
+///
+/// This one blocks them for one high pulse at a time, at most about 0.8 µs, and
+/// lets them run between bits. An interrupt can still start that much late, once
+/// per bit. The effect on motor control has not been measured.
+///
+/// # Effect on your code
+///
+/// [`write`](Self::write) keeps the CPU busy until the frame is sent, about 30 µs
+/// per RGB LED or 40 µs per RGBW LED. Lower-priority threads do not run in the
+/// meantime. Call it from a worker that can spare the time.
+///
+/// It needs a [`FirmwareEffects`], which the SDK passes to code that may do slow
+/// work. Callbacks that must return quickly, such as
+/// [`ImuReadHandler`](crate::ImuReadHandler), receive a
+/// [`NoSlowIo`](crate::NoSlowIo) instead, so writing LEDs from one is a compile
+/// error rather than a control problem.
+///
+/// # Interrupted frames
+///
+/// An interrupt between two bits stretches the low gap. If the gap grows beyond
+/// [`max_low_ns`](Ws2812BitbangTiming::max_low_ns), the driver gives up on the
+/// frame, waits for the LEDs to reset, and starts again. After
+/// [`max_retries`](Self::max_retries) extra attempts it returns
+/// [`Preempted`](Ws2812BitbangError::Preempted).
+///
+/// Early WS2812s have been measured to reset after a gap of only about 6 µs, well
+/// under the default limit of 35 µs. On those, an interrupt can split a frame
+/// without the driver noticing, which looks like flicker. Lowering the limit
+/// turns that into retries, but a long frame may then never get through. For
+/// those LEDs, use [`Ws2812Strip`](super::Ws2812Strip).
+///
+/// # Examples
+///
+/// ```
+/// use vescpkg_rs::stm32::ws2812::{Rgb, Ws2812Bitbang};
+/// use vescpkg_rs::{DigitalOutputMode, DigitalPin, Firmware, FirmwareEffects};
+///
+/// fn open_strip(fw: &Firmware, io: &FirmwareEffects) -> Option<Ws2812Bitbang> {
+///     let pin = fw
+///         .gpio()
+///         .into_digital_output(DigitalPin::HW_1, DigitalOutputMode::Output)
+///         .ok()?;
+///     let mut strip = Ws2812Bitbang::try_open(pin, io).ok()?;
+///     strip.write(&[Rgb::new(0, 40, 0); 8], io).ok()?;
+///     Some(strip)
+/// }
+/// ```
 #[must_use = "dropping Ws2812Bitbang drives the line LOW and releases the owned GPIO pin"]
 pub struct Ws2812Bitbang {
     owner: BitbangPinOwner,
@@ -364,6 +441,7 @@ pub struct Ws2812Bitbang {
     last_frame_end: HighResInstant,
 }
 
+/// Wire bytes of a pixel slice. Cloning it restarts a frame without a buffer.
 #[derive(Clone)]
 struct PixelBytes<'a, P: Pixel> {
     pixels: core::slice::Iter<'a, P>,
@@ -419,17 +497,31 @@ impl core::fmt::Debug for Ws2812Bitbang {
 }
 
 impl Ws2812Bitbang {
-    /// Open a FOC-safe WS2812 bitbang strip on an exclusively owned VESC
-    /// digital output pin using default [`Ws2812BitbangTiming::WS2812B`] timing.
+    /// Open a strip of WS2812 or WS2812B LEDs on `pin`.
     ///
-    /// Consumes `pin` so no other subsystem can alias it while the strip is
-    /// open. Drives the line LOW immediately and auto-calibrates `DWT->CYCCNT`
-    /// once against [`FirmwareEffects::firmware`]'s high-resolution clock.
+    /// Get the pin from
+    /// [`Gpio::into_digital_output`](crate::Gpio::into_digital_output). Use
+    /// [`DigitalOutputMode::Output`](crate::DigitalOutputMode::Output) unless the
+    /// board has a pull-up resistor on the data line, in which case use
+    /// [`OpenDrain`](crate::DigitalOutputMode::OpenDrain).
+    ///
+    /// The strip takes over the pin. Get it back with
+    /// [`into_pin`](Self::into_pin), or drop the strip to free it. The LEDs do not
+    /// change until the first write.
+    ///
+    /// Opening takes about 100 µs, while the driver measures the CPU clock to
+    /// work out its timing.
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812BitbangError`] if the pin does not resolve to an STM32
-    /// pad (`0..16`), driving LOW fails, or `DWT->CYCCNT` calibration fails.
+    /// Any error frees the pin.
+    ///
+    /// - [`PinUnavailable`](Ws2812BitbangError::PinUnavailable) if this board
+    ///   does not have the pin.
+    /// - [`OutputFailed`](Ws2812BitbangError::OutputFailed) if the firmware
+    ///   refuses to drive it.
+    /// - [`CycleCounterUnavailable`](Ws2812BitbangError::CycleCounterUnavailable)
+    ///   if the CPU clock cannot be measured.
     pub fn try_open(
         pin: OwnedDigitalOutputPin,
         io: &FirmwareEffects,
@@ -437,14 +529,16 @@ impl Ws2812Bitbang {
         Self::try_open_with_timing(pin, Ws2812BitbangTiming::WS2812B, io)
     }
 
-    /// Open a WS2812 bitbang strip on an exclusively owned VESC digital output
-    /// pin with custom [`Ws2812BitbangTiming`].
+    /// Open a strip with specific signal timing, such as
+    /// [`Ws2812BitbangTiming::SK6812`].
+    ///
+    /// Otherwise the same as [`try_open`](Self::try_open).
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812BitbangError`] if `timing` is invalid, the pin does not
-    /// resolve to a valid STM32 pad (`0..16`), driving LOW fails, or cycle
-    /// counter calibration fails.
+    /// The same as `try_open`, plus
+    /// [`InvalidTiming`](Ws2812BitbangError::InvalidTiming) if `timing` fails
+    /// [`Ws2812BitbangTiming::is_valid`].
     pub fn try_open_with_timing(
         mut pin: OwnedDigitalOutputPin,
         timing: Ws2812BitbangTiming,
@@ -499,22 +593,30 @@ impl Ws2812Bitbang {
         })
     }
 
-    /// Open a WS2812 bitbang strip on a raw STM32F4 [`Stm32Pad`] when the board
-    /// wires LEDs to a pad outside [`DigitalPin`].
+    /// Open a strip on an STM32 pad that has no [`DigitalPin`] name.
     ///
-    /// Configures the pad as a medium-speed push-pull or open-drain output and
-    /// drives it LOW immediately. Dropping restores the pad to input mode.
+    /// Use [`try_open`](Self::try_open) whenever the pin has a name, because the
+    /// SDK can only check ownership of named pins. The pad becomes an output now
+    /// and goes back to being an input when the strip is dropped.
     ///
     /// # Safety
     ///
-    /// The caller must exclusively own `pad` for the lifetime of the returned
-    /// [`Ws2812Bitbang`], ensure its GPIO port clock is enabled in
-    /// `RCC_AHB1ENR`, and ensure driving it with `drive` is electrically safe.
+    /// Until the strip is dropped, the caller must ensure that:
+    ///
+    /// - nothing else, including the firmware and [`Ws2812Strip`](super::Ws2812Strip),
+    ///   uses the pad;
+    /// - the clock for the pad's GPIO port is enabled in `RCC_AHB1ENR`;
+    /// - driving the pad in the chosen `drive` mode cannot damage what is
+    ///   connected to it.
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812BitbangError`] if `timing` is invalid, `pad.pin() >= 16`,
-    /// or `DWT->CYCCNT` calibration fails.
+    /// - [`InvalidTiming`](Ws2812BitbangError::InvalidTiming) if `timing` fails
+    ///   [`Ws2812BitbangTiming::is_valid`].
+    /// - [`PinUnavailable`](Ws2812BitbangError::PinUnavailable) if the pad number
+    ///   is above 15.
+    /// - [`CycleCounterUnavailable`](Ws2812BitbangError::CycleCounterUnavailable)
+    ///   if the CPU clock cannot be measured.
     pub unsafe fn try_open_pad(
         mut pad: Stm32Pad,
         drive: OutputDrive,
@@ -571,25 +673,30 @@ impl Ws2812Bitbang {
         })
     }
 
-    /// Set the wire color order used by [`Self::write`].
+    /// Set the order in which the LEDs expect their colors.
+    ///
+    /// The default is [`ColorOrder::Grb`], which suits WS2812, WS2812B and SK6812
+    /// LEDs. Change it if red and green come out swapped. It takes effect on the
+    /// next [`write`](Self::write).
     pub fn with_color_order(mut self, order: ColorOrder) -> Self {
         self.color_order = order;
         self
     }
 
-    /// Return the wire color order used by [`Self::write`].
+    /// Return the color order that [`write`](Self::write) uses.
     #[must_use]
     pub const fn color_order(&self) -> ColorOrder {
         self.color_order
     }
 
-    /// Return the calibrated CPU clock rate in cycles per microsecond (MHz).
+    /// Return the CPU clock speed measured when the strip was opened, in MHz.
     #[must_use]
     pub const fn cycles_per_us(&self) -> u32 {
         self.cycles_per_us
     }
 
-    /// Return the VESC [`DigitalPin`] when opened from an [`OwnedDigitalOutputPin`].
+    /// Return the pin this strip drives, or `None` if it was opened with
+    /// [`try_open_pad`](Self::try_open_pad).
     #[must_use]
     pub const fn digital_pin(&self) -> Option<DigitalPin> {
         match &self.owner {
@@ -598,29 +705,33 @@ impl Ws2812Bitbang {
         }
     }
 
-    /// Set how many times [`Self::write_bytes`] retries a frame after a LOW-gap
-    /// preemption abort (default: [`DEFAULT_MAX_RETRIES`]).
+    /// Set how many times to retry an interrupted frame. The default is 3.
+    ///
+    /// Each retry can take as long as the frame itself, so this limits how long a
+    /// write can block. Use 0 to skip interrupted frames instead, which suits
+    /// animations that will soon draw another.
     pub const fn set_max_retries(&mut self, retries: u8) {
         self.max_retries = retries;
     }
 
-    /// Return the configured preemption retry limit.
+    /// Return how many times an interrupted frame is retried.
     #[must_use]
     pub const fn max_retries(&self) -> u8 {
         self.max_retries
     }
 
-    /// Stream raw wire-ordered pixel bytes (e.g. GRB for WS2812B or GRBW for
-    /// SK6812) directly onto the pin with zero heap allocation.
+    /// Send bytes to the LEDs exactly as given.
     ///
-    /// Interrupts remain enabled during inter-frame latch waits and every
-    /// inter-bit LOW gap; only each bit's HIGH pulse (`<= 0.80 us`) runs with
-    /// interrupts masked. If an interrupt stretches any LOW gap past
-    /// `max_low_ns`, the partial frame is aborted, latched LOW for `reset_us`
-    /// with interrupts enabled, and retried up to [`Self::max_retries`] times.
+    /// Most code should call [`write`](Self::write), which puts the colors in the
+    /// right order. With this method that is your job: WS2812B LEDs expect green,
+    /// red, then blue for each LED. [`color_order`](Self::color_order) has no
+    /// effect here.
     ///
-    /// Calling from a hot callback such as [`crate::ImuReadHandler`] is
-    /// rejected at compile time because it only provides [`crate::NoSlowIo`]:
+    /// Blocks until the frame is sent, about 10 µs per byte, after waiting for the
+    /// LEDs to reset from the previous one. Does nothing if `bytes` is empty.
+    ///
+    /// Callbacks that must return quickly cannot call this, because they do not
+    /// have a [`FirmwareEffects`]:
     ///
     /// ```compile_fail
     /// use vescpkg_rs::stm32::ws2812::Ws2812Bitbang;
@@ -633,8 +744,8 @@ impl Ws2812Bitbang {
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812BitbangError::Preempted`] if every attempt was
-    /// interrupted past `max_low_ns`.
+    /// [`Preempted`](Ws2812BitbangError::Preempted) if every attempt was
+    /// interrupted for too long.
     pub fn write_bytes(
         &mut self,
         bytes: &[u8],
@@ -646,11 +757,43 @@ impl Ws2812Bitbang {
         self.write_stream(&bytes.iter().copied(), io)
     }
 
-    /// Stream `pixels` onto the pin using the configured color order without buffering the frame.
+    /// Show `pixels` on the strip, starting with the LED nearest the controller.
+    ///
+    /// Blocks until the frame is sent, about 30 µs per [`Rgb`](super::Rgb) LED or
+    /// 40 µs per [`Rgbw`](super::Rgbw) LED, after waiting for the LEDs to reset
+    /// from the previous one. An interrupted frame is sent again from the first
+    /// pixel, which takes longer. See [`set_max_retries`](Self::set_max_retries).
+    ///
+    /// LEDs past the end of `pixels` keep their color, because this driver does
+    /// not know how long the strip is. To turn them off, include
+    /// [`Rgb::OFF`](super::Rgb::OFF) pixels for them. An empty slice does nothing.
+    /// [`Ws2812Strip::write`](super::Ws2812Strip::write) differs on both points.
     ///
     /// # Errors
     ///
-    /// Returns [`Ws2812BitbangError::Preempted`] if every attempt was interrupted past `max_low_ns`.
+    /// [`Preempted`](Ws2812BitbangError::Preempted) if every attempt was
+    /// interrupted for too long. The strip is still usable, but some LEDs may
+    /// show part of the frame.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vescpkg_rs::FirmwareEffects;
+    /// use vescpkg_rs::stm32::ws2812::{Rgb, Ws2812Bitbang, Ws2812BitbangError};
+    ///
+    /// /// Light one LED of an eight-LED strip and turn the others off.
+    /// fn show_position(
+    ///     strip: &mut Ws2812Bitbang,
+    ///     position: usize,
+    ///     io: &FirmwareEffects,
+    /// ) -> Result<(), Ws2812BitbangError> {
+    ///     let mut pixels = [Rgb::OFF; 8];
+    ///     if let Some(pixel) = pixels.get_mut(position) {
+    ///         *pixel = Rgb::BLUE.scaled(32);
+    ///     }
+    ///     strip.write(&pixels, io)
+    /// }
+    /// ```
     pub fn write<P: Pixel>(
         &mut self,
         pixels: &[P],
@@ -688,8 +831,10 @@ impl Ws2812Bitbang {
         Err(Ws2812BitbangError::Preempted)
     }
 
-    /// Drive the pin LOW and recover the [`OwnedDigitalOutputPin`] if opened
-    /// via [`Self::try_open`].
+    /// Close the strip and get its pin back, set low.
+    ///
+    /// Returns `None` if the strip was opened with
+    /// [`try_open_pad`](Self::try_open_pad). The LEDs keep their last color.
     #[must_use]
     pub fn into_pin(mut self) -> Option<OwnedDigitalOutputPin> {
         self.drive_low_idle();
@@ -1061,7 +1206,7 @@ mod tests {
         assert_eq!(f405.period, 210); // 1250 ns
         assert_eq!(f405.min_low, 76); // 452 ns
         assert_eq!(f405.max_low, 5_880); // 35 us
-        assert_eq!(f405.reset_us, 80);
+        assert_eq!(f405.reset_us, 300);
 
         // STM32F411 @ 100 MHz
         let f411 = BitbangTimingCycles::from_cycles_per_us(100, Ws2812BitbangTiming::WS2812B)

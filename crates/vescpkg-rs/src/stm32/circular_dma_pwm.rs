@@ -1,4 +1,8 @@
-//! Explicitly unsafe STM32F4 circular timer/DMA PWM stream.
+//! PWM output from memory on STM32F4, using a timer and a DMA1 stream.
+//!
+//! Each start sends the buffer once. The timer then repeats the last value, so
+//! end the buffer with 0 to leave the pin low. Despite the "circular" in the type
+//! names, DMA circular mode is not used.
 
 #[cfg(all(not(target_arch = "arm"), test, feature = "alloc"))]
 use core::alloc::{GlobalAlloc, Layout};
@@ -295,7 +299,11 @@ pub struct Stm32F4CircularDmaPwmConfig {
     pub dma_flag_shift: u32,
 }
 
-/// Explicitly unsafe owner facade for an STM32F4 circular timer/DMA PWM stream.
+/// Low-level control of one timer channel fed by one DMA1 stream.
+///
+/// Each start sends the buffer once. This type does not claim its hardware, so
+/// its operations are `unsafe`. For LEDs, use
+/// [`Ws2812Strip`](super::ws2812::Ws2812Strip).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stm32F4CircularDmaPwm(Stm32F4CircularDmaPwmConfig);
 
@@ -318,7 +326,7 @@ impl Stm32F4CircularDmaPwm {
         dma1_interrupt_registers(self.0.dma_stream)
     }
 
-    /// Configure and start a circular half-word timer/DMA stream.
+    /// Set up the pad, timer and DMA stream, then send `words` once.
     ///
     /// # Safety
     ///
