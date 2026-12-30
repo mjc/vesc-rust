@@ -2,7 +2,9 @@ use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedUpdate,
     FloatOutBoyLedsConfig,
 };
-use vescpkg_rs::{FirmwareMotorTelemetry, SystemInstant, TickDuration, VescSeconds};
+#[cfg(test)]
+use vescpkg_rs::FirmwareMotorTelemetry;
+use vescpkg_rs::{SystemInstant, TickDuration, VescSeconds};
 
 use super::FloatOutBoyPackageState;
 
@@ -215,8 +217,7 @@ impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn render_step(
         &mut self,
         confirmation: Option<SystemInstant>,
-        frame: Option<FloatOutBoyLedUpdate>,
-        telemetry: FirmwareMotorTelemetry,
+        input: Option<FloatOutBoyLedUpdate>,
         current_time: f32,
         just_opened: bool,
     ) {
@@ -231,17 +232,6 @@ impl FloatOutBoyInternalLedOwner {
             self.renderer
                 .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
         }
-        let input = frame.map(|mut frame| {
-            frame.distance = telemetry.signed_trip_distance().distance().as_meters();
-            frame.battery_level = telemetry.battery_level().as_fraction();
-            frame.moving = telemetry
-                .electrical_speed()
-                .rpm()
-                .as_revolutions_per_minute()
-                .abs()
-                > 10.0;
-            frame
-        });
         // Wait one worker tick after opening so the initial off frame latches.
         if self
             .renderer
@@ -320,13 +310,18 @@ impl FloatOutBoyInternalLedOwner {
         if retry_refresh {
             self.last_step_painted = false;
         } else {
-            self.render_step(
-                snapshot.confirmation,
-                snapshot.frame,
-                telemetry,
-                current_time,
-                just_opened,
-            );
+            let input = snapshot.frame.map(|mut frame| {
+                frame.distance = telemetry.signed_trip_distance().distance().as_meters();
+                frame.battery_level = telemetry.battery_level().as_fraction();
+                frame.moving = telemetry
+                    .electrical_speed()
+                    .rpm()
+                    .as_revolutions_per_minute()
+                    .abs()
+                    > 10.0;
+                frame
+            });
+            self.render_step(snapshot.confirmation, input, current_time, just_opened);
         }
 
         self.step_outcome(snapshot.confirmation, retry_refresh)
