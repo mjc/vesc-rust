@@ -1,5 +1,3 @@
-#[cfg(test)]
-use super::FloatOutBoyPackageState;
 use super::FloatOutBoyShared;
 use crate::package::RideData;
 use crate::protocol::{
@@ -99,18 +97,14 @@ fn sample_telemetry_into(
         *payloads = payloads
             .with_motor_battery_voltage(BatteryVoltage::new(telemetry.input_voltage().voltage()));
     }
+    let mut temps = live.temperatures();
     if mask1.contains(RtMask1::MOSFET_TEMP) {
-        *live = live.with_temperatures(
-            live.temperatures()
-                .with_mosfet(telemetry.mosfet_temperature()),
-        );
+        temps = temps.with_mosfet(telemetry.mosfet_temperature());
     }
     if mask1.contains(RtMask1::MOTOR_TEMP) {
-        *live = live.with_temperatures(
-            live.temperatures()
-                .with_motor(telemetry.motor_temperature()),
-        );
+        temps = temps.with_motor(telemetry.motor_temperature());
     }
+    *live = live.with_temperatures(temps);
     if mask2.contains(RtMask2::DISTANCE_ABS) {
         *live = live.with_distance_abs(telemetry.trip_distance());
     }
@@ -383,24 +377,6 @@ fn sample_telemetry(
     let mut live = FloatOutBoyAllDataLiveValues::default();
     sample_telemetry_into(payloads, telemetry, mask1, mask2, &mut live);
     live
-}
-
-#[cfg(test)]
-impl FloatOutBoyPackageState {
-    fn selected_live_values(
-        &self,
-        request: FloatOutBoyRealtimeSelectedRequest,
-    ) -> FloatOutBoyRealtimeLiveValues {
-        let mask = RtMask1::from_bits_retain(request.mask1());
-        let mut live_values = FloatOutBoyRealtimeLiveValues::default();
-        if mask.contains(RtMask1::LOOP_FREQUENCY) {
-            live_values = live_values.with_control_frequency(self.imu_frequency);
-        }
-        if mask.contains(RtMask1::REMOTE_INPUT) {
-            live_values = live_values.with_remote_input(self.remote_control.input());
-        }
-        live_values
-    }
 }
 
 #[cfg(test)]

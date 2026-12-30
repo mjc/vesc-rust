@@ -172,11 +172,6 @@ impl RemoteControlState {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn set_input(&mut self, input: SignedRatio) {
-        self.input = input;
-    }
-
     pub(super) const fn move_target(self) -> Option<Speed> {
         self.move_target
     }
@@ -333,16 +328,6 @@ impl RemoteControlState {
 
     pub(super) const fn input(self) -> SignedRatio {
         self.input
-    }
-
-    #[cfg(test)]
-    pub(super) fn move_target_for_test(self) -> Option<Speed> {
-        self.move_target
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_move_target_for_test(&mut self, target: Option<Speed>) {
-        self.move_target = target;
     }
 }
 

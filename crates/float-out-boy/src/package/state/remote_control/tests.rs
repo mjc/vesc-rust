@@ -8,6 +8,20 @@ use vescpkg_rs::{
     Angle, Ratio, SampleRate, SignedRatio, Speed, SystemInstant, VescSeconds, WireByte,
 };
 
+impl RemoteControlState {
+    pub(in crate::package::state) fn set_input(&mut self, input: SignedRatio) {
+        self.input = input;
+    }
+
+    pub(in crate::package::state) fn move_target_for_test(self) -> Option<Speed> {
+        self.move_target
+    }
+
+    pub(in crate::package::state) fn set_move_target_for_test(&mut self, target: Option<Speed>) {
+        self.move_target = target;
+    }
+}
+
 fn remote_config(
     deadband: Ratio,
     inverted: bool,

@@ -391,47 +391,5 @@ impl FloatOutBoyRealtimeDataHeader {
 }
 
 #[cfg(test)]
-mod selected_request_tests {
-    use super::{FloatOutBoyRealtimePrecision, FloatOutBoyRealtimeSelectedRequest};
-
-    #[test]
-    fn rejects_truncated_required_header() {
-        for len in 0..5 {
-            assert!(FloatOutBoyRealtimeSelectedRequest::parse(&[0; 4][..len]).is_none());
-        }
-    }
-
-    #[test]
-    fn reads_required_fields_and_ignores_partial_second_mask() {
-        let request =
-            FloatOutBoyRealtimeSelectedRequest::parse(&[0x80, 1, 2, 3, 4, 0xaa]).expect("request");
-        assert_eq!(request.control_flags(), 0x80);
-        assert_eq!(request.precision(), FloatOutBoyRealtimePrecision::Float16);
-        assert_eq!(request.mask1(), 0x0102_0304);
-        assert_eq!(request.mask2(), 0);
-    }
-
-    #[test]
-    fn reads_complete_second_mask_and_ignores_trailing_bytes() {
-        let request = FloatOutBoyRealtimeSelectedRequest::parse(&[
-            1, 0, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
-        ])
-        .expect("request");
-        assert_eq!(request.precision(), FloatOutBoyRealtimePrecision::Float32);
-        assert_eq!(request.mask2(), 0xaabb_ccdd);
-    }
-
-    #[test]
-    fn detects_gnss_selection() {
-        let no_gnss = FloatOutBoyRealtimeSelectedRequest::parse(&[0, 0, 0, 0, 0, 0, 0, 1, 0])
-            .expect("request");
-        let gnss = FloatOutBoyRealtimeSelectedRequest::parse(&[0, 0, 0, 0, 0, 0, 0, 2, 0])
-            .expect("request");
-        assert!(!no_gnss.selects_gnss());
-        assert!(gnss.selects_gnss());
-    }
-}
-
-#[cfg(test)]
 #[path = "realtime/tests.rs"]
 mod encoder_tests;

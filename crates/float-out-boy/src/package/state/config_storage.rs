@@ -194,13 +194,7 @@ pub(in crate::package) fn load_persisted_config_into(
 }
 
 #[cfg(test)]
-pub(in crate::package) fn load_persisted_config(
-    effects: &FirmwareEffects,
-) -> (FloatOutBoyConfig, FloatOutBoyConfigLoadOutcome) {
-    let mut slot = FloatOutBoyConfig::ZEROED;
-    let outcome = load_persisted_config_into(effects, &mut slot);
-    (slot, outcome)
-}
+pub(in crate::package) use super::config_tests::load_persisted_config;
 
 pub(in crate::package) fn store_persisted_config(
     effects: &FirmwareEffects,
@@ -351,7 +345,6 @@ impl FloatOutBoyPackageState {
         self.config.encode_to_image(&mut image);
         image
     }
-
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn request_active_config_persistence(&mut self) {
         let image = self.active_config_image();
@@ -402,41 +395,6 @@ impl FloatOutBoyPackageState {
     ) -> bool {
         self.prove_parked_for_backup(now, should_terminate)
             .is_some()
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn make_parked_for_test(&mut self, now: SystemInstant) {
-        self.all_data_payloads = self
-            .all_data_payloads
-            .with_electrical_speed(vescpkg_rs::ElectricalSpeed::new(vescpkg_rs::Rpm::ZERO));
-        self.all_data_payloads
-            .set_footpad(crate::protocol::FloatOutBoyFootpadSample::new(
-                vescpkg_rs::Voltage::ZERO,
-                vescpkg_rs::Voltage::ZERO,
-                crate::protocol::FloatOutBoyFootpadState::None,
-            ));
-        self.smoothed_motor_erpm = vescpkg_rs::Rpm::ZERO;
-        self.remote_control.set_move_target_for_test(None);
-        self.initialize_shared_time_epochs(now);
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn set_disengage_and_brake_ticks_for_test(
-        &mut self,
-        disengage: SystemInstant,
-        brake: SystemInstant,
-    ) {
-        self.disengage_ticks = disengage;
-        self.idle_brake.set_brake_timer_ticks(brake);
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn take_ready_config_persistence(
-        &mut self,
-        now: SystemInstant,
-    ) -> Option<FloatOutBoyConfigImage> {
-        let parked = self.config_can_persist_now(now, false);
-        self.parked_persistence.take_ready_save(parked)
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -653,18 +611,6 @@ impl FloatOutBoyPackageState {
         self.idle_ticks = now;
     }
 
-    #[cfg(test)]
-    pub(in crate::package) fn commit_custom_config(
-        &mut self,
-        config: &FloatOutBoyConfig,
-        now: SystemInstant,
-    ) {
-        self.replace_active_config(config);
-        let image = config.to_image();
-        self.parked_persistence.request_save(&image);
-        self.idle_ticks = now;
-    }
-
     pub(in crate::package) fn begin_startup_configure(
         &mut self,
         fallback: Option<(&FloatOutBoyConfig, FloatOutBoyConfigLoadOutcome)>,
@@ -676,11 +622,7 @@ impl FloatOutBoyPackageState {
             self.bms.configure(self.config.bms().monitoring_config());
             self.record_persisted_config(outcome);
         } else {
-            #[cfg(test)]
-            {
-                self.config_load_outcome = FloatOutBoyConfigLoadOutcome::Persisted;
-            }
-            self.parked_persistence.supersede();
+            self.record_persisted_config(FloatOutBoyConfigLoadOutcome::Persisted);
         }
         self.initialize_shared_time_epochs(now);
         self.reconfigure_active_config();
@@ -690,23 +632,6 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn finish_startup_configure(&mut self) {
         self.alert_after_configure();
         self.startup = super::StartupConfig::Configured;
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn load_persisted_config_on_main_thread(&mut self, now: SystemInstant) {
-        let (config, outcome) =
-            vescpkg_rs::test_support::with_firmware_effects(load_persisted_config);
-        self.config = config;
-        self.record_persisted_config(outcome);
-        self.initialize_time_epochs(now);
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn configure_loaded_config_on_main_thread(&mut self) {
-        self.reconfigure_active_config();
-        self.apply_config_runtime_state();
-        vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
-        self.finish_startup_configure();
     }
 
     pub(in crate::package) fn startup_configured(&self) -> bool {
@@ -736,51 +661,5 @@ impl FloatOutBoyPackageState {
         let mut raw = [0_u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN];
         self.config.encode_into_bytes(&mut raw);
         raw
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn replace_serialized_config_for_test(
-        &mut self,
-        config: &crate::config::FloatOutBoyConfigImage,
-    ) {
-        self.config.decode_from_bytes(config.as_bytes());
-        self.active_config_dirty = true;
-        self.refresh_runtime_balance_loop_config();
-        self.active_config_dirty = true;
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn balance_config_for_test(
-        &self,
-    ) -> crate::config::FloatOutBoyBalanceView<'_> {
-        self.config.balance()
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn store_serialized_config(&mut self, config: &[u8]) -> bool {
-        let ride = self.all_data_payloads.ride_state();
-        let Some((mut candidate, bms)) = validate_custom_config_candidate(config, ride.mode())
-        else {
-            return false;
-        };
-        sanitize_custom_config_candidate(&mut candidate, ride.run_state());
-        let image = candidate.to_image();
-        let stored = vescpkg_rs::test_support::with_firmware_effects(|effects| {
-            store_persisted_config(effects, &image, ParkedFlashProof::for_test())
-        });
-        if stored {
-            self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
-        }
-        self.apply_settings(&candidate, bms);
-        vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);
-        self.alert_after_configure();
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn configured_loop_time_us() -> u32 {
-        // Refloat 7c72c6d3 hardcodes the main thread to 500 Hz; legacy `hertz`
-        // bytes are retained only as storage-layout padding.
-        crate::config::FLOAT_OUT_BOY_MAIN_THREAD_LOOP_TIME_US
     }
 }
