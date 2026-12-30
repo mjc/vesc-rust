@@ -1,9 +1,8 @@
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedColorOrder, FloatOutBoyLedPin,
-    FloatOutBoyLedPinConfig, FloatOutBoyLedRenderer, FloatOutBoyLedStripFrame,
-    MAX_LED_STRIP_PIXELS,
+    FloatOutBoyLedPinConfig, FloatOutBoyLedRenderer, MAX_LED_STRIP_PIXELS,
 };
-use vescpkg_rs::stm32::ws2812::{Ws2812Strip, encode_bytes};
+use vescpkg_rs::leds::{Color, Grb, Grbw, Pixel, PixelSink, Rgb, Wrgb, Ws2812Error, Ws2812Strip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyLedStripRole {
@@ -48,8 +47,8 @@ fn order_strips(hardware: FloatOutBoyHardwareLedsConfig) -> [OrderedStrip; 3] {
     })
 }
 
-fn strips_pulse_count(strips: &[OrderedStrip]) -> Option<usize> {
-    let mut bits = 0_usize;
+fn strips_byte_count(strips: &[OrderedStrip]) -> Option<usize> {
+    let mut bytes = 0_usize;
     for &strip in strips {
         if strip.count == 0 {
             continue;
@@ -58,20 +57,18 @@ fn strips_pulse_count(strips: &[OrderedStrip]) -> Option<usize> {
         if count > MAX_LED_STRIP_PIXELS {
             return None;
         }
-        let strip_bits = count.checked_mul(strip.color_order.channel_count().saturating_mul(8))?;
-        bits = bits.checked_add(strip_bits)?;
+        let strip_bytes = count.checked_mul(strip.color_order.channel_count())?;
+        bytes = bytes.checked_add(strip_bytes)?;
     }
-    (bits > 0).then(|| bits.saturating_add(1))
+    (bytes > 0).then_some(bytes)
 }
-
-const MAX_PULSES: usize = MAX_LED_STRIP_PIXELS * 3 * 32 + 1;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct FloatOutBoyInternalLedDriver {
     pin: FloatOutBoyLedPin,
     pin_config: FloatOutBoyLedPinConfig,
     strips: [OrderedStrip; 3],
-    strip: Option<Ws2812Strip<MAX_PULSES>>,
+    strip: Option<Ws2812Strip>,
 }
 
 impl FloatOutBoyInternalLedDriver {
@@ -96,19 +93,26 @@ impl FloatOutBoyInternalLedDriver {
         if !hardware.mode.uses_internal_leds() {
             return None;
         }
-        strips_pulse_count(&order_strips(hardware))
+        strips_byte_count(&order_strips(hardware))
+            .and_then(|bytes| bytes.checked_mul(8))
+            .and_then(|bits| bits.checked_add(1))
     }
 
     pub(super) fn open(&mut self) -> bool {
         let Some(pin) = self.pin.ws2812_pin() else {
             return false;
         };
-        let Some(count) = strips_pulse_count(&self.strips) else {
+        let Some(total_bytes) = strips_byte_count(&self.strips) else {
             return false;
         };
-        let Ok(strip) = Ws2812Strip::try_open(pin, self.pin_config.into(), count) else {
+        let Ok(mut strip) = Ws2812Strip::open(pin, self.pin_config.into()) else {
             return false;
         };
+        // Send an initial all-off frame immediately so DMA/timer setup errors
+        // surface on open and strips stay dark until the first rendered frame.
+        if strip.draw(total_bytes, |_| Ok(())).is_err() {
+            return false;
+        }
         self.strip = Some(strip);
         true
     }
@@ -118,20 +122,23 @@ impl FloatOutBoyInternalLedDriver {
     }
 
     pub(super) fn render(&mut self, renderer: &FloatOutBoyLedRenderer) -> bool {
+        let Some(total_bytes) = strips_byte_count(&self.strips) else {
+            return false;
+        };
         let strips = self.strips;
         self.strip.as_mut().is_some_and(|strip| {
             strip
-                .paint(|pulses| encode(&strips, renderer, pulses))
+                .draw(total_bytes, |out| encode(&strips, renderer, out))
                 .is_ok()
         })
     }
 
     pub(super) fn close(&mut self) -> bool {
-        if let Some(strip) = self.strip.take()
-            && let Err(retained) = strip.close()
-        {
-            self.strip = Some(retained);
-            return false;
+        if let Some(strip) = self.strip.as_mut() {
+            if strip.try_stop().is_err() {
+                return false;
+            }
+            self.strip = None;
         }
         true
     }
@@ -145,8 +152,11 @@ impl FloatOutBoyInternalLedDriver {
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn encode(strips: &[OrderedStrip], renderer: &FloatOutBoyLedRenderer, pulses: &mut [u16]) -> bool {
-    let mut pulse_index = 0_usize;
+fn encode(
+    strips: &[OrderedStrip],
+    renderer: &FloatOutBoyLedRenderer,
+    out: &mut impl PixelSink<Error = Ws2812Error>,
+) -> Result<(), Ws2812Error> {
     for &strip in strips {
         if strip.count == 0 {
             continue;
@@ -157,23 +167,17 @@ fn encode(strips: &[OrderedStrip], renderer: &FloatOutBoyLedRenderer, pulses: &m
             FloatOutBoyLedStripRole::Rear => renderer.rear_frame(),
         };
         for pixel_index in 0..usize::from(strip.count) {
-            let (channels, count) = FloatOutBoyLedStripFrame::color_channels(
-                frame.physical_pixel(pixel_index, strip.reversed),
-                strip.color_order,
-            );
-            let Some(dst) = pulses.get_mut(pulse_index..) else {
-                return false;
-            };
-            let Some(written) = encode_bytes(dst, channels.get(..count).unwrap_or_default()) else {
-                return false;
-            };
-            let Some(next) = pulse_index.checked_add(written) else {
-                return false;
-            };
-            pulse_index = next;
+            let color =
+                Color::from_wwrrggbb(frame.physical_pixel(pixel_index, strip.reversed)).gamma();
+            match strip.color_order {
+                FloatOutBoyLedColorOrder::Grb => out.push(Grb::from_color(color))?,
+                FloatOutBoyLedColorOrder::Grbw => out.push(Grbw::from_color(color))?,
+                FloatOutBoyLedColorOrder::Rgb => out.push(Rgb::from_color(color))?,
+                FloatOutBoyLedColorOrder::Wrgb => out.push(Wrgb::from_color(color))?,
+            }
         }
     }
-    pulse_index == pulses.len()
+    Ok(())
 }
 
 #[cfg(test)]

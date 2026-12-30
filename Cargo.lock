@@ -1675,6 +1675,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesc-leds"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "vesc-math",
+]
+
+[[package]]
 name = "vesc-math"
 version = "0.1.0"
 dependencies = [
@@ -1797,6 +1805,7 @@ dependencies = [
  "embedded-io",
  "proptest",
  "rstest",
+ "vesc-leds",
  "vesc-math",
  "vesc-protocol",
  "vesc-units",

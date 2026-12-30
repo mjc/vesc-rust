@@ -769,47 +769,43 @@ impl FirmwareTest {
     #[must_use]
     pub fn ws2812_last_setup(
         &self,
-    ) -> Option<(
-        crate::stm32::ws2812::OutputPin,
-        crate::stm32::ws2812::OutputDrive,
-        usize,
-    )> {
+    ) -> Option<(crate::leds::OutputPin, crate::leds::OutputDrive, usize)> {
         crate::stm32::ws2812::host_last_setup()
     }
 
-    /// Configure whether host [`crate::stm32::ws2812::Ws2812Bitbang`] fails pin resolution.
+    /// Configure whether host [`crate::leds::Ws2812Bitbang`] fails pin resolution.
     pub fn set_ws2812_bitbang_fail_pin_resolve(&self, fail: bool) {
-        crate::stm32::ws2812::set_host_bitbang_fail_pin_resolve(fail);
+        crate::leds::bitbang::set_host_fail_pin_resolve(fail);
     }
 
-    /// Configure whether host [`crate::stm32::ws2812::Ws2812Bitbang`] reports an unavailable cycle counter.
+    /// Configure whether host [`crate::leds::Ws2812Bitbang`] reports an unavailable cycle counter.
     pub fn set_ws2812_bitbang_fail_cycle_counter(&self, fail: bool) {
-        crate::stm32::ws2812::set_host_bitbang_fail_cycle_counter(fail);
+        crate::leds::bitbang::set_host_fail_cycle_counter(fail);
     }
 
     /// Inject `count` simulated LOW-gap preemption aborts on subsequent bitbang writes.
     pub fn set_ws2812_bitbang_preempt_failures(&self, count: usize) {
-        crate::stm32::ws2812::set_host_bitbang_preempt_failures(count);
+        crate::leds::bitbang::set_host_preempt_failures(count);
     }
 
     /// Return how many complete WS2812 bitbang frames were transmitted on host.
     #[must_use]
     pub fn ws2812_bitbang_frame_count(&self) -> usize {
-        crate::stm32::ws2812::host_bitbang_frame_count()
+        crate::leds::bitbang::host_frame_count()
     }
 
     /// Return how many WS2812 bitbang frame retries occurred after preemption aborts.
     #[must_use]
     pub fn ws2812_bitbang_retry_count(&self) -> usize {
-        crate::stm32::ws2812::host_bitbang_retry_count()
+        crate::leds::bitbang::host_retry_count()
     }
 
     /// Return up to the first 64 bytes of the last transmitted WS2812 bitbang frame.
     #[must_use]
     pub fn ws2812_bitbang_last_frame(&self) -> crate::rust_alloc::vec::Vec<u8> {
-        let len = crate::stm32::ws2812::host_bitbang_last_frame_len().min(64);
+        let len = crate::leds::bitbang::host_last_frame_len().min(64);
         let mut buf = crate::rust_alloc::vec![0_u8; len];
-        let copied = crate::stm32::ws2812::host_bitbang_copy_last_frame(&mut buf);
+        let copied = crate::leds::bitbang::host_copy_last_frame(&mut buf);
         buf.truncate(copied);
         buf
     }

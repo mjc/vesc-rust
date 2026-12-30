@@ -15,127 +15,6 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 
-/// Bounded half-word storage prepared for one DMA ownership interval.
-///
-/// Host builds retain inline storage for deterministic tests. ARM builds
-/// acquire exactly the requested firmware allocation.
-#[derive(Debug)]
-#[cfg_attr(not(target_arch = "arm"), derive(Clone, Copy))]
-pub struct DmaHalfWordStorage<const N: usize> {
-    #[cfg(not(target_arch = "arm"))]
-    words: [u16; N],
-    #[cfg(target_arch = "arm")]
-    words: Option<DmaHalfWordBuffer>,
-    len: usize,
-}
-
-impl<const N: usize> DmaHalfWordStorage<N> {
-    /// Build empty storage without allocating firmware memory.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            #[cfg(not(target_arch = "arm"))]
-            words: [0; N],
-            #[cfg(target_arch = "arm")]
-            words: None,
-            len: 0,
-        }
-    }
-
-    /// Prepare exactly `len` half-words for one exclusive DMA owner.
-    ///
-    /// Preparation fails for zero, values beyond `N`, or storage that has not
-    /// been explicitly released from its previous ownership interval.
-    #[must_use]
-    pub fn prepare(&mut self, len: usize) -> bool {
-        if len == 0 || len > N || !self.is_empty() {
-            return false;
-        }
-        #[cfg(not(target_arch = "arm"))]
-        self.words.get_mut(..len).unwrap_or_default().fill(0);
-        #[cfg(target_arch = "arm")]
-        {
-            self.words = DmaHalfWordBuffer::new(len);
-            if self.words.is_none() {
-                return false;
-            }
-        }
-        self.len = len;
-        true
-    }
-
-    /// Return the prepared half-word count.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Return whether no DMA storage is currently prepared.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Borrow the prepared words for exclusive CPU mutation.
-    #[must_use]
-    pub fn as_mut_slice(&mut self) -> Option<&mut [u16]> {
-        let len = self.len;
-        if len == 0 {
-            return None;
-        }
-        #[cfg(not(target_arch = "arm"))]
-        let words = self.words.get_mut(..len);
-        #[cfg(target_arch = "arm")]
-        let words = self.words.as_mut()?.as_mut_slice(len);
-        words
-    }
-
-    /// Borrow the prepared words for DMA.
-    #[must_use]
-    pub fn as_slice(&self) -> Option<&[u16]> {
-        if self.len == 0 {
-            return None;
-        }
-        #[cfg(not(target_arch = "arm"))]
-        let words = self.words.get(..self.len);
-        #[cfg(target_arch = "arm")]
-        let words = self.words.as_ref()?.as_slice(self.len);
-        words
-    }
-
-    /// Release the current ownership interval and its ARM allocation.
-    pub fn release(&mut self) {
-        #[cfg(not(target_arch = "arm"))]
-        self.words.fill(0);
-        #[cfg(target_arch = "arm")]
-        if let Some(words) = self.words.take() {
-            words.release();
-        }
-        self.len = 0;
-    }
-
-    /// Retain any prepared ARM allocation permanently without freeing it.
-    pub fn retain(&mut self) {
-        #[cfg(target_arch = "arm")]
-        if let Some(words) = self.words.take() {
-            words.retain();
-        }
-        self.len = 0;
-    }
-}
-
-impl<const N: usize> PartialEq for DmaHalfWordStorage<N> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<const N: usize> Default for DmaHalfWordStorage<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Firmware-allocated half-word storage whose release is controlled by a DMA owner.
 ///
 /// Dropping this buffer frees the underlying VESC heap allocation automatically;
@@ -210,6 +89,12 @@ impl DmaHalfWordBuffer {
         }
     }
 
+    /// Return the allocated half-word capacity.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Borrow at most `count` initialized half-words for CPU mutation.
     #[must_use]
     pub fn as_mut_slice(&mut self, count: usize) -> Option<&mut [u16]> {
@@ -243,7 +128,7 @@ impl DmaHalfWordBuffer {
         not(target_arch = "arm"),
         allow(
             dead_code,
-            reason = "DmaHalfWordStorage::retain calls this only on ARM targets"
+            reason = "DynamicDmaPulses::retain calls this only on ARM targets"
         )
     )]
     pub fn retain(self) {
@@ -303,7 +188,7 @@ pub struct Stm32F4CircularDmaPwmConfig {
 ///
 /// Each start sends the buffer once. This type does not claim its hardware, so
 /// its operations are `unsafe`. For LEDs, use
-/// [`Ws2812Strip`](super::ws2812::Ws2812Strip).
+/// [`Ws2812Strip`](crate::leds::Ws2812Strip).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stm32F4CircularDmaPwm(Stm32F4CircularDmaPwmConfig);
 
@@ -918,6 +803,7 @@ mod tests {
         let heap = MockHeapGuard::new(0x55);
 
         let mut buffer = DmaHalfWordBuffer::new(4).expect("non-zero allocation succeeds");
+        assert_eq!(buffer.capacity(), 4);
         assert_eq!(heap.live_count(), 1);
         assert_eq!(buffer.as_slice(4), Some([0_u16; 4].as_slice()));
         assert_eq!(buffer.as_slice(5), None);
