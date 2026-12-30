@@ -64,13 +64,24 @@ pub const fn encode_byte(byte: u8) -> [u16; 8] {
 #[must_use]
 pub fn encode_bytes(dst: &mut [u16], bytes: &[u8]) -> Option<usize> {
     let written = bytes.len().checked_mul(8)?;
-    if dst.len() < written {
-        return None;
-    }
-    for (chunk, &byte) in dst.as_chunks_mut::<8>().0.iter_mut().zip(bytes) {
-        *chunk = encode_byte(byte);
-    }
+    let prefix = dst.get_mut(..written)?;
+    encode_bytes_exact(prefix, bytes);
     Some(written)
+}
+
+/// Encode every byte in `bytes` into `dst` (caller ensures `dst.len() >= bytes.len() * 8`).
+pub(crate) fn encode_bytes_exact(dst: &mut [u16], bytes: &[u8]) {
+    for (chunk, &byte) in dst.as_chunks_mut::<8>().0.iter_mut().zip(bytes) {
+        let mut bits = byte;
+        for slot in chunk {
+            *slot = if bits & 0x80 != 0 {
+                ONE_PULSE
+            } else {
+                ZERO_PULSE
+            };
+            bits <<= 1;
+        }
+    }
 }
 
 #[cfg(not(target_arch = "arm"))]

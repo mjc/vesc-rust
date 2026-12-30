@@ -88,31 +88,9 @@ fn headlights_snapshot(renderer: &super::FloatOutBoyLedRenderer) -> (f32, bool, 
 }
 
 #[test]
-fn hue_pixels_match_the_libm_power_reference_for_every_byte() {
+fn hue_pixels_match_vesc_leds_hsv_for_every_byte() {
     for hue in 0_u8..=u8::MAX {
-        let normalized = f32::from(hue) / 255.0 * 3.0;
-        let red = vesc_math::fmod(normalized + 0.5, 3.0);
-        let green = vesc_math::fmod(normalized + 2.5, 3.0);
-        let blue = vesc_math::fmod(normalized + 1.5, 3.0);
-        let tweak = |channel: f32, exponent: f32| {
-            if channel < 1.0 {
-                1.0 - vesc_math::pow(1.0 - channel, exponent)
-            } else if channel < 2.0 {
-                1.0 + vesc_math::pow(channel - 1.0, exponent)
-            } else {
-                0.0
-            }
-        };
-        let channel = |value| {
-            crate::protocol::saturating_trunc_f32_to_u8(
-                super::refloat_cosine_progress(value) * 255.0,
-            )
-        };
-        let expected = super::pack_rgb(
-            channel(tweak(red, 3.2)),
-            channel(tweak(green, 2.4)),
-            channel(tweak(blue, 2.2)),
-        );
+        let expected = vescpkg_rs::leds::Color::from_hsv(hue, u8::MAX).to_wwrrggbb();
         assert_eq!(super::refloat_hue_to_pixel(hue), expected, "hue={hue}");
     }
 }
@@ -316,8 +294,21 @@ fn pixel_blend_matches_refloat_channel_math_for_every_byte_pair() {
         }
     };
     // Pack 4 consecutive `second` values into the 4 independent pixel lanes so every
-    // `(first, second, blend)` combination (256 * 256 * 8 = 524,288) is checked in 1/4 the calls.
-    for blend in [f32::NAN, -1.0, 0.0, 0.1, 0.5, 0.999, 1.0, 2.0] {
+    // `(first, second, blend)` combination (256 * 256 * 10 = 655,360) is checked in 1/4 the calls.
+    // Dyadic fractions (`0`, `0.25`, `0.5`, `0.75`, `1.0`) and out-of-range/NaN inputs match
+    // Refloat float truncation bit-for-bit; non-dyadic fractions stay within 1 LSB (Q0.8).
+    for (blend, max_diff) in [
+        (f32::NAN, 0_u8),
+        (-1.0, 0),
+        (0.0, 0),
+        (0.1, 1),
+        (0.25, 0),
+        (0.5, 0),
+        (0.75, 0),
+        (0.999, 1),
+        (1.0, 0),
+        (2.0, 0),
+    ] {
         for first in 0_u8..=u8::MAX {
             let first_px = from_rgba([first; 4]);
             for base in (0_u8..=u8::MAX).step_by(4) {
@@ -328,10 +319,10 @@ fn pixel_blend_matches_refloat_channel_math_for_every_byte_pair() {
                     from_rgba(second_channels),
                     blend,
                 ));
-                if actual != expected {
-                    assert_eq!(
-                        actual, expected,
-                        "first={first}, second={second_channels:?}, blend={blend}",
+                for (a, e) in actual.into_iter().zip(expected) {
+                    assert!(
+                        a.abs_diff(e) <= max_diff,
+                        "first={first}, second={second_channels:?}, blend={blend}: actual={actual:?}, expected={expected:?}",
                     );
                 }
             }
@@ -369,10 +360,10 @@ fn solid_bar_applies_brightness_on_off_fade_and_blend_like_refloat() {
         ..Default::default()
     };
 
-    frame.render_target(
+    frame.render_target_q8(
         super::color_pixel(bar.primary_color),
-        Ratio::clamped(bar.brightness.as_ratio() * 0.5),
-        Ratio::from_ratio_const(0.5),
+        super::ratio_to_q8(Ratio::clamped(bar.brightness.as_ratio() * 0.5)),
+        super::ratio_to_q8(Ratio::from_ratio_const(0.5)),
     );
 
     let expected = from_rgba([32, 0, 127, 0]);
@@ -457,14 +448,20 @@ fn rainbow_modes_match_refloat_hue_steps_and_strip_offsets() {
         Ratio::FULL,
         0.9,
     );
-    assert_eq!(rgba(frame.physical_pixel(0, false)), [0x7e, 0x00, 0xfe, 0]);
+    assert_eq!(
+        frame.physical_pixel(0, false),
+        super::refloat_hue_to_pixel(9 * 25)
+    );
 
     frame.render_bar(
         &bar(super::FloatOutBoyLedAnimationMode::RainbowFade),
         Ratio::FULL,
         0.25,
     );
-    assert_eq!(rgba(frame.physical_pixel(0, false)), [0xfe, 0x79, 0x00, 0]);
+    assert_eq!(
+        frame.physical_pixel(0, false),
+        super::refloat_hue_to_pixel(64)
+    );
 
     frame.render_bar(
         &bar(super::FloatOutBoyLedAnimationMode::RainbowRoll),
@@ -472,13 +469,8 @@ fn rainbow_modes_match_refloat_hue_steps_and_strip_offsets() {
         0.0,
     );
     assert_eq!(
-        core::array::from_fn(|index| rgba(frame.physical_pixel(index, false))),
-        [
-            [0xf7, 0x00, 0xe2, 0],
-            [0xfe, 0x79, 0x00, 0],
-            [0x00, 0xff, 0x00, 0],
-            [0x00, 0x80, 0xfd, 0],
-        ]
+        core::array::from_fn(|index| frame.physical_pixel(index, false)),
+        [0, 63, 127, 191].map(super::refloat_hue_to_pixel)
     );
 }
 
@@ -500,11 +492,11 @@ fn pulse_and_knight_rider_match_refloat_spatial_frames() {
     assert_eq!(
         core::array::from_fn(|index| rgba(pulse.physical_pixel(index, false))),
         [
-            [0x26, 0, 0xd8, 0],
+            [0x25, 0, 0xd9, 0],
             [0xbf, 0, 0x3f, 0],
             [0xbf, 0, 0x3f, 0],
             [0xbf, 0, 0x3f, 0],
-            [0x26, 0, 0xd8, 0],
+            [0x25, 0, 0xd9, 0],
         ]
     );
 
@@ -521,8 +513,8 @@ fn pulse_and_knight_rider_match_refloat_spatial_frames() {
             [0x90, 0, 0x6e, 0],
             [0xe5, 0, 0x19, 0],
             [0x4c, 0, 0xb2, 0],
-            [0x14, 0, 0xea, 0],
-            [0x14, 0, 0xea, 0],
+            [0x13, 0, 0xeb, 0],
+            [0x13, 0, 0xeb, 0],
         ]
     );
 }
@@ -567,10 +559,10 @@ fn all_transition_modes_match_refloat_frames() {
             0.0,
             7,
             [
-                [0x61, 0xbf, 0x6d, 0],
+                [0x61, 0xa9, 0xbf, 0],
                 [0, 0, 0, 0],
-                [0x61, 0xbf, 0x6d, 0],
-                [0x74, 0xbc, 0x8c, 0],
+                [0x61, 0xa9, 0xbf, 0],
+                [0x74, 0xa7, 0xbf, 0],
             ],
         ),
         (
@@ -578,9 +570,9 @@ fn all_transition_modes_match_refloat_frames() {
             0.0,
             7,
             [
-                [0xbf, 0x3e, 0, 0],
+                [0xbf, 0x3f, 0, 0],
                 [0, 0, 0, 0],
-                [0xbf, 0x3e, 0, 0],
+                [0xbf, 0x3f, 0, 0],
                 [0xbf, 0x4b, 0, 0],
             ],
         ),
@@ -606,7 +598,7 @@ fn footpad_and_status_progress_pixels_match_refloat() {
     };
 
     let mut footpads = FloatOutBoyLedStripFrame::new(5);
-    footpads.render_footpads(Ratio::FULL, Ratio::from_ratio_const(0.5), false, 1.0, 1.0);
+    footpads.render_footpads(Ratio::FULL, Ratio::from_ratio_const(0.5), false, 256, 256);
     assert_eq!(
         channels(&footpads),
         [
@@ -624,8 +616,8 @@ fn footpad_and_status_progress_pixels_match_refloat() {
         super::COLOR_BATTERY,
         0,
         false,
-        1.0,
-        1.0,
+        256,
+        256,
     );
     assert_eq!(
         channels(&battery),
@@ -644,8 +636,8 @@ fn footpad_and_status_progress_pixels_match_refloat() {
         Ratio::ZERO,
         false,
         0.0,
-        1.0,
-        1.0,
+        256,
+        256,
     );
     assert_eq!(
         channels(&low_battery),
@@ -659,14 +651,14 @@ fn footpad_and_status_progress_pixels_match_refloat() {
     );
 
     let mut duty_reversed = FloatOutBoyLedStripFrame::new(5);
-    let red_end_count = super::red_bar_count(5, Ratio::from_ratio_const(0.4));
+    let red_end_count = super::red_bar_count_u8(5, Ratio::from_ratio_const(0.4));
     duty_reversed.render_status_progress(
         Ratio::from_ratio_const(0.8),
         super::COLOR_DUTY,
         red_end_count,
         true,
-        1.0,
-        1.0,
+        256,
+        256,
     );
     assert_eq!(
         channels(&duty_reversed),
@@ -687,7 +679,7 @@ fn current_saturation_progress_pixels_match_refloat() {
         (super::COLOR_BATTERY_CURRENT, 0.2, [0, 0xff, 0x80, 0]),
     ] {
         let mut frame = FloatOutBoyLedStripFrame::new(5);
-        frame.render_status_progress(Ratio::from_ratio_const(value), color, 0, false, 1.0, 1.0);
+        frame.render_status_progress(Ratio::from_ratio_const(value), color, 0, false, 256, 256);
         assert_eq!(rgba(frame.physical_pixel(0, false)), expected);
     }
 }
@@ -1054,7 +1046,7 @@ fn composed_status_idle_and_sensor_fade_follow_source_order() {
     let mut renderer = renderer_with_strip_count(config, 2, 0, 0);
 
     renderer.update(&config, Some(frame), secs(1.0));
-    assert_eq!(pixel(&renderer), [1, 1, 1, 0]);
+    assert_eq!(pixel(&renderer), [2, 2, 2, 0]);
 
     for tick in 1..=40 {
         renderer.update(
@@ -1076,7 +1068,7 @@ fn composed_status_idle_and_sensor_fade_follow_source_order() {
     assert_eq!(pixel(&renderer), [0, 0x3a, 0x4d, 0]);
 
     renderer.update(&config, Some(frame), secs(1.0 + 44.0 / 30.0));
-    assert_eq!(pixel(&renderer), [0x1c, 0x3b, 0x45, 0]);
+    assert_eq!(pixel(&renderer), [0x1c, 0x3c, 0x46, 0]);
 }
 
 #[test]
@@ -1646,8 +1638,8 @@ fn battery_status_colors_low_bar_red_up_to_configured_red_bar_percentage() {
         Ratio::from_ratio_const(0.20),
         false,
         0.0,
-        1.0,
-        1.0,
+        256,
+        256,
     );
     assert_eq!(low.pixels()[0], super::COLOR_RED_BAR);
 
@@ -1658,8 +1650,8 @@ fn battery_status_colors_low_bar_red_up_to_configured_red_bar_percentage() {
         Ratio::from_ratio_const(0.20),
         false,
         0.0,
-        1.0,
-        1.0,
+        256,
+        256,
     );
     assert_eq!(normal.pixels()[0], super::COLOR_BATTERY);
 }

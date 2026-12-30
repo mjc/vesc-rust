@@ -377,11 +377,11 @@ fn decode_led_effects(bytes: &[u8]) -> Option<FloatOutBoyLedsConfig> {
     decode_led_effects_into(bytes, &mut out).then_some(out)
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn decode_led_effects_into(bytes: &[u8], out: &mut FloatOutBoyLedsConfig) -> bool {
     decode_led_effects_opt(bytes, Some(out))
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConfig>) -> bool {
     let mut cursor = CustomConfigCursor::new(bytes, 0);
     let Some(on) = led_flag(&mut cursor) else {
@@ -410,37 +410,28 @@ fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConf
         config.lifted.lights_off = lights_off;
         config.lifted.status_on_front = status_on_front;
     }
-    let valid_bars = if let Some(config) = out.as_deref_mut() {
-        decode_led_bar_into(&mut cursor, &mut config.front)
-            && decode_led_bar_into(&mut cursor, &mut config.rear)
-            && decode_led_bar_into(&mut cursor, &mut config.headlights)
-            && decode_led_bar_into(&mut cursor, &mut config.taillights)
-    } else {
-        decode_led_bar_opt(&mut cursor, None)
-            && decode_led_bar_opt(&mut cursor, None)
-            && decode_led_bar_opt(&mut cursor, None)
-            && decode_led_bar_opt(&mut cursor, None)
-    };
-    if !valid_bars {
+    if !(decode_led_bar_opt(&mut cursor, out.as_deref_mut().map(|c| &mut c.front))
+        && decode_led_bar_opt(&mut cursor, out.as_deref_mut().map(|c| &mut c.rear))
+        && decode_led_bar_opt(&mut cursor, out.as_deref_mut().map(|c| &mut c.headlights))
+        && decode_led_bar_opt(&mut cursor, out.as_deref_mut().map(|c| &mut c.taillights)))
+    {
         return false;
     }
     let mut brightness_headlights_off = Ratio::ZERO;
-    if !read_led_ratio(&mut cursor, &mut brightness_headlights_off) {
-        return false;
-    }
     let mut brightness_headlights_on = Ratio::ZERO;
-    if !read_led_ratio(&mut cursor, &mut brightness_headlights_on) {
+    let mut duty_threshold = Ratio::ZERO;
+    let mut red_bar_percentage = Ratio::ZERO;
+    if !read_led_ratio(&mut cursor, &mut brightness_headlights_off)
+        || !read_led_ratio(&mut cursor, &mut brightness_headlights_on)
+    {
         return false;
     }
     let Some(show_sensors_while_running) = led_flag(&mut cursor) else {
         return false;
     };
-    let mut duty_threshold = Ratio::ZERO;
-    if !read_led_ratio(&mut cursor, &mut duty_threshold) {
-        return false;
-    }
-    let mut red_bar_percentage = Ratio::ZERO;
-    if !read_led_ratio(&mut cursor, &mut red_bar_percentage) {
+    if !read_led_ratio(&mut cursor, &mut duty_threshold)
+        || !read_led_ratio(&mut cursor, &mut red_bar_percentage)
+    {
         return false;
     }
     let Some(idle_timeout) = cursor.be_u16() else {
@@ -454,11 +445,7 @@ fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConf
         config.status.red_bar_percentage = red_bar_percentage;
         config.status.idle_timeout = idle_timeout;
     }
-    if let Some(config) = out {
-        decode_led_bar_into(&mut cursor, &mut config.status_idle)
-    } else {
-        decode_led_bar_opt(&mut cursor, None)
-    }
+    decode_led_bar_opt(&mut cursor, out.map(|c| &mut c.status_idle))
 }
 
 fn decode_led_hardware(bytes: &[u8]) -> Option<FloatOutBoyHardwareLedsConfig> {
@@ -527,13 +514,6 @@ fn read_led_ratio(cursor: &mut CustomConfigCursor<'_>, out: &mut Ratio) -> bool 
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn decode_led_bar_into(
-    cursor: &mut CustomConfigCursor<'_>,
-    out: &mut FloatOutBoyLedBarConfig,
-) -> bool {
-    decode_led_bar_opt(cursor, Some(out))
-}
-
 fn decode_led_bar_opt(
     cursor: &mut CustomConfigCursor<'_>,
     out: Option<&mut FloatOutBoyLedBarConfig>,

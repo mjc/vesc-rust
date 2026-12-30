@@ -74,6 +74,7 @@ impl InternalLedSharedState {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(in crate::package) enum LedCommand {
     None,
@@ -84,6 +85,7 @@ pub(in crate::package) enum LedCommand {
 }
 
 /// Snapshot taken under the state lock and rendered outside it by `FloatOutBoyAuxWorker`.
+#[cfg(test)]
 pub(in crate::package) struct InternalLedStepSnapshot {
     pub(in crate::package) command: LedCommand,
     pub(in crate::package) operational: Option<bool>,
@@ -91,6 +93,7 @@ pub(in crate::package) struct InternalLedStepSnapshot {
     pub(in crate::package) frame: Option<FloatOutBoyLedUpdate>,
 }
 
+#[cfg(test)]
 impl InternalLedStepSnapshot {
     pub(in crate::package) fn needs_clock(&self) -> bool {
         self.frame.is_some()
@@ -178,27 +181,105 @@ impl FloatOutBoyInternalLedOwner {
         closed
     }
 
+    pub(in crate::package) fn config_mut(&mut self) -> &mut FloatOutBoyLedsConfig {
+        &mut self.config
+    }
+
+    pub(in crate::package) fn needs_frame(&self) -> bool {
+        self.driver.is_some() && self.renderer.needs_frame(&self.config)
+    }
+
+    /// Open a replacement driver using the already-decoded `self.config` and `hardware`.
     #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn open_with_hardware(
+        &mut self,
+        hardware: &FloatOutBoyHardwareLedsConfig,
+    ) -> bool {
+        if !hardware.mode.uses_internal_leds() {
+            self.driver = None;
+            return false;
+        }
+        let driver = self
+            .driver
+            .insert(FloatOutBoyInternalLedDriver::new(hardware));
+        if !driver.open() {
+            self.driver = None;
+            return false;
+        }
+        self.renderer.reset(hardware, &self.config, 0.0);
+        true
+    }
+
+    /// Advance the renderer and paint the active driver in place.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn render_step(
+        &mut self,
+        confirmation: Option<SystemInstant>,
+        frame: Option<FloatOutBoyLedUpdate>,
+        telemetry: FirmwareMotorTelemetry,
+        current_time: f32,
+        just_opened: bool,
+    ) {
+        #[cfg(test)]
+        {
+            self.last_step_painted = false;
+        }
+        let Some(driver) = self.driver.as_mut() else {
+            return;
+        };
+        if let Some(timestamp) = confirmation {
+            self.renderer
+                .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
+        }
+        let input = frame.map(|mut frame| {
+            frame.distance = telemetry.signed_trip_distance().distance().as_meters();
+            frame.battery_level = telemetry.battery_level().as_fraction();
+            frame.moving = telemetry
+                .electrical_speed()
+                .rpm()
+                .as_revolutions_per_minute()
+                .abs()
+                > 10.0;
+            frame
+        });
+        // Wait one worker tick after opening so the initial off frame latches.
+        if self
+            .renderer
+            .update(&self.config, input, VescSeconds::from_seconds(current_time))
+            && !just_opened
+            && driver.render(&self.renderer)
+        {
+            #[cfg(test)]
+            {
+                self.last_step_painted = true;
+            }
+        }
+    }
+
+    pub(in crate::package) fn step_outcome(
+        &self,
+        confirmation: Option<SystemInstant>,
+        retry_refresh: bool,
+    ) -> InternalLedStepOutcome {
+        InternalLedStepOutcome {
+            confirmation,
+            retry_refresh,
+            operational: self.is_operational(),
+            driver_uses_b6: self.uses_b6(),
+        }
+    }
+
+    #[cfg(test)]
     fn configure_in_place(
         &mut self,
         hardware: &FloatOutBoyHardwareLedsConfig,
         config: &FloatOutBoyLedsConfig,
     ) {
-        if !hardware.mode.uses_internal_leds() {
-            self.driver = None;
-            return;
-        }
-        let driver = self
-            .driver
-            .insert(FloatOutBoyInternalLedDriver::new(*hardware));
-        if !driver.open() {
-            self.driver = None;
-            return;
-        }
-        self.renderer.reset(*hardware, *config, 0.0);
         self.config = *config;
+        let _ = self.open_with_hardware(hardware);
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn needs_frame_for(&self, command: &LedCommand) -> bool {
         match command {
             LedCommand::Replace { configuration } => {
@@ -207,12 +288,12 @@ impl FloatOutBoyInternalLedOwner {
             LedCommand::UpdateConfig(next) => {
                 self.driver.is_some() && self.renderer.needs_frame(next)
             }
-            LedCommand::None => self.driver.is_some() && self.renderer.needs_frame(&self.config),
+            LedCommand::None => self.needs_frame(),
         }
     }
 
     /// Apply a snapshot outside the package state lock and return status for publication.
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[cfg(test)]
     pub(in crate::package) fn run_step(
         &mut self,
         snapshot: &InternalLedStepSnapshot,
@@ -229,52 +310,26 @@ impl FloatOutBoyInternalLedOwner {
                 }
                 (!closed, opened)
             }
-            LedCommand::UpdateConfig(_) | LedCommand::None => (false, false),
+            LedCommand::UpdateConfig(config) => {
+                self.config = *config;
+                (false, false)
+            }
+            LedCommand::None => (false, false),
         };
 
-        #[cfg(test)]
-        {
+        if retry_refresh {
             self.last_step_painted = false;
-        }
-        if !retry_refresh && let Some(driver) = self.driver.as_mut() {
-            if let LedCommand::UpdateConfig(config) = &snapshot.command {
-                self.config = *config;
-            }
-            if let Some(timestamp) = snapshot.confirmation {
-                self.renderer
-                    .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
-            }
-            let input = snapshot.frame.map(|mut frame| {
-                frame.distance = telemetry.signed_trip_distance().distance().as_meters();
-                frame.battery_level = telemetry.battery_level().as_fraction();
-                frame.moving = telemetry
-                    .electrical_speed()
-                    .rpm()
-                    .as_revolutions_per_minute()
-                    .abs()
-                    > 10.0;
-                frame
-            });
-            // Wait one worker tick after opening so the initial off frame latches.
-            if self
-                .renderer
-                .update(&self.config, input, VescSeconds::from_seconds(current_time))
-                && !just_opened
-                && driver.render(&self.renderer)
-            {
-                #[cfg(test)]
-                {
-                    self.last_step_painted = true;
-                }
-            }
+        } else {
+            self.render_step(
+                snapshot.confirmation,
+                snapshot.frame,
+                telemetry,
+                current_time,
+                just_opened,
+            );
         }
 
-        InternalLedStepOutcome {
-            confirmation: snapshot.confirmation,
-            retry_refresh,
-            operational: self.is_operational(),
-            driver_uses_b6: self.uses_b6(),
-        }
+        self.step_outcome(snapshot.confirmation, retry_refresh)
     }
 }
 

@@ -29,10 +29,8 @@ use self::config::color_pixel;
 #[cfg(test)]
 use self::renderer::{build_cipher_map, select_front_rear_bars};
 #[cfg(test)]
-use self::strip_frame::{
-    blend_colors, map_strip_index, refloat_cosine_progress, refloat_hue_to_pixel,
-};
-use self::strip_frame::{red_bar_count, refloat_random};
+use self::strip_frame::{blend_colors, map_strip_index, refloat_hue_to_pixel};
+use self::strip_frame::{ratio_to_q8, red_bar_count_u8, refloat_random};
 
 // Refloat's internal LED setup accepts at most 30 front, rear, or status
 // pixels; keeping only that physical bound avoids oversized scratch frames on
@@ -51,8 +49,14 @@ const fn pack_rgbw(red: u8, green: u8, blue: u8, white: u8) -> LedPixel {
     u32::from_be_bytes([white, red, green, blue])
 }
 
-const fn finite_or_zero(value: f32) -> f32 {
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn finite_or_zero(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn clamp_ratio(value: f32) -> vescpkg_rs::Ratio {
+    vescpkg_rs::Ratio::clamped(value)
 }
 
 const COLOR_RED_BAR: LedPixel = pack_rgb(0xff, 0x38, 0x28);
