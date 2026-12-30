@@ -1,8 +1,148 @@
 //! Standard VESC telemetry payloads, including the command byte but excluding UART framing.
 
-use crate::comm::{COMM_GET_IMU_DATA, COMM_GET_VALUES};
-use crate::{parse_short_frame, seal_short_frame};
+use crate::comm::{COMM_GET_IMU_DATA, COMM_GET_VALUES, COMM_GET_VALUES_SETUP_SELECTIVE};
+use crate::{SHORT_FRAME_OVERHEAD, parse_short_frame, seal_short_frame};
 use vesc_units::{CentiampCurrent, DecivoltVoltage};
+
+/// `COMM_GET_VALUES_SETUP_SELECTIVE` mask bit for filtered input current (`i32`, ×100 A).
+pub const VALUES_SETUP_MASK_CURR_IN: u32 = 1 << 3;
+/// `COMM_GET_VALUES_SETUP_SELECTIVE` mask bit for duty cycle (`i16`, ×1000).
+pub const VALUES_SETUP_MASK_DUTY_NOW: u32 = 1 << 4;
+/// `COMM_GET_VALUES_SETUP_SELECTIVE` mask bit for electrical RPM (`i32`, ×1).
+pub const VALUES_SETUP_MASK_RPM: u32 = 1 << 5;
+/// `COMM_GET_VALUES_SETUP_SELECTIVE` mask bit for input voltage (`u16`/`i16`, ×10 V).
+pub const VALUES_SETUP_MASK_V_IN: u32 = 1 << 7;
+/// `COMM_GET_VALUES_SETUP_SELECTIVE` mask bit for battery level (`u16`, ×1000).
+pub const VALUES_SETUP_MASK_BATTERY_LEVEL: u32 = 1 << 8;
+/// `COMM_GET_VALUES_SETUP_SELECTIVE` mask bit for controller fault code (`u8`).
+pub const VALUES_SETUP_MASK_FAULT_CODE: u32 = 1 << 16;
+/// `COMM_GET_VALUES_SETUP_SELECTIVE` mask polled by the universal LCM app (`0x0001_01b8`).
+pub const VALUES_SETUP_LCM_MASK: u32 = VALUES_SETUP_MASK_CURR_IN
+    | VALUES_SETUP_MASK_DUTY_NOW
+    | VALUES_SETUP_MASK_RPM
+    | VALUES_SETUP_MASK_V_IN
+    | VALUES_SETUP_MASK_BATTERY_LEVEL
+    | VALUES_SETUP_MASK_FAULT_CODE;
+/// Payload length of a `COMM_GET_VALUES_SETUP_SELECTIVE` reply for [`VALUES_SETUP_LCM_MASK`] (`20` bytes).
+pub const VALUES_SETUP_LCM_PAYLOAD_LEN: usize = 20;
+/// Short UART frame length of a `COMM_GET_VALUES_SETUP_SELECTIVE` reply for [`VALUES_SETUP_LCM_MASK`] (`25` bytes).
+pub const VALUES_SETUP_LCM_FRAME_LEN: usize = VALUES_SETUP_LCM_PAYLOAD_LEN + SHORT_FRAME_OVERHEAD;
+
+/// Normalize a firmware fault flag and wire code into a non-zero wire byte when active.
+#[inline]
+#[must_use]
+pub const fn normalize_fault_code(active: bool, wire_code: u8) -> u8 {
+    if active && wire_code == 0 {
+        1
+    } else {
+        wire_code
+    }
+}
+
+/// Wire-unit fields for a `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`, mask `0x0001_01b8`) reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SelectiveValuesLcm {
+    /// Filtered input current in hundredths of an ampere (`curr_in * 100`).
+    pub input_centiamps: i32,
+    /// Duty cycle in thousandths (`duty_now * 1000`).
+    pub duty_permille: i16,
+    /// Signed electrical revolutions per minute (`rpm`).
+    pub erpm: i32,
+    /// Input voltage in tenths of a volt (`v_in * 10`).
+    pub decivolts: u16,
+    /// Battery level in thousandths (`0..=1000`), or `u16::MAX` when unavailable.
+    pub battery_permille: u16,
+    /// Raw controller fault code (`0` when healthy).
+    pub fault: u8,
+}
+
+impl SelectiveValuesLcm {
+    /// Validate and quantize float motor telemetry into [`SelectiveValuesLcm`] wire units.
+    ///
+    /// Returns `None` if `input_current_amps`, `duty_ratio`, `erpm`, or `input_volts`
+    /// is non-finite. A non-finite or out-of-range (`!(0.0..=1.0)`) `battery_fraction`
+    /// encodes as `u16::MAX`. When `fault_active` is `true` and `fault_wire_code == 0`,
+    /// the fault byte is normalized to `1`.
+    #[must_use]
+    pub fn try_from_telemetry_f32(
+        input_current_amps: f32,
+        duty_ratio: f32,
+        erpm: f32,
+        input_volts: f32,
+        battery_fraction: f32,
+        fault_active: bool,
+        fault_wire_code: u8,
+    ) -> Option<Self> {
+        if !input_current_amps.is_finite()
+            || !duty_ratio.is_finite()
+            || !erpm.is_finite()
+            || !input_volts.is_finite()
+        {
+            return None;
+        }
+        let battery_permille =
+            if battery_fraction.is_finite() && (0.0_f32..=1.0_f32).contains(&battery_fraction) {
+                crate::buffer::saturating_round_f32_to_u16(battery_fraction * 1000.0_f32)
+            } else {
+                u16::MAX
+            };
+        Some(Self {
+            input_centiamps: crate::buffer::saturating_round_f32_to_i32(
+                input_current_amps * 100.0_f32,
+            ),
+            duty_permille: crate::buffer::saturating_round_f32_to_i16(duty_ratio * 1000.0_f32),
+            erpm: crate::buffer::saturating_round_f32_to_i32(erpm),
+            decivolts: crate::buffer::saturating_round_f32_to_u16(input_volts * 10.0_f32),
+            battery_permille,
+            fault: normalize_fault_code(fault_active, fault_wire_code),
+        })
+    }
+
+    /// Encode this reply as a 20-byte `COMM_GET_VALUES_SETUP_SELECTIVE` payload.
+    #[must_use]
+    pub const fn encode(&self) -> [u8; VALUES_SETUP_LCM_PAYLOAD_LEN] {
+        let [m0, m1, m2, m3] = VALUES_SETUP_LCM_MASK.to_be_bytes();
+        let [ic0, ic1, ic2, ic3] = self.input_centiamps.to_be_bytes();
+        let [d0, d1] = self.duty_permille.to_be_bytes();
+        let [e0, e1, e2, e3] = self.erpm.to_be_bytes();
+        let [v0, v1] = self.decivolts.to_be_bytes();
+        let [b0, b1] = self.battery_permille.to_be_bytes();
+        [
+            COMM_GET_VALUES_SETUP_SELECTIVE,
+            m0,
+            m1,
+            m2,
+            m3,
+            ic0,
+            ic1,
+            ic2,
+            ic3,
+            d0,
+            d1,
+            e0,
+            e1,
+            e2,
+            e3,
+            v0,
+            v1,
+            b0,
+            b1,
+            self.fault,
+        ]
+    }
+
+    /// Encode this reply as a sealed 25-byte short UART frame.
+    #[must_use]
+    pub const fn encode_frame(&self) -> [u8; VALUES_SETUP_LCM_FRAME_LEN] {
+        let p = self.encode();
+        let mut frame = [
+            0, 0, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12],
+            p[13], p[14], p[15], p[16], p[17], p[18], p[19], 0, 0, 0,
+        ];
+        let _ = seal_short_frame(&mut frame);
+        frame
+    }
+}
 /// IMU channel mask bit for roll (radians).
 pub const IMU_MASK_ROLL: u16 = 0x0001;
 /// IMU channel mask bit for pitch (radians).
@@ -646,5 +786,74 @@ mod tests {
             assert_eq!(values.duty_percent(), expected, "Values duty={duty}");
             assert_eq!(view.duty_percent(), expected, "ValuesView duty={duty}");
         }
+    }
+
+    #[test]
+    fn selective_values_lcm_encodes_expected_mask_payload_and_frame() {
+        assert_eq!(VALUES_SETUP_LCM_MASK, 0x0001_01b8);
+        assert_eq!(VALUES_SETUP_LCM_PAYLOAD_LEN, 20);
+        assert_eq!(VALUES_SETUP_LCM_FRAME_LEN, 25);
+
+        let reply =
+            SelectiveValuesLcm::try_from_telemetry_f32(-1.25, 0.42, 1500.4, 67.26, 0.75, true, 0)
+                .expect("finite telemetry");
+        assert_eq!(
+            reply,
+            SelectiveValuesLcm {
+                input_centiamps: -125,
+                duty_permille: 420,
+                erpm: 1500,
+                decivolts: 673,
+                battery_permille: 750,
+                fault: 1,
+            }
+        );
+
+        let payload = reply.encode();
+        assert_eq!(payload[0], COMM_GET_VALUES_SETUP_SELECTIVE);
+        assert_eq!(&payload[1..5], &0x0001_01b8_u32.to_be_bytes());
+        assert_eq!(&payload[5..9], &(-125_i32).to_be_bytes());
+        assert_eq!(&payload[9..11], &420_i16.to_be_bytes());
+        assert_eq!(&payload[11..15], &1500_i32.to_be_bytes());
+        assert_eq!(&payload[15..17], &673_u16.to_be_bytes());
+        assert_eq!(&payload[17..19], &750_u16.to_be_bytes());
+        assert_eq!(payload[19], 1);
+
+        let frame = reply.encode_frame();
+        assert_eq!(parse_short_frame(&frame), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn selective_values_lcm_rejects_non_finite_and_normalizes_battery_and_fault() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                SelectiveValuesLcm::try_from_telemetry_f32(bad, 0.0, 0.0, 50.0, 0.5, false, 0),
+                None
+            );
+            assert_eq!(
+                SelectiveValuesLcm::try_from_telemetry_f32(0.0, bad, 0.0, 50.0, 0.5, false, 0),
+                None
+            );
+            assert_eq!(
+                SelectiveValuesLcm::try_from_telemetry_f32(0.0, 0.0, bad, 50.0, 0.5, false, 0),
+                None
+            );
+            assert_eq!(
+                SelectiveValuesLcm::try_from_telemetry_f32(0.0, 0.0, 0.0, bad, 0.5, false, 0),
+                None
+            );
+        }
+
+        for bad_batt in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+            let reply =
+                SelectiveValuesLcm::try_from_telemetry_f32(0.0, 0.0, 0.0, 50.0, bad_batt, false, 0)
+                    .expect("battery sentinel keeps reply valid");
+            assert_eq!(reply.battery_permille, u16::MAX);
+        }
+
+        assert_eq!(normalize_fault_code(false, 0), 0);
+        assert_eq!(normalize_fault_code(false, 3), 3);
+        assert_eq!(normalize_fault_code(true, 0), 1);
+        assert_eq!(normalize_fault_code(true, 5), 5);
     }
 }
