@@ -7,8 +7,40 @@ use super::{
 use crate::protocol::FloatOutBoyRunState;
 use core::num::NonZeroU16;
 use vescpkg_rs::test_support::FirmwareTest;
-use vescpkg_rs::{BrakeCurrent, MotorCurrent};
+use vescpkg_rs::{BrakeCurrent, FirmwareMotorOutput, MotorCurrent};
 use vescpkg_rs::{Current, Frequency, Rpm, SampleRate, SystemInstant, VescSeconds, WireByte};
+
+impl IdleBrakeState {
+    pub(in crate::package) const fn set_brake_timer_ticks(&mut self, ticks: SystemInstant) {
+        self.brake_timer_ticks = ticks;
+    }
+}
+
+impl MotorControl {
+    #[must_use]
+    #[inline]
+    pub(in crate::package) fn apply(
+        &mut self,
+        motor: FirmwareMotorOutput,
+        run_state: FloatOutBoyRunState,
+        abs_erpm: Rpm,
+        system_time_ticks: SystemInstant,
+        (parking_brake_mode, brake_current): (ParkingBrakeMode, MotorCurrent),
+        requested_current: Option<MotorCurrent>,
+    ) -> bool {
+        self.apply_command(
+            motor,
+            MotorCommand::from_request(
+                run_state,
+                parking_brake_mode,
+                brake_current,
+                requested_current,
+            ),
+            abs_erpm,
+            system_time_ticks,
+        )
+    }
+}
 
 const IDLE_BRAKE: (ParkingBrakeMode, MotorCurrent) = (
     ParkingBrakeMode::IDLE,

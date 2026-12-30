@@ -4,8 +4,6 @@ use crate::protocol::{
     FloatOutBoyAppDataCommand, FloatOutBoyDataRecorderFlags, FloatOutBoyRunState,
     FloatOutBoyWheelSlipState, counted_item_ids_len, write_counted_item_ids,
 };
-#[cfg(test)]
-use vescpkg_rs::SystemInstant;
 use vescpkg_rs::{
     Angle, DataRecorder, LockToken, MotorCurrent, RecordingWindow, SampleRate, VescSeconds,
 };
@@ -104,7 +102,7 @@ pub(in crate::package) enum DataRecorderTrigger {
     Stop,
 }
 
-fn encode_sample(
+pub(super) fn encode_sample(
     ride: &super::packet_response::RideTelemetrySnapshot,
     frame: RecorderSampleFrame,
 ) -> [u8; SAMPLE_SIZE] {
@@ -159,7 +157,7 @@ pub(super) fn default_data_recorder_domain(
 
 impl FloatOutBoyShared {
     #[inline]
-    fn sync_recorder_flags(&self, recorder: &FloatOutBoyDataRecorder) {
+    pub(super) fn sync_recorder_flags(&self, recorder: &FloatOutBoyDataRecorder) {
         if recorder.has_capability() {
             self.recorder_capable.set();
         } else {
@@ -216,23 +214,6 @@ impl FloatOutBoyShared {
         });
     }
 
-    #[cfg(test)]
-    pub(in crate::package) fn with_data_recorder_locked_for_test<R>(
-        &self,
-        token: &mut impl LockToken,
-        f: impl FnOnce() -> R,
-    ) -> R {
-        self.data_recorder.with_lock(token, |_| f())
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn stop_data_recorder(&self, token: &mut impl LockToken) {
-        self.data_recorder.with_lock(token, |domain| {
-            domain.recorder.replace_storage(None);
-            self.sync_recorder_flags(&domain.recorder);
-        });
-    }
-
     pub(in crate::package) fn initialize_data_recorder(
         &self,
         buffer: Option<vescpkg_rs::FirmwareDataRecorderBuffer>,
@@ -278,22 +259,6 @@ impl FloatOutBoyShared {
         });
     }
 
-    #[cfg(test)]
-    pub(in crate::package) fn sample_data_recorder(
-        &self,
-        timestamp: SystemInstant,
-        ride: &super::packet_response::RideTelemetrySnapshot,
-        frame: RecorderSampleFrame,
-        token: &mut impl LockToken,
-    ) {
-        self.data_recorder.with_lock(token, |domain| {
-            let _ = domain
-                .recorder
-                .sample_with(timestamp, || encode_sample(ride, frame));
-            self.sync_recorder_flags(&domain.recorder);
-        });
-    }
-
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn trigger_data_recorder(
         &self,
@@ -311,11 +276,6 @@ impl FloatOutBoyShared {
             domain.recorder.trigger(engage);
             self.sync_recorder_flags(&domain.recorder);
         });
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn data_recorder_capable(&self) -> bool {
-        self.recorder_capable.is_set()
     }
 
     pub(in crate::package) fn data_recorder_flags_lock_free(&self) -> FloatOutBoyDataRecorderFlags {

@@ -4,35 +4,11 @@ use super::realtime::{
 };
 use super::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use crate::leds::FloatOutBoyLedMode;
+use refloat_protocol::Capabilities;
 #[cfg(test)]
 use refloat_protocol::INFO_V2_BODY_LEN;
-use refloat_protocol::{Capabilities, info::INFO_STRING_LEN};
 use vesc_protocol::buffer::{BeWriter, CursorError};
 use vescpkg_rs::SYSTEM_TICK_RATE_HZ;
-use vescpkg_rs::VescMessage;
-
-#[derive(VescMessage)]
-#[vesc_message(prefix = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand::Info.id()])]
-struct InfoV1Response {
-    version: u8,
-    build: u8,
-    led_type: u8,
-}
-
-#[derive(VescMessage)]
-#[vesc_message(prefix = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand::Info.id(), 2])]
-struct InfoV2Response {
-    flags: u8,
-    name: [u8; INFO_STRING_LEN],
-    major_version: u8,
-    minor_version: u8,
-    patch_version: u8,
-    version_suffix: [u8; INFO_STRING_LEN],
-    git_hash: u32,
-    system_tick_rate_hz: u32,
-    capabilities: u32,
-    extra_flags: u8,
-}
 
 // Float Out Boy v1.2.1 `cmd_info` writes this version-2 response shape at
 // `third_party/float-out-boy/src/main.c:2070-2139`.
@@ -98,14 +74,13 @@ pub fn encode_float_out_boy_info_response_into(
         } else {
             3
         };
-        writer.write_bytes(
-            &InfoV1Response {
-                version: FLOAT_OUT_BOY_MAJOR_VERSION * 10 + FLOAT_OUT_BOY_MINOR_VERSION,
-                build: FLOAT_OUT_BOY_BUILD_NUMBER,
-                led_type: legacy_led_type,
-            }
-            .to_wire_bytes(),
-        )?;
+        writer.write_bytes(&[
+            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+            FloatOutBoyAppDataCommand::Info.id(),
+            FLOAT_OUT_BOY_MAJOR_VERSION * 10 + FLOAT_OUT_BOY_MINOR_VERSION,
+            FLOAT_OUT_BOY_BUILD_NUMBER,
+            legacy_led_type,
+        ])?;
         return Ok(writer.written());
     }
 
@@ -132,23 +107,24 @@ pub fn encode_float_out_boy_info_response_into(
     if data_recorder_capable {
         capabilities |= Capabilities::DATA_RECORDER;
     }
-    let capabilities = capabilities.bits();
     // Upstream currently sends zero `extra_flags` at `third_party/float-out-boy/src/main.c:2134-2135`.
-    writer.write_bytes(
-        &InfoV2Response {
-            flags,
-            name: FLOAT_OUT_BOY_PACKAGE_NAME,
-            major_version: FLOAT_OUT_BOY_MAJOR_VERSION,
-            minor_version: FLOAT_OUT_BOY_MINOR_VERSION,
-            patch_version: FLOAT_OUT_BOY_PATCH_VERSION,
-            version_suffix: FLOAT_OUT_BOY_VERSION_SUFFIX,
-            git_hash: FLOAT_OUT_BOY_GIT_HASH,
-            system_tick_rate_hz: SYSTEM_TICK_RATE_HZ,
-            capabilities,
-            extra_flags: 0,
-        }
-        .to_wire_bytes(),
-    )?;
+    writer.write_bytes(&[
+        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+        FloatOutBoyAppDataCommand::Info.id(),
+        2,
+        flags,
+    ])?;
+    writer.write_bytes(&FLOAT_OUT_BOY_PACKAGE_NAME)?;
+    writer.write_bytes(&[
+        FLOAT_OUT_BOY_MAJOR_VERSION,
+        FLOAT_OUT_BOY_MINOR_VERSION,
+        FLOAT_OUT_BOY_PATCH_VERSION,
+    ])?;
+    writer.write_bytes(&FLOAT_OUT_BOY_VERSION_SUFFIX)?;
+    writer.write_u32(FLOAT_OUT_BOY_GIT_HASH)?;
+    writer.write_u32(SYSTEM_TICK_RATE_HZ)?;
+    writer.write_u32(capabilities.bits())?;
+    writer.write_u8(0)?;
     Ok(writer.written())
 }
 

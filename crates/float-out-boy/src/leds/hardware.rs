@@ -7,8 +7,18 @@
 //! `third_party/float-out-boy/src/lcm.c:27-28`.
 
 use super::{
-    FloatOutBoyLedMode, FloatOutBoyLedPin, FloatOutBoyLedPinConfig, FloatOutBoyLedStripConfig,
+    FloatOutBoyLedColorOrder, FloatOutBoyLedMode, FloatOutBoyLedPin, FloatOutBoyLedPinConfig,
+    FloatOutBoyLedStripConfig, FloatOutBoyLedStripOrder,
 };
+
+const fn default_strip(order: FloatOutBoyLedStripOrder, count: u8) -> FloatOutBoyLedStripConfig {
+    FloatOutBoyLedStripConfig {
+        order,
+        count,
+        color_order: FloatOutBoyLedColorOrder::Grb,
+        reverse: false,
+    }
+}
 
 /// Float Out Boy hardware LED configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,24 +43,9 @@ impl Default for FloatOutBoyHardwareLedsConfig {
             mode: FloatOutBoyLedMode::Off,
             pin: FloatOutBoyLedPin::B7,
             pin_config: FloatOutBoyLedPinConfig::PullupTo5v,
-            status: FloatOutBoyLedStripConfig {
-                order: super::FloatOutBoyLedStripOrder::First,
-                count: 10,
-                color_order: super::FloatOutBoyLedColorOrder::Grb,
-                reverse: false,
-            },
-            front: FloatOutBoyLedStripConfig {
-                order: super::FloatOutBoyLedStripOrder::Second,
-                count: 20,
-                color_order: super::FloatOutBoyLedColorOrder::Grb,
-                reverse: false,
-            },
-            rear: FloatOutBoyLedStripConfig {
-                order: super::FloatOutBoyLedStripOrder::Third,
-                count: 20,
-                color_order: super::FloatOutBoyLedColorOrder::Grb,
-                reverse: false,
-            },
+            status: default_strip(FloatOutBoyLedStripOrder::First, 10),
+            front: default_strip(FloatOutBoyLedStripOrder::Second, 20),
+            rear: default_strip(FloatOutBoyLedStripOrder::Third, 20),
         }
     }
 }

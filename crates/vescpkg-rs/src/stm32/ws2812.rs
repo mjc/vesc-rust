@@ -366,6 +366,21 @@ pub const fn encode_byte(byte: u8) -> [u16; 8] {
     ]
 }
 
+/// Encode `bytes` into consecutive 8-slot WS2812 PWM duty pulse chunks in `dst`
+/// (MSB first per byte), returning the number of pulses written or `None` if
+/// `dst` is too small.
+#[must_use]
+pub fn encode_bytes(dst: &mut [u16], bytes: &[u8]) -> Option<usize> {
+    let written = bytes.len().checked_mul(8)?;
+    if dst.len() < written {
+        return None;
+    }
+    for (chunk, &byte) in dst.as_chunks_mut::<8>().0.iter_mut().zip(bytes) {
+        *chunk = encode_byte(byte);
+    }
+    Some(written)
+}
+
 #[cfg(not(target_arch = "arm"))]
 static WS2812_LEASES: AtomicU8 = AtomicU8::new(0);
 
@@ -508,59 +523,76 @@ mod host_mock {
     }
 }
 
+/// Reset host WS2812 lease bits, failure flags, and call counters.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn reset_host_state() {
+pub fn reset_host_state() {
     host_mock::reset();
     bitbang::reset_host_state();
 }
 
+/// Configure whether the host WS2812 backend fails hardware setup.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn set_host_fail_setup(fail: bool) {
+pub fn set_host_fail_setup(fail: bool) {
     host_mock::FAIL_SETUP.store(fail, Ordering::Release);
 }
 
+/// Configure whether the host WS2812 backend fails hardware quiesce.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn set_host_fail_quiesce(fail: bool) {
+pub fn set_host_fail_quiesce(fail: bool) {
     host_mock::FAIL_QUIESCE.store(fail, Ordering::Release);
 }
 
+/// Configure whether the host WS2812 backend fails hardware restart.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn set_host_fail_restart(fail: bool) {
+pub fn set_host_fail_restart(fail: bool) {
     host_mock::FAIL_RESTART.store(fail, Ordering::Release);
 }
 
+/// Configure whether the host WS2812 backend fails hardware teardown.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn set_host_fail_teardown(fail: bool) {
+pub fn set_host_fail_teardown(fail: bool) {
     host_mock::FAIL_TEARDOWN.store(fail, Ordering::Release);
 }
 
+/// Return the number of host WS2812 setup calls.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn host_setup_count() -> usize {
+#[must_use]
+pub fn host_setup_count() -> usize {
     host_mock::SETUP_COUNT.load(Ordering::Acquire)
 }
 
+/// Return the number of host WS2812 quiesce calls.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn host_quiesce_count() -> usize {
+#[must_use]
+pub fn host_quiesce_count() -> usize {
     host_mock::QUIESCE_COUNT.load(Ordering::Acquire)
 }
 
+/// Return the number of host WS2812 restart calls.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn host_restart_count() -> usize {
+#[must_use]
+pub fn host_restart_count() -> usize {
     host_mock::RESTART_COUNT.load(Ordering::Acquire)
 }
 
+/// Return the number of host WS2812 teardown calls.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn host_teardown_count() -> usize {
+#[must_use]
+pub fn host_teardown_count() -> usize {
     host_mock::TEARDOWN_COUNT.load(Ordering::Acquire)
 }
 
+/// Return the number of WS2812 DMA buffers retained after failed teardown.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn host_retained_buffer_count() -> usize {
+#[must_use]
+pub fn host_retained_buffer_count() -> usize {
     host_mock::RETAINED_BUFFER_COUNT.load(Ordering::Acquire)
 }
 
+/// Return the last host WS2812 setup parameters `(pin, drive, pulse_count)`.
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-pub(crate) fn host_last_setup() -> Option<(OutputPin, OutputDrive, usize)> {
+#[must_use]
+pub fn host_last_setup() -> Option<(OutputPin, OutputDrive, usize)> {
     host_mock::last_setup()
 }
 
@@ -1434,3 +1466,25 @@ pub unsafe fn teardown(pin: OutputPin) -> bool {
 #[cfg(test)]
 #[path = "ws2812_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod encode_bytes_tests {
+    use super::{ONE_PULSE, ZERO_PULSE, encode_byte, encode_bytes};
+
+    #[test]
+    fn encodes_consecutive_bytes_and_rejects_short_destination() {
+        let bytes = [0x00, 0xa5, 0xff];
+        let mut dst = [0_u16; 26];
+        assert_eq!(encode_bytes(&mut dst, &bytes), Some(24));
+        assert_eq!(&dst[..8], &[ZERO_PULSE; 8]);
+        assert_eq!(&dst[8..16], &encode_byte(0xa5));
+        assert_eq!(&dst[16..24], &[ONE_PULSE; 8]);
+        assert_eq!(&dst[24..], &[0, 0]);
+
+        let mut short = [0_u16; 23];
+        assert_eq!(encode_bytes(&mut short, &bytes), None);
+        assert_eq!(short, [0_u16; 23]);
+
+        assert_eq!(encode_bytes(&mut [], &[]), Some(0));
+    }
+}

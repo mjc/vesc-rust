@@ -238,6 +238,21 @@ vesc_protocol::wire_enum! {
 }
 
 impl SetpointAdjustmentType {
+    /// Return `true` when any pushback condition owns the setpoint.
+    #[inline]
+    #[must_use]
+    pub const fn is_pushback(self) -> bool {
+        match self {
+            Self::PushbackSpeed
+            | Self::PushbackDuty
+            | Self::PushbackError
+            | Self::PushbackHighVoltage
+            | Self::PushbackLowVoltage
+            | Self::PushbackTemperature => true,
+            Self::None | Self::Centering | Self::ReverseStop => false,
+        }
+    }
+
     /// Convert to legacy Float `sat_compat` code (`src/state.c`).
     #[inline]
     #[must_use]

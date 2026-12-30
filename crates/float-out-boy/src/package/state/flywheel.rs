@@ -218,9 +218,9 @@ impl FloatOutBoyPackageState {
                 return None;
             }
             self.flywheel.offsets = FloatOutBoyFlywheelOffsets::calibrated(pitch, roll);
-            self.alert_beeper(FloatOutBoyBeeperAlert::Long(1));
+            self.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
         } else {
-            self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
+            self.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
         }
 
         self.config.apply_flywheel_overrides(config);
@@ -244,7 +244,7 @@ impl FloatOutBoyPackageState {
     }
 
     pub(super) fn prepare_flywheel_restore(&mut self) {
-        self.force_beeper_on();
+        self.beeper.on(true);
         self.flywheel.deactivate();
         self.refresh_runtime_balance_loop_config();
     }

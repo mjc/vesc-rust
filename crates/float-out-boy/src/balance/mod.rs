@@ -11,7 +11,7 @@ mod booster;
 mod pid;
 mod step;
 
-pub(crate) use loop_io::{LoopConfig, LoopInput, LoopState, PidState};
+pub(crate) use loop_io::{LoopConfig, LoopInput, LoopState};
 pub(crate) use pid::pitch_rate;
 /// Reusable axis-weighted Mahony state; Float Out Boy owns its gains and confidence policy.
 pub(crate) use vescpkg_rs::AxisMahony as BalanceFilter;

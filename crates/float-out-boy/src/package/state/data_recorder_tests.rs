@@ -4,8 +4,45 @@ use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataComma
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{
-    AppDataReply, FirmwareEffects, MAX_APP_DATA_PAYLOAD_LEN, NoSlowIo, SampleRate, SystemInstant,
+    AppDataReply, FirmwareEffects, LockToken, MAX_APP_DATA_PAYLOAD_LEN, NoSlowIo, SampleRate,
+    SystemInstant,
 };
+
+impl FloatOutBoyShared {
+    pub(in crate::package) fn with_data_recorder_locked_for_test<R>(
+        &self,
+        token: &mut impl LockToken,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        self.data_recorder.with_lock(token, |_| f())
+    }
+
+    pub(in crate::package) fn stop_data_recorder(&self, token: &mut impl LockToken) {
+        self.data_recorder.with_lock(token, |domain| {
+            domain.recorder.replace_storage(None);
+            self.sync_recorder_flags(&domain.recorder);
+        });
+    }
+
+    pub(in crate::package) fn sample_data_recorder(
+        &self,
+        timestamp: SystemInstant,
+        ride: &super::packet_response::RideTelemetrySnapshot,
+        frame: super::RecorderSampleFrame,
+        token: &mut impl LockToken,
+    ) {
+        self.data_recorder.with_lock(token, |domain| {
+            let _ = domain.recorder.sample_with(timestamp, || {
+                super::data_recorder::encode_sample(ride, frame)
+            });
+            self.sync_recorder_flags(&domain.recorder);
+        });
+    }
+
+    pub(in crate::package) fn data_recorder_capable(&self) -> bool {
+        self.recorder_capable.is_set()
+    }
+}
 
 fn new_shared() -> FloatOutBoyShared {
     FloatOutBoyShared::from_state_for_test(FloatOutBoyPackageState::new(sample_all_data_payloads()))

@@ -1,13 +1,12 @@
 use super::{
     FloatOutBoyPackageState,
     config_storage::{
-        FLOAT_OUT_BOY_EEPROM_LEN, FloatOutBoyConfigLoadOutcome, float_out_boy_config_from_eeprom,
-        float_out_boy_eeprom_image, sanitize_custom_config_candidate,
+        FLOAT_OUT_BOY_EEPROM_LEN, FloatOutBoyConfigLoadOutcome, sanitize_custom_config_candidate,
         validate_custom_config_candidate,
     },
 };
-use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::config::{FloatOutBoyConfig, FloatOutBoyConfigImage};
+use crate::beeper::{FloatOutBoyBeeperAlert, FloatOutBoyBeeperLevel};
+use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, FloatOutBoyConfigImage};
 use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyConfigTestBytes, board, collect_beeper_ticks, default_float_out_boy_config_bytes,
@@ -25,6 +24,138 @@ use vescpkg_rs::{
     MahonyPitchGain, MahonyRollGain, MotorCurrent, Ratio, SYSTEM_TICK_RATE_HZ, SystemInstant,
 };
 
+fn float_out_boy_eeprom_image(config: &FloatOutBoyConfigImage) -> [u8; FLOAT_OUT_BOY_EEPROM_LEN] {
+    let mut bytes = [0; FLOAT_OUT_BOY_EEPROM_LEN];
+    for (dst, src) in bytes.iter_mut().zip(config.as_bytes()) {
+        *dst = *src;
+    }
+    bytes
+}
+
+fn float_out_boy_config_from_eeprom(
+    image: &[u8; FLOAT_OUT_BOY_EEPROM_LEN],
+) -> Option<FloatOutBoyConfigImage> {
+    FloatOutBoyConfigImage::from_serialized(&image[..FLOAT_OUT_BOY_CONFIG_LEN])
+}
+
+pub(in crate::package) fn load_persisted_config(
+    effects: &vescpkg_rs::FirmwareEffects,
+) -> (FloatOutBoyConfig, FloatOutBoyConfigLoadOutcome) {
+    let mut slot = FloatOutBoyConfig::ZEROED;
+    let outcome = super::config_storage::load_persisted_config_into(effects, &mut slot);
+    (slot, outcome)
+}
+
+impl FloatOutBoyPackageState {
+    pub(in crate::package) fn make_parked_for_test(&mut self, now: SystemInstant) {
+        self.all_data_payloads = self
+            .all_data_payloads
+            .with_electrical_speed(vescpkg_rs::ElectricalSpeed::new(vescpkg_rs::Rpm::ZERO));
+        self.all_data_payloads
+            .set_footpad(crate::protocol::FloatOutBoyFootpadSample::new(
+                vescpkg_rs::Voltage::ZERO,
+                vescpkg_rs::Voltage::ZERO,
+                crate::protocol::FloatOutBoyFootpadState::None,
+            ));
+        self.smoothed_motor_erpm = vescpkg_rs::Rpm::ZERO;
+        self.remote_control.set_move_target_for_test(None);
+        self.initialize_shared_time_epochs(now);
+    }
+
+    pub(in crate::package) fn set_disengage_and_brake_ticks_for_test(
+        &mut self,
+        disengage: SystemInstant,
+        brake: SystemInstant,
+    ) {
+        self.disengage_ticks = disengage;
+        self.idle_brake.set_brake_timer_ticks(brake);
+    }
+
+    pub(in crate::package) fn take_ready_config_persistence(
+        &mut self,
+        now: SystemInstant,
+    ) -> Option<FloatOutBoyConfigImage> {
+        let parked = self.config_can_persist_now(now, false);
+        self.parked_persistence.take_ready_save(parked)
+    }
+
+    pub(in crate::package) fn commit_custom_config(
+        &mut self,
+        config: &FloatOutBoyConfig,
+        now: SystemInstant,
+    ) {
+        self.replace_active_config(config);
+        let image = config.to_image();
+        self.parked_persistence.request_save(&image);
+        self.idle_ticks = now;
+    }
+
+    pub(in crate::package) fn load_persisted_config_on_main_thread(&mut self, now: SystemInstant) {
+        let (config, outcome) =
+            vescpkg_rs::test_support::with_firmware_effects(load_persisted_config);
+        self.config = config;
+        self.config_load_outcome = outcome;
+        self.parked_persistence.supersede();
+        self.initialize_time_epochs(now);
+    }
+
+    pub(in crate::package) fn configure_loaded_config_on_main_thread(&mut self) {
+        self.reconfigure_active_config();
+        self.apply_config_runtime_state();
+        vescpkg_rs::test_support::with_firmware_effects(
+            super::config_storage::migrate_legacy_firmware_imu_settings,
+        );
+        self.finish_startup_configure();
+    }
+
+    pub(in crate::package) fn replace_serialized_config_for_test(
+        &mut self,
+        config: &crate::config::FloatOutBoyConfigImage,
+    ) {
+        self.config.decode_from_bytes(config.as_bytes());
+        self.active_config_dirty = true;
+        self.refresh_runtime_balance_loop_config();
+        self.active_config_dirty = true;
+    }
+
+    pub(in crate::package) fn balance_config_for_test(
+        &self,
+    ) -> crate::config::FloatOutBoyBalanceView<'_> {
+        self.config.balance()
+    }
+
+    pub(in crate::package) fn store_serialized_config(&mut self, config: &[u8]) -> bool {
+        let ride = self.all_data_payloads.ride_state();
+        let Some((mut candidate, bms)) = validate_custom_config_candidate(config, ride.mode())
+        else {
+            return false;
+        };
+        sanitize_custom_config_candidate(&mut candidate, ride.run_state());
+        let image = candidate.to_image();
+        let stored = vescpkg_rs::test_support::with_firmware_effects(|effects| {
+            super::config_storage::store_persisted_config(
+                effects,
+                &image,
+                super::ParkedFlashProof::for_test(),
+            )
+        });
+        if stored {
+            self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
+        }
+        self.apply_settings(&candidate, bms);
+        vescpkg_rs::test_support::with_firmware_effects(
+            super::config_storage::migrate_legacy_firmware_imu_settings,
+        );
+        self.alert_after_configure();
+        true
+    }
+
+    pub(crate) const fn configured_loop_time_us() -> u32 {
+        // Refloat 7c72c6d3 hardcodes the main thread to 500 Hz; legacy `hertz`
+        // bytes are retained only as storage-layout padding.
+        crate::config::FLOAT_OUT_BOY_MAIN_THREAD_LOOP_TIME_US
+    }
+}
 fn persist_deferred_config_for_test(
     state: &mut FloatOutBoyPackageState,
     firmware: &FirmwareTest,
@@ -687,7 +818,7 @@ fn refloat_1_2_1_config_signature_resets_to_cutoff_defaults() {
     let state = FloatOutBoyPackageState::from_persisted_config(RideData::default());
 
     assert_eq!(
-        state.config_load_outcome_for_test(),
+        state.config_load_outcome,
         FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage
     );
     assert_eq!(state.config, FloatOutBoyConfig::defaults());
@@ -1057,7 +1188,7 @@ fn startup_distinguishes_eeprom_read_failure_from_an_invalid_image() {
 
     let read_failed = FloatOutBoyPackageState::from_persisted_config(RideData::default());
     assert_eq!(
-        read_failed.config_load_outcome_for_test(),
+        read_failed.config_load_outcome,
         FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure,
     );
     assert_eq!(read_failed.config, FloatOutBoyConfig::defaults(),);
@@ -1074,7 +1205,7 @@ fn startup_distinguishes_eeprom_read_failure_from_an_invalid_image() {
     );
     let invalid = FloatOutBoyPackageState::from_persisted_config(RideData::default());
     assert_eq!(
-        invalid.config_load_outcome_for_test(),
+        invalid.config_load_outcome,
         FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage,
     );
     assert_eq!(invalid.config, FloatOutBoyConfig::defaults(),);
@@ -2032,7 +2163,7 @@ fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
     assert!(!owner.has_runtime_for_test());
     assert!(state.internal_led_refresh_pending_for_test());
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0);
     state.finish_internal_led_step(outcome);
     assert!(owner.has_runtime_for_test());
 
@@ -2041,7 +2172,7 @@ fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
     assert!(owner.has_runtime_for_test());
     assert!(state.internal_led_refresh_pending_for_test());
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(1));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.001, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.001);
     state.finish_internal_led_step(outcome);
     assert!(!owner.has_runtime_for_test());
 }
@@ -2056,7 +2187,7 @@ fn storing_internal_led_config_while_both_footpads_are_pressed_still_sets_up() {
 
     assert!(state.store_serialized_config(&bytes));
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0);
     state.finish_internal_led_step(outcome);
     assert!(owner.has_runtime_for_test());
     assert!(state.internal_leds_operational());
@@ -2075,10 +2206,11 @@ fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_bot
 
     assert!(!owner.has_runtime_for_test());
 
-    state.setup_loaded_led_hardware_after_threads(
+    state.refresh_footpad_runtime_state(
         vescpkg_rs::AdcVoltage::new(vescpkg_rs::Voltage::from_volts(3.0)),
         vescpkg_rs::AdcVoltage::new(vescpkg_rs::Voltage::from_volts(3.0)),
     );
+    state.refresh_led_config_runtime_state();
 
     assert_eq!(
         state.all_data_payloads().footpad().state(),
@@ -2088,7 +2220,7 @@ fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_bot
     assert!(state.internal_led_refresh_pending_for_test());
 
     let snapshot = state.take_internal_led_step(&owner, vescpkg_rs::SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0);
     state.finish_internal_led_step(outcome);
 
     assert!(owner.has_runtime_for_test());
@@ -2098,7 +2230,6 @@ fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_bot
 #[cfg(not(target_arch = "arm"))]
 mod proptests {
     use super::*;
-    use crate::config::FLOAT_OUT_BOY_CONFIG_LEN;
     use proptest::prelude::*;
     use vescpkg_rs::EepromWord;
 
