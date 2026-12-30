@@ -657,6 +657,12 @@ pub struct OwnedDigitalOutputPin {
 }
 
 impl OwnedDigitalOutputPin {
+    /// Return the underlying [`DigitalPin`] owned by this handle.
+    #[must_use]
+    pub const fn pin(&self) -> DigitalPin {
+        self.pin
+    }
+
     /// Drive the owned digital output without re-claiming the lease or
     /// reconfiguring its pin mode.
     pub fn write(&mut self, level: DigitalOutputLevel) -> Result<(), GpioError> {

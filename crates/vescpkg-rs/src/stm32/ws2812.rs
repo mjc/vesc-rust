@@ -16,6 +16,23 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 #[cfg(not(target_arch = "arm"))]
 use core::sync::atomic::{AtomicU8, Ordering};
 
+#[path = "ws2812_bitbang.rs"]
+mod bitbang;
+pub use bitbang::{
+    DEFAULT_MAX_RETRIES as BITBANG_DEFAULT_MAX_RETRIES, Ws2812Bitbang, Ws2812BitbangError,
+    Ws2812BitbangTiming,
+};
+#[cfg(all(not(target_arch = "arm"), feature = "test-support", not(test)))]
+pub(crate) use bitbang::{
+    host_copy_last_frame as host_bitbang_copy_last_frame,
+    host_frame_count as host_bitbang_frame_count,
+    host_last_frame_len as host_bitbang_last_frame_len,
+    host_retry_count as host_bitbang_retry_count,
+    set_host_fail_cycle_counter as set_host_bitbang_fail_cycle_counter,
+    set_host_fail_pin_resolve as set_host_bitbang_fail_pin_resolve,
+    set_host_preempt_failures as set_host_bitbang_preempt_failures,
+};
+
 /// Supported STM32F4 WS2812 output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputPin {
@@ -314,6 +331,7 @@ mod host_mock {
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 pub(crate) fn reset_host_state() {
     host_mock::reset();
+    bitbang::reset_host_state();
 }
 
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
