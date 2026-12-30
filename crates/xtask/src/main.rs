@@ -203,7 +203,7 @@ impl SimpleTask {
                 "--features",
                 "test-support",
                 "-E",
-                "test(flywheel_and_handtest_restore_claim_eeprom_read_lock)",
+                "test(flywheel_and_handtest_restore_queue_single_owner_restore)",
             ],
             Self::MathTest => &[
                 "nextest",
