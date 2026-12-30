@@ -1,9 +1,9 @@
-//! Integration coverage for FOC-safe WS2812 bitbang output.
+//! Integration coverage for the WS2812 drivers.
 #![cfg(feature = "test-support")]
 
 use vescpkg_rs::stm32::ws2812::{
-    ColorOrder, OutputDrive, OutputPin, Rgb, Rgbw, Ws2812Bitbang, Ws2812BitbangError,
-    Ws2812BitbangTiming, Ws2812Error, Ws2812Strip, pulses_for_leds,
+    Grb, OutputDrive, OutputPin, Rgbw, Ws2812Bitbang, Ws2812BitbangError, Ws2812BitbangTiming,
+    Ws2812Error, Ws2812Strip, pulses_for_leds,
 };
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{DigitalOutputMode, DigitalPin, GpioError};
@@ -82,14 +82,13 @@ fn dma_and_bitbang_strips_cannot_share_a_pad() {
 
 #[test]
 fn public_pixel_api_drives_dma_and_bitbang_strips() {
-    type StatusBar = Ws2812Strip<{ pulses_for_leds::<Rgb>(10) }>;
+    type StatusBar = Ws2812Strip<{ pulses_for_leds::<Grb>(10) }>;
 
     let fw = FirmwareTest::new();
     let mut bar =
         StatusBar::try_open_full(OutputPin::B6, OutputDrive::PushPull).expect("open status bar");
-    bar.write(&[Rgb::RED, Rgb::GREEN.scaled(64)])
+    bar.write(&[Grb::RED, Grb::GREEN.scaled(64)])
         .expect("write RGB status bar");
-    bar = bar.with_color_order(ColorOrder::Rgb);
     bar.write(&[Rgbw::new(1, 2, 3, 4)])
         .expect("write RGBW pixel");
     bar.close().expect("close status bar");
@@ -102,7 +101,7 @@ fn public_pixel_api_drives_dma_and_bitbang_strips() {
     let mut strip = fw
         .with_effects(|io| Ws2812Bitbang::try_open(pin, io))
         .expect("open bitbang strip");
-    fw.with_effects(|io| strip.write(&[Rgb::new(0, 40, 0); 8], io))
+    fw.with_effects(|io| strip.write(&[Grb::new(0, 40, 0); 8], io))
         .expect("write bitbang pixels");
     assert_eq!(fw.ws2812_bitbang_frame_count(), 1);
     assert_eq!(fw.ws2812_bitbang_last_frame().len(), 24);

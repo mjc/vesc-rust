@@ -728,12 +728,6 @@ impl PadLease {
             Err(GpioError::Busy)
         }
     }
-
-    /// Keep the pad claimed until the package stops, because hardware may still
-    /// be driving it.
-    pub(crate) fn retain(self) {
-        let _ = core::mem::ManuallyDrop::new(self);
-    }
 }
 
 impl Drop for PadLease {

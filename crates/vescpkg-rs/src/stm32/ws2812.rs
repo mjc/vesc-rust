@@ -3,8 +3,11 @@
 //! Each LED on a strip contains its own controller. You send one color per LED
 //! down a single data wire, and every LED takes the first color it receives and
 //! passes the rest along. This module offers two drivers for that wire. Both
-//! take a slice of [`Rgb`] or [`Rgbw`] pixels, so you rarely need to think about
+//! take a slice of [`Grb`] or [`Grbw`] pixels, so you rarely need to think about
 //! the signal itself.
+//!
+//! WS2812s expect green first, then red, then blue, which is where the name
+//! [`Grb`] comes from. You still write colors as red, green, blue.
 //!
 //! # Quick start
 //!
@@ -12,14 +15,14 @@
 //!
 //! ```
 //! use vescpkg_rs::stm32::ws2812::{
-//!     OutputDrive, OutputPin, Rgb, Ws2812Error, Ws2812Strip, pulses_for_leds,
+//!     Grb, OutputDrive, OutputPin, Ws2812Error, Ws2812Strip, pulses_for_leds,
 //! };
 //!
-//! type StatusBar = Ws2812Strip<{ pulses_for_leds::<Rgb>(10) }>;
+//! type StatusBar = Ws2812Strip<{ pulses_for_leds::<Grb>(10) }>;
 //!
 //! fn light_status_bar() -> Result<StatusBar, Ws2812Error> {
 //!     let mut bar = StatusBar::try_open_full(OutputPin::B6, OutputDrive::PushPull)?;
-//!     bar.write(&[Rgb::RED, Rgb::GREEN.scaled(64)])?;
+//!     bar.write(&[Grb::RED, Grb::GREEN.scaled(64)])?;
 //!     Ok(bar)
 //! }
 //! ```
@@ -91,11 +94,11 @@
 //!
 //! | Symptom | Likely cause |
 //! | --- | --- |
-//! | Red and green are swapped | The strip expects RGB order. Use [`ColorOrder::Rgb`]. |
-//! | Colors drift along the strip in a repeating pattern | [`Rgb`] sent to an RGBW strip, or the reverse. |
+//! | Red and green are swapped | The LEDs expect another byte order. Use [`Rgb`] instead of [`Grb`], or [`Rgbw`] instead of [`Grbw`]. |
+//! | Colors drift along the strip in a repeating pattern | [`Grb`] sent to an RGBW strip, or the reverse. |
 //! | Nothing lights up | `DIN` and `DOUT` swapped, no common ground, or [`OutputDrive::OpenDrain`] without a pull-up. |
 //! | Random flicker or wrong first LED | 3.3 V data into a 5 V strip, or writes too close together. |
-//! | LEDs stay lit after the package stops | Expected. Write [`Rgb::OFF`] before dropping the strip. |
+//! | LEDs stay lit after the package stops | Expected. Write [`Grb::OFF`] before dropping the strip. |
 //!
 //! # Lower-level access
 //!
@@ -105,10 +108,9 @@
 //! `quiesce`, `restart` and `teardown`, available on ARM targets, are for
 //! drivers that manage pins and buffers themselves.
 
-#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-use core::sync::atomic::{AtomicBool, AtomicUsize};
+use core::mem::ManuallyDrop;
 #[cfg(not(target_arch = "arm"))]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::GpioError;
 use crate::gpio::PadLease;
@@ -131,7 +133,9 @@ pub(crate) use bitbang::{
     set_host_fail_pin_resolve as set_host_bitbang_fail_pin_resolve,
     set_host_preempt_failures as set_host_bitbang_preempt_failures,
 };
-pub use pixel::{ColorOrder, Pixel, Rgb, Rgbw, pulses_for_leds};
+#[cfg(not(target_arch = "arm"))]
+use host_mock::{quiesce, restart, setup, teardown};
+pub use pixel::{Grb, Grbw, Pixel, Rgb, Rgbw, pulses_for_leds};
 
 /// A pad that [`Ws2812Strip`] can drive.
 ///
@@ -360,7 +364,11 @@ pub const fn encode_byte(byte: u8) -> [u16; 8] {
 #[cfg(not(target_arch = "arm"))]
 static WS2812_LEASES: AtomicU8 = AtomicU8::new(0);
 
-#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+#[cfg(not(target_arch = "arm"))]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    allow(dead_code, reason = "only tests read the recorded calls")
+)]
 mod host_mock {
     use core::sync::atomic::AtomicU64;
 
@@ -460,25 +468,25 @@ mod host_mock {
         LAST_PULSE_COUNT.store(0, Ordering::Release);
     }
 
-    pub(super) fn record_setup(pin: OutputPin, drive: OutputDrive, pulse_count: usize) -> bool {
+    pub(super) unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bool {
         SETUP_COUNT.fetch_add(1, Ordering::AcqRel);
         LAST_PIN.store(encode_pin(pin), Ordering::Release);
         LAST_DRIVE.store(encode_drive(drive), Ordering::Release);
-        LAST_PULSE_COUNT.store(pulse_count, Ordering::Release);
+        LAST_PULSE_COUNT.store(pulses.len(), Ordering::Release);
         !FAIL_SETUP.load(Ordering::Acquire)
     }
 
-    pub(super) fn record_quiesce() -> bool {
+    pub(super) unsafe fn quiesce(_pin: OutputPin) -> bool {
         QUIESCE_COUNT.fetch_add(1, Ordering::AcqRel);
         !FAIL_QUIESCE.load(Ordering::Acquire)
     }
 
-    pub(super) fn record_restart() -> bool {
+    pub(super) unsafe fn restart(_pin: OutputPin, _pulses: &[u16]) -> bool {
         RESTART_COUNT.fetch_add(1, Ordering::AcqRel);
         !FAIL_RESTART.load(Ordering::Acquire)
     }
 
-    pub(super) fn record_teardown() -> bool {
+    pub(super) unsafe fn teardown(_pin: OutputPin) -> bool {
         TEARDOWN_COUNT.fetch_add(1, Ordering::AcqRel);
         !FAIL_TEARDOWN.load(Ordering::Acquire)
     }
@@ -551,172 +559,74 @@ pub(crate) fn host_last_setup() -> Option<(OutputPin, OutputDrive, usize)> {
     host_mock::last_setup()
 }
 
-const fn peripheral_lease_mask(pin: OutputPin) -> u8 {
-    // Setup and teardown pulse the timer's RCC reset bit.
-    if CompactPinHardware::for_pin(pin).timer.is_tim4() {
-        1 << 0
-    } else {
-        1 << 1
-    }
+#[cfg(target_arch = "arm")]
+type TimerLeaseBits = crate::runtime::CallbackFlags;
+#[cfg(not(target_arch = "arm"))]
+type TimerLeaseBits = AtomicU8;
+
+/// Exclusive claim on TIM3 or TIM4, released on drop.
+struct TimerLease {
+    bits: &'static TimerLeaseBits,
+    mask: u8,
 }
 
-#[cfg(target_arch = "arm")]
-#[derive(Clone, Copy)]
-struct PeripheralLeases(&'static crate::runtime::CallbackFlags);
+impl TimerLease {
+    fn try_claim(hardware: CompactPinHardware) -> Result<Self, Ws2812Error> {
+        #[cfg(target_arch = "arm")]
+        let bits =
+            crate::runtime::current_callback_flags().ok_or(Ws2812Error::RuntimeUnavailable)?;
+        #[cfg(not(target_arch = "arm"))]
+        let bits = &WS2812_LEASES;
 
-#[cfg(not(target_arch = "arm"))]
-#[derive(Clone, Copy)]
-struct PeripheralLeases(&'static AtomicU8);
+        // Setup and teardown reset the whole timer, so its channels share a bit.
+        let mask = if hardware.timer.is_tim4() {
+            1 << 0
+        } else {
+            1 << 1
+        };
 
-#[cfg(target_arch = "arm")]
-impl PeripheralLeases {
-    fn try_claim(self, mask: u8) -> bool {
-        self.0.try_claim_ws2812(mask)
-    }
+        #[cfg(target_arch = "arm")]
+        let claimed = bits.try_claim_ws2812(mask);
+        #[cfg(not(target_arch = "arm"))]
+        let claimed = bits.fetch_or(mask, Ordering::AcqRel) & mask == 0;
 
-    fn release(self, mask: u8) {
-        self.0.release_ws2812(mask);
-    }
-}
-
-#[cfg(not(target_arch = "arm"))]
-impl PeripheralLeases {
-    fn try_claim(self, mask: u8) -> bool {
-        let mut current = self.0.load(Ordering::Acquire);
-        loop {
-            if current & mask != 0 {
-                return false;
-            }
-            match self.0.compare_exchange_weak(
-                current,
-                current | mask,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
+        // Build the guard only after claiming, or its `Drop` would release a lease
+        // that belongs to another strip.
+        if claimed {
+            Ok(Self { bits, mask })
+        } else {
+            Err(Ws2812Error::PeripheralBusy)
         }
     }
+}
 
-    fn release(self, mask: u8) {
-        self.0.fetch_and(!mask, Ordering::Release);
+impl Drop for TimerLease {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "arm")]
+        self.bits.release_ws2812(self.mask);
+        #[cfg(not(target_arch = "arm"))]
+        self.bits.fetch_and(!self.mask, Ordering::Release);
     }
 }
 
-#[cfg_attr(
-    not(all(not(test), target_arch = "arm")),
-    allow(
-        clippy::unnecessary_wraps,
-        reason = "ARM firmware returns Err(RuntimeUnavailable) when no runtime header is installed"
-    )
-)]
-fn peripheral_leases() -> Result<PeripheralLeases, Ws2812Error> {
-    #[cfg(all(not(test), target_arch = "arm"))]
-    {
-        crate::runtime::current_callback_flags()
-            .map(PeripheralLeases)
-            .ok_or(Ws2812Error::RuntimeUnavailable)
-    }
-    #[cfg(not(all(not(test), target_arch = "arm")))]
-    {
-        Ok(PeripheralLeases(&WS2812_LEASES))
-    }
+/// Exclusive claim on everything a strip drives, released on drop.
+struct HardwareLease {
+    _timer: TimerLease,
+    _pad: PadLease,
 }
 
-fn claim_pad_lease(pin: OutputPin) -> Result<PadLease, Ws2812Error> {
-    let hardware = CompactPinHardware::for_pin(pin);
-    PadLease::try_claim(hardware.gpio_base(), hardware.pad()).map_err(|error| match error {
-        GpioError::Unavailable => Ws2812Error::RuntimeUnavailable,
-        _ => Ws2812Error::PeripheralBusy,
-    })
-}
-
-fn claim_peripheral_lease(leases: PeripheralLeases, pin: OutputPin) -> Result<u8, Ws2812Error> {
-    let mask = peripheral_lease_mask(pin);
-    if leases.try_claim(mask) {
-        Ok(mask)
-    } else {
-        Err(Ws2812Error::PeripheralBusy)
-    }
-}
-
-fn release_peripheral_lease(leases: PeripheralLeases, mask: u8) {
-    leases.release(mask);
-}
-
-unsafe fn hw_setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bool {
-    #[cfg(target_arch = "arm")]
-    {
-        // SAFETY: the caller (`Ws2812Strip`) holds the exclusive peripheral lease
-        // and keeps the pinned DMA half-word buffer live until quiesce or teardown.
-        unsafe { setup(pin, drive, pulses) }
-    }
-    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-    {
-        host_mock::record_setup(pin, drive, pulses.len())
-    }
-    #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "test-support"))))]
-    {
-        let _ = (pin, drive, pulses);
-        true
-    }
-}
-
-unsafe fn hw_quiesce(pin: OutputPin) -> bool {
-    #[cfg(target_arch = "arm")]
-    {
-        // SAFETY: the caller (`Ws2812Strip`) exclusively owns the live stream and
-        // retains its pinned DMA buffer even if quiesce fails.
-        unsafe { quiesce(pin) }
-    }
-    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-    {
-        let _ = pin;
-        host_mock::record_quiesce()
-    }
-    #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "test-support"))))]
-    {
-        let _ = pin;
-        true
-    }
-}
-
-unsafe fn hw_restart(pin: OutputPin, pulses: &[u16]) -> bool {
-    #[cfg(target_arch = "arm")]
-    {
-        // SAFETY: the caller (`Ws2812Strip`) exclusively owns the quiesced stream
-        // and keeps its pinned DMA buffer live and immutable until quiesce/teardown.
-        unsafe { restart(pin, pulses) }
-    }
-    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-    {
-        let _ = (pin, pulses);
-        host_mock::record_restart()
-    }
-    #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "test-support"))))]
-    {
-        let _ = (pin, pulses);
-        true
-    }
-}
-
-unsafe fn hw_teardown(pin: OutputPin) -> bool {
-    #[cfg(target_arch = "arm")]
-    {
-        // SAFETY: the caller (`Ws2812Strip`) exclusively owns the stream and
-        // retains the DMA source buffer and lease when teardown returns `false`.
-        unsafe { teardown(pin) }
-    }
-    #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-    {
-        let _ = pin;
-        host_mock::record_teardown()
-    }
-    #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "test-support"))))]
-    {
-        let _ = pin;
-        true
+impl HardwareLease {
+    fn try_claim(pin: OutputPin) -> Result<Self, Ws2812Error> {
+        let hardware = CompactPinHardware::for_pin(pin);
+        Ok(Self {
+            _timer: TimerLease::try_claim(hardware)?,
+            _pad: PadLease::try_claim(hardware.gpio_base(), hardware.pad()).map_err(|error| {
+                match error {
+                    GpioError::Unavailable => Ws2812Error::RuntimeUnavailable,
+                    _ => Ws2812Error::PeripheralBusy,
+                }
+            })?,
+        })
     }
 }
 
@@ -725,7 +635,6 @@ enum StripState {
     Running,
     Quiesced,
     Faulted,
-    Closed,
 }
 
 /// A WS2812 strip driven by a timer and DMA.
@@ -746,7 +655,7 @@ enum StripState {
 /// # Closing
 ///
 /// Dropping the strip stops the hardware and frees the pin, like a C++
-/// destructor. The LEDs keep their last color, so write [`Rgb::OFF`] first if
+/// destructor. The LEDs keep their last color, so write [`Grb::OFF`] first if
 /// they should go dark, and give that frame time to finish.
 ///
 /// If the hardware refuses to stop, dropping the strip leaks its memory and
@@ -761,12 +670,12 @@ enum StripState {
 /// ```
 /// use core::time::Duration;
 /// use vescpkg_rs::stm32::ws2812::{
-///     OutputDrive, OutputPin, Rgb, Ws2812Strip, pulses_for_leds,
+///     Grb, OutputDrive, OutputPin, Ws2812Strip, pulses_for_leds,
 /// };
 /// use vescpkg_rs::{Firmware, FirmwareEffects, Worker};
 ///
 /// const LEDS: usize = 10;
-/// type Strip = Ws2812Strip<{ pulses_for_leds::<Rgb>(LEDS) }>;
+/// type Strip = Ws2812Strip<{ pulses_for_leds::<Grb>(LEDS) }>;
 ///
 /// struct Chaser {
 ///     strip: Strip,
@@ -782,9 +691,9 @@ enum StripState {
 ///     }
 ///
 ///     fn step(&mut self, _: &(), _: &Firmware, _: &mut FirmwareEffects) -> Option<Duration> {
-///         let mut pixels = [Rgb::OFF; LEDS];
+///         let mut pixels = [Grb::OFF; LEDS];
 ///         if let Some(pixel) = pixels.get_mut(self.lit) {
-///             *pixel = Rgb::BLUE.scaled(32);
+///             *pixel = Grb::BLUE.scaled(32);
 ///         }
 ///         self.lit = (self.lit + 1) % LEDS;
 ///
@@ -798,13 +707,10 @@ enum StripState {
 pub struct Ws2812Strip<const MAX_PULSES: usize> {
     pin: OutputPin,
     drive: OutputDrive,
-    color_order: ColorOrder,
     storage: super::DmaHalfWordStorage<MAX_PULSES>,
     state: StripState,
-    lease_mask: u8,
-    leases: PeripheralLeases,
-    /// Present until teardown succeeds.
-    pad_lease: Option<PadLease>,
+    /// Present until the hardware has stopped.
+    lease: Option<HardwareLease>,
 }
 
 impl<const MAX_PULSES: usize> core::fmt::Debug for Ws2812Strip<MAX_PULSES> {
@@ -812,7 +718,6 @@ impl<const MAX_PULSES: usize> core::fmt::Debug for Ws2812Strip<MAX_PULSES> {
         f.debug_struct("Ws2812Strip")
             .field("pin", &self.pin)
             .field("drive", &self.drive)
-            .field("color_order", &self.color_order)
             .field("state", &self.state)
             .field("pulse_count", &self.storage.len())
             .finish_non_exhaustive()
@@ -823,7 +728,6 @@ impl<const MAX_PULSES: usize> PartialEq for Ws2812Strip<MAX_PULSES> {
     fn eq(&self, other: &Self) -> bool {
         self.pin == other.pin
             && self.drive == other.drive
-            && self.color_order == other.color_order
             && self.state == other.state
             && self.storage == other.storage
     }
@@ -858,58 +762,35 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         if pulse_count < 2 || pulse_count > MAX_PULSES || pulse_count > usize::from(u16::MAX) {
             return Err(Ws2812Error::InvalidPulseCount);
         }
-        let leases = peripheral_leases()?;
-        let lease_mask = claim_peripheral_lease(leases, pin)?;
-        // Returning early drops `pad_lease`, which frees the pad.
-        let pad_lease = match claim_pad_lease(pin) {
-            Ok(pad_lease) => pad_lease,
-            Err(error) => {
-                release_peripheral_lease(leases, lease_mask);
-                return Err(error);
-            }
-        };
-        let mut storage = super::DmaHalfWordStorage::<MAX_PULSES>::new();
+        let lease = HardwareLease::try_claim(pin)?;
+        let mut storage = super::DmaHalfWordStorage::new();
         if !storage.prepare(pulse_count) {
-            release_peripheral_lease(leases, lease_mask);
             return Err(Ws2812Error::AllocationFailed);
         }
-        let Some(pulses) = storage.as_mut_slice() else {
-            storage.release();
-            release_peripheral_lease(leases, lease_mask);
-            return Err(Ws2812Error::AllocationFailed);
-        };
+        let pulses = storage
+            .as_mut_slice()
+            .ok_or(Ws2812Error::AllocationFailed)?;
         if let Some((reset, data)) = pulses.split_last_mut() {
             data.fill(ZERO_PULSE);
             *reset = RESET_PULSE;
         }
-        // SAFETY: `lease_mask` grants exclusive ownership of `pin`'s timer/DMA
-        // tuple, and `storage` holds a pinned DMA buffer that remains allocated
-        // until teardown succeeds.
-        let started = unsafe { hw_setup(pin, drive, pulses) };
-        if !started {
-            // SAFETY: rolling back the exclusively leased peripheral after failed setup.
-            let rolled_back = unsafe { hw_teardown(pin) };
-            if rolled_back {
-                storage.release();
-                release_peripheral_lease(leases, lease_mask);
-            } else {
-                storage.retain();
-                pad_lease.retain();
-                #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-                host_mock::record_retained_buffer();
-            }
-            return Err(Ws2812Error::HardwareSetupFailed);
-        }
-        Ok(Self {
+        // SAFETY: `lease` grants exclusive ownership of the pad, timer and DMA
+        // stream. `storage` does not move its pulses, and `Drop` keeps them
+        // allocated until teardown succeeds.
+        let started = unsafe { setup(pin, drive, pulses) };
+        // From here on, dropping the strip rolls everything back.
+        let strip = Self {
             pin,
             drive,
-            color_order: ColorOrder::Grb,
             storage,
             state: StripState::Running,
-            lease_mask,
-            leases,
-            pad_lease: Some(pad_lease),
-        })
+            lease: Some(lease),
+        };
+        if started {
+            Ok(strip)
+        } else {
+            Err(Ws2812Error::HardwareSetupFailed)
+        }
     }
 
     /// Open a strip sized by its type, using all `MAX_PULSES` pulses.
@@ -926,10 +807,10 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     ///
     /// ```
     /// use vescpkg_rs::stm32::ws2812::{
-    ///     OutputDrive, OutputPin, Rgbw, Ws2812Error, Ws2812Strip, pulses_for_leds,
+    ///     Grbw, OutputDrive, OutputPin, Ws2812Error, Ws2812Strip, pulses_for_leds,
     /// };
     ///
-    /// type Headlight = Ws2812Strip<{ pulses_for_leds::<Rgbw>(16) }>;
+    /// type Headlight = Ws2812Strip<{ pulses_for_leds::<Grbw>(16) }>;
     ///
     /// fn open_headlight() -> Result<Headlight, Ws2812Error> {
     ///     Headlight::try_open_full(OutputPin::C7, OutputDrive::PushPull)
@@ -937,37 +818,6 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     /// ```
     pub fn try_open_full(pin: OutputPin, drive: OutputDrive) -> Result<Self, Ws2812Error> {
         Self::try_open(pin, drive, MAX_PULSES)
-    }
-
-    /// Set the order in which the LEDs expect their colors.
-    ///
-    /// The default is [`ColorOrder::Grb`], which suits WS2812, WS2812B and SK6812
-    /// LEDs. Change it if red and green come out swapped. It takes effect on the
-    /// next [`write`](Self::write).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use vescpkg_rs::stm32::ws2812::{
-    ///     ColorOrder, OutputDrive, OutputPin, Rgb, Ws2812Error, Ws2812Strip, pulses_for_leds,
-    /// };
-    ///
-    /// type Strip = Ws2812Strip<{ pulses_for_leds::<Rgb>(8) }>;
-    ///
-    /// fn open_rgb_ordered() -> Result<Strip, Ws2812Error> {
-    ///     let strip = Strip::try_open_full(OutputPin::B6, OutputDrive::PushPull)?;
-    ///     Ok(strip.with_color_order(ColorOrder::Rgb))
-    /// }
-    /// ```
-    pub fn with_color_order(mut self, order: ColorOrder) -> Self {
-        self.color_order = order;
-        self
-    }
-
-    /// Return the color order that [`write`](Self::write) uses.
-    #[must_use]
-    pub const fn color_order(&self) -> ColorOrder {
-        self.color_order
     }
 
     /// Return the pad this strip drives.
@@ -996,7 +846,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     pub const fn is_operational(&self) -> bool {
         match self.state {
             StripState::Running => true,
-            StripState::Quiesced | StripState::Faulted | StripState::Closed => false,
+            StripState::Quiesced | StripState::Faulted => false,
         }
     }
 
@@ -1005,7 +855,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     pub const fn is_quiesced(&self) -> bool {
         match self.state {
             StripState::Quiesced => true,
-            StripState::Running | StripState::Faulted | StripState::Closed => false,
+            StripState::Running | StripState::Faulted => false,
         }
     }
 
@@ -1024,11 +874,11 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         match self.state {
             StripState::Quiesced => return Ok(()),
             StripState::Running => {}
-            StripState::Faulted | StripState::Closed => return Err(Ws2812Error::NotOperational),
+            StripState::Faulted => return Err(Ws2812Error::NotOperational),
         }
         // SAFETY: `self` exclusively owns this live stream and retains `self.storage`
-        // even when `hw_quiesce` fails.
-        if unsafe { hw_quiesce(self.pin) } {
+        // even when `quiesce` fails.
+        if unsafe { quiesce(self.pin) } {
             self.state = StripState::Quiesced;
             Ok(())
         } else {
@@ -1048,9 +898,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     pub fn restart(&mut self) -> Result<(), Ws2812Error> {
         match self.state {
             StripState::Quiesced => {}
-            StripState::Running | StripState::Faulted | StripState::Closed => {
-                return Err(Ws2812Error::NotOperational);
-            }
+            StripState::Running | StripState::Faulted => return Err(Ws2812Error::NotOperational),
         }
         let Some(pulses) = self.storage.as_slice() else {
             self.state = StripState::Faulted;
@@ -1058,7 +906,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         };
         // SAFETY: `self` exclusively owns the quiesced stream and keeps `self.storage`
         // live and immutable until the next successful quiesce or teardown.
-        if unsafe { hw_restart(self.pin, pulses) } {
+        if unsafe { restart(self.pin, pulses) } {
             self.state = StripState::Running;
             Ok(())
         } else {
@@ -1109,7 +957,7 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
         match self.state {
             StripState::Running => self.quiesce()?,
             StripState::Quiesced => {}
-            StripState::Faulted | StripState::Closed => return Err(Ws2812Error::NotOperational),
+            StripState::Faulted => return Err(Ws2812Error::NotOperational),
         }
         let encoded = self
             .storage
@@ -1134,8 +982,8 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     /// Writing again before the frame is out cuts it short. See
     /// [When to write](self#when-to-write) for how long to leave.
     ///
-    /// Use the same pixel type every time: [`Rgb`] for three-color LEDs and
-    /// [`Rgbw`] for LEDs with a white channel.
+    /// Use the same pixel type every time: [`Grb`] for three-color LEDs and
+    /// [`Grbw`] for LEDs with a white channel.
     ///
     /// # Errors
     ///
@@ -1152,45 +1000,28 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     /// Show a battery level from 0 to 10 as a bar of green LEDs:
     ///
     /// ```
-    /// use vescpkg_rs::stm32::ws2812::{Rgb, Ws2812Error, Ws2812Strip, pulses_for_leds};
+    /// use vescpkg_rs::stm32::ws2812::{Grb, Ws2812Error, Ws2812Strip, pulses_for_leds};
     ///
-    /// type StatusBar = Ws2812Strip<{ pulses_for_leds::<Rgb>(10) }>;
+    /// type StatusBar = Ws2812Strip<{ pulses_for_leds::<Grb>(10) }>;
     ///
     /// fn show_level(bar: &mut StatusBar, level: usize) -> Result<(), Ws2812Error> {
-    ///     let lit = [Rgb::GREEN.scaled(64); 10];
+    ///     let lit = [Grb::GREEN.scaled(64); 10];
     ///     // The LEDs beyond `level` turn off.
     ///     bar.write(&lit[..level.min(lit.len())])
     /// }
     /// ```
     pub fn write<P: Pixel>(&mut self, pixels: &[P]) -> Result<(), Ws2812Error> {
-        match self.state {
-            StripState::Running | StripState::Quiesced => {}
-            StripState::Faulted | StripState::Closed => return Err(Ws2812Error::NotOperational),
-        }
-        let needed = pixels
-            .len()
-            .checked_mul(P::CHANNELS)
-            .and_then(|bytes| bytes.checked_mul(8));
-        let data_capacity = self.pulse_count().saturating_sub(1);
-        if needed.is_none_or(|count| count > data_capacity) {
+        let bytes = pixel::as_wire_bytes(pixels);
+        if bytes.len() > self.pulse_count().saturating_sub(1) / 8 {
             return Err(Ws2812Error::TooManyPixels);
         }
-        let order = self.color_order;
-        self.paint(|data| {
-            let mut out = data.iter_mut();
-            for &pixel in pixels {
-                for byte in pixel.to_wire(order) {
-                    for pulse in encode_byte(byte) {
-                        let Some(slot) = out.next() else {
-                            return false;
-                        };
-                        *slot = pulse;
-                    }
-                }
+        self.paint(|pulses| {
+            let (slots, rest) = pulses.as_chunks_mut::<8>();
+            let padded = bytes.iter().copied().chain(core::iter::repeat(0));
+            for (slot, byte) in slots.iter_mut().zip(padded) {
+                *slot = encode_byte(byte);
             }
-            for slot in out {
-                *slot = ZERO_PULSE;
-            }
+            rest.fill(ZERO_PULSE);
             true
         })
     }
@@ -1216,28 +1047,23 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
     /// }
     /// ```
     pub fn close(mut self) -> Result<(), Self> {
-        if self.try_teardown_inner() {
-            Ok(())
-        } else {
-            Err(self)
-        }
+        if self.stop() { Ok(()) } else { Err(self) }
     }
 
-    fn try_teardown_inner(&mut self) -> bool {
-        match self.state {
-            StripState::Closed => return true,
-            StripState::Running | StripState::Quiesced | StripState::Faulted => {}
+    /// Stop the hardware and free what the strip owns, or return `false` and keep
+    /// everything if DMA is still running.
+    fn stop(&mut self) -> bool {
+        if self.lease.is_none() {
+            return true;
         }
         self.state = StripState::Faulted;
-        // SAFETY: `self` exclusively owns the leased stream; storage and lease are
-        // released only after `hw_teardown` confirms DMA has stopped.
-        if !unsafe { hw_teardown(self.pin) } {
+        // SAFETY: `self.lease` grants exclusive ownership of the stream, and the
+        // memory and lease are released only once DMA has stopped.
+        if !unsafe { teardown(self.pin) } {
             return false;
         }
-        self.state = StripState::Closed;
         self.storage.release();
-        self.pad_lease = None;
-        release_peripheral_lease(self.leases, self.lease_mask);
+        self.lease = None;
         true
     }
 
@@ -1251,19 +1077,11 @@ impl<const MAX_PULSES: usize> Ws2812Strip<MAX_PULSES> {
 
 impl<const MAX_PULSES: usize> Drop for Ws2812Strip<MAX_PULSES> {
     fn drop(&mut self) {
-        let needs_teardown = match self.state {
-            StripState::Closed => false,
-            StripState::Running | StripState::Quiesced | StripState::Faulted => true,
-        };
-        if needs_teardown && !self.try_teardown_inner() {
-            // Hardware did not confirm DMA shutdown: retain `self.storage`
-            // permanently (suppressing `DmaHalfWordBuffer::drop` on ARM) and keep
-            // `self.lease_mask` claimed so no subsequent strip can alias the
-            // stuck peripheral.
+        if !self.stop() {
+            // DMA may still be reading the pulses and driving the pad, so leak
+            // both claims rather than let anything reuse them.
             self.storage.retain();
-            if let Some(pad_lease) = self.pad_lease.take() {
-                pad_lease.retain();
-            }
+            let _ = ManuallyDrop::new(self.lease.take());
             #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
             host_mock::record_retained_buffer();
         }
@@ -1438,14 +1256,20 @@ const PAL_MODE_INPUT: u32 = 0;
 const PAL_MODE_ALTERNATE_2_MID_SPEED: u32 = 2 | (2 << 7) | (1 << 3);
 #[cfg(any(test, target_arch = "arm"))]
 const PAL_OPEN_DRAIN: u32 = 1 << 2;
+#[cfg(target_arch = "arm")]
+const PAL_MODE_OUTPUT_MID_SPEED: u32 = 1 | (1 << 3);
+
+#[cfg(any(test, target_arch = "arm"))]
+const fn open_drain_bit(drive: OutputDrive) -> u32 {
+    match drive {
+        OutputDrive::OpenDrain => PAL_OPEN_DRAIN,
+        OutputDrive::PushPull => 0,
+    }
+}
 
 #[cfg(any(test, target_arch = "arm"))]
 const fn output_mode(drive: OutputDrive) -> u32 {
-    PAL_MODE_ALTERNATE_2_MID_SPEED
-        | match drive {
-            OutputDrive::OpenDrain => PAL_OPEN_DRAIN,
-            OutputDrive::PushPull => 0,
-        }
+    PAL_MODE_ALTERNATE_2_MID_SPEED | open_drain_bit(drive)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1511,65 +1335,27 @@ impl TimerDma {
     }
 }
 
+/// Expand a pin's compact route into the full register map.
 #[cfg(any(test, target_arch = "arm"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PinHardware {
-    gpio: usize,
-    gpio_pin: u32,
-    timer: usize,
-    timer_ccr: usize,
-    timer_ccmr: usize,
-    timer_ccmr_shift: u32,
-    timer_ccer_shift: u32,
-    timer_dma_source: u32,
-    rcc_apb1_peripheral: u32,
-    dma_stream: usize,
-    dma_channel: u32,
-    dma_flag_shift: u32,
-}
-
-#[cfg(any(test, target_arch = "arm"))]
-impl PinHardware {
-    const fn for_pin(pin: OutputPin) -> Self {
-        let compact = CompactPinHardware::for_pin(pin);
-        let is_tim4 = compact.timer.is_tim4();
-        let channel = (compact.timer.and_channel & 0x03) as u32;
-        let channel_usize = channel as usize;
-        Self {
-            gpio: compact.gpio_base(),
-            gpio_pin: compact.pad(),
-            timer: if is_tim4 { 0x4000_0800 } else { 0x4000_0400 },
-            timer_ccr: TIM_CCR1 + channel_usize * 4,
-            timer_ccmr: if channel >= 2 { TIM_CCMR2 } else { TIM_CCMR1 },
-            timer_ccmr_shift: (channel & 1) * 8,
-            timer_ccer_shift: channel * 4,
-            timer_dma_source: 0x0200 << channel,
-            rcc_apb1_peripheral: if is_tim4 { 0x0000_0004 } else { 0x0000_0002 },
-            dma_stream: DMA1_BASE + compact.timer.dma_stream_offset as usize,
-            dma_channel: if is_tim4 { 0x0400_0000 } else { 0x0a00_0000 },
-            dma_flag_shift: compact.timer.dma_flag_shift as u32,
-        }
-    }
-
-    #[cfg(any(test, target_arch = "arm"))]
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn stream_for(pin: OutputPin) -> super::Stm32F4CircularDmaPwm {
-        let hw = Self::for_pin(pin);
-        super::Stm32F4CircularDmaPwm::new(super::Stm32F4CircularDmaPwmConfig {
-            gpio: hw.gpio,
-            gpio_pin: hw.gpio_pin,
-            timer: hw.timer,
-            timer_ccr: hw.timer_ccr,
-            timer_ccmr: hw.timer_ccmr,
-            timer_ccmr_shift: hw.timer_ccmr_shift,
-            timer_ccer_shift: hw.timer_ccer_shift,
-            timer_dma_source: hw.timer_dma_source,
-            rcc_apb1_peripheral: hw.rcc_apb1_peripheral,
-            dma_stream: hw.dma_stream,
-            dma_channel: hw.dma_channel,
-            dma_flag_shift: hw.dma_flag_shift,
-        })
-    }
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn stream_for(pin: OutputPin) -> super::Stm32F4CircularDmaPwm {
+    let hardware = CompactPinHardware::for_pin(pin);
+    let is_tim4 = hardware.timer.is_tim4();
+    let channel = hardware.timer.and_channel & 0x03;
+    super::Stm32F4CircularDmaPwm::new(super::Stm32F4CircularDmaPwmConfig {
+        gpio: hardware.gpio_base(),
+        gpio_pin: hardware.pad(),
+        timer: if is_tim4 { 0x4000_0800 } else { 0x4000_0400 },
+        timer_ccr: TIM_CCR1 + usize::from(channel) * 4,
+        timer_ccmr: if channel >= 2 { TIM_CCMR2 } else { TIM_CCMR1 },
+        timer_ccmr_shift: u32::from(channel & 1) * 8,
+        timer_ccer_shift: u32::from(channel) * 4,
+        timer_dma_source: 0x0200 << channel,
+        rcc_apb1_peripheral: if is_tim4 { 0x0000_0004 } else { 0x0000_0002 },
+        dma_stream: DMA1_BASE + usize::from(hardware.timer.dma_stream_offset),
+        dma_channel: if is_tim4 { 0x0400_0000 } else { 0x0a00_0000 },
+        dma_flag_shift: u32::from(hardware.timer.dma_flag_shift),
+    })
 }
 
 /// Set up the timer and DMA for `pin` and send `pulses` once.
@@ -1584,9 +1370,7 @@ impl PinHardware {
 pub unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bool {
     // SAFETY: the caller owns the source-mapped tuple and buffer for
     // the complete DMA lifetime, exactly as required by the generic stream.
-    unsafe {
-        PinHardware::stream_for(pin).setup(output_mode(drive), PAL_MODE_INPUT, TIM_PERIOD, pulses)
-    }
+    unsafe { stream_for(pin).setup(output_mode(drive), PAL_MODE_INPUT, TIM_PERIOD, pulses) }
 }
 
 /// Stop DMA so the caller may mutate or replace the pulse buffer.
@@ -1601,7 +1385,7 @@ pub unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> b
 pub unsafe fn quiesce(pin: OutputPin) -> bool {
     // SAFETY: the caller retains exclusive ownership and the live source
     // buffer under this function's documented contract.
-    unsafe { PinHardware::stream_for(pin).quiesce() }
+    unsafe { stream_for(pin).quiesce() }
 }
 
 /// Restart DMA with an updated stable pulse buffer.
@@ -1616,7 +1400,7 @@ pub unsafe fn quiesce(pin: OutputPin) -> bool {
 pub unsafe fn restart(pin: OutputPin, pulses: &[u16]) -> bool {
     // SAFETY: the caller has quiesced this exclusively owned tuple and keeps
     // `pulses` stable for the restarted DMA lifetime.
-    unsafe { PinHardware::stream_for(pin).restart(pulses) }
+    unsafe { stream_for(pin).restart(pulses) }
 }
 
 /// Stop and reset the WS2812 peripherals and return the pad to input.
@@ -1630,7 +1414,7 @@ pub unsafe fn restart(pin: OutputPin, pulses: &[u16]) -> bool {
 pub unsafe fn teardown(pin: OutputPin) -> bool {
     // SAFETY: the caller owns the live tuple and retains the source buffer if
     // the generic stream cannot confirm DMA shutdown.
-    unsafe { PinHardware::stream_for(pin).teardown(PAL_MODE_INPUT) }
+    unsafe { stream_for(pin).teardown(PAL_MODE_INPUT) }
 }
 
 #[cfg(test)]

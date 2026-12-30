@@ -1,13 +1,13 @@
 use core::cell::Cell;
 
 use super::{
-    ColorOrder, CustomOutputPin, DMA1_BASE, GpioPort, ONE_PULSE, OutputDrive, OutputPin,
-    PAL_MODE_ALTERNATE_2_MID_SPEED, PAL_OPEN_DRAIN, PinHardware, Pixel, RESET_PULSE, Rgb, Rgbw,
-    TIM_CCR1, TIM_CCR2, TIM_CCR4, TimerChannel, Ws2812DmaBuffer, Ws2812Error, Ws2812Strip,
-    ZERO_PULSE, encode_byte, host_last_setup, host_quiesce_count, host_restart_count,
+    CustomOutputPin, DMA1_BASE, GpioPort, Grb, Grbw, ONE_PULSE, OutputDrive, OutputPin,
+    PAL_MODE_ALTERNATE_2_MID_SPEED, PAL_OPEN_DRAIN, Pixel, RESET_PULSE, Rgb, Rgbw, TIM_CCR1,
+    TIM_CCR2, TIM_CCR4, TimerChannel, Ws2812DmaBuffer, Ws2812Error, Ws2812Strip, ZERO_PULSE,
+    encode_byte, host_last_setup, host_quiesce_count, host_restart_count,
     host_retained_buffer_count, host_setup_count, host_teardown_count, output_mode,
     pulses_for_leds, reset_host_state, set_host_fail_quiesce, set_host_fail_restart,
-    set_host_fail_setup, set_host_fail_teardown,
+    set_host_fail_setup, set_host_fail_teardown, stream_for,
 };
 
 #[test]
@@ -26,19 +26,19 @@ fn every_byte_maps_to_the_vesc_ws2812_pulses() {
 
 #[test]
 fn source_and_additional_stm32_pin_maps_keep_their_timer_dma_tuples() {
-    let b6 = PinHardware::for_pin(OutputPin::B6);
+    let b6 = stream_for(OutputPin::B6).config();
     assert_eq!(
         (b6.gpio, b6.gpio_pin, b6.timer, b6.timer_ccr, b6.dma_stream),
         (0x4002_0400, 6, 0x4000_0800, TIM_CCR1, DMA1_BASE + 0x10)
     );
 
-    let b7 = PinHardware::for_pin(OutputPin::B7);
+    let b7 = stream_for(OutputPin::B7).config();
     assert_eq!(
         (b7.gpio, b7.gpio_pin, b7.timer, b7.timer_ccr, b7.dma_stream),
         (0x4002_0400, 7, 0x4000_0800, TIM_CCR2, DMA1_BASE + 0x58)
     );
 
-    let c6 = PinHardware::for_pin(OutputPin::C6);
+    let c6 = stream_for(OutputPin::C6).config();
     assert_eq!(
         (c6.gpio, c6.gpio_pin, c6.timer, c6.timer_ccr, c6.dma_stream),
         (0x4002_0800, 6, 0x4000_0400, TIM_CCR1, DMA1_BASE + 0x70)
@@ -47,7 +47,7 @@ fn source_and_additional_stm32_pin_maps_keep_their_timer_dma_tuples() {
     assert_eq!(c6.dma_channel, 0x0a00_0000);
     assert_eq!(c6.dma_flag_shift, 0);
 
-    let c7 = PinHardware::for_pin(OutputPin::C7);
+    let c7 = stream_for(OutputPin::C7).config();
     assert_eq!(
         (c7.gpio, c7.gpio_pin, c7.timer, c7.timer_ccr, c7.dma_stream),
         (0x4002_0800, 7, 0x4000_0400, TIM_CCR2, DMA1_BASE + 0x88)
@@ -220,7 +220,7 @@ fn custom_af2_extension_keeps_its_timer_dma_tuple_and_validates_routes() {
     {
         let custom = CustomOutputPin::for_stm32f4_af2(port, pin, channel)
             .expect("valid STM32F405 AF2 route");
-        let hw = PinHardware::for_pin(OutputPin::Custom(custom));
+        let hw = stream_for(OutputPin::Custom(custom)).config();
         assert_eq!(
             (
                 hw.gpio,
@@ -273,7 +273,7 @@ fn every_output_pin_selects_matching_dma1_isr_ifcr_and_flag_shift() {
     ];
 
     for (pin, isr, ifcr, flag_shift) in expected {
-        let stream = PinHardware::stream_for(pin);
+        let stream = stream_for(pin);
         assert_eq!(
             stream.dma_interrupt_registers(),
             Some((isr, ifcr)),
@@ -633,125 +633,79 @@ fn ws2812_strip_and_gpio_exclude_each_other_on_one_pad() {
 }
 
 #[test]
-fn pixel_types_encode_wire_bytes_scale_and_compute_const_pulse_counts() {
-    const RGB_10_PULSES: usize = pulses_for_leds::<Rgb>(10);
-    const RGBW_4_PULSES: usize = pulses_for_leds::<Rgbw>(4);
-    const SAT_RGB_PULSES: usize = pulses_for_leds::<Rgb>(usize::MAX);
-    const SAT_RGBW_PULSES: usize = pulses_for_leds::<Rgbw>(usize::MAX / 8);
-
-    assert_eq!(Rgb::CHANNELS, 3);
-    assert_eq!(Rgbw::CHANNELS, 4);
-    assert_eq!(RGB_10_PULSES, 241);
-    assert_eq!(RGBW_4_PULSES, 129);
-    assert_eq!(pulses_for_leds::<Rgb>(0), 1);
-    assert_eq!(SAT_RGB_PULSES, usize::MAX);
-    assert_eq!(SAT_RGBW_PULSES, usize::MAX);
-
-    assert_eq!(Rgb::default(), Rgb::OFF);
-    assert_eq!(Rgb::RED, Rgb::new(255, 0, 0));
-    assert_eq!(Rgb::GREEN, Rgb::new(0, 255, 0));
-    assert_eq!(Rgb::BLUE, Rgb::new(0, 0, 255));
-    assert_eq!(Rgb::WHITE, Rgb::new(255, 255, 255));
-    assert_eq!(Rgbw::default(), Rgbw::OFF);
-
-    let rgb = Rgb::new(0x12, 0x34, 0x56);
-    assert_eq!(ColorOrder::default(), ColorOrder::Grb);
-    assert_eq!(rgb.to_wire(ColorOrder::Grb), [0x34, 0x12, 0x56]);
-    assert_eq!(rgb.to_wire(ColorOrder::Rgb), [0x12, 0x34, 0x56]);
-
-    let rgbw = Rgbw::new(0x12, 0x34, 0x56, 0x78);
-    assert_eq!(rgbw.to_wire(ColorOrder::Grb), [0x34, 0x12, 0x56, 0x78]);
-    assert_eq!(rgbw.to_wire(ColorOrder::Rgb), [0x12, 0x34, 0x56, 0x78]);
-
-    let sample_rgb = Rgb::new(200, 100, 50);
-    assert_eq!(sample_rgb.scaled(0), Rgb::OFF);
-    assert_eq!(sample_rgb.scaled(255), sample_rgb);
+fn pixels_are_laid_out_in_wire_order_whatever_the_argument_order() {
+    let bytes = |pixels: &[Grb]| super::pixel::as_wire_bytes(pixels).to_vec();
+    assert_eq!(bytes(&[Grb::new(1, 2, 3), Grb::RED]), [2, 1, 3, 0, 255, 0]);
+    assert_eq!(super::pixel::as_wire_bytes(&[Rgb::new(1, 2, 3)]), [1, 2, 3]);
     assert_eq!(
-        sample_rgb.scaled(128),
-        Rgb::new(
-            vesc_math::scale_u8(200, 128),
-            vesc_math::scale_u8(100, 128),
-            vesc_math::scale_u8(50, 128),
-        )
+        super::pixel::as_wire_bytes(&[Grbw::new(1, 2, 3, 4)]),
+        [2, 1, 3, 4]
     );
-
-    let sample_rgbw = Rgbw::new(200, 100, 50, 255);
-    assert_eq!(sample_rgbw.scaled(0), Rgbw::OFF);
-    assert_eq!(sample_rgbw.scaled(255), sample_rgbw);
     assert_eq!(
-        sample_rgbw.scaled(128),
-        Rgbw::new(
-            vesc_math::scale_u8(200, 128),
-            vesc_math::scale_u8(100, 128),
-            vesc_math::scale_u8(50, 128),
-            vesc_math::scale_u8(255, 128),
-        )
+        super::pixel::as_wire_bytes(&[Rgbw::new(1, 2, 3, 4)]),
+        [1, 2, 3, 4]
     );
+    assert_eq!(super::pixel::as_wire_bytes::<Grb>(&[]), []);
 }
 
 #[test]
-fn ws2812_strip_write_encodes_pixels_clears_tail_and_rejects_overflow_before_quiesce() {
-    type ThreeRgb = Ws2812Strip<{ pulses_for_leds::<Rgb>(3) }>;
+fn pixel_scaling_and_pulse_counts() {
+    const SATURATED: usize = pulses_for_leds::<Grb>(usize::MAX);
 
+    let color = Grbw::new(200, 100, 50, 255);
+    assert_eq!(color.scaled(0), Grbw::OFF);
+    assert_eq!(color.scaled(255), color);
+    assert_eq!(color.scaled(51), Grbw::new(40, 20, 10, 51));
+    assert_eq!(Grb::default(), Grb::OFF);
+
+    assert_eq!((Grb::CHANNELS, Grbw::CHANNELS), (3, 4));
+    assert_eq!(pulses_for_leds::<Grb>(0), 1);
+    assert_eq!(pulses_for_leds::<Grb>(10), 241);
+    assert_eq!(pulses_for_leds::<Rgbw>(4), 129);
+    assert_eq!(SATURATED, usize::MAX);
+}
+
+#[test]
+fn ws2812_strip_write_encodes_pixels_clears_the_rest_and_rejects_overflow() {
     let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
-    let mut strip = ThreeRgb::try_open_full(OutputPin::B6, OutputDrive::PushPull)
-        .expect("open full 3-LED strip");
-    assert_eq!(strip.pulse_count(), pulses_for_leds::<Rgb>(3));
-    assert_eq!(strip.color_order(), ColorOrder::Grb);
+    // Three RGB LEDs, plus four spare pulses that belong to no whole byte.
+    let mut strip =
+        Ws2812Strip::<77>::try_open_full(OutputPin::B6, OutputDrive::PushPull).expect("open strip");
+    let frame = |bytes: &[u8]| {
+        let mut pulses = [ZERO_PULSE; 77];
+        for (slot, &byte) in pulses.as_chunks_mut::<8>().0.iter_mut().zip(bytes) {
+            *slot = encode_byte(byte);
+        }
+        pulses[76] = RESET_PULSE;
+        pulses
+    };
 
-    let all_pixels = [
-        Rgb::new(0x11, 0x22, 0x33),
-        Rgb::RED,
-        Rgb::new(0x44, 0x55, 0x66),
-    ];
-    strip.write(&all_pixels).expect("write full frame");
-    let mut expected = [ZERO_PULSE; pulses_for_leds::<Rgb>(3)];
-    let mut idx = 0;
-    for byte in [0x22, 0x11, 0x33, 0x00, 0xff, 0x00, 0x55, 0x44, 0x66] {
-        expected[idx..idx + 8].copy_from_slice(&encode_byte(byte));
-        idx += 8;
-    }
-    expected[idx] = RESET_PULSE;
-    assert_eq!(strip.pulses_for_test(), &expected);
-
-    // Shorter write turns trailing LEDs off.
-    strip.write(&[Rgb::GREEN]).expect("write single pixel");
-    let mut shorter = [ZERO_PULSE; pulses_for_leds::<Rgb>(3)];
-    shorter[0..8].copy_from_slice(&encode_byte(0xff));
-    shorter[72] = RESET_PULSE;
-    assert_eq!(strip.pulses_for_test(), &shorter);
-
-    let quiesces = host_quiesce_count();
-    let restarts = host_restart_count();
-    assert_eq!(
-        strip.write(&[Rgb::RED, Rgb::GREEN, Rgb::BLUE, Rgb::WHITE]),
-        Err(Ws2812Error::TooManyPixels)
-    );
-    assert!(strip.is_operational());
-    assert_eq!(host_quiesce_count(), quiesces);
-    assert_eq!(host_restart_count(), restarts);
-    assert_eq!(strip.pulses_for_test(), &shorter);
-
-    // Non-default color order and RGBW (2 RGBW LEDs = 64 pulses <= 72 data pulses).
-    let mut strip = strip.with_color_order(ColorOrder::Rgb);
-    assert_eq!(strip.color_order(), ColorOrder::Rgb);
     strip
-        .write(&[Rgbw::new(0x01, 0x02, 0x03, 0x04)])
-        .expect("write one RGBW pixel");
-    let mut rgbw_expected = [ZERO_PULSE; pulses_for_leds::<Rgb>(3)];
-    for (i, byte) in [0x01_u8, 0x02, 0x03, 0x04].into_iter().enumerate() {
-        rgbw_expected[i * 8..(i + 1) * 8].copy_from_slice(&encode_byte(byte));
-    }
-    rgbw_expected[72] = RESET_PULSE;
-    assert_eq!(strip.pulses_for_test(), &rgbw_expected);
-    assert_eq!(
-        strip.write(&[Rgbw::OFF; 3]),
-        Err(Ws2812Error::TooManyPixels)
-    );
+        .paint(|pulses| {
+            pulses.fill(ONE_PULSE);
+            true
+        })
+        .expect("light everything");
+    strip
+        .write(&[Grb::new(0x11, 0x22, 0x33), Grb::RED, Grb::BLUE])
+        .expect("write every LED");
+    let full = frame(&[0x22, 0x11, 0x33, 0, 255, 0, 0, 0, 255]);
+    assert_eq!(strip.pulses_for_test(), full);
+
+    let calls = (host_quiesce_count(), host_restart_count());
+    assert_eq!(strip.write(&[Grb::RED; 4]), Err(Ws2812Error::TooManyPixels));
+    assert_eq!((host_quiesce_count(), host_restart_count()), calls);
     assert!(strip.is_operational());
-    assert_eq!(strip.pulses_for_test(), &rgbw_expected);
+    assert_eq!(strip.pulses_for_test(), full);
+
+    strip
+        .write(&[Rgbw::new(1, 2, 3, 4)])
+        .expect("write one LED");
+    assert_eq!(strip.pulses_for_test(), frame(&[1, 2, 3, 4]));
+    strip.write::<Grb>(&[]).expect("clear the strip");
+    assert_eq!(strip.pulses_for_test(), frame(&[]));
 
     strip.close().expect("close strip");
 }
