@@ -191,14 +191,10 @@ fn drain_pending_config_mailbox(
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_bms_sample_mailbox(shared: &FloatOutBoyShared, state: &mut FloatOutBoyPackageState) {
-    let seq = shared.bms_sample.sequence();
-    if seq == 0 || seq & 1 != 0 || seq == state.last_bms_sample_seq() {
-        return;
-    }
-    let Some(sample) = shared.bms_sample.read() else {
+    let Some((seq, sample)) = shared.bms_sample.read_unapplied() else {
         return;
     };
-    state.record_bms_sample_seq(seq);
+    shared.bms_sample.mark_applied(seq);
     state.record_bms_sample(sample);
 }
 

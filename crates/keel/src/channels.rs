@@ -10,9 +10,9 @@ use crate::{braking, trace};
 use keel_core::balance::{Bounds, Observation};
 use keel_core::lifecycle::{BrakeMargin, Frame, Pads, Protection, RollingLimit, Stop};
 use vescpkg_rs::{
-    Acceleration, Angle, AngularVelocity, BmsSample, ConsumerPerm, Current, FirmwareFault,
-    FirmwareFaultId, FirmwareFaultWireCode, ProducerPerm, Ratio, Rpm, SignedRatio, Speed,
-    SystemInstant, Temperature, TickDuration, VescSeconds, Voltage, WriterPerm,
+    Acceleration, Angle, AngularVelocity, ConsumerPerm, Current, FirmwareFault, FirmwareFaultId,
+    FirmwareFaultWireCode, ProducerPerm, Ratio, Rpm, SignedRatio, Speed, SystemInstant,
+    Temperature, TickDuration, VescSeconds, Voltage, WriterPerm,
 };
 
 pub(crate) struct ImuCtrlTag;
@@ -994,13 +994,6 @@ impl ConfigSnapshot {
             &VESC_TOOL_DEFAULT_CONFIG
         }
     }
-}
-
-/// BMS sample published wait-free by `ExtKeelBms` via `SharedWriter`.
-#[derive(Clone, Copy, Default, vescpkg_rs::SeqlockField)]
-pub(crate) struct BmsEnvelope {
-    pub(crate) seq: u32,
-    pub(crate) sample: BmsSample,
 }
 
 /// Convenience alias for the session-owned trace queue consumer permission.

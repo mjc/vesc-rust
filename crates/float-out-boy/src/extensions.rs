@@ -36,7 +36,7 @@ impl vescpkg_rs::LbmExtension<FloatOutBoyShared> for ExtBms {
             return LispValue::boolean(false);
         }
         if let Some(sample) = float_out_boy_bms_sample_from_lisp_args(&args) {
-            shared.bms_sample.write_ref_shared(&sample);
+            let _ = shared.bms_sample.stage_ref(&sample);
         }
         LispValue::boolean(true)
     }

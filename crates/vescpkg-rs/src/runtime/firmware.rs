@@ -47,9 +47,9 @@ pub(crate) mod flag_bits {
     #[cfg(any(test, target_arch = "arm"))]
     pub(crate) const COMMAND_REPLY_STATE_MASK: u32 =
         COMMAND_REPLY_ACTIVE | COMMAND_REPLY_OWNED | COMMAND_REPLY_GENERATION_MASK;
-    #[cfg(any(test, all(target_arch = "arm", feature = "alloc")))]
+    #[cfg(any(test, target_arch = "arm"))]
     pub(crate) const WS2812_LEASES_SHIFT: u32 = 28;
-    #[cfg(any(test, all(target_arch = "arm", feature = "alloc")))]
+    #[cfg(any(test, target_arch = "arm"))]
     pub(crate) const WS2812_LEASES_MASK: u32 = 0xF << WS2812_LEASES_SHIFT;
     pub(crate) const ALL_ACTIVE_BITS: u32 = CAN_SID_ACTIVE
         | CAN_EID_ACTIVE
@@ -108,7 +108,7 @@ impl CallbackFlags {
             .fetch_and(!flag_bits::ALL_ACTIVE_BITS, Ordering::Release);
     }
 
-    #[cfg(any(test, all(target_arch = "arm", feature = "alloc")))]
+    #[cfg(any(test, target_arch = "arm"))]
     pub(crate) fn try_claim_ws2812(&self, mask: u8) -> bool {
         let lease_mask =
             (u32::from(mask) << flag_bits::WS2812_LEASES_SHIFT) & flag_bits::WS2812_LEASES_MASK;
@@ -129,7 +129,7 @@ impl CallbackFlags {
         }
     }
 
-    #[cfg(any(test, all(target_arch = "arm", feature = "alloc")))]
+    #[cfg(any(test, target_arch = "arm"))]
     pub(crate) fn release_ws2812(&self, mask: u8) {
         let lease_mask =
             (u32::from(mask) << flag_bits::WS2812_LEASES_SHIFT) & flag_bits::WS2812_LEASES_MASK;

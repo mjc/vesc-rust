@@ -55,17 +55,14 @@ impl Worker {
         io: &mut FirmwareEffects,
     ) {
         self.plot.set_enabled(shared.plot_enabled.is_set());
-        let bms_env = shared.latest_bms_sample();
-        let consumed_bms_seq = if let Some(env) = bms_env
-            && env.seq != self.last_bms_seq
-        {
-            self.last_bms_seq = env.seq;
-            self.bms.record_sample(env.sample, fw.clock().now());
-            Some(env.seq)
+        let consumed_bms = if let Some((seq, sample)) = shared.unapplied_bms_sample() {
+            shared.bms_latest.mark_applied(seq);
+            self.bms.record_sample(sample, fw.clock().now());
+            true
         } else {
-            None
+            false
         };
-        let warning_active = self.service_output(shared, fw, io, consumed_bms_seq.is_some());
+        let warning_active = self.service_output(shared, fw, io, consumed_bms);
         self.update_indicators(shared, fw, io, warning_active);
     }
 

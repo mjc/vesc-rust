@@ -282,8 +282,8 @@ macro_rules! vesc_package {
     };
 }
 
-/// Initialize a struct in place as a [`crate::pin_init::Init`] value without
-/// requiring a direct `pin-init` dependency in downstream crates.
+/// Initialize a struct directly in place as a [`crate::pin_init::Init`] value
+/// without staging it on the stack.
 ///
 /// Each field expression may be either a plain field value `T` or any nested
 /// [`crate::pin_init::Init<T, E>`] initializer. Missing, duplicate, or packed

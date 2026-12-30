@@ -25,7 +25,7 @@ bitflags = { version = "2.13.3", default-features = false }
 refloat-protocol = { path = "../refloat-protocol" }
 vesc-math = { path = "../vesc-math", default-features = false }
 vesc-protocol = { path = "../vesc-protocol" }
-vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "math", "macros", "panic-never"] }
+vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["math", "macros", "panic-never"] }
 vesc-units = { path = "../vesc-units", default-features = false }
 
 [build-dependencies]
@@ -33,7 +33,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 vescpkg-build-support = { path = "../vescpkg-build-support" }
 
 [dev-dependencies]
-vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["global-allocator", "math", "macros", "panic-never", "test-support"] }
+vescpkg-rs = { path = "../vescpkg-rs", default-features = false, features = ["math", "macros", "panic-never", "test-support"] }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

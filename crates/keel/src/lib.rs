@@ -139,7 +139,7 @@ pub struct KeelShared {
     pub(crate) applied_panel_stop_seq: core::sync::atomic::AtomicU32,
     pub(crate) panel_access_busy: vescpkg_rs::AtomicFlag,
     pub(crate) pending_config: vescpkg_rs::ConfigMailbox<channels::PendingConfigSnapshot>,
-    pub(crate) bms_latest: vescpkg_rs::Seqlock<channels::BmsEnvelope, vescpkg_rs::SharedWriter>,
+    pub(crate) bms_latest: vescpkg_rs::ConfigMailbox<vescpkg_rs::BmsSample>,
     pub(crate) plot_enabled: vescpkg_rs::AtomicFlag,
     pub(crate) imu_signal: Option<vescpkg_rs::FirmwareSemaphore>,
 }
@@ -164,7 +164,7 @@ impl KeelShared {
         let (diagnostics_snapshot, diagnostics_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (panel_cmd, panel_cmd_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let pending_config = vescpkg_rs::ConfigMailbox::init_in_place_zeroed();
-        let bms_latest = vescpkg_rs::Seqlock::init_in_place_unwritten_shared();
+        let bms_latest = vescpkg_rs::ConfigMailbox::init_in_place_zeroed();
         let init = vescpkg_rs::init_in_place!(KeelShared {
             session: session,
             trace: vescpkg_rs::PackageMutex::init_in_place(channels::TraceDomain::init_in_place(
@@ -215,20 +215,11 @@ impl KeelShared {
     }
 
     pub(crate) fn record_bms_sample(&self, sample: vescpkg_rs::BmsSample) {
-        self.bms_latest.with_shared_writer(|writer| {
-            let next_seq = self
-                .bms_latest
-                .read()
-                .map_or(1, |env| env.seq.wrapping_add(1));
-            writer.write_ref(&channels::BmsEnvelope {
-                seq: next_seq,
-                sample,
-            });
-        });
+        let _ = self.bms_latest.stage_ref(&sample);
     }
 
-    pub(crate) fn latest_bms_sample(&self) -> Option<channels::BmsEnvelope> {
-        self.bms_latest.read()
+    pub(crate) fn unapplied_bms_sample(&self) -> Option<(u32, vescpkg_rs::BmsSample)> {
+        self.bms_latest.read_unapplied()
     }
 
     pub(crate) fn unapplied_pending_config(

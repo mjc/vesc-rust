@@ -298,10 +298,19 @@ impl FloatOutBoyConfigImage {
     }
 
     pub(crate) fn balance_loop_config(&self) -> LoopConfig {
+        Self::balance_loop_config_from_view(self.balance())
+    }
+
+    pub(crate) fn default_balance_loop_config() -> LoopConfig {
+        Self::balance_loop_config_from_view(
+            Self::view_from_bytes(&FLOAT_OUT_BOY_DEFAULT_CONFIG).balance(),
+        )
+    }
+
+    fn balance_loop_config_from_view(balance: FloatOutBoyBalanceConfig<'_>) -> LoopConfig {
         // C map: `configure(d)` consumes these generated `float_conf` fields to
         // drive the control loop and timing at `third_party/float-out-boy/src/main.c:161-199`;
         // the serialized field order is pinned in `third_party/float-out-boy/src/conf/settings.xml:3917-3981`.
-        let balance = self.balance();
         LoopConfig {
             kp: balance.kp(),
             kp2: balance.kp2(),

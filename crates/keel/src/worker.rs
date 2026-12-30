@@ -22,7 +22,6 @@ struct Solution<'a> {
 pub(crate) struct Worker {
     pub(crate) generation: u32,
     pub(crate) last: u32,
-    pub(crate) last_bms_seq: u32,
     pub(crate) rolling: Option<Rolling>,
     pub(crate) haptic: feedback::HapticFeedback,
     pub(crate) monitors: Option<feedback::RuntimeMonitors>,
@@ -45,7 +44,6 @@ impl Default for Worker {
         Self {
             generation: 0,
             last: 0,
-            last_bms_seq: 0,
             rolling: None,
             haptic: feedback::HapticFeedback::new(),
             monitors: None,
@@ -173,24 +171,22 @@ impl Worker {
             self.session_perm = Some(perm);
             return;
         };
-        let bms_before = shared.latest_bms_sample();
+        let bms_before = shared.unapplied_bms_sample();
         let sample = shared
             .session
             .with_mut(&mut perm, |session| {
                 let acks = shared.ingest_panel_updates(session, &fw.motor());
                 shared.sync_from_imu(session, io);
                 let mut bms_seq_seen = None;
-                if let Some(env) = bms_before
-                    && env.seq != self.last_bms_seq
-                {
-                    session.bms_sample = Some(env.sample);
-                    bms_seq_seen = Some(env.seq);
+                if let Some((seq, sample)) = bms_before {
+                    session.bms_sample = Some(sample);
+                    bms_seq_seen = Some(seq);
                 }
                 let acquired = self.acquire(session, fw);
                 if let Some(seq) = bms_seq_seen
                     && session.bms_sample.is_none()
                 {
-                    self.last_bms_seq = seq;
+                    shared.bms_latest.mark_applied(seq);
                 }
                 if !session.trace_actions.is_empty() {
                     shared.try_drain_trace_events(session, io);
@@ -216,17 +212,15 @@ impl Worker {
         let events = u32::try_from(monitors.fault_record_count()).unwrap_or(u32::MAX);
 
         let solution = sample.job.as_ref().map(|job| self.decide(job, fw));
-        let bms_after = shared.latest_bms_sample();
+        let bms_after = shared.unapplied_bms_sample();
         self.live_output = shared
             .session
             .with_mut(&mut perm, |session| {
                 // Consume any panel update or IMU trip published during `decide` before issuing output.
                 let acks = shared.ingest_panel_updates(session, &fw.motor());
                 shared.sync_from_imu(session, io);
-                if let Some(env) = bms_after
-                    && env.seq != self.last_bms_seq
-                {
-                    session.bms_sample = Some(env.sample);
+                if let Some((_, sample)) = bms_after {
+                    session.bms_sample = Some(sample);
                 }
                 if let Some(solution) = solution {
                     session.finish(

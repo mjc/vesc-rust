@@ -693,7 +693,7 @@ pub struct FloatOutBoyShared {
         vescpkg_rs::ConfigMailbox<[u32; super::custom_config::CONFIG_SEQLOCK_WORDS]>,
     pub(super) alerts_history:
         vescpkg_rs::Seqlock<vescpkg_rs::FirmwareFaultHistory<20>, MainWriterTag>,
-    pub(crate) bms_sample: vescpkg_rs::Seqlock<vescpkg_rs::BmsSample, vescpkg_rs::SharedWriter>,
+    pub(crate) bms_sample: vescpkg_rs::ConfigMailbox<vescpkg_rs::BmsSample>,
     pub(super) aux_events: vescpkg_rs::SpscQueue<
         super::threads::AuxEvent,
         8,
@@ -811,7 +811,7 @@ impl FloatOutBoyShared {
             active_config: active_config,
             pending_config: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
             alerts_history: alerts_history,
-            bms_sample: vescpkg_rs::Seqlock::init_in_place_zeroed_shared(),
+            bms_sample: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
             aux_events: aux_events,
             main_to_aux: main_to_aux,
             rt_tune_full: rt_tune_full,
@@ -890,7 +890,7 @@ impl FloatOutBoyShared {
         let pending_config =
             vescpkg_rs::ConfigMailbox::new([0_u32; super::custom_config::CONFIG_SEQLOCK_WORDS]);
         let (alerts_history, _) = vescpkg_rs::Seqlock::new_pair(state.alert_tracker);
-        let bms_sample = vescpkg_rs::Seqlock::new_shared(vescpkg_rs::BmsSample::default());
+        let bms_sample = vescpkg_rs::ConfigMailbox::new(vescpkg_rs::BmsSample::default());
         let (aux_events, aux_event_tx, _aux_event_rx) = vescpkg_rs::SpscQueue::new_parts();
         let (main_to_aux, _) =
             vescpkg_rs::Seqlock::new_pair(super::threads::AuxLedState::default());
@@ -1258,7 +1258,6 @@ pub struct FloatOutBoyPackageState {
     main_to_aux_publish: AuxPublishState,
     pending_config_ack: Option<u32>,
     last_rt_tune_full_gen: u32,
-    last_bms_sample_seq: u32,
     active_config_dirty: bool,
     alerts_publish: AlertsPublishState,
     imu_cfg_gen: u32,
@@ -1334,7 +1333,9 @@ impl FloatOutBoyPackageState {
             ($($extra:ident : $extra_init:expr),* $(,)?) => {
                 vescpkg_rs::init_in_place!(FloatOutBoyPackageState {
                     all_data_payloads: RideData::default(),
-                    serialized_config: FloatOutBoyConfigImage::default(),
+                    serialized_config: FloatOutBoyConfigImage::init_from_bytes(
+                        &crate::config::FLOAT_OUT_BOY_DEFAULT_CONFIG,
+                    ),
                     parked_persistence: ParkedConfigPersistence::default(),
                     startup: StartupConfig::Unloaded,
                     alert_tracker: vescpkg_rs::FirmwareFaultHistory::default(),
@@ -1346,7 +1347,8 @@ impl FloatOutBoyPackageState {
                     bms: bms_runtime::BmsRuntimeState::default(),
                     flywheel: FloatOutBoyFlywheelRuntime::default(),
                     traction_control: false,
-                    active_balance_loop_config: FloatOutBoyConfigImage::default().balance_loop_config(),
+                    active_balance_loop_config:
+                        FloatOutBoyConfigImage::default_balance_loop_config(),
                     imu_timeout: ImuTimeoutTracker::default(),
                     main_frequency_tracker: frequency_tracker::FrequencyTracker::new(
                         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
@@ -1379,7 +1381,6 @@ impl FloatOutBoyPackageState {
                     main_to_aux_publish: AuxPublishState::Pending,
                     pending_config_ack: None,
                     last_rt_tune_full_gen: 0,
-                    last_bms_sample_seq: 0,
                     active_config_dirty: true,
                     alerts_publish: AlertsPublishState::Dirty,
                     imu_cfg_gen: 0,
@@ -1566,7 +1567,6 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn reset_mailbox_cursors_for_test(&mut self) {
         self.pending_config_ack = None;
         self.last_rt_tune_full_gen = 0;
-        self.last_bms_sample_seq = 0;
         self.main_to_aux_publish = AuxPublishState::Pending;
     }
 
@@ -1605,14 +1605,6 @@ impl FloatOutBoyPackageState {
         if let Some(bms) = candidate.parse_into_staging(raw) {
             let _ = self.apply_pending_custom_config(&mut candidate, bms, now);
         }
-    }
-
-    pub(in crate::package) fn last_bms_sample_seq(&self) -> u32 {
-        self.last_bms_sample_seq
-    }
-
-    pub(in crate::package) fn record_bms_sample_seq(&mut self, seq: u32) {
-        self.last_bms_sample_seq = seq;
     }
 
     #[cfg(test)]
