@@ -119,7 +119,7 @@ fn ordered_strips_matches_refloat_priority_for_every_order_assignment() {
                 })
                 .map(|(role, _, count)| (role, count))
                 .collect();
-                let actual: std::vec::Vec<_> = order_strips(hardware)
+                let actual: std::vec::Vec<_> = order_strips(&hardware)
                     .into_iter()
                     .filter(|strip| strip.count > 0)
                     .map(|strip| (strip.role, strip.count))
@@ -149,7 +149,7 @@ fn ordered_strips_ignores_disabled_counts_and_duplicate_orders() {
         ..Default::default()
     };
 
-    let ordered: std::vec::Vec<_> = order_strips(hardware)
+    let ordered: std::vec::Vec<_> = order_strips(&hardware)
         .into_iter()
         .filter(|strip| strip.count > 0)
         .collect();
@@ -180,7 +180,7 @@ fn setup_builds_source_sized_zero_pulse_buffer() {
         },
         rear: disabled_strip(),
     };
-    let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
 
     assert!(driver.open());
 
@@ -217,7 +217,7 @@ fn setup_rejects_zero_and_out_of_range_strip_counts_without_touching_hardware() 
     };
 
     for hardware in [zero, too_many] {
-        let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+        let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
         assert!(!driver.open());
         assert!(!driver.is_operational());
     }
@@ -239,7 +239,7 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
     for _ in 0..10 {
         renderer.update(&config, Some(frame), VescSeconds::from_seconds(0.0));
     }
-    let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(driver.open());
 
     assert!(driver.render(&renderer));
@@ -255,7 +255,7 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
 fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
     let _guard = HostWs2812Guard::new();
     let hardware = first_strip_hardware();
-    let mut failed = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut failed = FloatOutBoyInternalLedDriver::new(&hardware);
 
     set_host_fail_setup(true);
     assert!(!failed.open());
@@ -263,7 +263,7 @@ fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
     assert!(failed.close());
     assert_eq!(host_teardown_count(), 0);
 
-    let mut active = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut active = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(active.open());
     assert!(active.close());
     assert!(active.close());
@@ -275,7 +275,7 @@ fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
 fn failed_destroy_retains_dma_storage_and_can_retry() {
     let _guard = HostWs2812Guard::new();
     let hardware = first_strip_hardware();
-    let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(driver.open());
     let pulse_count = driver.pulses().len();
 
@@ -296,7 +296,7 @@ fn paint_quiesces_before_mutating_pulses_and_faults_still_teardown() {
     let hardware = first_strip_hardware();
     let config = enabled_config();
     let renderer = FloatOutBoyLedRenderer::new(hardware, config, 0.0);
-    let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(driver.open());
     let before = driver.pulses().to_vec();
 
@@ -375,7 +375,7 @@ mod proptests {
             let required = FloatOutBoyInternalLedDriver::required_pulse_count(hardware);
             prop_assert!(required.is_some(), "valid strip configuration must fit the pulse buffer");
             let required = required.expect("checked above");
-            let strips = super::order_strips(hardware);
+            let strips = super::order_strips(&hardware);
             let mut sink = CountingSink(0);
             prop_assert!(super::super::encode(&strips, &renderer, &mut sink).is_ok());
 

@@ -7,7 +7,8 @@ use super::{
     COLOR_BATTERY_CURRENT, COLOR_DUTY, COLOR_MOTOR_CURRENT, FloatOutBoyHardwareLedsConfig,
     FloatOutBoyLedBarConfig, FloatOutBoyLedStripFrame, FloatOutBoyLedTransition,
     FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate, FloatOutBoyLedsConfig, LedPixel,
-    MAX_LED_STRIP_PIXELS, finite_or_zero, red_bar_count, refloat_random,
+    MAX_LED_STRIP_PIXELS, clamp_ratio, finite_or_zero, ratio_to_q8, red_bar_count_u8,
+    refloat_random,
 };
 
 const LED_FADE_STEP: Ratio = Ratio::from_ratio_const(3.0 / 30.0);
@@ -15,8 +16,18 @@ const SENSOR_FADE_STEP: Ratio = Ratio::from_ratio_const(10.0 / 30.0);
 const UTILIZATION_FADE_STEP: Ratio = Ratio::from_ratio_const(5.0 / 30.0);
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn slew_led_brightness(current: Ratio, target: Ratio) -> Ratio {
-    current.slew_toward(target, LED_FADE_STEP)
+fn slew_led(current: &mut Ratio, target: Ratio) {
+    *current = current.slew_toward(target, LED_FADE_STEP);
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn slew_flag(current: &mut Ratio, on: bool, step: Ratio) {
+    *current = current.slew_toward(on, step);
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn advance_split(current: f32, delta: f32) -> f32 {
+    (current + delta * 2.0).clamp(-1.0, 1.0)
 }
 
 pub(super) const fn select_front_rear_bars(
@@ -37,21 +48,17 @@ fn init_cipher_map(seed: u32, values: &mut [u8]) {
     for (value, slot) in (0_u8..).zip(values.iter_mut()) {
         *slot = value;
     }
-    for index in (1..values.len()).rev() {
-        let divisor = u32::try_from(index).unwrap_or(1);
-        let target = usize::try_from(
-            refloat_random(seed.wrapping_add(u32::try_from(index).unwrap_or_default()))
-                .checked_rem(divisor)
-                .unwrap_or_default(),
-        )
-        .unwrap_or_default();
-        if let (Some(&a), Some(&b)) = (values.get(index), values.get(target)) {
-            if let Some(slot) = values.get_mut(index) {
-                *slot = b;
-            }
-            if let Some(slot) = values.get_mut(target) {
-                *slot = a;
-            }
+    let len = u8::try_from(values.len()).unwrap_or(u8::MAX);
+    for index in (1..len).rev() {
+        let idx_u32 = u32::from(index);
+        let target = refloat_random(seed.wrapping_add(idx_u32))
+            .checked_rem(idx_u32)
+            .unwrap_or(0)
+            .to_le_bytes()[0];
+        if let Some((head, tail)) = values.split_at_mut_checked(usize::from(index))
+            && let (Some(a), Some(b)) = (head.get_mut(usize::from(target)), tail.first_mut())
+        {
+            core::mem::swap(a, b);
         }
     }
 }
@@ -206,8 +213,8 @@ impl FloatOutBoyLedRenderer {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn reset(
         &mut self,
-        hardware: FloatOutBoyHardwareLedsConfig,
-        config: FloatOutBoyLedsConfig,
+        hardware: &FloatOutBoyHardwareLedsConfig,
+        config: &FloatOutBoyLedsConfig,
         distance: f32,
     ) {
         self.run_state = crate::FloatOutBoyRunState::Startup;
@@ -327,17 +334,20 @@ impl FloatOutBoyLedRenderer {
 
         let utilization =
             self.update_status_dynamics(config, &input, upright_changed, current_time);
-        let battery = Ratio::clamped(input.battery_level);
+        let battery = clamp_ratio(input.battery_level);
         self.render_status_strip(config, battery, utilization, current_time, false);
 
         let animation_time = current_time - self.anim_start;
-        self.front.render_bar(
+        self.front.render_bar_q8(
             &self.front_bar,
-            self.front_brightness * fade,
+            ratio_to_q8(self.front_brightness * fade),
             animation_time,
         );
-        self.rear
-            .render_bar(&self.rear_bar, self.rear_brightness * fade, animation_time);
+        self.rear.render_bar_q8(
+            &self.rear_bar,
+            ratio_to_q8(self.rear_brightness * fade),
+            animation_time,
+        );
 
         self.compose_transitions(
             config,
@@ -366,9 +376,11 @@ impl FloatOutBoyLedRenderer {
             }
             let front_idle =
                 config.lifted.lights_off && current_time - self.status_on_front_idle_time > 3.0;
-            self.status_on_front_idle_blend = self
-                .status_on_front_idle_blend
-                .slew_toward(front_idle, LED_FADE_STEP);
+            slew_flag(
+                &mut self.status_on_front_idle_blend,
+                front_idle,
+                LED_FADE_STEP,
+            );
         }
 
         let fade = self.on_off_fade;
@@ -389,16 +401,17 @@ impl FloatOutBoyLedRenderer {
                 false,
             )
         };
+        let eff_brightness = ratio_to_q8(brightness * fade);
+        let blend_q8 = ratio_to_q8(blend);
         if !idle_blend.is_zero() {
             if on_front {
-                frame.render_target(0, brightness * fade, blend);
+                frame.render_target_q8(0, eff_brightness, blend_q8);
             } else {
                 let idle_time = current_time - self.status_anim_start;
-                frame.render_bar(&config.status_idle, brightness * fade, idle_time);
+                frame.render_bar_q8(&config.status_idle, eff_brightness, idle_time);
             }
         }
 
-        let eff_brightness = (brightness * fade).as_ratio();
         let red_percentage = config.status.red_bar_percentage;
         if !idle_blend.is_full() {
             if !self.utilization_blend.is_full() {
@@ -408,17 +421,17 @@ impl FloatOutBoyLedRenderer {
                     reverse,
                     current_time,
                     eff_brightness,
-                    blend.min(idle_blend.complement()).as_ratio(),
+                    ratio_to_q8(blend.min(idle_blend.complement())),
                 );
             }
             if !self.utilization_blend.is_zero() {
                 frame.render_status_progress(
                     utilization.0,
                     utilization.1,
-                    red_bar_count(frame.count, red_percentage),
+                    red_bar_count_u8(frame.count, red_percentage),
                     reverse,
                     eff_brightness,
-                    self.utilization_blend.as_ratio(),
+                    ratio_to_q8(self.utilization_blend),
                 );
             }
             if !self.left_sensor.is_zero() || !self.right_sensor.is_zero() {
@@ -427,16 +440,15 @@ impl FloatOutBoyLedRenderer {
                     self.right_sensor,
                     reverse,
                     eff_brightness,
-                    blend.as_ratio(),
+                    blend_q8,
                 );
             }
         }
-        if let Some(progress) = self
-            .confirm_start
-            .map(|start| (current_time - start) / 0.8)
-            .filter(|progress| (0.0..=1.0).contains(progress))
-        {
-            frame.render_confirmation(brightness * fade, progress);
+        if let Some(start) = self.confirm_start {
+            let progress = (current_time - start) / 0.8;
+            if (0.0..=1.0).contains(&progress) {
+                frame.render_confirmation_q8(eff_brightness, progress);
+            }
         }
     }
 
@@ -448,7 +460,7 @@ impl FloatOutBoyLedRenderer {
     ) {
         let pitch_degrees = finite_or_zero(input.pitch_degrees);
         let distance = finite_or_zero(input.distance);
-        self.on_off_fade = self.on_off_fade.slew_toward(config.on, LED_FADE_STEP);
+        slew_flag(&mut self.on_off_fade, config.on, LED_FADE_STEP);
 
         if !self.board_is_upright && pitch_degrees > 60.0 {
             self.board_is_upright = true;
@@ -478,8 +490,8 @@ impl FloatOutBoyLedRenderer {
         let left = show_sensors && (both || input.footpad == crate::FloatOutBoyFootpadState::Left);
         let right =
             show_sensors && (both || input.footpad == crate::FloatOutBoyFootpadState::Right);
-        self.left_sensor = self.left_sensor.slew_toward(left, SENSOR_FADE_STEP);
-        self.right_sensor = self.right_sensor.slew_toward(right, SENSOR_FADE_STEP);
+        slew_flag(&mut self.left_sensor, left, SENSOR_FADE_STEP);
+        slew_flag(&mut self.right_sensor, right, SENSOR_FADE_STEP);
 
         let headlights_should =
             running && input.mode != crate::FloatOutBoyMode::Flywheel && config.headlights_on;
@@ -488,7 +500,7 @@ impl FloatOutBoyLedRenderer {
         if let Some(transition_time) = self.headlights_time {
             let direction = if headlights_should { 1.0 } else { -1.0 };
             let elapsed = current_time - transition_time;
-            let next_split = (self.headlights_split + direction * elapsed * 2.0).clamp(-1.0, 1.0);
+            let next_split = advance_split(self.headlights_split, direction * elapsed);
             if next_split >= 1.0 || (!headlights_should && next_split <= -1.0) {
                 self.headlights_on = headlights_should;
                 self.headlights_time = None;
@@ -522,7 +534,7 @@ impl FloatOutBoyLedRenderer {
                 FloatOutBoyLedTravelDirection::Normal => distance - self.split_distance,
                 FloatOutBoyLedTravelDirection::Reversed => self.split_distance - distance,
             };
-            self.direction_split = (self.direction_split + distance_change * 2.0).clamp(-1.0, 1.0);
+            self.direction_split = advance_split(self.direction_split, distance_change);
             self.split_distance = distance;
             if self.direction_split >= 1.0 {
                 self.direction_forward = true;
@@ -548,9 +560,9 @@ impl FloatOutBoyLedRenderer {
             && input.mode != crate::FloatOutBoyMode::Flywheel
         {
             (
-                Ratio::clamped(input.duty_cycle.abs() * 10.0 / 9.0),
-                Ratio::clamped(input.motor_current_saturation),
-                Ratio::clamped(input.battery_current_saturation),
+                clamp_ratio(input.duty_cycle.abs() * 10.0 / 9.0),
+                clamp_ratio(input.motor_current_saturation),
+                clamp_ratio(input.battery_current_saturation),
             )
         } else {
             (Ratio::ZERO, Ratio::ZERO, Ratio::ZERO)
@@ -586,7 +598,7 @@ impl FloatOutBoyLedRenderer {
         if idle && self.idle_blend.is_zero() {
             self.status_anim_start = current_time;
         }
-        self.idle_blend = self.idle_blend.slew_toward(idle, LED_FADE_STEP);
+        slew_flag(&mut self.idle_blend, idle, LED_FADE_STEP);
         if input.moving {
             self.idle_time = current_time;
         }
@@ -636,9 +648,7 @@ impl FloatOutBoyLedRenderer {
         if !self.idle_blend.is_zero() {
             status_target = status_target.min(config.status_idle.brightness);
         }
-        self.status_brightness = self
-            .status_brightness
-            .slew_toward(status_target, LED_FADE_STEP);
+        slew_led(&mut self.status_brightness, status_target);
 
         let front_target = if status_on_front {
             self.status_brightness
@@ -652,11 +662,13 @@ impl FloatOutBoyLedRenderer {
         } else {
             self.rear_bar.brightness
         };
-        self.front_brightness = slew_led_brightness(self.front_brightness, front_target);
-        self.rear_brightness = slew_led_brightness(self.rear_brightness, rear_target);
-        self.status_on_front_blend = self
-            .status_on_front_blend
-            .slew_toward(status_on_front, LED_FADE_STEP);
+        slew_led(&mut self.front_brightness, front_target);
+        slew_led(&mut self.rear_brightness, rear_target);
+        slew_flag(
+            &mut self.status_on_front_blend,
+            status_on_front,
+            LED_FADE_STEP,
+        );
         self.status_brightness
     }
 
@@ -753,27 +765,19 @@ impl FloatOutBoyLedRenderer {
         ) {
             self.ensure_cipher_maps(seed);
         }
-        let front_from = FloatOutBoyLedBarConfig {
-            brightness: self.front_brightness,
-            ..self.front_bar
-        };
-        let rear_from = FloatOutBoyLedBarConfig {
-            brightness: self.rear_brightness,
-            ..self.rear_bar
-        };
-        self.front.render_transition(
+        self.front.render_transition_inner(
             mode,
             progress,
             &self.front_cipher_map,
-            &front_from,
+            (self.front_bar.primary_color, self.front_brightness),
             targets.0,
             fade,
         );
-        self.rear.render_transition(
+        self.rear.render_transition_inner(
             mode,
             progress,
             &self.rear_cipher_map,
-            &rear_from,
+            (self.rear_bar.primary_color, self.rear_brightness),
             targets.1,
             fade,
         );

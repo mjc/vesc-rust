@@ -37,34 +37,10 @@ fn revision() -> Option<u32> {
     u32::from_str_radix(commit.get(..8)?, 16).ok()
 }
 
-// The rainbow has only 256 hues. Evaluate the nonlinear channel curves once
-// here so the firmware needs neither powf nor per-pixel floating-point math.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Each channel is a brightness in 0..=255, truncated to match the wire colors."
-)]
-fn rainbow(hue: u8) -> [u8; 3] {
-    let phase = f32::from(hue) / 255.0 * 3.0;
-    [(0.5, 3.2), (2.5, 2.4), (1.5, 2.2)].map(|(offset, exponent)| {
-        let channel = (phase + offset) % 3.0;
-        if channel >= 2.0 {
-            return 0;
-        }
-        let distance = (channel - 1.0).abs().powf(exponent);
-        let x = distance.min(1.0 - distance) * std::f32::consts::PI;
-        let fade = 2.5 * (x * x) / (x * x + std::f32::consts::PI * std::f32::consts::PI);
-        let brightness = if distance < 0.5 { 1.0 - fade } else { fade };
-        (brightness * 255.0) as u8
-    })
-}
-
 fn main() -> std::io::Result<()> {
     vescpkg_build_support::build_package(Path::new(env!("CARGO_MANIFEST_DIR")));
     let out = env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR");
     let out = Path::new(&out);
-    let colors: Vec<_> = (0..=u8::MAX).flat_map(rainbow).collect();
-    fs::write(out.join("rainbow.rgb"), colors)?;
 
     // VESC Tool expects Qt's qCompress framing, a big-endian length and a zlib stream.
     let xml = vescpkg_build_support::minify_config_xml(include_str!("src/conf/settings.xml"));

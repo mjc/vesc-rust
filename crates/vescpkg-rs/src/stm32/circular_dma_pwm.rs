@@ -207,6 +207,7 @@ impl Stm32F4CircularDmaPwm {
 
     /// Return the DMA1 `(ISR, IFCR)` register pair for this stream's index.
     #[cfg(any(test, target_arch = "arm"))]
+    #[inline]
     pub(crate) const fn dma_interrupt_registers(&self) -> Option<(usize, usize)> {
         dma1_interrupt_registers(self.0.dma_stream)
     }
@@ -261,26 +262,19 @@ impl Stm32F4CircularDmaPwm {
                 return false;
             }
             self.reset_timer();
-            write_peripheral_bit(RCC_APB1ENR, rcc_apb1_bit, true);
+            write(rcc_bitband_alias(RCC_APB1ENR, rcc_apb1_bit), 1);
             let _ = read(RCC_APB1ENR);
             write(register(config.dma_stream, DMA_STREAM_M1AR), 0);
-            self.clear_dma_flags(DMA_ALL_FLAGS);
             write(
                 register(config.dma_stream, DMA_STREAM_CR),
                 config.dma_channel | DMA_STREAM_CONFIG,
             );
             write(register(config.dma_stream, DMA_STREAM_FCR), DMA_FIFO_CONFIG);
-            write(register(config.dma_stream, DMA_STREAM_M0AR), buffer_address);
-            write(register(config.dma_stream, DMA_STREAM_NDTR), word_count);
             write(
                 register(config.dma_stream, DMA_STREAM_PAR),
                 peripheral_address,
             );
-            // Publish CPU writes to `words` before enabling the DMA stream.
-            fence(Ordering::Release);
-            modify(register(config.dma_stream, DMA_STREAM_CR), |value| {
-                value | DMA_ENABLE
-            });
+            self.arm_dma_stream(buffer_address, word_count);
             self.initialize_timer(timer_period);
             // Connect the pad only after DMA is stopped and the timer is reset.
             set_pad_mode(&mut pad, active_pad_mode);
@@ -343,19 +337,35 @@ impl Stm32F4CircularDmaPwm {
         // exclusively owned DMA1/timer pair and a stable `words` buffer.
         unsafe {
             Self::enable_dma1_clock();
-            self.clear_dma_flags(DMA_ALL_FLAGS);
-            write(register(config.dma_stream, DMA_STREAM_M0AR), buffer_address);
-            write(register(config.dma_stream, DMA_STREAM_NDTR), word_count);
-            // Publish updated CPU writes to `words` before re-enabling DMA.
-            fence(Ordering::Release);
-            modify(register(config.dma_stream, DMA_STREAM_CR), |value| {
-                value | DMA_ENABLE
-            });
+            self.arm_dma_stream(buffer_address, word_count);
             modify(register(config.timer, TIM_DIER), |value| {
                 value | config.timer_dma_source
             });
         }
         true
+    }
+
+    /// Clear flags, program `M0AR`/`NDTR`, publish CPU writes, and enable DMA.
+    ///
+    /// # Safety
+    ///
+    /// The caller must exclusively own this disabled, clock-enabled DMA1 stream
+    /// and keep the buffer at `buffer_address` live for `word_count` half-words.
+    #[cfg(target_arch = "arm")]
+    #[inline(never)]
+    unsafe fn arm_dma_stream(&self, buffer_address: u32, word_count: u32) {
+        let config = self.0;
+        // SAFETY: caller guarantees exclusive ownership of this disabled DMA stream.
+        unsafe {
+            self.clear_dma_flags(DMA_ALL_FLAGS);
+            write(register(config.dma_stream, DMA_STREAM_M0AR), buffer_address);
+            write(register(config.dma_stream, DMA_STREAM_NDTR), word_count);
+            // Publish CPU writes to the buffer before enabling DMA.
+            fence(Ordering::Release);
+            modify(register(config.dma_stream, DMA_STREAM_CR), |value| {
+                value | DMA_ENABLE
+            });
+        }
     }
 
     /// Stop/reset the stream and return its pad to `inactive_pad_mode`.
@@ -393,12 +403,15 @@ impl Stm32F4CircularDmaPwm {
     /// alias are mapped.
     #[cfg(target_arch = "arm")]
     unsafe fn enable_dma1_clock() {
+        const DMA1_EN_ALIAS: usize = PERIPHERAL_BITBAND_ALIAS_BASE
+            + ((RCC_AHB1ENR - PERIPHERAL_BITBAND_BASE) * 32)
+            + ((RCC_AHB1_PERIPH_DMA1_BIT as usize) * 4);
         // Re-enable DMA1 clock atomically because firmware ChibiOS may gate it
         // off once all firmware-owned streams are released (e.g. SPI driver
         // stop), then read RCC_AHB1ENR back for the RM0090 2-AHB-cycle delay.
         // SAFETY: `RCC_AHB1ENR` and bit 21 (`DMA1EN`) are valid STM32F4 RCC addresses.
         unsafe {
-            write_peripheral_bit(RCC_AHB1ENR, RCC_AHB1_PERIPH_DMA1_BIT, true);
+            write(DMA1_EN_ALIAS, 1);
             let _ = read(RCC_AHB1ENR);
         }
     }
@@ -452,12 +465,13 @@ impl Stm32F4CircularDmaPwm {
     #[cfg(target_arch = "arm")]
     unsafe fn reset_timer(&self) {
         if let Some(bit) = single_bit_index(self.0.rcc_apb1_peripheral) {
+            let alias = rcc_bitband_alias(RCC_APB1RSTR, bit);
             // SAFETY: the caller owns this APB1 timer reset bit, and bit-band
             // writes update only that bit without racing neighboring RCC bits.
             unsafe {
-                write_peripheral_bit(RCC_APB1RSTR, bit, true);
+                write(alias, 1);
                 let _ = read(RCC_APB1RSTR);
-                write_peripheral_bit(RCC_APB1RSTR, bit, false);
+                write(alias, 0);
             }
         }
     }
@@ -503,7 +517,7 @@ impl Stm32F4CircularDmaPwm {
 
 #[cfg(any(test, target_arch = "arm"))]
 const PERIPHERAL_BITBAND_BASE: usize = 0x4000_0000;
-#[cfg(any(test, target_arch = "arm"))]
+#[cfg(test)]
 const PERIPHERAL_BITBAND_END: usize = 0x4010_0000;
 #[cfg(any(test, target_arch = "arm"))]
 const PERIPHERAL_BITBAND_ALIAS_BASE: usize = 0x4200_0000;
@@ -580,24 +594,27 @@ const TIM_AUTO_RELOAD_PRELOAD_ENABLE: u32 = 0x80;
 const TIM_COUNTER_ENABLE: u32 = 1;
 
 #[cfg(any(test, target_arch = "arm"))]
+#[inline]
 const fn dma1_interrupt_registers(dma_stream: usize) -> Option<(usize, usize)> {
     let Some(offset) = dma_stream.checked_sub(DMA1_STREAM0_BASE) else {
         return None;
     };
+    if offset >= DMA1_STREAM_COUNT * DMA1_STREAM_STRIDE {
+        return None;
+    }
+    #[cfg(not(target_arch = "arm"))]
     if !offset.is_multiple_of(DMA1_STREAM_STRIDE) {
         return None;
     }
-    let stream_index = offset / DMA1_STREAM_STRIDE;
-    if stream_index < 4 {
+    if offset < 4 * DMA1_STREAM_STRIDE {
         Some((DMA1_LISR, DMA1_LIFCR))
-    } else if stream_index < DMA1_STREAM_COUNT {
-        Some((DMA1_HISR, DMA1_HIFCR))
     } else {
-        None
+        Some((DMA1_HISR, DMA1_HIFCR))
     }
 }
 
 #[cfg(any(test, target_arch = "arm"))]
+#[inline]
 fn dma_transfer_word_count(len: usize) -> Option<u32> {
     u16::try_from(len)
         .ok()
@@ -614,7 +631,14 @@ const fn single_bit_index(mask: u32) -> Option<u32> {
     }
 }
 
-#[cfg(any(test, target_arch = "arm"))]
+#[cfg(target_arch = "arm")]
+#[inline]
+const fn rcc_bitband_alias(address: usize, bit: u32) -> usize {
+    let byte_offset = address - PERIPHERAL_BITBAND_BASE;
+    PERIPHERAL_BITBAND_ALIAS_BASE + (byte_offset * 32) + ((bit as usize) * 4)
+}
+
+#[cfg(test)]
 const fn peripheral_bitband_alias(address: usize, bit: u32) -> Option<usize> {
     if address < PERIPHERAL_BITBAND_BASE
         || address >= PERIPHERAL_BITBAND_END
@@ -668,26 +692,9 @@ unsafe fn modify(address: usize, update: impl FnOnce(u32) -> u32) {
     }
 }
 
-/// Atomically write a single bit of a shared STM32F4 peripheral register via
-/// Cortex-M4 bit-banding.
-///
-/// # Safety
-///
-/// `address` must be a valid, 4-byte-aligned STM32F4 peripheral register in
-/// `0x4000_0000..0x4010_0000`, `bit` must be `< 32`, and updating that bit must
-/// be safe for hardware and concurrent owners of other bits in the register.
-#[cfg(target_arch = "arm")]
-unsafe fn write_peripheral_bit(address: usize, bit: u32, set: bool) {
-    if let Some(alias) = peripheral_bitband_alias(address, bit) {
-        // SAFETY: `peripheral_bitband_alias` maps valid peripheral bits into the
-        // Cortex-M4 peripheral bit-band alias region (`0x4200_0000..0x4400_0000`).
-        unsafe { write(alias, u32::from(set)) };
-    }
-}
-
 #[cfg(target_arch = "arm")]
 const fn register(base: usize, offset: usize) -> usize {
-    base.saturating_add(offset)
+    base.wrapping_add(offset)
 }
 
 /// Configure the electrical mode of an exclusively owned STM32 pad.

@@ -13,6 +13,7 @@ use vesc_leds::{LedStrip, Pattern, Pixel, PixelSink, PixelSource};
 
 #[cfg(target_arch = "arm")]
 use crate::stm32::DmaHalfWordBuffer;
+use crate::stm32::ws2812::encode_bytes_exact;
 #[cfg(not(target_arch = "arm"))]
 use crate::stm32::ws2812::host_mock::{quiesce, record_retained_buffer, restart, setup, teardown};
 #[cfg(target_arch = "arm")]
@@ -233,7 +234,7 @@ impl<'a> FrameWriter<'a> {
 impl PixelSink for FrameWriter<'_> {
     type Error = Ws2812Error;
 
-    #[inline]
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn write_wire_bytes(&mut self, bytes: &[u8]) -> Result<(), Ws2812Error> {
         let needed = bytes
             .len()
@@ -246,7 +247,7 @@ impl PixelSink for FrameWriter<'_> {
         let Some((dst, rest)) = current.split_at_mut_checked(needed) else {
             return Err(Ws2812Error::TooManyPixels);
         };
-        let _ = encode_bytes(dst, bytes);
+        encode_bytes_exact(dst, bytes);
         self.remaining = rest;
         Ok(())
     }
@@ -574,6 +575,18 @@ impl Ws2812Strip {
         self.transmit_prepared()
     }
 
+    fn begin_draw(&mut self, byte_count: usize) -> Result<(&mut u16, &mut [u16]), Ws2812Error> {
+        let pulse_count = byte_count
+            .checked_mul(8)
+            .and_then(|bits| bits.checked_add(1))
+            .ok_or(Ws2812Error::InvalidPulseCount)?;
+        self.prepare_buffer(pulse_count)?;
+        self.storage
+            .as_mut_slice()
+            .and_then(<[_]>::split_last_mut)
+            .ok_or(Ws2812Error::AllocationFailed)
+    }
+
     /// Stream `byte_count` wire bytes directly into DMA pulses via a
     /// [`FrameWriter`] (`impl` [`PixelSink`]), zero-padding any unwritten tail
     /// and transmitting on return.
@@ -592,15 +605,7 @@ impl Ws2812Strip {
         if byte_count == 0 {
             return Ok(());
         }
-        let pulse_count = byte_count
-            .checked_mul(8)
-            .and_then(|bits| bits.checked_add(1))
-            .ok_or(Ws2812Error::InvalidPulseCount)?;
-        self.prepare_buffer(pulse_count)?;
-        let Some((reset, data)) = self.storage.as_mut_slice().and_then(<[_]>::split_last_mut)
-        else {
-            return Err(Ws2812Error::AllocationFailed);
-        };
+        let (reset, data) = self.begin_draw(byte_count)?;
         let mut writer = FrameWriter::new(data);
         f(&mut writer)?;
         writer.finish_zero_pad();

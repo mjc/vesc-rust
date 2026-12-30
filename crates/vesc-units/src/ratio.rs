@@ -20,24 +20,28 @@ impl Ratio {
     pub const FULL: Self = Self(Self::MAX);
 
     /// Return the remaining fraction to one.
+    #[inline]
     #[must_use]
     pub const fn complement(self) -> Self {
         Self(1.0 - self.0)
     }
 
     /// Return the smaller ratio.
+    #[inline]
     #[must_use]
     pub fn min(self, rhs: Self) -> Self {
         Self(self.0.min(rhs.0))
     }
 
     /// Return the larger ratio.
+    #[inline]
     #[must_use]
     pub fn max(self, rhs: Self) -> Self {
         Self(self.0.max(rhs.0))
     }
 
     /// Linearly interpolate toward another ratio and clamp the result.
+    #[inline]
     #[must_use]
     pub fn lerp(self, target: Self, progress: f32) -> Self {
         Self::clamped_runtime(self.0 + (target.0 - self.0) * progress)
@@ -62,6 +66,7 @@ impl Ratio {
     }
 
     /// Move toward `target` by at most the bounded ratio `step`.
+    #[inline]
     #[must_use]
     pub fn slew_toward(self, target: impl Into<Self>, step: Self) -> Self {
         self.slew_toward_inner(target.into(), step)
@@ -85,12 +90,14 @@ impl Ratio {
     }
 
     /// Return whether this ratio is zero.
+    #[inline]
     #[must_use]
     pub const fn is_zero(self) -> bool {
         self.0 <= Self::MIN
     }
 
     /// Return whether this ratio is one.
+    #[inline]
     #[must_use]
     pub const fn is_full(self) -> bool {
         self.0 >= Self::MAX
@@ -98,6 +105,7 @@ impl Ratio {
 }
 
 impl From<bool> for Ratio {
+    #[inline]
     fn from(value: bool) -> Self {
         if value { Self::FULL } else { Self::ZERO }
     }

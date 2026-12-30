@@ -1,8 +1,9 @@
-//! Allocation-free per-strip pixel buffer and Refloat bar/status/transition
-//! rasterizers.
+//! Allocation-free per-strip pixel buffer and Q0.8 SWAR integer strip
+//! rasterizers backed by [`vescpkg_rs::leds`].
 
 use vesc_math::DivConst;
 use vescpkg_rs::Ratio;
+use vescpkg_rs::leds::{Color, Footpads, Pattern, PixelContext};
 
 #[cfg(test)]
 use super::FloatOutBoyLedColorOrder;
@@ -12,39 +13,103 @@ use super::{
     MAX_LED_STRIP_PIXELS, MAX_LED_STRIP_PIXELS_U8, color_pixel, pack_rgb,
 };
 
-pub(super) fn blend_pixel(
-    original: LedPixel,
-    target: LedPixel,
-    brightness: f32,
-    blend: f32,
-) -> LedPixel {
-    let blend = Ratio::clamped(blend).as_ratio();
-    if blend <= 0.0 {
-        return original;
+/// Full unity weight (`1.0`) in Q0.8 fixed-point (`0..=256`).
+pub(super) const Q8_ONE: u16 = 256;
+
+/// Quantize a normalized `0.0..=1.0` float to Q0.8 `0..=256` (rounded half-up,
+/// NaN -> 0). Dyadic fractions (`0.0`, `0.25`, `0.5`, `0.75`, `1.0`) are exact.
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(super) fn ratio_f32_to_q8(value: f32) -> u16 {
+    if value.is_nan() || value <= 0.0 {
+        0
+    } else {
+        let raw = crate::protocol::saturating_trunc_f32_to_u32(value.min(1.0) * 256.0 + 0.5);
+        let [b0, b1, ..] = raw.to_le_bytes();
+        u16::from_le_bytes([b0, b1])
     }
-    let brightness = Ratio::clamped(brightness).as_ratio();
-    let orig = original.to_be_bytes();
-    let tgt = target.to_be_bytes();
-    let out = core::array::from_fn(|index| {
-        let target_ch = tgt.get(index).copied().unwrap_or_default();
-        let scaled =
-            crate::protocol::saturating_trunc_f32_to_u8(f32::from(target_ch) * brightness + 0.5);
-        if blend >= 1.0 {
-            return scaled;
-        }
-        let orig_ch = orig.get(index).copied().unwrap_or_default();
-        crate::protocol::saturating_trunc_f32_to_u8(
-            f32::from(scaled) * blend + f32::from(orig_ch) * (1.0 - blend),
-        )
-    });
-    u32::from_be_bytes(out)
 }
 
+#[inline]
+pub(super) fn ratio_to_q8(ratio: Ratio) -> u16 {
+    ratio_f32_to_q8(ratio.as_ratio())
+}
+
+#[inline]
+const fn q8_to_u8(value: u16) -> u8 {
+    if value >= Q8_ONE {
+        u8::MAX
+    } else {
+        value.to_le_bytes()[0]
+    }
+}
+
+#[inline]
+fn mul_q8(a: u16, b: u16) -> u16 {
+    let raw = u32::from(a).wrapping_mul(u32::from(b)).wrapping_add(128) >> 8;
+    let [b0, b1, ..] = raw.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+#[inline]
+fn lerp_q8(from: u16, to: u16, t: u16) -> u16 {
+    let t = if t > Q8_ONE { Q8_ONE } else { t };
+    let inv = Q8_ONE.wrapping_sub(t);
+    let raw = u32::from(from)
+        .wrapping_mul(u32::from(inv))
+        .wrapping_add(u32::from(to).wrapping_mul(u32::from(t)))
+        .wrapping_add(128)
+        >> 8;
+    let [b0, b1, ..] = raw.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+/// Branchless Q0.8 (`0..=256`) SWAR scale (rounded half-up) + blend (truncated)
+/// across all four packed `0xWWRRGGBB` channels, matching Refloat's channel
+/// rounding with zero lane bleed (`255 * 256 + 128 = 65,408 <= u16::MAX`) and
+/// zero division.
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(super) fn blend_pixel_q8(
+    original: LedPixel,
+    target: LedPixel,
+    brightness: u16,
+    blend: u16,
+) -> LedPixel {
+    let b = u32::from(brightness.min(Q8_ONE));
+    let a = u32::from(blend.min(Q8_ONE));
+    let s_lo = ((target & 0x00ff_00ff)
+        .wrapping_mul(b)
+        .wrapping_add(0x0080_0080)
+        >> 8)
+        & 0x00ff_00ff;
+    let s_hi = (((target >> 8) & 0x00ff_00ff)
+        .wrapping_mul(b)
+        .wrapping_add(0x0080_0080)
+        >> 8)
+        & 0x00ff_00ff;
+    let inv = 256_u32.wrapping_sub(a);
+    let lo = ((original & 0x00ff_00ff)
+        .wrapping_mul(inv)
+        .wrapping_add(s_lo.wrapping_mul(a))
+        >> 8)
+        & 0x00ff_00ff;
+    let hi = ((original >> 8) & 0x00ff_00ff)
+        .wrapping_mul(inv)
+        .wrapping_add(s_hi.wrapping_mul(a))
+        & 0xff00_ff00;
+    lo | hi
+}
+
+#[cfg(test)]
 pub(super) fn blend_colors(first: LedPixel, second: LedPixel, blend: f32) -> LedPixel {
     if blend.is_nan() {
         return 0;
     }
-    blend_pixel(first, second, 1.0, blend)
+    blend_pixel_q8(first, second, Q8_ONE, ratio_f32_to_q8(blend))
+}
+
+#[inline]
+fn blend_colors_q8(first: LedPixel, second: LedPixel, blend: u16) -> LedPixel {
+    blend_pixel_q8(first, second, Q8_ONE, blend)
 }
 
 pub(super) const fn map_strip_index(index: usize, len: usize, reverse: bool) -> usize {
@@ -55,38 +120,37 @@ pub(super) const fn map_strip_index(index: usize, len: usize, reverse: bool) -> 
     }
 }
 
-pub(super) fn red_bar_count(pixel_count: u8, red_percentage: Ratio) -> usize {
-    usize::from(crate::protocol::saturating_trunc_f32_to_u8(
-        vesc_math::round(f32::from(pixel_count) * red_percentage.as_ratio()),
-    ))
+pub(super) fn red_bar_count_u8(pixel_count: u8, red_percentage: Ratio) -> u8 {
+    crate::protocol::saturating_trunc_f32_to_u8(
+        f32::from(pixel_count) * red_percentage.as_ratio() + 0.5,
+    )
 }
 
-pub(super) fn refloat_random(seed: u32) -> u32 {
+pub(super) const fn refloat_random(seed: u32) -> u32 {
     seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
 }
 
-pub(super) fn refloat_cosine_progress(time: f32) -> f32 {
-    let rounded = vesc_math::round(time);
-    let mut x = (time - rounded) * core::f32::consts::PI;
-    x *= x;
-    let cosine = 2.5 * x / (x + core::f32::consts::PI * core::f32::consts::PI);
-    let rounded = crate::protocol::saturating_trunc_f32_to_u32(rounded);
-    if rounded.checked_rem(2) == Some(1) {
-        1.0 - cosine
+/// Smooth periodic Q0.8 (`0..=256`) wave over a 2.0-second cycle (`0` at 0.0,
+/// `128` at 0.5, `256` at 1.0) using integer cubic smoothstep `t^2 * (3 - 2t)`.
+#[cfg_attr(target_arch = "arm", inline(never))]
+pub(super) fn smooth_wave_q8(time: f32) -> u16 {
+    let phase =
+        crate::protocol::saturating_trunc_f32_to_u32(time.abs() * 128.0 + 0.5).to_le_bytes()[0];
+    let tri = if phase <= 0x80 {
+        u32::from(phase) << 1
     } else {
-        cosine
-    }
+        u32::from(0_u8.wrapping_sub(phase)) << 1
+    };
+    let sq = (tri.wrapping_mul(tri).wrapping_add(128)) >> 8;
+    let factor = 768_u32.wrapping_sub(tri << 1);
+    let out = (sq.wrapping_mul(factor).wrapping_add(128)) >> 8;
+    let [b0, b1, ..] = out.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
 }
 
-pub(super) fn refloat_hue_to_pixel(hue: u8) -> LedPixel {
-    const RGB: &[u8; 256 * 3] = include_bytes!(concat!(env!("OUT_DIR"), "/rainbow.rgb"));
-    let [red, green, blue] = RGB
-        .as_chunks::<3>()
-        .0
-        .get(usize::from(hue))
-        .copied()
-        .unwrap_or_default();
-    pack_rgb(red, green, blue)
+#[inline]
+pub(super) const fn refloat_hue_to_pixel(hue: u8) -> LedPixel {
+    Color::from_hsv(hue, u8::MAX).to_wwrrggbb()
 }
 
 fn transition_target(bar: &FloatOutBoyLedBarConfig) -> LedPixel {
@@ -194,79 +258,78 @@ impl FloatOutBoyLedStripFrame {
         self.pixels.get_mut(..len).unwrap_or_default()
     }
 
+    fn blend_pattern(&mut self, pattern: &impl Pattern, phase: u8, brightness: u16, blend: u16) {
+        let len = self.count;
+        for (idx, slot) in self.pixels_mut().iter_mut().enumerate() {
+            let color = pattern.sample(PixelContext {
+                pos: idx.to_le_bytes()[0],
+                len,
+                phase,
+            });
+            *slot = blend_pixel_q8(*slot, color.to_wwrrggbb(), brightness, blend);
+        }
+    }
+
     pub(super) fn render_footpads(
         &mut self,
         left: Ratio,
         right: Ratio,
         reverse_roles: bool,
-        brightness: f32,
-        blend: f32,
+        brightness: u16,
+        blend: u16,
     ) {
-        let len = self.len();
-        if len == 0 {
+        if self.count == 0 {
             return;
         }
-        let offset = len.div_ceil(2).saturating_sub(1);
-        let right_offset = len.saturating_sub(offset).saturating_sub(1);
-        let (left, right) = if reverse_roles {
-            (right.as_ratio(), left.as_ratio())
+        let (left_q8, right_q8) = if reverse_roles {
+            (ratio_to_q8(right), ratio_to_q8(left))
         } else {
-            (left.as_ratio(), right.as_ratio())
+            (ratio_to_q8(left), ratio_to_q8(right))
         };
-        let eff_blend = blend.min(left.max(right));
-
-        for index in 0..len {
-            let mut dim = 0.0_f32;
-            if left > 0.0 && index <= offset {
-                dim = if index == offset { 0.6 * left } else { left };
-            }
-            if right > 0.0 && index >= right_offset {
-                let right_dim = if index == right_offset {
-                    0.6 * right
-                } else {
-                    right
-                };
-                dim = dim.max(right_dim);
-            }
-            self.render_pixel_blended(index, COLOR_FOOTPAD, brightness * dim, eff_blend);
-        }
+        let eff_blend = blend.min(left_q8.max(right_q8));
+        let footpads = Footpads::new(
+            q8_to_u8(left_q8),
+            q8_to_u8(right_q8),
+            Color::from_wwrrggbb(COLOR_FOOTPAD),
+        )
+        .with_inner_dim();
+        self.blend_pattern(&footpads, 0, brightness, eff_blend);
     }
 
-    /// Paint one Refloat status progress bar over this strip.
-    ///
-    /// When `red_end_count > 0`, the top `red_end_count` LEDs render in the red
-    /// warning color; callers using a full-bar warning (low battery) pass the
-    /// warning color directly with `red_end_count = 0`.
+    /// Paint one status progress bar over this strip using Q8.8 fixed-point.
     pub(super) fn render_status_progress(
         &mut self,
         value: Ratio,
         color: LedPixel,
-        red_end_count: usize,
+        red_end_count: u8,
         reverse: bool,
-        brightness: f32,
-        blend: f32,
+        brightness: u16,
+        blend: u16,
     ) {
-        let len = self.len();
-        let progress = f32::from(self.count) * value.as_ratio();
-        let offset = usize::from(crate::protocol::saturating_trunc_f32_to_u8(progress));
-        let remaining = (progress - vesc_math::floor(progress)) * 0.7;
-        let red_offset = len.saturating_sub(red_end_count);
+        let count = self.count;
+        let q8 = crate::protocol::saturating_trunc_f32_to_u32(
+            f32::from(count) * value.as_ratio() * 256.0,
+        );
+        let [frac, offset, ..] = q8.to_le_bytes();
+        // Leading pixel is scaled to 70% (`179 / 256`) of its fractional fill.
+        let remaining = mul_q8(u16::from(frac), 179);
+        let red_offset = count.saturating_sub(red_end_count);
 
-        for index in 0..len {
+        for index in 0..count {
             let (target, dim) = if index <= offset {
                 let target = if index >= red_offset {
                     COLOR_RED_BAR
                 } else {
                     color
                 };
-                (target, if index == offset { remaining } else { 1.0 })
+                (target, if index == offset { remaining } else { Q8_ONE })
             } else {
-                (0, 1.0)
+                (0, Q8_ONE)
             };
-            self.render_pixel_blended(
-                map_strip_index(index, len, reverse),
+            self.render_pixel_q8(
+                map_strip_index(usize::from(index), usize::from(count), reverse),
                 target,
-                brightness * dim,
+                mul_q8(brightness, dim),
                 blend,
             );
         }
@@ -278,66 +341,55 @@ impl FloatOutBoyLedStripFrame {
         red_percentage: Ratio,
         reverse: bool,
         current_time: f32,
-        brightness: f32,
-        blend: f32,
+        brightness: u16,
+        blend: u16,
     ) {
         let len_float = f32::from(self.count);
         let progress = len_float * battery.as_ratio();
-        let floor_progress = vesc_math::floor(progress);
-        let ceil_progress = if progress > floor_progress {
-            floor_progress + 1.0
-        } else {
-            floor_progress
-        };
-        let red_count = red_bar_count(self.count, red_percentage);
-        let low_battery =
-            usize::from(crate::protocol::saturating_trunc_f32_to_u8(ceil_progress)) <= red_count;
-        let color = if low_battery {
+        let red_count = red_bar_count_u8(self.count, red_percentage);
+        let color = if progress <= f32::from(red_count) {
             COLOR_RED_BAR
         } else {
             COLOR_BATTERY
         };
         self.render_status_progress(battery, color, 0, reverse, brightness, blend);
 
-        let len = self.len();
-        if self.count == 0 || battery.as_ratio() > 1.0 / len_float {
+        if self.count == 0 || progress > 1.0 {
             return;
         }
-        let index = if reverse { len.saturating_sub(1) } else { 0 };
-        let blink = 0.15 + 0.85 * refloat_cosine_progress(current_time * 2.0);
-        self.render_pixel_blended(index, COLOR_LOW_BATTERY, brightness * blink, blend);
+        let index = if reverse {
+            usize::from(self.count.saturating_sub(1))
+        } else {
+            0
+        };
+        // 0.15 + 0.85 * wave in Q0.8 => 38 + mul_q8(218, wave)
+        let blink = 38_u16.wrapping_add(mul_q8(218, smooth_wave_q8(current_time * 2.0)));
+        self.render_pixel_q8(index, COLOR_LOW_BATTERY, mul_q8(brightness, blink), blend);
     }
 
     /// Paint Refloat's disabled red pulse.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub fn render_disabled(&mut self, brightness: Ratio, time: f32) {
-        self.render_pulse_shape(COLOR_RED, 0, brightness, time / 2.0, 3.0);
+        self.render_pulse_shape(COLOR_RED, 0, ratio_to_q8(brightness), time * 0.5, 3.0);
     }
 
     /// Paint Refloat's status-confirm pulse over this strip.
+    #[cfg(test)]
     pub fn render_confirmation(&mut self, brightness: Ratio, progress: f32) {
+        self.render_confirmation_q8(ratio_to_q8(brightness), progress);
+    }
+
+    pub(super) fn render_confirmation_q8(&mut self, brightness: u16, progress: f32) {
         let len_float = f32::from(self.count);
         let progress = progress.min(1.0);
         let blend_time = 0.06;
-        let blend = if progress <= blend_time {
-            progress / blend_time
-        } else if progress >= 1.0 - blend_time {
-            (1.0 - progress) / blend_time
-        } else {
-            1.0
-        };
+        let blend = (progress.min(1.0 - progress) / blend_time).min(1.0);
         let period = 1.0 - blend_time;
         let half_period = period * 0.5;
         let progress = (progress - blend_time).min(period);
-        let mut pulse = if progress <= half_period {
-            progress / half_period * 1.5
-        } else {
-            (period - progress) / half_period * 1.5
-        };
-        if pulse > 1.0 {
-            pulse = 2.0 - pulse;
-        }
-        pulse *= pulse;
+        let pulse_lin = progress.min(period - progress) / half_period * 1.5;
+        let pulse = pulse_lin.min(2.0 - pulse_lin);
+        let pulse = pulse * pulse;
 
         let sides = len_float * 0.1;
         let center = len_float * 0.125;
@@ -351,82 +403,84 @@ impl FloatOutBoyLedStripFrame {
             0,
             COLOR_CONFIRM,
             brightness,
-            Ratio::clamped(blend),
+            ratio_f32_to_q8(blend),
         );
     }
 
-    /// Render one currently implemented Refloat bar animation.
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    /// Render one bar animation using Q0.8 SWAR color math and HSV rainbows.
+    #[cfg(test)]
     pub fn render_bar(&mut self, bar: &FloatOutBoyLedBarConfig, brightness: Ratio, time: f32) {
+        self.render_bar_q8(bar, ratio_to_q8(brightness), time);
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn render_bar_q8(
+        &mut self,
+        bar: &FloatOutBoyLedBarConfig,
+        brightness_q8: u16,
+        time: f32,
+    ) {
         let time = time * bar.speed();
+        let primary = color_pixel(bar.primary_color);
+        let secondary = color_pixel(bar.secondary_color);
         let target = match bar.animation_mode {
             FloatOutBoyLedAnimationMode::Felony => {
-                return self.render_felony(bar, brightness, time);
+                return self.render_felony(primary, secondary, brightness_q8, time);
             }
             FloatOutBoyLedAnimationMode::RainbowCycle => {
-                let step = crate::protocol::saturating_trunc_f32_to_u8(vesc_math::fmod(
-                    time.max(0.0) * 10.0,
-                    10.0,
-                ))
-                .rem_const::<10>();
-                let hue = crate::protocol::saturating_trunc_f32_to_u8(f32::from(step) * 25.5);
-                refloat_hue_to_pixel(hue)
+                let step = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 10.0)
+                    .rem_const::<10>()
+                    .to_le_bytes()[0];
+                refloat_hue_to_pixel(step.wrapping_mul(25))
             }
             FloatOutBoyLedAnimationMode::RainbowFade => {
-                let hue =
-                    crate::protocol::saturating_trunc_f32_to_u8(vesc_math::fmod(time, 1.0) * 255.0);
+                let hue = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 256.0)
+                    .to_le_bytes()[0];
                 refloat_hue_to_pixel(hue)
             }
             FloatOutBoyLedAnimationMode::RainbowRoll => {
                 if self.count == 0 {
                     return;
                 }
-                let len_float = f32::from(self.count);
-                let offset = vesc_math::fmod(time, 1.0) * 255.0;
-                let brightness = brightness.as_ratio();
-                for index in 0..self.len() {
-                    let index_u8 = u8::try_from(index).unwrap_or_default();
-                    let raw_hue = 255.0 / len_float * f32::from(index_u8) + offset;
-                    let hue = crate::protocol::saturating_trunc_f32_to_u8(vesc_math::fmod(
-                        raw_hue.max(0.0),
-                        256.0,
-                    ));
-                    self.render_pixel_blended(index, refloat_hue_to_pixel(hue), brightness, 1.0);
+                let offset = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 256.0)
+                    .to_le_bytes()[0];
+                let step = 255.0 / f32::from(self.count);
+                for index in 0..self.count {
+                    let delta =
+                        crate::protocol::saturating_trunc_f32_to_u8(step * f32::from(index));
+                    let hue = offset.wrapping_add(delta);
+                    self.render_pixel_q8(
+                        usize::from(index),
+                        refloat_hue_to_pixel(hue),
+                        brightness_q8,
+                        Q8_ONE,
+                    );
                 }
                 return;
             }
             FloatOutBoyLedAnimationMode::Pulse => {
-                return self.render_pulse_shape(
-                    color_pixel(bar.primary_color),
-                    color_pixel(bar.secondary_color),
-                    brightness,
-                    time,
-                    5.0,
-                );
+                return self.render_pulse_shape(primary, secondary, brightness_q8, time, 5.0);
             }
             FloatOutBoyLedAnimationMode::KnightRider => {
-                return self.render_knight_rider(bar, brightness, time);
+                return self.render_knight_rider(primary, secondary, brightness_q8, time);
             }
-            FloatOutBoyLedAnimationMode::Solid => color_pixel(bar.primary_color),
-            FloatOutBoyLedAnimationMode::Fade => blend_colors(
-                color_pixel(bar.secondary_color),
-                color_pixel(bar.primary_color),
-                refloat_cosine_progress(time),
-            ),
+            FloatOutBoyLedAnimationMode::Solid => primary,
+            FloatOutBoyLedAnimationMode::Fade => {
+                blend_colors_q8(secondary, primary, smooth_wave_q8(time))
+            }
             FloatOutBoyLedAnimationMode::Strobe => {
-                let color = if vesc_math::fmod(time, 2.0) >= 1.0 {
-                    bar.secondary_color
+                if crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0)) & 1 != 0 {
+                    secondary
                 } else {
-                    bar.primary_color
-                };
-                color_pixel(color)
+                    primary
+                }
             }
         };
-        self.render_target(target, brightness, Ratio::FULL);
+        self.render_target_q8(target, brightness_q8, Q8_ONE);
     }
 
-    /// Render one Refloat transition over the existing source frame.
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    /// Render one transition over the existing source frame.
+    #[cfg(test)]
     pub fn render_transition(
         &mut self,
         transition: FloatOutBoyLedTransition,
@@ -436,109 +490,116 @@ impl FloatOutBoyLedStripFrame {
         to_bar: &FloatOutBoyLedBarConfig,
         on_off_fade: Ratio,
     ) {
+        self.render_transition_inner(
+            transition,
+            progress,
+            cipher_map,
+            (from_bar.primary_color, from_bar.brightness),
+            to_bar,
+            on_off_fade,
+        );
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn render_transition_inner(
+        &mut self,
+        transition: FloatOutBoyLedTransition,
+        progress: f32,
+        cipher_map: &[u8],
+        from: (super::config::FloatOutBoyLedColor, Ratio),
+        to_bar: &FloatOutBoyLedBarConfig,
+        on_off_fade: Ratio,
+    ) {
+        let (from_primary_color, from_brightness) = from;
+        let from_b = ratio_to_q8(from_brightness);
+        let to_b = ratio_to_q8(to_bar.brightness);
+        let fade_q8 = ratio_to_q8(on_off_fade);
+        let target = transition_target(to_bar);
         match transition {
             FloatOutBoyLedTransition::Fade => {
-                let blend = Ratio::clamped(progress.midpoint(1.0));
-                let brightness = from_bar
-                    .brightness
-                    .lerp(to_bar.brightness, blend.as_ratio())
-                    * on_off_fade;
-                self.render_target(transition_target(to_bar), brightness, blend);
+                let blend = ratio_f32_to_q8(progress.midpoint(1.0));
+                let brightness = mul_q8(lerp_q8(from_b, to_b, blend), fade_q8);
+                self.render_target_q8(target, brightness, blend);
             }
             FloatOutBoyLedTransition::FadeOutIn => {
-                let (target, blend, brightness_progress) = if progress <= 0.0 {
-                    let blend = Ratio::clamped(progress + 1.0);
-                    (0, blend, blend.as_ratio())
+                let (pixel, blend, b_progress) = if progress <= 0.0 {
+                    let blend = ratio_f32_to_q8(progress + 1.0);
+                    (0, blend, blend)
                 } else {
-                    (
-                        blend_colors(0, transition_target(to_bar), progress),
-                        Ratio::FULL,
-                        progress,
-                    )
+                    let p = ratio_f32_to_q8(progress);
+                    (blend_colors_q8(0, target, p), Q8_ONE, p)
                 };
-                let brightness = from_bar
-                    .brightness
-                    .lerp(to_bar.brightness, brightness_progress)
-                    * on_off_fade;
-                self.render_target(target, brightness, blend);
+                let brightness = mul_q8(lerp_q8(from_b, to_b, b_progress), fade_q8);
+                self.render_target_q8(pixel, brightness, blend);
             }
             FloatOutBoyLedTransition::Cipher | FloatOutBoyLedTransition::MonoCipher => {
                 self.render_cipher(
                     transition,
                     progress,
                     cipher_map,
-                    from_bar,
-                    to_bar,
-                    on_off_fade,
+                    color_pixel(from_primary_color),
+                    mul_q8(from_b.midpoint(to_b), fade_q8),
+                    mul_q8(to_b, fade_q8),
+                    target,
                 );
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "avoids staging a full FloatOutBoyLedBarConfig copy on the ARM stack"
+    )]
     fn render_cipher(
         &mut self,
         transition: FloatOutBoyLedTransition,
         progress: f32,
         cipher_map: &[u8],
-        from_bar: &FloatOutBoyLedBarConfig,
-        to_bar: &FloatOutBoyLedBarConfig,
-        on_off_fade: Ratio,
+        from_primary: LedPixel,
+        mid_brightness: u16,
+        target_brightness: u16,
+        target: LedPixel,
     ) {
-        let len = self.len();
-        if len == 0 {
+        if self.count == 0 {
             return;
         }
 
-        let len_i16 = i16::try_from(len).unwrap_or_default();
-        let stop = crate::protocol::saturating_trunc_f32_to_i16(progress * f32::from(len_i16));
-        let target = transition_target(to_bar);
-        let mid_brightness =
-            (from_bar.brightness.lerp(to_bar.brightness, 0.5) * on_off_fade).as_ratio();
-        let target_brightness = (to_bar.brightness * on_off_fade).as_ratio();
-        let from_primary = color_pixel(from_bar.primary_color);
+        let len_i16 = i16::from(self.count);
+        let stop = crate::protocol::saturating_trunc_f32_to_i16(progress * f32::from(self.count));
 
-        for index in 1_i16.saturating_sub(len_i16)..=stop {
-            let (target_index, pixel, brightness) = if index <= 0 {
-                let source_index = usize::try_from(index.saturating_neg()).unwrap_or_default();
-                let target_index =
-                    usize::from(cipher_map.get(source_index).copied().unwrap_or_default());
-                let random_seed =
-                    u32::try_from(source_index.saturating_add(target_index)).unwrap_or_default();
-                let random = u8::try_from(refloat_random(random_seed) % 256).unwrap_or_default();
-                let pixel = if refloat_random(random_seed.wrapping_add(17)) % 8 < 3 {
-                    0
-                } else if transition == FloatOutBoyLedTransition::MonoCipher {
-                    blend_colors(from_primary, target, f32::from(random) / 256.0)
-                } else {
-                    let white = u8::try_from(
-                        (refloat_random(random_seed.wrapping_add(23)) % 128).wrapping_add(80),
-                    )
-                    .unwrap_or_default();
-                    refloat_hue_to_pixel(random) | pack_rgb(white, white, white)
-                };
-                (target_index, pixel, mid_brightness)
+        for index in 1_i16.saturating_sub(len_i16)..=stop.min(0) {
+            let source_index = usize::from(index.saturating_neg().to_le_bytes()[0]);
+            let target_index = usize::from(cipher_map.get(source_index).copied().unwrap_or(0));
+            let random_seed = u32::from(source_index.saturating_add(target_index).to_le_bytes()[0]);
+            let random = refloat_random(random_seed).to_le_bytes()[0];
+            let pixel = if refloat_random(random_seed.wrapping_add(17)) & 7 < 3 {
+                0
+            } else if transition == FloatOutBoyLedTransition::MonoCipher {
+                // Map 0..=255 into Q0.8 0..=256 (rounding half-up: r + (r >> 7)).
+                let blend = u16::from(random).wrapping_add(u16::from(random >> 7));
+                blend_colors_q8(from_primary, target, blend)
             } else {
-                let offset = usize::try_from(index.saturating_sub(1)).unwrap_or_default();
-                (
-                    usize::from(cipher_map.get(offset).copied().unwrap_or_default()),
-                    target,
-                    target_brightness,
-                )
+                let white = (refloat_random(random_seed.wrapping_add(23)) & 127).to_le_bytes()[0]
+                    .wrapping_add(80);
+                refloat_hue_to_pixel(random) | pack_rgb(white, white, white)
             };
-            self.render_pixel_blended(target_index, pixel, brightness, 1.0);
+            self.render_pixel_q8(target_index, pixel, mid_brightness, Q8_ONE);
+        }
+        if stop > 0 {
+            let settled = usize::from(stop.to_le_bytes()[0]);
+            for &target_u8 in cipher_map.iter().take(settled) {
+                self.render_pixel_q8(usize::from(target_u8), target, target_brightness, Q8_ONE);
+            }
+            for _ in cipher_map.len()..settled {
+                self.render_pixel_q8(0, target, target_brightness, Q8_ONE);
+            }
         }
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn render_pixel_blended(
-        &mut self,
-        index: usize,
-        target: LedPixel,
-        brightness: f32,
-        blend: f32,
-    ) {
+    fn render_pixel_q8(&mut self, index: usize, target: LedPixel, brightness: u16, blend: u16) {
         if let Some(pixel) = self.pixels.get_mut(index) {
-            *pixel = blend_pixel(*pixel, target, brightness, blend);
+            *pixel = blend_pixel_q8(*pixel, target, brightness, blend);
         }
     }
 
@@ -553,18 +614,20 @@ impl FloatOutBoyLedStripFrame {
         fade: f32,
         from: LedPixel,
         to: LedPixel,
-        brightness: Ratio,
-        blend: Ratio,
+        brightness: u16,
+        blend: u16,
     ) {
-        let len = self.len();
         let len_float = f32::from(self.count);
-        let brightness = brightness.as_ratio();
-        let blend = blend.as_ratio();
-        for index in 0..len {
-            let index_float = f32::from(u8::try_from(index).unwrap_or_default());
+        for index in 0..self.count {
+            let index_float = f32::from(index);
             let distance = (index_float - offset + 1.0).min(len_float - offset - index_float);
-            let target = blend_colors(from, to, (distance / feather).clamp(0.0, 1.0) * fade);
-            self.render_pixel_blended(index, target, brightness, blend);
+            let t = ratio_f32_to_q8((distance / feather).clamp(0.0, 1.0) * fade);
+            self.render_pixel_q8(
+                usize::from(index),
+                blend_colors_q8(from, to, t),
+                brightness,
+                blend,
+            );
         }
     }
 
@@ -572,7 +635,7 @@ impl FloatOutBoyLedStripFrame {
         &mut self,
         primary: LedPixel,
         secondary: LedPixel,
-        brightness: Ratio,
+        brightness: u16,
         time: f32,
         center_divisor: f32,
     ) {
@@ -580,25 +643,25 @@ impl FloatOutBoyLedStripFrame {
         if len_float == 0.0 {
             return;
         }
-        let progress = refloat_cosine_progress(time);
+        let progress = f32::from(smooth_wave_q8(time)) / 256.0;
         let center = len_float / center_divisor;
-        let length = len_float / 2.0 - center;
+        let length = len_float * 0.5 - center;
         let offset = length * (1.0 - progress);
-        let feather = len_float / 4.0;
+        let feather = len_float * 0.25;
         let ratio = center / length;
         let fade = if time < ratio { time / ratio } else { 1.0 };
         self.render_feathered_pulse(
-            offset,
-            feather,
-            fade,
-            secondary,
-            primary,
-            brightness,
-            Ratio::FULL,
+            offset, feather, fade, secondary, primary, brightness, Q8_ONE,
         );
     }
 
-    fn render_knight_rider(&mut self, bar: &FloatOutBoyLedBarConfig, brightness: Ratio, time: f32) {
+    fn render_knight_rider(
+        &mut self,
+        primary: LedPixel,
+        secondary: LedPixel,
+        brightness: u16,
+        time: f32,
+    ) {
         if self.count == 0 {
             return;
         }
@@ -608,62 +671,60 @@ impl FloatOutBoyLedStripFrame {
         let backlight = if time > 0.3 { 0.08 } else { 0.0 };
         let first = len_float * vesc_math::fmod(time, 2.0) - 0.5 * len_float - 1.0;
         let second = 1.5 * len_float - len_float * vesc_math::fmod(time - 1.0, 2.0);
-        let primary = color_pixel(bar.primary_color);
-        let secondary = color_pixel(bar.secondary_color);
-        let brightness = brightness.as_ratio();
-        for index in 0..self.len() {
-            let pixel_index = index;
-            let index = f32::from(u8::try_from(pixel_index).unwrap_or_default());
-            let trail_blend = |position, direction| {
-                let distance = direction * (position - index);
-                if (0.0..=tail).contains(&distance) {
+        for index in 0..self.count {
+            let idx_f = f32::from(index);
+            let mut blend = backlight;
+            for distance in [first - idx_f, idx_f - second] {
+                let candidate = if distance >= 0.0 && distance <= tail {
                     (tail - distance) / tail
                 } else if distance > -1.0 && distance < 0.0 {
                     distance + 1.0
                 } else {
                     backlight
-                }
-            };
-            let blend = trail_blend(first, 1.0_f32).max(trail_blend(second, -1.0));
-            self.render_pixel_blended(
-                pixel_index,
-                blend_colors(secondary, primary, blend),
+                };
+                blend = blend.max(candidate);
+            }
+            self.render_pixel_q8(
+                usize::from(index),
+                blend_colors_q8(secondary, primary, ratio_f32_to_q8(blend)),
                 brightness,
-                1.0,
+                Q8_ONE,
             );
         }
     }
 
-    fn render_felony(&mut self, bar: &FloatOutBoyLedBarConfig, brightness: Ratio, time: f32) {
-        let phase = vesc_math::fmod(time, 0.15);
-        let len = self.len();
-        let stop = len / 2;
-        let start = stop.saturating_add(len & 1);
-        let primary = color_pixel(bar.primary_color);
-        let secondary = color_pixel(bar.secondary_color);
-        let brightness = brightness.as_ratio();
-        for index in 0..len {
-            let target = if phase < 0.05 {
-                if index < stop { primary } else { 0 }
-            } else if phase < 0.1 {
-                if index >= start { secondary } else { 0 }
-            } else if index < stop {
-                secondary
+    fn render_felony(
+        &mut self,
+        primary: LedPixel,
+        secondary: LedPixel,
+        brightness: u16,
+        time: f32,
+    ) {
+        let phase_slot =
+            crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 20.0).rem_const::<3>();
+        let stop = self.count >> 1;
+        let start = stop.saturating_add(self.count & 1);
+        let (left_color, right_color) = match phase_slot {
+            0 => (primary, 0),
+            1 => (0, secondary),
+            _ => (secondary, primary),
+        };
+        for index in 0..self.count {
+            let target = if index < stop {
+                left_color
             } else if index >= start {
-                primary
+                right_color
             } else {
                 0
             };
-            self.render_pixel_blended(index, target, brightness, 1.0);
+            self.render_pixel_q8(usize::from(index), target, brightness, Q8_ONE);
         }
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(super) fn render_target(&mut self, target: LedPixel, brightness: Ratio, blend: Ratio) {
-        let brightness = brightness.as_ratio();
-        let blend = blend.as_ratio();
+    pub(super) fn render_target_q8(&mut self, target: LedPixel, brightness: u16, blend: u16) {
         for pixel in self.pixels_mut() {
-            *pixel = blend_pixel(*pixel, target, brightness, blend);
+            *pixel = blend_pixel_q8(*pixel, target, brightness, blend);
         }
     }
 }
