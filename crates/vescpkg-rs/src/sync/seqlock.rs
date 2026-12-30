@@ -1,6 +1,7 @@
 //! Allocation-free single-writer, multi-reader sequence lock.
 
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{
     AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicUsize,
     Ordering, fence,
@@ -163,7 +164,6 @@ impl SeqlockCore {
     }
 
     #[cfg(target_arch = "arm")]
-    #[inline(never)]
     fn begin_single_write(&self) -> Option<(WriteGuard<'_>, u32)> {
         // Single-writer locks must never yield or spin on ARM so real-time
         // contexts such as `imu_read` remain structurally wait-free. If a
@@ -208,6 +208,156 @@ impl SeqlockCore {
     fn commit_read(&self, seq1: u32) -> bool {
         fence(Ordering::Acquire);
         self.seq.load(Ordering::Relaxed) == seq1
+    }
+
+    /// Write a snapshot under single-writer serialization using a type-erased
+    /// `store_relaxed` callback.
+    ///
+    /// # Safety
+    ///
+    /// `store(storage, value)` must be safe to call while holding this lock's
+    /// write guard with `storage` and `value` valid for the duration of the call.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    unsafe fn write_single_raw(
+        &self,
+        storage: *const (),
+        value: *const (),
+        store: unsafe fn(*const (), *const ()),
+    ) {
+        #[cfg(target_arch = "arm")]
+        let Some((_guard, odd)) = self.begin_single_write() else {
+            return;
+        };
+        #[cfg(not(target_arch = "arm"))]
+        let (_guard, odd) = self.begin_single_write();
+        // SAFETY: Caller guarantees `store(storage, value)` is valid while the
+        // write guard is held and `storage`/`value` remain live for this call.
+        unsafe { store(storage, value) };
+        let _ = self.end_publish(odd);
+    }
+
+    /// Write a snapshot under shared-writer serialization using a type-erased
+    /// `store_relaxed` callback.
+    ///
+    /// # Safety
+    ///
+    /// `store(storage, value)` must be safe to call while holding this lock's
+    /// write guard with `storage` and `value` valid for the duration of the call.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    unsafe fn write_shared_raw(
+        &self,
+        storage: *const (),
+        value: *const (),
+        store: unsafe fn(*const (), *const ()),
+    ) {
+        let _guard = self.claim_shared_write();
+        let odd = self.begin_publish();
+        // SAFETY: Caller guarantees `store(storage, value)` is valid while the
+        // write guard is held and `storage`/`value` remain live for this call.
+        unsafe { store(storage, value) };
+        let _ = self.end_publish(odd);
+    }
+
+    /// Attempt up to `MAX_READ_ATTEMPTS` consistent reads into `dst` using a
+    /// type-erased `load_relaxed` callback.
+    ///
+    /// Returns `true` only after `load(storage, dst)` completed during an
+    /// unchanged even sequence window.
+    ///
+    /// # Safety
+    ///
+    /// `load(storage, dst)` must be safe to call up to `MAX_READ_ATTEMPTS`
+    /// times (including overwriting any prior attempt written to `dst`) with
+    /// `storage` and `dst` valid for the duration of this call.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    unsafe fn read_retry_raw(
+        &self,
+        storage: *const (),
+        dst: *mut (),
+        load: unsafe fn(*const (), *mut ()),
+    ) -> bool {
+        for _ in 0..MAX_READ_ATTEMPTS {
+            if let Some(seq1) = self.begin_read() {
+                // SAFETY: Caller guarantees `load(storage, dst)` is valid to
+                // invoke repeatedly with `storage` and `dst` live for this call.
+                unsafe { load(storage, dst) };
+                if self.commit_read(seq1) {
+                    return true;
+                }
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    /// Attempt up to `MAX_READ_ATTEMPTS` consistent reads into `dst` when the
+    /// observed even sequence differs from `known_seq`.
+    ///
+    /// Returns `Some(seq)` only after `load(storage, dst)` completed during an
+    /// unchanged even sequence window with `seq != known_seq`.
+    ///
+    /// # Safety
+    ///
+    /// `load(storage, dst)` must be safe to call up to `MAX_READ_ATTEMPTS`
+    /// times (including overwriting any prior attempt written to `dst`) with
+    /// `storage` and `dst` valid for the duration of this call.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    unsafe fn read_if_seq_ne_raw(
+        &self,
+        known_seq: u32,
+        storage: *const (),
+        dst: *mut (),
+        load: unsafe fn(*const (), *mut ()),
+    ) -> Option<u32> {
+        for _ in 0..MAX_READ_ATTEMPTS {
+            if let Some(seq1) = self.begin_read() {
+                if seq1 == known_seq {
+                    return None;
+                }
+                // SAFETY: Caller guarantees `load(storage, dst)` is valid to
+                // invoke repeatedly with `storage` and `dst` live for this call.
+                unsafe { load(storage, dst) };
+                if self.commit_read(seq1) {
+                    return Some(seq1);
+                }
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+}
+
+/// Monomorphized `store_relaxed` adapter passed to `SeqlockCore::write_*_raw`.
+///
+/// # Safety
+///
+/// `storage` must point to a validly initialized `T::Storage` and `value` must
+/// point to a validly initialized `T`, both readable for the duration of this
+/// call without conflicting mutable references.
+unsafe fn store_raw<T: SeqlockField>(storage: *const (), value: *const ()) {
+    // SAFETY: Caller guarantees `storage` points to a live, shared
+    // `T::Storage` and `value` points to a live, shared `T` with no aliasing
+    // mutable references for the duration of this call.
+    unsafe {
+        T::store_relaxed(&*storage.cast::<T::Storage>(), &*value.cast::<T>());
+    }
+}
+
+/// Monomorphized `load_relaxed` adapter passed to `SeqlockCore::read*_raw`.
+///
+/// # Safety
+///
+/// `storage` must point to a validly initialized `T::Storage` readable for the
+/// duration of this call without conflicting mutable references. `dst` must be
+/// properly aligned and exclusively writable for `MaybeUninit<T>`.
+unsafe fn load_raw<T: SeqlockField>(storage: *const (), dst: *mut ()) {
+    // SAFETY: Caller guarantees `storage` points to a live, shared
+    // `T::Storage` and `dst` is properly aligned, exclusively writable storage
+    // for `MaybeUninit<T>`. `T: Copy`, so overwriting a previous attempt on
+    // retry cannot leak or drop anything.
+    unsafe {
+        let value = T::load_relaxed(&*storage.cast::<T::Storage>());
+        dst.cast::<MaybeUninit<T>>().write(MaybeUninit::new(value));
     }
 }
 
@@ -278,16 +428,17 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// if the internal [`AtomicFlag`] is unexpectedly already claimed, it
     /// returns immediately without spinning so real-time contexts such as
     /// `imu_read` cannot block.
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[inline]
     pub fn write_ref(&self, _perm: &mut WriterPerm<Tag>, value: &T) {
-        #[cfg(target_arch = "arm")]
-        let Some((_guard, odd)) = self.core.begin_single_write() else {
-            return;
-        };
-        #[cfg(not(target_arch = "arm"))]
-        let (_guard, odd) = self.core.begin_single_write();
-        T::store_relaxed(&self.storage, value);
-        let _ = self.core.end_publish(odd);
+        // SAFETY: Both pointers are derived from live shared references for
+        // the duration of this call, and `store_raw::<T>` matches both types.
+        unsafe {
+            self.core.write_single_raw(
+                core::ptr::from_ref(&self.storage).cast(),
+                core::ptr::from_ref(value).cast(),
+                store_raw::<T>,
+            );
+        }
     }
 
     /// Publish a new snapshot, synchronizing with concurrent readers.
@@ -319,17 +470,25 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// Returns `true` when `dst` was updated with a consistent snapshot.
     #[must_use]
     pub fn read_into(&self, dst: &mut T) -> bool {
-        for _ in 0..MAX_READ_ATTEMPTS {
-            if let Some(seq1) = self.core.begin_read() {
-                let value = T::load_relaxed(&self.storage);
-                if self.core.commit_read(seq1) {
-                    *dst = value;
-                    return true;
-                }
-            }
-            core::hint::spin_loop();
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
+        // exclusively owned and aligned for `MaybeUninit<T>`, and
+        // `load_raw::<T>` matches both pointer types.
+        let ok = unsafe {
+            self.core.read_retry_raw(
+                core::ptr::from_ref(&self.storage).cast(),
+                out.as_mut_ptr().cast(),
+                load_raw::<T>,
+            )
+        };
+        if ok {
+            // SAFETY: `read_retry_raw` returned `true`, so `out` was fully
+            // initialized by `load_raw::<T>`.
+            *dst = unsafe { out.assume_init() };
+            true
+        } else {
+            false
         }
-        false
     }
 
     /// Attempt a single wait-free read of the current snapshot.
@@ -348,16 +507,20 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// write.
     #[must_use]
     pub fn read(&self) -> Option<T> {
-        for _ in 0..MAX_READ_ATTEMPTS {
-            if let Some(seq1) = self.core.begin_read() {
-                let value = T::load_relaxed(&self.storage);
-                if self.core.commit_read(seq1) {
-                    return Some(value);
-                }
-            }
-            core::hint::spin_loop();
-        }
-        None
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
+        // exclusively owned and aligned for `MaybeUninit<T>`, and
+        // `load_raw::<T>` matches both pointer types.
+        let ok = unsafe {
+            self.core.read_retry_raw(
+                core::ptr::from_ref(&self.storage).cast(),
+                out.as_mut_ptr().cast(),
+                load_raw::<T>,
+            )
+        };
+        // SAFETY: `read_retry_raw` returned `true`, so `out` was fully
+        // initialized by `load_raw::<T>`.
+        ok.then(|| unsafe { out.assume_init() })
     }
 
     /// Attempt a single wait-free read, passing a consistent snapshot by
@@ -383,32 +546,42 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// in-progress or overlapping write.
     #[must_use]
     pub fn read_with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        for _ in 0..MAX_READ_ATTEMPTS {
-            if let Some(seq1) = self.core.begin_read() {
-                let value = T::load_relaxed(&self.storage);
-                if self.core.commit_read(seq1) {
-                    return Some(f(&value));
-                }
-            }
-            core::hint::spin_loop();
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
+        // exclusively owned and aligned for `MaybeUninit<T>`, and
+        // `load_raw::<T>` matches both pointer types.
+        let ok = unsafe {
+            self.core.read_retry_raw(
+                core::ptr::from_ref(&self.storage).cast(),
+                out.as_mut_ptr().cast(),
+                load_raw::<T>,
+            )
+        };
+        if ok {
+            // SAFETY: `read_retry_raw` returned `true`, so `out` was fully
+            // initialized by `load_raw::<T>`.
+            Some(f(unsafe { out.assume_init_ref() }))
+        } else {
+            None
         }
-        None
     }
 
     pub(super) fn read_if_seq_ne(&self, known_seq: u32) -> Option<(u32, T)> {
-        for _ in 0..MAX_READ_ATTEMPTS {
-            if let Some(seq1) = self.core.begin_read() {
-                if seq1 == known_seq {
-                    return None;
-                }
-                let value = T::load_relaxed(&self.storage);
-                if self.core.commit_read(seq1) {
-                    return Some((seq1, value));
-                }
-            }
-            core::hint::spin_loop();
-        }
-        None
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
+        // exclusively owned and aligned for `MaybeUninit<T>`, and
+        // `load_raw::<T>` matches both pointer types.
+        let seq = unsafe {
+            self.core.read_if_seq_ne_raw(
+                known_seq,
+                core::ptr::from_ref(&self.storage).cast(),
+                out.as_mut_ptr().cast(),
+                load_raw::<T>,
+            )
+        }?;
+        // SAFETY: `read_if_seq_ne_raw` returned `Some(_)`, so `out` was fully
+        // initialized by `load_raw::<T>`.
+        Some((seq, unsafe { out.assume_init() }))
     }
 
     pub(super) fn read_with_if_seq_ne<R>(
@@ -416,19 +589,21 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         known_seq: u32,
         f: impl FnOnce(u32, &T) -> R,
     ) -> Option<R> {
-        for _ in 0..MAX_READ_ATTEMPTS {
-            if let Some(seq1) = self.core.begin_read() {
-                if seq1 == known_seq {
-                    return None;
-                }
-                let value = T::load_relaxed(&self.storage);
-                if self.core.commit_read(seq1) {
-                    return Some(f(seq1, &value));
-                }
-            }
-            core::hint::spin_loop();
-        }
-        None
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
+        // exclusively owned and aligned for `MaybeUninit<T>`, and
+        // `load_raw::<T>` matches both pointer types.
+        let seq = unsafe {
+            self.core.read_if_seq_ne_raw(
+                known_seq,
+                core::ptr::from_ref(&self.storage).cast(),
+                out.as_mut_ptr().cast(),
+                load_raw::<T>,
+            )
+        }?;
+        // SAFETY: `read_if_seq_ne_raw` returned `Some(_)`, so `out` was fully
+        // initialized by `load_raw::<T>`.
+        Some(f(seq, unsafe { out.assume_init_ref() }))
     }
 
     /// Read the stored value through exclusive mutable access without touching
@@ -484,10 +659,17 @@ impl<T: SeqlockField> Seqlock<T, SharedWriter> {
     /// Publish a new snapshot by reference without a [`WriterPerm`],
     /// serializing concurrent writers with the internal [`AtomicFlag`] and
     /// yielding on contention.
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[inline]
     pub fn write_ref_shared(&self, value: &T) {
-        let _guard = self.core.claim_shared_write();
-        self.publish_snapshot(value);
+        // SAFETY: Both pointers are derived from live shared references for
+        // the duration of this call, and `store_raw::<T>` matches both types.
+        unsafe {
+            self.core.write_shared_raw(
+                core::ptr::from_ref(&self.storage).cast(),
+                core::ptr::from_ref(value).cast(),
+                store_raw::<T>,
+            );
+        }
     }
 
     /// Publish a new snapshot without a [`WriterPerm`], serializing concurrent

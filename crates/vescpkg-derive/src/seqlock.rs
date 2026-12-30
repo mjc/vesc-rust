@@ -248,11 +248,34 @@ fn store_relaxed_tree(
     }
 }
 
+fn should_hoist_load(field: &FieldSpec) -> bool {
+    if field.via.is_some() {
+        return true;
+    }
+    let syn::Type::Path(type_path) = &field.ty else {
+        return false;
+    };
+    if type_path.qself.is_some() {
+        return false;
+    }
+    let Some(last) = type_path.path.segments.last() else {
+        return false;
+    };
+    let ident = &last.ident;
+    ident == "Ratio"
+        || ident == "SignedRatio"
+        || ident == "Percent"
+        || ident == "MotorTorqueConstant"
+        || ident == "Option"
+}
+
 fn load_fields_tree(
     fields: &[FieldSpec],
     crate_path: &Path,
     storage_expr: &TokenStream,
-    out: &mut Vec<TokenStream>,
+    hoist: bool,
+    hoisted: &mut Vec<TokenStream>,
+    inits: &mut Vec<TokenStream>,
 ) {
     match fields {
         [] => {}
@@ -266,15 +289,22 @@ fn load_fields_tree(
                 let ty = &only.ty;
                 quote!(<#ty as #crate_path::SeqlockField>::load_relaxed(#storage_expr))
             };
-            out.push(quote!(#access: #expr));
+            if hoist && should_hoist_load(only) {
+                let local_ident =
+                    Ident::new(&format!("__vesc_f_{}", hoisted.len()), Span::mixed_site());
+                hoisted.push(quote!(let #local_ident = #expr;));
+                inits.push(quote!(#access: #local_ident));
+            } else {
+                inits.push(quote!(#access: #expr));
+            }
         }
         slice => {
             let mid = slice.len() / 2;
             let (left, right) = slice.split_at(mid);
             let first_ref = quote!(&(#storage_expr).first);
             let second_ref = quote!(&(#storage_expr).second);
-            load_fields_tree(left, crate_path, &first_ref, out);
-            load_fields_tree(right, crate_path, &second_ref, out);
+            load_fields_tree(left, crate_path, &first_ref, hoist, hoisted, inits);
+            load_fields_tree(right, crate_path, &second_ref, hoist, hoisted, inits);
         }
     }
 }
@@ -324,9 +354,22 @@ fn expand_struct(
     let load_relaxed_body = match fields {
         Fields::Unit => quote!(Self),
         Fields::Named(_) | Fields::Unnamed(_) => {
+            let hoist = field_specs.len() > 1;
+            let mut hoisted = Vec::new();
             let mut inits = Vec::with_capacity(field_specs.len());
-            load_fields_tree(&field_specs, crate_path, &storage_ref, &mut inits);
-            quote!(Self { #(#inits,)* })
+            load_fields_tree(
+                &field_specs,
+                crate_path,
+                &storage_ref,
+                hoist,
+                &mut hoisted,
+                &mut inits,
+            );
+            if hoisted.is_empty() {
+                quote!(Self { #(#inits,)* })
+            } else {
+                quote!(#(#hoisted)* Self { #(#inits,)* })
+            }
         }
     };
 
@@ -465,5 +508,71 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
             data_union.union_token.span(),
             "`#[derive(SeqlockField)]` does not support unions",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_relaxed_hoists_calling_and_via_fields_before_struct_literal() {
+        let input: DeriveInput = syn::parse_quote! {
+            struct Sample {
+                a: u32,
+                ratio: vescpkg_rs::Ratio,
+                b: f32,
+                signed: SignedRatio,
+                pct: Percent,
+                kt: MotorTorqueConstant,
+                opt: core::option::Option<u32>,
+                #[seqlock(via = u8, encode = encode_tag, decode = decode_tag)]
+                tag: Tag,
+                angle: Angle,
+            }
+        };
+        let output = expand(&input).expect("expand succeeds").to_string();
+        let let_ratio = output
+            .find("let __vesc_f_0 =")
+            .expect("ratio hoisted to __vesc_f_0");
+        let let_signed = output
+            .find("let __vesc_f_1 =")
+            .expect("signed ratio hoisted to __vesc_f_1");
+        let let_pct = output
+            .find("let __vesc_f_2 =")
+            .expect("percent hoisted to __vesc_f_2");
+        let let_kt = output
+            .find("let __vesc_f_3 =")
+            .expect("torque constant hoisted to __vesc_f_3");
+        let let_opt = output
+            .find("let __vesc_f_4 =")
+            .expect("option hoisted to __vesc_f_4");
+        let let_tag = output
+            .find("let __vesc_f_5 =")
+            .expect("via field hoisted to __vesc_f_5");
+        let self_lit = output.rfind("Self {").expect("struct literal emitted");
+        assert!(let_ratio < let_signed);
+        assert!(let_signed < let_pct);
+        assert!(let_pct < let_kt);
+        assert!(let_kt < let_opt);
+        assert!(let_opt < let_tag);
+        assert!(let_tag < self_lit);
+        assert!(output.contains("ratio : __vesc_f_0"));
+        assert!(output.contains("tag : __vesc_f_5"));
+        assert!(!output.contains("__vesc_f_6"));
+        assert!(output.contains("a : < u32 as"));
+        assert!(output.contains("b : < f32 as"));
+        assert!(output.contains("angle : < Angle as"));
+        assert!(!output.contains("unsafe"));
+    }
+
+    #[test]
+    fn single_field_struct_skips_hoisting() {
+        let input: DeriveInput = syn::parse_quote! {
+            struct Wrapper(Option<u32>);
+        };
+        let output = expand(&input).expect("expand succeeds").to_string();
+        assert!(!output.contains("__vesc_f_0"));
+        assert!(output.contains("Self { 0 : < Option < u32 > as"));
     }
 }
