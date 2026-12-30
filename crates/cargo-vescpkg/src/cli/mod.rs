@@ -100,15 +100,6 @@ enum Command {
     /// Probe the installed loopback package and check responses (device).
     #[command(name = "loopback", display_order = 50)]
     Probe(DeviceArgs),
-    /// Send package app-data bytes (alias: `device message app-data`).
-    #[command(display_order = 60)]
-    CustomAppData(CustomAppDataArgs),
-    /// Read raw custom-config bytes (alias: `device config custom read`).
-    #[command(display_order = 61)]
-    CustomConfig(CustomConfigArgs),
-    /// Read odometer and uptime (alias: `device firmware values`).
-    #[command(display_order = 62)]
-    FirmwareValues(DeviceArgs),
     /// Stream read-only IMU and setup samples to a new CSV (device).
     #[command(display_order = 42)]
     MotionLog {
@@ -119,15 +110,6 @@ enum Command {
         #[arg(long, default_value = "100")]
         samples: NonZeroU16,
     },
-    /// Read or update firmware IMU gains (alias: `device config imu`).
-    #[command(display_order = 63)]
-    FirmwareImu(FirmwareImuArgs),
-    /// Read LispBM runtime statistics (alias: `device firmware lisp-stats`).
-    #[command(display_order = 64)]
-    LispStats(DeviceArgs),
-    /// Read and verify QML App UI bytes (alias: `device qml read`).
-    #[command(name = "qml-read", display_order = 65)]
-    QmlRead(QmlReadArgs),
     /// Probe the installed control-loop package for timing (device).
     #[command(name = "control-loop", display_order = 52)]
     ControlLoopProbe(DeviceArgs),
@@ -638,7 +620,7 @@ where
     match Cli::try_parse_from(args.iter()) {
         Ok(cli) => run_command(cli.command),
         Err(error) if error.kind() == clap::error::ErrorKind::InvalidSubcommand => {
-            let Some(name) = legacy_dispatch_name(&args) else {
+            let Some(name) = companion_dispatch_name(&args) else {
                 return print_clap_error(error);
             };
             let forwarded_args = args
@@ -647,7 +629,7 @@ where
                 .skip(1)
                 .cloned()
                 .collect::<Vec<_>>();
-            extensions::run_legacy(name, &forwarded_args)
+            extensions::run(name, &forwarded_args)
         }
         Err(error) => print_clap_error(error),
     }
@@ -708,14 +690,11 @@ fn run_command(command: Command) -> ExitCode {
         Command::PackagePack(command) => packages::run_package_pack(&command),
         Command::AudioBeep(command) => probes::run_audio_beep(command),
         Command::Probe(command) => probes::run_probe(command),
-        Command::CustomAppData(command) => probes::run_custom_app_data(command),
-        Command::CustomConfig(command) => probes::run_custom_config(command),
-        Command::FirmwareValues(command) => probes::run_firmware_values(command),
         Command::MotionLog {
             device,
             output,
             samples,
-        } => match device.try_into_loopback_target() {
+        } => match device.try_into_target() {
             Err(error) => {
                 eprintln!("Motion capture failed: {error}");
                 ExitCode::FAILURE
@@ -731,9 +710,6 @@ fn run_command(command: Command) -> ExitCode {
                 }
             },
         },
-        Command::FirmwareImu(command) => probes::run_firmware_imu(command),
-        Command::LispStats(command) => probes::run_lisp_stats(command),
-        Command::QmlRead(command) => qml::run_qml_read(&command),
         Command::ControlLoopProbe(command) => probes::run_control_loop_probe(command),
         Command::ControlLoopDeploy(command) => packages::run_control_loop_deploy(command),
         Command::Device(command) => match command.command {
@@ -754,7 +730,7 @@ fn run_command(command: Command) -> ExitCode {
                 DeviceMessageCommand::AppData(args) => probes::run_custom_app_data(args),
                 DeviceMessageCommand::Raw(args) => probes::run_raw_message(args),
             },
-            DeviceCommand::Monitor(args) => match args.device.try_into_loopback_target() {
+            DeviceCommand::Monitor(args) => match args.device.try_into_target() {
                 Err(error) => {
                     eprintln!("Device monitor failed: {error}");
                     ExitCode::FAILURE
@@ -829,7 +805,7 @@ fn first_subcommand_token(args: &[std::ffi::OsString]) -> Option<&std::ffi::OsSt
         .map(std::ffi::OsString::as_os_str)
 }
 
-fn legacy_dispatch_name(args: &[std::ffi::OsString]) -> Option<&std::ffi::OsStr> {
+fn companion_dispatch_name(args: &[std::ffi::OsString]) -> Option<&std::ffi::OsStr> {
     let name = first_subcommand_token(args)?;
     let mut command = <Cli as clap::CommandFactory>::command();
     command.build();

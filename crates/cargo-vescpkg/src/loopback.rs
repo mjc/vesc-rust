@@ -3,7 +3,7 @@ use std::fmt;
 use vesc_protocol::WireCommand;
 use vesc_protocol::ble_loopback::LoopbackError;
 
-pub use vescpkg_client::LoopbackTarget;
+use vescpkg_client::DeviceTarget;
 
 /// Errors returned by loopback transports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,20 +35,20 @@ impl std::error::Error for LoopbackTransportError {
 /// Successful loopback run summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopbackReport {
-    target: LoopbackTarget,
+    target: DeviceTarget,
     commands: Vec<WireCommand>,
 }
 
 impl LoopbackReport {
     /// Creates a loopback report from the selected target and observed commands.
     #[must_use]
-    pub fn new(target: LoopbackTarget, commands: Vec<WireCommand>) -> Self {
+    pub fn new(target: DeviceTarget, commands: Vec<WireCommand>) -> Self {
         Self { target, commands }
     }
 
     /// Returns the target used by the loopback run.
     #[must_use]
-    pub fn target(&self) -> &LoopbackTarget {
+    pub fn target(&self) -> &DeviceTarget {
         &self.target
     }
 

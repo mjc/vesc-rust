@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::error::{VescClientError, VescClientFailure};
 use crate::serial;
-use crate::target::LoopbackTarget;
+use crate::target::DeviceTarget;
 
 pub(crate) const VESC_BLE_UART_SERVICE_UUID: Uuid =
     Uuid::from_u128(0x6e40_0001_b5a3_f393_e0a9_e50e_24dc_ca9e);
@@ -182,7 +182,7 @@ pub(crate) fn vesc_tool_scan_filter() -> ScanFilter {
 
 pub(crate) async fn find_matching_peripheral(
     adapter: &Adapter,
-    target: &LoopbackTarget,
+    target: &DeviceTarget,
     expected_peripheral_id: Option<&PeripheralId>,
 ) -> Result<Peripheral, DiscoveryError> {
     loop {
@@ -210,7 +210,7 @@ pub(crate) async fn find_matching_peripheral(
 }
 
 pub(crate) fn peripheral_matches_candidate(
-    target: &LoopbackTarget,
+    target: &DeviceTarget,
     peripheral_id_matches: Option<bool>,
     address: Option<&str>,
     local_name: Option<&str>,
@@ -223,7 +223,7 @@ pub(crate) fn peripheral_matches_candidate(
 }
 
 pub(crate) fn target_matches_properties(
-    target: &LoopbackTarget,
+    target: &DeviceTarget,
     address: Option<&str>,
     local_name: Option<&str>,
     services: &[Uuid],
@@ -253,7 +253,7 @@ mod tests {
         DiscoveredDevice, DiscoveryTransport, VESC_BLE_UART_SERVICE_UUID, ble_candidate,
         peripheral_matches_candidate, target_matches_properties, vesc_tool_scan_filter,
     };
-    use crate::target::LoopbackTarget;
+    use crate::target::{BleSelector, DeviceTarget};
 
     #[test]
     fn target_matching_covers_scan_filter_and_selectors() {
@@ -263,7 +263,7 @@ mod tests {
         );
 
         let service_uuid = VESC_BLE_UART_SERVICE_UUID;
-        let named = LoopbackTarget::named("Floatwheel PintV");
+        let named = DeviceTarget::Ble(BleSelector::Name("Floatwheel PintV".to_owned()));
         assert!(target_matches_properties(
             &named,
             Some("AA:BB:CC:DD:EE:FF"),
@@ -277,7 +277,7 @@ mod tests {
             &[service_uuid]
         ));
 
-        let addressed = LoopbackTarget::addressed("AA:BB:CC:DD:EE:FF");
+        let addressed = DeviceTarget::Ble(BleSelector::Address("AA:BB:CC:DD:EE:FF".to_owned()));
         assert!(target_matches_properties(
             &addressed,
             Some("aa:bb:cc:dd:ee:ff"),
@@ -285,26 +285,28 @@ mod tests {
             &[]
         ));
         assert!(!target_matches_properties(
-            &LoopbackTarget::addressed("AA:BB"),
+            &DeviceTarget::Ble(BleSelector::Address("AA:BB".to_owned())),
             Some("CC:DD:EE:FF:00:11"),
             Some("vesc-loopback-test"),
             &[service_uuid]
         ));
         assert!(!target_matches_properties(
-            &LoopbackTarget::addressed("AA:BB"),
+            &DeviceTarget::Ble(BleSelector::Address("AA:BB".to_owned())),
             Some("CC:DD:EE:FF:00:11"),
             Some("vesc-loopback-service"),
             &[service_uuid]
         ));
         assert!(!target_matches_properties(
-            &LoopbackTarget::named("PintV"),
+            &DeviceTarget::Ble(BleSelector::Name("PintV".to_owned())),
             Some("AA:BB:CC:DD:EE:FF"),
             Some("vesc-loopback-service"),
             &[service_uuid]
         ));
 
-        let named_and_addressed =
-            LoopbackTarget::named_and_addressed("VESC BLE UART", "AA:BB:CC:DD:EE:FF");
+        let named_and_addressed = DeviceTarget::Ble(BleSelector::NameAndAddress {
+            name: "VESC BLE UART".to_owned(),
+            address: "AA:BB:CC:DD:EE:FF".to_owned(),
+        });
         assert!(target_matches_properties(
             &named_and_addressed,
             Some("aa:bb:cc:dd:ee:ff"),
@@ -324,7 +326,7 @@ mod tests {
             &[service_uuid]
         ));
 
-        let default_target = LoopbackTarget::default();
+        let default_target = DeviceTarget::Auto;
         assert!(target_matches_properties(
             &default_target,
             Some("AA:BB:CC:DD:EE:FF"),

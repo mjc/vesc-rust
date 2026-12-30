@@ -20,7 +20,7 @@ impl GeneratedFile {
         Self {
             relative_path: path.into(),
             contents: contents.into(),
-            sha256: manifest::sha256_hex(contents.as_bytes()),
+            sha256: cargo_vescpkg::package::sha256_hex(contents.as_bytes()),
         }
     }
 }

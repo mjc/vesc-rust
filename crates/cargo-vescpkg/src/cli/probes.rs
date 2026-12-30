@@ -124,7 +124,7 @@ fn write_custom_config_export(path: &Path, config: &[u8]) -> io::Result<()> {
 }
 
 pub(super) fn run_lisp_stats(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_loopback_target() {
+    let target = match command.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("lisp stats failed: {error}");
@@ -185,7 +185,7 @@ pub(super) fn run_firmware_identity(command: DeviceArgs) -> ExitCode {
 }
 
 pub(super) fn run_firmware_values(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_loopback_target() {
+    let target = match command.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("firmware values failed: {error}");
@@ -226,7 +226,7 @@ pub(super) fn run_firmware_imu(command: FirmwareImuArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("firmware IMU target failed: {error}");
@@ -260,7 +260,7 @@ const fn firmware_imu_outcome(action: deploy::ImuAction) -> &'static str {
 }
 
 pub(super) fn run_custom_app_data(command: CustomAppDataArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("custom app-data failed: {error}");
@@ -288,7 +288,7 @@ pub(super) fn run_custom_app_data(command: CustomAppDataArgs) -> ExitCode {
 pub(super) fn run_audio_beep(command: DeviceArgs) -> ExitCode {
     use vesc_protocol::audio_smoke::{BeepResponse, BeepStatus, encode_beep_command};
 
-    let target = match command.try_into_loopback_target() {
+    let target = match command.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("audio beep failed: {error}");
@@ -322,7 +322,7 @@ pub(super) fn run_audio_beep(command: DeviceArgs) -> ExitCode {
     }
 }
 
-fn format_target_summary(target: &loopback::LoopbackTarget) -> String {
+fn format_target_summary(target: &vescpkg_client::DeviceTarget) -> String {
     if let Some(port) = target.serial_port_path() {
         format!("port={port}")
     } else if target.is_usb_auto() {
@@ -351,7 +351,7 @@ fn print_loopback_report(report: &loopback::LoopbackReport) {
 }
 
 pub(super) fn run_probe(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_loopback_target() {
+    let target = match command.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("loopback failed: {error}");
@@ -371,7 +371,7 @@ pub(super) fn run_probe(command: DeviceArgs) -> ExitCode {
 }
 
 pub(super) fn run_control_loop_probe(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_loopback_target() {
+    let target = match command.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("control-loop failed: {error}");

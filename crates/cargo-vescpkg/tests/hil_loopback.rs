@@ -11,7 +11,7 @@ fn hil_loopback_sketch() {
     let device = std::env::var("VESC_DEVICE").expect("VESC_DEVICE for HIL control-loop probe");
     let address = std::env::var("VESC_BLE_ADDR").expect("VESC_BLE_ADDR for HIL control-loop probe");
     let report = cargo_vescpkg::deploy::run_control_loop_probe(
-        cargo_vescpkg::loopback::LoopbackTarget::addressed(address),
+        vescpkg_client::DeviceTarget::Ble(vescpkg_client::BleSelector::Address(address)),
         |event| eprintln!("{device}: {event}"),
     )
     .expect("control-loop probe");

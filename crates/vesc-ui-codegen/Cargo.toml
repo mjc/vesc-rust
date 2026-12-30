@@ -9,6 +9,7 @@ description = "Generate Qt Quick controls and wire bindings for VESC packages."
 workspace = true
 
 [dependencies]
+cargo-vescpkg = { path = "../cargo-vescpkg", default-features = false }
 qml-components = { path = "../qml-components" }
 vesc-ui-macros = { path = "../vesc-ui-macros" }
 vesc-ui-schema = { path = "../vesc-ui-schema" }

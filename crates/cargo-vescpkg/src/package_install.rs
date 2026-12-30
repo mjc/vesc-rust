@@ -8,10 +8,10 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-use crate::loopback::LoopbackTarget;
 use crate::package::Package;
 use crate::package_transport::BtlePackageInstallTransport;
 use flate2::read::ZlibDecoder;
+use vescpkg_client::DeviceTarget;
 
 const PACKAGE_ERASE_BYTES: usize = 16;
 const MAX_DECOMPRESSED_QML_BYTES: usize = 2 * 1024 * 1024;
@@ -341,7 +341,7 @@ pub fn read_package_from_path(path: impl AsRef<Path>) -> Result<Package, Package
 /// Returns an error when package decoding, BLE setup, or installation fails.
 pub fn install_over_ble_with_options(
     package_path: impl AsRef<Path>,
-    target: LoopbackTarget,
+    target: DeviceTarget,
     options: PackageInstallOptions,
 ) -> Result<PackageInstallReport, PackageInstallError> {
     let package = read_package_from_path(package_path)?;
@@ -355,7 +355,7 @@ pub fn install_over_ble_with_options(
 
 /// Opens a preflighted BLE session and starts or stops the installed Lisp package.
 pub fn set_lisp_running_over_ble_with_options(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     running: bool,
     plain_progress: bool,
 ) -> Result<(), PackageInstallError> {
@@ -370,7 +370,7 @@ pub fn set_lisp_running_over_ble_with_options(
 ///
 /// Returns an error when BLE setup or package erasure fails.
 pub fn erase_over_ble_with_options(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     no_preflight: bool,
     plain_progress: bool,
 ) -> Result<PackageInstallReport, PackageInstallError> {
@@ -575,7 +575,7 @@ enum OpenMode {
 }
 
 fn with_open_transport<R>(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     open_mode: OpenMode,
     plain_progress: bool,
     run: impl FnOnce(&BtlePackageInstallTransport) -> Result<R, PackageInstallError>,

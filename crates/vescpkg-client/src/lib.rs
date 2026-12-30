@@ -42,7 +42,7 @@ pub use session::{
 };
 #[cfg(feature = "cli")]
 pub use target::DeviceArgs;
-pub use target::{BleSelector, DeviceTarget, LoopbackTarget};
+pub use target::{BleSelector, DeviceTarget};
 pub use uart::{
     PacketDecodeError, PacketDecoder, PacketEncodeError, build_command_packet, crc16, encode_packet,
 };

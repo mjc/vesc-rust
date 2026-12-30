@@ -13,7 +13,7 @@ use super::{
 use crate::{build, deploy, elf_audit, package, package_format, package_install, size_report};
 
 pub(super) fn run_control_loop_deploy(command: DeployArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("control-loop-deploy failed: {error}");
@@ -61,7 +61,7 @@ pub(super) fn run_control_loop_deploy(command: DeployArgs) -> ExitCode {
 pub(super) fn run_deploy(command: DeployArgs) -> ExitCode {
     let compression = command.build.compression;
     let plan = PackageBuildPlan::from_build_args(command.build);
-    let device_target = match command.device.try_into_loopback_target() {
+    let device_target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("deploy failed: {error}");
@@ -578,7 +578,7 @@ pub(super) fn run_package_pack(command: &PackagePackArgs) -> ExitCode {
 }
 
 pub(super) fn run_package_install(command: PackageInstallArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("package install failed: {error}");
@@ -596,7 +596,7 @@ pub(super) fn run_package_install(command: PackageInstallArgs) -> ExitCode {
 
 fn run_package_install_with_target(
     package_path: PathBuf,
-    target: crate::loopback::LoopbackTarget,
+    target: vescpkg_client::DeviceTarget,
     skip_qml: bool,
     compression: crate::package_format::PackageCompression,
     plain_progress: bool,
@@ -619,7 +619,7 @@ fn run_package_install_with_target(
 }
 
 pub(super) fn run_package_run(command: PackageRunArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("package run failed: {error}");
@@ -648,7 +648,7 @@ pub(super) fn run_package_run(command: PackageRunArgs) -> ExitCode {
 
 enum WatchInstallMode {
     BuildOnly,
-    AutoInstall(crate::loopback::LoopbackTarget),
+    AutoInstall(vescpkg_client::DeviceTarget),
 }
 
 pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
@@ -685,7 +685,7 @@ pub(super) fn run_watch(args: WatchArgs) -> ExitCode {
         }
     };
     let install_mode = if auto_install {
-        match device.try_into_loopback_target() {
+        match device.try_into_target() {
             Ok(target) => WatchInstallMode::AutoInstall(target),
             Err(error) => {
                 eprintln!("watch --auto-install requires a valid device target: {error}");
@@ -872,7 +872,7 @@ fn collect_package_inputs(
 }
 
 pub(super) fn run_package_erase(command: PackageEraseArgs) -> ExitCode {
-    let target = match command.device.try_into_loopback_target() {
+    let target = match command.device.try_into_target() {
         Ok(target) => target,
         Err(error) => {
             eprintln!("package erase failed: {error}");

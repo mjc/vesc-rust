@@ -27,9 +27,8 @@ Use `cargo vescpkg extensions` (or `cargo vescpkg extensions --json`) to inspect
 | --- | --- | --- |
 | `cargo vescpkg <ns> <args...>` | Searches `PATH` for `vescpkg-<ns>` | Spawns the active executable with `<args...>`, forwarding stdin, stdout, stderr, and exit status (Unix signals map to `128 + signal`) |
 | `cargo vescpkg --local <ns> <args...>` | Searches the current Cargo workspace via `cargo metadata` for a unique `[[bin]]` named `vescpkg-<ns>` | Builds that workspace binary target and runs it directly without falling back to `PATH`; errors if zero or multiple targets match |
-| `cargo vescpkg <ns>-<subcommand> <args...>` | Legacy dashed forwarding | Forwards legacy `<ns>-<subcommand>` names (for example `keel-status`, `keel-config`, `keel-trace`, `keel-timing`, or `fob-log`) to `vescpkg-<ns> <subcommand> <args...>` |
 
-Prefer the spaced `cargo vescpkg <ns> <subcommand>` form for new scripts and documentation. Both `cargo vescpkg <command>` and direct `cargo-vescpkg <command>` accept `--local` and companion dispatch.
+Both `cargo vescpkg <command>` and direct `cargo-vescpkg <command>` accept `--local` and companion dispatch.
 
 ## Writing a Rust companion with `vescpkg-client`
 
@@ -69,7 +68,7 @@ struct StatusArgs {
 }
 
 fn open(device: DeviceArgs) -> Result<vescpkg_client::VescSession, String> {
-    let target = device.try_into_loopback_target()?;
+    let target = device.try_into_target()?;
     open_vesc_session(&target).map_err(|err| err.to_string())
 }
 ```

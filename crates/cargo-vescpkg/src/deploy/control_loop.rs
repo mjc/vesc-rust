@@ -5,9 +5,9 @@ use vesc_protocol::control_loop::{
     encode_status_command,
 };
 
-use crate::loopback::LoopbackTarget;
 use crate::package_install::PackageInstallError;
 use crate::package_transport::{BtlePackageInstallTransport, VescSession};
+use vescpkg_client::DeviceTarget;
 
 const CONTROL_LOOP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_LOOP_SETPOINT: i16 = 100;
@@ -16,7 +16,7 @@ const CONTROL_LOOP_STATUS_SAMPLES: usize = 4;
 /// Report produced by the no-actuation control-loop probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlLoopProbeReport {
-    target: LoopbackTarget,
+    target: DeviceTarget,
     statuses: Vec<ControlLoopStatus>,
     timing: ControlLoopTimingStats,
     elapsed: Duration,
@@ -25,7 +25,7 @@ pub struct ControlLoopProbeReport {
 impl ControlLoopProbeReport {
     /// Return the target used for the probe.
     #[must_use]
-    pub const fn target(&self) -> &LoopbackTarget {
+    pub const fn target(&self) -> &DeviceTarget {
         &self.target
     }
 
@@ -162,7 +162,7 @@ impl std::error::Error for ControlLoopProbeError {
 ///
 /// Returns an error when BLE cannot be opened or the control-loop package returns an invalid result.
 pub fn run_control_loop_probe(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     mut progress: impl FnMut(String),
 ) -> Result<ControlLoopProbeReport, ControlLoopProbeError> {
     let transport = BtlePackageInstallTransport::new().map_err(ControlLoopProbeError::Transport)?;
@@ -188,7 +188,7 @@ pub fn run_control_loop_probe(
 
 fn run_control_loop_on_session(
     session: &mut VescSession,
-    target: LoopbackTarget,
+    target: DeviceTarget,
     progress: &mut impl FnMut(String),
 ) -> Result<ControlLoopProbeReport, ControlLoopProbeError> {
     progress("step fw-version-preflight: starting".to_owned());

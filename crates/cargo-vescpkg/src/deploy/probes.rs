@@ -5,7 +5,7 @@ use vesc_protocol::WireCommand;
 use vesc_protocol::ble_loopback::LoopbackPacket;
 
 use super::DeployError;
-use crate::loopback::{LoopbackReport, LoopbackTarget, LoopbackTransportError};
+use crate::loopback::{LoopbackReport, LoopbackTransportError};
 use crate::package_install::PackageInstallError;
 use crate::package_transport::{
     BtlePackageInstallTransport, FirmwareImuSettings, FirmwareSetupValues, FirmwareVersion,
@@ -86,7 +86,7 @@ impl std::error::Error for FirmwareImuProbeError {
 ///
 /// Returns an error when BLE cannot be opened or the package does not answer the loopback probe.
 pub fn run_loopback_probe(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     mut progress: impl FnMut(String),
 ) -> Result<LoopbackReport, DeployError> {
     let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
@@ -111,7 +111,7 @@ pub fn run_loopback_probe(
 ///
 /// Returns an error when BLE, firmware preflight, transport, or the package response fails.
 pub fn run_custom_app_data_probe(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     payload: &[u8],
 ) -> Result<CustomAppDataProbeReport, DeployError> {
     let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
@@ -141,7 +141,7 @@ pub fn run_custom_config_probe(
     target: DeviceTarget,
     index: u8,
 ) -> Result<Vec<u8>, VescClientError> {
-    let mut session = open_vesc_session(target)?;
+    let mut session = open_vesc_session(&target)?;
     let result = session.custom_config_bytes(index);
     let disconnect = session.disconnect();
     match (result, disconnect) {
@@ -162,7 +162,7 @@ pub fn run_raw_message_probe(
     expected_reply_command: u8,
     timeout: Duration,
 ) -> Result<Vec<u8>, VescClientError> {
-    let mut session = open_vesc_session(target)?;
+    let mut session = open_vesc_session(&target)?;
     let result = session.raw_command_exchange(command, payload, expected_reply_command, timeout);
     let disconnect = session.disconnect();
     match (result, disconnect) {
@@ -180,7 +180,7 @@ pub fn run_raw_message_probe(
 pub fn run_firmware_identity_probe(
     target: DeviceTarget,
 ) -> Result<FirmwareVersionInfo, VescClientError> {
-    let mut session = open_vesc_session(target)?;
+    let mut session = open_vesc_session(&target)?;
     let result = session.confirm_fw_version();
     let disconnect = session.disconnect();
     match (result, disconnect) {
@@ -217,7 +217,7 @@ impl FirmwareValuesProbeReport {
 ///
 /// Returns an error when BLE, firmware preflight, transport, or decoding fails.
 pub fn run_firmware_values_probe(
-    target: LoopbackTarget,
+    target: DeviceTarget,
 ) -> Result<FirmwareValuesProbeReport, DeployError> {
     let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
     transport.open(target).map_err(DeployError::Transport)?;
@@ -242,7 +242,7 @@ pub fn run_firmware_values_probe(
 /// # Errors
 ///
 /// Returns an error when BLE, firmware preflight, transport, or the Lisp response fails.
-pub fn run_lisp_stats_probe(target: LoopbackTarget) -> Result<LispStats, DeployError> {
+pub fn run_lisp_stats_probe(target: DeviceTarget) -> Result<LispStats, DeployError> {
     let transport = BtlePackageInstallTransport::new().map_err(DeployError::Transport)?;
     transport.open(target).map_err(DeployError::Transport)?;
     let result = transport
@@ -269,7 +269,7 @@ pub enum ImuAction {
 ///
 /// Returns an error when connection, app-config read/update, or post-update verification fails.
 pub fn run_firmware_imu_probe(
-    target: LoopbackTarget,
+    target: DeviceTarget,
     action: ImuAction,
 ) -> Result<FirmwareImuSettings, FirmwareImuProbeError> {
     let transport = BtlePackageInstallTransport::new().map_err(FirmwareImuProbeError::Connect)?;
@@ -340,7 +340,7 @@ impl CustomAppDataProbeReport {
 
 fn run_loopback_on_session(
     session: &mut VescSession,
-    target: LoopbackTarget,
+    target: DeviceTarget,
     progress: &mut impl FnMut(String),
 ) -> Result<LoopbackReport, LoopbackTransportError> {
     progress("step fw-version-preflight: starting".to_owned());

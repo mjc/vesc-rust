@@ -16,7 +16,7 @@ use serialport::{
 use crate::discovery::{DiscoveredDevice, DiscoveryTransport};
 use crate::error::{VescClientError, VescClientFailure};
 use crate::session::{SessionLink, VescSession};
-use crate::target::LoopbackTarget;
+use crate::target::DeviceTarget;
 
 const SERIAL_BAUD_RATE: u32 = 115_200;
 #[cfg(unix)]
@@ -242,7 +242,7 @@ pub(crate) fn enable_nonblocking_serial(fd: std::os::fd::RawFd) -> Result<(), Ve
 }
 
 pub(crate) fn open_serial_port_session(
-    target: &LoopbackTarget,
+    target: &DeviceTarget,
 ) -> Result<VescSession, VescClientError> {
     let port_path = match target.serial_port_path() {
         Some(port) => port.to_owned(),

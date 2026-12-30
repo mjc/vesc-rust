@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use vescpkg_client::{CanNodeId, CanRoute, DeviceArgs, LoopbackTarget, VescClientError};
+use vescpkg_client::{CanNodeId, DeviceArgs, DeviceTarget, VescClientError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub(super) struct DeviceCanArgs {
@@ -48,7 +48,7 @@ pub(super) fn run_device_can(args: DeviceCanArgs) -> ExitCode {
 
 fn execute_can_scan_with(
     args: CanScanArgs,
-    ping: impl FnOnce(&LoopbackTarget) -> Result<Vec<CanNodeId>, VescClientError>,
+    ping: impl FnOnce(&DeviceTarget) -> Result<Vec<CanNodeId>, VescClientError>,
 ) -> Result<String, String> {
     if args.device.can_id.is_some() {
         return Err(
@@ -56,10 +56,7 @@ fn execute_can_scan_with(
         );
     }
     // A saved profile may select a remote node. Discovery always runs on its bridge.
-    let target = args
-        .device
-        .try_into_loopback_target()?
-        .with_can_route(CanRoute::Local);
+    let target = args.device.try_into_target()?.bridge_target().clone();
     let mut nodes = ping(&target).map_err(|error| error.to_string())?;
     nodes.sort_unstable();
     Ok(format_can_scan(&target.progress_label(), &nodes, args.json))

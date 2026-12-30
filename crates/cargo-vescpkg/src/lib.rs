@@ -1,13 +1,17 @@
 //! Command-line tool for building, installing, and debugging Rust VESC packages.
 
+#[cfg(feature = "cli")]
 mod build;
+#[cfg(feature = "cli")]
 mod build_script;
 #[cfg(feature = "cli")]
 mod cli;
 mod digest;
+#[cfg(feature = "cli")]
 mod elf_audit;
 /// Decoded `.vescpkg` archive reader and validation types.
 pub mod package;
+#[cfg(feature = "cli")]
 mod package_format;
 mod package_wire;
 #[cfg(feature = "cli")]

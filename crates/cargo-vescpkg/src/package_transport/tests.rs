@@ -623,15 +623,18 @@ Uploading QML (reconnect): Connected (firmware 6.6, 244-byte BLE chunks)
     );
 
     assert_eq!(
-        crate::loopback::LoopbackTarget::named("VESC BLE UART").progress_label(),
+        vescpkg_client::DeviceTarget::Ble(vescpkg_client::BleSelector::Name(
+            "VESC BLE UART".to_owned()
+        ))
+        .progress_label(),
         "VESC BLE UART"
     );
     assert_eq!(
-        crate::loopback::LoopbackTarget::usb().progress_label(),
+        vescpkg_client::DeviceTarget::Usb.progress_label(),
         "USB VESC"
     );
     assert_eq!(
-        crate::loopback::LoopbackTarget::serial_port("/dev/cu.usbmodem303").progress_label(),
+        vescpkg_client::DeviceTarget::SerialPort("/dev/cu.usbmodem303".to_owned()).progress_label(),
         "/dev/cu.usbmodem303"
     );
 }
@@ -1462,7 +1465,7 @@ fn resumable_upload_does_not_reconnect_on_non_ble_or_device_rejection() {
         }),
     );
     *transport.session.borrow_mut() = Some(serial_session);
-    *transport.target.borrow_mut() = Some(crate::loopback::LoopbackTarget::usb());
+    *transport.target.borrow_mut() = Some(vescpkg_client::DeviceTarget::Usb);
 
     let serial_err = transport
         .upload_code(COMM_LISP_WRITE_CODE, &payload, "Uploading Lisp")
@@ -1486,7 +1489,9 @@ fn resumable_upload_does_not_reconnect_on_non_ble_or_device_rejection() {
 
     // Even with a BLE target remembered, explicit device-rejection errors and missing
     // peripheral identities never reconnect.
-    *transport.target.borrow_mut() = Some(crate::loopback::LoopbackTarget::named("vesc"));
+    *transport.target.borrow_mut() = Some(vescpkg_client::DeviceTarget::Ble(
+        vescpkg_client::BleSelector::Name("vesc".to_owned()),
+    ));
     let rejection_err =
         super::PackageInstallError::Device("device rejected the package write".to_owned());
     assert!(!transport.can_reconnect_after_upload_failure(&rejection_err));

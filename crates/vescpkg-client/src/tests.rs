@@ -281,7 +281,9 @@ fn reusable_host_session_routes_typed_replies_and_rejects_bad_ack_and_config_ind
         .expect_err("negative Lisp ACK must fail");
     assert_eq!(rejected.step(), VescClientFailure::ProtocolDecode);
     assert_eq!(
-        session.app_data_exchange(&[0xaa]).expect("app-data reply"),
+        session
+            .app_data_exchange_with_timeout(&[0xaa], Duration::from_secs(8))
+            .expect("app-data reply"),
         [0x12, 0x34]
     );
     session.disconnect().expect("close serial session");
@@ -347,7 +349,9 @@ fn in_memory_serial_session_firmware_identity_confirm_and_app_data_round_trip() 
         vec![0xc9, 0xaa, 1, 2]
     );
     assert_eq!(
-        session.app_data_exchange(&[1, 2]).expect("app data"),
+        session
+            .app_data_exchange_with_timeout(&[1, 2], Duration::from_secs(8))
+            .expect("app data"),
         vec![0xde, 0xad, 1, 2]
     );
     session.disconnect().expect("close session");
@@ -379,7 +383,12 @@ fn forwarded_session_routes_commands_and_decodes_unwrapped_replies() {
             .expect("raw reply"),
         [201, 3]
     );
-    assert_eq!(session.app_data_exchange(&[4]).expect("app data"), [5, 6]);
+    assert_eq!(
+        session
+            .app_data_exchange_with_timeout(&[4], Duration::from_secs(8))
+            .expect("app data"),
+        [5, 6]
+    );
     session.set_can_route(CanRoute::Local);
     assert!(session.cached_firmware_version().is_none());
     session.lisp_set_running(false).expect("local ACK");
@@ -743,7 +752,7 @@ fn serial_disconnect_and_write_failure_abort_and_mark_session_unusable() {
         Box::new(ChannelWriter { tx: host_to_dev_tx }),
     );
     let eof_err = eof_session
-        .app_data_exchange(&[1, 2])
+        .app_data_exchange_with_timeout(&[1, 2], Duration::from_secs(8))
         .expect_err("EOF disconnect must fail");
     assert_eq!(eof_err.step(), VescClientFailure::Disconnect);
     assert!(eof_session.is_unusable());

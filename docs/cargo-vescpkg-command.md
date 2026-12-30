@@ -111,9 +111,6 @@ This table is checked against the live Clap subcommand list by a unit test.
 | `loopback` | read-only, package-specific | Probe the installed loopback package and validate its response sequence |
 | `device message app-data` | package-specific | Send package-defined decimal bytes to the installed package app-data handler; payload meaning and side effects depend on that package |
 | `device message raw` | raw firmware protocol | Send one explicit VESC command with decimal payload bytes and wait for a selected reply command; effects depend on firmware and are never retried |
-| `custom-app-data` | compatibility alias | Same installed-package app-data exchange as `device message app-data` |
-| `custom-config` | compatibility alias | Same raw custom-config read as `device config custom read`, retaining its existing flags |
-| `firmware-values` | compatibility alias | Same odometer and uptime read as `device firmware values`, retaining its existing flags |
 | `motion-log` | read-only | Record paired firmware IMU and setup replies in a new CSV file |
 | `device` | device operations | Group generic CAN, firmware, config, message, monitor, profile, and QML operations; `device firmware` reads identity, setup values, and Lisp stats, with CAN scan, config, package-message, read-only monitor streaming, saved profile, and QML commands in their own namespaces |
 | `device can scan` | read-only | Query the directly connected bridge controller with `COMM_PING_CAN` (opcode `62`) and report responding CAN node IDs (`--json` for structured output); rejects `--can-id` |
@@ -135,9 +132,6 @@ This table is checked against the live Clap subcommand list by a unit test.
 | `device config imu` | read-only or firmware-config-mutating | Read IMU gains, update them in RAM, or request storage of the firmware app config |
 | `device config custom read` | read-only | Fetch indexed raw custom-config bytes; print hex or atomically export the exact response bytes |
 | `device qml read` | read-only | Read QML app metadata and bytes, verify decompression, and optionally dump or compare the UI |
-| `firmware-imu` | compatibility alias | Same firmware IMU config operation in the existing flat command form |
-| `lisp-stats` | compatibility alias | Same runtime-statistics query as `device firmware lisp-stats`, retaining its existing flags |
-| `qml-read` | compatibility alias | Same QML inspection operation as `device qml read`, retaining its existing flags |
 | `control-loop` | read-only, package-specific | Probe the no-actuation control-loop package and report progress/timing |
 | `control-loop-deploy` | package-mutating | Build and install a package, then run the control-loop probe |
 | `package-install` | package-mutating | Decode, validate, and install an existing `.vescpkg` file |
@@ -148,13 +142,9 @@ This table is checked against the live Clap subcommand list by a unit test.
 `extensions` lists companion executables named `vescpkg-<namespace>` on
 `PATH`; pass `--json` for machine-readable output. An unknown single-word
 namespace runs the matching executable with the remaining arguments. For
-example, `cargo vescpkg sample --help` runs `vescpkg-sample --help`.
-
-For compatibility with older command names, an unknown `<namespace>-<subcmd>`
-command runs `vescpkg-<namespace> <subcmd> ...`. For example,
-`cargo vescpkg sample-deploy --device board` runs
-`vescpkg-sample deploy --device board`. If the companion is missing, the error
-names the executable and explains that it must be installed or added to `PATH`.
+example, `cargo vescpkg sample --help` runs `vescpkg-sample --help`. If the
+companion is missing, the error names the executable and explains that it must
+be installed or added to `PATH`.
 
 Use `cargo vescpkg --local <namespace> <args...>` (also accepted after the
 `vescpkg` shim) to build and run the workspace binary target named
@@ -265,33 +255,25 @@ cargo vescpkg scan --probe-firmware --format json
 ```
 
 ```console
-cargo vescpkg custom-config --device "Floatwheel PintV"
-cargo vescpkg custom-config --index 2 --output config-2.bin --device "Floatwheel PintV"
-cargo vescpkg firmware-values --device "Floatwheel PintV"
 cargo vescpkg device firmware identity --device "Floatwheel PintV"
 cargo vescpkg device firmware values --device "Floatwheel PintV"
 cargo vescpkg motion-log --device "Floatwheel PintV" --samples 100 --output motion.csv
-cargo vescpkg firmware-imu --device "Floatwheel PintV"
-cargo vescpkg lisp-stats --device "Floatwheel PintV"
+cargo vescpkg device config imu --device "Floatwheel PintV"
 cargo vescpkg device firmware lisp-stats --device "Floatwheel PintV"
+cargo vescpkg device config custom read --device "Floatwheel PintV"
 cargo vescpkg device config custom read --index 2 --output config-2.bin --device "Floatwheel PintV"
 archive=$(cargo vescpkg build -p float-out-boy)
 cargo vescpkg device qml read --vescpkg "$archive" --device "Floatwheel PintV"
-cargo vescpkg qml-read --vescpkg "$archive" --device "Floatwheel PintV"
 ```
 
 `device firmware identity` reads firmware identity from the selected device.
 `scan --probe-firmware` remains available to enrich discovery results for every
-discovered device. `firmware-values` and `lisp-stats` remain compatibility
-aliases for the grouped setup-values and Lisp stats commands.
+discovered device.
 
-`device qml read` groups the existing read-only QML inspection under the device
-command. `qml-read` remains a compatibility alias with the same flags and
-behavior.
+`device qml read` performs read-only QML inspection under the device command.
 
 `device config custom read` reads the firmware response for the selected index.
-The existing `custom-config` command remains a compatibility alias. Without
-`--output`, it prints the bytes in hex; `-o, --output <PATH>` writes the
+Without `--output`, it prints the bytes in hex; `-o, --output <PATH>` writes the
 response bytes unchanged and atomically replaces an existing destination.
 Replacement applies to the destination path itself, so a symbolic link there
 is replaced rather than writing through to its target. The command only reads
@@ -335,18 +317,15 @@ ID and command byte expected by the installed package:
 
 ```console
 cargo vescpkg device message app-data 101,0,2,0 --device "Floatwheel PintV"
-cargo vescpkg custom-app-data 101,0,2,0 --device "Floatwheel PintV"
 ```
-
-`custom-app-data` remains a compatibility alias with the same payload format.
 
 The example above is a read-only Float Out Boy info query. Other payloads can
 change runtime tuning, persist configuration, control lights, or request motor
 behavior.
 
-> **Warning:** `device message app-data` (also available as `custom-app-data`)
-> is package-specific and may mutate controller state. Inspect the installed
-> package protocol before sending a payload.
+> **Warning:** `device message app-data` is package-specific and may mutate
+> controller state. Inspect the installed package protocol before sending a
+> payload.
 
 Float Out Boy deliberately sends no app-data response for several successful
 mutation commands, including runtime tune and config save/restore. This generic
@@ -380,7 +359,6 @@ configuration with:
 
 ```console
 cargo vescpkg device config imu --set-live 0.2 0.0 0.1 --device "Floatwheel PintV"
-cargo vescpkg firmware-imu --set-live 0.2 0.0 0.1 --device "Floatwheel PintV"
 ```
 
 > **Warning:** `--set-live` changes the controller's live firmware IMU
@@ -390,7 +368,6 @@ Persist the same change with:
 
 ```console
 cargo vescpkg device config imu --set-live 0.2 0.0 0.1 --store --device "Floatwheel PintV"
-cargo vescpkg firmware-imu --set-live 0.2 0.0 0.1 --store --device "Floatwheel PintV"
 ```
 
 > **Warning:** `--store` writes the firmware application configuration. Back up
