@@ -94,14 +94,16 @@ pub const fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
     let region = div_by_43(hue);
     let remainder = hue.wrapping_sub(region.wrapping_mul(43));
     let ramp = remainder.wrapping_mul(6);
-    let mid = vesc_math::scale_u8(
-        val,
-        if region & 1 == 0 {
-            ramp
-        } else {
-            u8::MAX.wrapping_sub(ramp)
-        },
-    );
+    let pos = if region & 1 == 0 {
+        ramp
+    } else {
+        u8::MAX.wrapping_sub(ramp)
+    };
+    let mid = if val == u8::MAX {
+        pos
+    } else {
+        vesc_math::scale_u8(val, pos)
+    };
     match region {
         0 => [val, mid, 0],
         1 => [mid, val, 0],

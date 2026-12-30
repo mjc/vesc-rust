@@ -278,9 +278,7 @@ impl Stm32F4CircularDmaPwm {
             self.initialize_timer(timer_period);
             // Connect the pad only after DMA is stopped and the timer is reset.
             set_pad_mode(&mut pad, active_pad_mode);
-            modify(register(config.timer, TIM_DIER), |value| {
-                value | config.timer_dma_source
-            });
+            self.set_timer_dma(true);
         }
         true
     }
@@ -302,9 +300,7 @@ impl Stm32F4CircularDmaPwm {
         // owned timer and DMA1 registers.
         unsafe {
             Self::enable_dma1_clock();
-            modify(register(config.timer, TIM_DIER), |value| {
-                value & !config.timer_dma_source
-            });
+            self.set_timer_dma(false);
             if !self.disable_dma_stream() {
                 return false;
             }
@@ -332,15 +328,12 @@ impl Stm32F4CircularDmaPwm {
         let Some(word_count) = dma_transfer_word_count(words.len()) else {
             return false;
         };
-        let config = self.0;
         // SAFETY: the public `restart` contract guarantees a quiesced, valid,
         // exclusively owned DMA1/timer pair and a stable `words` buffer.
         unsafe {
             Self::enable_dma1_clock();
             self.arm_dma_stream(buffer_address, word_count);
-            modify(register(config.timer, TIM_DIER), |value| {
-                value | config.timer_dma_source
-            });
+            self.set_timer_dma(true);
         }
         true
     }
@@ -378,20 +371,34 @@ impl Stm32F4CircularDmaPwm {
     #[cfg(target_arch = "arm")]
     #[must_use]
     pub unsafe fn teardown(&mut self, inactive_pad_mode: u32) -> bool {
-        let config = self.0;
         // SAFETY: the public `teardown` contract guarantees valid, exclusively
         // owned GPIO, timer, RCC, and DMA1 registers for the live stream.
         unsafe {
             Self::enable_dma1_clock();
-            modify(register(config.timer, TIM_DIER), |value| {
-                value & !config.timer_dma_source
-            });
+            self.set_timer_dma(false);
             let stopped = self.disable_dma_stream();
             self.reset_timer();
             if let Some(mut pad) = self.pad() {
                 set_pad_mode(&mut pad, inactive_pad_mode);
             }
             stopped
+        }
+    }
+
+    /// Enable or disable this timer channel's DMA request bit in `TIMx_DIER`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must exclusively own this timer's registers.
+    #[cfg(target_arch = "arm")]
+    #[inline]
+    unsafe fn set_timer_dma(&self, enable: bool) {
+        let mask = self.0.timer_dma_source;
+        // SAFETY: caller guarantees exclusive ownership of `self.0.timer`.
+        unsafe {
+            modify(register(self.0.timer, TIM_DIER), |value| {
+                if enable { value | mask } else { value & !mask }
+            });
         }
     }
 
@@ -402,6 +409,7 @@ impl Stm32F4CircularDmaPwm {
     /// Must execute on STM32F4 hardware where `RCC_AHB1ENR` and its bit-band
     /// alias are mapped.
     #[cfg(target_arch = "arm")]
+    #[inline]
     unsafe fn enable_dma1_clock() {
         const DMA1_EN_ALIAS: usize = PERIPHERAL_BITBAND_ALIAS_BASE
             + ((RCC_AHB1ENR - PERIPHERAL_BITBAND_BASE) * 32)

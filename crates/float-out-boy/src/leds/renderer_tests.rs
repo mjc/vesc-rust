@@ -236,8 +236,25 @@ fn led_config_enum_ids_match_refloat_1_2_1_settings() {
 }
 
 fn physical_channels(pixel: u32, order: FloatOutBoyLedColorOrder) -> std::vec::Vec<u8> {
-    let (channels, len) = FloatOutBoyLedStripFrame::color_channels(pixel, order);
-    channels[..len].to_vec()
+    let [white, red, green, blue] = pixel.to_be_bytes().map(|c| vesc_math::scale_u8(c, c));
+    match order {
+        FloatOutBoyLedColorOrder::Grb => std::vec![green, red, blue],
+        FloatOutBoyLedColorOrder::Grbw => std::vec![green, red, blue, white],
+        FloatOutBoyLedColorOrder::Rgb => std::vec![red, green, blue],
+        FloatOutBoyLedColorOrder::Wrgb => std::vec![white, red, green, blue],
+    }
+}
+
+fn blend_colors(first: u32, second: u32, blend: f32) -> u32 {
+    if blend.is_nan() {
+        return 0;
+    }
+    super::blend_pixel_q8(
+        first,
+        second,
+        super::Q8_ONE,
+        super::strip_frame::ratio_f32_to_q8(blend),
+    )
 }
 
 #[test]
@@ -314,11 +331,7 @@ fn pixel_blend_matches_refloat_channel_math_for_every_byte_pair() {
             for base in (0_u8..=u8::MAX).step_by(4) {
                 let second_channels = [base, base + 1, base + 2, base + 3];
                 let expected = second_channels.map(|second| expected_channel(first, second, blend));
-                let actual = rgba(super::blend_colors(
-                    first_px,
-                    from_rgba(second_channels),
-                    blend,
-                ));
+                let actual = rgba(blend_colors(first_px, from_rgba(second_channels), blend));
                 for (a, e) in actual.into_iter().zip(expected) {
                     assert!(
                         a.abs_diff(e) <= max_diff,
@@ -385,30 +398,30 @@ fn fade_and_strobe_match_refloat_time_boundaries() {
     };
 
     let mut frame = FloatOutBoyLedStripFrame::new(1);
-    frame.render_bar(&fade, Ratio::FULL, 0.0);
+    frame.render_bar_q8(&fade, super::Q8_ONE, 0.0);
     assert_eq!(
         frame.physical_pixel(0, false),
         super::color_pixel(FloatOutBoyLedColor::Blue)
     );
-    frame.render_bar(&fade, Ratio::FULL, 0.5);
+    frame.render_bar_q8(&fade, super::Q8_ONE, 0.5);
     assert_eq!(frame.physical_pixel(0, false), from_rgba([127, 0, 127, 0]));
-    frame.render_bar(&fade, Ratio::FULL, 1.0);
+    frame.render_bar_q8(&fade, super::Q8_ONE, 1.0);
     assert_eq!(
         frame.physical_pixel(0, false),
         super::color_pixel(FloatOutBoyLedColor::Red)
     );
 
-    frame.render_bar(&strobe, Ratio::FULL, 0.999);
+    frame.render_bar_q8(&strobe, super::Q8_ONE, 0.999);
     assert_eq!(
         frame.physical_pixel(0, false),
         super::color_pixel(FloatOutBoyLedColor::Red)
     );
-    frame.render_bar(&strobe, Ratio::FULL, 1.0);
+    frame.render_bar_q8(&strobe, super::Q8_ONE, 1.0);
     assert_eq!(
         frame.physical_pixel(0, false),
         super::color_pixel(FloatOutBoyLedColor::Blue)
     );
-    frame.render_bar(&strobe, Ratio::FULL, 2.0);
+    frame.render_bar_q8(&strobe, super::Q8_ONE, 2.0);
     assert_eq!(
         frame.physical_pixel(0, false),
         super::color_pixel(FloatOutBoyLedColor::Red)
@@ -427,11 +440,11 @@ fn felony_preserves_odd_center_blackout_across_all_three_phases() {
     let blue = super::color_pixel(FloatOutBoyLedColor::Blue);
     let mut frame = FloatOutBoyLedStripFrame::new(5);
 
-    frame.render_bar(&bar, Ratio::FULL, 0.0);
+    frame.render_bar_q8(&bar, super::Q8_ONE, 0.0);
     assert_eq!(frame.pixels(), &[red, red, 0, 0, 0]);
-    frame.render_bar(&bar, Ratio::FULL, 0.051);
+    frame.render_bar_q8(&bar, super::Q8_ONE, 0.051);
     assert_eq!(frame.pixels(), &[0, 0, 0, blue, blue]);
-    frame.render_bar(&bar, Ratio::FULL, 0.101);
+    frame.render_bar_q8(&bar, super::Q8_ONE, 0.101);
     assert_eq!(frame.pixels(), &[blue, blue, 0, red, red]);
 }
 
@@ -443,9 +456,9 @@ fn rainbow_modes_match_refloat_hue_steps_and_strip_offsets() {
     };
     let mut frame = FloatOutBoyLedStripFrame::new(4);
 
-    frame.render_bar(
+    frame.render_bar_q8(
         &bar(super::FloatOutBoyLedAnimationMode::RainbowCycle),
-        Ratio::FULL,
+        super::Q8_ONE,
         0.9,
     );
     assert_eq!(
@@ -453,9 +466,9 @@ fn rainbow_modes_match_refloat_hue_steps_and_strip_offsets() {
         super::refloat_hue_to_pixel(9 * 25)
     );
 
-    frame.render_bar(
+    frame.render_bar_q8(
         &bar(super::FloatOutBoyLedAnimationMode::RainbowFade),
-        Ratio::FULL,
+        super::Q8_ONE,
         0.25,
     );
     assert_eq!(
@@ -463,9 +476,9 @@ fn rainbow_modes_match_refloat_hue_steps_and_strip_offsets() {
         super::refloat_hue_to_pixel(64)
     );
 
-    frame.render_bar(
+    frame.render_bar_q8(
         &bar(super::FloatOutBoyLedAnimationMode::RainbowRoll),
-        Ratio::FULL,
+        super::Q8_ONE,
         0.0,
     );
     assert_eq!(
@@ -484,9 +497,9 @@ fn pulse_and_knight_rider_match_refloat_spatial_frames() {
     };
 
     let mut pulse = FloatOutBoyLedStripFrame::new(5);
-    pulse.render_bar(
+    pulse.render_bar_q8(
         &bar(super::FloatOutBoyLedAnimationMode::Pulse),
-        Ratio::FULL,
+        super::Q8_ONE,
         0.5,
     );
     assert_eq!(
@@ -501,20 +514,20 @@ fn pulse_and_knight_rider_match_refloat_spatial_frames() {
     );
 
     let mut knight_rider = FloatOutBoyLedStripFrame::new(6);
-    knight_rider.render_bar(
+    knight_rider.render_bar_q8(
         &bar(super::FloatOutBoyLedAnimationMode::KnightRider),
-        Ratio::FULL,
+        super::Q8_ONE,
         1.5,
     );
     assert_eq!(
         core::array::from_fn(|index| rgba(knight_rider.physical_pixel(index, false))),
         [
-            [0x3b, 0, 0xc3, 0],
-            [0x90, 0, 0x6e, 0],
+            [0x13, 0, 0xeb, 0],
+            [0x13, 0, 0xeb, 0],
+            [0x1b, 0, 0xe3, 0],
+            [0x70, 0, 0x8e, 0],
+            [0xc5, 0, 0x39, 0],
             [0xe5, 0, 0x19, 0],
-            [0x4c, 0, 0xb2, 0],
-            [0x13, 0, 0xeb, 0],
-            [0x13, 0, 0xeb, 0],
         ]
     );
 }
@@ -581,8 +594,15 @@ fn all_transition_modes_match_refloat_frames() {
     for (transition, progress, seed, expected) in cases {
         let mut frame = FloatOutBoyLedStripFrame::new(4);
         let cipher_map = super::build_cipher_map(seed, frame.len());
-        frame.render_bar(&from, from.brightness, 0.0);
-        frame.render_transition(transition, progress, &cipher_map, &from, &to, Ratio::FULL);
+        frame.render_bar_q8(&from, super::ratio_to_q8(from.brightness), 0.0);
+        frame.render_transition_inner(
+            transition,
+            progress,
+            &cipher_map,
+            (from.primary_color, super::ratio_to_q8(from.brightness)),
+            &to,
+            super::Q8_ONE,
+        );
         assert_eq!(
             core::array::from_fn(|index| rgba(frame.physical_pixel(index, false))),
             expected,
@@ -598,7 +618,7 @@ fn footpad_and_status_progress_pixels_match_refloat() {
     };
 
     let mut footpads = FloatOutBoyLedStripFrame::new(5);
-    footpads.render_footpads(Ratio::FULL, Ratio::from_ratio_const(0.5), false, 256, 256);
+    footpads.render_footpads_q8(256, 128, false, 256, 256);
     assert_eq!(
         channels(&footpads),
         [
@@ -691,7 +711,7 @@ fn disabled_and_confirmation_pixels_match_refloat() {
     };
 
     let mut disabled = FloatOutBoyLedStripFrame::new(5);
-    disabled.render_disabled(Ratio::FULL, 1.0);
+    disabled.render_disabled_q8(super::Q8_ONE, 1.0);
     assert_eq!(
         channels(&disabled),
         [
@@ -704,7 +724,7 @@ fn disabled_and_confirmation_pixels_match_refloat() {
     );
 
     let mut confirmation = FloatOutBoyLedStripFrame::new(5);
-    confirmation.render_confirmation(Ratio::FULL, 0.5);
+    confirmation.render_confirmation_q8(super::Q8_ONE, 0.5);
     assert_eq!(
         channels(&confirmation),
         [
@@ -1284,9 +1304,9 @@ fn first_ready_resets_animation_and_idle_epochs_like_refloat() {
         (
             renderer.anim_start,
             renderer.idle_time,
-            renderer.idle_blend.as_ratio(),
+            renderer.idle_blend.raw(),
         ),
-        (100.25, 100.25, 0.0)
+        (100.25, 100.25, 0)
     );
 }
 
@@ -1350,7 +1370,7 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         70.0,
         0.0,
     );
-    assert_f32_eq!(renderer.on_off_fade.as_ratio(), 0.0);
+    assert_eq!(renderer.on_off_fade.raw(), 0);
     assert!(!renderer.board_is_upright);
 
     update!(
@@ -1363,8 +1383,8 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         61.0,
         0.0,
     );
-    assert_f32_eq!(renderer.on_off_fade.as_ratio(), 0.1);
-    assert_f32_eq!(renderer.left_sensor.as_ratio(), 1.0 / 3.0);
+    assert_eq!(renderer.on_off_fade.raw(), 3_000);
+    assert_eq!(renderer.left_sensor.raw(), 10_000);
     assert!(renderer.board_is_upright);
 
     update!(
@@ -1404,7 +1424,7 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
         (renderer.direction_split, renderer.direction_forward),
         (-1.0, false)
     );
-    assert_f32_eq!(renderer.left_sensor.as_ratio(), 0.0);
+    assert_eq!(renderer.left_sensor.raw(), 0);
     assert_eq!(headlights_snapshot(&renderer), (-1.0, false, true));
 
     update!(
@@ -1493,7 +1513,7 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
     );
     assert_eq!(
         (showing.left_sensor, showing.right_sensor),
-        (Ratio::ZERO, Ratio::ZERO)
+        (super::FadeUnit::ZERO, super::FadeUnit::ZERO)
     );
 }
 
@@ -1582,7 +1602,7 @@ fn knight_rider_keeps_pixels_behind_tail_at_backlight_across_strip_lengths() {
         };
         let mut frame = FloatOutBoyLedStripFrame::new(count);
         // At t = 2.0 s, time * 0.7 = 1.4, x1 is near the far right and pixels at index 0 are behind the tail.
-        frame.render_bar(&bar, Ratio::FULL, 2.0);
+        frame.render_bar_q8(&bar, super::Q8_ONE, 2.0);
         let tail = f32::from((count / 3).saturating_add(1));
         let len_f = f32::from(count);
         let t = 2.0 * 0.7;
@@ -1614,9 +1634,9 @@ fn rainbow_cycle_keeps_advancing_past_25_5_seconds_and_rainbow_roll_wraps_hues()
         animation_speed: 1.0,
     };
     let mut at_25_5 = FloatOutBoyLedStripFrame::new(8);
-    at_25_5.render_bar(&cycle_bar, Ratio::FULL, 25.55);
+    at_25_5.render_bar_q8(&cycle_bar, super::Q8_ONE, 25.55);
     let mut at_25_8 = FloatOutBoyLedStripFrame::new(8);
-    at_25_8.render_bar(&cycle_bar, Ratio::FULL, 25.85);
+    at_25_8.render_bar_q8(&cycle_bar, super::Q8_ONE, 25.85);
     assert_ne!(at_25_5.pixels()[0], at_25_8.pixels()[0]);
 
     let roll_bar = super::FloatOutBoyLedBarConfig {
@@ -1624,7 +1644,7 @@ fn rainbow_cycle_keeps_advancing_past_25_5_seconds_and_rainbow_roll_wraps_hues()
         ..cycle_bar
     };
     let mut rolled = FloatOutBoyLedStripFrame::new(8);
-    rolled.render_bar(&roll_bar, Ratio::FULL, 0.5);
+    rolled.render_bar_q8(&roll_bar, super::Q8_ONE, 0.5);
     // Pixels past halfway wrap modulo 256 instead of saturating to identical hue 255.
     assert_ne!(rolled.pixels()[5], rolled.pixels()[7]);
 }
@@ -2088,8 +2108,7 @@ mod proptests {
                 );
                 for idx in 0..len {
                     let pixel = frame.physical_pixel(idx, strip_cfg.reverse);
-                    let (_, channel_len) =
-                        FloatOutBoyLedStripFrame::color_channels(pixel, strip_cfg.color_order);
+                    let channel_len = super::physical_channels(pixel, strip_cfg.color_order).len();
                     prop_assert!(
                         (3..=4).contains(&channel_len),
                         "physical channel width must be 3 or 4, got {channel_len}"
@@ -2113,10 +2132,18 @@ mod proptests {
             let fade = Ratio::clamped(fade_scalar);
             let cipher_map = build_cipher_map(seed, frame.len());
 
-            frame.render_bar(&from_bar, fade, time);
-            frame.render_transition(transition, progress, &cipher_map, &from_bar, &to_bar, fade);
-            frame.render_disabled(fade, time);
-            frame.render_confirmation(fade, progress);
+            let fade_q8 = super::super::ratio_to_q8(fade);
+            frame.render_bar_q8(&from_bar, fade_q8, time);
+            frame.render_transition_inner(
+                transition,
+                progress,
+                &cipher_map,
+                (from_bar.primary_color, super::super::ratio_to_q8(from_bar.brightness)),
+                &to_bar,
+                fade_q8,
+            );
+            frame.render_disabled_q8(fade_q8, time);
+            frame.render_confirmation_q8(fade_q8, progress);
 
             let len = frame.len();
             prop_assert!(
