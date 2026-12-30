@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::FloatOutBoyConfig;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{ElectricalSpeed, PidScale};
 
@@ -29,7 +30,7 @@ fn compat_torque(current_amps: f32) -> MotorTorque {
 
 fn configure_modifiers(
     state: &mut RideModifierState,
-    config: &FloatOutBoyConfigImage,
+    config: &FloatOutBoyConfig,
     elapsed: VescSeconds,
 ) {
     state.configure_smooth_setpoints(
@@ -40,7 +41,7 @@ fn configure_modifiers(
 
 #[test]
 fn reset_clears_modifier_motion_but_keeps_smooth_setpoint_configuration() {
-    let config = FloatOutBoyConfigImage::defaults();
+    let config = FloatOutBoyConfig::defaults();
     let mut state = RideModifierState::default();
     configure_modifiers(
         &mut state,
@@ -78,7 +79,7 @@ fn reset_clears_modifier_motion_but_keeps_smooth_setpoint_configuration() {
 
 #[test]
 fn nose_angling_uses_measured_elapsed_time_after_a_delayed_iteration() {
-    let config = FloatOutBoyConfigImage::defaults();
+    let config = FloatOutBoyConfig::defaults();
     let mut input = input();
     input.motor_erpm = Rpm::from_revolutions_per_minute(6_000.0);
     let mut nominal = RideModifierState::default();
@@ -96,20 +97,21 @@ fn nose_angling_uses_measured_elapsed_time_after_a_delayed_iteration() {
 
 #[test]
 fn turn_tilt_uses_filtered_yaw_and_erpm_direction_like_float_out_boy() {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TURN_TILT_STRENGTH_FIELD,
-        PidScale::new(5.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TURN_TILT_ANGLE_LIMIT_FIELD,
-        Angle::from_degrees(10.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TURN_TILT_START_ERPM_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1_000.0),)
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TURN_TILT_STRENGTH_FIELD,
+            PidScale::new(5.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TURN_TILT_ANGLE_LIMIT_FIELD,
+            Angle::from_degrees(10.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TURN_TILT_START_ERPM_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1_000.0),)
+        ));
+    });
 
     let mut state = RideModifierState::default();
     configure_modifiers(
@@ -137,11 +139,11 @@ fn turn_tilt_yaw_rate_matches_over_equal_time_at_different_cadences() {
     let mut fast = RideModifierState::default();
     let mut slow = RideModifierState::default();
     fast.configure_smooth_setpoints(
-        FloatOutBoyConfigImage::defaults().balance(),
+        FloatOutBoyConfig::defaults().balance(),
         SampleRate::from_hertz(500.0),
     );
     slow.configure_smooth_setpoints(
-        FloatOutBoyConfigImage::defaults().balance(),
+        FloatOutBoyConfig::defaults().balance(),
         SampleRate::from_hertz(250.0),
     );
 
@@ -171,20 +173,21 @@ fn turn_tilt_yaw_rate_matches_over_equal_time_at_different_cadences() {
 
 #[test]
 fn disabling_turn_tilt_ramps_existing_setpoint_back_to_zero() {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TURN_TILT_STRENGTH_FIELD,
-        PidScale::new(5.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TURN_TILT_ANGLE_LIMIT_FIELD,
-        Angle::from_degrees(10.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TURN_TILT_START_ERPM_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1_000.0),)
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TURN_TILT_STRENGTH_FIELD,
+            PidScale::new(5.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TURN_TILT_ANGLE_LIMIT_FIELD,
+            Angle::from_degrees(10.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TURN_TILT_START_ERPM_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1_000.0),)
+        ));
+    });
 
     let mut state = RideModifierState::default();
     configure_modifiers(
@@ -204,10 +207,10 @@ fn disabling_turn_tilt_ramps_existing_setpoint_back_to_zero() {
     let active = state.advance(&config, input()).turn_tilt();
     assert!(active.is_positive());
 
-    assert!(config.editor().set(
+    assert!(config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyBalanceConfig::TURN_TILT_STRENGTH_FIELD,
         PidScale::new(0.0)
-    ));
+    )));
     let mut disabled = active;
     for _ in 0..2_000 {
         disabled = state.advance(&config, input()).turn_tilt();
@@ -226,11 +229,11 @@ fn clamp_f32_replaces_nan_with_clamped_zero() {
 
 #[test]
 fn brake_tilt_uses_balance_offset_while_regenerating_like_float_out_boy() {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    assert!(config.editor().set(
+    let mut config = FloatOutBoyConfig::defaults();
+    assert!(config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyBalanceConfig::BRAKE_TILT_STRENGTH_FIELD,
         PidScale::new(10.0)
-    ));
+    )));
     let mut state = RideModifierState::default();
     configure_modifiers(
         &mut state,
@@ -262,7 +265,7 @@ fn wheelslip_winds_down_and_aggregates_the_stronger_matching_torque_like_float_o
     state.atr.angle.set_value_for_test(Angle::from_degrees(4.0));
     state.brake.set_value_for_test(Angle::from_degrees(5.0));
     state.torque.set_value_for_test(Angle::from_degrees(3.0));
-    let config = FloatOutBoyConfigImage::defaults();
+    let config = FloatOutBoyConfig::defaults();
     configure_modifiers(
         &mut state,
         &config,
@@ -299,7 +302,7 @@ fn wheelslip_winds_down_and_aggregates_the_stronger_matching_torque_like_float_o
 
 #[test]
 fn wheelslip_winds_down_even_when_elapsed_time_is_invalid() {
-    let config = FloatOutBoyConfigImage::defaults();
+    let config = FloatOutBoyConfig::defaults();
     let mut state = RideModifierState::default();
     configure_modifiers(
         &mut state,
@@ -332,7 +335,7 @@ fn wheelslip_winds_down_even_when_elapsed_time_is_invalid() {
 
 #[test]
 fn frozen_setpoints_preserves_channels_without_applying_modifiers_and_resumes_cleanly() {
-    let config = FloatOutBoyConfigImage::defaults();
+    let config = FloatOutBoyConfig::defaults();
     let mut state = RideModifierState {
         nose: Angle::from_degrees(1.0),
         ..RideModifierState::default()
@@ -435,32 +438,33 @@ fn low_speed_high_torque_uses_torque_direction_like_refloat() {
 
 #[test]
 fn nose_angling_covers_source_thresholds_limits_directions_and_winddown() {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_CONSTANT_ANGLE_FIELD,
-        Angle::from_degrees(2.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_CONSTANT_ERPM_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(500.0),)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_RATE_FIELD,
-        PidScale::new(1.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_MAX_FIELD,
-        Angle::from_degrees(3.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_ERPM_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1_000.0),)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::NOSE_ANGLING_SPEED_FIELD,
-        vescpkg_rs::AngularVelocity::from_degrees_per_second(100.0),
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_CONSTANT_ANGLE_FIELD,
+            Angle::from_degrees(2.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_CONSTANT_ERPM_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(500.0),)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_RATE_FIELD,
+            PidScale::new(1.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_MAX_FIELD,
+            Angle::from_degrees(3.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_ERPM_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1_000.0),)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::NOSE_ANGLING_SPEED_FIELD,
+            vescpkg_rs::AngularVelocity::from_degrees_per_second(100.0),
+        ));
+    });
 
     for (erpm, expected) in [
         (500.0, 0.0),
@@ -489,24 +493,25 @@ fn nose_angling_covers_source_thresholds_limits_directions_and_winddown() {
 
 #[test]
 fn zero_variable_nose_rate_stays_finite_instead_of_propagating_refloat_nan() {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_CONSTANT_ANGLE_FIELD,
-        Angle::from_degrees(2.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_CONSTANT_ERPM_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(500.0),)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_RATE_FIELD,
-        PidScale::new(0.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_MAX_FIELD,
-        Angle::ZERO
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_CONSTANT_ANGLE_FIELD,
+            Angle::from_degrees(2.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_CONSTANT_ERPM_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(500.0),)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_RATE_FIELD,
+            PidScale::new(0.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyConfigImage::TILTBACK_VARIABLE_MAX_FIELD,
+            Angle::ZERO
+        ));
+    });
 
     let target = nose_target(&config, Rpm::from_revolutions_per_minute(2_000.0));
 
@@ -516,32 +521,33 @@ fn zero_variable_nose_rate_stays_finite_instead_of_propagating_refloat_nan() {
 
 #[test]
 fn torque_tilt_covers_source_threshold_regen_limit_and_return() {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_START_CURRENT_FIELD,
-        MotorCurrent::new(Current::from_amps(10.0,))
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_STRENGTH_FIELD,
-        PidScale::new(0.1)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_REGEN_STRENGTH_FIELD,
-        PidScale::new(0.2)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_ANGLE_LIMIT_FIELD,
-        Angle::from_degrees(3.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_FILTER_ON_SPEED_LIMIT_FIELD,
-        vescpkg_rs::AngularVelocity::from_degrees_per_second(100.0),
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_FILTER_OFF_SPEED_LIMIT_FIELD,
-        vescpkg_rs::AngularVelocity::from_degrees_per_second(50.0),
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_START_CURRENT_FIELD,
+            MotorCurrent::new(Current::from_amps(10.0,))
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_STRENGTH_FIELD,
+            PidScale::new(0.1)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_REGEN_STRENGTH_FIELD,
+            PidScale::new(0.2)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_ANGLE_LIMIT_FIELD,
+            Angle::from_degrees(3.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_FILTER_ON_SPEED_LIMIT_FIELD,
+            vescpkg_rs::AngularVelocity::from_degrees_per_second(100.0),
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_FILTER_OFF_SPEED_LIMIT_FIELD,
+            vescpkg_rs::AngularVelocity::from_degrees_per_second(50.0),
+        ));
+    });
     let balance = config.balance();
 
     for (current, braking, expected) in [
@@ -584,20 +590,21 @@ fn torque_tilt_covers_source_threshold_regen_limit_and_return() {
 
 #[test]
 fn torque_tilt_uses_firmware_derived_torque_instead_of_raw_current() {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_START_CURRENT_FIELD,
-        MotorCurrent::new(Current::from_amps(10.0))
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_STRENGTH_FIELD,
-        PidScale::new(0.1)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_ANGLE_LIMIT_FIELD,
-        Angle::from_degrees(10.0)
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_START_CURRENT_FIELD,
+            MotorCurrent::new(Current::from_amps(10.0))
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_STRENGTH_FIELD,
+            PidScale::new(0.1)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::TORQUE_TILT_ANGLE_LIMIT_FIELD,
+            Angle::from_degrees(10.0)
+        ));
+    });
     let current = Current::from_amps(30.0);
     let low_torque_constant = crate::motor_torque::motor_torque_constant_from_firmware_config(
         vescpkg_rs::FluxLinkage::from_webers(0.004),
@@ -655,7 +662,7 @@ fn atr_expected_acceleration_preserves_torque_and_erpm_signs() {
 
 #[test]
 fn atr_zero_cutoff_clears_tracking_without_skipping_setpoint_recovery() {
-    let config = FloatOutBoyConfigImage::defaults();
+    let config = FloatOutBoyConfig::defaults();
     let balance = config.balance();
     let elapsed = nominal_elapsed();
     let mut state = RideModifierState::default();
@@ -685,48 +692,49 @@ fn atr_zero_cutoff_clears_tracking_without_skipping_setpoint_recovery() {
 
 #[test]
 fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_STRENGTH_UP_FIELD,
-        PidScale::new(1.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_STRENGTH_DOWN_FIELD,
-        PidScale::new(1.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_THRESHOLD_UP_FIELD,
-        Angle::ZERO
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_THRESHOLD_DOWN_FIELD,
-        Angle::ZERO
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_SPEED_BOOST_FIELD,
-        PidScale::new(0.5)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_ANGLE_LIMIT_FIELD,
-        Angle::from_degrees(3.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_FILTER_ON_SPEED_LIMIT_FIELD,
-        vescpkg_rs::AngularVelocity::from_degrees_per_second(100.0),
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_FILTER_OFF_SPEED_LIMIT_FIELD,
-        vescpkg_rs::AngularVelocity::from_degrees_per_second(50.0),
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_AMPS_ACCEL_RATIO_FIELD,
-        PidScale::new(1.0)
-    ));
-    assert!(editor.set(
-        crate::config::FloatOutBoyBalanceConfig::ATR_AMPS_DECEL_RATIO_FIELD,
-        PidScale::new(1.0)
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_STRENGTH_UP_FIELD,
+            PidScale::new(1.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_STRENGTH_DOWN_FIELD,
+            PidScale::new(1.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_THRESHOLD_UP_FIELD,
+            Angle::ZERO
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_THRESHOLD_DOWN_FIELD,
+            Angle::ZERO
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_SPEED_BOOST_FIELD,
+            PidScale::new(0.5)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_ANGLE_LIMIT_FIELD,
+            Angle::from_degrees(3.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_FILTER_ON_SPEED_LIMIT_FIELD,
+            vescpkg_rs::AngularVelocity::from_degrees_per_second(100.0),
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_FILTER_OFF_SPEED_LIMIT_FIELD,
+            vescpkg_rs::AngularVelocity::from_degrees_per_second(50.0),
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_AMPS_ACCEL_RATIO_FIELD,
+            PidScale::new(1.0)
+        ));
+        assert!(editor.set(
+            crate::config::FloatOutBoyBalanceConfig::ATR_AMPS_DECEL_RATIO_FIELD,
+            PidScale::new(1.0)
+        ));
+    });
     let balance = config.balance();
     let mut state = RideModifierState::default();
     let elapsed = VescSeconds::from_seconds(0.01);
@@ -787,16 +795,17 @@ fn atr_covers_acceleration_speed_boost_braking_limit_and_recovery() {
 fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
     use crate::config::FloatOutBoyBalanceConfig as Field;
     let _firmware = FirmwareTest::new();
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(Field::BRAKE_TILT_STRENGTH_FIELD, PidScale::new(10.0)));
-    assert!(editor.set(Field::BRAKE_TILT_LINGERING_FIELD, PidScale::new(2.0)));
-    assert!(editor.set(Field::TURN_TILT_STRENGTH_FIELD, PidScale::new(100.0)));
-    assert!(editor.set(Field::TURN_TILT_ANGLE_LIMIT_FIELD, Angle::from_degrees(3.0)));
-    assert!(editor.set(
-        Field::TURN_TILT_START_ERPM_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1_000.0)),
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(Field::BRAKE_TILT_STRENGTH_FIELD, PidScale::new(10.0)));
+        assert!(editor.set(Field::BRAKE_TILT_LINGERING_FIELD, PidScale::new(2.0)));
+        assert!(editor.set(Field::TURN_TILT_STRENGTH_FIELD, PidScale::new(100.0)));
+        assert!(editor.set(Field::TURN_TILT_ANGLE_LIMIT_FIELD, Angle::from_degrees(3.0)));
+        assert!(editor.set(
+            Field::TURN_TILT_START_ERPM_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(1_000.0)),
+        ));
+    });
     let balance = config.balance();
     let mut state = RideModifierState {
         turn: TurnTiltState {
@@ -889,94 +898,95 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
     assert!(state.turn.angle.value() < active_turn);
 }
 
-fn trace_config() -> FloatOutBoyConfigImage {
+fn trace_config() -> FloatOutBoyConfig {
     use crate::config::FloatOutBoyBalanceConfig as Field;
-    let mut config = FloatOutBoyConfigImage::defaults();
-    let mut editor = config.editor();
-    assert!(editor.set(
-        Field::ATR_FILTER_TIME_CONSTANT_FIELD,
-        VescSeconds::from_seconds(0.1),
-    ));
-    assert!(editor.set(
-        Field::ATR_FILTER_ON_SPEED_TIME_CONSTANT_FIELD,
-        VescSeconds::from_seconds(0.05),
-    ));
-    assert!(editor.set(
-        Field::ATR_FILTER_OFF_SPEED_TIME_CONSTANT_FIELD,
-        VescSeconds::from_seconds(0.08),
-    ));
-    assert!(editor.set(
-        Field::ATR_FILTER_ON_SPEED_LIMIT_FIELD,
-        AngularVelocity::from_degrees_per_second(18.0),
-    ));
-    assert!(editor.set(
-        Field::ATR_FILTER_OFF_SPEED_LIMIT_FIELD,
-        AngularVelocity::from_degrees_per_second(6.0),
-    ));
-    assert!(editor.set(Field::ATR_STRENGTH_UP_FIELD, PidScale::new(2.0)));
-    assert!(editor.set(Field::ATR_STRENGTH_DOWN_FIELD, PidScale::new(1.0)));
-    assert!(editor.set(Field::ATR_THRESHOLD_UP_FIELD, Angle::from_degrees(0.0)));
-    assert!(editor.set(Field::ATR_THRESHOLD_DOWN_FIELD, Angle::from_degrees(0.0)));
-    assert!(editor.set(Field::ATR_ANGLE_LIMIT_FIELD, Angle::from_degrees(8.0)));
-    assert!(editor.set(Field::ATR_AMPS_ACCEL_RATIO_FIELD, PidScale::new(6.0)));
-    assert!(editor.set(Field::ATR_AMPS_DECEL_RATIO_FIELD, PidScale::new(8.0)));
-    assert!(editor.set(Field::ATR_SPEED_BOOST_FIELD, PidScale::new(0.5)));
-    assert!(editor.set(Field::ATR_TRANSITION_BOOST_FIELD, PidScale::new(2.0)));
-    assert!(editor.set(Field::BRAKE_TILT_STRENGTH_FIELD, PidScale::new(10.0)));
-    assert!(editor.set(Field::BRAKE_TILT_LINGERING_FIELD, PidScale::new(2.0)));
-    assert!(editor.set(
-        Field::TORQUE_TILT_FILTER_TIME_CONSTANT_FIELD,
-        VescSeconds::from_seconds(0.1),
-    ));
-    assert!(editor.set(
-        Field::TORQUE_TILT_FILTER_ON_SPEED_TIME_CONSTANT_FIELD,
-        VescSeconds::from_seconds(0.05),
-    ));
-    assert!(editor.set(
-        Field::TORQUE_TILT_FILTER_OFF_SPEED_TIME_CONSTANT_FIELD,
-        VescSeconds::from_seconds(0.08),
-    ));
-    assert!(editor.set(
-        Field::TORQUE_TILT_FILTER_ON_SPEED_LIMIT_FIELD,
-        AngularVelocity::from_degrees_per_second(18.0),
-    ));
-    assert!(editor.set(
-        Field::TORQUE_TILT_FILTER_OFF_SPEED_LIMIT_FIELD,
-        AngularVelocity::from_degrees_per_second(6.0),
-    ));
-    assert!(editor.set(Field::TORQUE_TILT_STRENGTH_FIELD, PidScale::new(0.2)));
-    assert!(editor.set(Field::TORQUE_TILT_REGEN_STRENGTH_FIELD, PidScale::new(0.1)));
-    assert!(editor.set(
-        Field::TORQUE_TILT_START_CURRENT_FIELD,
-        MotorCurrent::new(Current::from_amps(3.0)),
-    ));
-    assert!(editor.set(
-        Field::TORQUE_TILT_ANGLE_LIMIT_FIELD,
-        Angle::from_degrees(5.0)
-    ));
-    assert!(editor.set(
-        Field::TURN_TILT_FILTER_TIME_CONSTANT_FIELD,
-        VescSeconds::from_seconds(0.1),
-    ));
-    assert!(editor.set(Field::TURN_TILT_STRENGTH_FIELD, PidScale::new(10.0)));
-    assert!(editor.set(Field::TURN_TILT_ANGLE_LIMIT_FIELD, Angle::from_degrees(4.0)));
-    assert!(editor.set(Field::TURN_TILT_START_ANGLE_FIELD, Angle::from_degrees(2.0)));
-    assert!(editor.set(
-        Field::TURN_TILT_START_ERPM_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(500.0)),
-    ));
-    assert!(editor.set(
-        Field::TURN_TILT_ERPM_BOOST_RAW_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(100.0)),
-    ));
-    assert!(editor.set(
-        Field::TURN_TILT_START_ERPM_BOOST_END_FIELD,
-        ElectricalSpeed::new(Rpm::from_revolutions_per_minute(5000.0)),
-    ));
-    assert!(editor.set(
-        Field::TURN_TILT_YAW_AGGREGATE_FIELD,
-        vescpkg_rs::WireByte::new(30),
-    ));
+    let mut config = FloatOutBoyConfig::defaults();
+    config.edit_via_wire(|editor| {
+        assert!(editor.set(
+            Field::ATR_FILTER_TIME_CONSTANT_FIELD,
+            VescSeconds::from_seconds(0.1),
+        ));
+        assert!(editor.set(
+            Field::ATR_FILTER_ON_SPEED_TIME_CONSTANT_FIELD,
+            VescSeconds::from_seconds(0.05),
+        ));
+        assert!(editor.set(
+            Field::ATR_FILTER_OFF_SPEED_TIME_CONSTANT_FIELD,
+            VescSeconds::from_seconds(0.08),
+        ));
+        assert!(editor.set(
+            Field::ATR_FILTER_ON_SPEED_LIMIT_FIELD,
+            AngularVelocity::from_degrees_per_second(18.0),
+        ));
+        assert!(editor.set(
+            Field::ATR_FILTER_OFF_SPEED_LIMIT_FIELD,
+            AngularVelocity::from_degrees_per_second(6.0),
+        ));
+        assert!(editor.set(Field::ATR_STRENGTH_UP_FIELD, PidScale::new(2.0)));
+        assert!(editor.set(Field::ATR_STRENGTH_DOWN_FIELD, PidScale::new(1.0)));
+        assert!(editor.set(Field::ATR_THRESHOLD_UP_FIELD, Angle::from_degrees(0.0)));
+        assert!(editor.set(Field::ATR_THRESHOLD_DOWN_FIELD, Angle::from_degrees(0.0)));
+        assert!(editor.set(Field::ATR_ANGLE_LIMIT_FIELD, Angle::from_degrees(8.0)));
+        assert!(editor.set(Field::ATR_AMPS_ACCEL_RATIO_FIELD, PidScale::new(6.0)));
+        assert!(editor.set(Field::ATR_AMPS_DECEL_RATIO_FIELD, PidScale::new(8.0)));
+        assert!(editor.set(Field::ATR_SPEED_BOOST_FIELD, PidScale::new(0.5)));
+        assert!(editor.set(Field::ATR_TRANSITION_BOOST_FIELD, PidScale::new(2.0)));
+        assert!(editor.set(Field::BRAKE_TILT_STRENGTH_FIELD, PidScale::new(10.0)));
+        assert!(editor.set(Field::BRAKE_TILT_LINGERING_FIELD, PidScale::new(2.0)));
+        assert!(editor.set(
+            Field::TORQUE_TILT_FILTER_TIME_CONSTANT_FIELD,
+            VescSeconds::from_seconds(0.1),
+        ));
+        assert!(editor.set(
+            Field::TORQUE_TILT_FILTER_ON_SPEED_TIME_CONSTANT_FIELD,
+            VescSeconds::from_seconds(0.05),
+        ));
+        assert!(editor.set(
+            Field::TORQUE_TILT_FILTER_OFF_SPEED_TIME_CONSTANT_FIELD,
+            VescSeconds::from_seconds(0.08),
+        ));
+        assert!(editor.set(
+            Field::TORQUE_TILT_FILTER_ON_SPEED_LIMIT_FIELD,
+            AngularVelocity::from_degrees_per_second(18.0),
+        ));
+        assert!(editor.set(
+            Field::TORQUE_TILT_FILTER_OFF_SPEED_LIMIT_FIELD,
+            AngularVelocity::from_degrees_per_second(6.0),
+        ));
+        assert!(editor.set(Field::TORQUE_TILT_STRENGTH_FIELD, PidScale::new(0.2)));
+        assert!(editor.set(Field::TORQUE_TILT_REGEN_STRENGTH_FIELD, PidScale::new(0.1)));
+        assert!(editor.set(
+            Field::TORQUE_TILT_START_CURRENT_FIELD,
+            MotorCurrent::new(Current::from_amps(3.0)),
+        ));
+        assert!(editor.set(
+            Field::TORQUE_TILT_ANGLE_LIMIT_FIELD,
+            Angle::from_degrees(5.0)
+        ));
+        assert!(editor.set(
+            Field::TURN_TILT_FILTER_TIME_CONSTANT_FIELD,
+            VescSeconds::from_seconds(0.1),
+        ));
+        assert!(editor.set(Field::TURN_TILT_STRENGTH_FIELD, PidScale::new(10.0)));
+        assert!(editor.set(Field::TURN_TILT_ANGLE_LIMIT_FIELD, Angle::from_degrees(4.0)));
+        assert!(editor.set(Field::TURN_TILT_START_ANGLE_FIELD, Angle::from_degrees(2.0)));
+        assert!(editor.set(
+            Field::TURN_TILT_START_ERPM_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(500.0)),
+        ));
+        assert!(editor.set(
+            Field::TURN_TILT_ERPM_BOOST_RAW_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(100.0)),
+        ));
+        assert!(editor.set(
+            Field::TURN_TILT_START_ERPM_BOOST_END_FIELD,
+            ElectricalSpeed::new(Rpm::from_revolutions_per_minute(5000.0)),
+        ));
+        assert!(editor.set(
+            Field::TURN_TILT_YAW_AGGREGATE_FIELD,
+            vescpkg_rs::WireByte::new(30),
+        ));
+    });
     config
 }
 

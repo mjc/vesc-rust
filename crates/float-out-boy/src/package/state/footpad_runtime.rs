@@ -10,8 +10,8 @@ pub(super) fn refresh(state: &mut FloatOutBoyPackageState, adc1: AdcVoltage, adc
     // `third_party/float-out-boy/src/footpad_sensor.c:28-61`.
     let adc1 = adc1.voltage();
     let adc2 = adc2.voltage();
-    let faults = state.serialized_config.faults();
-    let mapping = state.serialized_config.footpad_adc_mapping();
+    let faults = state.config.faults();
+    let mapping = state.config.footpad_adc_mapping();
     let (left_voltage, right_voltage) = mapping.logical_voltages(adc1, adc2);
     let sample = FloatOutBoyFootpadSample::new(
         left_voltage,

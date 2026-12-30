@@ -241,7 +241,7 @@ fn startup_lights_control_reflects_serialized_led_flags() {
 fn external_lcm_configuration_uses_serialized_led_brightness_like_refloat() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut config = state.serialized_config.as_bytes().to_vec();
+    let mut config = state.serialized_config();
     config[232] = crate::leds::FloatOutBoyLedMode::External.id();
     assert!(state.store_serialized_config(&config));
 
@@ -259,7 +259,7 @@ fn external_lcm_configuration_uses_serialized_led_brightness_like_refloat() {
 fn external_lights_follow_the_active_brightness_channels() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::default();
-    let mut config = *state.serialized_config.as_bytes();
+    let mut config = state.serialized_config();
     config[232] = FloatOutBoyLedMode::Both.id();
     for (offset, value) in [(187, 3300_u16), (201, 7600), (214, 1200), (216, 6200)] {
         config[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
@@ -307,7 +307,7 @@ fn external_lights_follow_the_active_brightness_channels() {
 fn lights_control_is_temporary_across_later_config_writes() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut config = state.serialized_config.as_bytes().to_vec();
+    let mut config = state.serialized_config();
     config[232] = crate::leds::FloatOutBoyLedMode::External.id();
     assert!(state.store_serialized_config(&config));
     let mut session = LcmSession::new(state);
@@ -327,8 +327,8 @@ fn lights_control_is_temporary_across_later_config_writes() {
         ),
         [101, 20, 0]
     );
-    assert!(session.with_state(|s| s.serialized_config.leds_enabled()));
-    assert!(session.with_state(|s| s.serialized_config.headlights_enabled()));
+    assert!(session.with_state(|s| s.config.leds_enabled()));
+    assert!(session.with_state(|s| s.config.headlights_enabled()));
 
     config[137] = 40;
     session.with_state_mut(|s| assert!(s.store_serialized_config(&config)));
@@ -352,7 +352,7 @@ fn lights_control_is_temporary_across_later_config_writes() {
 fn lights_control_partial_mask_tracks_unoverridden_config_field() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut config = state.serialized_config.as_bytes().to_vec();
+    let mut config = state.serialized_config();
     config[232] = crate::leds::FloatOutBoyLedMode::External.id();
     assert!(state.store_serialized_config(&config));
     let mut session = LcmSession::new(state);
@@ -401,7 +401,7 @@ fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
                 vescpkg_rs::Voltage::ZERO,
                 crate::protocol::FloatOutBoyFootpadState::None,
             ));
-    let mut config = state.serialized_config.as_bytes().to_vec();
+    let mut config = state.serialized_config();
     config[232] = crate::leds::FloatOutBoyLedMode::Both.id();
     assert!(state.store_serialized_config(&config));
     let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();

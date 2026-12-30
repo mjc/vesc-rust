@@ -146,10 +146,10 @@ fn current_warning_uses_unclamped_saturation_only_when_enabled() {
         (1.0, 110.0, true),
     ] {
         let mut state = duty_state();
-        assert!(state.serialized_config.editor().set(
+        assert!(state.config.edit_via_wire(|editor| editor.set(
             crate::config::FloatOutBoyHapticConfig::CURRENT_THRESHOLD_FIELD,
             Ratio::from_ratio(threshold).unwrap(),
-        ));
+        )));
         let ride = state
             .all_data_payloads
             .ride_state()

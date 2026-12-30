@@ -1,13 +1,16 @@
 use super::FloatOutBoyShared;
-use super::state::{sanitize_custom_config_candidate, validate_custom_config_candidate};
+use super::state::validate_custom_config_candidate;
 use crate::config::{
     FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_XML, FLOAT_OUT_BOY_DEFAULT_CONFIG,
 };
-use crate::protocol::FloatOutBoyRunState;
 use vescpkg_rs::ConfigXml;
 
+// Wire offsets pinned by `FloatOutBoyMetadataSchema` (`disabled` = 249, `is_default` = 281).
+const METADATA_DISABLED_OFFSET: usize = 249;
+const METADATA_IS_DEFAULT_OFFSET: usize = 281;
+
 /// Word count for a serialized config image packed as little-endian `u32` words.
-pub(in crate::package) const CONFIG_SEQLOCK_WORDS: usize = 71;
+pub(crate) const CONFIG_SEQLOCK_WORDS: usize = 71;
 
 const _: () = assert!(CONFIG_SEQLOCK_WORDS == FLOAT_OUT_BOY_CONFIG_LEN.div_ceil(4));
 
@@ -24,7 +27,7 @@ pub(in crate::package) fn pack_bytes_le(bytes: &[u8], dst: &mut [u32]) {
 }
 
 /// Unpack little-endian `u32` words from `src` into `dst`.
-pub(in crate::package) fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
+pub(crate) fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
     let mut out = dst.iter_mut();
     for &word in src {
         for byte in word.to_le_bytes() {
@@ -48,22 +51,35 @@ pub(in crate::package) fn pack_default_config_words(dst: &mut [u32; CONFIG_SEQLO
 pub struct FloatOutBoyCustomConfig;
 
 #[cfg_attr(target_arch = "arm", inline(never))]
+fn validate_pending_config_bytes(bytes: &[u8], mode: crate::protocol::FloatOutBoyMode) -> bool {
+    validate_custom_config_candidate(bytes, mode).is_some()
+}
+
+fn clear_packed_byte(words: &mut [u32; CONFIG_SEQLOCK_WORDS], offset: usize) {
+    if let Some(word) = words.get_mut(offset / 4) {
+        let mut bytes = word.to_le_bytes();
+        if let Some(slot) = bytes.get_mut(offset % 4) {
+            *slot = 0;
+        }
+        *word = u32::from_le_bytes(bytes);
+    }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn stage_pending_config(
     bytes: &[u8],
     mode: crate::protocol::FloatOutBoyMode,
     is_running: bool,
     dst: &mut [u32; CONFIG_SEQLOCK_WORDS],
 ) -> Result<(), ()> {
-    let (mut candidate, _bms) = validate_custom_config_candidate(bytes, mode).ok_or(())?;
-    sanitize_custom_config_candidate(
-        &mut candidate,
-        if is_running {
-            FloatOutBoyRunState::Running
-        } else {
-            FloatOutBoyRunState::Ready
-        },
-    );
-    pack_bytes_le(candidate.as_bytes(), dst);
+    if !validate_pending_config_bytes(bytes, mode) {
+        return Err(());
+    }
+    pack_bytes_le(bytes, dst);
+    if is_running {
+        clear_packed_byte(dst, METADATA_DISABLED_OFFSET);
+    }
+    clear_packed_byte(dst, METADATA_IS_DEFAULT_OFFSET);
     Ok(())
 }
 

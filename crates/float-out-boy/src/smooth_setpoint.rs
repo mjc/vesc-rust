@@ -126,6 +126,7 @@ impl SmoothSetpoint {
         self.slew.reset();
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn update(
         &mut self,
         target: Angle,
@@ -152,6 +153,7 @@ impl SmoothSetpoint {
         }
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn wind_down(&mut self) {
         self.slew.wind_down(FilteredSlewMultiplier::ONE);
     }

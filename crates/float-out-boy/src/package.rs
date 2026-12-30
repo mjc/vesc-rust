@@ -19,6 +19,9 @@ mod threads;
 
 pub use self::callbacks::FloatOutBoyAppData;
 pub use self::custom_config::FloatOutBoyCustomConfig;
+pub(crate) use self::custom_config::{
+    CONFIG_SEQLOCK_WORDS, unpack_bytes_le as unpack_config_bytes_le,
+};
 pub use self::imu_callback::FloatOutBoyImuRead;
 pub(crate) use self::state::RideData;
 #[cfg(test)]

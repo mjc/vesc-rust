@@ -231,14 +231,14 @@ fn assert_real_config_restore_context(firmware: &FirmwareTest) {
             FloatOutBoyAppDataCommand::CfgRestore.id(),
         ],
     );
-    assert_eq!(state.serialized_config(), persisted.as_bytes());
+    assert_eq!(&state.serialized_config(), persisted.as_bytes());
 }
 
 fn assert_real_config_save_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.make_parked_for_test(SystemInstant::from_ticks(0));
     state.initialize_time_epochs(SystemInstant::from_ticks(0));
-    let expected = *state.serialized_config();
+    let expected = state.serialized_config();
 
     let _ = dispatch(
         &mut state,

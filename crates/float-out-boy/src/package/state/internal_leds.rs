@@ -297,10 +297,8 @@ impl FloatOutBoyInternalLedOwner {
 
 impl FloatOutBoyPackageState {
     fn configured_for_b6(&self) -> bool {
-        self.serialized_config
-            .hardware_led_mode()
-            .uses_internal_leds()
-            && self.serialized_config.hardware_led_pin() == crate::leds::FloatOutBoyLedPin::B6
+        self.config.hardware_led_mode().uses_internal_leds()
+            && self.config.hardware_led_pin() == crate::leds::FloatOutBoyLedPin::B6
     }
 
     pub(super) fn leds_reserve_ppm(&self) -> bool {
@@ -309,11 +307,7 @@ impl FloatOutBoyPackageState {
     }
 
     pub(super) fn internal_leds_capable(&self) -> bool {
-        if !self
-            .serialized_config
-            .hardware_led_mode()
-            .uses_internal_leds()
-        {
+        if !self.config.hardware_led_mode().uses_internal_leds() {
             return false;
         }
         // The AppUI can query Info only once, before the first aux tick. Use
@@ -321,11 +315,9 @@ impl FloatOutBoyPackageState {
         if let Some(operational) = self.internal_leds.operational {
             return operational;
         }
-        self.serialized_config
-            .led_hardware()
-            .is_some_and(|hardware| {
-                FloatOutBoyInternalLedDriver::required_pulse_count(hardware).is_some()
-            })
+        self.config.led_hardware().is_some_and(|hardware| {
+            FloatOutBoyInternalLedDriver::required_pulse_count(hardware).is_some()
+        })
     }
 
     pub(super) fn request_internal_led_refresh(&mut self) {
@@ -370,7 +362,7 @@ impl FloatOutBoyPackageState {
         let command = match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
                 let configuration = self
-                    .serialized_config
+                    .config
                     .led_hardware()
                     .filter(|hardware| hardware.mode.uses_internal_leds())
                     .and_then(|hardware| Some((hardware, self.effective_led_effects()?)));
@@ -448,12 +440,10 @@ impl FloatOutBoyPackageState {
         match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
                 let hw_opt = self
-                    .serialized_config
+                    .config
                     .led_hardware()
                     .filter(|hw| hw.mode.uses_internal_leds());
-                if let Some(hardware) =
-                    hw_opt.filter(|_| self.serialized_config.has_valid_led_effects())
-                {
+                if let Some(hardware) = hw_opt.filter(|_| self.config.has_valid_led_effects()) {
                     self.internal_leds.driver_uses_b6 |=
                         hardware.pin == crate::leds::FloatOutBoyLedPin::B6;
                     self.main_to_aux_replace_open = true;
@@ -463,7 +453,7 @@ impl FloatOutBoyPackageState {
                 self.main_to_aux_replace_seq = self.main_to_aux_replace_seq.wrapping_add(1);
             }
             PendingLedUpdate::EffectsDirty => {
-                if self.serialized_config.has_valid_led_effects() {
+                if self.config.has_valid_led_effects() {
                     self.main_to_aux_effects_seq = self.main_to_aux_effects_seq.wrapping_add(1);
                 }
             }

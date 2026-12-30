@@ -1,6 +1,5 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
-use crate::config::FloatOutBoyMetadataConfig as Metadata;
-use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfigImage};
+use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, FloatOutBoyConfigImage};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::{FirmwareEffects, SystemInstant};
@@ -181,7 +180,7 @@ pub(super) fn float_out_boy_config_from_eeprom(
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn load_persisted_config_into(
     effects: &FirmwareEffects,
-    slot: &mut FloatOutBoyConfigImage,
+    slot: &mut FloatOutBoyConfig,
 ) -> FloatOutBoyConfigLoadOutcome {
     let mut image = [0_u8; FLOAT_OUT_BOY_EEPROM_LEN];
     let outcome = if effects
@@ -209,8 +208,8 @@ pub(in crate::package) fn load_persisted_config_into(
 #[cfg(test)]
 pub(in crate::package) fn load_persisted_config(
     effects: &FirmwareEffects,
-) -> (FloatOutBoyConfigImage, FloatOutBoyConfigLoadOutcome) {
-    let mut slot = FloatOutBoyConfigImage::default();
+) -> (FloatOutBoyConfig, FloatOutBoyConfigLoadOutcome) {
+    let mut slot = FloatOutBoyConfig::ZEROED;
     let outcome = load_persisted_config_into(effects, &mut slot);
     (slot, outcome)
 }
@@ -238,36 +237,31 @@ pub(in crate::package) fn store_backup_when_parked(
 pub(in crate::package) fn validate_custom_config_candidate(
     bytes: &[u8],
     mode: FloatOutBoyMode,
-) -> Option<(FloatOutBoyConfigImage, crate::config::BmsConfig)> {
+) -> Option<(FloatOutBoyConfig, crate::config::BmsConfig)> {
     if mode != FloatOutBoyMode::Normal {
         return None;
     }
-    let mut candidate = FloatOutBoyConfigImage::from_raw_bytes([0; FLOAT_OUT_BOY_CONFIG_LEN]);
-    let bms = candidate.parse_into_staging(bytes)?;
-    Some((candidate, bms))
+    FloatOutBoyConfig::parse_serialized(bytes)
 }
 
 pub(in crate::package) fn sanitize_custom_config_candidate(
-    candidate: &mut FloatOutBoyConfigImage,
+    candidate: &mut FloatOutBoyConfig,
     run_state: FloatOutBoyRunState,
 ) {
-    let mut editor = candidate.editor();
     if run_state == FloatOutBoyRunState::Running {
-        editor.keep_enabled_while_running();
+        candidate.keep_enabled_while_running();
     }
-    editor.clear_meta_is_default();
+    candidate.clear_meta_is_default();
 }
 
 pub(super) fn apply_beeper_and_disabled(state: &mut FloatOutBoyPackageState) {
-    state
-        .beeper
-        .set_enabled(state.serialized_config.beeper_enabled());
+    state.beeper.set_enabled(state.config.beeper_enabled());
     refresh_disabled_state(state);
 }
 
 pub(super) fn refresh_disabled_state(state: &mut FloatOutBoyPackageState) {
     let ride_state = state.all_data_payloads.ride_state();
-    let disabled = state.serialized_config.metadata().disabled();
+    let disabled = state.config.metadata().disabled();
     let run_state = match (ride_state.run_state(), disabled) {
         // C map: Float Out Boy applies `float_conf.disabled` from `configure(d)` at
         // `third_party/float-out-boy/src/main.c:184-190`; `state_set_disabled`
@@ -288,13 +282,9 @@ pub(super) fn refresh_disabled_state(state: &mut FloatOutBoyPackageState) {
 }
 
 fn refresh_led_runtime_status(state: &mut FloatOutBoyPackageState) {
-    if state
-        .serialized_config
-        .hardware_led_mode()
-        .uses_external_leds()
-    {
+    if state.config.hardware_led_mode().uses_external_leds() {
         state.lcm_external_brightness =
-            super::lcm::configured_brightness(&state.serialized_config, state.led_runtime_status());
+            super::lcm::configured_brightness(&state.config, state.led_runtime_status());
         state.lcm_config_gen =
             super::lcm::LcmSyncSnapshot::next_config_generation(state.lcm_config_gen);
     }
@@ -307,7 +297,7 @@ pub(super) fn refresh_leds(state: &mut FloatOutBoyPackageState) {
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh_led_effects(state: &mut FloatOutBoyPackageState) {
-    let mode = state.serialized_config.hardware_led_mode();
+    let mode = state.config.hardware_led_mode();
     refresh_led_runtime_status(state);
     if mode.uses_internal_leds() {
         state.mark_internal_led_effects_dirty();
@@ -343,7 +333,7 @@ impl FloatOutBoyPackageState {
                     > DEFERRED_CONFIG_PERSISTENCE_DELAY
             }
             FloatOutBoyRunState::Ready => {
-                let faults = self.serialized_config.faults();
+                let faults = self.config.faults();
                 let has_footpad_sensor = faults.adc1_voltage().as_volts() > 0.0
                     || faults.adc2_voltage().as_volts() > 0.0;
                 let footpad_clear = !has_footpad_sensor
@@ -365,8 +355,11 @@ impl FloatOutBoyPackageState {
         self.start_internal_led_confirmation(now);
     }
 
-    pub(in crate::package) const fn active_config_image(&self) -> FloatOutBoyConfigImage {
-        self.serialized_config
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn active_config_image(&self) -> FloatOutBoyConfigImage {
+        let mut image = FloatOutBoyConfigImage::defaults();
+        self.config.encode_to_image(&mut image);
+        image
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -493,6 +486,64 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
+    fn load_and_apply_config_restore(
+        &mut self,
+        io: &FirmwareEffects,
+        kind: RestoreKind,
+        now: SystemInstant,
+    ) -> bool {
+        let mut config = FloatOutBoyConfig::ZEROED;
+        let outcome = load_persisted_config_into(io, &mut config);
+        // `Settings` and `Lock` must never clobber live config or EEPROM with
+        // defaults on read failure or blank/invalid EEPROM. `Handtest` and
+        // `Flywheel` exit must still restore defaults on a virgin/unwritten
+        // board so temporary safety/flywheel overrides never remain stuck in
+        // `Normal` mode.
+        if matches!(
+            outcome,
+            FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure
+                | FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage
+        ) && matches!(kind, RestoreKind::Settings | RestoreKind::Lock(_))
+        {
+            return false;
+        }
+        match kind {
+            RestoreKind::Settings | RestoreKind::Flywheel => {
+                self.begin_restore_persisted_config(&config, outcome, now);
+                migrate_legacy_firmware_imu_settings(io);
+                self.alert_after_configure();
+                true
+            }
+            RestoreKind::Handtest => {
+                if self.commit_handtest_restore(&config, outcome, now) {
+                    migrate_legacy_firmware_imu_settings(io);
+                    self.alert_after_configure();
+                }
+                true
+            }
+            RestoreKind::Lock(disabled) => {
+                config.set_disabled(disabled);
+                self.begin_restore_persisted_config(&config, outcome, now);
+                true
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn persist_active_config_for_lock(
+        &mut self,
+        io: &FirmwareEffects,
+        proof: ParkedFlashProof,
+        now: SystemInstant,
+    ) {
+        let image = self.active_config_image();
+        let stored = store_persisted_config(io, &image, proof);
+        migrate_legacy_firmware_imu_settings(io);
+        self.finish_parked_config_persistence(&image, stored, now);
+        self.alert_after_configure();
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn execute_queued_config_restore(
         &mut self,
         io: &FirmwareEffects,
@@ -514,48 +565,14 @@ impl FloatOutBoyPackageState {
             }
             RestoreKind::Settings | RestoreKind::Flywheel | RestoreKind::Handtest => None,
         };
-        let mut config = FloatOutBoyConfigImage::default();
-        let outcome = load_persisted_config_into(io, &mut config);
-        // `Settings` and `Lock` must never clobber live config or EEPROM with
-        // defaults on read failure or blank/invalid EEPROM. `Handtest` and
-        // `Flywheel` exit must still restore defaults on a virgin/unwritten
-        // board so temporary safety/flywheel overrides never remain stuck in
-        // `Normal` mode.
-        if matches!(
-            outcome,
-            FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure
-                | FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage
-        ) && matches!(kind, RestoreKind::Settings | RestoreKind::Lock(_))
-        {
+        if !self.load_and_apply_config_restore(io, kind, now) {
             return false;
         }
-        match kind {
-            RestoreKind::Settings | RestoreKind::Flywheel => {
-                self.begin_restore_persisted_config(&config, outcome, now);
-                migrate_legacy_firmware_imu_settings(io);
-                self.alert_after_configure();
-                false
-            }
-            RestoreKind::Handtest => {
-                if self.commit_handtest_restore(&config, outcome, now) {
-                    migrate_legacy_firmware_imu_settings(io);
-                    self.alert_after_configure();
-                }
-                false
-            }
-            RestoreKind::Lock(disabled) => {
-                let Some(proof) = lock_proof else {
-                    self.parked_persistence.queue_restore(kind);
-                    return false;
-                };
-                config.editor().set(Metadata::DISABLED_FIELD, disabled);
-                self.begin_restore_persisted_config(&config, outcome, now);
-                let stored = store_persisted_config(io, &config, proof);
-                migrate_legacy_firmware_imu_settings(io);
-                self.finish_parked_config_persistence(&config, stored, now);
-                self.alert_after_configure();
-                true
-            }
+        if let Some(proof) = lock_proof {
+            self.persist_active_config_for_lock(io, proof, now);
+            true
+        } else {
+            false
         }
     }
 
@@ -566,7 +583,7 @@ impl FloatOutBoyPackageState {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn apply_pending_custom_config(
         &mut self,
-        candidate: &mut FloatOutBoyConfigImage,
+        candidate: &mut FloatOutBoyConfig,
         bms: crate::config::BmsConfig,
         now: SystemInstant,
     ) -> bool {
@@ -577,28 +594,27 @@ impl FloatOutBoyPackageState {
         sanitize_custom_config_candidate(candidate, ride.run_state());
         self.apply_settings(candidate, bms);
         self.refresh_idle_epoch(now);
-        self.parked_persistence.request_save(candidate);
+        self.request_active_config_persistence();
         self.alert_after_configure();
         true
     }
 
     #[cfg(test)]
-    pub(super) fn replace_active_config(&mut self, config: &FloatOutBoyConfigImage) {
+    pub(super) fn replace_active_config(&mut self, config: &FloatOutBoyConfig) {
         self.apply_settings(config, config.bms().monitoring_config());
     }
 
     pub(in crate::package) fn apply_settings(
         &mut self,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
         bms: crate::config::BmsConfig,
     ) {
-        let previous = &self.serialized_config;
+        let previous = &self.config;
         let hardware_changed =
             previous.hardware_led_config_bytes() != config.hardware_led_config_bytes();
         let effects_changed = previous.led_effects_bytes() != config.led_effects_bytes();
-        let control_changed = !self.startup_configured()
-            || previous.as_bytes().get(4..180) != config.as_bytes().get(4..180);
-        self.serialized_config = *config;
+        let control_changed = !self.startup_configured() || !previous.control_section_eq(config);
+        self.config = *config;
         self.active_config_dirty = true;
         if control_changed {
             self.reconfigure_active_config();
@@ -618,7 +634,7 @@ impl FloatOutBoyPackageState {
         self.active_config_dirty = true;
         #[cfg(test)]
         {
-            let filter = self.serialized_config.filter();
+            let filter = self.config.filter();
             self.test_imu
                 .balance_filter
                 .configure(filter.mahony_kp(), filter.mahony_kp_roll());
@@ -638,7 +654,7 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn begin_restore_persisted_config(
         &mut self,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
         outcome: FloatOutBoyConfigLoadOutcome,
         now: SystemInstant,
     ) {
@@ -650,24 +666,24 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(in crate::package) fn commit_custom_config(
         &mut self,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
         now: SystemInstant,
     ) {
         self.replace_active_config(config);
-        self.parked_persistence.request_save(config);
+        let image = config.to_image();
+        self.parked_persistence.request_save(&image);
         self.refresh_idle_epoch(now);
     }
 
     pub(in crate::package) fn begin_startup_configure(
         &mut self,
-        fallback: Option<(&FloatOutBoyConfigImage, FloatOutBoyConfigLoadOutcome)>,
+        fallback: Option<(&FloatOutBoyConfig, FloatOutBoyConfigLoadOutcome)>,
         now: SystemInstant,
     ) {
         if let Some((config, outcome)) = fallback {
-            self.serialized_config = *config;
+            self.config = *config;
             self.active_config_dirty = true;
-            self.bms
-                .configure(self.serialized_config.bms().monitoring_config());
+            self.bms.configure(self.config.bms().monitoring_config());
             self.record_persisted_config(outcome);
         } else {
             #[cfg(test)]
@@ -690,7 +706,7 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn load_persisted_config_on_main_thread(&mut self, now: SystemInstant) {
         let (config, outcome) =
             vescpkg_rs::test_support::with_firmware_effects(load_persisted_config);
-        self.serialized_config = config;
+        self.config = config;
         self.record_persisted_config(outcome);
         self.initialize_time_epochs(now);
     }
@@ -731,12 +747,15 @@ impl FloatOutBoyPackageState {
         self.alert_beeper(alert);
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn serialized_config(
         &self,
-    ) -> &[u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN] {
+    ) -> [u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN] {
         // C map: `get_cfg(..., is_default=false)` serializes the current
         // `d->float_conf` image at `third_party/float-out-boy/src/main.c:2335-2356`.
-        self.serialized_config.as_bytes()
+        let mut raw = [0_u8; crate::config::FLOAT_OUT_BOY_CONFIG_LEN];
+        self.config.encode_into_bytes(&mut raw);
+        raw
     }
 
     #[cfg(test)]
@@ -744,7 +763,7 @@ impl FloatOutBoyPackageState {
         &mut self,
         config: &crate::config::FloatOutBoyConfigImage,
     ) {
-        self.serialized_config = *config;
+        self.config.decode_from_bytes(config.as_bytes());
         self.active_config_dirty = true;
         self.refresh_runtime_balance_loop_config();
         self.active_config_dirty = true;
@@ -753,8 +772,8 @@ impl FloatOutBoyPackageState {
     #[cfg(test)]
     pub(in crate::package) fn balance_config_for_test(
         &self,
-    ) -> crate::config::FloatOutBoyBalanceConfig<'_> {
-        self.serialized_config.balance()
+    ) -> crate::config::FloatOutBoyBalanceView<'_> {
+        self.config.balance()
     }
 
     #[cfg(test)]
@@ -765,8 +784,9 @@ impl FloatOutBoyPackageState {
             return false;
         };
         sanitize_custom_config_candidate(&mut candidate, ride.run_state());
+        let image = candidate.to_image();
         let stored = vescpkg_rs::test_support::with_firmware_effects(|effects| {
-            store_persisted_config(effects, &candidate, ParkedFlashProof::for_test())
+            store_persisted_config(effects, &image, ParkedFlashProof::for_test())
         });
         if stored {
             self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));

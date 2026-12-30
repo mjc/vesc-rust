@@ -1,4 +1,4 @@
-use crate::config::FloatOutBoyConfigImage;
+use crate::config::{FloatOutBoyBalanceView, FloatOutBoyConfig};
 use crate::motor_torque::{MotorTorque, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyWheelSlipState};
 use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
@@ -76,7 +76,7 @@ fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-fn nose_target(config: &FloatOutBoyConfigImage, erpm: Rpm) -> Angle {
+fn nose_target(config: &FloatOutBoyConfig, erpm: Rpm) -> Angle {
     let abs_erpm = erpm.abs().as_revolutions_per_minute();
     let variable_max = config.tiltback_variable_max();
     let variable_rate = config.tiltback_variable().value() / 1_000.0 * variable_max.signum();
@@ -106,11 +106,7 @@ fn nose_target(config: &FloatOutBoyConfigImage, erpm: Rpm) -> Angle {
     Angle::from_degrees(target)
 }
 
-fn torque_target(
-    config: crate::config::FloatOutBoyBalanceConfig<'_>,
-    torque: MotorTorque,
-    braking: bool,
-) -> Angle {
+fn torque_target(config: FloatOutBoyBalanceView<'_>, torque: MotorTorque, braking: bool) -> Angle {
     let configured_strength = if braking {
         config.torque_tilt_regen_strength().value()
     } else {
@@ -143,7 +139,7 @@ fn atr_expected_acceleration(torque: MotorTorque, erpm: Rpm, configured_ratio: P
 
 fn turn_target(
     state: &TurnTiltState,
-    config: crate::config::FloatOutBoyBalanceConfig<'_>,
+    config: FloatOutBoyBalanceView<'_>,
     strength: f32,
     erpm: Rpm,
 ) -> Angle {
@@ -160,7 +156,7 @@ fn turn_target(
     } else {
         let mut target =
             state.yaw.rate().abs().as_degrees_per_second() / LOOP_HERTZ_COMPAT * strength;
-        let boost_pct = f32::from(config.turn_tilt_erpm_boost()) / 100.0;
+        let boost_pct = config.turn_tilt_erpm_boost_f32() / 100.0;
         let boost_end = config
             .turn_tilt_erpm_boost_end()
             .as_revolutions_per_minute();
@@ -263,7 +259,7 @@ impl RideModifierState {
     #[cfg(test)]
     pub(super) fn advance(
         &mut self,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
         input: RideModifierInput,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
         self.advance_elapsed(
@@ -276,7 +272,7 @@ impl RideModifierState {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn advance_elapsed(
         &mut self,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
         input: RideModifierInput,
         elapsed: VescSeconds,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
@@ -286,7 +282,7 @@ impl RideModifierState {
 
     fn advance_modifiers(
         &mut self,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
         input: RideModifierInput,
         elapsed: VescSeconds,
     ) {
@@ -354,7 +350,7 @@ impl RideModifierState {
         )
     }
 
-    fn update_nose(&mut self, config: &FloatOutBoyConfigImage, erpm: Rpm, elapsed: VescSeconds) {
+    fn update_nose(&mut self, config: &FloatOutBoyConfig, erpm: Rpm, elapsed: VescSeconds) {
         // C map: constant/variable nose target and rate limit mirror
         // `third_party/float-out-boy/src/main.c:746-758` and configuration at `:165-173`.
         self.nose = vesc_units::numeric::slew_toward(
@@ -366,7 +362,7 @@ impl RideModifierState {
 
     fn update_torque(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
+        config: FloatOutBoyBalanceView<'_>,
         input: RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
@@ -385,7 +381,7 @@ impl RideModifierState {
 
     fn update_atr(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
+        config: FloatOutBoyBalanceView<'_>,
         input: RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
@@ -466,7 +462,7 @@ impl RideModifierState {
 
     fn update_brake(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
+        config: FloatOutBoyBalanceView<'_>,
         input: RideModifierInput,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
@@ -502,7 +498,7 @@ impl RideModifierState {
 
     fn update_turn(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
+        config: FloatOutBoyBalanceView<'_>,
         erpm: Rpm,
         direction: SmoothSetpointDirection,
         elapsed: VescSeconds,
@@ -527,7 +523,7 @@ impl RideModifierState {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn configure_smooth_setpoints(
         &mut self,
-        config: crate::config::FloatOutBoyBalanceConfig<'_>,
+        config: FloatOutBoyBalanceView<'_>,
         frequency: SampleRate,
     ) {
         self.turn.yaw_filter_alpha = vescpkg_rs::Ratio::clamped(vesc_units::numeric::ema_alpha(

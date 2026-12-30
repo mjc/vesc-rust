@@ -76,7 +76,7 @@ impl FloatOutBoyPackageState {
                 })
             }
             HapticPlayback::Play(kind) => {
-                let config = self.serialized_config.haptic();
+                let config = self.config.haptic();
                 let curve = HapticStrengthCurve::try_new(
                     config.min_strength(),
                     config.max_strength_speed(),
@@ -124,7 +124,7 @@ impl FloatOutBoyPackageState {
         if self.alert_tracker.fatal_error() {
             return Some(HapticFeedbackType::ErrorFatal);
         }
-        let config = self.serialized_config.haptic();
+        let config = self.config.haptic();
         match ride.setpoint_adjustment() {
             FloatOutBoySetpointAdjustment::PushbackDuty => {
                 let duty_cycle = self.all_data_payloads.duty_cycle().magnitude();

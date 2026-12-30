@@ -107,12 +107,12 @@ fn tune_commands_are_rejected_in_flywheel_and_handtest_modes() {
     for mode in [FloatOutBoyMode::Flywheel, FloatOutBoyMode::Handtest] {
         for &(command, payload) in commands {
             let mut state = board(FloatOutBoyRunState::Ready, mode);
-            let before = state.serialized_config;
+            let before = state.config;
             assert!(
                 !state.apply_tune_config(command, payload, SystemInstant::from_ticks(1)),
                 "command {command:?} must be rejected in mode {mode:?}"
             );
-            assert_eq!(state.serialized_config, before);
+            assert_eq!(state.config, before);
         }
     }
 }
@@ -126,14 +126,14 @@ fn tune_defaults_is_rejected_while_running() {
     use vescpkg_rs::{AngleCurrentGain, SystemInstant};
 
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         FloatOutBoyBalanceConfig::KP_FIELD,
         AngleCurrentGain::new(12.0)
-    ));
-    let before = state.serialized_config;
+    )));
+    let before = state.config;
 
     assert!(!state.apply_tune_config(TuneCommand::Defaults, &[], SystemInstant::from_ticks(1)));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 }
 
 #[test]
@@ -145,11 +145,11 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
 
     // Coarse RtTune with kp2 nibble == 0.
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
-    let before = state.serialized_config;
+    let before = state.config;
     let mut coarse = [0_u8; 16];
     coarse[0] = 0x02;
     assert!(!state.apply_tune_config(TuneCommand::Runtime, &coarse, SystemInstant::from_ticks(1)));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 
     // Full-res RtTune with kp == 0.
     let mut words = [100_u16; 34];
@@ -159,7 +159,7 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
         &full_res_payload(words),
         SystemInstant::from_ticks(1),
     ));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 
     // Full-res RtTune with kp2 == 0.
     let mut words = [100_u16; 34];
@@ -169,7 +169,7 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
         &full_res_payload(words),
         SystemInstant::from_ticks(1),
     ));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 
     // Full-res RtTune with valid non-zero kp and kp2 succeeds even with zero coarse prefix.
     let mut words = [100_u16; 34];
@@ -181,19 +181,11 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
         SystemInstant::from_ticks(1),
     ));
     assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
+        state.config.balance().kp().effective_amps_per_degree(),
         20.0
     );
     assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp2()
-            .as_amps_per_degree_per_second(),
+        state.config.balance().kp2().as_amps_per_degree_per_second(),
         0.5
     );
 }

@@ -108,7 +108,10 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
         FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(7.0)
     ));
-    state.commit_custom_config(&config, started);
+    state.commit_custom_config(
+        &crate::config::FloatOutBoyConfig::from_image(&config),
+        started,
+    );
     assert!(!state.park_persistence_for_test(started));
 
     let telemetry = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
@@ -137,7 +140,10 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
         FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
         Angle::from_degrees(8.0)
     ));
-    state.commit_custom_config(&edited_after_take, eligible_at);
+    state.commit_custom_config(
+        &crate::config::FloatOutBoyConfig::from_image(&edited_after_take),
+        eligible_at,
+    );
     state.finish_parked_config_persistence(&snapshot, true, eligible_at);
     let Some(latest) = state.take_ready_config_persistence(eligible_at) else {
         panic!("a newer config edit must stay pending after the earlier snapshot finishes");

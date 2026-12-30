@@ -134,54 +134,17 @@ fn flywheel_start_calibrates_upright_attitude_and_applies_payload_overrides() {
 
     let ride_state = state.all_data_payloads().ride_state();
     assert_eq!(ride_state.mode(), FloatOutBoyMode::Flywheel);
+    assert_f32_eq!(state.config.balance().kp().effective_amps_per_degree(), 9.0);
     assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
-        9.0
-    );
-    assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp2()
-            .as_amps_per_degree_per_second(),
+        state.config.balance().kp2().as_amps_per_degree_per_second(),
         0.5,
     );
-    assert_f32_eq!(
-        state
-            .serialized_config
-            .startup()
-            .pitch_tolerance()
-            .as_degrees(),
-        0.2
-    );
-    assert_f32_eq!(
-        state
-            .serialized_config
-            .startup()
-            .roll_tolerance()
-            .as_degrees(),
-        25.0
-    );
-    assert_f32_eq!(
-        state.serialized_config.faults().pitch_angle().as_degrees(),
-        6.0
-    );
-    assert_f32_eq!(
-        state.serialized_config.faults().roll_angle().as_degrees(),
-        35.0
-    );
-    assert_f32_eq!(
-        state.serialized_config.duty_pushback_angle().as_degrees(),
-        3.0
-    );
-    assert_f32_eq!(
-        state.serialized_config.duty_pushback_threshold().as_ratio(),
-        0.2
-    );
+    assert_f32_eq!(state.config.startup().pitch_tolerance().as_degrees(), 0.2);
+    assert_f32_eq!(state.config.startup().roll_tolerance().as_degrees(), 25.0);
+    assert_f32_eq!(state.config.faults().pitch_angle().as_degrees(), 6.0);
+    assert_f32_eq!(state.config.faults().roll_angle().as_degrees(), 35.0);
+    assert_f32_eq!(state.config.duty_pushback_angle().as_degrees(), 3.0);
+    assert_f32_eq!(state.config.duty_pushback_threshold().as_ratio(), 0.2);
 }
 
 #[test]
@@ -213,10 +176,7 @@ fn flywheel_uses_unserialized_command_values_like_float_out_boy_runtime() {
         balance.kp2,
         WireByte::new(20).scaled(0.01, 0.0, RateCurrentGain::new)
     );
-    assert_f32_eq!(
-        state.serialized_config.duty_pushback_threshold().as_ratio(),
-        0.2
-    );
+    assert_f32_eq!(state.config.duty_pushback_threshold().as_ratio(), 0.2);
 }
 
 #[test]
@@ -247,7 +207,7 @@ fn flywheel_zero_override_bytes_use_typed_runtime_defaults() {
 fn flywheel_start_rejects_first_calibration_below_seventy_degrees() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(ready_at(Angle::from_degrees(69.0), Angle::ZERO));
-    let before = state.serialized_config;
+    let before = state.config;
 
     assert!(send(
         &mut state,
@@ -260,7 +220,7 @@ fn flywheel_start_rejects_first_calibration_below_seventy_degrees() {
         state.all_data_payloads().ride_state().mode(),
         FloatOutBoyMode::Normal,
     );
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
 }
 
 #[test]
@@ -309,20 +269,22 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
         firmware.set_clock_ticks(42);
         let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
         state.idle_ticks = SystemInstant::from_ticks(7);
-        assert!(state.serialized_config.editor().set(
-            crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
-            vescpkg_rs::AngleCurrentGain::new(12.0)
-        ));
-        assert!(state.serialized_config.editor().set(
-            crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
-            true
-        ));
-        let requested = state.serialized_config;
-        assert!(state.store_serialized_config(requested.as_bytes()));
+        assert!(state.config.edit_via_wire(|editor| {
+            assert!(editor.set(
+                crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
+                vescpkg_rs::AngleCurrentGain::new(12.0)
+            ));
+            editor.set(
+                crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
+                true,
+            )
+        }));
+        let requested = state.serialized_config();
+        assert!(state.store_serialized_config(&requested));
         for _ in 0..240 {
             let _ = state.tick_beeper();
         }
-        let persisted = state.serialized_config;
+        let persisted = state.config;
         let duty_threshold = state.runtime_duty_pushback_threshold();
         let duty_angle = state.runtime_duty_pushback_angle();
         let duty_step = state.runtime_duty_pushback_step();
@@ -353,7 +315,7 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
             state.all_data_payloads().ride_state().mode(),
             FloatOutBoyMode::Normal,
         );
-        assert_eq!(state.serialized_config, persisted);
+        assert_eq!(state.config, persisted);
         assert_eq!(state.runtime_duty_pushback_threshold(), duty_threshold);
         assert_eq!(state.runtime_duty_pushback_angle(), duty_angle);
         assert_eq!(state.runtime_duty_pushback_step(), duty_step);
@@ -380,11 +342,11 @@ fn rejected_forced_recalibration_restores_the_persisted_config() {
     let firmware = FirmwareTest::new();
     firmware.set_imu_ready(true);
     let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
         vescpkg_rs::AngleCurrentGain::new(12.0)
-    ));
-    let persisted = *state.serialized_config.as_bytes();
+    )));
+    let persisted = state.serialized_config();
     assert!(state.store_serialized_config(&persisted));
     assert!(send(
         &mut state,
@@ -400,14 +362,7 @@ fn rejected_forced_recalibration_restores_the_persisted_config() {
         state.all_data_payloads().ride_state().mode(),
         FloatOutBoyMode::Flywheel,
     );
-    assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
-        9.0
-    );
+    assert_f32_eq!(state.config.balance().kp().effective_amps_per_degree(), 9.0);
 
     assert!(send(
         &mut state,
@@ -421,11 +376,7 @@ fn rejected_forced_recalibration_restores_the_persisted_config() {
         FloatOutBoyMode::Normal,
     );
     assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
+        state.config.balance().kp().effective_amps_per_degree(),
         12.0
     );
 }
@@ -639,38 +590,18 @@ fn flywheel_defaults_optional_speed_and_relaxed_roll_match_float_out_boy() {
         &flywheel_packet(&[0x85, 0, 0, 0, 0, 1, 99])
     ));
 
+    assert_f32_eq!(state.config.balance().kp().effective_amps_per_degree(), 8.0);
     assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
-        8.0
-    );
-    assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp2()
-            .as_amps_per_degree_per_second(),
+        state.config.balance().kp2().as_amps_per_degree_per_second(),
         0.3
     );
+    assert_f32_eq!(state.config.faults().roll_angle().as_degrees(), 90.0);
     assert_f32_eq!(
-        state.serialized_config.faults().roll_angle().as_degrees(),
-        90.0
-    );
-    assert_f32_eq!(
-        state
-            .serialized_config
-            .duty_pushback_speed()
-            .as_degrees_per_second(),
+        state.config.duty_pushback_speed().as_degrees_per_second(),
         49.5
     );
     assert_f32_eq!(
-        state
-            .serialized_config
-            .tiltback_return_speed()
-            .as_degrees_per_second(),
+        state.config.tiltback_return_speed().as_degrees_per_second(),
         49.5
     );
 }
@@ -778,7 +709,7 @@ fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
         konami.all_data_payloads().ride_state().mode(),
         FloatOutBoyMode::Flywheel,
     );
-    assert_eq!(konami.serialized_config, direct.serialized_config);
+    assert_eq!(konami.config, direct.config);
     assert_eq!(
         konami.active_balance_loop_config,
         direct.active_balance_loop_config
@@ -870,10 +801,10 @@ fn headlight_konami_actions_are_temporary_and_start_confirmation() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(ready_at(Angle::ZERO, Angle::ZERO));
     set_footpad(&mut state, FloatOutBoyFootpadState::None);
-    let mut config = state.serialized_config.as_bytes().to_vec();
+    let mut config = state.serialized_config();
     config[232] = crate::leds::FloatOutBoyLedMode::Both.id();
     assert!(state.store_serialized_config(&config));
-    assert!(state.serialized_config.headlights_enabled());
+    assert!(state.config.headlights_enabled());
 
     for (index, footpad) in [
         FloatOutBoyFootpadState::Right,
@@ -893,7 +824,7 @@ fn headlight_konami_actions_are_temporary_and_start_confirmation() {
         );
     }
 
-    assert!(state.serialized_config.headlights_enabled());
+    assert!(state.config.headlights_enabled());
     assert!(!state.led_runtime_status().headlights_enabled);
     assert_eq!(
         state.internal_led_confirmation_start_for_test(),
@@ -922,7 +853,7 @@ fn headlight_konami_actions_are_temporary_and_start_confirmation() {
         );
     }
 
-    assert!(state.serialized_config.headlights_enabled());
+    assert!(state.config.headlights_enabled());
     assert!(state.led_runtime_status().headlights_enabled);
     assert_eq!(
         state.internal_led_confirmation_start_for_test(),
@@ -987,13 +918,13 @@ fn either_single_footpad_aborts_flywheel_and_restores_config_without_current() {
         firmware.set_imu_ready(true);
         firmware.set_imu_attitude(Angle::ZERO, Angle::from_degrees(80.0), Angle::ZERO);
         let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
-        assert!(state.serialized_config.editor().set(
+        assert!(state.config.edit_via_wire(|editor| editor.set(
             crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
             vescpkg_rs::AngleCurrentGain::new(12.0)
-        ));
-        let requested = state.serialized_config;
-        assert!(state.store_serialized_config(requested.as_bytes()));
-        let persisted = state.serialized_config;
+        )));
+        let requested = state.serialized_config();
+        assert!(state.store_serialized_config(&requested));
+        let persisted = state.config;
         assert!(send_flywheel(
             &mut state,
             firmware.telemetry(),
@@ -1015,14 +946,7 @@ fn either_single_footpad_aborts_flywheel_and_restores_config_without_current() {
             "footpad={footpad:?}",
         );
         assert_eq!(ride_state.mode(), FloatOutBoyMode::Flywheel);
-        assert_f32_eq!(
-            state
-                .serialized_config
-                .balance()
-                .kp()
-                .effective_amps_per_degree(),
-            9.0
-        );
+        assert_f32_eq!(state.config.balance().kp().effective_amps_per_degree(), 9.0);
 
         set_footpad(&mut state, FloatOutBoyFootpadState::None);
         assert!(refresh_imu_and_finish_flywheel_restore(
@@ -1033,7 +957,7 @@ fn either_single_footpad_aborts_flywheel_and_restores_config_without_current() {
 
         let ride_state = state.all_data_payloads().ride_state();
         assert_eq!(ride_state.mode(), FloatOutBoyMode::Normal);
-        assert_eq!(state.serialized_config, persisted);
+        assert_eq!(state.config, persisted);
         assert!(state.apply_motor_control(
             firmware.motor(),
             ride_state.run_state(),
@@ -1128,7 +1052,7 @@ fn headlights_konami_only_toggles_in_ready_state() {
             FloatOutBoyMode::Normal,
         ),
     );
-    let mut config = state.serialized_config.as_bytes().to_vec();
+    let mut config = state.serialized_config();
     config[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
     assert!(state.store_serialized_config(&config));
     state.set_led_runtime_overrides(Some(true), Some(false));

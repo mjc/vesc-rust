@@ -1,4 +1,4 @@
-use crate::config::FloatOutBoyConfigImage;
+use crate::config::FloatOutBoyConfig;
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant};
 use crate::smooth_setpoint::{SmoothSetpoint, SmoothSetpointConfig, SmoothSetpointDirection};
 use vescpkg_rs::TickDuration;
@@ -239,7 +239,7 @@ impl RemoteControlState {
         raw_input: Option<SignedRatio>,
         now: SystemInstant,
         disengage_epoch: SystemInstant,
-        config: &FloatOutBoyConfigImage,
+        config: &FloatOutBoyConfig,
     ) {
         let deadband = config.input_tilt_deadband();
         let inverted = config.input_tilt_inverted();

@@ -7,7 +7,10 @@ use super::state::frequency_tracker::{
 use super::state::remote_control::request_ready_current;
 use super::state::{FloatOutBoyFlywheelOffsets, RecorderProdTag, RecorderSampleFrame};
 use crate::balance::{BalanceFilter, LoopConfig, LoopInput, LoopState, PidState};
-use crate::config::FloatOutBoyConfigImage;
+use crate::config::{
+    DEFAULT_BRAKE_CURRENT, DEFAULT_MAHONY_KP, DEFAULT_MAHONY_KP_ROLL, DEFAULT_PARKING_BRAKE_MODE,
+    FloatOutBoyConfig,
+};
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRideState, FloatOutBoyRunState};
 use vescpkg_rs::{
@@ -144,12 +147,10 @@ impl MainToImuFast {
 
 impl Default for MainToImuFast {
     fn default() -> Self {
-        let default_config = FloatOutBoyConfigImage::default();
-        let motor_control = default_config.motor_control();
         Self {
             cfg_gen: 0,
             events_gen: 0,
-            brake_current: motor_control.brake_current(),
+            brake_current: DEFAULT_BRAKE_CURRENT,
             setpoint_board: Angle::ZERO,
             setpoint_brake_tilt: Angle::ZERO,
             electrical_speed: ElectricalSpeed::default(),
@@ -160,7 +161,7 @@ impl Default for MainToImuFast {
             motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
             move_target: None,
             ride_state: FloatOutBoyRideState::default(),
-            parking_brake_mode: motor_control.parking_brake_mode(),
+            parking_brake_mode: DEFAULT_PARKING_BRAKE_MODE,
             traction_control: false,
         }
     }
@@ -177,12 +178,10 @@ pub(in crate::package) struct MainToImuConfigPayload {
 
 impl Default for MainToImuConfigPayload {
     fn default() -> Self {
-        let config = FloatOutBoyConfigImage::default();
-        let filter = config.filter();
         Self {
-            active_balance_loop_config: config.balance_loop_config(),
-            mahony_kp: filter.mahony_kp(),
-            mahony_kp_roll: filter.mahony_kp_roll(),
+            active_balance_loop_config: FloatOutBoyConfig::default_balance_loop_config(),
+            mahony_kp: DEFAULT_MAHONY_KP,
+            mahony_kp_roll: DEFAULT_MAHONY_KP_ROLL,
             flywheel_offsets: FloatOutBoyFlywheelOffsets::default(),
         }
     }
@@ -300,10 +299,8 @@ impl Default for ImuCore {
 }
 
 fn default_balance_filter() -> BalanceFilter {
-    let config = FloatOutBoyConfigImage::default();
-    let filter = config.filter();
     let mut balance_filter = BalanceFilter::default();
-    balance_filter.configure(filter.mahony_kp(), filter.mahony_kp_roll());
+    balance_filter.configure(DEFAULT_MAHONY_KP, DEFAULT_MAHONY_KP_ROLL);
     balance_filter
 }
 

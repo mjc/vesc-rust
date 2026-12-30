@@ -1,7 +1,13 @@
-use super::FloatOutBoyConfigEditor;
 use super::{
-    FloatOutBoyBalanceConfig as B, FloatOutBoyConfigImage as C, FloatOutBoyFaultConfig as F,
-    FloatOutBoyMotorControlConfig as M, FloatOutBoyStartupConfig as S,
+    B_DARKRIDE_ENABLED, B_REVERSESTOP_ENABLED, F_BRAKE_CURRENT, F_DUTY_PUSHBACK_ANGLE,
+    F_DUTY_PUSHBACK_SPEED, F_DUTY_PUSHBACK_THRESHOLD, F_KP, F_KP2, F_PITCH_ANGLE,
+    F_PITCH_TOLERANCE, F_ROLL_ANGLE, F_ROLL_TOLERANCE, F_TILTBACK_RETURN_SPEED,
+    F_TILTBACK_VARIABLE_MAX, FloatOutBoyConfig,
+};
+#[cfg(test)]
+use super::{
+    FloatOutBoyBalanceConfig as B, FloatOutBoyConfigEditor, FloatOutBoyConfigImage as C,
+    FloatOutBoyFaultConfig as F, FloatOutBoyMotorControlConfig as M, FloatOutBoyStartupConfig as S,
 };
 use vescpkg_rs::{Angle, AngleCurrentGain, AngularVelocity, RateCurrentGain, Ratio};
 
@@ -49,6 +55,7 @@ impl FloatOutBoyFlywheelConfig {
     }
 }
 
+#[cfg(test)]
 impl FloatOutBoyConfigEditor<'_> {
     pub(crate) fn apply_flywheel_overrides(&mut self, config: FloatOutBoyFlywheelConfig) {
         let duty_speed_raw = i16::from(config.duty_speed_half_deg_s).saturating_mul(50);
@@ -86,5 +93,39 @@ impl FloatOutBoyConfigEditor<'_> {
         for (field, raw) in raw_u8_writes {
             let _ = self.set_raw_u8(field, raw);
         }
+    }
+}
+
+impl FloatOutBoyConfig {
+    pub(crate) fn apply_flywheel_overrides(&mut self, config: FloatOutBoyFlywheelConfig) {
+        let duty_speed_raw = i16::from(config.duty_speed_half_deg_s).saturating_mul(50);
+        let duty_speed = f32::from(duty_speed_raw) / 100.0;
+        let float_writes = [
+            (F_PITCH_TOLERANCE, 20.0 / 100.0),
+            (F_ROLL_TOLERANCE, 2_500.0 / 100.0),
+            (F_KP, f32::from(raw_or(config.kp_raw, 80)) / 10.0),
+            (F_KP2, f32::from(raw_or(config.kp2_raw, 30)) / 100.0),
+            (
+                F_DUTY_PUSHBACK_ANGLE,
+                f32::from(raw_or(config.duty_angle_raw, 20).saturating_mul(10)) / 100.0,
+            ),
+            (
+                F_DUTY_PUSHBACK_THRESHOLD,
+                f32::from(raw_or(config.duty_threshold_raw.min(100), 10).saturating_mul(10))
+                    / 1_000.0,
+            ),
+            (F_DUTY_PUSHBACK_SPEED, duty_speed),
+            (F_TILTBACK_RETURN_SPEED, duty_speed),
+            (F_BRAKE_CURRENT, 0.0),
+            (F_TILTBACK_VARIABLE_MAX, 0.0),
+            (F_PITCH_ANGLE, 6.0),
+            (F_ROLL_ANGLE, if config.relaxed_roll { 90.0 } else { 35.0 }),
+        ];
+        self.apply_handtest_safety_overrides();
+        for (index, value) in float_writes {
+            self.set_float(index, value);
+        }
+        self.set_byte(B_DARKRIDE_ENABLED, 0);
+        self.set_byte(B_REVERSESTOP_ENABLED, 0);
     }
 }

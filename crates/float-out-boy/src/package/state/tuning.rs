@@ -460,6 +460,7 @@ fn runtime_tune_zeroes_kp(payload: &[u8]) -> bool {
 }
 
 impl FloatOutBoyPackageState {
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn apply_tune_config(
         &mut self,
         command: TuneCommand,
@@ -475,42 +476,49 @@ impl FloatOutBoyPackageState {
                 if running {
                     return false;
                 }
-                self.serialized_config.reset_tune_defaults_in_place();
+                self.config.reset_tune_defaults_in_place();
                 true
             }
             TuneCommand::Runtime => {
                 if running && runtime_tune_zeroes_kp(payload) {
                     return false;
                 }
-                let mut editor = self.serialized_config.editor();
-                edit_runtime_tune(&mut editor, payload);
+                let mut image = C::defaults();
+                self.config.encode_to_image(&mut image);
+                edit_runtime_tune(&mut image.editor(), payload);
+                self.config.decode_from_bytes(image.as_bytes());
                 payload.get(16).is_some()
             }
             TuneCommand::Tilt => {
-                let mut editor = self.serialized_config.editor();
-                if !edit_tilt_tune(&mut editor, payload) {
+                let mut image = C::defaults();
+                self.config.encode_to_image(&mut image);
+                if !edit_tilt_tune(&mut image.editor(), payload) {
                     return false;
                 }
+                self.config.decode_from_bytes(image.as_bytes());
                 self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
                 self.active_config_dirty = true;
                 return true;
             }
             TuneCommand::Other => {
-                let mut editor = self.serialized_config.editor();
-                if !edit_other_tune(&mut editor, payload) {
+                let mut image = C::defaults();
+                self.config.encode_to_image(&mut image);
+                if !edit_other_tune(&mut image.editor(), payload) {
                     return false;
                 }
-                self.beeper
-                    .set_enabled(self.serialized_config.beeper_enabled());
+                self.config.decode_from_bytes(image.as_bytes());
+                self.beeper.set_enabled(self.config.beeper_enabled());
                 self.refresh_idle_epoch(now);
                 self.active_config_dirty = true;
                 return true;
             }
             TuneCommand::Booster => {
-                let mut editor = self.serialized_config.editor();
-                if !edit_booster_tune(&mut editor, payload) {
+                let mut image = C::defaults();
+                self.config.encode_to_image(&mut image);
+                if !edit_booster_tune(&mut image.editor(), payload) {
                     return false;
                 }
+                self.config.decode_from_bytes(image.as_bytes());
                 self.refresh_runtime_balance_loop_config();
                 self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
                 self.active_config_dirty = true;
@@ -523,8 +531,7 @@ impl FloatOutBoyPackageState {
         // Runtime packets can change modifier filter speeds and time constants.
         self.reconfigure_active_config();
         if command == TuneCommand::Defaults {
-            self.beeper
-                .set_enabled(self.serialized_config.beeper_enabled());
+            self.beeper.set_enabled(self.config.beeper_enabled());
         }
         self.refresh_idle_epoch(now);
         true

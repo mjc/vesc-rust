@@ -157,8 +157,8 @@ fn evaluate_can_engage(
         FloatOutBoyFootpadState::Both => true,
         FloatOutBoyFootpadState::None => false,
         FloatOutBoyFootpadState::Left | FloatOutBoyFootpadState::Right => {
-            state.serialized_config.faults().dual_switch()
-                || (state.serialized_config.startup().simplestart_enabled()
+            state.config.faults().dual_switch()
+                || (state.config.startup().simplestart_enabled()
                     && (system_time_ticks.wrapping_duration_since(state.disengage_ticks)
                         > TickDuration::saturating_from_secs(2)
                         || system_time_ticks.wrapping_duration_since(state.engage_ticks)
@@ -180,7 +180,7 @@ fn evaluate_upright_faults(
     let pitch_abs = pitch.abs();
     let roll_abs = phase.imu_roll.abs();
     let motor_erpm = phase.motor_erpm;
-    let faults = state.serialized_config.faults();
+    let faults = state.config.faults();
     let flywheel = ride_state.mode() == FloatOutBoyMode::Flywheel;
     let half_erpm = faults.adc_half_erpm().rpm();
 
@@ -301,7 +301,7 @@ fn evaluate_running_faults(
         return outcome;
     }
 
-    let faults = state.serialized_config.faults();
+    let faults = state.config.faults();
     if pitch_abs > faults.pitch_angle() && remote_setpoint_abs < REMOTE_SETPOINT_FAULT_ANGLE {
         if system_time_ticks.wrapping_duration_since(state.faults.angle_pitch)
             > faults.pitch_delay().saturating_to_ticks()
@@ -321,7 +321,7 @@ fn startup_ready_beep(
     state: &FloatOutBoyPackageState,
 ) -> (Option<FloatOutBoyBeepReason>, FloatOutBoyBeeperAlert) {
     let warning_threshold = pack_voltage_threshold(
-        state.serialized_config.low_voltage_threshold(),
+        state.config.low_voltage_threshold(),
         state.motor_config.battery_cell_count,
     ) + Voltage::from_volts(5.0);
     let battery_voltage = state.all_data_payloads.motor_battery_voltage().voltage();
@@ -339,8 +339,8 @@ fn evaluate_ready_engagement(
     let ride_state = phase.ride_state;
     let roll_abs = phase.imu_roll.abs();
     let motor_erpm = phase.motor_erpm;
-    let faults = state.serialized_config.faults();
-    let startup = state.serialized_config.startup();
+    let faults = state.config.faults();
+    let startup = state.config.startup();
     let dirty_landing_margin = ride_state.mode() != FloatOutBoyMode::Flywheel
         && startup.dirty_landings_enabled()
         && state
@@ -395,7 +395,7 @@ impl ImuRuntimeSnapshot {
 }
 
 fn footpad_warning(state: &FloatOutBoyPackageState, tick: &ControlTick) -> bool {
-    let warning_erpm = if state.serialized_config.foot_beep_enabled() {
+    let warning_erpm = if state.config.foot_beep_enabled() {
         Rpm::from_revolutions_per_minute(2_000.0)
     } else {
         Rpm::from_revolutions_per_minute(100_000.0)
@@ -431,7 +431,7 @@ fn prepare_tick(
     state.ride_modifiers.aggregate_yaw(imu.yaw, elapsed);
     let (ride_state, darkride_alert) = state.darkride.refresh_state(
         ride_state,
-        state.serialized_config.faults().darkride_enabled(),
+        state.config.faults().darkride_enabled(),
         imu_roll.abs(),
         state.disengage_ticks,
         system_time_ticks,
@@ -474,7 +474,7 @@ fn decide_transition(
             phase.motor_erpm,
             state.runtime_board_setpoint,
             system_time_ticks,
-            state.serialized_config.faults().reversestop_enabled(),
+            state.config.faults().reversestop_enabled(),
             elapsed,
         );
     }
@@ -547,10 +547,7 @@ fn apply_temperature_protection(
 
     if tiltback {
         phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackTemperature);
-        *target = directional_angle(
-            state.serialized_config.low_voltage_pushback_angle(),
-            phase.motor_erpm,
-        );
+        *target = directional_angle(state.config.low_voltage_pushback_angle(), phase.motor_erpm);
     } else {
         phase.set_adjustment(FloatOutBoySetpointAdjustment::None);
     }
@@ -568,7 +565,7 @@ fn apply_protective_setpoint(
     target: &mut Angle,
 ) {
     let high_voltage_threshold = pack_voltage_threshold(
-        state.serialized_config.high_voltage_threshold(),
+        state.config.high_voltage_threshold(),
         state.motor_config.battery_cell_count,
     );
     let battery_voltage = state.all_data_payloads.motor_battery_voltage().voltage();
@@ -577,11 +574,11 @@ fn apply_protective_setpoint(
     let cell_high = bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE);
     let cell_low = bms_faults.contains(BmsFaults::CELL_UNDER_VOLTAGE);
     let low_voltage_threshold = pack_voltage_threshold(
-        state.serialized_config.low_voltage_threshold(),
+        state.config.low_voltage_threshold(),
         state.motor_config.battery_cell_count,
     );
     let speed = state.all_data_payloads.vehicle_speed().speed();
-    let speed_threshold = state.serialized_config.speed_pushback_threshold();
+    let speed_threshold = state.config.speed_pushback_threshold();
 
     if duty > state.runtime_duty_pushback_threshold().as_ratio() {
         *target = directional_angle(state.runtime_duty_pushback_angle(), phase.motor_erpm);
@@ -604,19 +601,14 @@ fn apply_protective_setpoint(
         phase.beeper_alert = Some(FloatOutBoyBeeperAlert::Short(3));
         if tiltback {
             phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackHighVoltage);
-            *target = directional_angle(
-                state.serialized_config.high_voltage_pushback_angle(),
-                phase.motor_erpm,
-            );
+            *target =
+                directional_angle(state.config.high_voltage_pushback_angle(), phase.motor_erpm);
         } else {
             phase.set_adjustment(FloatOutBoySetpointAdjustment::None);
         }
     } else if bms_faults.contains(BmsFaults::CONNECTION) {
         phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackError);
-        *target = directional_angle(
-            state.serialized_config.high_voltage_pushback_angle(),
-            phase.motor_erpm,
-        );
+        *target = directional_angle(state.config.high_voltage_pushback_angle(), phase.motor_erpm);
         phase.beep_reason = FloatOutBoyBeepReason::BmsConnection;
         phase.beeper_alert = Some(FloatOutBoyBeeperAlert::Long(3));
     } else if apply_temperature_protection(state, telemetry, bms_faults, phase, target) {
@@ -633,10 +625,8 @@ fn apply_protective_setpoint(
             || cell_low;
         if tiltback {
             phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackLowVoltage);
-            *target = directional_angle(
-                state.serialized_config.low_voltage_pushback_angle(),
-                phase.motor_erpm,
-            );
+            *target =
+                directional_angle(state.config.low_voltage_pushback_angle(), phase.motor_erpm);
         } else {
             phase.set_adjustment(FloatOutBoySetpointAdjustment::None);
             *target = Angle::ZERO;
@@ -671,24 +661,21 @@ fn adjustment_step(
     use FloatOutBoySetpointAdjustment as Adjustment;
     match adjustment {
         Adjustment::None => state.runtime_tiltback_return_step_elapsed(elapsed),
-        Adjustment::Centering => vesc_units::numeric::angle_step(
-            state.serialized_config.startup().startup_speed(),
-            elapsed,
-        ),
+        Adjustment::Centering => {
+            vesc_units::numeric::angle_step(state.config.startup().startup_speed(), elapsed)
+        }
         Adjustment::ReverseStop => Angle::from_degrees(100.0 * elapsed.as_seconds()),
         Adjustment::PushbackSpeed | Adjustment::PushbackDuty => {
             state.runtime_duty_pushback_step_elapsed(elapsed)
         }
         Adjustment::PushbackHighVoltage
         | Adjustment::PushbackTemperature
-        | Adjustment::PushbackError => vesc_units::numeric::angle_step(
-            state.serialized_config.high_voltage_pushback_speed(),
-            elapsed,
-        ),
-        Adjustment::PushbackLowVoltage => vesc_units::numeric::angle_step(
-            state.serialized_config.low_voltage_pushback_speed(),
-            elapsed,
-        ),
+        | Adjustment::PushbackError => {
+            vesc_units::numeric::angle_step(state.config.high_voltage_pushback_speed(), elapsed)
+        }
+        Adjustment::PushbackLowVoltage => {
+            vesc_units::numeric::angle_step(state.config.low_voltage_pushback_speed(), elapsed)
+        }
     }
 }
 
@@ -728,7 +715,7 @@ fn select_running_board_target(
             if !darkride.is_active()
                 && state
                     .reverse_stop
-                    .should_enter(state.serialized_config.faults().reversestop_enabled())
+                    .should_enter(state.config.faults().reversestop_enabled())
             {
                 target = state.reverse_stop.setpoint();
                 phase.set_adjustment(FloatOutBoySetpointAdjustment::ReverseStop);
@@ -783,7 +770,7 @@ fn advance_running_control(
 ) {
     let acceleration = state.motor_kinematics.motion.average();
     let high_voltage_threshold = pack_voltage_threshold(
-        state.serialized_config.high_voltage_threshold(),
+        state.config.high_voltage_threshold(),
         state.motor_config.battery_cell_count,
     );
     let battery_voltage = state.all_data_payloads.motor_battery_voltage().voltage();
@@ -809,7 +796,7 @@ fn advance_running_control(
         vesc_units::numeric::slew_toward(state.runtime_board_setpoint, target, step);
     state.runtime_board_setpoint = board_setpoint;
     let remote_setpoint = state.remote_control.update_input_tilt_elapsed(
-        darkride.apply_sign(state.serialized_config.input_tilt_angle_limit()),
+        darkride.apply_sign(state.config.input_tilt_angle_limit()),
         elapsed,
     );
     let setpoints = if darkride.is_active() {
@@ -821,7 +808,7 @@ fn advance_running_control(
             .motor_torque_constant()
             .torque_from_current(state.all_data_payloads.filtered_motor_current().current());
         state.ride_modifiers.advance_elapsed(
-            &state.serialized_config,
+            &state.config,
             RideModifierInput {
                 base_setpoint: board_setpoint,
                 remote_setpoint,
@@ -910,8 +897,7 @@ pub(super) fn refresh(
         advance_running_control(state, telemetry, system_time_ticks, &mut phase, elapsed);
         if phase.ride_state.mode() != FloatOutBoyMode::Flywheel
             && phase.ride_state.setpoint_adjustment() == FloatOutBoySetpointAdjustment::PushbackDuty
-            && (state.serialized_config.duty_beep_enabled()
-                || state.serialized_config.duty_pushback_angle().is_zero())
+            && (state.config.duty_beep_enabled() || state.config.duty_pushback_angle().is_zero())
         {
             continuous_beep = true;
             phase.beep_reason = FloatOutBoyBeepReason::Duty;
@@ -969,15 +955,16 @@ mod tests {
         use crate::config::FloatOutBoyConfigImage as Field;
         use vescpkg_rs::{AngularVelocity, VescSeconds};
         let mut state = FloatOutBoyPackageState::default();
-        let mut editor = state.serialized_config.editor();
-        assert!(editor.set(
-            Field::HIGH_VOLTAGE_PUSHBACK_SPEED_FIELD,
-            AngularVelocity::from_degrees_per_second(2.5)
-        ));
-        assert!(editor.set(
-            Field::LOW_VOLTAGE_PUSHBACK_SPEED_FIELD,
-            AngularVelocity::from_degrees_per_second(4.0)
-        ));
+        state.config.edit_via_wire(|editor| {
+            assert!(editor.set(
+                Field::HIGH_VOLTAGE_PUSHBACK_SPEED_FIELD,
+                AngularVelocity::from_degrees_per_second(2.5)
+            ));
+            assert!(editor.set(
+                Field::LOW_VOLTAGE_PUSHBACK_SPEED_FIELD,
+                AngularVelocity::from_degrees_per_second(4.0)
+            ));
+        });
         for (mode, speed) in [
             (Adjustment::PushbackHighVoltage, 2.5),
             (Adjustment::PushbackLowVoltage, 4.0),

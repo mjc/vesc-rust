@@ -213,9 +213,7 @@ impl FloatOutBoyPackageState {
             self.alert_beeper(FloatOutBoyBeeperAlert::Short(3));
         }
 
-        self.serialized_config
-            .editor()
-            .apply_flywheel_overrides(config);
+        self.config.apply_flywheel_overrides(config);
         self.flywheel.activate(config);
         self.reconfigure_active_config();
         self.active_config_dirty = true;
@@ -243,14 +241,14 @@ impl FloatOutBoyPackageState {
 
     pub(super) fn runtime_duty_pushback_threshold(&self) -> Ratio {
         self.flywheel.active.map_or_else(
-            || self.serialized_config.duty_pushback_threshold(),
+            || self.config.duty_pushback_threshold(),
             FloatOutBoyFlywheelConfig::duty_threshold,
         )
     }
 
     pub(super) fn runtime_duty_pushback_angle(&self) -> Angle {
         self.flywheel.active.map_or_else(
-            || self.serialized_config.duty_pushback_angle(),
+            || self.config.duty_pushback_angle(),
             FloatOutBoyFlywheelConfig::duty_angle,
         )
     }
@@ -262,7 +260,7 @@ impl FloatOutBoyPackageState {
 
     pub(super) fn runtime_duty_pushback_step_elapsed(&self, elapsed: VescSeconds) -> Angle {
         let speed = self.flywheel.active.map_or_else(
-            || self.serialized_config.duty_pushback_speed(),
+            || self.config.duty_pushback_speed(),
             FloatOutBoyFlywheelConfig::duty_speed,
         );
         vesc_units::numeric::angle_step(speed, elapsed)
@@ -275,14 +273,14 @@ impl FloatOutBoyPackageState {
 
     pub(super) fn runtime_tiltback_return_step_elapsed(&self, elapsed: VescSeconds) -> Angle {
         let speed = self.flywheel.active.map_or_else(
-            || self.serialized_config.tiltback_return_speed(),
+            || self.config.tiltback_return_speed(),
             FloatOutBoyFlywheelConfig::duty_speed,
         );
         vesc_units::numeric::angle_step(speed, elapsed)
     }
 
     pub(super) fn refresh_runtime_balance_loop_config(&mut self) {
-        let mut config = self.serialized_config.balance_loop_config();
+        let mut config = self.config.balance_loop_config();
         if let Some(flywheel) = self.flywheel.active {
             config.kp = flywheel.kp();
             config.kp2 = flywheel.kp2();

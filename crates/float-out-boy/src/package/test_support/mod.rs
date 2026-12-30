@@ -112,7 +112,7 @@ pub(super) fn editable_config_from_bytes(bytes: &[u8]) -> FloatOutBoyConfigImage
 pub(super) fn editable_config_from_state(
     state: &FloatOutBoyPackageState,
 ) -> FloatOutBoyConfigImage {
-    editable_config_from_bytes(state.serialized_config())
+    editable_config_from_bytes(&state.serialized_config())
 }
 
 pub(super) fn store_config(state: &mut FloatOutBoyPackageState, config: &FloatOutBoyConfigImage) {

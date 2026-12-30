@@ -70,7 +70,7 @@ fn seed_startup_config_from_eeprom(
     };
     if loaded {
         let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-            let _ = state.stage_startup_config_payload(payload);
+            state.stage_startup_config_bytes(&image);
         });
     }
     loaded

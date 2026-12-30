@@ -13,7 +13,7 @@ use super::state::{
     snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfigImage};
+use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, FloatOutBoyConfigImage};
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedsConfig,
 };
@@ -159,24 +159,32 @@ pub(crate) fn spawn_float_out_boy_threads(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
+fn take_pending_config_bytes(
+    shared: &FloatOutBoyShared,
+    pending_ack: Option<u32>,
+    raw: &mut [u8; FLOAT_OUT_BOY_CONFIG_LEN],
+) -> Option<u32> {
+    shared
+        .pending_config
+        .with_unapplied(|seq, words| {
+            if pending_ack == Some(seq) {
+                None
+            } else {
+                unpack_bytes_le(words, raw);
+                Some(seq)
+            }
+        })
+        .flatten()
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_pending_config_mailbox(
     shared: &FloatOutBoyShared,
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
 ) {
     let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-    let Some(seq) = shared
-        .pending_config
-        .with_unapplied(|seq, words| {
-            if state.pending_config_ack() == Some(seq) {
-                None
-            } else {
-                unpack_bytes_le(words, &mut raw);
-                Some(seq)
-            }
-        })
-        .flatten()
-    else {
+    let Some(seq) = take_pending_config_bytes(shared, state.pending_config_ack(), &mut raw) else {
         return;
     };
     state.record_pending_config_ack(seq);
@@ -425,7 +433,7 @@ fn run_main_thread_startup_config(
     if let Some(result) = seeded_result {
         return Some(result);
     }
-    let mut config = FloatOutBoyConfigImage::default();
+    let mut config = FloatOutBoyConfig::ZEROED;
     let outcome = super::state::load_persisted_config_into(io, &mut config);
     shared.main_state.with_mut(&mut seed.main_state, |state| {
         configure(state, Some((&config, outcome)))

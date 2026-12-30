@@ -79,13 +79,13 @@ fn new_state() -> FloatOutBoyPackageState {
 fn runtime_only_tunes_leave_persisted_config_unchanged_across_restart() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
         AngleCurrentGain::new(15.0)
-    ));
-    let candidate = state.serialized_config;
-    assert!(state.store_serialized_config(candidate.as_bytes()));
-    let persisted_config = state.serialized_config;
+    )));
+    let candidate = state.serialized_config();
+    assert!(state.store_serialized_config(&candidate));
+    let persisted_config = state.config;
     let mut persisted_image = [0; FLOAT_OUT_BOY_EEPROM_LEN];
     assert!(
         firmware
@@ -111,9 +111,9 @@ fn runtime_only_tunes_leave_persisted_config_unchanged_across_restart() {
         assert_eq!(current_image, persisted_image);
     }
 
-    assert_ne!(state.serialized_config, persisted_config);
+    assert_ne!(state.config, persisted_config);
     let restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
-    assert_eq!(restarted.serialized_config, persisted_config);
+    assert_eq!(restarted.config, persisted_config);
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn active_balance_loop_config_tracks_each_tune_edit_before_main_reconfigure() {
         apply_tune_packet(&mut state, &firmware, packet);
         assert_eq!(
             state.active_balance_loop_config,
-            state.serialized_config.balance_loop_config(),
+            state.config.balance_loop_config(),
             "tune command {} left cached balance settings stale",
             packet[1]
         );
@@ -202,10 +202,7 @@ fn runtime_tune_reconfigures_once_after_applying_all_blocks() {
     assert!(send(&mut state, &firmware, 42, &packet));
     assert_eq!(state.idle_ticks, SystemInstant::from_ticks(42));
     assert!(!state.internal_led_refresh_pending_for_test());
-    assert_ne!(
-        state.serialized_config,
-        crate::config::FloatOutBoyConfigImage::defaults()
-    );
+    assert_ne!(state.config, crate::config::FloatOutBoyConfig::defaults());
 }
 
 #[test]
@@ -243,15 +240,15 @@ fn non_reconfigure_tune_commands_preserve_idle_epoch_like_refloat() {
 fn booster_command_decodes_nibbles_and_acknowledges_like_float_out_boy() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
 
     assert!(send(&mut state, &firmware, 0, BOOSTER_PACKET,));
 
-    let balance = state.serialized_config.balance();
+    let balance = state.config.balance();
     assert_eq!(balance.booster_angle(), Angle::from_degrees(8.0));
     assert_eq!(balance.booster_ramp(), Angle::from_degrees(12.0));
     assert_eq!(
@@ -280,12 +277,12 @@ fn booster_command_decodes_nibbles_and_acknowledges_like_float_out_boy() {
 fn booster_command_rejects_wrong_payload_length_without_alerting() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
-    let before = state.serialized_config;
+    let before = state.config;
 
     assert!(!send(
         &mut state,
@@ -299,7 +296,7 @@ fn booster_command_rejects_wrong_payload_length_without_alerting() {
             0x21,
         ],
     ));
-    assert_eq!(state.serialized_config, before);
+    assert_eq!(state.config, before);
     assert_eq!(state.tick_beeper(), None);
 }
 
@@ -307,21 +304,21 @@ fn booster_command_rejects_wrong_payload_length_without_alerting() {
 fn runtime_tune_applies_all_three_float_out_boy_blocks_and_long_acknowledgement() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
     let balance_filter_before_tune = state.test_imu.balance_filter;
 
     assert!(send(&mut state, &firmware, 0, RUNTIME_TUNE_PACKET,));
 
     let mut expected_balance_filter = balance_filter_before_tune;
-    let filter = state.serialized_config.filter();
+    let filter = state.config.filter();
     expected_balance_filter.configure(filter.mahony_kp(), filter.mahony_kp_roll());
     assert_eq!(state.test_imu.balance_filter, expected_balance_filter);
 
-    let bytes = state.serialized_config.as_bytes();
+    let bytes = state.serialized_config();
     for (offset, expected) in [
         (4, [0x00, 0xB4]),
         (6, [0x00, 0x64]),
@@ -376,7 +373,7 @@ fn extended_runtime_tune_applies_cutoff_orientation_and_speed_fields() {
 
     assert!(send(&mut state, &firmware, 0, &packet));
 
-    let config = state.serialized_config;
+    let config = state.config;
     assert_eq!(config.filter().mahony_kp_roll(), MahonyRollGain::new(1.4));
     assert_eq!(
         config.balance().turn_tilt_start_angle(),
@@ -412,17 +409,10 @@ fn full_resolution_runtime_tune_overrides_coarse_tune_fields() {
     assert!(send(&mut state, &firmware, 0, &packet));
 
     assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
+        state.config.balance().kp().effective_amps_per_degree(),
         60.0
     );
-    assert_eq!(
-        state.serialized_config.balance().turn_tilt_erpm_boost(),
-        10_000
-    );
+    assert_eq!(state.config.balance().turn_tilt_erpm_boost(), 10_000);
 }
 
 #[test]
@@ -431,14 +421,16 @@ fn runtime_tune_zero_speed_fields_preserve_existing_atr_filter_limits() {
 
     for optional_extended_speeds in [None, Some(0x03), Some(0x30)] {
         let mut state = new_state();
-        assert!(state.serialized_config.editor().set(
-            crate::config::FloatOutBoyBalanceConfig::ATR_FILTER_ON_SPEED_LIMIT_FIELD,
-            AngularVelocity::from_degrees_per_second(8.0)
-        ));
-        assert!(state.serialized_config.editor().set(
-            crate::config::FloatOutBoyBalanceConfig::ATR_FILTER_OFF_SPEED_LIMIT_FIELD,
-            AngularVelocity::from_degrees_per_second(10.0)
-        ));
+        assert!(state.config.edit_via_wire(|editor| {
+            assert!(editor.set(
+                crate::config::FloatOutBoyBalanceConfig::ATR_FILTER_ON_SPEED_LIMIT_FIELD,
+                AngularVelocity::from_degrees_per_second(8.0)
+            ));
+            editor.set(
+                crate::config::FloatOutBoyBalanceConfig::ATR_FILTER_OFF_SPEED_LIMIT_FIELD,
+                AngularVelocity::from_degrees_per_second(10.0),
+            )
+        }));
 
         let mut packet = RUNTIME_TUNE_PACKET[..14].to_vec();
         packet[9] &= 0x0f;
@@ -448,7 +440,7 @@ fn runtime_tune_zero_speed_fields_preserve_existing_atr_filter_limits() {
 
         assert!(send(&mut state, &firmware, 0, &packet));
 
-        let atr = state.serialized_config.balance();
+        let atr = state.config.balance();
         assert_eq!(
             atr.atr_filter_on_speed_limit(),
             AngularVelocity::from_degrees_per_second(8.0),
@@ -466,12 +458,13 @@ fn runtime_tune_zero_speed_fields_preserve_existing_atr_filter_limits() {
 fn runtime_tune_preserves_float_out_boy_progressive_payload_lengths() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
-    let original = state.serialized_config;
+    let original = state.config;
+    let original_bytes = original.to_image();
 
     assert!(send(
         &mut state,
@@ -483,7 +476,7 @@ fn runtime_tune_preserves_float_out_boy_progressive_payload_lengths() {
             0x11,
         ],
     ));
-    assert_eq!(state.serialized_config, original);
+    assert_eq!(state.config, original);
 
     let mut block_one = [0_u8; 14];
     block_one[0] = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
@@ -491,8 +484,8 @@ fn runtime_tune_preserves_float_out_boy_progressive_payload_lengths() {
     block_one[2] = 0x22;
     assert!(send(&mut state, &firmware, 0, &block_one,));
     assert_ne!(
-        &state.serialized_config.as_bytes()[4..6],
-        &original.as_bytes()[4..6]
+        &state.serialized_config()[4..6],
+        &original_bytes.as_bytes()[4..6]
     );
 
     let mut block_two = [0_u8; 18];
@@ -501,8 +494,8 @@ fn runtime_tune_preserves_float_out_boy_progressive_payload_lengths() {
     block_two[14] = 0x22;
     assert!(send(&mut state, &firmware, 0, &block_two,));
     assert_ne!(
-        &state.serialized_config.as_bytes()[149..151],
-        &original.as_bytes()[149..151]
+        &state.serialized_config()[149..151],
+        &original_bytes.as_bytes()[149..151]
     );
     assert_eq!(state.tick_beeper(), None);
 }
@@ -513,7 +506,7 @@ fn runtime_tune_updates_setpoint_smoothing_time_constants_only_when_complete() {
     let mut state = new_state();
 
     let initial_atr = state
-        .serialized_config
+        .config
         .balance()
         .atr_filter_time_constant()
         .as_seconds();
@@ -524,7 +517,7 @@ fn runtime_tune_updates_setpoint_smoothing_time_constants_only_when_complete() {
     assert!(send(&mut state, &firmware, 0, &partial,));
     assert_f32_eq!(
         state
-            .serialized_config
+            .config
             .balance()
             .atr_filter_time_constant()
             .as_seconds(),
@@ -536,7 +529,7 @@ fn runtime_tune_updates_setpoint_smoothing_time_constants_only_when_complete() {
     let mut complete = Vec::from(RUNTIME_TUNE_PACKET);
     complete.extend_from_slice(&[0x32, 0x33, 0, 12, 24, 35, 45, 55, 65]);
     assert!(send(&mut state, &firmware, 0, &complete,));
-    let balance = state.serialized_config.balance();
+    let balance = state.config.balance();
     assert_f32_eq!(balance.atr_filter_time_constant().as_seconds(), 0.01);
     assert_f32_eq!(
         balance.atr_filter_on_speed_time_constant().as_seconds(),
@@ -569,15 +562,15 @@ fn runtime_tune_updates_setpoint_smoothing_time_constants_only_when_complete() {
 fn tilt_tune_applies_duty_settings_and_three_short_beeps() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD,
         true
-    ));
+    )));
     state.apply_config_runtime_state();
 
     assert!(send(&mut state, &firmware, 0, TILT_TUNE_PACKET,));
 
-    let bytes = state.serialized_config.as_bytes();
+    let bytes = state.serialized_config();
     assert_eq!(&bytes[64..71], &[0x00, 0xFA, 0x01, 0x2C, 0x03, 0x52, 1]);
     assert_eq!(&bytes[84..86], &[0x00, 0x96]);
     let changes = collect_beeper_ticks(&mut state, 1..=560);
@@ -599,15 +592,15 @@ fn tilt_tune_applies_duty_settings_and_three_short_beeps() {
 fn tilt_tune_optional_speed_pushback_threshold_is_cutoff_compatible() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::SPEED_PUSHBACK_THRESHOLD_FIELD,
         vescpkg_rs::WireByte::new(12)
-    ));
+    )));
 
     assert!(send(&mut state, &firmware, 0, TILT_TUNE_PACKET));
     assert_f32_eq!(
         state
-            .serialized_config
+            .config
             .speed_pushback_threshold()
             .as_kilometers_per_hour(),
         12.0
@@ -618,7 +611,7 @@ fn tilt_tune_optional_speed_pushback_threshold_is_cutoff_compatible() {
     assert!(send(&mut state, &firmware, 0, &extended));
     assert_f32_eq!(
         state
-            .serialized_config
+            .config
             .speed_pushback_threshold()
             .as_kilometers_per_hour(),
         34.0
@@ -632,7 +625,7 @@ fn tune_other_applies_startup_nose_and_input_settings_without_alerting() {
 
     assert!(send(&mut state, &firmware, 0, OTHER_TUNE_PACKET,));
 
-    let bytes = state.serialized_config.as_bytes();
+    let bytes = state.serialized_config();
     assert_eq!(&bytes[59..64], &[1, 0, 1, 1, 1]);
     assert_eq!(
         &bytes[87..102],
@@ -666,7 +659,7 @@ fn tune_other_decodes_cutoff_negative_variable_tilt_boundaries() {
 
         assert!(send(&mut state, &firmware, 0, &packet));
         assert_f32_eq!(
-            state.serialized_config.tiltback_variable_max().as_degrees(),
+            state.config.tiltback_variable_max().as_degrees(),
             expected_degrees
         );
     }
@@ -687,11 +680,7 @@ fn integer_ki_and_torque_rules_preserve_edge_values_in_semantic_reads() {
         packet.extend_from_slice(&payload);
         apply_tune_packet(&mut state, &firmware, &packet);
         assert_f32_eq!(
-            state
-                .serialized_config
-                .balance()
-                .ki()
-                .as_amps_per_degree_per_tick(),
+            state.config.balance().ki().as_amps_per_degree_per_tick(),
             expected
         );
     }
@@ -707,11 +696,7 @@ fn integer_ki_and_torque_rules_preserve_edge_values_in_semantic_reads() {
         packet.extend_from_slice(&payload);
         apply_tune_packet(&mut state, &firmware, &packet);
         assert_f32_eq!(
-            state
-                .serialized_config
-                .balance()
-                .torque_tilt_strength()
-                .value(),
+            state.config.balance().torque_tilt_strength().value(),
             f32::from(encoded) * 0.03
         );
     }
@@ -721,24 +706,21 @@ fn integer_ki_and_torque_rules_preserve_edge_values_in_semantic_reads() {
 fn integer_tilt_constant_rules_preserve_guard_edges() {
     let firmware = FirmwareTest::new();
     let mut below = new_state();
-    let baseline = below.serialized_config.tiltback_constant();
+    let baseline = below.config.tiltback_constant();
     apply_tune_packet(&mut below, &firmware, &other_tune_packet(79, 100));
-    assert_eq!(below.serialized_config.tiltback_constant(), baseline);
+    assert_eq!(below.config.tiltback_constant(), baseline);
 
     for (encoded, expected) in [(80, -10.0), (100, 0.0), (120, 10.0)] {
         let mut state = new_state();
         let mut packet = other_tune_packet(encoded, 0);
         apply_tune_packet(&mut state, &firmware, &packet);
-        assert_f32_eq!(
-            state.serialized_config.tiltback_constant().as_degrees(),
-            expected
-        );
+        assert_f32_eq!(state.config.tiltback_constant().as_degrees(), expected);
 
         packet[8] = 121;
         let mut guarded = new_state();
-        let baseline = guarded.serialized_config.tiltback_constant();
+        let baseline = guarded.config.tiltback_constant();
         apply_tune_packet(&mut guarded, &firmware, &packet);
-        assert_eq!(guarded.serialized_config.tiltback_constant(), baseline);
+        assert_eq!(guarded.config.tiltback_constant(), baseline);
     }
 }
 
@@ -747,10 +729,10 @@ fn tilt_tune_zero_return_speed_preserves_existing_value() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
     let expected = AngularVelocity::from_degrees_per_second(9.0);
-    assert!(state.serialized_config.editor().set(
+    assert!(state.config.edit_via_wire(|editor| editor.set(
         crate::config::FloatOutBoyConfigImage::TILTBACK_RETURN_SPEED_FIELD,
         expected
-    ));
+    )));
 
     apply_tune_packet(
         &mut state,
@@ -766,7 +748,7 @@ fn tilt_tune_zero_return_speed_preserves_existing_value() {
         ],
     );
 
-    assert_eq!(state.serialized_config.tiltback_return_speed(), expected);
+    assert_eq!(state.config.tiltback_return_speed(), expected);
 }
 
 #[test]
@@ -782,10 +764,7 @@ fn integer_variable_max_rules_preserve_edge_values() {
         let mut state = new_state();
         let packet = other_tune_packet(100, encoded);
         apply_tune_packet(&mut state, &firmware, &packet);
-        assert_f32_eq!(
-            state.serialized_config.tiltback_variable_max().as_degrees(),
-            expected
-        );
+        assert_f32_eq!(state.config.tiltback_variable_max().as_degrees(), expected);
     }
 }
 
@@ -830,24 +809,22 @@ fn tune_other_applies_cutoff_secondary_flags() {
 
         assert!(send(&mut state, &firmware, 0, &packet));
         assert!(
-            crate::config::FloatOutBoyConfigImage::from_serialized(
-                state.serialized_config.as_bytes()
-            )
-            .is_some(),
+            crate::config::FloatOutBoyConfigImage::from_serialized(&state.serialized_config())
+                .is_some(),
             "flags {flags:#06b} must leave serialized config reloadable"
         );
         assert_eq!(
-            state.serialized_config.faults().moving_faults_disabled(),
+            state.config.faults().moving_faults_disabled(),
             moving_faults_disabled,
             "flags {flags:#06b}",
         );
         assert_eq!(
-            state.serialized_config.foot_beep_enabled(),
+            state.config.foot_beep_enabled(),
             foot_beep_enabled,
             "flags {flags:#06b}",
         );
         assert_eq!(
-            state.serialized_config.motor_control().parking_brake_mode(),
+            state.config.motor_control().parking_brake_mode(),
             parking_brake_mode,
             "flags {flags:#06b}",
         );
@@ -858,7 +835,7 @@ fn tune_other_applies_cutoff_secondary_flags() {
 fn tune_other_preserves_float_out_boy_payload_and_value_gates() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    let original_nose = state.serialized_config.as_bytes()[67..84].to_vec();
+    let original_nose = state.serialized_config()[67..84].to_vec();
 
     assert!(!send(
         &mut state,
@@ -902,9 +879,9 @@ fn tune_other_preserves_float_out_boy_payload_and_value_gates() {
             10,
         ],
     ));
-    assert_eq!(&state.serialized_config.as_bytes()[67..84], original_nose);
+    assert_eq!(&state.serialized_config()[67..84], original_nose);
 
-    let original_input = state.serialized_config.as_bytes()[79..84].to_vec();
+    let original_input = state.serialized_config()[79..84].to_vec();
     assert!(send(
         &mut state,
         &firmware,
@@ -928,7 +905,7 @@ fn tune_other_preserves_float_out_boy_payload_and_value_gates() {
             11,
         ],
     ));
-    assert_eq!(&state.serialized_config.as_bytes()[79..84], original_input);
+    assert_eq!(&state.serialized_config()[79..84], original_input);
     assert_eq!(state.tick_beeper(), None);
 }
 
@@ -953,7 +930,7 @@ fn tune_tilt_clamps_duty_pushback_threshold_above_one_hundred_percent() {
             ],
         ));
         assert_eq!(
-            state.serialized_config.duty_pushback_threshold(),
+            state.config.duty_pushback_threshold(),
             Ratio::from_ratio_const(1.0),
             "duty byte {duty} should clamp to 1.0"
         );
@@ -961,7 +938,7 @@ fn tune_tilt_clamps_duty_pushback_threshold_above_one_hundred_percent() {
 
     assert!(send(&mut state, &firmware, 0, TILT_TUNE_PACKET,));
     assert_eq!(
-        state.serialized_config.duty_pushback_threshold(),
+        state.config.duty_pushback_threshold(),
         Ratio::from_ratio_const(0.85)
     );
 }
@@ -1016,10 +993,8 @@ fn all_tune_commands_preserve_reloadable_config_without_queuing_led_updates() {
             packet[1]
         );
         assert!(
-            crate::config::FloatOutBoyConfigImage::from_serialized(
-                state.serialized_config.as_bytes()
-            )
-            .is_some(),
+            crate::config::FloatOutBoyConfigImage::from_serialized(&state.serialized_config())
+                .is_some(),
             "tune packet cmd={} must remain reloadable from EEPROM",
             packet[1]
         );
@@ -1058,11 +1033,9 @@ mod proptests {
             let mut state = new_state();
             let _ = state.apply_tune_config(command, &payload, SystemInstant::from_ticks(1));
 
-            prop_assert_eq!(
-                &state.serialized_config.as_bytes()[..4],
-                &[0x19, 0x1a, 0x6c, 0x1b]
-            );
-            prop_assert!(crate::config::FloatOutBoyConfigImage::from_serialized(state.serialized_config.as_bytes()).is_some());
+            let bytes = state.serialized_config();
+            prop_assert_eq!(&bytes[..4], &[0x19, 0x1a, 0x6c, 0x1b]);
+            prop_assert!(crate::config::FloatOutBoyConfigImage::from_serialized(&bytes).is_some());
         }
     }
 }

@@ -22,9 +22,7 @@ impl FloatOutBoyPackageState {
         }
         if on {
             self.set_ride_mode(FloatOutBoyMode::Handtest);
-            self.serialized_config
-                .editor()
-                .apply_handtest_safety_overrides();
+            self.config.apply_handtest_safety_overrides();
             self.refresh_runtime_balance_loop_config();
             self.active_config_dirty = true;
             ModeCommandOutcome::Applied
@@ -44,7 +42,7 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn commit_handtest_restore(
         &mut self,
-        config: &crate::config::FloatOutBoyConfigImage,
+        config: &crate::config::FloatOutBoyConfig,
         outcome: super::FloatOutBoyConfigLoadOutcome,
         now: vescpkg_rs::SystemInstant,
     ) -> bool {

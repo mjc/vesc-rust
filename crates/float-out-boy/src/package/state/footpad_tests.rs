@@ -20,7 +20,7 @@ fn set_fault_thresholds(
     adc1_millivolts: u16,
     adc2_millivolts: u16,
 ) {
-    let mut config = *state.serialized_config.as_bytes();
+    let mut config = state.serialized_config();
     config[44..46].copy_from_slice(&adc1_millivolts.to_be_bytes());
     config[46..48].copy_from_slice(&adc2_millivolts.to_be_bytes());
     let config = crate::config::FloatOutBoyConfigImage::from_serialized(&config).unwrap();
@@ -28,7 +28,7 @@ fn set_fault_thresholds(
 }
 
 fn set_adc_swap(state: &mut FloatOutBoyPackageState, swapped: bool) {
-    let mut config = *state.serialized_config.as_bytes();
+    let mut config = state.serialized_config();
     config[247] = u8::from(swapped);
     let config = crate::config::FloatOutBoyConfigImage::from_serialized(&config).unwrap();
     state.replace_serialized_config_for_test(&config);

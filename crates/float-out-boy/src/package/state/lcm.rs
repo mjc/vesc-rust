@@ -147,7 +147,7 @@ pub(in crate::package) fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
 }
 
 pub(super) fn configured_brightness(
-    config: &crate::config::FloatOutBoyConfigImage,
+    config: &crate::config::FloatOutBoyConfig,
     status: crate::leds::FloatOutBoyLedRuntimeStatus,
 ) -> [u8; 3] {
     if !status.enabled {
@@ -405,9 +405,7 @@ pub(in crate::package) fn encode_lights_control_response(
 
 impl FloatOutBoyPackageState {
     pub(in crate::package) fn external_leds_enabled(&self) -> bool {
-        self.serialized_config
-            .hardware_led_mode()
-            .uses_external_leds()
+        self.config.hardware_led_mode().uses_external_leds()
     }
 
     pub(in crate::package) fn lcm_sync_snapshot(&self) -> LcmSyncSnapshot {
@@ -417,7 +415,7 @@ impl FloatOutBoyPackageState {
             idle_brightness,
             status_brightness,
             external_leds_enabled: self.external_leds_enabled(),
-            lights_off_when_lifted: self.serialized_config.lights_off_when_lifted(),
+            lights_off_when_lifted: self.config.lights_off_when_lifted(),
             config_generation: self.lcm_config_gen,
         }
     }
@@ -440,10 +438,12 @@ impl FloatOutBoyPackageState {
 
     #[cfg(test)]
     pub(in crate::package) fn set_lcm_hardware_mode_for_test(&mut self, mode: FloatOutBoyLedMode) {
-        let _ = self.serialized_config.editor().set(
-            crate::config::FloatOutBoyConfigImage::HARDWARE_LED_MODE_FIELD,
-            vescpkg_rs::WireByte::new(mode.id()),
-        );
+        self.config.edit_via_wire(|editor| {
+            let _ = editor.set(
+                crate::config::FloatOutBoyConfigImage::HARDWARE_LED_MODE_FIELD,
+                vescpkg_rs::WireByte::new(mode.id()),
+            );
+        });
     }
 }
 

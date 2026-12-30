@@ -336,6 +336,35 @@ pub fn zeroed<T: ZeroInit>() -> impl AlreadyZeroedInit<T> {
     ZeroedInit::new()
 }
 
+/// Initialize `slot` in place using `init`, then run `post` on the newly
+/// initialized value without staging `T` on the stack.
+#[inline]
+#[must_use]
+pub fn init_then<T: Unpin, E, I, F>(init: I, post: F) -> impl Init<T, E>
+where
+    I: Init<T, E>,
+    F: FnOnce(&mut T),
+{
+    struct InitThen<T, E, I, F>(I, F, PhantomData<fn(T) -> E>);
+
+    impl<T: Unpin, E, I, F> Init<T, E> for InitThen<T, E, I, F>
+    where
+        I: Init<T, E>,
+        F: FnOnce(&mut T),
+    {
+        #[inline]
+        fn __init(self, slot: PinUninit<'_, T>) -> InitResult<'_, T, E> {
+            let ok = self.0.__init(slot)?;
+            // SAFETY: `ok` proves `*ok.ptr` is an exclusively owned, initialized
+            // `T` for the lifetime of `slot`, and `T: Unpin` allows mutable access.
+            (self.1)(unsafe { &mut *ok.ptr });
+            Ok(ok)
+        }
+    }
+
+    InitThen(init, post, PhantomData)
+}
+
 /// Extension trait for constructing heap-allocated pinned values in place via
 /// [`Init`].
 #[cfg(any(

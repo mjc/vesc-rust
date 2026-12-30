@@ -1,9 +1,17 @@
 use super::{
+    F_ATR_STRENGTH_DOWN, F_ATR_STRENGTH_UP, F_BOOSTER_ANGLE, F_BRAKE_BOOSTER_ANGLE, F_KI,
+    F_KP_BRAKE, F_KP2_BRAKE, F_PITCH_DELAY, F_ROLL_DELAY, F_TILTBACK_CONSTANT, F_TILTBACK_VARIABLE,
+    F_TORQUE_TILT_REGEN_STRENGTH, F_TORQUE_TILT_STRENGTH, F_TURN_TILT_STRENGTH, FloatOutBoyConfig,
+};
+#[cfg(test)]
+use super::{
     FloatOutBoyBalanceConfig as B, FloatOutBoyConfigEditor, FloatOutBoyConfigImage as C,
     FloatOutBoyFaultConfig as F,
 };
+#[cfg(test)]
 use vescpkg_rs::CustomConfigRawField;
 
+#[cfg(test)]
 const HANDTEST_RAW_OVERRIDES: [(CustomConfigRawField<2>, i16); 14] = [
     (B::KI_FIELD.raw_field(), 0),
     (B::KP_BRAKE_FIELD.raw_field(), 100),
@@ -21,6 +29,24 @@ const HANDTEST_RAW_OVERRIDES: [(CustomConfigRawField<2>, i16); 14] = [
     (F::DELAY_ROLL_FIELD.raw_field(), 50),
 ];
 
+const HANDTEST_NATIVE_OVERRIDES: [(usize, f32); 14] = [
+    (F_KI, 0.0),
+    (F_KP_BRAKE, 1.0),
+    (F_KP2_BRAKE, 1.0),
+    (F_BOOSTER_ANGLE, 100.0),
+    (F_BRAKE_BOOSTER_ANGLE, 100.0),
+    (F_TORQUE_TILT_STRENGTH, 0.0),
+    (F_TORQUE_TILT_REGEN_STRENGTH, 0.0),
+    (F_ATR_STRENGTH_UP, 0.0),
+    (F_ATR_STRENGTH_DOWN, 0.0),
+    (F_TURN_TILT_STRENGTH, 0.0),
+    (F_TILTBACK_CONSTANT, 0.0),
+    (F_TILTBACK_VARIABLE, 0.0),
+    (F_PITCH_DELAY, 0.05),
+    (F_ROLL_DELAY, 0.05),
+];
+
+#[cfg(test)]
 impl FloatOutBoyConfigEditor<'_> {
     pub(crate) fn apply_handtest_safety_overrides(&mut self) {
         // C map: HANDTEST temporarily clears these tune fields at
@@ -28,6 +54,17 @@ impl FloatOutBoyConfigEditor<'_> {
         // follow `third_party/float-out-boy/src/conf/settings.xml:3943-3981`.
         for (field, raw) in HANDTEST_RAW_OVERRIDES {
             let _ = self.set_raw_i16(field, raw);
+        }
+    }
+}
+
+impl FloatOutBoyConfig {
+    pub(crate) fn apply_handtest_safety_overrides(&mut self) {
+        // C map: HANDTEST temporarily clears these tune fields at
+        // `third_party/float-out-boy/src/main.c:1431-1444`; the serialized offsets
+        // follow `third_party/float-out-boy/src/conf/settings.xml:3943-3981`.
+        for (index, value) in HANDTEST_NATIVE_OVERRIDES {
+            self.set_float(index, value);
         }
     }
 }

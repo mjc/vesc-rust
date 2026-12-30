@@ -48,7 +48,7 @@ fn handtest_packet_toggles_ready_mode_and_safety_config_like_float_out_boy_qml()
     // QML sends COMMAND_HANDTEST at `float-out-boy/ui.qml.in:764-768`; C toggles
     // mode and temporary safety config at `third_party/float-out-boy/src/main.c:1421-1450`.
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
-    let original_config = *state.serialized_config();
+    let original_config = state.serialized_config();
 
     assert!(send(
         &mut state,
@@ -69,7 +69,7 @@ fn handtest_packet_toggles_ready_mode_and_safety_config_like_float_out_boy_qml()
         .editor()
         .apply_handtest_safety_overrides();
     assert_eq!(
-        state.serialized_config(),
+        &state.serialized_config(),
         expected_handtest_config.as_bytes()
     );
 
@@ -87,7 +87,7 @@ fn handtest_packet_toggles_ready_mode_and_safety_config_like_float_out_boy_qml()
         state.all_data_payloads().ride_state().mode(),
         FloatOutBoyMode::Normal
     );
-    assert_eq!(state.serialized_config(), &original_config);
+    assert_eq!(state.serialized_config(), original_config);
 }
 
 #[test]
@@ -169,14 +169,7 @@ fn handtest_disable_restores_eeprom_not_the_enable_time_image_like_float_out_boy
         ],
     ));
 
-    assert_f32_eq!(
-        state
-            .serialized_config
-            .balance()
-            .kp()
-            .effective_amps_per_degree(),
-        1.2
-    );
+    assert_f32_eq!(state.config.balance().kp().effective_amps_per_degree(), 1.2);
     let changes = collect_beeper_ticks(&mut state, 1..=18);
     assert_eq!(
         changes,
