@@ -1,5 +1,8 @@
-//! Cortex-M4 half of [`Ws2812Bitbang`](super::Ws2812Bitbang): the data line, the
-//! cycle counter and the per-bit transmit loop.
+//! ARMv7E-M (Cortex-M4/M7) half of [`Ws2812Bitbang`](super::Ws2812Bitbang): the
+//! data line, the `DWT->CYCCNT` cycle counter and the per-bit transmit loop.
+//!
+//! Cores without `DWT->CYCCNT` (such as ARMv6-M) fail cleanly with
+//! [`Ws2812BitbangError::CycleCounterUnavailable`](super::Ws2812BitbangError::CycleCounterUnavailable).
 
 use core::arch::asm;
 use core::hint::spin_loop;
@@ -14,11 +17,15 @@ const COREDEBUG_DEMCR_TRCENA: u32 = 1 << 24;
 const DWT_CTRL: *mut u32 = ptr::without_provenance_mut(0xE000_1000);
 const DWT_CTRL_CYCCNTENA: u32 = 1 << 0;
 const DWT_CYCCNT: *const u32 = ptr::without_provenance(0xE000_1004);
+const DWT_LAR: *mut u32 = ptr::without_provenance_mut(0xE000_1FB0);
+const DWT_LAR_UNLOCK: u32 = 0xC5AC_CE55;
 
 /// Bounds every wait on the firmware clock, in case it has stopped.
 const MAX_SPINS: u32 = 250_000;
 /// How long calibration compares the cycle counter with the firmware clock.
-const CALIBRATION_US: u16 = 100;
+/// 500 µs bounds the 512-cycle `at_cycle` bracket to about ±1% even at 48 MHz
+/// (±0.3% at 168 MHz).
+const CALIBRATION_US: u16 = 500;
 
 /// One pin's atomic set and reset bits in `GPIOx_BSRR`.
 ///
@@ -52,12 +59,6 @@ impl DataLine {
             set,
             reset,
         })
-    }
-
-    #[inline]
-    fn high(&self) {
-        // SAFETY: `bsrr` is a live register, and `set` only affects our own pin.
-        unsafe { self.bsrr.write_volatile(self.set) }
     }
 
     #[inline]
@@ -112,6 +113,9 @@ struct Pulse {
 }
 
 /// Send one frame, leaving the line low whether or not it completes.
+///
+/// Bit 0 can see a few extra cycles of cold flash fetch on Cortex-M4 before the
+/// loop sits in the ART cache; subsequent bits run hot.
 #[inline(never)]
 pub(super) fn transmit(
     line: &DataLine,
@@ -119,18 +123,26 @@ pub(super) fn transmit(
     bytes: &[u8],
 ) -> Result<(), FrameAborted> {
     line.low();
-    let mut previous = None;
-    for byte in bytes {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return Ok(());
+    };
+    let bit_cycles = |byte: u8, bit: u32| {
+        if byte & (1 << bit) == 0 {
+            timing.t0h
+        } else {
+            timing.t1h
+        }
+    };
+    // Peel bit 0 so the loop never carries an `Option<Pulse>` tag.
+    let mut pulse = send_pulse(line, bit_cycles(first, u8::BITS - 1), 0, u32::MAX)?;
+    for bit in (0..u8::BITS - 1).rev() {
+        wait_out_low_gap(timing, &pulse)?;
+        pulse = send_pulse(line, bit_cycles(first, bit), pulse.fall, timing.max_low)?;
+    }
+    for &byte in rest {
         for bit in (0..u8::BITS).rev() {
-            let high_cycles = if byte & (1 << bit) == 0 {
-                timing.t0h
-            } else {
-                timing.t1h
-            };
-            if let Some(pulse) = &previous {
-                wait_out_low_gap(timing, pulse)?;
-            }
-            previous = Some(send_pulse(line, timing, high_cycles, previous.as_ref())?);
+            wait_out_low_gap(timing, &pulse)?;
+            pulse = send_pulse(line, bit_cycles(byte, bit), pulse.fall, timing.max_low)?;
         }
     }
     Ok(())
@@ -152,22 +164,34 @@ fn wait_out_low_gap(timing: &BitbangTimingCycles, pulse: &Pulse) -> Result<(), F
 }
 
 /// Send one high pulse with interrupts masked.
-#[inline]
+///
+/// Kept out-of-line so `bsrr`, `set`, `reset`, and `DWT->CYCCNT` stay in
+/// registers without competing with `transmit`'s loop state. The call overhead
+/// lands inside the inter-bit low gap.
+#[inline(never)]
 fn send_pulse(
     line: &DataLine,
-    timing: &BitbangTimingCycles,
     high_cycles: u32,
-    previous: Option<&Pulse>,
+    prev_fall: u32,
+    max_low: u32,
 ) -> Result<Pulse, FrameAborted> {
+    let bsrr = line.bsrr;
+    let set = line.set;
+    let reset = line.reset;
     let _masked = InterruptsMasked::new();
-    // An interrupt may have run after the gap check but before masking.
-    if previous.is_some_and(|pulse| cycle_count().wrapping_sub(pulse.fall) > timing.max_low) {
+    // An interrupt may have run after the gap check but before masking. Keeping
+    // this check before `bsrr.write_volatile(set)` also absorbs Cortex-M4's
+    // one-instruction `cpsid i` skid without adding an `ISB`.
+    if cycle_count().wrapping_sub(prev_fall) > max_low {
         return Err(FrameAborted);
     }
     let rise = cycle_count();
-    line.high();
-    while cycle_count().wrapping_sub(rise) < high_cycles {}
-    line.low();
+    let deadline = rise.wrapping_add(high_cycles);
+    // SAFETY: `bsrr` is a live register, and `set`/`reset` only affect our own pin.
+    unsafe { bsrr.write_volatile(set) };
+    while cycle_count().wrapping_sub(deadline).cast_signed() < 0 {}
+    // SAFETY: see above.
+    unsafe { bsrr.write_volatile(reset) };
     Ok(Pulse {
         rise,
         fall: cycle_count(),
@@ -198,7 +222,7 @@ pub(super) fn calibrate_cycles_per_us(clock: FirmwareClock) -> Option<u32> {
     }
     let (elapsed, last) = at_cycle(|| clock.high_res_elapsed_since(start))?;
     let micros = elapsed.as_seconds() * 1.0e6;
-    if !(50.0..=10_000.0).contains(&micros) {
+    if !(400.0..=10_000.0).contains(&micros) {
         return None;
     }
     let micros = vesc_protocol::buffer::saturating_trunc_f32_to_u32(micros + 0.5);
@@ -222,10 +246,13 @@ fn at_cycle<T>(read: impl Fn() -> T) -> Option<(T, u32)> {
 
 /// Start `DWT->CYCCNT` if it is stopped, and check that it counts.
 fn enable_cycle_counter() -> Option<()> {
-    // SAFETY: both are Cortex-M4 debug registers. Setting these bits twice is
-    // harmless, and other bits keep their value, so a debugger is not disturbed.
+    // SAFETY: all three are Cortex-M4/M7 debug registers. Unlocking `DWT->LAR`
+    // is required on Cortex-M7 without a debugger and ignored (RAZ/WI) on M4.
+    // Setting these bits twice is harmless, and other bits keep their value, so
+    // a debugger is not disturbed.
     unsafe {
         set_bits(COREDEBUG_DEMCR, COREDEBUG_DEMCR_TRCENA);
+        DWT_LAR.write_volatile(DWT_LAR_UNLOCK);
         set_bits(DWT_CTRL, DWT_CTRL_CYCCNTENA);
     }
     let start = cycle_count();

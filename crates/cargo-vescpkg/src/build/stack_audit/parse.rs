@@ -178,7 +178,7 @@ fn is_unconditional_branch(mnemonic: &str) -> bool {
 fn is_read_only_sp_mnemonic(mnemonic: &str) -> bool {
     const READ_ONLY_STEMS: &[&str] = &[
         "cmp", "cmn", "tst", "teq", "str", "strb", "strh", "strd", "vstr", "stm", "stmdb", "stmia",
-        "vstm", "vstmdb", "vstmia",
+        "vstm", "vstmdb", "vstmia", "ldm", "ldmia", "ldmfd", "ldmdb", "vldm", "vldmia", "vldmdb",
     ];
     matches_thumb_mnemonic_stem(mnemonic, READ_ONLY_STEMS)
 }

@@ -645,6 +645,7 @@ fn stack_audit_handles_predicated_and_dynamic_or_unmodeled_sp_writes() {
         "00001000 <init>:\n    1000: f1ad 0d10 sub.w sp, r7, #16\n",
         "00001000 <init>:\n    1000: bc20 pop {r5, sp}\n",
         "00001000 <init>:\n    1000: e91d 0030 ldmdb sp!, {r4, r5}\n",
+        "00001000 <init>:\n    1000: e89d 2104 ldmia.w sp, {r2, r8, sp}\n",
     ] {
         let err = validate_loader_init_stack_report(unmodeled_sp)
             .expect_err("unmodeled stack-pointer write must fail closed");
@@ -653,6 +654,14 @@ fn stack_audit_handles_predicated_and_dynamic_or_unmodeled_sp_writes() {
             "{err}"
         );
     }
+
+    // Non-writeback LDM from SP that does not target SP is read-only.
+    let read_only_ldm = "\
+00001000 <init>:\n\
+    1000: e89d 1104 ldmia.w sp, {r2, r8, ip}\n\
+    1004: 4770 bx lr\n";
+    validate_loader_init_stack_report(read_only_ldm)
+        .expect("non-writeback ldmia.w sp must not be treated as an SP write");
 }
 
 #[test]

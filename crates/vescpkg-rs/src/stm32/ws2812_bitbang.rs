@@ -481,7 +481,7 @@ impl Ws2812Bitbang {
     /// [`into_pin`](Self::into_pin), or drop the strip to free it. The LEDs do not
     /// change until the first write.
     ///
-    /// Opening takes about 100 µs, while the driver measures the CPU clock to
+    /// Opening takes about 500 µs, while the driver measures the CPU clock to
     /// work out its timing.
     ///
     /// # Errors
