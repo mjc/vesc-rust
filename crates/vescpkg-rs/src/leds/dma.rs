@@ -144,14 +144,6 @@ impl DynamicDmaPulses {
         true
     }
 
-    fn set_len(&mut self, pulse_count: usize) -> bool {
-        if pulse_count == 0 || pulse_count > self.capacity() {
-            return false;
-        }
-        self.len = pulse_count;
-        true
-    }
-
     fn as_slice(&self) -> Option<&[u16]> {
         if self.len == 0 {
             return None;
@@ -486,6 +478,7 @@ impl Ws2812Strip {
         }
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn prepare_buffer(&mut self, pulse_count: usize) -> Result<(), Ws2812Error> {
         if pulse_count < 2 || pulse_count > usize::from(u16::MAX) {
             return Err(Ws2812Error::InvalidPulseCount);
@@ -510,8 +503,8 @@ impl Ws2812Strip {
             if !self.storage.ensure_capacity(pulse_count) {
                 return Err(Ws2812Error::AllocationFailed);
             }
-        } else if !self.storage.set_len(pulse_count) {
-            return Err(Ws2812Error::AllocationFailed);
+        } else {
+            self.storage.len = pulse_count;
         }
         Ok(())
     }

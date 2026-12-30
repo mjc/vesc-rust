@@ -3,10 +3,8 @@
 
 use vesc_math::DivConst;
 use vescpkg_rs::Ratio;
-use vescpkg_rs::leds::{Color, Footpads, Pattern, PixelContext};
+use vescpkg_rs::leds::{Color, Footpads, Pattern, PixelContext, tri_wave};
 
-#[cfg(test)]
-use super::FloatOutBoyLedColorOrder;
 use super::{
     COLOR_BATTERY, COLOR_CONFIRM, COLOR_FOOTPAD, COLOR_LOW_BATTERY, COLOR_RED, COLOR_RED_BAR,
     FloatOutBoyLedAnimationMode, FloatOutBoyLedBarConfig, FloatOutBoyLedTransition, LedPixel,
@@ -35,7 +33,7 @@ pub(super) fn ratio_to_q8(ratio: Ratio) -> u16 {
 }
 
 #[inline]
-const fn q8_to_u8(value: u16) -> u8 {
+fn q8_to_u8(value: u16) -> u8 {
     if value >= Q8_ONE {
         u8::MAX
     } else {
@@ -97,14 +95,6 @@ pub(super) fn blend_pixel_q8(
         .wrapping_add(s_hi.wrapping_mul(a))
         & 0xff00_ff00;
     lo | hi
-}
-
-#[cfg(test)]
-pub(super) fn blend_colors(first: LedPixel, second: LedPixel, blend: f32) -> LedPixel {
-    if blend.is_nan() {
-        return 0;
-    }
-    blend_pixel_q8(first, second, Q8_ONE, ratio_f32_to_q8(blend))
 }
 
 #[inline]
@@ -237,22 +227,6 @@ impl FloatOutBoyLedStripFrame {
             .unwrap_or(0)
     }
 
-    /// Gamma-correct (`round(c^2 / 255)`) and reorder one packed `0xWWRRGGBB` pixel for a physical strip.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn color_channels(
-        pixel: LedPixel,
-        order: FloatOutBoyLedColorOrder,
-    ) -> ([u8; 4], usize) {
-        let [white, red, green, blue] = pixel.to_be_bytes().map(|c| vesc_math::scale_u8(c, c));
-        match order {
-            FloatOutBoyLedColorOrder::Grb => ([green, red, blue, 0], 3),
-            FloatOutBoyLedColorOrder::Grbw => ([green, red, blue, white], 4),
-            FloatOutBoyLedColorOrder::Rgb => ([red, green, blue, 0], 3),
-            FloatOutBoyLedColorOrder::Wrgb => ([white, red, green, blue], 4),
-        }
-    }
-
     pub(super) fn pixels_mut(&mut self) -> &mut [LedPixel] {
         let len = self.len();
         self.pixels.get_mut(..len).unwrap_or_default()
@@ -270,10 +244,10 @@ impl FloatOutBoyLedStripFrame {
         }
     }
 
-    pub(super) fn render_footpads(
+    pub(super) fn render_footpads_q8(
         &mut self,
-        left: Ratio,
-        right: Ratio,
+        left_q8: u16,
+        right_q8: u16,
         reverse_roles: bool,
         brightness: u16,
         blend: u16,
@@ -282,9 +256,9 @@ impl FloatOutBoyLedStripFrame {
             return;
         }
         let (left_q8, right_q8) = if reverse_roles {
-            (ratio_to_q8(right), ratio_to_q8(left))
+            (right_q8, left_q8)
         } else {
-            (ratio_to_q8(left), ratio_to_q8(right))
+            (left_q8, right_q8)
         };
         let eff_blend = blend.min(left_q8.max(right_q8));
         let footpads = Footpads::new(
@@ -306,10 +280,28 @@ impl FloatOutBoyLedStripFrame {
         brightness: u16,
         blend: u16,
     ) {
-        let count = self.count;
-        let q8 = crate::protocol::saturating_trunc_f32_to_u32(
-            f32::from(count) * value.as_ratio() * 256.0,
+        self.render_status_progress_raw(
+            f32::from(self.count) * value.as_ratio(),
+            color,
+            red_end_count,
+            reverse,
+            brightness,
+            blend,
         );
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn render_status_progress_raw(
+        &mut self,
+        progress: f32,
+        color: LedPixel,
+        red_end_count: u8,
+        reverse: bool,
+        brightness: u16,
+        blend: u16,
+    ) {
+        let count = self.count;
+        let q8 = crate::protocol::saturating_trunc_f32_to_u32(progress * 256.0);
         let [frac, offset, ..] = q8.to_le_bytes();
         // Leading pixel is scaled to 70% (`179 / 256`) of its fractional fill.
         let remaining = mul_q8(u16::from(frac), 179);
@@ -344,15 +336,14 @@ impl FloatOutBoyLedStripFrame {
         brightness: u16,
         blend: u16,
     ) {
-        let len_float = f32::from(self.count);
-        let progress = len_float * battery.as_ratio();
+        let progress = f32::from(self.count) * battery.as_ratio();
         let red_count = red_bar_count_u8(self.count, red_percentage);
         let color = if progress <= f32::from(red_count) {
             COLOR_RED_BAR
         } else {
             COLOR_BATTERY
         };
-        self.render_status_progress(battery, color, 0, reverse, brightness, blend);
+        self.render_status_progress_raw(progress, color, 0, reverse, brightness, blend);
 
         if self.count == 0 || progress > 1.0 {
             return;
@@ -369,31 +360,27 @@ impl FloatOutBoyLedStripFrame {
 
     /// Paint Refloat's disabled red pulse.
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub fn render_disabled(&mut self, brightness: Ratio, time: f32) {
-        self.render_pulse_shape(COLOR_RED, 0, ratio_to_q8(brightness), time * 0.5, 3.0);
+    pub(super) fn render_disabled_q8(&mut self, brightness: u16, time: f32) {
+        self.render_pulse_shape(COLOR_RED, 0, brightness, time * 0.5, 3.0);
     }
 
     /// Paint Refloat's status-confirm pulse over this strip.
-    #[cfg(test)]
-    pub fn render_confirmation(&mut self, brightness: Ratio, progress: f32) {
-        self.render_confirmation_q8(ratio_to_q8(brightness), progress);
-    }
-
     pub(super) fn render_confirmation_q8(&mut self, brightness: u16, progress: f32) {
+        const BLEND_TIME: f32 = 0.06;
+        const INV_BLEND_TIME: f32 = 1.0 / BLEND_TIME;
+        const PERIOD: f32 = 1.0 - BLEND_TIME;
+        const PULSE_SCALE: f32 = 1.5 / (PERIOD * 0.5);
+
         let len_float = f32::from(self.count);
         let progress = progress.min(1.0);
-        let blend_time = 0.06;
-        let blend = (progress.min(1.0 - progress) / blend_time).min(1.0);
-        let period = 1.0 - blend_time;
-        let half_period = period * 0.5;
-        let progress = (progress - blend_time).min(period);
-        let pulse_lin = progress.min(period - progress) / half_period * 1.5;
+        let blend = (progress.min(1.0 - progress) * INV_BLEND_TIME).min(1.0);
+        let shifted = (progress - BLEND_TIME).min(PERIOD);
+        let pulse_lin = shifted.min(PERIOD - shifted) * PULSE_SCALE;
         let pulse = pulse_lin.min(2.0 - pulse_lin);
         let pulse = pulse * pulse;
 
         let sides = len_float * 0.1;
-        let center = len_float * 0.125;
-        let length = len_float * 0.5 - sides - center;
+        let length = len_float * (0.5 - 0.1 - 0.125);
         let offset = sides + length * (1.0 - pulse);
         let feather = len_float * 0.25;
         self.render_feathered_pulse(
@@ -408,11 +395,6 @@ impl FloatOutBoyLedStripFrame {
     }
 
     /// Render one bar animation using Q0.8 SWAR color math and HSV rainbows.
-    #[cfg(test)]
-    pub fn render_bar(&mut self, bar: &FloatOutBoyLedBarConfig, brightness: Ratio, time: f32) {
-        self.render_bar_q8(bar, ratio_to_q8(brightness), time);
-    }
-
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn render_bar_q8(
         &mut self,
@@ -444,10 +426,13 @@ impl FloatOutBoyLedStripFrame {
                 }
                 let offset = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 256.0)
                     .to_le_bytes()[0];
-                let step = 255.0 / f32::from(self.count);
+                let count = u32::from(self.count);
                 for index in 0..self.count {
-                    let delta =
-                        crate::protocol::saturating_trunc_f32_to_u8(step * f32::from(index));
+                    let delta = u32::from(index)
+                        .wrapping_mul(255)
+                        .checked_div(count)
+                        .unwrap_or(0)
+                        .to_le_bytes()[0];
                     let hue = offset.wrapping_add(delta);
                     self.render_pixel_q8(
                         usize::from(index),
@@ -480,40 +465,18 @@ impl FloatOutBoyLedStripFrame {
     }
 
     /// Render one transition over the existing source frame.
-    #[cfg(test)]
-    pub fn render_transition(
-        &mut self,
-        transition: FloatOutBoyLedTransition,
-        progress: f32,
-        cipher_map: &[u8],
-        from_bar: &FloatOutBoyLedBarConfig,
-        to_bar: &FloatOutBoyLedBarConfig,
-        on_off_fade: Ratio,
-    ) {
-        self.render_transition_inner(
-            transition,
-            progress,
-            cipher_map,
-            (from_bar.primary_color, from_bar.brightness),
-            to_bar,
-            on_off_fade,
-        );
-    }
-
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn render_transition_inner(
         &mut self,
         transition: FloatOutBoyLedTransition,
         progress: f32,
         cipher_map: &[u8],
-        from: (super::config::FloatOutBoyLedColor, Ratio),
+        from: (super::config::FloatOutBoyLedColor, u16),
         to_bar: &FloatOutBoyLedBarConfig,
-        on_off_fade: Ratio,
+        fade_q8: u16,
     ) {
-        let (from_primary_color, from_brightness) = from;
-        let from_b = ratio_to_q8(from_brightness);
+        let (from_primary_color, from_b) = from;
         let to_b = ratio_to_q8(to_bar.brightness);
-        let fade_q8 = ratio_to_q8(on_off_fade);
         let target = transition_target(to_bar);
         match transition {
             FloatOutBoyLedTransition::Fade => {
@@ -618,10 +581,11 @@ impl FloatOutBoyLedStripFrame {
         blend: u16,
     ) {
         let len_float = f32::from(self.count);
+        let inv_feather = 1.0 / feather;
         for index in 0..self.count {
             let index_float = f32::from(index);
             let distance = (index_float - offset + 1.0).min(len_float - offset - index_float);
-            let t = ratio_f32_to_q8((distance / feather).clamp(0.0, 1.0) * fade);
+            let t = ratio_f32_to_q8((distance * inv_feather).min(1.0) * fade);
             self.render_pixel_q8(
                 usize::from(index),
                 blend_colors_q8(from, to, t),
@@ -639,11 +603,11 @@ impl FloatOutBoyLedStripFrame {
         time: f32,
         center_divisor: f32,
     ) {
-        let len_float = f32::from(self.count);
-        if len_float == 0.0 {
+        if self.count == 0 {
             return;
         }
-        let progress = f32::from(smooth_wave_q8(time)) / 256.0;
+        let len_float = f32::from(self.count);
+        let progress = f32::from(smooth_wave_q8(time)) * (1.0 / 256.0);
         let center = len_float / center_divisor;
         let length = len_float * 0.5 - center;
         let offset = length * (1.0 - progress);
@@ -665,28 +629,23 @@ impl FloatOutBoyLedStripFrame {
         if self.count == 0 {
             return;
         }
-        let len_float = f32::from(self.count);
-        let tail = f32::from(self.count.div_const::<3>().saturating_add(1));
-        let time = time * 0.7;
-        let backlight = if time > 0.3 { 0.08 } else { 0.0 };
-        let first = len_float * vesc_math::fmod(time, 2.0) - 0.5 * len_float - 1.0;
-        let second = 1.5 * len_float - len_float * vesc_math::fmod(time - 1.0, 2.0);
+        // Integer triangle-bounce scan adapted from ferrous-wheel-lcm's KnightRider/PersonalScan.
+        let phase =
+            crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 90.0).to_le_bytes()[0];
+        let head_q8 =
+            u32::from(tri_wave(phase)).wrapping_mul(u32::from(self.count.saturating_sub(1)));
+        let tail = u32::from(self.count.div_const::<3>().saturating_add(1));
+        let fade_step = 256_u32.checked_div(tail).unwrap_or(256);
+        let backlight = if time > 0.43 { 20_u32 } else { 0 };
         for index in 0..self.count {
-            let idx_f = f32::from(index);
-            let mut blend = backlight;
-            for distance in [first - idx_f, idx_f - second] {
-                let candidate = if distance >= 0.0 && distance <= tail {
-                    (tail - distance) / tail
-                } else if distance > -1.0 && distance < 0.0 {
-                    distance + 1.0
-                } else {
-                    backlight
-                };
-                blend = blend.max(candidate);
-            }
+            let dist_q8 = (u32::from(index) << 8).abs_diff(head_q8);
+            let weight = 256_u32
+                .saturating_sub((dist_q8.wrapping_mul(fade_step)) >> 8)
+                .max(backlight);
+            let [b0, b1, ..] = weight.to_le_bytes();
             self.render_pixel_q8(
                 usize::from(index),
-                blend_colors_q8(secondary, primary, ratio_f32_to_q8(blend)),
+                blend_colors_q8(secondary, primary, u16::from_le_bytes([b0, b1])),
                 brightness,
                 Q8_ONE,
             );

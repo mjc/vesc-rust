@@ -299,8 +299,6 @@ pub(crate) const DMA1_BASE: usize = 0x4002_6000;
 #[cfg(any(test, target_arch = "arm"))]
 const TIM_CCMR1: usize = 0x18;
 #[cfg(any(test, target_arch = "arm"))]
-const TIM_CCMR2: usize = 0x1c;
-#[cfg(any(test, target_arch = "arm"))]
 pub(crate) const TIM_CCR1: usize = 0x34;
 #[cfg(test)]
 pub(crate) const TIM_CCR2: usize = 0x38;
@@ -340,13 +338,13 @@ pub(crate) fn stream_for(pin: OutputPin) -> super::Stm32F4CircularDmaPwm {
     super::Stm32F4CircularDmaPwm::new(super::Stm32F4CircularDmaPwmConfig {
         gpio: hardware.gpio_base(),
         gpio_pin: hardware.pad(),
-        timer: if is_tim4 { 0x4000_0800 } else { 0x4000_0400 },
-        timer_ccr: TIM_CCR1 + usize::from(channel) * 4,
-        timer_ccmr: if channel >= 2 { TIM_CCMR2 } else { TIM_CCMR1 },
-        timer_ccmr_shift: u32::from(channel & 1) * 8,
-        timer_ccer_shift: u32::from(channel) * 4,
+        timer: 0x4000_0400 + (usize::from(is_tim4) << 10),
+        timer_ccr: TIM_CCR1 + (usize::from(channel) << 2),
+        timer_ccmr: TIM_CCMR1 + (usize::from(channel & 2) << 1),
+        timer_ccmr_shift: u32::from(channel & 1) << 3,
+        timer_ccer_shift: u32::from(channel) << 2,
         timer_dma_source: 0x0200 << channel,
-        rcc_apb1_peripheral: if is_tim4 { 0x0000_0004 } else { 0x0000_0002 },
+        rcc_apb1_peripheral: 0x0000_0002 << u32::from(is_tim4),
         dma_stream: DMA1_BASE + usize::from(hardware.timer.dma_stream_offset),
         dma_channel: if is_tim4 { 0x0400_0000 } else { 0x0a00_0000 },
         dma_flag_shift: u32::from(hardware.timer.dma_flag_shift),
