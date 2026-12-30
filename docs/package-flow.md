@@ -106,10 +106,9 @@ reported. The stamp records the selected target, profile, features and
 digests of the ELF, flat payload and archive. Source and QML edits take
 effect on the next build. Use `size --build` for a fresh measurement. See [size reports](package-size.md) for symbol and archive comparisons.
 
-Run `cargo vesc build -p keel` for the Keel archive. Ordinary
-`cargo build --release -p keel` builds the Rust targets. Older scripts
-can opt into [Keel's nested release build](../crates/keel/README.md)
-with `--features legacy-release-build`.
+Run `cargo vescpkg build -p keel` (or `cargo vesc build -p keel`) for the Keel
+archive. Ordinary `cargo build --release -p keel` builds the Rust targets
+without creating a `.vescpkg` archive.
 
 ## Package inputs
 

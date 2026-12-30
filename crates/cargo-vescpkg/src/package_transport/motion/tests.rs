@@ -97,9 +97,13 @@ fn disconnect_or_controller_change_keeps_only_complete_pairs() {
 }
 
 #[cfg(unix)]
+fn encode_packet(payload: &[u8]) -> Vec<u8> {
+    vescpkg_client::encode_packet(payload).expect("VESC UART payload must be valid")
+}
+
+#[cfg(unix)]
 #[test]
 fn serial_peer_observes_only_version_and_motion_queries() {
-    use crate::vesc_uart::encode_packet;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
 
@@ -209,7 +213,6 @@ fn device_monitor_formats_table_jsonl_and_csv_and_detects_controller_change() {
 #[cfg(unix)]
 #[test]
 fn device_monitor_serial_peer_observes_only_version_and_selective_setup_reads() {
-    use crate::vesc_uart::encode_packet;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
 

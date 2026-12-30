@@ -24,10 +24,6 @@ required-features = ["hil"]
 name = "relocation_contract"
 required-features = ["cli"]
 
-[[test]]
-name = "package_release_build"
-required-features = ["cli"]
-
 [features]
 default = ["cli"]
 cli = [

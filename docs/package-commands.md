@@ -87,6 +87,5 @@ Call `session.disconnect()` explicitly when finished so transport teardown error
 ## Isolation from firmware release builds
 
 - `cargo build --release -p keel` builds Keel without the companion or package builder.
-- `cargo vesc build -p keel` creates and audits the installable archive.
-- Scripts that rely on automatic packaging can run `cargo build --release -p keel --features legacy-release-build`. This enables the optional build dependency on `cargo-vescpkg` with CLI features disabled.
+- `cargo vescpkg build -p keel` (or `cargo vesc build -p keel`) creates and audits the installable archive.
 - `vescpkg-client` does not depend on `cargo-vescpkg` or any package-specific crate, and `cargo-vescpkg` does not depend on `keel-protocol` or `refloat-protocol`.

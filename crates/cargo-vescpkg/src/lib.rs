@@ -1,7 +1,7 @@
 //! Command-line tool for building, installing, and debugging Rust VESC packages.
 
 mod build;
-pub mod build_script;
+mod build_script;
 #[cfg(feature = "cli")]
 mod cli;
 mod digest;
@@ -26,9 +26,6 @@ pub mod package_transport;
 /// Standalone `cargo vesc` command dispatcher.
 #[cfg(feature = "cli")]
 pub mod vesc;
-/// VESC UART packet encoding, decoding, and checksum helpers.
-#[cfg(feature = "cli")]
-pub mod vesc_uart;
 
 #[cfg(feature = "cli")]
 pub use cli::run_args;

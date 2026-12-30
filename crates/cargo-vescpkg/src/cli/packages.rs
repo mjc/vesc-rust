@@ -10,7 +10,7 @@ use super::{
     PackageInstallArgs, PackagePackArgs, PackageRunArgs, ResolveArgs, SizeReportArgs,
     SizeReportInput, WatchArgs,
 };
-use crate::{build, deploy, elf_audit, package_format, package_install, size_report};
+use crate::{build, deploy, elf_audit, package, package_format, package_install, size_report};
 
 pub(super) fn run_control_loop_deploy(command: DeployArgs) -> ExitCode {
     let target = match command.device.try_into_loopback_target() {
@@ -183,10 +183,7 @@ pub(super) fn run_inspect(args: InspectArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn package_inspection_text(
-    package: &package_install::VescPackage,
-    path: &std::path::Path,
-) -> String {
+fn package_inspection_text(package: &package::Package, path: &std::path::Path) -> String {
     let mut report = format!(
         "Package: {}\nDescription: {}\nPath: {}\nLisp data: {} bytes\n",
         package.name,
@@ -210,7 +207,7 @@ fn package_inspection_text(
 }
 
 fn package_inspection_json(
-    package: &package_install::VescPackage,
+    package: &package::Package,
     path: &std::path::Path,
 ) -> serde_json::Value {
     let qml = package.qml_app_ui.as_ref();
@@ -438,7 +435,7 @@ impl PackageBuildPlan {
         build::resolve_package_artifacts(root, self.cargo_options()?, build_first)
     }
 
-    fn inspect_archive(&self) -> Result<(PathBuf, package_install::VescPackage), String> {
+    fn inspect_archive(&self) -> Result<(PathBuf, package::Package), String> {
         let Self::InspectArchive(path) = self else {
             return Err("Cargo package plan does not contain an archive to inspect".to_owned());
         };

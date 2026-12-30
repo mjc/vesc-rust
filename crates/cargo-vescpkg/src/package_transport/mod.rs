@@ -434,7 +434,7 @@ fn build_lisp_upload_payload(
 
     let mut payload = Vec::with_capacity(4 + 2 + lisp.len());
     payload.extend_from_slice(&encoded_len.to_be_bytes());
-    payload.extend_from_slice(&crate::vesc_uart::crc16(lisp).to_be_bytes());
+    payload.extend_from_slice(&vescpkg_client::crc16(lisp).to_be_bytes());
     payload.extend_from_slice(lisp);
 
     Ok(payload)
@@ -626,7 +626,7 @@ fn build_qml_upload_payload(qml: &[u8], fullscreen: bool) -> Result<Vec<u8>, Pac
 
     let mut payload = Vec::with_capacity(4 + 2 + crc_input.len());
     payload.extend_from_slice(&qml_len.to_be_bytes());
-    payload.extend_from_slice(&crate::vesc_uart::crc16(&crc_input).to_be_bytes());
+    payload.extend_from_slice(&vescpkg_client::crc16(&crc_input).to_be_bytes());
     payload.extend_from_slice(&crc_input);
 
     Ok(payload)
