@@ -790,24 +790,24 @@ pub(crate) unsafe fn disable_firmware_runtime_callback_dispatch<T: 'static>(hand
     }
 }
 
-#[cfg(all(not(test), target_arch = "arm"))]
-pub(crate) fn current_native_image() -> vescpkg_rs_sys::NativeImage {
+#[cfg(target_arch = "arm")]
+pub(crate) fn current_program_address() -> u32 {
     unsafe extern "C" {
         fn __vescpkg_program_address() -> u32;
     }
     // SAFETY: `vesc_package!` emits `__vescpkg_program_address` in every ARM
     // native package image to return `&prog_ptr` without relocations.
-    vescpkg_rs_sys::NativeImage::new(unsafe { __vescpkg_program_address() })
+    unsafe { __vescpkg_program_address() }
+}
+
+#[cfg(all(not(test), target_arch = "arm"))]
+pub(crate) fn current_native_image() -> vescpkg_rs_sys::NativeImage {
+    vescpkg_rs_sys::NativeImage::new(current_program_address())
 }
 
 #[cfg(all(not(test), target_arch = "arm"))]
 fn current_firmware_header() -> Option<&'static FirmwareRuntimeHeader> {
-    unsafe extern "C" {
-        fn __vescpkg_program_address() -> u32;
-    }
-    // SAFETY: `vesc_package!` emits `__vescpkg_program_address` in every ARM
-    // native package image.
-    let prog_addr = unsafe { __vescpkg_program_address() };
+    let prog_addr = current_program_address();
     // SAFETY: `prog_addr` is this loaded package's base address; `get_arg`
     // returns null or the loader's argument pointer slot for this package.
     let slot = unsafe { crate::ffi::get_arg(prog_addr) };

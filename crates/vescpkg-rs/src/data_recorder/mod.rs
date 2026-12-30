@@ -55,6 +55,16 @@ pub struct RecordingWindow {
     duration_ticks: TickDuration,
 }
 
+fn parse_sample_rate_hz(sample_rate: SampleRate) -> Result<NonZeroU16, RecordingWindowError> {
+    let rate = sample_rate.as_hertz();
+    if !rate.is_finite() || rate < 1.0 || rate > f32::from(u16::MAX) {
+        return Err(RecordingWindowError::InvalidSampleRate);
+    }
+    let rate = vesc_protocol::buffer::saturating_trunc_f32_to_u32(rate);
+    NonZeroU16::new(u16::try_from(rate).map_err(|_| RecordingWindowError::InvalidSampleRate)?)
+        .ok_or(RecordingWindowError::InvalidSampleRate)
+}
+
 impl RecordingWindow {
     /// Validate a duration against recorder ticks and the status duration field.
     ///
@@ -87,18 +97,11 @@ impl RecordingWindow {
         sample_rate: SampleRate,
         capacity: usize,
     ) -> Result<NonZeroU8, RecordingWindowError> {
-        let rate = sample_rate.as_hertz();
-        if !rate.is_finite() || rate < 1.0 || rate > f32::from(u16::MAX) {
-            return Err(RecordingWindowError::InvalidSampleRate);
-        }
-        let rate = vesc_protocol::buffer::saturating_trunc_f32_to_u32(rate);
-        if rate == 0 || rate > u32::from(u16::MAX) {
-            return Err(RecordingWindowError::InvalidSampleRate);
-        }
+        let rate = parse_sample_rate_hz(sample_rate)?;
         let sample_count = u32::try_from(capacity)
             .map_err(|_| RecordingWindowError::DecimationOutOfRange)?
             .max(1);
-        let numerator = u64::from(rate)
+        let numerator = u64::from(rate.get())
             .checked_mul(u64::from(self.duration_ticks.as_ticks()))
             .ok_or(RecordingWindowError::DecimationOutOfRange)?;
         let denominator = u64::from(crate::SYSTEM_TICK_RATE_HZ)
@@ -474,15 +477,7 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DecimatedRecordRing<S, REC
         sample_rate: SampleRate,
         window: Option<RecordingWindow>,
     ) -> Result<(), RecordingWindowError> {
-        let rate = sample_rate.as_hertz();
-        if !rate.is_finite() || rate < 1.0 || rate > f32::from(u16::MAX) {
-            return Err(RecordingWindowError::InvalidSampleRate);
-        }
-        let rate = vesc_protocol::buffer::saturating_trunc_f32_to_u32(rate);
-        let sample_rate_hz = NonZeroU16::new(
-            u16::try_from(rate).map_err(|_| RecordingWindowError::InvalidSampleRate)?,
-        )
-        .ok_or(RecordingWindowError::InvalidSampleRate)?;
+        let sample_rate_hz = parse_sample_rate_hz(sample_rate)?;
         let effective_sample_rate = SampleRate::from_hertz(f32::from(sample_rate_hz.get()));
         let next_decimation = if self.decimation.is_auto() {
             window
@@ -671,10 +666,9 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         let capacity = storage.len().checked_div(RECORD_SIZE).unwrap_or(0);
         let sample_rate = SampleRate::from_hertz(f32::from(self.records.sample_rate_hz.get()));
         let decimation = window.decimation_for(sample_rate, capacity)?;
-        self.records.records.replace_storage(storage);
+        self.records.replace_storage(storage);
         self.stop();
         self.records.decimation = DecimationMode::Auto(decimation);
-        self.records.decimation_counter = 0;
         Ok(())
     }
 

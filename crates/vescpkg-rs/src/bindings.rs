@@ -198,25 +198,6 @@ pub(crate) trait CustomConfigBindings {
         get_cfg_xml: CustomConfigXml,
     );
 
-    /// Register package-owned custom-config callbacks.
-    ///
-    /// # Safety
-    ///
-    /// Must only be called while the firmware `VESC_IF` table is valid. All
-    /// three function pointers must be valid, executable callbacks matching
-    /// VESC's C ABI and must remain valid until package stop clears them or
-    /// firmware replaces them.
-    unsafe fn register_custom_config_callbacks(
-        &self,
-        get_cfg: CustomConfigGet,
-        set_cfg: CustomConfigSet,
-        get_cfg_xml: CustomConfigXml,
-    ) {
-        // SAFETY: the caller upholds the live-table and callback-lifetime
-        // preconditions required by `register_custom_config`.
-        unsafe { self.register_custom_config(get_cfg, set_cfg, get_cfg_xml) }
-    }
-
     /// Clear this package's custom-config callbacks.
     unsafe fn clear_custom_configs(&self);
 }
@@ -253,20 +234,6 @@ pub(crate) trait ImuReadCallbackBindings {
     /// callback must remain valid until package stop clears it or firmware
     /// replaces it.
     unsafe fn set_imu_read_callback(&self, callback: ImuReadCallback);
-
-    /// Register a package-owned IMU read callback.
-    ///
-    /// # Safety
-    ///
-    /// Must only be called while the firmware `VESC_IF` table is valid.
-    /// `callback` must be a valid, executable function pointer matching VESC's
-    /// IMU callback C ABI and must remain valid until package stop clears it or
-    /// firmware replaces it.
-    unsafe fn set_imu_read_callback_handler(&self, callback: ImuReadCallback) {
-        // SAFETY: the caller upholds the live-table and callback-lifetime
-        // preconditions required by `set_imu_read_callback`.
-        unsafe { self.set_imu_read_callback(callback) }
-    }
 
     /// Clear this package's IMU callback.
     unsafe fn clear_imu_read_callback(&self);

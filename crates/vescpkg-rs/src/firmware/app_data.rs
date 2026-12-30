@@ -486,6 +486,24 @@ pub(crate) fn invoke_stateful_app_data_handler_with_phase_count<T: AppDataHandle
     invoke_stateful_app_data_handler_with_reply::<T>(packet, &mut []).map(|(phases, _)| phases)
 }
 
+fn prepare_and_send_app_data_reply<T: PackageAppDataCallback>(
+    source: &crate::PackageStateAccess<'_, T::State>,
+    packet: AppDataPacket<'_>,
+    buffer: &mut AppDataReplyBuffer,
+) {
+    if let Some(reply) = prepare_app_data_reply::<T>(source, packet, buffer) {
+        #[cfg(not(test))]
+        reply.send_with(|bytes| {
+            let _ = crate::bindings::AppDataBindings::send_app_data_bytes(
+                &crate::bindings::RealBindings,
+                bytes,
+            );
+        });
+        #[cfg(test)]
+        let _ = reply;
+    }
+}
+
 /// Firmware ABI trampoline for a state-backed app-data handler.
 ///
 /// # Safety
@@ -501,32 +519,12 @@ pub unsafe extern "C" fn app_data_handler<T: PackageAppDataCallback>(data: *mut 
     let source = T::state_source();
     #[cfg(target_arch = "arm")]
     let _ = source.with_app_data_reply_buffer(|buffer| {
-        if let Some(reply) = prepare_app_data_reply::<T>(&source, packet, buffer) {
-            #[cfg(not(test))]
-            reply.send_with(|bytes| {
-                let _ = crate::bindings::AppDataBindings::send_app_data_bytes(
-                    &crate::bindings::RealBindings,
-                    bytes,
-                );
-            });
-            #[cfg(test)]
-            let _ = reply;
-        }
+        prepare_and_send_app_data_reply::<T>(&source, packet, buffer);
     });
     #[cfg(not(target_arch = "arm"))]
     {
         let mut buffer = AppDataReplyBuffer::new();
-        if let Some(reply) = prepare_app_data_reply::<T>(&source, packet, &mut buffer) {
-            #[cfg(not(test))]
-            reply.send_with(|bytes| {
-                let _ = crate::bindings::AppDataBindings::send_app_data_bytes(
-                    &crate::bindings::RealBindings,
-                    bytes,
-                );
-            });
-            #[cfg(test)]
-            let _ = reply;
-        }
+        prepare_and_send_app_data_reply::<T>(&source, packet, &mut buffer);
     }
 }
 
@@ -538,58 +536,36 @@ pub unsafe extern "C" fn app_data_handler<T: PackageAppDataCallback>(data: *mut 
 macro_rules! firmware_stateful_app_data_callback {
     ($callback:ty) => {
         const _: () = {
-            #[doc = "Package-local firmware app-data callback."]
-            #[inline(never)]
-            pub unsafe extern "C" fn __vescpkg_app_data_callback(data: *mut u8, len: u32) {
-                // SAFETY: firmware invokes the registered app-data callback with
-                // `data` pointing to `len` readable bytes for this call.
-                unsafe { $crate::__macro_support::app_data_handler::<$callback>(data, len) };
-            }
-
-            // SAFETY: `__vescpkg_app_data_callback` has the exact VESC app-data C ABI
-            // and is emitted inside this package image.
-            unsafe impl $crate::__macro_support::PackageAppDataCallback for $callback {
-                fn image_address() -> usize {
-                    $crate::__vescpkg_sym_image_offset!(__vescpkg_app_data_callback);
-                    $crate::__vescpkg_stack_audit_record!(
-                        $crate::__macro_support::__STACK_AUDIT_PACKET_CALLBACK,
-                        0_u32,
-                        __vescpkg_app_data_callback
-                    );
-                    __vescpkg_app_data_callback as *const () as usize
-                }
-
-                fn state_type() -> Option<core::any::TypeId> {
-                    Some(core::any::TypeId::of::<
-                        <$callback as $crate::AppDataHandler>::State,
-                    >())
-                }
-
-                #[cfg(target_arch = "arm")]
-                fn state_source() -> $crate::PackageStateAccess<'static, Self::State> {
-                    // SAFETY: `__firmware_package_state_ptr` recovers the live `Self::State`
-                    // installed by package startup in this image's ARG slot.
-                    unsafe {
-                        $crate::__macro_support::__package_state_access(
-                            <Self::State as $crate::PackageRuntimeState>::runtime_store(),
-                            || {
-                                $crate::__macro_support::__firmware_package_state_ptr::<
-                                    Self::State,
-                                >(
-                                    $crate::firmware_package_program_address!(
-                                        __vescpkg_app_data_callback
-                                    ),
-                                )
-                            },
-                        )
-                    }
-                }
-            }
+            $crate::firmware_stateful_app_data_callback!(
+                @emit
+                __vescpkg_app_data_callback,
+                $callback,
+                [],
+                [],
+                [$crate::__vescpkg_sym_image_offset!(__vescpkg_app_data_callback);]
+            );
         };
     };
     ($name:ident, $callback:ty) => {
+        $crate::firmware_stateful_app_data_callback!(
+            @emit
+            $name,
+            $callback,
+            [#[cfg_attr(all(not(test), target_arch = "arm"), unsafe(no_mangle))]],
+            [$crate::__vescpkg_image_offset!($name);],
+            []
+        );
+    };
+    (
+        @emit
+        $name:ident,
+        $callback:ty,
+        [$($fn_attr:tt)*],
+        [$($item_offset:tt)*],
+        [$($addr_offset:tt)*]
+    ) => {
         #[doc = "Package-local firmware app-data callback."]
-        #[cfg_attr(all(not(test), target_arch = "arm"), unsafe(no_mangle))]
+        $($fn_attr)*
         #[inline(never)]
         pub unsafe extern "C" fn $name(data: *mut u8, len: u32) {
             // SAFETY: firmware invokes the registered app-data callback with
@@ -597,12 +573,13 @@ macro_rules! firmware_stateful_app_data_callback {
             unsafe { $crate::__macro_support::app_data_handler::<$callback>(data, len) };
         }
 
-        $crate::__vescpkg_image_offset!($name);
+        $($item_offset)*
 
         // SAFETY: `$name` has the exact VESC app-data C ABI and is emitted
         // inside this package image.
         unsafe impl $crate::__macro_support::PackageAppDataCallback for $callback {
             fn image_address() -> usize {
+                $($addr_offset)*
                 $crate::__vescpkg_stack_audit_record!(
                     $crate::__macro_support::__STACK_AUDIT_PACKET_CALLBACK,
                     0_u32,

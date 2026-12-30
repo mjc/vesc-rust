@@ -486,6 +486,12 @@ fn nested_sections_share_image_and_encode_decode() {
     let decoded = NestedRoot::decode_from_image(&image).expect("decode sections");
     assert_eq!(decoded, cfg);
 
+    let mut wire = [0xff_u8; NestedRoot::CONFIG_LEN];
+    assert_eq!(cfg.encode(&mut wire), Some(NestedRoot::CONFIG_LEN));
+    assert_eq!(&wire, image.as_bytes());
+    let decoded_wire = NestedRoot::from_serialized(&wire).expect("decode encoded sections");
+    assert_eq!(decoded_wire, cfg);
+
     let replacement = NestedRoot {
         section_a: NestedSectionA { a: 0xabcd },
         section_b: NestedSectionB { b: 0xef },

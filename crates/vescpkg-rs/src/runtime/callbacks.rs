@@ -313,13 +313,6 @@ pub(crate) fn release_custom_config_registration() {
     CUSTOM_CONFIG_REGISTRATION_LIVE.store(false, Ordering::Release);
 }
 
-/// Release callback slots owned by the package lifecycle.
-#[cfg(target_arch = "arm")]
-pub(crate) fn release_callback_registrations() {
-    release_app_data_registration();
-    release_custom_config_registration();
-}
-
 #[cfg(not(target_arch = "arm"))]
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy)]

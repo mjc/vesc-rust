@@ -78,8 +78,6 @@ pub(crate) use callbacks::CallbackRegistrations;
 use callbacks::RuntimePayloadMeta;
 #[cfg(all(not(target_arch = "arm"), feature = "test-support", not(test)))]
 pub(crate) use callbacks::disable_callback_dispatch;
-#[cfg(target_arch = "arm")]
-pub(crate) use callbacks::release_callback_registrations;
 pub(crate) use callbacks::{
     CallbackRecorder, claim_app_data_registration, claim_custom_config_registration,
     release_app_data_registration, release_custom_config_registration,
@@ -97,6 +95,8 @@ pub(crate) use firmware::CallbackFlags;
 pub(crate) use firmware::FirmwareRuntimeHeader;
 #[cfg(all(test, not(target_arch = "arm")))]
 use firmware::allocate_and_install_firmware_runtime_with_hooks;
+#[cfg(target_arch = "arm")]
+pub(crate) use firmware::current_program_address;
 #[cfg(all(not(test), target_arch = "arm", feature = "alloc"))]
 pub(crate) use firmware::current_ws2812_leases;
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "runtime-probe")))]
