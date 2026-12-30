@@ -1323,7 +1323,13 @@ fn cargo_build_command_with_target_dir(
     if let Some(features) = &options.features {
         command.args(["--features", features]);
     }
-    command.args(["--", "-C", "relocation-model=pic"]);
+    command.args([
+        "--",
+        "-C",
+        "relocation-model=pic",
+        "-C",
+        "llvm-args=-enable-ipra",
+    ]);
     if let Some(target_dir) = nested_cargo_target_dir {
         command
             .env("CARGO_TARGET_DIR", target_dir)

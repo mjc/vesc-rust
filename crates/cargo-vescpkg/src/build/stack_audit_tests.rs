@@ -747,6 +747,23 @@ fn stack_audit_handles_jump_table_dispatch_depths_and_data_isolation() {
         validate_loader_init_stack_report(tbh_followed_by_literal_pool).is_ok(),
         "PC-relative constant pool immediately following tbh jump table must not be decoded as jump-table entries"
     );
+
+    let tbb_followed_by_nop_padded_literal_pool = "\
+00001000 <init>:\n\
+    1000: b510 push {r4, lr}\n\
+    1002: 4b03 ldr r3, [pc, #12] @ (1010 <init+0x10>)\n\
+    1006: e8df f000 tbb [pc, r0]\n\
+    100a: 0807 .short 0x0807\n\
+    100c: bf000908 .word 0xbf000908\n\
+    1010: 00007146 .word 0x00007146\n\
+    1014: 007fffff .word 0x007fffff\n\
+    1018: 2101 movs r1, #1\n\
+    101a: 2102 movs r1, #2\n\
+    101c: bd10 pop {r4, pc}\n";
+    assert!(
+        validate_loader_init_stack_report(tbb_followed_by_nop_padded_literal_pool).is_ok(),
+        "2-byte Thumb nop alignment padding before literal pool after tbb table must not be decoded as jump-table entries"
+    );
 }
 
 #[test]
