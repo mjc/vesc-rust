@@ -39,23 +39,52 @@ trait SessionAccess {
     fn with_state_mut<R>(&self, edit: impl FnOnce(&mut Session) -> R) -> R;
 }
 
+struct NoopOutput;
+
+impl Output for NoopOutput {
+    fn apply(&self, _: AuthorizedCurrent) -> Result<(), OutputFailed> {
+        Ok(())
+    }
+    fn brake(&self, _: crate::braking::AuthorizedBrake) -> Result<(), OutputFailed> {
+        Ok(())
+    }
+    fn park_zero_duty(&self, _: crate::braking::AuthorizedParkingDuty) -> Result<(), OutputFailed> {
+        Ok(())
+    }
+    fn release(&self) {}
+}
+
 impl SessionAccess for TestPackage<Keel> {
     fn with_state<R>(&self, read: impl FnOnce(&Session) -> R) -> R {
+        let mut seed = channels::WorkerSeed::for_test();
         let mut token = NoSlowIo::new_for_test();
-        self.shared().with_session(&mut token, |session| {
-            self.shared().sync_from_imu(session);
-            read(session)
-        })
+        self.shared()
+            .session
+            .with_mut(&mut seed.session, |session| {
+                let acks = self.shared().ingest_panel_updates(session, &NoopOutput);
+                self.shared().sync_from_imu(session, &mut token);
+                self.shared().sync_mirrors(session, &mut seed.mirrors, acks);
+                read(session)
+            })
+            .expect("exclusive test session access")
     }
 
     fn with_state_mut<R>(&self, edit: impl FnOnce(&mut Session) -> R) -> R {
+        let mut seed = channels::WorkerSeed::for_test();
         let mut token = NoSlowIo::new_for_test();
-        self.shared().with_session(&mut token, |session| {
-            self.shared().sync_from_imu(session);
-            let result = edit(session);
-            self.shared().sync_mirrors(session);
-            result
-        })
+        self.shared()
+            .session
+            .with_mut(&mut seed.session, |session| {
+                let acks = self.shared().ingest_panel_updates(session, &NoopOutput);
+                self.shared().sync_from_imu(session, &mut token);
+                let result = edit(session);
+                if !session.trace_actions.is_empty() {
+                    self.shared().try_drain_trace_events(session, &mut token);
+                }
+                self.shared().sync_mirrors(session, &mut seed.mirrors, acks);
+                result
+            })
+            .expect("exclusive test session access")
     }
 }
 
@@ -112,6 +141,7 @@ impl Output for Recorder {
 }
 struct Rig {
     session: Session,
+    trace: super::trace::Trace,
     motor: Recorder,
     input: Frame,
     worker: Worker,
@@ -120,12 +150,9 @@ struct Rig {
 }
 impl Default for Rig {
     fn default() -> Self {
-        let session = Session {
-            trace: super::trace::Trace::new().unwrap(),
-            ..Session::default()
-        };
         let mut rig = Self {
-            session,
+            session: Session::default(),
+            trace: super::trace::Trace::new().unwrap(),
             motor: Recorder::default(),
             worker: Worker::default(),
             brake_margin: BrakeMargin::Full,
@@ -150,6 +177,17 @@ impl Default for Rig {
     }
 }
 impl Rig {
+    fn flush_trace(&mut self) {
+        self.session.trace_actions.apply_to(&mut self.trace);
+        self.session.trace_frozen = self.trace.frozen();
+    }
+
+    fn packet(&mut self, data: &[u8], now: SystemInstant) -> Option<[u8; 64]> {
+        self.flush_trace();
+        self.session
+            .packet_with_trace(data, now, &self.motor, &mut self.trace)
+    }
+
     fn set_speed(&mut self, speed: f32) {
         self.input.sample.speed = Speed::from_meters_per_second(speed);
         let board = keel_core::ride::BoardParams::pint();
@@ -163,15 +201,13 @@ impl Rig {
             .input
             .acquired
             .wrapping_add(TickDuration::from_ticks(5));
-        let status = self
-            .session
-            .packet(b"KEEL\x02\x00", t, &self.motor)
-            .unwrap();
+        let status = self.packet(b"KEEL\x02\x00", t).unwrap();
         let mut packet = *b"KEEL\x02\x04\0\0\0\0";
         packet[6..].copy_from_slice(&status[8..12]);
-        self.session.packet(&packet, t, &self.motor).unwrap();
+        self.packet(&packet, t).unwrap();
     }
     fn run(&mut self, n: usize, pads: Pads) {
+        self.flush_trace();
         for _ in 0..n {
             self.input.acquired = self
                 .input
@@ -196,8 +232,10 @@ impl Rig {
                 },
                 time,
                 &self.motor,
+                &mut self.trace,
             );
             let Some(job) = self.worker.take(&mut self.session, time, &self.motor) else {
+                self.flush_trace();
                 if matches!(self.session.control, ControlState::Braking { .. }) {
                     continue;
                 }
@@ -218,6 +256,7 @@ impl Rig {
                 Diagnostics::default(),
                 &self.motor,
             );
+            self.flush_trace();
         }
     }
     fn engaged() -> Self {
@@ -234,13 +273,10 @@ impl Rig {
             .input
             .acquired
             .wrapping_add(TickDuration::from_ticks(5));
-        let status = self
-            .session
-            .packet(b"KEEL\x02\x00", t, &self.motor)
-            .unwrap();
+        let status = self.packet(b"KEEL\x02\x00", t).unwrap();
         let mut request = *b"KEEL\x02\x09\0\0\0\0";
         request[6..10].copy_from_slice(&status[8..12]);
-        self.session.packet(&request, t, &self.motor).unwrap();
+        self.packet(&request, t).unwrap();
         self.input.protection = Protection::Available(Bounds::try_symmetric(55.).unwrap());
     }
 }

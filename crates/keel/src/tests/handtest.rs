@@ -145,9 +145,7 @@ fn handtest_uses_rolling_at_seven_degrees_and_one_meter_per_second_without_timeo
     rig.session.watchdog_at(time, &rig.motor);
     assert!(rig.session.is_armed());
     assert_eq!(rig.session.mode_code(), 1);
-    rig.session
-        .packet(b"KEEL\x02\x03", time, &rig.motor)
-        .unwrap();
+    rig.packet(b"KEEL\x02\x03", time).unwrap();
     assert!(!rig.session.is_armed());
     assert_eq!(rig.session.mode_code(), 0);
 }
@@ -262,6 +260,7 @@ fn exercise_footpad(drive: f32, brake: f32, expected: f32) {
     fw.set_imu_ready(true);
     let package = fw.start_package::<Keel>().unwrap();
     package.dispatch_app_data(b"KEEL\x02\x03").unwrap();
+    package.with_state(|_| {});
     let mut worker = Worker::default();
     let mut ticks = 0;
     let mut simulate = |a, b, n| {
@@ -298,6 +297,7 @@ fn exercise_footpad(drive: f32, brake: f32, expected: f32) {
         let mut select = *b"KEEL\x02\x04\0\0\0\0";
         select[6..].copy_from_slice(&status.as_bytes().unwrap()[8..12]);
         let selected = package.dispatch_app_data(&select).unwrap();
+        package.with_state(|_| {});
         assert_eq!(&selected.as_bytes().unwrap()[5..8], &[1, 1, 1]);
         let issued = fw.current_command_count();
         let releases = fw.motor_release_count();
@@ -319,6 +319,7 @@ fn exercise_footpad(drive: f32, brake: f32, expected: f32) {
         assert_eq!(fw.motor_release_count(), releases);
         assert!(package.with_state_mut(|s| s.is_driving()));
         package.dispatch_app_data(b"KEEL\x02\x03").unwrap();
+        package.with_state(|_| {});
     }
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
     assert_eq!(fw.current_command_count(), fw.reset_timeout_count());
@@ -330,14 +331,9 @@ fn arming_needs_a_fresh_board_reply_and_cannot_restart_an_active_session() {
     let t = rig.input.acquired.wrapping_add(TickDuration::from_ticks(5));
     let mut request = *b"KEEL\x02\x04\0\0\0\0";
     request[6..].copy_from_slice(&t.as_ticks().to_le_bytes());
-    assert_eq!(rig.session.packet(&request, t, &rig.motor).unwrap()[5], 0);
+    assert_eq!(rig.packet(&request, t).unwrap()[5], 0);
     rig.run(400, Pads::Released);
-    assert_eq!(
-        rig.session
-            .packet(&request, rig.input.acquired, &rig.motor)
-            .unwrap()[5],
-        0
-    );
+    assert_eq!(rig.packet(&request, rig.input.acquired).unwrap()[5], 0);
     rig.arm();
     rig.run(55, Pads::Released);
     rig.run(80, Pads::Both);
@@ -438,11 +434,11 @@ fn old_panel_requests_cannot_arm_the_higher_limit() {
     let mut rig = Rig::default();
     let t = rig.input.acquired.wrapping_add(TickDuration::from_ticks(5));
     for op in [1, 2] {
-        rig.session.packet(b"KEEL\x02\x00", t, &rig.motor).unwrap();
+        rig.packet(b"KEEL\x02\x00", t).unwrap();
         let mut request = *b"KEEL\x02\x00\0\0\0\0";
         request[5] = op;
         request[6..].copy_from_slice(&t.as_ticks().to_le_bytes());
-        assert!(rig.session.packet(&request, t, &rig.motor).is_none());
+        assert!(rig.packet(&request, t).is_none());
         assert!(!rig.session.is_armed());
     }
 }
@@ -469,12 +465,7 @@ fn handtest_rebuild_and_stop_preserve_custom_board_params() {
         request[8 + i * 4..12 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
     request[52..54].copy_from_slice(&15_u16.to_le_bytes());
-    assert_eq!(
-        rig.session
-            .packet(&request, rig.input.acquired, &rig.motor)
-            .unwrap()[6],
-        1
-    );
+    assert_eq!(rig.packet(&request, rig.input.acquired).unwrap()[6], 1);
     let params = rig.session.settings.board();
     assert!((params.kt_nm_per_a() - 0.4).abs() < 1e-6);
     let mut custom = Handtest::with_params(params);

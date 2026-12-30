@@ -1,10 +1,9 @@
 use super::*;
 
 fn request(r: &mut Rig, op: &[u8]) -> Option<[u8; 64]> {
-    r.session.packet(
+    r.packet(
         op,
         r.input.acquired.wrapping_add(TickDuration::from_ticks(6)),
-        &r.motor,
     )
 }
 fn page(header: &[u8; 64], index: u16) -> [u8; 12] {
@@ -79,11 +78,11 @@ fn trace_freezes_in_order_across_both_wraps_without_issuing_current() {
     r.arm();
     assert!(r.session.is_armed());
     assert!(request(&mut r, b"KEEL\x02\x06").is_some());
-    assert!(r.session.trace.frozen());
+    assert!(r.trace.frozen());
     r.run(55, Pads::Released);
     r.run(85, Pads::Both);
     assert!(r.session.is_driving());
-    assert!(!r.session.trace.frozen());
+    assert!(!r.trace.frozen());
     request(&mut r, b"KEEL\x02\x03").unwrap();
     assert!(request(&mut r, &page(&head, 0)).is_none());
     let new = request(&mut r, b"KEEL\x02\x06").unwrap();
@@ -117,6 +116,7 @@ fn trace_preserves_contact_edge_and_previous_command_after_logger_stop() {
         },
         f.acquired,
         &r.motor,
+        &mut r.trace,
     );
     r.session.lifecycle_stop(Stop::Contact, &r.motor);
     assert_eq!(r.motor.releases.get(), 1);

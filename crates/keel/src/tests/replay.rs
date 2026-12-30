@@ -34,7 +34,7 @@ impl<'a> Replay<'a> {
         fw.set_imu_ready(true);
         fw.set_plot_available(!matches!(plot, Plot::Unavailable));
         let worker = package
-            .spawn_worker_harness::<Worker>(())
+            .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
             .expect("registered worker");
         if !matches!(plot, Plot::Off) {
             assert!(package.dispatch_terminal(&[c"plot", c"on"]));
@@ -410,7 +410,9 @@ fn partial_service_startup_releases_resources_before_restart() {
     assert_eq!(fw.ws2812_retained_buffer_count(), 0);
     fw.set_ws2812_fail_setup(false);
     let restarted = fw.start_package::<Keel>().unwrap();
-    let worker = restarted.spawn_worker_harness::<Worker>(()).unwrap();
+    let worker = restarted
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
+        .unwrap();
     assert!(restarted.dispatch_terminal(&[c"status"]));
     drop(worker);
     assert_eq!(restarted.stop(), PackageStopDisposition::Drop);

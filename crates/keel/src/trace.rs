@@ -170,6 +170,80 @@ pub(crate) const fn limit_reason(reason: RollingLimit) -> keel_protocol::StopRea
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TraceAction {
+    Reset,
+    BeginRundown(keel_protocol::StopReason),
+    CloseRundown,
+    Freeze(Option<keel_protocol::StopReason>),
+}
+
+const TRACE_ACTION_QUEUE_CAPACITY: usize = 8;
+
+/// Fixed-capacity queue of trace state transitions emitted by `Session` and
+/// applied to the cold `PackageMutex<TraceDomain>` (or test `Trace`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TraceActionQueue {
+    actions: [Option<TraceAction>; TRACE_ACTION_QUEUE_CAPACITY],
+    len: usize,
+}
+
+impl Default for TraceActionQueue {
+    fn default() -> Self {
+        Self {
+            actions: [None; TRACE_ACTION_QUEUE_CAPACITY],
+            len: 0,
+        }
+    }
+}
+
+impl TraceActionQueue {
+    pub(crate) fn push(&mut self, action: TraceAction) {
+        if matches!(action, TraceAction::Reset) {
+            self.actions = [None; TRACE_ACTION_QUEUE_CAPACITY];
+            if let Some(slot) = self.actions.first_mut() {
+                *slot = Some(action);
+                self.len = 1;
+            }
+            return;
+        }
+        if let Some(slot) = self.actions.get_mut(self.len) {
+            *slot = Some(action);
+            self.len = self.len.saturating_add(1);
+        } else if let Some(last) = self.actions.last_mut() {
+            *last = Some(action);
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn take(&mut self) -> ([Option<TraceAction>; TRACE_ACTION_QUEUE_CAPACITY], usize) {
+        let out = (self.actions, self.len);
+        self.actions = [None; TRACE_ACTION_QUEUE_CAPACITY];
+        self.len = 0;
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_to(&mut self, trace: &mut Trace) {
+        let (actions, len) = self.take();
+        for action in actions.into_iter().take(len).flatten() {
+            apply_action(trace, action);
+        }
+    }
+}
+
+pub(crate) fn apply_action(trace: &mut Trace, action: TraceAction) {
+    match action {
+        TraceAction::Reset => trace.reset(),
+        TraceAction::BeginRundown(stop) => trace.begin_rundown(stop),
+        TraceAction::CloseRundown => trace.close_rundown(),
+        TraceAction::Freeze(stop) => trace.freeze(stop),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TraceRequest {
     Summary,
     Page { id: u32, start: u16, count: u8 },

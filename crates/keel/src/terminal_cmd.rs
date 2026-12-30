@@ -94,6 +94,19 @@ impl StatefulTerminalHandler<super::KeelShared> for KeelTerminal {
                     .imu_timing
                     .read()
                     .map_or(VescSeconds::ZERO, |timing| timing.max_callback);
+                let (persistence, config_revision) =
+                    if let Some(pending) = shared.unapplied_pending_config() {
+                        let status = match tel.effective_persistence() {
+                            super::ConfigPersistenceStatus::Writing
+                            | super::ConfigPersistenceStatus::WritingWithPending => {
+                                super::ConfigPersistenceStatus::WritingWithPending
+                            }
+                            _ => super::ConfigPersistenceStatus::Pending,
+                        };
+                        (status, pending.revision)
+                    } else {
+                        (tel.effective_persistence(), tel.config_revision)
+                    };
                 let snapshot = Status {
                     control: tel.effective_control(),
                     count: reading_env.as_ref().map_or(tel.count, |env| env.seq),
@@ -102,8 +115,8 @@ impl StatefulTerminalHandler<super::KeelShared> for KeelTerminal {
                         r.firmware_fault.active_and_wire_code().1
                     }),
                     fault_events: tel.fault_events,
-                    persistence: tel.effective_persistence(),
-                    config_revision: tel.config_revision,
+                    persistence,
+                    config_revision,
                     saved_config_revision: tel.effective_saved_revision(),
                     max_work: tel.max_work,
                     max_callback,
@@ -124,13 +137,17 @@ impl StatefulTerminalHandler<super::KeelShared> for KeelTerminal {
                 format_status_line(&mut log, snapshot, fault_desc, abi_rev);
             }
             Command::Config => {
-                let Some(snapshot) = shared.config_snapshot.read() else {
-                    log.write_bytes(b"busy");
-                    let _ = log.flush(io);
-                    return;
-                };
                 let mut settings = crate::settings::KeelSettings::DEFAULT;
-                snapshot.copy_effective_settings(&mut settings);
+                if let Some(pending) = shared.unapplied_pending_config() {
+                    settings.copy_from_snapshot(&pending.settings);
+                } else {
+                    let Some(snapshot) = shared.config_snapshot.read() else {
+                        log.write_bytes(b"busy");
+                        let _ = log.flush(io);
+                        return;
+                    };
+                    snapshot.copy_effective_settings(&mut settings);
+                }
                 let snapshot = ConfigSnapshot {
                     board: settings.board(),
                     resistance: settings.resistance(),
