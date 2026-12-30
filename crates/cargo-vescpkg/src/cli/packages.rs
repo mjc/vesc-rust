@@ -10,53 +10,7 @@ use super::{
     PackageInstallArgs, PackagePackArgs, PackageRunArgs, ResolveArgs, SizeReportArgs,
     SizeReportInput, WatchArgs,
 };
-use crate::{build, deploy, elf_audit, package, package_format, package_install, size_report};
-
-pub(super) fn run_control_loop_deploy(command: DeployArgs) -> ExitCode {
-    let target = match command.device.try_into_target() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("control-loop-deploy failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let compression = command.build.compression;
-    let plan = PackageBuildPlan::from_build_args(command.build);
-    let package_path = match build_package(&plan) {
-        Ok(package_path) => package_path,
-        Err(error) => {
-            eprintln!("control-loop-deploy build failed: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    let options = package_install::PackageInstallOptions {
-        skip_qml: command.skip_qml,
-        compression,
-        plain_progress: command.plain_progress,
-    };
-    match package_install::install_over_ble_with_options(&package_path, target.clone(), options) {
-        Ok(report) => println!("Installed {}", report.package_name),
-        Err(error) => {
-            eprintln!("control-loop-deploy install failed: {error}");
-            return ExitCode::from(1);
-        }
-    }
-    match deploy::run_control_loop_probe(target, |event| println!("control-loop: {event}")) {
-        Ok(report) => {
-            println!(
-                "control-loop-deploy ok: samples={} elapsed={:?} jitter={:?}",
-                report.statuses().len(),
-                report.elapsed(),
-                report.timing().jitter(),
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("control-loop-deploy probe failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
+use crate::{build, elf_audit, package, package_format, package_install, size_report};
 
 pub(super) fn run_deploy(command: DeployArgs) -> ExitCode {
     let compression = command.build.compression;

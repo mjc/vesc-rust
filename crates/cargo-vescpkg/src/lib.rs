@@ -19,9 +19,6 @@ mod size_report;
 
 #[cfg(feature = "cli")]
 pub mod deploy;
-/// Loopback target and report types.
-#[cfg(feature = "cli")]
-pub mod loopback;
 #[cfg(feature = "cli")]
 pub mod package_install;
 /// Package install transport implementations and BLE command helpers.

@@ -143,14 +143,9 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         vescpkg_client::DeviceTarget::SerialPort("/dev/cu.usbmodem303".to_owned())
     );
 
-    let Command::Deploy(deploy_usb) = parse_args([
-        "cargo-vescpkg",
-        "deploy",
-        "-p",
-        "vesc-example-loopback",
-        "--usb",
-    ])
-    .expect("deploy with --usb") else {
+    let Command::Deploy(deploy_usb) =
+        parse_args(["cargo-vescpkg", "deploy", "-p", "keel", "--usb"]).expect("deploy with --usb")
+    else {
         panic!("expected Deploy");
     };
     assert_eq!(
@@ -164,14 +159,18 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
     for conflicting in [
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--usb",
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--device",
@@ -179,18 +178,46 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--port",
             "/dev/cu.usbmodem303",
             "--address",
             "AA:BB",
         ],
-        vec!["cargo-vescpkg", "loopback", "--usb", "--device", "VESC"],
-        vec!["cargo-vescpkg", "loopback", "--usb", "--address", "AA:BB"],
-        vec!["cargo-vescpkg", "loopback", "--device", "VESC", "--usb"],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
+            "--usb",
+            "--device",
+            "VESC",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
+            "--usb",
+            "--address",
+            "AA:BB",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
+            "--device",
+            "VESC",
+            "--usb",
+        ],
+        vec![
+            "cargo-vescpkg",
+            "device",
+            "firmware",
+            "identity",
             "--device",
             "VESC",
             "--port",
@@ -198,7 +225,9 @@ fn parse_args_maps_serial_port_and_usb_flags_and_rejects_ble_conflicts() {
         ],
         vec![
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--address",
             "AA:BB",
             "--port",

@@ -25,24 +25,9 @@ const CLIPPY_FLAGS: &[&str] = &["-D", "warnings"];
 // Keep in sync with crates that intentionally opt out of `[workspace.lints]`
 // until their `clippy::pedantic` warnings are cleared.
 const NON_PEDANTIC_PACKAGES: &[&str] = &["cargo-vescpkg", "xtask"];
-const ARM_CLIPPY_PACKAGES: &[&str] = &[
-    "vesc-example-alloc-smoke",
-    "vesc-example-control-loop-smoke",
-    "keel",
-    "float-out-boy",
-];
-const SAFE_EXAMPLES: &[&str] = &[
-    "examples/alloc-smoke",
-    "examples/control-loop-smoke",
-    "crates/keel",
-    "crates/float-out-boy",
-];
-const PACKAGING_EXAMPLES: &[&str] = &[
-    "float-out-boy",
-    "vesc-example-alloc-smoke",
-    "vesc-example-control-loop-smoke",
-    "keel",
-];
+const ARM_CLIPPY_PACKAGES: &[&str] = &["keel", "float-out-boy"];
+const SAFE_EXAMPLES: &[&str] = &["crates/keel", "crates/float-out-boy"];
+const PACKAGING_EXAMPLES: &[&str] = &["float-out-boy", "keel"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -1884,14 +1869,14 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         let parsed = parse_args(&[
             "deploy".to_owned(),
             "-p".to_owned(),
-            "vesc-example-loopback".to_owned(),
+            "keel".to_owned(),
             "--device".to_owned(),
             "VESC BLE UART".to_owned(),
         ])
         .expect("valid deploy invocation");
         match parsed {
             Task::Deploy(invocation) => {
-                assert_eq!(invocation.package.as_deref(), Some("vesc-example-loopback"));
+                assert_eq!(invocation.package.as_deref(), Some("keel"));
                 assert_eq!(
                     invocation.target,
                     DeployTarget::Device("VESC BLE UART".to_owned())
@@ -2005,8 +1990,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
         );
 
         let explicit_package =
-            parse_args(&["deploy".to_owned(), "-pvesc-example-loopback".to_owned()])
-                .expect("deploy");
+            parse_args(&["deploy".to_owned(), "-pkeel".to_owned()]).expect("deploy");
         let Task::Deploy(explicit_package) = explicit_package else {
             panic!("expected deploy")
         };
@@ -2022,14 +2006,14 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "deploy",
                 "--device",
                 "VESC BLE UART",
-                "-pvesc-example-loopback",
+                "-pkeel",
             ]
         );
 
         let explicit_target = parse_args(&[
             "deploy".to_owned(),
             "-p".to_owned(),
-            "vesc-example-loopback".to_owned(),
+            "keel".to_owned(),
             "--usb".to_owned(),
         ])
         .expect("deploy");
@@ -2051,7 +2035,7 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
                 "--",
                 "deploy",
                 "-p",
-                "vesc-example-loopback",
+                "keel",
                 "--usb",
             ]
         );

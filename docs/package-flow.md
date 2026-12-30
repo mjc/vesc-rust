@@ -56,9 +56,7 @@ git diff -- Cargo.toml Cargo.lock
 Review the pinned revision in both files and keep the lockfile with the
 project. Check [SDK compatibility](sdk-compatibility.md) before installing.
 
-Back in the SDK checkout, use `-p keel` to switch products. For a smaller example,
-try `-p vesc-example-control-loop-smoke`, `-p vesc-example-alloc-smoke` or
-`-p vesc-example-loopback`.
+Back in the SDK checkout, use `-p keel` or `-p float-out-boy` to select a package.
 
 ## How selection works
 
@@ -71,7 +69,7 @@ An explicit `-p` wins. For `build`, `check`, `audit` and `size`, you can omit
 it inside a package that declares `[package.metadata.vescpkg]`, or point
 `--manifest-path` at that package. From a virtual workspace root the CLI
 uses the sole declared VESC package or lists the candidates. Commands that
-can install a build (`deploy`, `control-loop-deploy` and `watch`) require `-p`.
+can install a build (`deploy` and `watch`) require `-p`.
 
 Each archive contains one binary or static library. If the package has
 several of these targets, choose a binary with `--bin NAME` or the static

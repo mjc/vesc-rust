@@ -31,7 +31,6 @@ use super::{
 };
 use vescpkg_client::DeviceTarget;
 
-use crate::loopback::LoopbackTransportError;
 use crate::package_install::{PackageInstallError, PackageInstallTransport};
 
 type ReconnectSessionFn =
@@ -463,16 +462,7 @@ impl BtlePackageInstallTransport {
         })
     }
 
-    pub(crate) fn with_loopback_session<R>(
-        &self,
-        f: impl FnOnce(&mut VescSession) -> Result<R, LoopbackTransportError>,
-    ) -> Result<R, LoopbackTransportError> {
-        self.with_runtime_session(
-            || LoopbackTransportError::Device("transport has not been opened".to_owned()),
-            f,
-        )
-    }
-
+    #[cfg(test)]
     pub(crate) fn with_runtime_session<R, E>(
         &self,
         missing: impl FnOnce() -> E,

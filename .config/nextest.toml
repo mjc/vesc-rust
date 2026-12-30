@@ -26,11 +26,3 @@ filter = 'package(vescpkg-keel) & (binary(replacement) | binary(independence))'
 priority = 100
 test-group = "workspace-cargo"
 slow-timeout = { period = "180s", terminate-after = 2 }
-
-# Hardware-in-the-loop only (`hil` feature + `#[ignore]`; run with
-# `--features hil --profile hil -- --ignored`).
-[profile.hil]
-default-filter = 'test(hil_loopback_sketch)'
-slow-timeout = { period = "5m", terminate-after = 1 }
-# HIL retries are disabled because retrying hardware interactions can mask transient device faults.
-retries = 0

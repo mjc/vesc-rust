@@ -94,12 +94,6 @@ enum Command {
     /// Pack a `pkgdesc.qml` descriptor and assets into a `.vescpkg` archive (offline).
     #[command(name = "package-pack", display_order = 25)]
     PackagePack(PackagePackArgs),
-    /// Play one short FOC-audio beep via the installed loopback package (device).
-    #[command(display_order = 51)]
-    AudioBeep(DeviceArgs),
-    /// Probe the installed loopback package and check responses (device).
-    #[command(name = "loopback", display_order = 50)]
-    Probe(DeviceArgs),
     /// Stream read-only IMU and setup samples to a new CSV (device).
     #[command(display_order = 42)]
     MotionLog {
@@ -110,12 +104,6 @@ enum Command {
         #[arg(long, default_value = "100")]
         samples: NonZeroU16,
     },
-    /// Probe the installed control-loop package for timing (device).
-    #[command(name = "control-loop", display_order = 52)]
-    ControlLoopProbe(DeviceArgs),
-    /// Build, install, and probe the control-loop package (device).
-    #[command(name = "control-loop-deploy", display_order = 53)]
-    ControlLoopDeploy(DeployArgs),
     /// Run CAN, config, firmware, message, monitor, profile, and QML commands.
     #[command(display_order = 41)]
     Device(DeviceCliArgs),
@@ -688,8 +676,6 @@ fn run_command(command: Command) -> ExitCode {
         Command::New(args) => init::run_new(args),
         Command::Init(args) => init::run_init(args),
         Command::PackagePack(command) => packages::run_package_pack(&command),
-        Command::AudioBeep(command) => probes::run_audio_beep(command),
-        Command::Probe(command) => probes::run_probe(command),
         Command::MotionLog {
             device,
             output,
@@ -710,8 +696,6 @@ fn run_command(command: Command) -> ExitCode {
                 }
             },
         },
-        Command::ControlLoopProbe(command) => probes::run_control_loop_probe(command),
-        Command::ControlLoopDeploy(command) => packages::run_control_loop_deploy(command),
         Command::Device(command) => match command.command {
             DeviceCommand::Can(args) => can::run_device_can(args),
             DeviceCommand::Config(config) => match config.command {

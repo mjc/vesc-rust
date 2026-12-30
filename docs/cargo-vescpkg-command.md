@@ -107,8 +107,6 @@ This table is checked against the live Clap subcommand list by a unit test.
 | `new` | host-only | Create a standalone project with a pinned SDK and host tests. Select `--template minimal\|monitor\|worker` or override the [SDK source](package-flow.md#start-a-package). |
 | `init` | host-only | Add a Rust VESC package scaffold (`--template minimal\|monitor\|worker`) to an existing directory without overwriting files |
 | `package-pack` | read-only on the controller; host output only | Pack an external `pkgdesc.qml` descriptor and its Lisp, QML, markdown, and native assets into a `.vescpkg` archive |
-| `audio-beep` | physical-output, package-specific | Ask the installed loopback package for one fixed, short FOC-audio beep and validate its typed response |
-| `loopback` | read-only, package-specific | Probe the installed loopback package and validate its response sequence |
 | `device message app-data` | package-specific | Send package-defined decimal bytes to the installed package app-data handler; payload meaning and side effects depend on that package |
 | `device message raw` | raw firmware protocol | Send one explicit VESC command with decimal payload bytes and wait for a selected reply command; effects depend on firmware and are never retried |
 | `motion-log` | read-only | Record paired firmware IMU and setup replies in a new CSV file |
@@ -132,8 +130,6 @@ This table is checked against the live Clap subcommand list by a unit test.
 | `device config imu` | read-only or firmware-config-mutating | Read IMU gains, update them in RAM, or request storage of the firmware app config |
 | `device config custom read` | read-only | Fetch indexed raw custom-config bytes; print hex or atomically export the exact response bytes |
 | `device qml read` | read-only | Read QML app metadata and bytes, verify decompression, and optionally dump or compare the UI |
-| `control-loop` | read-only, package-specific | Probe the no-actuation control-loop package and report progress/timing |
-| `control-loop-deploy` | package-mutating | Build and install a package, then run the control-loop probe |
 | `package-install` | package-mutating | Decode, validate, and install an existing `.vescpkg` file |
 | `run` | package-mutating | Explicitly start or stop the installed LispBM package and require a positive firmware acknowledgement |
 | `erase-package` | package-mutating | Stop and erase installed package data |
@@ -158,8 +154,8 @@ For command-specific flags, use the local CLI help, for example
 ## Host-only build
 
 ```console
-cargo vesc check -p vesc-example-loopback
-archive=$(cargo vesc build -p vesc-example-loopback)
+cargo vesc check -p keel
+archive=$(cargo vesc build -p keel)
 cargo vesc inspect "$archive"
 cargo vesc inspect "$archive" --json
 cargo vesc completions bash
@@ -172,9 +168,8 @@ directory; they do not connect to a controller. For `build`, `check`, `audit`,
 and Cargo-backed `size`, `-p, --package` selects a package explicitly. Without
 `-p`, selection uses the current manifest when it identifies one eligible VESC
 package, or the only eligible workspace package. If the workspace root has
-multiple eligible packages, the error lists the choices. `deploy`,
-`control-loop-deploy`, and `watch` require `-p`; `deploy` and
-`control-loop-deploy` install the selected package on a controller, while
+multiple eligible packages, the error lists the choices. `deploy` and `watch`
+require `-p`; `deploy` installs the selected package on a controller, while
 `watch` builds repeatedly and installs only with `--auto-install`.
 
 Outside this checkout, run `cargo vesc new sample-package` to create a project
@@ -293,22 +288,6 @@ for timing and motion analysis.
 Package-specific commands are provided by companion executables. Use
 `cargo vescpkg extensions` to see which companions are available on `PATH`, or
 see the dispatch rules above to select a workspace build with `--local`.
-
-## Restrained audio probe
-
-With the loopback package installed, `audio-beep` requests one 440 Hz,
-50-millisecond FOC-audio beep at 0.5 V and requires the package to return a
-typed `Played` result:
-
-```console
-$ cargo vescpkg audio-beep --device "VESC BLE UART"
-```
-
-> **Warning:** This is physical motor output even though it does not issue a
-> torque command. Restrain the controller, keep the wheel clear, and use the
-> command only for the focused hardware check. The command does not install a
-> package; install the loopback package first and restore the prior package
-> afterward.
 
 ## Package-specific app-data message
 
@@ -475,19 +454,19 @@ cargo vescpkg package-install "$archive" --device "VESC BLE UART"
 > **Warning:** `package-install` stops the running LispBM program and replaces
 > package Lisp, QML, and native payload data.
 
-Pass `--skip-qml` to `package-install`, `deploy`, or `control-loop-deploy` to
+Pass `--skip-qml` to `package-install` or `deploy` to
 keep the QML App UI already stored on the controller instead of erasing and
 re-uploading it (or erasing it during a Lisp-only package install). The installer
 checks controller firmware metadata for QML App UI presence—not content
 parity—before touching Lisp flash. Pass `--compression <zopfli|fast>` to
-`package-install`, `deploy`, or `control-loop-deploy` to select Zopfli
+`package-install` or `deploy` to select Zopfli
 (`zopfli`, default) or fast level-9 `flate2` (`fast`) compression for the
 uploaded QML `qCompress` payload (and the built `.vescpkg` on deploy).
 
 Build and install in one command:
 
 ```console
-cargo vescpkg deploy -p vesc-example-loopback --device "VESC BLE UART"
+cargo vescpkg deploy -p keel --device "VESC BLE UART"
 ```
 
 > **Warning:** `deploy` performs the same controller mutation as
@@ -505,7 +484,7 @@ Both actions require a positive `COMM_LISP_SET_RUNNING` acknowledgement.
 Build whenever package inputs change:
 
 ```console
-cargo vescpkg watch -p vesc-example-loopback
+cargo vescpkg watch -p keel
 ```
 
 `watch` builds and validates once at startup, then after the selected package's
@@ -522,15 +501,6 @@ partial. Reconnect and rerun `package-install` with the complete archive. If
 the normal firmware preflight cannot complete, `erase-package --no-preflight`
 uses a best-effort stop and erase path before reinstalling.
 
-Build, install, then run the no-actuation control-loop probe:
-
-```console
-cargo vescpkg control-loop-deploy -p vesc-example-control-loop-smoke --device "VESC BLE UART"
-```
-
-> **Warning:** `control-loop-deploy` replaces the installed package before
-> probing it.
-
 Erase the installed package:
 
 ```console
@@ -543,14 +513,3 @@ cargo vescpkg erase-package --device "VESC BLE UART"
 `--no-preflight` skips firmware identification and uses the short-timeout
 best-effort stop path before erasing. Use it only to recover a controller whose
 normal preflight cannot complete.
-
-## Hardware-in-the-loop test
-
-The ignored HIL profile exercises a real control-loop package over BLE:
-
-```console
-VESC_DEVICE="Floatwheel PintV" VESC_BLE_ADDR="AA:BB:CC:DD:EE:FF" cargo nextest run -p cargo-vescpkg --features hil --profile hil -- --ignored
-```
-
-It is intentionally outside the default workspace gate. Building a package or
-passing host tests does not establish controller behavior.

@@ -532,22 +532,6 @@ fn custom_config_help_and_reference_describe_atomic_output_replacement() {
 }
 
 #[test]
-fn parse_args_builds_a_fixed_audio_beep_probe() {
-    let command = parse_args(["cargo-vescpkg", "audio-beep", "--device", "VESC BLE UART"])
-        .expect("parse audio-beep probe");
-
-    let Command::AudioBeep(args) = command else {
-        panic!("expected audio-beep command");
-    };
-    assert_eq!(
-        args.try_into_target(),
-        Ok(super::DeviceTarget::Ble(super::BleSelector::Name(
-            "VESC BLE UART".to_owned()
-        )))
-    );
-}
-
-#[test]
 fn parse_args_groups_firmware_identity_values_and_lisp_stats() {
     let identity = parse_args(["cargo-vescpkg", "device", "firmware", "identity", "--usb"])
         .expect("parse grouped firmware identity");
@@ -833,111 +817,6 @@ fn parse_args_requires_values_for_a_stored_firmware_imu_update() {
 }
 
 #[test]
-fn parse_args_maps_commands_and_shared_device_flags() {
-    assert_eq!(
-        parse_args([
-            "cargo-vescpkg",
-            "loopback",
-            "--device",
-            "Floatwheel PintV",
-            "--address",
-            "AA:BB:CC:DD:EE:FF",
-        ])
-        .expect("loopback"),
-        Command::Probe(DeviceArgs {
-            can_id: None,
-            device_profile: None,
-            device_name: Some("Floatwheel PintV".to_owned()),
-            address: Some("AA:BB:CC:DD:EE:FF".to_owned()),
-            port: None,
-            usb: false,
-        })
-    );
-    assert_eq!(
-        parse_args([
-            "cargo-vescpkg",
-            "control-loop",
-            "--device",
-            "Floatwheel PintV",
-        ])
-        .expect("control-loop"),
-        Command::ControlLoopProbe(DeviceArgs {
-            can_id: None,
-            device_profile: None,
-            device_name: Some("Floatwheel PintV".to_owned()),
-            address: None,
-            port: None,
-            usb: false,
-        })
-    );
-    assert_eq!(
-        parse_args([
-            "cargo-vescpkg",
-            "control-loop-deploy",
-            "-p",
-            "vesc-example-control-loop-smoke",
-            "--device",
-            "Floatwheel PintV",
-        ])
-        .expect("control-loop-deploy"),
-        Command::ControlLoopDeploy(DeployArgs {
-            build: BuildArgs {
-                package: Some("vesc-example-control-loop-smoke".to_owned()),
-                manifest_path: None,
-                bin: None,
-                lib: false,
-                target: "thumbv7em-none-eabihf".to_owned(),
-                profile: "release".to_owned(),
-                features: None,
-                compression: PackageCompression::Zopfli,
-            },
-            device: DeviceArgs {
-                can_id: None,
-                device_profile: None,
-                device_name: Some("Floatwheel PintV".to_owned()),
-                address: None,
-                port: None,
-                usb: false,
-            },
-            skip_qml: false,
-            plain_progress: false,
-        })
-    );
-    assert_eq!(
-        parse_args([
-            "cargo-vescpkg",
-            "control-loop-deploy",
-            "-p",
-            "vesc-example-control-loop-smoke",
-            "--skip-qml",
-        ])
-        .expect("control-loop-deploy skip-qml"),
-        Command::ControlLoopDeploy(DeployArgs {
-            build: BuildArgs {
-                package: Some("vesc-example-control-loop-smoke".to_owned()),
-                manifest_path: None,
-                bin: None,
-                lib: false,
-                target: "thumbv7em-none-eabihf".to_owned(),
-                profile: "release".to_owned(),
-                features: None,
-                compression: PackageCompression::Zopfli,
-            },
-            device: DeviceArgs {
-                can_id: None,
-                device_profile: None,
-                device_name: None,
-                address: None,
-                port: None,
-                usb: false,
-            },
-            skip_qml: true,
-            plain_progress: false,
-        })
-    );
-}
-
-#[test]
 fn parse_args_uses_clap_errors_for_invalid_commands() {
     assert_eq!(
         parse_args(["cargo-vescpkg"])
@@ -1101,14 +980,14 @@ fn parse_args_maps_deploy_package_and_device_flags() {
             "cargo-vescpkg",
             "deploy",
             "-p",
-            "vesc-example-loopback",
+            "keel",
             "--device",
             "VESC BLE UART",
         ])
         .expect("deploy package"),
         Command::Deploy(DeployArgs {
             build: BuildArgs {
-                package: Some("vesc-example-loopback".to_owned()),
+                package: Some("keel".to_owned()),
                 manifest_path: None,
                 bin: None,
                 lib: false,
@@ -1134,7 +1013,7 @@ fn parse_args_maps_deploy_package_and_device_flags() {
             "cargo-vescpkg",
             "deploy",
             "-p",
-            "vesc-example-loopback",
+            "keel",
             "--skip-qml",
             "--compression",
             "fast",
@@ -1143,7 +1022,7 @@ fn parse_args_maps_deploy_package_and_device_flags() {
         .expect("deploy skip-qml"),
         Command::Deploy(DeployArgs {
             build: BuildArgs {
-                package: Some("vesc-example-loopback".to_owned()),
+                package: Some("keel".to_owned()),
                 manifest_path: None,
                 bin: None,
                 lib: false,
@@ -1188,7 +1067,7 @@ fn only_offline_builds_can_omit_the_package() {
     for command in ["build", "check", "audit", "size"] {
         parse_args(["cargo-vescpkg", command]).expect("local package can be inferred");
     }
-    for command in ["deploy", "control-loop-deploy", "watch"] {
+    for command in ["deploy", "watch"] {
         assert_eq!(
             parse_args(["cargo-vescpkg", command])
                 .expect_err("missing package")
@@ -1262,17 +1141,22 @@ fn parse_args_supports_size_report_options() {
 fn device_args_parse_to_explicit_routes() {
     use super::{BleSelector, DeviceTarget, parse_args};
 
-    let Command::Probe(named) = parse_args([
-        "cargo-vescpkg",
-        "loopback",
-        "--device",
-        "VESC BLE UART",
-        "--address",
-        "AA:BB",
-    ])
-    .expect("parse named BLE route") else {
-        panic!("expected loopback command");
+    let parse_identity_device = |extra: &[&str]| -> DeviceArgs {
+        let mut argv = vec!["cargo-vescpkg", "device", "firmware", "identity"];
+        argv.extend_from_slice(extra);
+        let Command::Device(device) = parse_args(argv).expect("parse firmware identity") else {
+            panic!("expected device command");
+        };
+        let super::DeviceCommand::Firmware(firmware) = device.command else {
+            panic!("expected device firmware command");
+        };
+        let super::DeviceFirmwareCommand::Identity(args) = firmware.command else {
+            panic!("expected device firmware identity command");
+        };
+        args
     };
+
+    let named = parse_identity_device(&["--device", "VESC BLE UART", "--address", "AA:BB"]);
     assert_eq!(
         named.clone().try_into_target().expect("valid BLE selector"),
         DeviceTarget::Ble(BleSelector::NameAndAddress {
@@ -1287,52 +1171,31 @@ fn device_args_parse_to_explicit_routes() {
     assert_eq!(target.address(), Some("AA:BB"));
     assert_eq!(target.ble_name(), Some("VESC BLE UART"));
 
-    let Command::Probe(name_only) = parse_args(["cargo-vescpkg", "loopback", "--device", "VESC"])
-        .expect("parse BLE name route")
-    else {
-        panic!("expected loopback command");
-    };
+    let name_only = parse_identity_device(&["--device", "VESC"]);
     assert_eq!(
         name_only.try_into_target(),
         Ok(DeviceTarget::Ble(BleSelector::Name("VESC".to_owned())))
     );
 
-    let Command::Probe(address_only) =
-        parse_args(["cargo-vescpkg", "loopback", "--address", "AA:BB"])
-            .expect("parse BLE address route")
-    else {
-        panic!("expected loopback command");
-    };
+    let address_only = parse_identity_device(&["--address", "AA:BB"]);
     assert_eq!(
         address_only.try_into_target(),
         Ok(DeviceTarget::Ble(BleSelector::Address("AA:BB".to_owned())))
     );
 
-    let Command::Probe(port) = parse_args(["cargo-vescpkg", "loopback", "--port", "/dev/ttyUSB0"])
-        .expect("parse serial route")
-    else {
-        panic!("expected loopback command");
-    };
+    let port = parse_identity_device(&["--port", "/dev/ttyUSB0"]);
     assert_eq!(
         port.try_into_target().expect("valid serial route"),
         DeviceTarget::SerialPort("/dev/ttyUSB0".to_owned())
     );
 
-    let Command::Probe(usb) =
-        parse_args(["cargo-vescpkg", "loopback", "--usb"]).expect("parse USB route")
-    else {
-        panic!("expected loopback command");
-    };
+    let usb = parse_identity_device(&["--usb"]);
     assert_eq!(
         usb.try_into_target().expect("valid USB route"),
         DeviceTarget::Usb
     );
 
-    let Command::Probe(auto) =
-        parse_args(["cargo-vescpkg", "loopback"]).expect("parse automatic route")
-    else {
-        panic!("expected loopback command");
-    };
+    let auto = parse_identity_device(&[]);
     assert_eq!(
         auto.try_into_target().expect("valid auto route"),
         DeviceTarget::Auto
@@ -1340,7 +1203,9 @@ fn device_args_parse_to_explicit_routes() {
     assert!(
         parse_args([
             "cargo-vescpkg",
-            "loopback",
+            "device",
+            "firmware",
+            "identity",
             "--device",
             "VESC",
             "--port",
@@ -1444,25 +1309,38 @@ fn motion_log_requires_a_fresh_destination_and_nonzero_count() {
 }
 
 #[test]
-fn loopback_parses_unicast_can_id_and_rejects_broadcast() {
-    let Command::Probe(device) = parse_args([
+fn device_args_parse_unicast_can_id_and_reject_broadcast() {
+    let Command::Device(dev) = parse_args([
         "cargo",
         "vescpkg",
-        "loopback",
+        "device",
+        "firmware",
+        "identity",
         "--port",
         "/dev/ttyACM0",
         "--can-id",
         "42",
     ])
-    .expect("loopback via CAN") else {
-        panic!("expected loopback");
+    .expect("firmware identity via CAN") else {
+        panic!("expected device command");
+    };
+    let super::DeviceCommand::Firmware(firmware) = dev.command else {
+        panic!("expected device firmware command");
+    };
+    let super::DeviceFirmwareCommand::Identity(device) = firmware.command else {
+        panic!("expected device firmware identity command");
     };
     assert_eq!(device.port.as_deref(), Some("/dev/ttyACM0"));
     assert_eq!(
         device.can_id,
         Some(vescpkg_client::CanNodeId::try_new(42).expect("unicast"))
     );
-    assert!(parse_args(["cargo", "vescpkg", "loopback", "--usb", "--can-id", "255"]).is_err());
+    assert!(
+        parse_args([
+            "cargo", "vescpkg", "device", "firmware", "identity", "--usb", "--can-id", "255",
+        ])
+        .is_err()
+    );
 }
 
 fn run_profile_command(store_str: &str, extra: &[&str]) -> Result<String, String> {
@@ -1519,7 +1397,7 @@ fn device_profile_cli_lifecycle_and_deploy_coexistence() {
         "cargo-vescpkg",
         "deploy",
         "-p",
-        "vesc-example-loopback",
+        "keel",
         "--profile",
         "release",
         "--device-profile",
@@ -1538,7 +1416,7 @@ fn device_profile_cli_lifecycle_and_deploy_coexistence() {
             "cargo-vescpkg",
             "deploy",
             "-p",
-            "vesc-example-loopback",
+            "keel",
             "--device-profile",
             "pintv",
             "--usb",

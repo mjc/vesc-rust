@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use tempfile::NamedTempFile;
 
 use super::{CustomAppDataArgs, CustomConfigArgs, DeviceArgs, FirmwareImuArgs, RawMessageArgs};
-use crate::{deploy, loopback, package_transport};
+use crate::{deploy, package_transport};
 
 pub(super) fn run_custom_config(command: CustomConfigArgs) -> ExitCode {
     let target = match command.device.try_into_target() {
@@ -285,43 +285,7 @@ pub(super) fn run_custom_app_data(command: CustomAppDataArgs) -> ExitCode {
     }
 }
 
-pub(super) fn run_audio_beep(command: DeviceArgs) -> ExitCode {
-    use vesc_protocol::audio_smoke::{BeepResponse, BeepStatus, encode_beep_command};
-
-    let target = match command.try_into_target() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("audio beep failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match deploy::run_custom_app_data_probe(target, &encode_beep_command()) {
-        Ok(report) => match BeepResponse::decode(report.response()).map(BeepResponse::status) {
-            Ok(BeepStatus::Played) => {
-                let version = report.firmware_version();
-                println!(
-                    "audio beep accepted on firmware={}.{}",
-                    version.major(),
-                    version.minor()
-                );
-                ExitCode::SUCCESS
-            }
-            Ok(status) => {
-                eprintln!("audio beep was not played: {status:?}");
-                ExitCode::from(1)
-            }
-            Err(error) => {
-                eprintln!("audio beep returned an invalid response: {error:?}");
-                ExitCode::from(1)
-            }
-        },
-        Err(error) => {
-            eprintln!("audio beep failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
-
+#[cfg(test)]
 fn format_target_summary(target: &vescpkg_client::DeviceTarget) -> String {
     if let Some(port) = target.serial_port_path() {
         format!("port={port}")
@@ -339,69 +303,6 @@ fn format_target_summary(target: &vescpkg_client::DeviceTarget) -> String {
             target.device_name_hint(),
             target.service_name_hint()
         )
-    }
-}
-
-fn print_loopback_report(report: &loopback::LoopbackReport) {
-    println!(
-        "loopback ok on {}: {:?}",
-        format_target_summary(report.target()),
-        report.commands()
-    );
-}
-
-pub(super) fn run_probe(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_target() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("loopback failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match deploy::run_loopback_probe(target, |event| println!("loopback: {event}")) {
-        Ok(report) => {
-            print_loopback_report(&report);
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("loopback failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-pub(super) fn run_control_loop_probe(command: DeviceArgs) -> ExitCode {
-    let target = match command.try_into_target() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("control-loop failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match deploy::run_control_loop_probe(target, |event| println!("control-loop: {event}")) {
-        Ok(report) => {
-            let first = report
-                .statuses()
-                .first()
-                .map_or(0, |status| status.tick_count());
-            let last = report
-                .statuses()
-                .last()
-                .map_or(0, |status| status.tick_count());
-            println!(
-                "control-loop ok on {}: ticks={first}->{last} elapsed={:?} tick-period={:?}..{:?} jitter={:?}",
-                format_target_summary(report.target()),
-                report.elapsed(),
-                report.timing().min_tick_period(),
-                report.timing().max_tick_period(),
-                report.timing().jitter(),
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("control-loop failed: {error}");
-            ExitCode::from(1)
-        }
     }
 }
 

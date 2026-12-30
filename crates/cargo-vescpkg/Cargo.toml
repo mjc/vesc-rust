@@ -17,10 +17,6 @@ path = "src/bin/cargo-vesc.rs"
 required-features = ["cli"]
 
 [[test]]
-name = "hil_loopback"
-required-features = ["hil"]
-
-[[test]]
 name = "relocation_contract"
 required-features = ["cli"]
 
@@ -41,7 +37,6 @@ cli = [
     "dep:vescpkg-client",
     "dep:zopfli",
 ]
-hil = ["cli"]
 
 # Intentionally diverges from `[workspace.lints]` until existing
 # `clippy::pedantic` warnings are cleared; keep shared Rust lints aligned.
@@ -60,7 +55,7 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 same-file = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
-vesc-protocol = { path = "../vesc-protocol", features = ["fmt", "ble-loopback", "audio-smoke", "control-loop"], optional = true }
+vesc-protocol = { path = "../vesc-protocol", features = ["fmt"], optional = true }
 vescpkg-build-support = { path = "../vescpkg-build-support", optional = true }
 vescpkg-client = { path = "../vescpkg-client", features = ["cli"], optional = true }
 zopfli = { version = "0.8.4", default-features = false, features = ["std", "zlib"], optional = true }
