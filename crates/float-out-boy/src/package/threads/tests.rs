@@ -1141,6 +1141,116 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
 }
 
 #[test]
+fn aux_worker_decodes_led_updates_in_place_and_retries_failed_teardown() {
+    use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
+    use vescpkg_rs::stm32::ws2812::{reset_host_state, set_host_fail_teardown};
+
+    struct Ws2812Guard;
+    impl Drop for Ws2812Guard {
+        fn drop(&mut self) {
+            reset_host_state();
+        }
+    }
+    let fw = FirmwareTest::new();
+    let _ws2812 = Ws2812Guard;
+    reset_host_state();
+    fw.set_imu_ready(true);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
+    let mut leds_perm = crate::package::test_support::dummy_start_tokens()
+        .aux_seed
+        .leds_perm;
+
+    let mut config = default_float_out_boy_config_bytes();
+    config[180] = 1;
+    config[181] = 1;
+    config[232] = FloatOutBoyLedMode::Internal.id();
+    config[233] = FloatOutBoyLedPin::C9.id();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+
+    // First tick opens the driver without painting so the initial off frame latches.
+    assert!(aux.step().is_some());
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(leds.has_runtime_for_test());
+            assert!(leds.is_operational());
+            assert!(!leds.last_step_painted);
+            assert!(leds.config_for_test().unwrap().headlights_on);
+        })
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+
+    // Second tick paints now that the initial off frame has latched.
+    fw.advance_us(33_333);
+    assert!(aux.step().is_some());
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(leds.last_step_painted);
+        })
+        .unwrap();
+
+    // Effects-only update decodes directly into `aux_leds.config` without closing.
+    config[181] = 0;
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    assert!(aux.step().is_some());
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(leds.has_runtime_for_test());
+            assert!(leds.is_operational());
+            assert!(!leds.config_for_test().unwrap().headlights_on);
+        })
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+
+    // Failed teardown on Close publishes retry_refresh; Main republishes replace_seq.
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            leds.last_step_painted = false;
+        })
+        .unwrap();
+    config[232] = FloatOutBoyLedMode::Off.id();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    set_host_fail_teardown(true);
+    assert!(aux.step().is_some());
+    set_host_fail_teardown(false);
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(leds.has_runtime_for_test());
+            assert!(!leds.is_operational());
+            assert!(!leds.last_step_painted);
+        })
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert!(!pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+
+    // Next Aux tick receives the retried replace_seq and completes teardown.
+    assert!(aux.step().is_some());
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(!leds.has_runtime_for_test());
+            assert!(!leds.is_operational());
+        })
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert!(!pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+}
+
+#[test]
 fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
     let fw = FirmwareTest::new();
     fw.set_imu_ready(true);

@@ -172,6 +172,7 @@ fn drain_bms_sample_mailbox(shared: &FloatOutBoyShared, state: &mut FloatOutBoyP
     state.record_bms_sample(sample);
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_aux_events_queue(
     shared: &FloatOutBoyShared,
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
@@ -212,28 +213,26 @@ fn drain_main_cmd_queue(
 ) -> bool {
     let mut wrote_flash = false;
     while let Some(cmd) = shared.main_cmd_queue.pop(main_rx) {
-        match cmd {
+        let mut restore = None;
+        let mut tune: Option<(TuneCommand, &[u8])> = None;
+        match &cmd {
             MainCommand::CfgSave => {
                 state.request_active_config_persistence();
                 wrote_flash |=
                     state.flush_parked_config_persistence(io, now, false, should_terminate);
             }
-            MainCommand::CfgRestore => {
-                state.queue_config_restore(super::state::RestoreKind::Settings);
-            }
+            MainCommand::CfgRestore => restore = Some(super::state::RestoreKind::Settings),
             MainCommand::Lock { disabled } => {
-                state.queue_config_restore(super::state::RestoreKind::Lock(disabled));
+                restore = Some(super::state::RestoreKind::Lock(*disabled));
             }
             MainCommand::Handtest { arg } => {
                 if let super::state::ModeCommandOutcome::Restore(kind) =
-                    state.prepare_handtest_command(&[arg])
+                    state.prepare_handtest_command(&[*arg])
                 {
-                    state.queue_config_restore(kind);
+                    restore = Some(kind);
                 }
             }
-            MainCommand::TuneDefaults => {
-                let _ = state.apply_tune_config(TuneCommand::Defaults, &[], now);
-            }
+            MainCommand::TuneDefaults => tune = Some((TuneCommand::Defaults, &[])),
             MainCommand::RtTuneFull => apply_rt_tune_full_mailbox(shared, state, now),
             MainCommand::Bytes { kind, payload } => {
                 let slice = payload.as_slice();
@@ -242,18 +241,12 @@ fn drain_main_cmd_queue(
                         if let super::state::ModeCommandOutcome::Restore(kind) =
                             state.prepare_flywheel_command(slice)
                         {
-                            state.queue_config_restore(kind);
+                            restore = Some(kind);
                         }
                     }
-                    MainBytesCmd::TuneTilt => {
-                        let _ = state.apply_tune_config(TuneCommand::Tilt, slice, now);
-                    }
-                    MainBytesCmd::TuneOther => {
-                        let _ = state.apply_tune_config(TuneCommand::Other, slice, now);
-                    }
-                    MainBytesCmd::Booster => {
-                        let _ = state.apply_tune_config(TuneCommand::Booster, slice, now);
-                    }
+                    MainBytesCmd::TuneTilt => tune = Some((TuneCommand::Tilt, slice)),
+                    MainBytesCmd::TuneOther => tune = Some((TuneCommand::Other, slice)),
+                    MainBytesCmd::Booster => tune = Some((TuneCommand::Booster, slice)),
                     MainBytesCmd::ChargingState => {
                         let _ = state.handle_charging_state_command(now, slice);
                     }
@@ -267,8 +260,14 @@ fn drain_main_cmd_queue(
                 state.alerts_dirty = true;
             }
             MainCommand::LightsControl { mask, value, seq } => {
-                let _ = state.apply_lights_control_command(mask, value, seq);
+                let _ = state.apply_lights_control_command(*mask, *value, *seq);
             }
+        }
+        if let Some(kind) = restore {
+            state.queue_config_restore(kind);
+        }
+        if let Some((tune_cmd, slice)) = tune {
+            let _ = state.apply_tune_config(tune_cmd, slice, now);
         }
     }
     wrote_flash
@@ -284,10 +283,14 @@ pub(in crate::package) fn drain_main_inputs(
 ) -> bool {
     drain_pending_config_mailbox(shared, state, now);
     drain_bms_sample_mailbox(shared, state);
-    drain_aux_events_queue(shared, main_rx, state);
-    drain_main_cmd_queue(shared, main_rx, state, io, now, should_terminate)
+    if !shared.aux_events.is_empty() {
+        drain_aux_events_queue(shared, main_rx, state);
+    }
+    !shared.main_cmd_queue.is_empty()
+        && drain_main_cmd_queue(shared, main_rx, state, io, now, should_terminate)
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn execute_pending_persistence(
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
@@ -343,6 +346,46 @@ fn maybe_store_odometer_backup(
     }
 }
 
+#[derive(Default)]
+struct MainTickOutputs {
+    beeper_configured: bool,
+    beeper_level: Option<FloatOutBoyBeeperLevel>,
+    audio: Option<FloatOutBoyHapticAudioCommand>,
+    recorder_trigger: Option<super::state::DataRecorderTrigger>,
+    recorder_sample_rate: Option<vescpkg_rs::SampleRate>,
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn prepare_main_thread_state_tick_at(
+    state: &mut FloatOutBoyPackageState,
+    firmware: Firmware,
+    input: ControllerInputSnapshot,
+    sample: &super::state::MainSample,
+    system_time_ticks: SystemInstant,
+    outputs: &mut MainTickOutputs,
+) -> Option<FloatOutBoyBeeperLevel> {
+    let age = match input.source() {
+        ControllerInputSource::Disabled => VescSeconds::ZERO,
+        _ => firmware.clock().high_res_elapsed_since(input.sampled_at()),
+    };
+    state.refresh_controller_input(input, system_time_ticks, age);
+    let alert_level = state.beeper.tick_at(system_time_ticks);
+    let (restore_kind, audio, recorder_trigger) = state.refresh_main_loop_runtime_state_elapsed(
+        sample,
+        &firmware.imu(),
+        firmware.motor(),
+        system_time_ticks,
+    );
+    if let Some(kind) = restore_kind {
+        state.queue_config_restore(kind);
+    }
+    outputs.audio = audio;
+    outputs.recorder_trigger = recorder_trigger;
+    outputs.recorder_sample_rate = state.take_changed_imu_filter_frequency();
+    alert_level
+}
+
+#[cfg(test)]
 pub(super) fn prepare_main_thread_state_tick(
     state: &mut FloatOutBoyPackageState,
     firmware: Firmware,
@@ -356,25 +399,22 @@ pub(super) fn prepare_main_thread_state_tick(
 ) {
     // A callback can commit during sampling. Read time under exclusive ownership
     // so that callback cannot appear to be in the future.
-    let clock = firmware.clock();
-    let system_time_ticks = clock.now();
-    let age = match input.source() {
-        ControllerInputSource::Disabled => VescSeconds::ZERO,
-        _ => clock.high_res_elapsed_since(input.sampled_at()),
-    };
-    state.refresh_controller_input(input, system_time_ticks, age);
-    let alert_level = state.beeper.tick_at(system_time_ticks);
-    let (restore_kind, audio, recorder_trigger) = state.refresh_main_loop_runtime_state_elapsed(
+    let system_time_ticks = firmware.clock().now();
+    let mut outputs = MainTickOutputs::default();
+    let alert_level = prepare_main_thread_state_tick_at(
+        state,
+        firmware,
+        input,
         sample,
-        &firmware.imu(),
-        firmware.motor(),
         system_time_ticks,
+        &mut outputs,
     );
-    if let Some(kind) = restore_kind {
-        state.queue_config_restore(kind);
-    }
-    let recorder_sample_rate = state.take_changed_imu_filter_frequency();
-    (alert_level, audio, recorder_trigger, recorder_sample_rate)
+    (
+        alert_level,
+        outputs.audio,
+        outputs.recorder_trigger,
+        outputs.recorder_sample_rate,
+    )
 }
 
 fn run_main_thread_startup_config(
@@ -455,6 +495,27 @@ pub(crate) struct FloatOutBoyMainWorker {
 }
 
 impl FloatOutBoyMainWorker {
+    #[cold]
+    fn acquire_footpad_adcs(&mut self, gpio: vescpkg_rs::Gpio) {
+        if let Ok(adc1) = gpio.into_analog(AnalogPin::ADC1)
+            && let Ok(adc2) = gpio.into_analog(AnalogPin::ADC2)
+        {
+            self.footpad_adcs = Some((adc1, adc2));
+        }
+    }
+
+    fn read_footpads(&mut self, gpio: vescpkg_rs::Gpio) -> (AdcVoltage, AdcVoltage) {
+        if self.footpad_adcs.is_none() {
+            self.acquire_footpad_adcs(gpio);
+        }
+        let zero = AdcVoltage::new(vescpkg_rs::Voltage::ZERO);
+        if let Some((adc1, adc2)) = &self.footpad_adcs {
+            (adc1.read().unwrap_or(zero), adc2.read().unwrap_or(zero))
+        } else {
+            (zero, zero)
+        }
+    }
+
     fn apply_beeper_output(
         &mut self,
         gpio: vescpkg_rs::Gpio,
@@ -485,20 +546,8 @@ impl FloatOutBoyMainWorker {
         io: &mut FirmwareEffects,
         elapsed: VescSeconds,
     ) {
-        let zero = AdcVoltage::new(vescpkg_rs::Voltage::ZERO);
-        if self.footpad_adcs.is_none()
-            && let Ok(adc1) = firmware.gpio().into_analog(AnalogPin::ADC1)
-            && let Ok(adc2) = firmware.gpio().into_analog(AnalogPin::ADC2)
-        {
-            self.footpad_adcs = Some((adc1, adc2));
-        }
-        let footpads = if let Some((adc1, adc2)) = &self.footpad_adcs {
-            (adc1.read().unwrap_or(zero), adc2.read().unwrap_or(zero))
-        } else {
-            (zero, zero)
-        };
         let sample = super::state::MainSample {
-            footpads,
+            footpads: self.read_footpads(firmware.gpio()),
             telemetry: snapshot_motor_runtime(firmware.telemetry()),
             elapsed,
         };
@@ -522,28 +571,38 @@ impl FloatOutBoyMainWorker {
             .wrapping_add(1)
             .wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
 
-        let mut beeper_configured = self.beeper_pin.is_some();
-        let (beeper_level, audio, recorder_trigger, recorder_sample_rate) = shared
+        let mut outputs = MainTickOutputs {
+            beeper_configured: self.beeper_pin.is_some(),
+            ..MainTickOutputs::default()
+        };
+        let clock = firmware.clock();
+        let _ = shared
             .main_state
             .with_mut(&mut self.seed.main_state, |state| {
-                let now = firmware.clock().now();
+                let drain_now = clock.now();
                 let should_terminate = firmware.threads().should_terminate();
                 let wrote_in_drain = drain_main_inputs(
                     shared,
                     &mut self.seed.tx.rx,
                     state,
                     io,
-                    now,
+                    drain_now,
                     should_terminate,
                 );
-                let imu_telemetry = shared.read_imu_telemetry();
-                if let Some(tel) = imu_telemetry {
+                if let Some(tel) = shared.read_imu_telemetry() {
                     state.ingest_imu_telemetry(tel);
                 }
-                let (alert_level, audio, recorder_trigger, mut recorder_sample_rate) =
-                    prepare_main_thread_state_tick(state, firmware, input, &sample);
-                let now = firmware.clock().now();
-                let should_terminate = firmware.threads().should_terminate();
+                // Read time after ingesting IMU telemetry so a sample committed
+                // during sampling or drain cannot appear to be in the future.
+                let now = clock.now();
+                let alert_level = prepare_main_thread_state_tick_at(
+                    state,
+                    firmware,
+                    input,
+                    &sample,
+                    now,
+                    &mut outputs,
+                );
                 let wrote_in_persistence =
                     execute_pending_persistence(state, io, now, should_terminate);
                 if !wrote_in_drain && !wrote_in_persistence {
@@ -560,24 +619,27 @@ impl FloatOutBoyMainWorker {
                 if check_freq
                     && let Some(rate) = state.check_frequency_tracking(state.is_running(), now)
                 {
-                    recorder_sample_rate = Some(rate);
+                    outputs.recorder_sample_rate = Some(rate);
                 }
-                let level = take_beeper_output(state, &mut beeper_configured, alert_level);
+                outputs.beeper_level =
+                    take_beeper_output(state, &mut outputs.beeper_configured, alert_level);
                 shared.publish_snapshots(state, &mut self.seed.tx, Some(now), false);
-                (level, audio, recorder_trigger, recorder_sample_rate)
-            })
-            .unwrap_or((None, None, None, None));
+            });
 
-        if let Some(rate) = recorder_sample_rate {
+        if let Some(rate) = outputs.recorder_sample_rate {
             shared.configure_data_recorder_sample_rate(rate, io);
         }
-        if let Some(trigger) = recorder_trigger {
+        if let Some(trigger) = outputs.recorder_trigger {
             shared.trigger_data_recorder(trigger, io);
         }
-        if let Some(command) = audio {
+        if let Some(command) = outputs.audio {
             command.apply(firmware.audio());
         }
-        self.apply_beeper_output(firmware.gpio(), beeper_configured, beeper_level);
+        self.apply_beeper_output(
+            firmware.gpio(),
+            outputs.beeper_configured,
+            outputs.beeper_level,
+        );
     }
 }
 
@@ -592,18 +654,8 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
     ) -> Option<Self> {
         let MainStartupOutcome { beeper_pin } =
             run_main_thread_startup(shared, &mut seed, *fw, io)?;
-        let footpad_adcs = fw
-            .gpio()
-            .into_analog(AnalogPin::ADC1)
-            .ok()
-            .and_then(|adc1| {
-                fw.gpio()
-                    .into_analog(AnalogPin::ADC2)
-                    .ok()
-                    .map(|adc2| (adc1, adc2))
-            });
         let backup_odometer = fw.telemetry().odometer();
-        Some(Self {
+        let mut worker = Self {
             seed,
             beeper_pin,
             timing: FixedRateLoopTiming::from_sample_rate(
@@ -612,9 +664,11 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
             loop_timer: fw.clock().high_res_now(),
             backup_odometer,
             backup_failed_at: None,
-            footpad_adcs,
+            footpad_adcs: None,
             freq_check_counter: 0,
-        })
+        };
+        worker.acquire_footpad_adcs(fw.gpio());
+        Some(worker)
     }
 
     fn initial_sleep(&self) -> Duration {
@@ -628,12 +682,13 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
         fw: &Firmware,
         io: &mut FirmwareEffects,
     ) -> Option<Duration> {
-        let elapsed = fw.clock().high_res_elapsed_since(self.loop_timer);
-        self.loop_timer = fw.clock().high_res_now();
+        let clock = fw.clock();
+        let elapsed = clock.high_res_elapsed_since(self.loop_timer);
+        self.loop_timer = clock.high_res_now();
         self.run_tick(shared, *fw, io, elapsed);
         Some(
             self.timing
-                .sleep_after_work(fw.clock().high_res_elapsed_since(self.loop_timer)),
+                .sleep_after_work(clock.high_res_elapsed_since(self.loop_timer)),
         )
     }
 }

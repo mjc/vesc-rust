@@ -873,6 +873,18 @@ impl FloatOutBoyShared {
         self.lcm_sync.store(state.lcm_sync_snapshot());
     }
 
+    #[cold]
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn publish_main_to_imu_cfg(
+        &self,
+        state: &mut FloatOutBoyPackageState,
+        perm: &mut vescpkg_rs::WriterPerm<super::imu_callback::ImuCfgTag>,
+    ) {
+        state.imu_sync_dirty &= !IMU_SYNC_CFG_DIRTY;
+        let cfg_payload = state.main_to_imu_cfg_payload();
+        state.imu_cfg_ver = self.main_to_imu_cfg.write_ref_version(perm, &cfg_payload);
+    }
+
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn publish_main_to_imu(
         &self,
@@ -880,11 +892,7 @@ impl FloatOutBoyShared {
         tx: &mut MainPublishPerms,
     ) {
         if !state.imu_cfg_ver.is_committed() || (state.imu_sync_dirty & IMU_SYNC_CFG_DIRTY) != 0 {
-            state.imu_sync_dirty &= !IMU_SYNC_CFG_DIRTY;
-            let cfg_payload = state.main_to_imu_cfg_payload();
-            state.imu_cfg_ver = self
-                .main_to_imu_cfg
-                .write_ref_version(&mut tx.cfg_tx, &cfg_payload);
+            self.publish_main_to_imu_cfg(state, &mut tx.cfg_tx);
         }
         if !state.imu_events_ver.is_committed()
             || (state.imu_sync_dirty & IMU_SYNC_EVENTS_DIRTY) != 0
@@ -908,6 +916,7 @@ impl FloatOutBoyShared {
         self.ride_telemetry.write_ref(perm, &snapshot);
     }
 
+    #[cold]
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn publish_active_config(
         &self,
@@ -924,6 +933,8 @@ impl FloatOutBoyShared {
         state.active_config_dirty = false;
     }
 
+    #[cold]
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn publish_alerts_history(
         &self,
         state: &mut FloatOutBoyPackageState,
