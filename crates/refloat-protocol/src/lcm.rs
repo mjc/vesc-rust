@@ -536,6 +536,140 @@ impl<'a> LcmExtension<'a> {
     }
 }
 
+/// Thresholds below which a motor sample is treated as stationary/parked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LcmStationaryThresholds {
+    /// Maximum absolute electrical speed in ERPM.
+    pub max_erpm: f32,
+    /// Maximum absolute battery/input current in amperes.
+    pub max_current_amps: f32,
+    /// Maximum absolute duty cycle ratio.
+    pub max_duty_ratio: f32,
+}
+
+impl LcmStationaryThresholds {
+    /// Default parked thresholds (`10 ERPM`, `1.0 A`, `0.05` duty ratio).
+    pub const DEFAULT: Self = Self {
+        max_erpm: 10.0,
+        max_current_amps: 1.0,
+        max_duty_ratio: 0.05,
+    };
+
+    fn is_valid(self) -> bool {
+        self.max_erpm.is_finite()
+            && self.max_erpm >= 0.0
+            && self.max_current_amps.is_finite()
+            && self.max_current_amps >= 0.0
+            && self.max_duty_ratio.is_finite()
+            && self.max_duty_ratio >= 0.0
+    }
+}
+
+impl Default for LcmStationaryThresholds {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Unvalidated float motor telemetry used to construct a startup/parked [`LcmSample`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LcmMotorSample {
+    /// Filtered battery/input current in amperes.
+    pub input_current_amps: f32,
+    /// Signed duty cycle ratio (`-1.0..=1.0`).
+    pub duty_ratio: f32,
+    /// Signed electrical speed in ERPM.
+    pub erpm: f32,
+    /// Filtered input voltage in volts.
+    pub input_volts: f32,
+    /// Whether firmware reports an active fault.
+    pub fault_active: bool,
+    /// Firmware fault wire code (`0` when healthy or unspecified).
+    pub fault_wire_code: u8,
+}
+
+impl LcmMotorSample {
+    /// Normalize `fault_active` and `fault_wire_code` into the wire fault byte.
+    #[inline]
+    #[must_use]
+    pub const fn normalized_fault(self) -> u8 {
+        vesc_protocol::telemetry::normalize_fault_code(self.fault_active, self.fault_wire_code)
+    }
+
+    /// Return `true` when all fields and thresholds are finite, no fault is active,
+    /// and speed, current, and duty stay within `thresholds`.
+    #[must_use]
+    pub fn is_stationary(self, thresholds: LcmStationaryThresholds) -> bool {
+        self.input_current_amps.is_finite()
+            && self.duty_ratio.is_finite()
+            && self.erpm.is_finite()
+            && self.input_volts.is_finite()
+            && thresholds.is_valid()
+            && (-thresholds.max_erpm..=thresholds.max_erpm).contains(&self.erpm)
+            && (-thresholds.max_current_amps..=thresholds.max_current_amps)
+                .contains(&self.input_current_amps)
+            && (-thresholds.max_duty_ratio..=thresholds.max_duty_ratio).contains(&self.duty_ratio)
+            && self.normalized_fault() == 0
+    }
+
+    /// Build a validated [`LcmSample`] reporting [`RefloatState::FaultStartup`] when
+    /// stationary and fault-free, or [`RefloatState::Startup`] otherwise.
+    ///
+    /// Returns `None` if any float field is non-finite or the rounded input voltage
+    /// is outside [`Decivolts`] range.
+    #[must_use]
+    pub fn try_to_sample(
+        self,
+        footpad: FootpadState,
+        thresholds: LcmStationaryThresholds,
+    ) -> Option<LcmSample<'static>> {
+        if !self.input_current_amps.is_finite()
+            || !self.duty_ratio.is_finite()
+            || !self.erpm.is_finite()
+            || !self.input_volts.is_finite()
+        {
+            return None;
+        }
+        let voltage = Decivolts::try_new(vesc_protocol::buffer::saturating_round_f32_to_u16(
+            self.input_volts * 10.0_f32,
+        ))?;
+        let state = if self.is_stationary(thresholds) {
+            RefloatState::FaultStartup
+        } else {
+            RefloatState::Startup
+        };
+        let flags = LcmFlags {
+            state,
+            footpad,
+            handtest: false,
+        };
+        let erpm = vesc_protocol::buffer::saturating_round_f32_to_i16(self.erpm);
+        let input_amps =
+            vesc_protocol::buffer::saturating_round_f32_to_i16(self.input_current_amps);
+        LcmSample::try_new(
+            flags,
+            self.normalized_fault(),
+            0,
+            erpm,
+            input_amps,
+            voltage,
+            LcmExtension::None,
+        )
+        .ok()
+    }
+
+    /// Build an active [`LcmPollReply`] using [`Self::try_to_sample`].
+    #[must_use]
+    pub fn try_to_poll_reply(
+        self,
+        footpad: FootpadState,
+        thresholds: LcmStationaryThresholds,
+    ) -> Option<LcmPollReply<'static>> {
+        self.try_to_sample(footpad, thresholds)
+            .map(LcmPollReply::Active)
+    }
+}
+
 /// Validated active `COMMAND_LCM_POLL` telemetry payload.
 ///
 /// Fields are private so `state`, `level`, derived [`Self::motion`], `voltage`,
@@ -2273,5 +2407,101 @@ mod tests {
         };
         assert_eq!(charging.voltage(), DecivoltVoltage::from_decivolts(840));
         assert_eq!(charging.current(), DeciampCurrent::from_deciamps(-35));
+    }
+
+    #[test]
+    fn motor_sample_builds_stationary_moving_and_fault_replies() {
+        let base = LcmMotorSample {
+            input_current_amps: 0.2,
+            duty_ratio: 0.01,
+            erpm: 5.0,
+            input_volts: 67.2,
+            fault_active: false,
+            fault_wire_code: 0,
+        };
+        assert!(base.is_stationary(LcmStationaryThresholds::DEFAULT));
+
+        let parked = base
+            .try_to_poll_reply(FootpadState::Left, LcmStationaryThresholds::DEFAULT)
+            .expect("parked reply");
+        let mut frame = [0_u8; MAX_LCM_POLL_FRAME];
+        let len = encode_lcm_poll_reply_frame_into(&parked, &mut frame).expect("encode frame");
+        let payload = vesc_protocol::parse_short_frame(&frame[..len]).expect("parse short frame");
+        let decoded = decode_lcm_poll_payload(payload).expect("decode poll payload");
+        assert_eq!(decoded, parked);
+        match decoded {
+            LcmPollReply::Active(sample) => {
+                assert_eq!(sample.flags().state, RefloatState::FaultStartup);
+                assert_eq!(sample.flags().footpad, FootpadState::Left);
+                assert!(!sample.flags().handtest);
+                assert_eq!(sample.fault(), 0);
+                assert_eq!(sample.decivolts(), 672);
+            }
+            LcmPollReply::Disabled => panic!("expected active reply"),
+        }
+
+        for moving in [
+            LcmMotorSample { erpm: 11.0, ..base },
+            LcmMotorSample {
+                input_current_amps: -1.1,
+                ..base
+            },
+            LcmMotorSample {
+                duty_ratio: 0.06,
+                ..base
+            },
+        ] {
+            assert!(!moving.is_stationary(LcmStationaryThresholds::DEFAULT));
+            let sample = moving
+                .try_to_sample(FootpadState::None, LcmStationaryThresholds::DEFAULT)
+                .expect("moving sample");
+            assert_eq!(sample.flags().state, RefloatState::Startup);
+        }
+
+        let active_unspecified_fault = LcmMotorSample {
+            fault_active: true,
+            fault_wire_code: 0,
+            ..base
+        };
+        let fault_sample = active_unspecified_fault
+            .try_to_sample(FootpadState::Both, LcmStationaryThresholds::DEFAULT)
+            .expect("fault sample");
+        assert_eq!(fault_sample.fault(), 1);
+        assert_eq!(fault_sample.flags().state, RefloatState::Startup);
+
+        // Non-finite telemetry and invalid/zero voltages fail closed.
+        for bad in [
+            LcmMotorSample {
+                erpm: f32::NAN,
+                ..base
+            },
+            LcmMotorSample {
+                input_current_amps: f32::INFINITY,
+                ..base
+            },
+            LcmMotorSample {
+                duty_ratio: f32::NEG_INFINITY,
+                ..base
+            },
+            LcmMotorSample {
+                input_volts: f32::NAN,
+                ..base
+            },
+            LcmMotorSample {
+                input_volts: 0.0,
+                ..base
+            },
+        ] {
+            assert_eq!(
+                bad.try_to_sample(FootpadState::None, LcmStationaryThresholds::DEFAULT),
+                None
+            );
+        }
+
+        // Invalid thresholds treat the sample as non-stationary rather than parked.
+        assert!(!base.is_stationary(LcmStationaryThresholds {
+            max_erpm: -1.0,
+            ..LcmStationaryThresholds::DEFAULT
+        }));
     }
 }

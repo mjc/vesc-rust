@@ -137,6 +137,38 @@ vesc_protocol::wire_enum! {
 }
 
 impl FootpadState {
+    /// Classify footpad contact from left (`ADC1`) and right (`ADC2`) voltages.
+    ///
+    /// Fails closed to [`Self::Both`] when either reading is missing,
+    /// non-finite, or negative, or when `threshold_volts` is non-finite or
+    /// negative. A sensor counts as pressed when its voltage is `>= threshold_volts`.
+    #[inline]
+    #[must_use]
+    pub fn from_adc(
+        adc1_volts: Option<f32>,
+        adc2_volts: Option<f32>,
+        threshold_volts: f32,
+    ) -> Self {
+        let (Some(left), Some(right)) = (adc1_volts, adc2_volts) else {
+            return Self::Both;
+        };
+        if !left.is_finite()
+            || !right.is_finite()
+            || !threshold_volts.is_finite()
+            || left < 0.0
+            || right < 0.0
+            || threshold_volts < 0.0
+        {
+            return Self::Both;
+        }
+        match (left >= threshold_volts, right >= threshold_volts) {
+            (false, false) => Self::None,
+            (true, false) => Self::Left,
+            (false, true) => Self::Right,
+            (true, true) => Self::Both,
+        }
+    }
+
     /// Return `true` when neither footpad sensor is engaged.
     #[inline]
     #[must_use]
@@ -559,6 +591,42 @@ mod tests {
         assert_eq!(FootpadState::Right.to_switch_compat(), 1);
         assert_eq!(FootpadState::Both.to_switch_compat(), 2);
         assert_eq!(FootpadState::from_wire_id(4), None);
+    }
+
+    #[test]
+    fn footpad_state_from_adc_applies_threshold_and_fails_closed() {
+        assert_eq!(
+            FootpadState::from_adc(Some(0.2), Some(0.2), 1.5),
+            FootpadState::None
+        );
+        assert_eq!(
+            FootpadState::from_adc(Some(1.5), Some(1.49), 1.5),
+            FootpadState::Left
+        );
+        assert_eq!(
+            FootpadState::from_adc(Some(1.49), Some(1.5), 1.5),
+            FootpadState::Right
+        );
+        assert_eq!(
+            FootpadState::from_adc(Some(2.1), Some(2.2), 1.5),
+            FootpadState::Both
+        );
+
+        for invalid in [
+            (None, Some(0.0), 1.5),
+            (Some(0.0), None, 1.5),
+            (Some(f32::NAN), Some(0.0), 1.5),
+            (Some(0.0), Some(f32::INFINITY), 1.5),
+            (Some(-0.1), Some(0.0), 1.5),
+            (Some(0.0), Some(-0.1), 1.5),
+            (Some(0.0), Some(0.0), f32::NAN),
+            (Some(0.0), Some(0.0), -1.0),
+        ] {
+            assert_eq!(
+                FootpadState::from_adc(invalid.0, invalid.1, invalid.2),
+                FootpadState::Both
+            );
+        }
     }
 
     #[test]
