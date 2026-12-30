@@ -53,7 +53,9 @@
       cp -rs --no-preserve=mode "${rustBase}/." "$out"
       rm -rf "$out/lib/rustlib/"{${final.lib.concatStringsSep "," armTargets}}
       ${final.lib.concatMapStringsSep "\n" (t: ''ln -s "${buildArmStd t}/lib/rustlib/${t}" "$out/lib/rustlib/${t}"'') armTargets}
-      for tool in rustc clippy-driver; do
+      rm -f "$out/bin/cargo-clippy"
+      cp "${rustBase}/bin/cargo-clippy" "$out/bin/cargo-clippy"
+      for tool in rustc clippy-driver rustdoc; do
         rm -f "$out/bin/$tool"
         cat > "$out/bin/$tool" <<'EOF'
       #!@BASH@
