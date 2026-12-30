@@ -363,8 +363,11 @@ fn maybe_store_odometer_backup(
         > BACKUP_DISTANCE_METERS;
     let cooldown_elapsed = backup_failed_at
         .is_none_or(|failed_at| now.wrapping_duration_since(failed_at) > BACKUP_RETRY_COOLDOWN);
-    if distance_exceeded && cooldown_elapsed && state.can_store_backup_now(now, should_terminate) {
-        if io.inputs().store_backup().is_ok() {
+    if distance_exceeded
+        && cooldown_elapsed
+        && let Some(proof) = state.prove_parked_for_backup(now, should_terminate)
+    {
+        if super::state::store_backup_when_parked(io, proof).is_ok() {
             *backup_odometer = firmware.telemetry().odometer();
             *backup_failed_at = None;
         } else {

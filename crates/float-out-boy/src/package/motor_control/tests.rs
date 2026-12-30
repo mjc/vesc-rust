@@ -1,6 +1,9 @@
 //! Coverage for Float Out Boy package motor-control state.
 
-use super::{IdleBrakeState, MotorCommand, MotorControl, ParkingBrakeMode, ToneState, ToneWave};
+use super::{
+    FiniteCurrent, IdleBrakeState, MotorCommand, MotorControl, ParkingBrakeMode, ToneState,
+    ToneWave,
+};
 use crate::protocol::FloatOutBoyRunState;
 use core::num::NonZeroU16;
 use vescpkg_rs::test_support::FirmwareTest;
@@ -442,4 +445,46 @@ fn apply_command_validates_finiteness_after_tone_mixing_and_disabled_ignores_ton
         ));
         assert_eq!(disabled_firmware.current_command_count(), 1);
     }
+}
+
+#[test]
+fn finite_current_try_new_rejects_non_finite_values() {
+    for amps in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let raw = MotorCurrent::new(Current::from_amps(amps));
+        assert!(FiniteCurrent::try_new(raw).is_none());
+    }
+
+    for amps in [0.0, 5.0, -5.0, f32::MAX, f32::MIN] {
+        let raw = MotorCurrent::new(Current::from_amps(amps));
+        let finite = FiniteCurrent::try_new(raw).expect("finite current");
+        assert_eq!(finite.get(), raw);
+    }
+
+    let firmware = FirmwareTest::new();
+    let mut idle_nan_tone = MotorControl {
+        tone: ToneState::Continuous {
+            wave: ToneWave {
+                half_period: NonZeroU16::MIN,
+                remaining: NonZeroU16::MIN,
+                high: false,
+                intensity: MotorCurrent::new(Current::from_amps(f32::NAN)),
+            },
+        },
+        ..MotorControl::default()
+    };
+    assert!(!idle_nan_tone.apply_command(
+        firmware.motor(),
+        MotorCommand::IdleBrake {
+            run_state: FloatOutBoyRunState::Ready,
+            parking_brake_mode: ParkingBrakeMode::ALWAYS,
+            brake_current: BrakeCurrent::new(Current::from_amps(50.0)),
+        },
+        Rpm::ZERO,
+        SystemInstant::from_ticks(0),
+    ));
+    assert_eq!(firmware.reset_timeout_count(), 1);
+    assert_eq!(firmware.current_command_count(), 1);
+    assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
+    assert_eq!(firmware.duty_command_count(), 0);
+    assert_eq!(firmware.brake_current_command_count(), 0);
 }

@@ -243,6 +243,44 @@ fn parked_flash_predicate_matches_refloat_safety_gates() {
 }
 
 #[test]
+fn parked_flash_proof_is_zero_sized_and_requires_parked_idle() {
+    assert_eq!(core::mem::size_of::<super::ParkedFlashProof>(), 0);
+
+    let past = SystemInstant::from_ticks(0);
+    let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+
+    let running = parked_state_for_test(FloatOutBoyRunState::Running, past, past);
+    assert!(running.prove_parked_for_config(now, false).is_none());
+    assert!(running.prove_parked_for_backup(now, false).is_none());
+
+    let startup = parked_state_for_test(FloatOutBoyRunState::Startup, past, past);
+    assert!(startup.prove_parked_for_config(past, false).is_some());
+    assert!(startup.prove_parked_for_backup(now, false).is_none());
+
+    let ready = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
+    let firmware = FirmwareTest::new();
+    firmware.set_backup_available(true);
+    let saved = ready.active_config_image();
+    let cfg_proof = ready
+        .prove_parked_for_config(now, false)
+        .expect("parked ready proves config write");
+    assert!(firmware.with_effects(|effects| {
+        super::config_storage::store_persisted_config(effects, &saved, cfg_proof)
+    }));
+    let backup_proof = ready
+        .prove_parked_for_backup(now, false)
+        .expect("parked ready proves backup write");
+    assert!(
+        firmware
+            .with_effects(|effects| super::config_storage::store_backup_when_parked(
+                effects,
+                backup_proof
+            ))
+            .is_ok()
+    );
+}
+
+#[test]
 fn deferred_config_waits_until_stopped_and_persists_the_latest_appui_snapshot() {
     let firmware = FirmwareTest::new();
     let started = SystemInstant::from_ticks(0);

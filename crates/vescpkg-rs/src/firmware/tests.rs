@@ -447,7 +447,7 @@ impl CustomConfigHandler<[u8; 5]> for TestConfig {
         _shared: &[u8; 5],
         bytes: &[u8],
         _fw: &crate::Firmware,
-        _io: &mut crate::FirmwareEffects,
+        _lock: &mut crate::sync::NoSlowIo,
     ) -> Result<(), Self::Error> {
         match bytes.first() {
             Some(0) | None => Err(()),
@@ -488,14 +488,14 @@ fn custom_config_handler_writes_defaults_and_current_config() {
 fn custom_config_handler_validates_incoming_bytes_against_shared_state() {
     let shared = [1_u8, 2, 3, 4, 9];
     let fw = crate::Firmware::from_gpio_leases(None);
-    let mut io = crate::FirmwareEffects::new();
+    let mut lock = crate::sync::NoSlowIo::new_for_test();
 
     assert_eq!(
         <TestConfig as CustomConfigHandler<[u8; 5]>>::set_config(
             &shared,
             &[1, 2, 3, 4, 7],
             &fw,
-            &mut io,
+            &mut lock,
         ),
         Ok(())
     );
@@ -504,12 +504,12 @@ fn custom_config_handler_validates_incoming_bytes_against_shared_state() {
             &shared,
             &[0, 2, 3, 4, 7],
             &fw,
-            &mut io,
+            &mut lock,
         ),
         Err(())
     );
     assert_eq!(
-        <TestConfig as CustomConfigHandler<[u8; 5]>>::set_config(&shared, &[], &fw, &mut io),
+        <TestConfig as CustomConfigHandler<[u8; 5]>>::set_config(&shared, &[], &fw, &mut lock),
         Err(())
     );
 }
@@ -518,7 +518,6 @@ fn custom_config_handler_validates_incoming_bytes_against_shared_state() {
 fn unit_custom_config_handler_is_disabled_and_empty() {
     let fw = crate::Firmware::from_gpio_leases(None);
     let mut lock = crate::sync::NoSlowIo::new_for_test();
-    let mut io = crate::FirmwareEffects::new();
 
     const { assert!(!<() as CustomConfigHandler<()>>::ENABLED) };
     assert_eq!(<() as CustomConfigHandler<()>>::LEN, 0);
@@ -528,7 +527,7 @@ fn unit_custom_config_handler_is_disabled_and_empty() {
         0
     );
     assert_eq!(
-        <() as CustomConfigHandler<()>>::set_config(&(), &[], &fw, &mut io),
+        <() as CustomConfigHandler<()>>::set_config(&(), &[], &fw, &mut lock),
         Ok(())
     );
     assert_eq!(<() as CustomConfigHandler<()>>::config_xml().as_bytes(), []);

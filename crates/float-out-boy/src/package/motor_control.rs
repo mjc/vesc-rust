@@ -40,6 +40,32 @@ impl From<ParkingBrakeMode> for u8 {
     }
 }
 
+/// Validated finite motor current (neither `NaN` nor `±inf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::package) struct FiniteCurrent(MotorCurrent);
+
+impl FiniteCurrent {
+    pub(in crate::package) const ZERO: Self = Self(MotorCurrent::ZERO);
+
+    #[must_use]
+    pub(in crate::package) const fn try_new(current: MotorCurrent) -> Option<Self> {
+        if current.is_finite() {
+            Some(Self(current))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub(in crate::package) const fn get(self) -> MotorCurrent {
+        self.0
+    }
+}
+
+fn emit_current(motor: FirmwareMotorOutput, current: FiniteCurrent) -> bool {
+    motor.set_current(current.get()).is_ok()
+}
+
 /// Shared idle-brake and parking-brake state machine used by both the IMU loop
 /// and the dead-IMU main-loop timeout fallback.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +136,7 @@ impl IdleBrakeState {
         if system_time_ticks.wrapping_duration_since(self.brake_timer_ticks)
             > TickDuration::saturating_from_secs(1)
         {
-            motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok()
+            emit_current(motor, FiniteCurrent::ZERO)
         } else if self.parking_brake_active && abs_erpm < Rpm::from_revolutions_per_minute(2000.0) {
             motor.set_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.0)));
             true
@@ -202,12 +228,12 @@ impl ToneWave {
 }
 
 impl ToneState {
-    fn next_current(&mut self, requested: Option<MotorCurrent>) -> Option<MotorCurrent> {
+    fn next_current(&mut self, base: Option<MotorCurrent>) -> Option<MotorCurrent> {
         let wave = match self {
             Self::Silent => return None,
             Self::Continuous { wave } | Self::Click { wave, .. } => wave,
         };
-        let requested = requested.map_or(Current::ZERO, MotorCurrent::current);
+        let requested = base.map_or(Current::ZERO, MotorCurrent::current);
         let intensity = wave.intensity.current();
         let transitioned = wave.advance();
         let mut high = wave.high;
@@ -331,7 +357,7 @@ impl MotorControl {
         let (run_state, parking_brake_mode, final_current) = match command {
             MotorCommand::Disabled => {
                 if !self.disabled {
-                    let applied = motor.set_current(MotorCurrent::new(Current::ZERO)).is_ok();
+                    let applied = emit_current(motor, FiniteCurrent::ZERO);
                     self.disabled = true;
                     return applied;
                 }
@@ -352,9 +378,7 @@ impl MotorControl {
                 brake_current,
             } => {
                 self.disabled = false;
-                if let Some(tone_current) = self.tone.next_current(None) {
-                    (run_state, parking_brake_mode, tone_current)
-                } else {
+                let Some(tone_current) = self.tone.next_current(None) else {
                     return self.idle_brake.apply(
                         motor,
                         abs_erpm,
@@ -363,18 +387,18 @@ impl MotorControl {
                         brake_current,
                         system_time_ticks,
                     );
-                }
+                };
+                (run_state, parking_brake_mode, tone_current)
             }
         };
 
         self.idle_brake
             .update_parking_brake(run_state, abs_erpm, parking_brake_mode);
         motor.reset_timeout();
-        if final_current.current().as_amps().is_finite() {
-            motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok()
-                && motor.set_current(final_current).is_ok()
+        if let Some(current) = FiniteCurrent::try_new(final_current) {
+            motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok() && emit_current(motor, current)
         } else {
-            let _ = motor.set_current(MotorCurrent::new(Current::ZERO));
+            let _ = emit_current(motor, FiniteCurrent::ZERO);
             false
         }
     }

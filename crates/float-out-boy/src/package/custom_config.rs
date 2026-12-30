@@ -114,7 +114,7 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         shared: &FloatOutBoyShared,
         bytes: &[u8],
         _fw: &vescpkg_rs::Firmware,
-        _io: &mut vescpkg_rs::FirmwareEffects,
+        _lock: &mut vescpkg_rs::NoSlowIo,
     ) -> Result<(), Self::Error> {
         let flags = shared.runtime_flags();
         let mut words = [0_u32; CONFIG_SEQLOCK_WORDS];

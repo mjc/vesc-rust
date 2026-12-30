@@ -12,6 +12,7 @@ name = "Float Out Boy"
 version = "0.1.0"
 audit-builtins = true
 deny-panic = true
+deny-alloc = true
 
 [lints]
 workspace = true

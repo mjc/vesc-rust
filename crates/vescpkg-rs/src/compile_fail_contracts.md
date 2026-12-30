@@ -650,6 +650,47 @@ fn nested_no_slow_io(
 }
 ```
 
+`CustomConfigHandler::set_config` receives a `NoSlowIo` token, so it cannot call slow blocking I/O such as `eeprom()`:
+
+```compile_fail
+use vescpkg_rs::sync::NoSlowIo;
+use vescpkg_rs::{ConfigXml, CustomConfigHandler, Firmware};
+
+struct SlowConfig;
+
+impl CustomConfigHandler<()> for SlowConfig {
+    const LEN: usize = 0;
+    type Error = ();
+
+    fn default_config() -> &'static [u8] {
+        &[]
+    }
+
+    fn write_current_config(
+        _shared: &(),
+        _out: &mut [u8],
+        _fw: &Firmware,
+        _lock: &mut NoSlowIo,
+    ) -> usize {
+        0
+    }
+
+    fn set_config(
+        _shared: &(),
+        _bytes: &[u8],
+        _fw: &Firmware,
+        lock: &mut NoSlowIo,
+    ) -> Result<(), Self::Error> {
+        let _ = lock.eeprom();
+        Ok(())
+    }
+
+    fn config_xml() -> ConfigXml<'static> {
+        ConfigXml::new(&[])
+    }
+}
+```
+
 Lock tokens are single-owner capabilities, so neither `NoSlowIo` nor `FirmwareEffects` can be copied or cloned:
 
 ```compile_fail

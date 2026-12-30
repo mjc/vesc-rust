@@ -10,6 +10,17 @@ const DEFERRED_CONFIG_PERSISTENCE_DELAY: TickDuration = TickDuration::saturating
 const PARKED_BRAKE_COOLDOWN: TickDuration = TickDuration::saturating_from_millis(1_100);
 const PARKED_MAX_ABS_ERPM: f32 = 100.0;
 
+/// Zero-sized compile-time proof that Float Out Boy satisfied the Refloat
+/// parked-idle safety gate before writing STM32 flash/EEPROM or backup data.
+pub(in crate::package) struct ParkedFlashProof(());
+
+#[cfg(test)]
+impl ParkedFlashProof {
+    pub(in crate::package) const fn for_test() -> Self {
+        Self(())
+    }
+}
+
 /// Deferred EEPROM restore request drained exclusively by `FloatOutBoyMainWorker`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) enum RestoreKind {
@@ -207,6 +218,7 @@ pub(in crate::package) fn load_persisted_config(
 pub(in crate::package) fn store_persisted_config(
     effects: &FirmwareEffects,
     config: &FloatOutBoyConfigImage,
+    _proof: ParkedFlashProof,
 ) -> bool {
     let stored = effects
         .eeprom()
@@ -214,6 +226,13 @@ pub(in crate::package) fn store_persisted_config(
         .is_ok();
     log_config_store_result(effects, stored);
     stored
+}
+
+pub(in crate::package) fn store_backup_when_parked(
+    effects: &FirmwareEffects,
+    _proof: ParkedFlashProof,
+) -> Result<(), vescpkg_rs::InputError> {
+    effects.inputs().store_backup()
 }
 
 pub(in crate::package) fn validate_custom_config_candidate(
@@ -364,20 +383,42 @@ impl FloatOutBoyPackageState {
         self.parked_persistence.take_restore()
     }
 
+    pub(in crate::package) fn prove_parked_for_config(
+        &self,
+        now: SystemInstant,
+        should_terminate: bool,
+    ) -> Option<ParkedFlashProof> {
+        self.is_parked_for_flash(true, now, should_terminate)
+            .then_some(ParkedFlashProof(()))
+    }
+
+    pub(in crate::package) fn prove_parked_for_backup(
+        &self,
+        now: SystemInstant,
+        should_terminate: bool,
+    ) -> Option<ParkedFlashProof> {
+        self.is_parked_for_flash(false, now, should_terminate)
+            .then_some(ParkedFlashProof(()))
+    }
+
+    #[cfg(test)]
     pub(in crate::package) fn config_can_persist_now(
         &self,
         now: SystemInstant,
         should_terminate: bool,
     ) -> bool {
-        self.is_parked_for_flash(true, now, should_terminate)
+        self.prove_parked_for_config(now, should_terminate)
+            .is_some()
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn can_store_backup_now(
         &self,
         now: SystemInstant,
         should_terminate: bool,
     ) -> bool {
-        self.is_parked_for_flash(false, now, should_terminate)
+        self.prove_parked_for_backup(now, should_terminate)
+            .is_some()
     }
 
     #[cfg(test)]
@@ -437,11 +478,13 @@ impl FloatOutBoyPackageState {
         migrate_imu: bool,
         should_terminate: bool,
     ) -> bool {
-        let parked = self.config_can_persist_now(now, should_terminate);
-        let Some(image) = self.parked_persistence.take_ready_save(parked) else {
+        let Some(proof) = self.prove_parked_for_config(now, should_terminate) else {
             return false;
         };
-        let stored = store_persisted_config(io, &image);
+        let Some(image) = self.parked_persistence.take_ready_save(true) else {
+            return false;
+        };
+        let stored = store_persisted_config(io, &image, proof);
         if migrate_imu {
             migrate_legacy_firmware_imu_settings(io);
         }
@@ -457,16 +500,20 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         should_terminate: bool,
     ) -> bool {
-        if matches!(kind, RestoreKind::Settings | RestoreKind::Flywheel) && self.is_running() {
-            self.parked_persistence.queue_restore(kind);
-            return false;
-        }
-        if matches!(kind, RestoreKind::Lock(_))
-            && !self.config_can_persist_now(now, should_terminate)
-        {
-            self.parked_persistence.queue_restore(kind);
-            return false;
-        }
+        let lock_proof = match kind {
+            RestoreKind::Settings | RestoreKind::Flywheel if self.is_running() => {
+                self.parked_persistence.queue_restore(kind);
+                return false;
+            }
+            RestoreKind::Lock(_) => {
+                let Some(proof) = self.prove_parked_for_config(now, should_terminate) else {
+                    self.parked_persistence.queue_restore(kind);
+                    return false;
+                };
+                Some(proof)
+            }
+            RestoreKind::Settings | RestoreKind::Flywheel | RestoreKind::Handtest => None,
+        };
         let mut config = FloatOutBoyConfigImage::default();
         let outcome = load_persisted_config_into(io, &mut config);
         // `Settings` and `Lock` must never clobber live config or EEPROM with
@@ -497,22 +544,17 @@ impl FloatOutBoyPackageState {
                 false
             }
             RestoreKind::Lock(disabled) => {
-                if self.apply_lock_from_persisted(
-                    &mut config,
-                    outcome,
-                    disabled,
-                    now,
-                    should_terminate,
-                ) {
-                    let stored = store_persisted_config(io, &config);
-                    migrate_legacy_firmware_imu_settings(io);
-                    self.finish_parked_config_persistence(&config, stored, now);
-                    self.alert_after_configure();
-                    true
-                } else {
+                let Some(proof) = lock_proof else {
                     self.parked_persistence.queue_restore(kind);
-                    false
-                }
+                    return false;
+                };
+                config.editor().set(Metadata::DISABLED_FIELD, disabled);
+                self.begin_restore_persisted_config(&config, outcome, now);
+                let stored = store_persisted_config(io, &config, proof);
+                migrate_legacy_firmware_imu_settings(io);
+                self.finish_parked_config_persistence(&config, stored, now);
+                self.alert_after_configure();
+                true
             }
         }
     }
@@ -614,22 +656,6 @@ impl FloatOutBoyPackageState {
         self.replace_active_config(config);
         self.parked_persistence.request_save(config);
         self.refresh_idle_epoch(now);
-    }
-
-    pub(in crate::package) fn apply_lock_from_persisted(
-        &mut self,
-        config: &mut FloatOutBoyConfigImage,
-        outcome: FloatOutBoyConfigLoadOutcome,
-        disabled: bool,
-        now: SystemInstant,
-        should_terminate: bool,
-    ) -> bool {
-        if !self.config_can_persist_now(now, should_terminate) {
-            return false;
-        }
-        config.editor().set(Metadata::DISABLED_FIELD, disabled);
-        self.begin_restore_persisted_config(config, outcome, now);
-        true
     }
 
     pub(in crate::package) fn begin_startup_configure(
@@ -740,7 +766,7 @@ impl FloatOutBoyPackageState {
         };
         sanitize_custom_config_candidate(&mut candidate, ride.run_state());
         let stored = vescpkg_rs::test_support::with_firmware_effects(|effects| {
-            store_persisted_config(effects, &candidate)
+            store_persisted_config(effects, &candidate, ParkedFlashProof::for_test())
         });
         if stored {
             self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));

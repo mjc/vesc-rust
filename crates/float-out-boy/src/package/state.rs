@@ -69,10 +69,19 @@ pub(in crate::package) use config_storage::ModeCommandOutcome;
 use config_storage::ParkedConfigPersistence;
 pub(in crate::package) use config_storage::{
     FloatOutBoyConfigLoadOutcome, load_persisted_config_into, migrate_legacy_firmware_imu_settings,
-    sanitize_custom_config_candidate, validate_custom_config_candidate,
+    sanitize_custom_config_candidate, store_backup_when_parked, validate_custom_config_candidate,
 };
 #[cfg(test)]
-pub(in crate::package) use config_storage::{load_persisted_config, store_persisted_config};
+pub(in crate::package) use config_storage::{ParkedFlashProof, load_persisted_config};
+// Keep the 2-arg test helper so unowned test modules (`balance_tests.rs`)
+// stay unchanged while production writes require `ParkedFlashProof`.
+#[cfg(test)]
+pub(in crate::package) fn store_persisted_config(
+    effects: &vescpkg_rs::FirmwareEffects,
+    config: &FloatOutBoyConfigImage,
+) -> bool {
+    config_storage::store_persisted_config(effects, config, ParkedFlashProof::for_test())
+}
 use darkride::DarkRide;
 use data_recorder::DataRecorderDomain;
 pub(in crate::package) use data_recorder::{

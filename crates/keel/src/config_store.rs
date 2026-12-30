@@ -317,7 +317,7 @@ impl CustomConfigHandler<super::KeelShared> for KeelCustomConfig {
         shared: &super::KeelShared,
         bytes: &[u8],
         _fw: &Firmware,
-        _io: &mut FirmwareEffects,
+        _lock: &mut NoSlowIo,
     ) -> Result<(), Self::Error> {
         let config: &[u8; VESC_TOOL_CONFIG_LEN] = bytes.try_into().map_err(|_| ())?;
         let settings = decode_vesc_tool_config(config).map_err(|_| ())?;
