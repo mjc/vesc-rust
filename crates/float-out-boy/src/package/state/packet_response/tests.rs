@@ -699,7 +699,7 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
     let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(42));
     assert!(has_leds(&mut state));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0);
     state.finish_internal_led_step(outcome);
     assert!(has_leds(&mut state));
 

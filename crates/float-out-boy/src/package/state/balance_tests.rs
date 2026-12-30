@@ -14,7 +14,7 @@ use vescpkg_rs::*;
 
 fn integral_current_amps(state: &FloatOutBoyPackageState) -> f32 {
     REFLOAT_COMPAT_TORQUE_CONSTANT
-        .current_from_torque(state.test_imu.pid.integral_torque)
+        .current_from_torque(state.test_imu.balance.pid.integral_torque)
         .as_amps()
 }
 

@@ -20,6 +20,38 @@ pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG
     dst.pack_from(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
 }
 
+/// Pack up to [`RT_TUNE_FULL_MAX_LEN`](super::callbacks::RT_TUNE_FULL_MAX_LEN) bytes into `dst`
+/// (`len` word + little-endian payload words, zero-padded tail).
+pub(in crate::package) fn pack_rt_tune_full(
+    payload: &[u8],
+    dst: &mut PackedWords<{ super::callbacks::RT_TUNE_FULL_WORDS }>,
+) {
+    let Some((len_word, data_words)) = dst.as_words_mut().split_first_mut() else {
+        return;
+    };
+    let clamped_len = payload.len().min(super::callbacks::RT_TUNE_FULL_MAX_LEN);
+    *len_word = u32::try_from(clamped_len).unwrap_or(0);
+
+    let slice = payload.get(..clamped_len).unwrap_or(payload);
+    vescpkg_rs::pack_bytes_le(slice, data_words);
+}
+
+/// Unpack `src` into `dst` and return the byte length.
+pub(in crate::package) fn unpack_rt_tune_full(
+    src: &PackedWords<{ super::callbacks::RT_TUNE_FULL_WORDS }>,
+    dst: &mut [u8; super::callbacks::RT_TUNE_FULL_MAX_LEN],
+) -> usize {
+    let Some((&raw_len, data_words)) = src.as_words().split_first() else {
+        return 0;
+    };
+    let len = usize::try_from(raw_len)
+        .unwrap_or(super::callbacks::RT_TUNE_FULL_MAX_LEN)
+        .min(super::callbacks::RT_TUNE_FULL_MAX_LEN);
+
+    unpack_bytes_le(data_words, dst);
+    len
+}
+
 /// Float Out Boy's typed custom-config callback set.
 ///
 /// C map: `get_cfg`, `set_cfg`, and `get_cfg_xml` are implemented at

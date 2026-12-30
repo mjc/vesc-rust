@@ -1,8 +1,86 @@
+use super::{
+    FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, MainToImuConfigPayload,
+    MainToImuControl, MainToImuEventsPayload, MainToImuFast,
+};
+use crate::balance::{BalanceFilter, LoopState};
+use crate::config::FloatOutBoyConfigImage;
 use crate::package::FloatOutBoyPackageState;
 use crate::package::test_support::{balance_filter_with_pitch, board, edit_config, run_in_package};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
+
+impl Default for ImuCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImuCore {
+    pub(in crate::package) fn new() -> Self {
+        use vescpkg_rs::pin_init::PtrPinWith;
+        *core::pin::Pin::into_inner(
+            Box::pin_with(Self::default_in_place()).expect("infallible initializer"),
+        )
+    }
+
+    pub(in crate::package) fn apply_control(&mut self, control: &MainToImuControl) {
+        self.last_control = *control;
+        self.apply_cached_control();
+    }
+
+    pub(in crate::package) fn balance_loop(&self) -> LoopState {
+        self.balance
+    }
+
+    pub(in crate::package) fn set_balance_loop(&mut self, balance: LoopState) {
+        self.balance = balance;
+    }
+}
+
+impl FloatOutBoyImuRead {
+    pub(in crate::package) fn from_perms_for_test(perms: ImuChannelPerms) -> Self {
+        Self {
+            core: ImuCore::new(),
+            staging_fast: MainToImuFast::default(),
+            staging_events: MainToImuEventsPayload::default(),
+            telemetry_buf: ImuToMainTelemetry::default(),
+            last_control_seq: u32::MAX,
+            last_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            last_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            imu_tx: perms.imu_tx,
+            recorder_tx: perms.recorder_tx,
+        }
+    }
+
+    pub(in crate::package) fn set_core_for_test(&mut self, core: ImuCore) {
+        self.core = core;
+    }
+
+    pub(in crate::package) fn into_core_for_test(self) -> ImuCore {
+        self.core
+    }
+}
+
+#[test]
+fn default_imu_control_matches_config_image_defaults() {
+    let config = FloatOutBoyConfigImage::default();
+    let motor_control = config.motor_control();
+    let filter = config.filter();
+    let fast = MainToImuFast::default();
+    let cfg = MainToImuConfigPayload::default();
+    let balance_filter = BalanceFilter::default();
+
+    assert_eq!(fast.brake_current, motor_control.brake_current());
+    assert_eq!(fast.parking_brake_mode, motor_control.parking_brake_mode());
+    assert_eq!(cfg.active_balance_loop_config, config.balance_loop_config());
+    assert_eq!(cfg.mahony_kp, filter.mahony_kp());
+    assert_eq!(cfg.mahony_kp_roll, filter.mahony_kp_roll());
+    assert_eq!(
+        balance_filter.configured_gains(),
+        (filter.mahony_kp(), filter.mahony_kp_roll())
+    );
+}
 
 fn pitch_rate_imu_sample() -> ImuReadSample {
     ImuReadSample::from_parts(

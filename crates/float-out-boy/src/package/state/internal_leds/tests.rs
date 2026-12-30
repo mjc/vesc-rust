@@ -1,10 +1,11 @@
-use super::FloatOutBoyInternalLedOwner;
+use super::{FloatOutBoyInternalLedOwner, InternalLedStepSnapshot, LedCommand, PendingLedUpdate};
 use crate::package::RideData;
 use crate::{
     config::FloatOutBoyConfigImage,
     leds::{
         FloatOutBoyHardwareLedsConfig, FloatOutBoyLedMode, FloatOutBoyLedPin,
-        FloatOutBoyLedStripOrder, FloatOutBoyLedsConfig,
+        FloatOutBoyLedRenderer, FloatOutBoyLedStripOrder, FloatOutBoyLedTravelDirection,
+        FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
     },
     package::{
         state::FloatOutBoyPackageState,
@@ -16,6 +17,124 @@ use crate::{
 };
 use vescpkg_rs::SystemInstant;
 use vescpkg_rs::test_support::FirmwareTest;
+
+impl FloatOutBoyInternalLedOwner {
+    pub(in crate::package) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn fail_next_close_for_test(&mut self) {
+        if let Some(driver) = self.driver.as_mut() {
+            driver.fail_next_close();
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        hardware: FloatOutBoyHardwareLedsConfig,
+        config: FloatOutBoyLedsConfig,
+    ) {
+        self.configure_in_place(&hardware, &config);
+    }
+
+    pub(crate) fn has_runtime_for_test(&self) -> bool {
+        self.driver.is_some()
+    }
+
+    pub(crate) fn config_for_test(&self) -> Option<FloatOutBoyLedsConfig> {
+        self.driver.is_some().then_some(self.config)
+    }
+
+    pub(crate) fn confirmation_start_for_test(&self) -> Option<f32> {
+        self.driver
+            .is_some()
+            .then(|| self.renderer.confirmation_start_for_test())
+    }
+
+    pub(in crate::package) fn renderer_for_test(&self) -> &FloatOutBoyLedRenderer {
+        &self.renderer
+    }
+}
+
+impl FloatOutBoyPackageState {
+    pub(in crate::package) fn take_internal_led_step(
+        &mut self,
+        owner: &FloatOutBoyInternalLedOwner,
+        system_time_ticks: SystemInstant,
+    ) -> InternalLedStepSnapshot {
+        let prev_replace = self.main_to_aux_replace_seq;
+        let prev_effects = self.main_to_aux_effects_seq;
+        let prev_confirm = self.main_to_aux_confirm_seq;
+        let mail = self.prepare_aux_led_state(Some(system_time_ticks));
+        let confirmation = (mail.confirmation_seq != prev_confirm)
+            .then(|| SystemInstant::from_ticks(mail.confirmation_ticks));
+        let command = if mail.replace_seq != prev_replace {
+            let configuration = mail
+                .replace_open
+                .then(|| {
+                    Some((
+                        self.config
+                            .led_hardware()
+                            .filter(|hw| hw.mode.uses_internal_leds())?,
+                        self.effective_led_effects()?,
+                    ))
+                })
+                .flatten();
+            LedCommand::Replace { configuration }
+        } else if mail.effects_seq != prev_effects {
+            self.effective_led_effects()
+                .map_or(LedCommand::None, LedCommand::UpdateConfig)
+        } else {
+            LedCommand::None
+        };
+        let ride_state = self.all_data_payloads.ride_state();
+        let drawing = owner.needs_frame_for(&command);
+        let frame =
+            (drawing && ride_state.run_state() != FloatOutBoyRunState::Startup).then(|| {
+                FloatOutBoyLedUpdate {
+                    run_state: ride_state.run_state(),
+                    mode: ride_state.mode(),
+                    travel_direction: if ride_state.darkride().is_active() {
+                        FloatOutBoyLedTravelDirection::Reversed
+                    } else {
+                        FloatOutBoyLedTravelDirection::Normal
+                    },
+                    footpad: self.all_data_payloads.footpad().state(),
+                    pitch_degrees: self.all_data_payloads.pitch().as_degrees(),
+                    distance: 0.0,
+                    battery_level: 0.0,
+                    duty_cycle: self.all_data_payloads.duty_cycle().ratio().as_ratio(),
+                    motor_current_saturation: mail.motor_saturation,
+                    battery_current_saturation: mail.battery_saturation,
+                    moving: false,
+                }
+            });
+        InternalLedStepSnapshot {
+            command,
+            operational: self.internal_leds.operational,
+            confirmation,
+            frame,
+        }
+    }
+
+    pub(crate) fn internal_leds_operational(&self) -> bool {
+        self.internal_leds.operational == Some(true)
+    }
+
+    pub(in crate::package::state) fn internal_led_refresh_pending_for_test(&self) -> bool {
+        self.internal_leds.pending_update == PendingLedUpdate::Refresh
+    }
+
+    pub(crate) fn internal_led_confirmation_start_for_test(&self) -> Option<f32> {
+        self.internal_leds
+            .pending_confirmation
+            .or_else(|| {
+                (self.main_to_aux_confirm_seq != 0)
+                    .then(|| SystemInstant::from_ticks(self.main_to_aux_confirm_ticks))
+            })
+            .map(|timestamp| timestamp.since_wrap().as_vesc_seconds().as_seconds())
+    }
+}
 
 fn internal_config(pin: FloatOutBoyLedPin) -> FloatOutBoyConfigImage {
     let mut bytes = default_float_out_boy_config_bytes();
@@ -59,7 +178,7 @@ fn led_snapshot_skips_current_saturations_without_an_active_strip_or_during_star
     state.set_led_runtime_overrides(Some(true), None);
     let owner = active_owner();
     let active_strip = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
-    assert_f32_eq!(active_strip.frame.unwrap().motor_saturation, 0.5);
+    assert_f32_eq!(active_strip.frame.unwrap().motor_current_saturation, 0.5);
 
     let ride = state
         .all_data_payloads
@@ -67,7 +186,10 @@ fn led_snapshot_skips_current_saturations_without_an_active_strip_or_during_star
         .with_run_state(FloatOutBoyRunState::Startup);
     state.all_data_payloads.set_ride_state(ride);
     let startup = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
-    assert_eq!(startup.run_state, FloatOutBoyRunState::Startup);
+    assert_eq!(
+        state.all_data_payloads.ride_state().run_state(),
+        FloatOutBoyRunState::Startup
+    );
     assert!(startup.frame.is_none());
 }
 
@@ -122,8 +244,8 @@ fn startup_led_step_preserves_operational_status_without_painting() {
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
     state.request_internal_led_refresh();
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
-    let mut painted = false;
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0, |_| painted = true);
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0);
+    let painted = owner.last_step_painted;
     state.finish_internal_led_step(outcome);
 
     assert!(!painted);
@@ -138,7 +260,7 @@ fn step_owner(
     current_time: f32,
 ) -> bool {
     let snapshot = state.take_internal_led_step(owner, SystemInstant::from_ticks(ticks));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), current_time, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), current_time);
     if !snapshot.needs_publication(&outcome) {
         return false;
     }
@@ -189,7 +311,7 @@ fn unlocked_led_step_preserves_live_status_and_applies_late_config_and_confirmat
     state.set_led_runtime_overrides(Some(updated_config.on), Some(updated_config.headlights_on));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3);
     state.finish_internal_led_step(outcome);
     assert!(state.internal_leds_operational());
 
@@ -212,10 +334,10 @@ fn queued_confirmation_is_applied_before_the_first_frame_after_led_refresh() {
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
-    let mut painted_confirmation_start = None;
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3, |renderer| {
-        painted_confirmation_start = Some(renderer.confirmation_start_for_test());
-    });
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3);
+    let painted_confirmation_start = owner
+        .last_step_painted
+        .then(|| owner.renderer_for_test().confirmation_start_for_test());
     state.finish_internal_led_step(outcome);
 
     assert_eq!(painted_confirmation_start, Some(0.3));
@@ -231,7 +353,7 @@ fn later_confirmation_during_unlocked_step_replaces_an_expired_queued_request() 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(1_500));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(9_400));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(9_600));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.96, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.96);
     state.finish_internal_led_step(outcome);
 
     step_owner(&mut state, &mut owner, &firmware, 9_600, 0.96);
@@ -250,7 +372,7 @@ fn refresh_step_uses_queued_confirmation_as_its_cooldown_reference() {
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(1_500));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(9_400));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(9_600));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.96, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.96);
     state.finish_internal_led_step(outcome);
 
     step_owner(&mut state, &mut owner, &firmware, 9_600, 0.96);
@@ -269,11 +391,11 @@ fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
     state.request_internal_led_refresh();
     state.start_internal_led_confirmation(SystemInstant::from_ticks(1_500));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(9_600));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.96, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.96);
     state.finish_internal_led_step(outcome);
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(9_600));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.96, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.96);
     state.finish_internal_led_step(outcome);
 
     assert_eq!(owner.confirmation_start_for_test(), Some(0.96));
@@ -289,7 +411,7 @@ fn failed_refresh_teardown_retains_confirmation_for_retry() {
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
     owner.fail_next_close_for_test();
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3);
     state.finish_internal_led_step(outcome);
 
     assert!(state.internal_led_refresh_pending_for_test());
@@ -316,7 +438,7 @@ fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
     state.start_internal_led_confirmation(newer);
     state.request_internal_led_refresh();
     owner.fail_next_close_for_test();
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.100_1, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.100_1);
     state.finish_internal_led_step(outcome);
 
     assert!(owner.has_runtime_for_test());
@@ -346,7 +468,7 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(100));
     owner.fail_next_close_for_test();
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.01, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.01);
     state.finish_internal_led_step(outcome);
 
     assert!(owner.has_runtime_for_test());
@@ -382,7 +504,7 @@ fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish
     assert!(state.leds_reserve_ppm());
 
     // Publishing the completed B6 open keeps B6 reserved while C9 refresh is pending.
-    let outcome = owner.run_step(&b6_snapshot, firmware.telemetry(), 0.0, |_| {});
+    let outcome = owner.run_step(&b6_snapshot, firmware.telemetry(), 0.0);
     state.finish_internal_led_step(outcome);
     assert!(owner.uses_b6());
     assert!(state.leds_reserve_ppm());
@@ -391,7 +513,7 @@ fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish
     // Closing B6 and opening C9 releases the PPM reservation.
     let c9_snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(100));
     assert!(state.leds_reserve_ppm());
-    let outcome = owner.run_step(&c9_snapshot, firmware.telemetry(), 0.01, |_| {});
+    let outcome = owner.run_step(&c9_snapshot, firmware.telemetry(), 0.01);
     state.finish_internal_led_step(outcome);
     assert!(!owner.uses_b6());
     assert!(!state.leds_reserve_ppm());
@@ -449,12 +571,7 @@ fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_ro
         .as_seconds();
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(100_000_000));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(100_008_001));
-    let outcome = owner.run_step(
-        &snapshot,
-        firmware.telemetry(),
-        expected_high_uptime,
-        |_| {},
-    );
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), expected_high_uptime);
     state.finish_internal_led_step(outcome);
     step_owner(
         &mut state,
@@ -480,7 +597,7 @@ fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_ro
         state.internal_leds.pending_confirmation,
         Some(SystemInstant::from_ticks(6_000))
     );
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.6, |_| {});
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.6);
     state.finish_internal_led_step(outcome);
     step_owner(&mut state, &mut owner, &firmware, 6_000, 0.6);
     assert_eq!(owner.confirmation_start_for_test(), Some(0.6));
@@ -507,18 +624,18 @@ fn failed_refresh_retry_expires_stale_confirmation_cooldown_across_long_gaps() {
 
     let initial_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
     owner.fail_next_close_for_test();
-    let outcome = owner.run_step(&initial_retry, firmware.telemetry(), 0.3, |_| {});
+    let outcome = owner.run_step(&initial_retry, firmware.telemetry(), 0.3);
     state.finish_internal_led_step(outcome);
 
     let expired_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(11_001));
     owner.fail_next_close_for_test();
-    let outcome = owner.run_step(&expired_retry, firmware.telemetry(), 1.100_1, |_| {});
+    let outcome = owner.run_step(&expired_retry, firmware.telemetry(), 1.100_1);
     state.finish_internal_led_step(outcome);
     assert!(state.internal_leds.pending_confirmation.is_none());
 
     let late_retry = state.take_internal_led_step(&owner, SystemInstant::from_ticks(2_160_002_800));
     owner.fail_next_close_for_test();
-    let outcome = owner.run_step(&late_retry, firmware.telemetry(), 216_000.28, |_| {});
+    let outcome = owner.run_step(&late_retry, firmware.telemetry(), 216_000.28);
     state.finish_internal_led_step(outcome);
 
     let sixty_hours = SystemInstant::from_ticks(2_160_003_000);

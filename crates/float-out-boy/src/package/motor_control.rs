@@ -94,11 +94,6 @@ impl IdleBrakeState {
         self.parking_brake_active = parking_brake_active;
     }
 
-    #[cfg(test)]
-    pub(in crate::package) const fn set_brake_timer_ticks(&mut self, ticks: SystemInstant) {
-        self.brake_timer_ticks = ticks;
-    }
-
     #[must_use]
     pub(in crate::package) const fn brake_timer_ticks(self) -> SystemInstant {
         self.brake_timer_ticks
@@ -286,17 +281,14 @@ impl MotorControl {
     ) {
         let hz = frequency.as_hertz();
         let rate = sample_rate.as_hertz();
+        let half_period = rate / (hz * 2.0);
         if !hz.is_finite()
             || hz <= 0.0
             || !rate.is_finite()
             || rate <= 0.0
             || !intensity.is_finite()
+            || !half_period.is_finite()
         {
-            self.stop_tone();
-            return;
-        }
-        let half_period = rate / (hz * 2.0);
-        if !half_period.is_finite() {
             self.stop_tone();
             return;
         }
@@ -366,12 +358,8 @@ impl MotorControl {
     ) -> bool {
         let (run_state, parking_brake_mode, final_current) = match command {
             MotorCommand::Disabled => {
-                if !self.disabled {
-                    let applied = emit_current(motor, FiniteCurrent::ZERO);
-                    self.disabled = true;
-                    return applied;
-                }
-                return false;
+                return !core::mem::replace(&mut self.disabled, true)
+                    && emit_current(motor, FiniteCurrent::ZERO);
             }
             MotorCommand::Drive {
                 run_state,
@@ -411,32 +399,6 @@ impl MotorControl {
             let _ = emit_current(motor, FiniteCurrent::ZERO);
             false
         }
-    }
-
-    /// Apply one motor-control pass.
-    #[cfg(test)]
-    #[must_use]
-    #[inline]
-    pub fn apply(
-        &mut self,
-        motor: FirmwareMotorOutput,
-        run_state: FloatOutBoyRunState,
-        abs_erpm: Rpm,
-        system_time_ticks: SystemInstant,
-        (parking_brake_mode, brake_current): (ParkingBrakeMode, MotorCurrent),
-        requested_current: Option<MotorCurrent>,
-    ) -> bool {
-        self.apply_command(
-            motor,
-            MotorCommand::from_request(
-                run_state,
-                parking_brake_mode,
-                brake_current,
-                requested_current,
-            ),
-            abs_erpm,
-            system_time_ticks,
-        )
     }
 }
 

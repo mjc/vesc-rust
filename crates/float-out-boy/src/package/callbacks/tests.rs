@@ -1,5 +1,6 @@
-use super::{MainCommand, pack_rt_tune_full, unpack_rt_tune_full};
+use super::{MainBytesCmd, MainCommand};
 use crate::package::FloatOutBoyPackageState;
+use crate::package::custom_config::{pack_rt_tune_full, unpack_rt_tune_full};
 use crate::package::test_support::{
     FloatOutBoyPackageTestExt, board, default_float_out_boy_config_bytes, dispatch,
     editable_config_from_state, sample_all_data_payloads,
@@ -12,6 +13,19 @@ use std::vec::Vec;
 use vescpkg_rs::test_support::{FirmwareTest, TestPackage};
 use vescpkg_rs::{NoSlowIo, SignedRatio, SystemInstant};
 
+impl super::FloatOutBoyAppData {
+    pub(in crate::package) fn from_perms_for_test(perms: super::AppDataChannelPerms) -> Self {
+        Self {
+            lcm: super::lcm::LcmState::new(),
+            lcm_synced_gen: 0,
+            main_cmd_tx: perms.main_cmd_tx,
+            lights_override_mask: 0,
+            lights_override_value: 0,
+            lights_cmd_seq: 0,
+        }
+    }
+}
+
 fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
     let mut bytes = [0; 128];
     let len = firmware.copy_last_log(&mut bytes);
@@ -20,13 +34,20 @@ fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
 
 #[test]
 fn main_commands_keep_only_the_inline_payload_prefix() {
-    assert_eq!(
-        MainCommand::flywheel(&[1, 2, 3, 4, 5, 6, 7, 8]).payload_slice(),
-        Some(&[1, 2, 3, 4, 5, 6, 7][..])
-    );
+    let long: Vec<u8> = (1_u8..=20).collect();
     assert!(matches!(
-        MainCommand::tune_tilt(&[9, 8]),
-        MainCommand::TuneTilt(payload) if payload.as_slice() == [9, 8]
+        MainCommand::bytes(MainBytesCmd::Flywheel, &long),
+        MainCommand::Bytes {
+            kind: MainBytesCmd::Flywheel,
+            payload,
+        } if payload.as_slice() == &long[..super::MAIN_BYTES_CMD_MAX_LEN]
+    ));
+    assert!(matches!(
+        MainCommand::bytes(MainBytesCmd::TuneTilt, &[9, 8]),
+        MainCommand::Bytes {
+            kind: MainBytesCmd::TuneTilt,
+            payload,
+        } if payload.as_slice() == [9, 8]
     ));
 }
 

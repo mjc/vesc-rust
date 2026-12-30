@@ -918,9 +918,9 @@ pub(super) fn refresh(
     }
 
     if continuous_beep {
-        state.force_beeper_on();
+        state.beeper.on(true);
     } else if transition != FloatOutBoyStateTransition::RestoreFlywheel {
-        state.release_beeper();
+        state.beeper.off(false);
     }
 
     if run_state == FloatOutBoyRunState::Ready
@@ -932,7 +932,7 @@ pub(super) fn refresh(
         phase.beeper_alert = Some(alert);
     }
     if let Some(alert) = phase.beeper_alert {
-        state.alert_beeper(alert);
+        state.beeper.alert(alert);
     }
 
     // C publishes the just-refreshed `imu.balance_pitch` through app-data;
@@ -956,6 +956,10 @@ pub(super) fn refresh(
         recorder_trigger,
     )
 }
+
+#[cfg(test)]
+#[path = "transition/tests.rs"]
+mod transition_unit_tests;
 
 #[cfg(test)]
 mod tests {

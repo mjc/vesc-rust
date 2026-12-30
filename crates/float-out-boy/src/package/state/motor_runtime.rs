@@ -96,6 +96,7 @@ pub(in crate::package) fn snapshot_motor_runtime(
     }
 }
 
+#[cfg(test)]
 pub(super) fn refresh_config(
     state: &mut FloatOutBoyPackageState,
     telemetry: FirmwareMotorTelemetry,

@@ -447,7 +447,7 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
     ) {
         if stored {
-            self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
+            self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
             self.start_internal_led_confirmation(now);
         } else {
             self.parked_persistence.record_write_failed(image, now);
@@ -583,7 +583,7 @@ impl FloatOutBoyPackageState {
         }
         sanitize_custom_config_candidate(candidate, ride.run_state());
         self.apply_settings(candidate, bms);
-        self.refresh_idle_epoch(now);
+        self.idle_ticks = now;
         self.request_active_config_persistence();
         self.alert_after_configure();
         true
@@ -610,7 +610,7 @@ impl FloatOutBoyPackageState {
             self.reconfigure_active_config();
         }
         if hardware_changed {
-            self.refresh_led_config_runtime_state();
+            refresh_leds(self);
         } else if effects_changed {
             refresh_led_effects(self);
         }
@@ -650,7 +650,7 @@ impl FloatOutBoyPackageState {
     ) {
         self.apply_settings(config, config.bms().monitoring_config());
         self.record_persisted_config(outcome);
-        self.refresh_idle_epoch(now);
+        self.idle_ticks = now;
     }
 
     #[cfg(test)]
@@ -662,7 +662,7 @@ impl FloatOutBoyPackageState {
         self.replace_active_config(config);
         let image = config.to_image();
         self.parked_persistence.request_save(&image);
-        self.refresh_idle_epoch(now);
+        self.idle_ticks = now;
     }
 
     pub(in crate::package) fn begin_startup_configure(
@@ -724,7 +724,7 @@ impl FloatOutBoyPackageState {
                 FloatOutBoyBeeperAlert::Short(1)
             }
         };
-        self.alert_beeper(alert);
+        self.beeper.alert(alert);
     }
 
     #[cfg(test)]
@@ -769,7 +769,7 @@ impl FloatOutBoyPackageState {
             store_persisted_config(effects, &image, ParkedFlashProof::for_test())
         });
         if stored {
-            self.alert_beeper(FloatOutBoyBeeperAlert::Short(1));
+            self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
         }
         self.apply_settings(&candidate, bms);
         vescpkg_rs::test_support::with_firmware_effects(migrate_legacy_firmware_imu_settings);

@@ -11,23 +11,8 @@ use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects};
 /// Zero-sized capability tag for the `AppData` -> `Main` command queue producer.
 pub(in crate::package) struct MainCmdProdTag;
 
-/// Max payload length carried by [`MainCommand::Flywheel`] (6 required + 1 optional speed byte).
-pub(in crate::package) const FLYWHEEL_CMD_MAX_LEN: usize = 7;
-
-/// Max payload length carried by [`MainCommand::TuneTilt`] (5 required + 1 optional speed byte).
-pub(in crate::package) const TUNE_TILT_CMD_MAX_LEN: usize = 6;
-
-/// Max payload length carried by [`MainCommand::TuneOther`] (12 required + 3 optional input/flag bytes).
-pub(in crate::package) const TUNE_OTHER_CMD_MAX_LEN: usize = 15;
-
-/// Exact payload length carried by [`MainCommand::Booster`].
-pub(in crate::package) const BOOSTER_CMD_LEN: usize = 4;
-
-/// Max payload length carried by [`MainCommand::ChargingState`] (wire message is 6 bytes).
-pub(in crate::package) const CHARGING_STATE_CMD_MAX_LEN: usize = 8;
-
-/// Max payload length carried by [`MainCommand::Remote`] (command reads byte 0).
-pub(in crate::package) const REMOTE_CMD_MAX_LEN: usize = 8;
+/// Max inline payload length carried by [`MainCommand::Bytes`].
+pub(in crate::package) const MAIN_BYTES_CMD_MAX_LEN: usize = 15;
 
 /// Maximum payload length carried by the full-resolution `RtTune` mailbox (94 bytes).
 pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
@@ -39,6 +24,22 @@ pub(in crate::package) const RT_TUNE_FULL_WORDS: usize = 25;
 const _: () =
     assert!(RT_TUNE_FULL_WORDS == 1_usize.saturating_add(RT_TUNE_FULL_MAX_LEN.div_ceil(4)));
 
+/// Discriminant for [`MainCommand::Bytes`] commands sharing a 15-byte inline buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum MainBytesCmd {
+    /// Start, stop, or reconfigure flywheel mode (up to 7 bytes).
+    Flywheel,
+    /// Apply tiltback/duty pushback tune bytes (up to 6 bytes).
+    TuneTilt,
+    /// Apply miscellaneous and optional input tune bytes (up to 15 bytes).
+    TuneOther,
+    /// Apply accel and brake booster nibble bytes (exact 4 bytes).
+    Booster,
+    /// Update charging state, voltage, and current (up to 8 bytes).
+    ChargingState,
+    /// Apply a remote move/tilt command (up to 8 bytes).
+    Remote,
+}
 /// Compact command sent from `FloatOutBoyAppData` to the `Main` owner thread
 /// through `SpscQueue<MainCommand, 16, MainCmdProdTag, MainConsumerTag>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,26 +58,18 @@ pub(in crate::package) enum MainCommand {
         /// Raw first payload byte (`!= 0` enables handtest).
         arg: u8,
     },
-    /// Start, stop, or reconfigure flywheel mode.
-    Flywheel(vescpkg_rs::InlineBytes<FLYWHEEL_CMD_MAX_LEN>),
     /// Reset tuning parameters to defaults.
     TuneDefaults,
     /// Apply the latest runtime tune payload (`0..=94`) stored in the
     /// `rt_tune_full` mailbox.
     RtTuneFull,
-    /// Apply tiltback/duty pushback tune bytes.
-    TuneTilt(vescpkg_rs::InlineBytes<TUNE_TILT_CMD_MAX_LEN>),
-    /// Apply miscellaneous and optional input tune bytes.
-    TuneOther(vescpkg_rs::InlineBytes<TUNE_OTHER_CMD_MAX_LEN>),
-    /// Apply accel and brake booster nibble bytes.
-    Booster {
-        /// Exact 4-byte booster payload.
-        payload: [u8; BOOSTER_CMD_LEN],
+    /// Inline variable-length command payload shared across byte-oriented commands.
+    Bytes {
+        /// Target command.
+        kind: MainBytesCmd,
+        /// Inline prefix bytes (`0..=15`).
+        payload: vescpkg_rs::InlineBytes<MAIN_BYTES_CMD_MAX_LEN>,
     },
-    /// Update charging state, voltage, and current.
-    ChargingState(vescpkg_rs::InlineBytes<CHARGING_STATE_CMD_MAX_LEN>),
-    /// Apply a remote move/tilt command.
-    Remote(vescpkg_rs::InlineBytes<REMOTE_CMD_MAX_LEN>),
     /// Clear the latched fatal error flag in alert history.
     AlertsClearFatal,
     /// Apply runtime LED enable/headlights override mask and value.
@@ -93,99 +86,14 @@ pub(in crate::package) enum MainCommand {
 const _: () = assert!(core::mem::size_of::<MainCommand>() <= 20);
 
 impl MainCommand {
-    /// Build a [`MainCommand::Flywheel`] copying up to [`FLYWHEEL_CMD_MAX_LEN`] bytes.
+    /// Build a [`MainCommand::Bytes`] copying up to [`MAIN_BYTES_CMD_MAX_LEN`] bytes.
     #[must_use]
-    pub(in crate::package) fn flywheel(src: &[u8]) -> Self {
-        Self::Flywheel(vescpkg_rs::InlineBytes::from_prefix(src))
-    }
-
-    /// Build a [`MainCommand::TuneTilt`] copying up to [`TUNE_TILT_CMD_MAX_LEN`] bytes.
-    #[must_use]
-    pub(in crate::package) fn tune_tilt(src: &[u8]) -> Self {
-        Self::TuneTilt(vescpkg_rs::InlineBytes::from_prefix(src))
-    }
-
-    /// Build a [`MainCommand::TuneOther`] copying up to [`TUNE_OTHER_CMD_MAX_LEN`] bytes.
-    #[must_use]
-    pub(in crate::package) fn tune_other(src: &[u8]) -> Self {
-        Self::TuneOther(vescpkg_rs::InlineBytes::from_prefix(src))
-    }
-
-    /// Build a [`MainCommand::Booster`] when `src` has exact length [`BOOSTER_CMD_LEN`].
-    #[must_use]
-    pub(in crate::package) fn booster(src: &[u8]) -> Option<Self> {
-        let &[a, b, c, d] = src else {
-            return None;
-        };
-        Some(Self::Booster {
-            payload: [a, b, c, d],
-        })
-    }
-
-    /// Build a [`MainCommand::ChargingState`] copying up to [`CHARGING_STATE_CMD_MAX_LEN`] bytes.
-    #[must_use]
-    pub(in crate::package) fn charging_state(src: &[u8]) -> Self {
-        Self::ChargingState(vescpkg_rs::InlineBytes::from_prefix(src))
-    }
-
-    /// Build a [`MainCommand::Remote`] copying up to [`REMOTE_CMD_MAX_LEN`] bytes.
-    #[must_use]
-    pub(in crate::package) fn remote(src: &[u8]) -> Self {
-        Self::Remote(vescpkg_rs::InlineBytes::from_prefix(src))
-    }
-
-    /// Return the valid payload byte slice for variable-payload variants.
-    #[must_use]
-    #[cfg(test)]
-    pub(in crate::package) fn payload_slice(&self) -> Option<&[u8]> {
-        match self {
-            Self::Flywheel(payload) => Some(payload.as_slice()),
-            Self::TuneTilt(payload) => Some(payload.as_slice()),
-            Self::TuneOther(payload) => Some(payload.as_slice()),
-            Self::Booster { payload } => Some(payload),
-            Self::ChargingState(payload) | Self::Remote(payload) => Some(payload.as_slice()),
-            Self::CfgSave
-            | Self::CfgRestore
-            | Self::Lock { .. }
-            | Self::Handtest { .. }
-            | Self::TuneDefaults
-            | Self::RtTuneFull
-            | Self::AlertsClearFatal
-            | Self::LightsControl { .. } => None,
+    pub(in crate::package) fn bytes(kind: MainBytesCmd, src: &[u8]) -> Self {
+        Self::Bytes {
+            kind,
+            payload: vescpkg_rs::InlineBytes::from_prefix(src),
         }
     }
-}
-
-/// Pack up to [`RT_TUNE_FULL_MAX_LEN`] bytes into `dst`
-/// (`len` word + little-endian payload words, zero-padded tail).
-pub(in crate::package) fn pack_rt_tune_full(
-    payload: &[u8],
-    dst: &mut vescpkg_rs::PackedWords<RT_TUNE_FULL_WORDS>,
-) {
-    let Some((len_word, data_words)) = dst.as_words_mut().split_first_mut() else {
-        return;
-    };
-    let clamped_len = payload.len().min(RT_TUNE_FULL_MAX_LEN);
-    *len_word = u32::try_from(clamped_len).unwrap_or(0);
-
-    let slice = payload.get(..clamped_len).unwrap_or(payload);
-    vescpkg_rs::pack_bytes_le(slice, data_words);
-}
-
-/// Unpack `src` into `dst` and return the byte length.
-pub(in crate::package) fn unpack_rt_tune_full(
-    src: &vescpkg_rs::PackedWords<RT_TUNE_FULL_WORDS>,
-    dst: &mut [u8; RT_TUNE_FULL_MAX_LEN],
-) -> usize {
-    let Some((&raw_len, data_words)) = src.as_words().split_first() else {
-        return 0;
-    };
-    let len = usize::try_from(raw_len)
-        .unwrap_or(RT_TUNE_FULL_MAX_LEN)
-        .min(RT_TUNE_FULL_MAX_LEN);
-
-    vescpkg_rs::unpack_bytes_le(data_words, dst);
-    len
 }
 
 pub struct FloatOutBoyAppData {
@@ -209,18 +117,6 @@ impl FloatOutBoyAppData {
             lights_override_value: 0,
             lights_cmd_seq: 0,
         })
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn from_perms_for_test(perms: AppDataChannelPerms) -> Self {
-        Self {
-            lcm: lcm::LcmState::new(),
-            lcm_synced_gen: 0,
-            main_cmd_tx: perms.main_cmd_tx,
-            lights_override_mask: 0,
-            lights_override_value: 0,
-            lights_cmd_seq: 0,
-        }
     }
 
     #[inline]
@@ -323,7 +219,7 @@ fn handle_rt_tune_packet(
     payload: &[u8],
 ) -> bool {
     let mut words = vescpkg_rs::PackedWords::ZERO;
-    pack_rt_tune_full(payload, &mut words);
+    super::custom_config::pack_rt_tune_full(payload, &mut words);
     let _ = shared.rt_tune_full.stage_ref(&words);
     app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
 }
@@ -489,15 +385,20 @@ fn dispatch_main_write_command(
             if !super::state::is_armed_flywheel_payload(payload) {
                 return Some(false);
             }
-            MainCommand::flywheel(payload)
+            MainCommand::bytes(MainBytesCmd::Flywheel, payload)
         }
         Command::TuneDefaults => MainCommand::TuneDefaults,
         Command::RtTune => return Some(handle_rt_tune_packet(app_data, shared, payload)),
-        Command::TuneTilt => MainCommand::tune_tilt(payload),
-        Command::TuneOther => MainCommand::tune_other(payload),
-        Command::Booster => MainCommand::booster(payload)?,
-        Command::ChargingState => MainCommand::charging_state(payload),
-        Command::Remote => MainCommand::remote(payload),
+        Command::TuneTilt => MainCommand::bytes(MainBytesCmd::TuneTilt, payload),
+        Command::TuneOther => MainCommand::bytes(MainBytesCmd::TuneOther, payload),
+        Command::Booster => {
+            if payload.len() != 4 {
+                return None;
+            }
+            MainCommand::bytes(MainBytesCmd::Booster, payload)
+        }
+        Command::ChargingState => MainCommand::bytes(MainBytesCmd::ChargingState, payload),
+        Command::Remote => MainCommand::bytes(MainBytesCmd::Remote, payload),
         Command::AlertsControl => {
             if payload.first() == Some(&1) {
                 return Some(app_data.push_main_cmd(shared, MainCommand::AlertsClearFatal));

@@ -1,5 +1,5 @@
 use super::super::state::FloatOutBoyPackageState;
-use super::prepare_float_out_boy_aux_thread_tick;
+use super::{FloatOutBoyShared, MainWorkerSeed, drain_main_inputs, execute_pending_persistence};
 use crate::beeper::FloatOutBoyBeeperAlert;
 use crate::package::RideData;
 use crate::package::test_support::{
@@ -13,6 +13,49 @@ use crate::protocol::{
 use core::time::Duration;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
+
+fn prepare_float_out_boy_aux_thread_tick(
+    state: &mut FloatOutBoyPackageState,
+    owner: &crate::package::state::FloatOutBoyInternalLedOwner,
+    system_time_ticks: SystemInstant,
+) -> (
+    crate::package::state::InternalLedStepSnapshot,
+    Option<SampleRate>,
+) {
+    let sample_rate = state.check_frequency_tracking(state.is_running(), system_time_ticks);
+    (
+        state.take_internal_led_step(owner, system_time_ticks),
+        sample_rate,
+    )
+}
+
+pub(in crate::package) fn drain_main_inputs_only_for_test(
+    shared: &FloatOutBoyShared,
+    seed: &mut MainWorkerSeed,
+    io: &FirmwareEffects,
+    now: SystemInstant,
+) {
+    let should_terminate = io.firmware().threads().should_terminate();
+    let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
+        let _ = drain_main_inputs(shared, &mut seed.tx.rx, state, io, now, should_terminate);
+        let _ = execute_pending_persistence(state, io, now, should_terminate);
+    });
+}
+
+pub(in crate::package) fn flush_main_inputs_for_test(
+    shared: &FloatOutBoyShared,
+    seed: &mut MainWorkerSeed,
+    io: &FirmwareEffects,
+    now: SystemInstant,
+) {
+    let should_terminate = io.firmware().threads().should_terminate();
+    let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
+        let _ = drain_main_inputs(shared, &mut seed.tx.rx, state, io, now, should_terminate);
+        let _ = execute_pending_persistence(state, io, now, should_terminate);
+        shared.publish_snapshots(state, &mut seed.tx, None, true);
+        shared.publish_main_to_aux(state, &mut seed.tx.tx, None);
+    });
+}
 
 #[test]
 fn float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas() {
@@ -62,12 +105,12 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     firmware.set_clock_ticks(sampled_at.as_ticks());
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
-    state.initialize_imu_timeout(sampled_at);
+    state.imu_timeout.init(sampled_at);
     let input = super::ControllerInputSnapshot::DISABLED;
 
     let committed_at = SystemInstant::from_ticks(1_001);
     firmware.set_clock_ticks(committed_at.as_ticks());
-    state.initialize_imu_timeout(committed_at);
+    state.imu_timeout.init(committed_at);
 
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
     super::prepare_main_thread_state_tick(
@@ -269,7 +312,8 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
         FloatOutBoyStopCondition::None,
     ));
     let mut state = FloatOutBoyPackageState::new(payloads);
-    state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
+    state.motor_config =
+        crate::package::state::snapshot_motor_config(firmware.telemetry(), firmware.settings());
     let input = super::ControllerInputSnapshot::DISABLED;
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
 
@@ -303,7 +347,8 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
     firmware.set_imu_attitude(Angle::ZERO, Angle::ZERO, Angle::ZERO);
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
-    state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
+    state.motor_config =
+        crate::package::state::snapshot_motor_config(firmware.telemetry(), firmware.settings());
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
     let input = super::ControllerInputSnapshot::DISABLED;
 
@@ -390,7 +435,7 @@ fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
     let mut worker = pkg
         .worker::<super::FloatOutBoyMainWorker>()
         .expect("main worker");
-    pkg.with_state_mut(FloatOutBoyPackageState::force_beeper_on);
+    pkg.with_state_mut(|state| state.beeper.on(true));
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert!(worker.inner().beeper_pin.is_some());
@@ -935,11 +980,16 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
 
     let (snapshot, _) =
         prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
-    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0 / 30.0, |renderer| {
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0 / 30.0);
+    if owner.last_step_painted {
         paints += 1;
-        let [w, r, g, b] = renderer.front.physical_pixel(0, false).to_be_bytes();
+        let [w, r, g, b] = owner
+            .renderer_for_test()
+            .front
+            .physical_pixel(0, false)
+            .to_be_bytes();
         painted = [r, g, b, w];
-    });
+    }
     state.finish_internal_led_step(outcome);
     assert_eq!(paints, 1);
     assert_eq!(painted, [0, 0, 0x1a, 0]);
@@ -1062,7 +1112,7 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
         config[248] = enabled;
         pkg.with_state_mut(|state| {
             assert!(state.store_serialized_config(&config));
-            state.force_beeper_on();
+            state.beeper.on(true);
         });
         fw.advance_us(2_000);
         assert!(worker.step().is_some());
