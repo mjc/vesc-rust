@@ -299,6 +299,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml_edit",
+ "toml_writer",
  "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-client",

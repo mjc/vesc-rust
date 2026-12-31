@@ -185,35 +185,28 @@ fn initialize(
     }
 
     let manifest_dir = path.canonicalize().map_err(|error| error.to_string())?;
-    let (rs_dep, rs_dev_dep, build_support_dep) = match &source {
+    let (sdk_source, build_source) = match &source {
         SdkSource::LocalPath(sdk_root) => {
             let sdk_root = sdk_root.canonicalize().map_err(|error| error.to_string())?;
-            let rs_path = relative_path(&manifest_dir, &sdk_root.join("crates/vescpkg-rs"))?;
-            let build_support_path = relative_path(
-                &manifest_dir,
-                &sdk_root.join("crates/vescpkg-build-support"),
-            )?;
-            let rs_path = toml_escape(&rs_path);
-            let build_support_path = toml_escape(&build_support_path);
+            let path_clause = |name: &str| -> Result<String, String> {
+                let path = relative_path(&manifest_dir, &sdk_root.join("crates").join(name))?;
+                Ok(format!("path = {}", toml_string(&path)))
+            };
             (
-                format!(
-                    "{{ path = \"{rs_path}\", default-features = false, features = [\"macros\", \"panic-never\"] }}"
-                ),
-                format!("{{ path = \"{rs_path}\", features = [\"macros\", \"test-support\"] }}"),
-                format!("{{ path = \"{build_support_path}\" }}"),
+                path_clause("vescpkg-rs")?,
+                path_clause("vescpkg-build-support")?,
             )
         }
         SdkSource::Git { url, spec } => {
-            let git_clause = format_git_dependency_clause(url, spec.as_ref());
-            (
-                format!(
-                    "{{ {git_clause}, default-features = false, features = [\"macros\", \"panic-never\"] }}"
-                ),
-                format!("{{ {git_clause}, features = [\"macros\", \"test-support\"] }}"),
-                format!("{{ {git_clause} }}"),
-            )
+            let clause = format_git_dependency_clause(url, spec.as_ref());
+            (clause.clone(), clause)
         }
     };
+    let rs_dep = format!(
+        "{{ {sdk_source}, default-features = false, features = [\"macros\", \"panic-never\"] }}"
+    );
+    let rs_dev_dep = format!("{{ {sdk_source}, features = [\"macros\", \"test-support\"] }}");
+    let build_support_dep = format!("{{ {build_source} }}");
 
     let display_name = display_name(name);
     let mut files = vec![
@@ -224,8 +217,8 @@ fn initialize(
         (
             "Cargo.toml",
             format!(
-                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\ndescription = \"Rust VESC package\"\npublish = false\n\n[package.metadata.vescpkg]\nname = \"{}\"\nversion = \"0.1.0\"\naudit-builtins = true\ndeny-panic = true\n\n[dependencies]\nvescpkg-rs = {rs_dep}\n\n[dev-dependencies]\nvescpkg-rs = {rs_dev_dep}\n\n[build-dependencies]\nvescpkg-build-support = {build_support_dep}\n\n[profile.release]\npanic = \"abort\"\nlto = true\ncodegen-units = 1\nopt-level = \"z\"\n\n[workspace]\n",
-                toml_escape(&display_name),
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\ndescription = \"Rust VESC package\"\npublish = false\n\n[package.metadata.vescpkg]\nname = {}\nversion = \"0.1.0\"\naudit-builtins = true\ndeny-panic = true\n\n[dependencies]\nvescpkg-rs = {rs_dep}\n\n[dev-dependencies]\nvescpkg-rs = {rs_dev_dep}\n\n[build-dependencies]\nvescpkg-build-support = {build_support_dep}\n\n[profile.release]\npanic = \"abort\"\nlto = true\ncodegen-units = 1\nopt-level = \"z\"\n\n[workspace]\n",
+                toml_string(&display_name),
             ),
         ),
         (
@@ -289,20 +282,14 @@ fn initialize(
 }
 
 fn format_git_dependency_clause(url: &str, spec: Option<&GitRef>) -> String {
-    let mut clause = format!("git = \"{}\"", toml_escape(url));
-    match spec {
-        Some(GitRef::Rev(rev)) => {
-            clause.push_str(&format!(", rev = \"{}\"", toml_escape(rev)));
-        }
-        Some(GitRef::Branch(branch)) => {
-            clause.push_str(&format!(", branch = \"{}\"", toml_escape(branch)));
-        }
-        Some(GitRef::Tag(tag)) => {
-            clause.push_str(&format!(", tag = \"{}\"", toml_escape(tag)));
-        }
-        None => {}
-    }
-    clause
+    let git = format!("git = {}", toml_string(url));
+    let (key, value) = match spec {
+        Some(GitRef::Rev(rev)) => ("rev", rev),
+        Some(GitRef::Branch(branch)) => ("branch", branch),
+        Some(GitRef::Tag(tag)) => ("tag", tag),
+        None => return git,
+    };
+    format!("{git}, {key} = {}", toml_string(value))
 }
 
 fn template_name(template: PackageTemplate) -> &'static str {
@@ -765,36 +752,34 @@ fn display_name(name: &str) -> String {
         .join(" ")
 }
 
-fn toml_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            ch if ch.is_control() => {
-                use std::fmt::Write as _;
-                let code = u32::from(ch);
-                if code <= 0xFFFF {
-                    let _ = write!(out, "\\u{code:04X}");
-                } else {
-                    let _ = write!(out, "\\U{code:08X}");
-                }
-            }
-            ch => out.push(ch),
-        }
-    }
-    out
+fn toml_string(value: &str) -> String {
+    use toml_writer::{ToTomlValue, TomlStringBuilder};
+    TomlStringBuilder::new(value).as_basic().to_toml_value()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{GitRef, PackageTemplate, SdkSource, SdkSourceArgs, initialize};
     use std::path::{Path, PathBuf};
+
+    fn read_manifest(dir: &Path) -> toml_edit::DocumentMut {
+        std::fs::read_to_string(dir.join("Cargo.toml"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn git_dependency_round_trips_quoted_toml_values() {
+        let url = "https://example.invalid/a\"b\\c";
+        let branch = "escapes\tand\nquotes\"";
+        let clause = super::format_git_dependency_clause(url, Some(&GitRef::Branch(branch.into())));
+        let doc = format!("sdk = {{ {clause} }}")
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["sdk"]["git"].as_str(), Some(url));
+        assert_eq!(doc["sdk"]["branch"].as_str(), Some(branch));
+    }
 
     fn sdk_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -917,16 +902,28 @@ mod tests {
         assert!(package.join("build.rs").is_file());
         assert!(package.join("src/main.rs").is_file());
         assert!(package.join("package/README.md").is_file());
-        let manifest = std::fs::read_to_string(package.join("Cargo.toml")).expect("manifest");
-        assert!(manifest.contains("audit-builtins = true"));
-        assert!(manifest.contains("deny-panic = true"));
-        assert!(manifest.contains("features = [\"macros\", \"panic-never\"]"));
-        assert!(manifest.contains("features = [\"macros\", \"test-support\"]"));
-        assert!(manifest.contains("[workspace]"));
-        assert!(manifest.contains("path = \"../"));
-        assert!(manifest.contains(
-            "[profile.release]\npanic = \"abort\"\nlto = true\ncodegen-units = 1\nopt-level = \"z\""
-        ));
+        let manifest = read_manifest(&package);
+        let meta = &manifest["package"]["metadata"]["vescpkg"];
+        assert_eq!(meta["audit-builtins"].as_bool(), Some(true));
+        assert_eq!(meta["deny-panic"].as_bool(), Some(true));
+        assert!(manifest["workspace"].is_table());
+        for (section, feature) in [
+            ("dependencies", "panic-never"),
+            ("dev-dependencies", "test-support"),
+        ] {
+            let sdk = &manifest[section]["vescpkg-rs"];
+            assert!(sdk["path"].as_str().unwrap().starts_with("../"));
+            let features = sdk["features"].as_array().unwrap();
+            assert_eq!(features.len(), 2);
+            for wanted in ["macros", feature] {
+                assert!(features.iter().any(|value| value.as_str() == Some(wanted)));
+            }
+        }
+        let release = &manifest["profile"]["release"];
+        assert_eq!(release["panic"].as_str(), Some("abort"));
+        assert_eq!(release["lto"].as_bool(), Some(true));
+        assert_eq!(release["codegen-units"].as_integer(), Some(1));
+        assert_eq!(release["opt-level"].as_str(), Some("z"));
         let entrypoint = std::fs::read_to_string(package.join("src/main.rs")).expect("entrypoint");
         assert!(entrypoint.contains("#![forbid(unsafe_code)]"));
         assert!(entrypoint.contains("vescpkg_rs::vesc_package!(Package);"));
@@ -951,10 +948,13 @@ mod tests {
             true,
         )
         .expect("initialize git monitor");
-        let manifest = std::fs::read_to_string(monitor_dir.join("Cargo.toml")).expect("manifest");
-        assert!(manifest.contains(
-            "git = \"https://example.invalid/vesc-rust.git\", rev = \"0123456789abcdef\""
-        ));
+        let manifest = read_manifest(&monitor_dir);
+        let sdk = &manifest["dependencies"]["vescpkg-rs"];
+        assert_eq!(
+            sdk["git"].as_str(),
+            Some("https://example.invalid/vesc-rust.git")
+        );
+        assert_eq!(sdk["rev"].as_str(), Some("0123456789abcdef"));
         let monitor_main =
             std::fs::read_to_string(monitor_dir.join("src/main.rs")).expect("monitor main");
         assert!(monitor_main.contains("struct MonitorStatus"));
