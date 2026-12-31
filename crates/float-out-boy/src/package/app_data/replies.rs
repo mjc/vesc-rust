@@ -1,6 +1,9 @@
-use super::FloatOutBoyShared;
 use crate::package::RideData;
 use crate::package::imu_callback::ImuToMainTelemetry;
+use crate::package::{
+    FloatOutBoyShared,
+    state::{RecorderStatus, RideTelemetryDetails, RideTelemetrySnapshot},
+};
 use crate::protocol::{
     FloatOutBoyAllDataLiveValues, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
     FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
@@ -14,24 +17,8 @@ use core::mem::MaybeUninit;
 use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::{
     AppDataReply, AppDataReplyError, BatteryVoltage, Firmware, FirmwareFault,
-    FirmwareFaultWireCode, FirmwareMotorTelemetry, Ratio, SignedRatio, SystemInstant,
+    FirmwareMotorTelemetry, SignedRatio, SystemInstant,
 };
-
-/// Wait-free snapshot published by Main/Config for `AppData` telemetry and data recorder draining.
-pub(in crate::package) type RideTelemetrySnapshot = (RideData, RideTelemetryDetails);
-
-#[derive(Debug, Clone, Copy, vescpkg_rs::SeqlockField)]
-pub(in crate::package) struct RideTelemetryDetails {
-    pub(in crate::package) motor_duty_raw: Ratio,
-    pub(in crate::package) remote_input: SignedRatio,
-    pub(in crate::package) atr_accel_diff: f32,
-    pub(in crate::package) atr_speed_boost: f32,
-    pub(in crate::package) atr_transition_boost: f32,
-    pub(in crate::package) firmware_fault_code: FirmwareFaultWireCode,
-    pub(in crate::package) fatal_error: bool,
-    pub(in crate::package) active_alert_mask: u32,
-    pub(in crate::package) balance_reset_epoch: u32,
-}
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn read_merged_snapshot<'a>(
@@ -74,7 +61,7 @@ fn sample_fixed_telemetry(
     payloads: &mut RideData,
     telemetry: FirmwareMotorTelemetry,
 ) -> crate::protocol::FloatOutBoyRealtimeMotorTemperatures {
-    payloads.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage().voltage());
+    payloads.set_motor_battery_voltage(BatteryVoltage::new(telemetry.input_voltage().voltage()));
     crate::protocol::FloatOutBoyRealtimeMotorTemperatures::new(
         telemetry.mosfet_temperature(),
         telemetry.motor_temperature(),
@@ -90,7 +77,8 @@ fn sample_telemetry_into(
     live: &mut FloatOutBoyAllDataLiveValues,
 ) {
     if mask1.contains(RtMask1::BATTERY_VOLTAGE) {
-        payloads.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage().voltage());
+        payloads
+            .set_motor_battery_voltage(BatteryVoltage::new(telemetry.input_voltage().voltage()));
     }
     let mut temps = live.temperatures();
     let mut temps_changed = false;
@@ -199,7 +187,7 @@ pub(in crate::package) fn info(
         .gnss()
         .snapshot()
         .is_ok_and(|sample| sample.sample_time() != vescpkg_rs::SampleTime::Unavailable);
-    let recorder = shared.recorder_status.load() != super::RecorderStatus::Unavailable;
+    let recorder = shared.recorder_status.load() != RecorderStatus::Unavailable;
     let flags = shared.runtime_flags();
     let (mode, internal) = (flags.hardware_led_mode_id(), flags.internal_leds_capable());
     reply
@@ -318,13 +306,7 @@ pub(in crate::package) fn realtime_selected(
     };
     let header =
         realtime_header_from_snapshot(timestamp, recorder_flags, data, snapshot.fatal_error);
-    let mut live = FloatOutBoyRealtimeLiveValues::default();
-    if mask1.contains(RtMask1::LOOP_FREQUENCY) {
-        live = live.with_control_frequency(imu.imu_frequency);
-    }
-    if mask1.contains(RtMask1::REMOTE_INPUT) {
-        live = live.with_remote_input(snapshot.remote_input);
-    }
+    let live = selected_live_values(mask1, imu.imu_frequency, snapshot.remote_input);
     let mut sampled = FloatOutBoyAllDataLiveValues::default();
     sample_telemetry_into(data, telemetry, mask1, mask2, &mut sampled);
     reply
@@ -341,6 +323,21 @@ pub(in crate::package) fn realtime_selected(
             .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .is_ok()
+}
+
+fn selected_live_values(
+    mask1: RtMask1,
+    frequency: vescpkg_rs::SampleRate,
+    remote: SignedRatio,
+) -> FloatOutBoyRealtimeLiveValues {
+    let mut live = FloatOutBoyRealtimeLiveValues::default();
+    if mask1.contains(RtMask1::LOOP_FREQUENCY) {
+        live = live.with_control_frequency(frequency);
+    }
+    if mask1.contains(RtMask1::REMOTE_INPUT) {
+        live = live.with_remote_input(remote);
+    }
+    live
 }
 
 #[cfg(test)]

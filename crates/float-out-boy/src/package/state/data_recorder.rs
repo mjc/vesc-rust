@@ -157,7 +157,7 @@ pub(in crate::package) enum DataRecorderTrigger {
 }
 
 pub(super) fn encode_sample(
-    ride: &super::packet_response::RideTelemetrySnapshot,
+    ride: &super::RideTelemetrySnapshot,
     frame: &RecorderSampleFrame,
     sample: &mut [u8; SAMPLE_SIZE],
 ) {
@@ -228,8 +228,8 @@ impl FloatOutBoyShared {
 
     fn read_ride_for_pending_recorder_frames<'a>(
         &self,
-        slot: &'a mut core::mem::MaybeUninit<super::packet_response::RideTelemetrySnapshot>,
-    ) -> Option<&'a super::packet_response::RideTelemetrySnapshot> {
+        slot: &'a mut core::mem::MaybeUninit<super::RideTelemetrySnapshot>,
+    ) -> Option<&'a super::RideTelemetrySnapshot> {
         if self.recorder_queue.is_empty() {
             return None;
         }
@@ -239,7 +239,7 @@ impl FloatOutBoyShared {
     fn drain_recorder_queue_locked(
         &self,
         domain: &mut DataRecorderDomain,
-        ride: &super::packet_response::RideTelemetrySnapshot,
+        ride: &super::RideTelemetrySnapshot,
     ) {
         for _ in 0..self.recorder_queue.capacity() {
             let Some(frame) = self.recorder_queue.pop(&mut domain.rx) else {

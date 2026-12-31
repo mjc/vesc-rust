@@ -27,7 +27,7 @@ impl FloatOutBoyShared {
     pub(in crate::package) fn sample_data_recorder(
         &self,
         timestamp: SystemInstant,
-        ride: &super::packet_response::RideTelemetrySnapshot,
+        ride: &super::RideTelemetrySnapshot,
         frame: super::RecorderSampleFrame,
         token: &mut impl LockToken,
     ) {
@@ -73,7 +73,7 @@ fn request_with_firmware(
             main_cmd_tx: vescpkg_rs::SpscQueue::<
                 u8,
                 1,
-                crate::package::callbacks::MainCmdProdTag,
+                crate::package::app_data::MainCmdProdTag,
                 crate::package::state::MainConsumerTag,
             >::new_parts()
             .1,
@@ -81,10 +81,10 @@ fn request_with_firmware(
     );
     let telemetry = firmware.telemetry();
     let mut now = || SystemInstant::from_ticks(123);
-    let handled = crate::package::callbacks::dispatch_app_data(
+    let handled = crate::package::app_data::dispatch_app_data(
         &mut app_data,
         shared,
-        &mut crate::package::callbacks::AppDataDispatch {
+        &mut crate::package::app_data::AppDataDispatch {
             fw: *firmware.firmware(),
             io: &mut effects,
             telemetry: &telemetry,

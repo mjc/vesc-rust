@@ -1,6 +1,6 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
 use crate::config::{ConfigWireSlot, FloatOutBoyConfig, config_wire_slot};
-use crate::package::callbacks::{InputTune, OtherTune, TiltTune, TuneCommand};
+use crate::package::app_data::{InputTune, OtherTune, TiltTune, TuneCommand};
 use crate::protocol::FloatOutBoyMode;
 use vescpkg_rs::SystemInstant;
 

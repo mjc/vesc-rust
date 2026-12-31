@@ -1,10 +1,12 @@
-//! Float Out Boy package callback and loader-state plumbing.
+//! App data command parsing, synchronous replies, and handoff to Main.
 //!
 //! C map: package init stores loader ARG/stop handlers and registers app-data
 //! callbacks at `third_party/float-out-boy/src/main.c:2419-2461`.
 
+mod replies;
+
 use super::FloatOutBoyShared;
-use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot, packet_response};
+use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot};
 use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, PackedWords};
@@ -463,23 +465,18 @@ where
             payload.first() != Some(&1) || enqueue(MainCommand::AlertsClearFatal)
         }
         Command::PrintInfo | Command::Experiment => true,
-        Command::RealtimeDataInternalIds => packet_response::realtime_ids(reply),
-        Command::Info => packet_response::info(shared, ctx.fw, reply, payload),
-        Command::GetRtData => packet_response::legacy_realtime(shared, reply),
+        Command::RealtimeDataInternalIds => replies::realtime_ids(reply),
+        Command::Info => replies::info(shared, ctx.fw, reply, payload),
+        Command::GetRtData => replies::legacy_realtime(shared, reply),
         Command::RealtimeDataInternal => {
-            packet_response::realtime_data(shared, *ctx.telemetry, reply, ctx.now)
+            replies::realtime_data(shared, *ctx.telemetry, reply, ctx.now)
         }
-        Command::RealtimeData => packet_response::realtime_selected(
-            shared,
-            ctx.fw,
-            *ctx.telemetry,
-            reply,
-            payload,
-            ctx.now,
-        ),
+        Command::RealtimeData => {
+            replies::realtime_selected(shared, ctx.fw, *ctx.telemetry, reply, payload, ctx.now)
+        }
         Command::GetAllData => crate::protocol::parse_all_data_mode(payload)
             .map_or_else(invalid_length, |mode| {
-                packet_response::all_data(shared, *ctx.telemetry, reply, mode)
+                replies::all_data(shared, *ctx.telemetry, reply, mode)
             }),
         Command::AlertsList => handle_alerts_list_packet(shared, *ctx.telemetry, reply, payload),
         Command::LcmPoll => {

@@ -235,20 +235,24 @@ fn auxiliary_tick_refreshes_only_motor_config_after_strict_half_second() {
 
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let initial_electrical_speed = state.all_data_payloads.electrical_speed();
-    assert!(!crate::package::threads::aux_motor_config_refresh_due(
-        SystemInstant::from_ticks(5_000),
-        SystemInstant::from_ticks(10_000),
-    ));
+    assert!(
+        !crate::package::threads::aux_worker::aux_motor_config_refresh_due(
+            SystemInstant::from_ticks(5_000),
+            SystemInstant::from_ticks(10_000),
+        )
+    );
     assert_eq!(
         state.motor_config.motor_current_limits.positive(),
         MotorCurrentLimit::new(Current::ZERO)
     );
 
     let now = SystemInstant::from_ticks(10_001);
-    assert!(crate::package::threads::aux_motor_config_refresh_due(
-        SystemInstant::from_ticks(5_000),
-        now,
-    ));
+    assert!(
+        crate::package::threads::aux_worker::aux_motor_config_refresh_due(
+            SystemInstant::from_ticks(5_000),
+            now,
+        )
+    );
     state.refresh_aux_motor_config(super::snapshot_motor_config(
         firmware.telemetry(),
         firmware.settings(),

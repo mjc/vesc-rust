@@ -196,7 +196,7 @@ impl FloatOutBoyPackageState {
     ///
     /// Upstream `data_init` reads EEPROM and falls back to generated defaults
     /// at `third_party/float-out-boy/src/main.c:1160-1185`.
-    pub(super) fn from_persisted_config(all_data_payloads: RideData) -> Self {
+    pub(in crate::package) fn from_persisted_config(all_data_payloads: RideData) -> Self {
         let mut state = Self::new(all_data_payloads);
         let now = vescpkg_rs::test_support::with_firmware_effects(|effects| {
             effects.firmware().clock().now()
@@ -471,7 +471,7 @@ impl FloatOutBoyPackageState {
         system_time_ticks: SystemInstant,
     ) -> bool {
         let snapshot = motor_runtime::snapshot_motor_runtime(telemetry);
-        imu_runtime::refresh(
+        ride_transition::refresh(
             self,
             &snapshot,
             &ImuRuntimeSnapshot::sample(imu),
@@ -501,6 +501,11 @@ impl FloatOutBoyPackageState {
 
     pub(crate) fn refresh_bms_runtime_state(&mut self, system_time_ticks: SystemInstant) {
         self.bms.refresh(system_time_ticks);
+    }
+
+    pub(in crate::package) fn record_imu_timeout_for_test(&mut self, now: SystemInstant) {
+        self.alert_tracker
+            .record_alert(alerts::IMU_TIMEOUT_ALERT_ID, true, now);
     }
 
     pub(crate) fn initialize_imu_timeout(&mut self, now: SystemInstant) {
