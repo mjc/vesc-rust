@@ -60,7 +60,6 @@ pub(super) fn timeout(payloads: &mut RideData, now: SystemInstant, last_update: 
         return;
     }
 
-    payloads.set_ride_state(ride_state);
     apply_reading(payloads, None);
 }
 

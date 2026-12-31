@@ -98,26 +98,16 @@ impl MainCommand {
 struct LcmSyncFlags(u8);
 
 impl LcmSyncFlags {
-    const EXTERNAL_LEDS_ENABLED: u8 = 1 << 0;
-    const LIGHTS_OFF_WHEN_LIFTED: u8 = 1 << 1;
-
     fn from_snapshot(sync: LcmSyncSnapshot) -> Self {
-        let mut bits = 0;
-        if sync.external_leds_enabled {
-            bits |= Self::EXTERNAL_LEDS_ENABLED;
-        }
-        if sync.lights_off_when_lifted {
-            bits |= Self::LIGHTS_OFF_WHEN_LIFTED;
-        }
-        Self(bits)
+        Self(sync.flags())
     }
 
     const fn external_leds_enabled(self) -> bool {
-        self.0 & Self::EXTERNAL_LEDS_ENABLED != 0
+        self.0 & lcm::LCM_EXTERNAL_LEDS_FLAG != 0
     }
 
     const fn lights_off_when_lifted(self) -> bool {
-        self.0 & Self::LIGHTS_OFF_WHEN_LIFTED != 0
+        self.0 & lcm::LCM_LIGHTS_OFF_LIFTED_FLAG != 0
     }
 }
 

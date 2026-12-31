@@ -181,13 +181,7 @@ impl FloatOutBoyPackageState {
                 if self.flywheel.active.is_some() {
                     return Some(self.stop_flywheel_command());
                 }
-                let ride_state = self
-                    .all_data_payloads
-                    .ride_state()
-                    .with_mode(FloatOutBoyMode::Normal)
-                    .with_run_state(FloatOutBoyRunState::Ready)
-                    .with_wheelslip(crate::protocol::FloatOutBoyWheelSlipState::None);
-                self.all_data_payloads.set_ride_state(ride_state);
+                self.reset_flywheel_ride_state();
                 return None;
             }
             self.flywheel.offsets = FloatOutBoyFlywheelOffsets::calibrated(pitch, roll);
@@ -203,6 +197,13 @@ impl FloatOutBoyPackageState {
     }
 
     fn stop_flywheel_command(&mut self) -> RestoreKind {
+        self.reset_flywheel_ride_state();
+        self.prepare_flywheel_restore();
+        self.active_config_dirty = true;
+        RestoreKind::Flywheel
+    }
+
+    fn reset_flywheel_ride_state(&mut self) {
         let ride_state = self
             .all_data_payloads
             .ride_state()
@@ -210,9 +211,6 @@ impl FloatOutBoyPackageState {
             .with_run_state(FloatOutBoyRunState::Ready)
             .with_wheelslip(crate::protocol::FloatOutBoyWheelSlipState::None);
         self.all_data_payloads.set_ride_state(ride_state);
-        self.prepare_flywheel_restore();
-        self.active_config_dirty = true;
-        RestoreKind::Flywheel
     }
 
     pub(super) fn prepare_flywheel_restore(&mut self) {
