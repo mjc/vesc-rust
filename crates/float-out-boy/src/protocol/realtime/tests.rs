@@ -452,6 +452,292 @@ fn selected_realtime_all_current_float32_fields_fit_the_exact_capacity() {
     );
 }
 
+fn mask1_float_fields(fields: &refloat_protocol::realtime::RealtimeFields) -> [Option<f32>; 25] {
+    [
+        fields.speed_kmh,
+        fields.erpm,
+        fields.current_a,
+        fields.dir_current_a,
+        fields.filt_current_a,
+        fields.duty_cycle,
+        fields.battery_voltage_v,
+        fields.battery_current_a,
+        fields.battery_soc,
+        fields.mosfet_temp_c,
+        fields.motor_temp_c,
+        fields.pitch_deg,
+        fields.balance_pitch_deg,
+        fields.roll_deg,
+        fields.adc_left_v,
+        fields.adc_right_v,
+        fields.remote_input,
+        fields.setpoint_deg,
+        fields.atr_setpoint_deg,
+        fields.brake_tilt_setpoint_deg,
+        fields.torque_tilt_setpoint_deg,
+        fields.turn_tilt_setpoint_deg,
+        fields.remote_setpoint_deg,
+        fields.balance_current_a,
+        fields.loop_frequency_hz,
+    ]
+}
+
+fn assert_decoded_mask1_all(
+    fields: &refloat_protocol::realtime::RealtimeFields,
+    payloads: &RideData,
+    live: FloatOutBoyRealtimeLiveValues,
+    telemetry: FloatOutBoyAllDataLiveValues,
+    float_tolerance: f32,
+) {
+    use FloatOutBoyRealtimeDataItem as Item;
+    let val = |item| realtime_value(payloads, item, live);
+    let expected_m1 = [
+        val(Item::MotorSpeed),
+        val(Item::MotorErpm),
+        val(Item::MotorCurrent),
+        val(Item::MotorDirectionalCurrent),
+        val(Item::MotorFilteredCurrent),
+        val(Item::MotorDutyCycle),
+        val(Item::MotorBatteryVoltage),
+        val(Item::MotorBatteryCurrent),
+        telemetry.battery_level().as_fraction(),
+        val(Item::MotorMosfetTemperature),
+        val(Item::MotorTemperature),
+        val(Item::ImuPitch),
+        val(Item::ImuBalancePitch),
+        val(Item::ImuRoll),
+        val(Item::FootpadAdc1),
+        val(Item::FootpadAdc2),
+        val(Item::RemoteInput),
+        val(Item::Setpoint),
+        val(Item::AtrSetpoint),
+        val(Item::BrakeTiltSetpoint),
+        val(Item::TorqueTiltSetpoint),
+        val(Item::TurnTiltSetpoint),
+        val(Item::RemoteSetpoint),
+        val(Item::BalanceCurrent),
+        val(Item::ControlFrequency),
+    ];
+    for (index, (actual, expected)) in mask1_float_fields(fields)
+        .into_iter()
+        .zip(expected_m1)
+        .enumerate()
+    {
+        assert_close(
+            actual.expect("selected mask1 field"),
+            expected,
+            float_tolerance,
+            &format!("mask1 bit {}", index + 6),
+        );
+    }
+}
+
+fn assert_decoded_mask2_all(
+    fields: &refloat_protocol::realtime::RealtimeFields,
+    gnss: GnssSnapshot,
+    float_tolerance: f32,
+) {
+    assert_eq!(fields.odometer_m, Some(123_456));
+    assert_eq!(fields.gnss_lat_deg, Some(40.0));
+    assert_eq!(fields.gnss_lon_deg, Some(-105.0));
+    assert_eq!(
+        fields.gnss_last_update_ticks,
+        Some(gnss.last_update().as_ticks())
+    );
+    for (actual, expected, name) in [
+        (fields.distance_abs_m, 64.0, "distance_abs"),
+        (fields.charging_voltage_v, 82.4, "charging_voltage"),
+        (fields.charging_current_a, 1.2, "charging_current"),
+        (fields.amp_hours, 3.2, "amp_hours"),
+        (fields.amp_hours_charged, 0.8, "amp_hours_charged"),
+        (fields.watt_hours, 170.0, "watt_hours"),
+        (fields.watt_hours_charged, 18.5, "watt_hours_charged"),
+        (fields.motor_id_a, 2.0, "motor_id"),
+        (
+            fields.gnss_altitude_m,
+            gnss.altitude().as_meters(),
+            "gnss_altitude",
+        ),
+        (
+            fields.gnss_speed_kmh,
+            gnss.speed().as_kilometers_per_hour(),
+            "gnss_speed",
+        ),
+        (
+            fields.gnss_accuracy_hdop,
+            gnss.hdop().as_unitless(),
+            "gnss_accuracy",
+        ),
+    ] {
+        assert_close(actual.expect(name), expected, float_tolerance, name);
+    }
+}
+
+fn assert_exact_mask2<T: Copy + core::fmt::Debug + PartialEq>(
+    mask2: u32,
+    bit: u32,
+    actual: Option<T>,
+    expected: Option<T>,
+) {
+    let selected = mask2 & (1 << bit) != 0;
+    assert_eq!(actual.is_some(), selected, "mask2 bit {bit}");
+    if selected {
+        assert_eq!(actual, expected, "mask2 bit {bit}");
+    }
+}
+
+fn assert_decoded_subset_matches_reference(
+    decoded: &refloat_protocol::realtime::RealtimeFields,
+    reference: &refloat_protocol::realtime::RealtimeFields,
+    mask1: u32,
+    mask2: u32,
+    tolerance: f32,
+) {
+    for (index, (actual, expected)) in mask1_float_fields(decoded)
+        .into_iter()
+        .zip(mask1_float_fields(reference))
+        .enumerate()
+    {
+        let selected = mask1 & (1 << (index + 6)) != 0;
+        assert_eq!(actual.is_some(), selected, "mask1 bit {}", index + 6);
+        if selected {
+            assert_close(
+                actual.expect("selected field"),
+                expected.expect("reference field"),
+                tolerance,
+                "mask1 subset",
+            );
+        }
+    }
+
+    assert_exact_mask2(mask2, 0, decoded.odometer_m, reference.odometer_m);
+    assert_exact_mask2(mask2, 9, decoded.gnss_lat_deg, reference.gnss_lat_deg);
+    assert_exact_mask2(mask2, 10, decoded.gnss_lon_deg, reference.gnss_lon_deg);
+    assert_exact_mask2(
+        mask2,
+        14,
+        decoded.gnss_last_update_ticks,
+        reference.gnss_last_update_ticks,
+    );
+
+    for (bit, actual, expected) in [
+        (1, decoded.distance_abs_m, reference.distance_abs_m),
+        (2, decoded.charging_voltage_v, reference.charging_voltage_v),
+        (3, decoded.charging_current_a, reference.charging_current_a),
+        (4, decoded.amp_hours, reference.amp_hours),
+        (5, decoded.amp_hours_charged, reference.amp_hours_charged),
+        (6, decoded.watt_hours, reference.watt_hours),
+        (7, decoded.watt_hours_charged, reference.watt_hours_charged),
+        (8, decoded.motor_id_a, reference.motor_id_a),
+        (11, decoded.gnss_altitude_m, reference.gnss_altitude_m),
+        (12, decoded.gnss_speed_kmh, reference.gnss_speed_kmh),
+        (13, decoded.gnss_accuracy_hdop, reference.gnss_accuracy_hdop),
+    ] {
+        let selected = mask2 & (1 << bit) != 0;
+        assert_eq!(actual.is_some(), selected, "mask2 bit {bit}");
+        if selected {
+            assert_close(
+                actual.expect("selected field"),
+                expected.expect("reference field"),
+                tolerance,
+                "mask2 subset",
+            );
+        }
+    }
+}
+
+#[test]
+fn command_33_host_decode_round_trips_flags_and_every_verified_field() {
+    use refloat_protocol::{
+        RtControlFlags, RtExtraFlags, RtMask1, RtMask2, decode_realtime_app_data,
+    };
+
+    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+    let gnss = firmware.gnss().snapshot().expect("GNSS snapshot");
+    let payloads = sample_all_data_payloads();
+    let live = selected_live_values();
+    let all_mask1 = 0x7fff_ffc3;
+    let all_mask2 = 0x0000_7fff;
+    let expected_state =
+        refloat_protocol::StateFlags::decode(selected_header(&payloads).state_flags_compat())
+            .expect("expected state flags");
+    let telemetry = crate::package::test_support::sample_reply_telemetry();
+    let header = selected_header(&payloads)
+        .with_data_recorder(crate::protocol::FloatOutBoyDataRecorderFlags::RECORDING);
+
+    for (control, float32) in [(0, false), (1, true)] {
+        let response = encode_selected(
+            selected_request(control, all_mask1, all_mask2),
+            &payloads,
+            telemetry,
+            header,
+            live,
+            Some(gnss),
+        );
+        let decoded = decode_realtime_app_data(&response).expect("command 33 header");
+
+        assert_eq!(
+            decoded.control_flags.contains(RtControlFlags::USE_FLOAT32),
+            float32
+        );
+        assert_eq!(decoded.mask1, RtMask1::from_bits_retain(all_mask1));
+        assert_eq!(decoded.mask2, RtMask2::from_bits_retain(all_mask2));
+        assert_eq!(decoded.extra_flags, Some(RtExtraFlags::RECORDING));
+        assert_eq!(decoded.state_flags, Some(expected_state));
+
+        let fields = decoded.decode_fields().expect("all verified fields decode");
+        let float_tolerance = if float32 { 0.0001 } else { 0.1 };
+        assert_decoded_mask1_all(&fields, &payloads, live, telemetry, float_tolerance);
+        assert_decoded_mask2_all(&fields, gnss, float_tolerance);
+    }
+}
+
+#[test]
+fn command_33_host_decode_succeeds_for_many_valid_mask_subsets() {
+    use refloat_protocol::decode_realtime_app_data;
+
+    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+    let gnss = firmware.gnss().snapshot().expect("GNSS snapshot");
+    let payloads = sample_all_data_payloads();
+    let live = selected_live_values();
+    let telemetry = crate::package::test_support::sample_reply_telemetry();
+    // Deterministic pseudo-random subsets cover sparse, dense, and mixed masks without
+    // feeding float16_auto values near the exponent-0x1f saturation boundary.
+    let mut seed = 0x33c0_ffee_u32;
+    for float32 in [false, true] {
+        let reference_response = encode_selected(
+            selected_request(u8::from(float32), 0x7fff_ffc3, 0x0000_7fff),
+            &payloads,
+            telemetry,
+            selected_header(&payloads),
+            live,
+            Some(gnss),
+        );
+        let reference_header =
+            decode_realtime_app_data(&reference_response).expect("reference header");
+        let reference = reference_header.decode_fields().expect("reference fields");
+        let tolerance = if float32 { 0.0001 } else { 0.1 };
+        for _ in 0..96 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let mask1 = seed & 0x7fff_ffc3;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let mask2 = seed & 0x0000_7fff;
+            let flags = u8::from(float32);
+            let response = encode_selected(
+                selected_request(flags, mask1, mask2),
+                &payloads,
+                telemetry,
+                selected_header(&payloads),
+                live,
+                Some(gnss),
+            );
+            let header = decode_realtime_app_data(&response).expect("valid masks decode");
+            let decoded = header.decode_fields().expect("selected fields decode");
+            assert_decoded_subset_matches_reference(&decoded, &reference, mask1, mask2, tolerance);
+        }
+    }
+}
+
 #[test]
 fn command_31_motor_speed_encodes_kilometres_per_hour_like_float_out_boy() {
     let baseline = encode_float_out_boy_realtime_data_response(
@@ -510,6 +796,14 @@ fn assert_f32_be(bytes: &[u8], offset: usize, expected: f32) {
             bytes[offset + 3],
         ]),
         expected.to_bits(),
+    );
+}
+
+#[track_caller]
+fn assert_close(actual: f32, expected: f32, tolerance: f32, field: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{field}: decoded {actual}, expected {expected} within {tolerance}"
     );
 }
 
