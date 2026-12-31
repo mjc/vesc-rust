@@ -1318,9 +1318,14 @@ impl<'effects> Eeprom<'effects> {
         let mut offsets = range.offsets();
         let signature_address = offsets.next().ok_or(EepromError::ImageTooShort)?;
 
-        let mut bytes = prefix.iter().copied();
-        let mut next_word =
-            || EepromWord::from_le_bytes(core::array::from_fn(|_| bytes.next().unwrap_or(0)));
+        let mut chunks = prefix.chunks(EepromWord::BYTE_LEN);
+        let mut next_word = || {
+            let mut word = [0; EepromWord::BYTE_LEN];
+            for (dst, src) in word.iter_mut().zip(chunks.next().unwrap_or_default()) {
+                *dst = *src;
+            }
+            EepromWord::from_le_bytes(word)
+        };
         let signature = next_word();
 
         // Clear the signature first and restore it last, so a failed write

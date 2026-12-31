@@ -265,13 +265,13 @@ impl ThreadGroup {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn terminate_reverse<B: ThreadBindings>(self, threads: &ThreadApi<B>) {
-        self.handles
-            .into_iter()
-            .take(self.len)
-            .flatten()
-            .rev()
-            .for_each(|thread| threads.request_terminate(thread));
+    pub(crate) fn terminate_reverse<B: ThreadBindings>(&mut self, threads: &ThreadApi<B>) {
+        while self.len > 0 {
+            self.len -= 1;
+            if let Some(thread) = self.handles.get_mut(self.len).and_then(Option::take) {
+                threads.request_terminate(thread);
+            }
+        }
     }
 }
 

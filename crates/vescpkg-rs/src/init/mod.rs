@@ -984,7 +984,7 @@ impl<P: VescPackage> HostStartedPackage<P> {
         // SAFETY: exclusive `Stopping` ownership precedes drain.
         if let Some(payload) = (unsafe { header.payload_ref::<P>() })
             // SAFETY: the same exclusive `Stopping` ownership grants thread-group access.
-            && let Some(threads) = (unsafe { payload.meta.take_threads() })
+            && let Some(mut threads) = (unsafe { payload.meta.take_threads() })
         {
             threads.terminate_reverse(&crate::thread::ThreadApi::new(
                 crate::thread::RealThreadBindings,
@@ -1115,7 +1115,7 @@ pub(crate) fn start_host_payload<P: VescPackage>(
         header.gpio_leases.clear();
         crate::runtime::clear_active_host_header(header_nn);
         // SAFETY: exclusive ownership after failed start.
-        if let Some(threads) = unsafe { (*payload_ptr).meta.take_threads() } {
+        if let Some(mut threads) = unsafe { (*payload_ptr).meta.take_threads() } {
             threads.terminate_reverse(&crate::thread::ThreadApi::new(
                 crate::thread::RealThreadBindings,
             ));
@@ -1349,7 +1349,7 @@ unsafe fn roll_back_failed_start<P: VescPackage>(
     #[cfg(not(target_arch = "arm"))]
     crate::runtime::clear_active_host_header(header_nn);
     // SAFETY: `Installing` hold still keeps payload live until drain.
-    if let Some(threads) = unsafe { (*payload_ptr).meta.take_threads() } {
+    if let Some(mut threads) = unsafe { (*payload_ptr).meta.take_threads() } {
         threads.terminate_reverse(&crate::thread::ThreadApi::new(
             crate::thread::RealThreadBindings,
         ));
@@ -1390,7 +1390,7 @@ pub unsafe extern "C" fn package_stop<P: VescPackage>(arg: *mut c_void) {
         // SAFETY: exclusive `Stopping` ownership precedes drain, so `payload` is live.
         if let Some(payload) = (unsafe { header.payload_ref::<P>() })
             // SAFETY: the same exclusive `Stopping` ownership grants thread-group access.
-            && let Some(threads) = (unsafe { payload.meta.take_threads() })
+            && let Some(mut threads) = (unsafe { payload.meta.take_threads() })
         {
             threads.terminate_reverse(&crate::thread::ThreadApi::new(
                 crate::thread::RealThreadBindings,
