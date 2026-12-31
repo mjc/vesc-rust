@@ -34,7 +34,7 @@ pub(crate) use flywheel::FloatOutBoyFlywheelConfig;
 
 const CONFIG_XML_LEN: usize = include_bytes!(concat!(env!("OUT_DIR"), "/settings.dat")).len();
 vescpkg_rs::firmware_section_static!(
-    ".text.float_out_boy_config_xml",
+    ".data.float_out_boy_config_xml",
     pub(crate) static FLOAT_OUT_BOY_CONFIG_XML: [u8; CONFIG_XML_LEN] =
         *include_bytes!(concat!(env!("OUT_DIR"), "/settings.dat"))
 );
