@@ -58,8 +58,10 @@ pub(in crate::package) struct AuxLedState {
 const FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ: u32 = 30;
 const FLOAT_OUT_BOY_AUX_LOOP_TIME_US: u32 = 1_000_000 / FLOAT_OUT_BOY_LEDS_REFRESH_RATE_HZ;
 
-const MAIN_WORKER_WORKING_AREA_BYTES: usize = 3_584;
-const AUX_WORKER_WORKING_AREA_BYTES: usize = 3_072;
+// Each area includes 416 B for ChibiOS and interrupt context. Keep room
+// above the audited Rust call chains for indirect VESC_IF calls.
+const MAIN_WORKER_WORKING_AREA_BYTES: usize = 2_816;
+const AUX_WORKER_WORKING_AREA_BYTES: usize = 2_048;
 const BACKUP_DISTANCE_METERS: u64 = 200;
 const BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_secs(5);

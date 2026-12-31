@@ -77,8 +77,8 @@ pub(in crate::package) fn flush_main_inputs_for_test(
 fn float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas() {
     let main = ThreadWorkingAreaSize::new_const(super::MAIN_WORKER_WORKING_AREA_BYTES);
     let aux = ThreadWorkingAreaSize::new_const(super::AUX_WORKER_WORKING_AREA_BYTES);
-    assert_eq!(main.usable_stack_bytes(), 3_168);
-    assert_eq!(aux.usable_stack_bytes(), 2_656);
+    assert_eq!(main.usable_stack_bytes(), 2_400);
+    assert_eq!(aux.usable_stack_bytes(), 1_632);
 }
 
 #[test]
