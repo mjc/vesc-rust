@@ -139,10 +139,10 @@ impl FloatOutBoyInternalLedDriver {
         if total_bytes == 0 {
             return false;
         }
-        let strips = self.strips;
+        let strips = &self.strips;
         self.strip.as_mut().is_some_and(|strip| {
             strip
-                .draw(total_bytes, |out| encode(&strips, renderer, out))
+                .draw(total_bytes, |out| encode(strips, renderer, out))
                 .is_ok()
         })
     }

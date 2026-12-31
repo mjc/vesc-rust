@@ -100,7 +100,8 @@ fn blend_colors_q8(first: LedPixel, second: LedPixel, blend: u16) -> LedPixel {
 
 pub(super) const fn map_strip_index(index: usize, len: usize, reverse: bool) -> usize {
     if reverse {
-        len.saturating_sub(index).saturating_sub(1)
+        // Both callers bound index to 0..len.
+        len.wrapping_sub(1).wrapping_sub(index)
     } else {
         index
     }

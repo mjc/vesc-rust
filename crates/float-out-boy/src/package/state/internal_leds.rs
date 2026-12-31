@@ -49,10 +49,6 @@ pub(super) struct InternalLedSharedState {
 }
 
 impl InternalLedSharedState {
-    pub(super) const fn operational_is_some(&self) -> bool {
-        self.operational.is_some()
-    }
-
     fn take_confirmation(&mut self, now: SystemInstant) -> Option<SystemInstant> {
         expire_cooldown(&mut self.confirmation_cooldown, now);
         self.pending_confirmation
@@ -419,15 +415,14 @@ impl FloatOutBoyPackageState {
             PendingLedUpdate::None => {}
         }
 
-        let (motor_saturation, battery_saturation) = self.current_saturations();
         crate::package::threads::AuxLedState {
             replace_seq: self.main_to_aux_replace_seq,
             replace_open: self.internal_leds.replace_open,
             effects_seq: self.main_to_aux_effects_seq,
             confirmation_seq: self.main_to_aux_confirm_seq,
             confirmation_ticks: self.main_to_aux_confirm_ticks,
-            motor_saturation,
-            battery_saturation,
+            motor_limits: self.motor_config.motor_current_limits,
+            battery_limits: self.motor_config.battery_current_limits,
         }
     }
 

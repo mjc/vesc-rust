@@ -1141,6 +1141,59 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
 }
 
 #[test]
+fn led_mailbox_only_publishes_commands_and_changed_limits() {
+    let fw = FirmwareTest::new();
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    let mut bytes = default_float_out_boy_config_bytes();
+    bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
+    assert!(state.store_serialized_config(&bytes));
+    let (shared, _, _, tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut seed = tokens.main_seed;
+    let mut tick = |limits: Option<super::MotorConfigSnapshot>| {
+        shared
+            .main_state
+            .with_mut(&mut seed.main_state, |state| {
+                if let Some(config) = limits {
+                    state.ingest_aux_event(super::AuxEvent::MotorConfig(config));
+                }
+                shared.publish_snapshots(
+                    state,
+                    &mut seed.tx,
+                    Some(SystemInstant::default()),
+                    false,
+                );
+            })
+            .unwrap();
+        shared.main_to_aux.version()
+    };
+    let initial = tick(None);
+    for _ in 0..16 {
+        assert_eq!(tick(None), initial);
+    }
+
+    let mut config = super::MotorConfigSnapshot {
+        motor_current_limits: DirectionalCurrentLimits::new(
+            MotorCurrentLimit::new(Current::from_amps(10.0)),
+            MotorCurrentLimit::new(Current::from_amps(-20.0)),
+        ),
+        ..Default::default()
+    };
+    let changed = tick(Some(config));
+    assert_ne!(changed, initial);
+    assert_eq!(tick(Some(config)), changed);
+    config.battery_current_limits = DirectionalCurrentLimits::new(
+        InputCurrent::new(Current::from_amps(40.0)),
+        InputCurrent::new(Current::from_amps(-8.0)),
+    );
+    assert_ne!(tick(Some(config)), changed);
+    let mail = shared.main_to_aux.read().unwrap();
+    let frame = super::read_led_frame(&shared, &mail, *fw.firmware()).unwrap();
+    // The ride fixture carries 5 A of filtered drive current and -2 A of regen.
+    assert_f32_eq!(frame.motor_current_saturation, 0.5);
+    assert_f32_eq!(frame.battery_current_saturation, 0.25);
+}
+
+#[test]
 fn aux_worker_decodes_led_updates_in_place_and_retries_failed_teardown() {
     use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
     use vescpkg_rs::stm32::ws2812::{reset_host_state, set_host_fail_teardown};
@@ -1248,6 +1301,10 @@ fn aux_worker_decodes_led_updates_in_place_and_retries_failed_teardown() {
     fw.advance_us(2_000);
     assert!(main.step().is_some());
     assert!(!pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+    let closed = pkg.shared().main_to_aux.version();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert_eq!(pkg.shared().main_to_aux.version(), closed);
 }
 
 #[test]
