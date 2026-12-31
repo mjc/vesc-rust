@@ -15,127 +15,6 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 
-/// Bounded half-word storage prepared for one DMA ownership interval.
-///
-/// Host builds retain inline storage for deterministic tests. ARM builds
-/// acquire exactly the requested firmware allocation.
-#[derive(Debug)]
-#[cfg_attr(not(target_arch = "arm"), derive(Clone, Copy))]
-pub struct DmaHalfWordStorage<const N: usize> {
-    #[cfg(not(target_arch = "arm"))]
-    words: [u16; N],
-    #[cfg(target_arch = "arm")]
-    words: Option<DmaHalfWordBuffer>,
-    len: usize,
-}
-
-impl<const N: usize> DmaHalfWordStorage<N> {
-    /// Build empty storage without allocating firmware memory.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            #[cfg(not(target_arch = "arm"))]
-            words: [0; N],
-            #[cfg(target_arch = "arm")]
-            words: None,
-            len: 0,
-        }
-    }
-
-    /// Prepare exactly `len` half-words for one exclusive DMA owner.
-    ///
-    /// Preparation fails for zero, values beyond `N`, or storage that has not
-    /// been explicitly released from its previous ownership interval.
-    #[must_use]
-    pub fn prepare(&mut self, len: usize) -> bool {
-        if len == 0 || len > N || !self.is_empty() {
-            return false;
-        }
-        #[cfg(not(target_arch = "arm"))]
-        self.words.get_mut(..len).unwrap_or_default().fill(0);
-        #[cfg(target_arch = "arm")]
-        {
-            self.words = DmaHalfWordBuffer::new(len);
-            if self.words.is_none() {
-                return false;
-            }
-        }
-        self.len = len;
-        true
-    }
-
-    /// Return the prepared half-word count.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Return whether no DMA storage is currently prepared.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Borrow the prepared words for exclusive CPU mutation.
-    #[must_use]
-    pub fn as_mut_slice(&mut self) -> Option<&mut [u16]> {
-        let len = self.len;
-        if len == 0 {
-            return None;
-        }
-        #[cfg(not(target_arch = "arm"))]
-        let words = self.words.get_mut(..len);
-        #[cfg(target_arch = "arm")]
-        let words = self.words.as_mut()?.as_mut_slice(len);
-        words
-    }
-
-    /// Borrow the prepared words for DMA.
-    #[must_use]
-    pub fn as_slice(&self) -> Option<&[u16]> {
-        if self.len == 0 {
-            return None;
-        }
-        #[cfg(not(target_arch = "arm"))]
-        let words = self.words.get(..self.len);
-        #[cfg(target_arch = "arm")]
-        let words = self.words.as_ref()?.as_slice(self.len);
-        words
-    }
-
-    /// Release the current ownership interval and its ARM allocation.
-    pub fn release(&mut self) {
-        #[cfg(not(target_arch = "arm"))]
-        self.words.fill(0);
-        #[cfg(target_arch = "arm")]
-        if let Some(words) = self.words.take() {
-            words.release();
-        }
-        self.len = 0;
-    }
-
-    /// Retain any prepared ARM allocation permanently without freeing it.
-    pub fn retain(&mut self) {
-        #[cfg(target_arch = "arm")]
-        if let Some(words) = self.words.take() {
-            words.retain();
-        }
-        self.len = 0;
-    }
-}
-
-impl<const N: usize> PartialEq for DmaHalfWordStorage<N> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<const N: usize> Default for DmaHalfWordStorage<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Firmware-allocated half-word storage whose release is controlled by a DMA owner.
 ///
 /// Dropping this buffer frees the underlying VESC heap allocation automatically;
@@ -210,6 +89,12 @@ impl DmaHalfWordBuffer {
         }
     }
 
+    /// Return the allocated half-word capacity.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Borrow at most `count` initialized half-words for CPU mutation.
     #[must_use]
     pub fn as_mut_slice(&mut self, count: usize) -> Option<&mut [u16]> {
@@ -243,7 +128,7 @@ impl DmaHalfWordBuffer {
         not(target_arch = "arm"),
         allow(
             dead_code,
-            reason = "DmaHalfWordStorage::retain calls this only on ARM targets"
+            reason = "DynamicDmaPulses::retain calls this only on ARM targets"
         )
     )]
     pub fn retain(self) {
@@ -303,7 +188,7 @@ pub struct Stm32F4CircularDmaPwmConfig {
 ///
 /// Each start sends the buffer once. This type does not claim its hardware, so
 /// its operations are `unsafe`. For LEDs, use
-/// [`Ws2812Strip`](super::ws2812::Ws2812Strip).
+/// [`Ws2812Strip`](crate::leds::Ws2812Strip).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stm32F4CircularDmaPwm(Stm32F4CircularDmaPwmConfig);
 
@@ -322,6 +207,7 @@ impl Stm32F4CircularDmaPwm {
 
     /// Return the DMA1 `(ISR, IFCR)` register pair for this stream's index.
     #[cfg(any(test, target_arch = "arm"))]
+    #[inline]
     pub(crate) const fn dma_interrupt_registers(&self) -> Option<(usize, usize)> {
         dma1_interrupt_registers(self.0.dma_stream)
     }
@@ -376,32 +262,23 @@ impl Stm32F4CircularDmaPwm {
                 return false;
             }
             self.reset_timer();
-            write_peripheral_bit(RCC_APB1ENR, rcc_apb1_bit, true);
+            write(rcc_bitband_alias(RCC_APB1ENR, rcc_apb1_bit), 1);
             let _ = read(RCC_APB1ENR);
             write(register(config.dma_stream, DMA_STREAM_M1AR), 0);
-            self.clear_dma_flags(DMA_ALL_FLAGS);
             write(
                 register(config.dma_stream, DMA_STREAM_CR),
                 config.dma_channel | DMA_STREAM_CONFIG,
             );
             write(register(config.dma_stream, DMA_STREAM_FCR), DMA_FIFO_CONFIG);
-            write(register(config.dma_stream, DMA_STREAM_M0AR), buffer_address);
-            write(register(config.dma_stream, DMA_STREAM_NDTR), word_count);
             write(
                 register(config.dma_stream, DMA_STREAM_PAR),
                 peripheral_address,
             );
-            // Publish CPU writes to `words` before enabling the DMA stream.
-            fence(Ordering::Release);
-            modify(register(config.dma_stream, DMA_STREAM_CR), |value| {
-                value | DMA_ENABLE
-            });
+            self.arm_dma_stream(buffer_address, word_count);
             self.initialize_timer(timer_period);
             // Connect the pad only after DMA is stopped and the timer is reset.
             set_pad_mode(&mut pad, active_pad_mode);
-            modify(register(config.timer, TIM_DIER), |value| {
-                value | config.timer_dma_source
-            });
+            self.set_timer_dma(true);
         }
         true
     }
@@ -423,9 +300,7 @@ impl Stm32F4CircularDmaPwm {
         // owned timer and DMA1 registers.
         unsafe {
             Self::enable_dma1_clock();
-            modify(register(config.timer, TIM_DIER), |value| {
-                value & !config.timer_dma_source
-            });
+            self.set_timer_dma(false);
             if !self.disable_dma_stream() {
                 return false;
             }
@@ -453,24 +328,37 @@ impl Stm32F4CircularDmaPwm {
         let Some(word_count) = dma_transfer_word_count(words.len()) else {
             return false;
         };
-        let config = self.0;
         // SAFETY: the public `restart` contract guarantees a quiesced, valid,
         // exclusively owned DMA1/timer pair and a stable `words` buffer.
         unsafe {
             Self::enable_dma1_clock();
+            self.arm_dma_stream(buffer_address, word_count);
+            self.set_timer_dma(true);
+        }
+        true
+    }
+
+    /// Clear flags, program `M0AR`/`NDTR`, publish CPU writes, and enable DMA.
+    ///
+    /// # Safety
+    ///
+    /// The caller must exclusively own this disabled, clock-enabled DMA1 stream
+    /// and keep the buffer at `buffer_address` live for `word_count` half-words.
+    #[cfg(target_arch = "arm")]
+    #[inline(never)]
+    unsafe fn arm_dma_stream(&self, buffer_address: u32, word_count: u32) {
+        let config = self.0;
+        // SAFETY: caller guarantees exclusive ownership of this disabled DMA stream.
+        unsafe {
             self.clear_dma_flags(DMA_ALL_FLAGS);
             write(register(config.dma_stream, DMA_STREAM_M0AR), buffer_address);
             write(register(config.dma_stream, DMA_STREAM_NDTR), word_count);
-            // Publish updated CPU writes to `words` before re-enabling DMA.
+            // Publish CPU writes to the buffer before enabling DMA.
             fence(Ordering::Release);
             modify(register(config.dma_stream, DMA_STREAM_CR), |value| {
                 value | DMA_ENABLE
             });
-            modify(register(config.timer, TIM_DIER), |value| {
-                value | config.timer_dma_source
-            });
         }
-        true
     }
 
     /// Stop/reset the stream and return its pad to `inactive_pad_mode`.
@@ -483,20 +371,34 @@ impl Stm32F4CircularDmaPwm {
     #[cfg(target_arch = "arm")]
     #[must_use]
     pub unsafe fn teardown(&mut self, inactive_pad_mode: u32) -> bool {
-        let config = self.0;
         // SAFETY: the public `teardown` contract guarantees valid, exclusively
         // owned GPIO, timer, RCC, and DMA1 registers for the live stream.
         unsafe {
             Self::enable_dma1_clock();
-            modify(register(config.timer, TIM_DIER), |value| {
-                value & !config.timer_dma_source
-            });
+            self.set_timer_dma(false);
             let stopped = self.disable_dma_stream();
             self.reset_timer();
             if let Some(mut pad) = self.pad() {
                 set_pad_mode(&mut pad, inactive_pad_mode);
             }
             stopped
+        }
+    }
+
+    /// Enable or disable this timer channel's DMA request bit in `TIMx_DIER`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must exclusively own this timer's registers.
+    #[cfg(target_arch = "arm")]
+    #[inline]
+    unsafe fn set_timer_dma(&self, enable: bool) {
+        let mask = self.0.timer_dma_source;
+        // SAFETY: caller guarantees exclusive ownership of `self.0.timer`.
+        unsafe {
+            modify(register(self.0.timer, TIM_DIER), |value| {
+                if enable { value | mask } else { value & !mask }
+            });
         }
     }
 
@@ -507,13 +409,17 @@ impl Stm32F4CircularDmaPwm {
     /// Must execute on STM32F4 hardware where `RCC_AHB1ENR` and its bit-band
     /// alias are mapped.
     #[cfg(target_arch = "arm")]
+    #[inline]
     unsafe fn enable_dma1_clock() {
+        const DMA1_EN_ALIAS: usize = PERIPHERAL_BITBAND_ALIAS_BASE
+            + ((RCC_AHB1ENR - PERIPHERAL_BITBAND_BASE) * 32)
+            + ((RCC_AHB1_PERIPH_DMA1_BIT as usize) * 4);
         // Re-enable DMA1 clock atomically because firmware ChibiOS may gate it
         // off once all firmware-owned streams are released (e.g. SPI driver
         // stop), then read RCC_AHB1ENR back for the RM0090 2-AHB-cycle delay.
         // SAFETY: `RCC_AHB1ENR` and bit 21 (`DMA1EN`) are valid STM32F4 RCC addresses.
         unsafe {
-            write_peripheral_bit(RCC_AHB1ENR, RCC_AHB1_PERIPH_DMA1_BIT, true);
+            write(DMA1_EN_ALIAS, 1);
             let _ = read(RCC_AHB1ENR);
         }
     }
@@ -567,12 +473,13 @@ impl Stm32F4CircularDmaPwm {
     #[cfg(target_arch = "arm")]
     unsafe fn reset_timer(&self) {
         if let Some(bit) = single_bit_index(self.0.rcc_apb1_peripheral) {
+            let alias = rcc_bitband_alias(RCC_APB1RSTR, bit);
             // SAFETY: the caller owns this APB1 timer reset bit, and bit-band
             // writes update only that bit without racing neighboring RCC bits.
             unsafe {
-                write_peripheral_bit(RCC_APB1RSTR, bit, true);
+                write(alias, 1);
                 let _ = read(RCC_APB1RSTR);
-                write_peripheral_bit(RCC_APB1RSTR, bit, false);
+                write(alias, 0);
             }
         }
     }
@@ -618,7 +525,7 @@ impl Stm32F4CircularDmaPwm {
 
 #[cfg(any(test, target_arch = "arm"))]
 const PERIPHERAL_BITBAND_BASE: usize = 0x4000_0000;
-#[cfg(any(test, target_arch = "arm"))]
+#[cfg(test)]
 const PERIPHERAL_BITBAND_END: usize = 0x4010_0000;
 #[cfg(any(test, target_arch = "arm"))]
 const PERIPHERAL_BITBAND_ALIAS_BASE: usize = 0x4200_0000;
@@ -695,24 +602,27 @@ const TIM_AUTO_RELOAD_PRELOAD_ENABLE: u32 = 0x80;
 const TIM_COUNTER_ENABLE: u32 = 1;
 
 #[cfg(any(test, target_arch = "arm"))]
+#[inline]
 const fn dma1_interrupt_registers(dma_stream: usize) -> Option<(usize, usize)> {
     let Some(offset) = dma_stream.checked_sub(DMA1_STREAM0_BASE) else {
         return None;
     };
+    if offset >= DMA1_STREAM_COUNT * DMA1_STREAM_STRIDE {
+        return None;
+    }
+    #[cfg(not(target_arch = "arm"))]
     if !offset.is_multiple_of(DMA1_STREAM_STRIDE) {
         return None;
     }
-    let stream_index = offset / DMA1_STREAM_STRIDE;
-    if stream_index < 4 {
+    if offset < 4 * DMA1_STREAM_STRIDE {
         Some((DMA1_LISR, DMA1_LIFCR))
-    } else if stream_index < DMA1_STREAM_COUNT {
-        Some((DMA1_HISR, DMA1_HIFCR))
     } else {
-        None
+        Some((DMA1_HISR, DMA1_HIFCR))
     }
 }
 
 #[cfg(any(test, target_arch = "arm"))]
+#[inline]
 fn dma_transfer_word_count(len: usize) -> Option<u32> {
     u16::try_from(len)
         .ok()
@@ -729,7 +639,14 @@ const fn single_bit_index(mask: u32) -> Option<u32> {
     }
 }
 
-#[cfg(any(test, target_arch = "arm"))]
+#[cfg(target_arch = "arm")]
+#[inline]
+const fn rcc_bitband_alias(address: usize, bit: u32) -> usize {
+    let byte_offset = address - PERIPHERAL_BITBAND_BASE;
+    PERIPHERAL_BITBAND_ALIAS_BASE + (byte_offset * 32) + ((bit as usize) * 4)
+}
+
+#[cfg(test)]
 const fn peripheral_bitband_alias(address: usize, bit: u32) -> Option<usize> {
     if address < PERIPHERAL_BITBAND_BASE
         || address >= PERIPHERAL_BITBAND_END
@@ -783,26 +700,9 @@ unsafe fn modify(address: usize, update: impl FnOnce(u32) -> u32) {
     }
 }
 
-/// Atomically write a single bit of a shared STM32F4 peripheral register via
-/// Cortex-M4 bit-banding.
-///
-/// # Safety
-///
-/// `address` must be a valid, 4-byte-aligned STM32F4 peripheral register in
-/// `0x4000_0000..0x4010_0000`, `bit` must be `< 32`, and updating that bit must
-/// be safe for hardware and concurrent owners of other bits in the register.
-#[cfg(target_arch = "arm")]
-unsafe fn write_peripheral_bit(address: usize, bit: u32, set: bool) {
-    if let Some(alias) = peripheral_bitband_alias(address, bit) {
-        // SAFETY: `peripheral_bitband_alias` maps valid peripheral bits into the
-        // Cortex-M4 peripheral bit-band alias region (`0x4200_0000..0x4400_0000`).
-        unsafe { write(alias, u32::from(set)) };
-    }
-}
-
 #[cfg(target_arch = "arm")]
 const fn register(base: usize, offset: usize) -> usize {
-    base.saturating_add(offset)
+    base.wrapping_add(offset)
 }
 
 /// Configure the electrical mode of an exclusively owned STM32 pad.
@@ -918,6 +818,7 @@ mod tests {
         let heap = MockHeapGuard::new(0x55);
 
         let mut buffer = DmaHalfWordBuffer::new(4).expect("non-zero allocation succeeds");
+        assert_eq!(buffer.capacity(), 4);
         assert_eq!(heap.live_count(), 1);
         assert_eq!(buffer.as_slice(4), Some([0_u16; 4].as_slice()));
         assert_eq!(buffer.as_slice(5), None);

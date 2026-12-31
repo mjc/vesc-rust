@@ -291,9 +291,7 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
             fw.clock().now(),
             fw.settings().imu_sample_rate(),
         ));
-        let _ = self_
-            .leds
-            .open(*fw, vescpkg_rs::stm32::ws2812::OutputPin::B6);
+        let _ = self_.leds.open(*fw, vescpkg_rs::leds::OutputPin::B6);
         self_.plot.set_enabled(false);
         self_.terminal = fw
             .terminal()

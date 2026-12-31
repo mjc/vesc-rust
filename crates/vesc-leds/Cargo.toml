@@ -1,0 +1,15 @@
+[package]
+name = "vesc-leds"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Zero-allocation, integer-only WS2812 pixel types, declarative patterns, and strip traits for VESC and Cortex-M0/M4 controllers."
+
+[lints]
+workspace = true
+
+[dependencies]
+vesc-math = { path = "../vesc-math", default-features = false }
+
+[dev-dependencies]
+proptest.workspace = true

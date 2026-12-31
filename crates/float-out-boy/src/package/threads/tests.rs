@@ -954,7 +954,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
         ..Default::default()
     };
     let status = crate::leds::FloatOutBoyStatusBarConfig {
-        brightness_headlights_off: Ratio::FULL,
+        brightness_headlights_off: crate::leds::FadeUnit::FULL,
         ..Default::default()
     };
     let config = crate::leds::FloatOutBoyLedsConfig {
@@ -1138,6 +1138,173 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
         fw.gpio().acquire_digital(DigitalPin::PPM),
         Err(GpioError::Busy)
     ));
+}
+
+#[test]
+fn led_mailbox_only_publishes_commands_and_changed_limits() {
+    let fw = FirmwareTest::new();
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    let mut bytes = default_float_out_boy_config_bytes();
+    bytes[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
+    assert!(state.store_serialized_config(&bytes));
+    let (shared, _, _, tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut seed = tokens.main_seed;
+    let mut tick = |limits: Option<super::MotorConfigSnapshot>| {
+        shared
+            .main_state
+            .with_mut(&mut seed.main_state, |state| {
+                if let Some(config) = limits {
+                    state.ingest_aux_event(super::AuxEvent::MotorConfig(config));
+                }
+                shared.publish_snapshots(
+                    state,
+                    &mut seed.tx,
+                    Some(SystemInstant::default()),
+                    false,
+                );
+            })
+            .unwrap();
+        shared.main_to_aux.version()
+    };
+    let initial = tick(None);
+    for _ in 0..16 {
+        assert_eq!(tick(None), initial);
+    }
+
+    let mut config = super::MotorConfigSnapshot {
+        motor_current_limits: DirectionalCurrentLimits::new(
+            MotorCurrentLimit::new(Current::from_amps(10.0)),
+            MotorCurrentLimit::new(Current::from_amps(-20.0)),
+        ),
+        ..Default::default()
+    };
+    let changed = tick(Some(config));
+    assert_ne!(changed, initial);
+    assert_eq!(tick(Some(config)), changed);
+    config.battery_current_limits = DirectionalCurrentLimits::new(
+        InputCurrent::new(Current::from_amps(40.0)),
+        InputCurrent::new(Current::from_amps(-8.0)),
+    );
+    assert_ne!(tick(Some(config)), changed);
+    let mail = shared.main_to_aux.read().unwrap();
+    let frame = super::read_led_frame(&shared, &mail, *fw.firmware()).unwrap();
+    // The ride fixture carries 5 A of filtered drive current and -2 A of regen.
+    assert_f32_eq!(frame.motor_current_saturation, 0.5);
+    assert_f32_eq!(frame.battery_current_saturation, 0.25);
+}
+
+#[test]
+fn aux_worker_decodes_led_updates_in_place_and_retries_failed_teardown() {
+    use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
+    use vescpkg_rs::stm32::ws2812::{reset_host_state, set_host_fail_teardown};
+
+    struct Ws2812Guard;
+    impl Drop for Ws2812Guard {
+        fn drop(&mut self) {
+            reset_host_state();
+        }
+    }
+    let fw = FirmwareTest::new();
+    let _ws2812 = Ws2812Guard;
+    reset_host_state();
+    fw.set_imu_ready(true);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
+    let mut leds_perm = crate::package::test_support::dummy_start_tokens()
+        .aux_seed
+        .leds_perm;
+
+    let mut config = default_float_out_boy_config_bytes();
+    config[180] = 1;
+    config[181] = 1;
+    config[232] = FloatOutBoyLedMode::Internal.id();
+    config[233] = FloatOutBoyLedPin::C9.id();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+
+    // First tick opens the driver without painting so the initial off frame latches.
+    assert!(aux.step().is_some());
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(leds.has_runtime_for_test());
+            assert!(leds.is_operational());
+            assert!(!leds.last_step_painted);
+            assert!(leds.config_for_test().unwrap().headlights_on);
+        })
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+
+    // Second tick paints now that the initial off frame has latched.
+    fw.advance_us(33_333);
+    assert!(aux.step().is_some());
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(leds.last_step_painted);
+        })
+        .unwrap();
+
+    // Effects-only update decodes directly into `aux_leds.config` without closing.
+    config[181] = 0;
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    assert!(aux.step().is_some());
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(leds.has_runtime_for_test());
+            assert!(leds.is_operational());
+            assert!(!leds.config_for_test().unwrap().headlights_on);
+        })
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+
+    // Failed teardown on Close publishes retry_refresh; Main republishes replace_seq.
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            leds.last_step_painted = false;
+        })
+        .unwrap();
+    config[232] = FloatOutBoyLedMode::Off.id();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    set_host_fail_teardown(true);
+    assert!(aux.step().is_some());
+    set_host_fail_teardown(false);
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(leds.has_runtime_for_test());
+            assert!(!leds.is_operational());
+            assert!(!leds.last_step_painted);
+        })
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert!(!pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+
+    // Next Aux tick receives the retried replace_seq and completes teardown.
+    assert!(aux.step().is_some());
+    pkg.shared()
+        .aux_leds
+        .with_mut(&mut leds_perm, |leds| {
+            assert!(!leds.has_runtime_for_test());
+            assert!(!leds.is_operational());
+        })
+        .unwrap();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert!(!pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+    let closed = pkg.shared().main_to_aux.version();
+    fw.advance_us(2_000);
+    assert!(main.step().is_some());
+    assert_eq!(pkg.shared().main_to_aux.version(), closed);
 }
 
 #[test]

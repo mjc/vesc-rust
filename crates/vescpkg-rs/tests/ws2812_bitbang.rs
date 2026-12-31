@@ -1,9 +1,9 @@
 //! Integration coverage for the WS2812 drivers.
 #![cfg(feature = "test-support")]
 
-use vescpkg_rs::stm32::ws2812::{
-    Grb, OutputDrive, OutputPin, Rgbw, Ws2812Bitbang, Ws2812BitbangError, Ws2812BitbangTiming,
-    Ws2812Error, Ws2812Strip, pulses_for_leds,
+use vescpkg_rs::leds::{
+    Color, Gauge, Grb, LedStrip, OutputDrive, OutputPin, Rgbw, Ws2812Bitbang, Ws2812BitbangError,
+    Ws2812BitbangTiming, Ws2812Error, Ws2812Strip,
 };
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{DigitalOutputMode, DigitalPin, GpioError};
@@ -63,7 +63,7 @@ fn dma_and_bitbang_strips_cannot_share_a_pad() {
             .gpio()
             .into_digital_output(DigitalPin::PPM, DigitalOutputMode::Output)
     };
-    let open_dma = || Ws2812Strip::<25>::try_open(OutputPin::B6, OutputDrive::PushPull, 25);
+    let open_dma = || Ws2812Strip::open(OutputPin::B6, OutputDrive::PushPull);
 
     // The fake firmware resolves PPM to PB6.
     let pin = claim_ppm().expect("claim PPM");
@@ -80,18 +80,20 @@ fn dma_and_bitbang_strips_cannot_share_a_pad() {
     assert!(claim_ppm().is_ok());
 }
 
-#[test]
-fn public_pixel_api_drives_dma_and_bitbang_strips() {
-    type StatusBar = Ws2812Strip<{ pulses_for_leds::<Grb>(10) }>;
+fn show_same_scene<S: LedStrip>(strip: &mut S) -> Result<(), S::Error> {
+    strip.write(&[Grb::RED, Grb::GREEN.scaled(64)])
+}
 
+#[test]
+fn progressive_led_strip_api_drives_dma_and_bitbang_identically() {
     let fw = FirmwareTest::new();
-    let mut bar =
-        StatusBar::try_open_full(OutputPin::B6, OutputDrive::PushPull).expect("open status bar");
-    bar.write(&[Grb::RED, Grb::GREEN.scaled(64)])
-        .expect("write RGB status bar");
+    let mut bar = Ws2812Strip::open(OutputPin::B6, OutputDrive::PushPull).expect("open status bar");
+    show_same_scene(&mut bar).expect("write via universal LedStrip on DMA");
+    bar.write_pattern::<Grb>(&Gauge::new(4, Color::GREEN), 10, 0)
+        .expect("stream declarative pattern on DMA");
     bar.write(&[Rgbw::new(1, 2, 3, 4)])
         .expect("write RGBW pixel");
-    bar.close().expect("close status bar");
+    bar.try_stop().expect("stop status bar");
 
     let pin = fw
         .firmware()
@@ -101,8 +103,8 @@ fn public_pixel_api_drives_dma_and_bitbang_strips() {
     let mut strip = fw
         .with_effects(|io| Ws2812Bitbang::try_open(pin, io))
         .expect("open bitbang strip");
-    fw.with_effects(|io| strip.write(&[Grb::new(0, 40, 0); 8], io))
-        .expect("write bitbang pixels");
+    fw.with_effects(|io| show_same_scene(&mut strip.with_io(io)))
+        .expect("write via universal LedStrip on bitbang");
     assert_eq!(fw.ws2812_bitbang_frame_count(), 1);
-    assert_eq!(fw.ws2812_bitbang_last_frame().len(), 24);
+    assert_eq!(fw.ws2812_bitbang_last_frame().len(), 6);
 }

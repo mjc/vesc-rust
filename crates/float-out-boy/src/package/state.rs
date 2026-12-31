@@ -98,9 +98,9 @@ use flywheel::{FloatOutBoyFlywheelRequest, FloatOutBoyFlywheelRuntime};
 pub(in crate::package) use haptic_feedback::HapticAudioCommand as FloatOutBoyHapticAudioCommand;
 use haptic_feedback::{HapticAudioCommand, HapticFeedbackState};
 use imu_runtime::ImuRuntimeSnapshot;
-pub(in crate::package) use internal_leds::{
-    FloatOutBoyInternalLedOwner, InternalLedStepOutcome, InternalLedStepSnapshot, LedCommand,
-};
+#[cfg(test)]
+pub(in crate::package) use internal_leds::InternalLedStepSnapshot;
+pub(in crate::package) use internal_leds::{FloatOutBoyInternalLedOwner, InternalLedStepOutcome};
 use konami::FloatOutBoyKonami;
 pub(in crate::package) use lcm::encode_lights_control_response;
 use motor_kinematics::MotorKinematicsTracker;
@@ -426,6 +426,28 @@ vescpkg_rs::typed_field_groups! {
 }
 
 impl RideData {
+    pub(in crate::package) fn current_saturations(
+        &self,
+        motor_limits: vescpkg_rs::DirectionalCurrentLimits<vescpkg_rs::MotorCurrentLimit>,
+        battery_limits: vescpkg_rs::DirectionalCurrentLimits<vescpkg_rs::InputCurrent>,
+    ) -> (f32, f32) {
+        let unbounded_saturation = |current: Current, limit: Current| -> f32 {
+            let limit = limit.abs();
+            if limit.is_positive() {
+                (current.abs() / limit).max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let filtered_current = self.filtered_motor_current().current();
+        let motor_limit = motor_limits.for_current(self.motor_current().current());
+        let motor_saturation = unbounded_saturation(filtered_current, motor_limit.current());
+        let battery_current = self.battery_current().current();
+        let battery_limit = battery_limits.for_current(battery_current);
+        let battery_saturation = unbounded_saturation(battery_current, battery_limit.current());
+        (motor_saturation, battery_saturation)
+    }
+
     fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(RideData {
             zeroed {
@@ -1276,13 +1298,18 @@ impl FloatOutBoyPackageState {
     pub(in crate::package) fn should_publish_main_to_aux(&self) -> bool {
         self.main_to_aux_publish == AuxPublishState::Pending
             || self.has_pending_main_to_aux_command()
-            || self.config.hardware_led_mode().uses_internal_leds()
-            || self.internal_leds.operational_is_some()
     }
 
     pub(in crate::package) fn ingest_aux_event(&mut self, event: super::threads::AuxEvent) {
         match event {
             super::threads::AuxEvent::MotorConfig(config) => {
+                if self.config.hardware_led_mode().uses_internal_leds()
+                    && (self.motor_config.motor_current_limits != config.motor_current_limits
+                        || self.motor_config.battery_current_limits
+                            != config.battery_current_limits)
+                {
+                    self.main_to_aux_publish = AuxPublishState::Pending;
+                }
                 self.motor_config = config;
             }
             super::threads::AuxEvent::ImuRate { rate, at } => {
@@ -1874,30 +1901,6 @@ impl FloatOutBoyPackageState {
             self.config.remote().max_move_speed(),
             payload,
         )
-    }
-
-    pub(super) fn current_saturations(&self) -> (f32, f32) {
-        let unbounded_saturation = |current: Current, limit: Current| -> f32 {
-            let limit = limit.abs();
-            if limit.is_positive() {
-                (current.abs() / limit).max(0.0)
-            } else {
-                0.0
-            }
-        };
-        let payloads = &self.all_data_payloads;
-        let motor_config = &self.motor_config;
-        let filtered_current = payloads.filtered_motor_current().current();
-        let motor_limit = motor_config
-            .motor_current_limits
-            .for_current(payloads.motor_current().current());
-        let motor_saturation = unbounded_saturation(filtered_current, motor_limit.current());
-        let battery_current = payloads.battery_current().current();
-        let battery_limit = motor_config
-            .battery_current_limits
-            .for_current(battery_current);
-        let battery_saturation = unbounded_saturation(battery_current, battery_limit.current());
-        (motor_saturation, battery_saturation)
     }
 
     pub(super) fn handle_charging_state_command(

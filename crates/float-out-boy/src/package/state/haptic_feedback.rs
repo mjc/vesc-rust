@@ -183,7 +183,10 @@ impl FloatOutBoyPackageState {
                 if threshold.is_zero() {
                     return None;
                 }
-                let (motor, battery) = self.current_saturations();
+                let (motor, battery) = self.all_data_payloads.current_saturations(
+                    self.motor_config.motor_current_limits,
+                    self.motor_config.battery_current_limits,
+                );
                 (motor.max(battery) > threshold.as_ratio())
                     .then_some(HapticFeedbackType::DutyContinuous)
             }

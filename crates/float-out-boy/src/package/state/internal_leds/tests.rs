@@ -101,6 +101,9 @@ impl FloatOutBoyPackageState {
         let drawing = owner.needs_frame_for(&command);
         let frame =
             (drawing && ride_state.run_state() != FloatOutBoyRunState::Startup).then(|| {
+                let (motor_current_saturation, battery_current_saturation) = self
+                    .all_data_payloads
+                    .current_saturations(mail.motor_limits, mail.battery_limits);
                 FloatOutBoyLedUpdate {
                     run_state: ride_state.run_state(),
                     mode: ride_state.mode(),
@@ -114,8 +117,8 @@ impl FloatOutBoyPackageState {
                     distance: 0.0,
                     battery_level: 0.0,
                     duty_cycle: self.all_data_payloads.duty_cycle().ratio().as_ratio(),
-                    motor_current_saturation: mail.motor_saturation,
-                    battery_current_saturation: mail.battery_saturation,
+                    motor_current_saturation,
+                    battery_current_saturation,
                     moving: false,
                 }
             });

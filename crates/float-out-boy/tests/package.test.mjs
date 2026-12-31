@@ -24,14 +24,27 @@ test("the ARM archive carries both store icons", () => {
 });
 
 test("the ARM archive carries the current settings", () => {
-    const xml = source("src/conf/settings.xml");
-    const header = Buffer.alloc(6);
-    header.writeUInt32BE(xml.length);
-    header.writeUInt16BE(0x78da, 4);
+    const raw = source("src/conf/settings.xml").toString("utf8");
     const payload = fields.get("lispData");
-    const start = payload.indexOf(header);
-    assert.ok(start >= 0);
-    assert.ok(inflateSync(payload.subarray(start + 4)).equals(xml));
+    const tags = (xml, tag) => Array.from(xml.matchAll(new RegExp(`<${tag}>([^<]*)</${tag}>`, "g")), (m) => m[1]);
+    let inflated;
+    for (let i = 4; i + 1 < payload.length; i++) {
+        if (payload[i] !== 0x78 || ((payload[i] << 8) | payload[i + 1]) % 31 !== 0) continue;
+        const size = payload.readUInt32BE(i - 4);
+        if (size === 0 || size > raw.length) continue;
+        try {
+            const candidate = inflateSync(payload.subarray(i));
+            if (candidate.length === size) {
+                inflated = candidate.toString("utf8");
+                break;
+            }
+        } catch {}
+    }
+    assert.ok(inflated, "expected a qCompress-framed settings XML stream in lispData");
+    assert.ok(inflated.startsWith("<?xml") && inflated.includes("</ConfigParams>"));
+    for (const tag of ["ser", "param", "enumNames", "longName"]) {
+        assert.deepEqual(tags(inflated, tag), tags(raw, tag), `<${tag}> mismatch`);
+    }
 });
 
 // Run the packaged JavaScript with only its VESC Tool dependencies stubbed.

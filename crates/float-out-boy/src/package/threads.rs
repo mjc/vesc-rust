@@ -8,9 +8,8 @@ use super::callbacks::{MainBytesCmd, MainCommand, RT_TUNE_FULL_MAX_LEN, TuneComm
 use super::custom_config::unpack_rt_tune_full;
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
-    FloatOutBoyPackageState, FloatOutBoyStartTokens, InternalLedStepSnapshot, LedCommand,
-    MainConsumerTag, MainWorkerSeed, MotorConfigSnapshot, snapshot_motor_config,
-    snapshot_motor_runtime,
+    FloatOutBoyPackageState, FloatOutBoyStartTokens, MainConsumerTag, MainWorkerSeed,
+    MotorConfigSnapshot, snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::{
@@ -46,7 +45,7 @@ pub(in crate::package) enum AuxEvent {
     },
 }
 
-/// Compact coalescing LED command and saturation state published from `Main` to `Aux`.
+/// LED commands and current limits published on change. Live currents come from the ride snapshot.
 ///
 /// Full LED hardware/effects configurations are read directly from `active_config`,
 /// runtime enable/headlights overrides from `runtime_flags`, and ride frame inputs
@@ -58,8 +57,10 @@ pub(in crate::package) struct AuxLedState {
     pub(in crate::package) effects_seq: u32,
     pub(in crate::package) confirmation_seq: u32,
     pub(in crate::package) confirmation_ticks: u32,
-    pub(in crate::package) motor_saturation: f32,
-    pub(in crate::package) battery_saturation: f32,
+    pub(in crate::package) motor_limits:
+        vescpkg_rs::DirectionalCurrentLimits<vescpkg_rs::MotorCurrentLimit>,
+    pub(in crate::package) battery_limits:
+        vescpkg_rs::DirectionalCurrentLimits<vescpkg_rs::InputCurrent>,
 }
 
 // C map: `LEDS_REFRESH_RATE` is `30` at `third_party/float-out-boy/src/leds.h:26`;
@@ -720,38 +721,92 @@ fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> boo
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LedAction {
+    None,
+    UpdateEffects,
+    Close,
+    ReplaceOpen,
+}
+
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn read_led_config_from_active(
+fn decode_led_config_into(
     shared: &FloatOutBoyShared,
-    include_hardware: bool,
-) -> Option<(Option<FloatOutBoyHardwareLedsConfig>, FloatOutBoyLedsConfig)> {
-    let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-    shared
+    hardware_out: Option<&mut FloatOutBoyHardwareLedsConfig>,
+    effects_out: &mut FloatOutBoyLedsConfig,
+) -> bool {
+    const START: usize = LED_EFFECTS_WIRE_RANGE.start;
+    const EFFECTS_LEN: usize = LED_EFFECTS_WIRE_RANGE.end - START;
+    const _: () = assert!(
+        START.is_multiple_of(4) && LED_EFFECTS_WIRE_RANGE.end == LED_HARDWARE_WIRE_RANGE.start
+    );
+    let mut raw = [0_u8; LED_HARDWARE_WIRE_RANGE.end - START];
+    if shared
         .active_config
-        .read_with(|words| words.unpack_into(&mut raw))?;
-    let hardware = if include_hardware {
-        let mut hw = FloatOutBoyHardwareLedsConfig::default();
-        if !crate::config::decode_led_hardware_into(
-            raw.get(LED_HARDWARE_WIRE_RANGE).unwrap_or_default(),
-            &mut hw,
-        ) {
-            return None;
-        }
-        Some(hw)
-    } else {
-        None
-    };
-    let mut effects = FloatOutBoyLedsConfig::default();
-    if !crate::config::decode_led_effects_into(
-        raw.get(LED_EFFECTS_WIRE_RANGE).unwrap_or_default(),
-        &mut effects,
-    ) {
-        return None;
+        .read_with(|words| {
+            vescpkg_rs::unpack_bytes_le(
+                words.as_words().get(START / 4..).unwrap_or_default(),
+                &mut raw,
+            );
+        })
+        .is_none()
+    {
+        return false;
+    }
+    let (effects, hardware) = raw.split_at(EFFECTS_LEN);
+    if let Some(hw) = hardware_out
+        && !crate::config::decode_led_hardware_into(hardware, hw)
+    {
+        return false;
+    }
+    if !crate::config::decode_led_effects_into(effects, effects_out) {
+        return false;
     }
     let flags = shared.runtime_flags();
-    effects.on = flags.lights_enabled();
-    effects.headlights_on = flags.headlights_enabled();
-    Some((hardware, effects))
+    effects_out.on = flags.lights_enabled();
+    effects_out.headlights_on = flags.headlights_enabled();
+    true
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn read_led_frame(
+    shared: &FloatOutBoyShared,
+    mail: &AuxLedState,
+    firmware: Firmware,
+) -> Option<FloatOutBoyLedUpdate> {
+    let mut frame = None;
+    let _ = shared.ride_telemetry.read_with(|ride| {
+        let ride_state = ride.ride_data.ride_state();
+        if ride_state.run_state() != FloatOutBoyRunState::Startup {
+            let telemetry = firmware.telemetry();
+            let (motor_current_saturation, battery_current_saturation) = ride
+                .ride_data
+                .current_saturations(mail.motor_limits, mail.battery_limits);
+            frame = Some(FloatOutBoyLedUpdate {
+                run_state: ride_state.run_state(),
+                mode: ride_state.mode(),
+                travel_direction: if ride_state.darkride().is_active() {
+                    FloatOutBoyLedTravelDirection::Reversed
+                } else {
+                    FloatOutBoyLedTravelDirection::Normal
+                },
+                footpad: ride.ride_data.footpad().state(),
+                pitch_degrees: ride.ride_data.pitch().as_degrees(),
+                distance: telemetry.signed_trip_distance().distance().as_meters(),
+                battery_level: telemetry.battery_level().as_fraction(),
+                duty_cycle: ride.ride_data.duty_cycle().ratio().as_ratio(),
+                motor_current_saturation,
+                battery_current_saturation,
+                moving: telemetry
+                    .electrical_speed()
+                    .rpm()
+                    .as_revolutions_per_minute()
+                    .abs()
+                    > 10.0,
+            });
+        }
+    });
+    frame
 }
 
 pub(crate) struct FloatOutBoyAuxWorker {
@@ -772,36 +827,18 @@ impl FloatOutBoyAuxWorker {
             .is_ok()
     }
 
-    fn resolve_led_command(
-        &mut self,
-        shared: &FloatOutBoyShared,
-        mail: AuxLedState,
-    ) -> Option<LedCommand> {
-        let mut next_replace_seq = self.last_replace_seq;
-        let mut next_effects_seq = self.last_effects_seq;
-        let command = if mail.replace_seq != self.last_replace_seq {
-            next_replace_seq = mail.replace_seq;
-            next_effects_seq = mail.effects_seq;
+    fn select_led_action(&self, mail: &AuxLedState) -> LedAction {
+        if mail.replace_seq != self.last_replace_seq {
             if mail.replace_open {
-                let (hardware, effects) = read_led_config_from_active(shared, true)?;
-                LedCommand::Replace {
-                    configuration: Some((hardware?, effects)),
-                }
+                LedAction::ReplaceOpen
             } else {
-                LedCommand::Replace {
-                    configuration: None,
-                }
+                LedAction::Close
             }
         } else if mail.effects_seq != self.last_effects_seq {
-            next_effects_seq = mail.effects_seq;
-            let (_, effects) = read_led_config_from_active(shared, false)?;
-            LedCommand::UpdateConfig(effects)
+            LedAction::UpdateEffects
         } else {
-            LedCommand::None
-        };
-        self.last_replace_seq = next_replace_seq;
-        self.last_effects_seq = next_effects_seq;
-        Some(command)
+            LedAction::None
+        }
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -824,84 +861,80 @@ impl FloatOutBoyAuxWorker {
             self.last_imu_sample_rate = imu_sample_rate;
         }
 
-        let Some(mail) = shared.main_to_aux.read() else {
-            return;
-        };
-        let Some(command) = self.resolve_led_command(shared, mail) else {
-            return;
-        };
+        let _ = shared.main_to_aux.read_with(|mail| {
+            let action = self.select_led_action(mail);
+            let confirmation = (mail.confirmation_seq != self.last_confirm_seq)
+                .then(|| SystemInstant::from_ticks(mail.confirmation_ticks));
 
-        let confirmation = if mail.confirmation_seq == self.last_confirm_seq {
-            None
-        } else {
-            self.last_confirm_seq = mail.confirmation_seq;
-            Some(SystemInstant::from_ticks(mail.confirmation_ticks))
-        };
-
-        let Some((needs_publication, outcome)) =
-            shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
-                let drawing = leds.needs_frame_for(&command);
-                let mut frame = None;
-                if drawing {
-                    let _ = shared.ride_telemetry.read_with(|ride| {
-                        let ride_state = ride.ride_data.ride_state();
-                        if ride_state.run_state() != FloatOutBoyRunState::Startup {
-                            frame = Some(FloatOutBoyLedUpdate {
-                                run_state: ride_state.run_state(),
-                                mode: ride_state.mode(),
-                                travel_direction: if ride_state.darkride().is_active() {
-                                    FloatOutBoyLedTravelDirection::Reversed
-                                } else {
-                                    FloatOutBoyLedTravelDirection::Normal
-                                },
-                                footpad: ride.ride_data.footpad().state(),
-                                pitch_degrees: ride.ride_data.pitch().as_degrees(),
-                                distance: 0.0,
-                                battery_level: 0.0,
-                                duty_cycle: ride.ride_data.duty_cycle().ratio().as_ratio(),
-                                motor_current_saturation: mail.motor_saturation,
-                                battery_current_saturation: mail.battery_saturation,
-                                moving: false,
-                            });
+            let Some(Some((needs_publication, retry_refresh, operational, uses_b6))) =
+                shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
+                    let (retry_refresh, just_opened, replaced) = match action {
+                        LedAction::ReplaceOpen | LedAction::UpdateEffects => {
+                            let replace = matches!(action, LedAction::ReplaceOpen);
+                            let mut hardware = FloatOutBoyHardwareLedsConfig::default();
+                            if !decode_led_config_into(
+                                shared,
+                                replace.then_some(&mut hardware),
+                                leds.config_mut(),
+                            ) {
+                                return None;
+                            }
+                            if replace {
+                                let closed = leds.close_driver();
+                                let opened = closed && leds.open_with_hardware(&hardware);
+                                (!closed, opened, true)
+                            } else {
+                                (false, false, false)
+                            }
                         }
-                    });
-                }
-                let operational = if matches!(command, LedCommand::Replace { .. }) {
-                    None
-                } else {
-                    self.last_operational
-                };
-                let snapshot = InternalLedStepSnapshot {
-                    command,
-                    operational,
-                    confirmation,
-                    frame,
-                };
-                let current_time = if snapshot.needs_clock() {
-                    firmware.clock().uptime().as_seconds()
-                } else {
-                    0.0
-                };
-                let telemetry = firmware.telemetry();
-                let outcome = leds.run_step(&snapshot, telemetry, current_time);
-                (snapshot.needs_publication(&outcome), outcome)
-            })
-        else {
-            return;
-        };
-        if needs_publication
-            && self.push_event(
-                shared,
-                AuxEvent::LedHardware {
-                    operational: outcome.operational,
-                    uses_b6: outcome.driver_uses_b6,
-                    retry_refresh: outcome.retry_refresh,
-                    confirmation_ticks: outcome.confirmation.map(SystemInstant::as_ticks),
-                },
-            )
-        {
-            self.last_operational = Some(outcome.operational);
-        }
+                        LedAction::Close => (!leds.close_driver(), false, true),
+                        LedAction::None => (false, false, false),
+                    };
+
+                    if !retry_refresh {
+                        let frame = leds
+                            .needs_frame()
+                            .then(|| read_led_frame(shared, mail, firmware))
+                            .flatten();
+                        let current_time = if frame.is_some() {
+                            firmware.clock().uptime().as_seconds()
+                        } else {
+                            0.0
+                        };
+                        leds.render_step(confirmation, frame, current_time, just_opened);
+                    }
+
+                    let operational = leds.is_operational();
+                    let uses_b6 = leds.uses_b6();
+                    let prev_operational = if replaced {
+                        None
+                    } else {
+                        self.last_operational
+                    };
+                    let needs_publication = retry_refresh || prev_operational != Some(operational);
+                    Some((needs_publication, retry_refresh, operational, uses_b6))
+                })
+            else {
+                return;
+            };
+
+            self.last_replace_seq = mail.replace_seq;
+            self.last_effects_seq = mail.effects_seq;
+            self.last_confirm_seq = mail.confirmation_seq;
+            if needs_publication
+                && self.push_event(
+                    shared,
+                    AuxEvent::LedHardware {
+                        operational,
+                        uses_b6,
+                        retry_refresh,
+                        confirmation_ticks: confirmation.map(SystemInstant::as_ticks),
+                    },
+                )
+            {
+                self.last_operational = Some(operational);
+            }
+        });
     }
 
     fn housekeeping(&mut self, shared: &FloatOutBoyShared, firmware: Firmware, now: SystemInstant) {

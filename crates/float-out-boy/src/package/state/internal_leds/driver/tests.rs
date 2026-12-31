@@ -8,13 +8,14 @@ use crate::{
         FloatOutBoyStatusBarConfig,
     },
 };
+use vescpkg_rs::VescSeconds;
+use vescpkg_rs::leds::OutputDrive;
+use vescpkg_rs::leds::dma::{ONE_PULSE, RESET_PULSE, ZERO_PULSE};
 use vescpkg_rs::stm32::ws2812::{
-    ONE_PULSE, OutputDrive, RESET_PULSE, ZERO_PULSE, host_last_setup, host_quiesce_count,
-    host_restart_count, host_setup_count, host_teardown_count, reset_host_state,
-    set_host_fail_quiesce, set_host_fail_setup, set_host_fail_teardown,
+    host_last_setup, host_quiesce_count, host_restart_count, host_setup_count, host_teardown_count,
+    reset_host_state, set_host_fail_quiesce, set_host_fail_setup, set_host_fail_teardown,
 };
 use vescpkg_rs::test_support::FirmwareTest;
-use vescpkg_rs::{Ratio, VescSeconds};
 
 use super::{FloatOutBoyInternalLedDriver, FloatOutBoyLedStripRole, OrderedStrip, order_strips};
 
@@ -51,10 +52,10 @@ fn enabled_config() -> FloatOutBoyLedsConfig {
         on: true,
         front: solid_bar(FloatOutBoyLedColor::Red),
         status: FloatOutBoyStatusBarConfig {
-            duty_threshold: Ratio::from_ratio_const(0.5),
-            red_bar_percentage: Ratio::from_ratio_const(0.2),
-            brightness_headlights_on: Ratio::from_ratio_const(0.2),
-            brightness_headlights_off: Ratio::from_ratio_const(0.5),
+            duty_threshold_bps: 5_000,
+            red_bar_percentage_bps: 2_000,
+            brightness_headlights_on: crate::leds::FadeUnit::from_bps(2_000),
+            brightness_headlights_off: crate::leds::FadeUnit::from_bps(5_000),
             ..Default::default()
         },
         headlights: black,
@@ -118,7 +119,7 @@ fn ordered_strips_matches_refloat_priority_for_every_order_assignment() {
                 })
                 .map(|(role, _, count)| (role, count))
                 .collect();
-                let actual: std::vec::Vec<_> = order_strips(hardware)
+                let actual: std::vec::Vec<_> = order_strips(&hardware)
                     .into_iter()
                     .filter(|strip| strip.count > 0)
                     .map(|strip| (strip.role, strip.count))
@@ -148,7 +149,7 @@ fn ordered_strips_ignores_disabled_counts_and_duplicate_orders() {
         ..Default::default()
     };
 
-    let ordered: std::vec::Vec<_> = order_strips(hardware)
+    let ordered: std::vec::Vec<_> = order_strips(&hardware)
         .into_iter()
         .filter(|strip| strip.count > 0)
         .collect();
@@ -179,7 +180,7 @@ fn setup_builds_source_sized_zero_pulse_buffer() {
         },
         rear: disabled_strip(),
     };
-    let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
 
     assert!(driver.open());
 
@@ -216,7 +217,7 @@ fn setup_rejects_zero_and_out_of_range_strip_counts_without_touching_hardware() 
     };
 
     for hardware in [zero, too_many] {
-        let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+        let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
         assert!(!driver.open());
         assert!(!driver.is_operational());
     }
@@ -238,7 +239,7 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
     for _ in 0..10 {
         renderer.update(&config, Some(frame), VescSeconds::from_seconds(0.0));
     }
-    let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(driver.open());
 
     assert!(driver.render(&renderer));
@@ -254,7 +255,7 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
 fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
     let _guard = HostWs2812Guard::new();
     let hardware = first_strip_hardware();
-    let mut failed = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut failed = FloatOutBoyInternalLedDriver::new(&hardware);
 
     set_host_fail_setup(true);
     assert!(!failed.open());
@@ -262,7 +263,7 @@ fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
     assert!(failed.close());
     assert_eq!(host_teardown_count(), 0);
 
-    let mut active = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut active = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(active.open());
     assert!(active.close());
     assert!(active.close());
@@ -274,7 +275,7 @@ fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
 fn failed_destroy_retains_dma_storage_and_can_retry() {
     let _guard = HostWs2812Guard::new();
     let hardware = first_strip_hardware();
-    let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(driver.open());
     let pulse_count = driver.pulses().len();
 
@@ -295,7 +296,7 @@ fn paint_quiesces_before_mutating_pulses_and_faults_still_teardown() {
     let hardware = first_strip_hardware();
     let config = enabled_config();
     let renderer = FloatOutBoyLedRenderer::new(hardware, config, 0.0);
-    let mut driver = FloatOutBoyInternalLedDriver::new(hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(driver.open());
     let before = driver.pulses().to_vec();
 
@@ -323,6 +324,16 @@ mod proptests {
             cases: 128,
             failure_persistence: None,
             ..ProptestConfig::default()
+        }
+    }
+
+    struct CountingSink(usize);
+
+    impl vescpkg_rs::leds::PixelSink for CountingSink {
+        type Error = vescpkg_rs::leds::Ws2812Error;
+        fn write_wire_bytes(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(())
         }
     }
 
@@ -364,13 +375,9 @@ mod proptests {
             let required = FloatOutBoyInternalLedDriver::required_pulse_count(hardware);
             prop_assert!(required.is_some(), "valid strip configuration must fit the pulse buffer");
             let required = required.expect("checked above");
-            let mut pulses = vec![0_u16; required];
-            let strips = super::order_strips(hardware);
-            prop_assert!(super::super::encode(
-                &strips,
-                &renderer,
-                &mut pulses[..required - 1]
-            ));
+            let strips = super::order_strips(&hardware);
+            let mut sink = CountingSink(0);
+            prop_assert!(super::super::encode(&strips, &renderer, &mut sink).is_ok());
 
             let channel_count = match order {
                 FloatOutBoyLedColorOrder::Grb | FloatOutBoyLedColorOrder::Rgb => 3,
@@ -378,8 +385,7 @@ mod proptests {
             };
             let expected = usize::from(pixel_count) * channel_count * 8 + 1;
             prop_assert_eq!(required, expected);
-            prop_assert_eq!(pulses.len(), expected);
-            prop_assert_eq!(pulses[required - 1], 0);
+            prop_assert_eq!(sink.0 * 8 + 1, expected);
 
             let emitted_data_pulses: usize = colors.iter().take(usize::from(pixel_count))
                 .map(|rgba| rgba.iter().take(channel_count).map(|_| 8_usize).sum::<usize>())
