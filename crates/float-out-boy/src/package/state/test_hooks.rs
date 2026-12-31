@@ -96,7 +96,6 @@ impl FloatOutBoyShared {
             bms_sample: vescpkg_rs::ConfigMailbox::new(BmsSample::default()),
             aux_events,
             main_to_aux,
-            rt_tune_full: vescpkg_rs::ConfigMailbox::new(vescpkg_rs::PackedWords::ZERO),
             main_cmd_queue,
             recorder_queue,
             runtime_flags,

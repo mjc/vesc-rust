@@ -165,22 +165,6 @@ fn drain_aux_events_queue(
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn apply_rt_tune_full_mailbox(
-    shared: &FloatOutBoyShared,
-    state: &mut FloatOutBoyPackageState,
-    now: SystemInstant,
-) {
-    let _ = shared.rt_tune_full.with_unapplied(|seq, words| {
-        shared.rt_tune_full.mark_applied(seq);
-        words.with_bytes_le(|bytes| {
-            if let Some(payload) = super::custom_config::rt_tune_payload(bytes) {
-                let _ = state.apply_tune_config(TuneCommand::Runtime, payload, now);
-            }
-        });
-    });
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_main_cmd_queue(
     shared: &FloatOutBoyShared,
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
@@ -216,7 +200,9 @@ fn drain_main_cmd_queue(
                     state.queue_config_restore(kind);
                 }
             }
-            MainCommand::RtTuneFull => apply_rt_tune_full_mailbox(shared, state, now),
+            MainCommand::RtTune(bytes) => {
+                state.apply_tune_config(TuneCommand::Runtime, bytes.as_slice(), now);
+            }
             MainCommand::TuneDefaults => {
                 state.apply_tune_config(TuneCommand::Defaults, &[], now);
             }

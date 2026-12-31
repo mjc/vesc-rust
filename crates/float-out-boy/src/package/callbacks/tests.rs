@@ -1,5 +1,4 @@
 use crate::package::FloatOutBoyPackageState;
-use crate::package::custom_config::{pack_rt_tune_full, rt_tune_payload};
 use crate::package::test_support::{
     FloatOutBoyPackageTestExt, board, default_float_out_boy_config_bytes, dispatch,
     editable_config_from_state, sample_all_data_payloads,
@@ -29,20 +28,6 @@ fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
     let mut bytes = [0; 128];
     let len = firmware.copy_last_log(&mut bytes);
     bytes[..len].to_vec()
-}
-
-#[test]
-fn rt_tune_full_uses_packed_words_and_caps_payload_length() {
-    let payload: Vec<u8> = (0_u8..100).collect();
-    let mut words = vescpkg_rs::PackedWords::<{ super::RT_TUNE_FULL_WORDS }>::ZERO;
-    pack_rt_tune_full(&payload, &mut words);
-
-    words.with_bytes_le(|bytes| {
-        assert_eq!(
-            rt_tune_payload(bytes),
-            Some(&payload[..super::RT_TUNE_FULL_MAX_LEN])
-        );
-    });
 }
 
 fn package_reply(

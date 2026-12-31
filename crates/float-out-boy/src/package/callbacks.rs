@@ -13,17 +13,9 @@ use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects};
 /// Zero-sized capability tag for the `AppData` -> `Main` command queue producer.
 pub(in crate::package) struct MainCmdProdTag;
 
-/// Maximum payload length carried by the full-resolution `RtTune` mailbox (94 bytes).
 pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
 
-/// Word count for a packed full-resolution `RtTune` payload:
-/// `len` (1) + 24 little-endian payload words (96 bytes, 2 bytes spare).
-pub(in crate::package) const RT_TUNE_FULL_WORDS: usize = 25;
-
-const _: () =
-    assert!(RT_TUNE_FULL_WORDS == 1_usize.saturating_add(RT_TUNE_FULL_MAX_LEN.div_ceil(4)));
-
-/// Decoded `AppData` writes. Only short variable-length tunes keep wire bytes.
+/// Decoded `AppData` writes. The queue owns each accepted tune until Main consumes it.
 #[derive(Debug)]
 pub(in crate::package) enum MainCommand {
     CfgSave,
@@ -32,7 +24,7 @@ pub(in crate::package) enum MainCommand {
     Handtest { enabled: bool },
     Flywheel(FloatOutBoyFlywheelRequest),
     TuneDefaults,
-    RtTuneFull,
+    RtTune(InlineBytes<RT_TUNE_FULL_MAX_LEN>),
     TuneTilt(InlineBytes<6>),
     TuneOther(InlineBytes<15>),
     Booster([u8; 4]),
@@ -42,7 +34,7 @@ pub(in crate::package) enum MainCommand {
     LightsControl { mask: u8, value: u8, seq: u8 },
 }
 
-const _: () = assert!(core::mem::size_of::<MainCommand>() <= 20);
+const _: () = assert!(core::mem::size_of::<MainCommand>() <= 96);
 
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
@@ -156,18 +148,6 @@ pub(super) enum TuneCommand {
     Runtime,
     Tilt,
     Other,
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn handle_rt_tune_packet(
-    app_data: &mut FloatOutBoyAppData,
-    shared: &FloatOutBoyShared,
-    payload: &[u8],
-) -> bool {
-    let mut words = vescpkg_rs::PackedWords::ZERO;
-    super::custom_config::pack_rt_tune_full(payload, &mut words);
-    let _ = shared.rt_tune_full.stage_ref(&words);
-    app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -351,7 +331,7 @@ where
         Command::Flywheel => FloatOutBoyFlywheelRequest::from_payload(payload)
             .is_some_and(|request| enqueue(MainCommand::Flywheel(request))),
         Command::TuneDefaults => enqueue(MainCommand::TuneDefaults),
-        Command::RtTune => handle_rt_tune_packet(app_data, shared, payload),
+        Command::RtTune => enqueue(MainCommand::RtTune(InlineBytes::from_prefix(payload))),
         Command::TuneTilt => enqueue(MainCommand::TuneTilt(InlineBytes::from_prefix(payload))),
         Command::TuneOther => enqueue(MainCommand::TuneOther(InlineBytes::from_prefix(payload))),
         Command::Booster => {

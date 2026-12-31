@@ -761,9 +761,6 @@ pub struct FloatOutBoyShared {
         MainConsumerTag,
     >,
     pub(super) main_to_aux: vescpkg_rs::Seqlock<super::threads::AuxLedState, MainWriterTag>,
-    pub(super) rt_tune_full: vescpkg_rs::ConfigMailbox<
-        vescpkg_rs::PackedWords<{ super::callbacks::RT_TUNE_FULL_WORDS }>,
-    >,
     pub(super) main_cmd_queue: vescpkg_rs::SpscQueue<
         super::callbacks::MainCommand,
         16,
@@ -826,7 +823,6 @@ impl FloatOutBoyShared {
                 bms_sample: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
                 aux_events: aux_events,
                 main_to_aux: main_to_aux,
-                rt_tune_full: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
                 main_cmd_queue: main_cmd_queue,
                 recorder_queue: recorder_queue,
                 runtime_flags: vescpkg_rs::pin_init::zeroed(),

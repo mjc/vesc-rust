@@ -19,29 +19,6 @@ pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG
     dst.pack_from(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
 }
 
-/// Pack up to [`RT_TUNE_FULL_MAX_LEN`](super::callbacks::RT_TUNE_FULL_MAX_LEN) bytes into `dst`
-/// (`len` word + little-endian payload words, zero-padded tail).
-pub(in crate::package) fn pack_rt_tune_full(
-    payload: &[u8],
-    dst: &mut PackedWords<{ super::callbacks::RT_TUNE_FULL_WORDS }>,
-) {
-    let Some((len_word, data_words)) = dst.as_words_mut().split_first_mut() else {
-        return;
-    };
-    let clamped_len = payload.len().min(super::callbacks::RT_TUNE_FULL_MAX_LEN);
-    *len_word = u32::try_from(clamped_len).unwrap_or(0);
-
-    let slice = payload.get(..clamped_len).unwrap_or(payload);
-    vescpkg_rs::pack_bytes_le(slice, data_words);
-}
-
-/// Borrow the length-prefixed tune payload without exposing word padding.
-pub(in crate::package) fn rt_tune_payload(bytes: &[u8]) -> Option<&[u8]> {
-    let (len, data) = bytes.split_first_chunk::<4>()?;
-    let len = usize::try_from(u32::from_le_bytes(*len)).unwrap_or(usize::MAX);
-    data.get(..len.min(super::callbacks::RT_TUNE_FULL_MAX_LEN))
-}
-
 /// Float Out Boy's typed custom-config callback set.
 ///
 /// C map: `get_cfg`, `set_cfg`, and `get_cfg_xml` are implemented at

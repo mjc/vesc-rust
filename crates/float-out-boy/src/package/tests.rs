@@ -285,7 +285,7 @@ fn set_cfg_immediate_get_cfg_returns_pending_config_before_main_ticks() {
 }
 
 #[test]
-fn full_res_94_byte_rt_tune_round_trips_losslessly_through_rt_tune_full_mailbox() {
+fn full_res_94_byte_rt_tune_round_trips_through_the_command_queue() {
     let fw = FirmwareTest::new();
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
@@ -575,4 +575,109 @@ fn external_brightness_survives_any_number_of_unread_updates() {
         assert_eq!(brightness(), expected);
     }
     assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+mod tune_queue {
+    use super::*;
+    use crate::protocol::FloatOutBoyAppDataCommand as Cmd;
+    type Pkg = vescpkg_rs::test_support::TestPackage<crate::FloatOutBoyPackage>;
+    fn send(pkg: &Pkg, cmd: Cmd, payload: &[u8]) {
+        let mut p = std::vec![crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, cmd.id()];
+        p.extend_from_slice(payload);
+        let _ = pkg.dispatch_app_data(&p);
+    }
+
+    fn tune(pkg: &Pkg, kp: i16) {
+        let mut p = [0u8; super::super::callbacks::RT_TUNE_FULL_MAX_LEN];
+        p[26..28].copy_from_slice(&kp.to_be_bytes());
+        p[28..30].copy_from_slice(&123_i16.to_be_bytes());
+        send(pkg, Cmd::RtTune, &p);
+    }
+
+    fn gain(pkg: &Pkg) -> i16 {
+        pkg.with_state(|s| {
+            let b = s.serialized_config();
+            i16::from_be_bytes([b[4], b[5]])
+        })
+    }
+
+    fn fill(pkg: &Pkg, n: usize) {
+        for _ in 0..n {
+            send(pkg, Cmd::AlertsControl, &[1]);
+        }
+    }
+
+    #[test]
+    fn defaults_cannot_consume_a_later_tune() {
+        for with_a in [false, true] {
+            let fw = FirmwareTest::new();
+            let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+            let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+            main.step().unwrap();
+            if with_a {
+                tune(&pkg, 345);
+            }
+            send(&pkg, Cmd::TuneDefaults, &[]);
+            tune(&pkg, 456);
+            for _ in 0..3 {
+                main.step().unwrap();
+            }
+            let observed = gain(&pkg);
+            assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+            assert_eq!(observed, 456);
+        }
+    }
+
+    #[test]
+    fn rejected_tune_cannot_overwrite_an_accepted_tune() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+        tune(&pkg, 345);
+        fill(&pkg, 15);
+        assert_eq!(pkg.shared().main_cmd_queue.len(), 16);
+        tune(&pkg, 456);
+        for _ in 0..3 {
+            main.step().unwrap();
+        }
+        assert_eq!(gain(&pkg), 345);
+        tune(&pkg, 456);
+        main.step().unwrap();
+        assert_eq!(gain(&pkg), 456);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+
+    #[test]
+    fn save_sees_the_preceding_tune_and_main_keeps_the_following_one() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+        pkg.with_state_mut(|state| state.make_parked_for_test(SystemInstant::from_ticks(0)));
+        tune(&pkg, 345);
+        send(&pkg, Cmd::CfgSave, &[]);
+        tune(&pkg, 456);
+        main.step().unwrap();
+        let saved = fw
+            .with_effects(|effects| effects.eeprom().read_image::<320>())
+            .unwrap();
+        assert_eq!(&saved[4..6], &345_i16.to_be_bytes());
+        assert_eq!(gain(&pkg), 456);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+
+    #[test]
+    fn all_sixteen_slots_can_accept_tunes_without_overwriting_each_other() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+        for gain in 300..=316 {
+            tune(&pkg, gain);
+        }
+        main.step().unwrap();
+        assert_eq!(gain(&pkg), 315);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
 }
