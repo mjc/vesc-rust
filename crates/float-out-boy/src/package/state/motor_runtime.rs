@@ -128,8 +128,8 @@ pub(super) fn refresh(
     ));
     let electrical_speed = telemetry.electrical_speed;
     let motor_erpm = electrical_speed.rpm();
-    // Upstream averages acceleration over `ACCEL_ARRAY_SIZE == 40` samples
-    // in `third_party/float-out-boy/src/motor_data.c:128-133`.
+    // Acceleration uses the configured 8 Hz moving-average window, with
+    // elapsed time measured by the Main loop for each ERPM difference.
     state.motor_kinematics.motion.record(motor_erpm, elapsed);
     state.smoothed_motor_erpm = state.motor_kinematics.motion.smoothed_abs_erpm();
     let ride = &mut state.all_data_payloads;
