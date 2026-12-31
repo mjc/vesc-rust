@@ -946,41 +946,25 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         reply: &mut impl FnMut(&[u8]) -> bool,
     ) {
         let action = self.handle_request(payload);
+        let mut send = |response: &mut [u8], limit: usize| {
+            if let Some(len) = self.write_reply(action, protocol, reported_capacity, response) {
+                let _ = reply(response.get(..len.min(limit)).unwrap_or_default());
+            }
+        };
         match action {
             DataRecorderReply::None => {}
             DataRecorderReply::Status => {
-                let mut response = [0; 7];
-                if let Some(len) =
-                    self.write_reply(action, protocol, reported_capacity, &mut response)
-                {
-                    let _ = reply(response.get(..len).unwrap_or_default());
-                }
+                send(&mut [0; 7], 7);
             }
             DataRecorderReply::Header => {
-                let mut response = [0; HEADER_SIZE];
-                if let Some(len) =
-                    self.write_reply(action, protocol, reported_capacity, &mut response)
-                {
-                    let _ = reply(response.get(..len).unwrap_or_default());
-                }
+                send(&mut [0; HEADER_SIZE], HEADER_SIZE);
             }
             DataRecorderReply::Data(_) => {
                 // The original fixed writer emitted a truncated prefix for capacities below six.
                 if DATA_RESPONSE_CAPACITY < 6 {
-                    let mut prefix = [0; 6];
-                    if self
-                        .write_reply(action, protocol, reported_capacity, &mut prefix)
-                        .is_some()
-                    {
-                        let _ = reply(prefix.get(..DATA_RESPONSE_CAPACITY).unwrap_or_default());
-                    }
+                    send(&mut [0; 6], DATA_RESPONSE_CAPACITY);
                 } else {
-                    let mut response = [0; DATA_RESPONSE_CAPACITY];
-                    if let Some(len) =
-                        self.write_reply(action, protocol, reported_capacity, &mut response)
-                    {
-                        let _ = reply(response.get(..len).unwrap_or_default());
-                    }
+                    send(&mut [0; DATA_RESPONSE_CAPACITY], DATA_RESPONSE_CAPACITY);
                 }
             }
         }
