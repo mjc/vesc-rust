@@ -91,7 +91,7 @@ impl FloatOutBoyShared {
             imu_to_main,
             ride_telemetry,
             active_config,
-            pending_config: vescpkg_rs::ConfigMailbox::new(vescpkg_rs::PackedWords::ZERO),
+            pending_config: super::super::custom_config::PendingConfigMailbox::new_for_test(),
             alerts_history,
             bms_sample: vescpkg_rs::ConfigMailbox::new(BmsSample::default()),
             aux_events,

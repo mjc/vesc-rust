@@ -160,9 +160,7 @@ fn pending_config_is_only_applied_once_before_publication() {
     let mut seed = tokens.main_seed;
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[4..6].copy_from_slice(&0x0123_u16.to_be_bytes());
-    let first = shared
-        .pending_config
-        .stage_ref(&PackedWords::from_bytes_le(&bytes));
+    let first = shared.pending_config.stage_for_test(&bytes);
     shared
         .main_state
         .with_mut(&mut seed.main_state, |state| {
@@ -180,9 +178,7 @@ fn pending_config_is_only_applied_once_before_publication() {
             super::drain_pending_config_mailbox(&shared, state, now);
             assert_eq!(state.serialized_config(), edited);
 
-            let next = shared
-                .pending_config
-                .stage_ref(&PackedWords::from_bytes_le(&bytes));
+            let next = shared.pending_config.stage_for_test(&bytes);
             super::drain_pending_config_mailbox(&shared, state, now);
             assert_eq!(state.pending_config_ack, Some(next));
             assert_eq!(&state.serialized_config()[4..6], &bytes[4..6]);

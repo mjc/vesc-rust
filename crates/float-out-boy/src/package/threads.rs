@@ -12,7 +12,7 @@ use super::state::{
 };
 use super::state::{ConfigPersistenceOutcome, InternalLedStepOutcome, RestoreKind};
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, decode_led_update_into};
+use crate::config::decode_led_update_into;
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
     FloatOutBoyLedsConfig,
@@ -129,18 +129,8 @@ fn drain_pending_config_mailbox(
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
 ) {
-    let _ = shared.pending_config.with_unapplied(|seq, words| {
-        if state.pending_config_ack == Some(seq) {
-            return;
-        }
-        words.with_bytes_le(|bytes| {
-            // The final word contains two padding bytes outside the wire image.
-            if let Some(raw) = bytes.first_chunk::<FLOAT_OUT_BOY_CONFIG_LEN>() {
-                state.pending_config_ack = Some(seq);
-                // A rejected generation is retired without republishing the unchanged image.
-                let _ = state.apply_pending_config_bytes(raw, now);
-            }
-        });
+    let _ = shared.pending_config.with_unapplied(|seq, image| {
+        state.accept_pending_config(seq, image, now);
     });
 }
 

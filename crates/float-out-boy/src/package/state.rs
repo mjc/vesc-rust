@@ -752,9 +752,7 @@ pub struct FloatOutBoyShared {
         vescpkg_rs::PackedWords<{ super::custom_config::CONFIG_SEQLOCK_WORDS }>,
         MainWriterTag,
     >,
-    pub(super) pending_config: vescpkg_rs::ConfigMailbox<
-        vescpkg_rs::PackedWords<{ super::custom_config::CONFIG_SEQLOCK_WORDS }>,
-    >,
+    pub(super) pending_config: super::custom_config::PendingConfigMailbox,
     pub(super) alerts_history:
         vescpkg_rs::Seqlock<vescpkg_rs::FirmwareFaultHistory<20>, MainWriterTag>,
     pub(crate) bms_sample: vescpkg_rs::ConfigMailbox<vescpkg_rs::BmsSample>,
@@ -823,7 +821,7 @@ impl FloatOutBoyShared {
                 imu_to_main: imu_to_main,
                 ride_telemetry: ride_telemetry,
                 active_config: active_config,
-                pending_config: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
+                pending_config: super::custom_config::PendingConfigMailbox::init_in_place_zeroed(),
                 alerts_history: alerts_history,
                 bms_sample: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
                 aux_events: aux_events,
@@ -1331,22 +1329,6 @@ impl FloatOutBoyPackageState {
                 self.finish_internal_led_step(outcome);
             }
         }
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_pending_config_bytes(
-        &mut self,
-        raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
-        now: SystemInstant,
-    ) -> bool {
-        if self.all_data_payloads.ride_state().mode() != FloatOutBoyMode::Normal {
-            return false;
-        }
-        let mut candidate = FloatOutBoyConfig::ZEROED;
-        let Some(bms) = candidate.parse_into_staging(raw) else {
-            return false;
-        };
-        self.apply_pending_custom_config(&mut candidate, bms, now)
     }
 
     pub(in crate::package) fn ingest_imu_telemetry(
