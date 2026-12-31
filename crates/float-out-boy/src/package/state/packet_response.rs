@@ -7,7 +7,7 @@ use crate::protocol::{
     encode_float_out_boy_all_data_fault_response,
     encode_float_out_boy_get_realtime_data_response_into, encode_float_out_boy_info_response_into,
     encode_float_out_boy_realtime_data_response_ref_into,
-    encode_float_out_boy_realtime_selected_response_ref_into, parse_all_data_mode,
+    encode_float_out_boy_realtime_selected_response_ref_into,
     write_float_out_boy_realtime_data_ids_response,
 };
 use core::mem::MaybeUninit;
@@ -146,11 +146,8 @@ pub(in crate::package) fn all_data(
     shared: &FloatOutBoyShared,
     telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
-    payload: &[u8],
+    mode: u8,
 ) -> bool {
-    let Some(mode) = parse_all_data_mode(payload) else {
-        return false;
-    };
     match telemetry.firmware_fault() {
         FirmwareFault::Unknown => return false,
         FirmwareFault::Active(fault) => {

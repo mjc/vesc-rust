@@ -117,19 +117,10 @@ impl FloatOutBoyFlywheelRequest {
         }
     }
 
-    pub(in crate::package) fn from_payload(payload: &[u8]) -> Option<Self> {
-        let [
-            command,
-            kp,
-            kp2,
-            duty_angle,
-            duty_threshold,
-            _allow_abort,
-            optional @ ..,
-        ] = payload
-        else {
-            return None;
-        };
+    pub(in crate::package) fn from_payload(
+        [command, kp, kp2, duty_angle, duty_threshold, _]: [u8; 6],
+        duty_speed: Option<u8>,
+    ) -> Option<Self> {
         if command & FLYWHEEL_COMMAND_ARMED == 0 {
             return None;
         }
@@ -139,18 +130,16 @@ impl FloatOutBoyFlywheelRequest {
             return Some(Self::Stop);
         }
 
-        let duty_speed_half_deg_s = optional
-            .first()
-            .copied()
+        let duty_speed_half_deg_s = duty_speed
             .filter(|speed| (2..100).contains(speed))
             .unwrap_or(10);
         Some(Self::Start {
             recalibrate: command == FLYWHEEL_RECALIBRATE,
             config: FloatOutBoyFlywheelConfig {
-                kp_raw: *kp,
-                kp2_raw: *kp2,
-                duty_angle_raw: *duty_angle,
-                duty_threshold_raw: *duty_threshold,
+                kp_raw: kp,
+                kp2_raw: kp2,
+                duty_angle_raw: duty_angle,
+                duty_threshold_raw: duty_threshold,
                 duty_speed_half_deg_s,
                 relaxed_roll: command & FLYWHEEL_RELAX_ROLL != 0,
             },

@@ -7,7 +7,7 @@ use super::FloatOutBoyShared;
 use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot, packet_response};
 use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
-use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, InlineBytes, PackedWords};
+use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, PackedWords};
 
 /// Zero-sized capability tag for the `AppData` -> `Main` command queue producer.
 pub(in crate::package) struct MainCmdProdTag;
@@ -17,11 +17,45 @@ pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
 pub(super) type PendingTune = PackedWords<{ (RT_TUNE_FULL_MAX_LEN + 2).div_ceil(4) }>;
 
 #[derive(Debug)]
-pub(in crate::package) struct OtherTune {
+pub(super) struct TiltTune {
+    pub(super) core: [u8; 5],
+    pub(super) speed_pushback: Option<u8>,
+}
+
+impl TiltTune {
+    pub(super) fn decode(payload: &[u8]) -> Option<Self> {
+        let (&core, tail) = payload.split_first_chunk()?;
+        Some(Self {
+            core,
+            speed_pushback: tail.first().copied(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct OtherTune {
     pub(super) core: [u8; 12],
+    pub(super) input: Option<InputTune>,
+}
+
+#[derive(Debug)]
+pub(super) struct InputTune {
     pub(super) input: u8,
-    pub(super) flags: u8,
-    pub(super) len: u8, // 12, 14, or 15 (wire byte 13 is unused)
+    pub(super) flags: Option<u8>,
+}
+
+impl OtherTune {
+    pub(super) fn decode(payload: &[u8]) -> Option<Self> {
+        let (&core, tail) = payload.split_first_chunk()?;
+        // The input byte only takes effect when the unused speed byte is present.
+        let input = tail
+            .split_first_chunk::<2>()
+            .map(|(&[input, _], rest)| InputTune {
+                input,
+                flags: rest.first().copied(),
+            });
+        Some(Self { core, input })
+    }
 }
 
 /// Discrete commands stay ordered. Runtime tune packets share one mailbox.
@@ -33,7 +67,7 @@ pub(in crate::package) enum MainCommand {
     Handtest { enabled: bool },
     Flywheel(FloatOutBoyFlywheelRequest),
     TuneDefaults,
-    TuneTilt(InlineBytes<6>),
+    TuneTilt(TiltTune),
     TuneOther(OtherTune),
     Booster([u8; 4]),
     ChargingState(ChargingStateCommand),
@@ -182,18 +216,6 @@ fn float_out_boy_command(
     let Ok(command) = Command::try_from(*command) else {
         return Ok(None);
     };
-    let valid_length = match command {
-        Command::TuneOther => payload.len() >= 12,
-        Command::TuneTilt => payload.len() >= 5,
-        Command::GetAllData => payload.len() == 1,
-        Command::Lock | Command::Handtest => !payload.is_empty(),
-        Command::Booster => payload.len() == 4,
-        Command::Flywheel => payload.len() >= 6,
-        _ => true,
-    };
-    if !valid_length {
-        return Err(FloatOutBoyCommandHeaderError::InvalidLength(bytes.len()));
-    }
     Ok(Some((command, payload)))
 }
 
@@ -219,13 +241,13 @@ fn log_float_out_boy_command_header_error(
     let _ = log.flush(effects);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TuneCommand {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TuneCommand<'a> {
     Defaults,
-    Runtime,
-    Tilt,
-    Other,
-    Booster,
+    Runtime(&'a [u8]),
+    Tilt(&'a TiltTune),
+    Other(&'a OtherTune),
+    Booster([u8; 4]),
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -400,48 +422,44 @@ where
             return false;
         }
     };
+    let invalid_length = || {
+        log_float_out_boy_command_header_error(
+            ctx.io,
+            FloatOutBoyCommandHeaderError::InvalidLength(bytes.len()),
+        );
+        false
+    };
     let mut enqueue = |cmd| app_data.push_main_cmd(shared, cmd);
     match command {
         Command::CfgSave => enqueue(MainCommand::CfgSave),
         Command::CfgRestore => enqueue(MainCommand::CfgRestore),
-        Command::Lock => payload
-            .first()
-            .is_some_and(|&b| enqueue(MainCommand::Lock { disabled: b != 0 })),
-        Command::Handtest => payload
-            .first()
-            .is_some_and(|&b| enqueue(MainCommand::Handtest { enabled: b != 0 })),
-        Command::Flywheel => FloatOutBoyFlywheelRequest::from_payload(payload)
-            .is_some_and(|request| enqueue(MainCommand::Flywheel(request))),
+        Command::Lock => payload.first().map_or_else(invalid_length, |&b| {
+            enqueue(MainCommand::Lock { disabled: b != 0 })
+        }),
+        Command::Handtest => payload.first().map_or_else(invalid_length, |&b| {
+            enqueue(MainCommand::Handtest { enabled: b != 0 })
+        }),
+        Command::Flywheel => {
+            payload
+                .split_first_chunk()
+                .map_or_else(invalid_length, |(core, tail)| {
+                    FloatOutBoyFlywheelRequest::from_payload(*core, tail.first().copied())
+                        .is_some_and(|request| enqueue(MainCommand::Flywheel(request)))
+                })
+        }
         Command::TuneDefaults => enqueue(MainCommand::TuneDefaults),
         Command::RtTune => {
             app_data.stage_runtime_tune(shared, payload);
             true
         }
-        Command::TuneTilt => {
-            let mut cmd = MainCommand::TuneTilt(InlineBytes::EMPTY);
-            if let MainCommand::TuneTilt(bytes) = &mut cmd {
-                let _ = bytes.set_prefix(payload);
-            }
-            enqueue(cmd)
-        }
-        Command::TuneOther => payload
-            .split_first_chunk::<12>()
-            .is_some_and(|(&core, rest)| {
-                let (input, flags, len) = match rest {
-                    [] | [_] => (0, 0, 12),
-                    [input, _] => (*input, 0, 14),
-                    [input, _, flags, ..] => (*input, *flags, 15),
-                };
-                enqueue(MainCommand::TuneOther(OtherTune {
-                    core,
-                    input,
-                    flags,
-                    len,
-                }))
-            }),
-        Command::Booster => payload
-            .try_into()
-            .is_ok_and(|bytes| enqueue(MainCommand::Booster(bytes))),
+        Command::TuneTilt => TiltTune::decode(payload)
+            .map_or_else(invalid_length, |tune| enqueue(MainCommand::TuneTilt(tune))),
+        Command::TuneOther => OtherTune::decode(payload)
+            .map_or_else(invalid_length, |tune| enqueue(MainCommand::TuneOther(tune))),
+        Command::Booster => payload.try_into().map_or_else(
+            |_| invalid_length(),
+            |bytes| enqueue(MainCommand::Booster(bytes)),
+        ),
         Command::ChargingState => ChargingStateCommand::decode(payload)
             .is_some_and(|reading| enqueue(MainCommand::ChargingState(reading))),
         Command::Remote => payload
@@ -465,7 +483,10 @@ where
             payload,
             ctx.now,
         ),
-        Command::GetAllData => packet_response::all_data(shared, *ctx.telemetry, reply, payload),
+        Command::GetAllData => crate::protocol::parse_all_data_mode(payload)
+            .map_or_else(invalid_length, |mode| {
+                packet_response::all_data(shared, *ctx.telemetry, reply, mode)
+            }),
         Command::AlertsList => handle_alerts_list_packet(shared, *ctx.telemetry, reply, payload),
         Command::LcmPoll => {
             handle_lcm_poll_packet(app_data, shared, *ctx.telemetry, reply, payload)

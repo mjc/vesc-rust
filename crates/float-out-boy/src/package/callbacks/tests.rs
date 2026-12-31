@@ -317,7 +317,8 @@ fn assert_real_flywheel_restore_context(firmware: &FirmwareTest) {
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
     assert_eq!(
         state.prepare_flywheel_request_at(
-            super::FloatOutBoyFlywheelRequest::from_payload(&[0x81, 90, 50, 30, 20, 1]).unwrap(),
+            super::FloatOutBoyFlywheelRequest::from_payload([0x81, 90, 50, 30, 20, 1], None)
+                .unwrap(),
             None
         ),
         None
