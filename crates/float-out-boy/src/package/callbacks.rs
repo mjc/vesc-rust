@@ -15,7 +15,7 @@ pub(in crate::package) struct MainCmdProdTag;
 
 pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
 
-/// Decoded `AppData` writes. The queue owns each accepted tune until Main consumes it.
+/// The command ring orders every write. Only long tunes use the payload FIFO.
 #[derive(Debug)]
 pub(in crate::package) enum MainCommand {
     CfgSave,
@@ -24,9 +24,11 @@ pub(in crate::package) enum MainCommand {
     Handtest { enabled: bool },
     Flywheel(FloatOutBoyFlywheelRequest),
     TuneDefaults,
-    RtTune(InlineBytes<RT_TUNE_FULL_MAX_LEN>),
+    RtTune(InlineBytes<12>),
+    LongRtTune,
     TuneTilt(InlineBytes<6>),
-    TuneOther(InlineBytes<15>),
+    TuneOther(InlineBytes<14>),
+    TuneOtherWithFlags([u8; 15]),
     Booster([u8; 4]),
     ChargingState(ChargingStateCommand),
     Remote(i8),
@@ -34,7 +36,7 @@ pub(in crate::package) enum MainCommand {
     LightsControl { mask: u8, value: u8, seq: u8 },
 }
 
-const _: () = assert!(core::mem::size_of::<MainCommand>() <= 96);
+const _: () = assert!(core::mem::size_of::<MainCommand>() <= 16);
 
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
@@ -74,6 +76,28 @@ impl FloatOutBoyAppData {
             );
         }
         self.lcm_config
+    }
+
+    fn push_runtime_tune(&mut self, shared: &FloatOutBoyShared, payload: &[u8]) -> bool {
+        // Bytes 12..16 form a single optional group. The editor ignores
+        // incomplete groups, so at most 12 bytes are meaningful below 16.
+        if payload.len() < 16 {
+            return self.push_main_cmd(
+                shared,
+                MainCommand::RtTune(InlineBytes::from_prefix(payload)),
+            );
+        }
+
+        // AppData owns the only producer for both queues. Once there is a
+        // command slot, Main can only free more. Publish the bytes before
+        // their command so Main can never observe a marker without a payload.
+        let commands = &shared.main_cmd_queue;
+        commands.len() < commands.capacity()
+            && shared
+                .tune_payloads
+                .push(&mut self.main_cmd_tx, InlineBytes::from_prefix(payload))
+                .is_ok()
+            && self.push_main_cmd(shared, MainCommand::LongRtTune)
     }
 
     #[inline]
@@ -331,9 +355,12 @@ where
         Command::Flywheel => FloatOutBoyFlywheelRequest::from_payload(payload)
             .is_some_and(|request| enqueue(MainCommand::Flywheel(request))),
         Command::TuneDefaults => enqueue(MainCommand::TuneDefaults),
-        Command::RtTune => enqueue(MainCommand::RtTune(InlineBytes::from_prefix(payload))),
+        Command::RtTune => app_data.push_runtime_tune(shared, payload),
         Command::TuneTilt => enqueue(MainCommand::TuneTilt(InlineBytes::from_prefix(payload))),
-        Command::TuneOther => enqueue(MainCommand::TuneOther(InlineBytes::from_prefix(payload))),
+        Command::TuneOther => enqueue(match payload.first_chunk() {
+            Some(&full) => MainCommand::TuneOtherWithFlags(full),
+            None => MainCommand::TuneOther(InlineBytes::from_prefix(payload)),
+        }),
         Command::Booster => {
             if let Ok(bytes) = payload.try_into() {
                 enqueue(MainCommand::Booster(bytes))

@@ -668,16 +668,80 @@ mod tune_queue {
     }
 
     #[test]
-    fn all_sixteen_slots_can_accept_tunes_without_overwriting_each_other() {
+    fn full_tune_storage_rejects_only_large_tunes_and_recovers_after_drain() {
         let fw = FirmwareTest::new();
         let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
         let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
         main.step().unwrap();
-        for gain in 300..=316 {
-            tune(&pkg, gain);
+        for base in [300, 400, 500] {
+            tune(&pkg, base);
+            tune(&pkg, base + 1);
+            tune(&pkg, base + 2);
+            assert_eq!(pkg.shared().main_cmd_queue.len(), 2);
+            fill(&pkg, 14);
+            assert_eq!(pkg.shared().main_cmd_queue.len(), 16);
+            main.step().unwrap();
+            assert_eq!(gain(&pkg), base + 1);
         }
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+
+    #[test]
+    fn all_sixteen_short_runtime_tunes_fit_inline() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
         main.step().unwrap();
-        assert_eq!(gain(&pkg), 315);
+        for len in (12..=15).cycle().take(16) {
+            send(&pkg, Cmd::RtTune, &[0x46; 15][..len]);
+        }
+        assert!(pkg.shared().tune_payloads.is_empty());
+        assert_eq!(pkg.shared().main_cmd_queue.len(), 16);
+        main.step().unwrap();
+        assert_eq!(pkg.shared().main_cmd_queue.len(), 0);
+        assert_eq!(gain(&pkg), 210);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+
+    #[test]
+    fn custom_config_writes_do_not_need_a_free_command_or_tune_slot() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+        tune(&pkg, 345);
+        tune(&pkg, 456);
+        fill(&pkg, 14);
+        let mut incoming = default_float_out_boy_config_bytes();
+        incoming[incoming.len() - 1] = 0;
+        for kp in 301_i16..=306 {
+            incoming[4..6].copy_from_slice(&kp.to_be_bytes());
+            assert_eq!(pkg.set_custom_config(&incoming), Ok(()));
+            assert_eq!(pkg.get_custom_config(false), incoming);
+        }
+        assert_eq!(pkg.shared().main_cmd_queue.len(), 16);
+        assert_eq!(pkg.shared().tune_payloads.len(), 2);
+        main.step().unwrap();
+        // Main consumes the pending settings before the queued volatile changes.
+        assert_eq!(gain(&pkg), 456);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+
+    #[test]
+    fn rejecting_a_tune_on_a_full_command_ring_leaves_no_orphan_payload() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+        let before = gain(&pkg);
+        fill(&pkg, 16);
+        tune(&pkg, 345);
+        main.step().unwrap();
+        assert_eq!(gain(&pkg), before);
+        tune(&pkg, 456);
+        tune(&pkg, 567);
+        main.step().unwrap();
+        assert_eq!(gain(&pkg), 567);
         assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 }

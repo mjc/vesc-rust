@@ -761,6 +761,13 @@ pub struct FloatOutBoyShared {
         MainConsumerTag,
     >,
     pub(super) main_to_aux: vescpkg_rs::Seqlock<super::threads::AuxLedState, MainWriterTag>,
+    // Room for two large tunes on either side of a Save or Defaults command.
+    pub(super) tune_payloads: vescpkg_rs::SpscQueue<
+        vescpkg_rs::InlineBytes<{ super::callbacks::RT_TUNE_FULL_MAX_LEN }>,
+        2,
+        super::callbacks::MainCmdProdTag,
+        MainConsumerTag,
+    >,
     pub(super) main_cmd_queue: vescpkg_rs::SpscQueue<
         super::callbacks::MainCommand,
         16,
@@ -799,6 +806,7 @@ impl FloatOutBoyShared {
         let (alerts_history, _) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (main_to_aux, _) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (aux_events, aux_event_tx, main_rx) = vescpkg_rs::SpscQueue::init_in_place();
+        let (tune_payloads, _, _) = vescpkg_rs::SpscQueue::init_in_place();
         let (main_cmd_queue, main_cmd_tx, _) = vescpkg_rs::SpscQueue::init_in_place();
         let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::init_in_place();
         let (main_state, main_state_perm) = vescpkg_rs::OwnerCell::init_in_place_zeroed(
@@ -823,6 +831,7 @@ impl FloatOutBoyShared {
                 bms_sample: vescpkg_rs::ConfigMailbox::init_in_place_zeroed(),
                 aux_events: aux_events,
                 main_to_aux: main_to_aux,
+                tune_payloads: tune_payloads,
                 main_cmd_queue: main_cmd_queue,
                 recorder_queue: recorder_queue,
                 runtime_flags: vescpkg_rs::pin_init::zeroed(),

@@ -203,6 +203,11 @@ fn drain_main_cmd_queue(
             MainCommand::RtTune(bytes) => {
                 state.apply_tune_config(TuneCommand::Runtime, bytes.as_slice(), now);
             }
+            MainCommand::LongRtTune => {
+                if let Some(bytes) = shared.tune_payloads.pop(main_rx) {
+                    state.apply_tune_config(TuneCommand::Runtime, bytes.as_slice(), now);
+                }
+            }
             MainCommand::TuneDefaults => {
                 state.apply_tune_config(TuneCommand::Defaults, &[], now);
             }
@@ -211,6 +216,9 @@ fn drain_main_cmd_queue(
             }
             MainCommand::TuneOther(bytes) => {
                 state.apply_tune_config(TuneCommand::Other, bytes.as_slice(), now);
+            }
+            MainCommand::TuneOtherWithFlags(bytes) => {
+                state.apply_tune_config(TuneCommand::Other, &bytes, now);
             }
             MainCommand::Booster(bytes) => state.apply_booster_tune(bytes),
             MainCommand::ChargingState(reading) => {
