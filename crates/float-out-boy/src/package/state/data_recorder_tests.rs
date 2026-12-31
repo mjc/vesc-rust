@@ -54,6 +54,15 @@ fn request(
     payload: &[u8],
 ) -> (bool, Option<Vec<u8>>) {
     let firmware = FirmwareTest::new();
+    request_with_firmware(&firmware, shared, command, payload)
+}
+
+fn request_with_firmware(
+    firmware: &FirmwareTest,
+    shared: &FloatOutBoyShared,
+    command: Command,
+    payload: &[u8],
+) -> (bool, Option<Vec<u8>>) {
     let mut packet = vec![FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command.id()];
     packet.extend_from_slice(payload);
     let mut effects = FirmwareEffects::new_for_test();
@@ -565,10 +574,9 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         FloatOutBoyRunState::Running,
         FloatOutBoyMode::Normal,
     ));
-    let (shared, perms, app_perms, _tokens) =
+    let (shared, perms, _app_perms, _tokens) =
         FloatOutBoyShared::from_state_with_perms_for_test(state);
     let mut imu = FloatOutBoyImuRead::from_perms_for_test(perms);
-    let mut app_data = crate::package::FloatOutBoyAppData::from_perms_for_test(app_perms);
     let mut lock = NoSlowIo::new_for_test();
     // Recorder starts inactive: IMU sample must NOT enqueue anything.
     firmware.set_clock_ticks(10);
@@ -583,31 +591,10 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         shared.recorder_status.load(),
         super::data_recorder::RecorderStatus::Recording
     );
-    // Start recording via AppData command -> recorder_active flips on.
-    let mut effects = FirmwareEffects::new_for_test();
-    let mut buf = [0_u8; MAX_APP_DATA_PAYLOAD_LEN];
-    let mut reply = AppDataReply::new_for_test(&mut buf);
-    let start_pkt = [
-        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        Command::DataRecord.id(),
-        1,
-        1,
-        1,
-    ];
-    let telemetry = firmware.telemetry();
-    let mut now = || SystemInstant::from_ticks(15);
-    assert!(crate::package::callbacks::dispatch_app_data(
-        &mut app_data,
-        &shared,
-        &mut crate::package::callbacks::AppDataDispatch {
-            fw: *firmware.firmware(),
-            io: &mut effects,
-            telemetry: &telemetry,
-            now: &mut now,
-        },
-        &mut reply,
-        &start_pkt,
-    ));
+    // Keep every IMU sample and start recording through the app-data path.
+    for payload in [&[1, 4, 1], &[1, 1, 1]] {
+        assert!(request_with_firmware(&firmware, &shared, Command::DataRecord, payload).0);
+    }
     assert_eq!(
         shared.recorder_status.load(),
         super::RecorderStatus::Recording
@@ -621,35 +608,27 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         &mut lock,
     );
     assert_eq!(shared.recorder_queue.len(), 1);
-    // Sampling keeps the published recording state until a stop request.
+    // The main loop drains the first frame without stopping recording.
+    shared.try_drain_recorder_queue(&mut lock);
+    assert!(shared.recorder_queue.is_empty());
     assert_eq!(
         shared.recorder_status.load(),
         super::RecorderStatus::Recording
     );
-    // Requesting the header drains the remaining frame and stops recording.
-    let mut buf = [0_u8; MAX_APP_DATA_PAYLOAD_LEN];
-    let mut reply = AppDataReply::new_for_test(&mut buf);
-    let header_pkt = [
-        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        Command::DataRecord.id(),
-        2,
-        1,
-    ];
-    let mut now = || SystemInstant::from_ticks(25);
-    assert!(crate::package::callbacks::dispatch_app_data(
-        &mut app_data,
+
+    firmware.set_clock_ticks(30);
+    imu.read(
         &shared,
-        &mut crate::package::callbacks::AppDataDispatch {
-            fw: *firmware.firmware(),
-            io: &mut effects,
-            telemetry: &telemetry,
-            now: &mut now,
-        },
-        &mut reply,
-        &header_pkt,
-    ));
+        stationary_imu_sample(Angle::ZERO),
+        firmware.firmware(),
+        &mut lock,
+    );
+    assert_eq!(shared.recorder_queue.len(), 1);
+    // Requesting the header drains the remaining frame and stops recording.
+    let (handled, bytes) = request_with_firmware(&firmware, &shared, Command::DataRecord, &[2, 1]);
+    assert!(handled);
+    let bytes = bytes.expect("header reply");
     assert!(shared.recorder_queue.is_empty());
     assert_eq!(shared.recorder_status.load(), super::RecorderStatus::Idle);
-    let bytes = reply.staged_bytes().expect("header reply");
-    assert_eq!(&bytes[2..6], &1_u32.to_be_bytes());
+    assert_eq!(&bytes[2..6], &2_u32.to_be_bytes());
 }
