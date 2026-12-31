@@ -10,6 +10,10 @@ use core::sync::atomic::{
 use super::AtomicFlag;
 use crate::pin_init;
 
+/// Every attempt to read a stable seqlock snapshot overlapped a write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadContended;
+
 /// Safe field-atomic representation for values stored inside a [`Seqlock`].
 ///
 /// Every leaf field is stored in a real Rust atomic (`AtomicU8`, `AtomicU16`,
@@ -317,8 +321,9 @@ impl SeqlockCore {
     /// Attempt up to `MAX_READ_ATTEMPTS` consistent reads into `dst` when the
     /// observed even sequence differs from `known_seq`.
     ///
-    /// Returns `Some(seq)` only after `load(storage, dst)` completed during an
-    /// unchanged even sequence window with `seq != known_seq`.
+    /// Only `Ok(Some(seq))` proves that `load` initialized `dst` under a stable
+    /// even sequence. `Ok(None)` means the cursor is current. Exhausting the
+    /// retry budget leaves the caller unable to tell whether it is current.
     ///
     /// # Safety
     ///
@@ -332,22 +337,22 @@ impl SeqlockCore {
         storage: *const (),
         dst: *mut (),
         load: unsafe fn(*const (), *mut ()),
-    ) -> Option<u32> {
+    ) -> Result<Option<u32>, ReadContended> {
         for _ in 0..MAX_READ_ATTEMPTS {
             if let Some(seq1) = self.begin_read() {
                 if seq1 == known_seq {
-                    return None;
+                    return Ok(None);
                 }
                 // SAFETY: Caller guarantees `load(storage, dst)` is valid to
                 // invoke repeatedly with `storage` and `dst` live for this call.
                 unsafe { load(storage, dst) };
                 if self.commit_read(seq1) {
-                    return Some(seq1);
+                    return Ok(Some(seq1));
                 }
             }
             core::hint::spin_loop();
         }
-        None
+        Err(ReadContended)
     }
 }
 
@@ -569,10 +574,10 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         cursor: &mut SeqlockVersion<Tag>,
         f: impl FnOnce(&T) -> R,
     ) -> Option<R> {
-        self.read_with_if_seq_ne(cursor.0, |seq, value| {
-            cursor.0 = seq;
-            f(value)
-        })
+        let mut out = MaybeUninit::uninit();
+        let (seq, value) = self.read_snapshot(cursor.0, &mut out).ok().flatten()?;
+        cursor.0 = seq;
+        Some(f(value))
     }
 
     /// Read a changed snapshot into `dst`, retrying up to 8 times.
@@ -625,6 +630,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     pub fn read_into_uninit<'a>(&self, out: &'a mut MaybeUninit<T>) -> Option<&'a mut T> {
         // Only even sequences commit, so an odd cursor always requests a read.
         self.read_snapshot(SeqlockVersion::<Tag>::UNINITIALIZED.raw(), out)
+            .ok()?
             .map(|(_, value)| value)
     }
 
@@ -633,7 +639,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         &self,
         known_seq: u32,
         out: &'a mut MaybeUninit<T>,
-    ) -> Option<(u32, &'a mut T)> {
+    ) -> Result<Option<(u32, &'a mut T)>, ReadContended> {
         // SAFETY: `storage` is live and `out` is aligned and exclusively
         // borrowed for the entire retry loop. Both pointers match load_raw<T>.
         let seq = unsafe {
@@ -644,8 +650,10 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
                 load_raw::<T>,
             )
         }?;
-        // SAFETY: Success proves that load_raw initialized the whole slot.
-        Some((seq, unsafe { out.assume_init_mut() }))
+        Ok(seq.map(|seq| {
+            // SAFETY: Only a committed load_raw returns a sequence and initializes the slot.
+            (seq, unsafe { out.assume_init_mut() })
+        }))
     }
 
     /// Attempt a single wait-free read of the current snapshot.
@@ -691,20 +699,6 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     #[must_use]
     pub fn read_with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         Some(f(self.read_into_uninit(&mut MaybeUninit::uninit())?))
-    }
-
-    pub(super) fn read_if_seq_ne(&self, known_seq: u32) -> Option<(u32, T)> {
-        self.read_with_if_seq_ne(known_seq, |seq, value| (seq, *value))
-    }
-
-    pub(super) fn read_with_if_seq_ne<R>(
-        &self,
-        known_seq: u32,
-        f: impl FnOnce(u32, &T) -> R,
-    ) -> Option<R> {
-        let mut out = MaybeUninit::uninit();
-        let (seq, value) = self.read_snapshot(known_seq, &mut out)?;
-        Some(f(seq, value))
     }
 
     /// Read the stored value through exclusive mutable access without touching

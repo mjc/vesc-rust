@@ -192,27 +192,19 @@ fn drain_main_cmd_queue(
     io: &FirmwareEffects,
     now: SystemInstant,
     should_terminate: bool,
-) -> bool {
-    let mut wrote_flash = false;
+) -> Result<bool, vescpkg_rs::ReadContended> {
     // Snapshot the command count first so a racing Save cannot overtake its tune.
     // At most 16 edits can be outstanding, so the wrapping byte is unambiguous.
     let count = shared.main_cmd_queue.len();
     let mut scratch = core::mem::MaybeUninit::uninit();
-    let mut pending = shared.pending_tune.read_unapplied_into(&mut scratch);
-    if pending.is_none() && shared.pending_tune.has_unapplied_or_in_progress() {
-        return false;
-    }
-    for index in 0..=count {
-        if let Some((seq, words)) = pending
-            && words.with_bytes_le(|bytes| apply_pending_tune(state, bytes, *tune_order, now))
-        {
-            shared.pending_tune.mark_applied(seq);
-            pending = None;
-        }
-        if index == count {
-            break;
-        }
-        let Some(cmd) = shared.main_cmd_queue.pop(main_rx) else {
+    let mut tune = shared.pending_tune.snapshot_into(&mut scratch)?;
+    let mut wrote_flash = false;
+    let mut commands = (0..count).map_while(|_| shared.main_cmd_queue.pop(main_rx));
+    loop {
+        tune.apply_if(|words| {
+            words.with_bytes_le(|bytes| apply_pending_tune(state, bytes, *tune_order, now))
+        });
+        let Some(cmd) = commands.next() else {
             break;
         };
         if cmd.orders_tune() {
@@ -267,7 +259,7 @@ fn drain_main_cmd_queue(
             }
         }
     }
-    wrote_flash
+    Ok(wrote_flash)
 }
 
 pub(in crate::package) fn drain_main_inputs(
@@ -293,6 +285,7 @@ pub(in crate::package) fn drain_main_inputs(
         now,
         should_terminate,
     )
+    .unwrap_or(false)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]

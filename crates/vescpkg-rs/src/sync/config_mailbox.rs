@@ -4,7 +4,7 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::seqlock::{Seqlock, SeqlockField, SharedWriter, ZeroableSeqlockStorage};
+use super::seqlock::{ReadContended, Seqlock, SeqlockField, SharedWriter, ZeroableSeqlockStorage};
 use crate::pin_init;
 
 /// An allocation-free mailbox for staging configuration updates from shared
@@ -15,10 +15,27 @@ use crate::pin_init;
 /// generations (`0` initially, advancing by `2` on every write). Every read
 /// loads `applied_seq` with `Ordering::Acquire` before checking the seqlock
 /// sequence so a concurrent [`Self::mark_applied`] cannot cause a
-/// generation-inversion race, and idle polls return `None` without loading `T`.
+/// generation-inversion race. Idle polls skip loading `T`.
 pub struct ConfigMailbox<T: SeqlockField> {
     staged: Seqlock<T, SharedWriter>,
     applied_seq: AtomicU32,
+}
+
+/// A stable mailbox read. Only [`ConfigMailbox::snapshot_into`] can create it,
+/// so a contended read cannot be mistaken for an empty mailbox.
+pub struct MailboxSnapshot<'a, T: SeqlockField> {
+    mailbox: &'a ConfigMailbox<T>,
+    pending: Option<(u32, &'a T)>,
+}
+
+impl<T: SeqlockField> MailboxSnapshot<'_, T> {
+    /// Offer the pending value until `apply` accepts it. Acceptance retires
+    /// only this generation, even if another writer has already replaced it.
+    pub fn apply_if(&mut self, apply: impl FnOnce(&T) -> bool) {
+        if let Some((seq, _)) = self.pending.take_if(|(_, value)| apply(value)) {
+            self.mailbox.mark_applied(seq);
+        }
+    }
 }
 
 impl<T: SeqlockField> ConfigMailbox<T> {
@@ -57,8 +74,7 @@ impl<T: SeqlockField> ConfigMailbox<T> {
     /// `(false, ret)` (or leaves `slot == None`), nothing is written.
     pub fn stage_with<R>(&self, f: impl FnOnce(&mut Option<T>) -> (bool, R)) -> R {
         self.staged.with_shared_writer(|writer| {
-            let applied = self.applied_seq.load(Ordering::Acquire);
-            let mut slot = self.staged.read_if_seq_ne(applied).map(|(_, val)| val);
+            let mut slot = self.with_unapplied(|_, value| *value);
             let (commit, ret) = f(&mut slot);
             if commit && let Some(ref payload) = slot {
                 let _ = writer.write_ref_seq(payload);
@@ -84,22 +100,29 @@ impl<T: SeqlockField> ConfigMailbox<T> {
     #[cfg_attr(target_arch = "arm", inline(never))]
     #[must_use]
     pub fn read_unapplied(&self) -> Option<(u32, T)> {
-        let applied = self.applied_seq.load(Ordering::Acquire);
-        self.staged.read_if_seq_ne(applied)
+        self.with_unapplied(|seq, value| (seq, *value))
     }
 
-    /// Read a pending snapshot directly into caller-owned scratch space.
+    /// Borrow a stable mailbox snapshot in caller-owned scratch, including
+    /// when the applied generation is already current.
     ///
-    /// The returned reference borrows only the scratch, so staging a newer
-    /// value cannot change the snapshot. Returns `None` when no update is
-    /// pending or all attempts contended. Scratch contents are then unspecified.
+    /// # Errors
+    ///
+    /// Returns [`ReadContended`] if every read overlapped a write.
     #[inline]
-    #[must_use]
-    pub fn read_unapplied_into<'a>(&self, scratch: &'a mut MaybeUninit<T>) -> Option<(u32, &'a T)> {
+    pub fn snapshot_into<'a>(
+        &'a self,
+        scratch: &'a mut MaybeUninit<T>,
+    ) -> Result<MailboxSnapshot<'a, T>, ReadContended> {
         let applied = self.applied_seq.load(Ordering::Acquire);
-        self.staged
-            .read_snapshot(applied, scratch)
-            .map(|(seq, value)| (seq, &*value))
+        let pending = self
+            .staged
+            .read_snapshot(applied, scratch)?
+            .map(|(seq, value)| (seq, &*value));
+        Ok(MailboxSnapshot {
+            mailbox: self,
+            pending,
+        })
     }
 
     /// Inspect the currently unapplied `(seq, &payload)` by reference without
@@ -110,14 +133,20 @@ impl<T: SeqlockField> ConfigMailbox<T> {
     #[must_use]
     pub fn with_unapplied<R>(&self, f: impl FnOnce(u32, &T) -> R) -> Option<R> {
         let mut scratch = MaybeUninit::uninit();
-        let (seq, value) = self.read_unapplied_into(&mut scratch)?;
+        let (seq, value) = self.pending_into(&mut scratch)?;
         Some(f(seq, value))
+    }
+
+    // Keep the pending-only read independent of the callback type so ARM
+    // callers for the same payload can share the generated code.
+    fn pending_into<'a>(&'a self, scratch: &'a mut MaybeUninit<T>) -> Option<(u32, &'a T)> {
+        self.snapshot_into(scratch).ok()?.pending
     }
 
     /// Record `seq` as applied (`Ordering::Release`).
     ///
     /// Call only from the single consumer with a sequence number previously
-    /// returned by [`Self::read_unapplied`], [`Self::read_unapplied_into`] or [`Self::with_unapplied`].
+    /// returned by [`Self::read_unapplied`] or [`Self::with_unapplied`].
     pub fn mark_applied(&self, seq: u32) {
         self.applied_seq.store(seq, Ordering::Release);
     }
@@ -126,12 +155,6 @@ impl<T: SeqlockField> ConfigMailbox<T> {
     #[must_use]
     pub fn applied_sequence(&self) -> u32 {
         self.applied_seq.load(Ordering::Acquire)
-    }
-
-    /// Whether a publication is pending or currently being written.
-    #[must_use]
-    pub fn has_unapplied_or_in_progress(&self) -> bool {
-        self.staged.sequence() != self.applied_seq.load(Ordering::Acquire)
     }
 
     /// Simulate a writer interrupted during publication in tests.
@@ -153,13 +176,8 @@ mod tests {
 
         let mailbox = ConfigMailbox::new(42_u32);
         assert_eq!(mailbox.applied_sequence(), 0);
-        assert!(!mailbox.has_unapplied_or_in_progress());
         assert_eq!(mailbox.read_unapplied(), None);
         assert_eq!(mailbox.with_unapplied(|seq, &val| (seq, val)), None);
-        let seq = mailbox.stage(17);
-        assert!(mailbox.has_unapplied_or_in_progress());
-        mailbox.mark_applied(seq);
-        assert!(!mailbox.has_unapplied_or_in_progress());
     }
 
     #[test]
@@ -190,23 +208,35 @@ mod tests {
     }
 
     #[test]
+    fn empty_mailbox_produces_a_snapshot_but_contention_does_not() {
+        let mailbox = ConfigMailbox::new(0_u32);
+        let mut scratch = core::mem::MaybeUninit::uninit();
+        let mut empty = mailbox.snapshot_into(&mut scratch).expect("stable read");
+        empty.apply_if(|_| panic!("empty mailbox offered a value"));
+        mailbox.with_write_in_progress_for_test(|| {
+            assert!(matches!(
+                mailbox.snapshot_into(&mut scratch),
+                Err(super::ReadContended)
+            ));
+        });
+    }
+
+    #[test]
     fn borrowed_snapshot_survives_replacement_and_only_retires_its_own_sequence() {
         let mailbox = ConfigMailbox::new([0_u32; 24]);
         let mut scratch = core::mem::MaybeUninit::uninit();
-        assert!(mailbox.read_unapplied_into(&mut scratch).is_none());
-
         let first = mailbox.stage([1; 24]);
-        let (seq, snapshot) = mailbox.read_unapplied_into(&mut scratch).unwrap();
+        let mut snapshot = mailbox.snapshot_into(&mut scratch).expect("stable read");
         let next = mailbox.stage([2; 24]);
-        assert_eq!(seq, first);
-        assert_eq!(*snapshot, [1; 24]);
-        mailbox.mark_applied(seq);
-        assert_eq!(
-            mailbox.read_unapplied_into(&mut scratch),
-            Some((next, &[2; 24]))
-        );
-        mailbox.mark_applied(next);
-        assert!(mailbox.read_unapplied_into(&mut scratch).is_none());
+        snapshot.apply_if(|_| false);
+        assert_eq!(mailbox.applied_sequence(), 0);
+        snapshot.apply_if(|value| {
+            assert_eq!(*value, [1; 24]);
+            true
+        });
+        snapshot.apply_if(|_| panic!("snapshot was already retired"));
+        assert_eq!(mailbox.applied_sequence(), first);
+        assert_eq!(mailbox.read_unapplied(), Some((next, [2; 24])));
     }
 
     #[test]
