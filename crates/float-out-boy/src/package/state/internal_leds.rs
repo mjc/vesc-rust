@@ -406,25 +406,15 @@ impl FloatOutBoyPackageState {
         }
         match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
-                let hw_opt = self
-                    .config
-                    .led_hardware()
-                    .filter(|hw| hw.mode.uses_internal_leds());
-                self.internal_leds.replace_open = if let Some(hardware) =
-                    hw_opt.filter(|_| self.config.has_valid_led_effects())
-                {
-                    self.internal_leds.driver_uses_b6 |=
-                        hardware.pin == crate::leds::FloatOutBoyLedPin::B6;
-                    true
-                } else {
-                    false
-                };
+                // The active configuration has already passed the wire parser.
+                // Aux owns the full decode and driver setup.
+                self.internal_leds.replace_open =
+                    self.config.hardware_led_mode().uses_internal_leds();
+                self.internal_leds.driver_uses_b6 |= self.configured_for_b6();
                 self.main_to_aux_replace_seq = self.main_to_aux_replace_seq.wrapping_add(1);
             }
             PendingLedUpdate::EffectsDirty => {
-                if self.config.has_valid_led_effects() {
-                    self.main_to_aux_effects_seq = self.main_to_aux_effects_seq.wrapping_add(1);
-                }
+                self.main_to_aux_effects_seq = self.main_to_aux_effects_seq.wrapping_add(1);
             }
             PendingLedUpdate::None => {}
         }

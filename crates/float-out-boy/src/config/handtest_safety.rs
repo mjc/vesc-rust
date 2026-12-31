@@ -29,7 +29,7 @@ const HANDTEST_RAW_OVERRIDES: [(CustomConfigRawField<2>, i16); 14] = [
     (F::DELAY_ROLL_FIELD.raw_field(), 50),
 ];
 
-const HANDTEST_NATIVE_OVERRIDES: [(usize, f32); 14] = [
+const HANDTEST_NATIVE_OVERRIDES: [(super::FloatSlot, f32); 14] = [
     (F_KI, 0.0),
     (F_KP_BRAKE, 1.0),
     (F_KP2_BRAKE, 1.0),

@@ -32,7 +32,12 @@ struct ScaledSpec {
 macro_rules! scaled_specs {
     ($($kind:ident($field:expr, $idx:expr, $shift:expr, $mask:expr, $scale:expr, $offset:expr)),* $(,)?) => {
         [$(ScaledSpec {
-            slot: config_wire_slot($field),
+            slot: {
+                let slot = config_wire_slot($field);
+                assert!(!slot.is_byte_wide());
+                assert!(!slot.is_u16() || ($scale >= 0 && $offset >= 0));
+                slot
+            },
             idx: $idx,
             shift: $shift,
             mask: $mask,
@@ -192,17 +197,17 @@ enum FullResRule {
 
 impl FullResRule {
     const fn i16(slot: ConfigWireSlot, min: i16, max: i16) -> Self {
-        assert!(min <= max);
+        assert!(min <= max && !slot.is_u16() && !slot.is_byte_wide());
         Self::I16(slot, min, max)
     }
 
     const fn u16(slot: ConfigWireSlot, min: u16, max: u16) -> Self {
-        assert!(min <= max);
+        assert!(min <= max && slot.is_u16());
         Self::U16(slot, min, max)
     }
 
     const fn u8(slot: ConfigWireSlot, min: u8, max: u8) -> Self {
-        assert!(min <= max);
+        assert!(min <= max && slot.is_byte_wide());
         Self::U8(slot, min, max)
     }
 
