@@ -731,6 +731,15 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
 }
 
 impl<T: SeqlockField> Seqlock<T, SharedWriter> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn with_write_in_progress_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.with_shared_writer(|_| {
+            let odd = self.core.begin_publish();
+            let result = f();
+            self.core.end_publish(odd);
+            result
+        })
+    }
     /// Create a new shared-writer `Seqlock` initialized to `initial`.
     ///
     /// Writers publish updates via [`Self::write_shared`] or

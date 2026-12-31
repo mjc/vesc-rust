@@ -133,6 +133,12 @@ impl<T: SeqlockField> ConfigMailbox<T> {
     pub fn has_unapplied_or_in_progress(&self) -> bool {
         self.staged.sequence() != self.applied_seq.load(Ordering::Acquire)
     }
+
+    /// Simulate a writer interrupted during publication in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_write_in_progress_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.staged.with_write_in_progress_for_test(f)
+    }
 }
 
 #[cfg(test)]

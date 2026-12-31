@@ -691,6 +691,32 @@ mod tune_mailbox {
     }
 
     #[test]
+    fn save_waits_for_an_interrupted_tune_publication() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+        pkg.with_state_mut(|state| state.make_parked_for_test(SystemInstant::from_ticks(0)));
+        let writes_before = fw.eeprom_write_count();
+        tune(&pkg, 345);
+        send(&pkg, Cmd::CfgSave, &[]);
+        pkg.shared()
+            .pending_tune
+            .with_write_in_progress_for_test(|| {
+                main.step().unwrap();
+                assert_eq!(fw.eeprom_write_count(), writes_before);
+            });
+        tune(&pkg, 456);
+        main.step().unwrap();
+        let saved = fw
+            .with_effects(|effects| effects.eeprom().read_image::<320>())
+            .unwrap();
+        assert_eq!(&saved[4..6], &456_i16.to_be_bytes());
+        assert_eq!(gain(&pkg), 456);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+
+    #[test]
     fn running_tune_burst_defers_the_latest_save_snapshot_until_parked() {
         use crate::protocol::FloatOutBoyRunState;
         let fw = FirmwareTest::new();
