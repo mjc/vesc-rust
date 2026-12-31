@@ -43,10 +43,8 @@ impl ModifierDirection {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct DirectionalSlew {
     slew: FilteredSlew,
-    on_speed_up: AngularVelocity,
-    off_speed_up: AngularVelocity,
-    on_speed_down: AngularVelocity,
-    off_speed_down: AngularVelocity,
+    on_speed: AngularVelocity,
+    off_speed: AngularVelocity,
 }
 
 impl DirectionalSlew {
@@ -54,10 +52,8 @@ impl DirectionalSlew {
         vescpkg_rs::init_zeroed_in_place!(DirectionalSlew {
             zeroed {
                 slew: vescpkg_rs::pin_init::zeroed(),
-                on_speed_up: vescpkg_rs::pin_init::zeroed(),
-                off_speed_up: vescpkg_rs::pin_init::zeroed(),
-                on_speed_down: vescpkg_rs::pin_init::zeroed(),
-                off_speed_down: vescpkg_rs::pin_init::zeroed(),
+                on_speed: vescpkg_rs::pin_init::zeroed(),
+                off_speed: vescpkg_rs::pin_init::zeroed(),
             },
         })
     }
@@ -69,10 +65,8 @@ impl DirectionalSlew {
         off_speed: AngularVelocity,
         frequency: SampleRate,
     ) {
-        self.on_speed_up = on_speed;
-        self.off_speed_up = off_speed;
-        self.on_speed_down = on_speed;
-        self.off_speed_down = off_speed;
+        self.on_speed = on_speed;
+        self.off_speed = off_speed;
         self.slew.configure(config, frequency);
     }
 
@@ -81,31 +75,20 @@ impl DirectionalSlew {
         self.slew.reset();
     }
 
-    fn speed_limit(&self, direction: ModifierDirection, target: Angle) -> AngularVelocity {
+    fn speed_limit(&self, target: Angle) -> AngularVelocity {
         let value = self.slew.value();
-        let (on_speed, off_speed) = if value.is_negative() == direction.is_forward() {
-            (self.on_speed_down, self.off_speed_down)
-        } else {
-            (self.on_speed_up, self.off_speed_up)
-        };
         if value.as_degrees() * target.as_degrees() < 0.0 {
-            on_speed.max(off_speed)
+            self.on_speed.max(self.off_speed)
         } else if value.abs() > target.abs() {
-            off_speed
+            self.off_speed
         } else {
-            on_speed
+            self.on_speed
         }
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn update(
-        &mut self,
-        target: Angle,
-        direction: ModifierDirection,
-        multiplier: FilteredSlewMultiplier,
-        elapsed: VescSeconds,
-    ) {
-        let max_speed = self.speed_limit(direction, target);
+    fn update(&mut self, target: Angle, multiplier: FilteredSlewMultiplier, elapsed: VescSeconds) {
+        let max_speed = self.speed_limit(target);
         self.slew.update(target, max_speed, multiplier, elapsed);
     }
 
@@ -206,34 +189,42 @@ fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
         .min(max)
 }
 
+/// Compute Refloat's EMA alpha for a non-negative finite cutoff and strictly
+/// positive finite sample rate (guaranteed by `VescSeconds::as_sample_rate`).
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn ema_alpha_for_rate(cutoff_hz: f32, rate_hz: f32) -> f32 {
+    let omega = (core::f32::consts::TAU * cutoff_hz / rate_hz).min(0.5);
+    omega - 0.5 * omega * omega
+}
+
 fn nose_target(config: &FloatOutBoyConfig, erpm: Rpm) -> Angle {
     let abs_erpm = erpm.abs().as_revolutions_per_minute();
     let variable_max = config.tiltback_variable_max();
     let variable_rate = config.tiltback_variable().value() / 1_000.0 * variable_max.signum();
-    let variable_max_erpm = if variable_rate == 0.0 {
+    let mut target = if variable_rate == 0.0 {
         0.0
     } else {
-        (variable_max.as_degrees() / variable_rate).abs()
+        let variable_max_erpm = (variable_max.as_degrees() / variable_rate).abs();
+        let variable_erpm = clamp_f32(
+            abs_erpm
+                - config
+                    .tiltback_variable_erpm()
+                    .rpm()
+                    .as_revolutions_per_minute(),
+            0.0,
+            variable_max_erpm,
+        );
+        variable_rate * variable_erpm
     };
-    let variable_erpm = clamp_f32(
-        abs_erpm
-            - config
-                .tiltback_variable_erpm()
-                .rpm()
-                .as_revolutions_per_minute(),
-        0.0,
-        variable_max_erpm,
-    );
-    let mut target = variable_rate * variable_erpm * erpm.signum();
     if abs_erpm
         > config
             .tiltback_constant_erpm()
             .rpm()
             .as_revolutions_per_minute()
     {
-        target += config.tiltback_constant().as_degrees() * erpm.signum();
+        target += config.tiltback_constant().as_degrees();
     }
-    Angle::from_degrees(target)
+    Angle::from_degrees(target * erpm.signum())
 }
 
 fn torque_target(config: FloatOutBoyBalanceView<'_>, torque: MotorTorque, braking: bool) -> Angle {
@@ -258,12 +249,17 @@ fn atr_expected_acceleration(torque: MotorTorque, erpm: Rpm, configured_ratio: P
     let compatibility_constant = REFLOAT_COMPAT_TORQUE_CONSTANT.as_newton_meters_per_amp();
     let torque_offset = 8.0 * compatibility_constant;
     let factor = configured_ratio.value() * compatibility_constant;
-    if abs_torque < 15.0 {
-        (torque - erpm.signum() * torque_offset) / factor
+    let is_linear = abs_torque < 15.0;
+    let base_torque = if is_linear {
+        torque
     } else {
-        let sign = torque.signum();
-        (sign * 15.0 - erpm.signum() * torque_offset) / factor
-            + sign * (abs_torque - 15.0) / (factor * 1.3)
+        torque.signum() * 15.0
+    };
+    let expected = (base_torque - erpm.signum() * torque_offset) / factor;
+    if is_linear {
+        expected
+    } else {
+        expected + torque.signum() * (abs_torque - 15.0) / (factor * 1.3)
     }
 }
 
@@ -505,10 +501,11 @@ impl RideModifierState {
     fn update_nose(&mut self, config: &FloatOutBoyConfig, erpm: Rpm, elapsed: VescSeconds) {
         // C map: constant/variable nose target and rate limit mirror
         // `third_party/float-out-boy/src/main.c:746-758` and configuration at `:165-173`.
+        // `elapsed` is already validated positive and finite by `as_sample_rate`.
         self.nose = vesc_units::numeric::slew_toward(
             self.nose,
             nose_target(config, erpm),
-            vesc_units::numeric::angle_step(config.nose_angling_speed(), elapsed),
+            config.nose_angling_speed() * elapsed,
         );
     }
 
@@ -516,7 +513,7 @@ impl RideModifierState {
         &mut self,
         config: crate::config::FloatOutBoyBalanceView<'_>,
         input: &RideModifierInput,
-        direction: ModifierDirection,
+        _direction: ModifierDirection,
         elapsed: VescSeconds,
     ) {
         self.torque.update(
@@ -525,7 +522,6 @@ impl RideModifierState {
                 input.filtered_torque,
                 input.motor_current.is_negative(),
             ),
-            direction,
             FilteredSlewMultiplier::ONE,
             elapsed,
         );
@@ -542,32 +538,34 @@ impl RideModifierState {
         let forward = direction.is_forward();
         let braking = input.motor_current.is_negative();
         let abs_erpm = input.motor_erpm.abs().as_revolutions_per_minute();
-        let cutoff_hertz = if abs_erpm > 2_000.0 {
-            1.0
-        } else if abs_erpm > 1_000.0 {
-            6.0
-        } else if abs_erpm > 250.0 {
-            10.0
-        } else {
-            0.0
-        };
-        let accept =
-            vesc_units::numeric::ema_alpha(Frequency::from_hertz(cutoff_hertz), update_rate);
-        self.atr.accel_diff = if accept == 0.0 {
-            0.0
-        } else {
-            let ratio = if braking {
-                config.atr_amps_decel_ratio()
+        let rate_hz = update_rate.as_hertz();
+        self.atr.accel_diff = if abs_erpm > 250.0 {
+            let cutoff_hertz = if abs_erpm > 2_000.0 {
+                1.0
+            } else if abs_erpm > 1_000.0 {
+                6.0
             } else {
-                config.atr_amps_accel_ratio()
+                10.0
             };
-            let expected =
-                atr_expected_acceleration(input.filtered_torque, input.motor_erpm, ratio);
-            // The motor tracker reports ERPM/s. ATR gains are calibrated in ERPM per 720 Hz step.
-            let measured =
-                (input.acceleration.as_rpm_per_second() / LOOP_HERTZ_COMPAT).clamp(-5.0, 5.0);
-            let new_diff = expected - measured;
-            self.atr.accel_diff * (1.0 - accept) + new_diff * accept
+            let accept = ema_alpha_for_rate(cutoff_hertz, rate_hz);
+            if accept == 0.0 {
+                0.0
+            } else {
+                let ratio = if braking {
+                    config.atr_amps_decel_ratio()
+                } else {
+                    config.atr_amps_accel_ratio()
+                };
+                let expected =
+                    atr_expected_acceleration(input.filtered_torque, input.motor_erpm, ratio);
+                // The motor tracker reports ERPM/s. ATR gains are calibrated in ERPM per 720 Hz step.
+                let measured =
+                    (input.acceleration.as_rpm_per_second() / LOOP_HERTZ_COMPAT).clamp(-5.0, 5.0);
+                let new_diff = expected - measured;
+                self.atr.accel_diff * (1.0 - accept) + new_diff * accept
+            }
+        } else {
+            0.0
         };
         let mut strength = if forward == (self.atr.accel_diff > 0.0) {
             config.atr_strength_up().value()
@@ -576,11 +574,7 @@ impl RideModifierState {
         };
         if abs_erpm > 3_000.0 && !braking {
             let configured = config.atr_speed_boost().value();
-            let divisor = if configured.abs() > 0.4 {
-                (configured.abs() - 0.4) * 5_000.0 + 3_000.0
-            } else {
-                3_000.0
-            };
+            let divisor = (configured.abs() - 0.4).max(0.0) * 5_000.0 + 3_000.0;
             self.atr.speed_boost = ((abs_erpm - 3_000.0) / divisor).min(1.0) * configured;
             strength += strength * self.atr.speed_boost;
         } else {
@@ -599,8 +593,7 @@ impl RideModifierState {
         };
         let limit = config.atr_angle_limit().as_degrees().abs();
         let target = Angle::from_degrees(clamp_f32(target, -limit, limit));
-        let transition_alpha =
-            vesc_units::numeric::ema_alpha(Frequency::from_hertz(6.0), update_rate);
+        let transition_alpha = ema_alpha_for_rate(6.0, rate_hz);
         self.atr.transition_target = self.atr.transition_target.lerp(target, transition_alpha);
         self.atr.transition_boost = atr_transition_multiplier(
             self.atr.angle.value(),
@@ -609,14 +602,14 @@ impl RideModifierState {
         );
         self.atr
             .angle
-            .update(target, direction, self.atr.transition_boost, elapsed);
+            .update(target, self.atr.transition_boost, elapsed);
     }
 
     fn update_brake(
         &mut self,
         config: crate::config::FloatOutBoyBalanceView<'_>,
         input: &RideModifierInput,
-        direction: ModifierDirection,
+        _direction: ModifierDirection,
         elapsed: VescSeconds,
     ) {
         let strength = config.brake_tilt_strength().value();
@@ -645,7 +638,7 @@ impl RideModifierState {
             }
         }
         self.brake
-            .update(target, direction, FilteredSlewMultiplier::ONE, elapsed);
+            .update(target, FilteredSlewMultiplier::ONE, elapsed);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
