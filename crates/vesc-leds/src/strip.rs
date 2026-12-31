@@ -1,7 +1,7 @@
 //! Progressive hardware traits for WS2812 strips.
 //!
 //! - **[`LedStrip`]** is the universal base implemented by every driver
-//!   (Cortex-M0 bitbang, STM32 DWT bitbang, STM32 DMA, and host mocks).
+//!   (HK32F030M bitbang, STM32F4 DMA, and host mocks).
 //! - **[`PixelSink`]** and **[`PixelSource`]** let buffered drivers (like STM32
 //!   DMA) stream patterns and chained heterogeneous strips directly into DMA
 //!   pulses with zero intermediate pixel buffers.

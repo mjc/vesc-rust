@@ -47,6 +47,12 @@
     )
 )]
 
+/// HK32F030M timed GPIO output at 32 MHz with two flash wait states.
+#[cfg(any(
+    test,
+    all(feature = "hk32f030m", target_arch = "arm", target_os = "none")
+))]
+pub mod hk32f030m;
 pub mod pattern;
 pub mod pixel;
 pub mod strip;

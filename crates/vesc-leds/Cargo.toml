@@ -13,3 +13,9 @@ vesc-math = { path = "../vesc-math", default-features = false }
 
 [dev-dependencies]
 proptest.workspace = true
+
+[features]
+hk32f030m = ["dep:cortex-m"]
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+cortex-m = { version = "0.7.10", optional = true, default-features = false, features = ["inline-asm"] }

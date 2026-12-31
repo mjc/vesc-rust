@@ -1293,6 +1293,8 @@ fn run_thumbv6m_check(root: &Path) -> Result<(), String> {
         "--target",
         THUMBV6M_TARGET,
         "--no-default-features",
+        "--features",
+        "vesc-leds/hk32f030m",
     ];
     for package in THUMBV6M_PORTABLE_PACKAGES {
         check_args.push("-p");
