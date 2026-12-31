@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cargo_metadata::{MetadataCommand, PackageId};
 
+mod thumb;
 mod vesc;
 
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
@@ -1410,11 +1411,6 @@ fn run_thumb_dispatch_smoke(root: &Path) -> Result<(), String> {
     })?
     .ok_or_else(|| "failed to locate vescpkg_rs_sys LLVM bitcode output".to_owned())?;
 
-    let manifest = find_first_matching(&release_dir.join("build"), &|path| {
-        path.file_name().and_then(|name| name.to_str()) == Some("c_vesc_if.rs")
-    })?
-    .ok_or_else(|| "failed to locate generated c_vesc_if.rs".to_owned())?;
-
     let llvm_dir = resolve_sysroot_llvm_dir(root)?;
     let object = temp.path().join("vescpkg-rs-sys.o");
     command_status(
@@ -1425,18 +1421,8 @@ fn run_thumb_dispatch_smoke(root: &Path) -> Result<(), String> {
             .arg("-o")
             .arg(&object),
     )?;
-    let disassembly = command_stdout(
-        Command::new(llvm_dir.join("llvm-objdump"))
-            .args([
-                "-d",
-                "--no-show-raw-insn",
-                "--no-leading-addr",
-                "--demangle",
-            ])
-            .arg(&object),
-    )?;
-    let manifest_text = read_text(&manifest)?;
-    verify_thumb_dispatch(&manifest_text, &disassembly)
+    let bytes = fs::read(&object).map_err(|e| format!("read {}: {e}", object.display()))?;
+    verify_thumb_dispatch(&bytes)
 }
 
 fn resolve_sysroot_llvm_dir(root: &Path) -> Result<PathBuf, String> {
@@ -1467,155 +1453,56 @@ fn resolve_sysroot_llvm_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(llvm_dir)
 }
 
-#[derive(Clone, Copy)]
-enum DispatchRule {
-    SlotLoadOnly,
-    LoadThenBx,
-    LoadThenCbz,
-    LoadCbzThenBlx,
-}
+fn verify_thumb_dispatch(bytes: &[u8]) -> Result<(), String> {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    use thumb::DispatchRule::*;
+    use vescpkg_rs_sys::VescIfAbi as Abi;
 
-fn verify_thumb_dispatch(manifest: &str, disassembly: &str) -> Result<(), String> {
-    for (symbol, rule) in [
-        ("sleep_us", DispatchRule::LoadThenBx),
-        ("can_transmit_sid", DispatchRule::SlotLoadOnly),
-        ("can_get_status_msg_id", DispatchRule::LoadThenCbz),
-        ("printf", DispatchRule::SlotLoadOnly),
-        ("f_i", DispatchRule::SlotLoadOnly),
-        ("system_time_ticks", DispatchRule::LoadCbzThenBlx),
-        ("thread_set_priority", DispatchRule::SlotLoadOnly),
+    let elf = object::read::elf::ElfFile32::<object::LittleEndian>::parse(bytes)
+        .map_err(|e| format!("invalid Thumb ELF: {e}"))?;
+    if elf.architecture() != object::Architecture::Arm {
+        return Err("expected a 32-bit ARM object".into());
+    }
+    for (slot, rule) in [
+        (Abi::SLEEP_US, LoadThenBx),
+        (Abi::CAN_TRANSMIT_SID, SlotLoadOnly),
+        (Abi::CAN_GET_STATUS_MSG_ID, LoadThenCbz),
+        (Abi::PRINTF, SlotLoadOnly),
+        (Abi::F_I, SlotLoadOnly),
+        (Abi::SYSTEM_TIME_TICKS, LoadCbzThenBlx),
+        (Abi::THREAD_SET_PRIORITY, SlotLoadOnly),
     ] {
-        let slot = manifest_slot_index(manifest, symbol)?;
-        let expected_offset = format!("#0x{:x}", slot * 4);
-        let lines = function_lines(disassembly, symbol)?;
-        verify_function_sequence(lines, &expected_offset, rule).map_err(|reason| {
-            format!("`{symbol}` {reason} (slot {slot}, offset {expected_offset})")
-        })?;
+        let name = format!("vescpkg_rs_sys::raw::{}", slot.name());
+        let mut matches = elf.symbols().filter(|sym| {
+            sym.kind() == object::SymbolKind::Text
+                && sym.is_definition()
+                && sym
+                    .name()
+                    .is_ok_and(|raw| format!("{:#}", rustc_demangle::demangle(raw)) == name)
+        });
+        let symbol = matches
+            .next()
+            .ok_or_else(|| format!("missing function {name}"))?;
+        if matches.next().is_some() {
+            return Err(format!("ambiguous function {name}"));
+        }
+        // The low bit of a Thumb function symbol encodes instruction set state.
+        if symbol.address() & 1 == 0 {
+            return Err(format!("{name} is not Thumb code"));
+        }
+        let address = symbol.address() & !1;
+        let section = symbol
+            .section_index()
+            .ok_or_else(|| format!("missing section for {name}"))?;
+        let code = elf
+            .section_by_index(section)
+            .and_then(|section| section.data_range(address, symbol.size()))
+            .map_err(|e| format!("read {name}: {e}"))?
+            .ok_or_else(|| format!("{name} exceeds its section"))?;
+        thumb::verify(code, address, slot, rule)
+            .map_err(|e| format!("{name} (slot {:#x}): {e}", slot.vesc32_byte_offset()))?;
     }
     Ok(())
-}
-
-fn verify_function_sequence<'a>(
-    lines: impl Iterator<Item = &'a str>,
-    expected_offset: &str,
-    rule: DispatchRule,
-) -> Result<(), &'static str> {
-    // LLVM can choose any scratch register. Follow the first matching load,
-    // skipping only instructions that cannot overwrite its destination.
-    let mut instructions = lines
-        .filter_map(parse_instruction)
-        .filter(|(op, _)| !matches!(*op, "push" | "nop"));
-    let reg = instructions
-        .find_map(|(op, operands)| {
-            let (dest, offset) = parse_slot_load(op, operands)?;
-            (offset == expected_offset).then_some(dest)
-        })
-        .ok_or("missing expected `ldr.w` slot load")?;
-
-    match rule {
-        DispatchRule::SlotLoadOnly => Ok(()),
-        DispatchRule::LoadThenBx => (instructions.next() == Some(("bx", reg)))
-            .then_some(())
-            .ok_or("missing `bx` to loaded slot register"),
-        DispatchRule::LoadThenCbz | DispatchRule::LoadCbzThenBlx => {
-            if !matches!(instructions.next(), Some(("cbz", args)) if is_cbz_on(args, reg)) {
-                return Err("missing `cbz` null check on loaded slot register");
-            }
-            if matches!(rule, DispatchRule::LoadCbzThenBlx)
-                && instructions.next() != Some(("blx", reg))
-            {
-                return Err("missing `blx` to null-checked slot register");
-            }
-            Ok(())
-        }
-    }
-}
-
-fn parse_instruction(line: &str) -> Option<(&str, &str)> {
-    let code = line.split(['@', ';']).next()?.trim();
-    let (mnemonic, operands) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
-    if mnemonic.is_empty() || mnemonic.starts_with('.') || mnemonic.ends_with(':') {
-        return None;
-    }
-    Some((mnemonic, operands.trim()))
-}
-
-fn is_gp_reg(token: &str) -> bool {
-    matches!(
-        token,
-        "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8" | "r9" | "r10" | "r11" | "r12"
-    )
-}
-
-fn parse_slot_load<'a>(mnemonic: &str, operands: &'a str) -> Option<(&'a str, &'a str)> {
-    if mnemonic != "ldr.w" {
-        return None;
-    }
-    let (dest, addr) = operands.split_once(',')?;
-    let dest = dest.trim();
-    let inner = addr.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let (base, offset) = inner.split_once(',')?;
-    let offset = offset.trim();
-    (is_gp_reg(dest) && is_gp_reg(base.trim()) && !offset.contains(',')).then_some((dest, offset))
-}
-
-fn is_cbz_on(operands: &str, reg: &str) -> bool {
-    operands
-        .split_once(',')
-        .is_some_and(|(lhs, target)| lhs.trim() == reg && !target.trim().is_empty())
-}
-
-fn manifest_slot_index(manifest: &str, slot_name: &str) -> Result<usize, String> {
-    let prefix = format!("crate::VescIfSlot::with_header_line(\"{slot_name}\",");
-    for line in manifest.lines() {
-        let Some((_, after)) = line.split_once(&prefix) else {
-            continue;
-        };
-        let digits: String = after
-            .trim_start()
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if digits.is_empty() {
-            return Err(format!(
-                "invalid byte offset for `{slot_name}` ({line}): missing digits"
-            ));
-        }
-        let byte_offset = digits
-            .parse::<usize>()
-            .map_err(|error| format!("invalid byte offset for `{slot_name}` ({line}): {error}"))?;
-        if byte_offset % 4 != 0 {
-            return Err(format!(
-                "unaligned byte offset `{byte_offset}` for `{slot_name}`"
-            ));
-        }
-        return Ok(byte_offset / 4);
-    }
-    Err(format!(
-        "failed to resolve slot `{slot_name}` in generated c_vesc_if.rs"
-    ))
-}
-
-fn function_lines<'a>(
-    disassembly: &'a str,
-    symbol: &str,
-) -> Result<impl Iterator<Item = &'a str>, String> {
-    let target = format!("<vescpkg_rs_sys::raw::{symbol}>:");
-    let mut lines = disassembly.lines();
-    if !lines.any(|line| line.trim() == target) {
-        return Err(format!(
-            "missing `{symbol}` disassembly block in thumb-dispatch-smoke"
-        ));
-    }
-    if lines.clone().any(|line| line.trim() == target) {
-        return Err(format!(
-            "ambiguous `{symbol}` disassembly blocks in thumb-dispatch-smoke"
-        ));
-    }
-    Ok(lines.take_while(|line| {
-        let line = line.trim();
-        !(line.is_empty() || line.starts_with('<') && line.ends_with(">:"))
-    }))
 }
 
 fn cargo_status(root: &Path, args: &[&str]) -> Result<(), String> {
@@ -1764,148 +1651,13 @@ impl Drop for TempDir {
 mod tests {
     use super::{
         DeployTarget, SimpleTask, Task, build_deploy_args, contains_sys_crate_reference,
-        function_lines, has_forbid_or_deny_unsafe, manifest_slot_index, parse_args, repo_root,
-        run_safe_example_check, verify_thumb_dispatch,
+        has_forbid_or_deny_unsafe, parse_args, repo_root, run_safe_example_check,
+        verify_thumb_dispatch,
     };
 
     #[test]
-    fn manifest_slot_index_parses_generated_all_slots_entry() {
-        let manifest = "\
-pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 2] = [
-    crate::VescIfSlot::with_header_line(\"other\", 396, 100),
-    crate::VescIfSlot::with_header_line(\"sleep_us\", 48, 105),
-];
-";
-        assert_eq!(manifest_slot_index(manifest, "sleep_us").expect("slot"), 12);
-        assert!(manifest_slot_index(manifest, "missing").is_err());
-    }
-
-    #[test]
-    fn function_lines_extracts_exact_demangled_block_only() {
-        let asm = "\
-<vescpkg_rs_sys::raw::my_sleep_us>:
-\tldr.w\tr2, [r1, #0x30]
-\tbx\tr2
-
-<vescpkg_rs_sys::raw::sleep_us>:
-\tldr.w\tr2, [r1, #0x30]
-\tbx\tr2
-<vescpkg_rs_sys::raw::can_get_status_msg_id>:
-\tcbz\tr1, 0x10
-";
-        let lines: Vec<_> = function_lines(asm, "sleep_us")
-            .expect("sleep block")
-            .collect();
-        assert_eq!(lines, vec!["\tldr.w\tr2, [r1, #0x30]", "\tbx\tr2"]);
-
-        for bad in [
-            "<sleep_us>:\n\tldr.w\tr2, [r1, #0x30]\n\tbx\tr2\n",
-            "  @ <vescpkg_rs_sys::raw::sleep_us>:\n\tldr.w\tr2, [r1, #0x30]\n",
-            "<vescpkg_rs_sys::raw::sleep_us>:\n\tldr.w\tr2, [r1, #0x30]\n\n<vescpkg_rs_sys::raw::sleep_us>:\n\tbx\tr2\n",
-        ] {
-            assert!(function_lines(bad, "sleep_us").is_err(), "accepted {bad:?}");
-        }
-    }
-
-    #[test]
-    fn thumb_dispatch_smoke_validator_enforces_offsets_and_sequences() {
-        let manifest = "\
-pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
-    crate::VescIfSlot::with_header_line(\"sleep_us\", 168, 10),
-    crate::VescIfSlot::with_header_line(\"can_transmit_sid\", 248, 11),
-    crate::VescIfSlot::with_header_line(\"can_get_status_msg_id\", 304, 12),
-    crate::VescIfSlot::with_header_line(\"printf\", 180, 13),
-    crate::VescIfSlot::with_header_line(\"f_i\", 916, 14),
-    crate::VescIfSlot::with_header_line(\"system_time_ticks\", 952, 15),
-    crate::VescIfSlot::with_header_line(\"thread_set_priority\", 1004, 16),
-];
-";
-        let asm = "\
-<vescpkg_rs_sys::raw::sleep_us>:
-\tldr\tr1, [pc, #0x4] @ 0x4b8c <vescpkg_rs_sys::raw::sleep_us+0x8>
-\tldr.w\tr2, [r1, #0xa8]
-\tbx\tr2
-    4b8c: 00 f8 00 10  \t.word\t0x1000f800
-
-<vescpkg_rs_sys::raw::can_transmit_sid>:
-\tldr.w\tr0, [r1, #0xf8]
-
-<vescpkg_rs_sys::raw::can_get_status_msg_id>:
-\tldr.w\tr2, [r0, #0x130]
-\tcbz\tr2, 0x4300 <vescpkg_rs_sys::raw::can_get_status_msg_id+0x18> @ imm = #0xa
-
-<vescpkg_rs_sys::raw::printf>:
-\tldr.w\tr1, [r2, #0xb4]
-
-<vescpkg_rs_sys::raw::f_i>:
-\tldr.w\tr2, [r3, #0x394]
-
-<vescpkg_rs_sys::raw::system_time_ticks>:
-\tldr.w\tr0, [r1, #0x3b8]
-\tcbz\tr0, 0x40a8 <vescpkg_rs_sys::raw::system_time_ticks+0x10> @ imm = #0x6
-\tpush\t{r7, lr}
-\tblx\tr0
-
-<vescpkg_rs_sys::raw::thread_set_priority>:
-\tldr.w\tr4, [r1, #0x3ec]
-";
-        verify_thumb_dispatch(manifest, asm).expect("valid demangled thumb dispatch");
-
-        let other_reg = asm
-            .replace("ldr.w\tr2, [r1, #0xa8]", "ldr.w\tr1, [r0, #0xa8]")
-            .replace("bx\tr2", "bx\tr1");
-        assert_ne!(other_reg, asm);
-        verify_thumb_dispatch(manifest, &other_reg).expect("another scratch register");
-        for (case, needle, replacement) in [
-            ("mismatched bx reg", "bx\tr2", "bx\tr1"),
-            ("wrong slot offset", "#0xa8", "#0xa4"),
-            ("offset prefix collision", "#0xa8", "#0xa80"),
-            (
-                "commented load",
-                "ldr.w\tr2, [r1, #0xa8]",
-                "nop @ ldr.w r2, [r1, #0xa8]",
-            ),
-            ("commented branch", "bx\tr2", "nop @ bx r2"),
-            (
-                "sp base",
-                "ldr.w\tr2, [r1, #0xa8]",
-                "ldr.w\tr2, [sp, #0xa8]",
-            ),
-            (
-                "writeback",
-                "ldr.w\tr2, [r1, #0xa8]",
-                "ldr.w\tr2, [r1, #0xa8]!",
-            ),
-            ("clobbered reg", "bx\tr2", "mov\tr2, r0\n\tbx\tr2"),
-            (
-                "wrong-slot reload",
-                "bx\tr2",
-                "ldr.w\tr2, [r1, #0x4]\n\tbx\tr2",
-            ),
-            ("cbz before bx", "bx\tr2", "cbz\tr2, 0x10\n\tbx\tr2"),
-            (
-                "bx before load",
-                "\tldr.w\tr2, [r1, #0xa8]\n\tbx\tr2",
-                "\tbx\tr2\n\tldr.w\tr2, [r1, #0xa8]",
-            ),
-            ("wrong symbol", "raw::sleep_us", "raw::my_sleep_us"),
-            ("wrong ticks cbz reg", "cbz\tr0, 0x40a8", "cbz\tr1, 0x40a8"),
-            ("wrong ticks blx reg", "blx\tr0", "blx\tr2"),
-            (
-                "clobber between cbz and blx",
-                "push\t{r7, lr}",
-                "mov\tr0, r2",
-            ),
-            ("wrong status cbz reg", "cbz\tr2, 0x4300", "cbz\tr0, 0x4300"),
-            ("wrong trailing slot offset", "#0x3ec", "#0x3f0"),
-        ] {
-            let mutated = asm.replace(needle, replacement);
-            assert_ne!(mutated, asm, "test case `{case}` did not mutate input");
-            assert!(
-                verify_thumb_dispatch(manifest, &mutated).is_err(),
-                "expected rejection for `{case}`"
-            );
-        }
+    fn thumb_dispatch_rejects_text_in_place_of_an_object() {
+        assert!(verify_thumb_dispatch(b"<vescpkg_rs_sys::raw::sleep_us>:\n bx r1").is_err());
     }
 
     #[test]

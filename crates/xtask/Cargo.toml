@@ -7,6 +7,11 @@ publish = false
 
 [dependencies]
 cargo_metadata.workspace = true
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "unaligned"] }
+rustc-demangle = "0.1"
+vescpkg-rs-sys = { path = "../vescpkg-rs-sys" }
+yaxpeax-arch = { version = "0.3", default-features = false }
+yaxpeax-arm = { version = "0.5", default-features = false }
 
 # Intentionally diverges from `[workspace.lints]` until existing
 # `clippy::pedantic` warnings are cleared; keep shared Rust lints aligned.
