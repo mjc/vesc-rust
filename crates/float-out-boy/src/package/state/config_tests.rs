@@ -75,17 +75,6 @@ impl FloatOutBoyPackageState {
         self.config.to_image()
     }
 
-    pub(in crate::package) fn take_ready_config_persistence(
-        &mut self,
-        now: SystemInstant,
-    ) -> Option<FloatOutBoyConfigImage> {
-        self.prove_parked_for_config(now, false)?;
-        self.parked_persistence
-            .take_ready_save()
-            .copied()
-            .map(FloatOutBoyConfigImage::from_raw_bytes)
-    }
-
     pub(in crate::package) fn commit_custom_config(
         &mut self,
         config: &FloatOutBoyConfig,

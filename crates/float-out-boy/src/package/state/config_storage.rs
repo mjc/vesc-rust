@@ -62,6 +62,22 @@ enum SaveState {
     RetryAfterRide,
 }
 
+/// A queued image and permission to write it, consumed together.
+struct ParkedSave<'a> {
+    image: &'a [u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    proof: ParkedConfigProof,
+}
+
+impl ParkedSave<'_> {
+    fn write(self, io: &FirmwareEffects, migrate_imu: bool) -> bool {
+        let stored = store_persisted_config(io, self.image, self.proof);
+        if migrate_imu {
+            migrate_legacy_firmware_imu_settings(io);
+        }
+        stored
+    }
+}
+
 /// Main owns this buffer through each synchronous EEPROM write. Only a new
 /// save request replaces the bytes, so volatile edits cannot change a retry.
 #[derive(Debug)]
@@ -96,6 +112,19 @@ impl ParkedConfigPersistence {
         self.state = SaveState::Ready;
     }
 
+    fn prepare_lock_save(
+        &mut self,
+        config: &FloatOutBoyConfig,
+        proof: ParkedConfigProof,
+    ) -> ParkedSave<'_> {
+        config.encode_into_bytes(&mut self.save);
+        self.state = SaveState::Empty;
+        ParkedSave {
+            image: &self.save,
+            proof,
+        }
+    }
+
     pub(super) fn supersede(&mut self) {
         self.state = SaveState::Empty;
     }
@@ -118,16 +147,9 @@ impl ParkedConfigPersistence {
             .or_else(|| self.restore.take().map(RestoreKind::from))
     }
 
+    #[cfg(test)]
     pub(super) fn save_ready(&self) -> bool {
         self.state == SaveState::Ready
-    }
-
-    pub(super) fn take_ready_save(&mut self) -> Option<&[u8; FLOAT_OUT_BOY_CONFIG_LEN]> {
-        if !self.save_ready() {
-            return None;
-        }
-        self.state = SaveState::Empty;
-        Some(&self.save)
     }
 }
 
@@ -404,6 +426,34 @@ impl FloatOutBoyPackageState {
         }
     }
 
+    fn take_parked_save(
+        &mut self,
+        now: SystemInstant,
+        should_terminate: bool,
+    ) -> Option<ParkedSave<'_>> {
+        // Idle ticks skip the parking checks. A failed gate leaves the image queued.
+        let SaveState::Ready = self.parked_persistence.state else {
+            return None;
+        };
+        let proof = self.prove_parked_for_config(now, should_terminate)?;
+        self.parked_persistence.state = SaveState::Empty;
+        Some(ParkedSave {
+            image: &self.parked_persistence.save,
+            proof,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::package) fn take_ready_config_persistence(
+        &mut self,
+        now: SystemInstant,
+    ) -> Option<crate::config::FloatOutBoyConfigImage> {
+        let save = self.take_parked_save(now, false)?;
+        Some(crate::config::FloatOutBoyConfigImage::from_raw_bytes(
+            *save.image,
+        ))
+    }
+
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn flush_parked_config_persistence(
         &mut self,
@@ -412,29 +462,10 @@ impl FloatOutBoyPackageState {
         migrate_imu: bool,
         should_terminate: bool,
     ) -> ConfigPersistenceOutcome {
-        if !self.parked_persistence.save_ready() {
-            return ConfigPersistenceOutcome::Idle;
-        }
-        let Some(proof) = self.prove_parked_for_config(now, should_terminate) else {
+        let Some(save) = self.take_parked_save(now, should_terminate) else {
             return ConfigPersistenceOutcome::Idle;
         };
-        self.write_queued_config(io, proof, now, migrate_imu)
-    }
-
-    fn write_queued_config(
-        &mut self,
-        io: &FirmwareEffects,
-        proof: ParkedConfigProof,
-        now: SystemInstant,
-        migrate_imu: bool,
-    ) -> ConfigPersistenceOutcome {
-        let Some(image) = self.parked_persistence.take_ready_save() else {
-            return ConfigPersistenceOutcome::Idle;
-        };
-        let stored = store_persisted_config(io, image, proof);
-        if migrate_imu {
-            migrate_legacy_firmware_imu_settings(io);
-        }
+        let stored = save.write(io, migrate_imu);
         self.finish_parked_config_persistence(stored, now);
         ConfigPersistenceOutcome::Attempted
     }
@@ -508,10 +539,14 @@ impl FloatOutBoyPackageState {
             return ConfigPersistenceOutcome::Idle;
         }
         if let Some(proof) = lock_proof {
-            self.request_active_config_persistence();
-            let attempted = self.write_queued_config(io, proof, now, true);
+            // A lock writes the just-restored image using the pre-restore parking proof.
+            let save = self
+                .parked_persistence
+                .prepare_lock_save(&self.config, proof);
+            let stored = save.write(io, true);
+            self.finish_parked_config_persistence(stored, now);
             self.alert_after_configure();
-            attempted
+            ConfigPersistenceOutcome::Attempted
         } else {
             ConfigPersistenceOutcome::Idle
         }
