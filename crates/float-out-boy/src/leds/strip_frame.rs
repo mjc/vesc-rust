@@ -19,13 +19,10 @@ pub(super) const Q8_ONE: u16 = 256;
 /// NaN -> 0). Dyadic fractions (`0.0`, `0.25`, `0.5`, `0.75`, `1.0`) are exact.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn ratio_f32_to_q8(value: f32) -> u16 {
-    if value.is_nan() || value <= 0.0 {
-        0
-    } else {
-        let raw = crate::protocol::saturating_trunc_f32_to_u32(value.min(1.0) * 256.0 + 0.5);
-        let [b0, b1, ..] = raw.to_le_bytes();
-        u16::from_le_bytes([b0, b1])
-    }
+    // The saturating conversion maps negative values and NaN to zero.
+    let raw = crate::protocol::saturating_trunc_f32_to_u32(value * 256.0 + 0.5);
+    let [lo, hi, ..] = raw.min(u32::from(Q8_ONE)).to_le_bytes();
+    u16::from_le_bytes([lo, hi])
 }
 
 #[inline]
@@ -398,6 +395,9 @@ impl FloatOutBoyLedStripFrame {
         brightness_q8: u16,
         time: f32,
     ) {
+        if self.count == 0 {
+            return;
+        }
         let time = time * bar.speed();
         let primary = color_pixel(bar.primary_color);
         let secondary = color_pixel(bar.secondary_color);
@@ -406,22 +406,19 @@ impl FloatOutBoyLedStripFrame {
                 return self.render_felony(primary, secondary, brightness_q8, time);
             }
             FloatOutBoyLedAnimationMode::RainbowCycle => {
-                let step = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 10.0)
+                let step = crate::protocol::saturating_trunc_f32_to_u32(time * 10.0)
                     .rem_const::<10>()
                     .to_le_bytes()[0];
                 refloat_hue_to_pixel(step.wrapping_mul(25))
             }
             FloatOutBoyLedAnimationMode::RainbowFade => {
-                let hue = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 256.0)
-                    .to_le_bytes()[0];
+                let hue =
+                    crate::protocol::saturating_trunc_f32_to_u32(time * 256.0).to_le_bytes()[0];
                 refloat_hue_to_pixel(hue)
             }
             FloatOutBoyLedAnimationMode::RainbowRoll => {
-                if self.count == 0 {
-                    return;
-                }
-                let offset = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 256.0)
-                    .to_le_bytes()[0];
+                let offset =
+                    crate::protocol::saturating_trunc_f32_to_u32(time * 256.0).to_le_bytes()[0];
                 let count = u32::from(self.count);
                 for index in 0..self.count {
                     let delta = u32::from(index)
@@ -450,7 +447,7 @@ impl FloatOutBoyLedStripFrame {
                 blend_colors_q8(secondary, primary, smooth_wave_q8(time))
             }
             FloatOutBoyLedAnimationMode::Strobe => {
-                if crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0)) & 1 != 0 {
+                if crate::protocol::saturating_trunc_f32_to_u32(time) & 1 != 0 {
                     secondary
                 } else {
                     primary
@@ -606,7 +603,7 @@ impl FloatOutBoyLedStripFrame {
         }
         let len_q8 = u32::from(self.count) << 8;
         let progress = u32::from(smooth_wave_q8(time));
-        let time_q8 = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 256.0);
+        let time_q8 = crate::protocol::saturating_trunc_f32_to_u32(time * 256.0);
         let (length_q8, fade_q8) = if disabled {
             let fade = if time_q8 < 512 {
                 let [b0, b1, ..] = (time_q8 >> 1).to_le_bytes();
@@ -691,8 +688,13 @@ impl FloatOutBoyLedStripFrame {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn render_target_q8(&mut self, target: LedPixel, brightness: u16, blend: u16) {
-        for pixel in self.pixels_mut() {
-            *pixel = blend_pixel_q8(*pixel, target, brightness, blend);
+        let pixels = self.pixels_mut();
+        if blend == Q8_ONE {
+            pixels.fill(blend_pixel_q8(0, target, brightness, Q8_ONE));
+        } else {
+            for pixel in pixels {
+                *pixel = blend_pixel_q8(*pixel, target, brightness, blend);
+            }
         }
     }
 }

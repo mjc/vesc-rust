@@ -300,7 +300,7 @@ impl FloatOutBoyLedRenderer {
 
         let upright_changed = self.board_is_upright != was_upright;
         let fade_q8 = self.on_off_fade.to_q8();
-        let status_brightness = self.update_brightness_and_epochs(
+        self.update_brightness_and_epochs(
             config,
             &input,
             prev_run_state,
@@ -309,8 +309,10 @@ impl FloatOutBoyLedRenderer {
             current_time,
         );
         if input.run_state == crate::FloatOutBoyRunState::Disabled {
-            self.status
-                .render_disabled_q8(mul_q8(status_brightness.to_q8(), fade_q8), current_time);
+            self.status.render_disabled_q8(
+                mul_q8(self.status_brightness.to_q8(), fade_q8),
+                current_time,
+            );
             self.front
                 .render_disabled_q8(mul_q8(self.front_brightness.to_q8(), fade_q8), current_time);
             self.rear
@@ -347,7 +349,9 @@ impl FloatOutBoyLedRenderer {
             current_time,
             fade_q8,
         );
-        self.render_status_strip(config, battery, utilization, current_time, fade_q8, true);
+        if config.lifted.status_on_front && !self.status_on_front_blend.is_zero() {
+            self.render_status_strip(config, battery, utilization, current_time, fade_q8, true);
+        }
         true
     }
 
@@ -362,9 +366,6 @@ impl FloatOutBoyLedRenderer {
         on_front: bool,
     ) {
         if on_front {
-            if !config.lifted.status_on_front || self.status_on_front_blend.is_zero() {
-                return;
-            }
             let front_idle =
                 config.lifted.lights_off && current_time - self.status_on_front_idle_time > 3.0;
             self.status_on_front_idle_blend
@@ -485,41 +486,29 @@ impl FloatOutBoyLedRenderer {
 
         let headlights_should =
             running && input.mode != crate::FloatOutBoyMode::Flywheel && config.headlights_on;
-        let was_transitioning = self.headlights_time.is_some();
-
         if let Some(transition_time) = self.headlights_time {
-            let direction = if headlights_should { 1.0 } else { -1.0 };
             let elapsed = current_time - transition_time;
-            let next_split = advance_split(self.headlights_split, direction * elapsed);
-            if next_split >= 1.0 || (!headlights_should && next_split <= -1.0) {
+            self.headlights_split = advance_split(
+                self.headlights_split,
+                if headlights_should { elapsed } else { -elapsed },
+            );
+            if self.headlights_split >= 1.0 || (!headlights_should && self.headlights_split <= -1.0)
+            {
                 self.headlights_on = headlights_should;
                 self.headlights_time = None;
-                self.headlights_split = next_split;
                 self.split_distance = distance;
             } else {
-                self.headlights_split = next_split;
                 self.headlights_time = Some(current_time);
             }
-        } else if !self.headlights_on && headlights_should {
-            if running {
-                if self.direction_split > 0.0 {
-                    self.direction_split = 1.0;
-                    self.direction_forward = true;
-                } else {
-                    self.direction_split = -1.0;
-                    self.direction_forward = false;
-                }
+        } else if self.headlights_on != headlights_should {
+            if headlights_should {
+                self.direction_forward = self.direction_split > 0.0;
+                self.direction_split = if self.direction_forward { 1.0 } else { -1.0 };
             }
-            self.headlights_on = true;
+            self.headlights_on = headlights_should;
             self.headlights_time = Some(current_time);
             self.headlights_split = -1.0;
-        } else if self.headlights_on && !headlights_should {
-            self.headlights_on = false;
-            self.headlights_time = Some(current_time);
-            self.headlights_split = -1.0;
-        }
-
-        if running && !was_transitioning && self.headlights_time.is_none() {
+        } else if running {
             let distance_change = match input.travel_direction {
                 FloatOutBoyLedTravelDirection::Normal => distance - self.split_distance,
                 FloatOutBoyLedTravelDirection::Reversed => self.split_distance - distance,
@@ -600,7 +589,7 @@ impl FloatOutBoyLedRenderer {
         prev_on_off_fade: FadeUnit,
         was_upright: bool,
         current_time: f32,
-    ) -> FadeUnit {
+    ) {
         let was_startup = prev_run_state == crate::FloatOutBoyRunState::Startup;
         let upright = self.board_is_upright;
         if (config.on && prev_on_off_fade.is_zero()) || was_startup {
@@ -656,7 +645,6 @@ impl FloatOutBoyLedRenderer {
             .slew_toward(rear_target, FadeUnit::LED_STEP);
         self.status_on_front_blend
             .slew_toward(FadeUnit::from_bool(status_on_front), FadeUnit::LED_STEP);
-        self.status_brightness
     }
 
     fn ensure_cipher_maps(&mut self, seed: u32) {
