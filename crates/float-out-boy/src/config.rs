@@ -1380,95 +1380,31 @@ fn decode_region(
     }
 }
 
-struct WordPacker<'a> {
-    words: &'a mut [u32],
-    word_idx: usize,
-    buf: [u8; 4],
-    byte_idx: usize,
-}
-
-impl<'a> WordPacker<'a> {
-    fn new(words: &'a mut [u32]) -> Self {
-        Self {
-            words,
-            word_idx: 0,
-            buf: [0; 4],
-            byte_idx: 0,
-        }
-    }
-
-    fn push(&mut self, byte: u8) {
-        if let Some(slot) = self.buf.get_mut(self.byte_idx) {
-            *slot = byte;
-        }
-        self.byte_idx = self.byte_idx.wrapping_add(1);
-        if self.byte_idx == 4 {
-            if let Some(word) = self.words.get_mut(self.word_idx) {
-                *word = u32::from_le_bytes(self.buf);
-            }
-            self.word_idx = self.word_idx.wrapping_add(1);
-            self.buf = [0; 4];
-            self.byte_idx = 0;
-        }
-    }
-
-    fn push_slice(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.push(byte);
-        }
-    }
-
-    fn finish(self) {
-        if self.byte_idx != 0
-            && let Some(word) = self.words.get_mut(self.word_idx)
-        {
-            *word = u32::from_le_bytes(self.buf);
-        }
-    }
-}
-
-fn encode_region_words(
+fn encode_region(
     schema: &[WireField],
-    floats: &[f32],
-    bytes: &[u8],
-    out: &mut WordPacker<'_>,
-    fi: &mut usize,
-    bi: &mut usize,
+    floats: &mut core::slice::Iter<'_, f32>,
+    bytes: &mut core::slice::Iter<'_, u8>,
+    out: &mut core::slice::IterMut<'_, u8>,
 ) {
     for &field in schema {
-        let scale = POW10.get(field.pow10_index()).copied().unwrap_or(1.0);
-        match field {
-            WireField::RawByte => {
-                out.push(bytes.get(*bi).copied().unwrap_or(0));
-                *bi = bi.wrapping_add(1);
-            }
-            WireField::U8Float => {
-                let value = floats.get(*fi).copied().unwrap_or(0.0);
-                out.push(vesc_protocol::buffer::saturating_round_f32_to_u8(value));
-                *fi = fi.wrapping_add(1);
-            }
-            WireField::U16Div1 | WireField::U16Div1000 => {
-                let value = floats.get(*fi).copied().unwrap_or(0.0);
-                out.push_slice(
-                    &vesc_protocol::buffer::saturating_round_f32_to_u16(value * scale)
-                        .to_be_bytes(),
-                );
-                *fi = fi.wrapping_add(1);
-            }
-            WireField::I16Div1
-            | WireField::I16Div10
-            | WireField::I16Div100
-            | WireField::I16Div1000
-            | WireField::I16Div10000
-            | WireField::I16Div100000 => {
-                let value = floats.get(*fi).copied().unwrap_or(0.0);
-                out.push_slice(
-                    &vesc_protocol::buffer::saturating_round_f32_to_i16(value * scale)
-                        .to_be_bytes(),
-                );
-                *fi = fi.wrapping_add(1);
-            }
+        let Some(first) = out.next() else { return };
+        if let WireField::RawByte = field {
+            *first = bytes.next().copied().unwrap_or(0);
+            continue;
         }
+        let value = floats.next().copied().unwrap_or(0.0);
+        if let WireField::U8Float = field {
+            *first = vesc_protocol::buffer::saturating_round_f32_to_u8(value);
+            continue;
+        }
+        let Some(second) = out.next() else { return };
+        let scaled = value * POW10.get(field.pow10_index()).copied().unwrap_or(1.0);
+        [*first, *second] = match field {
+            WireField::U16Div1 | WireField::U16Div1000 => {
+                vesc_protocol::buffer::saturating_round_f32_to_u16(scaled).to_be_bytes()
+            }
+            _ => vesc_protocol::buffer::saturating_round_f32_to_i16(scaled).to_be_bytes(),
+        };
     }
 }
 
@@ -1644,36 +1580,16 @@ impl FloatOutBoyConfig {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(crate) fn encode_into_words(&self, out: &mut [u32; crate::package::CONFIG_SEQLOCK_WORDS]) {
-        let mut packer = WordPacker::new(out);
-        packer.push_slice(&FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES);
-        let mut fi = 0_usize;
-        let mut bi = 0_usize;
-        encode_region_words(
-            &HEAD_SCHEMA,
-            &self.floats,
-            &self.bytes,
-            &mut packer,
-            &mut fi,
-            &mut bi,
-        );
-        packer.push_slice(&self.led_bytes);
-        encode_region_words(
-            &TAIL_SCHEMA,
-            &self.floats,
-            &self.bytes,
-            &mut packer,
-            &mut fi,
-            &mut bi,
-        );
-        packer.finish();
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn encode_into_bytes(&self, out: &mut [u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
-        let mut words = [0_u32; crate::package::CONFIG_SEQLOCK_WORDS];
-        self.encode_into_words(&mut words);
-        crate::package::unpack_config_bytes_le(&words, out);
+        let mut floats = self.floats.iter();
+        let mut bytes = self.bytes.iter();
+        let (signature, rest) = out.split_at_mut(SIGNATURE_LEN);
+        let (head, rest) = rest.split_at_mut(HEAD_WIRE_LEN);
+        let (leds, tail) = rest.split_at_mut(LED_BYTES_LEN);
+        signature.copy_from_slice(&FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES);
+        encode_region(&HEAD_SCHEMA, &mut floats, &mut bytes, &mut head.iter_mut());
+        leds.copy_from_slice(&self.led_bytes);
+        encode_region(&TAIL_SCHEMA, &mut floats, &mut bytes, &mut tail.iter_mut());
     }
 
     #[cfg(test)]
@@ -3445,12 +3361,12 @@ mod native_config_tests {
         let mut encoded = [0_u8; 2];
 
         let encode_one = |schema: &[WireField], floats: &[f32], bytes: &[u8], out: &mut [u8]| {
-            let mut words = [0_u32; 1];
-            let mut packer = WordPacker::new(&mut words);
-            let (mut fi, mut bi) = (0, 0);
-            encode_region_words(schema, floats, bytes, &mut packer, &mut fi, &mut bi);
-            packer.finish();
-            crate::package::unpack_config_bytes_le(&words, out);
+            encode_region(
+                schema,
+                &mut floats.iter(),
+                &mut bytes.iter(),
+                &mut out.iter_mut(),
+            );
         };
 
         for field in [

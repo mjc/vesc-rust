@@ -76,7 +76,13 @@ impl<const WORDS: usize> PackedWords<WORDS> {
     /// Unpack these words into `dst`, zero-filling beyond the stored words.
     #[inline]
     pub fn unpack_into(&self, dst: &mut [u8]) {
-        unpack_bytes_le(&self.0, dst);
+        self.with_bytes_le(|bytes| {
+            let (out, tail) = dst.split_at_mut(dst.len().min(bytes.len()));
+            for (target, &byte) in out.iter_mut().zip(bytes) {
+                *target = byte;
+            }
+            tail.fill(0);
+        });
     }
 
     /// Inspect all little-endian bytes, including any trailing padding.
@@ -93,6 +99,27 @@ impl<const WORDS: usize> PackedWords<WORDS> {
         #[cfg(target_endian = "big")]
         let bytes = &self.0.map(u32::to_le_bytes);
         f(bytes.as_flattened())
+    }
+
+    /// Edit the little-endian bytes of this private snapshot, including padding.
+    #[inline]
+    pub fn with_bytes_le_mut<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: Each u32 has four initialized bytes, no padding and
+            // accepts every bit pattern. The byte view has weaker alignment
+            // and exclusively borrows this non-atomic array for the call.
+            let bytes =
+                unsafe { &mut *core::ptr::from_mut(&mut self.0).cast::<[[u8; 4]; WORDS]>() };
+            f(bytes.as_flattened_mut())
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let mut bytes = self.0.map(u32::to_le_bytes);
+            let result = f(bytes.as_flattened_mut());
+            self.0 = bytes.map(u32::from_le_bytes);
+            result
+        }
     }
 
     /// Borrow the packed word array.
@@ -182,6 +209,16 @@ mod tests {
         let input = [0x11, 0x22, 0x33, 0x44, 0x55];
         let short = PackedWords::<1>::from_bytes_le(&input);
         short.with_bytes_le(|bytes| assert_eq!(bytes, &input[..4]));
+    }
+
+    #[test]
+    fn byte_edits_cross_word_boundaries_and_preserve_neighbors() {
+        let mut words = PackedWords([0x0123_4567, 0x89ab_cdef]);
+        words.with_bytes_le_mut(|bytes| bytes[3..5].copy_from_slice(&[0xaa, 0xbb]));
+        assert_eq!(words.as_words(), &[0xaa23_4567, 0x89ab_cdbb]);
+        let mut dst = [0xff; 9];
+        words.unpack_into(&mut dst);
+        assert_eq!(dst, [0x67, 0x45, 0x23, 0xaa, 0xbb, 0xcd, 0xab, 0x89, 0]);
     }
 
     #[test]

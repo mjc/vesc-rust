@@ -3,7 +3,6 @@ use super::state::validate_custom_config_candidate;
 use crate::config::{
     FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_XML, FLOAT_OUT_BOY_DEFAULT_CONFIG,
 };
-pub(crate) use vescpkg_rs::unpack_bytes_le;
 use vescpkg_rs::{ConfigXml, PackedWords};
 
 // Wire offsets pinned by `FloatOutBoyMetadataSchema` (`disabled` = 249, `is_default` = 281).
@@ -56,23 +55,17 @@ fn validate_pending_config_bytes(bytes: &[u8], mode: crate::protocol::FloatOutBo
     validate_custom_config_candidate(bytes, mode).is_some()
 }
 
-fn clear_packed_byte(words: &mut [u32], offset: usize) {
-    if let Some(word) = words.get_mut(offset / 4) {
-        let mut bytes = word.to_le_bytes();
-        if let Some(slot) = bytes.get_mut(offset % 4) {
-            *slot = 0;
-        }
-        *word = u32::from_le_bytes(bytes);
-    }
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn stage_validated_config(shared: &FloatOutBoyShared, bytes: &[u8], is_running: bool) {
     let mut words = PackedWords::from_bytes_le(bytes);
-    if is_running {
-        clear_packed_byte(words.as_words_mut(), METADATA_DISABLED_OFFSET);
-    }
-    clear_packed_byte(words.as_words_mut(), METADATA_IS_DEFAULT_OFFSET);
+    words.with_bytes_le_mut(|bytes| {
+        if is_running && let Some(disabled) = bytes.get_mut(METADATA_DISABLED_OFFSET) {
+            *disabled = 0;
+        }
+        if let Some(is_default) = bytes.get_mut(METADATA_IS_DEFAULT_OFFSET) {
+            *is_default = 0;
+        }
+    });
     let _ = shared.pending_config.stage_ref(&words);
 }
 

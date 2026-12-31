@@ -950,7 +950,11 @@ impl FloatOutBoyShared {
     ) {
         let mut words =
             vescpkg_rs::PackedWords::<{ super::custom_config::CONFIG_SEQLOCK_WORDS }>::ZERO;
-        state.config.encode_into_words(words.as_words_mut());
+        words.with_bytes_le_mut(|bytes| {
+            if let Some(image) = bytes.first_chunk_mut::<FLOAT_OUT_BOY_CONFIG_LEN>() {
+                state.config.encode_into_bytes(image);
+            }
+        });
         self.active_config.write_ref(perm, &words);
         if let Some(seq) = state.pending_config_ack.take() {
             self.pending_config.mark_applied(seq);
