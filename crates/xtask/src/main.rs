@@ -1504,8 +1504,12 @@ fn verify_thumb_dispatch(bytes: &[u8]) -> Result<(), String> {
             .and_then(|section| section.data_range(address, symbol.size()))
             .map_err(|e| format!("read {name}: {e}"))?
             .ok_or_else(|| format!("{name} exceeds its section"))?;
-        thumb::verify(code, address, slot, rule)
-            .map_err(|e| format!("{name} (slot {:#x}): {e}", slot.vesc32_byte_offset()))?;
+        thumb::verify(code, address, slot, rule).map_err(|e| {
+            format!(
+                "{name} at {address:#x} (slot {:#x}): {e}, bytes {code:02x?}",
+                slot.vesc32_byte_offset()
+            )
+        })?;
     }
     Ok(())
 }
