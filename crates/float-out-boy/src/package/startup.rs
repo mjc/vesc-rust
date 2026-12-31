@@ -82,14 +82,12 @@ pub fn seed_float_out_boy_startup(
 ) {
     let shared = ctx.shared();
     if seed_startup_config_from_eeprom(shared, main_seed, ctx.effects()) {
-        // Validate and publish after `seed_startup_config_from_eeprom` returns so
-        // its 282 B EEPROM buffer does not overlap with validation or snapshot packing.
-        // `main_to_aux` is published by `FloatOutBoyMainWorker::start` before waking `Aux`.
+        // Validate after the EEPROM scratch buffer has left the stack. Thread
+        // setup publishes this state along with motor config and orientation.
         let _ = shared
             .main_state
             .with_mut(&mut main_seed.main_state, |state| {
                 state.finalize_startup_config();
-                shared.publish_snapshots(state, &mut main_seed.tx, None, true);
             });
     }
     let buffer = ctx.take_data_recorder_buffer();

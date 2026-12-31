@@ -911,7 +911,8 @@ impl FloatOutBoyShared {
         self.publish_ride_telemetry(state, &mut tx.tx);
         if force_all || state.active_config_dirty {
             self.publish_active_config(state, &mut tx.tx);
-        } else if let Some(seq) = state.pending_config_ack.take() {
+        }
+        if let Some(seq) = state.pending_config_ack.take() {
             self.pending_config.mark_applied(seq);
         }
         if force_all || state.alerts_dirty {
@@ -983,9 +984,6 @@ impl FloatOutBoyShared {
             }
         });
         self.active_config.write_ref(perm, &words);
-        if let Some(seq) = state.pending_config_ack.take() {
-            self.pending_config.mark_applied(seq);
-        }
         state.active_config_dirty = false;
     }
 
