@@ -274,7 +274,7 @@ impl FloatOutBoyLedRenderer {
     pub(crate) fn update(
         &mut self,
         config: &FloatOutBoyLedsConfig,
-        input: Option<FloatOutBoyLedUpdate>,
+        input: Option<&FloatOutBoyLedUpdate>,
         now: VescSeconds,
     ) -> bool {
         let Some(input) = input else {
@@ -295,13 +295,13 @@ impl FloatOutBoyLedRenderer {
         let prev_direction_forward = self.direction_forward;
         let prev_direction_split = self.direction_split;
 
-        self.update_dynamics(config, &input, current_time);
+        self.update_dynamics(config, input, current_time);
 
         let upright_changed = self.board_is_upright != was_upright;
         let fade_q8 = self.on_off_fade.to_q8();
         self.update_brightness_and_epochs(
             config,
-            &input,
+            input,
             prev_run_state,
             prev_on_off_fade,
             was_upright,
@@ -319,8 +319,7 @@ impl FloatOutBoyLedRenderer {
             return true;
         }
 
-        let utilization =
-            self.update_status_dynamics(config, &input, upright_changed, current_time);
+        let utilization = self.update_status_dynamics(config, input, upright_changed, current_time);
         let battery = if input.battery_level > 0.0 {
             input.battery_level.min(1.0)
         } else {

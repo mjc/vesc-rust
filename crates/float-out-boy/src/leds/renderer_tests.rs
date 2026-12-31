@@ -820,7 +820,7 @@ fn front_rear_renderer_composes_headlight_and_direction_transitions() {
     for tick in 1..=10 {
         renderer.update(
             &config,
-            Some(input(crate::FloatOutBoyRunState::Ready, 0.0)),
+            Some(&input(crate::FloatOutBoyRunState::Ready, 0.0)),
             secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -829,13 +829,13 @@ fn front_rear_renderer_composes_headlight_and_direction_transitions() {
 
     renderer.update(
         &config,
-        Some(input(crate::FloatOutBoyRunState::Running, 0.0)),
+        Some(&input(crate::FloatOutBoyRunState::Running, 0.0)),
         secs(11.0 / 30.0),
     );
     for tick in 12..=42 {
         renderer.update(
             &config,
-            Some(input(crate::FloatOutBoyRunState::Running, 0.0)),
+            Some(&input(crate::FloatOutBoyRunState::Running, 0.0)),
             secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -844,7 +844,7 @@ fn front_rear_renderer_composes_headlight_and_direction_transitions() {
 
     renderer.update(
         &config,
-        Some(input(crate::FloatOutBoyRunState::Running, -1.0)),
+        Some(&input(crate::FloatOutBoyRunState::Running, -1.0)),
         secs(43.0 / 30.0),
     );
     assert_eq!(first(renderer.front_frame()), [0xff, 0, 0, 0]);
@@ -854,23 +854,23 @@ fn front_rear_renderer_composes_headlight_and_direction_transitions() {
     for tick in 1..=10 {
         cancelled.update(
             &config,
-            Some(input(crate::FloatOutBoyRunState::Ready, 0.0)),
+            Some(&input(crate::FloatOutBoyRunState::Ready, 0.0)),
             secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     cancelled.update(
         &config,
-        Some(input(crate::FloatOutBoyRunState::Running, 0.0)),
+        Some(&input(crate::FloatOutBoyRunState::Running, 0.0)),
         secs(11.0 / 30.0),
     );
     cancelled.update(
         &config,
-        Some(input(crate::FloatOutBoyRunState::Running, 0.0)),
+        Some(&input(crate::FloatOutBoyRunState::Running, 0.0)),
         secs(12.0 / 30.0),
     );
     cancelled.update(
         &config,
-        Some(input(crate::FloatOutBoyRunState::Ready, 0.0)),
+        Some(&input(crate::FloatOutBoyRunState::Ready, 0.0)),
         secs(13.0 / 30.0),
     );
     assert_eq!(first(cancelled.front_frame()), [0, 0, 0xff, 0]);
@@ -900,10 +900,14 @@ fn cipher_map_is_cached_across_transition_frames_and_cleared_on_completion() {
     let mut renderer = renderer_with_strip_count(config, 0, 6, 4);
     assert_eq!(renderer.cipher_seed, None);
 
-    renderer.update(&config, input(crate::FloatOutBoyRunState::Ready), secs(7.0));
     renderer.update(
         &config,
-        input(crate::FloatOutBoyRunState::Running),
+        input(crate::FloatOutBoyRunState::Ready).as_ref(),
+        secs(7.0),
+    );
+    renderer.update(
+        &config,
+        input(crate::FloatOutBoyRunState::Running).as_ref(),
         secs(7.1),
     );
     assert_eq!(renderer.cipher_seed, Some(7));
@@ -914,7 +918,7 @@ fn cipher_map_is_cached_across_transition_frames_and_cleared_on_completion() {
 
     renderer.update(
         &config,
-        input(crate::FloatOutBoyRunState::Running),
+        input(crate::FloatOutBoyRunState::Running).as_ref(),
         secs(7.4),
     );
     assert_eq!(renderer.cipher_seed, Some(7));
@@ -922,7 +926,7 @@ fn cipher_map_is_cached_across_transition_frames_and_cleared_on_completion() {
 
     renderer.update(
         &config,
-        input(crate::FloatOutBoyRunState::Running),
+        input(crate::FloatOutBoyRunState::Running).as_ref(),
         secs(8.5),
     );
     assert_eq!(renderer.cipher_seed, None);
@@ -946,12 +950,16 @@ fn cipher_transition_frames(
             ..Default::default()
         })
     };
-    renderer.update(config, input(crate::FloatOutBoyRunState::Ready), secs(7.0));
+    renderer.update(
+        config,
+        input(crate::FloatOutBoyRunState::Ready).as_ref(),
+        secs(7.0),
+    );
     (1_u16..=60)
         .map(|tick| {
             renderer.update(
                 config,
-                input(crate::FloatOutBoyRunState::Running),
+                input(crate::FloatOutBoyRunState::Running).as_ref(),
                 secs(7.0 + f32::from(tick) / 30.0),
             );
             (
@@ -1062,7 +1070,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
     for tick in 1..=10 {
         renderer.update(
             &config,
-            input(crate::FloatOutBoyFootpadState::None, 0.0, 0.0, 0.0),
+            input(crate::FloatOutBoyFootpadState::None, 0.0, 0.0, 0.0).as_ref(),
             secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -1080,7 +1088,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
     for tick in 11..=17 {
         renderer.update(
             &config,
-            input(crate::FloatOutBoyFootpadState::None, 0.9, 0.0, 0.0),
+            input(crate::FloatOutBoyFootpadState::None, 0.9, 0.0, 0.0).as_ref(),
             secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -1098,7 +1106,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
     renderer.force_confirmation(secs(17.0 / 30.0));
     renderer.update(
         &config,
-        input(crate::FloatOutBoyFootpadState::Both, 0.0, 0.0, 0.0),
+        input(crate::FloatOutBoyFootpadState::Both, 0.0, 0.0, 0.0).as_ref(),
         secs(17.0 / 30.0 + 0.4),
     );
     assert_eq!(
@@ -1116,7 +1124,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
     for tick in 1..=10 {
         motor_current.update(
             &config,
-            input(crate::FloatOutBoyFootpadState::None, 0.7, 1.0, 0.9),
+            input(crate::FloatOutBoyFootpadState::None, 0.7, 1.0, 0.9).as_ref(),
             secs(1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -1135,7 +1143,7 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
     for tick in 1..=10 {
         battery_current.update(
             &config,
-            input(crate::FloatOutBoyFootpadState::None, 0.7, 0.9, 1.0),
+            input(crate::FloatOutBoyFootpadState::None, 0.7, 0.9, 1.0).as_ref(),
             secs(2.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -1178,13 +1186,13 @@ fn composed_status_idle_and_sensor_fade_follow_source_order() {
     };
     let mut renderer = renderer_with_strip_count(config, 2, 0, 0);
 
-    renderer.update(&config, Some(frame), secs(1.0));
+    renderer.update(&config, Some(&frame), secs(1.0));
     assert_eq!(pixel(&renderer), [2, 2, 2, 0]);
 
     for tick in 1..=40 {
         renderer.update(
             &config,
-            Some(frame),
+            Some(&frame),
             secs(1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -1194,13 +1202,13 @@ fn composed_status_idle_and_sensor_fade_follow_source_order() {
     for tick in 41..=43 {
         renderer.update(
             &config,
-            with_footpad(crate::FloatOutBoyFootpadState::Left),
+            with_footpad(crate::FloatOutBoyFootpadState::Left).as_ref(),
             secs(1.0 + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     assert_eq!(pixel(&renderer), [0, 0x3a, 0x4d, 0]);
 
-    renderer.update(&config, Some(frame), secs(1.0 + 44.0 / 30.0));
+    renderer.update(&config, Some(&frame), secs(1.0 + 44.0 / 30.0));
     assert_eq!(pixel(&renderer), [0x1c, 0x3c, 0x46, 0]);
 }
 
@@ -1233,7 +1241,7 @@ fn lifted_status_blends_onto_front_then_idles_and_restores_bars() {
     for tick in 1..=10 {
         renderer.update(
             &config,
-            frame(61.0),
+            frame(61.0).as_ref(),
             secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -1241,12 +1249,12 @@ fn lifted_status_blends_onto_front_then_idles_and_restores_bars() {
     assert_eq!(pixel(renderer.rear_frame()), [0, 0, 0, 0]);
 
     let idle_boundary = 1.0 / 30.0 + 3.0;
-    renderer.update(&config, frame(61.0), secs(idle_boundary));
+    renderer.update(&config, frame(61.0).as_ref(), secs(idle_boundary));
     assert_eq!(pixel(renderer.front_frame()), [0x90, 0x90, 0x90, 0]);
     for tick in 1..=10 {
         renderer.update(
             &config,
-            frame(61.0),
+            frame(61.0).as_ref(),
             secs(idle_boundary + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -1255,7 +1263,7 @@ fn lifted_status_blends_onto_front_then_idles_and_restores_bars() {
     for tick in 11..=20 {
         renderer.update(
             &config,
-            frame(49.0),
+            frame(49.0).as_ref(),
             secs(idle_boundary + f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
@@ -1282,8 +1290,8 @@ fn headlight_transition_uses_elapsed_time_like_refloat() {
     };
     let mut renderer = renderer_with_strip_count(config, 0, 0, 0);
 
-    renderer.update(&config, Some(running), secs(10.0));
-    renderer.update(&config, Some(running), secs(10.25));
+    renderer.update(&config, Some(&running), secs(10.0));
+    renderer.update(&config, Some(&running), secs(10.25));
 
     assert_eq!(headlights_snapshot(&renderer), (-0.5, false, true));
 }
@@ -1309,11 +1317,11 @@ fn fully_faded_leds_freeze_hidden_transitions_like_refloat() {
     };
     let mut renderer = renderer_with_strip_count(config, 0, 0, 0);
 
-    renderer.update(&config, Some(running), secs(1.0));
-    renderer.update(&off, Some(running), secs(1.01));
+    renderer.update(&config, Some(&running), secs(1.0));
+    renderer.update(&off, Some(&running), secs(1.01));
     let faded_out = headlights_snapshot(&renderer);
     assert!(faded_out.0 > -1.0);
-    renderer.update(&off, Some(running), secs(2.0));
+    renderer.update(&off, Some(&running), secs(2.0));
 
     assert_eq!(headlights_snapshot(&renderer), faded_out);
 
@@ -1325,7 +1333,7 @@ fn fully_faded_leds_freeze_hidden_transitions_like_refloat() {
             run_state,
             ..running
         };
-        assert!(!hidden.update(&off, Some(input), secs(2.0)));
+        assert!(!hidden.update(&off, Some(&input), secs(2.0)));
     }
 }
 
@@ -1357,18 +1365,18 @@ fn disabled_front_stays_dark_while_lifted_like_refloat() {
     for tick in 1..=12 {
         renderer.update(
             &config,
-            frame(crate::FloatOutBoyRunState::Ready),
+            frame(crate::FloatOutBoyRunState::Ready).as_ref(),
             secs(f32::from(u16::try_from(tick).unwrap_or_default()) / 30.0),
         );
     }
     renderer.update(
         &config,
-        frame(crate::FloatOutBoyRunState::Disabled),
+        frame(crate::FloatOutBoyRunState::Disabled).as_ref(),
         secs(13.0 / 30.0),
     );
     renderer.update(
         &config,
-        frame(crate::FloatOutBoyRunState::Disabled),
+        frame(crate::FloatOutBoyRunState::Disabled).as_ref(),
         secs(14.0 / 30.0),
     );
 
@@ -1404,12 +1412,12 @@ fn first_ready_resets_animation_and_idle_epochs_like_refloat() {
 
     renderer.update(
         &config,
-        frame(crate::FloatOutBoyRunState::Startup),
+        frame(crate::FloatOutBoyRunState::Startup).as_ref(),
         secs(100.0),
     );
     renderer.update(
         &config,
-        frame(crate::FloatOutBoyRunState::Ready),
+        frame(crate::FloatOutBoyRunState::Ready).as_ref(),
         secs(100.25),
     );
 
@@ -1435,7 +1443,7 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
             current_time += 1.0 / 30.0;
             $state.update(
                 &$config,
-                Some(super::FloatOutBoyLedUpdate {
+                Some(&super::FloatOutBoyLedUpdate {
                     run_state: $run,
                     mode: $mode,
                     travel_direction: $travel,
@@ -1661,7 +1669,8 @@ fn ready_to_running_headlights_off_uses_accumulated_travel_and_reversed_polarity
             super::FloatOutBoyLedTravelDirection::Normal,
             -1.0,
             0.75,
-        ),
+        )
+        .as_ref(),
         secs(1.0),
     );
     upright.update(
@@ -1671,7 +1680,8 @@ fn ready_to_running_headlights_off_uses_accumulated_travel_and_reversed_polarity
             super::FloatOutBoyLedTravelDirection::Normal,
             -1.0,
             0.75,
-        ),
+        )
+        .as_ref(),
         secs(2.0),
     );
     // Initial pitch < 0 seeds direction_split = -1.0; +0.75 m delta adds +1.5 -> +0.5.
@@ -1686,7 +1696,8 @@ fn ready_to_running_headlights_off_uses_accumulated_travel_and_reversed_polarity
             super::FloatOutBoyLedTravelDirection::Normal,
             1.0,
             0.75,
-        ),
+        )
+        .as_ref(),
         secs(1.0),
     );
     flipped.update(
@@ -1696,7 +1707,8 @@ fn ready_to_running_headlights_off_uses_accumulated_travel_and_reversed_polarity
             super::FloatOutBoyLedTravelDirection::Reversed,
             1.0,
             0.75,
-        ),
+        )
+        .as_ref(),
         secs(2.0),
     );
     // Initial pitch > 0 seeds direction_split = +1.0; reversed +0.75 m subtracts 1.5 -> -0.5.
@@ -1794,7 +1806,7 @@ fn duty_threshold_equality_at_0_15_does_not_enable_utilization_bar() {
         ..Default::default()
     });
     for tick in 0_u8..12 {
-        renderer.update(&config, input, secs(f32::from(tick) / 30.0));
+        renderer.update(&config, input.as_ref(), secs(f32::from(tick) / 30.0));
     }
     // Strict `>` comparison must stay on the battery bar (grey), not motor-current saturation.
     assert_eq!(renderer.status_frame().pixels()[0], super::COLOR_BATTERY);
@@ -1838,19 +1850,19 @@ fn headlights_midflight_cancel_and_paused_direction_transition_keep_blended_fram
     for tick in 1_u8..=25 {
         renderer.update(
             &config,
-            make_input(crate::FloatOutBoyRunState::Ready, 0.0),
+            make_input(crate::FloatOutBoyRunState::Ready, 0.0).as_ref(),
             secs(f32::from(tick) * 0.03),
         );
     }
     // Start headlights transition on in Running at t=1.0, advance halfway to t=1.5.
     renderer.update(
         &config,
-        make_input(crate::FloatOutBoyRunState::Running, 0.0),
+        make_input(crate::FloatOutBoyRunState::Running, 0.0).as_ref(),
         secs(1.0),
     );
     renderer.update(
         &config,
-        make_input(crate::FloatOutBoyRunState::Running, 0.0),
+        make_input(crate::FloatOutBoyRunState::Running, 0.0).as_ref(),
         secs(1.5),
     );
     let halfway_red = rgba(renderer.front_frame().pixels()[0])[0];
@@ -1862,7 +1874,7 @@ fn headlights_midflight_cancel_and_paused_direction_transition_keep_blended_fram
     // Cancel mid-flight (drop back to Ready at t=1.6): split retreats smoothly, still blended.
     renderer.update(
         &config,
-        make_input(crate::FloatOutBoyRunState::Ready, 0.0),
+        make_input(crate::FloatOutBoyRunState::Ready, 0.0).as_ref(),
         secs(1.6),
     );
     let retreating_red = rgba(renderer.front_frame().pixels()[0])[0];
@@ -1875,23 +1887,23 @@ fn headlights_midflight_cancel_and_paused_direction_transition_keep_blended_fram
     // then stop moving: paused frame must stay blended between white and red!
     renderer.update(
         &config,
-        make_input(crate::FloatOutBoyRunState::Running, 0.0),
+        make_input(crate::FloatOutBoyRunState::Running, 0.0).as_ref(),
         secs(3.0),
     );
     renderer.update(
         &config,
-        make_input(crate::FloatOutBoyRunState::Running, 0.0),
+        make_input(crate::FloatOutBoyRunState::Running, 0.0).as_ref(),
         secs(4.5),
     );
     renderer.update(
         &config,
-        make_input(crate::FloatOutBoyRunState::Running, -0.5),
+        make_input(crate::FloatOutBoyRunState::Running, -0.5).as_ref(),
         secs(4.6),
     );
     let mid_dir_pixel = renderer.front_frame().pixels()[0];
     renderer.update(
         &config,
-        make_input(crate::FloatOutBoyRunState::Running, -0.5),
+        make_input(crate::FloatOutBoyRunState::Running, -0.5).as_ref(),
         secs(4.7),
     );
     assert_eq!(
@@ -2201,12 +2213,12 @@ mod proptests {
             }
             let _ = renderer.update(
                 &config,
-                Some(first_update),
+                Some(&first_update),
                 VescSeconds::from_seconds(first_time),
             );
             let _ = renderer.update(
                 &config,
-                Some(second_update),
+                Some(&second_update),
                 VescSeconds::from_seconds(second_time),
             );
 

@@ -844,7 +844,7 @@ impl FloatOutBoyAuxWorker {
                         } else {
                             0.0
                         };
-                        leds.render_step(confirmation, frame, current_time, just_opened);
+                        leds.render_step(confirmation, frame.as_ref(), current_time, just_opened);
                     }
 
                     let operational = leds.is_operational();

@@ -213,7 +213,7 @@ impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn render_step(
         &mut self,
         confirmation: Option<SystemInstant>,
-        input: Option<FloatOutBoyLedUpdate>,
+        input: Option<&FloatOutBoyLedUpdate>,
         current_time: f32,
         just_opened: bool,
     ) {
@@ -318,7 +318,12 @@ impl FloatOutBoyInternalLedOwner {
                     > 10.0;
                 frame
             });
-            self.render_step(snapshot.confirmation, input, current_time, just_opened);
+            self.render_step(
+                snapshot.confirmation,
+                input.as_ref(),
+                current_time,
+                just_opened,
+            );
         }
 
         self.step_outcome(snapshot.confirmation, retry_refresh)

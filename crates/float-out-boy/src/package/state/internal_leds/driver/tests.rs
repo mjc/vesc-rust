@@ -237,7 +237,7 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
         ..Default::default()
     };
     for _ in 0..10 {
-        renderer.update(&config, Some(frame), VescSeconds::from_seconds(0.0));
+        renderer.update(&config, Some(&frame), VescSeconds::from_seconds(0.0));
     }
     let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
     assert!(driver.open());
