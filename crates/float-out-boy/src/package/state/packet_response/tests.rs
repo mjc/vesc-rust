@@ -26,7 +26,7 @@ impl FloatOutBoyPackageState {
         &self,
         request: FloatOutBoyRealtimeSelectedRequest,
     ) -> FloatOutBoyRealtimeLiveValues {
-        let mask = RtMask1::from_bits_retain(request.mask1());
+        let mask = request.mask1();
         let mut live_values = FloatOutBoyRealtimeLiveValues::default();
         if mask.contains(RtMask1::LOOP_FREQUENCY) {
             live_values =
@@ -52,8 +52,8 @@ fn reads_required_fields_and_ignores_partial_second_mask() {
         FloatOutBoyRealtimeSelectedRequest::parse(&[0x80, 1, 2, 3, 4, 0xaa]).expect("request");
     assert_eq!(request.control_flags(), 0x80);
     assert_eq!(request.precision(), FloatOutBoyRealtimePrecision::Float16);
-    assert_eq!(request.mask1(), 0x0102_0304);
-    assert_eq!(request.mask2(), 0);
+    assert_eq!(request.mask1().bits(), 0x0102_0304);
+    assert_eq!(request.mask2().bits(), 0);
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn reads_complete_second_mask_and_ignores_trailing_bytes() {
         FloatOutBoyRealtimeSelectedRequest::parse(&[1, 0, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee])
             .expect("request");
     assert_eq!(request.precision(), FloatOutBoyRealtimePrecision::Float32);
-    assert_eq!(request.mask2(), 0xaabb_ccdd);
+    assert_eq!(request.mask2().bits(), 0xaabb_ccdd);
 }
 
 #[test]

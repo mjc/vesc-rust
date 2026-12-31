@@ -312,8 +312,8 @@ pub(in crate::package) fn realtime_selected(
     } else {
         None
     };
-    let mask1 = RtMask1::from_bits_retain(request.mask1());
-    let mask2 = RtMask2::from_bits_retain(request.mask2());
+    let mask1 = request.mask1();
+    let mask2 = request.mask2();
     let timestamp = now();
     let recorder_flags = shared.data_recorder_flags_lock_free();
     let mut ride = MaybeUninit::uninit();

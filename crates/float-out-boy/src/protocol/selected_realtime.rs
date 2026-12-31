@@ -17,14 +17,14 @@ pub const FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY: usize = 188;
 
 fn append_masked_items(
     writer: &mut BeWriter<'_>,
-    mask: u32,
+    mask: RtMask1,
     start_shift: u32,
     items: &[FloatOutBoyRealtimeDataItem],
     precision: FloatOutBoyRealtimePrecision,
     payloads: &RideData,
     live: &FloatOutBoyRealtimeLiveValues,
 ) -> Result<(), CursorError> {
-    let mut selected = mask.wrapping_shr(start_shift);
+    let mut selected = mask.bits().wrapping_shr(start_shift);
     for &item in items {
         if selected == 0 {
             break;
@@ -77,8 +77,8 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_ref_into(
     writer.write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)?;
     writer.write_u8(FloatOutBoyAppDataCommand::RealtimeData.id())?;
     writer.write_u8(request.control_flags())?;
-    writer.write_u32(request.mask1())?;
-    writer.write_u32(request.mask2())?;
+    writer.write_u32(request.mask1().bits())?;
+    writer.write_u32(request.mask2().bits())?;
     writer.write_u32(header.timestamp().as_ticks())?;
     append_mask1(
         &mut writer,
@@ -102,18 +102,17 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_ref_into(
 
 fn append_mask1(
     writer: &mut BeWriter<'_>,
-    mask: u32,
+    mask: RtMask1,
     precision: FloatOutBoyRealtimePrecision,
     payloads: &RideData,
     telemetry: &FloatOutBoyAllDataLiveValues,
     header: &FloatOutBoyRealtimeDataHeader,
     live: &FloatOutBoyRealtimeLiveValues,
 ) -> Result<(), CursorError> {
-    let flags = RtMask1::from_bits_retain(mask);
-    if flags.contains(RtMask1::EXTRA_FLAGS) {
+    if mask.contains(RtMask1::EXTRA_FLAGS) {
         writer.write_u8(header.extra_flags_compat())?;
     }
-    if flags.contains(RtMask1::STATE_FLAGS) {
+    if mask.contains(RtMask1::STATE_FLAGS) {
         writer.write_u32(header.state_flags_compat())?;
     }
     append_masked_items(
@@ -125,7 +124,7 @@ fn append_mask1(
         payloads,
         live,
     )?;
-    if flags.contains(RtMask1::BATTERY_SOC) {
+    if mask.contains(RtMask1::BATTERY_SOC) {
         precision.write(writer, telemetry.battery_level().as_fraction())?;
     }
     append_masked_items(
@@ -146,7 +145,7 @@ fn append_mask1(
         payloads,
         live,
     )?;
-    if flags.contains(RtMask1::LOOP_FREQUENCY) {
+    if mask.contains(RtMask1::LOOP_FREQUENCY) {
         precision.write(
             writer,
             realtime_value(
@@ -161,13 +160,12 @@ fn append_mask1(
 
 fn append_mask2(
     writer: &mut BeWriter<'_>,
-    mask: u32,
+    mask: RtMask2,
     precision: FloatOutBoyRealtimePrecision,
     payloads: &RideData,
     telemetry: &FloatOutBoyAllDataLiveValues,
     gnss: Option<&GnssSnapshot>,
 ) -> Result<(), CursorError> {
-    let mask = RtMask2::from_bits_retain(mask);
     if mask.is_empty() {
         return Ok(());
     }

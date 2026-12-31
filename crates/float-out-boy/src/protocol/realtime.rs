@@ -67,14 +67,14 @@ impl FloatOutBoyRealtimeSelectedRequest {
 
     /// Return selection mask one.
     #[must_use]
-    pub const fn mask1(self) -> u32 {
-        self.0.mask1.bits()
+    pub const fn mask1(self) -> refloat_protocol::RtMask1 {
+        self.0.mask1
     }
 
     /// Return selection mask two.
     #[must_use]
-    pub const fn mask2(self) -> u32 {
-        self.0.mask2.bits()
+    pub const fn mask2(self) -> refloat_protocol::RtMask2 {
+        self.0.mask2
     }
 
     /// Return the selected numeric precision.
