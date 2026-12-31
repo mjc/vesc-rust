@@ -17,8 +17,8 @@
 //!    (`.brightness()`, `.over()`, `.add()`, `.reversed()`, `.mirrored()`,
 //!    `.mask()`, `.gamma()`).
 //! 3. **[`strip`] — Progressive hardware traits:** [`LedStrip`] is the
-//!    universal base implemented by bitbang and DMA drivers alike; [`PixelSink`]
-//!    and [`PixelSource`] enable zero-buffer streaming on DMA drivers.
+//!    base for bitbang and DMA. [`Ws2812`] draws patterns and [`PixelSource`]s
+//!    directly into DMA pulses or a borrowed byte buffer.
 //!
 //! # Quick example
 //!
@@ -50,6 +50,9 @@
 pub mod pattern;
 pub mod pixel;
 pub mod strip;
+pub mod ws2812;
+
+pub use ws2812::{BufferError, Buffered, Ws2812};
 
 pub use pattern::{
     Add, Blend, Breathe, Canvas, EddyCurrent, Footpads, Gamma, Gauge, Gradient, Interference,

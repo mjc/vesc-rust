@@ -20,16 +20,14 @@ use vescpkg_rs::test_support::FirmwareTest;
 use super::{FloatOutBoyInternalLedDriver, FloatOutBoyLedStripRole, OrderedStrip, order_strips};
 
 struct HostWs2812Guard {
-    _firmware: FirmwareTest,
+    firmware: FirmwareTest,
 }
 
 impl HostWs2812Guard {
     fn new() -> Self {
         let firmware = FirmwareTest::new();
         reset_host_state();
-        Self {
-            _firmware: firmware,
-        }
+        Self { firmware }
     }
 }
 
@@ -227,7 +225,10 @@ fn setup_rejects_zero_and_out_of_range_strip_counts_without_touching_hardware() 
 
 #[test]
 fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
-    let _guard = HostWs2812Guard::new();
+    use vescpkg_rs::leds::{LedStrip, Ws2812Bitbang};
+    use vescpkg_rs::{DigitalOutputMode, DigitalPin};
+
+    let guard = HostWs2812Guard::new();
     let hardware = first_strip_hardware();
     let config = enabled_config();
     let mut renderer = FloatOutBoyLedRenderer::new(hardware, config, 0.0);
@@ -249,6 +250,28 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
     assert_eq!(driver.pulses()[8..16], [ONE_PULSE; 8]);
     assert_eq!(driver.pulses()[16..24], [ZERO_PULSE; 8]);
     assert_eq!(driver.pulses()[24], RESET_PULSE);
+
+    // The same FOB renderer can drive a byte-oriented strip without a DMA encoder.
+    assert!(driver.close());
+    let fw = &guard.firmware;
+    let pin = fw
+        .firmware()
+        .gpio()
+        .into_digital_output(DigitalPin::HW_1, DigitalOutputMode::Output)
+        .expect("claim HW_1");
+    fw.with_effects(|io| {
+        let mut bitbang = Ws2812Bitbang::try_open(pin, io).expect("open bitbang");
+        let mut scratch = [0; 3];
+        let mut output = bitbang.with_io(io);
+        super::draw_frame(
+            &mut output.buffered(&mut scratch),
+            3,
+            &driver.strips,
+            &renderer,
+        )
+        .expect("draw FOB frame");
+    });
+    assert_eq!(fw.ws2812_bitbang_last_frame(), [0, 255, 0]);
 }
 
 #[test]

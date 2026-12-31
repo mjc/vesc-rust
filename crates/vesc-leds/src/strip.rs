@@ -11,15 +11,27 @@ use crate::pixel::Pixel;
 
 /// Universal WS2812 output trait implemented by both bitbang and DMA drivers.
 ///
-/// Start with [`LedStrip::write`] on bitbang or DMA; switching hardware is a
-/// one-line constructor change. On DMA drivers, additional streaming methods
-/// (`draw`, `write_pattern`) are available on the concrete strip type.
+/// Use [`LedStrip::write`] for contiguous pixels. To compose a frame with
+/// [`crate::Ws2812`], use DMA directly or call [`LedStrip::buffered`].
 pub trait LedStrip {
     /// Driver-specific failure (`core::convert::Infallible` on infallible
     /// bare-metal drivers such as Cortex-M0 bitbang).
     type Error;
 
-    /// Transmit raw wire-order bytes and latch the frame.
+    /// Borrow scratch space to draw a whole frame before starting transmission.
+    /// Allow three bytes per RGB pixel and four per RGBW pixel.
+    #[must_use]
+    fn buffered<'a>(&'a mut self, scratch: &'a mut [u8]) -> crate::Buffered<'a, Self>
+    where
+        Self: Sized,
+    {
+        crate::Buffered {
+            strip: self,
+            scratch,
+        }
+    }
+
+    /// Submit a frame of raw wire-order bytes. The driver controls latch timing.
     ///
     /// # Errors
     ///

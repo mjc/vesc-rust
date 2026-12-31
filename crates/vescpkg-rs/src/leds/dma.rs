@@ -9,7 +9,7 @@ extern crate alloc as host_alloc;
 
 use core::mem::ManuallyDrop;
 
-use vesc_leds::{LedStrip, Pattern, Pixel, PixelSink, PixelSource};
+use vesc_leds::{LedStrip, Pattern, Pixel, PixelSink, PixelSource, Ws2812};
 
 #[cfg(target_arch = "arm")]
 use crate::stm32::DmaHalfWordBuffer;
@@ -605,15 +605,7 @@ impl Ws2812Strip {
         byte_count: usize,
         f: impl FnOnce(&mut FrameWriter<'_>) -> Result<(), Ws2812Error>,
     ) -> Result<(), Ws2812Error> {
-        if byte_count == 0 {
-            return Ok(());
-        }
-        let mut stream = stream_for(self.pin);
-        let data = self.prepare_bytes(byte_count, &mut stream)?;
-        let mut writer = FrameWriter::new(data);
-        f(&mut writer)?;
-        writer.finish_zero_pad();
-        self.transmit_prepared(&mut stream)
+        Ws2812::draw(self, byte_count, f)
     }
 
     /// Transmit raw wire-order bytes and latch the frame.
@@ -658,10 +650,7 @@ impl Ws2812Strip {
         len: u8,
         phase: u8,
     ) -> Result<(), Ws2812Error> {
-        let byte_count = usize::from(len).saturating_mul(P::CHANNELS);
-        self.draw(byte_count, |out| {
-            out.write_pattern::<P>(pattern, len, phase)
-        })
+        Ws2812::write_pattern::<P>(self, pattern, len, phase)
     }
 
     /// Stream any composable [`PixelSource`] (slice, array,
@@ -674,7 +663,7 @@ impl Ws2812Strip {
     /// Returns hardware, allocation, or pulse-count errors if the frame cannot
     /// be sent.
     pub fn write_source(&mut self, source: &impl PixelSource) -> Result<(), Ws2812Error> {
-        self.draw(source.byte_len(), |out| out.write_source(source))
+        Ws2812::write_source(self, source)
     }
 
     /// Stop the hardware and free the pin and buffer without consuming `self`.
@@ -725,6 +714,26 @@ impl Ws2812Strip {
     #[must_use]
     pub fn pulses_for_test(&self) -> &[u16] {
         self.storage.as_slice().unwrap_or_default()
+    }
+}
+
+impl Ws2812 for Ws2812Strip {
+    type Writer<'a> = FrameWriter<'a>;
+
+    fn draw(
+        &mut self,
+        byte_count: usize,
+        f: impl FnOnce(&mut FrameWriter<'_>) -> Result<(), Ws2812Error>,
+    ) -> Result<(), Ws2812Error> {
+        if byte_count == 0 {
+            return Ok(());
+        }
+        let mut stream = stream_for(self.pin);
+        let data = self.prepare_bytes(byte_count, &mut stream)?;
+        let mut writer = FrameWriter::new(data);
+        f(&mut writer)?;
+        writer.finish_zero_pad();
+        self.transmit_prepared(&mut stream)
     }
 }
 

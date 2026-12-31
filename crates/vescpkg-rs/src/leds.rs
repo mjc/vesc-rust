@@ -15,8 +15,11 @@
 //! Both drivers implement [`LedStrip`] (directly for [`Ws2812Strip`], via
 //! [`Ws2812Bitbang::with_io`] for [`Ws2812Bitbang`]), and share the exact same
 //! [`Grb`]/[`Rgb`]/[`Grbw`]/[`Rgbw`]/[`Wrgb`] pixel types as Cortex-M0 lighting
-//! controllers. Start with [`LedStrip::write`] anywhere, and upgrade to
-//! [`Ws2812Strip`] for non-blocking writes and zero-buffer streaming.
+//! controllers. Use [`LedStrip::write`] for contiguous pixels. A renderer
+//! taking `&mut impl Ws2812` can also draw patterns or combine strips.
+//! Pass a [`Ws2812Strip`] directly for DMA. For bitbang, pass
+//! `&mut strip.with_io(io).buffered(&mut scratch)`. Rendering finishes
+//! before timed output starts, so a retry sends the same bytes.
 //!
 //! WS2812s expect green first, then red, then blue, which is where the name
 //! [`Grb`] comes from. You still write colors as red, green, blue.
@@ -143,10 +146,11 @@ pub use bitbang::{
 pub use dma::{FrameWriter, Ws2812Error, Ws2812Strip};
 pub use pin::{CustomOutputPin, GpioPort, OutputDrive, OutputPin, TimerChannel};
 pub use vesc_leds::{
-    Add, Blend, Breathe, Canvas, Color, EddyCurrent, Footpads, Gamma, Gauge, Gradient, Grb, Grbw,
-    Interference, LedStrip, Masked, Mirrored, Pattern, Pixel, PixelContext, PixelSink, PixelSource,
-    Rainbow, Reversed, ReversedPixels, Rgb, Rgbw, Scaled, Solid, SolidPixels, Strobe, Temper,
-    Trail, Wave, Weld, Wrgb, pulse_half, pulses_for_leds, scale_pct_to_u8, tri_wave,
+    Add, Blend, Breathe, BufferError, Buffered, Canvas, Color, EddyCurrent, Footpads, Gamma, Gauge,
+    Gradient, Grb, Grbw, Interference, LedStrip, Masked, Mirrored, Pattern, Pixel, PixelContext,
+    PixelSink, PixelSource, Rainbow, Reversed, ReversedPixels, Rgb, Rgbw, Scaled, Solid,
+    SolidPixels, Strobe, Temper, Trail, Wave, Weld, Wrgb, Ws2812, pulse_half, pulses_for_leds,
+    scale_pct_to_u8, tri_wave,
 };
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! Cortex-M0 link smoke binary exercising the portable integer and wire surface
-//! of `vesc-math`, `vesc-units`, `vesc-protocol`, and `refloat-protocol`.
+//! of `vesc-leds`, `vesc-math`, `vesc-units`, `vesc-protocol`, and `refloat-protocol`.
 //!
 //! Linked with `link.ld` on `thumbv6m-none-eabi` under release LTO so the linker
 //! itself enforces the 16 KiB flash ceiling and rejects `__aeabi_*` division,
@@ -15,7 +15,7 @@ use refloat_protocol::info::{InfoReply, decode_info_body};
 use refloat_protocol::lcm::{
     ChargingState, LcmPollReply, decode_lcm_poll_body, encode_lcm_poll_reply,
 };
-use vesc_leds::{Color, Gauge, Grb, Pattern};
+use vesc_leds::{Color, Gauge, Grb, LedStrip, Pattern, Ws2812};
 use vesc_math::{
     By, DivConst, FixedRingIndex, floor, fmod, round, scale_ratio_floor, scale_ratio_round,
     scale_u8, slew_toward_i8, sqrt,
@@ -36,12 +36,27 @@ fn exercise(seed: u32) -> u32 {
 }
 
 fn exercise_leds(phase: u8) -> u32 {
+    // Observe every wire byte without requiring a board-specific output pin.
+    struct Checksum(u16);
+    impl LedStrip for Checksum {
+        type Error = core::convert::Infallible;
+
+        fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.0 = crc16(bytes);
+            Ok(())
+        }
+    }
+
     let scene = Gauge::from_percent(phase, 10, Color::CYAN).brightness(51);
-    let mut frame = [Grb::OFF; 10];
-    scene.render_into(&mut frame, phase);
-    u32::from(frame[0].green)
-        .wrapping_add(u32::from(frame[0].red))
-        .wrapping_add(u32::from(frame[0].blue))
+    let mut output = Checksum(0);
+    let mut scratch = [0; 30];
+    match output
+        .buffered(&mut scratch)
+        .write_pattern::<Grb>(&scene, 10, phase)
+    {
+        Ok(()) => u32::from(output.0),
+        Err(_) => 0,
+    }
 }
 
 fn exercise_math_and_units(seed: u32) -> u32 {
