@@ -43,6 +43,22 @@ impl DmaHalfWordBuffer {
         self.0.get(..count)
     }
 
+    /// Transfer ownership of the allocation into a raw non-null slice pointer.
+    pub(crate) fn into_raw(self) -> NonNull<[u16]> {
+        // SAFETY: `Box::into_raw` always returns a non-null, properly aligned pointer.
+        unsafe { NonNull::new_unchecked(Box::into_raw(self.0)) }
+    }
+
+    /// Reconstruct ownership of an allocation previously returned by [`Self::into_raw`].
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must come from [`Self::into_raw`] and must not be aliased or freed twice.
+    pub(crate) unsafe fn from_raw(ptr: NonNull<[u16]>) -> Self {
+        // SAFETY: caller guarantees `ptr` uniquely owns a `DmaHalfWordBuffer` allocation.
+        Self(unsafe { Box::from_raw(ptr.as_ptr()) })
+    }
+
     /// Free the buffer once the stream has stopped.
     pub fn release(self) {
         drop(self);

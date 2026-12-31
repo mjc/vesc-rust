@@ -470,9 +470,7 @@ const TIM_COUNTER_ENABLE: u32 = 1;
 #[cfg(any(test, target_arch = "arm"))]
 #[inline]
 const fn dma1_interrupt_registers(dma_stream: usize) -> Option<(usize, usize)> {
-    let Some(offset) = dma_stream.checked_sub(DMA1_STREAM0_BASE) else {
-        return None;
-    };
+    let offset = dma_stream.wrapping_sub(DMA1_STREAM0_BASE);
     if offset >= DMA1_STREAM_COUNT * DMA1_STREAM_STRIDE {
         return None;
     }
@@ -490,10 +488,10 @@ const fn dma1_interrupt_registers(dma_stream: usize) -> Option<(usize, usize)> {
 #[cfg(any(test, target_arch = "arm"))]
 #[inline]
 fn dma_transfer_word_count(len: usize) -> Option<u32> {
-    u16::try_from(len)
-        .ok()
-        .filter(|&count| count != 0)
-        .map(u32::from)
+    if len == 0 || len > usize::from(u16::MAX) {
+        return None;
+    }
+    u32::try_from(len).ok()
 }
 
 #[cfg(any(test, target_arch = "arm"))]

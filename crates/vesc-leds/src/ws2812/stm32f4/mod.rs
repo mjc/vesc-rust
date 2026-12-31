@@ -133,49 +133,48 @@ enum StripState {
     Faulted,
 }
 
-/// A fixed slice is owned either permanently or by the strip's lease.
-/// Keep only its address while the peripheral is reading it.
-enum PulseBuffer {
-    Fixed(NonNull<[u16]>),
+/// Identifies whether [`DmaPulses::words`] points to caller-owned fixed memory
+/// or a [`DmaHalfWordBuffer`] allocation owned by the strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageKind {
+    Fixed,
     #[cfg(feature = "alloc")]
-    Heap(DmaHalfWordBuffer),
+    Heap,
 }
 
-// SAFETY: Fixed is an exclusively held slice of u16 with the same transfer
-// guarantees as &mut [u16]. The strip also requires a Send lease to move.
-unsafe impl Send for PulseBuffer {}
-// SAFETY: A shared borrow only permits reading pulses. Mutation requires
-// exclusive strip access and a stopped stream.
-unsafe impl Sync for PulseBuffer {}
-
+/// Raw pointer and active pulse count for the strip's DMA storage.
+///
+/// The strip keeps [`StorageKind`] alongside its other single-byte fields so
+/// this struct stays two pointers plus one length word (12 bytes on 32-bit ARM).
+/// Keeping only the address while the peripheral is reading avoids creating a
+/// Rust reference that conflicts with concurrent DMA reads.
 #[derive(Default)]
 struct DmaPulses {
-    words: Option<PulseBuffer>,
+    words: Option<NonNull<[u16]>>,
     len: usize,
 }
 
+// SAFETY: `Fixed` is an exclusively held slice of `u16` and `Heap` uniquely
+// owns a `Box<[u16]>`. The strip also requires a `Send` lease to move.
+unsafe impl Send for DmaPulses {}
+// SAFETY: A shared borrow only permits reading pulses. Mutation requires
+// exclusive strip access and a stopped stream.
+unsafe impl Sync for DmaPulses {}
+
 impl DmaPulses {
+    fn capacity(&self) -> usize {
+        self.words.map_or(0, NonNull::len)
+    }
+
     fn as_slice(&self) -> Option<&[u16]> {
-        match self.words.as_ref()? {
-            PulseBuffer::Fixed(ptr) => {
-                // SAFETY: the lease or permanent slice outlives this borrow.
-                unsafe { ptr.as_ref() }.get(..self.len)
-            }
-            #[cfg(feature = "alloc")]
-            PulseBuffer::Heap(words) => words.as_slice(self.len),
-        }
+        // SAFETY: the lease, permanent slice, or heap allocation outlives this borrow.
+        unsafe { self.words?.as_ref() }.get(..self.len)
     }
 
     fn as_mut_slice(&mut self) -> Option<&mut [u16]> {
-        match self.words.as_mut()? {
-            PulseBuffer::Fixed(ptr) => {
-                // SAFETY: only called after quiescing DMA, with exclusive
-                // access to the live lease or permanent slice.
-                unsafe { ptr.as_mut() }.get_mut(..self.len)
-            }
-            #[cfg(feature = "alloc")]
-            PulseBuffer::Heap(words) => words.as_mut_slice(self.len),
-        }
+        // SAFETY: only called after quiescing DMA, with exclusive access to the
+        // live lease, permanent slice, or heap allocation.
+        unsafe { self.words?.as_mut() }.get_mut(..self.len)
     }
 }
 
@@ -248,8 +247,9 @@ impl PixelSink for FrameWriter<'_> {
 pub struct Ws2812Strip<L: Lease> {
     pin: OutputPin,
     drive: OutputDrive,
-    storage: DmaPulses,
+    storage_kind: StorageKind,
     state: StripState,
+    storage: DmaPulses,
     /// Present until the hardware has stopped.
     lease: Option<L>,
 }
@@ -326,19 +326,38 @@ impl<L: Lease> Ws2812Strip<L> {
         lease: L,
         buffer: Option<NonNull<[u16]>>,
     ) -> Result<Self, Ws2812Error> {
-        if buffer.map_or(!cfg!(feature = "alloc"), |p| p.len() < 2) {
-            return Err(Ws2812Error::BufferTooSmall);
-        }
+        let storage_kind = match buffer {
+            Some(ptr) if ptr.len() >= 2 => StorageKind::Fixed,
+            #[cfg(feature = "alloc")]
+            None => StorageKind::Heap,
+            _ => return Err(Ws2812Error::BufferTooSmall),
+        };
         Ok(Self {
             pin,
             drive,
+            storage_kind,
+            state: StripState::Idle,
             storage: DmaPulses {
-                words: buffer.map(PulseBuffer::Fixed),
+                words: buffer,
                 len: 0,
             },
-            state: StripState::Idle,
             lease: Some(lease),
         })
+    }
+
+    fn release_storage(&mut self) {
+        let words = self.storage.words.take();
+        self.storage.len = 0;
+        #[cfg(feature = "alloc")]
+        if matches!(self.storage_kind, StorageKind::Heap)
+            && let Some(ptr) = words
+        {
+            // SAFETY: `storage_kind == Heap` guarantees `ptr` came from
+            // `DmaHalfWordBuffer::into_raw`, and `take` ensures it is freed once.
+            unsafe { DmaHalfWordBuffer::from_raw(ptr) }.release();
+        }
+        #[cfg(not(feature = "alloc"))]
+        let _ = words;
     }
 
     /// Check or reserve DMA pulse storage for `leds` pixels of layout `P` without
@@ -503,8 +522,7 @@ impl<L: Lease> Ws2812Strip<L> {
             return Err(Ws2812Error::NotOperational);
         }
         // Reject an oversized frame before disturbing an in-flight transfer.
-        if let Some(PulseBuffer::Fixed(ptr)) = &self.storage.words
-            && ptr.len() < pulse_count
+        if matches!(self.storage_kind, StorageKind::Fixed) && self.storage.capacity() < pulse_count
         {
             return Err(Ws2812Error::BufferTooSmall);
         }
@@ -512,11 +530,7 @@ impl<L: Lease> Ws2812Strip<L> {
             self.quiesce_stream(stream)?;
         }
         #[cfg(feature = "alloc")]
-        if match &self.storage.words {
-            Some(PulseBuffer::Fixed(_)) => false,
-            Some(PulseBuffer::Heap(words)) => words.capacity() < pulse_count,
-            None => true,
-        } {
+        if self.storage.capacity() < pulse_count {
             if matches!(self.state, StripState::Quiesced) {
                 // Tear down before freeing/replacing the DMA buffer so hardware
                 // never references the old address.
@@ -527,9 +541,9 @@ impl<L: Lease> Ws2812Strip<L> {
                 }
                 self.state = StripState::Idle;
             }
-            self.storage.words = Some(PulseBuffer::Heap(
-                DmaHalfWordBuffer::new(pulse_count).ok_or(Ws2812Error::AllocationFailed)?,
-            ));
+            let next = DmaHalfWordBuffer::new(pulse_count).ok_or(Ws2812Error::AllocationFailed)?;
+            self.release_storage();
+            self.storage.words = Some(next.into_raw());
         }
         self.storage.len = pulse_count;
         // Neither encoder can touch the reset slot, even on rejection or a shorter frame.
@@ -688,7 +702,7 @@ impl<L: Lease> Ws2812Strip<L> {
                 return Err(Ws2812Error::TeardownFailed);
             }
         }
-        self.storage = DmaPulses::default();
+        self.release_storage();
         self.lease = None;
         Ok(())
     }
@@ -749,7 +763,7 @@ impl<L: Lease> Drop for Ws2812Strip<L> {
         if self.try_stop().is_err() {
             // DMA may still be reading the pulses and driving the pad, so leak
             // both claims rather than let anything reuse them.
-            let _ = ManuallyDrop::new(self.storage.words.take());
+            self.storage = DmaPulses::default();
             let _ = ManuallyDrop::new(self.lease.take());
             #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
             host::host_mock::record_retained_buffer();
