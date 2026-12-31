@@ -584,6 +584,7 @@ struct WorkspaceMember {
     dir: String,
     name: String,
     features: std::collections::BTreeMap<String, Vec<String>>,
+    depends_on_sys: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -628,6 +629,12 @@ fn load_workspace_members(root: &Path) -> Result<Vec<WorkspaceMember>, String> {
             dir,
             name: package.name.to_string(),
             features: package.features,
+            // Cargo resolves workspace inheritance and keeps the actual package name
+            // in `name` even when the manifest gives the dependency an alias.
+            depends_on_sys: package
+                .dependencies
+                .iter()
+                .any(|dep| dep.name == "vescpkg-rs-sys"),
         });
     }
     Ok(members)
@@ -1116,12 +1123,17 @@ fn run_deploy(root: &Path, invocation: DeployInvocation) -> Result<(), String> {
 }
 
 fn run_safe_example_check(root: &Path) -> Result<(), String> {
-    for rel in SAFE_EXAMPLES {
+    let members = load_workspace_members(root)?;
+    for &rel in SAFE_EXAMPLES {
         let example_dir = root.join(rel);
         let cargo_toml = example_dir.join("Cargo.toml");
-        if !cargo_toml.is_file() {
+        let member = members
+            .iter()
+            .find(|member| member.dir == rel)
+            .ok_or_else(|| format!("safe example is not a workspace member: {rel}"))?;
+        if member.depends_on_sys {
             return Err(format!(
-                "missing example manifest: {}",
+                "safe example depends on vescpkg-rs-sys in {}",
                 cargo_toml.display()
             ));
         }
@@ -1158,13 +1170,6 @@ fn run_safe_example_check(root: &Path) -> Result<(), String> {
             return Err(format!(
                 "safe example missing `#![forbid(unsafe_code)]` or `#![deny(unsafe_code)]`: {}",
                 example_dir.display()
-            ));
-        }
-        let manifest = read_text(&cargo_toml)?;
-        if contains_sys_crate_reference(&manifest) {
-            return Err(format!(
-                "safe example reaches vescpkg-rs-sys in {}",
-                cargo_toml.display()
             ));
         }
     }
@@ -1595,11 +1600,6 @@ fn find_first_matching(
     Ok(None)
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path)
-        .map_err(|error| format!("failed to read `{}`: {error}", path.display()))
-}
-
 struct TempDir {
     path: PathBuf,
 }
@@ -1658,6 +1658,38 @@ mod tests {
     #[test]
     fn thumb_dispatch_rejects_text_in_place_of_an_object() {
         assert!(verify_thumb_dispatch(b"<vescpkg_rs_sys::raw::sleep_us>:\n bx r1").is_err());
+    }
+
+    #[test]
+    fn safe_examples_distinguish_comments_from_inherited_sys_dependencies() {
+        let temp = super::TempDir::new("safe-example-manifest").unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+members = ["examples/*", "crates/*"]
+resolver = "2"
+[workspace.dependencies]
+firmware = { package = "vescpkg-rs-sys", version = "0.1" }
+"#,
+        )
+        .unwrap();
+        for (i, rel) in super::SAFE_EXAMPLES.iter().enumerate() {
+            let dir = root.join(rel);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "#![forbid(unsafe_code)]").unwrap();
+            std::fs::write(dir.join("Cargo.toml"), format!(
+                "[package]\nname = \"app-{i}\"\nversion = \"0.1.0\"\n# No vescpkg-rs-sys dependency.\n"
+            )).unwrap();
+        }
+        run_safe_example_check(root).expect("comments do not declare dependencies");
+        let manifest = root.join(super::SAFE_EXAMPLES[0]).join("Cargo.toml");
+        std::fs::write(&manifest, "[package]\nname = \"app-0\"\nversion = \"0.1.0\"\n[dependencies]\nfirmware.workspace = true\n").unwrap();
+        let error = run_safe_example_check(root).expect_err("inherited sys alias must be rejected");
+        assert!(
+            error.contains("vescpkg-rs-sys") && error.contains(super::SAFE_EXAMPLES[0]),
+            "{error}"
+        );
     }
 
     #[test]
