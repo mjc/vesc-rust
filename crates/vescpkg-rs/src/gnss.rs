@@ -51,39 +51,39 @@ impl GnssSnapshot {
 
     /// Return typed latitude.
     #[must_use]
-    pub const fn latitude(self) -> Latitude {
+    pub const fn latitude(&self) -> Latitude {
         self.latitude
     }
     /// Return typed longitude.
     #[must_use]
-    pub const fn longitude(self) -> Longitude {
+    pub const fn longitude(&self) -> Longitude {
         self.longitude
     }
     /// Return typed altitude.
     #[must_use]
-    pub const fn altitude(self) -> Height {
+    pub const fn altitude(&self) -> Height {
         self.altitude
     }
     /// Return typed ground speed.
     #[must_use]
-    pub const fn speed(self) -> Speed {
+    pub const fn speed(&self) -> Speed {
         self.speed
     }
     /// Return horizontal dilution of precision.
     #[must_use]
-    pub const fn hdop(self) -> GnssHdop {
+    pub const fn hdop(&self) -> GnssHdop {
         self.hdop
     }
     /// Return the raw firmware update timestamp, including the zero sentinel.
     #[must_use]
-    pub const fn last_update(self) -> SystemInstant {
+    pub const fn last_update(&self) -> SystemInstant {
         self.last_update
     }
     /// Return the acquisition time when the GNSS record has an update.
     /// A zero timestamp is indistinguishable from an uninitialized record,
     /// even if the update arrived exactly at counter rollover.
     #[must_use]
-    pub const fn sample_time(self) -> crate::SampleTime {
+    pub const fn sample_time(&self) -> crate::SampleTime {
         match self.last_update.as_ticks() {
             0 => crate::SampleTime::Unavailable,
             _ => crate::SampleTime::Acquired(self.last_update),
@@ -91,22 +91,22 @@ impl GnssSnapshot {
     }
     /// Return milliseconds since midnight in the firmware date record.
     #[must_use]
-    pub const fn milliseconds_today(self) -> i32 {
+    pub const fn milliseconds_today(&self) -> i32 {
         self.milliseconds_today
     }
     /// Return the firmware GNSS year field.
     #[must_use]
-    pub const fn year(self) -> i8 {
+    pub const fn year(&self) -> i8 {
         self.year
     }
     /// Return the firmware GNSS month field.
     #[must_use]
-    pub const fn month(self) -> i8 {
+    pub const fn month(&self) -> i8 {
         self.month
     }
     /// Return the firmware GNSS day field.
     #[must_use]
-    pub const fn day(self) -> i8 {
+    pub const fn day(&self) -> i8 {
         self.day
     }
 }

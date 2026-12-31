@@ -427,7 +427,23 @@ impl BmsFaults {
         startup_grace: BmsStartupGrace,
         policy: BmsPolicy,
     ) -> Self {
-        if is_age_stale(sample.message_age(), policy.stale_timeout()) {
+        Self::evaluate_at_age(
+            &sample,
+            sample.message_age(),
+            &thresholds,
+            startup_grace,
+            &policy,
+        )
+    }
+
+    fn evaluate_at_age(
+        sample: &BmsSample,
+        message_age: VescSeconds,
+        thresholds: &BmsThresholds,
+        startup_grace: BmsStartupGrace,
+        policy: &BmsPolicy,
+    ) -> Self {
+        if is_age_stale(message_age, policy.stale_timeout()) {
             return match startup_grace {
                 BmsStartupGrace::Active => Self::empty(),
                 BmsStartupGrace::Elapsed => Self::CONNECTION,
@@ -504,7 +520,7 @@ impl BmsMonitor {
 
     /// Return the policy used to initialize and refresh the monitor.
     #[must_use]
-    pub const fn policy(self) -> BmsPolicy {
+    pub const fn policy(&self) -> BmsPolicy {
         self.policy
     }
 
@@ -522,18 +538,16 @@ impl BmsMonitor {
 
     /// Refresh the fault mask from the latest sample and thresholds.
     pub fn refresh(&mut self, thresholds: BmsThresholds, now: SystemInstant) {
-        let sample = if self.sample_stale {
-            self.sample
-                .with_message_age(VescSeconds::from_seconds(f32::INFINITY))
+        let message_age = if self.sample_stale {
+            VescSeconds::from_seconds(f32::INFINITY)
         } else {
             let last_push_ticks = *self.last_push_ticks.get_or_insert(now);
             let message_age = self.sample.message_age()
                 + now
                     .wrapping_duration_since(last_push_ticks)
                     .as_vesc_seconds();
-            let sample = self.sample.with_message_age(message_age);
-            self.sample_stale = is_age_stale(sample.message_age(), self.policy.stale_timeout());
-            sample
+            self.sample_stale = is_age_stale(message_age, self.policy.stale_timeout());
+            message_age
         };
         let startup_timeout_elapsed = match self.startup_grace {
             StartupGrace::Unset => {
@@ -550,29 +564,30 @@ impl BmsMonitor {
             }
             StartupGrace::Elapsed => true,
         };
-        self.faults = BmsFaults::evaluate(
-            sample,
-            thresholds,
+        self.faults = BmsFaults::evaluate_at_age(
+            &self.sample,
+            message_age,
+            &thresholds,
             BmsStartupGrace::from_elapsed(startup_timeout_elapsed),
-            self.policy,
+            &self.policy,
         );
     }
 
     /// Return whether the evaluated sample exceeded the stale timeout.
     #[must_use]
-    pub const fn is_sample_stale(self) -> bool {
+    pub const fn is_sample_stale(&self) -> bool {
         self.sample_stale
     }
 
     /// Return the latest complete BMS sample.
     #[must_use]
-    pub const fn sample(self) -> BmsSample {
+    pub const fn sample(&self) -> BmsSample {
         self.sample
     }
 
     /// Return the current evaluated BMS fault mask.
     #[must_use]
-    pub const fn faults(self) -> BmsFaults {
+    pub const fn faults(&self) -> BmsFaults {
         self.faults
     }
 }
@@ -636,7 +651,7 @@ impl BmsMonitoring {
 
     /// Return the current active fault mask, or an empty mask while disabled.
     #[must_use]
-    pub const fn faults(self) -> BmsFaults {
+    pub const fn faults(&self) -> BmsFaults {
         match self {
             Self::Disabled => BmsFaults::empty(),
             Self::Enabled(monitor) => monitor.faults(),
@@ -645,7 +660,7 @@ impl BmsMonitoring {
 
     /// Return the monitor when monitoring is enabled.
     #[must_use]
-    pub const fn monitor(self) -> Option<BmsMonitor> {
+    pub const fn monitor(&self) -> Option<&BmsMonitor> {
         match self {
             Self::Disabled => None,
             Self::Enabled(monitor) => Some(monitor),

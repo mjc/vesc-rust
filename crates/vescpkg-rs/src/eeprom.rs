@@ -1303,14 +1303,33 @@ impl<'effects> Eeprom<'effects> {
         self,
         prefix: &[u8],
     ) -> Result<(), EepromError> {
-        let mut image = [0; N];
-        let destination = image
-            .get_mut(..prefix.len())
-            .ok_or(EepromError::ImageTooLong)?;
-        for (dst, src) in destination.iter_mut().zip(prefix) {
-            *dst = *src;
+        if prefix.len() > N {
+            return Err(EepromError::ImageTooLong);
         }
-        self.write_signature_committed_image(&image)
+        if N < EepromWord::BYTE_LEN {
+            return Err(EepromError::ImageTooShort);
+        }
+
+        let range = EepromRange::try_new(
+            EepromWordOffset::from_index(0),
+            N.div_ceil(EepromWord::BYTE_LEN),
+        )
+        .map_err(|_| EepromError::AddressOverflow)?;
+        let mut offsets = range.offsets();
+        let signature_address = offsets.next().ok_or(EepromError::ImageTooShort)?;
+
+        let mut bytes = prefix.iter().copied();
+        let mut next_word =
+            || EepromWord::from_le_bytes(core::array::from_fn(|_| bytes.next().unwrap_or(0)));
+        let signature = next_word();
+
+        // Clear the signature first and restore it last, so a failed write
+        // leaves the image invalid.
+        self.write(signature_address.as_offset(), EepromWord::from_u32(0))?;
+        for address in offsets {
+            self.write(address.as_offset(), next_word())?;
+        }
+        self.write(signature_address.as_offset(), signature)
     }
 
     /// Store an owned fixed-size byte image at a typed word offset.

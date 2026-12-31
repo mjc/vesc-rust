@@ -287,6 +287,31 @@ fn signature_committed_prefix_writes_zero_pad_the_fixed_image() {
 }
 
 #[test]
+fn signature_committed_prefix_keeps_the_image_invalid_after_each_interrupted_word() {
+    for successful_writes in 0..4 {
+        let firmware = FirmwareTest::new();
+        let eeprom = firmware.eeprom().with_effects(firmware.effects());
+        assert!(eeprom.write_signature_committed_image(&[1; 12]).is_ok());
+
+        firmware.fail_eeprom_write_after(successful_writes);
+        assert_eq!(
+            eeprom.write_signature_committed_prefix::<12>(&[2; 9]),
+            Err(EepromError::FirmwareRejected),
+            "failure after {successful_writes} successful writes",
+        );
+
+        let image = eeprom
+            .read_image::<12>()
+            .expect("all words remain readable");
+        if successful_writes == 0 {
+            assert_eq!(image, [1; 12]);
+        } else {
+            assert_eq!(&image[..4], &[0; 4]);
+        }
+    }
+}
+
+#[test]
 fn byte_image_round_trips_complete_and_partial_words() {
     let firmware = FirmwareTest::new();
     let expected = [1, 2, 3, 4, 5, 6];
