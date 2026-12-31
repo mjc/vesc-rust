@@ -197,31 +197,24 @@ fn float_out_boy_command(
     Ok(Some((command, payload)))
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn log_float_out_boy_command_header_error(
     effects: &vescpkg_rs::FirmwareEffects,
     error: FloatOutBoyCommandHeaderError,
 ) {
-    let (prefix, value, suffix): (&[u8], u32, &[u8]) = match error {
-        FloatOutBoyCommandHeaderError::Truncated(len) => (
-            b"Received command data too short: ",
-            u32::try_from(len).unwrap_or(u32::MAX),
-            if len == 0 { b" bytes." } else { b" byte." },
-        ),
-        FloatOutBoyCommandHeaderError::InvalidLength(len) => (
-            b"Command data length incorrect: ",
-            u32::try_from(len).unwrap_or(u32::MAX),
-            b"",
-        ),
-        FloatOutBoyCommandHeaderError::InvalidPackageId(package_id) => {
-            (b"Invalid Package ID: ", u32::from(package_id), b"")
-        }
-    };
     let mut log = vescpkg_rs::FirmwareLog::<64>::new();
-    log.write_bytes(prefix);
-    log.write_u32(value);
-    if !suffix.is_empty() {
-        log.write_bytes(suffix);
+    match error {
+        FloatOutBoyCommandHeaderError::Truncated(len) => {
+            log.write_bytes(b"Received command data too short: ");
+            log.write_bytes(if len == 0 { b"0 bytes." } else { b"1 byte." });
+        }
+        FloatOutBoyCommandHeaderError::InvalidLength(len) => {
+            log.write_bytes(b"Command data length incorrect: ");
+            log.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
+        }
+        FloatOutBoyCommandHeaderError::InvalidPackageId(package_id) => {
+            log.write_bytes(b"Invalid Package ID: ");
+            log.write_u32(u32::from(package_id));
+        }
     }
     let _ = log.flush(effects);
 }
