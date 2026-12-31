@@ -648,6 +648,35 @@ impl RideData {
     }
 }
 
+/// Only a published IMU frame can change Main or override ride telemetry.
+#[derive(Clone, Copy)]
+pub(in crate::package) struct PublishedImu<'a>(&'a super::imu_callback::ImuToMainTelemetry);
+
+impl super::imu_callback::ImuToMainTelemetry {
+    pub(in crate::package) fn published(&self) -> Option<PublishedImu<'_>> {
+        (self.sample_seq != 0).then_some(PublishedImu(self))
+    }
+}
+
+impl<'a> PublishedImu<'a> {
+    pub(in crate::package) fn frame(self) -> &'a super::imu_callback::ImuToMainTelemetry {
+        self.0
+    }
+
+    fn update_attitude(self, ride: &mut RideData) {
+        ride.balance_pitch = self.0.balance_pitch;
+        ride.roll = self.0.roll;
+        ride.pitch = self.0.pitch;
+    }
+
+    fn update_balance(self, ride: &mut RideData, epoch: u32) {
+        if self.0.applied_balance_reset_epoch == epoch {
+            ride.balance_current = self.0.balance_current;
+            ride.booster_torque = self.0.booster_torque;
+        }
+    }
+}
+
 /// Zero-sized capability tag for the `Main`-owned `FloatOutBoyPackageState` cell
 /// (`OwnerCell<FloatOutBoyPackageState, MainStateTag>` + `OwnerPerm<MainStateTag>`).
 pub(in crate::package) struct MainStateTag;
@@ -870,12 +899,12 @@ impl FloatOutBoyShared {
         (init, tokens, imu_perms, app_perms)
     }
 
-    /// Read the latest IMU telemetry wait-free.
-    #[inline]
-    pub(in crate::package) fn read_imu_telemetry(
-        &self,
-    ) -> Option<super::imu_callback::ImuToMainTelemetry> {
-        self.imu_to_main.read()
+    pub(in crate::package) fn with_imu_sample(&self, consume: impl FnOnce(PublishedImu<'_>)) {
+        let _ = self.imu_to_main.read_with(|frame| {
+            if let Some(sample) = frame.published() {
+                consume(sample);
+            }
+        });
     }
 
     /// Attempt final teardown of the internal LED driver during package stop.
@@ -1337,24 +1366,17 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    pub(in crate::package) fn ingest_imu_telemetry(
-        &mut self,
-        tel: super::imu_callback::ImuToMainTelemetry,
-    ) {
-        if tel.sample_seq == 0 {
-            return;
-        }
+    pub(in crate::package) fn ingest_imu_telemetry(&mut self, sample: PublishedImu<'_>) {
+        let tel = sample.frame();
         if tel.sample_seq != self.last_imu_sample_seq {
             self.last_imu_sample_seq = tel.sample_seq;
             self.imu_timeout.record_sample(tel.last_sample_ticks);
-            self.all_data_payloads.balance_pitch = tel.balance_pitch;
-            self.all_data_payloads.roll = tel.roll;
-            self.all_data_payloads.pitch = tel.pitch;
+            sample.update_attitude(&mut self.all_data_payloads);
         }
-        if tel.applied_balance_reset_epoch == self.imu_events.balance_reset_epoch {
-            self.all_data_payloads.balance_current = tel.balance_current;
-            self.all_data_payloads.booster_torque = tel.booster_torque;
-        }
+        sample.update_balance(
+            &mut self.all_data_payloads,
+            self.imu_events.balance_reset_epoch,
+        );
         self.idle_brake
             .sync_from_imu(tel.brake_timer_ticks, tel.parking_brake_active);
         self.imu_filter_frequency = tel.imu_filter_frequency;

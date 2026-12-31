@@ -551,9 +551,7 @@ impl FloatOutBoyMainWorker {
                     drain_now,
                     should_terminate,
                 );
-                if let Some(tel) = shared.read_imu_telemetry() {
-                    state.ingest_imu_telemetry(tel);
-                }
+                shared.with_imu_sample(|sample| state.ingest_imu_telemetry(sample));
                 // Read time after ingesting IMU telemetry so a sample committed
                 // during sampling or drain cannot appear to be in the future.
                 let now = clock.now();

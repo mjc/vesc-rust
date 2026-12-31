@@ -161,9 +161,9 @@ impl FloatOutBoyShared {
     }
 
     pub(crate) fn sync_imu_into_state(&self) {
-        if let Some(tel) = self.read_imu_telemetry() {
-            self.with_state_mut(|state| state.ingest_imu_telemetry(tel));
-        }
+        self.with_imu_sample(|sample| {
+            self.with_state_mut(|state| state.ingest_imu_telemetry(sample));
+        });
     }
 }
 
@@ -306,7 +306,9 @@ impl FloatOutBoyPackageState {
         let (accepted, now, frame) = self
             .test_imu
             .handle_callback_sample(sample, imu_ready, attitude, sampled_at, clock, motor);
-        self.ingest_imu_telemetry(frame);
+        if let Some(sample) = frame.published() {
+            self.ingest_imu_telemetry(sample);
+        }
         accepted.then(|| (now, RecorderSampleFrame::from_imu(now, &frame)))
     }
 
@@ -337,7 +339,9 @@ impl FloatOutBoyPackageState {
         let mut frame = imu_callback::ImuToMainTelemetry::default();
         self.test_imu
             .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now, &mut frame);
-        self.ingest_imu_telemetry(frame);
+        if let Some(sample) = frame.published() {
+            self.ingest_imu_telemetry(sample);
+        }
     }
 
     pub(in crate::package) fn test_imu_core_for_test(&self) -> imu_callback::ImuCore {

@@ -45,14 +45,9 @@ fn read_merged_snapshot<'a>(
 )> {
     let (data, details) = shared.ride_telemetry.read_into_uninit(ride)?;
     let imu = shared.imu_to_main.read_into_uninit(imu)?;
-    if imu.sample_seq != 0 {
-        data.balance_pitch = imu.balance_pitch;
-        data.roll = imu.roll;
-        data.pitch = imu.pitch;
-        if imu.applied_balance_reset_epoch == details.balance_reset_epoch {
-            data.balance_current = imu.balance_current;
-            data.booster_torque = imu.booster_torque;
-        }
+    if let Some(sample) = imu.published() {
+        sample.update_attitude(data);
+        sample.update_balance(data, details.balance_reset_epoch);
     }
     Some((data, details, imu))
 }

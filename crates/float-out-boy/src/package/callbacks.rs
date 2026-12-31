@@ -284,12 +284,8 @@ fn handle_lcm_poll_packet(
     };
     if data.ride_state().run_state() != crate::protocol::FloatOutBoyRunState::Running
         && sync.lights_off_when_lifted()
-        && let Some(imu) = shared
-            .imu_to_main
-            .read_into_uninit(&mut core::mem::MaybeUninit::uninit())
-        && imu.sample_seq != 0
     {
-        *data = data.with_pitch(imu.pitch);
+        shared.with_imu_sample(|sample| *data = data.with_pitch(sample.frame().pitch));
     }
     app_data.lcm.encode_poll_reply(
         sync.external_leds_enabled(),
