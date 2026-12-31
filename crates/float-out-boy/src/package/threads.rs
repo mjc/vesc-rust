@@ -291,12 +291,6 @@ fn execute_pending_persistence(
         == ConfigPersistenceOutcome::Attempted
 }
 
-fn log_backup_store_failed(effects: &FirmwareEffects) {
-    let mut log = vescpkg_rs::FirmwareLog::<16>::new();
-    log.write_bytes(b"backup fail");
-    let _ = log.flush(effects);
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn maybe_store_odometer_backup(
     state: &FloatOutBoyPackageState,
@@ -327,7 +321,7 @@ fn maybe_store_odometer_backup(
             *backup_failed_at = None;
         } else {
             *backup_failed_at = Some(now);
-            log_backup_store_failed(io);
+            let _ = io.log_cstr(c"backup fail");
         }
     }
 }

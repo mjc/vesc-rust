@@ -592,6 +592,61 @@ impl RecordingState {
     }
 }
 
+/// A complete recorder operation, ready to apply under the recorder lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataRecorderRequest {
+    /// Read the current status without changing policy.
+    Status,
+    /// Start or stop capture.
+    Record(bool),
+    /// Set automatic start on engagement.
+    AutoStart(bool),
+    /// Set automatic stop on disengagement.
+    AutoStop(bool),
+    /// Choose a manual sample interval.
+    Decimation(NonZeroU8),
+    /// Stop capture and retrieve the field header.
+    Header,
+    /// Read records starting at a logical sample offset.
+    Data(u32),
+}
+
+/// Reason a recorder packet cannot be dispatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestError {
+    /// Missing operation or subcommand.
+    MissingData,
+    /// Missing control value.
+    MissingValue,
+    /// Truncated record offset.
+    MissingOffset,
+    /// Unrecognized operation.
+    Unknown,
+}
+
+impl TryFrom<&[u8]> for DataRecorderRequest {
+    type Error = RequestError;
+
+    fn try_from(payload: &[u8]) -> Result<Self, Self::Error> {
+        match payload {
+            [] | [_] => Err(RequestError::MissingData),
+            [1, 0, ..] => Ok(Self::Status),
+            [1, _] => Err(RequestError::MissingValue),
+            [1, command, value, ..] => Ok(match command {
+                1 => Self::Record(*value != 0),
+                2 => Self::AutoStart(*value != 0),
+                3 => Self::AutoStop(*value != 0),
+                4 => Self::Decimation(NonZeroU8::new(*value).unwrap_or(NonZeroU8::MIN)),
+                _ => Self::Status,
+            }),
+            [2, 1, ..] => Ok(Self::Header),
+            [2, 2, a, b, c, d, ..] => Ok(Self::Data(u32::from_be_bytes([*a, *b, *c, *d]))),
+            [2, 2, ..] => Err(RequestError::MissingOffset),
+            _ => Err(RequestError::Unknown),
+        }
+    }
+}
+
 /// Reply action selected by the standard VESC package recorder request protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataRecorderReply {
@@ -819,43 +874,36 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
     /// Apply one standard recorder request and return the package-specific reply action.
     #[must_use]
     pub fn handle_request(&mut self, payload: &[u8]) -> DataRecorderReply {
-        let control = payload.len() >= 2 && payload.first() == Some(&1);
-        if !self.has_capability() && !control {
-            return DataRecorderReply::None;
-        }
-        match payload {
-            [1, 1, value, ..] => {
-                if *value > 0 {
-                    self.start();
-                } else {
-                    self.stop();
-                }
-                DataRecorderReply::Status
+        DataRecorderRequest::try_from(payload).map_or(DataRecorderReply::None, |request| {
+            self.apply_request(request)
+        })
+    }
+
+    /// Apply a parsed request. Controls remain available without storage.
+    #[must_use]
+    pub fn apply_request(&mut self, request: DataRecorderRequest) -> DataRecorderReply {
+        use DataRecorderRequest as Request;
+        match request {
+            Request::Record(true) => self.start(),
+            Request::Record(false) => self.stop(),
+            Request::AutoStart(enabled) => {
+                self.policy_flags.set(DataRecorderFlags::AUTOSTART, enabled);
             }
-            [1, 2, value, ..] => {
-                self.policy_flags
-                    .set(DataRecorderFlags::AUTOSTART, *value > 0);
-                DataRecorderReply::Status
+            Request::AutoStop(enabled) => {
+                self.policy_flags.set(DataRecorderFlags::AUTOSTOP, enabled);
             }
-            [1, 3, value, ..] => {
-                self.policy_flags
-                    .set(DataRecorderFlags::AUTOSTOP, *value > 0);
-                DataRecorderReply::Status
+            Request::Decimation(interval) => self.records.set_decimation(interval),
+            Request::Status => (),
+            Request::Header | Request::Data(_) if !self.has_capability() => {
+                return DataRecorderReply::None;
             }
-            [1, 4, value, ..] => {
-                // A zero control value explicitly selects every sample, disabling auto mode.
-                self.records
-                    .set_decimation(NonZeroU8::new(*value).unwrap_or(NonZeroU8::MIN));
-                DataRecorderReply::Status
-            }
-            [1, 0, ..] | [1, _, _, ..] => DataRecorderReply::Status,
-            [2, 1, ..] => {
+            Request::Header => {
                 self.stop();
-                DataRecorderReply::Header
+                return DataRecorderReply::Header;
             }
-            [2, 2, a, b, c, d, ..] => DataRecorderReply::Data(u32::from_be_bytes([*a, *b, *c, *d])),
-            _ => DataRecorderReply::None,
+            Request::Data(offset) => return DataRecorderReply::Data(offset),
         }
+        DataRecorderReply::Status
     }
 
     /// Encode a selected reply into caller-provided storage.

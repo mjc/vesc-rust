@@ -336,6 +336,32 @@ fn unavailable_recorder_fails_closed_across_commands_flags_and_capability() {
 }
 
 #[test]
+fn rejected_requests_do_not_acquire_the_recorder_lock() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let shared = new_shared();
+        let reject_while_locked = |payload: &[u8]| {
+            shared.with_data_recorder_locked_for_test(&mut NoSlowIo::new_for_test(), || {
+                let mut effects = FirmwareEffects::new_for_test();
+                let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
+                assert_eq!(
+                    shared.prepare_data_recorder_reply(payload, &mut response, &mut effects),
+                    None
+                );
+            });
+        };
+        reject_while_locked(&[1, 4]);
+        reject_while_locked(&[2, 2, 0]);
+        reject_while_locked(&[9, 0]);
+        shared.stop_data_recorder(&mut NoSlowIo::new_for_test());
+        reject_while_locked(&[1, 0]);
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
 fn malformed_and_unknown_recorder_requests_are_recognized_noops() {
     for payload in [
         &[][..],

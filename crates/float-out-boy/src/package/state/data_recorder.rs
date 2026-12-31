@@ -4,6 +4,7 @@ use crate::protocol::{
     FloatOutBoyAppDataCommand, FloatOutBoyDataRecorderFlags, FloatOutBoyRunState,
     FloatOutBoyWheelSlipState, counted_item_ids_len, write_counted_item_ids,
 };
+use vescpkg_rs::data_recorder::{DataRecorderRequest, RequestError};
 use vescpkg_rs::{
     Angle, DataRecorder, DataRecorderProtocol, LockToken, MotorCurrent, RecordingWindow,
     SampleRate, VescSeconds,
@@ -80,25 +81,28 @@ pub(super) struct DataRecorderDomain {
     pub(super) rx: vescpkg_rs::ConsumerPerm<RecorderConsTag>,
 }
 
+/// A live recorder whose storage was installed before callbacks and workers started.
+struct AvailableRecorder<'a>(&'a FloatOutBoyShared);
+
 fn log_recorder_rejection(
     effects: &vescpkg_rs::FirmwareEffects,
-    unsupported: bool,
-    payload: &[u8],
+    error: Option<RequestError>,
+    len: usize,
 ) {
-    let mut log = vescpkg_rs::FirmwareLog::<64>::new();
-    match (unsupported, payload) {
-        (true, _) => log.write_bytes(b"Data Record not supported."),
-        (_, [] | [_]) => log.write_bytes(b"Data Record request missing data."),
-        (_, [1, 1..=u8::MAX]) => {
-            log.write_bytes(b"Data Record request missing value, length: 2");
-        }
-        (_, [2, 2, ..]) if payload.len() < 6 => {
+    let message = match error {
+        None => c"Data Record not supported.",
+        Some(RequestError::MissingData) => c"Data Record request missing data.",
+        Some(RequestError::MissingValue) => c"Data Record request missing value, length: 2",
+        Some(RequestError::MissingOffset) => {
+            let mut log = vescpkg_rs::FirmwareLog::<64>::new();
             log.write_bytes(b"Data Record request missing offset, length: ");
-            log.write_u32(u32::try_from(payload.len()).unwrap_or(u32::MAX));
+            log.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
+            let _ = log.flush(effects);
+            return;
         }
-        _ => return,
-    }
-    let _ = log.flush(effects);
+        Some(RequestError::Unknown) => return,
+    };
+    let _ = effects.log_cstr(message);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +116,19 @@ pub(in crate::package) enum RecorderStatus {
     Unavailable,
     Idle,
     Recording,
+}
+
+impl RecorderStatus {
+    fn available(recorder: &FloatOutBoyDataRecorder) -> Self {
+        if recorder
+            .flags()
+            .contains(vescpkg_rs::DataRecorderFlags::RECORDING)
+        {
+            Self::Recording
+        } else {
+            Self::Idle
+        }
+    }
 }
 
 impl vescpkg_rs::PackU32 for RecorderStatus {
@@ -191,17 +208,19 @@ pub(super) fn default_data_recorder_domain(
 }
 
 impl FloatOutBoyShared {
+    fn available_recorder(&self) -> Option<AvailableRecorder<'_>> {
+        match self.recorder_status.load() {
+            RecorderStatus::Unavailable => None,
+            RecorderStatus::Idle | RecorderStatus::Recording => Some(AvailableRecorder(self)),
+        }
+    }
+
     #[inline]
     pub(super) fn sync_recorder_flags(&self, recorder: &FloatOutBoyDataRecorder) {
-        let status = if !recorder.has_capability() {
-            RecorderStatus::Unavailable
-        } else if recorder
-            .flags()
-            .contains(vescpkg_rs::DataRecorderFlags::RECORDING)
-        {
-            RecorderStatus::Recording
+        let status = if recorder.has_capability() {
+            RecorderStatus::available(recorder)
         } else {
-            RecorderStatus::Idle
+            RecorderStatus::Unavailable
         };
         self.recorder_status.store(status);
     }
@@ -323,30 +342,51 @@ impl FloatOutBoyShared {
         response: &mut [u8],
         io: &mut vescpkg_rs::FirmwareEffects,
     ) -> Option<usize> {
+        // Production storage is installed once at startup, before any callbacks or
+        // workers can run. Status may change between idle and recording afterward,
+        // but recorder availability cannot change at this boundary.
+        let result = self.available_recorder().ok_or(None).and_then(|recorder| {
+            DataRecorderRequest::try_from(payload)
+                .map(|request| (recorder, request))
+                .map_err(Some)
+        });
+        match result {
+            Ok((recorder, request)) => recorder.reply(request, response, io),
+            Err(error) => {
+                log_recorder_rejection(io, error, payload.len());
+                None
+            }
+        }
+    }
+}
+
+impl AvailableRecorder<'_> {
+    fn reply(
+        self,
+        request: DataRecorderRequest,
+        response: &mut [u8],
+        io: &mut vescpkg_rs::FirmwareEffects,
+    ) -> Option<usize> {
+        let shared = self.0;
         let mut pending_ride = core::mem::MaybeUninit::uninit();
-        let pending_ride = self.read_ride_for_pending_recorder_frames(&mut pending_ride);
-        let (unsupported, written) = self.data_recorder.with_lock(io, |domain| {
+        let pending_ride = shared.read_ride_for_pending_recorder_frames(&mut pending_ride);
+        shared.data_recorder.with_lock(io, |domain| {
             if let Some(ride) = pending_ride {
-                self.drain_recorder_queue_locked(domain, ride);
+                shared.drain_recorder_queue_locked(domain, ride);
             }
             let recorder = &mut domain.recorder;
-            if !recorder.has_capability() {
-                return (true, None);
-            }
-            let reply = recorder.handle_request(payload);
+            let reply = recorder.apply_request(request);
             #[cfg(test)]
             let reported_capacity = Some(TEST_SAMPLE_CAPACITY);
             #[cfg(not(test))]
             let reported_capacity = None;
             let written =
                 recorder.write_reply(reply, &DATA_RECORD_PROTOCOL, reported_capacity, response);
-            self.sync_recorder_flags(recorder);
-            (false, written)
-        });
-        if written.is_none() {
-            log_recorder_rejection(io, unsupported, payload);
-        }
-        written
+            shared
+                .recorder_status
+                .store(RecorderStatus::available(recorder));
+            written
+        })
     }
 }
 

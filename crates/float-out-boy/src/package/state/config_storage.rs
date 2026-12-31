@@ -156,19 +156,6 @@ impl ParkedConfigPersistence {
 
 pub(in crate::package) use vescpkg_rs::PersistedLoadOutcome as FloatOutBoyConfigLoadOutcome;
 
-// Startup fallback logging is reachable from `package_lib_init`; an extra call
-// frame would exceed the firmware's 2 KiB Lisp evaluator stack.
-#[expect(
-    clippy::inline_always,
-    reason = "the package builder directly proves this firmware stack constraint"
-)]
-#[inline(always)]
-fn log_config_message(effects: &FirmwareEffects, message: &[u8]) {
-    let mut log = vescpkg_rs::FirmwareLog::<16>::new();
-    log.write_bytes(message);
-    let _ = log.flush(effects);
-}
-
 pub(in crate::package) fn migrate_legacy_firmware_imu_settings(effects: &FirmwareEffects) {
     let settings = effects.settings();
     let Ok(gain) = settings.imu_mahony_proportional_gain() else {
@@ -195,7 +182,7 @@ pub(super) fn load_persisted_config_into(
     slot: &mut FloatOutBoyConfig,
 ) -> FloatOutBoyConfigLoadOutcome {
     let mut image = [0_u8; FLOAT_OUT_BOY_EEPROM_LEN];
-    let (outcome, message): (_, Option<&[u8]>) = if effects
+    let (outcome, message) = if effects
         .eeprom()
         .read_bytes_at(vescpkg_rs::EepromWordOffset::from_index(0), &mut image)
         .is_ok()
@@ -209,18 +196,18 @@ pub(super) fn load_persisted_config_into(
             slot.reset_to_defaults_in_place();
             (
                 FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage,
-                Some(b"invalid".as_slice()),
+                Some(c"invalid"),
             )
         }
     } else {
         slot.reset_to_defaults_in_place();
         (
             FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure,
-            Some(b"read fail".as_slice()),
+            Some(c"read fail"),
         )
     };
     if let Some(message) = message {
-        log_config_message(effects, message);
+        let _ = effects.log_cstr(message);
     }
     outcome
 }
@@ -237,14 +224,7 @@ pub(in crate::package) fn store_persisted_config(
         .eeprom()
         .write_signature_committed_prefix::<FLOAT_OUT_BOY_EEPROM_LEN>(config)
         .is_ok();
-    log_config_message(
-        effects,
-        if stored {
-            b"saved".as_slice()
-        } else {
-            b"save fail".as_slice()
-        },
-    );
+    let _ = effects.log_cstr(if stored { c"saved" } else { c"save fail" });
     stored
 }
 
