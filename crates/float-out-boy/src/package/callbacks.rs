@@ -254,18 +254,21 @@ fn handle_lcm_poll_packet(
     payload: &[u8],
 ) -> bool {
     let sync = app_data.sync_lcm(shared);
-    let mut snapshot = super::state::packet_response::RideTelemetrySnapshot::default();
-    if !shared.ride_telemetry.read_into(&mut snapshot) {
+    let mut ride = core::mem::MaybeUninit::uninit();
+    let Some((data, _)) = shared.ride_telemetry.read_into_uninit(&mut ride) else {
         return false;
-    }
-    let mut imu = super::imu_callback::ImuToMainTelemetry::default();
-    if shared.imu_to_main.read_into(&mut imu) && imu.sample_seq != 0 {
-        snapshot.ride_data = snapshot.ride_data.with_pitch(imu.pitch);
+    };
+    if let Some(imu) = shared
+        .imu_to_main
+        .read_into_uninit(&mut core::mem::MaybeUninit::uninit())
+        && imu.sample_seq != 0
+    {
+        *data = data.with_pitch(imu.pitch);
     }
     app_data.lcm.encode_poll_reply(
         sync.external_leds_enabled,
         sync.lights_off_when_lifted,
-        &snapshot.ride_data,
+        data,
         payload,
         telemetry,
         reply,

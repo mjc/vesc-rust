@@ -720,39 +720,37 @@ fn read_led_frame(
     mail: &AuxLedState,
     firmware: Firmware,
 ) -> Option<FloatOutBoyLedUpdate> {
-    let mut frame = None;
-    let _ = shared.ride_telemetry.read_with(|ride| {
-        let ride_state = ride.ride_data.ride_state();
-        if ride_state.run_state() != FloatOutBoyRunState::Startup {
-            let telemetry = firmware.telemetry();
-            let (motor_current_saturation, battery_current_saturation) = ride
-                .ride_data
-                .current_saturations(mail.motor_limits, mail.battery_limits);
-            frame = Some(FloatOutBoyLedUpdate {
-                run_state: ride_state.run_state(),
-                mode: ride_state.mode(),
-                travel_direction: if ride_state.darkride().is_active() {
-                    FloatOutBoyLedTravelDirection::Reversed
-                } else {
-                    FloatOutBoyLedTravelDirection::Normal
-                },
-                footpad: ride.ride_data.footpad().state(),
-                pitch_degrees: ride.ride_data.pitch().as_degrees(),
-                distance: telemetry.signed_trip_distance().distance().as_meters(),
-                battery_level: telemetry.battery_level().as_fraction(),
-                duty_cycle: ride.ride_data.duty_cycle().ratio().as_ratio(),
-                motor_current_saturation,
-                battery_current_saturation,
-                moving: telemetry
-                    .electrical_speed()
-                    .rpm()
-                    .as_revolutions_per_minute()
-                    .abs()
-                    > 10.0,
-            });
-        }
-    });
-    frame
+    let mut ride = core::mem::MaybeUninit::uninit();
+    let (data, _) = shared.ride_telemetry.read_into_uninit(&mut ride)?;
+    let ride_state = data.ride_state();
+    if ride_state.run_state() == FloatOutBoyRunState::Startup {
+        return None;
+    }
+    let telemetry = firmware.telemetry();
+    let (motor_current_saturation, battery_current_saturation) =
+        data.current_saturations(mail.motor_limits, mail.battery_limits);
+    Some(FloatOutBoyLedUpdate {
+        run_state: ride_state.run_state(),
+        mode: ride_state.mode(),
+        travel_direction: if ride_state.darkride().is_active() {
+            FloatOutBoyLedTravelDirection::Reversed
+        } else {
+            FloatOutBoyLedTravelDirection::Normal
+        },
+        footpad: data.footpad().state(),
+        pitch_degrees: data.pitch().as_degrees(),
+        distance: telemetry.signed_trip_distance().distance().as_meters(),
+        battery_level: telemetry.battery_level().as_fraction(),
+        duty_cycle: data.duty_cycle().ratio().as_ratio(),
+        motor_current_saturation,
+        battery_current_saturation,
+        moving: telemetry
+            .electrical_speed()
+            .rpm()
+            .as_revolutions_per_minute()
+            .abs()
+            > 10.0,
+    })
 }
 
 pub(crate) struct FloatOutBoyAuxWorker {

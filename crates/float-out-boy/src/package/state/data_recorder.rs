@@ -106,7 +106,7 @@ pub(super) fn encode_sample(
     ride: &super::packet_response::RideTelemetrySnapshot,
     frame: RecorderSampleFrame,
 ) -> [u8; SAMPLE_SIZE] {
-    let ride_data = &ride.ride_data;
+    let (ride_data, details) = ride;
     let ride_state = ride_data.ride_state();
     let setpoints = ride_data.setpoints();
     let flags = ride_state.setpoint_adjustment().id() << 4
@@ -130,7 +130,7 @@ pub(super) fn encode_sample(
         setpoints.atr().as_degrees(),
         setpoints.torque_tilt().as_degrees(),
         frame.balance_current.current().as_amps(),
-        ride.atr_transition_boost,
+        details.atr_transition_boost,
     ];
     let mut sample = [0_u8; SAMPLE_SIZE];
     sample[4] = flags;
@@ -173,14 +173,14 @@ impl FloatOutBoyShared {
         }
     }
 
-    fn read_ride_for_pending_recorder_frames(
+    fn read_ride_for_pending_recorder_frames<'a>(
         &self,
-        ride: &mut super::packet_response::RideTelemetrySnapshot,
-    ) -> bool {
+        slot: &'a mut core::mem::MaybeUninit<super::packet_response::RideTelemetrySnapshot>,
+    ) -> Option<&'a super::packet_response::RideTelemetrySnapshot> {
         if self.recorder_queue.is_empty() {
-            return false;
+            return None;
         }
-        self.ride_telemetry.read_into(ride)
+        Some(self.ride_telemetry.read_into_uninit(slot)?)
     }
 
     fn drain_recorder_queue_locked(
@@ -205,12 +205,12 @@ impl FloatOutBoyShared {
     /// unavailable, or `data_recorder` is currently locked by another thread.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn try_drain_recorder_queue(&self, token: &mut impl LockToken) {
-        let mut ride = super::packet_response::RideTelemetrySnapshot::default();
-        if !self.read_ride_for_pending_recorder_frames(&mut ride) {
+        let mut ride = core::mem::MaybeUninit::uninit();
+        let Some(ride) = self.read_ride_for_pending_recorder_frames(&mut ride) else {
             return;
-        }
+        };
         let _ = self.data_recorder.try_with_lock(token, |domain| {
-            self.drain_recorder_queue_locked(domain, &ride);
+            self.drain_recorder_queue_locked(domain, ride);
         });
     }
 
@@ -266,12 +266,15 @@ impl FloatOutBoyShared {
         token: &mut impl LockToken,
     ) {
         let engage = matches!(trigger, DataRecorderTrigger::Start);
-        let mut pending_ride = super::packet_response::RideTelemetrySnapshot::default();
-        let has_pending_ride =
-            !engage && self.read_ride_for_pending_recorder_frames(&mut pending_ride);
+        let mut pending_ride = core::mem::MaybeUninit::uninit();
+        let pending_ride = if engage {
+            None
+        } else {
+            self.read_ride_for_pending_recorder_frames(&mut pending_ride)
+        };
         self.data_recorder.with_lock(token, |domain| {
-            if has_pending_ride {
-                self.drain_recorder_queue_locked(domain, &pending_ride);
+            if let Some(ride) = pending_ride {
+                self.drain_recorder_queue_locked(domain, ride);
             }
             domain.recorder.trigger(engage);
             self.sync_recorder_flags(&domain.recorder);
@@ -294,11 +297,11 @@ impl FloatOutBoyShared {
         response: &mut [u8],
         io: &mut vescpkg_rs::FirmwareEffects,
     ) -> Option<usize> {
-        let mut pending_ride = super::packet_response::RideTelemetrySnapshot::default();
-        let has_pending_ride = self.read_ride_for_pending_recorder_frames(&mut pending_ride);
+        let mut pending_ride = core::mem::MaybeUninit::uninit();
+        let pending_ride = self.read_ride_for_pending_recorder_frames(&mut pending_ride);
         let (unsupported, written) = self.data_recorder.with_lock(io, |domain| {
-            if has_pending_ride {
-                self.drain_recorder_queue_locked(domain, &pending_ride);
+            if let Some(ride) = pending_ride {
+                self.drain_recorder_queue_locked(domain, ride);
             }
             let recorder = &mut domain.recorder;
             if !recorder.has_capability() {

@@ -1,6 +1,7 @@
 //! [`SeqlockField`] implementations for primitives, standard containers,
 //! physical units, and SDK value types.
 
+use crate::pin_init::{InitOk, PinUninit};
 use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroU8, NonZeroU16, NonZeroU32};
 use core::sync::atomic::{
     AtomicI8, AtomicI16, AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering,
@@ -499,10 +500,25 @@ impl<A: SeqlockField, B: SeqlockField> SeqlockField for (A, B) {
 
     #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        (
-            A::load_relaxed(&storage.first),
-            B::load_relaxed(&storage.second),
-        )
+        crate::__macro_support::seqlock_load_via_into::<Self>(storage)
+    }
+
+    #[inline]
+    fn load_relaxed_into<'a>(
+        storage: &Self::Storage,
+        mut slot: PinUninit<'a, Self>,
+    ) -> InitOk<'a, Self> {
+        let dst = slot.get_mut().as_mut_ptr();
+        // SAFETY: Project each disjoint, aligned field of the exclusive tuple
+        // slot without forming a reference to an uninitialized A or B. Both
+        // initializers finish in place before we report a complete tuple.
+        unsafe {
+            let first = &raw mut (*dst).0;
+            let second = &raw mut (*dst).1;
+            let _ = A::load_relaxed_into(&storage.first, PinUninit::new(&mut *first.cast()));
+            let _ = B::load_relaxed_into(&storage.second, PinUninit::new(&mut *second.cast()));
+            slot.init_ok()
+        }
     }
 }
 

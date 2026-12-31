@@ -934,8 +934,11 @@ impl FloatOutBoyShared {
         state: &FloatOutBoyPackageState,
         perm: &mut vescpkg_rs::WriterPerm<MainWriterTag>,
     ) {
-        let snapshot = state.ride_telemetry_snapshot();
-        self.ride_telemetry.write_ref(perm, &snapshot);
+        self.ride_telemetry.write_pair_ref(
+            perm,
+            &state.all_data_payloads,
+            &state.ride_telemetry_details(),
+        );
     }
 
     #[cold]
@@ -1256,11 +1259,15 @@ impl FloatOutBoyPackageState {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn ride_telemetry_snapshot(
         &self,
     ) -> packet_response::RideTelemetrySnapshot {
-        packet_response::RideTelemetrySnapshot {
-            ride_data: self.all_data_payloads,
+        (self.all_data_payloads, self.ride_telemetry_details())
+    }
+
+    fn ride_telemetry_details(&self) -> packet_response::RideTelemetryDetails {
+        packet_response::RideTelemetryDetails {
             motor_duty_raw: self.motor_duty_raw,
             remote_input: self.remote_control.input(),
             atr_accel_diff: self.atr.accel_diff,
@@ -1270,7 +1277,6 @@ impl FloatOutBoyPackageState {
             fatal_error: self.alert_tracker.fatal_error(),
             active_alert_mask: self.alert_tracker.active_alert_mask(),
             balance_reset_epoch: self.imu_events.balance_reset_epoch,
-            beeper_enabled: self.config.beeper_enabled(),
         }
     }
 
