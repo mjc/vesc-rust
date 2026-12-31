@@ -46,7 +46,7 @@ const _: () = assert!(core::mem::size_of::<MainCommand>() <= 20);
 
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
-    lcm_synced_gen: u8,
+    lcm_config: LcmSyncSnapshot,
     main_cmd_tx: vescpkg_rs::ProducerPerm<MainCmdProdTag>,
     lights_override_mask: u8,
     lights_override_value: u8,
@@ -59,7 +59,7 @@ impl FloatOutBoyAppData {
     ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(FloatOutBoyAppData {
             lcm: lcm::LcmState::init_in_place(),
-            lcm_synced_gen: 0,
+            lcm_config: LcmSyncSnapshot::default(),
             main_cmd_tx: perms.main_cmd_tx,
             lights_override_mask: 0,
             lights_override_value: 0,
@@ -69,9 +69,9 @@ impl FloatOutBoyAppData {
 
     #[inline]
     fn sync_lcm(&mut self, shared: &FloatOutBoyShared) -> LcmSyncSnapshot {
-        let sync = shared.lcm_sync.load();
-        if sync.config_generation != self.lcm_synced_gen {
-            self.lcm_synced_gen = sync.config_generation;
+        let sync = shared.lcm_sync.swap(LcmSyncSnapshot::default());
+        if sync.pending {
+            self.lcm_config = sync;
             self.lcm.set_configured_brightness(
                 sync.external_leds_enabled,
                 [
@@ -81,7 +81,7 @@ impl FloatOutBoyAppData {
                 ],
             );
         }
-        sync
+        self.lcm_config
     }
 
     #[inline]

@@ -16,7 +16,7 @@ impl super::FloatOutBoyAppData {
     pub(in crate::package) fn from_perms_for_test(perms: super::AppDataChannelPerms) -> Self {
         Self {
             lcm: super::lcm::LcmState::new(),
-            lcm_synced_gen: 0,
+            lcm_config: super::LcmSyncSnapshot::default(),
             main_cmd_tx: perms.main_cmd_tx,
             lights_override_mask: 0,
             lights_override_value: 0,

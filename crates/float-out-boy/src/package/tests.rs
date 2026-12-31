@@ -543,3 +543,36 @@ fn lights_reply_tracks_only_commands_accepted_by_main() {
         assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
 }
+
+#[test]
+fn external_brightness_survives_any_number_of_unread_updates() {
+    use crate::protocol::FloatOutBoyAppDataCommand as Cmd;
+    let fw = FirmwareTest::new();
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+    let mut cfg = default_float_out_boy_config_bytes();
+    cfg[232] = crate::leds::FloatOutBoyLedMode::External.id();
+    cfg[201..203].copy_from_slice(&8200_u16.to_be_bytes());
+    assert_eq!(pkg.set_custom_config(&cfg), Ok(()));
+    main.step().unwrap();
+    main.step().unwrap();
+    let brightness = || {
+        pkg.dispatch_app_data(&[101, Cmd::LcmLightInfo.id()])
+            .unwrap()
+            .as_bytes()
+            .unwrap()[3]
+    };
+    assert_eq!(brightness(), 82);
+    for (n, value, expected) in [(64, 0, 0), (63, 3, 82), (65, 0, 0), (128, 0, 0)] {
+        let _ = pkg.dispatch_app_data(&[101, Cmd::LcmLightCtrl.id(), 17, 22, 33]);
+        main.step().unwrap();
+        assert_eq!(brightness(), 17);
+        for _ in 0..n {
+            let _ = pkg.dispatch_app_data(&[101, Cmd::LightsControl.id(), 0, 0, 0, 3, value]);
+            main.step().unwrap();
+        }
+        assert_eq!(brightness(), expected, "after {n} updates");
+        assert_eq!(brightness(), expected);
+    }
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}

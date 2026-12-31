@@ -22,21 +22,10 @@ use vesc_protocol::buffer::saturating_round_f32_to_i16;
 
 const LCM_EXTERNAL_LEDS_FLAG: u8 = 1 << 0; // overall bit 24
 const LCM_LIGHTS_OFF_LIFTED_FLAG: u8 = 1 << 1; // overall bit 25
-const LCM_CONFIG_GEN_SHIFT: u32 = 2; // overall bits 26..32
-const LCM_CONFIG_GEN_MASK: u8 = 0x3f;
+const LCM_PENDING: u8 = 1 << 2;
 
-/// Snapshot of the single-word LCM synchronization state published from `Main`
-/// to `AppData`.
-///
-/// Bit layout inside the packed `u32`:
-/// - bits `0..8`: `riding_brightness` (`u8`)
-/// - bits `8..16`: `idle_brightness` (`u8`)
-/// - bits `16..24`: `status_brightness` (`u8`)
-/// - bit `24`: `external_leds_enabled`
-/// - bit `25`: `lights_off_when_lifted`
-/// - bits `26..32`: 6-bit wrapping `config_generation` (`0..=63`) so `AppData`
-///   can distinguish fresh configured brightness pushes from live
-///   `LcmLightCtrl` overrides.
+/// A configured brightness update. Main replaces this whole word on refresh.
+/// `AppData` consumes it once, so a live override survives ordinary polling.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) struct LcmSyncSnapshot {
     pub(in crate::package) riding_brightness: u8,
@@ -44,15 +33,14 @@ pub(in crate::package) struct LcmSyncSnapshot {
     pub(in crate::package) status_brightness: u8,
     pub(in crate::package) external_leds_enabled: bool,
     pub(in crate::package) lights_off_when_lifted: bool,
-    pub(in crate::package) config_generation: u8,
+    pub(in crate::package) pending: bool,
 }
 
 impl LcmSyncSnapshot {
-    /// Pack all fields into a single `u32` (bits `26..32` hold `config_generation & 0x3f`).
     #[inline]
     #[must_use]
     pub(in crate::package) const fn pack(self) -> u32 {
-        let mut flags = (self.config_generation & LCM_CONFIG_GEN_MASK) << LCM_CONFIG_GEN_SHIFT;
+        let mut flags = if self.pending { LCM_PENDING } else { 0 };
         if self.external_leds_enabled {
             flags |= LCM_EXTERNAL_LEDS_FLAG;
         }
@@ -78,15 +66,8 @@ impl LcmSyncSnapshot {
             status_brightness,
             external_leds_enabled: flags & LCM_EXTERNAL_LEDS_FLAG != 0,
             lights_off_when_lifted: flags & LCM_LIGHTS_OFF_LIFTED_FLAG != 0,
-            config_generation: flags >> LCM_CONFIG_GEN_SHIFT,
+            pending: flags & LCM_PENDING != 0,
         }
-    }
-
-    /// Advance the 6-bit brightness config generation with wraparound (`0..=63`).
-    #[inline]
-    #[must_use]
-    pub(in crate::package) const fn next_config_generation(current: u8) -> u8 {
-        current.wrapping_add(1) & LCM_CONFIG_GEN_MASK
     }
 }
 
@@ -400,14 +381,19 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn lcm_sync_snapshot(&self) -> LcmSyncSnapshot {
-        let [riding_brightness, idle_brightness, status_brightness] = self.lcm_external_brightness;
+        let [riding_brightness, idle_brightness, status_brightness] =
+            if self.external_leds_enabled() {
+                configured_brightness(&self.config, self.led_runtime_status())
+            } else {
+                [0; 3]
+            };
         LcmSyncSnapshot {
             riding_brightness,
             idle_brightness,
             status_brightness,
             external_leds_enabled: self.external_leds_enabled(),
             lights_off_when_lifted: self.config.lights_off_when_lifted(),
-            config_generation: self.lcm_config_gen,
+            pending: true,
         }
     }
 
@@ -434,6 +420,13 @@ impl FloatOutBoyPackageState {
                 crate::config::FloatOutBoyConfigImage::HARDWARE_LED_MODE_FIELD,
                 vescpkg_rs::WireByte::new(mode.id()),
             );
+        });
+        // Mode-only fixtures have no configured brightness until the first refresh.
+        self.pending_lcm = Some(LcmSyncSnapshot {
+            pending: true,
+            external_leds_enabled: mode.uses_external_leds(),
+            lights_off_when_lifted: self.config.lights_off_when_lifted(),
+            ..LcmSyncSnapshot::default()
         });
     }
 }

@@ -917,7 +917,9 @@ impl FloatOutBoyShared {
         if (force_all && aux_time.is_some()) || (!force_all && state.should_publish_main_to_aux()) {
             self.publish_main_to_aux(state, &mut tx.tx, aux_time);
         }
-        self.lcm_sync.store(state.lcm_sync_snapshot());
+        if let Some(update) = state.pending_lcm.take() {
+            self.lcm_sync.store(update);
+        }
     }
 
     #[cold]
@@ -1059,8 +1061,7 @@ pub struct FloatOutBoyPackageState {
     parked_persistence: ParkedConfigPersistence,
     startup: StartupConfig,
     alert_tracker: vescpkg_rs::FirmwareFaultHistory<20>,
-    lcm_config_gen: u8,
-    lcm_external_brightness: [u8; 3],
+    pending_lcm: Option<lcm::LcmSyncSnapshot>,
     lights_cmd_ack: u8,
     led_runtime_overrides: LedRuntimeOverrides,
     pub(in crate::package) beeper: FloatOutBoyBeeper,
@@ -1143,8 +1144,6 @@ impl FloatOutBoyPackageState {
                 vescpkg_rs::init_zeroed_in_place!(FloatOutBoyPackageState {
                     zeroed {
                         all_data_payloads: RideData::default_in_place(),
-                        lcm_config_gen: vescpkg_rs::pin_init::zeroed(),
-                        lcm_external_brightness: vescpkg_rs::pin_init::zeroed(),
                         lights_cmd_ack: vescpkg_rs::pin_init::zeroed(),
                         traction_control: vescpkg_rs::pin_init::zeroed(),
                         last_imu_sample_seq: vescpkg_rs::pin_init::zeroed(),
@@ -1195,6 +1194,7 @@ impl FloatOutBoyPackageState {
                     last_imu_filter_frequency: vescpkg_rs::SampleRate::from_hertz(620.0),
                     main_filters_state: MainFiltersState::Dirty,
                     main_to_aux_publish: AuxPublishState::Pending,
+                    pending_lcm: None,
                     pending_config_ack: None,
                     active_config_dirty: true,
                     alerts_dirty: true,
