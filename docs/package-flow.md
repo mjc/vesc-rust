@@ -127,9 +127,14 @@ path.
 
 Supported `[package.metadata.vescpkg]` keys are `name`, `version`,
 `audit-builtins` (default `true`), `deny-panic` (default `false`),
-`qml-fullscreen` (default `false`), `capabilities`, `qml`, `readme` and
-`description`. The last three are accepted for compatibility. Assets come
-from the package directory.
+`deny-double-soft-float` (default `true`), `deny-alloc` (default `false`),
+`allow-alloc-feature`, `qml-fullscreen` (default `false`), `capabilities`,
+`qml`, `readme` and `description`. When `deny-alloc` is true,
+`allow-alloc-feature` names a Cargo feature whose resolved activation opts
+that package out of the allocator-symbol audit. Cargo's resolved package
+features are used, including defaults and indirect feature activation. The
+last three keys are accepted for compatibility. Assets come from the package
+directory.
 
 `cargo vesc resolve --json` reports the selected source path and implemented
 operations in `capabilities`. Optional manifest hints appear separately in

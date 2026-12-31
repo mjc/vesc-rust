@@ -307,12 +307,14 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: true,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
 
     assert_eq!(
-        package.audit_options(None, false, None),
+        package.audit_options(None, false),
         crate::elf_audit::AuditOptions {
             audit_builtins: true,
             strict_writable_and_got: true,
@@ -322,7 +324,7 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
         }
     );
     assert_eq!(
-        package.audit_options(Some(false), true, None),
+        package.audit_options(Some(false), true),
         crate::elf_audit::AuditOptions {
             audit_builtins: false,
             strict_writable_and_got: true,
@@ -331,17 +333,95 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
             deny_alloc: true,
         }
     );
-    assert!(!package.audit_options(None, false, Some("alloc")).deny_alloc);
-    assert!(
-        !package
-            .audit_options(None, false, Some("alloc,other"))
-            .deny_alloc
-    );
-    assert!(
-        package
-            .audit_options(None, false, Some("allocator"))
-            .deny_alloc
-    );
+    assert!(package.audit_options(None, false).deny_alloc);
+
+    let mut opted_in = package;
+    opted_in.allow_alloc_feature = Some("alloc".to_owned());
+    opted_in.resolved_features.insert("alloc".to_owned());
+    assert!(!opted_in.audit_options(None, false).deny_alloc);
+}
+
+#[test]
+fn alloc_audit_opt_in_uses_cargo_resolved_package_features() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("src")).unwrap();
+    fs::write(temp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname = \"audit-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[package.metadata.vescpkg]\ndeny-alloc = true\nallow-alloc-feature = \"alloc\"\n\n[features]\ndefault = [\"wrapped-alloc\"]\nwrapped-alloc = [\"alloc\"]\nalloc = []\n",
+    )
+    .unwrap();
+
+    let default_metadata = super::run_cargo_metadata(temp.path(), None, false, None).unwrap();
+    let defaults = select_payload(
+        temp.path(),
+        &default_metadata,
+        Some("audit-fixture"),
+        None,
+        &TargetSelection::Auto,
+    )
+    .unwrap();
+    assert!(defaults.resolved_features.contains("alloc"));
+    assert!(!defaults.audit_options(None, false).deny_alloc);
+
+    let forwarded_metadata =
+        super::run_cargo_metadata(temp.path(), None, false, Some("audit-fixture/alloc")).unwrap();
+    let forwarded = select_payload(
+        temp.path(),
+        &forwarded_metadata,
+        Some("audit-fixture"),
+        None,
+        &TargetSelection::Auto,
+    )
+    .unwrap();
+    assert!(forwarded.resolved_features.contains("alloc"));
+    assert!(!forwarded.audit_options(None, false).deny_alloc);
+
+    let no_opt_in_manifest = fs::read_to_string(temp.path().join("Cargo.toml"))
+        .unwrap()
+        .replace("allow-alloc-feature = \"alloc\"\n", "");
+    fs::write(temp.path().join("Cargo.toml"), no_opt_in_manifest).unwrap();
+    let explicit_deny_metadata =
+        super::run_cargo_metadata(temp.path(), None, false, Some("alloc")).unwrap();
+    let explicit_deny = select_payload(
+        temp.path(),
+        &explicit_deny_metadata,
+        Some("audit-fixture"),
+        None,
+        &TargetSelection::Auto,
+    )
+    .unwrap();
+    assert!(explicit_deny.resolved_features.contains("alloc"));
+    assert!(explicit_deny.audit_options(None, false).deny_alloc);
+
+    let unrelated = temp.path().join("unrelated");
+    fs::create_dir_all(unrelated.join("src")).unwrap();
+    fs::write(unrelated.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        unrelated.join("Cargo.toml"),
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[package.metadata.vescpkg]\ndeny-alloc = true\n\n[features]\nalloc = []\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("Cargo.toml"),
+        format!(
+            "{}\n[workspace]\nmembers = [\"unrelated\"]\n",
+            fs::read_to_string(temp.path().join("Cargo.toml")).unwrap()
+        ),
+    )
+    .unwrap();
+    let unrelated_metadata =
+        super::run_cargo_metadata(temp.path(), None, false, Some("unrelated/alloc")).unwrap();
+    let unrelated_package = select_payload(
+        temp.path(),
+        &unrelated_metadata,
+        Some("unrelated"),
+        None,
+        &TargetSelection::Auto,
+    )
+    .unwrap();
+    assert!(unrelated_package.resolved_features.contains("alloc"));
+    assert!(unrelated_package.audit_options(None, false).deny_alloc);
 }
 
 #[test]
@@ -406,6 +486,8 @@ fn builds_and_decodes_a_fullscreen_qml_package() {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -468,6 +550,8 @@ fn icon_fixture() -> (tempfile::TempDir, PackageMetadata) {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -566,6 +650,8 @@ fn rejects_descriptor_paths_that_do_not_match_the_staged_artifact() {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -602,6 +688,8 @@ fn staticlib_build_uses_cargo_rustc_without_overriding_configured_flags() {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -659,6 +747,8 @@ fn binary_build_uses_pic_for_the_selected_cargo_target() {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -732,6 +822,8 @@ fn selects_only_matching_build_artifacts() {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -784,6 +876,8 @@ fn selects_staticlib_archive_from_build_artifacts() {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };
@@ -873,6 +967,8 @@ fn nested_build_script_command_isolates_target_dir_and_rustflags() {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
     };

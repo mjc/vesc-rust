@@ -12,6 +12,7 @@ version = "0.1.0"
 audit-builtins = true
 deny-panic = true
 deny-alloc = true
+allow-alloc-feature = "alloc"
 
 [lints]
 workspace = true
