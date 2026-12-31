@@ -313,20 +313,23 @@ fn handle_lights_control_packet(
     if let [_, _, _, mask, value, ..] = payload
         && *mask != 0
     {
-        app_data.lights_override_mask |= *mask & 0x03;
-        if *mask & 1 != 0 {
-            app_data.lights_override_value = (app_data.lights_override_value & !1) | (*value & 1);
+        let seq = app_data.lights_cmd_seq.wrapping_add(1) & 0x3f;
+        // Only accepted commands can be acknowledged by Main. Preserve any
+        // older pending bits when a newer request cannot enter the queue.
+        if app_data.push_main_cmd(
+            shared,
+            MainCommand::LightsControl {
+                mask: *mask,
+                value: *value,
+                seq,
+            },
+        ) {
+            let bits = *mask & 3;
+            app_data.lights_override_mask |= bits;
+            app_data.lights_override_value =
+                (app_data.lights_override_value & !bits) | (*value & bits);
+            app_data.lights_cmd_seq = seq;
         }
-        if *mask & 2 != 0 {
-            app_data.lights_override_value = (app_data.lights_override_value & !2) | (*value & 2);
-        }
-        app_data.lights_cmd_seq = app_data.lights_cmd_seq.wrapping_add(1) & 0x3f;
-        let cmd = MainCommand::LightsControl {
-            mask: *mask,
-            value: *value,
-            seq: app_data.lights_cmd_seq,
-        };
-        let _ = app_data.push_main_cmd(shared, cmd);
     }
     let enabled = if app_data.lights_override_mask & 1 != 0 {
         app_data.lights_override_value & 1 != 0

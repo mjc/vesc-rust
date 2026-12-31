@@ -512,3 +512,34 @@ fn runtime_flags_pack_and_unpack_every_field() {
         }
     }
 }
+
+#[test]
+fn lights_reply_tracks_only_commands_accepted_by_main() {
+    use crate::protocol::FloatOutBoyAppDataCommand as Cmd;
+    for occupied in [15, 16] {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+        let lights = |mask, value| {
+            let packet = [101, Cmd::LightsControl.id(), 0, 0, 0, mask, value];
+            pkg.dispatch_app_data(&packet).unwrap().as_bytes().unwrap()[2]
+        };
+        assert_eq!(lights(0, 0), 3);
+        // Keep a partial override in flight when the next request is rejected.
+        assert_eq!(lights(1, 0), 2);
+        for _ in 1..occupied {
+            let _ = pkg.dispatch_app_data(&[101, Cmd::AlertsControl.id(), 1]);
+        }
+        assert_eq!(pkg.shared().main_cmd_queue.len(), occupied);
+        let expected = if occupied == 15 { 0 } else { 2 };
+        assert_eq!(lights(2, 0), expected);
+        assert_eq!(lights(0, 0), expected);
+        main.step().unwrap();
+        assert_eq!(lights(0, 0), expected);
+        let flags = pkg.shared().runtime_flags();
+        assert!(!flags.lights_enabled());
+        assert_eq!(flags.headlights_enabled(), expected == 2);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+}
