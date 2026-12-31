@@ -94,10 +94,11 @@ fn log_recorder_rejection(
         Some(RequestError::MissingData) => c"Data Record request missing data.",
         Some(RequestError::MissingValue) => c"Data Record request missing value, length: 2",
         Some(RequestError::MissingOffset) => {
-            let mut log = vescpkg_rs::FirmwareLog::<64>::new();
-            log.write_bytes(b"Data Record request missing offset, length: ");
-            log.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
-            let _ = log.flush(effects);
+            let _ = vescpkg_rs::FirmwareLog::<64>::send_decimal(
+                effects,
+                c"Data Record request missing offset, length: ",
+                u32::try_from(len).unwrap_or(u32::MAX),
+            );
             return;
         }
         Some(RequestError::Unknown) => return,

@@ -25,6 +25,20 @@ impl_error!(LogError {
     Unsupported => "firmware logging is unavailable",
 });
 
+fn decimal_bytes(buffer: &mut [u8; 10], mut value: u32) -> &[u8] {
+    let mut remaining = buffer.iter_mut().rev();
+    for slot in remaining.by_ref() {
+        let (next, digit) = value.div_rem_const::<10>();
+        *slot = b'0' + u8::try_from(digit).unwrap_or(0);
+        if next == 0 {
+            break;
+        }
+        value = next;
+    }
+    let start = remaining.len();
+    buffer.get(start..).unwrap_or_default()
+}
+
 struct LogWriter<'a> {
     bytes: &'a mut [u8],
     len: &'a mut usize,
@@ -67,23 +81,8 @@ impl LogWriter<'_> {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn write_u32(&mut self, mut value: u32) {
-        let mut buf = [0_u8; 10];
-        let mut pos = buf.len();
-        loop {
-            pos = pos.saturating_sub(1);
-            let (next, digit) = value.div_rem_const::<10>();
-            if let Some(slot) = buf.get_mut(pos) {
-                *slot = b'0' + u8::try_from(digit).unwrap_or(0);
-            }
-            value = next;
-            if value == 0 {
-                break;
-            }
-        }
-        if let Some(slice) = buf.get(pos..) {
-            self.write_bytes(slice);
-        }
+    fn write_u32(&mut self, value: u32) {
+        self.write_bytes(decimal_bytes(&mut [0; 10], value));
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -112,7 +111,6 @@ impl LogWriter<'_> {
     }
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
 fn flush_log(
     bytes: &[u8],
     len: usize,
@@ -141,6 +139,29 @@ pub struct FirmwareLog<const CAPACITY: usize> {
 }
 
 impl<const CAPACITY: usize> FirmwareLog<CAPACITY> {
+    /// Send a C string prefix followed by a decimal number. Both parts are
+    /// NUL-free by construction, so only the combined length needs checking.
+    pub fn send_decimal(
+        effects: &crate::FirmwareEffects,
+        prefix: &core::ffi::CStr,
+        value: u32,
+    ) -> Result<(), LogError> {
+        let mut log = Self::new();
+        let (_, mut out) = log.bytes.split_last_mut().ok_or(LogError::Truncated)?;
+        let mut digits = [0; 10];
+        for part in [prefix.to_bytes(), decimal_bytes(&mut digits, value)] {
+            let (dst, rest) = out
+                .split_at_mut_checked(part.len())
+                .ok_or(LogError::Truncated)?;
+            for (slot, byte) in dst.iter_mut().zip(part) {
+                *slot = *byte;
+            }
+            out = rest;
+            log.len += part.len();
+        }
+        log.flush(effects).map(drop)
+    }
+
     /// Create an empty log. One byte is reserved for the firmware C terminator.
     ///
     /// `CAPACITY` must be at least 1; zero-capacity logs are rejected at

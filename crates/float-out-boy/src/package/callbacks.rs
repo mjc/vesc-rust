@@ -187,7 +187,8 @@ impl FloatOutBoyAppData {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyCommandHeaderError {
-    Truncated(usize),
+    Empty,
+    MissingCommand,
     InvalidPackageId(u8),
     InvalidLength(usize),
 }
@@ -197,38 +198,45 @@ fn float_out_boy_command(
 ) -> Result<Option<(FloatOutBoyAppDataCommand, &[u8])>, FloatOutBoyCommandHeaderError> {
     use FloatOutBoyAppDataCommand as Command;
 
-    let [package_id, command, payload @ ..] = bytes else {
-        return Err(FloatOutBoyCommandHeaderError::Truncated(bytes.len()));
-    };
-    if *package_id != FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID {
-        return Err(FloatOutBoyCommandHeaderError::InvalidPackageId(*package_id));
+    use FloatOutBoyCommandHeaderError as Error;
+    match bytes {
+        [] => Err(Error::Empty),
+        [_] => Err(Error::MissingCommand),
+        [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command, payload @ ..] => {
+            Ok(Command::try_from(*command)
+                .ok()
+                .map(|command| (command, payload)))
+        }
+        [id, ..] => Err(Error::InvalidPackageId(*id)),
     }
-    let Ok(command) = Command::try_from(*command) else {
-        return Ok(None);
-    };
-    Ok(Some((command, payload)))
 }
 
 fn log_float_out_boy_command_header_error(
     effects: &vescpkg_rs::FirmwareEffects,
     error: FloatOutBoyCommandHeaderError,
 ) {
-    let mut log = vescpkg_rs::FirmwareLog::<64>::new();
-    match error {
-        FloatOutBoyCommandHeaderError::Truncated(len) => {
-            log.write_bytes(b"Received command data too short: ");
-            log.write_bytes(if len == 0 { b"0 bytes." } else { b"1 byte." });
+    let _ = match error {
+        FloatOutBoyCommandHeaderError::Empty => {
+            effects.log_cstr(c"Received command data too short: 0 bytes.")
+        }
+        FloatOutBoyCommandHeaderError::MissingCommand => {
+            effects.log_cstr(c"Received command data too short: 1 byte.")
         }
         FloatOutBoyCommandHeaderError::InvalidLength(len) => {
-            log.write_bytes(b"Command data length incorrect: ");
-            log.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
+            vescpkg_rs::FirmwareLog::<64>::send_decimal(
+                effects,
+                c"Command data length incorrect: ",
+                u32::try_from(len).unwrap_or(u32::MAX),
+            )
         }
         FloatOutBoyCommandHeaderError::InvalidPackageId(package_id) => {
-            log.write_bytes(b"Invalid Package ID: ");
-            log.write_u32(u32::from(package_id));
+            vescpkg_rs::FirmwareLog::<64>::send_decimal(
+                effects,
+                c"Invalid Package ID: ",
+                u32::from(package_id),
+            )
         }
-    }
-    let _ = log.flush(effects);
+    };
 }
 
 #[derive(Debug, Clone, Copy)]
