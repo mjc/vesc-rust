@@ -157,7 +157,6 @@ impl FloatOutBoyLedRenderer {
     }
 
     /// Initialize a default renderer directly in place without staging it on the stack.
-    #[cfg(feature = "alloc")]
     pub(crate) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(FloatOutBoyLedRenderer {
             zeroed {
@@ -265,7 +264,7 @@ impl FloatOutBoyLedRenderer {
         self.confirm_start = Some(finite_or_zero(now.as_seconds()));
     }
 
-    #[cfg(all(test, feature = "alloc"))]
+    #[cfg(test)]
     pub(crate) fn confirmation_start_for_test(&self) -> f32 {
         self.confirm_start.unwrap_or(-1.0)
     }

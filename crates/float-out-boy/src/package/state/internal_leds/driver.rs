@@ -2,7 +2,7 @@ use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedColorOrder, FloatOutBoyLedPin,
     FloatOutBoyLedPinConfig, FloatOutBoyLedRenderer, MAX_LED_STRIP_PIXELS,
 };
-use vescpkg_rs::leds::{PixelSink, Ws2812Error, Ws2812Strip};
+use vescpkg_rs::leds::{DmaBuffer, PixelSink, Ws2812Error, Ws2812Strip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyLedStripRole {
@@ -109,19 +109,48 @@ impl FloatOutBoyInternalLedDriver {
             .map(|bytes| bytes.saturating_mul(8).saturating_add(1))
     }
 
-    pub(super) fn open(&mut self) -> bool {
+    pub(super) fn open_with_buffer(
+        &mut self,
+        dma_buffer: Option<&DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }>>,
+    ) -> bool {
+        if self.strip.is_some() {
+            return false;
+        }
+        #[cfg(feature = "alloc")]
+        let _ = dma_buffer;
         let Some(pin) = self.pin.ws2812_pin() else {
             return false;
         };
         let Some(total_bytes) = strips_byte_count(&self.strips) else {
             return false;
         };
-        let Ok(mut strip) = Ws2812Strip::open(pin, self.pin_config.into()) else {
+        #[cfg(feature = "alloc")]
+        let opened = Ws2812Strip::open(pin, self.pin_config.into());
+        #[cfg(not(feature = "alloc"))]
+        let opened = {
+            let Some(dma_buffer) = dma_buffer else {
+                return false;
+            };
+            // SAFETY: the shared package payload keeps this buffer at a stable
+            // address while claimed, and `FloatOutBoyPackage::stop` retains
+            // the package if teardown fails and leaves the claim set.
+            #[expect(
+                unsafe_code,
+                reason = "package runtime pins the shared DMA buffer in its payload"
+            )]
+            unsafe {
+                dma_buffer.open_ws2812(pin, self.pin_config.into())
+            }
+        };
+        let Ok(mut strip) = opened else {
             return false;
         };
         // Send an initial all-off frame immediately so DMA/timer setup errors
         // surface on open and strips stay dark until the first rendered frame.
         if strip.draw(total_bytes, |_| Ok(())).is_err() {
+            if strip.try_stop().is_err() {
+                self.strip = Some(strip);
+            }
             return false;
         }
         let [b0, b1, ..] = total_bytes.to_le_bytes();
@@ -132,6 +161,10 @@ impl FloatOutBoyInternalLedDriver {
 
     pub(super) fn is_operational(&self) -> bool {
         self.strip.as_ref().is_some_and(Ws2812Strip::is_operational)
+    }
+
+    pub(super) fn has_strip(&self) -> bool {
+        self.strip.is_some()
     }
 
     pub(super) fn render(&mut self, renderer: &FloatOutBoyLedRenderer) -> bool {
@@ -155,6 +188,11 @@ impl FloatOutBoyInternalLedDriver {
             self.strip = None;
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(super) fn open(&mut self) -> bool {
+        self.open_with_buffer(Some(tests::dma_buffer()))
     }
 
     #[cfg(all(test, not(target_arch = "arm")))]

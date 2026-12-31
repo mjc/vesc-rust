@@ -12,14 +12,11 @@ use crate::DigitalPin;
 
 #[cfg(all(feature = "alloc", target_arch = "arm"))]
 pub use vesc_leds::stm32f4::DmaHalfWordBuffer;
-#[cfg(feature = "alloc")]
 pub use vesc_leds::stm32f4::Stm32F4CircularDmaPwmConfig;
 /// STM32 timer/DMA control with VESC pad configuration.
-#[cfg(feature = "alloc")]
 pub type Stm32F4CircularDmaPwm =
     vesc_leds::stm32f4::Stm32F4CircularDmaPwm<crate::leds::dma::HardwareLease>;
 
-#[cfg(feature = "alloc")]
 /// VESC STM32F4 WS2812 timer/DMA driver.
 pub mod ws2812;
 
@@ -101,7 +98,7 @@ impl Stm32Pad {
     }
 }
 
-#[cfg(all(test, feature = "alloc"))]
+#[cfg(test)]
 mod circular_dma_pwm_tests {
     use super::{Stm32F4CircularDmaPwm, Stm32F4CircularDmaPwmConfig};
 

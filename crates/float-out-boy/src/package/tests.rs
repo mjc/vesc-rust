@@ -1,4 +1,3 @@
-#[cfg(feature = "alloc")]
 use super::FloatOutBoyPackageState;
 use super::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
 use crate::package::test_support::{
@@ -191,7 +190,6 @@ fn imu_timeout_replay_stops_propulsion_and_recovers_through_registered_callbacks
     assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 }
 
-#[cfg(feature = "alloc")]
 #[test]
 fn package_stops_after_aux_worker_with_active_leds_exits() {
     let fw = FirmwareTest::new();
@@ -215,6 +213,34 @@ fn package_stops_after_aux_worker_with_active_leds_exits() {
     }
 
     assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[cfg(not(feature = "alloc"))]
+#[test]
+fn package_retains_state_when_internal_led_teardown_fails_on_stop() {
+    let fw = FirmwareTest::new();
+    let pkg = fw
+        .start_package::<crate::FloatOutBoyPackage>()
+        .expect("start FOB");
+    let mut config = default_float_out_boy_config_bytes();
+    config[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    {
+        let mut main = pkg
+            .worker::<FloatOutBoyMainWorker>()
+            .expect("FOB main worker");
+        let mut aux = pkg
+            .worker::<FloatOutBoyAuxWorker>()
+            .expect("FOB aux worker");
+        assert!(aux.step().is_some());
+        assert!(main.step().is_some());
+        assert!(pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
+    }
+
+    fw.set_ws2812_fail_teardown(true);
+    let disposition = pkg.stop();
+    fw.set_ws2812_fail_teardown(false);
+    assert_eq!(disposition, PackageStopDisposition::Retain);
 }
 
 #[test]

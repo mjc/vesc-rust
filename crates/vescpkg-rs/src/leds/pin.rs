@@ -1,6 +1,8 @@
 //! VESC GPIO and timer ownership for the STM32F4 transmitter.
+use core::ptr::NonNull;
 #[cfg(not(target_arch = "arm"))]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::GpioError;
 use crate::gpio::PadLease;
@@ -61,10 +63,47 @@ impl Drop for TimerLease {
     }
 }
 
+/// Releases an external `DmaBuffer` claim when `HardwareLease` drops after
+/// clean teardown. If DMA teardown fails on drop, `Ws2812Strip` leaks the
+/// lease so the buffer claim stays set permanently.
+struct BufferClaim(NonNull<AtomicBool>);
+
+// SAFETY: The target `AtomicBool` lives in pinned package shared state and
+// outlives this claim because package stop retains state while claimed.
+unsafe impl Send for BufferClaim {}
+
+impl Drop for BufferClaim {
+    fn drop(&mut self) {
+        // SAFETY: `self` exclusively owns the `true` state of the claim flag,
+        // and `Ws2812Strip::drop` leaks `HardwareLease` on failed teardown.
+        unsafe { self.0.as_ref() }.store(false, Ordering::Release);
+    }
+}
+
 /// Exclusive claim on everything a DMA strip drives, released on drop.
 pub struct HardwareLease {
     _timer: TimerLease,
     _pad: PadLease,
+    buffer_claim: Option<BufferClaim>,
+}
+
+impl HardwareLease {
+    /// Claim `pin`, its timer, and ownership of releasing `claimed` on clean drop.
+    ///
+    /// # Safety
+    /// `claimed` must already have been transitioned from `false` to `true` by
+    /// the caller, remain valid at a stable address until dropped after
+    /// `*claimed == false`, and never be cleared externally while this guard
+    /// exists.
+    pub(crate) unsafe fn try_claim_with_buffer(
+        pin: OutputPin,
+        claimed: NonNull<AtomicBool>,
+    ) -> Result<Self, Ws2812Error> {
+        let guard = BufferClaim(claimed);
+        let mut lease = <Self as vesc_leds::stm32f4::Lease>::try_claim(pin)?;
+        lease.buffer_claim = Some(guard);
+        Ok(lease)
+    }
 }
 
 // SAFETY: The SDK claims the pad and the whole timer atomically against
@@ -93,6 +132,7 @@ unsafe impl vesc_leds::stm32f4::Lease for HardwareLease {
                 GpioError::Unavailable => Ws2812Error::RuntimeUnavailable,
                 _ => Ws2812Error::PeripheralBusy,
             })?,
+            buffer_claim: None,
         })
     }
 }

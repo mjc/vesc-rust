@@ -702,13 +702,11 @@ impl Drop for OwnedDigitalOutputPin {
 /// pins such as [`DigitalPin::PPM`]. Holding this lease keeps the GPIO API off
 /// the pad under any of its names. Dropping it releases the claim.
 #[must_use = "dropping PadLease immediately releases the pad"]
-#[cfg(feature = "alloc")]
 pub(crate) struct PadLease {
     /// `None` when no firmware pin resolves to the pad.
     claim: Option<(&'static AtomicBitmask, u32)>,
 }
 
-#[cfg(feature = "alloc")]
 impl PadLease {
     /// Claim the pad at `gpio_base` and `pad`, or return [`GpioError::Busy`] if
     /// any firmware pin that resolves to it is already leased.
@@ -732,7 +730,6 @@ impl PadLease {
     }
 }
 
-#[cfg(feature = "alloc")]
 impl Drop for PadLease {
     fn drop(&mut self) {
         if let Some((leases, token)) = self.claim.take() {
@@ -743,7 +740,6 @@ impl Drop for PadLease {
 
 /// Return the lease bits of every firmware pin, digital or analog, that
 /// resolves to the pad at `gpio_base` and `pad`.
-#[cfg(feature = "alloc")]
 fn firmware_pins_on_pad(gpio_base: usize, pad: u32) -> u32 {
     #[cfg(all(not(test), any(target_arch = "arm", feature = "test-support")))]
     {
@@ -791,7 +787,7 @@ fn claim(leases: &AtomicBitmask, pin: u32) -> Result<u32, GpioError> {
 }
 
 /// Serialize tests that touch the process-wide host lease bitmap, starting empty.
-#[cfg(all(test, feature = "alloc", not(target_arch = "arm")))]
+#[cfg(all(test, not(target_arch = "arm")))]
 pub(crate) fn lock_and_reset_leases() -> std::sync::MutexGuard<'static, ()> {
     let guard = GPIO_LEASE_TEST_LOCK
         .lock()
@@ -801,7 +797,7 @@ pub(crate) fn lock_and_reset_leases() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Clear leases a test retained on purpose. The caller holds the test lock.
-#[cfg(all(test, feature = "alloc", not(target_arch = "arm")))]
+#[cfg(all(test, not(target_arch = "arm")))]
 pub(crate) fn clear_leases_for_test() {
     GPIO_LEASES.clear();
 }

@@ -1,12 +1,14 @@
-//! STM32F4 timer and DMA output for WS2812 strips. Requires both the
-//! `stm32f4` and `alloc` features and an 84 MHz timer clock.
+//! STM32F4 timer and DMA output at an 84 MHz timer clock.
 //!
-//! Implement [`Lease`] to connect a board's pin configuration and resource
-//! ownership. Use [`Ws2812Strip::open`] to claim the route. No DMA buffer
-//! is allocated until the first reservation or frame.
+//! Implement [`Lease`] for board-specific pin and resource ownership.
+//! [`Ws2812Strip::open_with_buffer`] accepts static DMA memory without `alloc`.
+//! With `alloc`, [`Ws2812Strip::open`] uses a growable buffer from the global
+//! allocator.
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(feature = "alloc")]
 mod buffer;
 mod encoding;
 #[cfg(not(target_arch = "arm"))]
@@ -14,13 +16,14 @@ pub mod host;
 mod pwm;
 mod routing;
 
+#[cfg(feature = "alloc")]
 pub use buffer::DmaHalfWordBuffer;
 pub use encoding::{ONE_PULSE, RESET_PULSE, ZERO_PULSE, encode_byte, encode_bytes};
 pub use pwm::{Stm32F4CircularDmaPwm, Stm32F4CircularDmaPwmConfig};
 pub use routing::{CustomOutputPin, GpioPort, OutputDrive, OutputPin, TimerChannel};
 
 use crate::{LedStrip, Pattern, Pixel, PixelSink, PixelSource, Ws2812};
-use core::mem::ManuallyDrop;
+use core::{mem::ManuallyDrop, ptr::NonNull};
 use encoding::encode_bytes_exact;
 #[cfg(not(target_arch = "arm"))]
 use host::host_mock::{Stream, stream_for};
@@ -71,6 +74,8 @@ pub enum Ws2812Error {
     PeripheralBusy,
     /// The package is not running, so there is nowhere to record pin ownership.
     RuntimeUnavailable,
+    /// Fixed storage is missing or too small for the requested frame.
+    BufferTooSmall,
     /// The heap has no room for the pulse buffer, which takes two bytes
     /// per pulse.
     AllocationFailed,
@@ -101,6 +106,7 @@ impl core::fmt::Display for Ws2812Error {
             Self::RuntimeUnavailable => {
                 "package runtime is unavailable for WS2812 peripheral leasing"
             }
+            Self::BufferTooSmall => "WS2812 frame exceeds fixed DMA storage",
             Self::AllocationFailed => "failed to allocate pinned WS2812 DMA pulse buffer",
             Self::HardwareSetupFailed => "STM32 WS2812 timer/DMA setup failed",
             Self::NotOperational => "WS2812 strip is not operational",
@@ -127,27 +133,53 @@ enum StripState {
     Faulted,
 }
 
-#[derive(Debug, Default)]
-struct DynamicDmaPulses {
-    words: Option<DmaHalfWordBuffer>,
+/// A fixed slice is owned either permanently or by the strip's lease.
+/// Keep only its address while the peripheral is reading it.
+enum PulseBuffer {
+    Fixed(NonNull<[u16]>),
+    #[cfg(feature = "alloc")]
+    Heap(DmaHalfWordBuffer),
+}
+
+// SAFETY: Fixed is an exclusively held slice of u16 with the same transfer
+// guarantees as &mut [u16]. The strip also requires a Send lease to move.
+unsafe impl Send for PulseBuffer {}
+// SAFETY: A shared borrow only permits reading pulses. Mutation requires
+// exclusive strip access and a stopped stream.
+unsafe impl Sync for PulseBuffer {}
+
+#[derive(Default)]
+struct DmaPulses {
+    words: Option<PulseBuffer>,
     len: usize,
 }
 
-impl DynamicDmaPulses {
-    fn capacity(&self) -> usize {
-        self.words.as_ref().map_or(0, DmaHalfWordBuffer::capacity)
-    }
-
+impl DmaPulses {
     fn as_slice(&self) -> Option<&[u16]> {
-        self.words.as_ref()?.as_slice(self.len)
+        match self.words.as_ref()? {
+            PulseBuffer::Fixed(ptr) => {
+                // SAFETY: the lease or permanent slice outlives this borrow.
+                unsafe { ptr.as_ref() }.get(..self.len)
+            }
+            #[cfg(feature = "alloc")]
+            PulseBuffer::Heap(words) => words.as_slice(self.len),
+        }
     }
 
     fn as_mut_slice(&mut self) -> Option<&mut [u16]> {
-        self.words.as_mut()?.as_mut_slice(self.len)
+        match self.words.as_mut()? {
+            PulseBuffer::Fixed(ptr) => {
+                // SAFETY: only called after quiescing DMA, with exclusive
+                // access to the live lease or permanent slice.
+                unsafe { ptr.as_mut() }.get_mut(..self.len)
+            }
+            #[cfg(feature = "alloc")]
+            PulseBuffer::Heap(words) => words.as_mut_slice(self.len),
+        }
     }
 }
 
-impl PartialEq for DynamicDmaPulses {
+impl PartialEq for DmaPulses {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
@@ -202,10 +234,8 @@ impl PixelSink for FrameWriter<'_> {
 ///
 /// See [`OutputPin`] for routing and [`Lease`] for board requirements.
 ///
-/// Opening a strip claims its pad and timer without sending a frame. The DMA
-/// pulse buffer lives on the heap (two bytes per bit, allocated on the
-/// first write or up front via [`reserve`](Self::reserve)), so moving a
-/// `Ws2812Strip` is cheap and safe even while a frame is being transmitted.
+/// A frame takes eight half-words per wire byte plus a final low pulse.
+/// Moving the strip leaves its DMA storage at the same address.
 ///
 /// # Closing
 ///
@@ -218,7 +248,7 @@ impl PixelSink for FrameWriter<'_> {
 pub struct Ws2812Strip<L: Lease> {
     pin: OutputPin,
     drive: OutputDrive,
-    storage: DynamicDmaPulses,
+    storage: DmaPulses,
     state: StripState,
     /// Present until the hardware has stopped.
     lease: Option<L>,
@@ -247,30 +277,71 @@ impl<L: Lease> PartialEq for Ws2812Strip<L> {
 impl<L: Lease> Ws2812Strip<L> {
     /// Claim `pin` and its STM32 timer without starting DMA yet.
     ///
-    /// The first [`write`](Self::write), [`write_pattern`](Self::write_pattern),
-    /// or [`draw`](Self::draw) allocates the exact DMA pulse buffer needed and
-    /// transmits immediately — no startup sleep is required. Call
-    /// [`reserve`](Self::reserve) or [`reserve_bytes`](Self::reserve_bytes)
-    /// right after `open` if you want allocation failures to surface at startup.
-    ///
     /// # Errors
-    ///
-    /// - [`PeripheralBusy`](Ws2812Error::PeripheralBusy) if the pad or its timer
-    ///   is already owned.
-    /// - [`RuntimeUnavailable`](Ws2812Error::RuntimeUnavailable) if the package
-    ///   runtime is unavailable.
+    /// Returns a resource error if the route is busy. Without `alloc`, returns
+    /// [`Ws2812Error::BufferTooSmall`]; use [`open_with_buffer`](Self::open_with_buffer)
+    /// to supply fixed DMA storage.
     pub fn open(pin: OutputPin, drive: OutputDrive) -> Result<Self, Ws2812Error> {
         let lease = L::try_claim(pin)?;
+        Self::from_buffer(pin, drive, lease, None)
+    }
+
+    /// Drive a strip from an exclusive static slice in DMA-accessible RAM.
+    /// The driver never grows or replaces this slice, even with `alloc`.
+    ///
+    /// # Errors
+    /// Returns a lease error or [`Ws2812Error::BufferTooSmall`] for fewer
+    /// than two pulse slots.
+    pub fn open_with_buffer(
+        pin: OutputPin,
+        drive: OutputDrive,
+        words: &'static mut [u16],
+    ) -> Result<Self, Ws2812Error> {
+        Self::from_buffer(pin, drive, L::try_claim(pin)?, Some(NonNull::from(words)))
+    }
+
+    /// Drive a strip from package-owned fixed DMA memory using an already-claimed
+    /// lease so dropping the lease releases the external buffer claim after clean
+    /// teardown (and leaking it on failed teardown retains the claim permanently).
+    ///
+    /// # Errors
+    /// Returns [`Ws2812Error::BufferTooSmall`] for fewer than two pulse slots.
+    /// On error, `lease` is dropped immediately.
+    ///
+    /// # Safety
+    /// `words` must point to a stable, exclusive slice of initialized DMA
+    /// halfwords that remains alive until `lease` drops.
+    pub unsafe fn open_with_lease_and_buffer(
+        pin: OutputPin,
+        drive: OutputDrive,
+        lease: L,
+        words: NonNull<[u16]>,
+    ) -> Result<Self, Ws2812Error> {
+        Self::from_buffer(pin, drive, lease, Some(words))
+    }
+
+    fn from_buffer(
+        pin: OutputPin,
+        drive: OutputDrive,
+        lease: L,
+        buffer: Option<NonNull<[u16]>>,
+    ) -> Result<Self, Ws2812Error> {
+        if buffer.map_or(!cfg!(feature = "alloc"), |p| p.len() < 2) {
+            return Err(Ws2812Error::BufferTooSmall);
+        }
         Ok(Self {
             pin,
             drive,
-            storage: DynamicDmaPulses::default(),
+            storage: DmaPulses {
+                words: buffer.map(PulseBuffer::Fixed),
+                len: 0,
+            },
             state: StripState::Idle,
             lease: Some(lease),
         })
     }
 
-    /// Pre-allocate DMA pulse storage for `leds` pixels of layout `P` without
+    /// Check or reserve DMA pulse storage for `leds` pixels of layout `P` without
     /// starting transmission.
     ///
     /// # Errors
@@ -286,7 +357,7 @@ impl<L: Lease> Ws2812Strip<L> {
         self.reserve_bytes(bytes)
     }
 
-    /// Pre-allocate DMA pulse storage for `byte_count` wire bytes (`byte_count * 8 + 1`
+    /// Check or reserve DMA pulse storage for `byte_count` wire bytes (`byte_count * 8 + 1`
     /// pulses) without starting transmission.
     ///
     /// # Errors
@@ -431,10 +502,21 @@ impl<L: Lease> Ws2812Strip<L> {
         if self.lease.is_none() || matches!(self.state, StripState::Faulted) {
             return Err(Ws2812Error::NotOperational);
         }
+        // Reject an oversized frame before disturbing an in-flight transfer.
+        if let Some(PulseBuffer::Fixed(ptr)) = &self.storage.words
+            && ptr.len() < pulse_count
+        {
+            return Err(Ws2812Error::BufferTooSmall);
+        }
         if matches!(self.state, StripState::Running) {
             self.quiesce_stream(stream)?;
         }
-        if self.storage.capacity() < pulse_count {
+        #[cfg(feature = "alloc")]
+        if match &self.storage.words {
+            Some(PulseBuffer::Fixed(_)) => false,
+            Some(PulseBuffer::Heap(words)) => words.capacity() < pulse_count,
+            None => true,
+        } {
             if matches!(self.state, StripState::Quiesced) {
                 // Tear down before freeing/replacing the DMA buffer so hardware
                 // never references the old address.
@@ -445,8 +527,9 @@ impl<L: Lease> Ws2812Strip<L> {
                 }
                 self.state = StripState::Idle;
             }
-            self.storage.words =
-                Some(DmaHalfWordBuffer::new(pulse_count).ok_or(Ws2812Error::AllocationFailed)?);
+            self.storage.words = Some(PulseBuffer::Heap(
+                DmaHalfWordBuffer::new(pulse_count).ok_or(Ws2812Error::AllocationFailed)?,
+            ));
         }
         self.storage.len = pulse_count;
         // Neither encoder can touch the reset slot, even on rejection or a shorter frame.
@@ -472,7 +555,7 @@ impl<L: Lease> Ws2812Strip<L> {
                     self.state = StripState::Running;
                     Ok(())
                 } else {
-                    self.storage = DynamicDmaPulses::default();
+                    self.storage.len = 0;
                     Err(Ws2812Error::HardwareSetupFailed)
                 }
             }
@@ -605,7 +688,7 @@ impl<L: Lease> Ws2812Strip<L> {
                 return Err(Ws2812Error::TeardownFailed);
             }
         }
-        self.storage = DynamicDmaPulses::default();
+        self.storage = DmaPulses::default();
         self.lease = None;
         Ok(())
     }
@@ -666,10 +749,7 @@ impl<L: Lease> Drop for Ws2812Strip<L> {
         if self.try_stop().is_err() {
             // DMA may still be reading the pulses and driving the pad, so leak
             // both claims rather than let anything reuse them.
-            #[cfg(target_arch = "arm")]
-            if let Some(buffer) = self.storage.words.take() {
-                buffer.retain();
-            }
+            let _ = ManuallyDrop::new(self.storage.words.take());
             let _ = ManuallyDrop::new(self.lease.take());
             #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
             host::host_mock::record_retained_buffer();

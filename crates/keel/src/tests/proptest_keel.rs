@@ -13,9 +13,9 @@ use crate::config_store::{
     VESC_TOOL_CONFIG_LEN, decode_image, decode_vesc_tool_config, encode_image,
     encode_vesc_tool_config, load_or_calibrate, persist,
 };
-#[cfg(feature = "alloc")]
-use crate::leds::StatusLeds;
-use crate::leds::{FootpadState, LED_COUNT, LedActivity, StatusLedSnapshot, encode_status_bar};
+use crate::leds::{
+    FootpadState, LED_COUNT, LedActivity, StatusLedSnapshot, StatusLeds, encode_status_bar,
+};
 use crate::sample_handoff::SampleHandoff;
 use crate::settings::{ConfigParseError, KeelSettings, RawElectricalLimits, SettingsSource};
 use crate::timing::Timing;
@@ -380,13 +380,8 @@ proptest! {
             }
         }
 
-        #[cfg(not(feature = "alloc"))]
-        let _ = timestamp;
-        #[cfg(feature = "alloc")]
-        {
-            let mut leds = StatusLeds::new();
-            prop_assert!(!leds.paint(snapshot, SystemInstant::from_ticks(timestamp)));
-        }
+        let mut leds = StatusLeds::new();
+        prop_assert!(!leds.paint(snapshot, SystemInstant::from_ticks(timestamp)));
     }
 }
 

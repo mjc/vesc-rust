@@ -1355,11 +1355,25 @@ unsafe fn roll_back_failed_start<P: VescPackage>(
         ));
     }
     let _ = header.lifecycle.finish_start(false);
-    if let Some(payload) = header.finish_stop_and_take_payload::<P>() {
+    let mut retain_leases = false;
+    if let Some(mut payload) = header.finish_stop_and_take_payload::<P>() {
         // SAFETY: stop drained all active guards and uniquely owns `payload`.
-        unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
+        let payload_mut = unsafe { payload.as_mut() };
+        let disposition = P::stop(
+            &mut payload_mut.shared,
+            payload_mut.imu.get_mut(),
+            payload_mut.app_data.handler_mut(),
+        );
+        if disposition == crate::PackageStopDisposition::Drop {
+            // SAFETY: package stop confirmed that no external resource retains payload memory.
+            unsafe { crate::runtime::drop_and_free_payload::<P>(NonNull::from(payload_mut)) };
+        } else {
+            retain_leases = true;
+        }
     }
-    header.gpio_leases.clear();
+    if !retain_leases {
+        header.gpio_leases.clear();
+    }
 }
 
 /// Firmware loader stop trampoline for a [`VescPackage`].

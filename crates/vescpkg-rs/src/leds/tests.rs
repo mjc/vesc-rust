@@ -1,7 +1,8 @@
+#[cfg(feature = "alloc")]
+use super::{Color, Gauge, PixelSink, ReversedPixels, SolidPixels};
 use super::{
-    Color, CustomOutputPin, Gauge, GpioPort, Grb, Grbw, LedStrip, OutputDrive, OutputPin, Pixel,
-    PixelSink, ReversedPixels, Rgb, Rgbw, SolidPixels, TimerChannel, Ws2812Error, Ws2812Strip,
-    pulses_for_leds,
+    CustomOutputPin, DmaBuffer, GpioPort, Grb, Grbw, LedStrip, OutputDrive, OutputPin, Pixel, Rgb,
+    Rgbw, TimerChannel, Ws2812Error, Ws2812Strip, pulses_for_leds,
 };
 use crate::stm32::ws2812::{
     ONE_PULSE, PAL_MODE_ALTERNATE_2_MID_SPEED, PAL_OPEN_DRAIN, RESET_PULSE, ZERO_PULSE,
@@ -10,6 +11,18 @@ use crate::stm32::ws2812::{
     reset_host_state, set_host_fail_quiesce, set_host_fail_restart, set_host_fail_setup,
     set_host_fail_teardown,
 };
+
+fn open_strip(pin: OutputPin, drive: OutputDrive) -> Result<Ws2812Strip, Ws2812Error> {
+    #[cfg(feature = "alloc")]
+    {
+        Ws2812Strip::open(pin, drive)
+    }
+    #[cfg(not(feature = "alloc"))]
+    {
+        let words = std::boxed::Box::leak(std::vec![0_u16; 128].into_boxed_slice());
+        Ws2812Strip::open_with_buffer(pin, drive, words)
+    }
+}
 
 #[test]
 fn output_drive_selects_push_pull_or_open_drain() {
@@ -28,8 +41,7 @@ fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
     let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
-    let mut b6 =
-        Ws2812Strip::open(OutputPin::B6, OutputDrive::OpenDrain).expect("B6 open succeeds");
+    let mut b6 = open_strip(OutputPin::B6, OutputDrive::OpenDrain).expect("B6 open succeeds");
     assert_eq!(b6.pin(), OutputPin::B6);
     assert_eq!(b6.drive(), OutputDrive::OpenDrain);
     assert_eq!(b6.pulse_count(), 0);
@@ -59,11 +71,11 @@ fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
 
     // Same pin and same TIM4 partner B7 both conflict while B6 is open.
     assert_eq!(
-        Ws2812Strip::open(OutputPin::B6, OutputDrive::OpenDrain),
+        open_strip(OutputPin::B6, OutputDrive::OpenDrain),
         Err(Ws2812Error::PeripheralBusy)
     );
     assert_eq!(
-        Ws2812Strip::open(OutputPin::B7, OutputDrive::PushPull),
+        open_strip(OutputPin::B7, OutputDrive::PushPull),
         Err(Ws2812Error::PeripheralBusy)
     );
 
@@ -72,14 +84,13 @@ fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
         CustomOutputPin::for_stm32f4_af2(GpioPort::C, 9, TimerChannel::Tim3Ch4)
             .expect("PC9 TIM3 CH4 route"),
     );
-    let c9 =
-        Ws2812Strip::open(custom_c9, OutputDrive::PushPull).expect("disjoint TIM3 strip opens");
+    let c9 = open_strip(custom_c9, OutputDrive::PushPull).expect("disjoint TIM3 strip opens");
     assert_eq!(
-        Ws2812Strip::open(OutputPin::C6, OutputDrive::PushPull),
+        open_strip(OutputPin::C6, OutputDrive::PushPull),
         Err(Ws2812Error::PeripheralBusy)
     );
     assert_eq!(
-        Ws2812Strip::open(OutputPin::C7, OutputDrive::PushPull),
+        open_strip(OutputPin::C7, OutputDrive::PushPull),
         Err(Ws2812Error::PeripheralBusy)
     );
 
@@ -87,8 +98,7 @@ fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
     // the lease without calling teardown on uninitialized hardware.
     drop(b6);
     assert_eq!(host_teardown_count(), 1);
-    let b7 =
-        Ws2812Strip::open(OutputPin::B7, OutputDrive::PushPull).expect("B7 opens after B6 drops");
+    let b7 = open_strip(OutputPin::B7, OutputDrive::PushPull).expect("B7 opens after B6 drops");
     drop(b7);
     drop(c9);
     assert_eq!(host_teardown_count(), 1);
@@ -100,7 +110,7 @@ fn one_route_per_frame_including_resize_and_rejected_draw() {
 
     let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
-    let mut strip = Ws2812Strip::open(OutputPin::C7, OutputDrive::PushPull).unwrap();
+    let mut strip = open_strip(OutputPin::C7, OutputDrive::PushPull).unwrap();
     strip.write_bytes(&[1]).unwrap();
     assert_eq!(host_route_count(), 1);
     strip.write_bytes(&[2]).unwrap();
@@ -125,7 +135,7 @@ fn ws2812_strip_paint_quiesce_and_restart_manage_pulse_buffer_safely() {
         CustomOutputPin::for_stm32f4_af2(GpioPort::C, 9, TimerChannel::Tim3Ch4)
             .expect("PC9 TIM3 CH4 route"),
     );
-    let mut strip = Ws2812Strip::open(custom_c9, OutputDrive::PushPull).expect("strip opens");
+    let mut strip = open_strip(custom_c9, OutputDrive::PushPull).expect("strip opens");
     strip
         .paint(9, |data| {
             data.fill(ZERO_PULSE);
@@ -211,8 +221,7 @@ fn ws2812_strip_failed_setup_rolls_back_and_failed_stop_allows_retry() {
     let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();
 
-    let mut strip =
-        Ws2812Strip::open(OutputPin::B6, OutputDrive::OpenDrain).expect("open claims lease");
+    let mut strip = open_strip(OutputPin::B6, OutputDrive::OpenDrain).expect("open claims lease");
     set_host_fail_setup(true);
     assert_eq!(
         strip.write(&[Grb::RED]),
@@ -236,7 +245,7 @@ fn ws2812_strip_failed_setup_rolls_back_and_failed_stop_allows_retry() {
     assert_eq!(strip.pulses_for_test().len(), 25);
     assert_eq!(host_teardown_count(), 1);
     assert_eq!(
-        Ws2812Strip::open(OutputPin::B6, OutputDrive::OpenDrain),
+        open_strip(OutputPin::B6, OutputDrive::OpenDrain),
         Err(Ws2812Error::PeripheralBusy)
     );
 
@@ -246,7 +255,7 @@ fn ws2812_strip_failed_setup_rolls_back_and_failed_stop_allows_retry() {
     assert_eq!(host_teardown_count(), 2);
     assert_eq!(host_retained_buffer_count(), 0);
     let reopened =
-        Ws2812Strip::open(OutputPin::B6, OutputDrive::OpenDrain).expect("reopen after retry stop");
+        open_strip(OutputPin::B6, OutputDrive::OpenDrain).expect("reopen after retry stop");
     drop(reopened);
 }
 
@@ -259,7 +268,7 @@ fn ws2812_strip_drop_retains_buffer_and_lease_when_teardown_fails() {
         CustomOutputPin::for_stm32f4_af2(GpioPort::C, 9, TimerChannel::Tim3Ch4)
             .expect("PC9 TIM3 CH4 route"),
     );
-    let mut strip = Ws2812Strip::open(custom_c9, OutputDrive::PushPull).expect("strip opens");
+    let mut strip = open_strip(custom_c9, OutputDrive::PushPull).expect("strip opens");
     strip.write(&[Grb::OFF]).expect("start DMA");
     set_host_fail_teardown(true);
     drop(strip);
@@ -268,18 +277,18 @@ fn ws2812_strip_drop_retains_buffer_and_lease_when_teardown_fails() {
     assert_eq!(host_retained_buffer_count(), 1);
     // Lease stays claimed so no new strip can alias the stuck DMA stream.
     assert_eq!(
-        Ws2812Strip::open(custom_c9, OutputDrive::PushPull),
+        open_strip(custom_c9, OutputDrive::PushPull),
         Err(Ws2812Error::PeripheralBusy)
     );
     assert_eq!(
-        Ws2812Strip::open(OutputPin::C6, OutputDrive::PushPull),
+        open_strip(OutputPin::C6, OutputDrive::PushPull),
         Err(Ws2812Error::PeripheralBusy)
     );
 
     // Restart failure faults strip cleanly too.
     reset_host_state();
     let mut strip =
-        Ws2812Strip::open(OutputPin::B6, OutputDrive::PushPull).expect("strip opens after reset");
+        open_strip(OutputPin::B6, OutputDrive::PushPull).expect("strip opens after reset");
     strip.write(&[Grb::OFF]).expect("initial start");
     set_host_fail_restart(true);
     assert_eq!(strip.write(&[Grb::RED]), Err(Ws2812Error::RestartFailed));
@@ -301,7 +310,7 @@ fn ws2812_strip_and_gpio_exclude_each_other_on_one_pad() {
             .gpio()
             .into_digital_output(DigitalPin::PPM, DigitalOutputMode::Output)
     };
-    let open_b6 = || Ws2812Strip::open(OutputPin::B6, OutputDrive::PushPull);
+    let open_b6 = || open_strip(OutputPin::B6, OutputDrive::PushPull);
 
     // The host firmware routes PPM to PB6. A GPIO owner blocks DMA there.
     let ppm = claim_ppm().expect("claim PPM");
@@ -309,8 +318,7 @@ fn ws2812_strip_and_gpio_exclude_each_other_on_one_pad() {
     assert_eq!(host_setup_count(), 0);
 
     // The rejected open released TIM4, so its other pad still works.
-    let b7 =
-        Ws2812Strip::open(OutputPin::B7, OutputDrive::PushPull).expect("PB7 is a different pad");
+    let b7 = open_strip(OutputPin::B7, OutputDrive::PushPull).expect("PB7 is a different pad");
     drop(b7);
 
     drop(ppm);
@@ -360,6 +368,7 @@ fn pixel_scaling_and_pulse_counts() {
     assert_eq!(SATURATED, usize::MAX);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn ws2812_strip_auto_sizes_streams_patterns_and_composes_sources() {
     let _lock = crate::gpio::lock_and_reset_leases();
@@ -441,4 +450,69 @@ fn ws2812_strip_auto_sizes_streams_patterns_and_composes_sources() {
     assert_eq!((host_quiesce_count(), host_restart_count()), before);
 
     strip.close().expect("close strip");
+}
+
+#[test]
+fn dma_buffer_enforces_exclusivity_releases_on_clean_stop_and_retains_on_failed_drop() {
+    let _lock = crate::gpio::lock_and_reset_leases();
+    reset_host_state();
+
+    let tiny = DmaBuffer::<1>::new();
+    assert_eq!(
+        // SAFETY: `tiny` stays live for the duration of the rejected open call.
+        unsafe { tiny.open_ws2812(OutputPin::B6, OutputDrive::PushPull) },
+        Err(Ws2812Error::BufferTooSmall)
+    );
+    assert!(!tiny.is_claimed());
+
+    // Keep test buffers leaked so intentionally failed teardowns never dangle.
+    let dma: &'static DmaBuffer<64> = std::boxed::Box::leak(std::boxed::Box::new(DmaBuffer::new()));
+    // SAFETY: `dma` is leaked for the remainder of the test process.
+    let mut strip =
+        unsafe { dma.open_ws2812(OutputPin::B6, OutputDrive::PushPull) }.expect("open fixed strip");
+    assert!(dma.is_claimed());
+    // Second claim on the same buffer is rejected immediately.
+    assert_eq!(
+        // SAFETY: `dma` is leaked for the remainder of the test process.
+        unsafe { dma.open_ws2812(OutputPin::C6, OutputDrive::PushPull) },
+        Err(Ws2812Error::PeripheralBusy)
+    );
+    assert!(dma.is_claimed());
+
+    // Failed teardown on `try_stop` keeps the claim across retries.
+    strip.write(&[Grb::OFF]).expect("start DMA");
+    set_host_fail_teardown(true);
+    assert_eq!(strip.try_stop(), Err(Ws2812Error::TeardownFailed));
+    assert!(dma.is_claimed());
+    set_host_fail_teardown(false);
+    strip.try_stop().expect("retry succeeds");
+    assert!(!dma.is_claimed());
+
+    // Failed claim on a busy pad releases the buffer claim automatically.
+    let blocker =
+        open_strip(OutputPin::B6, OutputDrive::PushPull).expect("hold B6 while testing busy");
+    assert_eq!(
+        // SAFETY: `dma` is leaked for the remainder of the test process.
+        unsafe { dma.open_ws2812(OutputPin::B6, OutputDrive::PushPull) },
+        Err(Ws2812Error::PeripheralBusy)
+    );
+    assert!(!dma.is_claimed());
+    drop(blocker);
+
+    // Dropping after failed teardown leaks the lease and keeps the buffer claimed.
+    let mut stuck =
+        // SAFETY: `dma` is leaked for the remainder of the test process.
+        unsafe { dma.open_ws2812(OutputPin::B6, OutputDrive::PushPull) }.expect("reopen B6");
+    stuck.write(&[Grb::OFF]).expect("start DMA");
+    set_host_fail_teardown(true);
+    drop(stuck);
+    assert!(dma.is_claimed());
+    set_host_fail_teardown(false);
+    assert_eq!(
+        // SAFETY: `dma` is leaked for the remainder of the test process.
+        unsafe { dma.open_ws2812(OutputPin::B7, OutputDrive::PushPull) },
+        Err(Ws2812Error::PeripheralBusy)
+    );
+    assert!(dma.is_claimed());
+    crate::gpio::clear_leases_for_test();
 }

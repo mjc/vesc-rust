@@ -12,7 +12,7 @@ workspace = true
 bitflags = { version = "2.13.3", default-features = false }
 embedded-hal = { version = "1.0", optional = true, default-features = false }
 embedded-io = { version = "0.7.1", optional = true, default-features = false }
-vesc-leds = { path = "../vesc-leds" }
+vesc-leds = { path = "../vesc-leds", features = ["stm32f4"] }
 vesc-math = { path = "../vesc-math", default-features = false }
 vesc-protocol = { path = "../vesc-protocol" }
 vescpkg-derive = { path = "../vescpkg-derive", optional = true }
@@ -21,7 +21,7 @@ vesc-units = { path = "../vesc-units", default-features = false }
 
 [features]
 default = ["panic-halt", "runtime-probe"]
-alloc = ["vesc-leds/alloc", "vesc-leds/stm32f4"]
+alloc = ["vesc-leds/alloc"]
 embedded-hal = ["dep:embedded-hal"]
 embedded-io = ["dep:embedded-io"]
 fmt = ["vesc-protocol/fmt", "vesc-units/fmt"]

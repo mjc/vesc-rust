@@ -16,7 +16,12 @@ WS2812s expect green first, then red, then blue, which is where the name
 
 # Quick start
 
-Light the first two LEDs of a strip on STM32 pad `PB6`:
+Without `alloc`, supply fixed DMA storage in package shared state with
+[`DmaBuffer::open_ws2812`](super::DmaBuffer::open_ws2812) or a `'static` slice
+with [`Ws2812Strip::open_with_buffer`]. With `alloc`, [`Ws2812Strip::open`]
+allocates and grows a DMA buffer from the global allocator on demand.
+
+Light the first two LEDs of a strip on STM32 pad `PB6` (with `alloc`):
 
 ```
 use vescpkg_rs::leds::{Grb, OutputDrive, OutputPin, Ws2812Error, Ws2812Strip};

@@ -384,7 +384,6 @@ fn lights_control_partial_mask_tracks_unoverridden_config_field() {
     );
 }
 
-#[cfg(feature = "alloc")]
 #[test]
 fn lights_control_preserves_live_internal_renderer_state_like_refloat() {
     let firmware = FirmwareTest::new();

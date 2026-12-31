@@ -1,5 +1,5 @@
 //! Public STM32 timer/DMA API and portable frame rendering.
-#![cfg(all(feature = "test-support", feature = "alloc"))]
+#![cfg(feature = "test-support")]
 
 use core::convert::Infallible;
 use vescpkg_rs::leds::dma::{RESET_PULSE, encode_byte};
@@ -10,6 +10,11 @@ use vescpkg_rs::leds::{
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::{DigitalOutputMode, DigitalPin, GpioError};
 
+fn open(pin: OutputPin) -> Result<Ws2812Strip, Ws2812Error> {
+    let words = vec![0_u16; 128].into_boxed_slice();
+    Ws2812Strip::open_with_buffer(pin, OutputDrive::PushPull, Box::leak(words))
+}
+
 #[test]
 fn busy_pad_or_timer_rejects_the_strip_before_output_starts() {
     let fw = FirmwareTest::new();
@@ -18,8 +23,6 @@ fn busy_pad_or_timer_rejects_the_strip_before_output_starts() {
             .gpio()
             .into_digital_output(DigitalPin::PPM, DigitalOutputMode::Output)
     };
-    let open = |pin| Ws2812Strip::open(pin, OutputDrive::PushPull);
-
     // The fake firmware resolves PPM to PB6. PB6 and PB7 share TIM4.
     let pin = claim_ppm().expect("claim PPM");
     assert_eq!(open(OutputPin::B6).err(), Some(Ws2812Error::PeripheralBusy));
@@ -62,7 +65,7 @@ fn dma_pulses_match_the_same_scene_rendered_to_wire_bytes() {
     assert_eq!(frames.0, [expected]);
     assert_eq!(&scratch[9..], &[0xaa; 3]);
 
-    let mut dma = Ws2812Strip::open(OutputPin::B6, OutputDrive::PushPull).expect("DMA");
+    let mut dma = open(OutputPin::B6).expect("DMA");
     scene(&mut dma).expect("DMA frame");
     let pulses: Vec<_> = expected
         .into_iter()
@@ -71,5 +74,20 @@ fn dma_pulses_match_the_same_scene_rendered_to_wire_bytes() {
         .collect();
     assert_eq!(dma.pulses_for_test(), pulses);
     assert_eq!(fw.ws2812_setup_count(), 1);
+    dma.close().expect("release DMA");
+}
+
+#[test]
+fn fixed_dma_storage_rejects_growth_without_replacing_the_buffer() {
+    let fw = FirmwareTest::new();
+    let words = vec![0_u16; 80].into_boxed_slice();
+    let mut dma =
+        Ws2812Strip::open_with_buffer(OutputPin::B6, OutputDrive::PushPull, Box::leak(words))
+            .expect("fixed buffer");
+    dma.reserve_bytes(9).expect("fits fixed buffer");
+    assert_eq!(dma.pulse_count(), 73);
+    assert_eq!(dma.reserve_bytes(10), Err(Ws2812Error::BufferTooSmall));
+    assert_eq!(dma.pulse_count(), 73);
+    assert_eq!(fw.ws2812_setup_count(), 0);
     dma.close().expect("release DMA");
 }

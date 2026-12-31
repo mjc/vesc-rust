@@ -1,4 +1,4 @@
-//! VESC bindings for the STM32F4 driver. Enable the SDK's `alloc` feature.
+//! VESC bindings for the STM32F4 driver.
 
 pub use super::pin::HardwareLease;
 pub use vesc_leds::stm32f4::{

@@ -18,16 +18,6 @@
 //! }
 //! ```
 
-#![cfg_attr(
-    not(feature = "alloc"),
-    doc = "
-The STM32F4 driver requires allocation even when `stm32f4` is selected.
-```compile_fail
-use vesc_leds::ws2812::stm32f4::Ws2812Strip;
-```
-"
-)]
-
 /// HK32F030M timed GPIO output at 32 MHz with two flash wait states.
 #[cfg(any(
     test,
@@ -35,7 +25,7 @@ use vesc_leds::ws2812::stm32f4::Ws2812Strip;
 ))]
 pub mod hk32f030m;
 
-#[cfg(all(feature = "stm32f4", feature = "alloc"))]
+#[cfg(feature = "stm32f4")]
 pub mod stm32f4;
 
 use core::marker::PhantomData;

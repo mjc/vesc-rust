@@ -22,9 +22,9 @@
 //!
 //! # Drivers
 //!
-//! Pixels, patterns and HK32 GPIO output need no allocator. Enable both
-//! `stm32f4` and `alloc` for timer/DMA output on STM32F4. The global allocator
-//! must return DMA1-accessible memory.
+//! Pixels, patterns and HK32 GPIO output need no allocator. Enable `stm32f4`
+//! for timer/DMA output using a fixed buffer in DMA1-accessible RAM.
+//! The optional `alloc` feature adds growable storage.
 //!
 //! # Quick example
 //!
@@ -63,7 +63,7 @@ pub mod pixel;
 pub mod strip;
 pub mod ws2812;
 
-#[cfg(all(feature = "stm32f4", feature = "alloc"))]
+#[cfg(feature = "stm32f4")]
 pub use ws2812::stm32f4;
 
 pub use ws2812::{BufferError, Buffered, Ws2812};

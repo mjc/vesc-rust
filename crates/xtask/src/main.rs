@@ -539,8 +539,20 @@ fn run_check(root: &Path) -> Result<(), String> {
 fn run_check_full(root: &Path) -> Result<(), String> {
     run_check(root)?;
     run_arm_gates_inner(root, false)?;
-    // Workspace defaults enable DMA through both packages. Exercise the SDK
-    // and driver visibility checks in a separate Cargo invocation.
+    // Package defaults keep internal DMA LEDs in fixed noalloc storage.
+    // Exercise both alloc-enabled packages and the bare STM32F4 driver tests.
+    cargo_status(
+        root,
+        &[
+            "test",
+            "-p",
+            "float-out-boy",
+            "-p",
+            "keel",
+            "--features",
+            "alloc",
+        ],
+    )?;
     cargo_status(
         root,
         &[
@@ -907,7 +919,7 @@ fn run_arm_gates_inner(root: &Path, include_clippy: bool) -> Result<(), String> 
     run_thumb_dispatch_smoke(root)?;
     run_thumbv6m_check(root)?;
     cargo_status(root, SimpleTask::ArmNoallocCheck.cargo_args())?;
-    // Keep the bare SDK check separate so package features cannot mask it.
+    // Package defaults are noalloc; check both noalloc and alloc ARM builds.
     cargo_status(
         root,
         &[
@@ -919,6 +931,20 @@ fn run_arm_gates_inner(root: &Path, include_clippy: bool) -> Result<(), String> 
             "--target",
             ARM_TARGET,
             "--no-default-features",
+        ],
+    )?;
+    cargo_status(
+        root,
+        &[
+            "check",
+            "-p",
+            "float-out-boy",
+            "-p",
+            "keel",
+            "--target",
+            ARM_TARGET,
+            "--features",
+            "alloc",
         ],
     )?;
     if include_clippy {

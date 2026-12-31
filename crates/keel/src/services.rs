@@ -1,11 +1,8 @@
-#[cfg(any(test, feature = "alloc"))]
-use crate::leds;
-use crate::rt_plot;
 use crate::session::{Diagnostics, PendingConfigWrite, Reading};
 use crate::{KeelShared, Worker, config_store, control::ControlState, feedback};
+use crate::{leds, rt_plot};
 use vescpkg_rs::{Firmware, FirmwareEffects, Ratio, Voltage, WriteOutcome};
 
-#[cfg(any(test, feature = "alloc"))]
 pub(crate) fn status_led_snapshot(
     control: ControlState,
     reading: Option<Reading>,
@@ -200,9 +197,6 @@ impl Worker {
             pushback: diagnostics.pushback,
         };
         let _ = self.plot.emit(fw.plot(), stamp, plot_sample);
-        #[cfg(not(feature = "alloc"))]
-        let _ = (control, warning_active, status);
-        #[cfg(feature = "alloc")]
         let _ = self.leds.paint(
             status_led_snapshot(
                 control,

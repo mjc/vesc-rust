@@ -17,7 +17,7 @@ deny-alloc = true
 workspace = true
 
 [features]
-default = ["alloc"]
+default = []
 alloc = ["vescpkg-rs/global-allocator"]
 test-support = ["vescpkg-rs/test-support"]
 

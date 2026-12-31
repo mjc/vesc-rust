@@ -39,6 +39,7 @@ fn invalid_imu_period_releases_output_through_the_registered_callback() {
     });
     assert_eq!(fw.motor_release_count(), 1);
     assert_eq!(fw.current_command_count(), 0);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -87,6 +88,7 @@ fn motor_fault_releases_a_driving_session_through_the_registered_callback() {
     });
     assert_eq!(fw.motor_release_count(), 1);
     assert_eq!(fw.current_command_count(), 0);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -112,6 +114,7 @@ fn eeprom_read_failure_during_real_worker_start_falls_back_without_output() {
         assert!(!session.is_driving());
     });
     assert_eq!(fw.current_command_count(), 0);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -184,6 +187,7 @@ fn unchanged_motor_telemetry_is_replayed_by_later_imu_callbacks() {
     assert_eq!(fw.current_command_count(), 0);
     assert_eq!(fw.brake_current_command_count(), 0);
     assert_eq!(fw.motor_release_count(), 1);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 

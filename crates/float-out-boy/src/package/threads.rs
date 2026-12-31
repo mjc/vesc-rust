@@ -791,6 +791,10 @@ impl FloatOutBoyAuxWorker {
         firmware: Firmware,
         system_time_ticks: SystemInstant,
     ) {
+        #[cfg(not(feature = "alloc"))]
+        let dma_buffer = Some(&shared.led_dma);
+        #[cfg(feature = "alloc")]
+        let dma_buffer = None;
         let imu_sample_rate = firmware.settings().imu_sample_rate();
         if imu_sample_rate != self.last_imu_sample_rate
             && self.push_event(
@@ -824,7 +828,8 @@ impl FloatOutBoyAuxWorker {
                             }
                             if replace {
                                 let closed = leds.close_driver();
-                                let opened = closed && leds.open_with_hardware(&hardware);
+                                let opened =
+                                    closed && leds.open_with_hardware(&hardware, dma_buffer);
                                 (!closed, opened, true)
                             } else {
                                 (false, false, false)

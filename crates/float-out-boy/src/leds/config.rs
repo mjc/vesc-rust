@@ -1,6 +1,5 @@
 //! Float Out Boy LED configuration types, wire enums, and named palette.
 
-#[cfg(any(test, feature = "alloc"))]
 use super::{LedPixel, finite_or_zero, pack_rgbw};
 
 /// Fixed-point normalized fade/brightness weight in `0..=30_000` (`1.0 = 30_000`).
@@ -17,10 +16,21 @@ pub struct FadeUnit {
 
 impl FadeUnit {
     /// Zero weight (`0.0`).
-    #[cfg(any(test, feature = "alloc"))]
     pub const ZERO: Self = Self { raw: 0 };
     /// Full weight (`1.0`).
     pub const FULL: Self = Self { raw: 30_000 };
+    pub(super) const LED_STEP: Self = Self { raw: 3_000 };
+    pub(super) const SENSOR_STEP: Self = Self { raw: 10_000 };
+    pub(super) const UTILIZATION_STEP: Self = Self { raw: 5_000 };
+
+    pub(super) fn zeroed_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(FadeUnit {
+            zeroed {
+                raw: vescpkg_rs::pin_init::zeroed(),
+            }
+        })
+    }
+
     /// Build from serialized basis points (`0..=10_000`, clamped).
     #[inline]
     #[must_use]
@@ -29,22 +39,6 @@ impl FadeUnit {
         Self {
             raw: clamped.saturating_mul(3),
         }
-    }
-}
-
-#[cfg(any(test, feature = "alloc"))]
-impl FadeUnit {
-    pub(super) const LED_STEP: Self = Self { raw: 3_000 };
-    pub(super) const SENSOR_STEP: Self = Self { raw: 10_000 };
-    pub(super) const UTILIZATION_STEP: Self = Self { raw: 5_000 };
-
-    #[cfg(feature = "alloc")]
-    pub(super) fn zeroed_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
-        vescpkg_rs::init_zeroed_in_place!(FadeUnit {
-            zeroed {
-                raw: vescpkg_rs::pin_init::zeroed(),
-            }
-        })
     }
 
     #[inline]
@@ -114,7 +108,6 @@ pub enum FloatOutBoyLedPinConfig {
 }
 }
 
-#[cfg(feature = "alloc")]
 impl FloatOutBoyLedPin {
     const REFLOAT_C9_OUTPUT: Option<vescpkg_rs::leds::CustomOutputPin> =
         vescpkg_rs::leds::CustomOutputPin::for_stm32f4_af2(
@@ -134,7 +127,6 @@ impl FloatOutBoyLedPin {
     }
 }
 
-#[cfg(feature = "alloc")]
 impl From<FloatOutBoyLedPinConfig> for vescpkg_rs::leds::OutputDrive {
     fn from(config: FloatOutBoyLedPinConfig) -> Self {
         match config {
@@ -188,7 +180,6 @@ pub enum FloatOutBoyLedColorOrder {
 }
 }
 
-#[cfg(feature = "alloc")]
 impl FloatOutBoyLedColorOrder {
     /// Return the number of physical byte channels per pixel (`3` for RGB/GRB, `4` for RGBW).
     #[must_use]
@@ -213,7 +204,6 @@ macro_rules! named_led_colors {
         }
         }
 
-        #[cfg(any(test, feature = "alloc"))]
         const NAMED_COLORS: [LedPixel; 32] = [
             $(pack_rgbw($r, $g, $b, $w),)+
         ];
@@ -255,7 +245,6 @@ named_led_colors! {
     Lavender = 31 => [0xff, 0x70, 0xa0, 0x00],
 }
 
-#[cfg(any(test, feature = "alloc"))]
 pub(super) fn color_pixel(color: FloatOutBoyLedColor) -> LedPixel {
     NAMED_COLORS
         .get(usize::from(color.id()))
@@ -316,7 +305,6 @@ pub struct FloatOutBoyLedBarConfig {
     pub animation_speed: f32,
 }
 
-#[cfg(any(test, feature = "alloc"))]
 impl FloatOutBoyLedBarConfig {
     pub(super) fn speed(&self) -> f32 {
         finite_or_zero(self.animation_speed).max(0.0)

@@ -120,5 +120,6 @@ fn faulted_sample_reaches_diagnostics_without_starting_control_or_warnings() {
     });
     assert_eq!(fw.current_command_count(), 0);
     assert_eq!(fw.foc_tone_command_count(), 0);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }

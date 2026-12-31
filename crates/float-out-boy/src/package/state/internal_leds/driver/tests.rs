@@ -1,3 +1,5 @@
+#![allow(unsafe_code, reason = "host mock reset clears retained test DMA state")]
+
 use crate::{
     FloatOutBoyRunState,
     leds::{FloatOutBoyHardwareLedsConfig, FloatOutBoyLedMode},
@@ -19,6 +21,17 @@ use vescpkg_rs::test_support::FirmwareTest;
 
 use super::{FloatOutBoyInternalLedDriver, FloatOutBoyLedStripRole, OrderedStrip, order_strips};
 
+thread_local! {
+    static TEST_DMA_BUFFER: &'static vescpkg_rs::leds::DmaBuffer<{
+        crate::leds::MAX_INTERNAL_LED_DMA_PULSES
+    }> = Box::leak(Box::new(vescpkg_rs::leds::DmaBuffer::new()));
+}
+
+pub(super) fn dma_buffer()
+-> &'static vescpkg_rs::leds::DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }> {
+    TEST_DMA_BUFFER.with(|buffer| *buffer)
+}
+
 struct HostWs2812Guard {
     _firmware: FirmwareTest,
 }
@@ -36,6 +49,10 @@ impl HostWs2812Guard {
 impl Drop for HostWs2812Guard {
     fn drop(&mut self) {
         reset_host_state();
+        // SAFETY: resetting the mock backend proves no host DMA owns this test buffer.
+        if dma_buffer().is_claimed() {
+            unsafe { dma_buffer().release_after_stop() };
+        }
     }
 }
 
