@@ -1287,22 +1287,18 @@ fn tune_defaults_resets_only_the_fields_named_by_float_out_boy() {
         &FloatOutBoyConfigImage::from_serialized(&changed).expect("valid test image"),
     );
 
+    let mut expected = state.serialized_config();
+    for range in [4..18, 24..28, 87..95, 97..99, 108..118, 119..135, 143..180] {
+        expected[range.clone()].copy_from_slice(&defaults[range]);
+    }
+    expected[248] = defaults[248];
     assert!(handle_config_command(
         &firmware,
         &mut state,
         FloatOutBoyAppDataCommand::TuneDefaults,
         &[],
     ));
-    let actual = state.serialized_config();
-    for range in [4..18, 24..28, 87..95, 97..99, 108..118, 119..135, 143..180] {
-        assert_eq!(&actual[range.clone()], &defaults[range]);
-    }
-    assert_eq!(actual[248], defaults[248]);
-    assert_eq!(actual[48], 0x55);
-    assert_eq!(actual[95], 0x66);
-    assert_eq!(actual[105], 0x77);
-    assert_eq!(actual[135], 0x88);
-    assert_eq!(actual[180], flipped_leds_on);
+    assert_eq!(state.serialized_config(), expected);
     assert_eq!(state.tick_beeper(), None);
 }
 

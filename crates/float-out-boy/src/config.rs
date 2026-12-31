@@ -62,15 +62,17 @@ pub(crate) const FLOAT_OUT_BOY_MAIN_THREAD_LOOP_TIME_US: u32 = 2_000;
 pub(crate) const FLOAT_OUT_BOY_MAIN_THREAD_PERIOD: VescSeconds =
     VescSeconds::from_seconds(1.0 / 500.0);
 
-const TUNE_DEFAULT_BYTE_RANGES: &[core::ops::RangeInclusive<usize>] = &[
-    4..=17,
-    24..=27,
-    87..=94,
-    97..=98,
-    108..=117,
-    119..=134,
-    143..=179,
-    248..=248,
+// All tune fields fit below byte 256. Half-open byte offsets keep the table
+// to two bytes per range on the controller.
+const TUNE_DEFAULT_BYTE_RANGES: &[core::ops::Range<u8>] = &[
+    4..18,
+    24..28,
+    87..95,
+    97..99,
+    108..118,
+    119..135,
+    143..180,
+    248..249,
 ];
 
 fn wire_speed_kph(value: WireByte) -> Speed {
@@ -269,19 +271,6 @@ impl FloatOutBoyConfigImage {
         self.inner_mut().copy_from_raw_bytes(bytes);
     }
 
-    pub(crate) fn write_payload_bytes(&mut self, offset: usize, bytes: &[u8]) -> bool {
-        self.inner_mut().write_payload_bytes(offset, bytes)
-    }
-
-    pub(crate) fn reset_tune_defaults_in_place(&mut self) {
-        for range in TUNE_DEFAULT_BYTE_RANGES {
-            if let Some(defaults) = FLOAT_OUT_BOY_DEFAULT_CONFIG.get(range.clone()) {
-                let _ = self.write_payload_bytes(*range.start(), defaults);
-            }
-        }
-    }
-
-    #[cfg(test)]
     #[cfg(test)]
     pub(crate) fn led_configs(
         &self,
@@ -1695,13 +1684,6 @@ impl FloatOutBoyConfig {
         config
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(crate) fn encode_to_image(&self, image: &mut FloatOutBoyConfigImage) {
-        let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-        self.encode_into_bytes(&mut raw);
-        let _ = image.write_payload_bytes(SIGNATURE_LEN, raw.get(SIGNATURE_LEN..).unwrap_or(&[]));
-    }
-
     #[cfg(test)]
     pub(crate) fn to_image(self) -> FloatOutBoyConfigImage {
         let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
@@ -1748,10 +1730,20 @@ impl FloatOutBoyConfig {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn reset_tune_defaults_in_place(&mut self) {
-        let mut image = FloatOutBoyConfigImage::defaults();
-        self.encode_to_image(&mut image);
-        image.reset_tune_defaults_in_place();
-        self.decode_from_bytes(image.as_bytes());
+        let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+        self.encode_into_bytes(&mut raw);
+        for field in TUNE_DEFAULT_BYTE_RANGES {
+            let range = usize::from(field.start)..usize::from(field.end);
+            if let Some((dst, defaults)) = raw
+                .get_mut(range.clone())
+                .zip(FLOAT_OUT_BOY_DEFAULT_CONFIG.get(range))
+            {
+                for (byte, &default) in dst.iter_mut().zip(defaults) {
+                    *byte = default;
+                }
+            }
+        }
+        self.decode_from_bytes(&raw);
     }
 
     pub(crate) fn control_section_eq(&self, other: &Self) -> bool {
