@@ -203,6 +203,18 @@ pub(in crate::package) struct MainToImuConfigPayload {
     pub(in crate::package) flywheel_offsets: FloatOutBoyFlywheelOffsets,
 }
 
+impl MainToImuConfigPayload {
+    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(MainToImuConfigPayload {
+            zeroed {},
+            active_balance_loop_config: FloatOutBoyConfig::default_balance_loop_config(),
+            mahony_kp: DEFAULT_MAHONY_KP,
+            mahony_kp_roll: DEFAULT_MAHONY_KP_ROLL,
+            flywheel_offsets: FloatOutBoyFlywheelOffsets::default(),
+        })
+    }
+}
+
 impl Default for MainToImuConfigPayload {
     fn default() -> Self {
         Self {
@@ -363,9 +375,9 @@ impl ImuCore {
                 last_control: vescpkg_rs::init_zeroed_in_place!(MainToImuControl {
                     zeroed {
                         fast: MainToImuFast::default_in_place(),
+                        cfg: MainToImuConfigPayload::default_in_place(),
                         events: MainToImuEventsPayload::default_in_place(),
                     },
-                    cfg: MainToImuConfigPayload::default(),
                 }),
             },
             balance_filter: BalanceFilter::default(),
@@ -687,7 +699,7 @@ impl FloatOutBoyImuRead {
         if shared.recorder_active.is_set() {
             let _ = shared.recorder_queue.push(
                 &mut self.recorder_tx,
-                RecorderSampleFrame::from_imu(now, self.telemetry_buf),
+                RecorderSampleFrame::from_imu(now, &self.telemetry_buf),
             );
         }
     }

@@ -33,7 +33,7 @@ impl RecorderSampleFrame {
     #[inline]
     pub(in crate::package) const fn from_imu(
         timestamp: vescpkg_rs::SystemInstant,
-        imu: super::super::imu_callback::ImuToMainTelemetry,
+        imu: &super::super::imu_callback::ImuToMainTelemetry,
     ) -> Self {
         Self {
             timestamp,

@@ -293,7 +293,7 @@ impl FloatOutBoyPackageState {
             .test_imu
             .handle_callback_sample(sample, imu_ready, attitude, sampled_at, clock, motor);
         self.ingest_imu_telemetry(frame);
-        accepted.then(|| (now, RecorderSampleFrame::from_imu(now, frame)))
+        accepted.then(|| (now, RecorderSampleFrame::from_imu(now, &frame)))
     }
 
     pub(crate) fn handle_imu_control_sample(
