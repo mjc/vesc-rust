@@ -314,38 +314,6 @@ impl SeqlockCore {
         self.end_publish(odd)
     }
 
-    /// Attempt up to `MAX_READ_ATTEMPTS` consistent reads into `dst` using a
-    /// type-erased `load_relaxed` callback.
-    ///
-    /// Returns `true` only after `load(storage, dst)` completed during an
-    /// unchanged even sequence window.
-    ///
-    /// # Safety
-    ///
-    /// `load(storage, dst)` must be safe to call up to `MAX_READ_ATTEMPTS`
-    /// times (including overwriting any prior attempt written to `dst`) with
-    /// `storage` and `dst` valid for the duration of this call.
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    unsafe fn read_retry_raw(
-        &self,
-        storage: *const (),
-        dst: *mut (),
-        load: unsafe fn(*const (), *mut ()),
-    ) -> bool {
-        for _ in 0..MAX_READ_ATTEMPTS {
-            if let Some(seq1) = self.begin_read() {
-                // SAFETY: Caller guarantees `load(storage, dst)` is valid to
-                // invoke repeatedly with `storage` and `dst` live for this call.
-                unsafe { load(storage, dst) };
-                if self.commit_read(seq1) {
-                    return true;
-                }
-            }
-            core::hint::spin_loop();
-        }
-        false
-    }
-
     /// Attempt up to `MAX_READ_ATTEMPTS` consistent reads into `dst` when the
     /// observed even sequence differs from `known_seq`.
     ///
@@ -358,7 +326,7 @@ impl SeqlockCore {
     /// times (including overwriting any prior attempt written to `dst`) with
     /// `storage` and `dst` valid for the duration of this call.
     #[cfg_attr(target_arch = "arm", inline(never))]
-    unsafe fn read_if_seq_ne_raw(
+    unsafe fn read_retry_raw(
         &self,
         known_seq: u32,
         storage: *const (),
@@ -601,49 +569,18 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         cursor: &mut SeqlockVersion<Tag>,
         f: impl FnOnce(&T) -> R,
     ) -> Option<R> {
-        let mut out = MaybeUninit::<T>::uninit();
-        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
-        // exclusively owned and aligned for `MaybeUninit<T>`, and
-        // `load_raw::<T>` matches both pointer types.
-        let seq = unsafe {
-            self.core.read_if_seq_ne_raw(
-                cursor.0,
-                core::ptr::from_ref(&self.storage).cast(),
-                out.as_mut_ptr().cast(),
-                load_raw::<T>,
-            )
-        }?;
-        cursor.0 = seq;
-        // SAFETY: `read_if_seq_ne_raw` returned `Some(_)`, so `out` was fully
-        // initialized by `load_raw::<T>`.
-        Some(f(unsafe { out.assume_init_ref() }))
+        self.read_with_if_seq_ne(cursor.0, |seq, value| {
+            cursor.0 = seq;
+            f(value)
+        })
     }
 
     /// Read a changed snapshot into `dst`, retrying up to 8 times.
     #[inline]
     #[must_use]
     pub fn read_into_if_updated(&self, cursor: &mut SeqlockVersion<Tag>, dst: &mut T) -> bool {
-        let mut out = MaybeUninit::<T>::uninit();
-        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
-        // exclusively owned and aligned for `MaybeUninit<T>`, and
-        // `load_raw::<T>` matches both pointer types.
-        let seq = unsafe {
-            self.core.read_if_seq_ne_raw(
-                cursor.0,
-                core::ptr::from_ref(&self.storage).cast(),
-                out.as_mut_ptr().cast(),
-                load_raw::<T>,
-            )
-        };
-        if let Some(seq) = seq {
-            // SAFETY: `read_if_seq_ne_raw` returned `Some(_)`, so `out` was
-            // fully initialized by `load_raw::<T>`.
-            *dst = unsafe { out.assume_init() };
-            cursor.0 = seq;
-            true
-        } else {
-            false
-        }
+        self.read_with_if_updated(cursor, |value| *dst = *value)
+            .is_some()
     }
 
     /// Attempt a single wait-free read of the current snapshot into `dst`,
@@ -684,19 +621,31 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// scratch contents are unspecified. Use [`Self::read_into`] to preserve
     /// an existing value when the read fails.
     #[must_use]
+    #[inline]
     pub fn read_into_uninit<'a>(&self, out: &'a mut MaybeUninit<T>) -> Option<&'a mut T> {
-        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
-        // exclusively owned and aligned for `MaybeUninit<T>`, and
-        // `load_raw::<T>` matches both pointer types.
-        let ok = unsafe {
+        // Only even sequences commit, so an odd cursor always requests a read.
+        self.read_snapshot(SeqlockVersion::<Tag>::UNINITIALIZED.raw(), out)
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn read_snapshot<'a>(
+        &self,
+        known_seq: u32,
+        out: &'a mut MaybeUninit<T>,
+    ) -> Option<(u32, &'a mut T)> {
+        // SAFETY: `storage` is live and `out` is aligned and exclusively
+        // borrowed for the entire retry loop. Both pointers match load_raw<T>.
+        let seq = unsafe {
             self.core.read_retry_raw(
+                known_seq,
                 core::ptr::from_ref(&self.storage).cast(),
                 out.as_mut_ptr().cast(),
                 load_raw::<T>,
             )
-        };
-        // SAFETY: Only a successful retry proves the entire slot was initialized.
-        ok.then(|| unsafe { out.assume_init_mut() })
+        }?;
+        // SAFETY: Success proves that load_raw initialized the whole slot.
+        Some((seq, unsafe { out.assume_init_mut() }))
     }
 
     /// Attempt a single wait-free read of the current snapshot.
@@ -745,21 +694,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 
     pub(super) fn read_if_seq_ne(&self, known_seq: u32) -> Option<(u32, T)> {
-        let mut out = MaybeUninit::<T>::uninit();
-        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
-        // exclusively owned and aligned for `MaybeUninit<T>`, and
-        // `load_raw::<T>` matches both pointer types.
-        let seq = unsafe {
-            self.core.read_if_seq_ne_raw(
-                known_seq,
-                core::ptr::from_ref(&self.storage).cast(),
-                out.as_mut_ptr().cast(),
-                load_raw::<T>,
-            )
-        }?;
-        // SAFETY: `read_if_seq_ne_raw` returned `Some(_)`, so `out` was fully
-        // initialized by `load_raw::<T>`.
-        Some((seq, unsafe { out.assume_init() }))
+        self.read_with_if_seq_ne(known_seq, |seq, value| (seq, *value))
     }
 
     pub(super) fn read_with_if_seq_ne<R>(
@@ -767,21 +702,9 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         known_seq: u32,
         f: impl FnOnce(u32, &T) -> R,
     ) -> Option<R> {
-        let mut out = MaybeUninit::<T>::uninit();
-        // SAFETY: `self.storage` is a live shared `T::Storage`, `out` is
-        // exclusively owned and aligned for `MaybeUninit<T>`, and
-        // `load_raw::<T>` matches both pointer types.
-        let seq = unsafe {
-            self.core.read_if_seq_ne_raw(
-                known_seq,
-                core::ptr::from_ref(&self.storage).cast(),
-                out.as_mut_ptr().cast(),
-                load_raw::<T>,
-            )
-        }?;
-        // SAFETY: `read_if_seq_ne_raw` returned `Some(_)`, so `out` was fully
-        // initialized by `load_raw::<T>`.
-        Some(f(seq, unsafe { out.assume_init_ref() }))
+        let mut out = MaybeUninit::uninit();
+        let (seq, value) = self.read_snapshot(known_seq, &mut out)?;
+        Some(f(seq, value))
     }
 
     /// Read the stored value through exclusive mutable access without touching

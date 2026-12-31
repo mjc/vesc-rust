@@ -1,6 +1,5 @@
 //! Little-endian packing for byte payloads stored as atomic 32-bit words.
 
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Pack bytes into little-endian words, zero-padding all unused destination bytes.
@@ -29,13 +28,6 @@ pub fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
 fn store_u32_words(storage: &[AtomicU32], value: &[u32]) {
     for (dst, word) in storage.iter().zip(value) {
         dst.store(*word, Ordering::Relaxed);
-    }
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn load_u32_words_uninit(storage: &[AtomicU32], out: &mut [MaybeUninit<u32>]) {
-    for (dst, word) in out.iter_mut().zip(storage) {
-        dst.write(word.load(Ordering::Relaxed));
     }
 }
 
@@ -152,35 +144,19 @@ impl<const WORDS: usize> super::seqlock::SeqlockField for PackedWords<WORDS> {
 
     #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        let mut out = MaybeUninit::<Self>::uninit();
-        // SAFETY: `Self: Copy` (`Unpin`), so pinning imposes no extra
-        // obligation, and `load_relaxed_into` returns `InitOk` proving `out`
-        // was fully initialized.
-        unsafe {
-            let slot = crate::pin_init::PinUninit::new(&mut out);
-            let _ = Self::load_relaxed_into(storage, slot);
-            out.assume_init()
-        }
+        crate::__macro_support::seqlock_load_via_into::<Self>(storage)
     }
 
     #[inline]
     fn load_relaxed_into<'a>(
         storage: &Self::Storage,
-        mut slot: crate::pin_init::PinUninit<'a, Self>,
+        slot: crate::pin_init::PinUninit<'a, Self>,
     ) -> crate::pin_init::InitOk<'a, Self> {
-        // SAFETY: `PackedWords<WORDS>` is `#[repr(transparent)]` over
-        // `[u32; WORDS]`, so `MaybeUninit<Self>` and `[MaybeUninit<u32>; WORDS]`
-        // share identical layout. Both `storage` and `dst` have exact length
-        // `WORDS`, so `load_u32_words_uninit` initializes every element before
-        // `slot.init_ok()`.
-        unsafe {
-            let dst = &mut *slot
-                .get_mut()
-                .as_mut_ptr()
-                .cast::<[MaybeUninit<u32>; WORDS]>();
-            load_u32_words_uninit(storage, dst);
-            slot.init_ok()
-        }
+        use crate::__macro_support::{seqlock_load_field_init, seqlock_run_init_into};
+        seqlock_run_init_into(
+            crate::init_in_place!(Self(seqlock_load_field_init::<[u32; WORDS]>(storage))),
+            slot,
+        )
     }
 }
 
