@@ -2,6 +2,7 @@
 //! rasterizers backed by [`vescpkg_rs::leds`].
 
 use vesc_math::DivConst;
+#[cfg(test)]
 use vescpkg_rs::Ratio;
 use vescpkg_rs::leds::{Color, Footpads, Pattern, PixelContext, tri_wave};
 
@@ -28,11 +29,6 @@ pub(super) fn ratio_f32_to_q8(value: f32) -> u16 {
 }
 
 #[inline]
-pub(super) fn ratio_to_q8(ratio: Ratio) -> u16 {
-    ratio_f32_to_q8(ratio.as_ratio())
-}
-
-#[inline]
 fn q8_to_u8(value: u16) -> u8 {
     if value >= Q8_ONE {
         u8::MAX
@@ -42,7 +38,7 @@ fn q8_to_u8(value: u16) -> u8 {
 }
 
 #[inline]
-fn mul_q8(a: u16, b: u16) -> u16 {
+pub(super) fn mul_q8(a: u16, b: u16) -> u16 {
     let raw = u32::from(a).wrapping_mul(u32::from(b)).wrapping_add(128) >> 8;
     let [b0, b1, ..] = raw.to_le_bytes();
     u16::from_le_bytes([b0, b1])
@@ -110,10 +106,12 @@ pub(super) const fn map_strip_index(index: usize, len: usize, reverse: bool) -> 
     }
 }
 
-pub(super) fn red_bar_count_u8(pixel_count: u8, red_percentage: Ratio) -> u8 {
-    crate::protocol::saturating_trunc_f32_to_u8(
-        f32::from(pixel_count) * red_percentage.as_ratio() + 0.5,
-    )
+pub(super) fn red_bar_count_u8(pixel_count: u8, red_bps: u16) -> u8 {
+    u32::from(pixel_count)
+        .wrapping_mul(u32::from(red_bps))
+        .wrapping_add(5_000)
+        .div_const::<10_000>()
+        .to_le_bytes()[0]
 }
 
 pub(super) const fn refloat_random(seed: u32) -> u32 {
@@ -271,6 +269,7 @@ impl FloatOutBoyLedStripFrame {
     }
 
     /// Paint one status progress bar over this strip using Q8.8 fixed-point.
+    #[cfg(test)]
     pub(super) fn render_status_progress(
         &mut self,
         value: Ratio,
@@ -291,7 +290,7 @@ impl FloatOutBoyLedStripFrame {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn render_status_progress_raw(
+    pub(super) fn render_status_progress_raw(
         &mut self,
         progress: f32,
         color: LedPixel,
@@ -329,15 +328,14 @@ impl FloatOutBoyLedStripFrame {
 
     pub(super) fn render_battery_status(
         &mut self,
-        battery: Ratio,
-        red_percentage: Ratio,
+        battery: f32,
+        red_count: u8,
         reverse: bool,
         current_time: f32,
         brightness: u16,
         blend: u16,
     ) {
-        let progress = f32::from(self.count) * battery.as_ratio();
-        let red_count = red_bar_count_u8(self.count, red_percentage);
+        let progress = f32::from(self.count) * battery;
         let color = if progress <= f32::from(red_count) {
             COLOR_RED_BAR
         } else {
@@ -361,36 +359,33 @@ impl FloatOutBoyLedStripFrame {
     /// Paint Refloat's disabled red pulse.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn render_disabled_q8(&mut self, brightness: u16, time: f32) {
-        self.render_pulse_shape(COLOR_RED, 0, brightness, time * 0.5, 3.0);
+        self.render_pulse_shape(COLOR_RED, 0, brightness, time * 0.5, true);
     }
 
-    /// Paint Refloat's status-confirm pulse over this strip.
+    /// Paint Refloat's status-confirm pulse over this strip using integer fixed-point math.
     pub(super) fn render_confirmation_q8(&mut self, brightness: u16, progress: f32) {
-        const BLEND_TIME: f32 = 0.06;
-        const INV_BLEND_TIME: f32 = 1.0 / BLEND_TIME;
-        const PERIOD: f32 = 1.0 - BLEND_TIME;
-        const PULSE_SCALE: f32 = 1.5 / (PERIOD * 0.5);
+        let p_q10 = u32::from(ratio_f32_to_q8(progress)) << 2;
+        let blend_raw = (p_q10.min(1024_u32.saturating_sub(p_q10)).wrapping_mul(17) >> 2).min(256);
+        let shifted = p_q10.saturating_sub(61).min(963);
+        let pulse_lin = shifted
+            .min(963_u32.saturating_sub(shifted))
+            .wrapping_mul(817)
+            >> 8;
+        let pulse_tri = pulse_lin.min(2048_u32.saturating_sub(pulse_lin));
+        let pulse = (pulse_tri.wrapping_mul(pulse_tri).wrapping_add(2048)) >> 12;
 
-        let len_float = f32::from(self.count);
-        let progress = progress.min(1.0);
-        let blend = (progress.min(1.0 - progress) * INV_BLEND_TIME).min(1.0);
-        let shifted = (progress - BLEND_TIME).min(PERIOD);
-        let pulse_lin = shifted.min(PERIOD - shifted) * PULSE_SCALE;
-        let pulse = pulse_lin.min(2.0 - pulse_lin);
-        let pulse = pulse * pulse;
-
-        let sides = len_float * 0.1;
-        let length = len_float * (0.5 - 0.1 - 0.125);
-        let offset = sides + length * (1.0 - pulse);
-        let feather = len_float * 0.25;
-        self.render_feathered_pulse(
-            offset,
-            feather,
-            1.0,
+        let len_q8 = u32::from(self.count) << 8;
+        // `0.1 + 0.275 * (1 - pulse) = 0.375 - 0.275 * pulse` (`3/8` exact, `282/1024 = 0.2754`).
+        let offset_q8 = ((len_q8.wrapping_mul(3)) >> 3)
+            .saturating_sub(((len_q8.wrapping_mul(282) >> 10).wrapping_mul(pulse)) >> 8);
+        let [b0, b1, ..] = blend_raw.to_le_bytes();
+        self.render_feathered_pulse_q8(
+            offset_q8,
+            Q8_ONE,
             0,
             COLOR_CONFIRM,
             brightness,
-            ratio_f32_to_q8(blend),
+            u16::from_le_bytes([b0, b1]),
         );
     }
 
@@ -444,7 +439,7 @@ impl FloatOutBoyLedStripFrame {
                 return;
             }
             FloatOutBoyLedAnimationMode::Pulse => {
-                return self.render_pulse_shape(primary, secondary, brightness_q8, time, 5.0);
+                return self.render_pulse_shape(primary, secondary, brightness_q8, time, false);
             }
             FloatOutBoyLedAnimationMode::KnightRider => {
                 return self.render_knight_rider(primary, secondary, brightness_q8, time);
@@ -476,16 +471,14 @@ impl FloatOutBoyLedStripFrame {
         fade_q8: u16,
     ) {
         let (from_primary_color, from_b) = from;
-        let to_b = ratio_to_q8(to_bar.brightness);
+        let to_b = to_bar.brightness.to_q8();
         let target = transition_target(to_bar);
         match transition {
-            FloatOutBoyLedTransition::Fade => {
-                let blend = ratio_f32_to_q8(progress.midpoint(1.0));
-                let brightness = mul_q8(lerp_q8(from_b, to_b, blend), fade_q8);
-                self.render_target_q8(target, brightness, blend);
-            }
-            FloatOutBoyLedTransition::FadeOutIn => {
-                let (pixel, blend, b_progress) = if progress <= 0.0 {
+            FloatOutBoyLedTransition::Fade | FloatOutBoyLedTransition::FadeOutIn => {
+                let (pixel, blend, b_progress) = if transition == FloatOutBoyLedTransition::Fade {
+                    let blend = ratio_f32_to_q8(progress.midpoint(1.0));
+                    (target, blend, blend)
+                } else if progress <= 0.0 {
                     let blend = ratio_f32_to_q8(progress + 1.0);
                     (0, blend, blend)
                 } else {
@@ -553,9 +546,6 @@ impl FloatOutBoyLedStripFrame {
             for &target_u8 in cipher_map.iter().take(settled) {
                 self.render_pixel_q8(usize::from(target_u8), target, target_brightness, Q8_ONE);
             }
-            for _ in cipher_map.len()..settled {
-                self.render_pixel_q8(0, target, target_brightness, Q8_ONE);
-            }
         }
     }
 
@@ -566,26 +556,33 @@ impl FloatOutBoyLedStripFrame {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared feathered-pulse helper for confirmation and pulse animations"
-    )]
-    fn render_feathered_pulse(
+    fn render_feathered_pulse_q8(
         &mut self,
-        offset: f32,
-        feather: f32,
-        fade: f32,
+        offset_q8: u32,
+        fade_q8: u16,
         from: LedPixel,
         to: LedPixel,
         brightness: u16,
         blend: u16,
     ) {
-        let len_float = f32::from(self.count);
-        let inv_feather = 1.0 / feather;
+        if self.count == 0 {
+            return;
+        }
+        // `feather = len * 0.25`, so `1 / feather` in Q8.8 is `1024 / len` (rounded half-up).
+        let count_u32 = u32::from(self.count);
+        let inv_feather_q8 = 1024_u32
+            .wrapping_add(count_u32 >> 1)
+            .checked_div(count_u32)
+            .unwrap_or(1024);
+        let len_q8 = count_u32 << 8;
         for index in 0..self.count {
-            let index_float = f32::from(index);
-            let distance = (index_float - offset + 1.0).min(len_float - offset - index_float);
-            let t = ratio_f32_to_q8((distance * inv_feather).min(1.0) * fade);
+            let idx_q8 = u32::from(index) << 8;
+            let d_lo = idx_q8.wrapping_add(256).saturating_sub(offset_q8);
+            let d_hi = len_q8.saturating_sub(offset_q8).saturating_sub(idx_q8);
+            let pos = d_lo.min(d_hi);
+            let raw_t = (pos.wrapping_mul(inv_feather_q8).wrapping_add(128) >> 8).min(256);
+            let [t0, t1, ..] = raw_t.to_le_bytes();
+            let t = mul_q8(u16::from_le_bytes([t0, t1]), fade_q8);
             self.render_pixel_q8(
                 usize::from(index),
                 blend_colors_q8(from, to, t),
@@ -601,22 +598,33 @@ impl FloatOutBoyLedStripFrame {
         secondary: LedPixel,
         brightness: u16,
         time: f32,
-        center_divisor: f32,
+        disabled: bool,
     ) {
         if self.count == 0 {
             return;
         }
-        let len_float = f32::from(self.count);
-        let progress = f32::from(smooth_wave_q8(time)) * (1.0 / 256.0);
-        let center = len_float / center_divisor;
-        let length = len_float * 0.5 - center;
-        let offset = length * (1.0 - progress);
-        let feather = len_float * 0.25;
-        let ratio = center / length;
-        let fade = if time < ratio { time / ratio } else { 1.0 };
-        self.render_feathered_pulse(
-            offset, feather, fade, secondary, primary, brightness, Q8_ONE,
-        );
+        let len_q8 = u32::from(self.count) << 8;
+        let progress = u32::from(smooth_wave_q8(time));
+        let time_q8 = crate::protocol::saturating_trunc_f32_to_u32(time.max(0.0) * 256.0);
+        let (length_q8, fade_q8) = if disabled {
+            let fade = if time_q8 < 512 {
+                let [b0, b1, ..] = (time_q8 >> 1).to_le_bytes();
+                u16::from_le_bytes([b0, b1])
+            } else {
+                Q8_ONE
+            };
+            (len_q8.div_const::<6>(), fade)
+        } else {
+            let fade = if time_q8 < 171 {
+                let [b0, b1, ..] = ((time_q8.wrapping_mul(384)) >> 8).min(256).to_le_bytes();
+                u16::from_le_bytes([b0, b1])
+            } else {
+                Q8_ONE
+            };
+            ((len_q8.wrapping_mul(77)) >> 8, fade)
+        };
+        let offset_q8 = (length_q8.wrapping_mul(256_u32.saturating_sub(progress))) >> 8;
+        self.render_feathered_pulse_q8(offset_q8, fade_q8, secondary, primary, brightness, Q8_ONE);
     }
 
     fn render_knight_rider(

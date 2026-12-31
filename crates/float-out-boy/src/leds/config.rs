@@ -1,8 +1,90 @@
 //! Float Out Boy LED configuration types, wire enums, and named palette.
 
-use vescpkg_rs::Ratio;
-
 use super::{LedPixel, finite_or_zero, pack_rgbw};
+
+/// Fixed-point normalized fade/brightness weight in `0..=30_000` (`1.0 = 30_000`).
+///
+/// Using `30_000` makes every Refloat 30 Hz slew step (`3/30 = 3_000`,
+/// `10/30 = 10_000`, `5/30 = 5_000`), every dyadic fraction (`0.25`, `0.5`,
+/// `0.75`), and every XML `raw / 10_000` basis-point value (`raw * 3`) an exact
+/// integer without float round-trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(transparent)]
+pub struct FadeUnit {
+    raw: u16,
+}
+
+impl FadeUnit {
+    /// Zero weight (`0.0`).
+    pub const ZERO: Self = Self { raw: 0 };
+    /// Full weight (`1.0`).
+    pub const FULL: Self = Self { raw: 30_000 };
+    pub(super) const LED_STEP: Self = Self { raw: 3_000 };
+    pub(super) const SENSOR_STEP: Self = Self { raw: 10_000 };
+    pub(super) const UTILIZATION_STEP: Self = Self { raw: 5_000 };
+
+    pub(super) fn zeroed_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(FadeUnit {
+            zeroed {
+                raw: vescpkg_rs::pin_init::zeroed(),
+            }
+        })
+    }
+
+    /// Build from serialized basis points (`0..=10_000`, clamped).
+    #[inline]
+    #[must_use]
+    pub const fn from_bps(raw: u16) -> Self {
+        let clamped = if raw > 10_000 { 10_000 } else { raw };
+        Self {
+            raw: clamped.saturating_mul(3),
+        }
+    }
+
+    #[inline]
+    pub(super) const fn from_bool(on: bool) -> Self {
+        if on { Self::FULL } else { Self::ZERO }
+    }
+
+    #[inline]
+    pub(super) const fn is_zero(self) -> bool {
+        self.raw == 0
+    }
+
+    #[inline]
+    pub(super) const fn is_full(self) -> bool {
+        self.raw >= Self::FULL.raw
+    }
+
+    #[inline]
+    pub(super) const fn min(self, rhs: Self) -> Self {
+        if self.raw < rhs.raw { self } else { rhs }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn slew_toward(&mut self, target: Self, step: Self) {
+        self.raw = if self.raw < target.raw {
+            self.raw.saturating_add(step.raw).min(target.raw)
+        } else {
+            self.raw.saturating_sub(step.raw).max(target.raw)
+        };
+    }
+
+    /// Convert to Q0.8 (`0..=256`, exact half-up rounding, no runtime division).
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn to_q8(self) -> u16 {
+        use vesc_math::DivConst;
+        let raw = ((u32::from(self.raw) << 8).wrapping_add(15_000)).div_const::<30_000>();
+        let [b0, b1, ..] = raw.to_le_bytes();
+        u16::from_le_bytes([b0, b1])
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn raw(self) -> u16 {
+        self.raw
+    }
+}
 
 vescpkg_rs::wire_enum! {
 /// Refloat-compatible internal LED output pin.
@@ -211,8 +293,8 @@ pub enum FloatOutBoyLedTransition {
 /// Float Out Boy LED bar configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloatOutBoyLedBarConfig {
-    /// Bar brightness ratio.
-    pub brightness: Ratio,
+    /// Bar brightness weight (`0..=30_000`).
+    pub brightness: FadeUnit,
     /// Primary named color.
     pub primary_color: FloatOutBoyLedColor,
     /// Secondary named color.
@@ -232,7 +314,7 @@ impl FloatOutBoyLedBarConfig {
 impl Default for FloatOutBoyLedBarConfig {
     fn default() -> Self {
         Self {
-            brightness: Ratio::FULL,
+            brightness: FadeUnit::FULL,
             primary_color: FloatOutBoyLedColor::Black,
             secondary_color: FloatOutBoyLedColor::Black,
             animation_mode: FloatOutBoyLedAnimationMode::Solid,
@@ -242,31 +324,31 @@ impl Default for FloatOutBoyLedBarConfig {
 }
 
 /// Float Out Boy status-bar configuration.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloatOutBoyStatusBarConfig {
     /// Idle timeout in source configuration units.
     pub idle_timeout: u16,
-    /// Duty threshold for red progress.
-    pub duty_threshold: Ratio,
-    /// Red portion of the status bar.
-    pub red_bar_percentage: Ratio,
+    /// Duty threshold in basis points (`0..=10_000`).
+    pub duty_threshold_bps: u16,
+    /// Red portion of the status bar in basis points (`0..=10_000`).
+    pub red_bar_percentage_bps: u16,
     /// Whether running sensor state appears on the status bar.
     pub show_sensors_while_running: bool,
-    /// Status brightness with headlights on.
-    pub brightness_headlights_on: Ratio,
-    /// Status brightness with headlights off.
-    pub brightness_headlights_off: Ratio,
+    /// Status brightness with headlights on (`0..=30_000`).
+    pub brightness_headlights_on: FadeUnit,
+    /// Status brightness with headlights off (`0..=30_000`).
+    pub brightness_headlights_off: FadeUnit,
 }
 
 impl Default for FloatOutBoyStatusBarConfig {
     fn default() -> Self {
         Self {
             idle_timeout: 0,
-            duty_threshold: Ratio::from_ratio_const(0.9),
-            red_bar_percentage: Ratio::from_ratio_const(0.1),
+            duty_threshold_bps: 9_000,
+            red_bar_percentage_bps: 1_000,
             show_sensors_while_running: false,
-            brightness_headlights_on: Ratio::FULL,
-            brightness_headlights_off: Ratio::FULL,
+            brightness_headlights_on: FadeUnit::FULL,
+            brightness_headlights_off: FadeUnit::FULL,
         }
     }
 }

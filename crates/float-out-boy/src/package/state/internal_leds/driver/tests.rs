@@ -8,6 +8,7 @@ use crate::{
         FloatOutBoyStatusBarConfig,
     },
 };
+use vescpkg_rs::VescSeconds;
 use vescpkg_rs::leds::OutputDrive;
 use vescpkg_rs::leds::dma::{ONE_PULSE, RESET_PULSE, ZERO_PULSE};
 use vescpkg_rs::stm32::ws2812::{
@@ -15,7 +16,6 @@ use vescpkg_rs::stm32::ws2812::{
     reset_host_state, set_host_fail_quiesce, set_host_fail_setup, set_host_fail_teardown,
 };
 use vescpkg_rs::test_support::FirmwareTest;
-use vescpkg_rs::{Ratio, VescSeconds};
 
 use super::{FloatOutBoyInternalLedDriver, FloatOutBoyLedStripRole, OrderedStrip, order_strips};
 
@@ -52,10 +52,10 @@ fn enabled_config() -> FloatOutBoyLedsConfig {
         on: true,
         front: solid_bar(FloatOutBoyLedColor::Red),
         status: FloatOutBoyStatusBarConfig {
-            duty_threshold: Ratio::from_ratio_const(0.5),
-            red_bar_percentage: Ratio::from_ratio_const(0.2),
-            brightness_headlights_on: Ratio::from_ratio_const(0.2),
-            brightness_headlights_off: Ratio::from_ratio_const(0.5),
+            duty_threshold_bps: 5_000,
+            red_bar_percentage_bps: 2_000,
+            brightness_headlights_on: crate::leds::FadeUnit::from_bps(2_000),
+            brightness_headlights_off: crate::leds::FadeUnit::from_bps(5_000),
             ..Default::default()
         },
         headlights: black,

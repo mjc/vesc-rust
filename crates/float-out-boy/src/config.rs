@@ -401,26 +401,19 @@ fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConf
     let Some((idle_bar, _)) = idle_rest.split_first_chunk::<7>() else {
         return false;
     };
-    let (
-        Some(on),
-        Some(headlights_on),
-        Ok(headlights_transition),
-        Ok(direction_transition),
-        Some(lights_off),
-        Some(status_on_front),
-        Some(show_sensors_while_running),
-    ) = (
-        led_flag(on),
-        led_flag(hl_on),
-        FloatOutBoyLedTransition::try_from(hl_tr),
-        FloatOutBoyLedTransition::try_from(dir_tr),
-        led_flag(off),
-        led_flag(on_fr),
-        led_flag(sens),
-    )
-    else {
+    let (bo, bn, dt, rb) = (
+        u16::from_be_bytes([bo0, bo1]),
+        u16::from_be_bytes([bn0, bn1]),
+        u16::from_be_bytes([dt0, dt1]),
+        u16::from_be_bytes([rb0, rb1]),
+    );
+    // Exact range checks: 1 = 2^1 - 1, 3 = 2^2 - 1.
+    if (on | hl_on | off | on_fr | sens) > 1
+        || (hl_tr | dir_tr) > 3
+        || bo.max(bn).max(dt).max(rb) > 10_000
+    {
         return false;
-    };
+    }
     for (idx, &chunk) in bars_raw.as_chunks::<7>().0.iter().enumerate() {
         let slot = out.as_deref_mut().map(|c| match idx {
             0 => &mut c.front,
@@ -432,29 +425,28 @@ fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConf
             return false;
         }
     }
-    let (Some(hl_off), Some(hl_on), Some(duty), Some(red)) = (
-        read_led_ratio(bo0, bo1),
-        read_led_ratio(bn0, bn1),
-        read_led_ratio(dt0, dt1),
-        read_led_ratio(rb0, rb1),
-    ) else {
+    if !decode_led_bar_opt(*idle_bar, out.as_deref_mut().map(|c| &mut c.status_idle)) {
         return false;
-    };
-    if let Some(config) = out.as_deref_mut() {
-        config.on = on;
-        config.headlights_on = headlights_on;
-        config.headlights_transition = headlights_transition;
-        config.direction_transition = direction_transition;
-        config.lifted.lights_off = lights_off;
-        config.lifted.status_on_front = status_on_front;
-        config.status.brightness_headlights_off = hl_off;
-        config.status.brightness_headlights_on = hl_on;
-        config.status.show_sensors_while_running = show_sensors_while_running;
-        config.status.duty_threshold = duty;
-        config.status.red_bar_percentage = red;
+    }
+    if let Some(config) = out {
+        config.on = on != 0;
+        config.headlights_on = hl_on != 0;
+        if let Ok(t) = FloatOutBoyLedTransition::try_from(hl_tr) {
+            config.headlights_transition = t;
+        }
+        if let Ok(t) = FloatOutBoyLedTransition::try_from(dir_tr) {
+            config.direction_transition = t;
+        }
+        config.lifted.lights_off = off != 0;
+        config.lifted.status_on_front = on_fr != 0;
+        config.status.brightness_headlights_off = crate::leds::FadeUnit::from_bps(bo);
+        config.status.brightness_headlights_on = crate::leds::FadeUnit::from_bps(bn);
+        config.status.show_sensors_while_running = sens != 0;
+        config.status.duty_threshold_bps = dt;
+        config.status.red_bar_percentage_bps = rb;
         config.status.idle_timeout = u16::from_be_bytes([it0, it1]);
     }
-    decode_led_bar_opt(*idle_bar, out.map(|c| &mut c.status_idle))
+    true
 }
 
 fn decode_led_hardware(bytes: &[u8]) -> Option<FloatOutBoyHardwareLedsConfig> {
@@ -473,16 +465,18 @@ pub(crate) fn decode_led_hardware_into(
     let Some((&[mode, pin, pin_config], strips_raw)) = raw.split_first_chunk::<3>() else {
         return false;
     };
-    let (Ok(mode), Ok(pin), Ok(pin_config)) = (
-        FloatOutBoyLedMode::try_from(mode),
-        FloatOutBoyLedPin::try_from(pin),
-        FloatOutBoyLedPinConfig::try_from(pin_config),
-    ) else {
+    if mode > 3 || pin > 2 || pin_config > 1 {
         return false;
-    };
-    out.mode = mode;
-    out.pin = pin;
-    out.pin_config = pin_config;
+    }
+    if let Ok(mode) = FloatOutBoyLedMode::try_from(mode) {
+        out.mode = mode;
+    }
+    if let Ok(pin) = FloatOutBoyLedPin::try_from(pin) {
+        out.pin = pin;
+    }
+    if let Ok(pin_config) = FloatOutBoyLedPinConfig::try_from(pin_config) {
+        out.pin_config = pin_config;
+    }
     for (&chunk, slot) in
         strips_raw
             .as_chunks::<4>()
@@ -513,36 +507,25 @@ impl FloatOutBoyConfigImage {
     }
 }
 
-// Unlike the general SDK boolean, the LED wire format accepts only 0 and 1.
-const fn led_flag(byte: u8) -> Option<bool> {
-    match byte {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn read_led_ratio(hi: u8, lo: u8) -> Option<Ratio> {
-    Ratio::from_ratio(f32::from(u16::from_be_bytes([hi, lo])) / 10_000.0).ok()
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn decode_led_bar_opt(raw: [u8; 7], out: Option<&mut FloatOutBoyLedBarConfig>) -> bool {
     let [mode, b0, b1, pri, sec, s0, s1] = raw;
-    let (Ok(animation_mode), Some(brightness), Ok(primary_color), Ok(secondary_color)) = (
-        FloatOutBoyLedAnimationMode::try_from(mode),
-        read_led_ratio(b0, b1),
-        FloatOutBoyLedColor::try_from(pri),
-        FloatOutBoyLedColor::try_from(sec),
-    ) else {
+    let b = u16::from_be_bytes([b0, b1]);
+    // Exact range checks: 31 = 2^5 - 1.
+    if mode > 8 || (pri | sec) > 31 || b > 10_000 {
         return false;
-    };
+    }
     if let Some(out) = out {
-        out.brightness = brightness;
-        out.primary_color = primary_color;
-        out.secondary_color = secondary_color;
-        out.animation_mode = animation_mode;
+        out.brightness = crate::leds::FadeUnit::from_bps(b);
+        if let Ok(p) = FloatOutBoyLedColor::try_from(pri) {
+            out.primary_color = p;
+        }
+        if let Ok(s) = FloatOutBoyLedColor::try_from(sec) {
+            out.secondary_color = s;
+        }
+        if let Ok(m) = FloatOutBoyLedAnimationMode::try_from(mode) {
+            out.animation_mode = m;
+        }
         out.animation_speed = f32::from(u16::from_be_bytes([s0, s1])) / 1_000.0;
     }
     true
@@ -551,17 +534,18 @@ fn decode_led_bar_opt(raw: [u8; 7], out: Option<&mut FloatOutBoyLedBarConfig>) -
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn decode_led_strip_into(raw: [u8; 4], out: &mut FloatOutBoyLedStripConfig) -> bool {
     let [order, count, color_order, reverse] = raw;
-    let (Ok(order), Ok(color_order), Some(reverse)) = (
-        FloatOutBoyLedStripOrder::try_from(order),
-        FloatOutBoyLedColorOrder::try_from(color_order),
-        led_flag(reverse),
-    ) else {
+    // Exact range checks: 3 = 2^2 - 1, 1 = 2^1 - 1.
+    if (order | color_order) > 3 || reverse > 1 {
         return false;
-    };
-    out.order = order;
+    }
+    if let Ok(o) = FloatOutBoyLedStripOrder::try_from(order) {
+        out.order = o;
+    }
     out.count = count;
-    out.color_order = color_order;
-    out.reverse = reverse;
+    if let Ok(c) = FloatOutBoyLedColorOrder::try_from(color_order) {
+        out.color_order = c;
+    }
+    out.reverse = reverse != 0;
     true
 }
 
