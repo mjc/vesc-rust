@@ -132,6 +132,7 @@ impl FloatOutBoyInternalLedDriver {
                 unsafe_code,
                 reason = "package runtime pins the shared DMA buffer in its payload"
             )]
+            // SAFETY: package stop retains the shared state while DMA owns it.
             unsafe {
                 dma_buffer.open_ws2812(pin, hardware.pin_config.into())
             }

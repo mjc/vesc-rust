@@ -218,6 +218,21 @@ fn setup_builds_source_sized_zero_pulse_buffer() {
 }
 
 #[test]
+fn reopening_after_count_change_uses_the_new_frame_size() {
+    let _guard = HostWs2812Guard::new();
+    let mut hardware = first_strip_hardware();
+    let mut driver = FloatOutBoyInternalLedDriver::new();
+    assert!(driver.open(&hardware));
+    assert_eq!(host_last_setup().map(|(_, _, count)| count), Some(25));
+    assert!(driver.close());
+
+    hardware.front.count = 2;
+    assert!(driver.open(&hardware));
+    assert_eq!(host_last_setup().map(|(_, _, count)| count), Some(49));
+    assert!(driver.close());
+}
+
+#[test]
 fn setup_rejects_zero_and_out_of_range_strip_counts_without_touching_hardware() {
     let _guard = HostWs2812Guard::new();
     let zero = FloatOutBoyHardwareLedsConfig {

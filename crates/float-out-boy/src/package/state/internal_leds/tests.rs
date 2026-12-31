@@ -322,7 +322,7 @@ fn fixed_dma_storage_covers_maximum_frame_and_releases_after_clean_close() {
     );
     let rgbw_strip = |order| crate::leds::FloatOutBoyLedStripConfig {
         order,
-        count: crate::leds::MAX_LED_STRIP_PIXELS as u8,
+        count: u8::try_from(crate::leds::MAX_LED_STRIP_PIXELS).unwrap(),
         color_order: crate::leds::FloatOutBoyLedColorOrder::Grbw,
         reverse: false,
     };

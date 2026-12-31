@@ -539,8 +539,8 @@ fn run_check(root: &Path) -> Result<(), String> {
 fn run_check_full(root: &Path) -> Result<(), String> {
     run_check(root)?;
     run_arm_gates_inner(root, false)?;
-    // Package defaults keep internal DMA LEDs in fixed noalloc storage.
-    // Exercise both alloc-enabled packages and the bare STM32F4 driver tests.
+    // Exercise alloc-enabled Keel alongside Float Out Boy's default.
+    // The next invocation checks fixed buffers without default features.
     cargo_status(
         root,
         &[
@@ -919,7 +919,7 @@ fn run_arm_gates_inner(root: &Path, include_clippy: bool) -> Result<(), String> 
     run_thumb_dispatch_smoke(root)?;
     run_thumbv6m_check(root)?;
     cargo_status(root, SimpleTask::ArmNoallocCheck.cargo_args())?;
-    // Package defaults are noalloc; check both noalloc and alloc ARM builds.
+    // Check fixed buffers and alloc-backed buffers in separate ARM builds.
     cargo_status(
         root,
         &[
