@@ -198,12 +198,16 @@ impl FloatOutBoyRideState {
         }
     }
 
-    const fn mode_id(value: FloatOutBoyMode) -> u8 {
+    pub(crate) const fn mode_code_for(value: FloatOutBoyMode) -> u8 {
         match value {
             FloatOutBoyMode::Normal => 0,
             FloatOutBoyMode::Handtest => 1,
             FloatOutBoyMode::Flywheel => 2,
         }
+    }
+
+    pub(crate) const fn mode_for_code(raw: u8) -> FloatOutBoyMode {
+        decode_mode(raw)
     }
 
     const fn adjustment_id(value: FloatOutBoySetpointAdjustment) -> u8 {
@@ -243,7 +247,7 @@ impl FloatOutBoyRideState {
     ) -> Self {
         Self(
             (Self::widen_id(Self::run_state_id(run_state)) << RUN_STATE_SHIFT)
-                | (Self::widen_id(Self::mode_id(mode)) << MODE_SHIFT)
+                | (Self::widen_id(Self::mode_code_for(mode)) << MODE_SHIFT)
                 | (Self::widen_id(Self::adjustment_id(setpoint_adjustment))
                     << SETPOINT_ADJUSTMENT_SHIFT)
                 | (Self::widen_id(Self::stop_condition_id(stop_condition)) << STOP_CONDITION_SHIFT),
@@ -362,7 +366,7 @@ impl FloatOutBoyRideState {
             self.0,
             MODE_SHIFT,
             MODE_MASK,
-            Self::mode_id(mode),
+            Self::mode_code_for(mode),
         ))
     }
 
@@ -589,5 +593,24 @@ mod tests {
         assert_eq!(all_ones.stop_condition(), FloatOutBoyStopCondition::None);
         assert_eq!(all_ones.wheelslip(), FloatOutBoyWheelSlipState::Detected);
         assert_eq!(all_ones.darkride(), FloatOutBoyDarkRideState::Upright);
+    }
+
+    #[test]
+    fn mode_codes_are_shared_and_reserved_values_fall_back_to_normal() {
+        for (mode, code) in [
+            (FloatOutBoyMode::Normal, 0),
+            (FloatOutBoyMode::Handtest, 1),
+            (FloatOutBoyMode::Flywheel, 2),
+        ] {
+            assert_eq!(FloatOutBoyRideState::mode_code_for(mode), code);
+            assert_eq!(FloatOutBoyRideState::mode_for_code(code), mode);
+            assert_eq!(FloatOutBoyRideState::default().with_mode(mode).mode(), mode);
+        }
+        for reserved in [3, 4, 5, 6, 7] {
+            assert_eq!(
+                FloatOutBoyRideState::mode_for_code(reserved),
+                FloatOutBoyMode::Normal
+            );
+        }
     }
 }

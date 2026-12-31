@@ -90,10 +90,16 @@ fn patterned_haptic_periods_match_refloat() {
         (HapticFeedbackType::ErrorVoltage, 8, 8_000),
         (HapticFeedbackType::ErrorFatal, 10, 10_000),
     ] {
-        assert_eq!(feedback_type.beats(), beats);
+        assert_eq!(
+            feedback_type.pattern(),
+            HapticPulsePattern::repeating(TONE_LENGTH, core::num::NonZeroU32::new(beats).unwrap())
+        );
         assert_eq!(TONE_LENGTH_TICKS.checked_mul(beats), Some(cycle_ticks));
     }
-    assert_eq!(HapticFeedbackType::DutyContinuous.beats(), 0);
+    assert_eq!(
+        HapticFeedbackType::DutyContinuous.pattern(),
+        HapticPulsePattern::Continuous
+    );
 }
 
 #[test]

@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cargo_metadata::{MetadataCommand, PackageId};
 
+mod thumb;
 mod vesc;
 
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
@@ -583,6 +584,7 @@ struct WorkspaceMember {
     dir: String,
     name: String,
     features: std::collections::BTreeMap<String, Vec<String>>,
+    depends_on_sys: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -627,6 +629,12 @@ fn load_workspace_members(root: &Path) -> Result<Vec<WorkspaceMember>, String> {
             dir,
             name: package.name.to_string(),
             features: package.features,
+            // Cargo resolves workspace inheritance and keeps the actual package name
+            // in `name` even when the manifest gives the dependency an alias.
+            depends_on_sys: package
+                .dependencies
+                .iter()
+                .any(|dep| dep.name == "vescpkg-rs-sys"),
         });
     }
     Ok(members)
@@ -1115,12 +1123,17 @@ fn run_deploy(root: &Path, invocation: DeployInvocation) -> Result<(), String> {
 }
 
 fn run_safe_example_check(root: &Path) -> Result<(), String> {
-    for rel in SAFE_EXAMPLES {
+    let members = load_workspace_members(root)?;
+    for &rel in SAFE_EXAMPLES {
         let example_dir = root.join(rel);
         let cargo_toml = example_dir.join("Cargo.toml");
-        if !cargo_toml.is_file() {
+        let member = members
+            .iter()
+            .find(|member| member.dir == rel)
+            .ok_or_else(|| format!("safe example is not a workspace member: {rel}"))?;
+        if member.depends_on_sys {
             return Err(format!(
-                "missing example manifest: {}",
+                "safe example depends on vescpkg-rs-sys in {}",
                 cargo_toml.display()
             ));
         }
@@ -1157,13 +1170,6 @@ fn run_safe_example_check(root: &Path) -> Result<(), String> {
             return Err(format!(
                 "safe example missing `#![forbid(unsafe_code)]` or `#![deny(unsafe_code)]`: {}",
                 example_dir.display()
-            ));
-        }
-        let manifest = read_text(&cargo_toml)?;
-        if contains_sys_crate_reference(&manifest) {
-            return Err(format!(
-                "safe example reaches vescpkg-rs-sys in {}",
-                cargo_toml.display()
             ));
         }
     }
@@ -1410,11 +1416,6 @@ fn run_thumb_dispatch_smoke(root: &Path) -> Result<(), String> {
     })?
     .ok_or_else(|| "failed to locate vescpkg_rs_sys LLVM bitcode output".to_owned())?;
 
-    let manifest = find_first_matching(&release_dir.join("build"), &|path| {
-        path.file_name().and_then(|name| name.to_str()) == Some("c_vesc_if.rs")
-    })?
-    .ok_or_else(|| "failed to locate generated c_vesc_if.rs".to_owned())?;
-
     let llvm_dir = resolve_sysroot_llvm_dir(root)?;
     let object = temp.path().join("vescpkg-rs-sys.o");
     command_status(
@@ -1425,13 +1426,8 @@ fn run_thumb_dispatch_smoke(root: &Path) -> Result<(), String> {
             .arg("-o")
             .arg(&object),
     )?;
-    let disassembly = command_stdout(
-        Command::new(llvm_dir.join("llvm-objdump"))
-            .args(["-d", "--symbol-description"])
-            .arg(&object),
-    )?;
-    let manifest_text = read_text(&manifest)?;
-    verify_thumb_dispatch(&manifest_text, &disassembly)
+    let bytes = fs::read(&object).map_err(|e| format!("read {}: {e}", object.display()))?;
+    verify_thumb_dispatch(&bytes)
 }
 
 fn resolve_sysroot_llvm_dir(root: &Path) -> Result<PathBuf, String> {
@@ -1462,131 +1458,60 @@ fn resolve_sysroot_llvm_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(llvm_dir)
 }
 
-fn verify_thumb_dispatch(manifest: &str, disassembly: &str) -> Result<(), String> {
-    for (symbol, slot_name) in [
-        ("sleep_us", "sleep_us"),
-        ("can_transmit_sid", "can_transmit_sid"),
-        ("can_get_status_msg_id", "can_get_status_msg_id"),
-        ("printf", "printf"),
-        ("f_i", "f_i"),
-        ("system_time_ticks", "system_time_ticks"),
-        ("thread_set_priority", "thread_set_priority"),
+fn verify_thumb_dispatch(bytes: &[u8]) -> Result<(), String> {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    use thumb::DispatchRule::*;
+    use vescpkg_rs_sys::VescIfAbi as Abi;
+
+    let elf = object::read::elf::ElfFile32::<object::LittleEndian>::parse(bytes)
+        .map_err(|e| format!("invalid Thumb ELF: {e}"))?;
+    if elf.architecture() != object::Architecture::Arm {
+        return Err("expected a 32-bit ARM object".into());
+    }
+    for (slot, rule) in [
+        (Abi::SLEEP_US, LoadThenBx),
+        (Abi::CAN_TRANSMIT_SID, SlotLoadOnly),
+        (Abi::CAN_GET_STATUS_MSG_ID, LoadThenCbz),
+        (Abi::PRINTF, SlotLoadOnly),
+        (Abi::F_I, SlotLoadOnly),
+        (Abi::SYSTEM_TIME_TICKS, LoadCbzThenBlx),
+        (Abi::THREAD_SET_PRIORITY, SlotLoadOnly),
     ] {
-        let slot = manifest_slot_index(manifest, slot_name)?;
-        let expected_offset = format!("#0x{:x}", slot * 4);
-        let block = function_disassembly(disassembly, symbol).ok_or_else(|| {
-            format!("missing `{symbol}` disassembly block in thumb-dispatch-smoke")
-        })?;
-        let has_ldr_offset = block
-            .lines()
-            .any(|line| line.contains("ldr.w") && line_has_exact_offset(line, &expected_offset));
-        if !has_ldr_offset {
-            return Err(format!(
-                "`{symbol}` disassembly missing `ldr.w ... {expected_offset}` (slot {slot})"
-            ));
+        let name = format!("vescpkg_rs_sys::raw::{}", slot.name());
+        let mut matches = elf.symbols().filter(|sym| {
+            sym.kind() == object::SymbolKind::Text
+                && sym.is_definition()
+                && sym
+                    .name()
+                    .is_ok_and(|raw| format!("{:#}", rustc_demangle::demangle(raw)) == name)
+        });
+        let symbol = matches
+            .next()
+            .ok_or_else(|| format!("missing function {name}"))?;
+        if matches.next().is_some() {
+            return Err(format!("ambiguous function {name}"));
         }
-    }
-
-    let sleep_block = function_disassembly(disassembly, "sleep_us")
-        .ok_or_else(|| "missing `sleep_us` disassembly block".to_owned())?;
-    if !contains_bx_r1(&sleep_block) {
-        return Err("`sleep_us` missing `bx r1` indirect branch".to_owned());
-    }
-
-    let ticks_block = function_disassembly(disassembly, "system_time_ticks")
-        .ok_or_else(|| "missing `system_time_ticks` disassembly block".to_owned())?;
-    if !ticks_block.contains("cbz") || !ticks_block.contains("blx") {
-        return Err("`system_time_ticks` missing `cbz`/`blx` dispatch sequence".to_owned());
-    }
-
-    let status_block = function_disassembly(disassembly, "can_get_status_msg_id")
-        .ok_or_else(|| "missing `can_get_status_msg_id` disassembly block".to_owned())?;
-    if !status_block.contains("cbz") {
-        return Err("`can_get_status_msg_id` missing `cbz` null check".to_owned());
+        // The low bit of a Thumb function symbol encodes instruction set state.
+        if symbol.address() & 1 == 0 {
+            return Err(format!("{name} is not Thumb code"));
+        }
+        let address = symbol.address() & !1;
+        let section = symbol
+            .section_index()
+            .ok_or_else(|| format!("missing section for {name}"))?;
+        let code = elf
+            .section_by_index(section)
+            .and_then(|section| section.data_range(address, symbol.size()))
+            .map_err(|e| format!("read {name}: {e}"))?
+            .ok_or_else(|| format!("{name} exceeds its section"))?;
+        thumb::verify(code, address, slot, rule).map_err(|e| {
+            format!(
+                "{name} at {address:#x} (slot {:#x}): {e}, bytes {code:02x?}",
+                slot.vesc32_byte_offset()
+            )
+        })?;
     }
     Ok(())
-}
-
-fn line_has_exact_offset(line: &str, expected_offset: &str) -> bool {
-    let mut rest = line;
-    while let Some(pos) = rest.find(expected_offset) {
-        let Some(tail) = rest.get(pos + expected_offset.len()..) else {
-            break;
-        };
-        if !tail
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            return true;
-        }
-        rest = tail;
-    }
-    false
-}
-
-fn contains_bx_r1(block: &str) -> bool {
-    block.lines().any(|line| {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        tokens.windows(2).any(|pair| pair == ["bx", "r1"])
-    })
-}
-
-fn manifest_slot_index(manifest: &str, slot_name: &str) -> Result<usize, String> {
-    let prefix = format!("crate::VescIfSlot::with_header_line(\"{slot_name}\",");
-    for line in manifest.lines() {
-        let Some((_, after)) = line.split_once(&prefix) else {
-            continue;
-        };
-        let digits: String = after
-            .trim_start()
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if digits.is_empty() {
-            return Err(format!(
-                "invalid byte offset for `{slot_name}` ({line}): missing digits"
-            ));
-        }
-        let byte_offset = digits
-            .parse::<usize>()
-            .map_err(|error| format!("invalid byte offset for `{slot_name}` ({line}): {error}"))?;
-        if byte_offset % 4 != 0 {
-            return Err(format!(
-                "unaligned byte offset `{byte_offset}` for `{slot_name}`"
-            ));
-        }
-        return Ok(byte_offset / 4);
-    }
-    Err(format!(
-        "failed to resolve slot `{slot_name}` in generated c_vesc_if.rs"
-    ))
-}
-
-fn function_disassembly(disassembly: &str, symbol: &str) -> Option<String> {
-    let target = format!("{symbol}>:");
-    let mut captured = String::new();
-    let mut in_block = false;
-    for line in disassembly.lines() {
-        if !in_block {
-            if line.contains('<') && line.ends_with(&target) {
-                in_block = true;
-                captured.push_str(line);
-                captured.push('\n');
-            }
-            continue;
-        }
-        if line.trim().is_empty() {
-            in_block = false;
-            continue;
-        }
-        captured.push_str(line);
-        captured.push('\n');
-    }
-    match captured.is_empty() {
-        true => None,
-        false => Some(captured),
-    }
 }
 
 fn cargo_status(root: &Path, args: &[&str]) -> Result<(), String> {
@@ -1679,11 +1604,6 @@ fn find_first_matching(
     Ok(None)
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path)
-        .map_err(|error| format!("failed to read `{}`: {error}", path.display()))
-}
-
 struct TempDir {
     path: PathBuf,
 }
@@ -1734,81 +1654,46 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeployTarget, SimpleTask, Task, build_deploy_args, contains_bx_r1,
-        contains_sys_crate_reference, function_disassembly, has_forbid_or_deny_unsafe,
-        manifest_slot_index, parse_args, repo_root, run_safe_example_check, verify_thumb_dispatch,
+        DeployTarget, SimpleTask, Task, build_deploy_args, contains_sys_crate_reference,
+        has_forbid_or_deny_unsafe, parse_args, repo_root, run_safe_example_check,
+        verify_thumb_dispatch,
     };
 
     #[test]
-    fn manifest_slot_index_parses_generated_all_slots_entry() {
-        let manifest = "\
-pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 2] = [
-    crate::VescIfSlot::with_header_line(\"other\", 396, 100),
-    crate::VescIfSlot::with_header_line(\"sleep_us\", 48, 105),
-];
-";
-        assert_eq!(manifest_slot_index(manifest, "sleep_us").expect("slot"), 12);
-        assert!(manifest_slot_index(manifest, "missing").is_err());
+    fn thumb_dispatch_rejects_text_in_place_of_an_object() {
+        assert!(verify_thumb_dispatch(b"<vescpkg_rs_sys::raw::sleep_us>:\n bx r1").is_err());
     }
 
     #[test]
-    fn function_disassembly_extracts_exact_block() {
-        let asm = "\
-00000000 <sleep_us>:
-   0: ldr.w r1, [r0, #0x30]
-   4: bx r1
-
-00000008 <can_get_status_msg_id>:
-   8: cbz r1, 0x10
-";
-        let block = function_disassembly(asm, "sleep_us").expect("sleep block");
-        assert!(block.contains("ldr.w r1, [r0, #0x30]"));
-        assert!(contains_bx_r1(&block));
-        assert!(!block.contains("can_get_status_msg_id"));
-    }
-
-    #[test]
-    fn thumb_dispatch_smoke_validator_enforces_offsets_and_branches() {
-        let manifest = "\
-pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
-    crate::VescIfSlot::with_header_line(\"sleep_us\", 4, 10),
-    crate::VescIfSlot::with_header_line(\"can_transmit_sid\", 8, 11),
-    crate::VescIfSlot::with_header_line(\"can_get_status_msg_id\", 12, 12),
-    crate::VescIfSlot::with_header_line(\"printf\", 16, 13),
-    crate::VescIfSlot::with_header_line(\"f_i\", 20, 14),
-    crate::VescIfSlot::with_header_line(\"system_time_ticks\", 24, 15),
-    crate::VescIfSlot::with_header_line(\"thread_set_priority\", 28, 16),
-];
-";
-        let asm = "\
-0 <sleep_us>:
-  ldr.w r1, [r0, #0x4]
-  bx r1
-
-10 <can_transmit_sid>:
-  ldr.w r1, [r0, #0x8]
-
-20 <can_get_status_msg_id>:
-  ldr.w r1, [r0, #0xc]
-  cbz r1, 0x24
-
-30 <printf>:
-  ldr.w r1, [r0, #0x10]
-
-40 <f_i>:
-  ldr.w r1, [r0, #0x14]
-
-50 <system_time_ticks>:
-  ldr.w r1, [r0, #0x18]
-  cbz r1, 0x56
-  blx r1
-
-60 <thread_set_priority>:
-  ldr.w r1, [r0, #0x1c]
-";
-        verify_thumb_dispatch(manifest, asm).expect("valid thumb dispatch");
-        assert!(verify_thumb_dispatch(manifest, &asm.replace("bx r1", "bx r2")).is_err());
-        assert!(verify_thumb_dispatch(manifest, &asm.replace("#0x1c", "#0x20")).is_err());
+    fn safe_examples_distinguish_comments_from_inherited_sys_dependencies() {
+        let temp = super::TempDir::new("safe-example-manifest").unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+members = ["examples/*", "crates/*"]
+resolver = "2"
+[workspace.dependencies]
+firmware = { package = "vescpkg-rs-sys", version = "0.1" }
+"#,
+        )
+        .unwrap();
+        for (i, rel) in super::SAFE_EXAMPLES.iter().enumerate() {
+            let dir = root.join(rel);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "#![forbid(unsafe_code)]").unwrap();
+            std::fs::write(dir.join("Cargo.toml"), format!(
+                "[package]\nname = \"app-{i}\"\nversion = \"0.1.0\"\n# No vescpkg-rs-sys dependency.\n"
+            )).unwrap();
+        }
+        run_safe_example_check(root).expect("comments do not declare dependencies");
+        let manifest = root.join(super::SAFE_EXAMPLES[0]).join("Cargo.toml");
+        std::fs::write(&manifest, "[package]\nname = \"app-0\"\nversion = \"0.1.0\"\n[dependencies]\nfirmware.workspace = true\n").unwrap();
+        let error = run_safe_example_check(root).expect_err("inherited sys alias must be rejected");
+        assert!(
+            error.contains("vescpkg-rs-sys") && error.contains(super::SAFE_EXAMPLES[0]),
+            "{error}"
+        );
     }
 
     #[test]

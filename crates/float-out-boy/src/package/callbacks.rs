@@ -5,104 +5,130 @@
 
 use super::FloatOutBoyShared;
 use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot, packet_response};
+use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
-use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects};
+use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, PackedWords};
 
 /// Zero-sized capability tag for the `AppData` -> `Main` command queue producer.
 pub(in crate::package) struct MainCmdProdTag;
 
-/// Max inline payload length carried by [`MainCommand::Bytes`].
-pub(in crate::package) const MAIN_BYTES_CMD_MAX_LEN: usize = 15;
-
-/// Maximum payload length carried by the full-resolution `RtTune` mailbox (94 bytes).
 pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
+// The last two bytes hold payload length and command order in the same snapshot.
+pub(super) type PendingTune = PackedWords<{ (RT_TUNE_FULL_MAX_LEN + 2).div_ceil(4) }>;
 
-/// Word count for a packed full-resolution `RtTune` payload:
-/// `len` (1) + 24 little-endian payload words (96 bytes, 2 bytes spare).
-pub(in crate::package) const RT_TUNE_FULL_WORDS: usize = 25;
-
-const _: () =
-    assert!(RT_TUNE_FULL_WORDS == 1_usize.saturating_add(RT_TUNE_FULL_MAX_LEN.div_ceil(4)));
-
-/// Discriminant for [`MainCommand::Bytes`] commands sharing a 15-byte inline buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum MainBytesCmd {
-    /// Start, stop, or reconfigure flywheel mode (up to 7 bytes).
-    Flywheel,
-    /// Apply tiltback/duty pushback tune bytes (up to 6 bytes).
-    TuneTilt,
-    /// Apply miscellaneous and optional input tune bytes (up to 15 bytes).
-    TuneOther,
-    /// Apply accel and brake booster nibble bytes (exact 4 bytes).
-    Booster,
-    /// Update charging state, voltage, and current (up to 8 bytes).
-    ChargingState,
-    /// Apply a remote move/tilt command (up to 8 bytes).
-    Remote,
+#[derive(Debug)]
+pub(super) struct TiltTune {
+    pub(super) core: [u8; 5],
+    pub(super) speed_pushback: Option<u8>,
 }
-/// Compact command sent from `FloatOutBoyAppData` to the `Main` owner thread
-/// through `SpscQueue<MainCommand, 16, MainCmdProdTag, MainConsumerTag>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+impl TiltTune {
+    pub(super) fn decode(payload: &[u8]) -> Option<Self> {
+        let (&core, tail) = payload.split_first_chunk()?;
+        Some(Self {
+            core,
+            speed_pushback: tail.first().copied(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct OtherTune {
+    pub(super) core: [u8; 12],
+    pub(super) input: Option<InputTune>,
+}
+
+#[derive(Debug)]
+pub(super) struct InputTune {
+    pub(super) input: u8,
+    pub(super) flags: Option<u8>,
+}
+
+impl OtherTune {
+    pub(super) fn decode(payload: &[u8]) -> Option<Self> {
+        let (&core, tail) = payload.split_first_chunk()?;
+        // The input byte only takes effect when the unused speed byte is present.
+        let input = tail
+            .split_first_chunk::<2>()
+            .map(|(&[input, _], rest)| InputTune {
+                input,
+                flags: rest.first().copied(),
+            });
+        Some(Self { core, input })
+    }
+}
+
+/// Discrete commands stay ordered. Runtime tune packets share one mailbox.
+#[derive(Debug)]
 pub(in crate::package) enum MainCommand {
-    /// Persist active configuration to EEPROM.
     CfgSave,
-    /// Restore persisted configuration from EEPROM.
     CfgRestore,
-    /// Toggle package disabled/lock state.
-    Lock {
-        /// Whether the package should be disabled.
-        disabled: bool,
-    },
-    /// Enter or exit handtest mode.
-    Handtest {
-        /// Raw first payload byte (`!= 0` enables handtest).
-        arg: u8,
-    },
-    /// Reset tuning parameters to defaults.
+    Lock { disabled: bool },
+    Handtest { enabled: bool },
+    Flywheel(FloatOutBoyFlywheelRequest),
     TuneDefaults,
-    /// Apply the latest runtime tune payload (`0..=94`) stored in the
-    /// `rt_tune_full` mailbox.
-    RtTuneFull,
-    /// Inline variable-length command payload shared across byte-oriented commands.
-    Bytes {
-        /// Target command.
-        kind: MainBytesCmd,
-        /// Inline prefix bytes (`0..=15`).
-        payload: vescpkg_rs::InlineBytes<MAIN_BYTES_CMD_MAX_LEN>,
-    },
-    /// Clear the latched fatal error flag in alert history.
+    TuneTilt(TiltTune),
+    TuneOther(OtherTune),
+    Booster([u8; 4]),
+    ChargingState(ChargingStateCommand),
+    Remote(i8),
     AlertsClearFatal,
-    /// Apply runtime LED enable/headlights override mask and value.
-    LightsControl {
-        /// Override bitmask (bit 0 = enabled, bit 1 = headlights).
-        mask: u8,
-        /// Override bit values matching `mask`.
-        value: u8,
-        /// Wrapping 6-bit acknowledgement sequence echoed via `RuntimeFlagsSnapshot`.
-        seq: u8,
-    },
+    LightsControl { mask: u8, value: u8, seq: u8 },
 }
 
-const _: () = assert!(core::mem::size_of::<MainCommand>() <= 20);
+const _: () = assert!(core::mem::size_of::<MainCommand>() <= 16);
 
 impl MainCommand {
-    /// Build a [`MainCommand::Bytes`] copying up to [`MAIN_BYTES_CMD_MAX_LEN`] bytes.
-    #[must_use]
-    pub(in crate::package) fn bytes(kind: MainBytesCmd, src: &[u8]) -> Self {
-        Self::Bytes {
-            kind,
-            payload: vescpkg_rs::InlineBytes::from_prefix(src),
+    // A tune may replace another tune across Save, but must stay on the
+    // correct side of commands that change tuning or gate it by mode.
+    pub(super) fn orders_tune(&self) -> bool {
+        matches!(
+            self,
+            Self::Handtest { .. }
+                | Self::Flywheel(_)
+                | Self::TuneDefaults
+                | Self::Booster(_)
+                | Self::TuneTilt(_)
+                | Self::TuneOther(_)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LcmSyncFlags(u8);
+
+impl LcmSyncFlags {
+    const EXTERNAL_LEDS_ENABLED: u8 = 1 << 0;
+    const LIGHTS_OFF_WHEN_LIFTED: u8 = 1 << 1;
+
+    fn from_snapshot(sync: LcmSyncSnapshot) -> Self {
+        let mut bits = 0;
+        if sync.external_leds_enabled {
+            bits |= Self::EXTERNAL_LEDS_ENABLED;
         }
+        if sync.lights_off_when_lifted {
+            bits |= Self::LIGHTS_OFF_WHEN_LIFTED;
+        }
+        Self(bits)
+    }
+
+    const fn external_leds_enabled(self) -> bool {
+        self.0 & Self::EXTERNAL_LEDS_ENABLED != 0
+    }
+
+    const fn lights_off_when_lifted(self) -> bool {
+        self.0 & Self::LIGHTS_OFF_WHEN_LIFTED != 0
     }
 }
 
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
-    lcm_synced_gen: u8,
+    lcm_flags: LcmSyncFlags,
     main_cmd_tx: vescpkg_rs::ProducerPerm<MainCmdProdTag>,
     lights_override_mask: u8,
     lights_override_value: u8,
     lights_cmd_seq: u8,
+    tune_order: u8,
 }
 
 impl FloatOutBoyAppData {
@@ -111,19 +137,20 @@ impl FloatOutBoyAppData {
     ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(FloatOutBoyAppData {
             lcm: lcm::LcmState::init_in_place(),
-            lcm_synced_gen: 0,
+            lcm_flags: LcmSyncFlags::default(),
             main_cmd_tx: perms.main_cmd_tx,
             lights_override_mask: 0,
             lights_override_value: 0,
             lights_cmd_seq: 0,
+            tune_order: 0,
         })
     }
 
     #[inline]
-    fn sync_lcm(&mut self, shared: &FloatOutBoyShared) -> LcmSyncSnapshot {
-        let sync = shared.lcm_sync.load();
-        if sync.config_generation != self.lcm_synced_gen {
-            self.lcm_synced_gen = sync.config_generation;
+    fn sync_lcm(&mut self, shared: &FloatOutBoyShared) -> LcmSyncFlags {
+        let sync = shared.lcm_sync.swap(LcmSyncSnapshot::default());
+        if sync.pending {
+            self.lcm_flags = LcmSyncFlags::from_snapshot(sync);
             self.lcm.set_configured_brightness(
                 sync.external_leds_enabled,
                 [
@@ -133,15 +160,38 @@ impl FloatOutBoyAppData {
                 ],
             );
         }
-        sync
+        self.lcm_flags
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn stage_runtime_tune(&self, shared: &FloatOutBoyShared, payload: &[u8]) {
+        let mut words = PendingTune::ZERO;
+        let len = payload.len().min(RT_TUNE_FULL_MAX_LEN);
+        words.pack_from(payload.get(..len).unwrap_or(payload));
+        words.with_bytes_le_mut(|bytes| {
+            // Store length and order in the last word, overwriting any wire extension.
+            if let Some([len_byte, edits]) = bytes.last_chunk_mut::<2>() {
+                *len_byte = u8::try_from(len).unwrap_or_default();
+                *edits = self.tune_order;
+            }
+        });
+        shared.pending_tune.stage_ref(&words);
     }
 
     #[inline]
     fn push_main_cmd(&mut self, shared: &FloatOutBoyShared, cmd: MainCommand) -> bool {
-        shared
+        let ordered = cmd.orders_tune();
+        if shared
             .main_cmd_queue
             .push(&mut self.main_cmd_tx, cmd)
-            .is_ok()
+            .is_err()
+        {
+            return false;
+        }
+        if ordered {
+            self.tune_order = self.tune_order.wrapping_add(1);
+        }
+        true
     }
 }
 
@@ -166,18 +216,6 @@ fn float_out_boy_command(
     let Ok(command) = Command::try_from(*command) else {
         return Ok(None);
     };
-    let valid_length = match command {
-        Command::TuneOther => payload.len() >= 12,
-        Command::TuneTilt => payload.len() >= 5,
-        Command::GetAllData => payload.len() == 1,
-        Command::Lock | Command::Handtest => !payload.is_empty(),
-        Command::Booster => payload.len() == 4,
-        Command::Flywheel => payload.len() >= 6,
-        _ => true,
-    };
-    if !valid_length {
-        return Err(FloatOutBoyCommandHeaderError::InvalidLength(bytes.len()));
-    }
     Ok(Some((command, payload)))
 }
 
@@ -197,31 +235,19 @@ fn log_float_out_boy_command_header_error(
         }
         FloatOutBoyCommandHeaderError::InvalidPackageId(package_id) => {
             log.write_bytes(b"Invalid Package ID: ");
-            log.write_u8_decimal(package_id);
+            log.write_u32(u32::from(package_id));
         }
     }
     let _ = log.flush(effects);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TuneCommand {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TuneCommand<'a> {
     Defaults,
-    Runtime,
-    Tilt,
-    Other,
-    Booster,
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn handle_rt_tune_packet(
-    app_data: &mut FloatOutBoyAppData,
-    shared: &FloatOutBoyShared,
-    payload: &[u8],
-) -> bool {
-    let mut words = vescpkg_rs::PackedWords::ZERO;
-    super::custom_config::pack_rt_tune_full(payload, &mut words);
-    let _ = shared.rt_tune_full.stage_ref(&words);
-    app_data.push_main_cmd(shared, MainCommand::RtTuneFull)
+    Runtime(&'a [u8]),
+    Tilt(&'a TiltTune),
+    Other(&'a OtherTune),
+    Booster([u8; 4]),
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -259,7 +285,7 @@ fn handle_lcm_poll_packet(
         return false;
     };
     if data.ride_state().run_state() != crate::protocol::FloatOutBoyRunState::Running
-        && sync.lights_off_when_lifted
+        && sync.lights_off_when_lifted()
         && let Some(imu) = shared
             .imu_to_main
             .read_into_uninit(&mut core::mem::MaybeUninit::uninit())
@@ -268,8 +294,8 @@ fn handle_lcm_poll_packet(
         *data = data.with_pitch(imu.pitch);
     }
     app_data.lcm.encode_poll_reply(
-        sync.external_leds_enabled,
-        sync.lights_off_when_lifted,
+        sync.external_leds_enabled(),
+        sync.lights_off_when_lifted(),
         data,
         payload,
         telemetry,
@@ -283,7 +309,11 @@ fn handle_lcm_light_info_packet(
     reply: &mut vescpkg_rs::AppDataReply<'_>,
 ) -> bool {
     let sync = app_data.sync_lcm(shared);
-    lcm::encode_light_info_reply(sync.external_leds_enabled, app_data.lcm.brightness(), reply)
+    lcm::encode_light_info_reply(
+        sync.external_leds_enabled(),
+        app_data.lcm.brightness(),
+        reply,
+    )
 }
 
 fn handle_lcm_device_info_packet(
@@ -293,7 +323,7 @@ fn handle_lcm_device_info_packet(
 ) -> bool {
     let sync = app_data.sync_lcm(shared);
     lcm::encode_device_info_reply(
-        sync.external_leds_enabled.then_some(app_data.lcm.name()),
+        sync.external_leds_enabled().then_some(app_data.lcm.name()),
         reply,
     )
 }
@@ -313,20 +343,23 @@ fn handle_lights_control_packet(
     if let [_, _, _, mask, value, ..] = payload
         && *mask != 0
     {
-        app_data.lights_override_mask |= *mask & 0x03;
-        if *mask & 1 != 0 {
-            app_data.lights_override_value = (app_data.lights_override_value & !1) | (*value & 1);
+        let seq = app_data.lights_cmd_seq.wrapping_add(1) & 0x3f;
+        // Only accepted commands can be acknowledged by Main. Preserve any
+        // older pending bits when a newer request cannot enter the queue.
+        if app_data.push_main_cmd(
+            shared,
+            MainCommand::LightsControl {
+                mask: *mask,
+                value: *value,
+                seq,
+            },
+        ) {
+            let bits = *mask & 3;
+            app_data.lights_override_mask |= bits;
+            app_data.lights_override_value =
+                (app_data.lights_override_value & !bits) | (*value & bits);
+            app_data.lights_cmd_seq = seq;
         }
-        if *mask & 2 != 0 {
-            app_data.lights_override_value = (app_data.lights_override_value & !2) | (*value & 2);
-        }
-        app_data.lights_cmd_seq = app_data.lights_cmd_seq.wrapping_add(1) & 0x3f;
-        let cmd = MainCommand::LightsControl {
-            mask: *mask,
-            value: *value,
-            seq: app_data.lights_cmd_seq,
-        };
-        let _ = app_data.push_main_cmd(shared, cmd);
     }
     let enabled = if app_data.lights_override_mask & 1 != 0 {
         app_data.lights_override_value & 1 != 0
@@ -369,52 +402,6 @@ pub(super) struct AppDataDispatch<'a, N> {
     pub(super) now: &'a mut N,
 }
 
-fn dispatch_main_write_command(
-    app_data: &mut FloatOutBoyAppData,
-    shared: &FloatOutBoyShared,
-    command: FloatOutBoyAppDataCommand,
-    payload: &[u8],
-) -> Option<bool> {
-    use FloatOutBoyAppDataCommand as Command;
-
-    let cmd = match command {
-        Command::CfgSave => MainCommand::CfgSave,
-        Command::CfgRestore => MainCommand::CfgRestore,
-        Command::Lock => MainCommand::Lock {
-            disabled: *payload.first()? != 0,
-        },
-        Command::Handtest => MainCommand::Handtest {
-            arg: *payload.first()?,
-        },
-        Command::Flywheel => {
-            if !super::state::is_armed_flywheel_payload(payload) {
-                return Some(false);
-            }
-            MainCommand::bytes(MainBytesCmd::Flywheel, payload)
-        }
-        Command::TuneDefaults => MainCommand::TuneDefaults,
-        Command::RtTune => return Some(handle_rt_tune_packet(app_data, shared, payload)),
-        Command::TuneTilt => MainCommand::bytes(MainBytesCmd::TuneTilt, payload),
-        Command::TuneOther => MainCommand::bytes(MainBytesCmd::TuneOther, payload),
-        Command::Booster => {
-            if payload.len() != 4 {
-                return None;
-            }
-            MainCommand::bytes(MainBytesCmd::Booster, payload)
-        }
-        Command::ChargingState => MainCommand::bytes(MainBytesCmd::ChargingState, payload),
-        Command::Remote => MainCommand::bytes(MainBytesCmd::Remote, payload),
-        Command::AlertsControl => {
-            if payload.first() == Some(&1) {
-                return Some(app_data.push_main_cmd(shared, MainCommand::AlertsClearFatal));
-            }
-            return Some(true);
-        }
-        _ => return None,
-    };
-    Some(app_data.push_main_cmd(shared, cmd))
-}
-
 pub(super) fn dispatch_app_data<N>(
     app_data: &mut FloatOutBoyAppData,
     shared: &FloatOutBoyShared,
@@ -435,10 +422,52 @@ where
             return false;
         }
     };
-    if let Some(handled) = dispatch_main_write_command(app_data, shared, command, payload) {
-        return handled;
-    }
+    let invalid_length = || {
+        log_float_out_boy_command_header_error(
+            ctx.io,
+            FloatOutBoyCommandHeaderError::InvalidLength(bytes.len()),
+        );
+        false
+    };
+    let mut enqueue = |cmd| app_data.push_main_cmd(shared, cmd);
     match command {
+        Command::CfgSave => enqueue(MainCommand::CfgSave),
+        Command::CfgRestore => enqueue(MainCommand::CfgRestore),
+        Command::Lock => payload.first().map_or_else(invalid_length, |&b| {
+            enqueue(MainCommand::Lock { disabled: b != 0 })
+        }),
+        Command::Handtest => payload.first().map_or_else(invalid_length, |&b| {
+            enqueue(MainCommand::Handtest { enabled: b != 0 })
+        }),
+        Command::Flywheel => {
+            payload
+                .split_first_chunk()
+                .map_or_else(invalid_length, |(core, tail)| {
+                    FloatOutBoyFlywheelRequest::from_payload(*core, tail.first().copied())
+                        .is_some_and(|request| enqueue(MainCommand::Flywheel(request)))
+                })
+        }
+        Command::TuneDefaults => enqueue(MainCommand::TuneDefaults),
+        Command::RtTune => {
+            app_data.stage_runtime_tune(shared, payload);
+            true
+        }
+        Command::TuneTilt => TiltTune::decode(payload)
+            .map_or_else(invalid_length, |tune| enqueue(MainCommand::TuneTilt(tune))),
+        Command::TuneOther => OtherTune::decode(payload)
+            .map_or_else(invalid_length, |tune| enqueue(MainCommand::TuneOther(tune))),
+        Command::Booster => payload.try_into().map_or_else(
+            |_| invalid_length(),
+            |bytes| enqueue(MainCommand::Booster(bytes)),
+        ),
+        Command::ChargingState => ChargingStateCommand::decode(payload)
+            .is_some_and(|reading| enqueue(MainCommand::ChargingState(reading))),
+        Command::Remote => payload
+            .first()
+            .is_some_and(|&raw| enqueue(MainCommand::Remote(i8::from_ne_bytes([raw])))),
+        Command::AlertsControl => {
+            payload.first() != Some(&1) || enqueue(MainCommand::AlertsClearFatal)
+        }
         Command::PrintInfo | Command::Experiment => true,
         Command::RealtimeDataInternalIds => packet_response::realtime_ids(reply),
         Command::Info => packet_response::info(shared, ctx.fw, reply, payload),
@@ -454,7 +483,10 @@ where
             payload,
             ctx.now,
         ),
-        Command::GetAllData => packet_response::all_data(shared, *ctx.telemetry, reply, payload),
+        Command::GetAllData => crate::protocol::parse_all_data_mode(payload)
+            .map_or_else(invalid_length, |mode| {
+                packet_response::all_data(shared, *ctx.telemetry, reply, mode)
+            }),
         Command::AlertsList => handle_alerts_list_packet(shared, *ctx.telemetry, reply, payload),
         Command::LcmPoll => {
             handle_lcm_poll_packet(app_data, shared, *ctx.telemetry, reply, payload)
@@ -464,29 +496,14 @@ where
             let sync = app_data.sync_lcm(shared);
             app_data
                 .lcm
-                .apply_light_control(sync.external_leds_enabled, payload);
+                .apply_light_control(sync.external_leds_enabled(), payload);
             true
         }
         Command::LcmDeviceInfo => handle_lcm_device_info_packet(app_data, shared, reply),
         Command::LcmGetBattery => lcm::battery(shared, *ctx.telemetry, reply),
         Command::LightsControl => handle_lights_control_packet(app_data, shared, reply, payload),
         Command::DataRecord => handle_phased_data_recorder_packet(shared, ctx.io, reply, payload),
-        Command::CfgSave
-        | Command::CfgRestore
-        | Command::Lock
-        | Command::Handtest
-        | Command::Flywheel
-        | Command::TuneDefaults
-        | Command::RtTune
-        | Command::TuneTilt
-        | Command::TuneOther
-        | Command::Booster
-        | Command::ChargingState
-        | Command::Remote
-        | Command::AlertsControl
-        | Command::DataRecordHeader
-        | Command::DataRecordData
-        | Command::LcmDebug => false,
+        Command::DataRecordHeader | Command::DataRecordData | Command::LcmDebug => false,
     }
 }
 

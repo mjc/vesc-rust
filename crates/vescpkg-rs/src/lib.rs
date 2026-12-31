@@ -469,10 +469,10 @@ pub use sample_rate_tracker::{
 };
 pub use sync::{
     AtomicBitmask, AtomicFlag, AtomicPacked, ConfigMailbox, ConsumerPerm, FirmwareSemaphore,
-    LockToken, NoSlowIo, OptionSeqlockStorage, OwnerCell, OwnerPerm, PackU32, PackageMutex,
-    PackedWords, ProducerPerm, SemaphoreWaitOutcome, Seqlock, SeqlockField, SeqlockPair,
-    SeqlockVersion, SharedSeqlockWriter, SharedWriter, SpscPushError, SpscQueue, WriterPerm,
-    pack_bytes_le, unpack_bytes_le,
+    LockToken, MailboxSnapshot, NoSlowIo, OptionSeqlockStorage, OwnerCell, OwnerPerm, PackU32,
+    PackageMutex, PackedWords, ProducerPerm, ReadContended, SemaphoreWaitOutcome, Seqlock,
+    SeqlockField, SeqlockPair, SeqlockVersion, SharedSeqlockWriter, SharedWriter, SpscPushError,
+    SpscQueue, WriterPerm, pack_bytes_le, unpack_bytes_le,
 };
 pub use terminal::{
     StatefulTerminalHandler, StatefulTerminalRegistration, Terminal, TerminalArgs, TerminalError,

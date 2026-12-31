@@ -19,54 +19,45 @@ pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG
     dst.pack_from(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
 }
 
-/// Pack up to [`RT_TUNE_FULL_MAX_LEN`](super::callbacks::RT_TUNE_FULL_MAX_LEN) bytes into `dst`
-/// (`len` word + little-endian payload words, zero-padded tail).
-pub(in crate::package) fn pack_rt_tune_full(
-    payload: &[u8],
-    dst: &mut PackedWords<{ super::callbacks::RT_TUNE_FULL_WORDS }>,
-) {
-    let Some((len_word, data_words)) = dst.as_words_mut().split_first_mut() else {
-        return;
-    };
-    let clamped_len = payload.len().min(super::callbacks::RT_TUNE_FULL_MAX_LEN);
-    *len_word = u32::try_from(clamped_len).unwrap_or(0);
-
-    let slice = payload.get(..clamped_len).unwrap_or(payload);
-    vescpkg_rs::pack_bytes_le(slice, data_words);
-}
-
-/// Borrow the length-prefixed tune payload without exposing word padding.
-pub(in crate::package) fn rt_tune_payload(bytes: &[u8]) -> Option<&[u8]> {
-    let (len, data) = bytes.split_first_chunk::<4>()?;
-    let len = usize::try_from(u32::from_le_bytes(*len)).unwrap_or(usize::MAX);
-    data.get(..len.min(super::callbacks::RT_TUNE_FULL_MAX_LEN))
-}
-
 /// Float Out Boy's typed custom-config callback set.
 ///
 /// C map: `get_cfg`, `set_cfg`, and `get_cfg_xml` are implemented at
 /// `third_party/float-out-boy/src/main.c:2334-2396` and registered at `:2455`.
 pub struct FloatOutBoyCustomConfig;
 
-// Separate the validator and packer frames so their 480-byte candidate and
-// 284-byte packed image never occupy the callback stack at the same time.
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn validate_pending_config_bytes(bytes: &[u8], mode: crate::protocol::FloatOutBoyMode) -> bool {
-    validate_custom_config_candidate(bytes, mode).is_some()
+/// The exact wire image accepted by the callback, with its ride-time override.
+struct ValidatedConfig<'a> {
+    bytes: &'a [u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    is_running: bool,
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn stage_validated_config(shared: &FloatOutBoyShared, bytes: &[u8], is_running: bool) {
-    let mut words = PackedWords::from_bytes_le(bytes);
-    words.with_bytes_le_mut(|bytes| {
-        if is_running && let Some(disabled) = bytes.get_mut(METADATA_DISABLED_OFFSET) {
-            *disabled = 0;
-        }
-        if let Some(is_default) = bytes.get_mut(METADATA_IS_DEFAULT_OFFSET) {
-            *is_default = 0;
-        }
-    });
-    let _ = shared.pending_config.stage_ref(&words);
+impl<'a> ValidatedConfig<'a> {
+    // Keep the 480-byte candidate and 284-byte packed image in separate frames.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn parse(bytes: &'a [u8], flags: super::state::RuntimeFlagsSnapshot) -> Result<Self, ()> {
+        let bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN] = bytes.try_into().map_err(|_| ())?;
+        validate_custom_config_candidate(bytes, flags.mode()).ok_or(())?;
+        Ok(Self {
+            bytes,
+            is_running: flags.is_running(),
+        })
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn stage(self, shared: &FloatOutBoyShared) {
+        let mut words = PackedWords::from_bytes_le(self.bytes);
+        words.with_bytes_le_mut(|bytes| {
+            if self.is_running
+                && let Some(disabled) = bytes.get_mut(METADATA_DISABLED_OFFSET)
+            {
+                *disabled = 0;
+            }
+            if let Some(is_default) = bytes.get_mut(METADATA_IS_DEFAULT_OFFSET) {
+                *is_default = 0;
+            }
+        });
+        let _ = shared.pending_config.stage_ref(&words);
+    }
 }
 
 // C map: this trait is the typed equivalent of `get_cfg`, `set_cfg`, and
@@ -118,11 +109,7 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         _fw: &vescpkg_rs::Firmware,
         _lock: &mut vescpkg_rs::NoSlowIo,
     ) -> Result<(), Self::Error> {
-        let flags = shared.runtime_flags();
-        if !validate_pending_config_bytes(bytes, flags.mode()) {
-            return Err(());
-        }
-        stage_validated_config(shared, bytes, flags.is_running());
+        ValidatedConfig::parse(bytes, shared.runtime_flags())?.stage(shared);
         Ok(())
     }
 

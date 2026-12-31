@@ -128,6 +128,14 @@ impl AtrState {
             transition_boost: FilteredSlewMultiplier::ONE,
         })
     }
+
+    fn reset(&mut self) {
+        self.angle.reset();
+        self.accel_diff = 0.0;
+        self.speed_boost = 0.0;
+        self.transition_target = Angle::ZERO;
+        self.transition_boost = FilteredSlewMultiplier::ONE;
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -146,6 +154,11 @@ impl TurnTiltState {
             },
             yaw: WrappedAngleMotion::default(),
         })
+    }
+
+    fn reset(&mut self) {
+        self.angle.reset();
+        self.yaw = WrappedAngleMotion::default();
     }
 }
 
@@ -379,14 +392,9 @@ impl RideModifierState {
     pub(super) fn reset(&mut self) {
         self.nose = Angle::ZERO;
         self.torque.reset();
-        self.atr.angle.reset();
-        self.atr.accel_diff = 0.0;
-        self.atr.speed_boost = 0.0;
-        self.atr.transition_target = Angle::ZERO;
-        self.atr.transition_boost = FilteredSlewMultiplier::ONE;
+        self.atr.reset();
         self.brake.reset();
-        self.turn.angle.reset();
-        self.turn.yaw = WrappedAngleMotion::default();
+        self.turn.reset();
     }
 
     pub(super) fn aggregate_yaw(&mut self, yaw: Angle, elapsed: VescSeconds) {

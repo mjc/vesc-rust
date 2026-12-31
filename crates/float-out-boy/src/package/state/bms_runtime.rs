@@ -2,38 +2,40 @@ use crate::config::BmsConfig;
 use crate::protocol::FloatOutBoyBeepReason;
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::{
-    BmsFaults, BmsMonitor, BmsPolicy, BmsSample, BmsTemperaturePolicy, SystemInstant, VescSeconds,
+    BmsFaults, BmsMonitor, BmsPolicy, BmsSample, BmsTemperaturePolicy, BmsThresholds,
+    SystemInstant, VescSeconds,
 };
 
-#[expect(
-    non_snake_case,
-    reason = "keep the existing package policy name while returning its fallibly constructed typed value"
-)]
-pub(crate) fn REFLOAT_BMS_POLICY() -> BmsPolicy {
-    BmsPolicy::try_new(
-        VescSeconds::from_seconds(42.0),
-        VescSeconds::from_seconds(5.0),
-        VescSeconds::from_seconds(5.0),
-        BmsTemperaturePolicy::NonPositiveMaxDisables,
-    )
-    .unwrap_or(BmsPolicy::DEFAULT)
+pub(crate) const REFLOAT_BMS_POLICY: BmsPolicy = match BmsPolicy::try_new(
+    VescSeconds::from_seconds(42.0),
+    VescSeconds::from_seconds(5.0),
+    VescSeconds::from_seconds(5.0),
+    BmsTemperaturePolicy::NonPositiveMaxDisables,
+) {
+    Ok(policy) => policy,
+    Err(_) => panic!("Float Out Boy BMS policy constants must be valid"),
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Monitoring {
+    Disabled,
+    WaitingForEpoch(BmsThresholds),
+    Active(BmsThresholds),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct BmsRuntimeState {
     monitor: BmsMonitor,
-    config: BmsConfig,
+    monitoring: Monitoring,
     alert_ticks: SystemInstant,
-    needs_start_epoch_reset: bool,
 }
 
 impl Default for BmsRuntimeState {
     fn default() -> Self {
         Self {
-            monitor: BmsMonitor::new(REFLOAT_BMS_POLICY()),
-            config: BmsConfig::Disabled,
+            monitor: BmsMonitor::new(REFLOAT_BMS_POLICY),
+            monitoring: Monitoring::Disabled,
             alert_ticks: SystemInstant::default(),
-            needs_start_epoch_reset: false,
         }
     }
 }
@@ -43,10 +45,9 @@ impl BmsRuntimeState {
         vescpkg_rs::init_zeroed_in_place!(BmsRuntimeState {
             zeroed {
                 alert_ticks: vescpkg_rs::pin_init::zeroed(),
-                needs_start_epoch_reset: vescpkg_rs::pin_init::zeroed(),
             },
-            monitor: BmsMonitor::new(REFLOAT_BMS_POLICY()),
-            config: BmsConfig::Disabled,
+            monitor: BmsMonitor::new(REFLOAT_BMS_POLICY),
+            monitoring: Monitoring::Disabled,
         })
     }
 
@@ -58,34 +59,45 @@ impl BmsRuntimeState {
 
     pub(super) fn initialize_start_epoch(&mut self, now: SystemInstant) {
         self.monitor.initialize_start_epoch(now);
-        self.needs_start_epoch_reset = false;
+        if let Monitoring::WaitingForEpoch(thresholds) = self.monitoring {
+            self.monitoring = Monitoring::Active(thresholds);
+        }
     }
 
     pub(super) fn configure(&mut self, config: BmsConfig) {
-        let was_enabled = self.enabled();
-        let is_enabled = matches!(config, BmsConfig::Enabled(_));
-        if was_enabled && !is_enabled {
-            self.monitor = BmsMonitor::new(REFLOAT_BMS_POLICY());
-            self.needs_start_epoch_reset = false;
-        } else if !was_enabled && is_enabled {
-            self.needs_start_epoch_reset = true;
+        match config {
+            BmsConfig::Disabled => {
+                if self.enabled() {
+                    self.monitor = BmsMonitor::new(REFLOAT_BMS_POLICY);
+                }
+                self.monitoring = Monitoring::Disabled;
+            }
+            BmsConfig::Enabled(thresholds) => {
+                self.monitoring = match self.monitoring {
+                    Monitoring::Disabled | Monitoring::WaitingForEpoch(_) => {
+                        Monitoring::WaitingForEpoch(thresholds)
+                    }
+                    Monitoring::Active(_) => Monitoring::Active(thresholds),
+                };
+            }
         }
-        self.config = config;
     }
 
     pub(super) fn refresh(&mut self, now: SystemInstant) {
-        if let BmsConfig::Enabled(thresholds) = self.config {
-            if self.needs_start_epoch_reset {
+        match self.monitoring {
+            Monitoring::WaitingForEpoch(thresholds) => {
                 // Keep any sample that arrived between enable and the first refresh.
                 self.monitor.initialize_start_epoch(now);
-                self.needs_start_epoch_reset = false;
+                self.monitoring = Monitoring::Active(thresholds);
+                self.monitor.refresh(thresholds, now);
             }
-            self.monitor.refresh(thresholds, now);
+            Monitoring::Active(thresholds) => self.monitor.refresh(thresholds, now),
+            Monitoring::Disabled => {}
         }
     }
 
     pub(super) const fn enabled(&self) -> bool {
-        matches!(self.config, BmsConfig::Enabled(_))
+        !matches!(self.monitoring, Monitoring::Disabled)
     }
 
     pub(super) const fn faults(&self) -> BmsFaults {

@@ -72,10 +72,7 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
     );
-    assert_ne!(
-        state.prepare_handtest_command(&[1]),
-        super::ModeCommandOutcome::InvalidPayload
-    );
+    assert_eq!(state.prepare_handtest_command(true), None);
     assert_eq!(
         state.main_to_imu_cfg_payload().active_balance_loop_config,
         state.config.balance_loop_config()

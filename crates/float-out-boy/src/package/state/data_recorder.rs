@@ -58,8 +58,11 @@ const DEFAULT_SAMPLE_RATE: core::num::NonZeroU16 =
         Some(rate) => rate,
         None => core::num::NonZeroU16::MIN,
     };
-const TARGET_RECORDING_WINDOW: vescpkg_rs::VescSeconds =
-    vescpkg_rs::VescSeconds::from_seconds(10.0);
+const TARGET_RECORDING_WINDOW: RecordingWindow =
+    match RecordingWindow::try_new(vescpkg_rs::VescSeconds::from_seconds(10.0)) {
+        Ok(window) => window,
+        Err(_) => panic!("the recorder target must fit the firmware duration field"),
+    };
 #[cfg(test)]
 const TEST_SAMPLE_CAPACITY: usize = 24;
 
@@ -94,6 +97,37 @@ fn log_recorder_rejection(
         _ => return,
     }
     let _ = log.flush(effects);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum FloatOutBoyStopCause {
+    Fault(super::FloatOutBoyStopCondition),
+    FlywheelFootpad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum RecorderStatus {
+    Unavailable,
+    Idle,
+    Recording,
+}
+
+impl vescpkg_rs::PackU32 for RecorderStatus {
+    fn pack_u32(self) -> u32 {
+        match self {
+            Self::Unavailable => 0,
+            Self::Idle => 1,
+            Self::Recording => 2,
+        }
+    }
+
+    fn unpack_u32(bits: u32) -> Self {
+        match bits {
+            1 => Self::Idle,
+            2 => Self::Recording,
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,19 +191,17 @@ pub(super) fn default_data_recorder_domain(
 impl FloatOutBoyShared {
     #[inline]
     pub(super) fn sync_recorder_flags(&self, recorder: &FloatOutBoyDataRecorder) {
-        if recorder.has_capability() {
-            self.recorder_capable.set();
-        } else {
-            self.recorder_capable.clear();
-        }
-        if recorder
+        let status = if !recorder.has_capability() {
+            RecorderStatus::Unavailable
+        } else if recorder
             .flags()
             .contains(vescpkg_rs::DataRecorderFlags::RECORDING)
         {
-            self.recorder_active.set();
+            RecorderStatus::Recording
         } else {
-            self.recorder_active.clear();
-        }
+            RecorderStatus::Idle
+        };
+        self.recorder_status.store(status);
     }
 
     fn read_ride_for_pending_recorder_frames<'a>(
@@ -228,12 +260,10 @@ impl FloatOutBoyShared {
             }
             #[cfg(not(test))]
             {
-                let Ok(window) = RecordingWindow::try_new(TARGET_RECORDING_WINDOW) else {
-                    recorder.replace_storage(None);
-                    self.sync_recorder_flags(recorder);
-                    return;
-                };
-                if recorder.initialize(storage, window).is_err() {
+                if recorder
+                    .initialize(storage, TARGET_RECORDING_WINDOW)
+                    .is_err()
+                {
                     recorder.replace_storage(None);
                 }
             }
@@ -247,14 +277,11 @@ impl FloatOutBoyShared {
         sample_rate: SampleRate,
         token: &mut impl LockToken,
     ) {
-        let Ok(window) = RecordingWindow::try_new(TARGET_RECORDING_WINDOW) else {
-            return;
-        };
         self.data_recorder.with_lock(token, |domain| {
             let _ = domain
                 .recorder
                 .records_mut()
-                .configure_sample_rate(sample_rate, Some(window));
+                .configure_sample_rate(sample_rate, Some(TARGET_RECORDING_WINDOW));
         });
     }
 
@@ -281,9 +308,7 @@ impl FloatOutBoyShared {
     }
 
     pub(in crate::package) fn data_recorder_flags_lock_free(&self) -> FloatOutBoyDataRecorderFlags {
-        if !self.recorder_capable.is_set() {
-            FloatOutBoyDataRecorderFlags::empty()
-        } else if self.recorder_active.is_set() {
+        if self.recorder_status.load() == RecorderStatus::Recording {
             FloatOutBoyDataRecorderFlags::RECORDING
         } else {
             FloatOutBoyDataRecorderFlags::empty()
@@ -416,3 +441,20 @@ const fn build_data_record_header() -> [u8; HEADER_RESPONSE_LEN] {
 }
 
 const DATA_RECORD_HEADER_BYTES: [u8; HEADER_RESPONSE_LEN] = build_data_record_header();
+
+#[cfg(test)]
+mod recorder_status_tests {
+    use super::RecorderStatus;
+    use vescpkg_rs::PackU32;
+
+    #[test]
+    fn recorder_status_round_trips_all_publication_states() {
+        for status in [
+            RecorderStatus::Unavailable,
+            RecorderStatus::Idle,
+            RecorderStatus::Recording,
+        ] {
+            assert_eq!(RecorderStatus::unpack_u32(status.pack_u32()), status);
+        }
+    }
+}

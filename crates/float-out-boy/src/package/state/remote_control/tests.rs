@@ -70,14 +70,15 @@ fn update_input_tilt(
 }
 
 fn request_ready_current(
-    remote_control: &mut RemoteControlState,
+    move_target: Option<Speed>,
+    move_integral: &mut vescpkg_rs::MotorTorque,
     vehicle_speed: Speed,
     elapsed: VescSeconds,
     torque_constant: crate::motor_torque::MotorTorqueConstant,
 ) -> Option<vescpkg_rs::MotorCurrent> {
     super::request_ready_current(
-        remote_control.move_target,
-        &mut remote_control.move_integral,
+        move_target,
+        move_integral,
         vehicle_speed,
         elapsed,
         torque_constant,
@@ -93,6 +94,22 @@ fn disconnected_controller_snapshot_carries_no_active_values() {
     assert_eq!(snapshot.source(), ControllerInputSource::Remote);
     assert_eq!(snapshot.sampled_at(), sampled_at);
     assert_eq!(snapshot.raw_at(VescSeconds::ZERO), None);
+}
+
+impl RemoteControlState {
+    fn handle_command(
+        &mut self,
+        now: SystemInstant,
+        disengage_epoch: SystemInstant,
+        maximum: Speed,
+        payload: &[u8],
+    ) -> bool {
+        let Some(&byte) = payload.first() else {
+            return false;
+        };
+        self.apply_command(now, disengage_epoch, maximum, i8::from_ne_bytes([byte]));
+        true
+    }
 }
 
 fn handle_packet(
@@ -644,12 +661,11 @@ fn physical_refresh_keeps_remote_command_when_its_tick_is_stale() {
 
 #[test]
 fn ready_move_pi_uses_elapsed_time_and_clamps_to_ten_newton_metres() {
-    let mut remote_control = RemoteControlState {
-        move_target: Some(Speed::from_kilometers_per_hour(5.0)),
-        ..RemoteControlState::default()
-    };
+    let move_target = Some(Speed::from_kilometers_per_hour(5.0));
+    let mut move_integral = vescpkg_rs::MotorTorque::ZERO;
     let current = request_ready_current(
-        &mut remote_control,
+        move_target,
+        &mut move_integral,
         Speed::ZERO,
         VescSeconds::from_seconds(0.1),
         REFLOAT_COMPAT_TORQUE_CONSTANT,
@@ -661,7 +677,8 @@ fn ready_move_pi_uses_elapsed_time_and_clamps_to_ten_newton_metres() {
     );
 
     let clamped = request_ready_current(
-        &mut remote_control,
+        move_target,
+        &mut move_integral,
         Speed::from_kilometers_per_hour(-100.0),
         VescSeconds::from_seconds(1.0),
         REFLOAT_COMPAT_TORQUE_CONSTANT,
@@ -672,21 +689,19 @@ fn ready_move_pi_uses_elapsed_time_and_clamps_to_ten_newton_metres() {
 
 #[test]
 fn inactive_move_resets_integral_and_requests_no_current() {
-    let mut remote_control = RemoteControlState {
-        move_integral: REFLOAT_COMPAT_TORQUE_CONSTANT
-            .torque_from_current(vescpkg_rs::Current::from_amps(1.0)),
-        ..RemoteControlState::default()
-    };
+    let mut move_integral =
+        REFLOAT_COMPAT_TORQUE_CONSTANT.torque_from_current(vescpkg_rs::Current::from_amps(1.0));
     assert_eq!(
         request_ready_current(
-            &mut remote_control,
+            None,
+            &mut move_integral,
             Speed::ZERO,
             VescSeconds::from_seconds(0.1),
             REFLOAT_COMPAT_TORQUE_CONSTANT,
         ),
         None
     );
-    assert_eq!(remote_control.move_integral, vescpkg_rs::MotorTorque::ZERO);
+    assert_eq!(move_integral, vescpkg_rs::MotorTorque::ZERO);
 }
 
 #[test]

@@ -14,7 +14,7 @@ fn brightness_stays_within_percent_bounds_for_ratio_inputs() {
 }
 
 #[test]
-fn lcm_sync_word_round_trips_all_fields_and_wraps_generation() {
+fn lcm_sync_word_round_trips_all_fields_and_consumes_updates_once() {
     let cases = [
         LcmSyncSnapshot::default(),
         LcmSyncSnapshot {
@@ -23,7 +23,7 @@ fn lcm_sync_word_round_trips_all_fields_and_wraps_generation() {
             status_brightness: 77,
             external_leds_enabled: true,
             lights_off_when_lifted: false,
-            config_generation: 19,
+            pending: true,
         },
         LcmSyncSnapshot {
             riding_brightness: u8::MAX,
@@ -31,7 +31,7 @@ fn lcm_sync_word_round_trips_all_fields_and_wraps_generation() {
             status_brightness: 1,
             external_leds_enabled: false,
             lights_off_when_lifted: true,
-            config_generation: 63,
+            pending: true,
         },
     ];
 
@@ -41,18 +41,10 @@ fn lcm_sync_word_round_trips_all_fields_and_wraps_generation() {
         assert_eq!(LcmSyncSnapshot::unpack(word.raw()), expected);
     }
 
-    let masked = LcmSyncSnapshot {
-        config_generation: 0xff,
-        ..LcmSyncSnapshot::default()
-    };
-    assert_eq!(LcmSyncSnapshot::unpack(masked.pack()).config_generation, 63);
-    assert_eq!(LcmSyncSnapshot::next_config_generation(62), 63);
-    assert_eq!(LcmSyncSnapshot::next_config_generation(63), 0);
-    assert_eq!(LcmSyncSnapshot::next_config_generation(0), 1);
-
     let word = vescpkg_rs::AtomicPacked::<LcmSyncSnapshot>::default();
     word.store(cases[1]);
-    assert_eq!(word.load(), cases[1]);
+    assert_eq!(word.swap(LcmSyncSnapshot::default()), cases[1]);
+    assert!(!word.load().pending);
 }
 
 fn external_state() -> FloatOutBoyPackageState {

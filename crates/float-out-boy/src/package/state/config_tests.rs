@@ -75,17 +75,6 @@ impl FloatOutBoyPackageState {
         self.config.to_image()
     }
 
-    pub(in crate::package) fn take_ready_config_persistence(
-        &mut self,
-        now: SystemInstant,
-    ) -> Option<FloatOutBoyConfigImage> {
-        self.prove_parked_for_config(now, false)?;
-        self.parked_persistence
-            .take_ready_save()
-            .copied()
-            .map(FloatOutBoyConfigImage::from_raw_bytes)
-    }
-
     pub(in crate::package) fn commit_custom_config(
         &mut self,
         config: &FloatOutBoyConfig,
@@ -141,7 +130,7 @@ impl FloatOutBoyPackageState {
             super::config_storage::store_persisted_config(
                 effects,
                 image.as_bytes(),
-                super::ParkedFlashProof::for_test(),
+                super::ParkedConfigProof::for_test(),
             )
         });
         if stored {
@@ -168,6 +157,7 @@ fn persist_deferred_config_for_test(
 ) -> bool {
     firmware
         .with_effects(|effects| state.flush_parked_config_persistence(effects, now, true, false))
+        == super::ConfigPersistenceOutcome::Attempted
 }
 
 fn set_adc_thresholds_mv(state: &mut FloatOutBoyPackageState, adc1_mv: u16, adc2_mv: u16) {
@@ -214,6 +204,41 @@ fn validate_custom_config_candidate_checks_mode_and_image_validity() {
     let mut bad_signature = valid;
     bad_signature[0] ^= 0xff;
     assert!(validate_custom_config_candidate(&bad_signature, FloatOutBoyMode::Normal).is_none());
+}
+
+#[test]
+fn pending_config_rejection_does_not_dirty_the_active_image() {
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    let original = state.active_config_image();
+    state.active_config_dirty = false;
+
+    let mut invalid = default_float_out_boy_config_bytes();
+    invalid[0] ^= 0xff;
+    assert!(
+        !state.apply_pending_config_bytes(
+            invalid
+                .as_slice()
+                .first_chunk()
+                .expect("config-sized image"),
+            SystemInstant::from_ticks(1),
+        )
+    );
+    assert_eq!(state.active_config_image(), original);
+    assert!(!state.active_config_dirty);
+
+    state.all_data_payloads.set_ride_state(
+        state
+            .all_data_payloads
+            .ride_state()
+            .with_mode(FloatOutBoyMode::Flywheel),
+    );
+    let valid = default_float_out_boy_config_bytes();
+    assert!(!state.apply_pending_config_bytes(
+        valid.as_slice().first_chunk().expect("config-sized image"),
+        SystemInstant::from_ticks(2),
+    ));
+    assert_eq!(state.active_config_image(), original);
+    assert!(!state.active_config_dirty);
 }
 
 #[test]
@@ -382,7 +407,7 @@ fn parked_flash_predicate_matches_refloat_safety_gates() {
 
 #[test]
 fn parked_flash_proof_is_zero_sized_and_requires_parked_idle() {
-    assert_eq!(core::mem::size_of::<super::ParkedFlashProof>(), 0);
+    assert_eq!(core::mem::size_of::<super::ParkedConfigProof>(), 0);
 
     let past = SystemInstant::from_ticks(0);
     let now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
@@ -522,7 +547,10 @@ fn single_owner_queued_restore_runs_synchronously_on_main() {
     let kind = state.take_queued_config_restore().expect("queued restore");
     assert_eq!(kind, super::RestoreKind::Settings);
     firmware.with_effects(|effects| {
-        assert!(!state.execute_queued_config_restore(effects, kind, now, false));
+        assert_eq!(
+            state.execute_queued_config_restore(effects, kind, now, false),
+            super::ConfigPersistenceOutcome::Idle
+        );
     });
     assert_eq!(state.active_config_image(), saved);
     assert!(state.take_queued_config_restore().is_none());
@@ -564,14 +592,14 @@ fn queued_save_survives_a_failed_write_and_a_later_volatile_edit() {
 fn flywheel_and_handtest_restore_queue_single_owner_restore() {
     let mut flywheel_state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Flywheel);
     assert_eq!(
-        flywheel_state.prepare_flywheel_command(&[0x80, 0, 0, 0, 0, 0]),
-        super::ModeCommandOutcome::Restore(super::RestoreKind::Flywheel)
+        flywheel_state.prepare_flywheel_request_at(super::FloatOutBoyFlywheelRequest::Stop, None),
+        Some(super::RestoreKind::Flywheel)
     );
 
     let mut handtest_state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Handtest);
     assert_eq!(
-        handtest_state.prepare_handtest_command(&[0]),
-        super::ModeCommandOutcome::Restore(super::RestoreKind::Handtest)
+        handtest_state.prepare_handtest_command(false),
+        Some(super::RestoreKind::Handtest)
     );
 
     let telemetry = FirmwareTest::new();
@@ -812,6 +840,30 @@ fn package_default_is_the_complete_source_startup_state() {
     let source = FloatOutBoyPackageState::new(RideData::default());
 
     assert_eq!(FloatOutBoyPackageState::default(), source);
+}
+
+#[test]
+fn startup_publishes_external_led_mode_for_seeded_and_loaded_config() {
+    let firmware = FirmwareTest::new();
+    let mut seeded = FloatOutBoyPackageState::new(RideData::default());
+    let image = config_with_mahony_and_hardware_mode(
+        &seeded,
+        MahonyPitchGain::new(2.5),
+        crate::leds::FloatOutBoyLedMode::External.id(),
+    );
+    seeded.config = FloatOutBoyConfig::from_image(&image);
+    seeded.finalize_startup_config();
+    firmware.with_effects(|io| seeded.begin_startup_configure(io, SystemInstant::from_ticks(0)));
+    assert!(seeded.pending_lcm.unwrap().external_leds_enabled);
+    let bytes = seeded.serialized_config();
+    let mut persisted = [0; FLOAT_OUT_BOY_EEPROM_LEN];
+    persisted[..bytes.len()].copy_from_slice(&bytes);
+    firmware
+        .with_effects(|io| io.eeprom().write_bytes(&persisted))
+        .unwrap();
+    let mut loaded = FloatOutBoyPackageState::new(RideData::default());
+    firmware.with_effects(|io| loaded.begin_startup_configure(io, SystemInstant::from_ticks(0)));
+    assert!(loaded.pending_lcm.unwrap().external_leds_enabled);
 }
 
 #[test]
@@ -1433,7 +1485,7 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
             false,
         )
     });
-    assert!(!wrote);
+    assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(firmware.eeprom_write_count(), writes_before);
     assert_eq!(
         state.take_queued_config_restore(),
@@ -1451,7 +1503,7 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
             false,
         )
     });
-    assert!(!wrote);
+    assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(firmware.eeprom_write_count(), writes_before);
     assert_eq!(
         state.take_queued_config_restore(),
@@ -1468,7 +1520,7 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
             false,
         )
     });
-    assert!(wrote);
+    assert_eq!(wrote, super::ConfigPersistenceOutcome::Attempted);
     assert!(firmware.eeprom_write_count() > writes_before);
     assert!(state.take_queued_config_restore().is_none());
     assert!(state.config.metadata().disabled());
@@ -1497,7 +1549,7 @@ fn cfg_restore_while_running_is_deferred_until_disengaged() {
     let kind = state.take_queued_config_restore().expect("queued restore");
     let wrote = firmware
         .with_effects(|effects| state.execute_queued_config_restore(effects, kind, now, false));
-    assert!(!wrote);
+    assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(state.active_config_image(), active);
     assert_eq!(
         state.take_queued_config_restore(),
@@ -1511,7 +1563,7 @@ fn cfg_restore_while_running_is_deferred_until_disengaged() {
     let wrote = firmware.with_effects(|effects| {
         state.execute_queued_config_restore(effects, super::RestoreKind::Settings, now, false)
     });
-    assert!(!wrote);
+    assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(state.active_config_image(), saved);
     assert!(state.take_queued_config_restore().is_none());
 }
@@ -1556,7 +1608,11 @@ fn runtime_restore_and_lock_abort_on_read_failure_or_invalid_image() {
             let wrote = firmware.with_effects(|effects| {
                 state.execute_queued_config_restore(effects, kind, parked, false)
             });
-            assert!(!wrote, "failure={failure:?} kind={kind:?}");
+            assert_eq!(
+                wrote,
+                super::ConfigPersistenceOutcome::Idle,
+                "failure={failure:?} kind={kind:?}"
+            );
             assert_eq!(
                 state.active_config_image(),
                 active,

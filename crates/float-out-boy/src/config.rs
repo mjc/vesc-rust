@@ -572,6 +572,7 @@ impl FloatOutBoyConfigImage {
         decode_led_effects(self.led_effects_bytes())
     }
 
+    #[cfg(test)]
     pub(crate) fn has_valid_led_effects(&self) -> bool {
         decode_led_effects_opt(self.led_effects_bytes(), None)
     }
@@ -998,132 +999,148 @@ const N_CONFIG_BYTES: usize = HEAD_BYTE_COUNT.wrapping_add(TAIL_BYTE_COUNT);
 const POW10: [f32; 6] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0];
 
 // Head region float indices (wire offsets 4..180).
-const F_KP: usize = 0;
-const F_KP2: usize = 1;
-const F_KI: usize = 2;
-const F_MAHONY_KP: usize = 3;
-const F_MAHONY_KP_ROLL: usize = 4;
-const F_KP_BRAKE: usize = 5;
-const F_KP2_BRAKE: usize = 6;
-const F_ATR_FILTER_TIME_CONSTANT: usize = 7;
-const F_ATR_FILTER_ON_SPEED_TIME_CONSTANT: usize = 8;
-const F_ATR_FILTER_OFF_SPEED_TIME_CONSTANT: usize = 9;
-const F_ATR_FILTER_ON_SPEED_LIMIT: usize = 10;
-const F_ATR_FILTER_OFF_SPEED_LIMIT: usize = 11;
-const F_TORQUE_TILT_FILTER_TIME_CONSTANT: usize = 12;
-const F_TORQUE_TILT_FILTER_ON_SPEED_TIME_CONSTANT: usize = 13;
-const F_TORQUE_TILT_FILTER_OFF_SPEED_TIME_CONSTANT: usize = 14;
-const F_TORQUE_TILT_FILTER_ON_SPEED_LIMIT: usize = 15;
-const F_TORQUE_TILT_FILTER_OFF_SPEED_LIMIT: usize = 16;
-const F_TURN_TILT_FILTER_TIME_CONSTANT: usize = 17;
-const F_REMOTE_FILTER_TIME_CONSTANT: usize = 18;
-const F_PITCH_ANGLE: usize = 19;
-const F_ROLL_ANGLE: usize = 20;
-const F_ADC1_VOLTAGE: usize = 21;
-const F_ADC2_VOLTAGE: usize = 22;
-const F_PITCH_DELAY: usize = 23;
-const F_ROLL_DELAY: usize = 24;
-const F_SWITCH_HALF_DELAY: usize = 25;
-const F_SWITCH_FULL_DELAY: usize = 26;
-const F_ADC_HALF_ERPM: usize = 27;
-const F_DUTY_PUSHBACK_ANGLE: usize = 28;
-const F_DUTY_PUSHBACK_SPEED: usize = 29;
-const F_DUTY_PUSHBACK_THRESHOLD: usize = 30;
-const F_HIGH_VOLTAGE_PUSHBACK_ANGLE: usize = 31;
-const F_HIGH_VOLTAGE_PUSHBACK_SPEED: usize = 32;
-const F_HIGH_VOLTAGE_THRESHOLD: usize = 33;
-const F_LOW_VOLTAGE_PUSHBACK_ANGLE: usize = 34;
-const F_LOW_VOLTAGE_PUSHBACK_SPEED: usize = 35;
-const F_LOW_VOLTAGE_THRESHOLD: usize = 36;
-const F_SPEED_PUSHBACK_THRESHOLD: usize = 37;
-const F_TILTBACK_RETURN_SPEED: usize = 38;
-const F_TILTBACK_CONSTANT: usize = 39;
-const F_TILTBACK_CONSTANT_ERPM: usize = 40;
-const F_TILTBACK_VARIABLE: usize = 41;
-const F_TILTBACK_VARIABLE_MAX: usize = 42;
-const F_TILTBACK_VARIABLE_ERPM: usize = 43;
-const F_NOSE_ANGLING_SPEED: usize = 44;
-const F_INPUT_TILT_ANGLE_LIMIT: usize = 45;
-const F_INPUT_TILT_DEADBAND: usize = 46;
-const F_MAX_MOVE_SPEED: usize = 47;
-const F_GRACE_PERIOD: usize = 48;
-const F_PITCH_TOLERANCE: usize = 49;
-const F_ROLL_TOLERANCE: usize = 50;
-const F_STARTUP_SPEED: usize = 51;
-const F_BRAKE_CURRENT: usize = 52;
-const F_KI_LIMIT: usize = 53;
-const F_BOOSTER_ANGLE: usize = 54;
-const F_BOOSTER_RAMP: usize = 55;
-const F_BOOSTER_CURRENT: usize = 56;
-const F_BRAKE_BOOSTER_ANGLE: usize = 57;
-const F_BRAKE_BOOSTER_RAMP: usize = 58;
-const F_BRAKE_BOOSTER_CURRENT: usize = 59;
-const F_TORQUE_TILT_START_CURRENT: usize = 60;
-const F_TORQUE_TILT_ANGLE_LIMIT: usize = 61;
-const F_TORQUE_TILT_STRENGTH: usize = 62;
-const F_TORQUE_TILT_REGEN_STRENGTH: usize = 63;
-const F_TURN_TILT_STRENGTH: usize = 64;
-const F_TURN_TILT_ANGLE_LIMIT: usize = 65;
-const F_TURN_TILT_START_ANGLE: usize = 66;
-const F_TURN_TILT_START_ERPM: usize = 67;
-const F_TURN_TILT_ERPM_BOOST_RAW: usize = 68;
-const F_TURN_TILT_ERPM_BOOST_END: usize = 69;
-const F_TURN_TILT_YAW_AGGREGATE: usize = 70;
-const F_ATR_STRENGTH_UP: usize = 71;
-const F_ATR_STRENGTH_DOWN: usize = 72;
-const F_ATR_THRESHOLD_UP: usize = 73;
-const F_ATR_THRESHOLD_DOWN: usize = 74;
-const F_ATR_SPEED_BOOST: usize = 75;
-const F_ATR_ANGLE_LIMIT: usize = 76;
-const F_ATR_TRANSITION_BOOST: usize = 77;
-const F_MOTOR_CURRENT_FILTER_FREQUENCY: usize = 78;
-const F_ATR_AMPS_ACCEL_RATIO: usize = 79;
-const F_ATR_AMPS_DECEL_RATIO: usize = 80;
-const F_BRAKE_TILT_STRENGTH: usize = 81;
-const F_BRAKE_TILT_LINGERING: usize = 82;
+#[derive(Clone, Copy)]
+struct FloatSlot(usize);
+
+#[derive(Clone, Copy)]
+struct ByteSlot(usize);
+
+const fn float_slot(index: usize) -> FloatSlot {
+    assert!(index < N_CONFIG_FLOATS, "float slot out of bounds");
+    FloatSlot(index)
+}
+
+const fn byte_slot(index: usize) -> ByteSlot {
+    assert!(index < N_CONFIG_BYTES, "byte slot out of bounds");
+    ByteSlot(index)
+}
+
+const F_KP: FloatSlot = float_slot(0);
+const F_KP2: FloatSlot = float_slot(1);
+const F_KI: FloatSlot = float_slot(2);
+const F_MAHONY_KP: FloatSlot = float_slot(3);
+const F_MAHONY_KP_ROLL: FloatSlot = float_slot(4);
+const F_KP_BRAKE: FloatSlot = float_slot(5);
+const F_KP2_BRAKE: FloatSlot = float_slot(6);
+const F_ATR_FILTER_TIME_CONSTANT: FloatSlot = float_slot(7);
+const F_ATR_FILTER_ON_SPEED_TIME_CONSTANT: FloatSlot = float_slot(8);
+const F_ATR_FILTER_OFF_SPEED_TIME_CONSTANT: FloatSlot = float_slot(9);
+const F_ATR_FILTER_ON_SPEED_LIMIT: FloatSlot = float_slot(10);
+const F_ATR_FILTER_OFF_SPEED_LIMIT: FloatSlot = float_slot(11);
+const F_TORQUE_TILT_FILTER_TIME_CONSTANT: FloatSlot = float_slot(12);
+const F_TORQUE_TILT_FILTER_ON_SPEED_TIME_CONSTANT: FloatSlot = float_slot(13);
+const F_TORQUE_TILT_FILTER_OFF_SPEED_TIME_CONSTANT: FloatSlot = float_slot(14);
+const F_TORQUE_TILT_FILTER_ON_SPEED_LIMIT: FloatSlot = float_slot(15);
+const F_TORQUE_TILT_FILTER_OFF_SPEED_LIMIT: FloatSlot = float_slot(16);
+const F_TURN_TILT_FILTER_TIME_CONSTANT: FloatSlot = float_slot(17);
+const F_REMOTE_FILTER_TIME_CONSTANT: FloatSlot = float_slot(18);
+const F_PITCH_ANGLE: FloatSlot = float_slot(19);
+const F_ROLL_ANGLE: FloatSlot = float_slot(20);
+const F_ADC1_VOLTAGE: FloatSlot = float_slot(21);
+const F_ADC2_VOLTAGE: FloatSlot = float_slot(22);
+const F_PITCH_DELAY: FloatSlot = float_slot(23);
+const F_ROLL_DELAY: FloatSlot = float_slot(24);
+const F_SWITCH_HALF_DELAY: FloatSlot = float_slot(25);
+const F_SWITCH_FULL_DELAY: FloatSlot = float_slot(26);
+const F_ADC_HALF_ERPM: FloatSlot = float_slot(27);
+const F_DUTY_PUSHBACK_ANGLE: FloatSlot = float_slot(28);
+const F_DUTY_PUSHBACK_SPEED: FloatSlot = float_slot(29);
+const F_DUTY_PUSHBACK_THRESHOLD: FloatSlot = float_slot(30);
+const F_HIGH_VOLTAGE_PUSHBACK_ANGLE: FloatSlot = float_slot(31);
+const F_HIGH_VOLTAGE_PUSHBACK_SPEED: FloatSlot = float_slot(32);
+const F_HIGH_VOLTAGE_THRESHOLD: FloatSlot = float_slot(33);
+const F_LOW_VOLTAGE_PUSHBACK_ANGLE: FloatSlot = float_slot(34);
+const F_LOW_VOLTAGE_PUSHBACK_SPEED: FloatSlot = float_slot(35);
+const F_LOW_VOLTAGE_THRESHOLD: FloatSlot = float_slot(36);
+const F_SPEED_PUSHBACK_THRESHOLD: FloatSlot = float_slot(37);
+const F_TILTBACK_RETURN_SPEED: FloatSlot = float_slot(38);
+const F_TILTBACK_CONSTANT: FloatSlot = float_slot(39);
+const F_TILTBACK_CONSTANT_ERPM: FloatSlot = float_slot(40);
+const F_TILTBACK_VARIABLE: FloatSlot = float_slot(41);
+const F_TILTBACK_VARIABLE_MAX: FloatSlot = float_slot(42);
+const F_TILTBACK_VARIABLE_ERPM: FloatSlot = float_slot(43);
+const F_NOSE_ANGLING_SPEED: FloatSlot = float_slot(44);
+const F_INPUT_TILT_ANGLE_LIMIT: FloatSlot = float_slot(45);
+const F_INPUT_TILT_DEADBAND: FloatSlot = float_slot(46);
+const F_MAX_MOVE_SPEED: FloatSlot = float_slot(47);
+const F_GRACE_PERIOD: FloatSlot = float_slot(48);
+const F_PITCH_TOLERANCE: FloatSlot = float_slot(49);
+const F_ROLL_TOLERANCE: FloatSlot = float_slot(50);
+const F_STARTUP_SPEED: FloatSlot = float_slot(51);
+const F_BRAKE_CURRENT: FloatSlot = float_slot(52);
+const F_KI_LIMIT: FloatSlot = float_slot(53);
+const F_BOOSTER_ANGLE: FloatSlot = float_slot(54);
+const F_BOOSTER_RAMP: FloatSlot = float_slot(55);
+const F_BOOSTER_CURRENT: FloatSlot = float_slot(56);
+const F_BRAKE_BOOSTER_ANGLE: FloatSlot = float_slot(57);
+const F_BRAKE_BOOSTER_RAMP: FloatSlot = float_slot(58);
+const F_BRAKE_BOOSTER_CURRENT: FloatSlot = float_slot(59);
+const F_TORQUE_TILT_START_CURRENT: FloatSlot = float_slot(60);
+const F_TORQUE_TILT_ANGLE_LIMIT: FloatSlot = float_slot(61);
+const F_TORQUE_TILT_STRENGTH: FloatSlot = float_slot(62);
+const F_TORQUE_TILT_REGEN_STRENGTH: FloatSlot = float_slot(63);
+const F_TURN_TILT_STRENGTH: FloatSlot = float_slot(64);
+const F_TURN_TILT_ANGLE_LIMIT: FloatSlot = float_slot(65);
+const F_TURN_TILT_START_ANGLE: FloatSlot = float_slot(66);
+const F_TURN_TILT_START_ERPM: FloatSlot = float_slot(67);
+const F_TURN_TILT_ERPM_BOOST_RAW: FloatSlot = float_slot(68);
+const F_TURN_TILT_ERPM_BOOST_END: FloatSlot = float_slot(69);
+const F_TURN_TILT_YAW_AGGREGATE: FloatSlot = float_slot(70);
+const F_ATR_STRENGTH_UP: FloatSlot = float_slot(71);
+const F_ATR_STRENGTH_DOWN: FloatSlot = float_slot(72);
+const F_ATR_THRESHOLD_UP: FloatSlot = float_slot(73);
+const F_ATR_THRESHOLD_DOWN: FloatSlot = float_slot(74);
+const F_ATR_SPEED_BOOST: FloatSlot = float_slot(75);
+const F_ATR_ANGLE_LIMIT: FloatSlot = float_slot(76);
+const F_ATR_TRANSITION_BOOST: FloatSlot = float_slot(77);
+const F_MOTOR_CURRENT_FILTER_FREQUENCY: FloatSlot = float_slot(78);
+const F_ATR_AMPS_ACCEL_RATIO: FloatSlot = float_slot(79);
+const F_ATR_AMPS_DECEL_RATIO: FloatSlot = float_slot(80);
+const F_BRAKE_TILT_STRENGTH: FloatSlot = float_slot(81);
+const F_BRAKE_TILT_LINGERING: FloatSlot = float_slot(82);
 
 // Tail region float indices (wire offsets 247..282).
-const F_DUTY_FREQUENCY: usize = 83;
-const F_DUTY_STRENGTH: usize = 84;
-const F_ERROR_FREQUENCY: usize = 85;
-const F_ERROR_STRENGTH: usize = 86;
-const F_VIBRATE_FREQUENCY: usize = 87;
-const F_VIBRATE_STRENGTH: usize = 88;
-const F_DUTY_SOLID_OFFSET: usize = 89;
-const F_CURRENT_THRESHOLD: usize = 90;
-const F_MIN_STRENGTH: usize = 91;
-const F_MAX_STRENGTH_SPEED: usize = 92;
-const F_STRENGTH_CURVATURE: usize = 93;
-const F_CELL_LOW_VOLTAGE: usize = 94;
-const F_CELL_HIGH_VOLTAGE: usize = 95;
-const F_CELL_BALANCE_VOLTAGE: usize = 96;
+const F_DUTY_FREQUENCY: FloatSlot = float_slot(83);
+const F_DUTY_STRENGTH: FloatSlot = float_slot(84);
+const F_ERROR_FREQUENCY: FloatSlot = float_slot(85);
+const F_ERROR_STRENGTH: FloatSlot = float_slot(86);
+const F_VIBRATE_FREQUENCY: FloatSlot = float_slot(87);
+const F_VIBRATE_STRENGTH: FloatSlot = float_slot(88);
+const F_DUTY_SOLID_OFFSET: FloatSlot = float_slot(89);
+const F_CURRENT_THRESHOLD: FloatSlot = float_slot(90);
+const F_MIN_STRENGTH: FloatSlot = float_slot(91);
+const F_MAX_STRENGTH_SPEED: FloatSlot = float_slot(92);
+const F_STRENGTH_CURVATURE: FloatSlot = float_slot(93);
+const F_CELL_LOW_VOLTAGE: FloatSlot = float_slot(94);
+const F_CELL_HIGH_VOLTAGE: FloatSlot = float_slot(95);
+const F_CELL_BALANCE_VOLTAGE: FloatSlot = float_slot(96);
 
 // Head region byte indices (wire offsets 4..180).
-const B_FOOT_BEEP_ENABLED: usize = 0;
-const B_DUAL_SWITCH: usize = 1;
-const B_MOVING_FAULTS_DISABLED: usize = 2;
-const B_QUICKSTOP_ENABLED: usize = 3;
-const B_DARKRIDE_ENABLED: usize = 4;
-const B_REVERSESTOP_ENABLED: usize = 5;
-const B_DUTY_BEEP_ENABLED: usize = 6;
-const B_PERSISTENT_FATAL_ERROR: usize = 7;
-const B_INPUT_TILT_REMOTE_TYPE: usize = 8;
-const B_INPUT_TILT_INVERTED: usize = 9;
-const B_CLICK_CURRENT: usize = 10;
-const B_SIMPLESTART_ENABLED: usize = 11;
-const B_PUSHSTART_ENABLED: usize = 12;
-const B_DIRTY_LANDINGS_ENABLED: usize = 13;
-const B_PARKING_BRAKE_MODE: usize = 14;
+const B_FOOT_BEEP_ENABLED: ByteSlot = byte_slot(0);
+const B_DUAL_SWITCH: ByteSlot = byte_slot(1);
+const B_MOVING_FAULTS_DISABLED: ByteSlot = byte_slot(2);
+const B_QUICKSTOP_ENABLED: ByteSlot = byte_slot(3);
+const B_DARKRIDE_ENABLED: ByteSlot = byte_slot(4);
+const B_REVERSESTOP_ENABLED: ByteSlot = byte_slot(5);
+const B_DUTY_BEEP_ENABLED: ByteSlot = byte_slot(6);
+const B_PERSISTENT_FATAL_ERROR: ByteSlot = byte_slot(7);
+const B_INPUT_TILT_REMOTE_TYPE: ByteSlot = byte_slot(8);
+const B_INPUT_TILT_INVERTED: ByteSlot = byte_slot(9);
+const B_CLICK_CURRENT: ByteSlot = byte_slot(10);
+const B_SIMPLESTART_ENABLED: ByteSlot = byte_slot(11);
+const B_PUSHSTART_ENABLED: ByteSlot = byte_slot(12);
+const B_DIRTY_LANDINGS_ENABLED: ByteSlot = byte_slot(13);
+const B_PARKING_BRAKE_MODE: ByteSlot = byte_slot(14);
 
 // Tail region byte indices (wire offsets 247..282).
-const B_FOOTPAD_ADC_SWAPPED: usize = 15;
-const B_BEEPER_ENABLED: usize = 16;
-const B_DISABLED: usize = 17;
-const B_BMS_ENABLED: usize = 18;
-const B_CELL_HIGH_TEMPERATURE: usize = 19;
-const B_CELL_LOW_TEMPERATURE: usize = 20;
-const B_BMS_HIGH_TEMPERATURE: usize = 21;
-const B_META_IS_DEFAULT: usize = 22;
+const B_FOOTPAD_ADC_SWAPPED: ByteSlot = byte_slot(15);
+const B_BEEPER_ENABLED: ByteSlot = byte_slot(16);
+const B_DISABLED: ByteSlot = byte_slot(17);
+const B_BMS_ENABLED: ByteSlot = byte_slot(18);
+const B_CELL_HIGH_TEMPERATURE: ByteSlot = byte_slot(19);
+const B_CELL_LOW_TEMPERATURE: ByteSlot = byte_slot(20);
+const B_BMS_HIGH_TEMPERATURE: ByteSlot = byte_slot(21);
+const B_META_IS_DEFAULT: ByteSlot = byte_slot(22);
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -1146,16 +1163,26 @@ pub(crate) struct ConfigWireSlot {
     field: WireField,
 }
 
-pub(crate) const fn config_wire_slot(offset: u16) -> ConfigWireSlot {
-    let mut wire_offset = 4_u16;
+impl ConfigWireSlot {
+    pub(crate) const fn is_u16(self) -> bool {
+        matches!(self.field, WireField::U16Div1 | WireField::U16Div1000)
+    }
+    pub(crate) const fn is_byte_wide(self) -> bool {
+        self.field.wire_len() == 1
+    }
+}
+
+pub(crate) const fn config_wire_slot(offset: usize) -> ConfigWireSlot {
+    let mut wire_offset = HEAD_OFFSET;
     let mut float_slot = 0_u8;
     let mut byte_slot = 0_u8;
     let mut schema_index = 0_usize;
-    while schema_index < 2 {
+    loop {
+        assert!(schema_index < 2, "unknown config wire offset");
         let mut schema: &[WireField] = if schema_index == 0 {
             &HEAD_SCHEMA
         } else {
-            wire_offset = 247;
+            wire_offset = TAIL_OFFSET;
             &TAIL_SCHEMA
         };
         while let Some((&field, rest)) = schema.split_first() {
@@ -1171,23 +1198,13 @@ pub(crate) const fn config_wire_slot(offset: u16) -> ConfigWireSlot {
             }
             if field.is_byte() {
                 byte_slot = byte_slot.wrapping_add(1);
-                wire_offset = wire_offset.wrapping_add(1);
             } else {
                 float_slot = float_slot.wrapping_add(1);
-                wire_offset = wire_offset.wrapping_add(if matches!(field, WireField::U8Float) {
-                    1
-                } else {
-                    2
-                });
             }
+            wire_offset = wire_offset.wrapping_add(field.wire_len());
             schema = rest;
         }
         schema_index = schema_index.wrapping_add(1);
-    }
-    assert!(schema_index < 2, "unknown config wire offset");
-    ConfigWireSlot {
-        slot: 0,
-        field: WireField::RawByte,
     }
 }
 
@@ -1412,86 +1429,57 @@ fn ratio_or_zero(value: f32) -> Ratio {
 fn decode_region(
     schema: &[WireField],
     src: &[u8],
-    floats: &mut [f32],
-    bytes: &mut [u8],
-    fi: &mut usize,
-    bi: &mut usize,
-) {
-    let mut iter = src.iter().copied();
+    floats: &mut core::slice::IterMut<'_, f32>,
+    bytes: &mut core::slice::IterMut<'_, u8>,
+) -> Option<()> {
+    let mut input = src.iter().copied();
     for &field in schema {
-        let scale = POW10.get(field.pow10_index()).copied().unwrap_or(1.0);
-        match field {
-            WireField::RawByte => {
-                let Some(b) = iter.next() else {
-                    return;
-                };
-                if let Some(slot) = bytes.get_mut(*bi) {
-                    *slot = b;
-                }
-                *bi = bi.wrapping_add(1);
-            }
-            WireField::U8Float => {
-                let Some(b) = iter.next() else {
-                    return;
-                };
-                if let Some(slot) = floats.get_mut(*fi) {
-                    *slot = f32::from(b);
-                }
-                *fi = fi.wrapping_add(1);
-            }
-            WireField::U16Div1 | WireField::U16Div1000 => {
-                let (Some(b0), Some(b1)) = (iter.next(), iter.next()) else {
-                    return;
-                };
-                if let Some(slot) = floats.get_mut(*fi) {
-                    *slot = f32::from(u16::from_be_bytes([b0, b1])) / scale;
-                }
-                *fi = fi.wrapping_add(1);
-            }
-            WireField::I16Div1
-            | WireField::I16Div10
-            | WireField::I16Div100
-            | WireField::I16Div1000
-            | WireField::I16Div10000
-            | WireField::I16Div100000 => {
-                let (Some(b0), Some(b1)) = (iter.next(), iter.next()) else {
-                    return;
-                };
-                if let Some(slot) = floats.get_mut(*fi) {
-                    *slot = f32::from(i16::from_be_bytes([b0, b1])) / scale;
-                }
-                *fi = fi.wrapping_add(1);
-            }
+        let first = input.next()?;
+        if let WireField::RawByte = field {
+            *bytes.next()? = first;
+            continue;
         }
+        *floats.next()? = if let WireField::U8Float = field {
+            f32::from(first)
+        } else {
+            let pair = [first, input.next()?];
+            let raw = match field {
+                WireField::U16Div1 | WireField::U16Div1000 => f32::from(u16::from_be_bytes(pair)),
+                _ => f32::from(i16::from_be_bytes(pair)),
+            };
+            raw / POW10.get(field.pow10_index())?
+        };
     }
+    input.next().is_none().then_some(())
 }
 
 fn encode_region(
     schema: &[WireField],
     floats: &mut core::slice::Iter<'_, f32>,
     bytes: &mut core::slice::Iter<'_, u8>,
-    out: &mut core::slice::IterMut<'_, u8>,
-) {
+    dst: &mut [u8],
+) -> Option<()> {
+    let mut out = dst.iter_mut();
     for &field in schema {
-        let Some(first) = out.next() else { return };
+        let first = out.next()?;
         if let WireField::RawByte = field {
-            *first = bytes.next().copied().unwrap_or(0);
+            *first = *bytes.next()?;
             continue;
         }
-        let value = floats.next().copied().unwrap_or(0.0);
+        let value = *floats.next()?;
         if let WireField::U8Float = field {
             *first = vesc_protocol::buffer::saturating_round_f32_to_u8(value);
             continue;
         }
-        let Some(second) = out.next() else { return };
-        let scaled = value * POW10.get(field.pow10_index()).copied().unwrap_or(1.0);
-        [*first, *second] = match field {
+        let scaled = value * POW10.get(field.pow10_index())?;
+        [*first, *out.next()?] = match field {
             WireField::U16Div1 | WireField::U16Div1000 => {
                 vesc_protocol::buffer::saturating_round_f32_to_u16(scaled).to_be_bytes()
             }
             _ => vesc_protocol::buffer::saturating_round_f32_to_i16(scaled).to_be_bytes(),
         };
     }
+    out.next().is_none().then_some(())
 }
 
 pub(crate) const DEFAULT_BALANCE_LOOP_CONFIG: LoopConfig = LoopConfig {
@@ -1636,33 +1624,17 @@ impl FloatOutBoyConfig {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn decode_from_bytes(&mut self, raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
-        let mut fi = 0_usize;
-        let mut bi = 0_usize;
-        if let Some(src) = raw.get(HEAD_OFFSET..HEAD_END) {
-            decode_region(
-                &HEAD_SCHEMA,
-                src,
-                &mut self.floats,
-                &mut self.bytes,
-                &mut fi,
-                &mut bi,
-            );
-        }
-        if let Some(src) = raw.get(LED_BYTES_OFFSET..TAIL_OFFSET) {
-            for (dst, src) in self.led_bytes.iter_mut().zip(src) {
-                *dst = *src;
-            }
-        }
-        if let Some(src) = raw.get(TAIL_OFFSET..TAIL_END) {
-            decode_region(
-                &TAIL_SCHEMA,
-                src,
-                &mut self.floats,
-                &mut self.bytes,
-                &mut fi,
-                &mut bi,
-            );
-        }
+        let mut floats = self.floats.iter_mut();
+        let mut bytes = self.bytes.iter_mut();
+        let (_, rest) = raw.split_at(SIGNATURE_LEN);
+        let (head, rest) = rest.split_at(HEAD_WIRE_LEN);
+        let (leds, tail) = rest.split_at(LED_BYTES_LEN);
+        let head_complete = decode_region(&HEAD_SCHEMA, head, &mut floats, &mut bytes);
+        debug_assert!(head_complete.is_some());
+        self.led_bytes.copy_from_slice(leds);
+        let tail_complete = decode_region(&TAIL_SCHEMA, tail, &mut floats, &mut bytes);
+        debug_assert!(tail_complete.is_some());
+        debug_assert!(floats.next().is_none() && bytes.next().is_none());
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -1673,9 +1645,12 @@ impl FloatOutBoyConfig {
         let (head, rest) = rest.split_at_mut(HEAD_WIRE_LEN);
         let (leds, tail) = rest.split_at_mut(LED_BYTES_LEN);
         signature.copy_from_slice(&FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES);
-        encode_region(&HEAD_SCHEMA, &mut floats, &mut bytes, &mut head.iter_mut());
+        let head_complete = encode_region(&HEAD_SCHEMA, &mut floats, &mut bytes, head);
+        debug_assert!(head_complete.is_some());
         leds.copy_from_slice(&self.led_bytes);
-        encode_region(&TAIL_SCHEMA, &mut floats, &mut bytes, &mut tail.iter_mut());
+        let tail_complete = encode_region(&TAIL_SCHEMA, &mut floats, &mut bytes, tail);
+        debug_assert!(tail_complete.is_some());
+        debug_assert!(floats.next().is_none() && bytes.next().is_none());
     }
 
     #[cfg(test)]
@@ -1790,6 +1765,7 @@ impl FloatOutBoyConfig {
         Some((self.led_hardware()?, self.led_effects()?))
     }
 
+    #[cfg(test)]
     pub(crate) fn has_valid_led_effects(&self) -> bool {
         decode_led_effects_opt(self.led_effects_bytes(), None)
     }
@@ -1817,31 +1793,31 @@ impl FloatOutBoyConfig {
     }
 
     #[inline]
-    fn float(&self, index: usize) -> f32 {
-        self.floats.get(index).copied().unwrap_or(0.0)
+    fn float(&self, index: FloatSlot) -> f32 {
+        self.floats.get(index.0).copied().unwrap_or(0.0)
     }
 
     #[inline]
-    fn set_float(&mut self, index: usize, value: f32) {
-        if let Some(slot) = self.floats.get_mut(index) {
+    fn set_float(&mut self, index: FloatSlot, value: f32) {
+        if let Some(slot) = self.floats.get_mut(index.0) {
             *slot = value;
         }
     }
 
     #[inline]
-    fn byte(&self, index: usize) -> u8 {
-        self.bytes.get(index).copied().unwrap_or(0)
+    fn byte(&self, index: ByteSlot) -> u8 {
+        self.bytes.get(index.0).copied().unwrap_or(0)
     }
 
     #[inline]
-    fn set_byte(&mut self, index: usize, value: u8) {
-        if let Some(slot) = self.bytes.get_mut(index) {
+    fn set_byte(&mut self, index: ByteSlot, value: u8) {
+        if let Some(slot) = self.bytes.get_mut(index.0) {
             *slot = value;
         }
     }
 
     #[inline]
-    fn flag(&self, index: usize) -> bool {
+    fn flag(&self, index: ByteSlot) -> bool {
         self.byte(index) != 0
     }
 
@@ -2665,6 +2641,43 @@ mod native_config_tests {
     use super::*;
 
     #[test]
+    fn wire_slot_walker_matches_every_schema_boundary() {
+        for (schema, start, float_base, byte_base) in [
+            (&HEAD_SCHEMA[..], HEAD_OFFSET, 0_u8, 0_u8),
+            (
+                &TAIL_SCHEMA[..],
+                TAIL_OFFSET,
+                u8::try_from(HEAD_FLOAT_COUNT).unwrap(),
+                u8::try_from(HEAD_BYTE_COUNT).unwrap(),
+            ),
+        ] {
+            let mut offset = start;
+            let mut float_slot = float_base;
+            let mut byte_slot = byte_base;
+            for &field in schema {
+                let actual = config_wire_slot(offset);
+                assert_eq!(actual.field as u8, field as u8, "wire offset {offset}");
+                if field.is_byte() {
+                    assert_eq!(actual.slot, byte_slot, "byte slot at {offset}");
+                    byte_slot += 1;
+                } else {
+                    assert_eq!(actual.slot, float_slot, "float slot at {offset}");
+                    float_slot += 1;
+                }
+                offset += field.wire_len();
+            }
+            assert_eq!(
+                offset,
+                if start == HEAD_OFFSET {
+                    HEAD_END
+                } else {
+                    TAIL_END
+                }
+            );
+        }
+    }
+
+    #[test]
     fn direct_wire_setters_match_image_editor_encoding() {
         let mut native = FloatOutBoyConfig::defaults();
         native.set_slot_i16(config_wire_slot(4), -12_345);
@@ -3447,12 +3460,7 @@ mod native_config_tests {
         let mut encoded = [0_u8; 2];
 
         let encode_one = |schema: &[WireField], floats: &[f32], bytes: &[u8], out: &mut [u8]| {
-            encode_region(
-                schema,
-                &mut floats.iter(),
-                &mut bytes.iter(),
-                &mut out.iter_mut(),
-            );
+            encode_region(schema, &mut floats.iter(), &mut bytes.iter(), out).unwrap();
         };
 
         for field in [
@@ -3466,8 +3474,8 @@ mod native_config_tests {
             let schema = [field];
             for raw in i16::MIN..=i16::MAX {
                 let src = raw.to_be_bytes();
-                let (mut fi, mut bi) = (0, 0);
-                decode_region(&schema, &src, &mut floats, &mut bytes, &mut fi, &mut bi);
+                decode_region(&schema, &src, &mut floats.iter_mut(), &mut bytes.iter_mut())
+                    .unwrap();
                 encode_one(&schema, &floats, &bytes, &mut encoded);
                 assert_eq!(encoded, src, "field {:?}, raw {raw}", field as u8);
             }
@@ -3477,8 +3485,8 @@ mod native_config_tests {
             let schema = [field];
             for raw in 0_u16..=u16::MAX {
                 let src = raw.to_be_bytes();
-                let (mut fi, mut bi) = (0, 0);
-                decode_region(&schema, &src, &mut floats, &mut bytes, &mut fi, &mut bi);
+                decode_region(&schema, &src, &mut floats.iter_mut(), &mut bytes.iter_mut())
+                    .unwrap();
                 encode_one(&schema, &floats, &bytes, &mut encoded);
                 assert_eq!(encoded, src, "field {:?}, raw {raw}", field as u8);
             }
@@ -3487,15 +3495,13 @@ mod native_config_tests {
         let mut encoded_byte = [0_u8; 1];
         for raw in 0_u8..=u8::MAX {
             let src = [raw];
-            let (mut fi, mut bi) = (0, 0);
             decode_region(
                 &[WireField::U8Float],
                 &src,
-                &mut floats,
-                &mut bytes,
-                &mut fi,
-                &mut bi,
-            );
+                &mut floats.iter_mut(),
+                &mut bytes.iter_mut(),
+            )
+            .unwrap();
             assert_eq!(floats[0].to_bits(), f32::from(raw).to_bits());
             encode_one(&[WireField::U8Float], &floats, &bytes, &mut encoded_byte);
             assert_eq!(encoded_byte, src, "U8Float raw {raw}");

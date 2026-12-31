@@ -332,6 +332,8 @@ pub(crate) fn current_custom_config(
 pub(in crate::package) fn dummy_start_tokens() -> super::state::FloatOutBoyStartTokens {
     super::state::FloatOutBoyStartTokens {
         main_seed: super::state::MainWorkerSeed {
+            #[cfg(test)]
+            test_tune_order: 0,
             main_state: vescpkg_rs::OwnerCell::<(), super::state::MainStateTag>::new_pair(()).1,
             tx: super::state::MainPublishPerms {
                 tx: vescpkg_rs::Seqlock::<u32, super::state::MainWriterTag>::new_pair(0).1,

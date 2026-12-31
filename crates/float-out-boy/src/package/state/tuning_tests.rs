@@ -832,6 +832,22 @@ fn tune_other_applies_cutoff_secondary_flags() {
 }
 
 #[test]
+fn tune_other_input_requires_the_speed_byte_and_ignores_extensions() {
+    let firmware = FirmwareTest::new();
+    let apply = |extra: &[u8]| {
+        let mut packet = OTHER_TUNE_PACKET[..14].to_vec();
+        packet.extend_from_slice(extra);
+        let mut state = new_state();
+        apply_tune_packet(&mut state, &firmware, &packet);
+        state.serialized_config()
+    };
+    assert_eq!(apply(&[]), apply(&[50]));
+    assert_ne!(apply(&[]), apply(&[50, 0]));
+    assert_eq!(apply(&[50, 0]), apply(&[50, 255]));
+    assert_eq!(apply(&[50, 0, 7]), apply(&[50, 0, 7, 255]));
+}
+
+#[test]
 fn tune_other_preserves_float_out_boy_payload_and_value_gates() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
@@ -1004,7 +1020,6 @@ fn all_tune_commands_preserve_reloadable_config_without_queuing_led_updates() {
 #[cfg(not(target_arch = "arm"))]
 mod proptests {
     use super::*;
-    use crate::package::callbacks::TuneCommand;
     use proptest::prelude::*;
 
     fn proptest_config() -> ProptestConfig {
@@ -1019,19 +1034,21 @@ mod proptests {
         #![proptest_config(proptest_config())]
 
         #[test]
-        fn direct_tune_edits_keep_active_config_decodable_for_arbitrary_payloads(
+        fn tune_packets_keep_active_config_decodable_for_arbitrary_payloads(
             payload in prop::collection::vec(any::<u8>(), 0..=160),
             command_index in 0_usize..5,
         ) {
             let command = match command_index {
-                0 => TuneCommand::Defaults,
-                1 => TuneCommand::Runtime,
-                2 => TuneCommand::Tilt,
-                3 => TuneCommand::Other,
-                _ => TuneCommand::Booster,
+                0 => FloatOutBoyAppDataCommand::TuneDefaults,
+                1 => FloatOutBoyAppDataCommand::RtTune,
+                2 => FloatOutBoyAppDataCommand::TuneTilt,
+                3 => FloatOutBoyAppDataCommand::TuneOther,
+                _ => FloatOutBoyAppDataCommand::Booster,
             };
+            let mut packet = vec![FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command.id()];
+            packet.extend_from_slice(&payload);
             let mut state = new_state();
-            let _ = state.apply_tune_config(command, &payload, SystemInstant::from_ticks(1));
+            let _ = send(&mut state, &FirmwareTest::new(), 1, &packet);
 
             let bytes = state.serialized_config();
             prop_assert_eq!(&bytes[..4], &[0x19, 0x1a, 0x6c, 0x1b]);

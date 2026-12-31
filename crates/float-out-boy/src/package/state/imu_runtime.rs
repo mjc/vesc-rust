@@ -887,7 +887,10 @@ pub(super) fn refresh(
     imu: &ImuRuntimeSnapshot,
     system_time_ticks: SystemInstant,
     elapsed: VescSeconds,
-) -> (bool, Option<super::DataRecorderTrigger>) {
+) -> (
+    Option<super::RestoreKind>,
+    Option<super::DataRecorderTrigger>,
+) {
     let mut phase = prepare_tick(state, imu, system_time_ticks, elapsed);
     let mut continuous_beep = footpad_warning(state, &phase);
     if continuous_beep {
@@ -902,14 +905,17 @@ pub(super) fn refresh(
         FloatOutBoyStateTransition::Stop(condition) => (
             Some(state.record_fault_stop(
                 system_time_ticks,
-                Some(condition),
+                super::FloatOutBoyStopCause::Fault(condition),
                 darkride_active,
-                false,
             )),
             true,
         ),
         FloatOutBoyStateTransition::FlywheelFootpadStop => (
-            Some(state.record_fault_stop(system_time_ticks, None, darkride_active, true)),
+            Some(state.record_fault_stop(
+                system_time_ticks,
+                super::FloatOutBoyStopCause::FlywheelFootpad,
+                darkride_active,
+            )),
             true,
         ),
         FloatOutBoyStateTransition::Engage => (Some(state.record_engage(system_time_ticks)), false),
@@ -988,7 +994,8 @@ pub(super) fn refresh(
         super::config_storage::refresh_disabled_state(state);
     }
     (
-        transition == FloatOutBoyStateTransition::RestoreFlywheel,
+        (transition == FloatOutBoyStateTransition::RestoreFlywheel)
+            .then_some(super::RestoreKind::Flywheel),
         recorder_trigger,
     )
 }

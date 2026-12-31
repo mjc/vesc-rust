@@ -183,39 +183,37 @@ fn seqlock_preserves_snapshot_consistency_under_concurrent_writes() {
 
     let (seqlock, mut writer) =
         Seqlock::<[u32; 2], SnapshotTag>::new_pair(Snapshot::from_id(0).pack());
-    let seqlock = Arc::new(seqlock);
-    let done = Arc::new(AtomicBool::new(false));
-    let barrier = Arc::new(Barrier::new(2));
+    let done = AtomicBool::new(false);
+    let barrier = Barrier::new(2);
 
-    let reader_lock = Arc::clone(&seqlock);
-    let reader_done = Arc::clone(&done);
-    let reader_barrier = Arc::clone(&barrier);
-    let reader = thread::spawn(move || {
-        reader_barrier.wait();
-        let mut saw_snapshot = false;
-        while !reader_done.load(Ordering::Acquire) {
-            if let Some(words) = reader_lock.try_read() {
-                let snapshot = Snapshot::unpack(words);
-                assert_eq!(snapshot.left, snapshot.right);
-                saw_snapshot = true;
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            // Hold the writer after its first publication so even a late reader
+            // observes an intermediate value before the remaining writes race.
+            barrier.wait();
+            let first = seqlock.try_read();
+            barrier.wait();
+            assert_eq!(first, Some(Snapshot::from_id(1).pack()));
+
+            while !done.load(Ordering::Acquire) {
+                if let Some([left, right]) = seqlock.try_read() {
+                    assert_eq!(left, right);
+                }
+                if let Some([left, right]) = seqlock.read() {
+                    assert_eq!(left, right);
+                }
             }
-            if let Some(words) = reader_lock.read() {
-                let snapshot = Snapshot::unpack(words);
-                assert_eq!(snapshot.left, snapshot.right);
-                saw_snapshot = true;
-            }
+            assert_eq!(seqlock.read(), Some(Snapshot::from_id(WRITES).pack()));
+        });
+
+        seqlock.write(&mut writer, Snapshot::from_id(1).pack());
+        barrier.wait();
+        barrier.wait();
+        for id in 2..=WRITES {
+            seqlock.write(&mut writer, Snapshot::from_id(id).pack());
         }
-        let final_snapshot = Snapshot::unpack(reader_lock.read().expect("final snapshot readable"));
-        assert_eq!(final_snapshot, Snapshot::from_id(WRITES));
-        assert!(saw_snapshot);
+        done.store(true, Ordering::Release);
     });
-
-    barrier.wait();
-    for id in 1..=WRITES {
-        seqlock.write(&mut writer, Snapshot::from_id(id).pack());
-    }
-    done.store(true, Ordering::Release);
-    reader.join().expect("reader thread joined");
 
     assert_eq!(seqlock.sequence(), WRITES * 2);
     assert_eq!(

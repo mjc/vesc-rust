@@ -29,7 +29,8 @@ impl FloatOutBoyPackageState {
         let mask = RtMask1::from_bits_retain(request.mask1());
         let mut live_values = FloatOutBoyRealtimeLiveValues::default();
         if mask.contains(RtMask1::LOOP_FREQUENCY) {
-            live_values = live_values.with_control_frequency(self.imu_frequency);
+            live_values =
+                live_values.with_control_frequency(self.test_imu.imu_frequency.frequency());
         }
         if mask.contains(RtMask1::REMOTE_INPUT) {
             live_values = live_values.with_remote_input(self.remote_control.input());
@@ -213,7 +214,10 @@ fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
     assert_f32_eq!(remote.remote_input().as_ratio(), 0.75);
     assert_f32_eq!(remote.control_frequency().as_hertz(), 0.0);
     let frequency = selected(RtMask1::LOOP_FREQUENCY);
-    assert_eq!(frequency.control_frequency(), state.imu_frequency);
+    assert_eq!(
+        frequency.control_frequency(),
+        state.test_imu.imu_frequency.frequency()
+    );
     assert_f32_eq!(frequency.remote_input().as_ratio(), 0.0);
 }
 

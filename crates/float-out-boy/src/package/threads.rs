@@ -4,12 +4,13 @@
 //! spawns the main and aux threads after loader metadata setup and before the registration tail.
 
 use super::FloatOutBoyShared;
-use super::callbacks::{MainBytesCmd, MainCommand, TuneCommand};
+use super::callbacks::{MainCommand, TuneCommand};
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, MainConsumerTag, MainWorkerSeed,
     MotorConfigSnapshot, snapshot_motor_config, snapshot_motor_runtime,
 };
+use super::state::{ConfigPersistenceOutcome, InternalLedStepOutcome, RestoreKind};
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, decode_led_update_into};
 use crate::leds::{
@@ -30,16 +31,8 @@ pub(in crate::package) struct AuxEventProdTag;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) enum AuxEvent {
     MotorConfig(MotorConfigSnapshot),
-    ImuRate {
-        rate: SampleRate,
-        at: SystemInstant,
-    },
-    LedHardware {
-        operational: bool,
-        uses_b6: bool,
-        retry_refresh: bool,
-        confirmation_ticks: Option<u32>,
-    },
+    ImuRate { rate: SampleRate, at: SystemInstant },
+    LedHardware(InternalLedStepOutcome),
 }
 
 /// LED commands and current limits published on change. Live currents come from the ride snapshot.
@@ -142,8 +135,8 @@ fn drain_pending_config_mailbox(
             // The final word contains two padding bytes outside the wire image.
             if let Some(raw) = bytes.first_chunk::<FLOAT_OUT_BOY_CONFIG_LEN>() {
                 state.pending_config_ack = Some(seq);
-                state.active_config_dirty = true;
-                state.apply_pending_config_bytes(raw, now);
+                // A rejected generation is retired without republishing the unchanged image.
+                let _ = state.apply_pending_config_bytes(raw, now);
             }
         });
     });
@@ -163,101 +156,110 @@ fn drain_aux_events_queue(
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
     state: &mut FloatOutBoyPackageState,
 ) {
-    while let Some(event) = shared.aux_events.pop(main_rx) {
+    for _ in 0..shared.aux_events.capacity() {
+        let Some(event) = shared.aux_events.pop(main_rx) else {
+            break;
+        };
         state.ingest_aux_event(event);
     }
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn apply_rt_tune_full_mailbox(
-    shared: &FloatOutBoyShared,
+fn apply_pending_tune(
     state: &mut FloatOutBoyPackageState,
+    bytes: &[u8],
+    order: u8,
     now: SystemInstant,
-) {
-    let _ = shared.rt_tune_full.with_unapplied(|seq, words| {
-        shared.rt_tune_full.mark_applied(seq);
-        words.with_bytes_le(|bytes| {
-            if let Some(payload) = super::custom_config::rt_tune_payload(bytes) {
-                let _ = state.apply_tune_config(TuneCommand::Runtime, payload, now);
-            }
-        });
-    });
+) -> bool {
+    let Some((wire, &[len, edits])) = bytes.split_last_chunk::<2>() else {
+        return false;
+    };
+    if edits != order {
+        return false;
+    }
+    // Consume even a ride-guard rejection. It must never replay after dismount.
+    if let Some(payload) = wire.get(..usize::from(len)) {
+        state.apply_tune_config(TuneCommand::Runtime(payload), now);
+    }
+    true
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_main_cmd_queue(
     shared: &FloatOutBoyShared,
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
+    tune_order: &mut u8,
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
     should_terminate: bool,
-) -> bool {
+) -> Result<bool, vescpkg_rs::ReadContended> {
+    // Snapshot the command count first so a racing Save cannot overtake its tune.
+    // At most 16 edits can be outstanding, so the wrapping byte is unambiguous.
+    let count = shared.main_cmd_queue.len();
+    let mut scratch = core::mem::MaybeUninit::uninit();
+    let mut tune = shared.pending_tune.snapshot_into(&mut scratch)?;
     let mut wrote_flash = false;
-    while let Some(cmd) = shared.main_cmd_queue.pop(main_rx) {
-        let mut restore = None;
-        let mut tune: Option<(TuneCommand, &[u8])> = None;
-        match &cmd {
+    let mut commands = (0..count).map_while(|_| shared.main_cmd_queue.pop(main_rx));
+    loop {
+        tune.apply_if(|words| {
+            words.with_bytes_le(|bytes| apply_pending_tune(state, bytes, *tune_order, now))
+        });
+        let Some(cmd) = commands.next() else {
+            break;
+        };
+        if cmd.orders_tune() {
+            *tune_order = tune_order.wrapping_add(1);
+        }
+        match cmd {
             MainCommand::CfgSave => {
                 state.request_active_config_persistence();
                 wrote_flash |=
-                    state.flush_parked_config_persistence(io, now, false, should_terminate);
+                    state.flush_parked_config_persistence(io, now, false, should_terminate)
+                        == ConfigPersistenceOutcome::Attempted;
             }
-            MainCommand::CfgRestore => restore = Some(super::state::RestoreKind::Settings),
+            MainCommand::CfgRestore => state.queue_config_restore(RestoreKind::Settings),
             MainCommand::Lock { disabled } => {
-                restore = Some(super::state::RestoreKind::Lock(*disabled));
+                state.queue_config_restore(RestoreKind::Lock(disabled));
             }
-            MainCommand::Handtest { arg } => {
-                if let super::state::ModeCommandOutcome::Restore(kind) =
-                    state.prepare_handtest_command(&[*arg])
-                {
-                    restore = Some(kind);
+            MainCommand::Handtest { enabled } => {
+                if let Some(kind) = state.prepare_handtest_command(enabled) {
+                    state.queue_config_restore(kind);
                 }
             }
-            MainCommand::TuneDefaults => tune = Some((TuneCommand::Defaults, &[])),
-            MainCommand::RtTuneFull => apply_rt_tune_full_mailbox(shared, state, now),
-            MainCommand::Bytes { kind, payload } => {
-                let slice = payload.as_slice();
-                match kind {
-                    MainBytesCmd::Flywheel => {
-                        if let super::state::ModeCommandOutcome::Restore(kind) =
-                            state.prepare_flywheel_command(slice)
-                        {
-                            restore = Some(kind);
-                        }
-                    }
-                    MainBytesCmd::TuneTilt => tune = Some((TuneCommand::Tilt, slice)),
-                    MainBytesCmd::TuneOther => tune = Some((TuneCommand::Other, slice)),
-                    MainBytesCmd::Booster => tune = Some((TuneCommand::Booster, slice)),
-                    MainBytesCmd::ChargingState => {
-                        let _ = state.handle_charging_state_command(now, slice);
-                    }
-                    MainBytesCmd::Remote => {
-                        let _ = state.handle_remote_command(now, slice);
-                    }
+            MainCommand::Flywheel(request) => {
+                if let Some(kind) = state.prepare_flywheel_request_at(request, None) {
+                    state.queue_config_restore(kind);
                 }
             }
-            MainCommand::AlertsClearFatal => {
-                state.handle_alerts_control(&[1]);
-                state.alerts_dirty = true;
+            MainCommand::TuneDefaults => {
+                state.apply_tune_config(TuneCommand::Defaults, now);
             }
+            MainCommand::TuneTilt(ref tune) => {
+                state.apply_tune_config(TuneCommand::Tilt(tune), now);
+            }
+            MainCommand::TuneOther(ref tune) => {
+                state.apply_tune_config(TuneCommand::Other(tune), now);
+            }
+            MainCommand::Booster(bytes) => {
+                state.apply_tune_config(TuneCommand::Booster(bytes), now);
+            }
+            MainCommand::ChargingState(reading) => {
+                state.handle_charging_state_command(now, reading);
+            }
+            MainCommand::Remote(value) => state.handle_remote_command(now, value),
+            MainCommand::AlertsClearFatal => state.clear_fatal_alert(),
             MainCommand::LightsControl { mask, value, seq } => {
-                let _ = state.apply_lights_control_command(*mask, *value, *seq);
+                state.apply_lights_control_command(mask, value, seq);
             }
-        }
-        if let Some(kind) = restore {
-            state.queue_config_restore(kind);
-        }
-        if let Some((tune_cmd, slice)) = tune {
-            let _ = state.apply_tune_config(tune_cmd, slice, now);
         }
     }
-    wrote_flash
+    Ok(wrote_flash)
 }
 
 pub(in crate::package) fn drain_main_inputs(
     shared: &FloatOutBoyShared,
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
+    tune_order: &mut u8,
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
@@ -268,8 +270,16 @@ pub(in crate::package) fn drain_main_inputs(
     if !shared.aux_events.is_empty() {
         drain_aux_events_queue(shared, main_rx, state);
     }
-    !shared.main_cmd_queue.is_empty()
-        && drain_main_cmd_queue(shared, main_rx, state, io, now, should_terminate)
+    drain_main_cmd_queue(
+        shared,
+        main_rx,
+        tune_order,
+        state,
+        io,
+        now,
+        should_terminate,
+    )
+    .unwrap_or(false)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -281,10 +291,12 @@ fn execute_pending_persistence(
 ) -> bool {
     if let Some(kind) = state.take_queued_config_restore()
         && state.execute_queued_config_restore(io, kind, now, should_terminate)
+            == ConfigPersistenceOutcome::Attempted
     {
         return true;
     }
     state.flush_parked_config_persistence(io, now, true, should_terminate)
+        == ConfigPersistenceOutcome::Attempted
 }
 
 fn log_backup_store_failed(effects: &FirmwareEffects) {
@@ -335,6 +347,7 @@ struct MainTickOutputs {
     audio: Option<FloatOutBoyHapticAudioCommand>,
     recorder_trigger: Option<super::state::DataRecorderTrigger>,
     recorder_sample_rate: Option<vescpkg_rs::SampleRate>,
+    alert_level: Option<FloatOutBoyBeeperLevel>,
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -345,26 +358,25 @@ fn prepare_main_thread_state_tick_at(
     sample: &super::state::MainSample,
     system_time_ticks: SystemInstant,
     outputs: &mut MainTickOutputs,
-) -> Option<FloatOutBoyBeeperLevel> {
+) {
     let age = match input.source() {
         ControllerInputSource::Disabled => VescSeconds::ZERO,
         _ => firmware.clock().high_res_elapsed_since(input.sampled_at()),
     };
     state.refresh_controller_input(input, system_time_ticks, age);
-    let alert_level = state.beeper.tick_at(system_time_ticks);
-    let (restore_kind, audio, recorder_trigger) = state.refresh_main_loop_runtime_state_elapsed(
+    outputs.alert_level = state.beeper.tick_at(system_time_ticks);
+    let effects = state.refresh_main_loop_runtime_state_elapsed(
         sample,
         &firmware.imu(),
         firmware.motor(),
         system_time_ticks,
     );
-    if let Some(kind) = restore_kind {
+    if let Some(kind) = effects.restore {
         state.queue_config_restore(kind);
     }
-    outputs.audio = audio;
-    outputs.recorder_trigger = recorder_trigger;
+    outputs.audio = effects.audio;
+    outputs.recorder_trigger = effects.recorder_trigger;
     outputs.recorder_sample_rate = state.take_changed_imu_filter_frequency();
-    alert_level
 }
 
 #[cfg(test)]
@@ -383,7 +395,7 @@ pub(super) fn prepare_main_thread_state_tick(
     // so that callback cannot appear to be in the future.
     let system_time_ticks = firmware.clock().now();
     let mut outputs = MainTickOutputs::default();
-    let alert_level = prepare_main_thread_state_tick_at(
+    prepare_main_thread_state_tick_at(
         state,
         firmware,
         input,
@@ -392,7 +404,7 @@ pub(super) fn prepare_main_thread_state_tick(
         &mut outputs,
     );
     (
-        alert_level,
+        outputs.alert_level,
         outputs.audio,
         outputs.recorder_trigger,
         outputs.recorder_sample_rate,
@@ -452,6 +464,7 @@ pub(crate) struct FloatOutBoyMainWorker {
     backup_failed_at: Option<SystemInstant>,
     footpad_adcs: Option<(vescpkg_rs::OwnedAnalogPin, vescpkg_rs::OwnedAnalogPin)>,
     freq_check_counter: u8,
+    tune_order: u8,
 }
 
 impl FloatOutBoyMainWorker {
@@ -544,6 +557,7 @@ impl FloatOutBoyMainWorker {
                 let wrote_in_drain = drain_main_inputs(
                     shared,
                     &mut self.seed.tx.rx,
+                    &mut self.tune_order,
                     state,
                     io,
                     drain_now,
@@ -555,7 +569,7 @@ impl FloatOutBoyMainWorker {
                 // Read time after ingesting IMU telemetry so a sample committed
                 // during sampling or drain cannot appear to be in the future.
                 let now = clock.now();
-                let alert_level = prepare_main_thread_state_tick_at(
+                prepare_main_thread_state_tick_at(
                     state,
                     firmware,
                     input,
@@ -582,7 +596,7 @@ impl FloatOutBoyMainWorker {
                     outputs.recorder_sample_rate = Some(rate);
                 }
                 outputs.beeper_level =
-                    take_beeper_output(state, &mut outputs.beeper_configured, alert_level);
+                    take_beeper_output(state, &mut outputs.beeper_configured, outputs.alert_level);
                 shared.publish_snapshots(state, &mut self.seed.tx, Some(now), false);
             });
 
@@ -626,6 +640,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
             backup_failed_at: None,
             footpad_adcs: None,
             freq_check_counter: 0,
+            tune_order: 0,
         };
         worker.acquire_footpad_adcs(fw.gpio());
         Some(worker)
@@ -659,16 +674,11 @@ fn run_aux_thread_startup(shared: &FloatOutBoyShared, firmware: Firmware) -> boo
     let ready = if configured {
         !threads.should_terminate()
     } else {
-        let Some(ready) =
-            shared
-                .startup_signal()
-                .wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
-                    Some(shared.runtime_flags().startup_configured())
-                })
-        else {
-            return false;
-        };
-        ready
+        shared
+            .startup_signal()
+            .wait_until(&threads, AUX_STARTUP_WAIT_TIMEOUT, || {
+                shared.runtime_flags().startup_configured()
+            })
     };
     if !ready {
         return false;
@@ -751,6 +761,7 @@ pub(crate) struct FloatOutBoyAuxWorker {
     last_effects_seq: u32,
     last_confirm_seq: u32,
     last_operational: Option<bool>,
+    pending_led: Option<InternalLedStepOutcome>,
     last_imu_sample_rate: SampleRate,
 }
 
@@ -760,6 +771,16 @@ impl FloatOutBoyAuxWorker {
             .aux_events
             .push(&mut self.seed.aux_event_tx, event)
             .is_ok()
+    }
+
+    // Keep the result until Main accepts it. Repeating the driver action
+    // would open hardware twice or lose the failed-close confirmation.
+    fn publish_led_result(&mut self, shared: &FloatOutBoyShared, outcome: InternalLedStepOutcome) {
+        if self.push_event(shared, AuxEvent::LedHardware(outcome)) {
+            self.last_operational = Some(outcome.operational);
+        } else {
+            self.pending_led = Some(outcome);
+        }
     }
 
     fn select_led_action(&self, mail: &AuxLedState) -> LedAction {
@@ -787,6 +808,12 @@ impl FloatOutBoyAuxWorker {
         let dma_buffer = Some(&shared.led_dma);
         #[cfg(feature = "alloc")]
         let dma_buffer = None;
+        if let Some(outcome) = self.pending_led.take() {
+            self.publish_led_result(shared, outcome);
+            if self.pending_led.is_some() || outcome.retry_refresh {
+                return;
+            }
+        }
         let imu_sample_rate = firmware.settings().imu_sample_rate();
         if imu_sample_rate != self.last_imu_sample_rate
             && self.push_event(
@@ -805,30 +832,31 @@ impl FloatOutBoyAuxWorker {
             let confirmation = (mail.confirmation_seq != self.last_confirm_seq)
                 .then(|| SystemInstant::from_ticks(mail.confirmation_ticks));
 
-            let Some(Some((needs_publication, retry_refresh, operational, uses_b6))) =
-                shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
-                    let (retry_refresh, just_opened, replaced) = match action {
+            let replaced = mail.replace_seq != self.last_replace_seq;
+            let Some(outcome) = shared
+                .aux_leds
+                .with_mut(&mut self.seed.leds_perm, |leds| {
+                    let mut just_opened = false;
+                    let retry_refresh = match action {
                         LedAction::ReplaceOpen | LedAction::UpdateEffects => {
-                            let replace = matches!(action, LedAction::ReplaceOpen);
                             let mut hardware = FloatOutBoyHardwareLedsConfig::default();
                             if !decode_led_config_into(
                                 shared,
-                                replace.then_some(&mut hardware),
+                                replaced.then_some(&mut hardware),
                                 leds.config_mut(),
                             ) {
                                 return None;
                             }
-                            if replace {
-                                let closed = leds.close_driver();
-                                let opened =
-                                    closed && leds.open_with_hardware(&hardware, dma_buffer);
-                                (!closed, opened, true)
-                            } else {
-                                (false, false, false)
+                            if replaced {
+                                if !leds.close_driver() {
+                                    return Some(leds.step_outcome(confirmation, true));
+                                }
+                                just_opened = leds.open_with_hardware(&hardware, dma_buffer);
                             }
+                            false
                         }
-                        LedAction::Close => (!leds.close_driver(), false, true),
-                        LedAction::None => (false, false, false),
+                        LedAction::Close => !leds.close_driver(),
+                        LedAction::None => false,
                     };
 
                     if !retry_refresh {
@@ -844,16 +872,9 @@ impl FloatOutBoyAuxWorker {
                         leds.render_step(confirmation, frame.as_ref(), current_time, just_opened);
                     }
 
-                    let operational = leds.is_operational();
-                    let uses_b6 = leds.uses_b6();
-                    let prev_operational = if replaced {
-                        None
-                    } else {
-                        self.last_operational
-                    };
-                    let needs_publication = retry_refresh || prev_operational != Some(operational);
-                    Some((needs_publication, retry_refresh, operational, uses_b6))
+                    Some(leds.step_outcome(confirmation, retry_refresh))
                 })
+                .flatten()
             else {
                 return;
             };
@@ -861,18 +882,11 @@ impl FloatOutBoyAuxWorker {
             self.last_replace_seq = mail.replace_seq;
             self.last_effects_seq = mail.effects_seq;
             self.last_confirm_seq = mail.confirmation_seq;
-            if needs_publication
-                && self.push_event(
-                    shared,
-                    AuxEvent::LedHardware {
-                        operational,
-                        uses_b6,
-                        retry_refresh,
-                        confirmation_ticks: confirmation.map(SystemInstant::as_ticks),
-                    },
-                )
+            if replaced
+                || outcome.retry_refresh
+                || self.last_operational != Some(outcome.operational)
             {
-                self.last_operational = Some(operational);
+                self.publish_led_result(shared, outcome);
             }
         });
     }
@@ -908,6 +922,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
             last_effects_seq: 0,
             last_confirm_seq: 0,
             last_operational: None,
+            pending_led: None,
             last_imu_sample_rate: SampleRate::from_hertz(0.0),
         })
     }
