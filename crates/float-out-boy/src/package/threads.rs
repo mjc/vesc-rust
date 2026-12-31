@@ -11,7 +11,7 @@ use super::state::{
     MotorConfigSnapshot, snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, LED_EFFECTS_WIRE_RANGE, LED_HARDWARE_WIRE_RANGE};
+use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, decode_led_update_into};
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
     FloatOutBoyLedsConfig,
@@ -694,17 +694,9 @@ fn decode_led_config_into(
     effects_out: &mut FloatOutBoyLedsConfig,
 ) -> bool {
     let decoded = shared.active_config.read_with(|words| {
-        words.with_bytes_le(|bytes| {
-            if let Some(hw) = hardware_out
-                && !crate::config::decode_led_hardware_into(bytes.get(LED_HARDWARE_WIRE_RANGE)?, hw)
-            {
-                return None;
-            }
-            crate::config::decode_led_effects_into(bytes.get(LED_EFFECTS_WIRE_RANGE)?, effects_out)
-                .then_some(())
-        })
+        words.with_bytes_le(|bytes| decode_led_update_into(bytes, effects_out, hardware_out))
     });
-    if decoded.flatten().is_none() {
+    if decoded != Some(true) {
         return false;
     }
     let flags = shared.runtime_flags();

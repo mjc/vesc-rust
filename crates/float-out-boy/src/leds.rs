@@ -18,8 +18,7 @@ pub use self::config::{
     FloatOutBoyLedTransition, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
     FloatOutBoyLedsConfig,
 };
-#[cfg(test)]
-pub use self::config::{FloatOutBoyLiftedLedsConfig, FloatOutBoyStatusBarConfig};
+pub(crate) use self::config::{FloatOutBoyLiftedLedsConfig, FloatOutBoyStatusBarConfig};
 pub use self::hardware::FloatOutBoyHardwareLedsConfig;
 pub use self::renderer::FloatOutBoyLedRenderer;
 pub use self::strip_frame::FloatOutBoyLedStripFrame;

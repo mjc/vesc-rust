@@ -361,6 +361,78 @@ pub(crate) struct FloatOutBoyHapticSchema {
 pub(crate) const LED_EFFECTS_WIRE_RANGE: core::ops::Range<usize> = 180..232;
 pub(crate) const LED_HARDWARE_WIRE_RANGE: core::ops::Range<usize> = 232..247;
 
+const ZEROED_LED_BAR: FloatOutBoyLedBarConfig = FloatOutBoyLedBarConfig {
+    brightness: crate::leds::FadeUnit::ZERO,
+    primary_color: FloatOutBoyLedColor::Black,
+    secondary_color: FloatOutBoyLedColor::Black,
+    animation_mode: FloatOutBoyLedAnimationMode::Solid,
+    animation_speed: 0.0,
+};
+const ZEROED_LED_STRIP: FloatOutBoyLedStripConfig = FloatOutBoyLedStripConfig {
+    order: FloatOutBoyLedStripOrder::None,
+    count: 0,
+    color_order: FloatOutBoyLedColorOrder::Grb,
+    reverse: false,
+};
+const ZEROED_LEDS_CONFIG: FloatOutBoyLedsConfig = FloatOutBoyLedsConfig {
+    on: false,
+    headlights_on: false,
+    headlights_transition: FloatOutBoyLedTransition::Fade,
+    direction_transition: FloatOutBoyLedTransition::Fade,
+    lifted: crate::leds::FloatOutBoyLiftedLedsConfig {
+        lights_off: false,
+        status_on_front: false,
+    },
+    headlights: ZEROED_LED_BAR,
+    taillights: ZEROED_LED_BAR,
+    front: ZEROED_LED_BAR,
+    rear: ZEROED_LED_BAR,
+    status: crate::leds::FloatOutBoyStatusBarConfig {
+        idle_timeout: 0,
+        duty_threshold_bps: 0,
+        red_bar_percentage_bps: 0,
+        show_sensors_while_running: false,
+        brightness_headlights_on: crate::leds::FadeUnit::ZERO,
+        brightness_headlights_off: crate::leds::FadeUnit::ZERO,
+    },
+    status_idle: ZEROED_LED_BAR,
+};
+const ZEROED_HARDWARE_LEDS_CONFIG: FloatOutBoyHardwareLedsConfig = FloatOutBoyHardwareLedsConfig {
+    mode: FloatOutBoyLedMode::Off,
+    pin: FloatOutBoyLedPin::B6,
+    pin_config: FloatOutBoyLedPinConfig::PullupTo5v,
+    status: ZEROED_LED_STRIP,
+    front: ZEROED_LED_STRIP,
+    rear: ZEROED_LED_STRIP,
+};
+
+/// Parse a complete requested update before changing either output.
+pub(crate) fn decode_led_update_into(
+    bytes: &[u8],
+    effects: &mut FloatOutBoyLedsConfig,
+    hardware: Option<&mut FloatOutBoyHardwareLedsConfig>,
+) -> bool {
+    let Some(fx_bytes) = bytes.get(LED_EFFECTS_WIRE_RANGE) else {
+        return false;
+    };
+    let mut parsed_effects = ZEROED_LEDS_CONFIG;
+    if !decode_led_effects_into(fx_bytes, &mut parsed_effects) {
+        return false;
+    }
+    if let Some(hw_out) = hardware {
+        let Some(hw_bytes) = bytes.get(LED_HARDWARE_WIRE_RANGE) else {
+            return false;
+        };
+        let mut parsed_hardware = ZEROED_HARDWARE_LEDS_CONFIG;
+        if !decode_led_hardware_into(hw_bytes, &mut parsed_hardware) {
+            return false;
+        }
+        *hw_out = parsed_hardware;
+    }
+    *effects = parsed_effects;
+    true
+}
+
 #[cfg(test)]
 fn decode_led_effects(bytes: &[u8]) -> Option<FloatOutBoyLedsConfig> {
     let mut out = FloatOutBoyLedsConfig::default();
