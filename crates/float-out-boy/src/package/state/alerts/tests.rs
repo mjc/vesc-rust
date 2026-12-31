@@ -109,3 +109,24 @@ fn alerts_history_seqlock_round_trips_empty_and_evicted_history() {
         [SystemInstant::from_ticks(26), SystemInstant::from_ticks(27)]
     );
 }
+
+#[test]
+fn clearing_fatal_alert_marks_history_for_publication() {
+    use crate::package::test_support::board;
+    use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+    use vescpkg_rs::FirmwareFaultId;
+
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.alert_tracker.update(
+        FirmwareFault::Active(FirmwareFaultId::AbsoluteOverCurrent),
+        SystemInstant::from_ticks(1),
+        true,
+    );
+    state.alerts_dirty = false;
+    assert!(state.alert_tracker.fatal_error());
+
+    state.clear_fatal_alert();
+
+    assert!(!state.alert_tracker.fatal_error());
+    assert!(state.alerts_dirty);
+}

@@ -97,6 +97,37 @@ fn log_recorder_rejection(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum FloatOutBoyStopCause {
+    Fault(super::FloatOutBoyStopCondition),
+    FlywheelFootpad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum RecorderStatus {
+    Unavailable,
+    Idle,
+    Recording,
+}
+
+impl vescpkg_rs::PackU32 for RecorderStatus {
+    fn pack_u32(self) -> u32 {
+        match self {
+            Self::Unavailable => 0,
+            Self::Idle => 1,
+            Self::Recording => 2,
+        }
+    }
+
+    fn unpack_u32(bits: u32) -> Self {
+        match bits {
+            1 => Self::Idle,
+            2 => Self::Recording,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) enum DataRecorderTrigger {
     Start,
     Stop,
@@ -157,19 +188,17 @@ pub(super) fn default_data_recorder_domain(
 impl FloatOutBoyShared {
     #[inline]
     pub(super) fn sync_recorder_flags(&self, recorder: &FloatOutBoyDataRecorder) {
-        if recorder.has_capability() {
-            self.recorder_capable.set();
-        } else {
-            self.recorder_capable.clear();
-        }
-        if recorder
+        let status = if !recorder.has_capability() {
+            RecorderStatus::Unavailable
+        } else if recorder
             .flags()
             .contains(vescpkg_rs::DataRecorderFlags::RECORDING)
         {
-            self.recorder_active.set();
+            RecorderStatus::Recording
         } else {
-            self.recorder_active.clear();
-        }
+            RecorderStatus::Idle
+        };
+        self.recorder_status.store(status);
     }
 
     fn read_ride_for_pending_recorder_frames<'a>(
@@ -281,9 +310,7 @@ impl FloatOutBoyShared {
     }
 
     pub(in crate::package) fn data_recorder_flags_lock_free(&self) -> FloatOutBoyDataRecorderFlags {
-        if !self.recorder_capable.is_set() {
-            FloatOutBoyDataRecorderFlags::empty()
-        } else if self.recorder_active.is_set() {
+        if self.recorder_status.load() == RecorderStatus::Recording {
             FloatOutBoyDataRecorderFlags::RECORDING
         } else {
             FloatOutBoyDataRecorderFlags::empty()
@@ -416,3 +443,20 @@ const fn build_data_record_header() -> [u8; HEADER_RESPONSE_LEN] {
 }
 
 const DATA_RECORD_HEADER_BYTES: [u8; HEADER_RESPONSE_LEN] = build_data_record_header();
+
+#[cfg(test)]
+mod recorder_status_tests {
+    use super::RecorderStatus;
+    use vescpkg_rs::PackU32;
+
+    #[test]
+    fn recorder_status_round_trips_all_publication_states() {
+        for status in [
+            RecorderStatus::Unavailable,
+            RecorderStatus::Idle,
+            RecorderStatus::Recording,
+        ] {
+            assert_eq!(RecorderStatus::unpack_u32(status.pack_u32()), status);
+        }
+    }
+}

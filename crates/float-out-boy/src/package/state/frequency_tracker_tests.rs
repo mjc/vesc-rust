@@ -28,7 +28,7 @@ fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() 
         .start_package::<crate::FloatOutBoyPackage>()
         .unwrap();
     let mut main = package.worker::<FloatOutBoyMainWorker>().unwrap();
-    let estimate = || package.with_state(|state| state.imu_frequency);
+    let estimate = || package.with_state(|state| state.test_imu.imu_frequency.frequency());
     assert_eq!(estimate(), SampleRate::from_hertz(620.0));
 
     firmware.set_raw_float_setting(ImuSampleRate, 250.0);
@@ -42,7 +42,6 @@ fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() 
             .test_imu
             .imu_frequency
             .update(VescSeconds::from_seconds(0.002));
-        state.imu_frequency = state.test_imu.imu_frequency.frequency();
     });
     let measured = estimate();
     assert_ne!(measured, SampleRate::from_hertz(250.0));

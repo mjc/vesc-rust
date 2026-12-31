@@ -9,7 +9,7 @@ use vescpkg_rs::{Angle, Current, MotorCurrent};
 fn booster_tune_decodes_both_nibble_endpoints() {
     let mut config = FloatOutBoyConfig::defaults();
     for (byte, degrees, amps) in [(0, 5.0, 0.0), (255, 20.0, 38.0)] {
-        assert!(edit_booster_tune(&mut config, &[byte; 4]));
+        edit_booster_tune(&mut config, [byte; 4]);
         let balance = config.balance();
         assert_eq!(balance.booster_angle(), Angle::from_degrees(degrees));
         assert_eq!(
@@ -101,7 +101,6 @@ fn tune_commands_are_rejected_in_flywheel_and_handtest_modes() {
             TuneCommand::Other,
             &[0xFE, 25, 20, 15, 25, 7, 110, 30, 20, 25, 35, 40],
         ),
-        (TuneCommand::Booster, &[0xA3, 0x04, 0x21, 0xF2]),
     ];
 
     for mode in [FloatOutBoyMode::Flywheel, FloatOutBoyMode::Handtest] {
@@ -115,6 +114,19 @@ fn tune_commands_are_rejected_in_flywheel_and_handtest_modes() {
             assert_eq!(state.config, before);
         }
     }
+}
+
+#[test]
+fn booster_tune_command_updates_config_and_side_effects() {
+    use crate::package::test_support::board;
+    use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::INITIAL;
+    state.apply_booster_tune([0xA3, 0x04, 0x21, 0xF2]);
+    assert_eq!(state.imu_cfg_ver, vescpkg_rs::SeqlockVersion::UNINITIALIZED);
+    assert!(state.active_config_dirty);
+    assert_f32_eq!(state.config.balance().booster_angle().as_degrees(), 8.0);
 }
 
 #[test]

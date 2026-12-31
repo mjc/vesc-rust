@@ -46,19 +46,22 @@ impl FloatOutBoyFlywheelOffsets {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveFlywheelSession {
+    config: FloatOutBoyFlywheelConfig,
+    abort: bool,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) struct FloatOutBoyFlywheelRuntime {
     offsets: FloatOutBoyFlywheelOffsets,
-    active: Option<FloatOutBoyFlywheelConfig>,
-    abort: bool,
+    active: Option<ActiveFlywheelSession>,
 }
 
 impl FloatOutBoyFlywheelRuntime {
     pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(FloatOutBoyFlywheelRuntime {
-            zeroed {
-                abort: vescpkg_rs::pin_init::zeroed(),
-            },
+            zeroed {},
             offsets: FloatOutBoyFlywheelOffsets::default(),
             active: None,
         })
@@ -69,28 +72,29 @@ impl FloatOutBoyFlywheelRuntime {
     }
 
     pub(super) fn latch_abort(&mut self, abort: bool) {
-        if abort && self.active.is_some() {
-            self.abort = true;
+        if abort && let Some(active) = &mut self.active {
+            active.abort = true;
         }
     }
 
-    pub(super) const fn should_stop(self, footpad_pressed: bool) -> bool {
-        footpad_pressed || (self.active.is_some() && self.abort)
+    pub(super) fn should_stop(self, footpad_pressed: bool) -> bool {
+        footpad_pressed || self.active.is_some_and(|active| active.abort)
     }
 
     pub(super) fn activate(&mut self, config: FloatOutBoyFlywheelConfig) {
-        self.active = Some(config);
-        self.abort = false;
+        self.active = Some(ActiveFlywheelSession {
+            config,
+            abort: false,
+        });
     }
 
     fn deactivate(&mut self) {
         self.active = None;
-        self.abort = false;
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum FloatOutBoyFlywheelRequest {
+pub(in crate::package) enum FloatOutBoyFlywheelRequest {
     Stop,
     Start {
         recalibrate: bool,
@@ -113,7 +117,7 @@ impl FloatOutBoyFlywheelRequest {
         }
     }
 
-    fn from_payload(payload: &[u8]) -> Option<Self> {
+    pub(in crate::package) fn from_payload(payload: &[u8]) -> Option<Self> {
         let [
             command,
             kp,
@@ -154,28 +158,8 @@ impl FloatOutBoyFlywheelRequest {
     }
 }
 
-pub(in crate::package) fn is_armed_flywheel_payload(payload: &[u8]) -> bool {
-    payload.len() >= 6
-        && payload
-            .first()
-            .is_some_and(|b| b & FLYWHEEL_COMMAND_ARMED != 0)
-}
-
 impl FloatOutBoyPackageState {
-    pub(in crate::package) fn prepare_flywheel_command(
-        &mut self,
-        payload: &[u8],
-    ) -> super::ModeCommandOutcome {
-        let Some(request) = FloatOutBoyFlywheelRequest::from_payload(payload) else {
-            return super::ModeCommandOutcome::InvalidPayload;
-        };
-        match self.prepare_flywheel_request_at(request, None) {
-            Some(kind) => super::ModeCommandOutcome::Restore(kind),
-            None => super::ModeCommandOutcome::Applied,
-        }
-    }
-
-    pub(super) fn prepare_flywheel_request_at(
+    pub(in crate::package) fn prepare_flywheel_request_at(
         &mut self,
         request: FloatOutBoyFlywheelRequest,
         current_attitude: Option<(Angle, Angle)>,
@@ -226,7 +210,6 @@ impl FloatOutBoyPackageState {
         self.config.apply_flywheel_overrides(config);
         self.flywheel.activate(config);
         self.reconfigure_active_config();
-        self.active_config_dirty = true;
         None
     }
 
@@ -252,14 +235,14 @@ impl FloatOutBoyPackageState {
     pub(super) fn runtime_duty_pushback_threshold(&self) -> Ratio {
         self.flywheel.active.map_or_else(
             || self.config.duty_pushback_threshold(),
-            FloatOutBoyFlywheelConfig::duty_threshold,
+            |active| active.config.duty_threshold(),
         )
     }
 
     pub(super) fn runtime_duty_pushback_angle(&self) -> Angle {
         self.flywheel.active.map_or_else(
             || self.config.duty_pushback_angle(),
-            FloatOutBoyFlywheelConfig::duty_angle,
+            |active| active.config.duty_angle(),
         )
     }
 
@@ -271,7 +254,7 @@ impl FloatOutBoyPackageState {
     pub(super) fn runtime_duty_pushback_step_elapsed(&self, elapsed: VescSeconds) -> Angle {
         let speed = self.flywheel.active.map_or_else(
             || self.config.duty_pushback_speed(),
-            FloatOutBoyFlywheelConfig::duty_speed,
+            |active| active.config.duty_speed(),
         );
         vesc_units::numeric::angle_step(speed, elapsed)
     }
@@ -284,7 +267,7 @@ impl FloatOutBoyPackageState {
     pub(super) fn runtime_tiltback_return_step_elapsed(&self, elapsed: VescSeconds) -> Angle {
         let speed = self.flywheel.active.map_or_else(
             || self.config.tiltback_return_speed(),
-            FloatOutBoyFlywheelConfig::duty_speed,
+            |active| active.config.duty_speed(),
         );
         vesc_units::numeric::angle_step(speed, elapsed)
     }
@@ -292,8 +275,8 @@ impl FloatOutBoyPackageState {
     pub(super) fn runtime_balance_loop_config(&self) -> crate::balance::LoopConfig {
         let mut config = self.config.balance_loop_config();
         if let Some(flywheel) = self.flywheel.active {
-            config.kp = flywheel.kp();
-            config.kp2 = flywheel.kp2();
+            config.kp = flywheel.config.kp();
+            config.kp2 = flywheel.config.kp2();
         }
         config
     }

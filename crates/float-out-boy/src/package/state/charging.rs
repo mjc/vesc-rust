@@ -7,9 +7,9 @@ use vescpkg_rs::{BatteryCurrent, BatteryVoltage, Current, Voltage};
 
 // C map: `charging_state_request` expects magic 151 plus signed float16
 // voltage/current with scale 10 at `third_party/float-out-boy/src/charging.c:37-63`.
-#[derive(VescMessage)]
+#[derive(Debug, Clone, Copy, VescMessage)]
 #[vesc_message(id = refloat_protocol::CHARGING_STATE_MAGIC, allow_trailing)]
-struct ChargingStateCommand {
+pub(in crate::package) struct ChargingStateCommand {
     charging: u8,
     #[vesc_message(scale = 10.0, wire = i16)]
     voltage_volts: f32,
@@ -17,38 +17,37 @@ struct ChargingStateCommand {
     current_amps: f32,
 }
 
-pub(super) fn handle_command(payloads: &mut RideData, payload: &[u8]) -> bool {
+pub(super) fn handle_command(payloads: &mut RideData, command: ChargingStateCommand) -> bool {
     // Float Out Boy v1.2.1 routes COMMAND_CHARGING_STATE at `third_party/float-out-boy/src/main.c:2267-2269`;
     // the command ID is defined in `third_party/float-out-boy/src/charging.h:25`.
-    let Some(command) = ChargingStateCommand::decode(payload) else {
-        return false;
-    };
-
     if command.charging != 0 && payloads.ride_state().run_state() == FloatOutBoyRunState::Running {
         return false;
     }
 
-    let (voltage, current) = match command.charging {
-        0 => (
-            BatteryVoltage::new(Voltage::ZERO),
-            BatteryCurrent::new(Current::ZERO),
-        ),
-        _ => (
-            BatteryVoltage::new(Voltage::from_volts(command.voltage_volts)),
-            BatteryCurrent::new(Current::from_amps(command.current_amps)),
-        ),
-    };
+    apply_reading(
+        payloads,
+        (command.charging != 0).then(|| {
+            (
+                BatteryVoltage::new(Voltage::from_volts(command.voltage_volts)),
+                BatteryCurrent::new(Current::from_amps(command.current_amps)),
+            )
+        }),
+    );
+    true
+}
 
-    // C map: the same packet writes `state->charging` before storing
-    // voltage/current at `third_party/float-out-boy/src/charging.c:53-63`.
-    let ride_state = payloads.ride_state().with_charging(match command.charging {
-        0 => FloatOutBoyChargingState::NotCharging,
-        _ => FloatOutBoyChargingState::Charging,
+fn apply_reading(payloads: &mut RideData, reading: Option<(BatteryVoltage, BatteryCurrent)>) {
+    let ride_state = payloads.ride_state().with_charging(match reading {
+        Some(_) => FloatOutBoyChargingState::Charging,
+        None => FloatOutBoyChargingState::NotCharging,
     });
     payloads.ride_state = ride_state;
+    let (voltage, current) = reading.unwrap_or((
+        BatteryVoltage::new(Voltage::ZERO),
+        BatteryCurrent::new(Current::ZERO),
+    ));
     payloads.charging_current = current;
     payloads.charging_voltage = voltage;
-    true
 }
 
 pub(super) fn timeout(payloads: &mut RideData, now: SystemInstant, last_update: SystemInstant) {
@@ -61,9 +60,8 @@ pub(super) fn timeout(payloads: &mut RideData, now: SystemInstant, last_update: 
         return;
     }
 
-    payloads.set_ride_state(ride_state.with_charging(FloatOutBoyChargingState::NotCharging));
-    payloads.charging_voltage = BatteryVoltage::new(Voltage::ZERO);
-    payloads.charging_current = BatteryCurrent::new(Current::ZERO);
+    payloads.set_ride_state(ride_state);
+    apply_reading(payloads, None);
 }
 
 #[cfg(test)]

@@ -874,7 +874,7 @@ fn main_backup_helper_blocks_unparked_states_and_resyncs_odometer_reset() {
 
     let mut remote_move = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     remote_move.make_parked_for_test(now);
-    assert!(remote_move.handle_remote_command(now, &[64]));
+    remote_move.handle_remote_command(now, 64);
 
     let mut startup = board(FloatOutBoyRunState::Startup, FloatOutBoyMode::Normal);
     startup.make_parked_for_test(now);
@@ -1232,15 +1232,43 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
 
 #[test]
 fn aux_worker_decodes_led_updates_in_place_and_retries_failed_teardown() {
+    check_teardown_retry(false);
+}
+
+#[test]
+fn aux_worker_retains_failed_teardown_when_event_queue_is_full() {
+    check_teardown_retry(true);
+}
+
+fn fill_aux_events(shared: &FloatOutBoyShared) {
+    let mut tx = crate::package::test_support::dummy_start_tokens()
+        .aux_seed
+        .aux_event_tx;
+    let queue = &shared.aux_events;
+    while queue.len() < queue.capacity() {
+        queue
+            .push(
+                &mut tx,
+                super::AuxEvent::ImuRate {
+                    rate: SampleRate::from_hertz(620.0),
+                    at: SystemInstant::from_ticks(100),
+                },
+            )
+            .unwrap();
+    }
+}
+
+struct Ws2812Guard;
+impl Drop for Ws2812Guard {
+    fn drop(&mut self) {
+        vescpkg_rs::stm32::ws2812::reset_host_state();
+    }
+}
+
+fn check_teardown_retry(full: bool) {
     use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
     use vescpkg_rs::stm32::ws2812::{reset_host_state, set_host_fail_teardown};
 
-    struct Ws2812Guard;
-    impl Drop for Ws2812Guard {
-        fn drop(&mut self) {
-            reset_host_state();
-        }
-    }
     let fw = FirmwareTest::new();
     let _ws2812 = Ws2812Guard;
     reset_host_state();
@@ -1311,6 +1339,9 @@ fn aux_worker_decodes_led_updates_in_place_and_retries_failed_teardown() {
         .unwrap();
     config[232] = FloatOutBoyLedMode::Off.id();
     assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    if full {
+        fill_aux_events(pkg.shared());
+    }
     set_host_fail_teardown(true);
     assert!(aux.step().is_some());
     set_host_fail_teardown(false);
@@ -1326,6 +1357,12 @@ fn aux_worker_decodes_led_updates_in_place_and_retries_failed_teardown() {
     assert!(main.step().is_some());
     assert!(!pkg.with_state(FloatOutBoyPackageState::internal_leds_operational));
 
+    if full {
+        assert!(pkg.shared().aux_events.is_empty());
+        // Deliver the retained result once space is available.
+        assert!(aux.step().is_some());
+        assert!(main.step().is_some());
+    }
     // Next Aux tick receives the retried replace_seq and completes teardown.
     assert!(aux.step().is_some());
     pkg.shared()
@@ -1368,9 +1405,9 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
                     .expect("main worker"),
             );
         }
-        Some(pkg.with_state(FloatOutBoyPackageState::startup_configured))
+        pkg.with_state(FloatOutBoyPackageState::startup_configured)
     });
-    assert_eq!(ready, Some(true));
+    assert!(ready);
     assert_eq!(
         fw.semaphore_timed_wait_ticks(),
         Some(super::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
@@ -1428,10 +1465,10 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
         super::AUX_STARTUP_WAIT_TIMEOUT,
         || {
             checks += 1;
-            Some(checks >= 2)
+            checks >= 2
         },
     );
-    assert_eq!(ready, Some(true));
+    assert!(ready);
     assert_eq!(fw.semaphore_timed_wait_ticks(), None);
     assert_eq!(fw.thread_sleep_count(), 3);
 }

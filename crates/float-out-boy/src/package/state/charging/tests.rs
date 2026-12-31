@@ -17,8 +17,11 @@ fn handle_packet(mut payloads: RideData, bytes: &[u8]) -> Option<RideData> {
     let (command, payload) = vesc_protocol::app_data::parse_app_data_command::<
         FloatOutBoyAppDataCommand,
     >(bytes, FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)?;
-    (command == FloatOutBoyAppDataCommand::ChargingState && handle_command(&mut payloads, payload))
-        .then_some(payloads)
+    if command != FloatOutBoyAppDataCommand::ChargingState {
+        return None;
+    }
+    let command = ChargingStateCommand::decode(payload)?;
+    handle_command(&mut payloads, command).then_some(payloads)
 }
 
 #[test]
@@ -160,7 +163,8 @@ fn charging_packet_is_ignored_while_running() {
 
     let before_voltage = payloads.charging_voltage();
     let before_current = payloads.charging_current();
-    assert!(!handle_command(&mut payloads, payload));
+    let command = ChargingStateCommand::decode(payload).expect("valid charging command");
+    assert!(!handle_command(&mut payloads, command));
     assert_eq!(
         payloads.ride_state().charging(),
         FloatOutBoyChargingState::NotCharging

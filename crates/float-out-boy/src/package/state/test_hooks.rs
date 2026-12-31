@@ -96,8 +96,9 @@ impl FloatOutBoyShared {
             recorder_queue,
             runtime_flags,
             lcm_sync,
-            recorder_capable: vescpkg_rs::AtomicFlag::new(true),
-            recorder_active: vescpkg_rs::AtomicFlag::new(false),
+            recorder_status: vescpkg_rs::AtomicPacked::new(
+                super::data_recorder::RecorderStatus::Idle,
+            ),
         };
         let tokens = FloatOutBoyStartTokens {
             main_seed: MainWorkerSeed {
@@ -230,9 +231,9 @@ impl FloatOutBoyPackageState {
             balance_current: self.all_data_payloads.balance_current(),
             balance_pitch: self.all_data_payloads.balance_pitch(),
             pitch: self.all_data_payloads.pitch(),
-            imu_elapsed: self.imu_elapsed,
-            imu_frequency: self.imu_frequency,
-            latency_excess_ms: self.latency_excess_ms,
+            imu_elapsed: self.test_imu.imu_frequency.elapsed(),
+            imu_frequency: self.test_imu.imu_frequency.frequency(),
+            latency_excess_ms: self.test_imu.latency_tracker.excess_ms(),
         }
     }
 
@@ -336,9 +337,10 @@ impl FloatOutBoyPackageState {
     }
 
     pub(crate) fn set_balance_filter_for_test(&mut self, balance_filter: BalanceFilter) {
-        self.imu_events.filter_init_orientation = balance_filter.orientation();
-        self.imu_events.filter_init_epoch = self.imu_events.filter_init_epoch.wrapping_add(1);
-        self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+        self.update_imu_events(|events| {
+            events.filter_init_orientation = balance_filter.orientation();
+            events.filter_init_epoch = events.filter_init_epoch.wrapping_add(1);
+        });
         self.all_data_payloads.balance_pitch = balance_filter.pitch();
         self.test_imu.balance_filter = balance_filter;
     }
@@ -402,7 +404,7 @@ impl FloatOutBoyPackageState {
             });
             self.refresh_motor_config_runtime_state(telemetry, settings);
         }
-        let (restore_kind, foc_audio, _) = self.refresh_main_loop_runtime_state_elapsed(
+        let effects = self.refresh_main_loop_runtime_state_elapsed(
             &MainSample {
                 telemetry: motor_runtime::snapshot_motor_runtime(telemetry),
                 footpads: (footpad_adc1, footpad_adc2),
@@ -412,12 +414,12 @@ impl FloatOutBoyPackageState {
             motor,
             system_time_ticks,
         );
-        if let Some(command) = foc_audio {
+        if let Some(command) = effects.audio {
             vescpkg_rs::test_support::with_firmware_effects(|effects| {
                 command.apply(effects.firmware().audio());
             });
         }
-        restore_kind
+        effects.restore
     }
 
     pub(in crate::package) fn refresh_motor_runtime_state(
@@ -461,6 +463,7 @@ impl FloatOutBoyPackageState {
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         )
         .0
+        .is_some()
     }
 
     // Test-only 1-line forwarders retained for unowned test files.

@@ -9,12 +9,14 @@ const DEFERRED_CONFIG_PERSISTENCE_DELAY: TickDuration = TickDuration::saturating
 const PARKED_BRAKE_COOLDOWN: TickDuration = TickDuration::saturating_from_millis(1_100);
 const PARKED_MAX_ABS_ERPM: f32 = 100.0;
 
-/// Zero-sized compile-time proof that Float Out Boy satisfied the Refloat
-/// parked-idle safety gate before writing STM32 flash/EEPROM or backup data.
-pub(in crate::package) struct ParkedFlashProof(());
+/// Zero-sized proof that a config write passed the config persistence gate.
+pub(in crate::package) struct ParkedConfigProof(());
+
+/// Zero-sized proof that an odometer backup write passed its stricter gate.
+pub(in crate::package) struct ParkedBackupProof(());
 
 #[cfg(test)]
-impl ParkedFlashProof {
+impl ParkedConfigProof {
     pub(in crate::package) const fn for_test() -> Self {
         Self(())
     }
@@ -29,12 +31,28 @@ pub(in crate::package) enum RestoreKind {
     Lock(bool),
 }
 
-/// Outcome of validating and staging a `Handtest` or `Flywheel` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum ModeCommandOutcome {
-    InvalidPayload,
-    Applied,
-    Restore(RestoreKind),
+enum NonLockRestoreKind {
+    Settings,
+    Handtest,
+    Flywheel,
+}
+
+impl From<NonLockRestoreKind> for RestoreKind {
+    fn from(kind: NonLockRestoreKind) -> Self {
+        match kind {
+            NonLockRestoreKind::Settings => Self::Settings,
+            NonLockRestoreKind::Handtest => Self::Handtest,
+            NonLockRestoreKind::Flywheel => Self::Flywheel,
+        }
+    }
+}
+
+/// Whether a persistence operation consumed a flash-write opportunity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum ConfigPersistenceOutcome {
+    Idle,
+    Attempted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +69,7 @@ enum SaveState {
 pub(super) struct ParkedConfigPersistence {
     save: [u8; FLOAT_OUT_BOY_CONFIG_LEN],
     state: SaveState,
-    restore: Option<RestoreKind>,
+    restore: Option<NonLockRestoreKind>,
     lock: Option<bool>,
 }
 
@@ -85,7 +103,9 @@ impl ParkedConfigPersistence {
     pub(super) fn queue_restore(&mut self, kind: RestoreKind) {
         match kind {
             RestoreKind::Lock(disabled) => self.lock = Some(disabled),
-            other => self.restore = Some(other),
+            RestoreKind::Settings => self.restore = Some(NonLockRestoreKind::Settings),
+            RestoreKind::Handtest => self.restore = Some(NonLockRestoreKind::Handtest),
+            RestoreKind::Flywheel => self.restore = Some(NonLockRestoreKind::Flywheel),
         }
     }
 
@@ -95,7 +115,7 @@ impl ParkedConfigPersistence {
         self.lock
             .take()
             .map(RestoreKind::Lock)
-            .or_else(|| self.restore.take())
+            .or_else(|| self.restore.take().map(RestoreKind::from))
     }
 
     pub(super) fn save_ready(&self) -> bool {
@@ -188,7 +208,7 @@ pub(in crate::package) use super::config_tests::load_persisted_config;
 pub(in crate::package) fn store_persisted_config(
     effects: &FirmwareEffects,
     config: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
-    _proof: ParkedFlashProof,
+    _proof: ParkedConfigProof,
 ) -> bool {
     let stored = effects
         .eeprom()
@@ -207,7 +227,7 @@ pub(in crate::package) fn store_persisted_config(
 
 pub(in crate::package) fn store_backup_when_parked(
     effects: &FirmwareEffects,
-    _proof: ParkedFlashProof,
+    _proof: ParkedBackupProof,
 ) -> Result<(), vescpkg_rs::InputError> {
     effects.inputs().store_backup()
 }
@@ -345,18 +365,18 @@ impl FloatOutBoyPackageState {
         &self,
         now: SystemInstant,
         should_terminate: bool,
-    ) -> Option<ParkedFlashProof> {
+    ) -> Option<ParkedConfigProof> {
         self.is_parked_for_flash(true, now, should_terminate)
-            .then_some(ParkedFlashProof(()))
+            .then_some(ParkedConfigProof(()))
     }
 
     pub(in crate::package) fn prove_parked_for_backup(
         &self,
         now: SystemInstant,
         should_terminate: bool,
-    ) -> Option<ParkedFlashProof> {
+    ) -> Option<ParkedBackupProof> {
         self.is_parked_for_flash(false, now, should_terminate)
-            .then_some(ParkedFlashProof(()))
+            .then_some(ParkedBackupProof(()))
     }
 
     #[cfg(test)]
@@ -400,12 +420,12 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         migrate_imu: bool,
         should_terminate: bool,
-    ) -> bool {
+    ) -> ConfigPersistenceOutcome {
         if !self.parked_persistence.save_ready() {
-            return false;
+            return ConfigPersistenceOutcome::Idle;
         }
         let Some(proof) = self.prove_parked_for_config(now, should_terminate) else {
-            return false;
+            return ConfigPersistenceOutcome::Idle;
         };
         self.write_queued_config(io, proof, now, migrate_imu)
     }
@@ -413,19 +433,19 @@ impl FloatOutBoyPackageState {
     fn write_queued_config(
         &mut self,
         io: &FirmwareEffects,
-        proof: ParkedFlashProof,
+        proof: ParkedConfigProof,
         now: SystemInstant,
         migrate_imu: bool,
-    ) -> bool {
+    ) -> ConfigPersistenceOutcome {
         let Some(image) = self.parked_persistence.take_ready_save() else {
-            return false;
+            return ConfigPersistenceOutcome::Idle;
         };
         let stored = store_persisted_config(io, image, proof);
         if migrate_imu {
             migrate_legacy_firmware_imu_settings(io);
         }
         self.finish_parked_config_persistence(stored, now);
-        true
+        ConfigPersistenceOutcome::Attempted
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -478,23 +498,23 @@ impl FloatOutBoyPackageState {
         kind: RestoreKind,
         now: SystemInstant,
         should_terminate: bool,
-    ) -> bool {
+    ) -> ConfigPersistenceOutcome {
         let lock_proof = match kind {
             RestoreKind::Settings | RestoreKind::Flywheel if self.is_running() => {
                 self.parked_persistence.queue_restore(kind);
-                return false;
+                return ConfigPersistenceOutcome::Idle;
             }
             RestoreKind::Lock(_) => {
                 let Some(proof) = self.prove_parked_for_config(now, should_terminate) else {
                     self.parked_persistence.queue_restore(kind);
-                    return false;
+                    return ConfigPersistenceOutcome::Idle;
                 };
                 Some(proof)
             }
             RestoreKind::Settings | RestoreKind::Flywheel | RestoreKind::Handtest => None,
         };
         if !self.load_and_apply_config_restore(io, kind, now) {
-            return false;
+            return ConfigPersistenceOutcome::Idle;
         }
         if let Some(proof) = lock_proof {
             self.request_active_config_persistence();
@@ -502,7 +522,7 @@ impl FloatOutBoyPackageState {
             self.alert_after_configure();
             attempted
         } else {
-            false
+            ConfigPersistenceOutcome::Idle
         }
     }
 
@@ -511,22 +531,24 @@ impl FloatOutBoyPackageState {
     /// Keeping EEPROM flushing out of this frame prevents `drain_pending_config_mailbox`'s
     /// decode buffers from overlapping with `store_persisted_config` on `Main`'s stack.
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_pending_custom_config(
+    pub(super) fn apply_pending_custom_config(
         &mut self,
         candidate: &mut FloatOutBoyConfig,
         bms: crate::config::BmsConfig,
         now: SystemInstant,
     ) -> bool {
         let ride = self.all_data_payloads.ride_state();
-        if ride.mode() != FloatOutBoyMode::Normal {
-            return false;
-        }
+        let was_dirty = self.active_config_dirty;
         sanitize_custom_config_candidate(candidate, ride.run_state());
+        let changed = *candidate != self.config;
         self.apply_settings(candidate, bms);
+        if !changed {
+            self.active_config_dirty = was_dirty;
+        }
         self.idle_ticks = now;
         self.request_active_config_persistence();
         self.alert_after_configure();
-        true
+        changed
     }
 
     #[cfg(test)]

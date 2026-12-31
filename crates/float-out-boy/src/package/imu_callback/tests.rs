@@ -1,6 +1,6 @@
 use super::{
-    FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, MainToImuConfigPayload,
-    MainToImuControl, MainToImuEventsPayload, MainToImuFast,
+    FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, ImuTone, ImuToneCommand,
+    MainToImuConfigPayload, MainToImuControl, MainToImuEventsPayload, MainToImuFast,
 };
 use crate::balance::{BalanceFilter, LoopState};
 use crate::config::FloatOutBoyConfigImage;
@@ -58,6 +58,38 @@ impl FloatOutBoyImuRead {
     pub(in crate::package) fn into_core_for_test(self) -> ImuCore {
         self.core
     }
+}
+
+#[test]
+fn tone_commands_interpret_only_the_payload_for_their_variant() {
+    assert_eq!(ImuToneCommand::default().interpret(), ImuTone::None);
+    let frequency = Frequency::from_hertz(440.0);
+    let intensity = MotorCurrent::new(Current::from_amps(2.0));
+    assert_eq!(ImuToneCommand::stop().interpret(), ImuTone::Stop);
+    assert_eq!(
+        ImuToneCommand::play_tone(frequency, intensity).interpret(),
+        ImuTone::Continuous {
+            frequency,
+            intensity
+        }
+    );
+    let click = WireByte::new(37);
+    assert_eq!(
+        ImuToneCommand::play_click(click).interpret(),
+        ImuTone::Click { current: click }
+    );
+}
+
+#[test]
+fn balance_reset_epoch_clears_the_imu_owned_move_integrator() {
+    let mut core = ImuCore::new();
+    core.move_integral = MotorTorque::from_newton_meters(4.0);
+    let mut control = MainToImuControl::default();
+    control.events.balance_reset_epoch = 1;
+
+    core.apply_control(&control);
+
+    assert_eq!(core.move_integral, MotorTorque::ZERO);
 }
 
 #[test]

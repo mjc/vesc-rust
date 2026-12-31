@@ -268,7 +268,7 @@ const FULL_RES_RUNTIME_RULES: [FullResRule; FULL_RES_RUNTIME_TUNE_FIELD_COUNT] =
     i16(178, 1_000, 5_000),
 ];
 
-fn edit_runtime_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) {
+fn edit_runtime_tune(config: &mut FloatOutBoyConfig, payload: &[u8], full_res: Option<&[u8]>) {
     if let Some(head) = payload.first_chunk::<12>() {
         config.apply_scaled(head, &PRIMARY_RUNTIME_SPECS);
         config.set_booster(head[2], head[3], false);
@@ -314,14 +314,21 @@ fn edit_runtime_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) {
             }
         }
     }
-    edit_full_res_runtime_tune(config, payload);
+    if let Some(full_res) = full_res {
+        edit_full_res_runtime_tune_bytes(config, full_res);
+    }
 }
 
+#[cfg(test)]
 fn edit_full_res_runtime_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) {
     let Some(full_res) = payload.get(FULL_RES_RUNTIME_TUNE_OFFSET..FULL_RES_RUNTIME_TUNE_LEN)
     else {
         return;
     };
+    edit_full_res_runtime_tune_bytes(config, full_res);
+}
+
+fn edit_full_res_runtime_tune_bytes(config: &mut FloatOutBoyConfig, full_res: &[u8]) {
     for (&rule, &raw) in FULL_RES_RUNTIME_RULES
         .iter()
         .zip(full_res.as_chunks::<2>().0)
@@ -392,27 +399,53 @@ fn edit_input_tune(config: &mut FloatOutBoyConfig, optional_input: &[u8]) {
     }
 }
 
-fn edit_booster_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) -> bool {
-    let &[angles, current, brake_angles, brake_current] = payload else {
-        return false;
-    };
+fn edit_booster_tune(
+    config: &mut FloatOutBoyConfig,
+    [angles, current, brake_angles, brake_current]: [u8; 4],
+) {
     config.set_booster(angles, current, false);
     config.set_booster(brake_angles, brake_current, true);
-    true
 }
 
-fn runtime_tune_zeroes_kp(payload: &[u8]) -> bool {
-    if let Some(full_res) = payload.get(FULL_RES_RUNTIME_TUNE_OFFSET..FULL_RES_RUNTIME_TUNE_LEN)
-        && let Some(&[kp, kp2]) = full_res.as_chunks::<2>().0.first_chunk::<2>()
-    {
-        return i16::from_be_bytes(kp) <= 0 || i16::from_be_bytes(kp2) <= 0;
+#[derive(Clone, Copy)]
+struct RuntimeTune<'a> {
+    payload: &'a [u8],
+    full_res: Option<&'a [u8]>,
+}
+
+impl<'a> RuntimeTune<'a> {
+    fn new(payload: &'a [u8]) -> Self {
+        let full_res = payload.get(FULL_RES_RUNTIME_TUNE_OFFSET..FULL_RES_RUNTIME_TUNE_LEN);
+        Self { payload, full_res }
     }
-    payload
-        .first_chunk::<12>()
-        .is_some_and(|chunk| chunk[0] >> 4 == 0)
+
+    fn zeroes_kp(self) -> bool {
+        if let Some(full_res) = self.full_res
+            && let Some(&[kp, kp2]) = full_res.as_chunks::<2>().0.first_chunk::<2>()
+        {
+            return i16::from_be_bytes(kp) <= 0 || i16::from_be_bytes(kp2) <= 0;
+        }
+        self.payload
+            .first_chunk::<12>()
+            .is_some_and(|chunk| chunk[0] >> 4 == 0)
+    }
+
+    fn apply(self, config: &mut FloatOutBoyConfig) {
+        edit_runtime_tune(config, self.payload, self.full_res);
+    }
 }
 
 impl FloatOutBoyPackageState {
+    pub(in crate::package) fn apply_booster_tune(&mut self, payload: [u8; 4]) {
+        if self.all_data_payloads.ride_state().mode() != FloatOutBoyMode::Normal {
+            return;
+        }
+        edit_booster_tune(&mut self.config, payload);
+        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+        self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
+        self.active_config_dirty = true;
+    }
+
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn apply_tune_config(
         &mut self,
@@ -424,13 +457,14 @@ impl FloatOutBoyPackageState {
             return false;
         }
         let running = self.is_running();
-        let immediate = match command {
+        match command {
             TuneCommand::Tilt => {
                 if !edit_tilt_tune(&mut self.config, payload) {
                     return false;
                 }
                 self.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
-                true
+                self.active_config_dirty = true;
+                return true;
             }
             TuneCommand::Other => {
                 if !edit_other_tune(&mut self.config, payload) {
@@ -438,41 +472,25 @@ impl FloatOutBoyPackageState {
                 }
                 self.beeper.set_enabled(self.config.beeper_enabled());
                 self.idle_ticks = now;
-                true
+                self.active_config_dirty = true;
+                return true;
             }
-            TuneCommand::Booster => {
-                if !edit_booster_tune(&mut self.config, payload) {
-                    return false;
-                }
-                self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
-                self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
-                true
-            }
-            TuneCommand::Defaults | TuneCommand::Runtime => false,
-        };
-        if immediate {
-            self.active_config_dirty = true;
-            return true;
-        }
-        let brake_tune = match command {
             TuneCommand::Defaults => {
                 if running {
                     return false;
                 }
                 self.config.reset_tune_defaults_in_place();
-                true
             }
             TuneCommand::Runtime => {
-                if running && runtime_tune_zeroes_kp(payload) {
+                let runtime_tune = RuntimeTune::new(payload);
+                if running && runtime_tune.zeroes_kp() {
                     return false;
                 }
-                edit_runtime_tune(&mut self.config, payload);
-                payload.get(16).is_some()
+                runtime_tune.apply(&mut self.config);
+                if payload.get(16).is_some() {
+                    self.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
+                }
             }
-            TuneCommand::Tilt | TuneCommand::Other | TuneCommand::Booster => false,
-        };
-        if command == TuneCommand::Runtime && brake_tune {
-            self.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
         }
         // Runtime packets can change modifier filter speeds and time constants.
         self.reconfigure_active_config();

@@ -1,4 +1,3 @@
-use super::{MainBytesCmd, MainCommand};
 use crate::package::FloatOutBoyPackageState;
 use crate::package::custom_config::{pack_rt_tune_full, rt_tune_payload};
 use crate::package::test_support::{
@@ -30,25 +29,6 @@ fn last_log(firmware: &FirmwareTest) -> Vec<u8> {
     let mut bytes = [0; 128];
     let len = firmware.copy_last_log(&mut bytes);
     bytes[..len].to_vec()
-}
-
-#[test]
-fn main_commands_keep_only_the_inline_payload_prefix() {
-    let long: Vec<u8> = (1_u8..=20).collect();
-    assert!(matches!(
-        MainCommand::bytes(MainBytesCmd::Flywheel, &long),
-        MainCommand::Bytes {
-            kind: MainBytesCmd::Flywheel,
-            payload,
-        } if payload.as_slice() == &long[..super::MAIN_BYTES_CMD_MAX_LEN]
-    ));
-    assert!(matches!(
-        MainCommand::bytes(MainBytesCmd::TuneTilt, &[9, 8]),
-        MainCommand::Bytes {
-            kind: MainBytesCmd::TuneTilt,
-            payload,
-        } if payload.as_slice() == [9, 8]
-    ));
 }
 
 #[test]
@@ -328,10 +308,7 @@ fn assert_real_lock_context(firmware: &FirmwareTest) {
 fn assert_real_handtest_restore_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
-    assert_eq!(
-        state.prepare_handtest_command(&[1]),
-        super::super::state::ModeCommandOutcome::Applied
-    );
+    assert_eq!(state.prepare_handtest_command(true), None);
 
     let _ = dispatch(
         &mut state,
@@ -353,8 +330,11 @@ fn assert_real_flywheel_restore_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
     assert_eq!(
-        state.prepare_flywheel_command(&[0x81, 90, 50, 30, 20, 1]),
-        super::super::state::ModeCommandOutcome::Applied
+        state.prepare_flywheel_request_at(
+            super::FloatOutBoyFlywheelRequest::from_payload(&[0x81, 90, 50, 30, 20, 1]).unwrap(),
+            None
+        ),
+        None
     );
 
     let _ = dispatch(

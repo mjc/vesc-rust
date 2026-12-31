@@ -40,7 +40,7 @@ impl FloatOutBoyShared {
     }
 
     pub(in crate::package) fn data_recorder_capable(&self) -> bool {
-        self.recorder_capable.is_set()
+        self.recorder_status.load() != super::data_recorder::RecorderStatus::Unavailable
     }
 }
 
@@ -97,15 +97,7 @@ fn sample(shared: &FloatOutBoyShared, timestamp: SystemInstant) {
     let mut lock = NoSlowIo::new_for_test();
     let (ride, frame) = shared.with_state(|state| {
         let ride = state.ride_telemetry_snapshot();
-        let frame = super::data_recorder::RecorderSampleFrame {
-            timestamp,
-            balance_current: state.all_data_payloads.balance_current(),
-            balance_pitch: state.all_data_payloads.balance_pitch(),
-            pitch: state.all_data_payloads.pitch(),
-            imu_elapsed: state.imu_elapsed,
-            imu_frequency: state.imu_frequency,
-            latency_excess_ms: state.latency_excess_ms,
-        };
+        let frame = state.recorder_sample_frame_for_test(timestamp);
         (ride, frame)
     });
     shared.sample_data_recorder(timestamp, &ride, frame, &mut lock);
@@ -493,7 +485,6 @@ fn refloat_recording_advertises_and_delivers_latency_at_every_page_offset() {
                 vescpkg_rs::HighResInstant::from_ticks(initial),
                 dt,
             );
-            state.latency_excess_ms = state.test_imu.latency_tracker.excess_ms();
         });
     }
     for tick in 1..=24 {
@@ -504,7 +495,6 @@ fn refloat_recording_advertises_and_delivers_latency_at_every_page_offset() {
                 vescpkg_rs::HighResInstant::from_ticks(stamp),
                 dt,
             );
-            state.latency_excess_ms = state.test_imu.latency_tracker.excess_ms();
         });
         sample(&shared, SystemInstant::from_ticks(tick));
     }
@@ -591,7 +581,10 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         &mut lock,
     );
     assert!(shared.recorder_queue.is_empty());
-    assert!(!shared.recorder_active.is_set());
+    assert_ne!(
+        shared.recorder_status.load(),
+        super::data_recorder::RecorderStatus::Recording
+    );
 
     // Start recording via AppData command -> recorder_active flips on.
     let mut effects = FirmwareEffects::new_for_test();
@@ -618,7 +611,10 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         &mut reply,
         &start_pkt,
     ));
-    assert!(shared.recorder_active.is_set());
+    assert_eq!(
+        shared.recorder_status.load(),
+        super::RecorderStatus::Recording
+    );
 
     // Now IMU pushes lock-free frames without touching data_recorder mutex.
     firmware.set_clock_ticks(20);

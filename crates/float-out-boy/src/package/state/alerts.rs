@@ -11,10 +11,9 @@ const FAULT_NAME_MAX_BYTES: usize = 50;
 const FAULT_NAME_PREFIX_BYTES: usize = 11;
 
 impl FloatOutBoyPackageState {
-    pub(in crate::package) fn handle_alerts_control(&mut self, payload: &[u8]) {
-        if payload.first() == Some(&1) {
-            self.alert_tracker.clear_fatal();
-        }
+    pub(in crate::package) fn clear_fatal_alert(&mut self) {
+        self.alert_tracker.clear_fatal();
+        self.alerts_dirty = true;
     }
 }
 
@@ -29,25 +28,39 @@ pub(in crate::package) fn encode_alerts_list<const N: usize>(
         _ => SystemInstant::from_ticks(0),
     };
     let mut response = BeWriter::new(buf);
-    let _ = response.write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID);
-    let _ = response.write_u8(FloatOutBoyAppDataCommand::AlertsList.id());
-    let _ = response.write_u32(history.active_alert_mask());
-    let _ = response.write_u32(0);
+    if response
+        .write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)
+        .is_err()
+        || response
+            .write_u8(FloatOutBoyAppDataCommand::AlertsList.id())
+            .is_err()
+        || response.write_u32(history.active_alert_mask()).is_err()
+        || response.write_u32(0).is_err()
+    {
+        return response.written();
+    }
     let fault = history.firmware_fault_code();
-    let _ = response.write_u8(fault.wire_code());
-    push_fault_name(&mut response, telemetry, fault);
+    if response.write_u8(fault.wire_code()).is_err()
+        || !push_fault_name(&mut response, telemetry, fault)
+    {
+        return response.written();
+    }
     let count_index = response.written();
     let _ = response.write_u8(0);
     let mut count = 0_u8;
     let mut append_record = |record: vescpkg_rs::FirmwareFaultRecord| {
-        if response.remaining() < 58 {
+        const RECORD_WIRE_BOUND: usize = 7 + 1 + FAULT_NAME_MAX_BYTES;
+        if response.remaining() < RECORD_WIRE_BOUND {
             return false;
         }
-        let _ = response.write_u32(record.timestamp.as_ticks());
-        let _ = response.write_u8(record.id);
-        let _ = response.write_u8(u8::from(record.active));
-        let _ = response.write_u8(record.code.wire_code());
-        push_fault_name(&mut response, telemetry, record.code);
+        if response.write_u32(record.timestamp.as_ticks()).is_err()
+            || response.write_u8(record.id).is_err()
+            || response.write_u8(u8::from(record.active)).is_err()
+            || response.write_u8(record.code.wire_code()).is_err()
+            || !push_fault_name(&mut response, telemetry, record.code)
+        {
+            return false;
+        }
         count = count.saturating_add(1);
         true
     };
@@ -74,9 +87,9 @@ fn push_fault_name(
     packet: &mut BeWriter<'_>,
     telemetry: FirmwareMotorTelemetry,
     code: FirmwareFaultWireCode,
-) {
+) -> bool {
     if code.wire_code() == 0 {
-        return;
+        return true;
     }
 
     let name = bounded_fault_name(
@@ -85,8 +98,10 @@ fn push_fault_name(
             .unwrap_or_default()
             .as_bytes(),
     );
-    let _ = packet.write_u8(u8::try_from(name.len()).unwrap_or(u8::MAX));
-    let _ = packet.write_bytes(name);
+    packet
+        .write_u8(u8::try_from(name.len()).unwrap_or(u8::MAX))
+        .is_ok()
+        && packet.write_bytes(name).is_ok()
 }
 
 fn bounded_fault_name(name: &[u8]) -> &[u8] {

@@ -1,5 +1,3 @@
-use core::num::NonZeroU32;
-
 use super::FloatOutBoyPackageState;
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState, FloatOutBoySetpointAdjustment};
 use vescpkg_rs::{AudioChannel, Frequency, Ratio, SystemInstant, Voltage};
@@ -9,6 +7,22 @@ use vescpkg_rs::{
 };
 
 const TONE_LENGTH_TICKS: u32 = 1_000;
+const DUTY_SPEED_BEATS: core::num::NonZeroU32 = match core::num::NonZeroU32::new(2) {
+    Some(beats) => beats,
+    None => panic!("haptic beat count must be nonzero"),
+};
+const ERROR_TEMPERATURE_BEATS: core::num::NonZeroU32 = match core::num::NonZeroU32::new(6) {
+    Some(beats) => beats,
+    None => panic!("haptic beat count must be nonzero"),
+};
+const ERROR_VOLTAGE_BEATS: core::num::NonZeroU32 = match core::num::NonZeroU32::new(8) {
+    Some(beats) => beats,
+    None => panic!("haptic beat count must be nonzero"),
+};
+const ERROR_FATAL_BEATS: core::num::NonZeroU32 = match core::num::NonZeroU32::new(10) {
+    Some(beats) => beats,
+    None => panic!("haptic beat count must be nonzero"),
+};
 const TONE_LENGTH: HapticBeatDuration = match HapticBeatDuration::from_ticks(TONE_LENGTH_TICKS) {
     Some(duration) => duration,
     None => panic!("VESC haptic tone length must be nonzero"),
@@ -24,54 +38,20 @@ pub(super) enum HapticFeedbackType {
 }
 
 impl HapticFeedbackType {
-    const fn beats(self) -> u32 {
-        match self {
-            Self::DutySpeed => 2,
-            Self::DutyContinuous => 0,
-            Self::ErrorTemperature => 6,
-            Self::ErrorVoltage => 8,
-            Self::ErrorFatal => 10,
-        }
-    }
-
     const fn pattern(self) -> HapticPulsePattern {
-        match NonZeroU32::new(self.beats()) {
-            Some(beats) => HapticPulsePattern::repeating(TONE_LENGTH, beats),
-            None => HapticPulsePattern::Continuous,
+        match self {
+            Self::DutySpeed => HapticPulsePattern::repeating(TONE_LENGTH, DUTY_SPEED_BEATS),
+            Self::DutyContinuous => HapticPulsePattern::Continuous,
+            Self::ErrorTemperature => {
+                HapticPulsePattern::repeating(TONE_LENGTH, ERROR_TEMPERATURE_BEATS)
+            }
+            Self::ErrorVoltage => HapticPulsePattern::repeating(TONE_LENGTH, ERROR_VOLTAGE_BEATS),
+            Self::ErrorFatal => HapticPulsePattern::repeating(TONE_LENGTH, ERROR_FATAL_BEATS),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HapticFeedbackState {
-    player: HapticPulsePlayer<HapticFeedbackType>,
-}
-
-impl Default for HapticFeedbackState {
-    fn default() -> Self {
-        Self {
-            player: HapticPulsePlayer::new(),
-        }
-    }
-}
-
-impl HapticFeedbackState {
-    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
-        vescpkg_rs::init_zeroed_in_place!(HapticFeedbackState {
-            zeroed {},
-            player: HapticPulsePlayer::new(),
-        })
-    }
-
-    pub(super) fn update(
-        &mut self,
-        requested: Option<HapticFeedbackType>,
-        now: SystemInstant,
-        pattern_for: impl FnOnce(HapticFeedbackType) -> HapticPulsePattern,
-    ) -> HapticPlayback<HapticFeedbackType> {
-        self.player.update(requested, now, pattern_for)
-    }
-}
+pub(super) type HapticFeedbackState = HapticPulsePlayer<HapticFeedbackType>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) struct HapticAudioCommand {

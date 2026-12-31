@@ -207,7 +207,7 @@ pub(in crate::package) fn info(
         .gnss()
         .snapshot()
         .is_ok_and(|sample| sample.sample_time() != vescpkg_rs::SampleTime::Unavailable);
-    let recorder = shared.recorder_capable.is_set();
+    let recorder = shared.recorder_status.load() != super::RecorderStatus::Unavailable;
     let flags = shared.runtime_flags();
     let (mode, internal) = (flags.hardware_led_mode_id(), flags.internal_leds_capable());
     reply

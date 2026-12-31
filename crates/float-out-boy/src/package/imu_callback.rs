@@ -56,6 +56,20 @@ pub(in crate::package) struct ImuToneCommand {
     pub(in crate::package) click_current: WireByte,
 }
 
+/// Interpreted tone request used after reading the flat seqlock payload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::package) enum ImuTone {
+    None,
+    Stop,
+    Continuous {
+        frequency: Frequency,
+        intensity: MotorCurrent,
+    },
+    Click {
+        current: WireByte,
+    },
+}
+
 impl ImuToneCommand {
     const ZERO: Self = Self {
         kind: ImuToneKind::None,
@@ -88,6 +102,34 @@ impl ImuToneCommand {
             kind: ImuToneKind::PlayClick,
             click_current: current,
             ..Self::ZERO
+        }
+    }
+
+    pub(in crate::package) const fn interpret(self) -> ImuTone {
+        match self.kind {
+            ImuToneKind::None => ImuTone::None,
+            ImuToneKind::Stop => ImuTone::Stop,
+            ImuToneKind::PlayTone => ImuTone::Continuous {
+                frequency: self.frequency,
+                intensity: self.intensity,
+            },
+            ImuToneKind::PlayClick => ImuTone::Click {
+                current: self.click_current,
+            },
+        }
+    }
+}
+
+impl ImuTone {
+    pub(in crate::package) fn apply(self, motor_control: &mut MotorControl, frequency: SampleRate) {
+        match self {
+            Self::None => {}
+            Self::Stop => motor_control.stop_tone(),
+            Self::Continuous {
+                frequency: tone_frequency,
+                intensity,
+            } => motor_control.play_tone(tone_frequency, intensity, frequency),
+            Self::Click { current } => motor_control.play_click(current, frequency),
         }
     }
 }
@@ -441,19 +483,10 @@ impl ImuCore {
 
         if events.tone_seq != self.last_tone_seq {
             self.last_tone_seq = events.tone_seq;
-            match events.tone_cmd.kind {
-                ImuToneKind::None => {}
-                ImuToneKind::Stop => self.motor_control.stop_tone(),
-                ImuToneKind::PlayTone => self.motor_control.play_tone(
-                    events.tone_cmd.frequency,
-                    events.tone_cmd.intensity,
-                    self.imu_frequency.filter_frequency(),
-                ),
-                ImuToneKind::PlayClick => self.motor_control.play_click(
-                    events.tone_cmd.click_current,
-                    self.imu_frequency.filter_frequency(),
-                ),
-            }
+            events.tone_cmd.interpret().apply(
+                &mut self.motor_control,
+                self.imu_frequency.filter_frequency(),
+            );
         }
     }
 
@@ -696,7 +729,7 @@ impl FloatOutBoyImuRead {
         shared
             .imu_to_main
             .write_ref(&mut self.imu_tx, &self.telemetry_buf);
-        if shared.recorder_active.is_set() {
+        if shared.recorder_status.load() == super::state::RecorderStatus::Recording {
             let _ = shared.recorder_queue.push(
                 &mut self.recorder_tx,
                 RecorderSampleFrame::from_imu(now, &self.telemetry_buf),

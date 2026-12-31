@@ -1,33 +1,26 @@
-use super::{FloatOutBoyPackageState, ModeCommandOutcome, RestoreKind};
+use super::{FloatOutBoyPackageState, RestoreKind};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 
 impl FloatOutBoyPackageState {
-    pub(in crate::package) fn prepare_handtest_command(
-        &mut self,
-        payload: &[u8],
-    ) -> ModeCommandOutcome {
+    pub(in crate::package) fn prepare_handtest_command(&mut self, on: bool) -> Option<RestoreKind> {
         // QML sends `[101, COMMAND_HANDTEST, on]` from `ui.qml.in:764-768`;
         // Float Out Boy C dispatches it at `third_party/float-out-boy/src/main.c:2226-2228`
         // and applies READY/NORMAL/HANDTEST gates at `third_party/float-out-boy/src/main.c:1421-1430`.
-        let Some(&first) = payload.first() else {
-            return ModeCommandOutcome::InvalidPayload;
-        };
-        let on = first != 0;
         let ride = self.all_data_payloads.ride_state();
         if ride.run_state() != FloatOutBoyRunState::Ready
             || ride.mode() == FloatOutBoyMode::Flywheel
         {
-            return ModeCommandOutcome::Applied;
+            return None;
         }
         if on {
             self.set_ride_mode(FloatOutBoyMode::Handtest);
             self.config.apply_handtest_safety_overrides();
             self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
             self.active_config_dirty = true;
-            ModeCommandOutcome::Applied
+            None
         } else {
             self.set_ride_mode(FloatOutBoyMode::Normal);
-            ModeCommandOutcome::Restore(RestoreKind::Handtest)
+            Some(RestoreKind::Handtest)
         }
     }
 

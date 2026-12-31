@@ -132,7 +132,6 @@ pub(super) struct RemoteControlState {
     tilt_setpoint: FilteredSlew,
     ownership: RemoteInputOwnership,
     move_target: Option<Speed>,
-    move_integral: MotorTorque,
 }
 
 pub(in crate::package) fn request_ready_current(
@@ -165,7 +164,6 @@ impl RemoteControlState {
             zeroed {
                 input: vescpkg_rs::pin_init::zeroed(),
                 tilt_setpoint: vescpkg_rs::pin_init::zeroed(),
-                move_integral: vescpkg_rs::pin_init::zeroed(),
             },
             ownership: RemoteInputOwnership::default(),
             move_target: None,
@@ -179,7 +177,6 @@ impl RemoteControlState {
     pub(super) fn reset_runtime_vars(&mut self) {
         self.tilt_setpoint.reset();
         self.move_target = None;
-        self.move_integral = MotorTorque::ZERO;
         match self.ownership {
             RemoteInputOwnership::Unclaimed | RemoteInputOwnership::Command { .. } => {}
             RemoteInputOwnership::PhysicalMove { .. } => {
@@ -188,21 +185,16 @@ impl RemoteControlState {
         }
     }
 
-    pub(super) fn handle_command(
+    pub(super) fn apply_command(
         &mut self,
         now: SystemInstant,
         disengage_epoch: SystemInstant,
         maximum_move_speed: Speed,
-        payload: &[u8],
-    ) -> bool {
-        let Some(value) = payload
-            .first()
-            .copied()
-            .map(|byte| i8::from_ne_bytes([byte]))
-            .filter(|&value| value != i8::MIN)
-        else {
-            return !payload.is_empty();
-        };
+        value: i8,
+    ) {
+        if value == i8::MIN {
+            return;
+        }
         let input = SignedRatio::clamped(f32::from(value) / 127.0);
 
         self.input = input;
@@ -220,7 +212,6 @@ impl RemoteControlState {
             ));
         }
         self.ownership = RemoteInputOwnership::Command { epoch: now };
-        true
     }
 
     pub(super) fn refresh_physical_input(

@@ -104,7 +104,7 @@ impl InternalLedStepSnapshot {
 }
 
 /// Status and retry metadata published back after an unlocked LED step.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) struct InternalLedStepOutcome {
     pub(in crate::package) confirmation: Option<SystemInstant>,
     pub(in crate::package) retry_refresh: bool,
@@ -247,7 +247,6 @@ impl FloatOutBoyInternalLedOwner {
         }
     }
 
-    #[cfg(test)]
     pub(in crate::package) fn step_outcome(
         &self,
         confirmation: Option<SystemInstant>,
