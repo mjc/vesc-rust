@@ -2,10 +2,10 @@
 
 The main worker decides **whether to balance and what angle to target**.
 The IMU callback decides **how much current to request** from the latest target
-and sensor sample. The auxiliary worker owns the internal LED strip. State
-ownership is split across [`FloatOutBoyShared`](../crates/float-out-boy/src/package/state.rs)
-using single-owner `OwnerCell` slots and wait-free `Seqlock`, `ConfigMailbox`,
-`SpscQueue`, and atomic channels rather than a shared hot-path state mutex.
+and sensor sample. The auxiliary worker owns the internal LED strip.
+[Shared channels](../crates/float-out-boy/src/package/state/shared.rs) carry
+snapshots, ordered commands, and the latest motor settings. Only the recorder
+uses a firmware mutex.
 
 Open the [interactive diagrams](float-out-boy-architecture.html) in a local
 browser to follow a ride, inspect lock boundaries or find the files that own
@@ -75,11 +75,11 @@ see the results of several IMU callbacks without either side blocking the other.
 Only the cold data-recorder domain uses a `PackageMutex`, and the IMU callback
 never locks it — samples move through a bounded `SpscQueue` that main drains.
 
-- [Main](../crates/float-out-boy/src/package/threads.rs) exclusively owns
+- [Main](../crates/float-out-boy/src/package/threads/main_worker.rs) exclusively owns
   `FloatOutBoyPackageState` through `OwnerCell<FloatOutBoyPackageState, MainStateTag>`
   (including motor kinematics, ride-modifier history, config storage, and
-  odometer backup tracking). Each 500 Hz tick drains `pending_config`,
-  `bms_sample`, `aux_events`, `main_cmd_queue`, and `recorder_queue`, ingests
+  odometer backup tracking). Each 500 Hz tick [drains inputs](../crates/float-out-boy/src/package/threads/main_inputs.rs) from `pending_config`,
+  `bms_sample`, `aux_motor_config`, `aux_events`, and `main_cmd_queue`. Main ingests
   the latest `imu_to_main` seqlock snapshot, updates ride state, alerts,
   charging, and BMS faults, gates EEPROM config saves and `store_backup_data`
   on the parked-idle predicate, and publishes `main_to_imu*`, `ride_telemetry`,
@@ -91,11 +91,13 @@ never locks it — samples move through a bounded `SpscQueue` that main drains.
   reads, updates the balance filter, applies a 3-variant `MotorCommand`
   (`Disabled`, `IdleBrake`, `Drive`), publishes `imu_to_main`, and pushes
   recorder samples to `recorder_queue` when recording is active.
-- Aux exclusively owns `FloatOutBoyInternalLedOwner` through
+- [Aux](../crates/float-out-boy/src/package/threads/aux_worker.rs) exclusively owns `FloatOutBoyInternalLedOwner` through
   `OwnerCell<FloatOutBoyInternalLedOwner, AuxLedsTag>`, reads `main_to_aux` and
   `active_config` wait-free, renders LED frames, drives STM32 WS2812 DMA
-  without a global allocator, and sends motor-config and pin-status updates
-  back to main through `aux_events`.
+  without a global allocator, and sends IMU rate and LED status changes through
+  the eight-entry `aux_events` queue. Motor settings have one separate slot.
+  A new snapshot replaces an unread one. If Main is reading the slot, Aux
+  retries on its next pass.
   B6 stays reserved until the old driver closes. Odometer backup persistence
   lives on main alongside EEPROM config saves so flash writes are single-owner
   and parked-idle gated.
@@ -121,7 +123,7 @@ stateDiagram-v2
     Running --> Ready : Stop condition or IMU timeout
 ```
 
-[Main evaluates transitions](../crates/float-out-boy/src/package/state/imu_runtime.rs).
+[Main evaluates transitions](../crates/float-out-boy/src/package/state/ride_transition.rs).
 Startup and engagement reset control history and seed the board target from
 pitch. A disable flag takes effect outside Running. Normal, Handtest and
 Flywheel are modes. Inverted riding, wheelslip and target adjustment are
@@ -163,8 +165,8 @@ before engagement checks can pass. Ready can also accept a remote move.
 
 ```mermaid
 flowchart LR
-    full["Custom config"] -->|parse outside lock| candidate["Staged image"]
-    candidate -->|check ride mode under lock| active["Active settings in RAM"]
+    full["Custom config"] -->|parse once| candidate["Staged image"]
+    candidate -->|Main checks live mode| active["Active settings in RAM"]
     tune["Tune commands"] -->|edit fields| active
     active -->|refresh gains and booster settings| gains["Balance loop settings"]
     gains --> imu["Running IMU callback"]
@@ -181,36 +183,42 @@ last. [Defaults](../crates/float-out-boy/src/conf/default_config.dat) are
 embedded in the native image.
 
 The [custom configuration callback](../crates/float-out-boy/src/package/custom_config.rs)
-parses the image before taking the state lock. A malformed image never needs
-the lock. Under the lock, the callback rejects writes in Handtest or Flywheel
-and keeps the board enabled while running. It applies accepted settings in RAM
-and requests persistence. A [tune packet](../crates/float-out-boy/src/package/state/tuning.rs)
-changes active fields in place. Runtime tuning updates control filters without
-queuing a lighting update. Command 4 requests a save and command 5
-reloads stored settings.
+checks the wire image and mode before publishing it. A malformed update leaves
+the last valid pending image intact. Main checks its current mode again since
+the board can enter Handtest or Flywheel between publication and consumption.
+Only a normal-mode borrow can apply the image. Main preserves the running
+enablement rule, publishes the active image, then acknowledges the generation.
 
-The [persistence code](../crates/float-out-boy/src/package/state/config_storage.rs)
-keeps one requested image in shared state while the active writer owns its
-in-flight copy. It defers writes while Running. In Ready, more than a second
-must have passed since disengagement. Startup and Disabled allow immediate
-writes. A callback or main takes the pending image and a token, releases the
-lock for EEPROM I/O, then reports the result with the token so it cannot
-overwrite a newer request.
+A [tune packet](../crates/float-out-boy/src/package/state/tuning.rs) changes
+active fields in RAM. Runtime tuning uses the latest pending tune and keeps
+its order relative to queued edits. Command 4 requests a save and command 5
+requests a restore.
+
+[Main owns persistence](../crates/float-out-boy/src/package/state/config_storage.rs).
+A full configuration update or explicit save can queue an image while riding.
+Only Main can write it, and only after checking live conditions. Running
+always defers the write. Ready requires normal mode, low motor speed, a clear
+footpad when configured, no remote move or darkride, and elapsed disengagement
+and brake cooldowns. Disabled still requires the disengagement delay.
+Startup permits configuration writes but excludes odometer backups.
 
 ## Telemetry and recording
 
-The [dispatcher](../crates/float-out-boy/src/package/callbacks.rs) routes
+The [dispatcher](../crates/float-out-boy/src/package/app_data.rs) routes
 package ID 101. The [AppUI](../crates/float-out-boy/package/ui.qml) looks up
 field IDs with command 32 and requests realtime values with 31. Command 33
 lets a client select fields. A pitch-only request skips battery, temperature,
-trip, d-axis current and GNSS reads. The callback reads GNSS if requested
-and copies ride data under the lock. After releasing it, the callback reads
-the requested firmware values and encodes the reply. Command 10 also reads
+trip, d-axis current and GNSS reads. The [reply code](../crates/float-out-boy/src/package/app_data/replies.rs)
+reads the selected firmware values and merges Main’s snapshot with a published
+IMU sample. It updates current and booster torque only when the sample belongs
+to the same balance reset epoch. Command 10 also reads
 d-axis current when building its reply. The recorder uses the readings from
 control and never needs those extra firmware calls.
 
 The [recorder](../crates/float-out-boy/src/package/state/data_recorder.rs)
 uses a separate ring buffer. The SDK checks whether a sample is due before
 Float Out Boy encodes its fields. Command 41 controls recording and requests
-data. Commands 42 and 43 carry header and sample replies. See the
+data. Missing storage and malformed packets return before the recorder lock.
+Valid requests drain pending samples and prepare their replies under the same
+lock. Commands 42 and 43 carry header and sample replies. See the
 [app-data protocol](float-out-boy-protocol.md) for packet layouts.

@@ -4,7 +4,7 @@ This is the wire reference for clients talking to the Float Out Boy package.
 The implementation source of truth is
 [`FloatOutBoyAppDataCommand`](../crates/float-out-boy/src/protocol/app_data.rs)
 and the package dispatch in
-[`callbacks.rs`](../crates/float-out-boy/src/package/callbacks.rs).
+[`app_data.rs`](../crates/float-out-boy/src/package/app_data.rs).
 
 Every request begins with package ID `101`, followed by a command byte and its
 payload:
