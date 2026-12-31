@@ -323,8 +323,7 @@ fn callback_flags_disable_all_clears_active_bits_without_dropping_ownership() {
 }
 
 #[test]
-#[cfg(feature = "alloc")]
-fn ws2812_leases_are_per_channel_and_survive_callback_disable() {
+fn ws2812_leases_are_per_timer_and_survive_callback_disable() {
     let flags = CallbackFlags::new();
 
     assert!(flags.try_claim_ws2812(0b0001));

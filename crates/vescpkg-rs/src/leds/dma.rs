@@ -9,7 +9,7 @@ pub use vesc_leds::stm32f4::{
 /// A timer/DMA strip using VESC firmware leases and pad configuration.
 /// # Examples
 ///
-/// Streaming a pattern from a worker without an intermediate pixel buffer:
+/// This worker uses the `alloc` feature to stream a pattern without an intermediate pixel buffer.
 ///
 /// ```
 /// use core::time::Duration;

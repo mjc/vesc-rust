@@ -17,7 +17,7 @@ WS2812s expect green first, then red, then blue, which is where the name
 # Quick start
 
 Without `alloc`, supply fixed DMA storage in package shared state with
-[`DmaBuffer::open_ws2812`](super::DmaBuffer::open_ws2812) or a `'static` slice
+[`DmaBuffer::open_ws2812`] or a `'static` slice
 with [`Ws2812Strip::open_with_buffer`]. With `alloc`, [`Ws2812Strip::open`]
 allocates and grows a DMA buffer from the global allocator on demand.
 
@@ -50,7 +50,8 @@ fn show_status(bar: &mut Ws2812Strip, soc_pct: u8) -> Result<(), Ws2812Error> {
 ```
 
 Keep the returned strip for as long as you want to update the LEDs. Dropping
-it stops the driver and frees the pin.
+it attempts to stop DMA. If teardown fails, the driver keeps the pin and buffer
+claimed. Call [`Ws2812Strip::try_stop`] to handle a failure and retry.
 
 # Choosing a pin
 
@@ -71,13 +72,13 @@ printed on the board or used by the firmware. On many VESCs, for example,
 Opening a strip takes exclusive ownership of its pad. While it is open, a
 second strip on the pad, or a GPIO handle for any board pin wired to it,
 fails with a "busy" error instead of fighting over the wire. The pad is
-freed when the strip is dropped.
+freed once the strip stops cleanly.
 
 [`Ws2812Strip`] also owns its timer. `PB6` and `PB7` share TIM4, while `PC6`
 and `PC7` share TIM3, so only one strip per timer can be open.
 
-These claims cover code that uses this SDK. They cannot see the VESC firmware
-itself, so make sure the pin is not also assigned a job in VESC Tool.
+These claims apply within one package. Check the board and firmware for
+other uses of the pad, timer, and DMA stream before enabling the strip.
 
 # Wiring
 

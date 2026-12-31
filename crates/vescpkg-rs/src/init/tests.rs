@@ -515,11 +515,18 @@ fn package_stop_retain_disposition_keeps_the_payload_allocated() {
     let mut info = empty_loader();
 
     assert!(start_package::<RetainPackage>(&mut info));
+    let header = header_from_raw_arg(info.arg).expect("running header");
+    assert!(header.gpio_leases.try_claim(1));
     let stop = info.stop_fun.expect("stop hook installed");
     // SAFETY: `stop` and `arg` were published by `run_package_init` for this package.
     unsafe { stop(info.arg) };
 
     assert_eq!(STOP_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        header.gpio_leases.bits(),
+        1,
+        "retained hardware still owns the pad"
+    );
     assert_eq!(
         drop_counts(),
         [0, 0, 0],

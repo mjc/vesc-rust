@@ -1,8 +1,8 @@
 #[cfg(feature = "alloc")]
-use super::{Color, Gauge, PixelSink, ReversedPixels, SolidPixels};
+use super::{Color, Gauge, LedStrip, PixelSink, ReversedPixels, SolidPixels};
 use super::{
-    CustomOutputPin, DmaBuffer, GpioPort, Grb, Grbw, LedStrip, OutputDrive, OutputPin, Pixel, Rgb,
-    Rgbw, TimerChannel, Ws2812Error, Ws2812Strip, pulses_for_leds,
+    CustomOutputPin, DmaBuffer, GpioPort, Grb, Grbw, OutputDrive, OutputPin, Pixel, Rgb, Rgbw,
+    TimerChannel, Ws2812Error, Ws2812Strip, pulses_for_leds,
 };
 use crate::stm32::ws2812::{
     ONE_PULSE, PAL_MODE_ALTERNATE_2_MID_SPEED, PAL_OPEN_DRAIN, RESET_PULSE, ZERO_PULSE,
