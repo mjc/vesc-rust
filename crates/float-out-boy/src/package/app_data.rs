@@ -241,15 +241,6 @@ fn log_float_out_boy_command_header_error(
     };
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum TuneCommand<'a> {
-    Defaults,
-    Runtime(&'a [u8]),
-    Tilt(&'a TiltTune),
-    Other(&'a OtherTune),
-    Booster([u8; 4]),
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn handle_alerts_list_packet(
     shared: &FloatOutBoyShared,

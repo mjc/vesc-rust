@@ -1,9 +1,10 @@
 //! Main consumes coalesced snapshots and drains ordered commands before each ride decision.
 
 use crate::package::FloatOutBoyShared;
-use crate::package::app_data::{MainCommand, TuneCommand};
-use crate::package::state::{ConfigPersistenceOutcome, RestoreKind};
-use crate::package::state::{FloatOutBoyPackageState, MainConsumerTag};
+use crate::package::app_data::MainCommand;
+use crate::package::state::{
+    ConfigPersistenceOutcome, FloatOutBoyPackageState, MainConsumerTag, RestoreKind, TuneCommand,
+};
 use vescpkg_rs::{ConsumerPerm, FirmwareEffects, SystemInstant};
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -45,23 +46,23 @@ fn drain_aux_events_queue(
     }
 }
 
-fn apply_pending_tune(
-    state: &mut FloatOutBoyPackageState,
-    bytes: &[u8],
-    order: u8,
-    now: SystemInstant,
-) -> bool {
-    let Some((wire, &[len, edits])) = bytes.split_last_chunk::<2>() else {
-        return false;
-    };
-    if edits != order {
-        return false;
+/// An ordered generation is retired even when Main rejects the ride-time edit.
+struct DueTune<'a> {
+    wire: &'a [u8],
+    len: u8,
+}
+
+impl<'a> DueTune<'a> {
+    fn at_order(bytes: &'a [u8], order: u8) -> Option<Self> {
+        let (wire, &[len, edits]) = bytes.split_last_chunk::<2>()?;
+        (edits == order).then_some(Self { wire, len })
     }
-    // Consume even a ride-guard rejection. It must never replay after dismount.
-    if let Some(payload) = wire.get(..usize::from(len)) {
-        state.apply_tune_config(TuneCommand::Runtime(payload), now);
+
+    fn consume(self, state: &mut FloatOutBoyPackageState, now: SystemInstant) {
+        if let Some(payload) = self.wire.get(..usize::from(self.len)) {
+            state.apply_tune_config(TuneCommand::Runtime(payload), now);
+        }
     }
-    true
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -83,7 +84,11 @@ fn drain_main_cmd_queue(
     let mut commands = (0..count).map_while(|_| shared.main_cmd_queue.pop(main_rx));
     loop {
         tune.apply_if(|words| {
-            words.with_bytes_le(|bytes| apply_pending_tune(state, bytes, *tune_order, now))
+            words.with_bytes_le(|bytes| {
+                DueTune::at_order(bytes, *tune_order)
+                    .map(|due| due.consume(state, now))
+                    .is_some()
+            })
         });
         let Some(cmd) = commands.next() else {
             break;

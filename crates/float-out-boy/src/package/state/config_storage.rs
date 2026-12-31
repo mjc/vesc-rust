@@ -237,9 +237,17 @@ pub(in crate::package) fn store_backup_when_parked(
 
 /// The mode may have changed since the callback. Holding Main exclusively
 /// keeps the live decision valid until this generation has been applied.
-struct NormalConfigTarget<'a>(&'a mut FloatOutBoyPackageState);
+pub(super) struct NormalConfigTarget<'a>(&'a mut FloatOutBoyPackageState);
 
 impl FloatOutBoyPackageState {
+    pub(super) fn with_normal_config<T>(
+        &mut self,
+        edit: impl FnOnce(NormalConfigTarget<'_>) -> T,
+    ) -> Option<T> {
+        (self.all_data_payloads.ride_state().mode() == FloatOutBoyMode::Normal)
+            .then(|| edit(NormalConfigTarget(self)))
+    }
+
     pub(in crate::package) fn accept_pending_config(
         &mut self,
         seq: u32,
@@ -248,20 +256,17 @@ impl FloatOutBoyPackageState {
     ) {
         // Retire rejected generations as well. Publication acknowledges them
         // only after the active image is visible to readers.
-        if self.pending_config_ack.replace(seq) != Some(seq)
-            && let Some(target) = self.normal_config_target()
-        {
-            target.apply(image, now);
+        if self.pending_config_ack.replace(seq) != Some(seq) {
+            self.with_normal_config(|target| target.apply(image, now));
         }
-    }
-
-    fn normal_config_target(&mut self) -> Option<NormalConfigTarget<'_>> {
-        (self.all_data_payloads.ride_state().mode() == FloatOutBoyMode::Normal)
-            .then_some(NormalConfigTarget(self))
     }
 }
 
-impl NormalConfigTarget<'_> {
+impl<'s> NormalConfigTarget<'s> {
+    pub(super) fn into_state(self) -> &'s mut FloatOutBoyPackageState {
+        self.0
+    }
+
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn apply(self, image: &ValidatedConfigSnapshot<'_>, now: SystemInstant) {
         let mut candidate = FloatOutBoyConfig::ZEROED;

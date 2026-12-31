@@ -68,6 +68,7 @@ mod test_hooks;
 #[cfg(test)]
 mod transition_tests;
 mod tuning;
+pub(in crate::package) use tuning::TuneCommand;
 #[cfg(test)]
 mod tuning_tests;
 

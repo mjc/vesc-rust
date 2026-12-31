@@ -1,7 +1,7 @@
+use super::config_storage::NormalConfigTarget;
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
 use crate::config::{ConfigWireSlot, FloatOutBoyConfig, config_wire_slot};
-use crate::package::app_data::{InputTune, OtherTune, TiltTune, TuneCommand};
-use crate::protocol::FloatOutBoyMode;
+use crate::package::app_data::{InputTune, OtherTune, TiltTune};
 use vescpkg_rs::SystemInstant;
 
 macro_rules! wire_slot {
@@ -403,6 +403,15 @@ fn edit_booster_tune(
     config.set_booster(brake_angles, brake_current, true);
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(in crate::package) enum TuneCommand<'a> {
+    Defaults,
+    Runtime(&'a [u8]),
+    Tilt(&'a TiltTune),
+    Other(&'a OtherTune),
+    Booster([u8; 4]),
+}
+
 #[derive(Clone, Copy)]
 struct RuntimeTune<'a> {
     payload: &'a [u8],
@@ -425,10 +434,6 @@ impl<'a> RuntimeTune<'a> {
             .first_chunk::<12>()
             .is_some_and(|chunk| chunk[0] >> 4 == 0)
     }
-
-    fn apply(self, config: &mut FloatOutBoyConfig) {
-        edit_runtime_tune(config, self.payload, self.full_res);
-    }
 }
 
 impl FloatOutBoyPackageState {
@@ -438,50 +443,79 @@ impl FloatOutBoyPackageState {
         command: TuneCommand<'_>,
         now: SystemInstant,
     ) -> bool {
-        if self.all_data_payloads.ride_state().mode() != FloatOutBoyMode::Normal {
-            return false;
-        }
-        match command {
+        self.with_normal_config(|target| target.apply_tune(command, now))
+            .flatten()
+            .is_some()
+    }
+}
+
+impl NormalConfigTarget<'_> {
+    fn apply_tune(self, command: TuneCommand<'_>, now: SystemInstant) -> Option<()> {
+        let state = match command {
             TuneCommand::Tilt(tune) => {
-                edit_tilt_tune(&mut self.config, tune);
-                self.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
-                self.active_config_dirty = true;
-                return true;
+                let state = self.into_state();
+                edit_tilt_tune(&mut state.config, tune);
+                state.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
+                state.active_config_dirty = true;
+                return Some(());
             }
             TuneCommand::Booster(bytes) => {
-                edit_booster_tune(&mut self.config, bytes);
-                self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
-                self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
-                self.active_config_dirty = true;
-                return true;
+                let state = self.into_state();
+                edit_booster_tune(&mut state.config, bytes);
+                state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+                state.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
+                state.active_config_dirty = true;
+                return Some(());
             }
             TuneCommand::Other(tune) => {
-                edit_other_tune(&mut self.config, tune);
-                self.active_config_dirty = true;
-                self.beeper.set_enabled(self.config.beeper_enabled());
+                let state = self.into_state();
+                edit_other_tune(&mut state.config, tune);
+                state.active_config_dirty = true;
+                state.beeper.set_enabled(state.config.beeper_enabled());
+                state
             }
-            TuneCommand::Defaults => {
-                if self.is_running() {
-                    return false;
-                }
-                self.config.reset_tune_defaults_in_place();
-                self.reconfigure_active_config();
-                self.beeper.set_enabled(self.config.beeper_enabled());
-            }
-            TuneCommand::Runtime(payload) => {
-                let tune = RuntimeTune::new(payload);
-                if self.is_running() && tune.zeroes_kp() {
-                    return false;
-                }
-                tune.apply(&mut self.config);
-                if payload.get(16).is_some() {
-                    self.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
-                }
-                self.reconfigure_active_config();
-            }
+            TuneCommand::Defaults => self.defaults()?.apply(),
+            TuneCommand::Runtime(payload) => self.runtime(RuntimeTune::new(payload))?.apply(),
+        };
+        state.idle_ticks = now;
+        Some(())
+    }
+}
+
+/// The mutable borrow keeps the running decision valid until the edit is consumed.
+struct PermittedEdit<'s, Edit>(&'s mut FloatOutBoyPackageState, Edit);
+
+impl<'s> NormalConfigTarget<'s> {
+    fn defaults(self) -> Option<PermittedEdit<'s, ()>> {
+        let state = self.into_state();
+        (!state.is_running()).then_some(PermittedEdit(state, ()))
+    }
+
+    fn runtime<'p>(self, tune: RuntimeTune<'p>) -> Option<PermittedEdit<'s, RuntimeTune<'p>>> {
+        let state = self.into_state();
+        (!state.is_running() || !tune.zeroes_kp()).then_some(PermittedEdit(state, tune))
+    }
+}
+
+impl<'s> PermittedEdit<'s, ()> {
+    fn apply(self) -> &'s mut FloatOutBoyPackageState {
+        let Self(state, ()) = self;
+        state.config.reset_tune_defaults_in_place();
+        state.reconfigure_active_config();
+        state.beeper.set_enabled(state.config.beeper_enabled());
+        state
+    }
+}
+
+impl<'s> PermittedEdit<'s, RuntimeTune<'_>> {
+    fn apply(self) -> &'s mut FloatOutBoyPackageState {
+        let Self(state, tune) = self;
+        edit_runtime_tune(&mut state.config, tune.payload, tune.full_res);
+        if tune.payload.get(16).is_some() {
+            state.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
         }
-        self.idle_ticks = now;
-        true
+        state.reconfigure_active_config();
+        state
     }
 }
 
