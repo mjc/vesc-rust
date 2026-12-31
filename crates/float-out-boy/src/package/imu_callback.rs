@@ -5,7 +5,9 @@ use super::state::frequency_tracker::{
     imu_start_frequency,
 };
 use super::state::remote_control::request_ready_current;
-use super::state::{FloatOutBoyFlywheelOffsets, RecorderProdTag, RecorderSampleFrame};
+use super::state::{
+    FloatOutBoyFlywheelOffsets, MainWriterTag, RecorderProdTag, RecorderSampleFrame,
+};
 use crate::balance::{BalanceFilter, LoopConfig, LoopInput, LoopState};
 use crate::config::{
     DEFAULT_BRAKE_CURRENT, DEFAULT_MAHONY_KP, DEFAULT_MAHONY_KP_ROLL, DEFAULT_PARKING_BRAKE_MODE,
@@ -605,9 +607,7 @@ pub struct FloatOutBoyImuRead {
     staging_fast: MainToImuFast,
     staging_events: MainToImuEventsPayload,
     telemetry_buf: ImuToMainTelemetry,
-    last_control_seq: u32,
-    last_cfg_ver: vescpkg_rs::SeqlockVersion<ImuCfgTag>,
-    last_events_ver: vescpkg_rs::SeqlockVersion<ImuEventsTag>,
+    last_control_seq: vescpkg_rs::SeqlockVersion<MainWriterTag>,
     imu_tx: WriterPerm<ImuToMainTag>,
     recorder_tx: ProducerPerm<RecorderProdTag>,
 }
@@ -623,9 +623,7 @@ impl FloatOutBoyImuRead {
                 staging_events: MainToImuEventsPayload::default_in_place(),
                 telemetry_buf: ImuToMainTelemetry::default_in_place(),
             },
-            last_control_seq: u32::MAX,
-            last_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            last_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
             recorder_tx: perms.recorder_tx,
         })
@@ -653,36 +651,30 @@ impl FloatOutBoyImuRead {
             .try_read_into_at_version(expected_ver, &mut self.core.last_control.cfg)
     }
 
-    // Keep `try_read_into`'s `MainToImuFast` scratch frame disjoint from `try_apply_matching_cfg`.
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn read_fast_into_staging(&mut self, shared: &FloatOutBoyShared) -> bool {
-        shared.main_to_imu.try_read_into(&mut self.staging_fast)
-    }
-
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn refresh_control(&mut self, shared: &FloatOutBoyShared) -> bool {
-        let seq = shared.main_to_imu.sequence();
-        if seq & 1 != 0 || seq == self.last_control_seq {
-            return false;
-        }
-        if !self.read_fast_into_staging(shared) {
+        let mut seq = self.last_control_seq;
+        if !shared
+            .main_to_imu
+            .try_read_into_if_updated(&mut seq, &mut self.staging_fast)
+        {
             return false;
         }
         let cfg_ver = self.staging_fast.cfg_ver;
         let events_ver = self.staging_fast.events_ver;
-        let events_changed = events_ver != self.last_events_ver;
+        let events_changed = events_ver != self.core.last_control.fast.events_ver;
         if events_changed && !self.read_matching_events_into_staging(shared, events_ver) {
             return false;
         }
-        if cfg_ver != self.last_cfg_ver && !self.try_apply_matching_cfg(shared, cfg_ver) {
+        if cfg_ver != self.core.last_control.fast.cfg_ver
+            && !self.try_apply_matching_cfg(shared, cfg_ver)
+        {
             return false;
         }
         if events_changed {
             self.core.last_control.events = self.staging_events;
         }
         self.core.last_control.fast = self.staging_fast;
-        self.last_cfg_ver = cfg_ver;
-        self.last_events_ver = events_ver;
         self.last_control_seq = seq;
         true
     }

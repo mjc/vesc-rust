@@ -110,7 +110,7 @@ pub(in crate::package) use motor_runtime::{
 use remote_control::RemoteControlState;
 pub(in crate::package) use remote_control::{ControllerInputSnapshot, ControllerInputSource};
 use reverse_stop::ReverseStop;
-use ride_modifiers::{AtrReadings, RideModifierInput, RideModifierState};
+use ride_modifiers::{RideModifierInput, RideModifierState};
 
 /// Inputs sampled before taking the shared state lock.
 pub(super) struct MainSample {
@@ -1055,7 +1055,6 @@ pub struct FloatOutBoyPackageState {
     imu_events: super::imu_callback::MainToImuEventsPayload,
     pub(in crate::package) motor_config: MotorConfigSnapshot,
     remote_control: RemoteControlState,
-    atr: AtrReadings,
     smoothed_motor_erpm: Rpm,
     main_filters_state: MainFiltersState,
     charging_ticks: SystemInstant,
@@ -1157,7 +1156,6 @@ impl FloatOutBoyPackageState {
                         led_runtime_overrides: LedRuntimeOverrides::default_in_place(),
                         motor_config: motor_runtime::MotorConfigSnapshot::default_in_place(),
                         remote_control: RemoteControlState::default_in_place(),
-                        atr: AtrReadings::default_in_place(),
                         ride_modifiers: RideModifierState::default_in_place(),
                         idle_brake: super::motor_control::IdleBrakeState::default_in_place(),
                         internal_leds: internal_leds::InternalLedSharedState::default_in_place(),
@@ -1261,9 +1259,9 @@ impl FloatOutBoyPackageState {
         packet_response::RideTelemetryDetails {
             motor_duty_raw: self.motor_duty_raw,
             remote_input: self.remote_control.input(),
-            atr_accel_diff: self.atr.accel_diff,
-            atr_speed_boost: self.atr.speed_boost,
-            atr_transition_boost: self.atr.transition_boost,
+            atr_accel_diff: self.ride_modifiers.accel_diff(),
+            atr_speed_boost: self.ride_modifiers.speed_boost(),
+            atr_transition_boost: self.ride_modifiers.transition_boost(),
             firmware_fault_code: self.alert_tracker.firmware_fault_code(),
             fatal_error: self.alert_tracker.fatal_error(),
             active_alert_mask: self.alert_tracker.active_alert_mask(),

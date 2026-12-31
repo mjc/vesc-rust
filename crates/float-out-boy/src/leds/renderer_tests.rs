@@ -58,19 +58,27 @@ fn ride_only(ride: super::FloatOutBoyLedUpdate) -> super::FloatOutBoyLedUpdate {
     }
 }
 
+fn hardware_with_strip_counts(
+    status_count: u8,
+    front_count: u8,
+    rear_count: u8,
+) -> crate::leds::FloatOutBoyHardwareLedsConfig {
+    crate::leds::FloatOutBoyHardwareLedsConfig {
+        mode: crate::leds::FloatOutBoyLedMode::Internal,
+        status: strip_first(status_count),
+        front: strip_first(front_count),
+        rear: strip_first(rear_count),
+        ..Default::default()
+    }
+}
+
 fn renderer_with_strip_count(
     config: super::FloatOutBoyLedsConfig,
     status_count: u8,
     front_count: u8,
     rear_count: u8,
 ) -> super::FloatOutBoyLedRenderer {
-    let hardware = crate::leds::FloatOutBoyHardwareLedsConfig {
-        mode: crate::leds::FloatOutBoyLedMode::Internal,
-        status: strip_first(status_count),
-        front: strip_first(front_count),
-        rear: strip_first(rear_count),
-        ..Default::default()
-    };
+    let hardware = hardware_with_strip_counts(status_count, front_count, rear_count);
     super::FloatOutBoyLedRenderer::new(hardware, config, 0.0)
 }
 
@@ -341,6 +349,18 @@ fn pixel_blend_matches_refloat_channel_math_for_every_byte_pair() {
             }
         }
     }
+}
+
+#[test]
+fn strip_frame_reset_clears_the_new_active_prefix() {
+    let mut frame = FloatOutBoyLedStripFrame::new(4);
+    frame.pixels_mut().fill(0x00ff_ffff);
+    frame.reset(2);
+    assert_eq!(frame.pixels(), &[0, 0]);
+
+    frame.pixels_mut().fill(0x00ff_ffff);
+    frame.reset(4);
+    assert_eq!(frame.pixels(), &[0; 4]);
 }
 
 #[test]
@@ -906,6 +926,102 @@ fn cipher_map_is_cached_across_transition_frames_and_cleared_on_completion() {
         secs(8.5),
     );
     assert_eq!(renderer.cipher_seed, None);
+}
+
+fn strip_pixels(frame: &FloatOutBoyLedStripFrame) -> Vec<u32> {
+    (0..frame.len())
+        .map(|index| frame.physical_pixel(index, false))
+        .collect()
+}
+
+fn cipher_transition_frames(
+    renderer: &mut super::FloatOutBoyLedRenderer,
+    config: &super::FloatOutBoyLedsConfig,
+) -> Vec<(Vec<u32>, Vec<u32>)> {
+    let input = |run_state| {
+        Some(super::FloatOutBoyLedUpdate {
+            run_state,
+            pitch_degrees: 1.0,
+            moving: true,
+            ..Default::default()
+        })
+    };
+    renderer.update(config, input(crate::FloatOutBoyRunState::Ready), secs(7.0));
+    (1_u16..=60)
+        .map(|tick| {
+            renderer.update(
+                config,
+                input(crate::FloatOutBoyRunState::Running),
+                secs(7.0 + f32::from(tick) / 30.0),
+            );
+            (
+                strip_pixels(renderer.front_frame()),
+                strip_pixels(renderer.rear_frame()),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn equal_strip_lengths_render_rear_with_the_front_cipher_map() {
+    let config = super::FloatOutBoyLedsConfig {
+        on: true,
+        headlights_on: true,
+        headlights_transition: super::FloatOutBoyLedTransition::Cipher,
+        headlights: bar_solid(FloatOutBoyLedColor::WhiteRgb),
+        taillights: bar_solid(FloatOutBoyLedColor::WhiteRgb),
+        front: bar_solid(FloatOutBoyLedColor::Blue),
+        rear: bar_solid(FloatOutBoyLedColor::Blue),
+        ..Default::default()
+    };
+    let mut renderer = renderer_with_strip_count(config, 0, 6, 6);
+
+    let frames = cipher_transition_frames(&mut renderer, &config);
+
+    assert!(
+        frames
+            .iter()
+            .any(|(front, _)| front.iter().any(|&p| p != 0))
+    );
+    for (front, rear) in &frames {
+        assert_eq!(front, rear);
+    }
+}
+
+#[test]
+fn reset_rebuilds_cipher_and_strip_state_like_a_fresh_renderer() {
+    let config = super::FloatOutBoyLedsConfig {
+        on: true,
+        headlights_on: true,
+        headlights_transition: super::FloatOutBoyLedTransition::Cipher,
+        headlights: bar_solid(FloatOutBoyLedColor::WhiteRgb),
+        taillights: bar_solid(FloatOutBoyLedColor::Red),
+        front: bar_solid(FloatOutBoyLedColor::Blue),
+        rear: bar_solid(FloatOutBoyLedColor::Green),
+        ..Default::default()
+    };
+    let mut renderer = renderer_with_strip_count(config, 0, 6, 4);
+    cipher_transition_frames(&mut renderer, &config);
+
+    renderer.reset(&hardware_with_strip_counts(0, 3, 2), &config, 0.0);
+    let mut shrunk = renderer_with_strip_count(config, 0, 3, 2);
+    let shrunk_frames = cipher_transition_frames(&mut renderer, &config);
+    assert!(
+        shrunk_frames
+            .iter()
+            .any(|(front, rear)| front.iter().chain(rear).any(|&p| p != 0))
+    );
+    assert_eq!(
+        shrunk_frames,
+        cipher_transition_frames(&mut shrunk, &config)
+    );
+
+    renderer.reset(&hardware_with_strip_counts(0, 6, 4), &config, 0.0);
+    let mut regrown = renderer_with_strip_count(config, 0, 6, 4);
+    assert_eq!(
+        cipher_transition_frames(&mut renderer, &config),
+        cipher_transition_frames(&mut regrown, &config)
+    );
 }
 
 #[test]

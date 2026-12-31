@@ -328,32 +328,11 @@ impl RideModifierState {
 
 /// Only these ATR outputs leave the main worker.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(test)]
 pub(super) struct AtrReadings {
     pub(super) accel_diff: f32,
     pub(super) speed_boost: f32,
     pub(super) transition_boost: f32,
-}
-
-impl Default for AtrReadings {
-    fn default() -> Self {
-        Self {
-            accel_diff: 0.0,
-            speed_boost: 0.0,
-            transition_boost: 1.0,
-        }
-    }
-}
-
-impl AtrReadings {
-    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
-        vescpkg_rs::init_zeroed_in_place!(AtrReadings {
-            zeroed {
-                accel_diff: vescpkg_rs::pin_init::zeroed(),
-                speed_boost: vescpkg_rs::pin_init::zeroed(),
-            },
-            transition_boost: FilteredSlewMultiplier::ONE.factor(),
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -376,11 +355,24 @@ impl RideModifierInput {
 }
 
 impl RideModifierState {
+    pub(super) const fn accel_diff(&self) -> f32 {
+        self.atr.accel_diff
+    }
+
+    pub(super) const fn speed_boost(&self) -> f32 {
+        self.atr.speed_boost
+    }
+
+    pub(super) const fn transition_boost(&self) -> f32 {
+        self.atr.transition_boost.factor()
+    }
+
+    #[cfg(test)]
     pub(super) const fn results(&self) -> AtrReadings {
         AtrReadings {
-            accel_diff: self.atr.accel_diff,
-            speed_boost: self.atr.speed_boost,
-            transition_boost: self.atr.transition_boost.factor(),
+            accel_diff: self.accel_diff(),
+            speed_boost: self.speed_boost(),
+            transition_boost: self.transition_boost(),
         }
     }
 

@@ -115,11 +115,11 @@ pub(crate) fn encode_float_out_boy_realtime_data_response_ref_into(
     writer.write_u32(header.timestamp().as_ticks())?;
     writer.write_u32(header.state_flags_compat())?;
 
-    for item in FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
+    for &item in &FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
         writer.write_float16_auto(realtime_value(payloads, item, *live))?;
     }
     if running {
-        for item in FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS {
+        for &item in &FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS {
             writer.write_float16_auto(realtime_value(payloads, item, *live))?;
         }
     }

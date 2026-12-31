@@ -231,8 +231,7 @@ impl FloatOutBoyLedRenderer {
         self.status_on_front_blend = FadeUnit::ZERO;
         self.status_on_front_idle_blend = FadeUnit::ZERO;
         self.status_on_front_idle_time = 0.0;
-        self.front_cipher_map.fill(0);
-        self.rear_cipher_map.fill(0);
+        // Maps are rebuilt before any read, so stale bytes are never used.
         self.cipher_seed = None;
     }
 
@@ -659,9 +658,7 @@ impl FloatOutBoyLedRenderer {
                 .get_mut(..front_len)
                 .unwrap_or_default(),
         );
-        if rear_len == front_len {
-            self.rear_cipher_map = self.front_cipher_map;
-        } else {
+        if rear_len != front_len {
             init_cipher_map(
                 seed,
                 self.rear_cipher_map.get_mut(..rear_len).unwrap_or_default(),
@@ -753,6 +750,11 @@ impl FloatOutBoyLedRenderer {
         ) {
             self.ensure_cipher_maps(seed);
         }
+        let rear_cipher_map = if self.rear.len() == self.front.len() {
+            &self.front_cipher_map
+        } else {
+            &self.rear_cipher_map
+        };
         self.front.render_transition_inner(
             mode,
             progress,
@@ -764,7 +766,7 @@ impl FloatOutBoyLedRenderer {
         self.rear.render_transition_inner(
             mode,
             progress,
-            &self.rear_cipher_map,
+            rear_cipher_map,
             (self.rear_bar.primary_color, self.rear_brightness.to_q8()),
             targets.1,
             fade_q8,

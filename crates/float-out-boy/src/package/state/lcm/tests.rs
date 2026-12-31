@@ -607,7 +607,7 @@ fn device_info_empty_and_unterminated_storage_emit_single_nul() {
     let mut response = [0; vescpkg_rs::MAX_APP_DATA_PAYLOAD_LEN];
     let mut reply = AppDataReply::new_for_test(&mut response);
     assert!(encode_device_info_reply(
-        Some([b'Z'; MAX_LCM_NAME_LENGTH]),
+        Some(&[b'Z'; MAX_LCM_NAME_LENGTH]),
         &mut reply
     ));
     let mut expected = vec![101, 27];
@@ -744,7 +744,7 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
         &mut reply
     ));
     assert_eq!(reply.staged_bytes(), Some(&[101, 24][..]));
-    assert_eq!(lcm.name(), [0; MAX_LCM_NAME_LENGTH]);
+    assert_eq!(lcm.name().as_slice(), &[0; MAX_LCM_NAME_LENGTH]);
 
     let mut reply = AppDataReply::new_for_test(&mut response);
     assert!(lcm.encode_poll_reply(
@@ -774,4 +774,25 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
         reply.staged_bytes(),
         Some(&[101, 27, b'L', b'C', b'M', 0][..])
     );
+}
+
+#[test]
+fn poll_clears_pending_relay_even_when_reply_storage_is_too_small() {
+    use vescpkg_rs::AppDataReply;
+
+    let firmware = FirmwareTest::new();
+    let mut lcm = LcmState::new();
+    lcm.apply_light_control(true, &[10, 20, 30, 0xde, 0xad]);
+    let mut response = [0; 2];
+    let mut reply = AppDataReply::new_for_test(&mut response);
+
+    assert!(!lcm.encode_poll_reply(
+        true,
+        false,
+        &RideData::default(),
+        &[],
+        firmware.telemetry(),
+        &mut reply,
+    ));
+    assert!(lcm.payload.is_empty());
 }

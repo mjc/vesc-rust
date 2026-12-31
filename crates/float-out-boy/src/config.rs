@@ -251,7 +251,7 @@ impl FloatOutBoyConfigImage {
             && self.input_tilt_remote_type() <= 2
             && u8::from(self.motor_control().parking_brake_mode()) <= 2
             && decode_led_effects_opt(self.led_effects_bytes(), None)
-            && self.led_hardware().is_some()
+            && has_valid_led_hardware(self.hardware_led_config_bytes())
             && balance
                 .turn_tilt_erpm_boost_end()
                 .as_revolutions_per_minute()
@@ -443,10 +443,22 @@ fn decode_led_hardware(bytes: &[u8]) -> Option<FloatOutBoyHardwareLedsConfig> {
     decode_led_hardware_into(bytes, &mut out).then_some(out)
 }
 
+fn has_valid_led_hardware(bytes: &[u8]) -> bool {
+    decode_led_hardware_opt(bytes, None)
+}
+
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(crate) fn decode_led_hardware_into(
     bytes: &[u8],
     out: &mut FloatOutBoyHardwareLedsConfig,
+) -> bool {
+    decode_led_hardware_opt(bytes, Some(out))
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn decode_led_hardware_opt(
+    bytes: &[u8],
+    mut out: Option<&mut FloatOutBoyHardwareLedsConfig>,
 ) -> bool {
     let Some((raw, _)) = bytes.split_first_chunk::<15>() else {
         return false;
@@ -457,23 +469,24 @@ pub(crate) fn decode_led_hardware_into(
     if mode > 3 || pin > 2 || pin_config > 1 {
         return false;
     }
-    if let Ok(mode) = FloatOutBoyLedMode::try_from(mode) {
-        out.mode = mode;
+    if let Some(config) = out.as_deref_mut() {
+        if let Ok(mode) = FloatOutBoyLedMode::try_from(mode) {
+            config.mode = mode;
+        }
+        if let Ok(pin) = FloatOutBoyLedPin::try_from(pin) {
+            config.pin = pin;
+        }
+        if let Ok(pin_config) = FloatOutBoyLedPinConfig::try_from(pin_config) {
+            config.pin_config = pin_config;
+        }
     }
-    if let Ok(pin) = FloatOutBoyLedPin::try_from(pin) {
-        out.pin = pin;
-    }
-    if let Ok(pin_config) = FloatOutBoyLedPinConfig::try_from(pin_config) {
-        out.pin_config = pin_config;
-    }
-    for (&chunk, slot) in
-        strips_raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip([&mut out.status, &mut out.front, &mut out.rear])
-    {
-        if !decode_led_strip_into(chunk, slot) {
+    for (index, &chunk) in strips_raw.as_chunks::<4>().0.iter().enumerate() {
+        let slot = out.as_deref_mut().map(|config| match index {
+            0 => &mut config.status,
+            1 => &mut config.front,
+            _ => &mut config.rear,
+        });
+        if !decode_led_strip_opt(chunk, slot) {
             return false;
         }
     }
@@ -520,21 +533,22 @@ fn decode_led_bar_opt(raw: [u8; 7], out: Option<&mut FloatOutBoyLedBarConfig>) -
     true
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn decode_led_strip_into(raw: [u8; 4], out: &mut FloatOutBoyLedStripConfig) -> bool {
+fn decode_led_strip_opt(raw: [u8; 4], out: Option<&mut FloatOutBoyLedStripConfig>) -> bool {
     let [order, count, color_order, reverse] = raw;
     // Exact range checks: 3 = 2^2 - 1, 1 = 2^1 - 1.
     if (order | color_order) > 3 || reverse > 1 {
         return false;
     }
-    if let Ok(o) = FloatOutBoyLedStripOrder::try_from(order) {
-        out.order = o;
+    if let Some(out) = out {
+        if let Ok(o) = FloatOutBoyLedStripOrder::try_from(order) {
+            out.order = o;
+        }
+        out.count = count;
+        if let Ok(c) = FloatOutBoyLedColorOrder::try_from(color_order) {
+            out.color_order = c;
+        }
+        out.reverse = reverse != 0;
     }
-    out.count = count;
-    if let Ok(c) = FloatOutBoyLedColorOrder::try_from(color_order) {
-        out.color_order = c;
-    }
-    out.reverse = reverse != 0;
     true
 }
 
@@ -1625,7 +1639,7 @@ impl FloatOutBoyConfig {
             && self.input_tilt_remote_type() <= 2
             && u8::from(self.motor_control().parking_brake_mode()) <= 2
             && decode_led_effects_opt(self.led_effects_bytes(), None)
-            && self.led_hardware().is_some()
+            && has_valid_led_hardware(self.hardware_led_config_bytes())
             && balance
                 .turn_tilt_erpm_boost_end()
                 .as_revolutions_per_minute()

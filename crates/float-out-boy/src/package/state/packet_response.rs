@@ -46,14 +46,12 @@ fn read_merged_snapshot<'a>(
     let (data, details) = shared.ride_telemetry.read_into_uninit(ride)?;
     let imu = shared.imu_to_main.read_into_uninit(imu)?;
     if imu.sample_seq != 0 {
-        *data = data
-            .with_balance_pitch(imu.balance_pitch)
-            .with_roll(imu.roll)
-            .with_pitch(imu.pitch);
+        data.balance_pitch = imu.balance_pitch;
+        data.roll = imu.roll;
+        data.pitch = imu.pitch;
         if imu.applied_balance_reset_epoch == details.balance_reset_epoch {
-            *data = data
-                .with_balance_current(imu.balance_current)
-                .with_booster_torque(imu.booster_torque);
+            data.balance_current = imu.balance_current;
+            data.booster_torque = imu.booster_torque;
         }
     }
     Some((data, details, imu))
@@ -62,6 +60,7 @@ fn read_merged_snapshot<'a>(
 fn realtime_live_values(
     ride: &RideTelemetryDetails,
     imu: &ImuToMainTelemetry,
+    temperatures: crate::protocol::FloatOutBoyRealtimeMotorTemperatures,
 ) -> FloatOutBoyRealtimeLiveValues {
     FloatOutBoyRealtimeLiveValues::new(
         imu.imu_elapsed,
@@ -71,7 +70,19 @@ fn realtime_live_values(
         ride.atr_accel_diff,
         ride.atr_speed_boost,
         ride.atr_transition_boost,
-        crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
+        temperatures,
+    )
+}
+
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn sample_fixed_telemetry(
+    payloads: &mut RideData,
+    telemetry: FirmwareMotorTelemetry,
+) -> crate::protocol::FloatOutBoyRealtimeMotorTemperatures {
+    payloads.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage().voltage());
+    crate::protocol::FloatOutBoyRealtimeMotorTemperatures::new(
+        telemetry.mosfet_temperature(),
+        telemetry.motor_temperature(),
     )
 }
 
@@ -84,8 +95,7 @@ fn sample_telemetry_into(
     live: &mut FloatOutBoyAllDataLiveValues,
 ) {
     if mask1.contains(RtMask1::BATTERY_VOLTAGE) {
-        *payloads = payloads
-            .with_motor_battery_voltage(BatteryVoltage::new(telemetry.input_voltage().voltage()));
+        payloads.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage().voltage());
     }
     let mut temps = live.temperatures();
     if mask1.contains(RtMask1::MOSFET_TEMP) {
@@ -253,16 +263,8 @@ pub(in crate::package) fn realtime_data(
         realtime_header_from_snapshot(timestamp, recorder_flags, data, snapshot.fatal_error);
     let tail =
         FloatOutBoyRealtimeTail::new(snapshot.active_alert_mask, snapshot.firmware_fault_code);
-    let live = realtime_live_values(snapshot, imu);
-    let mut sampled = FloatOutBoyAllDataLiveValues::default();
-    sample_telemetry_into(
-        data,
-        telemetry,
-        RtMask1::BATTERY_VOLTAGE | RtMask1::MOSFET_TEMP | RtMask1::MOTOR_TEMP,
-        RtMask2::empty(),
-        &mut sampled,
-    );
-    let live = live.with_temperatures(sampled.temperatures());
+    let temperatures = sample_fixed_telemetry(data, telemetry);
+    let live = realtime_live_values(snapshot, imu, temperatures);
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_realtime_data_response_ref_into(data, header, tail, &live, buf)

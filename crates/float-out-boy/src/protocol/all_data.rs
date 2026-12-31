@@ -147,16 +147,6 @@ impl RideData {
         mode: u8,
         live: &FloatOutBoyAllDataLiveValues,
     ) -> AllDataBaseResponse {
-        let setpoints = [
-            self.setpoints().board(),
-            self.setpoints().atr(),
-            self.setpoints().brake_tilt(),
-            self.setpoints().torque_tilt(),
-            self.setpoints().turn_tilt(),
-            self.setpoints().remote(),
-        ]
-        .map(|setpoint| offset_scaled_u8(setpoint.as_degrees(), 5.0, 128.0));
-
         AllDataBaseResponse {
             mode,
             balance_current: self.balance_current().current().as_amps(),
@@ -165,7 +155,14 @@ impl RideData {
             compat_state_and_switch: compat_state_and_switch_bytes(self),
             left_footpad: scaled_u8(self.footpad().left_voltage().as_volts(), 50.0),
             right_footpad: scaled_u8(self.footpad().right_voltage().as_volts(), 50.0),
-            setpoints,
+            setpoints: [
+                offset_scaled_u8(self.setpoints().board().as_degrees(), 5.0, 128.0),
+                offset_scaled_u8(self.setpoints().atr().as_degrees(), 5.0, 128.0),
+                offset_scaled_u8(self.setpoints().brake_tilt().as_degrees(), 5.0, 128.0),
+                offset_scaled_u8(self.setpoints().torque_tilt().as_degrees(), 5.0, 128.0),
+                offset_scaled_u8(self.setpoints().turn_tilt().as_degrees(), 5.0, 128.0),
+                offset_scaled_u8(self.setpoints().remote().as_degrees(), 5.0, 128.0),
+            ],
             pitch: self.pitch().as_degrees(),
             booster_torque: offset_scaled_u8(self.booster_torque().as_newton_meters(), 1.0, 128.0),
             motor_battery_voltage: self.motor_battery_voltage().voltage().as_volts(),

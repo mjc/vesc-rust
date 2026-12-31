@@ -869,7 +869,6 @@ fn advance_running_control(
             elapsed,
         )
     };
-    state.atr = state.ride_modifiers.results();
     state.all_data_payloads.setpoints = setpoints;
 }
 
@@ -936,7 +935,6 @@ pub(super) fn refresh(
         state.traction_control = false;
         state.remote_control.reset_runtime_vars();
         state.ride_modifiers.reset();
-        state.atr = state.ride_modifiers.results();
         let balance_pitch = phase.balance_pitch;
         state.runtime_board_setpoint = balance_pitch;
         state.all_data_payloads.setpoints =

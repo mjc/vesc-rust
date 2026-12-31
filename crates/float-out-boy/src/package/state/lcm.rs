@@ -146,6 +146,17 @@ impl Default for LcmState {
 }
 
 impl LcmState {
+    pub(in crate::package) fn init_in_place()
+    -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
+        vescpkg_rs::init_zeroed_in_place!(Self {
+            zeroed {
+                brightness: vescpkg_rs::pin_init::zeroed(),
+                name: vescpkg_rs::pin_init::zeroed(),
+                payload: vescpkg_rs::pin_init::zeroed(),
+            }
+        })
+    }
+
     // Keep the buffer initialization in its own frame so the loader's direct
     // `package_lib_init` frame stays below the 1,024-byte stack budget.
     #[inline(never)]
@@ -161,8 +172,8 @@ impl LcmState {
         self.brightness
     }
 
-    pub(in crate::package) fn name(&self) -> [u8; MAX_LCM_NAME_LENGTH] {
-        self.name
+    pub(in crate::package) fn name(&self) -> &[u8; MAX_LCM_NAME_LENGTH] {
+        &self.name
     }
 
     pub(in crate::package) fn set_configured_brightness(
@@ -180,10 +191,13 @@ impl LcmState {
             return;
         }
 
-        self.name.fill(0);
         let payload = LcmDeviceInfo::decode(payload).name_bytes;
-        if let Some(dst) = self.name.get_mut(..MAX_LCM_NAME_LENGTH - 1) {
-            let _ = copy_prefix(dst, payload);
+        let written = self
+            .name
+            .get_mut(..MAX_LCM_NAME_LENGTH - 1)
+            .map_or(0, |dst| copy_prefix(dst, payload));
+        if let Some(terminator) = self.name.get_mut(written) {
+            *terminator = 0;
         }
     }
 
@@ -232,19 +246,37 @@ impl LcmState {
             decivolts: saturating_round_f32_to_i16(
                 telemetry.input_voltage().voltage().as_volts() * 10.0,
             ),
-        }
-        .with_brightness(self.brightness);
+        };
         let relay = self.payload.as_slice();
-        let total_len = header.len().saturating_add(relay.len());
+        let header_len = LcmPollTelemetry::WITH_BRIGHTNESS_LEN;
+        let total_len = header_len.saturating_add(relay.len());
         let written = reply
             .write_with_scratch(|scratch| {
                 let dst = scratch
                     .get_mut(..total_len)
                     .ok_or(vescpkg_rs::AppDataReplyError::PayloadTooLarge)?;
                 let (dst_header, dst_relay) = dst
-                    .split_at_mut_checked(header.len())
+                    .split_at_mut_checked(header_len)
                     .ok_or(vescpkg_rs::AppDataReplyError::SliceOutOfBounds)?;
-                let _ = copy_prefix(dst_header, &header);
+                let [erpm_hi, erpm_lo] = header.erpm.to_be_bytes();
+                let [amps_hi, amps_lo] = header.input_amps.to_be_bytes();
+                let [volts_hi, volts_lo] = header.decivolts.to_be_bytes();
+                dst_header.copy_from_slice(&[
+                    LCM_POLL_APP_HEADER[0],
+                    LCM_POLL_APP_HEADER[1],
+                    header.flags,
+                    header.fault,
+                    header.level,
+                    erpm_hi,
+                    erpm_lo,
+                    amps_hi,
+                    amps_lo,
+                    volts_hi,
+                    volts_lo,
+                    self.brightness[0],
+                    self.brightness[1],
+                    self.brightness[2],
+                ]);
                 let _ = copy_prefix(dst_relay, relay);
                 Ok(total_len)
             })
@@ -300,7 +332,7 @@ pub(in crate::package) fn encode_light_info_reply(
 }
 
 pub(in crate::package) fn encode_device_info_reply(
-    name: Option<[u8; MAX_LCM_NAME_LENGTH]>,
+    name: Option<&[u8; MAX_LCM_NAME_LENGTH]>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
     let header = [

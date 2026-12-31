@@ -191,10 +191,10 @@ impl FloatOutBoyLedStripFrame {
         })
     }
 
-    /// Reset pixel count and clear the entire frame in place.
+    /// Reset pixel count and clear the active pixels in place.
     pub(crate) fn reset(&mut self, count: u8) {
         self.count = count.min(MAX_LED_STRIP_PIXELS_U8);
-        self.pixels.fill(0);
+        self.pixels_mut().fill(0);
     }
 
     /// Return the active pixel count (at most [`MAX_LED_STRIP_PIXELS`]).

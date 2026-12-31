@@ -110,7 +110,7 @@ impl FloatOutBoyAppData {
         perms: AppDataChannelPerms,
     ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(FloatOutBoyAppData {
-            lcm: lcm::LcmState::new(),
+            lcm: lcm::LcmState::init_in_place(),
             lcm_synced_gen: 0,
             main_cmd_tx: perms.main_cmd_tx,
             lights_override_mask: 0,
@@ -258,9 +258,11 @@ fn handle_lcm_poll_packet(
     let Some((data, _)) = shared.ride_telemetry.read_into_uninit(&mut ride) else {
         return false;
     };
-    if let Some(imu) = shared
-        .imu_to_main
-        .read_into_uninit(&mut core::mem::MaybeUninit::uninit())
+    if data.ride_state().run_state() != crate::protocol::FloatOutBoyRunState::Running
+        && sync.lights_off_when_lifted
+        && let Some(imu) = shared
+            .imu_to_main
+            .read_into_uninit(&mut core::mem::MaybeUninit::uninit())
         && imu.sample_seq != 0
     {
         *data = data.with_pitch(imu.pitch);
@@ -291,7 +293,7 @@ fn handle_lcm_device_info_packet(
 ) -> bool {
     let sync = app_data.sync_lcm(shared);
     lcm::encode_device_info_reply(
-        sync.external_leds_enabled.then(|| app_data.lcm.name()),
+        sync.external_leds_enabled.then_some(app_data.lcm.name()),
         reply,
     )
 }

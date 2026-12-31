@@ -45,9 +45,7 @@ impl FloatOutBoyImuRead {
             staging_fast: MainToImuFast::default(),
             staging_events: MainToImuEventsPayload::default(),
             telemetry_buf: ImuToMainTelemetry::default(),
-            last_control_seq: u32::MAX,
-            last_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            last_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
+            last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
             recorder_tx: perms.recorder_tx,
         }
@@ -271,10 +269,11 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let mut imu = FloatOutBoyImuRead::from_perms_for_test(imu_perms);
 
     assert!(imu.refresh_control(&shared));
+    assert!(!imu.refresh_control(&shared));
     let baseline = imu.core.last_control;
     let baseline_seq = imu.last_control_seq;
-    let baseline_cfg_ver = imu.last_cfg_ver;
-    let baseline_events_ver = imu.last_events_ver;
+    let baseline_cfg_ver = baseline.fast.cfg_ver;
+    let baseline_events_ver = baseline.fast.events_ver;
     let next_events_payload = MainToImuEventsPayload {
         balance_reset_epoch: 42,
         ..MainToImuEventsPayload::default()
@@ -300,8 +299,8 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     assert!(!imu.refresh_control(&shared));
     assert_eq!(imu.core.last_control, baseline);
     assert_eq!(imu.last_control_seq, baseline_seq);
-    assert_eq!(imu.last_cfg_ver, baseline_cfg_ver);
-    assert_eq!(imu.last_events_ver, baseline_events_ver);
+    assert_eq!(imu.core.last_control.fast.cfg_ver, baseline_cfg_ver);
+    assert_eq!(imu.core.last_control.fast.events_ver, baseline_events_ver);
 
     // Matching events but an unpublished cfg version remains transactional.
     let stale_cfg_fast = MainToImuFast {
@@ -316,8 +315,8 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     assert!(!imu.refresh_control(&shared));
     assert_eq!(imu.core.last_control, baseline);
     assert_eq!(imu.last_control_seq, baseline_seq);
-    assert_eq!(imu.last_cfg_ver, baseline_cfg_ver);
-    assert_eq!(imu.last_events_ver, baseline_events_ver);
+    assert_eq!(imu.core.last_control.fast.cfg_ver, baseline_cfg_ver);
+    assert_eq!(imu.core.last_control.fast.events_ver, baseline_events_ver);
 
     let next_cfg_ver = shared
         .main_to_imu_cfg
@@ -338,8 +337,8 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     );
     assert_eq!(imu.core.last_control.events.balance_reset_epoch, 42);
     assert_f32_eq!(imu.core.last_control.cfg.mahony_kp.value(), 1.75);
-    assert_eq!(imu.last_cfg_ver, next_cfg_ver);
-    assert_eq!(imu.last_events_ver, next_events_ver);
+    assert_eq!(imu.core.last_control.fast.cfg_ver, next_cfg_ver);
+    assert_eq!(imu.core.last_control.fast.events_ver, next_events_ver);
     assert_ne!(imu.last_control_seq, baseline_seq);
 }
 

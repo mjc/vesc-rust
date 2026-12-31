@@ -172,7 +172,7 @@ impl RemoteControlState {
         })
     }
 
-    pub(super) const fn move_target(self) -> Option<Speed> {
+    pub(super) const fn move_target(&self) -> Option<Speed> {
         self.move_target
     }
 
@@ -326,7 +326,7 @@ impl RemoteControlState {
         self.tilt_setpoint.value()
     }
 
-    pub(super) const fn input(self) -> SignedRatio {
+    pub(super) const fn input(&self) -> SignedRatio {
         self.input
     }
 }
