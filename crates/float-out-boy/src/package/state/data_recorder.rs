@@ -104,8 +104,9 @@ pub(in crate::package) enum DataRecorderTrigger {
 
 pub(super) fn encode_sample(
     ride: &super::packet_response::RideTelemetrySnapshot,
-    frame: RecorderSampleFrame,
-) -> [u8; SAMPLE_SIZE] {
+    frame: &RecorderSampleFrame,
+    sample: &mut [u8; SAMPLE_SIZE],
+) {
     let (ride_data, details) = ride;
     let ride_state = ride_data.ride_state();
     let setpoints = ride_data.setpoints();
@@ -132,12 +133,10 @@ pub(super) fn encode_sample(
         frame.balance_current.current().as_amps(),
         details.atr_transition_boost,
     ];
-    let mut sample = [0_u8; SAMPLE_SIZE];
     sample[4] = flags;
     for (target, value) in sample[5..].as_chunks_mut::<2>().0.iter_mut().zip(values) {
         *target = vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes();
     }
-    sample
 }
 
 pub(super) fn default_data_recorder_domain(
@@ -192,9 +191,9 @@ impl FloatOutBoyShared {
             let Some(frame) = self.recorder_queue.pop(&mut domain.rx) else {
                 break;
             };
-            let _ = domain
-                .recorder
-                .sample_with(frame.timestamp, || encode_sample(ride, frame));
+            let _ = domain.recorder.sample_with(frame.timestamp, |sample| {
+                encode_sample(ride, &frame, sample);
+            });
         }
         self.sync_recorder_flags(&domain.recorder);
     }
@@ -342,34 +341,39 @@ fn write_data_recorder_reply(
                     },
                 )
                 .to_be_bytes();
-            let bytes = [
-                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                FloatOutBoyAppDataCommand::DataRecord.id(),
-                u8::from(recorder.has_capability()),
-                recorder.flags().bits(),
-                recorder.records().decimation().get(),
-                duration[0],
-                duration[1],
-            ];
-            let dst = response.get_mut(..bytes.len())?;
-            for (slot, &byte) in dst.iter_mut().zip(&bytes) {
-                *slot = byte;
-            }
-            Some(bytes.len())
+            let [
+                package,
+                command,
+                capability,
+                flags,
+                decimation,
+                duration_high,
+                duration_low,
+            ] = response.get_mut(..7)?
+            else {
+                return None;
+            };
+            *package = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
+            *command = FloatOutBoyAppDataCommand::DataRecord.id();
+            *capability = u8::from(recorder.has_capability());
+            *flags = recorder.flags().bits();
+            *decimation = recorder.records().decimation().get();
+            *duration_high = duration[0];
+            *duration_low = duration[1];
+            Some(7)
         }
         vescpkg_rs::DataRecorderReply::Header => {
             let count = u32::try_from(recorder.records().len())
                 .unwrap_or(u32::MAX)
                 .to_be_bytes();
             let header = response.get_mut(..HEADER_RESPONSE_LEN)?;
-            for (dst, &src) in header.iter_mut().zip(&DATA_RECORD_HEADER_BYTES) {
-                *dst = src;
-            }
-            if let Some(count_slot) = header.get_mut(2..6) {
-                for (dst, &src) in count_slot.iter_mut().zip(&count) {
-                    *dst = src;
-                }
-            }
+            header
+                .get_mut(..2)?
+                .copy_from_slice(&DATA_RECORD_HEADER_BYTES[..2]);
+            header.get_mut(2..6)?.copy_from_slice(&count);
+            header
+                .get_mut(6..)?
+                .copy_from_slice(&DATA_RECORD_HEADER_BYTES[6..]);
             Some(HEADER_RESPONSE_LEN)
         }
         vescpkg_rs::DataRecorderReply::Data(offset) => {

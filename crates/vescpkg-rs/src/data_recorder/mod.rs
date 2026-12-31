@@ -762,20 +762,21 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         };
         self.sample_with(
             SystemInstant::from_ticks(u32::from_be_bytes(timestamp_bytes)),
-            || sample,
+            |target| target[4..].copy_from_slice(&sample[4..]),
         )
     }
 
     /// Encode and record one sample only when recording is active and decimation is due.
     ///
     /// The encoder is called after eligibility and decimation checks. The leading four bytes of
-    /// its returned record are replaced with the recorder's monotonic timestamp, matching
-    /// [`Self::sample`].
+    /// the provided record are initialized with the recorder's monotonic timestamp before the
+    /// encoder runs, matching [`Self::sample`]. The encoder should fill the remaining bytes and
+    /// preserve the timestamp prefix.
     #[must_use]
     pub fn sample_with(
         &mut self,
         captured: SystemInstant,
-        encode: impl FnOnce() -> [u8; RECORD_SIZE],
+        encode: impl FnOnce(&mut [u8; RECORD_SIZE]),
     ) -> bool {
         if RECORD_SIZE < 4 {
             return false;
@@ -796,11 +797,12 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         self.state = RecordingState::Recording {
             last_timestamp: timestamp,
         };
-        let mut sample = encode();
+        let mut sample = [0; RECORD_SIZE];
         let Some(target) = sample.get_mut(..4) else {
             return false;
         };
         target.copy_from_slice(&timestamp.as_ticks().to_be_bytes());
+        encode(&mut sample);
         self.records.push(&sample)
     }
 
@@ -1102,9 +1104,9 @@ mod tests {
     fn sample_with_invokes_encoder_only_for_active_due_samples() {
         let mut recorder = DataRecorder::<[u8; 24], 6>::new([0; 24], NonZeroU16::new(100).unwrap());
         let encoded = Cell::new(0);
-        let encode = || {
+        let encode = |sample: &mut [u8; 6]| {
             encoded.set(encoded.get() + 1);
-            [0; 6]
+            sample[4..].fill(0);
         };
 
         assert!(!recorder.sample_with(SystemInstant::from_ticks(1), encode));
@@ -1116,18 +1118,20 @@ mod tests {
             .set_decimation(NonZeroU8::new(3).unwrap());
         for timestamp in 1..=2 {
             assert!(
-                !recorder.sample_with(SystemInstant::from_ticks(timestamp), || {
+                !recorder.sample_with(SystemInstant::from_ticks(timestamp), |sample| {
                     encoded.set(encoded.get() + 1);
-                    [0; 6]
+                    sample[4..].fill(0);
                 })
             );
         }
         assert_eq!(encoded.get(), 0);
 
-        assert!(recorder.sample_with(SystemInstant::from_ticks(3), || {
-            encoded.set(encoded.get() + 1);
-            [0; 6]
-        }));
+        assert!(
+            recorder.sample_with(SystemInstant::from_ticks(3), |sample| {
+                encoded.set(encoded.get() + 1);
+                sample[4..].fill(0);
+            })
+        );
         assert_eq!(encoded.get(), 1);
         assert_eq!(recorder.records().get(0), Some([0, 0, 0, 3, 0, 0]));
     }
@@ -1140,9 +1144,8 @@ mod tests {
             .records_mut()
             .set_decimation(NonZeroU8::new(2).unwrap());
         let encoded = Cell::new(0);
-        let encode = || {
+        let encode = |_: &mut [u8; 3]| {
             encoded.set(encoded.get() + 1);
-            [0; 3]
         };
 
         assert!(!recorder.sample_with(SystemInstant::from_ticks(1), encode));

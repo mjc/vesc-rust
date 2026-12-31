@@ -32,8 +32,8 @@ impl FloatOutBoyShared {
         token: &mut impl LockToken,
     ) {
         self.data_recorder.with_lock(token, |domain| {
-            let _ = domain.recorder.sample_with(timestamp, || {
-                super::data_recorder::encode_sample(ride, frame)
+            let _ = domain.recorder.sample_with(timestamp, |sample| {
+                super::data_recorder::encode_sample(ride, &frame, sample);
             });
             self.sync_recorder_flags(&domain.recorder);
         });
