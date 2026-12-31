@@ -96,7 +96,7 @@ impl FloatOutBoyShared {
             bms_sample: vescpkg_rs::ConfigMailbox::new(BmsSample::default()),
             aux_events,
             main_to_aux,
-            tune_payloads: vescpkg_rs::SpscQueue::new_parts().0,
+            pending_tune: vescpkg_rs::ConfigMailbox::new(vescpkg_rs::PackedWords::ZERO),
             main_cmd_queue,
             recorder_queue,
             runtime_flags,
@@ -221,6 +221,11 @@ impl FloatOutBoyPackageState {
             cfg: self.main_to_imu_cfg_payload(),
             events: self.imu_events,
         }
+    }
+
+    pub(in crate::package) fn set_run_state_for_test(&mut self, run: FloatOutBoyRunState) {
+        self.all_data_payloads
+            .set_ride_state(self.all_data_payloads.ride_state().with_run_state(run));
     }
 
     pub(in crate::package) fn park_persistence_for_test(&mut self, now: SystemInstant) -> bool {

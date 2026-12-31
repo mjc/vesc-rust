@@ -7,15 +7,16 @@ use super::FloatOutBoyShared;
 use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot, packet_response};
 use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
-use vescpkg_rs::InlineBytes;
-use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects};
+use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, InlineBytes, PackedWords};
 
 /// Zero-sized capability tag for the `AppData` -> `Main` command queue producer.
 pub(in crate::package) struct MainCmdProdTag;
 
 pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
+// The last two bytes hold payload length and command order in the same snapshot.
+pub(super) type PendingTune = PackedWords<{ (RT_TUNE_FULL_MAX_LEN + 2).div_ceil(4) }>;
 
-/// The command ring orders every write. Only long tunes use the payload FIFO.
+/// Discrete commands stay ordered. Runtime tune packets share one mailbox.
 #[derive(Debug)]
 pub(in crate::package) enum MainCommand {
     CfgSave,
@@ -24,8 +25,6 @@ pub(in crate::package) enum MainCommand {
     Handtest { enabled: bool },
     Flywheel(FloatOutBoyFlywheelRequest),
     TuneDefaults,
-    RtTune(InlineBytes<12>),
-    LongRtTune,
     TuneTilt(InlineBytes<6>),
     TuneOther(InlineBytes<14>),
     TuneOtherWithFlags([u8; 15]),
@@ -38,6 +37,23 @@ pub(in crate::package) enum MainCommand {
 
 const _: () = assert!(core::mem::size_of::<MainCommand>() <= 16);
 
+impl MainCommand {
+    // A tune may replace another tune across Save, but must stay on the
+    // correct side of commands that change tuning or gate it by mode.
+    pub(super) fn orders_tune(&self) -> bool {
+        matches!(
+            self,
+            Self::Handtest { .. }
+                | Self::Flywheel(_)
+                | Self::TuneDefaults
+                | Self::Booster(_)
+                | Self::TuneTilt(_)
+                | Self::TuneOther(_)
+                | Self::TuneOtherWithFlags(_)
+        )
+    }
+}
+
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
     lcm_config: LcmSyncSnapshot,
@@ -45,6 +61,7 @@ pub struct FloatOutBoyAppData {
     lights_override_mask: u8,
     lights_override_value: u8,
     lights_cmd_seq: u8,
+    tune_order: u8,
 }
 
 impl FloatOutBoyAppData {
@@ -58,6 +75,7 @@ impl FloatOutBoyAppData {
             lights_override_mask: 0,
             lights_override_value: 0,
             lights_cmd_seq: 0,
+            tune_order: 0,
         })
     }
 
@@ -78,34 +96,32 @@ impl FloatOutBoyAppData {
         self.lcm_config
     }
 
-    fn push_runtime_tune(&mut self, shared: &FloatOutBoyShared, payload: &[u8]) -> bool {
-        // Bytes 12..16 form a single optional group. The editor ignores
-        // incomplete groups, so at most 12 bytes are meaningful below 16.
-        if payload.len() < 16 {
-            return self.push_main_cmd(
-                shared,
-                MainCommand::RtTune(InlineBytes::from_prefix(payload)),
-            );
-        }
-
-        // AppData owns the only producer for both queues. Once there is a
-        // command slot, Main can only free more. Publish the bytes before
-        // their command so Main can never observe a marker without a payload.
-        let commands = &shared.main_cmd_queue;
-        commands.len() < commands.capacity()
-            && shared
-                .tune_payloads
-                .push(&mut self.main_cmd_tx, InlineBytes::from_prefix(payload))
-                .is_ok()
-            && self.push_main_cmd(shared, MainCommand::LongRtTune)
+    fn stage_runtime_tune(&self, shared: &FloatOutBoyShared, payload: &[u8]) {
+        let mut words = PendingTune::from_bytes_le(payload);
+        words.with_bytes_le_mut(|bytes| {
+            // Store length and order in the last word, overwriting any wire extension.
+            if let Some([len, edits]) = bytes.last_chunk_mut::<2>() {
+                *len = u8::try_from(payload.len().min(RT_TUNE_FULL_MAX_LEN)).unwrap_or_default();
+                *edits = self.tune_order;
+            }
+        });
+        shared.pending_tune.stage_ref(&words);
     }
 
     #[inline]
     fn push_main_cmd(&mut self, shared: &FloatOutBoyShared, cmd: MainCommand) -> bool {
-        shared
+        let ordered = cmd.orders_tune();
+        if shared
             .main_cmd_queue
             .push(&mut self.main_cmd_tx, cmd)
-            .is_ok()
+            .is_err()
+        {
+            return false;
+        }
+        if ordered {
+            self.tune_order = self.tune_order.wrapping_add(1);
+        }
+        true
     }
 }
 
@@ -355,7 +371,10 @@ where
         Command::Flywheel => FloatOutBoyFlywheelRequest::from_payload(payload)
             .is_some_and(|request| enqueue(MainCommand::Flywheel(request))),
         Command::TuneDefaults => enqueue(MainCommand::TuneDefaults),
-        Command::RtTune => app_data.push_runtime_tune(shared, payload),
+        Command::RtTune => {
+            app_data.stage_runtime_tune(shared, payload);
+            true
+        }
         Command::TuneTilt => enqueue(MainCommand::TuneTilt(InlineBytes::from_prefix(payload))),
         Command::TuneOther => enqueue(match payload.first_chunk() {
             Some(&full) => MainCommand::TuneOtherWithFlags(full),

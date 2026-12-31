@@ -164,21 +164,56 @@ fn drain_aux_events_queue(
     }
 }
 
+fn apply_pending_tune(
+    state: &mut FloatOutBoyPackageState,
+    bytes: &[u8],
+    order: u8,
+    now: SystemInstant,
+) -> bool {
+    let Some((wire, &[len, edits])) = bytes.split_last_chunk::<2>() else {
+        return false;
+    };
+    if edits != order {
+        return false;
+    }
+    // Consume even a ride-guard rejection. It must never replay after dismount.
+    if let Some(payload) = wire.get(..usize::from(len)) {
+        state.apply_tune_config(TuneCommand::Runtime, payload, now);
+    }
+    true
+}
+
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_main_cmd_queue(
     shared: &FloatOutBoyShared,
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
+    tune_order: &mut u8,
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
     should_terminate: bool,
 ) -> bool {
     let mut wrote_flash = false;
-    // A producer refilling the ring cannot extend this tick indefinitely.
-    for _ in 0..shared.main_cmd_queue.capacity() {
+    // Snapshot the command count first so a racing Save cannot overtake its tune.
+    // At most 16 edits can be outstanding, so the wrapping byte is unambiguous.
+    let count = shared.main_cmd_queue.len();
+    let mut pending = shared.pending_tune.read_unapplied();
+    for index in 0..=count {
+        if let Some((seq, words)) = &pending
+            && words.with_bytes_le(|bytes| apply_pending_tune(state, bytes, *tune_order, now))
+        {
+            shared.pending_tune.mark_applied(*seq);
+            pending = None;
+        }
+        if index == count {
+            break;
+        }
         let Some(cmd) = shared.main_cmd_queue.pop(main_rx) else {
             break;
         };
+        if cmd.orders_tune() {
+            *tune_order = tune_order.wrapping_add(1);
+        }
         match cmd {
             MainCommand::CfgSave => {
                 state.request_active_config_persistence();
@@ -198,14 +233,6 @@ fn drain_main_cmd_queue(
             MainCommand::Flywheel(request) => {
                 if let Some(kind) = state.prepare_flywheel_request_at(request, None) {
                     state.queue_config_restore(kind);
-                }
-            }
-            MainCommand::RtTune(bytes) => {
-                state.apply_tune_config(TuneCommand::Runtime, bytes.as_slice(), now);
-            }
-            MainCommand::LongRtTune => {
-                if let Some(bytes) = shared.tune_payloads.pop(main_rx) {
-                    state.apply_tune_config(TuneCommand::Runtime, bytes.as_slice(), now);
                 }
             }
             MainCommand::TuneDefaults => {
@@ -237,6 +264,7 @@ fn drain_main_cmd_queue(
 pub(in crate::package) fn drain_main_inputs(
     shared: &FloatOutBoyShared,
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
+    tune_order: &mut u8,
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
@@ -247,8 +275,15 @@ pub(in crate::package) fn drain_main_inputs(
     if !shared.aux_events.is_empty() {
         drain_aux_events_queue(shared, main_rx, state);
     }
-    !shared.main_cmd_queue.is_empty()
-        && drain_main_cmd_queue(shared, main_rx, state, io, now, should_terminate)
+    drain_main_cmd_queue(
+        shared,
+        main_rx,
+        tune_order,
+        state,
+        io,
+        now,
+        should_terminate,
+    )
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -433,6 +468,7 @@ pub(crate) struct FloatOutBoyMainWorker {
     backup_failed_at: Option<SystemInstant>,
     footpad_adcs: Option<(vescpkg_rs::OwnedAnalogPin, vescpkg_rs::OwnedAnalogPin)>,
     freq_check_counter: u8,
+    tune_order: u8,
 }
 
 impl FloatOutBoyMainWorker {
@@ -525,6 +561,7 @@ impl FloatOutBoyMainWorker {
                 let wrote_in_drain = drain_main_inputs(
                     shared,
                     &mut self.seed.tx.rx,
+                    &mut self.tune_order,
                     state,
                     io,
                     drain_now,
@@ -607,6 +644,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
             backup_failed_at: None,
             footpad_adcs: None,
             freq_check_counter: 0,
+            tune_order: 0,
         };
         worker.acquire_footpad_adcs(fw.gpio());
         Some(worker)

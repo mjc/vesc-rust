@@ -20,6 +20,7 @@ impl super::FloatOutBoyAppData {
             lights_override_mask: 0,
             lights_override_value: 0,
             lights_cmd_seq: 0,
+            tune_order: 0,
         }
     }
 }

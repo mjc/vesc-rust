@@ -37,7 +37,15 @@ pub(in crate::package) fn drain_main_inputs_only_for_test(
 ) {
     let should_terminate = io.firmware().threads().should_terminate();
     let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        let _ = drain_main_inputs(shared, &mut seed.tx.rx, state, io, now, should_terminate);
+        let _ = drain_main_inputs(
+            shared,
+            &mut seed.tx.rx,
+            &mut 0,
+            state,
+            io,
+            now,
+            should_terminate,
+        );
         let _ = execute_pending_persistence(state, io, now, should_terminate);
     });
 }
@@ -50,7 +58,15 @@ pub(in crate::package) fn flush_main_inputs_for_test(
 ) {
     let should_terminate = io.firmware().threads().should_terminate();
     let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        let _ = drain_main_inputs(shared, &mut seed.tx.rx, state, io, now, should_terminate);
+        let _ = drain_main_inputs(
+            shared,
+            &mut seed.tx.rx,
+            &mut 0,
+            state,
+            io,
+            now,
+            should_terminate,
+        );
         let _ = execute_pending_persistence(state, io, now, should_terminate);
         shared.publish_snapshots(state, &mut seed.tx, None, true);
         shared.publish_main_to_aux(state, &mut seed.tx.tx, None);
