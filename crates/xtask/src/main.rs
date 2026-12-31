@@ -1427,7 +1427,12 @@ fn run_thumb_dispatch_smoke(root: &Path) -> Result<(), String> {
     )?;
     let disassembly = command_stdout(
         Command::new(llvm_dir.join("llvm-objdump"))
-            .args(["-d", "--symbol-description"])
+            .args([
+                "-d",
+                "--no-show-raw-insn",
+                "--no-leading-addr",
+                "--demangle",
+            ])
             .arg(&object),
     )?;
     let manifest_text = read_text(&manifest)?;
@@ -1462,74 +1467,102 @@ fn resolve_sysroot_llvm_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(llvm_dir)
 }
 
+#[derive(Clone, Copy)]
+enum DispatchRule {
+    SlotLoadOnly,
+    LoadThenBx,
+    LoadThenCbz,
+    LoadCbzThenBlx,
+}
+
 fn verify_thumb_dispatch(manifest: &str, disassembly: &str) -> Result<(), String> {
-    for (symbol, slot_name) in [
-        ("sleep_us", "sleep_us"),
-        ("can_transmit_sid", "can_transmit_sid"),
-        ("can_get_status_msg_id", "can_get_status_msg_id"),
-        ("printf", "printf"),
-        ("f_i", "f_i"),
-        ("system_time_ticks", "system_time_ticks"),
-        ("thread_set_priority", "thread_set_priority"),
+    for (symbol, rule) in [
+        ("sleep_us", DispatchRule::LoadThenBx),
+        ("can_transmit_sid", DispatchRule::SlotLoadOnly),
+        ("can_get_status_msg_id", DispatchRule::LoadThenCbz),
+        ("printf", DispatchRule::SlotLoadOnly),
+        ("f_i", DispatchRule::SlotLoadOnly),
+        ("system_time_ticks", DispatchRule::LoadCbzThenBlx),
+        ("thread_set_priority", DispatchRule::SlotLoadOnly),
     ] {
-        let slot = manifest_slot_index(manifest, slot_name)?;
+        let slot = manifest_slot_index(manifest, symbol)?;
         let expected_offset = format!("#0x{:x}", slot * 4);
-        let block = function_disassembly(disassembly, symbol).ok_or_else(|| {
-            format!("missing `{symbol}` disassembly block in thumb-dispatch-smoke")
+        let lines = function_lines(disassembly, symbol)?;
+        verify_function_sequence(lines, &expected_offset, rule).map_err(|reason| {
+            format!("`{symbol}` {reason} (slot {slot}, offset {expected_offset})")
         })?;
-        let has_ldr_offset = block
-            .lines()
-            .any(|line| line.contains("ldr.w") && line_has_exact_offset(line, &expected_offset));
-        if !has_ldr_offset {
-            return Err(format!(
-                "`{symbol}` disassembly missing `ldr.w ... {expected_offset}` (slot {slot})"
-            ));
-        }
-    }
-
-    let sleep_block = function_disassembly(disassembly, "sleep_us")
-        .ok_or_else(|| "missing `sleep_us` disassembly block".to_owned())?;
-    if !contains_bx_r1(&sleep_block) {
-        return Err("`sleep_us` missing `bx r1` indirect branch".to_owned());
-    }
-
-    let ticks_block = function_disassembly(disassembly, "system_time_ticks")
-        .ok_or_else(|| "missing `system_time_ticks` disassembly block".to_owned())?;
-    if !ticks_block.contains("cbz") || !ticks_block.contains("blx") {
-        return Err("`system_time_ticks` missing `cbz`/`blx` dispatch sequence".to_owned());
-    }
-
-    let status_block = function_disassembly(disassembly, "can_get_status_msg_id")
-        .ok_or_else(|| "missing `can_get_status_msg_id` disassembly block".to_owned())?;
-    if !status_block.contains("cbz") {
-        return Err("`can_get_status_msg_id` missing `cbz` null check".to_owned());
     }
     Ok(())
 }
 
-fn line_has_exact_offset(line: &str, expected_offset: &str) -> bool {
-    let mut rest = line;
-    while let Some(pos) = rest.find(expected_offset) {
-        let Some(tail) = rest.get(pos + expected_offset.len()..) else {
-            break;
-        };
-        if !tail
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            return true;
+fn verify_function_sequence<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    expected_offset: &str,
+    rule: DispatchRule,
+) -> Result<(), &'static str> {
+    // LLVM can choose any scratch register. Follow the first matching load,
+    // skipping only instructions that cannot overwrite its destination.
+    let mut instructions = lines
+        .filter_map(parse_instruction)
+        .filter(|(op, _)| !matches!(*op, "push" | "nop"));
+    let reg = instructions
+        .find_map(|(op, operands)| {
+            let (dest, offset) = parse_slot_load(op, operands)?;
+            (offset == expected_offset).then_some(dest)
+        })
+        .ok_or("missing expected `ldr.w` slot load")?;
+
+    match rule {
+        DispatchRule::SlotLoadOnly => Ok(()),
+        DispatchRule::LoadThenBx => (instructions.next() == Some(("bx", reg)))
+            .then_some(())
+            .ok_or("missing `bx` to loaded slot register"),
+        DispatchRule::LoadThenCbz | DispatchRule::LoadCbzThenBlx => {
+            if !matches!(instructions.next(), Some(("cbz", args)) if is_cbz_on(args, reg)) {
+                return Err("missing `cbz` null check on loaded slot register");
+            }
+            if matches!(rule, DispatchRule::LoadCbzThenBlx)
+                && instructions.next() != Some(("blx", reg))
+            {
+                return Err("missing `blx` to null-checked slot register");
+            }
+            Ok(())
         }
-        rest = tail;
     }
-    false
 }
 
-fn contains_bx_r1(block: &str) -> bool {
-    block.lines().any(|line| {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        tokens.windows(2).any(|pair| pair == ["bx", "r1"])
-    })
+fn parse_instruction(line: &str) -> Option<(&str, &str)> {
+    let code = line.split(['@', ';']).next()?.trim();
+    let (mnemonic, operands) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+    if mnemonic.is_empty() || mnemonic.starts_with('.') || mnemonic.ends_with(':') {
+        return None;
+    }
+    Some((mnemonic, operands.trim()))
+}
+
+fn is_gp_reg(token: &str) -> bool {
+    matches!(
+        token,
+        "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8" | "r9" | "r10" | "r11" | "r12"
+    )
+}
+
+fn parse_slot_load<'a>(mnemonic: &str, operands: &'a str) -> Option<(&'a str, &'a str)> {
+    if mnemonic != "ldr.w" {
+        return None;
+    }
+    let (dest, addr) = operands.split_once(',')?;
+    let dest = dest.trim();
+    let inner = addr.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let (base, offset) = inner.split_once(',')?;
+    let offset = offset.trim();
+    (is_gp_reg(dest) && is_gp_reg(base.trim()) && !offset.contains(',')).then_some((dest, offset))
+}
+
+fn is_cbz_on(operands: &str, reg: &str) -> bool {
+    operands
+        .split_once(',')
+        .is_some_and(|(lhs, target)| lhs.trim() == reg && !target.trim().is_empty())
 }
 
 fn manifest_slot_index(manifest: &str, slot_name: &str) -> Result<usize, String> {
@@ -1563,30 +1596,26 @@ fn manifest_slot_index(manifest: &str, slot_name: &str) -> Result<usize, String>
     ))
 }
 
-fn function_disassembly(disassembly: &str, symbol: &str) -> Option<String> {
-    let target = format!("{symbol}>:");
-    let mut captured = String::new();
-    let mut in_block = false;
-    for line in disassembly.lines() {
-        if !in_block {
-            if line.contains('<') && line.ends_with(&target) {
-                in_block = true;
-                captured.push_str(line);
-                captured.push('\n');
-            }
-            continue;
-        }
-        if line.trim().is_empty() {
-            in_block = false;
-            continue;
-        }
-        captured.push_str(line);
-        captured.push('\n');
+fn function_lines<'a>(
+    disassembly: &'a str,
+    symbol: &str,
+) -> Result<impl Iterator<Item = &'a str>, String> {
+    let target = format!("<vescpkg_rs_sys::raw::{symbol}>:");
+    let mut lines = disassembly.lines();
+    if !lines.any(|line| line.trim() == target) {
+        return Err(format!(
+            "missing `{symbol}` disassembly block in thumb-dispatch-smoke"
+        ));
     }
-    match captured.is_empty() {
-        true => None,
-        false => Some(captured),
+    if lines.clone().any(|line| line.trim() == target) {
+        return Err(format!(
+            "ambiguous `{symbol}` disassembly blocks in thumb-dispatch-smoke"
+        ));
     }
+    Ok(lines.take_while(|line| {
+        let line = line.trim();
+        !(line.is_empty() || line.starts_with('<') && line.ends_with(">:"))
+    }))
 }
 
 fn cargo_status(root: &Path, args: &[&str]) -> Result<(), String> {
@@ -1734,9 +1763,9 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeployTarget, SimpleTask, Task, build_deploy_args, contains_bx_r1,
-        contains_sys_crate_reference, function_disassembly, has_forbid_or_deny_unsafe,
-        manifest_slot_index, parse_args, repo_root, run_safe_example_check, verify_thumb_dispatch,
+        DeployTarget, SimpleTask, Task, build_deploy_args, contains_sys_crate_reference,
+        function_lines, has_forbid_or_deny_unsafe, manifest_slot_index, parse_args, repo_root,
+        run_safe_example_check, verify_thumb_dispatch,
     };
 
     #[test]
@@ -1752,63 +1781,131 @@ pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 2] = [
     }
 
     #[test]
-    fn function_disassembly_extracts_exact_block() {
+    fn function_lines_extracts_exact_demangled_block_only() {
         let asm = "\
-00000000 <sleep_us>:
-   0: ldr.w r1, [r0, #0x30]
-   4: bx r1
+<vescpkg_rs_sys::raw::my_sleep_us>:
+\tldr.w\tr2, [r1, #0x30]
+\tbx\tr2
 
-00000008 <can_get_status_msg_id>:
-   8: cbz r1, 0x10
+<vescpkg_rs_sys::raw::sleep_us>:
+\tldr.w\tr2, [r1, #0x30]
+\tbx\tr2
+<vescpkg_rs_sys::raw::can_get_status_msg_id>:
+\tcbz\tr1, 0x10
 ";
-        let block = function_disassembly(asm, "sleep_us").expect("sleep block");
-        assert!(block.contains("ldr.w r1, [r0, #0x30]"));
-        assert!(contains_bx_r1(&block));
-        assert!(!block.contains("can_get_status_msg_id"));
+        let lines: Vec<_> = function_lines(asm, "sleep_us")
+            .expect("sleep block")
+            .collect();
+        assert_eq!(lines, vec!["\tldr.w\tr2, [r1, #0x30]", "\tbx\tr2"]);
+
+        for bad in [
+            "<sleep_us>:\n\tldr.w\tr2, [r1, #0x30]\n\tbx\tr2\n",
+            "  @ <vescpkg_rs_sys::raw::sleep_us>:\n\tldr.w\tr2, [r1, #0x30]\n",
+            "<vescpkg_rs_sys::raw::sleep_us>:\n\tldr.w\tr2, [r1, #0x30]\n\n<vescpkg_rs_sys::raw::sleep_us>:\n\tbx\tr2\n",
+        ] {
+            assert!(function_lines(bad, "sleep_us").is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]
-    fn thumb_dispatch_smoke_validator_enforces_offsets_and_branches() {
+    fn thumb_dispatch_smoke_validator_enforces_offsets_and_sequences() {
         let manifest = "\
 pub(crate) const ALL_SLOTS: [crate::VescIfSlot; 7] = [
-    crate::VescIfSlot::with_header_line(\"sleep_us\", 4, 10),
-    crate::VescIfSlot::with_header_line(\"can_transmit_sid\", 8, 11),
-    crate::VescIfSlot::with_header_line(\"can_get_status_msg_id\", 12, 12),
-    crate::VescIfSlot::with_header_line(\"printf\", 16, 13),
-    crate::VescIfSlot::with_header_line(\"f_i\", 20, 14),
-    crate::VescIfSlot::with_header_line(\"system_time_ticks\", 24, 15),
-    crate::VescIfSlot::with_header_line(\"thread_set_priority\", 28, 16),
+    crate::VescIfSlot::with_header_line(\"sleep_us\", 168, 10),
+    crate::VescIfSlot::with_header_line(\"can_transmit_sid\", 248, 11),
+    crate::VescIfSlot::with_header_line(\"can_get_status_msg_id\", 304, 12),
+    crate::VescIfSlot::with_header_line(\"printf\", 180, 13),
+    crate::VescIfSlot::with_header_line(\"f_i\", 916, 14),
+    crate::VescIfSlot::with_header_line(\"system_time_ticks\", 952, 15),
+    crate::VescIfSlot::with_header_line(\"thread_set_priority\", 1004, 16),
 ];
 ";
         let asm = "\
-0 <sleep_us>:
-  ldr.w r1, [r0, #0x4]
-  bx r1
+<vescpkg_rs_sys::raw::sleep_us>:
+\tldr\tr1, [pc, #0x4] @ 0x4b8c <vescpkg_rs_sys::raw::sleep_us+0x8>
+\tldr.w\tr2, [r1, #0xa8]
+\tbx\tr2
+    4b8c: 00 f8 00 10  \t.word\t0x1000f800
 
-10 <can_transmit_sid>:
-  ldr.w r1, [r0, #0x8]
+<vescpkg_rs_sys::raw::can_transmit_sid>:
+\tldr.w\tr0, [r1, #0xf8]
 
-20 <can_get_status_msg_id>:
-  ldr.w r1, [r0, #0xc]
-  cbz r1, 0x24
+<vescpkg_rs_sys::raw::can_get_status_msg_id>:
+\tldr.w\tr2, [r0, #0x130]
+\tcbz\tr2, 0x4300 <vescpkg_rs_sys::raw::can_get_status_msg_id+0x18> @ imm = #0xa
 
-30 <printf>:
-  ldr.w r1, [r0, #0x10]
+<vescpkg_rs_sys::raw::printf>:
+\tldr.w\tr1, [r2, #0xb4]
 
-40 <f_i>:
-  ldr.w r1, [r0, #0x14]
+<vescpkg_rs_sys::raw::f_i>:
+\tldr.w\tr2, [r3, #0x394]
 
-50 <system_time_ticks>:
-  ldr.w r1, [r0, #0x18]
-  cbz r1, 0x56
-  blx r1
+<vescpkg_rs_sys::raw::system_time_ticks>:
+\tldr.w\tr0, [r1, #0x3b8]
+\tcbz\tr0, 0x40a8 <vescpkg_rs_sys::raw::system_time_ticks+0x10> @ imm = #0x6
+\tpush\t{r7, lr}
+\tblx\tr0
 
-60 <thread_set_priority>:
-  ldr.w r1, [r0, #0x1c]
+<vescpkg_rs_sys::raw::thread_set_priority>:
+\tldr.w\tr4, [r1, #0x3ec]
 ";
-        verify_thumb_dispatch(manifest, asm).expect("valid thumb dispatch");
-        assert!(verify_thumb_dispatch(manifest, &asm.replace("bx r1", "bx r2")).is_err());
-        assert!(verify_thumb_dispatch(manifest, &asm.replace("#0x1c", "#0x20")).is_err());
+        verify_thumb_dispatch(manifest, asm).expect("valid demangled thumb dispatch");
+
+        let other_reg = asm
+            .replace("ldr.w\tr2, [r1, #0xa8]", "ldr.w\tr1, [r0, #0xa8]")
+            .replace("bx\tr2", "bx\tr1");
+        assert_ne!(other_reg, asm);
+        verify_thumb_dispatch(manifest, &other_reg).expect("another scratch register");
+        for (case, needle, replacement) in [
+            ("mismatched bx reg", "bx\tr2", "bx\tr1"),
+            ("wrong slot offset", "#0xa8", "#0xa4"),
+            ("offset prefix collision", "#0xa8", "#0xa80"),
+            (
+                "commented load",
+                "ldr.w\tr2, [r1, #0xa8]",
+                "nop @ ldr.w r2, [r1, #0xa8]",
+            ),
+            ("commented branch", "bx\tr2", "nop @ bx r2"),
+            (
+                "sp base",
+                "ldr.w\tr2, [r1, #0xa8]",
+                "ldr.w\tr2, [sp, #0xa8]",
+            ),
+            (
+                "writeback",
+                "ldr.w\tr2, [r1, #0xa8]",
+                "ldr.w\tr2, [r1, #0xa8]!",
+            ),
+            ("clobbered reg", "bx\tr2", "mov\tr2, r0\n\tbx\tr2"),
+            (
+                "wrong-slot reload",
+                "bx\tr2",
+                "ldr.w\tr2, [r1, #0x4]\n\tbx\tr2",
+            ),
+            ("cbz before bx", "bx\tr2", "cbz\tr2, 0x10\n\tbx\tr2"),
+            (
+                "bx before load",
+                "\tldr.w\tr2, [r1, #0xa8]\n\tbx\tr2",
+                "\tbx\tr2\n\tldr.w\tr2, [r1, #0xa8]",
+            ),
+            ("wrong symbol", "raw::sleep_us", "raw::my_sleep_us"),
+            ("wrong ticks cbz reg", "cbz\tr0, 0x40a8", "cbz\tr1, 0x40a8"),
+            ("wrong ticks blx reg", "blx\tr0", "blx\tr2"),
+            (
+                "clobber between cbz and blx",
+                "push\t{r7, lr}",
+                "mov\tr0, r2",
+            ),
+            ("wrong status cbz reg", "cbz\tr2, 0x4300", "cbz\tr0, 0x4300"),
+            ("wrong trailing slot offset", "#0x3ec", "#0x3f0"),
+        ] {
+            let mutated = asm.replace(needle, replacement);
+            assert_ne!(mutated, asm, "test case `{case}` did not mutate input");
+            assert!(
+                verify_thumb_dispatch(manifest, &mutated).is_err(),
+                "expected rejection for `{case}`"
+            );
+        }
     }
 
     #[test]
