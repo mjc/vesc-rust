@@ -858,6 +858,85 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         }
     }
 
+    /// Encode a selected reply into caller-provided storage.
+    ///
+    /// Returns the number of bytes written, or `None` when there is no reply or
+    /// the buffer cannot hold its fixed header. Data replies contain only whole records.
+    #[must_use]
+    pub fn write_reply<const HEADER_SIZE: usize, const DATA_RESPONSE_CAPACITY: usize>(
+        &self,
+        action: DataRecorderReply,
+        protocol: &DataRecorderProtocol<HEADER_SIZE, DATA_RESPONSE_CAPACITY>,
+        reported_capacity: Option<usize>,
+        response: &mut [u8],
+    ) -> Option<usize> {
+        match action {
+            DataRecorderReply::None => None,
+            DataRecorderReply::Status => {
+                let duration = reported_capacity
+                    .map_or_else(
+                        || self.records.recording_duration_centiseconds(),
+                        |capacity| {
+                            self.records
+                                .recording_duration_centiseconds_at_capacity(capacity)
+                        },
+                    )
+                    .to_be_bytes();
+                response.get_mut(..7)?.copy_from_slice(&[
+                    protocol.package_id,
+                    protocol.status_command,
+                    u8::from(self.has_capability()),
+                    self.flags().bits(),
+                    self.records.decimation().get(),
+                    duration[0],
+                    duration[1],
+                ]);
+                Some(7)
+            }
+            DataRecorderReply::Header => {
+                if HEADER_SIZE < 6 {
+                    return None;
+                }
+                let header = response.get_mut(..HEADER_SIZE)?;
+                header.copy_from_slice(&protocol.header);
+                *header.get_mut(1)? = protocol.header_command;
+                header.get_mut(2..6)?.copy_from_slice(
+                    &u32::try_from(self.records.len())
+                        .unwrap_or(u32::MAX)
+                        .to_be_bytes(),
+                );
+                Some(HEADER_SIZE)
+            }
+            DataRecorderReply::Data(offset) => {
+                if self.records.is_empty() {
+                    return None;
+                }
+                let (header, data) = response.split_at_mut_checked(6)?;
+                let offset_bytes = offset.to_be_bytes();
+                header.copy_from_slice(&[
+                    protocol.package_id,
+                    protocol.data_command,
+                    offset_bytes[0],
+                    offset_bytes[1],
+                    offset_bytes[2],
+                    offset_bytes[3],
+                ]);
+                let mut written = 6;
+                let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
+                if RECORD_SIZE != 0 {
+                    for target in data.as_chunks_mut::<RECORD_SIZE>().0 {
+                        if !self.records.read_into(index, target) {
+                            break;
+                        }
+                        written += RECORD_SIZE;
+                        index = index.saturating_add(1);
+                    }
+                }
+                Some(written)
+            }
+        }
+    }
+
     /// Apply one recorder request and emit its standard package wire response, if any.
     pub fn reply_to_request<const HEADER_SIZE: usize, const DATA_RESPONSE_CAPACITY: usize>(
         &mut self,
@@ -866,55 +945,42 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         reported_capacity: Option<usize>,
         reply: &mut impl FnMut(&[u8]) -> bool,
     ) {
-        match self.handle_request(payload) {
+        let action = self.handle_request(payload);
+        match action {
             DataRecorderReply::None => {}
             DataRecorderReply::Status => {
-                let duration = reported_capacity.map_or_else(
-                    || self.records.recording_duration_centiseconds(),
-                    |capacity| {
-                        self.records
-                            .recording_duration_centiseconds_at_capacity(capacity)
-                    },
-                );
-                let duration = duration.to_be_bytes();
-                let response = [
-                    protocol.package_id,
-                    protocol.status_command,
-                    u8::from(self.has_capability()),
-                    self.flags().bits(),
-                    self.records.decimation().get(),
-                    duration[0],
-                    duration[1],
-                ];
-                let _ = reply(&response);
+                let mut response = [0; 7];
+                if let Some(len) =
+                    self.write_reply(action, protocol, reported_capacity, &mut response)
+                {
+                    let _ = reply(response.get(..len).unwrap_or_default());
+                }
             }
             DataRecorderReply::Header => {
-                let mut response = protocol.header;
-                let count = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
-                if let Some(command) = response.get_mut(1) {
-                    *command = protocol.header_command;
-                }
-                if let Some(target) = response.get_mut(2..6) {
-                    target.copy_from_slice(&count.to_be_bytes());
-                    let _ = reply(&response);
+                let mut response = [0; HEADER_SIZE];
+                if let Some(len) =
+                    self.write_reply(action, protocol, reported_capacity, &mut response)
+                {
+                    let _ = reply(response.get(..len).unwrap_or_default());
                 }
             }
-            DataRecorderReply::Data(offset) => {
-                let mut response =
-                    vesc_protocol::buffer::FixedBuffer::<DATA_RESPONSE_CAPACITY>::new();
-                response.push(protocol.package_id);
-                response.push(protocol.data_command);
-                response.push_u32(offset);
-                let mut sample_index = usize::try_from(offset).unwrap_or(usize::MAX);
-                while response.remaining() >= RECORD_SIZE {
-                    let Some(sample) = self.records.get(sample_index) else {
-                        break;
-                    };
-                    response.extend(&sample);
-                    sample_index = sample_index.saturating_add(1);
-                }
-                if !self.records.is_empty() {
-                    let _ = reply(response.as_bytes());
+            DataRecorderReply::Data(_) => {
+                // The original fixed writer emitted a truncated prefix for capacities below six.
+                if DATA_RESPONSE_CAPACITY < 6 {
+                    let mut prefix = [0; 6];
+                    if self
+                        .write_reply(action, protocol, reported_capacity, &mut prefix)
+                        .is_some()
+                    {
+                        let _ = reply(prefix.get(..DATA_RESPONSE_CAPACITY).unwrap_or_default());
+                    }
+                } else {
+                    let mut response = [0; DATA_RESPONSE_CAPACITY];
+                    if let Some(len) =
+                        self.write_reply(action, protocol, reported_capacity, &mut response)
+                    {
+                        let _ = reply(response.get(..len).unwrap_or_default());
+                    }
                 }
             }
         }
@@ -1309,6 +1375,38 @@ mod tests {
         assert_eq!(replies[0], [101, 41, 1, 0b111, 1, 0, 4]);
         assert_eq!(replies[1], [101, 42, 0, 0, 0, 1, 9]);
         assert_eq!(replies[2], [101, 43, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn recorder_reply_writes_whole_records_and_preserves_short_sdk_prefix() {
+        let mut recorder = DataRecorder::<[u8; 6], 2>::new([0; 6], NonZeroU16::new(100).unwrap());
+        assert!(recorder.records_mut().push(&[10, 11]));
+        assert!(recorder.records_mut().push(&[12, 13]));
+        let protocol = DataRecorderProtocol::<7, 3>::new(101, 41, 42, 43, [101, 0, 0, 0, 0, 0, 9]);
+        let action = DataRecorderReply::Data(0);
+        let mut short = [0xaa; 5];
+        assert_eq!(
+            recorder.write_reply(action, &protocol, None, &mut short),
+            None
+        );
+        assert_eq!(short, [0xaa; 5]);
+        let mut response = [0xaa; 9];
+        assert_eq!(
+            recorder.write_reply(action, &protocol, None, &mut response),
+            Some(8)
+        );
+        assert_eq!(response, [101, 43, 0, 0, 0, 0, 10, 11, 0xaa]);
+        assert_eq!(
+            recorder.write_reply(DataRecorderReply::Data(9), &protocol, None, &mut response),
+            Some(6)
+        );
+        assert_eq!(&response[..6], &[101, 43, 0, 0, 0, 9]);
+        let mut emitted = std::vec::Vec::new();
+        recorder.reply_to_request(&[2, 2, 0, 0, 0, 0], &protocol, None, &mut |bytes| {
+            emitted.push(bytes.to_vec());
+            true
+        });
+        assert_eq!(emitted, [[101, 43, 0]]);
     }
 
     #[test]
