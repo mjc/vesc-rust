@@ -698,6 +698,19 @@ pub(in crate::package) struct AppDataChannelPerms {
 
 const _: () = assert!(core::mem::size_of::<AppDataChannelPerms>() == 0);
 
+#[cfg(not(feature = "alloc"))]
+type InternalLedDmaStorage =
+    vescpkg_rs::leds::DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }>;
+#[cfg(feature = "alloc")]
+type InternalLedDmaStorage = ();
+
+#[cfg(not(feature = "alloc"))]
+const fn new_internal_led_dma_storage() -> InternalLedDmaStorage {
+    vescpkg_rs::leds::DmaBuffer::new()
+}
+#[cfg(feature = "alloc")]
+const fn new_internal_led_dma_storage() -> InternalLedDmaStorage {}
+
 /// Package-owned shared domain for Float Out Boy.
 ///
 /// Zero state mutexes: `main_state` is exclusively owned by
@@ -707,6 +720,7 @@ const _: () = assert!(core::mem::size_of::<AppDataChannelPerms>() == 0);
 pub struct FloatOutBoyShared {
     pub(super) main_state: vescpkg_rs::OwnerCell<FloatOutBoyPackageState, MainStateTag>,
     pub(super) aux_leds: vescpkg_rs::OwnerCell<FloatOutBoyInternalLedOwner, AuxLedsTag>,
+    pub(crate) led_dma: InternalLedDmaStorage,
     startup_signal: StartupSignal,
     data_recorder: vescpkg_rs::PackageMutex<DataRecorderDomain>,
     pub(super) main_to_imu: vescpkg_rs::Seqlock<super::imu_callback::MainToImuFast, MainWriterTag>,
@@ -816,6 +830,7 @@ impl FloatOutBoyShared {
                 recorder_active: vescpkg_rs::pin_init::zeroed(),
             },
             startup_signal: StartupSignal::try_new(),
+            led_dma: new_internal_led_dma_storage(),
             data_recorder: vescpkg_rs::PackageMutex::new(
                 data_recorder::default_data_recorder_domain(recorder_rx),
             ),
@@ -849,6 +864,12 @@ impl FloatOutBoyShared {
         &self,
     ) -> Option<super::imu_callback::ImuToMainTelemetry> {
         self.imu_to_main.read()
+    }
+
+    /// Attempt final teardown of the internal LED driver during package stop.
+    #[cfg(not(feature = "alloc"))]
+    pub(crate) fn close_internal_leds(&mut self) {
+        let _ = self.aux_leds.get_mut().close_driver();
     }
 
     /// Read the latest packed runtime flags wait-free.

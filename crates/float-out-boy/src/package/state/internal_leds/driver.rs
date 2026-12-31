@@ -1,8 +1,8 @@
 use crate::leds::{
-    FloatOutBoyHardwareLedsConfig, FloatOutBoyLedColorOrder, FloatOutBoyLedPin,
-    FloatOutBoyLedPinConfig, FloatOutBoyLedRenderer, MAX_LED_STRIP_PIXELS,
+    FloatOutBoyHardwareLedsConfig, FloatOutBoyLedColorOrder, FloatOutBoyLedRenderer,
+    MAX_LED_STRIP_PIXELS,
 };
-use vescpkg_rs::leds::{PixelSink, Ws2812Error, Ws2812Strip};
+use vescpkg_rs::leds::{DmaBuffer, OutputPin, PixelSink, Ws2812Error, Ws2812Strip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyLedStripRole {
@@ -75,30 +75,32 @@ fn strips_byte_count(strips: &[OrderedStrip; 3]) -> Option<usize> {
 
 #[derive(Debug, PartialEq)]
 pub(super) struct FloatOutBoyInternalLedDriver {
-    pin: FloatOutBoyLedPin,
-    pin_config: FloatOutBoyLedPinConfig,
     strips: [OrderedStrip; 3],
     strip: Option<Ws2812Strip>,
-    total_bytes: u16,
 }
 
 impl FloatOutBoyInternalLedDriver {
-    pub(super) fn new(hardware: &FloatOutBoyHardwareLedsConfig) -> Self {
+    #[cfg(test)]
+    pub(super) const fn new() -> Self {
         Self {
-            pin: hardware.pin,
-            pin_config: hardware.pin_config,
-            strips: if hardware.mode.uses_internal_leds() {
-                order_strips(hardware)
-            } else {
-                [EMPTY_STRIP; 3]
-            },
+            strips: [EMPTY_STRIP; 3],
             strip: None,
-            total_bytes: 0,
         }
     }
 
+    #[cfg(not(test))]
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(Self {
+            zeroed {},
+            strips: [EMPTY_STRIP; 3],
+            strip: None,
+        })
+    }
+
     pub(super) fn uses_b6(&self) -> bool {
-        self.pin == FloatOutBoyLedPin::B6
+        self.strip
+            .as_ref()
+            .is_some_and(|strip| strip.pin() == OutputPin::B6)
     }
 
     pub(super) fn required_pulse_count(hardware: FloatOutBoyHardwareLedsConfig) -> Option<usize> {
@@ -109,24 +111,58 @@ impl FloatOutBoyInternalLedDriver {
             .map(|bytes| bytes.saturating_mul(8).saturating_add(1))
     }
 
-    pub(super) fn open(&mut self) -> bool {
-        let Some(pin) = self.pin.ws2812_pin() else {
+    pub(super) fn open_with_buffer(
+        &mut self,
+        hardware: &FloatOutBoyHardwareLedsConfig,
+        dma_buffer: Option<&DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }>>,
+    ) -> bool {
+        if !hardware.mode.uses_internal_leds() {
+            return false;
+        }
+        let slot @ None = &mut self.strip else {
             return false;
         };
-        let Some(total_bytes) = strips_byte_count(&self.strips) else {
+        #[cfg(feature = "alloc")]
+        let _ = dma_buffer;
+        let Some(pin) = hardware.pin.ws2812_pin() else {
             return false;
         };
-        let Ok(mut strip) = Ws2812Strip::open(pin, self.pin_config.into()) else {
+        let strips = order_strips(hardware);
+        let Some(total_bytes) = strips_byte_count(&strips) else {
+            return false;
+        };
+        #[cfg(feature = "alloc")]
+        let opened = Ws2812Strip::open(pin, hardware.pin_config.into());
+        #[cfg(not(feature = "alloc"))]
+        let opened = {
+            let Some(dma_buffer) = dma_buffer else {
+                return false;
+            };
+            // SAFETY: the shared package payload keeps this buffer at a stable
+            // address while claimed, and `FloatOutBoyPackage::stop` retains
+            // the package if teardown fails and leaves the claim set.
+            #[expect(
+                unsafe_code,
+                reason = "package runtime pins the shared DMA buffer in its payload"
+            )]
+            // SAFETY: package stop retains the shared state while DMA owns it.
+            unsafe {
+                dma_buffer.open_ws2812(pin, hardware.pin_config.into())
+            }
+        };
+        let Ok(mut strip) = opened else {
             return false;
         };
         // Send an initial all-off frame immediately so DMA/timer setup errors
         // surface on open and strips stay dark until the first rendered frame.
         if strip.draw(total_bytes, |_| Ok(())).is_err() {
+            if strip.try_stop().is_err() {
+                *slot = Some(strip);
+            }
             return false;
         }
-        let [b0, b1, ..] = total_bytes.to_le_bytes();
-        self.total_bytes = u16::from_le_bytes([b0, b1]);
-        self.strip = Some(strip);
+        self.strips = strips;
+        *slot = Some(strip);
         true
     }
 
@@ -134,13 +170,16 @@ impl FloatOutBoyInternalLedDriver {
         self.strip.as_ref().is_some_and(Ws2812Strip::is_operational)
     }
 
+    pub(super) fn has_strip(&self) -> bool {
+        self.strip.is_some()
+    }
+
     pub(super) fn render(&mut self, renderer: &FloatOutBoyLedRenderer) -> bool {
-        let total_bytes = usize::from(self.total_bytes);
-        if total_bytes == 0 {
-            return false;
-        }
         let strips = &self.strips;
         self.strip.as_mut().is_some_and(|strip| {
+            // The opening frame sets the wire length. Integer division drops
+            // the single trailing reset slot.
+            let total_bytes = strip.pulse_count() / 8;
             strip
                 .draw(total_bytes, |out| encode(strips, renderer, out))
                 .is_ok()
@@ -155,6 +194,11 @@ impl FloatOutBoyInternalLedDriver {
             self.strip = None;
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(super) fn open(&mut self, hardware: &FloatOutBoyHardwareLedsConfig) -> bool {
+        self.open_with_buffer(hardware, Some(tests::dma_buffer()))
     }
 
     #[cfg(all(test, not(target_arch = "arm")))]

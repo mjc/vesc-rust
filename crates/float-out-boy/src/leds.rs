@@ -18,8 +18,7 @@ pub use self::config::{
     FloatOutBoyLedTransition, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
     FloatOutBoyLedsConfig,
 };
-#[cfg(test)]
-pub use self::config::{FloatOutBoyLiftedLedsConfig, FloatOutBoyStatusBarConfig};
+pub(crate) use self::config::{FloatOutBoyLiftedLedsConfig, FloatOutBoyStatusBarConfig};
 pub use self::hardware::FloatOutBoyHardwareLedsConfig;
 pub use self::renderer::FloatOutBoyLedRenderer;
 pub use self::strip_frame::FloatOutBoyLedStripFrame;
@@ -36,6 +35,8 @@ use self::strip_frame::{mul_q8, red_bar_count_u8, refloat_random};
 // the firmware startup stack.
 const MAX_LED_STRIP_PIXELS_U8: u8 = 30;
 pub(crate) const MAX_LED_STRIP_PIXELS: usize = 30;
+/// Pulse slots for the maximum three-strip RGBW hardware frame.
+pub(crate) const MAX_INTERNAL_LED_DMA_PULSES: usize = 3 * MAX_LED_STRIP_PIXELS * 4 * 8 + 1;
 
 /// Packed pixel color in `0xWWRRGGBB` byte order (`to_be_bytes()` yields `[w, r, g, b]`).
 pub(crate) type LedPixel = u32;

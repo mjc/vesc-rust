@@ -75,6 +75,7 @@ impl FloatOutBoyShared {
         let shared = Self {
             main_state,
             aux_leds,
+            led_dma: new_internal_led_dma_storage(),
             startup_signal: StartupSignal::try_new(),
             data_recorder: vescpkg_rs::PackageMutex::new(
                 data_recorder::default_data_recorder_domain(recorder_rx),

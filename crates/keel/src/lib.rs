@@ -1,7 +1,7 @@
 //! Keel Ride boots armed with output inactive until the rider mounts.
 #![no_std]
 #![deny(warnings)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![forbid(unused_extern_crates)]
 #![cfg_attr(
     not(test),
@@ -107,8 +107,21 @@ impl Panel {
 pub use config_store::KeelCustomConfig;
 pub use sample_handoff::Sample;
 
+#[cfg(not(feature = "alloc"))]
+type StatusDmaStorage = vescpkg_rs::leds::DmaBuffer<{ leds::STATUS_LED_DMA_PULSES }>;
+#[cfg(feature = "alloc")]
+type StatusDmaStorage = ();
+
+#[cfg(not(feature = "alloc"))]
+const fn new_status_dma_storage() -> StatusDmaStorage {
+    vescpkg_rs::leds::DmaBuffer::new()
+}
+#[cfg(feature = "alloc")]
+const fn new_status_dma_storage() -> StatusDmaStorage {}
+
 /// Shared package state used by firmware callbacks and the Keel worker.
 pub struct KeelShared {
+    pub(crate) led_dma: StatusDmaStorage,
     pub(crate) session: vescpkg_rs::OwnerCell<Session, channels::WorkerSessionTag>,
     pub(crate) trace: vescpkg_rs::PackageMutex<channels::TraceDomain>,
     pub(crate) trace_frozen: vescpkg_rs::AtomicFlag,
@@ -184,6 +197,7 @@ impl KeelShared {
                 plot_enabled: vescpkg_rs::pin_init::zeroed(),
             },
             session: session,
+            led_dma: new_status_dma_storage(),
             trace: vescpkg_rs::PackageMutex::init_in_place(channels::TraceDomain::init_in_place(
                 Some(trace_rx),
             )),
@@ -428,6 +442,20 @@ impl VescPackage for Keel {
     type AppDataReply = vescpkg_rs::AppDataReplyBuffer<511>;
     type CustomConfig = config_store::KeelCustomConfig;
     type StartTokens = KeelStartTokens;
+
+    fn stop(
+        shared: &mut Self::Shared,
+        _imu: &mut Self::Imu,
+        _app_data: &mut Self::AppData,
+    ) -> vescpkg_rs::PackageStopDisposition {
+        #[cfg(not(feature = "alloc"))]
+        if shared.led_dma.is_claimed() {
+            return vescpkg_rs::PackageStopDisposition::Retain;
+        }
+        #[cfg(feature = "alloc")]
+        let _ = shared;
+        vescpkg_rs::PackageStopDisposition::Drop
+    }
 
     fn init_payload(
         payload: &mut PayloadInit<'_, Self>,

@@ -147,6 +147,9 @@ pub(crate) struct PackageMetadata {
     deny_panic: bool,
     deny_double_soft_float: bool,
     deny_alloc: bool,
+    allow_alloc_feature: Option<String>,
+    #[cfg(any(feature = "cli", test))]
+    resolved_features: BTreeSet<String>,
     #[cfg(any(feature = "cli", test))]
     capabilities: Vec<&'static str>,
     #[cfg(any(feature = "cli", test))]
@@ -164,7 +167,11 @@ impl PackageMetadata {
             strict_writable_and_got: self.audit_builtins,
             deny_panic: deny_panic_override || self.deny_panic,
             deny_double_soft_float: self.deny_double_soft_float,
-            deny_alloc: self.deny_alloc,
+            deny_alloc: self.deny_alloc
+                && !self
+                    .allow_alloc_feature
+                    .as_ref()
+                    .is_some_and(|feature| self.resolved_features.contains(feature)),
         }
     }
 }
@@ -177,6 +184,7 @@ struct VescPackageMetadata {
     deny_panic: bool,
     deny_double_soft_float: bool,
     deny_alloc: bool,
+    allow_alloc_feature: Option<String>,
     qml_fullscreen: bool,
     #[cfg(any(feature = "cli", test))]
     capabilities: BTreeSet<String>,
@@ -191,6 +199,7 @@ impl Default for VescPackageMetadata {
             deny_panic: false,
             deny_double_soft_float: true,
             deny_alloc: false,
+            allow_alloc_feature: None,
             qml_fullscreen: false,
             #[cfg(any(feature = "cli", test))]
             capabilities: BTreeSet::new(),
@@ -242,6 +251,7 @@ fn unsupported_cdylib_error(package: &PackageMetadata) -> BuildError {
 struct CargoArtifacts {
     elf: PathBuf,
     out_dir: Option<PathBuf>,
+    resolved_features: BTreeSet<String>,
 }
 
 const BUILD_STAMP_FILENAME: &str = ".vescpkg-build-stamp.json";
@@ -281,7 +291,7 @@ pub(crate) fn build_package_artifacts_with_metadata_and_dirs(
     dirs: &BuildTargetDirs,
 ) -> Result<PackageArtifactPaths, BuildError> {
     validate_target(&options.target)?;
-    let package = resolve_selection(root, metadata, options)?;
+    let mut package = resolve_selection(root, metadata, options)?;
     require_buildable_payload(&package)?;
     let artifacts = cargo_build(
         root,
@@ -289,6 +299,7 @@ pub(crate) fn build_package_artifacts_with_metadata_and_dirs(
         &package,
         dirs.nested_cargo_target_dir.as_deref(),
     )?;
+    package.resolved_features = artifacts.resolved_features;
     crate::elf_audit::audit_elf_path(&artifacts.elf, package.audit_options(None, false))?;
     let artifact_name = package_artifact_name(&package);
     let target_root = match &dirs.artifact_target_dir {
@@ -751,7 +762,7 @@ fn select_payload(
             .filter(|p| p.name.as_str() == name)
             .collect();
         return match matches.as_slice() {
-            [only] => package_payload(only, selection),
+            [only] => package_payload(only, selection, metadata),
             [] => Err(BuildError(format!("Cargo package `{name}` was not found"))),
             many => {
                 if let Some(path) = manifest {
@@ -760,7 +771,7 @@ fn select_payload(
                         .iter()
                         .find(|p| p.manifest_path.canonicalize().ok().as_ref() == Some(&path))
                     {
-                        return package_payload(package, selection);
+                        return package_payload(package, selection, metadata);
                     }
                 }
                 let paths = many
@@ -786,7 +797,7 @@ fn select_payload(
     for &package in &members {
         if package.manifest_path.canonicalize()? == current {
             if !package.metadata["vescpkg"].is_null() {
-                return package_payload(package, selection);
+                return package_payload(package, selection, metadata);
             }
             return Err(BuildError(format!(
                 "Cargo package `{}` has no [package.metadata.vescpkg]. Select a package with -p <NAME>.",
@@ -800,7 +811,7 @@ fn select_payload(
             "no packages declare [package.metadata.vescpkg]. Select a package with -p <NAME>."
                 .into(),
         )),
-        [only] => package_payload(only, selection),
+        [only] => package_payload(only, selection, metadata),
         [first, ..] => Err(BuildError(format!(
             "multiple VESC packages: {}. Select one with -p <NAME>, for example -p {}.",
             candidates
@@ -829,6 +840,7 @@ pub(crate) fn eligible_vescpkg_packages<'a>(
 fn package_payload(
     package: &cargo_metadata::Package,
     selection: &TargetSelection,
+    metadata: &Metadata,
 ) -> Result<PackageMetadata, BuildError> {
     let name = package.name.as_str();
     let vescpkg = parse_vescpkg_metadata(&package.metadata)?;
@@ -952,6 +964,14 @@ fn package_payload(
         deny_panic: vescpkg.deny_panic,
         deny_double_soft_float: vescpkg.deny_double_soft_float,
         deny_alloc: vescpkg.deny_alloc,
+        allow_alloc_feature: vescpkg.allow_alloc_feature,
+        #[cfg(any(feature = "cli", test))]
+        resolved_features: metadata
+            .resolve
+            .as_ref()
+            .and_then(|resolve| resolve.nodes.iter().find(|node| node.id == package.id))
+            .map(|node| node.features.iter().map(ToString::to_string).collect())
+            .unwrap_or_default(),
         #[cfg(any(feature = "cli", test))]
         capabilities,
         #[cfg(any(feature = "cli", test))]
@@ -984,6 +1004,7 @@ fn parse_vescpkg_metadata(metadata: &Value) -> Result<VescPackageMetadata, Build
             && key != "deny-panic"
             && key != "deny-double-soft-float"
             && key != "deny-alloc"
+            && key != "allow-alloc-feature"
             && key != "qml"
             && key != "qml-fullscreen"
             && key != "readme"
@@ -1056,6 +1077,7 @@ fn parse_vescpkg_metadata(metadata: &Value) -> Result<VescPackageMetadata, Build
         deny_panic: optional_bool("deny-panic", false)?,
         deny_double_soft_float: optional_bool("deny-double-soft-float", true)?,
         deny_alloc: optional_bool("deny-alloc", false)?,
+        allow_alloc_feature: optional_string("allow-alloc-feature")?,
         qml_fullscreen: optional_bool("qml-fullscreen", false)?,
         #[cfg(any(feature = "cli", test))]
         capabilities: _capabilities,
@@ -1070,12 +1092,29 @@ pub(crate) fn audit_built_package_elf(
     deny_panic: bool,
 ) -> Result<PathBuf, BuildError> {
     validate_target(&options.target)?;
-    let metadata = cargo_metadata(root, options)?;
+    let metadata = run_cargo_metadata(
+        root,
+        options.manifest_path.as_deref(),
+        false,
+        options.features.as_deref(),
+    )?;
     let package = resolve_selection(root, &metadata, options)?;
+    let package = with_resolved_features(package, &metadata);
     let elf_path =
         existing_artifacts(metadata.target_directory.as_std_path(), &package, options)?.elf_path;
     crate::elf_audit::audit_elf_path(&elf_path, package.audit_options(audit_builtins, deny_panic))?;
     Ok(elf_path)
+}
+
+#[cfg(feature = "cli")]
+fn with_resolved_features(mut package: PackageMetadata, metadata: &Metadata) -> PackageMetadata {
+    package.resolved_features = metadata
+        .resolve
+        .as_ref()
+        .and_then(|resolve| resolve.nodes.iter().find(|node| node.id.repr == package.id))
+        .map(|node| node.features.iter().map(ToString::to_string).collect())
+        .unwrap_or_default();
+    package
 }
 
 /// Cargo-produced ELF, flat native payload, and `.vescpkg` paths for one package.
@@ -1262,10 +1301,18 @@ fn cargo_build(
     let output = command_output(&mut command)?;
     let mut payload = None;
     let mut out_dir = None;
+    let mut resolved_features = BTreeSet::new();
     for message in Message::parse_stream(output.stdout.as_slice()) {
-        let (artifact, generated) = cargo_message_artifacts(&message?, package);
+        let message = message?;
+        let (artifact, generated) = cargo_message_artifacts(&message, package);
         payload = artifact.or(payload);
         out_dir = generated.or(out_dir);
+        if let Message::CompilerArtifact(artifact) = message
+            && artifact.package_id.repr == package.id
+            && artifact.target.name == package.target_name
+        {
+            resolved_features.extend(artifact.features);
+        }
     }
 
     let payload = payload.ok_or_else(|| {
@@ -1279,7 +1326,11 @@ fn cargo_build(
         PayloadKind::Staticlib => link_staticlib(&payload, !package.audit_builtins)?,
         PayloadKind::Cdylib => return Err(unsupported_cdylib_error(package)),
     };
-    Ok(CargoArtifacts { elf, out_dir })
+    Ok(CargoArtifacts {
+        elf,
+        out_dir,
+        resolved_features,
+    })
 }
 
 #[cfg(test)]

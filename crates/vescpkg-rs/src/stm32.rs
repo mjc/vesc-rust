@@ -10,10 +10,12 @@ use core::ptr::{self, NonNull};
 
 use crate::DigitalPin;
 
-mod circular_dma_pwm;
-#[cfg(target_arch = "arm")]
-pub use circular_dma_pwm::DmaHalfWordBuffer;
-pub use circular_dma_pwm::{Stm32F4CircularDmaPwm, Stm32F4CircularDmaPwmConfig};
+#[cfg(all(feature = "alloc", target_arch = "arm"))]
+pub use vesc_leds::stm32f4::DmaHalfWordBuffer;
+pub use vesc_leds::stm32f4::Stm32F4CircularDmaPwmConfig;
+/// STM32 timer/DMA control with VESC pad configuration.
+pub type Stm32F4CircularDmaPwm =
+    vesc_leds::stm32f4::Stm32F4CircularDmaPwm<crate::leds::dma::HardwareLease>;
 
 /// VESC STM32F4 WS2812 timer/DMA driver.
 pub mod ws2812;
@@ -58,17 +60,6 @@ impl Stm32Pad {
     #[must_use]
     pub const fn pin(&self) -> u32 {
         self.pin
-    }
-
-    /// Return the STM32F4 `GPIOx_BSRR` register pointer (`gpio_base + 0x18`).
-    #[cfg(target_arch = "arm")]
-    #[must_use]
-    pub(crate) const fn bsrr_ptr(&self) -> *mut u32 {
-        const GPIO_BSRR_WORD_OFFSET: usize = 0x18 / core::mem::size_of::<u32>();
-        self.gpio
-            .as_ptr()
-            .cast::<u32>()
-            .wrapping_add(GPIO_BSRR_WORD_OFFSET)
     }
 
     /// Configure the STM32 pad with a firmware-defined numeric mode.
@@ -128,6 +119,8 @@ mod circular_dma_pwm_tests {
             dma_flag_shift: 0,
         };
 
-        assert_eq!(Stm32F4CircularDmaPwm::new(config).config(), config);
+        let route = Stm32F4CircularDmaPwm::new(config);
+        assert_eq!(route.config(), config);
+        assert_eq!(route, Stm32F4CircularDmaPwm::new(config));
     }
 }

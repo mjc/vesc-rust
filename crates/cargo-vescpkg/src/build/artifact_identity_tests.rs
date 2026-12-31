@@ -15,6 +15,8 @@ fn package(target_name: &str, multiple_payloads: bool) -> PackageMetadata {
         deny_panic: false,
         deny_double_soft_float: true,
         deny_alloc: false,
+        allow_alloc_feature: None,
+        resolved_features: BTreeSet::new(),
         capabilities: Vec::new(),
         declared_capabilities: BTreeSet::new(),
         multiple_payloads,

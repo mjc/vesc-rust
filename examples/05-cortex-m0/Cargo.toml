@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 refloat-protocol = { path = "../../crates/refloat-protocol", default-features = false }
+vesc-leds = { path = "../../crates/vesc-leds", default-features = false }
 vesc-math = { path = "../../crates/vesc-math", default-features = false }
 vesc-protocol = { path = "../../crates/vesc-protocol", default-features = false }
 vesc-units = { path = "../../crates/vesc-units", default-features = false }

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use crate::control::ArmedMode;
 use vescpkg_rs::Ratio;
 use vescpkg_rs::leds::{
@@ -41,6 +39,7 @@ impl FootpadState {
 
 pub(crate) const LED_COUNT: usize = 10;
 const LED_COUNT_U8: u8 = 10;
+pub(crate) const STATUS_LED_DMA_PULSES: usize = LED_COUNT * 3 * 8 + 1;
 pub(crate) const STATUS_BRIGHTNESS_PERCENT: u8 = 20;
 const STATUS_BRIGHTNESS: u8 = scale_pct_to_u8(STATUS_BRIGHTNESS_PERCENT);
 
@@ -312,7 +311,12 @@ impl StatusLeds {
         }
     }
 
-    pub(crate) fn open(&mut self, fw: vescpkg_rs::Firmware, pin: OutputPin) -> bool {
+    pub(crate) fn open(
+        &mut self,
+        fw: vescpkg_rs::Firmware,
+        pin: OutputPin,
+        dma_buffer: Option<&vescpkg_rs::leds::DmaBuffer<STATUS_LED_DMA_PULSES>>,
+    ) -> bool {
         if let Some(strip) = self.strip.as_mut() {
             if strip.is_operational() {
                 return true;
@@ -322,18 +326,55 @@ impl StatusLeds {
             }
             self.strip = None;
         }
-        let Ok(mut strip) = Ws2812Strip::open(pin, OutputDrive::PushPull) else {
+        #[cfg(feature = "alloc")]
+        let opened = Ws2812Strip::open(pin, OutputDrive::PushPull);
+        #[cfg(not(feature = "alloc"))]
+        let opened = {
+            let Some(dma_buffer) = dma_buffer else {
+                return false;
+            };
+            // SAFETY: KeelShared owns this in-place buffer for the package
+            // lifetime, and `Keel::stop` retains the package if teardown fails
+            // and leaves the claim set.
+            #[expect(
+                unsafe_code,
+                reason = "package runtime pins the shared DMA buffer in its payload"
+            )]
+            // SAFETY: KeelShared owns this in-place buffer for the package
+            // lifetime, and `Keel::stop` retains the package if teardown fails
+            // and leaves the claim set.
+            unsafe {
+                dma_buffer.open_ws2812(pin, OutputDrive::PushPull)
+            }
+        };
+        #[cfg(feature = "alloc")]
+        let _ = dma_buffer;
+        let Ok(mut strip) = opened else {
             return false;
         };
         if strip
             .write_source(&SolidPixels::new(Grb::OFF, LED_COUNT))
             .is_err()
         {
+            if strip.try_stop().is_err() {
+                self.strip = Some(strip);
+            }
             return false;
         }
         // Keep the initial off frame and reset intact until MIN_PAINT_INTERVAL elapses.
         self.last_paint = Some(fw.clock().now());
         self.strip = Some(strip);
+        true
+    }
+
+    pub(crate) fn close(&mut self) -> bool {
+        if let Some(strip) = self.strip.as_mut()
+            && strip.try_stop().is_err()
+        {
+            return false;
+        }
+        self.strip = None;
+        self.last_paint = None;
         true
     }
 
@@ -360,15 +401,6 @@ impl StatusLeds {
             self.last_paint = Some(now);
         }
         ok
-    }
-
-    pub(crate) fn close(&mut self) {
-        if let Some(strip) = self.strip.as_mut()
-            && strip.try_stop().is_ok()
-        {
-            self.strip = None;
-            self.last_paint = None;
-        }
     }
 }
 

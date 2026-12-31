@@ -7,7 +7,41 @@ use crate::{
     },
 };
 
-use super::{FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigImage};
+use super::{FLOAT_OUT_BOY_DEFAULT_CONFIG, FloatOutBoyConfigImage, decode_led_update_into};
+
+#[test]
+fn invalid_led_update_does_not_change_either_output() {
+    let valid = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    let (mut hardware, mut effects) = FloatOutBoyConfigImage::defaults().led_configs().unwrap();
+    effects.on = !effects.on;
+    hardware.pin = FloatOutBoyLedPin::C9;
+    let expected_effects = effects;
+    let expected_hardware = hardware;
+    let mut invalid_effects = valid;
+    invalid_effects[225] = 255;
+    assert!(!decode_led_update_into(
+        &invalid_effects,
+        &mut effects,
+        Some(&mut hardware)
+    ));
+    assert_eq!(effects, expected_effects);
+    assert_eq!(hardware, expected_hardware);
+    let mut invalid_hardware = valid;
+    invalid_hardware[243] = 255;
+    assert!(!decode_led_update_into(
+        &invalid_hardware,
+        &mut effects,
+        Some(&mut hardware)
+    ));
+    assert_eq!(effects, expected_effects);
+    assert_eq!(hardware, expected_hardware);
+    assert!(decode_led_update_into(
+        &invalid_hardware,
+        &mut effects,
+        None
+    ));
+    assert_eq!(hardware, expected_hardware);
+}
 
 #[test]
 fn decodes_pinned_refloat_cutoff_default_led_config() {

@@ -151,6 +151,7 @@ fn firmware_test_starts_real_package_and_worker_callbacks() {
     foreign[..4].copy_from_slice(b"FOB1");
     assert_eq!(package.dispatch_custom_config_set(&foreign), Some(false));
 
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -192,6 +193,7 @@ fn ride_boot_waits_for_the_first_sample_then_enforces_acquisition_age() {
     fw.set_clock_ticks(10_051);
     assert_eq!(timing(), (1, 1));
     assert_eq!(fw.current_command_count(), 0);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -228,6 +230,7 @@ fn callback_overrun_hands_the_latest_complete_reading_to_the_worker() {
     assert_eq!(job.frame.acquired.as_ticks(), 60);
     assert_eq!(job.count, sequence);
     assert_eq!(worker.inner().last, sequence);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -366,6 +369,7 @@ fn worker_shutdown_after_timed_wait_does_not_take_pending_control_work() {
     assert_eq!(worker.step(), None);
     assert_eq!(worker.inner().last, 0);
     assert_eq!(package.with_state(Session::sample_count), 0);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -388,6 +392,7 @@ fn spurious_sample_wakeup_rechecks_the_slot_before_processing() {
     assert!(worker.step().is_some());
     assert_eq!(worker.inner().last, 0);
     assert_eq!(package.with_state(Session::sample_count), 0);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -407,6 +412,7 @@ fn timeout_without_a_sample_leaves_the_worker_slot_empty() {
     assert!(worker.step().is_some());
     assert_eq!(worker.inner().last, 0);
     assert_eq!(package.with_state(Session::sample_count), 0);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -482,6 +488,7 @@ fn worker_starts_and_steps_when_terminal_slot_is_already_owned() {
         .expect("start worker despite busy terminal");
     assert!(worker.step().is_some());
     drop(terminal);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -508,6 +515,7 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
             .refresh(SystemInstant::from_ticks(1234));
         assert!(bms.hv_alert());
         assert!(bms.warning_active());
+        drop(worker);
         assert_eq!(package.stop(), PackageStopDisposition::Drop);
     }
 
@@ -528,6 +536,7 @@ fn worker_ingests_bms_sample_at_firmware_clock_time() {
     fw.set_clock_ticks(65_001);
     assert!(worker.step().is_some());
     assert!(worker.inner().bms.status().connection_lost());
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -594,6 +603,7 @@ fn worker_led_inputs_use_live_reading_and_firmware_battery_level() {
     assert_eq!(pixels[..4], [[0, 38, 51]; 4]);
     assert_eq!(pixels[4], [0, 23, 31]);
     assert_eq!(pixels[5..], [[0, 0, 0]; 5]);
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 
@@ -637,6 +647,7 @@ fn worker_enables_and_emits_real_plot_sample() {
         assert_eq!(actual_x.to_bits(), expected_x.to_bits());
         assert_eq!(actual_y.to_bits(), expected_y.to_bits());
     }
+    drop(worker);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
 }
 

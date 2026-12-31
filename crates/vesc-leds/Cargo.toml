@@ -3,7 +3,7 @@ name = "vesc-leds"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
-description = "Zero-allocation, integer-only WS2812 pixel types, declarative patterns, and strip traits for VESC and Cortex-M0/M4 controllers."
+description = "WS2812 pixels, patterns, HK32F030M GPIO output and optional STM32F4 timer/DMA output."
 
 [lints]
 workspace = true
@@ -13,3 +13,12 @@ vesc-math = { path = "../vesc-math", default-features = false }
 
 [dev-dependencies]
 proptest.workspace = true
+
+[features]
+alloc = []
+stm32f4 = []
+test-support = []
+hk32f030m = ["dep:cortex-m"]
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+cortex-m = { version = "0.7.10", optional = true, default-features = false, features = ["inline-asm"] }

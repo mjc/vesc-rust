@@ -291,7 +291,13 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
             fw.clock().now(),
             fw.settings().imu_sample_rate(),
         ));
-        let _ = self_.leds.open(*fw, vescpkg_rs::leds::OutputPin::B6);
+        #[cfg(not(feature = "alloc"))]
+        let dma_buffer = Some(&shared.led_dma);
+        #[cfg(feature = "alloc")]
+        let dma_buffer = None;
+        let _ = self_
+            .leds
+            .open(*fw, vescpkg_rs::leds::OutputPin::B6, dma_buffer);
         self_.plot.set_enabled(false);
         self_.terminal = fw
             .terminal()
@@ -312,6 +318,7 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
         io: &mut FirmwareEffects,
     ) -> Option<core::time::Duration> {
         if fw.threads().should_terminate() {
+            let _ = self.leds.close();
             return None;
         }
         if let Some(sem) = shared.imu_signal.as_ref()
@@ -341,7 +348,7 @@ impl Drop for Worker {
             motor.release();
         }
         self.shutdown_guard = None;
-        self.leds.close();
+        let _ = self.leds.close();
         self.terminal = None;
     }
 }

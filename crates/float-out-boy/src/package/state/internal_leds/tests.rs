@@ -44,20 +44,23 @@ impl FloatOutBoyInternalLedOwner {
         hardware: FloatOutBoyHardwareLedsConfig,
         config: FloatOutBoyLedsConfig,
     ) {
-        self.configure_in_place(&hardware, &config);
+        let dma_buffer = self.dma_buffer;
+        if self.close_driver() {
+            self.configure_in_place(&hardware, &config, Some(dma_buffer));
+        }
     }
 
     pub(crate) fn has_runtime_for_test(&self) -> bool {
-        self.driver.is_some()
+        self.driver.has_strip()
     }
 
     pub(crate) fn config_for_test(&self) -> Option<FloatOutBoyLedsConfig> {
-        self.driver.is_some().then_some(self.config)
+        self.driver.has_strip().then_some(self.config)
     }
 
     pub(crate) fn confirmation_start_for_test(&self) -> Option<f32> {
         self.driver
-            .is_some()
+            .has_strip()
             .then(|| self.renderer.confirmation_start_for_test())
     }
 
@@ -304,6 +307,49 @@ fn only_led_setup_and_driver_changes_need_a_second_lock() {
     state.request_internal_led_refresh();
     assert!(step_owner(&mut state, &mut owner, &firmware, 1_700, 0.170));
     assert!(state.internal_leds_capable());
+}
+
+#[test]
+#[cfg(not(feature = "alloc"))]
+fn fixed_dma_storage_covers_maximum_frame_and_releases_after_clean_close() {
+    let _firmware = FirmwareTest::new();
+    let _reset = Ws2812ResetGuard::new();
+    let mut owner = FloatOutBoyInternalLedOwner::new();
+    let dma_buffer = owner.dma_buffer;
+    assert_eq!(
+        dma_buffer.capacity(),
+        crate::leds::MAX_INTERNAL_LED_DMA_PULSES
+    );
+    let rgbw_strip = |order| crate::leds::FloatOutBoyLedStripConfig {
+        order,
+        count: u8::try_from(crate::leds::MAX_LED_STRIP_PIXELS).unwrap(),
+        color_order: crate::leds::FloatOutBoyLedColorOrder::Grbw,
+        reverse: false,
+    };
+    let hardware = FloatOutBoyHardwareLedsConfig {
+        mode: FloatOutBoyLedMode::Internal,
+        front: rgbw_strip(FloatOutBoyLedStripOrder::First),
+        status: rgbw_strip(FloatOutBoyLedStripOrder::Second),
+        rear: rgbw_strip(FloatOutBoyLedStripOrder::Third),
+        ..Default::default()
+    };
+    owner.configure(hardware, FloatOutBoyLedsConfig::default());
+    assert!(owner.is_operational());
+    assert!(dma_buffer.is_claimed());
+
+    // Calling open_with_hardware while teardown fails must retain the active
+    // driver and buffer claim instead of overwriting them.
+    set_host_fail_teardown(true);
+    assert!(!owner.close_driver());
+    assert!(dma_buffer.is_claimed());
+    let attempts = vescpkg_rs::stm32::ws2812::host_teardown_count();
+    assert!(!owner.open_with_hardware(&hardware, Some(dma_buffer)));
+    assert_eq!(vescpkg_rs::stm32::ws2812::host_teardown_count(), attempts);
+    assert!(dma_buffer.is_claimed());
+
+    set_host_fail_teardown(false);
+    assert!(owner.close_driver());
+    assert!(!dma_buffer.is_claimed());
 }
 
 #[test]

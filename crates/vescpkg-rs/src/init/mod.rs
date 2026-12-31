@@ -991,27 +991,8 @@ impl<P: VescPackage> HostStartedPackage<P> {
             ));
         }
         crate::runtime::clear_active_host_header(self.header);
-        let payload = header.finish_stop_and_take_payload::<P>();
-        header.gpio_leases.clear();
-        crate::gpio::reset_leases();
-        let Some(mut payload) = payload else {
-            return crate::PackageStopDisposition::Drop;
-        };
-        // SAFETY: all active guards drained; `payload` is exclusively owned.
-        let payload_mut = unsafe { payload.as_mut() };
-        let disposition = P::stop(
-            &mut payload_mut.shared,
-            payload_mut.imu.get_mut(),
-            payload_mut.app_data.handler_mut(),
-        );
-        match disposition {
-            crate::PackageStopDisposition::Drop => {
-                // SAFETY: stop owns `payload` exclusively and reported it safe to free.
-                unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
-            }
-            crate::PackageStopDisposition::Retain => {}
-        }
-        disposition
+        // SAFETY: this host installation owns the stopped header for P.
+        unsafe { finish_package_stop::<P>(header) }
     }
 }
 
@@ -1109,21 +1090,9 @@ pub(crate) fn start_host_payload<P: VescPackage>(
         .and_then(|()| register_package_callbacks::<P>(&info_box, trampolines, &mut registered));
 
     if let Err(err) = outcome {
-        registered.clear_registered();
-        let _ = header.lifecycle.begin_stop();
-        header.flags.disable_all();
-        header.gpio_leases.clear();
-        crate::runtime::clear_active_host_header(header_nn);
-        // SAFETY: exclusive ownership after failed start.
-        if let Some(mut threads) = unsafe { (*payload_ptr).meta.take_threads() } {
-            threads.terminate_reverse(&crate::thread::ThreadApi::new(
-                crate::thread::RealThreadBindings,
-            ));
-        }
-        let _ = header.lifecycle.finish_start(false);
-        if let Some(payload) = header.finish_stop_and_take_payload::<P>() {
-            // SAFETY: `payload` is fully initialized and uniquely owned here.
-            unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
+        // SAFETY: the installed header and payload for P still hold Installing.
+        unsafe {
+            roll_back_failed_start::<P>(&mut info_box, header_nn, payload_ptr, &mut registered);
         }
         return Err(err);
     }
@@ -1355,11 +1324,37 @@ unsafe fn roll_back_failed_start<P: VescPackage>(
         ));
     }
     let _ = header.lifecycle.finish_start(false);
-    if let Some(payload) = header.finish_stop_and_take_payload::<P>() {
-        // SAFETY: stop drained all active guards and uniquely owns `payload`.
+    // SAFETY: startup installed this payload for P and terminated its workers.
+    unsafe { finish_package_stop::<P>(header) };
+}
+
+/// Drain callbacks and let the package decide whether its memory and pads can be released.
+///
+/// # Safety
+/// The caller must own shutdown of this header for P, with workers terminated
+/// and the installation hold released.
+#[cfg(any(test, feature = "test-support", target_arch = "arm"))]
+unsafe fn finish_package_stop<P: VescPackage>(
+    header: &crate::runtime::FirmwareRuntimeHeader,
+) -> crate::PackageStopDisposition {
+    use crate::PackageStopDisposition;
+    if let Some(mut payload) = header.finish_stop_and_take_payload::<P>() {
+        // SAFETY: all lifecycle guards have drained and stop owns the payload.
+        let state = unsafe { payload.as_mut() };
+        if P::stop(
+            &mut state.shared,
+            state.imu.get_mut(),
+            state.app_data.handler_mut(),
+        ) == PackageStopDisposition::Retain
+        {
+            return PackageStopDisposition::Retain;
+        }
+        // SAFETY: the package confirmed its hardware no longer uses this memory.
         unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
     }
     header.gpio_leases.clear();
+    crate::gpio::reset_leases();
+    PackageStopDisposition::Drop
 }
 
 /// Firmware loader stop trampoline for a [`VescPackage`].
@@ -1400,29 +1395,8 @@ pub unsafe extern "C" fn package_stop<P: VescPackage>(arg: *mut c_void) {
         #[cfg(not(target_arch = "arm"))]
         crate::runtime::clear_active_host_header(NonNull::from(header));
 
-        let payload = header.finish_stop_and_take_payload::<P>();
-        header.gpio_leases.clear();
-        crate::gpio::reset_leases();
-
-        let Some(mut payload) = payload else {
-            return;
-        };
-
-        // SAFETY: all active lifecycle guards drained to zero and `payload` is
-        // now exclusively owned by stop.
-        let payload_mut = unsafe { payload.as_mut() };
-        let disposition = P::stop(
-            &mut payload_mut.shared,
-            payload_mut.imu.get_mut(),
-            payload_mut.app_data.handler_mut(),
-        );
-        match disposition {
-            crate::PackageStopDisposition::Drop => {
-                // SAFETY: stop owns `payload` exclusively and reported it safe to free.
-                unsafe { crate::runtime::drop_and_free_payload::<P>(payload) };
-            }
-            crate::PackageStopDisposition::Retain => {}
-        }
+        // SAFETY: this trampoline owns the stopped header installed for P.
+        unsafe { finish_package_stop::<P>(header) };
     }
 }
 

@@ -1,4 +1,4 @@
-//! Zero-allocation, integer-only WS2812 pixel types, declarative 1D patterns,
+//! Integer-only WS2812 pixel types, declarative 1D patterns,
 //! and progressive strip traits shared across VESC STM32 packages and
 //! Cortex-M0 lighting controllers (such as `ferrous-wheel-lcm`).
 //!
@@ -17,8 +17,14 @@
 //!    (`.brightness()`, `.over()`, `.add()`, `.reversed()`, `.mirrored()`,
 //!    `.mask()`, `.gamma()`).
 //! 3. **[`strip`] — Progressive hardware traits:** [`LedStrip`] is the
-//!    universal base implemented by bitbang and DMA drivers alike; [`PixelSink`]
-//!    and [`PixelSource`] enable zero-buffer streaming on DMA drivers.
+//!    base for bitbang and DMA. [`Ws2812`] draws patterns and [`PixelSource`]s
+//!    directly into DMA pulses or a borrowed byte buffer.
+//!
+//! # Drivers
+//!
+//! Pixels, patterns and HK32 GPIO output need no allocator. Enable `stm32f4`
+//! for timer/DMA output using a fixed buffer in DMA1-accessible RAM.
+//! The optional `alloc` feature adds growable storage.
 //!
 //! # Quick example
 //!
@@ -47,9 +53,20 @@
     )
 )]
 
+#[cfg(any(
+    test,
+    all(feature = "hk32f030m", target_arch = "arm", target_os = "none")
+))]
+pub use ws2812::hk32f030m;
 pub mod pattern;
 pub mod pixel;
 pub mod strip;
+pub mod ws2812;
+
+#[cfg(feature = "stm32f4")]
+pub use ws2812::stm32f4;
+
+pub use ws2812::{BufferError, Buffered, Ws2812};
 
 pub use pattern::{
     Add, Blend, Breathe, Canvas, EddyCurrent, Footpads, Gamma, Gauge, Gradient, Interference,

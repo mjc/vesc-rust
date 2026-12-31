@@ -117,7 +117,14 @@ impl vescpkg_rs::VescPackage for FloatOutBoyPackage {
         _imu: &mut Self::Imu,
         _app_data: &mut Self::AppData,
     ) -> vescpkg_rs::PackageStopDisposition {
-        crate::package::stop(shared.state_mut())
+        #[cfg(not(feature = "alloc"))]
+        shared.close_internal_leds();
+        let disposition = crate::package::stop(shared.state_mut());
+        #[cfg(not(feature = "alloc"))]
+        if shared.led_dma.is_claimed() {
+            return vescpkg_rs::PackageStopDisposition::Retain;
+        }
+        disposition
     }
 }
 

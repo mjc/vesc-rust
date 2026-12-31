@@ -15,6 +15,7 @@ mod vesc;
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const THUMBV6M_TARGET: &str = "thumbv6m-none-eabi";
 const THUMBV6M_PORTABLE_PACKAGES: &[&str] = &[
+    "vesc-leds",
     "vesc-math",
     "vesc-protocol",
     "refloat-protocol",
@@ -538,6 +539,37 @@ fn run_check(root: &Path) -> Result<(), String> {
 fn run_check_full(root: &Path) -> Result<(), String> {
     run_check(root)?;
     run_arm_gates_inner(root, false)?;
+    // Exercise alloc-enabled Keel alongside Float Out Boy's default.
+    // The next invocation checks fixed buffers without default features.
+    cargo_status(
+        root,
+        &[
+            "test",
+            "-p",
+            "float-out-boy",
+            "-p",
+            "keel",
+            "--features",
+            "alloc",
+        ],
+    )?;
+    cargo_status(
+        root,
+        &[
+            "test",
+            "-p",
+            "vesc-leds",
+            "-p",
+            "vescpkg-rs",
+            "-p",
+            "float-out-boy",
+            "-p",
+            "keel",
+            "--no-default-features",
+            "--features",
+            "vesc-leds/stm32f4,test-support",
+        ],
+    )?;
     run_safe_example_check(root)?;
     cargo_status(root, SimpleTask::ReleaseEepromTest.cargo_args())?;
     cargo_status(root, SimpleTask::MathTest.cargo_args())?;
@@ -887,6 +919,34 @@ fn run_arm_gates_inner(root: &Path, include_clippy: bool) -> Result<(), String> 
     run_thumb_dispatch_smoke(root)?;
     run_thumbv6m_check(root)?;
     cargo_status(root, SimpleTask::ArmNoallocCheck.cargo_args())?;
+    // Check fixed buffers and alloc-backed buffers in separate ARM builds.
+    cargo_status(
+        root,
+        &[
+            "check",
+            "-p",
+            "float-out-boy",
+            "-p",
+            "keel",
+            "--target",
+            ARM_TARGET,
+            "--no-default-features",
+        ],
+    )?;
+    cargo_status(
+        root,
+        &[
+            "check",
+            "-p",
+            "float-out-boy",
+            "-p",
+            "keel",
+            "--target",
+            ARM_TARGET,
+            "--features",
+            "alloc",
+        ],
+    )?;
     if include_clippy {
         run_arm_clippy(root)?;
     }
@@ -1292,6 +1352,8 @@ fn run_thumbv6m_check(root: &Path) -> Result<(), String> {
         "--target",
         THUMBV6M_TARGET,
         "--no-default-features",
+        "--features",
+        "vesc-leds/hk32f030m",
     ];
     for package in THUMBV6M_PORTABLE_PACKAGES {
         check_args.push("-p");

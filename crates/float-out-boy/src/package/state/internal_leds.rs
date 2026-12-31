@@ -112,7 +112,7 @@ pub(in crate::package) struct InternalLedStepOutcome {
     pub(in crate::package) driver_uses_b6: bool,
 }
 
-/// Internal LED renderer, active config, and optional DMA driver stored inline
+/// Internal LED renderer, active config, and DMA driver stored inline
 /// in `FloatOutBoyShared::aux_leds` (`OwnerCell<_, AuxLedsTag>`).
 ///
 /// `FloatOutBoyAuxWorker` accesses this cell exclusively via its zero-sized
@@ -121,13 +121,33 @@ pub(in crate::package) struct InternalLedStepOutcome {
 /// releasing DMA storage and the peripheral lease on success or retaining both
 /// safely if hardware stop fails.
 #[derive(Debug)]
-#[cfg_attr(test, derive(Default))]
 pub(in crate::package) struct FloatOutBoyInternalLedOwner {
     renderer: FloatOutBoyLedRenderer,
     config: FloatOutBoyLedsConfig,
-    driver: Option<FloatOutBoyInternalLedDriver>,
+    driver: FloatOutBoyInternalLedDriver,
     #[cfg(test)]
     pub(in crate::package) last_step_painted: bool,
+    #[cfg(test)]
+    dma_buffer: &'static vescpkg_rs::leds::DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }>,
+}
+
+#[cfg(test)]
+fn new_test_dma_buffer()
+-> &'static vescpkg_rs::leds::DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }> {
+    std::boxed::Box::leak(std::boxed::Box::new(vescpkg_rs::leds::DmaBuffer::new()))
+}
+
+#[cfg(test)]
+impl Default for FloatOutBoyInternalLedOwner {
+    fn default() -> Self {
+        Self {
+            renderer: FloatOutBoyLedRenderer::default(),
+            config: FloatOutBoyLedsConfig::default(),
+            driver: FloatOutBoyInternalLedDriver::new(),
+            last_step_painted: false,
+            dma_buffer: new_test_dma_buffer(),
+        }
+    }
 }
 
 impl FloatOutBoyInternalLedOwner {
@@ -138,9 +158,9 @@ impl FloatOutBoyInternalLedOwner {
             vescpkg_rs::init_zeroed_in_place!(FloatOutBoyInternalLedOwner {
                 zeroed {
                     renderer: FloatOutBoyLedRenderer::default_in_place(),
+                    driver: FloatOutBoyInternalLedDriver::default_in_place(),
                 },
                 config: FloatOutBoyLedsConfig::default(),
-                driver: None,
             })
         }
         #[cfg(test)]
@@ -151,32 +171,22 @@ impl FloatOutBoyInternalLedOwner {
                     last_step_painted: vescpkg_rs::pin_init::zeroed(),
                 },
                 config: FloatOutBoyLedsConfig::default(),
-                driver: None,
+                driver: FloatOutBoyInternalLedDriver::new(),
+                dma_buffer: new_test_dma_buffer(),
             })
         }
     }
 
     pub(in crate::package) fn is_operational(&self) -> bool {
-        self.driver
-            .as_ref()
-            .is_some_and(FloatOutBoyInternalLedDriver::is_operational)
+        self.driver.is_operational()
     }
 
     pub(in crate::package) fn uses_b6(&self) -> bool {
-        self.driver
-            .as_ref()
-            .is_some_and(FloatOutBoyInternalLedDriver::uses_b6)
+        self.driver.uses_b6()
     }
 
     pub(in crate::package) fn close_driver(&mut self) -> bool {
-        let closed = self
-            .driver
-            .as_mut()
-            .is_none_or(FloatOutBoyInternalLedDriver::close);
-        if closed {
-            self.driver = None;
-        }
-        closed
+        self.driver.close()
     }
 
     pub(in crate::package) fn config_mut(&mut self) -> &mut FloatOutBoyLedsConfig {
@@ -184,7 +194,7 @@ impl FloatOutBoyInternalLedOwner {
     }
 
     pub(in crate::package) fn needs_frame(&self) -> bool {
-        self.driver.is_some() && self.renderer.needs_frame(&self.config)
+        self.driver.has_strip() && self.renderer.needs_frame(&self.config)
     }
 
     /// Open a replacement driver using the already-decoded `self.config` and `hardware`.
@@ -192,16 +202,11 @@ impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn open_with_hardware(
         &mut self,
         hardware: &FloatOutBoyHardwareLedsConfig,
+        dma_buffer: Option<
+            &vescpkg_rs::leds::DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }>,
+        >,
     ) -> bool {
-        if !hardware.mode.uses_internal_leds() {
-            self.driver = None;
-            return false;
-        }
-        let driver = self
-            .driver
-            .insert(FloatOutBoyInternalLedDriver::new(hardware));
-        if !driver.open() {
-            self.driver = None;
+        if !self.driver.open_with_buffer(hardware, dma_buffer) {
             return false;
         }
         self.renderer.reset(hardware, &self.config, 0.0);
@@ -221,9 +226,9 @@ impl FloatOutBoyInternalLedOwner {
         {
             self.last_step_painted = false;
         }
-        let Some(driver) = self.driver.as_mut() else {
+        if !self.driver.has_strip() {
             return;
-        };
+        }
         if let Some(timestamp) = confirmation {
             self.renderer
                 .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
@@ -233,7 +238,7 @@ impl FloatOutBoyInternalLedOwner {
             .renderer
             .update(&self.config, input, VescSeconds::from_seconds(current_time))
             && !just_opened
-            && driver.render(&self.renderer)
+            && self.driver.render(&self.renderer)
         {
             #[cfg(test)]
             {
@@ -261,9 +266,12 @@ impl FloatOutBoyInternalLedOwner {
         &mut self,
         hardware: &FloatOutBoyHardwareLedsConfig,
         config: &FloatOutBoyLedsConfig,
+        dma_buffer: Option<
+            &vescpkg_rs::leds::DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }>,
+        >,
     ) {
         self.config = *config;
-        let _ = self.open_with_hardware(hardware);
+        let _ = self.open_with_hardware(hardware, dma_buffer);
     }
 
     #[cfg(test)]
@@ -273,7 +281,7 @@ impl FloatOutBoyInternalLedOwner {
                 configuration.as_ref().is_some_and(|(_, c)| c.on)
             }
             LedCommand::UpdateConfig(next) => {
-                self.driver.is_some() && self.renderer.needs_frame(next)
+                self.driver.has_strip() && self.renderer.needs_frame(next)
             }
             LedCommand::None => self.needs_frame(),
         }
@@ -287,13 +295,14 @@ impl FloatOutBoyInternalLedOwner {
         telemetry: FirmwareMotorTelemetry,
         current_time: f32,
     ) -> InternalLedStepOutcome {
+        let dma_buffer = Some(self.dma_buffer);
         let (retry_refresh, just_opened) = match &snapshot.command {
             LedCommand::Replace { configuration } => {
                 let closed = self.close_driver();
                 let mut opened = false;
                 if closed && let Some((hardware, config)) = configuration {
-                    self.configure_in_place(hardware, config);
-                    opened = self.driver.is_some();
+                    self.configure_in_place(hardware, config, dma_buffer);
+                    opened = self.is_operational();
                 }
                 (!closed, opened)
             }

@@ -420,6 +420,22 @@ fn partial_service_startup_releases_resources_before_restart() {
     assert_eq!(fw.motor_release_count(), 1);
 }
 
+#[cfg(not(feature = "alloc"))]
+#[test]
+fn failed_led_teardown_on_worker_drop_retains_keel_package() {
+    let fw = firmware();
+    let package = fw.start_package::<Keel>().unwrap();
+    let worker = package
+        .spawn_worker_harness::<Worker>(channels::WorkerSeed::for_test())
+        .unwrap();
+    fw.set_ws2812_fail_teardown(true);
+    drop(worker);
+    let disposition = package.stop();
+    fw.set_ws2812_fail_teardown(false);
+    assert_eq!(disposition, PackageStopDisposition::Retain);
+    assert_eq!(fw.ws2812_retained_buffer_count(), 1);
+}
+
 #[test]
 fn unavailable_plot_retries_only_on_the_next_frame() {
     let fw = firmware();

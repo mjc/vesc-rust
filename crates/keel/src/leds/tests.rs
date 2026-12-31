@@ -252,8 +252,12 @@ fn status_colors_cover_priority_and_modes() {
 #[test]
 fn pulse_encoding_uses_expected_length_and_timings() {
     let fw = vescpkg_rs::testing::FirmwareTest::new();
+    let dma = vescpkg_rs::leds::DmaBuffer::<STATUS_LED_DMA_PULSES>::new();
     let mut leds = StatusLeds::new();
-    assert!(leds.open(*fw.firmware(), OutputPin::B6));
+    assert_eq!(dma.capacity(), LED_COUNT * 24 + 1);
+    assert!(leds.open(*fw.firmware(), OutputPin::B6, Some(&dma)));
+    #[cfg(not(feature = "alloc"))]
+    assert!(dma.is_claimed());
     let opened_at = leds.last_paint.expect("open records initial paint time");
     let ready = vescpkg_rs::SystemInstant::from_ticks(opened_at.as_ticks().wrapping_add(200));
     assert!(leds.paint(StatusLedSnapshot::Fault, ready));
@@ -267,7 +271,25 @@ fn pulse_encoding_uses_expected_length_and_timings() {
     assert_eq!(&pulses[8..16], &encode_byte(255)); // red
     assert_eq!(&pulses[16..24], &encode_byte(0)); // blue
     assert_eq!(pulses[LED_COUNT * 24], RESET_PULSE);
-    leds.close();
+    assert!(leds.close());
+    assert!(!dma.is_claimed());
+}
+
+#[test]
+#[cfg(not(feature = "alloc"))]
+fn failed_teardown_keeps_fixed_dma_storage_claimed_until_retry_succeeds() {
+    let fw = vescpkg_rs::testing::FirmwareTest::new();
+    let dma = vescpkg_rs::leds::DmaBuffer::<STATUS_LED_DMA_PULSES>::new();
+    let mut leds = StatusLeds::new();
+    assert!(leds.open(*fw.firmware(), OutputPin::B6, Some(&dma)));
+    #[cfg(not(feature = "alloc"))]
+    assert!(dma.is_claimed());
+    vescpkg_rs::stm32::ws2812::set_host_fail_teardown(true);
+    assert!(!leds.close());
+    assert!(dma.is_claimed());
+    vescpkg_rs::stm32::ws2812::set_host_fail_teardown(false);
+    assert!(leds.close());
+    assert!(!dma.is_claimed());
 }
 
 #[test]
@@ -275,7 +297,7 @@ fn starts_closed_and_paint_is_a_noop() {
     let mut leds = StatusLeds::new();
     assert!(leds.strip.is_none());
     assert!(!leds.paint(snapshot(), vescpkg_rs::SystemInstant::from_ticks(0)));
-    leds.close();
+    assert!(leds.close());
     assert!(leds.strip.is_none());
 }
 
@@ -340,8 +362,9 @@ fn ride_pad_sensors_light_their_own_blue_half_without_hiding_warnings() {
 #[test]
 fn paint_waits_for_min_interval_after_open_and_previous_paint() {
     let fw = vescpkg_rs::testing::FirmwareTest::new();
+    let dma = vescpkg_rs::leds::DmaBuffer::<STATUS_LED_DMA_PULSES>::new();
     let mut leds = StatusLeds::new();
-    assert!(leds.open(*fw.firmware(), OutputPin::B6));
+    assert!(leds.open(*fw.firmware(), OutputPin::B6, Some(&dma)));
     let opened_at = leds.last_paint.expect("open records initial paint time");
 
     // Within 20 ms of open, paint skips DMA so the initial off frame finishes.
@@ -353,5 +376,5 @@ fn paint_waits_for_min_interval_after_open_and_previous_paint() {
     let ready = vescpkg_rs::SystemInstant::from_ticks(opened_at.as_ticks().wrapping_add(200));
     assert!(leds.paint(StatusLedSnapshot::Fault, ready));
     assert_eq!(leds.last_paint, Some(ready));
-    leds.close();
+    assert!(leds.close());
 }
