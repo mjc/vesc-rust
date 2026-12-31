@@ -564,7 +564,8 @@ impl FloatOutBoyLedRenderer {
         }
         let utilization = utilization.min(1.0);
         // Upstream 73086101 reuses this serialized field as the motor-utilization threshold.
-        let utilization_threshold = f32::from(config.status.duty_threshold_bps.max(1_500)) * 0.0001;
+        let utilization_threshold =
+            f32::from(config.status.duty_threshold_bps.max(1_500)) / 10_000.0;
         let utilization_target = if utilization > utilization_threshold {
             FadeUnit::FULL
         } else if utilization < utilization_threshold - 0.1 {

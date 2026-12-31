@@ -57,6 +57,9 @@ impl<const N: usize> Gradient<N> {
         if segments == 0 {
             return first;
         }
+        if t == u8::MAX {
+            return self.stops.last().copied().unwrap_or(first);
+        }
         let scaled = usize::from(t).saturating_mul(segments);
         let idx = scaled >> 8;
         let frac = scaled.to_le_bytes()[0];

@@ -192,7 +192,7 @@ impl Strobe {
 impl Pattern for Strobe {
     #[inline]
     fn sample(&self, ctx: PixelContext) -> Color {
-        if (ctx.phase >> self.toggle_bit) & 1 == 0 {
+        if (ctx.phase >> (self.toggle_bit & 7)) & 1 == 0 {
             self.primary
         } else {
             self.secondary

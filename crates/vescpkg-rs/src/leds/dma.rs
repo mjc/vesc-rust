@@ -506,6 +506,9 @@ impl Ws2812Strip {
         } else {
             self.storage.len = pulse_count;
         }
+        if let Some(last) = self.storage.as_mut_slice().and_then(<[_]>::last_mut) {
+            *last = RESET_PULSE;
+        }
         Ok(())
     }
 

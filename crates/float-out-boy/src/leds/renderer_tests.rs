@@ -1660,6 +1660,31 @@ fn battery_status_colors_low_bar_red_up_to_configured_red_bar_percentage() {
 }
 
 #[test]
+fn duty_threshold_equality_at_0_15_does_not_enable_utilization_bar() {
+    let config = super::FloatOutBoyLedsConfig {
+        on: true,
+        status: super::FloatOutBoyStatusBarConfig {
+            duty_threshold_bps: 1_500,
+            red_bar_percentage_bps: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut renderer = renderer_with_strip_count(config, 5, 0, 0);
+    let input = Some(super::FloatOutBoyLedUpdate {
+        run_state: crate::FloatOutBoyRunState::Running,
+        battery_level: 1.0,
+        motor_current_saturation: 0.15_f32,
+        ..Default::default()
+    });
+    for tick in 0_u8..12 {
+        renderer.update(&config, input, secs(f32::from(tick) / 30.0));
+    }
+    // Strict `>` comparison must stay on the battery bar (grey), not motor-current saturation.
+    assert_eq!(renderer.status_frame().pixels()[0], super::COLOR_BATTERY);
+}
+
+#[test]
 fn headlights_midflight_cancel_and_paused_direction_transition_keep_blended_frames() {
     let hardware = super::FloatOutBoyHardwareLedsConfig {
         mode: super::FloatOutBoyLedMode::Internal,

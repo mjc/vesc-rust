@@ -226,12 +226,12 @@ impl<P: Pattern> Pattern for Mirrored<P> {
     #[inline]
     fn sample(&self, ctx: PixelContext) -> Color {
         let half = ctx.len >> 1;
-        let pos = if ctx.pos >= half {
-            ctx.pos.saturating_sub(half)
+        let len = ctx.len.div_ceil(2).max(1);
+        let pos = if ctx.pos < len {
+            len.saturating_sub(1).saturating_sub(ctx.pos)
         } else {
-            half.saturating_sub(1).saturating_sub(ctx.pos)
+            ctx.pos.saturating_sub(half)
         };
-        let len = half.max(1);
         self.inner.sample(PixelContext { pos, len, ..ctx })
     }
 }
@@ -374,9 +374,59 @@ mod tests {
     #[test]
     fn gradient_hits_exact_endpoints_and_midpoint() {
         const G: Gradient<2> = Gradient::new([Color::RED, Color::BLUE]);
+        const G3: Gradient<3> = Gradient::new([Color::OFF, Color::OFF, Color::RED]);
         assert_eq!(G.sample_at(0), Color::RED);
         assert_eq!(G.sample_at(255), Color::BLUE);
         let mid = G.sample_at(128);
         assert!(mid.red() > 120 && mid.blue() > 120);
+
+        assert_eq!(G3.sample_at(0), Color::OFF);
+        assert_eq!(G3.sample_at(255), Color::RED);
+    }
+
+    #[test]
+    fn mirrored_handles_odd_even_and_single_pixel_strips() {
+        let canvas = Canvas(&[Grb::RED, Grb::GREEN, Grb::BLUE]);
+        let mirrored = canvas.mirrored();
+
+        let mut odd = [Grb::OFF; 5];
+        mirrored.render_into(&mut odd, 0);
+        assert_eq!(
+            odd,
+            [Grb::BLUE, Grb::GREEN, Grb::RED, Grb::GREEN, Grb::BLUE]
+        );
+
+        let mut even = [Grb::OFF; 4];
+        mirrored.render_into(&mut even, 0);
+        assert_eq!(even, [Grb::GREEN, Grb::RED, Grb::RED, Grb::GREEN]);
+
+        let mut single = [Grb::OFF; 1];
+        mirrored.render_into(&mut single, 0);
+        assert_eq!(single, [Grb::RED]);
+    }
+
+    #[test]
+    fn strobe_masks_public_toggle_bit_on_sample() {
+        let strobe = Strobe {
+            primary: Color::RED,
+            secondary: Color::BLUE,
+            toggle_bit: 8,
+        };
+        assert_eq!(
+            strobe.sample(PixelContext {
+                pos: 0,
+                len: 1,
+                phase: 0
+            }),
+            Color::RED
+        );
+        assert_eq!(
+            strobe.sample(PixelContext {
+                pos: 0,
+                len: 1,
+                phase: 1
+            }),
+            Color::BLUE
+        );
     }
 }

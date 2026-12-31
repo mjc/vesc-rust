@@ -678,12 +678,20 @@ fn ws2812_strip_auto_sizes_streams_patterns_and_composes_sources() {
         encode_expected(&[255, 0, 0, 0, 255, 0, 1, 2, 3, 4, 0, 0, 0])
     );
 
-    // FrameWriter rejects overflow cleanly without restarting DMA.
+    // FrameWriter rejects overflow cleanly without restarting DMA, keeping RESET_PULSE.
     assert_eq!(
         strip.draw(3, |out| out.write_pixels(&[Grb::RED, Grb::BLUE])),
         Err(Ws2812Error::TooManyPixels)
     );
     assert!(strip.is_quiesced());
+    assert_eq!(strip.pulses_for_test().last().copied(), Some(RESET_PULSE));
+
+    // Shortening via reserve_bytes keeps the trailing RESET_PULSE before restart.
+    strip.write_bytes(&[0xff; 6]).expect("write 6 bytes");
+    strip.reserve_bytes(3).expect("shorten active frame");
+    assert!(strip.is_quiesced());
+    assert_eq!(strip.pulses_for_test().len(), 25);
+    assert_eq!(strip.pulses_for_test().last().copied(), Some(RESET_PULSE));
 
     // Empty write is a no-op (matches Ws2812Bitbang).
     strip.restart().expect("restart after draw error");
