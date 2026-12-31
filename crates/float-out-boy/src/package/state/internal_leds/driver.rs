@@ -1,8 +1,8 @@
 use crate::leds::{
-    FloatOutBoyHardwareLedsConfig, FloatOutBoyLedColorOrder, FloatOutBoyLedPin,
-    FloatOutBoyLedPinConfig, FloatOutBoyLedRenderer, MAX_LED_STRIP_PIXELS,
+    FloatOutBoyHardwareLedsConfig, FloatOutBoyLedColorOrder, FloatOutBoyLedRenderer,
+    MAX_LED_STRIP_PIXELS,
 };
-use vescpkg_rs::leds::{DmaBuffer, PixelSink, Ws2812Error, Ws2812Strip};
+use vescpkg_rs::leds::{DmaBuffer, OutputPin, PixelSink, Ws2812Error, Ws2812Strip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyLedStripRole {
@@ -75,30 +75,22 @@ fn strips_byte_count(strips: &[OrderedStrip; 3]) -> Option<usize> {
 
 #[derive(Debug, PartialEq)]
 pub(super) struct FloatOutBoyInternalLedDriver {
-    pin: FloatOutBoyLedPin,
-    pin_config: FloatOutBoyLedPinConfig,
     strips: [OrderedStrip; 3],
     strip: Option<Ws2812Strip>,
-    total_bytes: u16,
 }
 
 impl FloatOutBoyInternalLedDriver {
-    pub(super) fn new(hardware: &FloatOutBoyHardwareLedsConfig) -> Self {
+    pub(super) const fn new() -> Self {
         Self {
-            pin: hardware.pin,
-            pin_config: hardware.pin_config,
-            strips: if hardware.mode.uses_internal_leds() {
-                order_strips(hardware)
-            } else {
-                [EMPTY_STRIP; 3]
-            },
+            strips: [EMPTY_STRIP; 3],
             strip: None,
-            total_bytes: 0,
         }
     }
 
     pub(super) fn uses_b6(&self) -> bool {
-        self.pin == FloatOutBoyLedPin::B6
+        self.strip
+            .as_ref()
+            .is_some_and(|strip| strip.pin() == OutputPin::B6)
     }
 
     pub(super) fn required_pulse_count(hardware: FloatOutBoyHardwareLedsConfig) -> Option<usize> {
@@ -111,21 +103,23 @@ impl FloatOutBoyInternalLedDriver {
 
     pub(super) fn open_with_buffer(
         &mut self,
+        hardware: &FloatOutBoyHardwareLedsConfig,
         dma_buffer: Option<&DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }>>,
     ) -> bool {
-        if self.strip.is_some() {
+        if self.strip.is_some() || !hardware.mode.uses_internal_leds() {
             return false;
         }
         #[cfg(feature = "alloc")]
         let _ = dma_buffer;
-        let Some(pin) = self.pin.ws2812_pin() else {
+        let Some(pin) = hardware.pin.ws2812_pin() else {
             return false;
         };
-        let Some(total_bytes) = strips_byte_count(&self.strips) else {
+        let strips = order_strips(hardware);
+        let Some(total_bytes) = strips_byte_count(&strips) else {
             return false;
         };
         #[cfg(feature = "alloc")]
-        let opened = Ws2812Strip::open(pin, self.pin_config.into());
+        let opened = Ws2812Strip::open(pin, hardware.pin_config.into());
         #[cfg(not(feature = "alloc"))]
         let opened = {
             let Some(dma_buffer) = dma_buffer else {
@@ -139,7 +133,7 @@ impl FloatOutBoyInternalLedDriver {
                 reason = "package runtime pins the shared DMA buffer in its payload"
             )]
             unsafe {
-                dma_buffer.open_ws2812(pin, self.pin_config.into())
+                dma_buffer.open_ws2812(pin, hardware.pin_config.into())
             }
         };
         let Ok(mut strip) = opened else {
@@ -153,8 +147,7 @@ impl FloatOutBoyInternalLedDriver {
             }
             return false;
         }
-        let [b0, b1, ..] = total_bytes.to_le_bytes();
-        self.total_bytes = u16::from_le_bytes([b0, b1]);
+        self.strips = strips;
         self.strip = Some(strip);
         true
     }
@@ -168,12 +161,11 @@ impl FloatOutBoyInternalLedDriver {
     }
 
     pub(super) fn render(&mut self, renderer: &FloatOutBoyLedRenderer) -> bool {
-        let total_bytes = usize::from(self.total_bytes);
-        if total_bytes == 0 {
-            return false;
-        }
         let strips = &self.strips;
         self.strip.as_mut().is_some_and(|strip| {
+            // The opening frame sets the wire length. Integer division drops
+            // the single trailing reset slot.
+            let total_bytes = strip.pulse_count() / 8;
             strip
                 .draw(total_bytes, |out| encode(strips, renderer, out))
                 .is_ok()
@@ -191,8 +183,8 @@ impl FloatOutBoyInternalLedDriver {
     }
 
     #[cfg(test)]
-    pub(super) fn open(&mut self) -> bool {
-        self.open_with_buffer(Some(tests::dma_buffer()))
+    pub(super) fn open(&mut self, hardware: &FloatOutBoyHardwareLedsConfig) -> bool {
+        self.open_with_buffer(hardware, Some(tests::dma_buffer()))
     }
 
     #[cfg(all(test, not(target_arch = "arm")))]

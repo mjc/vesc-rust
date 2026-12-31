@@ -197,9 +197,9 @@ fn setup_builds_source_sized_zero_pulse_buffer() {
         },
         rear: disabled_strip(),
     };
-    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
+    let mut driver = FloatOutBoyInternalLedDriver::new();
 
-    assert!(driver.open());
+    assert!(driver.open(&hardware));
 
     let expected_pin = FloatOutBoyLedPin::C9
         .ws2812_pin()
@@ -234,8 +234,8 @@ fn setup_rejects_zero_and_out_of_range_strip_counts_without_touching_hardware() 
     };
 
     for hardware in [zero, too_many] {
-        let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
-        assert!(!driver.open());
+        let mut driver = FloatOutBoyInternalLedDriver::new();
+        assert!(!driver.open(&hardware));
         assert!(!driver.is_operational());
     }
     assert_eq!(host_setup_count(), 0);
@@ -256,8 +256,8 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
     for _ in 0..10 {
         renderer.update(&config, Some(&frame), VescSeconds::from_seconds(0.0));
     }
-    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
-    assert!(driver.open());
+    let mut driver = FloatOutBoyInternalLedDriver::new();
+    assert!(driver.open(&hardware));
 
     assert!(driver.render(&renderer));
 
@@ -272,16 +272,16 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
 fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
     let _guard = HostWs2812Guard::new();
     let hardware = first_strip_hardware();
-    let mut failed = FloatOutBoyInternalLedDriver::new(&hardware);
+    let mut failed = FloatOutBoyInternalLedDriver::new();
 
     set_host_fail_setup(true);
-    assert!(!failed.open());
+    assert!(!failed.open(&hardware));
     set_host_fail_setup(false);
     assert!(failed.close());
     assert_eq!(host_teardown_count(), 0);
 
-    let mut active = FloatOutBoyInternalLedDriver::new(&hardware);
-    assert!(active.open());
+    let mut active = FloatOutBoyInternalLedDriver::new();
+    assert!(active.open(&hardware));
     assert!(active.close());
     assert!(active.close());
     assert_eq!(host_teardown_count(), 1);
@@ -292,8 +292,8 @@ fn failed_setup_skips_teardown_and_successful_destroy_tears_down_once() {
 fn failed_destroy_retains_dma_storage_and_can_retry() {
     let _guard = HostWs2812Guard::new();
     let hardware = first_strip_hardware();
-    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
-    assert!(driver.open());
+    let mut driver = FloatOutBoyInternalLedDriver::new();
+    assert!(driver.open(&hardware));
     let pulse_count = driver.pulses().len();
 
     set_host_fail_teardown(true);
@@ -313,8 +313,8 @@ fn paint_quiesces_before_mutating_pulses_and_faults_still_teardown() {
     let hardware = first_strip_hardware();
     let config = enabled_config();
     let renderer = FloatOutBoyLedRenderer::new(hardware, config, 0.0);
-    let mut driver = FloatOutBoyInternalLedDriver::new(&hardware);
-    assert!(driver.open());
+    let mut driver = FloatOutBoyInternalLedDriver::new();
+    assert!(driver.open(&hardware));
     let before = driver.pulses().to_vec();
 
     set_host_fail_quiesce(true);

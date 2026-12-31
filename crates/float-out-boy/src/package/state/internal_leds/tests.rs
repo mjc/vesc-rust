@@ -45,20 +45,22 @@ impl FloatOutBoyInternalLedOwner {
         config: FloatOutBoyLedsConfig,
     ) {
         let dma_buffer = self.dma_buffer;
-        self.configure_in_place(&hardware, &config, Some(dma_buffer));
+        if self.close_driver() {
+            self.configure_in_place(&hardware, &config, Some(dma_buffer));
+        }
     }
 
     pub(crate) fn has_runtime_for_test(&self) -> bool {
-        self.driver.is_some()
+        self.driver.has_strip()
     }
 
     pub(crate) fn config_for_test(&self) -> Option<FloatOutBoyLedsConfig> {
-        self.driver.is_some().then_some(self.config)
+        self.driver.has_strip().then_some(self.config)
     }
 
     pub(crate) fn confirmation_start_for_test(&self) -> Option<f32> {
         self.driver
-            .is_some()
+            .has_strip()
             .then(|| self.renderer.confirmation_start_for_test())
     }
 
@@ -340,7 +342,9 @@ fn fixed_dma_storage_covers_maximum_frame_and_releases_after_clean_close() {
     set_host_fail_teardown(true);
     assert!(!owner.close_driver());
     assert!(dma_buffer.is_claimed());
+    let attempts = vescpkg_rs::stm32::ws2812::host_teardown_count();
     assert!(!owner.open_with_hardware(&hardware, Some(dma_buffer)));
+    assert_eq!(vescpkg_rs::stm32::ws2812::host_teardown_count(), attempts);
     assert!(dma_buffer.is_claimed());
 
     set_host_fail_teardown(false);
