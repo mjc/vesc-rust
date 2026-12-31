@@ -811,7 +811,7 @@ impl FloatOutBoyAuxWorker {
             Some(SystemInstant::from_ticks(mail.confirmation_ticks))
         };
 
-        let Some(Some((needs_publication, outcome))) =
+        let Some(Some((needs_publication, retry_refresh, operational, uses_b6))) =
             shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {
                 let (retry_refresh, just_opened, replaced) = match action {
                     LedAction::ReplaceOpen | LedAction::UpdateEffects => {
@@ -855,15 +855,15 @@ impl FloatOutBoyAuxWorker {
                     leds.render_step(confirmation, frame, current_time, just_opened);
                 }
 
-                let outcome = leds.step_outcome(confirmation, retry_refresh);
+                let operational = leds.is_operational();
+                let uses_b6 = leds.uses_b6();
                 let prev_operational = if replaced {
                     None
                 } else {
                     self.last_operational
                 };
-                let needs_publication =
-                    outcome.retry_refresh || prev_operational != Some(outcome.operational);
-                Some((needs_publication, outcome))
+                let needs_publication = retry_refresh || prev_operational != Some(operational);
+                Some((needs_publication, retry_refresh, operational, uses_b6))
             })
         else {
             return;
@@ -876,14 +876,14 @@ impl FloatOutBoyAuxWorker {
             && self.push_event(
                 shared,
                 AuxEvent::LedHardware {
-                    operational: outcome.operational,
-                    uses_b6: outcome.driver_uses_b6,
-                    retry_refresh: outcome.retry_refresh,
-                    confirmation_ticks: outcome.confirmation.map(SystemInstant::as_ticks),
+                    operational,
+                    uses_b6,
+                    retry_refresh,
+                    confirmation_ticks: confirmation.map(SystemInstant::as_ticks),
                 },
             )
         {
-            self.last_operational = Some(outcome.operational);
+            self.last_operational = Some(operational);
         }
     }
 

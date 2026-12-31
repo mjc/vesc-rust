@@ -36,7 +36,7 @@ fn white_led_config(idle_timeout_seconds: u16) -> super::FloatOutBoyLedsConfig {
     let bar = bar_solid(FloatOutBoyLedColor::WhiteRgb);
     let status = super::FloatOutBoyStatusBarConfig {
         idle_timeout: idle_timeout_seconds,
-        brightness_headlights_off: Ratio::from_ratio_const(0.5),
+        brightness_headlights_off: super::FadeUnit::from_bps(5_000),
         ..Default::default()
     };
     super::FloatOutBoyLedsConfig {
@@ -368,15 +368,15 @@ fn solid_bar_applies_brightness_on_off_fade_and_blend_like_refloat() {
     assert!(set_logical_pixel(&mut frame, 0, blue));
     assert!(set_logical_pixel(&mut frame, 1, blue));
     let bar = super::FloatOutBoyLedBarConfig {
-        brightness: Ratio::from_ratio_const(0.5),
+        brightness: super::FadeUnit::from_bps(5_000),
         primary_color: FloatOutBoyLedColor::Red,
         ..Default::default()
     };
 
     frame.render_target_q8(
         super::color_pixel(bar.primary_color),
-        super::ratio_to_q8(Ratio::clamped(bar.brightness.as_ratio() * 0.5)),
-        super::ratio_to_q8(Ratio::from_ratio_const(0.5)),
+        super::mul_q8(bar.brightness.to_q8(), 128),
+        128,
     );
 
     let expected = from_rgba([32, 0, 127, 0]);
@@ -534,12 +534,16 @@ fn pulse_and_knight_rider_match_refloat_spatial_frames() {
 
 #[test]
 fn all_transition_modes_match_refloat_frames() {
-    let bar = |brightness, primary, secondary, mode| super::FloatOutBoyLedBarConfig {
-        brightness: Ratio::from_ratio_const(brightness),
-        primary_color: primary,
-        secondary_color: secondary,
-        animation_mode: mode,
-        ..Default::default()
+    let bar = |brightness: f32, primary, secondary, mode| {
+        let [b0, b1, ..] =
+            crate::protocol::saturating_trunc_f32_to_u32(brightness * 10_000.0 + 0.5).to_le_bytes();
+        super::FloatOutBoyLedBarConfig {
+            brightness: super::FadeUnit::from_bps(u16::from_le_bytes([b0, b1])),
+            primary_color: primary,
+            secondary_color: secondary,
+            animation_mode: mode,
+            ..Default::default()
+        }
     };
     let from = bar(
         0.5,
@@ -594,12 +598,12 @@ fn all_transition_modes_match_refloat_frames() {
     for (transition, progress, seed, expected) in cases {
         let mut frame = FloatOutBoyLedStripFrame::new(4);
         let cipher_map = super::build_cipher_map(seed, frame.len());
-        frame.render_bar_q8(&from, super::ratio_to_q8(from.brightness), 0.0);
+        frame.render_bar_q8(&from, from.brightness.to_q8(), 0.0);
         frame.render_transition_inner(
             transition,
             progress,
             &cipher_map,
-            (from.primary_color, super::ratio_to_q8(from.brightness)),
+            (from.primary_color, from.brightness.to_q8()),
             &to,
             super::Q8_ONE,
         );
@@ -651,14 +655,7 @@ fn footpad_and_status_progress_pixels_match_refloat() {
     );
 
     let mut low_battery = FloatOutBoyLedStripFrame::new(5);
-    low_battery.render_battery_status(
-        Ratio::from_ratio_const(0.1),
-        Ratio::ZERO,
-        false,
-        0.0,
-        256,
-        256,
-    );
+    low_battery.render_battery_status(0.1, 0, false, 0.0, 256, 256);
     assert_eq!(
         channels(&low_battery),
         [
@@ -671,7 +668,7 @@ fn footpad_and_status_progress_pixels_match_refloat() {
     );
 
     let mut duty_reversed = FloatOutBoyLedStripFrame::new(5);
-    let red_end_count = super::red_bar_count_u8(5, Ratio::from_ratio_const(0.4));
+    let red_end_count = super::red_bar_count_u8(5, 4_000);
     duty_reversed.render_status_progress(
         Ratio::from_ratio_const(0.8),
         super::COLOR_DUTY,
@@ -922,8 +919,8 @@ fn composed_status_frame_layers_battery_duty_footpads_and_confirmation() {
         headlights: bar_solid(FloatOutBoyLedColor::WhiteRgb),
         taillights: bar_solid(FloatOutBoyLedColor::Red),
         status: super::FloatOutBoyStatusBarConfig {
-            duty_threshold: Ratio::from_ratio_const(0.2),
-            red_bar_percentage: Ratio::from_ratio_const(0.4),
+            duty_threshold_bps: 2_000,
+            red_bar_percentage_bps: 4_000,
             ..Default::default()
         },
         status_idle: bar_solid(FloatOutBoyLedColor::Blue),
@@ -1049,7 +1046,7 @@ fn composed_status_idle_and_sensor_fade_follow_source_order() {
             ..Default::default()
         },
         status_idle: super::FloatOutBoyLedBarConfig {
-            brightness: Ratio::from_ratio_const(0.5),
+            brightness: super::FadeUnit::from_bps(5_000),
             primary_color: FloatOutBoyLedColor::Blue,
             ..Default::default()
         },
@@ -1341,7 +1338,7 @@ fn led_dynamics_match_refloat_rate_hysteresis_and_mode_gates() {
     }
     let bar = bar_solid(FloatOutBoyLedColor::WhiteRgb);
     let status = super::FloatOutBoyStatusBarConfig {
-        brightness_headlights_off: Ratio::from_ratio_const(0.5),
+        brightness_headlights_off: super::FadeUnit::from_bps(5_000),
         ..Default::default()
     };
     let config = super::FloatOutBoyLedsConfig {
@@ -1594,7 +1591,7 @@ fn ready_to_running_headlights_off_uses_accumulated_travel_and_reversed_polarity
 fn knight_rider_keeps_pixels_behind_tail_at_backlight_across_strip_lengths() {
     for count in [6_u8, 10, 16, 24] {
         let bar = super::FloatOutBoyLedBarConfig {
-            brightness: Ratio::FULL,
+            brightness: super::FadeUnit::FULL,
             primary_color: super::FloatOutBoyLedColor::Red,
             secondary_color: super::FloatOutBoyLedColor::Black,
             animation_mode: super::FloatOutBoyLedAnimationMode::KnightRider,
@@ -1627,7 +1624,7 @@ fn knight_rider_keeps_pixels_behind_tail_at_backlight_across_strip_lengths() {
 #[test]
 fn rainbow_cycle_keeps_advancing_past_25_5_seconds_and_rainbow_roll_wraps_hues() {
     let cycle_bar = super::FloatOutBoyLedBarConfig {
-        brightness: Ratio::FULL,
+        brightness: super::FadeUnit::FULL,
         primary_color: super::FloatOutBoyLedColor::Red,
         secondary_color: super::FloatOutBoyLedColor::Black,
         animation_mode: super::FloatOutBoyLedAnimationMode::RainbowCycle,
@@ -1653,26 +1650,12 @@ fn rainbow_cycle_keeps_advancing_past_25_5_seconds_and_rainbow_roll_wraps_hues()
 fn battery_status_colors_low_bar_red_up_to_configured_red_bar_percentage() {
     let mut low = FloatOutBoyLedStripFrame::new(10);
     // 20% battery on 10 LEDs -> ceil(2.0) = 2 <= red_count(2) -> COLOR_RED_BAR (0xff, 0x38, 0x28).
-    low.render_battery_status(
-        Ratio::from_ratio_const(0.20),
-        Ratio::from_ratio_const(0.20),
-        false,
-        0.0,
-        256,
-        256,
-    );
+    low.render_battery_status(0.20, 2, false, 0.0, 256, 256);
     assert_eq!(low.pixels()[0], super::COLOR_RED_BAR);
 
     let mut normal = FloatOutBoyLedStripFrame::new(10);
     // 30% battery on 10 LEDs -> ceil(3.0) = 3 > red_count(2) -> grey battery color (0x90, 0x90, 0x90).
-    normal.render_battery_status(
-        Ratio::from_ratio_const(0.30),
-        Ratio::from_ratio_const(0.20),
-        false,
-        0.0,
-        256,
-        256,
-    );
+    normal.render_battery_status(0.30, 2, false, 0.0, 256, 256);
     assert_eq!(normal.pixels()[0], super::COLOR_BATTERY);
 }
 
@@ -1880,7 +1863,7 @@ mod proptests {
 
     fn arb_bar_config() -> impl Strategy<Value = FloatOutBoyLedBarConfig> {
         (
-            any::<f32>(),
+            0_u16..=10_000,
             arb_color(),
             arb_color(),
             arb_animation_mode(),
@@ -1889,7 +1872,7 @@ mod proptests {
             .prop_map(
                 |(brightness, primary_color, secondary_color, animation_mode, animation_speed)| {
                     FloatOutBoyLedBarConfig {
-                        brightness: Ratio::clamped(brightness),
+                        brightness: super::super::FadeUnit::from_bps(brightness),
                         primary_color,
                         secondary_color,
                         animation_mode,
@@ -1918,11 +1901,11 @@ mod proptests {
             ),
             (
                 any::<u16>(),
-                any::<f32>(),
-                any::<f32>(),
+                0_u16..=10_000,
+                0_u16..=10_000,
                 any::<bool>(),
-                any::<f32>(),
-                any::<f32>(),
+                0_u16..=10_000,
+                0_u16..=10_000,
             ),
         )
             .prop_map(|(flags, bars, status)| FloatOutBoyLedsConfig {
@@ -1940,11 +1923,11 @@ mod proptests {
                 taillights: bars.3,
                 status: FloatOutBoyStatusBarConfig {
                     idle_timeout: status.0,
-                    duty_threshold: Ratio::clamped(status.1),
-                    red_bar_percentage: Ratio::clamped(status.2),
+                    duty_threshold_bps: status.1,
+                    red_bar_percentage_bps: status.2,
                     show_sensors_while_running: status.3,
-                    brightness_headlights_on: Ratio::clamped(status.4),
-                    brightness_headlights_off: Ratio::clamped(status.5),
+                    brightness_headlights_on: super::super::FadeUnit::from_bps(status.4),
+                    brightness_headlights_off: super::super::FadeUnit::from_bps(status.5),
                 },
                 status_idle: bars.4,
             })
@@ -2132,13 +2115,13 @@ mod proptests {
             let fade = Ratio::clamped(fade_scalar);
             let cipher_map = build_cipher_map(seed, frame.len());
 
-            let fade_q8 = super::super::ratio_to_q8(fade);
+            let fade_q8 = super::super::strip_frame::ratio_f32_to_q8(fade.as_ratio());
             frame.render_bar_q8(&from_bar, fade_q8, time);
             frame.render_transition_inner(
                 transition,
                 progress,
                 &cipher_map,
-                (from_bar.primary_color, super::super::ratio_to_q8(from_bar.brightness)),
+                (from_bar.primary_color, from_bar.brightness.to_q8()),
                 &to_bar,
                 fade_q8,
             );

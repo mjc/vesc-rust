@@ -954,7 +954,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
         ..Default::default()
     };
     let status = crate::leds::FloatOutBoyStatusBarConfig {
-        brightness_headlights_off: Ratio::FULL,
+        brightness_headlights_off: crate::leds::FadeUnit::FULL,
         ..Default::default()
     };
     let config = crate::leds::FloatOutBoyLedsConfig {

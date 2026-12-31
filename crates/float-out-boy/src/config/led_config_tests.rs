@@ -289,10 +289,13 @@ mod proptests {
             );
             let config = parsed.expect("checked above");
             let (_, leds) = config.led_configs().expect("valid LED slice");
-            prop_assert_eq!(config.front_brightness(), leds.front.brightness);
-            prop_assert_eq!(config.headlights_brightness(), leds.headlights.brightness);
-            prop_assert_eq!(config.status_brightness_off(), leds.status.brightness_headlights_off);
-            prop_assert_eq!(config.status_brightness_on(), leds.status.brightness_headlights_on);
+            let bps_to_ratio = |fade: crate::leds::FadeUnit| {
+                vescpkg_rs::Ratio::clamped(f32::from(fade.raw() / 3) / 10_000.0)
+            };
+            prop_assert_eq!(config.front_brightness(), bps_to_ratio(leds.front.brightness));
+            prop_assert_eq!(config.headlights_brightness(), bps_to_ratio(leds.headlights.brightness));
+            prop_assert_eq!(config.status_brightness_off(), bps_to_ratio(leds.status.brightness_headlights_off));
+            prop_assert_eq!(config.status_brightness_on(), bps_to_ratio(leds.status.brightness_headlights_on));
 
             let bool_offsets = [180_usize, 181, 184, 185, 218, 238, 242, 246];
             let mut bad_bool_bytes = valid_bytes;

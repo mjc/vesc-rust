@@ -79,6 +79,7 @@ pub(super) struct FloatOutBoyInternalLedDriver {
     pin_config: FloatOutBoyLedPinConfig,
     strips: [OrderedStrip; 3],
     strip: Option<Ws2812Strip>,
+    total_bytes: u16,
 }
 
 impl FloatOutBoyInternalLedDriver {
@@ -92,6 +93,7 @@ impl FloatOutBoyInternalLedDriver {
                 [EMPTY_STRIP; 3]
             },
             strip: None,
+            total_bytes: 0,
         }
     }
 
@@ -122,6 +124,8 @@ impl FloatOutBoyInternalLedDriver {
         if strip.draw(total_bytes, |_| Ok(())).is_err() {
             return false;
         }
+        let [b0, b1, ..] = total_bytes.to_le_bytes();
+        self.total_bytes = u16::from_le_bytes([b0, b1]);
         self.strip = Some(strip);
         true
     }
@@ -131,9 +135,10 @@ impl FloatOutBoyInternalLedDriver {
     }
 
     pub(super) fn render(&mut self, renderer: &FloatOutBoyLedRenderer) -> bool {
-        let Some(total_bytes) = strips_byte_count(&self.strips) else {
+        let total_bytes = usize::from(self.total_bytes);
+        if total_bytes == 0 {
             return false;
-        };
+        }
         let strips = self.strips;
         self.strip.as_mut().is_some_and(|strip| {
             strip

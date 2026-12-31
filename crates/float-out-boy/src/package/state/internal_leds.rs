@@ -246,6 +246,7 @@ impl FloatOutBoyInternalLedOwner {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn step_outcome(
         &self,
         confirmation: Option<SystemInstant>,
