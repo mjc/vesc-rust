@@ -131,23 +131,20 @@ pub(crate) fn spawn_float_out_boy_threads(
     )
 }
 
+// Drop the packed snapshot before decoding the candidate. Initialize the
+// caller's byte buffer only when the mailbox holds a new sequence.
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn take_pending_config_bytes(
+fn unpack_pending_config(
     shared: &FloatOutBoyShared,
     pending_ack: Option<u32>,
-    raw: &mut [u8; FLOAT_OUT_BOY_CONFIG_LEN],
-) -> Option<u32> {
-    shared
-        .pending_config
-        .with_unapplied(|seq, words| {
-            if pending_ack == Some(seq) {
-                None
-            } else {
-                words.unpack_into(raw);
-                Some(seq)
-            }
-        })
-        .flatten()
+    pending: &mut Option<(u32, [u8; FLOAT_OUT_BOY_CONFIG_LEN])>,
+) {
+    let _ = shared.pending_config.with_unapplied(|seq, words| {
+        if pending_ack != Some(seq) {
+            let (_, bytes) = pending.insert((seq, [0; FLOAT_OUT_BOY_CONFIG_LEN]));
+            words.unpack_into(bytes);
+        }
+    });
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -156,13 +153,13 @@ fn drain_pending_config_mailbox(
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
 ) {
-    let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-    let Some(seq) = take_pending_config_bytes(shared, state.pending_config_ack, &mut raw) else {
-        return;
-    };
-    state.pending_config_ack = Some(seq);
-    state.active_config_dirty = true;
-    state.apply_pending_config_bytes(&raw, now);
+    let mut pending = None;
+    unpack_pending_config(shared, state.pending_config_ack, &mut pending);
+    if let Some((seq, bytes)) = &pending {
+        state.pending_config_ack = Some(*seq);
+        state.active_config_dirty = true;
+        state.apply_pending_config_bytes(bytes, now);
+    }
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
