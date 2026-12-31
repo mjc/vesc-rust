@@ -559,7 +559,6 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
     };
     use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
     use vescpkg_rs::{Angle, ImuReadHandler};
-
     let firmware = FirmwareTest::new();
     firmware.set_imu_ready(true);
     let state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
@@ -571,7 +570,6 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
     let mut imu = FloatOutBoyImuRead::from_perms_for_test(perms);
     let mut app_data = crate::package::FloatOutBoyAppData::from_perms_for_test(app_perms);
     let mut lock = NoSlowIo::new_for_test();
-
     // Recorder starts inactive: IMU sample must NOT enqueue anything.
     firmware.set_clock_ticks(10);
     imu.read(
@@ -585,7 +583,6 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         shared.recorder_status.load(),
         super::data_recorder::RecorderStatus::Recording
     );
-
     // Start recording via AppData command -> recorder_active flips on.
     let mut effects = FirmwareEffects::new_for_test();
     let mut buf = [0_u8; MAX_APP_DATA_PAYLOAD_LEN];
@@ -615,7 +612,6 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         shared.recorder_status.load(),
         super::RecorderStatus::Recording
     );
-
     // Now IMU pushes lock-free frames without touching data_recorder mutex.
     firmware.set_clock_ticks(20);
     imu.read(
@@ -625,8 +621,12 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         &mut lock,
     );
     assert_eq!(shared.recorder_queue.len(), 1);
-
-    // Requesting the header drains queued IMU frames automatically.
+    // Sampling keeps the published recording state until a stop request.
+    assert_eq!(
+        shared.recorder_status.load(),
+        super::RecorderStatus::Recording
+    );
+    // Requesting the header drains the remaining frame and stops recording.
     let mut buf = [0_u8; MAX_APP_DATA_PAYLOAD_LEN];
     let mut reply = AppDataReply::new_for_test(&mut buf);
     let header_pkt = [
@@ -649,6 +649,7 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
         &header_pkt,
     ));
     assert!(shared.recorder_queue.is_empty());
+    assert_eq!(shared.recorder_status.load(), super::RecorderStatus::Idle);
     let bytes = reply.staged_bytes().expect("header reply");
     assert_eq!(&bytes[2..6], &1_u32.to_be_bytes());
 }

@@ -229,13 +229,13 @@ impl FloatOutBoyShared {
                 encode_sample(ride, &frame, sample);
             });
         }
-        self.sync_recorder_flags(&domain.recorder);
     }
 
-    /// Try to drain up to one full queue of lock-free IMU frames without blocking.
+    /// Try to drain up to one full queue of lock-free IMU frames.
     ///
-    /// Returns immediately if `recorder_queue` is empty, `ride_telemetry` is
-    /// unavailable, or `data_recorder` is currently locked by another thread.
+    /// Returns if `recorder_queue` is empty or `ride_telemetry` is unavailable.
+    /// A contended recorder lock is usually skipped, but on ARM a race while
+    /// acquiring the underlying OS mutex can still block.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn try_drain_recorder_queue(&self, token: &mut impl LockToken) {
         let mut ride = core::mem::MaybeUninit::uninit();
@@ -331,7 +331,6 @@ impl FloatOutBoyShared {
             }
             let recorder = &mut domain.recorder;
             if !recorder.has_capability() {
-                self.sync_recorder_flags(recorder);
                 return (true, None);
             }
             let reply = recorder.handle_request(payload);
