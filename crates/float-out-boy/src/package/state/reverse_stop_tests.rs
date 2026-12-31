@@ -168,3 +168,23 @@ fn activating_reverse_stop_above_threshold_refreshes_stale_timer() {
         Some(crate::protocol::FloatOutBoyStopCondition::ReverseStop)
     );
 }
+
+#[test]
+fn sub_step_reverse_ramp_finishes_without_dividing_by_zero() {
+    let mut reverse = ReverseStop::new();
+    for step in 1..=3 {
+        reverse.update(
+            Distance::from_meters(-0.03),
+            Rpm::from_revolutions_per_minute(-500.0),
+            Angle::from_degrees(13.0),
+            SystemInstant::from_ticks(step),
+            true,
+            VescSeconds::from_seconds(1.0 / 832.0),
+        );
+        assert_eq!(reverse.setpoint(), Angle::from_degrees(13.0));
+        assert_eq!(
+            reverse.check_fault(true, SystemInstant::from_ticks(step)),
+            Some(crate::protocol::FloatOutBoyStopCondition::ReverseStop)
+        );
+    }
+}

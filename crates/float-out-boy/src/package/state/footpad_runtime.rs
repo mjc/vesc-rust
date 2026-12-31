@@ -2,7 +2,19 @@ use super::FloatOutBoyPackageState;
 use crate::protocol::{
     FloatOutBoyFootpadAdcMapping, FloatOutBoyFootpadSample, FloatOutBoyFootpadState,
 };
-use vescpkg_rs::AdcVoltage;
+use vescpkg_rs::{AdcVoltage, Voltage};
+
+#[derive(Clone, Copy)]
+struct PhysicalChannel {
+    reading: Voltage,
+    threshold: Voltage,
+}
+
+impl PhysicalChannel {
+    fn pressed(self) -> bool {
+        self.threshold.is_zero() || self.reading > self.threshold
+    }
+}
 
 #[inline]
 pub(super) fn refresh(state: &mut FloatOutBoyPackageState, adc1: AdcVoltage, adc2: AdcVoltage) {
@@ -17,10 +29,14 @@ pub(super) fn refresh(state: &mut FloatOutBoyPackageState, adc1: AdcVoltage, adc
         left_voltage,
         right_voltage,
         sensor_state(
-            adc1.as_volts(),
-            adc2.as_volts(),
-            faults.adc1_voltage().as_volts(),
-            faults.adc2_voltage().as_volts(),
+            PhysicalChannel {
+                reading: adc1,
+                threshold: faults.adc1_voltage(),
+            },
+            PhysicalChannel {
+                reading: adc2,
+                threshold: faults.adc2_voltage(),
+            },
             mapping,
         ),
     );
@@ -30,16 +46,14 @@ pub(super) fn refresh(state: &mut FloatOutBoyPackageState, adc1: AdcVoltage, adc
 
 #[inline]
 fn sensor_state(
-    adc1_volts: f32,
-    adc2_volts: f32,
-    fault_adc1: f32,
-    fault_adc2: f32,
+    adc1: PhysicalChannel,
+    adc2: PhysicalChannel,
     mapping: FloatOutBoyFootpadAdcMapping,
 ) -> FloatOutBoyFootpadState {
-    let adc1_on = fault_adc1 == 0.0 || adc1_volts > fault_adc1;
-    let adc2_on = fault_adc2 == 0.0 || adc2_volts > fault_adc2;
+    let adc1_on = adc1.pressed();
+    let adc2_on = adc2.pressed();
 
-    if fault_adc1 == 0.0 || fault_adc2 == 0.0 {
+    if adc1.threshold.is_zero() || adc2.threshold.is_zero() {
         return if adc1_on && adc2_on {
             FloatOutBoyFootpadState::Both
         } else {
@@ -65,8 +79,16 @@ fn refloat_footpad_thresholds_follow_physical_channels_when_swapped() {
         for second in [0.0_f32, 0.5, 1.5, 2.5] {
             for a in [-1.0, first.next_down(), first, first.next_up(), 3.3] {
                 for b in [-1.0, second.next_down(), second, second.next_up(), 3.3] {
-                    let direct = sensor_state(a, b, first, second, Direct);
-                    let swapped = sensor_state(a, b, first, second, Swapped);
+                    let adc1 = PhysicalChannel {
+                        reading: Voltage::from_volts(a),
+                        threshold: Voltage::from_volts(first),
+                    };
+                    let adc2 = PhysicalChannel {
+                        reading: Voltage::from_volts(b),
+                        threshold: Voltage::from_volts(second),
+                    };
+                    let direct = sensor_state(adc1, adc2, Direct);
+                    let swapped = sensor_state(adc1, adc2, Swapped);
                     let expected = match (first, second) {
                         (0.0, 0.0) => Both,
                         (0.0, _) => {

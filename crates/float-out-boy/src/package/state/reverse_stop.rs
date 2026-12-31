@@ -10,12 +10,31 @@ const MOTOR_STEP_DISTANCE_METERS: f32 = 0.01;
 const ENTRY_ERPM: f32 = -150.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+struct Ramp {
+    target: f32,
+    current: f32,
+}
+
+impl Ramp {
+    fn between(start: Angle, target: Angle) -> Option<Self> {
+        let distance = (start - target).as_degrees().abs() * DISTANCE_PER_DEGREE;
+        (distance >= MOTOR_STEP_DISTANCE_METERS).then_some(Self {
+            target: if target.is_positive() {
+                -distance
+            } else {
+                distance
+            },
+            current: 0.0,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ReverseStop {
     start_setpoint: Angle,
     target_setpoint: Angle,
     start_distance_meters: f32,
-    target_distance_meters: f32,
-    current_distance_meters: f32,
+    ramp: Option<Ramp>,
     progress: f32,
     timer: SystemInstant,
 }
@@ -27,10 +46,9 @@ impl ReverseStop {
                 start_setpoint: vescpkg_rs::pin_init::zeroed(),
                 target_setpoint: vescpkg_rs::pin_init::zeroed(),
                 start_distance_meters: vescpkg_rs::pin_init::zeroed(),
-                target_distance_meters: vescpkg_rs::pin_init::zeroed(),
-                current_distance_meters: vescpkg_rs::pin_init::zeroed(),
                 timer: vescpkg_rs::pin_init::zeroed(),
             },
+            ramp: None,
             progress: 1.0,
         })
     }
@@ -40,21 +58,17 @@ impl ReverseStop {
             start_setpoint: Angle::ZERO,
             target_setpoint: Angle::ZERO,
             start_distance_meters: 0.0,
-            target_distance_meters: 0.0,
-            current_distance_meters: 0.0,
+            ramp: None,
             progress: 1.0,
             timer: SystemInstant::from_ticks(0),
         }
     }
 
     pub(super) fn reset(&mut self, distance: Distance) {
-        self.start_setpoint = Angle::ZERO;
-        self.target_setpoint = Angle::ZERO;
-        self.start_distance_meters = distance.as_meters();
-        self.target_distance_meters = 0.0;
-        self.current_distance_meters = 0.0;
-        self.progress = 1.0;
-        self.timer = SystemInstant::from_ticks(0);
+        *self = Self {
+            start_distance_meters: distance.as_meters(),
+            ..Self::new()
+        };
     }
 
     pub(super) fn update(
@@ -73,8 +87,9 @@ impl ReverseStop {
         }
 
         let new_distance = distance_meters - self.start_distance_meters;
-        let distance_diff = (new_distance - self.current_distance_meters)
-            * source_sign(self.target_distance_meters);
+        let distance_diff = self.ramp.map_or(new_distance, |ramp| {
+            (new_distance - ramp.current) * source_sign(ramp.target)
+        });
 
         if distance_diff < -2.0 * MOTOR_STEP_DISTANCE_METERS {
             self.target_setpoint = if self.target_setpoint.is_positive() {
@@ -84,41 +99,29 @@ impl ReverseStop {
             };
             self.start_setpoint = setpoint;
             self.start_distance_meters = distance_meters;
-            self.current_distance_meters = 0.0;
-            self.target_distance_meters = (self.start_setpoint - self.target_setpoint)
-                .as_degrees()
-                .abs()
-                * DISTANCE_PER_DEGREE;
-            if self.target_setpoint.is_positive() {
-                self.target_distance_meters *= -1.0;
-            }
-            self.progress = if self.target_distance_meters.abs() < MOTOR_STEP_DISTANCE_METERS {
-                self.target_distance_meters = 0.0;
-                1.0
-            } else {
-                0.0
-            };
+            self.ramp = Ramp::between(setpoint, self.target_setpoint);
+            self.progress = if self.ramp.is_some() { 0.0 } else { 1.0 };
             self.timer = now;
             return;
         }
 
-        if self.progress >= 1.0 {
+        let Some(ramp) = &mut self.ramp else {
             if distance_diff > 0.0 {
                 self.start_distance_meters = distance_meters;
             }
             return;
-        }
+        };
 
         if distance_diff > 0.0 {
-            self.current_distance_meters = new_distance;
+            ramp.current = new_distance;
         }
-        let target_progress = self.current_distance_meters / self.target_distance_meters;
+        let target_progress = ramp.current / ramp.target;
         let alpha = vesc_units::numeric::ema_alpha_elapsed(Frequency::from_hertz(3.0), elapsed);
         self.progress += alpha * (target_progress - self.progress);
 
         if self.progress >= 1.0 {
-            self.target_distance_meters = 0.0;
-            self.current_distance_meters = 0.0;
+            // Keep the actual progress (including overshoot) for the fault timer.
+            self.ramp = None;
         }
         if !self.target_setpoint.is_positive()
             || setpoint.as_degrees() < TIMER_ANGLE_THRESHOLD_DEGREES

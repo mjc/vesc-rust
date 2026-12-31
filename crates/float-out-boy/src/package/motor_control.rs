@@ -26,6 +26,22 @@ impl ParkingBrakeMode {
     pub const IDLE: Self = Self(1);
     /// Never activate the parking brake.
     pub const NEVER: Self = Self(2);
+
+    const fn policy(self) -> Option<ParkingBrakePolicy> {
+        match self.0 {
+            0 => Some(ParkingBrakePolicy::Always),
+            1 => Some(ParkingBrakePolicy::Idle),
+            2 => Some(ParkingBrakePolicy::Never),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParkingBrakePolicy {
+    Always,
+    Idle,
+    Never,
 }
 
 impl From<u8> for ParkingBrakeMode {
@@ -110,16 +126,21 @@ impl IdleBrakeState {
         abs_erpm: Rpm,
         parking_brake_mode: ParkingBrakeMode,
     ) {
-        if parking_brake_mode == ParkingBrakeMode::ALWAYS
-            || parking_brake_mode == ParkingBrakeMode::IDLE
-                && run_state != FloatOutBoyRunState::Running
-                && abs_erpm < Rpm::from_revolutions_per_minute(50.0)
-        {
-            self.parking_brake_active = true;
-        } else if parking_brake_mode == ParkingBrakeMode::NEVER
-            || run_state == FloatOutBoyRunState::Running
-        {
-            self.parking_brake_active = false;
+        match parking_brake_mode.policy() {
+            Some(ParkingBrakePolicy::Always) => self.parking_brake_active = true,
+            Some(ParkingBrakePolicy::Idle)
+                if run_state != FloatOutBoyRunState::Running
+                    && abs_erpm < Rpm::from_revolutions_per_minute(50.0) =>
+            {
+                self.parking_brake_active = true;
+            }
+            Some(ParkingBrakePolicy::Never) => self.parking_brake_active = false,
+            // Unknown policies preserve the existing latch while idle.
+            Some(ParkingBrakePolicy::Idle) | None => {
+                if run_state == FloatOutBoyRunState::Running {
+                    self.parking_brake_active = false;
+                }
+            }
         }
     }
 

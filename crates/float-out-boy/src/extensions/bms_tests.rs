@@ -182,7 +182,7 @@ fn stale_bms_after_startup_timeout_reports_connection_only() {
         stale,
         thresholds(),
         BmsStartupGrace::Elapsed,
-        REFLOAT_BMS_POLICY(),
+        REFLOAT_BMS_POLICY,
     );
 
     assert_eq!(faults, BmsFaults::CONNECTION);
@@ -203,7 +203,7 @@ fn stale_placeholder_during_startup_grace_suppresses_every_telemetry_fault() {
         stale,
         thresholds(),
         BmsStartupGrace::Active,
-        REFLOAT_BMS_POLICY(),
+        REFLOAT_BMS_POLICY,
     );
 
     assert_eq!(faults, BmsFaults::empty());
@@ -224,7 +224,7 @@ fn stale_bms_during_startup_grace_suppresses_telemetry_faults() {
         stale,
         thresholds(),
         BmsStartupGrace::Active,
-        REFLOAT_BMS_POLICY(),
+        REFLOAT_BMS_POLICY,
     );
 
     assert_eq!(faults, BmsFaults::empty());
@@ -245,7 +245,7 @@ fn placeholder_at_exact_message_timeout_is_still_evaluated_as_fresh() {
         at_timeout,
         thresholds(),
         BmsStartupGrace::Elapsed,
-        REFLOAT_BMS_POLICY(),
+        REFLOAT_BMS_POLICY,
     );
 
     assert_eq!(faults, BmsFaults::CELL_UNDER_VOLTAGE);
@@ -266,7 +266,7 @@ fn bms_threshold_crossings_set_every_float_out_boy_fault() {
         sample,
         thresholds(),
         BmsStartupGrace::Active,
-        REFLOAT_BMS_POLICY(),
+        REFLOAT_BMS_POLICY,
     );
 
     for fault in [
@@ -307,7 +307,7 @@ fn equal_or_disabled_bms_thresholds_do_not_fault() {
         sample,
         thresholds,
         BmsStartupGrace::Active,
-        REFLOAT_BMS_POLICY(),
+        REFLOAT_BMS_POLICY,
     );
 
     assert_eq!(faults, BmsFaults::empty());
@@ -319,7 +319,7 @@ fn bms_state_starts_like_float_out_boy_bms_init() {
 
     assert_eq!(
         state.bms_sample_for_test(),
-        BmsSample::with_startup_age(REFLOAT_BMS_POLICY().startup_sample_age())
+        BmsSample::with_startup_age(REFLOAT_BMS_POLICY.startup_sample_age())
     );
 }
 
@@ -513,7 +513,7 @@ fn ext_bms_disable_and_reenable_apply_immediately() {
     assert_ne!(state.bms_sample_for_test(), recorded);
     assert_eq!(
         state.bms_sample_for_test(),
-        BmsSample::with_startup_age(REFLOAT_BMS_POLICY().startup_sample_age())
+        BmsSample::with_startup_age(REFLOAT_BMS_POLICY.startup_sample_age())
     );
 }
 
