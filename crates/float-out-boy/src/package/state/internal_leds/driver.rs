@@ -2,7 +2,7 @@ use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedColorOrder, FloatOutBoyLedPin,
     FloatOutBoyLedPinConfig, FloatOutBoyLedRenderer, MAX_LED_STRIP_PIXELS,
 };
-use vescpkg_rs::leds::{PixelSink, Ws2812, Ws2812Strip};
+use vescpkg_rs::leds::{PixelSink, Ws2812Error, Ws2812Strip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyLedStripRole {
@@ -140,9 +140,11 @@ impl FloatOutBoyInternalLedDriver {
             return false;
         }
         let strips = &self.strips;
-        self.strip
-            .as_mut()
-            .is_some_and(|strip| draw_frame(strip, total_bytes, strips, renderer).is_ok())
+        self.strip.as_mut().is_some_and(|strip| {
+            strip
+                .draw(total_bytes, |out| encode(strips, renderer, out))
+                .is_ok()
+        })
     }
 
     pub(super) fn close(&mut self) -> bool {
@@ -163,21 +165,12 @@ impl FloatOutBoyInternalLedDriver {
     }
 }
 
-fn draw_frame<S: Ws2812>(
-    strip: &mut S,
-    total_bytes: usize,
-    strips: &[OrderedStrip; 3],
-    renderer: &FloatOutBoyLedRenderer,
-) -> Result<(), S::Error> {
-    strip.draw(total_bytes, |out| encode(strips, renderer, out))
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn encode<S: PixelSink>(
+fn encode(
     strips: &[OrderedStrip; 3],
     renderer: &FloatOutBoyLedRenderer,
-    out: &mut S,
-) -> Result<(), S::Error> {
+    out: &mut impl PixelSink<Error = Ws2812Error>,
+) -> Result<(), Ws2812Error> {
     for &strip in strips {
         if strip.count == 0 {
             continue;

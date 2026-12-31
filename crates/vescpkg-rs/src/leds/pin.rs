@@ -11,9 +11,8 @@ use super::dma::Ws2812Error;
 
 /// A pad that [`Ws2812Strip`](super::Ws2812Strip) can drive.
 ///
-/// The hardware driver needs a pad that is wired inside the chip to a suitable
-/// timer and DMA stream, which is why only certain pads work. For others, use
-/// [`Ws2812Bitbang`](super::Ws2812Bitbang).
+/// Each pad needs a supported timer channel and DMA stream. See
+/// [`CustomOutputPin::for_stm32f4_af2`] for the complete routing table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputPin {
     /// Pad `PB6`, the servo/PPM pin on many VESCs.

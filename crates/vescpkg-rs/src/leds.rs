@@ -2,24 +2,14 @@
 //!
 //! Each LED on a strip contains its own controller. You send one color per LED
 //! down a single data wire, and every LED takes the first color it receives and
-//! passes the rest along. This module re-exports the portable pixel types,
-//! declarative patterns, and [`LedStrip`] trait from [`vesc_leds`], and pairs
-//! them with two safe STM32 drivers:
+//! passes the rest along. [`Ws2812Strip`] drives STM32F4 strips with a timer
+//! and DMA. It encodes pixels directly into the DMA buffer and returns while
+//! the hardware sends the frame.
 //!
-//! - **[`Ws2812Strip`]** (also in [`dma`]) — hardware timer + DMA
-//!   (non-blocking, zero-buffer pattern streaming via
-//!   [`Ws2812Strip::write_pattern`] and [`Ws2812Strip::draw`]).
-//! - **[`Ws2812Bitbang`]** (also in [`bitbang`]) — CPU bitbang for any
-//!   [`DigitalPin`](crate::DigitalPin) without a free timer route.
-//!
-//! Both drivers implement [`LedStrip`] (directly for [`Ws2812Strip`], via
-//! [`Ws2812Bitbang::with_io`] for [`Ws2812Bitbang`]), and share the exact same
-//! [`Grb`]/[`Rgb`]/[`Grbw`]/[`Rgbw`]/[`Wrgb`] pixel types as Cortex-M0 lighting
-//! controllers. Use [`LedStrip::write`] for contiguous pixels. A renderer
-//! taking `&mut impl Ws2812` can also draw patterns or combine strips.
-//! Pass a [`Ws2812Strip`] directly for DMA. For bitbang, pass
-//! `&mut strip.with_io(io).buffered(&mut scratch)`. Rendering finishes
-//! before timed output starts, so a retry sends the same bytes.
+//! Use [`LedStrip::write`] for a slice of pixels. For patterns or mixed
+//! strips, [`Ws2812::draw`] gives the renderer a [`PixelSink`]. These traits
+//! and pixel types come from [`vesc_leds`], so the same renderer can also
+//! run on a lighting controller with its own output driver.
 //!
 //! WS2812s expect green first, then red, then blue, which is where the name
 //! [`Grb`] comes from. You still write colors as red, green, blue.
@@ -57,22 +47,15 @@
 //! Keep the returned strip for as long as you want to update the LEDs. Dropping
 //! it stops the driver and frees the pin.
 //!
-//! # Choosing a driver
+//! # Choosing a pin
 //!
-//! | | [`Ws2812Strip`] | [`Ws2812Bitbang`] |
-//! | --- | --- | --- |
-//! | Works on | `PB6`, `PB7`, `PC6`, `PC7` and the [`CustomOutputPin`] routes | Any [`DigitalPin`](crate::DigitalPin) |
-//! | CPU cost of a write | Fills DMA buffer, then returns | Busy for the whole frame, about 30 µs per RGB LED |
-//! | Heap memory | 48 bytes per RGB LED, 64 per RGBW LED | None |
-//! | Pattern streaming | Direct via [`Ws2812Strip::write_pattern`] / [`Ws2812Strip::draw`] | Render into `[Grb; N]` first, then [`Ws2812Bitbang::write`] |
-//! | Interrupted mid-frame | Unaffected | May retry, or glitch on some LEDs |
+//! Use [`OutputPin`] for `PB6`, `PB7`, `PC6` or `PC7`. For other pads,
+//! check the [supported timer routes](CustomOutputPin::for_stm32f4_af2).
+//! A strip needs both a timer channel and a DMA stream. If no route
+//! is available on the wired pad, move the data wire to a supported pad.
 //!
-//! **If your LEDs are on one of the listed pads, use [`Ws2812Strip`].** It hands
-//! the frame to two pieces of STM32 hardware: a timer that produces the pulses
-//! and a DMA controller that feeds the timer from memory without the CPU.
-//!
-//! Use [`Ws2812Bitbang`] when no such pad is free. "Bitbang" means the CPU
-//! switches the pin itself, in software.
+//! The DMA buffer uses 48 bytes per RGB pixel or 64 per RGBW pixel,
+//! plus two bytes for the final low pulse.
 //!
 //! `PB6` is port B, pad 6, in STM32 terms. The same pad often has a second name
 //! printed on the board or used by the firmware. On many VESCs, for example,
@@ -105,7 +88,7 @@
 //!
 //! # When to write
 //!
-//! Call the drivers from a [`Worker`](crate::Worker), not from a callback that
+//! Call the driver from a [`Worker`](crate::Worker), not from a callback that
 //! has to return quickly. LEDs hold their last color on their own, so you only
 //! need to write when something changes.
 //!
@@ -131,18 +114,13 @@
 //! # Lower-level access
 //!
 //! [`Ws2812Strip::paint`] lets you fill the timer pulses directly, and
-//! [`Ws2812Bitbang::write_bytes`] sends bytes exactly as given, which also
+//! [`Ws2812Strip::write_bytes`] sends bytes exactly as given, which also
 //! covers LEDs with an unusual channel order. For direct `unsafe` STM32F4
 //! timer/DMA control without SDK pin leasing, see [`crate::stm32::ws2812`].
 
-pub mod bitbang;
 pub mod dma;
 pub(crate) mod pin;
 
-pub use bitbang::{
-    DEFAULT_MAX_RETRIES as BITBANG_DEFAULT_MAX_RETRIES, Ws2812Bitbang, Ws2812BitbangError,
-    Ws2812BitbangSession, Ws2812BitbangTiming,
-};
 pub use dma::{FrameWriter, Ws2812Error, Ws2812Strip};
 pub use pin::{CustomOutputPin, GpioPort, OutputDrive, OutputPin, TimerChannel};
 pub use vesc_leds::{

@@ -247,8 +247,7 @@ impl PixelSink for FrameWriter<'_> {
 
 /// A WS2812 strip driven by an STM32 timer and DMA.
 ///
-/// See the [`crate::leds`] module documentation for wiring and for help choosing
-/// between this and [`Ws2812Bitbang`](super::Ws2812Bitbang).
+/// See [`crate::leds`] for wiring and pin selection.
 ///
 /// Opening a strip claims its pad and timer without sending a frame. The DMA
 /// pulse buffer lives on the firmware heap (two bytes per bit, allocated on the
@@ -608,10 +607,7 @@ impl Ws2812Strip {
         Ws2812::draw(self, byte_count, f)
     }
 
-    /// Transmit raw wire-order bytes and latch the frame.
-    ///
-    /// An empty slice does nothing (matching
-    /// [`Ws2812Bitbang::write_bytes`](super::Ws2812Bitbang::write_bytes)).
+    /// Start sending raw wire-order bytes. An empty slice does nothing.
     ///
     /// # Errors
     ///
@@ -623,8 +619,7 @@ impl Ws2812Strip {
 
     /// Show `pixels` on the strip, starting with the LED nearest the controller.
     ///
-    /// Matches [`Ws2812Bitbang::write`](super::Ws2812Bitbang::write) semantics:
-    /// sends exactly `pixels` (an empty slice does nothing). To blank trailing
+    /// Sends exactly `pixels` (an empty slice does nothing). To blank trailing
     /// LEDs, include [`Grb::OFF`](super::Grb::OFF) pixels or pass a tuple such
     /// as `(&lit, SolidPixels::new(Grb::OFF, rest))` to
     /// [`write_source`](Self::write_source).

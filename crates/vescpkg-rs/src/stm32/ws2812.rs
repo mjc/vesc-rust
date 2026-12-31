@@ -1,9 +1,7 @@
 //! Low-level `unsafe` STM32F4 WS2812 timer/DMA hardware backend and PWM pulse
 //! encoding.
 //!
-//! Most packages should use the safe RAII drivers in [`crate::leds`]
-//! ([`Ws2812Strip`](crate::leds::Ws2812Strip) and
-//! [`Ws2812Bitbang`](crate::leds::Ws2812Bitbang)). Use this module directly
+//! Most packages should use [`crate::leds::Ws2812Strip`]. Use this module directly
 //! only when managing STM32F4 pads, timers, and DMA pulse buffers manually.
 
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
@@ -248,7 +246,6 @@ pub(crate) mod host_mock {
 #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 pub fn reset_host_state() {
     host_mock::reset();
-    crate::leds::bitbang::reset_host_state();
 }
 
 /// Configure whether the host WS2812 backend fails hardware setup.
@@ -330,25 +327,18 @@ pub(crate) const TIM_CCR4: usize = 0x40;
 #[cfg(target_arch = "arm")]
 const TIM_PERIOD: u32 = 104;
 #[cfg(target_arch = "arm")]
-pub(crate) const PAL_MODE_INPUT: u32 = 0;
+const PAL_MODE_INPUT: u32 = 0;
 #[cfg(any(test, target_arch = "arm"))]
 pub(crate) const PAL_MODE_ALTERNATE_2_MID_SPEED: u32 = 2 | (2 << 7) | (1 << 3);
 #[cfg(any(test, target_arch = "arm"))]
 pub(crate) const PAL_OPEN_DRAIN: u32 = 1 << 2;
-#[cfg(target_arch = "arm")]
-pub(crate) const PAL_MODE_OUTPUT_MID_SPEED: u32 = 1 | (1 << 3);
-
-#[cfg(any(test, target_arch = "arm"))]
-pub(crate) const fn open_drain_bit(drive: OutputDrive) -> u32 {
-    match drive {
-        OutputDrive::OpenDrain => PAL_OPEN_DRAIN,
-        OutputDrive::PushPull => 0,
-    }
-}
 
 #[cfg(any(test, target_arch = "arm"))]
 pub(crate) const fn output_mode(drive: OutputDrive) -> u32 {
-    PAL_MODE_ALTERNATE_2_MID_SPEED | open_drain_bit(drive)
+    match drive {
+        OutputDrive::OpenDrain => PAL_MODE_ALTERNATE_2_MID_SPEED | PAL_OPEN_DRAIN,
+        OutputDrive::PushPull => PAL_MODE_ALTERNATE_2_MID_SPEED,
+    }
 }
 
 /// Expand a pin's compact route into the full register map.

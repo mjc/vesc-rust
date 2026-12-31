@@ -60,17 +60,6 @@ impl Stm32Pad {
         self.pin
     }
 
-    /// Return the STM32F4 `GPIOx_BSRR` register pointer (`gpio_base + 0x18`).
-    #[cfg(target_arch = "arm")]
-    #[must_use]
-    pub(crate) const fn bsrr_ptr(&self) -> *mut u32 {
-        const GPIO_BSRR_WORD_OFFSET: usize = 0x18 / core::mem::size_of::<u32>();
-        self.gpio
-            .as_ptr()
-            .cast::<u32>()
-            .wrapping_add(GPIO_BSRR_WORD_OFFSET)
-    }
-
     /// Configure the STM32 pad with a firmware-defined numeric mode.
     ///
     /// # Safety

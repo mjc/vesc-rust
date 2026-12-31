@@ -591,10 +591,7 @@ fn ws2812_strip_and_gpio_exclude_each_other_on_one_pad() {
         Ws2812Strip::open(OutputPin::B7, OutputDrive::PushPull).expect("PB7 is a different pad");
     drop(b7);
 
-    // The same holds for a bitbang strip, which owns its GPIO pin.
-    let bitbang = super::Ws2812Bitbang::try_open(ppm, &effects).expect("bitbang PPM");
-    assert_eq!(open_b6(), Err(Ws2812Error::PeripheralBusy));
-    drop(bitbang);
+    drop(ppm);
 
     // DMA blocks GPIO until it closes.
     let b6 = open_b6().expect("PB6 is free");
@@ -660,7 +657,6 @@ fn ws2812_strip_auto_sizes_streams_patterns_and_composes_sources() {
     assert_eq!(strip.pulse_count(), 73);
     assert_eq!(host_setup_count(), 0);
 
-    // Universal LedStrip::write works identically on DMA and bitbang.
     LedStrip::write(
         &mut strip,
         &[Grb::new(0x11, 0x22, 0x33), Grb::RED, Grb::BLUE],
@@ -716,7 +712,7 @@ fn ws2812_strip_auto_sizes_streams_patterns_and_composes_sources() {
     assert_eq!(strip.pulses_for_test().len(), 25);
     assert_eq!(strip.pulses_for_test().last().copied(), Some(RESET_PULSE));
 
-    // Empty write is a no-op (matches Ws2812Bitbang).
+    // Empty writes leave the active stream running.
     strip.restart().expect("restart after draw error");
     let before = (host_quiesce_count(), host_restart_count());
     strip.write::<Grb>(&[]).expect("empty write is no-op");
