@@ -74,8 +74,8 @@ mod tuning_tests;
 pub(in crate::package) use config_storage::ModeCommandOutcome;
 use config_storage::ParkedConfigPersistence;
 pub(in crate::package) use config_storage::{
-    FloatOutBoyConfigLoadOutcome, load_persisted_config_into, migrate_legacy_firmware_imu_settings,
-    store_backup_when_parked, validate_custom_config_candidate,
+    FloatOutBoyConfigLoadOutcome, migrate_legacy_firmware_imu_settings, store_backup_when_parked,
+    validate_custom_config_candidate,
 };
 #[cfg(test)]
 pub(in crate::package) use config_storage::{ParkedFlashProof, load_persisted_config};
@@ -1117,10 +1117,6 @@ impl FloatOutBoyPackageState {
         }
         self.refresh_runtime_balance_loop_config();
         self.active_config_dirty = true;
-    }
-
-    pub(in crate::package) fn startup_config_seeded(&self) -> bool {
-        self.startup == StartupConfig::Seeded
     }
 
     pub(crate) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {

@@ -12,9 +12,7 @@ use super::state::{
     MotorConfigSnapshot, snapshot_motor_config, snapshot_motor_runtime,
 };
 use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::config::{
-    FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, LED_EFFECTS_WIRE_RANGE, LED_HARDWARE_WIRE_RANGE,
-};
+use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, LED_EFFECTS_WIRE_RANGE, LED_HARDWARE_WIRE_RANGE};
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
     FloatOutBoyLedsConfig,
@@ -416,32 +414,6 @@ pub(super) fn prepare_main_thread_state_tick(
     )
 }
 
-fn run_main_thread_startup_config(
-    shared: &FloatOutBoyShared,
-    seed: &mut MainWorkerSeed,
-    io: &mut FirmwareEffects,
-    startup_time: SystemInstant,
-) -> Option<bool> {
-    let configure = |state: &mut FloatOutBoyPackageState, fallback| {
-        state.begin_startup_configure(fallback, startup_time);
-        state.imu_timeout.init(startup_time);
-        state.should_configure_beeper_on_startup()
-    };
-    let seeded_result = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        state
-            .startup_config_seeded()
-            .then(|| configure(state, None))
-    })?;
-    if let Some(result) = seeded_result {
-        return Some(result);
-    }
-    let mut config = FloatOutBoyConfig::ZEROED;
-    let outcome = super::state::load_persisted_config_into(io, &mut config);
-    shared.main_state.with_mut(&mut seed.main_state, |state| {
-        configure(state, Some((&config, outcome)))
-    })
-}
-
 struct MainStartupOutcome {
     beeper_pin: Option<vescpkg_rs::OwnedDigitalOutputPin>,
 }
@@ -454,7 +426,11 @@ fn run_main_thread_startup(
     io: &mut FirmwareEffects,
 ) -> Option<MainStartupOutcome> {
     let startup_time = firmware.clock().now();
-    let configure_beeper = run_main_thread_startup_config(shared, seed, io, startup_time)?;
+    let configure_beeper = shared.main_state.with_mut(&mut seed.main_state, |state| {
+        state.begin_startup_configure(io, startup_time);
+        state.imu_timeout.init(startup_time);
+        state.should_configure_beeper_on_startup()
+    })?;
     let mut beeper_pin = None;
     if configure_beeper
         && let Ok(mut pin) = firmware

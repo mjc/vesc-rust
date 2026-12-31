@@ -97,6 +97,10 @@ fn main_retries_an_unavailable_startup_image() {
         .worker::<crate::package::threads::FloatOutBoyMainWorker>()
         .unwrap();
     assert_eq!(
+        package.with_state(FloatOutBoyPackageState::serialized_config),
+        *config.as_bytes()
+    );
+    assert_eq!(
         package.with_state(FloatOutBoyPackageState::bms_enabled),
         enabled
     );
