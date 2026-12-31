@@ -1,24 +1,18 @@
 //! Little-endian packing for byte payloads stored as atomic 32-bit words.
 
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Pack bytes into little-endian words, zero-padding all unused destination bytes.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub fn pack_bytes_le(bytes: &[u8], dst: &mut [u32]) {
-    let mut byte_index = 0_usize;
-    for word in dst.iter_mut() {
-        let mut acc = 0_u32;
-        let mut shift = 0_u32;
-        while shift < 32 {
-            if let Some(&byte) = bytes.get(byte_index) {
-                acc |= u32::from(byte) << shift;
-                byte_index += 1;
-            }
-            shift += 8;
-        }
-        *word = acc;
+    let mut bytes = bytes.iter().copied();
+    for word in dst {
+        *word = next_word(&mut bytes);
     }
+}
+
+fn next_word(bytes: &mut impl Iterator<Item = u8>) -> u32 {
+    u32::from_le_bytes(core::array::from_fn(|_| bytes.next().unwrap_or(0)))
 }
 
 /// Unpack little-endian words into bytes, zero-filling any remaining destination.
@@ -34,13 +28,6 @@ pub fn unpack_bytes_le(src: &[u32], dst: &mut [u8]) {
 fn store_u32_words(storage: &[AtomicU32], value: &[u32]) {
     for (dst, word) in storage.iter().zip(value) {
         dst.store(*word, Ordering::Relaxed);
-    }
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn load_u32_words_uninit(storage: &[AtomicU32], out: &mut [MaybeUninit<u32>]) {
-    for (dst, word) in out.iter_mut().zip(storage) {
-        dst.write(word.load(Ordering::Relaxed));
     }
 }
 
@@ -68,9 +55,8 @@ impl<const WORDS: usize> PackedWords<WORDS> {
     #[inline]
     #[must_use]
     pub fn from_bytes_le(bytes: &[u8]) -> Self {
-        let mut packed = Self::ZERO;
-        pack_bytes_le(bytes, &mut packed.0);
-        packed
+        let mut bytes = bytes.iter().copied();
+        Self(core::array::from_fn(|_| next_word(&mut bytes)))
     }
 
     /// Replace all words with a packed byte prefix, zeroing stale trailing words.
@@ -82,7 +68,50 @@ impl<const WORDS: usize> PackedWords<WORDS> {
     /// Unpack these words into `dst`, zero-filling beyond the stored words.
     #[inline]
     pub fn unpack_into(&self, dst: &mut [u8]) {
-        unpack_bytes_le(&self.0, dst);
+        self.with_bytes_le(|bytes| {
+            let (out, tail) = dst.split_at_mut(dst.len().min(bytes.len()));
+            for (target, &byte) in out.iter_mut().zip(bytes) {
+                *target = byte;
+            }
+            tail.fill(0);
+        });
+    }
+
+    /// Inspect all little-endian bytes, including any trailing padding.
+    ///
+    /// Little-endian targets borrow the snapshot directly. Big-endian targets
+    /// convert the words to little-endian bytes for the duration of the call.
+    #[inline]
+    pub fn with_bytes_le<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        #[cfg(target_endian = "little")]
+        // SAFETY: Every u32 consists of four initialized bytes with no padding.
+        // Arrays are contiguous, u8 has alignment one, and the shared view
+        // cannot outlive this borrow. This is a plain snapshot, not atomic storage.
+        let bytes = unsafe { &*core::ptr::from_ref(&self.0).cast::<[[u8; 4]; WORDS]>() };
+        #[cfg(target_endian = "big")]
+        let bytes = &self.0.map(u32::to_le_bytes);
+        f(bytes.as_flattened())
+    }
+
+    /// Edit the little-endian bytes of this private snapshot, including padding.
+    #[inline]
+    pub fn with_bytes_le_mut<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: Each u32 has four initialized bytes, no padding and
+            // accepts every bit pattern. The byte view has weaker alignment
+            // and exclusively borrows this non-atomic array for the call.
+            let bytes =
+                unsafe { &mut *core::ptr::from_mut(&mut self.0).cast::<[[u8; 4]; WORDS]>() };
+            f(bytes.as_flattened_mut())
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let mut bytes = self.0.map(u32::to_le_bytes);
+            let result = f(bytes.as_flattened_mut());
+            self.0 = bytes.map(u32::from_le_bytes);
+            result
+        }
     }
 
     /// Borrow the packed word array.
@@ -115,35 +144,19 @@ impl<const WORDS: usize> super::seqlock::SeqlockField for PackedWords<WORDS> {
 
     #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        let mut out = MaybeUninit::<Self>::uninit();
-        // SAFETY: `Self: Copy` (`Unpin`), so pinning imposes no extra
-        // obligation, and `load_relaxed_into` returns `InitOk` proving `out`
-        // was fully initialized.
-        unsafe {
-            let slot = crate::pin_init::PinUninit::new(&mut out);
-            let _ = Self::load_relaxed_into(storage, slot);
-            out.assume_init()
-        }
+        crate::__macro_support::seqlock_load_via_into::<Self>(storage)
     }
 
     #[inline]
     fn load_relaxed_into<'a>(
         storage: &Self::Storage,
-        mut slot: crate::pin_init::PinUninit<'a, Self>,
+        slot: crate::pin_init::PinUninit<'a, Self>,
     ) -> crate::pin_init::InitOk<'a, Self> {
-        // SAFETY: `PackedWords<WORDS>` is `#[repr(transparent)]` over
-        // `[u32; WORDS]`, so `MaybeUninit<Self>` and `[MaybeUninit<u32>; WORDS]`
-        // share identical layout. Both `storage` and `dst` have exact length
-        // `WORDS`, so `load_u32_words_uninit` initializes every element before
-        // `slot.init_ok()`.
-        unsafe {
-            let dst = &mut *slot
-                .get_mut()
-                .as_mut_ptr()
-                .cast::<[MaybeUninit<u32>; WORDS]>();
-            load_u32_words_uninit(storage, dst);
-            slot.init_ok()
-        }
+        use crate::__macro_support::{seqlock_load_field_init, seqlock_run_init_into};
+        seqlock_run_init_into(
+            crate::init_in_place!(Self(seqlock_load_field_init::<[u32; WORDS]>(storage))),
+            slot,
+        )
     }
 }
 
@@ -162,6 +175,26 @@ mod tests {
 
         let short = PackedWords::<2>::from_bytes_le(&[1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(short.as_words(), &[0x0403_0201, 0x0007_0605]);
+    }
+
+    #[test]
+    fn byte_view_exposes_little_endian_words_including_padding() {
+        let words = PackedWords([0x0123_4567, 0x0000_abcd]);
+        words.with_bytes_le(|bytes| assert_eq!(bytes, &[0x67, 0x45, 0x23, 0x01, 0xcd, 0xab, 0, 0]));
+        PackedWords::<0>::ZERO.with_bytes_le(|bytes| assert_eq!(bytes, []));
+        let input = [0x11, 0x22, 0x33, 0x44, 0x55];
+        let short = PackedWords::<1>::from_bytes_le(&input);
+        short.with_bytes_le(|bytes| assert_eq!(bytes, &input[..4]));
+    }
+
+    #[test]
+    fn byte_edits_cross_word_boundaries_and_preserve_neighbors() {
+        let mut words = PackedWords([0x0123_4567, 0x89ab_cdef]);
+        words.with_bytes_le_mut(|bytes| bytes[3..5].copy_from_slice(&[0xaa, 0xbb]));
+        assert_eq!(words.as_words(), &[0xaa23_4567, 0x89ab_cdbb]);
+        let mut dst = [0xff; 9];
+        words.unpack_into(&mut dst);
+        assert_eq!(dst, [0x67, 0x45, 0x23, 0xaa, 0xbb, 0xcd, 0xab, 0x89, 0]);
     }
 
     #[test]

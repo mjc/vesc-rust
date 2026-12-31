@@ -1,6 +1,6 @@
 use super::{MainBytesCmd, MainCommand};
 use crate::package::FloatOutBoyPackageState;
-use crate::package::custom_config::{pack_rt_tune_full, unpack_rt_tune_full};
+use crate::package::custom_config::{pack_rt_tune_full, rt_tune_payload};
 use crate::package::test_support::{
     FloatOutBoyPackageTestExt, board, default_float_out_boy_config_bytes, dispatch,
     editable_config_from_state, sample_all_data_payloads,
@@ -57,12 +57,12 @@ fn rt_tune_full_uses_packed_words_and_caps_payload_length() {
     let mut words = vescpkg_rs::PackedWords::<{ super::RT_TUNE_FULL_WORDS }>::ZERO;
     pack_rt_tune_full(&payload, &mut words);
 
-    let mut unpacked = [0; super::RT_TUNE_FULL_MAX_LEN];
-    assert_eq!(
-        unpack_rt_tune_full(&words, &mut unpacked),
-        super::RT_TUNE_FULL_MAX_LEN
-    );
-    assert_eq!(unpacked.as_slice(), &payload[..super::RT_TUNE_FULL_MAX_LEN]);
+    words.with_bytes_le(|bytes| {
+        assert_eq!(
+            rt_tune_payload(bytes),
+            Some(&payload[..super::RT_TUNE_FULL_MAX_LEN])
+        );
+    });
 }
 
 fn package_reply(

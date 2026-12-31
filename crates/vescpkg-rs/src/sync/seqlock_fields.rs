@@ -1,6 +1,7 @@
 //! [`SeqlockField`] implementations for primitives, standard containers,
 //! physical units, and SDK value types.
 
+use crate::pin_init::{InitOk, PinUninit};
 use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroU8, NonZeroU16, NonZeroU32};
 use core::sync::atomic::{
     AtomicI8, AtomicI16, AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering,
@@ -426,10 +427,27 @@ impl<T: SeqlockField, const N: usize> SeqlockField for [T; N] {
 
     #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        core::array::from_fn(|index| match storage.get(index) {
-            Some(slot) => T::load_relaxed(slot),
-            None => unreachable_index(),
-        })
+        crate::__macro_support::seqlock_load_via_into::<Self>(storage)
+    }
+
+    #[inline]
+    fn load_relaxed_into<'a>(
+        storage: &Self::Storage,
+        mut slot: PinUninit<'a, Self>,
+    ) -> InitOk<'a, Self> {
+        // SAFETY: Arrays are contiguous and MaybeUninit preserves T's size
+        // and alignment. The two arrays have the same N, so the loop fills
+        // every disjoint element in place, including the empty-array case.
+        unsafe {
+            let items = &mut *slot
+                .get_mut()
+                .as_mut_ptr()
+                .cast::<[core::mem::MaybeUninit<T>; N]>();
+            for (item, src) in items.iter_mut().zip(storage) {
+                let _ = T::load_relaxed_into(src, PinUninit::new(item));
+            }
+            slot.init_ok()
+        }
     }
 }
 
@@ -499,10 +517,25 @@ impl<A: SeqlockField, B: SeqlockField> SeqlockField for (A, B) {
 
     #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        (
-            A::load_relaxed(&storage.first),
-            B::load_relaxed(&storage.second),
-        )
+        crate::__macro_support::seqlock_load_via_into::<Self>(storage)
+    }
+
+    #[inline]
+    fn load_relaxed_into<'a>(
+        storage: &Self::Storage,
+        mut slot: PinUninit<'a, Self>,
+    ) -> InitOk<'a, Self> {
+        let dst = slot.get_mut().as_mut_ptr();
+        // SAFETY: Project each disjoint, aligned field of the exclusive tuple
+        // slot without forming a reference to an uninitialized A or B. Both
+        // initializers finish in place before we report a complete tuple.
+        unsafe {
+            let first = &raw mut (*dst).0;
+            let second = &raw mut (*dst).1;
+            let _ = A::load_relaxed_into(&storage.first, PinUninit::new(&mut *first.cast()));
+            let _ = B::load_relaxed_into(&storage.second, PinUninit::new(&mut *second.cast()));
+            slot.init_ok()
+        }
     }
 }
 
@@ -1237,16 +1270,26 @@ impl<const N: usize> SeqlockField for crate::FirmwareFaultHistory<N> {
 
     #[inline]
     fn load_relaxed(storage: &Self::Storage) -> Self {
-        Self {
-            active_alert_mask: u32::load_relaxed(&storage.first.first.first),
-            code: crate::FirmwareFaultWireCode::load_relaxed(&storage.first.first.second),
-            fatal: bool::load_relaxed(&storage.first.second),
-            records: <[crate::FirmwareFaultRecord; N] as SeqlockField>::load_relaxed(
-                &storage.second.first,
-            ),
-            ring_next: usize::load_relaxed(&storage.second.second.first),
-            ring_len: usize::load_relaxed(&storage.second.second.second),
-        }
+        crate::__macro_support::seqlock_load_via_into::<Self>(storage)
+    }
+
+    #[inline]
+    fn load_relaxed_into<'a>(
+        storage: &Self::Storage,
+        slot: PinUninit<'a, Self>,
+    ) -> InitOk<'a, Self> {
+        use crate::__macro_support::{seqlock_load_field_init as load, seqlock_run_init_into};
+        seqlock_run_init_into(
+            crate::init_in_place!(Self {
+                active_alert_mask: load::<u32>(&storage.first.first.first),
+                code: load::<crate::FirmwareFaultWireCode>(&storage.first.first.second),
+                fatal: load::<bool>(&storage.first.second),
+                records: load::<[crate::FirmwareFaultRecord; N]>(&storage.second.first),
+                ring_next: load::<usize>(&storage.second.second.first),
+                ring_len: load::<usize>(&storage.second.second.second),
+            }),
+            slot,
+        )
     }
 }
 
@@ -1268,6 +1311,12 @@ mod tests {
         assert_eq!(lock.read(), Some(initial));
         lock.write(&mut perm, next);
         assert_eq!(lock.read(), Some(next));
+    }
+
+    #[test]
+    fn array_snapshots_handle_empty_and_mixed_alignment_fields() {
+        assert_round_trip::<[u32; 0]>([], []);
+        assert_round_trip([(1_u8, 2_u64), (3, 4)], [(5, u64::MAX), (6, 7)]);
     }
 
     #[test]

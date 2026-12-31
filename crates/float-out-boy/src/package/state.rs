@@ -74,8 +74,8 @@ mod tuning_tests;
 pub(in crate::package) use config_storage::ModeCommandOutcome;
 use config_storage::ParkedConfigPersistence;
 pub(in crate::package) use config_storage::{
-    FloatOutBoyConfigLoadOutcome, load_persisted_config_into, migrate_legacy_firmware_imu_settings,
-    store_backup_when_parked, validate_custom_config_candidate,
+    FloatOutBoyConfigLoadOutcome, migrate_legacy_firmware_imu_settings, store_backup_when_parked,
+    validate_custom_config_candidate,
 };
 #[cfg(test)]
 pub(in crate::package) use config_storage::{ParkedFlashProof, load_persisted_config};
@@ -934,8 +934,11 @@ impl FloatOutBoyShared {
         state: &FloatOutBoyPackageState,
         perm: &mut vescpkg_rs::WriterPerm<MainWriterTag>,
     ) {
-        let snapshot = state.ride_telemetry_snapshot();
-        self.ride_telemetry.write_ref(perm, &snapshot);
+        self.ride_telemetry.write_pair_ref(
+            perm,
+            &state.all_data_payloads,
+            &state.ride_telemetry_details(),
+        );
     }
 
     #[cold]
@@ -947,7 +950,11 @@ impl FloatOutBoyShared {
     ) {
         let mut words =
             vescpkg_rs::PackedWords::<{ super::custom_config::CONFIG_SEQLOCK_WORDS }>::ZERO;
-        state.config.encode_into_words(words.as_words_mut());
+        words.with_bytes_le_mut(|bytes| {
+            if let Some(image) = bytes.first_chunk_mut::<FLOAT_OUT_BOY_CONFIG_LEN>() {
+                state.config.encode_into_bytes(image);
+            }
+        });
         self.active_config.write_ref(perm, &words);
         if let Some(seq) = state.pending_config_ack.take() {
             self.pending_config.mark_applied(seq);
@@ -1119,10 +1126,6 @@ impl FloatOutBoyPackageState {
         self.active_config_dirty = true;
     }
 
-    pub(in crate::package) fn startup_config_seeded(&self) -> bool {
-        self.startup == StartupConfig::Seeded
-    }
-
     pub(crate) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         macro_rules! build_init {
             ($($extra:ident : $extra_init:expr),* $(,)?) => {
@@ -1260,11 +1263,15 @@ impl FloatOutBoyPackageState {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::package) fn ride_telemetry_snapshot(
         &self,
     ) -> packet_response::RideTelemetrySnapshot {
-        packet_response::RideTelemetrySnapshot {
-            ride_data: self.all_data_payloads,
+        (self.all_data_payloads, self.ride_telemetry_details())
+    }
+
+    fn ride_telemetry_details(&self) -> packet_response::RideTelemetryDetails {
+        packet_response::RideTelemetryDetails {
             motor_duty_raw: self.motor_duty_raw,
             remote_input: self.remote_control.input(),
             atr_accel_diff: self.atr.accel_diff,
@@ -1274,7 +1281,6 @@ impl FloatOutBoyPackageState {
             fatal_error: self.alert_tracker.fatal_error(),
             active_alert_mask: self.alert_tracker.active_alert_mask(),
             balance_reset_epoch: self.imu_events.balance_reset_epoch,
-            beeper_enabled: self.config.beeper_enabled(),
         }
     }
 

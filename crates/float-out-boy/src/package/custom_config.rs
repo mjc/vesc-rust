@@ -3,7 +3,6 @@ use super::state::validate_custom_config_candidate;
 use crate::config::{
     FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_XML, FLOAT_OUT_BOY_DEFAULT_CONFIG,
 };
-pub(crate) use vescpkg_rs::unpack_bytes_le;
 use vescpkg_rs::{ConfigXml, PackedWords};
 
 // Wire offsets pinned by `FloatOutBoyMetadataSchema` (`disabled` = 249, `is_default` = 281).
@@ -36,20 +35,11 @@ pub(in crate::package) fn pack_rt_tune_full(
     vescpkg_rs::pack_bytes_le(slice, data_words);
 }
 
-/// Unpack `src` into `dst` and return the byte length.
-pub(in crate::package) fn unpack_rt_tune_full(
-    src: &PackedWords<{ super::callbacks::RT_TUNE_FULL_WORDS }>,
-    dst: &mut [u8; super::callbacks::RT_TUNE_FULL_MAX_LEN],
-) -> usize {
-    let Some((&raw_len, data_words)) = src.as_words().split_first() else {
-        return 0;
-    };
-    let len = usize::try_from(raw_len)
-        .unwrap_or(super::callbacks::RT_TUNE_FULL_MAX_LEN)
-        .min(super::callbacks::RT_TUNE_FULL_MAX_LEN);
-
-    unpack_bytes_le(data_words, dst);
-    len
+/// Borrow the length-prefixed tune payload without exposing word padding.
+pub(in crate::package) fn rt_tune_payload(bytes: &[u8]) -> Option<&[u8]> {
+    let (len, data) = bytes.split_first_chunk::<4>()?;
+    let len = usize::try_from(u32::from_le_bytes(*len)).unwrap_or(usize::MAX);
+    data.get(..len.min(super::callbacks::RT_TUNE_FULL_MAX_LEN))
 }
 
 /// Float Out Boy's typed custom-config callback set.
@@ -65,23 +55,17 @@ fn validate_pending_config_bytes(bytes: &[u8], mode: crate::protocol::FloatOutBo
     validate_custom_config_candidate(bytes, mode).is_some()
 }
 
-fn clear_packed_byte(words: &mut [u32], offset: usize) {
-    if let Some(word) = words.get_mut(offset / 4) {
-        let mut bytes = word.to_le_bytes();
-        if let Some(slot) = bytes.get_mut(offset % 4) {
-            *slot = 0;
-        }
-        *word = u32::from_le_bytes(bytes);
-    }
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn stage_validated_config(shared: &FloatOutBoyShared, bytes: &[u8], is_running: bool) {
     let mut words = PackedWords::from_bytes_le(bytes);
-    if is_running {
-        clear_packed_byte(words.as_words_mut(), METADATA_DISABLED_OFFSET);
-    }
-    clear_packed_byte(words.as_words_mut(), METADATA_IS_DEFAULT_OFFSET);
+    words.with_bytes_le_mut(|bytes| {
+        if is_running && let Some(disabled) = bytes.get_mut(METADATA_DISABLED_OFFSET) {
+            *disabled = 0;
+        }
+        if let Some(is_default) = bytes.get_mut(METADATA_IS_DEFAULT_OFFSET) {
+            *is_default = 0;
+        }
+    });
     let _ = shared.pending_config.stage_ref(&words);
 }
 

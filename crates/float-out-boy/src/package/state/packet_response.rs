@@ -1,5 +1,6 @@
 use super::FloatOutBoyShared;
 use crate::package::RideData;
+use crate::package::imu_callback::ImuToMainTelemetry;
 use crate::protocol::{
     FloatOutBoyAllDataLiveValues, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
     FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
@@ -9,6 +10,7 @@ use crate::protocol::{
     encode_float_out_boy_realtime_selected_response_ref_into, parse_all_data_mode,
     write_float_out_boy_realtime_data_ids_response,
 };
+use core::mem::MaybeUninit;
 use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::{
     AppDataReply, AppDataReplyError, BatteryVoltage, Firmware, FirmwareFault,
@@ -16,9 +18,10 @@ use vescpkg_rs::{
 };
 
 /// Wait-free snapshot published by Main/Config for `AppData` telemetry and data recorder draining.
-#[derive(Debug, Clone, Copy, Default, PartialEq, vescpkg_rs::SeqlockField)]
-pub(in crate::package) struct RideTelemetrySnapshot {
-    pub(in crate::package) ride_data: RideData,
+pub(in crate::package) type RideTelemetrySnapshot = (RideData, RideTelemetryDetails);
+
+#[derive(Debug, Clone, Copy, vescpkg_rs::SeqlockField)]
+pub(in crate::package) struct RideTelemetryDetails {
     pub(in crate::package) motor_duty_raw: Ratio,
     pub(in crate::package) remote_input: SignedRatio,
     pub(in crate::package) atr_accel_diff: f32,
@@ -28,50 +31,37 @@ pub(in crate::package) struct RideTelemetrySnapshot {
     pub(in crate::package) fatal_error: bool,
     pub(in crate::package) active_alert_mask: u32,
     pub(in crate::package) balance_reset_epoch: u32,
-    pub(in crate::package) beeper_enabled: bool,
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn read_ride_snapshot_into(shared: &FloatOutBoyShared, dst: &mut RideTelemetrySnapshot) -> bool {
-    shared.ride_telemetry.read_into(dst)
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn read_merged_snapshot(
+fn read_merged_snapshot<'a>(
     shared: &FloatOutBoyShared,
-    snapshot: &mut RideTelemetrySnapshot,
-    imu: &mut crate::package::imu_callback::ImuToMainTelemetry,
-) -> bool {
-    if !shared.ride_telemetry.read_into(snapshot) || !shared.imu_to_main.read_into(imu) {
-        return false;
+    ride: &'a mut MaybeUninit<RideTelemetrySnapshot>,
+    imu: &'a mut MaybeUninit<ImuToMainTelemetry>,
+) -> Option<(
+    &'a mut RideData,
+    &'a RideTelemetryDetails,
+    &'a ImuToMainTelemetry,
+)> {
+    let (data, details) = shared.ride_telemetry.read_into_uninit(ride)?;
+    let imu = shared.imu_to_main.read_into_uninit(imu)?;
+    if imu.sample_seq != 0 {
+        *data = data
+            .with_balance_pitch(imu.balance_pitch)
+            .with_roll(imu.roll)
+            .with_pitch(imu.pitch);
+        if imu.applied_balance_reset_epoch == details.balance_reset_epoch {
+            *data = data
+                .with_balance_current(imu.balance_current)
+                .with_booster_torque(imu.booster_torque);
+        }
     }
-    merge_imu_telemetry(snapshot, imu);
-    true
-}
-
-fn merge_imu_telemetry(
-    ride: &mut RideTelemetrySnapshot,
-    imu: &crate::package::imu_callback::ImuToMainTelemetry,
-) {
-    if imu.sample_seq == 0 {
-        return;
-    }
-    ride.ride_data = ride
-        .ride_data
-        .with_balance_pitch(imu.balance_pitch)
-        .with_roll(imu.roll)
-        .with_pitch(imu.pitch);
-    if imu.applied_balance_reset_epoch == ride.balance_reset_epoch {
-        ride.ride_data = ride
-            .ride_data
-            .with_balance_current(imu.balance_current)
-            .with_booster_torque(imu.booster_torque);
-    }
+    Some((data, details, imu))
 }
 
 fn realtime_live_values(
-    ride: &RideTelemetrySnapshot,
-    imu: &crate::package::imu_callback::ImuToMainTelemetry,
+    ride: &RideTelemetryDetails,
+    imu: &ImuToMainTelemetry,
 ) -> FloatOutBoyRealtimeLiveValues {
     FloatOutBoyRealtimeLiveValues::new(
         imu.imu_elapsed,
@@ -171,25 +161,21 @@ pub(in crate::package) fn all_data(
             | RtMask2::WATT_HOURS
             | RtMask2::WATT_HOURS_CHARGED;
     }
-    let mut snapshot = RideTelemetrySnapshot::default();
-    let mut imu = crate::package::imu_callback::ImuToMainTelemetry::default();
-    if !read_merged_snapshot(shared, &mut snapshot, &mut imu) {
+    let mut ride = MaybeUninit::uninit();
+    let mut imu = MaybeUninit::uninit();
+    let Some((data, snapshot, _)) = read_merged_snapshot(shared, &mut ride, &mut imu) else {
         return false;
-    }
+    };
     let duty = snapshot.motor_duty_raw;
     let mut live = FloatOutBoyAllDataLiveValues::default();
-    sample_telemetry_into(&mut snapshot.ride_data, telemetry, mask1, mask2, &mut live);
+    sample_telemetry_into(data, telemetry, mask1, mask2, &mut live);
     // Command 10 reports raw duty and leaves the last beep reason intact.
-    snapshot
-        .ride_data
-        .set_duty_cycle(vescpkg_rs::DutyCycle::new(SignedRatio::clamped(
-            duty.as_ratio(),
-        )));
+    data.set_duty_cycle(vescpkg_rs::DutyCycle::new(SignedRatio::clamped(
+        duty.as_ratio(),
+    )));
     reply
         .write_with_scratch(|buf| {
-            snapshot
-                .ride_data
-                .encode_response_ref_into(&live, mode, buf)
+            data.encode_response_ref_into(&live, mode, buf)
                 .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .is_ok()
@@ -222,14 +208,14 @@ pub(in crate::package) fn legacy_realtime(
     shared: &FloatOutBoyShared,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let mut snapshot = RideTelemetrySnapshot::default();
-    if !read_ride_snapshot_into(shared, &mut snapshot) {
+    let mut ride = MaybeUninit::uninit();
+    let Some((data, snapshot)) = shared.ride_telemetry.read_into_uninit(&mut ride) else {
         return false;
-    }
+    };
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_get_realtime_data_response_into(
-                &snapshot.ride_data,
+                data,
                 snapshot.remote_input,
                 snapshot.atr_accel_diff,
                 buf,
@@ -258,18 +244,19 @@ pub(in crate::package) fn realtime_data(
 ) -> bool {
     let timestamp = now();
     let recorder_flags = shared.data_recorder_flags_lock_free();
-    let mut snapshot = RideTelemetrySnapshot::default();
-    let mut imu = crate::package::imu_callback::ImuToMainTelemetry::default();
-    if !read_merged_snapshot(shared, &mut snapshot, &mut imu) {
+    let mut ride = MaybeUninit::uninit();
+    let mut imu = MaybeUninit::uninit();
+    let Some((data, snapshot, imu)) = read_merged_snapshot(shared, &mut ride, &mut imu) else {
         return false;
-    }
-    let header = realtime_header_from_snapshot(timestamp, recorder_flags, &snapshot);
+    };
+    let header =
+        realtime_header_from_snapshot(timestamp, recorder_flags, data, snapshot.fatal_error);
     let tail =
         FloatOutBoyRealtimeTail::new(snapshot.active_alert_mask, snapshot.firmware_fault_code);
-    let live = realtime_live_values(&snapshot, &imu);
+    let live = realtime_live_values(snapshot, imu);
     let mut sampled = FloatOutBoyAllDataLiveValues::default();
     sample_telemetry_into(
-        &mut snapshot.ride_data,
+        data,
         telemetry,
         RtMask1::BATTERY_VOLTAGE | RtMask1::MOSFET_TEMP | RtMask1::MOTOR_TEMP,
         RtMask2::empty(),
@@ -278,14 +265,8 @@ pub(in crate::package) fn realtime_data(
     let live = live.with_temperatures(sampled.temperatures());
     reply
         .write_with_scratch(|buf| {
-            encode_float_out_boy_realtime_data_response_ref_into(
-                &snapshot.ride_data,
-                header,
-                tail,
-                &live,
-                buf,
-            )
-            .map_err(|_| AppDataReplyError::PayloadTooLarge)
+            encode_float_out_boy_realtime_data_response_ref_into(data, header, tail, &live, buf)
+                .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .is_ok()
 }
@@ -294,15 +275,16 @@ pub(in crate::package) fn realtime_data(
 fn realtime_header_from_snapshot(
     timestamp: SystemInstant,
     recorder_flags: crate::protocol::FloatOutBoyDataRecorderFlags,
-    snapshot: &RideTelemetrySnapshot,
+    data: &RideData,
+    fatal_error: bool,
 ) -> FloatOutBoyRealtimeDataHeader {
     FloatOutBoyRealtimeDataHeader::new(
         timestamp,
-        snapshot.ride_data.ride_state(),
-        snapshot.ride_data.footpad().state(),
-        snapshot.ride_data.beep_reason(),
+        data.ride_state(),
+        data.footpad().state(),
+        data.beep_reason(),
     )
-    .with_fatal_error(snapshot.fatal_error)
+    .with_fatal_error(fatal_error)
     .with_data_recorder(recorder_flags)
 }
 
@@ -330,12 +312,13 @@ pub(in crate::package) fn realtime_selected(
     let mask2 = RtMask2::from_bits_retain(request.mask2());
     let timestamp = now();
     let recorder_flags = shared.data_recorder_flags_lock_free();
-    let mut snapshot = RideTelemetrySnapshot::default();
-    let mut imu = crate::package::imu_callback::ImuToMainTelemetry::default();
-    if !read_merged_snapshot(shared, &mut snapshot, &mut imu) {
+    let mut ride = MaybeUninit::uninit();
+    let mut imu = MaybeUninit::uninit();
+    let Some((data, snapshot, imu)) = read_merged_snapshot(shared, &mut ride, &mut imu) else {
         return false;
-    }
-    let header = realtime_header_from_snapshot(timestamp, recorder_flags, &snapshot);
+    };
+    let header =
+        realtime_header_from_snapshot(timestamp, recorder_flags, data, snapshot.fatal_error);
     let mut live = FloatOutBoyRealtimeLiveValues::default();
     if mask1.contains(RtMask1::LOOP_FREQUENCY) {
         live = live.with_control_frequency(imu.imu_frequency);
@@ -344,18 +327,12 @@ pub(in crate::package) fn realtime_selected(
         live = live.with_remote_input(snapshot.remote_input);
     }
     let mut sampled = FloatOutBoyAllDataLiveValues::default();
-    sample_telemetry_into(
-        &mut snapshot.ride_data,
-        telemetry,
-        mask1,
-        mask2,
-        &mut sampled,
-    );
+    sample_telemetry_into(data, telemetry, mask1, mask2, &mut sampled);
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_realtime_selected_response_ref_into(
                 request,
-                &snapshot.ride_data,
+                data,
                 &sampled,
                 &header,
                 &live,

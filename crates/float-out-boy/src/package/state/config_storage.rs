@@ -147,7 +147,7 @@ pub(in crate::package) fn migrate_legacy_firmware_imu_settings(effects: &Firmwar
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub(in crate::package) fn load_persisted_config_into(
+pub(super) fn load_persisted_config_into(
     effects: &FirmwareEffects,
     slot: &mut FloatOutBoyConfig,
 ) -> FloatOutBoyConfigLoadOutcome {
@@ -595,17 +595,18 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn begin_startup_configure(
         &mut self,
-        fallback: Option<(&FloatOutBoyConfig, FloatOutBoyConfigLoadOutcome)>,
+        io: &FirmwareEffects,
         now: SystemInstant,
     ) {
-        if let Some((config, outcome)) = fallback {
-            self.config = *config;
-            self.active_config_dirty = true;
-            self.bms.configure(self.config.bms().monitoring_config());
-            self.record_persisted_config(outcome);
+        let outcome = if self.startup == super::StartupConfig::Seeded {
+            FloatOutBoyConfigLoadOutcome::Persisted
         } else {
-            self.record_persisted_config(FloatOutBoyConfigLoadOutcome::Persisted);
-        }
+            // Main owns this slot. A failed startup read always installs defaults.
+            let outcome = load_persisted_config_into(io, &mut self.config);
+            self.bms.configure(self.config.bms().monitoring_config());
+            outcome
+        };
+        self.record_persisted_config(outcome);
         self.initialize_shared_time_epochs(now);
         self.reconfigure_active_config();
         apply_beeper_and_disabled(self);
