@@ -245,9 +245,10 @@ fn package_retains_state_when_internal_led_teardown_fails_on_stop() {
 
 #[test]
 fn start_tokens_and_channel_perms_are_zero_sized() {
-    assert_eq!(core::mem::size_of::<super::state::MainWorkerSeed>(), 0);
+    // The test build keeps a cursor between simulated worker drains.
+    assert_eq!(core::mem::size_of::<super::state::MainWorkerSeed>(), 1);
     assert_eq!(core::mem::size_of::<super::state::AuxWorkerSeed>(), 0);
-    assert_eq!(core::mem::size_of::<super::FloatOutBoyStartTokens>(), 0);
+    assert_eq!(core::mem::size_of::<super::FloatOutBoyStartTokens>(), 1);
     assert_eq!(core::mem::size_of::<super::state::AppDataChannelPerms>(), 0);
 }
 

@@ -854,6 +854,30 @@ fn package_default_is_the_complete_source_startup_state() {
 }
 
 #[test]
+fn startup_publishes_external_led_mode_for_seeded_and_loaded_config() {
+    let firmware = FirmwareTest::new();
+    let mut seeded = FloatOutBoyPackageState::new(RideData::default());
+    let image = config_with_mahony_and_hardware_mode(
+        &seeded,
+        MahonyPitchGain::new(2.5),
+        crate::leds::FloatOutBoyLedMode::External.id(),
+    );
+    seeded.config = FloatOutBoyConfig::from_image(&image);
+    seeded.finalize_startup_config();
+    firmware.with_effects(|io| seeded.begin_startup_configure(io, SystemInstant::from_ticks(0)));
+    assert!(seeded.pending_lcm.unwrap().external_leds_enabled);
+    let bytes = seeded.serialized_config();
+    let mut persisted = [0; FLOAT_OUT_BOY_EEPROM_LEN];
+    persisted[..bytes.len()].copy_from_slice(&bytes);
+    firmware
+        .with_effects(|io| io.eeprom().write_bytes(&persisted))
+        .unwrap();
+    let mut loaded = FloatOutBoyPackageState::new(RideData::default());
+    firmware.with_effects(|io| loaded.begin_startup_configure(io, SystemInstant::from_ticks(0)));
+    assert!(loaded.pending_lcm.unwrap().external_leds_enabled);
+}
+
+#[test]
 fn refloat_1_2_1_config_signature_resets_to_cutoff_defaults() {
     let firmware = FirmwareTest::new();
     let mut legacy = [0; FLOAT_OUT_BOY_EEPROM_LEN];

@@ -199,6 +199,9 @@ fn drain_main_cmd_queue(
     let count = shared.main_cmd_queue.len();
     let mut scratch = core::mem::MaybeUninit::uninit();
     let mut pending = shared.pending_tune.read_unapplied_into(&mut scratch);
+    if pending.is_none() && shared.pending_tune.has_unapplied_or_in_progress() {
+        return false;
+    }
     for index in 0..=count {
         if let Some((seq, words)) = pending
             && words.with_bytes_le(|bytes| apply_pending_tune(state, bytes, *tune_order, now))

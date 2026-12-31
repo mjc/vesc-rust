@@ -673,8 +673,11 @@ const _: () = assert!(core::mem::size_of::<MainPublishPerms>() == 0);
 pub struct MainWorkerSeed {
     pub(in crate::package) main_state: vescpkg_rs::OwnerPerm<MainStateTag>,
     pub(in crate::package) tx: MainPublishPerms,
+    #[cfg(test)]
+    pub(in crate::package) test_tune_order: u8,
 }
 
+#[cfg(not(test))]
 const _: () = assert!(core::mem::size_of::<MainWorkerSeed>() == 0);
 
 /// Zero-sized capability tag for the `Aux`-owned `FloatOutBoyInternalLedOwner` cell
@@ -695,6 +698,7 @@ pub struct FloatOutBoyStartTokens {
     pub(in crate::package) aux_seed: AuxWorkerSeed,
 }
 
+#[cfg(not(test))]
 const _: () = assert!(core::mem::size_of::<FloatOutBoyStartTokens>() == 0);
 
 /// Zero-sized write/producer permissions transferred to `FloatOutBoyAppData`.
@@ -839,6 +843,8 @@ impl FloatOutBoyShared {
         });
         let tokens = FloatOutBoyStartTokens {
             main_seed: MainWorkerSeed {
+                #[cfg(test)]
+                test_tune_order: 0,
                 main_state: main_state_perm,
                 tx: MainPublishPerms {
                     tx: main_tx,

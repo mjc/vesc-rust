@@ -107,6 +107,7 @@ impl FloatOutBoyShared {
         };
         let tokens = FloatOutBoyStartTokens {
             main_seed: MainWorkerSeed {
+                test_tune_order: 0,
                 main_state: main_state_perm,
                 tx: MainPublishPerms {
                     tx: main_tx,

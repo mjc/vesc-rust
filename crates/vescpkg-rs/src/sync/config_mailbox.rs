@@ -127,6 +127,12 @@ impl<T: SeqlockField> ConfigMailbox<T> {
     pub fn applied_sequence(&self) -> u32 {
         self.applied_seq.load(Ordering::Acquire)
     }
+
+    /// Whether a publication is pending or currently being written.
+    #[must_use]
+    pub fn has_unapplied_or_in_progress(&self) -> bool {
+        self.staged.sequence() != self.applied_seq.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]
@@ -141,8 +147,13 @@ mod tests {
 
         let mailbox = ConfigMailbox::new(42_u32);
         assert_eq!(mailbox.applied_sequence(), 0);
+        assert!(!mailbox.has_unapplied_or_in_progress());
         assert_eq!(mailbox.read_unapplied(), None);
         assert_eq!(mailbox.with_unapplied(|seq, &val| (seq, val)), None);
+        let seq = mailbox.stage(17);
+        assert!(mailbox.has_unapplied_or_in_progress());
+        mailbox.mark_applied(seq);
+        assert!(!mailbox.has_unapplied_or_in_progress());
     }
 
     #[test]

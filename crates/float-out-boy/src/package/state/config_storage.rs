@@ -623,6 +623,7 @@ impl FloatOutBoyPackageState {
         self.initialize_shared_time_epochs(now);
         self.reconfigure_active_config();
         apply_beeper_and_disabled(self);
+        self.pending_lcm = Some(self.lcm_sync_snapshot());
     }
 
     pub(in crate::package) fn finish_startup_configure(&mut self) {

@@ -40,7 +40,7 @@ pub(in crate::package) fn drain_main_inputs_only_for_test(
         let _ = drain_main_inputs(
             shared,
             &mut seed.tx.rx,
-            &mut 0,
+            &mut seed.test_tune_order,
             state,
             io,
             now,
@@ -61,7 +61,7 @@ pub(in crate::package) fn flush_main_inputs_for_test(
         let _ = drain_main_inputs(
             shared,
             &mut seed.tx.rx,
-            &mut 0,
+            &mut seed.test_tune_order,
             state,
             io,
             now,
