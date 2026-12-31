@@ -25,25 +25,39 @@ pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG
 /// `third_party/float-out-boy/src/main.c:2334-2396` and registered at `:2455`.
 pub struct FloatOutBoyCustomConfig;
 
-// Separate the validator and packer frames so their 480-byte candidate and
-// 284-byte packed image never occupy the callback stack at the same time.
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn validate_pending_config_bytes(bytes: &[u8], mode: crate::protocol::FloatOutBoyMode) -> bool {
-    validate_custom_config_candidate(bytes, mode).is_some()
+/// The exact wire image accepted by the callback, with its ride-time override.
+struct ValidatedConfig<'a> {
+    bytes: &'a [u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    is_running: bool,
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn stage_validated_config(shared: &FloatOutBoyShared, bytes: &[u8], is_running: bool) {
-    let mut words = PackedWords::from_bytes_le(bytes);
-    words.with_bytes_le_mut(|bytes| {
-        if is_running && let Some(disabled) = bytes.get_mut(METADATA_DISABLED_OFFSET) {
-            *disabled = 0;
-        }
-        if let Some(is_default) = bytes.get_mut(METADATA_IS_DEFAULT_OFFSET) {
-            *is_default = 0;
-        }
-    });
-    let _ = shared.pending_config.stage_ref(&words);
+impl<'a> ValidatedConfig<'a> {
+    // Keep the 480-byte candidate and 284-byte packed image in separate frames.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn parse(bytes: &'a [u8], flags: super::state::RuntimeFlagsSnapshot) -> Result<Self, ()> {
+        let bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN] = bytes.try_into().map_err(|_| ())?;
+        validate_custom_config_candidate(bytes, flags.mode()).ok_or(())?;
+        Ok(Self {
+            bytes,
+            is_running: flags.is_running(),
+        })
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn stage(self, shared: &FloatOutBoyShared) {
+        let mut words = PackedWords::from_bytes_le(self.bytes);
+        words.with_bytes_le_mut(|bytes| {
+            if self.is_running
+                && let Some(disabled) = bytes.get_mut(METADATA_DISABLED_OFFSET)
+            {
+                *disabled = 0;
+            }
+            if let Some(is_default) = bytes.get_mut(METADATA_IS_DEFAULT_OFFSET) {
+                *is_default = 0;
+            }
+        });
+        let _ = shared.pending_config.stage_ref(&words);
+    }
 }
 
 // C map: this trait is the typed equivalent of `get_cfg`, `set_cfg`, and
@@ -95,11 +109,7 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         _fw: &vescpkg_rs::Firmware,
         _lock: &mut vescpkg_rs::NoSlowIo,
     ) -> Result<(), Self::Error> {
-        let flags = shared.runtime_flags();
-        if !validate_pending_config_bytes(bytes, flags.mode()) {
-            return Err(());
-        }
-        stage_validated_config(shared, bytes, flags.is_running());
+        ValidatedConfig::parse(bytes, shared.runtime_flags())?.stage(shared);
         Ok(())
     }
 
