@@ -15,6 +15,7 @@ use refloat_protocol::info::{InfoReply, decode_info_body};
 use refloat_protocol::lcm::{
     ChargingState, LcmPollReply, decode_lcm_poll_body, encode_lcm_poll_reply,
 };
+use vesc_leds::{Color, Gauge, Grb, Pattern};
 use vesc_math::{
     By, DivConst, FixedRingIndex, floor, fmod, round, scale_ratio_floor, scale_ratio_round,
     scale_u8, slew_toward_i8, sqrt,
@@ -29,7 +30,18 @@ use vesc_units::{
 fn exercise(seed: u32) -> u32 {
     let b = seed.to_le_bytes()[0];
     let (q8, _) = b.div_rem_const::<10>();
-    exercise_math_and_units(seed).wrapping_add(exercise_protocols(b, q8))
+    exercise_math_and_units(seed)
+        .wrapping_add(exercise_protocols(b, q8))
+        .wrapping_add(exercise_leds(b))
+}
+
+fn exercise_leds(phase: u8) -> u32 {
+    let scene = Gauge::from_percent(phase, 10, Color::CYAN).brightness(51);
+    let mut frame = [Grb::OFF; 10];
+    scene.render_into(&mut frame, phase);
+    u32::from(frame[0].green)
+        .wrapping_add(u32::from(frame[0].red))
+        .wrapping_add(u32::from(frame[0].blue))
 }
 
 fn exercise_math_and_units(seed: u32) -> u32 {

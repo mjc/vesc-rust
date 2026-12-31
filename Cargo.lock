@@ -1645,6 +1645,7 @@ name = "vesc-example-cortex-m0"
 version = "0.1.0"
 dependencies = [
  "refloat-protocol",
+ "vesc-leds",
  "vesc-math",
  "vesc-protocol",
  "vesc-units",

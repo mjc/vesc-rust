@@ -15,6 +15,7 @@ mod vesc;
 const ARM_TARGET: &str = "thumbv7em-none-eabihf";
 const THUMBV6M_TARGET: &str = "thumbv6m-none-eabi";
 const THUMBV6M_PORTABLE_PACKAGES: &[&str] = &[
+    "vesc-leds",
     "vesc-math",
     "vesc-protocol",
     "refloat-protocol",
