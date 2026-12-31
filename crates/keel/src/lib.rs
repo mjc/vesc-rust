@@ -444,14 +444,16 @@ impl VescPackage for Keel {
     type StartTokens = KeelStartTokens;
 
     fn stop(
-        _shared: &mut Self::Shared,
+        shared: &mut Self::Shared,
         _imu: &mut Self::Imu,
         _app_data: &mut Self::AppData,
     ) -> vescpkg_rs::PackageStopDisposition {
         #[cfg(not(feature = "alloc"))]
-        if _shared.led_dma.is_claimed() {
+        if shared.led_dma.is_claimed() {
             return vescpkg_rs::PackageStopDisposition::Retain;
         }
+        #[cfg(feature = "alloc")]
+        let _ = shared;
         vescpkg_rs::PackageStopDisposition::Drop
     }
 

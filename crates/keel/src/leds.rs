@@ -340,6 +340,9 @@ impl StatusLeds {
                 unsafe_code,
                 reason = "package runtime pins the shared DMA buffer in its payload"
             )]
+            // SAFETY: KeelShared owns this in-place buffer for the package
+            // lifetime, and `Keel::stop` retains the package if teardown fails
+            // and leaves the claim set.
             unsafe {
                 dma_buffer.open_ws2812(pin, OutputDrive::PushPull)
             }

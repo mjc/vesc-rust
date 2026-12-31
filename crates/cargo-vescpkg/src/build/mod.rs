@@ -158,15 +158,23 @@ impl PackageMetadata {
         &self,
         audit_builtins_override: Option<bool>,
         deny_panic_override: bool,
+        features: Option<&str>,
     ) -> crate::elf_audit::AuditOptions {
         crate::elf_audit::AuditOptions {
             audit_builtins: audit_builtins_override.unwrap_or(self.audit_builtins),
             strict_writable_and_got: self.audit_builtins,
             deny_panic: deny_panic_override || self.deny_panic,
             deny_double_soft_float: self.deny_double_soft_float,
-            deny_alloc: self.deny_alloc,
+            deny_alloc: self.deny_alloc && !feature_enabled(features, "alloc"),
         }
     }
+}
+
+fn feature_enabled(features: Option<&str>, feature: &str) -> bool {
+    features
+        .into_iter()
+        .flat_map(|features| features.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()))
+        .any(|enabled| enabled == feature)
 }
 
 #[derive(Debug)]
@@ -289,7 +297,10 @@ pub(crate) fn build_package_artifacts_with_metadata_and_dirs(
         &package,
         dirs.nested_cargo_target_dir.as_deref(),
     )?;
-    crate::elf_audit::audit_elf_path(&artifacts.elf, package.audit_options(None, false))?;
+    crate::elf_audit::audit_elf_path(
+        &artifacts.elf,
+        package.audit_options(None, false, options.features.as_deref()),
+    )?;
     let artifact_name = package_artifact_name(&package);
     let target_root = match &dirs.artifact_target_dir {
         Some(path) => path.clone(),
@@ -1074,7 +1085,10 @@ pub(crate) fn audit_built_package_elf(
     let package = resolve_selection(root, &metadata, options)?;
     let elf_path =
         existing_artifacts(metadata.target_directory.as_std_path(), &package, options)?.elf_path;
-    crate::elf_audit::audit_elf_path(&elf_path, package.audit_options(audit_builtins, deny_panic))?;
+    crate::elf_audit::audit_elf_path(
+        &elf_path,
+        package.audit_options(audit_builtins, deny_panic, options.features.as_deref()),
+    )?;
     Ok(elf_path)
 }
 

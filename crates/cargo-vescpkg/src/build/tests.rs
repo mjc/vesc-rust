@@ -312,7 +312,7 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
     };
 
     assert_eq!(
-        package.audit_options(None, false),
+        package.audit_options(None, false, None),
         crate::elf_audit::AuditOptions {
             audit_builtins: true,
             strict_writable_and_got: true,
@@ -322,7 +322,7 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
         }
     );
     assert_eq!(
-        package.audit_options(Some(false), true),
+        package.audit_options(Some(false), true, None),
         crate::elf_audit::AuditOptions {
             audit_builtins: false,
             strict_writable_and_got: true,
@@ -330,6 +330,17 @@ fn package_audit_policy_is_shared_between_build_and_cli_overrides() {
             deny_double_soft_float: true,
             deny_alloc: true,
         }
+    );
+    assert!(!package.audit_options(None, false, Some("alloc")).deny_alloc);
+    assert!(
+        !package
+            .audit_options(None, false, Some("alloc,other"))
+            .deny_alloc
+    );
+    assert!(
+        package
+            .audit_options(None, false, Some("allocator"))
+            .deny_alloc
     );
 }
 
