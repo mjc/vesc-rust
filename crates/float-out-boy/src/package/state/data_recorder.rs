@@ -58,8 +58,11 @@ const DEFAULT_SAMPLE_RATE: core::num::NonZeroU16 =
         Some(rate) => rate,
         None => core::num::NonZeroU16::MIN,
     };
-const TARGET_RECORDING_WINDOW: vescpkg_rs::VescSeconds =
-    vescpkg_rs::VescSeconds::from_seconds(10.0);
+const TARGET_RECORDING_WINDOW: RecordingWindow =
+    match RecordingWindow::try_new(vescpkg_rs::VescSeconds::from_seconds(10.0)) {
+        Ok(window) => window,
+        Err(_) => panic!("the recorder target must fit the firmware duration field"),
+    };
 #[cfg(test)]
 const TEST_SAMPLE_CAPACITY: usize = 24;
 
@@ -257,12 +260,10 @@ impl FloatOutBoyShared {
             }
             #[cfg(not(test))]
             {
-                let Ok(window) = RecordingWindow::try_new(TARGET_RECORDING_WINDOW) else {
-                    recorder.replace_storage(None);
-                    self.sync_recorder_flags(recorder);
-                    return;
-                };
-                if recorder.initialize(storage, window).is_err() {
+                if recorder
+                    .initialize(storage, TARGET_RECORDING_WINDOW)
+                    .is_err()
+                {
                     recorder.replace_storage(None);
                 }
             }
@@ -276,14 +277,11 @@ impl FloatOutBoyShared {
         sample_rate: SampleRate,
         token: &mut impl LockToken,
     ) {
-        let Ok(window) = RecordingWindow::try_new(TARGET_RECORDING_WINDOW) else {
-            return;
-        };
         self.data_recorder.with_lock(token, |domain| {
             let _ = domain
                 .recorder
                 .records_mut()
-                .configure_sample_rate(sample_rate, Some(window));
+                .configure_sample_rate(sample_rate, Some(TARGET_RECORDING_WINDOW));
         });
     }
 

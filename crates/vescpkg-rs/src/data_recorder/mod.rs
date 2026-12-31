@@ -73,13 +73,13 @@ impl RecordingWindow {
     /// # Errors
     ///
     /// Returns [`RecordingWindowError`] when the duration is invalid or out of range.
-    pub fn try_new(duration: VescSeconds) -> Result<Self, RecordingWindowError> {
+    pub const fn try_new(duration: VescSeconds) -> Result<Self, RecordingWindowError> {
         let seconds = duration.as_seconds();
         if !seconds.is_finite() || seconds <= 0.0 {
             return Err(RecordingWindowError::InvalidDuration);
         }
         let duration_ticks = duration.saturating_to_ticks();
-        if seconds * 100.0 > f32::from(u16::MAX) || duration_ticks == TickDuration::ZERO {
+        if seconds * 100.0 > u16::MAX as f32 || duration_ticks.as_ticks() == 0 {
             return Err(RecordingWindowError::DurationOutOfRange);
         }
         Ok(Self {
