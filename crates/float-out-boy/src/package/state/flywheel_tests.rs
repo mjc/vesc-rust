@@ -167,7 +167,7 @@ fn flywheel_uses_unserialized_command_values_like_float_out_boy_runtime() {
         state.runtime_duty_pushback_angle(),
         WireByte::new(3).scaled(0.1, 0.0, Angle::from_degrees)
     );
-    let balance = state.active_balance_loop_config;
+    let balance = state.main_to_imu_cfg_payload().active_balance_loop_config;
     assert_eq!(
         balance.kp,
         WireByte::new(1).scaled(0.1, 0.0, AngleCurrentGain::new)
@@ -190,7 +190,7 @@ fn flywheel_zero_override_bytes_use_typed_runtime_defaults() {
         &flywheel_packet(&[0x81, 0, 0, 0, 0, 1]),
     ));
 
-    let balance = state.active_balance_loop_config;
+    let balance = state.main_to_imu_cfg_payload().active_balance_loop_config;
     assert_eq!(balance.kp, AngleCurrentGain::new(8.0));
     assert_eq!(balance.kp2, RateCurrentGain::new(0.3));
     assert_eq!(
@@ -289,7 +289,7 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
         let duty_angle = state.runtime_duty_pushback_angle();
         let duty_step = state.runtime_duty_pushback_step();
         let return_step = state.runtime_tiltback_return_step();
-        let balance = state.active_balance_loop_config;
+        let balance = state.main_to_imu_cfg_payload().active_balance_loop_config;
 
         assert!(send(
             &mut state,
@@ -320,7 +320,10 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
         assert_eq!(state.runtime_duty_pushback_angle(), duty_angle);
         assert_eq!(state.runtime_duty_pushback_step(), duty_step);
         assert_eq!(state.runtime_tiltback_return_step(), return_step);
-        assert_eq!(state.active_balance_loop_config, balance);
+        assert_eq!(
+            state.main_to_imu_cfg_payload().active_balance_loop_config,
+            balance
+        );
         assert_eq!(
             state.take_beeper_level(),
             Some(FloatOutBoyBeeperLevel::High)
@@ -711,8 +714,8 @@ fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
     );
     assert_eq!(konami.config, direct.config);
     assert_eq!(
-        konami.active_balance_loop_config,
-        direct.active_balance_loop_config
+        konami.main_to_imu_cfg_payload().active_balance_loop_config,
+        direct.main_to_imu_cfg_payload().active_balance_loop_config
     );
     assert_eq!(
         konami.flywheel_attitude(

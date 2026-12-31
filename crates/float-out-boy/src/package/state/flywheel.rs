@@ -246,7 +246,7 @@ impl FloatOutBoyPackageState {
     pub(super) fn prepare_flywheel_restore(&mut self) {
         self.beeper.on(true);
         self.flywheel.deactivate();
-        self.refresh_runtime_balance_loop_config();
+        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
     }
 
     pub(super) fn runtime_duty_pushback_threshold(&self) -> Ratio {
@@ -289,14 +289,13 @@ impl FloatOutBoyPackageState {
         vesc_units::numeric::angle_step(speed, elapsed)
     }
 
-    pub(super) fn refresh_runtime_balance_loop_config(&mut self) {
+    pub(super) fn runtime_balance_loop_config(&self) -> crate::balance::LoopConfig {
         let mut config = self.config.balance_loop_config();
         if let Some(flywheel) = self.flywheel.active {
             config.kp = flywheel.kp();
             config.kp2 = flywheel.kp2();
         }
-        self.active_balance_loop_config = config;
-        self.imu_sync_dirty |= super::IMU_SYNC_CFG_DIRTY;
+        config
     }
 
     pub(super) fn flywheel_attitude(

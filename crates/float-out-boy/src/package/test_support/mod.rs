@@ -201,11 +201,7 @@ pub(crate) fn dispatch_with_telemetry(
     now: &mut impl FnMut() -> SystemInstant,
     packet: &[u8],
 ) -> (bool, Option<std::vec::Vec<u8>>) {
-    let saved_imu_publish_cache = (
-        state.imu_cfg_ver,
-        state.imu_events_ver,
-        state.imu_sync_dirty,
-    );
+    let saved_imu_publish_cache = (state.imu_cfg_ver, state.imu_events_ver);
     let (mut shared, _imu_perms, app_perms, mut tokens) =
         FloatOutBoyShared::from_state_with_perms_for_test(core::mem::take(state));
     let mut app_data = super::FloatOutBoyAppData::from_perms_for_test(app_perms);
@@ -236,11 +232,7 @@ pub(crate) fn dispatch_with_telemetry(
     }
     let bytes = reply.staged_bytes().map(<[u8]>::to_vec);
     *state = core::mem::take(shared.state_mut());
-    (
-        state.imu_cfg_ver,
-        state.imu_events_ver,
-        state.imu_sync_dirty,
-    ) = saved_imu_publish_cache;
+    (state.imu_cfg_ver, state.imu_events_ver) = saved_imu_publish_cache;
     (handled, bytes)
 }
 
@@ -279,11 +271,7 @@ pub(crate) fn run_in_package<R>(
     let mut package = firmware
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start Float Out Boy");
-    let saved_imu_publish_cache = (
-        state.imu_cfg_ver,
-        state.imu_events_ver,
-        state.imu_sync_dirty,
-    );
+    let saved_imu_publish_cache = (state.imu_cfg_ver, state.imu_events_ver);
     package.with_state_mut(|installed| {
         core::mem::swap(installed, state);
         installed.pending_config_ack = None;
@@ -301,11 +289,7 @@ pub(crate) fn run_in_package<R>(
     package.shared().sync_imu_into_state();
     package.with_state_mut(|installed| {
         core::mem::swap(installed, state);
-        (
-            state.imu_cfg_ver,
-            state.imu_events_ver,
-            state.imu_sync_dirty,
-        ) = saved_imu_publish_cache;
+        (state.imu_cfg_ver, state.imu_events_ver) = saved_imu_publish_cache;
     });
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
     result

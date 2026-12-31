@@ -560,7 +560,7 @@ impl FloatOutBoyPackageState {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn reconfigure_active_config(&mut self) {
-        self.refresh_runtime_balance_loop_config();
+        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         self.active_config_dirty = true;
         #[cfg(test)]
         {

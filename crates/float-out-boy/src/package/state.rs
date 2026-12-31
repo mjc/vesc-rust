@@ -1,4 +1,4 @@
-use crate::balance::{BalanceFilter, LoopConfig, LoopState};
+use crate::balance::{BalanceFilter, LoopState};
 #[cfg(test)]
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::beeper::{FloatOutBoyBeeper, FloatOutBoyBeeperAlert};
@@ -902,7 +902,6 @@ impl FloatOutBoyShared {
         state: &mut FloatOutBoyPackageState,
         perm: &mut vescpkg_rs::WriterPerm<super::imu_callback::ImuCfgTag>,
     ) {
-        state.imu_sync_dirty &= !IMU_SYNC_CFG_DIRTY;
         let cfg_payload = state.main_to_imu_cfg_payload();
         state.imu_cfg_ver = self.main_to_imu_cfg.write_ref_version(perm, &cfg_payload);
     }
@@ -913,13 +912,10 @@ impl FloatOutBoyShared {
         state: &mut FloatOutBoyPackageState,
         tx: &mut MainPublishPerms,
     ) {
-        if !state.imu_cfg_ver.is_committed() || (state.imu_sync_dirty & IMU_SYNC_CFG_DIRTY) != 0 {
+        if !state.imu_cfg_ver.is_committed() {
             self.publish_main_to_imu_cfg(state, &mut tx.cfg_tx);
         }
-        if !state.imu_events_ver.is_committed()
-            || (state.imu_sync_dirty & IMU_SYNC_EVENTS_DIRTY) != 0
-        {
-            state.imu_sync_dirty &= !IMU_SYNC_EVENTS_DIRTY;
+        if !state.imu_events_ver.is_committed() {
             state.imu_events_ver = self
                 .main_to_imu_events
                 .write_ref_version(&mut tx.events_tx, &state.imu_events);
@@ -1029,10 +1025,6 @@ pub(in crate::package) enum AuxPublishState {
     Published,
 }
 
-const IMU_SYNC_CFG_DIRTY: u8 = 1 << 0;
-const IMU_SYNC_EVENTS_DIRTY: u8 = 1 << 1;
-const IMU_SYNC_ALL_DIRTY: u8 = IMU_SYNC_CFG_DIRTY | IMU_SYNC_EVENTS_DIRTY;
-
 /// Float Out Boy package state.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
@@ -1050,7 +1042,6 @@ pub struct FloatOutBoyPackageState {
     bms: bms_runtime::BmsRuntimeState,
     flywheel: FloatOutBoyFlywheelRuntime,
     traction_control: bool,
-    active_balance_loop_config: LoopConfig,
     pub(in crate::package) imu_timeout: ImuTimeoutTracker,
     main_frequency_tracker: frequency_tracker::FrequencyTracker,
     // Synced from `ImuToMainTelemetry` (and seeded on startup/test init):
@@ -1084,7 +1075,6 @@ pub struct FloatOutBoyPackageState {
     pub(in crate::package) imu_cfg_ver: vescpkg_rs::SeqlockVersion<super::imu_callback::ImuCfgTag>,
     pub(in crate::package) imu_events_ver:
         vescpkg_rs::SeqlockVersion<super::imu_callback::ImuEventsTag>,
-    pub(in crate::package) imu_sync_dirty: u8,
     konami: KonamiRuntime,
     haptic_feedback: HapticFeedbackState,
     reverse_stop: ReverseStop,
@@ -1122,7 +1112,7 @@ impl FloatOutBoyPackageState {
             self.startup = StartupConfig::Unloaded;
             self.config.reset_to_defaults_in_place();
         }
-        self.refresh_runtime_balance_loop_config();
+        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         self.active_config_dirty = true;
     }
 
@@ -1177,8 +1167,6 @@ impl FloatOutBoyPackageState {
                         haptic_feedback: HapticFeedbackState::default_in_place(),
                     },
                     startup: StartupConfig::Unloaded,
-                    active_balance_loop_config:
-                        FloatOutBoyConfig::default_balance_loop_config(),
                     imu_timeout: ImuTimeoutTracker::default(),
                     main_frequency_tracker: frequency_tracker::FrequencyTracker::new(
                         crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,
@@ -1195,7 +1183,6 @@ impl FloatOutBoyPackageState {
                     alerts_dirty: true,
                     imu_cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
                     imu_events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-                    imu_sync_dirty: IMU_SYNC_ALL_DIRTY,
                     darkride: DarkRide::default(),
                     test_imu: default_test_imu_slot(),
                     $($extra: $extra_init,)*
@@ -1256,7 +1243,7 @@ impl FloatOutBoyPackageState {
     ) -> super::imu_callback::MainToImuConfigPayload {
         let filter = self.config.filter();
         super::imu_callback::MainToImuConfigPayload {
-            active_balance_loop_config: self.active_balance_loop_config,
+            active_balance_loop_config: self.runtime_balance_loop_config(),
             mahony_kp: filter.mahony_kp(),
             mahony_kp_roll: filter.mahony_kp_roll(),
             flywheel_offsets: self.flywheel.offsets(),
@@ -1395,7 +1382,7 @@ impl FloatOutBoyPackageState {
     ) {
         self.imu_events.tone_seq = self.imu_events.tone_seq.wrapping_add(1);
         self.imu_events.tone_cmd = cmd;
-        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
+        self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         #[cfg(test)]
         match cmd.kind {
             super::imu_callback::ImuToneKind::None => {}
@@ -1519,7 +1506,7 @@ impl FloatOutBoyPackageState {
         if balance == LoopState::default() {
             self.imu_events.balance_reset_epoch =
                 self.imu_events.balance_reset_epoch.wrapping_add(1);
-            self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
+            self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         }
         #[cfg(test)]
         self.test_imu.set_balance_loop(balance);
@@ -1540,7 +1527,7 @@ impl FloatOutBoyPackageState {
         self.imu_events.imu_rate_update = super::imu_callback::ImuRateUpdate::Initialize;
         self.imu_events.imu_rate_now = now;
         self.imu_events.imu_rate_epoch = self.imu_events.imu_rate_epoch.wrapping_add(1);
-        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
+        self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         self.imu_frequency = start;
         self.imu_filter_frequency = start;
         self.last_imu_filter_frequency = start;
@@ -1570,7 +1557,7 @@ impl FloatOutBoyPackageState {
         self.imu_events.imu_rate_update = super::imu_callback::ImuRateUpdate::Recalibrate;
         self.imu_events.imu_rate_now = now;
         self.imu_events.imu_rate_epoch = self.imu_events.imu_rate_epoch.wrapping_add(1);
-        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
+        self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         self.imu_frequency = start;
         self.imu_filter_frequency = start;
         #[cfg(test)]
@@ -1605,7 +1592,7 @@ impl FloatOutBoyPackageState {
         };
         self.imu_events.imu_check_now = now;
         self.imu_events.imu_check_epoch = self.imu_events.imu_check_epoch.wrapping_add(1);
-        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
+        self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         #[cfg(test)]
         {
             let imu_frequency =
@@ -1695,7 +1682,7 @@ impl FloatOutBoyPackageState {
         // `third_party/float-out-boy/src/balance_filter.c:53-61`.
         self.imu_events.filter_init_orientation = orientation;
         self.imu_events.filter_init_epoch = self.imu_events.filter_init_epoch.wrapping_add(1);
-        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
+        self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         let filter_instance = BalanceFilter::from_orientation(orientation);
         self.all_data_payloads.balance_pitch = filter_instance.pitch();
         #[cfg(test)]

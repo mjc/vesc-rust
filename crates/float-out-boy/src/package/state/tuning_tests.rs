@@ -129,7 +129,7 @@ fn active_balance_loop_config_tracks_each_tune_edit_before_main_reconfigure() {
     ] {
         apply_tune_packet(&mut state, &firmware, packet);
         assert_eq!(
-            state.active_balance_loop_config,
+            state.main_to_imu_cfg_payload().active_balance_loop_config,
             state.config.balance_loop_config(),
             "tune command {} left cached balance settings stale",
             packet[1]

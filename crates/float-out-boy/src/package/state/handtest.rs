@@ -22,7 +22,7 @@ impl FloatOutBoyPackageState {
         if on {
             self.set_ride_mode(FloatOutBoyMode::Handtest);
             self.config.apply_handtest_safety_overrides();
-            self.refresh_runtime_balance_loop_config();
+            self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
             self.active_config_dirty = true;
             ModeCommandOutcome::Applied
         } else {

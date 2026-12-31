@@ -120,8 +120,7 @@ impl FloatOutBoyPackageState {
     ) {
         self.config.decode_from_bytes(config.as_bytes());
         self.active_config_dirty = true;
-        self.refresh_runtime_balance_loop_config();
-        self.active_config_dirty = true;
+        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
     }
 
     pub(in crate::package) fn balance_config_for_test(

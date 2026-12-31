@@ -439,7 +439,7 @@ impl FloatOutBoyPackageState {
                 if !edit_booster_tune(&mut self.config, payload) {
                     return false;
                 }
-                self.refresh_runtime_balance_loop_config();
+                self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
                 self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
                 true
             }

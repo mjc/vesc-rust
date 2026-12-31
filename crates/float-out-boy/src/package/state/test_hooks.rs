@@ -42,7 +42,6 @@ impl FloatOutBoyShared {
         let cfg_payload = state.main_to_imu_cfg_payload();
         let (main_to_imu_cfg, cfg_tx) = vescpkg_rs::Seqlock::new_pair(cfg_payload);
         state.imu_cfg_ver = main_to_imu_cfg.version();
-        state.imu_sync_dirty = 0;
         let (main_to_imu_events, events_tx) = vescpkg_rs::Seqlock::new_pair(state.imu_events);
         state.imu_events_ver = main_to_imu_events.version();
         let fast = state.main_to_imu_fast();
@@ -204,7 +203,7 @@ impl FloatOutBoyPackageState {
         } else {
             self.startup = StartupConfig::Unloaded;
             self.config.reset_to_defaults_in_place();
-            self.refresh_runtime_balance_loop_config();
+            self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
             self.active_config_dirty = true;
         }
     }
@@ -338,7 +337,7 @@ impl FloatOutBoyPackageState {
     pub(crate) fn set_balance_filter_for_test(&mut self, balance_filter: BalanceFilter) {
         self.imu_events.filter_init_orientation = balance_filter.orientation();
         self.imu_events.filter_init_epoch = self.imu_events.filter_init_epoch.wrapping_add(1);
-        self.imu_sync_dirty |= IMU_SYNC_EVENTS_DIRTY;
+        self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
         self.all_data_payloads.balance_pitch = balance_filter.pitch();
         self.test_imu.balance_filter = balance_filter;
     }

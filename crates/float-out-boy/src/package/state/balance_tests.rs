@@ -24,6 +24,36 @@ fn torque_output_scale(state: &FloatOutBoyPackageState) -> f32 {
 }
 
 #[test]
+fn main_publishes_seeded_gains_once_and_keeps_the_events_version() {
+    let (shared, _, _, mut tokens) = super::FloatOutBoyShared::from_state_with_perms_for_test(
+        FloatOutBoyPackageState::default_test_value(),
+    );
+    let mut seeded = crate::config::FloatOutBoyConfigImage::defaults();
+    assert!(seeded.editor().set(
+        crate::config::FloatOutBoyBalanceConfig::KI_FIELD,
+        IntegralCurrentGain::new(0.25)
+    ));
+    let events = shared.main_to_imu_events.version();
+    let before = shared.main_to_imu_cfg.version();
+    shared.with_state_mut(|state| {
+        state.seed_startup_config(seeded.as_bytes());
+        assert!(!state.imu_cfg_ver.is_committed());
+        shared.publish_main_to_imu(state, &mut tokens.main_seed.tx);
+        let fast = shared.main_to_imu.read().expect("published control");
+        assert_ne!(fast.cfg_ver, before);
+        assert_eq!(fast.events_ver, events);
+        let cfg = shared
+            .main_to_imu_cfg
+            .try_read_at_version(fast.cfg_ver)
+            .expect("matching config");
+        assert_eq!(cfg.active_balance_loop_config, seeded.balance_loop_config());
+        shared.publish_main_to_imu(state, &mut tokens.main_seed.tx);
+        assert_eq!(shared.main_to_imu_cfg.version(), fast.cfg_ver);
+        assert_eq!(shared.main_to_imu_events.version(), events);
+    });
+}
+
+#[test]
 fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
     let mut seeded = crate::config::FloatOutBoyConfigImage::defaults();
     assert!(seeded.editor().set(
@@ -34,7 +64,7 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
 
     state.seed_startup_config(seeded.as_bytes());
     assert_eq!(
-        state.active_balance_loop_config,
+        state.main_to_imu_cfg_payload().active_balance_loop_config,
         seeded.balance_loop_config()
     );
 
@@ -47,7 +77,7 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
         super::ModeCommandOutcome::InvalidPayload
     );
     assert_eq!(
-        state.active_balance_loop_config,
+        state.main_to_imu_cfg_payload().active_balance_loop_config,
         state.config.balance_loop_config()
     );
 
@@ -58,7 +88,7 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
     let (loaded, outcome) = firmware.with_effects(crate::package::state::load_persisted_config);
     state.begin_restore_persisted_config(&loaded, outcome, SystemInstant::from_ticks(1));
     assert_eq!(
-        state.active_balance_loop_config,
+        state.main_to_imu_cfg_payload().active_balance_loop_config,
         seeded.balance_loop_config()
     );
 }
