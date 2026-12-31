@@ -6,7 +6,7 @@
 //! [`Ws2812Bitbang`](crate::leds::Ws2812Bitbang)). Use this module directly
 //! only when managing STM32F4 pads, timers, and DMA pulse buffers manually.
 
-#[cfg(not(target_arch = "arm"))]
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
 use core::sync::atomic::Ordering;
 
 pub use crate::leds::{CustomOutputPin, GpioPort, OutputDrive, OutputPin, TimerChannel};
@@ -172,6 +172,8 @@ pub(crate) mod host_mock {
 
     pub(super) fn reset() {
         crate::leds::pin::reset_host_leases();
+        #[cfg(test)]
+        ROUTE_COUNT.store(0, Ordering::Relaxed);
         FAIL_SETUP.store(false, Ordering::Release);
         FAIL_QUIESCE.store(false, Ordering::Release);
         FAIL_RESTART.store(false, Ordering::Release);
@@ -186,27 +188,48 @@ pub(crate) mod host_mock {
         LAST_PULSE_COUNT.store(0, Ordering::Release);
     }
 
-    pub(crate) unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bool {
-        SETUP_COUNT.fetch_add(1, Ordering::AcqRel);
-        LAST_PIN.store(encode_pin(pin), Ordering::Release);
-        LAST_DRIVE.store(encode_drive(drive), Ordering::Release);
-        LAST_PULSE_COUNT.store(pulses.len(), Ordering::Release);
-        !FAIL_SETUP.load(Ordering::Acquire)
+    #[cfg(test)]
+    pub(crate) static ROUTE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) struct Stream(OutputPin);
+
+    pub(crate) fn stream_for(pin: OutputPin) -> Stream {
+        #[cfg(test)]
+        ROUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+        Stream(pin)
     }
 
-    pub(crate) unsafe fn quiesce(_pin: OutputPin) -> bool {
-        QUIESCE_COUNT.fetch_add(1, Ordering::AcqRel);
-        !FAIL_QUIESCE.load(Ordering::Acquire)
-    }
+    #[expect(
+        clippy::unused_self,
+        reason = "the mock implements the same stream operations as the leased ARM route"
+    )]
+    impl Stream {
+        pub(crate) unsafe fn start_ws2812(
+            &mut self,
+            drive: OutputDrive,
+            pulses: &mut [u16],
+        ) -> bool {
+            SETUP_COUNT.fetch_add(1, Ordering::AcqRel);
+            LAST_PIN.store(encode_pin(self.0), Ordering::Release);
+            LAST_DRIVE.store(encode_drive(drive), Ordering::Release);
+            LAST_PULSE_COUNT.store(pulses.len(), Ordering::Release);
+            !FAIL_SETUP.load(Ordering::Acquire)
+        }
 
-    pub(crate) unsafe fn restart(_pin: OutputPin, _pulses: &[u16]) -> bool {
-        RESTART_COUNT.fetch_add(1, Ordering::AcqRel);
-        !FAIL_RESTART.load(Ordering::Acquire)
-    }
+        pub(crate) unsafe fn quiesce(&mut self) -> bool {
+            QUIESCE_COUNT.fetch_add(1, Ordering::AcqRel);
+            !FAIL_QUIESCE.load(Ordering::Acquire)
+        }
 
-    pub(crate) unsafe fn teardown(_pin: OutputPin) -> bool {
-        TEARDOWN_COUNT.fetch_add(1, Ordering::AcqRel);
-        !FAIL_TEARDOWN.load(Ordering::Acquire)
+        pub(crate) unsafe fn restart(&mut self, _pulses: &[u16]) -> bool {
+            RESTART_COUNT.fetch_add(1, Ordering::AcqRel);
+            !FAIL_RESTART.load(Ordering::Acquire)
+        }
+
+        pub(crate) unsafe fn stop_ws2812(&mut self) -> bool {
+            TEARDOWN_COUNT.fetch_add(1, Ordering::AcqRel);
+            !FAIL_TEARDOWN.load(Ordering::Acquire)
+        }
     }
 
     pub(crate) fn record_retained_buffer() {
@@ -351,6 +374,22 @@ pub(crate) fn stream_for(pin: OutputPin) -> super::Stm32F4CircularDmaPwm {
     })
 }
 
+#[cfg(target_arch = "arm")]
+impl super::Stm32F4CircularDmaPwm {
+    /// Caller must own this WS2812 route and keep its pulse buffer live until stopped.
+    pub(crate) unsafe fn start_ws2812(&mut self, drive: OutputDrive, pulses: &mut [u16]) -> bool {
+        // SAFETY: the caller supplies an exclusive route and stable buffer.
+        unsafe { self.setup(output_mode(drive), PAL_MODE_INPUT, TIM_PERIOD, pulses) }
+    }
+
+    /// Caller must retain the exclusive route and live buffer on failure.
+    #[inline(never)]
+    pub(crate) unsafe fn stop_ws2812(&mut self) -> bool {
+        // SAFETY: the caller owns the live stream until shutdown succeeds.
+        unsafe { self.teardown(PAL_MODE_INPUT) }
+    }
+}
+
 /// Set up the timer and DMA for `pin` and send `pulses` once.
 ///
 /// # Safety
@@ -363,7 +402,7 @@ pub(crate) fn stream_for(pin: OutputPin) -> super::Stm32F4CircularDmaPwm {
 pub unsafe fn setup(pin: OutputPin, drive: OutputDrive, pulses: &mut [u16]) -> bool {
     // SAFETY: the caller owns the source-mapped tuple and buffer for
     // the complete DMA lifetime, exactly as required by the generic stream.
-    unsafe { stream_for(pin).setup(output_mode(drive), PAL_MODE_INPUT, TIM_PERIOD, pulses) }
+    unsafe { stream_for(pin).start_ws2812(drive, pulses) }
 }
 
 /// Stop DMA so the caller may mutate or replace the pulse buffer.
@@ -407,7 +446,7 @@ pub unsafe fn restart(pin: OutputPin, pulses: &[u16]) -> bool {
 pub unsafe fn teardown(pin: OutputPin) -> bool {
     // SAFETY: the caller owns the live tuple and retains the source buffer if
     // the generic stream cannot confirm DMA shutdown.
-    unsafe { stream_for(pin).teardown(PAL_MODE_INPUT) }
+    unsafe { stream_for(pin).stop_ws2812() }
 }
 
 #[cfg(test)]

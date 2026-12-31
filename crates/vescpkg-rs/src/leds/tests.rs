@@ -372,6 +372,29 @@ fn ws2812_strip_enforces_exclusive_pin_and_shared_timer_leasing() {
 }
 
 #[test]
+fn one_route_per_frame_including_resize_and_rejected_draw() {
+    use crate::stm32::ws2812::host_mock::ROUTE_COUNT;
+    use core::sync::atomic::Ordering;
+
+    let _lock = crate::gpio::lock_and_reset_leases();
+    reset_host_state();
+    let mut strip = Ws2812Strip::open(OutputPin::C7, OutputDrive::PushPull).unwrap();
+    strip.write_bytes(&[1]).unwrap();
+    assert_eq!(ROUTE_COUNT.load(Ordering::Relaxed), 1);
+    strip.write_bytes(&[2]).unwrap();
+    assert_eq!(ROUTE_COUNT.load(Ordering::Relaxed), 2);
+    strip.paint(65, |_| true).unwrap();
+    assert_eq!(ROUTE_COUNT.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        strip.draw(1, |_| Err(Ws2812Error::EncodeFailed)),
+        Err(Ws2812Error::EncodeFailed)
+    );
+    assert_eq!(ROUTE_COUNT.load(Ordering::Relaxed), 4);
+    assert!(strip.is_quiesced());
+    assert_eq!(strip.pulses_for_test().last(), Some(&RESET_PULSE));
+}
+
+#[test]
 fn ws2812_strip_paint_quiesce_and_restart_manage_pulse_buffer_safely() {
     let _lock = crate::gpio::lock_and_reset_leases();
     reset_host_state();

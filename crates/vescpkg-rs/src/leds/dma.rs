@@ -15,9 +15,9 @@ use vesc_leds::{LedStrip, Pattern, Pixel, PixelSink, PixelSource};
 use crate::stm32::DmaHalfWordBuffer;
 use crate::stm32::ws2812::encode_bytes_exact;
 #[cfg(not(target_arch = "arm"))]
-use crate::stm32::ws2812::host_mock::{quiesce, record_retained_buffer, restart, setup, teardown};
+use crate::stm32::ws2812::host_mock::{Stream, stream_for};
 #[cfg(target_arch = "arm")]
-use crate::stm32::ws2812::{quiesce, restart, setup, teardown};
+use crate::stm32::{Stm32F4CircularDmaPwm as Stream, ws2812::stream_for};
 
 pub use super::pin::{CustomOutputPin, GpioPort, OutputDrive, OutputPin, TimerChannel};
 pub use crate::stm32::ws2812::{ONE_PULSE, RESET_PULSE, ZERO_PULSE, encode_byte, encode_bytes};
@@ -375,11 +375,21 @@ impl Ws2812Strip {
     /// [`NotOperational`](Ws2812Error::NotOperational), or
     /// [`QuiesceFailed`](Ws2812Error::QuiesceFailed).
     pub fn reserve_bytes(&mut self, byte_count: usize) -> Result<(), Ws2812Error> {
+        self.prepare_bytes(byte_count, &mut stream_for(self.pin))
+            .map(|_| ())
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn prepare_bytes(
+        &mut self,
+        byte_count: usize,
+        stream: &mut Stream,
+    ) -> Result<&mut [u16], Ws2812Error> {
         let pulse_count = byte_count
             .checked_mul(8)
             .and_then(|bits| bits.checked_add(1))
             .ok_or(Ws2812Error::InvalidPulseCount)?;
-        self.prepare_buffer(pulse_count)
+        self.prepare_buffer(pulse_count, stream)
     }
 
     /// Return the pad this strip drives.
@@ -426,6 +436,12 @@ impl Ws2812Strip {
     /// - [`QuiesceFailed`](Ws2812Error::QuiesceFailed) if DMA does not stop
     ///   cleanly. The strip then counts as failed.
     pub fn quiesce(&mut self) -> Result<(), Ws2812Error> {
+        self.quiesce_stream(&mut stream_for(self.pin))
+    }
+
+    // Only pass the route resolved from this strip's leased pin. Keep it local
+    // to the operation so quiesce and restart share one register map.
+    fn quiesce_stream(&mut self, stream: &mut Stream) -> Result<(), Ws2812Error> {
         if self.lease.is_none() {
             return Err(Ws2812Error::NotOperational);
         }
@@ -436,7 +452,7 @@ impl Ws2812Strip {
         }
         // SAFETY: `self` exclusively owns this live stream and retains `self.storage`
         // even when `quiesce` fails.
-        if unsafe { quiesce(self.pin) } {
+        if unsafe { stream.quiesce() } {
             self.state = StripState::Quiesced;
             Ok(())
         } else {
@@ -454,6 +470,10 @@ impl Ws2812Strip {
     /// - [`RestartFailed`](Ws2812Error::RestartFailed) if DMA does not start. The
     ///   strip then counts as failed.
     pub fn restart(&mut self) -> Result<(), Ws2812Error> {
+        self.restart_stream(&mut stream_for(self.pin))
+    }
+
+    fn restart_stream(&mut self, stream: &mut Stream) -> Result<(), Ws2812Error> {
         if self.lease.is_none() {
             return Err(Ws2812Error::NotOperational);
         }
@@ -469,7 +489,7 @@ impl Ws2812Strip {
         };
         // SAFETY: `self` exclusively owns the quiesced stream and keeps `self.storage`
         // live and immutable until the next successful quiesce or teardown.
-        if unsafe { restart(self.pin, pulses) } {
+        if unsafe { stream.restart(pulses) } {
             self.state = StripState::Running;
             Ok(())
         } else {
@@ -479,7 +499,11 @@ impl Ws2812Strip {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn prepare_buffer(&mut self, pulse_count: usize) -> Result<(), Ws2812Error> {
+    fn prepare_buffer(
+        &mut self,
+        pulse_count: usize,
+        stream: &mut Stream,
+    ) -> Result<&mut [u16], Ws2812Error> {
         if pulse_count < 2 || pulse_count > usize::from(u16::MAX) {
             return Err(Ws2812Error::InvalidPulseCount);
         }
@@ -487,14 +511,14 @@ impl Ws2812Strip {
             return Err(Ws2812Error::NotOperational);
         }
         if matches!(self.state, StripState::Running) {
-            self.quiesce()?;
+            self.quiesce_stream(stream)?;
         }
         if self.storage.capacity() < pulse_count {
             if matches!(self.state, StripState::Quiesced) {
                 // Tear down before freeing/replacing the DMA buffer so hardware
                 // never references the old address.
                 // SAFETY: `self` exclusively owns this quiesced stream.
-                if !unsafe { teardown(self.pin) } {
+                if !unsafe { stream.stop_ws2812() } {
                     self.state = StripState::Faulted;
                     return Err(Ws2812Error::QuiesceFailed);
                 }
@@ -506,13 +530,17 @@ impl Ws2812Strip {
         } else {
             self.storage.len = pulse_count;
         }
-        if let Some(last) = self.storage.as_mut_slice().and_then(<[_]>::last_mut) {
-            *last = RESET_PULSE;
-        }
-        Ok(())
+        // Neither encoder can touch the reset slot, even on rejection or a shorter frame.
+        let (reset, data) = self
+            .storage
+            .as_mut_slice()
+            .and_then(<[_]>::split_last_mut)
+            .ok_or(Ws2812Error::AllocationFailed)?;
+        *reset = RESET_PULSE;
+        Ok(data)
     }
 
-    fn transmit_prepared(&mut self) -> Result<(), Ws2812Error> {
+    fn transmit_prepared(&mut self, stream: &mut Stream) -> Result<(), Ws2812Error> {
         match self.state {
             StripState::Idle => {
                 let Some(pulses) = self.storage.as_mut_slice() else {
@@ -521,7 +549,7 @@ impl Ws2812Strip {
                 // SAFETY: `self.lease` grants exclusive ownership of the pad,
                 // timer, and DMA stream; `self.storage` does not move its buffer
                 // and `Drop` retains it if teardown ever fails.
-                if unsafe { setup(self.pin, self.drive, pulses) } {
+                if unsafe { stream.start_ws2812(self.drive, pulses) } {
                     self.state = StripState::Running;
                     Ok(())
                 } else {
@@ -529,7 +557,7 @@ impl Ws2812Strip {
                     Err(Ws2812Error::HardwareSetupFailed)
                 }
             }
-            StripState::Quiesced => self.restart(),
+            StripState::Quiesced => self.restart_stream(stream),
             StripState::Running | StripState::Faulted => Err(Ws2812Error::NotOperational),
         }
     }
@@ -555,32 +583,11 @@ impl Ws2812Strip {
         pulse_count: usize,
         encode: impl FnOnce(&mut [u16]) -> bool,
     ) -> Result<(), Ws2812Error> {
-        self.prepare_buffer(pulse_count)?;
-        let encoded = self
-            .storage
-            .as_mut_slice()
-            .and_then(<[_]>::split_last_mut)
-            .is_some_and(|(reset, data)| {
-                let ok = encode(data);
-                *reset = RESET_PULSE;
-                ok
-            });
-        if !encoded {
+        let mut stream = stream_for(self.pin);
+        if !encode(self.prepare_buffer(pulse_count, &mut stream)?) {
             return Err(Ws2812Error::EncodeFailed);
         }
-        self.transmit_prepared()
-    }
-
-    fn begin_draw(&mut self, byte_count: usize) -> Result<(&mut u16, &mut [u16]), Ws2812Error> {
-        let pulse_count = byte_count
-            .checked_mul(8)
-            .and_then(|bits| bits.checked_add(1))
-            .ok_or(Ws2812Error::InvalidPulseCount)?;
-        self.prepare_buffer(pulse_count)?;
-        self.storage
-            .as_mut_slice()
-            .and_then(<[_]>::split_last_mut)
-            .ok_or(Ws2812Error::AllocationFailed)
+        self.transmit_prepared(&mut stream)
     }
 
     /// Stream `byte_count` wire bytes directly into DMA pulses via a
@@ -601,12 +608,12 @@ impl Ws2812Strip {
         if byte_count == 0 {
             return Ok(());
         }
-        let (reset, data) = self.begin_draw(byte_count)?;
+        let mut stream = stream_for(self.pin);
+        let data = self.prepare_bytes(byte_count, &mut stream)?;
         let mut writer = FrameWriter::new(data);
         f(&mut writer)?;
         writer.finish_zero_pad();
-        *reset = RESET_PULSE;
-        self.transmit_prepared()
+        self.transmit_prepared(&mut stream)
     }
 
     /// Transmit raw wire-order bytes and latch the frame.
@@ -690,7 +697,7 @@ impl Ws2812Strip {
         if !was_idle {
             // SAFETY: `self.lease` grants exclusive ownership of the stream,
             // and the memory and lease are released only once DMA has stopped.
-            if !unsafe { teardown(self.pin) } {
+            if !unsafe { stream_for(self.pin).stop_ws2812() } {
                 return Err(Ws2812Error::TeardownFailed);
             }
         }
@@ -738,7 +745,7 @@ impl Drop for Ws2812Strip {
             self.storage.retain();
             let _ = ManuallyDrop::new(self.lease.take());
             #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-            record_retained_buffer();
+            crate::stm32::ws2812::host_mock::record_retained_buffer();
         }
     }
 }
