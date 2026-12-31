@@ -20,7 +20,7 @@ pub(super) fn verify(
 ) -> Result<(), &'static str> {
     use Operand::{Reg as R, RegDerefPreindexOffset as Load};
 
-    // Keep only the register that the next instruction must use.
+    // Track the live pointer across frame setup and teardown.
     enum Expect {
         Table,
         Slot(Reg),
@@ -45,6 +45,26 @@ pub(super) fn verify(
             continue;
         }
         expect = match (expect, inst.opcode, inst.operands) {
+            // With frame pointers enabled LLVM can set up r7 before the
+            // table load or only on the non-null path before blx.
+            (Expect::Table, Opcode::ADD, [R(dst), R(src), Operand::Imm32(_), ..])
+                if dst.number() == 7 && src.number() == 13 =>
+            {
+                Expect::Table
+            }
+            (call @ Expect::Call(slot_reg, _), Opcode::MOV, [R(dst), R(src), ..])
+                if dst.number() == 7 && src.number() == 13 && dst != slot_reg =>
+            {
+                call
+            }
+            // A tail call may restore the frame between ldr and bx. A pop
+            // into PC transfers control and a pop into the slot loses it.
+            (branch @ Expect::Branch(slot_reg), Opcode::POP, [Operand::RegList(regs), ..])
+                if matches!(rule, DispatchRule::LoadThenBx)
+                    && regs & ((1 << 15) | (1 << slot_reg.number())) == 0 =>
+            {
+                branch
+            }
             // Argument spills and moves before the table load in the CAN wrappers.
             (Expect::Table, Opcode::STRD | Opcode::STRB | Opcode::MOV, _) => Expect::Table,
             (Expect::Table, Opcode::LDR, [R(dest), Load(base, imm, add, false), ..])
@@ -166,6 +186,26 @@ mod tests {
     }
 
     #[test]
+    fn tail_call_can_restore_a_frame_without_clobbering_the_slot() {
+        // Linux sleep_us: push {r7, lr}; mov r7, sp; ldr; ldr.w r2, [r1, #0xa8];
+        // pop.w {r7, lr}; bx r2; .word 0x1000f800
+        let framed = [
+            0x80, 0xb5, 0x6f, 0x46, 0x02, 0x49, 0xd1, 0xf8, 0xa8, 0x20, 0xbd, 0xe8, 0x80, 0x40,
+            0x10, 0x47, 0x00, 0xf8, 0x00, 0x10,
+        ];
+        sleep(&framed).unwrap();
+        for (byte, value) in [
+            (12, 0x04), // pop.w {r2, lr} overwrites the slot
+            (13, 0x80), // pop.w {r7, pc} returns before bx
+            (14, 0x08), // bx r1 instead of r2
+        ] {
+            let mut bad = framed;
+            bad[byte] = value;
+            assert!(sleep(&bad).is_err(), "accepted mutation at {byte}");
+        }
+    }
+
+    #[test]
     fn required_slot_uses_the_loaded_pointer() {
         sleep(SLEEP_US).unwrap();
         let mut r1 = SLEEP_US.to_vec();
@@ -194,6 +234,31 @@ mod tests {
         let mut helper = vec![0x00, 0xf0, 0x00, 0xf8]; // bl before direct load
         helper.extend(SLEEP_US);
         assert!(sleep(&helper).is_err());
+    }
+
+    #[test]
+    fn frame_setup_preserves_the_checked_pointer() {
+        // system_time_ticks with mov r7, sp between the null check and blx.
+        let mut ticks = [
+            0x05, 0x49, 0xd1, 0xf8, 0xb8, 0x03, 0x20, 0xb1, 0x80, 0xb5, 0x6f, 0x46, 0x80, 0x47,
+            0x08, 0xf0, 0xa8, 0xbf, 0x00, 0x20, 0x70, 0x47, 0x00, 0xbf, 0x00, 0xf8, 0x00, 0x10,
+        ];
+        let check = |code: &[u8]| {
+            verify(
+                code,
+                0x53c0,
+                vescpkg_rs_sys::VescIfAbi::SYSTEM_TIME_TICKS,
+                DispatchRule::LoadCbzThenBlx,
+            )
+        };
+        check(&ticks).unwrap();
+        // Load, check and call r7 instead. The frame setup clobbers it.
+        ticks[5] = 0x73;
+        ticks[6] = 0x27;
+        ticks[12] = 0xb8;
+        assert!(check(&ticks).is_err());
+        ticks[10..12].copy_from_slice(&[0x00, 0xbf]); // nop
+        check(&ticks).unwrap();
     }
 
     #[test]
