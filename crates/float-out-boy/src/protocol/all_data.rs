@@ -115,6 +115,44 @@ vescpkg_rs::typed_field_groups! {
     }
 }
 
+impl FloatOutBoyAllDataLiveValues {
+    pub(crate) const fn set_foc_id_current(&mut self, value: Option<MotorCurrent>) {
+        self.foc_id_current = value;
+    }
+
+    pub(crate) const fn set_distance_abs(&mut self, value: TripDistance) {
+        self.distance_abs = value;
+    }
+
+    pub(crate) const fn set_temperatures(&mut self, value: FloatOutBoyRealtimeMotorTemperatures) {
+        self.temperatures = value;
+    }
+
+    pub(crate) const fn set_odometer(&mut self, value: OdometerMeters) {
+        self.odometer = value;
+    }
+
+    pub(crate) const fn set_discharged_charge(&mut self, value: AmpHoursDischarged) {
+        self.discharged_charge = value;
+    }
+
+    pub(crate) const fn set_charged_charge(&mut self, value: AmpHoursCharged) {
+        self.charged_charge = value;
+    }
+
+    pub(crate) const fn set_discharged_energy(&mut self, value: WattHoursDischarged) {
+        self.discharged_energy = value;
+    }
+
+    pub(crate) const fn set_charged_energy(&mut self, value: WattHoursCharged) {
+        self.charged_energy = value;
+    }
+
+    pub(crate) const fn set_battery_level(&mut self, value: BatteryLevel) {
+        self.battery_level = value;
+    }
+}
+
 #[cfg(test)]
 #[path = "all_data/tests.rs"]
 mod tests;

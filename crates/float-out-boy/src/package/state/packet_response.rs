@@ -98,36 +98,41 @@ fn sample_telemetry_into(
         payloads.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage().voltage());
     }
     let mut temps = live.temperatures();
+    let mut temps_changed = false;
     if mask1.contains(RtMask1::MOSFET_TEMP) {
         temps = temps.with_mosfet(telemetry.mosfet_temperature());
+        temps_changed = true;
     }
     if mask1.contains(RtMask1::MOTOR_TEMP) {
         temps = temps.with_motor(telemetry.motor_temperature());
+        temps_changed = true;
     }
-    *live = live.with_temperatures(temps);
+    if temps_changed {
+        live.set_temperatures(temps);
+    }
     if mask2.contains(RtMask2::DISTANCE_ABS) {
-        *live = live.with_distance_abs(telemetry.trip_distance());
+        live.set_distance_abs(telemetry.trip_distance());
     }
     if mask2.contains(RtMask2::ODOMETER) {
-        *live = live.with_odometer(telemetry.odometer());
+        live.set_odometer(telemetry.odometer());
     }
     if mask2.contains(RtMask2::AMP_HOURS) {
-        *live = live.with_discharged_charge(telemetry.amp_hours_discharged());
+        live.set_discharged_charge(telemetry.amp_hours_discharged());
     }
     if mask2.contains(RtMask2::AMP_HOURS_CHARGED) {
-        *live = live.with_charged_charge(telemetry.amp_hours_charged());
+        live.set_charged_charge(telemetry.amp_hours_charged());
     }
     if mask2.contains(RtMask2::WATT_HOURS) {
-        *live = live.with_discharged_energy(telemetry.watt_hours_discharged());
+        live.set_discharged_energy(telemetry.watt_hours_discharged());
     }
     if mask2.contains(RtMask2::WATT_HOURS_CHARGED) {
-        *live = live.with_charged_energy(telemetry.watt_hours_charged());
+        live.set_charged_energy(telemetry.watt_hours_charged());
     }
     if mask1.contains(RtMask1::BATTERY_SOC) {
-        *live = live.with_battery_level(telemetry.battery_level());
+        live.set_battery_level(telemetry.battery_level());
     }
     if mask2.contains(RtMask2::MOTOR_ID) {
-        *live = live.with_foc_id_current(
+        live.set_foc_id_current(
             telemetry
                 .d_axis_current()
                 .map(|current| vescpkg_rs::MotorCurrent::new(current.current())),

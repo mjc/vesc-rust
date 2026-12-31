@@ -415,21 +415,35 @@ impl RideModifierState {
         )
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[cfg(test)]
     pub(super) fn advance_elapsed(
         &mut self,
         config: &FloatOutBoyConfig,
         input: &RideModifierInput,
         elapsed: VescSeconds,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
+        let mut out = FloatOutBoyRealtimeRuntimeSetpoints::default();
+        self.advance_elapsed_into(config, input, elapsed, &mut out);
+        out
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn advance_elapsed_into(
+        &mut self,
+        config: &FloatOutBoyConfig,
+        input: &RideModifierInput,
+        elapsed: VescSeconds,
+        out: &mut FloatOutBoyRealtimeRuntimeSetpoints,
+    ) {
         self.advance_modifiers(config, input, elapsed);
         let ab = self.atr.angle.value() + self.brake.value();
         let modifier =
             self.nose + self.turn.angle.value() + combine_torque_offsets(ab, self.torque.value());
-        self.setpoints(
+        self.write_setpoints(
             input.base_setpoint + input.remote_setpoint + modifier,
             input.remote_setpoint,
-        )
+            out,
+        );
     }
 
     fn advance_modifiers(
@@ -467,27 +481,42 @@ impl RideModifierState {
 
     /// Package frozen telemetry channels (including `brake_tilt`) without adding
     /// modifier offsets to `board_setpoint`.
+    #[cfg(test)]
     pub(super) fn frozen_setpoints(
         &self,
         base_setpoint: Angle,
         remote_setpoint: Angle,
     ) -> FloatOutBoyRealtimeRuntimeSetpoints {
-        self.setpoints(base_setpoint + remote_setpoint, remote_setpoint)
+        let mut out = FloatOutBoyRealtimeRuntimeSetpoints::default();
+        self.frozen_setpoints_into(base_setpoint, remote_setpoint, &mut out);
+        out
     }
 
-    fn setpoints(
+    /// Write frozen telemetry channels (including `brake_tilt`) directly into `out`
+    /// without adding modifier offsets to `board_setpoint`.
+    pub(super) fn frozen_setpoints_into(
+        &self,
+        base_setpoint: Angle,
+        remote_setpoint: Angle,
+        out: &mut FloatOutBoyRealtimeRuntimeSetpoints,
+    ) {
+        self.write_setpoints(base_setpoint + remote_setpoint, remote_setpoint, out);
+    }
+
+    fn write_setpoints(
         &self,
         board: Angle,
         remote_setpoint: Angle,
-    ) -> FloatOutBoyRealtimeRuntimeSetpoints {
-        FloatOutBoyRealtimeRuntimeSetpoints::new(
+        out: &mut FloatOutBoyRealtimeRuntimeSetpoints,
+    ) {
+        out.set(
             board,
             self.atr.angle.value(),
             self.brake.value(),
             self.torque.value(),
             self.turn.angle.value(),
             remote_setpoint,
-        )
+        );
     }
 
     fn update_nose(&mut self, config: &FloatOutBoyConfig, erpm: Rpm, elapsed: VescSeconds) {

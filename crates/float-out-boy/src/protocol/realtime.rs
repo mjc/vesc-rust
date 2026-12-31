@@ -307,6 +307,25 @@ vescpkg_rs::typed_field_groups! {
     }
 }
 
+impl FloatOutBoyRealtimeRuntimeSetpoints {
+    pub(crate) const fn set(
+        &mut self,
+        board: Angle,
+        atr: Angle,
+        brake_tilt: Angle,
+        torque_tilt: Angle,
+        turn_tilt: Angle,
+        remote: Angle,
+    ) {
+        self.board = board;
+        self.atr = atr;
+        self.brake_tilt = brake_tilt;
+        self.torque_tilt = torque_tilt;
+        self.turn_tilt = turn_tilt;
+        self.remote = remote;
+    }
+}
+
 /// Float Out Boy realtime-data header fields.
 ///
 /// Source map: upstream `cmd_realtime_data` emits these header bytes at

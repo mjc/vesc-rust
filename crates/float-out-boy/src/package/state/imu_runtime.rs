@@ -846,15 +846,17 @@ fn advance_running_control(
         darkride.apply_sign(state.config.input_tilt_angle_limit()),
         elapsed,
     );
-    let setpoints = if darkride.is_active() {
-        state
-            .ride_modifiers
-            .frozen_setpoints(board_setpoint, remote_setpoint)
+    if darkride.is_active() {
+        state.ride_modifiers.frozen_setpoints_into(
+            board_setpoint,
+            remote_setpoint,
+            &mut state.all_data_payloads.setpoints,
+        );
     } else {
         let filtered_torque = state
             .motor_torque_constant()
             .torque_from_current(state.all_data_payloads.filtered_motor_current().current());
-        state.ride_modifiers.advance_elapsed(
+        state.ride_modifiers.advance_elapsed_into(
             &state.config,
             &RideModifierInput {
                 base_setpoint: board_setpoint,
@@ -867,9 +869,9 @@ fn advance_running_control(
                 wheelslip: phase.ride_state.wheelslip(),
             },
             elapsed,
-        )
-    };
-    state.all_data_payloads.setpoints = setpoints;
+            &mut state.all_data_payloads.setpoints,
+        );
+    }
 }
 
 /// Float Out Boy runtime refresh of IMU-derived state and control-loop faults.
