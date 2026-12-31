@@ -58,6 +58,9 @@ pub(in crate::package) fn unpack_rt_tune_full(
 /// `third_party/float-out-boy/src/main.c:2334-2396` and registered at `:2455`.
 pub struct FloatOutBoyCustomConfig;
 
+// Separate the validator and packer frames so their 480-byte candidate and
+// 284-byte packed image never occupy the callback stack at the same time.
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn validate_pending_config_bytes(bytes: &[u8], mode: crate::protocol::FloatOutBoyMode) -> bool {
     validate_custom_config_candidate(bytes, mode).is_some()
 }
@@ -72,21 +75,14 @@ fn clear_packed_byte(words: &mut [u32], offset: usize) {
     }
 }
 
-fn stage_pending_config(
-    bytes: &[u8],
-    mode: crate::protocol::FloatOutBoyMode,
-    is_running: bool,
-    dst: &mut PackedWords<CONFIG_SEQLOCK_WORDS>,
-) -> Result<(), ()> {
-    if !validate_pending_config_bytes(bytes, mode) {
-        return Err(());
-    }
-    dst.pack_from(bytes);
+#[cfg_attr(target_arch = "arm", inline(never))]
+fn stage_validated_config(shared: &FloatOutBoyShared, bytes: &[u8], is_running: bool) {
+    let mut words = PackedWords::from_bytes_le(bytes);
     if is_running {
-        clear_packed_byte(dst.as_words_mut(), METADATA_DISABLED_OFFSET);
+        clear_packed_byte(words.as_words_mut(), METADATA_DISABLED_OFFSET);
     }
-    clear_packed_byte(dst.as_words_mut(), METADATA_IS_DEFAULT_OFFSET);
-    Ok(())
+    clear_packed_byte(words.as_words_mut(), METADATA_IS_DEFAULT_OFFSET);
+    let _ = shared.pending_config.stage_ref(&words);
 }
 
 // C map: this trait is the typed equivalent of `get_cfg`, `set_cfg`, and
@@ -139,9 +135,10 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         _lock: &mut vescpkg_rs::NoSlowIo,
     ) -> Result<(), Self::Error> {
         let flags = shared.runtime_flags();
-        let mut words = PackedWords::ZERO;
-        stage_pending_config(bytes, flags.mode(), flags.is_running(), &mut words)?;
-        let _ = shared.pending_config.stage_ref(&words);
+        if !validate_pending_config_bytes(bytes, flags.mode()) {
+            return Err(());
+        }
+        stage_validated_config(shared, bytes, flags.is_running());
         Ok(())
     }
 

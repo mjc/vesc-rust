@@ -218,8 +218,7 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn park_persistence_for_test(&mut self, now: SystemInstant) -> bool {
-        self.parked_persistence
-            .can_flush(self.config_can_persist_now(now, false))
+        self.parked_persistence.save_ready() && self.config_can_persist_now(now, false)
     }
 
     pub(in crate::package) fn recorder_sample_frame_for_test(

@@ -138,6 +138,43 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
 }
 
 #[test]
+fn pending_config_is_only_applied_once_before_publication() {
+    let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    let (shared, _, _, tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut seed = tokens.main_seed;
+    let mut bytes = default_float_out_boy_config_bytes();
+    bytes[4..6].copy_from_slice(&0x0123_u16.to_be_bytes());
+    let first = shared
+        .pending_config
+        .stage_ref(&PackedWords::from_bytes_le(&bytes));
+    shared
+        .main_state
+        .with_mut(&mut seed.main_state, |state| {
+            let now = SystemInstant::default();
+            super::drain_pending_config_mailbox(&shared, state, now);
+            assert_eq!(state.pending_config_ack, Some(first));
+            assert_eq!(&state.serialized_config()[4..6], &bytes[4..6]);
+
+            // An edit made before publication must survive another drain of the same sequence.
+            state.replace_serialized_config_for_test(
+                &crate::config::FloatOutBoyConfigImage::defaults(),
+            );
+            let edited = state.serialized_config();
+            assert_ne!(&edited[4..6], &bytes[4..6]);
+            super::drain_pending_config_mailbox(&shared, state, now);
+            assert_eq!(state.serialized_config(), edited);
+
+            let next = shared
+                .pending_config
+                .stage_ref(&PackedWords::from_bytes_le(&bytes));
+            super::drain_pending_config_mailbox(&shared, state, now);
+            assert_eq!(state.pending_config_ack, Some(next));
+            assert_eq!(&state.serialized_config()[4..6], &bytes[4..6]);
+        })
+        .unwrap();
+}
+
+#[test]
 fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
     use crate::config::{FloatOutBoyConfigImage, FloatOutBoyStartupConfig};
 
@@ -187,12 +224,12 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
         &crate::config::FloatOutBoyConfig::from_image(&edited_after_take),
         eligible_at,
     );
-    state.finish_parked_config_persistence(&snapshot, true, eligible_at);
+    state.finish_parked_config_persistence(true, eligible_at);
     let Some(latest) = state.take_ready_config_persistence(eligible_at) else {
         panic!("a newer config edit must stay pending after the earlier snapshot finishes");
     };
     assert_eq!(latest, edited_after_take);
-    state.finish_parked_config_persistence(&latest, true, eligible_at);
+    state.finish_parked_config_persistence(true, eligible_at);
 }
 
 #[test]
