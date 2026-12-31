@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::{Args, ValueEnum};
 
 const DEFAULT_SDK_GIT: &str = "https://github.com/mjc/vesc-rust";
-const DEFAULT_SDK_REV: &str = "7848d4b0c6f63abd6dae9bc121d858739ab70da7";
+const DEFAULT_SDK_REV: &str = "109cccfae6fa0ef92a632f707ddf023b554324f6";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(super) enum PackageTemplate {
@@ -827,7 +827,7 @@ mod tests {
             SdkSource::Git {
                 url: "https://github.com/mjc/vesc-rust".to_owned(),
                 spec: Some(GitRef::Rev(
-                    "7848d4b0c6f63abd6dae9bc121d858739ab70da7".to_owned()
+                    "109cccfae6fa0ef92a632f707ddf023b554324f6".to_owned()
                 )),
             }
         );

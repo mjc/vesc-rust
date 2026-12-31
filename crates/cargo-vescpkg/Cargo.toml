@@ -63,3 +63,4 @@ zopfli = { version = "0.8.4", default-features = false, features = ["std", "zlib
 [dev-dependencies]
 proptest.workspace = true
 same-file = "1"
+toml_edit = "0.25"

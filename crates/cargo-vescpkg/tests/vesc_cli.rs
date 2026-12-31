@@ -384,12 +384,80 @@ fn test_lib_works_without_a_firmware_target() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("lib_check ... ok"));
 }
 
+fn set_sdk_rev(manifest: &Path, git_url: &str, rev: &str) {
+    let mut doc: toml_edit::DocumentMut = fs::read_to_string(manifest)
+        .expect("read manifest")
+        .parse()
+        .expect("parse manifest");
+    for (section, name) in [
+        ("dependencies", "vescpkg-rs"),
+        ("dev-dependencies", "vescpkg-rs"),
+        ("build-dependencies", "vescpkg-build-support"),
+    ] {
+        let entry = &mut doc[section][name];
+        assert_eq!(entry["git"].as_str(), Some(git_url), "{section}.{name}");
+        assert!(
+            entry["rev"].is_str(),
+            "missing revision for {section}.{name}"
+        );
+        entry["rev"] = toml_edit::value(rev);
+    }
+    fs::write(manifest, doc.to_string()).expect("write manifest");
+}
+
+fn assert_sdk_revision_locked(manifest: &Path, git_url: &str, rev: &str) {
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .manifest_path(manifest)
+        .other_options(vec!["--locked".into()])
+        .exec()
+        .unwrap_or_else(|err| panic!("cargo metadata --locked failed for {rev}: {err}"));
+
+    // Verify Cargo's resolved packages, including the commit after the URL fragment.
+    // A revision appearing elsewhere in Cargo.lock is insufficient.
+    let expected = format!("git+{git_url}?rev={rev}#{rev}");
+    for name in ["vescpkg-rs", "vescpkg-build-support"] {
+        let sources: Vec<_> = metadata
+            .packages
+            .iter()
+            .filter(|pkg| pkg.name == name)
+            .map(|pkg| pkg.source.as_ref().map(|source| source.repr.as_str()))
+            .collect();
+        assert_eq!(
+            sources,
+            [Some(expected.as_str())],
+            "locked sources for {name}"
+        );
+    }
+}
+
+#[test]
+fn sdk_revision_edit_preserves_unrelated_values_and_is_repeatable() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("Cargo.toml");
+    let original = r#"[dependencies]
+vescpkg-rs = { git = "sdk", rev = "old", features = ["macros"] }
+other = { git = "other", rev = "old" }
+[dev-dependencies]
+vescpkg-rs = { git = "sdk", rev = "old" }
+[build-dependencies]
+vescpkg-build-support = { git = "sdk", rev = "old" }
+"#;
+    fs::write(&manifest, original).unwrap();
+    let expected = original.replace(r#"git = "sdk", rev = "old""#, r#"git = "sdk", rev = "new""#);
+    for _ in 0..2 {
+        set_sdk_rev(&manifest, "sdk", "new");
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), expected);
+    }
+}
+
 /// Run explicitly with the ARM toolchain and Git dependencies available.
 #[test]
 #[ignore = "fetches two pinned SDK revisions and cross-compiles the monitor"]
 fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
-    const OLD: &str = "7ea65f65a7576cece9f3f693aa7fbe5f51a1e5be";
-    const NEW: &str = "7848d4b0c6f63abd6dae9bc121d858739ab70da7";
+    const SDK_GIT: &str = "https://github.com/mjc/vesc-rust";
+    const OLD: &str = "5e59a13856e1c73c469a492eebb465cb8ccb517b";
+    const NEW: &str = "109cccfae6fa0ef92a632f707ddf023b554324f6";
+    assert_ne!(OLD, NEW);
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("my-monitor");
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-vescpkg"))
@@ -400,7 +468,7 @@ fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
             "--template",
             "monitor",
             "--sdk-git",
-            "https://github.com/mjc/vesc-rust",
+            SDK_GIT,
             "--sdk-rev",
             OLD,
         ])
@@ -424,8 +492,7 @@ fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
     fs::write(&qml, &ui).unwrap();
     for rev in [OLD, NEW, NEW] {
         if rev == NEW {
-            let toml = fs::read_to_string(&manifest).unwrap().replace(OLD, NEW);
-            fs::write(&manifest, toml).unwrap();
+            set_sdk_rev(&manifest, SDK_GIT, rev);
         }
         for args in [&["test"][..], &["build", "--compression", "fast"]] {
             let out = binary()
@@ -446,11 +513,7 @@ fn upgrade_real_sdk_preserves_monitor_and_packaged_qml() {
                 assert!(!archive.lisp_data.is_empty());
             }
         }
-        assert!(
-            fs::read_to_string(project.join("Cargo.lock"))
-                .unwrap()
-                .contains(rev)
-        );
+        assert_sdk_revision_locked(&manifest, SDK_GIT, rev);
         assert_eq!(fs::read_to_string(&source).unwrap(), edited);
         assert_eq!(fs::read_to_string(&qml).unwrap(), ui);
     }
