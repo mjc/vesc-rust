@@ -36,20 +36,11 @@ pub(in crate::package) fn pack_rt_tune_full(
     vescpkg_rs::pack_bytes_le(slice, data_words);
 }
 
-/// Unpack `src` into `dst` and return the byte length.
-pub(in crate::package) fn unpack_rt_tune_full(
-    src: &PackedWords<{ super::callbacks::RT_TUNE_FULL_WORDS }>,
-    dst: &mut [u8; super::callbacks::RT_TUNE_FULL_MAX_LEN],
-) -> usize {
-    let Some((&raw_len, data_words)) = src.as_words().split_first() else {
-        return 0;
-    };
-    let len = usize::try_from(raw_len)
-        .unwrap_or(super::callbacks::RT_TUNE_FULL_MAX_LEN)
-        .min(super::callbacks::RT_TUNE_FULL_MAX_LEN);
-
-    unpack_bytes_le(data_words, dst);
-    len
+/// Borrow the length-prefixed tune payload without exposing word padding.
+pub(in crate::package) fn rt_tune_payload(bytes: &[u8]) -> Option<&[u8]> {
+    let (len, data) = bytes.split_first_chunk::<4>()?;
+    let len = usize::try_from(u32::from_le_bytes(*len)).unwrap_or(usize::MAX);
+    data.get(..len.min(super::callbacks::RT_TUNE_FULL_MAX_LEN))
 }
 
 /// Float Out Boy's typed custom-config callback set.

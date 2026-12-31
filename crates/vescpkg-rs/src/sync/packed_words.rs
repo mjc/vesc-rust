@@ -6,19 +6,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// Pack bytes into little-endian words, zero-padding all unused destination bytes.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub fn pack_bytes_le(bytes: &[u8], dst: &mut [u32]) {
-    let mut byte_index = 0_usize;
-    for word in dst.iter_mut() {
-        let mut acc = 0_u32;
-        let mut shift = 0_u32;
-        while shift < 32 {
-            if let Some(&byte) = bytes.get(byte_index) {
-                acc |= u32::from(byte) << shift;
-                byte_index += 1;
-            }
-            shift += 8;
-        }
-        *word = acc;
+    let mut bytes = bytes.iter().copied();
+    for word in dst {
+        *word = next_word(&mut bytes);
     }
+}
+
+fn next_word(bytes: &mut impl Iterator<Item = u8>) -> u32 {
+    u32::from_le_bytes(core::array::from_fn(|_| bytes.next().unwrap_or(0)))
 }
 
 /// Unpack little-endian words into bytes, zero-filling any remaining destination.
@@ -68,9 +63,8 @@ impl<const WORDS: usize> PackedWords<WORDS> {
     #[inline]
     #[must_use]
     pub fn from_bytes_le(bytes: &[u8]) -> Self {
-        let mut packed = Self::ZERO;
-        pack_bytes_le(bytes, &mut packed.0);
-        packed
+        let mut bytes = bytes.iter().copied();
+        Self(core::array::from_fn(|_| next_word(&mut bytes)))
     }
 
     /// Replace all words with a packed byte prefix, zeroing stale trailing words.
@@ -83,6 +77,22 @@ impl<const WORDS: usize> PackedWords<WORDS> {
     #[inline]
     pub fn unpack_into(&self, dst: &mut [u8]) {
         unpack_bytes_le(&self.0, dst);
+    }
+
+    /// Inspect all little-endian bytes, including any trailing padding.
+    ///
+    /// Little-endian targets borrow the snapshot directly. Big-endian targets
+    /// convert the words to little-endian bytes for the duration of the call.
+    #[inline]
+    pub fn with_bytes_le<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        #[cfg(target_endian = "little")]
+        // SAFETY: Every u32 consists of four initialized bytes with no padding.
+        // Arrays are contiguous, u8 has alignment one, and the shared view
+        // cannot outlive this borrow. This is a plain snapshot, not atomic storage.
+        let bytes = unsafe { &*core::ptr::from_ref(&self.0).cast::<[[u8; 4]; WORDS]>() };
+        #[cfg(target_endian = "big")]
+        let bytes = &self.0.map(u32::to_le_bytes);
+        f(bytes.as_flattened())
     }
 
     /// Borrow the packed word array.
@@ -162,6 +172,16 @@ mod tests {
 
         let short = PackedWords::<2>::from_bytes_le(&[1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(short.as_words(), &[0x0403_0201, 0x0007_0605]);
+    }
+
+    #[test]
+    fn byte_view_exposes_little_endian_words_including_padding() {
+        let words = PackedWords([0x0123_4567, 0x0000_abcd]);
+        words.with_bytes_le(|bytes| assert_eq!(bytes, &[0x67, 0x45, 0x23, 0x01, 0xcd, 0xab, 0, 0]));
+        PackedWords::<0>::ZERO.with_bytes_le(|bytes| assert_eq!(bytes, []));
+        let input = [0x11, 0x22, 0x33, 0x44, 0x55];
+        let short = PackedWords::<1>::from_bytes_le(&input);
+        short.with_bytes_le(|bytes| assert_eq!(bytes, &input[..4]));
     }
 
     #[test]

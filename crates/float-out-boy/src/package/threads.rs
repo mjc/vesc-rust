@@ -4,8 +4,7 @@
 //! spawns the main and aux threads after loader metadata setup and before the registration tail.
 
 use super::FloatOutBoyShared;
-use super::callbacks::{MainBytesCmd, MainCommand, RT_TUNE_FULL_MAX_LEN, TuneCommand};
-use super::custom_config::unpack_rt_tune_full;
+use super::callbacks::{MainBytesCmd, MainCommand, TuneCommand};
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, MainConsumerTag, MainWorkerSeed,
@@ -129,35 +128,25 @@ pub(crate) fn spawn_float_out_boy_threads(
     )
 }
 
-// Drop the packed snapshot before decoding the candidate. Initialize the
-// caller's byte buffer only when the mailbox holds a new sequence.
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn unpack_pending_config(
-    shared: &FloatOutBoyShared,
-    pending_ack: Option<u32>,
-    pending: &mut Option<(u32, [u8; FLOAT_OUT_BOY_CONFIG_LEN])>,
-) {
-    let _ = shared.pending_config.with_unapplied(|seq, words| {
-        if pending_ack != Some(seq) {
-            let (_, bytes) = pending.insert((seq, [0; FLOAT_OUT_BOY_CONFIG_LEN]));
-            words.unpack_into(bytes);
-        }
-    });
-}
-
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn drain_pending_config_mailbox(
     shared: &FloatOutBoyShared,
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
 ) {
-    let mut pending = None;
-    unpack_pending_config(shared, state.pending_config_ack, &mut pending);
-    if let Some((seq, bytes)) = &pending {
-        state.pending_config_ack = Some(*seq);
-        state.active_config_dirty = true;
-        state.apply_pending_config_bytes(bytes, now);
-    }
+    let _ = shared.pending_config.with_unapplied(|seq, words| {
+        if state.pending_config_ack == Some(seq) {
+            return;
+        }
+        words.with_bytes_le(|bytes| {
+            // The final word contains two padding bytes outside the wire image.
+            if let Some(raw) = bytes.first_chunk::<FLOAT_OUT_BOY_CONFIG_LEN>() {
+                state.pending_config_ack = Some(seq);
+                state.active_config_dirty = true;
+                state.apply_pending_config_bytes(raw, now);
+            }
+        });
+    });
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -186,17 +175,14 @@ fn apply_rt_tune_full_mailbox(
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
 ) {
-    let mut payload = [0_u8; RT_TUNE_FULL_MAX_LEN];
-    let Some((seq, len)) = shared
-        .rt_tune_full
-        .with_unapplied(|seq, words| (seq, unpack_rt_tune_full(words, &mut payload)))
-    else {
-        return;
-    };
-    shared.rt_tune_full.mark_applied(seq);
-    if let Some(slice) = payload.get(..len) {
-        let _ = state.apply_tune_config(TuneCommand::Runtime, slice, now);
-    }
+    let _ = shared.rt_tune_full.with_unapplied(|seq, words| {
+        shared.rt_tune_full.mark_applied(seq);
+        words.with_bytes_le(|bytes| {
+            if let Some(payload) = super::custom_config::rt_tune_payload(bytes) {
+                let _ = state.apply_tune_config(TuneCommand::Runtime, payload, now);
+            }
+        });
+    });
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -708,31 +694,18 @@ fn decode_led_config_into(
     hardware_out: Option<&mut FloatOutBoyHardwareLedsConfig>,
     effects_out: &mut FloatOutBoyLedsConfig,
 ) -> bool {
-    const START: usize = LED_EFFECTS_WIRE_RANGE.start;
-    const EFFECTS_LEN: usize = LED_EFFECTS_WIRE_RANGE.end - START;
-    const _: () = assert!(
-        START.is_multiple_of(4) && LED_EFFECTS_WIRE_RANGE.end == LED_HARDWARE_WIRE_RANGE.start
-    );
-    let mut raw = [0_u8; LED_HARDWARE_WIRE_RANGE.end - START];
-    if shared
-        .active_config
-        .read_with(|words| {
-            vescpkg_rs::unpack_bytes_le(
-                words.as_words().get(START / 4..).unwrap_or_default(),
-                &mut raw,
-            );
+    let decoded = shared.active_config.read_with(|words| {
+        words.with_bytes_le(|bytes| {
+            if let Some(hw) = hardware_out
+                && !crate::config::decode_led_hardware_into(bytes.get(LED_HARDWARE_WIRE_RANGE)?, hw)
+            {
+                return None;
+            }
+            crate::config::decode_led_effects_into(bytes.get(LED_EFFECTS_WIRE_RANGE)?, effects_out)
+                .then_some(())
         })
-        .is_none()
-    {
-        return false;
-    }
-    let (effects, hardware) = raw.split_at(EFFECTS_LEN);
-    if let Some(hw) = hardware_out
-        && !crate::config::decode_led_hardware_into(hardware, hw)
-    {
-        return false;
-    }
-    if !crate::config::decode_led_effects_into(effects, effects_out) {
+    });
+    if decoded.flatten().is_none() {
         return false;
     }
     let flags = shared.runtime_flags();
