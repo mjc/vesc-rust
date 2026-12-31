@@ -1177,7 +1177,8 @@ pub(crate) const fn config_wire_slot(offset: usize) -> ConfigWireSlot {
     let mut float_slot = 0_u8;
     let mut byte_slot = 0_u8;
     let mut schema_index = 0_usize;
-    while schema_index < 2 {
+    loop {
+        assert!(schema_index < 2, "unknown config wire offset");
         let mut schema: &[WireField] = if schema_index == 0 {
             &HEAD_SCHEMA
         } else {
@@ -1197,19 +1198,13 @@ pub(crate) const fn config_wire_slot(offset: usize) -> ConfigWireSlot {
             }
             if field.is_byte() {
                 byte_slot = byte_slot.wrapping_add(1);
-                wire_offset = wire_offset.wrapping_add(1);
             } else {
                 float_slot = float_slot.wrapping_add(1);
-                wire_offset = wire_offset.wrapping_add(field.wire_len());
             }
+            wire_offset = wire_offset.wrapping_add(field.wire_len());
             schema = rest;
         }
         schema_index = schema_index.wrapping_add(1);
-    }
-    assert!(schema_index < 2, "unknown config wire offset");
-    ConfigWireSlot {
-        slot: 0,
-        field: WireField::RawByte,
     }
 }
 
@@ -1434,101 +1429,57 @@ fn ratio_or_zero(value: f32) -> Ratio {
 fn decode_region(
     schema: &[WireField],
     src: &[u8],
-    floats: &mut [f32],
-    bytes: &mut [u8],
-    fi: &mut usize,
-    bi: &mut usize,
-) -> bool {
-    let mut iter = src.iter().copied();
+    floats: &mut core::slice::IterMut<'_, f32>,
+    bytes: &mut core::slice::IterMut<'_, u8>,
+) -> Option<()> {
+    let mut input = src.iter().copied();
     for &field in schema {
-        let scale = POW10.get(field.pow10_index()).copied().unwrap_or(1.0);
-        match field {
-            WireField::RawByte => {
-                let Some(b) = iter.next() else {
-                    return false;
-                };
-                let Some(slot) = bytes.get_mut(*bi) else {
-                    return false;
-                };
-                *slot = b;
-                *bi = bi.wrapping_add(1);
-            }
-            WireField::U8Float => {
-                let Some(b) = iter.next() else {
-                    return false;
-                };
-                let Some(slot) = floats.get_mut(*fi) else {
-                    return false;
-                };
-                *slot = f32::from(b);
-                *fi = fi.wrapping_add(1);
-            }
-            WireField::U16Div1 | WireField::U16Div1000 => {
-                let (Some(b0), Some(b1)) = (iter.next(), iter.next()) else {
-                    return false;
-                };
-                let Some(slot) = floats.get_mut(*fi) else {
-                    return false;
-                };
-                *slot = f32::from(u16::from_be_bytes([b0, b1])) / scale;
-                *fi = fi.wrapping_add(1);
-            }
-            WireField::I16Div1
-            | WireField::I16Div10
-            | WireField::I16Div100
-            | WireField::I16Div1000
-            | WireField::I16Div10000
-            | WireField::I16Div100000 => {
-                let (Some(b0), Some(b1)) = (iter.next(), iter.next()) else {
-                    return false;
-                };
-                let Some(slot) = floats.get_mut(*fi) else {
-                    return false;
-                };
-                *slot = f32::from(i16::from_be_bytes([b0, b1])) / scale;
-                *fi = fi.wrapping_add(1);
-            }
+        let first = input.next()?;
+        if let WireField::RawByte = field {
+            *bytes.next()? = first;
+            continue;
         }
+        *floats.next()? = if let WireField::U8Float = field {
+            f32::from(first)
+        } else {
+            let pair = [first, input.next()?];
+            let raw = match field {
+                WireField::U16Div1 | WireField::U16Div1000 => f32::from(u16::from_be_bytes(pair)),
+                _ => f32::from(i16::from_be_bytes(pair)),
+            };
+            raw / POW10.get(field.pow10_index())?
+        };
     }
-    iter.next().is_none()
+    input.next().is_none().then_some(())
 }
 
 fn encode_region(
     schema: &[WireField],
     floats: &mut core::slice::Iter<'_, f32>,
     bytes: &mut core::slice::Iter<'_, u8>,
-    out: &mut core::slice::IterMut<'_, u8>,
-) -> bool {
+    dst: &mut [u8],
+) -> Option<()> {
+    let mut out = dst.iter_mut();
     for &field in schema {
-        let Some(first) = out.next() else {
-            return false;
-        };
+        let first = out.next()?;
         if let WireField::RawByte = field {
-            let Some(byte) = bytes.next() else {
-                return false;
-            };
-            *first = *byte;
+            *first = *bytes.next()?;
             continue;
         }
-        let Some(value) = floats.next().copied() else {
-            return false;
-        };
+        let value = *floats.next()?;
         if let WireField::U8Float = field {
             *first = vesc_protocol::buffer::saturating_round_f32_to_u8(value);
             continue;
         }
-        let Some(second) = out.next() else {
-            return false;
-        };
-        let scaled = value * POW10.get(field.pow10_index()).copied().unwrap_or(1.0);
-        [*first, *second] = match field {
+        let scaled = value * POW10.get(field.pow10_index())?;
+        [*first, *out.next()?] = match field {
             WireField::U16Div1 | WireField::U16Div1000 => {
                 vesc_protocol::buffer::saturating_round_f32_to_u16(scaled).to_be_bytes()
             }
             _ => vesc_protocol::buffer::saturating_round_f32_to_i16(scaled).to_be_bytes(),
         };
     }
-    true
+    out.next().is_none().then_some(())
 }
 
 pub(crate) const DEFAULT_BALANCE_LOOP_CONFIG: LoopConfig = LoopConfig {
@@ -1673,31 +1624,17 @@ impl FloatOutBoyConfig {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn decode_from_bytes(&mut self, raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
-        let mut fi = 0_usize;
-        let mut bi = 0_usize;
-        let (_, after_signature) = raw.split_at(SIGNATURE_LEN);
-        let (head, after_head) = after_signature.split_at(HEAD_WIRE_LEN);
-        let (leds, tail) = after_head.split_at(LED_BYTES_LEN);
-        let head_complete = decode_region(
-            &HEAD_SCHEMA,
-            head,
-            &mut self.floats,
-            &mut self.bytes,
-            &mut fi,
-            &mut bi,
-        );
-        debug_assert!(head_complete);
+        let mut floats = self.floats.iter_mut();
+        let mut bytes = self.bytes.iter_mut();
+        let (_, rest) = raw.split_at(SIGNATURE_LEN);
+        let (head, rest) = rest.split_at(HEAD_WIRE_LEN);
+        let (leds, tail) = rest.split_at(LED_BYTES_LEN);
+        let head_complete = decode_region(&HEAD_SCHEMA, head, &mut floats, &mut bytes);
+        debug_assert!(head_complete.is_some());
         self.led_bytes.copy_from_slice(leds);
-        let tail_complete = decode_region(
-            &TAIL_SCHEMA,
-            tail,
-            &mut self.floats,
-            &mut self.bytes,
-            &mut fi,
-            &mut bi,
-        );
-        debug_assert!(tail_complete);
-        debug_assert!(fi == N_CONFIG_FLOATS && bi == N_CONFIG_BYTES);
+        let tail_complete = decode_region(&TAIL_SCHEMA, tail, &mut floats, &mut bytes);
+        debug_assert!(tail_complete.is_some());
+        debug_assert!(floats.next().is_none() && bytes.next().is_none());
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -1708,13 +1645,11 @@ impl FloatOutBoyConfig {
         let (head, rest) = rest.split_at_mut(HEAD_WIRE_LEN);
         let (leds, tail) = rest.split_at_mut(LED_BYTES_LEN);
         signature.copy_from_slice(&FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES);
-        let head_complete =
-            encode_region(&HEAD_SCHEMA, &mut floats, &mut bytes, &mut head.iter_mut());
-        debug_assert!(head_complete);
+        let head_complete = encode_region(&HEAD_SCHEMA, &mut floats, &mut bytes, head);
+        debug_assert!(head_complete.is_some());
         leds.copy_from_slice(&self.led_bytes);
-        let tail_complete =
-            encode_region(&TAIL_SCHEMA, &mut floats, &mut bytes, &mut tail.iter_mut());
-        debug_assert!(tail_complete);
+        let tail_complete = encode_region(&TAIL_SCHEMA, &mut floats, &mut bytes, tail);
+        debug_assert!(tail_complete.is_some());
         debug_assert!(floats.next().is_none() && bytes.next().is_none());
     }
 
@@ -3525,12 +3460,7 @@ mod native_config_tests {
         let mut encoded = [0_u8; 2];
 
         let encode_one = |schema: &[WireField], floats: &[f32], bytes: &[u8], out: &mut [u8]| {
-            encode_region(
-                schema,
-                &mut floats.iter(),
-                &mut bytes.iter(),
-                &mut out.iter_mut(),
-            );
+            encode_region(schema, &mut floats.iter(), &mut bytes.iter(), out).unwrap();
         };
 
         for field in [
@@ -3544,8 +3474,8 @@ mod native_config_tests {
             let schema = [field];
             for raw in i16::MIN..=i16::MAX {
                 let src = raw.to_be_bytes();
-                let (mut fi, mut bi) = (0, 0);
-                decode_region(&schema, &src, &mut floats, &mut bytes, &mut fi, &mut bi);
+                decode_region(&schema, &src, &mut floats.iter_mut(), &mut bytes.iter_mut())
+                    .unwrap();
                 encode_one(&schema, &floats, &bytes, &mut encoded);
                 assert_eq!(encoded, src, "field {:?}, raw {raw}", field as u8);
             }
@@ -3555,8 +3485,8 @@ mod native_config_tests {
             let schema = [field];
             for raw in 0_u16..=u16::MAX {
                 let src = raw.to_be_bytes();
-                let (mut fi, mut bi) = (0, 0);
-                decode_region(&schema, &src, &mut floats, &mut bytes, &mut fi, &mut bi);
+                decode_region(&schema, &src, &mut floats.iter_mut(), &mut bytes.iter_mut())
+                    .unwrap();
                 encode_one(&schema, &floats, &bytes, &mut encoded);
                 assert_eq!(encoded, src, "field {:?}, raw {raw}", field as u8);
             }
@@ -3565,15 +3495,13 @@ mod native_config_tests {
         let mut encoded_byte = [0_u8; 1];
         for raw in 0_u8..=u8::MAX {
             let src = [raw];
-            let (mut fi, mut bi) = (0, 0);
             decode_region(
                 &[WireField::U8Float],
                 &src,
-                &mut floats,
-                &mut bytes,
-                &mut fi,
-                &mut bi,
-            );
+                &mut floats.iter_mut(),
+                &mut bytes.iter_mut(),
+            )
+            .unwrap();
             assert_eq!(floats[0].to_bits(), f32::from(raw).to_bits());
             encode_one(&[WireField::U8Float], &floats, &bytes, &mut encoded_byte);
             assert_eq!(encoded_byte, src, "U8Float raw {raw}");
