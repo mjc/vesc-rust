@@ -1198,12 +1198,12 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
     assert!(state.store_serialized_config(&bytes));
     let (shared, _, _, tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
     let mut seed = tokens.main_seed;
-    let mut tick = |limits: Option<super::MotorConfigSnapshot>| {
+    let mut tick = |limits: Option<crate::package::state::MotorConfigSnapshot>| {
         shared
             .main_state
             .with_mut(&mut seed.main_state, |state| {
                 if let Some(config) = limits {
-                    state.ingest_aux_event(super::AuxEvent::MotorConfig(config));
+                    state.ingest_motor_config(config);
                 }
                 shared.publish_snapshots(
                     state,
@@ -1220,7 +1220,7 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
         assert_eq!(tick(None), initial);
     }
 
-    let mut config = super::MotorConfigSnapshot {
+    let mut config = crate::package::state::MotorConfigSnapshot {
         motor_current_limits: DirectionalCurrentLimits::new(
             MotorCurrentLimit::new(Current::from_amps(10.0)),
             MotorCurrentLimit::new(Current::from_amps(-20.0)),
@@ -1483,4 +1483,100 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
     assert!(ready);
     assert_eq!(fw.semaphore_timed_wait_ticks(), None);
     assert_eq!(fw.thread_sleep_count(), 3);
+}
+
+#[test]
+fn aux_motor_snapshot_coalesces_even_when_event_queue_is_full() {
+    let io = FirmwareEffects::new_for_test();
+    let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    let (shared, _, _, mut tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    fill_aux_events(&shared);
+    let first = crate::package::state::MotorConfigSnapshot {
+        battery_cell_count: BatteryCellCount::try_new(12).ok(),
+        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.25),
+        ..Default::default()
+    };
+    let latest = crate::package::state::MotorConfigSnapshot {
+        battery_cell_count: BatteryCellCount::try_new(18).ok(),
+        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.5),
+        ..first
+    };
+    for value in [first, latest] {
+        assert!(
+            shared
+                .aux_motor_config
+                .try_publish(&mut tokens.aux_seed.aux_event_tx, value)
+        );
+    }
+    assert_eq!(shared.aux_events.len(), 8);
+    shared
+        .main_state
+        .with_mut(&mut tokens.main_seed.main_state, |state| {
+            let _ = super::drain_main_inputs(
+                &shared,
+                &mut tokens.main_seed.tx.rx,
+                &mut tokens.main_seed.test_tune_order,
+                state,
+                &io,
+                SystemInstant::default(),
+                false,
+            );
+            assert_eq!(
+                state.motor_config.battery_cell_count,
+                latest.battery_cell_count
+            );
+            assert_eq!(
+                state.motor_config.motor_torque_constant,
+                latest.motor_torque_constant
+            );
+        })
+        .unwrap();
+    assert!(shared.aux_events.is_empty());
+}
+
+#[test]
+fn aux_event_queue_retains_eight_events_in_order_across_wrap() {
+    let (queue, mut tx, mut rx) = SpscQueue::<super::AuxEvent, 8>::new_parts();
+    let event = |ticks: u16| super::AuxEvent::ImuRate {
+        rate: SampleRate::from_hertz(f32::from(ticks)),
+        at: SystemInstant::from_ticks(u32::from(ticks)),
+    };
+    for tick in 0..8 {
+        queue.push(&mut tx, event(tick)).unwrap();
+    }
+    assert!(queue.push(&mut tx, event(8)).is_err());
+    for tick in 0..5 {
+        assert_eq!(queue.pop(&mut rx), Some(event(tick)));
+    }
+    for tick in 8..13 {
+        queue.push(&mut tx, event(tick)).unwrap();
+    }
+    for tick in 5..13 {
+        assert_eq!(queue.pop(&mut rx), Some(event(tick)));
+    }
+    assert_eq!(queue.pop(&mut rx), None);
+    assert!(core::mem::size_of::<super::AuxEvent>() <= 16);
+}
+
+#[test]
+fn aux_motor_snapshot_keeps_startup_config_until_first_publication() {
+    let io = FirmwareEffects::new_for_test();
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.motor_config.battery_cell_count = BatteryCellCount::try_new(15).ok();
+    let (shared, _, _, mut tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    drain_main_inputs_only_for_test(
+        &shared,
+        &mut tokens.main_seed,
+        &io,
+        SystemInstant::default(),
+    );
+    shared
+        .main_state
+        .with_mut(&mut tokens.main_seed.main_state, |state| {
+            assert_eq!(
+                state.motor_config.battery_cell_count,
+                BatteryCellCount::try_new(15).ok()
+            );
+        })
+        .unwrap();
 }

@@ -18,7 +18,7 @@ mod spsc;
 pub use config_mailbox::{ConfigMailbox, MailboxSnapshot};
 
 pub use mutex::{LockToken, NoSlowIo, PackageMutex};
-pub use owner_cell::{OwnerCell, OwnerPerm};
+pub use owner_cell::{LatestValue, OwnerCell, OwnerPerm};
 pub use packed::{
     AtomicPacked, PackU32, load_packed_relaxed, new_packed_storage, store_packed_relaxed,
 };

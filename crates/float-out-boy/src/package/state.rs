@@ -756,6 +756,11 @@ pub struct FloatOutBoyShared {
     pub(super) alerts_history:
         vescpkg_rs::Seqlock<vescpkg_rs::FirmwareFaultHistory<20>, MainWriterTag>,
     pub(crate) bms_sample: vescpkg_rs::ConfigMailbox<vescpkg_rs::BmsSample>,
+    pub(super) aux_motor_config: vescpkg_rs::sync::LatestValue<
+        MotorConfigSnapshot,
+        super::threads::AuxEventProdTag,
+        MainConsumerTag,
+    >,
     pub(super) aux_events: vescpkg_rs::SpscQueue<
         super::threads::AuxEvent,
         8,
@@ -833,6 +838,7 @@ impl FloatOutBoyShared {
                 lcm_sync: vescpkg_rs::pin_init::zeroed(),
                 recorder_status: vescpkg_rs::pin_init::zeroed(),
             },
+            aux_motor_config: vescpkg_rs::sync::LatestValue::default(),
             startup_signal: StartupSignal::try_new(),
             led_dma: new_internal_led_dma_storage(),
             data_recorder: vescpkg_rs::PackageMutex::new(
@@ -1310,18 +1316,18 @@ impl FloatOutBoyPackageState {
             || self.has_pending_main_to_aux_command()
     }
 
+    pub(in crate::package) fn ingest_motor_config(&mut self, config: MotorConfigSnapshot) {
+        if self.config.hardware_led_mode().uses_internal_leds()
+            && (self.motor_config.motor_current_limits != config.motor_current_limits
+                || self.motor_config.battery_current_limits != config.battery_current_limits)
+        {
+            self.main_to_aux_publish = AuxPublishState::Pending;
+        }
+        self.motor_config = config;
+    }
+
     pub(in crate::package) fn ingest_aux_event(&mut self, event: super::threads::AuxEvent) {
         match event {
-            super::threads::AuxEvent::MotorConfig(config) => {
-                if self.config.hardware_led_mode().uses_internal_leds()
-                    && (self.motor_config.motor_current_limits != config.motor_current_limits
-                        || self.motor_config.battery_current_limits
-                            != config.battery_current_limits)
-                {
-                    self.main_to_aux_publish = AuxPublishState::Pending;
-                }
-                self.motor_config = config;
-            }
             super::threads::AuxEvent::ImuRate { rate, at } => {
                 self.recalibrate_imu_frequency(rate, at);
             }

@@ -4,7 +4,7 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 
-use super::AtomicFlag;
+use super::{AtomicFlag, ConsumerPerm, ProducerPerm};
 use crate::pin_init;
 
 /// Zero-sized capability token paired with an [`OwnerCell`].
@@ -16,6 +16,12 @@ use crate::pin_init;
 pub struct OwnerPerm<Tag = ()>(PhantomData<fn(Tag) -> Tag>);
 
 struct BorrowGuard<'a>(&'a AtomicFlag);
+
+impl<'a> BorrowGuard<'a> {
+    fn claim(flag: &'a AtomicFlag) -> Option<Self> {
+        flag.try_claim().then(|| Self(flag))
+    }
+}
 
 impl Drop for BorrowGuard<'_> {
     fn drop(&mut self) {
@@ -41,7 +47,7 @@ pub struct OwnerCell<T, Tag = ()> {
 // `T: Send` guarantees that transfer is sound.
 unsafe impl<T: Send, Tag> Send for OwnerCell<T, Tag> {}
 
-// SAFETY: `with_mut` is the only method taking `&self` and it requires an
+// SAFETY: All shared access goes through `try_borrow`, which requires an
 // exclusive `Acquire`/`Release` claim on `borrowed` before forming `&mut T`,
 // so at most one thread can access `T` at a time. `T: Send` guarantees moving
 // exclusive access between threads is sound.
@@ -130,12 +136,13 @@ impl<T, Tag> OwnerCell<T, Tag> {
         _perm: &mut OwnerPerm<Tag>,
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
-        if !self.borrowed.try_claim() {
-            return None;
-        }
-        let _guard = BorrowGuard(&self.borrowed);
+        self.try_borrow(f)
+    }
+
+    fn try_borrow<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let _guard = BorrowGuard::claim(&self.borrowed)?;
         // SAFETY: `try_claim` transitioned `borrowed` from `false` to `true`
-        // with `Ordering::Acquire`, excluding all other `with_mut` calls until
+        // with `Ordering::Acquire`, excluding all other borrows until
         // `_guard` drops with `Ordering::Release`. `get_mut` and `into_inner`
         // require exclusive access to `self`, so no aliasing reference exists.
         Some(f(unsafe { &mut *self.data.get() }))
@@ -151,6 +158,51 @@ impl<T, Tag> OwnerCell<T, Tag> {
     #[must_use]
     pub fn into_inner(self) -> T {
         self.data.into_inner()
+    }
+}
+
+/// A single pending sample shared by an existing producer and consumer.
+/// Publishing replaces any unread sample. Neither endpoint waits for the other.
+pub struct LatestValue<T, P, C> {
+    pending: AtomicFlag,
+    slot: OwnerCell<T, (P, C)>,
+}
+
+impl<T: Default, P, C> Default for LatestValue<T, P, C> {
+    fn default() -> Self {
+        Self {
+            pending: AtomicFlag::new(false),
+            slot: OwnerCell::new_pair(T::default()).0,
+        }
+    }
+}
+
+impl<T: Copy, P, C> LatestValue<T, P, C> {
+    /// Return false on contention, leaving the prior sample intact.
+    #[must_use]
+    pub fn try_publish(&self, _tx: &mut ProducerPerm<P>, value: T) -> bool {
+        self.slot
+            .try_borrow(|slot| {
+                *slot = value;
+                self.pending.set();
+            })
+            .is_some()
+    }
+
+    /// Check for an unread sample without taking the slot.
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_set()
+    }
+
+    /// Consume the latest pending value in place. A busy slot stays pending.
+    pub fn consume(&self, _rx: &mut ConsumerPerm<C>, f: impl FnOnce(&T)) {
+        let _ = self.slot.try_borrow(|slot| {
+            if self.has_pending() {
+                self.pending.clear();
+                f(slot);
+            }
+        });
     }
 }
 
@@ -226,6 +278,34 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn latest_value_excludes_overlapping_access_and_consumes_once() {
+        let slot = super::LatestValue::<u32, (), ()>::default();
+        let (_, mut tx, mut rx) = crate::sync::SpscQueue::<(), 1>::new_parts();
+        assert!(!slot.has_pending());
+        slot.consume(&mut rx, |_| panic!("no publication yet"));
+        assert!(slot.try_publish(&mut tx, 7));
+        assert!(slot.try_publish(&mut tx, 9));
+        slot.slot
+            .try_borrow(|_| {
+                slot.consume(&mut rx, |_| panic!("producer still holds the slot"));
+                assert!(!slot.try_publish(&mut tx, 11));
+            })
+            .unwrap();
+        assert!(slot.has_pending());
+        let mut received = None;
+        slot.consume(&mut rx, |value| {
+            assert!(!slot.try_publish(&mut tx, 13));
+            received = Some(*value);
+        });
+        assert_eq!(received, Some(9));
+        assert!(!slot.has_pending());
+        slot.consume(&mut rx, |_| panic!("already consumed"));
+        assert!(slot.try_publish(&mut tx, 15));
+        slot.consume(&mut rx, |value| received = Some(*value));
+        assert_eq!(received, Some(15));
     }
 
     #[test]

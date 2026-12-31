@@ -8,7 +8,7 @@ use super::callbacks::{MainCommand, TuneCommand};
 use super::state::{
     AuxWorkerSeed, ControllerInputSnapshot, ControllerInputSource, FloatOutBoyHapticAudioCommand,
     FloatOutBoyPackageState, FloatOutBoyStartTokens, MainConsumerTag, MainWorkerSeed,
-    MotorConfigSnapshot, snapshot_motor_config, snapshot_motor_runtime,
+    snapshot_motor_config, snapshot_motor_runtime,
 };
 use super::state::{ConfigPersistenceOutcome, InternalLedStepOutcome, RestoreKind};
 use crate::beeper::FloatOutBoyBeeperLevel;
@@ -30,7 +30,6 @@ pub(in crate::package) struct AuxEventProdTag;
 /// Discrete event pushed from `FloatOutBoyAuxWorker` to `FloatOutBoyMainWorker`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) enum AuxEvent {
-    MotorConfig(MotorConfigSnapshot),
     ImuRate { rate: SampleRate, at: SystemInstant },
     LedHardware(InternalLedStepOutcome),
 }
@@ -148,6 +147,9 @@ fn drain_aux_events_queue(
     main_rx: &mut ConsumerPerm<MainConsumerTag>,
     state: &mut FloatOutBoyPackageState,
 ) {
+    shared
+        .aux_motor_config
+        .consume(main_rx, |config| state.ingest_motor_config(*config));
     for _ in 0..shared.aux_events.capacity() {
         let Some(event) = shared.aux_events.pop(main_rx) else {
             break;
@@ -259,7 +261,7 @@ pub(in crate::package) fn drain_main_inputs(
 ) -> bool {
     drain_pending_config_mailbox(shared, state, now);
     drain_bms_sample_mailbox(shared, state);
-    if !shared.aux_events.is_empty() {
+    if shared.aux_motor_config.has_pending() || !shared.aux_events.is_empty() {
         drain_aux_events_queue(shared, main_rx, state);
     }
     drain_main_cmd_queue(
@@ -880,7 +882,11 @@ impl FloatOutBoyAuxWorker {
     fn housekeeping(&mut self, shared: &FloatOutBoyShared, firmware: Firmware, now: SystemInstant) {
         if aux_motor_config_refresh_due(self.last_motor_config_refresh, now) {
             let config = snapshot_motor_config(firmware.telemetry(), firmware.settings());
-            if self.push_event(shared, AuxEvent::MotorConfig(config)) {
+            // Leave the refresh due if Main is taking the previous value.
+            if shared
+                .aux_motor_config
+                .try_publish(&mut self.seed.aux_event_tx, config)
+            {
                 self.last_motor_config_refresh = now;
             }
         }

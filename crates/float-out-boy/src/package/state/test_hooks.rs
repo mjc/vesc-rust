@@ -94,6 +94,7 @@ impl FloatOutBoyShared {
             pending_config: super::super::custom_config::PendingConfigMailbox::new_for_test(),
             alerts_history,
             bms_sample: vescpkg_rs::ConfigMailbox::new(BmsSample::default()),
+            aux_motor_config: vescpkg_rs::sync::LatestValue::default(),
             aux_events,
             main_to_aux,
             pending_tune: vescpkg_rs::ConfigMailbox::new(vescpkg_rs::PackedWords::ZERO),
