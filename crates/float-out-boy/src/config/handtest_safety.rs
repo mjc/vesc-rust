@@ -52,7 +52,7 @@ impl FloatOutBoyConfigEditor<'_> {
         // C map: HANDTEST temporarily clears these tune fields at
         // `third_party/float-out-boy/src/main.c:1431-1444`; the serialized offsets
         // follow `third_party/float-out-boy/src/conf/settings.xml:3943-3981`.
-        for (field, raw) in HANDTEST_RAW_OVERRIDES {
+        for &(field, raw) in &HANDTEST_RAW_OVERRIDES {
             let _ = self.set_raw_i16(field, raw);
         }
     }
@@ -63,7 +63,7 @@ impl FloatOutBoyConfig {
         // C map: HANDTEST temporarily clears these tune fields at
         // `third_party/float-out-boy/src/main.c:1431-1444`; the serialized offsets
         // follow `third_party/float-out-boy/src/conf/settings.xml:3943-3981`.
-        for (index, value) in HANDTEST_NATIVE_OVERRIDES {
+        for &(index, value) in &HANDTEST_NATIVE_OVERRIDES {
             self.set_float(index, value);
         }
     }

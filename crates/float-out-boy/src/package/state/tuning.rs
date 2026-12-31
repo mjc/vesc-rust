@@ -304,7 +304,7 @@ fn edit_runtime_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) {
             config.apply_scaled(payload, &ATR_SPEED_OVERRIDE_SPECS);
         }
         if let Some(smoothing) = payload.get(19..26) {
-            for (&raw, field) in smoothing.iter().zip(SMOOTHING_FIELDS) {
+            for (&raw, &field) in smoothing.iter().zip(&SMOOTHING_FIELDS) {
                 config.set_scaled(field, raw.max(1), 10, 0);
             }
         }
@@ -317,8 +317,8 @@ fn edit_full_res_runtime_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) {
     else {
         return;
     };
-    for (rule, &raw) in FULL_RES_RUNTIME_RULES
-        .into_iter()
+    for (&rule, &raw) in FULL_RES_RUNTIME_RULES
+        .iter()
         .zip(full_res.as_chunks::<2>().0)
     {
         rule.apply(config, raw);
@@ -342,7 +342,7 @@ fn edit_other_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) -> bool {
     let Some((&core, optional_input)) = payload.split_first_chunk::<12>() else {
         return false;
     };
-    for (field, mask) in OTHER_FLAG_FIELDS {
+    for &(field, mask) in &OTHER_FLAG_FIELDS {
         config.set_slot_u8(field, u8::from(core[0] & mask != 0));
     }
     config.apply_scaled(&core, &OTHER_SPECS);
