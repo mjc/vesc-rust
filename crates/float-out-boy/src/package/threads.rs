@@ -197,12 +197,13 @@ fn drain_main_cmd_queue(
     // Snapshot the command count first so a racing Save cannot overtake its tune.
     // At most 16 edits can be outstanding, so the wrapping byte is unambiguous.
     let count = shared.main_cmd_queue.len();
-    let mut pending = shared.pending_tune.read_unapplied();
+    let mut scratch = core::mem::MaybeUninit::uninit();
+    let mut pending = shared.pending_tune.read_unapplied_into(&mut scratch);
     for index in 0..=count {
-        if let Some((seq, words)) = &pending
+        if let Some((seq, words)) = pending
             && words.with_bytes_le(|bytes| apply_pending_tune(state, bytes, *tune_order, now))
         {
-            shared.pending_tune.mark_applied(*seq);
+            shared.pending_tune.mark_applied(seq);
             pending = None;
         }
         if index == count {

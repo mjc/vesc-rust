@@ -1,6 +1,7 @@
 //! Allocation-free single-slot configuration mailbox backed by a shared-writer
 //! [`Seqlock`] and an applied sequence counter.
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::seqlock::{Seqlock, SeqlockField, SharedWriter, ZeroableSeqlockStorage};
@@ -87,6 +88,20 @@ impl<T: SeqlockField> ConfigMailbox<T> {
         self.staged.read_if_seq_ne(applied)
     }
 
+    /// Read a pending snapshot directly into caller-owned scratch space.
+    ///
+    /// The returned reference borrows only the scratch, so staging a newer
+    /// value cannot change the snapshot. Returns `None` when no update is
+    /// pending or all attempts contended. Scratch contents are then unspecified.
+    #[inline]
+    #[must_use]
+    pub fn read_unapplied_into<'a>(&self, scratch: &'a mut MaybeUninit<T>) -> Option<(u32, &'a T)> {
+        let applied = self.applied_seq.load(Ordering::Acquire);
+        self.staged
+            .read_snapshot(applied, scratch)
+            .map(|(seq, value)| (seq, &*value))
+    }
+
     /// Inspect the currently unapplied `(seq, &payload)` by reference without
     /// returning a copy of `T` to the caller's stack.
     ///
@@ -94,14 +109,15 @@ impl<T: SeqlockField> ConfigMailbox<T> {
     /// attempts contended.
     #[must_use]
     pub fn with_unapplied<R>(&self, f: impl FnOnce(u32, &T) -> R) -> Option<R> {
-        let applied = self.applied_seq.load(Ordering::Acquire);
-        self.staged.read_with_if_seq_ne(applied, f)
+        let mut scratch = MaybeUninit::uninit();
+        let (seq, value) = self.read_unapplied_into(&mut scratch)?;
+        Some(f(seq, value))
     }
 
     /// Record `seq` as applied (`Ordering::Release`).
     ///
     /// Call only from the single consumer with a sequence number previously
-    /// returned by [`Self::read_unapplied`] or [`Self::with_unapplied`].
+    /// returned by [`Self::read_unapplied`], [`Self::read_unapplied_into`] or [`Self::with_unapplied`].
     pub fn mark_applied(&self, seq: u32) {
         self.applied_seq.store(seq, Ordering::Release);
     }
@@ -154,6 +170,26 @@ mod tests {
             mailbox.with_unapplied(|s, &val| (s, val)),
             Some((seq, [7, 9]))
         );
+    }
+
+    #[test]
+    fn borrowed_snapshot_survives_replacement_and_only_retires_its_own_sequence() {
+        let mailbox = ConfigMailbox::new([0_u32; 24]);
+        let mut scratch = core::mem::MaybeUninit::uninit();
+        assert!(mailbox.read_unapplied_into(&mut scratch).is_none());
+
+        let first = mailbox.stage([1; 24]);
+        let (seq, snapshot) = mailbox.read_unapplied_into(&mut scratch).unwrap();
+        let next = mailbox.stage([2; 24]);
+        assert_eq!(seq, first);
+        assert_eq!(*snapshot, [1; 24]);
+        mailbox.mark_applied(seq);
+        assert_eq!(
+            mailbox.read_unapplied_into(&mut scratch),
+            Some((next, &[2; 24]))
+        );
+        mailbox.mark_applied(next);
+        assert!(mailbox.read_unapplied_into(&mut scratch).is_none());
     }
 
     #[test]

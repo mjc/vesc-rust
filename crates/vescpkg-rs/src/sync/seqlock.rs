@@ -629,7 +629,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     }
 
     #[inline]
-    fn read_snapshot<'a>(
+    pub(super) fn read_snapshot<'a>(
         &self,
         known_seq: u32,
         out: &'a mut MaybeUninit<T>,
