@@ -18,7 +18,9 @@ fn firmware_602_zero_imu_rate_uses_refloat_settling_seed() {
 #[test]
 fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() {
     use crate::package::test_support::FloatOutBoyPackageTestExt;
-    use crate::package::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
+    use crate::package::threads::{
+        aux_worker::FloatOutBoyAuxWorker, main_worker::FloatOutBoyMainWorker,
+    };
     use vescpkg_rs::FirmwareFloatSetting::ImuSampleRate;
     use vescpkg_rs::test_support::FirmwareTest;
 

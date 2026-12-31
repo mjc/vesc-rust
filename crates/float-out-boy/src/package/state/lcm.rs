@@ -20,8 +20,8 @@ use refloat_protocol::{
 };
 use vesc_protocol::buffer::saturating_round_f32_to_i16;
 
-const LCM_EXTERNAL_LEDS_FLAG: u8 = 1 << 0; // overall bit 24
-const LCM_LIGHTS_OFF_LIFTED_FLAG: u8 = 1 << 1; // overall bit 25
+pub(in crate::package) const LCM_EXTERNAL_LEDS_FLAG: u8 = 1 << 0; // overall bit 24
+pub(in crate::package) const LCM_LIGHTS_OFF_LIFTED_FLAG: u8 = 1 << 1; // overall bit 25
 const LCM_PENDING: u8 = 1 << 2;
 
 /// A configured brightness update. Main replaces this whole word on refresh.
@@ -39,7 +39,7 @@ pub(in crate::package) struct LcmSyncSnapshot {
 impl LcmSyncSnapshot {
     #[inline]
     #[must_use]
-    pub(in crate::package) const fn pack(self) -> u32 {
+    pub(in crate::package) const fn flags(self) -> u8 {
         let mut flags = if self.pending { LCM_PENDING } else { 0 };
         if self.external_leds_enabled {
             flags |= LCM_EXTERNAL_LEDS_FLAG;
@@ -47,11 +47,15 @@ impl LcmSyncSnapshot {
         if self.lights_off_when_lifted {
             flags |= LCM_LIGHTS_OFF_LIFTED_FLAG;
         }
+        flags
+    }
+
+    pub(in crate::package) const fn pack(self) -> u32 {
         u32::from_le_bytes([
             self.riding_brightness,
             self.idle_brightness,
             self.status_brightness,
-            flags,
+            self.flags(),
         ])
     }
 

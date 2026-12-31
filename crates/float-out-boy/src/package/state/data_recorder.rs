@@ -4,8 +4,10 @@ use crate::protocol::{
     FloatOutBoyAppDataCommand, FloatOutBoyDataRecorderFlags, FloatOutBoyRunState,
     FloatOutBoyWheelSlipState, counted_item_ids_len, write_counted_item_ids,
 };
+use vescpkg_rs::data_recorder::{DataRecorderRequest, RequestError};
 use vescpkg_rs::{
-    Angle, DataRecorder, LockToken, MotorCurrent, RecordingWindow, SampleRate, VescSeconds,
+    Angle, DataRecorder, DataRecorderProtocol, LockToken, MotorCurrent, RecordingWindow,
+    SampleRate, VescSeconds,
 };
 
 /// Zero-sized capability tag for the IMU -> Recorder SPSC producer.
@@ -51,6 +53,7 @@ const RECORDED_VALUE_COUNT: usize = FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS.len();
 const _: () = assert!(RECORDED_VALUE_COUNT == 14);
 const SAMPLE_SIZE: usize = 4 + 1 + 2 * RECORDED_VALUE_COUNT;
 const HEADER_RESPONSE_LEN: usize = 6 + counted_item_ids_len(&FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS);
+#[cfg(test)]
 pub(in crate::package) const DATA_RESPONSE_HEADER_LEN: usize = 6;
 const DEFAULT_SAMPLE_RATE_HZ: u16 = 620;
 const DEFAULT_SAMPLE_RATE: core::num::NonZeroU16 =
@@ -78,25 +81,29 @@ pub(super) struct DataRecorderDomain {
     pub(super) rx: vescpkg_rs::ConsumerPerm<RecorderConsTag>,
 }
 
+/// A live recorder whose storage was installed before callbacks and workers started.
+struct AvailableRecorder<'a>(&'a FloatOutBoyShared);
+
 fn log_recorder_rejection(
     effects: &vescpkg_rs::FirmwareEffects,
-    unsupported: bool,
-    payload: &[u8],
+    error: Option<RequestError>,
+    len: usize,
 ) {
-    let mut log = vescpkg_rs::FirmwareLog::<64>::new();
-    match (unsupported, payload) {
-        (true, _) => log.write_bytes(b"Data Record not supported."),
-        (_, [] | [_]) => log.write_bytes(b"Data Record request missing data."),
-        (_, [1, 1..=u8::MAX]) => {
-            log.write_bytes(b"Data Record request missing value, length: 2");
+    let message = match error {
+        None => c"Data Record not supported.",
+        Some(RequestError::MissingData) => c"Data Record request missing data.",
+        Some(RequestError::MissingValue) => c"Data Record request missing value, length: 2",
+        Some(RequestError::MissingOffset) => {
+            let _ = vescpkg_rs::FirmwareLog::<64>::send_decimal(
+                effects,
+                c"Data Record request missing offset, length: ",
+                u32::try_from(len).unwrap_or(u32::MAX),
+            );
+            return;
         }
-        (_, [2, 2, ..]) if payload.len() < 6 => {
-            log.write_bytes(b"Data Record request missing offset, length: ");
-            log.write_u32(u32::try_from(payload.len()).unwrap_or(u32::MAX));
-        }
-        _ => return,
-    }
-    let _ = log.flush(effects);
+        Some(RequestError::Unknown) => return,
+    };
+    let _ = effects.log_cstr(message);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +117,19 @@ pub(in crate::package) enum RecorderStatus {
     Unavailable,
     Idle,
     Recording,
+}
+
+impl RecorderStatus {
+    fn available(recorder: &FloatOutBoyDataRecorder) -> Self {
+        if recorder
+            .flags()
+            .contains(vescpkg_rs::DataRecorderFlags::RECORDING)
+        {
+            Self::Recording
+        } else {
+            Self::Idle
+        }
+    }
 }
 
 impl vescpkg_rs::PackU32 for RecorderStatus {
@@ -137,7 +157,7 @@ pub(in crate::package) enum DataRecorderTrigger {
 }
 
 pub(super) fn encode_sample(
-    ride: &super::packet_response::RideTelemetrySnapshot,
+    ride: &super::RideTelemetrySnapshot,
     frame: &RecorderSampleFrame,
     sample: &mut [u8; SAMPLE_SIZE],
 ) {
@@ -189,25 +209,27 @@ pub(super) fn default_data_recorder_domain(
 }
 
 impl FloatOutBoyShared {
+    fn available_recorder(&self) -> Option<AvailableRecorder<'_>> {
+        match self.recorder_status.load() {
+            RecorderStatus::Unavailable => None,
+            RecorderStatus::Idle | RecorderStatus::Recording => Some(AvailableRecorder(self)),
+        }
+    }
+
     #[inline]
     pub(super) fn sync_recorder_flags(&self, recorder: &FloatOutBoyDataRecorder) {
-        let status = if !recorder.has_capability() {
-            RecorderStatus::Unavailable
-        } else if recorder
-            .flags()
-            .contains(vescpkg_rs::DataRecorderFlags::RECORDING)
-        {
-            RecorderStatus::Recording
+        let status = if recorder.has_capability() {
+            RecorderStatus::available(recorder)
         } else {
-            RecorderStatus::Idle
+            RecorderStatus::Unavailable
         };
         self.recorder_status.store(status);
     }
 
     fn read_ride_for_pending_recorder_frames<'a>(
         &self,
-        slot: &'a mut core::mem::MaybeUninit<super::packet_response::RideTelemetrySnapshot>,
-    ) -> Option<&'a super::packet_response::RideTelemetrySnapshot> {
+        slot: &'a mut core::mem::MaybeUninit<super::RideTelemetrySnapshot>,
+    ) -> Option<&'a super::RideTelemetrySnapshot> {
         if self.recorder_queue.is_empty() {
             return None;
         }
@@ -217,7 +239,7 @@ impl FloatOutBoyShared {
     fn drain_recorder_queue_locked(
         &self,
         domain: &mut DataRecorderDomain,
-        ride: &super::packet_response::RideTelemetrySnapshot,
+        ride: &super::RideTelemetrySnapshot,
     ) {
         for _ in 0..self.recorder_queue.capacity() {
             let Some(frame) = self.recorder_queue.pop(&mut domain.rx) else {
@@ -227,13 +249,13 @@ impl FloatOutBoyShared {
                 encode_sample(ride, &frame, sample);
             });
         }
-        self.sync_recorder_flags(&domain.recorder);
     }
 
-    /// Try to drain up to one full queue of lock-free IMU frames without blocking.
+    /// Try to drain up to one full queue of lock-free IMU frames.
     ///
-    /// Returns immediately if `recorder_queue` is empty, `ride_telemetry` is
-    /// unavailable, or `data_recorder` is currently locked by another thread.
+    /// Returns if `recorder_queue` is empty or `ride_telemetry` is unavailable.
+    /// A contended recorder lock is usually skipped, but on ARM a race while
+    /// acquiring the underlying OS mutex can still block.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn try_drain_recorder_queue(&self, token: &mut impl LockToken) {
         let mut ride = core::mem::MaybeUninit::uninit();
@@ -321,114 +343,51 @@ impl FloatOutBoyShared {
         response: &mut [u8],
         io: &mut vescpkg_rs::FirmwareEffects,
     ) -> Option<usize> {
-        let mut pending_ride = core::mem::MaybeUninit::uninit();
-        let pending_ride = self.read_ride_for_pending_recorder_frames(&mut pending_ride);
-        let (unsupported, written) = self.data_recorder.with_lock(io, |domain| {
-            if let Some(ride) = pending_ride {
-                self.drain_recorder_queue_locked(domain, ride);
-            }
-            let recorder = &mut domain.recorder;
-            if !recorder.has_capability() {
-                self.sync_recorder_flags(recorder);
-                return (true, None);
-            }
-            let reply = recorder.handle_request(payload);
-            let written = write_data_recorder_reply(recorder, reply, response);
-            self.sync_recorder_flags(recorder);
-            (false, written)
+        // Production storage is installed once at startup, before any callbacks or
+        // workers can run. Status may change between idle and recording afterward,
+        // but recorder availability cannot change at this boundary.
+        let result = self.available_recorder().ok_or(None).and_then(|recorder| {
+            DataRecorderRequest::try_from(payload)
+                .map(|request| (recorder, request))
+                .map_err(Some)
         });
-        if written.is_none() {
-            log_recorder_rejection(io, unsupported, payload);
+        match result {
+            Ok((recorder, request)) => recorder.reply(request, response, io),
+            Err(error) => {
+                log_recorder_rejection(io, error, payload.len());
+                None
+            }
         }
-        written
     }
 }
 
-fn write_data_recorder_reply(
-    recorder: &FloatOutBoyDataRecorder,
-    reply: vescpkg_rs::DataRecorderReply,
-    response: &mut [u8],
-) -> Option<usize> {
-    #[cfg(test)]
-    let reported_capacity = Some(TEST_SAMPLE_CAPACITY);
-    #[cfg(not(test))]
-    let reported_capacity = None;
-    match reply {
-        vescpkg_rs::DataRecorderReply::None => None,
-        vescpkg_rs::DataRecorderReply::Status => {
-            let duration = reported_capacity
-                .map_or_else(
-                    || recorder.records().recording_duration_centiseconds(),
-                    |capacity| {
-                        recorder
-                            .records()
-                            .recording_duration_centiseconds_at_capacity(capacity)
-                    },
-                )
-                .to_be_bytes();
-            let [
-                package,
-                command,
-                capability,
-                flags,
-                decimation,
-                duration_high,
-                duration_low,
-            ] = response.get_mut(..7)?
-            else {
-                return None;
-            };
-            *package = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
-            *command = FloatOutBoyAppDataCommand::DataRecord.id();
-            *capability = u8::from(recorder.has_capability());
-            *flags = recorder.flags().bits();
-            *decimation = recorder.records().decimation().get();
-            *duration_high = duration[0];
-            *duration_low = duration[1];
-            Some(7)
-        }
-        vescpkg_rs::DataRecorderReply::Header => {
-            let count = u32::try_from(recorder.records().len())
-                .unwrap_or(u32::MAX)
-                .to_be_bytes();
-            let header = response.get_mut(..HEADER_RESPONSE_LEN)?;
-            header
-                .get_mut(..2)?
-                .copy_from_slice(&DATA_RECORD_HEADER_BYTES[..2]);
-            header.get_mut(2..6)?.copy_from_slice(&count);
-            header
-                .get_mut(6..)?
-                .copy_from_slice(&DATA_RECORD_HEADER_BYTES[6..]);
-            Some(HEADER_RESPONSE_LEN)
-        }
-        vescpkg_rs::DataRecorderReply::Data(offset) => {
-            if recorder.records().is_empty() {
-                return None;
+impl AvailableRecorder<'_> {
+    fn reply(
+        self,
+        request: DataRecorderRequest,
+        response: &mut [u8],
+        io: &mut vescpkg_rs::FirmwareEffects,
+    ) -> Option<usize> {
+        let shared = self.0;
+        let mut pending_ride = core::mem::MaybeUninit::uninit();
+        let pending_ride = shared.read_ride_for_pending_recorder_frames(&mut pending_ride);
+        shared.data_recorder.with_lock(io, |domain| {
+            if let Some(ride) = pending_ride {
+                shared.drain_recorder_queue_locked(domain, ride);
             }
-            let (header, data_buffer) = response.split_at_mut_checked(DATA_RESPONSE_HEADER_LEN)?;
-            let mut sample_len = 0_usize;
-            let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
-            for target in data_buffer.as_chunks_mut::<SAMPLE_SIZE>().0 {
-                if !recorder.records().read_into(index, target) {
-                    break;
-                }
-                sample_len = sample_len.saturating_add(SAMPLE_SIZE);
-                index = index.saturating_add(1);
-            }
-            let offset_bytes = offset.to_be_bytes();
-            let prefix = [
-                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-                FloatOutBoyAppDataCommand::DataRecordData.id(),
-                offset_bytes[0],
-                offset_bytes[1],
-                offset_bytes[2],
-                offset_bytes[3],
-            ];
-            for (slot, &byte) in header.iter_mut().zip(&prefix) {
-                *slot = byte;
-            }
-            Some(DATA_RESPONSE_HEADER_LEN.saturating_add(sample_len))
-        }
+            let recorder = &mut domain.recorder;
+            let reply = recorder.apply_request(request);
+            #[cfg(test)]
+            let reported_capacity = Some(TEST_SAMPLE_CAPACITY);
+            #[cfg(not(test))]
+            let reported_capacity = None;
+            let written =
+                recorder.write_reply(reply, &DATA_RECORD_PROTOCOL, reported_capacity, response);
+            shared
+                .recorder_status
+                .store(RecorderStatus::available(recorder));
+            written
+        })
     }
 }
 
@@ -441,6 +400,14 @@ const fn build_data_record_header() -> [u8; HEADER_RESPONSE_LEN] {
 }
 
 const DATA_RECORD_HEADER_BYTES: [u8; HEADER_RESPONSE_LEN] = build_data_record_header();
+const DATA_RECORD_PROTOCOL: DataRecorderProtocol<HEADER_RESPONSE_LEN, 0> =
+    DataRecorderProtocol::new(
+        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+        FloatOutBoyAppDataCommand::DataRecord.id(),
+        FloatOutBoyAppDataCommand::DataRecordHeader.id(),
+        FloatOutBoyAppDataCommand::DataRecordData.id(),
+        DATA_RECORD_HEADER_BYTES,
+    );
 
 #[cfg(test)]
 mod recorder_status_tests {

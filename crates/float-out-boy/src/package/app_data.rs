@@ -1,10 +1,12 @@
-//! Float Out Boy package callback and loader-state plumbing.
+//! App data command parsing, synchronous replies, and handoff to Main.
 //!
 //! C map: package init stores loader ARG/stop handlers and registers app-data
 //! callbacks at `third_party/float-out-boy/src/main.c:2419-2461`.
 
+mod replies;
+
 use super::FloatOutBoyShared;
-use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot, packet_response};
+use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot};
 use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, PackedWords};
@@ -98,26 +100,16 @@ impl MainCommand {
 struct LcmSyncFlags(u8);
 
 impl LcmSyncFlags {
-    const EXTERNAL_LEDS_ENABLED: u8 = 1 << 0;
-    const LIGHTS_OFF_WHEN_LIFTED: u8 = 1 << 1;
-
     fn from_snapshot(sync: LcmSyncSnapshot) -> Self {
-        let mut bits = 0;
-        if sync.external_leds_enabled {
-            bits |= Self::EXTERNAL_LEDS_ENABLED;
-        }
-        if sync.lights_off_when_lifted {
-            bits |= Self::LIGHTS_OFF_WHEN_LIFTED;
-        }
-        Self(bits)
+        Self(sync.flags())
     }
 
     const fn external_leds_enabled(self) -> bool {
-        self.0 & Self::EXTERNAL_LEDS_ENABLED != 0
+        self.0 & lcm::LCM_EXTERNAL_LEDS_FLAG != 0
     }
 
     const fn lights_off_when_lifted(self) -> bool {
-        self.0 & Self::LIGHTS_OFF_WHEN_LIFTED != 0
+        self.0 & lcm::LCM_LIGHTS_OFF_LIFTED_FLAG != 0
     }
 }
 
@@ -197,7 +189,8 @@ impl FloatOutBoyAppData {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatOutBoyCommandHeaderError {
-    Truncated(usize),
+    Empty,
+    MissingCommand,
     InvalidPackageId(u8),
     InvalidLength(usize),
 }
@@ -207,47 +200,45 @@ fn float_out_boy_command(
 ) -> Result<Option<(FloatOutBoyAppDataCommand, &[u8])>, FloatOutBoyCommandHeaderError> {
     use FloatOutBoyAppDataCommand as Command;
 
-    let [package_id, command, payload @ ..] = bytes else {
-        return Err(FloatOutBoyCommandHeaderError::Truncated(bytes.len()));
-    };
-    if *package_id != FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID {
-        return Err(FloatOutBoyCommandHeaderError::InvalidPackageId(*package_id));
+    use FloatOutBoyCommandHeaderError as Error;
+    match bytes {
+        [] => Err(Error::Empty),
+        [_] => Err(Error::MissingCommand),
+        [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, command, payload @ ..] => {
+            Ok(Command::try_from(*command)
+                .ok()
+                .map(|command| (command, payload)))
+        }
+        [id, ..] => Err(Error::InvalidPackageId(*id)),
     }
-    let Ok(command) = Command::try_from(*command) else {
-        return Ok(None);
-    };
-    Ok(Some((command, payload)))
 }
 
 fn log_float_out_boy_command_header_error(
     effects: &vescpkg_rs::FirmwareEffects,
     error: FloatOutBoyCommandHeaderError,
 ) {
-    let mut log = vescpkg_rs::FirmwareLog::<64>::new();
-    match error {
-        FloatOutBoyCommandHeaderError::Truncated(len) => {
-            log.write_bytes(b"Received command data too short: ");
-            log.write_bytes(if len == 0 { b"0 bytes." } else { b"1 byte." });
+    let _ = match error {
+        FloatOutBoyCommandHeaderError::Empty => {
+            effects.log_cstr(c"Received command data too short: 0 bytes.")
+        }
+        FloatOutBoyCommandHeaderError::MissingCommand => {
+            effects.log_cstr(c"Received command data too short: 1 byte.")
         }
         FloatOutBoyCommandHeaderError::InvalidLength(len) => {
-            log.write_bytes(b"Command data length incorrect: ");
-            log.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
+            vescpkg_rs::FirmwareLog::<64>::send_decimal(
+                effects,
+                c"Command data length incorrect: ",
+                u32::try_from(len).unwrap_or(u32::MAX),
+            )
         }
         FloatOutBoyCommandHeaderError::InvalidPackageId(package_id) => {
-            log.write_bytes(b"Invalid Package ID: ");
-            log.write_u32(u32::from(package_id));
+            vescpkg_rs::FirmwareLog::<64>::send_decimal(
+                effects,
+                c"Invalid Package ID: ",
+                u32::from(package_id),
+            )
         }
-    }
-    let _ = log.flush(effects);
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum TuneCommand<'a> {
-    Defaults,
-    Runtime(&'a [u8]),
-    Tilt(&'a TiltTune),
-    Other(&'a OtherTune),
-    Booster([u8; 4]),
+    };
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -286,12 +277,8 @@ fn handle_lcm_poll_packet(
     };
     if data.ride_state().run_state() != crate::protocol::FloatOutBoyRunState::Running
         && sync.lights_off_when_lifted()
-        && let Some(imu) = shared
-            .imu_to_main
-            .read_into_uninit(&mut core::mem::MaybeUninit::uninit())
-        && imu.sample_seq != 0
     {
-        *data = data.with_pitch(imu.pitch);
+        shared.with_imu_sample(|sample| *data = data.with_pitch(sample.frame().pitch));
     }
     app_data.lcm.encode_poll_reply(
         sync.external_leds_enabled(),
@@ -469,23 +456,18 @@ where
             payload.first() != Some(&1) || enqueue(MainCommand::AlertsClearFatal)
         }
         Command::PrintInfo | Command::Experiment => true,
-        Command::RealtimeDataInternalIds => packet_response::realtime_ids(reply),
-        Command::Info => packet_response::info(shared, ctx.fw, reply, payload),
-        Command::GetRtData => packet_response::legacy_realtime(shared, reply),
+        Command::RealtimeDataInternalIds => replies::realtime_ids(reply),
+        Command::Info => replies::info(shared, ctx.fw, reply, payload),
+        Command::GetRtData => replies::legacy_realtime(shared, reply),
         Command::RealtimeDataInternal => {
-            packet_response::realtime_data(shared, *ctx.telemetry, reply, ctx.now)
+            replies::realtime_data(shared, *ctx.telemetry, reply, ctx.now)
         }
-        Command::RealtimeData => packet_response::realtime_selected(
-            shared,
-            ctx.fw,
-            *ctx.telemetry,
-            reply,
-            payload,
-            ctx.now,
-        ),
+        Command::RealtimeData => {
+            replies::realtime_selected(shared, ctx.fw, *ctx.telemetry, reply, payload, ctx.now)
+        }
         Command::GetAllData => crate::protocol::parse_all_data_mode(payload)
             .map_or_else(invalid_length, |mode| {
-                packet_response::all_data(shared, *ctx.telemetry, reply, mode)
+                replies::all_data(shared, *ctx.telemetry, reply, mode)
             }),
         Command::AlertsList => handle_alerts_list_packet(shared, *ctx.telemetry, reply, payload),
         Command::LcmPoll => {

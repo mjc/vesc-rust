@@ -392,7 +392,7 @@ fn publish_outputs_skips_rejected_samples() {
     };
     imu.telemetry_buf = rejected;
     let after_reject = shared.imu_to_main.try_read().unwrap();
-    assert_eq!(after_reject.sample_seq, 0);
+    assert!(after_reject.published().is_none());
     assert!(!after_reject.parking_brake_active);
 
     imu.publish_outputs(&shared, SystemInstant::from_ticks(11));
@@ -421,7 +421,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
         last_sample_ticks: SystemInstant::from_ticks(5),
         ..ImuToMainTelemetry::default()
     };
-    state.ingest_imu_telemetry(frame);
+    state.ingest_imu_telemetry(frame.published().unwrap());
     assert_f32_eq!(
         state
             .all_data_payloads()
@@ -452,7 +452,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     // A stale IMU telemetry snapshot from epoch 0 must NOT restore 12.5 A.
     frame.sample_seq = 2;
     frame.applied_balance_reset_epoch = 0;
-    state.ingest_imu_telemetry(frame);
+    state.ingest_imu_telemetry(frame.published().unwrap());
     assert_f32_eq!(
         state
             .all_data_payloads()
@@ -466,7 +466,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     frame.sample_seq = 3;
     frame.applied_balance_reset_epoch = new_epoch;
     frame.balance_current = MotorCurrent::new(Current::from_amps(2.5));
-    state.ingest_imu_telemetry(frame);
+    state.ingest_imu_telemetry(frame.published().unwrap());
     assert_f32_eq!(
         state
             .all_data_payloads()

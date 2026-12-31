@@ -1,5 +1,5 @@
 use super::{
-    FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET,
+    FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET, TuneCommand,
     edit_booster_tune, edit_full_res_runtime_tune,
 };
 use crate::config::FloatOutBoyConfig;
@@ -88,7 +88,6 @@ fn full_res_runtime_tune_ignores_incomplete_override_block() {
 
 #[test]
 fn tune_commands_are_rejected_in_flywheel_and_handtest_modes() {
-    use crate::package::callbacks::TuneCommand;
     use crate::package::test_support::board;
     use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
     use vescpkg_rs::SystemInstant;
@@ -122,8 +121,6 @@ fn booster_tune_command_updates_config_and_side_effects() {
     use crate::package::test_support::board;
     use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 
-    use crate::package::callbacks::TuneCommand;
-
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::INITIAL;
     assert!(state.apply_tune_config(
@@ -138,7 +135,6 @@ fn booster_tune_command_updates_config_and_side_effects() {
 #[test]
 fn tune_defaults_is_rejected_while_running() {
     use crate::config::FloatOutBoyBalanceConfig;
-    use crate::package::callbacks::TuneCommand;
     use crate::package::test_support::board;
     use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
     use vescpkg_rs::{AngleCurrentGain, SystemInstant};
@@ -156,7 +152,6 @@ fn tune_defaults_is_rejected_while_running() {
 
 #[test]
 fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
-    use crate::package::callbacks::TuneCommand;
     use crate::package::test_support::board;
     use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
     use vescpkg_rs::SystemInstant;

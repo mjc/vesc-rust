@@ -287,6 +287,29 @@ fn signature_committed_prefix_writes_zero_pad_the_fixed_image() {
 }
 
 #[test]
+fn committed_prefix_writes_the_whole_padded_range_with_or_without_bulk() {
+    let firmware = FirmwareTest::new();
+    let eeprom = firmware.effects().eeprom();
+    // Three payload chunks, with the last two entirely beyond the prefix.
+    for available in [true, false] {
+        firmware.set_bulk_eeprom_available(available);
+        eeprom.write_image(&[0xff; 264]).expect("seed stale words");
+        let before = firmware.eeprom_bulk_call_count();
+        eeprom
+            .write_signature_committed_prefix::<264>(&[1, 2, 3, 4, 5])
+            .expect("write padded image");
+        let mut expected = [0; 264];
+        expected[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(eeprom.read_image::<264>(), Ok(expected));
+        let bulk = available && cfg!(feature = "provisional-bulk-eeprom");
+        assert_eq!(
+            firmware.eeprom_bulk_call_count() - before,
+            if bulk { 3 } else { 0 }
+        );
+    }
+}
+
+#[test]
 fn signature_committed_prefix_keeps_the_image_invalid_after_each_interrupted_word() {
     for successful_writes in 0..4 {
         let firmware = FirmwareTest::new();

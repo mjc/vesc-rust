@@ -212,20 +212,6 @@ fn pending_config_rejection_does_not_dirty_the_active_image() {
     let original = state.active_config_image();
     state.active_config_dirty = false;
 
-    let mut invalid = default_float_out_boy_config_bytes();
-    invalid[0] ^= 0xff;
-    assert!(
-        !state.apply_pending_config_bytes(
-            invalid
-                .as_slice()
-                .first_chunk()
-                .expect("config-sized image"),
-            SystemInstant::from_ticks(1),
-        )
-    );
-    assert_eq!(state.active_config_image(), original);
-    assert!(!state.active_config_dirty);
-
     state.all_data_payloads.set_ride_state(
         state
             .all_data_payloads
@@ -233,10 +219,14 @@ fn pending_config_rejection_does_not_dirty_the_active_image() {
             .with_mode(FloatOutBoyMode::Flywheel),
     );
     let valid = default_float_out_boy_config_bytes();
-    assert!(!state.apply_pending_config_bytes(
-        valid.as_slice().first_chunk().expect("config-sized image"),
-        SystemInstant::from_ticks(2),
-    ));
+    let mailbox = crate::package::custom_config::PendingConfigMailbox::new_for_test();
+    let seq = mailbox.stage_for_test(&valid);
+    mailbox
+        .with_unapplied(|_, image| {
+            state.accept_pending_config(seq, image, SystemInstant::from_ticks(2));
+            assert_eq!(state.pending_config_ack, Some(seq));
+        })
+        .expect("pending image");
     assert_eq!(state.active_config_image(), original);
     assert!(!state.active_config_dirty);
 }

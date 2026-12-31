@@ -1,5 +1,5 @@
-use super::super::FloatOutBoyPackageState;
 use super::*;
+use crate::package::FloatOutBoyPackageState;
 use crate::package::test_support::{
     dispatch_with_telemetry as dispatch, sample_all_data_payloads, send, send_app_data_reply,
 };
@@ -21,24 +21,6 @@ fn selected_packet(flags: u8, mask1: u32, mask2: &[u8]) -> Vec<u8> {
     packet
 }
 
-impl FloatOutBoyPackageState {
-    fn selected_live_values(
-        &self,
-        request: FloatOutBoyRealtimeSelectedRequest,
-    ) -> FloatOutBoyRealtimeLiveValues {
-        let mask = RtMask1::from_bits_retain(request.mask1());
-        let mut live_values = FloatOutBoyRealtimeLiveValues::default();
-        if mask.contains(RtMask1::LOOP_FREQUENCY) {
-            live_values =
-                live_values.with_control_frequency(self.test_imu.imu_frequency.frequency());
-        }
-        if mask.contains(RtMask1::REMOTE_INPUT) {
-            live_values = live_values.with_remote_input(self.remote_control.input());
-        }
-        live_values
-    }
-}
-
 #[test]
 fn rejects_truncated_required_header() {
     for len in 0..5 {
@@ -52,8 +34,8 @@ fn reads_required_fields_and_ignores_partial_second_mask() {
         FloatOutBoyRealtimeSelectedRequest::parse(&[0x80, 1, 2, 3, 4, 0xaa]).expect("request");
     assert_eq!(request.control_flags(), 0x80);
     assert_eq!(request.precision(), FloatOutBoyRealtimePrecision::Float16);
-    assert_eq!(request.mask1(), 0x0102_0304);
-    assert_eq!(request.mask2(), 0);
+    assert_eq!(request.mask1().bits(), 0x0102_0304);
+    assert_eq!(request.mask2().bits(), 0);
 }
 
 #[test]
@@ -62,7 +44,7 @@ fn reads_complete_second_mask_and_ignores_trailing_bytes() {
         FloatOutBoyRealtimeSelectedRequest::parse(&[1, 0, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee])
             .expect("request");
     assert_eq!(request.precision(), FloatOutBoyRealtimePrecision::Float32);
-    assert_eq!(request.mask2(), 0xaabb_ccdd);
+    assert_eq!(request.mask2().bits(), 0xaabb_ccdd);
 }
 
 #[test]
@@ -196,16 +178,9 @@ fn selected_telemetry_updates_only_requested_fields() {
 
 #[test]
 fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
-    let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state
-        .remote_control
-        .set_input(vescpkg_rs::SignedRatio::from_ratio_const(0.75));
-
-    let selected = |mask: RtMask1| {
-        let packet = selected_packet(0, mask.bits(), &[]);
-        let request = FloatOutBoyRealtimeSelectedRequest::parse(&packet[2..]).unwrap();
-        state.selected_live_values(request)
-    };
+    let frequency_hz = vescpkg_rs::SampleRate::from_hertz(832.0);
+    let input = SignedRatio::from_ratio_const(0.75);
+    let selected = |mask| selected_live_values(mask, frequency_hz, input);
     assert_eq!(
         selected(RtMask1::empty()),
         FloatOutBoyRealtimeLiveValues::default()
@@ -214,10 +189,7 @@ fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
     assert_f32_eq!(remote.remote_input().as_ratio(), 0.75);
     assert_f32_eq!(remote.control_frequency().as_hertz(), 0.0);
     let frequency = selected(RtMask1::LOOP_FREQUENCY);
-    assert_eq!(
-        frequency.control_frequency(),
-        state.test_imu.imu_frequency.frequency()
-    );
+    assert_eq!(frequency.control_frequency(), frequency_hz);
     assert_f32_eq!(frequency.remote_input().as_ratio(), 0.0);
 }
 
@@ -574,11 +546,7 @@ fn metadata_packet_response_sends_realtime_ids_directly() {
 #[test]
 fn alerts_list_command_encodes_imu_timeout_alert_without_fault_name() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.alert_tracker.record_alert(
-        crate::package::state::alerts::IMU_TIMEOUT_ALERT_ID,
-        true,
-        SystemInstant::from_ticks(75),
-    );
+    state.record_imu_timeout_for_test(SystemInstant::from_ticks(75));
     let (handled, packet) = send_app_data_reply(
         &mut state,
         FirmwareTest::new().telemetry(),
@@ -600,11 +568,7 @@ fn alerts_list_command_encodes_imu_timeout_alert_without_fault_name() {
 fn alerts_list_since_zero_returns_records_past_signed_32bit_tick_halfway() {
     let mut state = FloatOutBoyPackageState::new(RideData::default());
     let late_tick = 0x8000_0042_u32;
-    state.alert_tracker.record_alert(
-        crate::package::state::alerts::IMU_TIMEOUT_ALERT_ID,
-        true,
-        SystemInstant::from_ticks(late_tick),
-    );
+    state.record_imu_timeout_for_test(SystemInstant::from_ticks(late_tick));
     let (handled, packet) = send_app_data_reply(
         &mut state,
         FirmwareTest::new().telemetry(),
@@ -627,11 +591,7 @@ fn alerts_list_since_zero_returns_records_past_signed_32bit_tick_halfway() {
 fn realtime_data_internal_encodes_full_active_alert_mask_including_imu_timeout() {
     let firmware = FirmwareTest::new();
     let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.alert_tracker.record_alert(
-        crate::package::state::alerts::IMU_TIMEOUT_ALERT_ID,
-        true,
-        SystemInstant::from_ticks(10),
-    );
+    state.record_imu_timeout_for_test(SystemInstant::from_ticks(10));
     let (handled, packet) = send_app_data_reply(
         &mut state,
         firmware.telemetry(),
@@ -649,10 +609,7 @@ fn realtime_data_internal_encodes_full_active_alert_mask_including_imu_timeout()
         packet[tail_start + 2],
         packet[tail_start + 3],
     ]);
-    assert_eq!(
-        alert_mask,
-        1 << (crate::package::state::alerts::IMU_TIMEOUT_ALERT_ID - 1)
-    );
+    assert_eq!(alert_mask, 0b10);
 }
 
 #[test]

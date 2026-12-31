@@ -91,10 +91,10 @@ impl LcmSession {
         let mut reply = AppDataReply::new_for_test(&mut response);
         let telemetry = firmware.telemetry();
         let mut now = || vescpkg_rs::SystemInstant::from_ticks(0);
-        let handled = crate::package::callbacks::dispatch_app_data(
+        let handled = crate::package::app_data::dispatch_app_data(
             &mut self.app_data,
             &self.shared,
-            &mut crate::package::callbacks::AppDataDispatch {
+            &mut crate::package::app_data::AppDataDispatch {
                 fw: *firmware.firmware(),
                 io: &mut effects,
                 telemetry: &telemetry,

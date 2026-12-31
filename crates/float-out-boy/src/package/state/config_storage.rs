@@ -1,5 +1,6 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig};
+use crate::package::custom_config::ValidatedConfigSnapshot;
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::{FirmwareEffects, SystemInstant};
@@ -155,19 +156,6 @@ impl ParkedConfigPersistence {
 
 pub(in crate::package) use vescpkg_rs::PersistedLoadOutcome as FloatOutBoyConfigLoadOutcome;
 
-// Startup fallback logging is reachable from `package_lib_init`; an extra call
-// frame would exceed the firmware's 2 KiB Lisp evaluator stack.
-#[expect(
-    clippy::inline_always,
-    reason = "the package builder directly proves this firmware stack constraint"
-)]
-#[inline(always)]
-fn log_config_message(effects: &FirmwareEffects, message: &[u8]) {
-    let mut log = vescpkg_rs::FirmwareLog::<16>::new();
-    log.write_bytes(message);
-    let _ = log.flush(effects);
-}
-
 pub(in crate::package) fn migrate_legacy_firmware_imu_settings(effects: &FirmwareEffects) {
     let settings = effects.settings();
     let Ok(gain) = settings.imu_mahony_proportional_gain() else {
@@ -194,7 +182,7 @@ pub(super) fn load_persisted_config_into(
     slot: &mut FloatOutBoyConfig,
 ) -> FloatOutBoyConfigLoadOutcome {
     let mut image = [0_u8; FLOAT_OUT_BOY_EEPROM_LEN];
-    let (outcome, message): (_, Option<&[u8]>) = if effects
+    let (outcome, message) = if effects
         .eeprom()
         .read_bytes_at(vescpkg_rs::EepromWordOffset::from_index(0), &mut image)
         .is_ok()
@@ -208,18 +196,18 @@ pub(super) fn load_persisted_config_into(
             slot.reset_to_defaults_in_place();
             (
                 FloatOutBoyConfigLoadOutcome::DefaultAfterInvalidImage,
-                Some(b"invalid".as_slice()),
+                Some(c"invalid"),
             )
         }
     } else {
         slot.reset_to_defaults_in_place();
         (
             FloatOutBoyConfigLoadOutcome::DefaultAfterReadFailure,
-            Some(b"read fail".as_slice()),
+            Some(c"read fail"),
         )
     };
     if let Some(message) = message {
-        log_config_message(effects, message);
+        let _ = effects.log_cstr(message);
     }
     outcome
 }
@@ -236,14 +224,7 @@ pub(in crate::package) fn store_persisted_config(
         .eeprom()
         .write_signature_committed_prefix::<FLOAT_OUT_BOY_EEPROM_LEN>(config)
         .is_ok();
-    log_config_message(
-        effects,
-        if stored {
-            b"saved".as_slice()
-        } else {
-            b"save fail".as_slice()
-        },
-    );
+    let _ = effects.log_cstr(if stored { c"saved" } else { c"save fail" });
     stored
 }
 
@@ -252,6 +233,68 @@ pub(in crate::package) fn store_backup_when_parked(
     _proof: ParkedBackupProof,
 ) -> Result<(), vescpkg_rs::InputError> {
     effects.inputs().store_backup()
+}
+
+/// The mode may have changed since the callback. Holding Main exclusively
+/// keeps the live decision valid until this generation has been applied.
+pub(super) struct NormalConfigTarget<'a>(&'a mut FloatOutBoyPackageState);
+
+impl FloatOutBoyPackageState {
+    pub(super) fn with_normal_config<T>(
+        &mut self,
+        edit: impl FnOnce(NormalConfigTarget<'_>) -> T,
+    ) -> Option<T> {
+        (self.all_data_payloads.ride_state().mode() == FloatOutBoyMode::Normal)
+            .then(|| edit(NormalConfigTarget(self)))
+    }
+
+    pub(in crate::package) fn accept_pending_config(
+        &mut self,
+        seq: u32,
+        image: &ValidatedConfigSnapshot<'_>,
+        now: SystemInstant,
+    ) {
+        // Retire rejected generations as well. Publication acknowledges them
+        // only after the active image is visible to readers.
+        if self.pending_config_ack.replace(seq) != Some(seq) {
+            self.with_normal_config(|target| target.apply(image, now));
+        }
+    }
+}
+
+impl<'s> NormalConfigTarget<'s> {
+    pub(super) fn into_state(self) -> &'s mut FloatOutBoyPackageState {
+        self.0
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn apply(self, image: &ValidatedConfigSnapshot<'_>, now: SystemInstant) {
+        let mut candidate = FloatOutBoyConfig::ZEROED;
+        let bms = image.decode_into(&mut candidate);
+        self.commit(&mut candidate, bms, now);
+    }
+
+    // Keep the decoder and EEPROM writer in separate stack frames.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn commit(
+        self,
+        candidate: &mut FloatOutBoyConfig,
+        bms: crate::config::BmsConfig,
+        now: SystemInstant,
+    ) {
+        let state = self.0;
+        let ride = state.all_data_payloads.ride_state();
+        let was_dirty = state.active_config_dirty;
+        sanitize_custom_config_candidate(candidate, ride.run_state());
+        let changed = *candidate != state.config;
+        state.apply_settings(candidate, bms);
+        if !changed {
+            state.active_config_dirty = was_dirty;
+        }
+        state.idle_ticks = now;
+        state.request_active_config_persistence();
+        state.alert_after_configure();
+    }
 }
 
 pub(in crate::package) fn validate_custom_config_candidate(
@@ -550,31 +593,6 @@ impl FloatOutBoyPackageState {
         } else {
             ConfigPersistenceOutcome::Idle
         }
-    }
-
-    /// Validate and stage a pending custom config for persistence by `execute_pending_persistence`.
-    ///
-    /// Keeping EEPROM flushing out of this frame prevents `drain_pending_config_mailbox`'s
-    /// decode buffers from overlapping with `store_persisted_config` on `Main`'s stack.
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(super) fn apply_pending_custom_config(
-        &mut self,
-        candidate: &mut FloatOutBoyConfig,
-        bms: crate::config::BmsConfig,
-        now: SystemInstant,
-    ) -> bool {
-        let ride = self.all_data_payloads.ride_state();
-        let was_dirty = self.active_config_dirty;
-        sanitize_custom_config_candidate(candidate, ride.run_state());
-        let changed = *candidate != self.config;
-        self.apply_settings(candidate, bms);
-        if !changed {
-            self.active_config_dirty = was_dirty;
-        }
-        self.idle_ticks = now;
-        self.request_active_config_persistence();
-        self.alert_after_configure();
-        changed
     }
 
     #[cfg(test)]

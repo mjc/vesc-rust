@@ -1,8 +1,9 @@
 use vescpkg_rs::Frequency;
 
-// The package schema caps loop frequency at 4 kHz; the 8 Hz source formula
-// needs 221 samples there. One spare slot keeps the fixed storage bounded
-// without importing the branch's full u8 address space into package state.
+// The 8 Hz formula needs 221 samples at 4 kHz. Main starts at 500 Hz,
+// but subsequently uses an observed rate that is independent of the IMU
+// configuration; there is no enforced upper bound on that observation.
+// Preserve the existing capacity until a tighter bound is established.
 const MAX_WINDOW: usize = 222;
 const ABS_ERPM_CUTOFF: Frequency = Frequency::from_hertz(10.0);
 const ACCELERATION_CUTOFF: Frequency = Frequency::from_hertz(8.0);

@@ -62,7 +62,7 @@ fn refloat_startup_and_main_thread_see_the_same_persisted_bms_settings() {
             // A successful load must survive EEPROM becoming unavailable before the worker runs.
             firmware.fail_eeprom_read(vescpkg_rs::EepromWordOffset::from_index(1));
             let _main = package
-                .worker::<crate::package::threads::FloatOutBoyMainWorker>()
+                .worker::<crate::package::threads::main_worker::FloatOutBoyMainWorker>()
                 .unwrap();
             assert_eq!(
                 package.with_state(FloatOutBoyPackageState::active_config_image),
@@ -94,7 +94,7 @@ fn main_retries_an_unavailable_startup_image() {
         crate::package::state::store_persisted_config(effects, &config)
     }));
     let _main = package
-        .worker::<crate::package::threads::FloatOutBoyMainWorker>()
+        .worker::<crate::package::threads::main_worker::FloatOutBoyMainWorker>()
         .unwrap();
     assert_eq!(
         package.with_state(FloatOutBoyPackageState::serialized_config),
@@ -132,7 +132,7 @@ fn startup_publishes_only_complete_config_images() {
             expected
         );
         let _main = package
-            .worker::<crate::package::threads::FloatOutBoyMainWorker>()
+            .worker::<crate::package::threads::main_worker::FloatOutBoyMainWorker>()
             .unwrap();
         assert_eq!(
             package.with_state(FloatOutBoyPackageState::active_config_image),

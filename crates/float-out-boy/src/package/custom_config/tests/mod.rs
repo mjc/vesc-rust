@@ -344,3 +344,18 @@ fn custom_config_set_callback_rejects_special_modes_like_float_out_boy() {
     // `third_party/float-out-boy/src/main.c:2362-2365`, before storing to EEPROM or reconfiguring.
     assert_eq!(current, default_float_out_boy_config_bytes().to_vec());
 }
+
+#[test]
+fn rejected_update_preserves_previously_valid_pending_image() {
+    let firmware = FirmwareTest::new();
+    let package = firmware
+        .start_package::<FloatOutBoyPackage>()
+        .expect("package starts");
+    let incoming = nondefault_float_out_boy_config();
+    assert_eq!(package.set_custom_config(&incoming), Ok(()));
+
+    let mut invalid = incoming;
+    invalid[0] ^= 0xff;
+    assert!(package.set_custom_config(&invalid).is_err());
+    assert_eq!(package.get_custom_config(false), incoming.to_vec());
+}

@@ -1,11 +1,13 @@
 use super::super::state::FloatOutBoyPackageState;
-use super::{FloatOutBoyShared, MainWorkerSeed, drain_main_inputs, execute_pending_persistence};
+use super::main_inputs::drain_main_inputs;
+use super::main_worker::execute_pending_persistence;
 use crate::beeper::FloatOutBoyBeeperAlert;
 use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyFirmwareTestExt, FloatOutBoyPackageTestExt, balance_filter_with_pitch, board,
     default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
 };
+use crate::package::{FloatOutBoyShared, state::MainWorkerSeed};
 use crate::protocol::{
     FloatOutBoyBeepReason, FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRideState,
     FloatOutBoyRunState, FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
@@ -68,7 +70,7 @@ pub(in crate::package) fn flush_main_inputs_for_test(
             should_terminate,
         );
         let _ = execute_pending_persistence(state, io, now, should_terminate);
-        shared.publish_snapshots(state, &mut seed.tx, None, true);
+        shared.publish_initial(state, &mut seed.tx);
         shared.publish_main_to_aux(state, &mut seed.tx.tx, None);
     });
 }
@@ -77,8 +79,8 @@ pub(in crate::package) fn flush_main_inputs_for_test(
 fn float_out_boy_runtime_threads_reserve_their_measured_rust_working_areas() {
     let main = ThreadWorkingAreaSize::new_const(super::MAIN_WORKER_WORKING_AREA_BYTES);
     let aux = ThreadWorkingAreaSize::new_const(super::AUX_WORKER_WORKING_AREA_BYTES);
-    assert_eq!(main.usable_stack_bytes(), 3_168);
-    assert_eq!(aux.usable_stack_bytes(), 2_656);
+    assert_eq!(main.usable_stack_bytes(), 2_400);
+    assert_eq!(aux.usable_stack_bytes(), 1_632);
 }
 
 #[test]
@@ -122,14 +124,14 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.imu_timeout.init(sampled_at);
-    let input = super::ControllerInputSnapshot::DISABLED;
+    let input = crate::package::state::ControllerInputSnapshot::DISABLED;
 
     let committed_at = SystemInstant::from_ticks(1_001);
     firmware.set_clock_ticks(committed_at.as_ticks());
     state.imu_timeout.init(committed_at);
 
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
-    super::prepare_main_thread_state_tick(
+    super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
         input,
@@ -160,14 +162,12 @@ fn pending_config_is_only_applied_once_before_publication() {
     let mut seed = tokens.main_seed;
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[4..6].copy_from_slice(&0x0123_u16.to_be_bytes());
-    let first = shared
-        .pending_config
-        .stage_ref(&PackedWords::from_bytes_le(&bytes));
+    let first = shared.pending_config.stage_for_test(&bytes);
     shared
         .main_state
         .with_mut(&mut seed.main_state, |state| {
             let now = SystemInstant::default();
-            super::drain_pending_config_mailbox(&shared, state, now);
+            super::main_inputs::drain_pending_config_mailbox(&shared, state, now);
             assert_eq!(state.pending_config_ack, Some(first));
             assert_eq!(&state.serialized_config()[4..6], &bytes[4..6]);
 
@@ -177,13 +177,11 @@ fn pending_config_is_only_applied_once_before_publication() {
             );
             let edited = state.serialized_config();
             assert_ne!(&edited[4..6], &bytes[4..6]);
-            super::drain_pending_config_mailbox(&shared, state, now);
+            super::main_inputs::drain_pending_config_mailbox(&shared, state, now);
             assert_eq!(state.serialized_config(), edited);
 
-            let next = shared
-                .pending_config
-                .stage_ref(&PackedWords::from_bytes_le(&bytes));
-            super::drain_pending_config_mailbox(&shared, state, now);
+            let next = shared.pending_config.stage_for_test(&bytes);
+            super::main_inputs::drain_pending_config_mailbox(&shared, state, now);
             assert_eq!(state.pending_config_ack, Some(next));
             assert_eq!(&state.serialized_config()[4..6], &bytes[4..6]);
         })
@@ -211,10 +209,10 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
     assert!(!state.park_persistence_for_test(started));
 
     let telemetry = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
-    let _ = super::prepare_main_thread_state_tick(
+    let _ = super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
-        super::ControllerInputSnapshot::DISABLED,
+        crate::package::state::ControllerInputSnapshot::DISABLED,
         &crate::package::state::MainSample {
             telemetry,
             footpads: (
@@ -367,10 +365,10 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     let mut state = FloatOutBoyPackageState::new(payloads);
     state.motor_config =
         crate::package::state::snapshot_motor_config(firmware.telemetry(), firmware.settings());
-    let input = super::ControllerInputSnapshot::DISABLED;
+    let input = crate::package::state::ControllerInputSnapshot::DISABLED;
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
 
-    let (_alert, command, _, _) = super::prepare_main_thread_state_tick(
+    let (_alert, command, _, _) = super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
         input,
@@ -403,12 +401,12 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
     state.motor_config =
         crate::package::state::snapshot_motor_config(firmware.telemetry(), firmware.settings());
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
-    let input = super::ControllerInputSnapshot::DISABLED;
+    let input = crate::package::state::ControllerInputSnapshot::DISABLED;
 
     // Simulate an intervening roll beyond startup tolerance before the tick enters the lock.
     firmware.set_imu_attitude(Angle::from_degrees(80.0), Angle::ZERO, Angle::ZERO);
 
-    super::prepare_main_thread_state_tick(
+    super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
         input,
@@ -859,7 +857,7 @@ fn main_backup_helper_blocks_unparked_states_and_resyncs_odometer_reset() {
     parked.make_parked_for_test(now);
     let mut backup_odometer = OdometerMeters::from_meters(5_000);
     let mut backup_failed_at = None;
-    super::maybe_store_odometer_backup(
+    super::main_worker::maybe_store_odometer_backup(
         &parked,
         &mut io,
         *fw.firmware(),
@@ -909,7 +907,7 @@ fn main_backup_helper_blocks_unparked_states_and_resyncs_odometer_reset() {
     ] {
         let mut odo = OdometerMeters::from_meters(1_000);
         let mut failed_at = None;
-        super::maybe_store_odometer_backup(
+        super::main_worker::maybe_store_odometer_backup(
             state,
             &mut io,
             *fw.firmware(),
@@ -925,7 +923,7 @@ fn main_backup_helper_blocks_unparked_states_and_resyncs_odometer_reset() {
     // Parked Ready with should_terminate == false succeeds.
     let mut odo = OdometerMeters::from_meters(1_000);
     let mut failed_at = None;
-    super::maybe_store_odometer_backup(
+    super::main_worker::maybe_store_odometer_backup(
         &parked,
         &mut io,
         *fw.firmware(),
@@ -985,11 +983,11 @@ fn main_backup_does_not_run_in_same_tick_as_config_save() {
 fn aux_motor_config_refresh_uses_strict_half_second_interval() {
     let last_refresh = SystemInstant::from_ticks(5_000);
 
-    assert!(!super::aux_motor_config_refresh_due(
+    assert!(!super::aux_worker::aux_motor_config_refresh_due(
         last_refresh,
         SystemInstant::from_ticks(10_000),
     ));
-    assert!(super::aux_motor_config_refresh_due(
+    assert!(super::aux_worker::aux_motor_config_refresh_due(
         last_refresh,
         SystemInstant::from_ticks(10_001),
     ));
@@ -1202,19 +1200,20 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
     assert!(state.store_serialized_config(&bytes));
     let (shared, _, _, tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
     let mut seed = tokens.main_seed;
-    let mut tick = |limits: Option<super::MotorConfigSnapshot>| {
+    let mut publisher = shared
+        .main_state
+        .with_mut(&mut seed.main_state, |state| {
+            shared.publish_ready(state, seed.tx, SystemInstant::default())
+        })
+        .unwrap();
+    let mut tick = |limits: Option<crate::package::state::MotorConfigSnapshot>| {
         shared
             .main_state
             .with_mut(&mut seed.main_state, |state| {
                 if let Some(config) = limits {
-                    state.ingest_aux_event(super::AuxEvent::MotorConfig(config));
+                    state.ingest_motor_config(config);
                 }
-                shared.publish_snapshots(
-                    state,
-                    &mut seed.tx,
-                    Some(SystemInstant::default()),
-                    false,
-                );
+                publisher.publish_tick(&shared, state, SystemInstant::default());
             })
             .unwrap();
         shared.main_to_aux.version()
@@ -1224,7 +1223,7 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
         assert_eq!(tick(None), initial);
     }
 
-    let mut config = super::MotorConfigSnapshot {
+    let mut config = crate::package::state::MotorConfigSnapshot {
         motor_current_limits: DirectionalCurrentLimits::new(
             MotorCurrentLimit::new(Current::from_amps(10.0)),
             MotorCurrentLimit::new(Current::from_amps(-20.0)),
@@ -1240,7 +1239,7 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
     );
     assert_ne!(tick(Some(config)), changed);
     let mail = shared.main_to_aux.read().unwrap();
-    let frame = super::read_led_frame(&shared, &mail, *fw.firmware()).unwrap();
+    let frame = super::aux_worker::read_led_frame(&shared, &mail, *fw.firmware()).unwrap();
     // The ride fixture carries 5 A of filtered drive current and -2 A of regen.
     assert_f32_eq!(frame.motor_current_saturation, 0.5);
     assert_f32_eq!(frame.battery_current_saturation, 0.25);
@@ -1414,19 +1413,23 @@ fn aux_startup_wakes_via_semaphore_when_main_finishes_startup_configure() {
 
     // Exercise the bounded wait path with a semaphore signal completing startup.
     let mut main = None;
-    let ready = signal.wait_until(&fw.threads(), super::AUX_STARTUP_WAIT_TIMEOUT, || {
-        if main.is_none() {
-            main = Some(
-                pkg.worker::<super::FloatOutBoyMainWorker>()
-                    .expect("main worker"),
-            );
-        }
-        pkg.with_state(FloatOutBoyPackageState::startup_configured)
-    });
+    let ready = signal.wait_until(
+        &fw.threads(),
+        super::aux_worker::AUX_STARTUP_WAIT_TIMEOUT,
+        || {
+            if main.is_none() {
+                main = Some(
+                    pkg.worker::<super::FloatOutBoyMainWorker>()
+                        .expect("main worker"),
+                );
+            }
+            pkg.with_state(FloatOutBoyPackageState::startup_configured)
+        },
+    );
     assert!(ready);
     assert_eq!(
         fw.semaphore_timed_wait_ticks(),
-        Some(super::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
+        Some(super::aux_worker::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
     );
     assert_eq!(fw.semaphore_signal_count(), 1);
     assert_eq!(fw.thread_sleep_count(), 0);
@@ -1453,7 +1456,7 @@ fn aux_startup_returns_none_when_terminated_without_hanging() {
     assert!(pkg.worker::<super::FloatOutBoyAuxWorker>().is_none());
     assert_eq!(
         fw.semaphore_timed_wait_ticks(),
-        Some(super::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
+        Some(super::aux_worker::AUX_STARTUP_WAIT_TIMEOUT.as_ticks())
     );
     assert_eq!(fw.thread_sleep_count(), 0);
     assert_eq!(fw.thread_priority_change_count(), 0);
@@ -1478,7 +1481,7 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
     let mut checks = 0;
     let ready = crate::package::state::StartupSignal::default().wait_until(
         &fw.threads(),
-        super::AUX_STARTUP_WAIT_TIMEOUT,
+        super::aux_worker::AUX_STARTUP_WAIT_TIMEOUT,
         || {
             checks += 1;
             checks >= 2
@@ -1487,4 +1490,100 @@ fn aux_startup_falls_back_to_1ms_sleep_when_semaphore_is_unavailable() {
     assert!(ready);
     assert_eq!(fw.semaphore_timed_wait_ticks(), None);
     assert_eq!(fw.thread_sleep_count(), 3);
+}
+
+#[test]
+fn aux_motor_snapshot_coalesces_even_when_event_queue_is_full() {
+    let io = FirmwareEffects::new_for_test();
+    let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    let (shared, _, _, mut tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    fill_aux_events(&shared);
+    let first = crate::package::state::MotorConfigSnapshot {
+        battery_cell_count: BatteryCellCount::try_new(12).ok(),
+        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.25),
+        ..Default::default()
+    };
+    let latest = crate::package::state::MotorConfigSnapshot {
+        battery_cell_count: BatteryCellCount::try_new(18).ok(),
+        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.5),
+        ..first
+    };
+    for value in [first, latest] {
+        assert!(
+            shared
+                .aux_motor_config
+                .try_publish(&mut tokens.aux_seed.aux_event_tx, value)
+        );
+    }
+    assert_eq!(shared.aux_events.len(), 8);
+    shared
+        .main_state
+        .with_mut(&mut tokens.main_seed.main_state, |state| {
+            let _ = drain_main_inputs(
+                &shared,
+                &mut tokens.main_seed.tx.rx,
+                &mut tokens.main_seed.test_tune_order,
+                state,
+                &io,
+                SystemInstant::default(),
+                false,
+            );
+            assert_eq!(
+                state.motor_config.battery_cell_count,
+                latest.battery_cell_count
+            );
+            assert_eq!(
+                state.motor_config.motor_torque_constant,
+                latest.motor_torque_constant
+            );
+        })
+        .unwrap();
+    assert!(shared.aux_events.is_empty());
+}
+
+#[test]
+fn aux_event_queue_retains_eight_events_in_order_across_wrap() {
+    let (queue, mut tx, mut rx) = SpscQueue::<super::AuxEvent, 8>::new_parts();
+    let event = |ticks: u16| super::AuxEvent::ImuRate {
+        rate: SampleRate::from_hertz(f32::from(ticks)),
+        at: SystemInstant::from_ticks(u32::from(ticks)),
+    };
+    for tick in 0..8 {
+        queue.push(&mut tx, event(tick)).unwrap();
+    }
+    assert!(queue.push(&mut tx, event(8)).is_err());
+    for tick in 0..5 {
+        assert_eq!(queue.pop(&mut rx), Some(event(tick)));
+    }
+    for tick in 8..13 {
+        queue.push(&mut tx, event(tick)).unwrap();
+    }
+    for tick in 5..13 {
+        assert_eq!(queue.pop(&mut rx), Some(event(tick)));
+    }
+    assert_eq!(queue.pop(&mut rx), None);
+    assert!(core::mem::size_of::<super::AuxEvent>() <= 16);
+}
+
+#[test]
+fn aux_motor_snapshot_keeps_startup_config_until_first_publication() {
+    let io = FirmwareEffects::new_for_test();
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.motor_config.battery_cell_count = BatteryCellCount::try_new(15).ok();
+    let (shared, _, _, mut tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    drain_main_inputs_only_for_test(
+        &shared,
+        &mut tokens.main_seed,
+        &io,
+        SystemInstant::default(),
+    );
+    shared
+        .main_state
+        .with_mut(&mut tokens.main_seed.main_state, |state| {
+            assert_eq!(
+                state.motor_config.battery_cell_count,
+                BatteryCellCount::try_new(15).ok()
+            );
+        })
+        .unwrap();
 }

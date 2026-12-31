@@ -1,5 +1,5 @@
 use super::FloatOutBoyPackageState;
-use super::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
+use super::threads::{aux_worker::FloatOutBoyAuxWorker, main_worker::FloatOutBoyMainWorker};
 use crate::package::test_support::{
     FloatOutBoyPackageTestExt, default_float_out_boy_config_bytes, stationary_imu_sample,
 };
@@ -299,7 +299,7 @@ fn full_res_94_byte_rt_tune_round_trips_through_the_mailbox() {
         crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         crate::protocol::FloatOutBoyAppDataCommand::RtTune.id(),
     ];
-    let mut payload = [0_u8; super::callbacks::RT_TUNE_FULL_MAX_LEN];
+    let mut payload = [0_u8; super::app_data::RT_TUNE_FULL_MAX_LEN];
     // Set kp (full-res slot 0, bytes 26..28) = 345, kp2 (slot 1, bytes 28..30) = 123,
     // brake_tilt_lingering (last slot 33, bytes 92..94) = 4321.
     payload[26..28].copy_from_slice(&345_i16.to_be_bytes());
@@ -589,7 +589,7 @@ mod tune_mailbox {
     }
 
     fn tune(pkg: &Pkg, kp: i16) {
-        let mut p = [0u8; super::super::callbacks::RT_TUNE_FULL_MAX_LEN];
+        let mut p = [0u8; super::super::app_data::RT_TUNE_FULL_MAX_LEN];
         p[26..28].copy_from_slice(&kp.to_be_bytes());
         p[28..30].copy_from_slice(&123_i16.to_be_bytes());
         send(pkg, Cmd::RtTune, &p);

@@ -106,3 +106,26 @@ fn logging_sends_static_cstr_directly_through_effects() {
         Ok(())
     );
 }
+
+#[test]
+fn decimal_messages_reserve_a_terminator_and_never_send_partial_data() {
+    let firmware = FirmwareTest::new();
+    with_firmware_effects(|effects| {
+        assert_eq!(FirmwareLog::<2>::send_decimal(effects, c"", 0), Ok(()));
+        assert_eq!(
+            FirmwareLog::<13>::send_decimal(effects, c"n=", u32::MAX),
+            Ok(())
+        );
+        assert_eq!(
+            FirmwareLog::<12>::send_decimal(effects, c"n=", u32::MAX),
+            Err(LogError::Truncated)
+        );
+        assert_eq!(
+            FirmwareLog::<2>::send_decimal(effects, c"n=", 1),
+            Err(LogError::Truncated)
+        );
+    });
+    let mut bytes = [0; 13];
+    let len = firmware.copy_last_log(&mut bytes);
+    assert_eq!(&bytes[..len], b"n=4294967295");
+}

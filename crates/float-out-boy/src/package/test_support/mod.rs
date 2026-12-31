@@ -193,7 +193,7 @@ pub(super) fn run_stationary_imu_tick(state: &mut FloatOutBoyPackageState, pitch
     state.set_test_imu_core_for_test(handler.into_core_for_test());
 }
 
-/// Dispatch one app-data packet directly through `callbacks::dispatch_app_data` with custom
+/// Dispatch one app-data packet directly through `app_data::dispatch_app_data` with custom
 /// telemetry and clock closures, returning `(handled, staged_reply_bytes)`.
 pub(crate) fn dispatch_with_telemetry(
     state: &mut FloatOutBoyPackageState,
@@ -209,10 +209,10 @@ pub(crate) fn dispatch_with_telemetry(
     let fw = effects.firmware();
     let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
     let mut reply = AppDataReply::new_for_test(&mut response);
-    let handled = super::callbacks::dispatch_app_data(
+    let handled = super::app_data::dispatch_app_data(
         &mut app_data,
         &shared,
-        &mut super::callbacks::AppDataDispatch {
+        &mut super::app_data::AppDataDispatch {
             fw,
             io: &mut effects,
             telemetry: &telemetry,
@@ -345,7 +345,7 @@ pub(in crate::package) fn dummy_start_tokens() -> super::state::FloatOutBoyStart
                 rx: vescpkg_rs::SpscQueue::<
                     u8,
                     1,
-                    super::callbacks::MainCmdProdTag,
+                    super::app_data::MainCmdProdTag,
                     super::state::MainConsumerTag,
                 >::new_parts()
                 .2,

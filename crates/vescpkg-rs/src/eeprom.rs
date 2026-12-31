@@ -1170,60 +1170,56 @@ impl<'effects> Eeprom<'effects> {
         };
         let range = EepromRange::try_new(start, word_count.get())
             .map_err(|_| EepromError::AddressOverflow)?;
-        self.write_byte_chunks(range.offsets(), bytes)
+        self.write_byte_chunks(range.offsets(), Self::padded_words(bytes))
+    }
+
+    // The checked address range determines how many words to emit, even
+    // when the prefix ends in the middle of a word or a bulk transfer.
+    fn padded_words(bytes: &[u8]) -> impl FnMut() -> EepromWord {
+        let mut chunks = bytes.chunks(EepromWord::BYTE_LEN);
+        move || {
+            let mut word = [0; EepromWord::BYTE_LEN];
+            for (dst, src) in word.iter_mut().zip(chunks.next().unwrap_or_default()) {
+                *dst = *src;
+            }
+            EepromWord::from_le_bytes(word)
+        }
     }
 
     fn write_byte_chunks(
         self,
         offsets: impl Iterator<Item = EepromAddress>,
-        bytes: &[u8],
+        mut next_word: impl FnMut() -> EepromWord,
     ) -> Result<(), EepromError> {
         #[cfg(feature = "provisional-bulk-eeprom")]
         if provisional_bulk_eeprom_permitted() {
-            let mut offsets = offsets;
-            let Some(first) = offsets.next() else {
-                return Ok(());
-            };
-            let mut offset = first.as_offset();
-            for chunk_bytes in bytes.chunks(BULK_WRITE_CHUNK_WORDS * EepromWord::BYTE_LEN) {
-                let chunk_words = self.write_bytes_chunk(offset, chunk_bytes)?;
-                offset = offset.checked_add(chunk_words)?;
-            }
-            return Ok(());
+            return self.write_bulk_bytes(offsets, next_word);
         }
-        for (address, chunk) in offsets.zip(bytes.chunks(EepromWord::BYTE_LEN)) {
-            let mut word = [0; EepromWord::BYTE_LEN];
-            for (dst, src) in word.iter_mut().zip(chunk) {
-                *dst = *src;
-            }
-            self.write(address.as_offset(), EepromWord::from_le_bytes(word))?;
+        for address in offsets {
+            self.write(address.as_offset(), next_word())?;
         }
         Ok(())
     }
 
     #[cfg(feature = "provisional-bulk-eeprom")]
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn write_bytes_chunk(
+    fn write_bulk_bytes(
         self,
-        offset: EepromWordOffset,
-        chunk_bytes: &[u8],
-    ) -> Result<usize, EepromError> {
+        offsets: impl Iterator<Item = EepromAddress>,
+        mut next_word: impl FnMut() -> EepromWord,
+    ) -> Result<(), EepromError> {
         let mut raw = [crate::ffi::EepromVar { as_u32: 0 }; BULK_WRITE_CHUNK_WORDS];
-        let mut chunk_words = 0;
-        for (dst, word_slice) in raw.iter_mut().zip(chunk_bytes.chunks(EepromWord::BYTE_LEN)) {
-            let mut word = [0; EepromWord::BYTE_LEN];
-            let word_bytes = word
-                .get_mut(..word_slice.len())
-                .ok_or(EepromError::AddressOverflow)?;
-            for (dst, src) in word_bytes.iter_mut().zip(word_slice) {
-                *dst = *src;
+        let mut offsets = offsets.peekable();
+        while let Some(&start) = offsets.peek() {
+            let mut count = 0;
+            for (dst, _) in raw.iter_mut().zip(&mut offsets) {
+                dst.as_u32 = next_word().to_u32();
+                count += 1;
             }
-            dst.as_u32 = EepromWord::from_le_bytes(word).to_u32();
-            chunk_words += 1;
+            let chunk = raw.get(..count).ok_or(EepromError::AddressOverflow)?;
+            self.write_bulk_or_scalar_chunk(start.as_offset(), chunk)?;
         }
-        let chunk_raw = raw.get(..chunk_words).ok_or(EepromError::AddressOverflow)?;
-        self.write_bulk_or_scalar_chunk(offset, chunk_raw)?;
-        Ok(chunk_words)
+        Ok(())
     }
 
     /// Store an owned fixed-size byte image at offset zero.
@@ -1286,7 +1282,7 @@ impl<'effects> Eeprom<'effects> {
         let mut offsets = range.offsets();
         let signature_address = offsets.next().ok_or(EepromError::ImageTooShort)?;
         self.write(signature_address.as_offset(), EepromWord::from_u32(0))?;
-        self.write_byte_chunks(offsets, payload)?;
+        self.write_byte_chunks(offsets, Self::padded_words(payload))?;
         self.write(
             signature_address.as_offset(),
             EepromWord::from_le_bytes(signature),
@@ -1318,22 +1314,13 @@ impl<'effects> Eeprom<'effects> {
         let mut offsets = range.offsets();
         let signature_address = offsets.next().ok_or(EepromError::ImageTooShort)?;
 
-        let mut chunks = prefix.chunks(EepromWord::BYTE_LEN);
-        let mut next_word = || {
-            let mut word = [0; EepromWord::BYTE_LEN];
-            for (dst, src) in word.iter_mut().zip(chunks.next().unwrap_or_default()) {
-                *dst = *src;
-            }
-            EepromWord::from_le_bytes(word)
-        };
+        let mut next_word = Self::padded_words(prefix);
         let signature = next_word();
 
         // Clear the signature first and restore it last, so a failed write
         // leaves the image invalid.
         self.write(signature_address.as_offset(), EepromWord::from_u32(0))?;
-        for address in offsets {
-            self.write(address.as_offset(), next_word())?;
-        }
+        self.write_byte_chunks(offsets, next_word)?;
         self.write(signature_address.as_offset(), signature)
     }
 

@@ -91,9 +91,10 @@ impl FloatOutBoyShared {
             imu_to_main,
             ride_telemetry,
             active_config,
-            pending_config: vescpkg_rs::ConfigMailbox::new(vescpkg_rs::PackedWords::ZERO),
+            pending_config: super::super::custom_config::PendingConfigMailbox::new_for_test(),
             alerts_history,
             bms_sample: vescpkg_rs::ConfigMailbox::new(BmsSample::default()),
+            aux_motor_config: vescpkg_rs::sync::LatestValue::default(),
             aux_events,
             main_to_aux,
             pending_tune: vescpkg_rs::ConfigMailbox::new(vescpkg_rs::PackedWords::ZERO),
@@ -149,7 +150,7 @@ impl FloatOutBoyShared {
                 let prev_dirty = state.active_config_dirty;
                 let prev_alerts_dirty = state.alerts_dirty;
                 let prev_published = state.main_to_aux_publish;
-                self.publish_snapshots(state, &mut seed.tx, None, true);
+                self.publish_initial(state, &mut seed.tx);
                 self.publish_main_to_aux(state, &mut seed.tx.tx, None);
                 state.active_config_dirty = prev_dirty;
                 state.alerts_dirty = prev_alerts_dirty;
@@ -160,9 +161,9 @@ impl FloatOutBoyShared {
     }
 
     pub(crate) fn sync_imu_into_state(&self) {
-        if let Some(tel) = self.read_imu_telemetry() {
-            self.with_state_mut(|state| state.ingest_imu_telemetry(tel));
-        }
+        self.with_imu_sample(|sample| {
+            self.with_state_mut(|state| state.ingest_imu_telemetry(sample));
+        });
     }
 }
 
@@ -195,7 +196,7 @@ impl FloatOutBoyPackageState {
     ///
     /// Upstream `data_init` reads EEPROM and falls back to generated defaults
     /// at `third_party/float-out-boy/src/main.c:1160-1185`.
-    pub(super) fn from_persisted_config(all_data_payloads: RideData) -> Self {
+    pub(in crate::package) fn from_persisted_config(all_data_payloads: RideData) -> Self {
         let mut state = Self::new(all_data_payloads);
         let now = vescpkg_rs::test_support::with_firmware_effects(|effects| {
             effects.firmware().clock().now()
@@ -305,7 +306,9 @@ impl FloatOutBoyPackageState {
         let (accepted, now, frame) = self
             .test_imu
             .handle_callback_sample(sample, imu_ready, attitude, sampled_at, clock, motor);
-        self.ingest_imu_telemetry(frame);
+        if let Some(sample) = frame.published() {
+            self.ingest_imu_telemetry(sample);
+        }
         accepted.then(|| (now, RecorderSampleFrame::from_imu(now, &frame)))
     }
 
@@ -336,7 +339,9 @@ impl FloatOutBoyPackageState {
         let mut frame = imu_callback::ImuToMainTelemetry::default();
         self.test_imu
             .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now, &mut frame);
-        self.ingest_imu_telemetry(frame);
+        if let Some(sample) = frame.published() {
+            self.ingest_imu_telemetry(sample);
+        }
     }
 
     pub(in crate::package) fn test_imu_core_for_test(&self) -> imu_callback::ImuCore {
@@ -466,7 +471,7 @@ impl FloatOutBoyPackageState {
         system_time_ticks: SystemInstant,
     ) -> bool {
         let snapshot = motor_runtime::snapshot_motor_runtime(telemetry);
-        imu_runtime::refresh(
+        ride_transition::refresh(
             self,
             &snapshot,
             &ImuRuntimeSnapshot::sample(imu),
@@ -496,6 +501,11 @@ impl FloatOutBoyPackageState {
 
     pub(crate) fn refresh_bms_runtime_state(&mut self, system_time_ticks: SystemInstant) {
         self.bms.refresh(system_time_ticks);
+    }
+
+    pub(in crate::package) fn record_imu_timeout_for_test(&mut self, now: SystemInstant) {
+        self.alert_tracker
+            .record_alert(alerts::IMU_TIMEOUT_ALERT_ID, true, now);
     }
 
     pub(crate) fn initialize_imu_timeout(&mut self, now: SystemInstant) {

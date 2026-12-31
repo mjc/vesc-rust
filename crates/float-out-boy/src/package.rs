@@ -1,15 +1,11 @@
-//! Float Out Boy package app-data boundary.
+//! Float Out Boy runtime ownership.
 //!
-//! Float Out Boy `v1.2.1` (`0ef6e99d8701`) anchors:
-//! - `third_party/float-out-boy/src/main.c:2143-2295` handles incoming app-data commands.
-//! - `third_party/float-out-boy/src/main.c:2334-2403` owns custom config get/set/XML and stop cleanup.
-//! - `third_party/float-out-boy/src/main.c:2456-2457` registers custom config and app-data handlers.
-//!
-//! The Rust state here is still a narrow `FloatOutBoyPackageState`, not upstream's
-//! full `Data`; upstream shares `Data *` through `ARG` for app-data, custom
-//! config, BMS, threads, and stop cleanup.
+//! Startup initializes the shared channels and hands out worker permissions.
+//! Main drains inputs and makes ride decisions. Aux owns LED hardware and
+//! samples motor settings. The IMU callback owns the balance loop. App data
+//! serves snapshots and queues commands. Only Main persists parked changes.
 
-mod callbacks;
+mod app_data;
 mod custom_config;
 mod imu_callback;
 pub(crate) mod motor_control;
@@ -17,7 +13,7 @@ mod startup;
 mod state;
 mod threads;
 
-pub use self::callbacks::FloatOutBoyAppData;
+pub use self::app_data::FloatOutBoyAppData;
 pub use self::custom_config::FloatOutBoyCustomConfig;
 pub use self::imu_callback::FloatOutBoyImuRead;
 pub(crate) use self::state::RideData;
