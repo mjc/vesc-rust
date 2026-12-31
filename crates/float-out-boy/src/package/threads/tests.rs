@@ -187,12 +187,12 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
         &crate::config::FloatOutBoyConfig::from_image(&edited_after_take),
         eligible_at,
     );
-    state.finish_parked_config_persistence(&snapshot, true, eligible_at);
+    state.finish_parked_config_persistence(true, eligible_at);
     let Some(latest) = state.take_ready_config_persistence(eligible_at) else {
         panic!("a newer config edit must stay pending after the earlier snapshot finishes");
     };
     assert_eq!(latest, edited_after_take);
-    state.finish_parked_config_persistence(&latest, true, eligible_at);
+    state.finish_parked_config_persistence(true, eligible_at);
 }
 
 #[test]

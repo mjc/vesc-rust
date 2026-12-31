@@ -86,7 +86,7 @@ pub(in crate::package) fn store_persisted_config(
     effects: &vescpkg_rs::FirmwareEffects,
     config: &FloatOutBoyConfigImage,
 ) -> bool {
-    config_storage::store_persisted_config(effects, config, ParkedFlashProof::for_test())
+    config_storage::store_persisted_config(effects, config.as_bytes(), ParkedFlashProof::for_test())
 }
 use darkride::DarkRide;
 use data_recorder::DataRecorderDomain;

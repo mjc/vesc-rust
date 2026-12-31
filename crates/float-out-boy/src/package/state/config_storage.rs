@@ -1,5 +1,5 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
-use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, FloatOutBoyConfigImage};
+use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 use vescpkg_rs::TickDuration;
 use vescpkg_rs::{FirmwareEffects, SystemInstant};
@@ -37,16 +37,20 @@ pub(in crate::package) enum ModeCommandOutcome {
     Restore(RestoreKind),
 }
 
-/// Single-owner parked EEPROM persistence state owned exclusively by `Main`.
-///
-/// Because only `Main` reads or writes EEPROM (and only when parked for
-/// deferred writes), no `ReadToken`/`WriteToken` or 3-phase lock dance is needed.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveState {
+    Empty,
+    Ready,
+    RetryAfterRide,
+}
+
+/// Main owns this buffer through each synchronous EEPROM write. Only a new
+/// save request replaces the bytes, so volatile edits cannot change a retry.
+#[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub(super) struct ParkedConfigPersistence {
-    save: FloatOutBoyConfigImage,
-    has_save: bool,
-    retry_after: Option<SystemInstant>,
+    save: [u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    state: SaveState,
     restore: Option<RestoreKind>,
     lock: Option<bool>,
 }
@@ -54,29 +58,28 @@ pub(super) struct ParkedConfigPersistence {
 impl ParkedConfigPersistence {
     pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(ParkedConfigPersistence {
-            zeroed {},
-            save: FloatOutBoyConfigImage::defaults(),
-            has_save: false,
-            retry_after: None,
+            zeroed {
+                save: vescpkg_rs::pin_init::zeroed(),
+            },
+            state: SaveState::Empty,
             restore: None,
             lock: None,
         })
     }
 
     pub(super) fn retry_failed(&mut self) {
-        self.retry_after = None;
+        if self.state == SaveState::RetryAfterRide {
+            self.state = SaveState::Ready;
+        }
     }
 
-    pub(super) fn request_save(&mut self, image: &FloatOutBoyConfigImage) {
-        self.save = *image;
-        self.has_save = true;
-        self.retry_after = None;
+    fn request_save(&mut self, config: &FloatOutBoyConfig) {
+        config.encode_into_bytes(&mut self.save);
+        self.state = SaveState::Ready;
     }
 
     pub(super) fn supersede(&mut self) {
-        self.save = FloatOutBoyConfigImage::defaults();
-        self.has_save = false;
-        self.retry_after = None;
+        self.state = SaveState::Empty;
     }
 
     pub(super) fn queue_restore(&mut self, kind: RestoreKind) {
@@ -95,33 +98,19 @@ impl ParkedConfigPersistence {
             .or_else(|| self.restore.take())
     }
 
-    pub(super) const fn can_flush(&self, parked: bool) -> bool {
-        parked && self.has_save && self.retry_after.is_none()
+    pub(super) fn save_ready(&self) -> bool {
+        self.state == SaveState::Ready
     }
 
-    pub(super) fn take_ready_save(&mut self, parked: bool) -> Option<FloatOutBoyConfigImage> {
-        if self.can_flush(parked) {
-            self.has_save = false;
-            let image = self.save;
-            self.save = FloatOutBoyConfigImage::defaults();
-            Some(image)
-        } else {
-            None
+    pub(super) fn take_ready_save(&mut self) -> Option<&[u8; FLOAT_OUT_BOY_CONFIG_LEN]> {
+        if !self.save_ready() {
+            return None;
         }
-    }
-
-    pub(super) fn record_write_failed(
-        &mut self,
-        image: &FloatOutBoyConfigImage,
-        now: SystemInstant,
-    ) {
-        if !self.has_save {
-            self.save = *image;
-            self.has_save = true;
-        }
-        self.retry_after = Some(now);
+        self.state = SaveState::Empty;
+        Some(&self.save)
     }
 }
+
 pub(in crate::package) use vescpkg_rs::PersistedLoadOutcome as FloatOutBoyConfigLoadOutcome;
 
 // Startup fallback logging is reachable from `package_lib_init`; an extra call
@@ -198,12 +187,12 @@ pub(in crate::package) use super::config_tests::load_persisted_config;
 
 pub(in crate::package) fn store_persisted_config(
     effects: &FirmwareEffects,
-    config: &FloatOutBoyConfigImage,
+    config: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
     _proof: ParkedFlashProof,
 ) -> bool {
     let stored = effects
         .eeprom()
-        .write_signature_committed_prefix::<FLOAT_OUT_BOY_EEPROM_LEN>(config.as_bytes())
+        .write_signature_committed_prefix::<FLOAT_OUT_BOY_EEPROM_LEN>(config)
         .is_ok();
     log_config_message(
         effects,
@@ -340,15 +329,8 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn active_config_image(&self) -> FloatOutBoyConfigImage {
-        let mut image = FloatOutBoyConfigImage::defaults();
-        self.config.encode_to_image(&mut image);
-        image
-    }
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn request_active_config_persistence(&mut self) {
-        let image = self.active_config_image();
-        self.parked_persistence.request_save(&image);
+        self.parked_persistence.request_save(&self.config);
     }
 
     pub(in crate::package) fn queue_config_restore(&mut self, kind: RestoreKind) {
@@ -400,7 +382,6 @@ impl FloatOutBoyPackageState {
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn finish_parked_config_persistence(
         &mut self,
-        image: &FloatOutBoyConfigImage,
         stored: bool,
         now: SystemInstant,
     ) {
@@ -408,7 +389,7 @@ impl FloatOutBoyPackageState {
             self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
             self.start_internal_led_confirmation(now);
         } else {
-            self.parked_persistence.record_write_failed(image, now);
+            self.parked_persistence.state = SaveState::RetryAfterRide;
         }
     }
 
@@ -420,17 +401,30 @@ impl FloatOutBoyPackageState {
         migrate_imu: bool,
         should_terminate: bool,
     ) -> bool {
+        if !self.parked_persistence.save_ready() {
+            return false;
+        }
         let Some(proof) = self.prove_parked_for_config(now, should_terminate) else {
             return false;
         };
-        let Some(image) = self.parked_persistence.take_ready_save(true) else {
+        self.write_queued_config(io, proof, now, migrate_imu)
+    }
+
+    fn write_queued_config(
+        &mut self,
+        io: &FirmwareEffects,
+        proof: ParkedFlashProof,
+        now: SystemInstant,
+        migrate_imu: bool,
+    ) -> bool {
+        let Some(image) = self.parked_persistence.take_ready_save() else {
             return false;
         };
-        let stored = store_persisted_config(io, &image, proof);
+        let stored = store_persisted_config(io, image, proof);
         if migrate_imu {
             migrate_legacy_firmware_imu_settings(io);
         }
-        self.finish_parked_config_persistence(&image, stored, now);
+        self.finish_parked_config_persistence(stored, now);
         true
     }
 
@@ -478,20 +472,6 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn persist_active_config_for_lock(
-        &mut self,
-        io: &FirmwareEffects,
-        proof: ParkedFlashProof,
-        now: SystemInstant,
-    ) {
-        let image = self.active_config_image();
-        let stored = store_persisted_config(io, &image, proof);
-        migrate_legacy_firmware_imu_settings(io);
-        self.finish_parked_config_persistence(&image, stored, now);
-        self.alert_after_configure();
-    }
-
     pub(in crate::package) fn execute_queued_config_restore(
         &mut self,
         io: &FirmwareEffects,
@@ -517,8 +497,10 @@ impl FloatOutBoyPackageState {
             return false;
         }
         if let Some(proof) = lock_proof {
-            self.persist_active_config_for_lock(io, proof, now);
-            true
+            self.request_active_config_persistence();
+            let attempted = self.write_queued_config(io, proof, now, true);
+            self.alert_after_configure();
+            attempted
         } else {
             false
         }

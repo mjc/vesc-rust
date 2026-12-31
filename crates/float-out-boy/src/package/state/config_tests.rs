@@ -71,12 +71,19 @@ impl FloatOutBoyPackageState {
         self.idle_brake.set_brake_timer_ticks(brake);
     }
 
+    pub(in crate::package) fn active_config_image(&self) -> FloatOutBoyConfigImage {
+        self.config.to_image()
+    }
+
     pub(in crate::package) fn take_ready_config_persistence(
         &mut self,
         now: SystemInstant,
     ) -> Option<FloatOutBoyConfigImage> {
-        let parked = self.config_can_persist_now(now, false);
-        self.parked_persistence.take_ready_save(parked)
+        self.prove_parked_for_config(now, false)?;
+        self.parked_persistence
+            .take_ready_save()
+            .copied()
+            .map(FloatOutBoyConfigImage::from_raw_bytes)
     }
 
     pub(in crate::package) fn commit_custom_config(
@@ -85,8 +92,7 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
     ) {
         self.replace_active_config(config);
-        let image = config.to_image();
-        self.parked_persistence.request_save(&image);
+        self.request_active_config_persistence();
         self.idle_ticks = now;
     }
 
@@ -135,7 +141,7 @@ impl FloatOutBoyPackageState {
         let stored = vescpkg_rs::test_support::with_firmware_effects(|effects| {
             super::config_storage::store_persisted_config(
                 effects,
-                &image,
+                image.as_bytes(),
                 super::ParkedFlashProof::for_test(),
             )
         });
@@ -398,7 +404,7 @@ fn parked_flash_proof_is_zero_sized_and_requires_parked_idle() {
         .prove_parked_for_config(now, false)
         .expect("parked ready proves config write");
     assert!(firmware.with_effects(|effects| {
-        super::config_storage::store_persisted_config(effects, &saved, cfg_proof)
+        super::config_storage::store_persisted_config(effects, saved.as_bytes(), cfg_proof)
     }));
     let backup_proof = ready
         .prove_parked_for_backup(now, false)
@@ -541,7 +547,7 @@ fn queued_save_survives_a_failed_write_and_a_later_volatile_edit() {
         .expect("the initial config should begin writing");
     assert_eq!(active, first);
 
-    state.finish_parked_config_persistence(&active, false, now);
+    state.finish_parked_config_persistence(false, now);
     state.commit_custom_config(&FloatOutBoyConfig::from_image(&latest), now);
     state.replace_active_config(&FloatOutBoyConfig::from_image(&first));
 
@@ -550,7 +556,7 @@ fn queued_save_survives_a_failed_write_and_a_later_volatile_edit() {
         .take_ready_config_persistence(now)
         .expect("a distinct config changed after the failed write");
     assert_eq!(queued, latest);
-    state.finish_parked_config_persistence(&queued, true, now);
+    state.finish_parked_config_persistence(true, now);
     assert!(state.take_ready_config_persistence(now).is_none());
     assert_eq!(state.active_config_image(), first);
 }
@@ -634,6 +640,9 @@ fn failed_deferred_config_waits_for_another_ride_before_retrying() {
         SystemInstant::from_ticks(brake_delay + 1)
     ));
     let writes_after_failure = firmware.eeprom_write_count();
+    // A volatile edit after the failure must not change the bytes retried next ride.
+    state.replace_active_config(&FloatOutBoyConfig::defaults());
+    assert_ne!(state.active_config_image(), pending);
     assert!(!persist_deferred_config_for_test(
         &mut state,
         &firmware,
