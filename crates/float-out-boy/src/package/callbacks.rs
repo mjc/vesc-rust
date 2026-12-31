@@ -16,6 +16,14 @@ pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
 // The last two bytes hold payload length and command order in the same snapshot.
 pub(super) type PendingTune = PackedWords<{ (RT_TUNE_FULL_MAX_LEN + 2).div_ceil(4) }>;
 
+#[derive(Debug)]
+pub(in crate::package) struct OtherTune {
+    pub(super) core: [u8; 12],
+    pub(super) input: u8,
+    pub(super) flags: u8,
+    pub(super) len: u8, // 12, 14, or 15 (wire byte 13 is unused)
+}
+
 /// Discrete commands stay ordered. Runtime tune packets share one mailbox.
 #[derive(Debug)]
 pub(in crate::package) enum MainCommand {
@@ -26,8 +34,7 @@ pub(in crate::package) enum MainCommand {
     Flywheel(FloatOutBoyFlywheelRequest),
     TuneDefaults,
     TuneTilt(InlineBytes<6>),
-    TuneOther(InlineBytes<14>),
-    TuneOtherWithFlags([u8; 15]),
+    TuneOther(OtherTune),
     Booster([u8; 4]),
     ChargingState(ChargingStateCommand),
     Remote(i8),
@@ -49,14 +56,40 @@ impl MainCommand {
                 | Self::Booster(_)
                 | Self::TuneTilt(_)
                 | Self::TuneOther(_)
-                | Self::TuneOtherWithFlags(_)
         )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LcmSyncFlags(u8);
+
+impl LcmSyncFlags {
+    const EXTERNAL_LEDS_ENABLED: u8 = 1 << 0;
+    const LIGHTS_OFF_WHEN_LIFTED: u8 = 1 << 1;
+
+    fn from_snapshot(sync: LcmSyncSnapshot) -> Self {
+        let mut bits = 0;
+        if sync.external_leds_enabled {
+            bits |= Self::EXTERNAL_LEDS_ENABLED;
+        }
+        if sync.lights_off_when_lifted {
+            bits |= Self::LIGHTS_OFF_WHEN_LIFTED;
+        }
+        Self(bits)
+    }
+
+    const fn external_leds_enabled(self) -> bool {
+        self.0 & Self::EXTERNAL_LEDS_ENABLED != 0
+    }
+
+    const fn lights_off_when_lifted(self) -> bool {
+        self.0 & Self::LIGHTS_OFF_WHEN_LIFTED != 0
     }
 }
 
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
-    lcm_config: LcmSyncSnapshot,
+    lcm_flags: LcmSyncFlags,
     main_cmd_tx: vescpkg_rs::ProducerPerm<MainCmdProdTag>,
     lights_override_mask: u8,
     lights_override_value: u8,
@@ -70,7 +103,7 @@ impl FloatOutBoyAppData {
     ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(FloatOutBoyAppData {
             lcm: lcm::LcmState::init_in_place(),
-            lcm_config: LcmSyncSnapshot::default(),
+            lcm_flags: LcmSyncFlags::default(),
             main_cmd_tx: perms.main_cmd_tx,
             lights_override_mask: 0,
             lights_override_value: 0,
@@ -80,10 +113,10 @@ impl FloatOutBoyAppData {
     }
 
     #[inline]
-    fn sync_lcm(&mut self, shared: &FloatOutBoyShared) -> LcmSyncSnapshot {
+    fn sync_lcm(&mut self, shared: &FloatOutBoyShared) -> LcmSyncFlags {
         let sync = shared.lcm_sync.swap(LcmSyncSnapshot::default());
         if sync.pending {
-            self.lcm_config = sync;
+            self.lcm_flags = LcmSyncFlags::from_snapshot(sync);
             self.lcm.set_configured_brightness(
                 sync.external_leds_enabled,
                 [
@@ -93,15 +126,18 @@ impl FloatOutBoyAppData {
                 ],
             );
         }
-        self.lcm_config
+        self.lcm_flags
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn stage_runtime_tune(&self, shared: &FloatOutBoyShared, payload: &[u8]) {
-        let mut words = PendingTune::from_bytes_le(payload);
+        let mut words = PendingTune::ZERO;
+        let len = payload.len().min(RT_TUNE_FULL_MAX_LEN);
+        words.pack_from(payload.get(..len).unwrap_or(payload));
         words.with_bytes_le_mut(|bytes| {
             // Store length and order in the last word, overwriting any wire extension.
-            if let Some([len, edits]) = bytes.last_chunk_mut::<2>() {
-                *len = u8::try_from(payload.len().min(RT_TUNE_FULL_MAX_LEN)).unwrap_or_default();
+            if let Some([len_byte, edits]) = bytes.last_chunk_mut::<2>() {
+                *len_byte = u8::try_from(len).unwrap_or_default();
                 *edits = self.tune_order;
             }
         });
@@ -151,6 +187,7 @@ fn float_out_boy_command(
         Command::TuneTilt => payload.len() >= 5,
         Command::GetAllData => payload.len() == 1,
         Command::Lock | Command::Handtest => !payload.is_empty(),
+        Command::Booster => payload.len() == 4,
         Command::Flywheel => payload.len() >= 6,
         _ => true,
     };
@@ -160,24 +197,31 @@ fn float_out_boy_command(
     Ok(Some((command, payload)))
 }
 
+#[cfg_attr(target_arch = "arm", inline(never))]
 fn log_float_out_boy_command_header_error(
     effects: &vescpkg_rs::FirmwareEffects,
     error: FloatOutBoyCommandHeaderError,
 ) {
-    let mut log = vescpkg_rs::FirmwareLog::<64>::new();
-    match error {
-        FloatOutBoyCommandHeaderError::Truncated(len) => {
-            log.write_bytes(b"Received command data too short: ");
-            log.write_bytes(if len == 0 { b"0 bytes." } else { b"1 byte." });
-        }
-        FloatOutBoyCommandHeaderError::InvalidLength(len) => {
-            log.write_bytes(b"Command data length incorrect: ");
-            log.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
-        }
+    let (prefix, value, suffix): (&[u8], u32, &[u8]) = match error {
+        FloatOutBoyCommandHeaderError::Truncated(len) => (
+            b"Received command data too short: ",
+            u32::try_from(len).unwrap_or(u32::MAX),
+            if len == 0 { b" bytes." } else { b" byte." },
+        ),
+        FloatOutBoyCommandHeaderError::InvalidLength(len) => (
+            b"Command data length incorrect: ",
+            u32::try_from(len).unwrap_or(u32::MAX),
+            b"",
+        ),
         FloatOutBoyCommandHeaderError::InvalidPackageId(package_id) => {
-            log.write_bytes(b"Invalid Package ID: ");
-            log.write_u8_decimal(package_id);
+            (b"Invalid Package ID: ", u32::from(package_id), b"")
         }
+    };
+    let mut log = vescpkg_rs::FirmwareLog::<64>::new();
+    log.write_bytes(prefix);
+    log.write_u32(value);
+    if !suffix.is_empty() {
+        log.write_bytes(suffix);
     }
     let _ = log.flush(effects);
 }
@@ -188,6 +232,7 @@ pub(super) enum TuneCommand {
     Runtime,
     Tilt,
     Other,
+    Booster,
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -225,7 +270,7 @@ fn handle_lcm_poll_packet(
         return false;
     };
     if data.ride_state().run_state() != crate::protocol::FloatOutBoyRunState::Running
-        && sync.lights_off_when_lifted
+        && sync.lights_off_when_lifted()
         && let Some(imu) = shared
             .imu_to_main
             .read_into_uninit(&mut core::mem::MaybeUninit::uninit())
@@ -234,8 +279,8 @@ fn handle_lcm_poll_packet(
         *data = data.with_pitch(imu.pitch);
     }
     app_data.lcm.encode_poll_reply(
-        sync.external_leds_enabled,
-        sync.lights_off_when_lifted,
+        sync.external_leds_enabled(),
+        sync.lights_off_when_lifted(),
         data,
         payload,
         telemetry,
@@ -249,7 +294,11 @@ fn handle_lcm_light_info_packet(
     reply: &mut vescpkg_rs::AppDataReply<'_>,
 ) -> bool {
     let sync = app_data.sync_lcm(shared);
-    lcm::encode_light_info_reply(sync.external_leds_enabled, app_data.lcm.brightness(), reply)
+    lcm::encode_light_info_reply(
+        sync.external_leds_enabled(),
+        app_data.lcm.brightness(),
+        reply,
+    )
 }
 
 fn handle_lcm_device_info_packet(
@@ -259,7 +308,7 @@ fn handle_lcm_device_info_packet(
 ) -> bool {
     let sync = app_data.sync_lcm(shared);
     lcm::encode_device_info_reply(
-        sync.external_leds_enabled.then_some(app_data.lcm.name()),
+        sync.external_leds_enabled().then_some(app_data.lcm.name()),
         reply,
     )
 }
@@ -375,22 +424,31 @@ where
             app_data.stage_runtime_tune(shared, payload);
             true
         }
-        Command::TuneTilt => enqueue(MainCommand::TuneTilt(InlineBytes::from_prefix(payload))),
-        Command::TuneOther => enqueue(match payload.first_chunk() {
-            Some(&full) => MainCommand::TuneOtherWithFlags(full),
-            None => MainCommand::TuneOther(InlineBytes::from_prefix(payload)),
-        }),
-        Command::Booster => {
-            if let Ok(bytes) = payload.try_into() {
-                enqueue(MainCommand::Booster(bytes))
-            } else {
-                log_float_out_boy_command_header_error(
-                    ctx.io,
-                    FloatOutBoyCommandHeaderError::InvalidLength(bytes.len()),
-                );
-                false
+        Command::TuneTilt => {
+            let mut cmd = MainCommand::TuneTilt(InlineBytes::EMPTY);
+            if let MainCommand::TuneTilt(bytes) = &mut cmd {
+                let _ = bytes.set_prefix(payload);
             }
+            enqueue(cmd)
         }
+        Command::TuneOther => payload
+            .split_first_chunk::<12>()
+            .is_some_and(|(&core, rest)| {
+                let (input, flags, len) = match rest {
+                    [] | [_] => (0, 0, 12),
+                    [input, _] => (*input, 0, 14),
+                    [input, _, flags, ..] => (*input, *flags, 15),
+                };
+                enqueue(MainCommand::TuneOther(OtherTune {
+                    core,
+                    input,
+                    flags,
+                    len,
+                }))
+            }),
+        Command::Booster => payload
+            .try_into()
+            .is_ok_and(|bytes| enqueue(MainCommand::Booster(bytes))),
         Command::ChargingState => ChargingStateCommand::decode(payload)
             .is_some_and(|reading| enqueue(MainCommand::ChargingState(reading))),
         Command::Remote => payload
@@ -424,7 +482,7 @@ where
             let sync = app_data.sync_lcm(shared);
             app_data
                 .lcm
-                .apply_light_control(sync.external_leds_enabled, payload);
+                .apply_light_control(sync.external_leds_enabled(), payload);
             true
         }
         Command::LcmDeviceInfo => handle_lcm_device_info_packet(app_data, shared, reply),

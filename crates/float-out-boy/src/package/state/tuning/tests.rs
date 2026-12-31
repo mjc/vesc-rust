@@ -121,9 +121,15 @@ fn booster_tune_command_updates_config_and_side_effects() {
     use crate::package::test_support::board;
     use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 
+    use crate::package::callbacks::TuneCommand;
+
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::INITIAL;
-    state.apply_booster_tune([0xA3, 0x04, 0x21, 0xF2]);
+    assert!(state.apply_tune_config(
+        TuneCommand::Booster,
+        &[0xA3, 0x04, 0x21, 0xF2],
+        vescpkg_rs::SystemInstant::from_ticks(1),
+    ));
     assert_eq!(state.imu_cfg_ver, vescpkg_rs::SeqlockVersion::UNINITIALIZED);
     assert!(state.active_config_dirty);
     assert_f32_eq!(state.config.balance().booster_angle().as_degrees(), 8.0);

@@ -1902,6 +1902,7 @@ impl FloatOutBoyPackageState {
         restore_kind
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn handle_remote_command(&mut self, now: SystemInstant, value: i8) {
         self.remote_control.apply_command(
             now,

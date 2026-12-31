@@ -1027,14 +1027,11 @@ mod proptests {
                 0 => TuneCommand::Defaults,
                 1 => TuneCommand::Runtime,
                 2 => TuneCommand::Tilt,
-                _ => TuneCommand::Other,
+                3 => TuneCommand::Other,
+                _ => TuneCommand::Booster,
             };
             let mut state = new_state();
-            if command_index == 4 {
-                if let Ok(bytes) = payload.as_slice().try_into() {state.apply_booster_tune(bytes);}
-            } else {
-                let _ = state.apply_tune_config(command, &payload, SystemInstant::from_ticks(1));
-            }
+            let _ = state.apply_tune_config(command, &payload, SystemInstant::from_ticks(1));
 
             let bytes = state.serialized_config();
             prop_assert_eq!(&bytes[..4], &[0x19, 0x1a, 0x6c, 0x1b]);

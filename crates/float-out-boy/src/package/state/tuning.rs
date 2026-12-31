@@ -436,16 +436,6 @@ impl<'a> RuntimeTune<'a> {
 }
 
 impl FloatOutBoyPackageState {
-    pub(in crate::package) fn apply_booster_tune(&mut self, payload: [u8; 4]) {
-        if self.all_data_payloads.ride_state().mode() != FloatOutBoyMode::Normal {
-            return;
-        }
-        edit_booster_tune(&mut self.config, payload);
-        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
-        self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
-        self.active_config_dirty = true;
-    }
-
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn apply_tune_config(
         &mut self,
@@ -466,14 +456,21 @@ impl FloatOutBoyPackageState {
                 self.active_config_dirty = true;
                 return true;
             }
+            TuneCommand::Booster => {
+                let Ok(bytes) = payload.try_into() else {
+                    return false;
+                };
+                edit_booster_tune(&mut self.config, bytes);
+                self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+                self.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
+                self.active_config_dirty = true;
+                return true;
+            }
             TuneCommand::Other => {
                 if !edit_other_tune(&mut self.config, payload) {
                     return false;
                 }
-                self.beeper.set_enabled(self.config.beeper_enabled());
-                self.idle_ticks = now;
                 self.active_config_dirty = true;
-                return true;
             }
             TuneCommand::Defaults => {
                 if running {
@@ -492,9 +489,11 @@ impl FloatOutBoyPackageState {
                 }
             }
         }
-        // Runtime packets can change modifier filter speeds and time constants.
-        self.reconfigure_active_config();
-        if command == TuneCommand::Defaults {
+        if command != TuneCommand::Other {
+            // Runtime packets can change modifier filter speeds and time constants.
+            self.reconfigure_active_config();
+        }
+        if matches!(command, TuneCommand::Defaults | TuneCommand::Other) {
             self.beeper.set_enabled(self.config.beeper_enabled());
         }
         self.idle_ticks = now;

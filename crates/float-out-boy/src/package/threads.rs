@@ -242,13 +242,18 @@ fn drain_main_cmd_queue(
             MainCommand::TuneTilt(bytes) => {
                 state.apply_tune_config(TuneCommand::Tilt, bytes.as_slice(), now);
             }
-            MainCommand::TuneOther(bytes) => {
-                state.apply_tune_config(TuneCommand::Other, bytes.as_slice(), now);
+            MainCommand::TuneOther(other) => {
+                let mut buf = [0_u8; 15];
+                buf[..12].copy_from_slice(&other.core);
+                buf[12] = other.input;
+                buf[14] = other.flags;
+                if let Some(slice) = buf.get(..usize::from(other.len)) {
+                    state.apply_tune_config(TuneCommand::Other, slice, now);
+                }
             }
-            MainCommand::TuneOtherWithFlags(bytes) => {
-                state.apply_tune_config(TuneCommand::Other, &bytes, now);
+            MainCommand::Booster(bytes) => {
+                state.apply_tune_config(TuneCommand::Booster, &bytes, now);
             }
-            MainCommand::Booster(bytes) => state.apply_booster_tune(bytes),
             MainCommand::ChargingState(reading) => {
                 state.handle_charging_state_command(now, reading);
             }
