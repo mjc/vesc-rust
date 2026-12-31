@@ -110,7 +110,7 @@ pub(crate) fn spawn_float_out_boy_threads(
         .with_mut(&mut tokens.main_seed.main_state, |state| {
             state.motor_config = snapshot_motor_config(telemetry, settings);
             state.initialize_balance_filter(orientation);
-            shared.publish_snapshots(state, &mut tokens.main_seed.tx, None, true);
+            shared.publish_initial(state, &mut tokens.main_seed.tx);
         });
     ctx.spawn_worker::<FloatOutBoyMainWorker, MAIN_WORKER_WORKING_AREA_BYTES>(
         vescpkg_rs::thread_name!("FOB main"),
@@ -400,13 +400,15 @@ pub(super) fn prepare_main_thread_state_tick(
 }
 
 struct MainStartupOutcome {
+    main_state: vescpkg_rs::OwnerPerm<super::state::MainStateTag>,
+    publisher: super::state::RunningPublisher,
     beeper_pin: Option<vescpkg_rs::OwnedDigitalOutputPin>,
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn run_main_thread_startup(
     shared: &FloatOutBoyShared,
-    seed: &mut MainWorkerSeed,
+    mut seed: MainWorkerSeed,
     firmware: Firmware,
     io: &mut FirmwareEffects,
 ) -> Option<MainStartupOutcome> {
@@ -429,22 +431,27 @@ fn run_main_thread_startup(
     let imu_frequency = firmware.settings().imu_sample_rate();
     let frequency_epoch = firmware.clock().now();
     // Publish startup config immediately so the aux thread initializes LEDs.
-    let imu_filter_frequency = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        state.engage_ticks = startup_time;
-        state.last_idle_ticks = startup_time;
-        state.finish_startup_configure();
-        drain_bms_sample_mailbox(shared, state);
-        let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
-        shared.publish_snapshots(state, &mut seed.tx, Some(frequency_epoch), true);
-        rate
-    })?;
+    let (imu_filter_frequency, publisher) =
+        shared.main_state.with_mut(&mut seed.main_state, |state| {
+            state.engage_ticks = startup_time;
+            state.last_idle_ticks = startup_time;
+            state.finish_startup_configure();
+            drain_bms_sample_mailbox(shared, state);
+            let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
+            (rate, shared.publish_ready(state, seed.tx, frequency_epoch))
+        })?;
     shared.configure_data_recorder_sample_rate(imu_filter_frequency, io);
     shared.signal_startup();
-    Some(MainStartupOutcome { beeper_pin })
+    Some(MainStartupOutcome {
+        main_state: seed.main_state,
+        publisher,
+        beeper_pin,
+    })
 }
 
 pub(crate) struct FloatOutBoyMainWorker {
-    seed: MainWorkerSeed,
+    main_state: vescpkg_rs::OwnerPerm<super::state::MainStateTag>,
+    publisher: super::state::RunningPublisher,
     beeper_pin: Option<vescpkg_rs::OwnedDigitalOutputPin>,
     timing: FixedRateLoopTiming,
     loop_timer: vescpkg_rs::HighResInstant,
@@ -537,54 +544,45 @@ impl FloatOutBoyMainWorker {
             ..MainTickOutputs::default()
         };
         let clock = firmware.clock();
-        let _ = shared
-            .main_state
-            .with_mut(&mut self.seed.main_state, |state| {
-                let drain_now = clock.now();
-                let should_terminate = firmware.threads().should_terminate();
-                let wrote_in_drain = drain_main_inputs(
-                    shared,
-                    &mut self.seed.tx.rx,
-                    &mut self.tune_order,
+        let _ = shared.main_state.with_mut(&mut self.main_state, |state| {
+            let drain_now = clock.now();
+            let should_terminate = firmware.threads().should_terminate();
+            let wrote_in_drain = drain_main_inputs(
+                shared,
+                self.publisher.receiver(),
+                &mut self.tune_order,
+                state,
+                io,
+                drain_now,
+                should_terminate,
+            );
+            shared.with_imu_sample(|sample| state.ingest_imu_telemetry(sample));
+            // Read time after ingesting IMU telemetry so a sample committed
+            // during sampling or drain cannot appear to be in the future.
+            let now = clock.now();
+            prepare_main_thread_state_tick_at(state, firmware, input, &sample, now, &mut outputs);
+            let wrote_in_persistence =
+                execute_pending_persistence(state, io, now, should_terminate);
+            if !wrote_in_drain && !wrote_in_persistence {
+                maybe_store_odometer_backup(
                     state,
                     io,
-                    drain_now,
-                    should_terminate,
-                );
-                shared.with_imu_sample(|sample| state.ingest_imu_telemetry(sample));
-                // Read time after ingesting IMU telemetry so a sample committed
-                // during sampling or drain cannot appear to be in the future.
-                let now = clock.now();
-                prepare_main_thread_state_tick_at(
-                    state,
                     firmware,
-                    input,
-                    &sample,
                     now,
-                    &mut outputs,
+                    should_terminate,
+                    &mut self.backup_odometer,
+                    &mut self.backup_failed_at,
                 );
-                let wrote_in_persistence =
-                    execute_pending_persistence(state, io, now, should_terminate);
-                if !wrote_in_drain && !wrote_in_persistence {
-                    maybe_store_odometer_backup(
-                        state,
-                        io,
-                        firmware,
-                        now,
-                        should_terminate,
-                        &mut self.backup_odometer,
-                        &mut self.backup_failed_at,
-                    );
-                }
-                if check_freq
-                    && let Some(rate) = state.check_frequency_tracking(state.is_running(), now)
-                {
-                    outputs.recorder_sample_rate = Some(rate);
-                }
-                outputs.beeper_level =
-                    take_beeper_output(state, &mut outputs.beeper_configured, outputs.alert_level);
-                shared.publish_snapshots(state, &mut self.seed.tx, Some(now), false);
-            });
+            }
+            if check_freq
+                && let Some(rate) = state.check_frequency_tracking(state.is_running(), now)
+            {
+                outputs.recorder_sample_rate = Some(rate);
+            }
+            outputs.beeper_level =
+                take_beeper_output(state, &mut outputs.beeper_configured, outputs.alert_level);
+            self.publisher.publish_tick(shared, state, now);
+        });
 
         if let Some(rate) = outputs.recorder_sample_rate {
             shared.configure_data_recorder_sample_rate(rate, io);
@@ -608,15 +606,19 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyMainWorker {
 
     fn start(
         shared: &FloatOutBoyShared,
-        mut seed: Self::Seed,
+        seed: Self::Seed,
         fw: &Firmware,
         io: &mut FirmwareEffects,
     ) -> Option<Self> {
-        let MainStartupOutcome { beeper_pin } =
-            run_main_thread_startup(shared, &mut seed, *fw, io)?;
+        let MainStartupOutcome {
+            main_state,
+            publisher,
+            beeper_pin,
+        } = run_main_thread_startup(shared, seed, *fw, io)?;
         let backup_odometer = fw.telemetry().odometer();
         let mut worker = Self {
-            seed,
+            main_state,
+            publisher,
             beeper_pin,
             timing: FixedRateLoopTiming::from_sample_rate(
                 crate::config::FLOAT_OUT_BOY_MAIN_THREAD_SAMPLE_RATE,

@@ -698,6 +698,28 @@ pub(in crate::package) struct MainPublishPerms {
 
 const _: () = assert!(core::mem::size_of::<MainPublishPerms>() == 0);
 
+/// A worker gets its tick publisher only after publishing the startup snapshots.
+pub(in crate::package) struct RunningPublisher(MainPublishPerms);
+
+const _: () = assert!(core::mem::size_of::<RunningPublisher>() == 0);
+
+impl RunningPublisher {
+    pub(in crate::package) fn receiver(
+        &mut self,
+    ) -> &mut vescpkg_rs::ConsumerPerm<MainConsumerTag> {
+        &mut self.0.rx
+    }
+
+    pub(in crate::package) fn publish_tick(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        state: &mut FloatOutBoyPackageState,
+        now: SystemInstant,
+    ) {
+        shared.publish_snapshots(state, &mut self.0, Some(now));
+    }
+}
+
 /// Zero-sized capability bundle handed exclusively to `FloatOutBoyMainWorker`.
 pub struct MainWorkerSeed {
     pub(in crate::package) main_state: vescpkg_rs::OwnerPerm<MainStateTag>,
@@ -925,34 +947,49 @@ impl FloatOutBoyShared {
         self.runtime_flags.store(snapshot);
     }
 
-    /// Publish lock-free snapshots owned by `Main`.
-    ///
-    /// When `force_all` is true and `aux_time` is `None`, publishes pre-worker
-    /// snapshots (skipping `main_to_aux`). When `force_all` is true and
-    /// `aux_time` is `Some(t)`, publishes every snapshot including
-    /// `main_to_aux`. When `force_all` is false, publishes steady-state tick
-    /// snapshots gated by dirty flags.
+    pub(in crate::package) fn publish_initial(
+        &self,
+        state: &mut FloatOutBoyPackageState,
+        tx: &mut MainPublishPerms,
+    ) {
+        state.active_config_dirty = true;
+        state.alerts_dirty = true;
+        self.publish_snapshots(state, tx, None);
+    }
+
+    pub(in crate::package) fn publish_ready(
+        &self,
+        state: &mut FloatOutBoyPackageState,
+        mut tx: MainPublishPerms,
+        now: SystemInstant,
+    ) -> RunningPublisher {
+        state.active_config_dirty = true;
+        state.alerts_dirty = true;
+        state.main_to_aux_publish = AuxPublishState::Pending;
+        self.publish_snapshots(state, &mut tx, Some(now));
+        RunningPublisher(tx)
+    }
+
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn publish_snapshots(
+    fn publish_snapshots(
         &self,
         state: &mut FloatOutBoyPackageState,
         tx: &mut MainPublishPerms,
         aux_time: Option<SystemInstant>,
-        force_all: bool,
     ) {
         self.publish_main_to_imu(state, tx);
         self.publish_ride_telemetry(state, &mut tx.tx);
-        if force_all || state.active_config_dirty {
+        if state.active_config_dirty {
             self.publish_active_config(state, &mut tx.tx);
         }
         if let Some(seq) = state.pending_config_ack.take() {
             self.pending_config.mark_applied(seq);
         }
-        if force_all || state.alerts_dirty {
+        if state.alerts_dirty {
             self.publish_alerts_history(state, &mut tx.tx);
         }
         self.store_runtime_flags(state.runtime_flags_snapshot());
-        if (force_all && aux_time.is_some()) || (!force_all && state.should_publish_main_to_aux()) {
+        if aux_time.is_some() && state.should_publish_main_to_aux() {
             self.publish_main_to_aux(state, &mut tx.tx, aux_time);
         }
         if let Some(update) = state.pending_lcm.take() {

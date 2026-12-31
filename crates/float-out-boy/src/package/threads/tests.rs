@@ -68,7 +68,7 @@ pub(in crate::package) fn flush_main_inputs_for_test(
             should_terminate,
         );
         let _ = execute_pending_persistence(state, io, now, should_terminate);
-        shared.publish_snapshots(state, &mut seed.tx, None, true);
+        shared.publish_initial(state, &mut seed.tx);
         shared.publish_main_to_aux(state, &mut seed.tx.tx, None);
     });
 }
@@ -1198,6 +1198,12 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
     assert!(state.store_serialized_config(&bytes));
     let (shared, _, _, tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
     let mut seed = tokens.main_seed;
+    let mut publisher = shared
+        .main_state
+        .with_mut(&mut seed.main_state, |state| {
+            shared.publish_ready(state, seed.tx, SystemInstant::default())
+        })
+        .unwrap();
     let mut tick = |limits: Option<crate::package::state::MotorConfigSnapshot>| {
         shared
             .main_state
@@ -1205,12 +1211,7 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
                 if let Some(config) = limits {
                     state.ingest_motor_config(config);
                 }
-                shared.publish_snapshots(
-                    state,
-                    &mut seed.tx,
-                    Some(SystemInstant::default()),
-                    false,
-                );
+                publisher.publish_tick(&shared, state, SystemInstant::default());
             })
             .unwrap();
         shared.main_to_aux.version()

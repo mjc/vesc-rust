@@ -150,7 +150,7 @@ impl FloatOutBoyShared {
                 let prev_dirty = state.active_config_dirty;
                 let prev_alerts_dirty = state.alerts_dirty;
                 let prev_published = state.main_to_aux_publish;
-                self.publish_snapshots(state, &mut seed.tx, None, true);
+                self.publish_initial(state, &mut seed.tx);
                 self.publish_main_to_aux(state, &mut seed.tx.tx, None);
                 state.active_config_dirty = prev_dirty;
                 state.alerts_dirty = prev_alerts_dirty;
