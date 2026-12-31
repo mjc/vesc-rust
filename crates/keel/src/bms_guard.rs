@@ -107,6 +107,7 @@ impl BmsStatus {
             }
         }
     }
+    #[cfg(feature = "alloc")]
     pub(crate) const fn led_fault(self) -> bool {
         match self.availability {
             BmsAvailability::TimedOut => true,

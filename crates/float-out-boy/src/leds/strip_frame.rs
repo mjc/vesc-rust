@@ -182,6 +182,7 @@ impl FloatOutBoyLedStripFrame {
     }
 
     /// Initialize an empty cleared frame directly in place.
+    #[cfg(feature = "alloc")]
     pub(crate) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(FloatOutBoyLedStripFrame {
             zeroed {

@@ -1,15 +1,18 @@
-use crate::leds::{
-    FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedUpdate,
-    FloatOutBoyLedsConfig,
-};
+#[cfg(feature = "alloc")]
+use crate::leds::FloatOutBoyLedRenderer;
+use crate::leds::{FloatOutBoyHardwareLedsConfig, FloatOutBoyLedUpdate, FloatOutBoyLedsConfig};
 #[cfg(test)]
 use vescpkg_rs::FirmwareMotorTelemetry;
-use vescpkg_rs::{SystemInstant, TickDuration, VescSeconds};
+#[cfg(feature = "alloc")]
+use vescpkg_rs::VescSeconds;
+use vescpkg_rs::{SystemInstant, TickDuration};
 
 use super::FloatOutBoyPackageState;
 
+#[cfg(feature = "alloc")]
 mod driver;
 
+#[cfg(feature = "alloc")]
 use driver::FloatOutBoyInternalLedDriver;
 
 const CONFIRMATION_COOLDOWN: TickDuration = TickDuration::saturating_from_millis(800);
@@ -123,17 +126,26 @@ pub(in crate::package) struct InternalLedStepOutcome {
 #[derive(Debug)]
 #[cfg_attr(test, derive(Default))]
 pub(in crate::package) struct FloatOutBoyInternalLedOwner {
+    #[cfg(feature = "alloc")]
     renderer: FloatOutBoyLedRenderer,
     config: FloatOutBoyLedsConfig,
+    #[cfg(feature = "alloc")]
     driver: Option<FloatOutBoyInternalLedDriver>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "alloc"))]
     pub(in crate::package) last_step_painted: bool,
 }
 
 impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn default_in_place()
     -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
-        #[cfg(not(test))]
+        #[cfg(not(feature = "alloc"))]
+        {
+            vescpkg_rs::init_zeroed_in_place!(FloatOutBoyInternalLedOwner {
+                zeroed {},
+                config: FloatOutBoyLedsConfig::default(),
+            })
+        }
+        #[cfg(all(not(test), feature = "alloc"))]
         {
             vescpkg_rs::init_zeroed_in_place!(FloatOutBoyInternalLedOwner {
                 zeroed {
@@ -143,7 +155,7 @@ impl FloatOutBoyInternalLedOwner {
                 driver: None,
             })
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "alloc"))]
         {
             vescpkg_rs::init_zeroed_in_place!(FloatOutBoyInternalLedOwner {
                 zeroed {
@@ -156,6 +168,13 @@ impl FloatOutBoyInternalLedOwner {
         }
     }
 
+    pub(in crate::package) fn config_mut(&mut self) -> &mut FloatOutBoyLedsConfig {
+        &mut self.config
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn is_operational(&self) -> bool {
         self.driver
             .as_ref()
@@ -177,10 +196,6 @@ impl FloatOutBoyInternalLedOwner {
             self.driver = None;
         }
         closed
-    }
-
-    pub(in crate::package) fn config_mut(&mut self) -> &mut FloatOutBoyLedsConfig {
-        &mut self.config
     }
 
     pub(in crate::package) fn needs_frame(&self) -> bool {
@@ -241,8 +256,10 @@ impl FloatOutBoyInternalLedOwner {
             }
         }
     }
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn step_outcome(
         &self,
         confirmation: Option<SystemInstant>,
@@ -256,7 +273,6 @@ impl FloatOutBoyInternalLedOwner {
         }
     }
 
-    #[cfg(test)]
     fn configure_in_place(
         &mut self,
         hardware: &FloatOutBoyHardwareLedsConfig,
@@ -266,12 +282,14 @@ impl FloatOutBoyInternalLedOwner {
         let _ = self.open_with_hardware(hardware);
     }
 
-    #[cfg(test)]
     pub(in crate::package) fn needs_frame_for(&self, command: &LedCommand) -> bool {
         match command {
             LedCommand::Replace { configuration } => {
                 configuration.as_ref().is_some_and(|(_, c)| c.on)
             }
+            #[cfg(not(feature = "alloc"))]
+            LedCommand::UpdateConfig(_) => false,
+            #[cfg(feature = "alloc")]
             LedCommand::UpdateConfig(next) => {
                 self.driver.is_some() && self.renderer.needs_frame(next)
             }
@@ -280,7 +298,6 @@ impl FloatOutBoyInternalLedOwner {
     }
 
     /// Apply a snapshot outside the package state lock and return status for publication.
-    #[cfg(test)]
     pub(in crate::package) fn run_step(
         &mut self,
         snapshot: &InternalLedStepSnapshot,
@@ -293,7 +310,7 @@ impl FloatOutBoyInternalLedOwner {
                 let mut opened = false;
                 if closed && let Some((hardware, config)) = configuration {
                     self.configure_in_place(hardware, config);
-                    opened = self.driver.is_some();
+                    opened = self.is_operational();
                 }
                 (!closed, opened)
             }
@@ -305,7 +322,10 @@ impl FloatOutBoyInternalLedOwner {
         };
 
         if retry_refresh {
-            self.last_step_painted = false;
+            #[cfg(feature = "alloc")]
+            {
+                self.last_step_painted = false;
+            }
         } else {
             let input = snapshot.frame.map(|mut frame| {
                 frame.distance = telemetry.signed_trip_distance().distance().as_meters();
@@ -330,9 +350,44 @@ impl FloatOutBoyInternalLedOwner {
     }
 }
 
+#[cfg(not(feature = "alloc"))]
+#[expect(
+    clippy::unused_self,
+    reason = "the aux worker uses the same interface without a physical strip"
+)]
+impl FloatOutBoyInternalLedOwner {
+    pub(in crate::package) fn needs_frame(&self) -> bool {
+        false
+    }
+    pub(in crate::package) fn is_operational(&self) -> bool {
+        false
+    }
+    pub(in crate::package) fn uses_b6(&self) -> bool {
+        false
+    }
+    pub(in crate::package) fn close_driver(&mut self) -> bool {
+        true
+    }
+    pub(in crate::package) fn open_with_hardware(
+        &mut self,
+        _: &FloatOutBoyHardwareLedsConfig,
+    ) -> bool {
+        false
+    }
+    pub(in crate::package) fn render_step(
+        &mut self,
+        _: Option<SystemInstant>,
+        _: Option<&FloatOutBoyLedUpdate>,
+        _: f32,
+        _: bool,
+    ) {
+    }
+}
+
 impl FloatOutBoyPackageState {
     fn configured_for_b6(&self) -> bool {
-        self.config.hardware_led_mode().uses_internal_leds()
+        cfg!(feature = "alloc")
+            && self.config.hardware_led_mode().uses_internal_leds()
             && self.config.hardware_led_pin() == crate::leds::FloatOutBoyLedPin::B6
     }
 
@@ -347,12 +402,16 @@ impl FloatOutBoyPackageState {
         }
         // The AppUI can query Info only once, before the first aux tick. Use
         // wiring viability until setup finishes, then honor actual open failures.
-        if let Some(operational) = self.internal_leds.operational {
-            return operational;
+        #[cfg(feature = "alloc")]
+        {
+            self.internal_leds.operational.unwrap_or_else(|| {
+                self.config.led_hardware().is_some_and(|hardware| {
+                    FloatOutBoyInternalLedDriver::required_pulse_count(hardware).is_some()
+                })
+            })
         }
-        self.config.led_hardware().is_some_and(|hardware| {
-            FloatOutBoyInternalLedDriver::required_pulse_count(hardware).is_some()
-        })
+        #[cfg(not(feature = "alloc"))]
+        false
     }
 
     pub(super) fn request_internal_led_refresh(&mut self) {
@@ -400,7 +459,7 @@ impl FloatOutBoyPackageState {
                 let hw_opt = self
                     .config
                     .led_hardware()
-                    .filter(|hw| hw.mode.uses_internal_leds());
+                    .filter(|hw| cfg!(feature = "alloc") && hw.mode.uses_internal_leds());
                 self.internal_leds.replace_open = if let Some(hardware) =
                     hw_opt.filter(|_| self.config.has_valid_led_effects())
                 {

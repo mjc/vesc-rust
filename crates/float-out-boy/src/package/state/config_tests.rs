@@ -2154,6 +2154,7 @@ fn store_serialized_config_persists_for_restart_like_float_out_boy_set_cfg() {
     );
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
     let firmware = FirmwareTest::new();
@@ -2181,6 +2182,7 @@ fn storing_led_config_defers_internal_renderer_replacement_to_the_aux_thread() {
     assert!(!owner.has_runtime_for_test());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn storing_internal_led_config_while_both_footpads_are_pressed_still_sets_up() {
     let firmware = FirmwareTest::new();
@@ -2197,6 +2199,7 @@ fn storing_internal_led_config_while_both_footpads_are_pressed_still_sets_up() {
     assert!(state.internal_leds_operational());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn startup_sets_up_internal_leds_after_the_physical_footpad_sample_even_when_both_are_pressed() {
     let firmware = FirmwareTest::new();

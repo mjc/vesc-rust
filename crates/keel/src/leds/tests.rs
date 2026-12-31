@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(feature = "alloc")]
 use vescpkg_rs::leds::dma::{ONE_PULSE, RESET_PULSE, ZERO_PULSE, encode_byte};
 
+#[cfg(feature = "alloc")]
 const fn snapshot() -> StatusLedSnapshot {
     StatusLedSnapshot::from_activity(
         LedActivity::Disarmed {
@@ -250,6 +252,7 @@ fn status_colors_cover_priority_and_modes() {
 }
 
 #[test]
+#[cfg(feature = "alloc")]
 fn pulse_encoding_uses_expected_length_and_timings() {
     let fw = vescpkg_rs::testing::FirmwareTest::new();
     let mut leds = StatusLeds::new();
@@ -271,6 +274,7 @@ fn pulse_encoding_uses_expected_length_and_timings() {
 }
 
 #[test]
+#[cfg(feature = "alloc")]
 fn starts_closed_and_paint_is_a_noop() {
     let mut leds = StatusLeds::new();
     assert!(leds.strip.is_none());
@@ -338,6 +342,7 @@ fn ride_pad_sensors_light_their_own_blue_half_without_hiding_warnings() {
 }
 
 #[test]
+#[cfg(feature = "alloc")]
 fn paint_waits_for_min_interval_after_open_and_previous_paint() {
     let fw = vescpkg_rs::testing::FirmwareTest::new();
     let mut leds = StatusLeds::new();

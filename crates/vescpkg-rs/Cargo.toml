@@ -21,7 +21,7 @@ vesc-units = { path = "../vesc-units", default-features = false }
 
 [features]
 default = ["panic-halt", "runtime-probe"]
-alloc = []
+alloc = ["vesc-leds/alloc", "vesc-leds/stm32f4"]
 embedded-hal = ["dep:embedded-hal"]
 embedded-io = ["dep:embedded-io"]
 fmt = ["vesc-protocol/fmt", "vesc-units/fmt"]
@@ -32,9 +32,10 @@ panic-halt = []
 panic-never = []
 provisional-bulk-eeprom = ["runtime-probe"]
 runtime-probe = []
-test-support = []
+test-support = ["vesc-leds/test-support"]
 
 [dev-dependencies]
+vesc-leds = { path = "../vesc-leds", features = ["test-support"] }
 rstest = "0.29.1"
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]

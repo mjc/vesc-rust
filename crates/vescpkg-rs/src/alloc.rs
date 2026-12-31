@@ -722,6 +722,7 @@ mod tests {
 
         // SAFETY: `MockHeapGuard` is active and `layout` has non-zero size.
         let ptr = unsafe { VescAllocator.alloc_zeroed(layout) };
+        assert_eq!(heap.alloc_calls(), 1);
         assert!(!ptr.is_null());
         assert_eq!(ptr.addr() % 32, 0);
         // SAFETY: `ptr` was allocated and zeroed for `layout.size()` bytes above.

@@ -1,4 +1,4 @@
-//! Zero-allocation, integer-only WS2812 pixel types, declarative 1D patterns,
+//! Integer-only WS2812 pixel types, declarative 1D patterns,
 //! and progressive strip traits shared across VESC STM32 packages and
 //! Cortex-M0 lighting controllers (such as `ferrous-wheel-lcm`).
 //!
@@ -19,6 +19,12 @@
 //! 3. **[`strip`] — Progressive hardware traits:** [`LedStrip`] is the
 //!    base for bitbang and DMA. [`Ws2812`] draws patterns and [`PixelSource`]s
 //!    directly into DMA pulses or a borrowed byte buffer.
+//!
+//! # Drivers
+//!
+//! Pixels, patterns and HK32 GPIO output need no allocator. Enable both
+//! `stm32f4` and `alloc` for timer/DMA output on STM32F4. The global allocator
+//! must return DMA1-accessible memory.
 //!
 //! # Quick example
 //!
@@ -47,16 +53,18 @@
     )
 )]
 
-/// HK32F030M timed GPIO output at 32 MHz with two flash wait states.
 #[cfg(any(
     test,
     all(feature = "hk32f030m", target_arch = "arm", target_os = "none")
 ))]
-pub mod hk32f030m;
+pub use ws2812::hk32f030m;
 pub mod pattern;
 pub mod pixel;
 pub mod strip;
 pub mod ws2812;
+
+#[cfg(all(feature = "stm32f4", feature = "alloc"))]
+pub use ws2812::stm32f4;
 
 pub use ws2812::{BufferError, Buffered, Ws2812};
 

@@ -98,7 +98,7 @@ use flywheel::{FloatOutBoyFlywheelRequest, FloatOutBoyFlywheelRuntime};
 pub(in crate::package) use haptic_feedback::HapticAudioCommand as FloatOutBoyHapticAudioCommand;
 use haptic_feedback::{HapticAudioCommand, HapticFeedbackState};
 use imu_runtime::ImuRuntimeSnapshot;
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 pub(in crate::package) use internal_leds::InternalLedStepSnapshot;
 pub(in crate::package) use internal_leds::{FloatOutBoyInternalLedOwner, InternalLedStepOutcome};
 use konami::FloatOutBoyKonami;

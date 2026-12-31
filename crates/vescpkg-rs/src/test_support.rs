@@ -426,6 +426,7 @@ impl FirmwareTest {
     pub fn new() -> Self {
         let lock = crate::test_ffi::lock_firmware();
         crate::gpio::reset_leases();
+        #[cfg(feature = "alloc")]
         crate::stm32::ws2812::reset_host_state();
         crate::can_bus::reset_receiver_registrations();
         crate::inputs::reset_shutdown_inhibit();
@@ -716,57 +717,67 @@ impl FirmwareTest {
     }
 
     /// Configure whether the host WS2812 backend fails hardware setup.
+    #[cfg(feature = "alloc")]
     pub fn set_ws2812_fail_setup(&self, fail: bool) {
         crate::stm32::ws2812::set_host_fail_setup(fail);
     }
 
     /// Configure whether the host WS2812 backend fails hardware quiesce.
+    #[cfg(feature = "alloc")]
     pub fn set_ws2812_fail_quiesce(&self, fail: bool) {
         crate::stm32::ws2812::set_host_fail_quiesce(fail);
     }
 
     /// Configure whether the host WS2812 backend fails hardware restart.
+    #[cfg(feature = "alloc")]
     pub fn set_ws2812_fail_restart(&self, fail: bool) {
         crate::stm32::ws2812::set_host_fail_restart(fail);
     }
 
     /// Configure whether the host WS2812 backend fails hardware teardown.
+    #[cfg(feature = "alloc")]
     pub fn set_ws2812_fail_teardown(&self, fail: bool) {
         crate::stm32::ws2812::set_host_fail_teardown(fail);
     }
 
     /// Return the number of host WS2812 setup calls.
     #[must_use]
+    #[cfg(feature = "alloc")]
     pub fn ws2812_setup_count(&self) -> usize {
         crate::stm32::ws2812::host_setup_count()
     }
 
     /// Return the number of host WS2812 quiesce calls.
     #[must_use]
+    #[cfg(feature = "alloc")]
     pub fn ws2812_quiesce_count(&self) -> usize {
         crate::stm32::ws2812::host_quiesce_count()
     }
 
     /// Return the number of host WS2812 restart calls.
     #[must_use]
+    #[cfg(feature = "alloc")]
     pub fn ws2812_restart_count(&self) -> usize {
         crate::stm32::ws2812::host_restart_count()
     }
 
     /// Return the number of host WS2812 teardown calls.
     #[must_use]
+    #[cfg(feature = "alloc")]
     pub fn ws2812_teardown_count(&self) -> usize {
         crate::stm32::ws2812::host_teardown_count()
     }
 
     /// Return the number of WS2812 DMA buffers retained after failed teardown on drop.
     #[must_use]
+    #[cfg(feature = "alloc")]
     pub fn ws2812_retained_buffer_count(&self) -> usize {
         crate::stm32::ws2812::host_retained_buffer_count()
     }
 
     /// Return the last host WS2812 setup parameters `(pin, drive, pulse_count)`.
     #[must_use]
+    #[cfg(feature = "alloc")]
     pub fn ws2812_last_setup(
         &self,
     ) -> Option<(crate::leds::OutputPin, crate::leds::OutputDrive, usize)> {

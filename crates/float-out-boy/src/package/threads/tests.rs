@@ -2,9 +2,11 @@ use super::super::state::FloatOutBoyPackageState;
 use super::{FloatOutBoyShared, MainWorkerSeed, drain_main_inputs, execute_pending_persistence};
 use crate::beeper::FloatOutBoyBeeperAlert;
 use crate::package::RideData;
+#[cfg(feature = "alloc")]
+use crate::package::test_support::strip_of;
 use crate::package::test_support::{
     FloatOutBoyFirmwareTestExt, FloatOutBoyPackageTestExt, balance_filter_with_pitch, board,
-    default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
+    default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state,
 };
 use crate::protocol::{
     FloatOutBoyBeepReason, FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRideState,
@@ -14,6 +16,7 @@ use core::time::Duration;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
 
+#[cfg(feature = "alloc")]
 fn prepare_float_out_boy_aux_thread_tick(
     state: &mut FloatOutBoyPackageState,
     owner: &crate::package::state::FloatOutBoyInternalLedOwner,
@@ -979,6 +982,7 @@ fn aux_motor_config_refresh_uses_strict_half_second_interval() {
     ));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn aux_tick_renders_and_paints_one_internal_led_frame() {
     let firmware = FirmwareTest::new();
@@ -1125,6 +1129,7 @@ fn store_persisted_config_uses_bulk_eeprom_and_falls_back_cleanly() {
     assert_eq!(firmware.eeprom_bulk_call_count(), bulk_before);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
     use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
@@ -1231,6 +1236,7 @@ fn led_mailbox_only_publishes_commands_and_changed_limits() {
 }
 
 #[test]
+#[cfg(feature = "alloc")]
 fn aux_worker_decodes_led_updates_in_place_and_retries_failed_teardown() {
     use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
     use vescpkg_rs::stm32::ws2812::{reset_host_state, set_host_fail_teardown};

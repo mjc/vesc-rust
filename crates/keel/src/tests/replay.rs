@@ -398,6 +398,7 @@ fn replay_swaps_only_the_engaged_current_decision() {
 #[test]
 fn partial_service_startup_releases_resources_before_restart() {
     let fw = firmware();
+    #[cfg(feature = "alloc")]
     fw.set_ws2812_fail_setup(true);
     fw.fail_semaphore_creation();
     let package = fw.start_package::<Keel>().unwrap();
@@ -407,7 +408,9 @@ fn partial_service_startup_releases_resources_before_restart() {
     drop(replay);
     assert_eq!(fw.motor_release_count(), 1);
     assert_eq!(package.stop(), PackageStopDisposition::Drop);
+    #[cfg(feature = "alloc")]
     assert_eq!(fw.ws2812_retained_buffer_count(), 0);
+    #[cfg(feature = "alloc")]
     fw.set_ws2812_fail_setup(false);
     let restarted = fw.start_package::<Keel>().unwrap();
     let worker = restarted
@@ -416,6 +419,7 @@ fn partial_service_startup_releases_resources_before_restart() {
     assert!(restarted.dispatch_terminal(&[c"status"]));
     drop(worker);
     assert_eq!(restarted.stop(), PackageStopDisposition::Drop);
+    #[cfg(feature = "alloc")]
     assert_eq!(fw.ws2812_retained_buffer_count(), 0);
     assert_eq!(fw.motor_release_count(), 1);
 }

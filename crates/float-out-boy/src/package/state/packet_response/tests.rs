@@ -750,14 +750,14 @@ fn info_reports_configured_leds_before_and_during_the_first_aux_tick() {
     config[232] = FloatOutBoyLedMode::Internal.id();
     assert!(state.store_serialized_config(&config));
     let mut restarted = FloatOutBoyPackageState::from_persisted_config(RideData::default());
-    assert!(has_leds(&mut restarted));
-    assert!(has_leds(&mut state));
+    assert_eq!(has_leds(&mut restarted), cfg!(feature = "alloc"));
+    assert_eq!(has_leds(&mut state), cfg!(feature = "alloc"));
     let mut owner = crate::package::state::FloatOutBoyInternalLedOwner::new();
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(42));
-    assert!(has_leds(&mut state));
+    assert_eq!(has_leds(&mut state), cfg!(feature = "alloc"));
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0);
     state.finish_internal_led_step(outcome);
-    assert!(has_leds(&mut state));
+    assert_eq!(has_leds(&mut state), cfg!(feature = "alloc"));
 
     config[232] = FloatOutBoyLedMode::Off.id();
     assert!(state.store_serialized_config(&config));

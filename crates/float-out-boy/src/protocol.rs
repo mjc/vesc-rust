@@ -35,9 +35,10 @@ pub use self::metadata::{
 pub use self::metadata::{
     encode_float_out_boy_info_response_into, write_float_out_boy_realtime_data_ids_response,
 };
+#[cfg(any(test, feature = "alloc"))]
+pub use vesc_protocol::buffer::saturating_trunc_f32_to_u32;
 pub use vesc_protocol::buffer::{
-    saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, saturating_trunc_f32_to_u32,
-    truncating_u64_to_u32,
+    saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, truncating_u64_to_u32,
 };
 
 pub use self::realtime::FloatOutBoyRealtimeMotorTemperatures;

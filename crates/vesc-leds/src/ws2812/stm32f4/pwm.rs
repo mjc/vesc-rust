@@ -4,155 +4,12 @@
 //! end the buffer with 0 to leave the pin low. Despite the "circular" in the type
 //! names, DMA circular mode is not used.
 
-#[cfg(all(not(target_arch = "arm"), test, feature = "alloc"))]
-use core::alloc::{GlobalAlloc, Layout};
-#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
-use core::ptr::NonNull;
+use super::Lease;
 #[cfg(target_arch = "arm")]
 use core::{
-    ffi::c_void,
     ptr,
     sync::atomic::{Ordering, fence},
 };
-
-/// Firmware-allocated half-word storage whose release is controlled by a DMA owner.
-///
-/// Dropping this buffer frees the underlying VESC heap allocation automatically;
-/// call [`Self::retain`] when hardware teardown could not confirm DMA stopped.
-#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
-#[must_use = "dropping DmaHalfWordBuffer frees the allocated DMA half-word buffer"]
-#[derive(Debug)]
-pub struct DmaHalfWordBuffer {
-    pointer: NonNull<u16>,
-    #[cfg(not(target_arch = "arm"))]
-    layout: Layout,
-    capacity: usize,
-}
-
-// SAFETY: ownership moves with the allocation. Its external DMA owner must
-// serialize access and quiesce DMA before CPU mutation or release.
-#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
-unsafe impl Send for DmaHalfWordBuffer {}
-
-#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
-impl DmaHalfWordBuffer {
-    /// Allocate and zero `count` DMA half-words.
-    ///
-    /// Returns `None` when `count == 0`, when the byte layout overflows
-    /// `isize::MAX`, or when firmware allocation fails.
-    #[must_use]
-    pub fn new(count: usize) -> Option<Self> {
-        if count == 0 {
-            return None;
-        }
-        #[cfg(target_arch = "arm")]
-        {
-            let bytes = count.checked_mul(core::mem::size_of::<u16>())?;
-            if isize::try_from(bytes).is_err() {
-                return None;
-            }
-            // SAFETY: `bytes > 0` and fits within `isize::MAX`; firmware `malloc`
-            // returns either null or a writable block of at least `bytes`.
-            let raw = NonNull::new(unsafe { crate::ffi::malloc(bytes) })?;
-            if !raw
-                .as_ptr()
-                .addr()
-                .is_multiple_of(core::mem::align_of::<u16>())
-            {
-                // SAFETY: `raw` was just returned by `crate::ffi::malloc`.
-                unsafe { crate::ffi::free(raw.as_ptr()) };
-                return None;
-            }
-            // SAFETY: `raw` is a fresh writable allocation of `bytes` bytes.
-            unsafe { raw.cast::<u8>().as_ptr().write_bytes(0, bytes) };
-            Some(Self {
-                pointer: raw.cast::<u16>(),
-                capacity: count,
-            })
-        }
-        #[cfg(not(target_arch = "arm"))]
-        {
-            let layout = Layout::array::<u16>(count).ok()?;
-            if isize::try_from(layout.size()).is_err() {
-                return None;
-            }
-            // SAFETY: `count != 0` so `layout.size() > 0` and fits within `isize::MAX`;
-            // null reports allocation failure.
-            let pointer = unsafe { crate::VescAllocator.alloc_zeroed(layout) };
-            let pointer = NonNull::new(pointer)?.cast::<u16>();
-            debug_assert!(pointer.as_ptr().is_aligned());
-            Some(Self {
-                pointer,
-                layout,
-                capacity: count,
-            })
-        }
-    }
-
-    /// Return the allocated half-word capacity.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    /// Borrow at most `count` initialized half-words for CPU mutation.
-    #[must_use]
-    pub fn as_mut_slice(&mut self, count: usize) -> Option<&mut [u16]> {
-        (count <= self.capacity).then(|| {
-            // SAFETY: `pointer` was allocated with `Layout::array::<u16>(capacity)`
-            // and zero-initialized, so it is properly aligned for `u16` and
-            // exclusively owns `self.capacity` initialized half-words.
-            unsafe { core::slice::from_raw_parts_mut(self.pointer.as_ptr(), count) }
-        })
-    }
-
-    /// Borrow at most `count` initialized half-words for DMA.
-    #[must_use]
-    pub fn as_slice(&self, count: usize) -> Option<&[u16]> {
-        (count <= self.capacity).then(|| {
-            // SAFETY: `pointer` was allocated with `Layout::array::<u16>(capacity)`
-            // and zero-initialized, so it is properly aligned for `u16` and
-            // remains live for `self.capacity` initialized half-words.
-            unsafe { core::slice::from_raw_parts(self.pointer.as_ptr(), count) }
-        })
-    }
-
-    /// Release this allocation after the owning DMA stream has stopped.
-    pub fn release(self) {
-        drop(self);
-    }
-
-    /// Retain this allocation permanently without freeing it when DMA shutdown
-    /// could not be confirmed.
-    #[cfg_attr(
-        not(target_arch = "arm"),
-        allow(
-            dead_code,
-            reason = "DynamicDmaPulses::retain calls this only on ARM targets"
-        )
-    )]
-    pub fn retain(self) {
-        let _ = core::mem::ManuallyDrop::new(self);
-    }
-}
-
-#[cfg(any(target_arch = "arm", all(test, feature = "alloc")))]
-impl Drop for DmaHalfWordBuffer {
-    fn drop(&mut self) {
-        #[cfg(target_arch = "arm")]
-        // SAFETY: `pointer` came from `crate::ffi::malloc`; `Drop` runs at most
-        // once unless suppressed by `retain()`.
-        unsafe {
-            crate::ffi::free(self.pointer.cast::<c_void>().as_ptr());
-        }
-        #[cfg(not(target_arch = "arm"))]
-        // SAFETY: `pointer` came from `VescAllocator` with `self.layout`;
-        // `Drop` runs at most once unless suppressed by `retain()`.
-        unsafe {
-            crate::VescAllocator.dealloc(self.pointer.cast::<u8>().as_ptr(), self.layout);
-        }
-    }
-}
 
 /// Source-backed register map for one STM32F4 timer channel and DMA1 stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,15 +45,41 @@ pub struct Stm32F4CircularDmaPwmConfig {
 ///
 /// Each start sends the buffer once. This type does not claim its hardware, so
 /// its operations are `unsafe`. For LEDs, use
-/// [`Ws2812Strip`](crate::leds::Ws2812Strip).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Stm32F4CircularDmaPwm(Stm32F4CircularDmaPwmConfig);
+/// [`Ws2812Strip`](super::Ws2812Strip).
+pub struct Stm32F4CircularDmaPwm<L>(
+    Stm32F4CircularDmaPwmConfig,
+    core::marker::PhantomData<fn() -> L>,
+);
 
-impl Stm32F4CircularDmaPwm {
+// The route contains no lease. Its board type needs no formatting or equality bounds.
+impl<L> core::fmt::Debug for Stm32F4CircularDmaPwm<L> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Stm32F4CircularDmaPwm")
+            .field(&self.0)
+            .finish()
+    }
+}
+
+impl<L> PartialEq for Stm32F4CircularDmaPwm<L> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<L> Eq for Stm32F4CircularDmaPwm<L> {}
+
+impl<L: Lease> Stm32F4CircularDmaPwm<L> {
+    /// Resolve the hardware route without claiming the pin.
+    #[cfg(target_arch = "arm")]
+    #[must_use]
+    pub fn for_pin(pin: super::OutputPin) -> Self {
+        super::routing::stream_for(pin)
+    }
+
     /// Retain a source-backed peripheral map without touching hardware.
     #[must_use]
     pub const fn new(config: Stm32F4CircularDmaPwmConfig) -> Self {
-        Self(config)
+        Self(config, core::marker::PhantomData)
     }
 
     /// Return the retained peripheral map.
@@ -229,11 +112,9 @@ impl Stm32F4CircularDmaPwm {
         timer_period: u32,
         words: &mut [u16],
     ) -> bool {
-        // SAFETY: the caller guarantees `self.0.gpio` and `self.0.gpio_pin`
-        // refer to an exclusively owned live STM32F4 GPIO pad.
-        let Some(mut pad) = (unsafe { self.pad() }) else {
+        if self.0.gpio == 0 {
             return false;
-        };
+        }
         let Some(buffer_address) = u32::try_from(words.as_mut_ptr().addr()).ok() else {
             return false;
         };
@@ -277,7 +158,7 @@ impl Stm32F4CircularDmaPwm {
             self.arm_dma_stream(buffer_address, word_count);
             self.initialize_timer(timer_period);
             // Connect the pad only after DMA is stopped and the timer is reset.
-            set_pad_mode(&mut pad, active_pad_mode);
+            L::set_pad_mode(config.gpio, config.gpio_pin, active_pad_mode);
             self.set_timer_dma(true);
         }
         true
@@ -378,8 +259,8 @@ impl Stm32F4CircularDmaPwm {
             self.set_timer_dma(false);
             let stopped = self.disable_dma_stream();
             self.reset_timer();
-            if let Some(mut pad) = self.pad() {
-                set_pad_mode(&mut pad, inactive_pad_mode);
+            if self.0.gpio != 0 {
+                L::set_pad_mode(self.0.gpio, self.0.gpio_pin, inactive_pad_mode);
             }
             stopped
         }
@@ -422,21 +303,6 @@ impl Stm32F4CircularDmaPwm {
             write(DMA1_EN_ALIAS, 1);
             let _ = read(RCC_AHB1ENR);
         }
-    }
-
-    /// Resolve the configured STM32 GPIO pad handle.
-    ///
-    /// # Safety
-    ///
-    /// `self.0.gpio` and `self.0.gpio_pin` must identify a valid, exclusively
-    /// owned STM32F4 GPIO port and pad.
-    #[cfg(target_arch = "arm")]
-    unsafe fn pad(&self) -> Option<super::Stm32Pad> {
-        let config = self.0;
-        let gpio = ptr::without_provenance_mut::<c_void>(config.gpio);
-        // SAFETY: the caller guarantees a valid, exclusively owned GPIO
-        // peripheral and pad in the retained source-backed config.
-        unsafe { super::Stm32Pad::from_raw_parts(gpio, config.gpio_pin) }
     }
 
     /// Configure the timer ARR, PWM1 channel mode, output enable, and counter.
@@ -705,17 +571,6 @@ const fn register(base: usize, offset: usize) -> usize {
     base.wrapping_add(offset)
 }
 
-/// Configure the electrical mode of an exclusively owned STM32 pad.
-///
-/// # Safety
-///
-/// `pad` must be exclusively owned and `mode` must be a valid STM32 pin mode.
-#[cfg(target_arch = "arm")]
-unsafe fn set_pad_mode(pad: &mut super::Stm32Pad, mode: u32) {
-    // SAFETY: the caller guarantees exclusive pad ownership and a valid mode.
-    unsafe { pad.set_mode(mode) };
-}
-
 #[cfg(test)]
 mod register_tests {
     use super::{
@@ -794,61 +649,5 @@ mod register_tests {
         assert_eq!(peripheral_bitband_alias(RCC_AHB1ENR, 32), None);
         assert_eq!(single_bit_index(0), None);
         assert_eq!(single_bit_index(0b11), None);
-    }
-}
-
-#[cfg(all(test, feature = "alloc"))]
-mod tests {
-    use super::DmaHalfWordBuffer;
-    use crate::alloc::test_heap::MockHeapGuard;
-
-    #[test]
-    fn dma_half_word_buffer_rejects_zero_and_overflow_without_calling_allocator() {
-        let heap = MockHeapGuard::new(0xaa);
-
-        assert!(DmaHalfWordBuffer::new(0).is_none());
-        assert!(DmaHalfWordBuffer::new((isize::MAX as usize) / 2 + 1).is_none());
-        assert!(DmaHalfWordBuffer::new(usize::MAX).is_none());
-        assert_eq!(heap.alloc_calls(), 0);
-        assert_eq!(heap.live_count(), 0);
-    }
-
-    #[test]
-    fn dma_half_word_buffer_allocates_zeroed_aligned_half_words_and_releases_cleanly() {
-        let heap = MockHeapGuard::new(0x55);
-
-        let mut buffer = DmaHalfWordBuffer::new(4).expect("non-zero allocation succeeds");
-        assert_eq!(buffer.capacity(), 4);
-        assert_eq!(heap.live_count(), 1);
-        assert_eq!(buffer.as_slice(4), Some([0_u16; 4].as_slice()));
-        assert_eq!(buffer.as_slice(5), None);
-        assert_eq!(buffer.as_mut_slice(5), None);
-
-        let words = buffer.as_mut_slice(3).expect("prefix borrow succeeds");
-        words.copy_from_slice(&[10, 20, 30]);
-        assert_eq!(buffer.as_slice(4), Some([10_u16, 20, 30, 0].as_slice()));
-
-        buffer.release();
-        assert_eq!(heap.live_count(), 0);
-    }
-
-    #[test]
-    fn dma_half_word_buffer_preserves_pointer_address_and_mutability() {
-        let heap = MockHeapGuard::new(0x33);
-
-        let mut buffer = DmaHalfWordBuffer::new(4).expect("non-zero allocation succeeds");
-        let ro_addr = buffer.as_slice(4).expect("slice").as_ptr().addr();
-        let rw_words = buffer.as_mut_slice(4).expect("mutable slice");
-        assert_eq!(rw_words.as_ptr().addr(), ro_addr);
-
-        rw_words[0] = 0x1234;
-        rw_words[3] = 0x5678;
-
-        let after = buffer.as_slice(4).expect("slice after mutation");
-        assert_eq!(after.as_ptr().addr(), ro_addr);
-        assert_eq!(after, [0x1234_u16, 0, 0, 0x5678].as_slice());
-
-        buffer.release();
-        assert_eq!(heap.live_count(), 0);
     }
 }

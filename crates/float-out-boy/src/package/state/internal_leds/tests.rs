@@ -3,24 +3,29 @@ use crate::package::RideData;
 use crate::{
     config::FloatOutBoyConfigImage,
     leds::{
-        FloatOutBoyHardwareLedsConfig, FloatOutBoyLedMode, FloatOutBoyLedPin,
-        FloatOutBoyLedRenderer, FloatOutBoyLedStripOrder, FloatOutBoyLedTravelDirection,
-        FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
+        FloatOutBoyLedMode, FloatOutBoyLedPin, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
     },
-    package::{
-        state::FloatOutBoyPackageState,
-        test_support::{
-            default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
-        },
+    package::{state::FloatOutBoyPackageState, test_support::default_float_out_boy_config_bytes},
+    protocol::FloatOutBoyRunState,
+};
+#[cfg(feature = "alloc")]
+use crate::{
+    leds::{
+        FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedStripOrder,
+        FloatOutBoyLedsConfig,
     },
-    protocol::{FloatOutBoyMode, FloatOutBoyRunState},
+    package::test_support::{sample_all_data_payloads_with_ride_state, strip_of},
+    protocol::FloatOutBoyMode,
 };
 use vescpkg_rs::SystemInstant;
+#[cfg(feature = "alloc")]
 use vescpkg_rs::stm32::ws2812::{reset_host_state, set_host_fail_teardown};
 use vescpkg_rs::test_support::FirmwareTest;
 
+#[cfg(feature = "alloc")]
 struct Ws2812ResetGuard;
 
+#[cfg(feature = "alloc")]
 impl Ws2812ResetGuard {
     fn new() -> Self {
         reset_host_state();
@@ -28,6 +33,7 @@ impl Ws2812ResetGuard {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl Drop for Ws2812ResetGuard {
     fn drop(&mut self) {
         reset_host_state();
@@ -38,7 +44,10 @@ impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn new() -> Self {
         Self::default()
     }
+}
 
+#[cfg(feature = "alloc")]
+impl FloatOutBoyInternalLedOwner {
     pub(crate) fn configure(
         &mut self,
         hardware: FloatOutBoyHardwareLedsConfig,
@@ -156,12 +165,47 @@ fn internal_config(pin: FloatOutBoyLedPin) -> FloatOutBoyConfigImage {
     FloatOutBoyConfigImage::from_serialized(&bytes).unwrap()
 }
 
+#[cfg(not(feature = "alloc"))]
+#[test]
+fn internal_strip_without_alloc_leaves_ppm_available() {
+    let firmware = FirmwareTest::new();
+    let mut state = FloatOutBoyPackageState::new(RideData::default());
+    state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::B6));
+    state.refresh_led_config_runtime_state();
+    assert!(!state.internal_leds_capable());
+    assert!(!state.leds_reserve_ppm());
+    let mut owner = FloatOutBoyInternalLedOwner::new();
+    let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
+    assert!(!snapshot.needs_clock());
+    assert!(matches!(
+        snapshot.command,
+        LedCommand::Replace {
+            configuration: None
+        }
+    ));
+    let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.0);
+    assert!(snapshot.needs_publication(&outcome));
+    state.finish_internal_led_step(outcome);
+    assert!(!state.internal_leds_operational());
+    assert!(!state.leds_reserve_ppm());
+
+    let mut both = state.serialized_config();
+    both[232] = FloatOutBoyLedMode::Both.id();
+    assert!(state.store_serialized_config(&both));
+    let flags = state.runtime_flags_snapshot();
+    assert!(flags.external_leds_enabled());
+    assert!(!flags.internal_leds_capable());
+    assert!(!state.leds_reserve_ppm());
+}
+
+#[cfg(feature = "alloc")]
 fn external_config() -> FloatOutBoyConfigImage {
     let mut bytes = default_float_out_boy_config_bytes();
     bytes[232] = FloatOutBoyLedMode::External.id();
     FloatOutBoyConfigImage::from_serialized(&bytes).unwrap()
 }
 
+#[cfg(feature = "alloc")]
 fn active_owner() -> FloatOutBoyInternalLedOwner {
     let mut owner = FloatOutBoyInternalLedOwner::new();
     let hardware = FloatOutBoyHardwareLedsConfig {
@@ -173,6 +217,7 @@ fn active_owner() -> FloatOutBoyInternalLedOwner {
     owner
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn led_snapshot_skips_current_saturations_without_an_active_strip_or_during_startup() {
     let _firmware = FirmwareTest::new();
@@ -207,6 +252,7 @@ fn led_snapshot_skips_current_saturations_without_an_active_strip_or_during_star
     assert!(startup.frame.is_none());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn led_snapshot_does_not_collect_frame_inputs_without_a_renderer() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads_with_ride_state(
@@ -224,6 +270,7 @@ fn led_snapshot_does_not_collect_frame_inputs_without_a_renderer() {
     assert!(refresh.frame.is_some());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn fully_faded_led_snapshot_skips_frame_and_clock_then_restarts_on_enable() {
     let _firmware = FirmwareTest::new();
@@ -251,6 +298,7 @@ fn fully_faded_led_snapshot_skips_frame_and_clock_then_restarts_on_enable() {
     assert!(enabled.needs_clock());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn startup_led_step_preserves_operational_status_without_painting() {
     let firmware = FirmwareTest::new();
@@ -267,6 +315,7 @@ fn startup_led_step_preserves_operational_status_without_painting() {
     assert!(owner.is_operational());
 }
 
+#[cfg(feature = "alloc")]
 fn step_owner(
     state: &mut FloatOutBoyPackageState,
     owner: &mut FloatOutBoyInternalLedOwner,
@@ -283,6 +332,7 @@ fn step_owner(
     true
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn only_led_setup_and_driver_changes_need_a_second_lock() {
     let firmware = FirmwareTest::new();
@@ -306,6 +356,7 @@ fn only_led_setup_and_driver_changes_need_a_second_lock() {
     assert!(state.internal_leds_capable());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn unlocked_led_step_preserves_live_status_and_applies_late_config_and_confirmation() {
     let firmware = FirmwareTest::new();
@@ -336,6 +387,7 @@ fn unlocked_led_step_preserves_live_status_and_applies_late_config_and_confirmat
     assert_eq!(owner.confirmation_start_for_test(), Some(0.3));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn queued_confirmation_is_applied_before_the_first_frame_after_led_refresh() {
     let firmware = FirmwareTest::new();
@@ -361,6 +413,7 @@ fn queued_confirmation_is_applied_before_the_first_frame_after_led_refresh() {
     assert_eq!(painted_confirmation_start, Some(0.3));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn later_confirmation_during_unlocked_step_replaces_an_expired_queued_request() {
     let firmware = FirmwareTest::new();
@@ -378,6 +431,7 @@ fn later_confirmation_during_unlocked_step_replaces_an_expired_queued_request() 
     assert_eq!(owner.confirmation_start_for_test(), Some(0.96));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn refresh_step_uses_queued_confirmation_as_its_cooldown_reference() {
     let firmware = FirmwareTest::new();
@@ -397,6 +451,7 @@ fn refresh_step_uses_queued_confirmation_as_its_cooldown_reference() {
     assert_eq!(owner.confirmation_start_for_test(), Some(0.96));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
     let firmware = FirmwareTest::new();
@@ -419,6 +474,7 @@ fn refresh_requested_during_unlocked_step_keeps_its_confirmation() {
     assert_eq!(owner.confirmation_start_for_test(), Some(0.96));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn failed_refresh_teardown_retains_confirmation_for_retry() {
     let firmware = FirmwareTest::new();
@@ -445,6 +501,7 @@ fn failed_refresh_teardown_retains_confirmation_for_retry() {
     );
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
     let firmware = FirmwareTest::new();
@@ -468,6 +525,7 @@ fn failed_refresh_keeps_the_newer_confirmation_queued_during_teardown() {
     assert_eq!(state.internal_leds.pending_confirmation, Some(newer));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     let firmware = FirmwareTest::new();
@@ -511,6 +569,7 @@ fn failed_refresh_keeps_b6_reserved_until_teardown_succeeds() {
     assert!(!state.internal_led_refresh_pending_for_test());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish() {
     let firmware = FirmwareTest::new();
@@ -543,6 +602,7 @@ fn in_flight_b6_refresh_keeps_ppm_reserved_if_config_switches_away_before_finish
     assert!(!state.leds_reserve_ppm());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn switching_from_internal_b6_to_external_tears_down_driver_before_releasing_ppm() {
     let firmware = FirmwareTest::new();
@@ -564,6 +624,7 @@ fn switching_from_internal_b6_to_external_tears_down_driver_before_releasing_ppm
     assert!(!state.leds_reserve_ppm());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_rollover() {
     let firmware = FirmwareTest::new();
@@ -638,6 +699,7 @@ fn confirmation_cooldown_uses_single_wrapping_tick_gate_across_boundaries_and_ro
     );
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn failed_refresh_retry_expires_stale_confirmation_cooldown_across_long_gaps() {
     let firmware = FirmwareTest::new();

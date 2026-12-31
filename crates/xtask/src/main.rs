@@ -539,6 +539,25 @@ fn run_check(root: &Path) -> Result<(), String> {
 fn run_check_full(root: &Path) -> Result<(), String> {
     run_check(root)?;
     run_arm_gates_inner(root, false)?;
+    // Workspace defaults enable DMA through both packages. Exercise the SDK
+    // and driver visibility checks in a separate Cargo invocation.
+    cargo_status(
+        root,
+        &[
+            "test",
+            "-p",
+            "vesc-leds",
+            "-p",
+            "vescpkg-rs",
+            "-p",
+            "float-out-boy",
+            "-p",
+            "keel",
+            "--no-default-features",
+            "--features",
+            "vesc-leds/stm32f4,test-support",
+        ],
+    )?;
     run_safe_example_check(root)?;
     cargo_status(root, SimpleTask::ReleaseEepromTest.cargo_args())?;
     cargo_status(root, SimpleTask::MathTest.cargo_args())?;
@@ -888,6 +907,20 @@ fn run_arm_gates_inner(root: &Path, include_clippy: bool) -> Result<(), String> 
     run_thumb_dispatch_smoke(root)?;
     run_thumbv6m_check(root)?;
     cargo_status(root, SimpleTask::ArmNoallocCheck.cargo_args())?;
+    // Keep the bare SDK check separate so package features cannot mask it.
+    cargo_status(
+        root,
+        &[
+            "check",
+            "-p",
+            "float-out-boy",
+            "-p",
+            "keel",
+            "--target",
+            ARM_TARGET,
+            "--no-default-features",
+        ],
+    )?;
     if include_clippy {
         run_arm_clippy(root)?;
     }

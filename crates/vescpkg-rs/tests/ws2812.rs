@@ -1,5 +1,5 @@
 //! Public STM32 timer/DMA API and portable frame rendering.
-#![cfg(feature = "test-support")]
+#![cfg(all(feature = "test-support", feature = "alloc"))]
 
 use core::convert::Infallible;
 use vescpkg_rs::leds::dma::{RESET_PULSE, encode_byte};

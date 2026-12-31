@@ -1,8 +1,6 @@
 use crate::control::ControlState;
 use crate::session::{Diagnostics, Job, Output, Session};
-use crate::{
-    KeelShared, SystemInstant, bms_guard, config_store, feedback, leds, rt_plot, terminal_cmd,
-};
+use crate::{KeelShared, SystemInstant, bms_guard, config_store, feedback, rt_plot, terminal_cmd};
 use keel_core::lifecycle::{Decision, Rolling, Stop};
 use vescpkg_rs::{Firmware, FirmwareEffects, FirmwareThreads, Ratio, Speed};
 
@@ -30,7 +28,8 @@ pub(crate) struct Worker {
     pub(crate) loop_timing: vescpkg_rs::FixedRateLoopTiming,
     pub(crate) bms: bms_guard::BmsGuard,
     pub(crate) plot: rt_plot::RtPlot,
-    pub(crate) leds: leds::StatusLeds,
+    #[cfg(feature = "alloc")]
+    pub(crate) leds: crate::leds::StatusLeds,
     pub(crate) battery_fraction: Ratio,
     pub(crate) terminal:
         Option<vescpkg_rs::StatefulTerminalRegistration<crate::Keel, terminal_cmd::KeelTerminal>>,
@@ -53,7 +52,8 @@ impl Default for Worker {
             loop_timing: feedback::worker_loop_timing(),
             bms: bms_guard::BmsGuard::new(),
             plot: rt_plot::RtPlot::new(),
-            leds: leds::StatusLeds::new(),
+            #[cfg(feature = "alloc")]
+            leds: crate::leds::StatusLeds::new(),
             battery_fraction: Ratio::ZERO,
             terminal: None,
             live_output: None,
@@ -291,6 +291,7 @@ impl vescpkg_rs::Worker<KeelShared> for Worker {
             fw.clock().now(),
             fw.settings().imu_sample_rate(),
         ));
+        #[cfg(feature = "alloc")]
         let _ = self_.leds.open(*fw, vescpkg_rs::leds::OutputPin::B6);
         self_.plot.set_enabled(false);
         self_.terminal = fw
@@ -341,6 +342,7 @@ impl Drop for Worker {
             motor.release();
         }
         self.shutdown_guard = None;
+        #[cfg(feature = "alloc")]
         self.leds.close();
         self.terminal = None;
     }

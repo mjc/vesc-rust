@@ -1,3 +1,4 @@
+#[cfg(feature = "alloc")]
 use super::FloatOutBoyPackageState;
 use super::threads::{FloatOutBoyAuxWorker, FloatOutBoyMainWorker};
 use crate::package::test_support::{
@@ -190,6 +191,7 @@ fn imu_timeout_replay_stops_propulsion_and_recovers_through_registered_callbacks
     assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn package_stops_after_aux_worker_with_active_leds_exits() {
     let fw = FirmwareTest::new();
