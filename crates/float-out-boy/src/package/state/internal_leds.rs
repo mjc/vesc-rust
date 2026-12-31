@@ -158,9 +158,9 @@ impl FloatOutBoyInternalLedOwner {
             vescpkg_rs::init_zeroed_in_place!(FloatOutBoyInternalLedOwner {
                 zeroed {
                     renderer: FloatOutBoyLedRenderer::default_in_place(),
+                    driver: FloatOutBoyInternalLedDriver::default_in_place(),
                 },
                 config: FloatOutBoyLedsConfig::default(),
-                driver: FloatOutBoyInternalLedDriver::new(),
             })
         }
         #[cfg(test)]

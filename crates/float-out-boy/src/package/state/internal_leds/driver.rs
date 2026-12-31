@@ -80,11 +80,21 @@ pub(super) struct FloatOutBoyInternalLedDriver {
 }
 
 impl FloatOutBoyInternalLedDriver {
+    #[cfg(test)]
     pub(super) const fn new() -> Self {
         Self {
             strips: [EMPTY_STRIP; 3],
             strip: None,
         }
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+        vescpkg_rs::init_zeroed_in_place!(Self {
+            zeroed {},
+            strips: [EMPTY_STRIP; 3],
+            strip: None,
+        })
     }
 
     pub(super) fn uses_b6(&self) -> bool {
@@ -106,9 +116,12 @@ impl FloatOutBoyInternalLedDriver {
         hardware: &FloatOutBoyHardwareLedsConfig,
         dma_buffer: Option<&DmaBuffer<{ crate::leds::MAX_INTERNAL_LED_DMA_PULSES }>>,
     ) -> bool {
-        if self.strip.is_some() || !hardware.mode.uses_internal_leds() {
+        if !hardware.mode.uses_internal_leds() {
             return false;
         }
+        let slot @ None = &mut self.strip else {
+            return false;
+        };
         #[cfg(feature = "alloc")]
         let _ = dma_buffer;
         let Some(pin) = hardware.pin.ws2812_pin() else {
@@ -144,12 +157,12 @@ impl FloatOutBoyInternalLedDriver {
         // surface on open and strips stay dark until the first rendered frame.
         if strip.draw(total_bytes, |_| Ok(())).is_err() {
             if strip.try_stop().is_err() {
-                self.strip = Some(strip);
+                *slot = Some(strip);
             }
             return false;
         }
         self.strips = strips;
-        self.strip = Some(strip);
+        *slot = Some(strip);
         true
     }
 

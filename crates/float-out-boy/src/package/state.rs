@@ -867,6 +867,7 @@ impl FloatOutBoyShared {
     }
 
     /// Attempt final teardown of the internal LED driver during package stop.
+    #[cfg(not(feature = "alloc"))]
     pub(crate) fn close_internal_leds(&mut self) {
         let _ = self.aux_leds.get_mut().close_driver();
     }
