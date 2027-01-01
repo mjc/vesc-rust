@@ -153,10 +153,10 @@ impl RingCursor {
         *self = Self::default();
     }
 
-    /// Return the slot for the next write, or `None` when capacity is zero.
+    /// Return the next write slot if it fits in the current capacity.
     #[must_use]
     pub fn write_slot(self, capacity: usize) -> Option<usize> {
-        (capacity > 0).then_some(self.next)
+        (self.next < capacity).then_some(self.next)
     }
 
     /// Commit a successful write and advance the cursor.
@@ -207,6 +207,22 @@ pub trait FixedRecordStorage {
     #[must_use]
     fn write(&mut self, offset: usize, bytes: &[u8]) -> bool;
 
+    /// Encode one zero-initialized record at a checked offset. Storage that
+    /// can lend a slot may override this to avoid the temporary copy.
+    #[must_use]
+    fn write_record<const N: usize>(
+        &mut self,
+        offset: usize,
+        encode: impl FnOnce(&mut [u8; N]),
+    ) -> bool
+    where
+        Self: Sized,
+    {
+        let mut record = [0; N];
+        encode(&mut record);
+        self.write(offset, &record)
+    }
+
     /// Copy a complete checked range out of storage.
     #[must_use]
     fn read(&self, offset: usize, bytes: &mut [u8]) -> bool;
@@ -248,6 +264,15 @@ impl<T: FixedRecordStorage> FixedRecordStorage for Option<T> {
     fn write(&mut self, offset: usize, bytes: &[u8]) -> bool {
         self.as_mut()
             .is_some_and(|storage| storage.write(offset, bytes))
+    }
+
+    fn write_record<const N: usize>(
+        &mut self,
+        offset: usize,
+        encode: impl FnOnce(&mut [u8; N]),
+    ) -> bool {
+        self.as_mut()
+            .is_some_and(|storage| storage.write_record(offset, encode))
     }
 
     fn read(&self, offset: usize, bytes: &mut [u8]) -> bool {
@@ -327,15 +352,16 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> FixedRecordRing<S, RECORD_
     /// Append one record, overwriting the oldest record when full.
     #[must_use]
     pub fn push(&mut self, record: &[u8; RECORD_SIZE]) -> bool {
+        self.push_using(|storage, offset| storage.write(offset, record))
+    }
+
+    fn push_using(&mut self, write: impl FnOnce(&mut S, usize) -> bool) -> bool {
         let capacity = self.capacity();
-        let Some(offset) = self
-            .cursor
-            .write_slot(capacity)
-            .and_then(|slot| slot.checked_mul(RECORD_SIZE))
-        else {
+        let Some(slot) = self.cursor.write_slot(capacity) else {
             return false;
         };
-        if !self.storage.write(offset, record) {
+        // The slot is below storage.len() / RECORD_SIZE, so its byte offset fits.
+        if !write(&mut self.storage, slot * RECORD_SIZE) {
             return false;
         }
         self.cursor.commit_write(capacity);
@@ -849,16 +875,28 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         } else {
             last_timestamp.wrapping_add(TickDuration::from_ticks(1))
         };
-        self.state = RecordingState::Recording {
-            last_timestamp: timestamp,
+        let write = |slot: &mut [u8; RECORD_SIZE]| {
+            if let Some(prefix) = slot.first_chunk_mut::<4>() {
+                *prefix = timestamp.as_ticks().to_be_bytes();
+                encode(slot);
+            }
         };
-        let mut sample = [0; RECORD_SIZE];
-        let Some(target) = sample.get_mut(..4) else {
-            return false;
+        let ring = &mut self.records.records;
+        // An unwinding encoder must not damage the oldest committed record.
+        // Firmware aborts on panic and can always write directly.
+        let stored = if cfg!(panic = "unwind") && ring.len() == ring.capacity() {
+            let mut sample = [0; RECORD_SIZE];
+            write(&mut sample);
+            ring.push(&sample)
+        } else {
+            ring.push_using(|storage, offset| storage.write_record(offset, write))
         };
-        target.copy_from_slice(&timestamp.as_ticks().to_be_bytes());
-        encode(&mut sample);
-        self.records.push(&sample)
+        if stored {
+            self.state = RecordingState::Recording {
+                last_timestamp: timestamp,
+            };
+        }
+        stored
     }
 
     /// Append a pre-encoded sample directly when recording is active and decimation is due,
@@ -1034,6 +1072,56 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn a_cursor_outside_the_current_capacity_has_no_write_slot() {
+        let mut cursor = RingCursor::default();
+        cursor.commit_write(2);
+        assert_eq!(cursor.write_slot(1), None);
+        assert_eq!(cursor.write_slot(2), Some(1));
+    }
+
+    #[test]
+    fn rejected_sample_writes_do_not_commit_the_cursor_or_timestamp() {
+        struct RejectWrites;
+        impl FixedRecordStorage for RejectWrites {
+            fn len(&self) -> usize {
+                12
+            }
+            fn write(&mut self, _: usize, _: &[u8]) -> bool {
+                false
+            }
+            fn read(&self, _: usize, _: &mut [u8]) -> bool {
+                false
+            }
+        }
+        let mut recorder = DataRecorder::<_, 6>::new(RejectWrites, NonZeroU16::MIN);
+        recorder.start();
+        let before = recorder.state;
+        assert!(!recorder.sample_with(SystemInstant::from_ticks(10), |slot| slot[4] = 3));
+        assert_eq!(recorder.state, before);
+        assert!(recorder.records().is_empty());
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn unwinding_encoder_preserves_a_full_ring() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut recorder =
+            DataRecorder::<_, 6>::new(FirmwareDataRecorderBuffer::for_test(6), NonZeroU16::MIN);
+        recorder.start();
+        assert!(recorder.sample([0, 0, 0, 10, 1, 2]));
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            let _ = recorder.sample_with(SystemInstant::from_ticks(15), |slot| {
+                slot[5] = 99;
+                panic!("encoder interrupted");
+            });
+        }));
+        assert!(failed.is_err());
+        assert_eq!(recorder.records().get(0), Some([0, 0, 0, 10, 1, 2]));
+        assert!(recorder.sample_with(SystemInstant::from_ticks(10), |slot| slot[4] = 7));
+        assert_eq!(recorder.records().get(0), Some([0, 0, 0, 11, 7, 0]));
+    }
 
     #[test]
     fn default_ring_cursor_is_empty() {

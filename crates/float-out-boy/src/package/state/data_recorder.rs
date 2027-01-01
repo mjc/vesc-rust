@@ -188,7 +188,7 @@ pub(super) fn encode_sample(
         atr_transition_boost,
     ];
     sample[4] = flags;
-    for (target, value) in sample[5..].as_chunks_mut::<2>().0.iter_mut().zip(values) {
+    for (target, &value) in sample[5..].as_chunks_mut::<2>().0.iter_mut().zip(&values) {
         *target = vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes();
     }
 }
