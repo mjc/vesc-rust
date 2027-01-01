@@ -2,7 +2,6 @@ use super::super::state::FloatOutBoyPackageState;
 use super::main_inputs::drain_main_inputs;
 use super::main_worker::execute_pending_persistence;
 use crate::beeper::FloatOutBoyBeeperAlert;
-use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyFirmwareTestExt, FloatOutBoyPackageTestExt, balance_filter_with_pitch, board,
     default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
@@ -461,62 +460,64 @@ fn float_out_boy_main_thread_drives_typed_ppm_beeper_levels_like_float_out_boy_l
     );
     assert!(pkg.with_state(FloatOutBoyPackageState::startup_configured));
 }
-#[test]
-fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
+
+fn assert_beeper_acquires_ppm(expected: DigitalOutputLevel) {
     let fw = FirmwareTest::new();
     fw.set_imu_ready(true);
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
-    let mut worker = pkg
-        .worker::<super::FloatOutBoyMainWorker>()
-        .expect("main worker");
-    pkg.with_state_mut(|state| state.beeper.on(true));
+    let mut config = default_float_out_boy_config_bytes();
+    config[99] = 2;
+    config[248] = 0;
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    let mut worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    assert!(worker.inner().beeper_pin.is_none());
+    config[248] = 1;
+    pkg.with_state_mut(|state| {
+        assert!(state.store_serialized_config(&config));
+        if expected == DigitalOutputLevel::High {
+            // An active alert suppresses the ordinary low edge on this tick.
+            state.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
+            state.beeper.on(true);
+        }
+    });
+    fw.clear_digital_writes();
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert!(worker.inner().beeper_pin.is_some());
-    pkg.with_state_mut(|state| {
-        let mut configured = worker.inner().beeper_pin.is_some();
-        assert!(!state.take_beeper_configuration_request(&mut configured));
-        assert!(configured);
-    });
+    assert_eq!(fw.last_digital_write(), Some((DigitalPin::PPM, expected)));
+    fw.advance_us(2_000);
+    assert!(worker.step().is_some());
+    assert!(worker.inner().beeper_pin.is_some());
 }
+
+#[test]
+fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
+    assert_beeper_acquires_ppm(DigitalOutputLevel::High);
+}
+
 #[test]
 fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
-    let _firmware = FirmwareTest::new();
     for (remote_type, expected) in [(0, true), (1, true), (2, false)] {
-        let mut state = FloatOutBoyPackageState::new(RideData::default());
-        let mut beeper_pin_configured = false;
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
         let mut config = default_float_out_boy_config_bytes();
         config[99] = remote_type;
         config[248] = 0;
-        assert!(state.store_serialized_config(&config));
-
+        assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+        let worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
         assert_eq!(
-            state.take_beeper_configuration_request(&mut beeper_pin_configured),
+            worker.inner().beeper_pin.is_some(),
             expected,
             "remote_type={remote_type}"
         );
-        assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
     }
 }
 
 #[test]
 fn enabling_the_beeper_after_startup_acquires_ppm_instead_of_reproducing_refloats_bug() {
-    let _firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut beeper_pin_configured = false;
-    let mut config = default_float_out_boy_config_bytes();
-    config[99] = 2;
-    config[248] = 0;
-    assert!(state.store_serialized_config(&config));
-    assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
-
-    config[248] = 1;
-    assert!(state.store_serialized_config(&config));
-
-    assert!(state.take_beeper_configuration_request(&mut beeper_pin_configured));
-    assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
+    assert_beeper_acquires_ppm(DigitalOutputLevel::Low);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::package::FloatOutBoyShared;
 use crate::package::state::{
-    self, ConfigPersistenceOutcome, ControllerInputSnapshot, ControllerInputSource,
+    self, BeeperOutput, ConfigPersistenceOutcome, ControllerInputSnapshot, ControllerInputSource,
     FloatOutBoyHapticAudioCommand, FloatOutBoyPackageState, MainWorkerSeed, snapshot_motor_runtime,
 };
 use core::time::Duration;
@@ -20,17 +20,23 @@ const BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_secs(5);
 const MAIN_FREQ_CHECK_DIVIDER: u8 = 16;
 
-fn take_beeper_output(
-    state: &mut FloatOutBoyPackageState,
-    beeper_pin_configured: &mut bool,
-    alert_level: Option<FloatOutBoyBeeperLevel>,
-) -> Option<FloatOutBoyBeeperLevel> {
-    let level = state.beeper.take_level().or(alert_level);
-    let configure = state.take_beeper_configuration_request(beeper_pin_configured);
-    if !*beeper_pin_configured {
-        return None;
+impl BeeperOutput {
+    fn apply(self, gpio: vescpkg_rs::Gpio, pin: &mut Option<vescpkg_rs::OwnedDigitalOutputPin>) {
+        match self {
+            Self::Release => *pin = None,
+            Self::Hold => {}
+            Self::Write(level) => {
+                if pin.is_none() {
+                    *pin = gpio
+                        .into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
+                        .ok();
+                }
+                if let Some(pin) = pin {
+                    let _ = pin.write(level);
+                }
+            }
+        }
     }
-    level.or(configure.then_some(FloatOutBoyBeeperLevel::Low))
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -87,8 +93,6 @@ pub(super) fn maybe_store_odometer_backup(
 
 #[derive(Default)]
 struct MainTickOutputs {
-    beeper_configured: bool,
-    beeper_level: Option<FloatOutBoyBeeperLevel>,
     audio: Option<FloatOutBoyHapticAudioCommand>,
     recorder_trigger: Option<state::DataRecorderTrigger>,
     recorder_sample_rate: Option<vescpkg_rs::SampleRate>,
@@ -170,20 +174,13 @@ fn run_main_thread_startup(
     io: &mut FirmwareEffects,
 ) -> Option<MainStartupOutcome> {
     let startup_time = firmware.clock().now();
-    let configure_beeper = shared.main_state.with_mut(&mut seed.main_state, |state| {
+    let beeper = shared.main_state.with_mut(&mut seed.main_state, |state| {
         state.begin_startup_configure(io, startup_time);
         state.imu_timeout.init(startup_time);
-        state.should_configure_beeper_on_startup()
+        state.beeper_output(false, None)
     })?;
     let mut beeper_pin = None;
-    if configure_beeper
-        && let Ok(mut pin) = firmware
-            .gpio()
-            .into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
-    {
-        let _ = pin.write(FloatOutBoyBeeperLevel::Low);
-        beeper_pin = Some(pin);
-    }
+    beeper.apply(firmware.gpio(), &mut beeper_pin);
     state::migrate_legacy_firmware_imu_settings(io);
     let imu_frequency = firmware.settings().imu_sample_rate();
     let frequency_epoch = firmware.clock().now();
@@ -241,29 +238,6 @@ impl FloatOutBoyMainWorker {
         }
     }
 
-    fn apply_beeper_output(
-        &mut self,
-        gpio: vescpkg_rs::Gpio,
-        configured: bool,
-        level: Option<FloatOutBoyBeeperLevel>,
-    ) {
-        if !configured {
-            self.beeper_pin = None;
-            return;
-        }
-        if self.beeper_pin.is_none()
-            && let Ok(pin) =
-                gpio.into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
-        {
-            self.beeper_pin = Some(pin);
-        }
-        if let Some(level) = level
-            && let Some(pin) = &mut self.beeper_pin
-        {
-            let _ = pin.write(level);
-        }
-    }
-
     fn run_tick(
         &mut self,
         shared: &FloatOutBoyShared,
@@ -292,10 +266,8 @@ impl FloatOutBoyMainWorker {
             .wrapping_add(1)
             .wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
 
-        let mut outputs = MainTickOutputs {
-            beeper_configured: self.beeper_pin.is_some(),
-            ..MainTickOutputs::default()
-        };
+        let mut outputs = MainTickOutputs::default();
+        let mut beeper = BeeperOutput::Hold;
         let clock = firmware.clock();
         let _ = shared.main_state.with_mut(&mut self.main_state, |state| {
             // Pair queued IMU frames with the previous tick before ingesting new inputs.
@@ -333,8 +305,8 @@ impl FloatOutBoyMainWorker {
                 // The IMU returns its rate in a later telemetry frame.
                 state.check_frequency_tracking(state.is_running(), now);
             }
-            outputs.beeper_level =
-                take_beeper_output(state, &mut outputs.beeper_configured, outputs.alert_level);
+            let level = state.beeper.take_level().or(outputs.alert_level);
+            beeper = state.beeper_output(self.beeper_pin.is_some(), level);
             self.publisher.publish_tick(shared, state, now);
             if outputs.recorder_sample_rate.is_some() || outputs.recorder_trigger.is_some() {
                 shared.update_recorder(
@@ -348,11 +320,7 @@ impl FloatOutBoyMainWorker {
         if let Some(command) = outputs.audio {
             command.apply(firmware.audio());
         }
-        self.apply_beeper_output(
-            firmware.gpio(),
-            outputs.beeper_configured,
-            outputs.beeper_level,
-        );
+        beeper.apply(firmware.gpio(), &mut self.beeper_pin);
     }
 }
 

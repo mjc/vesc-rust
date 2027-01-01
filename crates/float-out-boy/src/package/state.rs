@@ -1,7 +1,5 @@
 use crate::balance::{BalanceFilter, LoopState};
-#[cfg(test)]
-use crate::beeper::FloatOutBoyBeeperLevel;
-use crate::beeper::{FloatOutBoyBeeper, FloatOutBoyBeeperAlert};
+use crate::beeper::{FloatOutBoyBeeper, FloatOutBoyBeeperAlert, FloatOutBoyBeeperLevel};
 #[cfg(test)]
 use crate::config::FloatOutBoyConfigImage;
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig};
@@ -682,6 +680,12 @@ pub(in crate::package) enum AuxPublishState {
     Published,
 }
 
+pub(in crate::package) enum BeeperOutput {
+    Release,
+    Hold,
+    Write(FloatOutBoyBeeperLevel),
+}
+
 /// Float Out Boy package state.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
@@ -1039,27 +1043,21 @@ impl FloatOutBoyPackageState {
         self.bms.record_sample(sample);
     }
 
-    pub(in crate::package) fn should_configure_beeper_on_startup(&self) -> bool {
-        let uses_ppm_input = self.config.input_tilt_remote_type() == 2;
-        !self.leds_reserve_ppm() && (!uses_ppm_input || self.config.beeper_enabled())
-    }
-
-    pub(in crate::package) fn take_beeper_configuration_request(
+    pub(in crate::package) fn beeper_output(
         &self,
-        beeper_pin_configured: &mut bool,
-    ) -> bool {
-        let uses_ppm_input = self.config.input_tilt_remote_type() == 2;
-        // write_digital sets the mode on every edge, so suppress even a
-        // pending low level while the LED timer owns the shared pad.
+        owns_pin: bool,
+        level: Option<FloatOutBoyBeeperLevel>,
+    ) -> BeeperOutput {
+        // Even a low edge would switch the LED timer's shared pad back to GPIO.
         if self.leds_reserve_ppm() {
-            *beeper_pin_configured = false;
-            return false;
+            BeeperOutput::Release
+        } else if owns_pin {
+            level.map_or(BeeperOutput::Hold, BeeperOutput::Write)
+        } else if self.config.input_tilt_remote_type() == 2 && !self.config.beeper_enabled() {
+            BeeperOutput::Release
+        } else {
+            BeeperOutput::Write(level.unwrap_or(FloatOutBoyBeeperLevel::Low))
         }
-        if *beeper_pin_configured || (uses_ppm_input && !self.config.beeper_enabled()) {
-            return false;
-        }
-        *beeper_pin_configured = true;
-        true
     }
 
     pub(in crate::package) fn is_running(&self) -> bool {
