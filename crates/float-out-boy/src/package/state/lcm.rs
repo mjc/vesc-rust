@@ -193,13 +193,24 @@ pub(in crate::package) struct EnabledLcm<'a> {
 }
 
 impl EnabledLcm<'_> {
-    pub(in crate::package) const fn lights_off_when_lifted(&self) -> bool {
-        self.lights_off_when_lifted
+    pub(in crate::package) fn poll_level(
+        &self,
+        ride: &crate::package::RideData,
+        pitch: impl FnOnce() -> vescpkg_rs::Angle,
+    ) -> u8 {
+        if ride.ride_state().run_state() == FloatOutBoyRunState::Running {
+            brightness_from_ratio_clamped(ride.duty_cycle().magnitude().as_ratio())
+        } else if self.lights_off_when_lifted {
+            crate::protocol::saturating_trunc_f32_to_u8(pitch().as_degrees().abs())
+        } else {
+            0
+        }
     }
 
     pub(in crate::package) fn encode_poll_reply(
         &mut self,
         ride: &crate::package::RideData,
+        duty_or_pitch: u8,
         payload: &[u8],
         telemetry: FirmwareMotorTelemetry,
         reply: &mut AppDataReply<'_>,
@@ -212,14 +223,6 @@ impl EnabledLcm<'_> {
         if ride_state.mode() == FloatOutBoyMode::Handtest {
             state |= 0x80;
         }
-        let duty_or_pitch = if ride_state.run_state() == FloatOutBoyRunState::Running {
-            brightness_from_ratio_clamped(ride.duty_cycle().magnitude().as_ratio())
-        } else if self.lights_off_when_lifted {
-            crate::protocol::saturating_trunc_f32_to_u8(ride.pitch().as_degrees().abs())
-        } else {
-            0
-        };
-
         let (_, fault) = telemetry.firmware_fault().active_and_wire_code();
         let header = LcmPollTelemetry {
             flags: state,

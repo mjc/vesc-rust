@@ -744,7 +744,7 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
     assert!(
         lcm.sync(LcmSyncSnapshot::default())
             .unwrap()
-            .encode_poll_reply(&ride, b"LCM\0EXTRA", firmware.telemetry(), &mut reply,)
+            .encode_poll_reply(&ride, 0, b"LCM\0EXTRA", firmware.telemetry(), &mut reply,)
     );
     let first = reply.staged_bytes().expect("first poll reply");
     assert_eq!(&first[..2], &[101, 24]);
@@ -754,7 +754,7 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
     assert!(
         lcm.sync(LcmSyncSnapshot::default())
             .unwrap()
-            .encode_poll_reply(&ride, &[], firmware.telemetry(), &mut reply)
+            .encode_poll_reply(&ride, 0, &[], firmware.telemetry(), &mut reply)
     );
     let second = reply.staged_bytes().expect("second poll reply");
     assert_eq!(&second[11..], &[90, 80, 100]);
@@ -793,7 +793,13 @@ fn poll_clears_pending_relay_even_when_reply_storage_is_too_small() {
     assert!(
         !lcm.sync(LcmSyncSnapshot::default())
             .unwrap()
-            .encode_poll_reply(&RideData::default(), &[], firmware.telemetry(), &mut reply,)
+            .encode_poll_reply(
+                &RideData::default(),
+                0,
+                &[],
+                firmware.telemetry(),
+                &mut reply,
+            )
     );
     assert!(lcm.payload.is_empty());
 }

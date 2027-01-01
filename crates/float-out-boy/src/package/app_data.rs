@@ -248,12 +248,12 @@ fn handle_lcm_poll_packet(
     let Some((data, _)) = shared.ride_telemetry.read_into_uninit(&mut ride) else {
         return false;
     };
-    if data.ride_state().run_state() != crate::protocol::FloatOutBoyRunState::Running
-        && lcm.lights_off_when_lifted()
-    {
-        shared.with_imu_sample(|sample| *data = data.with_pitch(sample.frame().pitch));
-    }
-    lcm.encode_poll_reply(data, payload, telemetry, reply)
+    let level = lcm.poll_level(data, || {
+        let mut pitch = data.pitch();
+        shared.with_imu_sample(|sample| pitch = sample.frame().pitch);
+        pitch
+    });
+    lcm.encode_poll_reply(data, level, payload, telemetry, reply)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
