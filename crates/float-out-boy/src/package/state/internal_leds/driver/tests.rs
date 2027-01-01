@@ -19,7 +19,7 @@ use vescpkg_rs::stm32::ws2812::{
 };
 use vescpkg_rs::test_support::FirmwareTest;
 
-use super::{FloatOutBoyInternalLedDriver, FloatOutBoyLedStripRole, OrderedStrip, order_strips};
+use super::{FloatOutBoyInternalLedDriver, FloatOutBoyLedStripRole, OrderedStrip, checked_layout};
 
 thread_local! {
     static TEST_DMA_BUFFER: &'static vescpkg_rs::leds::DmaBuffer<{
@@ -136,10 +136,11 @@ fn ordered_strips_matches_refloat_priority_for_every_order_assignment() {
                 })
                 .map(|(role, _, count)| (role, count))
                 .collect();
-                let actual: std::vec::Vec<_> = order_strips(&hardware)
+                let actual: std::vec::Vec<_> = checked_layout(&hardware)
                     .into_iter()
-                    .filter(|strip| strip.count > 0)
-                    .map(|strip| (strip.role, strip.count))
+                    .flat_map(|layout| layout.strips)
+                    .flatten()
+                    .map(|strip| (strip.role, strip.count.get()))
                     .collect();
 
                 assert_eq!(actual, expected);
@@ -154,7 +155,7 @@ fn ordered_strips_ignores_disabled_counts_and_duplicate_orders() {
     let first = strip_of(FloatOutBoyLedStripOrder::First, 2);
     let duplicate_first = FloatOutBoyLedStripConfig {
         order: FloatOutBoyLedStripOrder::First,
-        count: 4,
+        count: u8::MAX,
         color_order: FloatOutBoyLedColorOrder::Grbw,
         reverse: false,
     };
@@ -166,15 +167,21 @@ fn ordered_strips_ignores_disabled_counts_and_duplicate_orders() {
         ..Default::default()
     };
 
-    let ordered: std::vec::Vec<_> = order_strips(&hardware)
+    assert_eq!(
+        FloatOutBoyInternalLedDriver::required_pulse_count(hardware),
+        Some(49)
+    );
+    let ordered: std::vec::Vec<_> = checked_layout(&hardware)
+        .unwrap()
+        .strips
         .into_iter()
-        .filter(|strip| strip.count > 0)
+        .flatten()
         .collect();
     assert_eq!(
         ordered,
         [OrderedStrip {
             role: FloatOutBoyLedStripRole::Status,
-            count: first.count,
+            count: core::num::NonZeroU8::new(first.count).unwrap(),
             color_order: first.color_order,
             reversed: first.reverse,
         }]
@@ -407,7 +414,7 @@ mod proptests {
             let required = FloatOutBoyInternalLedDriver::required_pulse_count(hardware);
             prop_assert!(required.is_some(), "valid strip configuration must fit the pulse buffer");
             let required = required.expect("checked above");
-            let strips = super::order_strips(&hardware);
+            let strips = super::checked_layout(&hardware).unwrap().strips;
             let mut sink = CountingSink(0);
             prop_assert!(super::super::encode(&strips, &renderer, &mut sink).is_ok());
 
