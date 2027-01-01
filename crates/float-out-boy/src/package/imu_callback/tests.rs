@@ -12,8 +12,8 @@ use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
 
 impl super::AcceptedSample {
-    pub(in crate::package) fn into_parts(self) -> (SystemInstant, ImuToMainTelemetry) {
-        (self.frame.last_sample_ticks, self.frame)
+    pub(in crate::package) fn published_for_test(&self) -> crate::package::state::PublishedImu<'_> {
+        self.frame.published().unwrap()
     }
 }
 
@@ -47,6 +47,7 @@ impl FloatOutBoyImuRead {
             last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
             recorder_tx: perms.recorder_tx,
+            recorder: super::RecorderSampler::default(),
         }
     }
 
@@ -445,7 +446,9 @@ fn publish_outputs_skips_rejected_samples() {
     let state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Flywheel);
     let (shared, imu_perms, _app_perms, _tokens) =
         FloatOutBoyShared::from_state_with_perms_for_test(state);
-    shared.recorder_status.store(RecorderStatus::Recording);
+    shared
+        .recorder_status
+        .store(RecorderStatus::recording(1, core::num::NonZeroU8::MIN));
     let mut imu = FloatOutBoyImuRead::from_perms_for_test(imu_perms);
     assert!(imu.refresh_control(&shared));
 

@@ -96,7 +96,7 @@ use darkride::DarkRide;
 use data_recorder::DataRecorderDomain;
 pub(in crate::package) use data_recorder::{
     DataRecorderOperation, DataRecorderTrigger, FloatOutBoyStopCause, RecorderConsTag,
-    RecorderProdTag, RecorderSampleFrame, RecorderStatus,
+    RecorderProdTag, RecorderSampleFrame, RecorderSampler, RecorderStatus,
 };
 use flywheel::FloatOutBoyFlywheelRuntime;
 pub(in crate::package) use flywheel::{FloatOutBoyFlywheelOffsets, FloatOutBoyFlywheelRequest};

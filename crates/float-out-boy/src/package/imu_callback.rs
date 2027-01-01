@@ -5,9 +5,7 @@ use super::state::frequency_tracker::{
     imu_start_frequency,
 };
 use super::state::remote_control::request_ready_current;
-use super::state::{
-    FloatOutBoyFlywheelOffsets, MainWriterTag, RecorderProdTag, RecorderSampleFrame,
-};
+use super::state::{FloatOutBoyFlywheelOffsets, MainWriterTag, RecorderProdTag, RecorderSampler};
 use crate::balance::{BalanceFilter, LoopConfig, LoopInput, LoopState};
 use crate::config::{
     DEFAULT_BRAKE_CURRENT, DEFAULT_MAHONY_KP, DEFAULT_MAHONY_KP_ROLL, DEFAULT_PARKING_BRAKE_MODE,
@@ -562,6 +560,7 @@ pub struct FloatOutBoyImuRead {
     last_control_seq: vescpkg_rs::SeqlockVersion<MainWriterTag>,
     imu_tx: WriterPerm<ImuToMainTag>,
     recorder_tx: ProducerPerm<RecorderProdTag>,
+    recorder: RecorderSampler,
 }
 
 impl FloatOutBoyImuRead {
@@ -576,6 +575,7 @@ impl FloatOutBoyImuRead {
             last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
             recorder_tx: perms.recorder_tx,
+            recorder: RecorderSampler::default(),
         })
     }
 
@@ -631,7 +631,7 @@ impl FloatOutBoyImuRead {
             .core
             .handle_callback_sample(sample, imu_ready, attitude, sampled_at, io)
         {
-            accepted.publish(shared, &mut self.imu_tx, &mut self.recorder_tx);
+            accepted.publish(shared, self);
         }
     }
 }
@@ -643,19 +643,13 @@ pub(in crate::package) struct AcceptedSample {
 
 impl AcceptedSample {
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn publish(
-        self,
-        shared: &FloatOutBoyShared,
-        imu_tx: &mut WriterPerm<ImuToMainTag>,
-        recorder_tx: &mut ProducerPerm<RecorderProdTag>,
-    ) {
-        shared.imu_to_main.write_ref(imu_tx, &self.frame);
-        if shared.recorder_status.load() == super::state::RecorderStatus::Recording {
-            let _ = shared.recorder_queue.push(
-                recorder_tx,
-                RecorderSampleFrame::from_imu(self.frame.last_sample_ticks, &self.frame),
-            );
-        }
+    fn publish(self, shared: &FloatOutBoyShared, handler: &mut FloatOutBoyImuRead) {
+        shared
+            .imu_to_main
+            .write_ref(&mut handler.imu_tx, &self.frame);
+        handler
+            .recorder
+            .capture(shared, &mut handler.recorder_tx, &self.frame);
     }
 }
 

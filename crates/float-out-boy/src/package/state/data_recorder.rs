@@ -4,7 +4,8 @@ use crate::protocol::{
     FloatOutBoyAppDataCommand, FloatOutBoyDataRecorderFlags, FloatOutBoyRunState,
     FloatOutBoyWheelSlipState, counted_item_ids_len, write_counted_item_ids,
 };
-use vescpkg_rs::data_recorder::{DataRecorderRequest, RequestError};
+use core::num::NonZeroU8;
+use vescpkg_rs::data_recorder::{DataRecorderRequest, DueSample, RequestError, SampleDecimator};
 use vescpkg_rs::{DataRecorder, DataRecorderProtocol, LockToken, RecordingWindow, SampleRate};
 
 /// Zero-sized capability tag for the IMU -> Recorder SPSC producer.
@@ -17,20 +18,30 @@ pub(in crate::package) struct RecorderConsTag;
 ///
 /// Stores the timestamp and six IMU-produced wire float16 values
 /// (16 bytes/frame -> 256 bytes for 16 slots).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(in crate::package) struct RecorderSampleFrame {
-    pub(in crate::package) timestamp: vescpkg_rs::SystemInstant,
+    due: DueSample,
     pub(in crate::package) imu_values: [u16; 6],
 }
 
 impl RecorderSampleFrame {
-    #[inline]
-    pub(in crate::package) fn from_imu(
-        timestamp: vescpkg_rs::SystemInstant,
+    #[cfg(test)]
+    pub(in crate::package) fn for_test(
+        now: vescpkg_rs::SystemInstant,
         imu: &super::super::imu_callback::ImuToMainTelemetry,
     ) -> Self {
+        Self::from_imu(
+            SampleDecimator::default()
+                .select(NonZeroU8::MIN, now)
+                .unwrap(),
+            imu,
+        )
+    }
+
+    #[inline]
+    fn from_imu(due: DueSample, imu: &super::super::imu_callback::ImuToMainTelemetry) -> Self {
         Self {
-            timestamp,
+            due,
             imu_values: [
                 imu.imu_elapsed.as_seconds() * 1000.0,
                 imu.imu_frequency.as_hertz(),
@@ -110,39 +121,58 @@ pub(in crate::package) enum FloatOutBoyStopCause {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum RecorderStatus {
-    Unavailable,
-    Idle,
-    Recording,
-}
+pub(in crate::package) struct RecorderStatus(u32);
 
 impl RecorderStatus {
-    fn available(recorder: &FloatOutBoyDataRecorder) -> Self {
-        if recorder
-            .flags()
-            .contains(vescpkg_rs::DataRecorderFlags::RECORDING)
-        {
-            Self::Recording
-        } else {
-            Self::Idle
-        }
+    // A nonzero low byte is the active interval. Idle must remain distinct
+    // from the all-zero unavailable state used during startup.
+    pub(in crate::package) const UNAVAILABLE: Self = Self(0);
+    pub(in crate::package) const IDLE: Self = Self(1 << 8);
+
+    pub(in crate::package) fn recording(session: u16, every: NonZeroU8) -> Self {
+        Self(u32::from(session) << 16 | u32::from(every.get()))
+    }
+
+    pub(in crate::package) fn schedule(self) -> Option<(u16, NonZeroU8)> {
+        let [factor, _, lo, hi] = self.0.to_le_bytes();
+        Some((u16::from_le_bytes([lo, hi]), NonZeroU8::new(factor)?))
     }
 }
 
 impl vescpkg_rs::PackU32 for RecorderStatus {
     fn pack_u32(self) -> u32 {
-        match self {
-            Self::Unavailable => 0,
-            Self::Idle => 1,
-            Self::Recording => 2,
-        }
+        self.0
     }
-
     fn unpack_u32(bits: u32) -> Self {
-        match bits {
-            1 => Self::Idle,
-            2 => Self::Recording,
-            _ => Self::Unavailable,
+        Self(bits)
+    }
+}
+
+/// Only the IMU advances the phase. The session changes even for two starts
+/// with no callback in between. Changing the interval retains the count.
+#[derive(Default)]
+pub(in crate::package) struct RecorderSampler {
+    session: u16,
+    phase: SampleDecimator,
+}
+
+impl RecorderSampler {
+    pub(in crate::package) fn capture(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        tx: &mut vescpkg_rs::ProducerPerm<RecorderProdTag>,
+        imu: &super::super::imu_callback::ImuToMainTelemetry,
+    ) {
+        if let Some((session, every)) = shared.recorder_status.load().schedule() {
+            if session != self.session {
+                self.session = session;
+                self.phase = SampleDecimator::default();
+            }
+            if let Some(due) = self.phase.select(every, imu.last_sample_ticks) {
+                let _ = shared
+                    .recorder_queue
+                    .push_with(tx, || RecorderSampleFrame::from_imu(due, imu));
+            }
         }
     }
 }
@@ -208,8 +238,8 @@ impl RecorderBatch {
         }
     }
 
-    pub(super) fn encode(&self, frame: &RecorderSampleFrame, sample: &mut [u8; SAMPLE_SIZE]) {
-        let [dt, hz, latency, pitch, balance, amps] = frame.imu_values;
+    pub(super) fn encode(&self, imu_values: [u16; 6], sample: &mut [u8; SAMPLE_SIZE]) {
+        let [dt, hz, latency, pitch, balance, amps] = imu_values;
         let [erpm, current, duty, voltage, board, atr, tilt, boost] = self.values;
         let fields: [u16; RECORDED_VALUE_COUNT] = [
             dt, hz, latency, erpm, current, duty, voltage, pitch, balance, board, atr, tilt, amps,
@@ -239,18 +269,15 @@ pub(super) fn default_data_recorder_domain(
 
 impl FloatOutBoyShared {
     fn available_recorder(&self) -> Option<AvailableRecorder<'_>> {
-        match self.recorder_status.load() {
-            RecorderStatus::Unavailable => None,
-            RecorderStatus::Idle | RecorderStatus::Recording => Some(AvailableRecorder(self)),
-        }
+        (self.recorder_status.load() != RecorderStatus::UNAVAILABLE)
+            .then_some(AvailableRecorder(self))
     }
 
-    #[inline]
     pub(super) fn sync_recorder_flags(&self, recorder: &FloatOutBoyDataRecorder) {
-        let status = if recorder.has_capability() {
-            RecorderStatus::available(recorder)
-        } else {
-            RecorderStatus::Unavailable
+        let status = match recorder.sampling_schedule() {
+            Some((session, every)) => RecorderStatus::recording(session, every),
+            None if recorder.has_capability() => RecorderStatus::IDLE,
+            None => RecorderStatus::UNAVAILABLE,
         };
         self.recorder_status.store(status);
     }
@@ -261,13 +288,15 @@ impl FloatOutBoyShared {
         ride_data: &super::RideData,
         atr_transition_boost: f32,
     ) {
-        let batch = RecorderBatch::new(ride_data, atr_transition_boost);
-        let frames = (0..self.recorder_queue.capacity())
-            .map_while(|_| self.recorder_queue.pop(&mut domain.rx));
-        for frame in frames {
-            let _ = domain.recorder.sample_with(frame.timestamp, |sample| {
-                batch.encode(&frame, sample);
-            });
+        if !self.recorder_queue.is_empty() {
+            let batch = RecorderBatch::new(ride_data, atr_transition_boost);
+            let frames = (0..self.recorder_queue.capacity())
+                .map_while(|_| self.recorder_queue.pop(&mut domain.rx));
+            for frame in frames {
+                let _ = domain.recorder.record_due_with(frame.due, |sample| {
+                    batch.encode(frame.imu_values, sample);
+                });
+            }
         }
     }
 
@@ -312,51 +341,46 @@ impl FloatOutBoyShared {
                     recorder.replace_storage(None);
                 }
             }
-            self.sync_recorder_flags(recorder);
+            self.sync_recorder_flags(&domain.recorder);
         });
     }
 
-    /// Apply Main's changes under one recorder lock. The updated rate governs
-    /// any samples queued between the periodic drain and the stop request.
+    /// A new rate applies to future captures. Queued frames are already due.
     pub(in crate::package) fn update_recorder(
         &self,
         operation: DataRecorderOperation<'_>,
         token: &mut impl LockToken,
     ) {
         self.data_recorder.with_lock(token, |domain| {
-            let mut configure = |rate| {
+            let rate = match operation {
+                DataRecorderOperation::Rate(rate) => Some(rate),
+                DataRecorderOperation::Start { rate }
+                | DataRecorderOperation::Stop { rate, .. } => rate,
+            };
+            if let Some(rate) = rate {
                 let _ = domain
                     .recorder
                     .records_mut()
                     .configure_sample_rate(rate, Some(TARGET_RECORDING_WINDOW));
-            };
-            let start = match operation {
-                DataRecorderOperation::Rate(rate) => return configure(rate),
-                DataRecorderOperation::Start { rate } => {
-                    if let Some(rate) = rate {
-                        configure(rate);
-                    }
-                    true
-                }
+            }
+            match operation {
+                DataRecorderOperation::Rate(_) => (),
+                DataRecorderOperation::Start { .. } => domain.recorder.trigger(true),
                 DataRecorderOperation::Stop {
-                    rate,
                     ride_data,
                     atr_transition_boost,
+                    ..
                 } => {
-                    if let Some(rate) = rate {
-                        configure(rate);
-                    }
                     self.drain_recorder_queue_locked(domain, ride_data, atr_transition_boost);
-                    false
+                    domain.recorder.trigger(false);
                 }
-            };
-            domain.recorder.trigger(start);
+            }
             self.sync_recorder_flags(&domain.recorder);
         });
     }
 
     pub(in crate::package) fn data_recorder_flags_lock_free(&self) -> FloatOutBoyDataRecorderFlags {
-        if self.recorder_status.load() == RecorderStatus::Recording {
+        if self.recorder_status.load().schedule().is_some() {
             FloatOutBoyDataRecorderFlags::RECORDING
         } else {
             FloatOutBoyDataRecorderFlags::empty()
@@ -413,9 +437,7 @@ impl AvailableRecorder<'_> {
             let reported_capacity = None;
             let written =
                 recorder.write_reply(reply, &DATA_RECORD_PROTOCOL, reported_capacity, response);
-            shared
-                .recorder_status
-                .store(RecorderStatus::available(recorder));
+            shared.sync_recorder_flags(recorder);
             written
         })
     }
@@ -446,10 +468,18 @@ mod recorder_status_tests {
 
     #[test]
     fn recorder_status_round_trips_all_publication_states() {
+        assert!(RecorderStatus::UNAVAILABLE.schedule().is_none());
+        assert!(RecorderStatus::IDLE.schedule().is_none());
+        for session in [0, 1, u16::MAX] {
+            for every in [core::num::NonZeroU8::MIN, core::num::NonZeroU8::MAX] {
+                let status = RecorderStatus::recording(session, every);
+                assert_eq!(status.schedule(), Some((session, every)));
+            }
+        }
         for status in [
-            RecorderStatus::Unavailable,
-            RecorderStatus::Idle,
-            RecorderStatus::Recording,
+            RecorderStatus::UNAVAILABLE,
+            RecorderStatus::IDLE,
+            RecorderStatus::recording(u16::MAX, core::num::NonZeroU8::MAX),
         ] {
             assert_eq!(RecorderStatus::unpack_u32(status.pack_u32()), status);
         }

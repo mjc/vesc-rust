@@ -721,7 +721,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
         });
         package
             .shared()
-            .sample_data_recorder(now, &ride, frame, &mut NoSlowIo::new_for_test());
+            .sample_data_recorder(now, &ride, &frame, &mut NoSlowIo::new_for_test());
     }
     enable[4] = 0;
     let _ = package_reply(&package, &enable);

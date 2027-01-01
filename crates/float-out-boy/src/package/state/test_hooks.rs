@@ -103,7 +103,7 @@ impl FloatOutBoyShared {
             runtime_flags,
             lcm_sync,
             recorder_status: vescpkg_rs::AtomicPacked::new(
-                super::data_recorder::RecorderStatus::Idle,
+                super::data_recorder::RecorderStatus::IDLE,
             ),
         };
         let tokens = FloatOutBoyStartTokens {
@@ -240,7 +240,7 @@ impl FloatOutBoyPackageState {
         &self,
         timestamp: SystemInstant,
     ) -> RecorderSampleFrame {
-        RecorderSampleFrame::from_imu(
+        RecorderSampleFrame::for_test(
             timestamp,
             &imu_callback::ImuToMainTelemetry {
                 balance_current: self.all_data_payloads.balance_current(),
@@ -305,17 +305,18 @@ impl FloatOutBoyPackageState {
         sampled_at: vescpkg_rs::HighResInstant,
         clock: vescpkg_rs::FirmwareClock,
         motor: FirmwareMotorOutput,
-    ) -> Option<(SystemInstant, RecorderSampleFrame)> {
+    ) {
         let control = self.main_to_imu_control();
         self.test_imu.apply_control(&control);
-        let (now, frame) = self
-            .test_imu
-            .handle_callback_sample(sample, imu_ready, attitude, sampled_at, (clock, motor))?
-            .into_parts();
-        if let Some(sample) = frame.published() {
-            self.ingest_imu_telemetry(sample);
+        if let Some(accepted) = self.test_imu.handle_callback_sample(
+            sample,
+            imu_ready,
+            attitude,
+            sampled_at,
+            (clock, motor),
+        ) {
+            self.ingest_imu_telemetry(accepted.published_for_test());
         }
-        Some((now, RecorderSampleFrame::from_imu(now, &frame)))
     }
 
     pub(crate) fn handle_imu_control_sample(

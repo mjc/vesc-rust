@@ -191,7 +191,7 @@ pub(in crate::package) fn info(
 ) -> bool {
     let (recorder, gnss) = if crate::protocol::info_request_uses_v2_response(payload) {
         (
-            shared.recorder_status.load() != RecorderStatus::Unavailable,
+            shared.recorder_status.load() != RecorderStatus::UNAVAILABLE,
             fw.gnss()
                 .snapshot()
                 .is_ok_and(|sample| sample.sample_time() != vescpkg_rs::SampleTime::Unavailable),
