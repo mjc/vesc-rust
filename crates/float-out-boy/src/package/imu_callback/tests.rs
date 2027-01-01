@@ -56,7 +56,11 @@ impl FloatOutBoyImuRead {
         }
     }
 
-    pub(in crate::package) fn set_core_for_test(&mut self, core: ImuCore) {
+    pub(in crate::package) fn set_core_for_test(&mut self, mut core: ImuCore) {
+        // Each simulated tick has new seqlocks. Versions from the previous
+        // channels cannot identify their contents, even when both start at zero.
+        core.last_control.fast.cfg_ver = SeqlockVersion::UNINITIALIZED;
+        core.last_control.fast.events_ver = SeqlockVersion::UNINITIALIZED;
         self.core = core;
     }
 

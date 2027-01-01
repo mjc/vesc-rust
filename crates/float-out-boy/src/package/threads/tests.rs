@@ -16,21 +16,6 @@ use core::time::Duration;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
 
-fn prepare_float_out_boy_aux_thread_tick(
-    state: &mut FloatOutBoyPackageState,
-    owner: &crate::package::state::FloatOutBoyInternalLedOwner,
-    system_time_ticks: SystemInstant,
-) -> (
-    crate::package::state::InternalLedStepSnapshot,
-    Option<SampleRate>,
-) {
-    let sample_rate = state.check_frequency_tracking(state.is_running(), system_time_ticks);
-    (
-        state.take_internal_led_step(owner, system_time_ticks),
-        sample_rate,
-    )
-}
-
 pub(in crate::package) fn drain_main_inputs_only_for_test(
     shared: &FloatOutBoyShared,
     seed: &mut MainWorkerSeed,
@@ -1029,8 +1014,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
     let mut paints = 0;
     let mut painted = [0; 4];
 
-    let (snapshot, _) =
-        prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
+    let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0 / 30.0);
     if owner.last_step_painted {
         paints += 1;

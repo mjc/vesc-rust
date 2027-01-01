@@ -331,10 +331,9 @@ impl FloatOutBoyMainWorker {
                     &mut self.backup_failed_at,
                 );
             }
-            if check_freq
-                && let Some(rate) = state.check_frequency_tracking(state.is_running(), now)
-            {
-                outputs.recorder_sample_rate = Some(rate);
+            if check_freq {
+                // The IMU returns its rate in a later telemetry frame.
+                state.check_frequency_tracking(state.is_running(), now);
             }
             outputs.beeper_level =
                 take_beeper_output(state, &mut outputs.beeper_configured, outputs.alert_level);

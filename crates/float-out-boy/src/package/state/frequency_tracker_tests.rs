@@ -1,6 +1,6 @@
 use super::FloatOutBoyPackageState;
 use super::frequency_tracker::*;
-use crate::package::test_support::sample_all_data_payloads;
+use crate::package::test_support::{run_stationary_imu_tick, sample_all_data_payloads};
 use vescpkg_rs::{Ratio, SampleRate, SystemInstant, VescSeconds};
 
 #[test]
@@ -62,17 +62,27 @@ fn imu_frequency_change_updates_balance_filter_accel_smoothing_and_recorder() {
     let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     state
         .initialize_frequency_tracking(SampleRate::from_hertz(620.0), SystemInstant::from_ticks(0));
+    run_stationary_imu_tick(&mut state, vescpkg_rs::Angle::ZERO);
     let initial = state.test_imu.balance_filter_accel_smoothing;
 
     for _ in 0..500 {
         state
             .test_imu
             .imu_frequency
-            .update(VescSeconds::from_seconds(1.0 / 250.0));
+            .update(crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD);
     }
-    state.check_frequency_tracking(true, SystemInstant::from_ticks(5_001));
-    state.check_frequency_tracking(true, SystemInstant::from_ticks(10_002));
-    state.check_frequency_tracking(true, SystemInstant::from_ticks(15_003));
+    for ticks in [5_001, 10_002, 15_003] {
+        state.check_frequency_tracking(true, SystemInstant::from_ticks(ticks));
+        // Main only requests a check. The next IMU sample supplies the new rate.
+        assert_eq!(state.test_imu.balance_filter_accel_smoothing, initial);
+        assert_eq!(state.take_changed_imu_filter_frequency(), None);
+        run_stationary_imu_tick(&mut state, vescpkg_rs::Angle::ZERO);
+    }
+    assert_eq!(
+        state.take_changed_imu_filter_frequency(),
+        Some(state.test_imu.imu_frequency.filter_frequency())
+    );
+    assert_eq!(state.take_changed_imu_filter_frequency(), None);
 
     let expected = Ratio::from_ratio(vesc_units::numeric::ema_alpha(
         vescpkg_rs::Frequency::from_hertz(8.0),

@@ -104,8 +104,6 @@ use flywheel::FloatOutBoyFlywheelRuntime;
 pub(in crate::package) use flywheel::{FloatOutBoyFlywheelOffsets, FloatOutBoyFlywheelRequest};
 pub(in crate::package) use haptic_feedback::HapticAudioCommand as FloatOutBoyHapticAudioCommand;
 use haptic_feedback::{HapticAudioCommand, HapticFeedbackState};
-#[cfg(test)]
-pub(in crate::package) use internal_leds::InternalLedStepSnapshot;
 pub(in crate::package) use internal_leds::{FloatOutBoyInternalLedOwner, InternalLedStepOutcome};
 use konami::FloatOutBoyKonami;
 pub(in crate::package) use lcm::encode_lights_control_response;
@@ -706,7 +704,7 @@ pub struct FloatOutBoyPackageState {
     imu_filter_frequency: vescpkg_rs::SampleRate,
     last_imu_filter_frequency: vescpkg_rs::SampleRate,
     last_imu_sample_seq: u32,
-    // Epoch commands published to `FloatOutBoyImuRead` via `MainToImuControl`:
+    // Main publishes these epochs before the fast frame that references them.
     imu_events: super::imu_callback::MainToImuEventsPayload,
     pub(in crate::package) motor_config: MotorConfigSnapshot,
     remote_control: RemoteControlState,
@@ -1192,11 +1190,7 @@ impl FloatOutBoyPackageState {
         );
     }
 
-    pub(crate) fn check_frequency_tracking(
-        &mut self,
-        running: bool,
-        now: SystemInstant,
-    ) -> Option<vescpkg_rs::SampleRate> {
+    pub(crate) fn check_frequency_tracking(&mut self, running: bool, now: SystemInstant) {
         if let Some(frequency) =
             self.main_frequency_tracker
                 .check(running, now, frequency_tracker::TRACKING_POLICY)
@@ -1212,24 +1206,6 @@ impl FloatOutBoyPackageState {
             events.imu_check_now = now;
             events.imu_check_epoch = events.imu_check_epoch.wrapping_add(1);
         });
-        #[cfg(test)]
-        {
-            let imu_frequency =
-                self.test_imu
-                    .imu_frequency
-                    .check(running, now, frequency_tracker::TRACKING_POLICY);
-            if let Some(frequency) = imu_frequency {
-                self.test_imu.balance_filter_accel_smoothing =
-                    frequency_tracker::balance_filter_accel_smoothing(frequency);
-                self.imu_filter_frequency = frequency;
-                self.last_imu_filter_frequency = frequency;
-            }
-            imu_frequency
-        }
-        #[cfg(not(test))]
-        {
-            self.take_changed_imu_filter_frequency()
-        }
     }
 
     pub(super) const fn resolve_alert_beep_reason(
