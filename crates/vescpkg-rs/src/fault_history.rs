@@ -137,25 +137,15 @@ impl<const N: usize> FirmwareFaultHistory<N> {
 
     /// Visit all retained records, oldest first.
     pub fn for_each_record(&self, mut visit: impl FnMut(FirmwareFaultRecord) -> bool) {
-        let len = self.ring_len.min(N);
-        let Some(oldest) = self
-            .ring_next
-            .checked_add(N)
-            .and_then(|start| start.checked_sub(len))
-            .and_then(|start| start.checked_rem(N))
-        else {
-            return;
-        };
-        for logical_index in 0..len {
-            let Some(record) = oldest
-                .checked_add(logical_index)
-                .and_then(|pos| pos.checked_rem(N))
-                .and_then(|slot| self.records.get(slot))
-                .copied()
-            else {
-                continue;
-            };
-            if !visit(record) {
+        // Before the ring fills, next is the end of the initialized prefix.
+        // Once full, it points at the oldest record.
+        let (newer, older) = self
+            .records
+            .get(..self.ring_len)
+            .and_then(|retained| retained.split_at_checked(self.ring_next))
+            .unwrap_or_default();
+        for span in &[older, newer] {
+            if !span.iter().copied().all(&mut visit) {
                 break;
             }
         }
@@ -171,9 +161,6 @@ impl<const N: usize> FirmwareFaultHistory<N> {
     }
 
     fn push(&mut self, record: FirmwareFaultRecord) {
-        if N == 0 {
-            return;
-        }
         let slot = self.ring_next;
         if let Some(target) = self.records.get_mut(slot) {
             *target = record;
@@ -234,6 +221,27 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].timestamp, SystemInstant::from_ticks(2));
         assert_eq!(records[1].timestamp, SystemInstant::from_ticks(3));
+    }
+
+    #[test]
+    fn visiting_wrapped_history_stops_before_the_newer_span() {
+        let mut history = FirmwareFaultHistory::<3>::default();
+        for tick in 1..=5 {
+            history.record_alert(2, tick % 2 == 1, SystemInstant::from_ticks(tick));
+        }
+        let mut visited = Vec::new();
+        history.for_each_record(|record| {
+            visited.push(record.timestamp.as_ticks());
+            false
+        });
+        assert_eq!(visited, [3]);
+        assert_eq!(
+            records(&history)
+                .iter()
+                .map(|r| r.timestamp.as_ticks())
+                .collect::<Vec<_>>(),
+            [3, 4, 5]
+        );
     }
 
     #[test]

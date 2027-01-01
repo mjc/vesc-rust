@@ -116,6 +116,13 @@ fn alerts_encoder_keeps_wrapped_timestamps_after_nonzero_since() {
     );
     assert_eq!(u32::from_be_bytes(buf[19..23].try_into().unwrap()), 0);
     assert_eq!(u32::from_be_bytes(buf[26..30].try_into().unwrap()), 1);
+
+    // A zero cursor instead requests every record except the zero tick.
+    let written = encode_alerts_list(&history, telemetry, &[0; 4], &mut buf);
+    assert_eq!(written, 12 + 7 * 2);
+    assert_eq!(buf[11], 2);
+    assert_eq!(&buf[12..16], &u32::MAX.to_be_bytes());
+    assert_eq!(&buf[19..23], &1_u32.to_be_bytes());
 }
 
 #[test]
