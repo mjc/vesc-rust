@@ -948,7 +948,21 @@ fn restart_waits_for_old_capture_even_when_session_wraps() {
     let state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let (shared, mut imu, _, _) = FloatOutBoyShared::from_state_with_perms_for_test(state);
     let mut io = NoSlowIo::new_for_test();
+    request(&shared, Command::DataRecord, &[1, 4, 2]);
     request(&shared, Command::DataRecord, &[1, 1, 1]);
+    let mut sampler = super::RecorderSampler::default();
+    let sample = |sampler: &mut super::RecorderSampler, tx: &mut _, n| {
+        sampler.capture(
+            &shared,
+            tx,
+            &crate::package::imu_callback::ImuToMainTelemetry {
+                last_sample_ticks: SystemInstant::from_ticks(n),
+                ..Default::default()
+            },
+        );
+    };
+    sample(&mut sampler, &mut imu.recorder_tx, 1);
+    assert!(shared.recorder_queue.is_empty());
     let old_frame = shared
         .with_state(|state| state.recorder_sample_frame_for_test(SystemInstant::from_ticks(10)));
     shared.recorder_capture_active.store(true, Ordering::SeqCst);
@@ -969,4 +983,8 @@ fn restart_waits_for_old_capture_even_when_session_wraps() {
     assert!(shared.recorder_queue.is_empty());
     assert!(shared.recorder_status.load().schedule().is_some());
     assert!(shared.recorder_reset_phase.load(Ordering::SeqCst));
+    sample(&mut sampler, &mut imu.recorder_tx, 20);
+    assert!(shared.recorder_queue.is_empty());
+    sample(&mut sampler, &mut imu.recorder_tx, 21);
+    assert_eq!(shared.recorder_queue.len(), 1);
 }
