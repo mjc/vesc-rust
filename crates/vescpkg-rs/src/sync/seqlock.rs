@@ -639,7 +639,10 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
             .map(|(_, value)| value)
     }
 
-    #[inline]
+    // Keep the retry loop shared, but let each caller discard the version or
+    // the contention distinction without returning a nested Result on the stack.
+    #[cfg_attr(target_arch = "arm", inline(always))]
+    #[cfg_attr(not(target_arch = "arm"), inline)]
     pub(super) fn read_snapshot<'a>(
         &self,
         known_seq: u32,
@@ -703,7 +706,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// in-progress or overlapping write.
     #[must_use]
     pub fn read_with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        self.read_with_version(|_, value| f(value))
+        Some(f(self.read_into_uninit(&mut MaybeUninit::uninit())?))
     }
 
     /// Borrow a snapshot and its matching version, retrying up to eight times.
