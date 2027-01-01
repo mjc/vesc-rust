@@ -6,9 +6,9 @@
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 use vesc_protocol::appconf::{
-    APPCONF_SIGNATURE_LEN, AppConfError, AppConfFieldSpec, AppConfFieldValue, AppConfImage,
-    AppConfImuAhrs, AppConfNoWriteReason, AppConfSchemaVersion, AppConfWireType, AppConfWriteMode,
-    AppConfWriteOutcome, DurablePersistenceProof,
+    APPCONF_MAX_LEN, APPCONF_SIGNATURE_LEN, AppConfError, AppConfFieldSpec, AppConfFieldValue,
+    AppConfImage, AppConfImuAhrs, AppConfNoWriteReason, AppConfSchemaVersion, AppConfWireType,
+    AppConfWriteMode, AppConfWriteOutcome, DurablePersistenceProof,
 };
 use vesc_protocol::comm::{
     COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_SET_APPCONF, COMM_SET_APPCONF_NO_STORE,
@@ -30,6 +30,7 @@ fn arb_schema() -> impl Strategy<Value = AppConfSchemaVersion> {
     prop_oneof![
         Just(AppConfSchemaVersion::V6_06),
         Just(AppConfSchemaVersion::V7_00),
+        Just(AppConfSchemaVersion::V8_00),
     ]
 }
 
@@ -265,7 +266,7 @@ proptest! {
     #[test]
     fn durable_persistence_proof_rejects_any_payload_mutation_or_schema_mismatch(
         schema in arb_schema(),
-        payload_offset in 0_usize..274_usize,
+        payload_offset in 0_usize..288_usize,
         xor_mask in 1_u8..=u8::MAX,
     ) {
         let mut raw_a = vec![0x22_u8; schema.byte_len()];
@@ -300,7 +301,8 @@ proptest! {
 
         let other_schema = match schema {
             AppConfSchemaVersion::V6_06 => AppConfSchemaVersion::V7_00,
-            AppConfSchemaVersion::V7_00 => AppConfSchemaVersion::V6_06,
+            AppConfSchemaVersion::V7_00 => AppConfSchemaVersion::V8_00,
+            AppConfSchemaVersion::V8_00 => AppConfSchemaVersion::V6_06,
         };
         let mut raw_other = vec![0x22_u8; other_schema.byte_len()];
         raw_other[..APPCONF_SIGNATURE_LEN]
@@ -314,7 +316,7 @@ proptest! {
             })
         );
 
-        let mut encoded = [0_u8; 285];
+        let mut encoded = [0_u8; APPCONF_MAX_LEN + 1];
         let written = ok_or_fail(expected.encode_set_command(AppConfWriteMode::Store, &mut encoded))?;
         prop_assert_eq!(encoded[0], COMM_SET_APPCONF);
         prop_assert_eq!(&encoded[1..written], expected.as_bytes());

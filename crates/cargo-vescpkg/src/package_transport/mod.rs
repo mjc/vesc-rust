@@ -67,8 +67,6 @@ const QML_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 // VESC Tool `commands.cpp` requests and decodes setup values 20/21 as odometer metres and uptime ms.
 const FIRMWARE_SETUP_ODOMETER_UPTIME_MASK: u32 = (1 << 20) | (1 << 21);
 // Source: bldc/confgenerator.c at release_6_06@94b305ec and firmware 7.0.
-const APP_CONFIG_IMU_AHRS_OFFSET_6_06: usize = AppConfSchemaVersion::V6_06.imu_ahrs_offset();
-const APP_CONFIG_IMU_AHRS_OFFSET_7_0: usize = AppConfSchemaVersion::V7_00.imu_ahrs_offset();
 
 const fn upload_chunk_size(route: CanRoute) -> usize {
     match route {
@@ -531,11 +529,13 @@ fn parse_firmware_imu_settings(
 }
 
 fn app_config_imu_ahrs_offset(version: FirmwareVersion) -> Result<usize, PackageInstallError> {
-    match (version.major(), version.minor()) {
-        (6, 6) => Ok(APP_CONFIG_IMU_AHRS_OFFSET_6_06),
-        (7, 0) => Ok(APP_CONFIG_IMU_AHRS_OFFSET_7_0),
-        _ => Err(malformed_reply("unsupported app-config layout")),
-    }
+    let (Ok(major), Ok(minor)) = (u8::try_from(version.major()), u8::try_from(version.minor()))
+    else {
+        return Err(malformed_reply("unsupported app-config layout"));
+    };
+    AppConfSchemaVersion::from_firmware_version(major, minor)
+        .map(AppConfSchemaVersion::imu_ahrs_offset)
+        .ok_or_else(|| malformed_reply("unsupported app-config layout"))
 }
 
 fn patch_firmware_imu_settings(

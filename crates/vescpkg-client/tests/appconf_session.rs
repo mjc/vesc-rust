@@ -420,6 +420,42 @@ fn untouched_bytes_preserved_verbatim_across_export_json_patch_import_and_write(
 }
 
 #[test]
+fn v8_export_and_uart_baudrate_patch_preview_preserve_every_other_byte() {
+    let mut mock = MockAppConfTransport::new(8, 0, AppConfSchemaVersion::V8_00, 0x00);
+    let original = mock.live_ram;
+    let exported = export_appconf(&mut mock, None).expect("export v8.00 appconf");
+    assert_eq!(exported.firmware_schema, AppConfSchemaVersion::V8_00);
+    assert_eq!(exported.signature_hex, "0xc6de53ec");
+    assert_eq!(exported.raw_hex.len(), 292 * 2);
+    let json = exported.to_json_pretty().expect("serialize 8.00 JSON");
+    let reparsed = AppConfExportDocument::from_json_str(&json).expect("parse 8.00 JSON");
+    assert_eq!(reparsed, exported);
+
+    let report = patch_appconf_fields(
+        &mut mock,
+        [("app_uart_baudrate", AppConfFieldValue::U32(1))],
+        AppConfWritePolicy::DryRun,
+    )
+    .expect("preview one-byte UART baudrate patch");
+    assert_eq!(report.changed_bytes, 1);
+    assert_eq!(report.applied_image.schema(), AppConfSchemaVersion::V8_00);
+    for (offset, (before, after)) in original
+        .as_bytes()
+        .iter()
+        .zip(report.applied_image.as_bytes())
+        .enumerate()
+    {
+        assert_eq!(
+            before != after,
+            offset == 150,
+            "unexpected patch at offset {offset}"
+        );
+    }
+    assert_eq!(mock.write_count, 0);
+    assert_eq!(mock.live_ram, original);
+}
+
+#[test]
 fn export_document_json_validation_rejects_corrupted_metadata_and_payloads() {
     let img = fill_image(AppConfSchemaVersion::V7_00, 0x00);
     let doc = AppConfExportDocument::from_image(&img, AppConfProvenance::default())

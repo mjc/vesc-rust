@@ -1,8 +1,9 @@
 use super::{
     APPCONF_MAX_LEN, APPCONF_SIGNATURE_LEN, APPCONF_V6_06_LEN, APPCONF_V6_06_SIGNATURE,
-    APPCONF_V7_00_LEN, APPCONF_V7_00_SIGNATURE, AppConfError, AppConfFieldSpec, AppConfFieldValue,
-    AppConfImage, AppConfImuAhrs, AppConfNoWriteReason, AppConfSchemaVersion, AppConfWireType,
-    AppConfWriteMode, AppConfWriteOutcome, DurablePersistenceProof,
+    APPCONF_V7_00_LEN, APPCONF_V7_00_SIGNATURE, APPCONF_V8_00_LEN, APPCONF_V8_00_SIGNATURE,
+    AppConfError, AppConfFieldSpec, AppConfFieldValue, AppConfImage, AppConfImuAhrs,
+    AppConfNoWriteReason, AppConfSchemaVersion, AppConfWireType, AppConfWriteMode,
+    AppConfWriteOutcome, DurablePersistenceProof,
 };
 use crate::comm::{
     COMM_GET_APPCONF, COMM_GET_APPCONF_DEFAULT, COMM_REBOOT, COMM_SET_APPCONF,
@@ -53,7 +54,9 @@ fn wire_constants_and_schema_metadata_match_pinned_versions() {
     assert_eq!(APPCONF_V6_06_LEN, 278);
     assert_eq!(APPCONF_V7_00_SIGNATURE, 0x8E19_5E93);
     assert_eq!(APPCONF_V7_00_LEN, 284);
-    assert_eq!(APPCONF_MAX_LEN, 284);
+    assert_eq!(APPCONF_V8_00_SIGNATURE, 3_336_459_244);
+    assert_eq!(APPCONF_V8_00_LEN, 292);
+    assert_eq!(APPCONF_MAX_LEN, 292);
 
     assert_eq!(
         AppConfSchemaVersion::from_signature(APPCONF_V6_06_SIGNATURE),
@@ -62,6 +65,10 @@ fn wire_constants_and_schema_metadata_match_pinned_versions() {
     assert_eq!(
         AppConfSchemaVersion::from_signature(APPCONF_V7_00_SIGNATURE),
         Some(AppConfSchemaVersion::V7_00)
+    );
+    assert_eq!(
+        AppConfSchemaVersion::from_signature(APPCONF_V8_00_SIGNATURE),
+        Some(AppConfSchemaVersion::V8_00)
     );
     assert_eq!(AppConfSchemaVersion::from_signature(0xDEAD_BEEF), None);
 
@@ -73,12 +80,18 @@ fn wire_constants_and_schema_metadata_match_pinned_versions() {
         AppConfSchemaVersion::from_firmware_version(7, 0),
         Some(AppConfSchemaVersion::V7_00)
     );
+    assert_eq!(
+        AppConfSchemaVersion::from_firmware_version(8, 0),
+        Some(AppConfSchemaVersion::V8_00)
+    );
     assert_eq!(AppConfSchemaVersion::from_firmware_version(6, 5), None);
 
     assert_eq!(AppConfSchemaVersion::V6_06.firmware_label(), "6.06");
     assert_eq!(AppConfSchemaVersion::V7_00.firmware_label(), "7.00");
+    assert_eq!(AppConfSchemaVersion::V8_00.firmware_label(), "8.00");
     assert_eq!(std::format!("{}", AppConfSchemaVersion::V6_06), "6.06");
     assert_eq!(std::format!("{}", AppConfSchemaVersion::V7_00), "7.00");
+    assert_eq!(std::format!("{}", AppConfSchemaVersion::V8_00), "8.00");
 }
 
 #[test]
@@ -97,6 +110,13 @@ fn schema_tables_are_contiguous_unique_and_match_crc32c_signatures() {
             284_usize,
             0x8E19_5E93_u32,
             232_usize,
+        ),
+        (
+            AppConfSchemaVersion::V8_00,
+            124_usize,
+            292_usize,
+            3_336_459_244_u32,
+            240_usize,
         ),
     ] {
         let fields = schema.fields();
@@ -123,6 +143,20 @@ fn schema_tables_are_contiguous_unique_and_match_crc32c_signatures() {
         }
         assert_eq!(cursor, expected_len);
         assert_eq!(compute_schema_crc32c(fields), expected_sig);
+
+        if schema == AppConfSchemaVersion::V8_00 {
+            let app_to_use = fields
+                .iter()
+                .find(|spec| spec.name == "app_to_use")
+                .expect("app_to_use present");
+            assert_eq!(app_to_use.offset, 33);
+            let uart_baudrate = fields
+                .iter()
+                .find(|spec| spec.name == "app_uart_baudrate")
+                .expect("app_uart_baudrate present");
+            assert_eq!(uart_baudrate.offset, 147);
+            assert_eq!(uart_baudrate.wire_type, AppConfWireType::U32);
+        }
 
         let controller_spec = fields
             .iter()

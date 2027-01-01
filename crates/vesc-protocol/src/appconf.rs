@@ -1,12 +1,13 @@
 //! Versioned VESC firmware `app_configuration` schema, binary interchange codec,
 //! atomic partial-update image, and post-reboot persistence-proof boundary.
 //!
-//! Wire schemas are pinned from `vedderb/vesc_tool` (`6.06` and `7.00`) with big-endian
+//! Wire schemas are pinned from `vedderb/vesc_tool` (`6.06`, `7.00`, and `8.00`) with big-endian
 //! numeric fields, a 4-byte Castagnoli CRC32C signature prefix, and contiguous
 //! serialization order.
 
 mod schema_v6_06;
 mod schema_v7_00;
+mod schema_v8_00;
 #[cfg(test)]
 mod tests;
 
@@ -28,12 +29,17 @@ pub const APPCONF_V6_06_LEN: usize = 278;
 pub const APPCONF_V7_00_SIGNATURE: u32 = 0x8E19_5E93;
 /// Exact serialized byte length of VESC firmware `7.00` `app_configuration` (including signature).
 pub const APPCONF_V7_00_LEN: usize = 284;
+/// Pinned `app_configuration` signature for VESC firmware `8.00`.
+pub const APPCONF_V8_00_SIGNATURE: u32 = 3_336_459_244;
+/// Exact serialized byte length of VESC firmware `8.00` `app_configuration` (including signature).
+pub const APPCONF_V8_00_LEN: usize = 292;
 /// Maximum serialized byte length across all supported `app_configuration` schemas.
-pub const APPCONF_MAX_LEN: usize = 284;
+pub const APPCONF_MAX_LEN: usize = 292;
 
 const CONTROLLER_ID_OFFSET: usize = 4;
 const V6_06_IMU_AHRS_OFFSET: usize = 226;
 const V7_00_IMU_AHRS_OFFSET: usize = 232;
+const V8_00_IMU_AHRS_OFFSET: usize = 240;
 
 /// Supported pinned VESC firmware `app_configuration` schema versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -42,6 +48,8 @@ pub enum AppConfSchemaVersion {
     V6_06,
     /// VESC firmware `7.00` (`121` fields, `284` bytes, signature `0x8E19_5E93`).
     V7_00,
+    /// VESC firmware `8.00` (`124` fields, `292` bytes, signature `0xC6DE53EC`).
+    V8_00,
 }
 
 impl AppConfSchemaVersion {
@@ -51,6 +59,7 @@ impl AppConfSchemaVersion {
         match self {
             Self::V6_06 => APPCONF_V6_06_SIGNATURE,
             Self::V7_00 => APPCONF_V7_00_SIGNATURE,
+            Self::V8_00 => APPCONF_V8_00_SIGNATURE,
         }
     }
 
@@ -60,6 +69,7 @@ impl AppConfSchemaVersion {
         match self {
             Self::V6_06 => APPCONF_V6_06_LEN,
             Self::V7_00 => APPCONF_V7_00_LEN,
+            Self::V8_00 => APPCONF_V8_00_LEN,
         }
     }
 
@@ -69,6 +79,7 @@ impl AppConfSchemaVersion {
         match self {
             Self::V6_06 => V6_06_IMU_AHRS_OFFSET,
             Self::V7_00 => V7_00_IMU_AHRS_OFFSET,
+            Self::V8_00 => V8_00_IMU_AHRS_OFFSET,
         }
     }
 
@@ -78,6 +89,7 @@ impl AppConfSchemaVersion {
         match self {
             Self::V6_06 => &schema_v6_06::FIELDS,
             Self::V7_00 => &schema_v7_00::FIELDS,
+            Self::V8_00 => &schema_v8_00::FIELDS,
         }
     }
 
@@ -87,6 +99,7 @@ impl AppConfSchemaVersion {
         match signature {
             APPCONF_V6_06_SIGNATURE => Some(Self::V6_06),
             APPCONF_V7_00_SIGNATURE => Some(Self::V7_00),
+            APPCONF_V8_00_SIGNATURE => Some(Self::V8_00),
             _ => None,
         }
     }
@@ -97,16 +110,18 @@ impl AppConfSchemaVersion {
         match (major, minor) {
             (6, 6) => Some(Self::V6_06),
             (7, 0) => Some(Self::V7_00),
+            (8, 0) => Some(Self::V8_00),
             _ => None,
         }
     }
 
-    /// Return the human-readable firmware label (`"6.06"` or `"7.00"`).
+    /// Return the human-readable firmware label (`"6.06"`, `"7.00"`, or `"8.00"`).
     #[must_use]
     pub const fn firmware_label(self) -> &'static str {
         match self {
             Self::V6_06 => "6.06",
             Self::V7_00 => "7.00",
+            Self::V8_00 => "8.00",
         }
     }
 
@@ -395,7 +410,7 @@ pub enum AppConfError {
         /// Actual byte length supplied.
         actual: usize,
     },
-    /// 4-byte wire signature did not match any supported schema (`6.06` or `7.00`).
+    /// 4-byte wire signature did not match any supported schema (`6.06`, `7.00`, or `8.00`).
     UnknownSignature {
         /// Unrecognized 32-bit signature decoded from the image header.
         signature: u32,
@@ -675,13 +690,13 @@ impl AppConfImage {
             .map_or(&mut [], |(head, _)| head)
     }
 
-    /// Return `controller_id` (offset `4` in both `6.06` and `7.00`).
+    /// Return `controller_id` (offset `4` in `6.06`, `7.00`, and `8.00`).
     #[must_use]
     pub fn controller_id(&self) -> u8 {
         self.bytes.get(CONTROLLER_ID_OFFSET).copied().unwrap_or(0)
     }
 
-    /// Set `controller_id` (offset `4` in both `6.06` and `7.00`) without modifying any other byte.
+    /// Set `controller_id` (offset `4` in `6.06`, `7.00`, and `8.00`) without modifying any other byte.
     pub fn set_controller_id(&mut self, id: u8) {
         if let Some(slot) = self.bytes.get_mut(CONTROLLER_ID_OFFSET) {
             *slot = id;

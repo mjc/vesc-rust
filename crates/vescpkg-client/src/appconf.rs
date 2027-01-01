@@ -161,7 +161,7 @@ impl AppConfProvenance {
 pub struct AppConfExportDocument {
     /// Interchange document schema version (currently [`APPCONF_DOCUMENT_SCHEMA_VERSION`]).
     pub schema_version: u32,
-    /// Firmware `app_configuration` schema version (`"6.06"` or `"7.00"`).
+    /// Firmware `app_configuration` schema version (`"6.06"`, `"7.00"`, or `"8.00"`).
     pub firmware_schema: AppConfSchemaVersion,
     /// Lowercase `"0x"`-prefixed 32-bit schema signature matching `firmware_schema`.
     pub signature_hex: String,
@@ -551,7 +551,7 @@ impl std::error::Error for AppConfClientError {
 /// # Errors
 ///
 /// Returns [`AppConfClientError::UnsupportedFirmware`] when the reported `(major, minor)` pair is
-/// negative or does not match a pinned `app_configuration` schema (`6.06` or `7.00`).
+/// negative or does not match a pinned `app_configuration` schema (`6.06`, `7.00`, or `8.00`).
 pub fn detect_appconf_schema(
     info: &FirmwareVersionInfo,
 ) -> Result<AppConfSchemaVersion, AppConfClientError> {
@@ -912,8 +912,9 @@ fn parse_schema_label(label: &str) -> Result<AppConfSchemaVersion, AppConfClient
     match label {
         "6.06" => Ok(AppConfSchemaVersion::V6_06),
         "7.00" => Ok(AppConfSchemaVersion::V7_00),
+        "8.00" => Ok(AppConfSchemaVersion::V8_00),
         other => Err(AppConfClientError::InvalidDocument(format!(
-            "unsupported `firmware_schema` `{other}` (supported: 6.06, 7.00)"
+            "unsupported `firmware_schema` `{other}` (supported: 6.06, 7.00, 8.00)"
         ))),
     }
 }

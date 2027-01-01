@@ -754,6 +754,21 @@ mod tests {
     }
 
     #[test]
+    fn v8_firmware_export_and_offline_inspect_succeeds() {
+        let mut transport = MockAppConfTransport::new(8, 0, AppConfSchemaVersion::V8_00);
+        let doc = execute_export_with(&mut transport, true, None).expect("export v8 defaults");
+        assert_eq!(doc.firmware_schema, AppConfSchemaVersion::V8_00);
+        assert_eq!(doc.signature_hex, "0xc6de53ec");
+        assert_eq!(doc.raw_hex.len(), 292 * 2);
+        let temp = TempFileGuard::new("export-v8.json");
+        std::fs::write(&temp.0, doc.to_json_pretty().expect("json")).expect("write temp");
+        let human =
+            execute_inspect(&temp.0, Some("app_uart_baudrate"), false).expect("inspect 8.00");
+        assert!(human.contains("schema: 8.00"));
+        assert!(human.contains("app_uart_baudrate"));
+    }
+
+    #[test]
     fn patch_dry_run_sends_zero_writes_and_reports_changed_bytes() {
         let mut transport = MockAppConfTransport::new(6, 6, AppConfSchemaVersion::V6_06);
         let original = transport.live.clone();

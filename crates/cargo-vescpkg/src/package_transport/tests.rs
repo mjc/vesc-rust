@@ -1,7 +1,6 @@
 use super::{
-    APP_CONFIG_IMU_AHRS_OFFSET_6_06, APP_CONFIG_IMU_AHRS_OFFSET_7_0, CHUNK_SIZE,
-    FirmwareImuSettings, FirmwareSetupValues, FirmwareVersion, HardwareType, PlainUploadProgress,
-    ProgressMode, RetryOutcome, WRITE_RETRIES, app_config_imu_ahrs_offset,
+    CHUNK_SIZE, FirmwareImuSettings, FirmwareSetupValues, FirmwareVersion, HardwareType,
+    PlainUploadProgress, ProgressMode, RetryOutcome, WRITE_RETRIES, app_config_imu_ahrs_offset,
     build_lisp_upload_payload, parse_firmware_imu_settings, parse_firmware_setup_values,
     parse_simple_ack, parse_write_ack, patch_firmware_imu_settings, retry_unless_fatal,
 };
@@ -70,7 +69,7 @@ fn parses_qml_app_chunks_and_rejects_mismatched_offsets() {
                     let req_off = i32::from_be_bytes(packet[5..9].try_into().unwrap());
                     self.requests.lock().unwrap().push((req_len, req_off));
                     let total = i32::try_from(self.slot.len()).unwrap();
-                    // Match VESC 6.06/7.00 firmware: ignore requests whose range exceeds slot.
+                    // Match VESC 6.06/7.00/8.00 firmware: ignore requests whose range exceeds slot.
                     if req_off >= 0 && req_len >= 0 && (req_off + req_len) <= total {
                         let start = usize::try_from(req_off).unwrap();
                         let end = start + usize::try_from(req_len).unwrap();
@@ -131,29 +130,32 @@ fn package_transport_error_preserves_client_failure_stage() {
 
 #[test]
 fn parses_firmware_imu_settings_from_app_config() {
-    let mut response = vec![0; 1 + APP_CONFIG_IMU_AHRS_OFFSET_7_0 + 12];
-    response[0] = COMM_GET_APPCONF;
-    let mut writer = super::BeWriter::new(&mut response[1 + APP_CONFIG_IMU_AHRS_OFFSET_7_0..]);
-    writer.write_float32_auto(0.1).expect("decay field");
-    writer.write_float32_auto(0.4).expect("Kp field");
-    writer.write_float32_auto(0.0).expect("Ki field");
+    for (version, offset) in [
+        (FirmwareVersion::new(6, 6), 226),
+        (FirmwareVersion::new(7, 0), 232),
+        (FirmwareVersion::new(8, 0), 240),
+    ] {
+        assert_eq!(
+            app_config_imu_ahrs_offset(version).expect("known layout"),
+            offset
+        );
+        let mut response = vec![0; 1 + offset + 12];
+        response[0] = COMM_GET_APPCONF;
+        let mut writer = super::BeWriter::new(&mut response[1 + offset..]);
+        writer.write_float32_auto(0.1).expect("decay field");
+        writer.write_float32_auto(0.4).expect("Kp field");
+        writer.write_float32_auto(0.0).expect("Ki field");
 
-    assert_eq!(
-        parse_firmware_imu_settings(&response, APP_CONFIG_IMU_AHRS_OFFSET_7_0)
-            .expect("IMU settings"),
-        FirmwareImuSettings {
-            acceleration_confidence_decay: 0.1,
-            mahony_kp: 0.4,
-            mahony_ki: 0.0,
-        }
-    );
-    assert!(
-        parse_firmware_imu_settings(
-            &response[..response.len() - 1],
-            APP_CONFIG_IMU_AHRS_OFFSET_7_0
-        )
-        .is_err()
-    );
+        assert_eq!(
+            parse_firmware_imu_settings(&response, offset).expect("IMU settings"),
+            FirmwareImuSettings {
+                acceleration_confidence_decay: 0.1,
+                mahony_kp: 0.4,
+                mahony_ki: 0.0,
+            }
+        );
+        assert!(parse_firmware_imu_settings(&response[..response.len() - 1], offset).is_err());
+    }
 }
 
 #[test]
@@ -176,38 +178,34 @@ fn parses_selective_firmware_odometer_and_uptime() {
 #[test]
 fn selects_only_source_verified_app_config_layouts() {
     assert_eq!(
-        app_config_imu_ahrs_offset(FirmwareVersion::new(6, 6)).expect("6.06 layout"),
-        APP_CONFIG_IMU_AHRS_OFFSET_6_06
+        app_config_imu_ahrs_offset(FirmwareVersion::new(6, 6)),
+        Ok(226)
     );
     assert_eq!(
-        app_config_imu_ahrs_offset(FirmwareVersion::new(7, 0)).expect("7.0 layout"),
-        APP_CONFIG_IMU_AHRS_OFFSET_7_0
+        app_config_imu_ahrs_offset(FirmwareVersion::new(7, 0)),
+        Ok(232)
     );
-    assert!(app_config_imu_ahrs_offset(FirmwareVersion::new(7, 1)).is_err());
+    assert_eq!(
+        app_config_imu_ahrs_offset(FirmwareVersion::new(8, 0)),
+        Ok(240)
+    );
+    assert!(app_config_imu_ahrs_offset(FirmwareVersion::new(8, 1)).is_err());
 }
 
 #[test]
 fn patches_only_the_three_firmware_imu_fields() {
-    let mut app_config = vec![0xa5; APP_CONFIG_IMU_AHRS_OFFSET_7_0 + 16];
+    let mut app_config = vec![0xa5; 232 + 16];
     let original = app_config.clone();
     let settings = FirmwareImuSettings::new(0.4, 0.0, 0.1);
 
-    patch_firmware_imu_settings(&mut app_config, APP_CONFIG_IMU_AHRS_OFFSET_7_0, settings)
-        .expect("patch IMU settings");
+    patch_firmware_imu_settings(&mut app_config, 232, settings).expect("patch IMU settings");
 
-    assert_eq!(
-        &app_config[..APP_CONFIG_IMU_AHRS_OFFSET_7_0],
-        &original[..APP_CONFIG_IMU_AHRS_OFFSET_7_0]
-    );
-    assert_eq!(
-        &app_config[APP_CONFIG_IMU_AHRS_OFFSET_7_0 + 12..],
-        &original[APP_CONFIG_IMU_AHRS_OFFSET_7_0 + 12..]
-    );
+    assert_eq!(&app_config[..232], &original[..232]);
+    assert_eq!(&app_config[232 + 12..], &original[232 + 12..]);
     let mut response = vec![COMM_GET_APPCONF];
     response.extend_from_slice(&app_config);
     assert_eq!(
-        parse_firmware_imu_settings(&response, APP_CONFIG_IMU_AHRS_OFFSET_7_0)
-            .expect("patched settings"),
+        parse_firmware_imu_settings(&response, 232).expect("patched settings"),
         settings
     );
 }
