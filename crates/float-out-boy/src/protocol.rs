@@ -14,9 +14,7 @@ mod ride_state;
 mod selected_realtime;
 mod state;
 
-pub use self::all_data::{
-    FloatOutBoyAllDataLiveValues, encode_float_out_boy_all_data_fault_response,
-};
+pub use self::all_data::encode_float_out_boy_all_data_fault_response;
 pub use refloat_protocol::{
     Command as FloatOutBoyAppDataCommand, PACKAGE_ID as FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
 };

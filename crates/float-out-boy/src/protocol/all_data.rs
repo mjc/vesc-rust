@@ -3,17 +3,13 @@
 //! C map: `cmd_send_all_data` encodes these response variants at
 //! `third_party/float-out-boy/src/main.c:1313-1399`.
 
-use super::realtime::FloatOutBoyRealtimeMotorTemperatures;
 use super::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyMode,
     saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, truncating_u64_to_u32,
 };
 use crate::package::RideData;
 use vesc_protocol::buffer::CursorError;
-use vescpkg_rs::{
-    AmpHoursCharged, AmpHoursDischarged, BatteryLevel, FirmwareFaultWireCode, MotorCurrent,
-    OdometerMeters, Temperature, TripDistance, VescMessage, WattHoursCharged, WattHoursDischarged,
-};
+use vescpkg_rs::{FirmwareFaultWireCode, FirmwareMotorTelemetry, VescMessage};
 
 #[derive(VescMessage)]
 #[vesc_message(prefix = [
@@ -98,61 +94,6 @@ pub fn encode_float_out_boy_all_data_fault_response(fault: FirmwareFaultWireCode
     .to_wire_bytes()
 }
 
-vescpkg_rs::typed_field_groups! {
-    attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
-    /// Protocol telemetry sampled for one reply and never retained in runtime state.
-    pub struct FloatOutBoyAllDataLiveValues {
-        foc_id_current: Option<MotorCurrent> => foc_id_current => with_foc_id_current,
-        distance_abs: TripDistance => distance_abs => with_distance_abs,
-        temperatures: FloatOutBoyRealtimeMotorTemperatures => temperatures => with_temperatures,
-        battery_temperature: Option<Temperature> => battery_temperature => with_battery_temperature,
-        odometer: OdometerMeters => odometer => with_odometer,
-        discharged_charge: AmpHoursDischarged => discharged_charge => with_discharged_charge,
-        charged_charge: AmpHoursCharged => charged_charge => with_charged_charge,
-        discharged_energy: WattHoursDischarged => discharged_energy => with_discharged_energy,
-        charged_energy: WattHoursCharged => charged_energy => with_charged_energy,
-        battery_level: BatteryLevel => battery_level => with_battery_level,
-    }
-}
-
-impl FloatOutBoyAllDataLiveValues {
-    pub(crate) const fn set_foc_id_current(&mut self, value: Option<MotorCurrent>) {
-        self.foc_id_current = value;
-    }
-
-    pub(crate) const fn set_distance_abs(&mut self, value: TripDistance) {
-        self.distance_abs = value;
-    }
-
-    pub(crate) const fn set_temperatures(&mut self, value: FloatOutBoyRealtimeMotorTemperatures) {
-        self.temperatures = value;
-    }
-
-    pub(crate) const fn set_odometer(&mut self, value: OdometerMeters) {
-        self.odometer = value;
-    }
-
-    pub(crate) const fn set_discharged_charge(&mut self, value: AmpHoursDischarged) {
-        self.discharged_charge = value;
-    }
-
-    pub(crate) const fn set_charged_charge(&mut self, value: AmpHoursCharged) {
-        self.charged_charge = value;
-    }
-
-    pub(crate) const fn set_discharged_energy(&mut self, value: WattHoursDischarged) {
-        self.discharged_energy = value;
-    }
-
-    pub(crate) const fn set_charged_energy(&mut self, value: WattHoursCharged) {
-        self.charged_energy = value;
-    }
-
-    pub(crate) const fn set_battery_level(&mut self, value: BatteryLevel) {
-        self.battery_level = value;
-    }
-}
-
 #[cfg(test)]
 #[path = "all_data/tests.rs"]
 mod tests;
@@ -172,11 +113,7 @@ pub(super) fn compat_state_and_switch_bytes(payloads: &RideData) -> [u8; 2] {
 impl RideData {
     // The IMU readings are stored as radians. Convert to degrees here for
     // cmd_send_all_data's scale-10 fields (main.c:1328-1365).
-    fn base_wire_frame(
-        &self,
-        mode: u8,
-        live: &FloatOutBoyAllDataLiveValues,
-    ) -> AllDataBaseResponse {
+    fn base_wire_frame(&self, mode: u8, live: FirmwareMotorTelemetry) -> AllDataBaseResponse {
         AllDataBaseResponse {
             mode,
             balance_current: self.balance_current().current().as_amps(),
@@ -195,7 +132,7 @@ impl RideData {
             ],
             pitch: self.pitch().as_degrees(),
             booster_torque: offset_scaled_u8(self.booster_torque().as_newton_meters(), 1.0, 128.0),
-            motor_battery_voltage: self.motor_battery_voltage().voltage().as_volts(),
+            motor_battery_voltage: live.input_voltage().voltage().as_volts(),
             electrical_speed: saturating_trunc_f32_to_i16(
                 self.electrical_speed().rpm().as_revolutions_per_minute(),
             ),
@@ -203,46 +140,38 @@ impl RideData {
             motor_current: self.motor_current().current().as_amps(),
             battery_current: self.battery_current().current().as_amps(),
             duty_cycle: offset_scaled_u8(self.duty_cycle().ratio().as_ratio(), 100.0, 128.0),
-            foc_id_current: live.foc_id_current().map_or(222, |current| {
+            foc_id_current: live.d_axis_current().map_or(222, |current| {
                 scaled_u8(current.current().as_amps().abs(), 3.0)
             }),
         }
     }
 
-    fn mode2_wire_block(live: &FloatOutBoyAllDataLiveValues) -> AllDataMode2Block {
+    fn mode2_wire_block(live: FirmwareMotorTelemetry) -> AllDataMode2Block {
         // C map: mode >= 2 appends distance, motor temperatures, and the zero
         // battery-temperature placeholder at `third_party/float-out-boy/src/main.c:1373-1379`.
         AllDataMode2Block {
-            distance_abs: live.distance_abs().distance().as_meters(),
+            distance_abs: live.trip_distance().distance().as_meters(),
             mosfet_temp: nonnegative_scaled_u8(
-                live.temperatures()
-                    .mosfet()
-                    .temperature()
-                    .as_degrees_celsius(),
+                live.mosfet_temperature().temperature().as_degrees_celsius(),
                 2.0,
             ),
             motor_temp: nonnegative_scaled_u8(
-                live.temperatures()
-                    .motor()
-                    .temperature()
-                    .as_degrees_celsius(),
+                live.motor_temperature().temperature().as_degrees_celsius(),
                 2.0,
             ),
-            battery_temp: live.battery_temperature().map_or(0, |temp| {
-                nonnegative_scaled_u8(temp.as_degrees_celsius(), 2.0)
-            }),
+            battery_temp: 0,
         }
     }
 
-    fn mode3_wire_block(live: &FloatOutBoyAllDataLiveValues) -> AllDataMode3Block {
+    fn mode3_wire_block(live: FirmwareMotorTelemetry) -> AllDataMode3Block {
         // C map: mode >= 3 appends odometer, Ah/Wh totals, and battery level at
         // `third_party/float-out-boy/src/main.c:1381-1389`.
         AllDataMode3Block {
             odometer: truncating_u64_to_u32(live.odometer().as_meters()),
-            discharged_charge: live.discharged_charge().charge().as_amp_hours(),
-            charged_charge: live.charged_charge().charge().as_amp_hours(),
-            discharged_energy: live.discharged_energy().energy().as_watt_hours(),
-            charged_energy: live.charged_energy().energy().as_watt_hours(),
+            discharged_charge: live.amp_hours_discharged().charge().as_amp_hours(),
+            charged_charge: live.amp_hours_charged().charge().as_amp_hours(),
+            discharged_energy: live.watt_hours_discharged().energy().as_watt_hours(),
+            charged_energy: live.watt_hours_charged().energy().as_watt_hours(),
             battery_level: scaled_u8(live.battery_level().as_fraction().min(1.25), 200.0),
         }
     }
@@ -266,7 +195,7 @@ impl RideData {
     /// Returns [`CursorError`] when `out` cannot hold the encoded response.
     pub(crate) fn encode_response_into(
         &self,
-        live: &FloatOutBoyAllDataLiveValues,
+        live: FirmwareMotorTelemetry,
         mode: u8,
         out: &mut [u8],
     ) -> Result<usize, CursorError> {

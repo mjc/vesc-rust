@@ -5,7 +5,7 @@ use crate::package::{
     state::{RecorderStatus, RideTelemetryDetails, RideTelemetrySnapshot},
 };
 use crate::protocol::{
-    FloatOutBoyAllDataLiveValues, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
+    FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
     FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail, InfoRequest,
     encode_float_out_boy_all_data_fault_response,
     encode_float_out_boy_get_realtime_data_response_into,
@@ -14,7 +14,6 @@ use crate::protocol::{
     write_float_out_boy_realtime_data_ids_response,
 };
 use core::mem::MaybeUninit;
-use refloat_protocol::{RtMask1, RtMask2};
 use vescpkg_rs::{
     AppDataReply, AppDataReplyError, BatteryVoltage, Firmware, FirmwareFault,
     FirmwareMotorTelemetry, SignedRatio, SystemInstant,
@@ -80,56 +79,6 @@ fn sample_fixed_telemetry(
     )
 }
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn sample_telemetry_into(
-    payloads: &mut RideData,
-    telemetry: FirmwareMotorTelemetry,
-    mask1: RtMask1,
-    mask2: RtMask2,
-    live: &mut FloatOutBoyAllDataLiveValues,
-) {
-    if mask1.contains(RtMask1::BATTERY_VOLTAGE) {
-        payloads
-            .set_motor_battery_voltage(BatteryVoltage::new(telemetry.input_voltage().voltage()));
-    }
-    let mut temps = live.temperatures();
-    if mask1.contains(RtMask1::MOSFET_TEMP) {
-        temps = temps.with_mosfet(telemetry.mosfet_temperature());
-    }
-    if mask1.contains(RtMask1::MOTOR_TEMP) {
-        temps = temps.with_motor(telemetry.motor_temperature());
-    }
-    live.set_temperatures(temps);
-    if mask2.contains(RtMask2::DISTANCE_ABS) {
-        live.set_distance_abs(telemetry.trip_distance());
-    }
-    if mask2.contains(RtMask2::ODOMETER) {
-        live.set_odometer(telemetry.odometer());
-    }
-    if mask2.contains(RtMask2::AMP_HOURS) {
-        live.set_discharged_charge(telemetry.amp_hours_discharged());
-    }
-    if mask2.contains(RtMask2::AMP_HOURS_CHARGED) {
-        live.set_charged_charge(telemetry.amp_hours_charged());
-    }
-    if mask2.contains(RtMask2::WATT_HOURS) {
-        live.set_discharged_energy(telemetry.watt_hours_discharged());
-    }
-    if mask2.contains(RtMask2::WATT_HOURS_CHARGED) {
-        live.set_charged_energy(telemetry.watt_hours_charged());
-    }
-    if mask1.contains(RtMask1::BATTERY_SOC) {
-        live.set_battery_level(telemetry.battery_level());
-    }
-    if mask2.contains(RtMask2::MOTOR_ID) {
-        live.set_foc_id_current(
-            telemetry
-                .d_axis_current()
-                .map(|current| vescpkg_rs::MotorCurrent::new(current.current())),
-        );
-    }
-}
-
 // Read snapshots wait-free. Firmware reads, encoding and replies run lock-free.
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(in crate::package) fn all_data(
@@ -149,32 +98,16 @@ pub(in crate::package) fn all_data(
         }
         FirmwareFault::None => {}
     }
-    let mut mask1 = RtMask1::BATTERY_VOLTAGE;
-    let mut mask2 = RtMask2::MOTOR_ID;
-    if mode >= 2 {
-        mask1 |= RtMask1::MOSFET_TEMP | RtMask1::MOTOR_TEMP;
-        mask2 |= RtMask2::DISTANCE_ABS;
-    }
-    if mode >= 3 {
-        mask1 |= RtMask1::BATTERY_SOC;
-        mask2 |= RtMask2::ODOMETER
-            | RtMask2::AMP_HOURS
-            | RtMask2::AMP_HOURS_CHARGED
-            | RtMask2::WATT_HOURS
-            | RtMask2::WATT_HOURS_CHARGED;
-    }
     let mut scratch = ReplyScratch::new();
     let MergedSnapshot { data, details, .. } = scratch.read(shared)?;
     let duty = details.motor_duty_raw;
-    let mut live = FloatOutBoyAllDataLiveValues::default();
-    sample_telemetry_into(data, telemetry, mask1, mask2, &mut live);
     // Command 10 reports raw duty and leaves the last beep reason intact.
     data.set_duty_cycle(vescpkg_rs::DutyCycle::new(SignedRatio::clamped(
         duty.as_ratio(),
     )));
     reply
         .write_with_scratch(|buf| {
-            data.encode_response_into(&live, mode, buf)
+            data.encode_response_into(telemetry, mode, buf)
                 .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .ok()
@@ -290,8 +223,6 @@ pub(in crate::package) fn realtime_selected(
 ) -> Option<()> {
     let request = FloatOutBoyRealtimeSelectedRequest::parse(payload)?;
     let selected = request.with_gnss(|| fw.gnss().snapshot().ok())?;
-    let mask1 = request.mask1();
-    let mask2 = request.mask2();
     let timestamp = now();
     let recorder_flags = shared.data_recorder_flags_lock_free();
     let mut scratch = ReplyScratch::new();
@@ -299,12 +230,10 @@ pub(in crate::package) fn realtime_selected(
     let header =
         realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
     let live = selected_live_values(imu.imu_frequency, details.remote_input);
-    let mut sampled = FloatOutBoyAllDataLiveValues::default();
-    sample_telemetry_into(data, telemetry, mask1, mask2, &mut sampled);
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_realtime_selected_response_into(
-                &selected, data, &sampled, &header, &live, buf,
+                &selected, data, telemetry, &header, &live, buf,
             )
             .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
@@ -318,18 +247,6 @@ fn selected_live_values(
     FloatOutBoyRealtimeLiveValues::default()
         .with_control_frequency(frequency)
         .with_remote_input(remote)
-}
-
-#[cfg(test)]
-fn sample_telemetry(
-    payloads: &mut RideData,
-    telemetry: FirmwareMotorTelemetry,
-    mask1: RtMask1,
-    mask2: RtMask2,
-) -> FloatOutBoyAllDataLiveValues {
-    let mut live = FloatOutBoyAllDataLiveValues::default();
-    sample_telemetry_into(payloads, telemetry, mask1, mask2, &mut live);
-    live
 }
 
 #[cfg(test)]

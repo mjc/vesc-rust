@@ -90,93 +90,6 @@ fn selected_realtime_handler_treats_partial_mask2_as_zero() {
 }
 
 #[test]
-fn selected_telemetry_updates_only_requested_fields() {
-    let source = crate::package::test_support::sample_reply_telemetry();
-    let firmware = FirmwareTest::new()
-        .with_temperatures(
-            source.temperatures().mosfet(),
-            source.temperatures().motor(),
-        )
-        .with_ride_totals(
-            source.odometer(),
-            source.discharged_charge(),
-            source.charged_charge(),
-            source.discharged_energy(),
-            source.charged_energy(),
-            source.battery_level(),
-        )
-        .with_trip_distance(source.distance_abs())
-        .with_d_axis_current(Some(vescpkg_rs::DCurrent::new(
-            vescpkg_rs::Current::from_amps(-4.0),
-        )));
-    let telemetry = firmware.telemetry();
-    let baseline = sample_all_data_payloads();
-    let sample = |mask1, mask2| {
-        let mut payloads = baseline;
-        let live = sample_telemetry(&mut payloads, telemetry, mask1, mask2);
-        (payloads, live)
-    };
-    assert_eq!(
-        sample(RtMask1::PITCH, RtMask2::empty()),
-        (baseline, FloatOutBoyAllDataLiveValues::default())
-    );
-    let blank = FloatOutBoyAllDataLiveValues::default();
-    let empty = blank.temperatures();
-    for (mask, expected) in [
-        (
-            RtMask1::BATTERY_SOC,
-            blank.with_battery_level(source.battery_level()),
-        ),
-        (
-            RtMask1::MOSFET_TEMP,
-            blank.with_temperatures(empty.with_mosfet(source.temperatures().mosfet())),
-        ),
-        (
-            RtMask1::MOTOR_TEMP,
-            blank.with_temperatures(empty.with_motor(source.temperatures().motor())),
-        ),
-    ] {
-        assert_eq!(sample(mask, RtMask2::empty()), (baseline, expected));
-    }
-    for (mask, expected) in [
-        (
-            RtMask2::DISTANCE_ABS,
-            blank.with_distance_abs(source.distance_abs()),
-        ),
-        (RtMask2::ODOMETER, blank.with_odometer(source.odometer())),
-        (
-            RtMask2::AMP_HOURS,
-            blank.with_discharged_charge(source.discharged_charge()),
-        ),
-        (
-            RtMask2::AMP_HOURS_CHARGED,
-            blank.with_charged_charge(source.charged_charge()),
-        ),
-        (
-            RtMask2::WATT_HOURS,
-            blank.with_discharged_energy(source.discharged_energy()),
-        ),
-        (
-            RtMask2::WATT_HOURS_CHARGED,
-            blank.with_charged_energy(source.charged_energy()),
-        ),
-        (
-            RtMask2::MOTOR_ID,
-            blank.with_foc_id_current(Some(vescpkg_rs::MotorCurrent::new(
-                vescpkg_rs::Current::from_amps(-4.0),
-            ))),
-        ),
-    ] {
-        assert_eq!(sample(RtMask1::empty(), mask), (baseline, expected));
-    }
-    let voltage = BatteryVoltage::new(telemetry.input_voltage().voltage());
-    assert_eq!(
-        sample(RtMask1::BATTERY_VOLTAGE, RtMask2::empty()),
-        (baseline.with_motor_battery_voltage(voltage), blank)
-    );
-}
-
-#[test]
 fn fixed_realtime_telemetry_refreshes_voltage_and_both_temperatures() {
     let voltage = vescpkg_rs::Voltage::from_volts(74.5);
     let mosfet =
@@ -217,6 +130,79 @@ fn selected_live_values_are_prepared_without_request_masks() {
     let frequency = selected();
     assert_eq!(frequency.control_frequency(), frequency_hz);
     assert_f32_eq!(frequency.remote_input().as_ratio(), 0.75);
+}
+
+#[test]
+fn selected_reply_uses_current_firmware_values_in_wire_order() {
+    use refloat_protocol::{RtMask1, RtMask2};
+    use vescpkg_rs::{Current, DCurrent, InputVoltage, Voltage};
+    let source = crate::package::test_support::sample_reply_telemetry();
+    let firmware = source
+        .firmware(&sample_all_data_payloads())
+        .with_input_voltage(InputVoltage::new(Voltage::from_volts(79.0)))
+        .with_d_axis_current(Some(DCurrent::new(Current::from_amps(-4.0))));
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut read = |first: RtMask1, second: RtMask2| {
+        let (handled, response) = send_app_data_reply(
+            &mut state,
+            firmware.telemetry(),
+            SystemInstant::from_ticks(9),
+            &selected_packet(1, first.bits(), &second.bits().to_be_bytes()),
+        );
+        assert!(handled);
+        response[15..].to_vec()
+    };
+    let float = |x| vesc_protocol::buffer::float32_auto_bits(x).to_be_bytes();
+    let mut mask1 = RtMask1::empty();
+    let mut mask2 = RtMask2::ODOMETER;
+    let mut expected = Vec::new();
+    for (field, value) in [
+        (RtMask1::BATTERY_VOLTAGE, 79.0),
+        (RtMask1::BATTERY_SOC, 0.72),
+        (RtMask1::MOSFET_TEMP, 44.0),
+        (RtMask1::MOTOR_TEMP, 51.5),
+    ] {
+        assert_eq!(read(field, RtMask2::empty()), float(value));
+        mask1 |= field;
+        expected.extend(float(value));
+    }
+    expected.extend(123_456_u32.to_be_bytes());
+    for (field, value) in [
+        (RtMask2::DISTANCE_ABS, 64.0),
+        (RtMask2::AMP_HOURS, 3.2),
+        (RtMask2::AMP_HOURS_CHARGED, 0.8),
+        (RtMask2::WATT_HOURS, 170.0),
+        (RtMask2::WATT_HOURS_CHARGED, 18.5),
+        (RtMask2::MOTOR_ID, -4.0),
+    ] {
+        assert_eq!(read(RtMask1::empty(), field), float(value));
+        mask2 |= field;
+        expected.extend(float(value));
+    }
+    assert_eq!(read(mask1, mask2), expected);
+}
+
+#[test]
+fn selected_reply_preserves_odometer_low_bits_and_missing_motor_id() {
+    use refloat_protocol::RtMask2;
+    let ride = sample_all_data_payloads();
+    let firmware = crate::package::test_support::sample_reply_telemetry()
+        .with_odometer(vescpkg_rs::OdometerMeters::from_meters(0x1_89ab_cdef))
+        .with_foc_id_current(None)
+        .firmware(&ride);
+    let mut state = FloatOutBoyPackageState::new(ride);
+    let mask = (RtMask2::ODOMETER | RtMask2::MOTOR_ID).bits().to_be_bytes();
+    for (flags, width) in [(0, 2), (1, 4)] {
+        let (handled, response) = send_app_data_reply(
+            &mut state,
+            firmware.telemetry(),
+            SystemInstant::from_ticks(9),
+            &selected_packet(flags, 0, &mask),
+        );
+        assert!(handled);
+        assert_eq!(&response[15..19], &0x89ab_cdef_u32.to_be_bytes());
+        assert_eq!(&response[19..], &vec![0; width]);
+    }
 }
 
 #[test]

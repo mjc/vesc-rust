@@ -1,10 +1,10 @@
 use crate::package::RideData;
+use crate::package::test_support::ReplyTelemetry;
 use crate::package::test_support::sample_all_data_payloads;
 use crate::protocol::{
-    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyAllDataLiveValues,
-    FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues,
-    FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
-    encode_float_out_boy_get_realtime_data_response_into,
+    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyRealtimeDataHeader,
+    FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeSelectedRequest,
+    FloatOutBoyRealtimeTail, encode_float_out_boy_get_realtime_data_response_into,
     encode_float_out_boy_realtime_data_response_into,
     encode_float_out_boy_realtime_selected_response_into, realtime_value,
 };
@@ -33,10 +33,19 @@ fn live_values(
     )
 }
 
+#[inline(never)]
+fn sample_gnss_snapshot() -> vescpkg_rs::GnssSnapshot {
+    static SNAPSHOT: std::sync::OnceLock<vescpkg_rs::GnssSnapshot> = std::sync::OnceLock::new();
+    *SNAPSHOT.get_or_init(|| {
+        let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+        firmware.gnss().snapshot().expect("GNSS snapshot")
+    })
+}
+
 fn encode_selected(
     request: FloatOutBoyRealtimeSelectedRequest,
     payloads: &RideData,
-    telemetry: FloatOutBoyAllDataLiveValues,
+    telemetry: ReplyTelemetry,
     header: FloatOutBoyRealtimeDataHeader,
     live: FloatOutBoyRealtimeLiveValues,
     gnss: Option<GnssSnapshot>,
@@ -45,8 +54,14 @@ fn encode_selected(
     let selected = request
         .with_gnss(|| gnss)
         .expect("selected GNSS fields have a sample");
+    let firmware = telemetry.firmware(payloads);
     let len = encode_float_out_boy_realtime_selected_response_into(
-        &selected, payloads, &telemetry, &header, &live, &mut buf,
+        &selected,
+        payloads,
+        firmware.telemetry(),
+        &header,
+        &live,
+        &mut buf,
     )
     .expect("selected realtime fits");
     buf[..len].to_vec()
@@ -364,11 +379,12 @@ fn selected_realtime_reserves_the_complete_header() {
     let ride = sample_all_data_payloads();
     let selected = selected_request(0, 0, 0).with_gnss(|| None).unwrap();
     let mut buf = [0xaa; 15];
+    let firmware = ReplyTelemetry::default().firmware(&ride);
     for capacity in 0..15 {
         let result = encode_float_out_boy_realtime_selected_response_into(
             &selected,
             &ride,
-            &FloatOutBoyAllDataLiveValues::default(),
+            firmware.telemetry(),
             &selected_header(&ride),
             &selected_live_values(),
             &mut buf[..capacity],
@@ -522,8 +538,7 @@ fn selected_realtime_requires_gnss_only_for_selected_fields() {
 
 #[test]
 fn selected_realtime_gnss_keeps_float64_coordinates_and_converts_speed() {
-    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let gnss = firmware.gnss().snapshot().expect("GNSS snapshot");
+    let gnss = sample_gnss_snapshot();
     let payloads = sample_all_data_payloads();
     let mask = 0x0000_7e00;
 
@@ -551,7 +566,6 @@ fn selected_realtime_gnss_keeps_float64_coordinates_and_converts_speed() {
 
 #[test]
 fn selected_realtime_all_current_float32_fields_fit_the_exact_capacity() {
-    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
     let payloads = sample_all_data_payloads();
     let bytes = encode_selected(
         selected_request(1, 0x7fff_ffc3, 0x0000_7fff),
@@ -559,7 +573,7 @@ fn selected_realtime_all_current_float32_fields_fit_the_exact_capacity() {
         crate::package::test_support::sample_reply_telemetry(),
         selected_header(&payloads),
         selected_live_values(),
-        Some(firmware.gnss().snapshot().expect("GNSS snapshot")),
+        Some(sample_gnss_snapshot()),
     );
 
     assert_eq!(
@@ -602,7 +616,7 @@ fn assert_decoded_mask1_all(
     fields: &refloat_protocol::realtime::RealtimeFields,
     payloads: &RideData,
     live: FloatOutBoyRealtimeLiveValues,
-    telemetry: FloatOutBoyAllDataLiveValues,
+    telemetry: ReplyTelemetry,
     float_tolerance: f32,
 ) {
     use FloatOutBoyRealtimeDataItem as Item;
@@ -768,8 +782,7 @@ fn command_33_host_decode_round_trips_flags_and_every_verified_field() {
         RtControlFlags, RtExtraFlags, RtMask1, RtMask2, decode_realtime_app_data,
     };
 
-    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let gnss = firmware.gnss().snapshot().expect("GNSS snapshot");
+    let gnss = sample_gnss_snapshot();
     let payloads = sample_all_data_payloads();
     let live = selected_live_values();
     let all_mask1 = 0x7fff_ffc3;
@@ -812,8 +825,7 @@ fn command_33_host_decode_round_trips_flags_and_every_verified_field() {
 fn command_33_host_decode_succeeds_for_many_valid_mask_subsets() {
     use refloat_protocol::decode_realtime_app_data;
 
-    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let gnss = firmware.gnss().snapshot().expect("GNSS snapshot");
+    let gnss = sample_gnss_snapshot();
     let payloads = sample_all_data_payloads();
     let live = selected_live_values();
     let telemetry = crate::package::test_support::sample_reply_telemetry();
@@ -1052,18 +1064,17 @@ mod proptests {
     }
 
     fn arb_all_data_payloads()
-    -> impl Strategy<Value = (RideData, crate::protocol::FloatOutBoyAllDataLiveValues)> {
+    -> impl Strategy<Value = (RideData, crate::package::test_support::ReplyTelemetry)> {
         (
             arb_telemetry_f32_32(),
             arb_ride_state(),
             0_u8..=19,
             0_u8..=3,
             any::<bool>(),
-            any::<bool>(),
             any::<u64>(),
         )
             .prop_map(
-                |(f, ride_state, beep_id, footpad_id, has_opt_curr, has_opt_temp, odometer)| {
+                |(f, ride_state, beep_id, footpad_id, has_opt_curr, odometer)| {
                     let footpad = FloatOutBoyFootpadSample::new(
                         Voltage::from_volts(f[0]),
                         Voltage::from_volts(f[1]),
@@ -1109,11 +1120,10 @@ mod proptests {
                             BatteryCurrent::new(Current::from_amps(f[31])),
                             BatteryVoltage::new(Voltage::from_volts(f[19])),
                         ),
-                        crate::protocol::FloatOutBoyAllDataLiveValues::new(
+                        crate::package::test_support::ReplyTelemetry::new(
                             has_opt_curr.then(|| MotorCurrent::new(Current::from_amps(f[23]))),
                             TripDistance::new(Distance::from_meters(f[24])),
                             temps,
-                            has_opt_temp.then(|| Temperature::from_degrees_celsius(f[25])),
                             OdometerMeters::from_meters(odometer),
                             AmpHoursDischarged::new(Charge::from_amp_hours(f[26])),
                             AmpHoursCharged::new(Charge::from_amp_hours(f[27])),
@@ -1138,15 +1148,6 @@ mod proptests {
                 f[6],
                 crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
             )
-        })
-    }
-
-    #[inline(never)]
-    fn sample_gnss_snapshot() -> vescpkg_rs::GnssSnapshot {
-        static SNAPSHOT: std::sync::OnceLock<vescpkg_rs::GnssSnapshot> = std::sync::OnceLock::new();
-        *SNAPSHOT.get_or_init(|| {
-            let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-            firmware.gnss().snapshot().expect("GNSS snapshot")
         })
     }
 
@@ -1280,7 +1281,7 @@ mod proptests {
                 payloads.footpad().state(),
                 payloads.beep_reason(),
             );
-            let gnss = include_gnss.then(sample_gnss_snapshot);
+            let gnss = include_gnss.then(super::sample_gnss_snapshot);
             let Some(selected) = request.with_gnss(|| gnss) else {
                 prop_assert!(request.selects_gnss() && gnss.is_none());
                 return Ok(());
@@ -1288,10 +1289,11 @@ mod proptests {
             prop_assert_eq!(request.selects_gnss(), selected.gnss().is_some());
 
             let mut response_buf = [0_u8; FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY];
+            let firmware = sampled.firmware(&payloads);
             let response_len = encode_float_out_boy_realtime_selected_response_into(
                 &selected,
                 &payloads,
-                &sampled,
+                firmware.telemetry(),
                 &header,
                 &live_values,
                 &mut response_buf,

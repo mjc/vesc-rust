@@ -13,12 +13,13 @@ use vescpkg_rs::*;
 
 fn encode_all_data(
     payloads: &RideData,
-    live: crate::protocol::FloatOutBoyAllDataLiveValues,
+    live: crate::package::test_support::ReplyTelemetry,
     mode: u8,
 ) -> std::vec::Vec<u8> {
     let mut buf = [0_u8; 64];
+    let firmware = live.firmware(payloads);
     let len = payloads
-        .encode_response_into(&live, mode, &mut buf)
+        .encode_response_into(firmware.telemetry(), mode, &mut buf)
         .expect("all-data response fits in 64 bytes");
     buf[..len].to_vec()
 }
@@ -41,7 +42,7 @@ fn package_author_builds_source_startup_all_data_payload() {
     let payloads = RideData::default();
     let response = encode_all_data(
         &payloads,
-        crate::protocol::FloatOutBoyAllDataLiveValues::default(),
+        crate::package::test_support::ReplyTelemetry::default(),
         4,
     );
 
@@ -283,7 +284,11 @@ fn package_author_encodes_all_data_base_response_like_float_out_boy_v1_2_1() {
 
     let mut buf = [0; 34];
     let live = crate::package::test_support::sample_reply_telemetry();
-    assert_eq!(payload.encode_response_into(&live, 1, &mut buf), Ok(34));
+    let firmware = live.firmware(&payload);
+    assert_eq!(
+        payload.encode_response_into(firmware.telemetry(), 1, &mut buf),
+        Ok(34)
+    );
     assert_eq!(
         buf,
         [
@@ -302,11 +307,13 @@ fn all_data_short_buffers_stop_before_the_first_incomplete_block() {
         crate::package::test_support::sample_reply_telemetry(),
         4,
     );
+    let firmware = live.firmware(&ride);
     let mut start = 0;
     for width in [34, 7, 13, 4] {
         for remaining in 0..width {
             let mut buf = [0xaa; 58];
-            let result = ride.encode_response_into(&live, 4, &mut buf[..start + remaining]);
+            let result =
+                ride.encode_response_into(firmware.telemetry(), 4, &mut buf[..start + remaining]);
             assert_eq!(
                 result,
                 Err(vesc_protocol::CursorError::new(remaining, width))
