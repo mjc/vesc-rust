@@ -66,7 +66,6 @@ const QML_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 
 // VESC Tool `commands.cpp` requests and decodes setup values 20/21 as odometer metres and uptime ms.
 const FIRMWARE_SETUP_ODOMETER_UPTIME_MASK: u32 = (1 << 20) | (1 << 21);
-// Source: bldc/confgenerator.c at release_6_06@94b305ec and firmware 7.0.
 
 const fn upload_chunk_size(route: CanRoute) -> usize {
     match route {

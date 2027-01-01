@@ -770,25 +770,33 @@ mod tests {
 
     #[test]
     fn patch_dry_run_sends_zero_writes_and_reports_changed_bytes() {
-        let mut transport = MockAppConfTransport::new(6, 6, AppConfSchemaVersion::V6_06);
-        let original = transport.live.clone();
-        let (report, _doc) = execute_patch_with(
-            &mut transport,
-            &["controller_id=19".to_owned()],
-            AppConfWritePolicy::DryRun,
-            None,
-        )
-        .expect("dry-run patch");
+        for (major, minor, schema, setting, offset, value) in [
+            (6, 6, AppConfSchemaVersion::V6_06, "controller_id=19", 4, 19),
+            (8, 0, AppConfSchemaVersion::V8_00, "app_to_use=UART", 33, 3),
+        ] {
+            let mut transport = MockAppConfTransport::new(major, minor, schema);
+            let original = transport.live.clone();
+            let (report, _doc) = execute_patch_with(
+                &mut transport,
+                &[setting.to_owned()],
+                AppConfWritePolicy::DryRun,
+                None,
+            )
+            .expect("dry-run patch");
 
-        assert_eq!(transport.live, original);
-        assert!(!transport.sent_commands.contains(&COMM_SET_APPCONF));
-        assert!(!transport.sent_commands.contains(&COMM_SET_APPCONF_NO_STORE));
-        assert_eq!(report.changed_bytes, 1);
+            assert_eq!(transport.live, original);
+            assert!(!transport.sent_commands.contains(&COMM_SET_APPCONF));
+            assert!(!transport.sent_commands.contains(&COMM_SET_APPCONF_NO_STORE));
+            assert_eq!(report.changed_bytes, 1);
+            let mut expected = original;
+            expected[offset] = value;
+            assert_eq!(report.applied_image.as_bytes(), expected);
 
-        let json_out = format_write_report(&report, true).expect("format json");
-        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
-        assert_eq!(parsed["state"], "dry_run");
-        assert_eq!(parsed["durable_verified"], false);
+            let json_out = format_write_report(&report, true).expect("format json");
+            let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+            assert_eq!(parsed["state"], "dry_run");
+            assert_eq!(parsed["durable_verified"], false);
+        }
     }
 
     #[test]

@@ -5,9 +5,7 @@
 //! numeric fields, a 4-byte Castagnoli CRC32C signature prefix, and contiguous
 //! serialization order.
 
-mod schema_v6_06;
-mod schema_v7_00;
-mod schema_v8_00;
+mod schema;
 #[cfg(test)]
 mod tests;
 
@@ -30,16 +28,13 @@ pub const APPCONF_V7_00_SIGNATURE: u32 = 0x8E19_5E93;
 /// Exact serialized byte length of VESC firmware `7.00` `app_configuration` (including signature).
 pub const APPCONF_V7_00_LEN: usize = 284;
 /// Pinned `app_configuration` signature for VESC firmware `8.00`.
-pub const APPCONF_V8_00_SIGNATURE: u32 = 3_336_459_244;
+pub const APPCONF_V8_00_SIGNATURE: u32 = 0xC6DE_53EC;
 /// Exact serialized byte length of VESC firmware `8.00` `app_configuration` (including signature).
 pub const APPCONF_V8_00_LEN: usize = 292;
 /// Maximum serialized byte length across all supported `app_configuration` schemas.
-pub const APPCONF_MAX_LEN: usize = 292;
+pub const APPCONF_MAX_LEN: usize = APPCONF_V8_00_LEN;
 
 const CONTROLLER_ID_OFFSET: usize = 4;
-const V6_06_IMU_AHRS_OFFSET: usize = 226;
-const V7_00_IMU_AHRS_OFFSET: usize = 232;
-const V8_00_IMU_AHRS_OFFSET: usize = 240;
 
 /// Supported pinned VESC firmware `app_configuration` schema versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,9 +72,9 @@ impl AppConfSchemaVersion {
     #[must_use]
     pub const fn imu_ahrs_offset(self) -> usize {
         match self {
-            Self::V6_06 => V6_06_IMU_AHRS_OFFSET,
-            Self::V7_00 => V7_00_IMU_AHRS_OFFSET,
-            Self::V8_00 => V8_00_IMU_AHRS_OFFSET,
+            Self::V6_06 => schema::FW6.imu_ahrs_offset,
+            Self::V7_00 => schema::FW7.imu_ahrs_offset,
+            Self::V8_00 => schema::FW8.imu_ahrs_offset,
         }
     }
 
@@ -87,9 +82,9 @@ impl AppConfSchemaVersion {
     #[must_use]
     pub const fn fields(self) -> &'static [AppConfFieldSpec] {
         match self {
-            Self::V6_06 => &schema_v6_06::FIELDS,
-            Self::V7_00 => &schema_v7_00::FIELDS,
-            Self::V8_00 => &schema_v8_00::FIELDS,
+            Self::V6_06 => &schema::FW6.fields,
+            Self::V7_00 => &schema::FW7.fields,
+            Self::V8_00 => &schema::FW8.fields,
         }
     }
 
