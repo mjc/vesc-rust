@@ -105,6 +105,8 @@ impl FloatOutBoyShared {
             recorder_status: vescpkg_rs::AtomicPacked::new(
                 super::data_recorder::RecorderStatus::IDLE,
             ),
+            recorder_capture_active: core::sync::atomic::AtomicBool::new(false),
+            recorder_reset_phase: core::sync::atomic::AtomicBool::new(false),
         };
         let tokens = FloatOutBoyStartTokens {
             main_seed: MainWorkerSeed {

@@ -426,7 +426,7 @@ pub struct SampleDecimator(u8);
 
 /// Timestamp selected by a producer for recording without a second decimation.
 #[derive(Debug, PartialEq, Eq)]
-pub struct DueSample([u8; 4]);
+pub struct DueSample(SystemInstant);
 
 impl SampleDecimator {
     fn advance(&mut self, every: NonZeroU8) -> bool {
@@ -442,8 +442,7 @@ impl SampleDecimator {
     /// to [`DataRecorder::record_due_with`] on the consumer side.
     #[must_use]
     pub fn select(&mut self, every: NonZeroU8, captured: SystemInstant) -> Option<DueSample> {
-        self.advance(every)
-            .then_some(DueSample(captured.as_ticks().to_ne_bytes()))
+        self.advance(every).then_some(DueSample(captured))
     }
 }
 
@@ -916,7 +915,6 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         DueSample(captured): DueSample,
         encode: impl FnOnce(&mut [u8; RECORD_SIZE]),
     ) -> bool {
-        let captured = SystemInstant::from_ticks(u32::from_ne_bytes(captured));
         let RecordingState::Recording { last_timestamp } = self.state else {
             return false;
         };

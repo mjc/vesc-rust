@@ -5,6 +5,7 @@ use crate::protocol::{
     FloatOutBoyWheelSlipState, counted_item_ids_len, write_counted_item_ids,
 };
 use core::num::NonZeroU8;
+use core::sync::atomic::{AtomicBool, Ordering};
 use vescpkg_rs::data_recorder::{DataRecorderRequest, DueSample, RequestError, SampleDecimator};
 use vescpkg_rs::{DataRecorder, DataRecorderProtocol, LockToken, RecordingWindow, SampleRate};
 
@@ -16,12 +17,10 @@ pub(in crate::package) struct RecorderConsTag;
 
 /// One compact IMU sample frame queued lock-free for the data recorder consumer.
 ///
-/// Stores the timestamp and six IMU-produced wire float16 values
-/// and the recording session (18 bytes/frame -> 288 bytes for 16 slots).
+/// Stores the timestamp and six IMU-produced wire float16 values.
 #[derive(Debug, PartialEq)]
 pub(in crate::package) struct RecorderSampleFrame {
     due: DueSample,
-    session: u16,
     pub(in crate::package) imu_values: [u16; 6],
 }
 
@@ -35,20 +34,14 @@ impl RecorderSampleFrame {
             SampleDecimator::default()
                 .select(NonZeroU8::MIN, now)
                 .unwrap(),
-            1,
             imu,
         )
     }
 
     #[inline]
-    fn from_imu(
-        due: DueSample,
-        session: u16,
-        imu: &super::super::imu_callback::ImuToMainTelemetry,
-    ) -> Self {
+    fn from_imu(due: DueSample, imu: &super::super::imu_callback::ImuToMainTelemetry) -> Self {
         Self {
             due,
-            session,
             imu_values: [
                 imu.imu_elapsed.as_seconds() * 1000.0,
                 imu.imu_frequency.as_hertz(),
@@ -62,7 +55,7 @@ impl RecorderSampleFrame {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<RecorderSampleFrame>() == 18);
+const _: () = assert!(core::mem::size_of::<RecorderSampleFrame>() == 16);
 
 pub(super) const RECORDED_VALUE_COUNT: usize = FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS.len();
 const _: () = assert!(RECORDED_VALUE_COUNT == 14);
@@ -94,6 +87,7 @@ pub(super) type FloatOutBoyDataRecorder = DataRecorder<DataRecorderStorage, SAMP
 pub(super) struct DataRecorderDomain {
     pub(super) recorder: FloatOutBoyDataRecorder,
     pub(super) rx: vescpkg_rs::ConsumerPerm<RecorderConsTag>,
+    restarting: bool,
 }
 
 /// A live recorder whose storage was installed before callbacks and workers started.
@@ -135,6 +129,7 @@ impl RecorderStatus {
     // from the all-zero unavailable state used during startup.
     pub(in crate::package) const UNAVAILABLE: Self = Self(0);
     pub(in crate::package) const IDLE: Self = Self(1 << 8);
+    const RESTARTING: Self = Self(1 << 9);
 
     pub(in crate::package) fn recording(session: u16, every: NonZeroU8) -> Self {
         Self(u32::from(session) << 16 | u32::from(every.get()))
@@ -163,6 +158,14 @@ pub(in crate::package) struct RecorderSampler {
     phase: SampleDecimator,
 }
 
+struct ActiveCapture<'a>(&'a AtomicBool);
+
+impl Drop for ActiveCapture<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl RecorderSampler {
     pub(in crate::package) fn capture(
         &mut self,
@@ -170,15 +173,18 @@ impl RecorderSampler {
         tx: &mut vescpkg_rs::ProducerPerm<RecorderProdTag>,
         imu: &super::super::imu_callback::ImuToMainTelemetry,
     ) {
-        if let Some((session, every)) = shared.recorder_status.load().schedule() {
-            if session != self.session {
+        shared.recorder_capture_active.store(true, Ordering::SeqCst);
+        let _active = ActiveCapture(&shared.recorder_capture_active);
+        if let Some((session, every)) = shared.recorder_status.load_sequential().schedule() {
+            if shared.recorder_reset_phase.swap(false, Ordering::SeqCst) || session != self.session
+            {
                 self.session = session;
                 self.phase = SampleDecimator::default();
             }
             if let Some(due) = self.phase.select(every, imu.last_sample_ticks) {
                 let _ = shared
                     .recorder_queue
-                    .push_with(tx, || RecorderSampleFrame::from_imu(due, session, imu));
+                    .push_with(tx, || RecorderSampleFrame::from_imu(due, imu));
             }
         }
     }
@@ -271,6 +277,7 @@ pub(super) fn default_data_recorder_domain(
             DEFAULT_SAMPLE_RATE,
         ),
         rx,
+        restarting: false,
     }
 }
 
@@ -286,7 +293,35 @@ impl FloatOutBoyShared {
             None if recorder.has_capability() => RecorderStatus::IDLE,
             None => RecorderStatus::UNAVAILABLE,
         };
-        self.recorder_status.store(status);
+        self.recorder_status.store_sequential(status);
+    }
+
+    fn finish_recorder_restart(&self, domain: &mut DataRecorderDomain) {
+        if domain.restarting && !self.recorder_capture_active.load(Ordering::SeqCst) {
+            while self.recorder_queue.pop(&mut domain.rx).is_some() {}
+            self.recorder_reset_phase.store(true, Ordering::SeqCst);
+            domain.restarting = false;
+            self.sync_recorder_flags(&domain.recorder);
+        }
+    }
+
+    fn begin_recorder_restart(&self, domain: &mut DataRecorderDomain) {
+        domain.restarting = true;
+        self.recorder_status
+            .store_sequential(RecorderStatus::RESTARTING);
+    }
+
+    fn sync_recorder_domain(&self, domain: &mut DataRecorderDomain) {
+        if domain.restarting {
+            if domain.recorder.sampling_schedule().is_some() {
+                self.finish_recorder_restart(domain);
+            } else {
+                domain.restarting = false;
+                self.sync_recorder_flags(&domain.recorder);
+            }
+        } else {
+            self.sync_recorder_flags(&domain.recorder);
+        }
     }
 
     fn drain_recorder_queue_locked(
@@ -297,13 +332,8 @@ impl FloatOutBoyShared {
     ) {
         if !self.recorder_queue.is_empty() {
             let batch = RecorderBatch::new(ride_data, atr_transition_boost);
-            let session = domain
-                .recorder
-                .sampling_schedule()
-                .map(|(session, _)| session);
             let frames = (0..self.recorder_queue.capacity())
-                .map_while(|_| self.recorder_queue.pop(&mut domain.rx))
-                .filter(|frame| Some(frame.session) == session);
+                .map_while(|_| self.recorder_queue.pop(&mut domain.rx));
             for frame in frames {
                 let _ = domain.recorder.record_due_with(frame.due, |sample| {
                     batch.encode(frame.imu_values, sample);
@@ -320,13 +350,18 @@ impl FloatOutBoyShared {
         state: &super::FloatOutBoyPackageState,
         token: &mut impl LockToken,
     ) {
-        if !self.recorder_queue.is_empty() {
+        if !self.recorder_queue.is_empty()
+            || self.recorder_status.load() == RecorderStatus::RESTARTING
+        {
             let _ = self.data_recorder.try_with_lock(token, |domain| {
-                self.drain_recorder_queue_locked(
-                    domain,
-                    &state.all_data_payloads,
-                    state.ride_modifiers.transition_boost(),
-                );
+                self.finish_recorder_restart(domain);
+                if !domain.restarting {
+                    self.drain_recorder_queue_locked(
+                        domain,
+                        &state.all_data_payloads,
+                        state.ride_modifiers.transition_boost(),
+                    );
+                }
             });
         }
     }
@@ -353,7 +388,7 @@ impl FloatOutBoyShared {
                     recorder.replace_storage(None);
                 }
             }
-            self.sync_recorder_flags(&domain.recorder);
+            self.sync_recorder_domain(domain);
         });
     }
 
@@ -377,17 +412,29 @@ impl FloatOutBoyShared {
             }
             match operation {
                 DataRecorderOperation::Rate(_) => (),
-                DataRecorderOperation::Start { .. } => domain.recorder.trigger(true),
+                DataRecorderOperation::Start { .. } => {
+                    if domain.recorder.has_capability()
+                        && domain
+                            .recorder
+                            .flags()
+                            .contains(vescpkg_rs::data_recorder::DataRecorderFlags::AUTOSTART)
+                    {
+                        self.begin_recorder_restart(domain);
+                    }
+                    domain.recorder.trigger(true);
+                }
                 DataRecorderOperation::Stop {
                     ride_data,
                     atr_transition_boost,
                     ..
                 } => {
-                    self.drain_recorder_queue_locked(domain, ride_data, atr_transition_boost);
+                    if !domain.restarting {
+                        self.drain_recorder_queue_locked(domain, ride_data, atr_transition_boost);
+                    }
                     domain.recorder.trigger(false);
                 }
             }
-            self.sync_recorder_flags(&domain.recorder);
+            self.sync_recorder_domain(domain);
         });
     }
 
@@ -438,8 +485,13 @@ impl AvailableRecorder<'_> {
             shared.ride_telemetry.read_into_uninit(&mut ride)
         };
         shared.data_recorder.with_lock(io, |domain| {
-            if let Some(ride) = pending_ride {
+            if let Some(ride) = pending_ride
+                && !domain.restarting
+            {
                 shared.drain_recorder_queue_locked(domain, &ride.0, ride.1.atr_transition_boost);
+            }
+            if request == DataRecorderRequest::Record(true) && domain.recorder.has_capability() {
+                shared.begin_recorder_restart(domain);
             }
             let recorder = &mut domain.recorder;
             let reply = recorder.apply_request(request);
@@ -449,7 +501,7 @@ impl AvailableRecorder<'_> {
             let reported_capacity = None;
             let written =
                 recorder.write_reply(reply, &DATA_RECORD_PROTOCOL, reported_capacity, response);
-            shared.sync_recorder_flags(recorder);
+            shared.sync_recorder_domain(domain);
             written
         })
     }

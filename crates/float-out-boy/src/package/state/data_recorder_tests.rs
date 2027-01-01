@@ -157,7 +157,7 @@ fn compact_recorder_frame_preserves_sample_wire_encoding() {
             ..Default::default()
         },
     );
-    assert_eq!(core::mem::size_of::<RecorderSampleFrame>(), 18);
+    assert_eq!(core::mem::size_of::<RecorderSampleFrame>(), 16);
 
     let mut actual = [0; SAMPLE_SIZE];
     RecorderBatch::new(&ride, atr_transition_boost).encode(frame.imu_values, &mut actual);
@@ -940,4 +940,33 @@ fn audit_restart_imu() {
         .map(|r| u32::from_be_bytes(r[..4].try_into().unwrap()))
         .collect();
     assert_eq!(stamps, vec![20]);
+}
+
+#[test]
+fn restart_waits_for_old_capture_even_when_session_wraps() {
+    use core::sync::atomic::Ordering;
+    let state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let (shared, mut imu, _, _) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut io = NoSlowIo::new_for_test();
+    request(&shared, Command::DataRecord, &[1, 1, 1]);
+    let old_frame = shared
+        .with_state(|state| state.recorder_sample_frame_for_test(SystemInstant::from_ticks(10)));
+    shared.recorder_capture_active.store(true, Ordering::SeqCst);
+    for _ in 0..=u16::MAX {
+        shared.trigger_data_recorder(super::DataRecorderTrigger::Start, &mut io);
+    }
+    shared
+        .recorder_queue
+        .push(&mut imu.recorder_tx, old_frame)
+        .unwrap();
+    shared.with_state(|state| shared.try_drain_recorder_queue(state, &mut io));
+    assert_eq!(shared.recorder_queue.len(), 1);
+    assert!(shared.recorder_status.load().schedule().is_none());
+    shared
+        .recorder_capture_active
+        .store(false, Ordering::SeqCst);
+    shared.with_state(|state| shared.try_drain_recorder_queue(state, &mut io));
+    assert!(shared.recorder_queue.is_empty());
+    assert!(shared.recorder_status.load().schedule().is_some());
+    assert!(shared.recorder_reset_phase.load(Ordering::SeqCst));
 }

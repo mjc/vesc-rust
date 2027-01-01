@@ -173,6 +173,8 @@ pub struct FloatOutBoyShared {
     pub(in crate::package) runtime_flags: vescpkg_rs::AtomicPacked<RuntimeFlagsSnapshot>,
     pub(in crate::package) lcm_sync: vescpkg_rs::AtomicPacked<lcm::LcmSyncSnapshot>,
     pub(in crate::package) recorder_status: vescpkg_rs::AtomicPacked<data_recorder::RecorderStatus>,
+    pub(in crate::package) recorder_capture_active: core::sync::atomic::AtomicBool,
+    pub(in crate::package) recorder_reset_phase: core::sync::atomic::AtomicBool,
 }
 
 impl FloatOutBoyShared {
@@ -227,6 +229,8 @@ impl FloatOutBoyShared {
                 runtime_flags: vescpkg_rs::pin_init::zeroed(),
                 lcm_sync: vescpkg_rs::pin_init::zeroed(),
                 recorder_status: vescpkg_rs::pin_init::zeroed(),
+                recorder_capture_active: vescpkg_rs::pin_init::zeroed(),
+                recorder_reset_phase: vescpkg_rs::pin_init::zeroed(),
             },
             aux_motor_config: vescpkg_rs::sync::LatestValue::default(),
             startup_signal: StartupSignal::try_new(),
