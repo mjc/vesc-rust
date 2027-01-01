@@ -492,3 +492,15 @@ fn set_commands_ack_and_persistence_proof_enforce_durability_boundary() {
     );
     assert!(AppConfWriteOutcome::DurableVerified { proof }.is_durably_verified());
 }
+
+#[test]
+fn scale_aware_8_schema_preserves_wire_signature() {
+    let schema = AppConfSchemaVersion::V8_00Scaled;
+    let mut raw = [0u8; APPCONF_V8_00_LEN];
+    raw[..4].copy_from_slice(&0xA1C7_9619u32.to_be_bytes());
+    let image = super::AppConfImage::parse(&raw).unwrap();
+    assert_eq!(image.schema(), schema);
+    assert_eq!(image.as_bytes(), &raw);
+    assert!(super::AppConfImage::parse_for_schema(schema, &raw).is_ok());
+    assert!(super::AppConfImage::parse_for_schema(AppConfSchemaVersion::V8_00, &raw).is_err());
+}

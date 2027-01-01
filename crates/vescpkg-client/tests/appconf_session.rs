@@ -776,3 +776,30 @@ fn vesc_session_from_stream_implements_appconf_transport_end_to_end() {
     session.disconnect().expect("close session");
     device_thread.join().expect("join device thread");
 }
+
+#[test]
+fn v8_scaled_export_and_patch_preview_preserve_signature() {
+    let mut mock = MockAppConfTransport::new(8, 0, AppConfSchemaVersion::V8_00Scaled, 0x00);
+    let exported = export_appconf(&mut mock, None).expect("export scaled 8.00");
+    assert_eq!(exported.signature_hex, "0xa1c79619");
+    let json = exported.to_json_pretty().unwrap();
+    assert_eq!(
+        AppConfExportDocument::from_json_str(&json).unwrap(),
+        exported
+    );
+    let report = patch_appconf_fields(
+        &mut mock,
+        [("app_uart_baudrate", AppConfFieldValue::U32(115_200))],
+        AppConfWritePolicy::DryRun,
+    )
+    .unwrap();
+    assert_eq!(
+        report.applied_image.schema(),
+        AppConfSchemaVersion::V8_00Scaled
+    );
+    assert_eq!(
+        &report.applied_image.as_bytes()[..4],
+        &0xa1c7_9619_u32.to_be_bytes()
+    );
+    assert_eq!(mock.write_count, 0);
+}

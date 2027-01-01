@@ -29,6 +29,8 @@ pub const APPCONF_V7_00_SIGNATURE: u32 = 0x8E19_5E93;
 pub const APPCONF_V7_00_LEN: usize = 284;
 /// Pinned `app_configuration` signature for VESC firmware `8.00`.
 pub const APPCONF_V8_00_SIGNATURE: u32 = 0xC6DE_53EC;
+/// Firmware 8.00 signature including serialization scales.
+pub const APPCONF_V8_00_SCALED_SIGNATURE: u32 = 0xA1C7_9619;
 /// Exact serialized byte length of VESC firmware `8.00` `app_configuration` (including signature).
 pub const APPCONF_V8_00_LEN: usize = 292;
 /// Maximum serialized byte length across all supported `app_configuration` schemas.
@@ -45,6 +47,8 @@ pub enum AppConfSchemaVersion {
     V7_00,
     /// VESC firmware `8.00` (`124` fields, `292` bytes, signature `0xC6DE53EC`).
     V8_00,
+    /// Firmware 8.00 with scale-aware configuration signature.
+    V8_00Scaled,
 }
 
 impl AppConfSchemaVersion {
@@ -55,6 +59,7 @@ impl AppConfSchemaVersion {
             Self::V6_06 => APPCONF_V6_06_SIGNATURE,
             Self::V7_00 => APPCONF_V7_00_SIGNATURE,
             Self::V8_00 => APPCONF_V8_00_SIGNATURE,
+            Self::V8_00Scaled => APPCONF_V8_00_SCALED_SIGNATURE,
         }
     }
 
@@ -64,7 +69,7 @@ impl AppConfSchemaVersion {
         match self {
             Self::V6_06 => APPCONF_V6_06_LEN,
             Self::V7_00 => APPCONF_V7_00_LEN,
-            Self::V8_00 => APPCONF_V8_00_LEN,
+            Self::V8_00 | Self::V8_00Scaled => APPCONF_V8_00_LEN,
         }
     }
 
@@ -74,7 +79,7 @@ impl AppConfSchemaVersion {
         match self {
             Self::V6_06 => schema::FW6.imu_ahrs_offset,
             Self::V7_00 => schema::FW7.imu_ahrs_offset,
-            Self::V8_00 => schema::FW8.imu_ahrs_offset,
+            Self::V8_00 | Self::V8_00Scaled => schema::FW8.imu_ahrs_offset,
         }
     }
 
@@ -84,7 +89,7 @@ impl AppConfSchemaVersion {
         match self {
             Self::V6_06 => &schema::FW6.fields,
             Self::V7_00 => &schema::FW7.fields,
-            Self::V8_00 => &schema::FW8.fields,
+            Self::V8_00 | Self::V8_00Scaled => &schema::FW8.fields,
         }
     }
 
@@ -95,6 +100,7 @@ impl AppConfSchemaVersion {
             APPCONF_V6_06_SIGNATURE => Some(Self::V6_06),
             APPCONF_V7_00_SIGNATURE => Some(Self::V7_00),
             APPCONF_V8_00_SIGNATURE => Some(Self::V8_00),
+            APPCONF_V8_00_SCALED_SIGNATURE => Some(Self::V8_00Scaled),
             _ => None,
         }
     }
@@ -117,6 +123,7 @@ impl AppConfSchemaVersion {
             Self::V6_06 => "6.06",
             Self::V7_00 => "7.00",
             Self::V8_00 => "8.00",
+            Self::V8_00Scaled => "8.00-scaled",
         }
     }
 

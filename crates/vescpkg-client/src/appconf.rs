@@ -546,6 +546,17 @@ impl std::error::Error for AppConfClientError {
     }
 }
 
+fn same_firmware_schema(expected: AppConfSchemaVersion, actual: AppConfSchemaVersion) -> bool {
+    expected == actual
+        || matches!(
+            (expected, actual),
+            (
+                AppConfSchemaVersion::V8_00,
+                AppConfSchemaVersion::V8_00Scaled
+            )
+        )
+}
+
 /// Maps decoded `COMM_FW_VERSION` metadata to a supported [`AppConfSchemaVersion`].
 ///
 /// # Errors
@@ -592,7 +603,16 @@ pub fn read_appconf_default(
     transport: &mut impl AppConfTransport,
     expected_schema: Option<AppConfSchemaVersion>,
 ) -> Result<AppConfImage, AppConfClientError> {
-    read_appconf_command(transport, COMM_GET_APPCONF_DEFAULT, expected_schema)
+    let image = read_appconf_command(transport, COMM_GET_APPCONF_DEFAULT, None)?;
+    if let Some(expected) = expected_schema
+        && !same_firmware_schema(expected, image.schema())
+    {
+        return Err(AppConfClientError::IncompatibleSchema {
+            expected,
+            actual: image.schema(),
+        });
+    }
+    Ok(image)
 }
 
 /// Exports the active `app_configuration` image and firmware provenance into an [`AppConfExportDocument`].
@@ -607,7 +627,13 @@ pub fn export_appconf(
 ) -> Result<AppConfExportDocument, AppConfClientError> {
     let fw_info = transport.firmware_version()?;
     let schema = detect_appconf_schema(&fw_info)?;
-    let image = read_appconf(transport, Some(schema))?;
+    let image = read_appconf(transport, None)?;
+    if !same_firmware_schema(schema, image.schema()) {
+        return Err(AppConfClientError::IncompatibleSchema {
+            expected: schema,
+            actual: image.schema(),
+        });
+    }
     let provenance = AppConfProvenance::from_firmware_info(&fw_info, can_node);
     AppConfExportDocument::from_image(&image, provenance)
 }
@@ -633,7 +659,7 @@ pub fn write_appconf_image(
 ) -> Result<AppConfWriteReport, AppConfClientError> {
     let fw_info = transport.firmware_version()?;
     let device_schema = detect_appconf_schema(&fw_info)?;
-    if device_schema != candidate.schema() {
+    if !same_firmware_schema(device_schema, candidate.schema()) {
         return Err(AppConfClientError::IncompatibleSchema {
             expected: device_schema,
             actual: candidate.schema(),
@@ -659,7 +685,13 @@ pub fn patch_appconf_fields<'a>(
 ) -> Result<AppConfWriteReport, AppConfClientError> {
     let fw_info = transport.firmware_version()?;
     let device_schema = detect_appconf_schema(&fw_info)?;
-    let current = read_appconf(transport, Some(device_schema))?;
+    let current = read_appconf(transport, None)?;
+    if !same_firmware_schema(device_schema, current.schema()) {
+        return Err(AppConfClientError::IncompatibleSchema {
+            expected: device_schema,
+            actual: current.schema(),
+        });
+    }
     let mut candidate = current;
     candidate.apply_patch(updates)?;
     write_appconf_against_current(transport, &current, &candidate, policy)
@@ -684,7 +716,7 @@ pub fn verify_durable_persistence_after_reboot(
 ) -> Result<AppConfWriteOutcome, AppConfClientError> {
     let fw_info = transport.firmware_version()?;
     let device_schema = detect_appconf_schema(&fw_info)?;
-    if device_schema != expected.schema() {
+    if !same_firmware_schema(device_schema, expected.schema()) {
         return Err(AppConfClientError::IncompatibleSchema {
             expected: expected.schema(),
             actual: device_schema,
@@ -913,8 +945,9 @@ fn parse_schema_label(label: &str) -> Result<AppConfSchemaVersion, AppConfClient
         "6.06" => Ok(AppConfSchemaVersion::V6_06),
         "7.00" => Ok(AppConfSchemaVersion::V7_00),
         "8.00" => Ok(AppConfSchemaVersion::V8_00),
+        "8.00-scaled" => Ok(AppConfSchemaVersion::V8_00Scaled),
         other => Err(AppConfClientError::InvalidDocument(format!(
-            "unsupported `firmware_schema` `{other}` (supported: 6.06, 7.00, 8.00)"
+            "unsupported `firmware_schema` `{other}` (supported: 6.06, 7.00, 8.00, 8.00-scaled)"
         ))),
     }
 }
