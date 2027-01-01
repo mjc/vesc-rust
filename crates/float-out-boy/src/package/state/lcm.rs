@@ -8,15 +8,13 @@ use super::FloatOutBoyPackageState;
 use super::FloatOutBoyShared;
 #[cfg(test)]
 use crate::leds::FloatOutBoyLedMode;
-use crate::protocol::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyMode,
-    FloatOutBoyRunState,
-};
-use vescpkg_rs::{AppDataReply, FirmwareMotorTelemetry};
+use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+use vescpkg_rs::{AppDataReply, AppDataReplyError, FirmwareMotorTelemetry};
 
 use refloat_protocol::{
-    LCM_POLL_APP_HEADER, LcmBrightness, LcmDeviceInfo, LcmGetBattery, LcmPollTelemetry,
-    LightsStatus, MAX_LCM_NAME_LENGTH, MAX_LCM_PAYLOAD_LENGTH, Percent,
+    LCM_DEVICE_INFO_APP_HEADER, LCM_LIGHT_INFO_APP_HEADER, LCM_POLL_APP_HEADER, LcmBrightness,
+    LcmDeviceInfo, LcmGetBattery, LcmPollTelemetry, LightsStatus, MAX_LCM_NAME_LENGTH,
+    MAX_LCM_PAYLOAD_LENGTH, Percent,
 };
 use vesc_protocol::buffer::saturating_round_f32_to_i16;
 
@@ -77,12 +75,11 @@ fn brightness_from_ratio_clamped(ratio: f32) -> Percent {
     Percent::try_new(raw).unwrap_or(Percent::MAX)
 }
 
-fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
+fn copy_body(dst: &mut [u8], src: &[u8]) {
     // The ARM build retains a panic path for variable-length copy_from_slice.
     for (slot, &byte) in dst.iter_mut().zip(src) {
         *slot = byte;
     }
-    dst.len().min(src.len())
 }
 
 fn configured_brightness(
@@ -204,19 +201,17 @@ impl EnabledLcm<'_> {
         };
         let header = header.with_brightness(self.settings.brightness.as_array());
         let relay = self.payload.as_slice();
-        let header_len = LcmPollTelemetry::WITH_BRIGHTNESS_LEN;
-        let total_len = header_len.saturating_add(relay.len());
         let written = reply
-            .write_with_scratch(|scratch| {
-                let dst = scratch
-                    .get_mut(..total_len)
-                    .ok_or(vescpkg_rs::AppDataReplyError::PayloadTooLarge)?;
-                let (dst_header, dst_relay) = dst
-                    .split_at_mut_checked(header_len)
-                    .ok_or(vescpkg_rs::AppDataReplyError::SliceOutOfBounds)?;
-                dst_header.copy_from_slice(&header);
-                let _ = copy_prefix(dst_relay, relay);
-                Ok(total_len)
+            .write_with_scratch(|out| {
+                let (prefix, rest) = out
+                    .split_first_chunk_mut()
+                    .ok_or(AppDataReplyError::PayloadTooLarge)?;
+                let body = rest
+                    .get_mut(..relay.len())
+                    .ok_or(AppDataReplyError::PayloadTooLarge)?;
+                *prefix = header;
+                copy_body(body, relay);
+                Ok(header.len().saturating_add(body.len()))
             })
             .is_ok();
         self.payload.clear();
@@ -239,39 +234,23 @@ pub(in crate::package) fn encode_light_info_reply(
     enabled: Option<&EnabledLcm<'_>>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let cmd = FloatOutBoyAppDataCommand::LcmLightInfo.id();
-    let Some(lcm) = enabled else {
-        return reply
-            .write_bytes(&[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, cmd, 0])
-            .is_ok();
-    };
-    let [b0, b1, b2] = lcm.settings.brightness.as_array();
-    reply
-        .write_bytes(&[
-            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            cmd,
-            3,
-            b0,
-            b1,
-            b2,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ])
-        .is_ok()
+    let [id, cmd] = LCM_LIGHT_INFO_APP_HEADER;
+    match enabled {
+        Some(lcm) => {
+            // The cutoff appends six reserved bytes after the three channels.
+            let [riding, idle, status] = lcm.settings.brightness.as_array();
+            reply.write_bytes(&[id, cmd, 3, riding, idle, status, 0, 0, 0, 0, 0, 0])
+        }
+        None => reply.write_bytes(&[id, cmd, 0]),
+    }
+    .is_ok()
 }
 
 pub(in crate::package) fn encode_device_info_reply(
     enabled: Option<&EnabledLcm<'_>>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
-    let header = [
-        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::LcmDeviceInfo.id(),
-    ];
+    let header = LCM_DEVICE_INFO_APP_HEADER;
     let Some(lcm) = enabled else {
         return reply.write_bytes(&header).is_ok();
     };
@@ -280,10 +259,10 @@ pub(in crate::package) fn encode_device_info_reply(
         .write_with_scratch(|scratch| {
             let len = name.len().saturating_add(3);
             let Some([id, cmd, body @ .., nul]) = scratch.get_mut(..len) else {
-                return Err(vescpkg_rs::AppDataReplyError::PayloadTooLarge);
+                return Err(AppDataReplyError::PayloadTooLarge);
             };
             [*id, *cmd] = header;
-            copy_prefix(body, name);
+            copy_body(body, name);
             *nul = 0;
             Ok(len)
         })

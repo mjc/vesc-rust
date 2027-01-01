@@ -2,7 +2,9 @@ use super::*;
 use crate::package::RideData;
 use crate::package::test_support::send_app_data_reply;
 use crate::package::test_support::{dispatch_with_telemetry as capture, send};
-use crate::protocol::FloatOutBoyRunState;
+use crate::protocol::{
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand, FloatOutBoyRunState,
+};
 use std::vec::Vec;
 use vescpkg_rs::test_support::FirmwareTest;
 
