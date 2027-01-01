@@ -61,9 +61,6 @@ impl FloatOutBoyKonami {
     }
 
     pub(super) fn check(&mut self, footpad: FloatOutBoyFootpadState, now: SystemInstant) -> bool {
-        if self.sequence.is_empty() {
-            return false;
-        }
         if self.state > 0 && now.wrapping_duration_since(self.timer) > SEQUENCE_TIMEOUT {
             self.reset();
             return false;

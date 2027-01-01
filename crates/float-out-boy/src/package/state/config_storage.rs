@@ -157,6 +157,11 @@ impl ParkedConfigPersistence {
 pub(in crate::package) use vescpkg_rs::PersistedLoadOutcome as FloatOutBoyConfigLoadOutcome;
 
 pub(in crate::package) fn migrate_legacy_firmware_imu_settings(effects: &FirmwareEffects) {
+    const KP: vescpkg_rs::ImuMahonyProportionalGain =
+        vescpkg_rs::ImuMahonyProportionalGain::try_new(0.2).expect("valid migration Kp");
+    const KI: vescpkg_rs::ImuMahonyIntegralGain =
+        vescpkg_rs::ImuMahonyIntegralGain::try_new(0.0).expect("valid migration Ki");
+
     let settings = effects.settings();
     let Ok(gain) = settings.imu_mahony_proportional_gain() else {
         return;
@@ -164,14 +169,8 @@ pub(in crate::package) fn migrate_legacy_firmware_imu_settings(effects: &Firmwar
     if gain.value() <= 1.0 {
         return;
     }
-    let Some(proportional_gain) = vescpkg_rs::ImuMahonyProportionalGain::try_new(0.2) else {
-        return;
-    };
-    let Some(integral_gain) = vescpkg_rs::ImuMahonyIntegralGain::try_new(0.0) else {
-        return;
-    };
-    let _ = settings.set_imu_mahony_proportional_gain(proportional_gain);
-    let _ = settings.set_imu_mahony_integral_gain(integral_gain);
+    let _ = settings.set_imu_mahony_proportional_gain(KP);
+    let _ = settings.set_imu_mahony_integral_gain(KI);
     let _ =
         settings.set_imu_acceleration_confidence_decay(vescpkg_rs::Ratio::from_ratio_const(0.1));
 }

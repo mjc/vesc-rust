@@ -1800,27 +1800,25 @@ impl FloatOutBoyConfig {
         self.byte(index) != 0
     }
 
-    #[inline]
-    fn led_byte(&self, wire_offset: usize) -> u8 {
-        self.led_bytes
-            .get(wire_offset.wrapping_sub(LED_BYTES_OFFSET))
-            .copied()
-            .unwrap_or(0)
+    const fn led_index(offset: usize) -> usize {
+        assert!(offset >= LED_BYTES_OFFSET && offset < TAIL_OFFSET);
+        offset.wrapping_sub(LED_BYTES_OFFSET)
     }
 
-    fn led_ratio(&self, wire_offset: usize) -> Ratio {
-        let start = wire_offset.wrapping_sub(LED_BYTES_OFFSET);
-        let Some(end) = start.checked_add(2) else {
-            return Ratio::ZERO;
-        };
-        let Some(raw) = self
-            .led_bytes
-            .get(start..end)
-            .and_then(|s| <&[u8; 2]>::try_from(s).ok())
-        else {
-            return Ratio::ZERO;
-        };
-        ratio_or_zero(f32::from(i16::from_be_bytes(*raw)) / 10_000.0)
+    #[inline]
+    fn led_byte<const OFFSET: usize>(&self) -> u8 {
+        self.led_bytes[const { Self::led_index(OFFSET) }]
+    }
+
+    fn led_ratio<const OFFSET: usize>(&self) -> Ratio {
+        fn decode(bytes: [u8; 2]) -> Ratio {
+            ratio_or_zero(f32::from(i16::from_be_bytes(bytes)) / 10_000.0)
+        }
+
+        decode([
+            self.led_byte::<OFFSET>(),
+            self.led_bytes[const { Self::led_index(OFFSET + 1) }],
+        ])
     }
 
     // Direct cold setters.
@@ -1995,37 +1993,37 @@ impl FloatOutBoyConfig {
 
     #[inline]
     pub(crate) fn leds_enabled(&self) -> bool {
-        self.led_byte(180) != 0
+        self.led_byte::<180>() != 0
     }
 
     #[inline]
     pub(crate) fn headlights_enabled(&self) -> bool {
-        self.led_byte(181) != 0
+        self.led_byte::<181>() != 0
     }
 
     #[inline]
     pub(crate) fn lights_off_when_lifted(&self) -> bool {
-        self.led_byte(184) != 0
+        self.led_byte::<184>() != 0
     }
 
     #[inline]
     pub(crate) fn front_brightness(&self) -> Ratio {
-        self.led_ratio(187)
+        self.led_ratio::<187>()
     }
 
     #[inline]
     pub(crate) fn headlights_brightness(&self) -> Ratio {
-        self.led_ratio(201)
+        self.led_ratio::<201>()
     }
 
     #[inline]
     pub(crate) fn status_brightness_off(&self) -> Ratio {
-        self.led_ratio(214)
+        self.led_ratio::<214>()
     }
 
     #[inline]
     pub(crate) fn status_brightness_on(&self) -> Ratio {
-        self.led_ratio(216)
+        self.led_ratio::<216>()
     }
 
     #[inline]
@@ -2055,12 +2053,12 @@ impl FloatOutBoyConfig {
 
     #[inline]
     pub(crate) fn hardware_led_mode(&self) -> FloatOutBoyLedMode {
-        wire_led_mode(WireByte::new(self.led_byte(232)))
+        wire_led_mode(WireByte::new(self.led_byte::<232>()))
     }
 
     #[inline]
     pub(crate) fn hardware_led_pin(&self) -> FloatOutBoyLedPin {
-        wire_led_pin(WireByte::new(self.led_byte(233)))
+        wire_led_pin(WireByte::new(self.led_byte::<233>()))
     }
 }
 
