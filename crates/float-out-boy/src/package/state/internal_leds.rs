@@ -238,7 +238,7 @@ impl FloatOutBoyInternalLedOwner {
         // Wait one worker tick after opening so the initial off frame latches.
         if renderer.needs_frame(&self.config)
             && let Some((input, now)) = read()
-            && renderer.update(&self.config, Some(&input), now)
+            && renderer.update_active(&self.config, &input, now)
             && phase == LedFramePhase::Draw
             && active_strip.render(renderer)
         {

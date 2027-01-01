@@ -270,7 +270,7 @@ impl FloatOutBoyLedRenderer {
     }
 
     /// Advance and compose the status, front, and rear frames in Refloat's transition order.
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[cfg(test)]
     pub(crate) fn update(
         &mut self,
         config: &FloatOutBoyLedsConfig,
@@ -280,9 +280,22 @@ impl FloatOutBoyLedRenderer {
         let Some(input) = input else {
             return false;
         };
-        if input.run_state == crate::FloatOutBoyRunState::Startup
-            || (!config.on && self.on_off_fade.is_zero())
-        {
+        if !self.needs_frame(config) {
+            self.run_state = input.run_state;
+            return false;
+        }
+        self.update_active(config, input, now)
+    }
+
+    /// Advance a renderer whose caller has already established it needs a frame.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(crate) fn update_active(
+        &mut self,
+        config: &FloatOutBoyLedsConfig,
+        input: &FloatOutBoyLedUpdate,
+        now: VescSeconds,
+    ) -> bool {
+        if input.run_state == crate::FloatOutBoyRunState::Startup {
             self.run_state = input.run_state;
             return false;
         }
