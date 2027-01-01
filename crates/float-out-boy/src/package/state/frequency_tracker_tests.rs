@@ -72,7 +72,7 @@ fn imu_frequency_change_updates_balance_filter_accel_smoothing_and_recorder() {
             .update(crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD);
     }
     for ticks in [5_001, 10_002, 15_003] {
-        state.check_frequency_tracking(true, SystemInstant::from_ticks(ticks));
+        state.request_imu_frequency_check(true, SystemInstant::from_ticks(ticks));
         // Main only requests a check. The next IMU sample supplies the new rate.
         assert_eq!(state.test_imu.balance_filter_accel_smoothing, initial);
         assert_eq!(state.take_changed_imu_filter_frequency(), None);
@@ -116,4 +116,55 @@ fn latency_tracker_measures_excess_delivery_delay_and_resets_after_imu_restart()
     tracker.update(true, vescpkg_rs::HighResInstant::from_ticks(2_000_000), dt);
     tracker.update(true, vescpkg_rs::HighResInstant::from_ticks(2_014_000), dt);
     assert!(tracker.excess_ms().abs() < 1.0e-5);
+}
+
+#[test]
+fn imu_checks_follow_main_checks_by_eight_ticks() {
+    use crate::package::test_support::FloatOutBoyPackageTestExt;
+    use crate::package::threads::main_worker::FloatOutBoyMainWorker;
+    use vescpkg_rs::test_support::FirmwareTest;
+
+    let fw = FirmwareTest::new();
+    let package = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = package.worker::<FloatOutBoyMainWorker>().unwrap();
+    let mut checks = Vec::new();
+    let mut requests = Vec::new();
+    let mut previous = package.with_state(|state| state.imu_events.imu_check_epoch);
+    for tick in 0..41 {
+        // Keep normal high-resolution sample periods, but advance the system
+        // clock past the settling interval so every check records a reading.
+        fw.advance_us(2_000);
+        fw.set_clock_ticks((tick + 1) * 5_001);
+        let mut unchecked = package.with_state(|state| state.main_frequency_tracker);
+        assert!(main.step().is_some());
+        let tracker = package.with_state(|state| state.main_frequency_tracker);
+        unchecked.update(tracker.elapsed());
+        if tracker != unchecked {
+            checks.push(tick);
+        }
+        let events = package.shared().main_to_imu_events.try_read().unwrap();
+        if events.imu_check_epoch != previous {
+            requests.push(tick);
+            assert_eq!(events.imu_check_now, fw.firmware().clock().now());
+            previous = events.imu_check_epoch;
+        }
+    }
+    assert_eq!(checks, [0, 16, 32]);
+    assert_eq!(requests, [8, 24, 40]);
+}
+
+#[test]
+fn delayed_imu_uses_the_latest_request_time_and_ride_state() {
+    let mut state = FloatOutBoyPackageState::default();
+    let mut imu = crate::package::imu_callback::ImuCore::new();
+    let mut expected = imu.imu_frequency;
+    let latest = SystemInstant::from_ticks(10_002);
+
+    // Two requests pass before the next callback. The board has since stopped.
+    state.request_imu_frequency_check(false, SystemInstant::from_ticks(5_001));
+    state.request_imu_frequency_check(true, latest);
+    state.set_run_state_for_test(crate::protocol::FloatOutBoyRunState::Ready);
+    imu.apply_control(&state.main_to_imu_control());
+    expected.check(true, latest, TRACKING_POLICY);
+    assert_eq!(imu.imu_frequency, expected);
 }

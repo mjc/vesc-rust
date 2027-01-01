@@ -452,8 +452,8 @@ fn main_frequency_drift_reconfigures_filters_through_frequency_tracking() {
     state_250hz
         .main_frequency_tracker
         .recalibrate(SampleRate::from_hertz(250.0), SystemInstant::from_ticks(0));
-    state_250hz.check_frequency_tracking(false, SystemInstant::from_ticks(10_001));
-    state_250hz.check_frequency_tracking(false, SystemInstant::from_ticks(20_002));
+    state_250hz.check_main_frequency(false, SystemInstant::from_ticks(10_001));
+    state_250hz.check_main_frequency(false, SystemInstant::from_ticks(20_002));
     state_250hz.refresh_motor_runtime_state_elapsed(&telemetry, VescSeconds::from_seconds(0.004));
 
     assert!(

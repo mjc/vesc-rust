@@ -1186,19 +1186,22 @@ impl FloatOutBoyPackageState {
         );
     }
 
-    pub(crate) fn check_frequency_tracking(&mut self, running: bool, now: SystemInstant) {
+    pub(in crate::package) fn check_main_frequency(&mut self, running: bool, now: SystemInstant) {
         if let Some(frequency) =
             self.main_frequency_tracker
                 .check(running, now, frequency_tracker::TRACKING_POLICY)
         {
             self.reconfigure_main_loop_filters(frequency);
         }
+    }
+
+    pub(in crate::package) fn request_imu_frequency_check(
+        &mut self,
+        running: bool,
+        now: SystemInstant,
+    ) {
         self.update_imu_events(|events| {
-            events.imu_check_state = if running {
-                super::imu_callback::ImuCheckState::Running
-            } else {
-                super::imu_callback::ImuCheckState::Stopped
-            };
+            events.imu_check_running = running;
             events.imu_check_now = now;
             events.imu_check_epoch = events.imu_check_epoch.wrapping_add(1);
         });

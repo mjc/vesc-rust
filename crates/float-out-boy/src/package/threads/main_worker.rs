@@ -19,6 +19,7 @@ const BACKUP_DISTANCE_METERS: u64 = 200;
 const BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_secs(5);
 const MAIN_FREQ_CHECK_DIVIDER: u8 = 16;
+const FREQUENCY_CHECK_SPACING: u8 = MAIN_FREQ_CHECK_DIVIDER / 2;
 
 impl BeeperOutput {
     fn apply(self, gpio: vescpkg_rs::Gpio, pin: &mut Option<vescpkg_rs::OwnedDigitalOutputPin>) {
@@ -279,12 +280,8 @@ impl FloatOutBoyMainWorker {
                 firmware.clock().high_res_now()
             }),
         };
-        let check_freq = self.freq_check_counter == 0;
-        self.freq_check_counter = self
-            .freq_check_counter
-            .wrapping_add(1)
-            .wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
-
+        let phase = self.freq_check_counter;
+        self.freq_check_counter = phase.wrapping_add(1).wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
         let clock = firmware.clock();
         let effects = shared.main_state.with_mut(&mut self.main_state, |state| {
             // Pair queued IMU frames with the previous tick before ingesting new inputs.
@@ -318,9 +315,14 @@ impl FloatOutBoyMainWorker {
                     &mut self.backup_failed_at,
                 );
             }
-            if check_freq {
-                // The IMU returns its rate in a later telemetry frame.
-                state.check_frequency_tracking(state.is_running(), now);
+            // Stagger the two tracker checks without changing their cadence.
+            if phase.is_multiple_of(FREQUENCY_CHECK_SPACING) {
+                let running = state.is_running();
+                if phase == 0 {
+                    state.check_main_frequency(running, now);
+                } else {
+                    state.request_imu_frequency_check(running, now);
+                }
             }
             let level = state.beeper.take_level().or(outputs.alert_level);
             let beeper = state.beeper_output(self.beeper_pin.is_some(), level);

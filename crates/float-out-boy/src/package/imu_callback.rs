@@ -142,13 +142,6 @@ pub(in crate::package) enum ImuRateUpdate {
     Recalibrate,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
-pub(in crate::package) enum ImuCheckState {
-    Running,
-    #[default]
-    Stopped,
-}
-
 /// Fast per-tick control snapshot published from Main to IMU.
 #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct MainToImuFast {
@@ -258,7 +251,7 @@ pub(in crate::package) struct MainToImuEventsPayload {
     pub(in crate::package) configured_imu_rate: SampleRate,
     pub(in crate::package) imu_rate_now: SystemInstant,
     pub(in crate::package) imu_check_epoch: u32,
-    pub(in crate::package) imu_check_state: ImuCheckState,
+    pub(in crate::package) imu_check_running: bool,
     pub(in crate::package) imu_check_now: SystemInstant,
 }
 
@@ -273,7 +266,7 @@ impl Default for MainToImuEventsPayload {
             configured_imu_rate: SampleRate::from_hertz(0.0),
             imu_rate_now: SystemInstant::from_ticks(0),
             imu_check_epoch: 0,
-            imu_check_state: ImuCheckState::Stopped,
+            imu_check_running: false,
             imu_check_now: SystemInstant::from_ticks(0),
         }
     }
@@ -293,7 +286,7 @@ impl MainToImuEventsPayload {
             imu_rate_update: ImuRateUpdate::Recalibrate,
             configured_imu_rate: SampleRate::from_hertz(0.0),
             imu_rate_now: SystemInstant::from_ticks(0),
-            imu_check_state: ImuCheckState::Stopped,
+            imu_check_running: false,
             imu_check_now: SystemInstant::from_ticks(0),
         })
     }
@@ -410,7 +403,7 @@ impl ImuCore {
         if events.imu_check_epoch != self.last_imu_check_epoch {
             self.last_imu_check_epoch = events.imu_check_epoch;
             if let Some(frequency) = self.imu_frequency.check(
-                events.imu_check_state == ImuCheckState::Running,
+                events.imu_check_running,
                 events.imu_check_now,
                 TRACKING_POLICY,
             ) {
