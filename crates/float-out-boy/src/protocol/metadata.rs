@@ -32,8 +32,25 @@ const FLOAT_OUT_BOY_GIT_HASH: u32 =
 
 /// Whether the request selects the known version-2 or fallback metadata reply.
 /// Version 1 is the only request that uses the legacy five-byte response.
-pub(crate) const fn info_request_uses_v2_response(request_payload: &[u8]) -> bool {
-    !matches!(request_payload, [] | [1, ..])
+#[derive(Clone, Copy)]
+pub(crate) enum InfoRequest {
+    Legacy,
+    V2 { flags: u8 },
+}
+
+impl InfoRequest {
+    pub(crate) fn parse(payload: &[u8]) -> Self {
+        match payload {
+            [] | [1, ..] => Self::Legacy,
+            [2, flags, ..] => Self::V2 { flags: *flags },
+            _ => Self::V2 { flags: 0 },
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn info_request_uses_v2_response(request_payload: &[u8]) -> bool {
+    matches!(InfoRequest::parse(request_payload), InfoRequest::V2 { .. })
 }
 
 const fn build_realtime_data_ids_response() -> [u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN] {
@@ -62,8 +79,27 @@ vescpkg_rs::firmware_section_static!(
 /// # Errors
 ///
 /// Returns [`CursorError`] when `out` cannot hold the encoded response.
+#[cfg(test)]
 pub fn encode_float_out_boy_info_response_into(
     request_payload: &[u8],
+    hardware_led_mode: u8,
+    internal_leds_capable: bool,
+    data_recorder_capable: bool,
+    gnss_capable: bool,
+    out: &mut [u8],
+) -> Result<usize, CursorError> {
+    encode_info_response(
+        InfoRequest::parse(request_payload),
+        hardware_led_mode,
+        internal_leds_capable,
+        data_recorder_capable,
+        gnss_capable,
+        out,
+    )
+}
+
+pub(crate) fn encode_info_response(
+    request: InfoRequest,
     hardware_led_mode: u8,
     internal_leds_capable: bool,
     data_recorder_capable: bool,
@@ -73,28 +109,27 @@ pub fn encode_float_out_boy_info_response_into(
     let hardware_led_mode =
         FloatOutBoyLedMode::try_from(hardware_led_mode).unwrap_or(FloatOutBoyLedMode::Off);
     let mut writer = BeWriter::new(out);
-    if !info_request_uses_v2_response(request_payload) {
-        let legacy_led_type = if hardware_led_mode.id() & 0x2 == 0 {
-            hardware_led_mode.id()
-        } else {
-            3
-        };
-        writer.write_bytes(&[
-            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::Info.id(),
-            FLOAT_OUT_BOY_MAJOR_VERSION * 10 + FLOAT_OUT_BOY_MINOR_VERSION,
-            FLOAT_OUT_BOY_BUILD_NUMBER,
-            legacy_led_type,
-        ])?;
-        return Ok(writer.written());
-    }
+    let flags = match request {
+        InfoRequest::Legacy => {
+            let legacy_led_type = if hardware_led_mode.id() & 0x2 == 0 {
+                hardware_led_mode.id()
+            } else {
+                3
+            };
+            writer.write_bytes(&[
+                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+                FloatOutBoyAppDataCommand::Info.id(),
+                FLOAT_OUT_BOY_MAJOR_VERSION * 10 + FLOAT_OUT_BOY_MINOR_VERSION,
+                FLOAT_OUT_BOY_BUILD_NUMBER,
+                legacy_led_type,
+            ])?;
+            return Ok(writer.written());
+        }
+        InfoRequest::V2 { flags } => flags,
+    };
 
     // Unknown versions use the highest known response with flags cleared,
     // matching upstream's `default` arm.
-    let flags = match request_payload {
-        [2, flags, ..] => *flags,
-        _ => 0,
-    };
     // Upstream derives capabilities from data-recorder, LED config, and GNSS at
     // `third_party/float-out-boy/src/main.c:2462-2478`. Bit 0 is the LED
     // surface, bit 1 is the external LCM surface, and bit 2 is GNSS availability.

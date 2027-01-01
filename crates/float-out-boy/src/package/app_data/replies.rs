@@ -6,11 +6,11 @@ use crate::package::{
 };
 use crate::protocol::{
     FloatOutBoyAllDataLiveValues, FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues,
-    FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
+    FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail, InfoRequest,
     encode_float_out_boy_all_data_fault_response,
-    encode_float_out_boy_get_realtime_data_response_into, encode_float_out_boy_info_response_into,
+    encode_float_out_boy_get_realtime_data_response_into,
     encode_float_out_boy_realtime_data_response_ref_into,
-    encode_float_out_boy_realtime_selected_response_ref_into,
+    encode_float_out_boy_realtime_selected_response_ref_into, encode_info_response,
     write_float_out_boy_realtime_data_ids_response,
 };
 use core::mem::MaybeUninit;
@@ -189,7 +189,8 @@ pub(in crate::package) fn info(
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
-    let (recorder, gnss) = if crate::protocol::info_request_uses_v2_response(payload) {
+    let request = InfoRequest::parse(payload);
+    let (recorder, gnss) = if matches!(request, InfoRequest::V2 { .. }) {
         (
             shared.recorder_status.load() != RecorderStatus::UNAVAILABLE,
             fw.gnss()
@@ -203,7 +204,7 @@ pub(in crate::package) fn info(
     let (mode, internal) = (flags.hardware_led_mode_id(), flags.internal_leds_capable());
     reply
         .write_with_scratch(|buf| {
-            encode_float_out_boy_info_response_into(payload, mode, internal, recorder, gnss, buf)
+            encode_info_response(request, mode, internal, recorder, gnss, buf)
                 .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .is_ok()

@@ -7,7 +7,7 @@
 mod all_data;
 mod footpad;
 mod metadata;
-pub(crate) use self::metadata::info_request_uses_v2_response;
+pub(crate) use self::metadata::{InfoRequest, encode_info_response};
 mod realtime;
 mod realtime_encoder;
 mod ride_state;
@@ -29,12 +29,11 @@ pub(crate) fn parse_all_data_mode(payload: &[u8]) -> Option<u8> {
 pub use self::footpad::{
     FloatOutBoyFootpadAdcMapping, FloatOutBoyFootpadSample, FloatOutBoyFootpadState,
 };
+pub use self::metadata::write_float_out_boy_realtime_data_ids_response;
 #[cfg(test)]
 pub use self::metadata::{
     FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN, FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN,
-};
-pub use self::metadata::{
-    encode_float_out_boy_info_response_into, write_float_out_boy_realtime_data_ids_response,
+    encode_float_out_boy_info_response_into,
 };
 pub use vesc_protocol::buffer::{
     saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, saturating_trunc_f32_to_u32,
