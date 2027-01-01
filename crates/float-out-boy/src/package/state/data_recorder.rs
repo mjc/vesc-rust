@@ -5,10 +5,7 @@ use crate::protocol::{
     FloatOutBoyWheelSlipState, counted_item_ids_len, write_counted_item_ids,
 };
 use vescpkg_rs::data_recorder::{DataRecorderRequest, RequestError};
-use vescpkg_rs::{
-    Angle, DataRecorder, DataRecorderProtocol, LockToken, MotorCurrent, RecordingWindow,
-    SampleRate, VescSeconds,
-};
+use vescpkg_rs::{DataRecorder, DataRecorderProtocol, LockToken, RecordingWindow, SampleRate};
 
 /// Zero-sized capability tag for the IMU -> Recorder SPSC producer.
 pub(in crate::package) struct RecorderProdTag;
@@ -18,40 +15,40 @@ pub(in crate::package) struct RecorderConsTag;
 
 /// One compact IMU sample frame queued lock-free for the data recorder consumer.
 ///
-/// Stores only the timestamp and IMU-produced fields actually encoded by
-/// `FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS` (28 bytes/frame -> 448 bytes for 16 slots).
+/// Stores the timestamp and six IMU-produced wire float16 values
+/// (16 bytes/frame -> 256 bytes for 16 slots).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(in crate::package) struct RecorderSampleFrame {
     pub(in crate::package) timestamp: vescpkg_rs::SystemInstant,
-    pub(in crate::package) balance_current: MotorCurrent,
-    pub(in crate::package) balance_pitch: Angle,
-    pub(in crate::package) pitch: Angle,
-    pub(in crate::package) imu_elapsed: VescSeconds,
-    pub(in crate::package) imu_frequency: SampleRate,
-    pub(in crate::package) latency_excess_ms: f32,
+    pub(in crate::package) imu_values: [u16; 6],
 }
 
 impl RecorderSampleFrame {
     #[inline]
-    pub(in crate::package) const fn from_imu(
+    pub(in crate::package) fn from_imu(
         timestamp: vescpkg_rs::SystemInstant,
         imu: &super::super::imu_callback::ImuToMainTelemetry,
     ) -> Self {
         Self {
             timestamp,
-            balance_current: imu.balance_current,
-            balance_pitch: imu.balance_pitch,
-            pitch: imu.pitch,
-            imu_elapsed: imu.imu_elapsed,
-            imu_frequency: imu.imu_frequency,
-            latency_excess_ms: imu.latency_excess_ms,
+            imu_values: [
+                imu.imu_elapsed.as_seconds() * 1000.0,
+                imu.imu_frequency.as_hertz(),
+                imu.latency_excess_ms,
+                imu.pitch.as_degrees(),
+                imu.balance_pitch.as_degrees(),
+                imu.balance_current.current().as_amps(),
+            ]
+            .map(vesc_protocol::buffer::float16_auto_bits),
         }
     }
 }
 
-const RECORDED_VALUE_COUNT: usize = FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS.len();
+const _: () = assert!(core::mem::size_of::<RecorderSampleFrame>() == 16);
+
+pub(super) const RECORDED_VALUE_COUNT: usize = FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS.len();
 const _: () = assert!(RECORDED_VALUE_COUNT == 14);
-const SAMPLE_SIZE: usize = 4 + 1 + 2 * RECORDED_VALUE_COUNT;
+pub(super) const SAMPLE_SIZE: usize = 4 + 1 + 2 * RECORDED_VALUE_COUNT;
 const HEADER_RESPONSE_LEN: usize = 6 + counted_item_ids_len(&FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS);
 #[cfg(test)]
 pub(in crate::package) const DATA_RESPONSE_HEADER_LEN: usize = 6;
@@ -182,40 +179,46 @@ impl super::FloatOutBoyPackageState {
     }
 }
 
-pub(super) fn encode_sample(
-    ride_data: &super::RideData,
-    atr_transition_boost: f32,
-    frame: &RecorderSampleFrame,
-    sample: &mut [u8; SAMPLE_SIZE],
-) {
-    let ride_state = ride_data.ride_state();
-    let setpoints = ride_data.setpoints();
-    let flags = ride_state.setpoint_adjustment().id() << 4
-        | ride_data.footpad().state().id() << 2
-        | u8::from(ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected) << 1
-        | u8::from(ride_state.run_state() == FloatOutBoyRunState::Running);
-    let values: [f32; RECORDED_VALUE_COUNT] = [
-        frame.imu_elapsed.as_seconds() * 1000.0,
-        frame.imu_frequency.as_hertz(),
-        frame.latency_excess_ms,
-        ride_data
-            .electrical_speed()
-            .rpm()
-            .as_revolutions_per_minute(),
-        ride_data.directional_motor_current().current().as_amps(),
-        ride_data.duty_cycle().ratio().as_ratio(),
-        ride_data.motor_battery_voltage().voltage().as_volts(),
-        frame.pitch.as_degrees(),
-        frame.balance_pitch.as_degrees(),
-        setpoints.board().as_degrees(),
-        setpoints.atr().as_degrees(),
-        setpoints.torque_tilt().as_degrees(),
-        frame.balance_current.current().as_amps(),
-        atr_transition_boost,
-    ];
-    sample[4] = flags;
-    for (target, &value) in sample[5..].as_chunks_mut::<2>().0.iter_mut().zip(&values) {
-        *target = vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes();
+/// Main's contribution is identical for every frame drained together.
+pub(super) struct RecorderBatch {
+    flags: u8,
+    values: [u16; 8],
+}
+
+impl RecorderBatch {
+    pub(super) fn new(ride: &super::RideData, atr_transition_boost: f32) -> Self {
+        let state = ride.ride_state();
+        let setpoints = ride.setpoints();
+        Self {
+            flags: state.setpoint_adjustment().id() << 4
+                | ride.footpad().state().id() << 2
+                | u8::from(state.wheelslip() == FloatOutBoyWheelSlipState::Detected) << 1
+                | u8::from(state.run_state() == FloatOutBoyRunState::Running),
+            values: [
+                ride.electrical_speed().rpm().as_revolutions_per_minute(),
+                ride.directional_motor_current().current().as_amps(),
+                ride.duty_cycle().ratio().as_ratio(),
+                ride.motor_battery_voltage().voltage().as_volts(),
+                setpoints.board().as_degrees(),
+                setpoints.atr().as_degrees(),
+                setpoints.torque_tilt().as_degrees(),
+                atr_transition_boost,
+            ]
+            .map(vesc_protocol::buffer::float16_auto_bits),
+        }
+    }
+
+    pub(super) fn encode(&self, frame: &RecorderSampleFrame, sample: &mut [u8; SAMPLE_SIZE]) {
+        let [dt, hz, latency, pitch, balance, amps] = frame.imu_values;
+        let [erpm, current, duty, voltage, board, atr, tilt, boost] = self.values;
+        let fields: [u16; RECORDED_VALUE_COUNT] = [
+            dt, hz, latency, erpm, current, duty, voltage, pitch, balance, board, atr, tilt, amps,
+            boost,
+        ];
+        sample[4] = self.flags;
+        for (target, value) in sample[5..].as_chunks_mut::<2>().0.iter_mut().zip(fields) {
+            *target = value.to_be_bytes();
+        }
     }
 }
 
@@ -258,11 +261,12 @@ impl FloatOutBoyShared {
         ride_data: &super::RideData,
         atr_transition_boost: f32,
     ) {
+        let batch = RecorderBatch::new(ride_data, atr_transition_boost);
         let frames = (0..self.recorder_queue.capacity())
             .map_while(|_| self.recorder_queue.pop(&mut domain.rx));
         for frame in frames {
             let _ = domain.recorder.sample_with(frame.timestamp, |sample| {
-                encode_sample(ride_data, atr_transition_boost, &frame, sample);
+                batch.encode(&frame, sample);
             });
         }
     }

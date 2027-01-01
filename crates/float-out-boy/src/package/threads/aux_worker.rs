@@ -1,6 +1,6 @@
-//! Aux drives LED hardware and refreshes motor settings and IMU rates.
+//! Aux drives LED hardware and refreshes motor settings.
 
-use super::{AuxEvent, AuxLedState};
+use super::AuxLedState;
 use crate::config::decode_led_update_into;
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
@@ -12,7 +12,7 @@ use crate::package::state::{InternalLedStepOutcome, LedFramePhase};
 use crate::protocol::FloatOutBoyRunState;
 use core::time::Duration;
 use vescpkg_rs::FirmwareThreads;
-use vescpkg_rs::{Firmware, FirmwareEffects, SampleRate, SystemInstant, ThreadPriority};
+use vescpkg_rs::{Firmware, FirmwareEffects, SystemInstant, ThreadPriority};
 
 // C map: `LEDS_REFRESH_RATE` is `30` at `third_party/float-out-boy/src/leds.h:26`;
 // `aux_thd` sleeps `1e6 / LEDS_REFRESH_RATE` at `third_party/float-out-boy/src/main.c:1155`.
@@ -131,17 +131,9 @@ pub(crate) struct FloatOutBoyAuxWorker {
     last_confirm_seq: u32,
     last_operational: Option<bool>,
     pending_led: Option<InternalLedStepOutcome>,
-    last_imu_sample_rate: SampleRate,
 }
 
 impl FloatOutBoyAuxWorker {
-    fn push_event(&mut self, shared: &FloatOutBoyShared, event: AuxEvent) -> bool {
-        shared
-            .aux_events
-            .push(&mut self.seed.aux_event_tx, event)
-            .is_ok()
-    }
-
     // Keep the result until Main accepts it. Repeating the driver action
     // would open hardware twice or lose the failed-close confirmation.
     fn publish_led_result(
@@ -149,7 +141,11 @@ impl FloatOutBoyAuxWorker {
         shared: &FloatOutBoyShared,
         outcome: InternalLedStepOutcome,
     ) -> LedPublication {
-        if !self.push_event(shared, AuxEvent::LedHardware(outcome)) {
+        if shared
+            .aux_events
+            .push(&mut self.seed.aux_event_tx, outcome)
+            .is_err()
+        {
             self.pending_led = Some(outcome);
             return LedPublication::Backpressured;
         }
@@ -176,12 +172,7 @@ impl FloatOutBoyAuxWorker {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn run_led_step(
-        &mut self,
-        shared: &FloatOutBoyShared,
-        firmware: Firmware,
-        system_time_ticks: SystemInstant,
-    ) {
+    fn run_led_step(&mut self, shared: &FloatOutBoyShared, firmware: Firmware) {
         #[cfg(not(feature = "alloc"))]
         let dma_buffer = Some(&shared.led_dma);
         #[cfg(feature = "alloc")]
@@ -191,19 +182,6 @@ impl FloatOutBoyAuxWorker {
         {
             return;
         }
-        let imu_sample_rate = firmware.settings().imu_sample_rate();
-        if imu_sample_rate != self.last_imu_sample_rate
-            && self.push_event(
-                shared,
-                AuxEvent::ImuRate {
-                    rate: imu_sample_rate,
-                    at: system_time_ticks,
-                },
-            )
-        {
-            self.last_imu_sample_rate = imu_sample_rate;
-        }
-
         let _ = shared.main_to_aux.read_with(|mail| {
             let action = self.select_led_action(mail);
             let confirmation = (mail.confirmation_seq != self.last_confirm_seq)
@@ -301,7 +279,6 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
             last_confirm_seq: 0,
             last_operational: None,
             pending_led: None,
-            last_imu_sample_rate: SampleRate::from_hertz(0.0),
         })
     }
 
@@ -313,7 +290,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
         _io: &mut FirmwareEffects,
     ) -> Option<Duration> {
         let system_time_ticks = fw.clock().now();
-        self.run_led_step(shared, *fw, system_time_ticks);
+        self.run_led_step(shared, *fw);
         self.housekeeping(shared, *fw, system_time_ticks);
         if fw.threads().should_terminate() {
             let _ = shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {

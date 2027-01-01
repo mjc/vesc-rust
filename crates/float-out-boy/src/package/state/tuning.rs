@@ -494,6 +494,8 @@ impl NormalConfigTarget<'_> {
             TuneCommand::Other(tune) => {
                 let state = self.into_state();
                 edit_other_tune(&mut state.config, tune);
+                // OtherTune also writes brake current and parking mode.
+                state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
                 state.active_config_dirty = true;
                 state.beeper.set_enabled(state.config.beeper_enabled());
                 state

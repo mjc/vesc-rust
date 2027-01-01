@@ -271,19 +271,19 @@ impl FloatOutBoyMainWorker {
             elapsed,
         };
 
-        // Physical inputs are sampled before taking `main_state`. `refresh_controller_input`
-        // drops a sample whose source no longer matches the committed config.
-        let source = shared.runtime_flags().controller_input_source();
-        let input = match source {
-            ControllerInputSource::Disabled => ControllerInputSnapshot::DISABLED,
-            source => ControllerInputSnapshot::sample(source, firmware.inputs(), || {
-                firmware.clock().high_res_now()
-            }),
-        };
         let phase = self.freq_check_counter;
         self.freq_check_counter = phase.wrapping_add(1).wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
         let clock = firmware.clock();
         let effects = shared.main_state.with_mut(&mut self.main_state, |state| {
+            // Sample the owned configuration before draining edits. Commit still
+            // rejects a stale sample or a source changed during the drain.
+            let source = state.controller_input_source();
+            let input = match source {
+                ControllerInputSource::Disabled => ControllerInputSnapshot::DISABLED,
+                source => ControllerInputSnapshot::sample(source, firmware.inputs(), || {
+                    firmware.clock().high_res_now()
+                }),
+            };
             // Pair queued IMU frames with the previous tick before ingesting new inputs.
             shared.try_drain_recorder_queue(state, io);
             let drain_now = clock.now();
@@ -297,6 +297,10 @@ impl FloatOutBoyMainWorker {
                 drain_now,
                 should_terminate,
             );
+            // Poll on the first tick, then every 32 ms, independent of LED retries.
+            if phase == 0 {
+                state.recalibrate_imu_frequency(firmware.settings().imu_sample_rate(), drain_now);
+            }
             shared.with_imu_sample(|sample| state.ingest_imu_telemetry(sample));
             // Read time after ingesting IMU telemetry so a sample committed
             // during sampling or drain cannot appear to be in the future.

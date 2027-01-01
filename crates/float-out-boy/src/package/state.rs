@@ -499,8 +499,6 @@ macro_rules! runtime_flag_bits {
 }
 
 impl RuntimeFlagsSnapshot {
-    const CONTROLLER_SOURCE_SHIFT: u32 = 0;
-    const CONTROLLER_SOURCE_MASK: u32 = 0b11;
     const MODE_SHIFT: u32 = 11;
     const MODE_MASK: u32 = 0b11;
 
@@ -527,7 +525,6 @@ impl RuntimeFlagsSnapshot {
     runtime_flag_bits! {
         flags {
             pub(in crate::package) internal_leds_capable / with_internal_leds_capable => 6,
-            pub(in crate::package) external_leds_enabled / with_external_leds_enabled => 7,
             pub(in crate::package) is_running / with_running => 8,
             pub(crate) startup_configured / with_startup_configured => 9,
             pub(crate) bms_enabled / with_bms_enabled => 10,
@@ -541,29 +538,8 @@ impl RuntimeFlagsSnapshot {
     }
 
     #[inline]
-    pub(in crate::package) const fn with_controller_input_source(
-        self,
-        source: ControllerInputSource,
-    ) -> Self {
-        let bits = match source {
-            ControllerInputSource::Disabled => 0_u32,
-            ControllerInputSource::Remote => 1_u32,
-            ControllerInputSource::Ppm => 2_u32,
-        };
-        self.with_field(
-            Self::CONTROLLER_SOURCE_SHIFT,
-            Self::CONTROLLER_SOURCE_MASK,
-            bits,
-        )
-    }
-
-    #[inline]
-    pub(in crate::package) const fn controller_input_source(self) -> ControllerInputSource {
-        match (self.0 >> Self::CONTROLLER_SOURCE_SHIFT) & Self::CONTROLLER_SOURCE_MASK {
-            1 => ControllerInputSource::Remote,
-            2 => ControllerInputSource::Ppm,
-            _ => ControllerInputSource::Disabled,
-        }
+    pub(in crate::package) const fn external_leds_enabled(self) -> bool {
+        self.hardware_led_mode_id() & crate::leds::FloatOutBoyLedMode::External.id() != 0
     }
 
     #[inline]
@@ -870,23 +846,18 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn main_to_imu_fast(&self) -> super::imu_callback::MainToImuFast {
-        let motor_control = self.config.motor_control();
         let setpoints = self.all_data_payloads.setpoints();
         super::imu_callback::MainToImuFast {
             cfg_ver: self.imu_cfg_ver,
             events_ver: self.imu_events_ver,
-            brake_current: motor_control.brake_current(),
             setpoint_board: setpoints.board(),
             setpoint_brake_tilt: setpoints.brake_tilt(),
             electrical_speed: self.all_data_payloads.electrical_speed(),
             motor_current: self.all_data_payloads.motor_current(),
             vehicle_speed: self.all_data_payloads.vehicle_speed().speed(),
             smoothed_motor_erpm: self.motor_kinematics.motion.smoothed_abs_erpm(),
-            motor_current_limits: self.motor_config.motor_current_limits,
-            motor_torque_constant: self.motor_torque_constant(),
             move_target: self.remote_control.move_target(),
             ride_state: self.all_data_payloads.ride_state(),
-            parking_brake_mode: motor_control.parking_brake_mode(),
             traction_control: self.traction_control,
         }
     }
@@ -895,7 +866,12 @@ impl FloatOutBoyPackageState {
         &self,
     ) -> super::imu_callback::MainToImuConfigPayload {
         let filter = self.config.filter();
+        let motor_control = self.config.motor_control();
         super::imu_callback::MainToImuConfigPayload {
+            brake_current: motor_control.brake_current(),
+            parking_brake_mode: motor_control.parking_brake_mode(),
+            motor_current_limits: self.motor_config.motor_current_limits,
+            motor_torque_constant: self.motor_torque_constant(),
             active_balance_loop_config: self.runtime_balance_loop_config(),
             mahony_kp: filter.mahony_kp(),
             mahony_kp_roll: filter.mahony_kp_roll(),
@@ -926,10 +902,8 @@ impl FloatOutBoyPackageState {
         let led_status = self.led_runtime_status();
         let hardware_led_mode = self.config.hardware_led_mode();
         RuntimeFlagsSnapshot::new()
-            .with_controller_input_source(self.controller_input_source())
             .with_hardware_led_mode_id(hardware_led_mode.id())
             .with_internal_leds_capable(self.internal_leds_capable())
-            .with_external_leds_enabled(hardware_led_mode.uses_external_leds())
             .with_lights_enabled(led_status.enabled)
             .with_headlights_enabled(led_status.headlights_enabled)
             .with_lights_cmd_ack(self.lights_cmd_ack)
@@ -945,24 +919,18 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn ingest_motor_config(&mut self, config: MotorConfigSnapshot) {
+        let limits_changed = self.motor_config.motor_current_limits != config.motor_current_limits;
+        if limits_changed || self.motor_config.motor_torque_constant != config.motor_torque_constant
+        {
+            self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+        }
         if self.config.hardware_led_mode().uses_internal_leds()
-            && (self.motor_config.motor_current_limits != config.motor_current_limits
+            && (limits_changed
                 || self.motor_config.battery_current_limits != config.battery_current_limits)
         {
             self.main_to_aux_publish = AuxPublishState::Pending;
         }
         self.motor_config = config;
-    }
-
-    pub(in crate::package) fn ingest_aux_event(&mut self, event: super::threads::AuxEvent) {
-        match event {
-            super::threads::AuxEvent::ImuRate { rate, at } => {
-                self.recalibrate_imu_frequency(rate, at);
-            }
-            super::threads::AuxEvent::LedHardware(outcome) => {
-                self.finish_internal_led_step(outcome);
-            }
-        }
     }
 
     pub(in crate::package) fn ingest_imu_telemetry(&mut self, sample: PublishedImu<'_>) {
@@ -1255,14 +1223,9 @@ impl FloatOutBoyPackageState {
                 );
             }
         }
-        let was_active = self
-            .alert_tracker
-            .is_alert_active(alerts::IMU_TIMEOUT_ALERT_ID);
-        self.alert_tracker
-            .record_alert(alerts::IMU_TIMEOUT_ALERT_ID, timed_out, now);
-        if timed_out != was_active {
-            self.alerts_dirty = true;
-        }
+        self.alerts_dirty |=
+            self.alert_tracker
+                .record_alert(alerts::IMU_TIMEOUT_ALERT_ID, timed_out, now);
         recorder_trigger
     }
 
@@ -1344,21 +1307,9 @@ impl FloatOutBoyPackageState {
     /// `third_party/float-out-boy/src/main.c:796`, and performs the `STATE_STARTUP` -> `STATE_READY`
     /// gate at `third_party/float-out-boy/src/main.c:833-838`.
     fn update_alert_tracker(&mut self, fault: vescpkg_rs::FirmwareFault, now: SystemInstant) {
-        let prev = (
-            self.alert_tracker.active_alert_mask(),
-            self.alert_tracker.firmware_fault_code(),
-            self.alert_tracker.fatal_error(),
-        );
-        self.alert_tracker
-            .update(fault, now, self.config.persistent_fatal_error());
-        if (
-            self.alert_tracker.active_alert_mask(),
-            self.alert_tracker.firmware_fault_code(),
-            self.alert_tracker.fatal_error(),
-        ) != prev
-        {
-            self.alerts_dirty = true;
-        }
+        self.alerts_dirty |=
+            self.alert_tracker
+                .update(fault, now, self.config.persistent_fatal_error());
     }
 
     pub(super) fn refresh_main_loop_runtime_state_elapsed(
@@ -1380,7 +1331,8 @@ impl FloatOutBoyPackageState {
         self.update_alert_tracker(telemetry.firmware_fault, system_time_ticks);
         let timeout_trigger = self.check_imu_timeout(motor, system_time_ticks);
         footpad_runtime::refresh(self, footpads.0, footpads.1);
-        let imu_snapshot = ImuRuntimeSnapshot::sample(imu);
+        let imu_snapshot =
+            ImuRuntimeSnapshot::sample(imu, self.all_data_payloads.ride_state().run_state());
         let konami_restore = self.refresh_konami_runtime_state(
             imu_snapshot.pitch,
             imu_snapshot.roll,

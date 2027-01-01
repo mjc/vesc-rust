@@ -147,18 +147,14 @@ pub(in crate::package) enum ImuRateUpdate {
 pub(in crate::package) struct MainToImuFast {
     pub(in crate::package) cfg_ver: vescpkg_rs::SeqlockVersion<ImuCfgTag>,
     pub(in crate::package) events_ver: vescpkg_rs::SeqlockVersion<ImuEventsTag>,
-    pub(in crate::package) brake_current: MotorCurrent,
     pub(in crate::package) setpoint_board: Angle,
     pub(in crate::package) setpoint_brake_tilt: Angle,
     pub(in crate::package) electrical_speed: ElectricalSpeed,
     pub(in crate::package) motor_current: MotorCurrent,
     pub(in crate::package) vehicle_speed: Speed,
     pub(in crate::package) smoothed_motor_erpm: Rpm,
-    pub(in crate::package) motor_current_limits: DirectionalCurrentLimits<MotorCurrentLimit>,
-    pub(in crate::package) motor_torque_constant: MotorTorqueConstant,
     pub(in crate::package) move_target: Option<Speed>,
     pub(in crate::package) ride_state: FloatOutBoyRideState,
-    pub(in crate::package) parking_brake_mode: ParkingBrakeMode,
     pub(in crate::package) traction_control: bool,
 }
 
@@ -175,13 +171,9 @@ impl MainToImuFast {
             },
             cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            brake_current: DEFAULT_BRAKE_CURRENT,
             electrical_speed: ElectricalSpeed::default(),
-            motor_current_limits: DirectionalCurrentLimits::default(),
-            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
             move_target: None,
             ride_state: FloatOutBoyRideState::default(),
-            parking_brake_mode: DEFAULT_PARKING_BRAKE_MODE,
         })
     }
 }
@@ -191,18 +183,14 @@ impl Default for MainToImuFast {
         Self {
             cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            brake_current: DEFAULT_BRAKE_CURRENT,
             setpoint_board: Angle::ZERO,
             setpoint_brake_tilt: Angle::ZERO,
             electrical_speed: ElectricalSpeed::default(),
             motor_current: MotorCurrent::ZERO,
             vehicle_speed: Speed::ZERO,
             smoothed_motor_erpm: Rpm::ZERO,
-            motor_current_limits: DirectionalCurrentLimits::default(),
-            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
             move_target: None,
             ride_state: FloatOutBoyRideState::default(),
-            parking_brake_mode: DEFAULT_PARKING_BRAKE_MODE,
             traction_control: false,
         }
     }
@@ -211,6 +199,10 @@ impl Default for MainToImuFast {
 /// Slow balance/filter/flywheel configuration payload compared across Main ticks.
 #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct MainToImuConfigPayload {
+    pub(in crate::package) brake_current: MotorCurrent,
+    pub(in crate::package) parking_brake_mode: ParkingBrakeMode,
+    pub(in crate::package) motor_current_limits: DirectionalCurrentLimits<MotorCurrentLimit>,
+    pub(in crate::package) motor_torque_constant: MotorTorqueConstant,
     pub(in crate::package) active_balance_loop_config: LoopConfig,
     pub(in crate::package) mahony_kp: MahonyPitchGain,
     pub(in crate::package) mahony_kp_roll: MahonyRollGain,
@@ -221,6 +213,10 @@ impl MainToImuConfigPayload {
     fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(MainToImuConfigPayload {
             zeroed {},
+            brake_current: DEFAULT_BRAKE_CURRENT,
+            parking_brake_mode: DEFAULT_PARKING_BRAKE_MODE,
+            motor_current_limits: DirectionalCurrentLimits::default(),
+            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
             active_balance_loop_config: FloatOutBoyConfig::default_balance_loop_config(),
             mahony_kp: DEFAULT_MAHONY_KP,
             mahony_kp_roll: DEFAULT_MAHONY_KP_ROLL,
@@ -232,6 +228,10 @@ impl MainToImuConfigPayload {
 impl Default for MainToImuConfigPayload {
     fn default() -> Self {
         Self {
+            brake_current: DEFAULT_BRAKE_CURRENT,
+            parking_brake_mode: DEFAULT_PARKING_BRAKE_MODE,
+            motor_current_limits: DirectionalCurrentLimits::default(),
+            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
             active_balance_loop_config: FloatOutBoyConfig::default_balance_loop_config(),
             mahony_kp: DEFAULT_MAHONY_KP,
             mahony_kp_roll: DEFAULT_MAHONY_KP_ROLL,
@@ -517,9 +517,9 @@ impl ImuCore {
                         )),
                         motor_erpm: fast.electrical_speed,
                         motor_current: fast.motor_current,
-                        motor_current_limits: fast.motor_current_limits,
+                        motor_current_limits: cfg.motor_current_limits,
                         mode: ride_state.mode(),
-                        motor_torque_constant: fast.motor_torque_constant,
+                        motor_torque_constant: cfg.motor_torque_constant,
                     },
                     elapsed,
                 );
@@ -538,12 +538,12 @@ impl ImuCore {
                     &mut self.move_integral,
                     fast.vehicle_speed,
                     sample.period(),
-                    fast.motor_torque_constant,
+                    cfg.motor_torque_constant,
                 ),
             ),
             (FloatOutBoyRunState::Startup, _) | (FloatOutBoyRunState::Ready, None) => {
                 self.move_integral = MotorTorque::ZERO;
-                MotorCommand::IdleBrake(vescpkg_rs::BrakeCurrent::new(fast.brake_current.current()))
+                MotorCommand::IdleBrake(vescpkg_rs::BrakeCurrent::new(cfg.brake_current.current()))
             }
             (FloatOutBoyRunState::Disabled, _) => {
                 self.move_integral = MotorTorque::ZERO;
@@ -554,7 +554,7 @@ impl ImuCore {
         let _ = self.motor_control.apply_command(
             motor,
             command,
-            fast.parking_brake_mode,
+            cfg.parking_brake_mode,
             fast.smoothed_motor_erpm,
             now,
         );

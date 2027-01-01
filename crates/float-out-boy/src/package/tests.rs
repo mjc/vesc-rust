@@ -458,56 +458,47 @@ fn lcm_runs_lock_free_in_app_data_and_syncs_brightness_via_lcm_sync_word() {
 
 #[test]
 fn runtime_flags_pack_and_unpack_every_field() {
-    use super::state::{ControllerInputSource, RuntimeFlagsSnapshot};
+    use super::state::RuntimeFlagsSnapshot;
     use crate::protocol::FloatOutBoyMode;
 
-    for source in [
-        ControllerInputSource::Disabled,
-        ControllerInputSource::Remote,
-        ControllerInputSource::Ppm,
-    ] {
-        for mode in [0_u8, 1, 5, 15] {
-            for ride_mode in [
-                FloatOutBoyMode::Normal,
-                FloatOutBoyMode::Handtest,
-                FloatOutBoyMode::Flywheel,
-            ] {
-                for ack in [0_u8, 1, 31, 63] {
-                    for bits in 0_u8..128 {
-                        let internal = bits & 1 != 0;
-                        let external = bits & 2 != 0;
-                        let running = bits & 4 != 0;
-                        let configured = bits & 8 != 0;
-                        let bms = bits & 16 != 0;
-                        let enabled = bits & 32 != 0;
-                        let headlights = bits & 64 != 0;
-                        let flags = vescpkg_rs::AtomicPacked::new(RuntimeFlagsSnapshot::new());
-                        let packed = RuntimeFlagsSnapshot::new()
-                            .with_controller_input_source(source)
-                            .with_hardware_led_mode_id(mode)
-                            .with_internal_leds_capable(internal)
-                            .with_external_leds_enabled(external)
-                            .with_lights_enabled(enabled)
-                            .with_headlights_enabled(headlights)
-                            .with_lights_cmd_ack(ack)
-                            .with_running(running)
-                            .with_startup_configured(configured)
-                            .with_bms_enabled(bms)
-                            .with_mode(ride_mode);
-                        flags.store(packed);
-                        let loaded = flags.load();
-                        assert_eq!(loaded.controller_input_source(), source);
-                        assert_eq!(loaded.hardware_led_mode_id(), mode);
-                        assert_eq!(loaded.internal_leds_capable(), internal);
-                        assert_eq!(loaded.external_leds_enabled(), external);
-                        assert_eq!(loaded.lights_enabled(), enabled);
-                        assert_eq!(loaded.headlights_enabled(), headlights);
-                        assert_eq!(loaded.lights_cmd_ack(), ack);
-                        assert_eq!(loaded.is_running(), running);
-                        assert_eq!(loaded.startup_configured(), configured);
-                        assert_eq!(loaded.bms_enabled(), bms);
-                        assert_eq!(loaded.mode(), ride_mode);
-                    }
+    for mode in 0_u8..=3 {
+        for ride_mode in [
+            FloatOutBoyMode::Normal,
+            FloatOutBoyMode::Handtest,
+            FloatOutBoyMode::Flywheel,
+        ] {
+            for ack in [0_u8, 1, 31, 63] {
+                for bits in 0_u8..64 {
+                    let internal = bits & 1 != 0;
+                    let external = mode & 2 != 0;
+                    let running = bits & 2 != 0;
+                    let configured = bits & 4 != 0;
+                    let bms = bits & 8 != 0;
+                    let enabled = bits & 16 != 0;
+                    let headlights = bits & 32 != 0;
+                    let flags = vescpkg_rs::AtomicPacked::new(RuntimeFlagsSnapshot::new());
+                    let packed = RuntimeFlagsSnapshot::new()
+                        .with_hardware_led_mode_id(mode)
+                        .with_internal_leds_capable(internal)
+                        .with_lights_enabled(enabled)
+                        .with_headlights_enabled(headlights)
+                        .with_lights_cmd_ack(ack)
+                        .with_running(running)
+                        .with_startup_configured(configured)
+                        .with_bms_enabled(bms)
+                        .with_mode(ride_mode);
+                    flags.store(packed);
+                    let loaded = flags.load();
+                    assert_eq!(loaded.hardware_led_mode_id(), mode);
+                    assert_eq!(loaded.internal_leds_capable(), internal);
+                    assert_eq!(loaded.external_leds_enabled(), external);
+                    assert_eq!(loaded.lights_enabled(), enabled);
+                    assert_eq!(loaded.headlights_enabled(), headlights);
+                    assert_eq!(loaded.lights_cmd_ack(), ack);
+                    assert_eq!(loaded.is_running(), running);
+                    assert_eq!(loaded.startup_configured(), configured);
+                    assert_eq!(loaded.bms_enabled(), bms);
+                    assert_eq!(loaded.mode(), ride_mode);
                 }
             }
         }

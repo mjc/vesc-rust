@@ -65,7 +65,10 @@ impl RunningPublisher {
     ) {
         shared.publish_snapshots(state, &mut self.0);
         if state.should_publish_main_to_aux() {
-            shared.publish_main_to_aux(state, &mut self.0.tx, Some(now));
+            shared
+                .main_to_aux
+                .write_ref(&mut self.0.tx, &state.prepare_aux_led_state(now));
+            state.main_to_aux_publish = AuxPublishState::Published;
         }
         shared.publish_pending_lcm(state);
     }
@@ -155,8 +158,12 @@ pub struct FloatOutBoyShared {
         threads::AuxEventProdTag,
         MainConsumerTag,
     >,
-    pub(in crate::package) aux_events:
-        vescpkg_rs::SpscQueue<threads::AuxEvent, 8, threads::AuxEventProdTag, MainConsumerTag>,
+    pub(in crate::package) aux_events: vescpkg_rs::SpscQueue<
+        super::InternalLedStepOutcome,
+        8,
+        threads::AuxEventProdTag,
+        MainConsumerTag,
+    >,
     pub(in crate::package) main_to_aux: vescpkg_rs::Seqlock<threads::AuxLedState, MainWriterTag>,
     pub(in crate::package) pending_tune: vescpkg_rs::ConfigMailbox<app_data::PendingTune>,
     pub(in crate::package) main_cmd_queue:
@@ -185,11 +192,8 @@ impl FloatOutBoyShared {
         let (main_to_imu_events, events_tx) = vescpkg_rs::Seqlock::init_in_place_unwritten();
         let (imu_to_main, imu_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (ride_telemetry, _) = vescpkg_rs::Seqlock::init_in_place_unwritten();
-        let (active_config, _) = vescpkg_rs::Seqlock::init_in_place(
-            |words: &mut vescpkg_rs::PackedWords<{ custom_config::CONFIG_SEQLOCK_WORDS }>| {
-                custom_config::pack_default_config_words(words);
-            },
-        );
+        // Thread setup publishes the selected image before any reader can run.
+        let (active_config, _) = vescpkg_rs::Seqlock::init_in_place_unwritten();
         let (alerts_history, _) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (main_to_aux, _) = vescpkg_rs::Seqlock::init_in_place_zeroed();
         let (aux_events, aux_event_tx, main_rx) = vescpkg_rs::SpscQueue::init_in_place();
@@ -287,8 +291,6 @@ impl FloatOutBoyShared {
         state: &mut FloatOutBoyPackageState,
         tx: &mut MainPublishPerms,
     ) {
-        state.active_config_dirty = true;
-        state.alerts_dirty = true;
         self.publish_snapshots(state, tx);
         self.publish_pending_lcm(state);
     }
@@ -299,9 +301,6 @@ impl FloatOutBoyShared {
         tx: MainPublishPerms,
         now: SystemInstant,
     ) -> RunningPublisher {
-        state.active_config_dirty = true;
-        state.alerts_dirty = true;
-        state.main_to_aux_publish = AuxPublishState::Pending;
         let mut publisher = RunningPublisher(tx);
         publisher.publish_tick(self, state, now);
         publisher
@@ -399,15 +398,13 @@ impl FloatOutBoyShared {
         state.alerts_dirty = false;
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
+    #[cfg(test)]
     pub(in crate::package) fn publish_main_to_aux(
         &self,
         state: &mut FloatOutBoyPackageState,
         perm: &mut vescpkg_rs::WriterPerm<MainWriterTag>,
-        system_time_ticks: Option<SystemInstant>,
     ) {
-        let led_state = state.prepare_aux_led_state(system_time_ticks);
-        self.main_to_aux.write_ref(perm, &led_state);
+        self.main_to_aux.write_ref(perm, &state.aux_led_state());
         state.main_to_aux_publish = AuxPublishState::Published;
     }
 

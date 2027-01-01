@@ -5,6 +5,7 @@ use super::{
 use crate::balance::BalanceFilter;
 use crate::config::FloatOutBoyConfigImage;
 use crate::package::FloatOutBoyPackageState;
+use crate::package::motor_control::ParkingBrakeMode;
 use crate::package::test_support::{balance_filter_with_pitch, board, edit_config, run_in_package};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 use vescpkg_rs::test_support::FirmwareTest;
@@ -99,12 +100,11 @@ fn default_imu_control_matches_config_image_defaults() {
     let config = FloatOutBoyConfigImage::default();
     let motor_control = config.motor_control();
     let filter = config.filter();
-    let fast = MainToImuFast::default();
     let cfg = MainToImuConfigPayload::default();
     let balance_filter = BalanceFilter::default();
 
-    assert_eq!(fast.brake_current, motor_control.brake_current());
-    assert_eq!(fast.parking_brake_mode, motor_control.parking_brake_mode());
+    assert_eq!(cfg.brake_current, motor_control.brake_current());
+    assert_eq!(cfg.parking_brake_mode, motor_control.parking_brake_mode());
     assert_eq!(cfg.active_balance_loop_config, config.balance_loop_config());
     assert_eq!(cfg.mahony_kp, filter.mahony_kp());
     assert_eq!(cfg.mahony_kp_roll, filter.mahony_kp_roll());
@@ -314,6 +314,14 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         .main_to_imu_events
         .write_ref_version(&mut tokens.main_seed.tx.events_tx, &next_events_payload);
     let next_cfg_payload = MainToImuConfigPayload {
+        brake_current: MotorCurrent::new(Current::from_amps(34.5)),
+        parking_brake_mode: ParkingBrakeMode::ALWAYS,
+        motor_current_limits: DirectionalCurrentLimits::new(
+            MotorCurrentLimit::new(Current::from_amps(41.0)),
+            MotorCurrentLimit::new(Current::from_amps(42.0)),
+        ),
+        motor_torque_constant:
+            crate::motor_torque::MotorTorqueConstant::try_from_newton_meters_per_amp(0.25).unwrap(),
         mahony_kp: MahonyPitchGain::new(1.75),
         ..MainToImuConfigPayload::default()
     };
@@ -322,7 +330,6 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let stale_events_fast = MainToImuFast {
         cfg_ver: baseline_fast.cfg_ver,
         events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-        brake_current: MotorCurrent::new(Current::from_amps(12.25)),
         ..MainToImuFast::default()
     };
     shared
@@ -336,7 +343,6 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let stale_cfg_fast = MainToImuFast {
         cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
         events_ver: next_events_ver,
-        brake_current: MotorCurrent::new(Current::from_amps(34.5)),
         ..MainToImuFast::default()
     };
     shared
@@ -359,23 +365,18 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let matching_fast = MainToImuFast {
         cfg_ver: next_cfg_ver,
         events_ver: next_events_ver,
-        brake_current: stale_cfg_fast.brake_current,
         ..MainToImuFast::default()
     };
     shared
         .main_to_imu
         .write_ref(&mut tokens.main_seed.tx.tx, &matching_fast);
     assert!(imu.refresh_control(&shared));
-    assert_f32_eq!(
-        imu.core.last_control.fast.brake_current.current().as_amps(),
-        34.5
-    );
+    assert_eq!(imu.core.last_control.cfg, next_cfg_payload);
     assert_eq!(imu.core.last_balance_reset_epoch, 42);
     assert_eq!(
         imu.core.balance_filter.configured_gains().0,
         next_cfg_payload.mahony_kp
     );
-    assert_f32_eq!(imu.core.last_control.cfg.mahony_kp.value(), 1.75);
     assert_eq!(imu.core.last_control.fast.cfg_ver, next_cfg_ver);
     assert_eq!(imu.core.last_control.fast.events_ver, next_events_ver);
     assert_ne!(imu.last_control_seq, baseline_seq);

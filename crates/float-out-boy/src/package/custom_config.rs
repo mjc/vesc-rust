@@ -14,11 +14,6 @@ pub(crate) const CONFIG_SEQLOCK_WORDS: usize = 71;
 
 const _: () = assert!(CONFIG_SEQLOCK_WORDS == FLOAT_OUT_BOY_CONFIG_LEN.div_ceil(4));
 
-/// Fill a default active config buffer with default config bytes.
-pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG_SEQLOCK_WORDS>) {
-    dst.pack_from(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
-}
-
 /// The mailbox can only publish images accepted by the callback validator.
 /// Its zeroed initial payload is never offered as a pending generation.
 pub(super) struct PendingConfigMailbox {

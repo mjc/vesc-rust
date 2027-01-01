@@ -402,14 +402,16 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn prepare_aux_led_state(
         &mut self,
-        system_time_ticks: Option<SystemInstant>,
+        now: SystemInstant,
     ) -> crate::package::threads::AuxLedState {
-        if let Some(timestamp) =
-            system_time_ticks.and_then(|now| self.internal_leds.take_confirmation(now))
-        {
+        if let Some(timestamp) = self.internal_leds.take_confirmation(now) {
             self.main_to_aux_confirm_seq = self.main_to_aux_confirm_seq.wrapping_add(1);
             self.main_to_aux_confirm_ticks = timestamp.as_ticks();
         }
+        self.aux_led_state()
+    }
+
+    pub(super) fn aux_led_state(&mut self) -> crate::package::threads::AuxLedState {
         match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
                 // The active configuration has already passed the wire parser.

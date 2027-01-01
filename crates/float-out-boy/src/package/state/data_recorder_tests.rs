@@ -57,12 +57,8 @@ impl FloatOutBoyShared {
     ) {
         self.data_recorder.with_lock(token, |domain| {
             let _ = domain.recorder.sample_with(timestamp, |sample| {
-                super::data_recorder::encode_sample(
-                    &ride.0,
-                    ride.1.atr_transition_boost,
-                    &frame,
-                    sample,
-                );
+                super::data_recorder::RecorderBatch::new(&ride.0, ride.1.atr_transition_boost)
+                    .encode(&frame, sample);
             });
             self.sync_recorder_flags(&domain.recorder);
         });
@@ -139,6 +135,67 @@ fn sample(shared: &FloatOutBoyShared, timestamp: SystemInstant) {
         (ride, frame)
     });
     shared.sample_data_recorder(timestamp, &ride, frame, &mut lock);
+}
+
+#[test]
+fn compact_recorder_frame_preserves_sample_wire_encoding() {
+    use super::RecorderSampleFrame;
+    use super::data_recorder::{RECORDED_VALUE_COUNT, RecorderBatch, SAMPLE_SIZE};
+
+    let ride = sample_all_data_payloads();
+    let atr_transition_boost = 1.375;
+    let imu_values = [1.0, 620.0, 2.5, -4.25, 3.5, -1.75];
+    let frame = RecorderSampleFrame::from_imu(
+        SystemInstant::from_ticks(0x0102_0304),
+        &crate::package::imu_callback::ImuToMainTelemetry {
+            imu_elapsed: vescpkg_rs::VescSeconds::from_seconds(0.001),
+            imu_frequency: SampleRate::from_hertz(620.0),
+            latency_excess_ms: 2.5,
+            pitch: vescpkg_rs::Angle::from_degrees(-4.25),
+            balance_pitch: vescpkg_rs::Angle::from_degrees(3.5),
+            balance_current: vescpkg_rs::MotorCurrent::from_amps(-1.75),
+            ..Default::default()
+        },
+    );
+    assert_eq!(core::mem::size_of::<RecorderSampleFrame>(), 16);
+
+    let mut actual = [0; SAMPLE_SIZE];
+    RecorderBatch::new(&ride, atr_transition_boost).encode(&frame, &mut actual);
+
+    let setpoints = ride.setpoints();
+    let values: [f32; RECORDED_VALUE_COUNT] = [
+        imu_values[0],
+        imu_values[1],
+        imu_values[2],
+        ride.electrical_speed().rpm().as_revolutions_per_minute(),
+        ride.directional_motor_current().current().as_amps(),
+        ride.duty_cycle().ratio().as_ratio(),
+        ride.motor_battery_voltage().voltage().as_volts(),
+        imu_values[3],
+        imu_values[4],
+        setpoints.board().as_degrees(),
+        setpoints.atr().as_degrees(),
+        setpoints.torque_tilt().as_degrees(),
+        imu_values[5],
+        atr_transition_boost,
+    ];
+    let ride_state = ride.ride_state();
+    let expected_flags = ride_state.setpoint_adjustment().id() << 4
+        | ride.footpad().state().id() << 2
+        | u8::from(ride_state.wheelslip() == crate::protocol::FloatOutBoyWheelSlipState::Detected)
+            << 1
+        | u8::from(ride_state.run_state() == crate::protocol::FloatOutBoyRunState::Running);
+    let mut expected = [0; SAMPLE_SIZE];
+    expected[4] = expected_flags;
+    for (target, value) in expected[5..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(values.map(vesc_protocol::buffer::float16_auto_bits))
+    {
+        target.copy_from_slice(&value.to_be_bytes());
+    }
+    assert_eq!(actual, expected);
 }
 
 #[test]

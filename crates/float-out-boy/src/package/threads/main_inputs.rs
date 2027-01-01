@@ -40,7 +40,7 @@ fn drain_aux_events_queue(
         .consume(main_rx, |config| state.ingest_motor_config(*config));
     let events = (0..shared.aux_events.capacity()).map_while(|_| shared.aux_events.pop(main_rx));
     for event in events {
-        state.ingest_aux_event(event);
+        state.finish_internal_led_step(event);
     }
 }
 

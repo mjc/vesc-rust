@@ -1,8 +1,8 @@
 //! Worker startup, stack budgets, and messages exchanged between Main and Aux.
 
+#[cfg(test)]
 use crate::package::state::InternalLedStepOutcome;
 use crate::package::state::{FloatOutBoyStartTokens, snapshot_motor_config};
-use vescpkg_rs::{SampleRate, SystemInstant};
 
 pub(in crate::package) mod aux_worker;
 mod main_inputs;
@@ -13,13 +13,6 @@ use main_worker::FloatOutBoyMainWorker;
 
 /// Zero-sized capability tag for the `Aux` -> `Main` event queue producer.
 pub(in crate::package) struct AuxEventProdTag;
-
-/// Discrete event pushed from `FloatOutBoyAuxWorker` to `FloatOutBoyMainWorker`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::package) enum AuxEvent {
-    ImuRate { rate: SampleRate, at: SystemInstant },
-    LedHardware(InternalLedStepOutcome),
-}
 
 /// LED commands and current limits published on change. Live currents come from the ride snapshot.
 ///

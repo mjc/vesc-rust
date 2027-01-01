@@ -421,12 +421,14 @@ pub(in crate::package) struct ImuRuntimeSnapshot {
 }
 
 impl ImuRuntimeSnapshot {
-    pub(in crate::package) fn sample(imu: &impl Imu) -> Self {
+    pub(in crate::package) fn sample(imu: &impl Imu, run_state: FloatOutBoyRunState) -> Self {
+        let is_ready = run_state == FloatOutBoyRunState::Startup && imu.is_ready();
+        let attitude = imu.rpy();
         Self {
-            is_ready: imu.is_ready(),
-            pitch: imu.pitch(),
-            roll: imu.roll(),
-            yaw: imu.yaw(),
+            is_ready,
+            pitch: attitude.pitch(),
+            roll: attitude.roll(),
+            yaw: attitude.yaw(),
         }
     }
 }

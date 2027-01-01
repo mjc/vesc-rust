@@ -150,8 +150,10 @@ impl FloatOutBoyShared {
                 let prev_dirty = state.active_config_dirty;
                 let prev_alerts_dirty = state.alerts_dirty;
                 let prev_published = state.main_to_aux_publish;
+                state.active_config_dirty = true;
+                state.alerts_dirty = true;
                 self.publish_initial(state, &mut seed.tx);
-                self.publish_main_to_aux(state, &mut seed.tx.tx, None);
+                self.publish_main_to_aux(state, &mut seed.tx.tx);
                 state.active_config_dirty = prev_dirty;
                 state.alerts_dirty = prev_alerts_dirty;
                 state.main_to_aux_publish = prev_published;
@@ -238,15 +240,18 @@ impl FloatOutBoyPackageState {
         &self,
         timestamp: SystemInstant,
     ) -> RecorderSampleFrame {
-        RecorderSampleFrame {
+        RecorderSampleFrame::from_imu(
             timestamp,
-            balance_current: self.all_data_payloads.balance_current(),
-            balance_pitch: self.all_data_payloads.balance_pitch(),
-            pitch: self.all_data_payloads.pitch(),
-            imu_elapsed: self.test_imu.imu_frequency.elapsed(),
-            imu_frequency: self.test_imu.imu_frequency.frequency(),
-            latency_excess_ms: self.test_imu.latency_tracker.excess_ms(),
-        }
+            &imu_callback::ImuToMainTelemetry {
+                balance_current: self.all_data_payloads.balance_current(),
+                balance_pitch: self.all_data_payloads.balance_pitch(),
+                pitch: self.all_data_payloads.pitch(),
+                imu_elapsed: self.test_imu.imu_frequency.elapsed(),
+                imu_frequency: self.test_imu.imu_frequency.frequency(),
+                latency_excess_ms: self.test_imu.latency_tracker.excess_ms(),
+                ..Default::default()
+            },
+        )
     }
 
     pub(crate) fn bms_sample_for_test(&self) -> BmsSample {
@@ -470,7 +475,7 @@ impl FloatOutBoyPackageState {
         ride_transition::refresh(
             self,
             &snapshot,
-            &ImuRuntimeSnapshot::sample(imu),
+            &ImuRuntimeSnapshot::sample(imu, self.all_data_payloads.ride_state().run_state()),
             system_time_ticks,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         )

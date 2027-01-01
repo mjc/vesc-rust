@@ -78,7 +78,7 @@ impl FloatOutBoyPackageState {
         let prev_replace = self.main_to_aux_replace_seq;
         let prev_effects = self.main_to_aux_effects_seq;
         let prev_confirm = self.main_to_aux_confirm_seq;
-        let mail = self.prepare_aux_led_state(Some(system_time_ticks));
+        let mail = self.prepare_aux_led_state(system_time_ticks);
         let confirmation = (mail.confirmation_seq != prev_confirm)
             .then(|| SystemInstant::from_ticks(mail.confirmation_ticks));
         let command = if mail.replace_seq != prev_replace {

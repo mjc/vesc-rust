@@ -16,11 +16,9 @@ fn firmware_602_zero_imu_rate_uses_refloat_settling_seed() {
 }
 
 #[test]
-fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() {
+fn main_observes_imu_rate_changes_without_aux_or_repeated_resets() {
     use crate::package::test_support::FloatOutBoyPackageTestExt;
-    use crate::package::threads::{
-        aux_worker::FloatOutBoyAuxWorker, main_worker::FloatOutBoyMainWorker,
-    };
+    use crate::package::threads::main_worker::FloatOutBoyMainWorker;
     use vescpkg_rs::FirmwareFloatSetting::ImuSampleRate;
     use vescpkg_rs::test_support::FirmwareTest;
 
@@ -34,8 +32,6 @@ fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() 
     assert_eq!(estimate(), SampleRate::from_hertz(620.0));
 
     firmware.set_raw_float_setting(ImuSampleRate, 250.0);
-    let mut aux = package.worker::<FloatOutBoyAuxWorker>().unwrap();
-    assert!(aux.step().is_some());
     assert!(main.step().is_some());
     assert_eq!(estimate(), SampleRate::from_hertz(250.0));
 
@@ -48,13 +44,19 @@ fn aux_observes_an_imu_rate_change_during_startup_without_resetting_each_tick() 
     let measured = estimate();
     assert_ne!(measured, SampleRate::from_hertz(250.0));
     let rate_epoch = package.with_state(|state| state.imu_events.imu_rate_epoch);
-    assert!(aux.step().is_some());
     assert!(main.step().is_some());
     assert_eq!(
         package.with_state(|state| state.imu_events.imu_rate_epoch),
         rate_epoch
     );
     assert_eq!(estimate(), measured);
+    firmware.set_raw_float_setting(ImuSampleRate, 400.0);
+    for _ in 2..16 {
+        main.step().unwrap();
+    }
+    assert_eq!(estimate(), measured);
+    main.step().unwrap();
+    assert_eq!(estimate(), SampleRate::from_hertz(400.0));
 }
 
 #[test]

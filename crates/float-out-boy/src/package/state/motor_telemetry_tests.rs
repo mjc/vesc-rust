@@ -310,7 +310,10 @@ fn initial_imu_snapshot_uses_legacy_torque_and_tracked_speed() {
         VescSeconds::from_seconds(0.002),
     );
     let fast = state.main_to_imu_fast();
-    assert_eq!(fast.motor_torque_constant, REFLOAT_COMPAT_TORQUE_CONSTANT);
+    assert_eq!(
+        state.main_to_imu_cfg_payload().motor_torque_constant,
+        REFLOAT_COMPAT_TORQUE_CONSTANT
+    );
     assert_eq!(
         fast.smoothed_motor_erpm,
         Rpm::from_revolutions_per_minute(151.0)

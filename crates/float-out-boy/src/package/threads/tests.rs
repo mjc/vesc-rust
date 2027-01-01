@@ -55,7 +55,7 @@ pub(in crate::package) fn flush_main_inputs_for_test(
         );
         let _ = execute_pending_persistence(state, io, now, should_terminate);
         shared.publish_initial(state, &mut seed.tx);
-        shared.publish_main_to_aux(state, &mut seed.tx.tx, None);
+        shared.publish_main_to_aux(state, &mut seed.tx.tx);
     });
 }
 
@@ -1292,21 +1292,22 @@ fn aux_worker_reopens_after_close_and_waits_for_initial_latch() {
     }
 }
 
+fn led_outcome(ticks: u32) -> super::InternalLedStepOutcome {
+    super::InternalLedStepOutcome {
+        confirmation: Some(SystemInstant::from_ticks(ticks)),
+        retry_refresh: false,
+        operational: false,
+        driver_uses_b6: false,
+    }
+}
+
 fn fill_aux_events(shared: &FloatOutBoyShared) {
     let mut tx = crate::package::test_support::dummy_start_tokens()
         .aux_seed
         .aux_event_tx;
     let queue = &shared.aux_events;
     while queue.len() < queue.capacity() {
-        queue
-            .push(
-                &mut tx,
-                super::AuxEvent::ImuRate {
-                    rate: SampleRate::from_hertz(620.0),
-                    at: SystemInstant::from_ticks(100),
-                },
-            )
-            .unwrap();
+        queue.push(&mut tx, led_outcome(100)).unwrap();
     }
 }
 
@@ -1580,11 +1581,8 @@ fn aux_motor_snapshot_coalesces_even_when_event_queue_is_full() {
 
 #[test]
 fn aux_event_queue_retains_eight_events_in_order_across_wrap() {
-    let (queue, mut tx, mut rx) = SpscQueue::<super::AuxEvent, 8>::new_parts();
-    let event = |ticks: u16| super::AuxEvent::ImuRate {
-        rate: SampleRate::from_hertz(f32::from(ticks)),
-        at: SystemInstant::from_ticks(u32::from(ticks)),
-    };
+    let (queue, mut tx, mut rx) = SpscQueue::<super::InternalLedStepOutcome, 8>::new_parts();
+    let event = led_outcome;
     for tick in 0..8 {
         queue.push(&mut tx, event(tick)).unwrap();
     }
@@ -1599,7 +1597,7 @@ fn aux_event_queue_retains_eight_events_in_order_across_wrap() {
         assert_eq!(queue.pop(&mut rx), Some(event(tick)));
     }
     assert_eq!(queue.pop(&mut rx), None);
-    assert!(core::mem::size_of::<super::AuxEvent>() <= 16);
+    assert!(core::mem::size_of::<super::InternalLedStepOutcome>() <= 16);
 }
 
 #[test]
