@@ -10,7 +10,7 @@ use crate::protocol::{
     encode_float_out_boy_all_data_fault_response,
     encode_float_out_boy_get_realtime_data_response_into,
     encode_float_out_boy_realtime_data_response_into,
-    encode_float_out_boy_realtime_selected_response_ref_into, encode_info_response,
+    encode_float_out_boy_realtime_selected_response_into, encode_info_response,
     write_float_out_boy_realtime_data_ids_response,
 };
 use core::mem::MaybeUninit;
@@ -303,7 +303,7 @@ pub(in crate::package) fn realtime_selected(
     sample_telemetry_into(data, telemetry, mask1, mask2, &mut sampled);
     reply
         .write_with_scratch(|buf| {
-            encode_float_out_boy_realtime_selected_response_ref_into(
+            encode_float_out_boy_realtime_selected_response_into(
                 &selected, data, &sampled, &header, &live, buf,
             )
             .map_err(|_| AppDataReplyError::PayloadTooLarge)

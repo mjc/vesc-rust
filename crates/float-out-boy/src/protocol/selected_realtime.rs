@@ -8,7 +8,7 @@ use super::{
 use crate::package::RideData;
 use refloat_protocol::{RtMask1, RtMask2};
 use vesc_protocol::buffer::{BeWriter, CursorError};
-use vescpkg_rs::GnssSnapshot;
+use vescpkg_rs::{GnssSnapshot, VescMessage};
 
 /// Exact maximum size of the cutoff's currently selectable response fields.
 #[cfg(test)]
@@ -53,27 +53,21 @@ const MASK1_VALUES: [SelectedValue; 25] = {
     ]
 };
 
+#[derive(VescMessage)]
+#[vesc_message(prefix = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand::RealtimeData.id()])]
+struct SelectedHeader {
+    control_flags: u8,
+    mask1: u32,
+    mask2: u32,
+    timestamp: u32,
+}
+
 /// Encode one cutoff command 33 response directly into `out`.
 ///
 /// # Errors
 ///
 /// Returns [`CursorError`] when `out` cannot hold the encoded response.
-#[cfg(test)]
-#[inline]
-pub fn encode_float_out_boy_realtime_selected_response_into(
-    selected: FloatOutBoyRealtimeSelectedData,
-    payloads: &RideData,
-    telemetry: FloatOutBoyAllDataLiveValues,
-    header: FloatOutBoyRealtimeDataHeader,
-    live: FloatOutBoyRealtimeLiveValues,
-    out: &mut [u8],
-) -> Result<usize, CursorError> {
-    encode_float_out_boy_realtime_selected_response_ref_into(
-        &selected, payloads, &telemetry, &header, &live, out,
-    )
-}
-
-pub(crate) fn encode_float_out_boy_realtime_selected_response_ref_into(
+pub(crate) fn encode_float_out_boy_realtime_selected_response_into(
     selected: &FloatOutBoyRealtimeSelectedData,
     payloads: &RideData,
     telemetry: &FloatOutBoyAllDataLiveValues,
@@ -82,13 +76,19 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_ref_into(
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
     let request = selected.request();
-    let mut writer = BeWriter::new(out);
-    writer.write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)?;
-    writer.write_u8(FloatOutBoyAppDataCommand::RealtimeData.id())?;
-    writer.write_u8(request.control_flags())?;
-    writer.write_u32(request.mask1().bits())?;
-    writer.write_u32(request.mask2().bits())?;
-    writer.write_u32(header.timestamp().as_ticks())?;
+    let error = CursorError::new(out.len(), SelectedHeader::WIRE_LEN);
+    let (prefix, body) = out
+        .split_first_chunk_mut::<{ SelectedHeader::WIRE_LEN }>()
+        .ok_or(error)?;
+    SelectedHeader {
+        control_flags: request.control_flags(),
+        mask1: request.mask1().bits(),
+        mask2: request.mask2().bits(),
+        timestamp: header.timestamp().as_ticks(),
+    }
+    .encode(prefix)
+    .ok_or(error)?;
+    let mut writer = BeWriter::new(body);
     append_mask1(
         &mut writer,
         request.mask1(),
@@ -108,7 +108,7 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_ref_into(
             selected.gnss(),
         )?;
     }
-    Ok(writer.written())
+    Ok(SelectedHeader::WIRE_LEN.wrapping_add(writer.written()))
 }
 
 // Each group starts at its first wire bit. Pop the lowest set bit to

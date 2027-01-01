@@ -46,7 +46,7 @@ fn encode_selected(
         .with_gnss(|| gnss)
         .expect("selected GNSS fields have a sample");
     let len = encode_float_out_boy_realtime_selected_response_into(
-        selected, payloads, telemetry, header, live, &mut buf,
+        &selected, payloads, &telemetry, &header, &live, &mut buf,
     )
     .expect("selected realtime fits");
     buf[..len].to_vec()
@@ -357,6 +357,25 @@ fn internal_realtime_encodes_typed_control_timing_and_atr_transition_boost() {
     assert!((decode_normal_float16([bytes[12], bytes[13]]) - 4.0).abs() < 0.01);
     assert!((decode_normal_float16([bytes[14], bytes[15]]) - 250.0).abs() < 0.1);
     assert!((decode_normal_float16([bytes[68], bytes[69]]) - 1.75).abs() < 0.001);
+}
+
+#[test]
+fn selected_realtime_reserves_the_complete_header() {
+    let ride = sample_all_data_payloads();
+    let selected = selected_request(0, 0, 0).with_gnss(|| None).unwrap();
+    let mut buf = [0xaa; 15];
+    for capacity in 0..15 {
+        let result = encode_float_out_boy_realtime_selected_response_into(
+            &selected,
+            &ride,
+            &FloatOutBoyAllDataLiveValues::default(),
+            &selected_header(&ride),
+            &selected_live_values(),
+            &mut buf[..capacity],
+        );
+        assert_eq!(result, Err(vesc_protocol::CursorError::new(capacity, 15)));
+        assert_eq!(buf, [0xaa; 15]);
+    }
 }
 
 #[test]
@@ -1270,11 +1289,11 @@ mod proptests {
 
             let mut response_buf = [0_u8; FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY];
             let response_len = encode_float_out_boy_realtime_selected_response_into(
-                selected,
+                &selected,
                 &payloads,
-                sampled,
-                header,
-                live_values,
+                &sampled,
+                &header,
+                &live_values,
                 &mut response_buf,
             )
             .expect("command-33 realtime fits");

@@ -55,12 +55,9 @@ pub(crate) use self::realtime_encoder::{
     encode_float_out_boy_realtime_data_response_into, wire_float16,
 };
 pub use self::ride_state::FloatOutBoyRideState;
-pub(crate) use self::selected_realtime::encode_float_out_boy_realtime_selected_response_ref_into;
 #[cfg(test)]
-pub use self::selected_realtime::{
-    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY,
-    encode_float_out_boy_realtime_selected_response_into,
-};
+pub use self::selected_realtime::FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY;
+pub(crate) use self::selected_realtime::encode_float_out_boy_realtime_selected_response_into;
 pub use self::state::{
     FloatOutBoyBeepReason, FloatOutBoyChargingState, FloatOutBoyDarkRideState,
     FloatOutBoyDataRecorderFlags, FloatOutBoyMode, FloatOutBoyRunState,
