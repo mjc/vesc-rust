@@ -73,6 +73,22 @@ pub(super) struct FloatOutBoyInternalLedDriver {
     strip: Option<Ws2812Strip>,
 }
 
+pub(super) struct ActiveLedStrip<'a> {
+    strips: &'a [Option<OrderedStrip>; 3],
+    strip: &'a mut Ws2812Strip,
+}
+
+impl ActiveLedStrip<'_> {
+    pub(super) fn render(self, renderer: &FloatOutBoyLedRenderer) -> bool {
+        // The opening frame sets the wire length. Integer division drops
+        // the single trailing reset slot.
+        let total_bytes = self.strip.pulse_count() / 8;
+        self.strip
+            .draw(total_bytes, |out| encode(self.strips, renderer, out))
+            .is_ok()
+    }
+}
+
 impl FloatOutBoyInternalLedDriver {
     #[cfg(test)]
     pub(super) const fn new() -> Self {
@@ -166,15 +182,10 @@ impl FloatOutBoyInternalLedDriver {
         self.strip.is_some()
     }
 
-    pub(super) fn render(&mut self, renderer: &FloatOutBoyLedRenderer) -> bool {
-        let strips = &self.strips;
-        self.strip.as_mut().is_some_and(|strip| {
-            // The opening frame sets the wire length. Integer division drops
-            // the single trailing reset slot.
-            let total_bytes = strip.pulse_count() / 8;
-            strip
-                .draw(total_bytes, |out| encode(strips, renderer, out))
-                .is_ok()
+    pub(super) fn active_strip(&mut self) -> Option<ActiveLedStrip<'_>> {
+        Some(ActiveLedStrip {
+            strips: &self.strips,
+            strip: self.strip.as_mut()?,
         })
     }
 

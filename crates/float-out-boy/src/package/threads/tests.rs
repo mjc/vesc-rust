@@ -1240,6 +1240,58 @@ fn aux_worker_retains_failed_teardown_when_event_queue_is_full() {
     check_teardown_retry(true);
 }
 
+#[test]
+fn aux_worker_reopens_after_close_and_waits_for_initial_latch() {
+    use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
+    use vescpkg_rs::stm32::ws2812::reset_host_state;
+
+    let fw = FirmwareTest::new();
+    let _ws2812 = Ws2812Guard;
+    reset_host_state();
+    fw.set_imu_ready(true);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
+    let mut leds_perm = crate::package::test_support::dummy_start_tokens()
+        .aux_seed
+        .leds_perm;
+    let mut config = default_float_out_boy_config_bytes();
+    config[180] = 1;
+    config[181] = 1;
+    config[233] = FloatOutBoyLedPin::C9.id();
+
+    for mode in [
+        FloatOutBoyLedMode::Internal,
+        FloatOutBoyLedMode::Off,
+        FloatOutBoyLedMode::Internal,
+    ] {
+        config[232] = mode.id();
+        assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+        fw.advance_us(2_000);
+        assert!(main.step().is_some());
+        assert!(aux.step().is_some());
+        // Main consumes the auxiliary worker's hardware outcome on its next tick.
+        fw.advance_us(2_000);
+        assert!(main.step().is_some());
+        assert_eq!(
+            pkg.with_state(FloatOutBoyPackageState::internal_leds_operational),
+            mode.uses_internal_leds()
+        );
+        if mode.uses_internal_leds() {
+            pkg.shared()
+                .aux_leds
+                .with_mut(&mut leds_perm, |leds| assert!(!leds.last_step_painted))
+                .unwrap();
+            fw.advance_us(33_333);
+            assert!(aux.step().is_some());
+            pkg.shared()
+                .aux_leds
+                .with_mut(&mut leds_perm, |leds| assert!(leds.last_step_painted))
+                .unwrap();
+        }
+    }
+}
+
 fn fill_aux_events(shared: &FloatOutBoyShared) {
     let mut tx = crate::package::test_support::dummy_start_tokens()
         .aux_seed

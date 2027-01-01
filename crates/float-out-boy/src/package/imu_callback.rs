@@ -613,25 +613,12 @@ impl FloatOutBoyImuRead {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn read_matching_events_into_staging(
-        &mut self,
-        shared: &FloatOutBoyShared,
-        expected_ver: vescpkg_rs::SeqlockVersion<ImuEventsTag>,
-    ) -> bool {
-        shared
-            .main_to_imu_events
-            .try_read_into_at_version(expected_ver, &mut self.staging_events)
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn try_apply_matching_cfg(
-        &mut self,
-        shared: &FloatOutBoyShared,
-        expected_ver: vescpkg_rs::SeqlockVersion<ImuCfgTag>,
-    ) -> bool {
-        shared
-            .main_to_imu_cfg
-            .try_read_into_at_version(expected_ver, &mut self.core.last_control.cfg)
+    fn read_matching<'a, T: vescpkg_rs::SeqlockField, Tag>(
+        source: &vescpkg_rs::Seqlock<T, Tag>,
+        version: vescpkg_rs::SeqlockVersion<Tag>,
+        dst: &'a mut T,
+    ) -> Option<&'a T> {
+        source.try_read_into_at_version(version, dst).then_some(dst)
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -639,24 +626,28 @@ impl FloatOutBoyImuRead {
         shared
             .main_to_imu
             .try_with_update(self.last_control_seq, |seq, fast| {
-                let cfg_ver = fast.cfg_ver;
-                let events_ver = fast.events_ver;
-                let events_changed = events_ver != self.core.last_control.fast.events_ver;
-                if events_changed && !self.read_matching_events_into_staging(shared, events_ver) {
-                    return false;
+                let control = &mut self.core.last_control;
+                // Stage events first. The config read is the final fallible operation
+                // and writes its destination only once the version matches.
+                let events = if fast.events_ver == control.fast.events_ver {
+                    None
+                } else {
+                    Some(Self::read_matching(
+                        &shared.main_to_imu_events,
+                        fast.events_ver,
+                        &mut self.staging_events,
+                    )?)
+                };
+                if fast.cfg_ver != control.fast.cfg_ver {
+                    Self::read_matching(&shared.main_to_imu_cfg, fast.cfg_ver, &mut control.cfg)?;
                 }
-                if cfg_ver != self.core.last_control.fast.cfg_ver
-                    && !self.try_apply_matching_cfg(shared, cfg_ver)
-                {
-                    return false;
-                }
-                self.core.last_control.fast = *fast;
+                control.fast = *fast;
                 self.last_control_seq = seq;
-                self.core
-                    .apply_control_update(events_changed.then_some(&self.staging_events));
-                true
+                self.core.apply_control_update(events);
+                Some(())
             })
-            .unwrap_or(false)
+            .flatten()
+            .is_some()
     }
 
     fn process_sample(

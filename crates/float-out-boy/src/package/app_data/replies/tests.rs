@@ -177,6 +177,31 @@ fn selected_telemetry_updates_only_requested_fields() {
 }
 
 #[test]
+fn fixed_realtime_telemetry_refreshes_voltage_and_both_temperatures() {
+    let voltage = vescpkg_rs::Voltage::from_volts(74.5);
+    let mosfet =
+        vescpkg_rs::MosfetTemperature::new(vescpkg_rs::Temperature::from_degrees_celsius(43.2));
+    let motor =
+        vescpkg_rs::MotorTemperature::new(vescpkg_rs::Temperature::from_degrees_celsius(54.1));
+    let firmware = FirmwareTest::new().with_input_voltage_and_temperatures(
+        vescpkg_rs::InputVoltage::new(voltage),
+        mosfet,
+        motor,
+    );
+    let mut payloads = sample_all_data_payloads();
+    let temperatures = sample_fixed_telemetry(&mut payloads, firmware.telemetry());
+
+    assert_eq!(
+        payloads.motor_battery_voltage(),
+        BatteryVoltage::new(voltage)
+    );
+    assert_eq!(
+        temperatures,
+        crate::protocol::FloatOutBoyRealtimeMotorTemperatures::new(mosfet, motor)
+    );
+}
+
+#[test]
 fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
     let frequency_hz = vescpkg_rs::SampleRate::from_hertz(832.0);
     let input = SignedRatio::from_ratio_const(0.75);

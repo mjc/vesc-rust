@@ -20,23 +20,35 @@ use vescpkg_rs::{
     FirmwareMotorTelemetry, SignedRatio, SystemInstant,
 };
 
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn read_merged_snapshot<'a>(
-    shared: &FloatOutBoyShared,
-    ride: &'a mut MaybeUninit<RideTelemetrySnapshot>,
-    imu: &'a mut MaybeUninit<ImuToMainTelemetry>,
-) -> Option<(
-    &'a mut RideData,
-    &'a RideTelemetryDetails,
-    &'a ImuToMainTelemetry,
-)> {
-    let (data, details) = shared.ride_telemetry.read_into_uninit(ride)?;
-    let imu = shared.imu_to_main.read_into_uninit(imu)?;
-    if let Some(sample) = imu.published() {
-        sample.update_attitude(data);
-        sample.update_balance(data, details.balance_reset_epoch);
+struct MergedSnapshot<'a> {
+    data: &'a mut RideData,
+    details: &'a RideTelemetryDetails,
+    imu: &'a ImuToMainTelemetry,
+}
+
+struct ReplyScratch {
+    ride: MaybeUninit<RideTelemetrySnapshot>,
+    imu: MaybeUninit<ImuToMainTelemetry>,
+}
+
+impl ReplyScratch {
+    const fn new() -> Self {
+        Self {
+            ride: MaybeUninit::uninit(),
+            imu: MaybeUninit::uninit(),
+        }
     }
-    Some((data, details, imu))
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn read(&mut self, shared: &FloatOutBoyShared) -> Option<MergedSnapshot<'_>> {
+        let (data, details) = shared.ride_telemetry.read_into_uninit(&mut self.ride)?;
+        let imu = shared.imu_to_main.read_into_uninit(&mut self.imu)?;
+        if let Some(sample) = imu.published() {
+            sample.update_attitude(data);
+            sample.update_balance(data, details.balance_reset_epoch);
+        }
+        Some(MergedSnapshot { data, details, imu })
+    }
 }
 
 fn realtime_live_values(
@@ -156,12 +168,11 @@ pub(in crate::package) fn all_data(
             | RtMask2::WATT_HOURS
             | RtMask2::WATT_HOURS_CHARGED;
     }
-    let mut ride = MaybeUninit::uninit();
-    let mut imu = MaybeUninit::uninit();
-    let Some((data, snapshot, _)) = read_merged_snapshot(shared, &mut ride, &mut imu) else {
+    let mut scratch = ReplyScratch::new();
+    let Some(MergedSnapshot { data, details, .. }) = scratch.read(shared) else {
         return false;
     };
-    let duty = snapshot.motor_duty_raw;
+    let duty = details.motor_duty_raw;
     let mut live = FloatOutBoyAllDataLiveValues::default();
     sample_telemetry_into(data, telemetry, mask1, mask2, &mut live);
     // Command 10 reports raw duty and leaves the last beep reason intact.
@@ -239,17 +250,15 @@ pub(in crate::package) fn realtime_data(
 ) -> bool {
     let timestamp = now();
     let recorder_flags = shared.data_recorder_flags_lock_free();
-    let mut ride = MaybeUninit::uninit();
-    let mut imu = MaybeUninit::uninit();
-    let Some((data, snapshot, imu)) = read_merged_snapshot(shared, &mut ride, &mut imu) else {
+    let mut scratch = ReplyScratch::new();
+    let Some(MergedSnapshot { data, details, imu }) = scratch.read(shared) else {
         return false;
     };
     let header =
-        realtime_header_from_snapshot(timestamp, recorder_flags, data, snapshot.fatal_error);
-    let tail =
-        FloatOutBoyRealtimeTail::new(snapshot.active_alert_mask, snapshot.firmware_fault_code);
+        realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
+    let tail = FloatOutBoyRealtimeTail::new(details.active_alert_mask, details.firmware_fault_code);
     let temperatures = sample_fixed_telemetry(data, telemetry);
-    let live = realtime_live_values(snapshot, imu, temperatures);
+    let live = realtime_live_values(details, imu, temperatures);
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_realtime_data_response_ref_into(data, header, tail, &live, buf)
@@ -299,14 +308,13 @@ pub(in crate::package) fn realtime_selected(
     let mask2 = request.mask2();
     let timestamp = now();
     let recorder_flags = shared.data_recorder_flags_lock_free();
-    let mut ride = MaybeUninit::uninit();
-    let mut imu = MaybeUninit::uninit();
-    let Some((data, snapshot, imu)) = read_merged_snapshot(shared, &mut ride, &mut imu) else {
+    let mut scratch = ReplyScratch::new();
+    let Some(MergedSnapshot { data, details, imu }) = scratch.read(shared) else {
         return false;
     };
     let header =
-        realtime_header_from_snapshot(timestamp, recorder_flags, data, snapshot.fatal_error);
-    let live = selected_live_values(mask1, imu.imu_frequency, snapshot.remote_input);
+        realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
+    let live = selected_live_values(mask1, imu.imu_frequency, details.remote_input);
     let mut sampled = FloatOutBoyAllDataLiveValues::default();
     sample_telemetry_into(data, telemetry, mask1, mask2, &mut sampled);
     reply

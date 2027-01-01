@@ -64,17 +64,17 @@ fn decode_led_config_into(
     shared: &FloatOutBoyShared,
     hardware_out: Option<&mut FloatOutBoyHardwareLedsConfig>,
     effects_out: &mut FloatOutBoyLedsConfig,
-) -> bool {
-    let decoded = shared.active_config.read_with(|words| {
-        words.with_bytes_le(|bytes| decode_led_update_into(bytes, effects_out, hardware_out))
-    });
-    if decoded != Some(true) {
-        return false;
-    }
+) -> Option<()> {
+    shared
+        .active_config
+        .read_with(|words| {
+            words.with_bytes_le(|bytes| decode_led_update_into(bytes, effects_out, hardware_out))
+        })?
+        .then_some(())?;
     let flags = shared.runtime_flags();
     effects_out.on = flags.lights_enabled();
     effects_out.headlights_on = flags.headlights_enabled();
-    true
+    Some(())
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -194,7 +194,10 @@ impl FloatOutBoyAuxWorker {
             let confirmation = (mail.confirmation_seq != self.last_confirm_seq)
                 .then(|| SystemInstant::from_ticks(mail.confirmation_ticks));
 
-            let replaced = mail.replace_seq != self.last_replace_seq;
+            let replaced = match action {
+                LedAction::ReplaceOpen | LedAction::Close => true,
+                LedAction::UpdateEffects | LedAction::None => false,
+            };
             let Some(outcome) = shared
                 .aux_leds
                 .with_mut(&mut self.seed.leds_perm, |leds| {
@@ -202,13 +205,11 @@ impl FloatOutBoyAuxWorker {
                     let retry_refresh = match action {
                         LedAction::ReplaceOpen | LedAction::UpdateEffects => {
                             let mut hardware = FloatOutBoyHardwareLedsConfig::default();
-                            if !decode_led_config_into(
+                            decode_led_config_into(
                                 shared,
                                 replaced.then_some(&mut hardware),
                                 leds.config_mut(),
-                            ) {
-                                return None;
-                            }
+                            )?;
                             if replaced {
                                 if !leds.close_driver() {
                                     return Some(leds.step_outcome(confirmation, true));

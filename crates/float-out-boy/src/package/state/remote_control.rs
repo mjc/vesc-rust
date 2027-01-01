@@ -24,15 +24,20 @@ pub(in crate::package) enum ControllerInputSource {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) struct ControllerInputSnapshot {
-    source: ControllerInputSource,
-    observed: Option<(SignedRatio, VescSeconds)>,
+    observation: ControllerInputObservation,
     sampled_at: HighResInstant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ControllerInputObservation {
+    Disabled,
+    Remote(Option<(SignedRatio, VescSeconds)>),
+    Ppm(Option<(SignedRatio, VescSeconds)>),
 }
 
 impl ControllerInputSnapshot {
     pub(in crate::package) const DISABLED: Self = Self {
-        source: ControllerInputSource::Disabled,
-        observed: None,
+        observation: ControllerInputObservation::Disabled,
         sampled_at: HighResInstant::from_ticks(0),
     };
 
@@ -67,28 +72,28 @@ impl ControllerInputSnapshot {
         // timestamp may be derived from f32 seconds and stay unchanged over
         // multiple 10 kHz ticks; the high-resolution timer tracks that delay.
         let sampled_at = sampled_at();
-        let observed = if source == ControllerInputSource::Disabled {
-            None
-        } else {
-            read_input().filter(|(_, age)| *age < REMOTE_INPUT_TIMEOUT)
+        let observed = || read_input().filter(|(_, age)| *age < REMOTE_INPUT_TIMEOUT);
+        let observation = match source {
+            ControllerInputSource::Disabled => ControllerInputObservation::Disabled,
+            ControllerInputSource::Remote => ControllerInputObservation::Remote(observed()),
+            ControllerInputSource::Ppm => ControllerInputObservation::Ppm(observed()),
         };
 
         Self {
-            source,
-            observed,
+            observation,
             sampled_at,
         }
     }
 
     pub(super) fn raw_at(self, elapsed_since_sample: VescSeconds) -> Option<SignedRatio> {
-        let (raw, age) = self.observed?;
         // `servodec_get_time_since_update()` reports whole milliseconds, so
         // the actual PPM age can approach one millisecond beyond its value.
-        let age_uncertainty = if self.source == ControllerInputSource::Ppm {
-            PPM_AGE_TRUNCATION.as_seconds()
-        } else {
-            0.0
+        let (sample, age_uncertainty) = match self.observation {
+            ControllerInputObservation::Disabled => return None,
+            ControllerInputObservation::Remote(sample) => (sample, 0.0),
+            ControllerInputObservation::Ppm(sample) => (sample, PPM_AGE_TRUNCATION.as_seconds()),
         };
+        let (raw, age) = sample?;
         // Firmware reports age as f32 seconds. Keep a small margin above the
         // strict cutoff and compare directly in seconds. Rounding the age to
         // system ticks can understate arbitrary sub-tick values by 50 us.
@@ -110,7 +115,11 @@ impl ControllerInputSnapshot {
     }
 
     pub(in crate::package) const fn source(self) -> ControllerInputSource {
-        self.source
+        match self.observation {
+            ControllerInputObservation::Disabled => ControllerInputSource::Disabled,
+            ControllerInputObservation::Remote(_) => ControllerInputSource::Remote,
+            ControllerInputObservation::Ppm(_) => ControllerInputSource::Ppm,
+        }
     }
 }
 

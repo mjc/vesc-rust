@@ -140,7 +140,24 @@ struct ControlTick {
     footpad: FloatOutBoyFootpadState,
 }
 
+/// Only a settled tick can be used to evaluate engagement.
+struct SettledControlTick<'a> {
+    phase: &'a ControlTick,
+    now: SystemInstant,
+}
+
 impl ControlTick {
+    fn settled(
+        &self,
+        state: &FloatOutBoyPackageState,
+        now: SystemInstant,
+    ) -> Option<SettledControlTick<'_>> {
+        state
+            .imu_timeout
+            .data_settled(now)
+            .then_some(SettledControlTick { phase: self, now })
+    }
+
     fn set_adjustment(&mut self, adjustment: FloatOutBoySetpointAdjustment) {
         self.ride_state = self.ride_state.with_setpoint_adjustment(adjustment);
     }
@@ -162,9 +179,10 @@ fn debounce_fault(
 
 fn evaluate_can_engage_settled(
     state: &FloatOutBoyPackageState,
-    phase: &ControlTick,
-    system_time_ticks: SystemInstant,
+    settled: &SettledControlTick<'_>,
 ) -> bool {
+    let phase = settled.phase;
+    let system_time_ticks = settled.now;
     if phase.ride_state.charging() == FloatOutBoyChargingState::Charging {
         return false;
     }
@@ -278,12 +296,14 @@ fn evaluate_running_faults(
     state: &mut FloatOutBoyPackageState,
     system_time_ticks: SystemInstant,
     phase: &ControlTick,
-    can_engage: bool,
 ) -> FloatOutBoyStateTransition {
     let ride_state = phase.ride_state;
     let pitch_abs = phase.imu_pitch.abs();
     let motor_erpm = phase.motor_erpm;
     let remote_setpoint_abs = state.all_data_payloads.setpoints().remote().abs();
+    let can_engage = phase
+        .settled(state, system_time_ticks)
+        .is_some_and(|tick| evaluate_can_engage_settled(state, &tick));
     if ride_state.darkride().is_active() {
         // Restart the upright half-switch timer while darkride is active so
         // returning upright does not trip a stale immediate half-switch stop
@@ -340,12 +360,10 @@ fn startup_ready_beep(
 
 fn evaluate_ready_engagement(
     state: &FloatOutBoyPackageState,
-    phase: &ControlTick,
-    system_time_ticks: SystemInstant,
+    settled: &SettledControlTick<'_>,
 ) -> bool {
-    if !state.imu_timeout.data_settled(system_time_ticks) {
-        return false;
-    }
+    let phase = settled.phase;
+    let system_time_ticks = settled.now;
     let ride_state = phase.ride_state;
     let roll_abs = phase.imu_roll.abs();
     let startup = state.config.startup();
@@ -360,13 +378,12 @@ fn evaluate_ready_engagement(
     }
     let roll_tolerance = startup.roll_tolerance();
     let balance_pitch_abs = phase.balance_pitch.abs();
-    let can_engage = evaluate_can_engage_settled(state, phase, system_time_ticks);
+    let can_engage = evaluate_can_engage_settled(state, settled);
     if can_engage && balance_pitch_abs < pitch_tolerance && roll_abs < roll_tolerance {
         return true;
     }
-    if DarkRide::can_engage_ready(
+    if DarkRide::ready_angles_allow_engagement(
         ride_state,
-        true,
         balance_pitch_abs,
         pitch_tolerance,
         roll_abs,
@@ -483,9 +500,7 @@ fn decide_transition(
                     elapsed,
                 );
             }
-            let can_engage = state.imu_timeout.data_settled(system_time_ticks)
-                && evaluate_can_engage_settled(state, phase, system_time_ticks);
-            evaluate_running_faults(state, system_time_ticks, phase, can_engage)
+            evaluate_running_faults(state, system_time_ticks, phase)
         }
         FloatOutBoyRunState::Ready => {
             if ride_state.mode() == FloatOutBoyMode::Flywheel
@@ -494,7 +509,9 @@ fn decide_transition(
                 state.prepare_flywheel_restore();
                 FloatOutBoyStateTransition::RestoreFlywheel
             } else if !phase.startup_became_ready
-                && evaluate_ready_engagement(state, phase, system_time_ticks)
+                && phase
+                    .settled(state, system_time_ticks)
+                    .is_some_and(|tick| evaluate_ready_engagement(state, &tick))
             {
                 FloatOutBoyStateTransition::Engage
             } else {

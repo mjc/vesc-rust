@@ -279,9 +279,13 @@ fn paint_encodes_gamma_ordered_renderer_pixels_and_restarts_once() {
         renderer.update(&config, Some(&frame), VescSeconds::from_seconds(0.0));
     }
     let mut driver = FloatOutBoyInternalLedDriver::new();
+    assert!(driver.active_strip().is_none());
     assert!(driver.open(&hardware));
 
-    assert!(driver.render(&renderer));
+    let active_strip = driver
+        .active_strip()
+        .expect("opened driver has an active strip");
+    assert!(active_strip.render(&renderer));
 
     assert_eq!(host_restart_count(), 1);
     assert_eq!(driver.pulses()[..8], [ZERO_PULSE; 8]);
@@ -340,7 +344,7 @@ fn paint_quiesces_before_mutating_pulses_and_faults_still_teardown() {
     let before = driver.pulses().to_vec();
 
     set_host_fail_quiesce(true);
-    assert!(!driver.render(&renderer));
+    assert!(!driver.active_strip().unwrap().render(&renderer));
     set_host_fail_quiesce(false);
     assert_eq!(host_quiesce_count(), 1);
     assert_eq!(host_restart_count(), 0);

@@ -113,12 +113,8 @@ impl ParkedConfigPersistence {
         self.state = SaveState::Ready;
     }
 
-    fn prepare_lock_save(
-        &mut self,
-        config: &FloatOutBoyConfig,
-        proof: ParkedConfigProof,
-    ) -> ParkedSave<'_> {
-        config.encode_into_bytes(&mut self.save);
+    /// Borrow this image for one synchronous write, consuming the parking proof.
+    fn claim_save(&mut self, proof: ParkedConfigProof) -> ParkedSave<'_> {
         self.state = SaveState::Empty;
         ParkedSave {
             image: &self.save,
@@ -483,11 +479,7 @@ impl FloatOutBoyPackageState {
             return None;
         };
         let proof = self.prove_parked_for_config(now, should_terminate)?;
-        self.parked_persistence.state = SaveState::Empty;
-        Some(ParkedSave {
-            image: &self.parked_persistence.save,
-            proof,
-        })
+        Some(self.parked_persistence.claim_save(proof))
     }
 
     #[cfg(test)]
@@ -587,9 +579,8 @@ impl FloatOutBoyPackageState {
         }
         if let Some(proof) = lock_proof {
             // A lock writes the just-restored image using the pre-restore parking proof.
-            let save = self
-                .parked_persistence
-                .prepare_lock_save(&self.config, proof);
+            self.parked_persistence.request_save(&self.config);
+            let save = self.parked_persistence.claim_save(proof);
             let stored = save.write(io, true);
             self.finish_parked_config_persistence(stored, now);
             self.alert_after_configure();

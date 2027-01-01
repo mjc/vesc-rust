@@ -226,19 +226,17 @@ impl FloatOutBoyInternalLedOwner {
         {
             self.last_step_painted = false;
         }
-        if !self.driver.has_strip() {
+        let Some(active_strip) = self.driver.active_strip() else {
             return;
-        }
+        };
+        let renderer = &mut self.renderer;
         if let Some(timestamp) = confirmation {
-            self.renderer
-                .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
+            renderer.force_confirmation(timestamp.since_wrap().as_vesc_seconds());
         }
         // Wait one worker tick after opening so the initial off frame latches.
-        if self
-            .renderer
-            .update(&self.config, input, VescSeconds::from_seconds(current_time))
+        if renderer.update(&self.config, input, VescSeconds::from_seconds(current_time))
             && !just_opened
-            && self.driver.render(&self.renderer)
+            && active_strip.render(renderer)
         {
             #[cfg(test)]
             {

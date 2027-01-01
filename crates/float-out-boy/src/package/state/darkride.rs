@@ -79,15 +79,9 @@ impl DarkRide {
         )
     }
 
-    /// Return whether READY may engage while inverted, honoring IMU settling,
-    /// the 1 s post-disengage grace rules, and the upside-down roll window after 1 s.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "ready engagement gate takes independent runtime thresholds"
-    )]
-    pub(super) fn can_engage_ready(
+    /// Check inverted posture and the post-disengage grace window after IMU settling.
+    pub(super) fn ready_angles_allow_engagement(
         ride_state: FloatOutBoyRideState,
-        imu_settled: bool,
         balance_pitch_abs: Angle,
         pitch_tolerance: Angle,
         roll_abs: Angle,
@@ -96,7 +90,6 @@ impl DarkRide {
         now: SystemInstant,
     ) -> bool {
         if !ride_state.darkride().is_active()
-            || !imu_settled
             || balance_pitch_abs.partial_cmp(&pitch_tolerance) != Some(core::cmp::Ordering::Less)
         {
             return false;
