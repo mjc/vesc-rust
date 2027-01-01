@@ -116,7 +116,6 @@ impl<'a> DueBackup<'a> {
     }
 }
 
-#[derive(Default)]
 struct MainTickOutputs {
     audio: Option<FloatOutBoyHapticAudioCommand>,
     recorder_trigger: Option<state::DataRecorderTrigger>,
@@ -131,14 +130,13 @@ fn prepare_main_thread_state_tick_at(
     input: ControllerInputSnapshot,
     sample: &state::MainSample,
     system_time_ticks: SystemInstant,
-    outputs: &mut MainTickOutputs,
-) {
+) -> MainTickOutputs {
     let age = match input.source() {
         ControllerInputSource::Disabled => VescSeconds::ZERO,
         _ => firmware.clock().high_res_elapsed_since(input.sampled_at()),
     };
     state.refresh_controller_input(input, system_time_ticks, age);
-    outputs.alert_level = state.beeper.tick_at(system_time_ticks);
+    let alert_level = state.beeper.tick_at(system_time_ticks);
     let effects = state.refresh_main_loop_runtime_state_elapsed(
         sample,
         &firmware.imu(),
@@ -148,9 +146,12 @@ fn prepare_main_thread_state_tick_at(
     if let Some(kind) = effects.restore {
         state.queue_config_restore(kind);
     }
-    outputs.audio = effects.audio;
-    outputs.recorder_trigger = effects.recorder_trigger;
-    outputs.recorder_sample_rate = state.take_changed_imu_filter_frequency();
+    MainTickOutputs {
+        audio: effects.audio,
+        recorder_trigger: effects.recorder_trigger,
+        recorder_sample_rate: state.take_changed_imu_filter_frequency(),
+        alert_level,
+    }
 }
 
 #[cfg(test)]
@@ -168,15 +169,8 @@ pub(super) fn prepare_main_thread_state_tick(
     // A callback can commit during sampling. Read time under exclusive ownership
     // so that callback cannot appear to be in the future.
     let system_time_ticks = firmware.clock().now();
-    let mut outputs = MainTickOutputs::default();
-    prepare_main_thread_state_tick_at(
-        state,
-        firmware,
-        input,
-        sample,
-        system_time_ticks,
-        &mut outputs,
-    );
+    let outputs =
+        prepare_main_thread_state_tick_at(state, firmware, input, sample, system_time_ticks);
     (
         outputs.alert_level,
         outputs.audio,
@@ -291,10 +285,8 @@ impl FloatOutBoyMainWorker {
             .wrapping_add(1)
             .wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
 
-        let mut outputs = MainTickOutputs::default();
-        let mut beeper = BeeperOutput::Hold;
         let clock = firmware.clock();
-        let _ = shared.main_state.with_mut(&mut self.main_state, |state| {
+        let effects = shared.main_state.with_mut(&mut self.main_state, |state| {
             // Pair queued IMU frames with the previous tick before ingesting new inputs.
             shared.try_drain_recorder_queue(state, io);
             let drain_now = clock.now();
@@ -312,7 +304,7 @@ impl FloatOutBoyMainWorker {
             // Read time after ingesting IMU telemetry so a sample committed
             // during sampling or drain cannot appear to be in the future.
             let now = clock.now();
-            prepare_main_thread_state_tick_at(state, firmware, input, &sample, now, &mut outputs);
+            let outputs = prepare_main_thread_state_tick_at(state, firmware, input, &sample, now);
             let wrote_in_persistence =
                 execute_pending_persistence(state, io, now, should_terminate);
             if !wrote_in_drain && !wrote_in_persistence {
@@ -331,7 +323,7 @@ impl FloatOutBoyMainWorker {
                 state.check_frequency_tracking(state.is_running(), now);
             }
             let level = state.beeper.take_level().or(outputs.alert_level);
-            beeper = state.beeper_output(self.beeper_pin.is_some(), level);
+            let beeper = state.beeper_output(self.beeper_pin.is_some(), level);
             self.publisher.publish_tick(shared, state, now);
             let operation = match outputs.recorder_trigger {
                 Some(state::DataRecorderTrigger::Start) => {
@@ -349,12 +341,15 @@ impl FloatOutBoyMainWorker {
             if let Some(operation) = operation {
                 shared.update_recorder(operation, io);
             }
+            (outputs.audio, beeper)
         });
 
-        if let Some(command) = outputs.audio {
-            command.apply(firmware.audio());
+        if let Some((audio, beeper)) = effects {
+            if let Some(command) = audio {
+                command.apply(firmware.audio());
+            }
+            beeper.apply(firmware.gpio(), &mut self.beeper_pin);
         }
-        beeper.apply(firmware.gpio(), &mut self.beeper_pin);
     }
 }
 

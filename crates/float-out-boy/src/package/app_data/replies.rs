@@ -93,18 +93,13 @@ fn sample_telemetry_into(
             .set_motor_battery_voltage(BatteryVoltage::new(telemetry.input_voltage().voltage()));
     }
     let mut temps = live.temperatures();
-    let mut temps_changed = false;
     if mask1.contains(RtMask1::MOSFET_TEMP) {
         temps = temps.with_mosfet(telemetry.mosfet_temperature());
-        temps_changed = true;
     }
     if mask1.contains(RtMask1::MOTOR_TEMP) {
         temps = temps.with_motor(telemetry.motor_temperature());
-        temps_changed = true;
     }
-    if temps_changed {
-        live.set_temperatures(temps);
-    }
+    live.set_temperatures(temps);
     if mask2.contains(RtMask2::DISTANCE_ABS) {
         live.set_distance_abs(telemetry.trip_distance());
     }

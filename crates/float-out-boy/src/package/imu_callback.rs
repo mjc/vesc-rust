@@ -15,6 +15,7 @@ use crate::config::{
 };
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRideState, FloatOutBoyRunState};
+use core::num::NonZeroU32;
 use vescpkg_rs::{
     Angle, DirectionalCurrentLimits, ElectricalSpeed, Firmware, FirmwareClock, FirmwareMotorOutput,
     Frequency, HighResInstant, ImuOrientation, ImuReadSample, MahonyPitchGain, MahonyRollGain,
@@ -358,7 +359,7 @@ pub(in crate::package) struct ImuCore {
     last_tone_seq: u32,
     last_imu_rate_epoch: u32,
     last_imu_check_epoch: u32,
-    sample_seq: u32,
+    next_sample_seq: NonZeroU32,
 }
 
 impl ImuCore {
@@ -373,7 +374,6 @@ impl ImuCore {
                 last_tone_seq: vescpkg_rs::pin_init::zeroed(),
                 last_imu_rate_epoch: vescpkg_rs::pin_init::zeroed(),
                 last_imu_check_epoch: vescpkg_rs::pin_init::zeroed(),
-                sample_seq: vescpkg_rs::pin_init::zeroed(),
                 last_control: vescpkg_rs::init_zeroed_in_place!(ActiveControl {
                     zeroed {
                         fast: MainToImuFast::default_in_place(),
@@ -381,6 +381,7 @@ impl ImuCore {
                     },
                 }),
             },
+            next_sample_seq: NonZeroU32::MIN,
             balance_filter: BalanceFilter::default(),
             balance: LoopState::default(),
             motor_control: MotorControl::default(),
@@ -450,12 +451,15 @@ impl ImuCore {
     }
 
     fn telemetry_snapshot(
-        &self,
+        &mut self,
         last_sample_ticks: SystemInstant,
         balance_pitch: Angle,
         roll: Angle,
         pitch: Angle,
     ) -> ImuToMainTelemetry {
+        // Zero belongs to the initial, unpublished snapshot.
+        let seq = self.next_sample_seq;
+        self.next_sample_seq = seq.checked_add(1).unwrap_or(NonZeroU32::MIN);
         ImuToMainTelemetry {
             balance_current: self.balance.balance_current,
             booster_torque: self.balance.booster_torque,
@@ -469,7 +473,7 @@ impl ImuCore {
             last_sample_ticks,
             brake_timer_ticks: self.motor_control.brake_timer_ticks(),
             parking_brake_active: self.motor_control.parking_brake_active(),
-            sample_seq: self.sample_seq,
+            sample_seq: seq.get(),
             applied_balance_reset_epoch: self.last_balance_reset_epoch,
         }
     }
@@ -506,7 +510,6 @@ impl ImuCore {
     ) -> ImuToMainTelemetry {
         let fast = &self.last_control.fast;
         let cfg = &self.last_control.cfg;
-        self.sample_seq = self.sample_seq.wrapping_add(1);
         self.imu_frequency.update(sample.period());
         self.balance_filter
             .update(sample, self.balance_filter_accel_smoothing, 0.02);

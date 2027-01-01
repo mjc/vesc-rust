@@ -568,3 +568,21 @@ fn inactive_ready_move_resets_integral_and_brakes_instead_of_driving() {
         1
     );
 }
+
+#[test]
+fn sequence_rollover_never_publishes_the_empty_imu_frame_marker() {
+    let firmware = FirmwareTest::new();
+    let mut imu = ImuCore::new();
+    imu.next_sample_seq = core::num::NonZeroU32::MAX;
+    for expected in [u32::MAX, 1, 2] {
+        let frame = imu.run_control_sample_cached(
+            pitch_rate_imu_sample(),
+            Angle::ZERO,
+            Angle::ZERO,
+            firmware.motor(),
+            SystemInstant::from_ticks(0),
+        );
+        assert!(frame.published().is_some());
+        assert_eq!(frame.sample_seq, expected);
+    }
+}

@@ -320,25 +320,28 @@ impl FloatOutBoyShared {
         token: &mut impl LockToken,
     ) {
         self.data_recorder.with_lock(token, |domain| {
-            let rate = match operation {
-                DataRecorderOperation::Rate(rate) => Some(rate),
-                DataRecorderOperation::Start { rate }
-                | DataRecorderOperation::Stop { rate, .. } => rate,
-            };
-            if let Some(rate) = rate {
+            let mut configure = |rate| {
                 let _ = domain
                     .recorder
                     .records_mut()
                     .configure_sample_rate(rate, Some(TARGET_RECORDING_WINDOW));
-            }
+            };
             let start = match operation {
-                DataRecorderOperation::Rate(_) => return,
-                DataRecorderOperation::Start { .. } => true,
+                DataRecorderOperation::Rate(rate) => return configure(rate),
+                DataRecorderOperation::Start { rate } => {
+                    if let Some(rate) = rate {
+                        configure(rate);
+                    }
+                    true
+                }
                 DataRecorderOperation::Stop {
+                    rate,
                     ride_data,
                     atr_transition_boost,
-                    ..
                 } => {
+                    if let Some(rate) = rate {
+                        configure(rate);
+                    }
                     self.drain_recorder_queue_locked(domain, ride_data, atr_transition_boost);
                     false
                 }
