@@ -546,3 +546,25 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
         2.5
     );
 }
+
+#[test]
+fn inactive_ready_move_resets_integral_and_brakes_instead_of_driving() {
+    let firmware = FirmwareTest::new();
+    let mut imu = ImuCore::new();
+    let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    imu.apply_control(&state.main_to_imu_control());
+    imu.move_integral = MotorTorque::from_newton_meters(1.0);
+    imu.run_control_sample_cached(
+        pitch_rate_imu_sample(),
+        Angle::ZERO,
+        Angle::ZERO,
+        firmware.motor(),
+        SystemInstant::from_ticks(0),
+    );
+    assert_eq!(imu.move_integral, MotorTorque::ZERO);
+    assert_eq!(firmware.current_command_count(), 0);
+    assert_eq!(
+        firmware.duty_command_count() + firmware.brake_current_command_count(),
+        1
+    );
+}

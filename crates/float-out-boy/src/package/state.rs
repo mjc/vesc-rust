@@ -1076,7 +1076,7 @@ impl FloatOutBoyPackageState {
         roll: Angle,
     ) -> (Angle, Angle, Angle) {
         if mode == FloatOutBoyMode::Flywheel {
-            let (pitch, roll) = self.flywheel_attitude(mode, pitch, roll);
+            let (pitch, roll) = self.flywheel.offsets().apply(pitch, roll);
             (pitch, roll, pitch)
         } else {
             (pitch, roll, self.all_data_payloads.balance_pitch)
@@ -1244,7 +1244,6 @@ impl FloatOutBoyPackageState {
                 let _ = self.idle_brake.apply(
                     motor,
                     self.motor_kinematics.motion.smoothed_abs_erpm().abs(),
-                    updated_ride_state.run_state(),
                     motor_cfg.parking_brake_mode(),
                     vescpkg_rs::BrakeCurrent::new(motor_cfg.brake_current().current()),
                     now,

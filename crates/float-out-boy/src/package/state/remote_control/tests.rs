@@ -69,22 +69,6 @@ fn update_input_tilt(
         })
 }
 
-fn request_ready_current(
-    move_target: Option<Speed>,
-    move_integral: &mut vescpkg_rs::MotorTorque,
-    vehicle_speed: Speed,
-    elapsed: VescSeconds,
-    torque_constant: crate::motor_torque::MotorTorqueConstant,
-) -> Option<vescpkg_rs::MotorCurrent> {
-    super::request_ready_current(
-        move_target,
-        move_integral,
-        vehicle_speed,
-        elapsed,
-        torque_constant,
-    )
-}
-
 #[test]
 fn disconnected_controller_snapshot_carries_no_active_values() {
     let sampled_at = vescpkg_rs::HighResInstant::from_ticks(42);
@@ -664,47 +648,28 @@ fn physical_refresh_keeps_remote_command_when_its_tick_is_stale() {
 
 #[test]
 fn ready_move_pi_uses_elapsed_time_and_clamps_to_ten_newton_metres() {
-    let move_target = Some(Speed::from_kilometers_per_hour(5.0));
+    let move_target = Speed::from_kilometers_per_hour(5.0);
     let mut move_integral = vescpkg_rs::MotorTorque::ZERO;
-    let current = request_ready_current(
+    let current = super::request_ready_current(
         move_target,
         &mut move_integral,
         Speed::ZERO,
         VescSeconds::from_seconds(0.1),
         REFLOAT_COMPAT_TORQUE_CONSTANT,
-    )
-    .expect("active move target");
+    );
     assert!(
         (current.current().as_amps() - 6.5 / 0.6075).abs() < 0.0001,
         "{current:?}"
     );
 
-    let clamped = request_ready_current(
+    let clamped = super::request_ready_current(
         move_target,
         &mut move_integral,
         Speed::from_kilometers_per_hour(-100.0),
         VescSeconds::from_seconds(1.0),
         REFLOAT_COMPAT_TORQUE_CONSTANT,
-    )
-    .expect("active move target");
-    assert!((clamped.current().as_amps() - 10.0 / 0.6075).abs() < 0.0001);
-}
-
-#[test]
-fn inactive_move_resets_integral_and_requests_no_current() {
-    let mut move_integral =
-        REFLOAT_COMPAT_TORQUE_CONSTANT.torque_from_current(vescpkg_rs::Current::from_amps(1.0));
-    assert_eq!(
-        request_ready_current(
-            None,
-            &mut move_integral,
-            Speed::ZERO,
-            VescSeconds::from_seconds(0.1),
-            REFLOAT_COMPAT_TORQUE_CONSTANT,
-        ),
-        None
     );
-    assert_eq!(move_integral, vescpkg_rs::MotorTorque::ZERO);
+    assert!((clamped.current().as_amps() - 10.0 / 0.6075).abs() < 0.0001);
 }
 
 #[test]

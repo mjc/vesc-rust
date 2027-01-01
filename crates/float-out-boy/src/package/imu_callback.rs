@@ -1,5 +1,5 @@
 use super::FloatOutBoyShared;
-use super::motor_control::{MotorCommand, MotorControl, ParkingBrakeMode};
+use super::motor_control::{DriveSource, MotorCommand, MotorControl, ParkingBrakeMode};
 use super::state::frequency_tracker::{
     FrequencyTracker, LatencyTracker, TRACKING_POLICY, balance_filter_accel_smoothing,
     imu_start_frequency,
@@ -513,66 +513,69 @@ impl ImuCore {
 
         let ride_state = fast.ride_state;
         let (pitch, roll, balance_pitch) = if ride_state.mode() == FloatOutBoyMode::Flywheel {
-            let (pitch, roll) = cfg
-                .flywheel_offsets
-                .apply(ride_state.mode(), imu_pitch, imu_roll);
+            let (pitch, roll) = cfg.flywheel_offsets.apply(imu_pitch, imu_roll);
             (pitch, roll, pitch)
         } else {
             (imu_pitch, imu_roll, self.balance_filter.pitch())
         };
 
-        let requested_current = if ride_state.run_state() == FloatOutBoyRunState::Running {
-            let angular_rate = sample.angular_rate();
-            let darkride = ride_state.darkride();
-            let elapsed = sample.period();
-            let target_current = self.balance.advance_balance_loop_elapsed(
-                &cfg.active_balance_loop_config,
-                &LoopInput {
-                    setpoint: fast.setpoint_board,
-                    brake_tilt_setpoint: fast.setpoint_brake_tilt,
-                    balance_pitch,
-                    raw_pitch: pitch,
-                    pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
-                        imu_roll,
-                        angular_rate.pitch(),
-                        angular_rate.yaw(),
-                    )),
-                    motor_erpm: fast.electrical_speed,
-                    motor_current: fast.motor_current,
-                    motor_current_limits: fast.motor_current_limits,
-                    mode: ride_state.mode(),
-                    motor_torque_constant: fast.motor_torque_constant,
-                },
-                elapsed,
-            );
-            if fast.traction_control {
-                self.balance.balance_current = MotorCurrent::ZERO;
-            } else {
-                self.balance
-                    .smooth_current(darkride.apply_sign(target_current), elapsed);
+        let command = match (ride_state.run_state(), fast.move_target) {
+            (FloatOutBoyRunState::Running, _) => {
+                let angular_rate = sample.angular_rate();
+                let darkride = ride_state.darkride();
+                let elapsed = sample.period();
+                let target_current = self.balance.advance_balance_loop_elapsed(
+                    &cfg.active_balance_loop_config,
+                    &LoopInput {
+                        setpoint: fast.setpoint_board,
+                        brake_tilt_setpoint: fast.setpoint_brake_tilt,
+                        balance_pitch,
+                        raw_pitch: pitch,
+                        pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
+                            imu_roll,
+                            angular_rate.pitch(),
+                            angular_rate.yaw(),
+                        )),
+                        motor_erpm: fast.electrical_speed,
+                        motor_current: fast.motor_current,
+                        motor_current_limits: fast.motor_current_limits,
+                        mode: ride_state.mode(),
+                        motor_torque_constant: fast.motor_torque_constant,
+                    },
+                    elapsed,
+                );
+                if fast.traction_control {
+                    self.balance.balance_current = MotorCurrent::ZERO;
+                } else {
+                    self.balance
+                        .smooth_current(darkride.apply_sign(target_current), elapsed);
+                }
+                MotorCommand::Drive(DriveSource::Balance, self.balance.balance_current)
             }
-            Some(self.balance.balance_current)
-        } else if ride_state.run_state() == FloatOutBoyRunState::Ready {
-            request_ready_current(
-                fast.move_target,
-                &mut self.move_integral,
-                fast.vehicle_speed,
-                sample.period(),
-                fast.motor_torque_constant,
-            )
-        } else {
-            self.move_integral = MotorTorque::ZERO;
-            None
+            (FloatOutBoyRunState::Ready, Some(target)) => MotorCommand::Drive(
+                DriveSource::Remote,
+                request_ready_current(
+                    target,
+                    &mut self.move_integral,
+                    fast.vehicle_speed,
+                    sample.period(),
+                    fast.motor_torque_constant,
+                ),
+            ),
+            (FloatOutBoyRunState::Startup, _) | (FloatOutBoyRunState::Ready, None) => {
+                self.move_integral = MotorTorque::ZERO;
+                MotorCommand::IdleBrake(vescpkg_rs::BrakeCurrent::new(fast.brake_current.current()))
+            }
+            (FloatOutBoyRunState::Disabled, _) => {
+                self.move_integral = MotorTorque::ZERO;
+                MotorCommand::Disabled
+            }
         };
 
         let _ = self.motor_control.apply_command(
             motor,
-            MotorCommand::from_request(
-                ride_state.run_state(),
-                fast.parking_brake_mode,
-                fast.brake_current,
-                requested_current,
-            ),
+            command,
+            fast.parking_brake_mode,
             fast.smoothed_motor_erpm,
             now,
         );

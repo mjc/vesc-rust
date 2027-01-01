@@ -1,8 +1,8 @@
 //! Coverage for Float Out Boy package motor-control state.
 
 use super::{
-    FiniteCurrent, IdleBrakeState, MotorCommand, MotorControl, ParkingBrakeMode, ToneState,
-    ToneWave,
+    DriveSource, FiniteCurrent, IdleBrakeState, MotorCommand, MotorControl, ParkingBrakeMode,
+    ToneState, ToneWave,
 };
 use crate::protocol::FloatOutBoyRunState;
 use core::num::NonZeroU16;
@@ -30,12 +30,15 @@ impl MotorControl {
     ) -> bool {
         self.apply_command(
             motor,
-            MotorCommand::from_request(
-                run_state,
-                parking_brake_mode,
-                brake_current,
-                requested_current,
-            ),
+            match (run_state, requested_current) {
+                (FloatOutBoyRunState::Disabled, _) => MotorCommand::Disabled,
+                (FloatOutBoyRunState::Running, Some(current)) => {
+                    MotorCommand::Drive(DriveSource::Balance, current)
+                }
+                (_, Some(current)) => MotorCommand::Drive(DriveSource::Remote, current),
+                (_, None) => MotorCommand::IdleBrake(BrakeCurrent::new(brake_current.current())),
+            },
+            parking_brake_mode,
             abs_erpm,
             system_time_ticks,
         )
@@ -360,7 +363,6 @@ fn idle_brake_state_sync_and_apply_share_parking_brake_policy() {
     assert!(idle_brake.apply(
         firmware.motor(),
         Rpm::ZERO,
-        FloatOutBoyRunState::Ready,
         ParkingBrakeMode::IDLE,
         BrakeCurrent::new(Current::from_amps(50.0)),
         SystemInstant::from_ticks(5_500),
@@ -372,7 +374,6 @@ fn idle_brake_state_sync_and_apply_share_parking_brake_policy() {
     assert!(idle_brake.apply(
         firmware.motor(),
         Rpm::from_revolutions_per_minute(2_500.0),
-        FloatOutBoyRunState::Ready,
         ParkingBrakeMode::IDLE,
         BrakeCurrent::new(Current::from_amps(50.0)),
         SystemInstant::from_ticks(5_600),
@@ -406,11 +407,11 @@ fn apply_command_validates_finiteness_after_tone_mixing_and_disabled_ignores_ton
 
         assert!(!control.apply_command(
             firmware.motor(),
-            MotorCommand::Drive {
-                run_state: FloatOutBoyRunState::Running,
-                parking_brake_mode: mode,
-                current: MotorCurrent::new(Current::from_amps(5.0)),
-            },
+            MotorCommand::Drive(
+                DriveSource::Balance,
+                MotorCurrent::new(Current::from_amps(5.0))
+            ),
+            mode,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
         ));
@@ -431,11 +432,11 @@ fn apply_command_validates_finiteness_after_tone_mixing_and_disabled_ignores_ton
         );
         assert!(!overflow_control.apply_command(
             overflow_firmware.motor(),
-            MotorCommand::Drive {
-                run_state: FloatOutBoyRunState::Running,
-                parking_brake_mode: ParkingBrakeMode::ALWAYS,
-                current: MotorCurrent::new(Current::from_amps(f32::MAX)),
-            },
+            MotorCommand::Drive(
+                DriveSource::Balance,
+                MotorCurrent::new(Current::from_amps(f32::MAX))
+            ),
+            ParkingBrakeMode::ALWAYS,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
         ));
@@ -460,6 +461,7 @@ fn apply_command_validates_finiteness_after_tone_mixing_and_disabled_ignores_ton
         assert!(disabled_control.apply_command(
             disabled_firmware.motor(),
             MotorCommand::Disabled,
+            ParkingBrakeMode::IDLE,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
         ));
@@ -472,6 +474,7 @@ fn apply_command_validates_finiteness_after_tone_mixing_and_disabled_ignores_ton
         assert!(!disabled_control.apply_command(
             disabled_firmware.motor(),
             MotorCommand::Disabled,
+            ParkingBrakeMode::IDLE,
             Rpm::ZERO,
             SystemInstant::from_ticks(0),
         ));
@@ -506,11 +509,8 @@ fn finite_current_try_new_rejects_non_finite_values() {
     };
     assert!(!idle_nan_tone.apply_command(
         firmware.motor(),
-        MotorCommand::IdleBrake {
-            run_state: FloatOutBoyRunState::Ready,
-            parking_brake_mode: ParkingBrakeMode::ALWAYS,
-            brake_current: BrakeCurrent::new(Current::from_amps(50.0)),
-        },
+        MotorCommand::IdleBrake(BrakeCurrent::new(Current::from_amps(50.0))),
+        ParkingBrakeMode::ALWAYS,
         Rpm::ZERO,
         SystemInstant::from_ticks(0),
     ));

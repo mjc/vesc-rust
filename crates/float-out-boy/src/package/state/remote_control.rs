@@ -164,27 +164,21 @@ pub(super) struct RemoteControlState {
 }
 
 pub(in crate::package) fn request_ready_current(
-    move_target: Option<Speed>,
+    target: Speed,
     move_integral: &mut MotorTorque,
     vehicle_speed: Speed,
     elapsed: VescSeconds,
     torque_constant: MotorTorqueConstant,
-) -> Option<MotorCurrent> {
-    let Some(target) = move_target else {
-        *move_integral = MotorTorque::ZERO;
-        return None;
-    };
+) -> MotorCurrent {
     let error = target.as_kilometers_per_hour() - vehicle_speed.as_kilometers_per_hour();
     let integral = (move_integral.as_newton_meters() + error * elapsed.as_seconds()).clamp(
         -REMOTE_MOVE_INTEGRAL_LIMIT_NEWTON_METERS,
         REMOTE_MOVE_INTEGRAL_LIMIT_NEWTON_METERS,
     );
     *move_integral = MotorTorque::from_newton_meters(integral);
-    Some(
-        torque_constant.motor_current_from_torque(MotorTorque::from_newton_meters(
-            (1.2 * error + integral).clamp(-10.0, 10.0),
-        )),
-    )
+    torque_constant.motor_current_from_torque(MotorTorque::from_newton_meters(
+        (1.2 * error + integral).clamp(-10.0, 10.0),
+    ))
 }
 
 impl RemoteControlState {

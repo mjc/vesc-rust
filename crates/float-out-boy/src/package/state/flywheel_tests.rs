@@ -240,11 +240,10 @@ fn flywheel_reuses_calibration_until_valid_forced_recalibration() {
     state.all_data_payloads = ready_at(Angle::from_degrees(30.0), Angle::from_degrees(20.0));
 
     assert!(send_flywheel(&mut state, firmware.telemetry(), &start));
-    let reused = state.flywheel_attitude(
-        FloatOutBoyMode::Flywheel,
-        Angle::from_degrees(30.0),
-        Angle::from_degrees(20.0),
-    );
+    let reused = state
+        .flywheel
+        .offsets()
+        .apply(Angle::from_degrees(30.0), Angle::from_degrees(20.0));
     assert_f32_eq!(reused.0.as_degrees(), 50.0);
     assert_f32_eq!(reused.1.as_degrees(), 10.0);
 
@@ -255,11 +254,10 @@ fn flywheel_reuses_calibration_until_valid_forced_recalibration() {
         firmware.telemetry(),
         &flywheel_packet(&[0x82, 0, 0, 0, 0, 1,]),
     ));
-    let recalibrated = state.flywheel_attitude(
-        FloatOutBoyMode::Flywheel,
-        Angle::from_degrees(85.0),
-        Angle::from_degrees(30.0),
-    );
+    let recalibrated = state
+        .flywheel
+        .offsets()
+        .apply(Angle::from_degrees(85.0), Angle::from_degrees(30.0));
     assert!(recalibrated.0.as_degrees().abs() < 0.000_01);
     assert!(recalibrated.1.as_degrees().abs() < 0.000_01);
 }
@@ -559,11 +557,7 @@ fn flywheel_roll_wrap_uses_float_out_boy_strict_boundaries() {
         &flywheel_packet(&[0x81, 0, 0, 0, 0, 1])
     ));
 
-    let transformed_roll = |roll| {
-        state
-            .flywheel_attitude(FloatOutBoyMode::Flywheel, Angle::ZERO, roll)
-            .1
-    };
+    let transformed_roll = |roll| state.flywheel.offsets().apply(Angle::ZERO, roll).1;
 
     assert_eq!(
         transformed_roll(Angle::from_degrees(-200.0)),
@@ -720,16 +714,14 @@ fn flywheel_konami_uses_the_typed_start_path_after_invalid_sequence_reset() {
         direct.main_to_imu_cfg_payload().active_balance_loop_config
     );
     assert_eq!(
-        konami.flywheel_attitude(
-            FloatOutBoyMode::Flywheel,
-            Angle::from_degrees(80.0),
-            Angle::ZERO,
-        ),
-        direct.flywheel_attitude(
-            FloatOutBoyMode::Flywheel,
-            Angle::from_degrees(80.0),
-            Angle::ZERO,
-        ),
+        konami
+            .flywheel
+            .offsets()
+            .apply(Angle::from_degrees(80.0), Angle::ZERO,),
+        direct
+            .flywheel
+            .offsets()
+            .apply(Angle::from_degrees(80.0), Angle::ZERO,),
     );
 }
 
@@ -796,7 +788,7 @@ fn flywheel_konami_calibrates_with_the_current_imu_pitch_and_roll() {
     }
 
     assert_eq!(
-        state.flywheel_attitude(FloatOutBoyMode::Flywheel, current_pitch, current_roll),
+        state.flywheel.offsets().apply(current_pitch, current_roll),
         (Angle::ZERO, Angle::ZERO),
     );
 }
@@ -1105,11 +1097,10 @@ fn uncalibrated_flywheel_attitude_preserves_raw_angles_until_calibrated() {
     ));
 
     assert_eq!(
-        state.flywheel_attitude(
-            FloatOutBoyMode::Flywheel,
-            Angle::from_degrees(15.0),
-            Angle::from_degrees(7.0),
-        ),
+        state
+            .flywheel
+            .offsets()
+            .apply(Angle::from_degrees(15.0), Angle::from_degrees(7.0),),
         (Angle::from_degrees(15.0), Angle::from_degrees(7.0)),
     );
 }

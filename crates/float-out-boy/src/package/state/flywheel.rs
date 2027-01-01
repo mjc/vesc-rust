@@ -16,15 +16,7 @@ impl FloatOutBoyFlywheelOffsets {
         Self(Some((pitch, roll)))
     }
 
-    pub(in crate::package) fn apply(
-        self,
-        mode: FloatOutBoyMode,
-        pitch: Angle,
-        roll: Angle,
-    ) -> (Angle, Angle) {
-        if mode != FloatOutBoyMode::Flywheel {
-            return (pitch, roll);
-        }
+    pub(in crate::package) fn apply(self, pitch: Angle, roll: Angle) -> (Angle, Angle) {
         let Some((pitch_offset, roll_offset)) = self.0 else {
             return (pitch, roll);
         };
@@ -270,14 +262,5 @@ impl FloatOutBoyPackageState {
             config.kp2 = flywheel.config.kp2();
         }
         config
-    }
-
-    pub(super) fn flywheel_attitude(
-        &self,
-        mode: FloatOutBoyMode,
-        pitch: Angle,
-        roll: Angle,
-    ) -> (Angle, Angle) {
-        self.flywheel.offsets.apply(mode, pitch, roll)
     }
 }
