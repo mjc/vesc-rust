@@ -323,10 +323,6 @@ impl FloatOutBoyPackageState {
         self.handle_imu_control_sample_with_inputs(sample, imu.pitch(), imu.roll(), motor, now);
     }
 
-    pub(super) fn balance_loop(&self) -> LoopState {
-        self.test_imu.balance_loop()
-    }
-
     pub(in crate::package) fn handle_imu_control_sample_with_inputs(
         &mut self,
         sample: ImuReadSample,

@@ -934,7 +934,7 @@ pub(super) fn refresh(
     if phase.startup_became_ready || transition == FloatOutBoyStateTransition::Engage {
         // Upstream `reset_runtime_vars` clears control-loop history and seeds only
         // the board setpoint from the current balance pitch.
-        state.set_balance_loop(super::LoopState::default());
+        state.reset_balance_loop();
         state
             .reverse_stop
             .reset(telemetry.signed_trip_distance.distance());

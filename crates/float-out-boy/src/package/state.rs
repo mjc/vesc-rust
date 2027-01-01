@@ -1096,16 +1096,17 @@ impl FloatOutBoyPackageState {
         (0.0..IMU_TIMEOUT.as_seconds()).contains(&sample_age.as_seconds())
     }
 
-    fn set_balance_loop(&mut self, balance: LoopState) {
+    fn reset_balance_loop(&mut self) {
+        let balance = LoopState::default();
         self.all_data_payloads.balance_current = balance.balance_current;
         self.all_data_payloads.booster_torque = balance.booster_torque;
-        if balance == LoopState::default() {
-            self.update_imu_events(|events| {
-                events.balance_reset_epoch = events.balance_reset_epoch.wrapping_add(1);
-            });
-        }
+        self.update_imu_events(|events| {
+            events.balance_reset_epoch = events.balance_reset_epoch.wrapping_add(1);
+        });
         #[cfg(test)]
-        self.test_imu.set_balance_loop(balance);
+        {
+            self.test_imu.balance = balance;
+        }
     }
 
     pub(crate) fn initialize_frequency_tracking(

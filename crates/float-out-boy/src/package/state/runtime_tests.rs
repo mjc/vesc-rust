@@ -212,7 +212,8 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
     // `third_party/float-out-boy/src/main.c:249-252`.
     assert_f32_eq!(payloads.balance_current().current().as_amps(), 0.0);
     assert_f32_eq!(payloads.booster_torque().as_newton_meters(), 0.0);
-    assert_eq!(state.balance_loop(), crate::balance::LoopState::default());
+    assert_eq!(state.test_imu.balance, crate::balance::LoopState::default());
+    assert_eq!(state.imu_events.balance_reset_epoch, 1);
     let expected_startup_setpoint = Angle::from_radians(1.2).as_degrees();
     assert!((payloads.setpoints().board().as_degrees() - expected_startup_setpoint).abs() < 0.0001);
     for setpoint in [
@@ -407,7 +408,8 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     ] {
         assert_f32_eq!(setpoint.as_degrees(), 0.0);
     }
-    assert_eq!(state.balance_loop(), crate::balance::LoopState::default());
+    assert_eq!(state.test_imu.balance, crate::balance::LoopState::default());
+    assert_eq!(state.imu_events.balance_reset_epoch, 1);
     assert_eq!(
         state.motor_kinematics.motion.average(),
         vescpkg_rs::RpmPerSecond::ZERO

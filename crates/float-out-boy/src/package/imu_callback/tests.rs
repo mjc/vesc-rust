@@ -2,7 +2,7 @@ use super::{
     FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, ImuTone, ImuToneCommand,
     MainToImuConfigPayload, MainToImuControl, MainToImuEventsPayload, MainToImuFast,
 };
-use crate::balance::{BalanceFilter, LoopState};
+use crate::balance::BalanceFilter;
 use crate::config::FloatOutBoyConfigImage;
 use crate::package::FloatOutBoyPackageState;
 use crate::package::test_support::{balance_filter_with_pitch, board, edit_config, run_in_package};
@@ -34,14 +34,6 @@ impl ImuCore {
         self.last_control.fast = control.fast;
         self.last_control.cfg = control.cfg;
         self.apply_control_update(Some(&control.events));
-    }
-
-    pub(in crate::package) fn balance_loop(&self) -> LoopState {
-        self.balance
-    }
-
-    pub(in crate::package) fn set_balance_loop(&mut self, balance: LoopState) {
-        self.balance = balance;
     }
 }
 

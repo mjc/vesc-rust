@@ -601,11 +601,13 @@ fn darkride_balance_fixture(
         MotorCurrentLimit::new(Current::from_amps(limits.0)),
         MotorCurrentLimit::new(Current::from_amps(limits.1)),
     );
-    state.set_balance_loop(crate::balance::LoopState {
+    state.test_imu.balance = crate::balance::LoopState {
         balance_current: MotorCurrent::new(Current::from_amps(seeded_balance_amps)),
         softstart_pid_limit: MotorCurrent::new(Current::from_amps(100.0)),
         ..crate::balance::LoopState::default()
-    });
+    };
+    state.all_data_payloads.balance_current = state.test_imu.balance.balance_current;
+    state.all_data_payloads.booster_torque = state.test_imu.balance.booster_torque;
     state
 }
 
