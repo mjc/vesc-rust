@@ -161,12 +161,32 @@ fn booster_telemetry_reports_newton_meters_separately_from_motor_current() {
         realtime_value(
             &payloads,
             FloatOutBoyRealtimeDataItem::BoosterTorque,
-            live_values(remote, 0.002, 500.0, 1.0),
+            &live_values(remote, 0.002, 500.0, 1.0),
         ),
         4.0,
     );
     let legacy = encode_float_out_boy_get_realtime_data_response(&payloads);
     assert_f32_be(&legacy, 60, 4.0);
+}
+
+#[test]
+fn legacy_realtime_reserves_a_complete_frame_before_writing() {
+    let payloads = sample_all_data_payloads();
+    let encode = |out: &mut [u8]| {
+        encode_float_out_boy_get_realtime_data_response_into(
+            &payloads,
+            SignedRatio::from_ratio_const(0.0),
+            0.0,
+            out,
+        )
+    };
+    let mut out = [0xa5; 80];
+    for len in 0..72 {
+        assert!(encode(&mut out[..len]).is_err());
+        assert_eq!(out, [0xa5; 80]);
+    }
+    assert_eq!(encode(&mut out), Ok(72));
+    assert_eq!(&out[72..], &[0xa5; 8]);
 }
 
 #[test]
@@ -185,7 +205,7 @@ fn realtime_encoders_use_live_remote_input_like_float_out_boy() {
         realtime_value(
             &payloads,
             FloatOutBoyRealtimeDataItem::RemoteInput,
-            live_values(input, 0.002, 500.0, 1.0),
+            &live_values(input, 0.002, 500.0, 1.0),
         ),
         0.5,
     );
@@ -375,7 +395,7 @@ fn selected_realtime_mask1_bits_project_the_typed_realtime_inventory() {
         );
 
         assert_eq!(bytes.len(), 19, "mask1 bit {bit}");
-        assert_f32_auto_be(&bytes, 15, realtime_value(&payloads, item, live));
+        assert_f32_auto_be(&bytes, 15, realtime_value(&payloads, item, &live));
     }
 }
 
@@ -502,7 +522,7 @@ fn assert_decoded_mask1_all(
     float_tolerance: f32,
 ) {
     use FloatOutBoyRealtimeDataItem as Item;
-    let val = |item| realtime_value(payloads, item, live);
+    let val = |item| realtime_value(payloads, item, &live);
     let expected_m1 = [
         val(Item::MotorSpeed),
         val(Item::MotorErpm),

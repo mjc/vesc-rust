@@ -45,17 +45,14 @@ impl FloatOutBoyRealtimeSelectedRequest {
     /// A partial second mask is ignored; all four bytes must be present.
     #[must_use]
     pub fn parse(payload: &[u8]) -> Option<Self> {
-        let [flags, a, b, c, d, rest @ ..] = payload else {
-            return None;
-        };
+        let (flags, bytes) = payload.split_first()?;
+        let (mask1, rest) = bytes.split_first_chunk()?;
         let mask2 = rest
             .first_chunk::<4>()
             .map_or(0, |bytes| u32::from_be_bytes(*bytes));
         Some(Self(refloat_protocol::RealtimeRequest {
             control_flags: refloat_protocol::RtControlFlags::from_bits_retain(*flags),
-            mask1: refloat_protocol::RtMask1::from_bits_retain(u32::from_be_bytes([
-                *a, *b, *c, *d,
-            ])),
+            mask1: refloat_protocol::RtMask1::from_bits_retain(u32::from_be_bytes(*mask1)),
             mask2: refloat_protocol::RtMask2::from_bits_retain(mask2),
         }))
     }
@@ -223,7 +220,7 @@ macro_rules! realtime_data_items {
         pub fn realtime_value(
             $payloads: &RideData,
             item: FloatOutBoyRealtimeDataItem,
-            $live: FloatOutBoyRealtimeLiveValues,
+            $live: &FloatOutBoyRealtimeLiveValues,
         ) -> f32 {
             match item {
                 $(FloatOutBoyRealtimeDataItem::$always => $always_value,)+

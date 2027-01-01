@@ -1,8 +1,7 @@
 //! Float Out Boy cutoff command 33 mask-selected realtime encoding.
 
 use super::{
-    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_DATA_ITEMS,
-    FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataLiveValues, FloatOutBoyAppDataCommand,
+    FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAllDataLiveValues, FloatOutBoyAppDataCommand,
     FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues,
     FloatOutBoyRealtimePrecision, FloatOutBoyRealtimeSelectedData, realtime_value,
 };
@@ -15,27 +14,44 @@ use vescpkg_rs::GnssSnapshot;
 #[cfg(test)]
 pub const FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY: usize = 188;
 
-fn append_masked_items(
-    writer: &mut BeWriter<'_>,
-    mask: RtMask1,
-    start_shift: u32,
-    items: &[FloatOutBoyRealtimeDataItem],
-    precision: FloatOutBoyRealtimePrecision,
-    payloads: &RideData,
-    live: &FloatOutBoyRealtimeLiveValues,
-) -> Result<(), CursorError> {
-    let mut selected = mask.bits().wrapping_shr(start_shift);
-    for &item in items {
-        if selected == 0 {
-            break;
-        }
-        if selected & 1 != 0 {
-            precision.write(writer, realtime_value(payloads, item, *live))?;
-        }
-        selected >>= 1;
-    }
-    Ok(())
+// Command 33 packs numeric fields consecutively from mask 1 bit 6.
+// State of charge comes from live firmware telemetry, outside the ID list.
+enum SelectedValue {
+    Realtime(FloatOutBoyRealtimeDataItem),
+    BatterySoc,
 }
+
+const MASK1_VALUES: [SelectedValue; 25] = {
+    use FloatOutBoyRealtimeDataItem as Item;
+    use SelectedValue::{BatterySoc, Realtime};
+    [
+        Realtime(Item::MotorSpeed),
+        Realtime(Item::MotorErpm),
+        Realtime(Item::MotorCurrent),
+        Realtime(Item::MotorDirectionalCurrent),
+        Realtime(Item::MotorFilteredCurrent),
+        Realtime(Item::MotorDutyCycle),
+        Realtime(Item::MotorBatteryVoltage),
+        Realtime(Item::MotorBatteryCurrent),
+        BatterySoc,
+        Realtime(Item::MotorMosfetTemperature),
+        Realtime(Item::MotorTemperature),
+        Realtime(Item::ImuPitch),
+        Realtime(Item::ImuBalancePitch),
+        Realtime(Item::ImuRoll),
+        Realtime(Item::FootpadAdc1),
+        Realtime(Item::FootpadAdc2),
+        Realtime(Item::RemoteInput),
+        Realtime(Item::Setpoint),
+        Realtime(Item::AtrSetpoint),
+        Realtime(Item::BrakeTiltSetpoint),
+        Realtime(Item::TorqueTiltSetpoint),
+        Realtime(Item::TurnTiltSetpoint),
+        Realtime(Item::RemoteSetpoint),
+        Realtime(Item::BalanceCurrent),
+        Realtime(Item::ControlFrequency),
+    ]
+};
 
 /// Encode one cutoff command 33 response directly into `out`.
 ///
@@ -82,15 +98,29 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_ref_into(
         header,
         &live.with_temperatures(telemetry.temperatures()),
     )?;
-    append_mask2(
-        &mut writer,
-        request.mask2(),
-        request.precision(),
-        payloads,
-        telemetry,
-        selected.gnss(),
-    )?;
+    if !request.mask2().is_empty() {
+        append_mask2(
+            &mut writer,
+            request.mask2(),
+            request.precision(),
+            payloads,
+            telemetry,
+            selected.gnss(),
+        )?;
+    }
     Ok(writer.written())
+}
+
+// Each group starts at its first wire bit. Pop the lowest set bit to
+// preserve wire order. Zero and bits beyond the group end the walk.
+fn selected_values<T, const N: usize>(mut bits: u32, fields: &[T; N]) -> impl Iterator<Item = &T> {
+    const { assert!(N <= 32) }
+    core::iter::from_fn(move || {
+        let index = usize::from(bits.trailing_zeros().to_le_bytes()[0]);
+        let field = fields.get(index)?;
+        bits &= bits.wrapping_sub(1);
+        Some(field)
+    })
 }
 
 fn append_mask1(
@@ -108,45 +138,15 @@ fn append_mask1(
     if mask.contains(RtMask1::STATE_FLAGS) {
         writer.write_u32(header.state_flags_compat())?;
     }
-    append_masked_items(
-        writer,
-        mask,
-        6,
-        &FLOAT_OUT_BOY_REALTIME_DATA_ITEMS[3..11],
-        precision,
-        payloads,
-        live,
-    )?;
-    if mask.contains(RtMask1::BATTERY_SOC) {
-        precision.write(writer, telemetry.battery_level().as_fraction())?;
-    }
-    append_masked_items(
-        writer,
-        mask,
-        15,
-        &FLOAT_OUT_BOY_REALTIME_DATA_ITEMS[11..],
-        precision,
-        payloads,
-        live,
-    )?;
-    append_masked_items(
-        writer,
-        mask,
-        23,
-        &FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS[..7],
-        precision,
-        payloads,
-        live,
-    )?;
-    if mask.contains(RtMask1::LOOP_FREQUENCY) {
-        precision.write(
-            writer,
-            realtime_value(
-                payloads,
-                FloatOutBoyRealtimeDataItem::ControlFrequency,
-                *live,
-            ),
-        )?;
+    for field in selected_values(
+        mask.bits() >> RtMask1::SPEED.bits().trailing_zeros(),
+        &MASK1_VALUES,
+    ) {
+        let value = match field {
+            SelectedValue::Realtime(item) => realtime_value(payloads, *item, live),
+            SelectedValue::BatterySoc => telemetry.battery_level().as_fraction(),
+        };
+        precision.write(writer, value)?;
     }
     Ok(())
 }
@@ -159,79 +159,50 @@ fn append_mask2(
     telemetry: &FloatOutBoyAllDataLiveValues,
     gnss: Option<&GnssSnapshot>,
 ) -> Result<(), CursorError> {
-    if mask.is_empty() {
-        return Ok(());
-    }
     if mask.contains(RtMask2::ODOMETER) {
         writer.write_u32(super::truncating_u64_to_u32(
             telemetry.odometer().as_meters(),
         ))?;
     }
-    for (flag, value) in [
-        (
-            RtMask2::DISTANCE_ABS,
-            telemetry.distance_abs().distance().as_meters(),
-        ),
-        (
-            RtMask2::CHARGING_VOLTAGE,
-            payloads.charging_voltage().voltage().as_volts(),
-        ),
-        (
-            RtMask2::CHARGING_CURRENT,
-            payloads.charging_current().current().as_amps(),
-        ),
-        (
-            RtMask2::AMP_HOURS,
-            telemetry.discharged_charge().charge().as_amp_hours(),
-        ),
-        (
-            RtMask2::AMP_HOURS_CHARGED,
-            telemetry.charged_charge().charge().as_amp_hours(),
-        ),
-        (
-            RtMask2::WATT_HOURS,
-            telemetry.discharged_energy().energy().as_watt_hours(),
-        ),
-        (
-            RtMask2::WATT_HOURS_CHARGED,
-            telemetry.charged_energy().energy().as_watt_hours(),
-        ),
-    ] {
-        if mask.contains(flag) {
-            precision.write(writer, value)?;
+    let values = [
+        telemetry.distance_abs().distance().as_meters(),
+        payloads.charging_voltage().voltage().as_volts(),
+        payloads.charging_current().current().as_amps(),
+        telemetry.discharged_charge().charge().as_amp_hours(),
+        telemetry.charged_charge().charge().as_amp_hours(),
+        telemetry.discharged_energy().energy().as_watt_hours(),
+        telemetry.charged_energy().energy().as_watt_hours(),
+        telemetry
+            .foc_id_current()
+            .map_or(0.0, |current| current.current().as_amps()),
+    ];
+    for &value in selected_values(
+        mask.bits() >> RtMask2::DISTANCE_ABS.bits().trailing_zeros(),
+        &values,
+    ) {
+        precision.write(writer, value)?;
+    }
+    if let Some(gnss) = gnss {
+        if mask.contains(RtMask2::GNSS_LAT) {
+            writer.write_bytes(&gnss.latitude().as_degrees().to_be_bytes())?;
         }
-    }
-    if mask.contains(RtMask2::MOTOR_ID) {
-        precision.write(
-            writer,
-            telemetry
-                .foc_id_current()
-                .map_or(0.0, |current| current.current().as_amps()),
-        )?;
-    }
-    let Some(gnss) = gnss else {
-        return Ok(());
-    };
-    if mask.contains(RtMask2::GNSS_LAT) {
-        writer.write_bytes(&gnss.latitude().as_degrees().to_be_bytes())?;
-    }
-    if mask.contains(RtMask2::GNSS_LON) {
-        writer.write_bytes(&gnss.longitude().as_degrees().to_be_bytes())?;
-    }
-    for (flag, value) in [
-        (RtMask2::GNSS_ALTITUDE, gnss.altitude().as_meters()),
-        (
-            RtMask2::GNSS_SPEED,
+        if mask.contains(RtMask2::GNSS_LON) {
+            writer.write_bytes(&gnss.longitude().as_degrees().to_be_bytes())?;
+        }
+        let values = [
+            gnss.altitude().as_meters(),
             gnss.speed().as_meters_per_second() * 3.6,
-        ),
-        (RtMask2::GNSS_ACCURACY, gnss.hdop().as_unitless()),
-    ] {
-        if mask.contains(flag) {
+            gnss.hdop().as_unitless(),
+        ];
+        for &value in selected_values(
+            mask.bits() >> RtMask2::GNSS_ALTITUDE.bits().trailing_zeros(),
+            &values,
+        ) {
             precision.write(writer, value)?;
         }
-    }
-    if mask.contains(RtMask2::GNSS_LAST_UPDATE) {
-        writer.write_u32(gnss.last_update().as_ticks())?;
+        if mask.contains(RtMask2::GNSS_LAST_UPDATE) {
+            writer.write_u32(gnss.last_update().as_ticks())?;
+        }
     }
     Ok(())
 }

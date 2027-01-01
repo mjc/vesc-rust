@@ -399,16 +399,17 @@ where
         Command::PrintInfo | Command::Experiment => true,
         Command::RealtimeDataInternalIds => replies::realtime_ids(reply),
         Command::Info => replies::info(shared, ctx.fw, reply, payload),
-        Command::GetRtData => replies::legacy_realtime(shared, reply),
+        Command::GetRtData => replies::legacy_realtime(shared, reply).is_some(),
         Command::RealtimeDataInternal => {
-            replies::realtime_data(shared, *ctx.telemetry, reply, ctx.now)
+            replies::realtime_data(shared, *ctx.telemetry, reply, ctx.now).is_some()
         }
         Command::RealtimeData => {
             replies::realtime_selected(shared, ctx.fw, *ctx.telemetry, reply, payload, ctx.now)
+                .is_some()
         }
         Command::GetAllData => crate::protocol::parse_all_data_mode(payload)
             .map_or_else(invalid_length, |mode| {
-                replies::all_data(shared, *ctx.telemetry, reply, mode)
+                replies::all_data(shared, *ctx.telemetry, reply, mode).is_some()
             }),
         Command::AlertsList => handle_alerts_list_packet(shared, *ctx.telemetry, reply, payload),
         Command::LcmPoll => {

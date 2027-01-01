@@ -20,7 +20,8 @@ pub fn encode_float_out_boy_get_realtime_data_response_into(
     atr_accel_diff: f32,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
-    let mut writer = BeWriter::new(out);
+    let error = CursorError::new(out.len(), 72);
+    let frame = out.first_chunk_mut::<72>().ok_or(error)?;
     let ride_state = payloads.ride_state();
     let footpad = payloads.footpad();
     let setpoints = payloads.setpoints();
@@ -30,17 +31,15 @@ pub fn encode_float_out_boy_get_realtime_data_response_into(
     // writes this legacy 72-byte payload at `third_party/float-out-boy/src/main.c:1267-1310`.
     // Its IMU fields are degree-valued because `imu_update` converts them at
     // `third_party/float-out-boy/src/imu.c:35-41`.
-    writer.write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)?;
-    writer.write_u8(FloatOutBoyAppDataCommand::GetRtData.id())?;
-    for value in [
+    frame[0] = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
+    frame[1] = FloatOutBoyAppDataCommand::GetRtData.id();
+    let attitude: [f32; 3] = [
         payloads.balance_current().current().as_amps(),
         payloads.balance_pitch().as_degrees(),
         payloads.roll().as_degrees(),
-    ] {
-        writer.write_float32_auto(value)?;
-    }
-
-    writer.write_bytes(&compat_state_and_switch_bytes(payloads))?;
+    ];
+    write_float32s(&mut frame[2..14], &attitude);
+    [frame[14], frame[15]] = compat_state_and_switch_bytes(payloads);
     let (slot1, slot2) = match ride_state.charging() {
         FloatOutBoyChargingState::Charging => (
             payloads.charging_current().current().as_amps(),
@@ -51,7 +50,7 @@ pub fn encode_float_out_boy_get_realtime_data_response_into(
             payloads.directional_motor_current().current().as_amps(),
         ),
     };
-    for value in [
+    let values: [f32; 14] = [
         footpad.left_voltage().as_volts(),
         footpad.right_voltage().as_volts(),
         setpoints.board().as_degrees(),
@@ -66,11 +65,16 @@ pub fn encode_float_out_boy_get_realtime_data_response_into(
         slot1,
         slot2,
         remote_input.as_ratio(),
-    ] {
-        writer.write_float32_auto(value)?;
-    }
+    ];
+    write_float32s(&mut frame[16..], &values);
+    Ok(frame.len())
+}
 
-    Ok(writer.written())
+fn write_float32s(out: &mut [u8], values: &[f32]) {
+    debug_assert_eq!(out.len(), core::mem::size_of_val(values));
+    for (dst, &value) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *dst = vesc_protocol::buffer::float32_auto_bits(value).to_be_bytes();
+    }
 }
 
 /// Encode FOB's command-31 realtime response directly into `out`.
@@ -116,11 +120,11 @@ pub(crate) fn encode_float_out_boy_realtime_data_response_ref_into(
     writer.write_u32(header.state_flags_compat())?;
 
     for &item in &FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
-        writer.write_float16_auto(realtime_value(payloads, item, *live))?;
+        writer.write_float16_auto(realtime_value(payloads, item, live))?;
     }
     if running {
         for &item in &FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS {
-            writer.write_float16_auto(realtime_value(payloads, item, *live))?;
+            writer.write_float16_auto(realtime_value(payloads, item, live))?;
         }
     }
     if charging {

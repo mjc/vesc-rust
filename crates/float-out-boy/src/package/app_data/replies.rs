@@ -137,15 +137,15 @@ pub(in crate::package) fn all_data(
     telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
     mode: u8,
-) -> bool {
+) -> Option<()> {
     match telemetry.firmware_fault() {
-        FirmwareFault::Unknown => return false,
+        FirmwareFault::Unknown => return None,
         FirmwareFault::Active(fault) => {
             return reply
                 .write_bytes(&encode_float_out_boy_all_data_fault_response(
                     fault.wire_code(),
                 ))
-                .is_ok();
+                .ok();
         }
         FirmwareFault::None => {}
     }
@@ -164,9 +164,7 @@ pub(in crate::package) fn all_data(
             | RtMask2::WATT_HOURS_CHARGED;
     }
     let mut scratch = ReplyScratch::new();
-    let Some(MergedSnapshot { data, details, .. }) = scratch.read(shared) else {
-        return false;
-    };
+    let MergedSnapshot { data, details, .. } = scratch.read(shared)?;
     let duty = details.motor_duty_raw;
     let mut live = FloatOutBoyAllDataLiveValues::default();
     sample_telemetry_into(data, telemetry, mask1, mask2, &mut live);
@@ -179,7 +177,7 @@ pub(in crate::package) fn all_data(
             data.encode_response_ref_into(&live, mode, buf)
                 .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
-        .is_ok()
+        .ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -214,11 +212,9 @@ pub(in crate::package) fn info(
 pub(in crate::package) fn legacy_realtime(
     shared: &FloatOutBoyShared,
     reply: &mut AppDataReply<'_>,
-) -> bool {
+) -> Option<()> {
     let mut ride = MaybeUninit::uninit();
-    let Some((data, snapshot)) = shared.ride_telemetry.read_into_uninit(&mut ride) else {
-        return false;
-    };
+    let (data, snapshot) = shared.ride_telemetry.read_into_uninit(&mut ride)?;
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_get_realtime_data_response_into(
@@ -229,7 +225,7 @@ pub(in crate::package) fn legacy_realtime(
             )
             .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
-        .is_ok()
+        .ok()
 }
 
 // Keep the ID table copy isolated to this command's frame.
@@ -248,13 +244,11 @@ pub(in crate::package) fn realtime_data(
     telemetry: FirmwareMotorTelemetry,
     reply: &mut AppDataReply<'_>,
     now: &mut impl FnMut() -> SystemInstant,
-) -> bool {
+) -> Option<()> {
     let timestamp = now();
     let recorder_flags = shared.data_recorder_flags_lock_free();
     let mut scratch = ReplyScratch::new();
-    let Some(MergedSnapshot { data, details, imu }) = scratch.read(shared) else {
-        return false;
-    };
+    let MergedSnapshot { data, details, imu } = scratch.read(shared)?;
     let header =
         realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
     let tail = FloatOutBoyRealtimeTail::new(details.active_alert_mask, details.firmware_fault_code);
@@ -265,7 +259,7 @@ pub(in crate::package) fn realtime_data(
             encode_float_out_boy_realtime_data_response_ref_into(data, header, tail, &live, buf)
                 .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
-        .is_ok()
+        .ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -293,21 +287,15 @@ pub(in crate::package) fn realtime_selected(
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
     now: &mut impl FnMut() -> SystemInstant,
-) -> bool {
-    let Some(request) = FloatOutBoyRealtimeSelectedRequest::parse(payload) else {
-        return false;
-    };
-    let Some(selected) = request.with_gnss(|| fw.gnss().snapshot().ok()) else {
-        return false;
-    };
+) -> Option<()> {
+    let request = FloatOutBoyRealtimeSelectedRequest::parse(payload)?;
+    let selected = request.with_gnss(|| fw.gnss().snapshot().ok())?;
     let mask1 = request.mask1();
     let mask2 = request.mask2();
     let timestamp = now();
     let recorder_flags = shared.data_recorder_flags_lock_free();
     let mut scratch = ReplyScratch::new();
-    let Some(MergedSnapshot { data, details, imu }) = scratch.read(shared) else {
-        return false;
-    };
+    let MergedSnapshot { data, details, imu } = scratch.read(shared)?;
     let header =
         realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
     let live = selected_live_values(imu.imu_frequency, details.remote_input);
@@ -320,7 +308,7 @@ pub(in crate::package) fn realtime_selected(
             )
             .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
-        .is_ok()
+        .ok()
 }
 
 fn selected_live_values(
