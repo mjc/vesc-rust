@@ -296,13 +296,8 @@ pub(in crate::package) fn realtime_selected(
     let Some(request) = FloatOutBoyRealtimeSelectedRequest::parse(payload) else {
         return false;
     };
-    let gnss = if request.selects_gnss() {
-        let Ok(snapshot) = fw.gnss().snapshot() else {
-            return false;
-        };
-        Some(snapshot)
-    } else {
-        None
+    let Some(selected) = request.with_gnss(|| fw.gnss().snapshot().ok()) else {
+        return false;
     };
     let mask1 = request.mask1();
     let mask2 = request.mask2();
@@ -320,13 +315,7 @@ pub(in crate::package) fn realtime_selected(
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_realtime_selected_response_ref_into(
-                request,
-                data,
-                &sampled,
-                &header,
-                &live,
-                gnss.as_ref(),
-                buf,
+                &selected, data, &sampled, &header, &live, buf,
             )
             .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })

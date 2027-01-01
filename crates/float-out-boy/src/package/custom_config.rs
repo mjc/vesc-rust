@@ -25,6 +25,11 @@ pub(super) struct PendingConfigMailbox {
     inner: ConfigMailbox<PackedWords<CONFIG_SEQLOCK_WORDS>>,
 }
 
+/// Only the mailbox can issue an acknowledgement for a staged generation.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct PendingConfigAck(u32);
+
 /// A stable snapshot whose bytes were validated before publication.
 pub(super) struct ValidatedConfigSnapshot<'a>(&'a [u8; FLOAT_OUT_BOY_CONFIG_LEN]);
 
@@ -55,30 +60,35 @@ impl PendingConfigMailbox {
     }
 
     #[cfg(test)]
-    pub(super) fn stage_for_test(&self, bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) -> u32 {
+    pub(super) fn stage_for_test(
+        &self,
+        bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    ) -> PendingConfigAck {
         validate_custom_config_candidate(bytes, crate::protocol::FloatOutBoyMode::Normal)
             .expect("test image must validate");
-        ValidatedConfig {
-            image: ValidatedConfigSnapshot(bytes),
-            is_running: false,
-        }
-        .stage(self)
+        PendingConfigAck(
+            ValidatedConfig {
+                image: ValidatedConfigSnapshot(bytes),
+                is_running: false,
+            }
+            .stage(self),
+        )
     }
 
-    pub(super) fn mark_applied(&self, seq: u32) {
+    pub(super) fn mark_applied(&self, PendingConfigAck(seq): PendingConfigAck) {
         self.inner.mark_applied(seq);
     }
 
     pub(super) fn with_unapplied<R>(
         &self,
-        f: impl FnOnce(u32, &ValidatedConfigSnapshot<'_>) -> R,
+        f: impl FnOnce(PendingConfigAck, &ValidatedConfigSnapshot<'_>) -> R,
     ) -> Option<R> {
         self.inner
             .with_unapplied(|seq, words| {
                 words.with_bytes_le(|bytes| {
                     // The packed representation always contains the full wire image.
                     let raw = bytes.first_chunk::<FLOAT_OUT_BOY_CONFIG_LEN>()?;
-                    Some(f(seq, &ValidatedConfigSnapshot(raw)))
+                    Some(f(PendingConfigAck(seq), &ValidatedConfigSnapshot(raw)))
                 })
             })
             .flatten()

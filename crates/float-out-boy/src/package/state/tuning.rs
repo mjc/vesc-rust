@@ -21,10 +21,10 @@ enum ScaleKind {
 #[derive(Clone, Copy)]
 struct ScaledSpec {
     slot: ConfigWireSlot,
-    idx: u8,
-    shift: u8,
+    bit: u8,
     mask: u8,
-    scale: i16,
+    // All legacy scales are multiples of ten, checked when the table is built.
+    scale_tens: u8,
     add: i16,
     kind: ScaleKind,
 }
@@ -35,13 +35,18 @@ macro_rules! scaled_specs {
             slot: {
                 let slot = config_wire_slot($field);
                 assert!(!slot.is_byte_wide());
-                assert!(!slot.is_u16() || ($scale >= 0 && $offset >= 0));
+                assert!(!slot.is_u16() || $offset >= 0);
+                assert!($shift < 8);
                 slot
             },
-            idx: $idx,
-            shift: $shift,
+            bit: $idx * 8 + $shift,
             mask: $mask,
-            scale: $scale,
+            scale_tens: {
+                let scale: u16 = $scale;
+                let [tens, high] = (scale / 10).to_le_bytes();
+                assert!(scale % 10 == 0 && high == 0);
+                tens
+            },
             add: $offset,
             kind: ScaleKind::$kind,
         }),*]
@@ -63,10 +68,10 @@ impl FloatOutBoyConfig {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn apply_scaled(&mut self, payload: &[u8], specs: &[ScaledSpec]) {
         for &spec in specs {
-            let Some(&byte) = payload.get(usize::from(spec.idx)) else {
+            let Some(&byte) = payload.get(usize::from(spec.bit / 8)) else {
                 continue;
             };
-            let value = (byte >> spec.shift) & spec.mask;
+            let value = (byte >> (spec.bit % 8)) & spec.mask;
             let add = match spec.kind {
                 ScaleKind::Set => spec.add,
                 ScaleKind::NzOffset => {
@@ -83,7 +88,12 @@ impl FloatOutBoyConfig {
                     spec.add
                 }
             };
-            self.set_scaled(spec.slot, value, spec.scale, add);
+            self.set_scaled(
+                spec.slot,
+                value,
+                i16::from(spec.scale_tens).saturating_mul(10),
+                add,
+            );
         }
     }
 
@@ -123,25 +133,25 @@ const ATR_FILTER_LIMIT_SPECS: [ScaledSpec; 2] =
     scaled_specs![Set(24, 7, 4, 0x03, 100, 300), Set(26, 7, 6, 0x03, 100, 200),];
 
 const TORQUE_RUNTIME_SPECS: [ScaledSpec; 7] = scaled_specs![
-    Set(160, 12, 0, 0x0f, 50, 0),
-    Set(162, 12, 4, 0x0f, 50, 0),
-    Set(139, 13, 0, 0x0f, 30, 0),
-    Set(141, 13, 4, 0x0f, 30, 0),
-    Set(137, 14, 0, 0x0f, 50, 0),
-    Set(135, 14, 4, 0x0f, 100, 1_500),
-    Set(36, 15, 4, 0x0f, 100, 300),
+    Set(160, 0, 0, 0x0f, 50, 0),
+    Set(162, 0, 4, 0x0f, 50, 0),
+    Set(139, 1, 0, 0x0f, 30, 0),
+    Set(141, 1, 4, 0x0f, 30, 0),
+    Set(137, 2, 0, 0x0f, 50, 0),
+    Set(135, 2, 4, 0x0f, 100, 1_500),
+    Set(36, 3, 4, 0x0f, 100, 300),
 ];
 
 const BRAKE_RUNTIME_SPECS: [ScaledSpec; 2] =
-    scaled_specs![Set(14, 16, 0, 0x0f, 10, 10), Set(16, 16, 4, 0x0f, 10, 0),];
+    scaled_specs![Set(14, 0, 0, 0x0f, 10, 10), Set(16, 0, 4, 0x0f, 10, 0),];
 
 const EXTENDED_RUNTIME_SPECS: [ScaledSpec; 2] = scaled_specs![
-    SkipZero(12, 17, 0, 0x0f, 1_000, 10_000),
-    SkipZero(147, 17, 4, 0x0f, 100, 0),
+    SkipZero(12, 0, 0, 0x0f, 1_000, 10_000),
+    SkipZero(147, 0, 4, 0x0f, 100, 0),
 ];
 
 const ATR_SPEED_OVERRIDE_SPECS: [ScaledSpec; 2] =
-    scaled_specs![Set(24, 18, 0, 0x0f, 200, 0), Set(26, 18, 4, 0x0f, 200, 0),];
+    scaled_specs![Set(24, 1, 0, 0x0f, 200, 0), Set(26, 1, 4, 0x0f, 200, 0),];
 
 const TILT_SPECS: [ScaledSpec; 3] = scaled_specs![
     Set(64, 3, 0, 0xff, 10, 0),
@@ -190,45 +200,47 @@ const FULL_RES_RUNTIME_TUNE_LEN: usize =
     FULL_RES_RUNTIME_TUNE_OFFSET + FULL_RES_RUNTIME_TUNE_FIELD_COUNT * 2;
 
 #[derive(Clone, Copy)]
-enum FullResRule {
-    I16(ConfigWireSlot, i16, i16),
-    U16(ConfigWireSlot, u16, u16),
-    U8(ConfigWireSlot, u8, u8),
+struct FullResRule {
+    slot: ConfigWireSlot,
+    min: u16,
+    max: u16,
 }
 
 impl FullResRule {
     const fn i16(slot: ConfigWireSlot, min: i16, max: i16) -> Self {
         assert!(min <= max && !slot.is_u16() && !slot.is_byte_wide());
-        Self::I16(slot, min, max)
+        Self {
+            slot,
+            min: min.cast_unsigned(),
+            max: max.cast_unsigned(),
+        }
     }
 
     const fn u16(slot: ConfigWireSlot, min: u16, max: u16) -> Self {
         assert!(min <= max && slot.is_u16());
-        Self::U16(slot, min, max)
+        Self { slot, min, max }
     }
 
     const fn u8(slot: ConfigWireSlot, min: u8, max: u8) -> Self {
         assert!(min <= max && slot.is_byte_wide());
-        Self::U8(slot, min, max)
+        Self {
+            slot,
+            min: u16::from_le_bytes([min, 0]),
+            max: u16::from_le_bytes([max, 0]),
+        }
     }
 
     fn apply(self, config: &mut FloatOutBoyConfig, raw: [u8; 2]) {
-        // Bounds are checked in the constant table. Ord::clamp adds a panic path on ARM.
-        match self {
-            Self::I16(field, min, max) => {
-                config.set_slot_i16(field, i16::from_be_bytes(raw).max(min).min(max));
-            }
-            Self::U16(field, min, max) => {
-                config.set_slot_u16(field, u16::from_be_bytes(raw).max(min).min(max));
-            }
-            Self::U8(field, min, max) => {
-                let byte = u16::from_be_bytes(raw)
-                    .max(u16::from(min))
-                    .min(u16::from(max))
-                    .to_be_bytes()[1];
-                config.set_slot_u8(field, byte);
-            }
-        }
+        // The checked slot already identifies the signedness of the wire field.
+        let value = if self.slot.is_u16() || self.slot.is_byte_wide() {
+            u16::from_be_bytes(raw).max(self.min).min(self.max)
+        } else {
+            i16::from_be_bytes(raw)
+                .max(self.min.cast_signed())
+                .min(self.max.cast_signed())
+                .cast_unsigned()
+        };
+        config.set_slot_raw(self.slot, value);
     }
 }
 
@@ -271,12 +283,8 @@ const FULL_RES_RUNTIME_RULES: [FullResRule; FULL_RES_RUNTIME_TUNE_FIELD_COUNT] =
 
 type FullResTune = [[u8; 2]; FULL_RES_RUNTIME_TUNE_FIELD_COUNT];
 
-fn edit_runtime_tune(
-    config: &mut FloatOutBoyConfig,
-    payload: &[u8],
-    full_res: Option<&FullResTune>,
-) {
-    if let Some(head) = payload.first_chunk::<12>() {
+fn edit_runtime_tune(config: &mut FloatOutBoyConfig, tune: RuntimeTune<'_>) {
+    if let Some(head) = tune.primary {
         config.apply_scaled(head, &PRIMARY_RUNTIME_SPECS);
         config.set_booster(head[2], head[3], false);
         let ki = head[1] & 0x0f;
@@ -298,30 +306,32 @@ fn edit_runtime_tune(
             config.apply_scaled(head, &ATR_FILTER_LIMIT_SPECS);
         }
     }
-    if let Some(on_off) = payload.get(15).copied() {
-        config.apply_scaled(payload, &TORQUE_RUNTIME_SPECS);
-        let (mul, add) = if payload.len() >= 19 {
+    if let Some(torque) = tune.torque {
+        config.apply_scaled(torque, &TORQUE_RUNTIME_SPECS);
+        let on_off = torque[3];
+        let (mul, add) = if tune.extended.is_some() {
             (100, 300)
         } else {
             (50, 0)
         };
         config.set_scaled(wire_slot!(34), on_off & 0x0f, mul, add);
     }
-    if payload.get(16).is_some() {
-        config.apply_scaled(payload, &BRAKE_RUNTIME_SPECS);
+    if let Some(brake) = tune.brake {
+        config.apply_scaled(brake, &BRAKE_RUNTIME_SPECS);
     }
-    if let Some(&[_, atr_speeds]) = payload.get(17..19) {
-        config.apply_scaled(payload, &EXTENDED_RUNTIME_SPECS);
+    if let Some(extended) = tune.extended {
+        config.apply_scaled(extended, &EXTENDED_RUNTIME_SPECS);
+        let atr_speeds = extended[1];
         if atr_speeds & 0x0f > 0 && atr_speeds >> 4 > 0 {
-            config.apply_scaled(payload, &ATR_SPEED_OVERRIDE_SPECS);
+            config.apply_scaled(extended, &ATR_SPEED_OVERRIDE_SPECS);
         }
-        if let Some(smoothing) = payload.get(19..26) {
+        if let Some(smoothing) = tune.smoothing {
             for (&raw, &field) in smoothing.iter().zip(&SMOOTHING_FIELDS) {
                 config.set_scaled(field, raw.max(1), 10, 0);
             }
         }
     }
-    if let Some(full_res) = full_res {
+    if let Some(full_res) = tune.full_res {
         edit_full_res_runtime_tune_bytes(config, full_res);
     }
 }
@@ -414,7 +424,11 @@ pub(in crate::package) enum TuneCommand<'a> {
 
 #[derive(Clone, Copy)]
 struct RuntimeTune<'a> {
-    payload: &'a [u8],
+    primary: Option<&'a [u8; 12]>,
+    torque: Option<&'a [u8; 4]>,
+    brake: Option<&'a [u8; 1]>,
+    extended: Option<&'a [u8; 2]>,
+    smoothing: Option<&'a [u8; 7]>,
     full_res: Option<&'a FullResTune>,
 }
 
@@ -423,16 +437,26 @@ impl<'a> RuntimeTune<'a> {
         let full_res = payload
             .get(FULL_RES_RUNTIME_TUNE_OFFSET..)
             .and_then(|tail| tail.as_chunks::<2>().0.first_chunk());
-        Self { payload, full_res }
+        let primary = payload.first_chunk::<12>();
+        let torque = payload.get(12..).and_then(<[u8]>::first_chunk);
+        let brake = payload.get(16..).and_then(<[u8]>::first_chunk);
+        let extended = payload.get(17..).and_then(<[u8]>::first_chunk);
+        let smoothing = payload.get(19..).and_then(<[u8]>::first_chunk);
+        Self {
+            primary,
+            torque,
+            brake,
+            extended,
+            smoothing,
+            full_res,
+        }
     }
 
     fn zeroes_kp(self) -> bool {
         if let Some([kp, kp2, ..]) = self.full_res {
             return i16::from_be_bytes(*kp) <= 0 || i16::from_be_bytes(*kp2) <= 0;
         }
-        self.payload
-            .first_chunk::<12>()
-            .is_some_and(|chunk| chunk[0] >> 4 == 0)
+        self.primary.is_some_and(|chunk| chunk[0] >> 4 == 0)
     }
 }
 
@@ -510,8 +534,8 @@ impl<'s> PermittedEdit<'s, ()> {
 impl<'s> PermittedEdit<'s, RuntimeTune<'_>> {
     fn apply(self) -> &'s mut FloatOutBoyPackageState {
         let Self(state, tune) = self;
-        edit_runtime_tune(&mut state.config, tune.payload, tune.full_res);
-        if tune.payload.get(16).is_some() {
+        edit_runtime_tune(&mut state.config, tune);
+        if tune.brake.is_some() {
             state.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
         }
         state.reconfigure_active_config();

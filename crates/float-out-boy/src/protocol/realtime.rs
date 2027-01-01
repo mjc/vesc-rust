@@ -10,8 +10,9 @@ use super::{
 use crate::package::RideData;
 use vesc_protocol::buffer::{BeWriter, CursorError, flag_if};
 use vescpkg_rs::{
-    Angle, BatteryCurrent, DirectionalMotorCurrent, FirmwareFaultWireCode, MosfetTemperature,
-    MotorCurrent, MotorTemperature, SampleRate, SignedRatio, SystemInstant, VescSeconds,
+    Angle, BatteryCurrent, DirectionalMotorCurrent, FirmwareFaultWireCode, GnssSnapshot,
+    MosfetTemperature, MotorCurrent, MotorTemperature, SampleRate, SignedRatio, SystemInstant,
+    VescSeconds,
 };
 
 /// Numeric width selected by command 33 control bit zero.
@@ -95,6 +96,38 @@ impl FloatOutBoyRealtimeSelectedRequest {
     #[must_use]
     pub const fn selects_gnss(self) -> bool {
         self.0.mask2.bits() & GNSS_FIELDS_MASK2 != 0
+    }
+
+    pub(crate) fn with_gnss(
+        self,
+        read: impl FnOnce() -> Option<GnssSnapshot>,
+    ) -> Option<FloatOutBoyRealtimeSelectedData> {
+        let gnss = if self.selects_gnss() {
+            Some(read()?)
+        } else {
+            None
+        };
+        Some(FloatOutBoyRealtimeSelectedData {
+            request: self,
+            gnss,
+        })
+    }
+}
+
+/// A command 33 request paired with the GNSS sample required by its mask.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloatOutBoyRealtimeSelectedData {
+    request: FloatOutBoyRealtimeSelectedRequest,
+    gnss: Option<GnssSnapshot>,
+}
+
+impl FloatOutBoyRealtimeSelectedData {
+    pub(crate) const fn request(&self) -> FloatOutBoyRealtimeSelectedRequest {
+        self.request
+    }
+
+    pub(crate) fn gnss(&self) -> Option<&GnssSnapshot> {
+        self.gnss.as_ref()
     }
 }
 

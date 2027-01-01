@@ -20,8 +20,8 @@ use refloat_protocol::{
 };
 use vesc_protocol::buffer::saturating_round_f32_to_i16;
 
-pub(in crate::package) const LCM_EXTERNAL_LEDS_FLAG: u8 = 1 << 0; // overall bit 24
-pub(in crate::package) const LCM_LIGHTS_OFF_LIFTED_FLAG: u8 = 1 << 1; // overall bit 25
+const LCM_EXTERNAL_LEDS_FLAG: u8 = 1 << 0; // overall bit 24
+const LCM_LIGHTS_OFF_LIFTED_FLAG: u8 = 1 << 1; // overall bit 25
 const LCM_PENDING: u8 = 1 << 2;
 
 /// A configured brightness update. Main replaces this whole word on refresh.
@@ -119,8 +119,10 @@ pub(super) fn configured_brightness(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) struct LcmState {
+    /// None disables the external controller. Otherwise keep its lift policy.
+    lights_off_when_lifted: Option<bool>,
     brightness: [u8; 3],
-    name: [u8; MAX_LCM_NAME_LENGTH],
+    name: vescpkg_rs::InlineBytes<{ MAX_LCM_NAME_LENGTH - 1 }>,
     payload: vescpkg_rs::InlineBytes<MAX_LCM_PAYLOAD_LENGTH>,
 }
 
@@ -138,7 +140,8 @@ impl LcmState {
                 brightness: vescpkg_rs::pin_init::zeroed(),
                 name: vescpkg_rs::pin_init::zeroed(),
                 payload: vescpkg_rs::pin_init::zeroed(),
-            }
+            },
+            lights_off_when_lifted: None,
         })
     }
 
@@ -147,58 +150,61 @@ impl LcmState {
     #[inline(never)]
     pub(in crate::package) fn new() -> Self {
         Self {
+            lights_off_when_lifted: None,
             brightness: [0; 3],
-            name: [0; MAX_LCM_NAME_LENGTH],
+            name: vescpkg_rs::InlineBytes::EMPTY,
             payload: vescpkg_rs::InlineBytes::EMPTY,
         }
     }
 
-    pub(in crate::package) fn brightness(&self) -> [u8; 3] {
-        self.brightness
-    }
-
-    pub(in crate::package) fn name(&self) -> &[u8; MAX_LCM_NAME_LENGTH] {
-        &self.name
-    }
-
-    pub(in crate::package) fn set_configured_brightness(
-        &mut self,
-        external_leds_enabled: bool,
-        brightness: [u8; 3],
-    ) {
-        if external_leds_enabled {
-            self.brightness = brightness.map(|value| value.min(100));
+    pub(in crate::package) fn sync(&mut self, sync: LcmSyncSnapshot) -> Option<EnabledLcm<'_>> {
+        if sync.pending {
+            self.lights_off_when_lifted = sync
+                .external_leds_enabled
+                .then_some(sync.lights_off_when_lifted);
         }
+        let lights_off_when_lifted = self.lights_off_when_lifted?;
+        if sync.pending {
+            self.brightness = [
+                sync.riding_brightness,
+                sync.idle_brightness,
+                sync.status_brightness,
+            ]
+            .map(|value| value.min(100));
+        }
+        Some(EnabledLcm {
+            state: self,
+            lights_off_when_lifted,
+        })
     }
 
     fn poll_request(&mut self, payload: &[u8]) {
-        if payload.is_empty() {
-            return;
+        if !payload.is_empty() {
+            self.name
+                .set_prefix(LcmDeviceInfo::decode(payload).name_bytes);
         }
+    }
+}
 
-        let payload = LcmDeviceInfo::decode(payload).name_bytes;
-        let written = self
-            .name
-            .get_mut(..MAX_LCM_NAME_LENGTH - 1)
-            .map_or(0, |dst| copy_prefix(dst, payload));
-        if let Some(terminator) = self.name.get_mut(written) {
-            *terminator = 0;
-        }
+/// Borrowed access to operations that are valid while external LCM LEDs are enabled.
+pub(in crate::package) struct EnabledLcm<'a> {
+    state: &'a mut LcmState,
+    lights_off_when_lifted: bool,
+}
+
+impl EnabledLcm<'_> {
+    pub(in crate::package) const fn lights_off_when_lifted(&self) -> bool {
+        self.lights_off_when_lifted
     }
 
     pub(in crate::package) fn encode_poll_reply(
         &mut self,
-        external_leds_enabled: bool,
-        lights_off_when_lifted: bool,
         ride: &crate::package::RideData,
         payload: &[u8],
         telemetry: FirmwareMotorTelemetry,
         reply: &mut AppDataReply<'_>,
     ) -> bool {
-        if !external_leds_enabled {
-            return reply.write_bytes(&LCM_POLL_APP_HEADER).is_ok();
-        }
-        self.poll_request(payload);
+        self.state.poll_request(payload);
 
         let ride_state = ride.ride_state();
         let mut state = ride_state.float_state_compat() & 0x0f;
@@ -208,7 +214,7 @@ impl LcmState {
         }
         let duty_or_pitch = if ride_state.run_state() == FloatOutBoyRunState::Running {
             brightness_from_ratio_clamped(ride.duty_cycle().magnitude().as_ratio())
-        } else if lights_off_when_lifted {
+        } else if self.lights_off_when_lifted {
             crate::protocol::saturating_trunc_f32_to_u8(ride.pitch().as_degrees().abs())
         } else {
             0
@@ -232,7 +238,7 @@ impl LcmState {
                 telemetry.input_voltage().voltage().as_volts() * 10.0,
             ),
         };
-        let relay = self.payload.as_slice();
+        let relay = self.state.payload.as_slice();
         let header_len = LcmPollTelemetry::WITH_BRIGHTNESS_LEN;
         let total_len = header_len.saturating_add(relay.len());
         let written = reply
@@ -258,46 +264,42 @@ impl LcmState {
                     amps_lo,
                     volts_hi,
                     volts_lo,
-                    self.brightness[0],
-                    self.brightness[1],
-                    self.brightness[2],
+                    self.state.brightness[0],
+                    self.state.brightness[1],
+                    self.state.brightness[2],
                 ]);
                 let _ = copy_prefix(dst_relay, relay);
                 Ok(total_len)
             })
             .is_ok();
-        self.payload.clear();
+        self.state.payload.clear();
         written
     }
 
-    pub(in crate::package) fn apply_light_control(
-        &mut self,
-        external_leds_enabled: bool,
-        payload: &[u8],
-    ) {
-        if !external_leds_enabled {
-            return;
-        }
+    pub(in crate::package) fn apply_light_control(&mut self, payload: &[u8]) {
         let [b0, b1, b2, extra @ ..] = payload else {
             return;
         };
-        self.brightness = [*b0, *b1, *b2].map(|value| value.min(100));
-        self.payload.set_prefix(extra);
+        self.state.brightness = [*b0, *b1, *b2].map(|value| value.min(100));
+        self.state.payload.set_prefix(extra);
     }
 }
 
+pub(in crate::package) fn encode_disabled_poll_reply(reply: &mut AppDataReply<'_>) -> bool {
+    reply.write_bytes(&LCM_POLL_APP_HEADER).is_ok()
+}
+
 pub(in crate::package) fn encode_light_info_reply(
-    enabled: bool,
-    brightness: [u8; 3],
+    enabled: Option<&EnabledLcm<'_>>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
     let cmd = FloatOutBoyAppDataCommand::LcmLightInfo.id();
-    if !enabled {
+    let Some(lcm) = enabled else {
         return reply
             .write_bytes(&[FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, cmd, 0])
             .is_ok();
-    }
-    let [b0, b1, b2] = brightness.map(|value| value.min(100));
+    };
+    let [b0, b1, b2] = lcm.state.brightness;
     reply
         .write_bytes(&[
             FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
@@ -317,36 +319,27 @@ pub(in crate::package) fn encode_light_info_reply(
 }
 
 pub(in crate::package) fn encode_device_info_reply(
-    name: Option<&[u8; MAX_LCM_NAME_LENGTH]>,
+    enabled: Option<&EnabledLcm<'_>>,
     reply: &mut AppDataReply<'_>,
 ) -> bool {
     let header = [
         FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
         FloatOutBoyAppDataCommand::LcmDeviceInfo.id(),
     ];
-    let Some(name) = name else {
+    let Some(lcm) = enabled else {
         return reply.write_bytes(&header).is_ok();
     };
-    let name_len = name
-        .iter()
-        .take(MAX_LCM_NAME_LENGTH - 1)
-        .position(|&byte| byte == 0)
-        .unwrap_or(MAX_LCM_NAME_LENGTH - 1);
-    let prefix = name.get(..name_len).unwrap_or(&[]);
-    let total_len = header.len().saturating_add(name_len).saturating_add(1);
+    let name = lcm.state.name.as_slice();
     reply
         .write_with_scratch(|scratch| {
-            let dst = scratch
-                .get_mut(..total_len)
-                .ok_or(vescpkg_rs::AppDataReplyError::PayloadTooLarge)?;
-            let header_len = copy_prefix(dst, &header);
-            if let Some(rest) = dst.get_mut(header_len..) {
-                let written = copy_prefix(rest, prefix);
-                if let Some(nul) = rest.get_mut(written) {
-                    *nul = 0;
-                }
-            }
-            Ok(total_len)
+            let len = name.len().saturating_add(3);
+            let Some([id, cmd, body @ .., nul]) = scratch.get_mut(..len) else {
+                return Err(vescpkg_rs::AppDataReplyError::PayloadTooLarge);
+            };
+            [*id, *cmd] = header;
+            copy_prefix(body, name);
+            *nul = 0;
+            Ok(len)
         })
         .is_ok()
 }

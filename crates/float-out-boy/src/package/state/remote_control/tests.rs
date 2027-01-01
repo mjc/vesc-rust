@@ -51,8 +51,8 @@ fn remote_packet(value: i8) -> [u8; 3] {
     ]
 }
 
-fn physical_input(value: f32) -> SignedRatio {
-    SignedRatio::clamped(value)
+fn physical_input(value: f32) -> super::FreshPhysicalInput {
+    super::FreshPhysicalInput(SignedRatio::clamped(value))
 }
 
 fn update_input_tilt(
@@ -93,7 +93,10 @@ fn disconnected_controller_snapshot_carries_no_active_values() {
 
     assert_eq!(snapshot.source(), ControllerInputSource::Remote);
     assert_eq!(snapshot.sampled_at(), sampled_at);
-    assert_eq!(snapshot.raw_at(VescSeconds::ZERO), None);
+    assert_eq!(
+        snapshot.raw_at(ControllerInputSource::Remote, VescSeconds::ZERO),
+        None
+    );
 }
 
 impl RemoteControlState {

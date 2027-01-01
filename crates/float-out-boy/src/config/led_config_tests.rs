@@ -76,6 +76,22 @@ fn led_blocks_require_their_whole_prefix_and_ignore_following_fields() {
 }
 
 #[test]
+fn led_section_parsers_borrow_only_the_checked_prefix() {
+    let wire = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    let effects_input = &wire[super::LED_EFFECTS_WIRE_RANGE.start..];
+    let effects = super::LedEffectsSection::parse(effects_input).expect("complete effects block");
+    assert_eq!(effects.bars.as_ptr(), effects_input.as_ptr());
+    assert_eq!(
+        effects.status.as_ptr(),
+        effects_input[super::BARS_END..].as_ptr()
+    );
+    assert_eq!(
+        effects.bars.len() + effects.status.len(),
+        super::LED_EFFECTS_WIRE_RANGE.len()
+    );
+}
+
+#[test]
 fn decodes_pinned_refloat_cutoff_default_led_config() {
     let (hardware, leds) = FloatOutBoyConfigImage::defaults()
         .led_configs()

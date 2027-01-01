@@ -35,6 +35,10 @@ enum ControllerInputObservation {
     Ppm(Option<(SignedRatio, VescSeconds)>),
 }
 
+/// Only a sample admitted for the current source and time can drive the board.
+#[derive(Clone, Copy)]
+pub(super) struct FreshPhysicalInput(SignedRatio);
+
 impl ControllerInputSnapshot {
     pub(in crate::package) const DISABLED: Self = Self {
         observation: ControllerInputObservation::Disabled,
@@ -72,11 +76,10 @@ impl ControllerInputSnapshot {
         // timestamp may be derived from f32 seconds and stay unchanged over
         // multiple 10 kHz ticks; the high-resolution timer tracks that delay.
         let sampled_at = sampled_at();
-        let observed = || read_input().filter(|(_, age)| *age < REMOTE_INPUT_TIMEOUT);
         let observation = match source {
             ControllerInputSource::Disabled => ControllerInputObservation::Disabled,
-            ControllerInputSource::Remote => ControllerInputObservation::Remote(observed()),
-            ControllerInputSource::Ppm => ControllerInputObservation::Ppm(observed()),
+            ControllerInputSource::Remote => ControllerInputObservation::Remote(read_input()),
+            ControllerInputSource::Ppm => ControllerInputObservation::Ppm(read_input()),
         };
 
         Self {
@@ -85,13 +88,30 @@ impl ControllerInputSnapshot {
         }
     }
 
-    pub(super) fn raw_at(self, elapsed_since_sample: VescSeconds) -> Option<SignedRatio> {
+    #[cfg(test)]
+    pub(super) fn raw_at(
+        self,
+        source: ControllerInputSource,
+        elapsed: VescSeconds,
+    ) -> Option<SignedRatio> {
+        self.fresh_at(source, elapsed).map(|input| input.0)
+    }
+
+    pub(super) fn fresh_at(
+        self,
+        expected_source: ControllerInputSource,
+        elapsed_since_sample: VescSeconds,
+    ) -> Option<FreshPhysicalInput> {
         // `servodec_get_time_since_update()` reports whole milliseconds, so
         // the actual PPM age can approach one millisecond beyond its value.
-        let (sample, age_uncertainty) = match self.observation {
-            ControllerInputObservation::Disabled => return None,
-            ControllerInputObservation::Remote(sample) => (sample, 0.0),
-            ControllerInputObservation::Ppm(sample) => (sample, PPM_AGE_TRUNCATION.as_seconds()),
+        let (sample, age_uncertainty) = match (expected_source, self.observation) {
+            (ControllerInputSource::Remote, ControllerInputObservation::Remote(sample)) => {
+                (sample, 0.0)
+            }
+            (ControllerInputSource::Ppm, ControllerInputObservation::Ppm(sample)) => {
+                (sample, PPM_AGE_TRUNCATION.as_seconds())
+            }
+            _ => return None,
         };
         let (raw, age) = sample?;
         // Firmware reports age as f32 seconds. Keep a small margin above the
@@ -104,7 +124,7 @@ impl ControllerInputSnapshot {
                 + FRESHNESS_ROUNDING_MARGIN_SECONDS
                 < latest_fresh_age
         {
-            Some(raw)
+            Some(FreshPhysicalInput(raw))
         } else {
             None
         }
@@ -225,7 +245,7 @@ impl RemoteControlState {
 
     pub(super) fn refresh_physical_input(
         &mut self,
-        raw_input: Option<SignedRatio>,
+        raw_input: Option<FreshPhysicalInput>,
         now: SystemInstant,
         disengage_epoch: SystemInstant,
         config: &FloatOutBoyConfig,
@@ -248,7 +268,7 @@ impl RemoteControlState {
             RemoteInputOwnership::Unclaimed | RemoteInputOwnership::PhysicalMove { .. } => {}
         }
 
-        let Some(raw_input) = raw_input else {
+        let Some(FreshPhysicalInput(raw_input)) = raw_input else {
             self.input = SignedRatio::from_ratio_const(0.0);
             self.move_target = None;
             return;

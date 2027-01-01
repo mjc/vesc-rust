@@ -66,26 +66,51 @@ pub(super) fn maybe_store_odometer_backup(
     backup_odometer: &mut OdometerMeters,
     backup_failed_at: &mut Option<SystemInstant>,
 ) {
-    let current_odometer = firmware.telemetry().odometer();
-    if current_odometer.as_meters() < backup_odometer.as_meters() {
-        *backup_odometer = current_odometer;
-        return;
-    }
-    let distance_exceeded = current_odometer
-        .as_meters()
-        .saturating_sub(backup_odometer.as_meters())
-        > BACKUP_DISTANCE_METERS;
-    let cooldown_elapsed = backup_failed_at
-        .is_none_or(|failed_at| now.wrapping_duration_since(failed_at) > BACKUP_RETRY_COOLDOWN);
-    if distance_exceeded
-        && cooldown_elapsed
-        && let Some(proof) = state.prove_parked_for_backup(now, should_terminate)
+    if let Some(backup) = DueBackup::check(
+        firmware.telemetry().odometer(),
+        now,
+        backup_odometer,
+        backup_failed_at,
+    ) && let Some(proof) = state.prove_parked_for_backup(now, should_terminate)
     {
+        backup.store(proof, io, firmware);
+    }
+}
+
+/// The distance and retry window are fixed until this tick's attempt is consumed.
+struct DueBackup<'a> {
+    now: SystemInstant,
+    baseline: &'a mut OdometerMeters,
+    failed_at: &'a mut Option<SystemInstant>,
+}
+
+impl<'a> DueBackup<'a> {
+    fn check(
+        current: OdometerMeters,
+        now: SystemInstant,
+        baseline: &'a mut OdometerMeters,
+        failed_at: &'a mut Option<SystemInstant>,
+    ) -> Option<Self> {
+        let Some(distance) = current.as_meters().checked_sub(baseline.as_meters()) else {
+            *baseline = current;
+            return None;
+        };
+        (distance > BACKUP_DISTANCE_METERS
+            && failed_at
+                .is_none_or(|then| now.wrapping_duration_since(then) > BACKUP_RETRY_COOLDOWN))
+        .then_some(Self {
+            now,
+            baseline,
+            failed_at,
+        })
+    }
+
+    fn store(self, proof: state::ParkedBackupProof, io: &mut FirmwareEffects, firmware: Firmware) {
         if state::store_backup_when_parked(io, proof).is_ok() {
-            *backup_odometer = firmware.telemetry().odometer();
-            *backup_failed_at = None;
+            *self.baseline = firmware.telemetry().odometer();
+            *self.failed_at = None;
         } else {
-            *backup_failed_at = Some(now);
+            *self.failed_at = Some(self.now);
             let _ = io.log_cstr(c"backup fail");
         }
     }
@@ -194,7 +219,7 @@ fn run_main_thread_startup(
             let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
             (rate, shared.publish_ready(state, seed.tx, frequency_epoch))
         })?;
-    shared.update_recorder(Some(imu_filter_frequency), None, io);
+    shared.update_recorder(state::DataRecorderOperation::Rate(imu_filter_frequency), io);
     shared.signal_startup();
     Some(MainStartupOutcome {
         main_state: seed.main_state,
@@ -308,12 +333,21 @@ impl FloatOutBoyMainWorker {
             let level = state.beeper.take_level().or(outputs.alert_level);
             beeper = state.beeper_output(self.beeper_pin.is_some(), level);
             self.publisher.publish_tick(shared, state, now);
-            if outputs.recorder_sample_rate.is_some() || outputs.recorder_trigger.is_some() {
-                shared.update_recorder(
-                    outputs.recorder_sample_rate,
-                    outputs.recorder_trigger.map(|trigger| (trigger, &*state)),
-                    io,
-                );
+            let operation = match outputs.recorder_trigger {
+                Some(state::DataRecorderTrigger::Start) => {
+                    Some(state::DataRecorderOperation::Start {
+                        rate: outputs.recorder_sample_rate,
+                    })
+                }
+                Some(state::DataRecorderTrigger::Stop) => {
+                    Some(state.data_recorder_stop_operation(outputs.recorder_sample_rate))
+                }
+                None => outputs
+                    .recorder_sample_rate
+                    .map(state::DataRecorderOperation::Rate),
+            };
+            if let Some(operation) = operation {
+                shared.update_recorder(operation, io);
             }
         });
 

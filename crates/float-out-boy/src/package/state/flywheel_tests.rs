@@ -234,7 +234,9 @@ fn flywheel_reuses_calibration_until_valid_forced_recalibration() {
     let stop = flywheel_packet(&[0x80, 0, 0, 0, 0, 1]);
 
     assert!(send_flywheel(&mut state, firmware.telemetry(), &start));
+    let cached_offsets = state.flywheel.offsets();
     assert!(send_flywheel(&mut state, firmware.telemetry(), &stop));
+    assert_eq!(state.flywheel.offsets(), cached_offsets);
     state.all_data_payloads = ready_at(Angle::from_degrees(30.0), Angle::from_degrees(20.0));
 
     assert!(send_flywheel(&mut state, firmware.telemetry(), &start));

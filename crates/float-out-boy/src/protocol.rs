@@ -41,6 +41,7 @@ pub use vesc_protocol::buffer::{
 };
 
 pub use self::realtime::FloatOutBoyRealtimeMotorTemperatures;
+pub(crate) use self::realtime::FloatOutBoyRealtimeSelectedData;
 pub use self::realtime::{
     FLOAT_OUT_BOY_REALTIME_DATA_ITEMS, FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS,
     FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyRealtimeDataHeader,

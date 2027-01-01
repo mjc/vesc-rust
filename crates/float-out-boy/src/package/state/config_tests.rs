@@ -230,8 +230,8 @@ fn pending_config_rejection_does_not_dirty_the_active_image() {
     let mailbox = crate::package::custom_config::PendingConfigMailbox::new_for_test();
     let seq = mailbox.stage_for_test(&valid);
     mailbox
-        .with_unapplied(|_, image| {
-            state.accept_pending_config(seq, image, SystemInstant::from_ticks(2));
+        .with_unapplied(|ack, image| {
+            state.accept_pending_config(ack, image, SystemInstant::from_ticks(2));
             assert_eq!(state.pending_config_ack, Some(seq));
         })
         .expect("pending image");

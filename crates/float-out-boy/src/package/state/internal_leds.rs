@@ -10,6 +10,13 @@ use super::FloatOutBoyPackageState;
 
 mod driver;
 
+/// Applies only to the tick in which the driver is opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum LedFramePhase {
+    Latch,
+    Draw,
+}
+
 use driver::FloatOutBoyInternalLedDriver;
 
 const CONFIRMATION_COOLDOWN: TickDuration = TickDuration::saturating_from_millis(800);
@@ -193,10 +200,6 @@ impl FloatOutBoyInternalLedOwner {
         &mut self.config
     }
 
-    pub(in crate::package) fn needs_frame(&self) -> bool {
-        self.driver.has_strip() && self.renderer.needs_frame(&self.config)
-    }
-
     /// Open a replacement driver using the already-decoded `self.config` and `hardware`.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn open_with_hardware(
@@ -218,9 +221,8 @@ impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn render_step(
         &mut self,
         confirmation: Option<SystemInstant>,
-        input: Option<&FloatOutBoyLedUpdate>,
-        current_time: f32,
-        just_opened: bool,
+        phase: LedFramePhase,
+        read: impl FnOnce() -> Option<(FloatOutBoyLedUpdate, VescSeconds)>,
     ) {
         #[cfg(test)]
         {
@@ -234,8 +236,10 @@ impl FloatOutBoyInternalLedOwner {
             renderer.force_confirmation(timestamp.since_wrap().as_vesc_seconds());
         }
         // Wait one worker tick after opening so the initial off frame latches.
-        if renderer.update(&self.config, input, VescSeconds::from_seconds(current_time))
-            && !just_opened
+        if renderer.needs_frame(&self.config)
+            && let Some((input, now)) = read()
+            && renderer.update(&self.config, Some(&input), now)
+            && phase == LedFramePhase::Draw
             && active_strip.render(renderer)
         {
             #[cfg(test)]
@@ -278,9 +282,11 @@ impl FloatOutBoyInternalLedOwner {
                 configuration.as_ref().is_some_and(|(_, c)| c.on)
             }
             LedCommand::UpdateConfig(next) => {
-                self.driver.has_strip() && self.renderer.needs_frame(next)
+                self.driver.is_operational() && self.renderer.needs_frame(next)
             }
-            LedCommand::None => self.needs_frame(),
+            LedCommand::None => {
+                self.driver.is_operational() && self.renderer.needs_frame(&self.config)
+            }
         }
     }
 
@@ -326,9 +332,12 @@ impl FloatOutBoyInternalLedOwner {
             });
             self.render_step(
                 snapshot.confirmation,
-                input.as_ref(),
-                current_time,
-                just_opened,
+                if just_opened {
+                    LedFramePhase::Latch
+                } else {
+                    LedFramePhase::Draw
+                },
+                || input.map(|frame| (frame, VescSeconds::from_seconds(current_time))),
             );
         }
 

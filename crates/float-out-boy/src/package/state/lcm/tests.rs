@@ -450,7 +450,7 @@ fn light_control_payload_is_forwarded_once_by_poll_and_device_info_echoes_name()
 }
 
 #[test]
-fn lcm_name_reserves_its_final_storage_byte_for_a_terminator() {
+fn lcm_name_reserves_its_final_wire_byte_for_a_terminator() {
     let firmware = FirmwareTest::new();
     let mut session = LcmSession::new(external_state());
     let mut poll = vec![101, 24];
@@ -596,16 +596,17 @@ fn device_info_empty_and_unterminated_storage_emit_single_nul() {
 
     assert_eq!(session.dispatch(&firmware, &[101, 27]), [101, 27, 0]);
 
-    let mut response = [0; vescpkg_rs::MAX_APP_DATA_PAYLOAD_LEN];
-    let mut reply = AppDataReply::new_for_test(&mut response);
-    assert!(encode_device_info_reply(
-        Some(&[b'Z'; MAX_LCM_NAME_LENGTH]),
-        &mut reply
-    ));
+    let mut poll = vec![101, 24];
+    poll.extend([b'Z'; MAX_LCM_NAME_LENGTH + 1]);
+    session.dispatch(&firmware, &poll);
     let mut expected = vec![101, 27];
     expected.extend(core::iter::repeat_n(b'Z', MAX_LCM_NAME_LENGTH - 1));
     expected.push(0);
-    assert_eq!(reply.staged_bytes(), Some(expected.as_slice()));
+    assert_eq!(session.dispatch(&firmware, &[101, 27]), expected);
+    session.dispatch(&firmware, &[101, 24, b'A', 0, b'B']);
+    assert_eq!(session.dispatch(&firmware, &[101, 27]), [101, 27, b'A', 0]);
+    session.dispatch(&firmware, &[101, 24, 0]);
+    assert_eq!(session.dispatch(&firmware, &[101, 27]), [101, 27, 0]);
 }
 
 #[test]
@@ -700,59 +701,61 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
     let ride = RideData::default();
     let mut lcm = LcmState::new();
 
-    let configured = [15, 25, 35];
-    lcm.set_configured_brightness(false, configured);
-    assert_eq!(lcm.brightness(), [0; 3]);
-    lcm.set_configured_brightness(true, [15, 25, 150]);
-    assert_eq!(lcm.brightness(), [15, 25, 100]);
-    lcm.set_configured_brightness(true, configured);
-    assert_eq!(lcm.brightness(), configured);
+    let mut sync = LcmSyncSnapshot {
+        riding_brightness: 15,
+        idle_brightness: 25,
+        status_brightness: 150,
+        pending: true,
+        ..LcmSyncSnapshot::default()
+    };
+    assert!(lcm.sync(sync).is_none());
+    assert_eq!(lcm.brightness, [0; 3]);
+    sync.external_leds_enabled = true;
+    assert_eq!(lcm.sync(sync).unwrap().state.brightness, [15, 25, 100]);
+    sync.status_brightness = 35;
+    assert_eq!(lcm.sync(sync).unwrap().state.brightness, [15, 25, 35]);
 
     let mut response = [0; MAX_APP_DATA_PAYLOAD_LEN];
     let mut reply = AppDataReply::new_for_test(&mut response);
-    assert!(encode_light_info_reply(false, lcm.brightness(), &mut reply));
+    assert!(encode_light_info_reply(None, &mut reply));
     assert_eq!(reply.staged_bytes(), Some(&[101, 25, 0][..]));
 
     let mut reply = AppDataReply::new_for_test(&mut response);
-    assert!(encode_light_info_reply(true, lcm.brightness(), &mut reply));
+    assert!(encode_light_info_reply(
+        lcm.sync(LcmSyncSnapshot::default()).as_ref(),
+        &mut reply
+    ));
     assert_eq!(
         reply.staged_bytes(),
         Some(&[101, 25, 3, 15, 25, 35, 0, 0, 0, 0, 0, 0][..])
     );
 
-    lcm.apply_light_control(false, &[90, 80, 70, 0xde, 0xad]);
-    assert_eq!(lcm.brightness(), configured);
-
-    lcm.apply_light_control(true, &[90, 80, 150, 0xde, 0xad]);
-    assert_eq!(lcm.brightness(), [90, 80, 100]);
+    lcm.sync(LcmSyncSnapshot::default())
+        .unwrap()
+        .apply_light_control(&[90, 80, 150, 0xde, 0xad]);
+    assert_eq!(lcm.brightness, [90, 80, 100]);
 
     let mut reply = AppDataReply::new_for_test(&mut response);
-    assert!(lcm.encode_poll_reply(
-        false,
-        false,
-        &ride,
-        b"SKIP\0",
-        firmware.telemetry(),
-        &mut reply
-    ));
+    assert!(encode_disabled_poll_reply(&mut reply));
     assert_eq!(reply.staged_bytes(), Some(&[101, 24][..]));
-    assert_eq!(lcm.name().as_slice(), &[0; MAX_LCM_NAME_LENGTH]);
+    assert!(lcm.name.is_empty());
 
     let mut reply = AppDataReply::new_for_test(&mut response);
-    assert!(lcm.encode_poll_reply(
-        true,
-        false,
-        &ride,
-        b"LCM\0EXTRA",
-        firmware.telemetry(),
-        &mut reply,
-    ));
+    assert!(
+        lcm.sync(LcmSyncSnapshot::default())
+            .unwrap()
+            .encode_poll_reply(&ride, b"LCM\0EXTRA", firmware.telemetry(), &mut reply,)
+    );
     let first = reply.staged_bytes().expect("first poll reply");
     assert_eq!(&first[..2], &[101, 24]);
     assert_eq!(&first[11..], &[90, 80, 100, 0xde, 0xad]);
 
     let mut reply = AppDataReply::new_for_test(&mut response);
-    assert!(lcm.encode_poll_reply(true, false, &ride, &[], firmware.telemetry(), &mut reply));
+    assert!(
+        lcm.sync(LcmSyncSnapshot::default())
+            .unwrap()
+            .encode_poll_reply(&ride, &[], firmware.telemetry(), &mut reply)
+    );
     let second = reply.staged_bytes().expect("second poll reply");
     assert_eq!(&second[11..], &[90, 80, 100]);
 
@@ -761,7 +764,10 @@ fn standalone_lcm_state_handles_direct_config_control_and_replies() {
     assert_eq!(reply.staged_bytes(), Some(&[101, 27][..]));
 
     let mut reply = AppDataReply::new_for_test(&mut response);
-    assert!(encode_device_info_reply(Some(lcm.name()), &mut reply));
+    assert!(encode_device_info_reply(
+        lcm.sync(LcmSyncSnapshot::default()).as_ref(),
+        &mut reply
+    ));
     assert_eq!(
         reply.staged_bytes(),
         Some(&[101, 27, b'L', b'C', b'M', 0][..])
@@ -774,17 +780,20 @@ fn poll_clears_pending_relay_even_when_reply_storage_is_too_small() {
 
     let firmware = FirmwareTest::new();
     let mut lcm = LcmState::new();
-    lcm.apply_light_control(true, &[10, 20, 30, 0xde, 0xad]);
+    lcm.sync(LcmSyncSnapshot {
+        pending: true,
+        external_leds_enabled: true,
+        ..LcmSyncSnapshot::default()
+    })
+    .unwrap()
+    .apply_light_control(&[10, 20, 30, 0xde, 0xad]);
     let mut response = [0; 2];
     let mut reply = AppDataReply::new_for_test(&mut response);
 
-    assert!(!lcm.encode_poll_reply(
-        true,
-        false,
-        &RideData::default(),
-        &[],
-        firmware.telemetry(),
-        &mut reply,
-    ));
+    assert!(
+        !lcm.sync(LcmSyncSnapshot::default())
+            .unwrap()
+            .encode_poll_reply(&RideData::default(), &[], firmware.telemetry(), &mut reply,)
+    );
     assert!(lcm.payload.is_empty());
 }

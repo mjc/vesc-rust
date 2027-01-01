@@ -4,7 +4,7 @@ use super::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_DATA_ITEMS,
     FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAllDataLiveValues, FloatOutBoyAppDataCommand,
     FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues,
-    FloatOutBoyRealtimePrecision, FloatOutBoyRealtimeSelectedRequest, realtime_value,
+    FloatOutBoyRealtimePrecision, FloatOutBoyRealtimeSelectedData, realtime_value,
 };
 use crate::package::RideData;
 use refloat_protocol::{RtMask1, RtMask2};
@@ -45,34 +45,27 @@ fn append_masked_items(
 #[cfg(test)]
 #[inline]
 pub fn encode_float_out_boy_realtime_selected_response_into(
-    request: FloatOutBoyRealtimeSelectedRequest,
+    selected: FloatOutBoyRealtimeSelectedData,
     payloads: &RideData,
     telemetry: FloatOutBoyAllDataLiveValues,
     header: FloatOutBoyRealtimeDataHeader,
     live: FloatOutBoyRealtimeLiveValues,
-    gnss: Option<GnssSnapshot>,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
     encode_float_out_boy_realtime_selected_response_ref_into(
-        request,
-        payloads,
-        &telemetry,
-        &header,
-        &live,
-        gnss.as_ref(),
-        out,
+        &selected, payloads, &telemetry, &header, &live, out,
     )
 }
 
 pub(crate) fn encode_float_out_boy_realtime_selected_response_ref_into(
-    request: FloatOutBoyRealtimeSelectedRequest,
+    selected: &FloatOutBoyRealtimeSelectedData,
     payloads: &RideData,
     telemetry: &FloatOutBoyAllDataLiveValues,
     header: &FloatOutBoyRealtimeDataHeader,
     live: &FloatOutBoyRealtimeLiveValues,
-    gnss: Option<&GnssSnapshot>,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
+    let request = selected.request();
     let mut writer = BeWriter::new(out);
     writer.write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)?;
     writer.write_u8(FloatOutBoyAppDataCommand::RealtimeData.id())?;
@@ -95,7 +88,7 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_ref_into(
         request.precision(),
         payloads,
         telemetry,
-        gnss,
+        selected.gnss(),
     )?;
     Ok(writer.written())
 }

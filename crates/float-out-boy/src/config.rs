@@ -360,6 +360,25 @@ pub(crate) struct FloatOutBoyHapticSchema {
 
 pub(crate) const LED_EFFECTS_WIRE_RANGE: core::ops::Range<usize> = 180..232;
 pub(crate) const LED_HARDWARE_WIRE_RANGE: core::ops::Range<usize> = 232..247;
+const LED_EFFECTS_LEN: usize = LED_EFFECTS_WIRE_RANGE.end - LED_EFFECTS_WIRE_RANGE.start;
+const LED_HARDWARE_LEN: usize = LED_HARDWARE_WIRE_RANGE.end - LED_HARDWARE_WIRE_RANGE.start;
+
+// Six flags and four seven-byte bars precede the status settings.
+const BARS_END: usize = 6 + 4 * 7;
+struct LedEffectsSection<'a> {
+    bars: &'a [u8; BARS_END],
+    status: &'a [u8; LED_EFFECTS_LEN - BARS_END],
+}
+
+impl<'a> LedEffectsSection<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (bars, rest) = bytes.split_first_chunk()?;
+        Some(Self {
+            bars,
+            status: rest.first_chunk()?,
+        })
+    }
+}
 
 const ZEROED_LED_BAR: FloatOutBoyLedBarConfig = FloatOutBoyLedBarConfig {
     brightness: crate::leds::FadeUnit::ZERO,
@@ -444,16 +463,18 @@ pub(crate) fn decode_led_effects_into(bytes: &[u8], out: &mut FloatOutBoyLedsCon
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConfig>) -> bool {
-    // The status block follows the six flags and four seven-byte bars.
-    const BARS_END: usize = 6 + 4 * 7;
-    let Some((bars, rest)) = bytes.split_first_chunk::<BARS_END>() else {
+fn decode_led_effects_opt(bytes: &[u8], out: Option<&mut FloatOutBoyLedsConfig>) -> bool {
+    let Some(section) = LedEffectsSection::parse(bytes) else {
         return false;
     };
-    let Some(status) = rest.first_chunk::<{ LED_EFFECTS_LEN - BARS_END }>() else {
-        return false;
-    };
-    let &[on, hl_on, hl_tr, dir_tr, off, on_fr, ref bars_raw @ ..] = bars;
+    decode_led_effects_section(&section, out)
+}
+
+fn decode_led_effects_section(
+    section: &LedEffectsSection<'_>,
+    mut out: Option<&mut FloatOutBoyLedsConfig>,
+) -> bool {
+    let &[on, hl_on, hl_tr, dir_tr, off, on_fr, ref bars_raw @ ..] = section.bars;
     let &[
         bo0,
         bo1,
@@ -467,7 +488,7 @@ fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConf
         it0,
         it1,
         ref idle_bar @ ..,
-    ] = status;
+    ] = section.status;
     let (bo, bn, dt, rb) = (
         u16::from_be_bytes([bo0, bo1]),
         u16::from_be_bytes([bn0, bn1]),
@@ -538,7 +559,7 @@ fn decode_led_hardware_opt(
     bytes: &[u8],
     mut out: Option<&mut FloatOutBoyHardwareLedsConfig>,
 ) -> bool {
-    let Some((raw, _)) = bytes.split_first_chunk::<15>() else {
+    let Some(raw) = bytes.first_chunk::<LED_HARDWARE_LEN>() else {
         return false;
     };
     let &[mode, pin, pin_config, ref strips_raw @ ..] = raw;
@@ -987,7 +1008,6 @@ const HEAD_WIRE_LEN: usize = 176;
 const HEAD_OFFSET: usize = SIGNATURE_LEN;
 const HEAD_END: usize = HEAD_OFFSET.wrapping_add(HEAD_WIRE_LEN);
 const LED_BYTES_OFFSET: usize = HEAD_END;
-const LED_EFFECTS_LEN: usize = 52;
 const LED_BYTES_LEN: usize = 67;
 const TAIL_OFFSET: usize = LED_BYTES_OFFSET.wrapping_add(LED_BYTES_LEN);
 const TAIL_WIRE_LEN: usize = 35;
@@ -1545,7 +1565,7 @@ impl FloatOutBoyConfig {
         self.set_slot_raw(target, raw.cast_unsigned());
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn set_slot_u16(&mut self, target: ConfigWireSlot, raw: u16) {
         self.set_slot_raw(target, raw);
     }

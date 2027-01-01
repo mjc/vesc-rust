@@ -42,8 +42,11 @@ fn encode_selected(
     gnss: Option<GnssSnapshot>,
 ) -> std::vec::Vec<u8> {
     let mut buf = [0_u8; FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY];
+    let selected = request
+        .with_gnss(|| gnss)
+        .expect("selected GNSS fields have a sample");
     let len = encode_float_out_boy_realtime_selected_response_into(
-        request, payloads, telemetry, header, live, gnss, &mut buf,
+        selected, payloads, telemetry, header, live, &mut buf,
     )
     .expect("selected realtime fits");
     buf[..len].to_vec()
@@ -402,6 +405,15 @@ fn selected_realtime_mask2_keeps_odometer_integer_and_numeric_order() {
     ] {
         assert_f32_auto_be(&bytes, offset, expected);
     }
+}
+
+#[test]
+fn selected_realtime_requires_gnss_only_for_selected_fields() {
+    let without = selected_request(0, 0, 0)
+        .with_gnss(|| panic!("unused GNSS should not be sampled"))
+        .unwrap();
+    assert!(without.gnss().is_none());
+    assert!(selected_request(0, 0, 1 << 9).with_gnss(|| None).is_none());
 }
 
 #[test]
@@ -1165,15 +1177,19 @@ mod proptests {
                 payloads.beep_reason(),
             );
             let gnss = include_gnss.then(sample_gnss_snapshot);
+            let Some(selected) = request.with_gnss(|| gnss) else {
+                prop_assert!(request.selects_gnss() && gnss.is_none());
+                return Ok(());
+            };
+            prop_assert_eq!(request.selects_gnss(), selected.gnss().is_some());
 
             let mut response_buf = [0_u8; FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY];
             let response_len = encode_float_out_boy_realtime_selected_response_into(
-                request,
+                selected,
                 &payloads,
                 sampled,
                 header,
                 live_values,
-                gnss,
                 &mut response_buf,
             )
             .expect("command-33 realtime fits");
@@ -1188,7 +1204,7 @@ mod proptests {
                 + usize::try_from((primary_mask & 0x7fff_ffc0).count_ones())
                     .unwrap_or_default()
                     * scalar_width;
-            let gnss_bytes = if gnss.is_some() {
+            let gnss_bytes = if request.selects_gnss() {
                 (if secondary_mask & (1 << 9) != 0 { 8 } else { 0 })
                     + (if secondary_mask & (1 << 10) != 0 { 8 } else { 0 })
                     + usize::try_from((secondary_mask & 0x0000_3800).count_ones())

@@ -178,6 +178,7 @@ impl FloatOutBoyInternalLedDriver {
         self.strip.as_ref().is_some_and(Ws2812Strip::is_operational)
     }
 
+    #[cfg(test)]
     pub(super) fn has_strip(&self) -> bool {
         self.strip.is_some()
     }
@@ -185,7 +186,7 @@ impl FloatOutBoyInternalLedDriver {
     pub(super) fn active_strip(&mut self) -> Option<ActiveLedStrip<'_>> {
         Some(ActiveLedStrip {
             strips: &self.strips,
-            strip: self.strip.as_mut()?,
+            strip: self.strip.as_mut().filter(|strip| strip.is_operational())?,
         })
     }
 

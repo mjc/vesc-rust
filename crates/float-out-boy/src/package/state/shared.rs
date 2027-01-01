@@ -63,7 +63,11 @@ impl RunningPublisher {
         state: &mut FloatOutBoyPackageState,
         now: SystemInstant,
     ) {
-        shared.publish_snapshots(state, &mut self.0, Some(now));
+        shared.publish_snapshots(state, &mut self.0);
+        if state.should_publish_main_to_aux() {
+            shared.publish_main_to_aux(state, &mut self.0.tx, Some(now));
+        }
+        shared.publish_pending_lcm(state);
     }
 }
 
@@ -283,44 +287,41 @@ impl FloatOutBoyShared {
     ) {
         state.active_config_dirty = true;
         state.alerts_dirty = true;
-        self.publish_snapshots(state, tx, None);
+        self.publish_snapshots(state, tx);
+        self.publish_pending_lcm(state);
     }
 
     pub(in crate::package) fn publish_ready(
         &self,
         state: &mut FloatOutBoyPackageState,
-        mut tx: MainPublishPerms,
+        tx: MainPublishPerms,
         now: SystemInstant,
     ) -> RunningPublisher {
         state.active_config_dirty = true;
         state.alerts_dirty = true;
         state.main_to_aux_publish = AuxPublishState::Pending;
-        self.publish_snapshots(state, &mut tx, Some(now));
-        RunningPublisher(tx)
+        let mut publisher = RunningPublisher(tx);
+        publisher.publish_tick(self, state, now);
+        publisher
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn publish_snapshots(
-        &self,
-        state: &mut FloatOutBoyPackageState,
-        tx: &mut MainPublishPerms,
-        aux_time: Option<SystemInstant>,
-    ) {
+    fn publish_snapshots(&self, state: &mut FloatOutBoyPackageState, tx: &mut MainPublishPerms) {
         self.publish_main_to_imu(state, tx);
         self.publish_ride_telemetry(state, &mut tx.tx);
         if state.active_config_dirty {
             self.publish_active_config(state, &mut tx.tx);
         }
-        if let Some(seq) = state.pending_config_ack.take() {
-            self.pending_config.mark_applied(seq);
+        if let Some(ack) = state.pending_config_ack.take() {
+            self.pending_config.mark_applied(ack);
         }
         if state.alerts_dirty {
             self.publish_alerts_history(state, &mut tx.tx);
         }
         self.store_runtime_flags(state.runtime_flags_snapshot());
-        if aux_time.is_some() && state.should_publish_main_to_aux() {
-            self.publish_main_to_aux(state, &mut tx.tx, aux_time);
-        }
+    }
+
+    fn publish_pending_lcm(&self, state: &mut FloatOutBoyPackageState) {
         if let Some(update) = state.pending_lcm.take() {
             self.lcm_sync.store(update);
         }

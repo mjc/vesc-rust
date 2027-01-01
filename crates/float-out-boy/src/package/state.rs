@@ -70,8 +70,8 @@ pub(in crate::package) use tuning::TuneCommand;
 #[cfg(test)]
 mod tuning_tests;
 
-pub(in crate::package) use config_storage::ConfigPersistenceOutcome;
 use config_storage::ParkedConfigPersistence;
+pub(in crate::package) use config_storage::{ConfigPersistenceOutcome, ParkedBackupProof};
 pub(in crate::package) use config_storage::{
     FloatOutBoyConfigLoadOutcome, migrate_legacy_firmware_imu_settings, store_backup_when_parked,
     validate_custom_config_candidate,
@@ -95,14 +95,16 @@ pub(in crate::package) use charging::ChargingStateCommand;
 use darkride::DarkRide;
 use data_recorder::DataRecorderDomain;
 pub(in crate::package) use data_recorder::{
-    DataRecorderTrigger, FloatOutBoyStopCause, RecorderConsTag, RecorderProdTag,
-    RecorderSampleFrame, RecorderStatus,
+    DataRecorderOperation, DataRecorderTrigger, FloatOutBoyStopCause, RecorderConsTag,
+    RecorderProdTag, RecorderSampleFrame, RecorderStatus,
 };
 use flywheel::FloatOutBoyFlywheelRuntime;
 pub(in crate::package) use flywheel::{FloatOutBoyFlywheelOffsets, FloatOutBoyFlywheelRequest};
 pub(in crate::package) use haptic_feedback::HapticAudioCommand as FloatOutBoyHapticAudioCommand;
 use haptic_feedback::{HapticAudioCommand, HapticFeedbackState};
-pub(in crate::package) use internal_leds::{FloatOutBoyInternalLedOwner, InternalLedStepOutcome};
+pub(in crate::package) use internal_leds::{
+    FloatOutBoyInternalLedOwner, InternalLedStepOutcome, LedFramePhase,
+};
 use konami::FloatOutBoyKonami;
 pub(in crate::package) use lcm::encode_lights_control_response;
 use motor_kinematics::MotorKinematicsTracker;
@@ -724,7 +726,7 @@ pub struct FloatOutBoyPackageState {
     main_to_aux_confirm_seq: u32,
     main_to_aux_confirm_ticks: u32,
     pub(in crate::package) main_to_aux_publish: AuxPublishState,
-    pub(in crate::package) pending_config_ack: Option<u32>,
+    pub(in crate::package) pending_config_ack: Option<super::custom_config::PendingConfigAck>,
     pub(in crate::package) active_config_dirty: bool,
     pub(in crate::package) alerts_dirty: bool,
     pub(in crate::package) imu_cfg_ver: vescpkg_rs::SeqlockVersion<super::imu_callback::ImuCfgTag>,
@@ -1014,17 +1016,10 @@ impl FloatOutBoyPackageState {
         // C map: cutoff `remote_input` gives command input priority for 0.5 s,
         // selects UART/PPM, rejects samples at 0.5 s, then applies physical
         // deadband, move-idle, and tilt-inversion behavior.
-        // A config change between source selection and this commit makes the
-        // sample stale. Treat it as an unavailable physical input so the
-        // previous source's input and move target are cleared. The remote
-        // command priority check in `refresh_physical_input` still applies.
-        // Advance input age from its high-resolution timer anchor through
-        // this commit so lock wait time can expire the sample.
-        let raw = if sample.source() == self.controller_input_source() {
-            sample.raw_at(elapsed_since_sample)
-        } else {
-            None
-        };
+        // Source changes between sampling and commit invalidate the physical
+        // input. Freshness is checked from the high-resolution sample anchor
+        // through this commit, so lock wait time can expire the sample.
+        let raw = sample.fresh_at(self.controller_input_source(), elapsed_since_sample);
         self.remote_control
             .refresh_physical_input(raw, now, self.disengage_ticks, &self.config);
     }

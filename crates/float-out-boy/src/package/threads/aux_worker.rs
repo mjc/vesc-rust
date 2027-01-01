@@ -7,8 +7,8 @@ use crate::leds::{
     FloatOutBoyLedsConfig,
 };
 use crate::package::FloatOutBoyShared;
-use crate::package::state::InternalLedStepOutcome;
 use crate::package::state::{AuxWorkerSeed, snapshot_motor_config};
+use crate::package::state::{InternalLedStepOutcome, LedFramePhase};
 use crate::protocol::FloatOutBoyRunState;
 use core::time::Duration;
 use vescpkg_rs::FirmwareThreads;
@@ -57,6 +57,13 @@ enum LedAction {
     UpdateEffects,
     Close,
     ReplaceOpen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LedPublication {
+    Proceed,
+    Backpressured,
+    RetryRefresh,
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -137,11 +144,20 @@ impl FloatOutBoyAuxWorker {
 
     // Keep the result until Main accepts it. Repeating the driver action
     // would open hardware twice or lose the failed-close confirmation.
-    fn publish_led_result(&mut self, shared: &FloatOutBoyShared, outcome: InternalLedStepOutcome) {
-        if self.push_event(shared, AuxEvent::LedHardware(outcome)) {
-            self.last_operational = Some(outcome.operational);
-        } else {
+    fn publish_led_result(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        outcome: InternalLedStepOutcome,
+    ) -> LedPublication {
+        if !self.push_event(shared, AuxEvent::LedHardware(outcome)) {
             self.pending_led = Some(outcome);
+            return LedPublication::Backpressured;
+        }
+        self.last_operational = Some(outcome.operational);
+        if outcome.retry_refresh {
+            LedPublication::RetryRefresh
+        } else {
+            LedPublication::Proceed
         }
     }
 
@@ -170,11 +186,10 @@ impl FloatOutBoyAuxWorker {
         let dma_buffer = Some(&shared.led_dma);
         #[cfg(feature = "alloc")]
         let dma_buffer = None;
-        if let Some(outcome) = self.pending_led.take() {
-            self.publish_led_result(shared, outcome);
-            if self.pending_led.is_some() || outcome.retry_refresh {
-                return;
-            }
+        if let Some(outcome) = self.pending_led.take()
+            && self.publish_led_result(shared, outcome) != LedPublication::Proceed
+        {
+            return;
         }
         let imu_sample_rate = firmware.settings().imu_sample_rate();
         if imu_sample_rate != self.last_imu_sample_rate
@@ -201,7 +216,7 @@ impl FloatOutBoyAuxWorker {
             let Some(outcome) = shared
                 .aux_leds
                 .with_mut(&mut self.seed.leds_perm, |leds| {
-                    let mut just_opened = false;
+                    let mut phase = LedFramePhase::Draw;
                     let retry_refresh = match action {
                         LedAction::ReplaceOpen | LedAction::UpdateEffects => {
                             let mut hardware = FloatOutBoyHardwareLedsConfig::default();
@@ -214,7 +229,9 @@ impl FloatOutBoyAuxWorker {
                                 if !leds.close_driver() {
                                     return Some(leds.step_outcome(confirmation, true));
                                 }
-                                just_opened = leds.open_with_hardware(&hardware, dma_buffer);
+                                if leds.open_with_hardware(&hardware, dma_buffer) {
+                                    phase = LedFramePhase::Latch;
+                                }
                             }
                             false
                         }
@@ -223,16 +240,10 @@ impl FloatOutBoyAuxWorker {
                     };
 
                     if !retry_refresh {
-                        let frame = leds
-                            .needs_frame()
-                            .then(|| read_led_frame(shared, mail, firmware))
-                            .flatten();
-                        let current_time = if frame.is_some() {
-                            firmware.clock().uptime().as_seconds()
-                        } else {
-                            0.0
-                        };
-                        leds.render_step(confirmation, frame.as_ref(), current_time, just_opened);
+                        leds.render_step(confirmation, phase, || {
+                            let frame = read_led_frame(shared, mail, firmware)?;
+                            Some((frame, firmware.clock().uptime()))
+                        });
                     }
 
                     Some(leds.step_outcome(confirmation, retry_refresh))

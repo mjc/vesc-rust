@@ -10,7 +10,7 @@ use vescpkg_rs::{
 
 impl FloatOutBoyShared {
     fn configure_data_recorder_sample_rate(&self, rate: SampleRate, token: &mut impl LockToken) {
-        self.update_recorder(Some(rate), None, token);
+        self.update_recorder(super::DataRecorderOperation::Rate(rate), token);
     }
 
     fn trigger_data_recorder(
@@ -18,7 +18,19 @@ impl FloatOutBoyShared {
         trigger: super::DataRecorderTrigger,
         token: &mut impl LockToken,
     ) {
-        self.with_state(|state| self.update_recorder(None, Some((trigger, state)), token));
+        self.with_state(|state| {
+            let operation = match trigger {
+                super::DataRecorderTrigger::Start => {
+                    super::DataRecorderOperation::Start { rate: None }
+                }
+                super::DataRecorderTrigger::Stop => super::DataRecorderOperation::Stop {
+                    rate: None,
+                    ride_data: &state.all_data_payloads,
+                    atr_transition_boost: state.ride_modifiers.transition_boost(),
+                },
+            };
+            self.update_recorder(operation, token);
+        });
     }
 
     pub(in crate::package) fn with_data_recorder_locked_for_test<R>(
@@ -734,8 +746,11 @@ fn recorder_rate_change_applies_before_draining_and_stopping() {
     }
     shared.with_state(|state| {
         shared.update_recorder(
-            Some(SampleRate::from_hertz(24.0)),
-            Some((super::DataRecorderTrigger::Stop, state)),
+            super::DataRecorderOperation::Stop {
+                rate: Some(SampleRate::from_hertz(24.0)),
+                ride_data: &state.all_data_payloads,
+                atr_transition_boost: state.ride_modifiers.transition_boost(),
+            },
             &mut io,
         );
     });

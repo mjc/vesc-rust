@@ -1120,10 +1120,26 @@ fn controller_input_sample_anchors_before_reading_firmware_age() {
     );
 
     assert_eq!(
-        sample.raw_at(VescSeconds::from_seconds(0.299)),
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Remote,
+            VescSeconds::from_seconds(0.299),
+        ),
         Some(SignedRatio::from_ratio_const(0.8))
     );
-    assert_eq!(sample.raw_at(VescSeconds::from_seconds(0.301)), None);
+    assert_eq!(
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Remote,
+            VescSeconds::from_seconds(0.301),
+        ),
+        None
+    );
+    assert_eq!(
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Ppm,
+            VescSeconds::ZERO,
+        ),
+        None
+    );
     assert_eq!(
         sample.sampled_at(),
         vescpkg_rs::HighResInstant::from_ticks(0)
@@ -1150,7 +1166,10 @@ fn controller_input_sample_ages_from_before_the_firmware_read() {
         vescpkg_rs::HighResInstant::from_ticks(0)
     );
     assert_eq!(
-        sample.raw_at(firmware.clock().high_res_elapsed_since(sample.sampled_at())),
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Remote,
+            firmware.clock().high_res_elapsed_since(sample.sampled_at()),
+        ),
         None
     );
 }
@@ -1170,7 +1189,13 @@ fn controller_input_sample_fails_closed_when_firmware_age_is_unavailable() {
     );
 
     assert_eq!(clock_reads.get(), 1);
-    assert_eq!(sample.raw_at(VescSeconds::from_seconds(0.003)), None);
+    assert_eq!(
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Remote,
+            VescSeconds::from_seconds(0.003),
+        ),
+        None
+    );
 }
 
 #[test]

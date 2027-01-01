@@ -259,6 +259,7 @@ fn setup_rejects_zero_and_out_of_range_strip_counts_without_touching_hardware() 
         let mut driver = FloatOutBoyInternalLedDriver::new();
         assert!(!driver.open(&hardware));
         assert!(!driver.is_operational());
+        assert!(driver.active_strip().is_none());
     }
     assert_eq!(host_setup_count(), 0);
     assert_eq!(host_teardown_count(), 0);
@@ -326,6 +327,7 @@ fn failed_destroy_retains_dma_storage_and_can_retry() {
     assert!(!driver.close());
     set_host_fail_teardown(false);
     assert!(!driver.is_operational());
+    assert!(driver.active_strip().is_none());
     assert!(pulse_count > 0);
     assert_eq!(driver.pulses().len(), pulse_count);
     assert!(driver.close());
@@ -350,6 +352,7 @@ fn paint_quiesces_before_mutating_pulses_and_faults_still_teardown() {
     assert_eq!(host_restart_count(), 0);
     assert_eq!(driver.pulses(), before.as_slice());
     assert!(!driver.is_operational());
+    assert!(driver.active_strip().is_none());
 
     assert!(driver.close());
     assert!(driver.close());

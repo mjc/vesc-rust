@@ -13,8 +13,8 @@ pub(super) fn drain_pending_config_mailbox(
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
 ) {
-    let _ = shared.pending_config.with_unapplied(|seq, image| {
-        state.accept_pending_config(seq, image, now);
+    let _ = shared.pending_config.with_unapplied(|ack, image| {
+        state.accept_pending_config(ack, image, now);
     });
 }
 
